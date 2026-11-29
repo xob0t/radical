@@ -156,6 +156,40 @@ int64_t rt_bench_native(int32_t kind, int32_t n)
     return (int64_t)(sceKernelGetProcessTimeWide() - t0);
 }
 
+void radical_gc_inject_context_faults(int n);
+unsigned long radical_gc_stop_retries(void);
+
+/* Test switch: the next n thread-context reads of the GC's stop-the-world fail (gc/vita_platform.inc). */
+void rt_gc_inject_context_faults(int32_t n)
+{
+    radical_gc_inject_context_faults(n);
+}
+
+/* How many times a stop-the-world has been retried after resuming everything. */
+int64_t rt_gc_stop_retries(void)
+{
+    return (int64_t)radical_gc_stop_retries();
+}
+
+/* The fault scenario for this run: emu.sh --scenario writes its name to ux0:data/radical-il2cpp-test/scenario.txt.
+ * 0: none (the normal test), 1: gc-context-abort, 2: sema-invalid-abort, -1: an unknown name. */
+int32_t rt_scenario(void)
+{
+    char name[64] = { 0 };
+    FILE *f = fopen(LOG_DIR "/scenario.txt", "r");
+    if (!f)
+        return 0;
+    if (!fgets(name, sizeof(name), f))
+        name[0] = 0;
+    fclose(f);
+    name[strcspn(name, "\r\n")] = 0;
+    if (strcmp(name, "gc-context-abort") == 0)
+        return 1;
+    if (strcmp(name, "sema-invalid-abort") == 0)
+        return 2;
+    return name[0] ? -1 : 0;
+}
+
 int64_t rt_ticks_us(void)
 {
     return (int64_t)sceKernelGetProcessTimeWide();

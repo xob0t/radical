@@ -108,7 +108,7 @@ target_compile_definitions(il2cpp_generated PRIVATE ${IL2CPP_DEFINES})
 target_compile_options(il2cpp_generated PRIVATE ${PREFIX} ${COMMON_FLAGS} ${UNITY_WARN})
 
 # ---- The host: boots IL2CPP, provides the test's native functions ----
-add_executable(radical_il2cpp_test ${V}/host/main.cpp ${V}/host/native_test.c)
+add_executable(radical_il2cpp_test ${V}/host/main.cpp ${V}/host/native_test.c ${V}/host/baselib_selftest.cpp)
 target_include_directories(radical_il2cpp_test PRIVATE ${IL2CPP_INCLUDES})
 target_compile_definitions(radical_il2cpp_test PRIVATE ${IL2CPP_DEFINES} RADICAL_HEAP_MB=${RADICAL_NEWLIB_HEAP_MB})
 target_compile_options(radical_il2cpp_test PRIVATE ${PREFIX} -O2 -g -fexceptions -funwind-tables -Wall)
@@ -119,7 +119,7 @@ target_compile_options(radical_il2cpp_test PRIVATE ${PREFIX} -O2 -g -fexceptions
 # __sce_headroom: vitasdk's linker script leaves this much after the text segment for the SCE module data that
 # vita-elf-create appends; without it the gap is whatever is left before the next 64 KiB boundary, and it can be
 # too small ("Cannot allocate ... bytes for SCE data at end of segment 0").
-target_link_options(radical_il2cpp_test PRIVATE -Wl,--defsym,__sce_headroom=0x10000 -Wl,--gc-sections -Wl,--wrap=sceKernelCreateThread -Wl,--wrap=abort -Wl,-Map=${CMAKE_BINARY_DIR}/radical_il2cpp_test.map)
+target_link_options(radical_il2cpp_test PRIVATE -Wl,--defsym,__sce_headroom=0x10000 -Wl,--gc-sections -Wl,--wrap=sceKernelCreateThread -Wl,--wrap=GC_register_my_thread -Wl,--wrap=abort -Wl,-Map=${CMAKE_BINARY_DIR}/radical_il2cpp_test.map)
 target_link_libraries(radical_il2cpp_test
   -Wl,--start-group il2cpp_generated il2cpp_vm il2cpp_vita_os vita_gc -Wl,--end-group
   stdc++ pthread m

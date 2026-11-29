@@ -5,9 +5,12 @@
  * console's VM runtimes (PlayStation Mobile's Mono) stop threads with. They act only on threads created with
  * SCE_KERNEL_THREAD_ATTR_VM (a thread without it gets 0x80020008), so every thread is created with it: the link
  * wraps sceKernelCreateThread (__wrap_sceKernelCreateThread below; pthread-embedded creates its threads through
- * it). The collecting thread holds the allocation lock. It suspends every other registered thread, reads its core
- * and VFP registers into stop_info, then GC_push_all_stacks scans each stack from the saved sp to its cold end
- * plus the saved registers, and GC_start_world resumes them.
+ * it). The collecting thread holds the allocation lock. It suspends every other registered thread and takes a
+ * complete snapshot of each: core and VFP registers in one context read, with sp checked against the stack bounds
+ * recorded when the thread registered. GC_push_all_stacks scans each stack from the saved sp to its cold end plus
+ * the saved registers, and GC_start_world resumes them. A collection never marks from a partial root set: if any
+ * thread can't be suspended or read, every thread stopped so far is resumed and the stop is retried; if it keeps
+ * failing, the collector aborts with the thread and the kernel's code.
  *
  * Heap. GET_MEM takes kernel memory blocks, not newlib's heap: a mutator may be suspended while it holds newlib's
  * malloc lock, and the collector must never wait for it while the world is stopped. GET_MEM is always called with
@@ -42,19 +45,36 @@ int sceKernelSuspendThreadForVM(SceUID thid);
 int sceKernelResumeThreadForVM(SceUID thid);
 int _sceKernelGetThreadContextForVM(SceUID thid, RadicalVmCpuRegs *cpu, RadicalVmVfpRegs *vfp);
 
-/* Per thread, kept in its GC_Thread_Rep (stop_info.registers is ours with PLATFORM_GC_REG_STORAGE_SIZE): the
- * core registers r0-r12 and lr, the SceUID and whether we suspended it. A pointer held only in a VFP register is
- * rare (GCC can spill there), so those are kept too, in a side table indexed like GC_threads. */
+/* Per thread, in its own GC_Thread_Rep (stop_info.registers is ours with PLATFORM_GC_REG_STORAGE_SIZE, see
+ * vita_gc.c), so any number of threads can be stopped: the snapshot of r0-r12, lr and d0-d31 (scanned as roots),
+ * the SceUID, whether we suspended it, and the stack bounds recorded at registration. */
 #define RADICAL_REG_WORDS(p) ((word *)(p)->stop_info.registers)
-#define RADICAL_SCANNED_REGS 14
-#define RADICAL_UID_SLOT 16
-#define RADICAL_SUSPENDED_SLOT 17
+#define RADICAL_CORE_WORDS 14               /* r0-r12, lr */
+#define RADICAL_VFP_WORDS 64                /* d0-d31 */
+#define RADICAL_SCANNED_WORDS (RADICAL_CORE_WORDS + RADICAL_VFP_WORDS)
+#define RADICAL_UID_SLOT 78
+#define RADICAL_SUSPENDED_SLOT 79
+#define RADICAL_STACK_LO_SLOT 80
+#define RADICAL_STACK_HI_SLOT 81
+#define RADICAL_SLOTS 82
+GC_STATIC_ASSERT_RADICAL_SLOTS_FIT(RADICAL_SLOTS);
 
-/* VFP registers of the stopped threads, in stop order. */
-#define RADICAL_MAX_STOPPED 64
-static SceUInt32 radical_vfp_words[RADICAL_MAX_STOPPED][64];
-static int radical_vfp_count;
-static GC_bool radical_vfp_unsupported;
+/* Stopping is retried this many times (resuming everything in between) before the collector aborts. */
+#define RADICAL_STOP_ATTEMPTS 4
+static unsigned long radical_stop_retries;
+
+/* Test switch (rt_gc_inject_context_faults): the next n context reads report a failure. */
+static volatile int radical_fault_context_reads;
+
+void radical_gc_inject_context_faults(int n)
+{
+    radical_fault_context_reads = n;
+}
+
+unsigned long radical_gc_stop_retries(void)
+{
+    return radical_stop_retries;
+}
 
 /* Diagnostic (docs/vita-il2cpp.md, "An intermittent Vita3K crash"): kernel TLS word 5 makes sceKernelLockLwMutex
  * fail with CAN_NOT_WAIT, and newlib's heap lock then fails. Nothing of ours writes it, so every collection checks it
@@ -101,90 +121,63 @@ static SceUID radical_thread_uid(pthread_t id)
     return *(volatile SceUID *)(uintptr_t)id;
 }
 
+/* The calling thread's stack block, from the kernel's thread info. */
+static GC_bool radical_current_stack(word *lo, word *hi)
+{
+    SceKernelThreadInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) < 0)
+        return FALSE;
+    *lo = (word)info.stack;
+    *hi = (word)info.stack + info.stackSize;
+    return TRUE;
+}
+
+/* Records the calling thread's stack bounds in its GC_Thread_Rep. Called with the allocation lock held. */
+static void radical_record_stack(GC_thread t)
+{
+    word *w = RADICAL_REG_WORDS(t);
+    if (!radical_current_stack(&w[RADICAL_STACK_LO_SLOT], &w[RADICAL_STACK_HI_SLOT]))
+        ABORT("vita_platform: sceKernelGetThreadInfo failed for a registering thread");
+}
+
 GC_INNER void GC_stop_init(void)
 {
+    GC_thread me;
     SceUID self = sceKernelGetThreadId();
     if (radical_thread_uid(pthread_self()) != self)
         ABORT("vita_platform: pthread_t does not lead to the thread's SceUID");
+    /* GC_thr_init has just entered the initial thread, under the allocation lock. */
+    me = GC_lookup_thread(pthread_self());
+    if (!me)
+        ABORT("vita_platform: the initial thread is not registered");
+    radical_record_stack(me);
 }
 
-GC_INNER void GC_stop_world(void)
+/* libil2cpp registers every other thread through GC_register_my_thread (linked with --wrap): record its bounds. */
+int __real_GC_register_my_thread(const struct GC_stack_base *sb);
+
+int __wrap_GC_register_my_thread(const struct GC_stack_base *sb)
+{
+    int r = __real_GC_register_my_thread(sb);
+    if (r == GC_SUCCESS || r == GC_DUPLICATE) {
+        GC_thread me;
+        DCL_LOCK_STATE;
+        LOCK();
+        me = GC_lookup_thread(pthread_self());
+        if (me)
+            radical_record_stack(me);
+        UNLOCK();
+    }
+    return r;
+}
+
+/* Resumes every thread this stop has suspended so far. */
+static void radical_resume_all(void)
 {
     int i;
     GC_thread p;
-    pthread_t self = pthread_self();
-    SceUInt64 t0 = sceKernelGetProcessTimeWide();
-
-    GC_ASSERT(I_HOLD_LOCK());
-    radical_world_t0 = t0;
-    radical_vfp_count = 0;
-    /* As pthread_stop_world.c: no thread may be stopped in the middle of setting a dirty bit (incremental mode's
-     * write barrier). A no-op where the bits are set atomically. */
-    GC_acquire_dirty_lock();
-    for (i = 0; i < THREAD_TABLE_SZ; i++) {
-        for (p = GC_threads[i]; p != 0; p = p->next) {
-            word *w = RADICAL_REG_WORDS(p);
-            RadicalVmCpuRegs regs;
-            SceUID uid;
-            int r, k;
-
-            w[RADICAL_SUSPENDED_SLOT] = 0;
-            if (THREAD_EQUAL(p->id, self) || (p->flags & FINISHED))
-                continue;
-            uid = radical_thread_uid(p->id);
-            w[RADICAL_UID_SLOT] = (word)uid;
-            r = sceKernelSuspendThreadForVM(uid);
-            if (r < 0) {
-                sceClibPrintf("vita_platform: suspend of thread 0x%08X failed: 0x%08X\n", uid, r);
-                ABORT("vita_platform: sceKernelSuspendThreadForVM failed (a thread without SCE_KERNEL_THREAD_ATTR_VM?)");
-            }
-            w[RADICAL_SUSPENDED_SLOT] = 1;
-            radical_threads_suspended++;
-            memset(&regs, 0, sizeof(regs));
-            regs.size = sizeof(regs);
-            r = _sceKernelGetThreadContextForVM(uid, &regs, NULL);
-            if (r < 0) {
-                sceClibPrintf("vita_platform: context of thread 0x%08X failed: 0x%08X\n", uid, r);
-                ABORT("vita_platform: _sceKernelGetThreadContextForVM failed");
-            }
-            for (k = 0; k < 13; k++)
-                w[k] = regs.reg[k];
-            w[13] = regs.reg[14];
-            p->stop_info.stack_ptr = (ptr_t)regs.reg[13];
-            radical_check_tls(uid);
-            if (!radical_vfp_unsupported && radical_vfp_count < RADICAL_MAX_STOPPED) {
-                RadicalVmVfpRegs vfp;
-                memset(&vfp, 0, sizeof(vfp));
-                vfp.size = sizeof(vfp);
-                r = _sceKernelGetThreadContextForVM(uid, NULL, &vfp);
-                if (r < 0) {
-                    sceClibPrintf("vita_platform: VFP context not available (0x%08X); VFP registers are not scanned\n", r);
-                    radical_vfp_unsupported = TRUE;
-                } else {
-                    memcpy(radical_vfp_words[radical_vfp_count++], vfp.reg, sizeof(vfp.reg));
-                }
-            } else if (!radical_vfp_unsupported) {
-                ABORT("vita_platform: more than RADICAL_MAX_STOPPED threads to stop");
-            }
-        }
-    }
-    GC_release_dirty_lock();
-    radical_check_tls(sceKernelGetThreadId());
-    {
-        SceUInt64 dt = sceKernelGetProcessTimeWide() - t0;
-        radical_stop_count++;
-        radical_stop_us_total += dt;
-        if (dt > radical_stop_us_max)
-            radical_stop_us_max = dt;
-    }
-}
-
-GC_INNER void GC_start_world(void)
-{
-    int i;
-    GC_thread p;
-
-    GC_ASSERT(I_HOLD_LOCK());
     for (i = 0; i < THREAD_TABLE_SZ; i++) {
         for (p = GC_threads[i]; p != 0; p = p->next) {
             word *w = RADICAL_REG_WORDS(p);
@@ -198,6 +191,122 @@ GC_INNER void GC_start_world(void)
             }
         }
     }
+}
+
+/* Why the last stop attempt failed, for the abort message. */
+static const char *radical_fail_what;
+static SceUID radical_fail_uid;
+static int radical_fail_code;
+static word radical_fail_sp, radical_fail_lo, radical_fail_hi;
+
+/* Suspends every other registered thread and takes its complete snapshot. Returns FALSE, with the threads it
+ * suspended still suspended, if any thread can't be suspended, read or validated. */
+static GC_bool radical_stop_all(void)
+{
+    int i;
+    GC_thread p;
+    pthread_t self = pthread_self();
+
+    for (i = 0; i < THREAD_TABLE_SZ; i++) {
+        for (p = GC_threads[i]; p != 0; p = p->next) {
+            word *w = RADICAL_REG_WORDS(p);
+            RadicalVmCpuRegs regs;
+            RadicalVmVfpRegs vfp;
+            SceUID uid;
+            int r, k;
+            word sp;
+
+            w[RADICAL_SUSPENDED_SLOT] = 0;
+            if (THREAD_EQUAL(p->id, self) || (p->flags & FINISHED))
+                continue;
+            uid = radical_thread_uid(p->id);
+            w[RADICAL_UID_SLOT] = (word)uid;
+            r = sceKernelSuspendThreadForVM(uid);
+            if (r < 0) {
+                radical_fail_what = "sceKernelSuspendThreadForVM (is the thread missing SCE_KERNEL_THREAD_ATTR_VM?)";
+                radical_fail_uid = uid;
+                radical_fail_code = r;
+                return FALSE;
+            }
+            w[RADICAL_SUSPENDED_SLOT] = 1;
+            radical_threads_suspended++;
+            memset(&regs, 0, sizeof(regs));
+            regs.size = sizeof(regs);
+            memset(&vfp, 0, sizeof(vfp));
+            vfp.size = sizeof(vfp);
+            if (radical_fault_context_reads > 0) {
+                radical_fault_context_reads--;
+                r = (int)0x80020001;  /* injected (tests) */
+            } else {
+                r = _sceKernelGetThreadContextForVM(uid, &regs, &vfp);
+            }
+            if (r < 0) {
+                radical_fail_what = "_sceKernelGetThreadContextForVM (core and VFP registers)";
+                radical_fail_uid = uid;
+                radical_fail_code = r;
+                return FALSE;
+            }
+            sp = regs.reg[13];
+            if (w[RADICAL_STACK_HI_SLOT] == 0 || sp < w[RADICAL_STACK_LO_SLOT] || sp > w[RADICAL_STACK_HI_SLOT]) {
+                radical_fail_what = "the thread's sp is outside the stack it registered with";
+                radical_fail_uid = uid;
+                radical_fail_code = 0;
+                radical_fail_sp = sp;
+                radical_fail_lo = w[RADICAL_STACK_LO_SLOT];
+                radical_fail_hi = w[RADICAL_STACK_HI_SLOT];
+                return FALSE;
+            }
+            for (k = 0; k < 13; k++)
+                w[k] = regs.reg[k];
+            w[13] = regs.reg[14];
+            memcpy(&w[RADICAL_CORE_WORDS], vfp.reg, sizeof(vfp.reg));
+            p->stop_info.stack_ptr = (ptr_t)sp;
+            radical_check_tls(uid);
+        }
+    }
+    return TRUE;
+}
+
+GC_INNER void GC_stop_world(void)
+{
+    int attempt;
+    SceUInt64 t0 = sceKernelGetProcessTimeWide();
+
+    GC_ASSERT(I_HOLD_LOCK());
+    radical_world_t0 = t0;
+    for (attempt = 1;; attempt++) {
+        GC_bool ok;
+        /* As pthread_stop_world.c: no thread may be stopped in the middle of setting a dirty bit (incremental
+         * mode's write barrier). A no-op where the bits are set atomically. */
+        GC_acquire_dirty_lock();
+        ok = radical_stop_all();
+        GC_release_dirty_lock();
+        if (ok)
+            break;
+        radical_resume_all();
+        sceClibPrintf("vita_platform: stop attempt %d of %d failed: %s, thread 0x%08X, code 0x%08X, sp 0x%08X "
+                      "(stack 0x%08X..0x%08X); every stopped thread was resumed\n", attempt, RADICAL_STOP_ATTEMPTS,
+                      radical_fail_what, radical_fail_uid, (unsigned)radical_fail_code, (unsigned)radical_fail_sp,
+                      (unsigned)radical_fail_lo, (unsigned)radical_fail_hi);
+        if (attempt >= RADICAL_STOP_ATTEMPTS)
+            ABORT("vita_platform: could not stop the world with a complete root set; not collecting from a partial one");
+        radical_stop_retries++;
+        sceKernelDelayThread(1000);
+    }
+    radical_check_tls(sceKernelGetThreadId());
+    {
+        SceUInt64 dt = sceKernelGetProcessTimeWide() - t0;
+        radical_stop_count++;
+        radical_stop_us_total += dt;
+        if (dt > radical_stop_us_max)
+            radical_stop_us_max = dt;
+    }
+}
+
+GC_INNER void GC_start_world(void)
+{
+    GC_ASSERT(I_HOLD_LOCK());
+    radical_resume_all();
     {
         SceUInt64 dt = sceKernelGetProcessTimeWide() - radical_world_t0;
         radical_world_us_total += dt;
@@ -230,9 +339,9 @@ GC_INNER void GC_push_all_stacks(void)
                 lo = p->stop_info.stack_ptr;
                 if (traced_stack_sect != NULL && traced_stack_sect->saved_stack_ptr == lo)
                     traced_stack_sect = traced_stack_sect->prev;
-                /* The core registers it was stopped with. */
+                /* The core and VFP registers it was stopped with. */
                 GC_push_all_stack((ptr_t)RADICAL_REG_WORDS(p),
-                                  (ptr_t)(RADICAL_REG_WORDS(p) + RADICAL_SCANNED_REGS));
+                                  (ptr_t)(RADICAL_REG_WORDS(p) + RADICAL_SCANNED_WORDS));
             }
             hi = (p->flags & MAIN_THREAD) ? GC_stackbottom : p->stack_end;
             if (0 == lo)
@@ -241,9 +350,6 @@ GC_INNER void GC_push_all_stacks(void)
             total_size += hi - lo;
         }
     }
-    /* The VFP registers of the stopped threads. */
-    if (radical_vfp_count > 0)
-        GC_push_all_stack((ptr_t)radical_vfp_words, (ptr_t)radical_vfp_words[radical_vfp_count]);
     if (!found_me && !GC_in_thread_creation)
         ABORT("Collecting from unknown thread");
     GC_total_stacksize = total_size;

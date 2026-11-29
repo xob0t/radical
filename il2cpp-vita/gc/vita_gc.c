@@ -15,8 +15,11 @@
 #define PLATFORM_STOP_WORLD 1
 #define PLATFORM_GETMEM 1
 #define HAVE_GET_STACK_BASE 1
-/* r0-r12, sp, lr, pc of a stopped thread as 64-bit slots (thread_stop_info.registers), plus its SceUID. */
-#define PLATFORM_GC_REG_STORAGE_SIZE 9
+/* Each thread's snapshot and bookkeeping, as 64-bit slots of thread_stop_info.registers: 82 words, see
+ * RADICAL_SLOTS in vita_platform.inc. */
+#define PLATFORM_GC_REG_STORAGE_SIZE 41
+#define GC_STATIC_ASSERT_RADICAL_SLOTS_FIT(n) \
+    typedef char radical_slots_fit[(n) * sizeof(word) <= PLATFORM_GC_REG_STORAGE_SIZE * 8 ? 1 : -1]
 
 #include "extra/gc.c"
 

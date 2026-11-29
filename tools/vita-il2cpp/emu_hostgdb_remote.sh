@@ -1,10 +1,13 @@
 #!/bin/bash
-# Run green's Vita3K itself under host gdb on instance N (default 40) with the installed test app, and print the
-# host backtraces of all threads when it crashes or, after SECS seconds, when gdb interrupts it (for hangs).
-# Run on green, inside the vita3k-<N> lock: bash emu_hostgdb.sh [N] [SECS] [image]
-# Follows the vita3k-debug skill's "Emulator crashes" recipe, with instance N's mounts instead of instance 0's.
+# Runs on green, started only by `tools/vita-il2cpp/emu.sh --hostgdb`, which holds the vita3k-<N> lock and has
+# checked that the instance is ours. Don't run it directly.
+# Runs Vita3K itself under host gdb on instance N with the installed app, and prints the host backtraces of all
+# threads when it crashes or, after SECS seconds, when gdb interrupts it (for hangs). Follows the vita3k-debug
+# skill's "Emulator crashes" recipe, with instance N's mounts instead of instance 0's.
+#   bash emu_hostgdb_remote.sh N SECS IMAGE TITLE
 set -uo pipefail
-N=${1:-40}; SECS=${2:-90}; IMG=${3:-vita3k-headless}
+N=${1:?instance}; SECS=${2:-90}; IMG=${3:-vita3k-headless}; TITLE=${4:-RDCL00001}
+trap 'docker rm -f vita3k-$N >/dev/null 2>&1 || true' EXIT INT TERM
 ROOT=/opt/vita3k; I=$ROOT/inst/$N; VFS=/root/.local/share/Vita3K/Vita3K
 mkdir -p $I/ux0-data $I/ux0-user $I/config
 [[ -f $I/config/config.yml ]] || cp $ROOT/config/config.yml $I/config/
@@ -17,5 +20,4 @@ timeout $((SECS + 120)) docker run --rm --name vita3k-$N \
   --cap-add SYS_PTRACE --security-opt seccomp=unconfined $IMG bash -c "$X
   timeout -s INT $SECS gdb -q -batch -ex 'handle SIGSEGV nostop noprint pass' \
     -ex 'handle SIGUSR1 SIGUSR2 SIGPIPE nostop noprint pass' -ex run -ex 'info threads' -ex 'thread apply all bt 14' \
-    --args ./Vita3K --frontend sdl -r RDCL00001 2>&1 | grep -v '^\[New Thread\|^\[Thread .* exited\|^\[Inferior' | grep -a -v export_sceClibPrintf"
-docker rm -f vita3k-$N >/dev/null 2>&1 || true
+    --args ./Vita3K --frontend sdl -r $TITLE 2>&1 | grep -v '^\[New Thread\|^\[Thread .* exited\|^\[Inferior' | grep -a -v export_sceClibPrintf"

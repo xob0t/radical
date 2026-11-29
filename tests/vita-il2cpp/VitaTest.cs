@@ -97,6 +97,11 @@ namespace VitaTest
         [DllImport("__Internal")] public static extern int rt_call_callback(IntCallback callback, int value);
         [DllImport("__Internal")] public static extern long rt_ticks_us();
         [DllImport("__Internal")] public static extern long rt_bench_native(int kind, int n);
+        [DllImport("__Internal")] public static extern void rt_gc_inject_context_faults(int n);
+        [DllImport("__Internal")] public static extern long rt_gc_stop_retries();
+        [DllImport("__Internal")] public static extern int rt_scenario();
+        [DllImport("__Internal")] public static extern int rt_baselib_selftest();
+        [DllImport("__Internal")] public static extern void rt_baselib_invalid_semaphore();
         [DllImport("__Internal")] public static extern void rt_gc_pauses(out GcPauses pauses, int reset);
     }
 
@@ -272,6 +277,9 @@ namespace VitaTest
         {
             Log("radical vita-il2cpp test: start, Stopwatch.Frequency=" + Stopwatch.Frequency + ", IntPtr.Size=" + IntPtr.Size);
             Log(Mem("start"));
+            int scenario = Native.rt_scenario();
+            if (scenario != 0)
+                return RunScenario(scenario);
 
             Run("strings", TestStrings);
             Run("double-parse-diag", TestDoubleParseDiag);
@@ -282,6 +290,8 @@ namespace VitaTest
             Run("collections", TestCollections);
             Run("linq", TestLinq);
             Run("static-ctors", TestStaticConstructors);
+            Run("arithmetic", TestArithmetic);
+            Run("baselib-contracts", TestBaselib);
 #if !NO_PLATFORM_TEST
             Run("platform", TestPlatform);
 #endif
@@ -289,6 +299,7 @@ namespace VitaTest
             Run("exception-across-native", TestExceptionAcrossNative);
             Run("threads-monitor", TestThreads);
             Run("gc-stress-threads", TestGcStressThreads);
+            Run("gc-stop-retry", TestGcStopRetry);
             Run("finalizers", TestFinalizers);
             Run("gc-pause-scaling", TestGcPauseScaling);
             Run("gc-under-load", TestGcUnderLoad);
@@ -311,6 +322,38 @@ namespace VitaTest
                 ", world stopped " + (endPauses.WorldUsTotal / 1000.0).ToString("F1") + " ms in all");
             Log("RESULT passed=" + passed + " failed=" + failed + " total_ms=" + Ms(clock.ElapsedTicks));
             return failed;
+        }
+
+        // ---- Fault scenarios (emu.sh --scenario NAME): each must end the process with a clear abort ----
+
+        static int RunScenario(int scenario)
+        {
+            if (scenario == 1)
+            {
+                var spinner = new Thread(() =>
+                {
+                    for (;;)
+                    {
+                        var junk = new int[32];
+                        junk[0] = 1;
+                    }
+                });
+                spinner.IsBackground = true;
+                spinner.Start();
+                Thread.Sleep(50);
+                Log("SCENARIO gc-context-abort: every thread-context read now fails; expecting an abort after the retries");
+                Native.rt_gc_inject_context_faults(1000000);
+                GC.Collect();
+                Log("SCENARIO gc-context-abort: FAIL, the collection returned");
+                return 1;
+            }
+            if (scenario == 2)
+            {
+                Native.rt_baselib_invalid_semaphore();
+                return 1;
+            }
+            Log("SCENARIO unknown name in scenario.txt");
+            return 2;
         }
 
         // ---- Tests ----
@@ -370,6 +413,88 @@ namespace VitaTest
                 ", (double)25UL=" + ((double)(ulong)(25 + n - 3)).ToString("R", inv) + ", 2.5*10=" + (2.5 * (10 + n - 3)).ToString("R", inv));
             Check("diag-mul", prod == 0xDEADBEEAA69B4555UL && big == 0x2236D88FE5618CF0UL);
             Check("diag-shift", (a >> n) == 0x1400000000000000UL && (a << n) == 0 && (a >> (n + 32)) == 0x14000000UL);
+        }
+
+        static volatile int vInt;
+        static volatile float vFloat;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static double D(double x) => x;  // keeps the compiler from folding the conversions below
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static int Div(int a, int b) => a / b;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static int Rem(int a, int b) => a % b;
+
+        [Unity.IL2CPP.CompilerServices.Il2CppSetOption(Unity.IL2CPP.CompilerServices.Option.DivideByZeroChecks, true)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static int DivChecked(int a, int b) => a / b;
+
+        // C# semantics the emitted C++ has to keep under our compiler flags: shift counts masked to the operand
+        // width, arithmetic right shifts of signed values, truncating division and remainder, and in-range
+        // floating-point conversions truncating toward zero. Out-of-range conversions are unspecified in C#
+        // (unchecked) and are logged; checked ones must throw.
+        static void TestArithmetic()
+        {
+            int n = shiftBy + 30;  // 33, at run time
+            Check("shl-int-masks-count", (1 << n) == 2 && (1 << -1) == int.MinValue, (1 << n).ToString());
+            Check("shr-int-arithmetic", (int.MinValue >> (n - 2)) == -1 && (-8 >> (n - 32)) == -4);
+            Check("shr-uint-logical", (0x80000000u >> (n - 2)) == 1u && (0xFFFFFFFFu >> n) == 0x7FFFFFFFu);
+            Check("shl-long-masks-count", (1L << (n + 32)) == 2L && (1L << (n + 30)) == 1L << 63, (1L << (n + 32)).ToString());
+            Check("shr-long-arithmetic", (long.MinValue >> (n + 30)) == -1L && (-1L >> (n + 37)) == -1L);
+            Check("shr-ulong-logical", (0x8000000000000000UL >> (n + 30)) == 1UL);
+            Check("div-truncates", Div(-7, 2) == -3 && Rem(-7, 2) == -1 && Div(7, -2) == -3 && Rem(7, -2) == 1);
+            long big = long.MaxValue - n;
+            Check("div-long", big / 3 == 3074457345618258591L && big % 1000 == 774L && -big / 7 == -1317624576693539396L, (big / 3).ToString());
+            ulong ubig = ulong.MaxValue - (ulong)n;
+            Check("div-ulong", ubig / 7 == 2635249153387078797UL && ubig % 10 == 2UL, (ubig / 7).ToString());
+            uint ux = 0xFFFFFFF0u + (uint)(n - 33);
+            Check("div-uint", ux / 3 == 1431655760u && ux % 7 == 2u, (ux / 3).ToString());
+
+            // int.MinValue / -1: ECMA-335 requires an ArithmeticException. IL2CPP emits a plain C++ division (its
+            // DivideByZeroChecks option only checks for zero), so on ARM it gives libgcc's __aeabi_idiv result.
+            string minDiv;
+            try { minDiv = Div(int.MinValue, -1).ToString(); }
+            catch (Exception e) { minDiv = e.GetType().Name; }
+            string minDivChecked;
+            try { minDivChecked = DivChecked(int.MinValue, -1).ToString(); }
+            catch (Exception e) { minDivChecked = e.GetType().Name; }
+            Log("INFO int.MinValue / -1 (ECMA: ArithmeticException): IL2CPP unchecked " + minDiv + ", with DivideByZeroChecks " + minDivChecked);
+            Check("div-min-by-minus-one-pinned", minDiv == "-2147483648" && minDivChecked == "-2147483648", minDiv + "/" + minDivChecked);
+
+            Check("conv-in-range", (int)D(2.9) == 2 && (int)D(-2.9) == -2 && (long)D(-1.5) == -1L && (uint)D(3e9) == 3000000000u &&
+                (ulong)D(1e19) == 10000000000000000000UL && (long)D(-9.0e18) == -9000000000000000000L && (int)(vFloat + 7.75f) == 7,
+                ((uint)D(3e9)).ToString() + " " + ((ulong)D(1e19)).ToString());
+
+            // Unchecked out-of-range conversions are unspecified in C#. These are the values IL2CPP's cast helpers give
+            // on this build (ARM VCVT saturation; libgcc's __aeabi_d2lz for 64-bit; IL2CPP maps +inf to int.MinValue),
+            // pinned so a compiler or flag change shows up. x64 builds give 0x80000000/0x8000000000000000 instead.
+            string uncheckedOut = (int)D(double.NaN) + " " + (int)D(double.PositiveInfinity) + " " + (int)D(double.NegativeInfinity) + " " +
+                (int)D(1e20) + " " + (int)D(-1e20) + " " + (long)D(1e30) + " " + (long)D(double.NaN) + " " + (uint)D(-1.5) + " " + (uint)D(5e9);
+            Log("INFO out-of-range double->int, NaN +inf -inf 1e20 -1e20 ->int, 1e30 NaN ->long, -1.5 5e9 ->uint: " + uncheckedOut);
+            Check("conv-out-of-range-pinned", uncheckedOut == "0 -2147483648 -2147483648 2147483647 -2147483648 -1 0 4294967295 4294967295", uncheckedOut);
+
+            // Checked conversions: for conv.ovf.i4 from a double, il2cpp.exe 6000.0.60f1 emits only
+            // `if (v > 2147483647.0) throw OverflowException`, then the unchecked cast. So there is no lower-bound check
+            // (-1e20 gives int.MinValue), NaN never throws, and 2147483647.9 does, where ECMA truncates first. This is
+            // the converter's output, the same on every IL2CPP platform, pinned here.
+            var outcomes = new StringBuilder();
+            foreach (double v in new[] { 1e20, -1e20, double.NaN, double.PositiveInfinity, 2147483648.0, 2147483647.9, -2147483648.9, 2147483647.0, -5.5 })
+            {
+                try { outcomes.Append(checked((int)D(v))); }
+                catch (OverflowException) { outcomes.Append("ovf"); }
+                outcomes.Append(' ');
+            }
+            string checkedOut = outcomes.ToString().Trim();
+            Log("INFO checked double->int of 1e20 -1e20 NaN +inf 2147483648 2147483647.9 -2147483648.9 2147483647 -5.5 (ECMA: ovf ovf ovf ovf ovf 2147483647 -2147483648 2147483647 -5): " + checkedOut);
+            Check("conv-checked-pinned", checkedOut == "ovf -2147483648 0 ovf ovf ovf -2147483648 2147483647 -5", checkedOut);
+        }
+
+        static void TestBaselib()
+        {
+            int failures = Native.rt_baselib_selftest();
+            Check("baselib-selftest", failures == 0, failures + " failures");
         }
 
         static T Max<T>(T a, T b) where T : IComparable<T> => a.CompareTo(b) >= 0 ? a : b;
@@ -1141,6 +1266,40 @@ namespace VitaTest
                 th.Join();
             Log("stress: " + rounds + " list rounds on " + workers + " threads, " + spawned + " short-lived threads, " + GC.CollectionCount(0) + " collections so far");
             Check("gc-stress-threads", failures == 0 && rounds > workers, "failures=" + failures + " rounds=" + rounds);
+        }
+
+        // Context reads that fail during a stop-the-world must not leave a partial root set: the collector resumes
+        // every stopped thread and tries again. Two injected failures with a second thread holding a list only in
+        // its locals: two retries, then a normal collection, and the list intact.
+        static void TestGcStopRetry()
+        {
+            bool stop = false, ok = true;
+            int rounds = 0;
+            var worker = new Thread(() =>
+            {
+                while (!Volatile.Read(ref stop))
+                {
+                    Node head = null;
+                    for (int i = 0; i < 1000; i++)
+                        head = new Node { Value = i, Left = head };
+                    int expect = 999;
+                    for (var x = head; x != null; x = x.Left, expect--)
+                        ok &= x.Value == expect;
+                    ok &= expect == -1;
+                    rounds++;
+                }
+            });
+            worker.Start();
+            Thread.Sleep(20);
+            long before = Native.rt_gc_stop_retries();
+            Native.rt_gc_inject_context_faults(2);
+            GC.Collect();
+            long retries = Native.rt_gc_stop_retries() - before;
+            for (int i = 0; i < 5; i++)
+                GC.Collect();
+            Volatile.Write(ref stop, true);
+            worker.Join();
+            Check("gc-stop-retry", retries == 2 && ok && rounds > 0, "retries=" + retries + " rounds=" + rounds);
         }
 
         // ---- Benchmarks ----
