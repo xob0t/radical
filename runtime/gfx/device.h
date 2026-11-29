@@ -111,11 +111,20 @@ struct ProgramInput {
     uint8_t components = 4;  // how many the program reads (mask width)
 };
 
+// System values a program reads, which the GPU generates per vertex or per primitive.
+enum SystemValueBits : uint32_t {
+    kReadsVertexId = 1,     // SV_VertexID
+    kReadsInstanceId = 2,   // SV_InstanceID
+    kReadsPrimitiveId = 4,  // SV_PrimitiveID
+    kReadsOtherSystemValue = 8,  // any other the GPU generates (not position, face, sample, ...)
+};
+
 class Program {
 public:
     virtual ~Program() = default;
     Stage stage = Stage::Vertex;
     std::vector<ProgramInput> inputs;  // vertex programs: the attributes they read
+    uint32_t system_values = 0;        // SystemValueBits of the generated values it reads
 };
 
 // UnityEngine.Rendering.VertexAttributeFormat.

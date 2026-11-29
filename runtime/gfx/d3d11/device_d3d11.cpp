@@ -165,8 +165,11 @@ D3D11_TEXTURE_ADDRESS_MODE address(Wrap w) {
 }
 
 // DXBC input signature (ISGN): the vertex attributes a program reads.
-std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size) {
+// The input signature: the vertex attributes a program reads, and (in system_values) the
+// generated values it reads.
+std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size, Stage stage, uint32_t& system_values) {
     std::vector<ProgramInput> out;
+    system_values = 0;
     if (size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return out;
     uint32_t chunks = 0;
     std::memcpy(&chunks, blob + 28, 4);
@@ -188,7 +191,19 @@ std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size) {
             std::memcpy(&comp_type, e + 12, 4);
             std::memcpy(&reg, e + 16, 4);
             uint8_t mask = e[20];
-            if (sysval != 0 || name_off >= chunk_size) continue;  // SV_VertexID and friends
+            if (sysval != 0) {
+                // D3D_NAME: 1 POSITION, 6 VERTEX_ID, 7 PRIMITIVE_ID, 8 INSTANCE_ID, 9 IS_FRONT_FACE,
+                // 10 SAMPLE_INDEX; clip and cull distances are 2 and 3.
+                switch (sysval) {
+                    case 6: system_values |= kReadsVertexId; break;
+                    case 7: system_values |= kReadsPrimitiveId; break;
+                    case 8: system_values |= kReadsInstanceId; break;
+                    case 1: case 2: case 3: case 9: case 10: break;
+                    default: system_values |= kReadsOtherSystemValue;
+                }
+                continue;
+            }
+            if (stage != Stage::Vertex || name_off >= chunk_size) continue;
             ProgramInput in;
             in.semantic = semantic_from(reinterpret_cast<const char*>(data + name_off));
             in.index = uint8_t(sem_index);
@@ -643,9 +658,10 @@ std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* bl
     if (stage == Stage::Vertex) {
         hr = dev_->CreateVertexShader(blob, size, nullptr, &p->vs);
         p->blob.assign(static_cast<const uint8_t*>(blob), static_cast<const uint8_t*>(blob) + size);
-        p->inputs = parse_isgn(static_cast<const uint8_t*>(blob), size);
+        p->inputs = parse_isgn(static_cast<const uint8_t*>(blob), size, stage, p->system_values);
     } else {
         hr = dev_->CreatePixelShader(blob, size, nullptr, &p->ps);
+        parse_isgn(static_cast<const uint8_t*>(blob), size, stage, p->system_values);
     }
     if (FAILED(hr)) {
         RERROR("d3d11", "Create%sShader failed: 0x%08lx", stage == Stage::Vertex ? "Vertex" : "Pixel", hr);

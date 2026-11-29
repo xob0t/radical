@@ -134,7 +134,6 @@ bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, i
     // The instructions that read the position or the matrix, and the ones that write each temp.
     std::vector<Instr> uses;
     std::vector<size_t> use_at;
-    std::vector<std::pair<size_t, uint32_t>> temp_writes;  // (instruction number, temp register)
     size_t at = 2, number = 0;
     while (at < len) {
         uint32_t tok = words[at];
@@ -161,7 +160,6 @@ bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, i
                 if (i > 0 && (is_pos(o) || in_matrix(o))) touches = true;
                 if (i == 0 && (is_pos(o) || is_cb(o))) return false;  // written? not in a vertex program
             }
-            if (!ins.ops.empty() && ins.ops[0].type == kTemp) temp_writes.push_back({number, ins.ops[0].index[0]});
             if (touches) {
                 uses.push_back(std::move(ins));
                 use_at.push_back(number);
@@ -229,10 +227,12 @@ bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, i
         }
     }
     if (!seen[0] || !seen[1] || !seen[2]) return false;
-    // Nothing else writes the accumulator between the first and the last.
-    for (auto& w : temp_writes)
-        if (w.second == temp && w.first > use_at[0] && w.first < use_at[3] && w.first != use_at[1] && w.first != use_at[2])
-            return false;
+    // Straight line: the four instructions are consecutive (nothing can read or write the
+    // partial sum between them), and the last overwrites the accumulator itself, so no partial
+    // sum survives them.
+    for (int i = 1; i < 4; i++)
+        if (use_at[size_t(i)] != use_at[size_t(i) - 1] + 1) return false;
+    if (uses[3].ops[0].index[0] != temp) return false;
     return true;
 }
 
