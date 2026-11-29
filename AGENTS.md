@@ -7,6 +7,7 @@ Radical is an open Unity-compatible runtime for the PS Vita and PC. Read `docs/p
 - Never open a window that comes to the foreground, takes focus or otherwise distracts the user. They use this PC while agents work.
 - Run Radical with `RADICAL_WINDOW=hidden`. Rendering, present and back-buffer readback still work, so take screenshots with `RADICAL_RENDER_SHOT=<frames>`, not from the screen.
 - Don't start GUI tools, installers or editors that show windows. If a step really needs one, stop and ask.
+- Never play sound through the speakers. Test runs use `RADICAL_AUDIO=null`, or `RADICAL_AUDIO=wav:<path>` to record the mix to a file you can check.
 
 ## Content
 
