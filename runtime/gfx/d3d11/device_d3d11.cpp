@@ -252,7 +252,9 @@ public:
     void generate_mips(Texture* t) override;
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
     void update_buffer(Buffer* b, const void* data, size_t size) override;
-    void write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
+    bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
+    uint64_t insert_fence() override;
+    bool fence_done(uint64_t fence) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
@@ -312,6 +314,11 @@ private:
     };
     CB constants_[int(Stage::Count)][16];
     ID3D11Buffer* defaults_ = nullptr;  // constant attributes: zeros, then (1,1,1,1) for COLOR
+    // Fences: event queries not yet seen done, oldest first, and the newest fence seen done.
+    std::vector<std::pair<uint64_t, ID3D11Query*>> fences_;
+    std::vector<ID3D11Query*> spare_queries_;
+    uint64_t next_fence_ = 1, done_fence_ = 0;
+    bool fence_failed_ = false;
 };
 
 D3D11Device* g_device = nullptr;
@@ -448,6 +455,8 @@ bool D3D11Device::init(int width, int height, const char* title) {
 }
 
 D3D11Device::~D3D11Device() {
+    for (auto& f : fences_) f.second->Release();
+    for (ID3D11Query* q : spare_queries_) q->Release();
     for (auto& p : blend_states_) p.second->Release();
     for (auto& p : raster_states_) p.second->Release();
     for (auto& p : depth_states_) p.second->Release();
@@ -547,11 +556,14 @@ std::unique_ptr<Buffer> D3D11Device::create_buffer(BufferKind kind, size_t size,
     if (usage == BufferUsage::Static) {
         // One discarding map first, so later no-overwrite maps have a buffer to write into.
         D3D11_MAPPED_SUBRESOURCE m;
-        if (SUCCEEDED(ctx_->Map(b->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            std::memset(m.pData, 0, b->size);
-            if (data) std::memcpy(m.pData, data, size);
-            ctx_->Unmap(b->buf, 0);
+        HRESULT mh = ctx_->Map(b->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
+        if (FAILED(mh)) {
+            RERROR("d3d11", "Map of a new %zu-byte buffer failed: 0x%08lx", size, mh);
+            return nullptr;  // the destructor fixes the counters
         }
+        std::memset(m.pData, 0, b->size);
+        if (data) std::memcpy(m.pData, data, size);
+        ctx_->Unmap(b->buf, 0);
     } else if (data) {
         update_buffer(b.get(), data, size);
     }
@@ -570,16 +582,57 @@ void D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
     counters().buffer_write_bytes += size;
 }
 
-void D3D11Device::write_buffer(Buffer* b, size_t offset, const void* data, size_t size) {
+bool D3D11Device::write_buffer(Buffer* b, size_t offset, const void* data, size_t size) {
     auto* db = static_cast<D3DBuffer*>(b);
-    if (!db || !db->buf || !size || b->usage != BufferUsage::Static || offset >= b->size) return;
-    if (size > b->size - offset) size = b->size - offset;
+    if (!db || !db->buf || !size || b->usage != BufferUsage::Static || offset >= b->size || size > b->size - offset)
+        return false;
     D3D11_MAPPED_SUBRESOURCE m;
-    if (FAILED(ctx_->Map(db->buf, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m))) return;
+    HRESULT hr = ctx_->Map(db->buf, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m);
+    if (FAILED(hr)) {
+        RERROR("d3d11", "Map (no-overwrite) of a %zu-byte buffer failed: 0x%08lx", b->size, hr);
+        return false;
+    }
     std::memcpy(static_cast<uint8_t*>(m.pData) + offset, data, size);
     ctx_->Unmap(db->buf, 0);
     counters().buffer_writes++;
     counters().buffer_write_bytes += size;
+    return true;
+}
+
+uint64_t D3D11Device::insert_fence() {
+    uint64_t n = next_fence_++;
+    ID3D11Query* q = nullptr;
+    if (!spare_queries_.empty()) {
+        q = spare_queries_.back();
+        spare_queries_.pop_back();
+    } else {
+        D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+        if (FAILED(dev_->CreateQuery(&qd, &q))) q = nullptr;
+    }
+    if (!q) {
+        // No query: this fence is never seen done, so what waits on it is never reused. Safe,
+        // at the cost of memory.
+        if (!fence_failed_) RERROR("d3d11", "CreateQuery(EVENT) failed: GPU fences never complete");
+        fence_failed_ = true;
+        return n;
+    }
+    ctx_->End(q);
+    fences_.push_back({n, q});
+    return n;
+}
+
+bool D3D11Device::fence_done(uint64_t fence) {
+    if (fence <= done_fence_) return true;
+    // Queries finish in order: take the done ones off the front.
+    size_t k = 0;
+    for (; k < fences_.size(); k++) {
+        BOOL done = FALSE;
+        if (ctx_->GetData(fences_[k].second, &done, sizeof done, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || !done) break;
+        done_fence_ = fences_[k].first;
+        spare_queries_.push_back(fences_[k].second);
+    }
+    fences_.erase(fences_.begin(), fences_.begin() + ptrdiff_t(k));
+    return fence <= done_fence_;
 }
 
 std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* blob, size_t size) {

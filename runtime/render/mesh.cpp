@@ -184,7 +184,8 @@ MeshBlob* gpu_only_copy(const MeshBlob* src) {
     b->kind = src->kind;
     b->flags = MeshBlob::kNoCpuData;
     if (src->size && !upload_from(b, src)) {
-        RWARN("mesh", "no device copy for a %u-byte mesh blob: it won't draw once not readable", src->size);
+        unref(b);
+        return nullptr;
     }
     return b;
 }
@@ -673,31 +674,43 @@ void Mesh::clear(bool keep_layout) {
     center = extents = {0, 0, 0};
 }
 
-void Mesh::drop_cpu_data() {
-    freeze_submesh_bounds();
+bool Mesh::drop_cpu_data() {
+    // Every device copy first; the CPU data goes only once all of them exist.
     MeshBlob* all[kChannels];
     gather(all);
-    for (MeshBlob*& b : all) {
-        if (!b) continue;
-        MeshBlob* old = b;
-        b = gpu_only_copy(old);
-        unref(old);
+    MeshBlob* copies[kChannels] = {};
+    std::vector<MeshBlob*> index_copies(size_t(submesh_count_), nullptr);
+    bool ok = true;
+    for (int ch = 0; ch < kChannels && ok; ch++)
+        if (all[ch]) ok = (copies[ch] = gpu_only_copy(all[ch])) != nullptr;
+    for (int i = 0; i < submesh_count_ && ok; i++)
+        if (sub(i)->indices) ok = (index_copies[size_t(i)] = gpu_only_copy(sub(i)->indices)) != nullptr;
+    if (!ok) {
+        for (MeshBlob* b : copies) unref(b);
+        for (MeshBlob* b : index_copies) unref(b);
+        return false;
+    }
+    freeze_submesh_bounds();
+    for (int ch = 0; ch < kChannels; ch++) {
+        unref(all[ch]);
+        all[ch] = copies[ch];
     }
     scatter(all);
     for (int i = 0; i < submesh_count_; i++) {
         SubMesh* s = sub(i);
-        if (!s->indices) continue;
-        MeshBlob* old = s->indices;
-        s->indices = gpu_only_copy(old);
-        unref(old);
+        unref(s->indices);
+        s->indices = index_copies[size_t(i)];
     }
+    return true;
 }
 
 void Mesh::upload_mesh_data(bool no_longer_readable) {
     if (!readable) return;
     if (no_longer_readable) {
-        readable = false;
-        drop_cpu_data();
+        // Unity frees the CPU data once the device has it. Without a device copy the data stays,
+        // and so does readability.
+        if (drop_cpu_data()) readable = false;
+        else RWARN("mesh", "'%s': UploadMeshData: no device copy could be made; the mesh keeps its data", name.c_str());
         return;
     }
     for (int ch = 0; ch < kChannels; ch++)

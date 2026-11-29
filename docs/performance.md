@@ -54,4 +54,4 @@ Of the 154,094 meshes' channels there are 39,990 distinct position arrays, 73,85
 | Frame CPU p50 / p99, Cyberdyne HQ 7 | 1.77–1.79 / 3.83–3.94 ms | 1.57–1.68 / 3.52–4.02 ms |
 | Frame 0 / frame 100 end | 710 / 2,927 ms | 697 / 2,915 ms |
 
-Draws are unchanged. A first version wrote pool spans with `UpdateSubresource` into default-usage buffers, which a driver may copy or wait on while the GPU reads the buffer, and it looked slower in one set of runs (not interleaved, so not conclusive). The pool now writes spans with `WRITE_NO_OVERWRITE` maps, which its rule (a span is reused only after `gfx::kFramesInFlight` frames) makes safe; the figures above are of that version.
+Draws are unchanged. A first version wrote pool spans with `UpdateSubresource` into default-usage buffers, which a driver may copy or wait on while the GPU reads the buffer, and it looked slower in one set of runs (not interleaved, so not conclusive). The pool now writes spans with `WRITE_NO_OVERWRITE` maps, which its rule (a span is reused only after a GPU fence says the draws that read it are done) makes safe; the figures above are of that version.

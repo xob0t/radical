@@ -17,12 +17,14 @@
 //   mesh       the native Mesh: channels, formats, sharing, bounds, submeshes, Clear,
 //              UploadMeshData (called directly: the game's metadata has no Mesh getters)
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <sstream>
+#include <thread>
 
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
@@ -35,6 +37,7 @@
 #include "player/player.h"
 #include "player/report.h"
 #include "player/test_calls.h"
+#include "render/geometry_pool.h"
 #include "render/objects.h"
 #include "scripting/managed.h"
 
@@ -601,6 +604,14 @@ void probe_mesh() {
     b->clear(false);
     check(!b->has_channel(0) && !b->has_channel(4), "mesh: Clear(false) drops the layout too");
 
+    // UploadMeshData(true) when the device copies can't be made: nothing is lost.
+    render::geometry::fail_next_allocs(1);
+    a->upload_mesh_data(true);
+    check(a->readable && a->get_channel(0, AttribFormat::Float32, 3, out) && out.size() == 72 && a->get_indices(0, false, idx) &&
+              idx.size() == 6,
+          "mesh: UploadMeshData(true) with a failed device write keeps the mesh readable and its data");
+    render::geometry::fail_next_allocs(0);
+
     // UploadMeshData(true).
     a->upload_mesh_data(true);
     check(!a->readable && !a->get_channel(0, AttribFormat::Float32, 3, out) && !a->get_indices(0, false, idx),
@@ -612,6 +623,47 @@ void probe_mesh() {
     delete b;
     delete c;
     check(render::mesh_blob_stats().blobs == blobs_before, "mesh: destroyed meshes give their blobs back");
+
+    // The geometry pool: spans and dedicated buffers come back only after the GPU's fence.
+    gfx::Device* dev = gfx::existing_device() ? gfx::existing_device() : gfx::device();
+    if (!dev) return;
+    using render::geometry::Span;
+    std::vector<uint8_t> large(300 * 1024, 7), small(64, 3);
+    auto vstats = [] { return render::geometry::stats(gfx::BufferKind::Vertex); };
+    size_t pages0 = vstats().pages;
+    Span sb, ss;
+    check(render::geometry::alloc(gfx::BufferKind::Vertex, large.data(), large.size(), sb) &&
+              render::geometry::alloc(gfx::BufferKind::Vertex, small.data(), small.size(), ss) && vstats().pages >= pages0 + 1,
+          "pool: a 300 KiB span gets a buffer of its own");
+    size_t with_big = vstats().pages;
+    render::geometry::release(gfx::BufferKind::Vertex, sb, large.size());
+    render::geometry::release(gfx::BufferKind::Vertex, ss, small.size());
+    check(vstats().pages == with_big, "pool: a released span keeps its buffer until the GPU passes the frame's fence");
+    // Fences complete in order; wait (bounded) for the GPU.
+    bool done = false;
+    for (int i = 0; i < 2000 && !done; i++) {
+        render::geometry::end_frame(0);
+        done = vstats().pages == with_big - 1;
+        if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(done, "pool: once the fence is done, the dedicated buffer is released");
+    Span again;
+    check(render::geometry::alloc(gfx::BufferKind::Vertex, large.data(), large.size(), again) && vstats().pages == with_big,
+          "pool: a new large span reuses the released slot");
+    render::geometry::release(gfx::BufferKind::Vertex, again, large.size());
+    uint64_t f1 = dev->insert_fence(), f2 = dev->insert_fence();
+    bool f2done = false;
+    for (int i = 0; i < 2000 && !f2done; i++) {
+        f2done = dev->fence_done(f2);
+        if (!f2done) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(f1 < f2 && f2done && dev->fence_done(f1), "device: fences complete, in order");
+    render::geometry::fail_next_allocs(1);
+    Span failed;
+    size_t spans = vstats().spans;
+    check(!render::geometry::alloc(gfx::BufferKind::Vertex, small.data(), small.size(), failed) && vstats().spans == spans,
+          "pool: a failed write allocates nothing");
+    render::geometry::fail_next_allocs(0);
 }
 
 // The TEST-ONLY call harness's guards (test_calls.h): its allowlist and its sandbox check.
