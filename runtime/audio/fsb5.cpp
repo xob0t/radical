@@ -56,6 +56,8 @@ bool parse_fsb5(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Sound& ou
     const uint32_t mode = le32(d + 0x18);
     const size_t base = version == 0 ? 0x40 : 0x3c;
     if (sounds == 0) return fail(error, "FSB5 bank without sounds");
+    // At least one whole sample record (its 8-byte packed header; extra chunks are checked as read).
+    if (sample_headers < 8) return fail(error, "FSB5 sample headers too short for one sound");
     const size_t header_end = base + size_t(sample_headers);
     if (size < header_end) {
         if (need) *need = header_end;
@@ -113,17 +115,23 @@ bool parse_fsb5(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Sound& ou
         e += 4 + csize;
     }
 
-    // Data range: up to the next sound's offset, or the end of the data section.
+    // Data range: up to the next sound's offset, or the end of the data section; all of it
+    // inside the declared data section, and the data section inside the bank.
     uint64_t end = data_size;
     if (sounds > 1 && e + 8 <= header_end) {
         const uint64_t next_offset = ((le64(d + e) >> 7) & 0x7ffffffu) * 32;
+        if (next_offset > data_size) return fail(error, "FSB5 next sound's offset past the data section");
         if (next_offset > offset) end = next_offset;
     }
     if (offset > end) return fail(error, "FSB5 sound data offset past the data");
     out.data_offset = data_start + offset;
     out.data_size = end - offset;
-    if (bank_size && out.data_offset + out.data_size > bank_size) return fail(error, "FSB5 sound data past the bank");
+    if (bank_size && data_start + data_size > bank_size) return fail(error, "FSB5 data section past the bank");
     if (out.channels <= 0 || out.rate <= 0) return fail(error, "FSB5 sound without channels or rate");
+    if (out.channels > kMaxChannels) return fail(error, "FSB5 sound has more than 8 channels");
+    if (out.samples < 0) return fail(error, "FSB5 sound with a negative length");
+    // Seek points past the sound's data are useless; drop them so a seek never starts there.
+    while (!out.vorbis_seek.empty() && out.vorbis_seek.back().offset >= out.data_size) out.vorbis_seek.pop_back();
     return true;
 }
 

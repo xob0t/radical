@@ -37,6 +37,7 @@ public:
     // Consumer.
     size_t available() const { return write_.load(std::memory_order_acquire) - read_.load(std::memory_order_relaxed); }
     size_t read(float* dst, size_t frames);
+    size_t skip(size_t frames);  // drops up to `frames` frames; returns how many
     // The producer will write no more (end without loop, or a decode error) and all was read.
     bool drained() const;
 

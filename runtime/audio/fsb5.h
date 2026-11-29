@@ -34,6 +34,10 @@ enum class Codec : uint32_t {
 };
 const char* codec_name(Codec c);
 
+// The most channels a sound may have: banks with more are rejected (the mixer reads at most
+// this many per frame).
+constexpr int kMaxChannels = 8;
+
 struct VorbisSeekEntry {
     uint32_t sample;  // first sample the decoder outputs after restarting at `offset`
     uint32_t offset;  // byte offset of a packet's size field, from the start of the sound's data

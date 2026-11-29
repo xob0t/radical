@@ -89,6 +89,13 @@ size_t Stream::read(float* dst, size_t frames) {
     return n;
 }
 
+size_t Stream::skip(size_t frames) {
+    const size_t r = read_.load(std::memory_order_relaxed);
+    const size_t n = std::min(frames, write_.load(std::memory_order_acquire) - r);
+    read_.store(r + n, std::memory_order_release);
+    return n;
+}
+
 bool Stream::drained() const {
     return finished_.load(std::memory_order_acquire) && (error_.load() || !loop.load()) && available() == 0;
 }
@@ -99,7 +106,6 @@ Source::Source() : shared(std::make_shared<SourceShared>()) {}
 
 namespace {
 constexpr int kChunk = 256;  // frames a voice takes from its stream at a time
-constexpr int kMaxChannels = 8;
 constexpr int kRampFrames = 64;  // volume changes ramp over this many frames
 }  // namespace
 
@@ -126,16 +132,25 @@ struct Mixer::Voice {
     int64_t cur_index = 0;
     int64_t first_frame = 0;  // where the stream starts
     bool primed = false, next_wrapped = false;
+    // A wrapped first frame set aside when the loop was turned off at the boundary, in case it
+    // is turned on again before the end.
+    float held[2] = {0, 0};
+    bool held_valid = false;
+    // Frames the cursor moved past while the stream had none (an underrun): the voice keeps time
+    // with the DSP clock, plays silence for them, and drops them when they arrive.
+    int64_t missing = 0;
     float chunk[kChunk * kMaxChannels];
     int chunk_pos = 0, chunk_len = 0;
 
     bool advance(bool loop_now);  // to the next clip frame; false at the end without a loop
     bool pull(float out[2]) {
         if (chunk_pos == chunk_len) {
-            chunk_len = int(stream->read(chunk, kChunk));
+            if (missing > 0) missing -= int64_t(stream->skip(size_t(missing)));
+            chunk_len = missing > 0 ? 0 : int(stream->read(chunk, kChunk));
             chunk_pos = 0;
             if (chunk_len == 0) {
                 out[0] = out[1] = 0;
+                missing++;
                 return false;
             }
         }
@@ -144,10 +159,21 @@ struct Mixer::Voice {
         out[1] = channels >= 2 ? f[1] : f[0];
         return true;
     }
-    size_t buffered() const { return size_t(chunk_len - chunk_pos) + stream->available(); }
+    size_t buffered() const {
+        const int64_t have = int64_t(chunk_len - chunk_pos) + int64_t(stream->available()) - missing;
+        return size_t(std::max<int64_t>(0, have));
+    }
+    // Unity's virtualisation order within a priority: the loudest first. Muted counts as silent.
+    float audibility() const {
+        if (mute) return 0.0f;
+        const float p = std::clamp(pan, -1.0f, 1.0f);
+        return volume * scale * std::max(p > 0 ? 1.0f - p : 1.0f, p < 0 ? 1.0f + p : 1.0f);
+    }
     void reset_stream(std::shared_ptr<Stream> s, int64_t frame) {
         stream = std::move(s);
         chunk_pos = chunk_len = 0;
+        missing = 0;
+        held_valid = false;
         primed = false;
         frac = 0;
         first_frame = frame;
@@ -215,6 +241,12 @@ void Mixer::collect() {
 }
 
 std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, bool loop) {
+    // A voice reads at most kMaxChannels per frame (Voice::chunk); FSB5 parsing and from_pcm16
+    // already refuse more, this guards any other way a clip is made.
+    if (clip->channels() < 1 || clip->channels() > kMaxChannels) {
+        RWARN("audio", "clip '%s' has %d channels; not played", clip->name().c_str(), clip->channels());
+        return nullptr;
+    }
     std::unique_ptr<Decoder> d = clip->open(frame);
     if (!d) return nullptr;
     // A file stream holds half a second; a clip in memory only what the next blocks need.
@@ -541,7 +573,12 @@ void Mixer::mix_block(float* out) {
     std::memset(out, 0, size_t(n) * 2 * sizeof(float));
 
     // Voice limits: the voices that would sound this block, by priority (0 first) and then
-    // loudness; past the real voices they run silently (virtual), past the virtual ones they stop.
+    // audibility (Unity: "the loudest voice is picked"; muted is silent); past the real voices
+    // they run silently (virtual), past the virtual ones they stop.
+    //
+    // AudioListener.pause (Unity's documented behaviour): sources pause except those with
+    // ignoreListenerPause, dspTime is frozen, new plays start paused and scheduled starts and ends
+    // are frozen in time, since they are on the DSP clock.
     order_.clear();
     for (Voice* v : voices_) {
         if (v->done || v->paused || (paused_all_ && !v->ignore_listener_pause)) continue;
@@ -551,7 +588,7 @@ void Mixer::mix_block(float* out) {
     if (int(order_.size()) > config_.real_voices) {
         std::stable_sort(order_.begin(), order_.end(), [](const Voice* a, const Voice* b) {
             if (a->priority != b->priority) return a->priority < b->priority;
-            return a->volume * a->scale > b->volume * b->scale;
+            return a->audibility() > b->audibility();
         });
         for (size_t i = size_t(std::max(0, config_.virtual_voices)); i < order_.size(); i++) {
             finish_voice(*order_[i]);
@@ -599,7 +636,7 @@ void Mixer::mix_block(float* out) {
         master_ = to;
     }
     stats_.blocks++;
-    clock_.store(now + n, std::memory_order_release);
+    if (!paused_all_) clock_.store(now + n, std::memory_order_release);
 }
 
 void Mixer::finish_voice(Voice& v) {
@@ -634,7 +671,18 @@ bool Mixer::Voice::advance(bool loop_now) {
     cur[1] = next[1];
     cur_index++;
     if (cur_index >= length) {
-        if (!next_wrapped) return false;
+        // The loop flag decides now, when the wrap is consumed, not when it was prefetched.
+        if (!loop_now) return false;
+        if (!next_wrapped) {
+            // Turned on at the boundary: wrap here, with the set-aside first frame if there is one.
+            if (held_valid) {
+                cur[0] = held[0];
+                cur[1] = held[1];
+                held_valid = false;
+            } else {
+                pull(cur);
+            }
+        }
         cur_index = 0;
     }
     next_wrapped = false;
@@ -679,11 +727,9 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     if (!st.file_backed() || config_.frame_driven) {
         if (v.buffered() < need) st.fill();
     }
-    if (v.buffered() < need && !st.drained()) {
-        stats_.underruns++;  // the stream is behind: hold this voice for a block
-        if (ends_here) finish_voice(v);
-        return;
-    }
+    // A stream that is behind doesn't hold the voice: its cursor keeps time with the DSP clock
+    // (silence for what is missing, dropped when it arrives), so scheduled joins still land.
+    const int64_t missing_before = v.missing;
     if (!v.started) {
         v.started = true;
         stats_.voices_started++;
@@ -720,6 +766,16 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     }
 
     for (int i = s; i < e; i++) {
+        const bool loop_now = st.loop.load(std::memory_order_relaxed);
+        if (v.next_wrapped && !loop_now) {
+            // Loop turned off with the next pass's first frame already fetched: interpolate
+            // toward silence instead, and keep that frame in case the loop comes back on.
+            v.held[0] = v.next[0];
+            v.held[1] = v.next[1];
+            v.held_valid = true;
+            v.next[0] = v.next[1] = 0;
+            v.next_wrapped = false;
+        }
         const float f = float(v.frac) * (1.0f / 4294967296.0f);
         const float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
         const float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
@@ -733,7 +789,6 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
         out[2 * i + 1] += r * gr;
         const uint64_t acc = uint64_t(v.frac) + step;
         v.frac = uint32_t(acc);
-        const bool loop_now = st.loop.load(std::memory_order_relaxed);
         for (uint64_t k = acc >> 32; k > 0; k--)
             if (!v.advance(loop_now)) {
                 finish_voice(v);
@@ -743,6 +798,7 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     }
     v.gl = tl;
     v.gr = tr;
+    if (v.missing > missing_before) stats_.underruns++;
     if (ends_here) finish_voice(v);
 }
 

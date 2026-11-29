@@ -5,6 +5,7 @@
 #include <mmdeviceapi.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -93,35 +94,14 @@ public:
     }
 
     void run(Mixer& mixer, const std::atomic<bool>& quit) override {
-        std::vector<float> mix;
         if (FAILED(client_->Start())) {
             RERROR("audio", "device: Start failed; mixing on the wall clock instead");
             make_null_output()->run(mixer, quit);
             return;
         }
         started_ = true;
-        while (!quit.load()) {
-            WaitForSingleObject(event_, 100);
-            UINT32 padding = 0;
-            HRESULT hr = client_->GetCurrentPadding(&padding);
-            if (FAILED(hr)) {
-                RERROR("audio", "device lost (0x%08lx); mixing on the wall clock instead", (unsigned long)hr);
-                make_null_output()->run(mixer, quit);
-                return;
-            }
-            const UINT32 frames = buffer_frames_ - padding;
-            if (frames == 0) continue;
-            BYTE* data = nullptr;
-            if (FAILED(render_->GetBuffer(frames, &data))) continue;
-            mix.resize(size_t(frames) * 2);
-            mixer.render(mix.data(), int(frames));
-            if (silent_) {
-                render_->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
-                continue;
-            }
-            convert(mix.data(), data, frames);
-            render_->ReleaseBuffer(frames, 0);
-        }
+        Port port(*this);
+        run_device_loop(mixer, quit, port);
     }
 
     void close() override {
@@ -139,6 +119,47 @@ public:
     const char* name() const override { return silent_ ? "device (silent test)" : "device"; }
 
 private:
+    // WASAPI calls as the shared device loop sees them. Device invalidated, removed or any other
+    // failure of padding, GetBuffer (but a transient buffer error) or ReleaseBuffer is Lost.
+    class Port : public DevicePort {
+    public:
+        explicit Port(WasapiOutput& o) : o_(o) {}
+        bool wait(int timeout_ms) override { return WaitForSingleObject(o_.event_, DWORD(timeout_ms)) == WAIT_OBJECT_0; }
+        Status free_frames(uint32_t& frames) override {
+            UINT32 padding = 0;
+            const HRESULT hr = o_.client_->GetCurrentPadding(&padding);
+            if (FAILED(hr)) return lost("GetCurrentPadding", hr);
+            frames = o_.buffer_frames_ > padding ? o_.buffer_frames_ - padding : 0;
+            return Status::Ok;
+        }
+        Status begin(uint32_t frames, void*& buffer) override {
+            BYTE* data = nullptr;
+            const HRESULT hr = o_.render_->GetBuffer(frames, &data);
+            if (hr == AUDCLNT_E_BUFFER_TOO_LARGE || hr == AUDCLNT_E_BUFFER_ERROR) return Status::Retry;
+            if (FAILED(hr)) return lost("GetBuffer", hr);
+            buffer = data;
+            return Status::Ok;
+        }
+        void convert(const float* mix, void* buffer, uint32_t frames) override {
+            if (!o_.silent_) o_.convert(mix, static_cast<BYTE*>(buffer), frames);
+        }
+        Status end(uint32_t frames) override {
+            const HRESULT hr = o_.render_->ReleaseBuffer(frames, o_.silent_ ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+            if (FAILED(hr)) return lost("ReleaseBuffer", hr);
+            return Status::Ok;
+        }
+        const char* last_error() const override { return error_; }
+
+    private:
+        Status lost(const char* call, HRESULT hr) {
+            std::snprintf(error_, sizeof error_, "%s failed (0x%08lx%s)", call, (unsigned long)hr,
+                          hr == AUDCLNT_E_DEVICE_INVALIDATED ? ", device invalidated" : "");
+            return Status::Lost;
+        }
+        WasapiOutput& o_;
+        char error_[96] = "";
+    };
+
     bool fail(const char* what, HRESULT hr) {
         RWARN("audio", "device: %s (0x%08lx)", what, (unsigned long)hr);
         close();

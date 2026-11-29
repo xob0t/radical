@@ -21,7 +21,8 @@ public:
     // `bank` is the clip's whole FSB5 bank (a file range for streaming clips).
     static std::shared_ptr<ClipAudio> load(const std::string& name, std::shared_ptr<Bytes> bank, LoadType load_type,
                                            std::string* error);
-    // Wraps already-decoded interleaved PCM16 (tests, synthetic clips).
+    // Wraps already-decoded interleaved PCM16 (tests, synthetic clips). Null for 0 or more than
+    // kMaxChannels channels.
     static std::shared_ptr<ClipAudio> from_pcm16(const std::string& name, std::vector<int16_t> samples, int channels,
                                                  int rate);
 

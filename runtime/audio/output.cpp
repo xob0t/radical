@@ -33,6 +33,44 @@ void run_paced(Mixer& mixer, const std::atomic<bool>& quit, Sink&& sink) {
     }
 }
 
+}  // namespace
+
+bool run_device_loop(Mixer& mixer, const std::atomic<bool>& quit, DevicePort& port) {
+    std::vector<float> mix;
+    int silent_waits = 0, retries = 0;
+    auto fall_back = [&](const char* why) {
+        RERROR("audio", "device lost: %s; mixing on the wall clock instead", why);
+        make_null_output()->run(mixer, quit);
+        return true;
+    };
+    while (!quit.load()) {
+        if (!port.wait(100)) {
+            // A device that stops asking would stop the clock with it.
+            if (++silent_waits >= 5) return fall_back("no request for 500 ms");
+            continue;
+        }
+        silent_waits = 0;
+        uint32_t frames = 0;
+        if (port.free_frames(frames) == DevicePort::Status::Lost) return fall_back(port.last_error());
+        if (frames == 0) continue;
+        void* buffer = nullptr;
+        const DevicePort::Status got = port.begin(frames, buffer);
+        if (got == DevicePort::Status::Lost) return fall_back(port.last_error());
+        if (got == DevicePort::Status::Retry) {
+            if (++retries >= 50) return fall_back("the buffer kept failing");
+            continue;
+        }
+        retries = 0;
+        mix.resize(size_t(frames) * 2);
+        mixer.render(mix.data(), int(frames));
+        port.convert(mix.data(), buffer, frames);
+        if (port.end(frames) == DevicePort::Status::Lost) return fall_back(port.last_error());
+    }
+    return false;
+}
+
+namespace {
+
 class NullOutput : public Output {
 public:
     bool open(int&) override { return true; }
@@ -54,35 +92,55 @@ public:
             return false;
         }
         rate_ = rate;
-        header();
+        if (!header()) {
+            RERROR("audio", "cannot write %s", path_.c_str());
+            std::fclose(f_);
+            f_ = nullptr;
+            return false;
+        }
         return true;
     }
     void run(Mixer& mixer, const std::atomic<bool>& quit) override {
         run_paced(mixer, quit, [this](const float* p, int n) { write(p, n); });
     }
     void write(const float* frames, int count) override {
-        if (!f_ || count <= 0) return;
-        std::fwrite(frames, sizeof(float) * 2, size_t(count), f_);
-        frames_ += uint64_t(count);
+        if (!f_ || failed_ || count <= 0) return;
+        const size_t wrote = std::fwrite(frames, sizeof(float) * 2, size_t(count), f_);
+        frames_ += uint64_t(wrote);  // only what reached the file
+        if (wrote != size_t(count)) return capture_failed("short write");
         // Keep the header current about once a second, so a run that dies leaves a valid file.
         if (frames_ - last_header_ >= uint64_t(rate_)) {
             last_header_ = frames_;
-            header();
-            std::fseek(f_, 0, SEEK_END);
+            if (!header() || std::fseek(f_, 0, SEEK_END) != 0) return capture_failed("cannot update the header");
         }
     }
     void close() override {
         if (!f_) return;
-        header();
-        std::fclose(f_);
+        const bool ok = !failed_ && header() && std::fflush(f_) == 0;
+        if (std::fclose(f_) != 0 || !ok) {
+            if (!failed_) capture_failed("cannot finish the file");
+        }
         f_ = nullptr;
-        RLOG("audio", "wav: wrote %s, %llu frames (%.3f s) at %d Hz, stereo float32", path_.c_str(),
-             (unsigned long long)frames_, double(frames_) / rate_, rate_);
+        if (failed_)
+            RERROR("audio", "wav: capture to %s FAILED (%s) after %llu frames; the file is incomplete", path_.c_str(),
+                   reason_.c_str(), (unsigned long long)frames_);
+        else
+            RLOG("audio", "wav: wrote %s, %llu frames (%.3f s) at %d Hz, stereo float32", path_.c_str(),
+                 (unsigned long long)frames_, double(frames_) / rate_, rate_);
     }
     const char* name() const override { return "wav"; }
 
 private:
-    void header() {
+    // The capture stops on the first error; the mixer and its clock go on.
+    void capture_failed(const char* why) {
+        if (failed_) return;
+        failed_ = true;
+        reason_ = why;
+        RERROR("audio", "wav: %s on %s after %llu frames; capture stopped, mixing goes on", why, path_.c_str(),
+               (unsigned long long)frames_);
+    }
+
+    bool header() {
         auto u32 = [](uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); };
         auto u16 = [](uint8_t* p, uint16_t v) { std::memcpy(p, &v, 2); };
         uint8_t h[58] = {};
@@ -103,14 +161,15 @@ private:
         u32(h + 46, uint32_t(frames_));
         std::memcpy(h + 50, "data", 4);
         u32(h + 54, data);
-        std::fseek(f_, 0, SEEK_SET);
-        std::fwrite(h, 1, sizeof(h), f_);
+        return std::fseek(f_, 0, SEEK_SET) == 0 && std::fwrite(h, 1, sizeof(h), f_) == sizeof(h);
     }
 
     std::string path_;
     std::FILE* f_ = nullptr;
     int rate_ = 48000;
     uint64_t frames_ = 0, last_header_ = 0;
+    bool failed_ = false;
+    std::string reason_;
 };
 
 }  // namespace

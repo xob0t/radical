@@ -18,6 +18,7 @@
 #include <vorbis/codec.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -34,6 +35,7 @@
 #include "audio/decoder.h"
 #include "audio/fsb5.h"
 #include "audio/mixer.h"
+#include "audio/output.h"
 #include "core/log.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
@@ -379,6 +381,328 @@ struct Rig {
 
 float s16(int v) { return float(v) / 32768.0f; }
 
+// --- Hardening tests (review fixes) --------------------------------------------------------------
+
+// A synthetic FSB5 bank (version 1 unless `version0`), PCM16, one sound.
+struct BankSpec {
+    int channels = 2;
+    int rate_index = 8;  // 44100
+    int samples = 1000;
+    int channel_chunk = -1;  // a channels extra chunk with this value, -1 for none
+    uint32_t offset = 0;     // the sound's data offset (multiple of 32)
+    int64_t declared_data = -1;  // the header's data size, -1 for the real one
+    bool version0 = false;
+    int64_t sample_headers = -1;  // the header's sample-header size, -1 for the real one
+    bool dangling_chunk = false;  // "more chunks follow" with none there
+};
+
+std::vector<uint8_t> make_bank(const BankSpec& b, std::vector<int16_t>* pcm_out = nullptr) {
+    auto put32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        for (int i = 0; i < 4; i++) v.push_back(uint8_t(x >> (8 * i)));
+    };
+    const int file_ch = b.channel_chunk >= 0 ? b.channel_chunk : b.channels;
+    std::vector<int16_t> pcm(size_t(b.samples) * size_t(std::max(1, file_ch)));
+    for (size_t i = 0; i < pcm.size(); i++) pcm[i] = int16_t(int(i % 20000) + 1);
+    std::vector<uint8_t> sh;
+    const int chmode = b.channels == 1 ? 0 : b.channels == 2 ? 1 : b.channels == 6 ? 2 : 3;
+    const bool chunk = b.channel_chunk >= 0 || b.dangling_chunk;
+    const uint64_t packed = uint64_t(chunk ? 1 : 0) | uint64_t(b.rate_index) << 1 | uint64_t(chmode) << 5 |
+                            uint64_t(b.offset / 32) << 7 | uint64_t(b.samples) << 34;
+    put32(sh, uint32_t(packed));
+    put32(sh, uint32_t(packed >> 32));
+    if (b.channel_chunk >= 0) {
+        put32(sh, 0u | 1u << 1 | 1u << 25);  // last chunk, size 1, type 1 (channels)
+        sh.push_back(uint8_t(b.channel_chunk));
+        while (sh.size() % 4) sh.push_back(0);
+    }
+    std::vector<uint8_t> data(b.offset + pcm.size() * 2);
+    std::memcpy(data.data() + b.offset, pcm.data(), pcm.size() * 2);
+    std::vector<uint8_t> bank = {'F', 'S', 'B', '5'};
+    put32(bank, b.version0 ? 0 : 1);
+    put32(bank, 1);
+    put32(bank, uint32_t(b.sample_headers >= 0 ? b.sample_headers : int64_t(sh.size())));
+    put32(bank, 0);
+    put32(bank, uint32_t(b.declared_data >= 0 ? b.declared_data : int64_t(data.size())));
+    put32(bank, 2);  // PCM16
+    bank.resize(b.version0 ? 0x40 : 0x3c, 0);
+    bank.insert(bank.end(), sh.begin(), sh.end());
+    bank.insert(bank.end(), data.begin(), data.end());
+    if (pcm_out) *pcm_out = pcm;
+    return bank;
+}
+
+bool parses(const std::vector<uint8_t>& bank, std::string* why = nullptr) {
+    Fsb5Sound s;
+    std::string err;
+    bool ok = parse_fsb5(bank.data(), bank.size(), bank.size(), s, &err);
+    if (why) *why = ok ? "ok" : err;
+    return ok;
+}
+
+// File-like bytes (not in memory, so the streamer thread reads them) whose reads past `allowed`
+// wait until the test lets them through: a disk that falls behind.
+class GatedBytes : public Bytes {
+public:
+    explicit GatedBytes(std::vector<uint8_t> b) : bytes_(std::move(b)) {}
+    uint64_t size() const override { return bytes_.size(); }
+    bool in_memory() const override { return false; }
+    bool read(uint64_t off, void* dst, size_t len) override {
+        if (off > bytes_.size() || len > bytes_.size() - off) return false;
+        while (off + len > allowed.load() && !open_all.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::memcpy(dst, bytes_.data() + off, len);
+        return true;
+    }
+    std::atomic<uint64_t> allowed{0};
+    std::atomic<bool> open_all{false};
+
+private:
+    std::vector<uint8_t> bytes_;
+};
+
+// A device port that fails on cue, for the WASAPI loop's recovery.
+struct FakePort : DevicePort {
+    enum Fail { None, Padding, GetBuffer, ReleaseBuffer, NoEvents } fail = None;
+    int fail_after = 5;
+    std::atomic<int> calls{0};
+    std::vector<float> buf = std::vector<float>(4096);
+    bool wait(int) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (fail == NoEvents && calls.load() >= fail_after) return false;
+        return true;
+    }
+    Status free_frames(uint32_t& frames) override {
+        frames = 441;
+        return ++calls > fail_after && fail == Padding ? Status::Lost : Status::Ok;
+    }
+    Status begin(uint32_t, void*& b) override {
+        b = buf.data();
+        return calls.load() > fail_after && fail == GetBuffer ? Status::Lost : Status::Ok;
+    }
+    void convert(const float*, void*, uint32_t) override {}
+    Status end(uint32_t) override { return calls.load() > fail_after && fail == ReleaseBuffer ? Status::Lost : Status::Ok; }
+    const char* last_error() const override { return "injected failure"; }
+};
+
+void review_tests() {
+    std::printf("FSB5 parsing of bad banks:\n");
+    {
+        std::string why;
+        bool r = parses(make_bank({}), &why);
+        check(r, "a well-formed stereo bank parses (%s)", why.c_str());
+        BankSpec b;
+        b.channel_chunk = 9;
+        r = parses(make_bank(b), &why);
+        check(!r, "a channels chunk of 9 is rejected (%s)", why.c_str());
+        b.channel_chunk = 200;
+        r = parses(make_bank(b), &why);
+        check(!r, "a channels chunk of 200 is rejected (%s)", why.c_str());
+        BankSpec v0;
+        v0.version0 = true;
+        v0.sample_headers = 0;
+        std::vector<uint8_t> bank0 = make_bank(v0);
+        bank0.resize(0x40);  // nothing past the version-0 header
+        Fsb5Sound s;
+        std::string err;
+        size_t need = 0;
+        r = parse_fsb5(bank0.data(), bank0.size(), bank0.size(), s, &err, &need);
+        check(!r,
+              "a version-0 bank of 0x40 bytes with sample_headers 0 is rejected without reading past it (%s)", err.c_str());
+        BankSpec off;
+        off.offset = 64;
+        off.declared_data = 32;  // the sound starts past the data section
+        r = parses(make_bank(off), &why);
+        check(!r, "a sound offset past the declared data is rejected (%s)", why.c_str());
+        BankSpec big;
+        big.declared_data = 1 << 20;  // data section larger than the bank
+        r = parses(make_bank(big), &why);
+        check(!r, "a data section past the end of the bank is rejected (%s)", why.c_str());
+        BankSpec dang;
+        dang.dangling_chunk = true;
+        r = parses(make_bank(dang), &why);
+        check(!r, "an extra-chunk flag with no chunk is rejected (%s)", why.c_str());
+        check(!ClipAudio::from_pcm16("x", std::vector<int16_t>(90), 9, 44100) &&
+                  !ClipAudio::from_pcm16("x", std::vector<int16_t>(90), 0, 44100),
+              "PCM clips with 0 or 9 channels are refused");
+        // Eight channels is the most: it loads and plays its first two channels.
+        BankSpec eight;
+        eight.channels = 8;
+        eight.channel_chunk = 8;
+        std::vector<int16_t> pcm;
+        auto bytes = std::make_shared<MemoryBytes>(make_bank(eight, &pcm));
+        auto clip = ClipAudio::load("eight", bytes, LoadType::CompressedInMemory, &err);
+        check(clip && clip->channels() == 8, "an 8-channel bank loads");
+        if (clip) {
+            Rig rig(44100);
+            Source src;
+            src.clip = clip;
+            rig.mixer.play(src);
+            rig.run(1024);
+            check(rig.l(5) == s16(pcm[5 * 8]) && rig.r(5) == s16(pcm[5 * 8 + 1]),
+                  "and plays its first two channels as left and right");
+        }
+    }
+
+    std::printf("Underrun of a streamed clip (a disk that falls behind):\n");
+    {
+        BankSpec spec;
+        spec.samples = 60000;
+        std::vector<int16_t> pcm;
+        auto gated = std::make_shared<GatedBytes>(make_bank(spec, &pcm));
+        gated->allowed = 0x3c + 8 + 4096 * 4;  // the header and 4096 frames, the prefill
+        std::string err;
+        auto clip = ClipAudio::load("gated", gated, LoadType::Streaming, &err);
+        auto loop = ramp_clip("loop", 5000, 44100, 9);
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+        Source a, b;
+        a.clip = clip;
+        b.clip = loop;
+        b.loop = true;
+        m.play(a, Mixer::When::AtDsp, 0.5);                            // frame 22050
+        m.play(b, Mixer::When::AtDsp, 0.5 + double(spec.samples) / 44100);  // exactly at a's end
+        std::vector<float> out(size_t(22050 + 60000 + 10000) * 2);
+        int64_t at = 0;
+        auto render = [&](int64_t frames, int pace_ms) {
+            for (int64_t k = 0; k < frames; k += 1024) {
+                m.render(&out[size_t(at) * 2], 1024);
+                at += 1024;
+                if (pace_ms) std::this_thread::sleep_for(std::chrono::milliseconds(pace_ms));
+            }
+        };
+        render(22528 + 10240, 0);  // a starts at 22050, has 4096 frames, then starves
+        gated->open_all = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the streamer catches up
+        render(int64_t(out.size() / 2) - at - 1024, 3);  // about 8x real time
+        const int64_t s0 = 22050;
+        auto clip_l = [&](int64_t f) { return s16(pcm[size_t(2 * f)]); };
+        bool head = true, tail = true, silent_gap = true;
+        for (int64_t f = 0; f < 4096; f++) head &= out[size_t(2 * (s0 + f))] == clip_l(f);
+        for (int64_t f = 4096; f < 10000; f++) silent_gap &= out[size_t(2 * (s0 + f))] == 0;
+        for (int64_t f = 20000; f < spec.samples; f++) tail &= out[size_t(2 * (s0 + f))] == clip_l(f);
+        check(head && silent_gap, "a plays its prefill, then silence while the stream has nothing");
+        check(tail, "after the stream catches up, a plays clip frame t at its output frame s0 + t (no delay)");
+        bool join = true;
+        for (int64_t f = 0; f < 5000; f++) join &= out[size_t(2 * (s0 + spec.samples + f))] == s16(int(f + 9) % 30000 + 1);
+        check(join && out[size_t(2 * (s0 + spec.samples - 1))] == clip_l(spec.samples - 1),
+              "the loop scheduled at a's end still joins sample for sample (underruns counted: %llu)",
+              (unsigned long long)m.stats().underruns.load());
+    }
+
+    std::printf("Loop turned off at the boundary:\n");
+    {
+        Rig rig(44100);
+        const int L = 3073;  // after 3 blocks the cursor sits on the last frame, the wrap fetched
+        auto c = ramp_clip("c", L, 44100, 0);
+        Source s;
+        s.clip = c;
+        s.loop = true;
+        rig.mixer.play(s);
+        rig.run(3072);
+        rig.mixer.set_loop(s, false);
+        rig.run(2048);
+        check(rig.l(3072) == s16(3073) && rig.l(3073) == 0 && rig.l(3500) == 0 && !rig.mixer.is_playing(s),
+              "1:1: the last frame plays, then the voice ends instead of another pass");
+        // Resampled (pitch 0.5: two output frames per clip frame): the half-way sample after the
+        // last frame must interpolate toward silence, not toward the next pass's first frame.
+        Rig r2(44100);
+        const int L2 = 1537;  // output 3072 = clip frame 1536 = the last; the wrap was fetched
+        auto c2 = ramp_clip("c2", L2, 44100, 100);
+        Source s2;
+        s2.clip = c2;
+        s2.loop = true;
+        s2.pitch = 0.5f;
+        r2.mixer.play(s2);
+        r2.run(3072);
+        r2.mixer.set_loop(s2, false);
+        r2.run(1024);
+        const float last = s16((L2 - 1 + 100) % 30000 + 1);
+        check(r2.l(3072) == last && std::fabs(r2.l(3073) - 0.5f * last) < 1e-6f && r2.l(3074) == 0,
+              "pitch 0.5: interpolates from the last frame down to silence, then ends");
+        // Turned back on before the end: the pass continues seamlessly.
+        Rig r3(44100);
+        auto c3 = ramp_clip("c3", L, 44100, 0);
+        Source s3;
+        s3.clip = c3;
+        s3.loop = true;
+        r3.mixer.play(s3);
+        r3.run(3072);
+        r3.mixer.set_loop(s3, false);
+        r3.mixer.set_loop(s3, true);
+        r3.run(1024);
+        check(r3.l(3072) == s16(3073) && r3.l(3073) == s16(1) && r3.l(3074) == s16(2), "loop off and on again: wraps normally");
+    }
+
+    std::printf("Voice stealing by audibility:\n");
+    {
+        Rig rig(44100, 2, 2);
+        auto c = ramp_clip("c", 20000, 44100, 0);
+        Source muted, quiet1, quiet2;
+        for (Source* s : {&muted, &quiet1, &quiet2}) s->clip = c;
+        muted.loop = true;
+        muted.mute = true;
+        muted.volume = 1.0f;
+        quiet1.volume = quiet2.volume = 0.5f;
+        rig.mixer.play(muted);
+        rig.mixer.play(quiet1);
+        rig.mixer.play(quiet2);
+        rig.run(1024);
+        check(std::fabs(rig.l(100) - s16(101)) < 1e-6f, "two audible voices at 0.5 get the 2 real voices (sum = the clip)");
+        check(!rig.mixer.is_playing(muted) && rig.mixer.is_playing(quiet1) && rig.mixer.is_playing(quiet2),
+              "past the voice limit the muted loop is the one stopped, not an audible voice");
+    }
+
+    std::printf("AudioListener.pause (Unity: dspTime frozen, scheduled sounds frozen, ignoreListenerPause plays):\n");
+    {
+        Rig rig(44100);
+        auto c = ramp_clip("c", 20000, 44100, 0);
+        Source paused_src, menu, later;
+        paused_src.clip = menu.clip = later.clip = c;
+        menu.ignore_listener_pause = true;
+        rig.mixer.play(paused_src);
+        rig.run(1024);
+        const double t0 = rig.mixer.dsp_time();
+        rig.mixer.play(later, Mixer::When::AtDsp, t0 + 2048.0 / 44100);  // due 2048 frames from now
+        rig.mixer.set_listener_pause(true);
+        rig.mixer.play(menu);
+        rig.run(4096);
+        check(rig.mixer.dsp_time() == t0, "dspTime does not move while paused");
+        check(rig.l(1024 + 100) == s16(101), "the ignoreListenerPause source plays (alone)");
+        rig.mixer.set_listener_pause(false);
+        rig.run(4096);
+        const int64_t back = 1024 + 4096;
+        check(rig.l(back) == s16(1025) + s16(4097), "the paused source resumes where it stopped (with the menu sound)");
+        check(rig.l(back + 2047) == s16(1024 + 2047 + 1) + s16(4096 + 2047 + 1) &&
+                  rig.l(back + 2048) == s16(1024 + 2048 + 1) + s16(4096 + 2048 + 1) + s16(1),
+              "the scheduled sound starts 2048 frames of unpaused time later, as Unity documents");
+    }
+
+    std::printf("Device loss (fake WASAPI port):\n");
+    for (auto fail : {FakePort::Padding, FakePort::GetBuffer, FakePort::ReleaseBuffer, FakePort::NoEvents}) {
+        static const char* names[] = {"", "GetCurrentPadding", "GetBuffer", "ReleaseBuffer", "no device events"};
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+        FakePort port;
+        port.fail = fail;
+        std::atomic<bool> quit{false};
+        bool fell_back = false;
+        std::thread t([&] { fell_back = run_device_loop(m, quit, port); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(fail == FakePort::NoEvents ? 800 : 300));
+        const int calls = port.calls.load();
+        const int64_t c1 = m.dsp_frames();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const int64_t c2 = m.dsp_frames();
+        quit = true;
+        t.join();
+        check(fell_back && port.calls.load() == calls && c2 - c1 > 44100 / 10,
+              "%s fails: the loop falls back to the wall clock and dspTime keeps advancing (+%lld frames in 200 ms)",
+              names[fail], (long long)(c2 - c1));
+    }
+}
+
 int mixtest() {
     std::printf("PlayScheduled intro then loop, as T2D's Audio.playIntroLoopChannels:\n");
     for (int rate : {44100, 48000}) {
@@ -556,6 +880,7 @@ int mixtest() {
             if (out[size_t(2 * i)] != s16(int((i + 3) % 30000) + 1)) bad++;
         check(bad == 0, "in-memory clip plays bit-exactly with the mixer filling its own stream");
     }
+    review_tests();
     std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures ? 1 : 0;
 }

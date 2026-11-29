@@ -29,6 +29,25 @@ public:
     virtual const char* name() const = 0;
 };
 
+// A device a pull loop feeds: WASAPI on Windows, fakes in tests. Lost means the device is gone
+// (invalidated, removed, the service stopped); Retry means try again next period.
+class DevicePort {
+public:
+    enum class Status { Ok, Retry, Lost };
+    virtual ~DevicePort() = default;
+    virtual bool wait(int timeout_ms) = 0;  // true when the device asked for more
+    virtual Status free_frames(uint32_t& frames) = 0;
+    virtual Status begin(uint32_t frames, void*& buffer) = 0;  // GetBuffer
+    virtual void convert(const float* stereo, void* buffer, uint32_t frames) = 0;
+    virtual Status end(uint32_t frames) = 0;  // ReleaseBuffer
+    virtual const char* last_error() const { return ""; }
+};
+
+// Feeds `port` from the mixer until quit. If the device is lost, keeps retrying for too long, or
+// stops asking for half a second, logs it and goes on mixing on the wall clock (as null), so
+// dspTime never stalls. Returns true if it fell back.
+bool run_device_loop(Mixer& mixer, const std::atomic<bool>& quit, DevicePort& port);
+
 std::unique_ptr<Output> make_null_output();
 std::unique_ptr<Output> make_wav_output(const std::string& path);
 // Windows: WASAPI shared mode on the default render device. `silent` (a test mode) mutes the
