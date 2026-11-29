@@ -1,0 +1,315 @@
+"""Builds T2D's code from Rewind-recovered IL into a GameAssembly.dll that radical.exe can run on PC.
+
+    python -I tools/recovered/build.py [--arch x64|x86] [--config Release|Master] [stage ...]
+
+Stages, in order (all of them when none is named):
+
+    recover   Rewind (the T2D port's fork and its 6000.0.60f1 signature library) decompiles the shipped
+              GameAssembly.dll and global-metadata.dat into work/recovered/rewind. --rewind-output <dir>
+              takes an existing output instead (the port's work/recover/assemblies, made the same way).
+    repair    The T2D port's repair engine on Rewind's IL as Rewind wrote it, with no 2018.2 retargeting:
+              the port's rules and family patterns on Assembly-CSharp, the family patterns on InControl
+              and Steamworks, and this repo's own rules (tools/recovered/rules) on all three. Writes
+              work/recovered/il and the gap lists (gaps-<assembly>.txt, method and marker count).
+    link      UnityLinker 6000.0.60f1 on the three assemblies, against the IL2CPP Windows player's own
+              engine modules and the unityaot-win32 class libraries, into work/recovered/<arch>/linked.
+    il2cpp    il2cpp.exe 6000.0.60f1 converts and compiles (Bee, with the installed MSVC) for
+              WindowsDesktop <arch>, null and bounds checks on as the editor sets them.
+    package   work/recovered-build/<arch>: GameAssembly.dll, baselib.dll (the player's, which is
+              byte-identical to the game's), Data/il2cpp_data/{Metadata,Resources}, and the map files.
+
+Then run it with the user's own game data:
+
+    RADICAL_WINDOW=hidden RADICAL_AUDIO=null build/radical.exe --game "<T2D folder>" \
+        --game-assembly work/recovered-build/x64/GameAssembly.dll \
+        --il2cpp-data work/recovered-build/x64/Data/il2cpp_data --frames 600
+
+Nothing is written outside this repo's work/. The T2D port (MIT) is only read: its Rewind build, its
+signature library, its repair engine's sources (compiled here into work/recovered/bin) and its Unity
+6000.0.60f1 extraction. Paths: --port (default ../t2d-no-fate-vita next to this repo, or RADICAL_T2D_PORT),
+--unity (default <port>/tools/external/unity-6000.0.60f1/Editor/Data), --game (default Steam's folder).
+
+Two quirks of this machine, handled as the port's tools/assess/sigtest/build_sigtest.py does: Bee runs each
+compile through "cmd.exe /c" whose AutoRun calls doskey, so il2cpp runs in a folder holding a no-op
+doskey.cmd; and NoDefaultCurrentDirectoryInExePath is dropped from its environment.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+WORK = REPO / "work"
+STEAM_GAME = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Terminator 2D NO FATE")
+GAME_ASSEMBLIES = ["Assembly-CSharp", "InControl", "Steamworks"]
+STAGES = ["recover", "repair", "link", "il2cpp", "package"]
+
+
+def default_port():
+    env = os.environ.get("RADICAL_T2D_PORT")
+    if env:
+        return Path(env)
+    # The repo may be a worktree under <projects>/radical/.claude/worktrees/<name>.
+    for parent in REPO.parents:
+        cand = parent / "t2d-no-fate-vita"
+        if cand.is_dir():
+            return cand
+    return REPO.parent / "t2d-no-fate-vita"
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def run(cmd, cwd=None, env=None, out=None, ok=(0,)):
+    """Runs cmd; exits unless its code is in ok (ok=None: returns any code)."""
+    cmd = [str(c) for c in cmd]
+    log(f"> {Path(cmd[0]).name} {' '.join(cmd[1:4])}{' ...' if len(cmd) > 4 else ''}" + (f"  (log {out})" if out else ""))
+    t = time.time()
+    if out:
+        with open(out, "w", encoding="utf-8", errors="replace") as f:
+            rc = subprocess.run(cmd, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+    else:
+        rc = subprocess.run(cmd, cwd=cwd, env=env).returncode
+    if ok is not None and rc not in ok:
+        sys.exit(f"exit {rc}: {cmd[0]}" + (f" (log: {out})" if out else ""))
+    log(f"  {time.time() - t:.1f} s")
+    return rc
+
+
+def inside_work(p):
+    p = Path(p).resolve()
+    if WORK.resolve() not in p.parents:
+        sys.exit(f"refusing to write {p}: outside {WORK}")
+    return p
+
+
+def fresh(p):
+    p = inside_work(p)
+    if p.exists():
+        shutil.rmtree(p)
+    p.mkdir(parents=True)
+    return p
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class Paths:
+    def __init__(self, a):
+        self.port = Path(a.port).resolve()
+        self.unity = Path(a.unity).resolve() if a.unity else self.port / "tools/external/unity-6000.0.60f1/Editor/Data"
+        self.game = Path(a.game).resolve()
+        self.arch = a.arch
+        self.config = a.config
+        self.root = WORK / "recovered"
+        self.rewind_out = self.root / "rewind"
+        self.il = self.root / "il"
+        self.bin = self.root / "bin"
+        self.arch_dir = self.root / f"{a.arch}-{a.config.lower()}"
+        self.linked = self.arch_dir / "linked"
+        self.il2cpp_out = self.arch_dir / "il2cpp"
+        self.package = WORK / "recovered-build" / (a.arch if a.config == "Release" else f"{a.arch}-{a.config.lower()}")
+        self.bcl = self.unity / "MonoBleedingEdge/lib/mono/unityaot-win32"
+        players = self.unity / "PlaybackEngines/windowsstandalonesupport/Variations"
+        self.engine_managed = players / "il2cpp/Managed"
+        self.variation = players / ("win64_player_nondevelopment_il2cpp" if a.arch == "x64" else "win32_player_nondevelopment_il2cpp")
+        self.deploy = self.unity / "il2cpp/build/deploy"
+        self.rewind_exe = self.port / "tools/external/rewind/src/Rewind.Cli/bin/Release/net10.0/rewind.exe"
+        self.signatures = self.port / "tools/rewind/signatures/unity-6000.0.60f1-windows-x64.sig"
+        self.repairs_src = self.port / "tools/downgrade/repairs"
+        self.cecil = self.port / "tools/external/mono.cecil-0.10.0-beta6/Mono.Cecil.dll"
+        self.gate = self.root / "gate.txt"
+        self.csc = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
+
+
+# --- recover --------------------------------------------------------------------------------------
+
+def stage_recover(p, a):
+    if a.rewind_output:
+        src = Path(a.rewind_output).resolve()
+        missing = [n for n in GAME_ASSEMBLIES if not (src / f"{n}.dll").is_file()]
+        if missing:
+            sys.exit(f"{src} lacks {', '.join(missing)}")
+        dst = fresh(p.rewind_out / "assemblies")
+        for f in src.glob("*.dll"):
+            shutil.copy2(f, dst)
+        (p.rewind_out / "source.txt").write_text(f"copied from {src}\n")
+        log(f"recover: copied Rewind's output from {src}")
+        return
+    if not p.rewind_exe.is_file():
+        sys.exit(f"no Rewind at {p.rewind_exe} (the T2D port's setup builds it)")
+    out = fresh(p.rewind_out)
+    run([p.rewind_exe, "decompile", p.game, "-o", out, "--no-source", "--signatures", p.signatures],
+        out=p.root / "rewind.log")
+    if not all((out / "assemblies" / f"{n}.dll").is_file() for n in GAME_ASSEMBLIES):
+        sys.exit(f"Rewind wrote no game assemblies into {out / 'assemblies'}; see {p.root / 'rewind.log'}")
+
+
+# --- repair ---------------------------------------------------------------------------------------
+
+def build_repairs(p):
+    """The port's engine (Engine, Edit, IL, Support, Expr, KnownBits, Patterns), the port's rules, this repo's
+    rules and this repo's driver, compiled as the port's build.sh does (the .NET Framework's csc, C# 5,
+    Mono.Cecil 0.10.0-beta6). The port's own driver (RepairsMain.cs) is left out: ours picks the rules per
+    assembly."""
+    out = inside_work(p.bin / "RecoveredRepairs")
+    out.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(p.cecil, out)
+    src = [p.repairs_src / f"{n}.cs" for n in ("Engine", "Edit", "IL", "Support", "Expr", "KnownBits", "Patterns")]
+    src += sorted((p.repairs_src / "rules").glob("*.cs"))
+    src += sorted((HERE / "rules").glob("*.cs"))
+    src += [HERE / "repairs" / n for n in ("RecoveredRepairs.cs", "StructBits.cs", "Typing.cs", "Delegates.cs", "ArrayStores.cs", "Gate.cs")]
+    exe = out / "RecoveredRepairs.exe"
+    run([p.csc, "-nologo", "-langversion:5", "-debug:pdbonly", f"-out:{exe}", f"-r:{p.cecil}", *src],
+        out=p.root / "repairs-build.log")
+    # ILDump: a method's IL, for reading a gap or a divergence against the native code.
+    engine = [f for f in src if f.parent == p.repairs_src]
+    run([p.csc, "-nologo", "-langversion:5", f"-out:{out / 'ILDump.exe'}", f"-r:{p.cecil}", *engine,
+         HERE / "repairs" / "ILDump.cs", *sorted((p.repairs_src / "rules").glob("*.cs"))], out=p.root / "ildump-build.log")
+    return exe
+
+
+def stage_repair(p, a):
+    exe = build_repairs(p)
+    src = p.rewind_out / "assemblies"
+    il = fresh(p.il)
+    for f in src.glob("*.dll"):
+        shutil.copy2(f, il)
+    report = []
+    for name in GAME_ASSEMBLIES:
+        before = p.root / f"gaps-{name}-rewind.txt"
+        after = p.root / f"gaps-{name}.txt"
+        run([exe, "gaps", src / f"{name}.dll", before], out=p.root / f"gaps-{name}-rewind.log")
+        run([exe, "apply", name, src / f"{name}.dll", il / f"{name}.dll", p.gate], out=p.root / f"repair-{name}.log")
+        run([exe, "gaps", il / f"{name}.dll", after], out=p.root / f"gaps-{name}.log")
+        count = lambda path: [l.split("\t") for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        b, c = count(before), count(after)
+        gated = [l[len("GATED "):] for l in (p.root / f"repair-{name}.log").read_text(encoding="utf-8").splitlines() if l.startswith("GATED ")]
+        (p.root / f"gated-{name}.txt").write_text("".join(g + "\n" for g in gated), encoding="utf-8")
+        line = (f"{name}: Rewind {len(b)} gap methods, {sum(int(x[1]) for x in b)} markers; "
+                f"repaired {len(c)} gap methods, {sum(int(x[1]) for x in c)} markers; {len(gated)} methods gated")
+        report.append(line)
+        log("  " + line)
+    (p.root / "gaps-summary.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
+
+
+# --- link -----------------------------------------------------------------------------------------
+
+def stage_link(p, a):
+    game = fresh(p.arch_dir / "input")
+    for n in GAME_ASSEMBLIES:
+        shutil.copy2(p.il / f"{n}.dll", game)
+    linked = fresh(p.linked)
+    search = ",".join(str(d) for d in (game, p.engine_managed, p.bcl, p.bcl / "Facades"))
+    cmd = [p.deploy / "UnityLinker.exe", f"--search-directory={search}", f"--out={linked}"]
+    cmd += [f"--include-unity-root-assembly={game / (n + '.dll')}" for n in GAME_ASSEMBLIES]
+    cmd += ["--rule-set=Minimal", "--core-action=link", "--dotnetprofile=unityaot-win32", "--dotnetruntime=il2cpp",
+            "--platform=WindowsDesktop", f"--architecture={a.arch}",
+            f"--descriptor-directory={p.unity / 'il2cpp/LinkerDescriptors'}", "--strip-security", "--i18n=none"]
+    run(cmd, out=p.arch_dir / "unitylinker.log")
+    log(f"  {len(list(linked.glob('*.dll')))} assemblies in {linked}")
+
+
+# --- il2cpp ---------------------------------------------------------------------------------------
+
+def stage_il2cpp(p, a):
+    out = inside_work(p.il2cpp_out)
+    out.mkdir(parents=True, exist_ok=True)
+    for sub in ("cpp", "Data", "symbols", "build"):
+        if (out / sub).exists():
+            shutil.rmtree(out / sub)
+    (out / "doskey.cmd").write_bytes(b"@rem No-op stand-in for doskey, which the cmd AutoRun calls (see build.py).\r\n@exit /b 0\r\n")
+    env = {k: v for k, v in os.environ.items() if k.lower() != "nodefaultcurrentdirectoryinexepath"}
+    configuration = {"Release": "Release", "Master": "ReleasePlus"}[a.config]
+    cmd = [p.deploy / "il2cpp.exe", "--convert-to-cpp", "--compile-cpp", f"--directory={p.linked}",
+           f"--generatedcppdir={out / 'cpp'}", f"--data-folder={out / 'Data'}", f"--symbols-folder={out / 'symbols'}",
+           f"--outputpath={out / 'build/GameAssembly.dll'}", f"--cachedirectory={out / 'cache'}",
+           "--platform=WindowsDesktop", f"--architecture={a.arch}", f"--configuration={configuration}",
+           f"--baselib-directory={p.variation}", "--incremental-g-c-time-slice=3",
+           "--emit-null-checks", "--enable-array-bounds-check", "--dotnetprofile=unityaot-win32"]
+    for attempt in range(1, 9):
+        rc = run(cmd, cwd=out, env=env, out=p.arch_dir / "il2cpp.log", ok=None)
+        if rc == 0:
+            return
+        # C++ the compiler rejects: gate those methods (Gate.cs), then repair, link and convert again. The
+        # compiler stops after 100 errors in a file, so this can take a few rounds.
+        sys.path.insert(0, str(HERE))
+        import cpp_errors
+        found = cpp_errors.scan(p.arch_dir / "il2cpp.log")
+        known = set(p.gate.read_text(encoding="utf-8").splitlines()) if p.gate.is_file() else set()
+        new = [f"{stem}\t{name}" for (stem, name) in found if f"{stem}\t{name}" not in known and name != "?"]
+        if not new:
+            sys.exit(f"il2cpp failed (exit {rc}) with no new C++ errors to gate; see {p.arch_dir / 'il2cpp.log'}")
+        with open(p.gate, "a", encoding="utf-8") as f:
+            f.writelines(line + "\n" for line in new)
+        log(f"  round {attempt}: {len(new)} more methods to gate ({p.gate}); repairing and linking again")
+        stage_repair(p, a)
+        stage_link(p, a)
+    sys.exit("il2cpp still fails after 8 rounds of gating")
+
+
+# --- package --------------------------------------------------------------------------------------
+
+def stage_package(p, a):
+    built = p.il2cpp_out / "build"
+    dst = fresh(p.package)
+    shutil.copy2(built / "GameAssembly.dll", dst)
+    for extra in ("GameAssembly.pdb", "GameAssembly.map"):
+        if (built / extra).is_file():
+            shutil.copy2(built / extra, dst)
+    shutil.copy2(p.variation / "baselib.dll", dst)
+    data = dst / "Data" / "il2cpp_data"
+    shutil.copytree(p.il2cpp_out / "Data" / "Metadata", data / "Metadata")
+    if (p.il2cpp_out / "Data" / "Resources").is_dir():
+        shutil.copytree(p.il2cpp_out / "Data" / "Resources", data / "Resources")
+    if (p.il2cpp_out / "symbols").is_dir():
+        shutil.copytree(p.il2cpp_out / "symbols", dst / "symbols")
+    info = {
+        "arch": a.arch,
+        "config": a.config,
+        "GameAssembly.dll": sha256(dst / "GameAssembly.dll"),
+        "global-metadata.dat": sha256(data / "Metadata" / "global-metadata.dat"),
+        "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines() if (p.root / "gaps-summary.txt").is_file() else [],
+    }
+    (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    log(f"package: {dst}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("stages", nargs="*", choices=STAGES + [[]], default=[])
+    ap.add_argument("--arch", choices=["x64", "x86"], default="x64")
+    ap.add_argument("--config", choices=["Release", "Master"], default="Release")
+    ap.add_argument("--port", default=str(default_port()))
+    ap.add_argument("--unity")
+    ap.add_argument("--game", default=str(STEAM_GAME))
+    ap.add_argument("--rewind-output", help="use this Rewind output (an assemblies folder) instead of running Rewind")
+    a = ap.parse_args()
+    stages = a.stages or STAGES
+    p = Paths(a)
+    # A repair run starts the compile gate afresh: a rule may have made a gated method compile.
+    if "repair" in stages and p.gate.is_file():
+        p.gate.unlink()
+    WORK.mkdir(exist_ok=True)
+    p.root.mkdir(parents=True, exist_ok=True)
+    for s in STAGES:
+        if s in stages:
+            log(f"== {s}")
+            globals()[f"stage_{s}"](p, a)
+
+
+if __name__ == "__main__":
+    main()
