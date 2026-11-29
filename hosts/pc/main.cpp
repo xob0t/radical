@@ -20,7 +20,8 @@
 // --frames N stops after N frames; without it (or with 0) the game runs until it quits or its
 // window is closed. Exit codes: 0 the run ended normally; 1 a runtime error (no game data or
 // scene, a failed probe, or the player suspended with nothing able to give focus back);
-// 2 bad command-line arguments or a bad RADICAL_INPUT_SCRIPT; 3 a native crash.
+// 2 bad command-line arguments, a path (argument or variable above) that can't be resolved or
+// set, or a bad RADICAL_INPUT_SCRIPT; 3 a native crash.
 #include <windows.h>
 
 #include <cstdio>
@@ -28,6 +29,7 @@
 #include <cwchar>
 #include <deque>
 #include <string>
+#include <vector>
 
 #include "assets/assets.h"
 #include "assets/settings.h"
@@ -53,12 +55,19 @@ std::string narrow(const std::wstring& w) {
     return s;
 }
 
-std::wstring full_path(const std::wstring& p) {
-    wchar_t buf[MAX_PATH * 4];
-    DWORD n = GetFullPathNameW(p.c_str(), DWORD(std::size(buf)), buf, nullptr);
-    std::wstring out = n ? std::wstring(buf, n) : p;
-    while (out.size() > 3 && (out.back() == L'\\' || out.back() == L'/')) out.pop_back();
-    return out;
+// Makes `p` absolute against the current directory, without trailing separators (a drive root
+// keeps its own). GetFullPathNameW is asked for the size first, then fills a heap buffer of that
+// size. False if either call fails, with `out` untouched.
+bool full_path(const std::wstring& p, std::wstring& out) {
+    DWORD need = GetFullPathNameW(p.c_str(), 0, nullptr, nullptr);
+    if (need == 0) return false;
+    std::vector<wchar_t> buf(need);
+    DWORD n = GetFullPathNameW(p.c_str(), need, buf.data(), nullptr);
+    if (n == 0 || n >= need) return false;  // failed, or the result no longer fits
+    std::wstring r(buf.data(), n);
+    while (r.size() > 3 && (r.back() == L'\\' || r.back() == L'/')) r.pop_back();
+    out = std::move(r);
+    return true;
 }
 
 bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
@@ -303,15 +312,28 @@ void run_engine_managed_init() {
 
 // Makes a path-valued environment variable absolute against the current (launch) directory, so it
 // still names the same file after the host enters <work>/run. `prefix` is a value prefix that is
-// not part of the path ("wav:" in RADICAL_AUDIO); values without it are left alone.
-void absolutize_env(const wchar_t* name, const wchar_t* prefix = L"") {
+// not part of the path ("wav:" in RADICAL_AUDIO); values without it are left alone. Returns false,
+// after saying why on stderr, if the path can't be resolved or the variable can't be set.
+bool absolutize_env(const wchar_t* name, const wchar_t* prefix = L"") {
     const wchar_t* v = _wgetenv(name);
-    if (!v || !*v) return;
+    if (!v || !*v) return true;
     std::wstring value = v;
     const size_t n = std::wcslen(prefix);
-    if (value.compare(0, n, prefix) != 0 || value.size() == n) return;
-    std::wstring resolved = std::wstring(prefix) + full_path(value.substr(n));
-    if (resolved != value) _wputenv_s(name, resolved.c_str());
+    if (value.compare(0, n, prefix) != 0 || value.size() == n) return true;
+    std::wstring path;
+    if (!full_path(value.substr(n), path)) {
+        std::fprintf(stderr, "cannot resolve %s=%s: GetFullPathName failed (%lu)\n", narrow(name).c_str(),
+                     narrow(value).c_str(), GetLastError());
+        return false;
+    }
+    std::wstring resolved = std::wstring(prefix) + path;
+    if (resolved == value) return true;
+    if (errno_t e = _wputenv_s(name, resolved.c_str())) {
+        std::fprintf(stderr, "cannot set %s=%s: _wputenv_s failed (%d)\n", narrow(name).c_str(),
+                     narrow(resolved).c_str(), int(e));
+        return false;
+    }
+    return true;
 }
 
 void usage() {
@@ -349,21 +371,30 @@ int wmain(int argc, wchar_t** argv) {
         usage();
         return 2;
     }
-    game_dir = full_path(game_dir);
-    if (!dump_path.empty()) dump_path = full_path(dump_path);
+    // Every path is resolved against the launch directory before the chdir below. One that can't be
+    // resolved stops the run here (exit 2) rather than meaning something else after the chdir.
+    auto resolve = [](const char* what, std::wstring& p) {
+        if (full_path(p, p)) return true;
+        std::fprintf(stderr, "cannot resolve %s %s: GetFullPathName failed (%lu)\n", what, narrow(p).c_str(),
+                     GetLastError());
+        return false;
+    };
+    if (!resolve("--game", game_dir)) return 2;
+    if (!dump_path.empty() && !resolve("--dump-icalls", dump_path)) return 2;
     if (work_dir.empty()) {
         wchar_t exe[MAX_PATH];
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring e = exe;
         work_dir = e.substr(0, e.find_last_of(L"\\/")) + L"\\..\\work";
     }
-    work_dir = full_path(work_dir);
-    schema_dir = full_path(schema_dir.empty() ? work_dir + L"\\typetrees" : schema_dir);
+    if (!resolve("--work", work_dir)) return 2;
+    if (schema_dir.empty()) schema_dir = work_dir + L"\\typetrees";
+    if (!resolve("--schemas", schema_dir)) return 2;
     const std::wstring run_dir = work_dir + L"\\run";
     const std::wstring sandbox_dir = work_dir + L"\\sandbox";
-    absolutize_env(L"RADICAL_INPUT_SCRIPT");
-    absolutize_env(L"RADICAL_RENDER_PROBE_DIR");
-    absolutize_env(L"RADICAL_AUDIO", L"wav:");
+    if (!absolutize_env(L"RADICAL_INPUT_SCRIPT") || !absolutize_env(L"RADICAL_RENDER_PROBE_DIR") ||
+        !absolutize_env(L"RADICAL_AUDIO", L"wav:"))
+        return 2;
     CreateDirectoryW(work_dir.c_str(), nullptr);
     CreateDirectoryW(run_dir.c_str(), nullptr);
     CreateDirectoryW(sandbox_dir.c_str(), nullptr);
