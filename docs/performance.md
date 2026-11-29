@@ -90,3 +90,53 @@ Before the DXBC check, only matrices with power-of-two scales were moved to worl
 | Frame 0 / frame 100 end | 706 / 2,911 ms | 685 / 2,775 ms |
 
 Over all 19 levels (14,400 frames of play), frame CPU p50 is 0.23 to 0.41 ms, against 1.52 to 1.82 ms on main.
+
+## Start-up and LoadImage
+
+`render/load-image`. The same sampler on start-up:
+
+- **Frames 49 to 60** (160 to 275 ms each on main) are T2D's twelve `ImageConversion.LoadImage` calls on its 4096×4096 atlas PNGs, one a frame. On main about 75% of those frames was stb_image's inflate and Paeth filter and most of the rest copies: stb's buffer into a vector, then a flipped copy into the texture's zero-filled pixels. The 930 audio loads aren't in them, and the game's own code and GC were under 1% of their samples.
+- **Frame 0** (about 700 ms) is mostly not ours in the profile: process and IL2CPP start-up, GameAssembly's file reads, device enumeration, the window and the D3D11 device (about a third of the samples have no Radical frame on the stack at all). Ours in it: one LoadImage, making the 154,000 meshes (blob interning, RecalculateNormals, bounds, the objects), loading resources and audio clips. The game's own code (samples ending in GameAssembly under UnityMain.Start) is about 9%.
+
+PNGs now decode through Wuffs into one buffer, copied once (flipped) into memory that isn't zero-filled first; JPEG and any PNG Wuffs refuses still go through stb_image. Both decoders give byte-identical RGBA on all 13 of T2D's PNGs.
+
+| | object tables | LoadImage |
+|---|---|---|
+| Frame 0 ends | 685 ms | 628 ms |
+| Frame 100 ends | 2,775 ms | 1,815 ms |
+| Frames over 50 ms, added up | 2,062 ms | 1,160 ms |
+| A 101-frame run, process start to exit | 2,844 ms | 1,880 ms |
+
+## All of it against main
+
+All 19 levels (14,400 frames of play, a screenshot every 400 frames) and the level-1 input script (`t2d-level1-pause.txt`, a screenshot every 100 frames), main's build against the final one:
+
+- screenshots: 1,406 of 1,406 byte-identical in the levels, 64 of 64 in the level-1 script;
+- every run exits 0 with no managed exception, no icall stub and no warning or error line apart from the 38 known start-up ones;
+- `--probe all`: 92 passed (64 before, plus the 28 `mesh` checks); the render probe: 14 passed, its five images byte-identical.
+
+| | main | final |
+|---|---|---|
+| Frame CPU p50 in play, 19 levels | 1.52–1.82 ms | 0.23–0.41 ms |
+| Frame CPU p99 in play, 19 levels | 3.41–9.28 ms | 1.73–5.39 ms |
+| Device draws per frame, 19 levels | 33–208 (a DrawMesh each, plus the Blit) | 21–50 |
+| Mesh heap | 138.76 MiB | 35.43 MiB |
+| Object tables | 14.11 MiB | 8.05 MiB |
+| Device buffers | one pair per mesh drawn (up to 1,350 + 1,349) | 3 vertex + 2 index |
+| Frame 100 ends | 2,927 ms | 1,815 ms |
+
+## What still dominates memory for the Vita
+
+From the final build's mem line, the same in every level:
+
+| | |
+|---|---|
+| Texture2D on the device | 769.4 MiB: the twelve 4096² RGBA32 atlases and one more. Needs the old port's frame-level repack before anything else matters |
+| A LoadImage in progress | two to three image-sized buffers for a moment (64 MiB each for a 4096² atlas) on top of the textures, before this work and after it |
+| GC heap | 32.5 MiB (used 20 to 23.5). Each Mesh also has a managed wrapper and a GC handle there |
+| Mesh objects and data | 35.4 MiB: 25.9 MiB of 176-byte objects, 9.6 MiB of shared blobs |
+| RenderTextures | 16.2 MiB |
+| Object tables | 8.1 MiB |
+| Device geometry | a 2 MiB pool (about 1,000 blobs uploaded) and 5 MiB of batch rings, which could be far smaller (28 KiB a frame at most) |
+
+Of a Mesh object's 176 heap bytes, 72 are the Object base (a 32-byte std::string name, a GC handle, the managed class); a compact name alone would save about 24 bytes on each of the 155,000 objects.
