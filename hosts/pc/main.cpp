@@ -1,12 +1,21 @@
 // radical.exe: runs a Unity IL2CPP game's own GameAssembly.dll without Unity's player.
 //
 //   radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]
-//           [--schemas <dir>] [--hand-scene] [--probe <names>] [-- ...]
+//           [--schemas <dir>] [--hand-scene] [--probe <names>]
+//           [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>] [-- ...]
+//
+// --game-assembly runs that GameAssembly.dll instead of the game's own (<game>/GameAssembly.dll), with
+// the il2cpp_data folder it was built with (Metadata/global-metadata.dat, Resources/) from --il2cpp-data
+// instead of <game>/<name>_Data/il2cpp_data. The game data (scenes, assets, settings) is still the
+// game's. That is how a build of the game's code from recovered IL (tools/recovered/build.py) runs
+// against the user's own data. The DLL's own folder is searched first for its imports (baselib.dll).
+// --plugins is the folder P/Invoke libraries are looked up in, instead of <game>/<name>_Data/Plugins/x86_64.
 //
 // Everything after "--" is ignored, so radical can stand in a Steam launch option
 // ("<path>/radical.exe" --game "<game dir>" -- %command%) and run as the Steam-launched game.
 //
-// Relative paths in --game, --work, --schemas, --dump-icalls, RADICAL_INPUT_SCRIPT,
+// Relative paths in --game, --work, --schemas, --dump-icalls, --game-assembly, --il2cpp-data, --plugins,
+// RADICAL_ICALL_TRACE, RADICAL_INPUT_SCRIPT,
 // RADICAL_RENDER_PROBE_DIR, RADICAL_AUDIO=wav:<path> and RADICAL_TEST_CALLS are resolved against the directory
 // radical was launched from, before it changes directory.
 //
@@ -279,6 +288,7 @@ LONG WINAPI unhandled(EXCEPTION_POINTERS* info) {
     RERROR("native", "UNHANDLED %s", text.c_str());
     report::note_crash(text);
     if (!g_report_path.empty()) report::write(g_report_path);
+    icalls::trace_close();
     log_close();
     TerminateProcess(GetCurrentProcess(), 3);
     return EXCEPTION_EXECUTE_HANDLER;
@@ -340,6 +350,7 @@ void usage() {
     std::fprintf(stderr,
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
                  "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,settings,prefs,fields,input,testcalls]\n"
+                 "               [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>]\n"
                  "  --frames N   stop after N frames; default 0: run until the game quits or the window is closed\n"
                  "exit codes: 0 normal end; 1 runtime error (no game data or scene, a failed probe, suspended with\n"
                  "            nothing able to give focus back); 2 bad arguments or input script; 3 native crash\n");
@@ -348,7 +359,7 @@ void usage() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    std::wstring game_dir, dump_path, work_dir, schema_dir, probe;
+    std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir;
     int frames = 0;  // no limit
     bool ignore_quit = false, hand_scene = false;
     for (int i = 1; i < argc; i++) {
@@ -361,6 +372,9 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--schemas" && i + 1 < argc) schema_dir = argv[++i];
         else if (a == L"--hand-scene") hand_scene = true;
         else if (a == L"--probe" && i + 1 < argc) probe = argv[++i];
+        else if (a == L"--game-assembly" && i + 1 < argc) game_assembly = argv[++i];
+        else if (a == L"--il2cpp-data" && i + 1 < argc) il2cpp_data_dir = argv[++i];
+        else if (a == L"--plugins" && i + 1 < argc) plugins_dir = argv[++i];
         else if (a == L"--") break;  // the rest is ignored (e.g. Steam's %command%)
         else {
             usage();
@@ -381,6 +395,18 @@ int wmain(int argc, wchar_t** argv) {
     };
     if (!resolve("--game", game_dir)) return 2;
     if (!dump_path.empty() && !resolve("--dump-icalls", dump_path)) return 2;
+    if (!game_assembly.empty() && !resolve("--game-assembly", game_assembly)) return 2;
+    if (!il2cpp_data_dir.empty() && !resolve("--il2cpp-data", il2cpp_data_dir)) return 2;
+    if (!plugins_dir.empty() && !resolve("--plugins", plugins_dir)) return 2;
+    // Code built from other IL needs the metadata built with it: the two go together.
+    if (game_assembly.empty() != il2cpp_data_dir.empty()) {
+        std::fprintf(stderr, "--game-assembly and --il2cpp-data go together\n");
+        return 2;
+    }
+    if (!il2cpp_data_dir.empty() && !exists(il2cpp_data_dir + L"\\Metadata\\global-metadata.dat")) {
+        std::fprintf(stderr, "no Metadata\\global-metadata.dat in --il2cpp-data %s\n", narrow(il2cpp_data_dir).c_str());
+        return 2;
+    }
     if (work_dir.empty()) {
         wchar_t exe[MAX_PATH];
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -393,7 +419,8 @@ int wmain(int argc, wchar_t** argv) {
     const std::wstring run_dir = work_dir + L"\\run";
     const std::wstring sandbox_dir = work_dir + L"\\sandbox";
     if (!absolutize_env(L"RADICAL_INPUT_SCRIPT") || !absolutize_env(L"RADICAL_RENDER_PROBE_DIR") ||
-        !absolutize_env(L"RADICAL_AUDIO", L"wav:") || !absolutize_env(L"RADICAL_TEST_CALLS"))
+        !absolutize_env(L"RADICAL_AUDIO", L"wav:") || !absolutize_env(L"RADICAL_TEST_CALLS") ||
+        !absolutize_env(L"RADICAL_ICALL_TRACE"))
         return 2;
     CreateDirectoryW(work_dir.c_str(), nullptr);
     CreateDirectoryW(run_dir.c_str(), nullptr);
@@ -430,17 +457,18 @@ int wmain(int argc, wchar_t** argv) {
         RERROR("host", "no *_Data folder in %s", narrow(game_dir).c_str());
         return 1;
     }
-    g_plugins_dir = data_dir + L"\\Plugins\\x86_64";
+    g_plugins_dir = plugins_dir.empty() ? data_dir + L"\\Plugins\\x86_64" : plugins_dir;
     RLOG("host", "game %s", narrow(game_dir).c_str());
     RLOG("host", "data %s", narrow(data_dir).c_str());
     RLOG("host", "work %s", narrow(work_dir).c_str());
+    RLOG("host", "plugins %s", narrow(g_plugins_dir).c_str());
 
     // The game data: settings now, scenes and assets once managed code is up.
     if (!assets::open(forward_slashes(narrow(data_dir)), forward_slashes(narrow(schema_dir))))
         RERROR("host", "game data not readable: running without it (the hand-built level0)");
     const assets::Settings& settings = assets::settings();
 
-    const std::wstring ga_path = game_dir + L"\\GameAssembly.dll";
+    const std::wstring ga_path = game_assembly.empty() ? game_dir + L"\\GameAssembly.dll" : game_assembly;
     g_game_assembly = LoadLibraryExW(ga_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!g_game_assembly) {
         RERROR("host", "LoadLibrary %s failed: %lu", narrow(ga_path).c_str(), GetLastError());
@@ -465,7 +493,8 @@ int wmain(int argc, wchar_t** argv) {
     if (!il2cpp::load(resolve_export, nullptr)) return 1;
 
     const std::string data_u8 = narrow(data_dir);
-    const std::string il2cpp_data = data_u8 + "\\il2cpp_data";
+    const std::string il2cpp_data = il2cpp_data_dir.empty() ? data_u8 + "\\il2cpp_data" : narrow(il2cpp_data_dir);
+    RLOG("host", "GameAssembly %s; il2cpp_data %s", narrow(ga_path).c_str(), il2cpp_data.c_str());
     il2cpp::il2cpp_set_data_dir(il2cpp_data.c_str());
     il2cpp::il2cpp_set_config_dir((il2cpp_data + "\\etc").c_str());
     const std::string exe_u8 = narrow(exe_path);
@@ -488,6 +517,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     if (!dump_path.empty()) icalls::dump_names(narrow(dump_path).c_str());
+    icalls::trace_init();
 
     player::state.data_path = forward_slashes(data_u8);
     {
@@ -519,6 +549,7 @@ int wmain(int argc, wchar_t** argv) {
     options.sandbox_dir = narrow(sandbox_dir);
     options.report_path = g_report_path;
     int rc = player::run(options);
+    icalls::trace_close();
     log_close();
     // Steam, InControl and the GC own threads we do not shut down; leave without unloading.
     std::fflush(stdout);
