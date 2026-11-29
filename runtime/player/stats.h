@@ -7,7 +7,9 @@
 //       whole frame
 //   mem   private P MiB, working set W MiB, GC heap H MiB (used U MiB); live objects by class;
 //         texture bytes on the CPU and the device, mesh bytes
-// and at the end of the run one "stats run" line over every frame after the first 10.
+// and at the end of the run one "stats run" line over every frame after the first 10. Frames
+// slower than 50 ms get a "slow frame" line (the first 200) with the GC's used size before and
+// after, which shows whether a collection ran in them.
 #pragma once
 
 namespace radical::player::stats {

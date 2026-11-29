@@ -24,6 +24,10 @@ constexpr int kSkipFrames = 10;  // start-up frames left out of the whole-run fi
 std::vector<float> g_window;  // work ms of the current window
 std::vector<float> g_all;     // work ms of every frame after kSkipFrames
 int g_window_first = -1;
+int64_t g_last_gc_used = -1;
+int g_slow_logged = 0;
+constexpr float kSlowMs = 50.0f;  // frames slower than this get their own line
+constexpr int kSlowLines = 200;   // at most this many
 
 double mib(double bytes) { return bytes / (1024.0 * 1024.0); }
 
@@ -98,6 +102,14 @@ void log_memory(const char* when) {
 
 void frame_end(int frame, double work_seconds) {
     float ms = float(work_seconds * 1000.0);
+    // A slow frame with the GC's used bytes before and after: a drop means a collection ran.
+    int64_t gc_used = il2cpp::il2cpp_gc_get_used_size ? il2cpp::il2cpp_gc_get_used_size() : -1;
+    if (ms >= kSlowMs && frame > 0 && g_slow_logged < kSlowLines) {
+        g_slow_logged++;
+        RLOG("stats", "slow frame %d: %.1f ms; GC used %.1f to %.1f MiB%s", frame, ms, mib(double(g_last_gc_used)),
+             mib(double(gc_used)), gc_used < g_last_gc_used ? " (a collection ran)" : "");
+    }
+    g_last_gc_used = gc_used;
     if (g_window_first < 0) g_window_first = frame;
     g_window.push_back(ms);
     if (frame >= kSkipFrames) g_all.push_back(ms);
