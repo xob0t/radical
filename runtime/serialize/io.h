@@ -34,6 +34,10 @@ public:
     std::unique_ptr<IFile> open(const std::string& path) override;
 };
 
+// The platform's own file system, for the engine's reads of the game's data: StdFileSystem on
+// PC, sceIo on the Vita (io_vita.cpp: positioned reads with 64-bit offsets, no stdio buffer).
+IFileSystem& default_file_system();
+
 // A file held in memory (tests, decompressed bundle members).
 class MemoryFile : public IFile {
 public:

@@ -1,7 +1,5 @@
 #include "player/player.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -11,6 +9,7 @@
 #include "assets/settings.h"
 #include "audio/audio.h"
 #include "core/log.h"
+#include "core/platform.h"
 #include "gfx/device.h"
 #include "input/input.h"
 #include "player/report.h"
@@ -280,7 +279,7 @@ Resume wait_while_suspended(int next_frame) {
                              "script: stopping the run (exit code 1)");
             return Resume::Stuck;
         }
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+        platform::wait_for_events(50);
     }
     timing::resume();
     RLOG("player", "resumed after %.2f s suspended", state.realtime_since_startup() - since);

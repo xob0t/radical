@@ -26,6 +26,8 @@ std::vector<Image> g_images;
 
 void collect_images() {
     if (!g_images.empty()) return;
+    // No managed runtime (the Vita's engine-only probes): no classes to find.
+    if (!il2cpp::il2cpp_domain_get || !il2cpp::il2cpp_domain_get_assemblies) return;
     size_t count = 0;
     const Il2CppAssembly** assemblies = il2cpp::il2cpp_domain_get_assemblies(il2cpp::il2cpp_domain_get(), &count);
     for (size_t i = 0; i < count; i++) {

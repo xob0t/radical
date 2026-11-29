@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <strings.h>
 
 #include "core/log.h"
+#include "render/program_source.h"
 #include "render/properties.h"
 #include "render/renderer.h"
 #include "serialize/bundle.h"
@@ -121,7 +123,7 @@ int parse_queue(const std::string& q) {
 
 const std::string* find_tag(const std::map<std::string, std::string>& tags, const char* key) {
     for (auto& p : tags)
-        if (_stricmp(p.first.c_str(), key) == 0) return &p.second;
+        if (strcasecmp(p.first.c_str(), key) == 0) return &p.second;
     return nullptr;
 }
 
@@ -323,8 +325,23 @@ void merge_common(V common, const std::map<int, std::string>& names, ProgramVari
     }
 }
 
-void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, std::string>& names, const char* what,
-                StageProgram& out) {
+// The names behind a variant's slots, for backends that bind by name (gfx::ProgramLayout).
+gfx::ProgramLayout layout_of(const ProgramVariant& v) {
+    gfx::ProgramLayout l;
+    for (const CBLayout& cb : v.cbs) {
+        if (cb.slot < 0) continue;
+        for (const CBParam& cp : cb.params) {
+            int elems = std::max(1, cp.array_size);
+            int bytes = cp.matrix ? elems * std::max(1, cp.columns) * 16 : (cp.array_size > 0 ? elems * 16 : std::clamp(cp.rows, 1, 4) * 4);
+            l.constants.push_back({cp.name, cb.slot, cp.offset, std::min(bytes, std::max(0, cb.size - cp.offset))});
+        }
+    }
+    for (const TexBinding& t : v.textures) l.textures.push_back({t.name, t.slot, t.sampler_slot});
+    return l;
+}
+
+void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, std::string>& names, const std::string& shader,
+                int pass, const char* what, const std::vector<std::string>& keyword_names, StageProgram& out) {
     V tiers = prog["m_PlayerSubPrograms"];
     V param_tiers = prog["m_ParameterBlobIndices"];
     V common = prog["m_CommonParameters"];
@@ -376,18 +393,21 @@ void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, 
             uint32_t dxbc_size = 0;
             std::memcpy(&dxbc_size, dxbc + 24, 4);
             if (dxbc + dxbc_size > code + code_size) dxbc_size = uint32_t(code + code_size - dxbc);
-            if (dev) pv.program = dev->create_program(stage, dxbc, dxbc_size);
             if (params.size() > i) {
                 const uint8_t* pp;
                 size_t pn;
                 if (blob.entry(size_t(params.at(i).i()), pp, pn)) read_params(pp, pn, pv);
             }
             merge_common(common, names, pv);
+            // The device program: the DXBC itself, or (Vita) a port bound by these names.
+            ProgramKey key{shader, pass, stage, {}};
+            for (uint16_t k : pv.keywords)
+                if (k < keyword_names.size()) key.keywords.push_back(keyword_names[k]);
+            if (dev) pv.program = make_program(dev, key, dxbc, dxbc_size, layout_of(pv));
             if (stage == gfx::Stage::Vertex && pv.program) {
                 static const int32_t o2w = property_id("unity_ObjectToWorld");
-                int pos_reg = -1;
-                for (const gfx::ProgramInput& in : pv.program->inputs)
-                    if (in.semantic == gfx::Semantic::Position && in.index == 0) pos_reg = in.register_;
+                // The batcher's check reads the game's own program, whatever the device runs.
+                int pos_reg = dxbc_input_register(dxbc, dxbc_size, "POSITION", 0);
                 for (const CBLayout& cb : pv.cbs)
                     for (const CBParam& cp : cb.params)
                         if (cp.prop == o2w && cp.matrix && cp.columns == 4 && cp.offset % 16 == 0 && pos_reg >= 0 && cb.slot >= 0)
@@ -490,8 +510,10 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
             for (size_t k = 0; k < ni.size(); k++) names[int(ni.at(k)["second"].i())] = ni.at(k)["first"].s();
             if (platform_index >= 0 && pass.type == 0) {
                 std::string what = data->name + " pass " + std::to_string(pi);
-                read_stage(p["progVertex"], gfx::Stage::Vertex, blob, names, what.c_str(), pass.vs);
-                read_stage(p["progFragment"], gfx::Stage::Fragment, blob, names, what.c_str(), pass.ps);
+                read_stage(p["progVertex"], gfx::Stage::Vertex, blob, names, data->name, int(pi), what.c_str(),
+                           data->keyword_names, pass.vs);
+                read_stage(p["progFragment"], gfx::Stage::Fragment, blob, names, data->name, int(pi), what.c_str(),
+                           data->keyword_names, pass.ps);
             }
             sub.passes.push_back(std::move(pass));
         }
