@@ -84,8 +84,9 @@ public:
 enum class BufferKind : uint8_t { Vertex, Index };
 
 // How the CPU writes a buffer.
-//   Dynamic: rewritten whole and often, with update_buffer (draws submitted earlier keep the
-//            old contents).
+//   Dynamic: rewritten often. update_buffer replaces the whole contents; write_buffer streams
+//            into it: offset 0 starts the buffer over, and any other offset appends after what
+//            was written since then. Either way draws submitted earlier keep what they read.
 //   Static:  written in parts, rarely, with write_buffer. A range written must not be read by
 //            any draw the GPU hasn't finished: the caller waits for a fence (insert_fence /
 //            fence_done) inserted after the last draw that read it. So a backend whose GPU reads
@@ -110,11 +111,20 @@ struct ProgramInput {
     uint8_t components = 4;  // how many the program reads (mask width)
 };
 
+// System values a program reads, which the GPU generates per vertex or per primitive.
+enum SystemValueBits : uint32_t {
+    kReadsVertexId = 1,     // SV_VertexID
+    kReadsInstanceId = 2,   // SV_InstanceID
+    kReadsPrimitiveId = 4,  // SV_PrimitiveID
+    kReadsOtherSystemValue = 8,  // any other the GPU generates (not position, face, sample, ...)
+};
+
 class Program {
 public:
     virtual ~Program() = default;
     Stage stage = Stage::Vertex;
     std::vector<ProgramInput> inputs;  // vertex programs: the attributes they read
+    uint32_t system_values = 0;        // SystemValueBits of the generated values it reads
 };
 
 // UnityEngine.Rendering.VertexAttributeFormat.
@@ -196,8 +206,8 @@ public:
                                                   BufferUsage usage = BufferUsage::Dynamic) = 0;
     // Dynamic buffers: replaces the contents with size bytes.
     virtual void update_buffer(Buffer* b, const void* data, size_t size) = 0;
-    // Static buffers: writes size bytes at offset (see BufferUsage for the rule). False if
-    // nothing was written (the range's contents are then unchanged).
+    // Writes size bytes at offset (see BufferUsage for the rules of each kind). False if nothing
+    // was written (the range's contents are then unchanged).
     virtual bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) = 0;
     // GPU fences. insert_fence marks the point after every command submitted so far and returns
     // its number (increasing, never 0); fence_done(n) is true once the GPU has finished

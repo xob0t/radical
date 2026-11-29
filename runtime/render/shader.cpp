@@ -1,4 +1,5 @@
 #include "render/shader.h"
+#include "render/dxbc_scan.h"
 
 #include <algorithm>
 #include <cstring>
@@ -382,6 +383,17 @@ void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, 
                 if (blob.entry(size_t(params.at(i).i()), pp, pn)) read_params(pp, pn, pv);
             }
             merge_common(common, names, pv);
+            if (stage == gfx::Stage::Vertex && pv.program) {
+                static const int32_t o2w = property_id("unity_ObjectToWorld");
+                int pos_reg = -1;
+                for (const gfx::ProgramInput& in : pv.program->inputs)
+                    if (in.semantic == gfx::Semantic::Position && in.index == 0) pos_reg = in.register_;
+                for (const CBLayout& cb : pv.cbs)
+                    for (const CBParam& cp : cb.params)
+                        if (cp.prop == o2w && cp.matrix && cp.columns == 4 && cp.offset % 16 == 0 && pos_reg >= 0 && cb.slot >= 0)
+                            pv.canonical_object_transform =
+                                canonical_object_transform(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16);
+            }
             out.variants.push_back(std::move(pv));
         }
     }
@@ -491,14 +503,17 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
         if (q) data->render_queue = parse_queue(*q);
         data->ok = true;
     }
-    size_t variants = 0, passes = 0;
+    size_t variants = 0, passes = 0, vertex = 0, canonical = 0;
     for (const SubShader& s : data->subshaders)
         for (const ShaderPass& p : s.passes) {
             passes++;
             variants += p.vs.variants.size() + p.ps.variants.size();
+            vertex += p.vs.variants.size();
+            for (const ProgramVariant& v : p.vs.variants) canonical += v.canonical_object_transform;
         }
-    RLOG("shader", "loaded %s: %zu subshader(s), %zu pass(es), %zu D3D11 program(s), queue %d%s", data->name.c_str(),
-         data->subshaders.size(), passes, variants, data->render_queue, data->ok ? "" : " (nothing drawable)");
+    RLOG("shader", "loaded %s: %zu subshader(s), %zu pass(es), %zu D3D11 program(s), queue %d%s; %zu of %zu vertex "
+         "program(s) transform the position only by unity_ObjectToWorld", data->name.c_str(), data->subshaders.size(),
+         passes, variants, data->render_queue, data->ok ? "" : " (nothing drawable)", canonical, vertex);
     return data;
 }
 

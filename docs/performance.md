@@ -55,3 +55,24 @@ Of the 154,094 meshes' channels there are 39,990 distinct position arrays, 73,85
 | Frame 0 / frame 100 end | 710 / 2,927 ms | 697 / 2,915 ms |
 
 Draws are unchanged. A first version wrote pool spans with `UpdateSubresource` into default-usage buffers, which a driver may copy or wait on while the GPU reads the buffer, and it looked slower in one set of runs (not interleaved, so not conclusive). The pool now writes spans with `WRITE_NO_OVERWRITE` maps, which its rule (a span is reused only after a GPU fence says the draws that read it are done) makes safe; the figures above are of that version.
+
+## Batching
+
+`render/draw-batching`. Consecutive items of a camera's sorted queue merge into one draw when the device would get exactly the same state and the vertices can be moved to world space exactly (see the comment at "batching" in `runtime/render/renderer.cpp`). All four of T2D's vertex programs pass the DXBC check.
+
+Device draws per frame in the level (14,400 frames of play; the later changes draw the same, so Desert Town and Cyberdyne HQ 7 are from the final build's runs):
+
+| Level | main | batching | Batches per frame |
+|---|---|---|---|
+| Desert Town (11) | 49.9 (64) | 29.6 (41) | 7.9 |
+| Hospital (3) | 167.4 (193) | 28.6 (34) | 6.3 |
+| Cyberdyne HQ level 7 (7) | 207.5 (252) | 49.8 (71) | 31.0; about 33 batches merging 200 draws a frame at the level's busiest |
+| Future War 3 (10) | 121.3 (256) | 39.7 (61) | 11.4 |
+
+| | compact meshes | batching |
+|---|---|---|
+| Frame CPU p50 / p99, Desert Town | 1.37–1.42 / 3.70–3.77 ms | 1.36–1.57 / 3.65–3.82 ms |
+| Frame CPU p50 / p99, Cyberdyne HQ 7 | 1.57–1.68 / 3.52–4.02 ms | 1.46–1.47 / 3.78–3.81 ms |
+| Device memory for batches | | two ring buffers, 4 MiB vertex and 1 MiB index; the busiest level writes 28 KiB a frame into them |
+
+Before the DXBC check, only matrices with power-of-two scales were moved to world space, and the Hospital went from 167 to 159 draws: most of its sprites are scaled by other factors (torch beams, fades, 398×24 fills). What still splits batches is mostly a change of texture (T2D draws from twelve atlases in depth order), then of shader.

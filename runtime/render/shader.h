@@ -59,6 +59,10 @@ struct ProgramVariant {
     std::vector<CBLayout> cbs;
     std::vector<TexBinding> textures;
     std::vector<InlineSampler> samplers;
+    // Vertex programs: the position reaches the rest of the program only as
+    // mul(unity_ObjectToWorld, float4(position, 1)), in the form render/dxbc_scan.h describes, so
+    // vertices may be moved to world space before the draw (the batcher's CPU transform).
+    bool canonical_object_transform = false;
 };
 
 struct StageProgram {

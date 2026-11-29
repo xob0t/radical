@@ -18,6 +18,8 @@ namespace {
 
 // --- blobs -------------------------------------------------------------------------------------
 
+uint32_t gpu_stride(const MeshBlob* b) { return mesh_gpu_stride(b); }
+
 uint32_t hash_blob(uint8_t kind, gfx::AttribFormat format, uint8_t dim, const uint8_t* data, size_t size) {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t(kind) << 16 | uint64_t(format) << 8 | dim) ^ (uint64_t(size) << 24);
     auto mix = [&](uint64_t w) {
@@ -108,7 +110,6 @@ MeshBlob* make_blob(uint8_t kind, gfx::AttribFormat format, int dim, const void*
     return b;
 }
 
-uint32_t gpu_stride(const MeshBlob* b) { return uint32_t((b->element_bytes() + 3) & ~size_t(3)); }
 
 size_t gpu_index_count(const MeshBlob* b) {
     size_t n = b->count();
@@ -284,7 +285,13 @@ void write_component(gfx::AttribFormat f, float v, uint8_t* p) {
 
 // --- geometry helpers ----------------------------------------------------------------------------
 
-gfx::Semantic channel_semantic(int ch, uint8_t& index) {
+gfx::Semantic channel_semantic(int ch, uint8_t& index) { return mesh_channel_semantic(ch, index); }
+
+}  // namespace
+
+uint32_t mesh_gpu_stride(const MeshBlob* b) { return uint32_t((b->element_bytes() + 3) & ~size_t(3)); }
+
+gfx::Semantic mesh_channel_semantic(int ch, uint8_t& index) {
     index = 0;
     switch (ch) {
         case 0: return gfx::Semantic::Position;
@@ -297,6 +304,8 @@ gfx::Semantic channel_semantic(int ch, uint8_t& index) {
     index = uint8_t(ch - 4);
     return gfx::Semantic::TexCoord;
 }
+
+namespace {
 
 bool read_position(const MeshBlob* pos, int vertex_count, uint32_t i, Vector3& p) {
     if (!pos || (pos->flags & MeshBlob::kNoCpuData) || pos->format != gfx::AttribFormat::Float32 || pos->dim < 2 ||
