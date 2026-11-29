@@ -11,12 +11,37 @@ using Mono.Cecil.Cil;
 //   ILDump <dll> <filter> [<filter> ...]
 static class ILDump
 {
+    // IL2CPP's C++ identifiers: every character that isn't an ASCII letter, digit or '_' becomes '_'.
+    static string Escape(string s)
+    {
+        var c = s.ToCharArray();
+        for (int i = 0; i < c.Length; i++)
+            if (!(char.IsLetterOrDigit(c[i]) && c[i] < 128) && c[i] != '_') c[i] = '_';
+        return new string(c);
+    }
+
     static int Main(string[] args)
     {
         if (args.Length < 2)
         {
             Console.WriteLine("usage: ILDump <dll> <filter> [<filter> ...]");
             return 2;
+        }
+        // "ILDump --methods <dll>": every method in metadata order, as `RID <tab> generic(0/1) <tab> name <tab>
+        // escaped type <tab> escaped method`, for mapping IL2CPP's C++ symbols back (tools/recovered/cpp_errors.py).
+        // IL2CPP's <Assembly>_CodeGen.c lists the method pointers in this order.
+        if (args[0] == "--methods")
+        {
+            ModuleDefinition mm = ModuleDefinition.ReadModule(args[1]);
+            var all = mm.GetTypes().SelectMany(t => t.Methods).OrderBy(x => x.MetadataToken.RID);
+            foreach (MethodDefinition m in all)
+            {
+                bool generic = m.HasGenericParameters;
+                for (TypeDefinition t = m.DeclaringType; t != null; t = t.DeclaringType) generic |= t.HasGenericParameters;
+                Console.WriteLine(m.MetadataToken.RID + "\t" + (generic ? 1 : 0) + "\t" + Repairs.Engine.Name(m) + "\t" +
+                                  Escape(m.DeclaringType.Name) + "\t" + Escape(m.Name));
+            }
+            return 0;
         }
         var resolver = new DefaultAssemblyResolver();
         resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(args[0])));

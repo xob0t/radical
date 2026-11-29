@@ -47,6 +47,20 @@ static class RecoveredRepairs
                 }
             return 0;
         }
+        // The compile gate alone, for tests: gate <assembly name> <in.dll> <out.dll> <gate list>.
+        if (args.Length == 5 && args[0] == "gate")
+        {
+            ModuleDefinition module = Read(args[2]);
+            var lines = new System.Collections.Generic.List<string>();
+            var errors = new System.Collections.Generic.List<string>();
+            int gated = Gate.Run(module, args[1], args[4], lines, errors);
+            foreach (string l in lines) Console.WriteLine(l);
+            foreach (string err in errors) Console.WriteLine("ERROR " + err);
+            Console.WriteLine(args[1] + ": compile gate, " + gated + " methods");
+            if (errors.Count > 0) return 1;
+            module.Write(args[3]);
+            return 0;
+        }
         if ((args.Length == 4 || args.Length == 5) && args[0] == "apply")
         {
             ModuleDefinition module = Read(args[2]);
@@ -86,9 +100,12 @@ static class RecoveredRepairs
             foreach (string l in lines) Console.WriteLine(l);
             Console.WriteLine(args[1] + ": struct-array-store pattern, " + stores + " sites");
             lines.Clear();
-            int gated = Gate.Run(module, args[1], args.Length == 5 ? args[4] : null, lines);
+            var gateErrors = new System.Collections.Generic.List<string>();
+            int gated = Gate.Run(module, args[1], args.Length == 5 ? args[4] : null, lines, gateErrors);
             foreach (string l in lines) Console.WriteLine(l);
+            foreach (string err in gateErrors) Console.WriteLine("ERROR " + err);
             Console.WriteLine(args[1] + ": compile gate, " + gated + " methods");
+            if (gateErrors.Count > 0) return 1;
             module.Write(args[3]);
             return 0;
         }

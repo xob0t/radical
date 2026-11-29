@@ -16,7 +16,8 @@ Stages, in order (all of them when none is named):
     il2cpp    il2cpp.exe 6000.0.60f1 converts and compiles (Bee, with the installed MSVC) for
               WindowsDesktop <arch>, null and bounds checks on as the editor sets them.
     package   work/recovered-build/<arch>: GameAssembly.dll, baselib.dll (the player's, which is
-              byte-identical to the game's), Data/il2cpp_data/{Metadata,Resources}, and the map files.
+              byte-identical to the game's), Data/il2cpp_data/{Metadata,Resources}, build-info.json and
+              radical-manifest.txt (the SHA-256 of the DLL and of its metadata, which radical.exe checks).
 
 Then run it with the user's own game data:
 
@@ -49,6 +50,8 @@ REPO = HERE.parents[1]
 WORK = REPO / "work"
 STEAM_GAME = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Terminator 2D NO FATE")
 GAME_ASSEMBLIES = ["Assembly-CSharp", "InControl", "Steamworks"]
+# The methods the compile gate may stub, by full managed name; one that isn't listed stops the build.
+GATE_LIST = HERE / "gate.txt"
 STAGES = ["recover", "repair", "link", "il2cpp", "package"]
 
 
@@ -131,7 +134,8 @@ class Paths:
         self.signatures = self.port / "tools/rewind/signatures/unity-6000.0.60f1-windows-x64.sig"
         self.repairs_src = self.port / "tools/downgrade/repairs"
         self.cecil = self.port / "tools/external/mono.cecil-0.10.0-beta6/Mono.Cecil.dll"
-        self.gate = self.root / "gate.txt"
+        self.gate = self.root / "gate-work.txt"  # what this build gates: resolved from its errors, in GATE_LIST
+        self.ildump = self.bin / "RecoveredRepairs" / "ILDump.exe"
         self.csc = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 
 
@@ -244,17 +248,33 @@ def stage_il2cpp(p, a):
         rc = run(cmd, cwd=out, env=env, out=p.arch_dir / "il2cpp.log", ok=None)
         if rc == 0:
             return
-        # C++ the compiler rejects: gate those methods (Gate.cs), then repair, link and convert again. The
-        # compiler stops after 100 errors in a file, so this can take a few rounds.
+        # C++ the compiler rejects: resolve each error to exactly one managed method (cpp_errors.resolve), check
+        # the checked-in gate list names it, gate it (Gate.cs), then repair, link and convert again. The compiler
+        # stops after 100 errors in a file, so this can take a few rounds.
         sys.path.insert(0, str(HERE))
         import cpp_errors
         found = cpp_errors.scan(p.arch_dir / "il2cpp.log")
-        known = set(p.gate.read_text(encoding="utf-8").splitlines()) if p.gate.is_file() else set()
-        new = [f"{stem}\t{name}" for (stem, name) in found if f"{stem}\t{name}" not in known and name != "?"]
+        if not found:
+            sys.exit(f"il2cpp failed (exit {rc}) with no C++ error to map; see {p.arch_dir / 'il2cpp.log'}")
+        cpp = p.il2cpp_out / "cpp"
+        tables, methods = {}, {}
+        for n in GAME_ASSEMBLIES:
+            listing = p.arch_dir / f"methods-{n}.tsv"
+            with open(listing, "w", encoding="utf-8") as f:
+                subprocess.run([p.ildump, "--methods", p.linked / f"{n}.dll"], stdout=f, check=True)
+            methods[n] = cpp_errors.read_methods(listing)
+            tables[n] = cpp_errors.codegen_table(cpp / f"{n}_CodeGen.c")
+        try:
+            resolved = cpp_errors.resolve(found, tables, methods)
+            wanted = cpp_errors.plan_gates(resolved, cpp_errors.read_gate_list(GATE_LIST))
+        except cpp_errors.ResolveError as e:
+            sys.exit(f"il2cpp failed (exit {rc}); its C++ errors can't be gated:\n{e}")
+        known = set(cpp_errors.read_gate_list(p.gate))
+        new = [k for k in wanted if k not in known]
         if not new:
-            sys.exit(f"il2cpp failed (exit {rc}) with no new C++ errors to gate; see {p.arch_dir / 'il2cpp.log'}")
+            sys.exit(f"il2cpp failed (exit {rc}) in methods already gated; see {p.arch_dir / 'il2cpp.log'}")
         with open(p.gate, "a", encoding="utf-8") as f:
-            f.writelines(line + "\n" for line in new)
+            f.writelines(f"{asm}\t{name}\n" for asm, name in new)
         log(f"  round {attempt}: {len(new)} more methods to gate ({p.gate}); repairing and linking again")
         stage_repair(p, a)
         stage_link(p, a)
@@ -285,6 +305,9 @@ def stage_package(p, a):
         "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines() if (p.root / "gaps-summary.txt").is_file() else [],
     }
     (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    # radical.exe checks this before it loads the DLL: the DLL and the metadata built with it, by SHA-256.
+    (dst / "radical-manifest.txt").write_text(f"GameAssembly.dll {info['GameAssembly.dll']}\n"
+                                              f"global-metadata.dat {info['global-metadata.dat']}\n", encoding="utf-8")
     log(f"package: {dst}")
 
 

@@ -9,7 +9,10 @@ Measured on 2026-11-29 from main at e5ffd81. T2D is Steam build 24040403 (Unity 
 **Neither build gets past frame 0 on this PC right now, and the cause is the environment, not Radical.**
 
 - The game folder's `Plugins/x86_64/steam_api64.dll` was replaced on 2026-11-29 at 14:11 by the RUNE Steam emulator. It is 981 KB and its Authenticode check gives `HashMismatch`, next to `steam_emu.ini` ("RUNE"). Valve's own DLL sits beside it as `steam_api64.rne` and `steam_api64 - Copy.dll` (300 KB, signature `Valid`, Valve Corp.).
-- AGENTS.md forbids Steam emulation, so none of this work runs against that folder's plugins. The runs use `--plugins work/plugins`, a copy of the game's InControl plugins plus Valve's signed `steam_api64.dll`. `tools/recovered/compare.py` refuses any `steam_api64.dll` that lacks Valve's valid signature.
+- AGENTS.md forbids Steam emulation, and that includes running through a `--plugins` override. So nothing may run the game on this PC until the installed DLL is Valve's again.
+  - `radical.exe` checks the installed `steam_api64.dll` and any override before it loads anything (WinVerifyTrust; the signer must be O=Valve Corp.). If either fails, it refuses with exit 1.
+  - `tools/recovered/compare.py` makes the same checks before its runs.
+  - The frame-0 results below come from one comparison made earlier, through a `--plugins` folder holding Valve's DLL, before that rule was written down. They aren't repeated.
 - With Valve's DLL, `SteamAPI_InitFlat` fails with `ConnectToGlobalUser failed` (checked directly with ctypes from `work/steamcheck`). The Steam client is running, and its active user is the app's `LastOwner`. So the game logs `SteamAPI_Init() failed` and calls `Application.Quit` in `SteamManager.Awake`, as Unity's player would. `--ignore-quit` isn't used to get past it (AGENTS.md).
 - Someone needs to restore Valve's DLL (Steam: Verify integrity of game files) and get Steam's client connection working again, for example by restarting Steam. After that, the title screen, the level-1 script and `run_levels.py` can run on both builds with the tools here. Until then, the comparison covers start-up and frame 0 only.
 
@@ -24,8 +27,8 @@ The level runs in `docs/coverage.md` can't be repeated on this PC either until t
 | `recover` | Rewind (`rewind.exe decompile <game> -o work/recovered/rewind --no-source --signatures <port's 60f1 library>`). With `--rewind-output <dir>` it copies an existing output instead. The port's `work/recover/assemblies` is that output, made from the same game files, Rewind build and library (`t2d-recover.txt` stamps it), and is what these figures use. |
 | `repair` | The port's repair engine (`Engine`, `Edit`, `IL`, `Support`, `Expr`, `KnownBits`, `Patterns`) and all of its rules, plus this repo's rules (`tools/recovered/rules`) and shape passes (`tools/recovered/repairs`). They are compiled with the .NET Framework's csc against Cecil 0.10.0-beta6, as the port does. Our driver (`RecoveredRepairs.cs`) runs the engine on Rewind's IL as Rewind wrote it and writes the result **without the 2018.2 retargeting, fold-back or platform passes**: Radical keeps Unity 6's engine and class libraries, InControl and Steam. Output: `work/recovered/il`, plus the gap lists. |
 | `link` | UnityLinker 6000.0.60f1 on Assembly-CSharp, InControl and Steamworks as root assemblies. It links against the IL2CPP Windows player's own engine modules (`Variations/il2cpp/Managed`) and `unityaot-win32`, with `--rule-set=Minimal --core-action=link`. Rewind's own mscorlib and engine modules are not used. It keeps 42 assemblies, the same set the game ships minus `UnityEngine.dll` and `__Generated.dll`. |
-| `il2cpp` | `il2cpp.exe --convert-to-cpp --compile-cpp`, WindowsDesktop x64 or x86, with null checks and array bounds checks on and incremental GC at 3 ms (T2D's settings). It compiles with the installed MSVC 14.44 (VS 2022 Build Tools) through IL2CPP's own Bee build. Release configuration by default, `--config Master` for ReleasePlus (T2D's). If the C++ compiler rejects a method, the stage maps the errors back to it (`cpp_errors.py`), adds it to the compile gate (`work/recovered/gate.txt`), and runs repair, link and il2cpp again. It handles the compiler's 100-errors-per-file limit and errors inside libil2cpp's templates. |
-| `package` | `work/recovered-build/<arch>`: `GameAssembly.dll`, the PDB, `baselib.dll` (the player's, byte-identical to the game's), `Data/il2cpp_data/{Metadata,Resources}` and `build-info.json` (hashes, gap counts). |
+| `il2cpp` | `il2cpp.exe --convert-to-cpp --compile-cpp`, WindowsDesktop x64 or x86, with null checks and array bounds checks on and incremental GC at 3 ms (T2D's settings). It compiles with the installed MSVC 14.44 (VS 2022 Build Tools) through IL2CPP's own Bee build. Release configuration by default, `--config Master` for ReleasePlus (T2D's). If the C++ compiler rejects a method, the stage resolves each error to exactly one managed method (`cpp_errors.py`, below) and gates it, but only if the checked-in `tools/recovered/gate.txt` names it. Then it runs repair, link and il2cpp again. |
+| `package` | `work/recovered-build/<arch>`: `GameAssembly.dll`, the PDB, `baselib.dll` (the player's, byte-identical to the game's), `Data/il2cpp_data/{Metadata,Resources}`, `build-info.json` (hashes, gap counts) and `radical-manifest.txt`. The manifest holds the SHA-256 of the DLL and of its `global-metadata.dat`, and `radical.exe` checks both before loading the DLL. |
 
 A clean x64 run takes about 6 minutes: about 1 minute to repair and link, and 2 minutes for each of the two il2cpp passes, since the C++ object cache makes the second pass cheaper.
 
@@ -34,19 +37,19 @@ Toolchain choices:
 - **Release, not Master.** It's faster to iterate. Master adds LTCG. Neither was compared for behaviour.
 - Bee runs each compile through `cmd /c`, and this machine's AutoRun calls doskey. So il2cpp runs in a folder with a no-op `doskey.cmd`, and `NoDefaultCurrentDirectoryInExePath` is dropped, as the port's `build_sigtest.py` does.
 
-Running it uses the new host options (`hosts/pc/main.cpp`):
+Running it uses the new host options (`hosts/pc/main.cpp`), once the installed `steam_api64.dll` is Valve's:
 
 ```
 python -I tools/recovered/build.py --rewind-output <port>/work/recover/assemblies     # all stages
 RADICAL_WINDOW=hidden RADICAL_AUDIO=null RADICAL_FIXED_DT=1 build/radical.exe --game "<T2D folder>" --frames 600 \
-    --game-assembly work/recovered-build/x64/GameAssembly.dll --il2cpp-data work/recovered-build/x64/Data/il2cpp_data \
-    --plugins work/plugins
-python -I tools/recovered/compare.py run --name title --frames 600 --plugins work/plugins --shots 60,300,599
-python -I tools/recovered/compare.py run --name level1 --frames 3100 --input-script tools/input-scripts/t2d-level1-pause.txt --plugins work/plugins
+    --game-assembly work/recovered-build/x64/GameAssembly.dll --il2cpp-data work/recovered-build/x64/Data/il2cpp_data
+python -I tools/recovered/compare.py run --name title --frames 600 --shots 60,300,599
+python -I tools/recovered/compare.py run --name level1 --frames 3100 --input-script tools/input-scripts/t2d-level1-pause.txt
+python -I -m unittest discover -s tools/recovered/tests      # the checks below, on synthetic inputs
 ```
 
-- `--game-assembly <dll>` and `--il2cpp-data <dir>` go together: code built from other IL needs the metadata built with it. Scenes, assets and settings still come from `--game`.
-- `--plugins <dir>` replaces `<data>/Plugins/x86_64`.
+- `--game-assembly <dll>` and `--il2cpp-data <dir>` go together: code built from other IL needs the metadata built with it. Both must match the manifest next to the DLL, or `radical.exe` exits 2. Scenes, assets and settings still come from `--game`.
+- `--plugins <dir>` replaces `<data>/Plugins/x86_64`. The folder must exist and hold every DLL the game's own plugins folder holds, so a mistyped path can't send a library to the system search; otherwise `radical.exe` exits 2.
 
 ## Gaps and repairs
 
@@ -105,7 +108,16 @@ The 16 gated methods are these:
   - `SingletonMonoBehavior<T>.FindInstances`;
   - `EightBitdoSN30ProWindowsNativeProfile.Define`.
 
-Almost all of them use an int64 stack slot as an object reference. The rest cast a struct to a different-sized struct, or shift a pointer. The gate matches IL2CPP's C++ name `<Type>_<Method>`, so it also gates a method's other overloads. That is how `InputDeviceProfile.CreateInstanceOfType(Type)` was gated until its `(string)` overload compiled.
+Almost all of them use an int64 stack slot as an object reference. The rest cast a struct to a different-sized struct, or shift a pointer. They are listed, by full signature, in `tools/recovered/gate.txt`.
+
+How the gate decides:
+
+- `cpp_errors.py` keeps the whole generated symbol `<Type>_<Method>_m<hash>`.
+- A non-generic method resolves by its position in IL2CPP's `<Assembly>_CodeGen.c` method-pointer table: index i is the linked assembly's method with RID i + 1.
+- A generic method's code (`_gshared`, or one value-type instantiation) resolves by name among the game assemblies' generic methods, and only if exactly one matches.
+- An error outside any method, a symbol in no table, or an ambiguous match stops the build. So does a resolved method that `gate.txt` doesn't name; the build prints the line to add.
+- `Gate.cs` then gates by exact managed name. A name that matches no method, or several, is an error.
+- Earlier, gating matched only the short name `<Type>_<Method>`, so it gated every overload (`AddDeviceManager`'s two, `CreateInstanceOfType`'s two). It no longer does.
 
 ### Which gaps T2D reaches on PC
 
@@ -126,12 +138,24 @@ Off the game's paths, as the port found: `SaveStats.saveStats` (119 markers, the
 ## Comparison tooling
 
 - **The icall trace.** `RADICAL_ICALL_TRACE=<file>` (`runtime/scripting/trace.cpp`) writes one line per main-thread call of every icall we implement or stub, in call order, by frame. Start-up calls (the scene's Awake and OnEnable) go under `frame -1`. Arguments are normalized:
-  - numbers by value, strings by content;
+  - numbers by value;
+  - strings by length and a hash of every character;
   - engine objects by instance id, whether they arrive as a managed wrapper or as Unity 6's `IntPtr _unity_self`;
-  - structs by their fields, value arrays and `ManagedSpanWrapper`s by length and an FNV-1a hash.
+  - `System.Type` objects by type name;
+  - structs by their fields;
+  - arrays by a hash: of the raw storage only when the elements are flat (numbers and enums, no padding), otherwise of each element as it prints;
+  - `ManagedSpanWrapper`s by a hash of their bytes. The element size comes from the managed method the icall serves: a string is 2 bytes, `T[]` is T's size.
+
+  Anything that can't be normalized prints as `<unsupported:why>`. Other managed objects print only their class.
 
   The counting thunk now passes its register save area to the C side, so the trace reads the Win64 argument registers and stack slots. `RADICAL_ICALL_TRACE_FRAMES=a-b` limits the trace to a range of frames. `RADICAL_ICALL_TRACE_MODE=hash` writes one line per frame with the number of calls and a hash, for long runs.
-- **`tools/recovered/compare.py run|diff`.** It runs both builds hidden, silent and deterministic, on the same input script. It then reports the first divergence in each of these:
+- **`tools/recovered/compare.py run|diff`.** It runs both builds hidden, silent and deterministic, on the same input script. Its verdict is identical (exit 0), diverged (exit 1) or inconclusive (exit 3). It reports equality only when all of these hold:
+  - both children exited 0 from an explicit positive `--frames`;
+  - both traces exist and hold at least one frame;
+  - every screenshot asked for is there;
+  - no compared frame holds an `<unsupported:..>` value.
+
+  It reports the first divergence in each of these:
   - the icall trace, with context;
   - the draw commands (Graphics, GL, Mesh, Material, Texture, RenderTexture and Shader calls with their normalized arguments);
   - Radical's progress lines (key managed state);
@@ -177,7 +201,7 @@ These need a 32-bit host or the Vita to test.
 
 ## Next steps
 
-1. **Restore Steam** (see the blocker), then run `compare.py` on the title screen, `t2d-level1-pause.txt` and `run_levels.py`'s levels, which will need `--game-assembly`, `--il2cpp-data` and `--plugins` passed through.
+1. **Restore Steam** (see the blocker), then run `compare.py` on the title screen, `t2d-level1-pause.txt` and `run_levels.py`'s levels. `run_levels.py` will need `--game-assembly` and `--il2cpp-data` passed through.
 2. **InControl's start-up path:**
    - `NativeInputDeviceManager`'s constructor (`Native.Init` with its options struct);
    - then `Update` and the device detection;
