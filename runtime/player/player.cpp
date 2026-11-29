@@ -15,6 +15,7 @@
 #include "input/input.h"
 #include "player/report.h"
 #include "player/screen.h"
+#include "player/test_calls.h"
 #include "player/stats.h"
 #include "player/timing.h"
 #include "render/renderer.h"
@@ -412,6 +413,12 @@ int run(const Options& options) {
         report::write(options.report_path);
         return 2;
     }
+    test_calls::init(options.work_dir, options.sandbox_dir);
+    if (test_calls::failed()) {
+        RERROR("player", "RADICAL_TEST_CALLS has errors (see above): not running");
+        report::write(options.report_path);
+        return 2;
+    }
 
     // Scene load: every object is created first, then Awake and OnEnable per script.
     icalls::set_phase("scene load");
@@ -454,6 +461,7 @@ int run(const Options& options) {
         timing::begin_frame(frame);
         std::string where = "frame " + std::to_string(frame);
         input::begin_frame(frame, state.unscaled_delta_time);
+        test_calls::run_frame(frame);  // TEST-ONLY, off unless RADICAL_TEST_CALLS is set
 
         run_pending_starts(where);
         if (frame == 0) probe_progress("after Start");

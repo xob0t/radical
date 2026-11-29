@@ -21,7 +21,8 @@ struct Options {
     std::string probe;
     std::string game_dir;        // the folder with GameAssembly.dll
     std::string data_dir;        // <game>/<name>_Data
-    std::string sandbox_dir;     // Application.persistentDataPath
+    std::string work_dir;        // --work
+    std::string sandbox_dir;     // <work>/sandbox: persistentDataPath, PlayerPrefs and the temp cache
     std::string report_path;
 };
 
