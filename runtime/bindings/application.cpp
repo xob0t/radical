@@ -1,0 +1,220 @@
+// Application, Screen, QualitySettings, Time, Cursor and Debug output.
+#include <cstring>
+
+#include "core/log.h"
+#include "player/player.h"
+#include "scripting/icalls.h"
+#include "scripting/managed.h"
+
+using namespace radical;
+using managed::ManagedSpanWrapper;
+using player::state;
+
+namespace {
+
+constexpr int32_t kRuntimePlatformWindowsPlayer = 2;
+constexpr int32_t kSystemLanguageEnglish = 10;
+
+struct RefreshRate {
+    uint32_t numerator, denominator;
+};
+struct Resolution {
+    int32_t width, height;
+    RefreshRate refresh;
+};
+struct RationalTime {
+    int64_t count;
+    uint32_t numerator, denominator;
+};
+
+}  // namespace
+
+// --- Application -------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Application::get_platform()", int32_t, application_get_platform, ()) {
+    return kRuntimePlatformWindowsPlayer;
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_isPlaying()", bool, application_get_is_playing, ()) { return true; }
+
+RADICAL_ICALL("UnityEngine.Application::get_isEditor()", bool, application_get_is_editor, ()) { return false; }
+
+RADICAL_ICALL("UnityEngine.Application::get_isBatchMode()", bool, application_get_is_batch_mode, ()) { return false; }
+
+RADICAL_ICALL("UnityEngine.Application::get_systemLanguage()", int32_t, application_get_system_language, ()) {
+    return kSystemLanguageEnglish;
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_unityVersion_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              application_get_unity_version, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, "6000.0.60f1");
+}
+
+// Not in T2D's binary (nothing there reads them); from PlayerSettings for games that do.
+RADICAL_ICALL("UnityEngine.Application::get_productName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              application_get_product_name, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, state.product_name);
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_companyName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              application_get_company_name, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, state.company_name);
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_dataPath_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              application_get_data_path, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, state.data_path);
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_persistentDataPath_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              application_get_persistent_data_path, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, state.persistent_data_path);
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_temporaryCachePath_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              application_get_temporary_cache_path, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, state.temporary_cache_path);
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_streamingAssetsPath_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              application_get_streaming_assets_path, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, state.streaming_assets_path);
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_targetFrameRate()", int32_t, application_get_target_frame_rate, ()) {
+    return state.target_frame_rate;
+}
+
+RADICAL_ICALL("UnityEngine.Application::set_targetFrameRate(System.Int32)", void, application_set_target_frame_rate,
+              (int32_t value)) {
+    RLOG("app", "Application.targetFrameRate = %d", value);
+    state.target_frame_rate = value;
+}
+
+namespace {
+struct StackText {
+    std::string text;
+};
+void quit_frame(const Il2CppStackFrameInfo* info, void* user) {
+    if (info->method) static_cast<StackText*>(user)->text = "    at " + managed::method_short_name(info->method) + "\n" +
+                                                             static_cast<StackText*>(user)->text;
+}
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Application::Quit(System.Int32)", void, application_quit, (int32_t code)) {
+    StackText st;
+    if (il2cpp::il2cpp_current_thread_walk_frame_stack) il2cpp::il2cpp_current_thread_walk_frame_stack(quit_frame, &st);
+    RWARN("app", "Application.Quit(%d) [%s]\n%s", code, icalls::current_phase().c_str(), st.text.c_str());
+    if (!state.quit_requested) state.quit_stack = "  in [" + icalls::current_phase() + "]\n" + st.text;
+    state.quit_requested = true;
+    state.quit_code = code;
+}
+
+// --- Screen ------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Screen::get_width()", int32_t, screen_get_width, ()) { return state.screen_width; }
+
+RADICAL_ICALL("UnityEngine.Screen::get_height()", int32_t, screen_get_height, ()) { return state.screen_height; }
+
+RADICAL_ICALL("UnityEngine.Screen::get_fullScreen()", bool, screen_get_full_screen, ()) { return state.full_screen; }
+
+RADICAL_ICALL("UnityEngine.Screen::set_fullScreen(System.Boolean)", void, screen_set_full_screen, (bool value)) {
+    RLOG("app", "Screen.fullScreen = %d (no window: ignored)", value);
+}
+
+RADICAL_ICALL("UnityEngine.Screen::get_currentResolution_Injected(UnityEngine.Resolution&)", void,
+              screen_get_current_resolution, (Resolution* ret)) {
+    *ret = {state.screen_width, state.screen_height, {60, 1}};
+}
+
+// --- QualitySettings -----------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.QualitySettings::set_vSyncCount(System.Int32)", void, quality_set_vsync_count, (int32_t value)) {
+    RLOG("app", "QualitySettings.vSyncCount = %d", value);
+    state.vsync_count = value;
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::get_activeColorSpace()", int32_t, quality_get_active_color_space, ()) {
+    return state.active_color_space;  // PlayerSettings.m_ActiveColorSpace
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::get_vSyncCount()", int32_t, quality_get_vsync_count, ()) {
+    return state.vsync_count;
+}
+
+// --- Time --------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Time::get_deltaTime()", float, time_get_delta_time, ()) {
+    return state.in_fixed_update ? state.fixed_delta_time : state.delta_time;
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_unscaledDeltaTime()", float, time_get_unscaled_delta_time, ()) {
+    return state.unscaled_delta_time;
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_fixedDeltaTime()", float, time_get_fixed_delta_time, ()) {
+    return state.fixed_delta_time;
+}
+
+RADICAL_ICALL("UnityEngine.Time::set_fixedDeltaTime(System.Single)", void, time_set_fixed_delta_time, (float value)) {
+    state.fixed_delta_time = value;
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_timeScale()", float, time_get_time_scale, ()) { return state.time_scale; }
+
+RADICAL_ICALL("UnityEngine.Time::set_timeScale(System.Single)", void, time_set_time_scale, (float value)) {
+    state.time_scale = value;
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_frameCount()", int32_t, time_get_frame_count, ()) { return state.frame_count; }
+
+RADICAL_ICALL("UnityEngine.Time::get_time()", float, time_get_time, ()) {
+    return float(state.in_fixed_update ? state.fixed_time : state.time);
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_unscaledTime()", float, time_get_unscaled_time, ()) {
+    return float(state.unscaled_time);
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_realtimeSinceStartup()", float, time_get_realtime_since_startup, ()) {
+    return float(state.realtime_since_startup());
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_realtimeSinceStartupAsDouble()", double, time_get_realtime_since_startup_double, ()) {
+    return state.realtime_since_startup();
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_timeAsRational_Injected(Unity.IntegerTime.RationalTime&)", void,
+              time_get_time_as_rational, (RationalTime* ret)) {
+    // Unity's default tick rate (RationalTime.TicksPerSecond.k_DefaultTicksPerSecond).
+    const uint32_t ticks = 141120000u;
+    double t = state.in_fixed_update ? state.fixed_time : state.time;
+    *ret = {int64_t(t * ticks), ticks, 1};
+}
+
+// --- Cursor ------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Cursor::set_visible(System.Boolean)", void, cursor_set_visible, (bool value)) {
+    state.cursor_visible = value;
+}
+
+RADICAL_ICALL("UnityEngine.Cursor::get_visible()", bool, cursor_get_visible, ()) { return state.cursor_visible; }
+
+// --- Debug output ------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_Log_Injected(UnityEngine.LogType,UnityEngine.LogOption,UnityEngine.Bindings.ManagedSpanWrapper&,System.IntPtr)",
+              void, debug_internal_log, (int32_t type, int32_t option, ManagedSpanWrapper* msg, intptr_t context)) {
+    // LogType: Error 0, Assert 1, Warning 2, Log 3, Exception 4.
+    std::string text = managed::to_utf8(msg);
+    if (type == 0 || type == 1 || type == 4) RERROR("Debug", "%s", text.c_str());
+    else if (type == 2) RWARN("Debug", "%s", text.c_str());
+    else RLOG("Debug", "%s", text.c_str());
+}
+
+RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_LogException_Injected(System.Exception,System.IntPtr)", void,
+              debug_internal_log_exception, (Il2CppException* exception, intptr_t context)) {
+    char message[4096] = {0};
+    if (exception) il2cpp::il2cpp_format_exception(exception, message, sizeof message);
+    std::string trace = managed::exception_stack_trace(exception);
+    RERROR("Debug", "LogException [%s]: %s\n%s", icalls::current_phase().c_str(), message, trace.c_str());
+}

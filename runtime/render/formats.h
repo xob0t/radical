@@ -1,0 +1,67 @@
+// UnityEngine.Experimental.Rendering.GraphicsFormat, TextureFormat and RenderTextureFormat, and
+// the answers a Unity 6 D3D11 player gives about them (GraphicsFormatUtility, SystemInfo).
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "gfx/device.h"
+
+namespace radical::render::fmt {
+
+// GraphicsFormat values used by name.
+enum : int32_t {
+    None = 0,
+    R8_SRGB = 1, R8G8_SRGB = 2, R8G8B8_SRGB = 3, R8G8B8A8_SRGB = 4,
+    R8_UNorm = 5, R8G8_UNorm = 6, R8G8B8_UNorm = 7, R8G8B8A8_UNorm = 8,
+    R16_UNorm = 21, R16G16_UNorm = 22, R16G16B16A16_UNorm = 24,
+    R16G16B16A16_UInt = 32,
+    R32_SInt = 41, R32G32_SInt = 42, R32G32B32A32_SInt = 44,
+    R16_SFloat = 45, R16G16_SFloat = 46, R16G16B16A16_SFloat = 48,
+    R32_SFloat = 49, R32G32_SFloat = 50, R32G32B32A32_SFloat = 52,
+    B8G8R8_SRGB = 56, B8G8R8A8_SRGB = 57, B8G8R8_UNorm = 58, B8G8R8A8_UNorm = 59,
+    B4G4R4A4_UNormPack16 = 67, B5G6R5_UNormPack16 = 69, B5G5R5A1_UNormPack16 = 71,
+    B10G11R11_UFloatPack32 = 74, A2B10G10R10_UNormPack32 = 75,
+    D16_UNorm = 90, D24_UNorm = 91, D24_UNorm_S8_UInt = 92, D32_SFloat = 93, D32_SFloat_S8_UInt = 94, S8_UInt = 95,
+    RGBA_DXT1_SRGB = 96, RGBA_DXT1_UNorm = 97, RGBA_DXT3_SRGB = 98, RGBA_DXT3_UNorm = 99,
+    RGBA_DXT5_SRGB = 100, RGBA_DXT5_UNorm = 101, R_BC4_UNorm = 102, R_BC4_SNorm = 103,
+    RG_BC5_UNorm = 104, RG_BC5_SNorm = 105, RGB_BC6H_UFloat = 106, RGB_BC6H_SFloat = 107,
+    RGBA_BC7_SRGB = 108, RGBA_BC7_UNorm = 109,
+    D16_UNorm_S8_UInt = 151,
+};
+
+// TextureFormat values used by name.
+namespace tex {
+enum : int32_t {
+    Alpha8 = 1, ARGB4444 = 2, RGB24 = 3, RGBA32 = 4, ARGB32 = 5, RGB565 = 7, R16 = 9, DXT1 = 10, DXT5 = 12,
+    RGBA4444 = 13, BGRA32 = 14, RHalf = 15, RGHalf = 16, RGBAHalf = 17, RFloat = 18, RGFloat = 19, RGBAFloat = 20,
+    BC6H = 24, BC7 = 25, BC4 = 26, BC5 = 27, RG16 = 62, R8 = 63,
+};
+}
+
+int32_t from_render_texture_format(int32_t rtf, bool srgb);  // GetGraphicsFormat_Native_RenderTextureFormat
+int32_t from_texture_format(int32_t tf, bool srgb);          // GetGraphicsFormat_Native_TextureFormat
+int32_t to_render_texture_format(int32_t gf);                // GetRenderTextureFormat
+int32_t to_texture_format(int32_t gf);                       // GetTextureFormat_Native_GraphicsFormat
+int32_t depth_from_bits(int32_t bits);                       // GetDepthStencilFormatFromBitsLegacy_Native
+int32_t depth_bits(int32_t gf);
+bool is_srgb(int32_t gf);
+bool is_depth_stencil(int32_t gf);
+bool is_compressed(int32_t gf);
+int32_t linear_of(int32_t gf);  // the UNorm twin of an sRGB format
+// SystemInfo.IsFormatSupported / GetCompatibleFormat. usage: GraphicsFormatUsage flags.
+bool supported(int32_t gf, int32_t usage);
+int32_t compatible(int32_t gf, int32_t usage);
+bool supports_texture_format(int32_t tf);  // SystemInfo.SupportsTextureFormatNative
+int32_t default_format(int32_t default_format, bool linear_color_space);  // SystemInfo.GetGraphicsFormat(DefaultFormat)
+
+// The device format for a colour/depth GraphicsFormat (render textures, run-time textures).
+// In gamma colour space textures sample without sRGB decoding, so sRGB formats map to UNorm.
+gfx::Format to_device(int32_t gf);
+
+// Converts serialized texture data (all mips, Unity's layout) to something the device takes.
+// Returns false for formats we can't decode (then out is empty).
+bool decode(int32_t texture_format, int width, int height, int mips, const uint8_t* data, size_t size,
+            gfx::Format& out_format, std::vector<uint8_t>& out);
+
+}  // namespace radical::render::fmt

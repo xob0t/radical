@@ -1,0 +1,94 @@
+// Drawing with Unity's semantics: cameras, the per-camera DrawMesh queue, DrawMeshNow,
+// Material.SetPass, Graphics.Blit, RenderTexture.active, GL immediate mode and matrices.
+#pragma once
+
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "core/object.h"
+#include "render/matrix.h"
+#include "render/objects.h"
+
+namespace radical::render {
+
+// The device, with the window sized to the player's screen. Null if there is no GPU.
+gfx::Device* device();
+
+// --- frame and cameras -------------------------------------------------------------------
+
+// What the player does at the points of a camera's rendering where Unity sends messages.
+// The renderer calls them in Unity's order; the player owns message dispatch.
+struct CameraHooks {
+    std::function<void(Camera*)> pre_render;     // OnPreRender, to scripts on the camera
+    std::function<void(Camera*)> render_object;  // OnRenderObject, to every script
+    std::function<void(Camera*)> post_render;    // OnPostRender, to scripts on the camera
+    // OnRenderImage chain of the camera's scripts: how many there are, and run number i with
+    // (source, destination); destination null means the screen.
+    std::function<int(Camera*)> image_effect_count;
+    std::function<void(Camera*, int, RenderTexture*, RenderTexture*)> image_effect;
+};
+
+// Renders every enabled camera (target-texture cameras first, then by depth), presents the
+// back buffer and ends the frame. `cameras` are the enabled cameras on active GameObjects.
+void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where);
+
+// Draws one camera's scene (clear and its DrawMesh queue) into its target, without messages,
+// image effects or present. For tests.
+void render_camera_scene(Camera* cam);
+
+Camera* current_camera();
+int frame_number();
+
+// Camera geometry: the target size and the pixel rect (x, y from the bottom-left).
+void camera_target_size(const Camera* c, int& w, int& h);
+Rect camera_pixel_rect(const Camera* c);
+Matrix4 camera_world_to_camera(const Camera* c);
+Matrix4 camera_projection(const Camera* c);  // GL-style
+Matrix4 camera_world_to_local_scaled(const Camera* c);
+
+// --- immediate drawing -------------------------------------------------------------------
+
+RenderTexture* active_target();                 // RenderTexture.active
+void set_active_target(RenderTexture* rt);      // also sets the viewport to the whole target
+bool set_pass(Material* m, int pass);           // Material.SetPass
+void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model);
+void blit(Texture* src, RenderTexture* dst, Material* mat, int pass);  // mat null: Hidden/BlitCopy
+
+// Graphics.DrawMesh: queued for the frame's cameras (camera null: every camera that draws
+// the layer).
+void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, int layer, Camera* cam,
+                const MaterialPropertyBlock* props);
+
+// --- GL ----------------------------------------------------------------------------------
+
+void gl_push_matrix();
+void gl_pop_matrix();
+void gl_load_pixel_matrix(float left, float right, float bottom, float top);
+void gl_load_ortho();
+void gl_load_identity();
+void gl_clear(bool depth, bool color, const Color& c, float z);
+void gl_begin(int mode);  // GL.TRIANGLES 4, TRIANGLE_STRIP 5, QUADS 7, LINES 1, LINE_STRIP 2
+void gl_vertex(float x, float y, float z);
+void gl_texcoord(float x, float y, float z);
+void gl_color(const Color& c);
+void gl_end();
+
+// --- textures ------------------------------------------------------------------------------
+
+// The texture Unity binds for a missing one, by default name ("white", "black", "gray",
+// "bump", "red", "").
+gfx::Texture* default_texture(const std::string& name);
+// RGBA8 rows of a texture or (null) the back buffer, bottom row first (Unity's order).
+bool read_back(RenderTexture* rt, int x, int y, int w, int h, std::vector<uint8_t>& rgba);
+
+// GetTemporary / ReleaseTemporary.
+RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_format, int msaa, int mips,
+                             uint32_t flags, int dimension, int volume_depth);
+void release_temporary(RenderTexture* rt);
+
+// Render-probe test mode (RADICAL_RENDER_PROBE, render/probe.cpp): runs inside the frame.
+void probe_before_cameras(const std::vector<Camera*>& cameras);
+void probe_after_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks);
+
+}  // namespace radical::render

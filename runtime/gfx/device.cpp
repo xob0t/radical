@@ -1,0 +1,47 @@
+#include "gfx/device.h"
+
+namespace radical::gfx {
+
+size_t format_bytes(Format f) {
+    switch (f) {
+        case Format::R8: return 1;
+        case Format::RG8: case Format::R16F: case Format::D16: return 2;
+        case Format::RGBA8: case Format::RGBA8_SRGB: case Format::BGRA8: case Format::BGRA8_SRGB:
+        case Format::RG16F: case Format::R32F: case Format::D24S8: case Format::D32F: return 4;
+        case Format::RGBA16F: case Format::RG32F: case Format::D32FS8: return 8;
+        case Format::RGBA32F: return 16;
+        case Format::BC1: case Format::BC4: return 8;
+        case Format::BC3: case Format::BC5: case Format::BC7: return 16;
+        case Format::Unknown: return 0;
+    }
+    return 0;
+}
+
+bool is_depth(Format f) {
+    return f == Format::D16 || f == Format::D24S8 || f == Format::D32F || f == Format::D32FS8;
+}
+
+bool is_block(Format f) {
+    return f == Format::BC1 || f == Format::BC3 || f == Format::BC4 || f == Format::BC5 || f == Format::BC7;
+}
+
+size_t row_pitch(Format f, int width) {
+    if (is_block(f)) return size_t((width + 3) / 4) * format_bytes(f);
+    return size_t(width) * format_bytes(f);
+}
+
+size_t image_size(Format f, int width, int height) {
+    int rows = is_block(f) ? (height + 3) / 4 : height;
+    return row_pitch(f, width) * size_t(rows);
+}
+
+size_t attrib_format_bytes(AttribFormat f) {
+    switch (f) {
+        case AttribFormat::Float32: case AttribFormat::UInt32: case AttribFormat::SInt32: return 4;
+        case AttribFormat::Float16: case AttribFormat::UNorm16: case AttribFormat::SNorm16:
+        case AttribFormat::UInt16: case AttribFormat::SInt16: return 2;
+        default: return 1;
+    }
+}
+
+}  // namespace radical::gfx

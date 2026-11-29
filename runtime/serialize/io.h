@@ -1,0 +1,118 @@
+// File access and byte decoding for the serialized-file loader.
+//
+// Everything in runtime/serialize reads files through IFileSystem/IFile, so a host can map them
+// to stdio, sceIo or a bundle without the loader knowing. Offsets are 64-bit even on 32-bit
+// targets (format 22 files and .resource streams can pass 4 GB).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace radical::serialize {
+
+class IFile {
+public:
+    virtual ~IFile() = default;
+    virtual uint64_t size() const = 0;
+    // Reads exactly len bytes at offset. False on a short read or an I/O error.
+    virtual bool read(uint64_t offset, void* dst, size_t len) = 0;
+};
+
+class IFileSystem {
+public:
+    virtual ~IFileSystem() = default;
+    // Opens a file for reading; nullptr if it doesn't exist. Paths use '/'.
+    virtual std::unique_ptr<IFile> open(const std::string& path) = 0;
+};
+
+// stdio-backed file system, the default on PC. Paths are passed to fopen as UTF-8.
+class StdFileSystem : public IFileSystem {
+public:
+    std::unique_ptr<IFile> open(const std::string& path) override;
+};
+
+// A file held in memory (tests, decompressed bundle members).
+class MemoryFile : public IFile {
+public:
+    explicit MemoryFile(std::vector<uint8_t> data) : data_(std::move(data)) {}
+    uint64_t size() const override { return data_.size(); }
+    bool read(uint64_t offset, void* dst, size_t len) override;
+    const std::vector<uint8_t>& data() const { return data_; }
+
+private:
+    std::vector<uint8_t> data_;
+};
+
+// Reads little- or big-endian values from a byte range. Never throws: a read past the end sets
+// the error flag and returns zeros, so callers check ok() once after a batch of reads.
+// Alignment is relative to the start of the range.
+class ByteReader {
+public:
+    ByteReader() = default;
+    ByteReader(const uint8_t* data, size_t size, bool big_endian = false)
+        : data_(data), size_(size), big_(big_endian) {}
+
+    bool ok() const { return !failed_; }
+    void fail() { failed_ = true; }
+    size_t pos() const { return pos_; }
+    size_t size() const { return size_; }
+    size_t remaining() const { return pos_ <= size_ ? size_ - pos_ : 0; }
+    const uint8_t* data() const { return data_; }
+    const uint8_t* cursor() const { return data_ + pos_; }
+    bool big_endian() const { return big_; }
+    void set_big_endian(bool big) { big_ = big; }
+
+    void seek(size_t pos) {
+        if (pos > size_) failed_ = true;
+        else pos_ = pos;
+    }
+    bool skip(size_t n) {
+        if (n > remaining()) { failed_ = true; pos_ = size_; return false; }
+        pos_ += n;
+        return true;
+    }
+    void align(size_t a = 4) {
+        size_t pad = (a - pos_ % a) % a;
+        if (pad > remaining()) { failed_ = true; pos_ = size_; return; }
+        pos_ += pad;
+    }
+
+    uint8_t u8() { uint8_t v = 0; raw(&v, 1); return v; }
+    int8_t i8() { return static_cast<int8_t>(u8()); }
+    bool boolean() { return u8() != 0; }
+    uint16_t u16() { return static_cast<uint16_t>(num(2)); }
+    int16_t i16() { return static_cast<int16_t>(num(2)); }
+    uint32_t u32() { return static_cast<uint32_t>(num(4)); }
+    int32_t i32() { return static_cast<int32_t>(num(4)); }
+    uint64_t u64() { return num(8); }
+    int64_t i64() { return static_cast<int64_t>(num(8)); }
+    float f32();
+    double f64();
+
+    bool bytes(void* dst, size_t n) { return raw(dst, n); }
+    // A NUL-terminated string; the terminator is consumed.
+    bool cstr(std::string& out);
+    // A Unity string: int32 length, bytes, then align to 4.
+    bool aligned_string(std::string& out);
+
+private:
+    bool raw(void* dst, size_t n);
+    uint64_t num(int n);
+
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+    size_t pos_ = 0;
+    bool big_ = false;
+    bool failed_ = false;
+};
+
+// Joins a directory and a relative path with '/'.
+std::string join_path(const std::string& dir, const std::string& rel);
+// The part of a path after the last '/' or '\\'.
+std::string base_name(const std::string& path);
+std::string to_lower(std::string s);
+
+}  // namespace radical::serialize

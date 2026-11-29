@@ -1,0 +1,223 @@
+// The portable graphics device: what runtime/render needs from a GPU API, and no more.
+//
+// Sized for D3D11 (gfx/d3d11) and later sceGxm. Programs are opaque platform blobs (DXBC on
+// PC, GXP on the Vita) that the renderer binds through the binding tables the game's own
+// shader data carries, so the device never sees Unity concepts above "slot n of stage s".
+// Pipeline state uses Unity's own ShaderLab enum values (BlendMode, BlendOp, CompareFunction,
+// CullMode, ColorWriteMask), so pass state goes through untranslated.
+//
+// Conventions:
+// - Texture memory row 0 is the row sampled at v = 0, on every backend. The renderer keeps
+//   Unity's rule that v = 0 is the bottom of an image.
+// - Clip space is D3D's: x, y in [-1, 1] with +y up on the target, z in [0, 1]. The renderer
+//   flips y itself when drawing into a texture, as Unity does on D3D.
+// - All calls come from the main thread.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace radical::gfx {
+
+enum class Format : uint8_t {
+    Unknown,
+    RGBA8,       // R8G8B8A8_UNorm
+    RGBA8_SRGB,
+    BGRA8,
+    BGRA8_SRGB,
+    R8,
+    RG8,
+    R16F,
+    RG16F,
+    RGBA16F,
+    R32F,
+    RG32F,
+    RGBA32F,
+    D16,
+    D24S8,
+    D32F,
+    D32FS8,
+    BC1,         // 4x4 blocks: DXT1
+    BC3,         // DXT5
+    BC4,
+    BC5,
+    BC7,
+};
+size_t format_bytes(Format f);  // bytes per pixel, or per 4x4 block for block formats
+bool is_depth(Format f);
+bool is_block(Format f);
+size_t row_pitch(Format f, int width);            // bytes per row (per block row for block formats)
+size_t image_size(Format f, int width, int height);
+
+enum class Stage : uint8_t { Vertex, Fragment, Count };
+enum class Topology : uint8_t { Triangles, Lines, LineStrip, Points };
+
+enum class Filter : uint8_t { Point, Bilinear, Trilinear };
+enum class Wrap : uint8_t { Repeat, Clamp, Mirror, MirrorOnce };  // UnityEngine.TextureWrapMode
+
+struct Sampler {
+    Filter filter = Filter::Bilinear;
+    Wrap wrap_u = Wrap::Repeat;
+    Wrap wrap_v = Wrap::Repeat;
+    uint8_t aniso = 1;
+    bool operator==(const Sampler& o) const {
+        return filter == o.filter && wrap_u == o.wrap_u && wrap_v == o.wrap_v && aniso == o.aniso;
+    }
+};
+
+struct TextureDesc {
+    int width = 0;
+    int height = 0;
+    int mips = 1;
+    Format format = Format::RGBA8;
+    bool render_target = false;  // colour target, or depth target for depth formats
+};
+
+class Texture {
+public:
+    virtual ~Texture() = default;
+    TextureDesc desc;
+};
+
+enum class BufferKind : uint8_t { Vertex, Index };
+
+class Buffer {
+public:
+    virtual ~Buffer() = default;
+    BufferKind kind = BufferKind::Vertex;
+    size_t size = 0;
+};
+
+// Vertex input semantics, by Unity's VertexAttribute order. A program lists the ones it reads.
+enum class Semantic : uint8_t { Position, Normal, Tangent, Color, TexCoord, BlendWeight, BlendIndices, Other };
+
+struct ProgramInput {
+    Semantic semantic = Semantic::Other;
+    uint8_t index = 0;    // TEXCOORD index
+    uint8_t register_ = 0;
+    uint8_t components = 4;  // how many the program reads (mask width)
+};
+
+class Program {
+public:
+    virtual ~Program() = default;
+    Stage stage = Stage::Vertex;
+    std::vector<ProgramInput> inputs;  // vertex programs: the attributes they read
+};
+
+// UnityEngine.Rendering.VertexAttributeFormat.
+enum class AttribFormat : uint8_t {
+    Float32, Float16, UNorm8, SNorm8, UNorm16, SNorm16, UInt8, SInt8, UInt16, SInt16, UInt32, SInt32
+};
+size_t attrib_format_bytes(AttribFormat f);
+
+struct VertexAttrib {
+    Semantic semantic = Semantic::Position;
+    uint8_t index = 0;
+    AttribFormat format = AttribFormat::Float32;
+    uint8_t dim = 4;
+    uint8_t stream = 0;
+    uint16_t offset = 0;
+};
+
+struct VertexStream {
+    Buffer* buffer = nullptr;
+    uint32_t stride = 0;  // 0: every vertex reads the same element (constant attribute)
+    uint32_t offset = 0;
+};
+
+// Pass state, in ShaderLab's values.
+struct BlendState {
+    // UnityEngine.Rendering.BlendMode: 0 Zero, 1 One, 2 DstColor, 3 SrcColor, 4 OneMinusDstColor,
+    // 5 SrcAlpha, 6 OneMinusSrcColor, 7 DstAlpha, 8 OneMinusDstAlpha, 9 SrcAlphaSaturate,
+    // 10 OneMinusSrcAlpha.
+    uint8_t src = 1, dst = 0, src_alpha = 1, dst_alpha = 0;
+    uint8_t op = 0, op_alpha = 0;  // BlendOp: 0 Add, 1 Subtract, 2 ReverseSubtract, 3 Min, 4 Max
+    uint8_t write_mask = 15;       // ColorWriteMask: 1 A, 2 B, 4 G, 8 R
+    bool enabled() const { return !(src == 1 && dst == 0 && src_alpha == 1 && dst_alpha == 0 && op == 0 && op_alpha == 0); }
+};
+
+struct PipelineState {
+    BlendState blend;
+    // CompareFunction: 0 Disabled, 1 Never, 2 Less, 3 Equal, 4 LessEqual, 5 Greater, 6 NotEqual,
+    // 7 GreaterEqual, 8 Always.
+    uint8_t ztest = 4;
+    bool zwrite = true;
+    uint8_t cull = 2;          // CullMode: 0 Off, 1 Front, 2 Back
+    bool front_ccw = false;    // true while drawing into a texture (the y flip turns winding)
+    bool depth_clip = true;
+    float offset_factor = 0, offset_units = 0;
+    bool scissor = false;
+};
+
+struct Viewport {
+    int x = 0, y = 0, width = 0, height = 0;  // in target pixels, y down from the top
+};
+
+struct DrawCall {
+    Program* vs = nullptr;
+    Program* ps = nullptr;
+    PipelineState state;
+    const VertexAttrib* attribs = nullptr;
+    int attrib_count = 0;
+    VertexStream streams[16];
+    int stream_count = 0;
+    Buffer* index_buffer = nullptr;  // null: non-indexed draw of index_count vertices
+    bool index32 = false;
+    Topology topology = Topology::Triangles;
+    uint32_t index_count = 0;
+    uint32_t first_index = 0;
+    int32_t base_vertex = 0;
+};
+
+class Device {
+public:
+    virtual ~Device() = default;
+
+    // --- resources ---
+    // data: mip 0 rows, tightly packed unless pitch is given (bytes per row). May be null.
+    virtual std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data = nullptr, size_t pitch = 0) = 0;
+    virtual void update_texture(Texture* t, int mip, const void* data, size_t pitch = 0) = 0;
+    virtual void generate_mips(Texture* t) = 0;
+    // A buffer the CPU rewrites often (whole or a prefix).
+    virtual std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data = nullptr) = 0;
+    virtual void update_buffer(Buffer* b, const void* data, size_t size) = 0;
+    // A platform program blob (DXBC for D3D11). Null if the device rejects it.
+    virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size) = 0;
+
+    // --- state ---
+    // color and depth may each be null. Both null: the window's back buffer and its depth.
+    virtual void set_render_target(Texture* color, Texture* depth) = 0;
+    virtual void target_size(int& width, int& height) const = 0;  // of the current target
+    virtual void set_viewport(const Viewport& v) = 0;
+    virtual void set_scissor(const Viewport& v) = 0;
+    // Clears inside the viewport (colour), or all of the depth target.
+    virtual void clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) = 0;
+    // Constants for one slot (constant buffer register), copied at the call.
+    virtual void set_constants(Stage stage, int slot, const void* data, size_t size) = 0;
+    virtual void set_texture(Stage stage, int slot, Texture* t) = 0;
+    virtual void set_sampler(Stage stage, int slot, const Sampler& s) = 0;
+    virtual void draw(const DrawCall& call) = 0;
+
+    // --- frame ---
+    virtual void backbuffer_size(int& width, int& height) const = 0;
+    // Presents the back buffer; vsync 0 = immediate, n = every n-th vblank.
+    virtual void present(int vsync) = 0;
+    // Pumps window messages. False once the window was closed.
+    virtual bool pump_events() = 0;
+    // Reads a rectangle of a colour texture (null: the back buffer) as RGBA8, rows in memory
+    // order (row 0 first). False if the format can't be read.
+    virtual bool read_pixels(Texture* t, int x, int y, int width, int height, std::vector<uint8_t>& rgba) = 0;
+    // Copies one texture's whole mip 0 into another of the same size and format.
+    virtual void copy_texture(Texture* src, Texture* dst) = 0;
+};
+
+// The device, created with its window on first use. Null if no device could be made.
+Device* device();
+// The window's client size the device was created with.
+void set_window_size(int width, int height);
+void set_window_title(const char* title);
+
+}  // namespace radical::gfx

@@ -1,0 +1,126 @@
+// Shaders as Unity 6 serializes them, ready to draw with.
+//
+// A Shader object holds m_ParsedForm (properties, subshaders, passes with their state and,
+// per stage, the list of compiled subprograms with their keyword sets) and, per graphics
+// platform, an LZ4-compressed blob. The blob is a table of entries; each subprogram names two:
+// the program itself (a header, its keywords, the platform code: DXBC at offset 38 for D3D11)
+// and its parameters (constant buffers with their members, texture/buffer/sampler bindings).
+// Members and bindings shared by every variant of a stage are stored once, in the stage's
+// m_CommonParameters, and are merged in here, the way Unity's loader does.
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "gfx/device.h"
+#include "serialize/asset_db.h"
+
+namespace radical::render {
+
+struct CBParam {
+    int32_t prop = -1;  // property id of the name
+    std::string name;
+    int offset = 0;     // bytes from the start of the buffer
+    int type = 0;       // ShaderParamType: 0 float, 1 int, 2 bool, 3 half, 4 short, 5 uint
+    int rows = 1;       // vector: components; matrix: rows
+    int columns = 1;
+    bool matrix = false;
+    int array_size = 0;  // 0: not an array
+};
+
+struct CBLayout {
+    int32_t prop = -1;
+    std::string name;
+    int slot = -1;
+    int size = 0;
+    std::vector<CBParam> params;
+};
+
+struct TexBinding {
+    int32_t prop = -1;
+    std::string name;
+    int slot = 0;
+    int sampler_slot = -1;  // the sampler register that goes with it, -1 for none
+    int dim = 2;
+};
+
+struct InlineSampler {
+    int slot = 0;
+    uint32_t flags = 0;  // filter in bits 0-1, wrap u/v/w in 2-3, 4-5, 6-7
+};
+
+struct ProgramVariant {
+    std::vector<uint16_t> keywords;  // indices into ShaderData::keyword_names
+    int gpu_program_type = 0;
+    std::unique_ptr<gfx::Program> program;
+    std::vector<CBLayout> cbs;
+    std::vector<TexBinding> textures;
+    std::vector<InlineSampler> samplers;
+};
+
+struct StageProgram {
+    std::vector<ProgramVariant> variants;
+    bool empty() const { return variants.empty(); }
+};
+
+// A pass state value: a constant, or a property of the material ("[_SrcBlend]").
+struct StateValue {
+    float value = 0;
+    int32_t prop = -1;
+};
+
+struct PassState {
+    StateValue src{1}, dst{0}, src_alpha{1}, dst_alpha{0}, op{0}, op_alpha{0}, col_mask{15};
+    StateValue ztest{4}, zwrite{1}, cull{2}, zclip{1}, offset_factor{0}, offset_units{0};
+};
+
+struct ShaderPass {
+    std::string name;
+    int type = 0;  // 0 normal, 1 UsePass, 2 GrabPass
+    std::map<std::string, std::string> tags;
+    PassState state;
+    StageProgram vs, ps;
+    std::string use_name;
+};
+
+struct SubShader {
+    std::vector<ShaderPass> passes;
+    std::map<std::string, std::string> tags;
+    int lod = 0;
+};
+
+struct ShaderProperty {
+    std::string name;
+    int32_t prop = -1;
+    int type = 0;  // 0 Color, 1 Vector, 2 Float, 3 Range, 4 Texture, 5 Int
+    uint32_t flags = 0;  // SerializedPropertyFlag: 128 MainTexture, 256 MainColor (and others)
+    float def[4] = {0, 0, 0, 0};
+    std::string default_texture;  // "white", "black", "gray", "bump", "red", ""
+    int tex_dim = 2;
+};
+
+struct ShaderData {
+    std::string name;
+    std::vector<ShaderProperty> properties;
+    std::vector<SubShader> subshaders;
+    std::vector<std::string> keyword_names;
+    std::string fallback;
+    int render_queue = 2000;  // from the first subshader's "Queue" tag
+    bool ok = false;
+
+    const ShaderProperty* property(int32_t prop) const;
+    // The subshader used to draw (the first one with a usable pass).
+    const SubShader* active() const;
+};
+
+// Loads a Shader object. Programs are created on the device at once.
+std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h);
+
+// The subprogram for a set of enabled keywords (names): the variant whose keywords are all
+// enabled and that has the most of them.
+const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords);
+
+}  // namespace radical::render

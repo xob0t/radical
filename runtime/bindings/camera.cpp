@@ -1,0 +1,217 @@
+// Camera icalls: enumeration, properties, pixel geometry, the current camera and the screen,
+// viewport and world conversions. Rendering itself is in render/renderer.cpp.
+#include <cmath>
+
+#include "core/object.h"
+#include "render/renderer.h"
+#include "player/player.h"
+#include "scripting/icalls.h"
+#include "scripting/managed.h"
+
+using namespace radical;
+using radical::render::Matrix4;
+
+namespace {
+
+std::vector<Camera*> enabled_cameras() {
+    // Camera.allCameras lists enabled cameras on active GameObjects.
+    std::vector<Camera*> out;
+    for (Camera* c : player::cameras())
+        if (c->enabled && c->game_object && c->game_object->active) out.push_back(c);
+    return out;
+}
+
+struct Ray {
+    Vector3 origin, direction;
+};
+
+// A screen point (pixels, origin bottom-left; z the distance from the camera) to world space.
+Vector3 screen_to_world(Camera* c, const Vector3& p) {
+    Rect pr = render::camera_pixel_rect(c);
+    float nx = pr.width > 0 ? (p.x - pr.x) / pr.width * 2 - 1 : 0;
+    float ny = pr.height > 0 ? (p.y - pr.y) / pr.height * 2 - 1 : 0;
+    Matrix4 cam_to_world = render::camera_world_to_camera(c).inverse();
+    Vector3 local;
+    if (c->orthographic) {
+        float aspect = pr.height > 0 ? pr.width / pr.height : 1;
+        local = {nx * c->orthographic_size * aspect, ny * c->orthographic_size, -p.z};
+    } else {
+        Matrix4 inv = render::camera_projection(c).inverse();
+        // A point on the ray through (nx, ny), then scaled to depth z.
+        float x = inv.at(0, 0) * nx + inv.at(0, 1) * ny + inv.at(0, 2) * -1 + inv.at(0, 3);
+        float y = inv.at(1, 0) * nx + inv.at(1, 1) * ny + inv.at(1, 2) * -1 + inv.at(1, 3);
+        float z = inv.at(2, 0) * nx + inv.at(2, 1) * ny + inv.at(2, 2) * -1 + inv.at(2, 3);
+        float w = inv.at(3, 0) * nx + inv.at(3, 1) * ny + inv.at(3, 2) * -1 + inv.at(3, 3);
+        if (w != 0) {
+            x /= w;
+            y /= w;
+            z /= w;
+        }
+        float s = z != 0 ? -p.z / z : 0;
+        local = {x * s, y * s, -p.z};
+    }
+    return cam_to_world.point(local);
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Camera::GetAllCamerasCount()", int32_t, camera_get_all_count, ()) {
+    return int32_t(enabled_cameras().size());
+}
+
+RADICAL_ICALL("UnityEngine.Camera::GetAllCamerasImpl_Injected(UnityEngine.Camera[])", int32_t, camera_get_all,
+              (Il2CppArray* cams)) {
+    if (!cams) return 0;
+    std::vector<Camera*> list = enabled_cameras();
+    uint32_t n = il2cpp::il2cpp_array_length(cams);
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(cams));
+    uint32_t i = 0;
+    for (; i < n && i < list.size(); i++)
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(cams), &slots[i], managed::wrapper_of(list[i]));
+    return int32_t(i);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_depth_Injected(System.IntPtr)", float, camera_get_depth, (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? c->depth : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_depth_Injected(System.IntPtr,System.Single)", void, camera_set_depth,
+              (intptr_t self, float v)) {
+    if (Camera* c = object_cast<Camera>(self)) c->depth = v;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_orthographicSize_Injected(System.IntPtr)", float, camera_get_ortho_size,
+              (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? c->orthographic_size : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_orthographicSize_Injected(System.IntPtr,System.Single)", void,
+              camera_set_ortho_size, (intptr_t self, float v)) {
+    if (Camera* c = object_cast<Camera>(self)) c->orthographic_size = v;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_nearClipPlane_Injected(System.IntPtr)", float, camera_get_near, (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? c->near_clip : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_farClipPlane_Injected(System.IntPtr)", float, camera_get_far, (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? c->far_clip : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_clearFlags_Injected(System.IntPtr)", int32_t, camera_get_clear_flags,
+              (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? c->clear_flags : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_cullingMask_Injected(System.IntPtr)", int32_t, camera_get_culling_mask,
+              (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? int32_t(c->culling_mask) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_rect_Injected(System.IntPtr,UnityEngine.Rect&)", void, camera_get_rect,
+              (intptr_t self, Rect* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    *ret = c ? c->rect : Rect{0, 0, 1, 1};
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_rect_Injected(System.IntPtr,UnityEngine.Rect&)", void, camera_set_rect,
+              (intptr_t self, Rect* value)) {
+    if (Camera* c = object_cast<Camera>(self)) c->rect = *value;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_targetTexture_Injected(System.IntPtr)", intptr_t, camera_get_target_texture,
+              (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return managed::return_object(c ? c->target_texture : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_targetTexture_Injected(System.IntPtr,System.IntPtr)", void,
+              camera_set_target_texture, (intptr_t self, intptr_t texture)) {
+    if (Camera* c = object_cast<Camera>(self)) c->target_texture = object_from_ptr(texture);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_pixelWidth_Injected(System.IntPtr)", int32_t, camera_get_pixel_width, (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? int32_t(std::lround(render::camera_pixel_rect(c).width)) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_pixelHeight_Injected(System.IntPtr)", int32_t, camera_get_pixel_height,
+              (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? int32_t(std::lround(render::camera_pixel_rect(c).height)) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_pixelRect_Injected(System.IntPtr,UnityEngine.Rect&)", void, camera_get_pixel_rect,
+              (intptr_t self, Rect* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    *ret = c ? render::camera_pixel_rect(c) : Rect{0, 0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_currentInternal_Injected()", intptr_t, camera_get_current, ()) {
+    return managed::return_object(render::current_camera());
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_eventMask_Injected(System.IntPtr)", int32_t, camera_get_event_mask, (intptr_t self)) {
+    return -1;  // Camera.eventMask defaults to every layer
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_targetDisplay_Injected(System.IntPtr)", int32_t, camera_get_target_display,
+              (intptr_t self)) {
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ScreenToWorldPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
+              void, camera_screen_to_world, (intptr_t self, const Vector3* pos, int32_t eye, Vector3* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    *ret = c ? screen_to_world(c, *pos) : *pos;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ScreenToViewportPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
+              camera_screen_to_viewport, (intptr_t self, const Vector3* pos, Vector3* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    Rect pr = c ? render::camera_pixel_rect(c) : Rect{0, 0, 1, 1};
+    *ret = {pr.width > 0 ? (pos->x - pr.x) / pr.width : 0, pr.height > 0 ? (pos->y - pr.y) / pr.height : 0, pos->z};
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ViewportToWorldPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
+              void, camera_viewport_to_world, (intptr_t self, const Vector3* pos, int32_t eye, Vector3* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    if (!c) {
+        *ret = *pos;
+        return;
+    }
+    Rect pr = render::camera_pixel_rect(c);
+    *ret = screen_to_world(c, {pr.x + pos->x * pr.width, pr.y + pos->y * pr.height, pos->z});
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ScreenPointToRay_Injected(System.IntPtr,UnityEngine.Vector2&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Ray&)",
+              void, camera_screen_point_to_ray, (intptr_t self, const Vector2* pos, int32_t eye, Ray* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    if (!c) {
+        *ret = {{pos->x, pos->y, 0}, {0, 0, 1}};
+        return;
+    }
+    Vector3 a = screen_to_world(c, {pos->x, pos->y, c->near_clip});
+    Vector3 b = screen_to_world(c, {pos->x, pos->y, c->near_clip + 1});
+    Vector3 d{b.x - a.x, b.y - a.y, b.z - a.z};
+    float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    if (len > 0) d = {d.x / len, d.y / len, d.z / len};
+    *ret = {a, d};
+}
+
+// No physics scene to raycast against: nothing is hit.
+RADICAL_ICALL("UnityEngine.CameraRaycastHelper::RaycastTry_Injected(System.IntPtr,UnityEngine.Ray&,System.Single,System.Int32)",
+              intptr_t, camera_raycast_try, (intptr_t cam, const Ray* ray, float distance, int32_t mask)) {
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.CameraRaycastHelper::RaycastTry2D_Injected(System.IntPtr,UnityEngine.Ray&,System.Single,System.Int32)",
+              intptr_t, camera_raycast_try_2d, (intptr_t cam, const Ray* ray, float distance, int32_t mask)) {
+    return 0;
+}

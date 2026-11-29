@@ -1,0 +1,34 @@
+# Rules for agents working in this repo
+
+Radical is an open Unity-compatible runtime for the PS Vita and PC. Read `docs/plan.md` first.
+
+## The user's PC
+
+- Never open a window that comes to the foreground, takes focus or otherwise distracts the user. They use this PC while agents work.
+- Run Radical with `RADICAL_WINDOW=hidden`. Rendering, present and back-buffer readback still work, so take screenshots with `RADICAL_RENDER_SHOT=<frames>`, not from the screen.
+- Don't start GUI tools, installers or editors that show windows. If a step really needs one, stop and ask.
+
+## Content
+
+- No game files in the repo. That covers assets, dumped data, shader blobs, and recovered or decompiled game code. It also covers anything from Unity's or Sony's installers, including libil2cpp. Run output goes under `work/`, which is gitignored.
+- Generated type-tree schemas stay in `work/typetrees/`. Their source data, AssetRipper's TypeTreeDumps, has no licence.
+- The game folder and the other `*-vita` repos are read-only. You may copy code from the ports, which are MIT, if you credit them.
+- No Steam emulation. Don't work around the game's Steam or ownership checks. `--ignore-quit` exists for measuring and must not be used to get past a failed check.
+## How changes land
+
+- The repo is `xob0t/radical` on GitHub. It's private, and its default branch is `main`.
+- Every agent works in its own git worktree on its own branch, never in the main checkout. Name branches `<area>/<short-topic>`, for example `input/keyboard-gamepad`.
+- When the work is done and verified, push the branch and open a pull request against `main` with `gh pr create`. In the PR description, say what changed, how you verified it (commands and results), and what's left. Never push to `main` directly, merge your own PR or force-push someone else's branch.
+- Keep each PR to one topic. If your work depends on another open PR, branch from that PR's branch and say so in the description.
+- Don't create other repos, and don't change the repo's settings or visibility.
+
+## Shared hardware
+
+The PS Vita and the Vita3K host `green` are shared with other sessions. Use the lock and queue tools described in rubinite-vita's `docs/console-queue.md` and in the `vita3k-debug` skill.
+
+## Build and run
+
+- Toolchain: MinGW-w64 GCC 15.2, CMake and Ninja. Build with `cmake -G Ninja -B build && cmake --build build`.
+- Schemas: `python -I tools/typetrees/gen_schema.py 6000.0.60f1 6000.0.51f1`.
+- Run: `RADICAL_WINDOW=hidden build/radical.exe --game "<T2D folder>" --frames N`. If you pass `--work <dir>`, also pass `--schemas work/typetrees`.
+- Output: the icall report is in `work/run/icall-report.txt` and the log in `work/run/radical.log`.

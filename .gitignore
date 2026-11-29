@@ -1,0 +1,15 @@
+# Build output
+/build/
+/build-*/
+
+# Run output: logs, reports, the sandboxed save folder
+/work/
+
+# Never commit game files or anything taken from Unity's or Sony's installers
+*.assets
+*.resS
+*.resource
+global-metadata.dat
+GameAssembly.dll
+UnityPlayer.dll
+baselib.dll

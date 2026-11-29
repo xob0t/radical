@@ -1,0 +1,936 @@
+// The D3D11 backend of gfx::Device, with its Win32 window.
+//
+// One window, one flip-model swap chain (R8G8B8A8_UNORM, stretched into the client area when
+// the window is resized), immediate context only. State objects, input layouts, samplers and
+// constant buffers are cached by value; resources are plain D3D11 objects behind the gfx types.
+#include <windows.h>
+
+#include <d3d11.h>
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <unordered_map>
+
+#include "core/log.h"
+#include "gfx/device.h"
+
+namespace radical::gfx {
+
+namespace {
+
+template <class T>
+void release(T*& p) {
+    if (p) p->Release();
+    p = nullptr;
+}
+
+DXGI_FORMAT dxgi_format(Format f) {
+    switch (f) {
+        case Format::RGBA8: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case Format::RGBA8_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        case Format::BGRA8: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case Format::BGRA8_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        case Format::R8: return DXGI_FORMAT_R8_UNORM;
+        case Format::RG8: return DXGI_FORMAT_R8G8_UNORM;
+        case Format::R16F: return DXGI_FORMAT_R16_FLOAT;
+        case Format::RG16F: return DXGI_FORMAT_R16G16_FLOAT;
+        case Format::RGBA16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case Format::R32F: return DXGI_FORMAT_R32_FLOAT;
+        case Format::RG32F: return DXGI_FORMAT_R32G32_FLOAT;
+        case Format::RGBA32F: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case Format::D16: return DXGI_FORMAT_D16_UNORM;
+        case Format::D24S8: return DXGI_FORMAT_D24_UNORM_S8_UINT;
+        case Format::D32F: return DXGI_FORMAT_D32_FLOAT;
+        case Format::D32FS8: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        case Format::BC1: return DXGI_FORMAT_BC1_UNORM;
+        case Format::BC3: return DXGI_FORMAT_BC3_UNORM;
+        case Format::BC4: return DXGI_FORMAT_BC4_UNORM;
+        case Format::BC5: return DXGI_FORMAT_BC5_UNORM;
+        case Format::BC7: return DXGI_FORMAT_BC7_UNORM;
+        case Format::Unknown: break;
+    }
+    return DXGI_FORMAT_UNKNOWN;
+}
+
+DXGI_FORMAT attrib_dxgi(AttribFormat f, int dim) {
+    static const DXGI_FORMAT f32[] = {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+    static const DXGI_FORMAT f16[] = {DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+    static const DXGI_FORMAT un8[] = {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
+    static const DXGI_FORMAT sn8[] = {DXGI_FORMAT_R8_SNORM, DXGI_FORMAT_R8G8_SNORM, DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_SNORM};
+    static const DXGI_FORMAT un16[] = {DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM};
+    static const DXGI_FORMAT sn16[] = {DXGI_FORMAT_R16_SNORM, DXGI_FORMAT_R16G16_SNORM, DXGI_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R16G16B16A16_SNORM};
+    static const DXGI_FORMAT u8[] = {DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8G8_UINT, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UINT};
+    static const DXGI_FORMAT s8[] = {DXGI_FORMAT_R8_SINT, DXGI_FORMAT_R8G8_SINT, DXGI_FORMAT_R8G8B8A8_SINT, DXGI_FORMAT_R8G8B8A8_SINT};
+    static const DXGI_FORMAT u16[] = {DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16G16_UINT, DXGI_FORMAT_R16G16B16A16_UINT, DXGI_FORMAT_R16G16B16A16_UINT};
+    static const DXGI_FORMAT s16[] = {DXGI_FORMAT_R16_SINT, DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16B16A16_SINT, DXGI_FORMAT_R16G16B16A16_SINT};
+    static const DXGI_FORMAT u32[] = {DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32A32_UINT};
+    static const DXGI_FORMAT s32[] = {DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32B32_SINT, DXGI_FORMAT_R32G32B32A32_SINT};
+    int i = dim < 1 ? 0 : dim > 4 ? 3 : dim - 1;
+    switch (f) {
+        case AttribFormat::Float32: return f32[i];
+        case AttribFormat::Float16: return f16[i];
+        case AttribFormat::UNorm8: return un8[i];
+        case AttribFormat::SNorm8: return sn8[i];
+        case AttribFormat::UNorm16: return un16[i];
+        case AttribFormat::SNorm16: return sn16[i];
+        case AttribFormat::UInt8: return u8[i];
+        case AttribFormat::SInt8: return s8[i];
+        case AttribFormat::UInt16: return u16[i];
+        case AttribFormat::SInt16: return s16[i];
+        case AttribFormat::UInt32: return u32[i];
+        case AttribFormat::SInt32: return s32[i];
+    }
+    return DXGI_FORMAT_R32G32B32A32_FLOAT;
+}
+
+const char* semantic_name(Semantic s) {
+    switch (s) {
+        case Semantic::Position: return "POSITION";
+        case Semantic::Normal: return "NORMAL";
+        case Semantic::Tangent: return "TANGENT";
+        case Semantic::Color: return "COLOR";
+        case Semantic::TexCoord: return "TEXCOORD";
+        case Semantic::BlendWeight: return "BLENDWEIGHT";
+        case Semantic::BlendIndices: return "BLENDINDICES";
+        case Semantic::Other: break;
+    }
+    return "";
+}
+
+Semantic semantic_from(const char* name) {
+    if (!_stricmp(name, "POSITION") || !_stricmp(name, "SV_POSITION")) return Semantic::Position;
+    if (!_stricmp(name, "NORMAL")) return Semantic::Normal;
+    if (!_stricmp(name, "TANGENT")) return Semantic::Tangent;
+    if (!_stricmp(name, "COLOR")) return Semantic::Color;
+    if (!_stricmp(name, "TEXCOORD")) return Semantic::TexCoord;
+    if (!_stricmp(name, "BLENDWEIGHT") || !_stricmp(name, "BLENDWEIGHTS")) return Semantic::BlendWeight;
+    if (!_stricmp(name, "BLENDINDICES")) return Semantic::BlendIndices;
+    return Semantic::Other;
+}
+
+D3D11_BLEND blend_factor(uint8_t m, bool alpha) {
+    switch (m) {
+        case 0: return D3D11_BLEND_ZERO;
+        case 1: return D3D11_BLEND_ONE;
+        case 2: return alpha ? D3D11_BLEND_DEST_ALPHA : D3D11_BLEND_DEST_COLOR;
+        case 3: return alpha ? D3D11_BLEND_SRC_ALPHA : D3D11_BLEND_SRC_COLOR;
+        case 4: return alpha ? D3D11_BLEND_INV_DEST_ALPHA : D3D11_BLEND_INV_DEST_COLOR;
+        case 5: return D3D11_BLEND_SRC_ALPHA;
+        case 6: return alpha ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_INV_SRC_COLOR;
+        case 7: return D3D11_BLEND_DEST_ALPHA;
+        case 8: return D3D11_BLEND_INV_DEST_ALPHA;
+        case 9: return D3D11_BLEND_SRC_ALPHA_SAT;
+        case 10: return D3D11_BLEND_INV_SRC_ALPHA;
+    }
+    return D3D11_BLEND_ONE;
+}
+
+D3D11_BLEND_OP blend_op(uint8_t op) {
+    switch (op) {
+        case 1: return D3D11_BLEND_OP_SUBTRACT;
+        case 2: return D3D11_BLEND_OP_REV_SUBTRACT;
+        case 3: return D3D11_BLEND_OP_MIN;
+        case 4: return D3D11_BLEND_OP_MAX;
+    }
+    return D3D11_BLEND_OP_ADD;
+}
+
+D3D11_COMPARISON_FUNC compare_func(uint8_t f) {
+    switch (f) {
+        case 1: return D3D11_COMPARISON_NEVER;
+        case 2: return D3D11_COMPARISON_LESS;
+        case 3: return D3D11_COMPARISON_EQUAL;
+        case 4: return D3D11_COMPARISON_LESS_EQUAL;
+        case 5: return D3D11_COMPARISON_GREATER;
+        case 6: return D3D11_COMPARISON_NOT_EQUAL;
+        case 7: return D3D11_COMPARISON_GREATER_EQUAL;
+    }
+    return D3D11_COMPARISON_ALWAYS;
+}
+
+D3D11_TEXTURE_ADDRESS_MODE address(Wrap w) {
+    switch (w) {
+        case Wrap::Repeat: return D3D11_TEXTURE_ADDRESS_WRAP;
+        case Wrap::Clamp: return D3D11_TEXTURE_ADDRESS_CLAMP;
+        case Wrap::Mirror: return D3D11_TEXTURE_ADDRESS_MIRROR;
+        case Wrap::MirrorOnce: return D3D11_TEXTURE_ADDRESS_MIRROR_ONCE;
+    }
+    return D3D11_TEXTURE_ADDRESS_WRAP;
+}
+
+// DXBC input signature (ISGN): the vertex attributes a program reads.
+std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size) {
+    std::vector<ProgramInput> out;
+    if (size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return out;
+    uint32_t chunks = 0;
+    std::memcpy(&chunks, blob + 28, 4);
+    for (uint32_t c = 0; c < chunks && 32 + c * 4 + 4 <= size; c++) {
+        uint32_t off = 0;
+        std::memcpy(&off, blob + 32 + c * 4, 4);
+        if (off + 8 > size) continue;
+        if (std::memcmp(blob + off, "ISGN", 4) != 0) continue;
+        const uint8_t* data = blob + off + 8;
+        uint32_t chunk_size = 0, count = 0;
+        std::memcpy(&chunk_size, blob + off + 4, 4);
+        std::memcpy(&count, data, 4);
+        for (uint32_t i = 0; i < count && 8 + (i + 1) * 24 <= chunk_size; i++) {
+            const uint8_t* e = data + 8 + i * 24;
+            uint32_t name_off, sem_index, sysval, comp_type, reg;
+            std::memcpy(&name_off, e, 4);
+            std::memcpy(&sem_index, e + 4, 4);
+            std::memcpy(&sysval, e + 8, 4);
+            std::memcpy(&comp_type, e + 12, 4);
+            std::memcpy(&reg, e + 16, 4);
+            uint8_t mask = e[20];
+            if (sysval != 0 || name_off >= chunk_size) continue;  // SV_VertexID and friends
+            ProgramInput in;
+            in.semantic = semantic_from(reinterpret_cast<const char*>(data + name_off));
+            in.index = uint8_t(sem_index);
+            in.register_ = uint8_t(reg);
+            int comps = 0;
+            for (int b = 0; b < 4; b++)
+                if (mask & (1 << b)) comps = b + 1;
+            in.components = uint8_t(comps);
+            if (in.semantic == Semantic::Other)
+                RWARN("d3d11", "vertex input %s%u has no mesh channel", reinterpret_cast<const char*>(data + name_off), sem_index);
+            out.push_back(in);
+        }
+    }
+    return out;
+}
+
+class D3DTexture : public Texture {
+public:
+    ~D3DTexture() override {
+        release(srv);
+        release(rtv);
+        release(dsv);
+        release(tex);
+    }
+    ID3D11Texture2D* tex = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11DepthStencilView* dsv = nullptr;
+};
+
+class D3DBuffer : public Buffer {
+public:
+    ~D3DBuffer() override { release(buf); }
+    ID3D11Buffer* buf = nullptr;
+};
+
+class D3DProgram : public Program {
+public:
+    ~D3DProgram() override {
+        release(vs);
+        release(ps);
+    }
+    ID3D11VertexShader* vs = nullptr;
+    ID3D11PixelShader* ps = nullptr;
+    std::vector<uint8_t> blob;  // vertex programs: kept for input layouts
+};
+
+class D3D11Device : public Device {
+public:
+    bool init(int width, int height, const char* title);
+    ~D3D11Device() override;
+
+    std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
+    void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
+    void generate_mips(Texture* t) override;
+    std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data) override;
+    void update_buffer(Buffer* b, const void* data, size_t size) override;
+    std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size) override;
+
+    void set_render_target(Texture* color, Texture* depth) override;
+    void target_size(int& width, int& height) const override;
+    void set_viewport(const Viewport& v) override;
+    void set_scissor(const Viewport& v) override;
+    void clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) override;
+    void set_constants(Stage stage, int slot, const void* data, size_t size) override;
+    void set_texture(Stage stage, int slot, Texture* t) override;
+    void set_sampler(Stage stage, int slot, const Sampler& s) override;
+    void draw(const DrawCall& call) override;
+
+    void backbuffer_size(int& width, int& height) const override {
+        width = bb_width_;
+        height = bb_height_;
+    }
+    void present(int vsync) override;
+    bool pump_events() override;
+    bool read_pixels(Texture* t, int x, int y, int width, int height, std::vector<uint8_t>& rgba) override;
+    void copy_texture(Texture* src, Texture* dst) override;
+
+    bool closed = false;
+    HWND hwnd = nullptr;
+    std::string window_mode_ = "normal";
+
+private:
+    void bind_targets();
+    ID3D11BlendState* blend_state(const BlendState& b);
+    ID3D11RasterizerState* raster_state(const PipelineState& s);
+    ID3D11DepthStencilState* depth_state(const PipelineState& s);
+    ID3D11InputLayout* input_layout(D3DProgram* vs, const VertexAttrib* attribs, int count, int& default_slot);
+
+    ID3D11Device* dev_ = nullptr;
+    ID3D11DeviceContext* ctx_ = nullptr;
+    ID3D11DeviceContext1* ctx1_ = nullptr;
+    IDXGISwapChain1* swap_ = nullptr;
+    ID3D11RenderTargetView* bb_rtv_ = nullptr;
+    ID3D11Texture2D* bb_tex_ = nullptr;
+    D3DTexture bb_depth_;
+    int bb_width_ = 0, bb_height_ = 0;
+
+    D3DTexture* color_ = nullptr;  // null: back buffer
+    D3DTexture* depth_ = nullptr;
+    bool targets_dirty_ = true;
+    Viewport viewport_;
+
+    std::unordered_map<uint64_t, ID3D11BlendState*> blend_states_;
+    std::unordered_map<uint64_t, ID3D11RasterizerState*> raster_states_;
+    std::unordered_map<uint32_t, ID3D11DepthStencilState*> depth_states_;
+    std::map<std::pair<const void*, std::string>, ID3D11InputLayout*> layouts_;
+    std::map<uint32_t, ID3D11SamplerState*> samplers_;
+    struct CB {
+        ID3D11Buffer* buf = nullptr;
+        size_t size = 0;
+    };
+    CB constants_[int(Stage::Count)][16];
+    ID3D11Buffer* defaults_ = nullptr;  // constant attributes: zeros, then (1,1,1,1) for COLOR
+};
+
+D3D11Device* g_device = nullptr;
+bool g_tried = false;
+int g_width = 960, g_height = 544;
+std::string g_title = "Radical";
+
+LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CLOSE:
+            if (g_device) g_device->closed = true;
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+std::wstring widen(const std::string& s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), int(s.size()), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), int(s.size()), &w[0], n);
+    return w;
+}
+
+bool D3D11Device::init(int width, int height, const char* title) {
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof wc;
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = window_proc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"RadicalWindow";
+    RegisterClassExW(&wc);
+    // RADICAL_WINDOW picks how the window appears:
+    //   normal      shown and activated (the default, for a person playing)
+    //   noactivate  shown behind other windows without taking focus
+    //   hidden      never shown; rendering, present and readback still work (for agents and tests)
+    const char* mode_env = std::getenv("RADICAL_WINDOW");
+    std::string mode = mode_env ? mode_env : "normal";
+    if (mode != "normal" && mode != "noactivate" && mode != "hidden") {
+        RWARN("d3d11", "RADICAL_WINDOW=%s is not normal, noactivate or hidden; using hidden", mode.c_str());
+        mode = "hidden";
+    }
+    window_mode_ = mode;
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    DWORD ex_style = mode == "noactivate" ? DWORD(WS_EX_NOACTIVATE) : 0;
+    RECT r = {0, 0, width, height};
+    AdjustWindowRect(&r, style, FALSE);
+    hwnd = CreateWindowExW(ex_style, wc.lpszClassName, widen(title).c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
+                           r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
+    if (!hwnd) {
+        RERROR("d3d11", "CreateWindow failed: %lu", GetLastError());
+        return false;
+    }
+
+    D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    D3D_FEATURE_LEVEL got;
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, 3, D3D11_SDK_VERSION, &dev_,
+                                   &got, &ctx_);
+    if (FAILED(hr)) {
+        RWARN("d3d11", "hardware device failed (0x%08lx), trying WARP", hr);
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels, 3, D3D11_SDK_VERSION, &dev_, &got, &ctx_);
+    }
+    if (FAILED(hr)) {
+        RERROR("d3d11", "D3D11CreateDevice failed: 0x%08lx", hr);
+        return false;
+    }
+    ctx_->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1_));
+
+    IDXGIDevice* dxgi_dev = nullptr;
+    IDXGIAdapter* adapter = nullptr;
+    IDXGIFactory2* factory = nullptr;
+    dev_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev));
+    if (dxgi_dev) dxgi_dev->GetAdapter(&adapter);
+    if (adapter) adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory));
+    if (adapter) {
+        DXGI_ADAPTER_DESC ad;
+        if (SUCCEEDED(adapter->GetDesc(&ad))) {
+            char name[256];
+            WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, name, sizeof name, nullptr, nullptr);
+            RLOG("d3d11", "adapter %s, feature level %x", name, unsigned(got));
+        }
+    }
+    if (!factory) {
+        RERROR("d3d11", "no IDXGIFactory2");
+        return false;
+    }
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = UINT(width);
+    sd.Height = UINT(height);
+    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2;
+    sd.Scaling = DXGI_SCALING_STRETCH;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    hr = factory->CreateSwapChainForHwnd(dev_, hwnd, &sd, nullptr, nullptr, &swap_);
+    if (FAILED(hr)) {
+        RWARN("d3d11", "flip-model swap chain failed (0x%08lx), using a blt-model one", hr);
+        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        sd.BufferCount = 1;
+        hr = factory->CreateSwapChainForHwnd(dev_, hwnd, &sd, nullptr, nullptr, &swap_);
+    }
+    factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+    release(factory);
+    release(adapter);
+    release(dxgi_dev);
+    if (FAILED(hr)) {
+        RERROR("d3d11", "CreateSwapChainForHwnd failed: 0x%08lx", hr);
+        return false;
+    }
+    swap_->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb_tex_));
+    dev_->CreateRenderTargetView(bb_tex_, nullptr, &bb_rtv_);
+    bb_width_ = width;
+    bb_height_ = height;
+
+    D3D11_TEXTURE2D_DESC dd = {};
+    dd.Width = UINT(width);
+    dd.Height = UINT(height);
+    dd.MipLevels = 1;
+    dd.ArraySize = 1;
+    dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    dd.SampleDesc.Count = 1;
+    dd.Usage = D3D11_USAGE_DEFAULT;
+    dd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    dev_->CreateTexture2D(&dd, nullptr, &bb_depth_.tex);
+    if (bb_depth_.tex) dev_->CreateDepthStencilView(bb_depth_.tex, nullptr, &bb_depth_.dsv);
+    bb_depth_.desc.width = width;
+    bb_depth_.desc.height = height;
+    bb_depth_.desc.format = Format::D24S8;
+
+    // Constant vertex attributes for channels a mesh lacks: 16 bytes of zeros, then white.
+    const float defaults[8] = {0, 0, 0, 0, 1, 1, 1, 1};
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = sizeof defaults;
+    bd.Usage = D3D11_USAGE_IMMUTABLE;
+    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA init = {defaults, 0, 0};
+    dev_->CreateBuffer(&bd, &init, &defaults_);
+
+    if (window_mode_ == "normal") {
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        UpdateWindow(hwnd);
+    } else if (window_mode_ == "noactivate") {
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    viewport_ = {0, 0, width, height};
+    RLOG("d3d11", "window %dx%d (%s)", width, height, window_mode_.c_str());
+    return true;
+}
+
+D3D11Device::~D3D11Device() {
+    for (auto& p : blend_states_) p.second->Release();
+    for (auto& p : raster_states_) p.second->Release();
+    for (auto& p : depth_states_) p.second->Release();
+    for (auto& p : layouts_) p.second->Release();
+    for (auto& p : samplers_) p.second->Release();
+    for (auto& stage : constants_)
+        for (CB& cb : stage) release(cb.buf);
+    release(defaults_);
+    release(bb_rtv_);
+    release(bb_tex_);
+    release(swap_);
+    release(ctx1_);
+    release(ctx_);
+    release(dev_);
+}
+
+std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, const void* data, size_t pitch) {
+    auto t = std::make_unique<D3DTexture>();
+    t->desc = desc;
+    DXGI_FORMAT fmt = dxgi_format(desc.format);
+    if (fmt == DXGI_FORMAT_UNKNOWN || desc.width <= 0 || desc.height <= 0) return nullptr;
+    bool depth = is_depth(desc.format);
+    bool block = is_block(desc.format);
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = UINT(desc.width);
+    td.Height = UINT(desc.height);
+    td.MipLevels = UINT(desc.mips < 1 ? 1 : desc.mips);
+    td.ArraySize = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    if (depth) {
+        td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    } else {
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        // Mipped colour textures can render, so GenerateMips works on them.
+        if (desc.render_target || (!block && td.MipLevels > 1)) td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+        if (!block && td.MipLevels > 1) td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    }
+    HRESULT hr = dev_->CreateTexture2D(&td, nullptr, &t->tex);
+    if (FAILED(hr)) {
+        RERROR("d3d11", "CreateTexture2D %dx%d format %d failed: 0x%08lx", desc.width, desc.height, int(desc.format), hr);
+        return nullptr;
+    }
+    if (depth) {
+        dev_->CreateDepthStencilView(t->tex, nullptr, &t->dsv);
+    } else {
+        dev_->CreateShaderResourceView(t->tex, nullptr, &t->srv);
+        if (td.BindFlags & D3D11_BIND_RENDER_TARGET) {
+            D3D11_RENDER_TARGET_VIEW_DESC rd = {};
+            rd.Format = fmt;
+            rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            dev_->CreateRenderTargetView(t->tex, &rd, &t->rtv);
+        }
+    }
+    if (data) update_texture(t.get(), 0, data, pitch);
+    return t;
+}
+
+void D3D11Device::update_texture(Texture* t, int mip, const void* data, size_t pitch) {
+    auto* dt = static_cast<D3DTexture*>(t);
+    if (!dt || !dt->tex || !data) return;
+    int w = std::max(1, t->desc.width >> mip);
+    if (!pitch) pitch = row_pitch(t->desc.format, w);
+    ctx_->UpdateSubresource(dt->tex, UINT(mip), nullptr, data, UINT(pitch), 0);
+}
+
+void D3D11Device::generate_mips(Texture* t) {
+    auto* dt = static_cast<D3DTexture*>(t);
+    if (dt && dt->srv && t->desc.mips > 1 && dt->rtv) ctx_->GenerateMips(dt->srv);
+}
+
+std::unique_ptr<Buffer> D3D11Device::create_buffer(BufferKind kind, size_t size, const void* data) {
+    auto b = std::make_unique<D3DBuffer>();
+    b->kind = kind;
+    b->size = size;
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = UINT((size + 15) & ~size_t(15));
+    if (!bd.ByteWidth) bd.ByteWidth = 16;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = kind == BufferKind::Vertex ? D3D11_BIND_VERTEX_BUFFER : D3D11_BIND_INDEX_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    HRESULT hr = dev_->CreateBuffer(&bd, nullptr, &b->buf);
+    if (FAILED(hr)) {
+        RERROR("d3d11", "CreateBuffer %zu failed: 0x%08lx", size, hr);
+        return nullptr;
+    }
+    b->size = bd.ByteWidth;
+    if (data) update_buffer(b.get(), data, size);
+    return b;
+}
+
+void D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
+    auto* db = static_cast<D3DBuffer*>(b);
+    if (!db || !db->buf || !size) return;
+    if (size > b->size) size = b->size;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx_->Map(db->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
+    std::memcpy(m.pData, data, size);
+    ctx_->Unmap(db->buf, 0);
+}
+
+std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* blob, size_t size) {
+    auto p = std::make_unique<D3DProgram>();
+    p->stage = stage;
+    HRESULT hr;
+    if (stage == Stage::Vertex) {
+        hr = dev_->CreateVertexShader(blob, size, nullptr, &p->vs);
+        p->blob.assign(static_cast<const uint8_t*>(blob), static_cast<const uint8_t*>(blob) + size);
+        p->inputs = parse_isgn(static_cast<const uint8_t*>(blob), size);
+    } else {
+        hr = dev_->CreatePixelShader(blob, size, nullptr, &p->ps);
+    }
+    if (FAILED(hr)) {
+        RERROR("d3d11", "Create%sShader failed: 0x%08lx", stage == Stage::Vertex ? "Vertex" : "Pixel", hr);
+        return nullptr;
+    }
+    return p;
+}
+
+void D3D11Device::set_render_target(Texture* color, Texture* depth) {
+    color_ = static_cast<D3DTexture*>(color);
+    depth_ = static_cast<D3DTexture*>(depth);
+    targets_dirty_ = true;
+    // A texture can't be read and written at once: drop every bound texture.
+    ID3D11ShaderResourceView* none[16] = {};
+    ctx_->PSSetShaderResources(0, 16, none);
+    ctx_->VSSetShaderResources(0, 16, none);
+}
+
+void D3D11Device::bind_targets() {
+    if (!targets_dirty_) return;
+    targets_dirty_ = false;
+    if (!color_ && !depth_) {
+        ctx_->OMSetRenderTargets(1, &bb_rtv_, bb_depth_.dsv);
+        return;
+    }
+    ID3D11RenderTargetView* rtv = color_ ? color_->rtv : nullptr;
+    ctx_->OMSetRenderTargets(rtv ? 1 : 0, rtv ? &rtv : nullptr, depth_ ? depth_->dsv : nullptr);
+}
+
+void D3D11Device::target_size(int& width, int& height) const {
+    const Texture* t = color_ ? color_ : depth_;
+    if (t) {
+        width = t->desc.width;
+        height = t->desc.height;
+    } else {
+        width = bb_width_;
+        height = bb_height_;
+    }
+}
+
+void D3D11Device::set_viewport(const Viewport& v) {
+    viewport_ = v;
+    D3D11_VIEWPORT vp = {float(v.x), float(v.y), float(v.width), float(v.height), 0.0f, 1.0f};
+    ctx_->RSSetViewports(1, &vp);
+}
+
+void D3D11Device::set_scissor(const Viewport& v) {
+    D3D11_RECT r = {v.x, v.y, v.x + v.width, v.y + v.height};
+    ctx_->RSSetScissorRects(1, &r);
+}
+
+void D3D11Device::clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) {
+    bind_targets();
+    if (color) {
+        ID3D11RenderTargetView* rtv = (!color_ && !depth_) ? bb_rtv_ : color_ ? color_->rtv : nullptr;
+        if (rtv) {
+            int tw, th;
+            target_size(tw, th);
+            bool full = viewport_.x <= 0 && viewport_.y <= 0 && viewport_.x + viewport_.width >= tw &&
+                        viewport_.y + viewport_.height >= th;
+            if (!full && ctx1_) {
+                D3D11_RECT r = {viewport_.x, viewport_.y, viewport_.x + viewport_.width, viewport_.y + viewport_.height};
+                ctx1_->ClearView(rtv, rgba, &r, 1);
+            } else {
+                ctx_->ClearRenderTargetView(rtv, rgba);
+            }
+        }
+    }
+    if (depth || stencil) {
+        ID3D11DepthStencilView* dsv = (!color_ && !depth_) ? bb_depth_.dsv : depth_ ? depth_->dsv : nullptr;
+        if (dsv)
+            ctx_->ClearDepthStencilView(dsv, (depth ? D3D11_CLEAR_DEPTH : 0) | (stencil ? D3D11_CLEAR_STENCIL : 0), z, s);
+    }
+}
+
+void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t size) {
+    if (slot < 0 || slot >= 16 || !size) return;
+    CB& cb = constants_[int(stage)][slot];
+    size_t want = (size + 15) & ~size_t(15);
+    if (!cb.buf || cb.size < want) {
+        release(cb.buf);
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = UINT(want);
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(dev_->CreateBuffer(&bd, nullptr, &cb.buf))) return;
+        cb.size = want;
+    }
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx_->Map(cb.buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
+    std::memcpy(m.pData, data, size);
+    if (cb.size > size) std::memset(static_cast<char*>(m.pData) + size, 0, cb.size - size);
+    ctx_->Unmap(cb.buf, 0);
+    if (stage == Stage::Vertex) ctx_->VSSetConstantBuffers(UINT(slot), 1, &cb.buf);
+    else ctx_->PSSetConstantBuffers(UINT(slot), 1, &cb.buf);
+}
+
+void D3D11Device::set_texture(Stage stage, int slot, Texture* t) {
+    if (slot < 0 || slot >= 16) return;
+    ID3D11ShaderResourceView* srv = t ? static_cast<D3DTexture*>(t)->srv : nullptr;
+    if (stage == Stage::Vertex) ctx_->VSSetShaderResources(UINT(slot), 1, &srv);
+    else ctx_->PSSetShaderResources(UINT(slot), 1, &srv);
+}
+
+void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
+    if (slot < 0 || slot >= 16) return;
+    uint32_t key = uint32_t(s.filter) | uint32_t(s.wrap_u) << 4 | uint32_t(s.wrap_v) << 8 | uint32_t(s.aniso) << 12;
+    ID3D11SamplerState*& ss = samplers_[key];
+    if (!ss) {
+        D3D11_SAMPLER_DESC sd = {};
+        bool aniso = s.aniso > 1 && s.filter != Filter::Point;
+        sd.Filter = aniso ? D3D11_FILTER_ANISOTROPIC
+                    : s.filter == Filter::Point    ? D3D11_FILTER_MIN_MAG_MIP_POINT
+                    : s.filter == Filter::Bilinear ? D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT
+                                                   : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = address(s.wrap_u);
+        sd.AddressV = address(s.wrap_v);
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxAnisotropy = aniso ? s.aniso : 1;
+        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        dev_->CreateSamplerState(&sd, &ss);
+    }
+    if (stage == Stage::Vertex) ctx_->VSSetSamplers(UINT(slot), 1, &ss);
+    else ctx_->PSSetSamplers(UINT(slot), 1, &ss);
+}
+
+ID3D11BlendState* D3D11Device::blend_state(const BlendState& b) {
+    uint64_t key = uint64_t(b.src) | uint64_t(b.dst) << 8 | uint64_t(b.src_alpha) << 16 | uint64_t(b.dst_alpha) << 24 |
+                   uint64_t(b.op) << 32 | uint64_t(b.op_alpha) << 40 | uint64_t(b.write_mask) << 48;
+    ID3D11BlendState*& s = blend_states_[key];
+    if (!s) {
+        D3D11_BLEND_DESC bd = {};
+        D3D11_RENDER_TARGET_BLEND_DESC& rt = bd.RenderTarget[0];
+        rt.BlendEnable = b.enabled();
+        rt.SrcBlend = blend_factor(b.src, false);
+        rt.DestBlend = blend_factor(b.dst, false);
+        rt.BlendOp = blend_op(b.op);
+        rt.SrcBlendAlpha = blend_factor(b.src_alpha, true);
+        rt.DestBlendAlpha = blend_factor(b.dst_alpha, true);
+        rt.BlendOpAlpha = blend_op(b.op_alpha);
+        // ShaderLab's ColorWriteMask is A=1 B=2 G=4 R=8; D3D's is R=1 G=2 B=4 A=8.
+        uint8_t m = 0;
+        if (b.write_mask & 8) m |= D3D11_COLOR_WRITE_ENABLE_RED;
+        if (b.write_mask & 4) m |= D3D11_COLOR_WRITE_ENABLE_GREEN;
+        if (b.write_mask & 2) m |= D3D11_COLOR_WRITE_ENABLE_BLUE;
+        if (b.write_mask & 1) m |= D3D11_COLOR_WRITE_ENABLE_ALPHA;
+        rt.RenderTargetWriteMask = m;
+        dev_->CreateBlendState(&bd, &s);
+    }
+    return s;
+}
+
+ID3D11RasterizerState* D3D11Device::raster_state(const PipelineState& st) {
+    int32_t ofs_f, ofs_u;
+    std::memcpy(&ofs_f, &st.offset_factor, 4);
+    std::memcpy(&ofs_u, &st.offset_units, 4);
+    uint64_t key = uint64_t(st.cull) | uint64_t(st.front_ccw) << 2 | uint64_t(st.depth_clip) << 3 | uint64_t(st.scissor) << 4 |
+                   (uint64_t(uint32_t(ofs_f)) * 31 + uint64_t(uint32_t(ofs_u))) << 5;
+    ID3D11RasterizerState*& s = raster_states_[key];
+    if (!s) {
+        D3D11_RASTERIZER_DESC rd = {};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = st.cull == 0 ? D3D11_CULL_NONE : st.cull == 1 ? D3D11_CULL_FRONT : D3D11_CULL_BACK;
+        rd.FrontCounterClockwise = st.front_ccw;
+        rd.DepthBias = INT(st.offset_units);
+        rd.SlopeScaledDepthBias = st.offset_factor;
+        rd.DepthClipEnable = st.depth_clip;
+        rd.ScissorEnable = st.scissor;
+        dev_->CreateRasterizerState(&rd, &s);
+    }
+    return s;
+}
+
+ID3D11DepthStencilState* D3D11Device::depth_state(const PipelineState& st) {
+    uint32_t key = uint32_t(st.ztest) | uint32_t(st.zwrite) << 8;
+    ID3D11DepthStencilState*& s = depth_states_[key];
+    if (!s) {
+        D3D11_DEPTH_STENCIL_DESC dd = {};
+        dd.DepthEnable = st.ztest != 0 && !(st.ztest == 8 && !st.zwrite);
+        dd.DepthWriteMask = st.zwrite ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+        dd.DepthFunc = compare_func(st.ztest);
+        dd.StencilEnable = FALSE;
+        dev_->CreateDepthStencilState(&dd, &s);
+    }
+    return s;
+}
+
+ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib* attribs, int count, int& default_slot) {
+    // The key: the program and the attributes it will read, with their formats and places.
+    std::string key;
+    D3D11_INPUT_ELEMENT_DESC elems[32];
+    int n = 0;
+    default_slot = -1;
+    for (const ProgramInput& in : vs->inputs) {
+        if (n >= 32) break;
+        const VertexAttrib* a = nullptr;
+        for (int i = 0; i < count; i++)
+            if (attribs[i].semantic == in.semantic && (in.semantic != Semantic::TexCoord || attribs[i].index == in.index)) {
+                a = &attribs[i];
+                break;
+            }
+        D3D11_INPUT_ELEMENT_DESC& e = elems[n++];
+        e.SemanticName = semantic_name(in.semantic);
+        if (!*e.SemanticName) e.SemanticName = "TEXCOORD";
+        e.SemanticIndex = in.index;
+        e.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+        e.InstanceDataStepRate = 0;
+        if (a) {
+            e.Format = attrib_dxgi(a->format, a->dim);
+            e.InputSlot = a->stream;
+            e.AlignedByteOffset = a->offset;
+        } else {
+            // Missing channel: a constant from the defaults buffer, white for colours.
+            default_slot = 15;
+            e.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            e.InputSlot = 15;
+            e.AlignedByteOffset = in.semantic == Semantic::Color ? 16 : 0;
+        }
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%s%u:%d:%u:%u;", e.SemanticName, e.SemanticIndex, int(e.Format), e.InputSlot,
+                      e.AlignedByteOffset);
+        key += buf;
+    }
+    ID3D11InputLayout*& layout = layouts_[{vs, key}];
+    if (!layout) {
+        HRESULT hr = dev_->CreateInputLayout(elems, UINT(n), vs->blob.data(), vs->blob.size(), &layout);
+        if (FAILED(hr)) RERROR("d3d11", "CreateInputLayout failed: 0x%08lx (%s)", hr, key.c_str());
+    }
+    return layout;
+}
+
+void D3D11Device::draw(const DrawCall& c) {
+    auto* vs = static_cast<D3DProgram*>(c.vs);
+    auto* ps = static_cast<D3DProgram*>(c.ps);
+    if (!vs || !vs->vs || !c.index_count) return;
+    bind_targets();
+    int default_slot = -1;
+    ID3D11InputLayout* layout = input_layout(vs, c.attribs, c.attrib_count, default_slot);
+    if (!layout) return;
+    ctx_->IASetInputLayout(layout);
+    for (int i = 0; i < c.stream_count && i < 15; i++) {
+        auto* b = static_cast<D3DBuffer*>(c.streams[i].buffer);
+        ID3D11Buffer* buf = b ? b->buf : nullptr;
+        UINT stride = c.streams[i].stride, offset = c.streams[i].offset;
+        ctx_->IASetVertexBuffers(UINT(i), 1, &buf, &stride, &offset);
+    }
+    if (default_slot >= 0) {
+        UINT stride = 0, offset = 0;
+        ctx_->IASetVertexBuffers(UINT(default_slot), 1, &defaults_, &stride, &offset);
+    }
+    D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    if (c.topology == Topology::Lines) topo = D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
+    else if (c.topology == Topology::LineStrip) topo = D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
+    else if (c.topology == Topology::Points) topo = D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
+    ctx_->IASetPrimitiveTopology(topo);
+    ctx_->VSSetShader(vs->vs, nullptr, 0);
+    ctx_->PSSetShader(ps ? ps->ps : nullptr, nullptr, 0);
+    const float factor[4] = {0, 0, 0, 0};
+    ctx_->OMSetBlendState(blend_state(c.state.blend), factor, 0xffffffffu);
+    ctx_->OMSetDepthStencilState(depth_state(c.state), 0);
+    ctx_->RSSetState(raster_state(c.state));
+    if (c.index_buffer) {
+        ctx_->IASetIndexBuffer(static_cast<D3DBuffer*>(c.index_buffer)->buf,
+                               c.index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
+        ctx_->DrawIndexed(c.index_count, c.first_index, c.base_vertex);
+    } else {
+        ctx_->Draw(c.index_count, c.first_index);
+    }
+}
+
+void D3D11Device::present(int vsync) {
+    if (!swap_) return;
+    swap_->Present(UINT(vsync < 0 ? 0 : vsync > 4 ? 4 : vsync), 0);
+    // The flip model unbinds the back buffer.
+    targets_dirty_ = true;
+}
+
+bool D3D11Device::pump_events() {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return !closed;
+}
+
+bool D3D11Device::read_pixels(Texture* t, int x, int y, int width, int height, std::vector<uint8_t>& rgba) {
+    ID3D11Texture2D* src = t ? static_cast<D3DTexture*>(t)->tex : bb_tex_;
+    if (!src || width <= 0 || height <= 0) return false;
+    D3D11_TEXTURE2D_DESC td;
+    src->GetDesc(&td);
+    bool bgra = td.Format == DXGI_FORMAT_B8G8R8A8_UNORM || td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    bool rgba8 = td.Format == DXGI_FORMAT_R8G8B8A8_UNORM || td.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    if (!bgra && !rgba8) {
+        RWARN("d3d11", "read_pixels: format %d not readable", int(td.Format));
+        return false;
+    }
+    if (x < 0 || y < 0 || x + width > int(td.Width) || y + height > int(td.Height)) return false;
+    D3D11_TEXTURE2D_DESC sd = td;
+    sd.Width = UINT(width);
+    sd.Height = UINT(height);
+    sd.MipLevels = 1;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    sd.MiscFlags = 0;
+    ID3D11Texture2D* staging = nullptr;
+    if (FAILED(dev_->CreateTexture2D(&sd, nullptr, &staging))) return false;
+    D3D11_BOX box = {UINT(x), UINT(y), 0, UINT(x + width), UINT(y + height), 1};
+    ctx_->CopySubresourceRegion(staging, 0, 0, 0, 0, src, 0, &box);
+    D3D11_MAPPED_SUBRESOURCE m;
+    bool ok = SUCCEEDED(ctx_->Map(staging, 0, D3D11_MAP_READ, 0, &m));
+    if (ok) {
+        rgba.resize(size_t(width) * height * 4);
+        for (int row = 0; row < height; row++) {
+            const uint8_t* s = static_cast<const uint8_t*>(m.pData) + size_t(row) * m.RowPitch;
+            uint8_t* d = rgba.data() + size_t(row) * width * 4;
+            std::memcpy(d, s, size_t(width) * 4);
+            if (bgra)
+                for (int i = 0; i < width; i++) std::swap(d[i * 4], d[i * 4 + 2]);
+        }
+        ctx_->Unmap(staging, 0);
+    }
+    staging->Release();
+    return ok;
+}
+
+void D3D11Device::copy_texture(Texture* src, Texture* dst) {
+    auto* s = static_cast<D3DTexture*>(src);
+    auto* d = static_cast<D3DTexture*>(dst);
+    if (!s || !d || !s->tex || !d->tex) return;
+    ctx_->CopySubresourceRegion(d->tex, 0, 0, 0, 0, s->tex, 0, nullptr);
+}
+
+}  // namespace
+
+Device* device() {
+    if (!g_tried) {
+        g_tried = true;
+        auto* d = new D3D11Device();
+        g_device = d;
+        if (!d->init(g_width, g_height, g_title.c_str())) {
+            g_device = nullptr;
+            delete d;
+        }
+    }
+    return g_device;
+}
+
+void set_window_size(int width, int height) {
+    if (g_tried) return;
+    g_width = width;
+    g_height = height;
+}
+
+void set_window_title(const char* title) {
+    g_title = title ? title : "Radical";
+    if (g_device && g_device->hwnd) SetWindowTextW(g_device->hwnd, widen(g_title).c_str());
+}
+
+}  // namespace radical::gfx

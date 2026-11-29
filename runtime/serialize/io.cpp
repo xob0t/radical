@@ -1,0 +1,138 @@
+#include "serialize/io.h"
+
+#include <cstdio>
+#include <cstring>
+
+namespace radical::serialize {
+
+namespace {
+
+class StdFile : public IFile {
+public:
+    StdFile(std::FILE* f, uint64_t size) : f_(f), size_(size) {}
+    ~StdFile() override { std::fclose(f_); }
+    uint64_t size() const override { return size_; }
+    bool read(uint64_t offset, void* dst, size_t len) override {
+        if (offset > size_ || len > size_ - offset) return false;
+        if (len == 0) return true;
+        if (!seek(offset)) return false;
+        return std::fread(dst, 1, len, f_) == len;
+    }
+
+    static bool seek_file(std::FILE* f, uint64_t offset, int whence) {
+#if defined(_WIN32)
+        return _fseeki64(f, static_cast<long long>(offset), whence) == 0;
+#else
+        return fseeko(f, static_cast<off_t>(offset), whence) == 0;
+#endif
+    }
+    static int64_t tell_file(std::FILE* f) {
+#if defined(_WIN32)
+        return _ftelli64(f);
+#else
+        return static_cast<int64_t>(ftello(f));
+#endif
+    }
+
+private:
+    bool seek(uint64_t offset) { return seek_file(f_, offset, SEEK_SET); }
+    std::FILE* f_;
+    uint64_t size_;
+};
+
+}  // namespace
+
+std::unique_ptr<IFile> StdFileSystem::open(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return nullptr;
+    if (!StdFile::seek_file(f, 0, SEEK_END)) { std::fclose(f); return nullptr; }
+    int64_t size = StdFile::tell_file(f);
+    if (size < 0) { std::fclose(f); return nullptr; }
+    return std::unique_ptr<IFile>(new StdFile(f, static_cast<uint64_t>(size)));
+}
+
+bool MemoryFile::read(uint64_t offset, void* dst, size_t len) {
+    if (offset > data_.size() || len > data_.size() - offset) return false;
+    if (len) std::memcpy(dst, data_.data() + offset, len);
+    return true;
+}
+
+bool ByteReader::raw(void* dst, size_t n) {
+    if (failed_ || n > remaining()) {
+        failed_ = true;
+        std::memset(dst, 0, n);
+        pos_ = size_;
+        return false;
+    }
+    if (n) std::memcpy(dst, data_ + pos_, n);
+    pos_ += n;
+    return true;
+}
+
+uint64_t ByteReader::num(int n) {
+    uint8_t b[8] = {};
+    if (!raw(b, static_cast<size_t>(n))) return 0;
+    uint64_t v = 0;
+    if (big_) {
+        for (int i = 0; i < n; ++i) v = (v << 8) | b[i];
+    } else {
+        for (int i = n - 1; i >= 0; --i) v = (v << 8) | b[i];
+    }
+    return v;
+}
+
+float ByteReader::f32() {
+    uint32_t u = u32();
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+double ByteReader::f64() {
+    uint64_t u = u64();
+    double d;
+    std::memcpy(&d, &u, 8);
+    return d;
+}
+
+bool ByteReader::cstr(std::string& out) {
+    out.clear();
+    if (failed_) return false;
+    const void* nul = std::memchr(data_ + pos_, 0, remaining());
+    if (!nul) { failed_ = true; pos_ = size_; return false; }
+    size_t len = static_cast<const uint8_t*>(nul) - (data_ + pos_);
+    out.assign(reinterpret_cast<const char*>(data_ + pos_), len);
+    pos_ += len + 1;
+    return true;
+}
+
+bool ByteReader::aligned_string(std::string& out) {
+    out.clear();
+    int32_t len = i32();
+    if (!ok()) return false;
+    if (len < 0 || static_cast<size_t>(len) > remaining()) { failed_ = true; return false; }
+    out.assign(reinterpret_cast<const char*>(data_ + pos_), static_cast<size_t>(len));
+    pos_ += static_cast<size_t>(len);
+    align(4);
+    return ok();
+}
+
+std::string join_path(const std::string& dir, const std::string& rel) {
+    if (dir.empty()) return rel;
+    char last = dir.back();
+    if (last == '/' || last == '\\') return dir + rel;
+    return dir + "/" + rel;
+}
+
+std::string base_name(const std::string& path) {
+    size_t p = path.find_last_of("/\\");
+    return p == std::string::npos ? path : path.substr(p + 1);
+}
+
+std::string to_lower(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+
+}  // namespace radical::serialize

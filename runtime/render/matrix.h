@@ -1,0 +1,129 @@
+// 4x4 matrices with UnityEngine.Matrix4x4's memory layout: column-major, element (row r,
+// column c) at m[c * 4 + r]. That is also how Unity's D3D shaders expect them in constant
+// buffers (HLSL's default column_major packing), so they are copied as they are.
+#pragma once
+
+#include <cmath>
+#include <cstring>
+
+#include "core/math.h"
+
+namespace radical::render {
+
+struct Matrix4 {
+    float m[16];
+    float& at(int r, int c) { return m[c * 4 + r]; }
+    float at(int r, int c) const { return m[c * 4 + r]; }
+
+    static Matrix4 identity() {
+        Matrix4 o{};
+        o.m[0] = o.m[5] = o.m[10] = o.m[15] = 1;
+        return o;
+    }
+    static Matrix4 scale(float x, float y, float z) {
+        Matrix4 o = identity();
+        o.m[0] = x;
+        o.m[5] = y;
+        o.m[10] = z;
+        return o;
+    }
+    // Matrix4x4.TRS.
+    static Matrix4 trs(const Vector3& t, const Quaternion& q, const Vector3& s) {
+        float x = q.x * 2, y = q.y * 2, z = q.z * 2;
+        float xx = q.x * x, yy = q.y * y, zz = q.z * z, xy = q.x * y, xz = q.x * z, yz = q.y * z;
+        float wx = q.w * x, wy = q.w * y, wz = q.w * z;
+        Matrix4 o{};
+        o.at(0, 0) = (1 - (yy + zz)) * s.x;
+        o.at(1, 0) = (xy + wz) * s.x;
+        o.at(2, 0) = (xz - wy) * s.x;
+        o.at(0, 1) = (xy - wz) * s.y;
+        o.at(1, 1) = (1 - (xx + zz)) * s.y;
+        o.at(2, 1) = (yz + wx) * s.y;
+        o.at(0, 2) = (xz + wy) * s.z;
+        o.at(1, 2) = (yz - wx) * s.z;
+        o.at(2, 2) = (1 - (xx + yy)) * s.z;
+        o.at(0, 3) = t.x;
+        o.at(1, 3) = t.y;
+        o.at(2, 3) = t.z;
+        o.at(3, 3) = 1;
+        return o;
+    }
+    // Matrix4x4.Ortho: OpenGL-style, z to [-1, 1].
+    static Matrix4 ortho(float l, float r, float b, float t, float n, float f) {
+        Matrix4 o = identity();
+        o.at(0, 0) = 2 / (r - l);
+        o.at(1, 1) = 2 / (t - b);
+        o.at(2, 2) = -2 / (f - n);
+        o.at(0, 3) = -(r + l) / (r - l);
+        o.at(1, 3) = -(t + b) / (t - b);
+        o.at(2, 3) = -(f + n) / (f - n);
+        return o;
+    }
+    // Matrix4x4.Perspective (fov in degrees).
+    static Matrix4 perspective(float fov, float aspect, float n, float f) {
+        Matrix4 o{};
+        float cot = 1.0f / std::tan(fov * 3.14159265358979f / 360.0f);
+        o.at(0, 0) = cot / aspect;
+        o.at(1, 1) = cot;
+        o.at(2, 2) = (f + n) / (n - f);
+        o.at(2, 3) = 2 * f * n / (n - f);
+        o.at(3, 2) = -1;
+        return o;
+    }
+
+    Matrix4 operator*(const Matrix4& b) const {
+        Matrix4 o{};
+        for (int c = 0; c < 4; c++)
+            for (int r = 0; r < 4; r++) {
+                float s = 0;
+                for (int k = 0; k < 4; k++) s += at(r, k) * b.at(k, c);
+                o.at(r, c) = s;
+            }
+        return o;
+    }
+    Vector3 point(const Vector3& p) const {  // affine transform of a point
+        return {at(0, 0) * p.x + at(0, 1) * p.y + at(0, 2) * p.z + at(0, 3),
+                at(1, 0) * p.x + at(1, 1) * p.y + at(1, 2) * p.z + at(1, 3),
+                at(2, 0) * p.x + at(2, 1) * p.y + at(2, 2) * p.z + at(2, 3)};
+    }
+    Matrix4 inverse() const {
+        const float* a = m;
+        float inv[16];
+        inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+        inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+        inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+        inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+        inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+        inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+        inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+        inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+        inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+        inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+        inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+        inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+        inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+        inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+        inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+        inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+        float det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+        Matrix4 o{};
+        if (det == 0) return identity();
+        det = 1.0f / det;
+        for (int i = 0; i < 16; i++) o.m[i] = inv[i] * det;
+        return o;
+    }
+};
+static_assert(sizeof(Matrix4) == 64, "UnityEngine.Matrix4x4 is 64 bytes");
+
+// GL.GetGPUProjectionMatrix for D3D11: z from [-1, 1] to reversed [1, 0], and y flipped when
+// rendering into a texture (so v = 0 stays the bottom row of the image).
+inline Matrix4 gpu_projection(const Matrix4& p, bool into_texture) {
+    Matrix4 o = p;
+    for (int c = 0; c < 4; c++) {
+        if (into_texture) o.at(1, c) = -p.at(1, c);
+        o.at(2, c) = -0.5f * p.at(2, c) + 0.5f * p.at(3, c);
+    }
+    return o;
+}
+
+}  // namespace radical::render

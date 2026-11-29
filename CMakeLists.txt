@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 3.20)
+project(radical C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+# The serialized-file loader and its dump tool. Kept in its own file so it can grow on its own.
+include(runtime/serialize/serialize.cmake OPTIONAL)
+
+# The engine, shared by every host. An OBJECT library, so icall registrations in files nothing
+# else references still get linked.
+add_library(radical_runtime OBJECT
+  runtime/core/log.cpp
+  runtime/core/object.cpp
+  runtime/scripting/il2cpp_api.cpp
+  runtime/scripting/managed.cpp
+  runtime/scripting/icalls.cpp
+  runtime/player/player.cpp
+  runtime/player/report.cpp
+  runtime/player/scene_level0.cpp
+  runtime/bindings/core.cpp
+  runtime/bindings/camera.cpp
+  runtime/bindings/application.cpp
+)
+if(WIN32)
+  # Win64-only: the icall thunks (x86-64 machine code and SEH-annotated asm).
+  target_sources(radical_runtime PRIVATE runtime/scripting/stubs_win64.cpp)
+endif()
+target_include_directories(radical_runtime PUBLIC runtime)
+target_compile_options(radical_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+# Areas that grow on their own add their sources here with target_sources(radical_runtime ...).
+include(runtime/assets/assets.cmake OPTIONAL)   # loaded scenes and assets, Resources, prefs
+include(runtime/render/render.cmake OPTIONAL)   # window, gfx device, render objects, drawing
+
+if(WIN32)
+  # The PC host: runs the game's own GameAssembly.dll.
+  add_executable(radical hosts/pc/main.cpp)
+  target_link_libraries(radical PRIVATE radical_runtime)
+  target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  target_link_options(radical PRIVATE -static -municode)
+endif()

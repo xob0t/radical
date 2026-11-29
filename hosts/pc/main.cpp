@@ -1,0 +1,397 @@
+// radical.exe: runs a Unity IL2CPP game's own GameAssembly.dll without Unity's player.
+//
+//   radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]
+//           [--schemas <dir>] [--hand-scene] [--probe <names>] [-- ...]
+//
+// Everything after "--" is ignored, so radical can stand in a Steam launch option
+// ("<path>/radical.exe" --game "<game dir>" -- %command%) and run as the Steam-launched game.
+//
+// Runs with the working directory set to <work>/run (default work/ next to build/), writes
+// radical.log and icall-report.txt there, and points Application.persistentDataPath at
+// <work>/sandbox/<company>/<product> (Unity's rule, inside the sandbox). The game data is read
+// with the type-tree schemas in --schemas (default <work>/typetrees, made by
+// tools/typetrees/gen_schema.py). --hand-scene builds level0 by hand instead of loading it, for
+// comparison; --probe runs test probes (runtime/player/probe.cpp) instead of the game.
+#include <windows.h>
+
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <deque>
+#include <string>
+
+#include "assets/assets.h"
+#include "assets/settings.h"
+#include "core/log.h"
+#include "player/player.h"
+#include "player/report.h"
+#include "scripting/icalls.h"
+#include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
+
+using namespace radical;
+
+namespace {
+
+constexpr const char* kSteamAppId = "1718460";
+
+std::string narrow(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+std::wstring full_path(const std::wstring& p) {
+    wchar_t buf[MAX_PATH * 4];
+    DWORD n = GetFullPathNameW(p.c_str(), DWORD(std::size(buf)), buf, nullptr);
+    std::wstring out = n ? std::wstring(buf, n) : p;
+    while (out.size() > 3 && (out.back() == L'\\' || out.back() == L'/')) out.pop_back();
+    return out;
+}
+
+bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+// Creates a directory and its parents.
+void make_dirs(const std::wstring& p) {
+    for (size_t i = 3; i <= p.size(); i++)
+        if (i == p.size() || p[i] == L'\\' || p[i] == L'/') CreateDirectoryW(p.substr(0, i).c_str(), nullptr);
+}
+
+// A file-name component: Unity replaces characters Windows doesn't allow with '_'.
+std::wstring safe_component(const std::wstring& s) {
+    std::wstring out = s;
+    for (wchar_t& c : out)
+        if (c < 32 || std::wcschr(L"<>:\"/\\|?*", c)) c = L'_';
+    while (!out.empty() && (out.back() == L' ' || out.back() == L'.')) out.pop_back();
+    return out.empty() ? L"_" : out;
+}
+
+std::wstring widen(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), &w[0], n);
+    return w;
+}
+
+std::string forward_slashes(std::string s) {
+    for (char& c : s)
+        if (c == '\\') c = '/';
+    return s;
+}
+
+// --- GameAssembly and plugins -----------------------------------------------------------------
+
+HMODULE g_game_assembly = nullptr;
+uintptr_t g_game_base = 0, g_game_size = 0;
+std::wstring g_plugins_dir;
+std::deque<std::wstring> g_plugin_paths;  // stable storage: libil2cpp keeps the pointers we return
+
+void* resolve_export(const char* name, void*) {
+    return reinterpret_cast<void*>(GetProcAddress(g_game_assembly, name));
+}
+
+const Il2CppNativeChar* find_plugin(const Il2CppNativeChar* name) {
+    if (!name || !*name) return name;
+    std::wstring n = name;
+    if (n.find(L'\\') == std::wstring::npos && n.find(L'/') == std::wstring::npos) {
+        for (const std::wstring& candidate : {g_plugins_dir + L"\\" + n, g_plugins_dir + L"\\" + n + L".dll"}) {
+            if (exists(candidate)) {
+                g_plugin_paths.push_back(candidate);
+                RLOG("plugin", "P/Invoke library '%s' -> %s", narrow(n).c_str(), narrow(candidate).c_str());
+                return g_plugin_paths.back().c_str();
+            }
+        }
+    }
+    RLOG("plugin", "P/Invoke library '%s' (not in Plugins, left to the system search)", narrow(n).c_str());
+    return name;
+}
+
+// --- Native crash reporting -------------------------------------------------------------------
+
+std::string g_report_path;
+
+std::string describe_address(uintptr_t a) {
+    char buf[128];
+    if (a >= g_game_base && a < g_game_base + g_game_size) {
+        std::snprintf(buf, sizeof buf, "GameAssembly+0x%llx", (unsigned long long)(a - g_game_base));
+        return buf;
+    }
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(a), &mod) && mod) {
+        wchar_t path[MAX_PATH];
+        GetModuleFileNameW(mod, path, MAX_PATH);
+        std::wstring p = path;
+        size_t slash = p.find_last_of(L"\\/");
+        std::snprintf(buf, sizeof buf, "%s+0x%llx", narrow(p.substr(slash + 1)).c_str(),
+                      (unsigned long long)(a - reinterpret_cast<uintptr_t>(mod)));
+        return buf;
+    }
+    std::snprintf(buf, sizeof buf, "0x%llx", (unsigned long long)a);
+    return buf;
+}
+
+std::string backtrace(const CONTEXT* start) {
+    CONTEXT ctx = *start;
+    std::string out;
+    for (int i = 0; i < 32 && ctx.Rip; i++) {
+        out += "    " + describe_address(ctx.Rip) + "\n";
+        DWORD64 image_base = 0;
+        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
+        if (!fn) {
+            // Leaf function: the return address is at [rsp].
+            ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
+            ctx.Rsp += 8;
+            continue;
+        }
+        void* handler_data = nullptr;
+        DWORD64 establisher = 0;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &establisher, nullptr);
+    }
+    return out;
+}
+
+bool is_fatal_code(DWORD code) {
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION:
+        case EXCEPTION_ILLEGAL_INSTRUCTION:
+        case EXCEPTION_PRIV_INSTRUCTION:
+        case EXCEPTION_STACK_OVERFLOW:
+        case EXCEPTION_INT_DIVIDE_BY_ZERO:
+        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+        case EXCEPTION_DATATYPE_MISALIGNMENT:
+        case EXCEPTION_IN_PAGE_ERROR:
+            return true;
+    }
+    return false;
+}
+
+std::string describe_exception(EXCEPTION_POINTERS* info) {
+    const EXCEPTION_RECORD* r = info->ExceptionRecord;
+    char head[256];
+    std::snprintf(head, sizeof head, "exception 0x%08lx at %s", r->ExceptionCode,
+                  describe_address(reinterpret_cast<uintptr_t>(r->ExceptionAddress)).c_str());
+    std::string s = head;
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
+        std::snprintf(head, sizeof head, " (%s 0x%llx)", r->ExceptionInformation[0] == 0 ? "read" : r->ExceptionInformation[0] == 1 ? "write" : "execute",
+                      (unsigned long long)r->ExceptionInformation[1]);
+        s += head;
+    }
+    s += " [" + icalls::current_phase() + "]\n" + backtrace(info->ContextRecord);
+    return s;
+}
+
+LONG CALLBACK first_chance(EXCEPTION_POINTERS* info) {
+    // Logged, not handled: libil2cpp or the game may handle it. Only the first few.
+    static int logged = 0;
+    if (is_fatal_code(info->ExceptionRecord->ExceptionCode) && logged < 8) {
+        logged++;
+        RWARN("native", "first-chance %s", describe_exception(info).c_str());
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+LONG WINAPI unhandled(EXCEPTION_POINTERS* info) {
+    std::string text = describe_exception(info);
+    RERROR("native", "UNHANDLED %s", text.c_str());
+    report::note_crash(text);
+    if (!g_report_path.empty()) report::write(g_report_path);
+    log_close();
+    TerminateProcess(GetCurrentProcess(), 3);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// --- Engine-side managed initialisation ---------------------------------------------------------
+
+// What Unity's player runs in managed code after il2cpp_init and before loading the first scene.
+void run_engine_managed_init() {
+    struct Call {
+        const char* ns;
+        const char* klass;
+        const char* method;
+    };
+    const Call calls[] = {
+        {"UnityEngine", "ClassLibraryInitializer", "Init"},
+        {"UnityEngine", "UnitySynchronizationContext", "InitializeSynchronizationContext"},
+    };
+    for (const Call& c : calls) {
+        Il2CppClass* k = managed::find_class("UnityEngine.CoreModule.dll", c.ns, c.klass);
+        const MethodInfo* m = k ? il2cpp::il2cpp_class_get_method_from_name(k, c.method, 0) : nullptr;
+        if (!m) {
+            RWARN("host", "engine init %s.%s.%s not found", c.ns, c.klass, c.method);
+            continue;
+        }
+        std::string what = std::string(c.klass) + "." + c.method;
+        icalls::set_phase("engine init " + what);
+        managed::invoke(m, nullptr, nullptr, what.c_str());
+    }
+}
+
+void usage() {
+    std::fprintf(stderr,
+                 "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
+                 "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,settings,prefs,fields]\n");
+}
+
+}  // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    std::wstring game_dir, dump_path, work_dir, schema_dir, probe;
+    int frames = 120;
+    bool ignore_quit = false, hand_scene = false;
+    for (int i = 1; i < argc; i++) {
+        std::wstring a = argv[i];
+        if (a == L"--game" && i + 1 < argc) game_dir = argv[++i];
+        else if (a == L"--frames" && i + 1 < argc) frames = _wtoi(argv[++i]);
+        else if (a == L"--dump-icalls" && i + 1 < argc) dump_path = argv[++i];
+        else if (a == L"--work" && i + 1 < argc) work_dir = argv[++i];
+        else if (a == L"--ignore-quit") ignore_quit = true;
+        else if (a == L"--schemas" && i + 1 < argc) schema_dir = argv[++i];
+        else if (a == L"--hand-scene") hand_scene = true;
+        else if (a == L"--probe" && i + 1 < argc) probe = argv[++i];
+        else if (a == L"--") break;  // the rest is ignored (e.g. Steam's %command%)
+        else {
+            usage();
+            return 2;
+        }
+    }
+    if (game_dir.empty()) {
+        usage();
+        return 2;
+    }
+    game_dir = full_path(game_dir);
+    if (!dump_path.empty()) dump_path = full_path(dump_path);
+    if (work_dir.empty()) {
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring e = exe;
+        work_dir = e.substr(0, e.find_last_of(L"\\/")) + L"\\..\\work";
+    }
+    work_dir = full_path(work_dir);
+    schema_dir = full_path(schema_dir.empty() ? work_dir + L"\\typetrees" : schema_dir);
+    const std::wstring run_dir = work_dir + L"\\run";
+    const std::wstring sandbox_dir = work_dir + L"\\sandbox";
+    CreateDirectoryW(work_dir.c_str(), nullptr);
+    CreateDirectoryW(run_dir.c_str(), nullptr);
+    CreateDirectoryW(sandbox_dir.c_str(), nullptr);
+    CreateDirectoryW((sandbox_dir + L"\\temp").c_str(), nullptr);
+    if (!SetCurrentDirectoryW(run_dir.c_str())) {
+        std::fprintf(stderr, "cannot enter %s\n", narrow(run_dir).c_str());
+        return 1;
+    }
+    // steam_api reads this from the working directory; without it RestartAppIfNecessary
+    // relaunches the game through Steam.
+    if (std::FILE* f = _wfopen((run_dir + L"\\steam_appid.txt").c_str(), L"w")) {
+        std::fputs(kSteamAppId, f);
+        std::fclose(f);
+    }
+    log_open(narrow(run_dir + L"\\radical.log").c_str());
+    g_report_path = narrow(run_dir + L"\\icall-report.txt");
+    AddVectoredExceptionHandler(1, first_chance);
+    SetUnhandledExceptionFilter(unhandled);
+
+    // The game's executable is "<name>.exe" next to "<name>_Data".
+    std::wstring data_dir, exe_path;
+    {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((game_dir + L"\\*_Data").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            data_dir = game_dir + L"\\" + fd.cFileName;
+            std::wstring name = fd.cFileName;
+            exe_path = game_dir + L"\\" + name.substr(0, name.size() - 5) + L".exe";
+            FindClose(h);
+        }
+    }
+    if (data_dir.empty()) {
+        RERROR("host", "no *_Data folder in %s", narrow(game_dir).c_str());
+        return 1;
+    }
+    g_plugins_dir = data_dir + L"\\Plugins\\x86_64";
+    RLOG("host", "game %s", narrow(game_dir).c_str());
+    RLOG("host", "data %s", narrow(data_dir).c_str());
+    RLOG("host", "work %s", narrow(work_dir).c_str());
+
+    // The game data: settings now, scenes and assets once managed code is up.
+    if (!assets::open(forward_slashes(narrow(data_dir)), forward_slashes(narrow(schema_dir))))
+        RERROR("host", "game data not readable: running without it (the hand-built level0)");
+    const assets::Settings& settings = assets::settings();
+
+    const std::wstring ga_path = game_dir + L"\\GameAssembly.dll";
+    g_game_assembly = LoadLibraryExW(ga_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!g_game_assembly) {
+        RERROR("host", "LoadLibrary %s failed: %lu", narrow(ga_path).c_str(), GetLastError());
+        return 1;
+    }
+    g_game_base = reinterpret_cast<uintptr_t>(g_game_assembly);
+    {
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_game_base);
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(g_game_base + dos->e_lfanew);
+        g_game_size = nt->OptionalHeader.SizeOfImage;
+    }
+    icalls::set_game_module(g_game_base, g_game_size);
+    RLOG("host", "GameAssembly.dll at %p, %llu bytes", g_game_assembly, (unsigned long long)g_game_size);
+    if (!il2cpp::load(resolve_export, nullptr)) return 1;
+
+    const std::string data_u8 = narrow(data_dir);
+    const std::string il2cpp_data = data_u8 + "\\il2cpp_data";
+    il2cpp::il2cpp_set_data_dir(il2cpp_data.c_str());
+    il2cpp::il2cpp_set_config_dir((il2cpp_data + "\\etc").c_str());
+    const std::string exe_u8 = narrow(exe_path);
+    const char* game_argv[] = {exe_u8.c_str()};
+    il2cpp::il2cpp_set_commandline_arguments(1, game_argv, nullptr);
+    if (il2cpp::il2cpp_set_find_plugin_callback) il2cpp::il2cpp_set_find_plugin_callback(find_plugin);
+
+    icalls::set_phase("il2cpp_init");
+    RLOG("host", "il2cpp_init");
+    if (!il2cpp::il2cpp_init("IL2CPP Root Domain")) {
+        RERROR("host", "il2cpp_init failed");
+        return 1;
+    }
+    RLOG("host", "il2cpp_init done");
+    // Needs the domain, so after init: the AppDomain base becomes the game folder instead of ours.
+    il2cpp::il2cpp_set_config(exe_u8.c_str());
+    if (!managed::init()) return 1;
+    if (!icalls::bind_all()) {
+        RERROR("host", "no engine icalls found");
+        return 1;
+    }
+    if (!dump_path.empty()) icalls::dump_names(narrow(dump_path).c_str());
+
+    player::state.data_path = forward_slashes(data_u8);
+    {
+        // Unity: <LocalLow>/<company>/<product>; ours: the same under the sandbox.
+        std::wstring company = safe_component(widen(settings.company_name));
+        std::wstring product = safe_component(widen(settings.product_name));
+        std::wstring persistent = sandbox_dir + L"\\" + company + L"\\" + product;
+        std::wstring prefs_dir = sandbox_dir + L"\\PlayerPrefs\\" + company;
+        make_dirs(persistent);
+        make_dirs(prefs_dir);
+        player::state.persistent_data_path = forward_slashes(narrow(persistent));
+        player::state.prefs_path = forward_slashes(narrow(prefs_dir + L"\\" + product + L".txt"));
+        RLOG("host", "persistentDataPath %s; PlayerPrefs %s", player::state.persistent_data_path.c_str(),
+             player::state.prefs_path.c_str());
+    }
+    player::state.temporary_cache_path = forward_slashes(narrow(sandbox_dir + L"\\temp"));
+    player::state.streaming_assets_path = forward_slashes(data_u8) + "/StreamingAssets";
+
+    run_engine_managed_init();
+
+    player::Options options;
+    options.frames = frames;
+    options.ignore_quit = ignore_quit;
+    options.hand_built_scene = hand_scene;
+    options.probe = narrow(probe);
+    options.game_dir = narrow(game_dir);
+    options.data_dir = data_u8;
+    options.sandbox_dir = narrow(sandbox_dir);
+    options.report_path = g_report_path;
+    int rc = player::run(options);
+    log_close();
+    // Steam, InControl and the GC own threads we do not shut down; leave without unloading.
+    std::fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), rc);
+    return rc;
+}

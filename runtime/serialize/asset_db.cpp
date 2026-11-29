@@ -1,0 +1,204 @@
+#include "serialize/asset_db.h"
+
+#include "core/log.h"
+
+namespace radical::serialize {
+
+namespace {
+
+bool starts_with(const std::string& s, const char* prefix) {
+    size_t n = std::char_traits<char>::length(prefix);
+    return s.size() >= n && s.compare(0, n, prefix) == 0;
+}
+
+const Field kNameOnlyFields[] = {{"m_Name", FieldKind::String, 0}};
+const FieldTable kNameOnly = {"name", kNameOnlyFields, 1};
+
+}  // namespace
+
+AssetDatabase::AssetDatabase(IFileSystem& fs, std::string data_dir, std::string schema_dir)
+    : fs_(fs), data_dir_(std::move(data_dir)), schemas_(fs, std::move(schema_dir)) {}
+
+AssetDatabase::~AssetDatabase() {
+    for (auto& kv : cache_)
+        if (kv.second.ptr) kv.second.del(kv.second.ptr);
+}
+
+std::string AssetDatabase::external_name(const std::string& path) {
+    std::string lower = to_lower(path);
+    // The editor's built-in resources live in Library/ at build time and ship in Resources/.
+    if (starts_with(lower, "library/")) return "Resources/" + path.substr(8);
+    if (starts_with(lower, "resources/")) return "Resources/" + path.substr(10);
+    // Bundle members ("archive:/CAB-.../CAB-...") have no folder layout; use the member name.
+    if (starts_with(lower, "archive:/")) return base_name(path);
+    return path;
+}
+
+SerializedFile* AssetDatabase::file(const std::string& name) {
+    std::string key = to_lower(name);
+    auto it = files_.find(key);
+    if (it != files_.end()) return it->second.get();
+    if (missing_.count(key)) return nullptr;
+    std::unique_ptr<IFile> f = fs_.open(join_path(data_dir_, name));
+    if (!f) {
+        missing_[key] = true;
+        return nullptr;
+    }
+    std::string error;
+    std::unique_ptr<SerializedFile> sf = SerializedFile::open(std::move(f), name, &schemas_, &error);
+    if (!sf) {
+        RWARN("serialize", "%s: %s", name.c_str(), error.c_str());
+        missing_[key] = true;
+        return nullptr;
+    }
+    SerializedFile* raw = sf.get();
+    files_[key] = std::move(sf);
+    order_.push_back(raw);
+    return raw;
+}
+
+size_t AssetDatabase::discover() {
+    SerializedFile* ggm = file("globalgamemanagers");
+    if (!ggm) {
+        RERROR("serialize", "no globalgamemanagers in %s", data_dir_.c_str());
+        return order_.size();
+    }
+    for (const ObjectInfo& o : ggm->objects()) {
+        if (o.class_id != unity::BuildSettings::kClassId) continue;
+        if (const unity::BuildSettings* bs = get<unity::BuildSettings>(ObjectHandle{ggm, &o}))
+            for (size_t i = 0; i < bs->scenes.size(); ++i) file("level" + std::to_string(i));
+    }
+    // Follow externals until nothing new opens (the list grows while we walk it).
+    for (size_t i = 0; i < order_.size(); ++i) {
+        SerializedFile* f = order_[i];
+        for (const External& e : f->externals()) file(external_name(e.path));
+    }
+    return order_.size();
+}
+
+SerializedFile* AssetDatabase::external(SerializedFile* from, int32_t file_id) {
+    if (!from) return nullptr;
+    if (file_id == 0) return from;
+    if (file_id < 0 || static_cast<size_t>(file_id) > from->externals().size()) return nullptr;
+    return file(external_name(from->externals()[static_cast<size_t>(file_id - 1)].path));
+}
+
+ObjectHandle AssetDatabase::find(SerializedFile* f, int64_t path_id) {
+    if (!f) return {};
+    const ObjectInfo* o = f->find(path_id);
+    return o ? ObjectHandle{f, o} : ObjectHandle{};
+}
+
+ObjectHandle AssetDatabase::resolve(SerializedFile* from, const unity::PPtr& p) {
+    if (p.null()) return {};
+    return find(external(from, p.file_id), p.path_id);
+}
+
+const Program* AssetDatabase::program(SerializedFile* f, const ObjectInfo& o, const FieldTable& table, bool quiet) {
+    const TypeLayout& l = f->layout(o);
+    if (!l.tree) return nullptr;
+    auto key = std::make_pair(static_cast<const void*>(l.tree), static_cast<const void*>(&table));
+    auto it = programs_.find(key);
+    if (it != programs_.end()) return it->second.get();
+    std::string context = std::string(table.name) + " @ " + f->unity_version();
+    std::unique_ptr<Program> p = Program::compile(*l.tree, table, quiet ? nullptr : context.c_str());
+    const Program* raw = p.get();
+    programs_[key] = std::move(p);
+    return raw;
+}
+
+bool AssetDatabase::load_into(ObjectHandle h, const FieldTable& table, void* out, std::vector<uint8_t>* remainder) {
+    if (!h) return false;
+    const Program* p = program(h.file, *h.info, table);
+    if (!p) return false;
+    if (!h.file->read_object(*h.info, scratch_)) return false;
+    ByteReader r(scratch_.data(), scratch_.size(), h.file->big_endian());
+    if (!p->run(r, out, h.info->offset)) {
+        RWARN("serialize", "%s: path id %lld (%s) failed to load", h.file->name().c_str(),
+              static_cast<long long>(h.info->path_id), table.name);
+        return false;
+    }
+    if (remainder) remainder->assign(r.cursor(), r.cursor() + r.remaining());
+    return true;
+}
+
+WalkResult AssetDatabase::walk(ObjectHandle h, Value& out) {
+    WalkResult res;
+    if (!h) { res.error = "no such object"; return res; }
+    const TypeLayout& l = h.file->layout(*h.info);
+    if (!l.tree) { res.error = "no type tree for class " + std::to_string(h.info->class_id); return res; }
+    std::vector<uint8_t> data;
+    if (!h.file->read_object(*h.info, data)) { res.error = "read failed"; return res; }
+    ByteReader r(data.data(), data.size(), h.file->big_endian());
+    WalkOptions opt;
+    opt.ref_types = &h.file->ref_types();
+    return serialize::walk(*l.tree, r, out, opt);
+}
+
+std::string AssetDatabase::object_name(ObjectHandle h) {
+    if (!h) return std::string();
+    const TypeLayout& l = h.file->layout(*h.info);
+    if (!l.tree || l.tree->find_child(0, "m_Name") == kNoNode) return std::string();
+    const Program* p = program(h.file, *h.info, kNameOnly, true);
+    if (!p || !h.file->read_object(*h.info, scratch_)) return std::string();
+    ByteReader r(scratch_.data(), scratch_.size(), h.file->big_endian());
+    std::string name;
+    if (!p->run(r, &name, h.info->offset)) return std::string();
+    return name;
+}
+
+IFile* AssetDatabase::stream_file(const std::string& path) {
+    std::string name = external_name(path);
+    std::string key = to_lower(name);
+    auto it = streams_.find(key);
+    if (it != streams_.end()) return it->second.get();
+    std::unique_ptr<IFile> f = fs_.open(join_path(data_dir_, name));
+    if (!f && name != base_name(name)) f = fs_.open(join_path(data_dir_, base_name(name)));
+    if (!f) RWARN("serialize", "stream file %s not found", path.c_str());
+    IFile* raw = f.get();
+    streams_[key] = std::move(f);
+    return raw;
+}
+
+bool AssetDatabase::read_stream(const unity::StreamRef& s, std::vector<uint8_t>& out) {
+    out.clear();
+    if (s.empty()) return false;
+    IFile* f = stream_file(s.path);
+    if (!f || s.size > SIZE_MAX) return false;
+    out.resize(static_cast<size_t>(s.size));
+    return f->read(s.offset, out.data(), out.size());
+}
+
+bool AssetDatabase::read_blob(SerializedFile* f, const BlobRef& b, std::vector<uint8_t>& out) {
+    out.resize(b.size);
+    return f && f->read_range(b.file_offset, out.data(), b.size);
+}
+
+const unity::ResourceManager* AssetDatabase::resource_manager() {
+    SerializedFile* ggm = file("globalgamemanagers");
+    if (!ggm) return nullptr;
+    for (const ObjectInfo& o : ggm->objects())
+        if (o.class_id == unity::ResourceManager::kClassId) return get<unity::ResourceManager>(ObjectHandle{ggm, &o});
+    return nullptr;
+}
+
+std::vector<ObjectHandle> AssetDatabase::find_resources(const std::string& path) {
+    if (!resource_index_built_) {
+        resource_index_built_ = true;
+        if (const unity::ResourceManager* rm = resource_manager()) {
+            SerializedFile* ggm = file("globalgamemanagers");
+            for (const unity::ResourceManager::Entry& e : rm->container)
+                resource_index_[to_lower(e.path)].push_back({ggm, e.object});
+        }
+    }
+    std::vector<ObjectHandle> out;
+    auto it = resource_index_.find(to_lower(path));
+    if (it == resource_index_.end()) return out;
+    for (const auto& fp : it->second) {
+        ObjectHandle h = resolve(fp.first, fp.second);
+        if (h) out.push_back(h);
+    }
+    return out;
+}
+
+}  // namespace radical::serialize

@@ -1,0 +1,105 @@
+// Helpers over the IL2CPP API: class lookup, names, strings, wrappers, invocation.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "scripting/il2cpp_api.h"
+
+namespace radical {
+class Object;
+}
+
+namespace radical::managed {
+
+// UnityEngine.Bindings.ManagedSpanWrapper: how Unity 6 bindings pass strings and spans.
+// Strings are UTF-16, length in chars. Out-strings are allocated by native code and freed by
+// managed code through BindingsAllocator.Free (ours, see bindings/core.cpp).
+struct ManagedSpanWrapper {
+    void* begin;
+    int32_t length;
+};
+
+// UnityEngine.Bindings.BlittableArrayWrapper.
+struct BlittableArrayWrapper {
+    void* data;
+    int32_t size;
+    int32_t update_flags;
+};
+
+struct Classes {
+    Il2CppClass* object = nullptr;         // UnityEngine.Object
+    Il2CppClass* game_object = nullptr;
+    Il2CppClass* component = nullptr;
+    Il2CppClass* transform = nullptr;
+    Il2CppClass* behaviour = nullptr;
+    Il2CppClass* mono_behaviour = nullptr;
+    Il2CppClass* camera = nullptr;
+    Il2CppClass* audio_listener = nullptr;
+};
+extern Classes classes;
+
+// Call once after il2cpp_init. Finds the engine classes and UnityEngine.Object.m_CachedPtr.
+bool init();
+
+Il2CppClass* find_class(const char* ns, const char* name);
+Il2CppClass* find_class(const char* image, const char* ns, const char* name);
+bool is_subclass(Il2CppClass* klass, Il2CppClass* base);  // klass == base counts
+
+// Cecil-style full names, as IL2CPP's generated code spells icall names:
+// nested types joined by '/', byref '&', pointer '*', arrays '[]'.
+std::string class_full_name(Il2CppClass* klass);
+std::string type_full_name(const Il2CppType* type);
+std::string method_full_name(const MethodInfo* method);  // Type::Name(Params)
+std::string method_short_name(const MethodInfo* method);  // Type::Name
+
+std::string utf16_to_utf8(const Il2CppChar* s, int32_t len);
+std::u16string utf8_to_utf16(const std::string& s);
+std::string to_utf8(const ManagedSpanWrapper* span);
+std::string to_utf8(Il2CppString* s);
+// Fills an out-string span with a copy allocated by bindings_malloc.
+void set_out_string(ManagedSpanWrapper* out, const std::string& utf8);
+void* bindings_malloc(size_t size);
+void bindings_free(void* p);
+
+// UnityEngine.Object.m_CachedPtr.
+intptr_t cached_ptr(Il2CppObject* obj);
+void set_cached_ptr(Il2CppObject* obj, const Object* native);
+
+// Binds an existing managed wrapper to a native object (sets m_CachedPtr, takes a GC handle).
+void bind_wrapper(Object* native, Il2CppObject* wrapper);
+// The managed wrapper of a native object, creating one (without running a constructor, as
+// Unity does for native objects) when there is none yet. Null for null.
+Il2CppObject* wrapper_of(Object* native);
+// What Unity 6 icalls return for an object: a GCHandle as IntPtr (Unmarshal.UnmarshalUnityObject).
+intptr_t return_object(Object* native);
+
+// Writes a reference into a managed array or object with the GC write barrier.
+void store_ref(Il2CppObject* holder, void* slot, Il2CppObject* value);
+void* array_data(Il2CppArray* array);
+
+// Invokes a method, capturing any managed exception. Each distinct exception is logged once
+// (message and managed stack); all are counted for the report. Returns false on exception.
+bool invoke(const MethodInfo* method, void* obj, void** args, const char* what,
+            Il2CppObject** result = nullptr);
+
+struct ExceptionRecord {
+    std::string text;      // il2cpp_format_exception
+    std::string trace;     // il2cpp_format_stack_trace
+    std::string first_where;
+    std::string first_phase;
+    int count = 0;
+};
+const std::vector<ExceptionRecord>& exceptions();
+// Exception.StackTrace of a managed exception.
+std::string exception_stack_trace(Il2CppException* exc);
+
+// Logs the fields of a class (name, offset, type), parents first.
+void log_fields(Il2CppClass* klass);
+
+// Static field read helpers for progress probes. Return false when missing.
+bool static_field(Il2CppClass* klass, const char* field, void* out);
+bool instance_field(Il2CppObject* obj, const char* field, void* out);
+
+}  // namespace radical::managed

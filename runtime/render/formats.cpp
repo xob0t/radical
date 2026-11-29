@@ -1,0 +1,346 @@
+#include "render/formats.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace radical::render::fmt {
+
+int32_t from_render_texture_format(int32_t rtf, bool srgb) {
+    switch (rtf) {
+        case 0: case 7: return srgb ? R8G8B8A8_SRGB : R8G8B8A8_UNorm;  // ARGB32, Default
+        case 1: case 3: return None;                                    // Depth, Shadowmap
+        case 2: case 9: return R16G16B16A16_SFloat;                     // ARGBHalf, DefaultHDR
+        case 4: return B5G6R5_UNormPack16;
+        case 5: return B4G4R4A4_UNormPack16;
+        case 6: return 72;  // ARGB1555: A1R5G5B5_UNormPack16
+        case 8: return A2B10G10R10_UNormPack32;
+        case 10: return R16G16B16A16_UNorm;
+        case 11: return R32G32B32A32_SFloat;
+        case 12: return R32G32_SFloat;
+        case 13: return R16G16_SFloat;
+        case 14: return R32_SFloat;
+        case 15: return R16_SFloat;
+        case 16: return srgb ? R8_SRGB : R8_UNorm;
+        case 17: return R32G32B32A32_SInt;
+        case 18: return R32G32_SInt;
+        case 19: return R32_SInt;
+        case 20: return srgb ? B8G8R8A8_SRGB : B8G8R8A8_UNorm;
+        case 22: return B10G11R11_UFloatPack32;
+        case 23: return R16G16_UNorm;
+        case 24: return R16G16B16A16_UInt;
+        case 25: return srgb ? R8G8_SRGB : R8G8_UNorm;
+        case 28: return R16_UNorm;
+    }
+    return srgb ? R8G8B8A8_SRGB : R8G8B8A8_UNorm;
+}
+
+int32_t to_render_texture_format(int32_t gf) {
+    switch (gf) {
+        case R8G8B8A8_SRGB: case R8G8B8A8_UNorm: return 0;
+        case R16G16B16A16_SFloat: return 2;
+        case B5G6R5_UNormPack16: return 4;
+        case B4G4R4A4_UNormPack16: return 5;
+        case 72: return 6;
+        case A2B10G10R10_UNormPack32: return 8;
+        case R16G16B16A16_UNorm: return 10;
+        case R32G32B32A32_SFloat: return 11;
+        case R32G32_SFloat: return 12;
+        case R16G16_SFloat: return 13;
+        case R32_SFloat: return 14;
+        case R16_SFloat: return 15;
+        case R8_SRGB: case R8_UNorm: return 16;
+        case R32G32B32A32_SInt: return 17;
+        case R32G32_SInt: return 18;
+        case R32_SInt: return 19;
+        case B8G8R8A8_SRGB: case B8G8R8A8_UNorm: return 20;
+        case B10G11R11_UFloatPack32: return 22;
+        case R16G16_UNorm: return 23;
+        case R16G16B16A16_UInt: return 24;
+        case R8G8_SRGB: case R8G8_UNorm: return 25;
+        case R16_UNorm: return 28;
+    }
+    if (is_depth_stencil(gf)) return 1;
+    return 0;
+}
+
+int32_t from_texture_format(int32_t tf, bool srgb) {
+    switch (tf) {
+        case tex::Alpha8: return R8_UNorm;
+        case tex::ARGB4444: return B4G4R4A4_UNormPack16;
+        case tex::RGB24: return srgb ? R8G8B8_SRGB : R8G8B8_UNorm;
+        case tex::RGBA32: case tex::ARGB32: return srgb ? R8G8B8A8_SRGB : R8G8B8A8_UNorm;
+        case tex::RGB565: return B5G6R5_UNormPack16;
+        case tex::R16: return R16_UNorm;
+        case tex::DXT1: case 28: return srgb ? RGBA_DXT1_SRGB : RGBA_DXT1_UNorm;
+        case tex::DXT5: case 29: return srgb ? RGBA_DXT5_SRGB : RGBA_DXT5_UNorm;
+        case tex::RGBA4444: return 66;
+        case tex::BGRA32: return srgb ? B8G8R8A8_SRGB : B8G8R8A8_UNorm;
+        case tex::RHalf: return R16_SFloat;
+        case tex::RGHalf: return R16G16_SFloat;
+        case tex::RGBAHalf: return R16G16B16A16_SFloat;
+        case tex::RFloat: return R32_SFloat;
+        case tex::RGFloat: return R32G32_SFloat;
+        case tex::RGBAFloat: return R32G32B32A32_SFloat;
+        case 22: return 73;  // RGB9e5Float
+        case tex::BC6H: return RGB_BC6H_UFloat;
+        case tex::BC7: return srgb ? RGBA_BC7_SRGB : RGBA_BC7_UNorm;
+        case tex::BC4: return R_BC4_UNorm;
+        case tex::BC5: return RG_BC5_UNorm;
+        case tex::RG16: return srgb ? R8G8_SRGB : R8G8_UNorm;
+        case tex::R8: return srgb ? R8_SRGB : R8_UNorm;
+    }
+    return None;
+}
+
+int32_t to_texture_format(int32_t gf) {
+    switch (gf) {
+        case R8G8B8A8_SRGB: case R8G8B8A8_UNorm: return tex::RGBA32;
+        case R8G8B8_SRGB: case R8G8B8_UNorm: return tex::RGB24;
+        case B8G8R8A8_SRGB: case B8G8R8A8_UNorm: return tex::BGRA32;
+        case R8_SRGB: case R8_UNorm: return tex::R8;
+        case R8G8_SRGB: case R8G8_UNorm: return tex::RG16;
+        case R16_SFloat: return tex::RHalf;
+        case R16G16_SFloat: return tex::RGHalf;
+        case R16G16B16A16_SFloat: return tex::RGBAHalf;
+        case R32_SFloat: return tex::RFloat;
+        case R32G32_SFloat: return tex::RGFloat;
+        case R32G32B32A32_SFloat: return tex::RGBAFloat;
+        case RGBA_DXT1_SRGB: case RGBA_DXT1_UNorm: return tex::DXT1;
+        case RGBA_DXT5_SRGB: case RGBA_DXT5_UNorm: return tex::DXT5;
+        case RGBA_BC7_SRGB: case RGBA_BC7_UNorm: return tex::BC7;
+        case R_BC4_UNorm: return tex::BC4;
+        case RG_BC5_UNorm: return tex::BC5;
+        case RGB_BC6H_UFloat: return tex::BC6H;
+        case R16_UNorm: return tex::R16;
+        case B5G6R5_UNormPack16: return tex::RGB565;
+        case 66: return tex::RGBA4444;
+        case B4G4R4A4_UNormPack16: return tex::ARGB4444;
+    }
+    return tex::RGBA32;
+}
+
+int32_t depth_from_bits(int32_t bits) {
+    if (bits <= 0) return None;
+    if (bits <= 16) return D16_UNorm;
+    if (bits <= 24) return D24_UNorm_S8_UInt;
+    return D32_SFloat_S8_UInt;
+}
+
+int32_t depth_bits(int32_t gf) {
+    switch (gf) {
+        case D16_UNorm: case D16_UNorm_S8_UInt: return 16;
+        case D24_UNorm: case D24_UNorm_S8_UInt: return 24;
+        case D32_SFloat: case D32_SFloat_S8_UInt: return 32;
+    }
+    return 0;
+}
+
+bool is_srgb(int32_t gf) {
+    switch (gf) {
+        case 1: case 2: case 3: case 4: case 56: case 57: case 81: case 83: case 85:
+        case 96: case 98: case 100: case 108: case 110: case 112: case 114: case 116:
+        case 119: case 121: case 123: case 129: case 131: case 133: case 135: case 137: case 139:
+            return true;
+    }
+    return false;
+}
+
+bool is_depth_stencil(int32_t gf) { return (gf >= D16_UNorm && gf <= S8_UInt) || gf == D16_UNorm_S8_UInt; }
+
+bool is_compressed(int32_t gf) { return (gf >= 96 && gf <= 140) || (gf >= 145 && gf <= 150); }
+
+int32_t linear_of(int32_t gf) {
+    switch (gf) {
+        case R8_SRGB: return R8_UNorm;
+        case R8G8_SRGB: return R8G8_UNorm;
+        case R8G8B8_SRGB: return R8G8B8_UNorm;
+        case R8G8B8A8_SRGB: return R8G8B8A8_UNorm;
+        case B8G8R8_SRGB: return B8G8R8_UNorm;
+        case B8G8R8A8_SRGB: return B8G8R8A8_UNorm;
+        case RGBA_DXT1_SRGB: return RGBA_DXT1_UNorm;
+        case RGBA_DXT3_SRGB: return RGBA_DXT3_UNorm;
+        case RGBA_DXT5_SRGB: return RGBA_DXT5_UNorm;
+        case RGBA_BC7_SRGB: return RGBA_BC7_UNorm;
+    }
+    return gf;
+}
+
+namespace {
+constexpr int32_t kRender = 0x10, kBlend = 0x20, kReadPixels = 0x200, kLoadStore = 0x400, kMSAA = 0x800 | 0x1000 | 0x2000;
+
+bool three_channel(int32_t gf) {
+    switch (gf) {
+        case 3: case 7: case 11: case 15: case 19: case 23: case 27: case 31: case 35: case 47:
+        case 56: case 58: case 60: case 62: case 64: case 39: case 43: case 51:
+            return true;
+    }
+    return false;
+}
+}  // namespace
+
+bool supported(int32_t gf, int32_t usage) {
+    if (gf <= None) return false;
+    if (is_compressed(gf)) {
+        if (gf > RGBA_BC7_UNorm) return false;  // PVRTC, ETC, EAC, ASTC: not on D3D11
+        return !(usage & (kRender | kBlend | kReadPixels | kLoadStore | kMSAA));
+    }
+    if (is_depth_stencil(gf)) {
+        if (gf == D24_UNorm || gf == S8_UInt || gf == D16_UNorm_S8_UInt) return false;
+        return !(usage & (kBlend | kReadPixels | kLoadStore));
+    }
+    if (three_channel(gf)) {
+        // No 24/48-bit formats in D3D11; Unity expands them for sampling only.
+        if (gf == 3 || gf == 7 || gf == 56 || gf == 58) return !(usage & (kRender | kBlend | kLoadStore | kMSAA));
+        return false;
+    }
+    if (gf > 95 && gf != D16_UNorm_S8_UInt) return false;
+    if (gf >= 81 && gf <= 86) return false;  // XR formats
+    return true;
+}
+
+int32_t compatible(int32_t gf, int32_t usage) {
+    if (gf <= None) return None;
+    if (supported(gf, usage)) return gf;
+    switch (gf) {
+        case R8G8B8_SRGB: return R8G8B8A8_SRGB;
+        case R8G8B8_UNorm: return R8G8B8A8_UNorm;
+        case B8G8R8_SRGB: return B8G8R8A8_SRGB;
+        case B8G8R8_UNorm: return B8G8R8A8_UNorm;
+        case D24_UNorm: return D24_UNorm_S8_UInt;
+        case D16_UNorm_S8_UInt: return D24_UNorm_S8_UInt;
+    }
+    if (is_depth_stencil(gf)) return D32_SFloat_S8_UInt;
+    return is_srgb(gf) ? R8G8B8A8_SRGB : R8G8B8A8_UNorm;
+}
+
+bool supports_texture_format(int32_t tf) {
+    if (tf >= 30 && tf <= 34) return false;  // PVRTC, ETC_RGB4
+    if (tf >= 41 && tf <= 53) return false;  // EAC, ETC2, ASTC
+    if (tf >= 64 && tf <= 71) return false;  // ETC crunched, ASTC HDR
+    return tf > 0;
+}
+
+int32_t default_format(int32_t df, bool linear) {
+    switch (df) {
+        case 0: return linear ? R8G8B8A8_SRGB : R8G8B8A8_UNorm;  // LDR
+        case 1: return R16G16B16A16_SFloat;                       // HDR
+        case 2: return D32_SFloat_S8_UInt;                        // DepthStencil
+        case 3: return D32_SFloat;                                // Shadow
+        case 4: return R8G8B8A8_UNorm;                            // Video
+    }
+    return R8G8B8A8_UNorm;
+}
+
+gfx::Format to_device(int32_t gf) {
+    switch (gf) {
+        case R8G8B8A8_SRGB: case R8G8B8A8_UNorm: return gfx::Format::RGBA8;
+        case B8G8R8A8_SRGB: case B8G8R8A8_UNorm: return gfx::Format::BGRA8;
+        case R8_SRGB: case R8_UNorm: return gfx::Format::R8;
+        case R8G8_SRGB: case R8G8_UNorm: return gfx::Format::RG8;
+        case R16_SFloat: return gfx::Format::R16F;
+        case R16G16_SFloat: return gfx::Format::RG16F;
+        case R16G16B16A16_SFloat: case B10G11R11_UFloatPack32: case A2B10G10R10_UNormPack32: case R16G16B16A16_UNorm:
+            return gfx::Format::RGBA16F;
+        case R32_SFloat: return gfx::Format::R32F;
+        case R32G32_SFloat: return gfx::Format::RG32F;
+        case R32G32B32A32_SFloat: return gfx::Format::RGBA32F;
+        case D16_UNorm: return gfx::Format::D16;
+        case D24_UNorm: case D24_UNorm_S8_UInt: case D16_UNorm_S8_UInt: return gfx::Format::D24S8;
+        case D32_SFloat: return gfx::Format::D32F;
+        case D32_SFloat_S8_UInt: return gfx::Format::D32FS8;
+    }
+    return gfx::Format::RGBA8;
+}
+
+namespace {
+
+size_t src_mip_size(int32_t tf, int w, int h) {
+    switch (tf) {
+        case tex::DXT1: case tex::BC4: return size_t((w + 3) / 4) * ((h + 3) / 4) * 8;
+        case tex::DXT5: case tex::BC5: case tex::BC6H: case tex::BC7: return size_t((w + 3) / 4) * ((h + 3) / 4) * 16;
+        case tex::Alpha8: case tex::R8: return size_t(w) * h;
+        case tex::ARGB4444: case tex::RGBA4444: case tex::RGB565: case tex::R16: case tex::RG16: case tex::RHalf:
+            return size_t(w) * h * 2;
+        case tex::RGB24: return size_t(w) * h * 3;
+        case tex::RGBA32: case tex::ARGB32: case tex::BGRA32: case tex::RGHalf: case tex::RFloat: return size_t(w) * h * 4;
+        case tex::RGBAHalf: case tex::RGFloat: return size_t(w) * h * 8;
+        case tex::RGBAFloat: return size_t(w) * h * 16;
+    }
+    return 0;
+}
+
+}  // namespace
+
+bool decode(int32_t tf, int width, int height, int mips, const uint8_t* data, size_t size, gfx::Format& out_format,
+            std::vector<uint8_t>& out) {
+    out.clear();
+    gfx::Format f;
+    bool expand = false;  // converted to RGBA8 pixel by pixel
+    switch (tf) {
+        case tex::RGBA32: f = gfx::Format::RGBA8; break;
+        case tex::BGRA32: f = gfx::Format::BGRA8; break;
+        case tex::R8: f = gfx::Format::R8; break;
+        case tex::RG16: f = gfx::Format::RG8; break;
+        case tex::RHalf: f = gfx::Format::R16F; break;
+        case tex::RGHalf: f = gfx::Format::RG16F; break;
+        case tex::RGBAHalf: f = gfx::Format::RGBA16F; break;
+        case tex::RFloat: f = gfx::Format::R32F; break;
+        case tex::RGFloat: f = gfx::Format::RG32F; break;
+        case tex::RGBAFloat: f = gfx::Format::RGBA32F; break;
+        case tex::DXT1: f = gfx::Format::BC1; break;
+        case tex::DXT5: f = gfx::Format::BC3; break;
+        case tex::BC4: f = gfx::Format::BC4; break;
+        case tex::BC5: f = gfx::Format::BC5; break;
+        case tex::BC7: f = gfx::Format::BC7; break;
+        case tex::ARGB32: case tex::RGB24: case tex::Alpha8: case tex::RGB565: case tex::ARGB4444: case tex::RGBA4444:
+        case tex::R16:
+            f = gfx::Format::RGBA8;
+            expand = true;
+            break;
+        default:
+            return false;
+    }
+    out_format = f;
+    size_t pos = 0;
+    for (int m = 0; m < mips; m++) {
+        int w = std::max(1, width >> m), h = std::max(1, height >> m);
+        size_t n = src_mip_size(tf, w, h);
+        if (pos + n > size) break;
+        const uint8_t* s = data + pos;
+        pos += n;
+        if (!expand) {
+            out.insert(out.end(), s, s + n);
+            continue;
+        }
+        size_t px = size_t(w) * h;
+        size_t base = out.size();
+        out.resize(base + px * 4);
+        uint8_t* d = out.data() + base;
+        for (size_t i = 0; i < px; i++, d += 4) {
+            switch (tf) {
+                case tex::ARGB32: d[0] = s[i * 4 + 1]; d[1] = s[i * 4 + 2]; d[2] = s[i * 4 + 3]; d[3] = s[i * 4]; break;
+                case tex::RGB24: d[0] = s[i * 3]; d[1] = s[i * 3 + 1]; d[2] = s[i * 3 + 2]; d[3] = 255; break;
+                case tex::Alpha8: d[0] = d[1] = d[2] = 0; d[3] = s[i]; break;
+                case tex::R16: d[0] = s[i * 2 + 1]; d[1] = d[2] = 0; d[3] = 255; break;
+                case tex::RGB565: {
+                    uint16_t v = uint16_t(s[i * 2] | s[i * 2 + 1] << 8);
+                    d[0] = uint8_t(((v >> 11) & 31) * 255 / 31);
+                    d[1] = uint8_t(((v >> 5) & 63) * 255 / 63);
+                    d[2] = uint8_t((v & 31) * 255 / 31);
+                    d[3] = 255;
+                    break;
+                }
+                case tex::ARGB4444: case tex::RGBA4444: {
+                    uint16_t v = uint16_t(s[i * 2] | s[i * 2 + 1] << 8);
+                    uint8_t n0 = uint8_t((v >> 12) & 15), n1 = uint8_t((v >> 8) & 15), n2 = uint8_t((v >> 4) & 15), n3 = uint8_t(v & 15);
+                    if (tf == tex::ARGB4444) { d[3] = n0 * 17; d[0] = n1 * 17; d[1] = n2 * 17; d[2] = n3 * 17; }
+                    else { d[0] = n0 * 17; d[1] = n1 * 17; d[2] = n2 * 17; d[3] = n3 * 17; }
+                    break;
+                }
+            }
+        }
+    }
+    return !out.empty();
+}
+
+}  // namespace radical::render::fmt

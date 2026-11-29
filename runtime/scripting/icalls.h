@@ -1,0 +1,85 @@
+// Engine icalls: our implementations, and a logging stub for every other one.
+//
+// An implementation is registered statically with RADICAL_ICALL, by its full IL2CPP name
+// (Cecil style, as GameAssembly spells it):
+//
+//   RADICAL_ICALL("UnityEngine.Screen::get_width()", int32_t, screen_get_width, ()) {
+//       return 960;
+//   }
+//
+// bind_all() walks every method of every class in the UnityEngine* images, and for each
+// internal call registers our implementation or a stub with il2cpp_add_internal_call. Both
+// go through a small thunk that counts calls, so the report sees implemented icalls too.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace radical::icalls {
+
+struct Registration {
+    Registration(const char* name, void* fn);
+    const char* name;
+    void* fn;
+    Registration* next;
+    bool used = false;
+};
+
+#define RADICAL_ICALL(icall_name, ret, fn, params)                                   \
+    static ret fn params;                                                            \
+    static ::radical::icalls::Registration fn##_registration(icall_name,             \
+                                                             reinterpret_cast<void*>(&fn)); \
+    static ret fn params
+
+enum class Kind { Implemented, Stubbed, Libil2cpp };
+
+struct Icall {
+    std::string name;    // full name with parameters
+    std::string image;
+    Kind kind = Kind::Stubbed;
+    // Stubs: bytes of the struct the stub must zero and return through RCX (Win64 hidden
+    // return pointer), 0 when the result comes back in RAX/XMM0.
+    int32_t hidden_return_size = 0;
+    std::string return_type;
+    // Stubs of engine-object constructors (static, "Create" in the name, first parameter the
+    // managed UnityEngine.Object being constructed): the stub also gives that object a
+    // Placeholder native object, so it is not null to managed code afterwards, and returns
+    // true if the icall returns bool.
+    bool creates_placeholder = false;
+    // Filled at run time.
+    uint64_t calls = 0;
+    int first_order = -1;  // position in first-call order, -1 if never called
+    std::string first_phase;
+    uintptr_t first_caller_rva = 0;
+    std::string first_stack;  // managed frames at the first call, innermost first
+};
+
+// Where GameAssembly.dll is mapped, for caller RVAs.
+void set_game_module(uintptr_t base, uintptr_t size);
+
+// Registers everything. Call after il2cpp_init. Returns false if no engine icalls were found.
+bool bind_all();
+// Writes every generated icall name, one per line, sorted.
+bool dump_names(const char* path);
+
+const std::vector<Icall>& all();
+// Icalls in the order of their first call.
+std::vector<const Icall*> called_in_order();
+
+// What the player is doing right now ("UnityMain.Awake", "frame 3 Update", ...); recorded with
+// first calls and exceptions.
+void set_phase(const std::string& phase);
+const std::string& current_phase();
+
+}  // namespace radical::icalls
+
+// Entry points of the Win64 thunks (stubs_win64.cpp).
+extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t return_address);
+extern "C" void radical_icall_entered(uint64_t index, uint64_t return_address);
+
+namespace radical::icalls {
+// Builds the executable thunks. Implemented in stubs_win64.cpp.
+void* make_stub_thunk(size_t index);
+void* make_counting_thunk(size_t index, void* target);
+}  // namespace radical::icalls

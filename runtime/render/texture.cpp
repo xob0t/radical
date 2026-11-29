@@ -1,0 +1,273 @@
+// Texture2D and RenderTexture: native objects, their device textures, loading from data.
+#include <algorithm>
+#include <cstring>
+#include <unordered_set>
+
+#include "assets/assets.h"
+#include "core/log.h"
+#include "render/formats.h"
+#include "render/image.h"
+#include "render/objects.h"
+#include "render/renderer.h"
+#include "scripting/managed.h"
+
+namespace radical::render {
+
+const RenderClasses& render_classes() {
+    static RenderClasses c;
+    static bool done = false;
+    if (!done && managed::classes.object) {
+        done = true;
+        c.texture2d = managed::find_class("UnityEngine", "Texture2D");
+        c.render_texture = managed::find_class("UnityEngine", "RenderTexture");
+        c.mesh = managed::find_class("UnityEngine", "Mesh");
+        c.shader = managed::find_class("UnityEngine", "Shader");
+        c.material = managed::find_class("UnityEngine", "Material");
+    }
+    return c;
+}
+
+gfx::Sampler Texture::sampler() const {
+    gfx::Sampler s;
+    s.filter = filter == 0 ? gfx::Filter::Point : filter == 1 ? gfx::Filter::Bilinear : gfx::Filter::Trilinear;
+    s.wrap_u = gfx::Wrap(std::clamp(wrap_u, 0, 3));
+    s.wrap_v = gfx::Wrap(std::clamp(wrap_v, 0, 3));
+    s.aniso = uint8_t(std::clamp(aniso, 1, 16));
+    if (mip_count <= 1 && s.filter == gfx::Filter::Trilinear) s.filter = gfx::Filter::Bilinear;
+    return s;
+}
+
+void forget_texture(Texture* t) {
+    for (Object* o : all_objects())
+        if (o->class_id == ClassID::Material) static_cast<Material*>(o)->props.forget_texture(t);
+    global_properties().forget_texture(t);
+}
+
+namespace {
+
+int mip_levels(int w, int h) {
+    int n = 1;
+    while (w > 1 || h > 1) {
+        w = std::max(1, w / 2);
+        h = std::max(1, h / 2);
+        n++;
+    }
+    return n;
+}
+
+}  // namespace
+
+// --- Texture2D ---------------------------------------------------------------------------
+
+Texture2D::~Texture2D() { forget_texture(this); }
+
+void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
+    width = std::max(1, w);
+    height = std::max(1, h);
+    mip_count = mips ? mip_levels(width, height) : 1;
+    pixels.assign(size_t(width) * height * 4, 0);
+    for (size_t i = 0; i < pixels.size(); i += 4) std::memcpy(&pixels[i], &fill, 4);
+    pixel_format = gfx::Format::RGBA8;
+    pixels_have_mips = false;
+    tex.reset();
+    dirty = true;
+}
+
+bool Texture2D::load_image(const uint8_t* data, size_t size, bool mark_non_readable) {
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    if (!image::decode(data, size, rgba, w, h)) return false;
+    bool mips = mip_count > 1;
+    width = w;
+    height = h;
+    mip_count = mips ? mip_levels(w, h) : 1;
+    // Unity's rows run bottom first; image files top first.
+    pixels.resize(rgba.size());
+    size_t row = size_t(w) * 4;
+    for (int y = 0; y < h; y++) std::memcpy(&pixels[size_t(y) * row], &rgba[size_t(h - 1 - y) * row], row);
+    pixel_format = gfx::Format::RGBA8;
+    pixels_have_mips = false;
+    texture_format = fmt::tex::RGBA32;
+    graphics_format = fmt::R8G8B8A8_UNorm;
+    tex.reset();
+    dirty = true;
+    readable = true;
+    if (mark_non_readable) apply(true, true);
+    return true;
+}
+
+void Texture2D::apply(bool update_mips, bool make_non_readable) {
+    dirty = true;
+    gpu();
+    if (make_non_readable) {
+        readable = false;
+        if (tex) std::vector<uint8_t>().swap(pixels);
+    }
+}
+
+void Texture2D::load_source() {
+    if (source_loaded || !source) return;
+    source_loaded = true;
+    serialize::AssetDatabase& db = assets::db();
+    const serialize::unity::Texture2D* t = db.get<serialize::unity::Texture2D>(source);
+    if (!t) return;
+    std::vector<uint8_t> raw;
+    bool ok = false;
+    if (!t->stream_data.empty()) ok = db.read_stream(t->stream_data, raw);
+    else if (t->image_data.size) ok = db.read_blob(source.file, t->image_data, raw);
+    if (!ok) {
+        RWARN("texture", "%s: no pixel data", name.c_str());
+        return;
+    }
+    gfx::Format f;
+    std::vector<uint8_t> out;
+    if (!fmt::decode(t->texture_format, t->width, t->height, std::max(1, t->mip_count), raw.data(), raw.size(), f, out)) {
+        RWARN("texture", "%s: TextureFormat %d not decoded; drawn magenta", name.c_str(), t->texture_format);
+        reinitialize(t->width, t->height, false, 0xffff00ffu);
+        return;
+    }
+    pixels = std::move(out);
+    pixel_format = f;
+    pixels_have_mips = true;
+    dirty = true;
+}
+
+gfx::Texture* Texture2D::gpu() {
+    if (source && !source_loaded) load_source();
+    if (!dirty) return tex.get();
+    dirty = false;
+    gfx::Device* dev = device();
+    if (!dev || pixels.empty()) return tex.get();
+    gfx::TextureDesc d;
+    d.width = width;
+    d.height = height;
+    d.format = pixel_format;
+    // Mips the data doesn't carry are generated, for uncompressed formats.
+    int levels = mip_count;
+    if (gfx::is_block(pixel_format) && !pixels_have_mips) levels = 1;
+    d.mips = levels;
+    if (!tex || tex->desc.width != d.width || tex->desc.height != d.height || tex->desc.format != d.format ||
+        tex->desc.mips != d.mips)
+        tex = dev->create_texture(d, nullptr);
+    if (!tex) return nullptr;
+    if (pixels_have_mips) {
+        size_t pos = 0;
+        for (int m = 0; m < levels; m++) {
+            int w = std::max(1, width >> m), h = std::max(1, height >> m);
+            size_t n = gfx::image_size(pixel_format, w, h);
+            if (pos + n > pixels.size()) break;
+            dev->update_texture(tex.get(), m, pixels.data() + pos);
+            pos += n;
+        }
+    } else {
+        dev->update_texture(tex.get(), 0, pixels.data());
+        if (levels > 1) dev->generate_mips(tex.get());
+    }
+    if (!readable) std::vector<uint8_t>().swap(pixels);
+    return tex.get();
+}
+
+// --- RenderTexture -----------------------------------------------------------------------
+
+RenderTexture::~RenderTexture() {
+    forget_texture(this);
+    if (active_target() == this) set_active_target(nullptr);
+}
+
+bool RenderTexture::create() {
+    gfx::Device* dev = device();
+    if (!dev || width <= 0 || height <= 0) return false;
+    int levels = use_mipmap ? std::max(1, mip_count < 1 ? mip_levels(width, height) : mip_count) : 1;
+    bool want_color = color_format != fmt::None;
+    bool want_depth = depth_format != fmt::None;
+    gfx::Format cf = fmt::to_device(color_format), df = fmt::to_device(depth_format);
+    if (want_color && (!color || color->desc.width != width || color->desc.height != height || color->desc.format != cf ||
+                       color->desc.mips != levels)) {
+        gfx::TextureDesc d;
+        d.width = width;
+        d.height = height;
+        d.mips = levels;
+        d.format = cf;
+        d.render_target = true;
+        color = dev->create_texture(d, nullptr);
+    }
+    if (!want_color) color.reset();
+    if (want_depth && (!depth || depth->desc.width != width || depth->desc.height != height || depth->desc.format != df)) {
+        gfx::TextureDesc d;
+        d.width = width;
+        d.height = height;
+        d.format = df;
+        d.render_target = true;
+        depth = dev->create_texture(d, nullptr);
+    }
+    if (!want_depth) depth.reset();
+    return created();
+}
+
+void RenderTexture::release() {
+    color.reset();
+    depth.reset();
+}
+
+gfx::Texture* RenderTexture::gpu() {
+    if (!created()) create();
+    return color.get();
+}
+
+// --- factories ---------------------------------------------------------------------------
+
+namespace {
+
+Object* load_texture2d(serialize::ObjectHandle h) {
+    const serialize::unity::Texture2D* t = assets::db().get<serialize::unity::Texture2D>(h);
+    if (!t) return nullptr;
+    auto* tex = new Texture2D();
+    tex->name = t->name;
+    tex->width = t->width;
+    tex->height = t->height;
+    tex->mip_count = std::max(1, t->mip_count);
+    tex->texture_format = t->texture_format;
+    tex->graphics_format = fmt::from_texture_format(t->texture_format, false);
+    tex->readable = t->is_readable;
+    tex->filter = t->filter_mode;
+    tex->aniso = t->aniso;
+    tex->mip_bias = t->mip_bias;
+    tex->wrap_u = t->wrap_u;
+    tex->wrap_v = t->wrap_v;
+    tex->source = h;
+    tex->managed_class = render_classes().texture2d;
+    return tex;
+}
+
+Object* load_render_texture(serialize::ObjectHandle h) {
+    // RenderTexture assets: size and formats from the data would go here; the generic walker
+    // gives them without a typed binding.
+    serialize::Value v;
+    serialize::AssetDatabase& db = assets::db();
+    if (!db.walk(h, v).ok) return nullptr;
+    const serialize::TypeTree* t = h.file->layout(*h.info).tree;
+    auto num = [&](const char* name, int64_t def) -> int64_t {
+        const serialize::Value* f = v.field(*t, name);
+        if (!f) return def;
+        if (f->kind == serialize::Value::Kind::Int) return f->i;
+        if (f->kind == serialize::Value::Kind::UInt) return int64_t(f->u);
+        if (f->kind == serialize::Value::Kind::Bool) return f->b;
+        return def;
+    };
+    auto* rt = new RenderTexture();
+    rt->name = db.object_name(h);
+    rt->width = int(num("m_Width", 256));
+    rt->height = int(num("m_Height", 256));
+    rt->color_format = int32_t(num("m_ColorFormat", fmt::R8G8B8A8_UNorm));
+    rt->depth_format = int32_t(num("m_DepthStencilFormat", fmt::None));
+    rt->use_mipmap = num("m_MipMap", 0) != 0;
+    rt->managed_class = render_classes().render_texture;
+    return rt;
+}
+
+const bool g_registered = (assets::register_factory(ClassID::Texture2D, load_texture2d),
+                           assets::register_factory(ClassID::RenderTexture, load_render_texture), true);
+
+}  // namespace
+
+}  // namespace radical::render

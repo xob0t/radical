@@ -1,0 +1,38 @@
+# The PC renderer: the portable device interface (runtime/gfx), its D3D11 backend with the
+# Win32 window, the render-side native objects and drawing (runtime/render), and their icalls.
+# Included from the root CMakeLists.txt after radical_runtime is defined.
+
+include(FetchContent)
+# stb_image / stb_image_write (public domain or MIT), fetched at a pinned commit, not vendored.
+# Fetched with git rather than as an archive: CMake builds without a CA bundle can't verify
+# GitHub's certificate, git can.
+FetchContent_Declare(stb
+  GIT_REPOSITORY https://github.com/nothings/stb.git
+  GIT_TAG 6b5799bae8a1fe3792691ef4b72ae26434c3e799
+)
+FetchContent_MakeAvailable(stb)  # header-only: no CMakeLists, so this only downloads it
+
+target_sources(radical_runtime PRIVATE
+  runtime/gfx/device.cpp
+  runtime/render/formats.cpp
+  runtime/render/image.cpp
+  runtime/render/material.cpp
+  runtime/render/mesh.cpp
+  runtime/render/probe.cpp
+  runtime/render/properties.cpp
+  runtime/render/renderer.cpp
+  runtime/render/shader.cpp
+  runtime/render/texture.cpp
+  runtime/bindings/graphics.cpp
+  runtime/bindings/texture.cpp
+  runtime/bindings/mesh.cpp
+  runtime/bindings/material.cpp
+  runtime/bindings/shader.cpp
+  runtime/bindings/gl.cpp
+)
+set_source_files_properties(runtime/render/image.cpp PROPERTIES INCLUDE_DIRECTORIES "${stb_SOURCE_DIR}")
+
+if(WIN32)
+  target_sources(radical_runtime PRIVATE runtime/gfx/d3d11/device_d3d11.cpp)
+  target_link_libraries(radical_runtime PUBLIC d3d11 dxgi)
+endif()
