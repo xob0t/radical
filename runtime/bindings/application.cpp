@@ -1,4 +1,4 @@
-// Application, Screen, QualitySettings, Time, Cursor and Debug output.
+// Application, QualitySettings, Time and Debug output. Screen and Cursor are in screen.cpp.
 #include <cstring>
 
 #include "core/log.h"
@@ -15,13 +15,6 @@ namespace {
 constexpr int32_t kRuntimePlatformWindowsPlayer = 2;
 constexpr int32_t kSystemLanguageEnglish = 10;
 
-struct RefreshRate {
-    uint32_t numerator, denominator;
-};
-struct Resolution {
-    int32_t width, height;
-    RefreshRate refresh;
-};
 struct RationalTime {
     int64_t count;
     uint32_t numerator, denominator;
@@ -110,23 +103,6 @@ RADICAL_ICALL("UnityEngine.Application::Quit(System.Int32)", void, application_q
     state.quit_code = code;
 }
 
-// --- Screen ------------------------------------------------------------------------------
-
-RADICAL_ICALL("UnityEngine.Screen::get_width()", int32_t, screen_get_width, ()) { return state.screen_width; }
-
-RADICAL_ICALL("UnityEngine.Screen::get_height()", int32_t, screen_get_height, ()) { return state.screen_height; }
-
-RADICAL_ICALL("UnityEngine.Screen::get_fullScreen()", bool, screen_get_full_screen, ()) { return state.full_screen; }
-
-RADICAL_ICALL("UnityEngine.Screen::set_fullScreen(System.Boolean)", void, screen_set_full_screen, (bool value)) {
-    RLOG("app", "Screen.fullScreen = %d (no window: ignored)", value);
-}
-
-RADICAL_ICALL("UnityEngine.Screen::get_currentResolution_Injected(UnityEngine.Resolution&)", void,
-              screen_get_current_resolution, (Resolution* ret)) {
-    *ret = {state.screen_width, state.screen_height, {60, 1}};
-}
-
 // --- QualitySettings -----------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.QualitySettings::set_vSyncCount(System.Int32)", void, quality_set_vsync_count, (int32_t value)) {
@@ -191,14 +167,6 @@ RADICAL_ICALL("UnityEngine.Time::get_timeAsRational_Injected(Unity.IntegerTime.R
     double t = state.in_fixed_update ? state.fixed_time : state.time;
     *ret = {int64_t(t * ticks), ticks, 1};
 }
-
-// --- Cursor ------------------------------------------------------------------------------
-
-RADICAL_ICALL("UnityEngine.Cursor::set_visible(System.Boolean)", void, cursor_set_visible, (bool value)) {
-    state.cursor_visible = value;
-}
-
-RADICAL_ICALL("UnityEngine.Cursor::get_visible()", bool, cursor_get_visible, ()) { return state.cursor_visible; }
 
 // --- Debug output ------------------------------------------------------------------------
 

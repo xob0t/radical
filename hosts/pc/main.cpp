@@ -25,6 +25,7 @@
 #include "core/log.h"
 #include "player/player.h"
 #include "player/report.h"
+#include "player/timing.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
@@ -107,6 +108,47 @@ const Il2CppNativeChar* find_plugin(const Il2CppNativeChar* name) {
     }
     RLOG("plugin", "P/Invoke library '%s' (not in Plugins, left to the system search)", narrow(n).c_str());
     return name;
+}
+
+// --- Deterministic randomness -------------------------------------------------------------------
+
+// With RADICAL_FIXED_DT the class libraries' random seeds (System.Random's GenerateSeed, which
+// the game's RNGs use) come from a fixed stream instead of the OS, so runs replay exactly.
+// libil2cpp reaches the OS through GameAssembly's import of bcrypt!BCryptGenRandom.
+uint64_t g_random_state = 0x9E3779B97F4A7C15ull;
+
+LONG WINAPI fixed_gen_random(void*, unsigned char* buffer, ULONG size, ULONG) {
+    for (ULONG i = 0; i < size; i++) {
+        g_random_state ^= g_random_state << 13;
+        g_random_state ^= g_random_state >> 7;
+        g_random_state ^= g_random_state << 17;
+        buffer[i] = static_cast<unsigned char>(g_random_state >> 24);
+    }
+    return 0;  // STATUS_SUCCESS
+}
+
+// Points one import of `module` at `replacement`. False if the module doesn't import it by name.
+bool patch_import(HMODULE module, const char* dll, const char* function, void* replacement) {
+    auto base = reinterpret_cast<uint8_t*>(module);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return false;
+    for (auto* d = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); d->Name; d++) {
+        if (_stricmp(reinterpret_cast<const char*>(base + d->Name), dll) != 0) continue;
+        auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+        auto* slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, slots++) {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
+            auto* by_name = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
+            if (std::strcmp(reinterpret_cast<const char*>(by_name->Name), function) != 0) continue;
+            DWORD old;
+            VirtualProtect(&slots->u1.Function, sizeof slots->u1.Function, PAGE_READWRITE, &old);
+            slots->u1.Function = reinterpret_cast<ULONGLONG>(replacement);
+            VirtualProtect(&slots->u1.Function, sizeof slots->u1.Function, old, &old);
+            return true;
+        }
+    }
+    return false;
 }
 
 // --- Native crash reporting -------------------------------------------------------------------
@@ -333,6 +375,11 @@ int wmain(int argc, wchar_t** argv) {
     }
     icalls::set_game_module(g_game_base, g_game_size);
     RLOG("host", "GameAssembly.dll at %p, %llu bytes", g_game_assembly, (unsigned long long)g_game_size);
+    player::timing::init();
+    if (player::timing::deterministic()) {
+        bool ok = patch_import(g_game_assembly, "bcrypt.dll", "BCryptGenRandom", reinterpret_cast<void*>(&fixed_gen_random));
+        RLOG("host", "deterministic mode: class-library random seeds %s", ok ? "fixed" : "NOT fixed (no BCryptGenRandom import)");
+    }
     if (!il2cpp::load(resolve_export, nullptr)) return 1;
 
     const std::string data_u8 = narrow(data_dir);

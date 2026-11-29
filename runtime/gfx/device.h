@@ -203,6 +203,9 @@ public:
 
     // --- frame ---
     virtual void backbuffer_size(int& width, int& height) const = 0;
+    // Resizes the back buffer (and its depth) and the window's client area with it, without
+    // showing or activating the window. The back buffer's contents are undefined afterwards.
+    virtual void resize(int width, int height) = 0;
     // Presents the back buffer; vsync 0 = immediate, n = every n-th vblank.
     virtual void present(int vsync) = 0;
     // Pumps window messages. False once the window was closed.
@@ -219,5 +222,16 @@ Device* device();
 // The window's client size the device was created with.
 void set_window_size(int width, int height);
 void set_window_title(const char* title);
+// The device if it was created already; never creates it.
+Device* existing_device();
+// RADICAL_WINDOW: "normal" (shown and activated), "noactivate" (shown behind other windows,
+// never focused) or "hidden" (never shown; rendering and readback still work).
+const char* window_mode();
+// The native window (an HWND on Windows); null before the device exists.
+void* native_window();
+// Window messages reach the hook before the device's own handling. It returns true when it
+// handled the message, with the window procedure's result in *result.
+using WindowHook = bool (*)(void* window, uint32_t message, uintptr_t wparam, intptr_t lparam, intptr_t* result);
+void set_window_hook(WindowHook hook);
 
 }  // namespace radical::gfx

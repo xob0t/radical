@@ -263,6 +263,7 @@ public:
         height = bb_height_;
     }
     void present(int vsync) override;
+    void resize(int width, int height) override;
     bool pump_events() override;
     bool read_pixels(Texture* t, int x, int y, int width, int height, std::vector<uint8_t>& rgba) override;
     void copy_texture(Texture* src, Texture* dst) override;
@@ -273,6 +274,7 @@ public:
 
 private:
     void bind_targets();
+    void create_backbuffer_views(int width, int height);
     ID3D11BlendState* blend_state(const BlendState& b);
     ID3D11RasterizerState* raster_state(const PipelineState& s);
     ID3D11DepthStencilState* depth_state(const PipelineState& s);
@@ -309,8 +311,11 @@ D3D11Device* g_device = nullptr;
 bool g_tried = false;
 int g_width = 960, g_height = 544;
 std::string g_title = "Radical";
+WindowHook g_hook = nullptr;
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    intptr_t result = 0;
+    if (g_hook && g_hook(hwnd, msg, wp, lp, &result)) return result;
     switch (msg) {
         case WM_CLOSE:
             if (g_device) g_device->closed = true;
@@ -342,12 +347,7 @@ bool D3D11Device::init(int width, int height, const char* title) {
     //   normal      shown and activated (the default, for a person playing)
     //   noactivate  shown behind other windows without taking focus
     //   hidden      never shown; rendering, present and readback still work (for agents and tests)
-    const char* mode_env = std::getenv("RADICAL_WINDOW");
-    std::string mode = mode_env ? mode_env : "normal";
-    if (mode != "normal" && mode != "noactivate" && mode != "hidden") {
-        RWARN("d3d11", "RADICAL_WINDOW=%s is not normal, noactivate or hidden; using hidden", mode.c_str());
-        mode = "hidden";
-    }
+    std::string mode = window_mode();
     window_mode_ = mode;
     DWORD style = WS_OVERLAPPEDWINDOW;
     DWORD ex_style = mode == "noactivate" ? DWORD(WS_EX_NOACTIVATE) : 0;
@@ -418,25 +418,7 @@ bool D3D11Device::init(int width, int height, const char* title) {
         RERROR("d3d11", "CreateSwapChainForHwnd failed: 0x%08lx", hr);
         return false;
     }
-    swap_->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb_tex_));
-    dev_->CreateRenderTargetView(bb_tex_, nullptr, &bb_rtv_);
-    bb_width_ = width;
-    bb_height_ = height;
-
-    D3D11_TEXTURE2D_DESC dd = {};
-    dd.Width = UINT(width);
-    dd.Height = UINT(height);
-    dd.MipLevels = 1;
-    dd.ArraySize = 1;
-    dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
-    dd.SampleDesc.Count = 1;
-    dd.Usage = D3D11_USAGE_DEFAULT;
-    dd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-    dev_->CreateTexture2D(&dd, nullptr, &bb_depth_.tex);
-    if (bb_depth_.tex) dev_->CreateDepthStencilView(bb_depth_.tex, nullptr, &bb_depth_.dsv);
-    bb_depth_.desc.width = width;
-    bb_depth_.desc.height = height;
-    bb_depth_.desc.format = Format::D24S8;
+    create_backbuffer_views(width, height);
 
     // Constant vertex attributes for channels a mesh lacks: 16 bytes of zeros, then white.
     const float defaults[8] = {0, 0, 0, 0, 1, 1, 1, 1};
@@ -850,6 +832,55 @@ void D3D11Device::present(int vsync) {
     targets_dirty_ = true;
 }
 
+void D3D11Device::create_backbuffer_views(int width, int height) {
+    swap_->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb_tex_));
+    dev_->CreateRenderTargetView(bb_tex_, nullptr, &bb_rtv_);
+    bb_width_ = width;
+    bb_height_ = height;
+
+    D3D11_TEXTURE2D_DESC dd = {};
+    dd.Width = UINT(width);
+    dd.Height = UINT(height);
+    dd.MipLevels = 1;
+    dd.ArraySize = 1;
+    dd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    dd.SampleDesc.Count = 1;
+    dd.Usage = D3D11_USAGE_DEFAULT;
+    dd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    dev_->CreateTexture2D(&dd, nullptr, &bb_depth_.tex);
+    if (bb_depth_.tex) dev_->CreateDepthStencilView(bb_depth_.tex, nullptr, &bb_depth_.dsv);
+    bb_depth_.desc.width = width;
+    bb_depth_.desc.height = height;
+    bb_depth_.desc.format = Format::D24S8;
+}
+
+void D3D11Device::resize(int width, int height) {
+    if (!swap_ || width <= 0 || height <= 0) return;
+    if (width != bb_width_ || height != bb_height_) {
+        // Every reference to the old buffers goes before ResizeBuffers.
+        ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+        release(bb_rtv_);
+        release(bb_tex_);
+        release(bb_depth_.dsv);
+        release(bb_depth_.tex);
+        ctx_->Flush();
+        HRESULT hr = swap_->ResizeBuffers(0, UINT(width), UINT(height), DXGI_FORMAT_UNKNOWN, 0);
+        if (FAILED(hr)) RWARN("d3d11", "ResizeBuffers %dx%d failed: 0x%08lx", width, height, hr);
+        create_backbuffer_views(width, height);
+        targets_dirty_ = true;
+        RLOG("d3d11", "back buffer %dx%d", width, height);
+    }
+    RECT client;
+    GetClientRect(hwnd, &client);
+    if (client.right - client.left != width || client.bottom - client.top != height) {
+        DWORD style = DWORD(GetWindowLongPtrW(hwnd, GWL_STYLE)), ex = DWORD(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+        RECT r = {0, 0, width, height};
+        AdjustWindowRectEx(&r, style, FALSE, ex);
+        SetWindowPos(hwnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
 bool D3D11Device::pump_events() {
     MSG msg;
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -926,6 +957,25 @@ void set_window_size(int width, int height) {
     if (g_tried) return;
     g_width = width;
     g_height = height;
+}
+
+Device* existing_device() { return g_device; }
+
+void* native_window() { return g_device ? g_device->hwnd : nullptr; }
+
+void set_window_hook(WindowHook hook) { g_hook = hook; }
+
+const char* window_mode() {
+    static std::string mode;
+    if (mode.empty()) {
+        const char* env = std::getenv("RADICAL_WINDOW");
+        mode = env && *env ? env : "normal";
+        if (mode != "normal" && mode != "noactivate" && mode != "hidden") {
+            RWARN("d3d11", "RADICAL_WINDOW=%s is not normal, noactivate or hidden; using hidden", mode.c_str());
+            mode = "hidden";
+        }
+    }
+    return mode.c_str();
 }
 
 void set_window_title(const char* title) {

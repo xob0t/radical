@@ -27,7 +27,7 @@ struct Options {
 
 // Engine state the bindings read and write.
 struct State {
-    // Time. Frames advance by a fixed 1/target rate, not by wall clock (no vsync, no window).
+    // Time (timing.h): real frame times, or a fixed step with RADICAL_FIXED_DT.
     int32_t frame_count = 0;
     double time = 0;
     double unscaled_time = 0;
@@ -38,6 +38,7 @@ struct State {
     float time_scale = 1;
     float maximum_delta_time = 1.0f / 3.0f;
     bool in_fixed_update = false;
+    int32_t fixed_steps = 0;  // FixedUpdate steps run so far
     double realtime_since_startup() const;
 
     // Application, Screen, QualitySettings.
@@ -89,6 +90,9 @@ int run_probes(const std::string& names);
 // PlayerPrefs (bindings/prefs.cpp): write pending changes; forget the in-memory copy and read the file again.
 void save_player_prefs();
 void reload_player_prefs();
+
+// The swap interval for presents (timing.h): vSyncCount, or 0 when the frame loop paces itself.
+int present_interval();
 
 // Runs the spike: the hand-built level0, Awake/OnEnable/Start, then `frames` frames.
 int run(const Options& options);

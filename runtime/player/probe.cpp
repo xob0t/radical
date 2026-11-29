@@ -310,7 +310,13 @@ void probe_settings() {
           "Application.persistentDataPath = %s", pdp.c_str());
     int32_t w = unbox<int32_t>(call(method(engine("Screen"), "get_width", {}), nullptr, nullptr, "Screen.width"));
     int32_t h = unbox<int32_t>(call(method(engine("Screen"), "get_height", {}), nullptr, nullptr, "Screen.height"));
-    check(w == s.default_screen_width && h == s.default_screen_height, "Screen = %dx%d (PlayerSettings default)", w, h);
+    // Unity's rule: Windowed starts at PlayerSettings' default size, full-screen modes at the
+    // desktop's (fitted to the work area when the window is shown).
+    if (s.fullscreen_mode == 3)
+        check(w == s.default_screen_width && h == s.default_screen_height, "Screen = %dx%d (PlayerSettings default)", w, h);
+    else
+        check(w == state.screen_width && h == state.screen_height && w >= s.default_screen_width / 2,
+              "Screen = %dx%d (full-screen mode %d: the desktop's size)", w, h, s.fullscreen_mode);
     info("product '%s' by '%s'; vSyncCount %d (quality '%s'); maximumDeltaTime %g; %zu input axes",
          s.product_name.c_str(), s.company_name.c_str(), s.vsync_count, s.quality_name.c_str(), s.maximum_delta_time,
          s.input_axes.size());
