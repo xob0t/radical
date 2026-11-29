@@ -316,6 +316,24 @@ bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, 
     g_exceptions.push_back(rec);
     RERROR("managed", "exception in %s [%s]: %s", what, rec.first_phase.c_str(), message);
     RERROR("managed", "  managed stack:\n%s", trace[0] ? trace : "  (empty)");
+    // The inner exceptions (a TypeInitializationException says only which type's initializer threw).
+    static FieldInfo* inner_field = nullptr;
+    if (!inner_field)
+        if (Il2CppClass* ek = find_class("mscorlib.dll", "System", "Exception"))
+            inner_field = il2cpp::il2cpp_class_get_field_from_name(ek, "_innerException");
+    Il2CppObject* inner = nullptr;
+    if (inner_field) il2cpp::il2cpp_field_get_value(reinterpret_cast<Il2CppObject*>(exc), inner_field, &inner);
+    for (int depth = 1; inner && depth <= 4; depth++) {
+        char inner_message[4096] = {0};
+        auto* ie = reinterpret_cast<Il2CppException*>(inner);
+        il2cpp::il2cpp_format_exception(ie, inner_message, sizeof inner_message);
+        std::string inner_stack = exception_stack_trace(ie);
+        RERROR("managed", "  inner exception %d: %s", depth, inner_message);
+        RERROR("managed", "    managed stack:\n%s", inner_stack.empty() ? "  (empty)" : inner_stack.c_str());
+        Il2CppObject* next = nullptr;
+        il2cpp::il2cpp_field_get_value(inner, inner_field, &next);
+        inner = next;
+    }
     return false;
 }
 
