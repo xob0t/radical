@@ -1,0 +1,11 @@
+# Escape in T2D: no action is bound to it. The game reads Escape only while the controls menu
+# listens for a new key, where Escape (like Return, P, the arrows and WASD) is refused and ends
+# the listening. Title -> OPTIONS -> CONTROLS -> JUMP (listening) -> Escape -> listening ends,
+# JUMP shows its X glyph again. Run with RADICAL_FIXED_DT=1 and RADICAL_INPUT_TRACE=27 to log
+# every query of Escape: it is read only on frames 1101-1153, and reads 1 on 1150-1152.
+frame 600 tap Return 3     # skip the intro to the title menu
+frame 900 tap DownArrow 3  # OPTIONS
+frame 920 tap Return 3
+frame 1000 tap Return 3    # CONTROLS
+frame 1100 tap Return 3    # JUMP: listen for a new key
+frame 1150 tap Escape 3    # Escape: refused, listening ends

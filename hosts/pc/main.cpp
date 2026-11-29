@@ -12,6 +12,11 @@
 // with the type-tree schemas in --schemas (default <work>/typetrees, made by
 // tools/typetrees/gen_schema.py). --hand-scene builds level0 by hand instead of loading it, for
 // comparison; --probe runs test probes (runtime/player/probe.cpp) instead of the game.
+//
+// --frames N stops after N frames; without it (or with 0) the game runs until it quits or its
+// window is closed. Exit codes: 0 the run ended normally; 1 a runtime error (no game data or
+// scene, a failed probe, or the player suspended with nothing able to give focus back);
+// 2 bad command-line arguments or a bad RADICAL_INPUT_SCRIPT; 3 a native crash.
 #include <windows.h>
 
 #include <cstdio>
@@ -25,6 +30,7 @@
 #include "core/log.h"
 #include "player/player.h"
 #include "player/report.h"
+#include "player/timing.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
@@ -107,6 +113,67 @@ const Il2CppNativeChar* find_plugin(const Il2CppNativeChar* name) {
     }
     RLOG("plugin", "P/Invoke library '%s' (not in Plugins, left to the system search)", narrow(n).c_str());
     return name;
+}
+
+// --- Deterministic randomness -------------------------------------------------------------------
+
+// With RADICAL_FIXED_DT the class libraries' random seeds (System.Random's GenerateSeed, which
+// the game's RNGs use) come from a fixed stream instead of the OS, so runs replay exactly.
+// libil2cpp reaches the OS through GameAssembly's import of bcrypt!BCryptGenRandom.
+// Any thread may ask for random bytes (the GC, thread pools, the game), so the stream is locked.
+uint64_t g_random_state = 0x9E3779B97F4A7C15ull;
+SRWLOCK g_random_lock = SRWLOCK_INIT;
+
+LONG WINAPI fixed_gen_random(void*, unsigned char* buffer, ULONG size, ULONG) {
+    if (!buffer && size) return LONG(0xC000000Dl);  // STATUS_INVALID_PARAMETER
+    AcquireSRWLockExclusive(&g_random_lock);
+    for (ULONG i = 0; i < size; i++) {
+        g_random_state ^= g_random_state << 13;
+        g_random_state ^= g_random_state >> 7;
+        g_random_state ^= g_random_state << 17;
+        buffer[i] = static_cast<unsigned char>(g_random_state >> 24);
+    }
+    ReleaseSRWLockExclusive(&g_random_lock);
+    return 0;  // STATUS_SUCCESS
+}
+
+// Points one import of `module` at `replacement`. Returns false with `why` set if the module
+// doesn't import it by name, has no name table for that DLL, or the slot can't be written.
+bool patch_import(HMODULE module, const char* dll, const char* function, void* replacement, std::string& why) {
+    auto base = reinterpret_cast<uint8_t*>(module);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    why = std::string("no import of ") + dll + "!" + function;
+    if (!dir.VirtualAddress) return false;
+    for (auto* d = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); d->Name; d++) {
+        if (_stricmp(reinterpret_cast<const char*>(base + d->Name), dll) != 0) continue;
+        // Names come only from the import name table. Without one, FirstThunk holds resolved
+        // addresses after loading, not names, so the descriptor can't be searched.
+        if (!d->OriginalFirstThunk) {
+            why = std::string(dll) + " import has no name table (OriginalFirstThunk 0)";
+            continue;
+        }
+        auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + d->OriginalFirstThunk);
+        auto* slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, slots++) {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
+            auto* by_name = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
+            if (std::strcmp(reinterpret_cast<const char*>(by_name->Name), function) != 0) continue;
+            DWORD old = 0;
+            if (!VirtualProtect(&slots->u1.Function, sizeof slots->u1.Function, PAGE_READWRITE, &old)) {
+                why = "VirtualProtect failed: " + std::to_string(GetLastError());
+                return false;
+            }
+            slots->u1.Function = reinterpret_cast<ULONGLONG>(replacement);
+            DWORD ignored = 0;
+            if (!VirtualProtect(&slots->u1.Function, sizeof slots->u1.Function, old, &ignored))
+                RWARN("host", "restoring the protection of the %s!%s import slot failed: %lu", dll, function, GetLastError());
+            FlushInstructionCache(GetCurrentProcess(), &slots->u1.Function, sizeof slots->u1.Function);
+            why.clear();
+            return true;
+        }
+    }
+    return false;
 }
 
 // --- Native crash reporting -------------------------------------------------------------------
@@ -233,14 +300,17 @@ void run_engine_managed_init() {
 void usage() {
     std::fprintf(stderr,
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
-                 "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,settings,prefs,fields]\n");
+                 "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,settings,prefs,fields,input]\n"
+                 "  --frames N   stop after N frames; default 0: run until the game quits or the window is closed\n"
+                 "exit codes: 0 normal end; 1 runtime error (no game data or scene, a failed probe, suspended with\n"
+                 "            nothing able to give focus back); 2 bad arguments or input script; 3 native crash\n");
 }
 
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
     std::wstring game_dir, dump_path, work_dir, schema_dir, probe;
-    int frames = 120;
+    int frames = 0;  // no limit
     bool ignore_quit = false, hand_scene = false;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
@@ -333,6 +403,14 @@ int wmain(int argc, wchar_t** argv) {
     }
     icalls::set_game_module(g_game_base, g_game_size);
     RLOG("host", "GameAssembly.dll at %p, %llu bytes", g_game_assembly, (unsigned long long)g_game_size);
+    player::timing::init();
+    if (player::timing::deterministic()) {
+        std::string why;
+        if (patch_import(g_game_assembly, "bcrypt.dll", "BCryptGenRandom", reinterpret_cast<void*>(&fixed_gen_random), why))
+            RLOG("host", "deterministic mode: class-library random seeds fixed");
+        else
+            RWARN("host", "deterministic mode: class-library random seeds NOT fixed (%s); runs may differ", why.c_str());
+    }
     if (!il2cpp::load(resolve_export, nullptr)) return 1;
 
     const std::string data_u8 = narrow(data_dir);

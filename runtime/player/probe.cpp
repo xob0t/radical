@@ -27,6 +27,9 @@
 #include "assets/scene.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "gfx/device.h"
+#include "input/devices.h"
+#include "input/input.h"
 #include "player/player.h"
 #include "player/report.h"
 #include "scripting/managed.h"
@@ -310,7 +313,13 @@ void probe_settings() {
           "Application.persistentDataPath = %s", pdp.c_str());
     int32_t w = unbox<int32_t>(call(method(engine("Screen"), "get_width", {}), nullptr, nullptr, "Screen.width"));
     int32_t h = unbox<int32_t>(call(method(engine("Screen"), "get_height", {}), nullptr, nullptr, "Screen.height"));
-    check(w == s.default_screen_width && h == s.default_screen_height, "Screen = %dx%d (PlayerSettings default)", w, h);
+    // Unity's rule: Windowed starts at PlayerSettings' default size, full-screen modes at the
+    // desktop's (fitted to the work area when the window is shown).
+    if (s.fullscreen_mode == 3)
+        check(w == s.default_screen_width && h == s.default_screen_height, "Screen = %dx%d (PlayerSettings default)", w, h);
+    else
+        check(w == state.screen_width && h == state.screen_height && w >= s.default_screen_width / 2,
+              "Screen = %dx%d (full-screen mode %d: the desktop's size)", w, h, s.fullscreen_mode);
     info("product '%s' by '%s'; vSyncCount %d (quality '%s'); maximumDeltaTime %g; %zu input axes",
          s.product_name.c_str(), s.company_name.c_str(), s.vsync_count, s.quality_name.c_str(), s.maximum_delta_time,
          s.input_axes.size());
@@ -384,10 +393,94 @@ void probe_fields() {
 
 }  // namespace
 
+// The input latch: edges and held state per frame, for keys, mouse and joystick buttons.
+static void probe_input() {
+    namespace in = radical::input;
+    int f = 100000;  // frame numbers no input script uses
+    auto latch = [&] { in::begin_frame(f++, 1.0f / 60); };
+    auto state = [](int k) {
+        return std::string(in::get_key(k) ? "K" : "-") + (in::get_key_down(k) ? "D" : "-") + (in::get_key_up(k) ? "U" : "-");
+    };
+    const int z = in::keycode_from_enum_name("Z");
+    const int j1b0 = in::keycode_from_enum_name("Joystick1Button0");
+    const int jb0 = in::keycode_from_enum_name("JoystickButton0");
+    const int m0 = in::key::Mouse0;
+    in::reset_input_axes();
+    latch();
+    // Pressed and released between two latches: Down and Up in the same frame, not held.
+    in::key_event(z, true);
+    in::key_event(z, false);
+    latch();
+    check(state(z) == "-DU", "key down+up in one frame: %s (want -DU)", state(z).c_str());
+    latch();
+    check(state(z) == "---", "the frame after: %s (want ---)", state(z).c_str());
+    // Held across frames: Down once, then held, then Up once.
+    in::key_event(z, true);
+    latch();
+    check(state(z) == "KD-", "key pressed: %s (want KD-)", state(z).c_str());
+    latch();
+    check(state(z) == "K--", "key still held: %s (want K--)", state(z).c_str());
+    // Released and pressed again between two latches: both edges, still held.
+    in::key_event(z, false);
+    in::key_event(z, true);
+    latch();
+    check(state(z) == "KDU", "key up+down in one frame: %s (want KDU)", state(z).c_str());
+    in::key_event(z, false);
+    latch();
+    check(state(z) == "--U", "key released: %s (want --U)", state(z).c_str());
+    // Mouse and joystick buttons go through the same edges.
+    in::key_event(m0, true);
+    in::key_event(m0, false);
+    in::joystick_connect(1, "probe pad");
+    in::joystick_button(1, 0, true);
+    in::joystick_button(1, 0, false);
+    latch();
+    check(in::get_mouse_button_down(0) && in::get_mouse_button_up(0) && !in::get_mouse_button(0),
+          "mouse button down+up in one frame: %s", state(m0).c_str());
+    check(state(j1b0) == "-DU" && state(jb0) == "-DU", "joystick button down+up in one frame: %s / any %s",
+          state(j1b0).c_str(), state(jb0).c_str());
+    // Focus loss releases held keys with an Up edge.
+    in::key_event(z, true);
+    latch();
+    in::release_all();
+    latch();
+    check(state(z) == "--U", "release_all: %s (want --U)", state(z).c_str());
+    in::joystick_connect(1, "");
+    // The window's message path: WM_KEYDOWN/WM_KEYUP for VK_ESCAPE posted to the (hidden)
+    // window go through window_proc, the input hook and the virtual-key map, like a real press.
+    const int esc = in::keycode_from_enum_name("Escape");
+    if (gfx::device() && gfx::native_window()) {
+        bool posted = in::post_key_message(esc, true) && in::post_key_message(esc, false);
+        latch();
+        check(posted && state(esc) == "-DU", "VK_ESCAPE down+up through the window: %s (want -DU)", state(esc).c_str());
+        in::post_key_message(esc, true);
+        latch();
+        check(state(esc) == "KD-", "VK_ESCAPE held through the window: %s (want KD-)", state(esc).c_str());
+        in::post_key_message(esc, false);
+        latch();
+        check(state(esc) == "--U", "VK_ESCAPE released through the window: %s (want --U)", state(esc).c_str());
+        const int rshift = in::keycode_from_enum_name("RightShift"), kenter = in::keycode_from_enum_name("KeypadEnter");
+        in::post_key_message(rshift, true);
+        in::post_key_message(kenter, true);
+        latch();
+        check(state(rshift) == "KD-" && state(kenter) == "KD-" && !in::get_key(in::keycode_from_enum_name("LeftShift")) &&
+                  !in::get_key(in::keycode_from_enum_name("Return")),
+              "RightShift and KeypadEnter through the window keep their side: %s %s", state(rshift).c_str(),
+              state(kenter).c_str());
+        in::post_key_message(rshift, false);
+        in::post_key_message(kenter, false);
+    } else {
+        check(false, "no window for the message-path input checks");
+    }
+    in::reset_input_axes();
+    latch();
+}
+
+
 int run_probes(const std::string& names) {
     const std::pair<const char*, std::function<void()>> all[] = {
         {"scene", probe_scene}, {"find", probe_find}, {"resources", probe_resources},
-        {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}};
+        {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input}};
     std::vector<std::string> wanted;
     std::stringstream ss(names);
     for (std::string n; std::getline(ss, n, ',');) wanted.push_back(n);

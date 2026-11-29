@@ -8,6 +8,7 @@ Radical is an open Unity-compatible runtime for the PS Vita and PC. Read `docs/p
 - Run Radical with `RADICAL_WINDOW=hidden`. Rendering, present and back-buffer readback still work, so take screenshots with `RADICAL_RENDER_SHOT=<frames>`, not from the screen.
 - Never play sound through the speakers. Run with `RADICAL_AUDIO=null`, or `RADICAL_AUDIO=wav:<absolute path under work/>` to record the mix (see `runtime/audio/audio.h`). Without `RADICAL_AUDIO`, a hidden window also means null, but say it explicitly.
 - Don't start GUI tools, installers or editors that show windows. If a step really needs one, stop and ask.
+- Never play sound through the speakers. Test runs use `RADICAL_AUDIO=null`, or `RADICAL_AUDIO=wav:<path>` to record the mix to a file you can check.
 
 ## Content
 
@@ -31,5 +32,5 @@ The PS Vita and the Vita3K host `green` are shared with other sessions. Use the 
 
 - Toolchain: MinGW-w64 GCC 15.2, CMake and Ninja. Build with `cmake -G Ninja -B build && cmake --build build`.
 - Schemas: `python -I tools/typetrees/gen_schema.py 6000.0.60f1 6000.0.51f1`.
-- Run: `RADICAL_WINDOW=hidden RADICAL_AUDIO=null build/radical.exe --game "<T2D folder>" --frames N`. If you pass `--work <dir>`, also pass `--schemas work/typetrees`.
+- Run: `RADICAL_WINDOW=hidden RADICAL_AUDIO=null build/radical.exe --game "<T2D folder>" --frames N`. Always pass `--frames N`: without it the game runs until it quits, and a hidden window can't be closed. If you pass `--work <dir>`, also pass `--schemas work/typetrees`.
 - Output: the icall report is in `work/run/icall-report.txt` and the log in `work/run/radical.log`.

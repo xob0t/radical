@@ -13,3 +13,6 @@ global-metadata.dat
 GameAssembly.dll
 UnityPlayer.dll
 baselib.dll
+
+# Agent worktrees and local agent state
+/.claude/
