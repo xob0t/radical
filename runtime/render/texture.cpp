@@ -74,16 +74,12 @@ void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
 
 bool Texture2D::load_image(const uint8_t* data, size_t size, bool mark_non_readable) {
     int w = 0, h = 0;
-    std::vector<uint8_t> rgba;
-    if (!image::decode(data, size, rgba, w, h)) return false;
+    // Unity's rows run bottom first; image files top first.
+    if (!image::decode(data, size, pixels, w, h, true)) return false;
     bool mips = mip_count > 1;
     width = w;
     height = h;
     mip_count = mips ? mip_levels(w, h) : 1;
-    // Unity's rows run bottom first; image files top first.
-    pixels.resize(rgba.size());
-    size_t row = size_t(w) * 4;
-    for (int y = 0; y < h; y++) std::memcpy(&pixels[size_t(y) * row], &rgba[size_t(h - 1 - y) * row], row);
     pixel_format = gfx::Format::RGBA8;
     pixels_have_mips = false;
     texture_format = fmt::tex::RGBA32;
