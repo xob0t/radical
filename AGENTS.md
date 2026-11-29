@@ -15,6 +15,7 @@ Radical is an open Unity-compatible runtime for the PS Vita and PC. Read `docs/p
 - Generated type-tree schemas stay in `work/typetrees/`. Their source data, AssetRipper's TypeTreeDumps, has no licence.
 - The game folder and the other `*-vita` repos are read-only. You may copy code from the ports, which are MIT, if you credit them.
 - No Steam emulation. Don't work around the game's Steam or ownership checks. `--ignore-quit` exists for measuring and must not be used to get past a failed check.
+- Before running the game, check that `<game>_Data/Plugins/x86_64/steam_api64.dll` is Valve's: its Authenticode signature must be valid (`Get-AuthenticodeSignature`). On 2026-11-29 the user's install was found with a Steam emulator (RUNE) in place of that DLL. If the check fails, don't run the game against it, don't copy or restore files in the game folder, and stop and report. `tools/recovered/compare.py` already refuses an unsigned DLL.
 
 ## How changes land
 
