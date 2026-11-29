@@ -84,8 +84,9 @@ public:
 enum class BufferKind : uint8_t { Vertex, Index };
 
 // How the CPU writes a buffer.
-//   Dynamic: rewritten whole and often, with update_buffer (draws submitted earlier keep the
-//            old contents).
+//   Dynamic: rewritten often. update_buffer replaces the whole contents; write_buffer streams
+//            into it: offset 0 starts the buffer over, and any other offset appends after what
+//            was written since then. Either way draws submitted earlier keep what they read.
 //   Static:  written in parts, rarely, with write_buffer. A range written must not be read by
 //            any draw of the current frame or the kFramesInFlight frames before it, so a backend
 //            whose GPU reads the memory directly (sceGxm) can copy straight into it.
@@ -198,7 +199,7 @@ public:
                                                   BufferUsage usage = BufferUsage::Dynamic) = 0;
     // Dynamic buffers: replaces the contents with size bytes.
     virtual void update_buffer(Buffer* b, const void* data, size_t size) = 0;
-    // Static buffers: writes size bytes at offset (see BufferUsage for the rule).
+    // Writes size bytes at offset (see BufferUsage for the rules of each kind).
     virtual void write_buffer(Buffer* b, size_t offset, const void* data, size_t size) = 0;
     // A platform program blob (DXBC for D3D11). Null if the device rejects it.
     virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size) = 0;

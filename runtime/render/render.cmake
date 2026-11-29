@@ -14,6 +14,7 @@ FetchContent_MakeAvailable(stb)  # header-only: no CMakeLists, so this only down
 
 target_sources(radical_runtime PRIVATE
   runtime/gfx/device.cpp
+  runtime/render/dxbc_scan.cpp
   runtime/render/formats.cpp
   runtime/render/geometry_pool.cpp
   runtime/render/image.cpp
@@ -32,6 +33,8 @@ target_sources(radical_runtime PRIVATE
   runtime/bindings/gl.cpp
 )
 set_source_files_properties(runtime/render/image.cpp PROPERTIES INCLUDE_DIRECTORIES "${stb_SOURCE_DIR}")
+# The batcher repeats the vertex program's world-position arithmetic exactly: no fused mul-adds.
+set_source_files_properties(runtime/render/renderer.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
 if(WIN32)
   target_sources(radical_runtime PRIVATE runtime/gfx/d3d11/device_d3d11.cpp)

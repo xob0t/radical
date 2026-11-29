@@ -44,6 +44,8 @@ int frame_number();
 struct RenderCounters {
     uint64_t draw_mesh = 0;      // Graphics.DrawMesh calls queued
     uint64_t draw_mesh_now = 0;  // Graphics.DrawMeshNow calls
+    uint64_t batches = 0;        // draws that merged several queued items
+    uint64_t batched_draws = 0;  // the queued items they merged
 };
 RenderCounters& render_counters();
 

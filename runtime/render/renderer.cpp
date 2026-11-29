@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <unordered_map>
 
 #include "core/log.h"
@@ -308,20 +311,89 @@ gfx::Texture* default_for(const ShaderData* sd, int32_t prop) {
     return default_texture("gray");
 }
 
-void bind_stage(gfx::Device* dev, gfx::Stage stage, const ProgramVariant& v, const DrawEnv& e, const Props& p) {
-    std::vector<uint8_t> buf;
+// Everything one pass of a draw sends to the device apart from its geometry, in the order it's
+// sent: per stage (vertex, then fragment) its constant buffers, its textures each with its
+// sampler, its inline samplers; then the programs and the pipeline state.
+struct PreparedPass {
+    struct Constants {
+        gfx::Stage stage;
+        int slot;
+        size_t offset, size;  // in data
+    };
+    struct Tex {
+        gfx::Stage stage;
+        int slot;
+        gfx::Texture* texture;
+        int sampler_slot;  // -1: none
+        gfx::Sampler sampler;
+    };
+    struct Samp {
+        gfx::Stage stage;
+        int slot;
+        gfx::Sampler sampler;
+    };
+    const ProgramVariant* vs = nullptr;
+    const ProgramVariant* ps = nullptr;
+    gfx::PipelineState state;
+    std::vector<Constants> constants;
+    std::vector<uint8_t> data;
+    std::vector<Tex> textures;
+    std::vector<Samp> samplers;
+
+    void clear() {
+        vs = ps = nullptr;
+        constants.clear();
+        data.clear();
+        textures.clear();
+        samplers.clear();
+    }
+};
+
+bool same_state(const gfx::PipelineState& a, const gfx::PipelineState& b) {
+    const gfx::BlendState &x = a.blend, &y = b.blend;
+    return x.src == y.src && x.dst == y.dst && x.src_alpha == y.src_alpha && x.dst_alpha == y.dst_alpha && x.op == y.op &&
+           x.op_alpha == y.op_alpha && x.write_mask == y.write_mask && a.ztest == b.ztest && a.zwrite == b.zwrite &&
+           a.cull == b.cull && a.front_ccw == b.front_ccw && a.depth_clip == b.depth_clip &&
+           std::memcmp(&a.offset_factor, &b.offset_factor, 4) == 0 && std::memcmp(&a.offset_units, &b.offset_units, 4) == 0 &&
+           a.scissor == b.scissor;
+}
+
+// True when both send exactly the same to the device.
+bool same_pass(const PreparedPass& a, const PreparedPass& b) {
+    if (a.vs != b.vs || a.ps != b.ps || !same_state(a.state, b.state) || a.data != b.data ||
+        a.constants.size() != b.constants.size() || a.textures.size() != b.textures.size() ||
+        a.samplers.size() != b.samplers.size())
+        return false;
+    for (size_t i = 0; i < a.constants.size(); i++) {
+        const auto &x = a.constants[i], &y = b.constants[i];
+        if (x.stage != y.stage || x.slot != y.slot || x.offset != y.offset || x.size != y.size) return false;
+    }
+    for (size_t i = 0; i < a.textures.size(); i++) {
+        const auto &x = a.textures[i], &y = b.textures[i];
+        if (x.stage != y.stage || x.slot != y.slot || x.texture != y.texture || x.sampler_slot != y.sampler_slot ||
+            (x.sampler_slot >= 0 && !(x.sampler == y.sampler)))
+            return false;
+    }
+    for (size_t i = 0; i < a.samplers.size(); i++) {
+        const auto &x = a.samplers[i], &y = b.samplers[i];
+        if (x.stage != y.stage || x.slot != y.slot || !(x.sampler == y.sampler)) return false;
+    }
+    return true;
+}
+
+void prepare_stage(gfx::Stage stage, const ProgramVariant& v, const DrawEnv& e, const Props& p, PreparedPass& out) {
     for (const CBLayout& cb : v.cbs) {
         if (cb.slot < 0 || cb.size <= 0) continue;
-        buf.assign(size_t(cb.size), 0);
-        for (const CBParam& cp : cb.params) write_param(cp, e, p, buf.data(), buf.size());
-        dev->set_constants(stage, cb.slot, buf.data(), buf.size());
+        size_t off = out.data.size();
+        out.data.resize(off + size_t(cb.size), 0);
+        for (const CBParam& cp : cb.params) write_param(cp, e, p, out.data.data() + off, size_t(cb.size));
+        out.constants.push_back({stage, cb.slot, off, size_t(cb.size)});
     }
     for (const TexBinding& tb : v.textures) {
         Texture* t = texture_of(tb.prop, p);
         gfx::Texture* g = t ? t->gpu() : nullptr;
         if (!g) g = default_for(p.shader, tb.prop);
-        dev->set_texture(stage, tb.slot, g);
-        if (tb.sampler_slot >= 0) dev->set_sampler(stage, tb.sampler_slot, t ? t->sampler() : gfx::Sampler());
+        out.textures.push_back({stage, tb.slot, g, tb.sampler_slot, t ? t->sampler() : gfx::Sampler()});
     }
     for (const InlineSampler& is : v.samplers) {
         gfx::Sampler s;
@@ -329,24 +401,53 @@ void bind_stage(gfx::Device* dev, gfx::Stage stage, const ProgramVariant& v, con
         s.filter = filt == 0 ? gfx::Filter::Point : filt == 1 ? gfx::Filter::Bilinear : gfx::Filter::Trilinear;
         s.wrap_u = gfx::Wrap((is.flags >> 2) & 3);
         s.wrap_v = gfx::Wrap((is.flags >> 4) & 3);
-        dev->set_sampler(stage, is.slot, s);
+        out.samplers.push_back({stage, is.slot, s});
     }
+}
+
+// What draw_pass would send for this pass; false if the pass draws nothing.
+bool prepare_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
+                  const DrawEnv& env, PreparedPass& out) {
+    out.clear();
+    if (pass.type != 0) return false;
+    const ProgramVariant* vs = select_variant(sd, pass.vs, keywords);
+    const ProgramVariant* ps = select_variant(sd, pass.ps, keywords);
+    if (!vs || !ps || !vs->program || !ps->program) return false;
+    out.vs = vs;
+    out.ps = ps;
+    prepare_stage(gfx::Stage::Vertex, *vs, env, props, out);
+    prepare_stage(gfx::Stage::Fragment, *ps, env, props, out);
+    out.state = resolve_state(pass.state, props, env.into_texture);
+    return true;
+}
+
+// Sends a prepared pass and draws geometry with it.
+void submit_pass(const PreparedPass& pp, gfx::DrawCall geometry) {
+    gfx::Device* dev = device();
+    if (!dev) return;
+    for (gfx::Stage stage : {gfx::Stage::Vertex, gfx::Stage::Fragment}) {
+        for (const auto& c : pp.constants)
+            if (c.stage == stage) dev->set_constants(stage, c.slot, pp.data.data() + c.offset, c.size);
+        for (const auto& t : pp.textures)
+            if (t.stage == stage) {
+                dev->set_texture(stage, t.slot, t.texture);
+                if (t.sampler_slot >= 0) dev->set_sampler(stage, t.sampler_slot, t.sampler);
+            }
+        for (const auto& s : pp.samplers)
+            if (s.stage == stage) dev->set_sampler(stage, s.slot, s.sampler);
+    }
+    geometry.vs = pp.vs->program.get();
+    geometry.ps = pp.ps->program.get();
+    geometry.state = pp.state;
+    dev->draw(geometry);
 }
 
 // Draws geometry with one pass. `geometry` has the vertex/index part of the call filled.
 void draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
                const DrawEnv& env, gfx::DrawCall geometry) {
-    gfx::Device* dev = device();
-    if (!dev || pass.type != 0) return;
-    const ProgramVariant* vs = select_variant(sd, pass.vs, keywords);
-    const ProgramVariant* ps = select_variant(sd, pass.ps, keywords);
-    if (!vs || !ps || !vs->program || !ps->program) return;
-    bind_stage(dev, gfx::Stage::Vertex, *vs, env, props);
-    bind_stage(dev, gfx::Stage::Fragment, *ps, env, props);
-    geometry.vs = vs->program.get();
-    geometry.ps = ps->program.get();
-    geometry.state = resolve_state(pass.state, props, env.into_texture);
-    dev->draw(geometry);
+    static PreparedPass pp;
+    if (!device() || !prepare_pass(sd, pass, props, keywords, env, pp)) return;
+    submit_pass(pp, geometry);
 }
 
 bool pass_drawn_by_camera(const ShaderPass& p) {
@@ -367,6 +468,264 @@ struct MeshCall {
 
 bool mesh_geometry(Mesh* mesh, int submesh, MeshCall& mc) {
     return mesh && mesh->geometry(submesh, mc.call, mc.attribs);
+}
+
+// --- batching ---------------------------------------------------------------------------------
+//
+// Consecutive items of a camera's sorted queue merge into one draw when that is provably the
+// same as drawing them one by one:
+//   - each has exactly one pass the camera draws, and its subshader doesn't say
+//     DisableBatching = True;
+//   - the pass sends the device exactly the same programs, pipeline state, constants, textures
+//     and samplers for each, apart from the object matrix (compared byte for byte, prepared
+//     with an identity matrix);
+//   - the meshes are readable, small (kMaxItemVertices), triangle or quad lists, with the same
+//     channels in the same formats;
+//   - and either every matrix is bit-identical (the batch draws with it, vertices untouched), or
+//     the vertices are moved to world space on the CPU and drawn with an identity matrix. That
+//     needs a pass whose only per-object value is unity_ObjectToWorld, read by the vertex
+//     program alone, which reads no normals or tangents (all from the reflection data), and
+//     whose vertex program uses the position only as mul(unity_ObjectToWorld, float4(p, 1)) in
+//     FXC's mul/mad/mad/add form (render/dxbc_scan.h); finite float3 positions; and axis-aligned
+//     finite matrices (no rotation or shear, bottom row 0 0 0 1). Then the GPU computes each
+//     world coordinate as round(round(p * s) + t), fused mad or not (the other products are
+//     exact zeros), which the CPU repeats exactly, and an identity matrix passes world
+//     positions through unchanged.
+// Items are never reordered, and a batch draws its items' triangles in their order, so blending
+// gives the same result.
+
+constexpr uint32_t kMaxItemVertices = 256;
+constexpr uint32_t kMaxBatchVertices = 65535;  // 16-bit indices
+constexpr size_t kRingVertexBytes = size_t(4) << 20, kRingIndexBytes = size_t(1) << 20;
+
+bool batching_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = std::getenv("RADICAL_BATCHING");
+        on = !(e && std::strcmp(e, "0") == 0);
+        if (!on) RLOG("render", "draw batching off (RADICAL_BATCHING=0)");
+    }
+    return on != 0;
+}
+
+bool subshader_disables_batching(const SubShader& sub) {
+    for (auto& t : sub.tags)
+        if (_stricmp(t.first.c_str(), "DisableBatching") == 0) return _stricmp(t.second.c_str(), "True") == 0;
+    return false;
+}
+
+// Whether a pass's programs allow moving vertices to world space on the CPU (see above).
+bool programs_allow_cpu_transform(const ProgramVariant* vs, const ProgramVariant* ps) {
+    static std::map<std::pair<const void*, const void*>, bool> cache;
+    auto it = cache.find({vs, ps});
+    if (it != cache.end()) return it->second;
+    const Builtins& b = builtins();
+    auto reads = [](const ProgramVariant* v, int32_t prop) {
+        for (const CBLayout& cb : v->cbs)
+            for (const CBParam& cp : cb.params)
+                if (cp.prop == prop) return true;
+        return false;
+    };
+    bool ok = vs->canonical_object_transform && reads(vs, b.object_to_world);
+    for (int32_t id : {b.world_to_object, b.matrix_mvp, b.matrix_mv, b.glstate_mvp, b.glstate_mv})
+        ok = ok && !reads(vs, id) && !reads(ps, id);
+    ok = ok && !reads(ps, b.object_to_world);
+    for (const gfx::ProgramInput& in : vs->program->inputs)
+        if (in.semantic == gfx::Semantic::Normal || in.semantic == gfx::Semantic::Tangent) ok = false;
+    cache.emplace(std::make_pair(vs, ps), ok);
+    return ok;
+}
+
+// A matrix whose world positions the CPU computes exactly as the GPU does (see above).
+bool cpu_exact_matrix(const Matrix4& m) {
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            if (r != c && m.at(r, c) != 0) return false;
+    if (m.at(3, 0) != 0 || m.at(3, 1) != 0 || m.at(3, 2) != 0 || m.at(3, 3) != 1) return false;
+    for (int i = 0; i < 3; i++)
+        if (!std::isfinite(m.at(i, i)) || !std::isfinite(m.at(i, 3))) return false;
+    return true;
+}
+
+// float3 positions, all finite (an infinite one times a zero is NaN on the GPU).
+bool cpu_exact_positions(const MeshBlob* pos) {
+    if (!pos || pos->format != gfx::AttribFormat::Float32 || pos->dim != 3) return false;
+    const float* f = reinterpret_cast<const float*>(pos->data());
+    for (size_t i = 0, n = size_t(pos->count()) * 3; i < n; i++)
+        if (!std::isfinite(f[i])) return false;
+    return true;
+}
+
+// The submesh as the batcher reads it: triangles or quads from CPU data, small enough.
+bool batchable_mesh(const Mesh* mesh, int submesh, uint32_t& vertices, uint32_t& indices) {
+    if (!mesh || !mesh->readable || mesh->vertex_count() <= 0 || !mesh->has_channel(0)) return false;
+    const MeshBlob* ib = mesh->indices(submesh);
+    int topo = mesh->topology(submesh);
+    if (!ib || (topo != 0 && topo != 2)) return false;
+    vertices = uint32_t(mesh->vertex_count());
+    indices = topo == 2 ? ib->count() / 4 * 6 : ib->count() / 3 * 3;
+    return indices > 0 && vertices <= kMaxItemVertices;
+}
+
+bool same_layout(const Mesh* a, const Mesh* b) {
+    for (int ch = 0; ch < Mesh::kChannels; ch++) {
+        const MeshBlob *x = a->channel(ch), *y = b->channel(ch);
+        if (!x != !y) return false;
+        if (x && (x->format != y->format || x->dim != y->dim)) return false;
+    }
+    return true;
+}
+
+struct Ring {
+    std::unique_ptr<gfx::Buffer> buf;
+    size_t head = 0;
+};
+Ring g_ring[2];
+
+// Appends bytes to a ring buffer; returns their offset, or SIZE_MAX if there's no device.
+size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
+    gfx::Device* dev = device();
+    Ring& r = g_ring[int(kind)];
+    size_t cap = kind == gfx::BufferKind::Vertex ? kRingVertexBytes : kRingIndexBytes;
+    if (!dev || bytes > cap) return SIZE_MAX;
+    if (!r.buf) r.buf = dev->create_buffer(kind, cap, nullptr, gfx::BufferUsage::Dynamic);
+    if (!r.buf) return SIZE_MAX;
+    size_t want = (bytes + 15) & ~size_t(15);
+    if (r.head + want > cap) r.head = 0;  // offset 0 starts the buffer over (see write_buffer)
+    size_t off = r.head;
+    dev->write_buffer(r.buf.get(), off, data, bytes);
+    r.head += want;
+    return off;
+}
+
+struct Batch {
+    std::vector<Queued*> items;
+    PreparedPass prepared;  // the first item's, with an identity object matrix
+    const ShaderData* shader = nullptr;
+    const ShaderPass* pass = nullptr;
+    bool same_matrix = true;    // every item has the first one's matrix, bit for bit
+    bool cpu_exact = true;      // every item's world positions can be computed on the CPU exactly
+    bool cpu_allowed = false;   // the pass's programs allow it
+    uint32_t vertices = 0, indices = 0;
+};
+
+// Draws one queued item the plain way.
+void draw_item(Queued& q) {
+    const ShaderData& sd = *q.material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return;
+    MeshCall mc;
+    if (!mesh_geometry(q.mesh, q.submesh, mc)) return;
+    Props p{q.has_props ? &q.props : nullptr, &q.material->props, &sd};
+    DrawEnv env = make_env(q.matrix);
+    for (const ShaderPass& pass : sub->passes)
+        if (pass_drawn_by_camera(pass)) draw_pass(sd, pass, p, q.material->keywords, env, mc.call);
+}
+
+std::vector<uint8_t> g_batch_vertices;
+std::vector<uint16_t> g_batch_indices;
+
+bool draw_batch(Batch& b) {
+    const Mesh* first = b.items[0]->mesh;
+    // One stream per channel, each item's vertices after the last's: the layout every item
+    // draws with on its own, so the input layout and the vertex fetch are the same.
+    struct Stream {
+        int ch;
+        const MeshBlob* blob;
+        size_t offset, stride;
+    } streams[Mesh::kChannels];
+    int n = 0;
+    size_t bytes = 0;
+    for (int ch = 0; ch < Mesh::kChannels; ch++) {
+        const MeshBlob* blob = first->channel(ch);
+        if (!blob || !blob->size) continue;
+        size_t stride = mesh_gpu_stride(blob);
+        streams[n++] = {ch, blob, bytes, stride};
+        bytes += (size_t(b.vertices) * stride + 15) & ~size_t(15);
+    }
+    g_batch_vertices.assign(bytes, 0);
+    g_batch_indices.clear();
+    g_batch_indices.reserve(b.indices);
+    uint32_t base = 0;
+    for (Queued* q : b.items) {
+        const Mesh* m = q->mesh;
+        uint32_t vc = uint32_t(m->vertex_count());
+        for (int s = 0; s < n; s++) {
+            const MeshBlob* blob = m->channel(streams[s].ch);
+            size_t es = blob->element_bytes();
+            uint8_t* dst = &g_batch_vertices[streams[s].offset + size_t(base) * streams[s].stride];
+            for (uint32_t v = 0; v < vc; v++) std::memcpy(dst + v * streams[s].stride, blob->data() + v * es, es);
+            if (streams[s].ch == 0 && !b.same_matrix) {
+                const Matrix4& w = q->matrix;
+                for (uint32_t v = 0; v < vc; v++) {
+                    float* p = reinterpret_cast<float*>(dst + v * streams[s].stride);
+                    // As the vertex program does: the product rounded, then the add (this file is
+                    // built with -ffp-contract=off, so the compiler doesn't fuse them).
+                    float x = p[0] * w.at(0, 0), y = p[1] * w.at(1, 1), z = p[2] * w.at(2, 2);
+                    p[0] = x + w.at(0, 3);
+                    p[1] = y + w.at(1, 3);
+                    p[2] = z + w.at(2, 3);
+                }
+            }
+        }
+        const MeshBlob* ib = m->indices(q->submesh);
+        int32_t bv = m->base_vertex(q->submesh);
+        auto idx = [&](size_t i) {
+            uint32_t v = ib->format == gfx::AttribFormat::UInt32 ? reinterpret_cast<const uint32_t*>(ib->data())[i]
+                                                                 : reinterpret_cast<const uint16_t*>(ib->data())[i];
+            return uint16_t(int64_t(v) + bv + base);
+        };
+        if (m->topology(q->submesh) == 2) {
+            for (size_t i = 0; i + 3 < ib->count(); i += 4)
+                for (size_t k : {0, 1, 2, 0, 2, 3}) g_batch_indices.push_back(idx(i + k));
+        } else {
+            for (size_t i = 0, n3 = ib->count() / 3 * 3; i < n3; i++) g_batch_indices.push_back(idx(i));
+        }
+        base += vc;
+    }
+    size_t voff = ring_write(gfx::BufferKind::Vertex, g_batch_vertices.data(), g_batch_vertices.size());
+    size_t ioff = ring_write(gfx::BufferKind::Index, g_batch_indices.data(), g_batch_indices.size() * 2);
+    if (voff == SIZE_MAX || ioff == SIZE_MAX) return false;
+    MeshCall mc;
+    gfx::DrawCall& c = mc.call;
+    for (int s = 0; s < n; s++) {
+        gfx::VertexAttrib& a = mc.attribs[s];
+        a.semantic = mesh_channel_semantic(streams[s].ch, a.index);
+        a.format = streams[s].blob->format;
+        a.dim = streams[s].blob->dim;
+        a.stream = uint8_t(s);
+        a.offset = 0;
+        c.streams[s] = {g_ring[0].buf.get(), uint32_t(streams[s].stride), uint32_t(voff + streams[s].offset)};
+    }
+    c.attribs = mc.attribs;
+    c.attrib_count = n;
+    c.stream_count = n;
+    c.index_buffer = g_ring[1].buf.get();
+    c.index32 = false;
+    c.index_count = uint32_t(g_batch_indices.size());
+    c.first_index = uint32_t(ioff / 2);
+    c.base_vertex = 0;
+    c.topology = gfx::Topology::Triangles;
+    if (b.same_matrix) {
+        // Drawn with the items' own matrix: prepared again with it.
+        Queued& q = *b.items[0];
+        Props p{q.has_props ? &q.props : nullptr, &q.material->props, b.shader};
+        static PreparedPass pp;
+        if (!prepare_pass(*b.shader, *b.pass, p, q.material->keywords, make_env(q.matrix), pp)) return false;
+        submit_pass(pp, c);
+    } else {
+        submit_pass(b.prepared, c);
+    }
+    render_counters().batches++;
+    render_counters().batched_draws += b.items.size();
+    return true;
+}
+
+void flush_batch(Batch& b) {
+    if (b.items.size() == 1) draw_item(*b.items[0]);
+    else if (b.items.size() > 1 && !draw_batch(b))
+        for (Queued* q : b.items) draw_item(*q);
+    b.items.clear();
 }
 
 void bind_device_target(RenderTexture* rt) {
@@ -576,18 +935,58 @@ void draw_queue_for(Camera* cam) {
         if (a.queue > 2500 && a.dist != b.dist) return a.dist > b.dist;
         return false;
     });
+    // In sorted order, merging what can be merged (see "batching" above).
+    static Batch batch;
+    static PreparedPass cand;
+    const bool batching = batching_enabled();
+    batch.items.clear();
     for (const Key& k : keys) {
         Queued& q = *k.q;
         const ShaderData& sd = *q.material->shader->data;
         const SubShader* sub = sd.active();
         if (!sub) continue;
-        MeshCall mc;
-        if (!mesh_geometry(q.mesh, q.submesh, mc)) continue;
-        Props p{q.has_props ? &q.props : nullptr, &q.material->props, &sd};
-        DrawEnv env = make_env(q.matrix);
+        const ShaderPass* only = nullptr;
+        int passes = 0;
         for (const ShaderPass& pass : sub->passes)
-            if (pass_drawn_by_camera(pass)) draw_pass(sd, pass, p, q.material->keywords, env, mc.call);
+            if (pass_drawn_by_camera(pass)) {
+                passes++;
+                only = &pass;
+            }
+        uint32_t vc = 0, ic = 0;
+        if (!batching || passes != 1 || subshader_disables_batching(*sub) || !batchable_mesh(q.mesh, q.submesh, vc, ic)) {
+            flush_batch(batch);
+            draw_item(q);
+            continue;
+        }
+        Props p{q.has_props ? &q.props : nullptr, &q.material->props, &sd};
+        if (!prepare_pass(sd, *only, p, q.material->keywords, make_env(Matrix4::identity()), cand)) continue;  // draws nothing
+        bool exact = cpu_exact_matrix(q.matrix) && cpu_exact_positions(q.mesh->channel(0));
+        if (!batch.items.empty()) {
+            Queued& f = *batch.items[0];
+            bool same = batch.same_matrix && std::memcmp(f.matrix.m, q.matrix.m, sizeof q.matrix.m) == 0;
+            bool fits = batch.vertices + vc <= kMaxBatchVertices && same_layout(f.mesh, q.mesh) && batch.shader == &sd &&
+                        batch.pass == only && same_pass(batch.prepared, cand);
+            if (fits && (same || (batch.cpu_allowed && batch.cpu_exact && exact))) {
+                batch.items.push_back(&q);
+                batch.same_matrix = same;
+                batch.cpu_exact = batch.cpu_exact && exact;
+                batch.vertices += vc;
+                batch.indices += ic;
+                continue;
+            }
+            flush_batch(batch);
+        }
+        batch.items.push_back(&q);
+        std::swap(batch.prepared, cand);
+        batch.shader = &sd;
+        batch.pass = only;
+        batch.same_matrix = true;
+        batch.cpu_exact = exact;
+        batch.cpu_allowed = programs_allow_cpu_transform(batch.prepared.vs, batch.prepared.ps);
+        batch.vertices = vc;
+        batch.indices = ic;
     }
+    flush_batch(batch);
 }
 
 void end_of_camera(Camera* cam) {

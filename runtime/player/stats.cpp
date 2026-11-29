@@ -37,7 +37,7 @@ constexpr int kStartupFrames[] = {0, 100};  // frames whose end gets a "start-up
 
 // Per-frame draw figures of the current window.
 struct DrawFrame {
-    uint64_t draw_mesh, draw_mesh_now, device_draws, buffer_writes, buffer_write_bytes;
+    uint64_t draw_mesh, draw_mesh_now, device_draws, buffer_writes, buffer_write_bytes, batches, batched_draws;
 };
 std::vector<DrawFrame> g_draw_window;
 DrawFrame g_draw_last{};
@@ -45,7 +45,7 @@ DrawFrame g_draw_last{};
 DrawFrame draw_totals() {
     const auto& r = render::render_counters();
     const auto& g = gfx::counters();
-    return {r.draw_mesh, r.draw_mesh_now, g.draws, g.buffer_writes, g.buffer_write_bytes};
+    return {r.draw_mesh, r.draw_mesh_now, g.draws, g.buffer_writes, g.buffer_write_bytes, r.batches, r.batched_draws};
 }
 
 // Milliseconds since the process was created.
@@ -153,7 +153,7 @@ void log_memory(const char* when) {
 void log_draws(int first, int last) {
     if (g_draw_window.empty()) return;
     double n = double(g_draw_window.size());
-    double dm = 0, now = 0, dev = 0, writes = 0, bytes = 0;
+    double dm = 0, now = 0, dev = 0, writes = 0, bytes = 0, batches = 0, batched = 0;
     uint64_t dm_max = 0, dev_max = 0;
     for (const DrawFrame& f : g_draw_window) {
         dm += double(f.draw_mesh);
@@ -161,14 +161,16 @@ void log_draws(int first, int last) {
         dev += double(f.device_draws);
         writes += double(f.buffer_writes);
         bytes += double(f.buffer_write_bytes);
+        batches += double(f.batches);
+        batched += double(f.batched_draws);
         dm_max = std::max(dm_max, f.draw_mesh);
         dev_max = std::max(dev_max, f.device_draws);
     }
     RLOG("stats",
          "frames %d-%d: per frame DrawMesh %.1f (max %llu), DrawMeshNow %.1f, device draws %.1f (max %llu), "
-         "buffer writes %.1f (%.1f KiB)",
-         first, last, dm / n, (unsigned long long)dm_max, now / n, dev / n, (unsigned long long)dev_max, writes / n,
-         bytes / n / 1024.0);
+         "batches %.1f of %.1f draws, buffer writes %.1f (%.1f KiB)",
+         first, last, dm / n, (unsigned long long)dm_max, now / n, dev / n, (unsigned long long)dev_max, batches / n,
+         batched / n, writes / n, bytes / n / 1024.0);
     g_draw_window.clear();
 }
 
@@ -193,7 +195,8 @@ void frame_end(int frame, double work_seconds) {
     DrawFrame t = draw_totals();
     g_draw_window.push_back({t.draw_mesh - g_draw_last.draw_mesh, t.draw_mesh_now - g_draw_last.draw_mesh_now,
                              t.device_draws - g_draw_last.device_draws, t.buffer_writes - g_draw_last.buffer_writes,
-                             t.buffer_write_bytes - g_draw_last.buffer_write_bytes});
+                             t.buffer_write_bytes - g_draw_last.buffer_write_bytes, t.batches - g_draw_last.batches,
+                             t.batched_draws - g_draw_last.batched_draws});
     g_draw_last = t;
     for (int f : kStartupFrames)
         if (frame == f) RLOG("stats", "start-up: frame %d ended %.0f ms after the process started", frame, process_age_ms());

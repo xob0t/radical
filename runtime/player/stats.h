@@ -5,8 +5,9 @@
 //       work is the frame's own CPU time, from the frame's start to the end of its audio, before
 //       any pacing sleep and without screenshot time; in deterministic mode (RADICAL_FIXED_DT)
 //       nothing sleeps, so it is the whole frame
-//   stats frames a-b: per frame DrawMesh d (max), DrawMeshNow n, device draws g (max), buffer
-//         writes w (KiB): what scripts queued and what reached the GPU API, averaged over the window
+//   stats frames a-b: per frame DrawMesh d (max), DrawMeshNow n, device draws g (max), batches b
+//         of q draws, buffer writes w (KiB): what scripts queued, what reached the GPU API, and
+//         how many draws merged how many queued items, averaged over the window
 //   mem   private P MiB, working set W MiB, GC heap H MiB (used U MiB); live objects by class;
 //         texture bytes on the CPU and the device, mesh bytes; the Mesh objects' native heap bytes
 //         (the objects and everything they own) with their heap block count and an estimate of

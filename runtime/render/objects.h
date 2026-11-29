@@ -111,6 +111,11 @@ struct MeshBlob {
 };
 static_assert(sizeof(MeshBlob) == 24, "MeshBlob header");
 
+// How a mesh channel reaches the device: its vertex input semantic (and TEXCOORD index), and
+// the stride of its device copy (elements padded to 4 bytes).
+gfx::Semantic mesh_channel_semantic(int ch, uint8_t& index);
+uint32_t mesh_gpu_stride(const MeshBlob* b);
+
 // Live mesh blobs, for the stats log.
 struct MeshBlobStats {
     size_t blobs = 0, data_bytes = 0, uploaded = 0;
