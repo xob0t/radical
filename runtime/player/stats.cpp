@@ -25,6 +25,7 @@ std::vector<float> g_window;  // work ms of the current window
 std::vector<float> g_all;     // work ms of every frame after kSkipFrames
 int g_window_first = -1;
 int64_t g_last_gc_used = -1;
+double g_excluded = 0;  // this frame's test-tooling seconds
 int g_slow_logged = 0;
 constexpr float kSlowMs = 50.0f;  // frames slower than this get their own line
 constexpr int kSlowLines = 200;   // at most this many
@@ -100,8 +101,11 @@ void log_memory(const char* when) {
 
 }  // namespace
 
+void exclude(double seconds) { g_excluded += seconds; }
+
 void frame_end(int frame, double work_seconds) {
-    float ms = float(work_seconds * 1000.0);
+    float ms = float(std::max(0.0, work_seconds - g_excluded) * 1000.0);
+    g_excluded = 0;
     // A slow frame with the GC's used bytes before and after: a drop means a collection ran.
     int64_t gc_used = il2cpp::il2cpp_gc_get_used_size ? il2cpp::il2cpp_gc_get_used_size() : -1;
     if (ms >= kSlowMs && frame > 0 && g_slow_logged < kSlowLines) {
