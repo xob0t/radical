@@ -3,6 +3,7 @@
 // Unity 6 passes names two ways: `_Injected(ManagedSpanWrapper&)` with UTF-16 strings, and
 // `__Unmanaged(byte*, int)` with UTF-8 bytes. Unity throws ArgumentException for an unknown key
 // or axis name; here it is logged once per name and reads as not pressed / 0.
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -66,8 +67,39 @@ Il2CppClass* string_class() {
 
 // --- keys --------------------------------------------------------------------------------
 
+namespace {
+
+// RADICAL_INPUT_TRACE=1: logs the first query of each key and every frame a queried key reads
+// true, to see which keys a game reads and what it was told.
+void trace_key(const char* api, int code, bool result) {
+    static const bool on = [] {
+        const char* e = std::getenv("RADICAL_INPUT_TRACE");
+        return e && *e && *e != '0';
+    }();
+    if (!on) return;
+    // RADICAL_INPUT_TRACE=<KeyCode number above 1>: also every query of that key.
+    static const int every = std::atoi(std::getenv("RADICAL_INPUT_TRACE"));
+    if (every > 1 && code == every)
+        RLOG("input-trace", "%s %s = %d [%s]", api, input::keycode_name(code).c_str(), int(result),
+             icalls::current_phase().c_str());
+    static std::set<std::string> first;
+    static std::string last_true;  // key and frame of the last "true" line, to log once a frame
+    std::string key = std::string(api) + " " + input::keycode_name(code);
+    const std::string& phase = icalls::current_phase();
+    if (first.insert(key).second) RLOG("input-trace", "first query: %s [%s]", key.c_str(), phase.c_str());
+    if (result) {
+        std::string tag = key + "@" + phase.substr(0, phase.find(' ', 6));  // "frame N"
+        if (tag != last_true) RLOG("input-trace", "%s -> true [%s]", key.c_str(), phase.c_str());
+        last_true = tag;
+    }
+}
+
+}  // namespace
+
 RADICAL_ICALL("UnityEngine.Input::GetKeyInt(UnityEngine.KeyCode)", bool, input_get_key_int, (int32_t key)) {
-    return input::get_key(key);
+    bool v = input::get_key(key);
+    trace_key("GetKey", key, v);
+    return v;
 }
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",

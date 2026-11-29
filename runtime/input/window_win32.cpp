@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include "core/log.h"
 #include "gfx/device.h"
@@ -211,7 +212,51 @@ bool hook(void* window, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resul
     return false;
 }
 
+// KeyCode -> the (virtual key, scan code, extended) whose message keycode_from_vk maps back to
+// it. Built by running every virtual key through keycode_from_vk, so the two can't disagree.
+struct VkKey {
+    WPARAM vk = 0;
+    UINT scan = 0;
+    bool ext = false;
+};
+
+LPARAM key_lparam(UINT scan, bool ext, bool down) {
+    LPARAM lp = 1 | LPARAM(scan & 0xFF) << 16 | (ext ? LPARAM(1) << 24 : 0);
+    if (!down) lp |= LPARAM(1) << 30 | LPARAM(1) << 31;  // previous state down, transition up
+    return lp;
+}
+
+const VkKey* vk_for_keycode(int code) {
+    static std::vector<VkKey> table;
+    if (table.empty()) {
+        table.resize(key::Last + 1);
+        for (UINT vk = 1; vk < 255; vk++) {
+            UINT base = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+            for (UINT scan : {base, vk == VK_SHIFT ? 0x36u : base}) {
+                for (bool ext : {false, true}) {
+                    int c = keycode_from_vk(vk, key_lparam(scan, ext, true));
+                    if (c > 0 && c <= key::Last && !table[size_t(c)].vk) table[size_t(c)] = {vk, scan, ext};
+                }
+            }
+        }
+    }
+    if (code <= 0 || code > key::Last || !table[size_t(code)].vk) return nullptr;
+    return &table[size_t(code)];
+}
+
 }  // namespace
+
+bool post_key_message(int keycode, bool down) {
+    HWND hwnd = static_cast<HWND>(gfx::native_window());
+    const VkKey* k = hwnd ? vk_for_keycode(keycode) : nullptr;
+    if (!k) return false;
+    return PostMessageW(hwnd, down ? WM_KEYDOWN : WM_KEYUP, k->vk, key_lparam(k->scan, k->ext, down)) != 0;
+}
+
+bool post_close_message() {
+    HWND hwnd = static_cast<HWND>(gfx::native_window());
+    return hwnd && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0;
+}
 
 void platform_init() {
     gfx::set_window_hook(hook);

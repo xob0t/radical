@@ -7,6 +7,12 @@ namespace radical::input {
 // Platform devices: window messages (keyboard, mouse, focus, size) and gamepads.
 void platform_init();
 void platform_poll(int frame);
+// Posts a key as the window's own WM_KEYDOWN/WM_KEYUP (virtual key, scan code, extended bit)
+// for the next platform_poll to deliver. False when there is no window yet or the KeyCode has
+// no virtual key; the caller then sets the key directly.
+bool post_key_message(int keycode, bool down);
+// Posts WM_CLOSE to the window. False when there is no window yet.
+bool post_close_message();
 
 // RADICAL_INPUT_SCRIPT: events for `frame` go into the live state before the latch.
 void script_init();

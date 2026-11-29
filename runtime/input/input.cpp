@@ -325,8 +325,10 @@ void poll_suspended(int frame) {
 
 void begin_frame(int frame, float dt) {
     if (!g_inited) init();
-    platform_poll(frame);
+    // The script first: its keys are posted to the window as WM_KEYDOWN/WM_KEYUP, which the
+    // platform's pump then delivers through the same handler as real keys.
     script_poll(frame);
+    platform_poll(frame);
 
     // Latch held state and both edges, then clear the edges. Like Unity's legacy input, a key
     // pressed and released between two latches reads GetKeyDown and GetKeyUp in the same frame

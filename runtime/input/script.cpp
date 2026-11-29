@@ -15,6 +15,7 @@
 //   frame 300 scroll -1 [dx]           wheel notches (vertical, then optional horizontal)
 //   frame 300 text "hello # 1"         Input.inputString; UTF-8; quote text with spaces or '#'
 //   frame 400 focus 0                  the app loses focus (1: gets it back)
+//   frame 500 close                    posts WM_CLOSE to the window, as its close button does
 //
 // Quoted arguments ("...") may hold spaces and '#'; inside them \" is a quote and \\ a backslash.
 // A line with a missing or bad argument is an error: the run stops before the first frame.
@@ -40,7 +41,7 @@ namespace radical::input {
 
 namespace {
 
-enum class Verb { Down, Up, Axis, Button, Connect, Mouse, MouseDown, MouseUp, Scroll, Text, Focus };
+enum class Verb { Down, Up, Axis, Button, Connect, Mouse, MouseDown, MouseUp, Scroll, Text, Focus, Close };
 
 struct Event {
     int frame = 0;
@@ -221,6 +222,11 @@ std::string parse_event(const std::string& verb, const std::vector<std::string>&
         e.text = a[0];
         return "";
     }
+    if (verb == "close") {
+        if (!(err = want(0, 0, "close")).empty()) return err;
+        e.verb = Verb::Close;
+        return "";
+    }
     if (verb == "focus") {
         if (!(err = want(1, 1, "focus 0|1")).empty()) return err;
         e.verb = Verb::Focus;
@@ -305,7 +311,8 @@ void key(int code, bool down) {
     } else if (code >= key::JoystickButton0 && code < key::JoystickButton0 + kJoystickButtons) {
         ensure_joystick(1);
         joystick_button(1, code - key::JoystickButton0, down);
-    } else {
+    } else if (!post_key_message(code, down)) {
+        // No window yet, or a KeyCode no virtual key produces (Exclaim, Mouse0, ...).
         key_event(code, down);
     }
 }
@@ -345,6 +352,9 @@ void apply(const Event& e) {
             for (char32_t c : cps) text_input(c);
             break;
         }
+        case Verb::Close:
+            if (!post_close_message()) RWARN("input-script", "close: no window to close yet");
+            break;
         case Verb::Focus:
             screen::script_focus(e.flag);
             break;

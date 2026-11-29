@@ -27,6 +27,8 @@
 #include "assets/scene.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "gfx/device.h"
+#include "input/devices.h"
 #include "input/input.h"
 #include "player/player.h"
 #include "player/report.h"
@@ -444,6 +446,32 @@ static void probe_input() {
     latch();
     check(state(z) == "--U", "release_all: %s (want --U)", state(z).c_str());
     in::joystick_connect(1, "");
+    // The window's message path: WM_KEYDOWN/WM_KEYUP for VK_ESCAPE posted to the (hidden)
+    // window go through window_proc, the input hook and the virtual-key map, like a real press.
+    const int esc = in::keycode_from_enum_name("Escape");
+    if (gfx::device() && gfx::native_window()) {
+        bool posted = in::post_key_message(esc, true) && in::post_key_message(esc, false);
+        latch();
+        check(posted && state(esc) == "-DU", "VK_ESCAPE down+up through the window: %s (want -DU)", state(esc).c_str());
+        in::post_key_message(esc, true);
+        latch();
+        check(state(esc) == "KD-", "VK_ESCAPE held through the window: %s (want KD-)", state(esc).c_str());
+        in::post_key_message(esc, false);
+        latch();
+        check(state(esc) == "--U", "VK_ESCAPE released through the window: %s (want --U)", state(esc).c_str());
+        const int rshift = in::keycode_from_enum_name("RightShift"), kenter = in::keycode_from_enum_name("KeypadEnter");
+        in::post_key_message(rshift, true);
+        in::post_key_message(kenter, true);
+        latch();
+        check(state(rshift) == "KD-" && state(kenter) == "KD-" && !in::get_key(in::keycode_from_enum_name("LeftShift")) &&
+                  !in::get_key(in::keycode_from_enum_name("Return")),
+              "RightShift and KeypadEnter through the window keep their side: %s %s", state(rshift).c_str(),
+              state(kenter).c_str());
+        in::post_key_message(rshift, false);
+        in::post_key_message(kenter, false);
+    } else {
+        check(false, "no window for the message-path input checks");
+    }
     in::reset_input_axes();
     latch();
 }
