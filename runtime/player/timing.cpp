@@ -156,6 +156,8 @@ void begin_frame(int frame) {
     }
 }
 
+double frame_work_seconds() { return now() - g_frame_start; }
+
 void end_frame() {
     if (g_fixed) return;
     double t = now();
