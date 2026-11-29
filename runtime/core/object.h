@@ -60,6 +60,8 @@ public:
     ClassID class_id;
     std::string name;
     uint32_t hide_flags = 0;
+    // Creation number: the object's place in the object tables (core/object.cpp).
+    uint32_t creation = 0;
     // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
     Il2CppClass* managed_class = nullptr;
     // Strong GC handle to the managed wrapper, or null until one is made.
@@ -141,8 +143,51 @@ public:
 // Offset of Object::instance_id inside every native object.
 int32_t instance_id_offset();
 
-// All live native objects, in creation order.
-const std::vector<Object*>& all_objects();
+// All live native objects, in creation order: for (Object* o : all_objects()) ...
+class ObjectRange {
+public:
+    class iterator {
+    public:
+        iterator(Object* const* p, Object* const* end) : p_(p), end_(end) { skip(); }
+        Object* operator*() const { return *p_; }
+        iterator& operator++() {
+            ++p_;
+            skip();
+            return *this;
+        }
+        bool operator!=(const iterator& o) const { return p_ != o.p_; }
+
+    private:
+        void skip() {
+            while (p_ != end_ && !*p_) ++p_;
+        }
+        Object* const* p_;
+        Object* const* end_;
+    };
+    ObjectRange(Object* const* b, Object* const* e, size_t n) : b_(b), e_(e), n_(n) {}
+    iterator begin() const { return iterator(b_, e_); }
+    iterator end() const { return iterator(e_, e_); }
+    size_t size() const { return n_; }
+
+private:
+    Object* const* b_;
+    Object* const* e_;
+    size_t n_;
+};
+// Don't create or destroy objects while iterating.
+ObjectRange all_objects();
+// The live objects whose class_id is id, in creation order (a copy: safe to create or destroy
+// objects while using it). objects_of_class_raw is the table itself: don't create or destroy
+// objects of that class while iterating it.
+const std::vector<Object*>& objects_of_class_raw(ClassID id);
+template <class T>
+std::vector<T*> objects_of_class(ClassID id) {
+    const std::vector<Object*>& v = objects_of_class_raw(id);
+    std::vector<T*> out;
+    out.reserve(v.size());
+    for (Object* o : v) out.push_back(static_cast<T*>(o));
+    return out;
+}
 // Heap bytes of the tables behind all_objects(), find_object() and object_from_ptr().
 HeapBytes object_table_bytes();
 // Heap bytes of a std::string's characters (none while they fit in the string itself).

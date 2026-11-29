@@ -90,8 +90,8 @@ const bool g_registered = (assets::register_factory(ClassID::Shader, load_shader
 }  // namespace
 
 Shader* find_shader(const std::string& name) {
-    for (Object* o : all_objects())
-        if (o->class_id == ClassID::Shader && o->name == name) return static_cast<Shader*>(o);
+    for (Object* o : objects_of_class_raw(ClassID::Shader))
+        if (o->name == name) return static_cast<Shader*>(o);
     if (!assets::is_open()) return nullptr;
     serialize::AssetDatabase& db = assets::db();
     // The game's files first, then the built-in resources the player always has.
