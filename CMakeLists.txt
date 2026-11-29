@@ -28,6 +28,7 @@ add_library(radical_runtime OBJECT
   runtime/bindings/core.cpp
   runtime/bindings/camera.cpp
   runtime/bindings/application.cpp
+  runtime/bindings/math.cpp
 )
 if(WIN32)
   # Win64-only: the icall thunks (x86-64 machine code and SEH-annotated asm).
