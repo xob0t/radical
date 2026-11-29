@@ -7,7 +7,7 @@
 // ("<path>/radical.exe" --game "<game dir>" -- %command%) and run as the Steam-launched game.
 //
 // Relative paths in --game, --work, --schemas, --dump-icalls, RADICAL_INPUT_SCRIPT,
-// RADICAL_RENDER_PROBE_DIR and RADICAL_AUDIO=wav:<path> are resolved against the directory
+// RADICAL_RENDER_PROBE_DIR, RADICAL_AUDIO=wav:<path> and RADICAL_TEST_CALLS are resolved against the directory
 // radical was launched from, before it changes directory.
 //
 // Runs with the working directory set to <work>/run (default work/ next to build/), writes
@@ -364,6 +364,7 @@ int wmain(int argc, wchar_t** argv) {
     absolutize_env(L"RADICAL_INPUT_SCRIPT");
     absolutize_env(L"RADICAL_RENDER_PROBE_DIR");
     absolutize_env(L"RADICAL_AUDIO", L"wav:");
+    absolutize_env(L"RADICAL_TEST_CALLS");
     CreateDirectoryW(work_dir.c_str(), nullptr);
     CreateDirectoryW(run_dir.c_str(), nullptr);
     CreateDirectoryW(sandbox_dir.c_str(), nullptr);
