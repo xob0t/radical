@@ -2,6 +2,11 @@
 
 namespace radical::gfx {
 
+Counters& counters() {
+    static Counters c;
+    return c;
+}
+
 size_t format_bytes(Format f) {
     switch (f) {
         case Format::R8: return 1;

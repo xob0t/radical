@@ -1,11 +1,14 @@
-// Mesh: channels and submeshes set from scripts, uploaded as one interleaved vertex stream.
+// Mesh: channels and submeshes set from scripts, held as shared immutable blobs (objects.h),
+// drawn from the shared geometry pool with one vertex stream per channel.
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <new>
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "render/geometry_pool.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 
@@ -13,7 +16,282 @@ namespace radical::render {
 
 namespace {
 
-gfx::Semantic channel_semantic(int ch, uint8_t& index) {
+// --- blobs -------------------------------------------------------------------------------------
+
+uint32_t gpu_stride(const MeshBlob* b) { return mesh_gpu_stride(b); }
+
+uint32_t hash_blob(uint8_t kind, gfx::AttribFormat format, uint8_t dim, const uint8_t* data, size_t size) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t(kind) << 16 | uint64_t(format) << 8 | dim) ^ (uint64_t(size) << 24);
+    auto mix = [&](uint64_t w) {
+        h = (h ^ w) * 0xff51afd7ed558ccdull;
+        h ^= h >> 32;
+    };
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, data + i, 8);
+        mix(w);
+    }
+    if (i < size) {
+        uint64_t w = 0;
+        std::memcpy(&w, data + i, size - i);
+        mix(w ^ 0x5bd1e995);
+    }
+    h *= 0xc4ceb9fe1a85ec53ull;
+    return uint32_t(h ^ (h >> 29));
+}
+
+// The intern table: open addressing with linear probing, power-of-two size, at most 70% full.
+struct BlobTable {
+    std::vector<MeshBlob*> slots;
+    size_t used = 0;
+
+    size_t mask() const { return slots.size() - 1; }
+    void grow() {
+        std::vector<MeshBlob*> old;
+        old.swap(slots);
+        slots.assign(old.empty() ? 1024 : old.size() * 2, nullptr);
+        for (MeshBlob* b : old)
+            if (b) place(b);
+    }
+    void place(MeshBlob* b) {
+        size_t i = b->hash & mask();
+        while (slots[i]) i = (i + 1) & mask();
+        slots[i] = b;
+    }
+    MeshBlob* find_or_add(uint8_t kind, gfx::AttribFormat format, uint8_t dim, const uint8_t* data, size_t size) {
+        if ((used + 1) * 10 > slots.size() * 7) grow();
+        uint32_t h = hash_blob(kind, format, dim, data, size);
+        size_t i = h & mask();
+        for (; slots[i]; i = (i + 1) & mask()) {
+            MeshBlob* b = slots[i];
+            if (b->hash == h && b->kind == kind && b->format == format && b->dim == dim && b->size == size &&
+                (size == 0 || std::memcmp(b->data(), data, size) == 0))
+                return b;
+        }
+        void* mem = ::operator new(sizeof(MeshBlob) + size);
+        auto* b = new (mem) MeshBlob();
+        b->size = uint32_t(size);
+        b->hash = h;
+        b->format = format;
+        b->dim = dim;
+        b->kind = kind;
+        b->flags = MeshBlob::kInterned;
+        if (size) std::memcpy(const_cast<uint8_t*>(b->data()), data, size);
+        slots[i] = b;
+        used++;
+        return b;
+    }
+    void remove(MeshBlob* b) {
+        size_t i = b->hash & mask();
+        while (slots[i] != b) i = (i + 1) & mask();
+        // Backward-shift deletion keeps every probe chain unbroken without tombstones.
+        for (size_t j = (i + 1) & mask(); slots[j]; j = (j + 1) & mask()) {
+            size_t home = slots[j]->hash & mask();
+            // slots[j] may move to i if i lies cyclically in [home, j).
+            if (((j - home) & mask()) >= ((j - i) & mask())) {
+                slots[i] = slots[j];
+                i = j;
+            }
+        }
+        slots[i] = nullptr;
+        used--;
+    }
+};
+
+BlobTable& blob_table() {
+    static BlobTable* t = new BlobTable();  // never destroyed: meshes may outlive static teardown
+    return *t;
+}
+
+MeshBlob* make_blob(uint8_t kind, gfx::AttribFormat format, int dim, const void* data, size_t size) {
+    MeshBlob* b = blob_table().find_or_add(kind, format, uint8_t(dim), static_cast<const uint8_t*>(data), size);
+    b->refs++;
+    return b;
+}
+
+
+size_t gpu_index_count(const MeshBlob* b) {
+    size_t n = b->count();
+    return b->topology() == 2 ? n / 4 * 6 : n;  // quads: two triangles each
+}
+
+size_t gpu_bytes(const MeshBlob* b) {
+    if (b->kind == MeshBlob::Vertex) return size_t(b->count()) * gpu_stride(b);
+    return gpu_index_count(b) * gfx::attrib_format_bytes(b->format);
+}
+
+gfx::BufferKind gpu_kind(const MeshBlob* b) {
+    return b->kind == MeshBlob::Vertex ? gfx::BufferKind::Vertex : gfx::BufferKind::Index;
+}
+
+void unref(MeshBlob* b) {
+    if (!b || --b->refs) return;
+    if (b->flags & MeshBlob::kInterned) blob_table().remove(b);
+    if (b->flags & MeshBlob::kUploaded) {
+        geometry::Span s;
+        s.page = b->gpu_page;
+        s.offset = b->gpu_offset;
+        geometry::release(gpu_kind(b), s, gpu_bytes(b));
+    }
+    b->~MeshBlob();
+    ::operator delete(b);
+}
+
+// Writes src's data, as the device reads it, into target's own span. Vertex elements are padded
+// to 4 bytes; quads become triangles.
+bool upload_from(MeshBlob* target, const MeshBlob* src) {
+    if (target->flags & MeshBlob::kUploaded) return true;
+    if (src->flags & MeshBlob::kNoCpuData) return false;
+    size_t bytes = gpu_bytes(src);
+    if (!bytes) return false;
+    const uint8_t* data = src->data();
+    std::vector<uint8_t> staged;
+    if (src->kind == MeshBlob::Vertex && gpu_stride(src) != src->element_bytes()) {
+        size_t es = src->element_bytes(), st = gpu_stride(src);
+        staged.assign(bytes, 0);
+        for (uint32_t v = 0; v < src->count(); v++) std::memcpy(&staged[v * st], data + v * es, es);
+        data = staged.data();
+    } else if (src->kind != MeshBlob::Vertex && src->topology() == 2) {
+        size_t is = gfx::attrib_format_bytes(src->format);
+        staged.resize(bytes);
+        size_t o = 0;
+        for (size_t q = 0; q + 3 < src->count(); q += 4)
+            for (size_t k : {0, 1, 2, 0, 2, 3}) {
+                std::memcpy(&staged[o], data + (q + k) * is, is);
+                o += is;
+            }
+        data = staged.data();
+    }
+    geometry::Span s;
+    if (!geometry::alloc(gpu_kind(src), data, bytes, s)) return false;
+    target->gpu_page = s.page;
+    target->gpu_offset = s.offset;
+    target->flags |= MeshBlob::kUploaded;
+    return true;
+}
+
+bool upload(MeshBlob* b) { return upload_from(b, b); }
+
+// A header-only blob of the mesh's own, holding a device copy of src: what a mesh keeps of a
+// channel once its CPU data is gone. Null if there's no device copy to be had.
+MeshBlob* gpu_only_copy(const MeshBlob* src) {
+    void* mem = ::operator new(sizeof(MeshBlob));
+    auto* b = new (mem) MeshBlob();
+    b->refs = 1;
+    b->size = src->size;
+    b->format = src->format;
+    b->dim = src->dim;
+    b->kind = src->kind;
+    b->flags = MeshBlob::kNoCpuData;
+    if (src->size && !upload_from(b, src)) {
+        unref(b);
+        return nullptr;
+    }
+    return b;
+}
+
+uint32_t index_at(const MeshBlob* b, size_t i) {
+    if (b->format == gfx::AttribFormat::UInt32) {
+        uint32_t v;
+        std::memcpy(&v, b->data() + i * 4, 4);
+        return v;
+    }
+    uint16_t v;
+    std::memcpy(&v, b->data() + i * 2, 2);
+    return v;
+}
+
+// --- format conversion (GetAllocArrayFromChannel) ----------------------------------------------
+
+float half_to_float(uint16_t h) {
+    uint32_t sign = uint32_t(h >> 15) << 31, exp = (h >> 10) & 31, man = h & 1023, bits;
+    if (exp == 0) {
+        if (!man) bits = sign;
+        else {
+            exp = 113;
+            while (!(man & 1024)) {
+                man <<= 1;
+                exp--;
+            }
+            bits = sign | (exp << 23) | ((man & 1023) << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (man << 13);
+    } else {
+        bits = sign | ((exp + 112) << 23) | (man << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+uint16_t float_to_half(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000;
+    int exp = int((x >> 23) & 255) - 112;
+    uint32_t man = x & 0x7fffff;
+    if (((x >> 23) & 255) == 255) return uint16_t(sign | 0x7c00 | (man ? 0x200 : 0));
+    if (exp <= 0) {
+        if (exp < -10) return uint16_t(sign);
+        man |= 0x800000;
+        uint32_t shift = uint32_t(14 - exp);
+        uint32_t r = man >> shift;
+        if ((man >> (shift - 1)) & 1) r++;
+        return uint16_t(sign | r);
+    }
+    if (exp >= 31) return uint16_t(sign | 0x7c00);
+    uint32_t r = sign | (uint32_t(exp) << 10) | (man >> 13);
+    if (man & 0x1000) r++;  // round half up (to nearest)
+    return uint16_t(r);
+}
+
+float read_component(gfx::AttribFormat f, const uint8_t* p) {
+    switch (f) {
+        case gfx::AttribFormat::Float32: { float v; std::memcpy(&v, p, 4); return v; }
+        case gfx::AttribFormat::Float16: { uint16_t v; std::memcpy(&v, p, 2); return half_to_float(v); }
+        case gfx::AttribFormat::UNorm8: return float(p[0]) / 255.0f;
+        case gfx::AttribFormat::SNorm8: return std::max(float(int8_t(p[0])) / 127.0f, -1.0f);
+        case gfx::AttribFormat::UNorm16: { uint16_t v; std::memcpy(&v, p, 2); return float(v) / 65535.0f; }
+        case gfx::AttribFormat::SNorm16: { int16_t v; std::memcpy(&v, p, 2); return std::max(float(v) / 32767.0f, -1.0f); }
+        case gfx::AttribFormat::UInt8: return float(p[0]);
+        case gfx::AttribFormat::SInt8: return float(int8_t(p[0]));
+        case gfx::AttribFormat::UInt16: { uint16_t v; std::memcpy(&v, p, 2); return float(v); }
+        case gfx::AttribFormat::SInt16: { int16_t v; std::memcpy(&v, p, 2); return float(v); }
+        case gfx::AttribFormat::UInt32: { uint32_t v; std::memcpy(&v, p, 4); return float(v); }
+        case gfx::AttribFormat::SInt32: { int32_t v; std::memcpy(&v, p, 4); return float(v); }
+    }
+    return 0;
+}
+
+void write_component(gfx::AttribFormat f, float v, uint8_t* p) {
+    auto norm = [&](float lo, float hi, float scale) { return std::lround(std::clamp(v, lo, hi) * scale); };
+    switch (f) {
+        case gfx::AttribFormat::Float32: std::memcpy(p, &v, 4); return;
+        case gfx::AttribFormat::Float16: { uint16_t h = float_to_half(v); std::memcpy(p, &h, 2); return; }
+        case gfx::AttribFormat::UNorm8: p[0] = uint8_t(norm(0, 1, 255)); return;
+        case gfx::AttribFormat::SNorm8: p[0] = uint8_t(int8_t(norm(-1, 1, 127))); return;
+        case gfx::AttribFormat::UNorm16: { uint16_t x = uint16_t(norm(0, 1, 65535)); std::memcpy(p, &x, 2); return; }
+        case gfx::AttribFormat::SNorm16: { int16_t x = int16_t(norm(-1, 1, 32767)); std::memcpy(p, &x, 2); return; }
+        case gfx::AttribFormat::UInt8: p[0] = uint8_t(v); return;
+        case gfx::AttribFormat::SInt8: p[0] = uint8_t(int8_t(v)); return;
+        case gfx::AttribFormat::UInt16: { uint16_t x = uint16_t(v); std::memcpy(p, &x, 2); return; }
+        case gfx::AttribFormat::SInt16: { int16_t x = int16_t(v); std::memcpy(p, &x, 2); return; }
+        case gfx::AttribFormat::UInt32: { uint32_t x = uint32_t(v); std::memcpy(p, &x, 4); return; }
+        case gfx::AttribFormat::SInt32: { int32_t x = int32_t(v); std::memcpy(p, &x, 4); return; }
+    }
+}
+
+// --- geometry helpers ----------------------------------------------------------------------------
+
+gfx::Semantic channel_semantic(int ch, uint8_t& index) { return mesh_channel_semantic(ch, index); }
+
+}  // namespace
+
+uint32_t mesh_gpu_stride(const MeshBlob* b) { return uint32_t((b->element_bytes() + 3) & ~size_t(3)); }
+
+gfx::Semantic mesh_channel_semantic(int ch, uint8_t& index) {
     index = 0;
     switch (ch) {
         case 0: return gfx::Semantic::Position;
@@ -27,30 +305,34 @@ gfx::Semantic channel_semantic(int ch, uint8_t& index) {
     return gfx::Semantic::TexCoord;
 }
 
-size_t element_size(const Mesh::Channel& c) { return gfx::attrib_format_bytes(c.format) * size_t(c.dim); }
+namespace {
 
-bool read_position(const Mesh& m, uint32_t i, Vector3& p) {
-    const Mesh::Channel& c = m.channels[0];
-    if (!c.present || c.format != gfx::AttribFormat::Float32 || c.dim < 2 || i >= uint32_t(m.vertex_count)) return false;
-    const float* f = reinterpret_cast<const float*>(c.data.data() + size_t(i) * element_size(c));
-    p = {f[0], f[1], c.dim > 2 ? f[2] : 0.0f};
+bool read_position(const MeshBlob* pos, int vertex_count, uint32_t i, Vector3& p) {
+    if (!pos || (pos->flags & MeshBlob::kNoCpuData) || pos->format != gfx::AttribFormat::Float32 || pos->dim < 2 ||
+        i >= uint32_t(vertex_count))
+        return false;
+    const float* f = reinterpret_cast<const float*>(pos->data() + size_t(i) * pos->element_bytes());
+    p = {f[0], f[1], pos->dim > 2 ? f[2] : 0.0f};
     return true;
 }
 
-void bounds_of(const Mesh& m, const std::vector<uint32_t>* idx, int base, Vector3& center, Vector3& extents) {
+// Bounds of the vertices a submesh's indices reference (idx null: of every vertex).
+void bounds_of(const MeshBlob* pos, int vertex_count, const MeshBlob* idx, int base, Vector3& center, Vector3& extents) {
     Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
     bool any = false;
     auto add = [&](uint32_t i) {
         Vector3 p;
-        if (!read_position(m, i, p)) return;
+        if (!read_position(pos, vertex_count, i, p)) return;
         any = true;
         lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
         hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
     };
-    if (idx)
-        for (uint32_t i : *idx) add(uint32_t(int64_t(i) + base));
-    else
-        for (int i = 0; i < m.vertex_count; i++) add(uint32_t(i));
+    if (idx) {
+        if (!(idx->flags & MeshBlob::kNoCpuData))
+            for (uint32_t k = 0; k < idx->count(); k++) add(uint32_t(int64_t(index_at(idx, k)) + base));
+    } else {
+        for (int i = 0; i < vertex_count; i++) add(uint32_t(i));
+    }
     if (!any) {
         center = extents = {0, 0, 0};
         return;
@@ -59,78 +341,278 @@ void bounds_of(const Mesh& m, const std::vector<uint32_t>* idx, int base, Vector
     extents = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
 }
 
+int popcount16(uint32_t v) { return __builtin_popcount(v & 0xffffu); }
+
 }  // namespace
 
-void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t* data, int count) {
-    if (ch < 0 || ch >= 14) return;
-    Channel& c = channels[ch];
+MeshBlobStats mesh_blob_stats() {
+    MeshBlobStats s;
+    const BlobTable& t = blob_table();
+    s.heap.add(t.slots.capacity() * sizeof(MeshBlob*));
+    for (const MeshBlob* b : t.slots) {
+        if (!b) continue;
+        s.blobs++;
+        s.data_bytes += b->size;
+        if (b->flags & MeshBlob::kUploaded) s.uploaded++;
+        s.heap.add(sizeof(MeshBlob) + b->size);
+    }
+    return s;
+}
+
+// --- Mesh: storage -------------------------------------------------------------------------------
+
+Mesh::~Mesh() {
+    MeshBlob* all[kChannels];
+    gather(all);
+    for (MeshBlob* b : all) unref(b);
+    for (int i = 0; i < submesh_count_; i++) unref(sub(i)->indices);
+    delete extra_;
+}
+
+MeshBlob* const* Mesh::channel_slot(int ch) const {
+    if (!has_channel(ch)) return nullptr;
+    int k = popcount16(channel_mask_ & ((1u << ch) - 1));
+    return k < 3 ? &channels_[k] : &extra_->channels[size_t(k - 3)];
+}
+
+const MeshBlob* Mesh::channel(int ch) const {
+    MeshBlob* const* s = channel_slot(ch);
+    return s ? *s : nullptr;
+}
+
+void Mesh::gather(MeshBlob* out[kChannels]) const {
+    for (int ch = 0; ch < kChannels; ch++) {
+        MeshBlob* const* s = channel_slot(ch);
+        out[ch] = s ? *s : nullptr;
+    }
+}
+
+void Mesh::scatter(MeshBlob* const in[kChannels]) {
+    channel_mask_ = 0;
+    int k = 0;
+    if (extra_) extra_->channels.clear();
+    for (int ch = 0; ch < kChannels; ch++) {
+        if (!in[ch]) continue;
+        channel_mask_ |= uint16_t(1u << ch);
+        if (k < 3) channels_[k] = in[ch];
+        else extra().channels.push_back(in[ch]);
+        k++;
+    }
+    for (; k < 3; k++) channels_[k] = nullptr;
+    if (extra_ && extra_->channels.empty()) extra_->channels.shrink_to_fit();
+}
+
+Mesh::Extra& Mesh::extra() {
+    if (!extra_) extra_ = new Extra();
+    return *extra_;
+}
+
+Mesh::SubMesh* Mesh::sub(int i) {
+    if (i < 0 || i >= submesh_count_) return nullptr;
+    return i == 0 ? &sub0_ : &extra_->submeshes[size_t(i - 1)];
+}
+
+const Mesh::SubMesh* Mesh::sub(int i) const { return const_cast<Mesh*>(this)->sub(i); }
+
+serialize::ObjectHandle Mesh::source() const { return extra_ ? extra_->source : serialize::ObjectHandle(); }
+
+void Mesh::set_source(serialize::ObjectHandle h) { extra().source = h; }
+
+void Mesh::freeze_submesh_bounds() {
+    if (!submesh_count_ || (extra_ && !extra_->submesh_bounds.empty())) return;
+    std::vector<Bounds> b(static_cast<size_t>(submesh_count_));
+    for (int i = 0; i < submesh_count_; i++) submesh_bounds(i, b[size_t(i)].center, b[size_t(i)].extents);
+    extra().submesh_bounds = std::move(b);
+}
+
+void Mesh::submesh_bounds(int i, Vector3& c, Vector3& e) const {
+    c = e = {0, 0, 0};
+    const SubMesh* s = sub(i);
+    if (!s) return;
+    if (extra_ && !extra_->submesh_bounds.empty()) {
+        c = extra_->submesh_bounds[size_t(i)].center;
+        e = extra_->submesh_bounds[size_t(i)].extents;
+        return;
+    }
+    if (s->indices) bounds_of(channel(0), vertex_count_, s->indices, s->base_vertex, c, e);
+}
+
+// --- Mesh: Unity's API ---------------------------------------------------------------------------
+
+void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t* data, int count, bool recalc) {
+    if (ch < 0 || ch >= kChannels) return;
+    if (!readable) {
+        RWARN("mesh", "'%s': channel %d not set: the mesh isn't readable", name.c_str(), ch);
+        return;
+    }
+    MeshBlob* all[kChannels];
+    gather(all);
     if (count <= 0) {
         if (ch == 0) {
             clear(false);
+            if (recalc) recalculate_bounds();
             return;
         }
-        c = Channel();
-        vertices_dirty = true;
+        unref(all[ch]);
+        all[ch] = nullptr;
+        scatter(all);
         return;
     }
     if (ch == 0) {
-        if (count != vertex_count) {
+        // The positions change: submesh bounds that follow from them are kept as they are now
+        // unless they're recalculated below (Unity recalculates them only when asked).
+        if (!recalc) freeze_submesh_bounds();
+        if (count != vertex_count_) {
             // A new vertex count: other channels keep their data, cut or padded with zeros.
-            for (int k = 1; k < 14; k++)
-                if (channels[k].present) channels[k].data.resize(size_t(count) * element_size(channels[k]), 0);
-            vertex_count = count;
+            for (int k = 1; k < kChannels; k++) {
+                MeshBlob* b = all[k];
+                if (!b) continue;
+                std::vector<uint8_t> resized(size_t(count) * b->element_bytes(), 0);
+                std::memcpy(resized.data(), b->data(), std::min<size_t>(resized.size(), b->size));
+                all[k] = make_blob(MeshBlob::Vertex, b->format, b->dim, resized.data(), resized.size());
+                unref(b);
+            }
+            vertex_count_ = count;
         }
-    } else if (count != vertex_count) {
+    } else if (count != vertex_count_) {
         static int logged = 0;
         if (logged++ < 8)
             RWARN("mesh", "'%s': channel %d set with %d elements, but the mesh has %d vertices (ignored, as Unity does)",
-                  name.c_str(), ch, count, vertex_count);
+                  name.c_str(), ch, count, vertex_count_);
         return;
     }
-    c.present = true;
-    c.format = format;
-    c.dim = dim;
-    c.data.assign(data, data + size_t(count) * element_size(c));
-    vertices_dirty = true;
+    MeshBlob* b = make_blob(MeshBlob::Vertex, format, dim, data, size_t(count) * gfx::attrib_format_bytes(format) * size_t(dim));
+    unref(all[ch]);
+    all[ch] = b;
+    scatter(all);
+    if (ch == 0 && recalc) recalculate_bounds();
+}
+
+bool Mesh::get_channel(int ch, gfx::AttribFormat format, int dim, std::vector<uint8_t>& out) const {
+    out.clear();
+    if (!readable) return false;
+    const MeshBlob* b = channel(ch);
+    if (!b || !vertex_count_) return true;
+    size_t src_es = b->element_bytes(), src_cs = gfx::attrib_format_bytes(b->format);
+    size_t dst_cs = gfx::attrib_format_bytes(format), dst_es = dst_cs * size_t(dim);
+    out.assign(size_t(vertex_count_) * dst_es, 0);
+    if (b->format == format && b->dim == dim) {
+        std::memcpy(out.data(), b->data(), out.size());
+        return true;
+    }
+    for (int v = 0; v < vertex_count_; v++)
+        for (int c = 0; c < dim && c < b->dim; c++) {
+            const uint8_t* src = b->data() + size_t(v) * src_es + size_t(c) * src_cs;
+            uint8_t* dst = &out[size_t(v) * dst_es + size_t(c) * dst_cs];
+            if (b->format == format) std::memcpy(dst, src, dst_cs);
+            else write_component(format, read_component(b->format, src), dst);
+        }
+    return true;
+}
+
+void Mesh::set_submesh_count(int n) {
+    n = std::clamp(n, 0, 0xffff);
+    if (n == submesh_count_) return;
+    for (int i = n; i < submesh_count_; i++) unref(sub(i)->indices);
+    if (n == 0) sub0_ = SubMesh();
+    if (n > 1) {
+        extra().submeshes.resize(size_t(n - 1));
+    } else if (extra_) {
+        extra_->submeshes.clear();
+        extra_->submeshes.shrink_to_fit();
+    }
+    // Frozen submesh bounds (see freeze_submesh_bounds): new submeshes start at zero, as Unity's.
+    if (extra_ && !extra_->submesh_bounds.empty()) extra_->submesh_bounds.resize(size_t(n), Bounds{{0, 0, 0}, {0, 0, 0}});
+    submesh_count_ = uint16_t(n);
 }
 
 void Mesh::set_indices(int submesh, int topology, const uint32_t* idx, int count, bool calc_bounds, int base_vertex) {
-    for (int i = 0; i < count; i++)
-        if (int64_t(idx[i]) + base_vertex >= vertex_count || int64_t(idx[i]) + base_vertex < 0) {
+    if (!readable) {
+        RWARN("mesh", "'%s': indices not set: the mesh isn't readable", name.c_str());
+        return;
+    }
+    bool fits16 = true;
+    for (int i = 0; i < count; i++) {
+        if (int64_t(idx[i]) + base_vertex >= vertex_count_ || int64_t(idx[i]) + base_vertex < 0) {
             RWARN("mesh", "'%s': failed setting triangles: index %u references vertex %lld of %d", name.c_str(), idx[i],
-                  (long long)(int64_t(idx[i]) + base_vertex), vertex_count);
+                  (long long)(int64_t(idx[i]) + base_vertex), vertex_count_);
             return;
         }
-    if (submesh < 0) {
-        submeshes.resize(1);
-        submesh = 0;
-    } else if (size_t(submesh) >= submeshes.size()) {
-        submeshes.resize(size_t(submesh) + 1);
+        if (idx[i] > 0xffff) fits16 = false;
     }
-    SubMesh& s = submeshes[size_t(submesh)];
-    s.topology = topology;
-    s.indices.assign(idx, idx + count);
-    s.base_vertex = base_vertex;
-    bounds_of(*this, &s.indices, base_vertex, s.center, s.extents);
+    if (submesh < 0) {
+        set_submesh_count(1);
+        submesh = 0;
+    } else if (submesh >= submesh_count_) {
+        set_submesh_count(submesh + 1);
+    }
+    MeshBlob* b;
+    uint8_t kind = uint8_t(MeshBlob::Indices + topology);
+    if (fits16) {
+        std::vector<uint16_t> v(idx, idx + count);
+        b = make_blob(kind, gfx::AttribFormat::UInt16, 1, v.data(), v.size() * 2);
+    } else {
+        b = make_blob(kind, gfx::AttribFormat::UInt32, 1, idx, size_t(count) * 4);
+    }
+    SubMesh* s = sub(submesh);
+    unref(s->indices);
+    s->indices = b;
+    s->topology = uint8_t(topology);
+    s->base_vertex = base_vertex;
+    if (extra_ && !extra_->submesh_bounds.empty()) {
+        Bounds& sb = extra_->submesh_bounds[size_t(submesh)];
+        bounds_of(channel(0), vertex_count_, b, base_vertex, sb.center, sb.extents);
+    }
     if (calc_bounds) recalculate_bounds();
-    indices_dirty = true;
+}
+
+bool Mesh::get_indices(int submesh, bool apply_base_vertex, std::vector<uint32_t>& out) const {
+    out.clear();
+    if (!readable) return false;
+    const SubMesh* s = sub(submesh);
+    if (!s || !s->indices) return s != nullptr;
+    out.resize(s->indices->count());
+    for (size_t i = 0; i < out.size(); i++)
+        out[i] = index_at(s->indices, i) + (apply_base_vertex ? uint32_t(s->base_vertex) : 0u);
+    return true;
+}
+
+const MeshBlob* Mesh::indices(int submesh) const {
+    const SubMesh* s = sub(submesh);
+    return s ? s->indices : nullptr;
+}
+
+int Mesh::topology(int submesh) const {
+    const SubMesh* s = sub(submesh);
+    return s ? s->topology : 0;
+}
+
+int32_t Mesh::base_vertex(int submesh) const {
+    const SubMesh* s = sub(submesh);
+    return s ? s->base_vertex : 0;
 }
 
 void Mesh::recalculate_bounds() {
-    if (submeshes.empty()) {
-        bounds_of(*this, nullptr, 0, center, extents);
+    if (!readable) {
+        RWARN("mesh", "'%s': bounds not recalculated: the mesh isn't readable", name.c_str());
+        return;
+    }
+    if (extra_) extra_->submesh_bounds.clear();  // they follow from the data again
+    const MeshBlob* pos = channel(0);
+    if (!submesh_count_) {
+        bounds_of(pos, vertex_count_, nullptr, 0, center, extents);
         return;
     }
     Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
     bool any = false;
-    for (SubMesh& s : submeshes) {
-        bounds_of(*this, &s.indices, s.base_vertex, s.center, s.extents);
-        if (s.indices.empty()) continue;
+    for (int i = 0; i < submesh_count_; i++) {
+        const SubMesh* s = sub(i);
+        if (!s->indices || !s->indices->count()) continue;
+        Vector3 c, e;
+        bounds_of(pos, vertex_count_, s->indices, s->base_vertex, c, e);
         any = true;
-        lo = {std::min(lo.x, s.center.x - s.extents.x), std::min(lo.y, s.center.y - s.extents.y),
-              std::min(lo.z, s.center.z - s.extents.z)};
-        hi = {std::max(hi.x, s.center.x + s.extents.x), std::max(hi.y, s.center.y + s.extents.y),
-              std::max(hi.z, s.center.z + s.extents.z)};
+        lo = {std::min(lo.x, c.x - e.x), std::min(lo.y, c.y - e.y), std::min(lo.z, c.z - e.z)};
+        hi = {std::max(hi.x, c.x + e.x), std::max(hi.y, c.y + e.y), std::max(hi.z, c.z + e.z)};
     }
     if (!any) {
         center = extents = {0, 0, 0};
@@ -141,15 +623,23 @@ void Mesh::recalculate_bounds() {
 }
 
 void Mesh::recalculate_normals() {
-    if (vertex_count <= 0) return;
-    std::vector<float> n(size_t(vertex_count) * 3, 0.0f);
-    for (const SubMesh& s : submeshes) {
-        if (s.topology != 0) continue;
-        for (size_t i = 0; i + 2 < s.indices.size(); i += 3) {
-            uint32_t a = s.indices[i] + uint32_t(s.base_vertex), b = s.indices[i + 1] + uint32_t(s.base_vertex),
-                     c = s.indices[i + 2] + uint32_t(s.base_vertex);
+    if (vertex_count_ <= 0) return;
+    if (!readable) {
+        RWARN("mesh", "'%s': normals not recalculated: the mesh isn't readable", name.c_str());
+        return;
+    }
+    const MeshBlob* pos = channel(0);
+    std::vector<float> n(size_t(vertex_count_) * 3, 0.0f);
+    for (int si = 0; si < submesh_count_; si++) {
+        const SubMesh* s = sub(si);
+        if (s->topology != 0 || !s->indices) continue;
+        for (size_t i = 0; i + 2 < s->indices->count(); i += 3) {
+            uint32_t a = index_at(s->indices, i) + uint32_t(s->base_vertex), b = index_at(s->indices, i + 1) + uint32_t(s->base_vertex),
+                     c = index_at(s->indices, i + 2) + uint32_t(s->base_vertex);
             Vector3 pa, pb, pc;
-            if (!read_position(*this, a, pa) || !read_position(*this, b, pb) || !read_position(*this, c, pc)) continue;
+            if (!read_position(pos, vertex_count_, a, pa) || !read_position(pos, vertex_count_, b, pb) ||
+                !read_position(pos, vertex_count_, c, pc))
+                continue;
             Vector3 u{pb.x - pa.x, pb.y - pa.y, pb.z - pa.z}, v{pc.x - pa.x, pc.y - pa.y, pc.z - pa.z};
             Vector3 f{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
             float len = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
@@ -161,7 +651,7 @@ void Mesh::recalculate_normals() {
             }
         }
     }
-    for (int i = 0; i < vertex_count; i++) {
+    for (int i = 0; i < vertex_count_; i++) {
         float* p = &n[size_t(i) * 3];
         float len = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
         if (len > 0) {
@@ -170,87 +660,131 @@ void Mesh::recalculate_normals() {
             p[2] /= len;
         }
     }
-    set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(n.data()), vertex_count);
+    set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(n.data()), vertex_count_);
 }
 
 void Mesh::clear(bool keep_layout) {
-    for (Channel& c : channels) {
-        if (keep_layout) c.data.clear();
-        else c = Channel();
+    MeshBlob* all[kChannels];
+    gather(all);
+    for (MeshBlob*& b : all) {
+        if (!b) continue;
+        MeshBlob* old = b;
+        // Clear(true) keeps each channel's format and dimension, with no vertices.
+        b = keep_layout ? make_blob(MeshBlob::Vertex, old->format, old->dim, nullptr, 0) : nullptr;
+        unref(old);
     }
-    vertex_count = 0;
-    submeshes.clear();
+    scatter(all);
+    vertex_count_ = 0;
+    set_submesh_count(0);
+    if (extra_) {
+        extra_->submesh_bounds.clear();
+        extra_->submesh_bounds.shrink_to_fit();
+    }
     center = extents = {0, 0, 0};
-    vertices_dirty = indices_dirty = true;
 }
 
-bool Mesh::upload() {
-    gfx::Device* dev = device();
-    if (!dev || vertex_count <= 0 || !channels[0].present) return false;
-    if (vertices_dirty) {
-        vertices_dirty = false;
-        attribs.clear();
-        uint32_t offset = 0;
-        for (int ch = 0; ch < 14; ch++) {
-            const Channel& c = channels[ch];
-            if (!c.present) continue;
-            gfx::VertexAttrib a;
-            a.semantic = channel_semantic(ch, a.index);
-            a.format = c.format;
-            a.dim = uint8_t(c.dim);
-            a.offset = uint16_t(offset);
-            attribs.push_back(a);
-            offset += uint32_t((element_size(c) + 3) & ~size_t(3));
-        }
-        stride = offset;
-        std::vector<uint8_t> vtx(size_t(stride) * vertex_count, 0);
-        size_t ai = 0;
-        for (int ch = 0; ch < 14; ch++) {
-            const Channel& c = channels[ch];
-            if (!c.present) continue;
-            size_t es = element_size(c);
-            for (int v = 0; v < vertex_count; v++)
-                std::memcpy(&vtx[size_t(v) * stride + attribs[ai].offset], &c.data[size_t(v) * es], es);
-            ai++;
-        }
-        if (!vb || vb->size < vtx.size()) vb = dev->create_buffer(gfx::BufferKind::Vertex, vtx.size(), vtx.data());
-        else dev->update_buffer(vb.get(), vtx.data(), vtx.size());
+bool Mesh::drop_cpu_data() {
+    // Every device copy first; the CPU data goes only once all of them exist.
+    MeshBlob* all[kChannels];
+    gather(all);
+    MeshBlob* copies[kChannels] = {};
+    std::vector<MeshBlob*> index_copies(size_t(submesh_count_), nullptr);
+    bool ok = true;
+    for (int ch = 0; ch < kChannels && ok; ch++)
+        if (all[ch]) ok = (copies[ch] = gpu_only_copy(all[ch])) != nullptr;
+    for (int i = 0; i < submesh_count_ && ok; i++)
+        if (sub(i)->indices) ok = (index_copies[size_t(i)] = gpu_only_copy(sub(i)->indices)) != nullptr;
+    if (!ok) {
+        for (MeshBlob* b : copies) unref(b);
+        for (MeshBlob* b : index_copies) unref(b);
+        return false;
     }
-    if (indices_dirty) {
-        indices_dirty = false;
-        index32 = vertex_count > 65536;
-        std::vector<uint32_t> all;
-        for (SubMesh& s : submeshes) {
-            s.first_index = uint32_t(all.size());
-            if (s.topology == 2) {  // quads: two triangles each
-                for (size_t i = 0; i + 3 < s.indices.size(); i += 4) {
-                    const uint32_t* q = &s.indices[i];
-                    for (uint32_t k : {q[0], q[1], q[2], q[0], q[2], q[3]}) all.push_back(k);
-                }
-            } else {
-                all.insert(all.end(), s.indices.begin(), s.indices.end());
-            }
-            s.index_count = uint32_t(all.size()) - s.first_index;
-            for (uint32_t i : s.indices)
-                if (int64_t(i) + s.base_vertex > 65535) index32 = true;
-        }
-        if (!all.empty()) {
-            std::vector<uint8_t> bytes;
-            if (index32) {
-                bytes.resize(all.size() * 4);
-                std::memcpy(bytes.data(), all.data(), bytes.size());
-            } else {
-                bytes.resize(all.size() * 2);
-                for (size_t i = 0; i < all.size(); i++) {
-                    uint16_t v = uint16_t(all[i]);
-                    std::memcpy(&bytes[i * 2], &v, 2);
-                }
-            }
-            if (!ib || ib->size < bytes.size()) ib = dev->create_buffer(gfx::BufferKind::Index, bytes.size(), bytes.data());
-            else dev->update_buffer(ib.get(), bytes.data(), bytes.size());
-        }
+    freeze_submesh_bounds();
+    for (int ch = 0; ch < kChannels; ch++) {
+        unref(all[ch]);
+        all[ch] = copies[ch];
     }
-    return vb != nullptr;
+    scatter(all);
+    for (int i = 0; i < submesh_count_; i++) {
+        SubMesh* s = sub(i);
+        unref(s->indices);
+        s->indices = index_copies[size_t(i)];
+    }
+    return true;
+}
+
+void Mesh::upload_mesh_data(bool no_longer_readable) {
+    if (!readable) return;
+    if (no_longer_readable) {
+        // Unity frees the CPU data once the device has it. Without a device copy the data stays,
+        // and so does readability.
+        if (drop_cpu_data()) readable = false;
+        else RWARN("mesh", "'%s': UploadMeshData: no device copy could be made; the mesh keeps its data", name.c_str());
+        return;
+    }
+    for (int ch = 0; ch < kChannels; ch++)
+        if (MeshBlob* const* s = channel_slot(ch))
+            if ((*s)->size) upload(*s);
+    for (int i = 0; i < submesh_count_; i++)
+        if (sub(i)->indices && sub(i)->indices->size) upload(sub(i)->indices);
+}
+
+bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels]) {
+    if (vertex_count_ <= 0 || !has_channel(0) || !device()) return false;
+    SubMesh* s = sub(submesh);
+    if (!s || !s->indices || !gpu_index_count(s->indices) || !upload(s->indices)) return false;
+    int n = 0;
+    for (int ch = 0; ch < kChannels; ch++) {
+        MeshBlob* const* slot = channel_slot(ch);
+        if (!slot) continue;
+        MeshBlob* b = *slot;
+        if (!b->size) continue;
+        if (!upload(b)) return false;
+        gfx::VertexAttrib& a = attribs[n];
+        a.semantic = channel_semantic(ch, a.index);
+        a.format = b->format;
+        a.dim = b->dim;
+        a.stream = uint8_t(n);
+        a.offset = 0;
+        c.streams[n] = {geometry::buffer(gfx::BufferKind::Vertex, b->gpu_page), gpu_stride(b), b->gpu_offset};
+        n++;
+    }
+    c.attribs = attribs;
+    c.attrib_count = n;
+    c.stream_count = n;
+    const MeshBlob* ib = s->indices;
+    c.index_buffer = geometry::buffer(gfx::BufferKind::Index, ib->gpu_page);
+    c.index32 = ib->format == gfx::AttribFormat::UInt32;
+    c.index_count = uint32_t(gpu_index_count(ib));
+    c.first_index = ib->gpu_offset / uint32_t(gfx::attrib_format_bytes(ib->format));
+    c.base_vertex = s->base_vertex;
+    switch (s->topology) {
+        case 3: c.topology = gfx::Topology::Lines; break;
+        case 4: c.topology = gfx::Topology::LineStrip; break;
+        case 5: c.topology = gfx::Topology::Points; break;
+        default: c.topology = gfx::Topology::Triangles;
+    }
+    return true;
+}
+
+HeapBytes Mesh::native_bytes() const {
+    HeapBytes h;
+    h.add(sizeof(Mesh));
+    h.add(string_heap_bytes(name));
+    if (extra_) {
+        h.add(sizeof(Extra));
+        h.add(extra_->channels.capacity() * sizeof(MeshBlob*));
+        h.add(extra_->submeshes.capacity() * sizeof(SubMesh));
+        h.add(extra_->submesh_bounds.capacity() * sizeof(Bounds));
+    }
+    // Device-only copies belong to this mesh alone.
+    for (int ch = 0; ch < kChannels; ch++)
+        if (const MeshBlob* b = channel(ch))
+            if (!(b->flags & MeshBlob::kInterned)) h.add(sizeof(MeshBlob));
+    for (int i = 0; i < submesh_count_; i++)
+        if (const MeshBlob* b = sub(i)->indices)
+            if (!(b->flags & MeshBlob::kInterned)) h.add(sizeof(MeshBlob));
+    return h;
 }
 
 namespace {
@@ -259,7 +793,7 @@ namespace {
 Object* load_mesh(serialize::ObjectHandle h) {
     auto* m = new Mesh();
     m->name = assets::db().object_name(h);
-    m->source = h;
+    m->set_source(h);
     m->managed_class = render_classes().mesh;
     RWARN("mesh", "mesh asset '%s' loaded without geometry (serialized meshes are not decoded yet)", m->name.c_str());
     return m;

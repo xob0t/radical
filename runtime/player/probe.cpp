@@ -14,13 +14,27 @@
 //   settings   Time, QualitySettings and Application values from globalgamemanagers
 //   prefs      PlayerPrefs set, Save, reload from the file, get, HasKey, type mismatch
 //   fields     every MonoBehaviour in the data loaded, its managed fields read
+//   batching   when draws may merge: the DXBC transform check on synthetic programs (accepted
+//              and refused shapes), T2D's own and FXC-compiled ones, and the system values
+//              (SV_VertexID, SV_InstanceID, SV_PrimitiveID) that forbid batching
+//   png        LoadImage's PNG decoding against stb_image byte for byte, on synthetic PNGs of
+//              every kind (palette, gray 1-16 bit, gray+alpha, RGB, RGBA, tRNS, Adam7)
+//   mesh       the native Mesh: channels, formats, sharing, bounds, submeshes, Clear,
+//              UploadMeshData (called directly: the game's metadata has no Mesh getters)
+#ifdef _WIN32
+#include <windows.h>
+#include <d3dcommon.h>
+#endif
+
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <sstream>
+#include <thread>
 
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
@@ -33,6 +47,12 @@
 #include "player/player.h"
 #include "player/report.h"
 #include "player/test_calls.h"
+#include "render/dxbc_scan.h"
+#include "render/geometry_pool.h"
+#include "render/image.h"
+#include "render/material.h"
+#include "render/renderer.h"
+#include "render/objects.h"
 #include "scripting/managed.h"
 
 namespace radical::player {
@@ -478,6 +498,554 @@ static void probe_input() {
 }
 
 
+// The native Mesh against Unity's semantics, directly (T2D's metadata keeps only the Mesh
+// icalls it uses, so the getters can't be reached through managed code here).
+void probe_mesh() {
+    using render::Mesh;
+    using render::MeshBlob;
+    using gfx::AttribFormat;
+    const size_t blobs_before = render::mesh_blob_stats().blobs;
+    const float pos[12] = {1, 1, 0, 1, -1, 0, -1, 1, 0, -1, -1, 0};
+    const float uv[8] = {1, 1, 1, 0, 0, 1, 0, 0};
+    const uint32_t tri[6] = {0, 1, 2, 2, 1, 3};
+    auto bytes = [](const void* p) { return static_cast<const uint8_t*>(p); };
+    auto floats = [](const std::vector<uint8_t>& v) {
+        std::vector<float> f(v.size() / 4);
+        std::memcpy(f.data(), v.data(), f.size() * 4);
+        return f;
+    };
+
+    auto* a = new Mesh();
+    check(a->vertex_count() == 0 && a->submesh_count() == 0 && !a->has_channel(0), "mesh: a new mesh is empty");
+    a->set_channel(0, AttribFormat::Float32, 3, bytes(pos), 4, true);
+    a->set_channel(4, AttribFormat::Float32, 2, bytes(uv), 4);
+    a->set_indices(-1, 0, tri, 6, true, 0);
+    check(a->vertex_count() == 4 && a->has_channel(0) && a->has_channel(4) && !a->has_channel(1) && a->submesh_count() == 1,
+          "mesh: vertices, uv and triangles set (4 vertices, 1 submesh)");
+    check(a->center.x == 0 && a->center.y == 0 && a->extents.x == 1 && a->extents.y == 1 && a->extents.z == 0,
+          "mesh: bounds recalculated from the vertices");
+    std::vector<uint8_t> out;
+    check(a->get_channel(0, AttribFormat::Float32, 3, out) && out.size() == 48 && std::memcmp(out.data(), pos, 48) == 0,
+          "mesh: vertices read back as set");
+    std::vector<uint32_t> idx;
+    check(a->get_indices(0, false, idx) && idx == std::vector<uint32_t>(tri, tri + 6) &&
+              a->indices(0)->format == AttribFormat::UInt16,
+          "mesh: triangles read back as set, stored as 16-bit");
+    check(a->get_channel(1, AttribFormat::Float32, 3, out) && out.empty(), "mesh: an absent channel reads as empty");
+
+    auto* b = new Mesh();
+    b->set_channel(0, AttribFormat::Float32, 3, bytes(pos), 4, true);
+    b->set_channel(4, AttribFormat::Float32, 2, bytes(uv), 4);
+    b->set_indices(-1, 0, tri, 6, true, 0);
+    check(a->channel(0) == b->channel(0) && a->channel(4) == b->channel(4) && a->indices(0) == b->indices(0) &&
+              render::mesh_blob_stats().blobs == blobs_before + 3,
+          "mesh: identical channels and indices are shared (3 blobs for 2 meshes)");
+    const float pos2[12] = {2, 2, 0, 2, -2, 0, -2, 2, 0, -2, -2, 0};
+    b->set_channel(0, AttribFormat::Float32, 3, bytes(pos2), 4, true);
+    check(a->get_channel(0, AttribFormat::Float32, 3, out) && std::memcmp(out.data(), pos, 48) == 0 && b->extents.x == 2 &&
+              a->extents.x == 1,
+          "mesh: changing one mesh's vertices leaves the other's alone");
+
+    a->recalculate_normals();
+    bool unit = a->get_channel(1, AttribFormat::Float32, 3, out) && out.size() == 48;
+    for (float f : floats(out)) unit = unit && std::isfinite(f);
+    std::vector<float> n = floats(out);
+    check(unit && std::fabs(n[2]) == 1 && n[0] == 0 && n[1] == 0, "mesh: RecalculateNormals gives unit normals along z");
+
+    // Conversions on read.
+    const uint8_t rgba[16] = {255, 0, 51, 255, 0, 255, 0, 128, 0, 0, 255, 0, 255, 255, 255, 255};
+    a->set_channel(3, AttribFormat::UNorm8, 4, rgba, 4);
+    check(a->get_channel(3, AttribFormat::Float32, 4, out) && floats(out)[0] == 1.0f && floats(out)[2] == 0.2f &&
+              floats(out)[7] == 128.0f / 255.0f,
+          "mesh: 8-bit colours read as floats (colors from colors32)");
+    check(a->get_channel(0, AttribFormat::Float16, 3, out) && out.size() == 24 && out[0] == 0x00 && out[1] == 0x3c,
+          "mesh: float vertices read as half floats");
+    check(a->get_channel(4, AttribFormat::Float32, 3, out) && out.size() == 48 && floats(out)[2] == 0 && floats(out)[3] == 1,
+          "mesh: 2D uv read as 3D, z zero");
+
+    // A new vertex count pads (or cuts) the other channels.
+    const float pos6[18] = {1, 1, 0, 1, -1, 0, -1, 1, 0, -1, -1, 0, 3, 3, 0, 4, 4, 0};
+    a->set_channel(0, AttribFormat::Float32, 3, bytes(pos6), 6, true);
+    check(a->vertex_count() == 6 && a->get_channel(4, AttribFormat::Float32, 2, out) && out.size() == 48 &&
+              std::memcmp(out.data(), uv, 32) == 0 && floats(out)[8] == 0 && floats(out)[11] == 0,
+          "mesh: more vertices pad uv with zeros");
+    check(a->extents.x == 1 && a->center.x == 0, "mesh: bounds cover the vertices the triangles use");
+
+    // Submesh bounds stay when the vertices change without a bounds recalculation.
+    Vector3 c0, e0, c1, e1;
+    a->submesh_bounds(0, c0, e0);
+    const float pos6b[18] = {5, 5, 0, 5, -5, 0, -5, 5, 0, -5, -5, 0, 3, 3, 0, 4, 4, 0};
+    a->set_channel(0, AttribFormat::Float32, 3, bytes(pos6b), 6, false);
+    a->submesh_bounds(0, c1, e1);
+    check(e1.x == e0.x && a->extents.x == 1, "mesh: DontRecalculateBounds keeps the mesh's and the submesh's bounds");
+    a->recalculate_bounds();
+    a->submesh_bounds(0, c1, e1);
+    check(e1.x == 5 && a->extents.x == 5, "mesh: RecalculateBounds updates both");
+
+    // Submeshes, topologies, index formats.
+    const uint32_t quad[4] = {0, 1, 3, 2};
+    a->set_indices(2, 2, quad, 4, false, 0);
+    check(a->submesh_count() == 3 && a->indices(1) == nullptr && a->topology(2) == 2 && a->get_indices(2, false, idx) &&
+              idx.size() == 4,
+          "mesh: SetIndices on submesh 2 makes 3 submeshes; quads read back as quads");
+    const uint32_t bad[3] = {0, 1, 9};
+    a->set_indices(0, 0, bad, 3, false, 0);
+    check(a->get_indices(0, false, idx) && idx.size() == 6, "mesh: an index past the vertices is refused, the old ones stay");
+    gfx::DrawCall dc;
+    gfx::VertexAttrib attribs[Mesh::kChannels];
+    if (gfx::existing_device() || gfx::device()) {
+        check(a->geometry(2, dc, attribs) && dc.index_count == 6 && dc.attrib_count == 4 && dc.stream_count == 4,
+              "mesh: a quad submesh draws as 6 indices, one stream per channel");
+        check(!a->geometry(1, dc, attribs), "mesh: an empty submesh draws nothing");
+    }
+    std::vector<float> big(70000 * 3, 0.0f);
+    big[69999 * 3] = 7;
+    auto* c = new Mesh();
+    c->set_channel(0, AttribFormat::Float32, 3, bytes(big.data()), 70000, true);
+    const uint32_t far_idx[3] = {0, 1, 69999};
+    c->set_indices(-1, 0, far_idx, 3, true, 0);
+    check(c->indices(0)->format == AttribFormat::UInt32 && c->extents.x == 3.5f,
+          "mesh: indices past 65535 are stored as 32-bit");
+
+    // Clear.
+    b->clear(true);
+    check(b->vertex_count() == 0 && b->has_channel(0) && b->channel(0)->dim == 3 && b->has_channel(4) &&
+              b->submesh_count() == 0 && b->extents.x == 0,
+          "mesh: Clear(true) keeps the vertex layout, no vertices or submeshes");
+    b->set_channel(0, AttribFormat::Float32, 3, bytes(pos), 4, true);
+    check(b->get_channel(4, AttribFormat::Float32, 2, out) && out.size() == 32 && floats(out)[0] == 0,
+          "mesh: after Clear(true), new vertices bring zeroed uv");
+    b->clear(false);
+    check(!b->has_channel(0) && !b->has_channel(4), "mesh: Clear(false) drops the layout too");
+
+    // UploadMeshData(true) when the device copies can't be made: nothing is lost.
+    render::geometry::fail_next_allocs(1);
+    a->upload_mesh_data(true);
+    check(a->readable && a->get_channel(0, AttribFormat::Float32, 3, out) && out.size() == 72 && a->get_indices(0, false, idx) &&
+              idx.size() == 6,
+          "mesh: UploadMeshData(true) with a failed device write keeps the mesh readable and its data");
+    render::geometry::fail_next_allocs(0);
+
+    // UploadMeshData(true).
+    a->upload_mesh_data(true);
+    check(!a->readable && !a->get_channel(0, AttribFormat::Float32, 3, out) && !a->get_indices(0, false, idx),
+          "mesh: UploadMeshData(true): not readable, data can't be read");
+    if (gfx::existing_device()) check(a->geometry(0, dc, attribs) && dc.index_count == 6, "mesh: ...and it still draws");
+    check(a->vertex_count() == 6 && a->submesh_count() == 3, "mesh: ...and keeps its vertex and submesh counts");
+
+    delete a;
+    delete b;
+    delete c;
+    check(render::mesh_blob_stats().blobs == blobs_before, "mesh: destroyed meshes give their blobs back");
+
+    // The geometry pool: spans and dedicated buffers come back only after the GPU's fence.
+    gfx::Device* dev = gfx::existing_device() ? gfx::existing_device() : gfx::device();
+    if (!dev) return;
+    using render::geometry::Span;
+    std::vector<uint8_t> large(300 * 1024, 7), small(64, 3);
+    auto vstats = [] { return render::geometry::stats(gfx::BufferKind::Vertex); };
+    size_t pages0 = vstats().pages;
+    Span sb, ss;
+    check(render::geometry::alloc(gfx::BufferKind::Vertex, large.data(), large.size(), sb) &&
+              render::geometry::alloc(gfx::BufferKind::Vertex, small.data(), small.size(), ss) && vstats().pages >= pages0 + 1,
+          "pool: a 300 KiB span gets a buffer of its own");
+    size_t with_big = vstats().pages;
+    render::geometry::release(gfx::BufferKind::Vertex, sb, large.size());
+    render::geometry::release(gfx::BufferKind::Vertex, ss, small.size());
+    check(vstats().pages == with_big, "pool: a released span keeps its buffer until the GPU passes the frame's fence");
+    // Fences complete in order; wait (bounded) for the GPU.
+    bool done = false;
+    for (int i = 0; i < 2000 && !done; i++) {
+        render::geometry::end_frame(0);
+        done = vstats().pages == with_big - 1;
+        if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(done, "pool: once the fence is done, the dedicated buffer is released");
+    Span again;
+    check(render::geometry::alloc(gfx::BufferKind::Vertex, large.data(), large.size(), again) && vstats().pages == with_big,
+          "pool: a new large span reuses the released slot");
+    render::geometry::release(gfx::BufferKind::Vertex, again, large.size());
+    uint64_t f1 = dev->insert_fence(), f2 = dev->insert_fence();
+    bool f2done = false;
+    for (int i = 0; i < 2000 && !f2done; i++) {
+        f2done = dev->fence_done(f2);
+        if (!f2done) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(f1 < f2 && f2done && dev->fence_done(f1), "device: fences complete, in order");
+    render::geometry::fail_next_allocs(1);
+    Span failed;
+    size_t spans = vstats().spans;
+    check(!render::geometry::alloc(gfx::BufferKind::Vertex, small.data(), small.size(), failed) && vstats().spans == spans,
+          "pool: a failed write allocates nothing");
+    render::geometry::fail_next_allocs(0);
+}
+
+namespace dxbc_test {
+
+// A shader model 4.0 vertex program assembled from tokens, in a DXBC container with only an SHDR
+// chunk: enough for render::canonical_object_transform, which reads nothing else.
+struct Asm {
+    std::vector<uint32_t> code;
+    static uint32_t swz(int x, int y, int z, int w) { return uint32_t(x | y << 2 | z << 4 | w << 6); }
+    // Operands: type 0 temp, 1 input, 2 output, 8 constant buffer.
+    static std::vector<uint32_t> dst(uint32_t type, uint32_t reg, uint32_t mask = 0xf) {
+        return {2u | (0u << 2) | (mask << 4) | (type << 12) | (1u << 20), reg};
+    }
+    static std::vector<uint32_t> src(uint32_t type, uint32_t reg, uint32_t s = 0xE4) {
+        return {2u | (1u << 2) | (s << 4) | (type << 12) | (1u << 20), reg};
+    }
+    static std::vector<uint32_t> cb(uint32_t slot, uint32_t reg) {
+        return {2u | (1u << 2) | (0xE4u << 4) | (8u << 12) | (2u << 20), slot, reg};
+    }
+    void op(uint32_t opcode, std::initializer_list<std::vector<uint32_t>> operands) {
+        std::vector<uint32_t> body;
+        for (auto& o : operands) body.insert(body.end(), o.begin(), o.end());
+        code.push_back(opcode | (uint32_t(body.size() + 1) << 24));
+        code.insert(code.end(), body.begin(), body.end());
+    }
+    std::vector<uint8_t> dxbc() const {
+        std::vector<uint32_t> shdr = {(1u << 16) | (4u << 4), uint32_t(code.size() + 3)};
+        shdr.insert(shdr.end(), code.begin(), code.end());
+        shdr.push_back(62u | (1u << 24));  // ret
+        uint32_t chunk = uint32_t(shdr.size() * 4), total = 36 + 8 + chunk;
+        std::vector<uint8_t> out(total, 0);
+        std::memcpy(out.data(), "DXBC", 4);
+        uint32_t hdr[4] = {1, total, 1, 36};
+        std::memcpy(&out[20], hdr, 16);
+        std::memcpy(&out[36], "SHDR", 4);
+        std::memcpy(&out[40], &chunk, 4);
+        std::memcpy(&out[44], shdr.data(), chunk);
+        return out;
+    }
+};
+
+enum : uint32_t { kAdd = 0, kMad = 50, kMov = 54, kMul = 56 };
+
+// mul(cb0[0..3], float4(v0.xyz, 1)) in FXC's order (y, x, z), into r0, then optional extras.
+void transform(Asm& a, int interrupt_after = -1, const std::function<void(Asm&)>& extra = nullptr, uint32_t last_dst = 0) {
+    const uint32_t rep_y = Asm::swz(1, 1, 1, 1), rep_x = Asm::swz(0, 0, 0, 0), rep_z = Asm::swz(2, 2, 2, 2);
+    a.op(kMul, {Asm::dst(0, 0), Asm::src(1, 0, rep_y), Asm::cb(0, 1)});
+    if (interrupt_after == 0) extra(a);
+    a.op(kMad, {Asm::dst(0, 0), Asm::cb(0, 0), Asm::src(1, 0, rep_x), Asm::src(0, 0)});
+    if (interrupt_after == 1) extra(a);
+    a.op(kMad, {Asm::dst(0, 0), Asm::cb(0, 2), Asm::src(1, 0, rep_z), Asm::src(0, 0)});
+    if (interrupt_after == 2) extra(a);
+    a.op(kAdd, {Asm::dst(0, last_dst), Asm::src(0, 0), Asm::cb(0, 3)});
+}
+
+bool scan(const Asm& a) {
+    std::vector<uint8_t> d = a.dxbc();
+    return render::canonical_object_transform(d.data(), d.size(), 0, 0, 0);
+}
+
+}  // namespace dxbc_test
+
+#ifdef _WIN32
+// HLSL compiled by the system's d3dcompiler_47.dll (FXC), to get real input signatures.
+std::vector<uint8_t> compile_hlsl(const char* src, const char* target, std::string& error) {
+    using Compile = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*, UINT,
+                                     UINT, ID3DBlob**, ID3DBlob**);
+    static HMODULE dll = LoadLibraryW(L"d3dcompiler_47.dll");
+    auto compile = dll ? reinterpret_cast<Compile>(reinterpret_cast<void*>(GetProcAddress(dll, "D3DCompile"))) : nullptr;
+    if (!compile) {
+        error = "d3dcompiler_47.dll not available";
+        return {};
+    }
+    ID3DBlob *code = nullptr, *errors = nullptr;
+    HRESULT hr = compile(src, std::strlen(src), "probe", nullptr, nullptr, "main", target, 0, 0, &code, &errors);
+    if (errors) {
+        error.assign(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+        errors->Release();
+    }
+    std::vector<uint8_t> out;
+    if (SUCCEEDED(hr) && code) {
+        const uint8_t* p = static_cast<const uint8_t*>(code->GetBufferPointer());
+        out.assign(p, p + code->GetBufferSize());
+    }
+    if (code) code->Release();
+    return out;
+}
+#endif
+
+// When the batcher may merge draws: the DXBC check on synthetic and compiled programs, and the
+// system values that forbid batching.
+void probe_batching() {
+    using namespace dxbc_test;
+    {
+        Asm a;
+        transform(a);
+        a.op(kMul, {Asm::dst(0, 1), Asm::src(0, 0, Asm::swz(1, 1, 1, 1)), Asm::cb(0, 5)});
+        a.op(kMov, {Asm::dst(2, 0), Asm::src(0, 1)});
+        check(scan(a), "dxbc: T2D's shape (mul, mad, mad, add into r0, then the view-projection) accepted");
+    }
+    {
+        Asm a;
+        transform(a, 0, [](Asm& x) { x.op(kMov, {Asm::dst(2, 1), Asm::src(0, 0)}); });
+        check(!scan(a), "dxbc: the partial sum copied to an output after the first mul: refused");
+    }
+    {
+        Asm a;
+        transform(a, 1, [](Asm& x) { x.op(kMov, {Asm::dst(0, 2), Asm::src(0, 0)}); });
+        check(!scan(a), "dxbc: the partial sum copied to another register between the mads: refused");
+    }
+    {
+        Asm a;
+        transform(a, -1, nullptr, 1);  // add r1, r0, cb0[3]: r0 keeps the sum without translation
+        a.op(kMov, {Asm::dst(2, 1), Asm::src(0, 0)});
+        check(!scan(a), "dxbc: the translation added into another register, leaving the partial sum: refused");
+    }
+    {
+        Asm a;
+        transform(a, 2, [](Asm& x) { x.op(kMov, {Asm::dst(0, 3), Asm::src(0, 4)}); });
+        check(!scan(a), "dxbc: an unrelated instruction inside the sequence: refused (straight line only)");
+    }
+    {
+        Asm a;
+        transform(a);
+        a.op(kMov, {Asm::dst(2, 1), Asm::src(1, 0)});
+        check(!scan(a), "dxbc: the position read again elsewhere: refused");
+    }
+    {
+        Asm a;
+        transform(a);
+        a.op(kMov, {Asm::dst(2, 1), Asm::cb(0, 3)});
+        check(!scan(a), "dxbc: the matrix's translation read elsewhere: refused");
+    }
+    // T2D's own programs, as loaded.
+    for (const char* name : {"Unlit/NormalShader", "Unlit/ColorTransformShader"}) {
+        render::Shader* s = render::find_shader(name);
+        bool ok = s && s->data && s->data->active();
+        if (ok)
+            for (const auto& pass : s->data->active()->passes)
+                for (const auto& v : pass.vs.variants) ok = ok && v.canonical_object_transform;
+        check(ok, "dxbc: %s's vertex programs accepted", name);
+    }
+#ifdef _WIN32
+    gfx::Device* dev = gfx::existing_device() ? gfx::existing_device() : gfx::device();
+    if (!dev) return;
+    const char* common =
+        "cbuffer PerFrame : register(b0) { float4x4 unity_MatrixVP; };\n"
+        "cbuffer PerDraw : register(b1) { float4x4 unity_ObjectToWorld; };\n";
+    const char* plain_vs = "float4 main(float3 p : POSITION) : SV_Position { return mul(unity_MatrixVP, mul(unity_ObjectToWorld, float4(p, 1))); }";
+    const char* vid_vs = "float4 main(float3 p : POSITION, uint id : SV_VertexID) : SV_Position { return mul(unity_MatrixVP, mul(unity_ObjectToWorld, float4(p, 1))) + float(id & 1) * 0.001; }";
+    const char* iid_vs = "float4 main(float3 p : POSITION, uint id : SV_InstanceID) : SV_Position { return mul(unity_MatrixVP, mul(unity_ObjectToWorld, float4(p, 1))) + float(id) * 0.001; }";
+    const char* leak_vs =
+        "struct O { float4 pos : SV_Position; float3 obj : TEXCOORD0; };\n"
+        "O main(float3 p : POSITION) { O o; float4 w = mul(unity_ObjectToWorld, float4(p, 1)); o.pos = mul(unity_MatrixVP, w);"
+        " o.obj = w.xyz - unity_ObjectToWorld._m03_m13_m23; return o; }";
+    const char* plain_ps = "float4 main() : SV_Target { return float4(1, 1, 1, 1); }";
+    const char* pid_ps = "float4 main(uint id : SV_PrimitiveID) : SV_Target { return float4(id & 1, 1, 1, 1); }";
+    auto program = [&](const char* body, gfx::Stage stage, std::vector<uint8_t>* keep = nullptr) -> std::unique_ptr<gfx::Program> {
+        std::string err, src = std::string(stage == gfx::Stage::Vertex ? common : "") + body;
+        std::vector<uint8_t> blob = compile_hlsl(src.c_str(), stage == gfx::Stage::Vertex ? "vs_4_0" : "ps_4_0", err);
+        if (blob.empty()) {
+            info("compile failed: %s", err.c_str());
+            return nullptr;
+        }
+        if (keep) *keep = blob;
+        return dev->create_program(stage, blob.data(), blob.size());
+    };
+    std::vector<uint8_t> plain_blob, leak_blob;
+    auto vs = program(plain_vs, gfx::Stage::Vertex, &plain_blob), vid = program(vid_vs, gfx::Stage::Vertex),
+         iid = program(iid_vs, gfx::Stage::Vertex), leak = program(leak_vs, gfx::Stage::Vertex, &leak_blob);
+    auto ps = program(plain_ps, gfx::Stage::Fragment), pid = program(pid_ps, gfx::Stage::Fragment);
+    if (!vs || !vid || !iid || !leak || !ps || !pid) {
+        check(false, "batching: the test programs compile (d3dcompiler_47)");
+        return;
+    }
+    check(render::programs_allow_batching(vs.get(), ps.get()), "batching: plain programs may be batched");
+    check(vid->system_values & gfx::kReadsVertexId, "batching: SV_VertexID is seen in the input signature");
+    check(!render::programs_allow_batching(vid.get(), ps.get()), "batching: a vertex program reading SV_VertexID is never batched");
+    check(!render::programs_allow_batching(iid.get(), ps.get()), "batching: a vertex program reading SV_InstanceID is never batched");
+    check(pid->system_values & gfx::kReadsPrimitiveId, "batching: SV_PrimitiveID is seen in the fragment program's signature");
+    check(!render::programs_allow_batching(vs.get(), pid.get()), "batching: a fragment program reading SV_PrimitiveID is never batched");
+    int pos_reg = -1;
+    for (const auto& in : vs->inputs)
+        if (in.semantic == gfx::Semantic::Position) pos_reg = in.register_;
+    check(render::canonical_object_transform(plain_blob.data(), plain_blob.size(), pos_reg, 1, 0),
+          "dxbc: FXC's own mul(unity_ObjectToWorld, float4(p, 1)) accepted");
+    check(!render::canonical_object_transform(leak_blob.data(), leak_blob.size(), pos_reg, 1, 0),
+          "dxbc: FXC's output for a shader that also reads the matrix's translation: refused");
+#endif
+}
+
+namespace png_test {
+
+uint32_t crc32(const uint8_t* p, size_t n, uint32_t c = 0xffffffffu) {
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
+    }
+    return c;
+}
+
+void put32(std::vector<uint8_t>& v, uint32_t x) {
+    for (int s = 24; s >= 0; s -= 8) v.push_back(uint8_t(x >> s));
+}
+
+void chunk(std::vector<uint8_t>& png, const char* type, const std::vector<uint8_t>& data) {
+    put32(png, uint32_t(data.size()));
+    size_t start = png.size();
+    png.insert(png.end(), type, type + 4);
+    png.insert(png.end(), data.begin(), data.end());
+    put32(png, crc32(&png[start], png.size() - start) ^ 0xffffffffu);
+}
+
+// zlib with stored blocks: any inflater must handle them, and the filters still vary.
+std::vector<uint8_t> zlib_stored(const std::vector<uint8_t>& raw) {
+    std::vector<uint8_t> z = {0x78, 0x01};
+    size_t at = 0;
+    do {
+        size_t n = std::min<size_t>(65535, raw.size() - at);
+        z.push_back(at + n == raw.size() ? 1 : 0);
+        z.push_back(uint8_t(n));
+        z.push_back(uint8_t(n >> 8));
+        z.push_back(uint8_t(~n));
+        z.push_back(uint8_t(~n >> 8));
+        z.insert(z.end(), raw.begin() + ptrdiff_t(at), raw.begin() + ptrdiff_t(at + n));
+        at += n;
+    } while (at < raw.size());
+    uint32_t a = 1, b = 0;
+    for (uint8_t c : raw) {
+        a = (a + c) % 65521;
+        b = (b + a) % 65521;
+    }
+    put32(z, b << 16 | a);
+    return z;
+}
+
+int paeth(int a, int b, int c) {
+    int p = a + b - c, pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
+struct Kind {
+    int color, depth;
+    bool trns, interlace;
+};
+
+int channels(int color) { return color == 0 ? 1 : color == 2 ? 3 : color == 3 ? 1 : color == 4 ? 2 : 4; }
+
+// A w x h image of the kind, every sample from a fixed sequence; with tRNS, about a quarter of
+// the pixels are the transparent key (or palette entries with alpha 0 and a non-zero colour).
+std::vector<uint8_t> make_png(const Kind& k, int w, int h) {
+    const int ch = channels(k.color), maxv = (1 << k.depth) - 1;
+    uint32_t seed = 12345u + uint32_t(k.color * 100 + k.depth * 10 + k.trns * 3 + k.interlace);
+    auto rnd = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return seed >> 8;
+    };
+    const int key[3] = {maxv / 3, maxv / 2 + 1 > maxv ? maxv : maxv / 2 + 1, maxv};
+    std::vector<int> samples(size_t(w) * h * ch);
+    for (int i = 0; i < w * h; i++)
+        for (int c = 0; c < ch; c++) {
+            int v = int(rnd() % uint32_t(maxv + 1));
+            if (k.trns && (k.color == 0 || k.color == 2) && i % 4 == 1) v = key[c];
+            if ((k.color == 4 || k.color == 6) && c == ch - 1 && i % 5 == 2) v = 0;  // alpha 0, colour kept
+            samples[size_t(i) * ch + c] = v;
+        }
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, ihdr;
+    put32(ihdr, uint32_t(w));
+    put32(ihdr, uint32_t(h));
+    ihdr.insert(ihdr.end(), {uint8_t(k.depth), uint8_t(k.color), 0, 0, uint8_t(k.interlace ? 1 : 0)});
+    chunk(png, "IHDR", ihdr);
+    if (k.color == 3) {
+        std::vector<uint8_t> plte, trns;
+        for (int i = 0; i <= maxv; i++) {
+            plte.insert(plte.end(), {uint8_t(rnd()), uint8_t(rnd()), uint8_t(rnd() | 1)});
+            trns.push_back(i % 3 == 1 ? 0 : uint8_t(rnd()));
+        }
+        chunk(png, "PLTE", plte);
+        if (k.trns) chunk(png, "tRNS", trns);
+    } else if (k.trns && (k.color == 0 || k.color == 2)) {
+        std::vector<uint8_t> t;
+        for (int c = 0; c < ch; c++) t.insert(t.end(), {uint8_t(key[c] >> 8), uint8_t(key[c])});
+        chunk(png, "tRNS", t);
+    }
+    // Rows of each pass (Adam7 or the whole image), packed, each with a filter in turn.
+    static const int ax[7] = {0, 4, 0, 2, 0, 1, 0}, ay[7] = {0, 0, 4, 0, 2, 0, 1}, dx[7] = {8, 8, 4, 4, 2, 2, 1},
+                     dy[7] = {8, 8, 8, 4, 4, 2, 2};
+    const int bpp_bits = ch * k.depth, bpp = std::max(1, bpp_bits / 8);
+    std::vector<uint8_t> raw;
+    int filter = 0;
+    for (int pass = 0; pass < (k.interlace ? 7 : 1); pass++) {
+        int x0 = k.interlace ? ax[pass] : 0, y0 = k.interlace ? ay[pass] : 0, sx = k.interlace ? dx[pass] : 1,
+            sy = k.interlace ? dy[pass] : 1;
+        int pw = x0 >= w ? 0 : (w - x0 + sx - 1) / sx, ph = y0 >= h ? 0 : (h - y0 + sy - 1) / sy;
+        if (!pw || !ph) continue;
+        size_t row_bytes = (size_t(pw) * bpp_bits + 7) / 8;
+        std::vector<uint8_t> prev(row_bytes, 0), cur(row_bytes);
+        for (int py = 0; py < ph; py++) {
+            std::fill(cur.begin(), cur.end(), 0);
+            size_t bit = 0;
+            for (int px = 0; px < pw; px++) {
+                int i = (y0 + py * sy) * w + x0 + px * sx;
+                for (int c = 0; c < ch; c++) {
+                    int v = samples[size_t(i) * ch + c];
+                    if (k.depth == 16) {
+                        cur[bit / 8] = uint8_t(v >> 8);
+                        cur[bit / 8 + 1] = uint8_t(v);
+                    } else if (k.depth == 8) {
+                        cur[bit / 8] = uint8_t(v);
+                    } else {
+                        cur[bit / 8] |= uint8_t(v << (8 - k.depth - int(bit % 8)));
+                    }
+                    bit += size_t(k.depth);
+                }
+            }
+            raw.push_back(uint8_t(filter));
+            for (size_t x = 0; x < row_bytes; x++) {
+                int a = x >= size_t(bpp) ? cur[x - size_t(bpp)] : 0, b = prev[x], c = x >= size_t(bpp) ? prev[x - size_t(bpp)] : 0;
+                int pred = filter == 0 ? 0 : filter == 1 ? a : filter == 2 ? b : filter == 3 ? (a + b) / 2 : paeth(a, b, c);
+                raw.push_back(uint8_t(cur[x] - pred));
+            }
+            prev = cur;
+            filter = (filter + 1) % 5;
+        }
+    }
+    chunk(png, "IDAT", zlib_stored(raw));
+    chunk(png, "IEND", {});
+    return png;
+}
+
+}  // namespace png_test
+
+// LoadImage's decoder against stb_image (what it returned before Wuffs), byte for byte, over
+// every PNG kind: palette 1/2/4/8, gray 1/2/4/8/16, gray+alpha 8/16, RGB 8/16, RGBA 8/16,
+// with and without tRNS where it applies, plain and Adam7, at a size that splits Adam7 passes.
+void probe_png() {
+    using png_test::Kind;
+    std::vector<Kind> kinds;
+    for (bool interlace : {false, true})
+        for (int depth : {1, 2, 4, 8, 16}) {
+            kinds.push_back({0, depth, false, interlace});
+            kinds.push_back({0, depth, true, interlace});
+            if (depth <= 8) {
+                kinds.push_back({3, depth, false, interlace});
+                kinds.push_back({3, depth, true, interlace});
+            }
+            if (depth >= 8) {
+                kinds.push_back({2, depth, false, interlace});
+                kinds.push_back({2, depth, true, interlace});
+                kinds.push_back({4, depth, false, interlace});
+                kinds.push_back({6, depth, false, interlace});
+            }
+        }
+    int same = 0, differ = 0;
+    for (const Kind& k : kinds) {
+        std::vector<uint8_t> png = png_test::make_png(k, 13, 11), a, b;
+        int wa = 0, ha = 0, wb = 0, hb = 0;
+        bool oka = render::image::decode(png.data(), png.size(), a, wa, ha, true);
+        bool okb = render::image::decode_reference(png.data(), png.size(), b, wb, hb, true);
+        bool ok = oka && okb && wa == wb && ha == hb && a == b && wa == 13 && ha == 11;
+        (ok ? same : differ)++;
+        if (!ok)
+            check(false, "png: colour type %d, %d-bit%s%s: LoadImage's decode differs from stb_image", k.color, k.depth,
+                  k.trns ? ", tRNS" : "", k.interlace ? ", Adam7" : "");
+    }
+    check(differ == 0, "png: %d PNG kinds decode byte-identical to stb_image (%d differ)", same, differ);
+}
+
 // The TEST-ONLY call harness's guards (test_calls.h): its allowlist and its sandbox check.
 void probe_testcalls() {
     using namespace test_calls;
@@ -512,7 +1080,7 @@ int run_probes(const std::string& names) {
     const std::pair<const char*, std::function<void()>> all[] = {
         {"scene", probe_scene}, {"find", probe_find}, {"resources", probe_resources},
         {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input},
-        {"testcalls", probe_testcalls}};
+        {"testcalls", probe_testcalls}, {"mesh", probe_mesh}, {"batching", probe_batching}, {"png", probe_png}};
     std::vector<std::string> wanted;
     std::stringstream ss(names);
     for (std::string n; std::getline(ss, n, ',');) wanted.push_back(n);

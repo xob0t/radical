@@ -86,47 +86,134 @@ public:
     gfx::Texture* gpu() override;
 };
 
+// Mesh data as the GPU and the CPU both read it: one vertex channel, or one submesh's indices.
+// Immutable once made, and shared: every mesh whose channel (or submesh) has the same bytes in
+// the same format points at the same blob (they're interned, with a reference count). Uploaded
+// on first draw into the shared geometry pool (render/geometry_pool.h), once for all its meshes.
+struct MeshBlob {
+    enum Kind : uint8_t { Vertex = 0, Indices = 1 };  // Indices + MeshTopology for index data
+    uint32_t refs = 0;
+    uint32_t size = 0;  // bytes of data()
+    uint32_t hash = 0;
+    gfx::AttribFormat format = gfx::AttribFormat::Float32;  // indices: UInt16 or UInt32
+    uint8_t dim = 1;    // components per element (indices: 1)
+    uint8_t kind = Vertex;
+    uint8_t flags = 0;  // kUploaded, kNoCpuData, kInterned
+    uint16_t gpu_page = 0;
+    uint16_t reserved = 0;
+    uint32_t gpu_offset = 0;
+    static constexpr uint8_t kUploaded = 1, kNoCpuData = 2, kInterned = 4;
+
+    const uint8_t* data() const { return reinterpret_cast<const uint8_t*>(this + 1); }
+    size_t element_bytes() const { return gfx::attrib_format_bytes(format) * dim; }
+    uint32_t count() const { return uint32_t(size / element_bytes()); }  // elements (vertices or indices)
+    int topology() const { return kind - Indices; }
+};
+static_assert(sizeof(MeshBlob) == 24, "MeshBlob header");
+
+// How a mesh channel reaches the device: its vertex input semantic (and TEXCOORD index), and
+// the stride of its device copy (elements padded to 4 bytes).
+gfx::Semantic mesh_channel_semantic(int ch, uint8_t& index);
+uint32_t mesh_gpu_stride(const MeshBlob* b);
+
+// Live mesh blobs, for the stats log.
+struct MeshBlobStats {
+    size_t blobs = 0, data_bytes = 0, uploaded = 0;
+    HeapBytes heap;  // the blobs and the table that interns them
+};
+MeshBlobStats mesh_blob_stats();
+
+// A UnityEngine.Mesh. Unity's semantics, stored compactly: vertex channels only when set, each
+// in the format it was given and shared with identical channels of other meshes (MeshBlob);
+// indices per submesh the same way (16-bit when they fit). The device copy is made on first
+// draw, per blob, in the shared geometry pool; there are no per-mesh device buffers.
+//
+// UploadMeshData(markNoLongerReadable) frees the mesh's CPU data, as Unity does: the mesh then
+// draws from device copies of its own, and every read or write of its data fails as in Unity.
 class Mesh : public Object {
 public:
     Mesh() : Object(ClassID::Mesh) {}
-    struct Channel {
-        bool present = false;
-        gfx::AttribFormat format = gfx::AttribFormat::Float32;
-        int dim = 0;
-        std::vector<uint8_t> data;  // vertex_count elements of format x dim
-    };
-    // UnityEngine.Rendering.VertexAttribute order: Position, Normal, Tangent, Color,
-    // TexCoord0..7, BlendWeight, BlendIndices.
-    Channel channels[14];
-    int vertex_count = 0;
-    struct SubMesh {
-        int topology = 0;  // MeshTopology
-        std::vector<uint32_t> indices;
-        int32_t base_vertex = 0;
-        Vector3 center{0, 0, 0}, extents{0, 0, 0};
-        // Where the submesh's triangles sit in the device index buffer (after upload).
-        uint32_t first_index = 0;
-        uint32_t index_count = 0;
-    };
-    std::vector<SubMesh> submeshes;
-    Vector3 center{0, 0, 0}, extents{0, 0, 0};  // bounds
-    bool dynamic = false;
-    bool readable = true;
-    serialize::ObjectHandle source;
+    ~Mesh() override;
+    static constexpr int kChannels = 14;  // VertexAttribute: Position, Normal, Tangent, Color,
+                                          // TexCoord0..7, BlendWeight, BlendIndices
 
-    // Device buffers, rebuilt when the mesh changed.
-    std::unique_ptr<gfx::Buffer> vb, ib;
-    std::vector<gfx::VertexAttrib> attribs;
-    uint32_t stride = 0;
-    bool index32 = false;
-    bool vertices_dirty = true, indices_dirty = true;
+    int vertex_count() const { return vertex_count_; }
+    bool has_channel(int ch) const { return ch >= 0 && ch < kChannels && ((channel_mask_ >> ch) & 1); }
+    // The channel's blob (its format, dimension and, while readable, its data); null if absent.
+    const MeshBlob* channel(int ch) const;
+    // SetArrayForChannel: count elements of format x dim. count 0 removes the channel (all
+    // vertices, for the position channel). Other channels must match the vertex count. New
+    // positions recalculate the bounds when asked (Unity's default); otherwise the submeshes'
+    // bounds stay as they were.
+    void set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t* data, int count,
+                     bool recalculate_bounds = false);
+    // GetAllocArrayFromChannel: the channel converted to format x dim (missing components 0).
+    // False if the mesh isn't readable; an absent channel gives an empty array.
+    bool get_channel(int ch, gfx::AttribFormat format, int dim, std::vector<uint8_t>& out) const;
 
-    void set_channel(int channel, gfx::AttribFormat format, int dim, const uint8_t* data, int count);
+    int submesh_count() const { return submesh_count_; }
+    void set_submesh_count(int n);  // new submeshes are empty triangle lists
+    // SetIndices: submesh < 0 means the only one (subMeshCount becomes 1).
     void set_indices(int submesh, int topology, const uint32_t* idx, int count, bool calc_bounds, int base_vertex);
+    // GetIndices, as given to set_indices (quads stay quads); false if not readable.
+    bool get_indices(int submesh, bool apply_base_vertex, std::vector<uint32_t>& out) const;
+    const MeshBlob* indices(int submesh) const;  // null for an empty submesh
+    int topology(int submesh) const;
+    int32_t base_vertex(int submesh) const;
+    void submesh_bounds(int submesh, Vector3& center, Vector3& extents) const;
+
+    Vector3 center{0, 0, 0}, extents{0, 0, 0};  // bounds
+    bool dynamic = false;  // MarkDynamic: a hint only (every span is written once anyway)
+    bool readable = true;
+
     void recalculate_bounds();
     void recalculate_normals();
     void clear(bool keep_layout);
-    bool upload();  // makes the device buffers current; false if the mesh has nothing to draw
+    // UploadMeshData: makes the device copies now; with no_longer_readable, frees the CPU data.
+    void upload_mesh_data(bool no_longer_readable);
+
+    // A draw of one submesh from the device copies (made now if needed). False if the mesh has
+    // nothing to draw there. attribs is where the call's attribute list is stored.
+    bool geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels]);
+
+    // Heap bytes this mesh holds alone: the object and what it owns (not the shared blobs).
+    HeapBytes native_bytes() const;
+    serialize::ObjectHandle source() const;
+    void set_source(serialize::ObjectHandle h);
+
+private:
+    struct SubMesh {
+        MeshBlob* indices = nullptr;
+        int32_t base_vertex = 0;
+        uint8_t topology = 0;
+    };
+    struct Bounds {
+        Vector3 center, extents;
+    };
+    // What most meshes don't have: channels past the third, submeshes past the first, submesh
+    // bounds that no longer follow from the data, and the serialized source.
+    struct Extra {
+        std::vector<MeshBlob*> channels;
+        std::vector<SubMesh> submeshes;
+        std::vector<Bounds> submesh_bounds;  // empty while they follow from the data
+        serialize::ObjectHandle source;
+    };
+
+    MeshBlob* const* channel_slot(int ch) const;
+    void gather(MeshBlob* out[kChannels]) const;
+    void scatter(MeshBlob* const in[kChannels]);
+    SubMesh* sub(int i);
+    const SubMesh* sub(int i) const;
+    Extra& extra();
+    void freeze_submesh_bounds();  // stores them before the data they follow from changes
+    bool drop_cpu_data();  // false (and nothing changed) if a device copy couldn't be made
+
+    MeshBlob* channels_[3] = {};  // the first three present channels, in channel order
+    Extra* extra_ = nullptr;
+    SubMesh sub0_;
+    int32_t vertex_count_ = 0;
+    uint16_t channel_mask_ = 0;
+    uint16_t submesh_count_ = 0;
 };
 
 class Shader : public Object {

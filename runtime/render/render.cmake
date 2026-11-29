@@ -11,10 +11,20 @@ FetchContent_Declare(stb
   GIT_TAG 6b5799bae8a1fe3792691ef4b72ae26434c3e799
 )
 FetchContent_MakeAvailable(stb)  # header-only: no CMakeLists, so this only downloads it
+# Wuffs (Apache-2.0), the PNG decoder for ImageConversion.LoadImage: about twice as fast as
+# stb_image on T2D's 4096x4096 atlases. Its release-only mirror, at a pinned tag, not vendored.
+FetchContent_Declare(wuffs
+  GIT_REPOSITORY https://github.com/google/wuffs-mirror-release-c.git
+  GIT_TAG v0.3.6
+  GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(wuffs)  # a single C file: nothing to build on its own
 
 target_sources(radical_runtime PRIVATE
   runtime/gfx/device.cpp
+  runtime/render/dxbc_scan.cpp
   runtime/render/formats.cpp
+  runtime/render/geometry_pool.cpp
   runtime/render/image.cpp
   runtime/render/material.cpp
   runtime/render/mesh.cpp
@@ -30,7 +40,9 @@ target_sources(radical_runtime PRIVATE
   runtime/bindings/shader.cpp
   runtime/bindings/gl.cpp
 )
-set_source_files_properties(runtime/render/image.cpp PROPERTIES INCLUDE_DIRECTORIES "${stb_SOURCE_DIR}")
+set_source_files_properties(runtime/render/image.cpp PROPERTIES INCLUDE_DIRECTORIES "${stb_SOURCE_DIR};${wuffs_SOURCE_DIR}/release/c")
+# The batcher repeats the vertex program's world-position arithmetic exactly: no fused mul-adds.
+set_source_files_properties(runtime/render/renderer.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
 if(WIN32)
   target_sources(radical_runtime PRIVATE runtime/gfx/d3d11/device_d3d11.cpp)

@@ -1,0 +1,26 @@
+// What the renderer needs to know about a D3D11 vertex program beyond its reflection data.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace radical::render {
+
+// True when a shader model 4 vertex program (DXBC) uses its POSITION input register v<pos_reg>
+// and the four constant registers cb<cb_slot>[cb_reg .. cb_reg + 3] (unity_ObjectToWorld, one
+// column each) only in mul(unity_ObjectToWorld, float4(position, 1)) as FXC compiles it:
+//
+//   mul rT, v.a, cb[reg + a]          (a, b, c: x, y and z in some order; operands either way)
+//   mad rT, cb[reg + b], v.b, rT
+//   mad rT, cb[reg + c], v.c, rT
+//   add rT, rT, cb[reg + 3]           (or mad rT, cb[reg + 3], v.w, rT)
+//
+// with no modifiers or saturation, the same write mask on all four, the four consecutive (no
+// instruction between them), the last writing rT itself (rU = rT, so no partial sum outlives
+// them), and no other instruction reading the input or those constants (nor any relative
+// indexing into that constant buffer). The world position is then a pure function of
+// the position and the matrix, and for an axis-aligned matrix (zeros off the diagonal, bottom
+// row 0 0 0 1) each coordinate is round(round(p * s) + t) whether mad is fused or not.
+bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, int cb_slot, int cb_reg);
+
+}  // namespace radical::render
