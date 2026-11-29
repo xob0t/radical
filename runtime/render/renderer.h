@@ -96,6 +96,10 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
                              uint32_t flags, int dimension, int volume_depth);
 void release_temporary(RenderTexture* rt);
 
+// Batching: whether a pass's programs may be batched at all (they read no SV_VertexID,
+// SV_InstanceID, SV_PrimitiveID or other generated per-vertex or per-primitive value).
+bool programs_allow_batching(const gfx::Program* vs, const gfx::Program* ps);
+
 // Render-probe test mode (RADICAL_RENDER_PROBE, render/probe.cpp): runs inside the frame.
 void probe_before_cameras(const std::vector<Camera*>& cameras);
 void probe_after_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks);

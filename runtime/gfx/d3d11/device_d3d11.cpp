@@ -165,8 +165,11 @@ D3D11_TEXTURE_ADDRESS_MODE address(Wrap w) {
 }
 
 // DXBC input signature (ISGN): the vertex attributes a program reads.
-std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size) {
+// The input signature: the vertex attributes a program reads, and (in system_values) the
+// generated values it reads.
+std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size, Stage stage, uint32_t& system_values) {
     std::vector<ProgramInput> out;
+    system_values = 0;
     if (size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return out;
     uint32_t chunks = 0;
     std::memcpy(&chunks, blob + 28, 4);
@@ -188,7 +191,19 @@ std::vector<ProgramInput> parse_isgn(const uint8_t* blob, size_t size) {
             std::memcpy(&comp_type, e + 12, 4);
             std::memcpy(&reg, e + 16, 4);
             uint8_t mask = e[20];
-            if (sysval != 0 || name_off >= chunk_size) continue;  // SV_VertexID and friends
+            if (sysval != 0) {
+                // D3D_NAME: 1 POSITION, 6 VERTEX_ID, 7 PRIMITIVE_ID, 8 INSTANCE_ID, 9 IS_FRONT_FACE,
+                // 10 SAMPLE_INDEX; clip and cull distances are 2 and 3.
+                switch (sysval) {
+                    case 6: system_values |= kReadsVertexId; break;
+                    case 7: system_values |= kReadsPrimitiveId; break;
+                    case 8: system_values |= kReadsInstanceId; break;
+                    case 1: case 2: case 3: case 9: case 10: break;
+                    default: system_values |= kReadsOtherSystemValue;
+                }
+                continue;
+            }
+            if (stage != Stage::Vertex || name_off >= chunk_size) continue;
             ProgramInput in;
             in.semantic = semantic_from(reinterpret_cast<const char*>(data + name_off));
             in.index = uint8_t(sem_index);
@@ -252,7 +267,9 @@ public:
     void generate_mips(Texture* t) override;
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
     void update_buffer(Buffer* b, const void* data, size_t size) override;
-    void write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
+    bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
+    uint64_t insert_fence() override;
+    bool fence_done(uint64_t fence) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
@@ -312,6 +329,11 @@ private:
     };
     CB constants_[int(Stage::Count)][16];
     ID3D11Buffer* defaults_ = nullptr;  // constant attributes: zeros, then (1,1,1,1) for COLOR
+    // Fences: event queries not yet seen done, oldest first, and the newest fence seen done.
+    std::vector<std::pair<uint64_t, ID3D11Query*>> fences_;
+    std::vector<ID3D11Query*> spare_queries_;
+    uint64_t next_fence_ = 1, done_fence_ = 0;
+    bool fence_failed_ = false;
 };
 
 D3D11Device* g_device = nullptr;
@@ -448,6 +470,8 @@ bool D3D11Device::init(int width, int height, const char* title) {
 }
 
 D3D11Device::~D3D11Device() {
+    for (auto& f : fences_) f.second->Release();
+    for (ID3D11Query* q : spare_queries_) q->Release();
     for (auto& p : blend_states_) p.second->Release();
     for (auto& p : raster_states_) p.second->Release();
     for (auto& p : depth_states_) p.second->Release();
@@ -547,11 +571,14 @@ std::unique_ptr<Buffer> D3D11Device::create_buffer(BufferKind kind, size_t size,
     if (usage == BufferUsage::Static) {
         // One discarding map first, so later no-overwrite maps have a buffer to write into.
         D3D11_MAPPED_SUBRESOURCE m;
-        if (SUCCEEDED(ctx_->Map(b->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            std::memset(m.pData, 0, b->size);
-            if (data) std::memcpy(m.pData, data, size);
-            ctx_->Unmap(b->buf, 0);
+        HRESULT mh = ctx_->Map(b->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m);
+        if (FAILED(mh)) {
+            RERROR("d3d11", "Map of a new %zu-byte buffer failed: 0x%08lx", size, mh);
+            return nullptr;  // the destructor fixes the counters
         }
+        std::memset(m.pData, 0, b->size);
+        if (data) std::memcpy(m.pData, data, size);
+        ctx_->Unmap(b->buf, 0);
     } else if (data) {
         update_buffer(b.get(), data, size);
     }
@@ -570,18 +597,58 @@ void D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
     counters().buffer_write_bytes += size;
 }
 
-void D3D11Device::write_buffer(Buffer* b, size_t offset, const void* data, size_t size) {
+bool D3D11Device::write_buffer(Buffer* b, size_t offset, const void* data, size_t size) {
     auto* db = static_cast<D3DBuffer*>(b);
-    if (!db || !db->buf || !size || offset >= b->size) return;
-    if (size > b->size - offset) size = b->size - offset;
+    if (!db || !db->buf || !size || offset >= b->size || size > b->size - offset) return false;
     // A dynamic buffer streamed from offset 0 gets a fresh copy (earlier draws keep theirs).
     D3D11_MAP mode = b->usage == BufferUsage::Dynamic && offset == 0 ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
     D3D11_MAPPED_SUBRESOURCE m;
-    if (FAILED(ctx_->Map(db->buf, 0, mode, 0, &m))) return;
+    HRESULT hr = ctx_->Map(db->buf, 0, mode, 0, &m);
+    if (FAILED(hr)) {
+        RERROR("d3d11", "Map of a %zu-byte buffer at %zu failed: 0x%08lx", b->size, offset, hr);
+        return false;
+    }
     std::memcpy(static_cast<uint8_t*>(m.pData) + offset, data, size);
     ctx_->Unmap(db->buf, 0);
     counters().buffer_writes++;
     counters().buffer_write_bytes += size;
+    return true;
+}
+
+uint64_t D3D11Device::insert_fence() {
+    uint64_t n = next_fence_++;
+    ID3D11Query* q = nullptr;
+    if (!spare_queries_.empty()) {
+        q = spare_queries_.back();
+        spare_queries_.pop_back();
+    } else {
+        D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+        if (FAILED(dev_->CreateQuery(&qd, &q))) q = nullptr;
+    }
+    if (!q) {
+        // No query: this fence is never seen done, so what waits on it is never reused. Safe,
+        // at the cost of memory.
+        if (!fence_failed_) RERROR("d3d11", "CreateQuery(EVENT) failed: GPU fences never complete");
+        fence_failed_ = true;
+        return n;
+    }
+    ctx_->End(q);
+    fences_.push_back({n, q});
+    return n;
+}
+
+bool D3D11Device::fence_done(uint64_t fence) {
+    if (fence <= done_fence_) return true;
+    // Queries finish in order: take the done ones off the front.
+    size_t k = 0;
+    for (; k < fences_.size(); k++) {
+        BOOL done = FALSE;
+        if (ctx_->GetData(fences_[k].second, &done, sizeof done, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || !done) break;
+        done_fence_ = fences_[k].first;
+        spare_queries_.push_back(fences_[k].second);
+    }
+    fences_.erase(fences_.begin(), fences_.begin() + ptrdiff_t(k));
+    return fence <= done_fence_;
 }
 
 std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* blob, size_t size) {
@@ -591,9 +658,10 @@ std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* bl
     if (stage == Stage::Vertex) {
         hr = dev_->CreateVertexShader(blob, size, nullptr, &p->vs);
         p->blob.assign(static_cast<const uint8_t*>(blob), static_cast<const uint8_t*>(blob) + size);
-        p->inputs = parse_isgn(static_cast<const uint8_t*>(blob), size);
+        p->inputs = parse_isgn(static_cast<const uint8_t*>(blob), size, stage, p->system_values);
     } else {
         hr = dev_->CreatePixelShader(blob, size, nullptr, &p->ps);
+        parse_isgn(static_cast<const uint8_t*>(blob), size, stage, p->system_values);
     }
     if (FAILED(hr)) {
         RERROR("d3d11", "Create%sShader failed: 0x%08lx", stage == Stage::Vertex ? "Vertex" : "Pixel", hr);
