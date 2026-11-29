@@ -31,6 +31,7 @@
 #include "core/log.h"
 #include "player/player.h"
 #include "player/report.h"
+#include "player/stats.h"
 #include "render/image.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
@@ -398,6 +399,9 @@ void screenshots() {
     }
     int f = frame_number();
     if (frames.empty() || std::find(frames.begin(), frames.end(), f) == frames.end() || !device()) return;
+    // Reading back and encoding the PNGs is test tooling, not the frame's work.
+    LARGE_INTEGER t0, t1, freq;
+    QueryPerformanceCounter(&t0);
     int bw = 0, bh = 0;
     device()->backbuffer_size(bw, bh);
     std::string base = "shot-" + std::to_string(f);
@@ -406,6 +410,9 @@ void screenshots() {
     Il2CppClass* um = managed::find_class("Assembly-CSharp.dll", "com.twissgreen.unity", "UnityMain");
     if (um && managed::static_field(um, "cam_rt", &cam_rt) && cam_rt)
         if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(cam_rt))) save((base + "-cam_rt.png").c_str(), rt, rt->width, rt->height);
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&freq);
+    player::stats::exclude(double(t1.QuadPart - t0.QuadPart) / double(freq.QuadPart));
 }
 
 void probe_after_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks) {

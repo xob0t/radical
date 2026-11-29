@@ -22,6 +22,7 @@ add_library(radical_runtime OBJECT
   runtime/scripting/icalls.cpp
   runtime/player/player.cpp
   runtime/player/report.cpp
+  runtime/player/stats.cpp
   runtime/player/scene_level0.cpp
   runtime/bindings/core.cpp
   runtime/bindings/camera.cpp
@@ -33,6 +34,9 @@ if(WIN32)
   target_sources(radical_runtime PRIVATE runtime/scripting/stubs_win64.cpp)
 endif()
 target_include_directories(radical_runtime PUBLIC runtime)
+if(WIN32)
+  target_link_libraries(radical_runtime PUBLIC psapi)  # GetProcessMemoryInfo (player/stats)
+endif()
 target_compile_options(radical_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 # Areas that grow on their own add their sources here with target_sources(radical_runtime ...).
