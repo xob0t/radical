@@ -53,4 +53,6 @@ if(WIN32)
   target_link_libraries(radical PRIVATE radical_runtime)
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_options(radical PRIVATE -static -municode)
+  # The notices of the libraries compiled in travel with the binary.
+  configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 endif()

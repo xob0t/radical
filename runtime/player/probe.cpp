@@ -17,6 +17,8 @@
 //   batching   when draws may merge: the DXBC transform check on synthetic programs (accepted
 //              and refused shapes), T2D's own and FXC-compiled ones, and the system values
 //              (SV_VertexID, SV_InstanceID, SV_PrimitiveID) that forbid batching
+//   png        LoadImage's PNG decoding against stb_image byte for byte, on synthetic PNGs of
+//              every kind (palette, gray 1-16 bit, gray+alpha, RGB, RGBA, tRNS, Adam7)
 //   mesh       the native Mesh: channels, formats, sharing, bounds, submeshes, Clear,
 //              UploadMeshData (called directly: the game's metadata has no Mesh getters)
 #ifdef _WIN32
@@ -47,6 +49,7 @@
 #include "player/test_calls.h"
 #include "render/dxbc_scan.h"
 #include "render/geometry_pool.h"
+#include "render/image.h"
 #include "render/material.h"
 #include "render/renderer.h"
 #include "render/objects.h"
@@ -866,6 +869,183 @@ void probe_batching() {
 #endif
 }
 
+namespace png_test {
+
+uint32_t crc32(const uint8_t* p, size_t n, uint32_t c = 0xffffffffu) {
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
+    }
+    return c;
+}
+
+void put32(std::vector<uint8_t>& v, uint32_t x) {
+    for (int s = 24; s >= 0; s -= 8) v.push_back(uint8_t(x >> s));
+}
+
+void chunk(std::vector<uint8_t>& png, const char* type, const std::vector<uint8_t>& data) {
+    put32(png, uint32_t(data.size()));
+    size_t start = png.size();
+    png.insert(png.end(), type, type + 4);
+    png.insert(png.end(), data.begin(), data.end());
+    put32(png, crc32(&png[start], png.size() - start) ^ 0xffffffffu);
+}
+
+// zlib with stored blocks: any inflater must handle them, and the filters still vary.
+std::vector<uint8_t> zlib_stored(const std::vector<uint8_t>& raw) {
+    std::vector<uint8_t> z = {0x78, 0x01};
+    size_t at = 0;
+    do {
+        size_t n = std::min<size_t>(65535, raw.size() - at);
+        z.push_back(at + n == raw.size() ? 1 : 0);
+        z.push_back(uint8_t(n));
+        z.push_back(uint8_t(n >> 8));
+        z.push_back(uint8_t(~n));
+        z.push_back(uint8_t(~n >> 8));
+        z.insert(z.end(), raw.begin() + ptrdiff_t(at), raw.begin() + ptrdiff_t(at + n));
+        at += n;
+    } while (at < raw.size());
+    uint32_t a = 1, b = 0;
+    for (uint8_t c : raw) {
+        a = (a + c) % 65521;
+        b = (b + a) % 65521;
+    }
+    put32(z, b << 16 | a);
+    return z;
+}
+
+int paeth(int a, int b, int c) {
+    int p = a + b - c, pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
+struct Kind {
+    int color, depth;
+    bool trns, interlace;
+};
+
+int channels(int color) { return color == 0 ? 1 : color == 2 ? 3 : color == 3 ? 1 : color == 4 ? 2 : 4; }
+
+// A w x h image of the kind, every sample from a fixed sequence; with tRNS, about a quarter of
+// the pixels are the transparent key (or palette entries with alpha 0 and a non-zero colour).
+std::vector<uint8_t> make_png(const Kind& k, int w, int h) {
+    const int ch = channels(k.color), maxv = (1 << k.depth) - 1;
+    uint32_t seed = 12345u + uint32_t(k.color * 100 + k.depth * 10 + k.trns * 3 + k.interlace);
+    auto rnd = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return seed >> 8;
+    };
+    const int key[3] = {maxv / 3, maxv / 2 + 1 > maxv ? maxv : maxv / 2 + 1, maxv};
+    std::vector<int> samples(size_t(w) * h * ch);
+    for (int i = 0; i < w * h; i++)
+        for (int c = 0; c < ch; c++) {
+            int v = int(rnd() % uint32_t(maxv + 1));
+            if (k.trns && (k.color == 0 || k.color == 2) && i % 4 == 1) v = key[c];
+            if ((k.color == 4 || k.color == 6) && c == ch - 1 && i % 5 == 2) v = 0;  // alpha 0, colour kept
+            samples[size_t(i) * ch + c] = v;
+        }
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, ihdr;
+    put32(ihdr, uint32_t(w));
+    put32(ihdr, uint32_t(h));
+    ihdr.insert(ihdr.end(), {uint8_t(k.depth), uint8_t(k.color), 0, 0, uint8_t(k.interlace ? 1 : 0)});
+    chunk(png, "IHDR", ihdr);
+    if (k.color == 3) {
+        std::vector<uint8_t> plte, trns;
+        for (int i = 0; i <= maxv; i++) {
+            plte.insert(plte.end(), {uint8_t(rnd()), uint8_t(rnd()), uint8_t(rnd() | 1)});
+            trns.push_back(i % 3 == 1 ? 0 : uint8_t(rnd()));
+        }
+        chunk(png, "PLTE", plte);
+        if (k.trns) chunk(png, "tRNS", trns);
+    } else if (k.trns && (k.color == 0 || k.color == 2)) {
+        std::vector<uint8_t> t;
+        for (int c = 0; c < ch; c++) t.insert(t.end(), {uint8_t(key[c] >> 8), uint8_t(key[c])});
+        chunk(png, "tRNS", t);
+    }
+    // Rows of each pass (Adam7 or the whole image), packed, each with a filter in turn.
+    static const int ax[7] = {0, 4, 0, 2, 0, 1, 0}, ay[7] = {0, 0, 4, 0, 2, 0, 1}, dx[7] = {8, 8, 4, 4, 2, 2, 1},
+                     dy[7] = {8, 8, 8, 4, 4, 2, 2};
+    const int bpp_bits = ch * k.depth, bpp = std::max(1, bpp_bits / 8);
+    std::vector<uint8_t> raw;
+    int filter = 0;
+    for (int pass = 0; pass < (k.interlace ? 7 : 1); pass++) {
+        int x0 = k.interlace ? ax[pass] : 0, y0 = k.interlace ? ay[pass] : 0, sx = k.interlace ? dx[pass] : 1,
+            sy = k.interlace ? dy[pass] : 1;
+        int pw = x0 >= w ? 0 : (w - x0 + sx - 1) / sx, ph = y0 >= h ? 0 : (h - y0 + sy - 1) / sy;
+        if (!pw || !ph) continue;
+        size_t row_bytes = (size_t(pw) * bpp_bits + 7) / 8;
+        std::vector<uint8_t> prev(row_bytes, 0), cur(row_bytes);
+        for (int py = 0; py < ph; py++) {
+            std::fill(cur.begin(), cur.end(), 0);
+            size_t bit = 0;
+            for (int px = 0; px < pw; px++) {
+                int i = (y0 + py * sy) * w + x0 + px * sx;
+                for (int c = 0; c < ch; c++) {
+                    int v = samples[size_t(i) * ch + c];
+                    if (k.depth == 16) {
+                        cur[bit / 8] = uint8_t(v >> 8);
+                        cur[bit / 8 + 1] = uint8_t(v);
+                    } else if (k.depth == 8) {
+                        cur[bit / 8] = uint8_t(v);
+                    } else {
+                        cur[bit / 8] |= uint8_t(v << (8 - k.depth - int(bit % 8)));
+                    }
+                    bit += size_t(k.depth);
+                }
+            }
+            raw.push_back(uint8_t(filter));
+            for (size_t x = 0; x < row_bytes; x++) {
+                int a = x >= size_t(bpp) ? cur[x - size_t(bpp)] : 0, b = prev[x], c = x >= size_t(bpp) ? prev[x - size_t(bpp)] : 0;
+                int pred = filter == 0 ? 0 : filter == 1 ? a : filter == 2 ? b : filter == 3 ? (a + b) / 2 : paeth(a, b, c);
+                raw.push_back(uint8_t(cur[x] - pred));
+            }
+            prev = cur;
+            filter = (filter + 1) % 5;
+        }
+    }
+    chunk(png, "IDAT", zlib_stored(raw));
+    chunk(png, "IEND", {});
+    return png;
+}
+
+}  // namespace png_test
+
+// LoadImage's decoder against stb_image (what it returned before Wuffs), byte for byte, over
+// every PNG kind: palette 1/2/4/8, gray 1/2/4/8/16, gray+alpha 8/16, RGB 8/16, RGBA 8/16,
+// with and without tRNS where it applies, plain and Adam7, at a size that splits Adam7 passes.
+void probe_png() {
+    using png_test::Kind;
+    std::vector<Kind> kinds;
+    for (bool interlace : {false, true})
+        for (int depth : {1, 2, 4, 8, 16}) {
+            kinds.push_back({0, depth, false, interlace});
+            kinds.push_back({0, depth, true, interlace});
+            if (depth <= 8) {
+                kinds.push_back({3, depth, false, interlace});
+                kinds.push_back({3, depth, true, interlace});
+            }
+            if (depth >= 8) {
+                kinds.push_back({2, depth, false, interlace});
+                kinds.push_back({2, depth, true, interlace});
+                kinds.push_back({4, depth, false, interlace});
+                kinds.push_back({6, depth, false, interlace});
+            }
+        }
+    int same = 0, differ = 0;
+    for (const Kind& k : kinds) {
+        std::vector<uint8_t> png = png_test::make_png(k, 13, 11), a, b;
+        int wa = 0, ha = 0, wb = 0, hb = 0;
+        bool oka = render::image::decode(png.data(), png.size(), a, wa, ha, true);
+        bool okb = render::image::decode_reference(png.data(), png.size(), b, wb, hb, true);
+        bool ok = oka && okb && wa == wb && ha == hb && a == b && wa == 13 && ha == 11;
+        (ok ? same : differ)++;
+        if (!ok)
+            check(false, "png: colour type %d, %d-bit%s%s: LoadImage's decode differs from stb_image", k.color, k.depth,
+                  k.trns ? ", tRNS" : "", k.interlace ? ", Adam7" : "");
+    }
+    check(differ == 0, "png: %d PNG kinds decode byte-identical to stb_image (%d differ)", same, differ);
+}
+
 // The TEST-ONLY call harness's guards (test_calls.h): its allowlist and its sandbox check.
 void probe_testcalls() {
     using namespace test_calls;
@@ -900,7 +1080,7 @@ int run_probes(const std::string& names) {
     const std::pair<const char*, std::function<void()>> all[] = {
         {"scene", probe_scene}, {"find", probe_find}, {"resources", probe_resources},
         {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input},
-        {"testcalls", probe_testcalls}, {"mesh", probe_mesh}, {"batching", probe_batching}};
+        {"testcalls", probe_testcalls}, {"mesh", probe_mesh}, {"batching", probe_batching}, {"png", probe_png}};
     std::vector<std::string> wanted;
     std::stringstream ss(names);
     for (std::string n; std::getline(ss, n, ',');) wanted.push_back(n);
