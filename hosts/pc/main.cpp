@@ -12,6 +12,11 @@
 // with the type-tree schemas in --schemas (default <work>/typetrees, made by
 // tools/typetrees/gen_schema.py). --hand-scene builds level0 by hand instead of loading it, for
 // comparison; --probe runs test probes (runtime/player/probe.cpp) instead of the game.
+//
+// --frames N stops after N frames; without it (or with 0) the game runs until it quits or its
+// window is closed. Exit codes: 0 the run ended normally; 1 a runtime error (no game data or
+// scene, a failed probe, or the player suspended with nothing able to give focus back);
+// 2 bad command-line arguments or a bad RADICAL_INPUT_SCRIPT; 3 a native crash.
 #include <windows.h>
 
 #include <cstdio>
@@ -295,14 +300,17 @@ void run_engine_managed_init() {
 void usage() {
     std::fprintf(stderr,
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
-                 "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,settings,prefs,fields]\n");
+                 "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,settings,prefs,fields,input]\n"
+                 "  --frames N   stop after N frames; default 0: run until the game quits or the window is closed\n"
+                 "exit codes: 0 normal end; 1 runtime error (no game data or scene, a failed probe, suspended with\n"
+                 "            nothing able to give focus back); 2 bad arguments or input script; 3 native crash\n");
 }
 
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
     std::wstring game_dir, dump_path, work_dir, schema_dir, probe;
-    int frames = 120;
+    int frames = 0;  // no limit
     bool ignore_quit = false, hand_scene = false;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];

@@ -261,10 +261,11 @@ bool runs_in_background() {
 // Focus is lost and the player doesn't run in the background.
 bool suspended() { return g_focus_sent && !g_has_focus && !runs_in_background(); }
 
-// Pumps devices until the app has focus again. Returns false when the run must stop: the window
-// was closed, or nothing can give focus back (a hidden window and no later `focus 1` in the
-// input script).
-bool wait_while_suspended(int next_frame) {
+// Pumps devices until the app has focus again.
+enum class Resume { Resumed, WindowClosed, Stuck };
+// Stuck: nothing can give focus back (a hidden window and no later `focus 1` in the input
+// script); the run stops with exit code 1.
+Resume wait_while_suspended(int next_frame) {
     RLOG("player", "suspended before frame %d: focus lost and runInBackground is off", next_frame);
     double since = state.realtime_since_startup();
     while (!screen::focused()) {
@@ -272,19 +273,24 @@ bool wait_while_suspended(int next_frame) {
         if (gfx::Device* dev = gfx::existing_device(); dev && !dev->pump_events()) {
             state.quit_requested = true;
             RLOG("player", "window closed while suspended");
-            return false;
+            return Resume::WindowClosed;
         }
         if (screen::focused()) break;
         if (!screen::real_focus_matters()) {
             RERROR("player", "suspended with a window that never takes focus and no later 'focus 1' in the input "
-                             "script: stopping the run");
-            return false;
+                             "script: stopping the run (exit code 1)");
+            return Resume::Stuck;
         }
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
     }
     timing::resume();
     RLOG("player", "resumed after %.2f s suspended", state.realtime_since_startup() - since);
-    return true;
+    return Resume::Resumed;
+}
+
+bool window_closed() {
+    gfx::Device* dev = gfx::existing_device();
+    return dev && !dev->pump_events();
 }
 
 }  // namespace
@@ -424,7 +430,11 @@ int run(const Options& options) {
     probe_progress("after scene Awake/OnEnable");
 
     double next_fixed_time = 0;  // the first fixed step runs at time 0, before the first Update
-    for (int frame = 0; frame < options.frames; frame++) {
+    // options.frames <= 0: no limit; the run ends when the game quits or the window is closed.
+    const bool limited = options.frames > 0;
+    int rc = 0;
+    int last_frame = -1;
+    for (int frame = 0; !limited || frame < options.frames; frame++) {
         // Frame start: last frame's Screen changes, the frame's time, then input latched once
         // for the whole frame (FixedUpdate and Update see the same keys).
         screen::begin_frame();
@@ -460,7 +470,13 @@ int run(const Options& options) {
         render_cameras(where);
         timing::end_frame();
         report::note_frame(frame);
-        if (frame == 0 || frame + 1 == options.frames) probe_progress(where + " end");
+        last_frame = frame;
+        if (frame == 0 || (limited && frame + 1 == options.frames)) probe_progress(where + " end");
+        if (window_closed()) {
+            // Closing the window ends the run even with --ignore-quit.
+            RLOG("player", "window closed: stopping after frame %d", frame);
+            break;
+        }
         if (state.quit_requested && !options.ignore_quit) {
             RLOG("player", "Application.Quit was called: stopping after frame %d, as Unity would", frame);
             break;
@@ -469,14 +485,19 @@ int run(const Options& options) {
             // Focus lost with runInBackground off: Unity's player gives the frame that follows
             // OnApplicationPause(true) (this one), then stops simulating and rendering and only
             // pumps messages until focus comes back.
-            if (!wait_while_suspended(frame + 1)) break;
+            Resume r = wait_while_suspended(frame + 1);
+            if (r == Resume::Stuck) rc = 1;
+            if (r != Resume::Resumed) break;
         }
     }
+    // Without a frame limit (or stopped early), the last frame's progress line is written here.
+    if (last_frame > 0 && !(limited && last_frame + 1 == options.frames))
+        probe_progress("frame " + std::to_string(last_frame) + " end");
     icalls::set_phase("shutdown");
     save_player_prefs();
     probe_progress("end of run");
     report::write(options.report_path);
-    return 0;
+    return rc;
 }
 
 }  // namespace radical::player

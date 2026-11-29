@@ -11,7 +11,7 @@
 namespace radical::player {
 
 struct Options {
-    int frames = 120;
+    int frames = 0;  // frames to run; 0: no limit (until the game quits or the window is closed)
     // Unity quits at the end of the frame in which Application.Quit was called. With this set
     // the spike keeps running instead, to see what the frame loop would call next.
     bool ignore_quit = false;

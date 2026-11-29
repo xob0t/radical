@@ -30,5 +30,5 @@ The PS Vita and the Vita3K host `green` are shared with other sessions. Use the 
 
 - Toolchain: MinGW-w64 GCC 15.2, CMake and Ninja. Build with `cmake -G Ninja -B build && cmake --build build`.
 - Schemas: `python -I tools/typetrees/gen_schema.py 6000.0.60f1 6000.0.51f1`.
-- Run: `RADICAL_WINDOW=hidden build/radical.exe --game "<T2D folder>" --frames N`. If you pass `--work <dir>`, also pass `--schemas work/typetrees`.
+- Run: `RADICAL_WINDOW=hidden build/radical.exe --game "<T2D folder>" --frames N`. Always pass `--frames N`: without it the game runs until it quits, and a hidden window can't be closed. If you pass `--work <dir>`, also pass `--schemas work/typetrees`.
 - Output: the icall report is in `work/run/icall-report.txt` and the log in `work/run/radical.log`.
