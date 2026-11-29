@@ -1,5 +1,48 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# radical
+# Radical
 
-Created in [T3 Code](https://t3.codes).
+Radical is an open runtime for Unity games, for the PS Vita and for PC. It loads a game's shipped Unity data files directly, runs the game's own compiled code, and implements the engine itself: loading, rendering, audio, input, timing and saves. Today a Vita port of a PC Unity game means downgrading it to Unity 2018.2, the last version with a Vita module, and building it with Unity's closed Vita engine and Sony's SDK. Radical replaces that engine with one we can read and change.
+
+The first game is Terminator 2D: NO FATE (Unity 6000.0.60f1, IL2CPP). [docs/plan.md](docs/plan.md) has the architecture, the measured facts behind it, and the milestones.
+
+There are no game files in this repository. You bring your own copy, and Radical only reads it.
+
+## Where it stands
+
+- **PC:** Radical runs T2D's own shipped `GameAssembly.dll` under its own player.
+  - All 19 levels load and run, with input, audio, frame pacing and saves ([docs/coverage.md](docs/coverage.md)).
+  - Frame CPU is about 0.3 ms ([docs/performance.md](docs/performance.md)).
+  - T2D's recovered code can be built into our own `GameAssembly.dll` and compared with the shipped one, call by call ([docs/recovered.md](docs/recovered.md)).
+- **PS Vita:**
+  - Unity 6's IL2CPP runtime and Boehm GC build with the open vitasdk and pass their tests in the Vita3K emulator ([docs/vita-il2cpp.md](docs/vita-il2cpp.md)).
+  - The engine's GXM port is in progress.
+  - Nothing has run on a real console yet.
+- **Steam:** T2D needs Steam. Radical does no Steam emulation, and it refuses to start if the game's `steam_api64.dll` isn't Valve's. Launch it through Steam: set the game's launch options to `"<path>\radical.exe" --game "<game folder>" -- %command%`.
+
+## Building on Windows
+
+You need MinGW-w64 GCC 15, CMake, Ninja and Python 3, and the game installed through Steam.
+
+```sh
+cmake -G Ninja -B build && cmake --build build
+python -I tools/typetrees/gen_schema.py 6000.0.60f1 6000.0.51f1   # type-tree schemas, into work/typetrees
+```
+
+The schemas come from UnityPy's type-tree package, whose source data has no licence, so they are generated on your machine and never committed.
+
+## Running
+
+```sh
+build/radical.exe --game "C:\Program Files (x86)\Steam\steamapps\common\Terminator 2D NO FATE"
+```
+
+Logs and the icall report go to `work/run/`, and saves go to a sandbox in `work/sandbox/`, never your real save folder. `radical.exe --help` lists the options and the `RADICAL_*` environment variables. For automated runs, use `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null` and an explicit `--frames N`.
+
+## Working on it
+
+[AGENTS.md](AGENTS.md) holds the rules every contributor and coding agent follows: no game files, no Steam emulation, hidden and silent test runs, one topic per pull request.
+
+## Licence
+
+MIT ([LICENSE](LICENSE)). The libraries fetched at build time are listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). Unity's libil2cpp, Baselib and IL2CPP tools are read from your own Unity installation when building for the Vita, and are never part of this repository.
