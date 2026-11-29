@@ -76,3 +76,17 @@ Device draws per frame in the level (14,400 frames of play; the later changes dr
 | Device memory for batches | | two ring buffers, 4 MiB vertex and 1 MiB index; the busiest level writes 28 KiB a frame into them |
 
 Before the DXBC check, only matrices with power-of-two scales were moved to world space, and the Hospital went from 167 to 159 draws: most of its sprites are scaled by other factors (torch beams, fades, 398×24 fills). What still splits batches is mostly a change of texture (T2D draws from twelve atlases in depth order), then of shader.
+
+## Object tables
+
+`core/object-tables`. A CPU profile of menu frames (an external stack sampler at a 1 ms period on the main thread) put about 90% of a frame in the player loop's search for scripts and cameras, which walked every live object several times a frame. Each class now has its own list, and the tables are smaller.
+
+| | batching | object tables |
+|---|---|---|
+| Object tables | 14.11 MiB: 96 bytes an object | 8.05 MiB: 55 bytes an object |
+| Frame CPU p50 / p99, Desert Town | 1.36–1.57 / 3.65–3.82 ms | 0.33 / 2.72–2.78 ms |
+| Frame CPU p50 / p99, Cyberdyne HQ 7 | 1.46–1.47 / 3.78–3.81 ms | 0.37–0.40 / 2.47–2.48 ms |
+| Whole run p50, 101 frames of start-up and menu | 1.17 ms | 0.14 ms |
+| Frame 0 / frame 100 end | 706 / 2,911 ms | 685 / 2,775 ms |
+
+Over all 19 levels (14,400 frames of play), frame CPU p50 is 0.23 to 0.41 ms, against 1.52 to 1.82 ms on main.
