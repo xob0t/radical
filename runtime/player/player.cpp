@@ -16,6 +16,7 @@
 #include "player/report.h"
 #include "player/screen.h"
 #include "player/test_calls.h"
+#include "player/stats.h"
 #include "player/timing.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
@@ -489,6 +490,7 @@ int run(const Options& options) {
         send_all(&Messages::late_update, "LateUpdate", where);
         render_cameras(where);
         audio::end_frame(state.unscaled_delta_time);
+        stats::frame_end(frame, timing::frame_work_seconds());
         timing::end_frame();
         report::note_frame(frame);
         last_frame = frame;
@@ -517,6 +519,7 @@ int run(const Options& options) {
     icalls::set_phase("shutdown");
     save_player_prefs();
     audio::shutdown();
+    stats::run_end();
     probe_progress("end of run");
     report::write(options.report_path);
     return rc;

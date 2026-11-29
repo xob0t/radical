@@ -23,16 +23,21 @@ add_library(radical_runtime OBJECT
   runtime/player/player.cpp
   runtime/player/report.cpp
   runtime/player/test_calls.cpp
+  runtime/player/stats.cpp
   runtime/player/scene_level0.cpp
   runtime/bindings/core.cpp
   runtime/bindings/camera.cpp
   runtime/bindings/application.cpp
+  runtime/bindings/math.cpp
 )
 if(WIN32)
   # Win64-only: the icall thunks (x86-64 machine code and SEH-annotated asm).
   target_sources(radical_runtime PRIVATE runtime/scripting/stubs_win64.cpp)
 endif()
 target_include_directories(radical_runtime PUBLIC runtime)
+if(WIN32)
+  target_link_libraries(radical_runtime PUBLIC psapi)  # GetProcessMemoryInfo (player/stats)
+endif()
 target_compile_options(radical_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 # Areas that grow on their own add their sources here with target_sources(radical_runtime ...).
