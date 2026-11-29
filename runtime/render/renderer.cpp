@@ -492,7 +492,8 @@ bool mesh_geometry(Mesh* mesh, int submesh, MeshCall& mc) {
 //     exact zeros), which the CPU repeats exactly, and an identity matrix passes world
 //     positions through unchanged.
 // Items are never reordered, and a batch draws its items' triangles in their order, so blending
-// gives the same result.
+// gives the same result. Programs that read SV_VertexID, SV_InstanceID or SV_PrimitiveID (or
+// another generated value) are never batched: merging renumbers vertices and primitives.
 
 constexpr uint32_t kMaxItemVertices = 256;
 constexpr uint32_t kMaxBatchVertices = 65535;  // 16-bit indices
@@ -513,6 +514,18 @@ bool subshader_disables_batching(const SubShader& sub) {
         if (_stricmp(t.first.c_str(), "DisableBatching") == 0) return _stricmp(t.second.c_str(), "True") == 0;
     return false;
 }
+
+}  // namespace
+
+bool programs_allow_batching(const gfx::Program* vs, const gfx::Program* ps) {
+    // Merged draws renumber vertices and primitives: SV_VertexID and SV_PrimitiveID change, and
+    // a program reading SV_InstanceID or a value we don't know is left alone too.
+    if (!vs || !ps) return false;
+    const uint32_t generated = gfx::kReadsVertexId | gfx::kReadsInstanceId | gfx::kReadsPrimitiveId | gfx::kReadsOtherSystemValue;
+    return !(vs->system_values & generated) && !(ps->system_values & generated);
+}
+
+namespace {
 
 // Whether a pass's programs allow moving vertices to world space on the CPU (see above).
 bool programs_allow_cpu_transform(const ProgramVariant* vs, const ProgramVariant* ps) {
@@ -593,7 +606,7 @@ size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
     size_t want = (bytes + 15) & ~size_t(15);
     if (r.head + want > cap) r.head = 0;  // offset 0 starts the buffer over (see write_buffer)
     size_t off = r.head;
-    dev->write_buffer(r.buf.get(), off, data, bytes);
+    if (!dev->write_buffer(r.buf.get(), off, data, bytes)) return SIZE_MAX;
     r.head += want;
     return off;
 }
@@ -960,6 +973,11 @@ void draw_queue_for(Camera* cam) {
         }
         Props p{q.has_props ? &q.props : nullptr, &q.material->props, &sd};
         if (!prepare_pass(sd, *only, p, q.material->keywords, make_env(Matrix4::identity()), cand)) continue;  // draws nothing
+        if (!programs_allow_batching(cand.vs->program.get(), cand.ps->program.get())) {
+            flush_batch(batch);
+            draw_item(q);
+            continue;
+        }
         bool exact = cpu_exact_matrix(q.matrix) && cpu_exact_positions(q.mesh->channel(0));
         if (!batch.items.empty()) {
             Queued& f = *batch.items[0];

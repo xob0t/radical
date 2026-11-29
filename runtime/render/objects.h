@@ -206,7 +206,7 @@ private:
     const SubMesh* sub(int i) const;
     Extra& extra();
     void freeze_submesh_bounds();  // stores them before the data they follow from changes
-    void drop_cpu_data();
+    bool drop_cpu_data();  // false (and nothing changed) if a device copy couldn't be made
 
     MeshBlob* channels_[3] = {};  // the first three present channels, in channel order
     Extra* extra_ = nullptr;
