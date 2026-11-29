@@ -15,7 +15,8 @@ Radical is an open Unity-compatible runtime for the PS Vita and PC. Read `docs/p
 - Generated type-tree schemas stay in `work/typetrees/`. Their source data, AssetRipper's TypeTreeDumps, has no licence.
 - The game folder and the other `*-vita` repos are read-only. You may copy code from the ports, which are MIT, if you credit them.
 - No Steam emulation. Don't work around the game's Steam or ownership checks. `--ignore-quit` exists for measuring and must not be used to get past a failed check.
-- Before running the game, check that `<game>_Data/Plugins/x86_64/steam_api64.dll` is Valve's: its Authenticode signature must be valid (`Get-AuthenticodeSignature`). On 2026-11-29 the user's install was found with a Steam emulator (RUNE) in place of that DLL. If the check fails, don't run the game against it, don't copy or restore files in the game folder, and stop and report. `tools/recovered/compare.py` already refuses an unsigned DLL.
+- Before running the game, check that `<game>_Data/Plugins/x86_64/steam_api64.dll` is Valve's: its Authenticode signature must be valid (`Get-AuthenticodeSignature`). On 2026-11-29 the user's install was found with a Steam emulator (RUNE) in place of that DLL. If the check fails, don't run the game against it, don't copy or restore files in the game folder, and stop and report. That includes running through a `--plugins` override.
+- `radical.exe` enforces this itself, with no switch to turn it off. Before loading anything of the game's, it checks the installed `steam_api64.dll` and, with `--plugins`, the one there too. It uses WinVerifyTrust, and the signer's organization must be exactly `Valve Corp.`. If a check fails, it logs `refusing to run: ...` and exits 1. `radical --check-steam-api <file>` runs the same check on one file. `tools/recovered/compare.py` makes the same checks before it starts any run.
 
 ## How changes land
 

@@ -15,7 +15,7 @@
 // the buffer at RCX and returns RCX).
 //
 // radical_counting_entry saves the four argument registers (integer and XMM), calls
-// radical_icall_entered(index, return address), restores them and tail-jumps to the target,
+// radical_icall_entered(index, return address, save area), restores them and tail-jumps to the target,
 // which then sees the original arguments, stack and return address.
 //
 // Both entries carry SEH unwind info (.seh_*), so native stack walks and C++ exception
@@ -74,6 +74,7 @@ radical_counting_entry:
     movups %xmm3, 80(%rsp)
     movq %r10, %rcx
     movq 136(%rsp), %rdx
+    leaq 32(%rsp), %r8
     call radical_icall_entered
     movups 32(%rsp), %xmm0
     movups 48(%rsp), %xmm1

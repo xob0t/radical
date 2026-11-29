@@ -20,6 +20,7 @@ add_library(radical_runtime OBJECT
   runtime/scripting/il2cpp_api.cpp
   runtime/scripting/managed.cpp
   runtime/scripting/icalls.cpp
+  runtime/scripting/trace.cpp
   runtime/player/player.cpp
   runtime/player/report.cpp
   runtime/player/test_calls.cpp
@@ -49,8 +50,8 @@ include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outp
 
 if(WIN32)
   # The PC host: runs the game's own GameAssembly.dll.
-  add_executable(radical hosts/pc/main.cpp)
-  target_link_libraries(radical PRIVATE radical_runtime)
+  add_executable(radical hosts/pc/main.cpp hosts/pc/checks.cpp)
+  target_link_libraries(radical PRIVATE radical_runtime wintrust crypt32 bcrypt)
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_options(radical PRIVATE -static -municode)
   # The notices of the libraries compiled in travel with the binary.

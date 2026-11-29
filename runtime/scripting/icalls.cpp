@@ -18,6 +18,7 @@ namespace {
 Registration* g_registrations = nullptr;
 std::vector<Icall> g_icalls;
 std::vector<void*> g_targets;  // per icall: the implementation, or null for stubs
+std::vector<const MethodInfo*> g_method_infos;  // per icall
 std::string g_phase = "startup";
 int g_next_order = 0;
 uintptr_t g_game_base = 0, g_game_size = 0;
@@ -149,6 +150,7 @@ bool bind_all() {
                 size_t index = g_icalls.size();
                 g_icalls.push_back(ic);
                 g_targets.push_back(target);
+                g_method_infos.push_back(m);
                 if (ic.kind == Kind::Libil2cpp) continue;
                 void* thunk = ic.kind == Kind::Implemented ? make_counting_thunk(index, target) : make_stub_thunk(index);
                 il2cpp::il2cpp_add_internal_call(g_icalls[index].name.c_str(), reinterpret_cast<Il2CppMethodPointer>(thunk));
@@ -188,6 +190,7 @@ bool dump_names(const char* path) {
 }
 
 const std::vector<Icall>& all() { return g_icalls; }
+std::vector<const MethodInfo*> methods() { return g_method_infos; }
 
 std::vector<const Icall*> called_in_order() {
     std::vector<const Icall*> out;
@@ -203,6 +206,7 @@ std::vector<const Icall*> called_in_order() {
 extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t return_address) {
     radical::icalls::Icall& ic = radical::icalls::g_icalls[index];
     if (ic.calls++ == 0) radical::icalls::note_first_call(ic, return_address);
+    radical::icalls::trace_stub(index);
     if (ic.creates_placeholder && rcx) {
         auto* self = reinterpret_cast<Il2CppObject*>(rcx);
         if (!radical::managed::cached_ptr(self)) {
@@ -219,7 +223,8 @@ extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t r
     return 0;
 }
 
-extern "C" void radical_icall_entered(uint64_t index, uint64_t return_address) {
+extern "C" void radical_icall_entered(uint64_t index, uint64_t return_address, const void* regs) {
     radical::icalls::Icall& ic = radical::icalls::g_icalls[index];
     if (ic.calls++ == 0) radical::icalls::note_first_call(ic, return_address);
+    radical::icalls::trace_call(index, regs);
 }
