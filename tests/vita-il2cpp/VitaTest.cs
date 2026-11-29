@@ -72,6 +72,18 @@ namespace VitaTest
         public long FreePhycont;
     }
 
+    // Stop-the-world pauses measured by the GC's platform layer (il2cpp-vita/gc/vita_platform.inc).
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GcPauses
+    {
+        public long Pauses;
+        public long WorldUsTotal;  // world stopped: suspend, mark, resume
+        public long WorldUsMax;
+        public long SuspendUsMax;  // suspending the other threads and reading their registers
+        public long ThreadsSuspended;
+        public long ArenaBytes;    // the GC heap's kernel memory blocks
+    }
+
     public delegate int IntCallback(int value);
 
     static class Native
@@ -83,6 +95,8 @@ namespace VitaTest
         [DllImport("__Internal")] public static extern void rt_mem_stats(out MemStats stats);
         [DllImport("__Internal")] public static extern int rt_call_callback(IntCallback callback, int value);
         [DllImport("__Internal")] public static extern long rt_ticks_us();
+        [DllImport("__Internal")] public static extern long rt_bench_native(int kind, int n);
+        [DllImport("__Internal")] public static extern void rt_gc_pauses(out GcPauses pauses, int reset);
     }
 
     // ---- Types for the tests ----
@@ -206,8 +220,16 @@ namespace VitaTest
             Log((ok ? "PASS " : "FAIL ") + name + (detail != null ? " (" + detail + ")" : ""));
         }
 
+        static string PauseReport(GcPauses before, GcPauses after)
+        {
+            return (after.Pauses - before.Pauses) + " collections, world stopped " +
+                ((after.WorldUsTotal - before.WorldUsTotal) / 1000.0).ToString("F1") + " ms in all, longest " +
+                (after.WorldUsMax / 1000.0).ToString("F2") + " ms (suspending threads at most " + (after.SuspendUsMax / 1000.0).ToString("F3") + " ms)";
+        }
+
         static void Run(string name, Action test)
         {
+            Native.rt_gc_pauses(out var pausesBefore, 1);
             long start = clock.ElapsedTicks;
             try
             {
@@ -219,7 +241,9 @@ namespace VitaTest
                 Log("FAIL " + name + " threw " + e.GetType().FullName + ": " + e.Message);
                 Log(e.StackTrace ?? "(no stack trace)");
             }
-            Log("TIME " + name + " " + Ms(clock.ElapsedTicks - start) + " ms");
+            long elapsed = clock.ElapsedTicks - start;
+            Native.rt_gc_pauses(out var pausesAfter, 0);
+            Log("TIME " + name + " " + Ms(elapsed) + " ms; GC: " + PauseReport(pausesBefore, pausesAfter));
         }
 
         static string Ms(long ticks) => (ticks * 1000.0 / Stopwatch.Frequency).ToString("F3");
@@ -260,7 +284,9 @@ namespace VitaTest
             Run("pinvoke", TestPInvoke);
             Run("exception-across-native", TestExceptionAcrossNative);
             Run("threads-monitor", TestThreads);
+            Run("gc-stress-threads", TestGcStressThreads);
             Run("finalizers", TestFinalizers);
+            Run("gc-pause-scaling", TestGcPauseScaling);
             Run("gc-under-load", TestGcUnderLoad);
             Run("gc-with-second-mutator", TestGcWithSecondMutator);
 
@@ -271,9 +297,14 @@ namespace VitaTest
             Run("bench-exception", BenchException);
             Run("bench-string-format", BenchStringFormat);
             Run("bench-dictionary", BenchDictionary);
+            Run("bench-native", BenchNative);
 
             Log(Mem("end"));
-            Log("MEM peak gc_heap=" + (peakGcHeap / 1048576.0).ToString("F2") + "MB");
+            Native.rt_mem_stats(out var endStats);
+            Native.rt_gc_pauses(out var endPauses, 0);
+            Log("MEM peak gc_heap=" + (Math.Max(peakGcHeap, endStats.GcHeap) / 1048576.0).ToString("F2") + "MB (Boehm doesn't return heap here, so the final heap is the peak), " +
+                "GC heap memory blocks=" + (endPauses.ArenaBytes / 1048576.0).ToString("F1") + "MB, collections=" + endPauses.Pauses +
+                ", world stopped " + (endPauses.WorldUsTotal / 1000.0).ToString("F1") + " ms in all");
             Log("RESULT passed=" + passed + " failed=" + failed + " total_ms=" + Ms(clock.ElapsedTicks));
             return failed;
         }
@@ -846,6 +877,35 @@ namespace VitaTest
             return sum;
         }
 
+        // Full-collection pauses against the size of the live heap (trees of Node, as in gc-under-load).
+        static void TestGcPauseScaling()
+        {
+            foreach (int depth in new[] { 12, 14, 16, 18 })
+            {
+                int next = 0;
+                Node root = BuildTree(depth, ref next);
+                GC.Collect();
+                Native.rt_mem_stats(out var m);
+                Native.rt_gc_pauses(out var before, 1);
+                var times = new List<double>();
+                for (int i = 0; i < 3; i++)
+                {
+                    long t0 = clock.ElapsedTicks;
+                    GC.Collect();
+                    times.Add((clock.ElapsedTicks - t0) * 1000.0 / Stopwatch.Frequency);
+                }
+                Native.rt_gc_pauses(out var after, 0);
+                double liveMb = m.GcUsed / 1048576.0;
+                Log("GCSCALE nodes=" + next + " live=" + liveMb.ToString("F2") + "MB heap=" + (m.GcHeap / 1048576.0).ToString("F2") +
+                    "MB full collect avg=" + times.Average().ToString("F2") + " ms (world stopped max " + (after.WorldUsMax / 1000.0).ToString("F2") +
+                    " ms), " + (times.Average() / Math.Max(liveMb, 0.01)).ToString("F2") + " ms/MB live");
+                NotePeak();
+                GC.KeepAlive(root);
+            }
+            GC.Collect();
+            Check("gc-pause-scaling-done", true);
+        }
+
         static void TestGcUnderLoad()
         {
             int next = 0;
@@ -965,6 +1025,73 @@ namespace VitaTest
             Check("gc-second-mutator", workerOk && workerRounds > 0, "rounds=" + workerRounds);
         }
 
+        // Four allocating threads that each keep a checked list only in their locals, short-lived threads started and
+        // ended all the while, and no explicit collections: every collection starts on whichever thread runs out of
+        // heap and has to stop all the others, the main thread included.
+        static void TestGcStressThreads()
+        {
+            const int workers = 4;
+            long deadline = clock.ElapsedTicks + Stopwatch.Frequency * 3;
+            int failures = 0, rounds = 0, spawned = 0;
+            var threads = new List<Thread>();
+            for (int t = 0; t < workers; t++)
+            {
+                int seed = t;
+                var th = new Thread(() =>
+                {
+                    var rng = new Random(seed);
+                    while (clock.ElapsedTicks < deadline)
+                    {
+                        int length = 500 + rng.Next(1500);
+                        Node head = null;
+                        for (int i = 0; i < length; i++)
+                        {
+                            head = new Node { Value = i * 7 + seed, Left = head, Data = (i & 7) == 0 ? new int[i & 63] : null };
+                            if ((i & 15) == 0)
+                            {
+                                var g = new byte[64 + (i & 255)];  // garbage
+                                g[0] = 1;
+                            }
+                        }
+                        int expect = length - 1;
+                        for (var n = head; n != null; n = n.Left, expect--)
+                        {
+                            if (n.Value != expect * 7 + seed || ((expect & 7) == 0) != (n.Data != null) || (n.Data != null && n.Data.Length != (expect & 63)))
+                                Interlocked.Increment(ref failures);
+                        }
+                        if (expect != -1)
+                            Interlocked.Increment(ref failures);
+                        Interlocked.Increment(ref rounds);
+                    }
+                });
+                threads.Add(th);
+                th.Start();
+            }
+            // Thread churn on the main thread, which also allocates.
+            var keep = new List<string>();
+            while (clock.ElapsedTicks < deadline)
+            {
+                var shortLived = new Thread(() =>
+                {
+                    var local = new List<object>();
+                    for (int i = 0; i < 200; i++)
+                        local.Add(new int[16]);
+                    GC.KeepAlive(local);
+                });
+                shortLived.Start();
+                for (int i = 0; i < 200; i++)
+                    keep.Add("s" + i);
+                if (keep.Count > 20000)
+                    keep.Clear();
+                shortLived.Join();
+                spawned++;
+            }
+            foreach (var th in threads)
+                th.Join();
+            Log("stress: " + rounds + " list rounds on " + workers + " threads, " + spawned + " short-lived threads, " + GC.CollectionCount(0) + " collections so far");
+            Check("gc-stress-threads", failures == 0 && rounds > workers, "failures=" + failures + " rounds=" + rounds);
+        }
+
         // ---- Benchmarks ----
 
         static void BenchInterfaceCall()
@@ -1066,6 +1193,19 @@ namespace VitaTest
             long t = clock.ElapsedTicks - t0;
             Log("BENCH string-format: " + (Ns(t, n) / 1000).ToString("F2") + " us/op");
             Check("bench-format-len", len > n * 10);
+        }
+
+        // The native parts of the managed costs above.
+        static void BenchNative()
+        {
+            string[] names = { "empty loop iteration", "GC_malloc(32)", "newlib malloc+free(32)", "pthread mutex lock+unlock", "pthread_getspecific", "sceKernelGetThreadId" };
+            int[] counts = { 10000000, 200000, 200000, 200000, 200000, 200000 };
+            for (int k = 0; k < names.Length; k++)
+            {
+                long us = Native.rt_bench_native(k, counts[k]);
+                Log("BENCH native " + names[k] + ": " + (us * 1000.0 / counts[k]).ToString("F1") + " ns/op");
+            }
+            Check("bench-native-done", true);
         }
 
         static void BenchDictionary()

@@ -2,6 +2,7 @@
  * link straight to these. Built with -fexceptions so a managed exception thrown in a callback can unwind through
  * rt_call_callback's frame (IL2CPP raises managed exceptions as C++ exceptions). */
 #include <malloc.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -94,6 +95,31 @@ void rt_mem_stats(MemStats *out)
     out->free_phycont = info.size_phycont;
 }
 
+void radical_gc_stats(unsigned long *stops, unsigned long *threads, unsigned long long *suspend_us_total,
+                      unsigned long long *suspend_us_max, unsigned long long *world_us_total,
+                      unsigned long long *world_us_max, unsigned long *arena_blocks, unsigned long long *arena_bytes);
+void radical_gc_reset_max(void);
+
+typedef struct GcPauses {
+    int64_t pauses, world_us_total, world_us_max, suspend_us_max, threads_suspended, arena_bytes;
+} GcPauses;
+
+/* Stop-the-world pauses so far (gc/vita_platform.inc); reset clears the maxima. */
+void rt_gc_pauses(GcPauses *out, int32_t reset)
+{
+    unsigned long stops, threads, blocks;
+    unsigned long long suspend_total, suspend_max, world_total, world_max, arena;
+    radical_gc_stats(&stops, &threads, &suspend_total, &suspend_max, &world_total, &world_max, &blocks, &arena);
+    out->pauses = stops;
+    out->world_us_total = world_total;
+    out->world_us_max = world_max;
+    out->suspend_us_max = suspend_max;
+    out->threads_suspended = threads;
+    out->arena_bytes = arena;
+    if (reset)
+        radical_gc_reset_max();
+}
+
 typedef int32_t (*IntCallback)(int32_t);
 
 /* A native frame between two managed ones: the callback's exception has to unwind through here. */
@@ -101,6 +127,33 @@ int32_t rt_call_callback(IntCallback callback, int32_t value)
 {
     volatile int32_t r = callback(value);
     return r + 1;
+}
+
+void *GC_malloc(size_t);
+#include <pthread.h>
+
+/* Native micro-benchmarks, to split managed costs into their native parts. Returns microseconds for n operations.
+ * kind 0: an empty counted loop; 1: GC_malloc(32); 2: newlib malloc+free of 32 bytes; 3: an uncontended
+ * pthread_mutex lock+unlock; 4: pthread_getspecific; 5: sceKernelGetThreadId. */
+static pthread_key_t bench_key;
+int64_t rt_bench_native(int32_t kind, int32_t n)
+{
+    volatile int sink = 0;
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    if (kind == 4 && !bench_key)
+        pthread_key_create(&bench_key, NULL);
+    SceUInt64 t0 = sceKernelGetProcessTimeWide();
+    for (int32_t i = 0; i < n; i++) {
+        switch (kind) {
+        case 0: sink += i; break;
+        case 1: sink += (int)(uintptr_t)GC_malloc(32); break;
+        case 2: { void *p = malloc(32); sink += (int)(uintptr_t)p; free(p); } break;
+        case 3: pthread_mutex_lock(&m); pthread_mutex_unlock(&m); break;
+        case 4: sink += (int)(uintptr_t)pthread_getspecific(bench_key); break;
+        case 5: sink += sceKernelGetThreadId(); break;
+        }
+    }
+    return (int64_t)(sceKernelGetProcessTimeWide() - t0);
 }
 
 int64_t rt_ticks_us(void)

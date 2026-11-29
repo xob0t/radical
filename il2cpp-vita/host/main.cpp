@@ -2,7 +2,7 @@
 //
 // Managed code runs on its own thread with a large stack (the kernel's main thread stack is small and fixed in the
 // eboot), created through pthread so that pthread-embedded and Boehm both know it. Like every thread, it carries
-// SCE_KERNEL_THREAD_ATTR_VM (see gc/vita_stop_world.inc), so the collector can stop it.
+// SCE_KERNEL_THREAD_ATTR_VM (see gc/vita_platform.inc), so the collector can stop it.
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -19,12 +19,14 @@ extern "C" {
 void rt_log(const char* line);
 void rt_log_open(void);
 void rt_log_close(void);
-void radical_gc_stop_stats(unsigned long* stops, unsigned long* threads, unsigned long long* total_us,
-                           unsigned long long* max_us);
+void radical_gc_stats(unsigned long* stops, unsigned long* threads, unsigned long long* suspend_us_total,
+                      unsigned long long* suspend_us_max, unsigned long long* world_us_total,
+                      unsigned long long* world_us_max, unsigned long* arena_blocks, unsigned long long* arena_bytes);
 extern char* GC_stackbottom;  // bdwgc: the cold end of the thread that initializes the GC
 extern void* __stack_base__;  // bdwgc NOSYS's STACKBOTTOM
 
-// newlib's heap, which also holds the GC heap (gc/vita_stop_world.inc: platform_get_mem).
+// newlib's heap: libil2cpp's own allocations (metadata, caches). The GC heap is separate, in kernel memory blocks
+// (gc/vita_platform.inc: platform_get_mem).
 unsigned int _newlib_heap_size_user = RADICAL_HEAP_MB * 1024 * 1024;
 }
 
@@ -143,11 +145,13 @@ static void* managed_main(void*)
     {
         g_exit_code = *(int*)il2cpp_object_unbox(ret);
     }
-    unsigned long stops, threads;
-    unsigned long long total_us, max_us;
-    radical_gc_stop_stats(&stops, &threads, &total_us, &max_us);
-    logf("HOST GC stop-the-world: %lu stops, %lu thread suspensions, suspend+context total %.2f ms, max %.3f ms",
-         stops, threads, total_us / 1000.0, max_us / 1000.0);
+    unsigned long stops, threads, blocks;
+    unsigned long long suspend_total, suspend_max, world_total, world_max, arena;
+    radical_gc_stats(&stops, &threads, &suspend_total, &suspend_max, &world_total, &world_max, &blocks, &arena);
+    logf("HOST GC: %lu stop-the-world pauses, %lu thread suspensions; suspending+reading registers %.2f ms in all "
+         "(max %.3f ms); world stopped %.1f ms in all (max %.2f ms); GC heap blocks %lu, %.1f MB",
+         stops, threads, suspend_total / 1000.0, suspend_max / 1000.0, world_total / 1000.0, world_max / 1000.0,
+         blocks, arena / 1048576.0);
     logf("HOST done in %.2f ms, exit code %d", (sceKernelGetSystemTimeWide() - t0) / 1000.0, g_exit_code);
     return NULL;
 }

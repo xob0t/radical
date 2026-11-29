@@ -24,7 +24,7 @@ set(METADATA "" CACHE FILEPATH "global-metadata.dat")
 set(TITLE_ID "RDCL00001" CACHE STRING "VPK title ID")
 option(RADICAL_GC_INCREMENTAL "Boehm incremental mode with IL2CPP write barriers" OFF)
 set(RADICAL_OPT "-O2" CACHE STRING "optimization flags for Unity's code and the generated code")
-set(RADICAL_HEAP_MB "224" CACHE STRING "newlib heap size in MB (the GC heap is carved from it)")
+set(RADICAL_NEWLIB_HEAP_MB "32" CACHE STRING "newlib heap size in MB (libil2cpp's malloc; the GC heap is in its own memory blocks)")
 
 foreach(v UNITY_IL2CPP GENERATED METADATA)
   if(NOT ${v})
@@ -110,12 +110,12 @@ target_compile_options(il2cpp_generated PRIVATE ${PREFIX} ${COMMON_FLAGS} ${UNIT
 # ---- The host: boots IL2CPP, provides the test's native functions ----
 add_executable(radical_il2cpp_test ${V}/host/main.cpp ${V}/host/native_test.c)
 target_include_directories(radical_il2cpp_test PRIVATE ${IL2CPP_INCLUDES})
-target_compile_definitions(radical_il2cpp_test PRIVATE ${IL2CPP_DEFINES} RADICAL_HEAP_MB=${RADICAL_HEAP_MB})
+target_compile_definitions(radical_il2cpp_test PRIVATE ${IL2CPP_DEFINES} RADICAL_HEAP_MB=${RADICAL_NEWLIB_HEAP_MB})
 target_compile_options(radical_il2cpp_test PRIVATE ${PREFIX} -O2 -g -fexceptions -funwind-tables -Wall)
 
 # --start-group: libil2cpp, the generated code, the OS layer and the GC call each other.
 # --wrap=sceKernelCreateThread: every thread (pthread-embedded's too) is created with SCE_KERNEL_THREAD_ATTR_VM, so
-# the collector can suspend it and read its registers (gc/vita_stop_world.inc).
+# the collector can suspend it and read its registers (gc/vita_platform.inc).
 target_link_options(radical_il2cpp_test PRIVATE -Wl,--gc-sections -Wl,--wrap=sceKernelCreateThread -Wl,--wrap=abort -Wl,-Map=${CMAKE_BINARY_DIR}/radical_il2cpp_test.map)
 target_link_libraries(radical_il2cpp_test
   -Wl,--start-group il2cpp_generated il2cpp_vm il2cpp_vita_os vita_gc -Wl,--end-group

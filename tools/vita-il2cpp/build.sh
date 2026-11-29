@@ -1,7 +1,11 @@
 #!/bin/bash
 # Vita gate 1, step 2 of 2: build the VPK on green in the vitasdk Docker image.
 #
-#   bash tools/vita-il2cpp/build.sh [--unity <Unity root>] [--work work/vita-il2cpp] [--jobs N] [-- extra cmake args]
+#   bash tools/vita-il2cpp/build.sh [--unity <Unity root>] [--work work/vita-il2cpp] [--jobs N] [--variant NAME]
+#                                   [-- extra cmake args]
+#
+# --variant NAME builds in build-NAME on green and writes <work>/out-NAME, so variants (for example
+# `--variant inc -- -DRADICAL_GC_INCREMENTAL=ON` or `--variant os -- -DRADICAL_OPT=-Os`) don't rebuild each other.
 #
 # Runs from the repo root on the PC, after tools/vita-il2cpp/convert.py. It copies to green, under
 # /opt/vita3k/radical (outside any repo): Unity's libil2cpp and external/ sources (once; a read-only reference copy
@@ -15,11 +19,13 @@ JOBS=12
 REMOTE=/opt/vita3k/radical
 HOST=green
 EXTRA=()
+VARIANT=
 while [ $# -gt 0 ]; do
   case "$1" in
     --unity) UNITY="$2"; shift 2 ;;
     --work) WORK="$2"; shift 2 ;;
     --jobs) JOBS="$2"; shift 2 ;;
+    --variant) VARIANT="$2"; shift 2 ;;
     --) shift; EXTRA=("$@"); break ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
@@ -31,6 +37,8 @@ cd "$ROOT"
 IL2CPP_DIR="$(cygpath -u "$UNITY" 2>/dev/null || echo "$UNITY")/Editor/Data/il2cpp"
 UNITY_REMOTE=$REMOTE/unity-6000.0.60f1-il2cpp
 BUILD_NAME=$(basename "$WORK")
+BDIR=build${VARIANT:+-$VARIANT}
+ODIR=$WORK/out${VARIANT:+-$VARIANT}
 
 # Unity's sources: copied once (they don't change for a given Unity version).
 if ! ssh "$HOST" "test -d $UNITY_REMOTE/external/google"; then
@@ -54,13 +62,14 @@ sync_dir "$WORK/data" "$REMOTE/$BUILD_NAME/data"
 echo "building on $HOST (vitasdk/vitasdk)"
 ssh "$HOST" "docker run --rm --name radical-vitasdk-build -v $REMOTE:/w -w /w/$BUILD_NAME vitasdk/vitasdk bash -c '
   set -e
-  cmake -S /w/src/il2cpp-vita -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  cmake -S /w/src/il2cpp-vita -B $BDIR -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DUNITY_IL2CPP=/w/unity-6000.0.60f1-il2cpp -DGENERATED=/w/$BUILD_NAME/cpp \
-    -DMETADATA=/w/$BUILD_NAME/data/Metadata/global-metadata.dat ${EXTRA[*]:-} > cmake.log 2>&1 || { tail -30 cmake.log; exit 1; }
-  ninja -C build -k 0 -j$JOBS > build.log 2>&1 || { grep -E \"error|undefined reference|FAILED\" build.log | head -80; exit 1; }
-  arm-vita-eabi-size -A build/radical_il2cpp_test > build/size.txt
-  ls -la build/*.vpk build/eboot.bin
+    -DMETADATA=/w/$BUILD_NAME/data/Metadata/global-metadata.dat ${EXTRA[*]:-} > $BDIR.cmake.log 2>&1 || { tail -30 $BDIR.cmake.log; exit 1; }
+  ninja -C $BDIR -k 0 -j$JOBS > $BDIR.log 2>&1 || { grep -E \"error|undefined reference|FAILED\" $BDIR.log | head -80; exit 1; }
+  arm-vita-eabi-size -A $BDIR/radical_il2cpp_test > $BDIR/size.txt
+  ls -la $BDIR/*.vpk $BDIR/eboot.bin
 '"
-mkdir -p "$WORK/out"
-scp -q "$HOST:$REMOTE/$BUILD_NAME/build/radical_il2cpp_test.vpk" "$HOST:$REMOTE/$BUILD_NAME/build/size.txt" "$WORK/out/"
-echo "VPK: $WORK/out/radical_il2cpp_test.vpk"
+mkdir -p "$ODIR"
+scp -q "$HOST:$REMOTE/$BUILD_NAME/$BDIR/radical_il2cpp_test.vpk" "$HOST:$REMOTE/$BUILD_NAME/$BDIR/size.txt" \
+  "$HOST:$REMOTE/$BUILD_NAME/$BDIR/radical_il2cpp_test.map" "$ODIR/"
+echo "VPK: $ODIR/radical_il2cpp_test.vpk"
