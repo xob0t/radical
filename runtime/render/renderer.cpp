@@ -689,7 +689,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     g_active = saved_active;
     bind_device_target(g_active);
     probe_after_cameras(cams, hooks);
-    if (dev) dev->present(player::state.vsync_count);
+    if (dev) dev->present(player::present_interval());
     // Items for no particular camera live for the frame.
     g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [](const Queued& q) { return q.camera == nullptr; }),
                   g_queue.end());

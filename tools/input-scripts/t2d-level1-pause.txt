@@ -1,0 +1,16 @@
+# Title -> Story mode -> No Problemo -> intro cutscene -> Level 1 (Desert Town) -> pause.
+# Frames are Time.frameCount with RADICAL_FIXED_DT=1 (one FixedUpdate per frame).
+frame 600 tap Return 3     # skip the intro to the title menu
+frame 900 tap Return 3     # START -> Select Mode
+frame 1000 tap X 3         # Story Mode -> Difficulty
+frame 1100 tap Return 3    # No Problemo
+frame 1500 tap Return 3    # skip the opening cutscene
+frame 1700 tap Return 3    # skip dialogue
+frame 1900 tap Return 3    # Level 1 card -> controls screen
+frame 2450 tap X 3         # controls screen: start
+frame 2700 down RightArrow # walk right
+frame 2820 up RightArrow
+frame 2830 tap Z 3         # shoot
+frame 2850 tap X 3         # jump
+frame 2900 tap P 3         # pause
+frame 3000 tap DownArrow 3 # move in the pause menu

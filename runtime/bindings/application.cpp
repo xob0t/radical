@@ -1,4 +1,4 @@
-// Application, Screen, QualitySettings, Time, Cursor and Debug output.
+// Application, QualitySettings, Time and Debug output. Screen and Cursor are in screen.cpp.
 #include <cstring>
 
 #include "core/log.h"
@@ -15,13 +15,6 @@ namespace {
 constexpr int32_t kRuntimePlatformWindowsPlayer = 2;
 constexpr int32_t kSystemLanguageEnglish = 10;
 
-struct RefreshRate {
-    uint32_t numerator, denominator;
-};
-struct Resolution {
-    int32_t width, height;
-    RefreshRate refresh;
-};
 struct RationalTime {
     int64_t count;
     uint32_t numerator, denominator;
@@ -110,23 +103,6 @@ RADICAL_ICALL("UnityEngine.Application::Quit(System.Int32)", void, application_q
     state.quit_code = code;
 }
 
-// --- Screen ------------------------------------------------------------------------------
-
-RADICAL_ICALL("UnityEngine.Screen::get_width()", int32_t, screen_get_width, ()) { return state.screen_width; }
-
-RADICAL_ICALL("UnityEngine.Screen::get_height()", int32_t, screen_get_height, ()) { return state.screen_height; }
-
-RADICAL_ICALL("UnityEngine.Screen::get_fullScreen()", bool, screen_get_full_screen, ()) { return state.full_screen; }
-
-RADICAL_ICALL("UnityEngine.Screen::set_fullScreen(System.Boolean)", void, screen_set_full_screen, (bool value)) {
-    RLOG("app", "Screen.fullScreen = %d (no window: ignored)", value);
-}
-
-RADICAL_ICALL("UnityEngine.Screen::get_currentResolution_Injected(UnityEngine.Resolution&)", void,
-              screen_get_current_resolution, (Resolution* ret)) {
-    *ret = {state.screen_width, state.screen_height, {60, 1}};
-}
-
 // --- QualitySettings -----------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.QualitySettings::set_vSyncCount(System.Int32)", void, quality_set_vsync_count, (int32_t value)) {
@@ -157,12 +133,25 @@ RADICAL_ICALL("UnityEngine.Time::get_fixedDeltaTime()", float, time_get_fixed_de
 }
 
 RADICAL_ICALL("UnityEngine.Time::set_fixedDeltaTime(System.Single)", void, time_set_fixed_delta_time, (float value)) {
+    // Kept positive so the FixedUpdate catch-up loop always advances (Unity's floor is 0.0001 s).
+    if (!(value == value)) {
+        RWARN("time", "Time.fixedDeltaTime = NaN ignored");
+        return;
+    }
+    if (value < 0.0001f) {
+        RWARN("time", "Time.fixedDeltaTime = %g raised to 0.0001", double(value));
+        value = 0.0001f;
+    }
     state.fixed_delta_time = value;
 }
 
 RADICAL_ICALL("UnityEngine.Time::get_timeScale()", float, time_get_time_scale, ()) { return state.time_scale; }
 
 RADICAL_ICALL("UnityEngine.Time::set_timeScale(System.Single)", void, time_set_time_scale, (float value)) {
+    if (!(value >= 0.0f && value <= 100.0f)) {  // Unity: out of range is an error, and ignored
+        RERROR("time", "Time.timeScale = %g is out of range (0..100): ignored", double(value));
+        return;
+    }
     state.time_scale = value;
 }
 
@@ -191,14 +180,6 @@ RADICAL_ICALL("UnityEngine.Time::get_timeAsRational_Injected(Unity.IntegerTime.R
     double t = state.in_fixed_update ? state.fixed_time : state.time;
     *ret = {int64_t(t * ticks), ticks, 1};
 }
-
-// --- Cursor ------------------------------------------------------------------------------
-
-RADICAL_ICALL("UnityEngine.Cursor::set_visible(System.Boolean)", void, cursor_set_visible, (bool value)) {
-    state.cursor_visible = value;
-}
-
-RADICAL_ICALL("UnityEngine.Cursor::get_visible()", bool, cursor_get_visible, ()) { return state.cursor_visible; }
 
 // --- Debug output ------------------------------------------------------------------------
 

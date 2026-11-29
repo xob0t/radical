@@ -1,0 +1,35 @@
+// Frame time and pacing, by Unity's rules.
+//
+// Time: each frame's unscaled delta is the real time since the previous frame started (0 on
+// frame 0). deltaTime is that, capped at maximumDeltaTime, times timeScale; the fixed-step
+// catch-up loop (player.cpp) then runs FixedUpdate until fixed time reaches game time.
+//
+// Pacing, as Unity's standalone player:
+//   vSyncCount 1..4   the present waits for that many vertical blanks (the display paces);
+//                     targetFrameRate is ignored
+//   vSyncCount 0      targetFrameRate > 0: the frame loop sleeps to that rate;
+//                     targetFrameRate -1 (or 0): uncapped
+//
+// Deterministic mode, RADICAL_FIXED_DT=1: every frame advances by exactly fixedDeltaTime (so one
+// FixedUpdate per frame), realtimeSinceStartup follows the same virtual clock, nothing sleeps
+// and presents don't wait for vblank. RADICAL_FIXED_DT=<n> with n > 1 advances 1/n s per frame
+// instead. Frame N then shows the same picture on every run and every machine (the host also
+// fixes the class libraries' random seeds then, see hosts/pc/main.cpp).
+//
+// RADICAL_VSYNC=<0..4> overrides vSyncCount for pacing, as a driver's vsync setting would.
+#pragma once
+
+namespace radical::player::timing {
+
+void init();                 // at start, after the settings are in player::state
+void begin_frame(int frame); // sets the frame's time in player::state
+void end_frame();            // after the present: sleeps for targetFrameRate when it paces
+// After the player was suspended: the next frame's delta counts from now, so the time spent
+// suspended doesn't become catch-up time (realtimeSinceStartup still includes it, as in Unity).
+void resume();
+bool deterministic();
+double realtime_since_startup();
+// The swap interval for the present: vSyncCount, or 0 when the loop paces itself.
+int present_interval();
+
+}  // namespace radical::player::timing

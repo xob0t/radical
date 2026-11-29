@@ -1,0 +1,19 @@
+# Input (Unity's legacy Input manager, the PC's keyboard, mouse and XInput pads, the replay
+# script), frame pacing and time, and Screen/Cursor/window behaviour, with their icalls.
+# Included from the root CMakeLists.txt after radical_runtime is defined.
+
+target_sources(radical_runtime PRIVATE
+  runtime/input/input.cpp
+  runtime/input/script.cpp
+  runtime/player/screen.cpp
+  runtime/player/timing.cpp
+  runtime/bindings/input.cpp
+  runtime/bindings/screen.cpp
+)
+if(WIN32)
+  target_sources(radical_runtime PRIVATE
+    runtime/input/window_win32.cpp
+    runtime/input/xinput_win32.cpp
+  )
+  target_link_libraries(radical_runtime PUBLIC winmm)
+endif()

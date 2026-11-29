@@ -10,7 +10,11 @@
 #include "assets/scene.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "gfx/device.h"
+#include "input/input.h"
 #include "player/report.h"
+#include "player/screen.h"
+#include "player/timing.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -20,8 +24,6 @@ namespace radical::player {
 State state;
 
 namespace {
-
-LARGE_INTEGER g_start_qpc, g_qpc_freq;
 
 // Script messages, looked up once per class. Walks the class and its parents up to (not
 // including) UnityEngine.MonoBehaviour, most derived first, so overrides win.
@@ -37,6 +39,7 @@ struct Messages {
     const MethodInfo* on_post_render = nullptr;
     const MethodInfo* on_render_image = nullptr;
     const MethodInfo* on_application_focus = nullptr;
+    const MethodInfo* on_application_pause = nullptr;
 };
 
 std::map<Il2CppClass*, Messages> g_messages;
@@ -68,12 +71,14 @@ const Messages& messages_of(Il2CppClass* klass) {
     m.on_post_render = find_message(klass, "OnPostRender", 0);
     m.on_render_image = find_message(klass, "OnRenderImage", 2);
     m.on_application_focus = find_message(klass, "OnApplicationFocus", 1);
+    m.on_application_pause = find_message(klass, "OnApplicationPause", 1);
     std::string found;
     const std::pair<const char*, const MethodInfo*> all[] = {
         {"Awake", m.awake}, {"OnEnable", m.on_enable}, {"Start", m.start}, {"FixedUpdate", m.fixed_update},
         {"Update", m.update}, {"LateUpdate", m.late_update}, {"OnPreRender", m.on_pre_render},
         {"OnRenderObject", m.on_render_object}, {"OnPostRender", m.on_post_render},
-        {"OnRenderImage", m.on_render_image}, {"OnApplicationFocus", m.on_application_focus}};
+        {"OnRenderImage", m.on_render_image}, {"OnApplicationFocus", m.on_application_focus},
+        {"OnApplicationPause", m.on_application_pause}};
     for (auto& p : all)
         if (p.second) found += std::string(found.empty() ? "" : " ") + p.first;
     RLOG("player", "messages of %s: %s", managed::class_full_name(klass).c_str(), found.empty() ? "(none)" : found.c_str());
@@ -207,6 +212,87 @@ void render_cameras(const std::string& where) {
 
 void probe_progress(const std::string& when) { report::probe(when); }
 
+// OnApplicationFocus / OnApplicationPause to every active script, as the player's message pump
+// sends them between frames.
+void send_bool_message(const MethodInfo* Messages::*which, const char* message, bool value, const std::string& where) {
+    for (MonoBehaviour* mb : scripts()) {
+        const MethodInfo* m = messages_of(mb->managed_class).*which;
+        if (!m || !active_and_enabled(mb)) continue;
+        void* args[1] = {&value};
+        icalls::set_phase(where + " " + message);
+        send(mb, m, message, args);
+    }
+}
+
+// Focus changes, in Unity's order: losing focus sends OnApplicationFocus(false) and then, when
+// the player doesn't run in the background, OnApplicationPause(true); getting it back sends
+// OnApplicationPause(false) and then OnApplicationFocus(true). The first frame sends
+// OnApplicationFocus(true) once the app has focus (at once with a hidden window).
+bool runs_in_background();
+bool g_focus_sent = false, g_has_focus = false;
+void deliver_focus(const std::string& where) {
+    bool focused = screen::focused();
+    if (!g_focus_sent && !focused) return;  // not focused yet at start: nothing to send
+    if (g_focus_sent && focused == g_has_focus) return;
+    bool first = !g_focus_sent;
+    bool pauses = !runs_in_background();
+    g_focus_sent = true;
+    g_has_focus = focused;
+    if (!first) RLOG("player", "%s: application %s focus", where.c_str(), focused ? "got" : "lost");
+    if (!focused) {
+        send_bool_message(&Messages::on_application_focus, "OnApplicationFocus", false, where);
+        if (pauses) send_bool_message(&Messages::on_application_pause, "OnApplicationPause", true, where);
+    } else {
+        if (pauses && !first) send_bool_message(&Messages::on_application_pause, "OnApplicationPause", false, where);
+        send_bool_message(&Messages::on_application_focus, "OnApplicationFocus", true, where);
+    }
+}
+
+// PlayerSettings.runInBackground; RADICAL_RUN_IN_BACKGROUND=0|1 overrides it for tests.
+bool runs_in_background() {
+    static const int forced = [] {
+        const char* e = std::getenv("RADICAL_RUN_IN_BACKGROUND");
+        return e && (*e == '0' || *e == '1') ? *e - '0' : -1;
+    }();
+    if (forced >= 0) return forced == 1;
+    return assets::is_open() && assets::settings().run_in_background;
+}
+
+// Focus is lost and the player doesn't run in the background.
+bool suspended() { return g_focus_sent && !g_has_focus && !runs_in_background(); }
+
+// Pumps devices until the app has focus again.
+enum class Resume { Resumed, WindowClosed, Stuck };
+// Stuck: nothing can give focus back (a hidden window and no later `focus 1` in the input
+// script); the run stops with exit code 1.
+Resume wait_while_suspended(int next_frame) {
+    RLOG("player", "suspended before frame %d: focus lost and runInBackground is off", next_frame);
+    double since = state.realtime_since_startup();
+    while (!screen::focused()) {
+        input::poll_suspended(next_frame);
+        if (gfx::Device* dev = gfx::existing_device(); dev && !dev->pump_events()) {
+            state.quit_requested = true;
+            RLOG("player", "window closed while suspended");
+            return Resume::WindowClosed;
+        }
+        if (screen::focused()) break;
+        if (!screen::real_focus_matters()) {
+            RERROR("player", "suspended with a window that never takes focus and no later 'focus 1' in the input "
+                             "script: stopping the run (exit code 1)");
+            return Resume::Stuck;
+        }
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+    }
+    timing::resume();
+    RLOG("player", "resumed after %.2f s suspended", state.realtime_since_startup() - since);
+    return Resume::Resumed;
+}
+
+bool window_closed() {
+    gfx::Device* dev = gfx::existing_device();
+    return dev && !dev->pump_events();
+}
+
 }  // namespace
 
 bool active_in_hierarchy(const GameObject* go) {
@@ -219,7 +305,7 @@ bool active_in_hierarchy(const GameObject* go) {
 void apply_settings() {
     if (!assets::is_open()) return;
     const assets::Settings& s = assets::settings();
-    state.fixed_delta_time = float(s.fixed_delta_time);
+    if (s.fixed_delta_time >= 0.0001) state.fixed_delta_time = float(s.fixed_delta_time);
     state.maximum_delta_time = s.maximum_delta_time;
     state.time_scale = s.time_scale;
     state.vsync_count = s.vsync_count;
@@ -230,11 +316,9 @@ void apply_settings() {
     state.product_name = s.product_name;
 }
 
-double State::realtime_since_startup() const {
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return double(now.QuadPart - g_start_qpc.QuadPart) / double(g_qpc_freq.QuadPart);
-}
+double State::realtime_since_startup() const { return timing::realtime_since_startup(); }
+
+int present_interval() { return timing::present_interval(); }
 
 GameObject* create_game_object(const std::string& name, Il2CppObject* managed_self) {
     auto* go = new GameObject();
@@ -306,9 +390,15 @@ std::vector<Camera*> cameras() {
 }
 
 int run(const Options& options) {
-    QueryPerformanceFrequency(&g_qpc_freq);
-    QueryPerformanceCounter(&g_start_qpc);
+    timing::init();
     apply_settings();
+    screen::init();
+    input::init();
+    if (input::script_failed()) {
+        RERROR("player", "RADICAL_INPUT_SCRIPT has errors (see above): not running");
+        report::write(options.report_path);
+        return 2;
+    }
 
     // Scene load: every object is created first, then Awake and OnEnable per script.
     icalls::set_phase("scene load");
@@ -339,59 +429,75 @@ int run(const Options& options) {
     for (MonoBehaviour* mb : scene_scripts) awake_and_enable(mb);
     probe_progress("after scene Awake/OnEnable");
 
-    bool focus_sent = false;
     double next_fixed_time = 0;  // the first fixed step runs at time 0, before the first Update
-    for (int frame = 0; frame < options.frames; frame++) {
-        // Simulated frames (no window, no vsync): 1 / targetFrameRate, 60 fps when unset.
-        const float frame_dt = 1.0f / float(state.target_frame_rate > 0 ? state.target_frame_rate : 60);
-        state.frame_count = frame;
-        state.unscaled_delta_time = frame == 0 ? 0.0f : frame_dt;
-        state.delta_time = std::min(state.unscaled_delta_time, state.maximum_delta_time) * state.time_scale;
-        state.unscaled_time += state.unscaled_delta_time;
-        state.time += state.delta_time;
+    // options.frames <= 0: no limit; the run ends when the game quits or the window is closed.
+    const bool limited = options.frames > 0;
+    int rc = 0;
+    int last_frame = -1;
+    for (int frame = 0; !limited || frame < options.frames; frame++) {
+        // Frame start: last frame's Screen changes, the frame's time, then input latched once
+        // for the whole frame (FixedUpdate and Update see the same keys).
+        screen::begin_frame();
+        timing::begin_frame(frame);
         std::string where = "frame " + std::to_string(frame);
+        input::begin_frame(frame, state.unscaled_delta_time);
 
         run_pending_starts(where);
         if (frame == 0) probe_progress("after Start");
-        if (!focus_sent) {
-            // The standalone player sends focus once the window has it, on the first frame.
-            focus_sent = true;
-            for (MonoBehaviour* mb : scripts()) {
-                const MethodInfo* m = messages_of(mb->managed_class).on_application_focus;
-                if (!m || !active_and_enabled(mb)) continue;
-                bool focus = true;
-                void* args[1] = {&focus};
-                icalls::set_phase(where + " OnApplicationFocus");
-                send(mb, m, "OnApplicationFocus", args);
-            }
-        }
+        deliver_focus(where);
 
         // Unity's catch-up loop: fixed steps until fixed time reaches game time. deltaTime is
-        // already capped by maximumDeltaTime, which bounds the steps per frame.
+        // already capped by maximumDeltaTime, which bounds the steps per frame. A step exactly at
+        // game time runs only while time moves: with timeScale 0 from the start (set in Awake)
+        // no step runs at time 0. fixedDeltaTime stays >= 0.0001 (its setter), so this ends.
+        auto step_due = [&] {
+            if (!(state.fixed_delta_time > 0)) return false;
+            if (next_fixed_time < state.time - 1e-9) return true;
+            return next_fixed_time <= state.time + 1e-9 && state.time_scale > 0;
+        };
         state.in_fixed_update = true;
         int steps = 0;
-        while (next_fixed_time <= state.time + 1e-9 && state.fixed_delta_time > 0) {
+        while (step_due()) {
             state.fixed_time = next_fixed_time;
             next_fixed_time += state.fixed_delta_time;
             send_all(&Messages::fixed_update, "FixedUpdate", steps ? where + " step " + std::to_string(steps) : where);
             steps++;
+            state.fixed_steps++;
         }
         state.in_fixed_update = false;
         send_all(&Messages::update, "Update", where);
         send_all(&Messages::late_update, "LateUpdate", where);
         render_cameras(where);
+        timing::end_frame();
         report::note_frame(frame);
-        if (frame == 0 || frame + 1 == options.frames) probe_progress(where + " end");
+        last_frame = frame;
+        if (frame == 0 || (limited && frame + 1 == options.frames)) probe_progress(where + " end");
+        if (window_closed()) {
+            // Closing the window ends the run even with --ignore-quit.
+            RLOG("player", "window closed: stopping after frame %d", frame);
+            break;
+        }
         if (state.quit_requested && !options.ignore_quit) {
             RLOG("player", "Application.Quit was called: stopping after frame %d, as Unity would", frame);
             break;
         }
+        if (suspended()) {
+            // Focus lost with runInBackground off: Unity's player gives the frame that follows
+            // OnApplicationPause(true) (this one), then stops simulating and rendering and only
+            // pumps messages until focus comes back.
+            Resume r = wait_while_suspended(frame + 1);
+            if (r == Resume::Stuck) rc = 1;
+            if (r != Resume::Resumed) break;
+        }
     }
+    // Without a frame limit (or stopped early), the last frame's progress line is written here.
+    if (last_frame > 0 && !(limited && last_frame + 1 == options.frames))
+        probe_progress("frame " + std::to_string(last_frame) + " end");
     icalls::set_phase("shutdown");
     save_player_prefs();
     probe_progress("end of run");
     report::write(options.report_path);
-    return 0;
+    return rc;
 }
 
 }  // namespace radical::player
