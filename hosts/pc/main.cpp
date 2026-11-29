@@ -6,6 +6,10 @@
 // Everything after "--" is ignored, so radical can stand in a Steam launch option
 // ("<path>/radical.exe" --game "<game dir>" -- %command%) and run as the Steam-launched game.
 //
+// Relative paths in --game, --work, --schemas, --dump-icalls, RADICAL_INPUT_SCRIPT,
+// RADICAL_RENDER_PROBE_DIR and RADICAL_AUDIO=wav:<path> are resolved against the directory
+// radical was launched from, before it changes directory.
+//
 // Runs with the working directory set to <work>/run (default work/ next to build/), writes
 // radical.log and icall-report.txt there, and points Application.persistentDataPath at
 // <work>/sandbox/<company>/<product> (Unity's rule, inside the sandbox). The game data is read
@@ -297,6 +301,19 @@ void run_engine_managed_init() {
     }
 }
 
+// Makes a path-valued environment variable absolute against the current (launch) directory, so it
+// still names the same file after the host enters <work>/run. `prefix` is a value prefix that is
+// not part of the path ("wav:" in RADICAL_AUDIO); values without it are left alone.
+void absolutize_env(const wchar_t* name, const wchar_t* prefix = L"") {
+    const wchar_t* v = _wgetenv(name);
+    if (!v || !*v) return;
+    std::wstring value = v;
+    const size_t n = std::wcslen(prefix);
+    if (value.compare(0, n, prefix) != 0 || value.size() == n) return;
+    std::wstring resolved = std::wstring(prefix) + full_path(value.substr(n));
+    if (resolved != value) _wputenv_s(name, resolved.c_str());
+}
+
 void usage() {
     std::fprintf(stderr,
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
@@ -344,6 +361,9 @@ int wmain(int argc, wchar_t** argv) {
     schema_dir = full_path(schema_dir.empty() ? work_dir + L"\\typetrees" : schema_dir);
     const std::wstring run_dir = work_dir + L"\\run";
     const std::wstring sandbox_dir = work_dir + L"\\sandbox";
+    absolutize_env(L"RADICAL_INPUT_SCRIPT");
+    absolutize_env(L"RADICAL_RENDER_PROBE_DIR");
+    absolutize_env(L"RADICAL_AUDIO", L"wav:");
     CreateDirectoryW(work_dir.c_str(), nullptr);
     CreateDirectoryW(run_dir.c_str(), nullptr);
     CreateDirectoryW(sandbox_dir.c_str(), nullptr);
