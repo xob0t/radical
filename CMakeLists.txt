@@ -20,6 +20,7 @@ add_library(radical_runtime OBJECT
   runtime/scripting/il2cpp_api.cpp
   runtime/scripting/managed.cpp
   runtime/scripting/icalls.cpp
+  runtime/scripting/trace.cpp
   runtime/player/player.cpp
   runtime/player/report.cpp
   runtime/player/test_calls.cpp

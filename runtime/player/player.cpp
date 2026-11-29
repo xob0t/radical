@@ -448,6 +448,7 @@ int run(const Options& options) {
     for (int frame = 0; !limited || frame < options.frames; frame++) {
         // Frame start: last frame's Screen changes, the frame's time, then input latched once
         // for the whole frame (FixedUpdate and Update see the same keys).
+        icalls::trace_frame(frame);
         screen::begin_frame();
         timing::begin_frame(frame);
         std::string where = "frame " + std::to_string(frame);

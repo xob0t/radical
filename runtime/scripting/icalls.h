@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+struct MethodInfo;
+
 namespace radical::icalls {
 
 struct Registration {
@@ -64,6 +66,8 @@ bool bind_all();
 bool dump_names(const char* path);
 
 const std::vector<Icall>& all();
+// Per icall (same index as all()): its MethodInfo.
+std::vector<const MethodInfo*> methods();
 // Icalls in the order of their first call.
 std::vector<const Icall*> called_in_order();
 
@@ -72,11 +76,20 @@ std::vector<const Icall*> called_in_order();
 void set_phase(const std::string& phase);
 const std::string& current_phase();
 
+// The icall trace (trace.cpp, RADICAL_ICALL_TRACE): opened after bind_all, a line per frame start, closed
+// before the process ends.
+void trace_init();
+void trace_frame(int frame);
+void trace_close();
+void trace_call(size_t index, const void* regs);
+void trace_stub(size_t index);
+
 }  // namespace radical::icalls
 
 // Entry points of the Win64 thunks (stubs_win64.cpp).
 extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t return_address);
-extern "C" void radical_icall_entered(uint64_t index, uint64_t return_address);
+// regs: the counting thunk's save area (argument registers and the caller's stack), for the trace.
+extern "C" void radical_icall_entered(uint64_t index, uint64_t return_address, const void* regs);
 
 namespace radical::icalls {
 // Builds the executable thunks. Implemented in stubs_win64.cpp.
