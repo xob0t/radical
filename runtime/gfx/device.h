@@ -88,12 +88,10 @@ enum class BufferKind : uint8_t { Vertex, Index };
 //            into it: offset 0 starts the buffer over, and any other offset appends after what
 //            was written since then. Either way draws submitted earlier keep what they read.
 //   Static:  written in parts, rarely, with write_buffer. A range written must not be read by
-//            any draw of the current frame or the kFramesInFlight frames before it, so a backend
-//            whose GPU reads the memory directly (sceGxm) can copy straight into it.
+//            any draw the GPU hasn't finished: the caller waits for a fence (insert_fence /
+//            fence_done) inserted after the last draw that read it. So a backend whose GPU reads
+//            the memory directly (sceGxm) can copy straight into it.
 enum class BufferUsage : uint8_t { Dynamic, Static };
-
-// Frames the GPU may still be reading after the CPU has moved on.
-constexpr int kFramesInFlight = 3;
 
 class Buffer {
 public:
@@ -199,8 +197,15 @@ public:
                                                   BufferUsage usage = BufferUsage::Dynamic) = 0;
     // Dynamic buffers: replaces the contents with size bytes.
     virtual void update_buffer(Buffer* b, const void* data, size_t size) = 0;
-    // Writes size bytes at offset (see BufferUsage for the rules of each kind).
-    virtual void write_buffer(Buffer* b, size_t offset, const void* data, size_t size) = 0;
+    // Writes size bytes at offset (see BufferUsage for the rules of each kind). False if nothing
+    // was written (the range's contents are then unchanged).
+    virtual bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) = 0;
+    // GPU fences. insert_fence marks the point after every command submitted so far and returns
+    // its number (increasing, never 0); fence_done(n) is true once the GPU has finished
+    // everything submitted before fence n. Once true it stays true. (D3D11: event queries;
+    // sceGxm: notifications.)
+    virtual uint64_t insert_fence() = 0;
+    virtual bool fence_done(uint64_t fence) = 0;
     // A platform program blob (DXBC for D3D11). Null if the device rejects it.
     virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size) = 0;
 

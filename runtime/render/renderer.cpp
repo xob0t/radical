@@ -593,7 +593,7 @@ size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
     size_t want = (bytes + 15) & ~size_t(15);
     if (r.head + want > cap) r.head = 0;  // offset 0 starts the buffer over (see write_buffer)
     size_t off = r.head;
-    dev->write_buffer(r.buf.get(), off, data, bytes);
+    if (!dev->write_buffer(r.buf.get(), off, data, bytes)) return SIZE_MAX;
     r.head += want;
     return off;
 }
