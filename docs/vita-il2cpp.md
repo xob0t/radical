@@ -2,7 +2,7 @@
 
 The question: can Unity 6000.0.60f1's IL2CPP output, with its libil2cpp runtime and Boehm GC, run on the PS Vita when built with the open vitasdk toolchain against our own Baselib and OS layer, and what does it cost?
 
-Status (2026-11-29): it does, on Vita3K. A C# test program covering the runtime features a Unity game leans on compiles, links and runs to the end, and all 100 checks pass. The incremental-GC build passed every check it had when it was last run, 89 at the time, before the platform checks were added. Thread stop for the GC uses the kernel's VM thread-suspend calls, and holds up under a four-thread allocation stress with thread churn (226 collections in 3 s, each started on whichever thread ran out of heap). It has not run on a console yet.
+Status (2026-11-29): it does, on Vita3K. A C# test program covering the runtime features a Unity game leans on compiles, links and runs to the end, and all 100 checks pass with both the non-incremental and the incremental GC. After the thread stack fix below, all 8 consecutive runs (5 non-incremental, 3 incremental) were clean. Thread stop for the GC uses the kernel's VM thread-suspend calls, and holds up under a four-thread allocation stress with thread churn (245 collections in 3 s, each started on whichever thread ran out of heap). It has not run on a console yet.
 
 ## What is where
 
@@ -84,40 +84,41 @@ All timings are Vita3K on green (dynarmic JIT on an x86 server), not console num
 | our OS layer, Baselib and host | 3 | 0 | 1 | 0 | 0 |
 | **all** | **2805** | **777** | **190** | **117** | **787** |
 
-The eboot.bin is 2.95 MB and the VPK 3.4 MB, with 1.07 MB of global-metadata.dat and 0.34 MB of mscorlib resources. Compared with the 55–82 MB libil2cpp.so of rubinite's Android build, libil2cpp itself is small once unused code is dropped. Code size is the generated code, and it scales with the game. `-Os` (variant `os`) cuts the generated `.text` by 34% (2217 to 1461 KB, measured before the platform tests were added) and libil2cpp's by 33%. But it makes interface calls 2x slower (19.6 vs 9.7 ns) and Dictionary 3x slower. A per-library choice (`-Os` for cold generated code, `-O2` for libil2cpp, the GC and hot paths) is probably right for T2D.
+The eboot.bin is 2.95 MB and the VPK 3.4 MB, with 1.07 MB of global-metadata.dat and 0.34 MB of mscorlib resources (exception texts). Compared with the 55–82 MB libil2cpp.so of rubinite's Android build, libil2cpp itself is small once unused code is dropped. Code size is the generated code, and it scales with the game. `-Os` (variant `os`) cuts the generated `.text` by 34% (2217 to 1461 KB, measured before the platform tests were added) and libil2cpp's by 33%. But it makes interface calls 2x slower (19.6 vs 9.7 ns) and Dictionary 3x slower. A per-library choice (`-Os` for cold generated code, `-O2` for libil2cpp, the GC and hot paths) is probably right for T2D.
 
-**Memory:**
-- At start, once `il2cpp_init` is done: newlib heap in use 1.8 MB (libil2cpp's metadata structures and caches), GC heap 0.25 MB, in one 4 MB block.
-- Peak: GC heap 35.8 MB (non-incremental) or 42.5 MB (incremental), in 44.7 or 53.0 MB of memory blocks; newlib 2.65 MB.
-- Static data plus bss: 0.9 MB.
-- `il2cpp_init` takes 106–131 ms (emulator).
+**Memory** (runs of 2026-11-29 17:32 and 17:34, after the thread stack fix; non-incremental, then incremental):
+- At start, once `il2cpp_init` is done: newlib heap in use 1.9 MB (libil2cpp's metadata structures and caches), GC heap 0.25 MB, in one 4 MB block.
+- Peak: GC heap 35.8 MB (non-incremental) or 47.8 MB (incremental), in 44.7 or 56.7 MB of memory blocks; newlib 3.4 MB.
+- Static data plus bss: 0.9 MB. Managed threads take 1 MB of stack each, the managed main thread 4 MB.
+- `il2cpp_init` takes 103 ms (incremental 120 ms).
 - The GC heap never shrinks: `PLATFORM_GETMEM` memory isn't returned, and Boehm's growth policy grew the heap to about twice the live data. A memory budget for T2D needs `GC_set_max_heap_size` and the free-space divisor tuned. Vita3K's user budget is 256 MB, plus 29, 77 or 109 MB with the SFO's `ATTRIBUTE2` expansion modes.
 
 **GC pauses** (non-incremental, world-stopped time measured in the platform layer):
 
 | Live heap | Full collection |
 |---|---:|
-| 0.64 MB | 1.2 ms |
-| 1.65 MB | 4.5 ms |
-| 5.7 MB | 17.5 ms |
-| 17.3 MB (the test's graph) | 34.8 ms |
-| 21.9 MB | 68.4 ms |
+| 0.70 MB | 1.2 ms |
+| 1.72 MB | 4.3 ms |
+| 5.8 MB | 18.9 ms |
+| 17.3 MB (the test's graph, 262,143 nodes) | 34.5 ms |
+| 22.0 MB | 75.2 ms |
 
-That is about 3.1 ms per MB of live data on large heaps.
-- Suspending the other threads and reading their registers takes 0.02–0.05 ms with one or two threads. With six threads under heavy allocation it took up to 10.8 ms (15.4 ms incremental), because the emulator waits for each guest thread to reach a stop point.
-- During the 93 MB churn with 17 MB live, the worst single allocation (the GC pause it triggered) was 36.4 ms non-incremental and 5.4 ms incremental, which needed 36 collections instead of 5.
-- Incremental mode costs allocation speed: a small object takes 871 ns against 517 ns.
+That is about 3.4 ms per MB of live data on large heaps.
+- Suspending the other threads and reading their registers takes 0.02–0.05 ms with one or two threads. With six allocating threads it took up to 15 ms, because the emulator waits for each guest thread to reach a stop point; the console's cost is unknown.
+- During the 93 MB churn with 17 MB live, the worst single allocation (the GC pause it triggered) was 38.5 ms non-incremental and 5.8 ms incremental, which needed 36 collections instead of 5.
+- With a second mutator thread and a small heap, a forced collection averaged 0.75 ms.
+- The four-thread stress made 245 collections in 3 s; the longest stop was 17 ms.
 
-**Exceptions:** a throw caught in the same frame costs 17.8 µs, and one that unwinds 10 frames with finally blocks costs 91.8 µs. Both are libgcc's EHABI unwinding of C++ exceptions.
+**Exceptions:** a throw caught in the same frame costs 16.8 µs, and one that unwinds 10 frames with finally blocks costs 87 µs. Both are libgcc's EHABI unwinding of C++ exceptions.
 
 **Calls and allocation:**
-- interface call: 8.5 ns;
-- generic virtual call with boxing and a string concat: 3.6 µs;
-- Dictionary<int,int> insert or lookup: 100 ns;
-- `string.Format` with two arguments: 9.7 µs;
-- managed allocation of a 32-byte object: 517 ns, and an `int[64]`: 916 ns.
+- interface call: 11 ns;
+- generic virtual call with boxing and a string concat: 3.7 µs;
+- Dictionary<int,int> insert or lookup: 99 ns;
+- `string.Format` with two arguments: 9.6 µs;
+- managed allocation of a 32-byte object: 530 ns (953 ns incremental), and an `int[64]`: 933 ns.
 
-Natively, `GC_malloc(32)` costs 274 ns, newlib malloc+free 1387 ns, a pthread mutex lock+unlock 512 ns, and `pthread_getspecific` 190 ns. Boehm's fast path has no kernel call, just a byte spin lock with `ldrexb`/`strexb` and barriers (checked in the disassembly), so its emulator cost is mostly exclusive-access emulation. The managed allocation path adds IL2CPP's class and thread checks on top.
+Natively, `GC_malloc(32)` costs 281 ns (548 ns incremental), newlib malloc+free 1384 ns, a pthread mutex lock+unlock 503 ns, and `pthread_getspecific` 178 ns; an empty loop iteration takes 1.4 ns. Boehm's fast path has no kernel call, just a byte spin lock with `ldrexb`/`strexb` and barriers (checked in the disassembly), so its emulator cost is mostly exclusive-access emulation. The managed allocation path adds IL2CPP's class and thread checks on top.
 
 ## Licensing
 
