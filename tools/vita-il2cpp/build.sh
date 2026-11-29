@@ -64,7 +64,7 @@ ssh "$HOST" "docker run --rm --name radical-vitasdk-build -v $REMOTE:/w -w /w/$B
   set -e
   cmake -S /w/src/il2cpp-vita -B $BDIR -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DUNITY_IL2CPP=/w/unity-6000.0.60f1-il2cpp -DGENERATED=/w/$BUILD_NAME/cpp \
-    -DMETADATA=/w/$BUILD_NAME/data/Metadata/global-metadata.dat ${EXTRA[*]:-} > $BDIR.cmake.log 2>&1 || { tail -30 $BDIR.cmake.log; exit 1; }
+    -DDATA=/w/$BUILD_NAME/data ${EXTRA[*]:-} > $BDIR.cmake.log 2>&1 || { tail -30 $BDIR.cmake.log; exit 1; }
   ninja -C $BDIR -k 0 -j$JOBS > $BDIR.log 2>&1 || { grep -E \"error|undefined reference|FAILED\" $BDIR.log | head -80; exit 1; }
   arm-vita-eabi-size -A $BDIR/radical_il2cpp_test > $BDIR/size.txt
   ls -la $BDIR/*.vpk $BDIR/eboot.bin

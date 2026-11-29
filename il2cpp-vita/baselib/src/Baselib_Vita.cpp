@@ -173,8 +173,8 @@ Baselib_Thread* Baselib_Thread_Create(Baselib_Thread_Config config, Baselib_Erro
     t->arg = config.entryPointArgument;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    if (config.stackSize)
-        pthread_attr_setstacksize(&attr, (size_t)config.stackSize);
+    // pthread-embedded's default stack is 4 KB; use .NET's 1 MB unless the caller asks.
+    pthread_attr_setstacksize(&attr, config.stackSize ? (size_t)config.stackSize : 1024 * 1024);
     int rc = pthread_create(&t->thread, &attr, ThreadMain, t);
     pthread_attr_destroy(&attr);
     if (rc != 0)

@@ -39,6 +39,7 @@ def main():
     ap.add_argument('--unity', type=Path, default=DEFAULT_UNITY)
     ap.add_argument('--work', type=Path, default=ROOT / 'work' / 'vita-il2cpp')
     ap.add_argument('--steps', default='compile,link,convert')
+    ap.add_argument('--define', default='', help='C# preprocessor symbols for the test, ";"-separated')
     args = ap.parse_args()
     data = args.unity / 'Editor' / 'Data'
     deploy = data / 'il2cpp' / 'build' / 'deploy'
@@ -52,6 +53,7 @@ def main():
         managed.mkdir(exist_ok=True)
         run([data / 'NetCoreRuntime' / 'dotnet.exe', data / 'DotNetSdkRoslyn' / 'csc.dll', '-nologo', '-nostdlib', '-noconfig',
              '-unsafe', '-optimize+', '-debug:portable', '-langversion:9', '-target:library',
+             *([f'-define:{args.define}'] if args.define else []),
              f'-out:{managed / "VitaTest.dll"}', f'-r:{bcl / "mscorlib.dll"}', f'-r:{bcl / "System.dll"}',
              f'-r:{bcl / "System.Core.dll"}', f'-r:{bcl / "Facades" / "netstandard.dll"}',
              ROOT / 'tests' / 'vita-il2cpp' / 'VitaTest.cs'], work / 'csc.log')

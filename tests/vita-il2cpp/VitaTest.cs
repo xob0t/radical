@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -281,6 +282,9 @@ namespace VitaTest
             Run("collections", TestCollections);
             Run("linq", TestLinq);
             Run("static-ctors", TestStaticConstructors);
+#if !NO_PLATFORM_TEST
+            Run("platform", TestPlatform);
+#endif
             Run("pinvoke", TestPInvoke);
             Run("exception-across-native", TestExceptionAcrossNative);
             Run("threads-monitor", TestThreads);
@@ -675,6 +679,53 @@ namespace VitaTest
             int lazy = Lazy2.Value;
             Check("static-ctor-value", lazy == 43 && WithCctor.Value == 42);
             Check("static-ctor-order", string.Join(",", StaticInit.Order) == "Lazy2,WithCctor", string.Join(",", StaticInit.Order));
+        }
+
+        // What the OS layer backs: exception texts (Data/Resources), random numbers, the clock, files.
+        static void TestPlatform()
+        {
+            string message = null;
+            try
+            {
+                "abc".Substring(5);
+            }
+            catch (ArgumentOutOfRangeException e)
+            {
+                message = e.Message;
+            }
+            Check("exception-message-text", message != null && message.Contains("length") && !message.Contains("ArgumentOutOfRange_"), message);
+            var g1 = Guid.NewGuid();
+            var g2 = Guid.NewGuid();
+            Check("guid-random", g1 != g2 && g1 != Guid.Empty, g1.ToString());
+            var now = DateTime.UtcNow;
+            Check("datetime-utcnow", now.Year >= 2024 && now.Year < 2100, now.ToString("o"));
+            Check("datetime-local", DateTime.Now.Year >= 2024, TimeZoneInfo.Local.Id);
+            int tick1 = Environment.TickCount;
+            Thread.Sleep(20);
+            int dt = Environment.TickCount - tick1;
+            Check("sleep-and-tickcount", dt >= 15 && dt < 500, dt + " ms");
+
+            string dir = "ux0:data/radical-il2cpp-test/io";
+            Directory.CreateDirectory(dir);
+            string path = dir + "/hello.txt";
+            File.WriteAllText(path, "Hello from IL2CPP on the Vita\nline 2");
+            string back = File.ReadAllText(path);
+            Check("file-write-read", back == "Hello from IL2CPP on the Vita\nline 2", back.Length + " chars");
+            using (var fs = new FileStream(dir + "/bin.dat", FileMode.Create, FileAccess.ReadWrite))
+            {
+                var bytes = new byte[100000];
+                for (int i = 0; i < bytes.Length; i++)
+                    bytes[i] = (byte)(i * 31);
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Seek(54321, SeekOrigin.Begin);
+                Check("filestream-seek-read", fs.ReadByte() == unchecked((byte)(54321 * 31)) && fs.Length == 100000);
+            }
+            var files = Directory.GetFiles(dir);
+            Check("directory-list", files.Length == 2, string.Join(",", files));
+            Check("file-exists", File.Exists(path) && !File.Exists(dir + "/nope"));
+            File.Delete(path);
+            Check("file-delete", !File.Exists(path));
+            Check("path-combine", Path.Combine("ux0:data", "a", "b.txt") == "ux0:data/a/b.txt", Path.Combine("ux0:data", "a", "b.txt"));
         }
 
         static void TestPInvoke()

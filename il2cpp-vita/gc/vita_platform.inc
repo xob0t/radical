@@ -56,6 +56,21 @@ static SceUInt32 radical_vfp_words[RADICAL_MAX_STOPPED][64];
 static int radical_vfp_count;
 static GC_bool radical_vfp_unsupported;
 
+/* Diagnostic (docs/vita-il2cpp.md, "An intermittent Vita3K crash"): kernel TLS word 5 makes sceKernelLockLwMutex
+ * fail with CAN_NOT_WAIT, and newlib's heap lock then fails. Nothing of ours writes it, so every collection checks it
+ * on each stopped thread and logs the first nonzero value with its neighbours. */
+static int radical_tls_reported;
+
+static void radical_check_tls(SceUID uid)
+{
+    volatile int *w = (volatile int *)sceKernelGetThreadTLSAddr(uid, 5);
+    if (!w || *w == 0 || radical_tls_reported >= 4)
+        return;
+    radical_tls_reported++;
+    sceClibPrintf("vita_platform: TLS word 5 of thread 0x%08X is 0x%08X (words 0-9: %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X)\n",
+                  uid, w[0], w[-5], w[-4], w[-3], w[-2], w[-1], w[0], w[1], w[2], w[3], w[4]);
+}
+
 /* Counters the host reports (radical_gc_stats). */
 static unsigned long radical_stop_count;
 static unsigned long radical_threads_suspended;
@@ -66,9 +81,15 @@ static SceUInt64 radical_world_t0;
 SceUID __real_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, int initPriority, int stackSize,
                                     SceUInt attr, int cpuAffinityMask, const SceKernelThreadOptParam *option);
 
+/* Every thread also gets at least 64 KB of stack: GC_clear_stack alone scrubs 8 KB below sp in any thread that
+ * allocates, and pthread-embedded's default is 4 KB, which overflows into the next memory block. */
+#define RADICAL_MIN_THREAD_STACK (64 * 1024)
+
 SceUID __wrap_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, int initPriority, int stackSize,
                                     SceUInt attr, int cpuAffinityMask, const SceKernelThreadOptParam *option)
 {
+    if (stackSize < RADICAL_MIN_THREAD_STACK)
+        stackSize = RADICAL_MIN_THREAD_STACK;
     return __real_sceKernelCreateThread(name, entry, initPriority, stackSize, attr | RADICAL_THREAD_ATTR_VM,
                                         cpuAffinityMask, option);
 }
@@ -130,6 +151,7 @@ GC_INNER void GC_stop_world(void)
                 w[k] = regs.reg[k];
             w[13] = regs.reg[14];
             p->stop_info.stack_ptr = (ptr_t)regs.reg[13];
+            radical_check_tls(uid);
             if (!radical_vfp_unsupported && radical_vfp_count < RADICAL_MAX_STOPPED) {
                 RadicalVmVfpRegs vfp;
                 memset(&vfp, 0, sizeof(vfp));
@@ -147,6 +169,7 @@ GC_INNER void GC_stop_world(void)
         }
     }
     GC_release_dirty_lock();
+    radical_check_tls(sceKernelGetThreadId());
     {
         SceUInt64 dt = sceKernelGetProcessTimeWide() - t0;
         radical_stop_count++;

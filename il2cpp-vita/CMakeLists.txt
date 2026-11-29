@@ -1,7 +1,7 @@
 # Radical Vita gate 1: Unity 6000.0.60f1's libil2cpp, Boehm GC and IL2CPP output built with vitasdk GCC.
 #
 #   cmake -S il2cpp-vita -B build -G Ninja -DUNITY_IL2CPP=<Editor/Data/il2cpp> -DGENERATED=<il2cpp C++ dir>
-#         -DMETADATA=<global-metadata.dat> [-DRADICAL_GC_INCREMENTAL=ON]
+#         -DDATA=<il2cpp --data-folder output> [-DRADICAL_GC_INCREMENTAL=ON]
 #
 # Unity's sources are read in place from UNITY_IL2CPP (a local extraction of the editor); nothing of them is copied
 # into this repo. tools/vita-il2cpp/build.sh drives this on green in the vitasdk Docker image.
@@ -20,13 +20,13 @@ include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
 set(UNITY_IL2CPP "" CACHE PATH "Unity's Editor/Data/il2cpp (libil2cpp and external/)")
 set(GENERATED "" CACHE PATH "il2cpp.exe --convert-to-cpp output")
-set(METADATA "" CACHE FILEPATH "global-metadata.dat")
+set(DATA "" CACHE PATH "il2cpp.exe --data-folder output (Metadata/global-metadata.dat, Resources/*.dat)")
 set(TITLE_ID "RDCL00001" CACHE STRING "VPK title ID")
 option(RADICAL_GC_INCREMENTAL "Boehm incremental mode with IL2CPP write barriers" OFF)
 set(RADICAL_OPT "-O2" CACHE STRING "optimization flags for Unity's code and the generated code")
 set(RADICAL_NEWLIB_HEAP_MB "32" CACHE STRING "newlib heap size in MB (libil2cpp's malloc; the GC heap is in its own memory blocks)")
 
-foreach(v UNITY_IL2CPP GENERATED METADATA)
+foreach(v UNITY_IL2CPP GENERATED DATA)
   if(NOT ${v})
     message(FATAL_ERROR "${v} is not set")
   endif()
@@ -116,7 +116,10 @@ target_compile_options(radical_il2cpp_test PRIVATE ${PREFIX} -O2 -g -fexceptions
 # --start-group: libil2cpp, the generated code, the OS layer and the GC call each other.
 # --wrap=sceKernelCreateThread: every thread (pthread-embedded's too) is created with SCE_KERNEL_THREAD_ATTR_VM, so
 # the collector can suspend it and read its registers (gc/vita_platform.inc).
-target_link_options(radical_il2cpp_test PRIVATE -Wl,--gc-sections -Wl,--wrap=sceKernelCreateThread -Wl,--wrap=abort -Wl,-Map=${CMAKE_BINARY_DIR}/radical_il2cpp_test.map)
+# __sce_headroom: vitasdk's linker script leaves this much after the text segment for the SCE module data that
+# vita-elf-create appends; without it the gap is whatever is left before the next 64 KiB boundary, and it can be
+# too small ("Cannot allocate ... bytes for SCE data at end of segment 0").
+target_link_options(radical_il2cpp_test PRIVATE -Wl,--defsym,__sce_headroom=0x10000 -Wl,--gc-sections -Wl,--wrap=sceKernelCreateThread -Wl,--wrap=abort -Wl,-Map=${CMAKE_BINARY_DIR}/radical_il2cpp_test.map)
 target_link_libraries(radical_il2cpp_test
   -Wl,--start-group il2cpp_generated il2cpp_vm il2cpp_vita_os vita_gc -Wl,--end-group
   stdc++ pthread m
@@ -125,8 +128,15 @@ target_link_libraries(radical_il2cpp_test
 )
 
 vita_create_self(eboot.bin radical_il2cpp_test UNSAFE)
+# app0:/Data: everything il2cpp.exe wrote, the metadata and the class libraries' resources (exception texts).
+file(GLOB_RECURSE DATA_FILES RELATIVE ${DATA} ${DATA}/*)
+list(FILTER DATA_FILES EXCLUDE REGEX "(^|/)\\.")
+set(VPK_FILES)
+foreach(f ${DATA_FILES})
+  list(APPEND VPK_FILES FILE ${DATA}/${f} Data/${f})
+endforeach()
 vita_create_vpk(radical_il2cpp_test.vpk ${TITLE_ID} eboot.bin
   VERSION "01.00"
   NAME "Radical IL2CPP test"
-  FILE ${METADATA} Data/Metadata/global-metadata.dat
+  ${VPK_FILES}
 )

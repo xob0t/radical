@@ -20,6 +20,7 @@ Kill or rethink if milestone 2 needs far more engine than the census shows, or h
 - **The data is small.** It holds 4 Shader objects: 3 of the game's own, each one pass of `vs_4_0`/`ps_4_0` DXBC, plus Skybox/Procedural. level0 has 3 GameObjects, 3 cameras and 1 MonoBehaviour (`UnityMain`). The game has no coroutines and runs its main loop in FixedUpdate. It loads all 930 sound clips in its first frame and decodes twelve 4096² PNG atlases (768 MB as RGBA32) at start.
 - **The sources are already extracted.** Unity 6000.0.60f1's libil2cpp source ships with the editor and is in the T2D port's `tools/external`, with Posix, Android, Generic and Emscripten OS layers. Baselib ships as headers only; its function bodies are prebuilt.
 - **Unity 6's own player doesn't fit on the Vita.** rubinite-vita tried running Unity 6's Android player on the Vita through an .so loader (`docs/android-loader.md` there). It needed about 200 MB of heap before the title screen even with no textures, plus about 76 MB of code, and was judged no-go for memory. Those figures are for that game, and its tiny-texture run still used 15 MB of textures. They aren't a general Unity 6 footprint.
+- **Unity 6's libil2cpp and Boehm run under vitasdk (Vita gate 1, on Vita3K).** A stripped test program (exceptions, interop, threads, finalizers, forced and automatic GCs under load) passes all its checks. The build uses our Baselib and OS layer, no Unity file is patched, and the GC stops threads with the kernel's VM suspend calls. libil2cpp is 0.26 MB of code after dead-code removal; the generated code dominates. A full GC costs about 3 ms per MB live on the emulator. Not yet run on a console. Details, numbers and risks: [vita-il2cpp.md](vita-il2cpp.md).
 
 ## Managed code
 
@@ -42,7 +43,7 @@ Kill or rethink if milestone 2 needs far more engine than the census shows, or h
 
 ## Known risks
 
-- libil2cpp and Boehm on vitasdk.
+- libil2cpp and Boehm on vitasdk: works on Vita3K (gate 1); console run and GC heap budget still open.
 - T2D's memory on the Vita: the 768 MB of atlases need a residency rule, and the 930 clips load at start.
 - DXBC-to-Cg translation fidelity.
 - The recovered IL's x64 artifacts on 32-bit ARM.
