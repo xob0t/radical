@@ -18,7 +18,7 @@ There are no game files in this repository. You bring your own copy, and Radical
   - Unity 6's IL2CPP runtime and Boehm GC build with the open vitasdk and pass their tests in the Vita3K emulator ([docs/vita-il2cpp.md](docs/vita-il2cpp.md)).
   - The engine's GXM port is in progress.
   - Nothing has run on a real console yet.
-- **Steam:** T2D needs Steam. Radical does no Steam emulation, and it refuses to start if the game's `steam_api64.dll` isn't Valve's. The intended way to run it is through Steam, with the game's launch options set to `"<path>\radical.exe" --game "<game folder>" -- %command%`. That hasn't been tested yet.
+- **Steam:** Radical stubs Steam in the game's own code (recovered builds), so the game runs without it; leaderboards and Steam achievements are off. The stub is in progress. It does no Steam emulation, and it only reads a genuine install: it refuses to start if the game's `steam_api64.dll` isn't Valve's. The shipped binary on PC still calls the real Steam.
 
 ## Building on Windows
 
