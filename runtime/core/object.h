@@ -27,6 +27,7 @@ enum class ClassID : int32_t {
     Camera = 20,
     MonoBehaviour = 114,
     AudioListener = 81,
+    AudioSource = 82,
     // Assets (runtime/assets).
     TextAsset = 49,
     AudioClip = 83,

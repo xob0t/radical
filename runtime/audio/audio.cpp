@@ -1,0 +1,277 @@
+#include "audio/audio.h"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+
+#include "assets/asset_objects.h"
+#include "assets/assets.h"
+#include "audio/output.h"
+#include "core/log.h"
+#include "serialize/io.h"
+
+namespace radical::audio {
+
+namespace {
+
+namespace ser = serialize;
+
+// AudioManager (globalgamemanagers, class 11): the fields the mixer uses.
+struct AudioManagerData {
+    float volume = 1;
+    int32_t sample_rate = 0;
+    int32_t dsp_buffer_size = 0;
+    int32_t virtual_voices = 512;
+    int32_t real_voices = 32;
+    bool disable_audio = false;
+};
+#define AF(path, kind, member) \
+    ser::Field { path, ser::FieldKind::kind, static_cast<uint32_t>(offsetof(AudioManagerData, member)), nullptr, nullptr, true }
+const ser::Field kAudioManagerFields[] = {
+    AF("m_Volume", F32, volume),
+    AF("m_SampleRate", I32, sample_rate),
+    AF("m_DSPBufferSize", I32, dsp_buffer_size),
+    AF("m_VirtualVoiceCount", I32, virtual_voices),
+    AF("m_RealVoiceCount", I32, real_voices),
+    AF("m_DisableAudio", Bool, disable_audio),
+};
+#undef AF
+const ser::FieldTable kAudioManagerTable = {"AudioManager", kAudioManagerFields,
+                                            sizeof(kAudioManagerFields) / sizeof(kAudioManagerFields[0])};
+constexpr int32_t kAudioManagerClassId = 11;
+
+AudioManagerData read_audio_manager() {
+    AudioManagerData d;
+    if (!assets::is_open()) return d;
+    ser::SerializedFile* ggm = assets::db().file("globalgamemanagers");
+    if (!ggm) return d;
+    for (const ser::ObjectInfo& o : ggm->objects())
+        if (o.class_id == kAudioManagerClassId) {
+            if (!assets::db().load_into(ser::ObjectHandle{ggm, &o}, kAudioManagerTable, &d))
+                RWARN("audio", "AudioManager unreadable; defaults");
+            break;
+        }
+    return d;
+}
+
+std::string env(const char* name) {
+    const char* v = std::getenv(name);
+    return v ? v : "";
+}
+
+struct Engine {
+    bool tried = false;
+    bool frame_driven = false;
+    std::string mode;
+    std::unique_ptr<Mixer> mixer;
+    std::unique_ptr<Output> output;  // frame-driven runs; real-time outputs live on the thread
+    std::thread thread;
+    std::atomic<bool> quit{false};
+    double frame_time = 0;
+    int64_t frames_fed = 0;
+    std::vector<float> buf;
+    ~Engine() {
+        quit.store(true);
+        if (thread.joinable()) thread.join();
+    }
+};
+Engine g;
+
+std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
+std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;
+
+void start() {
+    g.tried = true;
+    const AudioManagerData am = read_audio_manager();
+    std::string spec = env("RADICAL_AUDIO");
+    if (spec.empty()) {
+        // A run nobody watches (agents, tests) is one nobody should hear: without an explicit
+        // RADICAL_AUDIO, a window other than the normal one means null.
+        const std::string window = env("RADICAL_WINDOW");
+        spec = window.empty() || window == "normal" ? "device" : "null";
+        if (spec == "null") RLOG("audio", "RADICAL_WINDOW=%s and no RADICAL_AUDIO: audio goes to null", window.c_str());
+    }
+    std::string wav_path;
+    std::string kind = spec;
+    if (spec.compare(0, 4, "wav:") == 0) {
+        kind = "wav";
+        wav_path = spec.substr(4);
+    }
+    if (kind != "device" && kind != "null" && kind != "wav" && kind != "device-silent") {
+        RWARN("audio", "RADICAL_AUDIO=%s not understood; using null", spec.c_str());
+        kind = "null";
+    }
+    if (am.disable_audio) {
+        RLOG("audio", "AudioManager.m_DisableAudio is set: mixing to null");
+        kind = "null";
+    }
+    const std::string clock = env("RADICAL_AUDIO_CLOCK");
+    g.frame_driven = clock == "frames" || (clock.empty() && kind == "wav");
+    if (g.frame_driven && (kind == "device" || kind == "device-silent")) {
+        RWARN("audio", "RADICAL_AUDIO_CLOCK=frames needs null or wav output; using the real-time clock");
+        g.frame_driven = false;
+    }
+    g.mode = kind;
+
+    MixerConfig cfg;
+    cfg.rate = 48000;
+    if (am.sample_rate > 0) cfg.rate = am.sample_rate;
+    if (int r = std::atoi(env("RADICAL_AUDIO_RATE").c_str()); r >= 8000 && r <= 192000) cfg.rate = r;
+    cfg.block = am.dsp_buffer_size > 0 ? am.dsp_buffer_size : 1024;
+    cfg.real_voices = am.real_voices > 0 ? am.real_voices : 32;
+    cfg.virtual_voices = std::max(cfg.real_voices, am.virtual_voices > 0 ? am.virtual_voices : 512);
+    cfg.frame_driven = g.frame_driven;
+
+    auto make = [kind, wav_path]() -> std::unique_ptr<Output> {
+        if (kind == "wav") return make_wav_output(wav_path);
+        if (kind == "device") return make_device_output(false);
+        if (kind == "device-silent") return make_device_output(true);
+        return make_null_output();
+    };
+
+    if (g.frame_driven) {
+        g.output = make();
+        int rate = cfg.rate;
+        if (!g.output || !g.output->open(rate)) {
+            RWARN("audio", "%s output failed to open; mixing to null", kind.c_str());
+            g.output = make_null_output();
+            g.mode = "null (fallback)";
+        }
+        g.mixer = std::make_unique<Mixer>(cfg);
+    } else {
+        // The output opens on its own thread (COM stays off the main thread); the mixer's
+        // rate is the one the output ends up with.
+        std::promise<std::pair<int, std::string>> rate_promise;
+        std::promise<Mixer*> mixer_promise;
+        std::future<std::pair<int, std::string>> rate_future = rate_promise.get_future();
+        std::shared_future<Mixer*> mixer_future = mixer_promise.get_future().share();
+        const int preferred = cfg.rate;
+        g.thread = std::thread([make, preferred, kind, rate_promise = std::move(rate_promise), mixer_future]() mutable {
+            std::unique_ptr<Output> out = make();
+            int rate = preferred;
+            bool fallback = false;
+            if (!out || !out->open(rate)) {
+                RWARN("audio", "%s output failed to open; mixing to null on the wall clock", kind.c_str());
+                out = make_null_output();
+                rate = preferred;
+                fallback = true;
+                out->open(rate);
+            }
+            rate_promise.set_value({rate, std::string(out->name()) + (fallback ? " (fallback)" : "")});
+            Mixer* m = mixer_future.get();
+            if (m) out->run(*m, g.quit);
+            out->close();
+        });
+        auto [rate, name] = rate_future.get();
+        cfg.rate = rate;
+        g.mode = name;
+        g.mixer = std::make_unique<Mixer>(cfg);
+        mixer_promise.set_value(g.mixer.get());
+    }
+    if (am.volume != 1.0f) g.mixer->set_listener_volume(am.volume);
+    g.buf.resize(4096 * 2);
+    RLOG("audio", "engine: output %s, %s clock, %d Hz stereo, DSP block %d, %d real / %d virtual voices%s%s",
+         g.mode.c_str(), g.frame_driven ? "frame-driven" : "real-time", cfg.rate, cfg.block, cfg.real_voices,
+         cfg.virtual_voices, g.mode == "wav" ? ", file " : "", g.mode == "wav" ? wav_path.c_str() : "");
+}
+
+std::shared_ptr<SharedFile> shared_file(const std::string& stream_path) {
+    const std::string name = ser::AssetDatabase::external_name(stream_path);
+    std::string full = assets::db().data_dir();
+    if (!full.empty() && full.back() != '/' && full.back() != '\\') full += '/';
+    full += name;
+    auto it = g_files.find(full);
+    if (it != g_files.end()) return it->second;
+    ser::StdFileSystem fs;
+    std::unique_ptr<ser::IFile> f = fs.open(full);
+    if (!f) {
+        RERROR("audio", "cannot open %s", full.c_str());
+        return g_files[full] = nullptr;
+    }
+    return g_files[full] = std::make_shared<SharedFile>(std::move(f));
+}
+
+}  // namespace
+
+AudioSourceComponent::AudioSourceComponent() : Behaviour(ClassID::AudioSource) {}
+
+AudioSourceComponent::~AudioSourceComponent() {
+    if (g.mixer) g.mixer->stop(source, true);
+}
+
+bool started() { return g.mixer != nullptr; }
+
+Mixer* mixer() {
+    if (!g.tried) start();
+    return g.mixer.get();
+}
+
+std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
+    if (!clip) return nullptr;
+    auto it = g_clips.find(clip);
+    if (it != g_clips.end()) return it->second;
+    std::shared_ptr<const ClipAudio> audio;
+    if (clip->resource.empty()) {
+        RWARN("audio", "AudioClip '%s' has no audio data", clip->name.c_str());
+    } else if (std::shared_ptr<SharedFile> file = shared_file(clip->resource.path)) {
+        auto bank = std::make_shared<FileBytes>(file, clip->resource.offset, clip->resource.size);
+        std::string error;
+        audio = ClipAudio::load(clip->name, bank, LoadType(clip->load_type), &error);
+        if (!audio)
+            RERROR("audio", "AudioClip '%s': %s", clip->name.c_str(), error.c_str());
+        else if (audio->length() > 0 && clip->frequency > 0 &&
+                 (audio->channels() != clip->channels || audio->rate() != clip->frequency))
+            RWARN("audio", "AudioClip '%s': bank says %d ch %d Hz, clip says %d ch %d Hz", clip->name.c_str(),
+                  audio->channels(), audio->rate(), clip->channels, clip->frequency);
+    }
+    g_clips[clip] = audio;
+    return audio;
+}
+
+void clip_loaded(AudioClip* clip) {
+    if (clip && clip->preload_audio_data) clip_audio(clip);
+}
+
+void end_frame(double dt) {
+    if (!g.mixer) return;
+    if (!g.frame_driven) {
+        g.mixer->collect();
+        return;
+    }
+    g.frame_time += dt;
+    const int64_t target = int64_t(std::llround(g.frame_time * g.mixer->rate()));
+    while (g.frames_fed < target) {
+        const int n = int(std::min<int64_t>(target - g.frames_fed, 4096));
+        g.mixer->render(g.buf.data(), n);
+        g.output->write(g.buf.data(), n);
+        g.frames_fed += n;
+    }
+    g.mixer->collect();
+}
+
+void shutdown() {
+    if (!g.mixer) return;
+    g.quit.store(true);
+    if (g.thread.joinable()) g.thread.join();
+    if (g.output) g.output->close();
+    const Mixer::Stats& s = g.mixer->stats();
+    RLOG("audio", "mixer: %llu blocks (dspTime %.3f s), %llu voices started, %llu ended, peak %llu at once, "
+         "%llu underruns, %llu blocks over the real-voice limit, %llu stolen",
+         (unsigned long long)s.blocks.load(), g.mixer->dsp_time(), (unsigned long long)s.voices_started.load(),
+         (unsigned long long)s.voices_ended.load(), (unsigned long long)s.peak_voices.load(),
+         (unsigned long long)s.underruns.load(), (unsigned long long)s.virtual_blocks.load(),
+         (unsigned long long)s.stolen.load());
+    uint64_t memory = 0;
+    size_t loaded = 0;
+    for (auto& [clip, audio] : g_clips)
+        if (audio) memory += audio->memory_bytes(), loaded++;
+    RLOG("audio", "clips: %zu with data, %.1f MiB of it in memory", loaded, double(memory) / (1024.0 * 1024.0));
+}
+
+}  // namespace radical::audio

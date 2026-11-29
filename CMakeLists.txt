@@ -37,6 +37,7 @@ target_compile_options(radical_runtime PRIVATE -Wall -Wextra -Wno-unused-paramet
 # Areas that grow on their own add their sources here with target_sources(radical_runtime ...).
 include(runtime/assets/assets.cmake OPTIONAL)   # loaded scenes and assets, Resources, prefs
 include(runtime/render/render.cmake OPTIONAL)   # window, gfx device, render objects, drawing
+include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outputs, audio icalls
 
 if(WIN32)
   # The PC host: runs the game's own GameAssembly.dll.
