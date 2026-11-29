@@ -32,6 +32,7 @@
 #include "input/input.h"
 #include "player/player.h"
 #include "player/report.h"
+#include "player/test_calls.h"
 #include "scripting/managed.h"
 
 namespace radical::player {
@@ -477,10 +478,41 @@ static void probe_input() {
 }
 
 
+// The TEST-ONLY call harness's guards (test_calls.h): its allowlist and its sandbox check.
+void probe_testcalls() {
+    using namespace test_calls;
+    const std::string ss = "com.bitmapbureau.terminator.savedata.SaveStats";
+    check(allowlist_problem(ss, "saveStats", "").empty(), "allowlist: SaveStats.saveStats() allowed");
+    check(allowlist_problem(ss, "setHighestRankThisLevel", "iiib").empty(),
+          "allowlist: SaveStats.setHighestRankThisLevel(int, int, int, bool) allowed");
+    check(allowlist_problem(ss, "setCheatsUnlocked", "bb").empty(), "allowlist: SaveStats.setCheatsUnlocked(bool, bool) allowed");
+    check(!allowlist_problem(ss, "setHighestRankThisLevel", "iii").empty(), "allowlist: a different signature refused");
+    check(!allowlist_problem(ss, "initStats", "").empty(), "allowlist: SaveStats.initStats refused");
+    check(!allowlist_problem("UnityEngine.Application", "Quit", "").empty(), "allowlist: Application.Quit refused");
+    check(!allowlist_problem("System.IO.Directory", "Delete", "").empty(), "allowlist: System.IO.Directory.Delete refused");
+    const std::string w = "C:/radical-probe/work", sb = w + "/sandbox", prefs = sb + "/PlayerPrefs/Co/Product.txt";
+    check(sandbox_problem(w, sb, sb + "/Co/Product", prefs, sb + "/temp").empty(), "sandbox: paths inside <work>/sandbox accepted");
+    check(!sandbox_problem(w, sb, "C:/Users/someone/AppData/LocalLow/Co/Product", prefs, sb + "/temp").empty(),
+          "sandbox: persistentDataPath outside the sandbox refused");
+    check(!sandbox_problem(w, sb, sb + "/../../elsewhere", prefs, sb + "/temp").empty(), "sandbox: a '..' escape refused");
+    check(!sandbox_problem(w, sb, w + "/sandbox2/Co/Product", prefs, sb + "/temp").empty(),
+          "sandbox: a sibling whose name starts with the sandbox's refused");
+    check(!sandbox_problem(w, "C:/elsewhere/sandbox", "C:/elsewhere/sandbox/Co/Product", "C:/elsewhere/sandbox/p.txt",
+                           "C:/elsewhere/sandbox/temp")
+               .empty(),
+          "sandbox: a sandbox outside --work refused");
+    check(!sandbox_problem(w, sb, sb + "/Co/Product", prefs, "D:/temp").empty(), "sandbox: temporaryCachePath outside refused");
+    // This run's own paths, as the host set them.
+    check(path_inside(state.persistent_data_path, state.temporary_cache_path + "/..") &&
+              path_inside(state.prefs_path, state.temporary_cache_path + "/.."),
+          "sandbox: this run's persistentDataPath and PlayerPrefs share the temp cache's sandbox");
+}
+
 int run_probes(const std::string& names) {
     const std::pair<const char*, std::function<void()>> all[] = {
         {"scene", probe_scene}, {"find", probe_find}, {"resources", probe_resources},
-        {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input}};
+        {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input},
+        {"testcalls", probe_testcalls}};
     std::vector<std::string> wanted;
     std::stringstream ss(names);
     for (std::string n; std::getline(ss, n, ',');) wanted.push_back(n);

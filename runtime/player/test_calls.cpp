@@ -1,16 +1,19 @@
-// TEST-ONLY harness: the game's own static methods at given frames; see test_calls.h.
+// TEST-ONLY harness: an allowlist of the game's own static methods at given frames; see test_calls.h.
 #include "player/test_calls.h"
 
+#include <windows.h>
+
 #include <cerrno>
-#include <cmath>
+#include <cstdint>
 #include <cstdlib>
-#include <cstring>
+#include <cwctype>
 #include <fstream>
 #include <map>
 #include <string>
 #include <vector>
 
 #include "core/log.h"
+#include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -18,20 +21,30 @@ namespace radical::player::test_calls {
 
 namespace {
 
-enum class ArgKind { Int, Bool, Double, String };
+// The only methods the harness will call: what the coverage save needs. `args` lists the
+// parameter types in order: 'i' System.Int32, 'b' System.Boolean.
+struct Allowed {
+    const char* klass;  // Namespace.Class
+    const char* method;
+    const char* args;
+};
+constexpr Allowed kAllowed[] = {
+    {"com.bitmapbureau.terminator.savedata.SaveStats", "setHighestRankThisLevel", "iiib"},
+    {"com.bitmapbureau.terminator.savedata.SaveStats", "setCheatsUnlocked", "bb"},
+    {"com.bitmapbureau.terminator.savedata.SaveStats", "saveStats", ""},
+};
 
 struct Arg {
-    ArgKind kind = ArgKind::Int;
+    char kind = 'i';
     int32_t i = 0;
-    bool b = false;
-    double d = 0;
-    std::string s;
+    uint8_t b = 0;  // System.Boolean is one byte
 };
 
 struct Call {
     int line = 0;
-    std::string klass;  // Namespace.Class
+    std::string klass;
     std::string method;
+    std::string kinds;  // one char per arg, as Allowed::args
     std::vector<Arg> args;
     std::string source;
 };
@@ -39,7 +52,7 @@ struct Call {
 std::multimap<int, Call> g_calls;
 bool g_failed = false;
 
-bool tokenize(const std::string& line, std::vector<std::pair<std::string, bool>>& out) {
+bool tokenize(const std::string& line, std::vector<std::string>& out) {
     size_t i = 0;
     while (i < line.size()) {
         char c = line[i];
@@ -48,104 +61,85 @@ bool tokenize(const std::string& line, std::vector<std::pair<std::string, bool>>
             continue;
         }
         if (c == '#') break;
+        if (c == '"') return false;  // no string arguments
         std::string tok;
-        if (c == '"') {
-            size_t end = line.find('"', i + 1);
-            if (end == std::string::npos) return false;
-            out.emplace_back(line.substr(i + 1, end - i - 1), true);
-            i = end + 1;
-            continue;
-        }
         while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' && line[i] != '#') tok += line[i++];
-        out.emplace_back(tok, false);
+        out.push_back(tok);
     }
     return true;
 }
 
-bool parse_arg(const std::string& t, bool quoted, Arg& a) {
-    if (quoted) {
-        a.kind = ArgKind::String;
-        a.s = t;
-        return true;
-    }
+// A whole decimal token in [lo, hi]: optional '-', digits only, no overflow.
+bool parse_int(const std::string& t, long lo, long hi, long& out) {
+    if (t.empty()) return false;
+    size_t start = t[0] == '-' ? 1 : 0;
+    if (start == t.size()) return false;
+    for (size_t k = start; k < t.size(); k++)
+        if (t[k] < '0' || t[k] > '9') return false;
+    errno = 0;
+    char* end = nullptr;
+    long v = std::strtol(t.c_str(), &end, 10);
+    if (errno == ERANGE || !end || *end || v < lo || v > hi) return false;
+    out = v;
+    return true;
+}
+
+bool parse_arg(const std::string& t, Arg& a) {
     if (t == "true" || t == "false") {
-        a.kind = ArgKind::Bool;
+        a.kind = 'b';
         a.b = t == "true";
         return true;
     }
-    errno = 0;
-    char* end = nullptr;
-    if (t.find_first_of(".eE") == std::string::npos) {
-        long v = std::strtol(t.c_str(), &end, 10);
-        if (errno || *end || t.empty() || v < INT32_MIN || v > INT32_MAX) return false;
-        a.kind = ArgKind::Int;
-        a.i = int32_t(v);
-        return true;
-    }
-    double v = std::strtod(t.c_str(), &end);
-    if (errno || *end || !std::isfinite(v)) return false;
-    a.kind = ArgKind::Double;
-    a.d = v;
+    long v = 0;
+    if (!parse_int(t, INT32_MIN, INT32_MAX, v)) return false;
+    a.kind = 'i';
+    a.i = int32_t(v);
     return true;
 }
 
-bool param_accepts(int type, ArgKind k) {
-    switch (k) {
-        case ArgKind::Int: return type == IL2CPP_TYPE_I4 || type == IL2CPP_TYPE_R4 || type == IL2CPP_TYPE_R8;
-        case ArgKind::Bool: return type == IL2CPP_TYPE_BOOLEAN;
-        case ArgKind::Double: return type == IL2CPP_TYPE_R4 || type == IL2CPP_TYPE_R8;
-        case ArgKind::String: return type == IL2CPP_TYPE_STRING;
+int type_kind(const Il2CppType* t) {
+    if (il2cpp::il2cpp_type_is_byref(t)) return 0;
+    switch (il2cpp::il2cpp_type_get_type(t)) {
+        case IL2CPP_TYPE_I4: return 'i';
+        case IL2CPP_TYPE_BOOLEAN: return 'b';
     }
-    return false;
+    return 0;
 }
 
-const MethodInfo* find_method(Il2CppClass* k, const Call& c) {
-    for (; k; k = il2cpp::il2cpp_class_get_parent(k)) {
-        void* iter = nullptr;
-        while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
-            if (c.method != il2cpp::il2cpp_method_get_name(m) || il2cpp::il2cpp_method_is_instance(m)) continue;
-            if (il2cpp::il2cpp_method_get_param_count(m) != c.args.size()) continue;
-            bool ok = true;
-            for (uint32_t i = 0; ok && i < c.args.size(); i++) {
-                const Il2CppType* p = il2cpp::il2cpp_method_get_param(m, i);
-                ok = !il2cpp::il2cpp_type_is_byref(p) && param_accepts(il2cpp::il2cpp_type_get_type(p), c.args[i].kind);
-            }
-            if (ok) return m;
-        }
+// The one static method declared on `k` (not a parent) named `name` whose parameters are exactly
+// `kinds`. Null if there is none, or more than one (ambiguous), with `why` set.
+const MethodInfo* find_exact(Il2CppClass* k, const std::string& name, const std::string& kinds, std::string& why) {
+    const MethodInfo* found = nullptr;
+    int matches = 0;
+    void* iter = nullptr;
+    while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
+        if (name != il2cpp::il2cpp_method_get_name(m) || il2cpp::il2cpp_method_is_instance(m)) continue;
+        uint32_t n = il2cpp::il2cpp_method_get_param_count(m);
+        if (n != kinds.size()) continue;
+        bool ok = true;
+        for (uint32_t i = 0; ok && i < n; i++) ok = type_kind(il2cpp::il2cpp_method_get_param(m, i)) == kinds[i];
+        if (!ok) continue;
+        found = m;
+        matches++;
     }
+    if (matches == 1) return found;
+    why = matches == 0 ? "no static method with exactly these parameter types" : "ambiguous: several methods match";
     return nullptr;
 }
 
 void run(const Call& c) {
     size_t dot = c.klass.rfind('.');
-    std::string ns = dot == std::string::npos ? "" : c.klass.substr(0, dot);
-    std::string name = dot == std::string::npos ? c.klass : c.klass.substr(dot + 1);
+    std::string ns = c.klass.substr(0, dot), name = c.klass.substr(dot + 1);
     Il2CppClass* k = managed::find_class(ns.c_str(), name.c_str());
-    const MethodInfo* m = k ? find_method(k, c) : nullptr;
+    std::string why = "class not found";
+    const MethodInfo* m = k ? find_exact(k, c.method, c.kinds, why) : nullptr;
     if (!m) {
-        RERROR("test-calls", "line %d: no static %s.%s taking these %zu argument(s)", c.line, c.klass.c_str(),
-               c.method.c_str(), c.args.size());
+        RERROR("test-calls", "line %d: %s.%s: %s; not called", c.line, c.klass.c_str(), c.method.c_str(), why.c_str());
         return;
     }
-    // Values in the parameters' own types, boxed the way runtime_invoke wants them (pointers to
-    // the value for value types, the object for strings).
-    std::vector<int32_t> ints(c.args.size());
-    std::vector<uint8_t> bools(c.args.size());
-    std::vector<float> floats(c.args.size());
-    std::vector<double> doubles(c.args.size());
-    std::vector<void*> params(c.args.size());
-    for (size_t i = 0; i < c.args.size(); i++) {
-        const Arg& a = c.args[i];
-        int type = il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_method_get_param(m, uint32_t(i)));
-        double num = a.kind == ArgKind::Int ? double(a.i) : a.d;
-        switch (type) {
-            case IL2CPP_TYPE_I4: ints[i] = a.i; params[i] = &ints[i]; break;
-            case IL2CPP_TYPE_BOOLEAN: bools[i] = a.b; params[i] = &bools[i]; break;
-            case IL2CPP_TYPE_R4: floats[i] = float(num); params[i] = &floats[i]; break;
-            case IL2CPP_TYPE_R8: doubles[i] = num; params[i] = &doubles[i]; break;
-            case IL2CPP_TYPE_STRING: params[i] = il2cpp::il2cpp_string_new(a.s.c_str()); break;
-        }
-    }
+    std::vector<Arg> args = c.args;  // runtime_invoke wants pointers to the values
+    std::vector<void*> params;
+    for (Arg& a : args) params.push_back(a.kind == 'i' ? static_cast<void*>(&a.i) : static_cast<void*>(&a.b));
     RWARN("test-calls", "TEST-ONLY call (RADICAL_TEST_CALLS): %s", c.source.c_str());
     std::string phase = icalls::current_phase();
     icalls::set_phase("test call " + c.klass + "." + c.method);
@@ -155,11 +149,78 @@ void run(const Call& c) {
     if (!ok) RWARN("test-calls", "line %d threw (see the managed exception above)", c.line);
 }
 
+std::wstring widen(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+    std::wstring w(size_t(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), &w[0], n);
+    return w;
+}
+
+// Absolute, '\' separators, lower case, no trailing separator; empty if it can't be resolved.
+std::wstring canonical(const std::string& p) {
+    std::wstring w = widen(p);
+    for (wchar_t& c : w)
+        if (c == L'/') c = L'\\';
+    DWORD need = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);
+    if (!need) return std::wstring();
+    std::vector<wchar_t> buf(need);
+    DWORD n = GetFullPathNameW(w.c_str(), need, buf.data(), nullptr);
+    if (!n || n >= need) return std::wstring();
+    std::wstring r(buf.data(), n);
+    while (r.size() > 3 && r.back() == L'\\') r.pop_back();
+    for (wchar_t& c : r) c = wchar_t(std::towlower(c));
+    return r;
+}
+
 }  // namespace
 
-void init() {
+bool path_inside(const std::string& path, const std::string& dir) {
+    std::wstring p = canonical(path), d = canonical(dir);
+    if (p.empty() || d.empty()) return false;
+    if (p == d) return true;
+    if (d.back() != L'\\') d += L'\\';
+    return p.compare(0, d.size(), d) == 0;
+}
+
+std::string sandbox_problem(const std::string& work_dir, const std::string& sandbox_dir, const std::string& persistent,
+                            const std::string& prefs, const std::string& temp) {
+    if (canonical(sandbox_dir).empty() || canonical(sandbox_dir) != canonical(work_dir + "/sandbox"))
+        return "the sandbox " + sandbox_dir + " is not <--work>/sandbox (" + work_dir + "/sandbox)";
+    const std::pair<const char*, const std::string*> paths[] = {
+        {"persistentDataPath", &persistent}, {"the PlayerPrefs file", &prefs}, {"temporaryCachePath", &temp}};
+    for (const auto& [what, p] : paths)
+        if (p->empty() || !path_inside(*p, sandbox_dir)) return std::string(what) + " " + *p + " is outside the sandbox " + sandbox_dir;
+    return std::string();
+}
+
+std::string allowlist_problem(const std::string& klass, const std::string& method, const std::string& arg_kinds) {
+    bool name_known = false;
+    for (const Allowed& a : kAllowed) {
+        if (klass != a.klass || method != a.method) continue;
+        name_known = true;
+        if (arg_kinds == a.args) return std::string();
+    }
+    if (!name_known) return klass + "." + method + " is not on the harness's allowlist";
+    return klass + "." + method + ": the arguments don't match its allowlisted signature";
+}
+
+void init(const std::string& work_dir, const std::string& sandbox_dir) {
     const char* path = std::getenv("RADICAL_TEST_CALLS");
     if (!path || !*path) return;
+    RWARN("test-calls", "TEST-ONLY harness requested: %s", path);
+    // The sandbox check first: the allowlisted calls write the game's save, which must land in
+    // this run's own --work folder.
+    std::string problem = sandbox_problem(work_dir, sandbox_dir, state.persistent_data_path, state.prefs_path,
+                                          state.temporary_cache_path);
+    if (!problem.empty()) {
+        RERROR("test-calls", "sandbox check failed: %s; not running", problem.c_str());
+        g_failed = true;
+        return;
+    }
+    RLOG("test-calls", "sandbox check passed: persistentDataPath %s, PlayerPrefs %s and temporaryCachePath %s are inside %s",
+         state.persistent_data_path.c_str(), state.prefs_path.c_str(), state.temporary_cache_path.c_str(), sandbox_dir.c_str());
+
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         RERROR("test-calls", "cannot open %s", path);
@@ -168,44 +229,47 @@ void init() {
     }
     std::string text;
     int line_no = 0, errors = 0;
+    auto fail = [&](const std::string& why) {
+        errors++;
+        RERROR("test-calls", "%s:%d: %s", path, line_no, why.c_str());
+    };
     while (std::getline(in, text)) {
         line_no++;
-        std::vector<std::pair<std::string, bool>> tok;
+        std::vector<std::string> tok;
         if (!tokenize(text, tok)) {
-            RERROR("test-calls", "%s:%d: unterminated quote", path, line_no);
-            errors++;
+            fail("string arguments are not supported");
             continue;
         }
         if (tok.empty()) continue;
-        Call c;
-        c.line = line_no;
-        int frame = -1;
-        char* end = nullptr;
-        if (tok.size() >= 5 && tok[0].first == "frame" && tok[2].first == "call") frame = int(std::strtol(tok[1].first.c_str(), &end, 10));
-        if (frame < 0 || !end || *end) {
-            RERROR("test-calls", "%s:%d: expected 'frame <n> call <Namespace.Class> <method> [args...]'", path, line_no);
-            errors++;
+        long frame = -1;
+        if (tok.size() < 5 || tok[0] != "frame" || tok[2] != "call" || !parse_int(tok[1], 0, 1L << 30, frame)) {
+            fail("expected 'frame <0..2^30> call <Namespace.Class> <method> [args...]'");
             continue;
         }
-        c.klass = tok[3].first;
-        c.method = tok[4].first;
+        Call c;
+        c.line = line_no;
+        c.klass = tok[3];
+        c.method = tok[4];
         c.source = c.klass + "." + c.method + "(";
         bool bad = false;
         for (size_t i = 5; i < tok.size(); i++) {
             Arg a;
-            if (!parse_arg(tok[i].first, tok[i].second, a)) {
-                RERROR("test-calls", "%s:%d: bad argument '%s'", path, line_no, tok[i].first.c_str());
+            if (!parse_arg(tok[i], a)) {
+                fail("bad argument '" + tok[i] + "': int32 (decimal, in range) or true/false");
                 bad = true;
+                break;
             }
             c.args.push_back(a);
-            c.source += (i > 5 ? ", " : "") + (tok[i].second ? "\"" + tok[i].first + "\"" : tok[i].first);
+            c.kinds += a.kind;
+            c.source += (i > 5 ? ", " : "") + tok[i];
         }
-        c.source += ") at frame " + tok[1].first;
-        if (bad) {
-            errors++;
+        if (bad) continue;
+        c.source += ") at frame " + tok[1];
+        if (std::string why = allowlist_problem(c.klass, c.method, c.kinds); !why.empty()) {
+            fail(why);
             continue;
         }
-        g_calls.emplace(frame, c);
+        g_calls.emplace(int(frame), c);
     }
     if (errors) {
         RERROR("test-calls", "%s: %d bad line(s); not running", path, errors);

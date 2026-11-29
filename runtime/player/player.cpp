@@ -413,7 +413,7 @@ int run(const Options& options) {
         report::write(options.report_path);
         return 2;
     }
-    test_calls::init();
+    test_calls::init(options.work_dir, options.sandbox_dir);
     if (test_calls::failed()) {
         RERROR("player", "RADICAL_TEST_CALLS has errors (see above): not running");
         report::write(options.report_path);

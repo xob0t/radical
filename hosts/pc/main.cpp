@@ -300,7 +300,7 @@ void run_engine_managed_init() {
 void usage() {
     std::fprintf(stderr,
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
-                 "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,settings,prefs,fields,input]\n"
+                 "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,settings,prefs,fields,input,testcalls]\n"
                  "  --frames N   stop after N frames; default 0: run until the game quits or the window is closed\n"
                  "exit codes: 0 normal end; 1 runtime error (no game data or scene, a failed probe, suspended with\n"
                  "            nothing able to give focus back); 2 bad arguments or input script; 3 native crash\n");
@@ -464,6 +464,7 @@ int wmain(int argc, wchar_t** argv) {
     options.probe = narrow(probe);
     options.game_dir = narrow(game_dir);
     options.data_dir = data_u8;
+    options.work_dir = narrow(work_dir);
     options.sandbox_dir = narrow(sandbox_dir);
     options.report_path = g_report_path;
     int rc = player::run(options);
