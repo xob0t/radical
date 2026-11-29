@@ -38,8 +38,7 @@ gfx::Sampler Texture::sampler() const {
 }
 
 void forget_texture(Texture* t) {
-    for (Object* o : all_objects())
-        if (o->class_id == ClassID::Material) static_cast<Material*>(o)->props.forget_texture(t);
+    for (Object* o : objects_of_class_raw(ClassID::Material)) static_cast<Material*>(o)->props.forget_texture(t);
     global_properties().forget_texture(t);
 }
 

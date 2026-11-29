@@ -89,12 +89,7 @@ const Messages& messages_of(Il2CppClass* klass) {
     return g_messages.emplace(klass, m).first->second;
 }
 
-std::vector<MonoBehaviour*> scripts() {
-    std::vector<MonoBehaviour*> out;
-    for (Object* o : all_objects())
-        if (o->class_id == ClassID::MonoBehaviour) out.push_back(static_cast<MonoBehaviour*>(o));
-    return out;
-}
+std::vector<MonoBehaviour*> scripts() { return objects_of_class<MonoBehaviour>(ClassID::MonoBehaviour); }
 
 bool active_and_enabled(MonoBehaviour* mb) {
     return mb->enabled && mb->game_object && active_in_hierarchy(mb->game_object);
@@ -397,12 +392,7 @@ Component* get_component(GameObject* go, Il2CppClass* klass) {
     return nullptr;
 }
 
-std::vector<Camera*> cameras() {
-    std::vector<Camera*> out;
-    for (Object* o : all_objects())
-        if (o->class_id == ClassID::Camera) out.push_back(static_cast<Camera*>(o));
-    return out;
-}
+std::vector<Camera*> cameras() { return objects_of_class<Camera>(ClassID::Camera); }
 
 int run(const Options& options) {
     timing::init();
