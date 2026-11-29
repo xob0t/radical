@@ -12,5 +12,7 @@ void platform_poll(int frame);
 void script_init();
 void script_poll(int frame);
 bool script_active();
+// While suspended: applies the script's next `focus 1` (at or after `frame`), if any.
+bool script_resume_focus(int frame);
 
 }  // namespace radical::input

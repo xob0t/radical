@@ -121,7 +121,9 @@ void begin_frame(int frame) {
     g_frame_start = t;
     state.frame_count = frame;
     state.unscaled_delta_time = dt;
-    state.delta_time = std::min(dt, state.maximum_delta_time) * state.time_scale;
+    // maximumDeltaTime caps the scaled delta (Time.deltaTime), and with it how far game time and
+    // so the FixedUpdate catch-up can run in one frame. unscaledDeltaTime stays the real delta.
+    state.delta_time = std::min(dt * state.time_scale, state.maximum_delta_time);
     state.unscaled_time += dt;
     state.time += state.delta_time;
 
@@ -176,9 +178,27 @@ void end_frame() {
         return;
     }
     g_next_deadline += period;
-    // Fell more than a frame behind: start counting again from now, don't race to catch up.
-    if (t > g_next_deadline + period) g_next_deadline = t;
+    if (t >= g_next_deadline) {
+        // Missed the deadline: count the next period from now, so the next frame isn't cut short
+        // to catch up.
+        g_next_deadline = t;
+        return;
+    }
     sleep_until(g_next_deadline);
+}
+
+void resume() {
+    if (!g_inited) init();
+    double t = now();
+    g_frame_start = t;
+    g_next_deadline = t;
+    // The stats window restarts too, so the suspension doesn't read as one long frame.
+    g_stat_start = t;
+    g_stat_frames = 0;
+    g_stat_min = 1e9;
+    g_stat_max = 0;
+    g_stat_fixed_steps_base = state.fixed_steps;
+    g_stat_game_base = state.time;
 }
 
 }  // namespace radical::player::timing

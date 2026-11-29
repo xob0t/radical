@@ -115,36 +115,56 @@ const Il2CppNativeChar* find_plugin(const Il2CppNativeChar* name) {
 // With RADICAL_FIXED_DT the class libraries' random seeds (System.Random's GenerateSeed, which
 // the game's RNGs use) come from a fixed stream instead of the OS, so runs replay exactly.
 // libil2cpp reaches the OS through GameAssembly's import of bcrypt!BCryptGenRandom.
+// Any thread may ask for random bytes (the GC, thread pools, the game), so the stream is locked.
 uint64_t g_random_state = 0x9E3779B97F4A7C15ull;
+SRWLOCK g_random_lock = SRWLOCK_INIT;
 
 LONG WINAPI fixed_gen_random(void*, unsigned char* buffer, ULONG size, ULONG) {
+    if (!buffer && size) return LONG(0xC000000Dl);  // STATUS_INVALID_PARAMETER
+    AcquireSRWLockExclusive(&g_random_lock);
     for (ULONG i = 0; i < size; i++) {
         g_random_state ^= g_random_state << 13;
         g_random_state ^= g_random_state >> 7;
         g_random_state ^= g_random_state << 17;
         buffer[i] = static_cast<unsigned char>(g_random_state >> 24);
     }
+    ReleaseSRWLockExclusive(&g_random_lock);
     return 0;  // STATUS_SUCCESS
 }
 
-// Points one import of `module` at `replacement`. False if the module doesn't import it by name.
-bool patch_import(HMODULE module, const char* dll, const char* function, void* replacement) {
+// Points one import of `module` at `replacement`. Returns false with `why` set if the module
+// doesn't import it by name, has no name table for that DLL, or the slot can't be written.
+bool patch_import(HMODULE module, const char* dll, const char* function, void* replacement, std::string& why) {
     auto base = reinterpret_cast<uint8_t*>(module);
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
     const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    why = std::string("no import of ") + dll + "!" + function;
     if (!dir.VirtualAddress) return false;
     for (auto* d = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); d->Name; d++) {
         if (_stricmp(reinterpret_cast<const char*>(base + d->Name), dll) != 0) continue;
-        auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+        // Names come only from the import name table. Without one, FirstThunk holds resolved
+        // addresses after loading, not names, so the descriptor can't be searched.
+        if (!d->OriginalFirstThunk) {
+            why = std::string(dll) + " import has no name table (OriginalFirstThunk 0)";
+            continue;
+        }
+        auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + d->OriginalFirstThunk);
         auto* slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + d->FirstThunk);
         for (; names->u1.AddressOfData; names++, slots++) {
             if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal)) continue;
             auto* by_name = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
             if (std::strcmp(reinterpret_cast<const char*>(by_name->Name), function) != 0) continue;
-            DWORD old;
-            VirtualProtect(&slots->u1.Function, sizeof slots->u1.Function, PAGE_READWRITE, &old);
+            DWORD old = 0;
+            if (!VirtualProtect(&slots->u1.Function, sizeof slots->u1.Function, PAGE_READWRITE, &old)) {
+                why = "VirtualProtect failed: " + std::to_string(GetLastError());
+                return false;
+            }
             slots->u1.Function = reinterpret_cast<ULONGLONG>(replacement);
-            VirtualProtect(&slots->u1.Function, sizeof slots->u1.Function, old, &old);
+            DWORD ignored = 0;
+            if (!VirtualProtect(&slots->u1.Function, sizeof slots->u1.Function, old, &ignored))
+                RWARN("host", "restoring the protection of the %s!%s import slot failed: %lu", dll, function, GetLastError());
+            FlushInstructionCache(GetCurrentProcess(), &slots->u1.Function, sizeof slots->u1.Function);
+            why.clear();
             return true;
         }
     }
@@ -377,8 +397,11 @@ int wmain(int argc, wchar_t** argv) {
     RLOG("host", "GameAssembly.dll at %p, %llu bytes", g_game_assembly, (unsigned long long)g_game_size);
     player::timing::init();
     if (player::timing::deterministic()) {
-        bool ok = patch_import(g_game_assembly, "bcrypt.dll", "BCryptGenRandom", reinterpret_cast<void*>(&fixed_gen_random));
-        RLOG("host", "deterministic mode: class-library random seeds %s", ok ? "fixed" : "NOT fixed (no BCryptGenRandom import)");
+        std::string why;
+        if (patch_import(g_game_assembly, "bcrypt.dll", "BCryptGenRandom", reinterpret_cast<void*>(&fixed_gen_random), why))
+            RLOG("host", "deterministic mode: class-library random seeds fixed");
+        else
+            RWARN("host", "deterministic mode: class-library random seeds NOT fixed (%s); runs may differ", why.c_str());
     }
     if (!il2cpp::load(resolve_export, nullptr)) return 1;
 

@@ -133,12 +133,25 @@ RADICAL_ICALL("UnityEngine.Time::get_fixedDeltaTime()", float, time_get_fixed_de
 }
 
 RADICAL_ICALL("UnityEngine.Time::set_fixedDeltaTime(System.Single)", void, time_set_fixed_delta_time, (float value)) {
+    // Kept positive so the FixedUpdate catch-up loop always advances (Unity's floor is 0.0001 s).
+    if (!(value == value)) {
+        RWARN("time", "Time.fixedDeltaTime = NaN ignored");
+        return;
+    }
+    if (value < 0.0001f) {
+        RWARN("time", "Time.fixedDeltaTime = %g raised to 0.0001", double(value));
+        value = 0.0001f;
+    }
     state.fixed_delta_time = value;
 }
 
 RADICAL_ICALL("UnityEngine.Time::get_timeScale()", float, time_get_time_scale, ()) { return state.time_scale; }
 
 RADICAL_ICALL("UnityEngine.Time::set_timeScale(System.Single)", void, time_set_time_scale, (float value)) {
+    if (!(value >= 0.0f && value <= 100.0f)) {  // Unity: out of range is an error, and ignored
+        RERROR("time", "Time.timeScale = %g is out of range (0..100): ignored", double(value));
+        return;
+    }
     state.time_scale = value;
 }
 

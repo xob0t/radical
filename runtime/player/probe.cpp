@@ -27,6 +27,7 @@
 #include "assets/scene.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "input/input.h"
 #include "player/player.h"
 #include "player/report.h"
 #include "scripting/managed.h"
@@ -390,10 +391,68 @@ void probe_fields() {
 
 }  // namespace
 
+// The input latch: edges and held state per frame, for keys, mouse and joystick buttons.
+static void probe_input() {
+    namespace in = radical::input;
+    int f = 100000;  // frame numbers no input script uses
+    auto latch = [&] { in::begin_frame(f++, 1.0f / 60); };
+    auto state = [](int k) {
+        return std::string(in::get_key(k) ? "K" : "-") + (in::get_key_down(k) ? "D" : "-") + (in::get_key_up(k) ? "U" : "-");
+    };
+    const int z = in::keycode_from_enum_name("Z");
+    const int j1b0 = in::keycode_from_enum_name("Joystick1Button0");
+    const int jb0 = in::keycode_from_enum_name("JoystickButton0");
+    const int m0 = in::key::Mouse0;
+    in::reset_input_axes();
+    latch();
+    // Pressed and released between two latches: Down and Up in the same frame, not held.
+    in::key_event(z, true);
+    in::key_event(z, false);
+    latch();
+    check(state(z) == "-DU", "key down+up in one frame: %s (want -DU)", state(z).c_str());
+    latch();
+    check(state(z) == "---", "the frame after: %s (want ---)", state(z).c_str());
+    // Held across frames: Down once, then held, then Up once.
+    in::key_event(z, true);
+    latch();
+    check(state(z) == "KD-", "key pressed: %s (want KD-)", state(z).c_str());
+    latch();
+    check(state(z) == "K--", "key still held: %s (want K--)", state(z).c_str());
+    // Released and pressed again between two latches: both edges, still held.
+    in::key_event(z, false);
+    in::key_event(z, true);
+    latch();
+    check(state(z) == "KDU", "key up+down in one frame: %s (want KDU)", state(z).c_str());
+    in::key_event(z, false);
+    latch();
+    check(state(z) == "--U", "key released: %s (want --U)", state(z).c_str());
+    // Mouse and joystick buttons go through the same edges.
+    in::key_event(m0, true);
+    in::key_event(m0, false);
+    in::joystick_connect(1, "probe pad");
+    in::joystick_button(1, 0, true);
+    in::joystick_button(1, 0, false);
+    latch();
+    check(in::get_mouse_button_down(0) && in::get_mouse_button_up(0) && !in::get_mouse_button(0),
+          "mouse button down+up in one frame: %s", state(m0).c_str());
+    check(state(j1b0) == "-DU" && state(jb0) == "-DU", "joystick button down+up in one frame: %s / any %s",
+          state(j1b0).c_str(), state(jb0).c_str());
+    // Focus loss releases held keys with an Up edge.
+    in::key_event(z, true);
+    latch();
+    in::release_all();
+    latch();
+    check(state(z) == "--U", "release_all: %s (want --U)", state(z).c_str());
+    in::joystick_connect(1, "");
+    in::reset_input_axes();
+    latch();
+}
+
+
 int run_probes(const std::string& names) {
     const std::pair<const char*, std::function<void()>> all[] = {
         {"scene", probe_scene}, {"find", probe_find}, {"resources", probe_resources},
-        {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}};
+        {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input}};
     std::vector<std::string> wanted;
     std::stringstream ss(names);
     for (std::string n; std::getline(ss, n, ',');) wanted.push_back(n);

@@ -4,7 +4,8 @@
 // state at any time through the event functions below. begin_frame() latches that state once
 // per frame, before any script runs, and every query reads the latched copy, so FixedUpdate and
 // Update of one frame see the same keys and GetKeyDown/GetKeyUp are true for exactly one frame,
-// as in Unity. A key pressed and released between two latches still reads as held for one frame.
+// as in Unity. Press and release edges are kept apart from the held state: a key pressed and
+// released between two latches reads GetKeyDown and GetKeyUp in the same frame, GetKey false.
 #pragma once
 
 #include <cstdint>
@@ -53,6 +54,11 @@ void release_all();
 // `dt` is the frame's unscaled delta time, for the axes' gravity and sensitivity.
 void begin_frame(int frame, float dt);
 void init();  // once, before the first frame: reads the axes, opens the devices and the script
+// True when RADICAL_INPUT_SCRIPT names a script with errors (the run must not start).
+bool script_failed();
+// While the player is suspended (no frames run): pumps the devices, and lets an input script
+// give focus back with its next `focus 1`.
+void poll_suspended(int frame);
 
 // --- queries (latched) ----------------------------------------------------------------------
 bool get_key(int keycode);

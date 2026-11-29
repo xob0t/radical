@@ -24,6 +24,9 @@ namespace radical::player::timing {
 void init();                 // at start, after the settings are in player::state
 void begin_frame(int frame); // sets the frame's time in player::state
 void end_frame();            // after the present: sleeps for targetFrameRate when it paces
+// After the player was suspended: the next frame's delta counts from now, so the time spent
+// suspended doesn't become catch-up time (realtimeSinceStartup still includes it, as in Unity).
+void resume();
 bool deterministic();
 double realtime_since_startup();
 // The swap interval for the present: vSyncCount, or 0 when the loop paces itself.

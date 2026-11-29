@@ -87,7 +87,9 @@ std::string lower(std::string s) {
 constexpr int kKeys = key::Last + 1;
 
 struct Snapshot {
-    std::array<bool, kKeys> keys{};
+    std::array<bool, kKeys> keys{};  // held at the latch (GetKey)
+    std::array<bool, kKeys> down{};  // went down since the previous latch (GetKeyDown)
+    std::array<bool, kKeys> up{};    // went up since the previous latch (GetKeyUp)
     float axes[kMaxJoysticks + 1][kJoystickAxes] = {};
     float mouse_x = 0, mouse_y = 0;
     float scroll_x = 0, scroll_y = 0;
@@ -96,13 +98,17 @@ struct Snapshot {
 struct Joystick {
     std::string name;  // empty: not connected
     bool buttons[kJoystickButtons] = {};
-    bool pressed[kJoystickButtons] = {};  // went down since the last latch
+    bool down_edge[kJoystickButtons] = {};  // since the last latch
+    bool up_edge[kJoystickButtons] = {};
     float axes[kJoystickAxes] = {};
 };
 
 // Live state, written by devices.
+// Held state plus the press and release edges seen since the last latch, kept apart so that a
+// press and release (or release and press) between two latches keeps both edges.
 std::array<bool, kKeys> g_live{};
-std::array<bool, kKeys> g_pressed{};  // went down since the last latch
+std::array<bool, kKeys> g_down_edge{};
+std::array<bool, kKeys> g_up_edge{};
 Joystick g_joy[kMaxJoysticks + 1];    // 1..16
 float g_mouse_x = 0, g_mouse_y = 0, g_scroll_x = 0, g_scroll_y = 0;
 bool g_mouse_present = true;
@@ -226,8 +232,10 @@ std::string keycode_name(int code) {
 
 void key_event(int code, bool down) {
     if (!valid(code)) return;
-    if (down && !g_live[size_t(code)]) g_pressed[size_t(code)] = true;
-    g_live[size_t(code)] = down;
+    bool& live = g_live[size_t(code)];
+    if (down && !live) g_down_edge[size_t(code)] = true;
+    if (!down && live) g_up_edge[size_t(code)] = true;
+    live = down;
 }
 
 void text_input(char32_t c) {
@@ -265,7 +273,8 @@ void joystick_connect(int number, const std::string& name) {
 void joystick_button(int number, int button, bool down) {
     if (number < 1 || number > kMaxJoysticks || button < 0 || button >= kJoystickButtons) return;
     Joystick& j = g_joy[number];
-    if (down && !j.buttons[button]) j.pressed[button] = true;
+    if (down && !j.buttons[button]) j.down_edge[button] = true;
+    if (!down && j.buttons[button]) j.up_edge[button] = true;
     j.buttons[button] = down;
 }
 
@@ -275,10 +284,10 @@ void joystick_axis(int number, int axis, float value) {
 }
 
 void release_all() {
-    g_live.fill(false);
-    for (Joystick& j : g_joy) {
-        std::memset(j.buttons, 0, sizeof j.buttons);
-        std::memset(j.axes, 0, sizeof j.axes);
+    for (int k = 1; k < kKeys; k++) key_event(k, false);
+    for (int n = 1; n <= kMaxJoysticks; n++) {
+        for (int b = 0; b < kJoystickButtons; b++) joystick_button(n, b, false);
+        std::memset(g_joy[n].axes, 0, sizeof g_joy[n].axes);
     }
 }
 
@@ -308,24 +317,47 @@ void init() {
     platform_init();
 }
 
+void poll_suspended(int frame) {
+    if (!g_inited) init();
+    platform_poll(frame);
+    script_resume_focus(frame);
+}
+
 void begin_frame(int frame, float dt) {
     if (!g_inited) init();
     platform_poll(frame);
     script_poll(frame);
 
+    // Latch held state and both edges, then clear the edges. Like Unity's legacy input, a key
+    // pressed and released between two latches reads GetKeyDown and GetKeyUp in the same frame
+    // with GetKey false; released and pressed again, GetKeyUp and GetKeyDown with GetKey true.
     g_prev = g_cur;
     Snapshot& s = g_cur;
-    for (int k = 0; k < kKeys; k++) s.keys[size_t(k)] = g_live[size_t(k)] || g_pressed[size_t(k)];
-    g_pressed.fill(false);
-    for (int b = 0; b < kJoystickButtons; b++) s.keys[size_t(key::JoystickButton0 + b)] = false;
+    s.keys = g_live;
+    s.down = g_down_edge;
+    s.up = g_up_edge;
+    g_down_edge.fill(false);
+    g_up_edge.fill(false);
+    for (int b = 0; b < kJoystickButtons; b++) {
+        size_t any = size_t(key::JoystickButton0 + b);
+        s.keys[any] = s.down[any] = s.up[any] = false;
+    }
     g_joystick_names.clear();
     for (int n = 1; n <= kMaxJoysticks; n++) {
         Joystick& j = g_joy[n];
         for (int b = 0; b < kJoystickButtons; b++) {
-            bool held = j.buttons[b] || j.pressed[b];
-            j.pressed[b] = false;
-            if (int code = joystick_key(n, b)) s.keys[size_t(code)] = held;
-            if (held) s.keys[size_t(key::JoystickButton0 + b)] = true;
+            bool held = j.buttons[b], down = j.down_edge[b], up = j.up_edge[b];
+            j.down_edge[b] = j.up_edge[b] = false;
+            if (int code = joystick_key(n, b)) {
+                s.keys[size_t(code)] = held;
+                s.down[size_t(code)] = down;
+                s.up[size_t(code)] = up;
+            }
+            // JoystickButton<b>: any joystick.
+            size_t any = size_t(key::JoystickButton0 + b);
+            s.keys[any] = s.keys[any] || held;
+            s.down[any] = s.down[any] || down;
+            s.up[any] = s.up[any] || up;
         }
         std::memcpy(s.axes[n], j.axes, sizeof j.axes);
         g_joystick_names.push_back(j.name);
@@ -353,8 +385,8 @@ void begin_frame(int frame, float dt) {
 // --- queries ---------------------------------------------------------------------------------
 
 bool get_key(int code) { return valid(code) && g_cur.keys[size_t(code)]; }
-bool get_key_down(int code) { return valid(code) && g_cur.keys[size_t(code)] && !g_prev.keys[size_t(code)]; }
-bool get_key_up(int code) { return valid(code) && !g_cur.keys[size_t(code)] && g_prev.keys[size_t(code)]; }
+bool get_key_down(int code) { return valid(code) && g_cur.down[size_t(code)]; }
+bool get_key_up(int code) { return valid(code) && g_cur.up[size_t(code)]; }
 
 bool any_key() {
     for (int k = 1; k < kKeys; k++)
@@ -364,7 +396,7 @@ bool any_key() {
 
 bool any_key_down() {
     for (int k = 1; k < kKeys; k++)
-        if (g_cur.keys[size_t(k)] && !g_prev.keys[size_t(k)]) return true;
+        if (g_cur.down[size_t(k)]) return true;
     return false;
 }
 
@@ -415,9 +447,18 @@ bool get_button(const std::string& name, int which, bool* found) {
 void reset_input_axes() {
     for (Axis& a : g_axes) a.smooth = a.value = a.raw = 0;
     g_live.fill(false);
-    g_pressed.fill(false);
-    g_cur.keys.fill(false);
-    g_prev.keys.fill(false);
+    g_down_edge.fill(false);
+    g_up_edge.fill(false);
+    for (Snapshot* snap : {&g_cur, &g_prev}) {
+        snap->keys.fill(false);
+        snap->down.fill(false);
+        snap->up.fill(false);
+    }
+    for (Joystick& j : g_joy) {
+        std::memset(j.buttons, 0, sizeof j.buttons);
+        std::memset(j.down_edge, 0, sizeof j.down_edge);
+        std::memset(j.up_edge, 0, sizeof j.up_edge);
+    }
 }
 
 }  // namespace radical::input
