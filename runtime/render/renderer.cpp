@@ -485,6 +485,11 @@ gfx::Device* device() {
 Camera* current_camera() { return g_current; }
 int frame_number() { return g_frame; }
 
+RenderCounters& render_counters() {
+    static RenderCounters c;
+    return c;
+}
+
 // --- default textures ----------------------------------------------------------------------
 
 gfx::Texture* default_texture(const std::string& name) {
@@ -724,6 +729,7 @@ bool set_pass(Material* m, int pass) {
 }
 
 void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model) {
+    render_counters().draw_mesh_now++;
     if (!g_pass.valid || !mesh || !device()) return;
     const SubShader* sub = g_pass.shader->active();
     if (!sub) return;
@@ -759,6 +765,7 @@ void blit(Texture* src, RenderTexture* dst, Material* mat, int pass) {
 
 void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, int layer, Camera* cam,
                 const MaterialPropertyBlock* props) {
+    render_counters().draw_mesh++;
     if (!mesh || !mat) return;
     Queued q{mesh, submesh, matrix, mat, layer, cam, PropertySheet(), props != nullptr, g_queue_order++};
     if (props) q.props = props->props;

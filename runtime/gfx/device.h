@@ -217,6 +217,17 @@ public:
     virtual void copy_texture(Texture* src, Texture* dst) = 0;
 };
 
+// What the backend did, for the stats log. Backends keep these up to date.
+struct Counters {
+    uint64_t draws = 0;            // draw() calls that reached the GPU API
+    uint64_t buffers_created = 0;  // create_buffer() calls that made a buffer
+    uint64_t buffer_writes = 0;    // update_buffer() calls
+    uint64_t buffer_write_bytes = 0;
+    int64_t buffers_live[2] = {0, 0};      // by BufferKind
+    int64_t buffer_bytes_live[2] = {0, 0}; // by BufferKind, as allocated on the device
+};
+Counters& counters();
+
 // The device, created with its window on first use. Null if no device could be made.
 Device* device();
 // The window's client size the device was created with.

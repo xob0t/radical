@@ -221,7 +221,13 @@ public:
 
 class D3DBuffer : public Buffer {
 public:
-    ~D3DBuffer() override { release(buf); }
+    ~D3DBuffer() override {
+        if (buf) {
+            counters().buffers_live[int(kind)]--;
+            counters().buffer_bytes_live[int(kind)] -= int64_t(size);
+        }
+        release(buf);
+    }
     ID3D11Buffer* buf = nullptr;
 };
 
@@ -529,6 +535,9 @@ std::unique_ptr<Buffer> D3D11Device::create_buffer(BufferKind kind, size_t size,
         return nullptr;
     }
     b->size = bd.ByteWidth;
+    counters().buffers_created++;
+    counters().buffers_live[int(kind)]++;
+    counters().buffer_bytes_live[int(kind)] += int64_t(b->size);
     if (data) update_buffer(b.get(), data, size);
     return b;
 }
@@ -541,6 +550,8 @@ void D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
     if (FAILED(ctx_->Map(db->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
     std::memcpy(m.pData, data, size);
     ctx_->Unmap(db->buf, 0);
+    counters().buffer_writes++;
+    counters().buffer_write_bytes += size;
 }
 
 std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* blob, size_t size) {
@@ -823,6 +834,7 @@ void D3D11Device::draw(const DrawCall& c) {
     } else {
         ctx_->Draw(c.index_count, c.first_index);
     }
+    counters().draws++;
 }
 
 void D3D11Device::present(int vsync) {

@@ -95,6 +95,18 @@ int32_t instance_id_offset() {
 
 const std::vector<Object*>& all_objects() { return g_objects; }
 
+HeapBytes object_table_bytes() {
+    HeapBytes h;
+    h.add(g_objects.capacity() * sizeof(Object*));
+    // libstdc++'s unordered_map: one node per entry (next pointer and the pair; the hash of an
+    // int or a pointer isn't cached) and one bucket array.
+    for (size_t i = 0; i < g_by_id.size(); i++) h.add(sizeof(void*) + sizeof(std::pair<const int32_t, Object*>));
+    h.add(g_by_id.bucket_count() * sizeof(void*));
+    for (size_t i = 0; i < g_live.size(); i++) h.add(sizeof(void*) + sizeof(std::pair<const Object* const, bool>));
+    h.add(g_live.bucket_count() * sizeof(void*));
+    return h;
+}
+
 Object* find_object(int32_t instance_id) {
     auto it = g_by_id.find(instance_id);
     return it == g_by_id.end() ? nullptr : it->second;

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "core/heap_bytes.h"
 #include "core/math.h"
 
 struct Il2CppClass;
@@ -142,6 +143,10 @@ int32_t instance_id_offset();
 
 // All live native objects, in creation order.
 const std::vector<Object*>& all_objects();
+// Heap bytes of the tables behind all_objects(), find_object() and object_from_ptr().
+HeapBytes object_table_bytes();
+// Heap bytes of a std::string's characters (none while they fit in the string itself).
+inline size_t string_heap_bytes(const std::string& s) { return s.capacity() > 15 ? s.capacity() + 1 : 0; }
 Object* find_object(int32_t instance_id);
 // Gives an object a new instance id (objects loaded from files get positive ones, like Unity's).
 void set_instance_id(Object* o, int32_t instance_id);

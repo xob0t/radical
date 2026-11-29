@@ -253,6 +253,17 @@ bool Mesh::upload() {
     return vb != nullptr;
 }
 
+HeapBytes Mesh::native_bytes() const {
+    HeapBytes h;
+    h.add(sizeof(Mesh));
+    h.add(string_heap_bytes(name));
+    for (const Channel& c : channels) h.add(c.data.capacity());
+    h.add(submeshes.capacity() * sizeof(SubMesh));
+    for (const SubMesh& s : submeshes) h.add(s.indices.capacity() * sizeof(uint32_t));
+    h.add(attribs.capacity() * sizeof(gfx::VertexAttrib));
+    return h;
+}
+
 namespace {
 
 // Meshes in the data: name only for now (T2D builds its meshes at run time).

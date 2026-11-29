@@ -40,6 +40,13 @@ void render_camera_scene(Camera* cam);
 Camera* current_camera();
 int frame_number();
 
+// What scripts asked the renderer to draw, for the stats log.
+struct RenderCounters {
+    uint64_t draw_mesh = 0;      // Graphics.DrawMesh calls queued
+    uint64_t draw_mesh_now = 0;  // Graphics.DrawMeshNow calls
+};
+RenderCounters& render_counters();
+
 // Camera geometry: the target size and the pixel rect (x, y from the bottom-left).
 void camera_target_size(const Camera* c, int& w, int& h);
 Rect camera_pixel_rect(const Camera* c);

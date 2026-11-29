@@ -127,6 +127,8 @@ public:
     void recalculate_normals();
     void clear(bool keep_layout);
     bool upload();  // makes the device buffers current; false if the mesh has nothing to draw
+    // Heap bytes of this mesh: the object and every allocation it owns (not device buffers).
+    HeapBytes native_bytes() const;
 };
 
 class Shader : public Object {
