@@ -22,6 +22,7 @@ add_library(radical_runtime OBJECT
   runtime/scripting/icalls.cpp
   runtime/player/player.cpp
   runtime/player/report.cpp
+  runtime/player/test_calls.cpp
   runtime/player/stats.cpp
   runtime/player/test_calls.cpp
   runtime/player/scene_level0.cpp

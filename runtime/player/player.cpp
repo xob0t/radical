@@ -15,6 +15,7 @@
 #include "input/input.h"
 #include "player/report.h"
 #include "player/screen.h"
+#include "player/test_calls.h"
 #include "player/stats.h"
 #include "player/test_calls.h"
 #include "player/timing.h"
