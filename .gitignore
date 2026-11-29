@@ -16,3 +16,6 @@ baselib.dll
 
 # Agent worktrees and local agent state
 /.claude/
+
+# Python bytecode
+__pycache__/

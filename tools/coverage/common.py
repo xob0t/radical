@@ -1,0 +1,64 @@
+"""What the coverage tools share: where they may write, what they may delete, and the environment
+every radical.exe they start gets.
+
+- Output folders must resolve inside the repo's work/ folder (never work/ itself).
+- A folder is deleted only if it carries MARKER, the file these tools write into every folder they
+  create, so a mistyped --out can't remove anything else.
+- Child processes get a clean environment: every RADICAL_* variable from the caller's shell is
+  dropped, then RADICAL_WINDOW=hidden, RADICAL_AUDIO=null (or the wav: the caller passes) and
+  RADICAL_FIXED_DT=1 are set explicitly, plus only the variables the caller names.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+WORK = REPO / "work"
+MARKER = ".radical-coverage-output"
+
+
+def output_dir(path):
+    """`path` resolved; exits unless it is inside REPO/work (and not work itself)."""
+    p = Path(path).resolve()
+    work = WORK.resolve()
+    if p == work or work not in p.parents:
+        sys.exit(f"refusing output folder {p}: it must be inside {work}")
+    return p
+
+
+def fresh_dir(path):
+    """Empties `path` (if it is one of ours) and recreates it with the marker. Exits if `path`
+    exists without the marker: the tools delete only folders they created."""
+    p = output_dir(path)
+    if p.exists():
+        if not (p / MARKER).is_file():
+            sys.exit(f"refusing to delete {p}: it has no {MARKER}, so these tools didn't create it")
+        shutil.rmtree(p)
+    p.mkdir(parents=True)
+    (p / MARKER).write_text("made by tools/coverage; safe for them to delete\n")
+    return p
+
+
+def child_env(**extra):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("RADICAL_")}
+    env.update({"RADICAL_WINDOW": "hidden", "RADICAL_AUDIO": "null", "RADICAL_FIXED_DT": "1"})
+    for k, v in extra.items():
+        if not k.startswith("RADICAL_"):
+            raise ValueError(k)
+        env[k] = str(v)
+    audio = env["RADICAL_AUDIO"]
+    if env["RADICAL_WINDOW"] != "hidden" or not (audio == "null" or audio.startswith("wav:")):
+        raise ValueError("children run hidden, with null or wav: audio")
+    return env
+
+
+def run_radical(exe, game, work, schemas, frames, env, timeout=1800):
+    """Runs radical.exe with an explicit --frames; returns its exit code."""
+    if int(frames) <= 0:
+        raise ValueError("an explicit positive --frames is required")
+    cmd = [str(exe), "--game", str(game), "--frames", str(int(frames)), "--work", str(work), "--schemas", str(schemas)]
+    with open(Path(work) / "stdout.txt", "w", encoding="utf-8", errors="replace") as out:
+        return subprocess.run(cmd, env=env, stdout=out, stderr=subprocess.STDOUT, timeout=timeout).returncode

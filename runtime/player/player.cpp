@@ -17,6 +17,7 @@
 #include "player/screen.h"
 #include "player/test_calls.h"
 #include "player/stats.h"
+#include "player/test_calls.h"
 #include "player/timing.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"

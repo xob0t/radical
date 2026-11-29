@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <map>
+#include <string>
 #include <vector>
 
 #include "core/log.h"
@@ -55,7 +57,20 @@ size_t texture_device_bytes(const gfx::Texture* t) {
 void log_memory(const char* when) {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof pmc;
-    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc);
+    // A figure that can't be read is logged as "unavailable", never as 0 MiB.
+    auto figure = [](bool ok, double bytes) {
+        if (!ok) return std::string("unavailable");
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%.1f MiB", mib(bytes));
+        return std::string(buf);
+    };
+    const bool process_ok =
+        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc) != 0;
+    if (!process_ok) {
+        static bool warned = false;
+        if (!warned) RWARN("mem", "GetProcessMemoryInfo failed (%lu): process figures unavailable", GetLastError());
+        warned = true;
+    }
     int64_t gc_heap = il2cpp::il2cpp_gc_get_heap_size ? il2cpp::il2cpp_gc_get_heap_size() : -1;
     int64_t gc_used = il2cpp::il2cpp_gc_get_used_size ? il2cpp::il2cpp_gc_get_used_size() : -1;
 
@@ -88,12 +103,13 @@ void log_memory(const char* when) {
         }
     }
     RLOG("mem",
-         "%s: private %.1f MiB, working set %.1f MiB, GC heap %.1f MiB (used %.1f MiB); objects %zu: "
+         "%s: private %s, working set %s, GC heap %s (used %s); objects %zu: "
          "GameObject %d, MonoBehaviour %d, Mesh %d, Texture2D %d, RenderTexture %d, Material %d, Shader %d, "
          "AudioSource %d, AudioClip %d; Texture2D %.1f MiB CPU + %.1f MiB device, RenderTexture %.1f MiB device, "
          "Mesh %.2f MiB CPU + %.2f MiB device",
-         when, mib(double(pmc.PrivateUsage)), mib(double(pmc.WorkingSetSize)), gc_heap >= 0 ? mib(double(gc_heap)) : -1.0,
-         gc_used >= 0 ? mib(double(gc_used)) : -1.0, all_objects().size(), count[ClassID::GameObject],
+         when, figure(process_ok, double(pmc.PrivateUsage)).c_str(), figure(process_ok, double(pmc.WorkingSetSize)).c_str(),
+         figure(gc_heap >= 0, double(gc_heap)).c_str(), figure(gc_used >= 0, double(gc_used)).c_str(),
+         all_objects().size(), count[ClassID::GameObject],
          count[ClassID::MonoBehaviour], count[ClassID::Mesh], count[ClassID::Texture2D], count[ClassID::RenderTexture],
          count[ClassID::Material], count[ClassID::Shader], count[ClassID::AudioSource], count[ClassID::AudioClip],
          mib(double(tex_cpu)), mib(double(tex_dev)), mib(double(rt_dev)), mib(double(mesh_cpu)), mib(double(mesh_dev)));
@@ -110,8 +126,11 @@ void frame_end(int frame, double work_seconds) {
     int64_t gc_used = il2cpp::il2cpp_gc_get_used_size ? il2cpp::il2cpp_gc_get_used_size() : -1;
     if (ms >= kSlowMs && frame > 0 && g_slow_logged < kSlowLines) {
         g_slow_logged++;
-        RLOG("stats", "slow frame %d: %.1f ms; GC used %.1f to %.1f MiB%s", frame, ms, mib(double(g_last_gc_used)),
-             mib(double(gc_used)), gc_used < g_last_gc_used ? " (a collection ran)" : "");
+        if (gc_used >= 0 && g_last_gc_used >= 0)
+            RLOG("stats", "slow frame %d: %.1f ms; GC used %.1f to %.1f MiB%s", frame, ms, mib(double(g_last_gc_used)),
+                 mib(double(gc_used)), gc_used < g_last_gc_used ? " (a collection ran)" : "");
+        else
+            RLOG("stats", "slow frame %d: %.1f ms; GC used unavailable", frame, ms);
     }
     g_last_gc_used = gc_used;
     if (g_window_first < 0) g_window_first = frame;
