@@ -15,6 +15,7 @@ FetchContent_MakeAvailable(stb)  # header-only: no CMakeLists, so this only down
 target_sources(radical_runtime PRIVATE
   runtime/gfx/device.cpp
   runtime/render/formats.cpp
+  runtime/render/geometry_pool.cpp
   runtime/render/image.cpp
   runtime/render/material.cpp
   runtime/render/mesh.cpp

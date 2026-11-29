@@ -250,8 +250,9 @@ public:
     std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
     void generate_mips(Texture* t) override;
-    std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data) override;
+    std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
     void update_buffer(Buffer* b, const void* data, size_t size) override;
+    void write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
@@ -519,16 +520,19 @@ void D3D11Device::generate_mips(Texture* t) {
     if (dt && dt->srv && t->desc.mips > 1 && dt->rtv) ctx_->GenerateMips(dt->srv);
 }
 
-std::unique_ptr<Buffer> D3D11Device::create_buffer(BufferKind kind, size_t size, const void* data) {
+std::unique_ptr<Buffer> D3D11Device::create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) {
     auto b = std::make_unique<D3DBuffer>();
     b->kind = kind;
+    b->usage = usage;
     b->size = size;
     D3D11_BUFFER_DESC bd = {};
     bd.ByteWidth = UINT((size + 15) & ~size_t(15));
     if (!bd.ByteWidth) bd.ByteWidth = 16;
-    bd.Usage = D3D11_USAGE_DYNAMIC;
+    // Static buffers take partial writes through UpdateSubresource, which keeps earlier draws
+    // correct by itself; dynamic ones are mapped with WRITE_DISCARD.
+    bd.Usage = usage == BufferUsage::Static ? D3D11_USAGE_DEFAULT : D3D11_USAGE_DYNAMIC;
     bd.BindFlags = kind == BufferKind::Vertex ? D3D11_BIND_VERTEX_BUFFER : D3D11_BIND_INDEX_BUFFER;
-    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    bd.CPUAccessFlags = usage == BufferUsage::Static ? 0 : D3D11_CPU_ACCESS_WRITE;
     HRESULT hr = dev_->CreateBuffer(&bd, nullptr, &b->buf);
     if (FAILED(hr)) {
         RERROR("d3d11", "CreateBuffer %zu failed: 0x%08lx", size, hr);
@@ -538,7 +542,10 @@ std::unique_ptr<Buffer> D3D11Device::create_buffer(BufferKind kind, size_t size,
     counters().buffers_created++;
     counters().buffers_live[int(kind)]++;
     counters().buffer_bytes_live[int(kind)] += int64_t(b->size);
-    if (data) update_buffer(b.get(), data, size);
+    if (data) {
+        if (usage == BufferUsage::Static) write_buffer(b.get(), 0, data, size);
+        else update_buffer(b.get(), data, size);
+    }
     return b;
 }
 
@@ -550,6 +557,16 @@ void D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
     if (FAILED(ctx_->Map(db->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
     std::memcpy(m.pData, data, size);
     ctx_->Unmap(db->buf, 0);
+    counters().buffer_writes++;
+    counters().buffer_write_bytes += size;
+}
+
+void D3D11Device::write_buffer(Buffer* b, size_t offset, const void* data, size_t size) {
+    auto* db = static_cast<D3DBuffer*>(b);
+    if (!db || !db->buf || !size || b->usage != BufferUsage::Static || offset >= b->size) return;
+    if (size > b->size - offset) size = b->size - offset;
+    D3D11_BOX box = {UINT(offset), 0, 0, UINT(offset + size), 1, 1};
+    ctx_->UpdateSubresource(db->buf, 0, &box, data, 0, 0);
     counters().buffer_writes++;
     counters().buffer_write_bytes += size;
 }

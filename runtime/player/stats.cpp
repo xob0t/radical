@@ -13,6 +13,7 @@
 
 #include "core/log.h"
 #include "core/object.h"
+#include "render/geometry_pool.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "scripting/il2cpp_api.h"
@@ -116,31 +117,34 @@ void log_memory(const char* when) {
                 break;
             }
             case ClassID::Mesh: {
-                auto* m = static_cast<render::Mesh*>(o);
-                for (const auto& c : m->channels) mesh_cpu += c.data.capacity();
-                for (const auto& s : m->submeshes) mesh_cpu += s.indices.capacity() * sizeof(uint32_t);
-                if (m->vb) mesh_dev += m->vb->size;
-                if (m->ib) mesh_dev += m->ib->size;
-                mesh_native.add(m->native_bytes());
+                mesh_native.add(static_cast<render::Mesh*>(o)->native_bytes());
                 break;
             }
             default:
                 break;
         }
     }
+    // Mesh data: the shared blobs (each counted once) and the geometry pool's device memory.
+    render::MeshBlobStats blobs = render::mesh_blob_stats();
+    mesh_cpu = blobs.data_bytes;
+    render::geometry::Stats gv = render::geometry::stats(gfx::BufferKind::Vertex),
+                            gi = render::geometry::stats(gfx::BufferKind::Index);
+    mesh_dev = gv.used + gi.used;
     RLOG("mem",
          "%s: private %s, working set %s, GC heap %s (used %s); objects %zu: "
          "GameObject %d, MonoBehaviour %d, Mesh %d, Texture2D %d, RenderTexture %d, Material %d, Shader %d, "
          "AudioSource %d, AudioClip %d; Texture2D %.1f MiB CPU + %.1f MiB device, RenderTexture %.1f MiB device, "
          "Mesh %.2f MiB CPU + %.2f MiB device; Mesh objects %.2f MiB native (%zu heap blocks, %.2f MiB with heap "
-         "overhead); object tables %.2f MiB with heap overhead; device buffers %lld vertex + %lld index, %.2f MiB",
+         "overhead), mesh blobs %zu (%zu uploaded), %.2f MiB with heap overhead; geometry pool %zu + %zu buffers, %.2f "
+         "MiB; object tables %.2f MiB with heap overhead; device buffers %lld vertex + %lld index, %.2f MiB",
          when, figure(process_ok, double(pmc.PrivateUsage)).c_str(), figure(process_ok, double(pmc.WorkingSetSize)).c_str(),
          figure(gc_heap >= 0, double(gc_heap)).c_str(), figure(gc_used >= 0, double(gc_used)).c_str(),
          all_objects().size(), count[ClassID::GameObject],
          count[ClassID::MonoBehaviour], count[ClassID::Mesh], count[ClassID::Texture2D], count[ClassID::RenderTexture],
          count[ClassID::Material], count[ClassID::Shader], count[ClassID::AudioSource], count[ClassID::AudioClip],
          mib(double(tex_cpu)), mib(double(tex_dev)), mib(double(rt_dev)), mib(double(mesh_cpu)), mib(double(mesh_dev)),
-         mib(double(mesh_native.requested)), mesh_native.blocks, mib(double(mesh_native.cost)),
+         mib(double(mesh_native.requested)), mesh_native.blocks, mib(double(mesh_native.cost)), blobs.blobs,
+         blobs.uploaded, mib(double(blobs.heap.cost)), gv.pages, gi.pages, mib(double(gv.capacity + gi.capacity)),
          mib(double(object_table_bytes().cost)), (long long)gfx::counters().buffers_live[0],
          (long long)gfx::counters().buffers_live[1],
          mib(double(gfx::counters().buffer_bytes_live[0] + gfx::counters().buffer_bytes_live[1])));
