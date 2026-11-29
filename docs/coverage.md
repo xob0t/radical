@@ -10,7 +10,7 @@ The game has its own level select: **Select Mode → Level Training** (`Game.ini
 
 So, by the brief's order of preference:
 
-1. **A sandbox save, written by the game's own save code (once).** `tools/coverage/run_levels.py make-save` runs Radical with the TEST-ONLY call harness (`RADICAL_TEST_CALLS`, #7). The harness calls the game's `SaveStats.setHighestRankThisLevel(d, level, 5, false)` for every difficulty and level, then `SaveStats.setCheatsUnlocked(true, false)` (the flag the game's own menu cheat sets: six presses of Left on the CRT option), then `SaveStats.saveStats()`. The result is an ordinary `Terminator_SaveStats.dat` in `work/coverage/save/sandbox`, as if every level had been finished with the lowest rank. That's the harness's only use. Starting a level directly through the harness, the brief's last resort, wasn't needed.
+1. **A sandbox save, written by the game's own save code (once).** `tools/coverage/run_levels.py make-save` runs Radical with the TEST-ONLY call harness (`RADICAL_TEST_CALLS`, #7). The harness calls the game's `SaveStats.setHighestRankThisLevel(d, level, 5, false)` for every difficulty and level, then `SaveStats.setCheatsUnlocked(true, false)` (the flag the game's own menu cheat sets: six presses of Left on the CRT option), then `SaveStats.saveStats()`. The result is an ordinary `Terminator_SaveStats.dat` in `work/coverage/save/sandbox`, as if every level had been finished with the lowest rank. That's the harness's only use, and the harness now allows nothing else: those three methods, each by its exact signature, are its whole allowlist. It also refuses to run unless `persistentDataPath`, the PlayerPrefs file and the temp cache resolve inside the run's own `<--work>/sandbox`. Starting a level directly through the harness, the brief's last resort, wasn't needed.
 2. **Every level run is a plain run** (no harness), with an input script and a fresh copy of that sandbox. It goes through the game's own menus: title → Options → **Cheat Menu** (the game's, now unlocked): Infinite Health and Infinite Time on → Start → Select Mode → Level Training → No Problemo → Right or Left to the level → its briefing → Start. Then it plays for 14,400 frames (4 minutes of game time).
 
 The cheats keep the scripted player alive and the clock from running out. The game keeps runs with cheats on off its high-score table.
@@ -23,7 +23,12 @@ python -I tools/coverage/run_levels.py run [--levels 0,3,18] [--play-frames 1440
 python -I tools/coverage/run_levels.py summary
 python -I tools/coverage/save_test.py                             # saves round trip (below)
 python -I tools/coverage/nrbf.py <file.dat> [member ...]          # read a BinaryFormatter save
+python -I tools/coverage/nrbf.py --self-test                       # its reference resolver (cycles refused)
+python -I tools/coverage/harness_cases.py                         # the harness's refusals, end to end
+build/radical.exe ... --probe testcalls                           # the harness's allowlist and sandbox check
 ```
+
+The tools write only inside the repo's `work/` folder (`--out` elsewhere is refused). They delete only folders they created themselves, which carry a `.radical-coverage-output` marker. Every radical.exe they start gets a clean environment: inherited `RADICAL_*` variables are dropped, `RADICAL_WINDOW=hidden` and `RADICAL_AUDIO=null` (or `wav:`) are set explicitly, and only `make-save` gets `RADICAL_TEST_CALLS`. `run_levels.py` and `save_test.py` exit non-zero if any child does.
 
 Every run is deterministic (`RADICAL_FIXED_DT=1`), hidden, and silent: audio goes to a WAV under the run's folder, which is analysed and then deleted. Each level gets its own `--work` folder, `work/coverage/<NN-L<id>-name>/`, holding `run/radical.log`, `run/icall-report.txt`, `render/shot-*.png` (at the level's start plus 60, 600, 1500, 3000, 4500, 6000, 9000 and 12000 frames, and its end), `input.txt` and `result.json`. One level takes about 35 s on this PC.
 

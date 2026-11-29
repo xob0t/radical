@@ -6,7 +6,8 @@
 //       any pacing sleep and without screenshot time; in deterministic mode (RADICAL_FIXED_DT)
 //       nothing sleeps, so it is the whole frame
 //   mem   private P MiB, working set W MiB, GC heap H MiB (used U MiB); live objects by class;
-//         texture bytes on the CPU and the device, mesh bytes
+//         texture bytes on the CPU and the device, mesh bytes. A figure the OS or the GC can't
+//         give is written "unavailable" (not 0 MiB)
 // and at the end of the run one "stats run" line over every frame after the first 10. Frames
 // slower than 50 ms get a "slow frame" line (the first 200) with the GC's used size before and
 // after, which shows whether a collection ran in them.

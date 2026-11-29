@@ -8,6 +8,9 @@ the record types of the MS-NRBF specification that serialized classes of primiti
 arrays use; anything else stops with an error naming the record.
 
   python -I tools/coverage/nrbf.py <file.dat> [member ...]     # prints the members, or all
+  python -I tools/coverage/nrbf.py --self-test                 # the reference resolver's checks
+
+An object graph with a cycle can't become plain Python values, so it is a parse error.
 """
 
 import json
@@ -171,15 +174,26 @@ class Reader:
             return _End()
         raise ValueError(f"NRBF record type {rt} at offset {self.p - 1} is not supported")
 
-    def resolve(self, v, seen=None):
+    def resolve(self, v, active=None, done=None):
+        """Replaces references with their objects, in place. Each container is walked once (`done`);
+        meeting one that is still being walked (`active`) means the graph has a cycle, which plain
+        Python values can't hold, so that is a parse error rather than endless recursion."""
+        active = set() if active is None else active
+        done = set() if done is None else done
         if isinstance(v, Ref):
-            return self.resolve(self.objects.get(v.id), seen)
-        if isinstance(v, dict):
-            for k in list(v):
-                v[k] = self.resolve(v[k], seen)
-        elif isinstance(v, list):
-            for i in range(len(v)):
-                v[i] = self.resolve(v[i], seen)
+            if v.id not in self.objects:
+                raise ValueError(f"NRBF reference to object {v.id}, which the file doesn't define")
+            v = self.objects[v.id]
+        if not isinstance(v, (dict, list)) or id(v) in done:
+            return v
+        if id(v) in active:
+            raise ValueError("NRBF object graph has a cycle (an object refers back to itself)")
+        active.add(id(v))
+        keys = list(v) if isinstance(v, dict) else range(len(v))
+        for k in keys:
+            v[k] = self.resolve(v[k], active, done)
+        active.discard(id(v))
+        done.add(id(v))
         return v
 
 
@@ -194,7 +208,11 @@ class _End:
 
 def load(path):
     with open(path, "rb") as f:
-        r = Reader(f.read())
+        return loads(f.read())
+
+
+def loads(data):
+    r = Reader(data)
     first = None
     while True:
         v = r.record()
@@ -203,16 +221,57 @@ def load(path):
         if first is None:
             first = v
     root = r.objects.get(getattr(r, "root", None), first)
+    done = set()
     for obj in list(r.objects.values()):
-        r.resolve(obj)
+        r.resolve(obj, None, done)
     return root
+
+
+def _stream(members):
+    """A tiny NRBF stream: one class "C" (object 1) whose members are all references, for self_test."""
+    def lps(s):
+        b = s.encode()
+        return bytes([len(b)]) + b
+    out = bytes([0]) + struct.pack("<iiii", 1, -1, 1, 0)        # header, root object 1
+    out += bytes([12]) + struct.pack("<i", 2) + lps("L")         # library 2
+    out += bytes([5]) + struct.pack("<i", 1) + lps("C") + struct.pack("<i", len(members))
+    out += b"".join(lps(name) for name, _ in members)
+    out += bytes([4] * len(members)) + b"".join(lps("C") + struct.pack("<i", 2) for _ in members)
+    out += struct.pack("<i", 2)                                   # the class's library
+    for _, ref in members:
+        out += bytes([9]) + struct.pack("<i", ref)               # MemberReference
+    # Object 3, a second "C" (ClassWithId) with references to nothing (null members).
+    out += bytes([1]) + struct.pack("<ii", 3, 1) + bytes([10]) * len(members)
+    return out + bytes([11])                                      # MessageEnd
+
+
+def self_test():
+    """The resolver: a cycle is a parse error, an object referenced twice is not."""
+    try:
+        loads(_stream([("self", 1)]))
+        print("FAIL: a self-referencing object loaded")
+        return 1
+    except ValueError as e:
+        print(f"ok: self-reference refused ({e})")
+    root = loads(_stream([("a", 3), ("b", 3)]))
+    if root["a"] is not root["b"] or root["a"]["__class__"] != "C":
+        print("FAIL: a shared reference didn't resolve to one object")
+        return 1
+    print("ok: an object referenced twice resolves once")
+    return 0
 
 
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
         return 2
-    root = load(sys.argv[1])
+    if sys.argv[1] == "--self-test":
+        return self_test()
+    try:
+        root = load(sys.argv[1])
+    except (ValueError, KeyError, IndexError, struct.error) as e:
+        print(f"{sys.argv[1]}: not a readable NRBF file: {e}", file=sys.stderr)
+        return 1
     if len(sys.argv) > 2:
         root = {k: root.get(k) for k in sys.argv[2:]}
     print(json.dumps(root, indent=1, default=str))

@@ -22,21 +22,25 @@ folder under <out>/<NN-slug>/ with a fresh copy of the save's sandbox; the game 
   python -I tools/coverage/run_levels.py summary          # table from the last runs' results
 
 Outputs (all under work/, never committed): <out>/<NN-slug>/run/{radical.log,icall-report.txt},
-<out>/<NN-slug>/render/shot-*.png, <out>/<NN-slug>/result.json and <out>/summary.md.
+<out>/<NN-slug>/render/shot-*.png, <out>/<NN-slug>/result.json and <out>/summary.md. --out must be
+inside the repo's work/ folder, and only folders this tool created (they carry common.MARKER) are
+ever deleted. Child processes get a clean environment (common.child_env): the harness variable
+reaches make-save only. Exit code: 0 if every child exited 0 (and make-save wrote its save), else 1.
 """
 
 import argparse
 import json
 import math
-import os
 import re
 import shutil
 import statistics
 import struct
-import subprocess
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 SAVE_CLASS = "com.bitmapbureau.terminator.savedata.SaveStats"
@@ -190,44 +194,34 @@ def level_script(pos, play_frames):
 # --- running ------------------------------------------------------------------------------------
 
 
-def run_radical(args, work, frames, env_extra, timeout=1800):
-    env = dict(os.environ)
-    env.update({"RADICAL_WINDOW": "hidden", "RADICAL_FIXED_DT": "1"})
-    env.update(env_extra)
-    env.setdefault("RADICAL_AUDIO", "null")
-    cmd = [str(args.exe), "--game", args.game, "--frames", str(frames), "--work", str(work),
-           "--schemas", str(args.schemas)]
+def run_radical(args, work, frames, env):
     t0 = time.time()
-    with open(work / "stdout.txt", "w", encoding="utf-8", errors="replace") as out:
-        p = subprocess.run(cmd, env=env, stdout=out, stderr=subprocess.STDOUT, timeout=timeout)
-    return p.returncode, time.time() - t0
+    rc = common.run_radical(args.exe, args.game, work, args.schemas, frames, env)
+    return rc, time.time() - t0
 
 
 def make_save(args):
-    save = args.out / "save"
-    shutil.rmtree(save, ignore_errors=True)
-    save.mkdir(parents=True)
+    save = common.fresh_dir(args.out / "save")
     calls = ["# TEST-ONLY: every level completed (rank 5) on every difficulty, cheats unlocked,",
-             "# written by the game's own SaveStats code."]
+             "# written by the game's own SaveStats code (the harness's allowlist)."]
     for d in range(4):
         for level_id in range(19):
             calls.append(f"frame 30 call {SAVE_CLASS} setHighestRankThisLevel {d} {level_id} 5 false")
     calls.append(f"frame 30 call {SAVE_CLASS} setCheatsUnlocked true false")
     calls.append(f"frame 31 call {SAVE_CLASS} saveStats")
     (save / "unlock-calls.txt").write_text("\n".join(calls) + "\n")
-    rc, secs = run_radical(args, save, 40, {"RADICAL_TEST_CALLS": str(save / "unlock-calls.txt")})
+    env = common.child_env(RADICAL_TEST_CALLS=save / "unlock-calls.txt")
+    rc, secs = run_radical(args, save, 40, env)
     stats = list((save / "sandbox").rglob("Terminator_SaveStats.dat"))
     print(f"make-save: rc {rc}, {secs:.1f} s, save: {stats[0] if stats else 'MISSING'}")
     return 0 if rc == 0 and stats else 1
 
 
 def run_level(args, pos):
-    d = args.out / slug(pos)
-    shutil.rmtree(d, ignore_errors=True)
-    d.mkdir(parents=True)
     src = args.out / "save" / "sandbox"
     if not src.exists():
         sys.exit("no save: run make-save first")
+    d = common.fresh_dir(args.out / slug(pos))
     shutil.copytree(src, d / "sandbox")
     text, start, end = level_script(pos, args.play_frames)
     (d / "input.txt").write_text(text)
@@ -235,9 +229,10 @@ def run_level(args, pos):
     shots = [start + k for k in (60, 600, 1500, 3000, 4500, 6000, 9000, 12000, 15000) if start + k < end]
     shots.append(end)
     wav = d / "audio.wav"
-    env = {"RADICAL_INPUT_SCRIPT": str(d / "input.txt"),
-           "RADICAL_RENDER_SHOT": ",".join(str(x) for x in [start - 200] + shots),
-           "RADICAL_AUDIO": f"wav:{wav}"}
+    # A plain run: common.child_env drops RADICAL_TEST_CALLS and every other inherited RADICAL_*.
+    env = common.child_env(RADICAL_INPUT_SCRIPT=d / "input.txt",
+                           RADICAL_RENDER_SHOT=",".join(str(x) for x in [start - 200] + shots),
+                           RADICAL_AUDIO=f"wav:{wav}")
     rc, secs = run_radical(args, d, frames, env)
     result = analyse(d, start, end, rc, secs, wav)
     result.update({"pos": pos, "level_id": LEVELS[pos][0], "name": LEVELS[pos][1], "shots": shots})
@@ -253,9 +248,17 @@ def run_level(args, pos):
 # --- analysis -----------------------------------------------------------------------------------
 
 STATS_RE = re.compile(r"^I stats\s+frames (\d+)-(\d+): work p50 ([\d.]+) p99 ([\d.]+) max ([\d.]+) ms")
-MEM_RE = re.compile(r"^I mem\s+frame (\d+): private ([\d.]+) MiB, working set ([\d.]+) MiB, GC heap ([-\d.]+) MiB "
-                    r"\(used ([-\d.]+) MiB\); objects (\d+): (.*?); Texture2D ([\d.]+) MiB CPU \+ ([\d.]+) MiB device, "
+# A figure the host couldn't read is "unavailable"; such samples are skipped for that figure.
+FIG = r"([\d.]+ MiB|unavailable)"
+MEM_RE = re.compile(r"^I mem\s+frame (\d+): private " + FIG + r", working set " + FIG + r", GC heap " + FIG +
+                    r" \(used " + FIG + r"\); objects (\d+): (.*?); Texture2D ([\d.]+) MiB CPU \+ ([\d.]+) MiB device, "
                     r"RenderTexture ([\d.]+) MiB device, Mesh ([\d.]+) MiB CPU \+ ([\d.]+) MiB device")
+
+
+def figure_max(mems, group):
+    """The largest figure in a group of MEM_RE matches, skipping "unavailable" samples; None if none."""
+    values = [float(m.group(group).split()[0]) for m in mems if m.group(group) != "unavailable"]
+    return max(values) if values else None
 
 
 def parse_report(path):
@@ -390,10 +393,11 @@ def analyse(d, start, end, rc, secs, wav):
         "work_p50": round(statistics.median(w[2] for w in level_windows), 2) if level_windows else None,
         "work_p99": round(max(w[3] for w in level_windows), 2) if level_windows else None,
         "work_max": round(max(w[4] for w in level_windows), 2) if level_windows else None,
-        "private_max_mib": max(float(m.group(2)) for m in level_mems) if level_mems else None,
-        "working_set_max_mib": max(float(m.group(3)) for m in level_mems) if level_mems else None,
-        "gc_heap_max_mib": max(float(m.group(4)) for m in level_mems) if level_mems else None,
-        "gc_used_max_mib": max(float(m.group(5)) for m in level_mems) if level_mems else None,
+        "private_max_mib": figure_max(level_mems, 2),
+        "working_set_max_mib": figure_max(level_mems, 3),
+        "gc_heap_max_mib": figure_max(level_mems, 4),
+        "gc_used_max_mib": figure_max(level_mems, 5),
+        "mem_samples_unavailable": sum(1 for m in level_mems if "unavailable" in m.group(0)),
         "objects_end": obj,
         "tex2d_device_mib": float(level_mems[-1].group(9)) if level_mems else None,
         "rt_device_mib": float(level_mems[-1].group(10)) if level_mems else None,
@@ -437,7 +441,7 @@ def main():
     ap.add_argument("--play-frames", type=int, default=7200, help="frames of scripted play per level")
     ap.add_argument("--keep-wav", action="store_true")
     args = ap.parse_args()
-    args.out = args.out.resolve()
+    args.out = common.output_dir(args.out)
     args.exe = args.exe.resolve()
     args.schemas = args.schemas.resolve()
     if args.command == "make-save":
@@ -446,9 +450,15 @@ def main():
         summary(args)
         return 0
     positions = range(len(LEVELS)) if args.levels == "all" else [int(x) for x in args.levels.split(",")]
+    failed = []
     for pos in positions:
-        run_level(args, pos)
+        r = run_level(args, pos)
+        if r["rc"] != 0:
+            failed.append(f"{slug(pos)} (rc {r['rc']})")
     summary(args)
+    if failed:
+        print("FAILED: " + ", ".join(failed))
+        return 1
     return 0
 
 

@@ -13,18 +13,20 @@ byte for byte) and the Music slider is drawn where run A left it (compared with 
 
   python -I tools/coverage/save_test.py [--game <T2D folder>] [--exe build/radical.exe]
 
-Everything is written under work/coverage/saves (never the real save folder).
+Everything is written under --out (default work/coverage/saves), which must be inside the repo's
+work/ folder; the tool empties it only if it made it (common.MARKER). Both runs are hidden, with
+RADICAL_AUDIO=null and an explicit --frames, and get no inherited RADICAL_* variables. The result
+is FAIL if either run exits non-zero, even when the saves parse.
 """
 
 import argparse
 import hashlib
-import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common  # noqa: E402
 import nrbf  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
@@ -73,13 +75,10 @@ def script_b():
 
 
 def run(args, work, script, shots, frames):
+    """A plain run (no harness): common.child_env drops every inherited RADICAL_* variable."""
     (work / "input.txt").write_text(script)
-    env = dict(os.environ, RADICAL_WINDOW="hidden", RADICAL_AUDIO="null", RADICAL_FIXED_DT="1",
-               RADICAL_INPUT_SCRIPT=str(work / "input.txt"), RADICAL_RENDER_SHOT=",".join(map(str, shots)))
-    with open(work / "stdout.txt", "w") as out:
-        rc = subprocess.run([str(args.exe), "--game", args.game, "--frames", str(frames), "--work", str(work),
-                             "--schemas", str(args.schemas)], env=env, stdout=out, stderr=subprocess.STDOUT).returncode
-    return rc
+    env = common.child_env(RADICAL_INPUT_SCRIPT=work / "input.txt", RADICAL_RENDER_SHOT=",".join(map(str, shots)))
+    return common.run_radical(args.exe, args.game, work, args.schemas, frames, env)
 
 
 def digest(p):
@@ -105,17 +104,21 @@ def main():
     ap.add_argument("--schemas", type=Path, default=REPO / "work" / "typetrees")
     ap.add_argument("--out", type=Path, default=REPO / "work" / "coverage" / "saves")
     args = ap.parse_args()
-    out = args.out.resolve()
-    shutil.rmtree(out, ignore_errors=True)
+    # Only inside work/, and only a folder this tool made (it carries common.MARKER) is emptied.
+    out = common.fresh_dir(args.out)
     a, b = out / "a", out / "b"
-    a.mkdir(parents=True)
+    a.mkdir()
     ok = True
 
     text, shot_a, frames_a = script_a()
     rc = run(args, a, text, [shot_a], frames_a)
+    if rc != 0:
+        print(f"  FAIL: run A exited {rc}")
+        ok = False
     settings, stats = a / PRODUCT_DIR / "Terminator_SaveSettings.dat", a / PRODUCT_DIR / "Terminator_SaveStats.dat"
     print(f"run A: rc {rc}; settings {'written' if settings.exists() else 'MISSING'}, stats {'written' if stats.exists() else 'MISSING'}")
     if not (settings.exists() and stats.exists()):
+        print("FAIL")
         return 1
     st, sv = nrbf.load(settings), nrbf.load(stats)
     music = st.get("musicVolume")
@@ -140,6 +143,12 @@ def main():
     rc = run(args, b, text, [shot_b], frames_b)
     after = (digest(b / PRODUCT_DIR / "Terminator_SaveSettings.dat"), digest(b / PRODUCT_DIR / "Terminator_SaveStats.dat"))
     print(f"run B: rc {rc}; files unchanged: {before == after}")
+    if rc != 0:
+        print(f"  FAIL: run B exited {rc}")
+        ok = False
+    if before != after:
+        print("  FAIL: run B changed the save files")
+        ok = False
     st_b = nrbf.load(b / PRODUCT_DIR / "Terminator_SaveSettings.dat")
     print(f"  SettingsBlob after B: musicVolume {st_b.get('musicVolume')}")
     if st_b.get("musicVolume") != music:
