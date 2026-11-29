@@ -38,10 +38,34 @@ namespace radical::render::image {
 
 namespace {
 
+uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
+
+// Whether Wuffs decodes this PNG to exactly the RGBA stb_image gives (which is what LoadImage
+// has always returned): the kinds --probe png checks byte for byte. Everything else (any depth
+// but 8, and gray or RGB with a tRNS key colour, where Wuffs zeroes the colour of the texels
+// the key makes transparent) goes to stb_image.
+bool wuffs_matches_stb(const uint8_t* data, size_t size) {
+    if (size < 33 || std::memcmp(data, "\x89PNG\r\n\x1a\n", 8) != 0 || std::memcmp(data + 12, "IHDR", 4) != 0) return false;
+    uint8_t depth = data[24], color = data[25];
+    if (depth != 8) return false;
+    bool trns = false;
+    for (size_t at = 8; at + 12 <= size;) {
+        uint32_t len = be32(data + at);
+        const uint8_t* type = data + at + 4;
+        if (std::memcmp(type, "IDAT", 4) == 0 || std::memcmp(type, "IEND", 4) == 0) break;
+        if (std::memcmp(type, "tRNS", 4) == 0) trns = true;
+        if (len > size - at - 12) return false;
+        at += size_t(len) + 12;
+    }
+    // 8-bit palette (with or without tRNS), gray, gray+alpha, RGB and RGBA; not gray or RGB with a
+    // tRNS key colour.
+    return !(trns && (color == 0 || color == 2));
+}
+
 // PNG through Wuffs, straight into out in the row order asked for. False if it isn't a PNG
-// Wuffs decodes (the caller then tries stb_image).
+// Wuffs decodes as stb_image would (the caller then uses stb_image).
 bool decode_png(const uint8_t* data, size_t size, std::vector<uint8_t>& out, int& width, int& height, bool bottom_first) {
-    if (size < 8 || std::memcmp(data, "\x89PNG\r\n\x1a\n", 8) != 0) return false;
+    if (!wuffs_matches_stb(data, size)) return false;
     wuffs_png__decoder dec;
     if (!wuffs_png__decoder__initialize(&dec, sizeof dec, WUFFS_VERSION, WUFFS_INITIALIZE__DEFAULT_OPTIONS).is_ok())
         return false;
@@ -79,6 +103,11 @@ bool decode_png(const uint8_t* data, size_t size, std::vector<uint8_t>& out, int
 
 bool decode(const uint8_t* data, size_t size, std::vector<uint8_t>& rgba, int& width, int& height, bool bottom_first) {
     if (decode_png(data, size, rgba, width, height, bottom_first)) return true;
+    return decode_reference(data, size, rgba, width, height, bottom_first);
+}
+
+bool decode_reference(const uint8_t* data, size_t size, std::vector<uint8_t>& rgba, int& width, int& height,
+                      bool bottom_first) {
     int comp = 0, w = 0, h = 0;
     stbi_uc* p = stbi_load_from_memory(data, int(size), &w, &h, &comp, 4);
     if (!p) return false;

@@ -14,6 +14,10 @@ namespace radical::render::image {
 // first (Unity's order) when asked. rgba is left as it was if the data doesn't decode.
 bool decode(const uint8_t* data, size_t size, std::vector<uint8_t>& rgba, int& width, int& height,
             bool bottom_first = false);
+// decode through stb_image alone: what LoadImage returned before Wuffs, and what decode must
+// still return (--probe png compares them).
+bool decode_reference(const uint8_t* data, size_t size, std::vector<uint8_t>& rgba, int& width, int& height,
+                      bool bottom_first = false);
 // Encodes RGBA8 rows (top first) as PNG.
 bool encode_png(const uint8_t* rgba, int width, int height, std::vector<uint8_t>& out);
 bool write_png(const std::string& path, const uint8_t* rgba, int width, int height);
