@@ -832,12 +832,15 @@ void gl_end() {
         g_imm_mode = -1;
         return;
     }
+    // Lists draw straight from g_imm; quads and strips are expanded into `out` first.
     std::vector<ImmVertex> out;
+    const std::vector<ImmVertex>* tris = &g_imm;
     gfx::Topology topo = gfx::Topology::Triangles;
     switch (g_imm_mode) {
         case 7:  // QUADS
             for (size_t i = 0; i + 3 < g_imm.size(); i += 4)
                 for (size_t k : {0, 1, 2, 0, 2, 3}) out.push_back(g_imm[i + k]);
+            tris = &out;
             break;
         case 5:  // TRIANGLE_STRIP
             for (size_t i = 0; i + 2 < g_imm.size(); i++) {
@@ -850,14 +853,15 @@ void gl_end() {
                 }
                 out.push_back(g_imm[i + 2]);
             }
+            tris = &out;
             break;
-        case 1: out = g_imm; topo = gfx::Topology::Lines; break;
-        case 2: out = g_imm; topo = gfx::Topology::LineStrip; break;
-        default: out = g_imm; break;  // TRIANGLES
+        case 1: topo = gfx::Topology::Lines; break;
+        case 2: topo = gfx::Topology::LineStrip; break;
+        default: break;  // TRIANGLES
     }
     bind_device_target(g_active);
     Props p{nullptr, &g_pass.props, g_pass.shader.get()};
-    draw_immediate(out, topo, *g_pass.shader, g_pass.pass, p, g_pass.keywords, g_gl.world);
+    draw_immediate(*tris, topo, *g_pass.shader, g_pass.pass, p, g_pass.keywords, g_gl.world);
     g_imm.clear();
     g_imm_mode = -1;
 }

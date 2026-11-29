@@ -8,7 +8,6 @@ Radical is an open Unity-compatible runtime for the PS Vita and PC. Read `docs/p
 - Run Radical with `RADICAL_WINDOW=hidden`. Rendering, present and back-buffer readback still work, so take screenshots with `RADICAL_RENDER_SHOT=<frames>`, not from the screen.
 - Never play sound through the speakers. Run with `RADICAL_AUDIO=null`, or `RADICAL_AUDIO=wav:<absolute path under work/>` to record the mix (see `runtime/audio/audio.h`). Without `RADICAL_AUDIO`, a hidden window also means null, but say it explicitly.
 - Don't start GUI tools, installers or editors that show windows. If a step really needs one, stop and ask.
-- Never play sound through the speakers. Test runs use `RADICAL_AUDIO=null`, or `RADICAL_AUDIO=wav:<path>` to record the mix to a file you can check.
 
 ## Content
 
@@ -16,6 +15,7 @@ Radical is an open Unity-compatible runtime for the PS Vita and PC. Read `docs/p
 - Generated type-tree schemas stay in `work/typetrees/`. Their source data, AssetRipper's TypeTreeDumps, has no licence.
 - The game folder and the other `*-vita` repos are read-only. You may copy code from the ports, which are MIT, if you credit them.
 - No Steam emulation. Don't work around the game's Steam or ownership checks. `--ignore-quit` exists for measuring and must not be used to get past a failed check.
+
 ## How changes land
 
 - The repo is `xob0t/radical` on GitHub. It's private, and its default branch is `main`.
@@ -33,4 +33,5 @@ The PS Vita and the Vita3K host `green` are shared with other sessions. Use the 
 - Toolchain: MinGW-w64 GCC 15.2, CMake and Ninja. Build with `cmake -G Ninja -B build && cmake --build build`.
 - Schemas: `python -I tools/typetrees/gen_schema.py 6000.0.60f1 6000.0.51f1`.
 - Run: `RADICAL_WINDOW=hidden RADICAL_AUDIO=null build/radical.exe --game "<T2D folder>" --frames N`. Always pass `--frames N`: without it the game runs until it quits, and a hidden window can't be closed. If you pass `--work <dir>`, also pass `--schemas work/typetrees`.
+- Relative paths in `--game`, `--work`, `--schemas`, `RADICAL_INPUT_SCRIPT`, `RADICAL_RENDER_PROBE_DIR` and `RADICAL_AUDIO=wav:` are resolved against the directory you launch radical.exe from, before it changes into `<work>/run`.
 - Output: the icall report is in `work/run/icall-report.txt` and the log in `work/run/radical.log`.
