@@ -72,6 +72,11 @@ GameObject* create_game_object(const std::string& name, Il2CppObject* managed = 
 // Placeholders. Returns null if `klass` is not a Component.
 Component* add_component(GameObject* go, Il2CppClass* klass);
 
+// Native components of engine classes modelled outside the player (AudioSource, ...), by the
+// managed class's full name: AddComponent makes them with `make` instead of a Placeholder.
+using ComponentMaker = Component* (*)();
+void register_component_maker(const char* class_full_name, ComponentMaker make);
+
 // First component of `go` whose managed class is `klass` or derives from it.
 Component* get_component(GameObject* go, Il2CppClass* klass);
 

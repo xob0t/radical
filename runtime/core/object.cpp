@@ -23,6 +23,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::Camera: return "Camera";
         case ClassID::MonoBehaviour: return "MonoBehaviour";
         case ClassID::AudioListener: return "AudioListener";
+        case ClassID::AudioSource: return "AudioSource";
         case ClassID::TextAsset: return "TextAsset";
         case ClassID::AudioClip: return "AudioClip";
         case ClassID::MonoScript: return "MonoScript";

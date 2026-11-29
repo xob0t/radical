@@ -9,6 +9,7 @@
 #include "assets/assets.h"
 #include "assets/scene.h"
 #include "assets/settings.h"
+#include "audio/audio.h"
 #include "core/log.h"
 #include "gfx/device.h"
 #include "input/input.h"
@@ -349,6 +350,15 @@ MonoBehaviour* create_script(GameObject* go, Il2CppClass* script_class) {
     return mb;
 }
 
+std::map<std::string, ComponentMaker>& component_makers() {
+    static std::map<std::string, ComponentMaker> makers;
+    return makers;
+}
+
+void register_component_maker(const char* class_full_name, ComponentMaker make) {
+    component_makers()[class_full_name] = make;
+}
+
 Component* add_component(GameObject* go, Il2CppClass* klass) {
     if (!go || !klass || !managed::is_subclass(klass, managed::classes.component)) return nullptr;
     if (managed::is_subclass(klass, managed::classes.mono_behaviour)) {
@@ -361,6 +371,8 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
         c = new Camera();
     } else if (klass == managed::classes.transform) {
         return go->transform();  // a GameObject has exactly one Transform
+    } else if (auto it = component_makers().find(managed::class_full_name(klass)); it != component_makers().end()) {
+        c = it->second();
     } else {
         auto* p = new Placeholder();
         p->component = true;
@@ -468,6 +480,7 @@ int run(const Options& options) {
         send_all(&Messages::update, "Update", where);
         send_all(&Messages::late_update, "LateUpdate", where);
         render_cameras(where);
+        audio::end_frame(state.unscaled_delta_time);
         timing::end_frame();
         report::note_frame(frame);
         last_frame = frame;
@@ -495,6 +508,7 @@ int run(const Options& options) {
         probe_progress("frame " + std::to_string(last_frame) + " end");
     icalls::set_phase("shutdown");
     save_player_prefs();
+    audio::shutdown();
     probe_progress("end of run");
     report::write(options.report_path);
     return rc;

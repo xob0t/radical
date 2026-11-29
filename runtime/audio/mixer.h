@@ -1,0 +1,196 @@
+// The float mixer: voices with AudioSource semantics, mixed to stereo at the output rate.
+// Portable C++ (std::thread/atomic only); the output backends are elsewhere.
+//
+// Threads. The main thread owns Source objects and calls the Mixer's source methods; they
+// queue commands. render() runs on the mixer thread (or on the main thread in frame-driven
+// runs) and takes the queue at each DSP block. Results flow back through atomics in
+// SourceShared, which is what isPlaying reads together with the commands still queued.
+//
+// Clock. The DSP clock counts output frames mixed, in whole DSP blocks; AudioSettings.dspTime
+// is that count over the output rate. Scheduled starts and ends are output frames on that
+// clock, so PlayScheduled lands on an exact sample.
+//
+// Streams. Each voice reads its clip through a Stream: a decoder and a ring buffer. Streams of
+// clips in memory are filled by the mixer itself; streams that read a file are filled by the
+// streamer thread (or by the mixer in frame-driven runs, where nothing may lag).
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "audio/clip.h"
+
+namespace radical::audio {
+
+class Stream {
+public:
+    Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames, bool loop);
+    // Producer: decodes into the free space (up to max_frames when >= 0), wrapping to the start
+    // while `loop` is set. Returns frames written.
+    size_t fill(int64_t max_frames = -1);
+    bool wants_fill() const;  // free space is a quarter of the ring or more
+    // Consumer.
+    size_t available() const { return write_.load(std::memory_order_acquire) - read_.load(std::memory_order_relaxed); }
+    size_t read(float* dst, size_t frames);
+    size_t skip(size_t frames);  // drops up to `frames` frames; returns how many
+    // The producer will write no more (end without loop, or a decode error) and all was read.
+    bool drained() const;
+
+    const std::shared_ptr<const ClipAudio>& clip() const { return clip_; }
+    int channels() const { return channels_; }
+    bool file_backed() const { return !clip_->in_memory(); }
+
+    std::atomic<bool> loop{false};
+    std::atomic<bool> released{false};  // the mixer is done with it
+
+private:
+    std::shared_ptr<const ClipAudio> clip_;
+    std::unique_ptr<Decoder> decoder_;
+    int channels_;
+    size_t capacity_;
+    std::vector<float> ring_;
+    std::atomic<size_t> write_{0}, read_{0};  // frames, monotonic
+    std::atomic<bool> finished_{false};
+    std::atomic<bool> error_{false};
+    int64_t position_ = 0;  // clip frame the producer decodes next
+    bool warned_short_ = false;
+};
+
+// Results the mixer publishes per source.
+struct SourceShared {
+    std::atomic<uint32_t> ended_serial{0};   // serial of the last main voice that ended by itself
+    std::atomic<uint32_t> oneshot_seen{0};   // last one-shot serial the mixer received
+    std::atomic<uint32_t> stop_seen{0};      // last stop serial the mixer received
+    std::atomic<int32_t> oneshots_live{0};   // one-shot voices the mixer holds
+    std::atomic<int64_t> position{0};        // clip frame of the main voice
+    std::atomic<uint32_t> position_serial{0};
+};
+
+// One AudioSource, main-thread side.
+struct Source {
+    Source();
+    // Properties.
+    std::shared_ptr<const ClipAudio> clip;
+    float volume = 1, pitch = 1, pan = 0;
+    bool mute = false, loop = false, ignore_listener_pause = false;
+    int priority = 128;
+    // Where the next Play starts, in clip frames (AudioSource.time/timeSamples while stopped).
+    int64_t start_frame = 0;
+    // State.
+    uint32_t serial = 0;   // main voice generation; changes on every play, stop and clip change
+    bool active = false;   // the main voice was started and not stopped
+    bool paused = false;
+    double scheduled_start = -1;  // DSP frame of a PlayScheduled start still ahead, else -1
+    uint32_t oneshot_serial = 0, oneshot_mark = 0, stop_serial = 0;
+    std::shared_ptr<Stream> stream;  // the main voice's
+    std::shared_ptr<SourceShared> shared;
+};
+
+struct MixerConfig {
+    int rate = 48000;
+    int block = 1024;          // DSP buffer, frames
+    int real_voices = 32;      // AudioManager m_RealVoiceCount
+    int virtual_voices = 512;  // AudioManager m_VirtualVoiceCount
+    bool frame_driven = false; // no streamer thread; render() fills every stream itself
+};
+
+class Mixer {
+public:
+    explicit Mixer(const MixerConfig& config);
+    ~Mixer();
+    Mixer(const Mixer&) = delete;
+    Mixer& operator=(const Mixer&) = delete;
+
+    const MixerConfig& config() const { return config_; }
+    int rate() const { return config_.rate; }
+
+    // --- Main thread ------------------------------------------------------------------------
+    // How a Play starts.
+    enum class When { Now, AtDsp, AfterSeconds };
+    void play(Source& s, When when = When::Now, double value = 0);
+    void play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& clip, float volume_scale);
+    void stop(Source& s, bool stop_one_shots = true);
+    void pause(Source& s);
+    void unpause(Source& s);
+    void set_clip(Source& s, std::shared_ptr<const ClipAudio> clip);
+    void set_loop(Source& s, bool loop);
+    // volume, pitch, pan, mute, priority, ignore_listener_pause changed.
+    void update_params(Source& s);
+    // AudioSource.time / timeSamples (clip frames).
+    void set_position(Source& s, int64_t frame);
+    int64_t position(const Source& s) const;
+    void set_scheduled_start(Source& s, double dsp_time);
+    void set_scheduled_end(Source& s, double dsp_time);
+    bool is_playing(const Source& s) const;
+
+    void set_listener_volume(float v);
+    void set_listener_pause(bool paused);
+    float listener_volume() const { return listener_volume_; }
+    bool listener_paused() const { return listener_paused_; }
+
+    // DSP clock, in output frames and seconds.
+    int64_t dsp_frames() const { return clock_.load(std::memory_order_acquire); }
+    double dsp_time() const { return double(dsp_frames()) / double(config_.rate); }
+
+    // Frees streams the mixer released. Main thread, any time (also done by the other calls).
+    void collect();
+
+    // --- Mixer thread -----------------------------------------------------------------------
+    // Mixes `frames` stereo frames (interleaved float) into out, in whole DSP blocks (the rest
+    // of a block waits for the next call).
+    void render(float* out, int frames);
+
+    // Counters for logs and tests.
+    struct Stats {
+        std::atomic<uint64_t> blocks{0}, voices_started{0}, voices_ended{0}, underruns{0}, virtual_blocks{0},
+            stolen{0}, peak_voices{0};
+    };
+    const Stats& stats() const { return stats_; }
+
+private:
+    struct Voice;
+    struct Command;
+    void push(Command&& c);
+    std::shared_ptr<Stream> open_stream(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, bool loop);
+    void mix_block(float* out);
+    void mix_voice(Voice& v, float* out, int64_t now, int n, bool audible);
+    void finish_voice(Voice& v);
+    void apply(Command& c);
+    void streamer_main();
+    bool main_alive(const Source& s) const;  // the main voice was started and hasn't ended
+    double start_time(const Voice& v, int64_t now) const;
+    int64_t first_output(const Voice& v, int64_t now) const;
+
+    MixerConfig config_;
+    // Main thread.
+    std::vector<std::shared_ptr<Stream>> streams_;  // every live stream (owner)
+    float listener_volume_ = 1;
+    bool listener_paused_ = false;
+    // Queue.
+    std::mutex queue_mutex_;
+    std::vector<Command>* pending_;
+    std::vector<Command>* taken_;
+    // Mixer thread.
+    std::vector<Voice*> voices_;
+    std::vector<Voice*> order_;
+    std::vector<Voice*> dead_;       // retired this block, handed to the main thread next block
+    std::vector<Voice*> graveyard_;  // guarded by queue_mutex_; freed by collect()
+    std::vector<float> block_buf_;
+    int block_used_ = 0;  // frames of block_buf_ already handed out
+    float master_ = 1, master_target_ = 1;
+    bool paused_all_ = false;
+    std::atomic<int64_t> clock_{0};
+    Stats stats_;
+    // Streamer.
+    std::mutex streams_mutex_;  // guards streams_ against the streamer
+    std::condition_variable streamer_cv_;
+    std::thread streamer_;
+    std::atomic<bool> quit_{false};
+};
+
+}  // namespace radical::audio

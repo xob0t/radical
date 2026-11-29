@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "assets/assets.h"
+#include "audio/audio.h"
 #include "core/log.h"
 
 namespace radical {
@@ -71,6 +72,7 @@ Object* load_audio_clip(ser::ObjectHandle h) {
     c->ambisonic = d.ambisonic;
     c->resource = d.resource;
     c->compression_format = d.compression_format;
+    audio::clip_loaded(c);  // preloadAudioData: the clip's data loads with it
     return c;
 }
 

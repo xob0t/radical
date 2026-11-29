@@ -1,0 +1,363 @@
+#include "audio/decoder.h"
+
+#include <vorbis/codec.h>
+#include <vorbis/vorbisenc.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <tuple>
+
+#include "core/log.h"
+#include "serialize/io.h"
+
+namespace radical::audio {
+
+// --- Bytes ----------------------------------------------------------------------------------------
+
+bool MemoryBytes::read(uint64_t offset, void* dst, size_t len) {
+    if (offset > bytes_.size() || len > bytes_.size() - offset) return false;
+    std::memcpy(dst, bytes_.data() + offset, len);
+    return true;
+}
+
+SharedFile::SharedFile(std::unique_ptr<serialize::IFile> file) : file_(std::move(file)) {}
+SharedFile::~SharedFile() = default;
+uint64_t SharedFile::size() const { return file_ ? file_->size() : 0; }
+bool SharedFile::read(uint64_t offset, void* dst, size_t len) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return file_ && file_->read(offset, dst, len);
+}
+
+bool FileBytes::read(uint64_t offset, void* dst, size_t len) {
+    if (offset > size_ || len > size_ - offset) return false;
+    return file_->read(offset_ + offset, dst, len);
+}
+
+uint32_t crc32(const uint8_t* p, size_t n) {
+    static uint32_t table[256];
+    static const bool init = [] {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
+            table[i] = c;
+        }
+        return true;
+    }();
+    (void)init;
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < n; i++) c = table[(c ^ p[i]) & 0xff] ^ (c >> 8);
+    return ~c;
+}
+
+namespace {
+
+// --- PCM ------------------------------------------------------------------------------------------
+
+class PcmDecoder : public Decoder {
+public:
+    PcmDecoder(const Fsb5Sound& s, std::shared_ptr<Bytes> data) : data_(std::move(data)), codec_(s.codec) {
+        channels_ = s.channels;
+        rate_ = s.rate;
+        bytes_per_sample_ = codec_ == Codec::PCM8 ? 1 : codec_ == Codec::PCM16 ? 2 : 4;
+        const int64_t frame_bytes = int64_t(bytes_per_sample_) * channels_;
+        const int64_t in_data = int64_t(data_->size()) / frame_bytes;
+        length_ = s.samples > 0 ? std::min<int64_t>(s.samples, in_data) : in_data;
+    }
+
+    int64_t read(float* out, int64_t frames) override {
+        frames = std::min(frames, length_ - position_);
+        if (frames <= 0) return 0;
+        const size_t frame_bytes = size_t(bytes_per_sample_) * channels_;
+        int64_t done = 0;
+        while (done < frames) {
+            const uint8_t* src = nullptr;
+            int64_t n = frames - done;
+            if (const uint8_t* mem = data_->data()) {
+                src = mem + uint64_t(position_) * frame_bytes;
+            } else {
+                n = std::min<int64_t>(n, int64_t(kChunk / frame_bytes));
+                scratch_.resize(size_t(n) * frame_bytes);
+                if (!data_->read(uint64_t(position_) * frame_bytes, scratch_.data(), scratch_.size())) {
+                    failed_ = true;
+                    break;
+                }
+                src = scratch_.data();
+            }
+            convert(src, out + done * channels_, size_t(n) * channels_);
+            done += n;
+            position_ += n;
+        }
+        return done;
+    }
+
+    bool seek(int64_t frame) override {
+        position_ = std::clamp<int64_t>(frame, 0, length_);
+        return true;
+    }
+
+private:
+    static constexpr size_t kChunk = 64 * 1024;
+
+    void convert(const uint8_t* src, float* dst, size_t count) const {
+        switch (codec_) {
+            case Codec::PCM8:  // FSB PCM8 is signed
+                for (size_t i = 0; i < count; i++) dst[i] = float(int8_t(src[i])) * (1.0f / 128.0f);
+                break;
+            case Codec::PCM16:
+                for (size_t i = 0; i < count; i++)
+                    dst[i] = float(int16_t(uint16_t(src[2 * i]) | uint16_t(src[2 * i + 1]) << 8)) * (1.0f / 32768.0f);
+                break;
+            case Codec::PCMFloat:
+                std::memcpy(dst, src, count * 4);  // little-endian hosts
+                break;
+            default:  // PCM32
+                for (size_t i = 0; i < count; i++) {
+                    int32_t v;
+                    std::memcpy(&v, src + 4 * i, 4);
+                    dst[i] = float(double(v) * (1.0 / 2147483648.0));
+                }
+                break;
+        }
+    }
+
+    std::shared_ptr<Bytes> data_;
+    Codec codec_;
+    int bytes_per_sample_ = 2;
+    std::vector<uint8_t> scratch_;
+};
+
+// --- Vorbis ---------------------------------------------------------------------------------------
+
+// FSB5 Vorbis data: packets one after another, each a little-endian u16 size and the packet;
+// a size of 0 (padding) ends the stream. The three header packets are not stored.
+class VorbisDecoder : public Decoder {
+public:
+    VorbisDecoder(const Fsb5Sound& s, std::shared_ptr<Bytes> data, std::shared_ptr<const VorbisHeaders> headers)
+        : data_(std::move(data)), seek_(s.vorbis_seek), headers_(std::move(headers)) {
+        channels_ = s.channels;
+        rate_ = s.rate;
+        length_ = s.samples;
+        vorbis_info_init(&vi_);
+        vorbis_comment_init(&vc_);
+        ogg_packet op{};
+        const std::vector<uint8_t>* packets[3] = {&headers_->ident, &headers_->comment, &headers_->setup};
+        for (int i = 0; i < 3; i++) {
+            op.packet = const_cast<unsigned char*>(packets[i]->data());
+            op.bytes = long(packets[i]->size());
+            op.b_o_s = i == 0;
+            op.packetno = i;
+            op.granulepos = -1;
+            if (vorbis_synthesis_headerin(&vi_, &vc_, &op) != 0) {
+                failed_ = true;
+                return;
+            }
+        }
+        if (vi_.channels != channels_ || vi_.rate != rate_ || vorbis_synthesis_init(&vd_, &vi_) != 0) {
+            failed_ = true;
+            return;
+        }
+        vorbis_block_init(&vd_, &vb_);
+        ready_ = true;
+    }
+
+    ~VorbisDecoder() override {
+        if (ready_) {
+            vorbis_block_clear(&vb_);
+            vorbis_dsp_clear(&vd_);
+        }
+        vorbis_comment_clear(&vc_);
+        vorbis_info_clear(&vi_);
+    }
+
+    bool ok() const { return ready_ && !failed_; }
+
+    int64_t read(float* out, int64_t frames) override {
+        if (!ready_) return 0;
+        int64_t done = 0;
+        while (done < frames && position_ < length_) {
+            float** pcm = nullptr;
+            int n = vorbis_synthesis_pcmout(&vd_, &pcm);
+            if (n > 0) {
+                if (skip_ > 0) {
+                    int take = int(std::min<int64_t>(n, skip_));
+                    vorbis_synthesis_read(&vd_, take);
+                    skip_ -= take;
+                    continue;
+                }
+                int take = int(std::min<int64_t>({int64_t(n), frames - done, length_ - position_}));
+                float* dst = out + done * channels_;
+                for (int c = 0; c < channels_; c++) {
+                    const float* src = pcm[c];
+                    for (int i = 0; i < take; i++) dst[i * channels_ + c] = src[i];
+                }
+                vorbis_synthesis_read(&vd_, take);
+                done += take;
+                position_ += take;
+                continue;
+            }
+            if (!feed_packet()) break;
+        }
+        return done;
+    }
+
+    bool seek(int64_t frame) override {
+        if (!ready_) return false;
+        frame = std::clamp<int64_t>(frame, 0, length_);
+        VorbisSeekEntry from{0, 0};
+        for (const VorbisSeekEntry& e : seek_) {
+            if (int64_t(e.sample) > frame) break;
+            from = e;
+        }
+        vorbis_synthesis_restart(&vd_);
+        offset_ = from.offset;
+        packetno_ = 3;
+        skip_ = frame - int64_t(from.sample);
+        position_ = frame;
+        ended_ = false;
+        return true;
+    }
+
+private:
+    bool feed_packet() {
+        if (ended_) return false;
+        uint8_t sz[2];
+        if (!fetch(offset_, sz, 2)) return end();
+        const size_t size = size_t(sz[0]) | size_t(sz[1]) << 8;
+        if (size == 0) return end();
+        packet_.resize(size);
+        if (!fetch(offset_ + 2, packet_.data(), size)) return end();
+        offset_ += 2 + size;
+        ogg_packet op{};
+        op.packet = packet_.data();
+        op.bytes = long(size);
+        op.packetno = packetno_++;
+        op.granulepos = -1;
+        if (vorbis_synthesis(&vb_, &op) == 0) vorbis_synthesis_blockin(&vd_, &vb_);
+        return true;
+    }
+
+    bool end() {
+        ended_ = true;
+        return false;
+    }
+
+    // Reads through a window, so streams from files read in large pieces.
+    bool fetch(uint64_t off, uint8_t* dst, size_t len) {
+        if (const uint8_t* mem = data_->data()) {
+            if (off > data_->size() || len > data_->size() - off) return false;
+            std::memcpy(dst, mem + off, len);
+            return true;
+        }
+        if (off < window_start_ || off + len > window_start_ + window_.size()) {
+            if (off >= data_->size()) return false;
+            size_t want = size_t(std::min<uint64_t>(std::max<size_t>(kWindow, len), data_->size() - off));
+            window_.resize(want);
+            if (!data_->read(off, window_.data(), want)) {
+                failed_ = true;
+                window_.clear();
+                return false;
+            }
+            window_start_ = off;
+            if (len > want) return false;
+        }
+        std::memcpy(dst, window_.data() + (off - window_start_), len);
+        return true;
+    }
+
+    static constexpr size_t kWindow = 64 * 1024;
+    std::shared_ptr<Bytes> data_;
+    std::vector<VorbisSeekEntry> seek_;
+    std::shared_ptr<const VorbisHeaders> headers_;
+    vorbis_info vi_{};
+    vorbis_comment vc_{};
+    vorbis_dsp_state vd_{};
+    vorbis_block vb_{};
+    bool ready_ = false, ended_ = false;
+    uint64_t offset_ = 0;
+    int64_t packetno_ = 3;
+    int64_t skip_ = 0;
+    std::vector<uint8_t> packet_;
+    std::vector<uint8_t> window_;
+    uint64_t window_start_ = 0;
+};
+
+std::vector<uint8_t> packet_bytes(const ogg_packet& p) { return std::vector<uint8_t>(p.packet, p.packet + p.bytes); }
+
+}  // namespace
+
+bool can_decode(Codec c) {
+    return c == Codec::PCM8 || c == Codec::PCM16 || c == Codec::PCM32 || c == Codec::PCMFloat || c == Codec::Vorbis;
+}
+
+std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint32_t crc) {
+    static std::mutex mutex;
+    static std::map<std::tuple<int, int, uint32_t>, std::shared_ptr<const VorbisHeaders>> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto key = std::make_tuple(channels, rate, crc);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    std::shared_ptr<VorbisHeaders> found;
+    // libvorbis's VBR modes from quality 1.0 down to -0.1. Its setup header depends only on
+    // channels, rate and quality (and is the same across a range of qualities).
+    for (int qi = 100; qi >= -10 && !found; qi--) {
+        const float q = float(qi) / 100.0f;
+        vorbis_info vi;
+        vorbis_info_init(&vi);
+        if (vorbis_encode_init_vbr(&vi, channels, rate, q) == 0) {
+            vorbis_dsp_state vd;
+            vorbis_comment vc;
+            vorbis_comment_init(&vc);
+            if (vorbis_analysis_init(&vd, &vi) == 0) {
+                ogg_packet id, comment, setup;
+                if (vorbis_analysis_headerout(&vd, &vc, &id, &comment, &setup) == 0 &&
+                    crc32(setup.packet, size_t(setup.bytes)) == crc) {
+                    found = std::make_shared<VorbisHeaders>();
+                    found->ident = packet_bytes(id);
+                    found->comment = packet_bytes(comment);
+                    found->setup = packet_bytes(setup);
+                    found->quality = q;
+                }
+                vorbis_dsp_clear(&vd);
+            }
+            vorbis_comment_clear(&vc);
+        }
+        vorbis_info_clear(&vi);
+    }
+    if (found)
+        RLOG("audio", "Vorbis setup %08x (%d ch, %d Hz): rebuilt with libvorbis at quality %.2f (%zu bytes)", crc,
+             channels, rate, double(found->quality), found->setup.size());
+    else
+        RERROR("audio", "Vorbis setup %08x (%d ch, %d Hz): no libvorbis VBR mode has this setup header", crc, channels,
+               rate);
+    cache[key] = found;
+    return found;
+}
+
+std::unique_ptr<Decoder> make_decoder(const Fsb5Sound& s, std::shared_ptr<Bytes> data, std::string* error) {
+    switch (s.codec) {
+        case Codec::PCM8:
+        case Codec::PCM16:
+        case Codec::PCM32:
+        case Codec::PCMFloat: return std::make_unique<PcmDecoder>(s, std::move(data));
+        case Codec::Vorbis: {
+            auto headers = vorbis_headers(s.channels, s.rate, s.vorbis_crc);
+            if (!headers) {
+                if (error) *error = "unknown Vorbis setup header";
+                return nullptr;
+            }
+            auto d = std::make_unique<VorbisDecoder>(s, std::move(data), std::move(headers));
+            if (!d->ok()) {
+                if (error) *error = "Vorbis headers rejected";
+                return nullptr;
+            }
+            return d;
+        }
+        default:
+            if (error) *error = std::string("codec ") + codec_name(s.codec) + " is not decoded";
+            return nullptr;
+    }
+}
+
+}  // namespace radical::audio
