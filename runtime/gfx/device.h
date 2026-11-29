@@ -83,10 +83,20 @@ public:
 
 enum class BufferKind : uint8_t { Vertex, Index };
 
+// How the CPU writes a buffer.
+//   Dynamic: rewritten whole and often, with update_buffer (draws submitted earlier keep the
+//            old contents).
+//   Static:  written in parts, rarely, with write_buffer. A range written must not be read by
+//            any draw the GPU hasn't finished: the caller waits for a fence (insert_fence /
+//            fence_done) inserted after the last draw that read it. So a backend whose GPU reads
+//            the memory directly (sceGxm) can copy straight into it.
+enum class BufferUsage : uint8_t { Dynamic, Static };
+
 class Buffer {
 public:
     virtual ~Buffer() = default;
     BufferKind kind = BufferKind::Vertex;
+    BufferUsage usage = BufferUsage::Dynamic;
     size_t size = 0;
 };
 
@@ -181,9 +191,20 @@ public:
     virtual std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data = nullptr, size_t pitch = 0) = 0;
     virtual void update_texture(Texture* t, int mip, const void* data, size_t pitch = 0) = 0;
     virtual void generate_mips(Texture* t) = 0;
-    // A buffer the CPU rewrites often (whole or a prefix).
-    virtual std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data = nullptr) = 0;
+    // A buffer (see BufferUsage). data, if given, is its initial contents (size bytes).
+    virtual std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data = nullptr,
+                                                  BufferUsage usage = BufferUsage::Dynamic) = 0;
+    // Dynamic buffers: replaces the contents with size bytes.
     virtual void update_buffer(Buffer* b, const void* data, size_t size) = 0;
+    // Static buffers: writes size bytes at offset (see BufferUsage for the rule). False if
+    // nothing was written (the range's contents are then unchanged).
+    virtual bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) = 0;
+    // GPU fences. insert_fence marks the point after every command submitted so far and returns
+    // its number (increasing, never 0); fence_done(n) is true once the GPU has finished
+    // everything submitted before fence n. Once true it stays true. (D3D11: event queries;
+    // sceGxm: notifications.)
+    virtual uint64_t insert_fence() = 0;
+    virtual bool fence_done(uint64_t fence) = 0;
     // A platform program blob (DXBC for D3D11). Null if the device rejects it.
     virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size) = 0;
 
@@ -216,6 +237,17 @@ public:
     // Copies one texture's whole mip 0 into another of the same size and format.
     virtual void copy_texture(Texture* src, Texture* dst) = 0;
 };
+
+// What the backend did, for the stats log. Backends keep these up to date.
+struct Counters {
+    uint64_t draws = 0;            // draw() calls that reached the GPU API
+    uint64_t buffers_created = 0;  // create_buffer() calls that made a buffer
+    uint64_t buffer_writes = 0;    // update_buffer() and write_buffer() calls
+    uint64_t buffer_write_bytes = 0;
+    int64_t buffers_live[2] = {0, 0};      // by BufferKind
+    int64_t buffer_bytes_live[2] = {0, 0}; // by BufferKind, as allocated on the device
+};
+Counters& counters();
 
 // The device, created with its window on first use. Null if no device could be made.
 Device* device();

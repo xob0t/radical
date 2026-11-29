@@ -226,7 +226,10 @@ def run_level(args, pos):
     text, start, end = level_script(pos, args.play_frames)
     (d / "input.txt").write_text(text)
     frames = end + 60
-    shots = [start + k for k in (60, 600, 1500, 3000, 4500, 6000, 9000, 12000, 15000) if start + k < end]
+    if args.shot_every > 0:
+        shots = list(range(start + args.shot_every, end, args.shot_every))
+    else:
+        shots = [start + k for k in (60, 600, 1500, 3000, 4500, 6000, 9000, 12000, 15000) if start + k < end]
     shots.append(end)
     wav = d / "audio.wav"
     # A plain run: common.child_env drops RADICAL_TEST_CALLS and every other inherited RADICAL_*.
@@ -440,6 +443,8 @@ def main():
     ap.add_argument("--levels", default="all", help="Level Training positions, e.g. 0,3,18 (default all)")
     ap.add_argument("--play-frames", type=int, default=7200, help="frames of scripted play per level")
     ap.add_argument("--keep-wav", action="store_true")
+    ap.add_argument("--shot-every", type=int, default=0,
+                    help="screenshot every N frames of play (default: the fixed list of 10)")
     args = ap.parse_args()
     args.out = common.output_dir(args.out)
     args.exe = args.exe.resolve()

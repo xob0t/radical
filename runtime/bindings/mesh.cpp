@@ -46,9 +46,9 @@ RADICAL_ICALL("UnityEngine.Mesh::SetArrayForChannelImpl_Injected(System.IntPtr,U
         size_t elem = gfx::attrib_format_bytes(gfx::AttribFormat(format)) * size_t(dim);
         data = static_cast<const uint8_t*>(managed::array_data(values)) + size_t(start) * elem;
     }
-    m->set_channel(channel, gfx::AttribFormat(format), dim, data, values ? count : 0);
-    // Unity recalculates the bounds when the positions change (unless told not to).
-    if (channel == 0 && !(flags & 8)) m->recalculate_bounds();
+    // Unity recalculates the bounds when the positions change, unless told not to
+    // (MeshUpdateFlags.DontRecalculateBounds).
+    m->set_channel(channel, gfx::AttribFormat(format), dim, data, values ? count : 0, !(flags & 8));
 }
 
 RADICAL_ICALL("UnityEngine.Mesh::SetIndicesImpl_Injected(System.IntPtr,System.Int32,UnityEngine.MeshTopology,UnityEngine.Rendering.IndexFormat,System.Array,System.Int32,System.Int32,System.Boolean,System.Int32)",

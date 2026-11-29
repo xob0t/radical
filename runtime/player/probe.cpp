@@ -14,13 +14,17 @@
 //   settings   Time, QualitySettings and Application values from globalgamemanagers
 //   prefs      PlayerPrefs set, Save, reload from the file, get, HasKey, type mismatch
 //   fields     every MonoBehaviour in the data loaded, its managed fields read
+//   mesh       the native Mesh: channels, formats, sharing, bounds, submeshes, Clear,
+//              UploadMeshData (called directly: the game's metadata has no Mesh getters)
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <sstream>
+#include <thread>
 
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
@@ -33,6 +37,8 @@
 #include "player/player.h"
 #include "player/report.h"
 #include "player/test_calls.h"
+#include "render/geometry_pool.h"
+#include "render/objects.h"
 #include "scripting/managed.h"
 
 namespace radical::player {
@@ -478,6 +484,188 @@ static void probe_input() {
 }
 
 
+// The native Mesh against Unity's semantics, directly (T2D's metadata keeps only the Mesh
+// icalls it uses, so the getters can't be reached through managed code here).
+void probe_mesh() {
+    using render::Mesh;
+    using render::MeshBlob;
+    using gfx::AttribFormat;
+    const size_t blobs_before = render::mesh_blob_stats().blobs;
+    const float pos[12] = {1, 1, 0, 1, -1, 0, -1, 1, 0, -1, -1, 0};
+    const float uv[8] = {1, 1, 1, 0, 0, 1, 0, 0};
+    const uint32_t tri[6] = {0, 1, 2, 2, 1, 3};
+    auto bytes = [](const void* p) { return static_cast<const uint8_t*>(p); };
+    auto floats = [](const std::vector<uint8_t>& v) {
+        std::vector<float> f(v.size() / 4);
+        std::memcpy(f.data(), v.data(), f.size() * 4);
+        return f;
+    };
+
+    auto* a = new Mesh();
+    check(a->vertex_count() == 0 && a->submesh_count() == 0 && !a->has_channel(0), "mesh: a new mesh is empty");
+    a->set_channel(0, AttribFormat::Float32, 3, bytes(pos), 4, true);
+    a->set_channel(4, AttribFormat::Float32, 2, bytes(uv), 4);
+    a->set_indices(-1, 0, tri, 6, true, 0);
+    check(a->vertex_count() == 4 && a->has_channel(0) && a->has_channel(4) && !a->has_channel(1) && a->submesh_count() == 1,
+          "mesh: vertices, uv and triangles set (4 vertices, 1 submesh)");
+    check(a->center.x == 0 && a->center.y == 0 && a->extents.x == 1 && a->extents.y == 1 && a->extents.z == 0,
+          "mesh: bounds recalculated from the vertices");
+    std::vector<uint8_t> out;
+    check(a->get_channel(0, AttribFormat::Float32, 3, out) && out.size() == 48 && std::memcmp(out.data(), pos, 48) == 0,
+          "mesh: vertices read back as set");
+    std::vector<uint32_t> idx;
+    check(a->get_indices(0, false, idx) && idx == std::vector<uint32_t>(tri, tri + 6) &&
+              a->indices(0)->format == AttribFormat::UInt16,
+          "mesh: triangles read back as set, stored as 16-bit");
+    check(a->get_channel(1, AttribFormat::Float32, 3, out) && out.empty(), "mesh: an absent channel reads as empty");
+
+    auto* b = new Mesh();
+    b->set_channel(0, AttribFormat::Float32, 3, bytes(pos), 4, true);
+    b->set_channel(4, AttribFormat::Float32, 2, bytes(uv), 4);
+    b->set_indices(-1, 0, tri, 6, true, 0);
+    check(a->channel(0) == b->channel(0) && a->channel(4) == b->channel(4) && a->indices(0) == b->indices(0) &&
+              render::mesh_blob_stats().blobs == blobs_before + 3,
+          "mesh: identical channels and indices are shared (3 blobs for 2 meshes)");
+    const float pos2[12] = {2, 2, 0, 2, -2, 0, -2, 2, 0, -2, -2, 0};
+    b->set_channel(0, AttribFormat::Float32, 3, bytes(pos2), 4, true);
+    check(a->get_channel(0, AttribFormat::Float32, 3, out) && std::memcmp(out.data(), pos, 48) == 0 && b->extents.x == 2 &&
+              a->extents.x == 1,
+          "mesh: changing one mesh's vertices leaves the other's alone");
+
+    a->recalculate_normals();
+    bool unit = a->get_channel(1, AttribFormat::Float32, 3, out) && out.size() == 48;
+    for (float f : floats(out)) unit = unit && std::isfinite(f);
+    std::vector<float> n = floats(out);
+    check(unit && std::fabs(n[2]) == 1 && n[0] == 0 && n[1] == 0, "mesh: RecalculateNormals gives unit normals along z");
+
+    // Conversions on read.
+    const uint8_t rgba[16] = {255, 0, 51, 255, 0, 255, 0, 128, 0, 0, 255, 0, 255, 255, 255, 255};
+    a->set_channel(3, AttribFormat::UNorm8, 4, rgba, 4);
+    check(a->get_channel(3, AttribFormat::Float32, 4, out) && floats(out)[0] == 1.0f && floats(out)[2] == 0.2f &&
+              floats(out)[7] == 128.0f / 255.0f,
+          "mesh: 8-bit colours read as floats (colors from colors32)");
+    check(a->get_channel(0, AttribFormat::Float16, 3, out) && out.size() == 24 && out[0] == 0x00 && out[1] == 0x3c,
+          "mesh: float vertices read as half floats");
+    check(a->get_channel(4, AttribFormat::Float32, 3, out) && out.size() == 48 && floats(out)[2] == 0 && floats(out)[3] == 1,
+          "mesh: 2D uv read as 3D, z zero");
+
+    // A new vertex count pads (or cuts) the other channels.
+    const float pos6[18] = {1, 1, 0, 1, -1, 0, -1, 1, 0, -1, -1, 0, 3, 3, 0, 4, 4, 0};
+    a->set_channel(0, AttribFormat::Float32, 3, bytes(pos6), 6, true);
+    check(a->vertex_count() == 6 && a->get_channel(4, AttribFormat::Float32, 2, out) && out.size() == 48 &&
+              std::memcmp(out.data(), uv, 32) == 0 && floats(out)[8] == 0 && floats(out)[11] == 0,
+          "mesh: more vertices pad uv with zeros");
+    check(a->extents.x == 1 && a->center.x == 0, "mesh: bounds cover the vertices the triangles use");
+
+    // Submesh bounds stay when the vertices change without a bounds recalculation.
+    Vector3 c0, e0, c1, e1;
+    a->submesh_bounds(0, c0, e0);
+    const float pos6b[18] = {5, 5, 0, 5, -5, 0, -5, 5, 0, -5, -5, 0, 3, 3, 0, 4, 4, 0};
+    a->set_channel(0, AttribFormat::Float32, 3, bytes(pos6b), 6, false);
+    a->submesh_bounds(0, c1, e1);
+    check(e1.x == e0.x && a->extents.x == 1, "mesh: DontRecalculateBounds keeps the mesh's and the submesh's bounds");
+    a->recalculate_bounds();
+    a->submesh_bounds(0, c1, e1);
+    check(e1.x == 5 && a->extents.x == 5, "mesh: RecalculateBounds updates both");
+
+    // Submeshes, topologies, index formats.
+    const uint32_t quad[4] = {0, 1, 3, 2};
+    a->set_indices(2, 2, quad, 4, false, 0);
+    check(a->submesh_count() == 3 && a->indices(1) == nullptr && a->topology(2) == 2 && a->get_indices(2, false, idx) &&
+              idx.size() == 4,
+          "mesh: SetIndices on submesh 2 makes 3 submeshes; quads read back as quads");
+    const uint32_t bad[3] = {0, 1, 9};
+    a->set_indices(0, 0, bad, 3, false, 0);
+    check(a->get_indices(0, false, idx) && idx.size() == 6, "mesh: an index past the vertices is refused, the old ones stay");
+    gfx::DrawCall dc;
+    gfx::VertexAttrib attribs[Mesh::kChannels];
+    if (gfx::existing_device() || gfx::device()) {
+        check(a->geometry(2, dc, attribs) && dc.index_count == 6 && dc.attrib_count == 4 && dc.stream_count == 4,
+              "mesh: a quad submesh draws as 6 indices, one stream per channel");
+        check(!a->geometry(1, dc, attribs), "mesh: an empty submesh draws nothing");
+    }
+    std::vector<float> big(70000 * 3, 0.0f);
+    big[69999 * 3] = 7;
+    auto* c = new Mesh();
+    c->set_channel(0, AttribFormat::Float32, 3, bytes(big.data()), 70000, true);
+    const uint32_t far[3] = {0, 1, 69999};
+    c->set_indices(-1, 0, far, 3, true, 0);
+    check(c->indices(0)->format == AttribFormat::UInt32 && c->extents.x == 3.5f,
+          "mesh: indices past 65535 are stored as 32-bit");
+
+    // Clear.
+    b->clear(true);
+    check(b->vertex_count() == 0 && b->has_channel(0) && b->channel(0)->dim == 3 && b->has_channel(4) &&
+              b->submesh_count() == 0 && b->extents.x == 0,
+          "mesh: Clear(true) keeps the vertex layout, no vertices or submeshes");
+    b->set_channel(0, AttribFormat::Float32, 3, bytes(pos), 4, true);
+    check(b->get_channel(4, AttribFormat::Float32, 2, out) && out.size() == 32 && floats(out)[0] == 0,
+          "mesh: after Clear(true), new vertices bring zeroed uv");
+    b->clear(false);
+    check(!b->has_channel(0) && !b->has_channel(4), "mesh: Clear(false) drops the layout too");
+
+    // UploadMeshData(true) when the device copies can't be made: nothing is lost.
+    render::geometry::fail_next_allocs(1);
+    a->upload_mesh_data(true);
+    check(a->readable && a->get_channel(0, AttribFormat::Float32, 3, out) && out.size() == 72 && a->get_indices(0, false, idx) &&
+              idx.size() == 6,
+          "mesh: UploadMeshData(true) with a failed device write keeps the mesh readable and its data");
+    render::geometry::fail_next_allocs(0);
+
+    // UploadMeshData(true).
+    a->upload_mesh_data(true);
+    check(!a->readable && !a->get_channel(0, AttribFormat::Float32, 3, out) && !a->get_indices(0, false, idx),
+          "mesh: UploadMeshData(true): not readable, data can't be read");
+    if (gfx::existing_device()) check(a->geometry(0, dc, attribs) && dc.index_count == 6, "mesh: ...and it still draws");
+    check(a->vertex_count() == 6 && a->submesh_count() == 3, "mesh: ...and keeps its vertex and submesh counts");
+
+    delete a;
+    delete b;
+    delete c;
+    check(render::mesh_blob_stats().blobs == blobs_before, "mesh: destroyed meshes give their blobs back");
+
+    // The geometry pool: spans and dedicated buffers come back only after the GPU's fence.
+    gfx::Device* dev = gfx::existing_device() ? gfx::existing_device() : gfx::device();
+    if (!dev) return;
+    using render::geometry::Span;
+    std::vector<uint8_t> large(300 * 1024, 7), small(64, 3);
+    auto vstats = [] { return render::geometry::stats(gfx::BufferKind::Vertex); };
+    size_t pages0 = vstats().pages;
+    Span sb, ss;
+    check(render::geometry::alloc(gfx::BufferKind::Vertex, large.data(), large.size(), sb) &&
+              render::geometry::alloc(gfx::BufferKind::Vertex, small.data(), small.size(), ss) && vstats().pages >= pages0 + 1,
+          "pool: a 300 KiB span gets a buffer of its own");
+    size_t with_big = vstats().pages;
+    render::geometry::release(gfx::BufferKind::Vertex, sb, large.size());
+    render::geometry::release(gfx::BufferKind::Vertex, ss, small.size());
+    check(vstats().pages == with_big, "pool: a released span keeps its buffer until the GPU passes the frame's fence");
+    // Fences complete in order; wait (bounded) for the GPU.
+    bool done = false;
+    for (int i = 0; i < 2000 && !done; i++) {
+        render::geometry::end_frame(0);
+        done = vstats().pages == with_big - 1;
+        if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(done, "pool: once the fence is done, the dedicated buffer is released");
+    Span again;
+    check(render::geometry::alloc(gfx::BufferKind::Vertex, large.data(), large.size(), again) && vstats().pages == with_big,
+          "pool: a new large span reuses the released slot");
+    render::geometry::release(gfx::BufferKind::Vertex, again, large.size());
+    uint64_t f1 = dev->insert_fence(), f2 = dev->insert_fence();
+    bool f2done = false;
+    for (int i = 0; i < 2000 && !f2done; i++) {
+        f2done = dev->fence_done(f2);
+        if (!f2done) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(f1 < f2 && f2done && dev->fence_done(f1), "device: fences complete, in order");
+    render::geometry::fail_next_allocs(1);
+    Span failed;
+    size_t spans = vstats().spans;
+    check(!render::geometry::alloc(gfx::BufferKind::Vertex, small.data(), small.size(), failed) && vstats().spans == spans,
+          "pool: a failed write allocates nothing");
+    render::geometry::fail_next_allocs(0);
+}
+
 // The TEST-ONLY call harness's guards (test_calls.h): its allowlist and its sandbox check.
 void probe_testcalls() {
     using namespace test_calls;
@@ -512,7 +700,7 @@ int run_probes(const std::string& names) {
     const std::pair<const char*, std::function<void()>> all[] = {
         {"scene", probe_scene}, {"find", probe_find}, {"resources", probe_resources},
         {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input},
-        {"testcalls", probe_testcalls}};
+        {"testcalls", probe_testcalls}, {"mesh", probe_mesh}};
     std::vector<std::string> wanted;
     std::stringstream ss(names);
     for (std::string n; std::getline(ss, n, ',');) wanted.push_back(n);

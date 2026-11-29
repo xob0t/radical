@@ -8,6 +8,7 @@
 #include "core/log.h"
 #include "player/player.h"
 #include "render/formats.h"
+#include "render/geometry_pool.h"
 #include "render/material.h"
 #include "scripting/icalls.h"
 
@@ -358,27 +359,14 @@ bool pass_drawn_by_camera(const ShaderPass& p) {
     return true;
 }
 
-bool mesh_geometry(Mesh* mesh, int submesh, gfx::DrawCall& c) {
-    if (!mesh || !mesh->upload()) return false;
-    if (submesh < 0 || size_t(submesh) >= mesh->submeshes.size()) return false;
-    const Mesh::SubMesh& s = mesh->submeshes[size_t(submesh)];
-    if (!s.index_count || !mesh->ib) return false;
-    c.attribs = mesh->attribs.data();
-    c.attrib_count = int(mesh->attribs.size());
-    c.streams[0] = {mesh->vb.get(), mesh->stride, 0};
-    c.stream_count = 1;
-    c.index_buffer = mesh->ib.get();
-    c.index32 = mesh->index32;
-    c.index_count = s.index_count;
-    c.first_index = s.first_index;
-    c.base_vertex = s.base_vertex;
-    switch (s.topology) {
-        case 3: c.topology = gfx::Topology::Lines; break;
-        case 4: c.topology = gfx::Topology::LineStrip; break;
-        case 5: c.topology = gfx::Topology::Points; break;
-        default: c.topology = gfx::Topology::Triangles;
-    }
-    return true;
+// A mesh draw call and the attribute list it points at.
+struct MeshCall {
+    gfx::DrawCall call;
+    gfx::VertexAttrib attribs[Mesh::kChannels];
+};
+
+bool mesh_geometry(Mesh* mesh, int submesh, MeshCall& mc) {
+    return mesh && mesh->geometry(submesh, mc.call, mc.attribs);
 }
 
 void bind_device_target(RenderTexture* rt) {
@@ -485,6 +473,11 @@ gfx::Device* device() {
 Camera* current_camera() { return g_current; }
 int frame_number() { return g_frame; }
 
+RenderCounters& render_counters() {
+    static RenderCounters c;
+    return c;
+}
+
 // --- default textures ----------------------------------------------------------------------
 
 gfx::Texture* default_texture(const std::string& name) {
@@ -588,12 +581,12 @@ void draw_queue_for(Camera* cam) {
         const ShaderData& sd = *q.material->shader->data;
         const SubShader* sub = sd.active();
         if (!sub) continue;
-        gfx::DrawCall c;
-        if (!mesh_geometry(q.mesh, q.submesh, c)) continue;
+        MeshCall mc;
+        if (!mesh_geometry(q.mesh, q.submesh, mc)) continue;
         Props p{q.has_props ? &q.props : nullptr, &q.material->props, &sd};
         DrawEnv env = make_env(q.matrix);
         for (const ShaderPass& pass : sub->passes)
-            if (pass_drawn_by_camera(pass)) draw_pass(sd, pass, p, q.material->keywords, env, c);
+            if (pass_drawn_by_camera(pass)) draw_pass(sd, pass, p, q.material->keywords, env, mc.call);
     }
 }
 
@@ -690,6 +683,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     bind_device_target(g_active);
     probe_after_cameras(cams, hooks);
     if (dev) dev->present(player::present_interval());
+    geometry::end_frame(g_frame);
     // Items for no particular camera live for the frame.
     g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [](const Queued& q) { return q.camera == nullptr; }),
                   g_queue.end());
@@ -724,16 +718,17 @@ bool set_pass(Material* m, int pass) {
 }
 
 void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model) {
+    render_counters().draw_mesh_now++;
     if (!g_pass.valid || !mesh || !device()) return;
     const SubShader* sub = g_pass.shader->active();
     if (!sub) return;
     Props p{nullptr, &g_pass.props, g_pass.shader.get()};
     DrawEnv env = make_env(model);
-    int first = submesh < 0 ? 0 : submesh, last = submesh < 0 ? int(mesh->submeshes.size()) - 1 : submesh;
+    int first = submesh < 0 ? 0 : submesh, last = submesh < 0 ? mesh->submesh_count() - 1 : submesh;
     for (int s = first; s <= last; s++) {
-        gfx::DrawCall c;
-        if (!mesh_geometry(mesh, s, c)) continue;
-        draw_pass(*g_pass.shader, sub->passes[size_t(g_pass.pass)], p, g_pass.keywords, env, c);
+        MeshCall mc;
+        if (!mesh_geometry(mesh, s, mc)) continue;
+        draw_pass(*g_pass.shader, sub->passes[size_t(g_pass.pass)], p, g_pass.keywords, env, mc.call);
     }
 }
 
@@ -759,6 +754,7 @@ void blit(Texture* src, RenderTexture* dst, Material* mat, int pass) {
 
 void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, int layer, Camera* cam,
                 const MaterialPropertyBlock* props) {
+    render_counters().draw_mesh++;
     if (!mesh || !mat) return;
     Queued q{mesh, submesh, matrix, mat, layer, cam, PropertySheet(), props != nullptr, g_queue_order++};
     if (props) q.props = props->props;
