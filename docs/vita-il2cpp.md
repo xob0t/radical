@@ -4,9 +4,10 @@ The question: can Unity 6000.0.60f1's IL2CPP output, with its libil2cpp runtime 
 
 Status (2026-11-29): it does, on Vita3K. A C# test program covering the runtime features a Unity game leans on compiles, links and runs to the end, and all 116 checks pass with both the non-incremental and the incremental GC. After the thread stack fix below, all 8 consecutive runs (5 non-incremental, 3 incremental) were clean, and after the review fixes 5 more (3 and 2). Thread stop for the GC uses the kernel's VM thread-suspend calls, and holds up under a four-thread allocation stress with thread churn (245 collections in 3 s, each started on whichever thread ran out of heap).
 
-On a PS Vita (2026-11-30) it passes too: 121/121 in all 7 runs (4 non-incremental, 3 incremental). Two things had to change ("On a console" below):
+On a PS Vita (2026-11-30) it passes too: 121/121 in all 7 runs (4 non-incremental, 3 incremental), and in 6 more with the core fence (3 and 3). Three things had to change ("On a console" below):
 - The eboot is safe, not UNSAFE. The kernel refuses VM threads to an UNSAFE eboot.
 - The GC reads registers through libkernel's `sceKernelGetThreadContextForVM`, not the syscall.
+- After stopping the world, the GC runs a barrier on every core (the core fence), so the stores a thread made before it was stopped are visible to the collector. It doesn't rely on the kernel's suspend path for that.
 
 ## What is where
 
@@ -17,7 +18,8 @@ On a PS Vita (2026-11-30) it passes too: 121/121 in all 7 runs (4 non-incrementa
 | `tools/vita-il2cpp/build.sh` | Copies sources to green and builds the VPK in the `vitasdk/vitasdk` image. `--variant NAME -- <cmake args>` builds side variants. |
 | `tools/vita-il2cpp/emu.sh` | Runs the VPK headless on green's Vita3K instance 40 and fetches the logs. Every mode takes the `vita3k-40` lock and holds it through cleanup (a trap stops our containers); it refuses an instance another session owns. `--gdb '<cmd>'` attaches the guest debugger, `--hostgdb` runs Vita3K itself under host gdb (via `emu_hostgdb_remote.sh`), `--scenario NAME` runs a fault scenario that must abort. |
 | `tools/vita-il2cpp/size_report.py` | Bytes per section and origin, from the linker map. |
-| `tools/vita-il2cpp/vmprobe/` | A small VPK, built safe and UNSAFE, that checks VM threads on a console: creation, suspend, the context read and its registers, timings, and the folders the eboot can open ("On a console"). |
+| `tools/vita-il2cpp/vmprobe/` | A small VPK, built safe and UNSAFE, that checks VM threads on a console: creation, suspend, the context read and every register in it, memory ordering across cores with and without the GC's core fence, timings, and the folders the eboot can open ("On a console"). `build.sh` builds it on green, and `run.sh` runs it on a console inside the console's lock. |
+| `tools/vita-il2cpp/console.py` | vitacompanion's FTP and command servers: install a VPK, launch it, and fetch its log. Only inside the console's lock, with `RADICAL_VITA_HOST` set. |
 | `tools/vita-il2cpp/callers.sh`, `disasm_calls.sh` | On green: who calls a function in the ELF, and the calls in a function. |
 | `il2cpp-vita/` | The port: CMake build, platform config, our Baselib, `os/Vita`, the Boehm platform layer, and the host. |
 
@@ -174,7 +176,7 @@ VitaAutotests creates VM threads on a Vita (`forvm_attr_refusal`). Its VPK diffe
 | `ux0:data` | read and write | read and write |
 | a top-level folder such as `ux0:radical-data` | read and write | read and write |
 | `ux0:app` | hidden (0x80010002) | read |
-| entries listed in `ux0:` | 12 of the 29 | 29 |
+| entries listed in `ux0:` | 13 of the 29 | 29 |
 
 So the refusal comes from the UNSAFE authid, not from the stack, CPU mask, priority, SDK version or SFO. A safe eboot still gets what Radical uses: the Cg compiler module, and its own and the game's data folders. All three VPKs are now safe:
 - gate 1's test (`il2cpp-vita/CMakeLists.txt`);
@@ -183,22 +185,58 @@ So the refusal comes from the UNSAFE authid, not from the stack, CPU mask, prior
 
 A safe app can't see `ux0:app` or the system's folders, and nothing of ours reads them.
 
+#### What a safe eboot can open
+
+The probe's second version opened more folders (2026-11-30, safe eboot):
+
+| folder | safe eboot |
+|---|---|
+| `ux0:data`, `ux0:radical-data` and folders inside them | read and write |
+| `ur0:data` (`libshacccg.suprx`), `app0:` | read |
+| `ux0:` itself, `ur0:`, `uma0:` | listed |
+| `ux0:app`, `ux0:appmeta`, `ux0:user`, `ux0:picture`, `ux0:temp` | missing (0x80010002) |
+| `imc0:`, `grw0:` | no such device on this console (0x80010013) |
+
+So a port puts the game's files inside `ux0:radical-data`. `tools/recovered/pack.py` refuses a pack whose `vita.data` or `vita.texture_pack` is anywhere else (`vita_target` 4, [game-pack.md](game-pack.md)). `ux0:data` is readable too, but it holds the saves (`ux0:data/radical`) and the run settings (`ux0:data/radical-game`). On Vita3K it is also a separate folder for each instance, so `vita_emu.sh` can't stage game data there.
+
 ### The context read: libkernel's call, not the syscall
 
 With VM threads, the probe's first context read failed every time with `SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS` (0x80022005). It called `_sceKernelGetThreadContextForVM` (SceThreadmgr, NID 0x377094D5), the syscall, with both register blocks on the caller's stack, as the GC did. libkernel's `sceKernelGetThreadContextForVM` (SceLibKernel, NID 0x22C9595E), which VitaAutotests uses, returns 0 with the same arguments. Vita3K accepts both. `gc/vita_platform.inc` now calls libkernel's.
 
 What the probe read through it on the console, from a VM thread on core 0 with known values in r4–r11 and d8–d15, read from the main thread on core 1:
-- **Spinning in its own code, 500 rounds.** Every suspend returned 1 and every read and resume 0. r4–r11, d8–d15 and sp were right in every sample. The thread's counter never moved between the suspend and the read, so the suspend returns only once the thread has stopped. Times: suspend 16 µs on average (40 max), read 13 µs (80 max), resume 8 µs (30 max).
+- **Spinning in its own code, 500 rounds.** Every suspend returned 1 and every read and resume 0. r4–r11, d8–d15 and sp were right in every sample. The thread's counter never moved between the suspend and the read, so the suspend returns only once the thread has stopped. Times: suspend 16 µs on average (35 max), read 13 µs (43 max), resume 8 µs (73 max).
 - **Blocked in `sceKernelWaitSema`.** pc and lr are in the kernel's import code (0xE000xxxx), and sp is on the thread's own stack. r4–r11 and d8–d15 hold the thread's values: the registers a thread asleep in a syscall keeps are its own. This was the open "register coherence" question.
 - The register blocks are the sizes Vita3K uses (cpu 0x58 bytes, vfp 0x108); a wrong size would fail the read.
+
+### Every register the GC scans
+
+The GC scans r0–r12, lr and d0–d31 from the context read, not just the callee-saved ones. The probe's second version (`tools/vita-il2cpp/vmprobe`, run twice on .139) checks every one of them. Each test prints `RESULT <test>: PASS`, `FAIL` or `INCOMPLETE`, with the samples it completed and the cores the threads ran on. A test that completed fewer samples than planned, or whose collector didn't run on the core it was pinned to, is INCOMPLETE, not PASS.
+- **Interrupted asynchronously** (`regs`): the thread seeds r0–r12 and d0–d31 with known values, then spins on `ldr pc, [sp]`, a loop that writes no register. The collector, pinned to another core, suspends it after a random delay. 5,000 rounds for each of the three mutator cores, with and without a higher-priority thread on the same core that overwrites d0–d31, so the kernel must switch VFP state under the thread. Both runs: every register and sp right in all 30,000 samples. A preempted thread's registers are all its own.
+- **Blocked in `sceKernelWaitSema`** (`wait`, 10 times on each core): r4–r11, d8–d15 and sp are the thread's. r12, d0–d7 and d16–d31 are not: the kernel returns r12 = 0xC43 and `0x7ff8dead7f80dead` in those VFP registers, in every sample. This is the d16 mismatch VitaAutotests saw. Those registers are caller-saved (AAPCS), so they hold nothing live across a call: a value the thread still needs after the call is in a callee-saved register or on its stack, and both are scanned.
+
+So scanning all of them is sound. A preempted thread's registers are all exact. In a thread blocked in a call, the caller-saved ones are dead, and the kernel's filler values aren't heap addresses, so they keep nothing alive.
+
+### Memory ordering across cores
+
+The collector suspends a thread that runs on another core, then reads its stack and the heap from its own core. ARMv7 makes a store visible to another core in order only after a barrier on the core that made it. The question is whether the kernel's suspend path runs such a barrier before the suspend returns. The kernel's code isn't ours to read, so this is measured, and the GC makes its own barrier anyway.
+
+**Measured** (`order` in the probe). The mutator, pinned to core A, runs a loop with no barrier: r7 = r4 + 1, eight stores to eight other cache lines to fill the store buffer, then r7 to a stack slot, r7 to a heap word, and finally r4 = r7. The collector, pinned to core B, suspends it after a random delay and reads both words at once, before the context read. From the stopped pc it knows what each word must hold: r4, or r7 once that store has executed. 100,000 rounds for each of the six ordered core pairs, so 600,000 per run, two runs. About 23% of the samples stopped between the stores, where a stale value would show. Neither run found a word older than the registers said, or newer, or changing while the thread was suspended. On this console, a successful `sceKernelSuspendThreadForVM` returns only after the target's earlier stores are visible to the caller.
+
+**Why the GC adds its own release anyway.** That is the kernel's behaviour, not its contract. Suspending a running thread on another core takes an interrupt to that core and a context switch there. The register test shows the saved context always arrives intact, so the kernel orders its own hand-off. Whether that ordering also covers the thread's earlier stores depends on code we can't read. A collector-side `dmb` doesn't fix it: the barrier has to run on the core that made the stores.
+
+**The fence** (`il2cpp-vita/gc/vita_core_fence.h`). One helper thread is pinned to each user core (0–2) at the highest user priority, outside the GC. After every thread is suspended and read, `GC_stop_world` wakes all three. Each runs `dmb ish` on its core and then bumps its counter. The collector waits for the three counters to move and runs its own `dmb ish`. A store made on core c before the stop comes before that core's helper barrier in program order. That barrier orders it before the helper's counter store, and the collector's barrier after reading the counter orders it before the scan. This is message passing with a barrier on each side, which ARMv7 guarantees, and a DMB is cumulative, so it also covers stores that core c only observed. A thread stopped on the collector's own core is covered by the collector's barrier. The helpers are never suspended. If one doesn't answer within 2 s, the collector aborts rather than scan a possibly stale stack.
+
+What it costs, from the probe (`order fenced` and `order fence only`, 60,000 rounds each in the second run): 100 µs on average, at most 0.9 ms. While the fence runs, the mutator resumes storing within 6.7 ms at worst; without it, within 4.4 ms at worst. The first run's fenced test twice found a mutator on core 2 that hadn't stored again 200 ms after its resume (it had run again within the next second). The second run, which logs the threads' scheduler state if that happens, saw no stall in 120,000 fenced rounds. The GC doesn't wait for a resumed thread to run, so a stall like that would delay the thread, not the collection. In gate 1 on the console the fence costs about 0.11 ms per stop: 38–42 ms per non-incremental run and 431–457 ms per incremental run, about 1.7% of the test's time.
 
 The wrap now prints a line naming the cause if the kernel refuses the attribute (`vita_platform: the kernel refuses SCE_KERNEL_THREAD_ATTR_VM ...`), and the gate 1 host logs `HOST the kernel refuses VM threads: is this eboot UNSAFE?` after its probe.
 
 ### Gate 1 on the console
 
-The same VPK as on Vita3K, built safe. It was installed with vitacompanion's `install`, started with `launch RDCL00001`, and its log fetched over FTP:
+The same VPK as on Vita3K, built safe. It was installed with vitacompanion's `install`, started with `launch RDCL00001`, and its log fetched over FTP (`tools/vita-il2cpp/console.py`):
 - non-incremental: 4 runs, 121/121 each, exit 0;
 - incremental: 3 runs, 121/121 each.
+
+With the core fence (above), again on .139: 3 non-incremental and 3 incremental runs, 121/121 each, exit 0. Vita3K: 121/121 in both modes. The table below is from the runs without the fence. The fence adds about 0.11 ms to each stop.
 
 The app sets no clocks, so these are the console's defaults for an app. Logs: `work/console-runs/{noninc-a-1,noninc-b-1..3,inc-1..3}/log.txt` of the run's worktree.
 
@@ -223,7 +261,7 @@ The app sets no clocks, so these are the console's defaults for an app. Logs: `w
 | GC heap peak, in memory blocks of | 35.8–38.1 MB, 42.0–44.7 MB | 38.9–47.8 MB, 42.6–56.7 MB | 35.8, 44.7 MB | 47.8, 56.7 MB |
 
 - **The console is 4–8x slower than Vita3K on green** for computation: marking costs 12.9 ms per MB live, against 3.5. Earlier sections' measurements are Vita3K's. A game with a 20 MB live heap would pause for about 280 ms in a full non-incremental collection. The incremental mode is what keeps single pauses short on the console too: 22 ms worst allocation during the churn, against 157.
-- **Stopping threads is cheap on the console**: at most 0.5 ms for four allocating threads plus churn, where Vita3K needed up to 16 ms. 335–360 stops per non-incremental run (about 1400 thread suspensions) took 53–58 ms in all.
+- **Stopping threads is cheap on the console**: at most 0.5 ms for four allocating threads plus churn, where Vita3K needed up to 16 ms. 335–360 stops per non-incremental run (about 1,400 thread suspensions) took 53–58 ms in all, and 93–104 ms with the fence. An incremental run has about 4,000 world stops (4,084–4,244) and 6,400–6,664 thread suspensions, which took 274–284 ms in all, and 701–744 ms with the fence.
 - **Kernel calls are fast**: `sceKernelGetThreadId` 43 ns (Vita3K 161 ns).
 - **Code size** is the same eboot as on Vita3K: 2.98 MB eboot.bin (3.03 MB incremental), 3.40 MB VPK; `.text` 2833 KB, of which the IL2CPP output is 2381 KB and libil2cpp 257 KB (`size_report.py`).
 
@@ -236,7 +274,7 @@ The engine probe VPK (`hosts/vita/vita.cmake`, now safe) ran twice on the consol
 - the GXP cache check, which compiles a fragment program with the console's compiler: a truncated and a corrupt entry compiled again, and bad GXP refused by the check and by the device;
 - the 32-bit index line strip.
 
-Process start to the GXM device with the compiler loaded took 1.12 s on the first launch and 0.73 s on the second. The game's shaders, and with them the compile time against the cached load, need the staged data on the console. Logs: `work/console-runs/engine/{first,cached}.txt`.
+GXM init after `main`, the GXM device with the compiler loaded, took 1.12 s on the first launch and 0.73 s on the second. The timer starts in `main`, when the process is already 0.75 s and 0.53 s old. The game's shaders, and with them the compile time against the cached load, need the staged data on the console. Logs: `work/console-runs/engine/{first,cached}.txt`.
 
 ## Risks and blockers
 

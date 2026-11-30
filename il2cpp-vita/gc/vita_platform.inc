@@ -8,8 +8,13 @@
  * it). On a console the kernel refuses that attribute (0x8002000E) to an eboot made UNSAFE, so every VPK that links
  * this layer is a safe one (docs/vita-il2cpp.md, "On a console"). The collecting thread holds the allocation lock. It suspends every other registered thread and takes a
  * complete snapshot of each: core and VFP registers in one context read, with sp checked against the stack bounds
- * recorded when the thread registered. GC_push_all_stacks scans each stack from the saved sp to its cold end plus
- * the saved registers, and GC_start_world resumes them. A collection never marks from a partial root set: if any
+ * recorded when the thread registered. Then a release on every user core and an acquire on the collector's
+ * (vita_core_fence.h), so the stores the threads made before they stopped are visible here whatever the kernel's
+ * suspend path orders. GC_push_all_stacks scans each stack from the saved sp to its cold end plus the saved
+ * registers, and GC_start_world resumes them. The saved registers are all of r0-r12, lr and d0-d31: a preempted
+ * thread's are exact on a console, and a thread blocked in a kernel call gets filler (0x7ff8dead...) in the
+ * caller-saved ones, which are dead across the call by the AAPCS, so scanning them is harmless (docs/vita-il2cpp.md,
+ * "Every register the GC scans"). A collection never marks from a partial root set: if any
  * thread can't be suspended or read, every thread stopped so far is resumed and the stop is retried; if it keeps
  * failing, the collector aborts with the thread and the kernel's code.
  *
@@ -105,6 +110,13 @@ static SceUInt64 radical_world_t0;
 SceUID __real_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, int initPriority, int stackSize,
                                     SceUInt attr, int cpuAffinityMask, const SceKernelThreadOptParam *option);
 
+/* The cross-core release and acquire after every stop (docs/vita-il2cpp.md, "Memory ordering across cores"). */
+#define RADICAL_FENCE_CREATE_THREAD __real_sceKernelCreateThread
+#include "vita_core_fence.h"
+#define RADICAL_FENCE_TIMEOUT_US 2000000
+static unsigned long radical_fence_count;
+static unsigned long long radical_fence_us_total, radical_fence_us_max;
+
 /* Every thread also gets at least 64 KB of stack: GC_clear_stack alone scrubs 8 KB below sp in any thread that
  * allocates, and pthread-embedded's default is 4 KB, which overflows into the next memory block. A program can ask
  * for more (il2cpp.cmake's RADICAL_MIN_THREAD_STACK_KB; Radical's engine threads need 256 KB). This is the program's
@@ -175,6 +187,13 @@ GC_INNER void GC_stop_init(void)
     if (!me)
         ABORT("vita_platform: the initial thread is not registered");
     radical_record_stack(me);
+    {
+        int r = radical_fence_init();
+        if (r < 0) {
+            sceClibPrintf("vita_platform: the core fence's helper threads: 0x%08X\n", r);
+            ABORT("vita_platform: could not create the core fence's helper threads");
+        }
+    }
 }
 
 /* libil2cpp registers every other thread through GC_register_my_thread (linked with --wrap): record its bounds. */
@@ -222,8 +241,9 @@ static int radical_fail_code;
 static word radical_fail_sp, radical_fail_lo, radical_fail_hi;
 
 /* Suspends every other registered thread and takes its complete snapshot. Returns FALSE, with the threads it
- * suspended still suspended, if any thread can't be suspended, read or validated. */
-static GC_bool radical_stop_all(void)
+ * suspended still suspended, if any thread can't be suspended, read or validated. *suspended counts the threads it
+ * suspended. */
+static GC_bool radical_stop_all(int *suspended)
 {
     int i;
     GC_thread p;
@@ -252,6 +272,7 @@ static GC_bool radical_stop_all(void)
             }
             w[RADICAL_SUSPENDED_SLOT] = 1;
             radical_threads_suspended++;
+            (*suspended)++;
             memset(&regs, 0, sizeof(regs));
             regs.size = sizeof(regs);
             memset(&vfp, 0, sizeof(vfp));
@@ -308,13 +329,29 @@ GC_INNER void GC_stop_world(void)
     radical_world_t0 = t0;
     for (attempt = 1;; attempt++) {
         GC_bool ok;
+        int suspended = 0;
         /* As pthread_stop_world.c: no thread may be stopped in the middle of setting a dirty bit (incremental
          * mode's write barrier). A no-op where the bits are set atomically. */
         GC_acquire_dirty_lock();
-        ok = radical_stop_all();
+        ok = radical_stop_all(&suspended);
         GC_release_dirty_lock();
-        if (ok)
+        if (ok) {
+            if (suspended > 0) {
+                SceUInt64 f0 = sceKernelGetProcessTimeWide(), fdt;
+                int r = radical_fence_cores(RADICAL_FENCE_TIMEOUT_US);
+                if (r < 0) {
+                    sceClibPrintf("vita_platform: the core fence failed: 0x%08X (helpers on cores %d %d %d)\n", r,
+                                  radical_fence[0].cpu, radical_fence[1].cpu, radical_fence[2].cpu);
+                    ABORT("vita_platform: no release from every core; not scanning stacks that may be stale");
+                }
+                fdt = sceKernelGetProcessTimeWide() - f0;
+                radical_fence_count++;
+                radical_fence_us_total += fdt;
+                if (fdt > radical_fence_us_max)
+                    radical_fence_us_max = fdt;
+            }
             break;
+        }
         radical_resume_all();
         sceClibPrintf("vita_platform: stop attempt %d of %d failed: %s, thread 0x%08X, code 0x%08X, sp 0x%08X "
                       "(stack 0x%08X..0x%08X); every stopped thread was resumed\n", attempt, RADICAL_STOP_ATTEMPTS,
@@ -468,9 +505,18 @@ void radical_gc_stats(unsigned long *stops, unsigned long *threads, unsigned lon
     *arena_bytes = radical_arena_bytes;
 }
 
+/* The core fences so far (vita_core_fence.h): how many, and their time in all and at most. */
+void radical_gc_fence_stats(unsigned long *count, unsigned long long *us_total, unsigned long long *us_max)
+{
+    *count = radical_fence_count;
+    *us_total = radical_fence_us_total;
+    *us_max = radical_fence_us_max;
+}
+
 /* Resets the maxima, so a test section can measure its own worst pause. */
 void radical_gc_reset_max(void)
 {
     radical_stop_us_max = 0;
     radical_world_us_max = 0;
+    radical_fence_us_max = 0;
 }

@@ -1,0 +1,118 @@
+/* Radical: a release on every user core, then an acquire on the calling one (docs/vita-il2cpp.md, "Memory ordering
+ * across cores").
+ *
+ * The collector reads a stopped thread's stack and the heap from its own core. A store the thread made just before
+ * it was suspended may still be on its way out of the other core's store buffer: ARMv7 orders it for another core
+ * only after a barrier on the core that made it. Whether sceKernelSuspendThreadForVM's path (an inter-processor
+ * interrupt to the thread's core, then the scheduler there) executes one before the suspend returns is the kernel's
+ * business, and its code isn't ours to read. So the collector makes its own release: one helper thread pinned to
+ * each user core, at the highest user priority, waits on a semaphore. radical_fence_cores() wakes all three; each
+ * runs `dmb ish` on its core and then bumps its counter; the caller waits for the three counters to move and runs
+ * its own `dmb ish`. A store any thread made on core c before it was stopped is before the helper's barrier in
+ * core c's program order, the barrier orders it before the helper's counter store, and the caller's barrier after
+ * reading that counter orders it before every read of the scan (message passing with a barrier on each side, which
+ * ARMv7 guarantees; the DMB is cumulative, so a store core c only observed from a thread that ran there earlier is
+ * covered too). A thread that ran on the caller's own core is covered by the caller's barrier.
+ *
+ * Header-only, so the probe that measures it (tools/vita-il2cpp/vmprobe) runs the same code as the collector. The
+ * includer may define RADICAL_FENCE_CREATE_THREAD (the GC: its unwrapped sceKernelCreateThread; the helpers need no
+ * VM attribute, they are never suspended).
+ */
+#ifndef RADICAL_VITA_CORE_FENCE_H
+#define RADICAL_VITA_CORE_FENCE_H
+
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+
+#ifndef RADICAL_FENCE_CREATE_THREAD
+#define RADICAL_FENCE_CREATE_THREAD sceKernelCreateThread
+#endif
+
+#define RADICAL_FENCE_CORES 3        /* the user cores: SCE_KERNEL_CPU_MASK_USER_0..2 */
+#define RADICAL_FENCE_PRIORITY 64    /* the highest user priority */
+
+typedef struct RadicalFenceCore {
+    volatile unsigned seen;          /* written only by the core's helper, after its barrier */
+    unsigned asked;                  /* written only by the caller */
+    SceUID go;
+    SceUID thread;
+    int cpu;                         /* sceKernelGetCpuId() of the helper, once it ran (diagnostics) */
+    char pad[12];                    /* one 32-byte cache line each */
+} RadicalFenceCore;
+
+static RadicalFenceCore radical_fence[RADICAL_FENCE_CORES] __attribute__((aligned(32)));
+static SceUID radical_fence_done = -1;
+
+int sceKernelGetCpuId(void);
+
+static int radical_fence_helper(SceSize args, void *argp)
+{
+    RadicalFenceCore *f = &radical_fence[*(const int *)argp];
+    (void)args;
+    f->cpu = sceKernelGetCpuId();
+    for (;;) {
+        if (sceKernelWaitSema(f->go, 1, NULL) < 0)
+            return 0;
+        __asm__ volatile("dmb ish" ::: "memory");
+        f->seen = f->seen + 1;
+        sceKernelSignalSema(radical_fence_done, 1);
+    }
+}
+
+/* Creates the helpers. 0, or the kernel's error code. */
+static int radical_fence_init(void)
+{
+    int c, r;
+    if (radical_fence_done >= 0)
+        return 0;
+    r = sceKernelCreateSema("radical_fence_done", 0, 0, RADICAL_FENCE_CORES, NULL);
+    if (r < 0)
+        return r;
+    radical_fence_done = r;
+    for (c = 0; c < RADICAL_FENCE_CORES; c++) {
+        RadicalFenceCore *f = &radical_fence[c];
+        f->cpu = -1;
+        r = sceKernelCreateSema("radical_fence_go", 0, 0, 1, NULL);
+        if (r < 0)
+            return r;
+        f->go = r;
+        r = RADICAL_FENCE_CREATE_THREAD("radical_fence", radical_fence_helper, RADICAL_FENCE_PRIORITY, 0x4000, 0,
+                                        SCE_KERNEL_CPU_MASK_USER_0 << c, NULL);
+        if (r < 0)
+            return r;
+        f->thread = r;
+        r = sceKernelStartThread(f->thread, sizeof(c), &c);
+        if (r < 0)
+            return r;
+    }
+    return 0;
+}
+
+/* The release on every user core and the acquire here. 0, or the kernel's error code (a negative value) if a
+ * helper didn't answer within timeout_us, in which case nothing is ordered. */
+static int radical_fence_cores(SceUInt timeout_us)
+{
+    int c, r;
+    SceUInt timeout = timeout_us;
+    for (c = 0; c < RADICAL_FENCE_CORES; c++) {
+        radical_fence[c].asked++;
+        r = sceKernelSignalSema(radical_fence[c].go, 1);
+        if (r < 0)
+            return r;
+    }
+    r = sceKernelWaitSema(radical_fence_done, RADICAL_FENCE_CORES, &timeout);
+    if (r < 0)
+        return r;
+    /* Each helper bumped its counter before it signalled; the semaphore isn't what orders it, so wait for the store
+     * itself to be seen (no time in practice). */
+    for (c = 0; c < RADICAL_FENCE_CORES; c++) {
+        SceUInt64 t0 = sceKernelGetProcessTimeWide();
+        while (radical_fence[c].seen != radical_fence[c].asked)
+            if (sceKernelGetProcessTimeWide() - t0 > timeout_us)
+                return (int)0x80028005;  /* SCE_KERNEL_ERROR_WAIT_TIMEOUT */
+    }
+    __asm__ volatile("dmb ish" ::: "memory");
+    return 0;
+}
+
+#endif

@@ -102,8 +102,9 @@ EOF
 )
 DATA_DIR=${DATA_DIR%$'\r'}  # Windows Python ends its line with CR LF
 [[ "$TITLE" =~ ^[A-Z]{4}[0-9]{5}$ ]] || { echo "$VPK's param.sfo has no TITLE_ID of four capital letters and five digits" >&2; exit 1; }
-[[ "$DATA_DIR" =~ ^ux0:[A-Za-z0-9_./-]+$ ]] && [[ ! "$DATA_DIR" =~ (^|/)\.\.(/|$) ]] ||
-  { echo "radical-game.txt's data '$DATA_DIR' is not a ux0: folder" >&2; exit 1; }
+# Inside ux0:radical-data, as pack.py requires (a safe eboot can't open ux0:app; ux0:data is per instance here).
+[[ "$DATA_DIR" =~ ^ux0:radical-data/[A-Za-z0-9_./-]+$ ]] && [[ ! "$DATA_DIR" =~ (^|/)\.\.(/|$) ]] ||
+  { echo "radical-game.txt's data '$DATA_DIR' is not a folder inside ux0:radical-data" >&2; exit 1; }
 DATA_HOST=/opt/vita3k/data/Vita3K/ux0/${DATA_DIR#ux0:}
 
 # ---- From here on we hold vita3k-$N ----
