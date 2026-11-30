@@ -10,6 +10,7 @@
 #include <dxgi1_2.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -270,6 +271,7 @@ public:
     bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
     uint64_t insert_fence() override;
     bool fence_done(uint64_t fence) override;
+    bool wait_fence(uint64_t fence) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
@@ -649,6 +651,17 @@ bool D3D11Device::fence_done(uint64_t fence) {
     }
     fences_.erase(fences_.begin(), fences_.begin() + ptrdiff_t(k));
     return fence <= done_fence_;
+}
+
+bool D3D11Device::wait_fence(uint64_t fence) {
+    if (fence_done(fence)) return true;
+    ctx_->Flush();  // the queries reach the GPU
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!fence_done(fence)) {
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) return false;
+        Sleep(0);
+    }
+    return true;
 }
 
 std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* blob, size_t size, const ProgramLayout*) {

@@ -21,8 +21,10 @@
 //              every kind (palette, gray 1-16 bit, gray+alpha, RGB, RGBA, tRNS, Adam7)
 //   mesh       the native Mesh: channels, formats, sharing, bounds, submeshes, Clear,
 //              UploadMeshData (called directly: the game's metadata has no Mesh getters)
-//   atlas      the repacked atlases (with --atlas): every rect of every pack drawn from the pack
-//              and from its page through the device, compared (render/atlas_check.cpp)
+//   texture-pack  the texture pack (with --texture-pack): every frame of every source drawn from
+//              the source and from its page through the device, compared (render/texture_pack_check.cpp)
+//   texture-pack-synthetic  texture packs on a pack this probe makes: stand-ins, mapping, fallbacks,
+//              residency and the checks, on synthetic sources (player/probe_texture_pack.cpp)
 #ifdef _WIN32
 #include <windows.h>
 #include <d3dcommon.h>
@@ -50,12 +52,12 @@
 #include "player/player.h"
 #include "player/report.h"
 #include "player/test_calls.h"
-#include "render/atlas.h"
 #include "render/dxbc_scan.h"
 #include "render/geometry_pool.h"
 #include "render/image.h"
 #include "render/material.h"
 #include "render/renderer.h"
+#include "render/texture_pack.h"
 #include "render/objects.h"
 #include "scripting/managed.h"
 
@@ -1080,42 +1082,57 @@ void probe_testcalls() {
           "sandbox: this run's persistentDataPath and PlayerPrefs share the temp cache's sandbox");
 }
 
-// The repacked atlases (render/atlas.h): every rect of every pack drawn from the pack and from its
-// page, compared. Needs --atlas. RADICAL_ATLAS_CHECK_PACKS=n checks the first n packs only.
-void probe_atlas() {
-    if (!render::atlas::active()) {
-        check(false, "atlas: needs --atlas <folder>");
+// The texture pack (render/texture_pack.h): every frame of every source drawn from the source and
+// from its page, compared. Needs --texture-pack. RADICAL_TEXTURE_PACK_CHECK_SOURCES=n checks the
+// first n sources only; RADICAL_TEXTURE_PACK_CHECK_SHADER names the shader (default Hidden/BlitCopy).
+void probe_texture_pack() {
+    if (!render::texture_pack::active()) {
+        check(false, "texture-pack: needs --texture-pack <manifest>");
         return;
     }
     int limit = 0;
-    if (const char* e = std::getenv("RADICAL_ATLAS_CHECK_PACKS")) limit = std::atoi(e);
-    std::vector<render::atlas::CheckResult> results = render::atlas::check_draws(limit);
-    check(!results.empty(), "atlas: the check ran (%zu pack x variant passes)", results.size());
+    if (const char* e = std::getenv("RADICAL_TEXTURE_PACK_CHECK_SOURCES")) limit = std::atoi(e);
+    const char* shader = std::getenv("RADICAL_TEXTURE_PACK_CHECK_SHADER");
+    std::vector<render::texture_pack::CheckResult> results = render::texture_pack::check_draws(limit, 4096, shader ? shader : "");
+    const size_t wanted = size_t(limit > 0 ? std::min<size_t>(size_t(limit), render::texture_pack::manifest().sources.size())
+                                           : render::texture_pack::manifest().sources.size());
+    check(!results.empty(), "texture-pack: the check ran (%zu source x variant passes for %zu sources)", results.size(), wanted);
     for (const auto& r : results) {
+        if (r.failed && r.frames == 0) {
+            check(false, "texture-pack: source %d %s: %s", r.source, r.variant.c_str(), r.why.c_str());
+            continue;
+        }
         // Quads at 1:1 sample texel centres: they must match exactly. Scaled and rotated ones sample
         // anywhere in a texel; their figures are reported.
-        const bool exact = std::strncmp(r.variant, "1:1", 3) == 0;
+        const bool exact = r.variant.compare(0, 3, "1:1") == 0;
         const bool ok = !r.failed && r.pixels_drawn > 0 && (!exact || r.pixels_differing == 0);
-        check(ok, "atlas: pack %d %-16s %5d rects (%d too big), %lld pixels drawn, %lld differ (max %d per channel)%s", r.pack,
-              r.variant, r.rects, r.skipped, r.pixels_drawn, r.pixels_differing, r.max_channel_difference,
-              exact ? "" : " [reported, not required]");
+        check(ok, "texture-pack: source %d %-16s %5d frames (%d too big), %lld pixels drawn, %lld differ (max %d per channel)%s%s",
+              r.source, r.variant.c_str(), r.frames, r.skipped, r.pixels_drawn, r.pixels_differing, r.max_channel_difference,
+              exact ? "" : " [reported, not required]", r.failed ? (" -- " + r.why).c_str() : "");
     }
-    render::atlas::log_run_end();
+    render::texture_pack::log_run_end();
 }
+
+// For probes in other files (player/probe_texture_pack.cpp).
+void probe_check(bool ok, const std::string& line) { check(ok, "%s", line.c_str()); }
+void probe_info(const std::string& line) { info("%s", line.c_str()); }
+void probe_texture_pack_synthetic();
 
 int run_probes(const std::string& names) {
     const std::pair<const char*, std::function<void()>> all[] = {
         {"scene", probe_scene}, {"find", probe_find}, {"resources", probe_resources},
         {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input},
         {"testcalls", probe_testcalls}, {"mesh", probe_mesh}, {"batching", probe_batching}, {"png", probe_png},
-        {"atlas", probe_atlas}};
+        {"texture-pack", probe_texture_pack}, {"texture-pack-synthetic", probe_texture_pack_synthetic}};
     std::vector<std::string> wanted;
     std::stringstream ss(names);
     for (std::string n; std::getline(ss, n, ',');) wanted.push_back(n);
     for (const auto& p : all) {
         bool run = false;
-        // "all" leaves out atlas, which needs --atlas and a few minutes.
-        for (const std::string& w : wanted) run |= (w == "all" && std::strcmp(p.first, "atlas") != 0) || w == p.first;
+        // "all" leaves out the texture pack's probes: texture-pack needs --texture-pack and a few minutes, and the
+        // synthetic one opens packs of its own.
+        const bool optional = std::strncmp(p.first, "texture-pack", 12) == 0;
+        for (const std::string& w : wanted) run |= (w == "all" && !optional) || w == p.first;
         if (!run) continue;
         RLOG("probe", "--- %s", p.first);
         report::note_probe(std::string("--- ") + p.first);

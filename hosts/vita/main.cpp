@@ -6,10 +6,11 @@
 //   load      the asset database on the game's _Data folder (globalgamemanagers and its files)
 //   shaders   Unlit/NormalShader, ColorTransformShader, CRTShader and Hidden/BlitCopy, each pass
 //             compiled from its Cg port to GXP (SceShaccCg) and bound by the game's reflection
-//   pages     when ux0:radical-data/atlas holds tools/vita-pack's output: the repacked atlas
-//             (render/atlas.h) on GXM. Pack 0 becomes a stand-in, and each of its rects that fits a
-//             1024x1024 target is drawn as a T2D frame quad from its RGBA 4444 page and from the
-//             pack uploaded as RGBA 4444, in every flip and shift, and compared (atlas_check.cpp)
+//   texture-pack  when ux0:radical-data/texture-pack holds a texture pack (manifest.bin and its
+//             pages, tools/texture-pack/stage.sh): texture substitution (render/texture_pack.h) on
+//             GXM. Source 0 becomes a stand-in, and each of its frames that fits a 1024x1024 target
+//             is drawn as a quad from its page and from the source (uploaded as RGBA 4444 when the
+//             pages are), in every flip and shift, and compared (texture_pack_check.cpp)
 //   atlas     the TextAsset texturepack/texturepack0 decoded with Texture2D::load_image
 //   scene     a T2D-like frame: sprites of the atlas page as quad meshes queued with
 //             Graphics.DrawMesh semantics (batched) and ColorTransform fills, rendered by a
@@ -51,7 +52,7 @@
 #include "gfx/gxm/gxm.h"
 #include "input/input.h"
 #include "player/player.h"
-#include "render/atlas.h"
+#include "render/texture_pack.h"
 #include "render/image.h"
 #include "render/material.h"
 #include "render/objects.h"
@@ -82,7 +83,7 @@ namespace {
 const char* const kData = "ux0:radical-data/t2d/Data";
 const char* const kSchemas = "ux0:radical-data/typetrees";
 const std::string kOut = "ux0:data/radical-engine";
-const std::string kAtlas = "ux0:radical-data/atlas";  // tools/vita-pack/pack.py output, staged by hand
+const std::string kTexturePack = "ux0:radical-data/texture-pack";  // tools/texture-pack/stage.sh
 constexpr int kFrames = 600;
 constexpr int kSprites = 240;
 constexpr double kHoldSeconds = 40;  // the run lasts at least this long (tools/vita-engine/emu.sh shots)
@@ -580,36 +581,39 @@ void probe_touch() {
     check(bad.empty() && input::touch_supported(), "multi-touch phases and the simulated mouse" + list);
 }
 
-// An exception nothing caught: say what it was before the abort.
-// The repacked atlas's pages through GXM (render/atlas.h), if they are staged.
-void probe_pages() {
-    std::FILE* f = std::fopen((kAtlas + "/atlas.bin").c_str(), "rb");
+// Texture substitution through GXM (render/texture_pack.h), if a texture pack is staged.
+void probe_texture_pack() {
+    const std::string manifest = kTexturePack + "/manifest.bin";
+    std::FILE* f = std::fopen(manifest.c_str(), "rb");
     if (!f) {
-        RLOG("probe", "pages: no %s/atlas.bin; skipped", kAtlas.c_str());
+        RLOG("probe", "texture-pack: no %s; skipped", manifest.c_str());
         return;
     }
     std::fclose(f);
-    if (!atlas::open(kAtlas, 0)) {
-        check(false, "pages: the manifest opens");
+    if (!texture_pack::open(manifest, 0)) {
+        check(false, "texture-pack: the manifest opens");
         return;
     }
-    log_memory("pages: before");
+    log_memory("texture-pack: before");
     const double t0 = platform::now();
-    std::vector<atlas::CheckResult> results = atlas::check_draws(1, 1024);
-    check(!results.empty(), "pages: the check ran (" + std::to_string(results.size()) + " variants)");
-    for (const atlas::CheckResult& r : results) {
-        const bool exact = std::strncmp(r.variant, "1:1", 3) == 0;
-        char line[256];
-        std::snprintf(line, sizeof line, "pages: pack %d %s, %d rects (%d too big), %lld pixels drawn, %lld differ (max %d)%s",
-                      r.pack, r.variant, r.rects, r.skipped, r.pixels_drawn, r.pixels_differing, r.max_channel_difference,
-                      exact ? "" : " [reported, not required]");
+    std::vector<texture_pack::CheckResult> results = texture_pack::check_draws(1, 1024, "");
+    check(!results.empty(), "texture-pack: the check ran (" + std::to_string(results.size()) + " variants)");
+    for (const texture_pack::CheckResult& r : results) {
+        const bool exact = r.variant.compare(0, 3, "1:1") == 0;
+        char line[320];
+        std::snprintf(line, sizeof line,
+                      "texture-pack: source %d %s, %d frames (%d too big), %lld pixels drawn, %lld differ (max %d)%s%s%s",
+                      r.source, r.variant.c_str(), r.frames, r.skipped, r.pixels_drawn, r.pixels_differing,
+                      r.max_channel_difference, exact ? "" : " [reported, not required]", r.failed ? " -- " : "", r.why.c_str());
         check(!r.failed && r.pixels_drawn > 0 && (!exact || r.pixels_differing == 0), line);
     }
-    RLOG("probe", "pages: checked in %.1f s", platform::now() - t0);
-    atlas::log_run_end();
-    log_memory("pages: after");
+    RLOG("probe", "texture-pack: checked in %.1f s", platform::now() - t0);
+    texture_pack::log_run_end();
+    texture_pack::close();
+    log_memory("texture-pack: after");
 }
 
+// An exception nothing caught: say what it was before the abort.
 void on_terminate() {
     std::exception_ptr e = std::current_exception();
     try {
@@ -680,9 +684,9 @@ int main() {
         check(programs, std::string(m ? m->name : "?") + ": GXP programs for pass 0");
     }
     RLOG("host", "shaders and materials in %.1f ms", shader_ms);
-    // Before the atlas below: the check decodes pack 0 too, and two 4096x4096 decodes in one run
+    // Before the atlas below: the check decodes source 0 too, and two 4096x4096 decodes in one run
     // don't both find 128 MiB of contiguous C heap.
-    probe_pages();
+    probe_texture_pack();
 
     // --- atlas ---
     serialize::AssetDatabase& db = assets::db();

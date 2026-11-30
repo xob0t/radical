@@ -10,5 +10,6 @@ target_sources(radical_runtime PRIVATE
   runtime/bindings/resources.cpp
   runtime/bindings/prefs.cpp
   runtime/player/probe.cpp
+  runtime/player/probe_texture_pack.cpp
 )
 target_link_libraries(radical_runtime PUBLIC radical_serialize)

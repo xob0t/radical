@@ -4,12 +4,12 @@
 #include <unordered_set>
 
 #include "assets/assets.h"
-#include "render/atlas.h"
 #include "core/log.h"
 #include "render/formats.h"
 #include "render/image.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/texture_pack.h"
 #include "scripting/managed.h"
 
 namespace radical::render {
@@ -59,10 +59,14 @@ int mip_levels(int w, int h) {
 
 // --- Texture2D ---------------------------------------------------------------------------
 
-Texture2D::~Texture2D() { forget_texture(this); }
+Texture2D::~Texture2D() {
+    if (pack_source >= 0) texture_pack::stand_in_gone(this);
+    forget_texture(this);
+}
 
 void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
-    atlas_pack = -1;
+    if (pack_source >= 0) texture_pack::stand_in_gone(this);
+    pack_source = -1;
     width = std::max(1, w);
     height = std::max(1, h);
     mip_count = mips ? mip_levels(width, height) : 1;
@@ -75,14 +79,24 @@ void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
 }
 
 bool Texture2D::load_image(const uint8_t* data, size_t size, bool mark_non_readable) {
-    atlas_pack = -1;
     int w = 0, h = 0;
-    // Unity's rows run bottom first; image files top first.
-    if (!image::decode(data, size, pixels, w, h, true)) return false;
-    bool mips = mip_count > 1;
+    std::vector<uint8_t> decoded;
+    // Unity's rows run bottom first; image files top first. A failed decode leaves the texture
+    // as it was, a texture pack's stand-in included.
+    if (!image::decode(data, size, decoded, w, h, true)) return false;
+    if (pack_source >= 0) texture_pack::stand_in_gone(this);
+    pack_source = -1;
+    set_loaded_image(w, h, std::move(decoded));
+    if (mark_non_readable) apply(true, true);
+    return true;
+}
+
+void Texture2D::set_loaded_image(int w, int h, std::vector<uint8_t> rgba) {
+    const bool mips = mip_count > 1;
     width = w;
     height = h;
     mip_count = mips ? mip_levels(w, h) : 1;
+    pixels = std::move(rgba);
     pixel_format = gfx::Format::RGBA8;
     pixels_have_mips = false;
     texture_format = fmt::tex::RGBA32;
@@ -90,12 +104,10 @@ bool Texture2D::load_image(const uint8_t* data, size_t size, bool mark_non_reada
     tex.reset();
     dirty = true;
     readable = true;
-    if (mark_non_readable) apply(true, true);
-    return true;
 }
 
 void Texture2D::apply(bool update_mips, bool make_non_readable) {
-    if (atlas_pack >= 0) {  // a repacked atlas's stand-in has no pixels to upload (render/atlas.h)
+    if (pack_source >= 0) {  // a texture pack's stand-in has no pixels to upload (render/texture_pack.h)
         if (make_non_readable) readable = false;
         return;
     }
@@ -135,7 +147,7 @@ void Texture2D::load_source() {
 }
 
 gfx::Texture* Texture2D::gpu() {
-    if (atlas_pack >= 0) atlas::materialize(this);
+    if (pack_source >= 0) texture_pack::materialize(this);
     if (source && !source_loaded) load_source();
     if (!dirty) return tex.get();
     dirty = false;

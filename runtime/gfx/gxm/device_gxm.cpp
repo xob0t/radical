@@ -432,6 +432,8 @@ public:
     bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
     uint64_t insert_fence() override;
     bool fence_done(uint64_t fence) override;
+    bool wait_fence(uint64_t fence) override;
+    uint64_t release_fence(Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
@@ -1219,6 +1221,23 @@ bool GxmDevice::fence_done(uint64_t fence) {
     if (done > ended_scenes_) done -= uint64_t(1) << 32;
     if (done > done_scene_) done_scene_ = done;
     return fence <= done_scene_;
+}
+
+bool GxmDevice::wait_fence(uint64_t fence) {
+    if (fence_done(fence)) return true;
+    // The scene in progress isn't waited for: ending it here would lose its depth (GXM keeps
+    // colour across scenes, not depth).
+    if (fence > ended_scenes_) return false;
+    const double t0 = platform::now();
+    while (!fence_done(fence) && platform::now() - t0 < 5.0) sceKernelDelayThread(100);
+    g_gpu_wait += platform::now() - t0;
+    return fence_done(fence);
+}
+
+uint64_t GxmDevice::release_fence(Texture* t) {
+    // ~GxmTexture retires its memory to the scene that last used it.
+    auto* g = static_cast<GxmTexture*>(t);
+    return g && g->last_use ? g->last_use : 1;
 }
 
 // --- programs --------------------------------------------------------------------------------

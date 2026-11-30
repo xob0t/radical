@@ -22,8 +22,9 @@ FetchContent_MakeAvailable(wuffs)  # a single C file: nothing to build on its ow
 
 target_sources(radical_runtime PRIVATE
   runtime/gfx/device.cpp
-  runtime/render/atlas.cpp
-  runtime/render/atlas_check.cpp
+  runtime/render/texture_pack.cpp
+  runtime/render/texture_pack_check.cpp
+  runtime/render/texture_pack_manifest.cpp
   runtime/render/dxbc_scan.cpp
   runtime/render/formats.cpp
   runtime/render/geometry_pool.cpp

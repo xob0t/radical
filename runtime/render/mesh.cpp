@@ -8,10 +8,10 @@
 
 #include "assets/assets.h"
 #include "core/log.h"
-#include "render/atlas.h"
 #include "render/geometry_pool.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/texture_pack.h"
 
 namespace radical::render {
 
@@ -362,8 +362,14 @@ MeshBlobStats mesh_blob_stats() {
 
 // --- Mesh: storage -------------------------------------------------------------------------------
 
+namespace {
+uint64_t g_mesh_revisions = 0;
+}
+
+uint64_t Mesh::next_revision() { return ++g_mesh_revisions; }
+
 Mesh::~Mesh() {
-    atlas::forget_mesh(this);
+    texture_pack::forget_mesh(this);
     MeshBlob* all[kChannels];
     gather(all);
     for (MeshBlob* b : all) unref(b);
@@ -447,6 +453,7 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
         RWARN("mesh", "'%s': channel %d not set: the mesh isn't readable", name.c_str(), ch);
         return;
     }
+    changed();
     MeshBlob* all[kChannels];
     gather(all);
     if (count <= 0) {
@@ -515,6 +522,7 @@ bool Mesh::get_channel(int ch, gfx::AttribFormat format, int dim, std::vector<ui
 void Mesh::set_submesh_count(int n) {
     n = std::clamp(n, 0, 0xffff);
     if (n == submesh_count_) return;
+    changed();
     for (int i = n; i < submesh_count_; i++) unref(sub(i)->indices);
     if (n == 0) sub0_ = SubMesh();
     if (n > 1) {
@@ -533,6 +541,7 @@ void Mesh::set_indices(int submesh, int topology, const uint32_t* idx, int count
         RWARN("mesh", "'%s': indices not set: the mesh isn't readable", name.c_str());
         return;
     }
+    changed();
     bool fits16 = true;
     for (int i = 0; i < count; i++) {
         if (int64_t(idx[i]) + base_vertex >= vertex_count_ || int64_t(idx[i]) + base_vertex < 0) {
@@ -599,6 +608,7 @@ void Mesh::recalculate_bounds() {
         RWARN("mesh", "'%s': bounds not recalculated: the mesh isn't readable", name.c_str());
         return;
     }
+    changed();
     if (extra_) extra_->submesh_bounds.clear();  // they follow from the data again
     const MeshBlob* pos = channel(0);
     if (!submesh_count_) {
@@ -666,6 +676,7 @@ void Mesh::recalculate_normals() {
 }
 
 void Mesh::clear(bool keep_layout) {
+    changed();
     MeshBlob* all[kChannels];
     gather(all);
     for (MeshBlob*& b : all) {

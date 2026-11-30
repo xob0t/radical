@@ -239,6 +239,12 @@ public:
     // sceGxm: notifications.)
     virtual uint64_t insert_fence() = 0;
     virtual bool fence_done(uint64_t fence) = 0;
+    // Waits until fence_done(fence); false if it can't (a fence the device hasn't submitted and
+    // can't submit without breaking the work in progress, or a GPU that doesn't finish).
+    virtual bool wait_fence(uint64_t fence) { return fence_done(fence); }
+    // The fence after which a texture destroyed now has given its memory back: once the GPU is
+    // done with what has used it.
+    virtual uint64_t release_fence(Texture* t) { return insert_fence(); }
     // A platform program blob (DXBC for D3D11, GXP for sceGxm) and the names behind its slots
     // (may be null for programs that bind nothing by name). Null if the device rejects it.
     virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size,
