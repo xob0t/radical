@@ -339,12 +339,16 @@ static GC_bool radical_stop_all(int *suspended)
  * with; and libil2cpp's mark-stack-empty proc (wrapped). Only a stop's edges are recorded: GC_push_roots also runs in
  * the steps between stops, with the world going, and those are left alone. */
 #include "vita_gc_profile.h"
-#define RADICAL_GC_PROFILE_KEPT 512
 static int radical_prof_mode;
 static int radical_prof_open;                  /* a stop is being recorded */
 static SceUInt64 radical_prof_t;               /* the last edge */
-static unsigned radical_prof_n;                /* stops recorded, at most RADICAL_GC_PROFILE_KEPT */
+static unsigned radical_prof_n;                /* stops kept, at most RADICAL_GC_PROFILE_KEPT */
 static RadicalGcStopProfile radical_prof[RADICAL_GC_PROFILE_KEPT];
+static RadicalGcStopProfile radical_prof_spare; /* the stop being recorded once the list is full */
+static RadicalGcStopProfile *radical_prof_rec; /* the stop being recorded */
+static RadicalGcProfileSummary radical_prof_sum;
+static size_t radical_prof_stack_at_start;     /* GC_mark_stack_size at the stop's start */
+static GC_bool radical_prof_small_at_start;    /* GC_mark_stack_too_small at the stop's start */
 static GC_push_other_roots_proc radical_prof_prev_push_other_roots;
 static GC_mark_stack_empty_proc radical_prof_prev_mark_stack_empty;
 
@@ -366,9 +370,19 @@ int radical_gc_profile_get(unsigned i, RadicalGcStopProfile *out)
     return 1;
 }
 
+void radical_gc_profile_summary(RadicalGcProfileSummary *out)
+{
+    *out = radical_prof_sum;
+}
+
+static unsigned radical_prof_total_us(const RadicalGcStopProfile *r)
+{
+    return r->suspend_us + r->fence_us + r->dirty_us + r->roots_us + r->stacks_us + r->rest_us + r->resume_us;
+}
+
 static RadicalGcStopProfile *radical_prof_cur(void)
 {
-    return radical_prof_open ? &radical_prof[radical_prof_n - 1] : NULL;
+    return radical_prof_open ? radical_prof_rec : NULL;
 }
 
 /* Adds the time since the last edge to *field, and makes now the last edge. */
@@ -416,7 +430,7 @@ static struct GC_ms_entry *radical_prof_mark_stack_empty(struct GC_ms_entry *top
 static void radical_prof_begin(SceUInt64 t0)
 {
     RadicalGcStopProfile *r;
-    if (!radical_prof_mode || radical_prof_n >= RADICAL_GC_PROFILE_KEPT)
+    if (!radical_prof_mode)
         return;
     if (GC_push_other_roots != radical_prof_push_other_roots) {
         radical_prof_prev_push_other_roots = GC_push_other_roots;
@@ -426,10 +440,41 @@ static void radical_prof_begin(SceUInt64 t0)
         radical_prof_prev_mark_stack_empty = GC_on_mark_stack_empty;
         GC_on_mark_stack_empty = radical_prof_mark_stack_empty;
     }
-    r = &radical_prof[radical_prof_n++];
+    r = radical_prof_n < RADICAL_GC_PROFILE_KEPT ? &radical_prof[radical_prof_n++] : &radical_prof_spare;
     memset(r, 0, sizeof(*r));
     r->at_us = t0;
+    radical_prof_rec = r;
+    radical_prof_stack_at_start = GC_mark_stack_size;
+    radical_prof_small_at_start = GC_mark_stack_too_small;
     radical_prof_open = 1;
+}
+
+/* At a stop's end: its record added to the run's summary. */
+static void radical_prof_close(void)
+{
+    const RadicalGcStopProfile *r = radical_prof_rec;
+    RadicalGcProfileSummary *s = &radical_prof_sum;
+    const unsigned total = radical_prof_total_us(r);
+    s->stops++;
+    if (r != &radical_prof_spare)
+        s->kept++;
+    s->suspend_us += r->suspend_us;
+    s->fence_us += r->fence_us;
+    s->dirty_us += r->dirty_us;
+    s->roots_us += r->roots_us;
+    s->stacks_us += r->stacks_us;
+    s->rest_us += r->rest_us;
+    s->ephemeron_us += r->ephemeron_us;
+    s->resume_us += r->resume_us;
+    if (r->flags & RADICAL_GC_PROFILE_FINISHED)
+        s->finished++;
+    if (r->flags & RADICAL_GC_PROFILE_STACK_GREW)
+        s->stack_grew++;
+    if (total >= radical_prof_total_us(&s->worst)) {
+        s->worst = *r;
+        s->worst_index = s->stops - 1;
+    }
+    radical_prof_open = 0;
 }
 
 /* At GC_start_world's start: the rest of the mark, and what the stop did. */
@@ -444,8 +489,12 @@ static void radical_prof_end_mark(void)
         r->flags |= RADICAL_GC_PROFILE_FINISHED;
     if (GC_is_full_gc)
         r->flags |= RADICAL_GC_PROFILE_FULL;
-    if (GC_mark_stack_too_small)
-        r->flags |= RADICAL_GC_PROFILE_OVERFLOW;
+    /* Not an overflow count. Boehm sets GC_mark_stack_too_small on an overflow, but also when the dirty pages' rescan
+     * nears the stack's end without overflowing, and clears it when it grows the stack, which it may do within the
+     * same stop. What is recorded is what can be read for sure: the stack grew during the stop, or the stop left it
+     * asking to grow. */
+    if (GC_mark_stack_size != radical_prof_stack_at_start || (GC_mark_stack_too_small && !radical_prof_small_at_start))
+        r->flags |= RADICAL_GC_PROFILE_STACK_GREW;
 #   if !defined(GC_DISABLE_INCREMENTAL)
     r->dirty_pages = (unsigned)GC_n_rescuing_pages;
 #   endif
@@ -476,7 +525,7 @@ GC_INNER void GC_stop_world(void)
         if (ok) {
             if (radical_prof_open) {
                 radical_prof_t = attempt_t0;
-                radical_prof_lap(&radical_prof[radical_prof_n - 1].suspend_us);
+                radical_prof_lap(&radical_prof_rec->suspend_us);
             }
             if (suspended > 0) {
                 SceUInt64 f0 = sceKernelGetProcessTimeWide(), fdt;
@@ -488,7 +537,7 @@ GC_INNER void GC_stop_world(void)
                 }
                 fdt = sceKernelGetProcessTimeWide() - f0;
                 if (radical_prof_open)
-                    radical_prof_lap(&radical_prof[radical_prof_n - 1].fence_us);
+                    radical_prof_lap(&radical_prof_rec->fence_us);
                 radical_fence_count++;
                 radical_fence_us_total += fdt;
                 if (fdt > radical_fence_us_max)
@@ -523,8 +572,8 @@ GC_INNER void GC_start_world(void)
     radical_prof_end_mark();
     radical_resume_all();
     if (radical_prof_open) {
-        radical_prof_lap(&radical_prof[radical_prof_n - 1].resume_us);
-        radical_prof_open = 0;
+        radical_prof_lap(&radical_prof_rec->resume_us);
+        radical_prof_close();
     }
     {
         SceUInt64 dt = sceKernelGetProcessTimeWide() - radical_world_t0;
@@ -548,7 +597,7 @@ GC_INNER void GC_push_all_stacks(void)
         GC_thr_init();
     if (radical_prof_open) {
         radical_prof_drain();
-        radical_prof_lap(&radical_prof[radical_prof_n - 1].roots_us);
+        radical_prof_lap(&radical_prof_rec->roots_us);
     }
     for (i = 0; i < THREAD_TABLE_SZ; i++) {
         for (p = GC_threads[i]; p != 0; p = p->next) {
@@ -578,7 +627,7 @@ GC_INNER void GC_push_all_stacks(void)
     GC_total_stacksize = total_size;
     if (radical_prof_open) {
         radical_prof_drain();
-        radical_prof_lap(&radical_prof[radical_prof_n - 1].stacks_us);
+        radical_prof_lap(&radical_prof_rec->stacks_us);
     }
 }
 

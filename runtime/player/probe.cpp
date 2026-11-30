@@ -29,6 +29,9 @@
 //   texture-pack-synthetic  texture packs on a pack this probe makes: stand-ins, mapping, fallbacks,
 //              residency and the checks, on synthetic sources (player/probe_texture_pack.cpp)
 //   programs   the game's shader programs by SHA-256, for texture packs' pass declarations (programs.tsv)
+//   wrappers   native objects' managed wrappers (scripting/managed.cpp): kept through incremental marking by their
+//              table slots alone, one wrapper, slot and handle when threads return or bind an object at once,
+//              rebinds, destruction, a full table (player/probe_wrappers.cpp)
 #ifdef _WIN32
 #include <windows.h>
 #include <d3dcommon.h>
@@ -1292,6 +1295,7 @@ void probe_programs() {
 void probe_check(bool ok, const std::string& line) { check(ok, "%s", line.c_str()); }
 void probe_info(const std::string& line) { info("%s", line.c_str()); }
 void probe_texture_pack_synthetic();
+void probe_wrappers();
 
 int run_probes(const std::string& names) {
     const std::pair<const char*, std::function<void()>> all[] = {
@@ -1299,7 +1303,7 @@ int run_probes(const std::string& names) {
         {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input},
         {"testcalls", probe_testcalls}, {"mesh", probe_mesh}, {"batching", probe_batching}, {"png", probe_png},
         {"texture-pack", probe_texture_pack}, {"texture-pack-synthetic", probe_texture_pack_synthetic},
-        {"programs", probe_programs}};
+        {"programs", probe_programs}, {"wrappers", probe_wrappers}};
     std::vector<std::string> wanted;
     std::stringstream ss(names);
     for (std::string n; std::getline(ss, n, ',');) wanted.push_back(n);

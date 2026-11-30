@@ -162,6 +162,12 @@ enum Il2CppTypeEnum : int {
     X(int64_t, il2cpp_gc_get_used_size, (), false)                                                   \
     /* runtime/scripting/managed: the table that keeps wrappers alive */                            \
     X(void*, il2cpp_gc_alloc_fixed, (size_t size), true)                                             \
+    /* runtime/player/probe_wrappers: collections and attached threads */                           \
+    X(void, il2cpp_gc_collect, (int max_generations), false)                                         \
+    X(void, il2cpp_gc_start_incremental_collection, (), false)                                       \
+    X(void, il2cpp_gc_set_max_time_slice_ns, (int64_t ns), false)                                    \
+    X(Il2CppThread*, il2cpp_thread_attach, (Il2CppDomain * domain), false)                           \
+    X(void, il2cpp_thread_detach, (Il2CppThread * thread), false)                                    \
     /* runtime/scripting/gc: the incremental GC's slice at a frame's end */                         \
     X(bool, il2cpp_gc_is_incremental, (), false)                                                     \
     X(int32_t, il2cpp_gc_collect_a_little, (), false)                                                \

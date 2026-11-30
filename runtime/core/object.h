@@ -5,6 +5,7 @@
 // Everything else goes through icalls, so the layout is otherwise ours.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -46,6 +47,12 @@ enum class ClassID : int32_t {
 
 const char* class_id_name(ClassID id);
 
+class Object;
+// Called by ~Object first, while the object is still whole as an Object (scripting/managed.cpp sets it, to release
+// the object's managed wrapper).
+using ObjectDestroyHook = void (*)(Object*);
+void set_object_destroy_hook(ObjectDestroyHook hook);
+
 class GameObject;
 
 class Object {
@@ -65,11 +72,11 @@ public:
     // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
     Il2CppClass* managed_class = nullptr;
     // The managed wrapper's place in the table that keeps wrappers alive (scripting/managed.cpp, "Wrappers"), from 1;
-    // 0 until one is bound.
-    uint32_t wrapper_slot = 0;
+    // 0 until one is bound. Changed only under managed.cpp's lock; read without it.
+    std::atomic<uint32_t> wrapper_slot{0};
     // The GC handle icalls return the wrapper as (managed::return_object), or null until one is asked for. It is
-    // strong; it also keeps the wrapper alive if the table is full.
-    void* wrapper_handle = nullptr;
+    // strong; it also keeps the wrapper alive if the table is full. Changed only under managed.cpp's lock.
+    std::atomic<void*> wrapper_handle{nullptr};
 
     bool is_component() const;
 };
