@@ -70,6 +70,16 @@ bool valve_signed(const std::wstring& path, std::string& why) {
     return ok;
 }
 
+bool valve_steam_api(const std::wstring& path, std::string& why) {
+    size_t slash = path.find_last_of(L"\\/");
+    std::wstring name = slash == std::wstring::npos ? path : path.substr(slash + 1);
+    if (CompareStringOrdinal(name.c_str(), -1, L"steam_api64.dll", -1, TRUE) != CSTR_EQUAL) {
+        why = "not a steam_api64.dll (the file is named '" + narrow(name) + "')";
+        return false;
+    }
+    return valve_signed(path, why);
+}
+
 std::string sha256_file(const std::wstring& path) {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (f == INVALID_HANDLE_VALUE) return std::string();

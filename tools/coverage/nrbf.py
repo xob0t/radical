@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""A read-only reader for .NET BinaryFormatter files (MS-NRBF), for checking T2D's saves.
+"""A read-only reader for .NET BinaryFormatter files (MS-NRBF), for checking a game's saves.
 
-T2D saves Terminator_SaveSettings.dat (SettingsBlob) and Terminator_SaveStats.dat (StatsBlob)
-with BinaryFormatter. This reads such a file into plain Python values: classes become dicts of
+Unity games often save with BinaryFormatter. This reads such a file into plain Python values: classes become dicts of
 their members (plus "__class__"), arrays become lists, references are resolved. It implements
 the record types of the MS-NRBF specification that serialized classes of primitives, strings and
 arrays use; anything else stops with an error naming the record.

@@ -25,19 +25,17 @@ Status (2026-11-30):
 | `runtime/scripting/stubs_generic.cpp` | Icall thunks for targets without generated ones (see "Not done"), and a no-op icall trace (`trace.cpp` reads Win64 registers, so it is PC-only) |
 | `hosts/vita/main.cpp`, `vita.cmake` | The probe host and its VPK (title RDCL00010) |
 | `tools/vita-engine/build.sh` | Builds on green in `vitasdk/vitasdk` |
-| `tools/vita-engine/stage_data.sh` | Copies the user's T2D data and schemas to green |
 | `tools/vita-engine/emu.sh` | Runs the VPK on Vita3K under the instance lock and fetches the results |
 
 ## Repeat it
 
 ```
-bash tools/vita-engine/stage_data.sh        # once: T2D's _Data (no il2cpp_data, no Plugins) and the 6000.0.60f1/51f1 schemas
 bash tools/vita-engine/build.sh             # VPK, ELF and map in work/vita-engine/out
-bash tools/vita-engine/emu.sh               # results in work/vita-engine/emu/<run>/ (log.txt, PNGs, vita3k.log, shots)
+bash tools/vita-engine/emu.sh --data t2d    # results in work/vita-engine/emu/<run>/ (log.txt, PNGs, vita3k.log, shots)
 bash tools/vita-engine/emu.sh --keep-cache  # the same, reading GXP from the previous run's cache
 ```
 
-The data goes to green's `/opt/vita3k/data/Vita3K/ux0/radical-data/` (`ux0:radical-data` on every instance). That is outside any repository, and it is not copied with each run's `ux0:data`.
+The probes need a game's `_Data` (without `il2cpp_data` and `Plugins`) in `ux0:radical-data/<name>/Data`, and the type-tree schemas in `ux0:radical-data/typetrees`, on green: `/opt/vita3k/data/Vita3K/ux0/radical-data/`, outside any repository and not copied with each run's `ux0:data`. The game's port stages them from the user's own install, after its ownership check (T2D: `scripts/vita/stage_data.py` in t2d-radical). `emu.sh --data <name>` checks they are there. The probe host still reads `t2d` (`kData` in `hosts/vita/main.cpp`): a follow-up makes it a parameter.
 
 The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake`. The toolchain file sets `VITA`, and the root `CMakeLists.txt` then takes the Vita sources and `hosts/vita/vita.cmake`. FetchContent gets stb, Wuffs, libogg and libvorbis as it does on PC.
 
@@ -181,15 +179,7 @@ The T2D port's `T2D_CRT_FAST` CRT variant is in the Cg too. The game's own CRTSh
   - Two read-backs of the presented frame in a row agree (0 pixels differ).
   - Multi-touch phases and the simulated mouse, driven through the input module, because headless Vita3K has no touch input.
 
-I looked at every image:
-- **`frame0-screen.png`.** The 398x224 frame, scaled to 960x544 by point sampling.
-  - The rows of sprites show T2D's level art (blue-grey tiles, orange and yellow lights) on the 0.22 grey clear.
-  - The red fill is over the green one, as the sorting requires.
-  - It is the right way up, matching the PC render probe's `probe1-cam_rt.png`.
-- **`frame0-cam_rt.png`** is the same at 398x224.
-- **`crt-screen.png`** shows the scanlines and the RGB aperture mask, with the beam's softening.
-- **`formats-bc1.png`** is a smooth two-axis gradient: red to the right, green upward.
-- **Vita3K's own screenshots** (`shot1/2.png`) show the same frame on the display at 60 fps.
+The images of the last runs, and what each showed, are in the game's port (T2D: t2d-radical `docs/vita-engine.md`). Each step writes a PNG (`frame0-screen.png`, `frame0-cam_rt.png`, `crt-screen.png`, `formats-bc1.png`), and Vita3K's own screenshots (`shot1/2.png`) show the display.
 
 Input: the pad is joystick 1 "PS Vita" and the front panel is a touch screen. They are read every frame and changes are logged. Presses weren't driven in these runs; the headless `shot` mode has no key input.
 
@@ -208,34 +198,9 @@ Emulator artefacts, set by `emu.sh` in our instance's own config only:
 - **`finish()` also waits for the last scene's notification.** Vita3K's `sceGxmFinish` returns before its renderer thread has drawn.
 - **On a console** the extra scenes cost a tile load and store, and the GPU writes memory directly. Read-back is test tooling, never in a frame.
 
-## Measurements (Vita3K on green: dynarmic JIT on x86 with lavapipe, not console numbers)
+## Measurements
 
-| | |
-|---|---|
-| Binary | eboot.bin 1.49 MB, VPK 1.48 MB; `.text` 2.38 MB (the whole engine, with libvorbis, Wuffs and stb), `.bss` 0.32 MB |
-| Process start to `main` | 223 to 249 ms |
-| GXM device up | 62 ms; 600 ms on the first run, which loads SceShaccCg and compiles the two clear programs |
-| Asset database open (globalgamemanagers and its files) | 54 to 115 ms |
-| Four shaders with eight programs | 64 ms from the cache; about 1.2 s compiled |
-| Atlas page | 1.5 MB PNG read from resources.assets in 9 to 10 ms; decoded (Wuffs) in 560 to 690 ms; uploaded to CDRAM in 53 to 59 ms |
-| Frame CPU time, 240 sprites + 2 fills + blit, 600 frames | p50 2.17 to 2.31 ms, p90 2.43 to 2.52, p99 2.7 to 3.1 (one run's max 11.6) |
-| Pacing | frame interval p50 16.67 ms, p99 16.8 to 16.9 ms: 60.0 fps on the vblank; the rest of each frame waits in the display queue (p50 14.4 ms) |
-| Device draws per frame | 4: 1 batch of 240 sprites, 2 fills, 1 blit, plus the clears. GXM: 5 vertex and 4 fragment program variants, about 3.75 scenes a frame |
-| Audio | 48 kHz, 256-frame grain (5.3 ms); in about 38 s, 2,300 samples clamped to 16 bits from four clips at once |
-
-Memory, as the probe logs it:
-
-- **At start** the kernel has 64 MiB of user memory free beside the 192 MiB newlib heap the host reserves, plus 112 MiB of CDRAM and 26 MiB of phycont.
-- **GXM's fixed memory is 11.5 MiB:**
-  - three display buffers (6.4 MiB of CDRAM);
-  - the back buffer's depth (2.1 MiB);
-  - GXM's rings (2.6 MiB);
-  - the patcher (0.75 MiB);
-  - fixed geometry.
-- **The C heap** peaks at 69.3 MiB while the atlas page is decoded: the 64 MiB of RGBA plus the PNG and the loader. It falls to 5.6 to 7.2 MiB afterwards. The objects, the serialized files' metadata and the mixer are the rest.
-- **At the end, GXM uses:**
-  - CDRAM: 67.1 MiB in 80 MiB of blocks. That is the atlas page (64 MiB, one block), cam_rt and the probe targets, inside a 16 MiB heap block.
-  - LPDDR: 10.0 MiB in 12 MiB. That is the geometry pool's pages, the renderer's 4 + 1 MiB batch rings and the transient ring.
+What the probe log reports, on Vita3K on green (dynarmic JIT on x86 with lavapipe, so not console numbers): binary sizes, process start to `main`, GXM device start, asset database open, shader load from the cache and compiled, an atlas page's read, decode and upload, frame CPU time and pacing over 600 frames, device draws and GXM program variants per frame, audio clamping, and memory: kernel user memory, CDRAM and phycont at start, GXM's fixed memory, the C heap's peak and settled size, and CDRAM and LPDDR in use at the end. The figures from a game's data are in that game's port (T2D: t2d-radical `docs/vita-engine.md`).
 
 ## The memory plan for T2D
 

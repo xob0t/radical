@@ -7,9 +7,9 @@ using Mono.Cecil.Cil;
 
 // Whether one assembly's references into another bind: every type reference scoped to the other assembly, and every
 // member reference (field, method, generic method instance) whose declaring type is one of its types, must resolve,
-// by Cecil's rules (name, then the full signature, then the base types). For InControl's replacement
-// (tools/recovered/incontrol), which stands in for the recovered InControl under the same assembly and type names:
-// Assembly-CSharp's references were made against the shipped InControl and are bound to the replacement unchanged.
+// by Cecil's rules (name, then the full signature, then the base types). For a game pack's replacement assembly
+// (docs/game-pack.md), which stands in for a recovered one under the same assembly and type names: the game's
+// references were made against the shipped assembly and are bound to the replacement unchanged.
 //
 //   RecoveredRepairs bind <dll> <assembly name> <dir of that assembly>
 //
