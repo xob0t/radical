@@ -20,6 +20,8 @@ struct Counter {
     std::atomic<uint64_t> calls{0};
     std::atomic<uint64_t> total_ns{0}, self_ns{0};
     Counter* next = nullptr;
+    // The current frame's share (frame_end), kept on the main thread alone.
+    uint64_t frame_serial = 0, frame_calls = 0, frame_total_ns = 0, frame_self_ns = 0;
 };
 
 // Whether RADICAL_PROFILE was 1 at the first call (read once).
@@ -49,6 +51,11 @@ private:
 // the wall time since the profile started that no counter covered on the main thread. `when` names
 // the moment ("frame 0 end").
 void log(const char* when, int top = 40);
+// Called by the player at each frame's end with the frame's work time. A frame whose work took at
+// least RADICAL_PROFILE_SLOW_MS (default 50) gets its own breakdown in the log, the first 200 such
+// frames: the frame's time in timed scopes and outside them, and its counters by self time (at most
+// `top`). So a slow frame's icalls, asset loads and engine phases can be told from the game's code.
+void frame_end(int frame, double work_ms, int top = 12);
 // Writes every counter as a TSV (name, calls, total ms, self ms); false if it can't.
 bool write_tsv(const char* path);
 

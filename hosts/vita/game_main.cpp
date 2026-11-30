@@ -625,7 +625,7 @@ void add_heap_columns() {
     player::stats::set_host_columns(
         {"c_heap_used_mib", "c_heap_taken_mib", "gc_heap_mib", "cdram_used_mib", "lpddr_used_mib", "kernel_user_free_mib",
          "kernel_cdram_free_mib", "gc_collections", "gc_ms", "gc_pause_ms", "gc_stops", "gc_stop_max_ms", "gc_slice_ms",
-         "gc_alloc_kib"},
+         "gc_alloc_kib", "gpu_wait_ms", "gxm_blocks_made", "gxm_blocks_released", "gxm_block_ms", "gxm_clear_ms"},
         [](std::vector<float>& out) {
             struct mallinfo mi = mallinfo();
             gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
@@ -651,6 +651,12 @@ void add_heap_columns() {
             g_gc_disabled_slices += slices.disabled_slices;
             out.push_back(float(slices.seconds * 1000.0));
             out.push_back(float(double(gc::counter_advance(g_gc_alloc_row, t.allocated)) / 1024.0));
+            const gfx::gxm::FrameFigures gx = gfx::gxm::take_frame_figures();
+            out.push_back(float(gx.gpu_wait_seconds * 1000.0));
+            out.push_back(float(gx.blocks_made));
+            out.push_back(float(gx.blocks_released));
+            out.push_back(float(gx.block_seconds * 1000.0));
+            out.push_back(float(gx.clear_seconds * 1000.0));
         });
 }
 

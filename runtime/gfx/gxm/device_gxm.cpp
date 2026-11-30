@@ -59,6 +59,14 @@ size_t align_up(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 
 // --- memory ----------------------------------------------------------------------------------
 
+// This frame's kernel memory block work (gxm::take_frame_figures): blocks made (allocated and
+// mapped for the GPU) and released (unmapped and freed), and their time.
+struct BlockFigures {
+    uint64_t made = 0, released = 0;
+    double seconds = 0;
+};
+BlockFigures g_blocks;
+
 struct Block {
     SceUID uid = -1;
     uint8_t* base = nullptr;
@@ -163,6 +171,14 @@ private:
     }
 
     Block* new_block(size_t size, bool own) {
+        const double t0 = platform::now();
+        Block* b = make_block(size, own);
+        g_blocks.seconds += platform::now() - t0;
+        g_blocks.made += b != nullptr;
+        return b;
+    }
+
+    Block* make_block(size_t size, bool own) {
         SceUID uid = sceKernelAllocMemBlock(own ? "radical_gxm_own" : "radical_gxm_heap", type_, SceSize(size), nullptr);
         if (uid < 0) {
             RWARN("gxm", "%s: sceKernelAllocMemBlock(%zu KiB) failed: 0x%08x", name_, size >> 10, unsigned(uid));
@@ -190,8 +206,11 @@ private:
 
     void release_block(size_t i) {
         Block* b = blocks_[i];
+        const double t0 = platform::now();
         sceGxmUnmapMemory(b->base);
         sceKernelFreeMemBlock(b->uid);
+        g_blocks.seconds += platform::now() - t0;
+        g_blocks.released++;
         stats_.reserved -= b->size;
         stats_.blocks--;
         blocks_.erase(blocks_.begin() + ptrdiff_t(i));
@@ -423,6 +442,12 @@ void* patcher_alloc(void*, unsigned int size) { return std::malloc(size); }
 void patcher_free(void*, void* p) { std::free(p); }
 
 double g_gpu_wait = 0;
+double g_frame_gpu_wait = 0;  // the same waits, for take_frame_figures
+double g_clear_seconds = 0;   // create_buffer's clearing of new buffers (uncached memory), this frame
+void add_gpu_wait(double seconds) {
+    g_gpu_wait += seconds;
+    g_frame_gpu_wait += seconds;
+}
 
 class GxmDevice : public Device {
 public:
@@ -1031,7 +1056,7 @@ uint8_t* GxmDevice::transient(size_t size) {
             double t0 = platform::now();
             if (fence >= scene_number_ && !end_scene()) return nullptr;
             while (!fence_done(fence) && fence <= ended_scenes_ && platform::now() - t0 < 5.0) sceKernelDelayThread(100);
-            g_gpu_wait += platform::now() - t0;
+            add_gpu_wait(platform::now() - t0);
             if (!fence_done(fence)) {
                 // Still the GPU's: never handed out again.
                 lose("transient memory a scene reads did not come free in 5 s");
@@ -1181,7 +1206,9 @@ std::unique_ptr<Buffer> GxmDevice::create_buffer(BufferKind kind, size_t size, c
     b->mem = alloc(1, b->size, 16, false);
     if (!b->mem) return nullptr;
     b->base = b->mem.ptr;
+    const double t0 = platform::now();
     std::memset(b->mem.ptr, 0, b->size);
+    g_clear_seconds += platform::now() - t0;
     if (data) std::memcpy(b->mem.ptr, data, size);
     counters().buffers_created++;
     counters().buffers_live[int(kind)]++;
@@ -1255,7 +1282,7 @@ bool GxmDevice::wait_fence(uint64_t fence) {
     if (fence > ended_scenes_) return false;
     const double t0 = platform::now();
     while (!fence_done(fence) && platform::now() - t0 < 5.0) sceKernelDelayThread(100);
-    g_gpu_wait += platform::now() - t0;
+    add_gpu_wait(platform::now() - t0);
     return fence_done(fence);
 }
 
@@ -1561,7 +1588,7 @@ bool GxmDevice::finish() {
     // thread has drawn (its notifications are written when it has). On a console both agree.
     // The fence is never assumed: on a timeout it stays pending and the device is lost.
     while (!fence_done(ended_scenes_) && platform::now() - t0 < 5.0) sceKernelDelayThread(100);
-    g_gpu_wait += platform::now() - t0;
+    add_gpu_wait(platform::now() - t0);
     if (!fence_done(ended_scenes_)) {
         RERROR("gxm", "scene %llu not finished after 5 s", (unsigned long long)ended_scenes_);
         lose("the GPU did not finish");
@@ -1851,7 +1878,7 @@ void GxmDevice::present(int vsync) {
     // The queue holds two flips; with vsync the third waits here for a vblank.
     const double t0 = platform::now();
     int r = sceGxmDisplayQueueAddEntry(display_sync_[front_], display_sync_[back_], &dd);
-    g_gpu_wait += platform::now() - t0;
+    add_gpu_wait(platform::now() - t0);
     if (r < 0) {
         // Not queued: the display keeps its buffer, and the next frame draws into this one again.
         static int errors = 0;
@@ -2033,6 +2060,19 @@ FreeMemory free_memory() {
         f.kernel_user = size_t(fm.size_user);
     }
     f.cdram_for_textures = f.heap_cdram + f.kernel_cdram / kCdramBlock * kCdramBlock;
+    return f;
+}
+
+FrameFigures take_frame_figures() {
+    FrameFigures f;
+    f.gpu_wait_seconds = g_frame_gpu_wait;
+    f.blocks_made = g_blocks.made;
+    f.blocks_released = g_blocks.released;
+    f.block_seconds = g_blocks.seconds;
+    f.clear_seconds = g_clear_seconds;
+    g_frame_gpu_wait = 0;
+    g_blocks = BlockFigures();
+    g_clear_seconds = 0;
     return f;
 }
 

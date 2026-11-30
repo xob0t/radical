@@ -25,6 +25,11 @@ std::atomic<bool> g_main_set{false};
 Scope* g_top = nullptr;      // the innermost timed scope on that thread
 uint64_t g_covered_ns = 0;   // the outermost scopes' time on it
 double g_started_ms = -1;    // the process's age when the main thread was set
+// The current frame (frame_end): its serial, the counters it touched and its outermost scopes' time.
+uint64_t g_frame_serial = 1;
+std::vector<Counter*> g_frame_counters;
+uint64_t g_frame_covered_ns = 0;
+int g_slow_frames_logged = 0;
 
 uint64_t now_ns() { return uint64_t(platform::now() * 1e9); }
 
@@ -78,9 +83,57 @@ Scope::~Scope() {
     c_->calls.fetch_add(1, std::memory_order_relaxed);
     c_->total_ns.fetch_add(dt, std::memory_order_relaxed);
     c_->self_ns.fetch_add(dt > child_ns_ ? dt - child_ns_ : 0, std::memory_order_relaxed);
+    if (c_->frame_serial != g_frame_serial) {
+        c_->frame_serial = g_frame_serial;
+        c_->frame_calls = c_->frame_total_ns = c_->frame_self_ns = 0;
+        g_frame_counters.push_back(c_);
+    }
+    c_->frame_calls++;
+    c_->frame_total_ns += dt;
+    c_->frame_self_ns += dt > child_ns_ ? dt - child_ns_ : 0;
     g_top = parent_;
-    if (parent_) parent_->child_ns_ += dt;
-    else g_covered_ns += dt;
+    if (parent_) {
+        parent_->child_ns_ += dt;
+    } else {
+        g_covered_ns += dt;
+        g_frame_covered_ns += dt;
+    }
+}
+
+void frame_end(int frame, double work_ms, int top) {
+    if (!enabled() || !g_main_set.load() || !on_main()) return;
+    static const double slow_ms = [] {
+        const char* v = std::getenv("RADICAL_PROFILE_SLOW_MS");
+        const double ms = v ? std::atof(v) : 0.0;
+        return ms > 0 ? ms : 50.0;
+    }();
+    if (work_ms >= slow_ms && g_slow_frames_logged < 200) {
+        g_slow_frames_logged++;
+        std::sort(g_frame_counters.begin(), g_frame_counters.end(),
+                  [](Counter* a, Counter* b) { return a->frame_self_ns > b->frame_self_ns; });
+        const double covered = double(g_frame_covered_ns) * 1e-6;
+        RLOG("profile", "frame %d: %.1f ms of work; %.1f ms in timed scopes (from the last frame's end), %.1f ms outside "
+             "them (the game's own code, the collector, untimed engine work); %zu counters, by self time:",
+             frame, work_ms, covered, work_ms - covered, g_frame_counters.size());
+        double rest_self = 0;
+        uint64_t rest_calls = 0;
+        for (size_t i = 0; i < g_frame_counters.size(); i++) {
+            const Counter* c = g_frame_counters[i];
+            if (int(i) < top)
+                RLOG("profile", "  %8.2f ms self %8.2f ms total %7llu calls  %s", double(c->frame_self_ns) * 1e-6,
+                     double(c->frame_total_ns) * 1e-6, (unsigned long long)c->frame_calls, c->name);
+            else {
+                rest_self += double(c->frame_self_ns) * 1e-6;
+                rest_calls += c->frame_calls;
+            }
+        }
+        if (int(g_frame_counters.size()) > top)
+            RLOG("profile", "  %8.2f ms self %26llu calls  (%zu more counters)", rest_self, (unsigned long long)rest_calls,
+                 g_frame_counters.size() - size_t(top));
+    }
+    g_frame_serial++;
+    g_frame_counters.clear();
+    g_frame_covered_ns = 0;
 }
 
 void log(const char* when, int top) {

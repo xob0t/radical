@@ -287,6 +287,7 @@ void frame_end(int frame, double work_seconds) {
             RLOG("stats", "slow frame %d: %.1f ms; GC used unavailable", frame, ms);
     }
     g_last_gc_used = gc_used;
+    profile::frame_end(frame, ms);
     DrawFrame t = draw_totals();
     g_draw_window.push_back({t.draw_mesh - g_draw_last.draw_mesh, t.draw_mesh_now - g_draw_last.draw_mesh_now,
                              t.device_draws - g_draw_last.device_draws, t.buffer_writes - g_draw_last.buffer_writes,
