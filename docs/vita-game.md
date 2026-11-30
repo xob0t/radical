@@ -195,7 +195,11 @@ The game's tables are in its port (T2D: t2d-radical `docs/vita.md`, "Loading ahe
 T2D's start-up on .139 (2026-11-30, t2d-radical `docs/vita.md`, "Start-up") came down from frame 100 at 32 s to 23 s with three engine changes:
 - **Sources by XXH3-128** (texture-pack.md, "Identifying sources"): SHA-256 of 47 MB of atlases was 5.0 s, XXH3-128 is 0.27 s.
 - **The source's TextAsset by `TextAsset.bytes`' hint** (texture-pack.md, "Stand-ins"): comparing the bytes was 0.76 s.
-- **A streaming AudioClip's bank header is read at its first use** (`audio::clip_loaded`). With `preloadAudioData`, every clip read its FSB5 bank's header (a 4 KiB read at its offset in the resource file) as it loaded, though a streaming clip keeps nothing in memory. T2D loads 930 of them in `Main.main`: 5.3 s, 5.7 ms a read. A clip that isn't streamed still loads its data with it. A clip's first play now reads its header, once. On PC the title's audio (14 clips played, 1,500 frames, to a WAV) is byte-identical before and after.
+- **A streaming AudioClip's bank header is read at its first play** (`audio::clip_loaded`, `audio::set_source_clip`). With `preloadAudioData`, every clip read its FSB5 bank's header (a 4 KiB read at its offset in the resource file) as it loaded, though a streaming clip keeps nothing in memory. T2D loads 930 of them in `Main.main`: 5.3 s, 5.7 ms a read. A clip that isn't streamed still loads its data with it.
+  - Exactly when: assigning a clip to an AudioSource (`AudioSource.clip` or `.resource`) reads nothing; it stops what the source played, as Unity's does. The header is read on the main thread by the first of `Play`, `PlayDelayed`, `PlayScheduled`, `PlayOneShot` or setting `AudioSource.time` with that clip, once per clip. The mixer's and the streamer's threads never read it: they get the clip's data only from a `Play`.
+  - A header that can't be read (no file, or no FSB5 bank at the clip's offset) is logged once, and the clip plays nothing from then on: the failure is kept, not read again at every `Play`. The game's data doesn't change while it runs, so a second read would fail the same way and cost a card read each time.
+  - The `audio` probe (`--probe audio`) checks each of these with the AudioSource icalls on clips of the data's own bank.
+  - On PC the title's audio (14 clips played, 1,500 frames, to a WAV) is byte-identical before and after.
 
 What the rest is, and what is left, is in the port's page.
 

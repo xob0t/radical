@@ -413,7 +413,7 @@ bool absolutize_env(const wchar_t* name, const wchar_t* prefix = L"") {
 void usage() {
     std::fprintf(stderr,
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
-                 "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,settings,prefs,fields,input,testcalls]\n"
+                 "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,audio,settings,prefs,fields,input,testcalls]\n"
                  "               [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>]\n"
                  "               [--texture-pack <manifest> [--texture-budget <MiB>]]\n"
                  "  --frames N   stop after N frames; default 0: run until the game quits or the window is closed\n"

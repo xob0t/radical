@@ -85,6 +85,7 @@ struct Engine {
 Engine g;
 
 std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
+uint64_t g_clip_reads = 0;
 std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;
 
 void start() {
@@ -222,6 +223,7 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
     if (!clip) return nullptr;
     auto it = g_clips.find(clip);
     if (it != g_clips.end()) return it->second;
+    g_clip_reads++;
     static profile::Counter* const timed_loads = profile::counter("audio: clip bank header read");
     profile::Scope timed(timed_loads);
     std::shared_ptr<const ClipAudio> audio;
@@ -242,10 +244,34 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
     return audio;
 }
 
+bool clip_audio_read(const AudioClip* clip) { return g_clips.count(clip) != 0; }
+
+uint64_t clip_audio_reads() { return g_clip_reads; }
+
+void set_source_clip(AudioSourceComponent* s, AudioClip* clip) {
+    if (!s || clip == s->clip) return;
+    s->clip = clip;
+    Mixer* m = mixer();
+    if (!m) return;
+    // What the source played stops now, as Unity's does; the new clip's data waits for source_clip.
+    m->set_clip(s->source, nullptr);
+    s->clip_resolved = clip == nullptr;
+}
+
+const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s) {
+    if (!s->clip_resolved) {
+        s->clip_resolved = true;
+        if (Mixer* m = mixer()) m->set_clip(s->source, clip_audio(s->clip));
+    }
+    return s->source.clip;
+}
+
 // preloadAudioData: the clip's data loads with it. A streaming clip keeps none in memory: loading it
 // reads its bank's header (a 4 KiB read at the clip's offset in the resource file) and nothing else,
-// and that read waits for the first use. On a PS Vita's card each read took about 5.7 ms, and T2D
-// loads 930 streaming clips at start-up: 5.3 s before its first frame (t2d-radical docs/vita.md).
+// and that read waits for the clip's first Play (or PlayOneShot, or AudioSource.time set on it), on the
+// main thread: assigning it to an AudioSource doesn't read it (set_source_clip). On a PS Vita's card each
+// read took about 5.7 ms, and T2D loads 930 streaming clips at start-up: 5.3 s before its first frame
+// (t2d-radical docs/vita.md).
 void clip_loaded(AudioClip* clip) {
     if (clip && clip->preload_audio_data && LoadType(clip->load_type) != LoadType::Streaming) clip_audio(clip);
 }
