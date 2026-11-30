@@ -82,6 +82,10 @@ struct Stats {
     size_t reclaimed = 0;
     uint64_t outcomes[int(Outcome::Count)] = {};
     double load_seconds = 0, worst_load = 0, verify_seconds = 0, wait_seconds = 0;
+    // The main thread's reads (read_page): the file read, its SHA-256 (verify_seconds) and making the
+    // texels (LZ4 decode, RGBA 4444 expansion); the most its buffers for one page held.
+    double read_seconds = 0, decode_seconds = 0;
+    size_t main_buffers_peak = 0;
     uint64_t waits = 0;
     // Loading ahead: loads that read and checked the page on the main thread, and loads that
     // uploaded what the worker prepared (preload hits; of those, ones that waited for the worker).
@@ -98,6 +102,7 @@ struct State {
     bool active = false;
     std::string dir, path;
     std::unique_ptr<PackFolder> folder;  // the manifest's folder, open while the pack is
+    std::vector<PreloadPage> reads;      // each page as read_page reads it (made at open)
     // Reads pages ahead through `folder` (declared after it, so it stops first).
     std::unique_ptr<Preloader> preloader;
     size_t preload_cap = 0;
@@ -475,22 +480,25 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
         g.groups[k].m = &g.manifest.groups[k];
         for (uint16_t p : g.manifest.groups[k].pages) g.groups_of_page[p].push_back(uint32_t(k));
     }
+    g.reads.resize(g.pages.size());
+    for (size_t i = 0; i < g.reads.size(); i++) {
+        const ManifestPage& m = *g.pages[i].m;
+        PreloadPage& r = g.reads[i];
+        r.file = m.file;
+        r.bytes = m.bytes;
+        r.stored = m.stored;
+        r.lz4 = m.codec == kCodecLz4;
+        std::memcpy(r.sha256, m.sha256, 32);
+#ifndef __vita__
+        r.expand_rgba4444 = m.format == kRGBA4444;  // D3D11 has no matching 4444 format
+#endif
+    }
     if (!g.groups.empty() && options.preload_bytes > 0) {
         // Everything the preloader keeps per page is allocated here, once: its slots and queue, and
         // the list of its pending pages.
         try {
-            std::vector<PreloadPage> pages(g.pages.size());
-            for (size_t i = 0; i < pages.size(); i++) {
-                const ManifestPage& m = *g.pages[i].m;
-                pages[i].file = m.file;
-                pages[i].bytes = m.bytes;
-                std::memcpy(pages[i].sha256, m.sha256, 32);
-#ifndef __vita__
-                pages[i].expand_rgba4444 = m.format == kRGBA4444;
-#endif
-            }
             g.pending_scratch.reserve(g.pages.size() + 1);
-            g.preloader = std::make_unique<Preloader>(*g.folder, std::move(pages), options.preload_bytes);
+            g.preloader = std::make_unique<Preloader>(*g.folder, g.reads, options.preload_bytes);
         } catch (const std::bad_alloc&) {
             g.preloader.reset();
             RWARN("texture-pack", "no memory for loading pages ahead: every page is read at its first draw");
@@ -516,15 +524,19 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
     g.drawn_in_window.assign(g.pages.size(), 0);
     g.active = true;
     gfx::set_reclaim_handler(reclaim);
-    size_t total = 0;
-    for (const Page& p : g.pages) total += p.m->bytes;
+    size_t total = 0, stored = 0, lz4 = 0;
+    for (const Page& p : g.pages) {
+        total += p.m->bytes;
+        stored += p.m->stored;
+        lz4 += p.m->codec == kCodecLz4;
+    }
     const std::string budget_text = g.budget == kNoBudget ? std::string("none")
                                     : g.budget == 0      ? std::string("0 (no page stays once nothing pending needs it)")
                                                          : size_str(double(g.budget)) + " of device memory";
-    RLOG("texture-pack", "%s: %zu sources, %zu frames, %zu pages (%.1f MiB as %s), %zu declared passes; budget %s%s; "
-         "manifest SHA-256 %s",
+    RLOG("texture-pack", "%s: %zu sources, %zu frames, %zu pages (%.1f MiB as %s; %.1f MiB of files, %zu of them LZ4), "
+         "%zu declared passes; budget %s%s; manifest SHA-256 %s",
          manifest_path.c_str(), g.sources.size(), frames, g.pages.size(), mib(double(total)),
-         pages_rgba4444() ? "RGBA 4444" : "RGBA8", g.manifest.passes.size(), budget_text.c_str(),
+         pages_rgba4444() ? "RGBA 4444" : "RGBA8", mib(double(stored)), lz4, g.manifest.passes.size(), budget_text.c_str(),
          g.fast_only ? ", pages in fast device memory only" : "", g.manifest_sha256.c_str());
     if (g.manifest.passes.empty()) RWARN("texture-pack", "the manifest declares no passes: every draw from a stand-in decodes its source");
     if (g.preloader)
@@ -967,7 +979,8 @@ gfx::Texture* acquire(int i, Acquire* result) {
         res = Acquire::Unusable;
         return nullptr;
     };
-    if (p.m->width > dev->max_texture_side() || p.m->height > dev->max_texture_side() || p.m->bytes > kMaxPageBytes)
+    if (p.m->width > dev->max_texture_side() || p.m->height > dev->max_texture_side() || p.m->bytes > kMaxPageBytes ||
+        p.m->stored > lz4_bound(kMaxPageBytes))
         return unusable("bigger than the device can make");
     const double t0 = now_seconds();
     const gfx::TextureDesc d = page_desc(*p.m);
@@ -995,62 +1008,77 @@ gfx::Texture* acquire(int i, Acquire* result) {
         preload_pressure();
         return no_memory("device", "the device couldn't make the texture");
     }
+    // A read on this thread, charged to the loader's cap while its buffers live (declared
+    // before them, so it ends after they are freed on every path).
+    struct MainRead {
+        Preloader* pl = nullptr;
+        void begin(Preloader* p, size_t bytes) {
+            pl = p;
+            if (pl) pl->begin_main_read(bytes);
+        }
+        void end() {
+            if (pl) pl->end_main_read();
+            pl = nullptr;
+        }
+        ~MainRead() { end(); }
+    } main_read;
     std::vector<uint8_t> data;
     const uint8_t* texels = nullptr;
     // What the worker prepared: read from the pack's folder and checked against the manifest's
     // SHA-256 there, and (PC) expanded. A page it is reading now is waited for; a queued one is
     // taken off its queue and read here. The lease keeps its bytes counted until the upload is done.
     Prepared prepared;
+    PageTimes prepared_times;
     Preloader::Take taken = Preloader::Take::Absent;
     if (g.preloader) {
         double waited = 0;
         taken = g.preloader->take(i, prepared, &waited);
         if (taken != Preloader::Take::Absent) {
             texels = prepared.data();
+            prepared_times = prepared.times();
             g.stats.preload_hits++;
             if (taken == Preloader::Take::Waited) g.stats.preload_waits++;
         }
     }
+    PageTimes times;
     if (!texels) {
-#ifndef __vita__
-        // RGBA 4444 is expanded in the buffer it is read into: room for the texels from the start.
-        const bool expand = p.m->format == kRGBA4444;
-        if (expand) {
+        // A regular file right in the pack's folder, of the manifest's size, checked on the handle it
+        // is read from, before anything is read or hashed; its SHA-256 checked before anything
+        // decodes it; an LZ4 block decoded to exactly the page's bytes; on PC, RGBA 4444 expanded
+        // in the buffer it was read or decoded into (read_page, as the worker does).
+        std::string why;
+        std::vector<uint8_t> packed;  // an LZ4 page's compressed bytes, freed before the upload
+        // One budget for the CPU buffers of both threads' reads: this read is charged to the
+        // loader's cap from before its buffers are allocated until the upload is done, and comes
+        // first (read-ahead gives way: Preloader::begin_main_read).
+        main_read.begin(g.preloader.get(), g.reads[size_t(i)].texel_bytes() + g.reads[size_t(i)].packed_bytes());
+        ReadResult rr = ReadResult::Invalid;
+        if (!g.folder) {
+            why = "the pack's folder isn't open";
+        } else {
             try {
-                data.reserve(size_t(p.m->bytes) * 2);
+                rr = read_page(*g.folder, g.reads[size_t(i)], data, packed, why, times);
             } catch (const std::bad_alloc&) {
-                preload_pressure();
-                return no_memory("CPU", "expanding RGBA 4444");
+                rr = ReadResult::NoMemory;
+                why = "no memory for its buffers";
             }
         }
-#endif
-        std::string why;
-        // A regular file right in the pack's folder, of the manifest's size, checked on the handle it
-        // is read from, before anything is read or hashed.
-        const ReadResult rr = g.folder ? g.folder->read(p.m->file, p.m->bytes, true, data, why) : ReadResult::Invalid;
+        g.stats.read_seconds += times.read;
+        g.stats.verify_seconds += times.hash;
+        g.stats.decode_seconds += times.decode;
+        g.stats.main_buffers_peak = std::max(g.stats.main_buffers_peak, data.capacity() + packed.capacity());
         if (rr == ReadResult::NoMemory) {
             preload_pressure();
             return no_memory("CPU", why);
         }
         if (rr != ReadResult::Ok) return unusable(why);
-        uint8_t digest[32];
-        const double tv = now_seconds();
-        sha256(data.data(), data.size(), digest);
-        g.stats.verify_seconds += now_seconds() - tv;
-        if (std::memcmp(digest, p.m->sha256, 32) != 0)
-            return unusable("not the page the manifest describes (SHA-256 " + hex(digest, 32) + ")");
-#ifndef __vita__
-        if (expand) {
-            // Each nibble n becomes n * 17, the value the GPU reads.
-            data.resize(size_t(p.m->bytes) * 2);  // within the capacity reserved
-            expand_rgba4444_in_place(data.data(), size_t(p.m->width) * p.m->height);
-        }
-#endif
         texels = data.data();
         g.stats.main_loads++;
     }
     dev->update_texture(p.tex.get(), 0, texels);
     prepared.reset();  // the copy is done: its buffer goes back to the preloader
+    std::vector<uint8_t>().swap(data);  // and a read here frees its buffer, and its charge goes
+    main_read.end();
     p.device_bytes = dev->texture_memory(p.tex.get());
     g.resident += p.device_bytes;
     p.loads++;
@@ -1062,11 +1090,17 @@ gfx::Texture* acquire(int i, Acquire* result) {
     g.stats.load_seconds += dt;
     if (taken == Preloader::Take::Absent) g.stats.main_load_seconds += dt;
     g.stats.worst_load = std::max(g.stats.worst_load, dt);
-    if (g.trace)
-        RLOG("texture-pack", "trace: frame %llu loads page %d (%u bytes) in %.2f ms, %s", (unsigned long long)g.epoch, i,
-             p.m->bytes, dt * 1000, taken == Preloader::Take::Prepared ? "prepared ahead"
-                                    : taken == Preloader::Take::Waited ? "prepared ahead, waited for"
-                                                                       : "read here");
+    if (g.trace) {
+        // Where the read's time went, on whichever thread read it.
+        const PageTimes& t = taken == Preloader::Take::Absent ? times : prepared_times;
+        RLOG("texture-pack", "trace: frame %llu loads page %d (%u bytes, %u in its %s file) in %.2f ms, %s; read %.2f, "
+             "SHA-256 %.2f, decode %.2f ms%s", (unsigned long long)g.epoch, i, p.m->bytes, p.m->stored,
+             p.m->codec == kCodecLz4 ? "LZ4" : "uncompressed", dt * 1000,
+             taken == Preloader::Take::Prepared ? "prepared ahead"
+             : taken == Preloader::Take::Waited ? "prepared ahead, waited for"
+                                                : "read here",
+             t.read * 1000, t.hash * 1000, t.decode * 1000, taken == Preloader::Take::Absent ? "" : " on the worker");
+    }
     res = Acquire::Ok;
     return p.tex.get();
 }
@@ -1135,6 +1169,10 @@ void count(Outcome o, Texture2D* stand_in) {
 
 bool preloading() { return g.preloader != nullptr; }
 
+void preload_test_pause(bool paused) {
+    if (g.preloader) g.preloader->set_test_paused(paused);
+}
+
 void preload_test_delay_ms(int ms) {
     if (g.preloader) g.preloader->set_test_delay_ms(ms);
 }
@@ -1174,6 +1212,9 @@ FrameFigures take_frame() {
     f.preload_hits = uint32_t(s.preload_hits - b.preload_hits);
     f.preload_waits = uint32_t(s.preload_waits - b.preload_waits);
     f.main_load_seconds = s.main_load_seconds - b.main_load_seconds;
+    f.main_read_seconds = s.read_seconds - b.read_seconds;
+    f.main_hash_seconds = s.verify_seconds - b.verify_seconds;
+    f.main_decode_seconds = s.decode_seconds - b.decode_seconds;
     if (g.preloader) {
         const Preloader::Counters c = g.preloader->counters();
         const Preloader::Counters& pb = g.preload_base;
@@ -1183,6 +1224,9 @@ FrameFigures take_frame() {
         f.preload_cancelled = uint32_t(c.cancelled - pb.cancelled + c.taken_over - pb.taken_over);
         f.preload_wait_seconds = c.wait_seconds - pb.wait_seconds;
         f.worker_seconds = c.worker_seconds - pb.worker_seconds;
+        f.worker_read_seconds = c.worker_read_seconds - pb.worker_read_seconds;
+        f.worker_hash_seconds = c.worker_hash_seconds - pb.worker_hash_seconds;
+        f.worker_decode_seconds = c.worker_decode_seconds - pb.worker_decode_seconds;
         f.prepared_bytes = c.held;
         g.preload_base = c;
     }
@@ -1215,6 +1259,8 @@ Snapshot snapshot() {
     s.preload_pressure = g.stats.pressure;
     s.group_retries = g.stats.group_retries;
     s.preload_retried = g.stats.preload_retried;
+    s.main_buffers_peak = g.stats.main_buffers_peak;
+    s.main_decode_seconds = g.stats.decode_seconds;
     if (g.preloader) {
         const Preloader::Counters c = g.preloader->counters();
         s.preload_queued = c.queued;
@@ -1228,6 +1274,12 @@ Snapshot snapshot() {
         s.preload_pooled = c.pooled;
         s.preload_reclaimed = c.reclaimed;
         s.pool_reuses = c.pool_reuses;
+        s.worker_decode_seconds = c.worker_decode_seconds;
+        s.buffers_peak = c.peak_with_main;
+        s.main_yields = c.main_yields;
+        s.main_dropped = c.main_dropped;
+        s.main_drains = c.main_drains;
+        s.pool_resized = c.pool_resized;
     }
     for (const Page& p : g.pages) {
         s.pinned += p.pins > 0;
@@ -1280,13 +1332,15 @@ void log_run_end() {
     for (const Page& p : g.pages) bad += p.bad;
     const uint64_t* o = g.stats.outcomes;
     RLOG("texture-pack",
-         "run: %llu page loads (%.0f ms in all, %.0f ms of it SHA-256, worst %.1f ms), %llu evictions, %llu waits for the "
-         "GPU (%.0f ms), peak %s (resident and in flight, as the device allocates; budget %s, at most %s over), %llu loads "
+         "run: %llu page loads (%.0f ms in all; on the main thread %.0f ms reading, %.0f ms SHA-256, %.0f ms decoding, its "
+         "buffers at most %s for a page; worst %.1f ms), %llu evictions, %llu waits for the GPU (%.0f ms), peak %s "
+         "(resident and in flight, as the device allocates; budget %s, at most %s over), %llu loads "
          "over budget, %llu failed allocations, %d pages unusable; %llu reclaims by other allocations (%llu pages, %s); "
          "draws: %llu to pages, %llu texture-independent, decoded "
          "for %llu in no frame, %llu by pass, %llu unsupported, %llu by a page that failed, %llu from a fallback (%llu made, "
          "%llu without memory); %llu mesh copies; %d sources decoded",
-         (unsigned long long)g.stats.loads, g.stats.load_seconds * 1000, g.stats.verify_seconds * 1000,
+         (unsigned long long)g.stats.loads, g.stats.load_seconds * 1000, g.stats.read_seconds * 1000,
+         g.stats.verify_seconds * 1000, g.stats.decode_seconds * 1000, size_str(double(g.stats.main_buffers_peak)).c_str(),
          g.stats.worst_load * 1000, (unsigned long long)g.stats.evictions, (unsigned long long)g.stats.waits,
          g.stats.wait_seconds * 1000, size_str(double(g.stats.peak)).c_str(),
          g.budget == kNoBudget ? "none" : size_str(double(g.budget)).c_str(), size_str(double(g.stats.worst_over)).c_str(),
@@ -1302,18 +1356,25 @@ void log_run_end() {
         const Preloader::Counters c = g.preloader->counters();
         RLOG("texture-pack",
              "loading ahead: %llu loads read on the main thread (%.0f ms), %llu from pages prepared ahead (%llu of them "
-             "waited for, %.0f ms); %llu groups queued, %llu pages queued, %llu prepared (%.0f ms on the worker), %llu "
+             "waited for, %.0f ms); %llu groups queued, %llu pages queued, %llu prepared (%.0f ms on the worker: %.0f ms "
+             "reading, %.0f ms SHA-256, %.0f ms decoding), %llu "
              "failed there, %llu wasted (%s, prepared and not drawn), %llu cancelled or taken over, %llu claimed back by a "
              "draw after a cancel; %llu not queued for the budget's headroom, %llu queued by %llu retries; %llu cancels by "
-             "budget pressure; %llu reads into pooled buffers; at most %s held (cap %s)",
+             "budget pressure; %llu reads into pooled buffers (%llu pooled buffers too big for the room given back); at "
+             "most %s held (cap %s); main-thread reads in the same cap: %llu, %llu of them made room (%llu prepared "
+             "pages dropped, %llu reads waited for, %.0f ms), at most %s held with the loader's",
              (unsigned long long)g.stats.main_loads, g.stats.main_load_seconds * 1000, (unsigned long long)g.stats.preload_hits,
              (unsigned long long)g.stats.preload_waits, c.wait_seconds * 1000, (unsigned long long)g.stats.groups_scheduled,
              (unsigned long long)c.queued, (unsigned long long)c.prepared, c.worker_seconds * 1000,
+             c.worker_read_seconds * 1000, c.worker_hash_seconds * 1000, c.worker_decode_seconds * 1000,
              (unsigned long long)c.failed, (unsigned long long)c.wasted, size_str(double(c.wasted_bytes)).c_str(),
              (unsigned long long)(c.cancelled + c.taken_over), (unsigned long long)c.reclaimed,
              (unsigned long long)g.stats.preload_skipped, (unsigned long long)g.stats.preload_retried,
              (unsigned long long)g.stats.group_retries, (unsigned long long)g.stats.pressure,
-             (unsigned long long)c.pool_reuses, size_str(double(c.peak_held)).c_str(), size_str(double(g.preload_cap)).c_str());
+             (unsigned long long)c.pool_reuses, (unsigned long long)c.pool_resized, size_str(double(c.peak_held)).c_str(),
+             size_str(double(g.preload_cap)).c_str(), (unsigned long long)c.main_reads, (unsigned long long)c.main_yields,
+             (unsigned long long)c.main_dropped, (unsigned long long)c.main_drains, c.main_drain_seconds * 1000,
+             size_str(double(c.peak_with_main)).c_str());
     }
 }
 

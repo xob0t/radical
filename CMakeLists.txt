@@ -108,7 +108,7 @@ if(WIN32)
   add_executable(radical_texture_pack_preload_test tests/core/texture_pack_preload_test.cpp
                  runtime/render/texture_pack_preload.cpp runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp)
   target_include_directories(radical_texture_pack_preload_test PRIVATE runtime)
-  target_link_libraries(radical_texture_pack_preload_test PRIVATE radical_native_thread)
+  target_link_libraries(radical_texture_pack_preload_test PRIVATE radical_native_thread radical_lz4)
   target_compile_options(radical_texture_pack_preload_test PRIVATE -Wall -Wextra)
   target_link_options(radical_texture_pack_preload_test PRIVATE -static)
   add_test(NAME texture_pack_preload COMMAND radical_texture_pack_preload_test)

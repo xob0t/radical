@@ -1,8 +1,8 @@
 // Reading a texture pack's pages ahead of their first draw (render/texture_pack.h, "loading ahead";
 // docs/texture-pack.md). One background thread reads each queued page through the pack's folder,
-// checks its SHA-256 against the manifest and makes the texels the device uploads (on PC, RGBA 4444
-// expanded to RGBA8 in the same buffer), so the main thread only makes the device texture and copies
-// them in. No engine state: the residency side (texture_pack.cpp) decides what to queue and when to
+// checks its SHA-256 against the manifest and makes the texels the device uploads (an LZ4 page
+// decoded; on PC, RGBA 4444 expanded to RGBA8 in the same buffer), so the main thread only makes the
+// device texture and copies them in. read_page, which does that, is the main thread's read too. No engine state: the residency side (texture_pack.cpp) decides what to queue and when to
 // cancel, and the unit test (tests/core/texture_pack_preload_test.cpp) runs it on its own.
 //
 // Order. Each queued page carries the serial of the trigger that queued it (a group's first draw); a
@@ -14,12 +14,24 @@
 //
 // Memory. The cap counts heap bytes: every buffer the preloader holds is charged at its capacity from
 // the moment it is allocated until it is freed. That covers the buffer being read (it is the texel
-// buffer too: RGBA 4444 is expanded in place, so there is no second one), the prepared pages, the
+// buffer too: RGBA 4444 is expanded in place, so there is no second one), an LZ4 page's compressed
+// bytes from their read until they are decoded (a second buffer, `stored` bytes), the prepared pages, the
 // pages handed to the main thread until their upload is done and the Prepared lease is reset, and
 // the pool: a few buffers kept for reuse, so a scene's burst of pages of the same sizes doesn't
 // allocate and free large blocks over and over (the Vita's C heap is 192 MiB, shared with the game).
 // Pooled buffers go first when room is needed, at budget pressure, and when unused for a while
-// (tick). Everything else is allocated once, when the preloader is made: one slot per page and a
+// (tick). A pooled buffer bigger than the page needs (up to twice) that leaves no room is given back
+// and the page's exact size tried instead, before any prepared page is dropped or the worker waits.
+//
+// One budget for both threads' reads. A page the main thread reads itself (a miss) is charged to the
+// same cap from before its buffers are allocated until they are freed (begin_main_read,
+// end_main_read), and comes first: when what the preloader holds leaves no room for it, pooled
+// buffers go, then prepared pages, oldest first, then the read in progress is waited for and
+// dropped if there is still no room. The worker starts no read that doesn't fit beside it. A main
+// read bigger than the cap goes ahead alone. So the loader's and the main thread's read buffers
+// together hold at most max(cap, the biggest main read: a page's texels and compressed bytes).
+//
+// Everything else is allocated once, when the preloader is made: one slot per page and a
 // queue as long as the pack's pages. So queuing, publishing a prepared page and handing it out never
 // allocate, and the overhead is bounded by the pack's page count.
 //
@@ -46,16 +58,43 @@
 
 namespace radical::render::texture_pack {
 
-// A page as the preloader reads it.
+// A page as it is read (by the preloader, and by read_page on the main thread).
 struct PreloadPage {
     std::string file;
-    uint32_t bytes = 0;  // the file's size, as the manifest gives it
-    uint8_t sha256[32] = {};
+    uint32_t bytes = 0;   // the texels in the page's format, as the manifest gives it
+    uint32_t stored = 0;  // the file's size, as the manifest gives it (`bytes` uncompressed)
+    bool lz4 = false;     // the file is one LZ4 block that decodes to `bytes` bytes
+    uint8_t sha256[32] = {};  // of the file
     // Expand RGBA 4444 to RGBA8 (each nibble n to n * 17), for a device that has no 4444 format.
     bool expand_rgba4444 = false;
     // The texels' bytes, what a prepared page's buffer holds.
     size_t texel_bytes() const { return size_t(bytes) * (expand_rgba4444 ? 2 : 1); }
+    // The second buffer a read takes, from the read until the decode: the compressed bytes.
+    size_t packed_bytes() const { return lz4 ? size_t(stored) : 0; }
 };
+
+// Where a page read's time went: the file read (its type, size and bytes), the SHA-256 of the file's
+// bytes, and making the texels (decoding LZ4, expanding RGBA 4444).
+struct PageTimes {
+    double read = 0, hash = 0, decode = 0;
+    double total() const { return read + hash + decode; }
+};
+
+// Decodes one LZ4 block of `in_size` bytes into `out`, which has `out_size` bytes. True only if the
+// block is well formed and decodes to exactly `out_size` bytes. It never reads past `in + in_size`
+// nor writes past `out + out_size`, whatever the bytes (the reference library's
+// LZ4_decompress_safe). Sizes over INT_MAX are refused.
+bool lz4_decode_exact(const uint8_t* in, size_t in_size, uint8_t* out, size_t out_size);
+
+// Reads a page from the pack's folder and makes its texels in `texels` (resized to
+// pg.texel_bytes(); its capacity, if already that big, is used as it is): the file must be a regular
+// file right in the folder of exactly `stored` bytes, checked on the handle it is read from; its
+// bytes must match the SHA-256, checked before anything decodes them; an LZ4 block must decode to
+// exactly `bytes` bytes. `packed` takes an LZ4 page's compressed bytes (left holding them: the
+// caller frees it). Invalid, with the reason, for every kind of damage; NoMemory if a buffer can't
+// be allocated. `times` gets the read, hash and decode time.
+ReadResult read_page(const PackFolder& folder, const PreloadPage& pg, std::vector<uint8_t>& texels,
+                     std::vector<uint8_t>& packed, std::string& why, PageTimes& times);
 
 // Each nibble n becomes n * 17, the value the GPU reads: `texels` RGBA 4444 texels (GXM's
 // U4U4U4U4_ABGR, R in bits 0-3) from `in` to 4 bytes each in `out`.
@@ -79,6 +118,8 @@ public:
 
     const uint8_t* data() const { return buf_.data(); }
     size_t size() const { return buf_.size(); }
+    // Where the worker's time for this page went.
+    const PageTimes& times() const { return times_; }
     bool empty() const { return owner_ == nullptr; }
     // The upload is done: the buffer goes back.
     void reset();
@@ -88,6 +129,7 @@ private:
     Preloader* owner_ = nullptr;
     std::vector<uint8_t> buf_;
     size_t charge_ = 0;  // what the cap counts for it
+    PageTimes times_;
 };
 
 class Preloader {
@@ -107,8 +149,8 @@ public:
     void stop();
 
     // Queues a page: ahead of every page of an older trigger, behind those of its own and newer
-    // ones. False if it is already queued, being read or prepared, has more texel bytes than the cap,
-    // or the worker isn't running. Never allocates.
+    // ones. False if it is already queued, being read or prepared, its read takes more than the cap
+    // (texels and compressed bytes), or the worker isn't running. Never allocates.
     bool enqueue(int page, uint64_t serial);
     // Whether a page is queued, being read or prepared.
     bool pending(int page) const;
@@ -129,6 +171,14 @@ public:
     // (any lease `out` held is reset first). A page the worker is reading now is waited for, and its
     // result serves this draw even if budget pressure cancelled it; a queued one is taken off the queue.
     Take take(int page, Prepared& out, double* waited_seconds = nullptr);
+
+    // The main thread is about to read page bytes itself: `bytes`, its texels and compressed bytes.
+    // They are charged to the cap until end_main_read(), and the preloader makes room for them
+    // first: pooled buffers, then prepared pages (oldest first), then it waits for the read in
+    // progress and drops it if it must. Queued pages stay queued; the worker reads them once they
+    // fit beside the main read. Never allocates. One main read at a time.
+    void begin_main_read(size_t bytes);
+    void end_main_read();
 
     // Budget pressure: every queued page is cancelled and every prepared one dropped, except `keep`'s
     // (the page the main thread is loading now), if it is prepared or being read. The pool is freed.
@@ -151,18 +201,31 @@ public:
         uint64_t replaced = 0;   // of those, dropped for a newer trigger's page
         uint64_t wasted_bytes = 0;
         uint64_t pool_reuses = 0;  // reads into a pooled buffer instead of a new one
-        double worker_seconds = 0;  // the worker's reading, checking and expanding
+        double worker_seconds = 0;  // the worker's reading, checking, decoding and expanding
+        double worker_read_seconds = 0, worker_hash_seconds = 0, worker_decode_seconds = 0;  // of it
         double wait_seconds = 0;    // the main thread's waits in take()
         size_t held = 0;            // heap bytes charged now: being read, prepared, leased and pooled
         size_t leased = 0;          // of those, handed out and not yet given back
         size_t pooled = 0;          // of those, in the pool
         size_t peak_held = 0;
+        // A main-thread read in progress (begin_main_read), and the most it and the preloader's
+        // buffers held together.
+        size_t main_held = 0;
+        size_t peak_with_main = 0;
+        uint64_t main_reads = 0;         // main-thread reads charged to the cap
+        uint64_t main_yields = 0;        // of those, ones read-ahead gave way to (pool freed, pages dropped, a read waited for)
+        uint64_t main_dropped = 0;       // prepared pages dropped for them (counted as wasted too)
+        uint64_t main_drains = 0;        // reads in progress waited for
+        double main_drain_seconds = 0;   // and the main thread's time waiting
+        uint64_t pool_resized = 0;       // pooled buffers given back for a fresh one of the page's size
     };
     Counters counters() const;
     size_t cap() const { return cap_; }
 
     // For the tests: the worker sleeps this long before each read, so a test can catch it reading.
     void set_test_delay_ms(int ms);
+    // For the tests: while paused, the worker starts no read (queued pages stay queued).
+    void set_test_paused(bool paused);
     // For the tests: called on the worker just before (true) and after (false) it publishes a page it
     // read and checked, outside the lock. A test makes allocation fail in between.
     void set_test_publish_hook(void (*hook)(bool before));
@@ -178,6 +241,7 @@ private:
         uint64_t serial = 0;          // the trigger that queued it
         uint64_t frame = 0;           // Ready: the tick() frame when it was made
         uint64_t order = 0;           // Ready: when it was made, among all prepared pages
+        PageTimes times;              // Ready: the worker's time for it
     };
     struct Pooled {
         std::vector<uint8_t> buf;
@@ -192,10 +256,13 @@ private:
     void free_pool();                  // the lock is held
     void drop(int page);               // a Ready page, as wasted; the lock is held
     void remove_ready(int page);       // from ready_; the lock is held
-    // Makes room for a buffer of `need` bytes for a page of trigger `serial`: a pooled buffer that
-    // big (taken into `reuse`), or room under the cap, freeing pooled buffers and then pages prepared
-    // for older triggers, oldest first. False if neither. The lock is held.
-    bool room_for(size_t need, uint64_t serial, std::vector<uint8_t>& reuse, bool& reused);
+    // Makes room for a texel buffer of `need` bytes and a compressed one of `extra` bytes for a page
+    // of trigger `serial`: the texel buffer pooled if one is that big (taken into `reuse`), and room
+    // under the cap for the rest, beside a main-thread read: freeing the other pooled buffers, then
+    // the pooled buffer taken if a new one of `need` bytes would fit where it doesn't, then pages
+    // prepared for older triggers, oldest first. False (a pooled buffer still taken goes back) if
+    // there isn't. The lock is held.
+    bool room_for(size_t need, size_t extra, uint64_t serial, std::vector<uint8_t>& reuse, bool& reused);
     void returned(std::vector<uint8_t>&& buf, size_t charge);  // a lease's buffer, from Prepared::reset
 
     const PackFolder& folder_;
@@ -209,11 +276,13 @@ private:
     int working_ = -1;            // the page being read
     bool drop_working_ = false;   // cancelled while being read: dropped when done, unless a draw claims it
     int claimed_ = -1;            // the page a draw waits for: kept when cancelled, and not dropped until taken
+    size_t main_held_ = 0;        // a main-thread read's bytes (begin_main_read): charged beside held
     bool stop_ = false;
     bool started_ = false;
     uint64_t frame_ = 0;
     uint64_t made_ = 0;
     int test_delay_ms_ = 0;
+    bool test_paused_ = false;
     void (*test_publish_hook_)(bool) = nullptr;
     Counters c_;
     platform::NativeThread thread_;

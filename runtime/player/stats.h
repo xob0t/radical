@@ -43,6 +43,11 @@
 //                                       and dropped undrawn (stale, or budget pressure), cancelled or
 //                                       taken over before the worker read them; the worker's time for
 //                                       the pages it finished; CPU MiB prepared at the frame's end
+//   tp_main_read_ms, tp_main_hash_ms, tp_main_decode_ms, tp_worker_read_ms, tp_worker_hash_ms,
+//   tp_worker_decode_ms                 where the page reads' time went, on the main thread (part of
+//                                       tp_main_load_ms) and on the worker (tp_worker_ms): reading
+//                                       the file, its SHA-256, and making the texels (LZ4 decode,
+//                                       RGBA 4444 expansion)
 //   host_ms                             the time taken by the host's columns, after the frame's
 //                                       work and not in work_ms (the Vita's include kernel queries)
 //   then the host's own columns (set_host_columns; the Vita's heaps).

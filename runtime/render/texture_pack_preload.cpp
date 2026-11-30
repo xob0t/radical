@@ -3,9 +3,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <new>
 #include <thread>
+
+#include <lz4.h>
 
 #include "core/sha256.h"
 
@@ -20,7 +23,70 @@ double now_seconds() {
 
 void release(std::vector<uint8_t>& v) { std::vector<uint8_t>().swap(v); }
 
+// LZ4_decompress_safe: the bytes decoded, or -1 if the block is malformed or would decode to more
+// than out_size. It reads nothing past in + in_size and writes nothing past out + out_size.
+long lz4_decode(const uint8_t* in, size_t in_size, uint8_t* out, size_t out_size) {
+    if (in_size == 0 || in_size > size_t(INT_MAX) || out_size > size_t(INT_MAX)) return -1;
+    const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(in), reinterpret_cast<char*>(out), int(in_size), int(out_size));
+    return n < 0 ? -1 : long(n);
+}
+
 }  // namespace
+
+bool lz4_decode_exact(const uint8_t* in, size_t in_size, uint8_t* out, size_t out_size) {
+    const long n = lz4_decode(in, in_size, out, out_size);
+    return n >= 0 && size_t(n) == out_size;
+}
+
+ReadResult read_page(const PackFolder& folder, const PreloadPage& pg, std::vector<uint8_t>& texels,
+                     std::vector<uint8_t>& packed, std::string& why, PageTimes& times) {
+    times = PageTimes();
+    const size_t need = pg.texel_bytes();
+    // The texels' buffer first: with no memory for it, nothing is read.
+    try {
+        texels.reserve(need);
+    } catch (const std::bad_alloc&) {
+        why = "no memory for its " + std::to_string((unsigned long long)need) + " bytes of texels";
+        return ReadResult::NoMemory;
+    }
+    // A regular file right in the pack's folder, of the manifest's size, checked on the handle it is
+    // read from (texture_pack_file.h). Uncompressed, it is read into the texels' buffer.
+    std::vector<uint8_t>& file = pg.lz4 ? packed : texels;
+    double t0 = now_seconds();
+    const ReadResult rr = folder.read(pg.file, pg.stored, true, file, why);
+    times.read = now_seconds() - t0;
+    if (rr != ReadResult::Ok) {
+        texels.clear();
+        return rr;
+    }
+    // The file's own bytes match the manifest before anything decodes them.
+    uint8_t digest[32];
+    t0 = now_seconds();
+    sha256(file.data(), file.size(), digest);
+    times.hash = now_seconds() - t0;
+    if (std::memcmp(digest, pg.sha256, 32) != 0) {
+        why = "not the page the manifest describes (SHA-256 " + hex(digest, 32) + ")";
+        texels.clear();
+        return ReadResult::Invalid;
+    }
+    t0 = now_seconds();
+    if (pg.lz4) {
+        texels.resize(pg.bytes);  // within the capacity reserved
+        const long n = lz4_decode(packed.data(), packed.size(), texels.data(), texels.size());
+        if (n < 0 || size_t(n) != pg.bytes) {
+            why = n < 0 ? "its LZ4 block is malformed or decodes to more than its " + std::to_string(pg.bytes) + " bytes"
+                        : "its LZ4 block decodes to " + std::to_string(n) + " bytes, not its " + std::to_string(pg.bytes);
+            texels.clear();
+            return ReadResult::Invalid;
+        }
+    }
+    if (pg.expand_rgba4444) {
+        texels.resize(need);  // within the capacity reserved
+        expand_rgba4444_in_place(texels.data(), pg.bytes / 2);
+    }
+    times.decode = now_seconds() - t0;
+    return ReadResult::Ok;
+}
 
 void expand_rgba4444(const uint8_t* in, size_t texels, uint8_t* out) {
     for (size_t t = 0; t < texels; t++) {
@@ -41,7 +107,7 @@ void expand_rgba4444_in_place(uint8_t* buf, size_t texels) {
 
 // --- Prepared --------------------------------------------------------------------------------
 
-Prepared::Prepared(Prepared&& o) noexcept : owner_(o.owner_), buf_(std::move(o.buf_)), charge_(o.charge_) {
+Prepared::Prepared(Prepared&& o) noexcept : owner_(o.owner_), buf_(std::move(o.buf_)), charge_(o.charge_), times_(o.times_) {
     o.owner_ = nullptr;
     o.charge_ = 0;
 }
@@ -52,6 +118,7 @@ Prepared& Prepared::operator=(Prepared&& o) noexcept {
         owner_ = o.owner_;
         buf_ = std::move(o.buf_);
         charge_ = o.charge_;
+        times_ = o.times_;
         o.owner_ = nullptr;
         o.charge_ = 0;
     }
@@ -65,6 +132,7 @@ void Prepared::reset() {
     owner->returned(std::move(buf_), charge_);
     release(buf_);
     charge_ = 0;
+    times_ = PageTimes();
 }
 
 // --- Preloader -------------------------------------------------------------------------------
@@ -124,7 +192,7 @@ void Preloader::drop(int page) {
 void Preloader::give_back(std::vector<uint8_t>&& buf, size_t charge) {
     c_.held -= charge;
     const size_t capacity = buf.capacity();
-    if (!stop_ && capacity > 0 && pool_.size() < kPoolBuffers && c_.held + capacity <= cap_) {
+    if (!stop_ && capacity > 0 && pool_.size() < kPoolBuffers && c_.held + main_held_ + capacity <= cap_) {
         pool_.push_back(Pooled{std::move(buf), frame_});  // within the capacity reserved: no allocation
         c_.held += capacity;
         c_.pooled += capacity;
@@ -150,27 +218,42 @@ void Preloader::returned(std::vector<uint8_t>&& buf, size_t charge) {
     work_cv_.notify_one();  // room for the next one
 }
 
-bool Preloader::room_for(size_t need, uint64_t serial, std::vector<uint8_t>& reuse, bool& reused) {
-    // A pooled buffer of about that size: the smallest that holds it, and not more than twice it,
-    // so a big buffer isn't charged for a small page.
+bool Preloader::room_for(size_t need, size_t extra, uint64_t serial, std::vector<uint8_t>& reuse, bool& reused) {
+    // A pooled buffer of about the texels' size: the smallest that holds them, and not more than
+    // twice it, so a big buffer isn't charged for a small page.
+    reused = false;
     size_t best = pool_.size();
     for (size_t k = 0; k < pool_.size(); k++) {
         const size_t c = pool_[k].buf.capacity();
         if (c >= need && c <= 2 * need && (best == pool_.size() || c < pool_[best].buf.capacity())) best = k;
     }
+    uint64_t pooled_frame = 0;
     if (best < pool_.size()) {
         reuse = std::move(pool_[best].buf);
+        pooled_frame = pool_[best].frame;
         c_.pooled -= reuse.capacity();
         pool_.erase(pool_.begin() + std::ptrdiff_t(best));
         reused = true;
-        c_.pool_reuses++;
-        return true;
     }
-    while (c_.held + need > cap_) {
+    // A pooled buffer is charged already; a new one, and the compressed bytes, aren't. A main-thread
+    // read in progress is charged beside them (begin_main_read).
+    size_t more = (reused ? 0 : need) + extra;
+    while (c_.held + main_held_ + more > cap_) {
         if (!pool_.empty()) {
             c_.held -= pool_.back().buf.capacity();
             c_.pooled -= pool_.back().buf.capacity();
             pool_.pop_back();
+            continue;
+        }
+        if (reused && reuse.capacity() > need && c_.held - reuse.capacity() + main_held_ + need + extra <= cap_) {
+            // The pooled buffer taken is bigger than the page (up to twice) and leaves no room, where a
+            // new one of the page's size would fit: it goes, before any page is dropped or the worker
+            // waits for room that a buffer of the right size doesn't need.
+            c_.held -= reuse.capacity();
+            release(reuse);
+            reused = false;
+            more = need + extra;
+            c_.pool_resized++;
             continue;
         }
         int oldest = -1;
@@ -178,18 +261,76 @@ bool Preloader::room_for(size_t need, uint64_t serial, std::vector<uint8_t>& reu
             const Slot& s = slots_[size_t(r)];
             if (r != claimed_ && s.serial < serial && (oldest < 0 || s.order < slots_[size_t(oldest)].order)) oldest = r;
         }
-        if (oldest < 0) return false;
+        if (oldest < 0) {
+            if (reused) {
+                // Back where it was: the pool had room for it a moment ago, so this doesn't allocate.
+                c_.pooled += reuse.capacity();
+                pool_.push_back(Pooled{std::move(reuse), pooled_frame});
+                reused = false;
+            }
+            return false;
+        }
         c_.replaced++;
         drop(oldest);
     }
-    reused = false;
+    if (reused) c_.pool_reuses++;
     return true;
+}
+
+void Preloader::begin_main_read(size_t bytes) {
+    std::unique_lock<std::mutex> lk(mu_);
+    main_held_ = bytes;
+    c_.main_held = bytes;
+    c_.main_reads++;
+    bool yielded = false;
+    // The main read comes first: what the preloader holds gives way until both fit the cap, or
+    // nothing of the preloader's is left (a main read bigger than the cap goes ahead alone).
+    while (c_.held + main_held_ > cap_) {
+        if (!pool_.empty()) {
+            c_.held -= pool_.back().buf.capacity();
+            c_.pooled -= pool_.back().buf.capacity();
+            pool_.pop_back();
+            yielded = true;
+            continue;
+        }
+        int oldest = -1;
+        for (int r : ready_)
+            if (r != claimed_ && (oldest < 0 || slots_[size_t(r)].order < slots_[size_t(oldest)].order)) oldest = r;
+        if (oldest >= 0) {
+            c_.main_dropped++;
+            drop(oldest);
+            yielded = true;
+            continue;
+        }
+        if (working_ >= 0) {
+            // Its buffers are allocated already: wait for the read to end, then drop what it made.
+            const int w = working_;
+            const double t0 = now_seconds();
+            done_cv_.wait(lk, [&] { return working_ != w; });
+            c_.main_drains++;
+            c_.main_drain_seconds += now_seconds() - t0;
+            yielded = true;
+            continue;
+        }
+        break;  // only leases are left (none while the main thread reads), or nothing
+    }
+    if (yielded) c_.main_yields++;
+    c_.peak_with_main = std::max(c_.peak_with_main, c_.held + main_held_);
+}
+
+void Preloader::end_main_read() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        main_held_ = 0;
+        c_.main_held = 0;
+    }
+    work_cv_.notify_one();  // room for the worker's next read
 }
 
 bool Preloader::enqueue(int page, uint64_t serial) {
     if (page < 0 || size_t(page) >= slots_.size()) return false;
     Slot& s = slots_[size_t(page)];
-    if (s.page.texel_bytes() > cap_ || s.page.bytes == 0) return false;
+    if (s.page.texel_bytes() + s.page.packed_bytes() > cap_ || s.page.bytes == 0) return false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (stop_ || !started_ || s.state != State::Idle) return false;
@@ -238,6 +379,7 @@ Preloader::Take Preloader::take(int page, Prepared& out, double* waited_seconds)
     auto hand_out = [&] {
         out.buf_ = std::move(s.texels);
         out.charge_ = s.cost;
+        out.times_ = s.times;
         out.owner_ = this;
         c_.leased += s.cost;  // still held, until the lease goes
         s.cost = 0;
@@ -320,6 +462,14 @@ Preloader::Counters Preloader::counters() const {
     return c_;
 }
 
+void Preloader::set_test_paused(bool paused) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        test_paused_ = paused;
+    }
+    work_cv_.notify_all();
+}
+
 void Preloader::set_test_delay_ms(int ms) {
     std::lock_guard<std::mutex> lk(mu_);
     test_delay_ms_ = ms;
@@ -339,9 +489,9 @@ void Preloader::run() {
         bool reused = false;
         work_cv_.wait(lk, [&] {
             if (stop_) return true;
-            if (queue_.empty()) return false;
+            if (queue_.empty() || test_paused_) return false;
             const Slot& next = slots_[size_t(queue_.front())];
-            return room_for(next.page.texel_bytes(), next.serial, buf, reused);
+            return room_for(next.page.texel_bytes(), next.page.packed_bytes(), next.serial, buf, reused);
         });
         if (stop_) {
             if (reused) give_back(std::move(buf), buf.capacity());
@@ -354,51 +504,48 @@ void Preloader::run() {
         working_ = page;
         drop_working_ = false;
         const PreloadPage& pg = s.page;  // the slot's page description never changes
-        const size_t need = pg.texel_bytes();
-        // Charged from now: a pooled buffer was already, a new one is before it is allocated.
+        const size_t need = pg.texel_bytes(), extra = pg.packed_bytes();
+        // Charged from now: a pooled buffer was already, a new one is before it is allocated, and so
+        // are the compressed bytes (until they are decoded).
         size_t charge = reused ? buf.capacity() : need;
-        if (!reused) c_.held += need;
+        c_.held += (reused ? 0 : need) + extra;
         c_.peak_held = std::max(c_.peak_held, c_.held);
+        c_.peak_with_main = std::max(c_.peak_with_main, c_.held + main_held_);
         const int delay = test_delay_ms_;
         void (*hook)(bool) = test_publish_hook_;
         lk.unlock();
 
         if (delay > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-        const double t0 = now_seconds();
         std::string why;
         bool ok = false;
-        try {
-            // One buffer, the texels' size: the file is read into its first part and, for RGBA
-            // 4444 on PC, expanded in place.
-            if (!reused) buf.reserve(need);
-            // A regular file right in the pack's folder, of the manifest's size, checked on the
-            // handle it is read from (texture_pack_file.h), then its SHA-256 against the manifest.
-            if (folder_.read(pg.file, pg.bytes, true, buf, why) == ReadResult::Ok) {
-                uint8_t digest[32];
-                sha256(buf.data(), buf.size(), digest);
-                if (std::memcmp(digest, pg.sha256, 32) == 0) {
-                    if (pg.expand_rgba4444) {
-                        buf.resize(need);  // within the capacity: no allocation
-                        expand_rgba4444_in_place(buf.data(), pg.bytes / 2);
-                    }
-                    ok = true;
-                }
+        PageTimes times;
+        {
+            // The texels' buffer (the file is read into its first part, or an LZ4 block decoded
+            // into it, and on PC RGBA 4444 expanded in place), and one for the compressed bytes,
+            // freed once they are decoded. The same read, checks and decode as the main thread's.
+            std::vector<uint8_t> packed;
+            try {
+                ok = read_page(folder_, pg, buf, packed, why, times) == ReadResult::Ok;
+            } catch (const std::bad_alloc&) {
+                ok = false;
             }
-        } catch (const std::bad_alloc&) {
-            ok = false;
         }
-        const double dt = now_seconds() - t0;
         if (ok && hook) hook(true);
 
         // Publishing allocates nothing: the slot and ready_'s room were made with the preloader.
         lk.lock();
-        c_.worker_seconds += dt;
+        c_.held -= extra;  // the compressed bytes are freed
+        c_.worker_seconds += times.total();
+        c_.worker_read_seconds += times.read;
+        c_.worker_hash_seconds += times.hash;
+        c_.worker_decode_seconds += times.decode;
         working_ = -1;
         if (buf.capacity() != charge) {
             // A buffer of another size than charged (a read that reallocated): charge what it is.
             c_.held = c_.held - charge + buf.capacity();
             charge = buf.capacity();
             c_.peak_held = std::max(c_.peak_held, c_.held);
+            c_.peak_with_main = std::max(c_.peak_with_main, c_.held + main_held_);
         }
         const bool keep = !stop_ && (!drop_working_ || claimed_ == page);
         if (!ok) {
@@ -415,6 +562,7 @@ void Preloader::run() {
             if (drop_working_) c_.reclaimed++;
             s.texels = std::move(buf);
             s.cost = charge;
+            s.times = times;
             s.frame = frame_;
             s.order = ++made_;
             s.state = State::Ready;
