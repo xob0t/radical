@@ -25,6 +25,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/texture_pack.cpp
   runtime/render/texture_pack_check.cpp
   runtime/render/texture_pack_manifest.cpp
+  runtime/render/texture_pack_file.cpp
   runtime/render/dxbc_scan.cpp
   runtime/render/formats.cpp
   runtime/render/geometry_pool.cpp

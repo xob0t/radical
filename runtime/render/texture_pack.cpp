@@ -16,19 +16,22 @@
 #include "core/sha256.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/texture_pack_file.h"
 #include "scripting/icalls.h"
 
 namespace radical::render::texture_pack {
 
 namespace {
 
-constexpr int kCell = 64;  // texels per side of a cell of a source's frame index
-constexpr int kUV = 4;     // VertexAttribute.TexCoord0
+constexpr int kUV = 4;  // VertexAttribute.TexCoord0
+constexpr size_t kMaxManifestBytes = size_t(64) << 20;
 
 struct Source {
     const ManifestSource* m = nullptr;
     int cols = 0, rows = 0;
-    std::vector<std::vector<uint32_t>> cells;  // frame indices overlapping each kCell square
+    // The frame index: for each kIndexCell square, the frames whose rect and border overlap it
+    // (cell c's are cell_frames[cell_start[c] .. cell_start[c + 1])).
+    std::vector<uint32_t> cell_start, cell_frames;
     Reread reread;
     bool decoded = false;  // materialized at least once
     uint64_t outcomes[int(Outcome::Count)] = {};
@@ -37,30 +40,31 @@ struct Source {
 struct Page {
     const ManifestPage* m = nullptr;
     std::unique_ptr<gfx::Texture> tex;
-    size_t device_bytes = 0;
-    bool bad = false;  // missing or damaged: never used
+    size_t device_bytes = 0;  // the backend's allocation, while resident
+    bool bad = false;         // missing or damaged: never used
     int pins = 0;
     int64_t lru = 0;
     uint32_t loads = 0;
 };
 
 struct Stats {
-    uint64_t loads = 0, evictions = 0, over_budget = 0, copies = 0, independence_checks = 0, pass_checks = 0;
+    uint64_t loads = 0, evictions = 0, over_budget = 0, copies = 0, failed_allocations = 0;
     uint64_t outcomes[int(Outcome::Count)] = {};
     double load_seconds = 0, worst_load = 0, verify_seconds = 0, wait_seconds = 0;
     uint64_t waits = 0;
-    size_t peak = 0;  // resident + in flight
+    size_t peak = 0;        // resident + in flight
+    size_t worst_over = 0;  // the most that was over the budget
 };
 
 struct State {
     bool active = false;
-    bool strict = false;
     std::string dir, path;
     size_t budget = 0;
     Manifest manifest;
     std::vector<Source> sources;
     std::vector<Page> pages;
-    std::unordered_multimap<uint64_t, int> by_size;  // encoded size -> source
+    std::unordered_map<std::string, size_t> passes;  // the two programs' SHA-256 -> declaration
+    std::unordered_multimap<uint64_t, int> by_size;   // encoded size -> source
     std::vector<Texture2D*> stand_ins;
     size_t resident = 0;
     std::deque<std::pair<uint64_t, size_t>> in_flight;  // (fence, bytes) of evicted pages the GPU may still read
@@ -69,6 +73,7 @@ struct State {
     uint64_t window_loads = 0, window_evictions = 0;
     size_t window_peak = 0;
     std::vector<char> drawn_in_window;
+    std::vector<std::function<void()>> on_close;
 };
 State g;
 
@@ -82,24 +87,30 @@ double mib(double b) { return b / (1024.0 * 1024.0); }
 std::string size_str(double b) {
     char s[32];
     if (b < 1024 * 1024) std::snprintf(s, sizeof s, "%.1f KiB", b / 1024);
-    else std::snprintf(s, sizeof s, "%.1f MiB", mib(b));
+    else std::snprintf(s, sizeof s, "%.1f MiB", mib(double(b)));
     return s;
 }
 
-bool read_file(const std::string& path, std::vector<uint8_t>& out, size_t limit) {
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return false;
-    std::fseek(f, 0, SEEK_END);
-    long n = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    if (n < 0 || size_t(n) > limit) {
-        std::fclose(f);
-        return false;
-    }
-    out.resize(size_t(n));
-    bool ok = std::fread(out.data(), 1, out.size(), f) == out.size();
-    std::fclose(f);
-    return ok;
+// What a page is uploaded as on this device.
+gfx::TextureDesc page_desc(const ManifestPage& m) {
+    gfx::TextureDesc d;
+    d.width = m.width;
+    d.height = m.height;
+    d.mips = 1;
+#ifdef __vita__
+    d.format = m.format == kRGBA8 ? gfx::Format::RGBA8 : gfx::Format::RGBA4;  // GXM U4U4U4U4_ABGR, as it is
+#else
+    d.format = gfx::Format::RGBA8;  // D3D11 has no matching 4444 format: RGBA 4444 is expanded
+#endif
+    return d;
+}
+
+// What a page takes on the device, resident or not (for the window's figures).
+size_t page_bytes(const Page& p) {
+    if (p.tex) return p.device_bytes;
+    gfx::Device* dev = gfx::existing_device();
+    const gfx::TextureDesc d = page_desc(*p.m);
+    return dev ? dev->texture_memory_for(d) : gfx::image_size(d.format, d.width, d.height);
 }
 
 size_t in_flight_bytes() {
@@ -117,52 +128,72 @@ void note_peak() {
     const size_t held = g.resident + in_flight_bytes();
     g.stats.peak = std::max(g.stats.peak, held);
     g.window_peak = std::max(g.window_peak, held);
+    if (g.budget && held > g.budget) g.stats.worst_over = std::max(g.stats.worst_over, held - g.budget);
+}
+
+// A page may go only if no pending draw needs it, and the work that last used it is work the
+// device can finish when asked. On GXM that excludes the scene in progress: freeing the page then
+// frees nothing until the scene ends, and its next draw in the scene would load another copy.
+bool evictable(const Page& p, gfx::Device* dev) {
+    if (!p.tex || p.pins > 0) return false;
+    if (!dev) return true;
+    const uint64_t f = dev->texture_fence(p.tex.get());
+    return !f || dev->fence_done(f) || dev->fence_waitable(f);
 }
 
 void evict(int i) {
     Page& p = g.pages[size_t(i)];
     if (!p.tex) return;
     // The device frees it once the GPU is done with what used it: until then it still takes memory.
+    // release_fence also unbinds it wherever it is still bound.
     if (gfx::Device* dev = gfx::existing_device()) g.in_flight.push_back({dev->release_fence(p.tex.get()), p.device_bytes});
     p.tex.reset();
     g.resident -= p.device_bytes;
+    p.device_bytes = 0;
     g.stats.evictions++;
     g.window_evictions++;
 }
 
-// Makes `need` more bytes fit the budget: evicts unpinned pages, least recently drawn first, then
-// waits for the GPU to finish with evicted ones. False if they still don't fit: everything left is
-// pinned, or in use by work the device can't finish yet (GXM's scene in progress).
-bool make_room(size_t need) {
-    if (!g.budget) return true;
-    auto fits = [&] { return g.resident + in_flight_bytes() + need <= g.budget; };
+// Waits for evicted pages' fences, oldest first, while `more` says so. Only fences the device can
+// finish now are waited for.
+void wait_in_flight(const std::function<bool()>& more) {
+    gfx::Device* dev = gfx::existing_device();
+    if (!dev) return;
+    for (size_t k = 0; k < g.in_flight.size() && more();) {
+        const uint64_t f = g.in_flight[k].first;
+        if (dev->fence_done(f) || !dev->fence_waitable(f)) {
+            k++;
+            continue;
+        }
+        const double t0 = now_seconds();
+        const bool done = dev->wait_fence(f);
+        g.stats.wait_seconds += now_seconds() - t0;
+        g.stats.waits++;
+        if (!done) break;
+        in_flight_bytes();  // drops what has passed
+        k = 0;
+    }
+}
+
+// Makes `need` more bytes fit the budget (all = everything that can go goes): evicts pages that may
+// go, least recently drawn first, then waits for the GPU to finish with evicted ones. False if they
+// still don't fit: what is left is pinned, or in use by work the device can't finish yet.
+bool make_room(size_t need, bool all = false) {
+    if (!g.budget && !all) return true;
+    gfx::Device* dev = gfx::existing_device();
+    auto fits = [&] { return !all && g.resident + in_flight_bytes() + need <= g.budget; };
     while (!fits()) {
         int victim = -1;
         for (size_t i = 0; i < g.pages.size(); i++) {
             const Page& p = g.pages[i];
-            if (!p.tex || p.pins > 0) continue;
+            if (!evictable(p, dev)) continue;
             if (victim < 0 || p.lru < g.pages[size_t(victim)].lru) victim = int(i);
         }
         if (victim < 0) break;
         evict(victim);
     }
-    gfx::Device* dev = gfx::existing_device();
-    while (!fits() && dev && !g.in_flight.empty()) {
-        const double t0 = now_seconds();
-        const bool done = dev->wait_fence(g.in_flight.front().first);
-        g.stats.wait_seconds += now_seconds() - t0;
-        g.stats.waits++;
-        if (!done) break;
-    }
-    return fits();
-}
-
-size_t device_bytes_of(const ManifestPage& m) {
-#ifdef __vita__
-    return m.bytes;  // uploaded as it is
-#else
-    return size_t(m.width) * m.height * 4;  // D3D11: RGBA 4444 is expanded to RGBA8
-#endif
+    wait_in_flight([&] { return all ? !g.in_flight.empty() : !fits(); });
+    return all || fits();
 }
 
 Source* source_of(const Texture* t) {
@@ -190,17 +221,53 @@ Reread find_text_asset(const uint8_t* data, size_t size) {
     return nullptr;
 }
 
+std::string pass_key(const uint8_t vs[32], const uint8_t ps[32]) {
+    std::string k(reinterpret_cast<const char*>(vs), 32);
+    k.append(reinterpret_cast<const char*>(ps), 32);
+    return k;
+}
+
+// Index cells [first, last] that [lo, hi) covers, clipped to a source side (as the parser counts).
+void cell_span(int lo, int hi, int side, int& first, int& last) {
+    lo = std::max(lo, 0);
+    hi = std::min(hi, side);
+    first = lo / kIndexCell;
+    last = (std::max(hi, lo + 1) - 1) / kIndexCell;
+}
+
+void build_index(Source& s) {
+    s.cols = (s.m->width + kIndexCell - 1) / kIndexCell;
+    s.rows = (s.m->height + kIndexCell - 1) / kIndexCell;
+    const size_t cells = size_t(s.cols) * size_t(s.rows);
+    s.cell_start.assign(cells + 1, 0);
+    auto each = [&](auto&& f) {
+        for (uint32_t i = 0; i < s.m->frames.size(); i++) {
+            const ManifestFrame& fr = s.m->frames[i];
+            int cx0, cx1, cy0, cy1;
+            cell_span(fr.x - fr.border, fr.x + fr.w + fr.border, s.m->width, cx0, cx1);
+            cell_span(fr.y - fr.border, fr.y + fr.h + fr.border, s.m->height, cy0, cy1);
+            for (int cy = cy0; cy <= cy1; cy++)
+                for (int cx = cx0; cx <= cx1; cx++) f(size_t(cy) * size_t(s.cols) + size_t(cx), i);
+        }
+    };
+    each([&](size_t c, uint32_t) { s.cell_start[c + 1]++; });
+    for (size_t c = 0; c < cells; c++) s.cell_start[c + 1] += s.cell_start[c];
+    s.cell_frames.assign(s.cell_start[cells], 0);
+    std::vector<uint32_t> at(s.cell_start.begin(), s.cell_start.end() - 1);
+    each([&](size_t c, uint32_t i) { s.cell_frames[at[c]++] = i; });
+}
+
 }  // namespace
 
 bool open(const std::string& manifest_path, size_t budget_bytes) {
     close();
     std::vector<uint8_t> data;
-    if (!read_file(manifest_path, data, size_t(1) << 30)) {
-        RERROR("texture-pack", "cannot read %s", manifest_path.c_str());
+    std::string why;
+    if (!read_whole_file(manifest_path, kMaxManifestBytes, data, why)) {
+        RERROR("texture-pack", "cannot read %s: %s", manifest_path.c_str(), why.c_str());
         return false;
     }
     Manifest m;
-    std::string why;
     if (!parse_manifest(data.data(), data.size(), m, why)) {
         RERROR("texture-pack", "%s: %s", manifest_path.c_str(), why.c_str());
         return false;
@@ -210,25 +277,16 @@ bool open(const std::string& manifest_path, size_t budget_bytes) {
     size_t slash = manifest_path.find_last_of("/\\");
     g.dir = slash == std::string::npos ? "." : manifest_path.substr(0, slash);
     g.budget = budget_bytes;
-    if (const char* e = std::getenv("RADICAL_TEXTURE_PACK_STRICT")) g.strict = std::atoi(e) != 0;
     g.pages.resize(g.manifest.pages.size());
-    for (size_t i = 0; i < g.pages.size(); i++) {
-        g.pages[i].m = &g.manifest.pages[i];
-        g.pages[i].device_bytes = device_bytes_of(g.manifest.pages[i]);
-    }
+    for (size_t i = 0; i < g.pages.size(); i++) g.pages[i].m = &g.manifest.pages[i];
+    for (size_t i = 0; i < g.manifest.passes.size(); i++)
+        g.passes.emplace(pass_key(g.manifest.passes[i].vs_sha256, g.manifest.passes[i].ps_sha256), i);
     g.sources.resize(g.manifest.sources.size());
     size_t frames = 0;
     for (size_t k = 0; k < g.sources.size(); k++) {
         Source& s = g.sources[k];
         s.m = &g.manifest.sources[k];
-        s.cols = (s.m->width + kCell - 1) / kCell;
-        s.rows = (s.m->height + kCell - 1) / kCell;
-        s.cells.assign(size_t(s.cols) * s.rows, {});
-        for (uint32_t i = 0; i < s.m->frames.size(); i++) {
-            const ManifestFrame& f = s.m->frames[i];
-            for (int cy = f.y / kCell; cy <= (f.y + f.h - 1) / kCell; cy++)
-                for (int cx = f.x / kCell; cx <= (f.x + f.w - 1) / kCell; cx++) s.cells[size_t(cy) * s.cols + cx].push_back(i);
-        }
+        build_index(s);
         frames += s.m->frames.size();
         g.by_size.emplace(s.m->size, int(k));
     }
@@ -236,26 +294,40 @@ bool open(const std::string& manifest_path, size_t budget_bytes) {
     g.active = true;
     size_t total = 0;
     for (const Page& p : g.pages) total += p.m->bytes;
-    RLOG("texture-pack", "%s: %zu sources, %zu frames, %zu pages (%.1f MiB as %s); budget %s", manifest_path.c_str(),
-         g.sources.size(), frames, g.pages.size(), mib(double(total)), pages_rgba4444() ? "RGBA 4444" : "RGBA8",
+    RLOG("texture-pack", "%s: %zu sources, %zu frames, %zu pages (%.1f MiB as %s), %zu declared passes; budget %s",
+         manifest_path.c_str(), g.sources.size(), frames, g.pages.size(), mib(double(total)),
+         pages_rgba4444() ? "RGBA 4444" : "RGBA8", g.manifest.passes.size(),
          g.budget ? (size_str(double(g.budget)) + " of device memory").c_str() : "none");
-    if (g.strict) RLOG("texture-pack", "strict: a draw that maps into no frame decodes its source");
+    if (g.manifest.passes.empty()) RWARN("texture-pack", "the manifest declares no passes: every draw from a stand-in decodes its source");
     return true;
 }
 
 void close() {
+    // Resources made for this pack go first, while the pack is still as they knew it.
+    std::vector<std::function<void()>> callbacks = std::move(g.on_close);
+    g.on_close.clear();
+    for (auto& f : callbacks) f();
     for (Texture2D* t : g.stand_ins) {
         t->pack_source = -1;  // an empty texture from here on
         t->dirty = true;
     }
     g.stand_ins.clear();
-    for (size_t i = 0; i < g.pages.size(); i++) g.pages[i].tex.reset();
+    for (size_t i = 0; i < g.pages.size(); i++) evict(int(i));
     forget_mesh(nullptr);
     g = State();
 }
 
 bool active() { return g.active; }
-bool strict() { return g.strict; }
+
+void on_close(std::function<void()> f) {
+    if (g.active && f) g.on_close.push_back(std::move(f));
+}
+
+const ManifestPass* declared_pass(const uint8_t vs_sha256[32], const uint8_t ps_sha256[32]) {
+    if (!g.active) return nullptr;
+    auto it = g.passes.find(pass_key(vs_sha256, ps_sha256));
+    return it == g.passes.end() ? nullptr : &g.manifest.passes[it->second];
+}
 
 bool adopt(Texture2D* t, const uint8_t* data, size_t size, bool mark_non_readable, Reread reread) {
     if (!g.active || !t || !data) return false;
@@ -278,7 +350,7 @@ bool adopt(Texture2D* t, const uint8_t* data, size_t size, bool mark_non_readabl
     t->set_loaded_image(s.m->width, s.m->height, std::vector<uint8_t>());
     t->dirty = false;
     t->readable = !mark_non_readable;
-    t->pack_source = int16_t(k);
+    t->pack_source = int32_t(k);
     if (!s.reread) s.reread = std::move(reread);
     if (std::find(g.stand_ins.begin(), g.stand_ins.end(), t) == g.stand_ins.end()) g.stand_ins.push_back(t);
     RLOG("texture-pack", "LoadImage: source %d (%zu bytes, %dx%d, %d mips) is a stand-in served from pages", k, size,
@@ -322,41 +394,68 @@ namespace {
 struct CopyKey {
     uint64_t revision;
     int source, submesh;
+    gfx::Sampler sampler;  // the frame a draw maps into depends on what its filter and wraps reach
 };
 struct CopyEntry {
     CopyKey key;
-    int frame;  // -1: in no frame; -2: not mappable (no readable UVs, nothing drawn)
-    double ku, kv;
-    bool inside;  // every UV in 0..1
+    int frame;  // -1: in no frame; -2: not mappable (no readable UVs, nothing drawn, a ruled-out sampler)
     std::shared_ptr<Mesh> copy;
 };
 std::unordered_map<const Mesh*, std::vector<CopyEntry>> g_copies;
 
-// The frame of `s` holding every UV of `uv` (after moving the bounds' centre into 0..1 by whole
-// units), the smallest if several do. -1 if none.
-int find_frame(const Source& s, double u0, double u1, double v0, double v1, double& ku, double& kv) {
-    ku = std::floor((u0 + u1) / 2);
-    kv = std::floor((v0 + v1) / 2);
-    const int W = s.m->width, H = s.m->height;
-    const double x0 = (u0 - ku) * W, x1 = (u1 - ku) * W, y0 = (v0 - kv) * H, y1 = (v1 - kv) * H;
-    const double eps = 1.0 / 256;
-    int cx = std::clamp(int((x0 + x1) / 2) / kCell, 0, s.cols - 1);
-    int cy = std::clamp(int((y0 + y1) / 2) / kCell, 0, s.rows - 1);
+// The texels a sampler can read for sample positions p0..p1 (in texels of one axis, already moved
+// by whole units), inclusive. Point reads floor(p), bilinear floor(p - 0.5) and the next one. The
+// GPU rounds positions to a sub-texel grid (1/256 on Direct3D 11) before it takes the floor, and
+// interpolation is a little off: a margin of 1/64 texel covers both.
+void footprint(double p0, double p1, bool point, int64_t& lo, int64_t& hi) {
+    constexpr double d = 1.0 / 64;
+    if (point) {
+        lo = int64_t(std::floor(p0 - d));
+        hi = int64_t(std::floor(p1 + d));
+    } else {
+        lo = int64_t(std::floor(p0 - 0.5 - d));
+        hi = int64_t(std::floor(p1 - 0.5 + d)) + 1;
+    }
+}
+
+// The texels of one axis a frame's page holds as the source's own: its rect and its border, but
+// past the source's edge only if the border there holds what this wrap mode reads.
+void frame_span(int x, int w, int border, int side, gfx::Wrap wrap, Edge edge, int64_t& lo, int64_t& hi) {
+    lo = int64_t(x) - border;
+    hi = int64_t(x) + w + border - 1;
+    const bool past = (edge == kEdgeClamp && wrap == gfx::Wrap::Clamp) || (edge == kEdgeRepeat && wrap == gfx::Wrap::Repeat);
+    if (!past) {
+        lo = std::max<int64_t>(lo, 0);
+        hi = std::min<int64_t>(hi, int64_t(side) - 1);
+    }
+}
+
+// The smallest frame of `s` whose page holds every texel in [x0, x1] x [y0, y1] as the source's.
+int find_frame(const Source& s, const gfx::Sampler& smp, int64_t x0, int64_t x1, int64_t y0, int64_t y1) {
+    const int cx = int(std::clamp<int64_t>((x0 + x1) / 2, 0, s.m->width - 1)) / kIndexCell;
+    const int cy = int(std::clamp<int64_t>((y0 + y1) / 2, 0, s.m->height - 1)) / kIndexCell;
+    const size_t c = size_t(cy) * size_t(s.cols) + size_t(cx);
     int best = -1;
-    for (uint32_t i : s.cells[size_t(cy) * s.cols + cx]) {
+    for (uint32_t k = s.cell_start[c]; k < s.cell_start[c + 1]; k++) {
+        const uint32_t i = s.cell_frames[k];
         const ManifestFrame& f = s.m->frames[i];
-        if (x0 < f.x - eps || x1 > f.x + f.w + eps || y0 < f.y - eps || y1 > f.y + f.h + eps) continue;
+        int64_t lx, hx, ly, hy;
+        frame_span(f.x, f.w, f.border, s.m->width, smp.wrap_u, s.m->edge, lx, hx);
+        frame_span(f.y, f.h, f.border, s.m->height, smp.wrap_v, s.m->edge, ly, hy);
+        if (x0 < lx || x1 > hx || y0 < ly || y1 > hy) continue;
         if (best < 0 || uint32_t(f.w) * f.h < uint32_t(s.m->frames[size_t(best)].w) * s.m->frames[size_t(best)].h) best = int(i);
     }
     return best;
 }
 
-// The mesh again with its UVs moved from the source into the page: u' = (u * W + px - x) / page
-// width, and the same for v, in double and rounded once, so UVs on whole texels stay exact. Every
-// other channel shares the source's interned data.
-Mesh* page_copy(const Mesh* src, const ManifestSource& s, const ManifestFrame& f, const ManifestPage& page) {
+// The mesh again with its UVs scaled into the page: u' = u * (source width / page width), and the
+// same for v. Both are powers of two, so the product is exact in float, and the GPU's interpolation
+// and texel addressing of u' in the page give the very positions u gives in the source. Every other
+// channel shares the source's interned data.
+Mesh* page_copy(const Mesh* src, const ManifestSource& s, const ManifestPage& page) {
     std::vector<uint8_t> uvb;
     if (!src->get_channel(kUV, gfx::AttribFormat::Float32, 2, uvb)) return nullptr;
+    const float ku = float(s.width / page.width), kv = float(s.height / page.height);
     auto* m = new Mesh();
     m->hide_flags = 61;  // HideAndDontSave
     m->name = "texture pack copy";
@@ -367,8 +466,8 @@ Mesh* page_copy(const Mesh* src, const ManifestSource& s, const ManifestFrame& f
             auto* uv = reinterpret_cast<float*>(uvb.data());
             const size_t n = uvb.size() / 8;
             for (size_t i = 0; i < n; i++) {
-                uv[2 * i] = float((double(uv[2 * i]) * s.width + (double(f.px) - f.x)) / page.width);
-                uv[2 * i + 1] = float((double(uv[2 * i + 1]) * s.height + (double(f.py) - f.y)) / page.height);
+                uv[2 * i] *= ku;
+                uv[2 * i + 1] *= kv;
             }
             m->set_channel(ch, gfx::AttribFormat::Float32, 2, uvb.data(), int(n), false);
             continue;
@@ -394,13 +493,14 @@ Mesh* page_copy(const Mesh* src, const ManifestSource& s, const ManifestFrame& f
     return m;
 }
 
-CopyEntry make_entry(Mesh* mesh, int k, int submesh) {
-    CopyEntry e{{mesh->revision(), k, submesh}, -2, 0, 0, false, nullptr};
+CopyEntry make_entry(Mesh* mesh, int k, int submesh, const gfx::Sampler& smp) {
+    CopyEntry e{{mesh->revision(), k, submesh, smp}, -2, nullptr};
     std::vector<uint8_t> uvb;
     if (!mesh->get_channel(kUV, gfx::AttribFormat::Float32, 2, uvb) || uvb.size() < 8) return e;
     const auto* uv = reinterpret_cast<const float*>(uvb.data());
     const size_t nv = uvb.size() / 8;
-    // The UVs of the vertices the drawn submeshes use.
+    // The UVs of the vertices the drawn submeshes use. Every sample of a triangle interpolates its
+    // vertices' UVs with weights in 0..1, so the samples lie within these bounds.
     double u0 = INFINITY, u1 = -INFINITY, v0 = INFINITY, v1 = -INFINITY;
     bool any = false;
     for (int sm = submesh < 0 ? 0 : submesh, last = submesh < 0 ? mesh->submesh_count() - 1 : submesh; sm <= last; sm++) {
@@ -419,23 +519,24 @@ CopyEntry make_entry(Mesh* mesh, int k, int submesh) {
     }
     if (!any) return e;
     const Source& s = g.sources[size_t(k)];
-    e.inside = u0 >= 0 && u1 <= 1 && v0 >= 0 && v1 <= 1;
-    e.frame = find_frame(s, u0, u1, v0, v1, e.ku, e.kv);
+    const int W = s.m->width, H = s.m->height;
+    // Repeat reads the same texels a whole unit away: the bounds' centre is moved into 0..1. The
+    // other wrap modes read UVs as they are.
+    const double ku = smp.wrap_u == gfx::Wrap::Repeat ? std::floor((u0 + u1) / 2) : 0;
+    const double kv = smp.wrap_v == gfx::Wrap::Repeat ? std::floor((v0 + v1) / 2) : 0;
+    if (std::fabs(u0) > 1e6 || std::fabs(u1) > 1e6 || std::fabs(v0) > 1e6 || std::fabs(v1) > 1e6) return e;
+    const bool point = smp.filter == gfx::Filter::Point;
+    int64_t x0, x1, y0, y1;
+    footprint((u0 - ku) * W, (u1 - ku) * W, point, x0, x1);
+    footprint((v0 - kv) * H, (v1 - kv) * H, point, y0, y1);
+    e.frame = find_frame(s, smp, x0, x1, y0, y1);
     if (e.frame >= 0) {
         const ManifestFrame& f = s.m->frames[size_t(e.frame)];
-        e.copy.reset(page_copy(mesh, *s.m, f, *g.pages[f.page].m));
+        e.copy.reset(page_copy(mesh, *s.m, *g.pages[f.page].m));
         if (!e.copy) e.frame = -2;
         else g.stats.copies++;
     }
     return e;
-}
-
-// Whether wrap mode w on an axis reads the same texels from the page as from the source, for UVs
-// moved by k whole units: Repeat does when the page side divides the source's (or k is 0);
-// the others only for UVs already in 0..1.
-bool wrap_ok(gfx::Wrap w, double k, bool inside, int source_side, int page_side) {
-    if (w == gfx::Wrap::Repeat) return k == 0 || source_side % page_side == 0;
-    return k == 0 && inside;
 }
 
 }  // namespace
@@ -445,7 +546,7 @@ MapResult map(Texture2D* stand_in, Mesh* mesh, int submesh, const gfx::Sampler& 
     if (!s || !mesh) return MapResult::Unsupported;
     // Mips the pages don't have, or anisotropy that reads past a texel's footprint, would sample
     // differently.
-    if (stand_in->mip_count > 1 || sampler.aniso > 1) return MapResult::Unsupported;
+    if (stand_in->mip_count > 1 || (sampler.aniso > 1 && sampler.filter != gfx::Filter::Point)) return MapResult::Unsupported;
     const int k = stand_in->pack_source;
     std::vector<CopyEntry>& list = g_copies[mesh];
     const uint64_t rev = mesh->revision();
@@ -453,21 +554,21 @@ MapResult map(Texture2D* stand_in, Mesh* mesh, int submesh, const gfx::Sampler& 
     list.erase(std::remove_if(list.begin(), list.end(), [&](const CopyEntry& e) { return e.key.revision != rev; }), list.end());
     CopyEntry* e = nullptr;
     for (CopyEntry& c : list)
-        if (c.key.source == k && c.key.submesh == submesh) e = &c;
+        if (c.key.source == k && c.key.submesh == submesh && c.key.sampler == sampler) e = &c;
     if (!e) {
         if (list.size() >= 8) list.erase(list.begin());
-        list.push_back(make_entry(mesh, k, submesh));
+        list.push_back(make_entry(mesh, k, submesh, sampler));
         e = &list.back();
     }
     if (e->frame == -2) return MapResult::Unsupported;
     if (e->frame < 0) return MapResult::NoFrame;
     const ManifestFrame& f = s->m->frames[size_t(e->frame)];
-    const ManifestPage& pg = *g.pages[f.page].m;
-    if (!wrap_ok(sampler.wrap_u, e->ku, e->inside, s->m->width, pg.width) ||
-        !wrap_ok(sampler.wrap_v, e->kv, e->inside, s->m->height, pg.height))
-        return MapResult::Unsupported;
     out.mesh = e->copy;
     out.page = f.page;
+    out.sampler = gfx::Sampler();
+    out.sampler.filter = sampler.filter;
+    out.sampler.wrap_u = out.sampler.wrap_v = gfx::Wrap::Repeat;
+    out.sampler.aniso = 1;
     return MapResult::Mapped;
 }
 
@@ -509,61 +610,65 @@ gfx::Texture* acquire(int i) {
     gfx::Device* dev = device();
     if (!dev) return nullptr;
     const double t0 = now_seconds();
-    const std::string path = g.dir + "/" + p.m->file;
     std::vector<uint8_t> data;
     uint8_t digest[32];
-    if (!read_file(path, data, p.m->bytes)) {
-        RERROR("texture-pack", "%s: missing or not %u bytes; its draws fall back to their source", path.c_str(), p.m->bytes);
+    std::string why;
+    // A regular file right in the pack's folder, of the manifest's size, checked on the handle it
+    // is read from, before anything is read or hashed.
+    if (!read_contained_file(g.dir, p.m->file, p.m->bytes, data, why)) {
+        RERROR("texture-pack", "%s/%s: %s; its draws fall back to their source", g.dir.c_str(), p.m->file.c_str(), why.c_str());
         p.bad = true;
         return nullptr;
     }
     const double tv = now_seconds();
     sha256(data.data(), data.size(), digest);
     g.stats.verify_seconds += now_seconds() - tv;
-    if (data.size() != p.m->bytes || std::memcmp(digest, p.m->sha256, 32) != 0) {
-        RERROR("texture-pack", "%s: not the page the manifest describes (SHA-256 %s); its draws fall back to their source",
-               path.c_str(), hex(digest, 32).c_str());
+    if (std::memcmp(digest, p.m->sha256, 32) != 0) {
+        RERROR("texture-pack", "%s/%s: not the page the manifest describes (SHA-256 %s); its draws fall back to their source",
+               g.dir.c_str(), p.m->file.c_str(), hex(digest, 32).c_str());
         p.bad = true;
         return nullptr;
     }
-    if (!make_room(p.device_bytes)) {
+    const gfx::TextureDesc d = page_desc(*p.m);
+    const size_t need = dev->texture_memory_for(d);
+    if (!make_room(need)) {
         g.stats.over_budget++;
         if (g.stats.over_budget <= 4)
-            RWARN("texture-pack", "page %d (%s) loads over the %s budget: %s resident are pinned, %s freed but still in use "
-                  "by the GPU%s", i, size_str(double(p.device_bytes)).c_str(), size_str(double(g.budget)).c_str(),
-                  size_str(double(g.resident)).c_str(), size_str(double(in_flight_bytes())).c_str(),
-                  g.stats.over_budget == 4 ? " (said for the first 4)" : "");
+            RWARN("texture-pack", "page %d (%s) loads over the %s budget: %s resident are pinned or in use by the work in "
+                  "progress, %s freed but still in use by the GPU%s", i, size_str(double(need)).c_str(),
+                  size_str(double(g.budget)).c_str(), size_str(double(g.resident)).c_str(),
+                  size_str(double(in_flight_bytes())).c_str(), g.stats.over_budget == 4 ? " (said for the first 4)" : "");
     }
-    gfx::TextureDesc d;
-    d.width = p.m->width;
-    d.height = p.m->height;
-    d.mips = 1;
     std::vector<uint8_t> expanded;
     const uint8_t* texels = data.data();
-    if (p.m->format == kRGBA8) {
-        d.format = gfx::Format::RGBA8;
-    } else {
-#ifdef __vita__
-        d.format = gfx::Format::RGBA4;  // GXM U4U4U4U4_ABGR, uploaded as it is
-#else
-        // D3D11 has no matching 4444 format: each nibble n becomes n * 17, the value the GPU reads.
-        d.format = gfx::Format::RGBA8;
+#ifndef __vita__
+    if (p.m->format == kRGBA4444) {
+        // Each nibble n becomes n * 17, the value the GPU reads.
         expanded.resize(size_t(p.m->width) * p.m->height * 4);
         for (size_t t = 0, n = size_t(p.m->width) * p.m->height; t < n; t++) {
             uint16_t v = uint16_t(data[2 * t] | (data[2 * t + 1] << 8));
             for (int c = 0; c < 4; c++) expanded[4 * t + size_t(c)] = uint8_t(((v >> (4 * c)) & 15) * 17);
         }
         texels = expanded.data();
-#endif
     }
+#endif
     p.tex = dev->create_texture(d, nullptr);
     if (!p.tex) {
-        RERROR("texture-pack", "page %d (%dx%d): no device texture; its draws fall back to their source", i, p.m->width,
-               p.m->height);
-        p.bad = true;
+        // No device memory now: everything that may go goes, and it is tried once more. That is not
+        // damage, so the page stays usable for later draws, unless nothing else held memory.
+        make_room(0, true);
+        p.tex = dev->create_texture(d, nullptr);
+    }
+    if (!p.tex) {
+        g.stats.failed_allocations++;
+        const bool hopeless = g.resident == 0 && in_flight_bytes() == 0;
+        RERROR("texture-pack", "page %d (%dx%d): no device memory for it%s; this draw falls back to its source", i, p.m->width,
+               p.m->height, hopeless ? " with nothing else resident, so it won't be tried again" : "");
+        if (hopeless) p.bad = true;
         return nullptr;
     }
     dev->update_texture(p.tex.get(), 0, texels);
+    p.device_bytes = dev->texture_memory(p.tex.get());
     g.resident += p.device_bytes;
     p.loads++;
     p.pins++;
@@ -590,8 +695,6 @@ void count(Outcome o, Texture2D* stand_in) {
     if (Source* s = source_of(stand_in)) s->outcomes[int(o)]++;
 }
 
-void count_check(bool independent) { (independent ? g.stats.independence_checks : g.stats.pass_checks)++; }
-
 size_t resident_bytes() { return g.resident; }
 
 Snapshot snapshot() {
@@ -599,13 +702,32 @@ Snapshot snapshot() {
     s.resident = g.resident;
     s.in_flight = in_flight_bytes();
     s.peak = g.stats.peak;
+    s.budget = g.budget;
+    s.worst_over = g.stats.worst_over;
     s.loads = g.stats.loads;
     s.evictions = g.stats.evictions;
     s.over_budget = g.stats.over_budget;
     s.copies = g.stats.copies;
-    for (const Page& p : g.pages) s.pinned += p.pins > 0;
+    s.failed_allocations = g.stats.failed_allocations;
+    for (const Page& p : g.pages) {
+        s.pinned += p.pins > 0;
+        s.bad += p.bad;
+    }
     std::memcpy(s.outcomes, g.stats.outcomes, sizeof s.outcomes);
     return s;
+}
+
+PageState page_state(int i) {
+    PageState st;
+    if (!g.active || i < 0 || size_t(i) >= g.pages.size()) return st;
+    const Page& p = g.pages[size_t(i)];
+    st.resident = p.tex != nullptr;
+    st.bad = p.bad;
+    st.pins = p.pins;
+    st.loads = p.loads;
+    st.device_bytes = p.tex ? p.device_bytes : 0;
+    st.texture = p.tex.get();
+    return st;
 }
 
 const Manifest& manifest() { return g.manifest; }
@@ -616,7 +738,7 @@ void log_window(int first, int last) {
     size_t drawn = 0, drawn_pages = 0, resident_pages = 0;
     for (size_t i = 0; i < g.pages.size(); i++) {
         if (g.drawn_in_window[i]) {
-            drawn += g.pages[i].device_bytes;
+            drawn += page_bytes(g.pages[i]);
             drawn_pages++;
         }
         resident_pages += g.pages[i].tex != nullptr;
@@ -633,23 +755,24 @@ void log_window(int first, int last) {
 
 void log_run_end() {
     if (!g.active) return;
-    int decoded = 0;
+    int decoded = 0, bad = 0;
     for (const Source& s : g.sources) decoded += s.decoded;
+    for (const Page& p : g.pages) bad += p.bad;
     const uint64_t* o = g.stats.outcomes;
     RLOG("texture-pack",
          "run: %llu page loads (%.0f ms in all, %.0f ms of it SHA-256, worst %.1f ms), %llu evictions, %llu waits for the "
-         "GPU (%.0f ms), peak %s (resident and in flight; budget %s), %llu loads over budget; draws: %llu to pages, %llu texture-independent, "
-         "decoded for %llu in no frame, %llu by pass, %llu unsupported, %llu by a page that failed; %llu mesh copies, "
-         "%llu pass checks, %llu independence checks; %d sources decoded",
+         "GPU (%.0f ms), peak %s (resident and in flight, as the device allocates; budget %s, at most %s over), %llu loads "
+         "over budget, %llu failed allocations, %d pages unusable; draws: %llu to pages, %llu texture-independent, decoded "
+         "for %llu in no frame, %llu by pass, %llu unsupported, %llu by a page that failed; %llu mesh copies; %d sources decoded",
          (unsigned long long)g.stats.loads, g.stats.load_seconds * 1000, g.stats.verify_seconds * 1000,
          g.stats.worst_load * 1000, (unsigned long long)g.stats.evictions, (unsigned long long)g.stats.waits,
          g.stats.wait_seconds * 1000, size_str(double(g.stats.peak)).c_str(),
-         g.budget ? size_str(double(g.budget)).c_str() : "none", (unsigned long long)g.stats.over_budget,
+         g.budget ? size_str(double(g.budget)).c_str() : "none", size_str(double(g.stats.worst_over)).c_str(),
+         (unsigned long long)g.stats.over_budget, (unsigned long long)g.stats.failed_allocations, bad,
          (unsigned long long)o[int(Outcome::Redirected)], (unsigned long long)o[int(Outcome::Independent)],
          (unsigned long long)o[int(Outcome::DecodedNoFrame)], (unsigned long long)o[int(Outcome::DecodedPass)],
          (unsigned long long)o[int(Outcome::DecodedUnsupported)], (unsigned long long)o[int(Outcome::DecodedPage)],
-         (unsigned long long)g.stats.copies, (unsigned long long)g.stats.pass_checks,
-         (unsigned long long)g.stats.independence_checks, decoded);
+         (unsigned long long)g.stats.copies, decoded);
 }
 
 }  // namespace radical::render::texture_pack

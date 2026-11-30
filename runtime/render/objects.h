@@ -49,7 +49,7 @@ public:
     bool source_loaded = false;
     // A texture pack's stand-in (render/texture_pack.h): the source's index, or -1. It has no
     // pixels; equivalent draws go to its pages, and anything else decodes the source.
-    int16_t pack_source = -1;
+    int32_t pack_source = -1;
 
     gfx::Texture* gpu() override;
     // Resizes the CPU copy to w x h RGBA8 (mips as asked), filled with `fill`.

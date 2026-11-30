@@ -1,13 +1,22 @@
-// Unit tests of the texture pack manifest parser (render/texture_pack_manifest.h) and SHA-256
-// (core/sha256.h): known digests, a well-formed manifest, and the damage the parser must refuse
-// before it allocates for it: truncation, counts the file can't hold, zero sizes, bad names,
-// frames outside their source or page, trailing bytes, duplicate sources.
+// Unit tests of the texture pack manifest parser (render/texture_pack_manifest.h), its file access
+// (render/texture_pack_file.h) and SHA-256 (core/sha256.h): known digests, a well-formed manifest,
+// the damage the parser must refuse before it allocates for it (truncation, counts the file can't
+// hold or the caps refuse, an index too big, zero sizes, sides that aren't powers of two, bad names,
+// frames outside their source or bigger than their page, pass declarations that don't make sense,
+// trailing bytes, duplicate sources), and page files that aren't regular files right in the
+// pack's folder.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include "core/sha256.h"
+#include "render/texture_pack_file.h"
 #include "render/texture_pack_manifest.h"
 
 using namespace radical;
@@ -26,9 +35,13 @@ void put(std::vector<uint8_t>& o, uint64_t v, int n) {
     for (int i = 0; i < n; i++) o.push_back(uint8_t(v >> (8 * i)));
 }
 
+struct Frame {
+    int x, y, w, h, page, border;
+};
+
 struct Builder {
-    std::vector<uint8_t> pages, sources;
-    uint32_t npages = 0, nsources = 0;
+    std::vector<uint8_t> pages, passes, sources;
+    uint32_t npages = 0, npasses = 0, nsources = 0;
     void page(const std::string& name, int w, int h, int fmt, uint32_t bytes) {
         put(pages, name.size(), 2);
         pages.insert(pages.end(), name.begin(), name.end());
@@ -41,24 +54,42 @@ struct Builder {
         pages.insert(pages.end(), d, d + 32);
         npages++;
     }
-    void source(uint64_t size, uint8_t tag, int w, int h, const std::vector<std::vector<int>>& frames) {
+    void pass(uint8_t vs, uint8_t ps, int kind, int mask, const std::string& prop) {
+        uint8_t d[32] = {vs};
+        passes.insert(passes.end(), d, d + 32);
+        d[0] = ps;
+        passes.insert(passes.end(), d, d + 32);
+        put(passes, kind, 1);
+        put(passes, mask, 1);
+        put(passes, prop.size(), 2);
+        passes.insert(passes.end(), prop.begin(), prop.end());
+        npasses++;
+    }
+    void source(uint64_t size, uint8_t tag, int w, int h, const std::vector<Frame>& frames, int edge = kEdgeRepeat) {
         put(sources, size, 8);
         uint8_t d[32] = {tag};
         sources.insert(sources.end(), d, d + 32);
         put(sources, w, 2);
         put(sources, h, 2);
+        put(sources, edge, 1);
+        put(sources, 0, 3);
         put(sources, frames.size(), 4);
-        for (const auto& f : frames)
-            for (int v : f) put(sources, uint32_t(v), 2);
+        for (const Frame& f : frames) {
+            for (int v : {f.x, f.y, f.w, f.h, f.page}) put(sources, uint32_t(v), 2);
+            put(sources, f.border, 1);
+            put(sources, 0, 1);
+        }
         nsources++;
     }
-    std::vector<uint8_t> bytes(uint32_t version = 1) const {
+    std::vector<uint8_t> bytes(uint32_t version = kManifestVersion) const {
         std::vector<uint8_t> o = {'R', 'D', 'T', 'X', 'P', 'A', 'C', 'K'};
         put(o, version, 4);
         put(o, nsources, 4);
         put(o, npages, 4);
+        put(o, npasses, 4);
         put(o, 0, 4);
         o.insert(o.end(), pages.begin(), pages.end());
+        o.insert(o.end(), passes.begin(), passes.end());
         o.insert(o.end(), sources.begin(), sources.end());
         return o;
     }
@@ -68,8 +99,10 @@ Builder good() {
     Builder b;
     b.page("p000.bin", 32, 32, kRGBA8, 32 * 32 * 4);
     b.page("p001.bin", 16, 8, kRGBA4444, 16 * 8 * 2);
-    b.source(1234, 1, 64, 64, {{2, 3, 10, 7, 0, 1, 1}, {40, 40, 8, 6, 1, 2, 1}});
-    b.source(99, 2, 128, 32, {{0, 0, 16, 8, 1, 0, 0}});
+    b.pass(1, 2, kSamplesUV0, 0, "");
+    b.pass(3, 4, kSamplesUV0 | kZeroIndependent, 15, "_Color");
+    b.source(1234, 1, 64, 64, {{2, 3, 10, 7, 0, 1}, {40, 40, 8, 6, 1, 2}});
+    b.source(99, 2, 128, 32, {{0, 0, 16, 8, 1, 0}}, kEdgeClamp);
     return b;
 }
 
@@ -78,10 +111,75 @@ bool parses(const std::vector<uint8_t>& d, std::string& why) {
     return parse_manifest(d.data(), d.size(), m, why);
 }
 
-void refuses(const std::string& what, const std::vector<uint8_t>& d) {
+void refuses(const std::string& what, const std::vector<uint8_t>& d, const char* reason = nullptr) {
     std::string why;
     bool ok = parses(d, why);
-    expect(!ok, "refuses " + what + (ok ? "" : " (" + why + ")"));
+    const bool right = !ok && (!reason || why.find(reason) != std::string::npos);
+    expect(right, "refuses " + what + (ok ? "" : " (" + why + ")"));
+}
+
+Builder one_page(int w = 32, int h = 32) {
+    Builder b;
+    b.page("p.bin", w, h, kRGBA8, uint32_t(w * h * 4));
+    return b;
+}
+
+#ifdef _WIN32
+bool write(const std::string& path, const std::string& bytes) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::fwrite(bytes.data(), 1, bytes.size(), f);
+    return std::fclose(f) == 0;
+}
+#endif
+
+void files() {
+#ifdef _WIN32
+    char tmp[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp);
+    const std::string base = std::string(tmp) + "radical-texture-pack-test-" + std::to_string(GetCurrentProcessId());
+    const std::string dir = base + "\\pack", outside = base + "\\outside";
+    CreateDirectoryA(base.c_str(), nullptr);
+    CreateDirectoryA(dir.c_str(), nullptr);
+    CreateDirectoryA(outside.c_str(), nullptr);
+    write(dir + "\\page.bin", "0123456789");
+    write(outside + "\\secret.bin", "0123456789");
+    CreateDirectoryA((dir + "\\folder.bin").c_str(), nullptr);
+    std::vector<uint8_t> out;
+    std::string why;
+    expect(read_contained_file(dir, "page.bin", 10, out, why) && out.size() == 10 && out[9] == '9', "reads a page in the pack's folder");
+    expect(!read_contained_file(dir, "page.bin", 11, out, why), "refuses a page of another size before reading it (" + why + ")");
+    expect(!read_contained_file(dir, "folder.bin", 10, out, why), "refuses a folder (" + why + ")");
+    expect(!read_contained_file(dir, "missing.bin", 10, out, why), "refuses a missing page (" + why + ")");
+    for (const char* n : {"..\\outside\\secret.bin", "../outside/secret.bin", "..", ".", "a:b", "C:\\x"})
+        expect(!read_contained_file(dir, n, 10, out, why), std::string("refuses the name '") + n + "' (" + why + ")");
+    expect(!read_contained_file(dir, "NUL", 0, out, why), "refuses a device name (" + why + ")");
+    // A symbolic link out of the folder needs a privilege (or developer mode) to make; a junction
+    // to a folder doesn't, and must be refused as a page too.
+    const std::string link = dir + "\\link.bin";
+    if (CreateSymbolicLinkA(link.c_str(), (outside + "\\secret.bin").c_str(), 0x2 /* allow unprivileged */)) {
+        expect(!read_contained_file(dir, "link.bin", 10, out, why), "refuses a symbolic link out of the folder (" + why + ")");
+        DeleteFileA(link.c_str());
+    } else {
+        std::printf("SKIP a symbolic link: this account can't make one (error %lu)\n", GetLastError());
+    }
+    const std::string junction = dir + "\\junction.bin";
+    std::string cmd = "cmd /c mklink /J \"" + junction + "\" \"" + outside + "\" >NUL 2>&1";
+    if (std::system(cmd.c_str()) == 0) {
+        expect(!read_contained_file(dir, "junction.bin", 10, out, why), "refuses a junction out of the folder (" + why + ")");
+        RemoveDirectoryA(junction.c_str());
+    } else {
+        std::printf("SKIP a junction: mklink /J failed\n");
+    }
+    expect(read_whole_file(dir + "\\page.bin", 10, out, why) && out.size() == 10, "reads a whole manifest");
+    expect(!read_whole_file(dir + "\\page.bin", 9, out, why), "refuses a manifest over the limit (" + why + ")");
+    DeleteFileA((dir + "\\page.bin").c_str());
+    RemoveDirectoryA((dir + "\\folder.bin").c_str());
+    DeleteFileA((outside + "\\secret.bin").c_str());
+    RemoveDirectoryA(dir.c_str());
+    RemoveDirectoryA(outside.c_str());
+    RemoveDirectoryA(base.c_str());
+#endif
 }
 
 }  // namespace
@@ -99,7 +197,7 @@ int main() {
     {
         Sha256 s;
         std::string chunk(1000, 'a');
-        for (int i = 0; i < 1000; i++) s.update(chunk.data(), i % 2 ? 1000 : 1000);
+        for (int i = 0; i < 1000; i++) s.update(chunk.data(), 1000);
         s.finish(d);
         expect(hex(d, 32) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "SHA-256 of a million 'a's");
     }
@@ -112,7 +210,10 @@ int main() {
         bool ok = parse_manifest(data.data(), data.size(), m, why);
         expect(ok && m.pages.size() == 2 && m.sources.size() == 2 && m.pages[1].file == "p001.bin" &&
                    m.pages[1].format == kRGBA4444 && m.sources[0].size == 1234 && m.sources[0].frames.size() == 2 &&
-                   m.sources[0].frames[1].x == 40 && m.sources[1].width == 128 && m.sources[0].sha256[0] == 1,
+                   m.sources[0].frames[1].x == 40 && m.sources[0].frames[1].border == 2 && m.sources[1].width == 128 &&
+                   m.sources[0].sha256[0] == 1 && m.sources[0].edge == kEdgeRepeat && m.sources[1].edge == kEdgeClamp &&
+                   m.passes.size() == 2 && m.passes[1].zero_property == "_Color" && m.passes[1].mask == 15 &&
+                   m.passes[0].kind == kSamplesUV0 && m.index_cells == 1 + 2 && m.index_entries == 3,
                "parses a well-formed manifest" + (ok ? std::string() : " (" + why + ")"));
     }
     // Damage.
@@ -125,22 +226,45 @@ int main() {
         std::vector<uint8_t> extra = data;
         extra.push_back(0);
         refuses("a byte after the last record", extra);
-        refuses("another version", good().bytes(2));
+        refuses("format 1", good().bytes(1));
         std::vector<uint8_t> magic = data;
         magic[0] = 'X';
         refuses("another magic", magic);
         std::vector<uint8_t> huge = data;
-        huge[16] = huge[17] = huge[18] = 0xff;  // pages: 16 million
-        refuses("a page count the file can't hold", huge);
+        huge[16] = 0xfe;
+        huge[17] = 0xff;  // pages: 65534
+        refuses("a page count the file can't hold", huge, "don't fit");
+        huge[18] = 1;  // pages: over the cap
+        refuses("a page count over the cap", huge, "more than");
         std::vector<uint8_t> huge_sources = data;
-        huge_sources[12] = huge_sources[13] = huge_sources[14] = huge_sources[15] = 0xff;
-        refuses("a source count the file can't hold", huge_sources);
+        huge_sources[12] = 0xff;
+        huge_sources[13] = 0x0f;  // 4095 sources
+        refuses("a source count the file can't hold", huge_sources, "don't fit");
+        huge_sources[13] = 0x10;  // 4351
+        refuses("a source count over the cap", huge_sources, "more than");
+        std::vector<uint8_t> huge_passes = data;
+        huge_passes[20] = 0xff;
+        huge_passes[21] = 0x03;  // 1023
+        refuses("a pass count the file can't hold", huge_passes, "don't fit");
+        huge_passes[21] = 0x04;
+        refuses("a pass count over the cap", huge_passes, "more than");
     }
     {
         Builder b;
         b.page("p000.bin", 0, 32, kRGBA8, 0);
         b.source(10, 1, 64, 64, {});
         refuses("a page of width 0", b.bytes());
+    }
+    {
+        Builder b;
+        b.page("p000.bin", 24, 32, kRGBA8, 24 * 32 * 4);
+        b.source(10, 1, 64, 64, {});
+        refuses("a page side that isn't a power of two", b.bytes(), "power of two");
+    }
+    {
+        Builder b = one_page();
+        b.source(10, 1, 96, 64, {});
+        refuses("a source side that isn't a power of two", b.bytes(), "power of two");
     }
     {
         Builder b;
@@ -154,58 +278,65 @@ int main() {
         b.source(10, 1, 64, 64, {});
         refuses("an unknown texel format", b.bytes());
     }
-    for (const char* name : {"../p.bin", "a/b.bin", ".hidden", "p\\q", ""}) {
+    for (const char* name : {"../p.bin", "a/b.bin", ".hidden", "p\\q", "", "a:b"}) {
         Builder b;
         b.page(name, 4, 4, kRGBA8, 64);
         b.source(10, 1, 64, 64, {});
         refuses(std::string("the page file name '") + name + "'", b.bytes());
     }
     {
-        Builder b;
-        b.page("p.bin", 32, 32, kRGBA8, 4096);
+        Builder b = one_page();
         b.source(0, 1, 64, 64, {});
         refuses("a source of 0 bytes", b.bytes());
     }
     {
-        Builder b;
-        b.page("p.bin", 32, 32, kRGBA8, 4096);
+        Builder b = one_page();
         b.source(10, 1, 0, 64, {});
         refuses("a source of width 0", b.bytes());
     }
     {
-        Builder b;
-        b.page("p.bin", 32, 32, kRGBA8, 4096);
-        b.source(10, 1, 64, 64, {{0, 0, 0, 4, 0, 0, 0}});
+        Builder b = one_page();
+        b.source(10, 1, 64, 64, {}, 3);
+        refuses("an unknown edge", b.bytes());
+    }
+    {
+        Builder b = one_page();
+        b.source(10, 1, 64, 64, {{0, 0, 0, 4, 0, 0}});
         refuses("an empty frame", b.bytes());
     }
     {
-        Builder b;
-        b.page("p.bin", 32, 32, kRGBA8, 4096);
-        b.source(10, 1, 64, 64, {{60, 0, 8, 4, 0, 0, 0}});
+        Builder b = one_page();
+        b.source(10, 1, 64, 64, {{60, 0, 8, 4, 0, 0}});
         refuses("a frame outside its source", b.bytes());
     }
     {
-        Builder b;
-        b.page("p.bin", 32, 32, kRGBA8, 4096);
-        b.source(10, 1, 64, 64, {{0, 0, 8, 4, 0, 30, 0}});
-        refuses("a frame outside its page", b.bytes());
+        Builder b = one_page();
+        b.source(10, 1, 64, 64, {{0, 0, 33, 4, 0, 0}});
+        refuses("a frame bigger than its page", b.bytes(), "bigger than its page");
     }
     {
-        Builder b;
-        b.page("p.bin", 32, 32, kRGBA8, 4096);
-        b.source(10, 1, 64, 64, {{0, 0, 8, 4, 1, 0, 0}});
+        Builder b = one_page(64, 32);
+        b.source(10, 1, 32, 32, {{0, 0, 8, 4, 0, 0}});
+        refuses("a page wider than its frame's source", b.bytes(), "bigger than the source");
+    }
+    {
+        Builder b = one_page();
+        b.source(10, 1, 64, 64, {{0, 0, 8, 4, 1, 0}});
         refuses("a frame on a page that isn't there", b.bytes());
     }
     {
-        Builder b;
-        b.page("p.bin", 32, 32, kRGBA8, 4096);
-        b.source(10, 1, 64, 64, {});
-        b.source(11, 1, 64, 64, {});
-        refuses("two sources with one digest", b.bytes());
+        Builder b = one_page();
+        b.source(10, 1, 64, 64, {{0, 0, 8, 4, 0, kMaxBorder + 1}});
+        refuses("a border over the cap", b.bytes(), "border");
     }
     {
-        Builder b;
-        b.page("p.bin", 32, 32, kRGBA8, 4096);
+        Builder b = one_page();
+        b.source(10, 1, 64, 64, {});
+        b.source(11, 1, 64, 64, {});
+        refuses("two sources with one digest", b.bytes(), "same digest");
+    }
+    {
+        Builder b = one_page();
         b.source(10, 1, 64, 64, {});
         std::vector<uint8_t> data = b.bytes();
         // The frame count of the only source says 100000: more than the file holds.
@@ -213,8 +344,51 @@ int main() {
         data[at] = 0xa0;
         data[at + 1] = 0x86;
         data[at + 2] = 0x01;
-        refuses("a frame count the file can't hold", data);
+        refuses("a frame count the file can't hold", data, "don't fit");
+        data[at] = data[at + 1] = 0xff;
+        data[at + 2] = 0x3f;  // 4 million
+        refuses("a frame count over the cap", data, "frames in all");
     }
+    // Passes.
+    {
+        Builder b = one_page();
+        b.pass(1, 2, 0, 0, "");
+        refuses("a pass of no kind", b.bytes(), "kind");
+        Builder c = one_page();
+        c.pass(1, 2, 4, 0, "");
+        refuses("a pass of an unknown kind", c.bytes(), "kind");
+        Builder e = one_page();
+        e.pass(1, 2, kZeroIndependent, 0, "_Color");
+        refuses("a zero rule with no components", e.bytes(), "mask");
+        Builder f = one_page();
+        f.pass(1, 2, kZeroIndependent, 15, "");
+        refuses("a zero rule with no property", f.bytes(), "property");
+        Builder g = one_page();
+        g.pass(1, 2, kSamplesUV0, 1, "");
+        refuses("a mask without a zero rule", g.bytes());
+        Builder h = one_page();
+        h.pass(1, 2, kZeroIndependent, 1, "_Co lor");
+        refuses("a property name that isn't one", h.bytes(), "property");
+        Builder k = one_page();
+        k.pass(1, 2, kSamplesUV0, 0, "");
+        k.pass(1, 2, kZeroIndependent, 1, "_Color");
+        refuses("two declarations of one pair of programs", k.bytes(), "same programs");
+    }
+    // The frame index's caps: 65 sources of 16384 x 16384 are 4.26 million cells; 520 frames of
+    // 8192 x 8192 are 8.5 million entries.
+    {
+        Builder b = one_page();
+        for (int s = 0; s < 65; s++) b.source(10 + s, uint8_t(s + 1), kMaxSide, kMaxSide, {});
+        refuses("an index of too many cells", b.bytes(), "cells");
+    }
+    {
+        Builder b;
+        b.page("p.bin", 8192, 8192, kRGBA8, 8192u * 8192u * 4u);
+        std::vector<Frame> frames(520, Frame{0, 0, 8192, 8192, 0, 0});
+        b.source(10, 1, 16384, 16384, frames);  // each frame: 128 x 128 cells, 8.5 million in all
+        refuses("an index of too many entries", b.bytes(), "entries");
+    }
+    files();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

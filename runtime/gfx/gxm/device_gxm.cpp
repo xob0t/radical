@@ -434,6 +434,10 @@ public:
     bool fence_done(uint64_t fence) override;
     bool wait_fence(uint64_t fence) override;
     uint64_t release_fence(Texture* t) override;
+    bool fence_waitable(uint64_t fence) override { return fence_done(fence) || fence <= ended_scenes_; }
+    uint64_t texture_fence(const Texture* t) override { return t ? static_cast<const GxmTexture*>(t)->last_use : 0; }
+    size_t texture_memory_for(const TextureDesc& d) override;
+    size_t texture_memory(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
@@ -1232,6 +1236,25 @@ bool GxmDevice::wait_fence(uint64_t fence) {
     while (!fence_done(fence) && platform::now() - t0 < 5.0) sceKernelDelayThread(100);
     g_gpu_wait += platform::now() - t0;
     return fence_done(fence);
+}
+
+size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
+    // As create_texture allocates it, and as Heap::alloc rounds that (16 bytes; a block of its own,
+    // in whole granules, from half a block up).
+    const size_t w = size_t(std::max(1, d.width)), h = size_t(std::max(1, d.height));
+    size_t bytes;
+    if (d.render_target && !is_depth(d.format)) bytes = align_up(w, 32) * 4 * h;
+    else if (is_block(d.format)) bytes = image_size(d.format, std::max(int(w), 4), std::max(int(h), 4));
+    else if (is_depth(d.format)) return image_size(d.format, int(w), int(h));
+    else bytes = align_up(w, 8) * format_bytes(d.format) * h;
+    bytes = align_up(std::max<size_t>(bytes, 16), 16);
+    if (bytes >= (size_t(16) << 20) / 2) bytes = align_up(bytes, size_t(256) * 1024);
+    return bytes;
+}
+
+size_t GxmDevice::texture_memory(const Texture* t) {
+    auto* g = static_cast<const GxmTexture*>(t);
+    return g ? g->mem.size : 0;
 }
 
 uint64_t GxmDevice::release_fence(Texture* t) {

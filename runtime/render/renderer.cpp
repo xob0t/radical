@@ -128,7 +128,7 @@ const Derived& derived(int32_t id) {
 struct Substitute {
     int32_t prop = -1;            // the property replaced (_MainTex); -1: none
     gfx::Texture* gpu = nullptr;  // bound instead; null with `independent`: the shader's default
-    gfx::Sampler sampler;         // the original texture's
+    gfx::Sampler sampler;         // the page's (texture_pack::Mapping)
     int page = -1;                // the page pinned for this draw
     bool independent = false;     // the pass was shown not to read it
 };
@@ -797,8 +797,6 @@ void bind_device_target(RenderTexture* rt) {
     dev->target_size(g_target_w, g_target_h);
 }
 
-gfx::Viewport g_viewport;  // the last one set, to put back after a texture pack check
-
 // Sets the device viewport from a rect in Unity's pixel coordinates (origin bottom-left).
 void set_pixel_viewport(const Rect& r) {
     gfx::Device* dev = device();
@@ -810,240 +808,25 @@ void set_pixel_viewport(const Rect& r) {
     int y = int(std::lround(r.y));
     v.y = g_target_is_texture ? y : g_target_h - y - v.height;
     dev->set_viewport(v);
-    g_viewport = v;
 }
 
 // --- texture packs: which draws may leave the stand-in -----------------------------------------
 //
 // A draw whose _MainTex is a texture pack's stand-in (render/texture_pack.h) goes to a page only if
-// that draws the same, pass by pass:
-//   - Statically, from the reflection data: the pass binds the stand-in only as _MainTex, in the
+// that draws the same, pass by pass. Whether a pass samples _MainTex at the mesh's UVs can't be told
+// in general from its programs or from test draws (a pass may sample elsewhere for other uniforms,
+// vertex colours or matrices than a test used), so the game port, which knows its shaders, declares
+// it in the manifest, by the SHA-256 of the game's own programs (texture_pack_manifest.h):
+//   - Statically, from the reflection data, the pass binds the stand-in only as _MainTex, in the
 //     fragment program, whose samplers are the textures' own (no inline samplers); it doesn't read
 //     _MainTex_TexelSize; and if it reads _MainTex_ST, that is (1, 1, 0, 0).
-//   - By drawing, once per pair of programs: a frame drawn from a small test source and from a test
-//     page holding it, at 1:1 and moved by -1 with Repeat, reads back the same. A pass that doesn't
-//     sample _MainTex at the mesh's UVs fails. (If the pass's output doesn't depend on the texture
-//     at the draw's values, the check tells nothing about UVs and waits for a later draw.)
-//   - The mapping (texture_pack::map): the drawn UVs lie in one frame, the sampler reaches the same
-//     texels in the page, and the stand-in has no mips.
+//   - The port declares the pair of programs kSamplesUV0.
+//   - The mapping (texture_pack::map): every texel the stand-in's sampler can reach at the drawn UVs
+//     lies in one frame and its border, and the stand-in has no mips.
 // A draw that can't go to a page draws without the stand-in's texels only if every pass that binds
-// it gives the same output for four constant textures at the draw's own values (cached by
-// programs and constants), such as a fill drawn with a colour multiplier of 0. Otherwise, and
-// always with RADICAL_TEXTURE_PACK_STRICT=1, the stand-in decodes its source.
-// The checks draw into their own small targets: before a camera binds its own, or (DrawMeshNow)
-// with the target and the viewport put back after.
-
-struct PackChecks {
-    bool made = false, usable = false;
-    RenderTexture* frame_rt = nullptr;  // kFrameW x kFrameH
-    RenderTexture* const_rt = nullptr;  // 4 x 4
-    std::unique_ptr<gfx::Texture> source[2], page, constant[4];
-    Mesh* quad = nullptr;
-    std::map<std::pair<const void*, const void*>, int> uv;  // 1 the same, 0 not
-    std::map<std::string, bool> independent;                // by programs and constants
-};
-PackChecks g_checks;
-constexpr int kSrc = 16, kPage = 8, kFrameX = 3, kFrameY = 4, kFrameW = 6, kFrameH = 5, kPageX = 1, kPageY = 2;
-
-uint32_t test_texel(int x, int y, int salt) {
-    uint32_t h = uint32_t(x * 73856093) ^ uint32_t(y * 19349663) ^ uint32_t(salt * 83492791);
-    h ^= h >> 13;
-    h *= 0x5bd1e995u;
-    h ^= h >> 15;
-    return h | 0x10101010u;  // no zero channel, so a product with the texel can't hide it
-}
-
-bool make_checks() {
-    PackChecks& c = g_checks;
-    if (c.made) return c.usable;
-    c.made = true;
-    gfx::Device* dev = device();
-    if (!dev) return false;
-    auto make_rt = [](int w, int h) -> RenderTexture* {
-        auto* rt = new RenderTexture();
-        rt->name = "texture pack check";
-        rt->hide_flags = 61;  // HideAndDontSave
-        rt->width = w;
-        rt->height = h;
-        rt->color_format = fmt::R8G8B8A8_UNorm;
-        rt->depth_format = fmt::None;
-        if (!rt->create()) {
-            delete rt;
-            return nullptr;
-        }
-        return rt;
-    };
-    c.frame_rt = make_rt(kFrameW, kFrameH);
-    c.const_rt = make_rt(4, 4);
-    gfx::TextureDesc d;
-    d.width = d.height = kSrc;
-    std::vector<uint32_t> px(size_t(kSrc) * kSrc);
-    for (int k = 0; k < 2; k++) {
-        for (int y = 0; y < kSrc; y++)
-            for (int x = 0; x < kSrc; x++) px[size_t(y) * kSrc + x] = test_texel(x, y, k);
-        c.source[k] = dev->create_texture(d, px.data());
-    }
-    // The page: source 0's frame at (kPageX, kPageY), other texels around it.
-    std::vector<uint32_t> pg(size_t(kPage) * kPage);
-    for (int y = 0; y < kPage; y++)
-        for (int x = 0; x < kPage; x++) {
-            const bool in = x >= kPageX && x < kPageX + kFrameW && y >= kPageY && y < kPageY + kFrameH;
-            pg[size_t(y) * kPage + x] = in ? test_texel(x - kPageX + kFrameX, y - kPageY + kFrameY, 0) : test_texel(x, y, 7);
-        }
-    d.width = d.height = kPage;
-    c.page = dev->create_texture(d, pg.data());
-    const uint32_t constants[4] = {0x00000000u, 0xffffffffu, 0x4080ff20u, 0xc020a0ffu};
-    d.width = d.height = 4;
-    for (int k = 0; k < 4; k++) {
-        std::vector<uint32_t> cpx(16, constants[k]);
-        c.constant[k] = dev->create_texture(d, cpx.data());
-    }
-    c.quad = new Mesh();
-    c.quad->name = "texture pack check quad";
-    c.quad->hide_flags = 61;
-    const float pos[12] = {-1, -1, 0, -1, 1, 0, 1, -1, 0, 1, 1, 0};
-    const float col[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-    const float uv[8] = {0, 0, 0, 1, 1, 0, 1, 1};
-    const uint32_t idx[6] = {0, 1, 2, 2, 1, 3};
-    c.quad->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 4, true);
-    c.quad->set_channel(3, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(col), 4, false);
-    c.quad->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv), 4, false);
-    c.quad->set_indices(0, 0, idx, 6, true, 0);
-    c.usable = c.frame_rt && c.const_rt && c.source[0] && c.source[1] && c.page && c.constant[3];
-    if (!c.usable) RWARN("texture-pack", "no device resources for the pass checks: draws from stand-ins decode their sources");
-    return c.usable;
-}
-
-DrawEnv check_env(int w, int h) {
-    DrawEnv e;
-    e.world = e.view = e.proj_gl = Matrix4::identity();
-    e.into_texture = true;
-    e.proj_gpu = gpu_projection(e.proj_gl, true);
-    e.vp = e.proj_gpu;
-    e.target_w = w;
-    e.target_h = h;
-    return e;
-}
-
-// One pass over a whole check target, the quad's UVs [u0, u1] x [v0, v1], `tex` as _MainTex with
-// point sampling; blending, depth and culling off, so the read-back is the fragment program's.
-bool check_draw(const ShaderData& sd, const ShaderPass& pass, const Props& base, const std::vector<std::string>& keywords,
-                RenderTexture* rt, gfx::Texture* tex, gfx::Wrap wrap, float u0, float u1, float v0, float v1,
-                std::vector<uint8_t>& out) {
-    Substitute s;
-    s.prop = builtins().main_tex;
-    s.gpu = tex;
-    s.sampler.filter = gfx::Filter::Point;
-    s.sampler.wrap_u = s.sampler.wrap_v = wrap;
-    Props p = base;
-    p.sub = &s;
-    const float uv[8] = {u0, v0, u0, v1, u1, v0, u1, v1};
-    g_checks.quad->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv), 4, false);
-    MeshCall mc;
-    if (!mesh_geometry(g_checks.quad, 0, mc)) return false;
-    static PreparedPass pp;
-    if (!prepare_pass(sd, pass, p, keywords, check_env(rt->width, rt->height), pp)) return false;
-    gfx::PipelineState& st = pp.state;
-    st.blend.src = st.blend.src_alpha = 1;  // One
-    st.blend.dst = st.blend.dst_alpha = 0;  // Zero
-    st.blend.op = st.blend.op_alpha = 0;    // Add
-    st.blend.write_mask = 15;
-    st.ztest = 8;  // Always
-    st.zwrite = false;
-    st.cull = 0;
-    st.front_ccw = true;
-    st.scissor = false;
-    gfx::Device* dev = device();
-    dev->set_render_target(rt->color.get(), nullptr);
-    dev->set_viewport({0, 0, rt->width, rt->height});
-    const float clear[4] = {0.25f, 0.5f, 0.75f, 0.5f};
-    dev->clear(true, clear, false, 0, false, 0);
-    submit_pass(pp, mc.call);
-    return dev->read_pixels(rt->color.get(), 0, 0, rt->width, rt->height, out);
-}
-
-// Puts the renderer's target and viewport back after the checks.
-struct TargetSaver {
-    RenderTexture* active = g_active;
-    gfx::Viewport viewport = g_viewport;
-    ~TargetSaver() {
-        bind_device_target(active);
-        if (gfx::Device* dev = device()) dev->set_viewport(viewport);
-        g_viewport = viewport;
-    }
-};
-
-std::string constants_key(const PreparedPass& pp) {
-    std::string k(reinterpret_cast<const char*>(&pp.vs), sizeof pp.vs);
-    k.append(reinterpret_cast<const char*>(&pp.ps), sizeof pp.ps);
-    k.append(reinterpret_cast<const char*>(pp.data.data()), pp.data.size());
-    return k;
-}
-
-// True if the pass's output is the same for four constant textures as _MainTex, at these values.
-bool pass_ignores_main_tex(const ShaderData& sd, const ShaderPass& pass, const Props& p, const std::vector<std::string>& kw) {
-    if (!make_checks()) return false;
-    static PreparedPass key_pp;
-    // The key: the programs and the constants the draw would send (with a check texture bound, so
-    // the stand-in isn't touched).
-    Substitute s;
-    s.prop = builtins().main_tex;
-    s.gpu = g_checks.constant[0].get();
-    Props kp = p;
-    kp.sub = &s;
-    if (!prepare_pass(sd, pass, kp, kw, check_env(4, 4), key_pp)) return true;  // draws nothing
-    const std::string key = constants_key(key_pp);
-    auto it = g_checks.independent.find(key);
-    if (it != g_checks.independent.end()) return it->second;
-    texture_pack::count_check(true);
-    TargetSaver saver;
-    std::vector<uint8_t> first, img;
-    bool same = true;
-    for (int k = 0; k < 4 && same; k++) {
-        if (!check_draw(sd, pass, p, kw, g_checks.const_rt, g_checks.constant[k].get(), gfx::Wrap::Repeat, 0, 1, 0, 1, img)) {
-            same = false;
-            break;
-        }
-        if (k == 0) first = img;
-        else same = img == first;
-    }
-    if (g_checks.independent.size() > 4096) g_checks.independent.clear();
-    g_checks.independent.emplace(key, same);
-    return same;
-}
-
-// 1: the pass samples _MainTex at the mesh's UVs, so a page draws the same; 0: it doesn't; -1: not
-// known yet (at these values its output doesn't depend on the texture).
-int pass_samples_at_uv(const ShaderData& sd, const ShaderPass& pass, const ProgramVariant* vs, const ProgramVariant* ps,
-                       const Props& p, const std::vector<std::string>& kw) {
-    auto it = g_checks.uv.find({vs, ps});
-    if (it != g_checks.uv.end()) return it->second;
-    if (!make_checks()) return 0;
-    texture_pack::count_check(false);
-    TargetSaver saver;
-    const double su0 = double(kFrameX) / kSrc, su1 = double(kFrameX + kFrameW) / kSrc;
-    const double sv0 = double(kFrameY) / kSrc, sv1 = double(kFrameY + kFrameH) / kSrc;
-    auto pu = [](double u) { return float((u * kSrc + (kPageX - kFrameX)) / kPage); };
-    auto pv = [](double v) { return float((v * kSrc + (kPageY - kFrameY)) / kPage); };
-    std::vector<uint8_t> a, a2, b, c, d;
-    RenderTexture* rt = g_checks.frame_rt;
-    gfx::Texture* s0 = g_checks.source[0].get();
-    gfx::Texture* pg = g_checks.page.get();
-    if (!check_draw(sd, pass, p, kw, rt, s0, gfx::Wrap::Clamp, float(su0), float(su1), float(sv0), float(sv1), a) ||
-        !check_draw(sd, pass, p, kw, rt, g_checks.source[1].get(), gfx::Wrap::Clamp, float(su0), float(su1), float(sv0),
-                    float(sv1), a2))
-        return 0;
-    if (a == a2) return -1;
-    const bool ok =
-        check_draw(sd, pass, p, kw, rt, pg, gfx::Wrap::Clamp, pu(su0), pu(su1), pv(sv0), pv(sv1), b) &&
-        check_draw(sd, pass, p, kw, rt, s0, gfx::Wrap::Repeat, float(su0 - 1), float(su1 - 1), float(sv0 - 1), float(sv1 - 1), c) &&
-        check_draw(sd, pass, p, kw, rt, pg, gfx::Wrap::Repeat, pu(su0 - 1), pu(su1 - 1), pv(sv0 - 1), pv(sv1 - 1), d);
-    const int verdict = ok && a == b && c == d ? 1 : 0;
-    g_checks.uv.emplace(std::make_pair(static_cast<const void*>(vs), static_cast<const void*>(ps)), verdict);
-    RLOG("texture-pack", "%s: a pass %s _MainTex at the mesh's UVs", sd.name.c_str(),
-         verdict ? "samples" : "doesn't sample (its draws from stand-ins decode their sources)");
-    return verdict;
-}
+// it is declared kZeroIndependent and the declared property is 0 where the declaration says (as a
+// fill drawn with a colour multiplier of 0). Otherwise the stand-in decodes its source. Nothing here
+// draws: the decision is the declarations' and the mapping's.
 
 bool reads_param(const ProgramVariant* v, int32_t prop) {
     for (const CBLayout& cb : v->cbs)
@@ -1084,6 +867,33 @@ bool drawable(const ShaderPass& pass, const ShaderData& sd, const std::vector<st
     return vs && ps && vs->program && ps->program;
 }
 
+// Whether a kZeroIndependent declaration holds for this draw: a program of the pass reads the
+// declared property, and the value it gets is 0 in every component of the mask (as write_param
+// computes it: an unset property reads 0).
+bool zero_holds(const texture_pack::ManifestPass& decl, const ProgramVariant* vs, const ProgramVariant* ps, const Props& p) {
+    const int32_t id = property_id(decl.zero_property);
+    const CBParam* param = nullptr;
+    for (const ProgramVariant* v : {vs, ps})
+        for (const CBLayout& cb : v->cbs)
+            for (const CBParam& cp : cb.params)
+                if (cp.prop == id) param = &cp;
+    float v[16] = {};
+    if (!param || param->matrix || builtin_value(id, DrawEnv(), v) || derived(id).kind != Derived::None) return false;
+    std::memset(v, 0, sizeof v);
+    if (const PropValue* pv = lookup(id, p)) {
+        if (pv->type == PropValue::Type::Array || pv->type == PropValue::Type::Texture) return false;
+        std::memcpy(v, pv->v, sizeof v);
+    }
+    const int rows = std::clamp(param->rows, 1, 4);
+    for (int c = 0; c < 4; c++) {
+        if (!(decl.mask >> c & 1)) continue;
+        if (c >= rows) return false;
+        const bool integer = param->type == 1 || param->type == 5 || param->type == 2;
+        if (integer ? int32_t(v[c]) != 0 : v[c] != 0.0f) return false;
+    }
+    return true;
+}
+
 // A draw of `mesh` with `p`: its substitution, if _MainTex is a stand-in. pass_index < 0: the
 // passes a camera draws. `it` is left as it is when the draw keeps the stand-in, which then
 // decodes its source when bound.
@@ -1095,13 +905,12 @@ void resolve_pack(Mesh* mesh, int submesh, const ShaderData& sd, int pass_index,
     auto* stand_in = static_cast<Texture2D*>(t);
     const SubShader* sub = sd.active();
     if (!sub) return;
-    std::vector<const ShaderPass*> passes;
-    for (size_t i = 0; i < sub->passes.size(); i++)
-        if (pass_index >= 0 ? int(i) == pass_index : pass_drawn_by_camera(sub->passes[i])) passes.push_back(&sub->passes[i]);
-    bool reads = false, to_page = true, other = false;
-    for (const ShaderPass* pass : passes) {
+    bool reads = false, to_page = true, other = false, independent = true;
+    for (size_t i = 0; i < sub->passes.size(); i++) {
+        const ShaderPass& pass = sub->passes[i];
+        if (pass_index >= 0 ? int(i) != pass_index : !pass_drawn_by_camera(pass)) continue;
         const ProgramVariant *vs, *ps;
-        if (!drawable(*pass, sd, kw, vs, ps)) continue;
+        if (!drawable(pass, sd, kw, vs, ps)) continue;
         const PassUse use = pass_use(vs, ps, t, p);
         if (use == PassUse::None) continue;
         reads = true;
@@ -1109,7 +918,9 @@ void resolve_pack(Mesh* mesh, int submesh, const ShaderData& sd, int pass_index,
             other = true;
             break;
         }
-        if (pass_samples_at_uv(sd, *pass, vs, ps, p, kw) != 1) to_page = false;
+        const texture_pack::ManifestPass* decl = texture_pack::declared_pass(vs->sha256, ps->sha256);
+        if (!decl || !(decl->kind & texture_pack::kSamplesUV0)) to_page = false;
+        if (!decl || !(decl->kind & texture_pack::kZeroIndependent) || !zero_holds(*decl, vs, ps, p)) independent = false;
     }
     if (!reads) return;  // nothing binds it, so nothing reads its texels
     it.stand_in = stand_in;
@@ -1126,18 +937,11 @@ void resolve_pack(Mesh* mesh, int submesh, const ShaderData& sd, int pass_index,
             it.mesh = it.hold.get();
             it.sub.prop = builtins().main_tex;
             it.sub.page = m.page;
-            it.sub.sampler = stand_in->sampler();
+            it.sub.sampler = m.sampler;
             return;  // counted when its page is acquired
         }
     }
-    // Not to a page: only passes that don't read the texture may go without it.
-    bool independent = !texture_pack::strict();
-    for (const ShaderPass* pass : passes) {
-        const ProgramVariant *vs, *ps;
-        if (!independent) break;
-        if (!drawable(*pass, sd, kw, vs, ps) || pass_use(vs, ps, t, p) == PassUse::None) continue;
-        independent = pass_ignores_main_tex(sd, *pass, p, kw);
-    }
+    // Not to a page: only passes declared not to read the texture at these values may go without it.
     if (independent) {
         it.sub.prop = builtins().main_tex;
         it.sub.independent = true;
@@ -1314,8 +1118,8 @@ Matrix4 camera_projection(const Camera* c) {
 
 namespace {
 
-// The camera's share of the queue, each draw resolved for it. Before the camera binds its target:
-// a texture pack's checks may draw into their own.
+// The camera's share of the queue, each draw resolved for it (a texture pack's substitution
+// included) when the camera draws, as Unity reads a material's textures then.
 std::vector<Item> resolve_queue(Camera* cam) {
     std::vector<Item> items;
     for (Queued& q : g_queue) {

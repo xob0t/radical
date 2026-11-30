@@ -202,27 +202,9 @@ Emulator artefacts, set by `emu.sh` in our instance's own config only:
 
 What the probe log reports, on Vita3K on green (dynarmic JIT on x86 with lavapipe, so not console numbers): binary sizes, process start to `main`, GXM device start, asset database open, shader load from the cache and compiled, an atlas page's read, decode and upload, frame CPU time and pacing over 600 frames, device draws and GXM program variants per frame, audio clamping, and memory: kernel user memory, CDRAM and phycont at start, GXM's fixed memory, the C heap's peak and settled size, and CDRAM and LPDDR in use at the end. The figures from a game's data are in that game's port (T2D: t2d-radical `docs/vita-engine.md`).
 
-## The memory plan for T2D
+## Texture memory
 
-The PC build holds 769 MiB of Texture2D: twelve 4096² RGBA32 atlases and one more (docs/performance.md). The Vita has 112 MiB of CDRAM and about 256 MiB of user main memory (more with the SFO's extended-memory attributes). The atlases can't be resident as the game makes them. The plan, per Codex's review in plan.md:
-
-1. **The port's frame-level repack.**
-   - The T2D port measured its repacked pages at 40 to 114 MB per level.
-   - They live in CDRAM, with overflow to main memory, and frame time stays the same in the overflow levels (`t2d-no-fate-vita/docs/textures.md`).
-   - Radical needs the same: pack per level, page in at level start.
-   - In Radical this is texture substitution ([texture-pack.md](texture-pack.md)): an engine-side residency rule behind `Texture2D`/LoadImage that serves a game port's pages from a manifest. It needs no game patch. On Vita3K the probe's `texture-pack` step draws a source's frames from RGBA 4444 pages byte-identically to the source uploaded as RGBA 4444. T2D's page layout and per-level figures are in t2d-radical (`docs/atlas-repack.md`).
-2. **Formats.**
-   - RGBA4444 halves a page, and it is exact for the art's levels per the probe's rounding check. Whether 4 bits per channel are visually enough for T2D's palette needs a look.
-   - BC1/BC3 (UBC) is 1/8 or 1/4 of RGBA8, and works swizzled. That needs a build-time encode step that the repack would run.
-3. **The C heap's peak is the decode.**
-   - A 4096² LoadImage needs about 64 MiB at once on top of the page's device copy.
-   - With repacked, smaller pages this shrinks.
-   - The engine can also decode straight into device memory, since GXM textures are CPU-visible, which removes the extra copy.
-4. **Everything else measured on PC fits comfortably beside it:**
-   - mesh objects and data, 35 MiB;
-   - the GC heap, 32 MiB;
-   - render textures (4 MiB at T2D's sizes);
-   - audio streamed from the resource file.
+A game that keeps big decoded atlases can't fit them in the Vita's memory as the game makes them. Radical's answer is texture substitution ([texture-pack.md](texture-pack.md)). It is an engine-side rule behind `Texture2D`/LoadImage that serves a game port's pages from a manifest, with no game patch. On Vita3K the probe's `texture-pack` step runs its synthetic cases on GXM, A, B, A, B under a one-page budget among them, and draws a staged pack's source 0 from RGBA 4444 pages byte-identically to the source uploaded as RGBA 4444. A game's memory plan, its page layout and its per-level figures are in its port (T2D: t2d-radical `docs/vita-engine.md`, "The memory plan for T2D", and `docs/atlas-repack.md`).
 
 ## Not done, and next
 

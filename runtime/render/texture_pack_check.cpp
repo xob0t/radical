@@ -1,13 +1,16 @@
 // The texture pack draw check (texture_pack.h, `radical --probe texture-pack`): every frame of every
-// source is drawn as a quad, once from the source decoded as the game would decode it and once from
-// its stand-in (so from its page), through the renderer and the device, and the two images compared.
-// The sources' bytes are found in the game's data by the manifest's size and SHA-256.
+// source is drawn as quads (in tiles when it is bigger than the target), once from the source decoded
+// as the game would decode it and once from its stand-in (so from its page), through the renderer
+// and the device, and the two images compared. Every variant must be identical, and every draw from
+// the stand-in must have gone to a page. The sources' bytes are found in the game's data by the
+// manifest's size and SHA-256.
 // RADICAL_TEXTURE_PACK_CHECK_PNG=<folder> also writes each variant's first target, both ways.
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include "assets/asset_objects.h"
@@ -30,19 +33,21 @@ namespace radical::render::texture_pack {
 
 namespace {
 
+// One quad: a rect of a frame (the whole frame, or a tile of a frame bigger than the target), and
+// where its corner goes in target pixels.
 struct Placed {
-    int frame;
-    float x, y;  // where the quad's corner goes, in target pixels
+    int x, y, w, h;  // the rect in the source
+    float px, py;
 };
 
-// A frame quad: corners (0,0) (0,h) (w,0) (w,h), UVs the frame's in the source, flipped and moved
-// by -1 for the variants.
-void set_quad(Mesh* m, const ManifestFrame& f, int sw, int sh, bool hflip, bool vflip, bool shift) {
-    const float w = float(f.w), h = float(f.h);
+// A rect quad: corners (0,0) (0,h) (w,0) (w,h), UVs the rect's in the source, flipped and moved by
+// -1 for the variants.
+void set_quad(Mesh* m, const Placed& r, int sw, int sh, bool hflip, bool vflip, bool shift) {
+    const float w = float(r.w), h = float(r.h);
     const float pos[12] = {0, 0, 0, 0, h, 0, w, 0, 0, w, h, 0};
     const double s = shift ? 1.0 : 0.0;
-    float u0 = float(double(f.x) / sw - s), u1 = float(double(f.x + f.w) / sw - s);
-    float v0 = float(double(f.y) / sh - s), v1 = float(double(f.y + f.h) / sh - s);
+    float u0 = float(double(r.x) / sw - s), u1 = float(double(r.x + r.w) / sw - s);
+    float v0 = float(double(r.y) / sh - s), v1 = float(double(r.y + r.h) / sh - s);
     if (hflip) std::swap(u0, u1);
     if (vflip) std::swap(v0, v1);
     const float uv[8] = {u0, v0, u0, v1, u1, v0, u1, v1};
@@ -52,17 +57,21 @@ void set_quad(Mesh* m, const ManifestFrame& f, int sw, int sh, bool hflip, bool 
     m->set_indices(0, 0, idx, 6, true, 0);
 }
 
-bool draw(RenderTexture* rt, int target, Material* mat, const std::vector<Placed>& placed, const std::vector<Mesh*>& meshes,
-          float scale, float degrees, std::vector<uint8_t>& out) {
+bool draw(RenderTexture* rt, int target, Material* mat, const std::vector<Placed>& placed,
+          const std::vector<std::unique_ptr<Mesh>>& meshes, float scale, float degrees, std::vector<uint8_t>& out) {
     set_active_target(rt);
     gl_clear(true, true, Color{0, 0, 0, 0}, 0.0f);
     gl_push_matrix();
     gl_load_pixel_matrix(0, float(target), 0, float(target));
-    if (!set_pass(mat, 0)) return false;
+    if (!set_pass(mat, 0)) {
+        gl_pop_matrix();
+        set_active_target(nullptr);
+        return false;
+    }
     const float a = degrees * 3.14159265f / 180;
     const Quaternion q{0, 0, std::sin(a / 2), std::cos(a / 2)};
     for (size_t i = 0; i < placed.size(); i++)
-        draw_mesh_now(meshes[i], -1, Matrix4::trs({placed[i].x, placed[i].y, 0}, q, {scale, scale, 1}));
+        draw_mesh_now(meshes[i].get(), -1, Matrix4::trs({placed[i].px, placed[i].py, 0}, q, {scale, scale, 1}));
     gl_pop_matrix();
     set_active_target(nullptr);
     return read_back(rt, 0, 0, target, target, out);
@@ -85,6 +94,34 @@ serialize::ObjectHandle find_source(const ManifestSource& src) {
     }
     return {};
 }
+
+struct Variant {
+    const char* name;
+    bool hflip, vflip, shift;
+    float scale, degrees;
+    int filter;  // Texture.filterMode: 0 point, 1 bilinear
+};
+
+// All eight flips and shifts at 1:1, then scaled and rotated ones (samples fall anywhere in a texel,
+// and next to a frame's edges), with point and with bilinear filtering. Every one must be identical.
+const Variant kVariants[] = {
+    {"1:1", false, false, false, 1, 0, 0},
+    {"1:1 h", true, false, false, 1, 0, 0},
+    {"1:1 v", false, true, false, 1, 0, 0},
+    {"1:1 hv", true, true, false, 1, 0, 0},
+    {"1:1 -1", false, false, true, 1, 0, 0},
+    {"1:1 h -1", true, false, true, 1, 0, 0},
+    {"1:1 v -1", false, true, true, 1, 0, 0},
+    {"1:1 hv -1", true, true, true, 1, 0, 0},
+    {"x1.37", false, false, false, 1.37f, 0, 0},
+    {"x1.37 h -1", true, false, true, 1.37f, 0, 0},
+    {"x0.61 30deg", false, false, false, 0.61f, 30, 0},
+    {"x1.5 -17deg v -1", false, true, true, 1.5f, -17, 0},
+    {"bilinear 1:1", false, false, false, 1, 0, 1},
+    {"bilinear x1.37 h -1", true, false, true, 1.37f, 0, 1},
+    {"bilinear x0.61 30deg", false, false, false, 0.61f, 30, 1},
+    {"bilinear x1.5 -17deg v -1", false, true, true, 1.5f, -17, 1},
+};
 
 }  // namespace
 
@@ -110,37 +147,22 @@ std::vector<CheckResult> check_draws(int source_limit, int target, const std::st
         for (int k = 0; k < sources; k++) fail_all(k, "no shader " + sname);
         return results;
     }
-    auto* rt = new RenderTexture();
+    // Everything made here is owned here, and goes when the check ends.
+    std::unique_ptr<RenderTexture> rt(new RenderTexture());
     rt->width = rt->height = target;
     rt->color_format = fmt::R8G8B8A8_UNorm;
     rt->depth_format = fmt::None;
     if (!rt->create()) {
-        delete rt;
         for (int k = 0; k < sources; k++) fail_all(k, "no " + std::to_string(target) + " square target");
         return results;
     }
-    auto* mat_a = new Material();
-    auto* mat_b = new Material();
+    std::unique_ptr<Material> mat_a(new Material()), mat_b(new Material());
     mat_a->shader = mat_b->shader = shader;
     mat_a->apply_shader_defaults();
     mat_b->apply_shader_defaults();
     const int32_t main_tex = property_id("_MainTex");
-    std::vector<Mesh*> meshes;
+    std::vector<std::unique_ptr<Mesh>> meshes;
     std::vector<uint8_t> img_a, img_b;
-    struct Variant {
-        const char* name;
-        bool hflip, vflip, shift;
-        float scale, degrees;
-    };
-    // All eight flips and shifts at 1:1, then two of them scaled and rotated (texel edges fall anywhere).
-    const Variant variants[] = {
-        {"1:1", false, false, false, 1, 0},              {"1:1 h", true, false, false, 1, 0},
-        {"1:1 v", false, true, false, 1, 0},             {"1:1 hv", true, true, false, 1, 0},
-        {"1:1 -1", false, false, true, 1, 0},            {"1:1 h -1", true, false, true, 1, 0},
-        {"1:1 v -1", false, true, true, 1, 0},           {"1:1 hv -1", true, true, true, 1, 0},
-        {"x1.37", false, false, false, 1.37f, 0},        {"x1.37 h -1", true, false, true, 1.37f, 0},
-        {"x0.61 30deg", false, false, false, 0.61f, 30}, {"x1.5 -17deg v -1", false, true, true, 1.5f, -17},
-    };
     const char* png_dir = std::getenv("RADICAL_TEXTURE_PACK_CHECK_PNG");
     const bool rgba4444 = pages_rgba4444();
     for (int k = 0; k < sources; k++) {
@@ -153,8 +175,7 @@ std::vector<CheckResult> check_draws(int source_limit, int target, const std::st
             continue;
         }
         const auto* bytes = reinterpret_cast<const uint8_t*>(text->bytes.data());
-        auto* tex_a = new Texture2D();
-        auto* tex_b = new Texture2D();
+        std::unique_ptr<Texture2D> tex_a(new Texture2D()), tex_b(new Texture2D());
         tex_a->mip_count = tex_b->mip_count = 1;
         bool ok_a = tex_a->load_image(bytes, text->bytes.size(), false);
         // RGBA 4444 pages hold each channel rounded to 4 bits, to nearest: the source is drawn
@@ -171,33 +192,43 @@ std::vector<CheckResult> check_draws(int source_limit, int target, const std::st
 #endif
         }
         if (ok_a) tex_a->apply(false, true);
-        bool ok_b = adopt(tex_b, bytes, text->bytes.size(), true);
-        for (Texture2D* t : {tex_a, tex_b}) {
-            t->filter = 0;  // point, Repeat
-            t->wrap_u = t->wrap_v = 0;
-        }
+        bool ok_b = adopt(tex_b.get(), bytes, text->bytes.size(), true);
         if (!ok_a || !ok_b) {
             fail_all(k, ok_a ? "its bytes don't make a stand-in" : "its bytes don't decode");
-            delete tex_a;
-            delete tex_b;
             continue;
         }
-        mat_a->props.set_texture(main_tex, tex_a);
-        mat_b->props.set_texture(main_tex, tex_b);
+        mat_a->props.set_texture(main_tex, tex_a.get());
+        mat_b->props.set_texture(main_tex, tex_b.get());
         const int n = int(src.frames.size());
-        for (const Variant& v : variants) {
+        for (const Variant& v : kVariants) {
+            for (Texture2D* t : {tex_a.get(), tex_b.get()}) {
+                t->filter = v.filter;
+                t->wrap_u = t->wrap_v = 0;  // Repeat, as LoadImage leaves it
+            }
             CheckResult res;
             res.source = k;
             res.variant = v.name;
-            int next = 0;
-            while (next < n) {
+            res.frames = n;
+            // Every frame as rects that fit the target with room to spare: whole, or in tiles.
+            const float grow = v.scale * (v.degrees != 0 ? 1.4143f : 1.0f);
+            const int piece = std::max(1, int(std::floor((target - 8) / grow)));
+            std::vector<Placed> rects;
+            for (int i = 0; i < n; i++) {
+                const ManifestFrame& f = src.frames[size_t(i)];
+                res.tiles += f.w > piece || f.h > piece;
+                for (int ty = 0; ty < f.h; ty += piece)
+                    for (int tx = 0; tx < f.w; tx += piece)
+                        rects.push_back({f.x + tx, f.y + ty, std::min(piece, f.w - tx), std::min(piece, f.h - ty), 0, 0});
+            }
+            const float rad = v.degrees * 3.14159265f / 180;
+            size_t next = 0;
+            while (next < rects.size() && !res.failed) {
                 // Shelves of quads, 2 pixels apart, scaled; rotated ones get a cell their diagonal fits.
                 std::vector<Placed> placed;
                 float x = 2, y = 2, shelf = 0;
-                const float rad = v.degrees * 3.14159265f / 180;
-                for (; next < n; next++) {
-                    const ManifestFrame& f = src.frames[size_t(next)];
-                    float w = f.w * v.scale, hh = f.h * v.scale;
+                for (; next < rects.size(); next++) {
+                    const Placed& r = rects[next];
+                    float w = r.w * v.scale, hh = r.h * v.scale;
                     float cw = w, ch = hh, ox = 0, oy = 0;
                     if (v.degrees != 0) {
                         float d = std::ceil(std::sqrt(w * w + hh * hh));
@@ -205,36 +236,43 @@ std::vector<CheckResult> check_draws(int source_limit, int target, const std::st
                         ox = d / 2 - (w / 2 * std::cos(rad) - hh / 2 * std::sin(rad));
                         oy = d / 2 - (w / 2 * std::sin(rad) + hh / 2 * std::cos(rad));
                     }
-                    if (cw + 4 > target || ch + 4 > target) {
-                        res.skipped++;
-                        continue;
-                    }
                     if (x + cw + 2 > target) {
                         x = 2;
                         y += shelf + 2;
                         shelf = 0;
                     }
                     if (y + ch + 2 > target) break;
-                    placed.push_back({next, std::floor(x + ox), std::floor(y + oy)});
+                    Placed p = r;
+                    p.px = std::floor(x + ox);
+                    p.py = std::floor(y + oy);
+                    placed.push_back(p);
                     x += std::ceil(cw) + 2;
                     shelf = std::max(shelf, std::ceil(ch));
                 }
-                while (meshes.size() < placed.size()) meshes.push_back(new Mesh());
+                if (placed.empty()) {
+                    res.failed = true;
+                    res.why = "a rect doesn't fit the target";
+                    break;
+                }
+                while (meshes.size() < placed.size()) meshes.emplace_back(new Mesh());
                 for (size_t i = 0; i < placed.size(); i++)
-                    set_quad(meshes[i], src.frames[size_t(placed[i].frame)], src.width, src.height, v.hflip, v.vflip, v.shift);
-                if (!draw(rt, target, mat_a, placed, meshes, v.scale, v.degrees, img_a) ||
-                    !draw(rt, target, mat_b, placed, meshes, v.scale, v.degrees, img_b)) {
+                    set_quad(meshes[i].get(), placed[i], src.width, src.height, v.hflip, v.vflip, v.shift);
+                const Snapshot before = snapshot();
+                const bool drawn_b = draw(rt.get(), target, mat_b.get(), placed, meshes, v.scale, v.degrees, img_b);
+                const Snapshot after = snapshot();
+                if (!drawn_b || !draw(rt.get(), target, mat_a.get(), placed, meshes, v.scale, v.degrees, img_a)) {
                     res.failed = true;
                     res.why = "a draw or its read-back failed";
                     break;
                 }
-                if (png_dir && res.frames == 0) {
+                res.draws += int(placed.size());
+                res.redirected += int(after.outcomes[int(Outcome::Redirected)] - before.outcomes[int(Outcome::Redirected)]);
+                if (png_dir && res.pixels_drawn == 0) {
                     std::string base = std::string(png_dir) + "/texture-pack-check-s" + std::to_string(k) + "-";
                     for (const char* c = v.name; *c; c++) base += std::isalnum(uint8_t(*c)) ? *c : '_';
                     image::write_png(base + "-source.png", img_a.data(), target, target);
                     image::write_png(base + "-page.png", img_b.data(), target, target);
                 }
-                res.frames += int(placed.size());
                 for (size_t i = 0; i < img_a.size(); i += 4) {
                     res.pixels_drawn += (img_a[i] | img_a[i + 1] | img_a[i + 2] | img_a[i + 3]) != 0;
                     if (std::memcmp(&img_a[i], &img_b[i], 4) != 0) {
@@ -245,23 +283,24 @@ std::vector<CheckResult> check_draws(int source_limit, int target, const std::st
                     }
                 }
             }
-            // A source whose stand-in decoded its bytes compares the source with itself: no check at all.
-            if (!is_stand_in(tex_b)) {
+            // Every draw from the stand-in must have gone to a page: otherwise this compared the
+            // source with itself, or with a fallback.
+            if (!res.failed && res.redirected != res.draws) {
                 res.failed = true;
-                res.why = "the stand-in decoded its source (a draw didn't go to a page)";
+                res.why = std::to_string(res.draws - res.redirected) + " of " + std::to_string(res.draws) +
+                          " draws didn't go to a page (is the shader's pass declared kSamplesUV0?)";
+            }
+            if (!res.failed && !is_stand_in(tex_b.get())) {
+                res.failed = true;
+                res.why = "the stand-in decoded its source";
             }
             results.push_back(res);
+            if (!is_stand_in(tex_b.get())) break;  // nothing more to check against
         }
-        RLOG("texture-pack", "check: source %d, %d frames, %zu variants done", k, n, sizeof variants / sizeof variants[0]);
+        RLOG("texture-pack", "check: source %d, %d frames, %zu variants done", k, n, sizeof kVariants / sizeof kVariants[0]);
         mat_a->props.set_texture(main_tex, nullptr);
         mat_b->props.set_texture(main_tex, nullptr);
-        delete tex_a;
-        delete tex_b;
     }
-    for (Mesh* m : meshes) delete m;
-    delete mat_a;
-    delete mat_b;
-    delete rt;
     return results;
 }
 

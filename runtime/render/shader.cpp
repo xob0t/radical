@@ -1,4 +1,5 @@
 #include "render/shader.h"
+#include "core/sha256.h"
 #include "render/dxbc_scan.h"
 
 #include <algorithm>
@@ -399,6 +400,7 @@ void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, 
                 if (blob.entry(size_t(params.at(i).i()), pp, pn)) read_params(pp, pn, pv);
             }
             merge_common(common, names, pv);
+            sha256(dxbc, dxbc_size, pv.sha256);
             // The device program: the DXBC itself, or (Vita) a port bound by these names.
             ProgramKey key{shader, pass, stage, {}};
             for (uint16_t k : pv.keywords)
