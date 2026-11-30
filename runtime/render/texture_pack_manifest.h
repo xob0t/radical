@@ -27,8 +27,8 @@
 // Format 3 is format 4 without the header's group count and without groups; it is read as a pack
 // with no groups. Formats 1 and 2 are refused.
 //
-// A page group is a set of pages the port expects to be drawn close together in time (T2D's: the
-// pages of one scene set). The first draw from a page of a group has the engine read and check
+// A page group is a set of pages the port expects to be drawn close together in time (such as the
+// pages of one set of scenes). The first draw from a page of a group has the engine read and check
 // the group's other pages ahead, on a background thread (texture_pack.h, preloading). A page may
 // be in several groups, or in none. Groups are hints: they change when a page's bytes are read,
 // never which bytes are drawn.

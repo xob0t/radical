@@ -138,7 +138,17 @@ After the review fixes (radical#26), the same runs gave the same figures:
 
 Each run held one published version of the pack and gave the host its own folder and manifest SHA-256 ("The texture pack", above). A run during which the port published another version read 65 pages after the publish, all from its own version, with none unusable. The port's `docs/vita.md` has the runs.
 
-A page is read, hashed and uploaded at its first draw. The worst frames load 5 to 26 pages at once and take 32 to 42 ms for it, most of it SHA-256 (texture-pack.md, "What's left", 1).
+Before loading ahead, a page was read, hashed and uploaded at its first draw. The worst frames loaded 5 to 26 pages at once and took 32 to 42 ms for it, most of it SHA-256.
+
+**Loading ahead** (2026-11-30, [texture-pack.md](texture-pack.md), "Loading ahead"). The port's manifest names its page groups (format 4), and the host reads a group's pages on the loader thread from its first draw. The same runs, on and off (`RADICAL_TEXTURE_PRELOAD=0`), on one VPK and one pack:
+- title: 93 loads. Off, 93 were read on the main thread, and the worst frame with loads was 58.4 ms (26 pages at once). On, 7 were read on the main thread and 86 were prepared ahead; that frame took 16.5 ms, and the worst frame with loads was 17.5 ms.
+- level 1: 183 loads. Off, all on the main thread, 484 ms in all. On, 36 on the main thread and 146 prepared ahead, 197 ms. Work p99 went from 17.03 to 16.75 ms.
+- Two frames stay over 30 ms: the first draws of groups no earlier frame drew from, each with a 2 MiB page read on the main thread. Nothing can be read ahead of a group's first draw without a trigger before it (texture-pack.md, "What's left", 1).
+- 8 MiB budget: budget pressure cancels loading ahead, so loads are as before (409 on the main thread, 15 prepared).
+- Memory: up to the 32 MiB cap of the C heap (level 1: 147.0 MiB used at peak, against 115.2 off). Pages, CDRAM and the GC heap are unchanged.
+- Screenshots are byte-identical on and off, and to the runs before, except where the game's own state diverges.
+
+The game's tables are in its port (T2D: t2d-radical `docs/vita.md`, "Loading ahead").
 
 ## What the first game run found
 
@@ -156,7 +166,8 @@ On Vita3K (2026-11-30), a game's recovered code ran under this target from `Main
 
 Open:
 - **File.Copy** (and File.Replace with a backup name, which copies) fails with "Sharing violation" and leaves an empty destination. It is the class libraries' copy (System.Native's CopyFile and the stream it opens), separate from rename. Gate 1 logs it as INFO. Games that copy files need it.
-- **Loading pages ahead of a scene.** A page is read at its first draw (texture-pack.md, "What's left").
+- **Loading pages ahead of a scene's first draw.** A group's pages are read ahead once one of them is drawn; a frame that is the first to draw from its groups still loads them itself (texture-pack.md, "What's left", 1).
+- **The loader thread on a console.** It runs at the default priority and affinity, on a console that gives an application three cores. Vita3K's reads and hashes are faster than a console's, so the console's figures are still to be measured.
 - **The report's progress probes** (`runtime/player/report.cpp`'s `read_probes`) name T2D's classes. They belong in the game's pack, but the PC host reads no pack at run time, so moving them needs a probe list both hosts can read. Not done here.
 - **No compile gate for GCC errors**, and no `-Os` for cold generated code (docs/vita-il2cpp.md measured -34% `.text`).
 - **Caller addresses** in the icall report are absolute eboot addresses (Vita3K loads the module at 0x81000000), printed as `GameAssembly+`.
