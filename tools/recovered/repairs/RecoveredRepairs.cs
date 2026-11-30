@@ -20,6 +20,8 @@ using Repairs;
 //       The platform pass alone, with the same check (for tests).
 //   RecoveredRepairs refs <dll> <assembly name> [<out.tsv>]
 //       Where the assembly names the other one (SteamRefs.cs).
+//   RecoveredRepairs bind <dll> <assembly name> <dir>
+//       Whether the dll's references into that assembly all resolve against the one in <dir> (Bind.cs).
 //   RecoveredRepairs closure <dir> <assembly name>...
 //       The named assemblies of the folder and what they reference, transitively (build.py --rewind-output).
 //   RecoveredRepairs gaps <dll> <out.txt>
@@ -109,6 +111,7 @@ static class RecoveredRepairs
             if (args.Length == 4) SteamRefs.Write(r, args[3]);
             return 0;
         }
+        if (args.Length == 4 && args[0] == "bind") return Bind.Run(args[1], args[2], args[3]);
         if (args.Length == 3 && args[0] == "platform")
         {
             ModuleDefinition module = Read(args[1]);
@@ -180,7 +183,7 @@ static class RecoveredRepairs
             if (gateErrors.Count > 0) return 1;
             return WriteChecked(module, args[3], platform) ? 0 : 1;
         }
-        Console.WriteLine("usage: RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>] | platform <in.dll> <out.dll> | gaps <dll> <out.txt> | refs <dll> <assembly name> [<out.tsv>] | closure <dir> <assembly name>...");
+        Console.WriteLine("usage: RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>] | platform <in.dll> <out.dll> | gaps <dll> <out.txt> | refs <dll> <assembly name> [<out.tsv>] | bind <dll> <assembly name> <dir> | closure <dir> <assembly name>...");
         return 2;
     }
 }

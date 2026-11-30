@@ -384,5 +384,39 @@ class CompareVerdicts(unittest.TestCase):
         self.assertEqual(self.verdict(self.make("shots", dict(self.OK, shots="0"))), ("inconclusive", 3))
 
 
+class InControlStamp(unittest.TestCase):
+    """build.py: each stage's output carries the --incontrol mode it was built with, and a later stage run alone
+    refuses an input built with the other mode (package would otherwise relabel a legacy build as the replacement)."""
+
+    def setUp(self):
+        import build
+        self.build = build
+        self.dir = OUT / "stamp"
+        if self.dir.exists():
+            shutil.rmtree(self.dir)
+        self.dir.mkdir(parents=True)
+
+    def test_matching_stamp_passes(self):
+        self.build.write_stamp(self.dir, "replacement")
+        self.build.check_stamp(self.dir, "replacement", "package", "il2cpp")
+
+    def test_other_mode_refused(self):
+        self.build.write_stamp(self.dir, "recovered")
+        with self.assertRaises(SystemExit) as e:
+            self.build.check_stamp(self.dir, "replacement", "package", "il2cpp")
+        self.assertIn("was built with --incontrol recovered, not replacement", str(e.exception))
+
+    def test_missing_stamp_refused(self):
+        with self.assertRaises(SystemExit) as e:
+            self.build.check_stamp(self.dir, "replacement", "link", "repair")
+        self.assertIn("has no incontrol-mode.txt", str(e.exception))
+
+    def test_cleared_stamp_refused(self):
+        self.build.write_stamp(self.dir, "replacement")
+        self.build.clear_stamp(self.dir)
+        with self.assertRaises(SystemExit):
+            self.build.check_stamp(self.dir, "replacement", "il2cpp", "link")
+
+
 if __name__ == "__main__":
     unittest.main()

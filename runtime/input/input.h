@@ -63,7 +63,10 @@ void set_multi_touch_enabled(bool on);  // off: only the first finger is reporte
 // Pumps devices (window messages, XInput, the replay script for `frame`) and latches the state.
 // `dt` is the frame's unscaled delta time, for the axes' gravity and sensitivity.
 void begin_frame(int frame, float dt);
-void init();  // once, before the first frame: reads the axes, opens the devices and the script
+// Once, before the first frame and before any script's Awake: reads the axes, opens the devices and the script,
+// and publishes the joysticks there at start-up (the platform's, and the script's `frame -1 connect`), so
+// Input.GetJoystickNames names them from the start, as Unity's player does.
+void init();
 // True when RADICAL_INPUT_SCRIPT names a script with errors (the run must not start).
 bool script_failed();
 // While the player is suspended (no frames run): pumps the devices, and lets an input script
@@ -105,7 +108,9 @@ bool multi_touch_enabled();
 // Joystick names, index = number - 1, "" for a gap (Unity keeps gaps for unplugged pads).
 std::vector<std::string> joystick_names();
 
-// InputManager axes by name. False in `found` when no axis has the name (Unity throws then).
+// InputManager axes by name. False in `found` when no axis has the name (Unity throws then). A name the
+// InputManager doesn't define of the form "joystick <n> analog <a>" reads that joystick's axis as the device
+// reports it (Radical's extension; Unity throws).
 float get_axis(const std::string& name, bool raw, bool* found = nullptr);
 bool get_button(const std::string& name, int which /*0 held, 1 down, 2 up*/, bool* found = nullptr);
 void reset_input_axes();

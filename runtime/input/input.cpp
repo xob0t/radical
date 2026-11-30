@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 
@@ -368,6 +369,14 @@ void release_all() {
 
 // --- frame -----------------------------------------------------------------------------------
 
+// Input.GetJoystickNames from the live joysticks: index = number - 1, "" for a gap. Unity's list ends at the
+// last joystick it ever saw; trailing gaps are dropped here.
+static void publish_joystick_names() {
+    g_joystick_names.clear();
+    for (int n = 1; n <= kMaxJoysticks; n++) g_joystick_names.push_back(g_joy[n].name);
+    while (!g_joystick_names.empty() && g_joystick_names.back().empty()) g_joystick_names.pop_back();
+}
+
 void init() {
     if (g_inited) return;
     g_inited = true;
@@ -390,6 +399,10 @@ void init() {
     }
     script_init();  // first: the platform's pads stay off while a script drives input
     platform_init();
+    // The pads there at start-up are named before any script runs, as in Unity's player: the scene's Awake and
+    // OnEnable come before the first frame's latch, and code there (InControl's set-up) asks for the names.
+    script_poll(-1);
+    publish_joystick_names();
 }
 
 void poll_suspended(int frame) {
@@ -451,7 +464,6 @@ void begin_frame(int frame, float dt) {
         size_t any = size_t(key::JoystickButton0 + b);
         s.keys[any] = s.down[any] = s.up[any] = false;
     }
-    g_joystick_names.clear();
     for (int n = 1; n <= kMaxJoysticks; n++) {
         Joystick& j = g_joy[n];
         for (int b = 0; b < kJoystickButtons; b++) {
@@ -469,10 +481,8 @@ void begin_frame(int frame, float dt) {
             s.up[any] = s.up[any] || up;
         }
         std::memcpy(s.axes[n], j.axes, sizeof j.axes);
-        g_joystick_names.push_back(j.name);
     }
-    // Unity's list ends at the last joystick it ever saw; trailing gaps are dropped here.
-    while (!g_joystick_names.empty() && g_joystick_names.back().empty()) g_joystick_names.pop_back();
+    publish_joystick_names();
     s.mouse_x = g_mouse_x;
     s.mouse_y = g_mouse_y;
     s.scroll_x = g_scroll_x;
@@ -542,9 +552,31 @@ bool multi_touch_enabled() { return g_multi_touch; }
 
 std::vector<std::string> joystick_names() { return g_joystick_names; }
 
+// "joystick <n> analog <a>" (n 1..16, a 0..27), the name InControl's Unity path reads each joystick axis by; the
+// axis number, or false.
+static bool joystick_axis_name(const std::string& name, int& number, int& axis) {
+    unsigned n = 0, a = 0;
+    int used = 0;
+    if (std::sscanf(name.c_str(), "joystick %u analog %u%n", &n, &a, &used) != 2 || size_t(used) != name.size())
+        return false;
+    if (n < 1 || n > unsigned(kMaxJoysticks) || a >= unsigned(kJoystickAxes)) return false;
+    if (name != "joystick " + std::to_string(n) + " analog " + std::to_string(a)) return false;  // no "01", no "+1"
+    number = int(n);
+    axis = int(a);
+    return true;
+}
+
 float get_axis(const std::string& name, bool raw, bool* found) {
     auto range = g_axis_index.equal_range(name);
     if (found) *found = range.first != range.second;
+    int number = 0, axis = 0;
+    if (range.first == range.second && joystick_axis_name(name, number, axis)) {
+        // Not in the game's InputManager (Unity throws there): Radical answers the device's axis as it is, so a
+        // reader of every axis (T2D's recovered InControl, tools/recovered/incontrol/Pad.cs) gets the ones past those
+        // the InputManager names, such as an XInput pad's separate triggers on 8 and 9.
+        if (found) *found = true;
+        return g_cur.axes[number][axis];
+    }
     float best = 0;
     for (auto it = range.first; it != range.second; ++it) {
         float v = raw ? g_axes[it->second].raw : g_axes[it->second].value;
