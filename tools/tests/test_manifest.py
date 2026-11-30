@@ -159,6 +159,62 @@ class SourceIdTest(unittest.TestCase):
         self.refused(pack([], npages=1, version=7, sources=[source(xxh3=x)]), 'version 7')
 
 
+class SourceProofTest(unittest.TestCase):
+    """source_proof and check_source_proof (radical#37's review): a format 6 pack whose source records' size and
+    XXH3-128 were swapped must be caught before it is staged, since the engine then checks nothing else."""
+
+    @staticmethod
+    def record(data, version=6):
+        x = bytes.fromhex(manifest.xxh3_128_hex(data)) if version >= 6 else b''
+        out = struct.pack('<Q', len(data)) + hashlib.sha256(data).digest() + x
+        return out + struct.pack('<HHB3xI', 64, 64, 2, 1) + struct.pack('<HHHHHBx', 0, 0, 8, 8, 0, 1)
+
+    def setUp(self):
+        self.a, self.b = b'A' * 100 + b'png', b'B' * 120 + b'png'
+
+    def test_proof(self):
+        data = pack([], npages=1, version=6, sources=[self.record(self.a), self.record(self.b)])
+        proof = manifest.source_proof(data, [self.a, self.b])
+        self.assertEqual([s['size'] for s in proof['sources']], [103, 123])
+        self.assertEqual(proof['sources'][1]['xxh3'], manifest.xxh3_128_hex(self.b))
+        self.assertIsNone(manifest.check_source_proof(data, proof))
+        # The game's bytes in another order: the records aren't theirs.
+        with self.assertRaises(ValueError) as e:
+            manifest.source_proof(data, [self.b, self.a])
+        self.assertIn('source 0', str(e.exception))
+        with self.assertRaises(ValueError):
+            manifest.source_proof(data, [self.a])
+
+    def test_swapped_size_and_xxh3(self):
+        ra, rb = self.record(self.a), self.record(self.b)
+        # Source records with their size and XXH3-128 swapped, their SHA-256 and frames left: the engine would take
+        # A's bytes for source 1 and B's for source 0.
+        sa = rb[:8] + ra[8:40] + rb[40:56] + ra[56:]
+        sb = ra[:8] + rb[8:40] + ra[40:56] + rb[56:]
+        good = pack([], npages=1, version=6, sources=[ra, rb])
+        swapped = pack([], npages=1, version=6, sources=[sa, sb])
+        with self.assertRaises(ValueError) as e:
+            manifest.source_proof(swapped, [self.a, self.b])
+        self.assertIn("source 0: the manifest's size", str(e.exception))
+        # A proof made of the good manifest isn't one of the swapped manifest, even with its manifest SHA-256 changed
+        # to the swapped one's.
+        proof = manifest.source_proof(good, [self.a, self.b])
+        self.assertIn('not this one', manifest.check_source_proof(swapped, proof))
+        forged = dict(proof, manifest_sha256=hashlib.sha256(swapped).hexdigest())
+        self.assertIn('source 0', manifest.check_source_proof(swapped, forged))
+
+    def test_refused(self):
+        data = pack([], npages=1, version=6, sources=[self.record(self.a)])
+        proof = manifest.source_proof(data, [self.a])
+        self.assertIn('no record', manifest.check_source_proof(data, None))
+        self.assertIn('version', manifest.check_source_proof(data, dict(proof, version=0)))
+        self.assertIn('names 0 sources', manifest.check_source_proof(data, dict(proof, sources=[])))
+        self.assertIn('xxh3', manifest.check_source_proof(data, dict(proof, sources=[dict(proof['sources'][0], xxh3=None)])))
+        # Format 5 records have no XXH3-128; the proof still names the bytes' own.
+        five = pack([], npages=1, version=5, records=[(0, 1024, 0, b'')], sources=[self.record(self.a, 5)])
+        self.assertIsNone(manifest.check_source_proof(five, manifest.source_proof(five, [self.a])))
+
+
 class CodecTest(unittest.TestCase):
     def test_format5(self):
         pages, _, _, _ = manifest.read_groups(pack([], npages=2, version=5, records=[(0, 1024, 0, b''), (1, 77, 0, b'')]))
