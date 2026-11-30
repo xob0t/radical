@@ -99,15 +99,17 @@ class Script:
         return "\n".join(self.lines) + "\n"
 
 
-def level_script(pos, play_frames):
-    """Returns (script text, frame the level starts playing, last frame)."""
+def level_script(pos, play_frames, achievements=False):
+    """Returns (script text, frame the level starts playing, last frame). achievements: the Options menu lists the
+    game's own Achievements, one item before Language and the Cheat Menu. The recovered build does (it is the game's
+    plain PC build, STEAM_BUILD false: docs/recovered.md); the shipped Steam build hides it."""
     s = Script()
     s.lines.append(f"# Coverage: Level Training position {pos}, {LEVELS[pos][1]} (level {LEVELS[pos][0]})")
     s.tap(600, "Return", note="skip the intro to the title menu")
     s.tap(900, "DownArrow", note="Options")
     s.tap(940, "Return")
     f = 1000
-    for _ in range(7):
+    for _ in range(8 if achievements else 7):
         s.tap(f, "DownArrow", note="down to Cheat Menu")
         f += 20
     s.tap(f, "Return", note="Cheat Menu"); f += 60
@@ -227,7 +229,7 @@ def run_level(args, pos):
         sys.exit("no save: run make-save first")
     d = common.fresh_dir(args.out / slug(pos))
     shutil.copytree(src, d / "sandbox")
-    text, start, end = level_script(pos, args.play_frames)
+    text, start, end = level_script(pos, args.play_frames, achievements=args.game_assembly is not None)
     (d / "input.txt").write_text(text)
     frames = end + 60
     if args.shot_every > 0:

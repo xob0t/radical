@@ -115,6 +115,8 @@ No level has a silent second. The mix's median loudness is −16 to −11.6 dBFS
 
 Result: **PASS**. The level runs also show the load side every time: the unlock save written by `make-save` gives rank "E" on every Level Training entry and an unlocked Cheat Menu.
 
+Since 2026-11-30 run A also rebinds a key first: Options → Controls → Melee, from V to K, → Back. After a binding the game listens again while the action has fewer than 4 bindings, and a menu key ends that with the error sound instead of moving the cursor (`PlayerActions`' `OnBindingAdded` and `OnBindingFound`), so the script presses Down once to end it before it goes to Back. The settings then must hold `controllerKeyboard` in InControl's own format (`PlayerActionSet.Save`: base64 of "BIND", version 2, each action's bindings), with Melee (InControl's action "Item") bound to K alone. Run B opens Options → Controls first, and its key glyphs must be run A's after the rebinding. `--game-assembly ... --il2cpp-data ...` runs the recovered build instead. Its options list Achievements, so the script presses Down once more there. The recovered build passes this test (`docs/recovered.md`, "Runs on this PC"). The shipped build hasn't been run with this version, because it needs Steam's client connection.
+
 PlayerPrefs: T2D on PC saves through BinaryFormatter only (`SaveData.saveMethod()` returns `SAVE_MODE_UNITY_BINARY`). Its PlayerPrefs code paths (`PlayerPrefsX`) are for other platforms, so no PlayerPrefs file appears in the sandbox. That's the game's behaviour.
 
 Not covered yet: story progress past a level's end (`storyLevelNumber > 0` and the Story Mode "continue"). The script doesn't finish a level.

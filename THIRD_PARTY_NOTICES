@@ -341,6 +341,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
+The T2D Vita port's InControl replacement (t2d-no-fate-vita at 3615abb,
+  tools/downgrade/compat/InControl.cs, Pad.cs and Keys.cs)
+  used for: tools/recovered/incontrol, the InControl that T2D's recovered
+  build links (docs/recovered.md, "InControl"). Same licence and copyright as
+  the shaders above: MIT License, Copyright (c) 2026 xob0t.
+==============================================================================
+
+==============================================================================
 vitasdk's runtime libraries (Vita builds only)
   used for: newlib (C library), libstdc++ and libgcc (GCC runtime, under the
   GCC Runtime Library Exception), pthread-embedded, and vitasdk's import stubs,
