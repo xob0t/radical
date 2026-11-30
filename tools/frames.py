@@ -2,10 +2,16 @@
 
     python -I -B tools/frames.py <frames.tsv> [first-last ...] [--markdown]
 
-For each range of frames (default: the whole run from frame 10): the frame work time (p50, p99, max), the texture
-pack's pages (resident at the end and at most, drawn per frame, the frames that loaded pages, loads and load time per
-such frame), and the peak of every column the host added (the Vita's heaps: c_heap_used_mib, gc_heap_mib,
-cdram_used_mib, ...). Quantiles are nearest rank, as the log's.
+For each range of frames (default: the whole run from frame 10): the frame work time (p50, p99, max; the texture
+pack's end-of-frame trim is part of it, and trim_ms shows it alone), the texture pack's pages (resident at the end and
+at most, drawn per frame, the frames that loaded pages, loads and load time per such frame), and the peak of every
+column the host added (the Vita's heaps: c_heap_used_mib, gc_heap_mib, cdram_used_mib, ...; host_ms is the time those
+took, outside work_ms). Quantiles are nearest rank, as the log's.
+
+The record is written while the run goes, in flushed chunks (Radical's runtime/player/frame_record.h), so a run that
+crashed leaves the frames up to its last chunk, and a row cut short at the end. A file with no header (empty), or a
+header and no rows, is reported as such: exit 1 for no header, 0 with "no frames" for a header alone. A last row cut
+short is left out, and said so.
 """
 
 import argparse
@@ -22,10 +28,31 @@ def quantile(values, q):
     return v[int(q * (len(v) - 1) + 0.5)]
 
 
+class NoHeader(Exception):
+    pass
+
+
 def read(path):
+    """The rows as dicts of floats. Raises NoHeader for an empty file. A row with fewer or more values than the header,
+    or one that isn't numbers, is skipped and counted (a crash can cut the last row short)."""
     with open(path, newline='', encoding='utf-8') as f:
-        rows = list(csv.DictReader(f, delimiter='\t'))
-    return [{k: float(v) for k, v in r.items()} for r in rows]
+        reader = csv.reader(f, delimiter='\t')
+        header = next(reader, None)
+        if not header or header == ['']:
+            raise NoHeader(path)
+        rows, skipped = [], 0
+        for values in reader:
+            if not values:
+                continue
+            if len(values) != len(header):
+                skipped += 1
+                continue
+            try:
+                rows.append({k: float(v) for k, v in zip(header, values)})
+            except ValueError:
+                skipped += 1
+    read.skipped = skipped
+    return rows
 
 
 def summarize(rows, first, last):
@@ -53,20 +80,29 @@ def summarize(rows, first, last):
         'tp_from_source': sum(r.get('tp_from_source', 0) for r in sel),
         'peaks': {},
     }
-    base = {'frame', 'work_ms', 'draw_mesh', 'device_draws'}
+    base = {'frame', 'work_ms', 'trim_ms', 'draw_mesh', 'device_draws'}
     for k in sel[0]:
         if k not in base and not k.startswith('tp_'):
             out['peaks'][k] = max(r[k] for r in sel)
     return out
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('tsv')
     ap.add_argument('ranges', nargs='*', help='first-last (frames, inclusive)')
     ap.add_argument('--markdown', action='store_true', help='one table row per range')
-    a = ap.parse_args()
-    rows = read(a.tsv)
+    a = ap.parse_args(argv)
+    try:
+        rows = read(a.tsv)
+    except NoHeader:
+        print(f'{a.tsv}: empty, no header: the run recorded nothing (see its radical.log)')
+        return 1
+    if read.skipped:
+        print(f'{a.tsv}: {read.skipped} row(s) cut short or malformed, left out (a run that crashed mid-row)')
+    if not rows:
+        print(f'{a.tsv}: a header and no frames')
+        return 0
     ranges = []
     for r in a.ranges or ['10-%d' % int(rows[-1]['frame'])]:
         lo, _, hi = r.partition('-')
@@ -89,7 +125,8 @@ def main():
                   f"{s['tp_loads']:.0f} loads in {s['tp_load_frames']} frames (at most {s['tp_loads_per_frame_max']:.0f} "
                   f"a frame; load time per such frame p50 {s['tp_load_ms_p50']:.2f} max {s['tp_load_ms_max']:.2f} ms), "
                   f"{s['tp_evictions']:.0f} evictions, {s['tp_from_source']:.0f} draws from the source; peaks: {peaks}")
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

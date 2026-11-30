@@ -14,9 +14,14 @@ bool post_key_message(int keycode, bool down);
 // Posts WM_CLOSE to the window. False when there is no window yet.
 bool post_close_message();
 
+// The script's `end` ran: the platform reads its own devices from now on (the Vita's pad and touch
+// panel; XInput pads on PC, when the window isn't hidden or RADICAL_XINPUT=1).
+void platform_script_ended();
+
 // RADICAL_INPUT_SCRIPT: events for `frame` go into the live state before the latch.
 void script_init();
 void script_poll(int frame);
+// True while a script drives input: from start-up to its `end`, or for the whole run without one.
 bool script_active();
 // While suspended: applies the script's next `focus 1` (at or after `frame`), if any.
 bool script_resume_focus(int frame);

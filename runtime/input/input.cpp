@@ -287,6 +287,11 @@ void joystick_connect(int number, const std::string& name) {
     j.name = name;
 }
 
+std::string joystick_name(int number) {
+    if (number < 1 || number > kMaxJoysticks) return std::string();
+    return g_joy[number].name;
+}
+
 void joystick_button(int number, int button, bool down) {
     if (number < 1 || number > kMaxJoysticks || button < 0 || button >= kJoystickButtons) return;
     Joystick& j = g_joy[number];

@@ -36,6 +36,7 @@ add_library(radical_runtime OBJECT
   runtime/player/report.cpp
   runtime/player/test_calls.cpp
   runtime/player/stats.cpp
+  runtime/player/frame_record.cpp
   runtime/player/test_calls.cpp
   runtime/player/scene_level0.cpp
   runtime/bindings/core.cpp
@@ -94,6 +95,16 @@ if(WIN32)
   target_compile_options(radical_texture_pack_manifest_test PRIVATE -Wall -Wextra)
   target_link_options(radical_texture_pack_manifest_test PRIVATE -static)
   add_test(NAME texture_pack_manifest COMMAND radical_texture_pack_manifest_test)
+  add_executable(radical_texture_budget_test tests/core/texture_budget_test.cpp runtime/render/texture_budget.cpp)
+  target_include_directories(radical_texture_budget_test PRIVATE runtime)
+  target_compile_options(radical_texture_budget_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_texture_budget_test PRIVATE -static)
+  add_test(NAME texture_budget COMMAND radical_texture_budget_test)
+  add_executable(radical_frame_record_test tests/core/frame_record_test.cpp runtime/player/frame_record.cpp)
+  target_include_directories(radical_frame_record_test PRIVATE runtime)
+  target_compile_options(radical_frame_record_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_frame_record_test PRIVATE -static)
+  add_test(NAME frame_record COMMAND radical_frame_record_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 elseif(VITA AND RADICAL_VITA_GAME)

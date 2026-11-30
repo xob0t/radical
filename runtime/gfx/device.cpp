@@ -51,6 +51,18 @@ size_t attrib_format_bytes(AttribFormat f) {
 
 namespace {
 int g_injected_texture_failures = 0;
+ReclaimHandler g_reclaim;
+bool g_reclaiming = false;
+}  // namespace
+
+void set_reclaim_handler(ReclaimHandler handler) { g_reclaim = std::move(handler); }
+
+size_t reclaim_memory(size_t bytes) {
+    if (!g_reclaim || g_reclaiming) return 0;
+    g_reclaiming = true;
+    const size_t got = g_reclaim(bytes);
+    g_reclaiming = false;
+    return got;
 }
 
 void inject_texture_failures(int n) { g_injected_texture_failures = n > 0 ? n : 0; }

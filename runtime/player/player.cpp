@@ -511,6 +511,7 @@ int run(const Options& options) {
         send_all(&Messages::late_update, "LateUpdate", where);
         render_cameras(where);
         audio::end_frame(state.unscaled_delta_time);
+        stats::trim();  // part of the frame's work: it may wait for the GPU
         stats::frame_end(frame, timing::frame_work_seconds());
         timing::end_frame();
         report::note_frame(frame);

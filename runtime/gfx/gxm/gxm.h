@@ -31,6 +31,9 @@ struct MemoryStats {
     size_t draws = 0;
 };
 MemoryStats memory_stats();
+// For the probes: from now on CDRAM allocations fail once `free_bytes` more are in use (0: no
+// limit). Textures then reclaim (gfx::reclaim_memory) and go to LPDDR as when CDRAM is full.
+void limit_cdram_for_tests(size_t free_bytes);
 
 // What new device memory could still be had now. Textures take CDRAM first: what the CDRAM heap's
 // shared blocks have free, then the kernel's free CDRAM in new blocks (an allocation of half a

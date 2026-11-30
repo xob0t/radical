@@ -19,7 +19,8 @@
 //
 // --texture-pack serves source textures the game decodes from a game port's texture pack (runtime/render/texture_pack.h,
 // docs/texture-pack.md): its manifest, with its pages next to it. --texture-budget caps the device memory the pages
-// hold, frees the GPU hasn't finished counted (default 0: no cap); past it the least recently drawn pages go.
+// hold, frees the GPU hasn't finished counted (default: no cap; 0: a cache of no capacity, where a page goes as soon as
+// nothing pending needs it; at most 1 TiB, render/texture_budget.h); past it the least recently drawn pages go.
 // RADICAL_TEXTURE_PACK and RADICAL_TEXTURE_BUDGET set the same when the options aren't given.
 //
 // Steam: before it loads anything of the game's, radical checks the game's installed
@@ -64,6 +65,7 @@
 #include "assets/settings.h"
 #include "core/log.h"
 #include "player/player.h"
+#include "render/texture_budget.h"
 #include "render/texture_pack.h"
 #include "player/report.h"
 #include "player/timing.h"
@@ -103,11 +105,15 @@ bool full_path(const std::wstring& p, std::wstring& out) {
 bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 // A whole number of MiB, 0 to 1 TiB.
-bool parse_mib(const wchar_t* v, int& out) {
-    wchar_t* end = nullptr;
-    long n = std::wcstol(v, &end, 10);
-    if (!*v || *end || n < 0 || n > (1 << 20)) return false;
-    out = int(n);
+// A size in whole MiB (render/texture_budget.h): digits only, range-checked before it becomes bytes.
+bool parse_mib(const wchar_t* v, int64_t& out) {
+    uint64_t n = 0;
+    std::string why;
+    if (!render::texture_budget::parse_mib(narrow(v), render::texture_budget::max_mib(), n, why)) {
+        std::fprintf(stderr, "%s\n", why.c_str());
+        return false;
+    }
+    out = int64_t(n);
     return true;
 }
 
@@ -416,7 +422,7 @@ void usage() {
 
 int wmain(int argc, wchar_t** argv) {
     std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir, pack_manifest;
-    int pack_budget_mib = -1;
+    int64_t pack_budget_mib = -1;  // -1: none given (no cap)
     if (argc == 3 && std::wstring(argv[1]) == L"--check-steam-api") {
         std::string why;
         bool ok = host::valve_steam_api(argv[2], why);
@@ -481,7 +487,7 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "no texture pack manifest %s\n", narrow(pack_manifest).c_str());
         return 2;
     }
-    if (pack_budget_mib > 0 && pack_manifest.empty()) {
+    if (pack_budget_mib >= 0 && pack_manifest.empty()) {
         std::fprintf(stderr, "--texture-budget needs --texture-pack\n");
         return 2;
     }
@@ -536,7 +542,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     log_open(narrow(run_dir + L"\\radical.log").c_str());
     if (!pack_manifest.empty() &&
-        !render::texture_pack::open(narrow(pack_manifest), size_t(std::max(pack_budget_mib, 0)) << 20))
+        !render::texture_pack::open(narrow(pack_manifest), pack_budget_mib < 0 ? render::texture_pack::kNoBudget
+                                                                                 : size_t(uint64_t(pack_budget_mib) << 20)))
         return 2;
     g_report_path = narrow(run_dir + L"\\icall-report.txt");
     AddVectoredExceptionHandler(1, first_chance);

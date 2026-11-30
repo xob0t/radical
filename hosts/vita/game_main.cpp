@@ -15,15 +15,20 @@
 //     schemas <dir>           the type-tree schemas (default ux0:radical-data/typetrees)
 //     texture_pack <file>     the game port's texture pack manifest (docs/texture-pack.md), from the pack's
 //                             vita.texture_pack, staged by the port next to the data; "none" for no pack
-//     texture_budget <MiB>    the device memory the pack's pages may hold; "auto" (the default): the CDRAM free once
-//                             GXM is up, less texture_reserve (see open_texture_pack)
-//     texture_reserve <MiB>   what the auto budget leaves for the game's other textures and render targets (16)
+//     texture_pack_sha256 <hex>  the SHA-256 the manifest must have: the pack is that version or isn't opened. A port
+//                             that publishes versions gives the version's own folder in texture_pack and this.
+//     texture_budget <MiB>    the device memory the pack's pages may hold, 0 to 4095 (0: none may stay once nothing
+//                             pending needs it); "auto" (the default): the CDRAM free once GXM is up, less
+//                             texture_reserve, with the pages in CDRAM only (see open_texture_pack)
+//     texture_reserve <MiB>   what the auto budget leaves for the game's other textures and render targets, 0 to 4095
+//                             (default 16, and then a budget of at least 4 MiB; one given is kept whole)
 //     frames <N>              stop after N frames; 0 (the default) runs until the game quits
 //   ux0:data/radical-game/<ID>/run.txt   optional, read after it, for test runs (tools/recovered/vita_emu.sh writes
 //                             it): the same keys, plus
 //     env NAME=VALUE          set before the engine starts: RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
 //                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables. RADICAL_TEXTURE_PACK,
-//                             RADICAL_TEXTURE_BUDGET and RADICAL_TEXTURE_RESERVE, when set, win over the three keys.
+//                             RADICAL_TEXTURE_PACK_SHA256, RADICAL_TEXTURE_BUDGET and RADICAL_TEXTURE_RESERVE, when set,
+//                             win over the four keys.
 //
 // Output, in ux0:data/radical-game/<ID>/: radical.log, icall-report.txt, frames.tsv (one row a frame: work time,
 // draws, the texture pack's residency, loads and evictions, and the Vita's heaps; player/stats.h), and the
@@ -57,6 +62,7 @@
 #include "player/player.h"
 #include "player/report.h"
 #include "player/stats.h"
+#include "render/texture_budget.h"
 #include "render/texture_pack.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
@@ -97,8 +103,9 @@ struct Config {
     std::string schemas = "ux0:radical-data/typetrees";
     std::string platform;
     std::string texture_pack;
+    std::string texture_pack_sha256;
     std::string texture_budget = "auto";
-    std::string texture_reserve = "16";
+    std::string texture_reserve;  // "": the default (texture_budget::kDefaultReserveMiB)
     int frames = 0;
     std::vector<std::string> env;
 };
@@ -130,6 +137,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "schemas") c.schemas = value;
         else if (key == "platform") c.platform = value;
         else if (key == "texture_pack") c.texture_pack = value;
+        else if (key == "texture_pack_sha256") c.texture_pack_sha256 = value;
         else if (key == "texture_budget") c.texture_budget = value;
         else if (key == "texture_reserve") c.texture_reserve = value;
         else if (key == "frames") c.frames = std::atoi(value.c_str());
@@ -201,67 +209,89 @@ void add_heap_columns() {
         });
 }
 
-// A size in MiB, a whole number >= 0.
-bool parse_mib(const std::string& s, size_t& out) {
-    if (s.empty() || s.size() > 6 || s.find_first_not_of("0123456789") != std::string::npos) return false;
-    out = size_t(std::atoi(s.c_str()));
-    return true;
-}
-
 // The game port's texture pack (docs/texture-pack.md), opened before the first scene loads so that the game's
 // LoadImage calls on its sources make stand-ins. Its pages' budget, unless texture_budget names one:
 //   the CDRAM textures can still get once GXM is up (gfx::gxm::FreeMemory::cdram_for_textures: free in GXM's CDRAM
 //   heap, plus the kernel's free CDRAM in whole heap blocks), less texture_reserve for what the game makes later (its
-//   render targets and its other textures).
-// CDRAM only: textures go to LPDDR when CDRAM is full, but LPDDR is the kernel's user memory, which the C heap's arena
-// and the GC heap grow into, so pages there would take it from the game. A texture_budget in MiB can count it anyway.
+//   render targets and its other textures); render/texture_budget.h says what happens when little is left.
+// With the auto budget the pages go in CDRAM only. Other textures go to LPDDR when CDRAM is full, but LPDDR is the
+// kernel's user memory, which the C heap's arena and the GC heap grow into, so pages there would take it from the game:
+// a page that finds no CDRAM isn't loaded, and its draws use the one-frame fallback (texture_pack.h). And the game
+// comes first: while the pack is open, a texture or render target that finds no CDRAM evicts pages no pending draw
+// needs, then tries again (gfx::reclaim_memory). A texture_budget in MiB places pages as other textures are placed.
 // False if a pack is named and can't be opened, or the settings are bad: the run stops rather than draw untextured.
 bool open_texture_pack() {
+    namespace tb = render::texture_budget;
     std::string manifest = g_config.texture_pack, budget = g_config.texture_budget, reserve = g_config.texture_reserve;
+    std::string digest = g_config.texture_pack_sha256;
     const char* where = "radical-game.txt/run.txt";
     if (const char* e = std::getenv("RADICAL_TEXTURE_PACK")) {
         manifest = e;
         where = "RADICAL_TEXTURE_PACK";
     }
+    if (const char* e = std::getenv("RADICAL_TEXTURE_PACK_SHA256")) digest = e;
     if (const char* e = std::getenv("RADICAL_TEXTURE_BUDGET")) budget = e;
     if (const char* e = std::getenv("RADICAL_TEXTURE_RESERVE")) reserve = e;
     if (manifest.empty() || manifest == "none") {
         RLOG("host", "no texture pack (%s): sources the game decodes are decoded whole", manifest.empty() ? "none named" : where);
         return true;
     }
-    size_t budget_mib = 0, reserve_mib = 0;
-    const bool automatic = budget == "auto";
-    if ((!automatic && !parse_mib(budget, budget_mib)) || !parse_mib(reserve, reserve_mib)) {
-        RERROR("host", "texture_budget '%s' / texture_reserve '%s': expected \"auto\" or a whole number of MiB",
-               budget.c_str(), reserve.c_str());
+    if (!digest.empty() && (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != std::string::npos)) {
+        RERROR("host", "texture_pack_sha256 '%s': expected 64 lower-case hex digits", digest.c_str());
         return false;
     }
+    // Sizes are checked before they become bytes: 4096 MiB is 2^32, 0 in this 32-bit size_t.
+    const uint64_t max = tb::max_mib();
+    uint64_t budget_mib = 0, reserve_mib = tb::kDefaultReserveMiB;
+    std::string why;
+    const bool automatic = budget == "auto";
+    const bool reserve_given = !reserve.empty();
+    if (!automatic && !tb::parse_mib(budget, max, budget_mib, why)) {
+        RERROR("host", "texture_budget: %s; expected \"auto\" or a whole number of MiB, 0 to %llu", why.c_str(),
+               (unsigned long long)max);
+        return false;
+    }
+    if (reserve_given && !tb::parse_mib(reserve, max, reserve_mib, why)) {
+        RERROR("host", "texture_reserve: %s; expected a whole number of MiB, 0 to %llu", why.c_str(), (unsigned long long)max);
+        return false;
+    }
+    if (!automatic && reserve_given) RWARN("host", "texture_reserve is for the auto budget: texture_budget %s ignores it", budget.c_str());
     if (!gfx::device()) {
         RERROR("host", "no GXM device for the texture pack");
         return false;
     }
     const gfx::gxm::FreeMemory f = gfx::gxm::free_memory();
-    size_t bytes = budget_mib << 20;
+    uint64_t bytes = budget_mib << 20;
+    std::string how;
     if (automatic) {
-        const size_t reserve_bytes = reserve_mib << 20;
-        bytes = f.cdram_for_textures > reserve_bytes ? f.cdram_for_textures - reserve_bytes : 0;
-        constexpr size_t kMinimum = size_t(4) << 20;  // 0 would mean no budget at all
-        if (bytes < kMinimum) {
-            RWARN("host", "texture budget: only %.1f MiB of CDRAM is free after the %zu MiB reserve; using %.0f MiB",
-                  mib(double(bytes)), reserve_mib, mib(double(kMinimum)));
-            bytes = kMinimum;
-        }
+        const tb::Automatic a = tb::automatic(f.cdram_for_textures, reserve_mib, reserve_given);
+        bytes = a.bytes;
+        how = "auto: CDRAM for textures less the " + std::to_string(reserve_mib) + " MiB " +
+              (reserve_given ? "reserve asked for" : "default reserve") + ", pages in CDRAM only";
+        if (a.floored)
+            RWARN("host", "texture budget: only %.1f MiB of CDRAM is free past the default %llu MiB reserve; using %.0f MiB "
+                  "(the reserve is that much smaller; pages go back when the game needs the memory)",
+                  mib(double(f.cdram_for_textures > (reserve_mib << 20) ? f.cdram_for_textures - (reserve_mib << 20) : 0)),
+                  (unsigned long long)reserve_mib, mib(double(tb::kFloor)));
+        if (a.zero)
+            RWARN("host", "texture budget: the %llu MiB reserve asked for leaves none of the %.1f MiB of CDRAM: a cache of "
+                  "no capacity (each page is loaded for the draws that need it and goes when they are done; one that finds "
+                  "no CDRAM is drawn from its source, decoded for that frame)",
+                  (unsigned long long)reserve_mib, mib(double(f.cdram_for_textures)));
+    } else {
+        how = bytes ? "texture_budget" : "texture_budget 0: a cache of no capacity";
     }
     RLOG("host",
-         "texture pack %s (%s); budget %.1f MiB (%s); CDRAM for textures %.1f MiB (GXM heap %.1f MiB free, kernel %.1f "
+         "texture pack %s (%s%s); budget %.1f MiB (%s); CDRAM for textures %.1f MiB (GXM heap %.1f MiB free, kernel %.1f "
          "MiB free), kernel user memory %.1f MiB free",
-         manifest.c_str(), where, mib(double(bytes)),
-         automatic ? ("auto: CDRAM for textures less the " + std::to_string(reserve_mib) + " MiB reserve").c_str()
-                   : (bytes ? "texture_budget" : "texture_budget 0: none"),
-         mib(double(f.cdram_for_textures)), mib(double(f.heap_cdram)), mib(double(f.kernel_cdram)),
-         mib(double(f.kernel_user)));
+         manifest.c_str(), where, digest.empty() ? "" : (", manifest SHA-256 " + digest.substr(0, 16) + "...").c_str(),
+         mib(double(bytes)), how.c_str(), mib(double(f.cdram_for_textures)), mib(double(f.heap_cdram)),
+         mib(double(f.kernel_cdram)), mib(double(f.kernel_user)));
+    render::texture_pack::OpenOptions options;
+    options.pages_fast_memory_only = automatic;
+    options.manifest_sha256 = digest;
     double t0 = platform::now();
-    if (!render::texture_pack::open(manifest, bytes)) {
+    if (!render::texture_pack::open(manifest, size_t(bytes), options)) {
         RERROR("host", "texture pack %s can't be opened (stage it with the game port's tool, or set texture_pack none)",
                manifest.c_str());
         return false;

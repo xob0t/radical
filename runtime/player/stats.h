@@ -20,13 +20,20 @@
 // after, which shows whether a collection ran in them.
 //
 // The per-frame record, frames.tsv (set_frames_file; the player puts it beside the icall report):
-// one row a frame, written at the end of the run, with a header naming the columns:
-//   frame, work_ms, draw_mesh, device_draws,
+// one row a frame, written while the run goes (player/frame_record.h: in flushed chunks of 120
+// rows, so a crash loses at most the last chunk; at most 1,000,000 rows, and the log says when the
+// limit cut it off or a write failed), with a header naming the columns:
+//   frame, work_ms                      the frame's work, trim_ms included
+//   trim_ms                             the texture pack's trim at the frame's end (it may wait for
+//                                       the GPU), timed as part of the frame's work
+//   draw_mesh, device_draws,
 //   tp_resident_mib, tp_in_flight_mib   the texture pack's pages on the device at the frame's end
 //   tp_drawn, tp_loads, tp_evictions, tp_waits, tp_load_ms, tp_wait_ms, tp_redirected, tp_from_source
 //                                       the frame's pages drawn from, loads, evictions, waits for
 //                                       the GPU and their time, and draws that went to a page or
 //                                       didn't (render/texture_pack.h, take_frame)
+//   host_ms                             the time taken by the host's columns, after the frame's
+//                                       work and not in work_ms (the Vita's include kernel queries)
 //   then the host's own columns (set_host_columns; the Vita's heaps).
 // With a texture pack open, the end of the run also gets a "texture-pack per frame" line: how many
 // frames loaded pages, and the loads and load time per frame among them (p50, p99, max).
@@ -38,6 +45,9 @@
 
 namespace radical::player::stats {
 
+// The texture pack's end-of-frame trim, timed (it may wait for the GPU). The player calls it at the
+// end of the frame's work, before it takes the frame's work time.
+void trim();
 // Called once per frame after its work is done (before pacing), with the frame's work seconds.
 void frame_end(int frame, double work_seconds);
 // Seconds of the current frame spent on test tooling (RADICAL_RENDER_SHOT's read-back and PNG
