@@ -8,10 +8,14 @@
 #   RADICAL_IL2CPP_DEFINES, _INCLUDES, _FLAGS, _PREFIX what code that includes libil2cpp's headers is built with
 #   RADICAL_IL2CPP_LINK_OPTIONS, _SYSTEM_LIBS          what a program that links them needs
 #   radical_il2cpp_generated(<target> <dir>)           a static library of il2cpp.exe's C++ output in <dir>
-# Options: RADICAL_GC_INCREMENTAL, RADICAL_OPT, RADICAL_MIN_THREAD_STACK_KB.
+# Options: RADICAL_GC_INCREMENTAL, RADICAL_GC_TIME_SLICE_MS, RADICAL_OPT, RADICAL_MIN_THREAD_STACK_KB.
 
 set(UNITY_IL2CPP "" CACHE PATH "Unity's Editor/Data/il2cpp (libil2cpp and external/)")
 option(RADICAL_GC_INCREMENTAL "Boehm incremental mode with IL2CPP write barriers" OFF)
+# Incremental mode's time slice: the longest a stop of the world may mark before it gives up and leaves the rest to
+# increments (bdwgc's GC_time_limit), and what the player's frame-end slice may spend (runtime/scripting/gc.h). Unity's
+# default, and what the PC target builds with (il2cpp.exe --incremental-g-c-time-slice=3).
+set(RADICAL_GC_TIME_SLICE_MS "3" CACHE STRING "incremental GC time slice in ms (RADICAL_GC_INCREMENTAL only)")
 set(RADICAL_OPT "-O2" CACHE STRING "optimization flags for Unity's code and the generated code")
 # The sceKernelCreateThread wrap (gc/vita_platform.inc) gives every thread at least this much stack. Gate 1 needs
 # 64 KiB (GC_clear_stack scrubs 8 KiB below sp). The engine's own threads (audio output, the mixer's streamer) need
@@ -38,7 +42,11 @@ set(RADICAL_IL2CPP_DEFINES
   NDEBUG
 )
 if(RADICAL_GC_INCREMENTAL)
-  list(APPEND RADICAL_IL2CPP_DEFINES IL2CPP_ENABLE_WRITE_BARRIERS=1 IL2CPP_INCREMENTAL_TIME_SLICE=3)
+  if(NOT RADICAL_GC_TIME_SLICE_MS MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "RADICAL_GC_TIME_SLICE_MS=${RADICAL_GC_TIME_SLICE_MS}: a whole number of ms, 1 or more")
+  endif()
+  list(APPEND RADICAL_IL2CPP_DEFINES IL2CPP_ENABLE_WRITE_BARRIERS=1
+    IL2CPP_INCREMENTAL_TIME_SLICE=${RADICAL_GC_TIME_SLICE_MS})
 endif()
 
 set(RADICAL_IL2CPP_INCLUDES

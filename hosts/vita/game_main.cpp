@@ -74,6 +74,7 @@
 #include "player/stats.h"
 #include "render/texture_budget.h"
 #include "render/texture_pack.h"
+#include "scripting/gc.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
@@ -237,11 +238,19 @@ void log_memory(const char* when) {
          mib(fm.size_cdram), mib(fm.size_phycont));
 }
 
-// GC collections, timed from Boehm's collection events. A collection runs from GC_EVENT_START to GC_EVENT_END. The
-// world is stopped only from GC_EVENT_PRE_STOP_WORLD to GC_EVENT_POST_START_WORLD: the mark phase (bdwgc's
-// GC_stopped_mark). The sweep that follows runs with the other threads going, though one that allocates waits for the
-// collector's lock. So frames.tsv and the log's gc line give both: gc_ms, the collections, and gc_pause_ms, the world
-// stopped. libil2cpp registers its own callback (BoehmGC.cpp), so ours chains to it.
+// GC collections, timed from Boehm's collection events. libil2cpp registers its own callback (BoehmGC.cpp), so ours
+// chains to it. What the events show depends on the GC's mode:
+// - A GC that stops the world (no write barriers) runs each collection whole, from GC_EVENT_START to GC_EVENT_END: the
+//   mark with the world stopped (GC_EVENT_PRE_STOP_WORLD to GC_EVENT_POST_START_WORLD, bdwgc's GC_stopped_mark), then
+//   the sweep's start with the other threads going, though one that allocates waits for the collector's lock.
+// - The incremental GC sends START and END only for a collection run whole (GC.Collect). Its other collections start
+//   with a stop of about the time slice at most, mark in small steps while the game runs (in allocations and in the
+//   player's frame slice, scripting/gc.h), and finish with a stop that marks what the game changed meanwhile, then the
+//   reclaim (GC_EVENT_RECLAIM_START to _END). The steps send no event.
+// So a collection is counted at GC_EVENT_MARK_END in either mode, and the collector's time (gc_ms) is the time inside
+// any of START..END, a stop or a reclaim: in the first mode exactly the collections' time, in the second the stops and
+// reclaims, without the steps between them. The world stopped (gc_pause_ms) is each stop's time, and the longest stop
+// is kept per row of frames.tsv.
 // The callback runs under the collector's lock, on whichever thread collects. What it writes is read under that lock
 // too (GC_call_with_alloc_lock): a snapshot is one moment's, and the end-of-run copy can't race a collection. Nothing
 // here allocates in the callback: the per-collection lists are reserved before it is set and never grow.
@@ -251,47 +260,91 @@ typedef void* (*GcFn)(void*);
 GcEventProc GC_get_on_collection_event(void);
 void GC_set_on_collection_event(GcEventProc);
 void* GC_call_with_alloc_lock(GcFn, void*);
+size_t GC_get_total_bytes(void);
+int GC_is_incremental_mode(void);
 }
-enum { kGcStart = 0, kGcEnd = 5, kGcPreStopWorld = 6, kGcPostStartWorld = 9 };  // bdwgc's GCEventType (gc.h)
-struct GcTotals {
-    uint32_t collections = 0;
-    uint64_t collection_us = 0;
-    uint32_t pauses = 0;
-    uint64_t pause_us = 0;
+// bdwgc's GCEventType (gc.h)
+enum {
+    kGcStart = 0,
+    kGcMarkEnd = 2,
+    kGcReclaimStart = 3,
+    kGcReclaimEnd = 4,
+    kGcEnd = 5,
+    kGcPreStopWorld = 6,
+    kGcPostStartWorld = 9
 };
-constexpr size_t kGcKept = 8192;  // the collections whose times are kept for the end's quantiles
+struct GcTotals {
+    uint32_t collections = 0;  // marks finished (GC_EVENT_MARK_END)
+    uint32_t whole = 0;        // collections run whole, START to END
+    uint64_t whole_us = 0;
+    uint64_t busy_us = 0;           // inside START..END, a stop or a reclaim
+    uint32_t pauses = 0;            // stops of the world
+    uint64_t pause_us = 0;
+    uint32_t row_pause_max_us = 0;  // the longest stop since the last row of frames.tsv took it
+};
+constexpr size_t kGcKept = 8192;  // the collections and stops whose times are kept for the end's quantiles
 bool g_gc_timed = false;
 GcEventProc g_gc_chained = nullptr;
-SceInt64 g_gc_start_us = 0, g_gc_stop_us = 0;  // under the collector's lock
-GcTotals g_gc;                                 // under the collector's lock
-std::vector<float> g_gc_ms, g_gc_pause_ms;     // each collection's, and each stop's; under the collector's lock
-GcTotals g_gc_row;                             // frames.tsv's: the totals at the first frame's start, then each row's
+// Under the collector's lock:
+bool g_gc_in_whole = false, g_gc_in_stop = false, g_gc_in_reclaim = false;
+SceInt64 g_gc_busy_us = 0, g_gc_whole_us = 0, g_gc_stop_us = 0;  // when each span began
+GcTotals g_gc;
+std::vector<float> g_gc_ms, g_gc_pause_ms;  // each whole collection's time, and each stop's
+// The main thread's, for frames.tsv and the end's line:
+GcTotals g_gc_row;          // the totals at the first frame's start, then each row's
+size_t g_gc_alloc_row = 0;  // GC_get_total_bytes at the last row
+double g_gc_slice_ms = 0;   // the player's frame slices, in all
+int g_gc_busy_slices = 0;   // and how many found a collection in progress
+
+// Opens or closes one of the spans the collector's time is made of, and counts the time while any of them is open.
+void gc_span(bool& span, bool open, SceInt64 now) {
+    const bool was = g_gc_in_whole || g_gc_in_stop || g_gc_in_reclaim;
+    span = open;
+    const bool is = g_gc_in_whole || g_gc_in_stop || g_gc_in_reclaim;
+    if (!was && is) g_gc_busy_us = now;
+    if (was && !is) g_gc.busy_us += uint64_t(now - g_gc_busy_us);
+}
 
 void on_gc_event(int event) {
     const SceInt64 now = sceKernelGetProcessTimeWide();
     switch (event) {
         case kGcStart:
-            g_gc_start_us = now;
+            // bdwgc sends nothing for a collection it abandons (its "TODO: Notify GC_EVENT_ABANDON"), so a START while
+            // one is open ends that one here.
+            if (g_gc_in_whole) gc_span(g_gc_in_whole, false, now);
+            g_gc_whole_us = now;
+            gc_span(g_gc_in_whole, true, now);
+            break;
+        case kGcEnd:
+            if (g_gc_in_whole) {
+                const SceInt64 us = now - g_gc_whole_us;
+                g_gc.whole++;
+                g_gc.whole_us += uint64_t(us);
+                if (g_gc_ms.size() < kGcKept) g_gc_ms.push_back(float(us) / 1000.0f);
+                gc_span(g_gc_in_whole, false, now);
+            }
+            break;
+        case kGcMarkEnd:
+            g_gc.collections++;
+            break;
+        case kGcReclaimStart:
+            gc_span(g_gc_in_reclaim, true, now);
+            break;
+        case kGcReclaimEnd:
+            gc_span(g_gc_in_reclaim, false, now);
             break;
         case kGcPreStopWorld:
             g_gc_stop_us = now;
+            gc_span(g_gc_in_stop, true, now);
             break;
         case kGcPostStartWorld:
-            if (g_gc_stop_us) {
+            if (g_gc_in_stop) {
                 const SceInt64 us = now - g_gc_stop_us;
-                g_gc_stop_us = 0;
                 g_gc.pauses++;
                 g_gc.pause_us += uint64_t(us);
+                g_gc.row_pause_max_us = std::max(g_gc.row_pause_max_us, uint32_t(us));
                 if (g_gc_pause_ms.size() < kGcKept) g_gc_pause_ms.push_back(float(us) / 1000.0f);
-            }
-            break;
-        case kGcEnd:
-            if (g_gc_start_us) {
-                const SceInt64 us = now - g_gc_start_us;
-                g_gc_start_us = 0;
-                g_gc.collections++;
-                g_gc.collection_us += uint64_t(us);
-                if (g_gc_ms.size() < kGcKept) g_gc_ms.push_back(float(us) / 1000.0f);
+                gc_span(g_gc_in_stop, false, now);
             }
             break;
         default:
@@ -300,15 +353,16 @@ void on_gc_event(int event) {
     if (g_gc_chained) g_gc_chained(event);
 }
 
-void* copy_gc_totals(void* out) {
+// The totals, as one moment's; the longest stop since the last call starts again.
+void* take_gc_totals_locked(void* out) {
     *static_cast<GcTotals*>(out) = g_gc;
+    g_gc.row_pause_max_us = 0;
     return nullptr;
 }
 
-// The totals, as one moment's (under the collector's lock).
-GcTotals gc_totals() {
+GcTotals take_gc_totals() {
     GcTotals t;
-    if (g_gc_timed) GC_call_with_alloc_lock(copy_gc_totals, &t);
+    if (g_gc_timed) GC_call_with_alloc_lock(take_gc_totals_locked, &t);
     return t;
 }
 
@@ -318,6 +372,8 @@ void time_gc() {
     g_gc_chained = GC_get_on_collection_event();
     GC_set_on_collection_event(on_gc_event);
     g_gc_timed = true;
+    RLOG("gc", "%s", GC_is_incremental_mode() ? "incremental (write barriers; a collection marks in steps)"
+                                              : "a collection stops the world for its whole mark (no write barriers)");
 }
 
 struct GcCopy {
@@ -346,11 +402,14 @@ void log_gc() {
     c.ms.reserve(kGcKept);
     c.pause_ms.reserve(kGcKept);
     GC_call_with_alloc_lock(copy_gc, &c);
-    RLOG("gc", "%u collections, %.1f ms in all, each p50 %.2f / p90 %.2f / max %.2f ms; the world stopped %u times, "
-         "%.1f ms in all, each p50 %.2f / p90 %.2f / max %.2f ms", unsigned(c.totals.collections),
-         double(c.totals.collection_us) / 1000.0, quantile_of(c.ms, 0.5), quantile_of(c.ms, 0.9),
-         quantile_of(c.ms, 1.0), unsigned(c.totals.pauses), double(c.totals.pause_us) / 1000.0,
-         quantile_of(c.pause_ms, 0.5), quantile_of(c.pause_ms, 0.9), quantile_of(c.pause_ms, 1.0));
+    RLOG("gc", "%u collections, the collector's own time %.1f ms in all; %u run whole, %.1f ms in all, each p50 %.2f / "
+         "p90 %.2f / max %.2f ms; the world stopped %u times, %.1f ms in all, each p50 %.2f / p90 %.2f / max %.2f ms; "
+         "frame slices %.1f ms in all, %d with a collection in progress; %.1f MiB allocated in all",
+         unsigned(c.totals.collections), double(c.totals.busy_us) / 1000.0, unsigned(c.totals.whole),
+         double(c.totals.whole_us) / 1000.0, quantile_of(c.ms, 0.5), quantile_of(c.ms, 0.9), quantile_of(c.ms, 1.0),
+         unsigned(c.totals.pauses), double(c.totals.pause_us) / 1000.0, quantile_of(c.pause_ms, 0.5),
+         quantile_of(c.pause_ms, 0.9), quantile_of(c.pause_ms, 1.0), g_gc_slice_ms, g_gc_busy_slices,
+         mib(double(GC_get_total_bytes())));
 }
 
 // The CPU and GPU clocks. An app starts at the system's defaults (CPU 333 MHz, GPU 111 MHz on a console); the game
@@ -431,16 +490,22 @@ void start_resume_watch() {
     pthread_attr_destroy(&attr);
 }
 
-// The Vita's heaps, in every row of frames.tsv (player/stats.h), and the collections since the row before: their
-// count, their time (gc_ms) and the time the world was stopped (gc_pause_ms). The first row counts from the first
-// frame's start, not from il2cpp_init.
+// The Vita's heaps, in every row of frames.tsv (player/stats.h), and the GC since the row before: the collections
+// finished (gc_collections), the collector's own time (gc_ms) and the world stopped (gc_pause_ms), as on_gc_event
+// counts them; the stops (gc_stops) and the longest (gc_stop_max_ms); the player's frame slice (gc_slice_ms,
+// scripting/gc.h); and what managed code allocated (gc_alloc_kib, GC_get_total_bytes). The first row counts from the
+// first frame's start, not from il2cpp_init.
 void add_heap_columns() {
     player::stats::set_host_frame_begin([](int frame) {
-        if (frame == 0) g_gc_row = gc_totals();
+        if (frame != 0) return;
+        g_gc_row = take_gc_totals();
+        g_gc_alloc_row = GC_get_total_bytes();
+        gc::take_slices();
     });
     player::stats::set_host_columns(
         {"c_heap_used_mib", "c_heap_taken_mib", "gc_heap_mib", "cdram_used_mib", "lpddr_used_mib", "kernel_user_free_mib",
-         "kernel_cdram_free_mib", "gc_collections", "gc_ms", "gc_pause_ms"},
+         "kernel_cdram_free_mib", "gc_collections", "gc_ms", "gc_pause_ms", "gc_stops", "gc_stop_max_ms", "gc_slice_ms",
+         "gc_alloc_kib"},
         [](std::vector<float>& out) {
             struct mallinfo mi = mallinfo();
             gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
@@ -453,11 +518,20 @@ void add_heap_columns() {
             out.push_back(float(mib(double(g.lpddr.used))));
             out.push_back(float(mib(double(f.kernel_user))));
             out.push_back(float(mib(double(f.kernel_cdram))));
-            const GcTotals t = gc_totals();
+            const GcTotals t = take_gc_totals();
             out.push_back(float(t.collections - g_gc_row.collections));
-            out.push_back(float(double(t.collection_us - g_gc_row.collection_us) / 1000.0));
+            out.push_back(float(double(t.busy_us - g_gc_row.busy_us) / 1000.0));
             out.push_back(float(double(t.pause_us - g_gc_row.pause_us) / 1000.0));
+            out.push_back(float(t.pauses - g_gc_row.pauses));
+            out.push_back(float(double(t.row_pause_max_us) / 1000.0));
             g_gc_row = t;
+            const gc::SliceFigures slices = gc::take_slices();
+            g_gc_slice_ms += slices.seconds * 1000.0;
+            g_gc_busy_slices += slices.busy_slices;
+            out.push_back(float(slices.seconds * 1000.0));
+            const size_t allocated = GC_get_total_bytes();  // size_t: the difference is right across a wrap
+            out.push_back(float(double(allocated - g_gc_alloc_row) / 1024.0));
+            g_gc_alloc_row = allocated;
         });
 }
 

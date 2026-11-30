@@ -32,6 +32,7 @@ add_library(radical_runtime OBJECT
   runtime/scripting/managed.cpp
   runtime/scripting/icalls.cpp
   runtime/scripting/abi.cpp
+  runtime/scripting/gc.cpp
   runtime/player/player.cpp
   runtime/player/report.cpp
   runtime/player/test_calls.cpp

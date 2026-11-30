@@ -1,0 +1,70 @@
+#include "scripting/gc.h"
+
+#include <cstdlib>
+#include <cstring>
+
+#include "core/log.h"
+#include "core/platform.h"
+#include "scripting/il2cpp_api.h"
+
+namespace radical::gc {
+
+namespace {
+
+bool g_inited = false;
+double g_slice = 0;  // seconds; 0: no slice
+SliceFigures g_figures;
+
+void init() {
+    g_inited = true;
+    const bool calls = il2cpp::il2cpp_gc_is_incremental && il2cpp::il2cpp_gc_collect_a_little &&
+                       il2cpp::il2cpp_gc_get_max_time_slice_ns;
+    if (!calls) {
+        RLOG("gc", "frame slice: off (the IL2CPP API has no incremental GC calls)");
+        return;
+    }
+    if (!il2cpp::il2cpp_gc_is_incremental()) {
+        RLOG("gc", "frame slice: off (the GC isn't incremental: each collection stops the world for its whole mark)");
+        return;
+    }
+    const double build_ms = double(il2cpp::il2cpp_gc_get_max_time_slice_ns()) / 1e6;
+    double ms = build_ms;
+    if (const char* e = std::getenv("RADICAL_GC_FRAME_SLICE"); e && *e) {
+        char* end = nullptr;
+        const double v = std::strtod(e, &end);
+        if (end == e || *end || !(v >= 0) || v > 100) {
+            RWARN("gc", "RADICAL_GC_FRAME_SLICE=%s: not a number of ms from 0 to 100; using the build's %.1f ms", e,
+                  build_ms);
+        } else {
+            ms = v;
+        }
+    }
+    g_slice = ms / 1000.0;
+    RLOG("gc", "incremental GC, time slice %.1f ms; frame slice %s%.1f ms", build_ms, ms > 0 ? "" : "off, ",
+         ms);
+}
+
+}  // namespace
+
+void frame_slice() {
+    if (!g_inited) init();
+    if (g_slice <= 0) return;
+    const double t0 = platform::now();
+    // Each call marks a little (Boehm's GC_collect_a_little: GC_RATE steps), or starts a collection that is due, or
+    // finishes one, and says whether one is still in progress. A call that finds none due returns at once.
+    bool busy = false;
+    while (il2cpp::il2cpp_gc_collect_a_little()) {
+        busy = true;
+        if (platform::now() - t0 >= g_slice) break;
+    }
+    g_figures.seconds += platform::now() - t0;
+    if (busy) g_figures.busy_slices++;
+}
+
+SliceFigures take_slices() {
+    SliceFigures f = g_figures;
+    g_figures = {};
+    return f;
+}
+
+}  // namespace radical::gc

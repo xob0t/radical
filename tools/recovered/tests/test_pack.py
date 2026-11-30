@@ -236,6 +236,10 @@ class PackLoad(unittest.TestCase):
         data["vita"]["texture_pack"] = "ux0:radical-data/demo/texture-pack/manifest.bin"
         v = packs.load(self.write(data, "vita-pack"), self.env).vita
         self.assertEqual(v.texture_pack, "ux0:radical-data/demo/texture-pack/manifest.bin")
+        self.assertIsNone(v.gc_time_slice_ms)
+        for ms in (0, 3):
+            data["vita"]["gc_time_slice_ms"] = ms
+            self.assertEqual(packs.load(self.write(data, f"vita-gc-{ms}"), self.env).vita.gc_time_slice_ms, ms)
 
     def test_vita_refused(self):
         good = {"title_id": "DEMO00001", "title": "Demo", "data": "ux0:radical-data/demo/Data", "platform": "WindowsPlayer"}
@@ -261,7 +265,12 @@ class PackLoad(unittest.TestCase):
                                ("data", "ux0:radical-datax/Data", "inside ux0:radical-data/"),
                                ("data", "ux0:radical-data/../app/Data", "vita.data"),
                                ("texture_pack", "ux0:app/DEMO00001/manifest.bin", "inside ux0:radical-data/"),
-                               ("texture_pack", "imc0:radical-data/manifest.bin", "inside ux0:radical-data/")):
+                               ("texture_pack", "imc0:radical-data/manifest.bin", "inside ux0:radical-data/"),
+                               ("gc_time_slice_ms", -1, "vita.gc_time_slice_ms"),
+                               ("gc_time_slice_ms", 101, "vita.gc_time_slice_ms"),
+                               ("gc_time_slice_ms", 2.5, "vita.gc_time_slice_ms"),
+                               ("gc_time_slice_ms", "3", "vita.gc_time_slice_ms"),
+                               ("gc_time_slice_ms", True, "vita.gc_time_slice_ms")):
             with self.subTest(key=key, bad=bad):
                 self.refused(lambda d: d.update(vita=dict(good, **{key: bad})), text)
         self.refused(lambda d: d.update(vita={"title_id": "DEMO00001", "title": "Demo", "platform": "WindowsPlayer"}),

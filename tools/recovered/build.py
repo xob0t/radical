@@ -1062,8 +1062,10 @@ def stage_vpk(p, a):
     invalidate(p, "vpk")
     import vita
     try:
+        # The GC mode: the option, else the pack's (what the game shipped with), else vita.py's default.
+        gc = a.vita_gc_time_slice_ms if a.vita_gc_time_slice_ms is not None else p.pack.vita.gc_time_slice_ms
         used = vita.build(p.package, p.unity, inside_work(p.vpk), host=a.vita_host, jobs=a.vita_jobs,
-                          heap_mb=a.vita_heap_mb, opt=a.vita_opt)
+                          heap_mb=a.vita_heap_mb, opt=a.vita_opt, gc_time_slice_ms=gc)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
     # The record names what was built: the sources and Unity's files the build host had, by the digests that keyed
@@ -1074,7 +1076,8 @@ def stage_vpk(p, a):
             shutil.rmtree(inside_work(p.vpk))
             sys.exit(f"vpk: {k} changed during the build; run the vpk stage again")
     write_record(p, a, "vpk", after, ["radical_vita_game.vpk"],
-                 extra={"vita_build": {"host": a.vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"]}})
+                 extra={"vita_build": {"host": a.vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
+                                       "gc_time_slice_ms": used["gc_time_slice_ms"]}})
     log(f"vpk: {p.vpk / 'radical_vita_game.vpk'}")
 
 
@@ -1100,6 +1103,9 @@ def parser():
     ap.add_argument("--vita-jobs", type=int, default=12, help="vpk: parallel compiles on the build host")
     ap.add_argument("--vita-heap-mb", type=int, help="vpk: the newlib heap in MiB (default: hosts/vita/game.cmake's)")
     ap.add_argument("--vita-opt", help="vpk: optimization flags for Unity's code and the generated code (default -O2)")
+    ap.add_argument("--vita-gc-time-slice-ms", type=int,
+                    help="vpk: the incremental GC's time slice in ms, 0 for a GC that stops the world (default: the "
+                         "pack's vita.gc_time_slice_ms, else 3)")
     return ap
 
 

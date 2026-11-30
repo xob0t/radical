@@ -71,12 +71,15 @@ class Assembly:
 
 
 class Vita:
-    def __init__(self, title_id, title, data, platform, texture_pack=None):
+    def __init__(self, title_id, title, data, platform, texture_pack=None, gc_time_slice_ms=None):
         self.title_id = title_id  # the VPK's title ID, four capital letters and five digits
         self.title = title        # the VPK's name
         self.data = data          # where the port stages the game's data folder on the Vita (ux0:...)
         self.platform = platform  # Application.platform there: one of VITA_PLATFORMS
         self.texture_pack = texture_pack  # the texture pack's manifest on the Vita (ux0:.../manifest.bin), or None
+        # The GC the game shipped with: Unity's incremental time slice in ms, 0 for none (its GC stops the world), or
+        # None for the vpk stage's default (tools/recovered/vita.py)
+        self.gc_time_slice_ms = gc_time_slice_ms
 
 
 class Pack:
@@ -384,7 +387,7 @@ def load(path, env=None):
                 if not other or other is a:
                     raise PackError(f"{a.name}.replacement.bound_by: {b} is not another assembly of the pack")
     if "vita" in data:
-        v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"], ["texture_pack"])
+        v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"], ["texture_pack", "gc_time_slice_ms"])
         tid, title, where = _str(v, "title_id", "vita"), _str(v, "title", "vita"), _str(v, "data", "vita")
         plat = _str(v, "platform", "vita")
         if plat not in VITA_PLATFORMS:
@@ -405,7 +408,11 @@ def load(path, env=None):
         if tp is not None and not tp.startswith(VITA_ROOT):
             raise PackError(f"vita.texture_pack: {tp!r} is not inside {VITA_ROOT} (a safe eboot can't open ux0:app or "
                             "the system's folders)")
-        pack.vita = Vita(tid, title, where, plat, tp)
+        gc = v.get("gc_time_slice_ms")
+        if gc is not None and (isinstance(gc, bool) or not isinstance(gc, int) or not 0 <= gc <= 100):
+            raise PackError(f"vita.gc_time_slice_ms: {gc!r} is not a whole number of ms from 0 (the GC stops the world) "
+                            "to 100")
+        pack.vita = Vita(tid, title, where, plat, tp, gc)
     if any(a.passes for a in pack.assemblies) and not pack.pass_sources:
         raise PackError("an assembly names passes, but pass_sources lists no file")
     pack.digest = content_digest(pack)
@@ -428,7 +435,8 @@ def main():
     print(f"  {len(p.rules)} rule files, {len(p.pass_sources)} pass files, gate list: {p.gate or 'none'}")
     if p.vita:
         print(f"  vita: {p.vita.title_id} \"{p.vita.title}\", data {p.vita.data}, Application.platform {p.vita.platform}"
-              + (f", texture pack {p.vita.texture_pack}" if p.vita.texture_pack else ""))
+              + (f", texture pack {p.vita.texture_pack}" if p.vita.texture_pack else "")
+              + (f", GC time slice {p.vita.gc_time_slice_ms} ms" if p.vita.gc_time_slice_ms is not None else ""))
     for a in p.assemblies:
         extra = f"replaced by {len(a.replacement.sources)} files" if a.replacement else ""
         print(f"  {a.name}: rules {a.rules or 'none'}; passes {', '.join(a.passes) or 'none'}; "

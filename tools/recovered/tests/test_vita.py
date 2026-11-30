@@ -165,11 +165,13 @@ class VitaBuild(unittest.TestCase):
         self.assertNotEqual(vita.content_digest(vita.unity_files(d)), first)
 
     def test_settings_explicit(self):
-        self.assertEqual(vita.settings(), {"heap_mb": 192, "opt": "-O2"})
-        self.assertEqual(vita.settings(160, "-Os"), {"heap_mb": 160, "opt": "-Os"})
-        for heap, opt in ((8, None), (None, "-O2; rm -rf /"), (None, "O2"), (None, "-O2 $(x)")):
-            with self.subTest(heap=heap, opt=opt), self.assertRaises(vita.Failed):
-                vita.settings(heap, opt)
+        self.assertEqual(vita.settings(), {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3})
+        self.assertEqual(vita.settings(160, "-Os", 0), {"heap_mb": 160, "opt": "-Os", "gc_time_slice_ms": 0})
+        for heap, opt, gc in ((8, None, None), (None, "-O2; rm -rf /", None), (None, "O2", None),
+                              (None, "-O2 $(x)", None), (None, None, -1), (None, None, 101), (None, None, "3"),
+                              (None, None, True)):
+            with self.subTest(heap=heap, opt=opt, gc=gc), self.assertRaises(vita.Failed):
+                vita.settings(heap, opt, gc)
 
     def test_every_build_passes_its_settings(self):
         """The defaults go to CMake too, from a fresh cache, so a custom heap or -Os from the last build can't stay."""
@@ -193,6 +195,15 @@ class VitaBuild(unittest.TestCase):
             docker = next(c for c in commands if "docker run" in c)
             self.assertIn("-DRADICAL_VITA_HEAP_MB=192", docker)
             self.assertIn("-DRADICAL_OPT=-O2", docker)
+            self.assertIn("-DRADICAL_GC_INCREMENTAL=ON", docker)
+            self.assertIn("-DRADICAL_GC_TIME_SLICE_MS=3", docker)
+            commands.clear()
+            with self.assertRaises(vita.Failed):
+                vita.build(pkg, "unity", pkg.parent / "out", gc_time_slice_ms=0)
+            docker0 = next(c for c in commands if "docker run" in c)
+            self.assertIn("-DRADICAL_GC_INCREMENTAL=OFF", docker0)
+            with self.assertRaisesRegex(vita.Failed, "--gc-time-slice-ms"):
+                vita.build(pkg, "unity", pkg.parent / "out", extra=["-DRADICAL_GC_INCREMENTAL=OFF"])
             self.assertIn("rm -f build/CMakeCache.txt", docker)
             self.assertIn("--label radical.game-build=DEMO00001", docker)
             self.assertNotIn("docker rm -f radical-game-build-demo00001 ", docker)

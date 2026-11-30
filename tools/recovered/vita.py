@@ -1,7 +1,7 @@
 """Builds a game package for the PS Vita into a VPK, on the build host (green) in the open vitasdk image.
 
     python -I tools/recovered/vita.py --package <dir> --unity <Editor/Data> --out <dir> [--jobs N] [--heap-mb N]
-                                      [--opt -O2] [--host green] [-DNAME=value ...]
+                                      [--opt -O2] [--gc-time-slice-ms 3] [--host green] [-DNAME=value ...]
 
 The package is the folder tools/recovered/build.py's armv7 package stage writes (docs/vita-game.md): cpp/ (il2cpp.exe's
 C++), il2cpp_data/ (the metadata and the class libraries' resources) and radical-game.txt (the host's configuration).
@@ -25,8 +25,8 @@ second build waits for it. Each build's container has a name of its own, and a c
 lock left running is removed.
 
 It then configures Radical with vitasdk's toolchain and RADICAL_VITA_GAME (hosts/vita/game.cmake) from a fresh CMake
-cache, with every setting given (the heap and the optimization flags, defaults included), so nothing an earlier build
-set carries over. It builds with Ninja in the vitasdk/vitasdk image, and copies back the VPK, the link map, the section
+cache, with every setting given (the heap, the optimization flags and the GC mode, defaults included), so nothing an
+earlier build set carries over. It builds with Ninja in the vitasdk/vitasdk image, and copies back the VPK, the link map, the section
 sizes and the build log to --out. The unstripped ELF stays on the build host, at game/<title>/build/radical_vita_game,
 for gdb. Nothing from Sony's SDK is used.
 """
@@ -60,6 +60,10 @@ TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 # passes its values, defaults too.
 DEFAULT_HEAP_MB = 192
 DEFAULT_OPT = "-O2"
+# The GC: Boehm's incremental mode with IL2CPP's write barriers and this time slice in ms, or 0 for collections that
+# stop the world for the whole mark (RADICAL_GC_INCREMENTAL, RADICAL_GC_TIME_SLICE_MS). 3 is Unity's default and what
+# the PC target builds with; a game pack's vita.gc_time_slice_ms says what the game shipped with (docs/game-pack.md).
+DEFAULT_GC_TIME_SLICE_MS = 3
 OPT = re.compile(r"-[A-Za-z0-9_=.,+-]+( -[A-Za-z0-9_=.,+-]+)*")
 CMAKE_DEF = re.compile(r"-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?=[A-Za-z0-9_=.,:/+-]*")
 LOCK_WAIT = 3600
@@ -90,7 +94,7 @@ def sha256(path):
     return h.hexdigest()
 
 
-def settings(heap_mb=None, opt=None):
+def settings(heap_mb=None, opt=None, gc_time_slice_ms=None):
     """The build's effective settings, with the defaults filled in."""
     heap = DEFAULT_HEAP_MB if heap_mb is None else int(heap_mb)
     if not 16 <= heap <= 400:
@@ -98,7 +102,21 @@ def settings(heap_mb=None, opt=None):
     opt = DEFAULT_OPT if opt is None else opt
     if not OPT.fullmatch(opt):
         raise Failed(f"--opt {opt!r}: compiler options, each - and letters, digits or _=.,+-")
-    return {"heap_mb": heap, "opt": opt}
+    gc = DEFAULT_GC_TIME_SLICE_MS if gc_time_slice_ms is None else gc_time_slice_ms
+    if isinstance(gc, bool) or not isinstance(gc, int) or not 0 <= gc <= 100:
+        raise Failed(f"--gc-time-slice-ms {gc!r}: a whole number of ms from 0 (no incremental GC) to 100")
+    return {"heap_mb": heap, "opt": opt, "gc_time_slice_ms": gc}
+
+
+def gc_defs(eff):
+    """The GC's CMake settings, both always given."""
+    ms = eff["gc_time_slice_ms"]
+    return [f"-DRADICAL_GC_INCREMENTAL={'ON' if ms else 'OFF'}", f"-DRADICAL_GC_TIME_SLICE_MS={ms or 3}"]
+
+
+def gc_text(eff):
+    ms = eff["gc_time_slice_ms"]
+    return f"incremental GC, {ms} ms slices" if ms else "GC stops the world"
 
 
 def title_id(package):
@@ -284,16 +302,18 @@ def publish_unity(host, files, remote_dir, digest):
     return True
 
 
-def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=()):
+def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None):
     """Builds the package into <out>/radical_vita_game.vpk. Returns what it was built from: radical_sources and
-    libil2cpp (their digests), heap_mb and opt. Raises Failed."""
+    libil2cpp (their digests), heap_mb, opt and gc_time_slice_ms. Raises Failed."""
     package = Path(package).resolve()
     out = Path(out).resolve()
     tid = title_id(package)
-    eff = settings(heap_mb, opt)
+    eff = settings(heap_mb, opt, gc_time_slice_ms)
     for d in extra:
         if not CMAKE_DEF.fullmatch(d):
             raise Failed(f"CMake option {d!r}: -DNAME=value only")
+        if re.match(r"-DRADICAL_GC_(INCREMENTAL|TIME_SLICE_MS)[:=]", d):
+            raise Failed(f"CMake option {d!r}: the GC mode is --gc-time-slice-ms (the pack's vita.gc_time_slice_ms)")
     pkg_files, pkg_digest = package_files(package)
     unity_list = unity_files(unity)
     u_digest = unity_digest(unity)
@@ -304,7 +324,7 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
 
     defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{tid}/pkg",
             f"-DUNITY_IL2CPP=/w/{Path(unity_remote).name}", f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}",
-            f"-DRADICAL_OPT={eff['opt']}"] + list(extra)
+            f"-DRADICAL_OPT={eff['opt']}"] + gc_defs(eff) + list(extra)
     cmake = " ".join(shlex.quote(d) for d in defs)
     # A fresh CMake cache every time, so only the options given here count; Ninja still rebuilds only what changed (a
     # changed command line counts). The artifacts go first, so a failed build can't hand back the last one's.
@@ -324,7 +344,7 @@ ls -la build/radical_vita_game.vpk build/eboot.bin
         publish_unity(host, unity_list, unity_remote, u_digest)
         send(host, src_files, f"{game}/src", src_digest)
         send(host, pkg_files, f"{game}/pkg", pkg_digest)
-        log(f"building {tid} on {host} ({IMAGE}; heap {eff['heap_mb']} MiB, {eff['opt']})")
+        log(f"building {tid} on {host} ({IMAGE}; heap {eff['heap_mb']} MiB, {eff['opt']}, {gc_text(eff)})")
         t = time.time()
         # A container still running for an earlier holder of the lock (whose ssh was cut) would write into this build.
         r = subprocess.run(["ssh", host, f"docker ps -aq --filter label={label} | xargs -r docker rm -f >/dev/null; "
@@ -358,10 +378,11 @@ def main():
     ap.add_argument("--jobs", type=int, default=12)
     ap.add_argument("--heap-mb", type=int)
     ap.add_argument("--opt")
+    ap.add_argument("--gc-time-slice-ms", type=int, help="incremental GC time slice; 0: the GC stops the world (default 3)")
     ap.add_argument("cmake", nargs="*", help="more -DNAME=value options for CMake")
     a = ap.parse_args()
     try:
-        build(a.package, a.unity, a.out, a.host, a.jobs, a.heap_mb, a.opt, a.cmake)
+        build(a.package, a.unity, a.out, a.host, a.jobs, a.heap_mb, a.opt, a.cmake, a.gc_time_slice_ms)
     except Failed as e:
         sys.exit(str(e))
 
