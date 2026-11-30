@@ -1,0 +1,188 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+
+// Where an assembly names another one (Steamworks, for the platform pass in Platform.cs): every instruction whose
+// operand names a type of that assembly anywhere (the member's declaring type, its signature, a generic argument),
+// then every other place in the metadata that does (base types, interfaces, fields, method signatures, locals,
+// custom attributes and their arguments, type references). Adapted from the T2D port's
+// tools/downgrade/compat/check/Inventory.cs (t2d-no-fate-vita, MIT), which matches by type-name prefix; this matches
+// by the assembly a type reference is scoped to.
+//
+//   RecoveredRepairs refs <dll> <assembly name> [<out.tsv>]
+//
+// prints "<assembly>: N members at S sites in M methods; K other references", and with out.tsv one line per member
+// (member, sites, methods) and per other reference. Only member and method names, no code.
+static class SteamRefs
+{
+    public class Report
+    {
+        public readonly Dictionary<string, int> Sites = new Dictionary<string, int>(StringComparer.Ordinal);
+        public readonly Dictionary<string, SortedSet<string>> Users = new Dictionary<string, SortedSet<string>>(StringComparer.Ordinal);
+        public readonly SortedSet<string> Other = new SortedSet<string>(StringComparer.Ordinal);
+        public int SiteCount { get { return Sites.Values.Sum(); } }
+        public int MethodCount { get { return Users.Values.SelectMany(u => u).Distinct().Count(); } }
+        public int Total { get { return SiteCount + Other.Count; } }
+        public string Summary(string assembly)
+        {
+            return assembly + ": " + Sites.Count + " members at " + SiteCount + " sites in " + MethodCount + " methods; " + Other.Count + " other references";
+        }
+    }
+
+    // Whether the type, or any type it is built from, is scoped to the assembly.
+    public static bool Names(TypeReference type, string assembly)
+    {
+        return Names(type, assembly, 0);
+    }
+
+    static bool Names(TypeReference type, string assembly, int depth)
+    {
+        if (type == null || depth > 32) return false;
+        var generic = type as GenericInstanceType;
+        if (generic != null && generic.GenericArguments.Any(a => Names(a, assembly, depth + 1))) return true;
+        var modified = type as IModifierType;
+        if (modified != null && Names(modified.ModifierType, assembly, depth + 1)) return true;
+        var pointer = type as FunctionPointerType;
+        if (pointer != null && (Names(pointer.ReturnType, assembly, depth + 1) || pointer.Parameters.Any(p => Names(p.ParameterType, assembly, depth + 1)))) return true;
+        var spec = type as TypeSpecification;
+        if (spec != null) return Names(spec.ElementType, assembly, depth + 1);
+        if (type.IsGenericParameter) return false;
+        while (type.DeclaringType != null) type = type.DeclaringType;
+        var scope = type.Scope as AssemblyNameReference;
+        return scope != null && scope.Name == assembly;
+    }
+
+    public static bool Names(MemberReference member, string assembly)
+    {
+        var type = member as TypeReference;
+        if (type != null) return Names(type, assembly);
+        if (Names(member.DeclaringType, assembly)) return true;
+        var field = member as FieldReference;
+        if (field != null) return Names(field.FieldType, assembly);
+        var method = member as MethodReference;
+        if (method == null) return false;
+        var instance = method as GenericInstanceMethod;
+        if (instance != null && instance.GenericArguments.Any(a => Names(a, assembly))) return true;
+        MethodReference element = instance != null ? instance.ElementMethod : method;
+        return Names(element.ReturnType, assembly) || element.Parameters.Any(p => Names(p.ParameterType, assembly));
+    }
+
+    static string Describe(MemberReference member)
+    {
+        var method = member as MethodReference;
+        if (method != null)
+        {
+            MethodReference element = method is GenericInstanceMethod ? ((GenericInstanceMethod)method).ElementMethod : method;
+            return element.DeclaringType.FullName + "::" + element.Name + "(" + string.Join(",", element.Parameters.Select(p => p.ParameterType.FullName)) + ")";
+        }
+        var field = member as FieldReference;
+        if (field != null) return field.DeclaringType.FullName + "::" + field.Name;
+        return member.FullName;
+    }
+
+    static bool Names(CustomAttribute attribute, string assembly)
+    {
+        if (Names(attribute.AttributeType, assembly) || Names((MemberReference)attribute.Constructor, assembly)) return true;
+        if (!attribute.HasConstructorArguments && !attribute.HasFields && !attribute.HasProperties) return false;
+        IEnumerable<CustomAttributeArgument> args = attribute.ConstructorArguments
+            .Concat(attribute.Fields.Select(f => f.Argument)).Concat(attribute.Properties.Select(p => p.Argument));
+        return args.Any(a => Names(a.Type, assembly) || (a.Value is TypeReference && Names((TypeReference)a.Value, assembly)));
+    }
+
+    static void Attributes(Report r, string where, ICustomAttributeProvider provider, string assembly)
+    {
+        if (!provider.HasCustomAttributes) return;
+        foreach (CustomAttribute a in provider.CustomAttributes)
+            if (Names(a, assembly)) r.Other.Add("attribute\t" + where + " [" + a.AttributeType.FullName + "]");
+    }
+
+    public static IEnumerable<TypeDefinition> AllTypes(IEnumerable<TypeDefinition> types)
+    {
+        foreach (TypeDefinition type in types)
+        {
+            yield return type;
+            foreach (TypeDefinition nested in AllTypes(type.NestedTypes)) yield return nested;
+        }
+    }
+
+    // typeRefs: also the module's type reference table and assembly references. Cecil keeps a read module's table as
+    // the file had it, so these mean something only for an assembly as read from disk.
+    public static Report Find(ModuleDefinition module, string assembly, bool typeRefs = true)
+    {
+        var r = new Report();
+        if (typeRefs)
+        {
+            foreach (TypeReference reference in module.GetTypeReferences())
+                if (Names(reference, assembly)) r.Other.Add("typeref\t" + reference.FullName);
+            foreach (AssemblyNameReference a in module.AssemblyReferences)
+                if (a.Name == assembly) r.Other.Add("assemblyref\t" + a.FullName);
+        }
+        Attributes(r, "assembly", module.Assembly, assembly);
+        Attributes(r, "module", module, assembly);
+        foreach (TypeDefinition type in AllTypes(module.Types))
+        {
+            string owner = type.FullName;
+            Attributes(r, owner, type, assembly);
+            if (type.BaseType != null && Names(type.BaseType, assembly)) r.Other.Add("base\t" + owner + " : " + type.BaseType.FullName);
+            foreach (InterfaceImplementation i in type.Interfaces)
+                if (Names(i.InterfaceType, assembly)) r.Other.Add("interface\t" + owner + " : " + i.InterfaceType.FullName);
+            foreach (GenericParameter g in type.GenericParameters)
+                foreach (TypeReference c in g.Constraints)
+                    if (Names(c, assembly)) r.Other.Add("constraint\t" + owner);
+            foreach (FieldDefinition field in type.Fields)
+            {
+                if (Names(field.FieldType, assembly)) r.Other.Add("field\t" + owner + "::" + field.Name + " : " + field.FieldType.FullName);
+                Attributes(r, owner + "::" + field.Name, field, assembly);
+            }
+            foreach (PropertyDefinition property in type.Properties)
+                if (Names(property.PropertyType, assembly)) r.Other.Add("property\t" + owner + "::" + property.Name);
+            foreach (EventDefinition e in type.Events)
+                if (Names(e.EventType, assembly)) r.Other.Add("event\t" + owner + "::" + e.Name);
+            foreach (MethodDefinition method in type.Methods)
+            {
+                string user = Repairs.Engine.Name(method);
+                Attributes(r, user, method, assembly);
+                if (Names(method.ReturnType, assembly) || method.Parameters.Any(p => Names(p.ParameterType, assembly)))
+                    r.Other.Add("signature\t" + user);
+                foreach (MethodReference o in method.Overrides)
+                    if (Names((MemberReference)o, assembly)) r.Other.Add("override\t" + user);
+                // Steamworks.NET's own P/Invokes go to steam_api64; a game method that called it directly would too.
+                if (method.HasPInvokeInfo && method.PInvokeInfo.Module != null && method.PInvokeInfo.Module.Name.StartsWith("steam_api", StringComparison.OrdinalIgnoreCase))
+                    r.Other.Add("pinvoke\t" + user + " -> " + method.PInvokeInfo.Module.Name);
+                if (!method.HasBody) continue;
+                foreach (VariableDefinition v in method.Body.Variables)
+                    if (Names(v.VariableType, assembly)) r.Other.Add("local\t" + user + " V" + v.Index + " : " + v.VariableType.FullName);
+                foreach (ExceptionHandler h in method.Body.ExceptionHandlers)
+                    if (h.CatchType != null && Names(h.CatchType, assembly)) r.Other.Add("catch\t" + user);
+                foreach (Instruction instruction in method.Body.Instructions)
+                {
+                    var member = instruction.Operand as MemberReference;
+                    var site = instruction.Operand as CallSite;
+                    bool names = member != null ? Names(member, assembly)
+                               : site != null && (Names(site.ReturnType, assembly) || site.Parameters.Any(p => Names(p.ParameterType, assembly)));
+                    if (!names) continue;
+                    string name = member != null ? Describe(member) : "calli " + site.FullName;
+                    int n;
+                    r.Sites[name] = r.Sites.TryGetValue(name, out n) ? n + 1 : 1;
+                    SortedSet<string> users;
+                    if (!r.Users.TryGetValue(name, out users)) r.Users[name] = users = new SortedSet<string>(StringComparer.Ordinal);
+                    users.Add(user);
+                }
+            }
+        }
+        return r;
+    }
+
+    public static void Write(Report r, string path)
+    {
+        using (var w = new StreamWriter(path))
+        {
+            foreach (KeyValuePair<string, int> kv in r.Sites.OrderBy(k => k.Key, StringComparer.Ordinal))
+                w.WriteLine("member\t" + kv.Key + "\t" + kv.Value + "\t" + string.Join(" ", r.Users[kv.Key]));
+            foreach (string o in r.Other) w.WriteLine(o);
+        }
+    }
+}

@@ -5,14 +5,18 @@
 Stages, in order (all of them when none is named):
 
     recover   Rewind (the T2D port's fork and its 6000.0.60f1 signature library) decompiles the shipped
-              GameAssembly.dll and global-metadata.dat into work/recovered/rewind. --rewind-output <dir>
-              takes an existing output instead (the port's work/recover/assemblies, made the same way).
+              GameAssembly.dll and global-metadata.dat into work/recovered/rewind. Before it reads the game,
+              the install must pass the ownership check (check_game: Valve's steam_api64.dll, the build the
+              rules were written for). --rewind-output <dir> takes an existing output instead (the port's
+              work/recover/assemblies, made the same way); then the game isn't read.
     repair    The T2D port's repair engine on Rewind's IL as Rewind wrote it, with no 2018.2 retargeting:
-              the port's rules and family patterns on Assembly-CSharp, the family patterns on InControl
-              and Steamworks, and this repo's own rules (tools/recovered/rules) on all three. Writes
-              work/recovered/il and the gap lists (gaps-<assembly>.txt, method and marker count).
-    link      UnityLinker 6000.0.60f1 on the three assemblies, against the IL2CPP Windows player's own
-              engine modules and the unityaot-win32 class libraries, into work/recovered/<arch>/linked.
+              the port's rules and family patterns on Assembly-CSharp, the family patterns on InControl,
+              this repo's own rules (tools/recovered/rules), and on Assembly-CSharp the platform pass
+              (repairs/Platform.cs), which takes Steamworks out of the game's code. Writes work/recovered/il
+              and the gap lists (gaps-<assembly>.txt, method and marker count).
+    link      UnityLinker 6000.0.60f1 on Assembly-CSharp and InControl, against the IL2CPP Windows player's
+              own engine modules and the unityaot-win32 class libraries, into work/recovered/<arch>/linked.
+              Steamworks isn't a root and isn't on the search path: nothing names it after the platform pass.
     il2cpp    il2cpp.exe 6000.0.60f1 converts and compiles (Bee, with the installed MSVC) for
               WindowsDesktop <arch>, null and bounds checks on as the editor sets them.
     package   work/recovered-build/<arch>: GameAssembly.dll, baselib.dll (the player's, which is
@@ -29,6 +33,11 @@ Nothing is written outside this repo's work/. The T2D port (MIT) is only read: i
 signature library, its repair engine's sources (compiled here into work/recovered/bin) and its Unity
 6000.0.60f1 extraction. Paths: --port (default ../t2d-no-fate-vita next to this repo, or RADICAL_T2D_PORT),
 --unity (default <port>/tools/external/unity-6000.0.60f1/Editor/Data), --game (default Steam's folder).
+
+Steam: the recovered build never calls Steam (docs/recovered.md, "Steam"). Owning the game is still required,
+so the recover stage refuses to read the game unless <data>/Plugins/x86_64/steam_api64.dll passes radical.exe's
+own check (`radical.exe --check-steam-api`: WinVerifyTrust, signer O=Valve Corp.) and GameAssembly.dll and
+global-metadata.dat are Steam build 24040403's by SHA-256. There is no switch to skip either check.
 
 Two quirks of this machine, handled as the port's tools/assess/sigtest/build_sigtest.py does: Bee runs each
 compile through "cmd.exe /c" whose AutoRun calls doskey, so il2cpp runs in a folder holding a no-op
@@ -49,7 +58,17 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 WORK = REPO / "work"
 STEAM_GAME = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Terminator 2D NO FATE")
-GAME_ASSEMBLIES = ["Assembly-CSharp", "InControl", "Steamworks"]
+# Steamworks isn't one: the platform pass takes it out of Assembly-CSharp, and nothing else names it.
+GAME_ASSEMBLIES = ["Assembly-CSharp", "InControl"]
+GAME_DATA = "Terminator 2D NO FATE_Data"
+# The game's code the rules are written for, by the SHA-256 of GameAssembly.dll and of global-metadata.dat (an
+# IL2CPP build has no Assembly-CSharp.dll): Steam build 24040403 (depot 1718464, manifest 503866610356912072),
+# Unity 6000.0.60f1. The same pair as the T2D port's tools/downgrade/doctor.py (GAME_CODE).
+KNOWN_BUILDS = {
+    ("2d7f522d1035eb181dc4161b20b8ce5c822805f8217f0b6826e0802907892c8c",
+     "fed567b826eff1310181c843ac25b449cc8119709329f5cedc177640521022be"): "Steam build 24040403",
+}
+RADICAL_EXE = REPO / "build" / "radical.exe"
 # The methods the compile gate may stub, by full managed name; one that isn't listed stops the build.
 GATE_LIST = HERE / "gate.txt"
 STAGES = ["recover", "repair", "link", "il2cpp", "package"]
@@ -59,11 +78,12 @@ def default_port():
     env = os.environ.get("RADICAL_T2D_PORT")
     if env:
         return Path(env)
-    # The repo may be a worktree under <projects>/radical/.claude/worktrees/<name>.
+    # The repo may be a worktree under <projects>/radical/.claude/worktrees/<name>, or a T3 worktree under
+    # <home>/.t3/worktrees/radical/<name> with the projects in <home>/.t3/projects.
     for parent in REPO.parents:
-        cand = parent / "t2d-no-fate-vita"
-        if cand.is_dir():
-            return cand
+        for cand in (parent / "t2d-no-fate-vita", parent / "projects" / "t2d-no-fate-vita"):
+            if (cand / "tools/downgrade/repairs/Engine.cs").is_file():  # the port's checkout, not a worktree folder
+                return cand
     return REPO.parent / "t2d-no-fate-vita"
 
 
@@ -110,6 +130,48 @@ def sha256(path):
     return h.hexdigest()
 
 
+# --- the ownership check ----------------------------------------------------------------------------
+
+class Refused(Exception):
+    pass
+
+
+def valve_signed(dll):
+    """(ok, why) from radical.exe's own check of one file (hosts/pc: WinVerifyTrust, signer O=Valve Corp.)."""
+    if not RADICAL_EXE.is_file():
+        return False, f"no {RADICAL_EXE} to check it with (build it: cmake -G Ninja -B build && cmake --build build)"
+    r = subprocess.run([str(RADICAL_EXE), "--check-steam-api", str(dll)], capture_output=True, text=True, errors="replace")
+    why = (r.stdout.strip().splitlines() or [f"exit {r.returncode}"])[-1]
+    return r.returncode == 0, why
+
+
+def game_build(game):
+    """The known build the install's GameAssembly.dll and global-metadata.dat are, by SHA-256; raises Refused."""
+    files = [game / "GameAssembly.dll", game / GAME_DATA / "il2cpp_data" / "Metadata" / "global-metadata.dat"]
+    for f in files:
+        if not f.is_file():
+            raise Refused(f"no {f}")
+    hashes = tuple(sha256(f) for f in files)
+    name = KNOWN_BUILDS.get(hashes)
+    if not name:
+        raise Refused(f"GameAssembly.dll {hashes[0]} and global-metadata.dat {hashes[1]} are not the build the rules "
+                      f"were written for ({', '.join(KNOWN_BUILDS.values())}); have Steam verify the game's files")
+    return name
+
+
+def check_game(game):
+    """Before anything reads the game: its installed steam_api64.dll must be Valve's, and its code the known build.
+    Returns the build's name; raises Refused. Radical does no Steam emulation and needs a genuine install (AGENTS.md)."""
+    game = Path(game)
+    dll = game / GAME_DATA / "Plugins" / "x86_64" / "steam_api64.dll"
+    if not dll.is_file():
+        raise Refused(f"no {dll}")
+    ok, why = valve_signed(dll)
+    if not ok:
+        raise Refused(f"{dll} is not Valve's ({why}); have it restored (Steam: Verify integrity of game files)")
+    return game_build(game)
+
+
 class Paths:
     def __init__(self, a):
         self.port = Path(a.port).resolve()
@@ -153,6 +215,10 @@ def stage_recover(p, a):
         (p.rewind_out / "source.txt").write_text(f"copied from {src}\n")
         log(f"recover: copied Rewind's output from {src}")
         return
+    try:
+        log(f"recover: {p.game} is {check_game(p.game)}, with Valve's steam_api64.dll")
+    except Refused as e:
+        sys.exit(f"refusing to read the game: {e}")
     if not p.rewind_exe.is_file():
         sys.exit(f"no Rewind at {p.rewind_exe} (the T2D port's setup builds it)")
     out = fresh(p.rewind_out)
@@ -175,7 +241,7 @@ def build_repairs(p):
     src = [p.repairs_src / f"{n}.cs" for n in ("Engine", "Edit", "IL", "Support", "Expr", "KnownBits", "Patterns")]
     src += sorted((p.repairs_src / "rules").glob("*.cs"))
     src += sorted((HERE / "rules").glob("*.cs"))
-    src += [HERE / "repairs" / n for n in ("RecoveredRepairs.cs", "StructBits.cs", "Typing.cs", "Delegates.cs", "ArrayStores.cs", "Gate.cs")]
+    src += [HERE / "repairs" / n for n in ("RecoveredRepairs.cs", "StructBits.cs", "Typing.cs", "Delegates.cs", "ArrayStores.cs", "Gate.cs", "SteamRefs.cs", "Platform.cs")]
     exe = out / "RecoveredRepairs.exe"
     run([p.csc, "-nologo", "-langversion:5", "-debug:pdbonly", f"-out:{exe}", f"-r:{p.cecil}", *src],
         out=p.root / "repairs-build.log")

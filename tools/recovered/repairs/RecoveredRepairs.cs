@@ -11,10 +11,15 @@ using Repairs;
 //
 //   RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>]
 //       The rules for that assembly, then the family patterns. A rule belongs to InControl if its name
-//       starts with "InControl_", to Steamworks if "Steamworks_", and to Assembly-CSharp otherwise (all
-//       of the port's rules). Errors (stale or drifted rules, markers left in a repaired method, a bad
-//       stack) fail with exit code 1 and nothing written. Then the struct-bits pattern (StructBits.cs) and
-//       the compile gate (Gate.cs) with the gate list, if one is given.
+//       starts with "InControl_", and to Assembly-CSharp otherwise (all of the port's rules). Errors (stale or drifted rules, markers left in a repaired method, a bad
+//       stack) fail with exit code 1 and nothing written. For Assembly-CSharp, then the platform pass
+//       (Platform.cs), which takes Steamworks out; the written assembly is read again and must name Steamworks
+//       nowhere. Then the shape passes (StructBits.cs, Typing.cs, Delegates.cs, ArrayStores.cs) and the compile
+//       gate (Gate.cs) with the gate list, if one is given.
+//   RecoveredRepairs platform <in.dll> <out.dll>
+//       The platform pass alone, with the same check (for tests).
+//   RecoveredRepairs refs <dll> <assembly name> [<out.tsv>]
+//       Where the assembly names the other one (SteamRefs.cs).
 //   RecoveredRepairs gaps <dll> <out.txt>
 //       Every method with Rewind markers left: name, tab, marker count.
 static class RecoveredRepairs
@@ -22,8 +27,35 @@ static class RecoveredRepairs
     static Func<string, bool> RulesFor(string assembly)
     {
         if (assembly == "InControl") return n => n.StartsWith("InControl_");
-        if (assembly == "Steamworks") return n => n.StartsWith("Steamworks_");
-        return n => !n.StartsWith("InControl_") && !n.StartsWith("Steamworks_");
+        return n => !n.StartsWith("InControl_");
+    }
+
+    // The platform pass on the module; false (with the errors printed) if it failed.
+    static bool PlatformPass(ModuleDefinition module, string assembly)
+    {
+        var lines = new System.Collections.Generic.List<string>();
+        var errors = new System.Collections.Generic.List<string>();
+        SteamRefs.Report before = SteamRefs.Find(module, Platform.Steam, false);
+        int sites = Platform.Run(module, lines, errors);
+        foreach (string l in lines) Console.WriteLine(l);
+        foreach (string err in errors) Console.WriteLine("ERROR " + err);
+        Console.WriteLine(assembly + ": platform pass, " + sites + " sites; before it, " + before.Summary(Platform.Steam));
+        return errors.Count == 0;
+    }
+
+    // Writes the module, then reads it back: with the platform pass run, nothing in it may name Steamworks, including
+    // its type and assembly reference tables (which in memory are still the input's).
+    static bool WriteChecked(ModuleDefinition module, string path, bool platform)
+    {
+        module.Write(path);
+        if (!platform) return true;
+        SteamRefs.Report left = SteamRefs.Find(Read(path), Platform.Steam);
+        Console.WriteLine("written: " + left.Summary(Platform.Steam));
+        if (left.Total == 0) return true;
+        foreach (string o in left.Other) Console.WriteLine("ERROR still names " + Platform.Steam + ": " + o);
+        foreach (string m in left.Sites.Keys) Console.WriteLine("ERROR still names " + Platform.Steam + ": " + m);
+        File.Delete(path);
+        return false;
     }
 
     static ModuleDefinition Read(string path)
@@ -46,6 +78,19 @@ static class RecoveredRepairs
                     if (n > 0) w.WriteLine(Engine.Name(m) + "\t" + n);
                 }
             return 0;
+        }
+        if ((args.Length == 3 || args.Length == 4) && args[0] == "refs")
+        {
+            SteamRefs.Report r = SteamRefs.Find(Read(args[1]), args[2]);
+            Console.WriteLine(r.Summary(args[2]));
+            if (args.Length == 4) SteamRefs.Write(r, args[3]);
+            return 0;
+        }
+        if (args.Length == 3 && args[0] == "platform")
+        {
+            ModuleDefinition module = Read(args[1]);
+            if (!PlatformPass(module, module.Assembly.Name.Name)) return 1;
+            return WriteChecked(module, args[2], true) ? 0 : 1;
         }
         // The compile gate alone, for tests: gate <assembly name> <in.dll> <out.dll> <gate list>.
         if (args.Length == 5 && args[0] == "gate")
@@ -77,6 +122,10 @@ static class RecoveredRepairs
                     Console.WriteLine("  " + f.Key + ": " + f.Value.Removed + " markers in " + f.Value.Methods + " finished methods");
             Console.WriteLine(args[1] + ": " + engine.RuleCount + " rules, " + engine.SiteCount + " sites, " + engine.Errors.Count + " errors, " + watch.ElapsedMilliseconds + " ms");
             if (engine.Errors.Count > 0 || (engine.Pins.Count > 0 && !pin)) return 1;
+            // Steam out of the game's code, after the engine (its rules' hashes see Rewind's IL) and before the shape
+            // passes (which then don't meet the stubbed Steam code).
+            bool platform = args[1] == Platform.GameAssembly;
+            if (platform && !PlatformPass(module, args[1])) return 1;
             // Shapes of Rewind's output that the port's 2018.2 pipeline never met (InControl and Steamworks
             // were replaced there), after the engine so its hashes see Rewind's IL.
             var lines = new System.Collections.Generic.List<string>();
@@ -106,10 +155,9 @@ static class RecoveredRepairs
             foreach (string err in gateErrors) Console.WriteLine("ERROR " + err);
             Console.WriteLine(args[1] + ": compile gate, " + gated + " methods");
             if (gateErrors.Count > 0) return 1;
-            module.Write(args[3]);
-            return 0;
+            return WriteChecked(module, args[3], platform) ? 0 : 1;
         }
-        Console.WriteLine("usage: RecoveredRepairs apply <assembly name> <in.dll> <out.dll> | gaps <dll> <out.txt>");
+        Console.WriteLine("usage: RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>] | platform <in.dll> <out.dll> | gaps <dll> <out.txt> | refs <dll> <assembly name> [<out.tsv>]");
         return 2;
     }
 }
