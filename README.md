@@ -4,22 +4,22 @@
 
 Radical is an open runtime for Unity games, for the PS Vita and for PC. It loads a game's shipped Unity data files directly, runs the game's own compiled code, and implements the engine itself: loading, rendering, audio, input, timing and saves. Today a Vita port of a PC Unity game means downgrading it to Unity 2018.2, the last version with a Vita module, and building it with Unity's closed Vita engine and Sony's SDK. Radical replaces that engine with one we can read and change.
 
-The first game is Terminator 2D: NO FATE (Unity 6000.0.60f1, IL2CPP). [docs/plan.md](docs/plan.md) has the architecture, the measured facts behind it, and the milestones.
+The first game is Terminator 2D: NO FATE (Unity 6000.0.60f1, IL2CPP). Its port, everything about it that applies to it alone, is [xob0t/t2d-radical](https://github.com/xob0t/t2d-radical). Radical itself stays generic: a port fills in its hooks, such as the recovered-IL pipeline's game pack ([docs/game-pack.md](docs/game-pack.md)). [docs/plan.md](docs/plan.md) has the architecture, the measured facts behind it, and the milestones.
 
 There are no game files in this repository. You bring your own copy, and Radical only reads it.
 
 ## Where it stands
 
 - **PC:** Radical runs T2D's own shipped `GameAssembly.dll` under its own player.
-  - All 19 levels load and run, with input, audio, frame pacing and saves ([docs/coverage.md](docs/coverage.md)).
-  - Frame CPU is about 0.3 ms ([docs/performance.md](docs/performance.md)).
-  - T2D's recovered code can be built into our own `GameAssembly.dll` and compared with the shipped one, call by call ([docs/recovered.md](docs/recovered.md)).
+  - All 19 levels load and run, with input, audio, frame pacing and saves (t2d-radical's `docs/coverage.md`).
+  - Frame CPU is about 0.3 ms (t2d-radical's `docs/performance.md`; how it is measured: [docs/performance.md](docs/performance.md)).
+  - A game's recovered code can be built into our own `GameAssembly.dll` and compared with the shipped one, call by call ([docs/recovered.md](docs/recovered.md)). T2D's recovered build plays all 19 levels (t2d-radical's `docs/recovered.md`).
 - **PS Vita:**
   - Unity 6's IL2CPP runtime and Boehm GC build with the open vitasdk and pass their tests in the Vita3K emulator ([docs/vita-il2cpp.md](docs/vita-il2cpp.md)).
   - The engine's GXM port is in progress.
   - Texture substitution: a game port can ship small pages that replace the big textures a game decodes, from a manifest, with no change to the game's code ([docs/texture-pack.md](docs/texture-pack.md)). T2D's repack is in its port, [t2d-radical](https://github.com/xob0t/t2d-radical).
   - Nothing has run on a real console yet.
-- **Steam:** Radical stubs Steam in the game's own code (recovered builds), so the game runs without it; leaderboards and Steam achievements are off, and the game's own achievements and local high scores stay. The platform pass in the recovered build's repair stage does this ([docs/recovered.md](docs/recovered.md), "Steam"); it is built but not yet run. It does no Steam emulation, and it only reads a genuine install: it refuses to start if the game's `steam_api64.dll` isn't Valve's. The shipped binary on PC still calls the real Steam.
+- **Steam:** Radical stubs Steam in the game's own code (recovered builds), so the game runs without it; leaderboards and Steam achievements are off, and the game's own achievements and local high scores stay. A platform pass in the game's pack does this in the recovered build's repair stage, and the pipeline checks that the written code names Steamworks nowhere ([docs/recovered.md](docs/recovered.md), "Ownership"). It does no Steam emulation, and it only reads a genuine install: it refuses to start if the game's `steam_api64.dll` isn't Valve's. The shipped binary on PC still calls the real Steam.
 
 ## Building on Windows
 

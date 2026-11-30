@@ -1,0 +1,5 @@
+{
+  "comment": "What game ports check before they use Radical's tools. pipeline: tools/recovered (build.py, pack.py, the game-pack format, docs/game-pack.md). run_harness: tools/coverage/common.py and nrbf.py (docs/run-harness.md). Each goes up by one when a change can break a port's use of it.",
+  "pipeline": 2,
+  "run_harness": 1
+}

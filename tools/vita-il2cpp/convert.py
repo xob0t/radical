@@ -1,6 +1,8 @@
 """Vita gate 1, step 1 of 2 (Windows): tests/vita-il2cpp/VitaTest.cs -> IL2CPP C++ and global-metadata.dat.
 
-    python -I tools/vita-il2cpp/convert.py [--unity <Unity 6000.0.60f1 root>] [--work work/vita-il2cpp]
+    python -I tools/vita-il2cpp/convert.py --unity <Unity 6000.0.60f1 root> [--work work/vita-il2cpp]
+
+--unity is the extracted Unity (the folder holding Editor/); RADICAL_UNITY is the default if it is set.
 
 Steps, without the Unity editor:
 1. Roslyn from the Unity extraction (DotNetSdkRoslyn/csc.dll on its NetCoreRuntime) compiles the test against the
@@ -14,6 +16,7 @@ Output under the work dir: managed/, linked/, cpp/ (generated C++), data/Metadat
 written outside it. Build the result with tools/vita-il2cpp/build.sh on green.
 """
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -21,7 +24,6 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_UNITY = Path(r'C:\Users\admin\.t3\projects\t2d-no-fate-vita\tools\external\unity-6000.0.60f1')
 
 
 def run(cmd, log):
@@ -36,7 +38,8 @@ def run(cmd, log):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--unity', type=Path, default=DEFAULT_UNITY)
+    unity = os.environ.get('RADICAL_UNITY')
+    ap.add_argument('--unity', type=Path, default=Path(unity) if unity else None, required=not unity)
     ap.add_argument('--work', type=Path, default=ROOT / 'work' / 'vita-il2cpp')
     ap.add_argument('--steps', default='compile,link,convert')
     ap.add_argument('--define', default='', help='C# preprocessor symbols for the test, ";"-separated')

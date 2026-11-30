@@ -2,11 +2,13 @@
 # Runs the engine probe VPK (tools/vita-engine/build.sh) headless in Vita3K on green and fetches its log,
 # the PNGs it read back, and the emulator's own log and screenshots.
 #
-#   bash tools/vita-engine/emu.sh [--work work/vita-engine] [--instance 42] [--seconds 90] [--keep-cache]
+#   bash tools/vita-engine/emu.sh [--work work/vita-engine] [--instance 42] [--seconds 90] [--keep-cache] [--data NAME]
 #
-# The probes read T2D's data from ux0:radical-data/t2d/Data and the type-tree schemas from
-# ux0:radical-data/typetrees (green: /opt/vita3k/data/Vita3K/ux0/radical-data, outside any repository; put there
-# by tools/vita-engine/stage_data.sh from the user's own game folder). They write ux0:data/radical-engine.
+# The probes read a game's data from ux0:radical-data/<name>/Data (kData in hosts/vita/main.cpp) and the type-tree
+# schemas from ux0:radical-data/typetrees (green: /opt/vita3k/data/Vita3K/ux0/radical-data, outside any repository).
+# A game's port puts them there from the user's own install, after its ownership check; Radical has no staging tool
+# of its own. --data NAME checks that ux0:radical-data/NAME/Data/globalgamemanagers is there before the run. The
+# probes write ux0:data/radical-engine.
 # --keep-cache keeps the GXP shader cache of the previous run (to time cached loads); by default it is cleared, so
 # every program is compiled by SceShaccCg again.
 #
@@ -20,6 +22,7 @@ N=42
 SECS=90
 TITLE=RDCL00010
 KEEP_CACHE=
+DATA_NAME=
 LOCKS='C:\Users\admin\.t3\projects\rubinite-vita'
 OWNER_TAG='radical vita-engine probes'
 ARGV=("$@")
@@ -29,6 +32,7 @@ while [ $# -gt 0 ]; do
     --instance) N="$2"; shift 2 ;;
     --seconds) SECS="$2"; shift 2 ;;
     --keep-cache) KEEP_CACHE=1; shift ;;
+    --data) DATA_NAME="$2"; shift 2 ;;
     --inner) INNER=1; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
@@ -59,8 +63,11 @@ trap cleanup EXIT INT TERM
 
 APP=/opt/vita3k/data/Vita3K/ux0/app/$TITLE
 DATA=/opt/vita3k/inst/$N/ux0-data/radical-engine
-ssh green "test -f /opt/vita3k/data/Vita3K/ux0/radical-data/t2d/Data/globalgamemanagers" ||
-  { echo "no T2D data on green; run tools/vita-engine/stage_data.sh" >&2; exit 1; }
+if [ -n "$DATA_NAME" ]; then
+  case "$DATA_NAME" in *[!A-Za-z0-9_-]*) echo "--data takes a plain name" >&2; exit 2 ;; esac
+  ssh green "test -f /opt/vita3k/data/Vita3K/ux0/radical-data/$DATA_NAME/Data/globalgamemanagers" ||
+    { echo "no ux0:radical-data/$DATA_NAME/Data on green; stage it with the game port's tool" >&2; exit 1; }
+fi
 scp -q "$VPK" green:/opt/vita3k/apps/radical-$TITLE.vpk
 ssh green "set -e
   mkdir -p /opt/vita3k/inst/$N && printf '%s\n$OWNER_TAG ($TITLE)\n' \"\$(date)\" > /opt/vita3k/inst/$N/owner.txt

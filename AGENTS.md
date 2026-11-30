@@ -14,7 +14,7 @@ Radical is an open Unity-compatible runtime for the PS Vita and PC. Read `docs/p
 - Radical is the engine and stays generic. Its code, tools and docs never carry one game's knowledge. That rules out a game's repair rules, gates, platform passes, library replacements, asset layouts, input scripts and packaging. Radical offers hooks that a game port fills in, such as texture substitution from a manifest, the recovered-IL pipeline driver, the run harness and the ownership check.
 - Game-specific work lives in that game's port repo. T2D's is `xob0t/t2d-radical` (private, checked out at `C:\Users\admin\.t3\projects\t2d-radical`), with its own `AGENTS.md`.
 - If a game needs something new from the engine, add a generic hook here in one PR and the game's side in its port in another. Each PR names the other.
-- T2D-specific code that is still here (`tools/recovered/rules`, `gate.txt`, the Steam platform pass, `tools/recovered/incontrol`, the T2D input scripts and coverage runs) is moving to t2d-radical. Don't add more.
+- The recovered-IL pipeline takes a game's rules, passes, gate list, replacements, known builds and toolchain from that game's **game pack** (`docs/game-pack.md`), which lives in the port. T2D's pack, its Steam platform pass, its InControl replacement, its input scripts and its coverage runs are in t2d-radical.
 
 ## Content
 
@@ -43,6 +43,6 @@ The PS Vita and the Vita3K host `green` are shared with other sessions. Use the 
 
 - Toolchain: MinGW-w64 GCC 15.2, CMake and Ninja. Build with `cmake -G Ninja -B build && cmake --build build`.
 - Schemas: `python -I tools/typetrees/gen_schema.py 6000.0.60f1 6000.0.51f1`.
-- Run: `RADICAL_WINDOW=hidden RADICAL_AUDIO=null build/radical.exe --game "<T2D folder>" --frames N`. Always pass `--frames N`: without it the game runs until it quits, and a hidden window can't be closed. If you pass `--work <dir>`, also pass `--schemas work/typetrees`.
+- Run: `RADICAL_WINDOW=hidden RADICAL_AUDIO=null build/radical.exe --game "<game folder>" --frames N`. Always pass `--frames N`: without it the game runs until it quits, and a hidden window can't be closed. If you pass `--work <dir>`, also pass `--schemas work/typetrees`.
 - Relative paths in `--game`, `--work`, `--schemas`, `RADICAL_INPUT_SCRIPT`, `RADICAL_RENDER_PROBE_DIR`, `RADICAL_AUDIO=wav:` and `RADICAL_TEST_CALLS` are resolved against the directory you launch radical.exe from, before it changes into `<work>/run`.
 - Output: the icall report is in `work/run/icall-report.txt` and the log in `work/run/radical.log`.

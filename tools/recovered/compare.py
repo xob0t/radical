@@ -1,20 +1,21 @@
 """Runs the shipped GameAssembly.dll and one built from recovered IL on the same input, and finds where they part.
 
-    python -I tools/recovered/compare.py run  [--name N] --frames F [--input-script S] [--shots a,b,..]
-                                              [--build work/recovered-build/x64] [--plugins DIR] [--trace-frames a-b]
-    python -I tools/recovered/compare.py diff [--name N]
+    python -I tools/recovered/compare.py run  --game <game folder> [--name N] --frames F [--input-script S]
+                                              [--shots a,b,..] [--work DIR] [--build <work>/recovered-build/x64]
+                                              [--plugins DIR] [--trace-frames a-b]
+    python -I tools/recovered/compare.py diff [--name N] [--work DIR]
 
 `run` makes two deterministic runs (RADICAL_FIXED_DT=1), hidden and silent, of radical.exe with the user's game
 data: one with the game's own GameAssembly.dll, one with --game-assembly/--il2cpp-data from the recovered build.
-Each writes, under work/recovered/compare/<name>/<shipped|recovered>/: the icall trace (RADICAL_ICALL_TRACE, one
+Each writes, under <work>/recovered/compare/<name>/<shipped|recovered>/ (--work: default this repo's work/, which
+the output must be inside): the icall trace (RADICAL_ICALL_TRACE, one
 line per call with normalized arguments, by frame), the log, and screenshots of the given frames. Then it diffs.
 
 `diff` compares, in this order, and reports the first divergence of each:
   - the icall traces, frame by frame: the first frame whose calls differ, the first differing call with a few
     calls of context, and how many frames differ in all; draw calls (Graphics, GL, Mesh, Material, Texture,
     RenderTexture) are also reported on their own, as the normalized draw commands;
-  - the "progress" lines Radical logs (key managed state: Main.app, Main.stageRef, SteamManager's state, the
-    cameras);
+  - the "progress" lines Radical logs (key managed state, and the cameras);
   - managed exceptions and stubbed icalls (from each log);
   - screenshots, byte for byte (Radical's PNG writer is deterministic, so equal frames give equal files).
 
@@ -23,10 +24,10 @@ exited 0 from a positive --frames, both traces exist with at least one frame, an
 value the trace can't normalize (<unsupported:..>); a missing run, a failed child, an empty trace, a missing
 screenshot or such a frame makes the result inconclusive.
 
-Steam: the shipped run uses real Steam through Valve's steam_api64.dll. The recovered build has Steam taken out
-of the game's code (build.py's platform pass), so the two part on purpose in UnityMain.Start: the shipped one
-makes SteamManager and waits for Steam, the recovered one doesn't (docs/recovered.md). Before running, the tool checks the game's
-installed Plugins/x86_64/steam_api64.dll, always, and the one in --plugins if given: each must have Authenticode
+Steam: the shipped run uses real Steam through Valve's steam_api64.dll. A recovered build normally has Steam taken
+out of the game's code by its game pack's passes, so the two runs part on purpose where the game starts Steam (the
+pack's docs say where). Before running, the tool checks the game's installed <x>_Data/Plugins/x86_64/steam_api64.dll,
+always, and the one in --plugins if given: each must have Authenticode
 status Valid (PowerShell exiting 0) and a signer whose O= attribute is exactly "Valve Corp.". Otherwise it
 refuses: Radical does no Steam emulation (AGENTS.md), and radical.exe makes the same check itself.
 """
@@ -45,7 +46,6 @@ import common  # noqa: E402  (tools/coverage: output folders, child environment)
 
 REPO = HERE.parents[1]
 WORK = REPO / "work"
-STEAM_GAME = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Terminator 2D NO FATE")
 DRAW = re.compile(r"^UnityEngine\.(Graphics|GL|Mesh|Material|MaterialPropertyBlock|Texture2D|Texture|RenderTexture|Shader)::")
 
 
@@ -117,7 +117,7 @@ def run_one(kind, out, a, plugins):
         extra["RADICAL_INPUT_SCRIPT"] = Path(a.input_script).resolve()
     env = common.child_env(**extra)
     cmd = [str(exe), "--game", str(a.game), "--frames", str(int(a.frames)), "--work", str(out),
-           "--schemas", str(WORK / "typetrees"), "--plugins", str(plugins)]
+           "--schemas", str(REPO / "work" / "typetrees"), "--plugins", str(plugins)]
     if kind == "recovered":
         build = Path(a.build).resolve()
         cmd += ["--game-assembly", str(build / "GameAssembly.dll"), "--il2cpp-data", str(build / "Data" / "il2cpp_data")]
@@ -288,16 +288,22 @@ def main():
     ap.add_argument("--input-script")
     ap.add_argument("--shots", default="")
     ap.add_argument("--trace-frames", default="")
-    ap.add_argument("--build", default=str(WORK / "recovered-build" / "x64"))
+    ap.add_argument("--work", help="the work folder: the output goes under it (default: this repo's work/)")
+    ap.add_argument("--build", help="the recovered build (default: <work>/recovered-build/x64)")
     ap.add_argument("--plugins")
-    ap.add_argument("--game", default=str(STEAM_GAME))
+    ap.add_argument("--game", help="the game install (run only)")
     ap.add_argument("--root", help=argparse.SUPPRESS)  # diff only: a folder of runs elsewhere under work/ (tests)
     a = ap.parse_args()
-    a.game = Path(a.game)
-    root = common.output_dir(Path(a.root) if a.root else WORK / "recovered" / "compare" / a.name)
+    work = Path(a.work).resolve() if a.work else WORK
+    common.set_work(work)
+    a.build = a.build or str(work / "recovered-build" / "x64")
+    root = common.output_dir(Path(a.root) if a.root else work / "recovered" / "compare" / a.name)
     if a.command == "run":
         if a.frames is None or a.frames <= 0:
             sys.exit("run needs an explicit positive --frames")
+        if not a.game:
+            sys.exit("run needs --game")
+        a.game = Path(a.game)
         plugins = plugins_dir(a.game, a.plugins)
         root = common.fresh_dir(root)
         codes = {k: run_one(k, root / k, a, plugins) for k in ("shipped", "recovered")}

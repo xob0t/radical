@@ -1,0 +1,166 @@
+# Game packs
+
+Radical's recovered-IL pipeline (`tools/recovered/build.py`, see [recovered.md](recovered.md)) knows nothing about any one game. A game's port gives it a **game pack**: a folder with a manifest, `game-pack.json`, and the files the manifest names. The pack says which assemblies to build, which repair rules and passes to run on them, which methods the compile gate may stub, which assemblies to replace with the port's own code, what the written IL must not name, which builds of the game the rules were written for, and where the toolchain is.
+
+```
+python -I tools/recovered/pack.py <pack folder>                 # loads and checks it, prints a summary
+python -I tools/recovered/build.py --pack <pack folder> [--work <dir>] [stage ...]
+```
+
+A port usually wraps `build.py` in a script of its own that finds Radical, sets the environment variables its manifest uses, and passes `--pack` and its own `--work`. `build.py` takes no abbreviated options (`--pa` is an error, not `--pack`), so a wrapper that fixes those two only has to refuse `--pack`, `--work` and their `=` forms.
+
+## Versions
+
+`tools/api.json` holds two numbers a port checks before it uses Radical's tools: `pipeline` (this format, `pack.py` and `build.py`'s stages and options) and `run_harness` (`tools/coverage/common.py` and `nrbf.py`, [run-harness.md](run-harness.md)). Each goes up by one when a change can break a port that uses it. `build.py --api-version` prints them. This is pipeline 2: the pack no longer names `steam_api`, and stages keep provenance records.
+
+## What a pack is trusted with
+
+The pack is the port's, and the user who runs it controls it. Radical can't know every game's builds, so it takes the pack's word for which builds the rules were written for (`game.builds`), and for the rules, passes and replacements it runs.
+
+Radical does guarantee these, whatever the pack or the command line says:
+- The Valve check runs on the real installed Steam API, `<data>/Plugins/x86_64/steam_api64.dll`, where `<data>` is the Unity data folder of the checked metadata. The pack can't name that file. `radical.exe --check-steam-api` refuses a file that isn't named `steam_api64.dll`, so the check can't be pointed at another file Valve signed.
+- The binary and metadata must hash to a build the pack lists before Rewind reads them, and Rewind reads only those two files.
+- Every game file the pipeline reads is a regular file inside the resolved install, after links and junctions are followed. Paths in the pack are relative, unanchored and free of `..`, devices and streams.
+- Nothing skips either check: no pack key, no option, no environment variable. `--rewind-output` imports only an earlier checked recovery, and runs the check again first.
+- A stage reads only its predecessors' outputs as their provenance records describe them (docs/recovered.md, "Pipeline").
+
+## The manifest
+
+`game-pack.json` is a JSON object. `tools/recovered/pack.py` checks it fully before anything runs: a key given twice, an unknown key, a missing key, a wrong type, a name that isn't one Windows file name, a glob that matches nothing, a missing file, a malformed hash or inconsistent assemblies is an error, and nothing runs.
+
+Paths:
+- a relative path is relative to the pack folder;
+- `${NAME}` anywhere in a path is the environment variable `NAME`, and an unset variable is an error. In `game.install` and `toolchain`, a variable is read only when its value is used. A tool given on the command line, or one no stage that runs needs, needs none of its variables;
+- in a file list, the last part of a path may be a pattern (`rules/*.cs`), and its matches are taken in sorted order. A pattern that matches nothing is an error;
+- an anchored path that isn't absolute (`\foo`, `C:foo`) is an error;
+- paths inside the game install (`game.binary`, `game.metadata`) are relative to the install, with no drive, root, `..`, stream or device name, and may not leave it.
+
+| Key | Required | What it is |
+| --- | --- | --- |
+| `format` | yes | the integer `1` |
+| `name` | yes | the pack's name, recorded in `build-info.json` |
+| `game` | yes | the game install; see below |
+| `assemblies` | yes | the game assemblies, in order; see below |
+| `toolchain` | no | where the tools are; see below |
+| `rules` | no | C# files of repair rules, in order |
+| `pass_sources` | no | C# files compiled into the driver: the pack's passes and their helpers |
+| `gate` | no | the compile-gate list |
+
+### `game`
+
+| Key | Required | What it is |
+| --- | --- | --- |
+| `install` | no | the usual install folder, the default for `--game`; a relative one is relative to the pack folder |
+| `binary` | yes | the IL2CPP binary, e.g. `GameAssembly.dll` |
+| `metadata` | yes | its `global-metadata.dat`, at `<Game>_Data/il2cpp_data/Metadata/global-metadata.dat` |
+| `builds` | yes | the builds the rules were written for: `{"name", "binary", "metadata"}`, the last two the SHA-256 of `binary` and `metadata` in lower-case hex |
+
+These drive the ownership check. Before Rewind reads anything, the install's `steam_api64.dll` must pass `radical.exe --check-steam-api` (WinVerifyTrust, signer O=Valve Corp.), and `binary` and `metadata` must hash to one of `builds`. Rewind is then given exactly those two files. Which `steam_api64.dll` is checked comes from `metadata`: it is `<Game>_Data/Plugins/x86_64/steam_api64.dll` in the same data folder, so `metadata` must be where Unity's IL2CPP players keep it. Pipeline 1's `steam_api` key is an error. Neither check can be switched off, and a pack can't loosen it.
+
+### `toolchain`
+
+All optional. Each can be given on `build.py`'s command line instead, which wins (`--rewind`, `--signatures`, `--engine`, `--cecil`, `--unity`).
+
+| Key | What it is | Needed by |
+| --- | --- | --- |
+| `rewind` | `rewind.exe` | recover |
+| `signatures` | Rewind's signature library for the game's Unity version | recover |
+| `engine` | the repair engine's folder: `Engine.cs`, `Edit.cs`, `IL.cs`, `Support.cs`, `Expr.cs`, `KnownBits.cs`, `Patterns.cs` | tools, repair |
+| `cecil` | `Mono.Cecil.dll` 0.10.0-beta6, which the engine is written against | tools, repair |
+| `unity` | the extracted Unity editor's `Editor/Data` for the game's Unity version: UnityLinker, il2cpp, the class libraries and the Windows player | repair (replacements), link, il2cpp, package |
+
+The rules are written against one engine, and their hashes against one Rewind and signature library. So the pack names all of them.
+
+### `assemblies`
+
+Each entry is one game assembly. All of them are UnityLinker's roots, and each one is repaired or replaced.
+
+| Key | Required | What it is |
+| --- | --- | --- |
+| `name` | yes | the assembly's name (`Assembly-CSharp`): one Windows file name without `.dll` (letters, digits, `_`, `.`, `-`), unique ignoring case |
+| `rules` | no | which rules run on it: a rule-name prefix (`Lib_`: letters, digits, `_`), or `"*"` for every rule no other assembly's prefix claims. At most one assembly may take `"*"`. Leave it out for no rules: the engine's family patterns still run |
+| `passes` | no | the pack's passes to run on it, by class name, in order |
+| `forbid` | no | assemblies the written IL must name nowhere (assembly names, as `name`) |
+| `forbid_native` | no | native module name prefixes it must have no P/Invoke into (file names) |
+| `replacement` | no | build this assembly from the pack's sources instead; see below |
+
+#### `replacement`
+
+| Key | Required | What it is |
+| --- | --- | --- |
+| `sources` | yes | the C# files |
+| `references` | yes | `.dll` file names, with no folder, unique ignoring case, each looked up where UnityLinker looks: Unity's unityaot-win32 class libraries, their `Facades`, then the Windows IL2CPP player's engine modules |
+| `bound_by` | no | other pack assemblies whose references into this one must all bind to the replacement |
+
+The replacement is compiled with the .NET Framework's csc (`-langversion:5 -optimize+ -warnaserror+`, no standard library) as an assembly of the entry's name. The other assemblies reference it by name, as they referenced the shipped one. After the repair stage, `RecoveredRepairs bind` checks each `bound_by` assembly against it. Every type and member it references must resolve by name and full signature, with the same instance-or-static shape, accessible, and every override must have a virtual to override. Any unresolved reference stops the build. `build.py --recovered <name>` builds Rewind's repaired IL of that assembly instead, with its `rules`.
+
+### Rules
+
+Rules are methods of `static partial class Rules` that take the engine's `Engine`, in the engine's style: each names one method, pins hashes of the IL around what it changes, and fails the run when the IL doesn't match. The driver runs those whose names the assembly's `rules` selects. `RADICAL_REPAIRS_PIN=1` makes the engine also take rules without hashes and print the hashes to pin.
+
+### Passes
+
+A pass is a static class in `pass_sources` with
+
+```csharp
+public static int Run(ModuleDefinition module, List<string> log, List<string> errors)
+```
+
+It returns its site count, adds a line to `log` for each change, and adds to `errors` for each failure. The driver runs an assembly's passes in order, after the engine (so the rules' hashes see Rewind's IL) and before Radical's shape passes. Any error fails the run, and nothing is written. Passes are compiled with the engine and the driver, so they may use the engine's `Repairs` namespace (`Engine.Name`, `StackCheck`) and Radical's `AssemblyRefs` (`Names`, `AllTypes`, `Find`).
+
+Use a pass for a change made by data, such as a platform pass that stubs a store's API in the game's code. Use a rule for one method's recovery bug.
+
+### Forbidden assemblies
+
+Every assembly the repair stage writes, repaired or built from a replacement, goes through one check (`RecoveredRepairs check`). The driver reads the file back, and for each name in `forbid` it is an error if anything names that assembly: an instruction operand, a signature, a field, a local, a type reference, an assembly reference, or a custom attribute or one of its arguments at any depth. Attributes are read on every provider: the assembly, the module, types, generic parameters, interface implementations, fields, properties, events, methods, parameters and return values. An attribute's `typeof()` argument is only a name in the attribute's blob, so a parameter attribute can be the one place a file names an assembly. Separately, it is an error to have a P/Invoke into a module whose name starts with one of `forbid_native`, with or without a `forbid` list. On an error the file is deleted and the build stops. Cecil keeps a read module's type reference table until it writes it, so only a check on the written file is complete. `RecoveredRepairs refs <dll> <assembly> [--native <prefix>]` counts the references in any assembly.
+
+### `gate`
+
+The compile gate's list: one `assembly <tab> method` line per method, by full managed name (`Namespace.Type::name(ParamTypes)`, as the gap lists spell it), with `#` comments. If IL2CPP's C++ for a method doesn't compile, the il2cpp stage resolves the error to exactly one method. It gates that method (a body that throws `NotSupportedException`) only if this list names it. Otherwise the build stops and prints the line to add. A pack with no gate list gates nothing.
+
+## An example
+
+```json
+{
+  "format": 1,
+  "name": "example",
+  "game": {
+    "install": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Example",
+    "binary": "GameAssembly.dll",
+    "metadata": "Example_Data/il2cpp_data/Metadata/global-metadata.dat",
+    "builds": [{"name": "Steam build 1", "binary": "<sha-256>", "metadata": "<sha-256>"}]
+  },
+  "toolchain": {
+    "rewind": "${EXAMPLE_TOOLS}/rewind/rewind.exe",
+    "signatures": "${EXAMPLE_TOOLS}/rewind/unity-6000.0.60f1-windows-x64.sig",
+    "engine": "${EXAMPLE_TOOLS}/repairs",
+    "cecil": "${EXAMPLE_TOOLS}/Mono.Cecil.dll",
+    "unity": "${EXAMPLE_TOOLS}/unity-6000.0.60f1/Editor/Data"
+  },
+  "rules": ["rules/*.cs"],
+  "pass_sources": ["passes/*.cs"],
+  "gate": "gate.txt",
+  "assemblies": [
+    {"name": "Assembly-CSharp", "rules": "*", "passes": ["Platform"],
+     "forbid": ["Steamworks"], "forbid_native": ["steam_api"]},
+    {"name": "SomeLibrary", "rules": "SomeLibrary_",
+     "replacement": {"sources": ["somelibrary/*.cs"], "references": ["mscorlib.dll", "UnityEngine.CoreModule.dll"],
+                     "bound_by": ["Assembly-CSharp"]}}
+  ]
+}
+```
+
+## Where things go
+
+Everything `build.py` writes goes under `--work` (default: Radical's `work/`). A port passes its own `work/`, so its recovered build stays with it:
+
+| Path under `--work` | What |
+| --- | --- |
+| `recovered/rewind` | Rewind's output, or the copy from `--rewind-output`, with `provenance.json` |
+| `recovered/bin/RecoveredRepairs` | the driver and ILDump built with the pack, plus `toolchain.json` |
+| `recovered/il` | the repaired and replaced assemblies, with `provenance.json` |
+| `recovered/repair-<assembly>.log`, `check-<assembly>.log`, `gaps-*.txt`, `bind-<assembly>.log` | what each step did |
+| `recovered/<arch>-<config>` | UnityLinker's and il2cpp's output, with `link-provenance.json` and `il2cpp/provenance.json` |
+| `recovered-build/<arch>` | the package `radical.exe --game-assembly` runs |
+
+`build.py tools` with no pack (`--engine`, `--cecil`) builds a driver with no rules and no passes. Radical's own tests use it (`tools/recovered/tests`).

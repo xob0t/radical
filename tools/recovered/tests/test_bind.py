@@ -1,16 +1,16 @@
-"""Tests for the bind check (tools/recovered/repairs/Bind.cs), which build.py runs on Assembly-CSharp against InControl's
-replacement (tools/recovered/incontrol): every reference the game makes into InControl must resolve by name and full
-signature. Synthetic assemblies only; no game file is read.
+"""Tests for the bind check (tools/recovered/repairs/Bind.cs), which build.py runs on a game pack's assemblies against
+a replacement the pack builds for one of them (docs/game-pack.md): every reference the game makes into the replaced
+assembly must resolve by name and full signature. Synthetic assemblies only; no game file is read.
 
     python -I -m unittest discover -s tools/recovered/tests -v
 
-A synthetic Lib (the shipped InControl's stand-in) and a Game built against it; then replacements of Lib, built
+A synthetic Lib (the shipped assembly's stand-in) and a Game built against it; then replacements of Lib, built
 separately under the same assembly name, that keep every member, drop one, change a return type, change a field's
 type, turn a virtual into a non-virtual, make an instance method or field static, make a method internal or a field
 protected, seal the method the game overrides, or seal the class the game derives from. Only the first binds: Cecil
 resolves all but the first four, so the bind check must look at HasThis, the field opcodes, access and finality
 itself. The Game's folder also holds the original Lib,
-which must not be the one bound to (the build's il folder holds Rewind's InControl beside the replacement).
+which must not be the one bound to (the build's il folder holds Rewind's copy beside the replacement).
 
 Everything is written under work/tests/recovered/bind.
 """
@@ -23,7 +23,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from test_platform import fresh, paths  # noqa: E402
+from helpers import CSC, driver, fresh  # noqa: E402
 
 LIB = """
 namespace L {
@@ -95,10 +95,9 @@ namespace G {
 class BindCheck(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.p = paths()
-        cls.exe = cls.p.bin / "RecoveredRepairs" / "RecoveredRepairs.exe"
-        if not cls.exe.is_file() or not cls.p.csc.is_file():
-            raise unittest.SkipTest("RecoveredRepairs.exe isn't built (build.py repair)")
+        cls.exe = driver()
+        if not cls.exe:
+            raise unittest.SkipTest("RecoveredRepairs.exe isn't built (build.py tools)")
         cls.dir = fresh("bind")
         (cls.dir / "Lib.cs").write_text(LIB, encoding="utf-8")
         (cls.dir / "Game.cs").write_text(GAME, encoding="utf-8")
@@ -114,7 +113,7 @@ class BindCheck(unittest.TestCase):
 
     @classmethod
     def csc(cls, out, src, *extra):
-        r = subprocess.run([str(cls.p.csc), "-nologo", "-target:library", f"-out:{out}", *extra, str(src)],
+        r = subprocess.run([str(CSC), "-nologo", "-target:library", f"-out:{out}", *extra, str(src)],
                            capture_output=True, text=True)
         assert r.returncode == 0, r.stdout
 

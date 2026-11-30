@@ -2,8 +2,8 @@
 //
 // Off by default. It runs only when RADICAL_TEST_CALLS=<file> is set, and every call it makes is
 // logged as a warning ("test-calls: TEST-ONLY ..."), so a run that used it can't be mistaken for
-// a plain one. It exists for coverage tests (tools/coverage): building a sandbox save with the
-// game's own save code. It never touches game files.
+// a plain one. It exists for coverage tests (docs/run-harness.md; T2D's in xob0t/t2d-radical): building a
+// sandbox save with the game's own save code. It never touches game files.
 //
 // Only these methods can be called, each by its exact signature (kAllowed in test_calls.cpp):
 //   com.bitmapbureau.terminator.savedata.SaveStats.setHighestRankThisLevel(int, int, int, bool)

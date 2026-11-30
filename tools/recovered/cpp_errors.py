@@ -155,7 +155,7 @@ def plan_gates(resolved, allowed):
     """The methods to gate, or ResolveError listing those the checked-in list doesn't allow."""
     missing = [k for k in resolved if k not in allowed]
     if missing:
-        raise ResolveError("C++ errors in methods the gate list (tools/recovered/gate.txt) doesn't name; add them only "
+        raise ResolveError("C++ errors in methods the game pack's gate list doesn't name; add them only "
                            "after reading why they don't compile:\n" +
                            "\n".join(f"{a}\t{n}\t# {resolved[(a, n)]}" for a, n in missing))
     return list(resolved)

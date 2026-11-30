@@ -1,7 +1,8 @@
-"""What the coverage tools share: where they may write, what they may delete, and the environment
-every radical.exe they start gets.
+"""The run harness: what tools that run radical.exe share (here, in tools/recovered and in game ports): where they may
+write, what they may delete, and the environment every radical.exe they start gets.
 
-- Output folders must resolve inside the repo's work/ folder (never work/ itself).
+- Output folders must resolve inside the work folder (never the work folder itself): this repo's work/, or the one a
+  game port's tool names with set_work (its own work/).
 - A folder is deleted only if it carries MARKER, the file these tools write into every folder they
   create, so a mistyped --out can't remove anything else.
 - Child processes get a clean environment: every RADICAL_* variable from the caller's shell is
@@ -18,10 +19,18 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 WORK = REPO / "work"
 MARKER = ".radical-coverage-output"
+EXE = REPO / "build" / "radical.exe"
+SCHEMAS = REPO / "work" / "typetrees"  # tools/typetrees/gen_schema.py writes them here
+
+
+def set_work(path):
+    """Makes `path` the folder output_dir and fresh_dir allow (a game port's tools pass their own work/)."""
+    global WORK
+    WORK = Path(path).resolve()
 
 
 def output_dir(path):
-    """`path` resolved; exits unless it is inside REPO/work (and not work itself)."""
+    """`path` resolved; exits unless it is inside WORK (and not WORK itself)."""
     p = Path(path).resolve()
     work = WORK.resolve()
     if p == work or work not in p.parents:

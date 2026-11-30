@@ -1,49 +1,64 @@
-"""Builds T2D's code from Rewind-recovered IL into a GameAssembly.dll that radical.exe can run on PC.
+"""Builds a game's code from Rewind-recovered IL into a GameAssembly.dll that radical.exe can run on PC.
 
-    python -I tools/recovered/build.py [--arch x64|x86] [--config Release|Master] [stage ...]
+    python -I tools/recovered/build.py --pack <game pack> [--work <dir>] [--arch x64|x86] [--config Release|Master]
+                                       [--recovered <assembly>]... [stage ...]
+    python -I tools/recovered/build.py tools [--pack <game pack> | --engine <dir> --cecil <dll>]
+    python -I tools/recovered/build.py --api-version
 
-Stages, in order (all of them when none is named):
+The game pack (docs/game-pack.md) comes from the game's port. It names the game's assemblies, the repair rules, the
+pack's own passes, the compile-gate list, replacement assemblies, the toolchain (Rewind and its signature library, the
+repair engine, Mono.Cecil, Unity's extracted editor) and the builds of the game the rules were written for.
 
-    recover   Rewind (the T2D port's fork and its 6000.0.60f1 signature library) decompiles the shipped
-              GameAssembly.dll and global-metadata.dat into work/recovered/rewind. Before it reads the game,
-              the install must pass the ownership check (check_game: Valve's steam_api64.dll, the build the
-              rules were written for). Rewind is given exactly the two files the check hashed, not the folder.
-              --rewind-output <dir> takes an existing output instead (the port's work/recover/assemblies, made
-              the same way; not a folder in the game install), copying only the game assemblies and what they
-              reference; then the game isn't read.
-    repair    The T2D port's repair engine on Rewind's IL as Rewind wrote it, with no 2018.2 retargeting:
-              the port's rules and family patterns on Assembly-CSharp, the family patterns on InControl,
-              this repo's own rules (tools/recovered/rules), and on Assembly-CSharp the platform pass
-              (repairs/Platform.cs), which takes Steamworks out of the game's code. Writes work/recovered/il
-              and the gap lists (gaps-<assembly>.txt, method and marker count).
-    link      UnityLinker 6000.0.60f1 on Assembly-CSharp and InControl, against the IL2CPP Windows player's
-              own engine modules and the unityaot-win32 class libraries, into work/recovered/<arch>/linked.
-              Steamworks isn't a root and isn't on the search path: nothing names it after the platform pass.
-    il2cpp    il2cpp.exe 6000.0.60f1 converts and compiles (Bee, with the installed MSVC) for
-              WindowsDesktop <arch>, null and bounds checks on as the editor sets them.
-    package   work/recovered-build/<arch>: GameAssembly.dll, baselib.dll (the player's, which is
-              byte-identical to the game's), Data/il2cpp_data/{Metadata,Resources}, build-info.json and
-              radical-manifest.txt (the SHA-256 of the DLL and of its metadata, which radical.exe checks).
+Stages, in order (all of them but tools when none is named):
+
+    tools     Compiles the repair driver (RecoveredRepairs.exe, ILDump.exe) from the repair engine, the pack's rules and
+              passes, and Radical's driver and shape passes. The repair stage does this itself. With no pack it needs
+              only the engine and Cecil (--engine, --cecil), and the driver then has no rules and no passes.
+    recover   Rewind decompiles the game's binary and metadata into <work>/recovered/rewind. Before it reads the game,
+              the install must pass the ownership check (check_game: Valve's steam_api64.dll beside the metadata, a
+              build the pack lists). Rewind is given exactly the two files the check hashed, not the folder.
+              --rewind-output <dir> takes the output of an earlier recover stage instead (its <work>/recovered/rewind,
+              with the provenance record that stage wrote): the install must pass the same check and be the same build,
+              and the files must be the ones recorded. Only the pack's assemblies and what they reference are copied.
+    repair    The repair engine on Rewind's IL as Rewind wrote it, with no retargeting. For each pack assembly: its
+              rules and the engine's family patterns, then its passes from the pack, then Radical's shape passes and
+              the compile gate. An assembly with a replacement is compiled from the pack's sources instead (unless
+              --recovered names it), and the assemblies the pack lists bind to it by name and full signature (Bind.cs).
+              Every written assembly, repaired or replaced, is read back and must not name an assembly the pack forbids
+              or P/Invoke a native module it forbids (RecoveredRepairs check). Writes <work>/recovered/il and the gap
+              lists (gaps-<assembly>.txt: method, marker count).
+    link      UnityLinker on the pack's assemblies as roots, against the IL2CPP Windows player's own engine modules
+              and the unityaot-win32 class libraries, into <work>/recovered/<arch>-<config>/linked.
+    il2cpp    il2cpp.exe converts and compiles (Bee, with the installed MSVC) for WindowsDesktop <arch>, with null and
+              bounds checks on, as the editor sets them. A C++ error gates its method only if the pack's gate list
+              names it.
+    package   <work>/recovered-build/<arch>: GameAssembly.dll, baselib.dll (the player's), Data/il2cpp_data/
+              {Metadata,Resources}, build-info.json and radical-manifest.txt (the SHA-256 of the DLL and of its
+              metadata, which radical.exe checks).
+
+Each stage from recover on writes a provenance record beside its output (PROVENANCE): the pack's name and content
+digest, the digest of the record before it, the replacements, the toolchain files that made it and the SHA-256 of each
+output. Before a stage reads its input it checks the whole chain back to recover: every record there, its pack, its
+replacements, the toolchain it shares with this stage, and that each output is still the file recorded. A stage that
+starts removes its own record and those after it, and the package, so nothing built before it can be reused.
 
 Then run it with the user's own game data:
 
-    RADICAL_WINDOW=hidden RADICAL_AUDIO=null build/radical.exe --game "<T2D folder>" \
-        --game-assembly work/recovered-build/x64/GameAssembly.dll \
-        --il2cpp-data work/recovered-build/x64/Data/il2cpp_data --frames 600
+    RADICAL_WINDOW=hidden RADICAL_AUDIO=null build/radical.exe --game "<game folder>" \\
+        --game-assembly <work>/recovered-build/x64/GameAssembly.dll \\
+        --il2cpp-data <work>/recovered-build/x64/Data/il2cpp_data --frames 600
 
-Nothing is written outside this repo's work/. The T2D port (MIT) is only read: its Rewind build, its
-signature library, its repair engine's sources (compiled here into work/recovered/bin) and its Unity
-6000.0.60f1 extraction. Paths: --port (default ../t2d-no-fate-vita next to this repo, or RADICAL_T2D_PORT),
---unity (default <port>/tools/external/unity-6000.0.60f1/Editor/Data), --game (default Steam's folder).
+Nothing is written outside --work (default: this repo's work/). The pack and its toolchain are only read.
 
-Steam: the recovered build never calls Steam (docs/recovered.md, "Steam"). Owning the game is still required,
-so the recover stage refuses to read the game unless <data>/Plugins/x86_64/steam_api64.dll passes radical.exe's
-own check (`radical.exe --check-steam-api`: WinVerifyTrust, signer O=Valve Corp.) and GameAssembly.dll and
-global-metadata.dat are Steam build 24040403's by SHA-256. There is no switch to skip either check.
+Owning the game is required. The recover stage refuses to read the game unless the install's steam_api64.dll passes
+radical.exe's own check (`radical.exe --check-steam-api`: WinVerifyTrust, signer O=Valve Corp.), and the binary and
+metadata are a build the pack lists, by SHA-256. Which steam_api64.dll is checked is Radical's to say, not the pack's:
+<data>/Plugins/x86_64/steam_api64.dll, with <data> the Unity data folder that holds the metadata. Every file is
+resolved, links and junctions included, and must be a regular file inside the resolved install. There is no switch to
+skip any of this.
 
-Two quirks of this machine, handled as the port's tools/assess/sigtest/build_sigtest.py does: Bee runs each
-compile through "cmd.exe /c" whose AutoRun calls doskey, so il2cpp runs in a folder holding a no-op
-doskey.cmd; and NoDefaultCurrentDirectoryInExePath is dropped from its environment.
+Two quirks of this machine: Bee runs each compile through "cmd.exe /c" whose AutoRun calls doskey, so il2cpp runs in a
+folder holding a no-op doskey.cmd; and NoDefaultCurrentDirectoryInExePath is dropped from its environment.
 """
 
 import argparse
@@ -51,42 +66,29 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
-from pathlib import Path
+from collections import namedtuple
+from pathlib import Path, PureWindowsPath
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-WORK = REPO / "work"
-STEAM_GAME = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Terminator 2D NO FATE")
-# Steamworks isn't one: the platform pass takes it out of Assembly-CSharp, and nothing else names it.
-GAME_ASSEMBLIES = ["Assembly-CSharp", "InControl"]
-GAME_DATA = "Terminator 2D NO FATE_Data"
-# The game's code the rules are written for, by the SHA-256 of GameAssembly.dll and of global-metadata.dat (an
-# IL2CPP build has no Assembly-CSharp.dll): Steam build 24040403 (depot 1718464, manifest 503866610356912072),
-# Unity 6000.0.60f1. The same pair as the T2D port's tools/downgrade/doctor.py (GAME_CODE).
-KNOWN_BUILDS = {
-    ("2d7f522d1035eb181dc4161b20b8ce5c822805f8217f0b6826e0802907892c8c",
-     "fed567b826eff1310181c843ac25b449cc8119709329f5cedc177640521022be"): "Steam build 24040403",
-}
+sys.path.insert(0, str(HERE))
+import pack as packs  # noqa: E402  (the game pack: docs/game-pack.md)
+
+API = json.loads((REPO / "tools" / "api.json").read_text(encoding="utf-8"))  # what ports check (docs/game-pack.md)
+WORK = REPO / "work"  # --work replaces it
 RADICAL_EXE = REPO / "build" / "radical.exe"
-# The methods the compile gate may stub, by full managed name; one that isn't listed stops the build.
-GATE_LIST = HERE / "gate.txt"
+CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 STAGES = ["recover", "repair", "link", "il2cpp", "package"]
-
-
-def default_port():
-    env = os.environ.get("RADICAL_T2D_PORT")
-    if env:
-        return Path(env)
-    # The repo may be a worktree under <projects>/radical/.claude/worktrees/<name>, or a T3 worktree under
-    # <home>/.t3/worktrees/radical/<name> with the projects in <home>/.t3/projects.
-    for parent in REPO.parents:
-        for cand in (parent / "t2d-no-fate-vita", parent / "projects" / "t2d-no-fate-vita"):
-            if (cand / "tools/downgrade/repairs/Engine.cs").is_file():  # the port's checkout, not a worktree folder
-                return cand
-    return REPO.parent / "t2d-no-fate-vita"
+# The repair engine's own sources, compiled with the driver. Its RepairsMain.cs is left out: the driver picks the rules
+# per assembly.
+ENGINE_FILES = ("Engine", "Edit", "IL", "Support", "Expr", "KnownBits", "Patterns")
+# Radical's driver and shape passes (tools/recovered/repairs).
+DRIVER_FILES = ("RecoveredRepairs.cs", "StructBits.cs", "Typing.cs", "Delegates.cs", "ArrayStores.cs", "Gate.cs",
+                "AssemblyRefs.cs", "Bind.cs", "NoRules.cs")
 
 
 def log(msg):
@@ -132,6 +134,15 @@ def sha256(path):
     return h.hexdigest()
 
 
+def same_path(x, y):
+    return os.path.normcase(str(x)) == os.path.normcase(str(y))  # Windows paths ignore case
+
+
+def is_under(path, root):
+    """Whether the resolved path is inside the resolved root (not the root itself)."""
+    return any(same_path(d, root) for d in Path(path).parents)
+
+
 # --- the ownership check ----------------------------------------------------------------------------
 
 class Refused(Exception):
@@ -141,6 +152,11 @@ class Refused(Exception):
 # radical.exe --check-steam-api prints "<file>: <why>" and exits 0 only for Valve's DLL; the why of a pass is this.
 VALVE_OK = "valid, signed by O=Valve Corp."
 CHECK_TIMEOUT = 60
+STEAM_API = "steam_api64.dll"
+
+# What check_game found: the build's name, and the exact files it checked, resolved: the binary and metadata (the only
+# ones Rewind is given), the steam_api64.dll it verified, and the SHA-256 of each.
+Checked = namedtuple("Checked", "build binary metadata steam_api hashes")
 
 
 def valve_signed(dll):
@@ -165,47 +181,91 @@ def valve_signed(dll):
     return True, lines[0]
 
 
-def game_files(game):
-    """The two files the rules were written for, and the only ones Rewind is given: GameAssembly.dll and its
-    global-metadata.dat."""
-    game = Path(game)
-    return game / "GameAssembly.dll", game / GAME_DATA / "il2cpp_data" / "Metadata" / "global-metadata.dat"
+def install_root(game):
+    """The install folder, resolved; raises Refused unless it is a folder."""
+    try:
+        root = Path(game).resolve(strict=True)
+    except OSError:
+        raise Refused(f"no game install at {game}")
+    if not root.is_dir():
+        raise Refused(f"{root} is not a folder")
+    return root
 
 
-def game_build(game, files=None):
-    """The known build the install's GameAssembly.dll and global-metadata.dat are, by SHA-256; raises Refused."""
-    files = files or game_files(game)
-    for f in files:
-        if not f.is_file():
-            raise Refused(f"no {f}")
+def install_file(root, rel):
+    """root/rel, resolved (links and junctions followed), which must be a regular file inside the resolved install
+    root; raises Refused. rel is a path the pack gave, relative to the install."""
+    if PureWindowsPath(rel).anchor or ".." in PureWindowsPath(rel).parts:
+        raise Refused(f"{rel} is not a path inside the install")
+    f = Path(root) / rel
+    try:
+        r = f.resolve(strict=True)
+    except OSError:
+        raise Refused(f"no {f}")
+    if not is_under(r, root):
+        raise Refused(f"{f} resolves to {r}, outside the install {root}")
+    if not stat.S_ISREG(os.stat(r).st_mode):
+        raise Refused(f"{r} is not a regular file")
+    return r
+
+
+def game_files(game, pack):
+    """The two files the rules were written for, and the only ones Rewind is given: the game's binary and its
+    metadata, where the pack says they are in the install, resolved and checked to be regular files inside it."""
+    root = install_root(game)
+    return install_file(root, pack.binary), install_file(root, pack.metadata)
+
+
+def steam_api_file(game, pack):
+    """The installed steam_api64.dll the ownership check verifies. Radical derives it, the pack doesn't name it:
+    <data>/Plugins/x86_64/steam_api64.dll, with <data> the Unity data folder that holds the pack's metadata (pack.py).
+    Resolved, it must be a regular file inside the install, still named steam_api64.dll, and in the same resolved
+    data folder as the metadata."""
+    root = install_root(game)
+    dll = install_file(root, pack.steam_api)
+    metadata = install_file(root, pack.metadata)
+    if dll.name.lower() != STEAM_API:
+        raise Refused(f"{root / pack.steam_api} resolves to {dll}, not a {STEAM_API}")
+    data = metadata.parents[len(packs.METADATA_IN_DATA) - 1]
+    if not same_path(dll.parents[len(packs.STEAM_API_IN_DATA) - 1], data):
+        raise Refused(f"{dll} is not in the data folder of the metadata, {data}")
+    return dll
+
+
+def game_build(game, pack, files=None):
+    """The build the install's binary and metadata are, by SHA-256, from the pack's list; raises Refused. Returns
+    (name, (binary hash, metadata hash))."""
+    files = files or game_files(game, pack)
     hashes = tuple(sha256(f) for f in files)
-    name = KNOWN_BUILDS.get(hashes)
+    name = pack.builds.get(hashes)
     if not name:
-        raise Refused(f"GameAssembly.dll {hashes[0]} and global-metadata.dat {hashes[1]} are not the build the rules "
-                      f"were written for ({', '.join(KNOWN_BUILDS.values())}); have Steam verify the game's files")
-    return name
+        raise Refused(f"{files[0].name} {hashes[0]} and {files[1].name} {hashes[1]} are not a build the rules were "
+                      f"written for ({', '.join(pack.builds.values())}); have Steam verify the game's files")
+    return name, hashes
 
 
-def check_game(game):
-    """Before anything reads the game: its installed steam_api64.dll must be Valve's, and its code the known build.
-    Returns (the build's name, GameAssembly.dll, global-metadata.dat): the exact files it hashed, which are the only
-    ones Rewind is given. Raises Refused. Radical does no Steam emulation and needs a genuine install (AGENTS.md)."""
-    game = Path(game).resolve()
-    dll = game / GAME_DATA / "Plugins" / "x86_64" / "steam_api64.dll"
-    if not dll.is_file():
-        raise Refused(f"no {dll}")
+def check_game(game, pack):
+    """Before anything reads the game: its installed steam_api64.dll must be Valve's, and its code a build the pack
+    lists. Returns a Checked: the exact files it hashed, which are the only ones Rewind is given. Raises Refused.
+    Radical does no Steam emulation and needs a genuine install (AGENTS.md)."""
+    dll = steam_api_file(game, pack)
     ok, why = valve_signed(dll)
     if not ok:
         raise Refused(f"{dll} is not Valve's ({why}); have it restored (Steam: Verify integrity of game files)")
-    files = game_files(game)
-    return (game_build(game, files),) + files
+    files = game_files(game, pack)
+    name, hashes = game_build(game, pack, files)
+    return Checked(name, files[0], files[1], dll, {"binary": hashes[0], "metadata": hashes[1],
+                                                   "steam_api": sha256(dll)})
 
 
 class Paths:
-    def __init__(self, a):
-        self.port = Path(a.port).resolve()
-        self.unity = Path(a.unity).resolve() if a.unity else self.port / "tools/external/unity-6000.0.60f1/Editor/Data"
-        self.game = Path(a.game).resolve()
+    """Where everything is: the toolchain (the command line's, else the pack's), Unity's files inside it, and the
+    outputs under WORK. A tool is looked up, and its ${NAME} variables read, only when a stage uses it."""
+
+    def __init__(self, a, pack=None):
+        self.a = a
+        self.pack = pack
+        self._tools = {}
         self.arch = a.arch
         self.config = a.config
         self.root = WORK / "recovered"
@@ -216,51 +276,257 @@ class Paths:
         self.linked = self.arch_dir / "linked"
         self.il2cpp_out = self.arch_dir / "il2cpp"
         self.package = WORK / "recovered-build" / (a.arch if a.config == "Release" else f"{a.arch}-{a.config.lower()}")
-        self.bcl = self.unity / "MonoBleedingEdge/lib/mono/unityaot-win32"
-        players = self.unity / "PlaybackEngines/windowsstandalonesupport/Variations"
-        self.engine_managed = players / "il2cpp/Managed"
-        self.variation = players / ("win64_player_nondevelopment_il2cpp" if a.arch == "x64" else "win32_player_nondevelopment_il2cpp")
-        self.deploy = self.unity / "il2cpp/build/deploy"
-        self.rewind_exe = self.port / "tools/external/rewind/src/Rewind.Cli/bin/Release/net10.0/rewind.exe"
-        self.signatures = self.port / "tools/rewind/signatures/unity-6000.0.60f1-windows-x64.sig"
-        self.repairs_src = self.port / "tools/downgrade/repairs"
-        self.cecil = self.port / "tools/external/mono.cecil-0.10.0-beta6/Mono.Cecil.dll"
-        self.gate = self.root / "gate-work.txt"  # what this build gates: resolved from its errors, in GATE_LIST
+        self.gate = self.root / "gate-work.txt"  # what this build gates: resolved from its errors, in the pack's list
+        self.exe = self.bin / "RecoveredRepairs" / "RecoveredRepairs.exe"
         self.ildump = self.bin / "RecoveredRepairs" / "ILDump.exe"
-        self.csc = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
+        self.csc = CSC
+
+    def _tool(self, key):
+        if key not in self._tools:
+            given = getattr(self.a, key, None)
+            if given:
+                self._tools[key] = Path(given).resolve()
+            elif self.pack:
+                try:
+                    self._tools[key] = self.pack.tool(key)
+                except packs.PackError as e:
+                    sys.exit(f"bad game pack: {e}")
+            else:
+                self._tools[key] = None
+        return self._tools[key]
+
+    engine = property(lambda self: self._tool("engine"))
+    cecil = property(lambda self: self._tool("cecil"))
+    unity = property(lambda self: self._tool("unity"))
+    rewind = property(lambda self: self._tool("rewind"))
+    signatures = property(lambda self: self._tool("signatures"))
+
+    @property
+    def game(self):
+        if "game" not in self._tools:
+            given = getattr(self.a, "game", None)
+            if given:
+                self._tools["game"] = Path(given).resolve()
+            else:
+                try:
+                    self._tools["game"] = self.pack.install() if self.pack else None
+                except packs.PackError as e:
+                    sys.exit(f"bad game pack: {e}")
+        return self._tools["game"]
+
+    # Unity's files, inside toolchain.unity.
+    bcl = property(lambda self: self.unity / "MonoBleedingEdge/lib/mono/unityaot-win32")
+    engine_managed = property(lambda self: self.unity / "PlaybackEngines/windowsstandalonesupport/Variations/il2cpp/Managed")
+    variation = property(lambda self: self.unity / "PlaybackEngines/windowsstandalonesupport/Variations" /
+                         ("win64_player_nondevelopment_il2cpp" if self.arch == "x64" else "win32_player_nondevelopment_il2cpp"))
+    deploy = property(lambda self: self.unity / "il2cpp/build/deploy")
+
+    def need(self, *keys):
+        """Exits unless each is known: a tool (from the command line or the pack's toolchain), the pack or the game."""
+        missing = [k for k in keys if getattr(self, k) is None]
+        if missing:
+            sys.exit(f"no {', '.join(missing)}: give --pack, or " + " ".join(f"--{k} <path>" for k in missing))
 
 
-# --- the InControl mode of each stage's output ------------------------------------------------------
+# --- provenance -------------------------------------------------------------------------------------
 
-# Each stage from repair on writes the --incontrol mode it built with next to its output, and each later stage checks
-# its input's stamp against its own --incontrol before it starts: `build.py package` alone after a build with
-# --incontrol recovered would otherwise label that build "replacement" in build-info.json.
-STAMP = "incontrol-mode.txt"
-
-
-def stamp_file(where):
-    return Path(where) / STAMP
+# Each stage from recover on writes one record beside its output, and checks the chain of records before it reads its
+# input. A record is JSON: format, stage, the Radical API, the pack's name and content digest (pack.content_digest),
+# `after` (the SHA-256 of the record before it), the replacements, the toolchain files that made it (SHA-256, or a
+# listing digest for a folder), the stage's options and the SHA-256 of each output, relative to the stage's folder.
+PROVENANCE = "provenance.json"
+PROVENANCE_FORMAT = 1
 
 
-def write_stamp(where, mode):
-    stamp_file(where).write_text(mode + "\n", encoding="utf-8")
+def replaced(p, a):
+    """The pack assemblies this build takes from the pack's replacements: every one that has one, but --recovered."""
+    return sorted(x.name for x in p.pack.assemblies if x.replacement and x.name not in a.recovered)
 
 
-def clear_stamp(where):
-    f = stamp_file(where)
-    if f.is_file():
-        f.unlink()
+def record_file(p, stage):
+    """Where a stage's record is, and the folder its outputs are relative to."""
+    return {
+        "recover": (p.rewind_out / PROVENANCE, p.rewind_out),
+        "repair": (p.il / PROVENANCE, p.il),
+        "link": (p.arch_dir / "link-provenance.json", p.arch_dir),  # beside linked/, which holds only UnityLinker's
+        "il2cpp": (p.il2cpp_out / PROVENANCE, p.il2cpp_out),
+        "package": (p.package / PROVENANCE, p.package),
+    }[stage]
 
 
-def check_stamp(where, mode, stage, made_by):
-    """Exits unless the stamp in `where` says `mode`."""
-    f = stamp_file(where)
-    if not f.is_file():
-        sys.exit(f"{stage}: {where} has no {STAMP}: run the {made_by} stage first (with --incontrol {mode})")
-    got = f.read_text(encoding="utf-8").strip()
-    if got != mode:
-        sys.exit(f"{stage}: {where} was built with --incontrol {got}, not {mode}; run from {made_by} on with "
-                 f"--incontrol {mode}, or pass --incontrol {got}")
+def listing_digest(folder, pattern="*"):
+    """A folder's files that match, by relative name, size and modification time (Unity's folders are too big to hash
+    on every stage). Missing: None."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return None
+    h = hashlib.sha256()
+    for f in sorted(folder.rglob(pattern)):
+        if f.is_file():
+            s = f.stat()
+            h.update(f"{f.relative_to(folder).as_posix()}\0{s.st_size}\0{s.st_mtime_ns}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def files_digest(files):
+    h = hashlib.sha256()
+    for f in files:
+        h.update(f"{Path(f).name}\0{sha256(f)}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def file_or_none(f):
+    return sha256(f) if Path(f).is_file() else None
+
+
+# Which toolchain files each stage records, and checks against the records before it.
+TOOLCHAIN = {
+    "recover": ("rewind", "signatures"),
+    "repair": ("engine", "cecil", "driver", "csc"),
+    "link": ("unitylinker", "unity_libraries"),
+    "il2cpp": ("il2cpp", "unity_libraries", "player"),
+    "package": ("player",),
+}
+
+
+def toolchain(p, keys):
+    out = {}
+    for k in keys:
+        if k == "rewind":
+            out[k] = sha256(p.rewind)
+        elif k == "signatures":
+            out[k] = sha256(p.signatures)
+        elif k == "engine":
+            out[k] = files_digest([p.engine / f"{n}.cs" for n in ENGINE_FILES])
+        elif k == "cecil":
+            out[k] = sha256(p.cecil)
+        elif k == "driver":
+            out[k] = files_digest([HERE / "repairs" / n for n in DRIVER_FILES])
+        elif k == "csc":
+            out[k] = sha256(p.csc)
+        elif k == "unitylinker":
+            out[k] = files_digest([p.deploy / "UnityLinker.exe", p.deploy / "UnityLinker.dll"])
+        elif k == "il2cpp":
+            out[k] = files_digest([p.deploy / "il2cpp.exe"])
+        elif k == "unity_libraries":
+            out[k] = ":".join(str(listing_digest(d, "*.dll")) for d in (p.bcl, p.engine_managed))
+        elif k == "player":
+            out[k] = str(listing_digest(p.variation))
+    return out
+
+
+def outputs(folder, rels):
+    folder = Path(folder)
+    return {r: sha256(folder / r) for r in sorted(rels)}
+
+
+def write_record(p, a, stage, after, outs, toolchain_keys=None, extra=None):
+    path, folder = record_file(p, stage)
+    rec = {
+        "format": PROVENANCE_FORMAT,
+        "stage": stage,
+        "radical_api": API["pipeline"],
+        "pack": {"name": p.pack.name, "digest": p.pack.digest},
+        "after": after,
+        "replaced": replaced(p, a) if stage != "recover" else None,
+        "arch": a.arch if stage in ("link", "il2cpp", "package") else None,
+        "config": a.config if stage in ("link", "il2cpp", "package") else None,
+        "toolchain": toolchain(p, TOOLCHAIN[stage] if toolchain_keys is None else toolchain_keys),
+        "outputs": outputs(folder, outs),
+    }
+    rec.update(extra or {})
+    inside_work(path).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+    return sha256(path)
+
+
+def invalidate(p, stage):
+    """A stage that starts: its record and every later stage's go, and the package with them."""
+    for s in STAGES[STAGES.index(stage):]:
+        f = record_file(p, s)[0]
+        if f.is_file():
+            inside_work(f).unlink()
+    if p.package.exists():
+        shutil.rmtree(inside_work(p.package))
+
+
+def read_record(p, stage):
+    path, folder = record_file(p, stage)
+    if not path.is_file():
+        raise Refused(f"{folder} has no provenance record ({path.name}): run the {stage} stage first")
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise Refused(f"{path}: {e}")
+    if not isinstance(rec, dict) or rec.get("format") != PROVENANCE_FORMAT or rec.get("stage") != stage:
+        raise Refused(f"{path} is not a format {PROVENANCE_FORMAT} record of the {stage} stage; run from {stage} on")
+    return rec, sha256(path), folder
+
+
+def check_outputs(rec, folder, stage, exact=None):
+    """Each output the record lists must be the file it recorded; with exact (a folder and pattern), the folder must
+    hold no other such file."""
+    for rel, want in rec["outputs"].items():
+        f = Path(folder) / rel
+        try:
+            r = f.resolve(strict=True)
+        except OSError:
+            raise Refused(f"{stage}: {f} is gone; run from {stage} on")
+        if not is_under(r, Path(folder).resolve()) or not r.is_file():
+            raise Refused(f"{stage}: {f} resolves to {r}, outside {folder}")
+        if sha256(r) != want:
+            raise Refused(f"{stage}: {f} is not the file the {stage} stage wrote; run from {stage} on")
+    if exact:
+        d, pattern = exact
+        listed = {os.path.normcase(str(Path(folder) / r)) for r in rec["outputs"]}
+        extra = [f for f in Path(d).glob(pattern) if os.path.normcase(str(f)) not in listed]
+        if extra:
+            raise Refused(f"{stage}: {', '.join(str(f) for f in extra)} wasn't written by the {stage} stage")
+
+
+def check_recover_record(rec, pack, stage="recover"):
+    """A recover record fits this pack: the same pack name, and a build the pack lists."""
+    if rec.get("pack", {}).get("name") != pack.name:
+        raise Refused(f"{stage}: made for the pack {rec.get('pack', {}).get('name')!r}, not {pack.name!r}")
+    g = rec.get("game") or {}
+    if (g.get("binary"), g.get("metadata")) not in pack.builds:
+        raise Refused(f"{stage}: made from {g.get('binary')} / {g.get('metadata')}, not a build the pack lists")
+
+
+def check_chain(p, a, stage):
+    """Before `stage` reads its input: the records of every stage before it, back to recover, each one the one its
+    successor was made after, each one's outputs unchanged, each one made with this pack's content (recover: this
+    pack's name and one of its builds), these replacements, this arch and config, and the toolchain it shares with
+    this stage. Returns the digest of the record just before it. Exits if anything doesn't fit."""
+    upto = STAGES.index(stage)
+    mine = toolchain(p, TOOLCHAIN[stage])
+    want = replaced(p, a)
+    after = None
+    try:
+        for s in STAGES[:upto]:
+            rec, digest, folder = read_record(p, s)
+            if rec.get("after") != after:
+                raise Refused(f"{s}: made after another {STAGES[STAGES.index(s) - 1]} stage's output; run from "
+                              f"{STAGES[STAGES.index(s) - 1]} on")
+            if s == "recover":
+                check_recover_record(rec, p.pack)
+                check_outputs(rec, folder, s, exact=(folder / "assemblies", "*.dll"))
+            else:
+                if rec.get("pack") != {"name": p.pack.name, "digest": p.pack.digest}:
+                    raise Refused(f"{s}: built with another pack, or another version of it ({rec.get('pack')}); run "
+                                  f"from repair on")
+                if rec.get("replaced") != want:
+                    raise Refused(f"{s}: built with replacements for {' '.join(rec.get('replaced') or []) or 'none'}, "
+                                  f"not {' '.join(want) or 'none'}; run from repair on with the same --recovered options")
+                if s in ("link", "il2cpp", "package") and (rec.get("arch"), rec.get("config")) != (a.arch, a.config):
+                    raise Refused(f"{s}: built for {rec.get('arch')} {rec.get('config')}")
+                check_outputs(rec, folder, s, exact=(p.linked, "*.dll") if s == "link" else None)
+            for k, v in mine.items():
+                if k in rec.get("toolchain", {}) and rec["toolchain"][k] != v:
+                    raise Refused(f"{s}: made with another {k} than this {stage} stage's; run from {s} on")
+            after = digest
+    except Refused as e:
+        sys.exit(f"{stage}: {e}")
+    return after
 
 
 # --- recover --------------------------------------------------------------------------------------
@@ -269,7 +535,7 @@ def rewind_command(p, binary, metadata, out):
     """Rewind on exactly these two files. Given a folder, Rewind searches it (GameInput.FromDirectory: the binary by
     ABI rank, then path length, and the shortest metadata path), so a stale copy elsewhere in the folder could be
     read instead of the checked pair. Given the binary and --metadata, it reads those two (FromLooseFiles)."""
-    return [p.rewind_exe, "decompile", binary, "--metadata", metadata, "-o", out,
+    return [p.rewind, "decompile", binary, "--metadata", metadata, "-o", out,
             "--no-source", "--signatures", p.signatures]
 
 
@@ -287,95 +553,160 @@ def rewind_read(log_path, binary, metadata):
             raise Refused(f"Rewind read {key[:-1]} {got}, not the checked {want}")
 
 
-def cached_assemblies(src, game):
-    """The DLLs of a --rewind-output folder, each resolved and inside it. Raises Refused if the folder is the game
-    install or inside it, lacks a game assembly, or a file resolves elsewhere (a link)."""
+def cached_recovery(src, game, pack):
+    """An earlier recover stage's output to import (--rewind-output): the folder holding its provenance record and
+    assemblies/. Raises Refused if the folder is the game install or inside it, has no record or one that doesn't fit
+    this pack, or an assembly isn't the file recorded (a link out of it included). Returns (folder, record,
+    {assembly name: file})."""
     src = Path(src).resolve()
-    game = Path(game).resolve()
-    same = lambda x, y: os.path.normcase(x) == os.path.normcase(y)  # Windows paths ignore case
-    if any(same(d, game) for d in (src, *src.parents)):
-        raise Refused(f"{src} is inside the game install ({game}); give a Rewind output folder outside it")
-    missing = [n for n in GAME_ASSEMBLIES if not (src / f"{n}.dll").is_file()]
+    if src.name.lower() == "assemblies" and (src.parent / PROVENANCE).is_file():
+        src = src.parent
+    root = Path(game).resolve()
+    if any(same_path(d, root) for d in (src, *src.parents)):
+        raise Refused(f"{src} is inside the game install ({root}); give a Rewind output folder outside it")
+    record = src / PROVENANCE
+    if not record.is_file():
+        raise Refused(f"{src} has no {PROVENANCE}: only the output of a recover stage that checked the install can be "
+                      f"imported (its <work>/recovered/rewind)")
+    try:
+        rec = json.loads(record.read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise Refused(f"{record}: {e}")
+    if not isinstance(rec, dict) or rec.get("format") != PROVENANCE_FORMAT or rec.get("stage") != "recover":
+        raise Refused(f"{record} is not a format {PROVENANCE_FORMAT} record of a recover stage")
+    check_recover_record(rec, pack, "--rewind-output")
+    check_outputs(rec, src, "--rewind-output", exact=(src / "assemblies", "*.dll"))
+    files = {}
+    for rel in rec["outputs"]:
+        parts = PureWindowsPath(rel).parts
+        if len(parts) == 2 and parts[0] == "assemblies" and parts[1].lower().endswith(".dll"):
+            files[parts[1][:-4]] = (src / rel).resolve()
+    missing = [n for n in pack.names() if n not in files]
     if missing:
         raise Refused(f"{src} lacks {', '.join(missing)}")
-    files = {}
-    for f in sorted(src.glob("*.dll")):
-        r = f.resolve()
-        if r.parent != src or not r.is_file():
-            raise Refused(f"{f} resolves to {r}, outside {src}")
-        files[f.stem] = r
-    return src, files
+    return src, rec, files
 
 
 def stage_recover(p, a):
+    names = p.pack.names()
+    invalidate(p, "recover")
+    p.need("game")
+    try:
+        checked = check_game(p.game, p.pack)
+    except Refused as e:
+        sys.exit(f"refusing to read the game: {e}")
+    log(f"recover: {p.game} is {checked.build}, with Valve's steam_api64.dll ({checked.steam_api})")
+    game = {"build": checked.build, **checked.hashes}
     if a.rewind_output:
         try:
-            src, files = cached_assemblies(a.rewind_output, p.game)
+            src, rec, files = cached_recovery(a.rewind_output, p.game, p.pack)
+            if {k: rec["game"].get(k) for k in ("binary", "metadata")} != {k: game[k] for k in ("binary", "metadata")}:
+                raise Refused(f"it was recovered from {rec['game'].get('build')}, not from the installed {checked.build}")
         except Refused as e:
             sys.exit(f"refusing the Rewind output: {e}")
         # Only what the pipeline needs: the game assemblies and what they reference, transitively (Cecil, in the
         # repair tools). The engine and class library stubs among them are what the repair engine resolves against.
         exe = build_repairs(p)
         listing = p.root / "rewind-closure.txt"
-        run([exe, "closure", src, *GAME_ASSEMBLIES], out=listing)
+        run([exe, "closure", src / "assemblies", *names], out=listing)
         lines = [l.strip() for l in listing.read_text(encoding="utf-8").splitlines() if l.strip()]
-        names = [l for l in lines if not l.startswith("missing ")]
-        unknown = [n for n in names if n not in files]
-        if not all(n in names for n in GAME_ASSEMBLIES) or unknown:
+        found = [l for l in lines if not l.startswith("missing ")]
+        unknown = [n for n in found if n not in files]
+        if not all(n in found for n in names) or unknown:
             sys.exit(f"{src}: can't take the assemblies the game's code needs ({', '.join(unknown) or 'none listed'}); see {listing}")
         for l in lines:
             if l.startswith("missing "):
                 log(f"  note: {src} has no {l[len('missing '):]}.dll, which the game's code references")
-        dst = fresh(p.rewind_out / "assemblies")
-        for n in names:
+        out = fresh(p.rewind_out)
+        dst = out / "assemblies"
+        dst.mkdir()
+        for n in found:
             shutil.copy2(files[n], dst / f"{n}.dll")
-        (p.rewind_out / "source.txt").write_text(f"copied from {src}: {' '.join(names)}\n")
-        log(f"recover: copied {len(names)} of the {len(files)} assemblies in {src}")
+            if sha256(dst / f"{n}.dll") != rec["outputs"][f"assemblies/{n}.dll"]:
+                sys.exit(f"refusing the Rewind output: {files[n]} changed while it was copied")
+        write_record(p, a, "recover", None, [f"assemblies/{n}.dll" for n in found], toolchain_keys=(),
+                     extra={"game": game, "toolchain": rec.get("toolchain", {}),
+                            "imported_from": {"folder": str(src), "record": sha256(src / PROVENANCE)}})
+        log(f"recover: copied {len(found)} of the {len(files)} assemblies in {src}")
         return
-    try:
-        name, binary, metadata = check_game(p.game)
-        log(f"recover: {p.game} is {name}, with Valve's steam_api64.dll")
-    except Refused as e:
-        sys.exit(f"refusing to read the game: {e}")
-    if not p.rewind_exe.is_file():
-        sys.exit(f"no Rewind at {p.rewind_exe} (the T2D port's setup builds it)")
+    p.need("rewind", "signatures")
+    if not p.rewind.is_file():
+        sys.exit(f"no Rewind at {p.rewind} (the game pack's toolchain.rewind)")
     out = fresh(p.rewind_out)
     rewind_log = p.root / "rewind.log"
-    run(rewind_command(p, binary, metadata, out), out=rewind_log)
+    run(rewind_command(p, checked.binary, checked.metadata, out), out=rewind_log)
     try:
-        rewind_read(rewind_log, binary, metadata)
+        rewind_read(rewind_log, checked.binary, checked.metadata)
+        # The same files after Rewind read them as before.
+        if (sha256(checked.binary), sha256(checked.metadata)) != (game["binary"], game["metadata"]):
+            raise Refused(f"{checked.binary} or {checked.metadata} changed while Rewind read them")
     except Refused as e:
         shutil.rmtree(out)
         sys.exit(f"refusing Rewind's output: {e}")
-    if not all((out / "assemblies" / f"{n}.dll").is_file() for n in GAME_ASSEMBLIES):
+    dlls = sorted(f.name for f in (out / "assemblies").glob("*.dll")) if (out / "assemblies").is_dir() else []
+    if not all(f"{n}.dll" in dlls for n in names):
         sys.exit(f"Rewind wrote no game assemblies into {out / 'assemblies'}; see {rewind_log}")
+    write_record(p, a, "recover", None, [f"assemblies/{d}" for d in dlls], extra={"game": game})
 
 
 # --- repair ---------------------------------------------------------------------------------------
 
 def build_repairs(p):
-    """The port's engine (Engine, Edit, IL, Support, Expr, KnownBits, Patterns), the port's rules, this repo's
-    rules and this repo's driver, compiled as the port's build.sh does (the .NET Framework's csc, C# 5,
-    Mono.Cecil 0.10.0-beta6). The port's own driver (RepairsMain.cs) is left out: ours picks the rules per
-    assembly."""
+    """The repair engine's files, the pack's rules, Radical's driver and shape passes and the pack's passes, compiled
+    with the .NET Framework's csc (C# 5) against Mono.Cecil 0.10.0-beta6, as the engine's own build does."""
+    p.need("engine", "cecil")
     out = inside_work(p.bin / "RecoveredRepairs")
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(p.cecil, out)
-    src = [p.repairs_src / f"{n}.cs" for n in ("Engine", "Edit", "IL", "Support", "Expr", "KnownBits", "Patterns")]
-    src += sorted((p.repairs_src / "rules").glob("*.cs"))
-    src += sorted((HERE / "rules").glob("*.cs"))
-    src += [HERE / "repairs" / n for n in ("RecoveredRepairs.cs", "StructBits.cs", "Typing.cs", "Delegates.cs", "ArrayStores.cs", "Gate.cs", "SteamRefs.cs", "Platform.cs", "Bind.cs")]
-    exe = out / "RecoveredRepairs.exe"
-    run([p.csc, "-nologo", "-langversion:5", "-debug:pdbonly", f"-out:{exe}", f"-r:{p.cecil}", *src],
+    engine = [p.engine / f"{n}.cs" for n in ENGINE_FILES]
+    rules = list(p.pack.rules) if p.pack else []
+    passes = list(p.pack.pass_sources) if p.pack else []
+    src = engine + rules + [HERE / "repairs" / n for n in DRIVER_FILES] + passes
+    run([p.csc, "-nologo", "-langversion:5", "-debug:pdbonly", f"-out:{p.exe}", f"-r:{p.cecil}", *src],
         out=p.root / "repairs-build.log")
     # ILDump: a method's IL, for reading a gap or a divergence against the native code.
-    engine = [f for f in src if f.parent == p.repairs_src]
-    run([p.csc, "-nologo", "-langversion:5", f"-out:{out / 'ILDump.exe'}", f"-r:{p.cecil}", *engine,
-         HERE / "repairs" / "ILDump.cs", *sorted((p.repairs_src / "rules").glob("*.cs"))], out=p.root / "ildump-build.log")
+    run([p.csc, "-nologo", "-langversion:5", f"-out:{p.ildump}", f"-r:{p.cecil}", *engine,
+         HERE / "repairs" / "ILDump.cs", HERE / "repairs" / "NoRules.cs", *rules], out=p.root / "ildump-build.log")
+    # What it was built from, for tests that build a driver of their own with a synthetic pass (build_driver).
+    (out / "toolchain.json").write_text(json.dumps({"engine": str(p.engine), "cecil": str(p.cecil),
+                                                    "pack": p.pack.name if p.pack else None}, indent=2) + "\n",
+                                        encoding="utf-8")
+    return p.exe
+
+
+def build_driver(engine, cecil, out_dir, extra_sources, log_path):
+    """A driver with no pack rules and the given extra sources (a test's synthetic passes), into out_dir; returns the
+    exe. For tests: the build itself uses build_repairs."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(cecil, out_dir)
+    exe = out_dir / "RecoveredRepairs.exe"
+    src = [Path(engine) / f"{n}.cs" for n in ENGINE_FILES] + [HERE / "repairs" / n for n in DRIVER_FILES] + list(extra_sources)
+    run([CSC, "-nologo", "-langversion:5", f"-out:{exe}", f"-r:{cecil}", *src], out=log_path)
     return exe
 
 
+def stage_tools(p, a):
+    p.root.mkdir(parents=True, exist_ok=True)
+    build_repairs(p)
+    log(f"tools: {p.exe}" + ("" if p.pack else " (no pack: no rules, no passes)"))
+
+
+def check_written(p, exe, asm, dll, log_path):
+    """The one check on every assembly the repair stage writes, repaired or replaced: RecoveredRepairs check reads the
+    file back, and it must name no assembly the pack's entry forbids and P/Invoke no native module it forbids. On a
+    failure the driver deletes the file and the build stops."""
+    args = p.pack.driver_args(asm, forbid_only=True)
+    if not args:
+        return
+    rc = run([exe, "check", dll, *args], out=log_path, ok=None)
+    if rc != 0:
+        sys.exit(f"{asm.name}: the written {Path(dll).name} names what the pack forbids; see {log_path}")
+
+
 def stage_repair(p, a):
+    after = check_chain(p, a, "repair")
+    invalidate(p, "repair")
     exe = build_repairs(p)
     src = p.rewind_out / "assemblies"
     il = fresh(p.il)
@@ -383,20 +714,24 @@ def stage_repair(p, a):
         shutil.copy2(f, il)
     report = []
     count = lambda path: [l.split("\t") for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    for name in GAME_ASSEMBLIES:
+    swap = replaced(p, a)
+    for asm in p.pack.assemblies:
+        name = asm.name
         before = p.root / f"gaps-{name}-rewind.txt"
-        after = p.root / f"gaps-{name}.txt"
+        after_gaps = p.root / f"gaps-{name}.txt"
         run([exe, "gaps", src / f"{name}.dll", before], out=p.root / f"gaps-{name}-rewind.log")
-        if name == "InControl" and a.incontrol == "replacement":
-            build_incontrol(p, il / "InControl.dll")
+        if name in swap:
+            build_replacement(p, asm, il / f"{name}.dll")
+            check_written(p, exe, asm, il / f"{name}.dll", p.root / f"check-{name}.log")
             b = count(before)
-            line = f"InControl: Rewind {len(b)} gap methods, {sum(int(x[1]) for x in b)} markers; replaced (tools/recovered/incontrol)"
+            line = f"{name}: Rewind {len(b)} gap methods, {sum(int(x[1]) for x in b)} markers; replaced (the pack's replacement)"
             report.append(line)
             log("  " + line)
             continue
-        run([exe, "apply", name, src / f"{name}.dll", il / f"{name}.dll", p.gate], out=p.root / f"repair-{name}.log")
-        run([exe, "gaps", il / f"{name}.dll", after], out=p.root / f"gaps-{name}.log")
-        b, c = count(before), count(after)
+        run([exe, "apply", name, src / f"{name}.dll", il / f"{name}.dll", p.gate, *p.pack.driver_args(asm)],
+            out=p.root / f"repair-{name}.log")
+        run([exe, "gaps", il / f"{name}.dll", after_gaps], out=p.root / f"gaps-{name}.log")
+        b, c = count(before), count(after_gaps)
         gated = [l[len("GATED "):] for l in (p.root / f"repair-{name}.log").read_text(encoding="utf-8").splitlines() if l.startswith("GATED ")]
         (p.root / f"gated-{name}.txt").write_text("".join(g + "\n" for g in gated), encoding="utf-8")
         line = (f"{name}: Rewind {len(b)} gap methods, {sum(int(x[1]) for x in b)} markers; "
@@ -404,54 +739,94 @@ def stage_repair(p, a):
         report.append(line)
         log("  " + line)
     (p.root / "gaps-summary.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
-    if a.incontrol == "replacement":
-        # Assembly-CSharp's references into InControl were made against the shipped one: each must bind to the
-        # replacement (name and full signature), or the link would fail or bind wrong.
-        run([exe, "bind", il / "Assembly-CSharp.dll", "InControl", il], out=p.root / "bind-InControl.log")
-        log("  " + (p.root / "bind-InControl.log").read_text(encoding="utf-8").splitlines()[-1])
-    write_stamp(il, a.incontrol)
+    refs = {}
+    for asm in p.pack.assemblies:
+        if asm.name not in swap:
+            continue
+        refs[asm.name] = {r.name: sha256(r) for r in replacement_references(p, asm)}
+        # The references these assemblies make into the replaced one were made against the shipped one: each must
+        # bind to the replacement (name and full signature), or the link would fail or bind wrong.
+        for user in asm.replacement.bound_by:
+            bind_log = p.root / f"bind-{asm.name}.log" if len(asm.replacement.bound_by) == 1 else p.root / f"bind-{asm.name}-{user}.log"
+            run([exe, "bind", il / f"{user}.dll", asm.name, il], out=bind_log)
+            log("  " + bind_log.read_text(encoding="utf-8").splitlines()[-1])
+    write_record(p, a, "repair", after, [f"{n}.dll" for n in p.pack.names()],
+                 extra={"gate": file_or_none(p.gate), "replacement_references": refs})
 
 
-def build_incontrol(p, out):
-    """InControl's replacement (tools/recovered/incontrol, adapted from the T2D port's compat InControl): the
-    subset of InControl the game uses, over Unity's Input, as an assembly named InControl. Compiled with the .NET
-    Framework's csc (C# 5) against the IL2CPP Windows player's engine modules and unityaot-win32, which UnityLinker
-    links it with."""
-    src = sorted((HERE / "incontrol").glob("*.cs"))
-    refs = [p.bcl / "mscorlib.dll", p.bcl / "System.dll", p.bcl / "System.Core.dll", p.bcl / "Facades/netstandard.dll",
-            p.engine_managed / "UnityEngine.CoreModule.dll", p.engine_managed / "UnityEngine.InputLegacyModule.dll"]
+def replacement_references(p, asm):
+    """The replacement's references, each looked up by file name where UnityLinker looks: the class libraries, their
+    facades and the player's engine modules. Each must resolve to a regular file in that folder."""
+    p.need("unity")
+    dirs = (p.bcl, p.bcl / "Facades", p.engine_managed)
+    out = []
+    for r in asm.replacement.references:
+        if not packs.REFERENCE.match(r) or not packs.safe_file_name(r):
+            sys.exit(f"{asm.name}'s replacement references {r!r}, which is not a .dll file name")
+        hit = None
+        for d in dirs:
+            f = d / r
+            if f.is_file():
+                res = f.resolve()
+                if not same_path(res.parent, d.resolve()):
+                    sys.exit(f"{asm.name}'s replacement reference {f} resolves to {res}, outside {d}")
+                hit = res
+                break
+        if hit is None:
+            sys.exit(f"{asm.name}'s replacement references {r}, which isn't in {', '.join(str(d) for d in dirs)}")
+        out.append(hit)
+    return out
+
+
+def build_replacement(p, asm, out):
+    """A pack assembly's replacement: the pack's C# sources as an assembly of the same name, compiled with the .NET
+    Framework's csc (C# 5) against the class libraries and engine modules UnityLinker links it with."""
+    p.need("unity")
+    refs = replacement_references(p, asm)
     run([p.csc, "-nologo", "-nostdlib", "-noconfig", "-target:library", "-langversion:5", "-optimize+", "-debug:pdbonly",
-         "-warnaserror+", f"-out:{out}", *[f"-r:{r}" for r in refs], *src], out=p.root / "incontrol-build.log")
+         "-warnaserror+", f"-out:{out}", *[f"-r:{r}" for r in refs], *asm.replacement.sources],
+        out=p.root / f"{asm.name}-build.log")
 
 
 # --- link -----------------------------------------------------------------------------------------
 
 def stage_link(p, a):
-    check_stamp(p.il, a.incontrol, "link", "repair")
+    p.need("unity")
+    after = check_chain(p, a, "link")
+    invalidate(p, "link")
     p.arch_dir.mkdir(parents=True, exist_ok=True)
-    clear_stamp(p.arch_dir)
+    names = p.pack.names()
     game = fresh(p.arch_dir / "input")
-    for n in GAME_ASSEMBLIES:
+    for n in names:
         shutil.copy2(p.il / f"{n}.dll", game)
     linked = fresh(p.linked)
     search = ",".join(str(d) for d in (game, p.engine_managed, p.bcl, p.bcl / "Facades"))
     cmd = [p.deploy / "UnityLinker.exe", f"--search-directory={search}", f"--out={linked}"]
-    cmd += [f"--include-unity-root-assembly={game / (n + '.dll')}" for n in GAME_ASSEMBLIES]
+    cmd += [f"--include-unity-root-assembly={game / (n + '.dll')}" for n in names]
     cmd += ["--rule-set=Minimal", "--core-action=link", "--dotnetprofile=unityaot-win32", "--dotnetruntime=il2cpp",
             "--platform=WindowsDesktop", f"--architecture={a.arch}",
             f"--descriptor-directory={p.unity / 'il2cpp/LinkerDescriptors'}", "--strip-security", "--i18n=none"]
     run(cmd, out=p.arch_dir / "unitylinker.log")
-    write_stamp(p.arch_dir, a.incontrol)  # beside linked/, which holds only what UnityLinker wrote
-    log(f"  {len(list(linked.glob('*.dll')))} assemblies in {linked}")
+    # The inputs must still be the files the repair stage wrote.
+    for n in names:
+        if sha256(game / f"{n}.dll") != sha256(p.il / f"{n}.dll"):
+            sys.exit(f"link: {game / (n + '.dll')} changed while UnityLinker read it")
+    dlls = sorted(f.name for f in linked.glob("*.dll"))
+    write_record(p, a, "link", after, [f"linked/{d}" for d in dlls])
+    log(f"  {len(dlls)} assemblies in {linked}")
 
 
 # --- il2cpp ---------------------------------------------------------------------------------------
 
+IL2CPP_OUTPUTS = ("build/GameAssembly.dll", "Data/Metadata/global-metadata.dat")
+
+
 def stage_il2cpp(p, a):
-    check_stamp(p.arch_dir, a.incontrol, "il2cpp", "link")
+    p.need("unity")
+    after = check_chain(p, a, "il2cpp")
+    invalidate(p, "il2cpp")
     out = inside_work(p.il2cpp_out)
     out.mkdir(parents=True, exist_ok=True)
-    clear_stamp(out)
     for sub in ("cpp", "Data", "symbols", "build"):
         if (out / sub).exists():
             shutil.rmtree(out / sub)
@@ -467,19 +842,20 @@ def stage_il2cpp(p, a):
     for attempt in range(1, 9):
         rc = run(cmd, cwd=out, env=env, out=p.arch_dir / "il2cpp.log", ok=None)
         if rc == 0:
-            write_stamp(out, a.incontrol)
+            # linked/ must still be what the link stage wrote, now that il2cpp has read it.
+            check_chain(p, a, "il2cpp")
+            write_record(p, a, "il2cpp", after, IL2CPP_OUTPUTS)
             return
         # C++ the compiler rejects: resolve each error to exactly one managed method (cpp_errors.resolve), check
-        # the checked-in gate list names it, gate it (Gate.cs), then repair, link and convert again. The compiler
+        # the pack's gate list names it, gate it (Gate.cs), then repair, link and convert again. The compiler
         # stops after 100 errors in a file, so this can take a few rounds.
-        sys.path.insert(0, str(HERE))
         import cpp_errors
         found = cpp_errors.scan(p.arch_dir / "il2cpp.log")
         if not found:
             sys.exit(f"il2cpp failed (exit {rc}) with no C++ error to map; see {p.arch_dir / 'il2cpp.log'}")
         cpp = p.il2cpp_out / "cpp"
         tables, methods = {}, {}
-        for n in GAME_ASSEMBLIES:
+        for n in p.pack.names():
             listing = p.arch_dir / f"methods-{n}.tsv"
             with open(listing, "w", encoding="utf-8") as f:
                 subprocess.run([p.ildump, "--methods", p.linked / f"{n}.dll"], stdout=f, check=True)
@@ -487,7 +863,8 @@ def stage_il2cpp(p, a):
             tables[n] = cpp_errors.codegen_table(cpp / f"{n}_CodeGen.c")
         try:
             resolved = cpp_errors.resolve(found, tables, methods)
-            wanted = cpp_errors.plan_gates(resolved, cpp_errors.read_gate_list(GATE_LIST))
+            allowed = cpp_errors.read_gate_list(p.pack.gate) if p.pack.gate else set()
+            wanted = cpp_errors.plan_gates(resolved, allowed)
         except cpp_errors.ResolveError as e:
             sys.exit(f"il2cpp failed (exit {rc}); its C++ errors can't be gated:\n{e}")
         known = set(cpp_errors.read_gate_list(p.gate))
@@ -499,13 +876,16 @@ def stage_il2cpp(p, a):
         log(f"  round {attempt}: {len(new)} more methods to gate ({p.gate}); repairing and linking again")
         stage_repair(p, a)
         stage_link(p, a)
+        after = check_chain(p, a, "il2cpp")
     sys.exit("il2cpp still fails after 8 rounds of gating")
 
 
 # --- package --------------------------------------------------------------------------------------
 
 def stage_package(p, a):
-    check_stamp(p.il2cpp_out, a.incontrol, "package", "il2cpp")
+    p.need("unity")
+    after = check_chain(p, a, "package")
+    swap = replaced(p, a)
     built = p.il2cpp_out / "build"
     dst = fresh(p.package)
     shutil.copy2(built / "GameAssembly.dll", dst)
@@ -519,41 +899,93 @@ def stage_package(p, a):
         shutil.copytree(p.il2cpp_out / "Data" / "Resources", data / "Resources")
     if (p.il2cpp_out / "symbols").is_dir():
         shutil.copytree(p.il2cpp_out / "symbols", dst / "symbols")
+    il2cpp_rec = json.loads(record_file(p, "il2cpp")[0].read_text(encoding="utf-8"))
+    for rel, want in (("GameAssembly.dll", il2cpp_rec["outputs"]["build/GameAssembly.dll"]),
+                      ("Data/il2cpp_data/Metadata/global-metadata.dat", il2cpp_rec["outputs"]["Data/Metadata/global-metadata.dat"])):
+        if sha256(dst / rel) != want:
+            shutil.rmtree(dst)
+            sys.exit(f"package: {rel} changed while it was copied")
+    chain = {}
+    for s in STAGES[:-1]:
+        f = record_file(p, s)[0]
+        chain[s] = sha256(f)
+    recover = json.loads(record_file(p, "recover")[0].read_text(encoding="utf-8"))
     info = {
+        "pack": p.pack.name,
+        "pack_digest": p.pack.digest,
+        "game_build": recover["game"]["build"],
         "arch": a.arch,
         "config": a.config,
         "GameAssembly.dll": sha256(dst / "GameAssembly.dll"),
         "global-metadata.dat": sha256(data / "Metadata" / "global-metadata.dat"),
-        "incontrol": a.incontrol,
+        "replaced": swap,
+        "provenance": chain,
         "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines() if (p.root / "gaps-summary.txt").is_file() else [],
     }
     (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     # radical.exe checks this before it loads the DLL: the DLL and the metadata built with it, by SHA-256.
     (dst / "radical-manifest.txt").write_text(f"GameAssembly.dll {info['GameAssembly.dll']}\n"
                                               f"global-metadata.dat {info['global-metadata.dat']}\n", encoding="utf-8")
+    write_record(p, a, "package", after, ["GameAssembly.dll", "Data/il2cpp_data/Metadata/global-metadata.dat",
+                                          "baselib.dll", "build-info.json", "radical-manifest.txt"])
     log(f"package: {dst}")
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("stages", nargs="*", choices=STAGES + [[]], default=[])
+def parser():
+    # allow_abbrev=False: no option can be given by a prefix of its name (--pa for --pack), so a port's wrapper that
+    # fixes --pack and --work knows every spelling of them.
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False)
+    ap.add_argument("stages", nargs="*", choices=["tools"] + STAGES + [[]], default=[])
+    ap.add_argument("--api-version", action="store_true", help="print the pipeline and run-harness API versions")
+    ap.add_argument("--pack", help="the game pack: a folder holding game-pack.json, or the file (docs/game-pack.md)")
+    ap.add_argument("--work", help="where everything is written (default: this repo's work/)")
     ap.add_argument("--arch", choices=["x64", "x86"], default="x64")
     ap.add_argument("--config", choices=["Release", "Master"], default="Release")
-    ap.add_argument("--port", default=str(default_port()))
-    ap.add_argument("--unity")
-    ap.add_argument("--game", default=str(STEAM_GAME))
-    ap.add_argument("--incontrol", choices=["replacement", "recovered"], default="replacement",
-                    help="InControl: the replacement over Unity's Input (tools/recovered/incontrol, the default), or Rewind's, repaired")
-    ap.add_argument("--rewind-output", help="use this Rewind output (an assemblies folder) instead of running Rewind")
-    a = ap.parse_args()
+    ap.add_argument("--game", help="the game install (default: the pack's game.install)")
+    ap.add_argument("--recovered", action="append", default=[], metavar="ASSEMBLY",
+                    help="build Rewind's repaired IL of this pack assembly instead of the pack's replacement (repeatable)")
+    ap.add_argument("--rewind-output", help="import an earlier recover stage's output (its <work>/recovered/rewind) "
+                                            "instead of running Rewind")
+    for k in packs.TOOLS:
+        ap.add_argument(f"--{k}", help=f"instead of the pack's toolchain.{k}")
+    return ap
+
+
+def main(argv=None):
+    global WORK
+    a = parser().parse_args(argv)
+    if a.api_version:
+        print(json.dumps({"pipeline": API["pipeline"], "run_harness": API["run_harness"]}))
+        return
+    if a.work:
+        WORK = Path(a.work).resolve()
     stages = a.stages or STAGES
-    p = Paths(a)
+    if "tools" in stages and len(stages) > 1:
+        sys.exit("the tools stage runs alone")
+    pack = None
+    if a.pack:
+        try:
+            pack = packs.load(a.pack)
+        except packs.PackError as e:
+            sys.exit(f"bad game pack: {e}")
+    elif stages != ["tools"]:
+        sys.exit("every stage but tools needs a game pack (--pack; docs/game-pack.md)")
+    if pack:
+        for name in a.recovered:
+            asm = pack.assembly(name)
+            if not asm or not asm.replacement:
+                sys.exit(f"--recovered {name}: the pack has no replacement for it")
+    if a.rewind_output and "recover" not in stages:
+        sys.exit("--rewind-output is for the recover stage")
+    p = Paths(a, pack)
     # A repair run starts the compile gate afresh: a rule may have made a gated method compile.
     if "repair" in stages and p.gate.is_file():
         p.gate.unlink()
-    WORK.mkdir(exist_ok=True)
+    WORK.mkdir(parents=True, exist_ok=True)
     p.root.mkdir(parents=True, exist_ok=True)
-    for s in STAGES:
+    if pack:
+        log(f"pack: {pack.name} ({pack.manifest}, content sha256 {pack.digest[:16]}); Radical pipeline API {API['pipeline']}")
+    for s in ["tools"] + STAGES:
         if s in stages:
             log(f"== {s}")
             globals()[f"stage_{s}"](p, a)
