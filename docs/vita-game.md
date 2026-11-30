@@ -290,6 +290,8 @@ T2D on .139 (2026-12-01, 444 MHz, the format 7 pack, untraced; two level 1 runs 
 | The longest delay from a `Play` (or its scheduled time) to its first sample | 21.3 ms (one block) | 64.0 ms |
 | Underruns | 0 | 0 |
 
+After the review's fixes (`f6a7a25`; a second session the same night, two level 1 runs and one title run each, interleaved against the same main VPK): every run passed with 0 underruns. Level 1, frames 100-3999: p99 16.64 and 16.64, max 104.8 and 105.4 ms (main 19.75 and 19.23, max 197.5 and 209.1); playing (3000-3699) p99 16.82 and 17.45 (main 21.89 and 23.31); frame 392 67 and 85, title 58 (main 198, 209 and 196); frame 2939 105 and 105, none of it audio (main 168 and 166). After the 32 logged plays a `Play` costs the main thread 0.24 ms (0.26 before the fixes). The session's log writes cost more on both sides, about 100 ms over the first 32 plays. The longest delay to a first sample was 85 and 107 ms in the level runs (64 in the title): a new stream now waits for the streams that play.
+
 What remains of the audio's main-thread time is the log: the first 32 play events and the icalls' first calls each write a line, and on the console each line is a flushed write to `ux0:` of 5-10 ms. Frame 2939's other 96-100 ms are the game's own work as the level starts (287 KiB allocated) and two such lines.
 
 ## What the first game run found
