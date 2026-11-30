@@ -2,7 +2,7 @@
 
 The question: can Unity 6000.0.60f1's IL2CPP output, with its libil2cpp runtime and Boehm GC, run on the PS Vita when built with the open vitasdk toolchain against our own Baselib and OS layer, and what does it cost?
 
-Status (2026-11-29): it does, on Vita3K. A C# test program covering the runtime features a Unity game leans on compiles, links and runs to the end, and all 116 checks pass with both the non-incremental and the incremental GC. After the thread stack fix below, all 8 consecutive runs (5 non-incremental, 3 incremental) were clean, and after the review fixes 5 more (3 and 2). Thread stop for the GC uses the kernel's VM thread-suspend calls, and holds up under a four-thread allocation stress with thread churn (245 collections in 3 s, each started on whichever thread ran out of heap). It has not run on a console yet.
+Status (2026-11-29): it does, on Vita3K. A C# test program covering the runtime features a Unity game leans on compiles, links and runs to the end, and all 116 checks pass with both the non-incremental and the incremental GC. After the thread stack fix below, all 8 consecutive runs (5 non-incremental, 3 incremental) were clean, and after the review fixes 5 more (3 and 2). Thread stop for the GC uses the kernel's VM thread-suspend calls, and holds up under a four-thread allocation stress with thread churn (245 collections in 3 s, each started on whichever thread ran out of heap). On a console (2026-11-30) it stops at its first thread: the kernel refuses the VM thread attribute ("On a console" below).
 
 ## What is where
 
@@ -148,10 +148,38 @@ Natively, `GC_malloc(32)` costs 281 ns (548 ns incremental), newlib malloc+free 
 - Our files implement interfaces that Unity's headers declare: Baselib's C API, and libil2cpp's `os::` classes for Time, Console, Path, Cryptography, StackTrace and Image. They were written from those declarations, not copied. The test declares its own `Unity.IL2CPP.CompilerServices.Il2CppSetOptionAttribute`, with the name and enum values the converter looks for.
 - Open question for the PR: a VPK built this way contains compiled Unity libil2cpp and Unity's bdwgc fork. Its use is governed by Unity's terms for IL2CPP output, which may not cover a platform and engine Unity didn't ship. Our sources can be distributed (MIT), but whether built binaries can be distributed needs a decision before any binary release. bdwgc's own licence is permissive and needs its notice kept. Builds made by users from their own Unity extraction avoid redistributing Unity code.
 
+## On a console (2026-11-30): blocked at the first thread
+
+Gate 1 ran on the user's PS Vita on 2026-11-30, under the shared `vita-device` lock. It was installed with vitacompanion's `install` and started with `launch RDCL00001`. `ur0:data/libshacccg.suprx` is present. It stopped before `il2cpp_init`, and the log has two lines:
+
+```
+HOST radical il2cpp-vita test host, Unity 6000.0.60f1 libil2cpp, built Nov 30 2026 10:06:59
+HOST pthread_create failed
+```
+
+The host now probes thread creation before it makes the managed thread (`probe_thread_creation` in `il2cpp-vita/host/main.cpp`). It calls `__real_sceKernelCreateThread`, past the wrap, with and without the VM attribute, at 64 KiB and at 4 MiB of stack. On the console:
+
+```
+HOST thread probe: attr 0x00000000 stack 64 KiB -> 0x40010135
+HOST thread probe: attr 0x00000000 stack 4096 KiB -> 0x40010137
+HOST thread probe: attr 0x04000000 stack 64 KiB -> 0x8002000e
+HOST thread probe: attr 0x04000000 stack 4096 KiB -> 0x8002000e
+HOST pthread_create failed: 11
+```
+
+- **`SCE_KERNEL_THREAD_ATTR_VM` is refused with `SCE_KERNEL_ERROR_ILLEGAL_ATTR` (0x8002000E)** for this eboot on this console. Without the attribute, threads are created at both stack sizes.
+- `__wrap_sceKernelCreateThread` (`gc/vita_platform.inc`) adds the attribute to every thread. So no thread can be created, and pthread-embedded returns EAGAIN (11). The collector's thread stop needs the attribute: `sceKernelSuspendThreadForVM` and `_sceKernelGetThreadContextForVM` only accept VM threads.
+- **Vita3K doesn't check it.** That is why every emulator run passed.
+- **Radical's game host has the same wrap** (`hosts/vita/game.cmake` links it). So a game such as T2D would fail the same way at its first thread. Its console run wasn't attempted.
+- **Not a small fix.** Two directions, neither tried yet:
+  - Find what the kernel requires of a process before it allows VM threads: a SELF attribute, a program authority ID, or a process parameter. VitaAutotests' `forvm_attr_refusal` was recorded on a Vita with VM threads created, so some homebrew SELF gets them. Comparing its build (its `vita-make-fself` options and the SELF's header) with ours is the next step.
+  - A thread stop that needs no VM thread. For example, a cooperative safepoint at allocation and in the thread-transition icalls, as some Boehm ports do. This is a larger change to `vita_platform.inc`.
+- The probe's raw output is in `work/console-runs/gate1-2/log.txt` of the run's worktree, outside the repo. The probe stays in the host, so the next console run logs the same lines.
+
 ## Risks and blockers
 
-Nothing blocks the next step. These are open:
-- **Not run on a console.** The ForVM calls are evidenced for homebrew by VitaAutotests (above). Green's Vita3K is the 2026-11-20 build, from before Vita3K's ForVM and wait fixes of 2026-11-24..26; it wasn't updated tonight, because other sessions use the shared image. These remain unchecked on hardware:
+**Blocked on a console: VM threads are refused** (above). These are open as well:
+- **Untested on a console beyond that.** The ForVM calls are evidenced for homebrew by VitaAutotests (above). Green's Vita3K is the 2026-11-20 build, from before Vita3K's ForVM and wait fixes of 2026-11-24..26; it wasn't updated tonight, because other sessions use the shared image. These remain unchecked on hardware:
   - our register-block layout (taken from Vita3K's);
   - real suspension latency;
   - the GC timings.
@@ -166,7 +194,7 @@ Nothing blocks the next step. These are open:
 ## What only a console can show
 
 Vita3K implements these kernel calls itself, so passing on it says nothing about the following. Each needs a console run of this VPK (the first item of Next):
-- **Permissions.** Whether a homebrew eboot may create `SCE_KERNEL_THREAD_ATTR_VM` threads and use the ForVM calls. VitaAutotests shows a homebrew test app can, but not under our exact SELF and attributes.
+- **Permissions.** Answered for our current eboot on 2026-11-30: creating a `SCE_KERNEL_THREAD_ATTR_VM` thread fails with 0x8002000E (above). VitaAutotests shows that some homebrew SELF can create one; what ours lacks is still unknown.
 - **The register blocks.** Their layout and sizes (taken from Vita3K's implementation): a wrong size fails the read, which now aborts the collector rather than skipping registers.
 - **Register coherence for a thread asleep in a kernel wait** (`sceKernelWaitSema`, LwMutex, a delay). The context the kernel returns for a thread suspended inside a syscall has to hold its user registers as they were at the syscall: callee-saved r4–r11, sp and lr, and the VFP registers the syscall didn't save. A live pointer only in such a register would otherwise be missed.
 - **Cross-core visibility after a suspend.** The collector may run on a different core from the thread it stops. After `sceKernelSuspendThreadForVM` returns, every store the stopped thread made has to be visible to the collector before it scans that thread's stack and objects. This needs the kernel to drain the thread's core (a barrier, or the context switch itself) before the call returns. Vita3K's threads share one host memory and can't show this.
@@ -174,7 +202,7 @@ Vita3K implements these kernel calls itself, so passing on it says nothing about
 
 ## Next
 
-1. Run the gate 1 VPK on the console, by the console queue, and compare it with these numbers.
+1. Get VM threads on the console (above, "On a console"), or stop threads without them; then rerun gate 1 there and compare it with these numbers.
 2. Update green's Vita3K image when no session needs it (it is the 2026-11-20 build, before Vita3K's ForVM and wait fixes of 2026-11-24..26), and rerun.
 3. The same pipeline for a game's recovered IL: its code size with `-O2`/`-Os` per assembly, its live heap, and a GC heap cap.
 4. A faster TLS and Boehm thread-local allocation, measured on the console.
