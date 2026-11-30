@@ -3,14 +3,15 @@
 // The Vita gives homebrew no writable executable memory by default, so the thunks are not generated at run time:
 // stubs_arm.S holds two fixed tables of 8192 thunks each, and thunk i carries index i in r12 into a common entry.
 // So stubs count their calls and say which icall was reached, and implemented icalls are counted, as on Win64. An
-// icall index beyond the tables falls back to one shared stub that can't say which icall it is, or to the
-// implementation itself (uncounted); bind_all's count makes that visible in the log.
+// icall index beyond the tables gets no thunk: bind_all checks thunk_capacity() first and binds nothing when the icalls
+// don't fit, rather than letting stubs share one that can't say which icall it is.
+//
+// The thunks and the stub's result zeroing follow AAPCS with VFP arguments (-mfloat-abi=hard), the Vita's; a softfp
+// build is refused below.
 //
 // The icall trace (trace.cpp) reads Win64 argument registers, so there is no trace here: its entry points are no-ops.
-#include <atomic>
 #include <cstdint>
 
-#include "core/log.h"
 #include "scripting/icalls.h"
 
 extern "C" {
@@ -28,43 +29,28 @@ void* radical_arm_icall_entered(uint32_t index, uint32_t return_address, const v
 }
 }
 
+#if !defined(__ARM_PCS_VFP)
+#error "stubs_arm: AAPCS-VFP (-mfloat-abi=hard) only; the stub entry zeroes d0-d3 for float results"
+#endif
+
 namespace radical::icalls {
 
 namespace {
 
 constexpr size_t kThunks = 8192;  // RADICAL_ARM_THUNKS in stubs_arm.S
 constexpr size_t kThunkBytes = 8;
-std::atomic<bool> g_overflow_logged{false};
-
-uintptr_t overflow_stub() {
-    if (!g_overflow_logged.exchange(true))
-        RWARN("icall", "an unimplemented icall beyond the %u ARM thunks was called (this one can't say which)",
-              unsigned(kThunks));
-    return 0;
-}
-
-void note_overflow(size_t index) {
-    static bool logged = false;
-    if (!logged) RWARN("icalls", "icall %u and later have no ARM thunk (%u per table): stubs share one, "
-                       "implementations aren't counted", unsigned(index), unsigned(kThunks));
-    logged = true;
-}
 
 }  // namespace
 
+size_t thunk_capacity() { return kThunks; }
+
 void* make_stub_thunk(size_t index) {
-    if (index >= kThunks) {
-        note_overflow(index);
-        return reinterpret_cast<void*>(&overflow_stub);
-    }
+    if (index >= kThunks) return nullptr;
     return const_cast<uint8_t*>(radical_arm_stub_thunks + index * kThunkBytes);
 }
 
 void* make_counting_thunk(size_t index, void* target) {
-    if (index >= kThunks) {
-        note_overflow(index);
-        return target;
-    }
+    if (index >= kThunks) return nullptr;
     return const_cast<uint8_t*>(radical_arm_counting_thunks + index * kThunkBytes);
 }
 

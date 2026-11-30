@@ -439,7 +439,8 @@ def toolchain(p, keys):
         elif k == "player":
             out[k] = str(listing_digest(p.variation))
         elif k == "libil2cpp":
-            out[k] = str(listing_digest(p.unity / "il2cpp"))
+            import vita
+            out[k] = vita.unity_digest(p.unity)  # by content: the same digest names its copy on the build host
         elif k == "radical_sources":
             import vita
             out[k] = vita.content_digest(vita.source_files())
@@ -794,7 +795,7 @@ def replacement_references(p, asm):
     dirs = (p.bcl, p.bcl / "Facades", p.engine_managed)
     out = []
     for r in asm.replacement.references:
-        if not packs.REFERENCE.match(r) or not packs.safe_file_name(r):
+        if not packs.REFERENCE.fullmatch(r) or not packs.safe_file_name(r):
             sys.exit(f"{asm.name}'s replacement references {r!r}, which is not a .dll file name")
         hit = None
         for d in dirs:
@@ -946,7 +947,7 @@ def vita_config(p):
     """radical-game.txt: the Vita host's configuration (hosts/vita/game_main.cpp), from the pack's vita section."""
     v = p.pack.vita
     return (f"# The game host's configuration (Radical's hosts/vita/game_main.cpp), from the {p.pack.name} pack.\n"
-            f"title_id {v.title_id}\ntitle {v.title}\ndata {v.data}\n")
+            f"title_id {v.title_id}\ntitle {v.title}\ndata {v.data}\nplatform {v.platform}\n")
 
 
 def stage_package_vita(p, a, after):
@@ -955,22 +956,25 @@ def stage_package_vita(p, a, after):
                  "(docs/game-pack.md)")
     il2cpp_rec = json.loads(record_file(p, "il2cpp")[0].read_text(encoding="utf-8"))
     dst = fresh(p.package)
-    shutil.copytree(p.il2cpp_out / "cpp", dst / "cpp")
-    shutil.copytree(p.il2cpp_out / "Data" / "Metadata", dst / "il2cpp_data" / "Metadata")
-    if (p.il2cpp_out / "Data" / "Resources").is_dir():
-        shutil.copytree(p.il2cpp_out / "Data" / "Resources", dst / "il2cpp_data" / "Resources")
+    # Exactly the files the il2cpp stage recorded, each checked after the copy: a file that appeared in its folder
+    # afterwards (cpp/extra.cpp) is not the stage's output, so it is neither packaged nor compiled.
     copied = {}
-    for rel, want in il2cpp_rec["outputs"].items():
+    for rel, want in sorted(il2cpp_rec["outputs"].items()):
         if rel.startswith("cpp/"):
             local = rel
         elif rel.startswith(("Data/Metadata/", "Data/Resources/")):
             local = "il2cpp_data/" + rel[len("Data/"):]
         else:
             continue
+        (dst / local).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p.il2cpp_out / rel, dst / local)
         if sha256(dst / local) != want:
             shutil.rmtree(dst)
             sys.exit(f"package: {rel} changed while it was copied")
         copied[local] = want
+    if "il2cpp_data/Metadata/global-metadata.dat" not in copied:
+        shutil.rmtree(dst)
+        sys.exit("package: the il2cpp record lists no Data/Metadata/global-metadata.dat")
     with open(dst / "radical-game.txt", "w", encoding="utf-8", newline="\n") as f:
         f.write(vita_config(p))
     cpp_digest = hashlib.sha256("".join(f"{k}\0{v}\n" for k, v in sorted(copied.items()) if k.startswith("cpp/"))
@@ -984,7 +988,8 @@ def stage_package_vita(p, a, after):
         "config": a.config,
         "cpp": cpp_digest,
         "global-metadata.dat": copied["il2cpp_data/Metadata/global-metadata.dat"],
-        "vita": {"title_id": p.pack.vita.title_id, "title": p.pack.vita.title, "data": p.pack.vita.data},
+        "vita": {"title_id": p.pack.vita.title_id, "title": p.pack.vita.title, "data": p.pack.vita.data,
+                 "platform": p.pack.vita.platform},
         "replaced": replaced(p, a),
         "provenance": {s: sha256(record_file(p, s)[0]) for s in STAGES[:STAGES.index("package")]},
         "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines()
@@ -1022,10 +1027,8 @@ def stage_package(p, a):
         if sha256(dst / rel) != want:
             shutil.rmtree(dst)
             sys.exit(f"package: {rel} changed while it was copied")
-    chain = {}
-    for s in STAGES[:-1]:
-        f = record_file(p, s)[0]
-        chain[s] = sha256(f)
+    # The records of the stages before this one (not this one's, which is written last, nor the vpk stage's).
+    chain = {s: sha256(record_file(p, s)[0]) for s in STAGES[:STAGES.index("package")]}
     recover = json.loads(record_file(p, "recover")[0].read_text(encoding="utf-8"))
     info = {
         "pack": p.pack.name,
@@ -1058,12 +1061,19 @@ def stage_vpk(p, a):
     invalidate(p, "vpk")
     import vita
     try:
-        vita.build(p.package, p.unity, inside_work(p.vpk), host=a.vita_host, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb,
-                   opt=a.vita_opt)
+        used = vita.build(p.package, p.unity, inside_work(p.vpk), host=a.vita_host, jobs=a.vita_jobs,
+                          heap_mb=a.vita_heap_mb, opt=a.vita_opt)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
+    # The record names what was built: the sources and Unity's files the build host had, by the digests that keyed
+    # their copies there. Anything that changed here meanwhile makes the record refuse.
+    mine = toolchain(p, stage_toolchain(p, "vpk"))
+    for k in ("radical_sources", "libil2cpp"):
+        if used[k] != mine[k]:
+            shutil.rmtree(inside_work(p.vpk))
+            sys.exit(f"vpk: {k} changed during the build; run the vpk stage again")
     write_record(p, a, "vpk", after, ["radical_vita_game.vpk"],
-                 extra={"vita_build": {"host": a.vita_host, "heap_mb": a.vita_heap_mb, "opt": a.vita_opt}})
+                 extra={"vita_build": {"host": a.vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"]}})
     log(f"vpk: {p.vpk / 'radical_vita_game.vpk'}")
 
 

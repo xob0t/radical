@@ -30,6 +30,7 @@ add_library(radical_runtime OBJECT
   runtime/scripting/il2cpp_api.cpp
   runtime/scripting/managed.cpp
   runtime/scripting/icalls.cpp
+  runtime/scripting/abi.cpp
   runtime/player/player.cpp
   runtime/player/report.cpp
   runtime/player/test_calls.cpp
@@ -76,6 +77,16 @@ if(WIN32)
   target_compile_options(radical_language_test PRIVATE -Wall -Wextra)
   target_link_options(radical_language_test PRIVATE -static)
   add_test(NAME language COMMAND radical_language_test)
+  add_executable(radical_abi_test tests/scripting/abi_test.cpp runtime/scripting/abi.cpp)
+  target_include_directories(radical_abi_test PRIVATE runtime)
+  target_compile_options(radical_abi_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_abi_test PRIVATE -static)
+  add_test(NAME abi COMMAND radical_abi_test)
+  add_executable(radical_device_path_test tests/vita-il2cpp/device_path_test.cpp)
+  target_include_directories(radical_device_path_test PRIVATE il2cpp-vita/os/Vita)
+  target_compile_options(radical_device_path_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_device_path_test PRIVATE -static)
+  add_test(NAME device_path COMMAND radical_device_path_test)
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 elseif(VITA AND RADICAL_VITA_GAME)

@@ -48,6 +48,10 @@ struct State {
     double realtime_since_startup() const;
 
     // Application, Screen, QualitySettings.
+    // Application.platform, as UnityEngine.RuntimePlatform. The PC host runs a Windows build's code (WindowsPlayer, 2);
+    // the Vita host takes the value the game pack chose (its vita.platform, in radical-game.txt), since the game's
+    // code was written for the players it shipped on and branches on this.
+    int32_t platform = 2;
     int32_t target_frame_rate = -1;
     int32_t vsync_count = 1;
     int32_t active_color_space = 0;  // ColorSpace: 0 Gamma, 1 Linear (PlayerSettings)

@@ -5,9 +5,12 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
 
 #include "core/log.h"
 #include "core/object.h"
+#include "scripting/abi.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 
@@ -16,9 +19,18 @@ namespace radical::icalls {
 namespace {
 
 Registration* g_registrations = nullptr;
+// Fixed once bind_all returns: the icalls, their implementations and MethodInfos, by index.
 std::vector<Icall> g_icalls;
 std::vector<void*> g_targets;  // per icall: the implementation, or null for stubs
 std::vector<const MethodInfo*> g_method_infos;  // per icall
+// Per icall, bumped by any thread that calls it: its call count. Atomic, so it neither tears (a 64-bit counter on
+// 32-bit ARM) nor loses counts. Made in bind_all before any thunk is registered.
+std::unique_ptr<std::atomic<uint64_t>[]> g_calls;
+
+// The first-call records (Icall's first_* fields), the order counter and the phase are shared by the managed threads,
+// under g_first. Only the thread whose count went from 0 writes a record, once. The stack walk and the log line are
+// outside the lock.
+std::mutex g_first;
 std::string g_phase = "startup";
 int g_next_order = 0;
 uintptr_t g_game_base = 0, g_game_size = 0;
@@ -51,53 +63,80 @@ std::string managed_stack() {
     return out;
 }
 
-void note_first_call(Icall& ic, uint64_t return_address) {
-    ic.first_order = g_next_order++;
-    ic.first_phase = g_phase;
-    uintptr_t ra = static_cast<uintptr_t>(return_address);
-    ic.first_caller_rva = (ra >= g_game_base && ra < g_game_base + g_game_size) ? ra - g_game_base : ra;
-    ic.first_stack = managed_stack();
-    RLOG(ic.kind == Kind::Stubbed ? "stub" : "icall", "#%d %s %s [%s] caller %s+0x%llx", ic.first_order,
-         ic.kind == Kind::Stubbed ? "STUB" : "impl", ic.name.c_str(), g_phase.c_str(),
-         (ra >= g_game_base && ra < g_game_base + g_game_size) ? "GameAssembly" : "abs",
-         (unsigned long long)ic.first_caller_rva);
-    if (!ic.first_stack.empty()) RLOG(ic.kind == Kind::Stubbed ? "stub" : "icall", "  managed stack:\n%s", ic.first_stack.c_str());
+void note_first_call(size_t index, uint64_t return_address) {
+    Icall& ic = g_icalls[index];
+    const uintptr_t ra = static_cast<uintptr_t>(return_address);
+    const bool in_game = ra >= g_game_base && ra < g_game_base + g_game_size;
+    const uintptr_t rva = in_game ? ra - g_game_base : ra;
+    std::string stack = managed_stack();
+    int order;
+    std::string phase;
+    {
+        std::lock_guard<std::mutex> lock(g_first);
+        order = g_next_order++;
+        phase = g_phase;
+        ic.first_order = order;
+        ic.first_phase = phase;
+        ic.first_caller_rva = rva;
+        ic.first_stack = stack;
+    }
+    const char* tag = ic.kind == Kind::Stubbed ? "stub" : "icall";
+    RLOG(tag, "#%d %s %s [%s] caller %s+0x%llx", order, ic.kind == Kind::Stubbed ? "STUB" : "impl", ic.name.c_str(),
+         phase.c_str(), in_game ? "GameAssembly" : "abs", (unsigned long long)rva);
+    if (!stack.empty()) RLOG(tag, "  managed stack:\n%s", stack.c_str());
+}
+
+// Counts a call of icall `index`; the first one is recorded.
+void count_call(size_t index, uint64_t return_address) {
+    if (g_calls[index].fetch_add(1, std::memory_order_relaxed) == 0) note_first_call(index, return_address);
 }
 
 bool is_engine_image(const char* name) { return std::strncmp(name, "UnityEngine", 11) == 0; }
 
 #if defined(__arm__)
-// AAPCS-VFP: a homogeneous aggregate of one to four floats, or of one to four doubles (nested structs included),
-// comes back in s0-s3 or d0-d3. `base` is 4 or 8 once a field has set it.
-bool homogeneous_float(Il2CppClass* k, int& base, int& count, int depth) {
+#if !defined(__ARM_PCS_VFP)
+#error "Radical's ARM icall stubs follow AAPCS-VFP (-mfloat-abi=hard, the PS Vita's); softfp builds are not supported"
+#endif
+// sizeof(Il2CppObject): IL2CPP's offsets of a value type's fields include it (vm/Class.cpp removes it the same way).
+constexpr uint32_t kObjectHeader = 2 * sizeof(void*);
+
+// A struct's scalar leaves, nested structs flattened, at their offsets in IL2CPP's native layout (the layout the
+// generated C++ structs have). False if a field can't be placed.
+bool layout_leaves(Il2CppClass* k, uint32_t base, std::vector<abi::Leaf>& out, int depth) {
     if (depth > 8) return false;
     void* iter = nullptr;
     while (FieldInfo* f = il2cpp::il2cpp_class_get_fields(k, &iter)) {
         if (il2cpp::il2cpp_field_get_flags(f) & kFieldStatic) continue;
         const Il2CppType* t = il2cpp::il2cpp_field_get_type(f);
-        if (il2cpp::il2cpp_type_is_byref(t)) return false;
+        size_t raw = il2cpp::il2cpp_field_get_offset(f);
+        if (raw < kObjectHeader) return false;
+        uint32_t at = base + uint32_t(raw - kObjectHeader);
         int e = il2cpp::il2cpp_type_get_type(t);
-        if (e == IL2CPP_TYPE_R4 || e == IL2CPP_TYPE_R8) {
-            int b = e == IL2CPP_TYPE_R4 ? 4 : 8;
-            if (base && base != b) return false;
-            base = b;
-            if (++count > 4) return false;
+        if (il2cpp::il2cpp_type_is_byref(t)) {
+            out.push_back({at, abi::LeafKind::Other});
+        } else if (e == IL2CPP_TYPE_R4) {
+            out.push_back({at, abi::LeafKind::Float32});
+        } else if (e == IL2CPP_TYPE_R8) {
+            out.push_back({at, abi::LeafKind::Float64});
         } else if (e == IL2CPP_TYPE_VALUETYPE || e == IL2CPP_TYPE_GENERICINST) {
             Il2CppClass* fk = il2cpp::il2cpp_class_from_type(t);
-            if (!fk || !il2cpp::il2cpp_class_is_valuetype(fk) || il2cpp::il2cpp_class_is_enum(fk)) return false;
-            if (!homogeneous_float(fk, base, count, depth + 1)) return false;
+            if (!fk) return false;
+            if (!il2cpp::il2cpp_class_is_valuetype(fk) || il2cpp::il2cpp_class_is_enum(fk)) {
+                out.push_back({at, abi::LeafKind::Other});
+            } else if (!layout_leaves(fk, at, out, depth + 1)) {
+                return false;
+            }
         } else {
-            return false;
+            out.push_back({at, abi::LeafKind::Other});
         }
     }
     return true;
 }
 #endif
 
-// Where a stub's struct result goes. Win64 returns structs of 1, 2, 4 or 8 bytes in RAX, anything else through a
-// pointer the caller passes in RCX. 32-bit ARM (AAPCS-VFP) returns a struct of up to 4 bytes in r0 and a homogeneous
-// float aggregate in VFP registers, anything else through a pointer the caller passes in r0.
-int32_t hidden_return_size(const Il2CppType* ret) {
+// Where a stub's struct result goes (abi.h): the bytes the stub zeroes at the hidden return pointer, or 0 when the
+// result comes back in registers.
+int32_t hidden_return_size(const Il2CppType* ret, const std::string& name) {
     if (il2cpp::il2cpp_type_is_byref(ret)) return 0;
     int t = il2cpp::il2cpp_type_get_type(ret);
     if (t != IL2CPP_TYPE_VALUETYPE && t != IL2CPP_TYPE_GENERICINST && t != IL2CPP_TYPE_TYPEDBYREF) return 0;
@@ -107,11 +146,15 @@ int32_t hidden_return_size(const Il2CppType* ret) {
     int32_t size = il2cpp::il2cpp_class_value_size(k, &align);
 #if defined(__arm__)
     if (size <= 4) return 0;
-    int base = 0, count = 0;
-    if (homogeneous_float(k, base, count, 0) && count >= 1) return 0;
-    return size;
+    std::vector<abi::Leaf> leaves;
+    if (!layout_leaves(k, 0, leaves, 0)) {
+        // Registers is the safe guess: a stub that zeroed memory the caller didn't pass would corrupt it.
+        RWARN("icalls", "%s: can't lay out its %d-byte result; its stub returns it in registers", name.c_str(), size);
+        return 0;
+    }
+    return abi::aapcs_vfp_returns_in_memory(size, leaves) ? size : 0;
 #else
-    return (size == 1 || size == 2 || size == 4 || size == 8) ? 0 : size;
+    return abi::win64_returns_in_memory(size) ? size : 0;
 #endif
 }
 
@@ -135,8 +178,15 @@ void set_game_module(uintptr_t base, uintptr_t size) {
     g_game_size = size;
 }
 
-void set_phase(const std::string& phase) { g_phase = phase; }
-const std::string& current_phase() { return g_phase; }
+void set_phase(const std::string& phase) {
+    std::lock_guard<std::mutex> lock(g_first);
+    g_phase = phase;
+}
+
+std::string current_phase() {
+    std::lock_guard<std::mutex> lock(g_first);
+    return g_phase;
+}
 
 bool bind_all() {
     std::map<std::string, Registration*> by_name;
@@ -145,6 +195,8 @@ bool bind_all() {
         by_name[r->name] = r;
     }
 
+    // Every icall of the engine images first, then the counters, then the thunks: no thunk can be called before its
+    // counter exists, and nothing is registered when the thunks don't fit.
     size_t count = 0;
     const Il2CppAssembly** assemblies = il2cpp::il2cpp_domain_get_assemblies(il2cpp::il2cpp_domain_get(), &count);
     int images = 0;
@@ -167,7 +219,7 @@ bool bind_all() {
                 ic.image = image_name;
                 const Il2CppType* ret = il2cpp::il2cpp_method_get_return_type(m);
                 ic.return_type = managed::type_full_name(ret);
-                ic.hidden_return_size = hidden_return_size(ret);
+                ic.hidden_return_size = hidden_return_size(ret, ic.name);
                 ic.creates_placeholder = constructs_engine_object(m);
                 void* target = nullptr;
                 if (il2cpp::il2cpp_resolve_icall(ic.name.c_str())) {
@@ -183,13 +235,9 @@ bool bind_all() {
                         ic.kind = Kind::Stubbed;
                     }
                 }
-                size_t index = g_icalls.size();
                 g_icalls.push_back(ic);
                 g_targets.push_back(target);
                 g_method_infos.push_back(m);
-                if (ic.kind == Kind::Libil2cpp) continue;
-                void* thunk = ic.kind == Kind::Implemented ? make_counting_thunk(index, target) : make_stub_thunk(index);
-                il2cpp::il2cpp_add_internal_call(g_icalls[index].name.c_str(), reinterpret_cast<Il2CppMethodPointer>(thunk));
             }
         }
     }
@@ -202,9 +250,28 @@ bool bind_all() {
         else if (ic.kind == Kind::Stubbed) stub++;
         else lib++;
     }
-    RLOG("icalls", "%zu engine icalls in %d UnityEngine* images: %d implemented, %d stubbed, %d already in libil2cpp",
-         g_icalls.size(), images, impl, stub, lib);
+    RLOG("icalls", "%d engine icalls in %d UnityEngine* images: %d implemented, %d stubbed, %d already in libil2cpp",
+         int(g_icalls.size()), images, impl, stub, lib);
     RLOG("icalls", "stubs returning a struct through a hidden pointer: %d; object-constructor stubs: %d", hidden, creators);
+
+    // A thunk carries its icall's index, which must be inside its table (stubs_arm.S has one fixed table per kind).
+    if (!abi::thunks_fit(g_icalls.size(), thunk_capacity())) {
+        RERROR("icalls", "%d engine icalls, but the thunk tables hold %d: none bound (raise RADICAL_ARM_THUNKS in "
+               "stubs_arm.S and kThunks in stubs_arm.cpp)", int(g_icalls.size()), int(thunk_capacity()));
+        return false;
+    }
+    g_calls.reset(new std::atomic<uint64_t>[g_icalls.size()]);
+    for (size_t i = 0; i < g_icalls.size(); i++) g_calls[i].store(0, std::memory_order_relaxed);
+    for (size_t index = 0; index < g_icalls.size(); index++) {
+        const Icall& ic = g_icalls[index];
+        if (ic.kind == Kind::Libil2cpp) continue;
+        void* thunk = ic.kind == Kind::Implemented ? make_counting_thunk(index, g_targets[index]) : make_stub_thunk(index);
+        if (!thunk) {
+            RERROR("icalls", "no thunk for icall %d (%s): binding failed", int(index), ic.name.c_str());
+            return false;
+        }
+        il2cpp::il2cpp_add_internal_call(ic.name.c_str(), reinterpret_cast<Il2CppMethodPointer>(thunk));
+    }
     for (Registration* r = g_registrations; r; r = r->next)
         if (!r->used) RWARN("icalls", "implementation matches no metadata method: %s", r->name);
     return !g_icalls.empty();
@@ -221,7 +288,7 @@ bool dump_names(const char* path) {
     }
     for (const std::string& n : names) std::fprintf(f, "%s\n", n.c_str());
     std::fclose(f);
-    RLOG("icalls", "wrote %zu icall names to %s", names.size(), path);
+    RLOG("icalls", "wrote %d icall names to %s", int(names.size()), path);
     return true;
 }
 
@@ -229,11 +296,17 @@ const std::vector<Icall>& all() { return g_icalls; }
 void* implementation(size_t index) { return index < g_targets.size() ? g_targets[index] : nullptr; }
 std::vector<const MethodInfo*> methods() { return g_method_infos; }
 
-std::vector<const Icall*> called_in_order() {
-    std::vector<const Icall*> out;
-    for (const Icall& ic : g_icalls)
-        if (ic.first_order >= 0) out.push_back(&ic);
-    std::sort(out.begin(), out.end(), [](const Icall* a, const Icall* b) { return a->first_order < b->first_order; });
+std::vector<Icall> called_in_order() {
+    std::vector<Icall> out;
+    {
+        std::lock_guard<std::mutex> lock(g_first);
+        for (size_t i = 0; i < g_icalls.size(); i++) {
+            if (g_icalls[i].first_order < 0) continue;
+            out.push_back(g_icalls[i]);
+            out.back().calls = g_calls[i].load(std::memory_order_relaxed);
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const Icall& a, const Icall& b) { return a.first_order < b.first_order; });
     return out;
 }
 
@@ -241,8 +314,8 @@ std::vector<const Icall*> called_in_order() {
 
 
 extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t return_address) {
-    radical::icalls::Icall& ic = radical::icalls::g_icalls[index];
-    if (ic.calls++ == 0) radical::icalls::note_first_call(ic, return_address);
+    const radical::icalls::Icall& ic = radical::icalls::g_icalls[index];
+    radical::icalls::count_call(index, return_address);
     radical::icalls::trace_stub(index);
     if (ic.creates_placeholder && rcx) {
         auto* self = reinterpret_cast<Il2CppObject*>(rcx);
@@ -261,7 +334,6 @@ extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t r
 }
 
 extern "C" void radical_icall_entered(uint64_t index, uint64_t return_address, const void* regs) {
-    radical::icalls::Icall& ic = radical::icalls::g_icalls[index];
-    if (ic.calls++ == 0) radical::icalls::note_first_call(ic, return_address);
+    radical::icalls::count_call(index, return_address);
     radical::icalls::trace_call(index, regs);
 }

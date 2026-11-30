@@ -55,4 +55,12 @@ extern "C" ssize_t readlink(const char*, char*, size_t)
     return -1;
 }
 
+// Nor can they make one. System.Native's Symlink is linked in once code that can call it is (File.Replace and
+// Directory.Delete's code paths in the class libraries); newlib has no symlink.
+extern "C" int symlink(const char*, const char*)
+{
+    errno = ENOSYS;
+    return -1;
+}
+
 #endif

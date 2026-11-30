@@ -49,7 +49,8 @@ struct Icall {
     // Placeholder native object, so it is not null to managed code afterwards, and returns
     // true if the icall returns bool.
     bool creates_placeholder = false;
-    // Filled at run time.
+    // Filled at run time, under the binder's lock; read them through called_in_order(), which copies them. calls is
+    // set only in those copies (the live counts are atomics of the binder's own).
     uint64_t calls = 0;
     int first_order = -1;  // position in first-call order, -1 if never called
     std::string first_phase;
@@ -70,13 +71,15 @@ const std::vector<Icall>& all();
 void* implementation(size_t index);
 // Per icall (same index as all()): its MethodInfo.
 std::vector<const MethodInfo*> methods();
-// Icalls in the order of their first call.
-std::vector<const Icall*> called_in_order();
+// The icalls called so far, in the order of their first call: copies, taken under the binder's lock, with their
+// call counts.
+std::vector<Icall> called_in_order();
 
 // What the player is doing right now ("UnityMain.Awake", "frame 3 Update", ...); recorded with
 // first calls and exceptions.
+// Any thread may set and read it.
 void set_phase(const std::string& phase);
-const std::string& current_phase();
+std::string current_phase();
 
 // The icall trace (trace.cpp, RADICAL_ICALL_TRACE): opened after bind_all, a line per frame start, closed
 // before the process ends.
@@ -95,6 +98,9 @@ extern "C" void radical_icall_entered(uint64_t index, uint64_t return_address, c
 
 namespace radical::icalls {
 // Builds the executable thunks. Implemented in stubs_win64.cpp.
+// Null when no thunk can be made (bind_all then fails).
 void* make_stub_thunk(size_t index);
 void* make_counting_thunk(size_t index, void* target);
+// How many icalls the thunks can carry: the ARM tables' fixed size; Win64 makes them as needed.
+size_t thunk_capacity();
 }  // namespace radical::icalls

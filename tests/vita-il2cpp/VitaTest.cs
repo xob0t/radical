@@ -851,6 +851,48 @@ namespace VitaTest
             File.Delete(path);
             Check("file-delete", !File.Exists(path));
             Check("path-combine", Path.Combine("ux0:data", "a", "b.txt") == "ux0:data/a/b.txt", Path.Combine("ux0:data", "a", "b.txt"));
+
+            // Device paths: the class libraries join the current directory onto them (GetFullPath), and the platform
+            // layer's file calls give them their own device back (il2cpp-vita/os/Vita/FilePaths.cpp).
+            Log("INFO Path.GetFullPath(\"ux0:data/x\") = " + Path.GetFullPath("ux0:data/x") + "; current directory " +
+                Directory.GetCurrentDirectory());
+            string saves = "ux0:data/radical-il2cpp-test/saves";
+            if (Directory.Exists(saves))
+                Directory.Delete(saves, true);
+            Directory.CreateDirectory(saves + "/sub");
+            Check("device-path-directory", Directory.Exists(saves + "/sub") && Directory.GetDirectories(saves).Length == 1);
+            string save = saves + "/save.dat";
+            File.WriteAllText(save, "old");
+            File.WriteAllText(save + ".new", "new");
+            // File.Replace without a backup renames the new file onto the old one (MonoIO.ReplaceFile, rename()).
+            File.Replace(save + ".new", save, null);
+            Check("rename-replaces", File.ReadAllText(save) == "new" && !File.Exists(save + ".new") &&
+                  !File.Exists(save + ".radical-replace"), File.Exists(save) ? File.ReadAllText(save) : "missing");
+            // Not checked, only reported: the class libraries' file copy (File.Copy, and File.Replace with a backup
+            // name, which copies the old file first) is a gap of its own on the Vita (docs/vita-game.md, "Open").
+            try
+            {
+                File.Copy(save, save + ".copy");
+                Log("INFO File.Copy: " + (File.Exists(save + ".copy") ? File.ReadAllText(save + ".copy") : "no copy"));
+            }
+            catch (Exception e)
+            {
+                Log("INFO File.Copy threw " + e.GetType().Name + ": " + e.Message);
+            }
+            finally
+            {
+                File.Delete(save + ".copy");  // a failed copy leaves the empty file it created
+            }
+            // A replacement cut off after it moved the old file aside: the next look at the file puts it back.
+            File.Delete(save);
+            File.WriteAllText(save + ".radical-replace", "kept");
+            Check("rename-recovers-old-copy", File.Exists(save) && File.ReadAllText(save) == "kept" &&
+                  !File.Exists(save + ".radical-replace"));
+            File.WriteAllText(save + ".old", "old");
+            File.Move(save + ".old", saves + "/moved.dat");
+            Check("move-both-device-paths", File.Exists(saves + "/moved.dat") && !File.Exists(save + ".old") &&
+                  File.ReadAllText(saves + "/moved.dat") == "old");
+            Check("directory-files", Directory.GetFiles(saves).Length == 2, string.Join(",", Directory.GetFiles(saves)));
         }
 
         static void TestPInvoke()

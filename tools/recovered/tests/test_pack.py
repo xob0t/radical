@@ -9,8 +9,9 @@ format that isn't the integer 1; an unset variable (only where its value is used
 path that is absolute, anchored (\foo, C:foo, \\server\share) or leaves the install; metadata outside a <name>_Data
 folder; a bad hash; assembly names that aren't single Windows file names or repeat ignoring case; reference strings
 that aren't .dll file names; two "*" rule sets; a replacement bound by an assembly the pack doesn't have; passes with
-no sources; a vita section with a bad title ID, a title on two lines, or a data folder that isn't a plain path on the
-Vita's storage. The content digest changes with any file the pack lists.
+no sources; a vita section with a bad title ID, a title on two lines, a data folder that isn't a plain path on the
+Vita's storage, or a platform that isn't one of the players it may name (each pattern matched whole, so a trailing
+newline is refused too). The content digest changes with any file the pack lists.
 
 Everything is written under work/tests/recovered/pack.
 """
@@ -227,19 +228,26 @@ class PackLoad(unittest.TestCase):
     def test_vita(self):
         self.assertIsNone(packs.load(self.write(FULL), self.env).vita)
         data = copy.deepcopy(FULL)
-        data["vita"] = {"title_id": "DEMO00001", "title": "Demo (Radical)", "data": "ux0:radical-data/demo/Data"}
+        data["vita"] = {"title_id": "DEMO00001", "title": "Demo (Radical)", "data": "ux0:radical-data/demo/Data",
+                        "platform": "WindowsPlayer"}
         v = packs.load(self.write(data, "vita"), self.env).vita
-        self.assertEqual((v.title_id, v.title, v.data), ("DEMO00001", "Demo (Radical)", "ux0:radical-data/demo/Data"))
+        self.assertEqual((v.title_id, v.title, v.data, v.platform),
+                         ("DEMO00001", "Demo (Radical)", "ux0:radical-data/demo/Data", "WindowsPlayer"))
 
     def test_vita_refused(self):
-        good = {"title_id": "DEMO00001", "title": "Demo", "data": "ux0:radical-data/demo/Data"}
+        good = {"title_id": "DEMO00001", "title": "Demo", "data": "ux0:radical-data/demo/Data", "platform": "WindowsPlayer"}
         for key, bad, text in (("title_id", "demo00001", "title_id"), ("title_id", "DEMO0001", "title_id"),
+                               ("title_id", "DEMO00001\n", "title_id"), ("data", "ux0:radical-data/x\n", "vita.data"),
+                               ("platform", "PSP2", "vita.platform"), ("platform", "WindowsPlayer\n", "vita.platform"),
                                ("title", "two\nlines", "vita.title"), ("data", "ux0:../x", "vita.data"),
                                ("data", "app0:Data", "vita.data"), ("data", "ux0:a/../b", "vita.data"),
                                ("data", "C:\\Data", "vita.data"), ("data", "ux0:radical data", "vita.data")):
             with self.subTest(key=key, bad=bad):
                 self.refused(lambda d: d.update(vita=dict(good, **{key: bad})), text)
-        self.refused(lambda d: d.update(vita={"title_id": "DEMO00001", "title": "Demo"}), "missing data")
+        self.refused(lambda d: d.update(vita={"title_id": "DEMO00001", "title": "Demo", "platform": "WindowsPlayer"}),
+                     "missing data")
+        self.refused(lambda d: d.update(vita={"title_id": "DEMO00001", "title": "Demo", "data": "ux0:a/Data"}),
+                     "missing platform")
         self.refused(lambda d: d.update(vita=dict(good, extra=1)), "unknown key extra")
 
     def test_content_digest(self):

@@ -36,6 +36,9 @@ RULE_PREFIX = re.compile(r"^[A-Za-z0-9_]+$")
 PASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 # The Vita target (build.py --arch armv7): a VPK title ID, and a folder on the Vita's own storage.
 TITLE_ID = re.compile(r"^[A-Z]{4}[0-9]{5}$")
+# What Application.platform answers on the Vita (UnityEngine.RuntimePlatform's names of the players the game's code may
+# have been written for; the Vita host maps them to Unity's numbers).
+VITA_PLATFORMS = ("WindowsPlayer", "LinuxPlayer", "OSXPlayer", "Android")
 VITA_DIR = re.compile(r"^(ux0|uma0|imc0|grw0|ur0):[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-][A-Za-z0-9_.\-]*)*$")
 DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{d}{i}" for d in ("COM", "LPT") for i in range(10)}
 UNSAFE = set('<>:"/\\|?*') | {chr(c) for c in range(32)}
@@ -63,10 +66,11 @@ class Assembly:
 
 
 class Vita:
-    def __init__(self, title_id, title, data):
+    def __init__(self, title_id, title, data, platform):
         self.title_id = title_id  # the VPK's title ID, four capital letters and five digits
         self.title = title        # the VPK's name
         self.data = data          # where the port stages the game's data folder on the Vita (ux0:...)
+        self.platform = platform  # Application.platform there: one of VITA_PLATFORMS
 
 
 class Pack:
@@ -187,7 +191,7 @@ def _names(values, pattern, where, what, unique=True):
     """Each value one Windows file name matching pattern; with unique, no two the same ignoring case."""
     seen = {}
     for v in values:
-        if not pattern.match(v) or not safe_file_name(v):
+        if not pattern.fullmatch(v) or not safe_file_name(v):
             raise PackError(f"{where}: {v!r} is not {what}")
         if unique and v.lower() in seen:
             raise PackError(f"{where}: {v} and {seen[v.lower()]} are the same name")
@@ -307,7 +311,7 @@ def load(path, env=None):
         w = f"game.builds[{i}]"
         _take(b, w, ["name", "binary", "metadata"])
         key = (_str(b, "binary", w), _str(b, "metadata", w))
-        if not all(HEX64.match(h) for h in key):
+        if not all(HEX64.fullmatch(h) for h in key):
             raise PackError(f"{w}: binary and metadata must be SHA-256 in lower-case hex")
         if key in pack.builds:
             raise PackError(f"{w}: the same hashes as {pack.builds[key]}")
@@ -340,11 +344,11 @@ def load(path, env=None):
             raise PackError(f"{w}: {name} is listed twice" + ("" if seen[name.lower()] == name else f" (as {seen[name.lower()]})"))
         seen[name.lower()] = name
         rules = _str(a, "rules", w) if "rules" in a else None
-        if rules is not None and rules != "*" and not RULE_PREFIX.match(rules):
+        if rules is not None and rules != "*" and not RULE_PREFIX.fullmatch(rules):
             raise PackError(f"{w}.rules: {rules!r} is not \"*\" or a rule-name prefix (letters, digits, _)")
         passes = _strs(a, "passes", w)
         for p in passes:
-            if not PASS.match(p):
+            if not PASS.fullmatch(p):
                 raise PackError(f"{w}.passes: {p!r} is not a class name")
         forbid = _names(_strs(a, "forbid", w), ASSEMBLY, f"{w}.forbid", "an assembly name")
         native = _names(_strs(a, "forbid_native", w), NATIVE, f"{w}.forbid_native", "a native module name prefix")
@@ -374,15 +378,18 @@ def load(path, env=None):
                 if not other or other is a:
                     raise PackError(f"{a.name}.replacement.bound_by: {b} is not another assembly of the pack")
     if "vita" in data:
-        v = _take(data["vita"], "vita", ["title_id", "title", "data"])
+        v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"])
         tid, title, where = _str(v, "title_id", "vita"), _str(v, "title", "vita"), _str(v, "data", "vita")
-        if not TITLE_ID.match(tid):
+        plat = _str(v, "platform", "vita")
+        if plat not in VITA_PLATFORMS:
+            raise PackError(f"vita.platform: {plat!r} is not one of {', '.join(VITA_PLATFORMS)}")
+        if not TITLE_ID.fullmatch(tid):
             raise PackError(f"vita.title_id: {tid!r} is not four capital letters and five digits")
         if any(ord(c) < 32 for c in title) or len(title) > 64:
             raise PackError("vita.title: one line of at most 64 characters")
-        if not VITA_DIR.match(where) or ".." in where.split("/"):
+        if not VITA_DIR.fullmatch(where) or ".." in where.split("/"):
             raise PackError(f"vita.data: {where!r} is not a folder on the Vita's storage (ux0:radical-data/<game>/Data)")
-        pack.vita = Vita(tid, title, where)
+        pack.vita = Vita(tid, title, where, plat)
     if any(a.passes for a in pack.assemblies) and not pack.pass_sources:
         raise PackError("an assembly names passes, but pass_sources lists no file")
     pack.digest = content_digest(pack)
@@ -404,7 +411,7 @@ def main():
     print(f"  toolchain: {', '.join(sorted(p.toolchain_values)) or 'none'}")
     print(f"  {len(p.rules)} rule files, {len(p.pass_sources)} pass files, gate list: {p.gate or 'none'}")
     if p.vita:
-        print(f"  vita: {p.vita.title_id} \"{p.vita.title}\", data {p.vita.data}")
+        print(f"  vita: {p.vita.title_id} \"{p.vita.title}\", data {p.vita.data}, Application.platform {p.vita.platform}")
     for a in p.assemblies:
         extra = f"replaced by {len(a.replacement.sources)} files" if a.replacement else ""
         print(f"  {a.name}: rules {a.rules or 'none'}; passes {', '.join(a.passes) or 'none'}; "

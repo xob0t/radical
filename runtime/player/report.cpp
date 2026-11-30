@@ -132,7 +132,7 @@ bool write(const std::string& path) {
 
     auto called = icalls::called_in_order();
     int called_impl = 0, called_stub = 0;
-    for (auto* ic : called) (ic->kind == icalls::Kind::Implemented ? called_impl : called_stub)++;
+    for (const auto& ic : called) (ic.kind == icalls::Kind::Implemented ? called_impl : called_stub)++;
     std::fprintf(f, "\nIcalls called, in first-call order (%d: %d implemented, %d stubbed)\n", int(called.size()), called_impl,
                  called_stub);
     std::fprintf(f, "-----------------------------------------------------------------\n");
@@ -141,12 +141,12 @@ bool write(const std::string& path) {
                     "         native object (and returned true where the icall returns bool)\n");
     std::fprintf(f, "  #  kind       calls  name\n"
                     "                       [phase of first call] caller RVA; managed stack at first call\n");
-    for (auto* ic : called) {
-        std::fprintf(f, "%3d  %-6s %9llu  %s\n", ic->first_order, kind_name(*ic), (unsigned long long)ic->calls,
-                     ic->name.c_str());
-        std::fprintf(f, "                       [%s] caller GameAssembly+0x%llx\n", ic->first_phase.c_str(),
-                     (unsigned long long)ic->first_caller_rva);
-        if (!ic->first_stack.empty()) std::fprintf(f, "%s", ic->first_stack.c_str());
+    for (const auto& ic : called) {
+        std::fprintf(f, "%3d  %-6s %9llu  %s\n", ic.first_order, kind_name(ic), (unsigned long long)ic.calls,
+                     ic.name.c_str());
+        std::fprintf(f, "                       [%s] caller GameAssembly+0x%llx\n", ic.first_phase.c_str(),
+                     (unsigned long long)ic.first_caller_rva);
+        if (!ic.first_stack.empty()) std::fprintf(f, "%s", ic.first_stack.c_str());
     }
 
     const auto& exc = managed::exceptions();

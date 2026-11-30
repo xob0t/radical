@@ -9,6 +9,9 @@
 //     title <text>            the VPK's name
 //     data <dir>              the game's Unity data folder (<name>_Data, without il2cpp_data and Plugins), staged by
 //                             the game's port from the user's own install, e.g. ux0:radical-data/<game>/Data
+//     platform <name>         what Application.platform answers, from the pack's vita.platform: WindowsPlayer,
+//                             LinuxPlayer, OSXPlayer or Android (the game's code branches on the player it shipped
+//                             for; the pack says which one its Vita build behaves as)
 //     schemas <dir>           the type-tree schemas (default ux0:radical-data/typetrees)
 //     frames <N>              stop after N frames; 0 (the default) runs until the game quits
 //   ux0:data/radical-game/<ID>/run.txt   optional, read after it, for test runs (tools/recovered/vita_emu.sh writes
@@ -24,6 +27,7 @@
 // (il2cpp-vita/gc/vita_platform.inc), the program's only one, so the collector can stop it.
 #include <malloc.h>
 #include <pthread.h>
+#include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
@@ -81,6 +85,7 @@ struct Config {
     std::string title;
     std::string data;
     std::string schemas = "ux0:radical-data/typetrees";
+    std::string platform;
     int frames = 0;
     std::vector<std::string> env;
 };
@@ -110,6 +115,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "title") c.title = value;
         else if (key == "data") c.data = value;
         else if (key == "schemas") c.schemas = value;
+        else if (key == "platform") c.platform = value;
         else if (key == "frames") c.frames = std::atoi(value.c_str());
         else if (key == "env") c.env.push_back(value);
         else sceClibPrintf("radical_vita_game: %s: unknown key '%s'\n", path, key.c_str());
@@ -125,6 +131,20 @@ std::string safe_component(const std::string& s) {
         if (static_cast<unsigned char>(c) < 32 || std::strchr("<>:\"/\\|?*", c)) c = '_';
     while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
     return out.empty() ? "_" : out;
+}
+
+// UnityEngine.RuntimePlatform's values of the players a pack may choose (Unity 6's enum).
+int runtime_platform(const std::string& name) {
+    if (name == "OSXPlayer") return 1;
+    if (name == "WindowsPlayer") return 2;
+    if (name == "Android") return 11;
+    if (name == "LinuxPlayer") return 13;
+    return -1;
+}
+
+bool dir_exists(const std::string& path) {
+    SceIoStat st;
+    return sceIoGetstat(path.c_str(), &st) >= 0 && SCE_S_ISDIR(st.st_mode);
 }
 
 double mib(double b) { return b / 1048576.0; }
@@ -189,6 +209,14 @@ int run_game() {
         RERROR("host", "app0:radical-game.txt names no data folder");
         return 1;
     }
+    player::state.platform = runtime_platform(g_config.platform);
+    if (player::state.platform < 0) {
+        RERROR("host", "app0:radical-game.txt: platform '%s' is not WindowsPlayer, LinuxPlayer, OSXPlayer or Android",
+               g_config.platform.c_str());
+        return 1;
+    }
+    RLOG("host", "Application.platform %s (%d), the game pack's choice", g_config.platform.c_str(),
+         player::state.platform);
     gfx::gxm::set_cache_dir(g_out + "/shader-cache");
 
     // The game data: settings now, scenes and assets once managed code is up.
@@ -228,15 +256,27 @@ int run_game() {
     platform::make_dir(base);
     platform::make_dir(persistent);
     platform::make_dir(persistent + "/temp");
+    // Device paths ("ux0:..."), as Unity's Vita player gives them. The class libraries treat them as relative, and the
+    // platform layer's file calls give them back their device (il2cpp-vita/os/Vita/FilePaths.cpp).
     player::state.data_path = g_config.data;
     player::state.persistent_data_path = persistent;
     player::state.prefs_path = persistent + "/PlayerPrefs.txt";
     player::state.temporary_cache_path = persistent + "/temp";
     player::state.streaming_assets_path = g_config.data + "/StreamingAssets";
-    RLOG("host", "persistentDataPath %s; PlayerPrefs %s", persistent.c_str(), player::state.prefs_path.c_str());
+    RLOG("host", "persistentDataPath %s (%s); temporaryCachePath %s (%s); dataPath %s (%s); streamingAssetsPath %s (%s); "
+         "PlayerPrefs %s", persistent.c_str(), dir_exists(persistent) ? "there" : "MISSING",
+         player::state.temporary_cache_path.c_str(), dir_exists(player::state.temporary_cache_path) ? "there" : "MISSING",
+         g_config.data.c_str(), dir_exists(g_config.data) ? "there" : "MISSING",
+         player::state.streaming_assets_path.c_str(),
+         dir_exists(player::state.streaming_assets_path) ? "there" : "none (the game has none)",
+         player::state.prefs_path.c_str());
     // The Vita's screen.
     player::state.screen_width = 960;
     player::state.screen_height = 544;
+
+    // Texture substitution hook (radical#22, docs/texture-pack.md there): once the texture pack is on main, open it
+    // here from the config (`texture_pack <ux0:...manifest.bin>`) or RADICAL_TEXTURE_PACK, as hosts/pc/main.cpp does,
+    // before the first scene loads. Not wired yet.
 
     player::engine_managed_init();
     log_memory("engine init");
