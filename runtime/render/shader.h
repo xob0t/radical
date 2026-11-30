@@ -55,7 +55,7 @@ struct InlineSampler {
 struct ProgramVariant {
     std::vector<uint16_t> keywords;  // indices into ShaderData::keyword_names
     int gpu_program_type = 0;
-    std::unique_ptr<gfx::Program> program;
+    std::shared_ptr<gfx::Program> program;  // shared: a probe's synthetic shader may reuse a game's programs
     std::vector<CBLayout> cbs;
     std::vector<TexBinding> textures;
     std::vector<InlineSampler> samplers;
@@ -63,6 +63,13 @@ struct ProgramVariant {
     // mul(unity_ObjectToWorld, float4(position, 1)), in the form render/dxbc_scan.h describes, so
     // vertices may be moved to world space before the draw (the batcher's CPU transform).
     bool canonical_object_transform = false;
+    // SHA-256 of the game's own program bytes (DXBC), whatever the device runs: how a texture pack
+    // names the passes its game port declares (render/texture_pack_manifest.h).
+    uint8_t sha256[32] = {};
+    // The digest of the Cg program GXM runs for it (render/program_source.h, cg_program_digest),
+    // computed on every target; has_cg is false for a shader pass with no Cg port.
+    uint8_t cg_sha256[32] = {};
+    bool has_cg = false;
 };
 
 struct StageProgram {

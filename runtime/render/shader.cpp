@@ -1,4 +1,5 @@
 #include "render/shader.h"
+#include "core/sha256.h"
 #include "render/dxbc_scan.h"
 
 #include <algorithm>
@@ -399,11 +400,14 @@ void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, 
                 if (blob.entry(size_t(params.at(i).i()), pp, pn)) read_params(pp, pn, pv);
             }
             merge_common(common, names, pv);
+            sha256(dxbc, dxbc_size, pv.sha256);
             // The device program: the DXBC itself, or (Vita) a port bound by these names.
             ProgramKey key{shader, pass, stage, {}};
             for (uint16_t k : pv.keywords)
                 if (k < keyword_names.size()) key.keywords.push_back(keyword_names[k]);
-            if (dev) pv.program = make_program(dev, key, dxbc, dxbc_size, layout_of(pv));
+            const gfx::ProgramLayout layout = layout_of(pv);
+            pv.has_cg = cg_program_digest(key, layout, pv.cg_sha256);
+            if (dev) pv.program = make_program(dev, key, dxbc, dxbc_size, layout);
             if (stage == gfx::Stage::Vertex && pv.program) {
                 static const int32_t o2w = property_id("unity_ObjectToWorld");
                 // The batcher's check reads the game's own program, whatever the device runs.

@@ -10,6 +10,7 @@
 #include <dxgi1_2.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -270,6 +271,9 @@ public:
     bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
     uint64_t insert_fence() override;
     bool fence_done(uint64_t fence) override;
+    bool wait_fence(uint64_t fence) override;
+    uint64_t release_fence(Texture* t) override;
+    bool texture_bound(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
@@ -333,6 +337,7 @@ private:
     std::vector<std::pair<uint64_t, ID3D11Query*>> fences_;
     std::vector<ID3D11Query*> spare_queries_;
     uint64_t next_fence_ = 1, done_fence_ = 0;
+    const Texture* bound_[2][16] = {};  // vertex, fragment: what set_texture bound per slot
     bool fence_failed_ = false;
 };
 
@@ -489,6 +494,7 @@ D3D11Device::~D3D11Device() {
 }
 
 std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, const void* data, size_t pitch) {
+    if (take_injected_texture_failure()) return nullptr;
     auto t = std::make_unique<D3DTexture>();
     t->desc = desc;
     DXGI_FORMAT fmt = dxgi_format(desc.format);
@@ -651,6 +657,37 @@ bool D3D11Device::fence_done(uint64_t fence) {
     return fence <= done_fence_;
 }
 
+uint64_t D3D11Device::release_fence(Texture* t) {
+    // A bound SRV holds a reference: the texture would live on in its slot after it is destroyed.
+    ID3D11ShaderResourceView* none = nullptr;
+    for (int st = 0; st < 2; st++)
+        for (int slot = 0; slot < 16; slot++)
+            if (t && bound_[st][slot] == t) {
+                if (st == 0) ctx_->VSSetShaderResources(UINT(slot), 1, &none);
+                else ctx_->PSSetShaderResources(UINT(slot), 1, &none);
+                bound_[st][slot] = nullptr;
+            }
+    return insert_fence();
+}
+
+bool D3D11Device::texture_bound(const Texture* t) {
+    for (auto& stage : bound_)
+        for (const Texture* b : stage)
+            if (t && b == t) return true;
+    return false;
+}
+
+bool D3D11Device::wait_fence(uint64_t fence) {
+    if (fence_done(fence)) return true;
+    ctx_->Flush();  // the queries reach the GPU
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!fence_done(fence)) {
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) return false;
+        Sleep(0);
+    }
+    return true;
+}
+
 std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* blob, size_t size, const ProgramLayout*) {
     auto p = std::make_unique<D3DProgram>();
     p->stage = stage;
@@ -678,6 +715,8 @@ void D3D11Device::set_render_target(Texture* color, Texture* depth) {
     ID3D11ShaderResourceView* none[16] = {};
     ctx_->PSSetShaderResources(0, 16, none);
     ctx_->VSSetShaderResources(0, 16, none);
+    for (auto& stage : bound_)
+        for (const Texture*& b : stage) b = nullptr;
 }
 
 void D3D11Device::bind_targets() {
@@ -765,6 +804,7 @@ void D3D11Device::set_texture(Stage stage, int slot, Texture* t) {
     ID3D11ShaderResourceView* srv = t ? static_cast<D3DTexture*>(t)->srv : nullptr;
     if (stage == Stage::Vertex) ctx_->VSSetShaderResources(UINT(slot), 1, &srv);
     else ctx_->PSSetShaderResources(UINT(slot), 1, &srv);
+    bound_[stage == Stage::Vertex ? 0 : 1][slot] = t;
 }
 
 void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {

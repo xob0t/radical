@@ -68,6 +68,8 @@ void blit(Texture* src, RenderTexture* dst, Material* mat, int pass);  // mat nu
 // the layer).
 void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, int layer, Camera* cam,
                 const MaterialPropertyBlock* props);
+// Drops what is queued for no camera in particular before the frame ends (probes).
+void discard_frame_queue();
 
 // --- GL ----------------------------------------------------------------------------------
 

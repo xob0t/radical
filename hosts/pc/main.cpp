@@ -2,7 +2,8 @@
 //
 //   radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]
 //           [--schemas <dir>] [--hand-scene] [--probe <names>]
-//           [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>] [-- ...]
+//           [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>]
+//           [--texture-pack <manifest> [--texture-budget <MiB>]] [-- ...]
 //
 // --game-assembly runs that GameAssembly.dll instead of the game's own (<game>/GameAssembly.dll), with
 // the il2cpp_data folder it was built with (Metadata/global-metadata.dat, Resources/) from --il2cpp-data
@@ -16,6 +17,11 @@
 // It must exist and hold every DLL the game's own Plugins/x86_64 holds (exit 2 otherwise), so a mistyped
 // folder can't send a library to the system search.
 //
+// --texture-pack serves source textures the game decodes from a game port's texture pack (runtime/render/texture_pack.h,
+// docs/texture-pack.md): its manifest, with its pages next to it. --texture-budget caps the device memory the pages
+// hold, frees the GPU hasn't finished counted (default 0: no cap); past it the least recently drawn pages go.
+// RADICAL_TEXTURE_PACK and RADICAL_TEXTURE_BUDGET set the same when the options aren't given.
+//
 // Steam: before it loads anything of the game's, radical checks the game's installed
 // <name>_Data/Plugins/x86_64/steam_api64.dll and, if --plugins names another folder, the steam_api64.dll there
 // too. Each must carry a valid Authenticode signature (WinVerifyTrust) whose signer is O=Valve Corp.;
@@ -26,7 +32,7 @@
 // Everything after "--" is ignored, so radical can stand in a Steam launch option
 // ("<path>/radical.exe" --game "<game dir>" -- %command%) and run as the Steam-launched game.
 //
-// Relative paths in --game, --work, --schemas, --dump-icalls, --game-assembly, --il2cpp-data, --plugins,
+// Relative paths in --game, --work, --schemas, --dump-icalls, --game-assembly, --il2cpp-data, --plugins, --texture-pack,
 // RADICAL_ICALL_TRACE, RADICAL_INPUT_SCRIPT,
 // RADICAL_RENDER_PROBE_DIR, RADICAL_AUDIO=wav:<path> and RADICAL_TEST_CALLS are resolved against the directory
 // radical was launched from, before it changes directory.
@@ -58,6 +64,7 @@
 #include "assets/settings.h"
 #include "core/log.h"
 #include "player/player.h"
+#include "render/texture_pack.h"
 #include "player/report.h"
 #include "player/timing.h"
 #include "scripting/icalls.h"
@@ -94,6 +101,15 @@ bool full_path(const std::wstring& p, std::wstring& out) {
 }
 
 bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+// A whole number of MiB, 0 to 1 TiB.
+bool parse_mib(const wchar_t* v, int& out) {
+    wchar_t* end = nullptr;
+    long n = std::wcstol(v, &end, 10);
+    if (!*v || *end || n < 0 || n > (1 << 20)) return false;
+    out = int(n);
+    return true;
+}
 
 bool is_dir(const std::wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
@@ -390,6 +406,7 @@ void usage() {
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
                  "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,settings,prefs,fields,input,testcalls]\n"
                  "               [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>]\n"
+                 "               [--texture-pack <manifest> [--texture-budget <MiB>]]\n"
                  "  --frames N   stop after N frames; default 0: run until the game quits or the window is closed\n"
                  "exit codes: 0 normal end; 1 runtime error (no game data or scene, a failed probe, suspended with\n"
                  "            nothing able to give focus back); 2 bad arguments or input script; 3 native crash\n");
@@ -398,7 +415,8 @@ void usage() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir;
+    std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir, pack_manifest;
+    int pack_budget_mib = -1;
     if (argc == 3 && std::wstring(argv[1]) == L"--check-steam-api") {
         std::string why;
         bool ok = host::valve_steam_api(argv[2], why);
@@ -420,6 +438,13 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--game-assembly" && i + 1 < argc) game_assembly = argv[++i];
         else if (a == L"--il2cpp-data" && i + 1 < argc) il2cpp_data_dir = argv[++i];
         else if (a == L"--plugins" && i + 1 < argc) plugins_dir = argv[++i];
+        else if (a == L"--texture-pack" && i + 1 < argc) pack_manifest = argv[++i];
+        else if (a == L"--texture-budget" && i + 1 < argc) {
+            if (!parse_mib(argv[++i], pack_budget_mib)) {
+                std::fprintf(stderr, "--texture-budget takes a size in MiB\n");
+                return 2;
+            }
+        }
         else if (a == L"--") break;  // the rest is ignored (e.g. Steam's %command%)
         else {
             usage();
@@ -443,6 +468,23 @@ int wmain(int argc, wchar_t** argv) {
     if (!game_assembly.empty() && !resolve("--game-assembly", game_assembly)) return 2;
     if (!il2cpp_data_dir.empty() && !resolve("--il2cpp-data", il2cpp_data_dir)) return 2;
     if (!plugins_dir.empty() && !resolve("--plugins", plugins_dir)) return 2;
+    if (pack_manifest.empty())
+        if (const wchar_t* e = _wgetenv(L"RADICAL_TEXTURE_PACK")) pack_manifest = e;
+    if (pack_budget_mib < 0)
+        if (const wchar_t* e = _wgetenv(L"RADICAL_TEXTURE_BUDGET"))
+            if (!parse_mib(e, pack_budget_mib)) {
+                std::fprintf(stderr, "RADICAL_TEXTURE_BUDGET takes a size in MiB\n");
+                return 2;
+            }
+    if (!pack_manifest.empty() && !resolve("--texture-pack", pack_manifest)) return 2;
+    if (!pack_manifest.empty() && !exists(pack_manifest)) {
+        std::fprintf(stderr, "no texture pack manifest %s\n", narrow(pack_manifest).c_str());
+        return 2;
+    }
+    if (pack_budget_mib > 0 && pack_manifest.empty()) {
+        std::fprintf(stderr, "--texture-budget needs --texture-pack\n");
+        return 2;
+    }
     // Code built from other IL needs the metadata built with it: the two go together.
     if (game_assembly.empty() != il2cpp_data_dir.empty()) {
         std::fprintf(stderr, "--game-assembly and --il2cpp-data go together\n");
@@ -493,6 +535,9 @@ int wmain(int argc, wchar_t** argv) {
         std::fclose(f);
     }
     log_open(narrow(run_dir + L"\\radical.log").c_str());
+    if (!pack_manifest.empty() &&
+        !render::texture_pack::open(narrow(pack_manifest), size_t(std::max(pack_budget_mib, 0)) << 20))
+        return 2;
     g_report_path = narrow(run_dir + L"\\icall-report.txt");
     AddVectoredExceptionHandler(1, first_chance);
     SetUnhandledExceptionFilter(unhandled);

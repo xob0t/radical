@@ -432,6 +432,14 @@ public:
     bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
     uint64_t insert_fence() override;
     bool fence_done(uint64_t fence) override;
+    bool wait_fence(uint64_t fence) override;
+    uint64_t release_fence(Texture* t) override;
+    bool fence_waitable(uint64_t fence) override { return fence_done(fence) || fence <= ended_scenes_; }
+    uint64_t texture_fence(const Texture* t) override { return t ? static_cast<const GxmTexture*>(t)->last_use : 0; }
+    size_t texture_memory_for(const TextureDesc& d) override;
+    static constexpr int kMaxSide = 4096;  // SCE_GXM_MAX_TEXTURE_DIMENSION
+    int max_texture_side() const override { return kMaxSide; }
+    size_t texture_memory(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
@@ -1047,11 +1055,12 @@ SceGxmRenderTarget* GxmDevice::render_target(int w, int h) {
 }
 
 std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, const void* data, size_t pitch) {
+    if (take_injected_texture_failure()) return nullptr;
     auto t = std::make_unique<GxmTexture>();
     t->desc = desc;
     const int w = std::max(1, desc.width), h = std::max(1, desc.height);
-    if (w > 4096 || h > 4096) {
-        RERROR("gxm", "texture %dx%d is over GXM's 4096 limit", w, h);
+    if (w > kMaxSide || h > kMaxSide) {
+        RERROR("gxm", "texture %dx%d is over GXM's %d limit", w, h, kMaxSide);
         return nullptr;
     }
     if (is_depth(desc.format)) {
@@ -1219,6 +1228,42 @@ bool GxmDevice::fence_done(uint64_t fence) {
     if (done > ended_scenes_) done -= uint64_t(1) << 32;
     if (done > done_scene_) done_scene_ = done;
     return fence <= done_scene_;
+}
+
+bool GxmDevice::wait_fence(uint64_t fence) {
+    if (fence_done(fence)) return true;
+    // The scene in progress isn't waited for: ending it here would lose its depth (GXM keeps
+    // colour across scenes, not depth).
+    if (fence > ended_scenes_) return false;
+    const double t0 = platform::now();
+    while (!fence_done(fence) && platform::now() - t0 < 5.0) sceKernelDelayThread(100);
+    g_gpu_wait += platform::now() - t0;
+    return fence_done(fence);
+}
+
+size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
+    // As create_texture allocates it, and as Heap::alloc rounds that (16 bytes; a block of its own,
+    // in whole granules, from half a block up).
+    const size_t w = size_t(std::max(1, d.width)), h = size_t(std::max(1, d.height));
+    size_t bytes;
+    if (d.render_target && !is_depth(d.format)) bytes = align_up(w, 32) * 4 * h;
+    else if (is_block(d.format)) bytes = image_size(d.format, std::max(int(w), 4), std::max(int(h), 4));
+    else if (is_depth(d.format)) return image_size(d.format, int(w), int(h));
+    else bytes = align_up(w, 8) * format_bytes(d.format) * h;
+    bytes = align_up(std::max<size_t>(bytes, 16), 16);
+    if (bytes >= (size_t(16) << 20) / 2) bytes = align_up(bytes, size_t(256) * 1024);
+    return bytes;
+}
+
+size_t GxmDevice::texture_memory(const Texture* t) {
+    auto* g = static_cast<const GxmTexture*>(t);
+    return g ? g->mem.size : 0;
+}
+
+uint64_t GxmDevice::release_fence(Texture* t) {
+    // ~GxmTexture retires its memory to the scene that last used it.
+    auto* g = static_cast<GxmTexture*>(t);
+    return g && g->last_use ? g->last_use : 1;
 }
 
 // --- programs --------------------------------------------------------------------------------

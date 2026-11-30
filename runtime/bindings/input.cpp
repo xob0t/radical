@@ -85,7 +85,7 @@ void trace_key(const char* api, int code, bool result) {
     static std::set<std::string> first;
     static std::string last_true;  // key and frame of the last "true" line, to log once a frame
     std::string key = std::string(api) + " " + input::keycode_name(code);
-    const std::string& phase = icalls::current_phase();
+    const std::string phase = icalls::current_phase();
     if (first.insert(key).second) RLOG("input-trace", "first query: %s [%s]", key.c_str(), phase.c_str());
     if (result) {
         std::string tag = key + "@" + phase.substr(0, phase.find(' ', 6));  // "frame N"

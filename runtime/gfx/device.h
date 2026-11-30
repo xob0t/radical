@@ -239,6 +239,26 @@ public:
     // sceGxm: notifications.)
     virtual uint64_t insert_fence() = 0;
     virtual bool fence_done(uint64_t fence) = 0;
+    // Waits until fence_done(fence); false if it can't (a fence the device hasn't submitted and
+    // can't submit without breaking the work in progress, or a GPU that doesn't finish).
+    virtual bool wait_fence(uint64_t fence) { return fence_done(fence); }
+    // The fence after which a texture destroyed now has given its memory back: once the GPU is
+    // done with what has used it.
+    // Unbinds `t` wherever the device still has it bound, so destroying it frees it.
+    virtual uint64_t release_fence(Texture* t) { return insert_fence(); }
+    // The fence of the last submitted or pending work that used `t` (0: none, or not tracked).
+    virtual uint64_t texture_fence(const Texture* t) { return 0; }
+    // Whether wait_fence(fence) can finish without breaking the work in progress (sceGxm: not for
+    // the scene in progress, whose depth would be lost).
+    virtual bool fence_waitable(uint64_t fence) { return true; }
+    // The device memory a texture with this description takes, as the backend allocates it (row
+    // padding and allocation granules included), and what an existing texture took.
+    virtual size_t texture_memory_for(const TextureDesc& d) { return image_size(d.format, d.width, d.height); }
+    virtual size_t texture_memory(const Texture* t) { return t ? texture_memory_for(t->desc) : 0; }
+    // The largest texture side create_texture accepts (D3D11: 16384; sceGxm: 4096).
+    virtual int max_texture_side() const { return 16384; }
+    // Whether `t` is bound to a texture slot now (for the probes).
+    virtual bool texture_bound(const Texture* t) { return false; }
     // A platform program blob (DXBC for D3D11, GXP for sceGxm) and the names behind its slots
     // (may be null for programs that bind nothing by name). Null if the device rejects it.
     virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size,
@@ -292,6 +312,10 @@ void set_window_size(int width, int height);
 void set_window_title(const char* title);
 // The device if it was created already; never creates it.
 Device* existing_device();
+// For the probes: the next n create_texture calls fail as if the device had no memory for them
+// (every backend checks take_injected_texture_failure() first). 0 turns it off.
+void inject_texture_failures(int n);
+bool take_injected_texture_failure();
 // RADICAL_WINDOW: "normal" (shown and activated), "noactivate" (shown behind other windows,
 // never focused) or "hidden" (never shown; rendering and readback still work). Always "normal"
 // on the Vita, whose display is always shown.

@@ -14,6 +14,7 @@
 #include "render/geometry_pool.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/texture_pack.h"
 #include "scripting/il2cpp_api.h"
 
 namespace radical::player::stats {
@@ -119,7 +120,8 @@ void log_memory(const char* when) {
     RLOG("mem",
          "%s: private %s, working set %s, GC heap %s (used %s); objects %zu: "
          "GameObject %d, MonoBehaviour %d, Mesh %d, Texture2D %d, RenderTexture %d, Material %d, Shader %d, "
-         "AudioSource %d, AudioClip %d; Texture2D %.1f MiB CPU + %.1f MiB device, RenderTexture %.1f MiB device, "
+         "AudioSource %d, AudioClip %d; Texture2D %.1f MiB CPU + %.1f MiB device, texture pack pages %.1f MiB device, "
+         "RenderTexture %.1f MiB device, "
          "Mesh %.2f MiB CPU + %.2f MiB device; Mesh objects %.2f MiB native (%zu heap blocks, %.2f MiB with heap "
          "overhead), mesh blobs %zu (%zu uploaded), %.2f MiB with heap overhead; geometry pool %zu + %zu buffers, %.2f "
          "MiB; object tables %.2f MiB with heap overhead; device buffers %lld vertex + %lld index, %.2f MiB",
@@ -128,7 +130,7 @@ void log_memory(const char* when) {
          all_objects().size(), count[ClassID::GameObject],
          count[ClassID::MonoBehaviour], count[ClassID::Mesh], count[ClassID::Texture2D], count[ClassID::RenderTexture],
          count[ClassID::Material], count[ClassID::Shader], count[ClassID::AudioSource], count[ClassID::AudioClip],
-         mib(double(tex_cpu)), mib(double(tex_dev)), mib(double(rt_dev)), mib(double(mesh_cpu)), mib(double(mesh_dev)),
+         mib(double(tex_cpu)), mib(double(tex_dev)), mib(double(render::texture_pack::resident_bytes())), mib(double(rt_dev)), mib(double(mesh_cpu)), mib(double(mesh_dev)),
          mib(double(mesh_native.requested)), mesh_native.blocks, mib(double(mesh_native.cost)), blobs.blobs,
          blobs.uploaded, mib(double(blobs.heap.cost)), gv.pages, gi.pages, mib(double(gv.capacity + gi.capacity)),
          mib(double(object_table_bytes().cost)), (long long)gfx::counters().buffers_live[0],
@@ -165,6 +167,8 @@ void log_draws(int first, int last) {
 void exclude(double seconds) { g_excluded += seconds; }
 
 void frame_end(int frame, double work_seconds) {
+    // Pages the frame's scenes kept past the budget go once the device can let them (texture_pack.h).
+    render::texture_pack::trim();
     float ms = float(std::max(0.0, work_seconds - g_excluded) * 1000.0);
     g_excluded = 0;
     // A slow frame with the GC's used bytes before and after: a drop means a collection ran.
@@ -195,6 +199,7 @@ void frame_end(int frame, double work_seconds) {
     RLOG("stats", "frames %d-%d: work p50 %.2f p99 %.2f max %.2f ms", g_window_first, frame, p50, p99, mx);
     log_draws(g_window_first, frame);
     log_memory(("frame " + std::to_string(frame)).c_str());
+    render::texture_pack::log_window(g_window_first, frame);
     g_window.clear();
     g_window_first = -1;
 }
@@ -208,6 +213,7 @@ void run_end() {
              w.size(), p50, p90, p99, mx);
     }
     log_memory("end of run");
+    render::texture_pack::log_run_end();
 }
 
 }  // namespace radical::player::stats

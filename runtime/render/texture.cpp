@@ -5,10 +5,12 @@
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "player/player.h"
 #include "render/formats.h"
 #include "render/image.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/texture_pack.h"
 #include "scripting/managed.h"
 
 namespace radical::render {
@@ -58,9 +60,14 @@ int mip_levels(int w, int h) {
 
 // --- Texture2D ---------------------------------------------------------------------------
 
-Texture2D::~Texture2D() { forget_texture(this); }
+Texture2D::~Texture2D() {
+    if (pack_source >= 0) texture_pack::stand_in_gone(this);
+    forget_texture(this);
+}
 
 void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
+    if (pack_source >= 0) texture_pack::stand_in_gone(this);
+    pack_source = -1;
     width = std::max(1, w);
     height = std::max(1, h);
     mip_count = mips ? mip_levels(width, height) : 1;
@@ -74,12 +81,23 @@ void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
 
 bool Texture2D::load_image(const uint8_t* data, size_t size, bool mark_non_readable) {
     int w = 0, h = 0;
-    // Unity's rows run bottom first; image files top first.
-    if (!image::decode(data, size, pixels, w, h, true)) return false;
-    bool mips = mip_count > 1;
+    std::vector<uint8_t> decoded;
+    // Unity's rows run bottom first; image files top first. A failed decode leaves the texture
+    // as it was, a texture pack's stand-in included.
+    if (!image::decode(data, size, decoded, w, h, true)) return false;
+    if (pack_source >= 0) texture_pack::stand_in_gone(this);
+    pack_source = -1;
+    set_loaded_image(w, h, std::move(decoded));
+    if (mark_non_readable) apply(true, true);
+    return true;
+}
+
+void Texture2D::set_loaded_image(int w, int h, std::vector<uint8_t> rgba) {
+    const bool mips = mip_count > 1;
     width = w;
     height = h;
     mip_count = mips ? mip_levels(w, h) : 1;
+    pixels = std::move(rgba);
     pixel_format = gfx::Format::RGBA8;
     pixels_have_mips = false;
     texture_format = fmt::tex::RGBA32;
@@ -87,11 +105,13 @@ bool Texture2D::load_image(const uint8_t* data, size_t size, bool mark_non_reada
     tex.reset();
     dirty = true;
     readable = true;
-    if (mark_non_readable) apply(true, true);
-    return true;
 }
 
 void Texture2D::apply(bool update_mips, bool make_non_readable) {
+    if (pack_source >= 0) {  // a texture pack's stand-in has no pixels to upload (render/texture_pack.h)
+        if (make_non_readable) readable = false;
+        return;
+    }
     dirty = true;
     gpu();
     if (make_non_readable) {
@@ -128,11 +148,17 @@ void Texture2D::load_source() {
 }
 
 gfx::Texture* Texture2D::gpu() {
+    if (pack_source >= 0) texture_pack::materialize(this);
     if (source && !source_loaded) load_source();
     if (!dirty) return tex.get();
-    dirty = false;
+    // `dirty` stays set until the pixels are on the device: with no device, or no memory for the
+    // texture now, a use in a later frame tries again.
     gfx::Device* dev = device();
-    if (!dev || pixels.empty()) return tex.get();
+    if (!dev || upload_failed_frame == player::state.frame_count) return tex.get();
+    if (pixels.empty()) {
+        dirty = false;  // nothing to upload
+        return tex.get();
+    }
     gfx::TextureDesc d;
     d.width = width;
     d.height = height;
@@ -144,7 +170,11 @@ gfx::Texture* Texture2D::gpu() {
     if (!tex || tex->desc.width != d.width || tex->desc.height != d.height || tex->desc.format != d.format ||
         tex->desc.mips != d.mips)
         tex = dev->create_texture(d, nullptr);
-    if (!tex) return nullptr;
+    if (!tex) {
+        upload_failed_frame = player::state.frame_count;
+        return nullptr;
+    }
+    dirty = false;
     if (pixels_have_mips) {
         size_t pos = 0;
         for (int m = 0; m < levels; m++) {

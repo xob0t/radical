@@ -48,7 +48,7 @@ Kill or rethink if milestone 2 needs far more engine than the census shows, or h
 ## Known risks
 
 - libil2cpp and Boehm on vitasdk: works on Vita3K (gate 1); console run and GC heap budget still open.
-- T2D's memory on the Vita: the 768 MB of atlases need a residency rule, and the 930 clips load at start.
+- T2D's memory on the Vita: the 768 MB of atlases need a residency rule, and the 930 clips load at start. The engine's side is texture substitution ([texture-pack.md](texture-pack.md)); T2D's repack is in t2d-radical.
 - DXBC-to-Cg translation fidelity.
 - The recovered IL's x64 artifacts on 32-bit ARM.
 - Behaving exactly like Unity, especially Animator, ParticleSystem and Physics2D for Huntdown.
