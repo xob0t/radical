@@ -199,10 +199,13 @@ struct FrameFigures {
     uint32_t preload_wasted = 0;     // prepared (or being prepared) and dropped undrawn
     uint32_t preload_cancelled = 0;  // queued and cancelled, or taken over by the main thread, before the worker read them
     double worker_seconds = 0;       // the worker's reading and checking, for the pages it finished in the frame
-    // Where the time went: reading the file, its SHA-256, and making the texels (LZ4 decode, RGBA
-    // 4444 expansion); on the main thread (part of main_load_seconds) and on the worker (worker_seconds).
-    double main_read_seconds = 0, main_hash_seconds = 0, main_decode_seconds = 0;
-    double worker_read_seconds = 0, worker_hash_seconds = 0, worker_decode_seconds = 0;
+    // Where the time went: opening a page's own file, checking its type and size and closing it (0
+    // for pages in a container, format 7), reading its stored bytes (the device's reads alone), their SHA-256, and making the texels (LZ4 decode, RGBA 4444 expansion); on the
+    // main thread (part of main_load_seconds) and on the worker (worker_seconds). worker_gated_seconds:
+    // the worker's reads held back while the main thread read (not in worker_seconds).
+    double main_open_seconds = 0, main_read_seconds = 0, main_hash_seconds = 0, main_decode_seconds = 0;
+    double worker_open_seconds = 0, worker_read_seconds = 0, worker_hash_seconds = 0, worker_decode_seconds = 0;
+    double worker_gated_seconds = 0;
     size_t prepared_bytes = 0;       // the loader's heap bytes at the frame's end (prepared, being read or uploaded, pooled)
 };
 FrameFigures take_frame();
@@ -235,6 +238,11 @@ struct Snapshot {
     uint64_t main_yields = 0, main_dropped = 0, main_drains = 0, pool_resized = 0;
     // Time spent making texels (LZ4 decode, RGBA 4444 expansion), on the main thread and the worker.
     double main_decode_seconds = 0, worker_decode_seconds = 0;
+    // Time spent opening pages' own files (none for pages in a container), on the main thread and the
+    // worker; the pieces of the worker's reads held back while the main thread read, and those reads.
+    double main_open_seconds = 0, worker_open_seconds = 0;
+    uint64_t worker_gated = 0, main_io = 0;
+    uint64_t main_io_waited = 0;  // of the main reads, ones that waited for a call the worker had in flight
     // LoadImages of bytes of a source's size, hashed to see whether they are that source (adopt).
     uint64_t source_hashes = 0;
     // Their TextAssets: found by hint, by comparing bytes, hints whose TextAsset wasn't the source,

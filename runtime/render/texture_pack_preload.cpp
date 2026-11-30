@@ -39,7 +39,7 @@ bool lz4_decode_exact(const uint8_t* in, size_t in_size, uint8_t* out, size_t ou
 }
 
 ReadResult read_page(const PackFolder& folder, const PreloadPage& pg, std::vector<uint8_t>& texels,
-                     std::vector<uint8_t>& packed, std::string& why, PageTimes& times) {
+                     std::vector<uint8_t>& packed, std::string& why, PageTimes& times, const ReadGate* gate) {
     times = PageTimes();
     const size_t need = pg.texel_bytes();
     // The texels' buffer first: with no memory for it, nothing is read.
@@ -50,18 +50,22 @@ ReadResult read_page(const PackFolder& folder, const PreloadPage& pg, std::vecto
         return ReadResult::NoMemory;
     }
     // A regular file right in the pack's folder, of the manifest's size, checked on the handle it is
-    // read from (texture_pack_file.h). Uncompressed, it is read into the texels' buffer.
+    // read from, or the page's range of its container (texture_pack_file.h). Uncompressed, it is read
+    // into the texels' buffer.
     std::vector<uint8_t>& file = pg.lz4 ? packed : texels;
-    double t0 = now_seconds();
-    const ReadResult rr = folder.read(pg.file, pg.stored, true, file, why);
-    times.read = now_seconds() - t0;
+    ReadTimes rt;
+    const ReadResult rr = pg.container >= 0 ? folder.read_at(pg.container, pg.offset, pg.stored, file, why, gate, &rt)
+                                            : folder.read(pg.file, pg.stored, true, file, why, gate, &rt);
+    times.open = rt.open;
+    times.read = rt.read;
+    times.gated = rt.gated;
     if (rr != ReadResult::Ok) {
         texels.clear();
         return rr;
     }
-    // The file's own bytes match the manifest before anything decodes them.
+    // The stored bytes match the manifest before anything decodes them.
     uint8_t digest[32];
-    t0 = now_seconds();
+    double t0 = now_seconds();
     sha256(file.data(), file.size(), digest);
     times.hash = now_seconds() - t0;
     if (std::memcmp(digest, pg.sha256, 32) != 0) {
@@ -138,6 +142,7 @@ void Prepared::reset() {
 // --- Preloader -------------------------------------------------------------------------------
 
 Preloader::Preloader(const PackFolder& folder, std::vector<PreloadPage> pages, size_t cap) : folder_(folder), cap_(cap) {
+    gate_.owner = this;
     slots_.resize(pages.size());
     for (size_t i = 0; i < pages.size(); i++) slots_[i].page = std::move(pages[i]);
     queue_.reserve(slots_.size());
@@ -160,12 +165,14 @@ void Preloader::stop() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
+        main_io_ = false;
         c_.cancelled += queue_.size();
         for (int q : queue_) slots_[size_t(q)].state = State::Idle;
         queue_.clear();
         if (working_ >= 0) drop_working_ = true;
     }
     work_cv_.notify_all();
+    io_cv_.notify_all();
     thread_.join();
     std::lock_guard<std::mutex> lk(mu_);
     while (!ready_.empty()) drop(ready_.back());
@@ -327,6 +334,64 @@ void Preloader::end_main_read() {
     work_cv_.notify_one();  // room for the worker's next read
 }
 
+void Preloader::begin_main_io() {
+    std::unique_lock<std::mutex> lk(mu_);
+    main_io_ = true;
+    c_.main_io++;
+    // From now the worker starts no call (Gate::enter). One it started before, perhaps preempted
+    // between the gate and the device, is waited for: it is one piece of a read, or one open or
+    // close, and it takes no lock until it leaves, so the wait is bounded by that call.
+    if (!yield_ || !worker_io_) return;
+    const double t0 = now_seconds();
+    io_cv_.wait(lk, [&] { return !yield_ || !worker_io_; });
+    c_.main_io_waited++;
+    c_.main_io_wait_seconds += now_seconds() - t0;
+}
+
+void Preloader::end_main_io() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        main_io_ = false;
+    }
+    io_cv_.notify_all();
+}
+
+void Preloader::set_yield(bool on) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        yield_ = on;
+    }
+    io_cv_.notify_all();
+}
+
+void Preloader::Gate::enter() const {
+    Preloader& p = *owner;
+    void (*hook)() = nullptr;
+    {
+        std::unique_lock<std::mutex> lk(p.mu_);
+        if (p.yield_ && p.main_io_ && !p.stop_) {
+            const double t0 = now_seconds();
+            p.io_cv_.wait(lk, [&] { return !p.yield_ || !p.main_io_ || p.stop_; });
+            p.c_.worker_gated++;
+            p.c_.worker_gated_seconds += now_seconds() - t0;
+        }
+        // Under the lock begin_main_io checks: from here until leave() the main thread knows a call
+        // of the worker's is in flight.
+        p.worker_io_ = true;
+        hook = p.test_io_hook_;
+    }
+    if (hook) hook();
+}
+
+void Preloader::Gate::leave() const {
+    Preloader& p = *owner;
+    {
+        std::lock_guard<std::mutex> lk(p.mu_);
+        p.worker_io_ = false;
+    }
+    p.io_cv_.notify_all();
+}
+
 bool Preloader::enqueue(int page, uint64_t serial) {
     if (page < 0 || size_t(page) >= slots_.size()) return false;
     Slot& s = slots_[size_t(page)];
@@ -480,6 +545,11 @@ void Preloader::set_test_publish_hook(void (*hook)(bool before)) {
     test_publish_hook_ = hook;
 }
 
+void Preloader::set_test_io_hook(void (*hook)()) {
+    std::lock_guard<std::mutex> lk(mu_);
+    test_io_hook_ = hook;
+}
+
 void Preloader::run() {
     std::unique_lock<std::mutex> lk(mu_);
     for (;;) {
@@ -525,7 +595,7 @@ void Preloader::run() {
             // freed once they are decoded. The same read, checks and decode as the main thread's.
             std::vector<uint8_t> packed;
             try {
-                ok = read_page(folder_, pg, buf, packed, why, times) == ReadResult::Ok;
+                ok = read_page(folder_, pg, buf, packed, why, times, &gate_) == ReadResult::Ok;
             } catch (const std::bad_alloc&) {
                 ok = false;
             }
@@ -537,6 +607,7 @@ void Preloader::run() {
         c_.held -= extra;  // the compressed bytes are freed
         c_.worker_seconds += times.total();
         c_.worker_read_seconds += times.read;
+        c_.worker_open_seconds += times.open;
         c_.worker_hash_seconds += times.hash;
         c_.worker_decode_seconds += times.decode;
         working_ = -1;

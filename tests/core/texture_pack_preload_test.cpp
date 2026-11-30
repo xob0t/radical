@@ -16,6 +16,15 @@
 // hand-made bad blocks and 20,000 randomly damaged ones; read_page refusing a damaged file by its
 // SHA-256 before decoding, a truncated one by its size, and blocks that decode to another size than
 // the manifest's; and the cap counting the compressed bytes until they are decoded.
+//
+// And containers (manifest format 7): pages read at their offsets in one file opened once, in
+// another order than their indices, uncompressed and LZ4; a damaged byte refused by that page's
+// SHA-256 alone; a range past the end refused; the worker reading from the container; and the gate:
+// while the main thread reads (begin_main_io) the worker starts no piece of a read, and goes on
+// once it ends; with yielding off it reads regardless. And the race of radical#39's review: a worker
+// that passed the gate and was preempted before its read reached the device (held in the test's I/O
+// hook) has its call in flight; begin_main_io waits for that call alone and returns before the
+// worker's next piece, which waits at the gate until end_main_io; with yielding off it doesn't wait.
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -479,6 +488,209 @@ void lz4_cases(const PackFolder& folder) {
 
 }  // namespace
 
+#ifdef _WIN32
+// The I/O hook: counts the worker's calls through its gate, and while g_io_block is set holds the
+// worker inside one, as if it were preempted between the gate and the device.
+std::atomic<int> g_io_calls{0};
+std::atomic<bool> g_io_block{false};
+std::atomic<bool> g_io_inside{false};
+void io_hook() {
+    g_io_calls++;
+    if (!g_io_block.load()) return;
+    g_io_inside = true;
+    while (g_io_block.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    g_io_inside = false;
+}
+
+// The main thread starts reading while the worker is inside a call.
+void gate_race_cases() {
+    // One page of three pieces, in a container.
+    const size_t kBig = 3 * kReadChunk;
+    const std::vector<uint8_t> big = page_bytes(7, kBig);
+    write_page("race.bin", big);
+    PackFolder folder;
+    std::string why;
+    expect(folder.open(g_dir, why) && folder.open_container("race.bin", big.size(), why) == 0, "race: the container opens");
+    std::vector<PreloadPage> t(1);
+    t[0].file = "race.bin";
+    t[0].container = 0;
+    t[0].bytes = t[0].stored = uint32_t(kBig);
+    sha256(big.data(), big.size(), t[0].sha256);
+    {
+        Preloader pl(folder, t, 2 * kBig);
+        pl.set_test_io_hook(io_hook);
+        g_io_calls = 0;
+        g_io_block = true;
+        pl.start();
+        pl.enqueue(0, 0);
+        expect(eventually([&] { return g_io_inside.load(); }), "race: the worker is inside its first call, past the gate");
+        std::atomic<bool> begun{false};
+        std::thread main([&] {
+            pl.begin_main_io();
+            begun = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        expect(!begun.load(), "race: begin_main_io waits for the call the worker has in flight");
+        g_io_block = false;
+        main.join();
+        expect(begun.load() && g_io_calls.load() == 1, "race: ... and returns once that one call is done, before any other");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        Preloader::Counters k = pl.counters();
+        expect(g_io_calls.load() == 1 && k.prepared == 0 && !pl.idle(),
+               "race: while the main thread reads, the worker's next piece waits at the gate (" +
+                   std::to_string(g_io_calls.load()) + " calls)");
+        expect(k.main_io_waited == 1 && k.main_io_wait_seconds > 0.2 && k.main_io_wait_seconds < 5,
+               "race: counted: 1 main read waited " + std::to_string(k.main_io_wait_seconds) + " s for the worker's call");
+        pl.end_main_io();
+        expect(eventually([&] { return pl.counters().prepared == 1; }) && g_io_calls.load() == 3,
+               "race: then the worker reads its other two pieces and the page is prepared");
+        k = pl.counters();
+        expect(k.worker_gated == 1 && k.worker_gated_seconds > 0.2,
+               "race: counted: its second piece held back " + std::to_string(k.worker_gated_seconds) + " s");
+        Prepared out;
+        expect(pl.take(0, out) == Preloader::Take::Prepared && out.size() == kBig &&
+                   std::memcmp(out.data(), big.data(), kBig) == 0,
+               "race: ... its own bytes");
+        out.reset();
+
+        // Yielding off: the main thread doesn't wait for the worker's call.
+        pl.set_yield(false);
+        g_io_calls = 0;
+        g_io_block = true;
+        pl.enqueue(0, 0);
+        expect(eventually([&] { return g_io_inside.load(); }), "race: yielding off, the worker is inside a call");
+        pl.begin_main_io();
+        expect(g_io_inside.load(), "race: ... and begin_main_io returns while it is");
+        g_io_block = false;
+        expect(eventually([&] { return pl.counters().prepared == 2; }), "race: ... and the worker reads on regardless");
+        pl.end_main_io();
+        expect(pl.counters().main_io_waited == 1, "race: only the first main read waited");
+
+        // Stopping while the worker is inside a call, the main thread reading: no deadlock.
+        pl.set_yield(true);
+        g_io_block = true;
+        pl.take(0, out);
+        out.reset();
+        pl.enqueue(0, 0);
+        expect(eventually([&] { return g_io_inside.load(); }), "race: the worker is inside a call again");
+        std::thread release([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            g_io_block = false;
+        });
+        pl.begin_main_io();
+        pl.stop();
+        release.join();
+        expect(!g_io_inside.load(), "race: stopping after the call ends joins the worker");
+    }
+    folder.close();
+    DeleteFileA((g_dir + "\race.bin").c_str());
+}
+
+void container_cases() {
+    constexpr size_t kPage = 64 * 1024;
+    // Four uncompressed pages and an LZ4 one in one file, laid out 3, 2, 1, 0, then the LZ4 page.
+    std::vector<PreloadPage> t(5);
+    std::vector<uint8_t> box;
+    for (int i = 3; i >= 0; i--) {
+        PreloadPage& pg = t[size_t(i)];
+        const std::vector<uint8_t> b = page_bytes(i, kPage);
+        pg.file = "box.bin";
+        pg.container = 0;
+        pg.offset = box.size();
+        pg.bytes = pg.stored = uint32_t(kPage);
+        sha256(b.data(), b.size(), pg.sha256);
+        box.insert(box.end(), b.begin(), b.end());
+    }
+    const std::vector<uint8_t> raw = padded_bytes(4, kPage), block = lz4_compress(raw);
+    PreloadPage& z = t[4];
+    z.file = "box.bin";
+    z.container = 0;
+    z.offset = box.size();
+    z.bytes = uint32_t(raw.size());
+    z.stored = uint32_t(block.size());
+    z.lz4 = true;
+    sha256(block.data(), block.size(), z.sha256);
+    box.insert(box.end(), block.begin(), block.end());
+    write_page("box.bin", box);
+    std::vector<uint8_t> bad = box;
+    bad[size_t(t[2].offset) + 100] ^= 1;  // page 2's bytes
+    write_page("box-bad.bin", bad);
+
+    PackFolder folder;
+    std::string why;
+    folder.open(g_dir, why);
+    const int c = folder.open_container("box.bin", box.size(), why);
+    const int d = folder.open_container("box-bad.bin", bad.size(), why);
+    expect(c == 0 && d == 1, "opens two containers");
+    std::vector<uint8_t> texels, packed;
+    PageTimes times;
+    bool all = true;
+    for (int i = 0; i < 4; i++)
+        all = all && read_page(folder, t[size_t(i)], texels, packed, why, times) == ReadResult::Ok && texels == page_bytes(i, kPage) &&
+              times.open == 0;
+    expect(all, "read_page: each page at its offset in the container, in another order than their indices, with no open");
+    expect(read_page(folder, z, texels, packed, why, times) == ReadResult::Ok && texels == raw && times.decode > 0,
+           "read_page: an LZ4 page in the container, decoded");
+    std::vector<PreloadPage> damaged = t;
+    for (PreloadPage& pg : damaged) pg.container = 1;
+    bool refused = read_page(folder, damaged[2], texels, packed, why, times) == ReadResult::Invalid && why.find("SHA-256") != std::string::npos;
+    expect(refused, "read_page: a flipped byte in a container fails its page's SHA-256 (" + why + ")");
+    expect(read_page(folder, damaged[1], texels, packed, why, times) == ReadResult::Ok && texels == page_bytes(1, kPage) &&
+               read_page(folder, damaged[3], texels, packed, why, times) == ReadResult::Ok,
+           "... and only that page: its neighbours on both sides read");
+    PreloadPage past = t[4];
+    past.offset = box.size() - 10;
+    refused = read_page(folder, past, texels, packed, why, times) == ReadResult::Invalid && texels.empty() &&
+              why.find("past") != std::string::npos;
+    expect(refused, "read_page: a range past the container's end is refused (" + why + ")");
+    PreloadPage none = t[0];
+    none.container = 2;
+    expect(read_page(folder, none, texels, packed, why, times) == ReadResult::Invalid, "read_page: a container that isn't open is refused");
+
+    // The worker reads from the container too.
+    {
+        Preloader pl(folder, t, 8 * kPage);
+        pl.start();
+        for (int i = 0; i < 5; i++) pl.enqueue(i, 0);
+        expect(eventually([&] { return pl.counters().prepared == 5; }), "the worker reads five pages from the container");
+        bool own = true;
+        for (int i = 0; i < 5; i++) {
+            Prepared out;
+            own = own && pl.take(i, out) == Preloader::Take::Prepared && taken(out) == (i < 4 ? page_bytes(i, kPage) : raw);
+        }
+        expect(own, "... each its own bytes");
+    }
+    // The gate: while the main thread reads, the worker starts no piece of a read.
+    {
+        Preloader pl(folder, t, 8 * kPage);
+        pl.start();
+        pl.begin_main_io();
+        pl.enqueue(0, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        expect(pl.counters().prepared == 0 && !pl.idle(), "while the main thread reads, the worker holds its read");
+        pl.end_main_io();
+        expect(eventually([&] { return pl.counters().prepared == 1; }), "... and reads once the main read ends");
+        const Preloader::Counters k = pl.counters();
+        expect(k.worker_gated == 1 && k.worker_gated_seconds > 0.2 && k.main_io == 1,
+               "... counted: 1 piece held back for " + std::to_string(k.worker_gated_seconds) + " s");
+        pl.set_yield(false);
+        pl.begin_main_io();
+        pl.enqueue(1, 0);
+        expect(eventually([&] { return pl.counters().prepared == 2; }), "with yielding off, the worker reads while the main thread does");
+        pl.end_main_io();
+        pl.set_yield(true);
+        pl.begin_main_io();
+        pl.enqueue(2, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        pl.stop();  // a worker held at the gate stops
+        expect(pl.counters().prepared == 2, "stopping lets go of a worker held at the gate");
+    }
+    folder.close();
+    DeleteFileA((g_dir + "\\box.bin").c_str());
+    DeleteFileA((g_dir + "\\box-bad.bin").c_str());
+}
+#endif
+
 int main() {
     g_main_id = std::this_thread::get_id();
 #ifdef _WIN32
@@ -831,6 +1043,9 @@ int main() {
     }
     // LZ4 pages (manifest format 5): the decoder's bounds, read_page's checks, and the cap.
     lz4_cases(folder);
+    // Containers (manifest format 7), and the gate.
+    container_cases();
+    gate_race_cases();
     folder.close();
     for (int i = 0; i < kPages; i++) DeleteFileA((g_dir + "\\p" + std::to_string(i) + ".bin").c_str());
     RemoveDirectoryA(g_dir.c_str());

@@ -46,8 +46,15 @@
 //   tp_main_read_ms, tp_main_hash_ms, tp_main_decode_ms, tp_worker_read_ms, tp_worker_hash_ms,
 //   tp_worker_decode_ms                 where the page reads' time went, on the main thread (part of
 //                                       tp_main_load_ms) and on the worker (tp_worker_ms): reading
-//                                       the file, its SHA-256, and making the texels (LZ4 decode,
-//                                       RGBA 4444 expansion)
+//                                       the stored bytes (since manifest format 7, the device's reads
+//                                       alone, the same for a page's own file and a container), their
+//                                       SHA-256, and making the texels (LZ4 decode, RGBA 4444 expansion)
+//   tp_main_open_ms, tp_worker_open_ms  opening a page's own file, checking its type and size, and
+//                                       closing it (formats 3 to 6; 0 for pages in a container), on
+//                                       each thread; with tp_*_read_ms (and the buffer's allocation),
+//                                       what tp_*_read_ms alone was before format 7
+//   tp_worker_gated_ms                  the worker's reads held back while the main thread read (not
+//                                       in tp_worker_ms)
 //   host_ms                             the time taken by the host's columns, after the frame's
 //                                       work and not in work_ms (the Vita's include kernel queries)
 //   then the host's own columns (set_host_columns; the Vita's heaps).

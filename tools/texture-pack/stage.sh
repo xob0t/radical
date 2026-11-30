@@ -8,8 +8,9 @@
 #   bash tools/texture-pack/stage.sh <manifest> [--all]
 #   bash tools/texture-pack/stage.sh --clear       # no pack requested: the probe runs its synthetic cases only
 #
-# By default only the manifest and the pages the probe draws: source 0's. --all copies every page. Take green's
-# shared lock first (rubinite-vita's docs/console-queue.md).
+# By default only the manifest and the files the probe needs (manifest.py probe-pages): from format 7 every container,
+# since the engine opens them all with the pack; before, source 0's pages. --all copies every file. Take green's shared
+# lock first (rubinite-vita's docs/console-queue.md).
 set -euo pipefail
 MANIFEST=
 ALL=

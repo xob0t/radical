@@ -62,8 +62,11 @@ def read(path):
     return rows
 
 
-SPLIT = ('tp_main_read_ms', 'tp_main_hash_ms', 'tp_main_decode_ms', 'tp_worker_read_ms', 'tp_worker_hash_ms',
-         'tp_worker_decode_ms')
+# tp_*_open_ms (since texture pack manifest format 7's change): opening a page's own file, checking it and closing it,
+# 0 for pages in a container; tp_*_read_ms is the device's reads alone. Before, tp_*_read_ms included all of it.
+# tp_worker_gated_ms: the worker's reads held back while the main thread read.
+SPLIT = ('tp_main_open_ms', 'tp_main_read_ms', 'tp_main_hash_ms', 'tp_main_decode_ms', 'tp_worker_open_ms',
+         'tp_worker_read_ms', 'tp_worker_hash_ms', 'tp_worker_decode_ms', 'tp_worker_gated_ms')
 
 
 def summarize(rows, first, last):
@@ -162,9 +165,11 @@ def main(argv=None):
                      f"({s['tp_worker_ms']:.0f} ms), {s['tp_preload_wasted']:.0f} wasted, at most "
                      f"{s['tp_prepared_max']:.1f} MiB prepared")
         if s['split']:
-            ahead += (f"; main thread {s['tp_main_read_ms']:.0f} ms reading, {s['tp_main_hash_ms']:.0f} ms SHA-256, "
-                      f"{s['tp_main_decode_ms']:.0f} ms decoding; worker {s['tp_worker_read_ms']:.0f} ms reading, "
-                      f"{s['tp_worker_hash_ms']:.0f} ms SHA-256, {s['tp_worker_decode_ms']:.0f} ms decoding")
+            ahead += (f"; main thread {s['tp_main_open_ms']:.0f} ms opening files, {s['tp_main_read_ms']:.0f} ms reading, "
+                      f"{s['tp_main_hash_ms']:.0f} ms SHA-256, {s['tp_main_decode_ms']:.0f} ms decoding; worker "
+                      f"{s['tp_worker_open_ms']:.0f} ms opening files, {s['tp_worker_read_ms']:.0f} ms reading, "
+                      f"{s['tp_worker_hash_ms']:.0f} ms SHA-256, {s['tp_worker_decode_ms']:.0f} ms decoding, "
+                      f"{s['tp_worker_gated_ms']:.0f} ms held back while the main thread read")
         gc = ''
         if s['gc']:
             gc = (f"; GC: {s['gc_collections']:.0f} collections in {s['gc_frames']} frames, {s['gc_ms']:.1f} ms "
