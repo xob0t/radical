@@ -255,6 +255,8 @@ public:
     // padding and allocation granules included), and what an existing texture took.
     virtual size_t texture_memory_for(const TextureDesc& d) { return image_size(d.format, d.width, d.height); }
     virtual size_t texture_memory(const Texture* t) { return t ? texture_memory_for(t->desc) : 0; }
+    // The largest texture side create_texture accepts (D3D11: 16384; sceGxm: 4096).
+    virtual int max_texture_side() const { return 16384; }
     // Whether `t` is bound to a texture slot now (for the probes).
     virtual bool texture_bound(const Texture* t) { return false; }
     // A platform program blob (DXBC for D3D11, GXP for sceGxm) and the names behind its slots
@@ -310,6 +312,10 @@ void set_window_size(int width, int height);
 void set_window_title(const char* title);
 // The device if it was created already; never creates it.
 Device* existing_device();
+// For the probes: the next n create_texture calls fail as if the device had no memory for them
+// (every backend checks take_injected_texture_failure() first). 0 turns it off.
+void inject_texture_failures(int n);
+bool take_injected_texture_failure();
 // RADICAL_WINDOW: "normal" (shown and activated), "noactivate" (shown behind other windows,
 // never focused) or "hidden" (never shown; rendering and readback still work). Always "normal"
 // on the Vita, whose display is always shown.

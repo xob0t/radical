@@ -34,6 +34,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/mesh.cpp
   runtime/render/probe.cpp
   runtime/render/program_source.cpp
+  runtime/render/vita_programs.cpp
   runtime/render/properties.cpp
   runtime/render/renderer.cpp
   runtime/render/shader.cpp
@@ -56,6 +57,5 @@ elseif(VITA)
   target_sources(radical_runtime PRIVATE
     runtime/gfx/gxm/device_gxm.cpp
     runtime/gfx/gxm/shader_compiler.cpp
-    runtime/render/vita_programs.cpp
   )
 endif()

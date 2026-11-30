@@ -43,6 +43,9 @@ public:
     gfx::Format pixel_format = gfx::Format::RGBA8;
     bool pixels_have_mips = false;  // loaded data: every mip; run-time pixels: mip 0 only
     bool dirty = true;
+    // The frame (player::state.frame_count) in which the device texture last couldn't be made: it is
+    // tried again from the next frame, not at every use of this one.
+    int64_t upload_failed_frame = INT64_MIN;
     std::unique_ptr<gfx::Texture> tex;
     // A texture from a serialized file: its pixels are read on first use.
     serialize::ObjectHandle source;

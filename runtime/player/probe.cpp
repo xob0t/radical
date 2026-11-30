@@ -1121,7 +1121,9 @@ void probe_texture_pack() {
 
 // The game's shader programs, by SHA-256 (render/shader.h): what a texture pack's pass declarations
 // name (render/texture_pack_manifest.h). Writes programs.tsv in the run folder: shader, pass,
-// keywords, vertex SHA-256, fragment SHA-256, one line per pair of variants with the same keywords.
+// keywords, vertex SHA-256, fragment SHA-256 (the DXBC), and the Cg digests of the programs GXM runs
+// for them (render/program_source.h; empty with no Cg port), one line per pair of variants with
+// the same keywords.
 // RADICAL_PROGRAMS_SHADERS=<name>,<name> lists only those shaders.
 void probe_programs() {
     std::vector<std::string> only;
@@ -1145,7 +1147,7 @@ void probe_programs() {
         check(false, "programs: programs.tsv can't be written");
         return;
     }
-    std::fprintf(out, "shader\tpass\tkeywords\tvertex_sha256\tfragment_sha256\n");
+    std::fprintf(out, "shader\tpass\tkeywords\tvertex_sha256\tfragment_sha256\tvertex_cg_sha256\tfragment_cg_sha256\n");
     int lines = 0, missing = 0;
     for (const std::string& n : names) {
         if (!only.empty() && std::find(only.begin(), only.end(), n) == only.end()) continue;
@@ -1164,8 +1166,10 @@ void probe_programs() {
                     std::string kw;
                     for (uint16_t k : vs.keywords)
                         if (k < sd.keyword_names.size()) kw += (kw.empty() ? "" : " ") + sd.keyword_names[k];
-                    std::fprintf(out, "%s\t%zu\t%s\t%s\t%s\n", n.c_str(), pi, kw.c_str(), hex(vs.sha256, 32).c_str(),
-                                 hex(ps.sha256, 32).c_str());
+                    // The Cg digests: the programs GXM runs instead (empty for a pass with no Cg port).
+                    std::fprintf(out, "%s\t%zu\t%s\t%s\t%s\t%s\t%s\n", n.c_str(), pi, kw.c_str(), hex(vs.sha256, 32).c_str(),
+                                 hex(ps.sha256, 32).c_str(), vs.has_cg ? hex(vs.cg_sha256, 32).c_str() : "",
+                                 ps.has_cg ? hex(ps.cg_sha256, 32).c_str() : "");
                     lines++;
                 }
         }

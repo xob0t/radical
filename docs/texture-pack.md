@@ -4,16 +4,21 @@ Some games decode big texture atlases at start and keep them. A few 4096² PNGs 
 
 ## What the port gives the engine
 
-The port gives a **texture pack**: one manifest and the page files next to it. The manifest is format 2 of `runtime/render/texture_pack_manifest.h`. It holds:
+The port gives a **texture pack**: one manifest and the page files next to it. The manifest is format 3 of `runtime/render/texture_pack_manifest.h`. It holds:
 
 - Each **source** texture it replaces. A source is identified by the SHA-256 and size of the encoded bytes the game hands to `ImageConversion.LoadImage`. The record also gives the size the source decodes to (powers of two), and what its pages' borders hold past the source's edge (`Edge`: nothing, Clamp's texels or Repeat's).
 - Each source's **frames**: a rect in the source, the page that holds it, and a **border**, the number of texels of the source's own neighbours the page holds around the rect.
-- Each **page**: its file name (next to the manifest), its size (powers of two), its texel format, its byte count and its SHA-256.
-- The **passes** the port declares, each by the SHA-256 of the game's own vertex and fragment programs (DXBC on PC). A declaration says one or both of:
-  - `kSamplesUV0`: the fragment program reads `_MainTex` only by sampling it once, with `_MainTex`'s own sampler, at the vertex program's TEXCOORD0. That coordinate is the mesh's uv0 as it is, or uv0 through `_MainTex_ST`, which the engine requires to be the identity. The output depends on `_MainTex` only through that sample.
+- Each **page**: its file name (next to the manifest), its size (powers of two, at most 4096, which every backend can make), its texel format, its byte count and its SHA-256.
+- The **passes** the port declares. Each names the game's own vertex and fragment programs by SHA-256 (DXBC), and the Cg programs Radical runs for them on GXM by their **Cg digests** (all zero: not declared for GXM). A declaration says one or both of:
+  - `kSamplesUV0`, which covers every use of `_MainTex` and of the mesh's uv0 in the pass:
+    - the fragment program reads `_MainTex` only by sampling it once, with `_MainTex`'s own sampler, at an interpolant the vertex program writes from its TEXCOORD0 input. That is the mesh's uv0 as it is, or uv0 through `_MainTex_ST`, which the engine requires the GPU to get as (1, 1, 0, 0);
+    - uv0 reaches nothing else: no other output of the vertex program (position, colour, another interpolant) depends on it, the fragment program uses that interpolant only for that sample, and no other texture is sampled at it;
+    - the output depends on `_MainTex` only through that sample.
   - `kZeroIndependent`: the output doesn't depend on `_MainTex` while the named property is 0 in the given components.
 
-  `radical --probe programs` lists a game's programs by SHA-256 (`programs.tsv` in the run folder; `RADICAL_PROGRAMS_SHADERS=<name>,...` narrows it).
+  `radical --probe programs` lists a game's programs (`programs.tsv` in the run folder; `RADICAL_PROGRAMS_SHADERS=<name>,...` narrows it): the DXBC's SHA-256 and the Cg digests, on every target.
+
+**Why the Cg digests.** On the Vita no DXBC runs. Each pass runs a Cg port from `runtime/render/vita_programs.cpp`, chosen by shader name and pass, compiled with the variant's keywords and `HAS_<name>` defines from the reflection data (`render/program_source.cpp`). A port that samples differently from the game's program would still match a declaration made for the DXBC. So a declaration names, beside the DXBC, the program GXM actually runs: `cg_program_digest` is SHA-256 of a schema tag, the stage's profile, SceShaccCg's compile options (`kCgCompileOptions`; the compiler refuses to compile if its own options differ), the port's source, the defines, and the binding layout (every constant's name, slot, offset and size, and every texture's name, slot and sampler slot). That is everything the console's compiler is given and everything the renderer binds by. The other choice, a table in Radical of which built-in Cg ports are equivalent to which DXBC programs, would have Radical vouch for a game's programs, and its table would name them. With the digest, the port makes the claim about both programs, as it does for the DXBC, and any change to a port, its defines or its bindings changes the digest. Old declarations then stop matching, and the draws decode their source until the port checks the new program and pins it. The digest is computed on every target from the same inputs, so the port's build reads it on PC. On PC the DXBC is what runs, and the Cg digests aren't consulted.
 
 **Why pages are tori.** A frame is in its page at its place in the source modulo the page's size, `(x mod page width, y mod page height)`, and the page is sampled with Repeat. Page sides divide source sides, so a source UV `u` is `u × (source width / page width)` in the page, and that factor is a power of two. Multiplying a float by a power of two is exact. The GPU's interpolation and texel addressing are linear, so they give the page coordinate the same bits the source coordinate gets, scaled. The page draw therefore reads the very texels the source draw would, with the very bilinear weights, at any scale, rotation or flip. An earlier layout put frames anywhere and moved UVs by an offset. There, the page and the source rounded sample positions differently near texel edges, and 47 of 48 scaled or rotated comparisons on T2D's pack differed, by up to 255 in a channel. Of the differing pixels in pack 0's ×1.37 run, 193 of 200 read a neighbouring texel and 7 read the padding. The border covers samples whose filter footprint reaches just past a frame: point sampling a texel's width, bilinear half of one.
 
@@ -23,14 +28,15 @@ Page texels are in the layout the device uploads as it is, with rows running bot
 - **RGBA8:** bytes R G B A. Exact.
 
 The parser checks every count against what is left of the file, and against caps, before it allocates anything for it. The caps are 4,096 sources, 65,535 pages, 1,024 passes and 2 Mi frames, plus the size of the frame index it will build (cells and entries). It refuses:
-- zero sizes, and sides that aren't powers of two;
+- zero sizes, sides that aren't powers of two, pages over 4096 (so no page read takes more than 64 MiB) and sources over 16384;
 - page names that aren't plain file names;
 - frames outside their source, or bigger than their page;
 - pages bigger than a source with frames in them;
 - borders over 16;
 - unknown kinds, masks or property names in pass declarations;
 - two sources with one digest, two declarations of one pair of programs;
-- trailing bytes.
+- trailing bytes;
+- format 2, whose declarations had no Cg digests and a weaker `kSamplesUV0`.
 
 The tests are in `tests/core/texture_pack_manifest_test.cpp`.
 
@@ -57,14 +63,22 @@ All of it is in `runtime/render/texture_pack.{h,cpp}`, with the draw-side rules 
 
 Whether a pass samples `_MainTex` at the mesh's UVs can't be shown in general from its programs or from test draws. A pass may sample elsewhere for other uniforms, vertex colours, textures or matrices than a test used, and a draw that seems not to depend on the texture at one value may depend on it at another. So nothing is decided by drawing: the port, which knows its shaders, declares them. A mesh draw whose `_MainTex` is a stand-in goes to a page when, for every pass the draw runs that binds the stand-in:
 
-1. **The reflection data agrees.** The pass binds the stand-in only as `_MainTex`, in the fragment program, which has no inline samplers. It doesn't read `_MainTex_TexelSize`, and if it reads `_MainTex_ST`, that is (1, 1, 0, 0).
-2. **The port declared the pass `kSamplesUV0`**, by the SHA-256 of the variant's two programs.
+1. **The reflection data agrees.**
+   - The pass binds the stand-in only as `_MainTex`, in the fragment program, which has no inline samplers.
+   - `_MainTex` has a sampler register of its own: no other binding of the program shares it, or shares its texture register. The sampler set last for a shared register would be the other binding's, and on D3D11 the page would then be read with another texture's filter and wrap.
+   - Neither program reads `_MainTex_TexelSize`.
+   - Every `_MainTex_ST` the programs read is (1, 1, 0, 0) as the GPU gets it. The check writes the constant with the code that fills the constant buffers at submission, so it resolves it the same way. An explicit `_MainTex_ST` in a MaterialPropertyBlock, the material or the globals wins over the texture's own scale and offset, there as here. A declared `kZeroIndependent` property is read the same way.
+2. **The port declared the pass `kSamplesUV0`**, by the SHA-256 of the variant's two programs. On GXM the declaration must also name, by their Cg digests, the two Cg programs that run for them.
 3. **The mapping** (`texture_pack::map`) finds a frame for the draw:
    - It reads the UVs of the vertices the drawn submeshes use. Every sample interpolates them with weights in 0..1, so the samples lie within their bounds.
    - It finds the texels the stand-in's sampler can reach there. Point sampling reaches `floor(p)`; bilinear reaches `floor(p − ½)` and the next one, with a margin of 1/64 texel for the GPU's sub-texel rounding. With Repeat, the bounds' centre is first moved into 0..1 by whole units.
    - Those texels must lie in one frame and its border. Past the source's edge they must also be what the border holds there: Repeat's texels with `kEdgeRepeat`, Clamp's with `kEdgeClamp`.
    - The stand-in must have no mips (pages have none), and no anisotropy beyond point sampling.
-4. The draw then uses a **copy of the mesh** whose UVs are scaled into the page, and binds the page for `_MainTex` with the stand-in's filter and Repeat. The draw's properties are not changed, so values derived from the texture (`_MainTex_TexelSize`) stay the original's.
+   - uv0 must be float or half, with two to four components.
+4. The draw then uses a **copy of the mesh** whose uv0 is scaled into the page, and binds the page for `_MainTex` with the stand-in's filter and Repeat.
+   - Only the passes that bind `_MainTex` draw the copy. Every other pass of the draw draws the mesh as it is, so a pass that reads uv0 for another texture, or for anything else, sees the mesh's own values. Within a declared pass, `kSamplesUV0` says uv0 reaches nothing but the `_MainTex` sample.
+   - The copy keeps every other component of uv0 (z and w) and every other channel as it is. Half components are copied as floats, which hold the same values.
+   - The draw's properties are not changed, so values derived from the texture (`_MainTex_TexelSize`) stay the original's.
 
 A draw that can't go to a page has two ways out:
 
@@ -79,15 +93,23 @@ A draw that can't go to a page has two ways out:
 
 ### Pages and the budget
 
-- A page is read at its first draw. It must be a regular file right in the pack's folder: a symbolic link, a junction or another reparse point, a folder or a device is refused without following it. Its type and size are checked on the open handle it is then read from, before anything is read or hashed. Its SHA-256 is checked against the manifest every time it is read, before it is used, and then it is uploaded.
-- A page that is missing or damaged is never used: its draws fall back to the source mesh and the source texture (materialized). A page the device has no memory for is not damaged. Everything that may go is freed, and the page is tried once more. If that fails, this draw falls back, and the page is tried again at its next draw. The exception is when nothing else held memory, in which case trying again can't help.
+- **The pack's folder is pinned.** `open` opens the manifest's folder once, and the manifest and every page are read through it (`render/texture_pack_file.h`, `PackFolder`). The path isn't looked up again while the pack is open.
+  - On Windows the folder's handle is opened without `FILE_SHARE_DELETE`, so the folder can't be renamed or removed while it is open. Each file is opened relative to the handle (`NtCreateFile` with `RootDirectory`).
+  - POSIX hosts use `openat` relative to the folder's descriptor.
+  - The Vita has no relative opens and no links: files are opened by the folder's path.
+- A page is read at its first draw. It must be a regular file right in the pack's folder: a symbolic link, a junction or another reparse point, a folder or a device is refused without following it. Its type and size are checked on the open handle (on the Vita, `sceIoGetstatByFd` on the descriptor) it is then read from, before anything is read or hashed. Its SHA-256 is checked against the manifest every time it is read, before it is used, and then it is uploaded.
+- The device texture is made before the file is read, so a load with no device memory reads nothing.
+- **A page is marked unusable only for its integrity:** missing, not a regular file, the wrong size, a failed read, the wrong SHA-256, or bigger than the device can make. Its draws fall back to the source mesh and the source texture (materialized), for good.
+- **No memory is not damage.** A page whose device texture can't be made (after everything that may go has gone, and one more try), or whose bytes have no CPU memory, isn't tried again in that frame, and is tried again from the next frame (`trim`). Each of that frame's draws from it is drawn from the source mesh and a **fallback**: the source decoded into a device texture of its own for that frame's draws, freed at the frame's end (`texture_pack::fallback`). The stand-in stays a stand-in. If the fallback has no memory either, those draws get the shader's default texture, as an ordinary texture's draws do when its device texture can't be made, and the next frame tries both again.
+- **Ordinary textures retry too.** `Texture2D::gpu` keeps the texture's pending upload until its pixels are on the device. With no device, or no memory for its device texture now, the next use tries again. Before, it gave up at the first failure, and later draws got the default texture.
+- Materializing a stand-in whose decode has no CPU memory leaves it a stand-in, and the next use tries again.
 - **The budget** (`--texture-budget`) counts what the backend allocated for the pages (`Device::texture_memory`). On GXM that includes linear textures' rows padded to 8 texels and the heap's granules. On PC, RGBA 4444 pages are expanded, so they count 4 bytes a texel. Evicted pages the GPU may still read count too, until their fence passes (`Device::release_fence`: on GXM, the last scene that used the page).
 - **Pinning.** A page is pinned while a pending draw holds it: from the moment a queued draw or batch is prepared until it has been submitted. A draw to another page than the pending batch's flushes the batch first, so at most one batch's page is pinned while the next one loads.
 - **The work in progress keeps its pages.** A page the device's unfinished work uses, and the device can't finish without breaking it, isn't evicted (`Device::fence_waitable`). On GXM that is the scene in progress: ending it would lose its depth, and evicting would free nothing before the scene ends anyway. So each page has at most one copy at a time, and a scene that draws A, B, A, B loads A and B once each. The scene's overshoot of the budget is at most the pages it draws beyond it, each counted once, and the `run` line reports the worst.
-- **Making room** for a load evicts pages that may go, least recently drawn first. If evicted pages are still in flight, it then waits for the fences it can wait for (`Device::wait_fence`): D3D11 flushes and waits, and GXM waits only for scenes already submitted. A load that still doesn't fit goes ahead over the budget and is counted. After each submission, and at the end of every frame (`texture_pack::trim`, from the player), the pages are trimmed back within the budget as far as the device allows.
+- **Making room** for a load evicts pages that may go, least recently drawn first. An evicted page counts until its fence passes, so evicting only moves its bytes from resident to in flight. Before it evicts another page, making room checks whether frees already in flight, whose fences the device can finish now, cover what is missing. If they do, it waits for the earliest fence that covers it (`Device::wait_fence`: D3D11 flushes and waits, GXM waits only for scenes already submitted) instead of evicting more. So a load evicts no more than it needs. Before, while the first eviction was in flight, it went on and evicted every page that could go. When nothing more may go, it waits for what can finish. A load that still doesn't fit goes ahead over the budget and is counted. After each submission, and at the end of every frame (`texture_pack::trim`, from the player), the pages are trimmed back within the budget as far as the device allows.
 - **Unbinding.** Evicting a page unbinds it wherever the device still has it bound (`release_fence`). On D3D11, a bound SRV would otherwise keep the texture alive in its slot.
 - **Closing a pack** runs what was registered for it (`texture_pack::on_close`), turns stand-ins into empty textures, and frees its pages and mesh copies. The draw check owns everything it makes.
-- Every 300 frames the log has a `texture-pack` line: the pages and MiB drawn in the window, resident and in-flight MiB, and the window and run peaks. At the end it has a `run` line: loads, load and SHA-256 time, evictions, waits, the peak and the worst overshoot, loads over budget, failed allocations, unusable pages, how each draw went, mesh copies, and the sources decoded. The `mem` lines count resident pages as "texture pack pages".
+- Every 300 frames the log has a `texture-pack` line: the pages and MiB drawn in the window, resident and in-flight MiB, and the window and run peaks. At the end it has a `run` line: loads, load and SHA-256 time, evictions, waits, the peak and the worst overshoot, loads over budget, failed allocations, unusable pages, how each draw went (fallbacks included, and fallbacks that had no memory), mesh copies, and the sources decoded. The `mem` lines count resident pages as "texture pack pages".
 
 ## Checks
 
@@ -105,6 +127,18 @@ A draw that can't go to a page has two ways out:
   - the draw check on sources the game's data doesn't hold;
   - closing the pack.
 
+  And the cases of the third review, each of which failed before its fix (the run on the code before the fixes: 83 passed, 20 failed; after: 113 passed, 0 failed):
+  - `st`: an explicit `_MainTex_ST` of (1, 1, 0.5, 0.5) in a MaterialPropertyBlock, in the material and in the globals, with `_MainTex`'s own (1, 1, 0, 0). Each went to the page and drew 90 pixels differently; now each decodes, identical. An explicit (1, 1, 0, 0) goes to the page;
+  - `passes`: a two-pass BlitCopy whose second pass samples `_OtherTex` at uv0, after a first pass that goes to the page. The second pass drew the scaled mesh, and 70 pixels differed; now it draws the mesh as it is, identical. A four-component uv0 keeps its z and w in the page copy (before: cut to two);
+  - `shared-sampler`: a binding of `_OtherTex` on `_MainTex`'s sampler register. It went to the page with the other texture's mirror sampler, and 90 pixels differed; now it decodes;
+  - `nomemory`: a page whose device texture fails twice, with nothing of the pack resident. Before, the page was marked unusable and the stand-in decoded for good. Now the draw is drawn from a fallback, identically. Another draw in that frame doesn't try the page again. The next frame's draw goes to the page. Then the page and the fallback both fail: the next frame goes to the page. An ordinary texture whose first device texture fails gets one at its next use (before: never);
+  - `evict`: under a three-page budget, A, B and C drawn and still queued on the GPU, then D loads: one page evicted, not three;
+  - `caps`: manifests with an 8192² page and with a 32768² source are refused (before: opened). A page read with no CPU memory falls back for that frame, and the next frame goes to the page;
+  - `binding`: a pack whose declarations name the game's programs but other Cg programs. On D3D11 its draws go to pages; on GXM they decode;
+  - `pinned`: after the pack opens, its folder is moved and a damaged copy put in its place. Before, the move worked and the page was read from the damaged copy. Now the folder can't be moved while the pack is open. Not run on the Vita.
+
+  Fault injection for these: `gfx::inject_texture_failures(n)`, honoured by every backend's `create_texture`, and `texture_pack::inject_read_alloc_failures(n)`.
+
   The cameras' targets live for the whole probe. On Vita3K, memory that was a render target is still read as that target's surface after it is freed, so a texture made later at the same address draws the old target's pixels. With targets freed between cases, 15 comparisons failed there because their decoded references were wrong. The cause was found by dumping the read-backs (failed comparisons write `failed-N-{pack,source}.png`), and turning off Vita3K's texture cache didn't change it.
 - **`--probe texture-pack`** (with `--texture-pack`, `runtime/render/texture_pack_check.cpp`) is the full draw check.
   - It finds each source's bytes in the game's data by size and SHA-256. A source it can't find, or can't make a stand-in of, gives a failed result.
@@ -121,4 +155,4 @@ A draw that can't go to a page has two ways out:
 2. **A budget on the Vita** from free CDRAM, with overflow to LPDDR.
 3. **More declarations.** A pass that reads `_MainTex_TexelSize` or a non-identity `_MainTex_ST` could be served by declaring and moving the derived values too. Today it decodes its source.
 4. **Sources whose sides aren't powers of two** can't be in a pack: their pages couldn't be tori with exact UVs, and GXM can't repeat a linear texture that isn't a power of two.
-5. **A transient allocation failure** can't be forced on PC, so that path is exercised only by reading the code.
+5. **Pinning on the Vita.** The Vita has no relative opens, so its pages are opened by path. Its file systems have no links, and type and size are checked on the descriptor.

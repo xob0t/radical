@@ -5,6 +5,7 @@
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "player/player.h"
 #include "render/formats.h"
 #include "render/image.h"
 #include "render/objects.h"
@@ -150,9 +151,14 @@ gfx::Texture* Texture2D::gpu() {
     if (pack_source >= 0) texture_pack::materialize(this);
     if (source && !source_loaded) load_source();
     if (!dirty) return tex.get();
-    dirty = false;
+    // `dirty` stays set until the pixels are on the device: with no device, or no memory for the
+    // texture now, a use in a later frame tries again.
     gfx::Device* dev = device();
-    if (!dev || pixels.empty()) return tex.get();
+    if (!dev || upload_failed_frame == player::state.frame_count) return tex.get();
+    if (pixels.empty()) {
+        dirty = false;  // nothing to upload
+        return tex.get();
+    }
     gfx::TextureDesc d;
     d.width = width;
     d.height = height;
@@ -164,7 +170,11 @@ gfx::Texture* Texture2D::gpu() {
     if (!tex || tex->desc.width != d.width || tex->desc.height != d.height || tex->desc.format != d.format ||
         tex->desc.mips != d.mips)
         tex = dev->create_texture(d, nullptr);
-    if (!tex) return nullptr;
+    if (!tex) {
+        upload_failed_frame = player::state.frame_count;
+        return nullptr;
+    }
+    dirty = false;
     if (pixels_have_mips) {
         size_t pos = 0;
         for (int m = 0; m < levels; m++) {

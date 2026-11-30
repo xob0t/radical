@@ -17,6 +17,7 @@
 #include "core/log.h"
 #include "core/platform.h"
 #include "gfx/gxm/gxm.h"
+#include "render/program_source.h"
 
 namespace radical::gfx::gxm {
 
@@ -30,7 +31,8 @@ constexpr uint32_t kCacheSchema = 2;
 constexpr char kCacheMagic[4] = {'R', 'G', 'X', 'C'};
 
 // The compile options, in one place: compile() sets exactly these, and their text is part of
-// every cache key.
+// every cache key and of every program's Cg digest (render/program_source.h, kCgCompileOptions,
+// which compile() checks this text against).
 constexpr int kUseFx = 1;
 constexpr int kOptimizationLevel = 3;
 constexpr int kFastmath = 0;  // keep IEEE results where the batcher relies on them
@@ -292,6 +294,12 @@ bool compile(Stage stage, const std::string& source, const std::vector<std::stri
              bool recompile) {
     const double t0 = platform::now();
     out = CompileResult();
+    // A program's Cg digest (what a texture pack's declarations name) includes these options:
+    // compiling with others would run a program the digest doesn't describe.
+    if (options_text() != render::kCgCompileOptions) {
+        out.log = "the compile options (" + options_text() + ") aren't render::kCgCompileOptions";
+        return false;
+    }
     const uint64_t key = cache_key(stage, source, defines);
     const std::string path = cache_file(key);
     const std::string identity = compiler_identity();

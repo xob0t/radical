@@ -494,6 +494,7 @@ D3D11Device::~D3D11Device() {
 }
 
 std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, const void* data, size_t pitch) {
+    if (take_injected_texture_failure()) return nullptr;
     auto t = std::make_unique<D3DTexture>();
     t->desc = desc;
     DXGI_FORMAT fmt = dxgi_format(desc.format);

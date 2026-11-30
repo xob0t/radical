@@ -7,6 +7,12 @@ namespace radical::render::texture_pack {
 
 int texel_bytes(TexelFormat f) { return f == kRGBA4444 ? 2 : 4; }
 
+bool ManifestPass::gxm_declared() const {
+    for (int i = 0; i < 32; i++)
+        if (gxm_vs_sha256[i] | gxm_ps_sha256[i]) return true;
+    return false;
+}
+
 namespace {
 
 struct Reader {
@@ -78,7 +84,7 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
     if (npages > kMaxPages) return fail(why, std::to_string(npages) + " pages: more than " + std::to_string(kMaxPages));
     if (nsources > kMaxSources) return fail(why, std::to_string(nsources) + " sources: more than " + std::to_string(kMaxSources));
     if (npasses > kMaxPasses) return fail(why, std::to_string(npasses) + " passes: more than " + std::to_string(kMaxPasses));
-    // The smallest page record is 2 + 1 + 44 bytes, the smallest pass 68 and the smallest source
+    // The smallest page record is 2 + 1 + 44 bytes, the smallest pass 132 and the smallest source
     // 52: counts beyond what the file can hold are damage, found before anything is allocated.
     if (npages > r.left() / 47) return fail(why, std::to_string(npages) + " pages don't fit the file");
     out.pages.resize(npages);
@@ -93,20 +99,25 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
         pg.bytes = r.u32();
         r.take(pg.sha256, 32);
         if (r.bad) return fail(why, "truncated page records");
-        if (pg.width < 1 || pg.height < 1 || pg.width > kMaxSide || pg.height > kMaxSide) return fail(why, at + ": bad size");
+        if (pg.width < 1 || pg.height < 1) return fail(why, at + ": bad size");
+        if (pg.width > kMaxPageSide || pg.height > kMaxPageSide)
+            return fail(why, at + ": " + std::to_string(pg.width) + "x" + std::to_string(pg.height) + " is over the " +
+                                 std::to_string(kMaxPageSide) + " a page may be on every backend");
         if (!is_pow2(pg.width) || !is_pow2(pg.height)) return fail(why, at + ": a side isn't a power of two");
         if (fmt != kRGBA4444 && fmt != kRGBA8) return fail(why, at + ": unknown texel format");
         pg.format = TexelFormat(fmt);
         if (uint64_t(pg.width) * uint64_t(pg.height) * uint64_t(texel_bytes(pg.format)) != pg.bytes)
             return fail(why, at + ": byte count isn't width x height x texel size");
     }
-    if (npasses > r.left() / 68) return fail(why, std::to_string(npasses) + " passes don't fit the file");
+    if (npasses > r.left() / 132) return fail(why, std::to_string(npasses) + " passes don't fit the file");
     out.passes.resize(npasses);
     for (uint32_t i = 0; i < npasses; i++) {
         ManifestPass& ps = out.passes[i];
         const std::string at = "pass " + std::to_string(i);
         r.take(ps.vs_sha256, 32);
         r.take(ps.ps_sha256, 32);
+        r.take(ps.gxm_vs_sha256, 32);
+        r.take(ps.gxm_ps_sha256, 32);
         ps.kind = r.u8();
         ps.mask = r.u8();
         const uint16_t n = r.u16();
@@ -136,7 +147,9 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
         if (r.bad) return fail(why, "truncated source records");
         const std::string at = "source " + std::to_string(s);
         if (src.size == 0) return fail(why, at + ": no encoded size");
-        if (src.width < 1 || src.height < 1) return fail(why, at + ": bad size");
+        if (src.width < 1 || src.height < 1 || src.width > kMaxSide || src.height > kMaxSide)
+            return fail(why, at + ": " + std::to_string(src.width) + "x" + std::to_string(src.height) + ": a side is 0 or over " +
+                                 std::to_string(kMaxSide));
         if (!is_pow2(src.width) || !is_pow2(src.height)) return fail(why, at + ": a side isn't a power of two");
         if (edge > kEdgeRepeat) return fail(why, at + ": unknown edge");
         src.edge = Edge(edge);

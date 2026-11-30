@@ -437,6 +437,8 @@ public:
     bool fence_waitable(uint64_t fence) override { return fence_done(fence) || fence <= ended_scenes_; }
     uint64_t texture_fence(const Texture* t) override { return t ? static_cast<const GxmTexture*>(t)->last_use : 0; }
     size_t texture_memory_for(const TextureDesc& d) override;
+    static constexpr int kMaxSide = 4096;  // SCE_GXM_MAX_TEXTURE_DIMENSION
+    int max_texture_side() const override { return kMaxSide; }
     size_t texture_memory(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
 
@@ -1053,11 +1055,12 @@ SceGxmRenderTarget* GxmDevice::render_target(int w, int h) {
 }
 
 std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, const void* data, size_t pitch) {
+    if (take_injected_texture_failure()) return nullptr;
     auto t = std::make_unique<GxmTexture>();
     t->desc = desc;
     const int w = std::max(1, desc.width), h = std::max(1, desc.height);
-    if (w > 4096 || h > 4096) {
-        RERROR("gxm", "texture %dx%d is over GXM's 4096 limit", w, h);
+    if (w > kMaxSide || h > kMaxSide) {
+        RERROR("gxm", "texture %dx%d is over GXM's %d limit", w, h, kMaxSide);
         return nullptr;
     }
     if (is_depth(desc.format)) {

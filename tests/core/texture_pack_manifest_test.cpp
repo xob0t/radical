@@ -1,10 +1,11 @@
 // Unit tests of the texture pack manifest parser (render/texture_pack_manifest.h), its file access
 // (render/texture_pack_file.h) and SHA-256 (core/sha256.h): known digests, a well-formed manifest,
 // the damage the parser must refuse before it allocates for it (truncation, counts the file can't
-// hold or the caps refuse, an index too big, zero sizes, sides that aren't powers of two, bad names,
-// frames outside their source or bigger than their page, pass declarations that don't make sense,
-// trailing bytes, duplicate sources), and page files that aren't regular files right in the
-// pack's folder.
+// hold or the caps refuse, an index too big, zero sizes, sides that aren't powers of two or over
+// the caps, bad names, frames outside their source or bigger than their page, pass declarations
+// that don't make sense, trailing bytes, duplicate sources, format 2), page files that aren't
+// regular files right in the pack's folder, the folder pinned while open, and a read whose buffer
+// can't be allocated.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -54,10 +55,14 @@ struct Builder {
         pages.insert(pages.end(), d, d + 32);
         npages++;
     }
-    void pass(uint8_t vs, uint8_t ps, int kind, int mask, const std::string& prop) {
+    void pass(uint8_t vs, uint8_t ps, int kind, int mask, const std::string& prop, uint8_t cg_vs = 0, uint8_t cg_ps = 0) {
         uint8_t d[32] = {vs};
         passes.insert(passes.end(), d, d + 32);
         d[0] = ps;
+        passes.insert(passes.end(), d, d + 32);
+        d[0] = cg_vs;
+        passes.insert(passes.end(), d, d + 32);
+        d[0] = cg_ps;
         passes.insert(passes.end(), d, d + 32);
         put(passes, kind, 1);
         put(passes, mask, 1);
@@ -99,7 +104,7 @@ Builder good() {
     Builder b;
     b.page("p000.bin", 32, 32, kRGBA8, 32 * 32 * 4);
     b.page("p001.bin", 16, 8, kRGBA4444, 16 * 8 * 2);
-    b.pass(1, 2, kSamplesUV0, 0, "");
+    b.pass(1, 2, kSamplesUV0, 0, "", 5, 6);
     b.pass(3, 4, kSamplesUV0 | kZeroIndependent, 15, "_Color");
     b.source(1234, 1, 64, 64, {{2, 3, 10, 7, 0, 1}, {40, 40, 8, 6, 1, 2}});
     b.source(99, 2, 128, 32, {{0, 0, 16, 8, 1, 0}}, kEdgeClamp);
@@ -173,6 +178,27 @@ void files() {
     }
     expect(read_whole_file(dir + "\\page.bin", 10, out, why) && out.size() == 10, "reads a whole manifest");
     expect(!read_whole_file(dir + "\\page.bin", 9, out, why), "refuses a manifest over the limit (" + why + ")");
+    {
+        // The folder is pinned while open: it can't be moved, and its files are read through it.
+        PackFolder f;
+        why.clear();
+        const bool opened = f.open(dir, why);
+        expect(opened, "opens the pack's folder" + (why.empty() ? "" : " (" + why + ")"));
+        const std::string moved = base + "\\moved";
+        const bool could_move = MoveFileA(dir.c_str(), moved.c_str()) != 0;
+        if (could_move) MoveFileA(moved.c_str(), dir.c_str());
+        expect(!could_move, "the folder can't be moved while it is open");
+        expect(f.read("page.bin", 10, true, out, why) == ReadResult::Ok && out.size() == 10, "reads a page through the open folder");
+        expect(f.read("page.bin", 100, false, out, why) == ReadResult::Ok && out.size() == 10, "reads a file of at most n bytes");
+        const bool folder_refused = f.read("folder.bin", 10, true, out, why) == ReadResult::Invalid;
+        expect(folder_refused, "refuses a folder through it (" + why + ")");
+        inject_read_alloc_failures(1);
+        const bool no_memory = f.read("page.bin", 10, true, out, why) == ReadResult::NoMemory && out.empty();
+        expect(no_memory, "a buffer that can't be allocated is NoMemory, not damage (" + why + ")");
+        expect(f.read("page.bin", 10, true, out, why) == ReadResult::Ok, "... and the next read works");
+        f.close();
+        expect(!f.is_open() && f.read("page.bin", 10, true, out, why) == ReadResult::Invalid, "a closed folder reads nothing");
+    }
     DeleteFileA((dir + "\\page.bin").c_str());
     RemoveDirectoryA((dir + "\\folder.bin").c_str());
     DeleteFileA((outside + "\\secret.bin").c_str());
@@ -213,7 +239,9 @@ int main() {
                    m.sources[0].frames[1].x == 40 && m.sources[0].frames[1].border == 2 && m.sources[1].width == 128 &&
                    m.sources[0].sha256[0] == 1 && m.sources[0].edge == kEdgeRepeat && m.sources[1].edge == kEdgeClamp &&
                    m.passes.size() == 2 && m.passes[1].zero_property == "_Color" && m.passes[1].mask == 15 &&
-                   m.passes[0].kind == kSamplesUV0 && m.index_cells == 1 + 2 && m.index_entries == 3,
+                   m.passes[0].kind == kSamplesUV0 && m.index_cells == 1 + 2 && m.index_entries == 3 &&
+                   m.passes[0].gxm_declared() && m.passes[0].gxm_vs_sha256[0] == 5 && m.passes[0].gxm_ps_sha256[0] == 6 &&
+                   !m.passes[1].gxm_declared(),
                "parses a well-formed manifest" + (ok ? std::string() : " (" + why + ")"));
     }
     // Damage.
@@ -227,6 +255,7 @@ int main() {
         extra.push_back(0);
         refuses("a byte after the last record", extra);
         refuses("format 1", good().bytes(1));
+        refuses("format 2 (passes without Cg digests, and the weaker kSamplesUV0)", good().bytes(2), "version");
         std::vector<uint8_t> magic = data;
         magic[0] = 'X';
         refuses("another magic", magic);
@@ -244,7 +273,7 @@ int main() {
         refuses("a source count over the cap", huge_sources, "more than");
         std::vector<uint8_t> huge_passes = data;
         huge_passes[20] = 0xff;
-        huge_passes[21] = 0x03;  // 1023
+        huge_passes[21] = 0x03;  // 1023 passes of at least 132 bytes
         refuses("a pass count the file can't hold", huge_passes, "don't fit");
         huge_passes[21] = 0x04;
         refuses("a pass count over the cap", huge_passes, "more than");
@@ -265,6 +294,22 @@ int main() {
         Builder b = one_page();
         b.source(10, 1, 96, 64, {});
         refuses("a source side that isn't a power of two", b.bytes(), "power of two");
+    }
+    {
+        Builder b;
+        b.page("p.bin", 8192, 8192, kRGBA8, 8192u * 8192u * 4u);
+        b.source(10, 1, 8192, 8192, {});
+        refuses("an 8192 x 8192 page: over the 4096 every backend can make, and 256 MiB to read", b.bytes(), "over the 4096");
+        Builder c;
+        c.page("p.bin", kMaxPageSide, kMaxPageSide, kRGBA8, uint32_t(kMaxPageBytes));
+        c.source(10, 1, kMaxPageSide, kMaxPageSide, {{0, 0, 16, 16, 0, 0}});
+        std::string why;
+        expect(parses(c.bytes(), why), "parses a 4096 x 4096 page" + (why.empty() ? "" : " (" + why + ")"));
+    }
+    {
+        Builder b = one_page();
+        b.source(10, 1, 32768, 32768, {});
+        refuses("a 32768 x 32768 source: over kMaxSide", b.bytes(), "over 16384");
     }
     {
         Builder b;
@@ -383,9 +428,9 @@ int main() {
     }
     {
         Builder b;
-        b.page("p.bin", 8192, 8192, kRGBA8, 8192u * 8192u * 4u);
-        std::vector<Frame> frames(520, Frame{0, 0, 8192, 8192, 0, 0});
-        b.source(10, 1, 16384, 16384, frames);  // each frame: 128 x 128 cells, 8.5 million in all
+        b.page("p.bin", 4096, 4096, kRGBA8, 4096u * 4096u * 4u);
+        std::vector<Frame> frames(2049, Frame{0, 0, 4096, 4096, 0, 0});
+        b.source(10, 1, 16384, 16384, frames);  // each frame: 64 x 64 cells, 8.39 million in all
         refuses("an index of too many entries", b.bytes(), "entries");
     }
     files();

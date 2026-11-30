@@ -3,16 +3,19 @@
 // game port declares may draw from pages. Pure parsing, no engine state, so it is unit-tested on its
 // own (tests/core/texture_pack_manifest_test.cpp).
 //
-// Format 2, little-endian:
-//   char[8] "RDTXPACK", u32 version (2), u32 sources, u32 pages, u32 passes, u32 flags (0)
+// Format 3, little-endian:
+//   char[8] "RDTXPACK", u32 version (3), u32 sources, u32 pages, u32 passes, u32 flags (0)
 //   per page:   u16 name length (1..64), the name ([A-Za-z0-9_.-], not starting with '.': a file
-//               next to the manifest), u16 width, u16 height (powers of two, 1..kMaxSide), u8 texel
-//               format, u8[3] 0, u32 bytes (width * height * the format's bytes a texel), u8[32]
-//               SHA-256 of the file
+//               next to the manifest), u16 width, u16 height (powers of two, 1..kMaxPageSide), u8
+//               texel format, u8[3] 0, u32 bytes (width * height * the format's bytes a texel),
+//               u8[32] SHA-256 of the file
 //   per pass:   u8[32] SHA-256 of the vertex program, u8[32] of the fragment program (the game's own
-//               program bytes: DXBC for Direct3D 11), u8 kind (kSamplesUV0 and/or kZeroIndependent),
-//               u8 component mask (kZeroIndependent: bits 0-3 for x y z w, not 0; otherwise 0),
-//               u16 property name length (kZeroIndependent: 1..64, otherwise 0), the name
+//               program bytes: DXBC for Direct3D 11); u8[32] and u8[32] the Cg digests of the
+//               vertex and fragment programs Radical runs for them on GXM (render/program_source.h,
+//               cg_program_digest; all zero: not declared for GXM); u8 kind (kSamplesUV0 and/or
+//               kZeroIndependent), u8 component mask (kZeroIndependent: bits 0-3 for x y z w, not 0;
+//               otherwise 0), u16 property name length (kZeroIndependent: 1..64, otherwise 0), the
+//               name
 //   per source: u64 size of the encoded bytes (> 0), u8[32] SHA-256 of them, u16 width, u16 height
 //               (the decoded size: powers of two, 1..kMaxSide), u8 edge (an Edge), u8[3] 0, u32 frames;
 //               per frame: u16 x, y, w, h in the source (y from the bottom, w and h > 0), u16 page,
@@ -47,12 +50,20 @@ enum Edge : uint8_t {
     kEdgeRepeat = 2,  // the texels on the source's other side, as Repeat reads them
 };
 
-// What a pass declaration says about the pass's programs, as the game port has established it.
+// What a pass declaration says about the pass's programs, as the game port has established it from
+// them (the game's DXBC, and on GXM the Cg programs Radical runs instead, named by their digests).
 enum PassKind : uint8_t {
-    // The fragment program reads _MainTex only by sampling it once, with _MainTex's own sampler, at
-    // the vertex program's TEXCOORD0 output, which is the mesh's uv0 as it is (or through
-    // _MainTex_ST, which the engine requires to be the identity); the output depends on _MainTex
-    // only through that sample; nothing else reads _MainTex or values derived from its texels.
+    // Every use of _MainTex and of the mesh's uv0 in the pass:
+    //   - The fragment program reads _MainTex only by sampling it once, with _MainTex's own sampler,
+    //     at an interpolant the vertex program writes from its TEXCOORD0 input, the mesh's uv0: as it
+    //     is, or through _MainTex_ST, which the engine requires the GPU to get as (1, 1, 0, 0).
+    //   - uv0 reaches nothing else: no other output of the vertex program (position, colour, other
+    //     interpolants) depends on it, the fragment program uses that interpolant for nothing but
+    //     the _MainTex sample, and no other texture is sampled at it.
+    //   - The output depends on _MainTex only through that sample, and nothing else reads _MainTex
+    //     or values derived from its texels.
+    // The engine scales uv0 for such a pass, and for no other pass of the draw, and binds a page for
+    // _MainTex; so only that sample sees the change, and it reads the very texels it would have.
     kSamplesUV0 = 1,
     // The output doesn't depend on _MainTex when the property `zero_property` is 0 in every
     // component of `mask` (as with a colour multiplier of 0).
@@ -69,6 +80,10 @@ struct ManifestPage {
 
 struct ManifestPass {
     uint8_t vs_sha256[32] = {}, ps_sha256[32] = {};
+    // The Cg programs GXM runs for this pair: what the declaration says holds of them too. All
+    // zero: the port doesn't declare GXM's programs, and on GXM the pass decodes its source.
+    uint8_t gxm_vs_sha256[32] = {}, gxm_ps_sha256[32] = {};
+    bool gxm_declared() const;
     uint8_t kind = 0, mask = 0;
     std::string zero_property;
 };
@@ -96,8 +111,11 @@ struct Manifest {
     uint64_t index_cells = 0, index_entries = 0;
 };
 
-constexpr uint32_t kManifestVersion = 2;
-constexpr int kMaxSide = 16384;
+constexpr uint32_t kManifestVersion = 3;
+constexpr int kMaxSide = 16384;     // sources
+constexpr int kMaxPageSide = 4096;  // pages: every backend can make them (sceGxm's limit)
+// The most bytes a page's file has (and its read takes): 4096 x 4096 RGBA8, 64 MiB.
+constexpr uint64_t kMaxPageBytes = uint64_t(kMaxPageSide) * kMaxPageSide * 4;
 constexpr int kMaxBorder = 16;
 constexpr uint32_t kMaxSources = 4096;
 constexpr uint32_t kMaxPages = 65535;

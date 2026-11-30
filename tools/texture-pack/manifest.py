@@ -19,14 +19,14 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-MAGIC, VERSION = b'RDTXPACK', 2
+MAGIC, VERSION = b'RDTXPACK', 3
 FORMATS = {1: 'RGBA 4444', 2: 'RGBA8'}
 KINDS = {1: 'samples uv0', 2: 'independent at 0', 3: 'samples uv0, independent at 0'}
 
 
 def read(data):
     """(pages, passes, sources). pages: dicts with file, width, height, format, bytes, sha256; passes: dicts with vs,
-    ps, kind, mask, property; sources: dicts with size, sha256, width, height, edge, frames [(x, y, w, h, page,
+    ps, cg_vs, cg_ps (the Cg digests GXM's programs must have; all zero: none), kind, mask, property; sources: dicts with size, sha256, width, height, edge, frames [(x, y, w, h, page,
     border)]. Raises ValueError on a damaged manifest (the engine's parser checks much more)."""
     if data[:8] != MAGIC:
         raise ValueError('not a texture pack manifest')
@@ -42,11 +42,11 @@ def read(data):
         pages.append({'file': name, 'width': w, 'height': h, 'format': fmt, 'bytes': size, 'sha256': data[pos + 12 : pos + 44].hex()})
         pos += 44
     for _ in range(npasses):
-        vs, ps = data[pos : pos + 32].hex(), data[pos + 32 : pos + 64].hex()
-        kind, mask, n = struct.unpack_from('<BBH', data, pos + 64)
-        prop = data[pos + 68 : pos + 68 + n].decode('ascii')
-        pos += 68 + n
-        passes.append({'vs': vs, 'ps': ps, 'kind': kind, 'mask': mask, 'property': prop})
+        vs, ps, cg_vs, cg_ps = (data[pos + 32 * i : pos + 32 * (i + 1)].hex() for i in range(4))
+        kind, mask, n = struct.unpack_from('<BBH', data, pos + 128)
+        prop = data[pos + 132 : pos + 132 + n].decode('ascii')
+        pos += 132 + n
+        passes.append({'vs': vs, 'ps': ps, 'cg_vs': cg_vs, 'cg_ps': cg_ps, 'kind': kind, 'mask': mask, 'property': prop})
     for _ in range(nsources):
         (size,) = struct.unpack_from('<Q', data, pos)
         digest = data[pos + 8 : pos + 40].hex()
@@ -79,7 +79,8 @@ def main():
               f'{total / 2**20:.1f} MiB as {", ".join(fmts)}; {len(passes)} declared passes')
         for p in passes:
             extra = f' when {p["property"]} is 0 (mask {p["mask"]:x})' if p['kind'] & 2 else ''
-            print(f'  pass {p["vs"][:12]}.../{p["ps"][:12]}...: {KINDS.get(p["kind"], "?")}{extra}')
+            cg = f'Cg {p["cg_vs"][:12]}.../{p["cg_ps"][:12]}...' if (p['cg_vs'] + p['cg_ps']).strip('0') else 'no Cg programs'
+            print(f'  pass {p["vs"][:12]}.../{p["ps"][:12]}... ({cg}): {KINDS.get(p["kind"], "?")}{extra}')
         return
     if a.what == 'all-files':
         print(path.name)

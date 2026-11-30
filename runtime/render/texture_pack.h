@@ -9,9 +9,11 @@
 //   - LoadImage on bytes that are one of the sources decodes nothing. The texture becomes the
 //     source's stand-in: its size and metadata as LoadImage would set them, no pixels (adopt).
 //   - A mesh draw whose main texture is a stand-in goes to the page holding the frame its UVs lie in,
-//     with a copy of the mesh whose UVs are scaled into the page (map). It does only when its pass is
-//     declared to sample _MainTex at the mesh's UVs (kSamplesUV0, checked by the renderer against the
-//     programs' SHA-256), the stand-in has no mips, and every texel the sampler's filter can reach
+//     with a copy of the mesh whose UVs are scaled into the page (map), drawn by the passes that bind
+//     _MainTex; its other passes draw the mesh as it is. It does only when every pass that binds the
+//     stand-in is declared to sample _MainTex at the mesh's uv0 and to use uv0 for nothing else
+//     (kSamplesUV0, checked by the renderer against the programs' SHA-256, and on GXM against the Cg
+//     programs' digests), the stand-in has no mips, and every texel the sampler's filter can reach
 //     lies in the frame or the border the port copied around it. A frame is in its page at its place
 //     in the source modulo the page's size, and the page is sampled with Repeat, so the page draw
 //     reads the very texels, with the very weights, the source draw would: exact at any scale or
@@ -25,7 +27,9 @@
 //     allocation sizes), counting frees the GPU hasn't finished with. Pages a pending draw needs are
 //     pinned, and pages the device's work in progress uses are kept until it ends, so a page has one
 //     copy at a time. A page that is missing or damaged is never used: its draws fall back to the
-//     source texture and the source mesh. A page the device has no memory for now is tried again.
+//     source texture and the source mesh (materialize). A page the device or the CPU has no memory
+//     for now isn't damaged: that draw is drawn from the source decoded for it alone (fallback), the
+//     stand-in stays one, and the page is tried again from the next frame.
 #pragma once
 
 #include <cstddef>
@@ -46,9 +50,10 @@ class Mesh;
 
 namespace radical::render::texture_pack {
 
-// Opens a manifest; its pages are files in the same folder. budget_bytes caps the device bytes the
-// pages hold (0: no cap). False, with the reason logged, if the manifest isn't usable. A pack
-// already open is closed first.
+// Opens a manifest; its pages are files in the same folder, which stays open (pinned) until the pack
+// closes (render/texture_pack_file.h, PackFolder). budget_bytes caps the device bytes the pages hold
+// (0: no cap). False, with the reason logged, if the manifest isn't usable. A pack already open is
+// closed first.
 bool open(const std::string& manifest_path, size_t budget_bytes);
 // Closes the pack: stand-ins become empty textures, pages and mesh copies go, and so does
 // everything registered with on_close.
@@ -88,18 +93,38 @@ MapResult map(Texture2D* stand_in, Mesh* mesh, int submesh, const gfx::Sampler& 
 const char* map_result_name(MapResult r);
 
 // A page's device texture, loaded if needed and pinned until release(). Null if the page can't be
-// used now (missing, damaged, no device, or no device memory): the draw then falls back.
-gfx::Texture* acquire(int page);
+// used now, and `result` says why:
+enum class Acquire {
+    Ok,
+    Unusable,  // missing, damaged, or bigger than the device can make: never used
+    NoMemory,  // no device or CPU memory for it now (or no device): tried again from the next frame
+};
+gfx::Texture* acquire(int page, Acquire* result = nullptr);
 void release(int page);
-// Evicts pages back within the budget where it can: after the work in progress that kept them
-// has ended (the player calls it every frame).
+// For a draw whose page had no memory: the stand-in's source decoded into a device texture of its
+// own, for this frame's draws only (freed at the next trim). The stand-in stays one. Null if that
+// has no memory either: the draw then gets the shader's default texture, as an ordinary texture
+// does whose device texture can't be made, and the next frame tries again.
+gfx::Texture* fallback(Texture2D* stand_in);
+// The end of a frame (the player calls it every frame): the fallbacks go, pages that had no memory
+// may be tried again, and pages are evicted back within the budget where they can be, after the
+// work in progress that kept them has ended.
 void trim();
 
 // A mesh going away: its copies go too (draws holding one keep it until they are done).
 void forget_mesh(const Mesh* m);
 
 // Counters the renderer reports into, for the stats lines.
-enum class Outcome { Redirected, Independent, DecodedNoFrame, DecodedPass, DecodedUnsupported, DecodedPage, Count };
+enum class Outcome {
+    Redirected,
+    Independent,
+    DecodedNoFrame,
+    DecodedPass,
+    DecodedUnsupported,
+    DecodedPage,       // its page is unusable: the stand-in materialized
+    FallbackNoMemory,  // its page had no memory: drawn from the fallback, the stand-in kept
+    Count
+};
 void count(Outcome o, Texture2D* stand_in);
 
 size_t resident_bytes();
@@ -108,6 +133,7 @@ struct Snapshot {
     size_t resident = 0, in_flight = 0, peak = 0, budget = 0;
     size_t worst_over = 0;  // the most resident + in flight ever was over the budget
     uint64_t loads = 0, evictions = 0, over_budget = 0, copies = 0, failed_allocations = 0;
+    uint64_t fallbacks = 0, fallback_failures = 0;  // fallback textures made, and ones that had no memory
     int pinned = 0, bad = 0;
     uint64_t outcomes[int(Outcome::Count)] = {};
 };

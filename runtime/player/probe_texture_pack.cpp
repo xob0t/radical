@@ -29,7 +29,22 @@
 //   check        the draw check gives a failed result for every source the game's data doesn't
 //                hold, and needs a declared pass;
 //   close        closing the pack runs what was registered for it, and stand-ins become empty.
+// And the third round's (each failed before its fix):
+//   st           an explicit _MainTex_ST (a MaterialPropertyBlock's, the material's, a global) is
+//                what the GPU gets: not the identity, so the draw decodes;
+//   passes       a second pass reading uv0 for another texture draws the mesh as it is; a page copy
+//                keeps uv0's other components and format;
+//   shared-sampler  a binding that shares _MainTex's sampler register: the draw decodes;
+//   nomemory     a page with no device memory: that frame's draws come from a fallback decode, the
+//                stand-in and the page stay usable, and the next frame goes to the page; a texture
+//                whose device texture failed once is made at its next use;
+//   evict        a load under the budget evicts one page, not every page, while frees are in flight;
+//   caps         pages over 4096 and sources over 16384 are refused; no CPU memory for a page's
+//                bytes falls back as no device memory does;
+//   binding      on GXM, a declaration whose Cg digests aren't the programs GXM runs decodes;
+//   pinned       pages come from the folder the manifest was opened in (not on the Vita).
 #include "player/probe_texture_pack.h"
+#include "player/player.h"
 
 #include <cmath>
 #include <cstdio>
@@ -50,6 +65,7 @@
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/texture_pack.h"
+#include "render/texture_pack_file.h"
 
 #ifdef _WIN32
 #include <direct.h>
@@ -91,10 +107,16 @@ const FrameAt kFrames[] = {
 };
 constexpr int kFrameCount = int(sizeof kFrames / sizeof kFrames[0]);
 
+// A pair of programs as a declaration names them: the game's programs' SHA-256, and the Cg digests
+// of what GXM runs for them (zero with no Cg port).
+struct ProgramPair {
+    std::vector<uint8_t> vs, ps, cg_vs, cg_ps;
+};
+
 struct Synth {
     std::vector<uint8_t> png[kSources];
     std::vector<uint8_t> rgba[kSources];  // rows bottom first
-    std::vector<std::pair<std::vector<uint8_t>, std::vector<uint8_t>>> blit, sprite;  // (vs, ps) SHA-256 pairs
+    std::vector<ProgramPair> blit, sprite;
 };
 Synth g_synth;
 
@@ -118,15 +140,18 @@ bool write_file(const std::string& path, const std::vector<uint8_t>& data) {
 }
 
 // Every (vertex, fragment) pair of a shader's pass-0 variants with the same keywords.
-std::vector<std::pair<std::vector<uint8_t>, std::vector<uint8_t>>> program_pairs(const char* shader) {
-    std::vector<std::pair<std::vector<uint8_t>, std::vector<uint8_t>>> out;
+std::vector<ProgramPair> program_pairs(const char* shader) {
+    std::vector<ProgramPair> out;
     Shader* sh = find_shader(shader);
     if (!sh || !sh->data || !sh->data->active() || sh->data->active()->passes.empty()) return out;
     const ShaderPass& pass = sh->data->active()->passes[0];
+    const std::vector<uint8_t> none(32, 0);
     for (const ProgramVariant& vs : pass.vs.variants)
         for (const ProgramVariant& ps : pass.ps.variants)
             if (vs.keywords == ps.keywords)
-                out.push_back({std::vector<uint8_t>(vs.sha256, vs.sha256 + 32), std::vector<uint8_t>(ps.sha256, ps.sha256 + 32)});
+                out.push_back({std::vector<uint8_t>(vs.sha256, vs.sha256 + 32), std::vector<uint8_t>(ps.sha256, ps.sha256 + 32),
+                               vs.has_cg ? std::vector<uint8_t>(vs.cg_sha256, vs.cg_sha256 + 32) : none,
+                               ps.has_cg ? std::vector<uint8_t>(ps.cg_sha256, ps.cg_sha256 + 32) : none});
     return out;
 }
 
@@ -140,10 +165,11 @@ bool drawable_here(const char* shader) {
     return vs && ps && vs->program && ps->program;
 }
 
-enum class PackKind { Good, Damaged, Undeclared };
+enum class PackKind { Good, Damaged, Undeclared, OtherCg };
 
 // The sources, their pages and a manifest in `dir`. Damaged: source 0's page 0 gets a flipped byte
-// and its page 1 isn't written. Undeclared: no pass declarations.
+// and its page 1 isn't written. Undeclared: no pass declarations. OtherCg: the declarations name the
+// game's programs, but Cg programs other than the ones GXM runs for them.
 bool write_pack(const std::string& dir, PackKind kind) {
     RADICAL_MKDIR(dir.c_str());
     for (int s = 0; s < kSources; s++) {
@@ -161,11 +187,14 @@ bool write_pack(const std::string& dir, PackKind kind) {
     std::vector<uint8_t> pages, passes, sources;
     int npasses = 0;
     if (kind != PackKind::Undeclared) {
-        auto declare = [&](const std::vector<std::pair<std::vector<uint8_t>, std::vector<uint8_t>>>& pairs, int k, int mask,
-                           const std::string& prop) {
-            for (const auto& pr : pairs) {
-                passes.insert(passes.end(), pr.first.begin(), pr.first.end());
-                passes.insert(passes.end(), pr.second.begin(), pr.second.end());
+        auto declare = [&](const std::vector<ProgramPair>& pairs, int k, int mask, const std::string& prop) {
+            for (const ProgramPair& pr : pairs) {
+                passes.insert(passes.end(), pr.vs.begin(), pr.vs.end());
+                passes.insert(passes.end(), pr.ps.begin(), pr.ps.end());
+                std::vector<uint8_t> cg_vs = pr.cg_vs, cg_ps = pr.cg_ps;
+                if (kind == PackKind::OtherCg) cg_ps[0] ^= 1;  // one bit of the fragment program's digest
+                passes.insert(passes.end(), cg_vs.begin(), cg_vs.end());
+                passes.insert(passes.end(), cg_ps.begin(), cg_ps.end());
                 put(passes, k, 1);
                 put(passes, mask, 1);
                 put(passes, prop.size(), 2);
@@ -316,6 +345,7 @@ struct Draw {
     Mesh* mesh;
     Material* mat;
     Matrix4 model = Matrix4::identity();
+    const MaterialPropertyBlock* mpb = nullptr;  // queued draws only
 };
 
 // DrawMeshNow, pixel matrix over the 64x64 target, all in one scene.
@@ -367,7 +397,7 @@ std::vector<std::vector<uint8_t>> draw_queued(const std::vector<Draw>& draws, in
     }
     // For no camera in particular, so every camera draws the same queue entries.
     const Matrix4 to_centre = Matrix4::trs({-kS / 2.0f, -kS / 2.0f, 0}, Quaternion{0, 0, 0, 1}, {1, 1, 1});
-    for (const Draw& d : draws) queue_mesh(d.mesh, 0, to_centre, d.mat, 0, nullptr, nullptr);
+    for (const Draw& d : draws) queue_mesh(d.mesh, 0, to_centre, d.mat, 0, nullptr, d.mpb);
     std::vector<std::vector<uint8_t>> out;
     for (size_t c = 0; c < cams.size(); c++) {
         render_camera_scene(cams[c]);
@@ -823,6 +853,417 @@ void case_close(const std::string& dir) {
           "close: what was registered for the pack ran, its pages went, and its stand-ins are empty textures");
 }
 
+
+// --- round 3 of the review ---------------------------------------------------------------------
+
+uint64_t redirected() { return outcome(tp::Outcome::Redirected); }
+
+Material* material_with(Owned& own, Texture* t, Shader* sh) {
+    auto* m = own.keep(new Material());
+    m->shader = sh;
+    m->apply_shader_defaults();
+    m->props.set_texture(property_id("_MainTex"), t);
+    return m;
+}
+
+// Hidden/BlitCopy with a second pass: the same programs (so the same digests, which the pack
+// declares), but its fragment program's texture is `_OtherTex`, not _MainTex. BlitCopy writes
+// without blending, so what the draw leaves is the second pass: _OtherTex sampled at the mesh's uv0.
+// `shared_sampler` instead adds to the first pass's fragment program a binding of `_OtherTex` at
+// texture slot 1 that shares _MainTex's sampler register (the program doesn't read slot 1): the
+// sampler set last for that register is _OtherTex's.
+Shader* blit_variant(Owned& own, bool two_passes, bool shared_sampler) {
+    Shader* blit = find_shader("Hidden/BlitCopy");
+    if (!blit || !blit->data || !blit->data->active()) return nullptr;
+    auto data = std::make_shared<ShaderData>(*blit->data);
+    data->name = two_passes ? "Probe/BlitCopyTwoPasses" : "Probe/BlitCopySharedSampler";
+    const size_t active = size_t(blit->data->active() - &blit->data->subshaders[0]);
+    if (active >= data->subshaders.size() || data->subshaders[active].passes.empty()) return nullptr;
+    SubShader* sub = &data->subshaders[active];
+    sub->passes.resize(1);
+    const int32_t main = property_id("_MainTex"), other = property_id("_OtherTex");
+    if (two_passes) {
+        ShaderPass second = sub->passes[0];
+        for (ProgramVariant& v : second.ps.variants)
+            for (TexBinding& tb : v.textures)
+                if (tb.prop == main) {
+                    tb.prop = other;
+                    tb.name = "_OtherTex";
+                }
+        sub->passes.push_back(second);
+    }
+    if (shared_sampler)
+        for (ProgramVariant& v : sub->passes[0].ps.variants) {
+            TexBinding extra;
+            for (const TexBinding& tb : v.textures)
+                if (tb.prop == main) extra = tb;
+            if (extra.prop != main || extra.sampler_slot < 0) continue;
+            extra.prop = other;
+            extra.name = "_OtherTex";
+            extra.slot = extra.slot + 1;
+            v.textures.push_back(extra);
+        }
+    auto* sh = own.keep(new Shader());
+    sh->name = data->name;
+    sh->data = data;
+    return sh;
+}
+
+// Finding 1: an explicit _MainTex_ST (a MaterialPropertyBlock's, the material's or a global) is
+// what the GPU gets, whatever _MainTex's own scale and offset say.
+void case_st() {
+    const int32_t st = property_id("_MainTex_ST");
+    const float off[4] = {1, 1, 0.5f, 0.5f};
+    for (int where = 0; where < 3; where++) {
+        Owned own;
+        Mesh* inside = frame_quad(own, 1, 30, 30);
+        Texture2D *s = stand_in(own, 1, 0), *r = decoded(own, 1, 0);
+        Material *ms = material(own, s), *mr = material(own, r);
+        MaterialPropertyBlock bs, br;
+        const char* name = where == 0 ? "a MaterialPropertyBlock's" : where == 1 ? "the material's" : "a global";
+        if (where == 0) {
+            bs.props.set_vector(st, off);
+            br.props.set_vector(st, off);
+        } else if (where == 1) {
+            ms->props.set_vector(st, off);
+            mr->props.set_vector(st, off);
+        } else {
+            global_properties().set_vector(st, off);
+        }
+        const uint64_t red = redirected();
+        auto got = draw_queued({{inside, ms, Matrix4::identity(), &bs}}, 1)[0];
+        auto want = draw_queued({{inside, mr, Matrix4::identity(), &br}}, 1)[0];
+        if (where == 2) global_properties().erase(st);
+        expect_same(std::string("st: ") + name + " _MainTex_ST (1, 1, 0.5, 0.5), _MainTex's own (1, 1, 0, 0)", got, want);
+        check(redirected() == red && !tp::is_stand_in(s), std::string("st: ... ") + name + " didn't go to a page");
+    }
+    // The identity written explicitly is the identity: it goes to the page.
+    Owned own;
+    Mesh* inside = frame_quad(own, 1, 30, 30);
+    Texture2D *s = stand_in(own, 1, 0), *r = decoded(own, 1, 0);
+    Material *ms = material(own, s), *mr = material(own, r);
+    const float id[4] = {1, 1, 0, 0};
+    MaterialPropertyBlock bs, br;
+    bs.props.set_vector(st, id);
+    br.props.set_vector(st, id);
+    const uint64_t red = redirected();
+    auto got = draw_queued({{inside, ms, Matrix4::identity(), &bs}}, 1)[0];
+    auto want = draw_queued({{inside, mr, Matrix4::identity(), &br}}, 1)[0];
+    expect_same("st: a MaterialPropertyBlock's _MainTex_ST (1, 1, 0, 0)", got, want);
+    check(redirected() == red + 1 && tp::is_stand_in(s), "st: ... went to its page");
+}
+
+// Finding 2: the page copy of the mesh is for the passes that sample the stand-in. Another pass
+// reading uv0 for another texture gets the mesh as it is; the copy keeps every other component.
+void case_passes() {
+    Owned own;
+    Shader* two = blit_variant(own, true, false);
+    if (!two) {
+        check(false, "passes: a two-pass BlitCopy can be made");
+        return;
+    }
+    const int32_t other = property_id("_OtherTex");
+    Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0), *o = decoded(own, 1, 0);
+    Material *ms = material_with(own, s, two), *mr = material_with(own, r, two);
+    ms->props.set_texture(other, o);
+    mr->props.set_texture(other, o);
+    Mesh* q = frame_quad(own, 0, 3, 3);
+    auto got = draw_queued({{q, ms}}, 1)[0];
+    auto want = draw_queued({{q, mr}}, 1)[0];
+    expect_same("passes: a second pass sampling _OtherTex at uv0, after a pass that goes to the page", got, want);
+    check(tp::is_stand_in(s), "passes: ... the first pass went to the page");
+    // uv0 with four components, the last two not texture coordinates: the copy keeps them and the
+    // format, and scales only u and v.
+    auto* m = own.keep(new Mesh());
+    set_quad(m, 3, 3, 10, 7, 0.5f, 2, 12, 3, 10);
+    std::vector<uint8_t> uv2;
+    m->get_channel(4, gfx::AttribFormat::Float32, 2, uv2);
+    std::vector<float> uv4;
+    for (size_t i = 0; i < uv2.size() / 8; i++) {
+        float u, v;
+        std::memcpy(&u, &uv2[8 * i], 4);
+        std::memcpy(&v, &uv2[8 * i + 4], 4);
+        for (float c : {u, v, 0.25f + float(i), -3.0f}) uv4.push_back(c);
+    }
+    m->set_channel(4, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(uv4.data()), int(uv4.size() / 4), false);
+    Texture2D* s2 = stand_in(own, 0, 0);
+    tp::Mapping mp;
+    const tp::MapResult mr4 = tp::map(s2, m, -1, s2->sampler(), mp);
+    bool kept = false;
+    std::string why = tp::map_result_name(mr4);
+    if (mr4 == tp::MapResult::Mapped && mp.mesh) {
+        const MeshBlob* b = mp.mesh->channel(4);
+        why = b ? "format " + std::to_string(int(b->format)) + ", " + std::to_string(b->dim) + " components" : "no uv0";
+        if (b && b->format == gfx::AttribFormat::Float32 && b->dim == 4 && b->count() == uv4.size() / 4) {
+            const float* f = reinterpret_cast<const float*>(b->data());
+            kept = true;
+            for (size_t i = 0; i < uv4.size(); i++) {
+                const float want_c = (i % 4) < 2 ? uv4[i] * 2 : uv4[i];  // 64 / 32: source 0's page 0
+                kept = kept && f[i] == want_c;
+            }
+        }
+    }
+    check(kept, "passes: a four-component uv0 keeps its format and its z and w in the page copy (" + why + ")");
+}
+
+// Finding 4 (PC side): a binding that shares _MainTex's sampler register decides the sampler the
+// GPU uses, so such a pass doesn't go to a page.
+void case_shared_sampler() {
+    Owned own;
+    Shader* sh = blit_variant(own, false, true);
+    if (!sh) {
+        check(false, "shared sampler: the variant can be made");
+        return;
+    }
+    const int32_t other = property_id("_OtherTex");
+    // _MainTex repeats (its quad sits at uv + 1); _OtherTex mirrors, and its sampler is set last. On
+    // the page the mirror would fold at the page's side, not the source's.
+    Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0), *o = decoded(own, 1, 2);
+    Material *ms = material_with(own, s, sh), *mr = material_with(own, r, sh);
+    ms->props.set_texture(other, o);
+    mr->props.set_texture(other, o);
+    Mesh* q = frame_quad(own, 1, 3, 3, -1.0);
+    const uint64_t red = redirected();
+    auto got = draw_now({{q, ms}}), want = draw_now({{q, mr}});
+    expect_same("shared sampler: another binding on _MainTex's sampler register", got, want);
+    check(redirected() == red, "shared sampler: ... didn't go to a page");
+}
+
+// Finding 3: a page the device has no memory for falls back for that draw only. The stand-in
+// stays one, the page isn't marked unusable, and the next draw goes to it. A texture whose device
+// texture couldn't be made tries again at its next use.
+void case_nomemory(const std::string& dir) {
+    if (!tp::open(dir + "/manifest.bin", 0)) return;
+    Owned own;
+    Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0);
+    Material *ms = material(own, s), *mr = material(own, r);
+    Mesh* q = frame_quad(own, 0, 3, 3);
+    auto want = draw_now({{q, mr}});
+    // The page's allocation and its retry fail; nothing of the pack is resident.
+    gfx::inject_texture_failures(2);
+    uint64_t red = redirected();
+    auto got = draw_now({{q, ms}});
+    gfx::inject_texture_failures(0);
+    expect_same("nomemory: a page with no device memory, nothing else resident", got, want);
+    check(redirected() == red && tp::is_stand_in(s) && !tp::page_state(0).bad,
+          std::string("nomemory: ... fell back for this draw only: stand-in ") + (tp::is_stand_in(s) ? "kept" : "decoded") +
+              ", page " + (tp::page_state(0).bad ? "marked unusable" : "usable"));
+    // In the same frame the page isn't tried again: the draw uses the same fallback.
+    const tp::Snapshot before = tp::snapshot();
+    got = draw_now({{q, ms}});
+    const tp::Snapshot after = tp::snapshot();
+    expect_same("nomemory: ... another draw in the same frame", got, want);
+    check(after.failed_allocations == before.failed_allocations && after.fallbacks == before.fallbacks &&
+              redirected() == red && tp::is_stand_in(s),
+          "nomemory: ... didn't try the page again, and drew from the same fallback (" + std::to_string(after.fallbacks) +
+              " made)");
+    tp::trim();  // the frame ends
+    red = redirected();
+    got = draw_now({{q, ms}});
+    expect_same("nomemory: ... the next draw", got, want);
+    check(redirected() == red + 1, "nomemory: ... went to the page");
+    tp::close();
+    own.objects.clear();
+    if (!tp::open(dir + "/manifest.bin", 0)) return;
+    {
+        // The page and then the fallback's texture fail: this draw can't show the source, but nothing
+        // is given up for later draws.
+        Owned o2;
+        Texture2D *s2 = stand_in(o2, 0, 0), *r2 = decoded(o2, 0, 0);
+        Material *ms2 = material(o2, s2), *mr2 = material(o2, r2);
+        Mesh* q2 = frame_quad(o2, 0, 3, 3);
+        auto want2 = draw_now({{q2, mr2}});
+        gfx::inject_texture_failures(3);
+        draw_now({{q2, ms2}});
+        gfx::inject_texture_failures(0);
+        const bool kept = tp::is_stand_in(s2) && !tp::page_state(0).bad;
+        tp::trim();  // the frame ends
+        const uint64_t red2 = redirected();
+        auto got2 = draw_now({{q2, ms2}});
+        expect_same("nomemory: after the page and the fallback both had no memory, the next draw", got2, want2);
+        check(kept && redirected() == red2 + 1, "nomemory: ... the stand-in and the page stayed usable, and it went to the page");
+    }
+    {
+        // An ordinary texture: its device texture fails once; the next use makes it.
+        Owned o3;
+        Texture2D* t = decoded(o3, 2, 0);
+        gfx::inject_texture_failures(1);
+        gfx::Texture* first = t->gpu();
+        gfx::inject_texture_failures(0);
+        gfx::Texture* same_frame = t->gpu();  // not tried again in the frame it failed in
+        player::state.frame_count++;           // the next frame
+        gfx::Texture* second = t->gpu();
+        player::state.frame_count--;
+        Texture2D* ref = decoded(o3, 2, 0);
+        Mesh* q3 = frame_quad(o3, 0, 3, 3);
+        expect_same("nomemory: a texture whose first upload had no device memory", draw_now({{q3, material(o3, t)}}),
+                    draw_now({{q3, material(o3, ref)}}));
+        check(!first && !same_frame && second, "nomemory: ... got its device texture at its first use in a later frame");
+    }
+}
+
+// Finding 5: making room evicts no more than it needs while evicted pages are still in flight.
+void case_evict(const std::string& dir) {
+    const size_t budget = 3 * page_bytes_here(32);
+    if (!tp::open(dir + "/manifest.bin", budget)) return;
+    Owned own;
+    Texture2D* s[kSources];
+    for (int k = 0; k < kSources; k++) s[k] = stand_in(own, k, 0);
+    // A, B and C (sources 0, 1 and 2's page 0) drawn and left in the GPU's queue, then D loads.
+    set_active_target(g_rt);
+    gl_clear(true, true, Color{0, 0, 0, 0}, 0.0f);
+    gl_push_matrix();
+    gl_load_pixel_matrix(0, float(kS), 0, float(kS));
+    for (int k = 0; k < 3; k++) {
+        Mesh* q = frame_quad(own, 0, float(3 + 18 * k), 3);
+        set_pass(material(own, s[k]), 0);
+        draw_mesh_now(q, -1, Matrix4::identity());
+    }
+    gl_pop_matrix();
+    const uint64_t ev = tp::snapshot().evictions;
+    gfx::Texture* d = tp::acquire(3 * kPagesPerSource);
+    const uint64_t evicted = tp::snapshot().evictions - ev;
+    const bool b = tp::page_state(kPagesPerSource).resident, c = tp::page_state(2 * kPagesPerSource).resident;
+    if (d) tp::release(3 * kPagesPerSource);
+    set_active_target(nullptr);
+    check(d && evicted <= 1 && b && c, "evict: D loaded under a three-page budget after A, B and C were drawn: " +
+                                           std::to_string(evicted) + " evicted, B " + (b ? "kept" : "evicted") + ", C " +
+                                           (c ? "kept" : "evicted"));
+}
+
+// A manifest of one source and one page with these sides (the page file isn't written).
+bool write_cap_manifest(const std::string& path, int source_side, int page_side) {
+    std::vector<uint8_t> man = {'R', 'D', 'T', 'X', 'P', 'A', 'C', 'K'};
+    put(man, tp::kManifestVersion, 4);
+    put(man, 1, 4);
+    put(man, 1, 4);
+    put(man, 0, 4);
+    put(man, 0, 4);
+    const std::string name = "big.bin";
+    put(man, name.size(), 2);
+    man.insert(man.end(), name.begin(), name.end());
+    put(man, uint32_t(page_side), 2);
+    put(man, uint32_t(page_side), 2);
+    put(man, tp::kRGBA8, 4);
+    put(man, uint64_t(page_side) * uint64_t(page_side) * 4, 4);
+    for (int i = 0; i < 32; i++) man.push_back(0);
+    put(man, 1, 8);
+    for (int i = 0; i < 32; i++) man.push_back(0);
+    put(man, uint32_t(source_side), 2);
+    put(man, uint32_t(source_side), 2);
+    put(man, tp::kEdgeNone, 4);
+    put(man, 1, 4);
+    for (int v : {0, 0, 1, 1, 0}) put(man, uint32_t(v), 2);
+    put(man, 0, 2);
+    return write_file(path, man);
+}
+
+// Finding 6: pages no backend can make, and sources over the format's side, are refused when the
+// manifest is read, before any page is.
+void case_caps(const std::string& root, const std::string& dir) {
+    struct Cap {
+        const char* what;
+        int source, page;
+    };
+    const Cap caps[] = {{"an 8192x8192 page", 8192, 8192}, {"a 32768x32768 source", 32768, 16}};
+    for (const Cap& c : caps) {
+        const std::string path = root + "/cap-" + std::to_string(c.source) + "-" + std::to_string(c.page) + ".bin";
+        if (!write_cap_manifest(path, c.source, c.page)) {
+            check(false, std::string("caps: ") + c.what + ": the manifest is written");
+            continue;
+        }
+        const bool opened = tp::open(path, 0);
+        check(!opened, std::string("caps: a manifest with ") + c.what + " is refused");
+    }
+    tp::close();
+    if (!tp::open(dir + "/manifest.bin", 0)) {
+        check(false, "caps: the pack opens again");
+        return;
+    }
+    // No CPU memory for a page's bytes: as no device memory, this frame's draw falls back and the
+    // page stays usable.
+    Owned own;
+    Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0);
+    Mesh* q = frame_quad(own, 0, 3, 3);
+    tp::inject_read_alloc_failures(1);
+    uint64_t red = redirected();
+    expect_same("caps: a page whose bytes have no CPU memory", draw_now({{q, material(own, s)}}), draw_now({{q, material(own, r)}}));
+    tp::inject_read_alloc_failures(0);
+    check(redirected() == red && tp::is_stand_in(s) && !tp::page_state(0).bad,
+          "caps: ... fell back for the draw, and the stand-in and the page stayed usable");
+    tp::trim();
+    red = redirected();
+    expect_same("caps: ... the next frame's draw", draw_now({{q, material(own, s)}}), draw_now({{q, material(own, r)}}));
+    check(redirected() == red + 1, "caps: ... went to the page");
+}
+
+// Finding 4: on GXM a declaration holds only for the Cg programs it names, which are the ones GXM
+// runs; Direct3D 11 runs the game's DXBC, which the declaration names too.
+void case_binding(const std::string& root, const std::string& dir) {
+    const std::string other = root + "/other-cg";
+    if (!write_pack(other, PackKind::OtherCg) || !tp::open(other + "/manifest.bin", 0)) {
+        check(false, "binding: a pack declaring other Cg programs opens");
+        return;
+    }
+    {
+        Owned own;
+        Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0);
+        Mesh* q = frame_quad(own, 0, 3, 3);
+        const uint64_t red = redirected(), pass = outcome(tp::Outcome::DecodedPass);
+        expect_same("binding: a declaration of the game's programs with other Cg programs", draw_now({{q, material(own, s)}}),
+                    draw_now({{q, material(own, r)}}));
+#ifdef __vita__
+        check(redirected() == red && !tp::is_stand_in(s) && outcome(tp::Outcome::DecodedPass) > pass,
+              "binding: ... GXM runs Cg programs the declaration doesn't name: it decoded its source");
+#else
+        check(redirected() == red + 1 && tp::is_stand_in(s) && outcome(tp::Outcome::DecodedPass) == pass,
+              "binding: ... Direct3D 11 runs the declared DXBC: it went to its page");
+#endif
+    }
+    tp::close();
+    if (!tp::open(dir + "/manifest.bin", 0)) {
+        check(false, "binding: the pack opens again");
+        return;
+    }
+    Owned own;
+    Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0);
+    Mesh* q = frame_quad(own, 0, 3, 3);
+    const uint64_t red = redirected();
+    expect_same("binding: the declaration naming the Cg programs this build runs", draw_now({{q, material(own, s)}}),
+                draw_now({{q, material(own, r)}}));
+    check(redirected() == red + 1 && tp::is_stand_in(s), "binding: ... went to its page");
+}
+
+// Finding 7: pages are read from the folder the manifest was opened in, even if the path names
+// another folder by the time they are first drawn.
+void case_pinned(const std::string& root) {
+#ifdef __vita__
+    (void)root;
+    info("pinned: the Vita has no relative opens: pages are opened by path, and their type and size are checked on the fd");
+#else
+    auto rename_dir = [](const std::string& from, const std::string& to) { return std::rename(from.c_str(), to.c_str()) == 0; };
+    std::string dir;
+    for (int n = 0; n < 1000 && dir.empty(); n++) {
+        const std::string d = root + "/pinned" + std::to_string(n);
+        if (RADICAL_MKDIR(d.c_str()) == 0) dir = d;
+    }
+    if (dir.empty() || !write_pack(dir, PackKind::Good) || !tp::open(dir + "/manifest.bin", 0)) {
+        check(false, "pinned: a copy of the pack opens");
+        return;
+    }
+    const bool moved = rename_dir(dir, dir + "-moved");
+    if (moved && !write_pack(dir, PackKind::Damaged)) check(false, "pinned: a damaged pack is written in the old place");
+    Owned own;
+    Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0);
+    Mesh* q = frame_quad(own, 0, 3, 3);
+    expect_same("pinned: a page first drawn after the folder was " + std::string(moved ? "moved and replaced" : "found pinned"),
+                draw_now({{q, material(own, s)}}), draw_now({{q, material(own, r)}}));
+    check(tp::is_stand_in(s) && !tp::page_state(0).bad,
+          std::string("pinned: ... it was read from the folder the manifest was opened in (") +
+              (moved ? "the folder could be moved" : "the folder can't be moved while the pack is open") + ")");
+#endif
+}
+
 }  // namespace
 
 void texture_pack_synthetic(const std::string& dir_in, const std::string& cases, const ProbeCheck& check_fn, const ProbeInfo& info_fn) {
@@ -872,7 +1313,27 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
     if (want("samplers")) case_samplers();
     if (want("filters")) case_filters();
     if (want("loads")) case_loads();
+    if (want("st")) case_st();
+    if (want("passes")) case_passes();
+    if (want("shared-sampler")) case_shared_sampler();
     tp::log_run_end();
+    if (want("nomemory")) {
+        case_nomemory(dir);
+        tp::log_run_end();
+    }
+    if (want("evict")) {
+        case_evict(dir);
+        tp::log_run_end();
+    }
+    if (want("caps")) {
+        case_caps(dir_in, dir);
+        tp::log_run_end();
+    }
+    if (want("binding")) case_binding(dir_in, dir);
+    if (want("pinned")) {
+        case_pinned(dir_in);
+        tp::log_run_end();
+    }
     if (want("pages")) {
         case_pages(bad);
         tp::log_run_end();

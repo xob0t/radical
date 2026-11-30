@@ -49,4 +49,16 @@ size_t attrib_format_bytes(AttribFormat f) {
     }
 }
 
+namespace {
+int g_injected_texture_failures = 0;
+}
+
+void inject_texture_failures(int n) { g_injected_texture_failures = n > 0 ? n : 0; }
+
+bool take_injected_texture_failure() {
+    if (g_injected_texture_failures <= 0) return false;
+    g_injected_texture_failures--;
+    return true;
+}
+
 }  // namespace radical::gfx
