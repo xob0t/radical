@@ -9,6 +9,13 @@ Radical is an open Unity-compatible runtime for the PS Vita and PC. Read `docs/p
 - Never play sound through the speakers. Run with `RADICAL_AUDIO=null`, or `RADICAL_AUDIO=wav:<absolute path under work/>` to record the mix (see `runtime/audio/audio.h`). Without `RADICAL_AUDIO`, a hidden window also means null, but say it explicitly.
 - Don't start GUI tools, installers or editors that show windows. If a step really needs one, stop and ask.
 
+## Engine and game ports
+
+- Radical is the engine and stays generic. Its code, tools and docs never carry one game's knowledge. That rules out a game's repair rules, gates, platform passes, library replacements, asset layouts, input scripts and packaging. Radical offers hooks that a game port fills in, such as texture substitution from a manifest, the recovered-IL pipeline driver, the run harness and the ownership check.
+- Game-specific work lives in that game's port repo. T2D's is `xob0t/t2d-radical` (private, checked out at `C:\Users\admin\.t3\projects\t2d-radical`), with its own `AGENTS.md`.
+- If a game needs something new from the engine, add a generic hook here in one PR and the game's side in its port in another. Each PR names the other.
+- T2D-specific code that is still here (`tools/recovered/rules`, `gate.txt`, the Steam platform pass, `tools/recovered/incontrol`, the T2D input scripts and coverage runs) is moving to t2d-radical. Don't add more.
+
 ## Content
 
 - No game files in the repo. That covers assets, dumped data, shader blobs, and recovered or decompiled game code. It also covers anything from Unity's or Sony's installers, including libil2cpp. Run output goes under `work/`, which is gitignored.
@@ -26,7 +33,7 @@ Radical is an open Unity-compatible runtime for the PS Vita and PC. Read `docs/p
 - Every agent works in its own git worktree on its own branch, never in the main checkout. Name branches `<area>/<short-topic>`, for example `input/keyboard-gamepad`.
 - When the work is done and verified, push the branch and open a pull request against `main` with `gh pr create`. In the PR description, say what changed, how you verified it (commands and results), and what's left. Never push to `main` directly, merge your own PR or force-push someone else's branch.
 - Keep each PR to one topic. If your work depends on another open PR, branch from that PR's branch and say so in the description.
-- Don't create other repos, and don't change the repo's settings or visibility.
+- Don't create other repos (game port repos are created by the user or the orchestrator), and don't change any repo's settings or visibility.
 
 ## Shared hardware
 
