@@ -4,6 +4,7 @@
 #include <unordered_set>
 
 #include "assets/assets.h"
+#include "render/atlas.h"
 #include "core/log.h"
 #include "render/formats.h"
 #include "render/image.h"
@@ -61,6 +62,7 @@ int mip_levels(int w, int h) {
 Texture2D::~Texture2D() { forget_texture(this); }
 
 void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
+    atlas_pack = -1;
     width = std::max(1, w);
     height = std::max(1, h);
     mip_count = mips ? mip_levels(width, height) : 1;
@@ -73,6 +75,7 @@ void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
 }
 
 bool Texture2D::load_image(const uint8_t* data, size_t size, bool mark_non_readable) {
+    atlas_pack = -1;
     int w = 0, h = 0;
     // Unity's rows run bottom first; image files top first.
     if (!image::decode(data, size, pixels, w, h, true)) return false;
@@ -92,6 +95,10 @@ bool Texture2D::load_image(const uint8_t* data, size_t size, bool mark_non_reada
 }
 
 void Texture2D::apply(bool update_mips, bool make_non_readable) {
+    if (atlas_pack >= 0) {  // a repacked atlas's stand-in has no pixels to upload (render/atlas.h)
+        if (make_non_readable) readable = false;
+        return;
+    }
     dirty = true;
     gpu();
     if (make_non_readable) {
@@ -128,6 +135,7 @@ void Texture2D::load_source() {
 }
 
 gfx::Texture* Texture2D::gpu() {
+    if (atlas_pack >= 0) atlas::materialize(this);
     if (source && !source_loaded) load_source();
     if (!dirty) return tex.get();
     dirty = false;

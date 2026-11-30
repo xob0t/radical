@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "core/log.h"
+#include "render/atlas.h"
 #include "render/formats.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -208,6 +209,7 @@ RADICAL_ICALL("UnityEngine.ImageConversion::LoadImage_Injected(System.IntPtr,Uni
               bool, image_conversion_load_image, (intptr_t tex, ManagedSpanWrapper* data, bool mark_non_readable)) {
     auto* t = object_cast<Texture2D>(tex);
     if (!t || !data || !data->begin || data->length <= 0) return false;
+    if (atlas::adopt(t, static_cast<const uint8_t*>(data->begin), size_t(data->length), mark_non_readable)) return true;
     bool ok = t->load_image(static_cast<const uint8_t*>(data->begin), size_t(data->length), mark_non_readable);
     if (!ok) RWARN("texture", "LoadImage: %d bytes did not decode as PNG or JPEG", data->length);
     return ok;

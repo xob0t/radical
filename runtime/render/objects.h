@@ -47,6 +47,9 @@ public:
     // A texture from a serialized file: its pixels are read on first use.
     serialize::ObjectHandle source;
     bool source_loaded = false;
+    // A repacked atlas's stand-in (render/atlas.h): the pack's index, or -1. It has no pixels; draws
+    // go to its pages, and anything else decodes the pack (atlas::materialize).
+    int16_t atlas_pack = -1;
 
     gfx::Texture* gpu() override;
     // Resizes the CPU copy to w x h RGBA8 (mips as asked), filled with `fill`.

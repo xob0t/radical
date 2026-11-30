@@ -11,6 +11,7 @@
 
 #include "core/log.h"
 #include "player/player.h"
+#include "render/atlas.h"
 #include "render/formats.h"
 #include "render/geometry_pool.h"
 #include "render/material.h"
@@ -98,6 +99,21 @@ struct Builtins {
 const Builtins& builtins() {
     static Builtins b;
     return b;
+}
+
+// A draw from a repacked atlas's stand-in goes to its page (render/atlas.h): the mesh with page UVs
+// and the page as the main texture, which the draw's own properties then hold.
+bool atlas_redirect(Mesh*& mesh, const PropertySheet* mpb, const PropertySheet* material, PropertySheet& out) {
+    const int32_t id = builtins().main_tex;
+    const PropValue* v = mpb ? mpb->find(id) : nullptr;
+    if (!v && material) v = material->find(id);
+    if (!v || v->type != PropValue::Type::Texture || !v->texture) return false;
+    Mesh* m = nullptr;
+    Texture* page = nullptr;
+    if (!atlas::redirect(v->texture, mesh, m, page)) return false;
+    mesh = m;
+    out.set_texture(id, page);
+    return true;
 }
 
 // "_MainTex_ST" and friends: values derived from a texture property.
@@ -923,9 +939,16 @@ void draw_queue_for(Camera* cam) {
     for (Queued& q : g_queue) {
         if (q.camera ? q.camera != cam : !((cam->culling_mask >> (q.layer & 31)) & 1u)) continue;
         if (!q.mesh || !q.material || !q.material->shader || !q.material->shader->data) continue;
+        // Here, not at DrawMesh: a material's own texture is read when the camera draws, as in Unity.
+        if (atlas::active() && atlas_redirect(q.mesh, q.has_props ? &q.props : nullptr, &q.material->props, q.props))
+            q.has_props = true;
         items.push_back(&q);
     }
     if (items.empty()) return;
+    struct AtlasQueue {
+        AtlasQueue() { atlas::queue_begin(); }
+        ~AtlasQueue() { atlas::queue_end(); }
+    } atlas_queue;
     Vector3 cam_pos{0, 0, 0}, fwd{0, 0, 1};
     if (Transform* t = cam->game_object ? cam->game_object->transform() : nullptr) {
         cam_pos = t->position();
@@ -1141,6 +1164,11 @@ void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model) {
     const SubShader* sub = g_pass.shader->active();
     if (!sub) return;
     Props p{nullptr, &g_pass.props, g_pass.shader.get()};
+    static PropertySheet page_props;
+    if (atlas::active()) {
+        page_props.clear();
+        if (atlas_redirect(mesh, nullptr, &g_pass.props, page_props)) p.mpb = &page_props;
+    }
     DrawEnv env = make_env(model);
     int first = submesh < 0 ? 0 : submesh, last = submesh < 0 ? mesh->submesh_count() - 1 : submesh;
     for (int s = first; s <= last; s++) {

@@ -8,6 +8,7 @@
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "render/atlas.h"
 #include "render/geometry_pool.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -362,6 +363,7 @@ MeshBlobStats mesh_blob_stats() {
 // --- Mesh: storage -------------------------------------------------------------------------------
 
 Mesh::~Mesh() {
+    atlas::forget_mesh(this);
     MeshBlob* all[kChannels];
     gather(all);
     for (MeshBlob* b : all) unref(b);

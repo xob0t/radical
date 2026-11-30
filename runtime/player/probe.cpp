@@ -21,6 +21,8 @@
 //              every kind (palette, gray 1-16 bit, gray+alpha, RGB, RGBA, tRNS, Adam7)
 //   mesh       the native Mesh: channels, formats, sharing, bounds, submeshes, Clear,
 //              UploadMeshData (called directly: the game's metadata has no Mesh getters)
+//   atlas      the repacked atlases (with --atlas): every rect of every pack drawn from the pack
+//              and from its page through the device, compared (render/atlas_check.cpp)
 #ifdef _WIN32
 #include <windows.h>
 #include <d3dcommon.h>
@@ -31,6 +33,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <sstream>
@@ -47,6 +50,7 @@
 #include "player/player.h"
 #include "player/report.h"
 #include "player/test_calls.h"
+#include "render/atlas.h"
 #include "render/dxbc_scan.h"
 #include "render/geometry_pool.h"
 #include "render/image.h"
@@ -1076,17 +1080,42 @@ void probe_testcalls() {
           "sandbox: this run's persistentDataPath and PlayerPrefs share the temp cache's sandbox");
 }
 
+// The repacked atlases (render/atlas.h): every rect of every pack drawn from the pack and from its
+// page, compared. Needs --atlas. RADICAL_ATLAS_CHECK_PACKS=n checks the first n packs only.
+void probe_atlas() {
+    if (!render::atlas::active()) {
+        check(false, "atlas: needs --atlas <folder>");
+        return;
+    }
+    int limit = 0;
+    if (const char* e = std::getenv("RADICAL_ATLAS_CHECK_PACKS")) limit = std::atoi(e);
+    std::vector<render::atlas::CheckResult> results = render::atlas::check_draws(limit);
+    check(!results.empty(), "atlas: the check ran (%zu pack x variant passes)", results.size());
+    for (const auto& r : results) {
+        // Quads at 1:1 sample texel centres: they must match exactly. Scaled and rotated ones sample
+        // anywhere in a texel; their figures are reported.
+        const bool exact = std::strncmp(r.variant, "1:1", 3) == 0;
+        const bool ok = !r.failed && r.pixels_drawn > 0 && (!exact || r.pixels_differing == 0);
+        check(ok, "atlas: pack %d %-16s %5d rects (%d too big), %lld pixels drawn, %lld differ (max %d per channel)%s", r.pack,
+              r.variant, r.rects, r.skipped, r.pixels_drawn, r.pixels_differing, r.max_channel_difference,
+              exact ? "" : " [reported, not required]");
+    }
+    render::atlas::log_run_end();
+}
+
 int run_probes(const std::string& names) {
     const std::pair<const char*, std::function<void()>> all[] = {
         {"scene", probe_scene}, {"find", probe_find}, {"resources", probe_resources},
         {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input},
-        {"testcalls", probe_testcalls}, {"mesh", probe_mesh}, {"batching", probe_batching}, {"png", probe_png}};
+        {"testcalls", probe_testcalls}, {"mesh", probe_mesh}, {"batching", probe_batching}, {"png", probe_png},
+        {"atlas", probe_atlas}};
     std::vector<std::string> wanted;
     std::stringstream ss(names);
     for (std::string n; std::getline(ss, n, ',');) wanted.push_back(n);
     for (const auto& p : all) {
         bool run = false;
-        for (const std::string& w : wanted) run |= w == "all" || w == p.first;
+        // "all" leaves out atlas, which needs --atlas and a few minutes.
+        for (const std::string& w : wanted) run |= (w == "all" && std::strcmp(p.first, "atlas") != 0) || w == p.first;
         if (!run) continue;
         RLOG("probe", "--- %s", p.first);
         report::note_probe(std::string("--- ") + p.first);

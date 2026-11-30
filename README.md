@@ -17,6 +17,7 @@ There are no game files in this repository. You bring your own copy, and Radical
 - **PS Vita:**
   - Unity 6's IL2CPP runtime and Boehm GC build with the open vitasdk and pass their tests in the Vita3K emulator ([docs/vita-il2cpp.md](docs/vita-il2cpp.md)).
   - The engine's GXM port is in progress.
+  - T2D's 768 MiB of texture atlases are repacked at build time into pages of 32 to 110 MiB per level, served by the engine without changing the game's code ([docs/atlas.md](docs/atlas.md)).
   - Nothing has run on a real console yet.
 - **Steam:** Radical stubs Steam in the game's own code (recovered builds), so the game runs without it; leaderboards and Steam achievements are off, and the game's own achievements and local high scores stay. The platform pass in the recovered build's repair stage does this ([docs/recovered.md](docs/recovered.md), "Steam"); it is built but not yet run. It does no Steam emulation, and it only reads a genuine install: it refuses to start if the game's `steam_api64.dll` isn't Valve's. The shipped binary on PC still calls the real Steam.
 

@@ -241,13 +241,13 @@ Memory, as the probe logs it:
 
 The PC build holds 769 MiB of Texture2D: twelve 4096² RGBA32 atlases and one more (docs/performance.md). The Vita has 112 MiB of CDRAM and about 256 MiB of user main memory (more with the SFO's extended-memory attributes). The atlases can't be resident as the game makes them. The plan, per Codex's review in plan.md:
 
-1. **The port's frame-level repack.**
-   - The T2D port measured its repacked pages at 40 to 114 MB per level.
-   - They live in CDRAM, with overflow to main memory, and frame time stays the same in the overflow levels (`t2d-no-fate-vita/docs/textures.md`).
-   - Radical needs the same: pack per level, page in at level start.
-   - In Radical this is an engine-side residency rule behind `Texture2D`/LoadImage. It needs no game patch, because the game asks for its pages through `ImageConversion.LoadImage` on TextAssets that we serve.
+1. **The port's frame-level repack. Done: [atlas.md](atlas.md).**
+   - `tools/vita-pack/pack.py` repacks the frames into the port's 107 pages: 32 to 110 MiB per level as RGBA 4444, against the 768 MiB of packs.
+   - The engine serves them with no game patch. `LoadImage` on a pack's bytes makes a stand-in, and each draw from it goes to its page with the mesh's UVs moved.
+   - On Vita3K, GXM draws pack 0's rects from RGBA 4444 pages byte-identically to the pack uploaded as RGBA 4444.
+   - Pages load at their first draw for now. Loading a scene's pages ahead, as the port does, is still to do.
 2. **Formats.**
-   - RGBA4444 halves a page, and it is exact for the art's levels per the probe's rounding check. Whether 4 bits per channel are visually enough for T2D's palette needs a look.
+   - RGBA4444 halves a page. The art isn't 4-bit: rounding changes 24% to 99.5% of a pack's visible pixels. The port's console test judged it visually lossless.
    - BC1/BC3 (UBC) is 1/8 or 1/4 of RGBA8, and works swizzled. That needs a build-time encode step that the repack would run.
 3. **The C heap's peak is the decode.**
    - A 4096² LoadImage needs about 64 MiB at once on top of the page's device copy.
@@ -266,7 +266,7 @@ The PC build holds 769 MiB of Texture2D: twelve 4096² RGBA32 atlases and one mo
    - Link the libil2cpp port and the recovered-IL ARM build, and bind `il2cpp_api` statically.
    - Generate ARM icall thunks that carry the icall's index, as Win64's do. `stubs_generic.cpp` is a placeholder: it neither counts calls nor says which stub was reached.
    - Merge the two `sceKernelCreateThread` wraps.
-3. **The texture residency and repack rule**, above.
+3. **The atlas repack's next steps** ([atlas.md](atlas.md), "What's left"): runs in the game once the recovered build ticks, scene-ahead loading, and a CDRAM budget.
 4. **GXM features T2D doesn't need yet:** mip chains, stencil, MSAA, depth kept across scene splits, BC7 decode, non-square swizzle check, instancing.
 5. **Batch rings.** The renderer's batch rings are 4 + 1 MiB; T2D writes at most 28 KiB a frame into them. Sizing them per platform would save about 4.5 MiB of LPDDR.
 6. **Audio peaks.** The audio output clamps. A limiter would keep T2D's 2x peaks from clipping audibly.

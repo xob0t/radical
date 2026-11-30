@@ -2,7 +2,8 @@
 //
 //   radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]
 //           [--schemas <dir>] [--hand-scene] [--probe <names>]
-//           [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>] [-- ...]
+//           [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>]
+//           [--atlas <dir> [--atlas-budget <MiB>]] [-- ...]
 //
 // --game-assembly runs that GameAssembly.dll instead of the game's own (<game>/GameAssembly.dll), with
 // the il2cpp_data folder it was built with (Metadata/global-metadata.dat, Resources/) from --il2cpp-data
@@ -16,6 +17,10 @@
 // It must exist and hold every DLL the game's own Plugins/x86_64 holds (exit 2 otherwise), so a mistyped
 // folder can't send a library to the system search.
 //
+// --atlas serves the game's big texture atlases from repacked pages (runtime/render/atlas.h, docs/atlas.md):
+// the folder tools/vita-pack/pack.py writes (atlas.bin and its pages). --atlas-budget caps the resident pages,
+// counted at their size in the folder (default 0: no cap); past it the least recently drawn pages go.
+//
 // Steam: before it loads anything of the game's, radical checks the game's installed
 // <name>_Data/Plugins/x86_64/steam_api64.dll and, if --plugins names another folder, the steam_api64.dll there
 // too. Each must carry a valid Authenticode signature (WinVerifyTrust) whose signer is O=Valve Corp.;
@@ -26,7 +31,7 @@
 // Everything after "--" is ignored, so radical can stand in a Steam launch option
 // ("<path>/radical.exe" --game "<game dir>" -- %command%) and run as the Steam-launched game.
 //
-// Relative paths in --game, --work, --schemas, --dump-icalls, --game-assembly, --il2cpp-data, --plugins,
+// Relative paths in --game, --work, --schemas, --dump-icalls, --game-assembly, --il2cpp-data, --plugins, --atlas,
 // RADICAL_ICALL_TRACE, RADICAL_INPUT_SCRIPT,
 // RADICAL_RENDER_PROBE_DIR, RADICAL_AUDIO=wav:<path> and RADICAL_TEST_CALLS are resolved against the directory
 // radical was launched from, before it changes directory.
@@ -58,6 +63,7 @@
 #include "assets/settings.h"
 #include "core/log.h"
 #include "player/player.h"
+#include "render/atlas.h"
 #include "player/report.h"
 #include "player/timing.h"
 #include "scripting/icalls.h"
@@ -416,6 +422,7 @@ void usage() {
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
                  "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,settings,prefs,fields,input,testcalls]\n"
                  "               [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>]\n"
+                 "               [--atlas <dir> [--atlas-budget <MiB>]]\n"
                  "  --frames N   stop after N frames; default 0: run until the game quits or the window is closed\n"
                  "exit codes: 0 normal end; 1 runtime error (no game data or scene, a failed probe, suspended with\n"
                  "            nothing able to give focus back); 2 bad arguments or input script; 3 native crash\n");
@@ -424,7 +431,8 @@ void usage() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir;
+    std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir, atlas_dir;
+    int atlas_budget_mib = 0;
     if (argc == 3 && std::wstring(argv[1]) == L"--check-steam-api") {
         std::string why;
         bool ok = host::valve_signed(argv[2], why);
@@ -446,6 +454,8 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--game-assembly" && i + 1 < argc) game_assembly = argv[++i];
         else if (a == L"--il2cpp-data" && i + 1 < argc) il2cpp_data_dir = argv[++i];
         else if (a == L"--plugins" && i + 1 < argc) plugins_dir = argv[++i];
+        else if (a == L"--atlas" && i + 1 < argc) atlas_dir = argv[++i];
+        else if (a == L"--atlas-budget" && i + 1 < argc) atlas_budget_mib = _wtoi(argv[++i]);
         else if (a == L"--") break;  // the rest is ignored (e.g. Steam's %command%)
         else {
             usage();
@@ -469,6 +479,15 @@ int wmain(int argc, wchar_t** argv) {
     if (!game_assembly.empty() && !resolve("--game-assembly", game_assembly)) return 2;
     if (!il2cpp_data_dir.empty() && !resolve("--il2cpp-data", il2cpp_data_dir)) return 2;
     if (!plugins_dir.empty() && !resolve("--plugins", plugins_dir)) return 2;
+    if (!atlas_dir.empty() && !resolve("--atlas", atlas_dir)) return 2;
+    if (!atlas_dir.empty() && !exists(atlas_dir + L"\\atlas.bin")) {
+        std::fprintf(stderr, "no atlas.bin in --atlas %s (tools/vita-pack/pack.py writes it)\n", narrow(atlas_dir).c_str());
+        return 2;
+    }
+    if (atlas_budget_mib < 0 || (atlas_budget_mib && atlas_dir.empty())) {
+        std::fprintf(stderr, "--atlas-budget needs --atlas and a size in MiB\n");
+        return 2;
+    }
     // Code built from other IL needs the metadata built with it: the two go together.
     if (game_assembly.empty() != il2cpp_data_dir.empty()) {
         std::fprintf(stderr, "--game-assembly and --il2cpp-data go together\n");
@@ -519,6 +538,7 @@ int wmain(int argc, wchar_t** argv) {
         std::fclose(f);
     }
     log_open(narrow(run_dir + L"\\radical.log").c_str());
+    if (!atlas_dir.empty() && !render::atlas::open(narrow(atlas_dir), size_t(atlas_budget_mib) << 20)) return 2;
     g_report_path = narrow(run_dir + L"\\icall-report.txt");
     AddVectoredExceptionHandler(1, first_chance);
     SetUnhandledExceptionFilter(unhandled);

@@ -11,6 +11,7 @@
 #include "core/log.h"
 #include "core/object.h"
 #include "core/platform.h"
+#include "render/atlas.h"
 #include "render/geometry_pool.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -195,6 +196,7 @@ void frame_end(int frame, double work_seconds) {
     RLOG("stats", "frames %d-%d: work p50 %.2f p99 %.2f max %.2f ms", g_window_first, frame, p50, p99, mx);
     log_draws(g_window_first, frame);
     log_memory(("frame " + std::to_string(frame)).c_str());
+    render::atlas::log_window(g_window_first, frame);
     g_window.clear();
     g_window_first = -1;
 }
@@ -208,6 +210,7 @@ void run_end() {
              w.size(), p50, p90, p99, mx);
     }
     log_memory("end of run");
+    render::atlas::log_run_end();
 }
 
 }  // namespace radical::player::stats
