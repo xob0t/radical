@@ -335,25 +335,35 @@ std::vector<uint8_t> draw_now(const std::vector<Draw>& draws) {
     return out;
 }
 
+// The cameras' targets, made once for the whole probe. On Vita3K, memory that was a render target
+// keeps being read as that target's surface after it is freed: a texture made later at the same
+// address would draw the old target's pixels. Targets that live as long as the probe can't do that.
+std::vector<std::unique_ptr<RenderTexture>> g_cam_rts;
+
+RenderTexture* camera_target(size_t i) {
+    while (g_cam_rts.size() <= i) {
+        std::unique_ptr<RenderTexture> rt(new RenderTexture());
+        rt->width = rt->height = kS;
+        rt->color_format = fmt::R8G8B8A8_UNorm;
+        rt->depth_format = fmt::D24_UNorm_S8_UInt;
+        rt->create();
+        g_cam_rts.push_back(std::move(rt));
+    }
+    return g_cam_rts[i].get();
+}
+
 // Graphics.DrawMesh for the camera(s), each camera rendered into its own target. Positions are
 // world units = pixels, the origin at the target's bottom-left corner.
 std::vector<std::vector<uint8_t>> draw_queued(const std::vector<Draw>& draws, int cameras) {
     Owned own;
     std::vector<Camera*> cams;
-    std::vector<RenderTexture*> rts;
     for (int c = 0; c < cameras; c++) {
-        auto* rt = own.keep(new RenderTexture());
-        rt->width = rt->height = kS;
-        rt->color_format = fmt::R8G8B8A8_UNorm;
-        rt->depth_format = fmt::D24_UNorm_S8_UInt;
-        rt->create();
         auto* cam = own.keep(new Camera());
         cam->orthographic = true;
         cam->orthographic_size = kS / 2.0f;
-        cam->target_texture = rt;
+        cam->target_texture = camera_target(size_t(c));
         cam->clear_flags = 2;
         cams.push_back(cam);
-        rts.push_back(rt);
     }
     // For no camera in particular, so every camera draws the same queue entries.
     const Matrix4 to_centre = Matrix4::trs({-kS / 2.0f, -kS / 2.0f, 0}, Quaternion{0, 0, 0, 1}, {1, 1, 1});
@@ -362,11 +372,9 @@ std::vector<std::vector<uint8_t>> draw_queued(const std::vector<Draw>& draws, in
     for (size_t c = 0; c < cams.size(); c++) {
         render_camera_scene(cams[c]);
         out.emplace_back();
-        read_back(rts[c], 0, 0, kS, kS, out.back());
+        read_back(camera_target(c), 0, 0, kS, kS, out.back());
     }
     discard_frame_queue();
-    // Cameras before their targets.
-    for (auto it = own.objects.rbegin(); it != own.objects.rend(); ++it) it->reset();
     return out;
 }
 
@@ -387,8 +395,19 @@ bool same(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
     return drawn && a == b;
 }
 
+std::string g_png_dir;  // where a failed comparison's two read-backs go
+int g_failed_pngs = 0;
+
 void expect_same(const std::string& what, const std::vector<uint8_t>& with_pack, const std::vector<uint8_t>& reference) {
-    check(same(with_pack, reference), what + ": the same as the decoded sources (" + diff(with_pack, reference) + ")");
+    const bool ok = same(with_pack, reference);
+    std::string where;
+    if (!ok && !g_png_dir.empty() && with_pack.size() == size_t(kS) * kS * 4 && reference.size() == with_pack.size()) {
+        const std::string base = g_png_dir + "/failed-" + std::to_string(++g_failed_pngs);
+        image::write_png(base + "-pack.png", with_pack.data(), kS, kS);
+        image::write_png(base + "-source.png", reference.data(), kS, kS);
+        where = "; " + base + "-{pack,source}.png";
+    }
+    check(ok, what + ": the same as the decoded sources (" + diff(with_pack, reference) + ")" + where);
 }
 
 uint64_t outcome(tp::Outcome o) { return tp::snapshot().outcomes[int(o)]; }
@@ -693,15 +712,22 @@ void case_budget(const std::string& dir) {
     tp::Snapshot after_camera = tp::snapshot();
     auto want = draw_queued(ref, 1)[0];
     expect_same("budget: eight draws from four pages under a one-page budget", got, want);
-    // The read-backs waited for the GPU, so the evicted pages' fences have passed.
+    // The read-backs ended the scenes and waited for the GPU: a trim (as at each frame's end) now
+    // brings the pages back within the budget. On GXM the camera's scene kept all four until then.
+    tp::trim();
     tp::Snapshot snap = tp::snapshot();
-    char line[320];
-    std::snprintf(line, sizeof line,
-                  "budget: nothing pinned after the camera (%d), %zu bytes resident of %zu, %llu loads, %llu evictions, peak %zu "
-                  "with frees in flight (at most %zu over), %llu loads over budget, %d unusable",
-                  after_camera.pinned, snap.resident, budget, (unsigned long long)snap.loads, (unsigned long long)snap.evictions,
-                  snap.peak, snap.worst_over, (unsigned long long)snap.over_budget, snap.bad);
-    check(after_camera.pinned == 0 && snap.resident <= budget && snap.loads >= 4 && snap.bad == 0, line);
+    // std::to_string, not %zu: vitasdk's printf has no z modifier.
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    const std::string line = "budget: nothing pinned after the camera (" + std::to_string(after_camera.pinned) + "), " +
+                             z(snap.resident) + " bytes resident of " + z(budget) + ", " + z(snap.loads) + " loads, " +
+                             z(snap.evictions) + " evictions, peak " + z(snap.peak) + " with frees in flight (at most " +
+                             z(snap.worst_over) + " over), " + z(snap.over_budget) + " loads over budget, " +
+                             std::to_string(snap.bad) + " unusable";
+    bool ok = after_camera.pinned == 0 && snap.resident <= budget && snap.loads >= 4 && snap.bad == 0;
+#ifdef __vita__
+    ok = ok && snap.loads == 4;  // each of the four pages once: the scene kept them all
+#endif
+    check(ok, line);
 }
 
 void case_abab(const std::string& dir) {
@@ -724,12 +750,11 @@ void case_abab(const std::string& dir) {
     const tp::PageState pa = tp::page_state(0), pb = tp::page_state(kPagesPerSource);
     auto want = draw_now(ref);
     expect_same("abab: A, B, A, B in one scene under a one-page budget", got, want);
-    char line[320];
-    std::snprintf(line, sizeof line,
-                  "abab: %llu of 4 draws to pages; A loaded %u times, B %u; %llu evictions; peak %zu of a %zu budget (at most "
-                  "%zu over); %d unusable, %llu failed allocations",
-                  (unsigned long long)to_pages, pa.loads, pb.loads, (unsigned long long)snap.evictions, snap.peak, budget,
-                  snap.worst_over, snap.bad, (unsigned long long)snap.failed_allocations);
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    const std::string line = "abab: " + z(to_pages) + " of 4 draws to pages; A loaded " + z(pa.loads) + " times, B " +
+                             z(pb.loads) + "; " + z(snap.evictions) + " evictions; peak " + z(snap.peak) + " of a " + z(budget) +
+                             " budget (at most " + z(snap.worst_over) + " over); " + std::to_string(snap.bad) + " unusable, " +
+                             z(snap.failed_allocations) + " failed allocations";
     bool ok = to_pages == 4 && snap.bad == 0 && snap.failed_allocations == 0 && pa.loads + pb.loads <= 4 && snap.worst_over <= budget;
 #ifdef __vita__
     // GXM can't finish the scene in progress early: A and B both stay for the scene, loaded once each.
@@ -820,6 +845,8 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
     }
     RADICAL_MKDIR(dir_in.c_str());
     const std::string dir = dir_in + "/good", bad = dir_in + "/damaged", undeclared = dir_in + "/undeclared";
+    g_png_dir = dir_in;
+    g_failed_pngs = 0;
     g_synth.blit = program_pairs("Hidden/BlitCopy");
     g_synth.sprite = program_pairs("Sprites/Default");
     if (g_synth.blit.empty()) {
@@ -863,6 +890,7 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
     if (want("close")) case_close(dir);
     tp::close();
     g_rt = nullptr;
+    g_cam_rts.clear();
 }
 
 void probe_texture_pack_synthetic() {

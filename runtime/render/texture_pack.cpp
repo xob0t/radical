@@ -690,6 +690,12 @@ void release(int i) {
     note_peak();
 }
 
+void trim() {
+    if (!g.active || !g.budget) return;
+    if (g.resident + in_flight_bytes() > g.budget) make_room(0);
+    note_peak();
+}
+
 void count(Outcome o, Texture2D* stand_in) {
     g.stats.outcomes[int(o)]++;
     if (Source* s = source_of(stand_in)) s->outcomes[int(o)]++;

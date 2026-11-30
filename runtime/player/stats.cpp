@@ -167,6 +167,8 @@ void log_draws(int first, int last) {
 void exclude(double seconds) { g_excluded += seconds; }
 
 void frame_end(int frame, double work_seconds) {
+    // Pages the frame's scenes kept past the budget go once the device can let them (texture_pack.h).
+    render::texture_pack::trim();
     float ms = float(std::max(0.0, work_seconds - g_excluded) * 1000.0);
     g_excluded = 0;
     // A slow frame with the GC's used bytes before and after: a drop means a collection ran.

@@ -91,6 +91,9 @@ const char* map_result_name(MapResult r);
 // used now (missing, damaged, no device, or no device memory): the draw then falls back.
 gfx::Texture* acquire(int page);
 void release(int page);
+// Evicts pages back within the budget where it can: after the work in progress that kept them
+// has ended (the player calls it every frame).
+void trim();
 
 // A mesh going away: its copies go too (draws holding one keep it until they are done).
 void forget_mesh(const Mesh* m);

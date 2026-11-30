@@ -591,7 +591,8 @@ void probe_touch() {
 // game's pack runs when tools/texture-pack/stage.sh staged one: it writes the manifest's SHA-256 to
 // kTexturePackRequest, and then the pack must be there and be that manifest, or the step fails.
 void probe_texture_pack() {
-    player::texture_pack_synthetic(kOut + "/texture-pack-synthetic", "all", check,
+    player::texture_pack_synthetic(kOut + "/texture-pack-synthetic",
+                                   "all", check,
                                    [](const std::string& line) { RLOG("probe", "%s", line.c_str()); });
     std::string want;
     if (std::FILE* f = std::fopen(kTexturePackRequest.c_str(), "rb")) {
