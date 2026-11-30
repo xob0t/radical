@@ -46,10 +46,13 @@ public:
     HeadBytes(std::shared_ptr<Bytes> base, std::vector<uint8_t> head) : base_(std::move(base)), head_(std::move(head)) {}
     ~HeadBytes() override { g_read_ahead_used.fetch_sub(int64_t(head_.size())); }
     uint64_t size() const override { return base_->size(); }
+    // What the read-ahead holds comes from memory, and only the rest from the file.
     bool read(uint64_t offset, void* dst, size_t len) override {
-        if (const uint8_t* v = view(offset, len)) {
-            std::memcpy(dst, v, len);
-            return true;
+        if (offset < head_.size()) {
+            const size_t mine = size_t(std::min<uint64_t>(len, head_.size() - offset));
+            std::memcpy(dst, head_.data() + offset, mine);
+            if (mine == len) return true;
+            return base_->read(offset + mine, static_cast<uint8_t*>(dst) + mine, len - mine);
         }
         return base_->read(offset, dst, len);
     }
@@ -72,12 +75,21 @@ void ClipAudio::set_read_ahead(size_t bytes, uint64_t budget) {
     g_read_ahead_budget.store(int64_t(budget));
 }
 
-bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error, double& file_seconds) const {
+bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error, double& file_seconds,
+                          const Yield& between_reads) const {
+    // With `between_reads` a large read is made in pieces, and it is called between them.
+    constexpr size_t kPiece = 256 * 1024;
     auto read = [&](uint64_t offset, void* dst, size_t len) {
-        const double t0 = now_seconds();
-        const bool ok = bank->read(offset, dst, len);
-        file_seconds += now_seconds() - t0;
-        return ok;
+        for (size_t done = 0; done < len;) {
+            if (done > 0 && between_reads) between_reads();
+            const size_t n = between_reads ? std::min(kPiece, len - done) : len - done;
+            const double t0 = now_seconds();
+            const bool ok = bank->read(offset + done, static_cast<uint8_t*>(dst) + done, n);
+            file_seconds += now_seconds() - t0;
+            if (!ok) return false;
+            done += n;
+        }
+        return true;
     };
     // One read where it can be: a streaming clip's header with the start of its sound (the read-ahead), and the
     // whole bank of a clip kept in memory.
@@ -103,6 +115,7 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
     original_codec_ = s.codec;
 
     std::shared_ptr<Bytes> data;
+    const uint64_t bank_size = head.size();
     if (streaming) {
         data = std::make_shared<SliceBytes>(bank, s.data_offset, s.data_size);
         // The sound's part of what was read stays, if the budget has room for it.
@@ -116,31 +129,31 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
             g_read_ahead_used.fetch_sub(int64_t(keep));
         }
     } else {
-        std::vector<uint8_t> bytes(size_t(s.data_size));
-        if (head.size() >= s.data_offset + s.data_size) {
-            std::memcpy(bytes.data(), head.data() + s.data_offset, bytes.size());
-        } else if (!read(s.data_offset, bytes.data(), bytes.size())) {
+        // The bank read whole is the one copy kept: the sound is its range of it, not a copy.
+        if (bank_size < s.data_offset + s.data_size) {
             if (error) *error = "cannot read the sound data";
             return false;
         }
-        data = std::make_shared<MemoryBytes>(std::move(bytes));
+        data = std::make_shared<SliceBytes>(std::make_shared<MemoryBytes>(std::move(head)), s.data_offset,
+                                            s.data_size);
     }
 
     if (load_type_ == LoadType::DecompressOnLoad && s.codec != Codec::PCM16) {
-        // Decode now, keep PCM16 (as FMOD does for decompressed samples).
-        std::unique_ptr<Decoder> dec = make_decoder(s, data, error);
+        // Decode now, keep PCM16 (as FMOD does for decompressed samples): straight into the buffer kept, and the
+        // compressed bank is let go as soon as it is decoded.
+        std::unique_ptr<Decoder> dec = make_decoder(s, std::move(data), error);
         if (!dec) return false;
-        std::vector<int16_t> pcm(size_t(dec->length()) * size_t(s.channels));
+        std::vector<uint8_t> bytes(size_t(dec->length()) * size_t(s.channels) * 2);
+        const size_t count = bytes.size() / 2;
         std::vector<float> buf(4096 * size_t(s.channels));
         size_t at = 0;
         for (int64_t n; (n = dec->read(buf.data(), 4096)) > 0;) {
-            for (size_t i = 0; i < size_t(n) * size_t(s.channels) && at < pcm.size(); i++) {
-                float v = std::clamp(buf[i], -1.0f, 1.0f) * 32767.0f;
-                pcm[at++] = int16_t(std::lrint(v));
+            for (size_t i = 0; i < size_t(n) * size_t(s.channels) && at < count; i++, at++) {
+                const int16_t v = int16_t(std::lrint(std::clamp(buf[i], -1.0f, 1.0f) * 32767.0f));
+                std::memcpy(&bytes[2 * at], &v, 2);
             }
         }
-        std::vector<uint8_t> bytes(pcm.size() * 2);
-        std::memcpy(bytes.data(), pcm.data(), bytes.size());
+        dec.reset();  // the compressed bank's last reference
         data = std::make_shared<MemoryBytes>(std::move(bytes));
         s.codec = Codec::PCM16;
         s.vorbis_seek.clear();
@@ -156,7 +169,7 @@ std::shared_ptr<ClipAudio> ClipAudio::load(const std::string& name, std::shared_
     clip->name_ = name;
     clip->load_type_ = load_type;
     double file_time = 0;
-    const bool ok = clip->load_from(bank, error, file_time);
+    const bool ok = clip->load_from(bank, error, file_time, nullptr);
     if (file_seconds) *file_seconds += file_time;
     if (!ok) return nullptr;
     clip->state_.store(int(State::Ready), std::memory_order_release);
@@ -175,14 +188,14 @@ std::shared_ptr<ClipAudio> ClipAudio::deferred(const std::string& name, LoadType
     return clip;
 }
 
-bool ClipAudio::read(ReadTimes* times) const {
+bool ClipAudio::read(ReadTimes* times, const Yield& between_reads) const {
     std::lock_guard<std::mutex> lock(read_mutex_);
     if (state() != State::Pending) return ready();
     const double t0 = now_seconds();
     double file_seconds = 0;
     std::string error = "no bank";
     std::shared_ptr<Bytes> bank = open_bank_ ? open_bank_(&error, &file_seconds) : nullptr;
-    const bool ok = bank && load_from(bank, &error, file_seconds);
+    const bool ok = bank && load_from(bank, &error, file_seconds, between_reads);
     if (!ok)
         RERROR("audio", "AudioClip '%s': %s", name_.c_str(), error.c_str());
     else if (sound_.samples > 0 && declared_.rate > 0 &&

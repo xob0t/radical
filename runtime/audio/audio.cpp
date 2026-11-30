@@ -84,9 +84,9 @@ struct Engine {
     ~Engine() {
         quit.store(true);
         thread.join();
+        if (mixer) mixer->stop_workers();
     }
 };
-Engine g;
 
 std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
 uint64_t g_clip_reads = 0;
@@ -96,8 +96,14 @@ std::atomic<int> g_frame_no{0};  // the frame, for the worker threads' trace lin
 std::mutex g_trace_mutex;
 std::vector<std::string> g_trace_lines;  // the worker threads' trace lines, logged by take_frame
 
+std::vector<std::shared_ptr<const ClipAudio>> g_background_loads;  // loadInBackground clips loaded before the engine
+
 FrameFigures g_frame;  // since the last take_frame; main thread
 int g_call_depth = 0;  // MainCall nesting
+
+// After what its threads use (the files, the trace, the clips): static teardown destroys it first, so the output,
+// the streamer and the loader have stopped before those go, even without a shutdown().
+Engine g;
 
 bool trace() {
     static const bool on = [] {
@@ -218,6 +224,9 @@ void start() {
         mixer_promise.set_value(g.mixer.get());
     }
     if (am.volume != 1.0f) g.mixer->set_listener_volume(am.volume);
+    // loadInBackground clips loaded before the engine: the loader reads them now (frame-driven: read here).
+    for (const auto& c : g_background_loads) g.mixer->load_clip(c);
+    g_background_loads.clear();
     g.buf.resize(4096 * 2);
     if (trace())
         g.mixer->set_open_hook([](const OpenTimes& o) {
@@ -271,7 +280,9 @@ std::shared_ptr<SharedFile> shared_file(const std::string& full) {
         RERROR("audio", "cannot open %s", full.c_str());
         return g_files[full] = nullptr;
     }
-    return g_files[full] = std::make_shared<SharedFile>(std::move(f));
+    // Opened again for a read that finds the file busy (SharedFile): the loader's read of one clip's bank
+    // doesn't hold the streamer's refill of another clip in the same file.
+    return g_files[full] = std::make_shared<SharedFile>(std::move(f), [full] { return ser::default_file_system().open(full); });
 }
 
 }  // namespace
@@ -321,7 +332,10 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
     // loads in the background off the main thread, before their first sound: the mixer's loader reads them when a
     // voice of theirs is opened (or ahead: clip_loaded). Any other clip loads on the main thread at its first use,
     // and in frame-driven runs (a WAV) every clip does, so the mix stays deterministic.
-    const bool worker = (load_type == LoadType::Streaming || clip->load_in_background) && g.mixer && !g.frame_driven;
+    // A loadInBackground clip loaded before the engine starts waits for it (clip_loaded): only then is it known
+    // whether the run is frame-driven.
+    const bool worker = (load_type == LoadType::Streaming || clip->load_in_background) && !(g.mixer && g.frame_driven) &&
+                        !(g.tried && !g.mixer);
     if (!worker) {
         static profile::Counter* const timed_loads = profile::counter("audio: clip read");
         profile::Scope timed(timed_loads);
@@ -405,12 +419,16 @@ const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s) {
 // on it), on the mixer's loader thread: assigning it to an AudioSource doesn't read it (set_source_clip).
 // On a PS Vita's card each read took about 5.7 ms, and T2D loads 930 streaming clips at start-up: 5.3 s
 // before its first frame (t2d-radical docs/vita.md). A clip that loads in the background (Unity's
-// loadInBackground) is queued for the loader now, which starts the audio engine.
+// loadInBackground) is queued for the mixer's loader. Loading a clip doesn't start the audio engine (as on
+// main): a frame-driven run (a WAV) starts its clock at the first audio call, so its output doesn't move.
+// A background clip loaded before the engine waits for it: then the loader reads it, or in a frame-driven
+// run the engine's start does.
 void clip_loaded(AudioClip* clip) {
     if (!clip || !clip->preload_audio_data || LoadType(clip->load_type) == LoadType::Streaming) return;
-    if (clip->load_in_background) mixer();  // the loader is the mixer's
     std::shared_ptr<const ClipAudio> audio = clip_audio(clip);
-    if (audio && g.mixer && audio->state() == ClipAudio::State::Pending) g.mixer->load_clip(audio);
+    if (!audio || audio->state() != ClipAudio::State::Pending) return;
+    if (g.mixer) g.mixer->load_clip(audio);
+    else if (!g.tried) g_background_loads.push_back(audio);
 }
 
 void end_frame(double dt) {
@@ -434,6 +452,7 @@ void shutdown() {
     if (!g.mixer) return;
     g.quit.store(true);
     g.thread.join();
+    g.mixer->stop_workers();  // before the files, the clips and the trace they use go
     if (g.output) g.output->close();
     const Mixer::Stats& s = g.mixer->stats();
     RLOG("audio", "mixer: %llu blocks (dspTime %.3f s), %llu voices started, %llu ended, peak %llu at once, "

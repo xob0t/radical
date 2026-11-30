@@ -23,12 +23,45 @@ bool MemoryBytes::read(uint64_t offset, void* dst, size_t len) {
     return true;
 }
 
-SharedFile::SharedFile(std::unique_ptr<serialize::IFile> file) : file_(std::move(file)) {}
+SharedFile::SharedFile(std::unique_ptr<serialize::IFile> file, Reopen reopen)
+    : reopen_(std::move(reopen)), can_reopen_(bool(reopen_)) {
+    if (!file) return;
+    size_ = file->size();
+    handles_[0] = std::make_unique<Handle>();
+    handles_[0]->file = std::move(file);
+    count_.store(1, std::memory_order_release);
+}
+
 SharedFile::~SharedFile() = default;
-uint64_t SharedFile::size() const { return file_ ? file_->size() : 0; }
+
 bool SharedFile::read(uint64_t offset, void* dst, size_t len) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return file_ && file_->read(offset, dst, len);
+    const int n = count_.load(std::memory_order_acquire);
+    if (n == 0) return false;
+    // A free handle.
+    for (int i = 0; i < n; i++) {
+        std::unique_lock<std::mutex> lock(handles_[i]->mutex, std::try_to_lock);
+        if (lock.owns_lock()) return handles_[i]->file->read(offset, dst, len);
+    }
+    // Every handle reads: another one, if the file can be opened again.
+    if (n < kMaxHandles && can_reopen_.load(std::memory_order_relaxed)) {
+        std::unique_lock<std::mutex> open_lock(open_mutex_);
+        const int at = count_.load(std::memory_order_acquire);
+        if (at < kMaxHandles) {
+            auto h = std::make_unique<Handle>();
+            h->file = reopen_();
+            if (h->file) {
+                Handle* mine = h.get();
+                std::lock_guard<std::mutex> lock(mine->mutex);
+                handles_[at] = std::move(h);
+                count_.store(at + 1, std::memory_order_release);
+                open_lock.unlock();
+                return mine->file->read(offset, dst, len);
+            }
+            can_reopen_.store(false);  // it can't be opened again: share the ones there are
+        }
+    }
+    std::lock_guard<std::mutex> lock(handles_[0]->mutex);
+    return handles_[0]->file->read(offset, dst, len);
 }
 
 bool FileBytes::read(uint64_t offset, void* dst, size_t len) {
