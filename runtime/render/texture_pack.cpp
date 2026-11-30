@@ -101,8 +101,12 @@ struct Stats {
     // LoadImage's bytes of a source's size, hashed to see whether they are that source (adopt).
     uint64_t source_hashes = 0;
     double source_hash_ms = 0;
-    // Stand-ins' TextAssets found by TextAsset.bytes' hint, and by comparing every same-size one.
-    uint64_t text_hints = 0, text_scans = 0;
+    // Stand-ins' TextAssets found by TextAsset.bytes' hint, and by comparing every same-size one; hints
+    // whose TextAsset didn't hold the source (then compared); LoadImages of a source whose TextAsset
+    // was already known (no search).
+    uint64_t text_hints = 0, text_scans = 0, text_hints_wrong = 0, text_known = 0;
+    // Rereads that didn't give the source's bytes (dropped, and looked for again by digest).
+    uint64_t reread_rejected = 0;
 };
 
 struct State {
@@ -389,7 +393,8 @@ bool source_matches(const ManifestSource& m, const uint8_t digest[32]) {
 
 // The arrays TextAsset.bytes handed out last (note_text_asset_bytes): where their bytes start, how
 // many, and the TextAsset they were copied from. A game usually passes `textAsset.bytes` straight to
-// LoadImage.
+// LoadImage. A hint only says where to look: the game may have changed the array since, or it may have
+// been collected and its memory reused for other bytes of the same size.
 struct BytesHint {
     const void* data = nullptr;
     size_t size = 0;
@@ -398,23 +403,37 @@ struct BytesHint {
 BytesHint g_hints[8];
 size_t g_next_hint = 0;
 
-// Whether a TextAsset's bytes are still these, by a sample: the first and last 4 KiB and 256 bytes
-// spread between. A hint's array is a copy of its TextAsset's bytes, and the source's digest has
-// matched it, so this only has to catch a hint gone stale (the array collected and its memory reused
-// by another of the same size). The bytes are checked whole, by digest, whenever they are read again
-// (source_bytes).
-bool same_sample(const uint8_t* a, const uint8_t* b, size_t size) {
-    const size_t edge = std::min<size_t>(size, 4096);
-    if (std::memcmp(a, b, edge) != 0 || std::memcmp(a + size - edge, b + size - edge, edge) != 0) return false;
-    for (size_t i = 0; i < 256; i++) {
-        const size_t at = size / 256 * i;
-        if (a[at] != b[at]) return false;
+// Where adopt looks for TextAssets: the assets loaded, unless a test set its own
+// (set_text_assets_for_tests).
+struct TestTextAssets {
+    bool active = false;
+    std::vector<const TextAsset*> loaded;
+    std::function<Reread(const TextAsset*)> reread_of;
+};
+TestTextAssets g_test_texts;
+
+template <class F> void each_text_asset(F&& f) {
+    if (g_test_texts.active) {
+        for (const TextAsset* t : g_test_texts.loaded)
+            if (t && f(t)) return;
+        return;
     }
-    return true;
+    for (Object* o : assets::loaded())
+        if (o && o->class_id == ClassID::TextAsset && f(static_cast<const TextAsset*>(o))) return;
 }
 
-// The reread of a persistent TextAsset: the fallback reads its bytes from it.
-Reread reread_of(serialize::ObjectHandle h) {
+bool text_asset_loaded(const TextAsset* text) {
+    bool found = false;
+    each_text_asset([&](const TextAsset* t) { return found = t == text; });
+    return found;
+}
+
+// The reread of a persistent TextAsset: the fallback reads its bytes from it, through its handle (it
+// is loaded again if the game unloaded it). Null if the TextAsset isn't persistent.
+Reread reread_of(const TextAsset* text) {
+    if (g_test_texts.active) return g_test_texts.reread_of ? g_test_texts.reread_of(text) : nullptr;
+    serialize::ObjectHandle h = assets::handle_of(text);
+    if (!h) return nullptr;
     return [h](std::vector<uint8_t>&, const uint8_t*& d, size_t& n) {
         auto* t = dynamic_cast<TextAsset*>(assets::load(h));
         if (!t) return false;
@@ -424,38 +443,68 @@ Reread reread_of(serialize::ObjectHandle h) {
     };
 }
 
-// A persistent TextAsset whose bytes are these: the fallback reads them from it. The array
-// TextAsset.bytes gave for one first (a hint); otherwise every TextAsset of their size, compared whole.
-// On a PS Vita that comparison ran at about 60 MB/s: 0.76 s for T2D's twelve atlases.
-Reread find_text_asset(const uint8_t* data, size_t size) {
-    for (const BytesHint& hint : g_hints) {
+const uint8_t* text_bytes(const TextAsset* t) { return reinterpret_cast<const uint8_t*>(t->bytes.data()); }
+
+// Whether a TextAsset holds source s's bytes, all of them. `data` (LoadImage's bytes) are s's by
+// digest, so a TextAsset equal to them is s. From format 6 its own XXH3-128 tells (one read of its
+// bytes, at memory speed); before, its bytes are compared with `data` (SHA-256 took seconds on a Vita).
+bool text_asset_is_source(const TextAsset* t, const Source& s, const uint8_t* data, size_t size) {
+    if (t->bytes.size() != size || size != s.m->size) return false;
+    if (!g.manifest.sources_by_xxh3()) return std::memcmp(text_bytes(t), data, size) == 0;
+    uint8_t digest[32];
+    xxh3_128(text_bytes(t), size, digest);
+    return std::memcmp(digest, s.m->xxh3, 16) == 0;
+}
+
+// A persistent TextAsset whose bytes are source s's (`data`, LoadImage's bytes): the fallback reads them
+// from it. The TextAsset whose TextAsset.bytes gave this array first (a hint), once its bytes are known
+// to be s's; otherwise, or if the hint is wrong, every loaded TextAsset of their size, compared whole.
+// On a PS Vita that comparison ran at about 60 MB/s: 0.76 s for T2D's twelve atlases; checking a hint by
+// XXH3-128 took 0.27 s for the same bytes.
+Reread find_text_asset(const Source& s, int k, const uint8_t* data, size_t size) {
+    // The newest hint for this array: an older one at its address was for an array collected since.
+    const size_t n = sizeof g_hints / sizeof g_hints[0];
+    for (size_t i = 0; i < n; i++) {
+        const BytesHint& hint = g_hints[(g_next_hint + n - 1 - i) % n];
         if (hint.data != data || hint.size != size || !hint.text) continue;
-        const auto& loaded = assets::loaded();
-        if (std::find(loaded.begin(), loaded.end(), static_cast<const Object*>(hint.text)) == loaded.end()) continue;
-        if (hint.text->bytes.size() != size ||
-            !same_sample(reinterpret_cast<const uint8_t*>(hint.text->bytes.data()), data, size))
-            continue;
-        if (serialize::ObjectHandle h = assets::handle_of(hint.text)) {
-            g.stats.text_hints++;
-            return reread_of(h);
+        if (!text_asset_loaded(hint.text)) break;
+        if (!text_asset_is_source(hint.text, s, data, size)) {
+            // The array was changed after TextAsset.bytes made it, or it is another array at the same
+            // address: these bytes are another TextAsset's, or none's.
+            g.stats.text_hints_wrong++;
+            RLOG("texture-pack", "LoadImage: source %d's bytes came from an array TextAsset.bytes made of '%s', which "
+                 "holds other bytes: looking for its TextAsset by comparing bytes", k, hint.text->name.c_str());
+            break;
         }
+        if (Reread r = reread_of(hint.text)) {
+            g.stats.text_hints++;
+            return r;
+        }
+        break;
     }
     g.stats.text_scans++;
-    for (Object* o : assets::loaded()) {
-        if (!o || o->class_id != ClassID::TextAsset) continue;
-        auto* ta = static_cast<TextAsset*>(o);
-        if (ta->bytes.size() != size || std::memcmp(ta->bytes.data(), data, size) != 0) continue;
-        serialize::ObjectHandle h = assets::handle_of(o);
-        if (!h) continue;
-        return [h](std::vector<uint8_t>&, const uint8_t*& d, size_t& n) {
-            auto* t = dynamic_cast<TextAsset*>(assets::load(h));
-            if (!t) return false;
-            d = reinterpret_cast<const uint8_t*>(t->bytes.data());
-            n = t->bytes.size();
-            return true;
-        };
-    }
-    return nullptr;
+    Reread found;
+    each_text_asset([&](const TextAsset* t) {
+        if (t->bytes.size() != size || std::memcmp(text_bytes(t), data, size) != 0) return false;
+        found = reread_of(t);
+        return bool(found);
+    });
+    return found;
+}
+
+// A persistent TextAsset loaded now whose bytes have source s's digest: what the fallback reads once
+// the reread it had failed. Each TextAsset of the source's size is hashed.
+Reread find_text_asset_by_digest(const Source& s) {
+    Reread found;
+    each_text_asset([&](const TextAsset* t) {
+        if (t->bytes.size() != s.m->size) return false;
+        uint8_t digest[32];
+        source_digest(text_bytes(t), t->bytes.size(), digest);
+        if (!source_matches(*s.m, digest)) return false;
+        found = reread_of(t);
+        return bool(found);
+    });
+    return found;
 }
 
 std::string pass_key(const uint8_t vs[32], const uint8_t ps[32]) {
@@ -654,6 +703,12 @@ const ManifestPass* declared_pass(const uint8_t vs_sha256[32], const uint8_t ps_
     return it == g.passes.end() ? nullptr : &g.manifest.passes[it->second];
 }
 
+void set_text_assets_for_tests(std::vector<const TextAsset*> loaded, std::function<Reread(const TextAsset*)> reread) {
+    g_test_texts.active = bool(reread);
+    g_test_texts.loaded = std::move(loaded);
+    g_test_texts.reread_of = std::move(reread);
+}
+
 void note_text_asset_bytes(const void* data, size_t size, const TextAsset* text) {
     if (!g.active || !data || !text) return;
     // Only arrays of a source's size can matter.
@@ -684,14 +739,17 @@ bool adopt(Texture2D* t, const uint8_t* data, size_t size, bool mark_non_readabl
              source_digest_name(), hash_ms);
         return false;
     }
-    if (k < 0) return false;
     Source& s = g.sources[size_t(k)];
-    if (!reread) {
+    // The source's reread is the first one found, and only one known to give its bytes: a TextAsset's
+    // is checked against them (find_text_asset), and one that fails later is dropped (source_bytes).
+    if (!reread && s.reread) {
+        g.stats.text_known++;
+    } else if (!reread) {
         static profile::Counter* const timed = profile::counter("texture pack: LoadImage source's TextAsset");
         profile::Scope scope(timed);
-        reread = find_text_asset(data, size);
+        reread = find_text_asset(s, k, data, size);
     }
-    if (!reread) {
+    if (!reread && !s.reread) {
         RWARN("texture-pack", "LoadImage: source %d's bytes are in no persistent TextAsset, so a fallback couldn't read them "
               "again: decoded as usual", k);
         return false;
@@ -710,12 +768,28 @@ bool adopt(Texture2D* t, const uint8_t* data, size_t size, bool mark_non_readabl
 
 bool is_stand_in(const Texture* t) { return source_of(t) != nullptr; }
 
-// The source's encoded bytes, checked against the manifest; false if they can't be read again.
+// The source's encoded bytes, checked against the manifest; false if they can't be read again. A reread
+// that fails, or gives other bytes, is dropped, so a later LoadImage of the source can give it one; and
+// a loaded TextAsset with the source's digest, if there is one, takes its place now.
 bool source_bytes(Source& s, std::vector<uint8_t>& storage, const uint8_t*& data, size_t& size) {
-    uint8_t digest[32];
-    if (!s.reread || !s.reread(storage, data, size) || size != s.m->size) return false;
-    source_digest(data, size, digest);
-    return source_matches(*s.m, digest);
+    auto read = [&](const Reread& r) {
+        uint8_t digest[32];
+        if (!r || !r(storage, data, size) || size != s.m->size) return false;
+        source_digest(data, size, digest);
+        return source_matches(*s.m, digest);
+    };
+    if (read(s.reread)) return true;
+    const int k = int(&s - g.sources.data());
+    if (s.reread) {
+        g.stats.reread_rejected++;
+        RWARN("texture-pack", "source %d: what its reread gave isn't its bytes (or nothing): dropped; looking for a loaded "
+              "TextAsset with its %s", k, source_digest_name());
+        s.reread = nullptr;
+    }
+    Reread found = find_text_asset_by_digest(s);
+    if (!read(found)) return false;
+    s.reread = std::move(found);
+    return true;
 }
 
 void materialize(Texture2D* t) {
@@ -1362,6 +1436,11 @@ Snapshot snapshot() {
     s.main_buffers_peak = g.stats.main_buffers_peak;
     s.main_decode_seconds = g.stats.decode_seconds;
     s.source_hashes = g.stats.source_hashes;
+    s.text_hints = g.stats.text_hints;
+    s.text_scans = g.stats.text_scans;
+    s.text_hints_wrong = g.stats.text_hints_wrong;
+    s.text_known = g.stats.text_known;
+    s.reread_rejected = g.stats.reread_rejected;
     if (g.preloader) {
         const Preloader::Counters c = g.preloader->counters();
         s.preload_queued = c.queued;
@@ -1440,7 +1519,8 @@ void log_run_end() {
          "draws: %llu to pages, %llu texture-independent, decoded "
          "for %llu in no frame, %llu by pass, %llu unsupported, %llu by a page that failed, %llu from a fallback (%llu made, "
          "%llu without memory); %llu mesh copies; %d sources decoded; %llu LoadImages of a source's size identified by %s "
-         "in %.0f ms, their TextAssets found %llu times by TextAsset.bytes' hint and %llu by comparing bytes",
+         "in %.0f ms, their TextAssets found %llu times by TextAsset.bytes' hint and %llu by comparing bytes (%llu hints "
+         "wrong), already known %llu times; %llu rereads gave other bytes",
          (unsigned long long)g.stats.loads, g.stats.load_seconds * 1000, g.stats.read_seconds * 1000,
          g.stats.verify_seconds * 1000, g.stats.decode_seconds * 1000, size_str(double(g.stats.main_buffers_peak)).c_str(),
          g.stats.worst_load * 1000, (unsigned long long)g.stats.evictions, (unsigned long long)g.stats.waits,
@@ -1455,7 +1535,9 @@ void log_run_end() {
          (unsigned long long)o[int(Outcome::FallbackNoMemory)], (unsigned long long)g.stats.fallbacks,
          (unsigned long long)g.stats.fallback_failures, (unsigned long long)g.stats.copies, decoded,
          (unsigned long long)g.stats.source_hashes, source_digest_name(), g.stats.source_hash_ms,
-         (unsigned long long)g.stats.text_hints, (unsigned long long)g.stats.text_scans);
+         (unsigned long long)g.stats.text_hints, (unsigned long long)g.stats.text_scans,
+         (unsigned long long)g.stats.text_hints_wrong, (unsigned long long)g.stats.text_known,
+         (unsigned long long)g.stats.reread_rejected);
     if (g.preloader) {
         const Preloader::Counters c = g.preloader->counters();
         RLOG("texture-pack",
