@@ -2,10 +2,10 @@
 
 Milestone 4 is T2D on the Vita. This page covers its first part: Radical's own engine built with the open vitasdk, with a sceGxm rendering backend, and proven by engine-only probes on Vita3K. T2D's game code does not run here yet. That needs the recovered-IL ARM build (PR #15) and the libil2cpp port from [vita-il2cpp.md](vita-il2cpp.md).
 
-Status (2026-11-29):
+Status (2026-11-30):
 - The whole engine builds for the Vita with no warnings: core, serialize, assets, render, audio, input, player, scripting and bindings.
 - On Vita3K, the probe VPK reads T2D's data with our loader. It compiles the game's shaders' Cg ports to GXP with the console's own compiler and draws a T2D-like frame through the renderer: batched sprites into a 398x224 render texture, then blitted to the screen. It reads frames back to PNGs and plays the game's clips through sceAudioOut.
-- All 25 probe checks pass.
+- All 30 probe checks pass: the first 25, plus 5 added for the review fixes (below).
 - The PC build is still clean: no warnings, nothing changed in behaviour that the build can show. It could not be run, because the game's `steam_api64.dll` currently fails AGENTS.md's check.
 - Nothing has run on a console.
 
@@ -20,9 +20,9 @@ Status (2026-11-29):
 | `runtime/gfx/gxm/gxm.h` | What the backend adds: memory figures, GPU-wait time, RGBA4444 packing, the compiler |
 | `runtime/render/program_source.{h,cpp}` | Where a pass's device programs come from: the game's DXBC on PC, a Cg port on the Vita |
 | `runtime/render/vita_programs.cpp` | The Cg ports: T2D's three shaders, Hidden/BlitCopy and Hidden/Internal-Colored |
-| `runtime/audio/output_vita.cpp` | sceAudioOut output, clamped to 16 bits |
+| `runtime/audio/output_vita.cpp` | sceAudioOut output, clamped to 16 bits. On an output error it reopens the port, and if that fails it mixes on the wall clock, so dspTime never stops |
 | `runtime/input/input_vita.cpp` | sceCtrl and sceTouch in Unity's PSP2 layout |
-| `runtime/scripting/stubs_generic.cpp` | Icall thunks for targets without generated ones (see "Not done") |
+| `runtime/scripting/stubs_generic.cpp` | Icall thunks for targets without generated ones (see "Not done"), and a no-op icall trace (`trace.cpp` reads Win64 registers, so it is PC-only) |
 | `hosts/vita/main.cpp`, `vita.cmake` | The probe host and its VPK (title RDCL00010) |
 | `tools/vita-engine/build.sh` | Builds on green in `vitasdk/vitasdk` |
 | `tools/vita-engine/stage_data.sh` | Copies the user's T2D data and schemas to green |
@@ -74,13 +74,13 @@ The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$
   - CDRAM, in 16 MiB blocks, holds render targets and textures. Textures go to LPDDR when CDRAM is full.
   - LPDDR (`USER_RW_UNCACHE`, 4 MiB blocks) holds vertex and index buffers and depth.
   - An allocation of half a block or more gets a block of its own. A 64 MiB atlas page is one CDRAM block.
-- **Display.** Three 960x544 A8B8G8R8 buffers in CDRAM sit on GXM's display queue, at most two pending. The queue's callback flips on the next vblank and waits `vsync` vblanks, so `present(1)` paces at 60 Hz. The time `present()` spends blocked in the queue is reported as a wait. The back buffer has an S8D24 depth surface.
+- **Display.** Three 960x544 A8B8G8R8 buffers in CDRAM sit on GXM's display queue, at most two pending. The queue's callback flips on the next vblank and waits `vsync` vblanks, so `present(1)` paces at 60 Hz. With `vsync` 0 it still waits until the new buffer has latched (`sceDisplayWaitSetFrameBuf`), because GXM gives the old buffer back for rendering when the callback returns. The front and back buffers only move on when the queue took the entry. The time `present()` spends blocked in the queue is reported as a wait. The back buffer has an S8D24 depth surface.
 - **Scenes.** A scene starts at the first clear or draw after `set_render_target`. It ends at a target change, a read-back or `present`.
   - Colour is kept across scenes.
   - Depth is not: GXM keeps it on chip, and its background value is 0, the far plane of Unity's reversed Z. The renderer clears depth at each camera anyway.
   - Render targets are linear A8B8G8R8 surfaces with a 32-pixel stride alignment. The same memory is a strided linear texture.
   - One `SceGxmRenderTarget` is made per size.
-- **Clear.** GXM has no clear command, so `clear` draws a triangle with an internal program: the colour inside the viewport, depth over the whole target, as D3D's ClearDepthStencilView does.
+- **Clear.** GXM has no clear command, so `clear` draws a triangle with an internal program: the colour inside the viewport, depth over the whole target, as D3D's ClearDepthStencilView does. The device doesn't come up without its clear programs. A clear whose uniform buffer can't be reserved draws nothing.
 - **Programs.**
   - GXP blobs are registered with the shader patcher.
   - Vertex programs are patched per vertex layout: attribute formats, offsets, streams and strides. Fragment programs are patched per blend state. Both are cached; the probe scene needs 5 and 4.
@@ -92,7 +92,7 @@ The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$
   - A channel the mesh lacks reads a constant stream with stride 0: zeros, or white for colours.
   - GXM has no base vertex, so the stream addresses are moved instead.
   - Non-indexed draws use a fixed 0..65535 index buffer.
-  - Line strips are expanded to lines, since GXM has no line strip.
+  - Line strips are expanded to lines, since GXM has no line strip. The expansion keeps the indices' width (32-bit stays 32-bit). It takes its transient memory before the scene starts, since getting it may end the scene in progress.
 - **Pipeline state** comes from ShaderLab's values:
   - blend factors and operations, including min and max, and the write mask;
   - depth test and write;
@@ -110,7 +110,12 @@ The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$
   - `update_buffer` copies into a 1 MiB transient ring that is fenced per frame. GL immediate mode and Blit use it.
   - So no write waits for the GPU, except a full transient ring, which never happened.
 - **Fences.** Every scene ends with a fragment notification that writes the scene's number to one word of the notification region. `insert_fence` returns the scene in progress, or the last scene ended. The geometry pool's reuse rule works unchanged.
-- **Read-back.** `read_pixels` finishes everything and copies rows out, swapping BGRA where needed. Between a present and the next draw, the back buffer means the frame just presented, as a screenshot would expect.
+  - Scene 1 is a sentinel that is complete from the start (the word starts at 1). Real scenes are numbered from 2, so nothing the first scene uses can look finished early.
+  - A fence beyond the last scene ended is never done.
+- **Losing the device.** If `sceGxmEndScene` fails, or the GPU doesn't finish within 5 s (`finish`, or a wait for transient memory), the device is lost. That scene's fence stays pending for good, `insert_fence` returns a fence that never passes, and nothing more is drawn or presented. Memory the GPU may still own is never reused.
+- **Programs going away.** A program's patched variants and its registration are released once no scene in flight can use them. That covers variants where it is the vertex program, the fragment program, or the vertex program a fragment variant was patched against. The patch caches are keyed by a per-program serial number, not by address.
+- **Teardown.** The device owns everything it maps: memory blocks (with their USSE mappings), sync objects, render targets, the patcher, the context. A failed init, or the device's destructor, releases them in reverse order.
+- **Read-back.** `read_pixels` finishes everything and copies rows out, swapping BGRA where needed. Between a present and the next draw, the back buffer means the frame just presented, as a screenshot would expect. Only render targets and the screen get Vita3K's sync scenes (below); a plain texture is read as uploaded. Sync scenes on the presented buffer run without the display's sync object and don't count as drawing the next frame, so read-backs in a row all see the presented frame.
 - **Not done yet:**
   - mip chains: linear mip layout, and GXM has no `GenerateMips`;
   - MSAA;
@@ -136,7 +141,10 @@ Investigated, in the brief's order:
    - `sceKernelLoadStartModule` loads it, and vitasdk's `SceShaccCg_stub` binds to it.
    - It reports `SDK 3.0.0, shacc r13225`.
    - All ten programs compile, plus the device's two clear programs. Compile times on Vita3K are 46 to 136 ms per program, and 550 ms for CRTShader's eight-read fragment program.
-   - Programs are cached in `ux0:data/radical-engine/shader-cache/` by a hash of the profile, source and defines. A cached load takes 0.0 to 0.7 ms, and all four shaders load in 64 ms.
+   - Programs are cached in `ux0:data/radical-engine/shader-cache/` by a hash of the cache schema, the compile options, the profile, the source and the defines. A cached load takes 0.0 to 0.7 ms, and all four shaders load in 64 ms.
+   - Each entry has a header: the schema, its key, the compiler's identity and the GXP's size and FNV-1a checksum. The identity is the module file's path, size and time, read without loading the module.
+   - An entry is used only if all of that matches and the GXP's layout passes `gxm::validate_gxp`. That checks the header's size against the blob, and that every table the header points at lies inside it: parameters and their names, varyings, code, literals, buffers, containers, samplers. The check is needed because Vita3K's `sceGxmProgramCheck` only looks at the magic, and the patcher walks the offsets unchecked. With no compiler installed, an entry from any compiler is accepted.
+   - A bad entry is deleted and compiled again. A cached program the device still rejects is compiled again once (`compile(..., recompile = true)`).
    - **This is the route.** No Sony SDK is involved at build time, and no GXP is committed or shipped: the console compiles our MIT source.
 2. **No open GXP compiler or assembler exists that could replace it.** Vita3K translates GXP to SPIR-V; it doesn't go the other way. vitaGL and SDL2 use SceShaccCg too.
 3. **The one step left for the user: a console needs `libshacccg.suprx` in `ur0:data`.**
@@ -166,6 +174,12 @@ The T2D port's `T2D_CRT_FAST` CRT variant is in the Cg too. The game's own CRTSh
 - **BC1.** A 64x64 BC1 texture, uploaded swizzled, drawn 1:1: all 256 blocks have their colour. The first run had x and y swapped in the swizzle, which this probe caught (it is now y-first Morton).
 - **Audio.** The engine starts on sceAudioOut, and 4 of the game's clips play: 2 PCM, 2 Vorbis, one of them the 122 s level loop. The Vorbis setup is rebuilt with libvorbis on the Vita.
 - **Read-back.** PNGs of each step are written.
+- **Review checks** (2026-11-30, runs `work/vita-engine/emu/20261130-011103-i42`, and `-010608-i42` with the cache):
+  - The device's first scene: its fence (2) is pending while it draws, and a target destroyed in it keeps its memory.
+  - The GXP cache: a truncated entry and one with a flipped byte are each deleted and compiled again. `validate_gxp` refuses a truncated GXP and one whose parameter table points outside it. The device refuses a truncated GXP.
+  - A 32-bit line strip with indices 65536 and 65537 draws its horizontal line (58 pixels), not the vertical one that indices 0 and 1 would.
+  - Two read-backs of the presented frame in a row agree (0 pixels differ).
+  - Multi-touch phases and the simulated mouse, driven through the input module, because headless Vita3K has no touch input.
 
 I looked at every image:
 - **`frame0-screen.png`.** The 398x224 frame, scaled to 960x544 by point sampling.
@@ -177,7 +191,10 @@ I looked at every image:
 - **`formats-bc1.png`** is a smooth two-axis gradient: red to the right, green upward.
 - **Vita3K's own screenshots** (`shot1/2.png`) show the same frame on the display at 60 fps.
 
-Input: the pad is joystick 1 "PS Vita" and the front panel is the mouse. They are read every frame and changes are logged. Presses weren't driven in these runs; the headless `shot` mode has no key input.
+Input: the pad is joystick 1 "PS Vita" and the front panel is a touch screen. They are read every frame and changes are logged. Presses weren't driven in these runs; the headless `shot` mode has no key input.
+
+- **Touch.** Each panel contact, by its `SceTouchReport` id, is a finger with Unity's lowest free `fingerId`. `Input.touchCount`, `GetTouch` and `touchSupported` report them with Unity's legacy phases: Began, Moved, Stationary, Ended (for one frame), and Canceled on focus loss. Each touch has its position, raw position, delta and delta time.
+- **Mouse simulation** follows Unity's `simulateMouseWithTouches`, which is on by default (T2D's binary has no setter icall). The finger that starts a gesture moves the mouse and holds Mouse0. A second finger never takes the mouse over, so lifting the first gives a clean Mouse0 up and the pointer stays where it was.
 
 ### Vita3K settings the read-back needs
 

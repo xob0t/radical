@@ -16,7 +16,10 @@
 //   crt       CRTShader over the screen
 //   formats   RGBA4444 and a BC1 texture (swizzled) drawn and read back against expected texels
 //   frames    N frames of the scene, timed (CPU work, GPU waits), with memory per heap
-//   input     the pad and touch panel, read every frame (logged when they change)
+//   input     the pad and touch panel, read every frame (logged when they change); touch
+//             phases and the simulated mouse, driven through the input module
+//   device    review checks: the first scene's fence, damaged GXP cache entries, a 32-bit
+//             line strip, two read-backs of the presented frame in a row
 //   audio     a few of the game's clips through the mixer and sceAudioOut
 //
 // Output: ux0:data/radical-engine/log.txt and PNGs of read-back frames in the same folder.
@@ -27,9 +30,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <exception>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <initializer_list>
+#include <memory>
 #include <malloc.h>
 #include <string>
 #include <vector>
@@ -321,6 +326,254 @@ void probe_audio() {
     check(played > 0, "played " + std::to_string(played) + " of the game's clips through the mixer");
 }
 
+// The device's very first scene: a target cleared in it and destroyed before it completes. Its
+// fence must be pending (scene 1 is the sentinel that is complete from the start, so real
+// scenes start at 2), and its memory must not go back to the heap before the fence passes.
+void probe_first_scene_fence(gfx::Device* dev) {
+    gfx::TextureDesc d;
+    d.width = d.height = 64;
+    d.render_target = true;
+    std::unique_ptr<gfx::Texture> rt = dev->create_texture(d);
+    if (!rt) {
+        check(false, "first-scene fence: no 64x64 target");
+        return;
+    }
+    auto allocations = [] {
+        gfx::gxm::MemoryStats m = gfx::gxm::memory_stats();
+        return m.cdram.allocations + m.lpddr.allocations;
+    };
+    const size_t before = allocations();
+    dev->set_render_target(rt.get(), nullptr);
+    const float black[4] = {0, 0, 0, 1};
+    dev->clear(true, black, false, 0, false, 0);
+    const uint64_t fence = dev->insert_fence();
+    const bool pending = !dev->fence_done(fence);
+    dev->set_render_target(nullptr, nullptr);
+    rt.reset();  // ends the scene; its memory is retired, not freed
+    const size_t after = allocations();
+    const bool freed = after < before;
+    const bool done_when_freed = !freed || dev->fence_done(fence);
+    check(fence >= 2 && pending && done_when_freed,
+          "first scene's fence " + std::to_string(fence) + (pending ? " pending" : " already done") +
+              " while it draws; its target's memory " + (freed ? "freed" : "kept") + " when destroyed before it finished");
+}
+
+bool read_bytes(const std::string& path, std::vector<uint8_t>& out) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.clear();
+    uint8_t buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    std::fclose(f);
+    return !out.empty();
+}
+
+bool write_bytes(const std::string& path, const uint8_t* data, size_t n) {
+    // Removed first: Vita3K's open doesn't truncate an existing file.
+    std::remove(path.c_str());
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    bool ok = std::fwrite(data, 1, n, f) == n;
+    return std::fclose(f) == 0 && ok;
+}
+
+// The GXP cache against damaged entries: a truncated file and one with a flipped payload byte
+// are each compiled again (not used), the GXP check refuses a truncated program and one whose
+// parameter table points outside it, and the device refuses a truncated program.
+void probe_shader_cache(gfx::Device* dev) {
+    using gfx::gxm::CompileResult;
+    const std::string src = "float4 main(uniform float4 tint) : COLOR { return tint * 0.5; }\n";
+    const std::vector<std::string> defs = {"RADICAL_CACHE_PROBE"};
+    const std::string path = gfx::gxm::cache_path(gfx::Stage::Fragment, src, defs);
+    std::vector<std::string> bad;
+    CompileResult r;
+    if (!gfx::gxm::compile(gfx::Stage::Fragment, src, defs, r)) {
+        check(false, "cache probe: the test program doesn't compile: " + r.log);
+        return;
+    }
+    std::vector<uint8_t> file;
+    if (!read_bytes(path, file) || file.size() < 64) {
+        check(false, "cache probe: no cache entry at " + path);
+        return;
+    }
+    // Truncated file.
+    write_bytes(path, file.data(), file.size() / 2);
+    CompileResult t;
+    bool ok = gfx::gxm::compile(gfx::Stage::Fragment, src, defs, t);
+    if (!ok || t.from_cache) bad.push_back("a truncated entry was not compiled again");
+    // A flipped byte in the GXP (same size).
+    if (read_bytes(path, file)) {
+        file[file.size() - 9] ^= 0x5a;
+        write_bytes(path, file.data(), file.size());
+    }
+    CompileResult c;
+    ok = gfx::gxm::compile(gfx::Stage::Fragment, src, defs, c);
+    if (!ok || c.from_cache) bad.push_back("a corrupt entry was not compiled again");
+    CompileResult again;
+    ok = gfx::gxm::compile(gfx::Stage::Fragment, src, defs, again);
+    if (!ok || !again.from_cache) bad.push_back("the rewritten entry is not read from the cache");
+    // The GXP layout check itself, and the device.
+    std::string why;
+    if (!gfx::gxm::validate_gxp(r.gxp.data(), r.gxp.size(), &why)) bad.push_back("a good GXP fails the check: " + why);
+    if (gfx::gxm::validate_gxp(r.gxp.data(), r.gxp.size() / 2)) bad.push_back("a truncated GXP passes the check");
+    std::vector<uint8_t> moved = r.gxp;
+    const uint32_t far = 0x7fff0000u;
+    std::memcpy(&moved[40], &far, 4);  // parameters_offset
+    if (gfx::gxm::validate_gxp(moved.data(), moved.size())) bad.push_back("a GXP whose parameters lie outside it passes");
+    if (dev->create_program(gfx::Stage::Fragment, r.gxp.data(), r.gxp.size() / 2)) bad.push_back("the device took a truncated GXP");
+    if (!dev->create_program(gfx::Stage::Fragment, r.gxp.data(), r.gxp.size())) bad.push_back("the device refused the good GXP");
+    std::string list;
+    for (const std::string& b : bad) list += "; " + b;
+    check(bad.empty(), "GXP cache: truncated and corrupt entries compiled again, bad GXP refused" + list);
+}
+
+// A 32-bit line strip whose indices are 65536 and 65537: a horizontal line through the middle
+// of a 64x64 target. Cut to 16 bits they would be 0 and 1, a vertical line.
+void probe_line_strip32(gfx::Device* dev) {
+    const char* vs_src = "void main(float2 position : POSITION, out float4 o : POSITION) { o = float4(position, 0.5, 1.0); }\n";
+    const char* fs_src = "float4 main() : COLOR { return float4(1.0, 1.0, 1.0, 1.0); }\n";
+    gfx::gxm::CompileResult v, f;
+    if (!gfx::gxm::compile(gfx::Stage::Vertex, vs_src, {}, v) || !gfx::gxm::compile(gfx::Stage::Fragment, fs_src, {}, f)) {
+        check(false, "line strip probe: programs don't compile: " + v.log + f.log);
+        return;
+    }
+    auto vs = dev->create_program(gfx::Stage::Vertex, v.gxp.data(), v.gxp.size());
+    auto ps = dev->create_program(gfx::Stage::Fragment, f.gxp.data(), f.gxp.size());
+    const size_t n = 65538;
+    std::vector<float> xy(n * 2, 0.0f);
+    xy[0] = 0, xy[1] = -0.9f, xy[2] = 0, xy[3] = 0.9f;                         // 0, 1: vertical
+    xy[65536 * 2] = -0.9f, xy[65536 * 2 + 1] = 0, xy[65537 * 2] = 0.9f, xy[65537 * 2 + 1] = 0;  // horizontal
+    const uint32_t idx[2] = {65536, 65537};
+    auto vb = dev->create_buffer(gfx::BufferKind::Vertex, xy.size() * 4, xy.data(), gfx::BufferUsage::Static);
+    auto ib = dev->create_buffer(gfx::BufferKind::Index, sizeof idx, idx, gfx::BufferUsage::Static);
+    gfx::TextureDesc d;
+    d.width = d.height = 64;
+    d.render_target = true;
+    auto rt = dev->create_texture(d);
+    if (!vs || !ps || !vb || !ib || !rt) {
+        check(false, "line strip probe: no programs, buffers or target");
+        return;
+    }
+    dev->set_render_target(rt.get(), nullptr);
+    const float black[4] = {0, 0, 0, 1};
+    dev->clear(true, black, false, 0, false, 0);
+    gfx::DrawCall c;
+    c.vs = vs.get();
+    c.ps = ps.get();
+    c.state.ztest = 0;
+    c.state.zwrite = false;
+    c.state.cull = 0;
+    gfx::VertexAttrib a;
+    a.semantic = gfx::Semantic::Position;
+    a.format = gfx::AttribFormat::Float32;
+    a.dim = 2;
+    c.attribs = &a;
+    c.attrib_count = 1;
+    c.streams[0] = {vb.get(), 8, 0};
+    c.stream_count = 1;
+    c.index_buffer = ib.get();
+    c.index32 = true;
+    c.topology = gfx::Topology::LineStrip;
+    c.index_count = 2;
+    dev->draw(c);
+    std::vector<uint8_t> px;
+    const bool read = dev->read_pixels(rt.get(), 0, 0, 64, 64, px);
+    dev->set_render_target(nullptr, nullptr);
+    int across = 0, down = 0;  // lit pixels on the middle rows, and on the middle column away from them
+    if (read)
+        for (int y = 0; y < 64; y++)
+            for (int x = 0; x < 64; x++) {
+                bool lit = px[(size_t(y) * 64 + x) * 4] > 128;
+                if (lit && (y == 31 || y == 32)) across++;
+                if (lit && (x == 31 || x == 32) && (y < 28 || y > 35)) down++;
+            }
+    check(read && across >= 40 && down == 0, "32-bit line strip (indices 65536, 65537): " + std::to_string(across) +
+                                                 " pixels lit across the middle, " + std::to_string(down) + " down it");
+}
+
+// Two read-backs of the presented frame with no draw between see the same image.
+void probe_double_readback() {
+    std::vector<uint8_t> a, b;
+    const bool ok = read_back(nullptr, 0, 0, 960, 544, a) && read_back(nullptr, 0, 0, 960, 544, b);
+    size_t differ = 0, lit = 0;
+    if (ok && a.size() == b.size())
+        for (size_t i = 0; i < a.size(); i += 4) {
+            differ += std::memcmp(&a[i], &b[i], 3) != 0;
+            lit += (a[i] | a[i + 1] | a[i + 2]) != 0;
+        }
+    check(ok && a.size() == b.size() && differ == 0 && lit > a.size() / 8,
+          "two read-backs of the presented frame agree (" + std::to_string(differ) + " pixels differ, " +
+              std::to_string(lit) + " not black)");
+}
+
+// Multi-touch phases and the simulated mouse, driven through the input module the panel feeds
+// (Vita3K's headless mode has no touch input). Contact ids 1000+ can't clash with the panel's.
+void probe_touch() {
+    std::vector<std::string> bad;
+    int frame = 0;
+    auto latch = [&] { input::begin_frame(frame++, 1.0f / 60); };
+    auto expect = [&](const char* step, int count, std::initializer_list<std::pair<int, input::TouchPhase>> phases) {
+        if (input::touch_count() != count) {
+            bad.push_back(std::string(step) + ": " + std::to_string(input::touch_count()) + " touches");
+            return;
+        }
+        int i = 0;
+        for (auto [id, phase] : phases) {
+            input::Touch t;
+            if (!input::get_touch(i++, t) || t.finger_id != id || t.phase != phase)
+                bad.push_back(std::string(step) + ": touch " + std::to_string(i - 1) + " is finger " + std::to_string(t.finger_id) +
+                              " phase " + std::to_string(int(t.phase)));
+        }
+    };
+    auto mouse = [&](const char* step, bool held, bool down, bool up, float x, float y) {
+        float mx, my;
+        input::get_mouse_position(mx, my);
+        if (input::get_mouse_button(0) != held || input::get_mouse_button_down(0) != down || input::get_mouse_button_up(0) != up ||
+            mx != x || my != y)
+            bad.push_back(std::string(step) + ": mouse 0 held " + std::to_string(input::get_mouse_button(0)) + " at " +
+                          std::to_string(int(mx)) + "," + std::to_string(int(my)));
+    };
+    using P = input::TouchPhase;
+    latch();
+    input::touch_contact(1000, true, 100, 200);
+    latch();
+    expect("first finger", 1, {{0, P::Began}});
+    mouse("first finger", true, true, false, 100, 200);
+    input::touch_contact(1000, true, 100, 200);
+    input::touch_contact(1001, true, 500, 300);
+    latch();
+    expect("second finger", 2, {{0, P::Stationary}, {1, P::Began}});
+    mouse("second finger", true, false, false, 100, 200);
+    input::touch_contact(1000, false, 100, 200);
+    input::touch_contact(1001, true, 520, 310);
+    latch();
+    expect("first lifted", 2, {{0, P::Ended}, {1, P::Moved}});
+    mouse("first lifted", false, false, true, 100, 200);  // no hand-off to the second finger
+    input::Touch t;
+    if (input::get_touch(1, t) && (t.dx != 20 || t.dy != 10)) bad.push_back("second finger's delta");
+    latch();
+    expect("second alone", 1, {{1, P::Stationary}});
+    mouse("second alone", false, false, false, 100, 200);
+    input::touch_contact(1001, false, 520, 310);
+    latch();
+    expect("second lifted", 1, {{1, P::Ended}});
+    latch();
+    expect("none", 0, {});
+    input::touch_contact(1002, true, 10, 10);
+    latch();
+    expect("new gesture", 1, {{0, P::Began}});
+    mouse("new gesture", true, true, false, 10, 10);
+    input::touch_contact(1002, false, 10, 10);
+    latch();
+    expect("new gesture lifted", 1, {{0, P::Ended}});
+    mouse("new gesture lifted", false, false, true, 10, 10);
+    latch();
+    std::string list;
+    for (const std::string& b : bad) list += "; " + b;
+    check(bad.empty() && input::touch_supported(), "multi-touch phases and the simulated mouse" + list);
+}
+
 // An exception nothing caught: say what it was before the abort.
 void on_terminate() {
     std::exception_ptr e = std::current_exception();
@@ -359,7 +612,10 @@ int main() {
     check(dev != nullptr, "GXM device");
     if (!dev) return 1;
     RLOG("host", "GXM device up in %.1f ms", (platform::now() - t0) * 1000);
+    probe_first_scene_fence(dev);  // first: it needs the device's first scene
     log_memory("device");
+    probe_shader_cache(dev);
+    probe_line_strip32(dev);
 
     // --- load ---
     t0 = platform::now();
@@ -370,6 +626,7 @@ int main() {
     RLOG("host", "asset database opened in %.1f ms", load_ms);
     log_memory("assets open");
     input::init();
+    probe_touch();
 
     // --- shaders ---
     Scene s;
@@ -462,6 +719,7 @@ int main() {
     std::vector<uint8_t> cam_px;
     save_png("frame0-cam_rt", s.cam_rt, 398, 224, &cam_px);
     save_png("frame0-screen", nullptr, 960, 544);
+    probe_double_readback();
 
     // --- BlitCopy into a second target, texel for texel ---
     {

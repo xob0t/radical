@@ -5,6 +5,7 @@
 // 16 bits: T2D's mix peaks at 1.1 to 2.3 times full scale (docs/coverage.md), and without the
 // clamp those samples would wrap around instead of clipping.
 #include <psp2/audioout.h>
+#include <psp2/kernel/threadmgr.h>
 
 #include <algorithm>
 #include <cmath>
@@ -27,13 +28,7 @@ public:
     ~VitaOutput() override { close(); }
 
     bool open(int& rate) override {
-        port_ = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, kGrain, kRate, SCE_AUDIO_OUT_MODE_STEREO);
-        if (port_ < 0) {
-            RERROR("audio", "sceAudioOutOpenPort failed: 0x%08x", unsigned(port_));
-            return false;
-        }
-        int vol[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
-        sceAudioOutSetVolume(port_, SceAudioOutChannelFlag(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH), vol);
+        if (!open_port()) return false;
         rate = kRate;
         RLOG("audio", "sceAudioOut main port %d: %d Hz stereo, %d-frame grain (%.1f ms)%s", port_, kRate, kGrain,
              kGrain * 1000.0 / kRate, silent_ ? ", silent" : "");
@@ -60,13 +55,26 @@ public:
             // Two buffers: the port may still read the one queued last.
             int r = sceAudioOutOutput(port_, o);
             if (r < 0) {
-                RERROR("audio", "sceAudioOutOutput failed: 0x%08x", unsigned(r));
-                break;
+                // The port is reopened (a few tries); if that fails, the mix goes on on the wall
+                // clock, as the null output, so the mixer and dspTime never stop.
+                RERROR("audio", "sceAudioOutOutput failed: 0x%08x; reopening the port", unsigned(r));
+                close();
+                bool reopened = false;
+                for (int tries = 0; tries < 3 && !reopened && !quit.load(std::memory_order_relaxed); tries++) {
+                    sceKernelDelayThread(20000);
+                    reopened = open_port();
+                }
+                if (!reopened) {
+                    RERROR("audio", "sceAudioOut is gone: mixing on the wall clock (no sound) from now on");
+                    make_null_output()->run(mixer, quit);
+                    return;
+                }
+                continue;  // this grain is lost; the next one goes to the new port
             }
             which ^= 1;
             frames_ += kGrain;
         }
-        sceAudioOutOutput(port_, nullptr);  // waits for what's queued
+        if (port_ >= 0) sceAudioOutOutput(port_, nullptr);  // waits for what's queued
     }
 
     void close() override {
@@ -80,6 +88,18 @@ public:
     const char* name() const override { return "sceAudioOut"; }
 
 private:
+    bool open_port() {
+        port_ = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, kGrain, kRate, SCE_AUDIO_OUT_MODE_STEREO);
+        if (port_ < 0) {
+            RERROR("audio", "sceAudioOutOpenPort failed: 0x%08x", unsigned(port_));
+            port_ = -1;
+            return false;
+        }
+        int vol[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
+        sceAudioOutSetVolume(port_, SceAudioOutChannelFlag(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH), vol);
+        return true;
+    }
+
     bool silent_;
     int port_ = -1;
     uint64_t frames_ = 0, clipped_ = 0;

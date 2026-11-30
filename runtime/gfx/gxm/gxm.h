@@ -43,9 +43,16 @@ void pack_rgba4444(const uint8_t* rgba, size_t pixels, uint16_t* out);
 // --- Cg to GXP (shader_compiler.cpp) ----------------------------------------------------------
 //
 // GXP programs are compiled at run time by the console's own Cg compiler, SceShaccCg
-// (ur0:data/libshacccg.suprx, the module vitaGL uses), and cached in ux0:data by a hash of
-// the source, profile and defines. No Sony SDK is involved at build time. If the module is
-// missing, compile() fails with a message saying where it should be.
+// (ur0:data/libshacccg.suprx, the module vitaGL uses), and cached in ux0:data. No Sony SDK is
+// involved at build time. If the module is missing, compile() fails with a message saying where
+// it should be, and only cached programs can be used.
+//
+// Cache entries are named by a hash of the cache schema, the compile options, the profile, the
+// source and the defines. Each file holds a header (schema, that key, the compiler's identity,
+// the GXP's size and checksum) and the GXP. An entry is used only if the header, the checksum
+// and the GXP's own layout (validate_gxp) are intact and, when the compiler is installed, it was
+// made by the same compiler (its module file's size and time); else it is deleted and the
+// program compiled again.
 struct CompileResult {
     std::vector<uint8_t> gxp;
     std::string log;  // the compiler's diagnostics, or why nothing was compiled
@@ -57,6 +64,14 @@ bool compiler_available(std::string* why = nullptr);
 // Sets the cache folder (default ux0:data/radical/shader-cache). Created on first write.
 void set_cache_dir(const std::string& dir);
 // Compiles Cg source for the vertex or fragment profile with "NAME" or "NAME=VALUE" defines.
-bool compile(Stage stage, const std::string& source, const std::vector<std::string>& defines, CompileResult& out);
+// `recompile` skips and deletes the cache entry: for a cached program the device rejected.
+bool compile(Stage stage, const std::string& source, const std::vector<std::string>& defines, CompileResult& out,
+             bool recompile = false);
+// The cache file compile() reads and writes for these inputs (for tests).
+std::string cache_path(Stage stage, const std::string& source, const std::vector<std::string>& defines);
+// Checks a GXP blob before GXM sees it: the magic, the header's size against the blob, and that
+// every section the header points at (parameters and their names, varyings, code, literals,
+// constant buffers, containers, samplers) lies inside it. False with a reason if not.
+bool validate_gxp(const uint8_t* data, size_t size, std::string* why = nullptr);
 
 }  // namespace radical::gfx::gxm

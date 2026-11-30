@@ -25,7 +25,6 @@ add_library(radical_runtime OBJECT
   runtime/scripting/il2cpp_api.cpp
   runtime/scripting/managed.cpp
   runtime/scripting/icalls.cpp
-  runtime/scripting/trace.cpp
   runtime/player/player.cpp
   runtime/player/report.cpp
   runtime/player/test_calls.cpp
@@ -39,7 +38,9 @@ add_library(radical_runtime OBJECT
 )
 if(WIN32)
   # Win64-only: the icall thunks (x86-64 machine code and SEH-annotated asm).
-  target_sources(radical_runtime PRIVATE runtime/scripting/stubs_win64.cpp runtime/core/platform_win32.cpp)
+  # trace.cpp reads the thunks' saved Win64 argument registers, so it is Win64-only too.
+  target_sources(radical_runtime PRIVATE runtime/scripting/stubs_win64.cpp runtime/scripting/trace.cpp
+                 runtime/core/platform_win32.cpp)
 elseif(VITA)
   target_sources(radical_runtime PRIVATE runtime/core/platform_vita.cpp runtime/scripting/stubs_generic.cpp)
 endif()

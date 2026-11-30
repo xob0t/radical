@@ -114,6 +114,22 @@ float g_mouse_x = 0, g_mouse_y = 0, g_scroll_x = 0, g_scroll_y = 0;
 bool g_mouse_present = true;
 std::u16string g_text;
 
+// Touch: live fingers (lifted ones stay until the next latch reports them Ended).
+struct Finger {
+    int source = -1;  // the device's contact; -1 once lifted
+    int32_t finger_id = 0;
+    float x = 0, y = 0, start_x = 0, start_y = 0;
+    float last_x = 0, last_y = 0;  // at the previous latch
+    float since_change = 0;
+    bool began = true;     // not latched yet
+    bool ended = false;    // lifted since the previous latch
+    bool canceled = false;
+};
+std::vector<Finger> g_fingers;
+std::vector<Touch> g_touches;  // latched
+int g_mouse_source = -1;       // the contact simulating the mouse
+bool g_touch_supported = false, g_simulate_mouse = true, g_multi_touch = true;
+
 // Latched.
 Snapshot g_cur, g_prev;
 std::u16string g_input_string;
@@ -283,7 +299,66 @@ void joystick_axis(int number, int axis, float value) {
     g_joy[number].axes[axis] = std::clamp(value, -1.0f, 1.0f);
 }
 
+void touch_contact(int source, bool down, float x, float y) {
+    Finger* f = nullptr;
+    for (Finger& g : g_fingers)
+        if (g.source == source) f = &g;
+    if (down) {
+        if (!f) {
+            int32_t id = 0;
+            for (bool taken = true; taken; id += taken) {
+                taken = false;
+                for (const Finger& g : g_fingers) taken = taken || g.finger_id == id;
+            }
+            bool any_down = false;
+            for (const Finger& g : g_fingers) any_down = any_down || g.source >= 0;
+            g_fingers.push_back(Finger());
+            f = &g_fingers.back();
+            f->source = source;
+            f->finger_id = id;
+            f->start_x = f->last_x = x;
+            f->start_y = f->last_y = y;
+            if (g_simulate_mouse && g_mouse_source < 0 && !any_down) {
+                g_mouse_source = source;
+                mouse_move(x, y);
+                key_event(key::Mouse0, true);
+            }
+        }
+        f->x = x;
+        f->y = y;
+        if (source == g_mouse_source) mouse_move(x, y);
+    } else if (f) {
+        f->x = x;
+        f->y = y;
+        f->source = -1;
+        f->ended = true;
+        if (source == g_mouse_source) {
+            mouse_move(x, y);
+            key_event(key::Mouse0, false);
+            g_mouse_source = -1;
+        }
+    }
+}
+
+void set_touch_supported(bool supported) { g_touch_supported = supported; }
+
+void set_simulate_mouse_with_touches(bool on) {
+    if (!on && g_mouse_source >= 0) {
+        key_event(key::Mouse0, false);
+        g_mouse_source = -1;
+    }
+    g_simulate_mouse = on;
+}
+
+void set_multi_touch_enabled(bool on) { g_multi_touch = on; }
+
 void release_all() {
+    for (Finger& f : g_fingers)
+        if (f.source >= 0) {
+            f.source = -1;
+            f.ended = f.canceled = true;
+        }
+    g_mouse_source = -1;
     for (int k = 1; k < kKeys; k++) key_event(k, false);
     for (int n = 1; n <= kMaxJoysticks; n++) {
         for (int b = 0; b < kJoystickButtons; b++) joystick_button(n, b, false);
@@ -321,6 +396,38 @@ void poll_suspended(int frame) {
     if (!g_inited) init();
     platform_poll(frame);
     script_resume_focus(frame);
+}
+
+// Each finger's phase for this frame, then the lifted ones go.
+static void latch_touches(float dt) {
+    g_touches.clear();
+    for (Finger& f : g_fingers) {
+        Touch t;
+        t.finger_id = f.finger_id;
+        t.x = f.x;
+        t.y = f.y;
+        t.raw_x = f.start_x;
+        t.raw_y = f.start_y;
+        const bool moved = f.x != f.last_x || f.y != f.last_y;
+        if (!f.began) {
+            t.dx = f.x - f.last_x;
+            t.dy = f.y - f.last_y;
+        }
+        f.since_change += dt;
+        t.dt = f.began ? 0 : f.since_change;
+        if (f.canceled) t.phase = TouchPhase::Canceled;
+        else if (f.ended) t.phase = TouchPhase::Ended;
+        else if (f.began) t.phase = TouchPhase::Began;
+        else if (moved) t.phase = TouchPhase::Moved;
+        else t.phase = TouchPhase::Stationary;
+        if (f.began || moved) f.since_change = 0;
+        f.began = false;
+        f.last_x = f.x;
+        f.last_y = f.y;
+        if (g_multi_touch || g_touches.empty()) g_touches.push_back(t);
+    }
+    g_fingers.erase(std::remove_if(g_fingers.begin(), g_fingers.end(), [](const Finger& f) { return f.ended; }),
+                    g_fingers.end());
 }
 
 void begin_frame(int frame, float dt) {
@@ -382,6 +489,7 @@ void begin_frame(int frame, float dt) {
     }
     g_frame_dt = dt;
     update_axes(dt);
+    latch_touches(dt);
 }
 
 // --- queries ---------------------------------------------------------------------------------
@@ -419,6 +527,18 @@ void mouse_scroll_delta(float& x, float& y) {
 }
 
 bool mouse_present() { return g_mouse_present; }
+
+int touch_count() { return int(g_touches.size()); }
+
+bool get_touch(int index, Touch& out) {
+    if (index < 0 || size_t(index) >= g_touches.size()) return false;
+    out = g_touches[size_t(index)];
+    return true;
+}
+
+bool touch_supported() { return g_touch_supported; }
+bool simulate_mouse_with_touches() { return g_simulate_mouse; }
+bool multi_touch_enabled() { return g_multi_touch; }
 
 std::vector<std::string> joystick_names() { return g_joystick_names; }
 

@@ -46,8 +46,18 @@ void mouse_present(bool present);
 void joystick_connect(int number, const std::string& name);
 void joystick_button(int number, int button, bool down);
 void joystick_axis(int number, int axis, float value);
-// Focus loss releases every key and button, as Unity's player does.
+// Focus loss releases every key and button, as Unity's player does (and cancels touches).
 void release_all();
+
+// Touch screens: a device contact `source` (any number, unique while that contact lasts) is down
+// at x, y (pixels, origin bottom-left), or lifted. Each contact is a finger with Unity's
+// fingerId, the lowest one free. With simulate_mouse_with_touches (Unity's default), the finger
+// that starts a gesture (the first one down while none is) moves the mouse and holds Mouse0; a
+// second finger never takes the mouse over, so lifting the first is a clean Mouse0 up.
+void touch_contact(int source, bool down, float x, float y);
+void set_touch_supported(bool supported);
+void set_simulate_mouse_with_touches(bool on);
+void set_multi_touch_enabled(bool on);  // off: only the first finger is reported
 
 // --- frame -----------------------------------------------------------------------------------
 // Pumps devices (window messages, XInput, the replay script for `frame`) and latches the state.
@@ -73,6 +83,25 @@ bool get_mouse_button_up(int button);
 void get_mouse_position(float& x, float& y);
 void mouse_scroll_delta(float& x, float& y);
 bool mouse_present();
+// UnityEngine.TouchPhase.
+enum class TouchPhase : int32_t { Began = 0, Moved = 1, Stationary = 2, Ended = 3, Canceled = 4 };
+// One latched touch (UnityEngine.Touch's fields).
+struct Touch {
+    int32_t finger_id = 0;
+    float x = 0, y = 0;          // position
+    float raw_x = 0, raw_y = 0;  // where the contact began
+    float dx = 0, dy = 0;        // since the previous frame (0 when it began)
+    float dt = 0;                // seconds since its position last changed
+    int32_t tap_count = 1;
+    TouchPhase phase = TouchPhase::Began;
+};
+// Touches of this frame: the fingers down, and those lifted since the previous frame (Ended,
+// reported once). A finger that went down and up between two frames reads Ended.
+int touch_count();
+bool get_touch(int index, Touch& out);  // false if index is out of range
+bool touch_supported();
+bool simulate_mouse_with_touches();
+bool multi_touch_enabled();
 // Joystick names, index = number - 1, "" for a gap (Unity keeps gaps for unplugged pads).
 std::vector<std::string> joystick_names();
 

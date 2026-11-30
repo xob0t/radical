@@ -50,19 +50,25 @@ std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& k
         if (seen.insert(d).second) defines.push_back(d);
     }
     const bool vertex = key.stage == gfx::Stage::Vertex;
-    gfx::gxm::CompileResult r;
-    if (!gfx::gxm::compile(key.stage, vertex ? port->vertex : port->fragment, defines, r)) {
-        RERROR("shader", "%s pass %d %s program: Cg to GXP failed: %s", key.shader.c_str(), key.pass,
-               vertex ? "vertex" : "fragment", r.log.c_str());
-        return nullptr;
-    }
     std::string list;
     for (const std::string& d : defines) list += (list.empty() ? "" : " ") + d;
-    RLOG("shader", "%s pass %d %s program: %zu bytes of GXP, %s in %.1f ms (defines: %s)", key.shader.c_str(), key.pass,
-         vertex ? "vertex" : "fragment", r.gxp.size(), r.from_cache ? "from the cache" : "compiled", r.seconds * 1000,
-         list.empty() ? "none" : list.c_str());
-    if (!r.log.empty()) RLOG("shader", "compiler: %s", r.log.c_str());
-    return dev->create_program(key.stage, r.gxp.data(), r.gxp.size(), &layout);
+    // A cached program the device rejects is compiled again, once.
+    for (int attempt = 0; attempt < 2; attempt++) {
+        gfx::gxm::CompileResult r;
+        if (!gfx::gxm::compile(key.stage, vertex ? port->vertex : port->fragment, defines, r, attempt > 0)) {
+            RERROR("shader", "%s pass %d %s program: Cg to GXP failed: %s", key.shader.c_str(), key.pass,
+                   vertex ? "vertex" : "fragment", r.log.c_str());
+            return nullptr;
+        }
+        RLOG("shader", "%s pass %d %s program: %zu bytes of GXP, %s in %.1f ms (defines: %s)", key.shader.c_str(), key.pass,
+             vertex ? "vertex" : "fragment", r.gxp.size(), r.from_cache ? "from the cache" : "compiled", r.seconds * 1000,
+             list.empty() ? "none" : list.c_str());
+        if (!r.log.empty()) RLOG("shader", "compiler: %s", r.log.c_str());
+        if (auto p = dev->create_program(key.stage, r.gxp.data(), r.gxp.size(), &layout)) return p;
+        if (!r.from_cache) return nullptr;
+        RWARN("shader", "%s pass %d: the device rejected the cached program; compiling it again", key.shader.c_str(), key.pass);
+    }
+    return nullptr;
 }
 
 #endif

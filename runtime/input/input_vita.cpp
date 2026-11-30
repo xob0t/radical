@@ -6,12 +6,15 @@
 //            8 D-pad up, 9 right, 10 down, 11 left
 //   axes     0, 1 left stick (x right, y down); 3, 4 right stick; 5, 6 the D-pad (x right, y up)
 //
-// The front panel is the mouse, as Unity simulates it from touches: the first finger moves it
-// (960x544 pixels, origin bottom-left) and holds Mouse0.
+// The front panel is Unity's touch screen (960x544 pixels, origin bottom-left): each contact,
+// by its SceTouchReport id, is a finger in Input.touches. The mouse is simulated from touches as
+// Unity does (input.h: touch_contact).
 #include <psp2/ctrl.h>
 #include <psp2/touch.h>
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
 
 #include "core/log.h"
 #include "input/devices.h"
@@ -23,7 +26,11 @@ namespace {
 
 bool g_ready = false;
 SceTouchPanelInfo g_panel{};
-bool g_touching = false;
+struct Contact {
+    int id;
+    float x, y;
+};
+std::vector<Contact> g_contacts;  // the panel's contacts at the previous poll
 
 // A stick byte (0..255, 128 centre) to -1..1 with a small dead zone the hardware needs.
 float stick(uint8_t v) {
@@ -40,9 +47,10 @@ void platform_init() {
     sceTouchGetPanelInfo(SCE_TOUCH_PORT_FRONT, &g_panel);
     joystick_connect(1, "PS Vita");
     mouse_present(true);
+    set_touch_supported(true);
     g_ready = true;
-    RLOG("input", "PS Vita pad as joystick 1; front touch panel %dx%d as the mouse", int(g_panel.maxAaX - g_panel.minAaX),
-         int(g_panel.maxAaY - g_panel.minAaY));
+    RLOG("input", "PS Vita pad as joystick 1; front touch panel %dx%d as the touch screen (mouse simulated)",
+         int(g_panel.maxAaX - g_panel.minAaX), int(g_panel.maxAaY - g_panel.minAaY));
 }
 
 void platform_poll(int) {
@@ -64,19 +72,27 @@ void platform_poll(int) {
     }
     SceTouchData touch{};
     if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1) >= 0) {
-        bool down = touch.reportNum > 0;
-        if (down) {
-            float w = float(g_panel.maxAaX - g_panel.minAaX), h = float(g_panel.maxAaY - g_panel.minAaY);
-            if (w <= 0 || h <= 0) {
-                w = 1920;
-                h = 1088;
-            }
-            float x = (float(touch.report[0].x) - float(g_panel.minAaX)) / w * 960.0f;
-            float y = (float(touch.report[0].y) - float(g_panel.minAaY)) / h * 544.0f;
-            mouse_move(x, 544.0f - y);
+        float w = float(g_panel.maxAaX - g_panel.minAaX), h = float(g_panel.maxAaY - g_panel.minAaY);
+        if (w <= 0 || h <= 0) {
+            w = 1920;
+            h = 1088;
         }
-        if (down != g_touching) key_event(key::Mouse0, down);
-        g_touching = down;
+        std::vector<Contact> now;
+        const unsigned n = std::min<unsigned>(touch.reportNum, SCE_TOUCH_MAX_REPORT);
+        for (unsigned i = 0; i < n; i++) {
+            const SceTouchReport& r = touch.report[i];
+            float x = (float(r.x) - float(g_panel.minAaX)) / w * 960.0f;
+            float y = 544.0f - (float(r.y) - float(g_panel.minAaY)) / h * 544.0f;
+            now.push_back({int(r.id), x, y});
+        }
+        // Lifted contacts first, then the ones down (new, or moved).
+        for (const Contact& c : g_contacts) {
+            bool still = false;
+            for (const Contact& k : now) still = still || k.id == c.id;
+            if (!still) touch_contact(c.id, false, c.x, c.y);
+        }
+        for (const Contact& c : now) touch_contact(c.id, true, c.x, c.y);
+        g_contacts = std::move(now);
     }
 }
 

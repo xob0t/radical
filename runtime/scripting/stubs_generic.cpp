@@ -24,4 +24,12 @@ void* make_stub_thunk(size_t) { return reinterpret_cast<void*>(&radical_generic_
 
 void* make_counting_thunk(size_t, void* target) { return target; }
 
+// The icall trace (trace.cpp) reads Win64 argument registers from the thunks; these thunks have
+// none, so there is no trace here.
+void trace_init() {}
+void trace_frame(int) {}
+void trace_close() {}
+void trace_call(size_t, const void*) {}
+void trace_stub(size_t) {}
+
 }  // namespace radical::icalls

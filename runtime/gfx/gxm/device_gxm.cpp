@@ -19,7 +19,10 @@
 //   flight reads the old memory, which goes back to the heap once its fence passes; so no
 //   write ever waits for the GPU.
 // - Fences: every scene ends with a fragment notification that writes its number to one
-//   notification word; fence n is done once the word reaches n.
+//   notification word; fence n is done once the word reaches n. Scene 1 is a sentinel that is
+//   complete from the start (the word starts at 1); real scenes are numbered from 2.
+// - Failure: a scene that can't be ended or a GPU that doesn't finish loses the device. It then
+//   draws nothing, and memory the GPU may still own is never reused.
 #include <psp2/display.h>
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
@@ -74,6 +77,11 @@ class Heap {
 public:
     Heap(SceKernelMemBlockType type, size_t block_size, size_t granule, const char* name)
         : type_(type), block_size_(block_size), granule_(granule), name_(name) {}
+    ~Heap() {
+        while (!blocks_.empty()) release_block(blocks_.size() - 1);
+    }
+    Heap(const Heap&) = delete;
+    Heap& operator=(const Heap&) = delete;
 
     uint8_t* alloc(size_t size, size_t align, size_t& got) {
         size = align_up(std::max<size_t>(size, 16), 16);
@@ -230,6 +238,8 @@ public:
 
 class GxmProgram : public Program {
 public:
+    ~GxmProgram() override;
+    uint64_t serial = 0;  // unique per program for the device's life: the patch caches' key
     std::vector<uint8_t> blob;
     const SceGxmProgram* gxp = nullptr;
     SceGxmShaderPatcherId id = nullptr;
@@ -397,7 +407,11 @@ void display_callback(const void* data) {
     fb.width = kDisplayWidth;
     fb.height = kDisplayHeight;
     sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
-    if (d->vsync > 0) sceDisplayWaitVblankStartMulti(d->vsync);
+    // GXM hands the previous buffer back for rendering when this returns, so it must not
+    // return before the new buffer has latched, even without pacing: else a fast present
+    // renders into the buffer still being scanned out.
+    if (d->vsync > 0) sceDisplayWaitVblankStartMulti(unsigned(d->vsync));
+    else sceDisplayWaitSetFrameBuf();
 }
 
 void* patcher_alloc(void*, unsigned int size) { return std::malloc(size); }
@@ -408,7 +422,7 @@ double g_gpu_wait = 0;
 class GxmDevice : public Device {
 public:
     bool init();
-    ~GxmDevice() override = default;
+    ~GxmDevice() override { shutdown(); }
 
     std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
@@ -444,27 +458,53 @@ public:
     void retire(Allocation a, uint64_t scene);
     void free_now(Allocation a);
     void forget(GxmTexture* t);  // a texture going away: unbound everywhere
+    void release_program(GxmProgram* p);  // a program going away: its variants, then itself
     gxm::MemoryStats stats() const;
 
 private:
     Allocation alloc(int heap, size_t size, size_t align, bool fallback);
     Allocation alloc_texture_memory(size_t size, size_t align) { return alloc(0, size, align, true); }
     void collect_retired();
-    void* fixed_alloc(SceKernelMemBlockType type, size_t size, SceUID& uid);
+    void* fixed_alloc(SceKernelMemBlockType type, size_t size);
     void* usse_alloc(bool vertex, size_t size, unsigned& offset);
+    void shutdown();  // everything init made, in reverse order (also after a failed init)
+    void lose(const char* why);
+    uint64_t current_fence() const { return in_scene_ ? scene_number_ : ended_scenes_; }
     SceGxmRenderTarget* render_target(int w, int h);
     void bind(GxmTexture* color, GxmTexture* depth);  // the target, viewport untouched
-    void begin_scene();
-    void end_scene();
-    void finish();  // ends the scene and waits for the GPU
+    void begin_scene(bool readback_sync = false);
+    bool end_scene();
+    bool finish();  // ends the scene and waits for the GPU; false if it didn't finish
     void apply_viewport();
     uint8_t* transient(size_t size);
-    SceGxmVertexProgram* vertex_program(GxmProgram* vs, const DrawCall& c, bool& missing, int (&stream_of)[17]);
+    SceGxmVertexProgram* vertex_program(GxmProgram* vs, const DrawCall& c, bool index32, bool& missing, int (&stream_of)[17]);
     SceGxmFragmentProgram* fragment_program(GxmProgram* ps, const GxmProgram* vs, const BlendState& b);
     bool make_internal_programs();
+    std::unique_ptr<GxmProgram> internal_program(Stage stage, const char* source);
 
+    bool gxm_up_ = false;
+    bool lost_ = false;
+    void* context_host_mem_ = nullptr;
     SceGxmContext* ctx_ = nullptr;
     SceGxmShaderPatcher* patcher_ = nullptr;
+    struct FixedBlock {
+        SceUID uid;
+        void* base;
+        int usse;  // 0 plain, 1 vertex USSE, 2 fragment USSE
+    };
+    std::vector<FixedBlock> fixed_blocks_;
+    uint64_t next_program_serial_ = 1;
+    // Patched programs and registrations whose program went away: released once no scene in
+    // flight can use them.
+    struct ProgramRelease {
+        uint64_t fence;
+        std::vector<SceGxmVertexProgram*> vertex;
+        std::vector<SceGxmFragmentProgram*> fragment;
+        SceGxmShaderPatcherId id;
+        std::vector<uint8_t> blob;  // the GXP stays alive while its registration does
+    };
+    std::deque<ProgramRelease> program_releases_;
+    void release_programs(ProgramRelease& r);
     Heap* heaps_[2] = {nullptr, nullptr};
     std::map<RenderTargetKey, SceGxmRenderTarget*> targets_;
 
@@ -488,9 +528,12 @@ private:
     Viewport scissor_{0, 0, kDisplayWidth, kDisplayHeight};
     bool scissor_on_ = false;
 
-    // Fences: scene numbers. The notification word holds the last finished scene's.
+    // Fences: scene numbers. The notification word holds the last finished scene's. Scene 1 is
+    // the sentinel "nothing submitted yet", complete from the start; real scenes start at 2, so
+    // nothing a real scene uses can look finished before its notification arrives.
+    static constexpr uint64_t kNeverFence = ~uint64_t(0);  // after the device is lost
     volatile uint32_t* fence_word_ = nullptr;
-    uint64_t scene_number_ = 1;  // of the scene in progress, or the next one
+    uint64_t scene_number_ = 2;  // of the scene in progress, or the next one
     uint64_t ended_scenes_ = 1;  // the last scene ended (submitted); 1: none
     uint64_t done_scene_ = 1;    // the last scene known finished
 
@@ -528,9 +571,9 @@ private:
 GxmDevice* g_device = nullptr;
 bool g_tried = false;
 
-void* GxmDevice::fixed_alloc(SceKernelMemBlockType type, size_t size, SceUID& uid) {
+void* GxmDevice::fixed_alloc(SceKernelMemBlockType type, size_t size) {
     size = align_up(size, type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW ? 256 * 1024 : 4096);
-    uid = sceKernelAllocMemBlock("radical_gxm_fixed", type, SceSize(size), nullptr);
+    SceUID uid = sceKernelAllocMemBlock("radical_gxm_fixed", type, SceSize(size), nullptr);
     if (uid < 0) {
         RERROR("gxm", "sceKernelAllocMemBlock(%zu) failed: 0x%08x", size, unsigned(uid));
         return nullptr;
@@ -539,8 +582,10 @@ void* GxmDevice::fixed_alloc(SceKernelMemBlockType type, size_t size, SceUID& ui
     sceKernelGetMemBlockBase(uid, &p);
     if (sceGxmMapMemory(p, SceSize(size), SceGxmMemoryAttribFlags(SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE)) < 0) {
         RERROR("gxm", "sceGxmMapMemory of a fixed block failed");
+        sceKernelFreeMemBlock(uid);
         return nullptr;
     }
+    fixed_blocks_.push_back({uid, p, 0});
     fixed_bytes_ += size;
     return p;
 }
@@ -548,14 +593,19 @@ void* GxmDevice::fixed_alloc(SceKernelMemBlockType type, size_t size, SceUID& ui
 void* GxmDevice::usse_alloc(bool vertex, size_t size, unsigned& offset) {
     size = align_up(size, 4096);
     SceUID uid = sceKernelAllocMemBlock("radical_gxm_usse", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SceSize(size), nullptr);
-    if (uid < 0) return nullptr;
+    if (uid < 0) {
+        RERROR("gxm", "sceKernelAllocMemBlock(%zu) for USSE memory failed: 0x%08x", size, unsigned(uid));
+        return nullptr;
+    }
     void* p = nullptr;
     sceKernelGetMemBlockBase(uid, &p);
     int r = vertex ? sceGxmMapVertexUsseMemory(p, SceSize(size), &offset) : sceGxmMapFragmentUsseMemory(p, SceSize(size), &offset);
     if (r < 0) {
         RERROR("gxm", "mapping %s USSE memory failed: 0x%08x", vertex ? "vertex" : "fragment", unsigned(r));
+        sceKernelFreeMemBlock(uid);
         return nullptr;
     }
+    fixed_blocks_.push_back({uid, p, vertex ? 1 : 2});
     fixed_bytes_ += size;
     return p;
 }
@@ -573,20 +623,22 @@ bool GxmDevice::init() {
         RERROR("gxm", "sceGxmInitialize failed: 0x%08x", unsigned(r));
         return false;
     }
+    gxm_up_ = true;
     // CDRAM blocks are 256 KiB-granular; heap blocks of 16 MiB, LPDDR ones of 4 MiB.
     heaps_[0] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, size_t(16) << 20, 256 * 1024, "CDRAM");
     heaps_[1] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size_t(4) << 20, 4096, "LPDDR");
 
-    SceUID uid;
-    void* vdm = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE, uid);
-    void* vring = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE, uid);
-    void* fring = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE, uid);
+    void* vdm = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE);
+    void* vring = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE);
+    void* fring = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE);
     unsigned fusse_off = 0;
     void* fusse = usse_alloc(false, SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE, fusse_off);
     if (!vdm || !vring || !fring || !fusse) return false;
     SceGxmContextParams cp;
     std::memset(&cp, 0, sizeof cp);
-    cp.hostMem = std::malloc(SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE);
+    context_host_mem_ = std::malloc(SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE);
+    if (!context_host_mem_) return false;
+    cp.hostMem = context_host_mem_;
     cp.hostMemSize = SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE;
     cp.vdmRingBufferMem = vdm;
     cp.vdmRingBufferMemSize = SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE;
@@ -600,23 +652,29 @@ bool GxmDevice::init() {
     r = sceGxmCreateContext(&cp, &ctx_);
     if (r < 0) {
         RERROR("gxm", "sceGxmCreateContext failed: 0x%08x", unsigned(r));
+        ctx_ = nullptr;
         return false;
     }
 
     // The display ring, cleared to opaque black, and the back buffer's depth.
     for (int i = 0; i < kDisplayBuffers; i++) {
-        display_data_[i] = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, size_t(4) * kDisplayStride * kDisplayHeight, uid);
+        display_data_[i] = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, size_t(4) * kDisplayStride * kDisplayHeight);
         if (!display_data_[i]) return false;
         auto* px = static_cast<uint32_t*>(display_data_[i]);
         for (int k = 0; k < kDisplayStride * kDisplayHeight; k++) px[k] = 0xff000000u;
         sceGxmColorSurfaceInit(&display_surface_[i], SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
                                SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, kDisplayWidth,
                                kDisplayHeight, kDisplayStride, display_data_[i]);
-        sceGxmSyncObjectCreate(&display_sync_[i]);
+        r = sceGxmSyncObjectCreate(&display_sync_[i]);
+        if (r < 0) {
+            RERROR("gxm", "sceGxmSyncObjectCreate failed: 0x%08x", unsigned(r));
+            display_sync_[i] = nullptr;
+            return false;
+        }
     }
     {
         unsigned w = align_up(kDisplayWidth, SCE_GXM_TILE_SIZEX), h = align_up(kDisplayHeight, SCE_GXM_TILE_SIZEY);
-        void* d = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size_t(4) * w * h, uid);
+        void* d = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size_t(4) * w * h);
         if (!d) return false;
         sceGxmDepthStencilSurfaceInit(&display_depth_, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
                                       w, d, nullptr);
@@ -625,7 +683,7 @@ bool GxmDevice::init() {
 
     // The shader patcher.
     const unsigned patcher_bytes = 256 * 1024, usse_bytes = 256 * 1024;
-    void* pbuf = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, patcher_bytes, uid);
+    void* pbuf = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, patcher_bytes);
     unsigned vusse_off = 0, fusse_off2 = 0;
     void* vusse = usse_alloc(true, usse_bytes, vusse_off);
     void* fusse2 = usse_alloc(false, usse_bytes, fusse_off2);
@@ -645,11 +703,12 @@ bool GxmDevice::init() {
     r = sceGxmShaderPatcherCreate(&pp, &patcher_);
     if (r < 0) {
         RERROR("gxm", "sceGxmShaderPatcherCreate failed: 0x%08x", unsigned(r));
+        patcher_ = nullptr;
         return false;
     }
 
     // Fixed geometry: the clear triangle, sequential indices, default attribute values.
-    linear_indices_ = static_cast<uint16_t*>(fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 65536 * 2 + 4096, uid));
+    linear_indices_ = static_cast<uint16_t*>(fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 65536 * 2 + 4096));
     if (!linear_indices_) return false;
     for (uint32_t i = 0; i < 65536; i++) linear_indices_[i] = uint16_t(i);
     clear_vertices_ = reinterpret_cast<float*>(linear_indices_ + 65536);
@@ -660,51 +719,149 @@ bool GxmDevice::init() {
     std::memcpy(default_attribs_, defs, sizeof defs);
 
     fence_word_ = sceGxmGetNotificationRegion();
-    *fence_word_ = 1;
+    *fence_word_ = 1;  // the sentinel scene 1: complete
 
     transient_mem_ = alloc(1, size_t(1) << 20, 16, false);
+    if (!transient_mem_) return false;
 
     // A white texel for unbound texture slots.
     TextureDesc td;
     td.width = td.height = 1;
     const uint8_t white[4] = {255, 255, 255, 255};
     auto t = create_texture(td, white, 0);
+    if (!t) return false;
     fallback_texture_.reset(static_cast<GxmTexture*>(t.release()));
 
     for (auto& stage : samplers_)
         for (Sampler& s : stage) s = Sampler();
 
-    make_internal_programs();
+    // The device can't clear without its clear programs, so it isn't up without them.
+    if (!make_internal_programs()) return false;
     gxm::MemoryStats ms = stats();
     RLOG("gxm", "GXM ready: display 3 x %dx%d in CDRAM, %.1f MiB fixed; shader compiler %s", kDisplayWidth,
          kDisplayHeight, double(ms.fixed) / 1048576.0, gxm::compiler_available() ? "loaded" : "missing");
     return true;
 }
 
-bool GxmDevice::make_internal_programs() {
-    gxm::CompileResult v, f;
-    if (!gxm::compile(Stage::Vertex, kClearVertexCg, {}, v) || !gxm::compile(Stage::Fragment, kClearFragmentCg, {}, f)) {
-        RERROR("gxm", "the clear programs don't compile (%s%s): clears do nothing", v.log.c_str(), f.log.c_str());
-        return false;
+void GxmDevice::shutdown() {
+    // Reverse order of init. Also runs after a failed init, so every step checks what exists.
+    if (ctx_) {
+        end_scene();
+        sceGxmFinish(ctx_);
     }
-    auto vs = create_program(Stage::Vertex, v.gxp.data(), v.gxp.size(), nullptr);
-    auto fs = create_program(Stage::Fragment, f.gxp.data(), f.gxp.size(), nullptr);
-    if (!vs || !fs) return false;
-    clear_vs_.reset(static_cast<GxmProgram*>(vs.release()));
-    clear_fs_.reset(static_cast<GxmProgram*>(fs.release()));
+    if (gxm_up_) sceGxmDisplayQueueFinish();
+    // Patched programs first, then registrations, then the patcher.
+    for (ProgramRelease& r : program_releases_) release_programs(r);
+    program_releases_.clear();
+    if (patcher_) {
+        for (auto& [key, vp] : vertex_programs_)
+            if (vp) sceGxmShaderPatcherReleaseVertexProgram(patcher_, vp);
+        for (auto& [key, fp] : fragment_programs_)
+            if (fp) sceGxmShaderPatcherReleaseFragmentProgram(patcher_, fp);
+        if (clear_vp_) sceGxmShaderPatcherReleaseVertexProgram(patcher_, clear_vp_);
+        if (clear_fp_color_) sceGxmShaderPatcherReleaseFragmentProgram(patcher_, clear_fp_color_);
+        if (clear_fp_depth_) sceGxmShaderPatcherReleaseFragmentProgram(patcher_, clear_fp_depth_);
+        for (GxmProgram* p : {clear_vs_.get(), clear_fs_.get()})
+            if (p && p->id) {
+                sceGxmShaderPatcherUnregisterProgram(patcher_, p->id);
+                p->id = nullptr;
+            }
+    }
+    vertex_programs_.clear();
+    fragment_programs_.clear();
+    clear_vp_ = nullptr;
+    clear_fp_color_ = clear_fp_depth_ = nullptr;
+    clear_vs_.reset();
+    clear_fs_.reset();
+    if (patcher_) {
+        // Registrations of programs still alive elsewhere go with the patcher.
+        sceGxmShaderPatcherDestroy(patcher_);
+        patcher_ = nullptr;
+    }
+    for (auto& [key, rt] : targets_)
+        if (rt) sceGxmDestroyRenderTarget(rt);
+    targets_.clear();
+    fallback_texture_.reset();  // its memory goes with the heaps
+    for (SceGxmSyncObject*& s : display_sync_)
+        if (s) {
+            sceGxmSyncObjectDestroy(s);
+            s = nullptr;
+        }
+    if (ctx_) {
+        sceGxmDestroyContext(ctx_);
+        ctx_ = nullptr;
+    }
+    std::free(context_host_mem_);
+    context_host_mem_ = nullptr;
+    retired_.clear();
+    transient_frames_.clear();
+    transient_mem_ = Allocation();
+    for (Heap*& h : heaps_) {
+        delete h;
+        h = nullptr;
+    }
+    for (auto it = fixed_blocks_.rbegin(); it != fixed_blocks_.rend(); ++it) {
+        if (it->usse == 1) sceGxmUnmapVertexUsseMemory(it->base);
+        else if (it->usse == 2) sceGxmUnmapFragmentUsseMemory(it->base);
+        else sceGxmUnmapMemory(it->base);
+        sceKernelFreeMemBlock(it->uid);
+    }
+    fixed_blocks_.clear();
+    fixed_bytes_ = 0;
+    if (gxm_up_) {
+        sceGxmTerminate();
+        gxm_up_ = false;
+    }
+}
+
+void GxmDevice::lose(const char* why) {
+    if (lost_) return;
+    lost_ = true;
+    RERROR("gxm", "GXM device lost: %s. Nothing more is drawn, and memory the GPU may still use is never reused", why);
+}
+
+std::unique_ptr<GxmProgram> GxmDevice::internal_program(Stage stage, const char* source) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        gxm::CompileResult c;
+        if (!gxm::compile(stage, source, {}, c, attempt > 0)) {
+            RERROR("gxm", "the %s clear program doesn't compile: %s", stage == Stage::Vertex ? "vertex" : "fragment",
+                   c.log.c_str());
+            return nullptr;
+        }
+        auto p = create_program(stage, c.gxp.data(), c.gxp.size(), nullptr);
+        if (p) return std::unique_ptr<GxmProgram>(static_cast<GxmProgram*>(p.release()));
+        if (!c.from_cache) return nullptr;
+        RWARN("gxm", "the cached clear program was rejected: compiling it again");
+    }
+    return nullptr;
+}
+
+bool GxmDevice::make_internal_programs() {
+    clear_vs_ = internal_program(Stage::Vertex, kClearVertexCg);
+    clear_fs_ = internal_program(Stage::Fragment, kClearFragmentCg);
+    if (!clear_vs_ || !clear_fs_) return false;
     clear_depth_param_ = sceGxmProgramFindParameterByName(clear_vs_->gxp, "depth");
     clear_color_param_ = sceGxmProgramFindParameterByName(clear_fs_->gxp, "color");
     const SceGxmProgramParameter* pos = sceGxmProgramFindParameterByName(clear_vs_->gxp, "position");
+    if (!clear_depth_param_ || !clear_color_param_ || !pos) {
+        RERROR("gxm", "the clear programs lack their parameters");
+        return false;
+    }
     SceGxmVertexAttribute a;
     a.streamIndex = 0;
     a.offset = 0;
     a.format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
     a.componentCount = 2;
-    a.regIndex = pos ? sceGxmProgramParameterGetResourceIndex(pos) : 0;
+    a.regIndex = uint16_t(sceGxmProgramParameterGetResourceIndex(pos));
     SceGxmVertexStream s;
     s.stride = 8;
     s.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
-    if (sceGxmShaderPatcherCreateVertexProgram(patcher_, clear_vs_->id, &a, 1, &s, 1, &clear_vp_) < 0) return false;
+    int r = sceGxmShaderPatcherCreateVertexProgram(patcher_, clear_vs_->id, &a, 1, &s, 1, &clear_vp_);
+    if (r < 0) {
+        RERROR("gxm", "patching the clear vertex program failed: 0x%08x", unsigned(r));
+        clear_vp_ = nullptr;
+        return false;
+    }
     SceGxmBlendInfo color{}, none{};
     color.colorMask = SCE_GXM_COLOR_MASK_ALL;
     color.colorFunc = SCE_GXM_BLEND_FUNC_NONE;
@@ -713,12 +870,72 @@ bool GxmDevice::make_internal_programs() {
     color.colorDst = color.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
     none = color;
     none.colorMask = SCE_GXM_COLOR_MASK_NONE;
-    if (sceGxmShaderPatcherCreateFragmentProgram(patcher_, clear_fs_->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
-                                                 SCE_GXM_MULTISAMPLE_NONE, &color, clear_vs_->gxp, &clear_fp_color_) < 0 ||
-        sceGxmShaderPatcherCreateFragmentProgram(patcher_, clear_fs_->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
-                                                 SCE_GXM_MULTISAMPLE_NONE, &none, clear_vs_->gxp, &clear_fp_depth_) < 0)
+    r = sceGxmShaderPatcherCreateFragmentProgram(patcher_, clear_fs_->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+                                                 SCE_GXM_MULTISAMPLE_NONE, &color, clear_vs_->gxp, &clear_fp_color_);
+    if (r < 0) {
+        RERROR("gxm", "patching the colour clear program failed: 0x%08x", unsigned(r));
+        clear_fp_color_ = nullptr;
         return false;
+    }
+    r = sceGxmShaderPatcherCreateFragmentProgram(patcher_, clear_fs_->id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+                                                 SCE_GXM_MULTISAMPLE_NONE, &none, clear_vs_->gxp, &clear_fp_depth_);
+    if (r < 0) {
+        RERROR("gxm", "patching the depth-only clear program failed: 0x%08x", unsigned(r));
+        clear_fp_depth_ = nullptr;
+        return false;
+    }
     return true;
+}
+
+// --- programs going away -----------------------------------------------------------------------
+
+void GxmDevice::release_programs(ProgramRelease& r) {
+    if (!patcher_) return;
+    for (SceGxmVertexProgram* vp : r.vertex) sceGxmShaderPatcherReleaseVertexProgram(patcher_, vp);
+    for (SceGxmFragmentProgram* fp : r.fragment) sceGxmShaderPatcherReleaseFragmentProgram(patcher_, fp);
+    r.vertex.clear();
+    r.fragment.clear();
+    if (r.id) {
+        int e = sceGxmShaderPatcherUnregisterProgram(patcher_, r.id);
+        if (e < 0) RWARN("gxm", "sceGxmShaderPatcherUnregisterProgram failed: 0x%08x", unsigned(e));
+        r.id = nullptr;
+    }
+}
+
+void GxmDevice::release_program(GxmProgram* p) {
+    if (!p->id || !patcher_) return;
+    // Every patched variant made from it (as the vertex or the fragment program, or as the
+    // vertex program a fragment variant was patched against) goes with it.
+    ProgramRelease r;
+    r.fence = current_fence();
+    r.id = p->id;
+    r.blob = std::move(p->blob);
+    p->id = nullptr;
+    p->gxp = nullptr;
+    auto serial_at = [](const std::string& key, size_t at) {
+        uint64_t s = 0;
+        if (key.size() >= at + sizeof s) std::memcpy(&s, key.data() + at, sizeof s);
+        return s;
+    };
+    for (auto it = vertex_programs_.begin(); it != vertex_programs_.end();) {
+        if (serial_at(it->first, 0) == p->serial) {
+            if (it->second) r.vertex.push_back(it->second);
+            it = vertex_programs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = fragment_programs_.begin(); it != fragment_programs_.end();) {
+        if (serial_at(it->first, 0) == p->serial || serial_at(it->first, sizeof(uint64_t)) == p->serial) {
+            if (it->second) r.fragment.push_back(it->second);
+            it = fragment_programs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    // Released, and the registration with them, once no scene in flight can run the variants.
+    program_releases_.push_back(std::move(r));
+    collect_retired();
 }
 
 // --- memory ----------------------------------------------------------------------------------
@@ -762,15 +979,20 @@ void GxmDevice::collect_retired() {
         free_now(retired_.front().first);
         retired_.pop_front();
     }
+    while (!program_releases_.empty() && program_releases_.front().fence < scene_number_ &&
+           fence_done(program_releases_.front().fence)) {
+        release_programs(program_releases_.front());
+        program_releases_.pop_front();
+    }
 }
 
 uint8_t* GxmDevice::transient(size_t size) {
     size = align_up(size, 16);
-    if (!transient_mem_ || size > transient_mem_.size / 4) return nullptr;
+    if (lost_ || !transient_mem_ || size > transient_mem_.size / 4) return nullptr;
     if (transient_head_ + size > transient_mem_.size) {
         // Wrap: what this frame wrote so far is fenced like a finished frame's.
         if (transient_head_ > transient_frame_start_)
-            transient_frames_.push_back({{transient_frame_start_, transient_head_}, in_scene_ ? scene_number_ : ended_scenes_});
+            transient_frames_.push_back({{transient_frame_start_, transient_head_}, current_fence()});
         transient_head_ = transient_frame_start_ = 0;
     }
     // Memory a draw in flight may still read is waited for (rare: 1 MiB holds several frames).
@@ -782,10 +1004,16 @@ uint8_t* GxmDevice::transient(size_t size) {
             continue;
         }
         if (range.first < hi && lo < range.second) {
+            // The caller must not be inside a draw it has begun: this may end the scene.
             double t0 = platform::now();
-            if (fence >= scene_number_) end_scene();
-            while (!fence_done(fence)) sceKernelDelayThread(100);
+            if (fence >= scene_number_ && !end_scene()) return nullptr;
+            while (!fence_done(fence) && fence <= ended_scenes_ && platform::now() - t0 < 5.0) sceKernelDelayThread(100);
             g_gpu_wait += platform::now() - t0;
+            if (!fence_done(fence)) {
+                // Still the GPU's: never handed out again.
+                lose("transient memory a scene reads did not come free in 5 s");
+                return nullptr;
+            }
             it = transient_frames_.erase(it);
             continue;
         }
@@ -894,7 +1122,10 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
     // The GPU may still read the old texels: wait for the last scene that could (rare: textures
     // are uploaded at load).
-    if (t->last_use && !fence_done(t->last_use)) finish();
+    if (t->last_use && !fence_done(t->last_use) && (!finish() || !fence_done(t->last_use))) {
+        RERROR("gxm", "texture upload dropped: the GPU may still read the texture");
+        return;
+    }
     const auto* src = static_cast<const uint8_t*>(data);
     if (t->swizzled) {
         // Blocks of 4x4 in GXM's swizzled order.
@@ -974,13 +1205,14 @@ bool GxmDevice::write_buffer(Buffer* buf, size_t offset, const void* data, size_
 // --- fences ----------------------------------------------------------------------------------
 
 uint64_t GxmDevice::insert_fence() {
-    // After every command so far: the scene in progress, or the last one ended.
-    return in_scene_ ? scene_number_ : ended_scenes_;
+    // After every command so far: the scene in progress, or the last one ended. A lost device
+    // gives a fence that never passes, so nothing it may still use is reused.
+    return lost_ ? kNeverFence : current_fence();
 }
 
 bool GxmDevice::fence_done(uint64_t fence) {
     if (fence <= done_scene_) return true;
-    if (fence > ended_scenes_) return false;  // not even submitted
+    if (fence > ended_scenes_) return false;  // not even submitted (or never: a lost device)
     uint32_t word = *fence_word_;
     // The word holds the low 32 bits of the last finished scene's number.
     uint64_t done = (ended_scenes_ & ~uint64_t(0xffffffffu)) | word;
@@ -992,6 +1224,14 @@ bool GxmDevice::fence_done(uint64_t fence) {
 // --- programs --------------------------------------------------------------------------------
 
 std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) {
+    if (!blob || !patcher_) return nullptr;
+    // sceGxmProgramCheck only looks at the magic (on Vita3K at least), and the patcher walks the
+    // header's offsets unchecked, so the whole layout is checked first.
+    std::string why;
+    if (!gxm::validate_gxp(static_cast<const uint8_t*>(blob), size, &why)) {
+        RERROR("gxm", "GXP program rejected: %s", why.c_str());
+        return nullptr;
+    }
     auto p = std::make_unique<GxmProgram>();
     p->stage = stage;
     p->blob.assign(static_cast<const uint8_t*>(blob), static_cast<const uint8_t*>(blob) + size);
@@ -1010,8 +1250,10 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
     r = sceGxmShaderPatcherRegisterProgram(patcher_, p->gxp, &p->id);
     if (r < 0) {
         RERROR("gxm", "sceGxmShaderPatcherRegisterProgram failed: 0x%08x", unsigned(r));
+        p->id = nullptr;
         return nullptr;
     }
+    p->serial = next_program_serial_++;
     p->default_uniform_bytes = sceGxmProgramGetDefaultUniformBufferSize(p->gxp);
     unsigned n = sceGxmProgramGetParameterCount(p->gxp);
     for (unsigned i = 0; i < n; i++) {
@@ -1061,18 +1303,19 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
     return p;
 }
 
-SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c, bool& missing, int (&stream_of)[17]) {
+SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c, bool index32, bool& missing,
+                                               int (&stream_of)[17]) {
     // The layout: each GXP attribute from the call's attribute of the same semantic, or the
     // defaults stream (stride 0) for a channel the mesh doesn't have.
     SceGxmVertexAttribute attrs[16];
     SceGxmVertexStream streams[17];
     unsigned na = 0, ns = 0;
-    std::string key(reinterpret_cast<const char*>(&vs), sizeof vs);
+    std::string key(reinterpret_cast<const char*>(&vs->serial), sizeof vs->serial);
     std::fill(std::begin(stream_of), std::end(stream_of), -1);  // GXM stream -> call stream (16: the defaults)
     int call_to_gxm[17];
     std::fill(std::begin(call_to_gxm), std::end(call_to_gxm), -1);
     missing = false;
-    const unsigned index_source = c.index32 ? SCE_GXM_INDEX_SOURCE_INDEX_32BIT : SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
+    const unsigned index_source = index32 ? SCE_GXM_INDEX_SOURCE_INDEX_32BIT : SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
     for (const GxmProgram::Attribute& in : vs->attributes) {
         if (na >= 16) break;
         const VertexAttrib* a = nullptr;
@@ -1130,8 +1373,8 @@ SceGxmFragmentProgram* GxmDevice::fragment_program(GxmProgram* ps, const GxmProg
     bi.colorDst = blend_factor(b.dst);
     bi.alphaSrc = blend_factor(b.src_alpha);
     bi.alphaDst = blend_factor(b.dst_alpha);
-    std::string key(reinterpret_cast<const char*>(&ps), sizeof ps);
-    key.append(reinterpret_cast<const char*>(&vs), sizeof vs);
+    std::string key(reinterpret_cast<const char*>(&ps->serial), sizeof ps->serial);
+    key.append(reinterpret_cast<const char*>(&vs->serial), sizeof vs->serial);
     key.append(reinterpret_cast<const char*>(&bi), sizeof bi);
     auto it = fragment_programs_.find(key);
     if (it != fragment_programs_.end()) return it->second;
@@ -1183,8 +1426,8 @@ void GxmDevice::target_size(int& width, int& height) const {
     height = target_h_;
 }
 
-void GxmDevice::begin_scene() {
-    if (in_scene_) return;
+void GxmDevice::begin_scene(bool readback_sync) {
+    if (in_scene_ || lost_) return;
     SceGxmRenderTarget* rt;
     const SceGxmColorSurface* cs;
     const SceGxmDepthStencilSurface* ds;
@@ -1208,7 +1451,9 @@ void GxmDevice::begin_scene() {
         rt = render_target(kDisplayWidth, kDisplayHeight);
         cs = &display_surface_[back_];
         ds = &display_depth_;
-        sync = display_sync_[back_];
+        // A read-back's empty scene on the presented buffer leaves it as it is and must not wait
+        // on the display queue, which holds that buffer until a later flip.
+        sync = readback_sync ? nullptr : display_sync_[back_];
     }
     if (!rt) return;
     int r = sceGxmBeginScene(ctx_, 0, rt, nullptr, nullptr, sync, cs, ds);
@@ -1219,34 +1464,47 @@ void GxmDevice::begin_scene() {
     in_scene_ = true;
     scene_color_ = color_;
     scene_depth_ = depth_;
-    if (!color_ && !depth_) back_drawn_ = true;
+    if (!color_ && !depth_ && !readback_sync) back_drawn_ = true;
     if (color_) color_->last_use = scene_number_;
     apply_viewport();
 }
 
-void GxmDevice::end_scene() {
-    if (!in_scene_) return;
+bool GxmDevice::end_scene() {
+    if (!in_scene_) return !lost_;
     SceGxmNotification n;
     n.address = fence_word_;
     n.value = uint32_t(scene_number_);
     int r = sceGxmEndScene(ctx_, nullptr, &n);
-    if (r < 0) RERROR("gxm", "sceGxmEndScene failed: 0x%08x", unsigned(r));
     in_scene_ = false;
+    if (r < 0) {
+        // Its notification may never come: its fence stays pending for good (ended_scenes_
+        // doesn't reach it), so nothing its draws read is reused, and the device stops.
+        RERROR("gxm", "sceGxmEndScene of scene %llu failed: 0x%08x", (unsigned long long)scene_number_, unsigned(r));
+        scene_number_++;
+        lose("a scene could not be ended");
+        return false;
+    }
     ended_scenes_ = scene_number_;
     scene_number_++;
     scenes_++;
+    return true;
 }
 
-void GxmDevice::finish() {
-    end_scene();
+bool GxmDevice::finish() {
+    if (!end_scene()) return false;
     double t0 = platform::now();
     sceGxmFinish(ctx_);
     // The last scene's notification too: Vita3K's sceGxmFinish returns before its renderer
     // thread has drawn (its notifications are written when it has). On a console both agree.
+    // The fence is never assumed: on a timeout it stays pending and the device is lost.
     while (!fence_done(ended_scenes_) && platform::now() - t0 < 5.0) sceKernelDelayThread(100);
-    if (!fence_done(ended_scenes_)) RERROR("gxm", "scene %llu not finished after 5 s", (unsigned long long)ended_scenes_);
     g_gpu_wait += platform::now() - t0;
-    done_scene_ = std::max(done_scene_, ended_scenes_);
+    if (!fence_done(ended_scenes_)) {
+        RERROR("gxm", "scene %llu not finished after 5 s", (unsigned long long)ended_scenes_);
+        lose("the GPU did not finish");
+        return false;
+    }
+    return true;
 }
 
 void GxmDevice::apply_viewport() {
@@ -1278,7 +1536,7 @@ void GxmDevice::set_scissor(const Viewport& v) {
 }
 
 void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool, uint8_t) {
-    if (!clear_vp_ || (!color && !depth)) return;
+    if (!clear_vp_ || !clear_fp_color_ || !clear_fp_depth_ || (!color && !depth)) return;
     begin_scene();
     if (!in_scene_) return;
     // Colour inside the viewport; depth over the whole target (D3D's ClearDepthStencilView).
@@ -1286,6 +1544,8 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
     bool saved_scissor = scissor_on_;
     scissor_on_ = false;
     auto draw_quad = [&](SceGxmFragmentProgram* fp, bool write_depth) {
+        // Each stage's default uniform buffer is reserved and checked on its own; a failed
+        // reservation abandons this clear before anything is drawn.
         sceGxmSetVertexProgram(ctx_, clear_vp_);
         sceGxmSetFragmentProgram(ctx_, fp);
         sceGxmSetCullMode(ctx_, SCE_GXM_CULL_NONE);
@@ -1293,14 +1553,24 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
         sceGxmSetFrontDepthFunc(ctx_, SCE_GXM_DEPTH_FUNC_ALWAYS);
         sceGxmSetFrontDepthWriteEnable(ctx_, write_depth ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
         sceGxmSetFrontDepthBias(ctx_, 0, 0);
-        void* ub = nullptr;
-        sceGxmReserveVertexDefaultUniformBuffer(ctx_, &ub);
+        void* vub = nullptr;
+        void* fub = nullptr;
+        int r = sceGxmReserveVertexDefaultUniformBuffer(ctx_, &vub);
+        if (r < 0 || !vub) {
+            RERROR("gxm", "clear: reserving the vertex uniforms failed: 0x%08x", unsigned(r));
+            return;
+        }
         float d = z;
-        if (clear_depth_param_) sceGxmSetUniformDataF(ub, clear_depth_param_, 0, 1, &d);
-        sceGxmReserveFragmentDefaultUniformBuffer(ctx_, &ub);
-        if (clear_color_param_) sceGxmSetUniformDataF(ub, clear_color_param_, 0, 4, rgba);
+        sceGxmSetUniformDataF(vub, clear_depth_param_, 0, 1, &d);
+        r = sceGxmReserveFragmentDefaultUniformBuffer(ctx_, &fub);
+        if (r < 0 || !fub) {
+            RERROR("gxm", "clear: reserving the fragment uniforms failed: 0x%08x", unsigned(r));
+            return;
+        }
+        sceGxmSetUniformDataF(fub, clear_color_param_, 0, 4, rgba);
         sceGxmSetVertexStream(ctx_, 0, clear_vertices_);
-        sceGxmDraw(ctx_, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, linear_indices_, 3);
+        r = sceGxmDraw(ctx_, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, linear_indices_, 3);
+        if (r < 0) RERROR("gxm", "clear: sceGxmDraw failed: 0x%08x", unsigned(r));
     };
     if (depth && (scene_depth_ || !scene_color_)) {
         viewport_ = {0, 0, target_w_, target_h_};
@@ -1339,12 +1609,54 @@ void GxmDevice::set_sampler(Stage stage, int slot, const Sampler& s) {
 void GxmDevice::draw(const DrawCall& c) {
     auto* vs = static_cast<GxmProgram*>(c.vs);
     auto* ps = static_cast<GxmProgram*>(c.ps);
-    if (!vs || !ps || !c.index_count) return;
+    if (!vs || !ps || !c.index_count || lost_) return;
+
+    // Indices first, before the scene: a line strip's expansion takes transient memory, and
+    // getting it may end the scene in progress (to wait for older draws that read the ring).
+    const void* indices;
+    bool index32 = c.index32;
+    uint32_t count = c.index_count;
+    GxmBuffer* ib = nullptr;
+    if (c.index_buffer) {
+        ib = static_cast<GxmBuffer*>(c.index_buffer);
+        if (!ib->base) return;
+        indices = ib->base + size_t(c.first_index) * (index32 ? 4 : 2);
+    } else {
+        if (uint64_t(c.first_index) + count > 65536) return;
+        indices = linear_indices_ + c.first_index;
+        index32 = false;
+    }
+    if (c.topology == Topology::LineStrip) {
+        // GXM has no line strips: expanded to lines, at the indices' own width.
+        if (count < 2) return;
+        const size_t n = size_t(count - 1) * 2;
+        uint8_t* p = transient(n * (index32 ? 4 : 2));
+        if (!p) return;
+        if (index32) {
+            const auto* in = static_cast<const uint32_t*>(indices);
+            auto* out = reinterpret_cast<uint32_t*>(p);
+            for (uint32_t i = 0; i + 1 < count; i++) {
+                out[2 * i] = in[i];
+                out[2 * i + 1] = in[i + 1];
+            }
+        } else {
+            const auto* in = static_cast<const uint16_t*>(indices);
+            auto* out = reinterpret_cast<uint16_t*>(p);
+            for (uint32_t i = 0; i + 1 < count; i++) {
+                out[2 * i] = in[i];
+                out[2 * i + 1] = in[i + 1];
+            }
+        }
+        indices = p;
+        count = uint32_t(n);
+    }
+    const SceGxmIndexFormat ifmt = index32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
+
     begin_scene();
     if (!in_scene_) return;
     bool missing = false;
     int stream_of[17];
-    SceGxmVertexProgram* vp = vertex_program(vs, c, missing, stream_of);
+    SceGxmVertexProgram* vp = vertex_program(vs, c, index32, missing, stream_of);
     SceGxmFragmentProgram* fp = fragment_program(ps, vs, c.state.blend);
     if (!vp || !fp) return;
     sceGxmSetVertexProgram(ctx_, vp);
@@ -1382,11 +1694,17 @@ void GxmDevice::draw(const DrawCall& c) {
         GxmProgram* p = s == 0 ? vs : ps;
         if (!p->default_uniform_bytes) continue;
         void* ub = nullptr;
-        if (s == 0) sceGxmReserveVertexDefaultUniformBuffer(ctx_, &ub);
-        else sceGxmReserveFragmentDefaultUniformBuffer(ctx_, &ub);
-        if (!ub) continue;
+        int r = s == 0 ? sceGxmReserveVertexDefaultUniformBuffer(ctx_, &ub) : sceGxmReserveFragmentDefaultUniformBuffer(ctx_, &ub);
+        if (r < 0 || !ub) {
+            // Without its uniforms the draw would read garbage: abandoned, nothing drawn.
+            static int errors = 0;
+            if (errors++ < 8)
+                RERROR("gxm", "reserving the %s uniforms failed: 0x%08x; draw skipped", s == 0 ? "vertex" : "fragment", unsigned(r));
+            return;
+        }
         std::memset(ub, 0, p->default_uniform_bytes);
         for (const GxmProgram::Uniform& u : p->uniforms) {
+            if (u.slot < 0 || u.slot >= kSlots) continue;
             const auto& bytes = constants_[s][u.slot];
             if (size_t(u.offset) >= bytes.size()) continue;
             unsigned floats = std::min<unsigned>(u.floats, unsigned((bytes.size() - size_t(u.offset)) / 4));
@@ -1430,40 +1748,7 @@ void GxmDevice::draw(const DrawCall& c) {
         int64_t off = int64_t(c.streams[cs].offset) + int64_t(c.base_vertex) * int64_t(c.streams[cs].stride);
         sceGxmSetVertexStream(ctx_, g, b->base + off);
     }
-    // Indices.
-    const void* indices;
-    SceGxmIndexFormat ifmt = c.index32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
-    uint32_t count = c.index_count;
-    std::vector<uint16_t> strip;
-    if (c.index_buffer) {
-        auto* ib = static_cast<GxmBuffer*>(c.index_buffer);
-        if (!ib->base) return;
-        ib->last_use = scene_number_;
-        indices = ib->base + size_t(c.first_index) * (c.index32 ? 4 : 2);
-    } else {
-        if (c.first_index + count > 65536) return;
-        indices = linear_indices_ + c.first_index;
-        ifmt = SCE_GXM_INDEX_FORMAT_U16;
-    }
-    if (c.topology == Topology::LineStrip) {
-        // GXM has no line strips: expanded to lines.
-        if (count < 2) return;
-        strip.reserve(size_t(count - 1) * 2);
-        for (uint32_t i = 0; i + 1 < count; i++) {
-            auto at = [&](uint32_t k) -> uint16_t {
-                if (ifmt == SCE_GXM_INDEX_FORMAT_U32) return uint16_t(static_cast<const uint32_t*>(indices)[k]);
-                return static_cast<const uint16_t*>(indices)[k];
-            };
-            strip.push_back(at(i));
-            strip.push_back(at(i + 1));
-        }
-        uint8_t* p = transient(strip.size() * 2);
-        if (!p) return;
-        std::memcpy(p, strip.data(), strip.size() * 2);
-        indices = p;
-        ifmt = SCE_GXM_INDEX_FORMAT_U16;
-        count = uint32_t(strip.size());
-    }
+    if (ib) ib->last_use = scene_number_;
     int r = sceGxmDraw(ctx_, prim, ifmt, indices, count);
     if (r < 0) {
         static int errors = 0;
@@ -1483,21 +1768,36 @@ void GxmDevice::present(int vsync) {
     // queue's synchronisation sees it written. The renderer's target and viewport stay.
     GxmTexture *c = color_, *d = depth_;
     Viewport vp = viewport_;
+    if (lost_) {
+        // Nothing reaches the display any more; keep the frame rate's pace.
+        sceKernelDelayThread(SceUInt(16667 * std::max(1, vsync)));
+        return;
+    }
     if (in_scene_ && (scene_color_ || scene_depth_)) end_scene();
     if (!in_scene_) {
         bind(nullptr, nullptr);
         begin_scene();
     }
-    end_scene();
+    if (!end_scene()) {
+        bind(c, d);
+        viewport_ = vp;
+        return;
+    }
     sceGxmPadHeartbeat(&display_surface_[back_], display_sync_[back_]);
     DisplayData dd{display_data_[back_], vsync};
     // The queue holds two flips; with vsync the third waits here for a vblank.
     const double t0 = platform::now();
-    sceGxmDisplayQueueAddEntry(display_sync_[front_], display_sync_[back_], &dd);
+    int r = sceGxmDisplayQueueAddEntry(display_sync_[front_], display_sync_[back_], &dd);
     g_gpu_wait += platform::now() - t0;
-    back_drawn_ = false;
-    front_ = back_;
-    back_ = (back_ + 1) % kDisplayBuffers;
+    if (r < 0) {
+        // Not queued: the display keeps its buffer, and the next frame draws into this one again.
+        static int errors = 0;
+        if (errors++ < 8) RERROR("gxm", "sceGxmDisplayQueueAddEntry failed: 0x%08x; frame not shown", unsigned(r));
+    } else {
+        back_drawn_ = false;
+        front_ = back_;
+        back_ = (back_ + 1) % kDisplayBuffers;
+    }
     // The transient memory this frame used is fenced by its last scene.
     if (transient_head_ != transient_frame_start_) {
         transient_frames_.push_back({{transient_frame_start_, transient_head_}, ended_scenes_});
@@ -1514,6 +1814,7 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
     size_t stride;
     int tw, th;
     bool bgra = false;
+    if (lost_) return false;
     if (t) {
         if (!t->mem || t->swizzled) return false;
         if (t->desc.format != Format::RGBA8 && t->desc.format != Format::RGBA8_SRGB && t->desc.format != Format::BGRA8 &&
@@ -1533,31 +1834,39 @@ bool GxmDevice::read_pixels(Texture* tex, int x, int y, int width, int height, s
         th = kDisplayHeight;
     }
     if (x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > tw || y + height > th) return false;
-    finish();  // everything drawn so far
-    // Vita3K keeps rendered surfaces in host memory and copies one back to guest memory only
-    // after the guest touched it and a scene on it ended. So: touch it, run an empty scene on
-    // that target (its colour loads and stores unchanged), finish. A console's GPU writes the
-    // memory itself, so there this costs one tile load and store of the surface.
-    {
+    // Only render targets and the display are written by the GPU. A plain texture's memory is
+    // what the CPU uploaded, read as it is, with no scene run on anything.
+    const bool gpu_written = !t || t->is_color_target;
+    if (gpu_written) {
+        if (!finish()) return false;  // everything drawn so far
+        // Vita3K keeps rendered surfaces in host memory and copies one back to guest memory only
+        // after the guest touched it and a scene on it ended. So: touch it, run an empty scene
+        // on that target (its colour loads and stores unchanged), finish. A console's GPU writes
+        // the memory itself, so there this costs one tile load and store of the surface.
         const size_t bytes = stride * size_t(th);
         for (size_t o = 0; o < bytes; o += 4096) (void)static_cast<const volatile uint8_t*>(base)[o];
         GxmTexture *c = color_, *d = depth_;
         Viewport vp = viewport_;
-        GxmTexture* target = t ? t : nullptr;
-        bool screen = !t;
-        int saved_back = back_;
-        if (screen && !back_drawn_) back_ = front_;  // the presented buffer
-        bind(target, nullptr);
+        const int saved_back = back_;
+        const bool saved_drawn = back_drawn_;
+        // The screen between a present and the next draw is the presented buffer: its sync
+        // scenes run without the display's sync object and don't count as drawing the frame.
+        const bool presented = !t && !back_drawn_;
+        if (presented) back_ = front_;
+        bind(t, nullptr);
         // Vita3K's copy is asynchronous and lands after a later scene on the surface ends:
         // two empty scenes with a short pause after each.
-        for (int i = 0; i < kReadbackScenes; i++) {
-            begin_scene();
-            finish();
+        bool ok = true;
+        for (int i = 0; i < kReadbackScenes && ok; i++) {
+            begin_scene(presented);
+            ok = in_scene_ && finish();
             sceKernelDelayThread(20000);
         }
         back_ = saved_back;
+        back_drawn_ = saved_drawn;
         bind(c, d);
         viewport_ = vp;
+        if (!ok) return false;
     }
     rgba.resize(size_t(width) * size_t(height) * 4);
     for (int r = 0; r < height; r++) {
@@ -1574,7 +1883,7 @@ void GxmDevice::copy_texture(Texture* s, Texture* d) {
     auto* src = static_cast<GxmTexture*>(s);
     auto* dst = static_cast<GxmTexture*>(d);
     if (!src || !dst || !src->mem || !dst->mem || src->swizzled != dst->swizzled) return;
-    finish();
+    if (!finish()) return;  // the GPU may still use them
     if (src->swizzled || !src->stride || !dst->stride) {
         std::memcpy(dst->mem.ptr, src->mem.ptr, std::min(src->mem.size, dst->mem.size));
         return;
@@ -1603,6 +1912,10 @@ GxmTexture::~GxmTexture() {
     if (!g_device) return;
     g_device->forget(this);
     g_device->retire(mem, last_use);
+}
+
+GxmProgram::~GxmProgram() {
+    if (g_device) g_device->release_program(this);
 }
 
 GxmBuffer::~GxmBuffer() {
