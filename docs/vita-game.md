@@ -130,6 +130,13 @@ Homebrew has no writable executable memory by default, so the thunks aren't gene
 
 On 2026-11-30 a game's recovered code ran under this target with its port's texture pack staged next to its data, opened by the host from the pack's `vita.texture_pack` with the auto budget (80 MiB on Vita3K: 96 MiB of CDRAM for textures once GXM is up, less the 16 MiB reserve). Every atlas the game decodes became a stand-in, every draw from one went to a page or was declared independent, and nothing was decoded. Through its title, menus and first level the pages took at most 31 MiB; under an 8 MiB budget the same route evicted 392 times, stayed at 8.0 MiB with no load over the budget, and its screenshots matched. The game's figures, screenshots and input script are in its port (T2D: t2d-radical `docs/vita.md`).
 
+After the review fixes (radical#26), the same runs gave the same figures:
+- title: 93 loads, 16.6 MiB;
+- level 1: 183 loads, 31.2 MiB, playing at 16.48 / 16.64 ms p50 / p99;
+- 8 MiB: 461 loads, 426 evictions, 0 over budget.
+
+Each run held one published version of the pack and gave the host its own folder and manifest SHA-256 ("The texture pack", above). A run during which the port published another version read 65 pages after the publish, all from its own version, with none unusable. The port's `docs/vita.md` has the runs.
+
 A page is read, hashed and uploaded at its first draw. The worst frames load 5 to 26 pages at once and take 32 to 42 ms for it, most of it SHA-256 (texture-pack.md, "What's left", 1).
 
 ## What the first game run found
