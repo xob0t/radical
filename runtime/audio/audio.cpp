@@ -1,5 +1,6 @@
 #include "audio/audio.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -448,12 +449,70 @@ void end_frame(double dt) {
     g.mixer->collect();
 }
 
+// The run's delays from a Play (or its scheduled time) to the voice's first sample, from the mixer's start records:
+// the clips' first plays and the later ones, each in all and by codec (PCM and Vorbis; in T2D, the sound effects and
+// the music). With RADICAL_AUDIO_STARTS=1 (or RADICAL_AUDIO_TRACE=1) each voice too. Logged at shutdown, so the run's
+// frames don't pay for the lines.
+namespace {
+
+void log_starts(const Mixer& m) {
+    const std::vector<Mixer::StartRecord>& recs = m.start_records();
+    if (recs.empty()) return;
+    auto quantile = [](std::vector<double> v, double q) {
+        std::sort(v.begin(), v.end());
+        return v[std::min(v.size() - 1, size_t(q * double(v.size() - 1) + 0.5))];
+    };
+    auto line = [&](const char* what, auto keep) {
+        std::vector<double> d;
+        size_t silent = 0, cached = 0;
+        for (const Mixer::StartRecord& r : recs) {
+            if (!keep(r)) continue;
+            if (r.delay_seconds < 0) silent++;
+            else d.push_back(r.delay_seconds * 1000);
+            cached += r.start_cached;
+        }
+        if (d.empty() && !silent) return;
+        if (d.empty()) {
+            RLOG("audio", "starts, %s: %zu played, none sounded", what, silent);
+            return;
+        }
+        RLOG("audio", "starts, %s: %zu sounded, delay p50 %.1f / p95 %.1f / max %.1f ms; %zu with their start in memory "
+             "at the Play%s", what, d.size(), quantile(d, 0.5), quantile(d, 0.95), quantile(d, 1.0), cached,
+             silent ? (", " + std::to_string(silent) + " never sounded").c_str() : "");
+    };
+    auto codec_of = [](const Mixer::StartRecord& r) { return r.clip->ready() ? r.clip->codec() : Codec::None; };
+    for (int first = 1; first >= 0; first--) {
+        const char* kind = first ? "first plays" : "later plays";
+        auto is = [first](const Mixer::StartRecord& r) { return r.first == bool(first); };
+        line(kind, is);
+        const std::string pcm = std::string(kind) + " of other clips (PCM)", vorbis = std::string(kind) + " of Vorbis clips";
+        line(pcm.c_str(), [&](const Mixer::StartRecord& r) {
+            return is(r) && (codec_of(r) != Codec::None && codec_of(r) != Codec::Vorbis);
+        });
+        line(vorbis.c_str(), [&](const Mixer::StartRecord& r) { return is(r) && codec_of(r) == Codec::Vorbis; });
+    }
+    static const bool each = [] {
+        const char* v = std::getenv("RADICAL_AUDIO_STARTS");
+        return (v && *v == '1') || trace();
+    }();
+    if (!each) return;
+    for (const Mixer::StartRecord& r : recs)
+        RLOG("audio", "start: '%s' %s%s%s at dspTime %.3f: %s; %s", r.clip->name().c_str(), r.first ? "first play" : "play",
+             r.oneshot ? " (one-shot)" : "", r.scheduled ? " (scheduled)" : "", r.due,
+             r.delay_seconds < 0 ? "never sounded" : (std::to_string(int(std::lround(r.delay_seconds * 1000))) + " ms").c_str(),
+             r.start_cached ? "its start in memory" : r.clip_ready ? "clip read, its start not in memory" : "clip not read");
+}
+
+}  // namespace
+
 void shutdown() {
     if (!g.mixer) return;
     g.quit.store(true);
     g.thread.join();
     g.mixer->stop_workers();  // before the files, the clips and the trace they use go
     if (g.output) g.output->close();
+    g.mixer->collect();
+    log_starts(*g.mixer);
     const Mixer::Stats& s = g.mixer->stats();
     RLOG("audio", "mixer: %llu blocks (dspTime %.3f s), %llu voices started, %llu ended, peak %llu at once, "
          "%llu underruns, %llu blocks over the real-voice limit, %llu stolen; longest start delay %.1f ms",

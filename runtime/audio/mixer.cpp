@@ -206,6 +206,7 @@ struct Mixer::Voice {
     int64_t first_frame = 0;  // where the stream starts
     double due = 0;           // the output frame it was asked to start at: the clock at its Play, or its schedule
     bool primed = false, next_wrapped = false;
+    uint32_t record = 0;      // its StartRecord's index + 1 (0: none)
     // A wrapped first frame set aside when the loop was turned off at the boundary, in case it
     // is turned on again before the end.
     float held[2] = {0, 0};
@@ -364,6 +365,13 @@ size_t Mixer::capacity_for(const ClipAudio& clip) const {
 }
 
 void Mixer::collect() {
+    for (uint32_t t = start_tail_.load(std::memory_order_relaxed), h = start_head_.load(std::memory_order_acquire); t != h;
+         t++) {
+        const StartDelay& d = start_ring_[t % kStartRing];
+        if (d.record > 0 && d.record <= start_records_.size())
+            start_records_[d.record - 1].delay_seconds = double(d.frames) / double(config_.rate);
+        start_tail_.store(t + 1, std::memory_order_release);
+    }
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         collected_.swap(graveyard_);  // graveyard_ gets the spare's room: the mixer thread doesn't allocate
@@ -435,6 +443,22 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
     return s;
 }
 
+uint32_t Mixer::record_play(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, double due, bool oneshot,
+                            bool scheduled) {
+    const bool first = clip->count_play() == 0;
+    if (start_records_.size() >= kMaxStartRecords) return 0;
+    StartRecord r;
+    r.clip = clip;
+    r.due = due / double(config_.rate);
+    r.first = first;
+    r.oneshot = oneshot;
+    r.scheduled = scheduled;
+    r.clip_ready = clip->ready();
+    r.start_cached = clip->start_cached(frame, size_t(config_.block) * 4);
+    start_records_.push_back(std::move(r));
+    return uint32_t(start_records_.size());
+}
+
 void Mixer::play(Source& s, When when, double value) {
     collect();
     if (!s.clip) {
@@ -470,6 +494,7 @@ void Mixer::play(Source& s, When when, double value) {
 
     auto* v = new Voice();
     v->due = std::max(at, double(dsp_frames()));
+    v->record = record_play(s.clip, start, v->due, false, at > double(dsp_frames()));
     v->src = s.shared;
     v->serial = s.serial;
     v->length = length;
@@ -512,6 +537,7 @@ void Mixer::play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& cli
     v->ignore_listener_pause = s.ignore_listener_pause;
     v->paused = s.paused;
     v->due = double(dsp_frames());
+    v->record = record_play(clip, 0, v->due, true, false);
     v->reset_stream(stream, 0);
     Command c(Command::OneShot);
     c.src = s.shared;
@@ -957,6 +983,11 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
              delay > m && !frame_delay_max_.compare_exchange_weak(m, delay, std::memory_order_relaxed);) {
         }
         if (delay > stats_.start_delay_max.load(std::memory_order_relaxed)) stats_.start_delay_max.store(delay);
+        const uint32_t h = start_head_.load(std::memory_order_relaxed);
+        if (v.record && h - start_tail_.load(std::memory_order_acquire) < kStartRing) {
+            start_ring_[h % kStartRing] = StartDelay{v.record, delay};
+            start_head_.store(h + 1, std::memory_order_release);
+        }
     }
 
     const float vol = (v.mute || !audible) ? 0.0f : v.volume * v.scale;

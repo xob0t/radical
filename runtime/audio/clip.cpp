@@ -230,6 +230,15 @@ std::shared_ptr<ClipAudio> ClipAudio::from_pcm16(const std::string& name, std::v
     return clip;
 }
 
+bool ClipAudio::start_cached(int64_t frame, size_t frames) const {
+    if (!ready()) return false;
+    if (data_->in_memory()) return true;
+    if (head_bytes_ == 0 || sound_.samples <= 0) return false;
+    const double end = double(std::max<int64_t>(0, frame)) + double(frames);
+    const double bytes = std::min(end, double(sound_.samples)) * double(sound_.data_size) / double(sound_.samples);
+    return bytes <= double(head_bytes_);
+}
+
 std::unique_ptr<Decoder> ClipAudio::open(int64_t frame) const {
     if (!ready()) return nullptr;  // not read yet, or the read failed (logged then)
     std::string error;

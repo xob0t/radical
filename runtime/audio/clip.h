@@ -77,6 +77,12 @@ public:
     const uint8_t* memory_data() const { return in_memory() ? data_->data() : nullptr; }
     // Bytes of a streaming clip's start kept in memory (the read-ahead), 0 for none.
     uint64_t read_ahead_bytes() const { return ready() ? head_bytes_ : 0; }
+    // Whether a stream of it from `frame` can decode its first `frames` frames from memory: the clip is read, and
+    // in memory or that part is in its read-ahead (estimated from the sound's mean bytes a frame for codecs whose
+    // frames aren't all one size).
+    bool start_cached(int64_t frame, size_t frames) const;
+    // Plays of it so far (the mixer counts each voice made, main thread): 0 for its first.
+    uint32_t count_play() const { return plays_.fetch_add(1, std::memory_order_relaxed); }
 
     // A streaming clip's first read takes its bank's header and the start of its sound in one read of up to
     // `bytes` (32 KiB by default), and keeps the sound's part, so a voice's first frames need no read of the file.
@@ -106,6 +112,7 @@ private:
     mutable std::mutex read_mutex_;
     mutable std::atomic<bool> load_claimed_{false};
     mutable std::atomic<bool> open_failed_logged_{false};
+    mutable std::atomic<uint32_t> plays_{0};
 };
 
 }  // namespace radical::audio

@@ -239,6 +239,21 @@ public:
     // Voices waiting for their stream to open, at the last DSP block.
     int waiting() const { return waiting_.load(std::memory_order_relaxed); }
 
+    // Every voice played (up to kMaxStartRecords), and when it started sounding: what the run's start delays are
+    // made of (audio::shutdown sums them up). Main thread; the delays are filled in by collect().
+    struct StartRecord {
+        std::shared_ptr<const ClipAudio> clip;
+        double due = 0;               // the DSP time it was asked to start at: the clock at its Play, or its schedule
+        bool first = false;           // the clip's first play
+        bool oneshot = false;
+        bool scheduled = false;       // a start still ahead at its Play (PlayScheduled, PlayDelayed)
+        bool clip_ready = false;      // the clip was read when it was played
+        bool start_cached = false;    // and its stream's first part was in memory (read-ahead, or a clip in memory)
+        double delay_seconds = -1;    // from due to the first output sample; -1 if it never sounded
+    };
+    static constexpr size_t kMaxStartRecords = 1 << 16;
+    const std::vector<StartRecord>& start_records() const { return start_records_; }
+
     // --- Mixer thread -----------------------------------------------------------------------
     // Mixes `frames` stereo frames (interleaved float) into out, in whole DSP blocks (the rest
     // of a block waits for the next call).
@@ -268,6 +283,8 @@ private:
     bool main_alive(const Source& s) const;  // the main voice was started and hasn't ended
     double start_time(const Voice& v, int64_t now) const;
     int64_t first_output(const Voice& v, int64_t now) const;
+    uint32_t record_play(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, double due, bool oneshot,
+                         bool scheduled);
 
     MixerConfig config_;
     std::function<void(const OpenTimes&)> open_hook_;
@@ -310,6 +327,16 @@ private:
     std::atomic<bool> streams_low_{false};  // a stream that plays is below half its ring (the streamer's last pass)
     std::atomic<int64_t> worker_ns_{0};
     std::atomic<int> waiting_{0};
+    // Start records (main thread), and the delays the mixer thread hands back for them (a ring it writes, collect()
+    // reads; a full ring drops the figure, so the mixer never waits).
+    std::vector<StartRecord> start_records_;
+    static constexpr uint32_t kStartRing = 1024;
+    struct StartDelay {
+        uint32_t record;
+        int64_t frames;
+    };
+    StartDelay start_ring_[kStartRing];
+    std::atomic<uint32_t> start_head_{0}, start_tail_{0};
 };
 
 }  // namespace radical::audio
