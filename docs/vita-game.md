@@ -159,4 +159,4 @@ Open:
 - **The report's progress probes** (`runtime/player/report.cpp`'s `read_probes`) name T2D's classes. They belong in the game's pack, but the PC host reads no pack at run time, so moving them needs a probe list both hosts can read. Not done here.
 - **No compile gate for GCC errors**, and no `-Os` for cold generated code (docs/vita-il2cpp.md measured -34% `.text`).
 - **Caller addresses** in the icall report are absolute eboot addresses (Vita3K loads the module at 0x81000000), printed as `GameAssembly+`.
-- **Not run on a console.**
+- **Blocked on a console.** On 2026-11-30, Vita gate 1 showed that the console refuses `SCE_KERNEL_THREAD_ATTR_VM` threads with 0x8002000E ([vita-il2cpp.md](vita-il2cpp.md), "On a console"). This host links the same thread-creation wrap, so a game would stop at its first thread. A game run on the console waits for that fix.
