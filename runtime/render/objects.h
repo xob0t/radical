@@ -43,16 +43,25 @@ public:
     gfx::Format pixel_format = gfx::Format::RGBA8;
     bool pixels_have_mips = false;  // loaded data: every mip; run-time pixels: mip 0 only
     bool dirty = true;
+    // The frame (player::state.frame_count) in which the device texture last couldn't be made: it is
+    // tried again from the next frame, not at every use of this one.
+    int64_t upload_failed_frame = INT64_MIN;
     std::unique_ptr<gfx::Texture> tex;
     // A texture from a serialized file: its pixels are read on first use.
     serialize::ObjectHandle source;
     bool source_loaded = false;
+    // A texture pack's stand-in (render/texture_pack.h): the source's index, or -1. It has no
+    // pixels; equivalent draws go to its pages, and anything else decodes the source.
+    int32_t pack_source = -1;
 
     gfx::Texture* gpu() override;
     // Resizes the CPU copy to w x h RGBA8 (mips as asked), filled with `fill`.
     void reinitialize(int w, int h, bool mips, uint32_t fill_rgba);
     // Decodes PNG or JPEG bytes into the texture. False if they don't decode.
     bool load_image(const uint8_t* data, size_t size, bool mark_non_readable);
+    // What a successful LoadImage leaves: w x h RGBA32 pixels (bottom row first), its mips as the
+    // texture had them, readable. Shared by load_image and texture packs' stand-ins.
+    void set_loaded_image(int w, int h, std::vector<uint8_t> pixels);
     void apply(bool update_mips, bool make_non_readable);
     void load_source();
 };
@@ -163,6 +172,11 @@ public:
     void submesh_bounds(int submesh, Vector3& center, Vector3& extents) const;
 
     Vector3 center{0, 0, 0}, extents{0, 0, 0};  // bounds
+    // Changes whenever the vertices, indices, submeshes or bounds change through the methods here,
+    // to a value no mesh has had before: (mesh, revision) names one state of one mesh's data even
+    // after its address is reused. Code that writes center or extents directly calls changed().
+    uint64_t revision() const { return revision_; }
+    void changed() { revision_ = next_revision(); }
     bool dynamic = false;  // MarkDynamic: a hint only (every span is written once anyway)
     bool readable = true;
 
@@ -212,6 +226,8 @@ private:
     Extra* extra_ = nullptr;
     SubMesh sub0_;
     int32_t vertex_count_ = 0;
+    static uint64_t next_revision();
+    uint64_t revision_ = next_revision();
     uint16_t channel_mask_ = 0;
     uint16_t submesh_count_ = 0;
 };

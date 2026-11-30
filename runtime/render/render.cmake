@@ -22,6 +22,10 @@ FetchContent_MakeAvailable(wuffs)  # a single C file: nothing to build on its ow
 
 target_sources(radical_runtime PRIVATE
   runtime/gfx/device.cpp
+  runtime/render/texture_pack.cpp
+  runtime/render/texture_pack_check.cpp
+  runtime/render/texture_pack_manifest.cpp
+  runtime/render/texture_pack_file.cpp
   runtime/render/dxbc_scan.cpp
   runtime/render/formats.cpp
   runtime/render/geometry_pool.cpp
@@ -30,6 +34,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/mesh.cpp
   runtime/render/probe.cpp
   runtime/render/program_source.cpp
+  runtime/render/vita_programs.cpp
   runtime/render/properties.cpp
   runtime/render/renderer.cpp
   runtime/render/shader.cpp
@@ -52,6 +57,5 @@ elseif(VITA)
   target_sources(radical_runtime PRIVATE
     runtime/gfx/gxm/device_gxm.cpp
     runtime/gfx/gxm/shader_compiler.cpp
-    runtime/render/vita_programs.cpp
   )
 endif()

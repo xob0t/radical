@@ -21,16 +21,23 @@
 //              every kind (palette, gray 1-16 bit, gray+alpha, RGB, RGBA, tRNS, Adam7)
 //   mesh       the native Mesh: channels, formats, sharing, bounds, submeshes, Clear,
 //              UploadMeshData (called directly: the game's metadata has no Mesh getters)
+//   texture-pack  the texture pack (with --texture-pack): every frame of every source drawn from
+//              the source and from its page through the device, compared (render/texture_pack_check.cpp)
+//   texture-pack-synthetic  texture packs on a pack this probe makes: stand-ins, mapping, fallbacks,
+//              residency and the checks, on synthetic sources (player/probe_texture_pack.cpp)
+//   programs   the game's shader programs by SHA-256, for texture packs' pass declarations (programs.tsv)
 #ifdef _WIN32
 #include <windows.h>
 #include <d3dcommon.h>
 #endif
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <sstream>
@@ -41,6 +48,7 @@
 #include "assets/scene.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "core/sha256.h"
 #include "gfx/device.h"
 #include "input/devices.h"
 #include "input/input.h"
@@ -52,6 +60,8 @@
 #include "render/image.h"
 #include "render/material.h"
 #include "render/renderer.h"
+#include "render/shader.h"
+#include "render/texture_pack.h"
 #include "render/objects.h"
 #include "scripting/managed.h"
 
@@ -1076,17 +1086,120 @@ void probe_testcalls() {
           "sandbox: this run's persistentDataPath and PlayerPrefs share the temp cache's sandbox");
 }
 
+// The texture pack (render/texture_pack.h): every frame of every source drawn from the source and
+// from its page, compared. Needs --texture-pack. RADICAL_TEXTURE_PACK_CHECK_SOURCES=n checks the
+// first n sources only; RADICAL_TEXTURE_PACK_CHECK_SHADER names the shader (default Hidden/BlitCopy,
+// which the manifest must declare). Every variant of every source must be identical, every draw
+// must have gone to a page, and every source must have every variant.
+void probe_texture_pack() {
+    namespace tp = render::texture_pack;
+    if (!tp::active()) {
+        check(false, "texture-pack: needs --texture-pack <manifest>");
+        return;
+    }
+    int limit = 0;
+    if (const char* e = std::getenv("RADICAL_TEXTURE_PACK_CHECK_SOURCES")) limit = std::atoi(e);
+    const char* shader = std::getenv("RADICAL_TEXTURE_PACK_CHECK_SHADER");
+    std::vector<tp::CheckResult> results = tp::check_draws(limit, 4096, shader ? shader : "");
+    const size_t sources = tp::manifest().sources.size();
+    const size_t wanted = limit > 0 ? std::min<size_t>(size_t(limit), sources) : sources;
+    std::vector<int> passed(wanted, 0);
+    size_t variants = 0;
+    for (const auto& r : results) {
+        if (r.source == 0) variants += r.variant != "-";
+        const bool ok = !r.failed && r.pixels_drawn > 0 && r.pixels_differing == 0 && r.redirected == r.draws && r.draws > 0;
+        if (ok && r.source >= 0 && size_t(r.source) < wanted) passed[size_t(r.source)]++;
+        check(ok, "texture-pack: source %d %-26s %5d frames (%d tiled), %d draws, %d to pages, %lld pixels drawn, %lld differ "
+              "(max %d per channel)%s%s", r.source, r.variant.c_str(), r.frames, r.tiles, r.draws, r.redirected, r.pixels_drawn,
+              r.pixels_differing, r.max_channel_difference, r.failed ? " -- " : "", r.why.c_str());
+    }
+    int complete = 0;
+    for (size_t k = 0; k < wanted; k++) complete += variants > 0 && size_t(passed[k]) == variants;
+    check(complete == int(wanted) && variants > 0, "texture-pack: %d of %zu sources passed all %zu variants", complete, wanted, variants);
+    tp::log_run_end();
+}
+
+// The game's shader programs, by SHA-256 (render/shader.h): what a texture pack's pass declarations
+// name (render/texture_pack_manifest.h). Writes programs.tsv in the run folder: shader, pass,
+// keywords, vertex SHA-256, fragment SHA-256 (the DXBC), and the Cg digests of the programs GXM runs
+// for them (render/program_source.h; empty with no Cg port), one line per pair of variants with
+// the same keywords.
+// RADICAL_PROGRAMS_SHADERS=<name>,<name> lists only those shaders.
+void probe_programs() {
+    std::vector<std::string> only;
+    if (const char* e = std::getenv("RADICAL_PROGRAMS_SHADERS")) {
+        std::stringstream ss(e);
+        for (std::string n; std::getline(ss, n, ',');)
+            if (!n.empty()) only.push_back(n);
+    }
+    serialize::AssetDatabase& db = assets::db();
+    std::vector<std::string> names;
+    for (serialize::SerializedFile* f : db.files())
+        for (const serialize::ObjectInfo& info : f->objects()) {
+            if (info.class_id != 48) continue;
+            const serialize::unity::Shader* s = db.get<serialize::unity::Shader>(serialize::ObjectHandle{f, &info});
+            if (s && std::find(names.begin(), names.end(), s->name) == names.end()) names.push_back(s->name);
+        }
+    for (const std::string& n : only)
+        if (std::find(names.begin(), names.end(), n) == names.end()) names.push_back(n);  // built-in resources
+    std::FILE* out = std::fopen("programs.tsv", "wb");
+    if (!out) {
+        check(false, "programs: programs.tsv can't be written");
+        return;
+    }
+    std::fprintf(out, "shader\tpass\tkeywords\tvertex_sha256\tfragment_sha256\tvertex_cg_sha256\tfragment_cg_sha256\n");
+    int lines = 0, missing = 0;
+    for (const std::string& n : names) {
+        if (!only.empty() && std::find(only.begin(), only.end(), n) == only.end()) continue;
+        render::Shader* sh = render::find_shader(n);
+        if (!sh || !sh->data || !sh->data->active()) {
+            missing++;
+            continue;
+        }
+        const render::ShaderData& sd = *sh->data;
+        const render::SubShader* sub = sd.active();
+        for (size_t pi = 0; pi < sub->passes.size(); pi++) {
+            const render::ShaderPass& pass = sub->passes[pi];
+            for (const render::ProgramVariant& vs : pass.vs.variants)
+                for (const render::ProgramVariant& ps : pass.ps.variants) {
+                    if (vs.keywords != ps.keywords) continue;
+                    std::string kw;
+                    for (uint16_t k : vs.keywords)
+                        if (k < sd.keyword_names.size()) kw += (kw.empty() ? "" : " ") + sd.keyword_names[k];
+                    // The Cg digests: the programs GXM runs instead (empty for a pass with no Cg port).
+                    std::fprintf(out, "%s\t%zu\t%s\t%s\t%s\t%s\t%s\n", n.c_str(), pi, kw.c_str(), hex(vs.sha256, 32).c_str(),
+                                 hex(ps.sha256, 32).c_str(), vs.has_cg ? hex(vs.cg_sha256, 32).c_str() : "",
+                                 ps.has_cg ? hex(ps.cg_sha256, 32).c_str() : "");
+                    lines++;
+                }
+        }
+    }
+    std::fclose(out);
+    check(lines > 0 && (only.empty() || missing == 0), "programs: %d variant pairs of %zu shaders in programs.tsv (%d not found)",
+          lines, only.empty() ? names.size() : only.size(), missing);
+}
+
+// For probes in other files (player/probe_texture_pack.cpp).
+void probe_check(bool ok, const std::string& line) { check(ok, "%s", line.c_str()); }
+void probe_info(const std::string& line) { info("%s", line.c_str()); }
+void probe_texture_pack_synthetic();
+
 int run_probes(const std::string& names) {
     const std::pair<const char*, std::function<void()>> all[] = {
         {"scene", probe_scene}, {"find", probe_find}, {"resources", probe_resources},
         {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input},
-        {"testcalls", probe_testcalls}, {"mesh", probe_mesh}, {"batching", probe_batching}, {"png", probe_png}};
+        {"testcalls", probe_testcalls}, {"mesh", probe_mesh}, {"batching", probe_batching}, {"png", probe_png},
+        {"texture-pack", probe_texture_pack}, {"texture-pack-synthetic", probe_texture_pack_synthetic},
+        {"programs", probe_programs}};
     std::vector<std::string> wanted;
     std::stringstream ss(names);
     for (std::string n; std::getline(ss, n, ',');) wanted.push_back(n);
     for (const auto& p : all) {
         bool run = false;
-        for (const std::string& w : wanted) run |= w == "all" || w == p.first;
+        // "all" leaves out the texture pack's probes and programs: texture-pack needs --texture-pack and a few
+        // minutes, the synthetic one opens packs of its own, and programs writes a file.
+        const bool optional = std::strncmp(p.first, "texture-pack", 12) == 0 || std::strcmp(p.first, "programs") == 0;
+        for (const std::string& w : wanted) run |= (w == "all" && !optional) || w == p.first;
         if (!run) continue;
         RLOG("probe", "--- %s", p.first);
         report::note_probe(std::string("--- ") + p.first);

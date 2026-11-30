@@ -6,6 +6,12 @@
 //   load      the asset database on the game's _Data folder (globalgamemanagers and its files)
 //   shaders   Unlit/NormalShader, ColorTransformShader, CRTShader and Hidden/BlitCopy, each pass
 //             compiled from its Cg port to GXP (SceShaccCg) and bound by the game's reflection
+//   texture-pack  texture substitution (render/texture_pack.h) on GXM: the synthetic cases
+//             (player/probe_texture_pack.cpp), among them A, B, A, B in one scene under a one-page
+//             budget; then, when tools/texture-pack/stage.sh staged a game's pack (and so asked for
+//             it: a missing or other pack fails), source 0 becomes a stand-in and every frame is
+//             drawn in tiles of a 1024x1024 target from its page and from the source (uploaded as
+//             RGBA 4444 when the pages are), in every variant, and compared (texture_pack_check.cpp)
 //   atlas     the TextAsset texturepack/texturepack0 decoded with Texture2D::load_image
 //   scene     a T2D-like frame: sprites of the atlas page as quad meshes queued with
 //             Graphics.DrawMesh semantics (batched) and ColorTransform fills, rendered by a
@@ -43,10 +49,14 @@
 #include "assets/assets.h"
 #include "audio/audio.h"
 #include "core/log.h"
+#include "core/sha256.h"
 #include "core/platform.h"
 #include "gfx/gxm/gxm.h"
 #include "input/input.h"
 #include "player/player.h"
+#include "player/probe_texture_pack.h"
+#include "render/texture_pack.h"
+#include "render/texture_pack_file.h"
 #include "render/image.h"
 #include "render/material.h"
 #include "render/objects.h"
@@ -77,6 +87,8 @@ namespace {
 const char* const kData = "ux0:radical-data/t2d/Data";
 const char* const kSchemas = "ux0:radical-data/typetrees";
 const std::string kOut = "ux0:data/radical-engine";
+const std::string kTexturePack = "ux0:radical-data/texture-pack";  // tools/texture-pack/stage.sh
+const std::string kTexturePackRequest = "ux0:radical-data/texture-pack.request";  // the staged manifest's SHA-256
 constexpr int kFrames = 600;
 constexpr int kSprites = 240;
 constexpr double kHoldSeconds = 40;  // the run lasts at least this long (tools/vita-engine/emu.sh shots)
@@ -574,6 +586,65 @@ void probe_touch() {
     check(bad.empty() && input::touch_supported(), "multi-touch phases and the simulated mouse" + list);
 }
 
+// Texture substitution through GXM (render/texture_pack.h). The synthetic cases always run
+// (player/probe_texture_pack.cpp: among them A, B, A, B in one scene under a one-page budget). A
+// game's pack runs when tools/texture-pack/stage.sh staged one: it writes the manifest's SHA-256 to
+// kTexturePackRequest, and then the pack must be there and be that manifest, or the step fails.
+void probe_texture_pack() {
+    player::texture_pack_synthetic(kOut + "/texture-pack-synthetic",
+                                   "all", check,
+                                   [](const std::string& line) { RLOG("probe", "%s", line.c_str()); });
+    std::string want;
+    if (std::FILE* f = std::fopen(kTexturePackRequest.c_str(), "rb")) {
+        char buf[80] = {};
+        const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+        std::fclose(f);
+        want.assign(buf, n);
+        while (!want.empty() && (want.back() == '\n' || want.back() == '\r' || want.back() == ' ')) want.pop_back();
+    }
+    const std::string manifest = kTexturePack + "/manifest.bin";
+    std::vector<uint8_t> bytes;
+    std::string why;
+    const bool present = texture_pack::read_whole_file(manifest, size_t(64) << 20, bytes, why);
+    if (want.empty()) {
+        RLOG("probe", "texture-pack: no pack requested (%s)%s", kTexturePackRequest.c_str(), present ? "; a staged one is ignored" : "");
+        return;
+    }
+    uint8_t digest[32] = {};
+    if (present) sha256(bytes.data(), bytes.size(), digest);
+    if (!present || hex(digest, 32) != want) {
+        check(false, "texture-pack: the requested pack (manifest SHA-256 " + want.substr(0, 16) + "...) is at " + manifest +
+                         (present ? ", but that manifest is another (" + hex(digest, 32).substr(0, 16) + "...)" : ": " + why));
+        return;
+    }
+    if (!texture_pack::open(manifest, 0)) {
+        check(false, "texture-pack: the manifest opens");
+        return;
+    }
+    log_memory("texture-pack: before");
+    const double t0 = platform::now();
+    std::vector<texture_pack::CheckResult> results = texture_pack::check_draws(1, 1024, "");
+    int passed = 0, variants = 0;
+    for (const texture_pack::CheckResult& r : results) {
+        const bool ok = !r.failed && r.pixels_drawn > 0 && r.pixels_differing == 0 && r.draws > 0 && r.redirected == r.draws;
+        passed += ok;
+        variants += r.variant != "-";
+        char line[360];
+        std::snprintf(line, sizeof line,
+                      "texture-pack: source %d %s, %d frames (%d tiled), %d draws, %d to pages, %lld pixels drawn, %lld differ "
+                      "(max %d)%s%s",
+                      r.source, r.variant.c_str(), r.frames, r.tiles, r.draws, r.redirected, r.pixels_drawn, r.pixels_differing,
+                      r.max_channel_difference, r.failed ? " -- " : "", r.why.c_str());
+        check(ok, line);
+    }
+    check(variants >= 16 && passed == int(results.size()),
+          "texture-pack: source 0 passed " + std::to_string(passed) + " of " + std::to_string(results.size()) + " variants");
+    RLOG("probe", "texture-pack: checked in %.1f s", platform::now() - t0);
+    texture_pack::log_run_end();
+    texture_pack::close();
+    log_memory("texture-pack: after");
+}
+
 // An exception nothing caught: say what it was before the abort.
 void on_terminate() {
     std::exception_ptr e = std::current_exception();
@@ -645,6 +716,9 @@ int main() {
         check(programs, std::string(m ? m->name : "?") + ": GXP programs for pass 0");
     }
     RLOG("host", "shaders and materials in %.1f ms", shader_ms);
+    // Before the atlas below: the check decodes source 0 too, and two 4096x4096 decodes in one run
+    // don't both find 128 MiB of contiguous C heap.
+    probe_texture_pack();
 
     // --- atlas ---
     serialize::AssetDatabase& db = assets::db();

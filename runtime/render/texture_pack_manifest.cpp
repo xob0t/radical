@@ -1,0 +1,205 @@
+#include "render/texture_pack_manifest.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace radical::render::texture_pack {
+
+int texel_bytes(TexelFormat f) { return f == kRGBA4444 ? 2 : 4; }
+
+bool ManifestPass::gxm_declared() const {
+    for (int i = 0; i < 32; i++)
+        if (gxm_vs_sha256[i] | gxm_ps_sha256[i]) return true;
+    return false;
+}
+
+namespace {
+
+struct Reader {
+    const uint8_t* p;
+    size_t size, pos = 0;
+    bool bad = false;
+    size_t left() const { return size - pos; }
+    bool take(void* out, size_t n) {
+        if (bad || n > left()) {
+            bad = true;
+            return false;
+        }
+        std::memcpy(out, p + pos, n);
+        pos += n;
+        return true;
+    }
+    uint64_t le(size_t n) {
+        uint8_t b[8] = {};
+        if (!take(b, n)) return 0;
+        uint64_t v = 0;
+        for (size_t i = n; i-- > 0;) v = v << 8 | b[i];
+        return v;
+    }
+    uint8_t u8() { return uint8_t(le(1)); }
+    uint16_t u16() { return uint16_t(le(2)); }
+    uint32_t u32() { return uint32_t(le(4)); }
+    uint64_t u64() { return le(8); }
+    // A name of `n` bytes (1..64).
+    bool name(uint16_t n, std::string& out) {
+        if (bad || n == 0 || n > 64 || n > left()) return bad = true, false;
+        out.assign(reinterpret_cast<const char*>(p + pos), n);
+        pos += n;
+        return true;
+    }
+};
+
+bool valid_name(const std::string& s, bool file) {
+    if (s.empty() || s.size() > 64 || (file && s[0] == '.')) return false;
+    for (char c : s)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (file && (c == '.' || c == '-'))))
+            return false;
+    return true;
+}
+
+bool fail(std::string& why, const std::string& w) {
+    why = w;
+    return false;
+}
+
+// Index cells [first, last] that [lo, hi) covers, clipped to a source side.
+void cells(int lo, int hi, int side, int& first, int& last) {
+    lo = std::max(lo, 0);
+    hi = std::min(hi, side);
+    first = lo / kIndexCell;
+    last = (std::max(hi, lo + 1) - 1) / kIndexCell;
+}
+
+}  // namespace
+
+bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string& why) {
+    out = Manifest();
+    Reader r{data, size};
+    char magic[8];
+    if (!r.take(magic, 8) || std::memcmp(magic, "RDTXPACK", 8) != 0) return fail(why, "not a texture pack manifest");
+    const uint32_t version = r.u32(), nsources = r.u32(), npages = r.u32(), npasses = r.u32(), flags = r.u32();
+    if (r.bad) return fail(why, "truncated header");
+    if (version != kManifestVersion) return fail(why, "version " + std::to_string(version) + ", not " + std::to_string(kManifestVersion));
+    if (flags != 0) return fail(why, "unknown flags");
+    if (npages > kMaxPages) return fail(why, std::to_string(npages) + " pages: more than " + std::to_string(kMaxPages));
+    if (nsources > kMaxSources) return fail(why, std::to_string(nsources) + " sources: more than " + std::to_string(kMaxSources));
+    if (npasses > kMaxPasses) return fail(why, std::to_string(npasses) + " passes: more than " + std::to_string(kMaxPasses));
+    // The smallest page record is 2 + 1 + 44 bytes, the smallest pass 132 and the smallest source
+    // 52: counts beyond what the file can hold are damage, found before anything is allocated.
+    if (npages > r.left() / 47) return fail(why, std::to_string(npages) + " pages don't fit the file");
+    out.pages.resize(npages);
+    for (uint32_t i = 0; i < npages; i++) {
+        ManifestPage& pg = out.pages[i];
+        const std::string at = "page " + std::to_string(i);
+        if (!r.name(r.u16(), pg.file)) return fail(why, at + ": bad name length");
+        if (!valid_name(pg.file, true)) return fail(why, at + ": bad file name");
+        pg.width = r.u16();
+        pg.height = r.u16();
+        const uint32_t fmt = r.u32();  // the format byte and three zeros
+        pg.bytes = r.u32();
+        r.take(pg.sha256, 32);
+        if (r.bad) return fail(why, "truncated page records");
+        if (pg.width < 1 || pg.height < 1) return fail(why, at + ": bad size");
+        if (pg.width > kMaxPageSide || pg.height > kMaxPageSide)
+            return fail(why, at + ": " + std::to_string(pg.width) + "x" + std::to_string(pg.height) + " is over the " +
+                                 std::to_string(kMaxPageSide) + " a page may be on every backend");
+        if (!is_pow2(pg.width) || !is_pow2(pg.height)) return fail(why, at + ": a side isn't a power of two");
+        if (fmt != kRGBA4444 && fmt != kRGBA8) return fail(why, at + ": unknown texel format");
+        pg.format = TexelFormat(fmt);
+        if (uint64_t(pg.width) * uint64_t(pg.height) * uint64_t(texel_bytes(pg.format)) != pg.bytes)
+            return fail(why, at + ": byte count isn't width x height x texel size");
+    }
+    if (npasses > r.left() / 132) return fail(why, std::to_string(npasses) + " passes don't fit the file");
+    out.passes.resize(npasses);
+    for (uint32_t i = 0; i < npasses; i++) {
+        ManifestPass& ps = out.passes[i];
+        const std::string at = "pass " + std::to_string(i);
+        r.take(ps.vs_sha256, 32);
+        r.take(ps.ps_sha256, 32);
+        r.take(ps.gxm_vs_sha256, 32);
+        r.take(ps.gxm_ps_sha256, 32);
+        ps.kind = r.u8();
+        ps.mask = r.u8();
+        const uint16_t n = r.u16();
+        if (r.bad) return fail(why, "truncated pass records");
+        if (ps.kind == 0 || (ps.kind & ~(kSamplesUV0 | kZeroIndependent))) return fail(why, at + ": unknown kind");
+        if (ps.kind & kZeroIndependent) {
+            if (ps.mask == 0 || ps.mask > 15) return fail(why, at + ": bad component mask");
+            if (!r.name(n, ps.zero_property) || !valid_name(ps.zero_property, false)) return fail(why, at + ": bad property name");
+        } else if (ps.mask != 0 || n != 0) {
+            return fail(why, at + ": a mask or a property without kZeroIndependent");
+        }
+        for (uint32_t k = 0; k < i; k++)
+            if (std::memcmp(out.passes[k].vs_sha256, ps.vs_sha256, 32) == 0 && std::memcmp(out.passes[k].ps_sha256, ps.ps_sha256, 32) == 0)
+                return fail(why, at + ": the same programs as pass " + std::to_string(k));
+    }
+    if (nsources > r.left() / 52) return fail(why, std::to_string(nsources) + " sources don't fit the file");
+    out.sources.resize(nsources);
+    uint64_t frames_total = 0;
+    for (uint32_t s = 0; s < nsources; s++) {
+        ManifestSource& src = out.sources[s];
+        src.size = r.u64();
+        r.take(src.sha256, 32);
+        src.width = r.u16();
+        src.height = r.u16();
+        const uint32_t edge = r.u32();  // the edge byte and three zeros
+        const uint32_t nframes = r.u32();
+        if (r.bad) return fail(why, "truncated source records");
+        const std::string at = "source " + std::to_string(s);
+        if (src.size == 0) return fail(why, at + ": no encoded size");
+        if (src.width < 1 || src.height < 1 || src.width > kMaxSide || src.height > kMaxSide)
+            return fail(why, at + ": " + std::to_string(src.width) + "x" + std::to_string(src.height) + ": a side is 0 or over " +
+                                 std::to_string(kMaxSide));
+        if (!is_pow2(src.width) || !is_pow2(src.height)) return fail(why, at + ": a side isn't a power of two");
+        if (edge > kEdgeRepeat) return fail(why, at + ": unknown edge");
+        src.edge = Edge(edge);
+        frames_total += nframes;
+        if (frames_total > kMaxFrames) return fail(why, at + ": more than " + std::to_string(kMaxFrames) + " frames in all");
+        if (nframes > r.left() / 12) return fail(why, at + ": " + std::to_string(nframes) + " frames don't fit the file");
+        const uint64_t cols = uint64_t(src.width + kIndexCell - 1) / kIndexCell, rows = uint64_t(src.height + kIndexCell - 1) / kIndexCell;
+        out.index_cells += cols * rows;
+        if (out.index_cells > kMaxIndexCells) return fail(why, at + ": the frame index would be too big (cells)");
+        src.frames.resize(nframes);
+        for (uint32_t i = 0; i < nframes; i++) {
+            ManifestFrame& f = src.frames[i];
+            f.x = r.u16();
+            f.y = r.u16();
+            f.w = r.u16();
+            f.h = r.u16();
+            f.page = r.u16();
+            f.border = r.u8();
+            const uint8_t zero = r.u8();
+            const std::string fat = at + " frame " + std::to_string(i);
+            if (r.bad) return fail(why, "truncated frame records");
+            if (f.w == 0 || f.h == 0) return fail(why, fat + ": empty");
+            if (zero != 0) return fail(why, fat + ": reserved byte not 0");
+            if (f.x + f.w > src.width || f.y + f.h > src.height) return fail(why, fat + ": outside the source");
+            if (f.border > kMaxBorder) return fail(why, fat + ": border over " + std::to_string(kMaxBorder));
+            if (f.page >= npages) return fail(why, fat + ": no page " + std::to_string(f.page));
+            const ManifestPage& pg = out.pages[f.page];
+            // Powers of two, so "divides" is "not bigger".
+            if (pg.width > src.width || pg.height > src.height) return fail(why, fat + ": its page is bigger than the source");
+            if (f.w > pg.width || f.h > pg.height) return fail(why, fat + ": bigger than its page");
+            int cx0, cx1, cy0, cy1;
+            cells(f.x - f.border, f.x + f.w + f.border, src.width, cx0, cx1);
+            cells(f.y - f.border, f.y + f.h + f.border, src.height, cy0, cy1);
+            out.index_entries += uint64_t(cx1 - cx0 + 1) * uint64_t(cy1 - cy0 + 1);
+            if (out.index_entries > kMaxIndexEntries) return fail(why, fat + ": the frame index would be too big (entries)");
+        }
+    }
+    if (r.bad) return fail(why, "truncated");
+    if (r.pos != size) return fail(why, std::to_string(size - r.pos) + " bytes after the last record");
+    // Two sources with one digest would make LoadImage's match ambiguous.
+    std::vector<uint32_t> order(nsources);
+    for (uint32_t s = 0; s < nsources; s++) order[s] = s;
+    auto digest_less = [&](uint32_t a, uint32_t b) { return std::memcmp(out.sources[a].sha256, out.sources[b].sha256, 32) < 0; };
+    std::sort(order.begin(), order.end(), digest_less);
+    for (size_t i = 1; i < order.size(); i++)
+        if (std::memcmp(out.sources[order[i - 1]].sha256, out.sources[order[i]].sha256, 32) == 0) {
+            const uint32_t a = std::min(order[i - 1], order[i]), b = std::max(order[i - 1], order[i]);
+            return fail(why, "source " + std::to_string(b) + ": the same digest as source " + std::to_string(a));
+        }
+    return true;
+}
+
+}  // namespace radical::render::texture_pack

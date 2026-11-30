@@ -17,6 +17,7 @@ There are no game files in this repository. You bring your own copy, and Radical
 - **PS Vita:**
   - Unity 6's IL2CPP runtime and Boehm GC build with the open vitasdk and pass their tests in the Vita3K emulator ([docs/vita-il2cpp.md](docs/vita-il2cpp.md)).
   - The engine's GXM port is in progress.
+  - Texture substitution: a game port can ship small pages that replace the big textures a game decodes, from a manifest, with no change to the game's code ([docs/texture-pack.md](docs/texture-pack.md)). T2D's repack is in its port, [t2d-radical](https://github.com/xob0t/t2d-radical).
   - Nothing has run on a real console yet.
 - **Steam:** Radical stubs Steam in the game's own code (recovered builds), so the game runs without it; leaderboards and Steam achievements are off, and the game's own achievements and local high scores stay. A platform pass in the game's pack does this in the recovered build's repair stage, and the pipeline checks that the written code names Steamworks nowhere ([docs/recovered.md](docs/recovered.md), "Ownership"). It does no Steam emulation, and it only reads a genuine install: it refuses to start if the game's `steam_api64.dll` isn't Valve's. The shipped binary on PC still calls the real Steam.
 
