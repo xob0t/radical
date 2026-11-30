@@ -9,6 +9,7 @@
 #include "assets/settings.h"
 #include "audio/audio.h"
 #include "core/log.h"
+#include "core/profile.h"
 #include "core/platform.h"
 #include "gfx/device.h"
 #include "input/input.h"
@@ -452,7 +453,12 @@ int run(const Options& options) {
                 if (c->class_id == ClassID::MonoBehaviour) scene_scripts.push_back(static_cast<MonoBehaviour*>(c));
     } else {
         assets::LoadedScene scene;
-        if (!assets::load_scene(0, scene)) {
+        bool loaded;
+        {
+            profile::Scope timed(profile::counter("player: first scene load"));
+            loaded = assets::load_scene(0, scene);
+        }
+        if (!loaded) {
             RERROR("player", "cannot load the first scene");
             report::write(options.report_path);
             return 1;
@@ -467,7 +473,10 @@ int run(const Options& options) {
         report::write(options.report_path);
         return rc;
     }
-    for (MonoBehaviour* mb : scene_scripts) awake_and_enable(mb);
+    {
+        profile::Scope timed(profile::counter("player: Awake and OnEnable"));
+        for (MonoBehaviour* mb : scene_scripts) awake_and_enable(mb);
+    }
     probe_progress("after scene Awake/OnEnable");
 
     double next_fixed_time = 0;  // the first fixed step runs at time 0, before the first Update
@@ -486,7 +495,11 @@ int run(const Options& options) {
         input::begin_frame(frame, state.unscaled_delta_time);
         test_calls::run_frame(frame);  // TEST-ONLY, off unless RADICAL_TEST_CALLS is set
 
-        run_pending_starts(where);
+        {
+            static profile::Counter* const starts = profile::counter("player: Start");
+            profile::Scope timed(starts);
+            run_pending_starts(where);
+        }
         if (frame == 0) probe_progress("after Start");
         deliver_focus(where);
 
@@ -501,18 +514,32 @@ int run(const Options& options) {
         };
         state.in_fixed_update = true;
         int steps = 0;
+        static profile::Counter* const fixed_updates = profile::counter("player: FixedUpdate");
+        static profile::Counter* const updates = profile::counter("player: Update and LateUpdate");
+        static profile::Counter* const rendering = profile::counter("player: render");
+        static profile::Counter* const audio_frame = profile::counter("player: audio frame end");
         while (step_due()) {
             state.fixed_time = next_fixed_time;
             next_fixed_time += state.fixed_delta_time;
+            profile::Scope timed(fixed_updates);
             send_all(&Messages::fixed_update, "FixedUpdate", steps ? where + " step " + std::to_string(steps) : where);
             steps++;
             state.fixed_steps++;
         }
         state.in_fixed_update = false;
-        send_all(&Messages::update, "Update", where);
-        send_all(&Messages::late_update, "LateUpdate", where);
-        render_cameras(where);
-        audio::end_frame(state.unscaled_delta_time);
+        {
+            profile::Scope timed(updates);
+            send_all(&Messages::update, "Update", where);
+            send_all(&Messages::late_update, "LateUpdate", where);
+        }
+        {
+            profile::Scope timed(rendering);
+            render_cameras(where);
+        }
+        {
+            profile::Scope timed(audio_frame);
+            audio::end_frame(state.unscaled_delta_time);
+        }
         gc::frame_slice();  // the incremental GC's slice between frames, in the frame's work (scripting/gc.h)
         stats::trim();  // part of the frame's work: it may wait for the GPU
         stats::frame_end(frame, timing::frame_work_seconds());

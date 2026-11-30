@@ -58,6 +58,13 @@
 //                draws; a damaged LZ4 file, one cut short, a block whose digest matches but decodes
 //                to fewer bytes than the page's, and a malformed block whose digest matches are each
 //                refused, on the worker and on the main thread, and their draws decode.
+// And which bytes are a source (manifest format 6: size and XXH3-128; 3 to 5: size and SHA-256):
+//   identity     each source's own bytes make its stand-in, which draws from its pages, in format 6
+//                and in format 5; bytes one longer or shorter than a source, and bytes of its size
+//                with one bit flipped (at the start, the middle and the end), make none, and aren't
+//                hashed unless they are of a source's size; a format 6 manifest whose XXH3-128 for a
+//                source is wrong makes no stand-in of it, even with the right SHA-256; a format 5
+//                manifest whose SHA-256 is wrong makes none either.
 #include "player/probe_texture_pack.h"
 #include "player/player.h"
 
@@ -74,6 +81,7 @@
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/sha256.h"
+#include "core/xxh3.h"
 #include "gfx/device.h"
 #ifdef __vita__
 #include "gfx/gxm/gxm.h"
@@ -203,10 +211,12 @@ enum class Lz4Damage {
 // reads the other two ahead; without, it names none (and nothing is read ahead). version: the format
 // written (3 has no group count). overlapping (with groups): two groups per source that share its
 // page 1, "src<k>a" (pages 0 and 1) and "src<k>b" (pages 1 and 2).
-// codec: how the pages are stored (format 5 only); lz4_damage: what is wrong with an LZ4 pack's
-// source 0 page 0.
+// codec: how the pages are stored (format 5 on); lz4_damage: what is wrong with an LZ4 pack's
+// source 0 page 0. id_damage: which of source 0's digests the manifest has wrong.
+enum class IdDamage { None, Sha256, Xxh3 };
 bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint32_t version = tp::kManifestVersion,
-                bool overlapping = false, tp::Codec codec = tp::kCodecNone, Lz4Damage lz4_damage = Lz4Damage::None) {
+                bool overlapping = false, tp::Codec codec = tp::kCodecNone, Lz4Damage lz4_damage = Lz4Damage::None,
+                IdDamage id_damage = IdDamage::None) {
     RADICAL_MKDIR(dir.c_str());
     for (int s = 0; s < kSources; s++) {
         std::vector<uint8_t>& rgba = g_synth.rgba[s];
@@ -300,9 +310,15 @@ bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint
         }
     for (int s = 0; s < kSources; s++) {
         put(sources, g_synth.png[s].size(), 8);
-        uint8_t digest[32];
+        uint8_t digest[32], x[16];
         sha256(g_synth.png[s].data(), g_synth.png[s].size(), digest);
+        if (s == 0 && id_damage == IdDamage::Sha256) digest[31] ^= 1;
         sources.insert(sources.end(), digest, digest + 32);
+        if (version >= 6) {
+            xxh3_128(g_synth.png[s].data(), g_synth.png[s].size(), x);
+            if (s == 0 && id_damage == IdDamage::Xxh3) x[15] ^= 1;
+            sources.insert(sources.end(), x, x + 16);
+        }
         put(sources, kS, 2);
         put(sources, kS, 2);
         put(sources, tp::kEdgeRepeat, 4);
@@ -1858,6 +1874,101 @@ void case_lz4(const std::string& root) {
     tp::close();
 }
 
+// Which bytes are a source: format 6 by size and XXH3-128, formats 3 to 5 by size and SHA-256.
+void case_identity(const std::string& root) {
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    const std::string v6 = root + "/id-format6", v5 = root + "/id-format5", bad_x = root + "/id-wrong-xxh3",
+                      bad_s6 = root + "/id-wrong-sha256", bad_s5 = root + "/id-format5-wrong-sha256";
+    if (!write_pack(v6, PackKind::Good, false, 6) || !write_pack(v5, PackKind::Good, false, 5) ||
+        !write_pack(bad_x, PackKind::Good, false, 6, false, tp::kCodecNone, Lz4Damage::None, IdDamage::Xxh3) ||
+        !write_pack(bad_s6, PackKind::Good, false, 6, false, tp::kCodecNone, Lz4Damage::None, IdDamage::Sha256) ||
+        !write_pack(bad_s5, PackKind::Good, false, 5, false, tp::kCodecNone, Lz4Damage::None, IdDamage::Sha256)) {
+        check(false, "identity: the packs are written");
+        return;
+    }
+    // Whether LoadImage's bytes make a stand-in, and of which source (-1: none). A texture they don't
+    // make one of is left as it was.
+    auto adopts = [](Owned& own, const std::vector<uint8_t>& bytes, int& source) {
+        auto* t = own.keep(new Texture2D());
+        auto copy = std::make_shared<std::vector<uint8_t>>(bytes);
+        const bool ok = tp::adopt(t, copy->data(), copy->size(), false, [copy](std::vector<uint8_t>&, const uint8_t*& d, size_t& n) {
+            d = copy->data();
+            n = copy->size();
+            return true;
+        });
+        source = ok ? t->pack_source : -1;
+        return ok && tp::is_stand_in(t);
+    };
+    for (const std::string& dir : {v6, v5}) {
+        const uint32_t version = dir == v6 ? 6 : 5;
+        const std::string at = "identity, format " + z(version) + ": ";
+        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget) || tp::manifest().version != version) {
+            check(false, at + "the pack opens");
+            continue;
+        }
+        Owned own;
+        for (int k = 0; k < kSources; k++) {
+            int got = -1;
+            const bool ok = adopts(own, g_synth.png[k], got);
+            check(ok && got == k,
+                  at + "source " + z(uint64_t(k)) + "'s own bytes make its stand-in (" + z(uint64_t(g_synth.png[k].size())) + " bytes)");
+            Texture2D *s = stand_in(own, k, 0), *r = decoded(own, k, 0);
+            Mesh* q = frame_quad(own, 0, 3, 3);
+            const uint64_t red = redirected();
+            expect_same(at + "source " + z(uint64_t(k)) + " frame 0", draw_now({{q, material(own, s)}}), draw_now({{q, material(own, r)}}));
+            check(redirected() == red + 1, at + "source " + z(uint64_t(k)) + "'s draw went to its page");
+        }
+        const std::vector<uint8_t>& png = g_synth.png[0];
+        std::vector<uint8_t> longer = png, shorter = png;
+        longer.push_back(0);
+        shorter.pop_back();
+        // A size no source has isn't hashed at all.
+        bool other_size = true;
+        for (int k = 0; k < kSources; k++)
+            other_size = other_size && g_synth.png[k].size() != longer.size() && g_synth.png[k].size() != shorter.size();
+        const uint64_t hashes = tp::snapshot().source_hashes;
+        int got = -1;
+        const bool l = adopts(own, longer, got), sh = adopts(own, shorter, got);
+        check(!l && !sh && (!other_size || tp::snapshot().source_hashes == hashes),
+              at + "source 0's bytes with one byte more, and with one fewer, make no stand-in" +
+                  (other_size ? " and aren't hashed (no source has their size)" : ""));
+        for (size_t pos : {size_t(0), png.size() / 2, png.size() - 1}) {
+            std::vector<uint8_t> flipped = png;
+            flipped[pos] ^= 0x01;
+            const uint64_t before = tp::snapshot().source_hashes;
+            check(!adopts(own, flipped, got) && tp::snapshot().source_hashes == before + 1,
+                  at + "source 0's size with one bit flipped at byte " + z(pos) + " of " + z(png.size()) +
+                      ": hashed, and no stand-in");
+        }
+        tp::log_run_end();
+    }
+    struct Wrong {
+        std::string dir;
+        uint32_t version;
+        bool adopted;
+        const char* what;
+    };
+    const Wrong wrongs[] = {
+        {bad_x, 6, false, "a format 6 manifest with source 0's XXH3-128 wrong (its SHA-256 right): its bytes make no stand-in"},
+        {bad_s6, 6, true,
+         "a format 6 manifest with source 0's SHA-256 wrong (its XXH3-128 right): its bytes make a stand-in (the engine matches "
+         "by XXH3-128; the full draw check checks the SHA-256 too)"},
+        {bad_s5, 5, false, "a format 5 manifest with source 0's SHA-256 wrong: its bytes make no stand-in"},
+    };
+    for (const Wrong& w : wrongs) {
+        if (!tp::open(w.dir + "/manifest.bin", tp::kNoBudget) || tp::manifest().version != w.version) {
+            check(false, std::string("identity: ") + w.what + ": the pack opens");
+            continue;
+        }
+        Owned own;
+        int got0 = -1, got1 = -1;
+        const bool a0 = adopts(own, g_synth.png[0], got0), a1 = adopts(own, g_synth.png[1], got1);
+        check(a0 == w.adopted && (!a0 || got0 == 0) && a1 && got1 == 1, std::string("identity: ") + w.what + "; source 1's do");
+        tp::log_run_end();
+    }
+    tp::close();
+}
+
 void texture_pack_synthetic(const std::string& dir_in, const std::string& cases, const ProbeCheck& check_fn, const ProbeInfo& info_fn) {
     g_check = check_fn;
     g_info = info_fn;
@@ -1946,6 +2057,7 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
     if (want("digest")) case_digest(dir);
     if (want("preload")) case_preload(dir_in);
     if (want("lz4")) case_lz4(dir_in);
+    if (want("identity")) case_identity(dir_in);
     if (want("reclaim")) {
         case_reclaim(dir);
         tp::log_run_end();

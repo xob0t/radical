@@ -31,6 +31,21 @@ FetchContent_MakeAvailable(lz4)
 add_library(radical_lz4 STATIC ${lz4_SOURCE_DIR}/lib/lz4.c)
 target_include_directories(radical_lz4 SYSTEM PUBLIC ${lz4_SOURCE_DIR}/lib)
 target_link_libraries(radical_runtime PUBLIC radical_lz4)
+# xxHash (BSD 2-Clause): XXH3-128 identifies a texture pack's sources by their encoded bytes
+# (manifest format 6, core/xxh3.h). The release tag, pinned by commit, not vendored. Only xxhash.c
+# is built; its CMake project isn't used. lz4's lib/ has an xxhash.h of its own (0.6, no XXH3), so
+# xxHash's folder is on no one's include path but this library's: the rest of Radical calls
+# core/xxh3.h.
+FetchContent_Declare(xxhash
+  GIT_REPOSITORY https://github.com/Cyan4973/xxHash.git
+  GIT_TAG e626a72bc2321cd320e953a0ccf1584cad60f363  # v0.8.3
+  SOURCE_SUBDIR no-cmake  # no such folder: nothing of the repository's own build is configured
+)
+FetchContent_MakeAvailable(xxhash)
+add_library(radical_xxhash STATIC ${xxhash_SOURCE_DIR}/xxhash.c ${CMAKE_SOURCE_DIR}/runtime/core/xxh3.cpp)
+target_include_directories(radical_xxhash BEFORE PRIVATE ${xxhash_SOURCE_DIR})
+target_include_directories(radical_xxhash PUBLIC ${CMAKE_SOURCE_DIR}/runtime)
+target_link_libraries(radical_runtime PUBLIC radical_xxhash)
 
 target_sources(radical_runtime PRIVATE
   runtime/gfx/device.cpp

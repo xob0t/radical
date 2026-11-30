@@ -99,8 +99,8 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
     if (npages > kMaxPages) return fail(why, std::to_string(npages) + " pages: more than " + std::to_string(kMaxPages));
     if (nsources > kMaxSources) return fail(why, std::to_string(nsources) + " sources: more than " + std::to_string(kMaxSources));
     if (npasses > kMaxPasses) return fail(why, std::to_string(npasses) + " passes: more than " + std::to_string(kMaxPasses));
-    // The smallest page record is 2 + 1 + 44 bytes (format 5: 2 + 1 + 48), the smallest pass 132 and the
-    // smallest source 52: counts beyond what the file can hold are damage, found before anything is
+    // The smallest page record is 2 + 1 + 44 bytes (format 5 on: 2 + 1 + 48), the smallest pass 132 and
+    // the smallest source 52 (format 6: 68): counts beyond what the file can hold are damage, found before anything is
     // allocated.
     const size_t min_page = version >= 5 ? 51 : 47;
     if (npages > r.left() / min_page) return fail(why, std::to_string(npages) + " pages don't fit the file");
@@ -166,13 +166,15 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
             if (std::memcmp(out.passes[k].vs_sha256, ps.vs_sha256, 32) == 0 && std::memcmp(out.passes[k].ps_sha256, ps.ps_sha256, 32) == 0)
                 return fail(why, at + ": the same programs as pass " + std::to_string(k));
     }
-    if (nsources > r.left() / 52) return fail(why, std::to_string(nsources) + " sources don't fit the file");
+    const size_t min_source = version >= 6 ? 68 : 52;
+    if (nsources > r.left() / min_source) return fail(why, std::to_string(nsources) + " sources don't fit the file");
     out.sources.resize(nsources);
     uint64_t frames_total = 0;
     for (uint32_t s = 0; s < nsources; s++) {
         ManifestSource& src = out.sources[s];
         src.size = r.u64();
         r.take(src.sha256, 32);
+        if (version >= 6) r.take(src.xxh3, 16);
         src.width = r.u16();
         src.height = r.u16();
         const uint32_t edge = r.u32();  // the edge byte and three zeros
@@ -245,16 +247,23 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
     }
     if (r.bad) return fail(why, "truncated");
     if (r.pos != size) return fail(why, std::to_string(size - r.pos) + " bytes after the last record");
-    // Two sources with one digest would make LoadImage's match ambiguous.
+    // Two sources with one digest would make LoadImage's match ambiguous: refused for the SHA-256, and
+    // from format 6 for the XXH3-128 that LoadImage matches by.
     std::vector<uint32_t> order(nsources);
-    for (uint32_t s = 0; s < nsources; s++) order[s] = s;
-    auto digest_less = [&](uint32_t a, uint32_t b) { return std::memcmp(out.sources[a].sha256, out.sources[b].sha256, 32) < 0; };
-    std::sort(order.begin(), order.end(), digest_less);
-    for (size_t i = 1; i < order.size(); i++)
-        if (std::memcmp(out.sources[order[i - 1]].sha256, out.sources[order[i]].sha256, 32) == 0) {
-            const uint32_t a = std::min(order[i - 1], order[i]), b = std::max(order[i - 1], order[i]);
-            return fail(why, "source " + std::to_string(b) + ": the same digest as source " + std::to_string(a));
-        }
+    auto same_digest = [&](const uint8_t* (*digest)(const ManifestSource&), size_t n, const char* what) {
+        auto at = [&](uint32_t s) { return digest(out.sources[s]); };
+        for (uint32_t s = 0; s < nsources; s++) order[s] = s;
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return std::memcmp(at(a), at(b), n) < 0; });
+        for (size_t i = 1; i < order.size(); i++)
+            if (std::memcmp(at(order[i - 1]), at(order[i]), n) == 0) {
+                const uint32_t a = std::min(order[i - 1], order[i]), b = std::max(order[i - 1], order[i]);
+                return fail(why, "source " + std::to_string(b) + ": the same " + what + " as source " + std::to_string(a)), true;
+            }
+        return false;
+    };
+    if (same_digest([](const ManifestSource& s) -> const uint8_t* { return s.sha256; }, 32, "digest (SHA-256)")) return false;
+    if (version >= 6 && same_digest([](const ManifestSource& s) -> const uint8_t* { return s.xxh3; }, 16, "digest (XXH3-128)"))
+        return false;
     return true;
 }
 

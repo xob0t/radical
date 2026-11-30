@@ -14,6 +14,7 @@
 #include "audio/output.h"
 #include "core/log.h"
 #include "core/native_thread.h"
+#include "core/profile.h"
 #include "serialize/io.h"
 
 namespace radical::audio {
@@ -221,6 +222,8 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
     if (!clip) return nullptr;
     auto it = g_clips.find(clip);
     if (it != g_clips.end()) return it->second;
+    static profile::Counter* const timed_loads = profile::counter("audio: clip bank header read");
+    profile::Scope timed(timed_loads);
     std::shared_ptr<const ClipAudio> audio;
     if (clip->resource.empty()) {
         RWARN("audio", "AudioClip '%s' has no audio data", clip->name.c_str());
@@ -239,8 +242,12 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
     return audio;
 }
 
+// preloadAudioData: the clip's data loads with it. A streaming clip keeps none in memory: loading it
+// reads its bank's header (a 4 KiB read at the clip's offset in the resource file) and nothing else,
+// and that read waits for the first use. On a PS Vita's card each read took about 5.7 ms, and T2D
+// loads 930 streaming clips at start-up: 5.3 s before its first frame (t2d-radical docs/vita.md).
 void clip_loaded(AudioClip* clip) {
-    if (clip && clip->preload_audio_data) clip_audio(clip);
+    if (clip && clip->preload_audio_data && LoadType(clip->load_type) != LoadType::Streaming) clip_audio(clip);
 }
 
 void end_frame(double dt) {

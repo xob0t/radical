@@ -504,7 +504,7 @@ class Console:
         if self._ftp is not None:
             try:
                 self._ftp.quit()
-            except (ftplib.all_errors, OSError, EOFError):
+            except ftplib.all_errors + (EOFError,):  # all_errors is a tuple: nested in another, it raises TypeError
                 pass
             self._ftp = None
 

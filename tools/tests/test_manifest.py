@@ -5,7 +5,7 @@ uncompressed page stored at another size, an LZ4 size of 0 or past the bound, re
 damaged, cut and wrongly sized LZ4 pages. It refuses the page sizes, formats and names the engine refuses (a 3x1
 page, a side over 4096, an unknown format, a name with a slash), and the sources and passes it refuses; and a page
 whose LZ4 block decodes to fewer bytes than the page has, or whose size on disk isn't its stored size, isn't
-verified.
+verified. Format 6's sources carry their XXH3-128 (two sources with one are refused), and format 5's don't.
 
     python -I -B -m unittest discover -s tools/tests
 """
@@ -76,9 +76,9 @@ class GroupsTest(unittest.TestCase):
         self.refused(data + b'\0', 'after the last record')
 
 
-def source(w=64, h=64, frames=((0, 0, 8, 8, 0, 1),), digest=b'\x11' * 32, edge=2):
-    """A source record: its size and digest, w x h, and frames (x, y, w, h, page, border)."""
-    out = struct.pack('<Q', 100) + digest + struct.pack('<HHB3xI', w, h, edge, len(frames))
+def source(w=64, h=64, frames=((0, 0, 8, 8, 0, 1),), digest=b'\x11' * 32, edge=2, xxh3=None):
+    """A source record: its size and digest (and XXH3-128, format 6), w x h, and frames (x, y, w, h, page, border)."""
+    out = struct.pack('<Q', 100) + digest + (xxh3 or b'') + struct.pack('<HHB3xI', w, h, edge, len(frames))
     for x, y, fw, fh, page, border in frames:
         out += struct.pack('<HHHHHBx', x, y, fw, fh, page, border)
     return out
@@ -134,6 +134,29 @@ class EngineChecksTest(unittest.TestCase):
                      'bigger than the source')
         self.refused(pack([], npages=1, sources=[source(frames=((0, 0, 0, 8, 0, 0),))]), 'empty')
         self.refused(pack([], npages=1, sources=[source(), source()]), 'same digest')
+
+
+class SourceIdTest(unittest.TestCase):
+    """Format 6: each source's XXH3-128, which the engine identifies sources by."""
+
+    def refused(self, data, what):
+        with self.assertRaises(ValueError) as e:
+            manifest.read_groups(data)
+        self.assertIn(what, str(e.exception))
+
+    def test_format6(self):
+        x = bytes(range(16))
+        _, _, sources, _ = manifest.read_groups(pack([], npages=1, version=6, sources=[source(xxh3=x)]))
+        self.assertEqual((sources[0]['xxh3'], sources[0]['sha256'], sources[0]['width']), (x.hex(), '11' * 32, 64))
+        _, _, sources, _ = manifest.read_groups(pack([], npages=1, version=5, sources=[source()]))
+        self.assertIsNone(sources[0]['xxh3'])
+        self.refused(pack([], npages=1, version=6, sources=[source(xxh3=x), source(digest=b'\x22' * 32, xxh3=x)]),
+                     'same digest (XXH3-128)')
+        self.refused(pack([], npages=1, version=6, sources=[source(xxh3=x), source(xxh3=b'\x07' * 16)]),
+                     'same digest (SHA-256)')
+        # The version decides the record's layout: a format 5 source read as format 6 isn't one.
+        self.refused(pack([], npages=1, version=6, sources=[source()]), '')
+        self.refused(pack([], npages=1, version=7, sources=[source(xxh3=x)]), 'version 7')
 
 
 class CodecTest(unittest.TestCase):

@@ -57,6 +57,10 @@
 #include "gfx/device.h"
 #include "render/texture_pack_manifest.h"
 
+namespace radical {
+class TextAsset;
+}
+
 namespace radical::render {
 class Texture;
 class Texture2D;
@@ -106,6 +110,11 @@ using Reread = std::function<bool(std::vector<uint8_t>& storage, const uint8_t*&
 // ImageConversion.LoadImage: true if `data` is one of the sources, after making `t` its stand-in.
 // False (t untouched) for other bytes, and for a source with no way to read it again.
 bool adopt(Texture2D* t, const uint8_t* data, size_t size, bool mark_non_readable, Reread reread = nullptr);
+// TextAsset.bytes handed out a copy of `text`'s bytes at `data`: a hint for adopt, which then needn't
+// look for the TextAsset by comparing every same-size one's bytes (render/texture_pack.cpp,
+// find_text_asset). Called on the main thread. A hint is checked before it is used, and a stale one
+// (the array collected, its memory reused) only costs the full search.
+void note_text_asset_bytes(const void* data, size_t size, const TextAsset* text);
 bool is_stand_in(const Texture* t);
 // The stand-in's source decoded into it; from then on an ordinary texture.
 void materialize(Texture2D* t);
@@ -222,6 +231,8 @@ struct Snapshot {
     uint64_t main_yields = 0, main_dropped = 0, main_drains = 0, pool_resized = 0;
     // Time spent making texels (LZ4 decode, RGBA 4444 expansion), on the main thread and the worker.
     double main_decode_seconds = 0, worker_decode_seconds = 0;
+    // LoadImages of bytes of a source's size, hashed to see whether they are that source (adopt).
+    uint64_t source_hashes = 0;
 };
 Snapshot snapshot();
 // Whether pages are being read ahead (a manifest with groups, and preload_bytes > 0).

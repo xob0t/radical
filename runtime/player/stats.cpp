@@ -12,6 +12,7 @@
 #include "core/log.h"
 #include "core/object.h"
 #include "core/platform.h"
+#include "core/profile.h"
 #include "player/frame_record.h"
 #include "render/geometry_pool.h"
 #include "render/objects.h"
@@ -200,6 +201,14 @@ void end_record() {
                  "load time p50 %.2f p99 %.2f max %.2f ms", n, g_recorded_frames, l50, l99, lmax, t50, t99, tmax);
         }
     }
+    if (profile::enabled() && !g_frames_path.empty()) {
+        profile::log("end of run");
+        std::string path = g_frames_path;
+        const size_t slash = path.find_last_of("/\\");
+        path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "profile.tsv";
+        if (profile::write_tsv(path.c_str())) RLOG("profile", "every counter: %s", path.c_str());
+        else RWARN("profile", "couldn't write %s", path.c_str());
+    }
     if (!g_record.is_open() && !g_record.failed()) return;
     const bool ok = g_record.close();
     if (!ok) {
@@ -305,7 +314,10 @@ void frame_end(int frame, double work_seconds) {
         g_trim_seconds = 0;
     }
     for (int f : kStartupFrames)
-        if (frame == f) RLOG("stats", "start-up: frame %d ended %.0f ms after the process started", frame, platform::process_age_ms());
+        if (frame == f) {
+            RLOG("stats", "start-up: frame %d ended %.0f ms after the process started", frame, platform::process_age_ms());
+            profile::log(("frame " + std::to_string(frame) + " end").c_str());
+        }
     if (g_window_first < 0) g_window_first = frame;
     g_window.push_back(ms);
     if (frame >= kSkipFrames) g_all.push_back(ms);

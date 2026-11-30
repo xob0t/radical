@@ -66,6 +66,7 @@
 #include "checks.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "core/profile.h"
 #include "player/player.h"
 #include "render/texture_budget.h"
 #include "render/texture_pack.h"
@@ -615,6 +616,7 @@ int wmain(int argc, wchar_t** argv) {
     RLOG("host", "work %s", narrow(work_dir).c_str());
     RLOG("host", "plugins %s", narrow(g_plugins_dir).c_str());
 
+    profile::set_main_thread();
     // The game data: settings now, scenes and assets once managed code is up.
     if (!assets::open(forward_slashes(narrow(data_dir)), forward_slashes(narrow(schema_dir))))
         RERROR("host", "game data not readable: running without it (the hand-built level0)");

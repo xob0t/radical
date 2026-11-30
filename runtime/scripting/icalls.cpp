@@ -169,7 +169,8 @@ bool constructs_engine_object(const MethodInfo* m) {
 
 }  // namespace
 
-Registration::Registration(const char* n, void* f) : name(n), fn(f), next(g_registrations) {
+Registration::Registration(const char* n, void* f, void* t, profile::Counter** c)
+    : name(n), fn(f), timed(t), counter(c), next(g_registrations) {
     g_registrations = this;
 }
 
@@ -229,8 +230,13 @@ bool bind_all() {
                     if (it == by_name.end()) it = by_name.find(managed::method_short_name(m));
                     if (it != by_name.end()) {
                         ic.kind = Kind::Implemented;
-                        target = it->second->fn;
-                        it->second->used = true;
+                        Registration* r = it->second;
+                        target = r->fn;
+                        if (profile::enabled() && r->timed && r->counter) {
+                            if (!*r->counter) *r->counter = profile::counter(r->name);
+                            target = r->timed;
+                        }
+                        r->used = true;
                     } else {
                         ic.kind = Kind::Stubbed;
                     }

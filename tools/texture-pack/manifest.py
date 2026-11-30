@@ -1,4 +1,4 @@
-"""Reads a texture pack's manifest (runtime/render/texture_pack_manifest.h, formats 3 to 5) and answers questions
+"""Reads a texture pack's manifest (runtime/render/texture_pack_manifest.h, formats 3 to 6) and answers questions
 the tools ask of it.
 
     python -I -B tools/texture-pack/manifest.py <manifest> summary
@@ -15,7 +15,9 @@ page decodes to exactly its texels' size (that needs the lz4 package; without it
 decode and said so). Exit 1 if any page fails.
 
 Format 5 gives each page a codec (0: the texels as they are; 1: one LZ4 block) and the file's stored size; the
-SHA-256 covers the stored bytes. Formats 3 and 4 are read as every page uncompressed.
+SHA-256 covers the stored bytes. Formats 3 and 4 are read as every page uncompressed. Format 6 gives each source the
+XXH3-128 of its encoded bytes beside their SHA-256 (`xxh3`, hex, as Python's xxhash gives `xxh3_128().hexdigest()`;
+None before format 6): the engine identifies sources by size and XXH3-128 from format 6, by size and SHA-256 before.
 """
 
 import argparse
@@ -31,7 +33,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 MAGIC = b'RDTXPACK'
-VERSIONS = (3, 4, 5)  # 3: no page groups; 4: no codecs
+VERSIONS = (3, 4, 5, 6)  # 3: no page groups; 4: no codecs; 5: no sources' XXH3-128
 NEWEST = VERSIONS[-1]
 FORMATS = {1: 'RGBA 4444', 2: 'RGBA8'}
 TEXEL_BYTES = {1: 2, 2: 4}
@@ -187,15 +189,17 @@ def _parse(data):
             raise ValueError(f'{at}: the same programs as pass {seen[(vs, ps)]}')
         seen[(vs, ps)] = i
         passes.append({'vs': vs, 'ps': ps, 'cg_vs': cg_vs, 'cg_ps': cg_ps, 'kind': kind, 'mask': mask, 'property': prop})
-    if nsources > (len(data) - pos) // 52:
+    source_bytes = 68 if version >= 6 else 52
+    if nsources > (len(data) - pos) // source_bytes:
         raise ValueError(f"{nsources} sources don't fit the file")
     frames_total = index_cells = index_entries = 0
     for s in range(nsources):
         at = f'source {s}'
         (size,) = struct.unpack_from('<Q', data, pos)
         digest = data[pos + 8 : pos + 40].hex()
-        w, h, edge, n = struct.unpack_from('<HHII', data, pos + 40)  # the edge byte and three zeros
-        pos += 52
+        xxh3 = data[pos + 40 : pos + 56].hex() if version >= 6 else None
+        w, h, edge, n = struct.unpack_from('<HHII', data, pos + source_bytes - 12)  # the edge byte and three zeros
+        pos += source_bytes
         if size == 0:
             raise ValueError(f'{at}: no encoded size')
         if w < 1 or h < 1 or w > MAX_SIDE or h > MAX_SIDE:
@@ -238,7 +242,7 @@ def _parse(data):
             if index_entries > MAX_INDEX_ENTRIES:
                 raise ValueError(f'{fat}: the frame index would be too big (entries)')
             frames.append((x, y, fw, fh, page, border))
-        sources.append({'size': size, 'sha256': digest, 'width': w, 'height': h, 'edge': edge, 'frames': frames})
+        sources.append({'size': size, 'sha256': digest, 'xxh3': xxh3, 'width': w, 'height': h, 'edge': edge, 'frames': frames})
     if ngroups > (len(data) - pos) // 9:
         raise ValueError(f"{ngroups} groups don't fit the file")
     entries = 0
@@ -268,11 +272,14 @@ def _parse(data):
         groups.append({'name': name, 'pages': members})
     if pos != len(data):
         raise ValueError(f'{len(data) - pos} bytes after the last record')
-    first = {}
-    for s, src in enumerate(sources):
-        if src['sha256'] in first:
-            raise ValueError(f"source {s}: the same digest as source {first[src['sha256']]}")
-        first[src['sha256']] = s
+    for key, what in (('sha256', 'SHA-256'), ('xxh3', 'XXH3-128')):
+        if key == 'xxh3' and version < 6:
+            continue
+        first = {}
+        for s, src in enumerate(sources):
+            if src[key] in first:
+                raise ValueError(f"source {s}: the same digest ({what}) as source {first[src[key]]}")
+            first[src[key]] = s
     return pages, passes, sources, groups
 
 

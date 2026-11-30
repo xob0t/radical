@@ -28,6 +28,7 @@ add_library(radical_runtime OBJECT
   runtime/core/language.cpp
   runtime/core/object.cpp
   runtime/core/sha256.cpp
+  runtime/core/profile.cpp
   runtime/scripting/il2cpp_api.cpp
   runtime/scripting/managed.cpp
   runtime/scripting/icalls.cpp
@@ -108,6 +109,7 @@ if(WIN32)
   add_executable(radical_texture_pack_manifest_test tests/core/texture_pack_manifest_test.cpp
                  runtime/render/texture_pack_manifest.cpp runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp)
   target_include_directories(radical_texture_pack_manifest_test PRIVATE runtime)
+  target_link_libraries(radical_texture_pack_manifest_test PRIVATE radical_xxhash)
   target_compile_options(radical_texture_pack_manifest_test PRIVATE -Wall -Wextra)
   target_link_options(radical_texture_pack_manifest_test PRIVATE -static)
   add_test(NAME texture_pack_manifest COMMAND radical_texture_pack_manifest_test)

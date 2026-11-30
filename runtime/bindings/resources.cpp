@@ -13,6 +13,7 @@
 #include "assets/assets.h"
 #include "core/log.h"
 #include "player/player.h"
+#include "render/texture_pack.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -255,6 +256,8 @@ RADICAL_ICALL("UnityEngine.TextAsset::get_bytes_Injected(System.IntPtr)", Il2Cpp
     size_t n = t ? t->bytes.size() : 0;
     Il2CppArray* arr = il2cpp::il2cpp_array_new(byte_class, n);
     if (n) std::memcpy(managed::array_data(arr), t->bytes.data(), n);
+    // LoadImage on these bytes then finds their TextAsset without comparing them (render/texture_pack.h).
+    if (n && arr) render::texture_pack::note_text_asset_bytes(managed::array_data(arr), n, t);
     return arr;
 }
 
