@@ -1,0 +1,44 @@
+# The run harness
+
+What a script needs to run `radical.exe` unattended and read what happened, for any game. Game ports build their coverage runs, save tests and menu-path scripts on it, and keep those in their own repos.
+
+## Running radical.exe from a script
+
+Every run is hidden, silent and bounded (AGENTS.md): `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null` or `RADICAL_AUDIO=wav:<file>`, and always `--frames N`. `RADICAL_FIXED_DT=1` makes a run deterministic: every frame advances the clock by the same step.
+
+`tools/coverage/common.py` gives scripts the same rules:
+
+- `output_dir(path)`: `path` resolved. It exits unless the path is inside the work folder, and not the work folder itself.
+- `fresh_dir(path)`: empties and recreates a folder, but only one these tools made. Each carries the `.radical-coverage-output` marker, so a mistyped `--out` can't remove anything else.
+- `set_work(path)`: the work folder those two allow. It is Radical's `work/` by default. A port's script passes its own `work/`.
+- `child_env(**extra)`: a clean environment. Every inherited `RADICAL_*` variable is dropped. Then `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null` and `RADICAL_FIXED_DT=1` are set, plus only the `RADICAL_*` variables the caller names. It refuses a visible window or speaker audio.
+- `run_radical(exe, game, work, schemas, frames, env, game_assembly=None, il2cpp_data=None)`: one run with an explicit positive `--frames`, and stdout in `<work>/stdout.txt`. With `game_assembly` and `il2cpp_data` (together), it runs a recovered build (recovered.md).
+- `EXE` and `SCHEMAS`: Radical's `build/radical.exe` and `work/typetrees`.
+
+A port's script puts Radical's `tools/coverage` on `sys.path` and imports `common`.
+
+## What a run can be given
+
+| Variable | What it does | Where |
+| --- | --- | --- |
+| `RADICAL_INPUT_SCRIPT=<file>` | scripted keys, pads, mouse, touch, text, focus and close, by frame | `runtime/input/script.cpp` (format at the top) |
+| `RADICAL_RENDER_SHOT=<a,b,..>` with `RADICAL_RENDER_PROBE_DIR=<dir>` | back-buffer and camera-target PNGs at those frames | `runtime/render/probe.cpp` |
+| `RADICAL_ICALL_TRACE=<file>` | the icall trace (recovered.md, "Comparison tooling") | `runtime/scripting/trace.cpp` |
+| `RADICAL_TEST_CALLS=<file>` | TEST-ONLY: calls a fixed allowlist of the game's own static methods at given frames, after checking that the save paths resolve inside `<work>/sandbox` | `runtime/player/test_calls.h` |
+
+Relative paths in these are resolved against the folder radical.exe is started from (AGENTS.md).
+
+## What a run leaves
+
+Under `--work`: `run/radical.log` (warnings `W`, errors `E`, managed exceptions, `I mem` and `I progress` lines), `run/icall-report.txt` (every icall bound and, in first-call order, each one called, implemented or `STUB`), the sandbox the game saved into (`sandbox/`), and the screenshots.
+
+## Reading saves
+
+`tools/coverage/nrbf.py` is a read-only reader for .NET BinaryFormatter files (MS-NRBF), which Unity games often use for saves:
+
+```
+python -I tools/coverage/nrbf.py <file.dat> [member ...]     # prints the members, or all
+python -I tools/coverage/nrbf.py --self-test                 # the reference resolver's checks
+```
+
+It refuses cyclic object graphs, and resolves an object referenced twice only once.

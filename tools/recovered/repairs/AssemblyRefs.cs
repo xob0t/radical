@@ -5,18 +5,21 @@ using System.Linq;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 
-// Where an assembly names another one (Steamworks, for the platform pass in Platform.cs): every instruction whose
-// operand names a type of that assembly anywhere (the member's declaring type, its signature, a generic argument),
-// then every other place in the metadata that does (base types, interfaces, fields, method signatures, locals,
-// custom attributes and their arguments, type references). Adapted from the T2D port's
-// tools/downgrade/compat/check/Inventory.cs (t2d-no-fate-vita, MIT), which matches by type-name prefix; this matches
-// by the assembly a type reference is scoped to.
+// Where an assembly names another one: every instruction whose operand names a type of that assembly anywhere (the
+// member's declaring type, its signature, a generic argument), then every other place in the metadata that does (base
+// types, interfaces, fields, method signatures, locals, custom attributes and their arguments, type references), and
+// every P/Invoke into a native module whose name starts with one of the given prefixes. It matches by the assembly a
+// type reference is scoped to. Adapted from tools/downgrade/compat/check/Inventory.cs in xob0t/t2d-no-fate-vita (MIT),
+// which matches by type-name prefix.
 //
-//   RecoveredRepairs refs <dll> <assembly name> [<out.tsv>]
+// The driver uses it for a game pack's forbidden assemblies (docs/game-pack.md): the IL it writes must name them
+// nowhere. A pack's own passes may use it too (Names, AllTypes, Find).
+//
+//   RecoveredRepairs refs <dll> <assembly name> [<out.tsv>] [--native <prefix>]...
 //
 // prints "<assembly>: N members at S sites in M methods; K other references", and with out.tsv one line per member
 // (member, sites, methods) and per other reference. Only member and method names, no code.
-static class SteamRefs
+static class AssemblyRefs
 {
     public class Report
     {
@@ -126,6 +129,12 @@ static class SteamRefs
     // the file had it, so these mean something only for an assembly as read from disk.
     public static Report Find(ModuleDefinition module, string assembly, bool typeRefs = true)
     {
+        return Find(module, assembly, new string[0], typeRefs);
+    }
+
+    // native: a P/Invoke into a module whose name starts with one of these (ignoring case) counts as a reference too.
+    public static Report Find(ModuleDefinition module, string assembly, string[] native, bool typeRefs = true)
+    {
         var r = new Report();
         if (typeRefs)
         {
@@ -163,8 +172,10 @@ static class SteamRefs
                     r.Other.Add("signature\t" + user);
                 foreach (MethodReference o in method.Overrides)
                     if (Names((MemberReference)o, assembly)) r.Other.Add("override\t" + user);
-                // Steamworks.NET's own P/Invokes go to steam_api64; a game method that called it directly would too.
-                if (method.HasPInvokeInfo && method.PInvokeInfo.Module != null && method.PInvokeInfo.Module.Name.StartsWith("steam_api", StringComparison.OrdinalIgnoreCase))
+                // The forbidden assembly's own P/Invokes go to its native library; a game method that called that
+                // library directly would too.
+                if (method.HasPInvokeInfo && method.PInvokeInfo.Module != null &&
+                    native.Any(n => method.PInvokeInfo.Module.Name.StartsWith(n, StringComparison.OrdinalIgnoreCase)))
                     r.Other.Add("pinvoke\t" + user + " -> " + method.PInvokeInfo.Module.Name);
                 if (!method.HasBody) continue;
                 foreach (VariableDefinition v in method.Body.Variables)

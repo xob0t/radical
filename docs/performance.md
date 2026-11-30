@@ -2,7 +2,7 @@
 
 What T2D costs under Radical in memory, draw calls and CPU time, as input for the Vita budget, and what each change did to it. Numbers and descriptions only; the runs stay under `work/`.
 
-Measured on 2026-11-29: x64, D3D11, deterministic (`RADICAL_FIXED_DT=1`), hidden window, null audio, T2D 6000.0.60f1 from Steam. Level runs are `tools/coverage/run_levels.py` (14,400 frames of play unless noted). "main" is 16deda9 plus the stats commit, which only adds log lines. `tools/coverage/compare_runs.py` compares two sets of runs: screenshots byte for byte, and the figures below.
+Measured on 2026-11-29: x64, D3D11, deterministic (`RADICAL_FIXED_DT=1`), hidden window, null audio, T2D 6000.0.60f1 from Steam. Level runs are `coverage/run_levels.py` in xob0t/t2d-radical (14,400 frames of play unless noted; it was `tools/coverage/run_levels.py` here then). "main" is 16deda9 plus the stats commit, which only adds log lines. Its `coverage/compare_runs.py` compares two sets of runs: screenshots byte for byte, and the figures below.
 
 How the figures are taken:
 

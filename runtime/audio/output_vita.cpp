@@ -2,7 +2,7 @@
 //
 // sceAudioOutOutput blocks until the port can take the next grain, so the output's thread is
 // paced by the hardware, as WASAPI's event is on PC. The mixer's float output is clamped to
-// 16 bits: T2D's mix peaks at 1.1 to 2.3 times full scale (docs/coverage.md), and without the
+// 16 bits: T2D's mix peaks at 1.1 to 2.3 times full scale (xob0t/t2d-radical: docs/coverage.md), and without the
 // clamp those samples would wrap around instead of clipping.
 #include <psp2/audioout.h>
 #include <psp2/kernel/threadmgr.h>

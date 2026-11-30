@@ -13,10 +13,10 @@ using Mono.Cecil.Cil;
 //
 // so the rest of the assembly builds, and a run shows whether the game ever reaches it.
 //
-// The list it is given (work/recovered/gate-<arch>.txt, written by build.py) holds `assembly <tab> method`
+// The list it is given (<work>/recovered/gate-work.txt, written by build.py) holds `assembly <tab> method`
 // lines with the full managed name (Repairs' Namespace.Type::name(ParamTypes)). build.py writes a method there
 // only after tools/recovered/cpp_errors.py resolved a C++ error to exactly that one method, and only if the
-// checked-in tools/recovered/gate.txt names it. Here every line must match exactly one method of the assembly;
+// game pack's gate list (docs/game-pack.md) names it. Here every line must match exactly one method of the assembly;
 // none or several is an error and nothing is written. A gated method is a gap: build.py counts it.
 static class Gate
 {

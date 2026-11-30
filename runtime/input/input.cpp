@@ -572,7 +572,7 @@ float get_axis(const std::string& name, bool raw, bool* found) {
     int number = 0, axis = 0;
     if (range.first == range.second && joystick_axis_name(name, number, axis)) {
         // Not in the game's InputManager (Unity throws there): Radical answers the device's axis as it is, so a
-        // reader of every axis (T2D's recovered InControl, tools/recovered/incontrol/Pad.cs) gets the ones past those
+        // reader of every axis (T2D's recovered InControl, xob0t/t2d-radical: recovered/incontrol/Pad.cs) gets the ones past those
         // the InputManager names, such as an XInput pad's separate triggers on 8 and 9.
         if (found) *found = true;
         return g_cur.axes[number][axis];

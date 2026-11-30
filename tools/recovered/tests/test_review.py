@@ -10,9 +10,12 @@
   unlisted method refused, and Gate.cs gating one overload of two and refusing an ambiguous or unknown name.
 - compare.py: failed, missing or empty runs and unsupported values are inconclusive (exit 3), never identical.
 
+- build.py: each stage's output carries the replacements it was built with, and a later stage refuses another.
+
 Valve's DLL is looked for in RADICAL_TEST_VALVE_DLL, else work/plugins/steam_api64.dll; the non-Valve signed
-file in RADICAL_TEST_OTHER_SIGNED_DLL, else Unity's baselib.dll in the T2D port's Unity extraction. Tests that
-need a file that isn't there are skipped. Everything is written under work/tests/.
+file in RADICAL_TEST_OTHER_SIGNED_DLL, else the Python interpreter running the tests (python.org's is signed by the
+Python Software Foundation). Tests that need a file that isn't there, or the repair driver when it isn't built
+(build.py tools), are skipped. Everything is written under work/tests/.
 """
 
 import json
@@ -30,32 +33,26 @@ WORK = REPO / "work"
 OUT = WORK / "tests" / "recovered"
 EXE = REPO / "build" / "radical.exe"
 sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(TOOLS.parent / "coverage"))
 import compare  # noqa: E402
 import cpp_errors  # noqa: E402
-
-
-def valve_dll():
-    p = Path(os.environ.get("RADICAL_TEST_VALVE_DLL") or WORK / "plugins" / "steam_api64.dll")
-    return p if p.is_file() else None
+from helpers import CSC, driver, fresh, valve_dll  # noqa: E402
 
 
 def other_signed_dll():
     env = os.environ.get("RADICAL_TEST_OTHER_SIGNED_DLL")
     if env:
         return Path(env) if Path(env).is_file() else None
-    sys.path.insert(0, str(TOOLS))
-    import build
-    p = build.default_port() / "tools/external/unity-6000.0.60f1/Editor/Data/PlaybackEngines/windowsstandalonesupport/Variations/win64_player_nondevelopment_il2cpp/baselib.dll"
-    return p if p.is_file() else None
+    p = Path(sys.executable)
+    return p if compare.parse_signature(*_signature(p))[1].startswith("valid signature, but") else None
 
 
-def fresh(name):
-    d = OUT / name
-    if d.exists():
-        shutil.rmtree(d)
-    d.mkdir(parents=True)
-    return d
+def _signature(path):
+    env = dict(os.environ, RADICAL_CHECK_FILE=str(path))
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", compare.SIG_SCRIPT],
+                       capture_output=True, text=True, env=env)
+    return r.returncode, r.stdout
 
 
 def tampered(src, dst):
@@ -293,15 +290,12 @@ namespace Ns {
 
     @classmethod
     def setUpClass(cls):
-        import build
-        a = type("A", (), {"port": str(build.default_port()), "unity": None, "game": ".", "arch": "x64", "config": "Release"})
-        cls.p = build.Paths(a)
-        cls.exe = cls.p.bin / "RecoveredRepairs" / "RecoveredRepairs.exe"
-        if not cls.exe.is_file() or not cls.p.csc.is_file():
-            raise unittest.SkipTest("RecoveredRepairs.exe isn't built (build.py repair)")
+        cls.exe = driver()
+        if not cls.exe:
+            raise unittest.SkipTest("RecoveredRepairs.exe isn't built (build.py tools)")
         cls.dir = fresh("gate")
         (cls.dir / "Syn.cs").write_text(cls.SOURCE, encoding="utf-8")
-        subprocess.run([str(cls.p.csc), "-nologo", "-target:library", f"-out:{cls.dir / 'Syn.dll'}", str(cls.dir / "Syn.cs")],
+        subprocess.run([str(CSC), "-nologo", "-target:library", f"-out:{cls.dir / 'Syn.dll'}", str(cls.dir / "Syn.cs")],
                        check=True, capture_output=True)
 
     def gate(self, lines):
@@ -384,9 +378,9 @@ class CompareVerdicts(unittest.TestCase):
         self.assertEqual(self.verdict(self.make("shots", dict(self.OK, shots="0"))), ("inconclusive", 3))
 
 
-class InControlStamp(unittest.TestCase):
-    """build.py: each stage's output carries the --incontrol mode it was built with, and a later stage run alone
-    refuses an input built with the other mode (package would otherwise relabel a legacy build as the replacement)."""
+class ReplacedStamp(unittest.TestCase):
+    """build.py: each stage's output carries which pack assemblies it replaced, and a later stage run alone refuses an
+    input built otherwise (package would otherwise label a build with --recovered as one with the replacement)."""
 
     def setUp(self):
         import build
@@ -396,26 +390,30 @@ class InControlStamp(unittest.TestCase):
             shutil.rmtree(self.dir)
         self.dir.mkdir(parents=True)
 
+    def test_mode(self):
+        self.assertEqual(self.build.replaced_mode([]), "none")
+        self.assertEqual(self.build.replaced_mode(["B", "A"]), "A B")
+
     def test_matching_stamp_passes(self):
-        self.build.write_stamp(self.dir, "replacement")
-        self.build.check_stamp(self.dir, "replacement", "package", "il2cpp")
+        self.build.write_stamp(self.dir, "Lib")
+        self.build.check_stamp(self.dir, "Lib", "package", "il2cpp")
 
     def test_other_mode_refused(self):
-        self.build.write_stamp(self.dir, "recovered")
+        self.build.write_stamp(self.dir, "none")
         with self.assertRaises(SystemExit) as e:
-            self.build.check_stamp(self.dir, "replacement", "package", "il2cpp")
-        self.assertIn("was built with --incontrol recovered, not replacement", str(e.exception))
+            self.build.check_stamp(self.dir, "Lib", "package", "il2cpp")
+        self.assertIn("was built with replacements for none, not Lib", str(e.exception))
 
     def test_missing_stamp_refused(self):
         with self.assertRaises(SystemExit) as e:
-            self.build.check_stamp(self.dir, "replacement", "link", "repair")
-        self.assertIn("has no incontrol-mode.txt", str(e.exception))
+            self.build.check_stamp(self.dir, "Lib", "link", "repair")
+        self.assertIn("has no replaced.txt", str(e.exception))
 
     def test_cleared_stamp_refused(self):
-        self.build.write_stamp(self.dir, "replacement")
+        self.build.write_stamp(self.dir, "Lib")
         self.build.clear_stamp(self.dir)
         with self.assertRaises(SystemExit):
-            self.build.check_stamp(self.dir, "replacement", "il2cpp", "link")
+            self.build.check_stamp(self.dir, "Lib", "il2cpp", "link")
 
 
 if __name__ == "__main__":

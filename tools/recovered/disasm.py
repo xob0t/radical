@@ -3,8 +3,7 @@
     python -I tools/recovered/disasm.py <GameAssembly.dll> <va> [<count>] [--methods <methods.tsv>]
 
 <va> is a virtual address as Rewind prints it (0x180064C20); <count> instructions (default 60) are printed.
---methods names call targets from a methods table (the T2D port's work/ghidra/tables/methods.tsv: address,
-name). Reads only; prints to the console. Needs capstone and pefile.
+--methods names call targets from a methods table (a TSV of address, name, such as one exported from Ghidra). Reads only; prints to the console. Needs capstone and pefile.
 """
 import argparse
 import bisect

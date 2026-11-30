@@ -1,65 +1,139 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Mono.Cecil;
 using Repairs;
 
-// Radical's driver for the T2D port's repair engine (tools/downgrade/repairs in t2d-no-fate-vita, MIT),
-// compiled by tools/recovered/build.py with the port's engine, the port's rules and this repo's rules
-// (tools/recovered/rules). It runs the engine on Rewind's IL as Rewind wrote it and writes the result
-// with no retargeting: Radical keeps Unity 6's engine and class libraries.
+// Radical's driver for the repair engine a game pack names (docs/game-pack.md; the engine's Engine, Edit, IL, Support,
+// Expr, KnownBits and Patterns, MIT). tools/recovered/build.py compiles it with that engine, the pack's rules and the
+// pack's passes. It runs the engine on Rewind's IL as Rewind wrote it and writes the result with no retargeting:
+// Radical keeps Unity 6's engine and class libraries.
 //
-//   RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>]
-//       The rules for that assembly, then the family patterns. A rule belongs to InControl if its name
-//       starts with "InControl_", and to Assembly-CSharp otherwise (all of the port's rules). Errors (stale or drifted rules, markers left in a repaired method, a bad
-//       stack) fail with exit code 1 and nothing written. For Assembly-CSharp, then the platform pass
-//       (Platform.cs), which takes Steamworks out; the written assembly is read again and must name Steamworks
-//       nowhere. Then the shape passes (StructBits.cs, Typing.cs, Delegates.cs, ArrayStores.cs) and the compile
-//       gate (Gate.cs) with the gate list, if one is given.
-//   RecoveredRepairs platform <in.dll> <out.dll>
-//       The platform pass alone, with the same check (for tests).
-//   RecoveredRepairs refs <dll> <assembly name> [<out.tsv>]
-//       Where the assembly names the other one (SteamRefs.cs).
+//   RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>] [options]
+//       The rules for that assembly, then the family patterns, then the pack's passes, then the shape passes
+//       (StructBits.cs, Typing.cs, Delegates.cs, ArrayStores.cs) and the compile gate (Gate.cs) with the gate list,
+//       if one is given. Errors (stale or drifted rules, markers left in a repaired method, a bad stack, a pass that
+//       failed) fail with exit code 1 and nothing written. Options:
+//         --rules <prefix>        the rules whose names start with it; "*" is every rule, and "-" none
+//         --rules-except <prefix> with --rules *: leave out the rules whose names start with it (repeatable)
+//         --pass <class>          a pass of the pack's, run after the engine (repeatable, in order); see Pass below
+//         --forbid <assembly>     the written assembly is read again and must name it nowhere (repeatable)
+//         --forbid-native <prefix> and must have no P/Invoke into a native module starting with it (repeatable)
+//   RecoveredRepairs pass <class> <in.dll> <out.dll> [--forbid ...] [--forbid-native ...]
+//       One pass alone, with the same check (for a pack's tests).
+//   RecoveredRepairs refs <dll> <assembly name> [<out.tsv>] [--native <prefix>]...
+//       Where the assembly names the other one (AssemblyRefs.cs).
 //   RecoveredRepairs bind <dll> <assembly name> <dir>
 //       Whether the dll's references into that assembly all resolve against the one in <dir> (Bind.cs).
 //   RecoveredRepairs closure <dir> <assembly name>...
 //       The named assemblies of the folder and what they reference, transitively (build.py --rewind-output).
 //   RecoveredRepairs gaps <dll> <out.txt>
 //       Every method with Rewind markers left: name, tab, marker count.
+//   RecoveredRepairs gate <assembly name> <in.dll> <out.dll> <gate list>
+//       The compile gate alone (for tests).
+//
+// A pass is a static class compiled in from the pack with
+//     public static int Run(ModuleDefinition module, List<string> log, List<string> errors)
+// that returns its site count, adds a line to log for each change and to errors for each failure. Any error fails the
+// run, and nothing is written.
 static class RecoveredRepairs
 {
-    static Func<string, bool> RulesFor(string assembly)
+    // Positional arguments, and the --name value options (each may repeat).
+    class Args
     {
-        if (assembly == "InControl") return n => n.StartsWith("InControl_");
-        return n => !n.StartsWith("InControl_");
+        public readonly List<string> Positional = new List<string>();
+        public readonly Dictionary<string, List<string>> Options = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        public string Error;
+
+        public Args(string[] args, params string[] known)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (!args[i].StartsWith("--")) { Positional.Add(args[i]); continue; }
+                string name = args[i].Substring(2);
+                if (!known.Contains(name)) { Error = "unknown option " + args[i]; return; }
+                if (i + 1 >= args.Length) { Error = args[i] + " needs a value"; return; }
+                List<string> values;
+                if (!Options.TryGetValue(name, out values)) Options[name] = values = new List<string>();
+                values.Add(args[++i]);
+            }
+        }
+
+        public string[] All(string name)
+        {
+            List<string> values;
+            return Options.TryGetValue(name, out values) ? values.ToArray() : new string[0];
+        }
     }
 
-    // The platform pass on the module; false (with the errors printed) if it failed.
-    static bool PlatformPass(ModuleDefinition module, string assembly)
+    static Func<string, bool> RulesFor(Args a)
     {
-        var lines = new System.Collections.Generic.List<string>();
-        var errors = new System.Collections.Generic.List<string>();
-        SteamRefs.Report before = SteamRefs.Find(module, Platform.Steam, false);
-        int sites = Platform.Run(module, lines, errors);
-        foreach (string l in lines) Console.WriteLine(l);
-        foreach (string err in errors) Console.WriteLine("ERROR " + err);
-        Console.WriteLine(assembly + ": platform pass, " + sites + " sites; before it, " + before.Summary(Platform.Steam));
-        return errors.Count == 0;
+        string[] rules = a.All("rules");
+        string[] except = a.All("rules-except");
+        string rule = rules.Length == 0 ? "*" : rules[0];
+        if (rule == "-") return n => false;
+        if (rule == "*") return n => !except.Any(p => n.StartsWith(p));
+        return n => n.StartsWith(rule);
     }
 
-    // Writes the module, then reads it back: with the platform pass run, nothing in it may name Steamworks, including
-    // its type and assembly reference tables (which in memory are still the input's).
-    static bool WriteChecked(ModuleDefinition module, string path, bool platform)
+    delegate int PassRun(ModuleDefinition module, List<string> log, List<string> errors);
+
+    static PassRun FindPass(string name)
+    {
+        Type type = typeof(RecoveredRepairs).Assembly.GetType(name);
+        if (type == null) return null;
+        var run = type.GetMethod("Run", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public |
+                                        System.Reflection.BindingFlags.NonPublic,
+                                 null, new[] { typeof(ModuleDefinition), typeof(List<string>), typeof(List<string>) }, null);
+        if (run == null || run.ReturnType != typeof(int)) return null;
+        return (PassRun)Delegate.CreateDelegate(typeof(PassRun), run);
+    }
+
+    // The pack's passes on the module, in order; false (with the errors printed) if one failed or doesn't exist.
+    static bool Passes(ModuleDefinition module, string assembly, string[] passes, string[] forbid, string[] native)
+    {
+        if (passes.Length == 0) return true;
+        foreach (string f in forbid)
+            Console.WriteLine(assembly + ": before the passes, " + AssemblyRefs.Find(module, f, native, false).Summary(f));
+        foreach (string name in passes)
+        {
+            PassRun run = FindPass(name);
+            if (run == null)
+            {
+                Console.WriteLine("ERROR no pass " + name + " (a static class with `int Run(ModuleDefinition, List<string>, List<string>)`)");
+                return false;
+            }
+            var lines = new List<string>();
+            var errors = new List<string>();
+            int sites = run(module, lines, errors);
+            foreach (string l in lines) Console.WriteLine(l);
+            foreach (string err in errors) Console.WriteLine("ERROR " + err);
+            Console.WriteLine(assembly + ": pass " + name + ", " + sites + " sites");
+            if (errors.Count > 0) return false;
+        }
+        return true;
+    }
+
+    // Writes the module, then reads it back: nothing in it may name a forbidden assembly, including its type and
+    // assembly reference tables (which in memory are still the input's).
+    static bool WriteChecked(ModuleDefinition module, string path, string[] forbid, string[] native)
     {
         module.Write(path);
-        if (!platform) return true;
-        SteamRefs.Report left = SteamRefs.Find(Read(path), Platform.Steam);
-        Console.WriteLine("written: " + left.Summary(Platform.Steam));
-        if (left.Total == 0) return true;
-        foreach (string o in left.Other) Console.WriteLine("ERROR still names " + Platform.Steam + ": " + o);
-        foreach (string m in left.Sites.Keys) Console.WriteLine("ERROR still names " + Platform.Steam + ": " + m);
-        File.Delete(path);
-        return false;
+        if (forbid.Length == 0) return true;
+        ModuleDefinition written = Read(path);
+        bool ok = true;
+        foreach (string f in forbid)
+        {
+            AssemblyRefs.Report left = AssemblyRefs.Find(written, f, native);
+            Console.WriteLine("written: " + left.Summary(f));
+            if (left.Total == 0) continue;
+            foreach (string o in left.Other) Console.WriteLine("ERROR still names " + f + ": " + o);
+            foreach (string m in left.Sites.Keys) Console.WriteLine("ERROR still names " + f + ": " + m);
+            ok = false;
+        }
+        if (!ok) File.Delete(path);
+        return ok;
     }
 
     static ModuleDefinition Read(string path)
@@ -70,8 +144,18 @@ static class RecoveredRepairs
         return ModuleDefinition.ReadModule(path, read);
     }
 
-    static int Main(string[] args)
+    const string Usage = "usage: RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>] [--rules <prefix>|*|-] " +
+        "[--rules-except <prefix>] [--pass <class>] [--forbid <assembly>] [--forbid-native <prefix>] | pass <class> <in.dll> <out.dll> " +
+        "[--forbid ...] [--forbid-native ...] | gaps <dll> <out.txt> | refs <dll> <assembly name> [<out.tsv>] [--native <prefix>] | " +
+        "bind <dll> <assembly name> <dir> | closure <dir> <assembly name>... | gate <assembly name> <in.dll> <out.dll> <gate list>";
+
+    static int Main(string[] argv)
     {
+        var a = new Args(argv, "rules", "rules-except", "pass", "forbid", "forbid-native", "native");
+        if (a.Error != null) { Console.WriteLine(a.Error); Console.WriteLine(Usage); return 2; }
+        string[] args = a.Positional.ToArray();
+        string[] forbid = a.All("forbid");
+        string[] forbidNative = a.All("forbid-native");
         if (args.Length == 3 && args[0] == "gaps")
         {
             ModuleDefinition module = Read(args[1]);
@@ -88,9 +172,9 @@ static class RecoveredRepairs
             // The named assemblies of the folder and every assembly they reference, transitively: one name per line,
             // "missing <name>" for a reference the folder doesn't hold. Only the folder's own <name>.dll files are read.
             string dir = Path.GetFullPath(args[1]);
-            var seen = new System.Collections.Generic.SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-            var missing = new System.Collections.Generic.SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-            var pending = new System.Collections.Generic.Stack<string>(args.Skip(2));
+            var seen = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            var missing = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pending = new Stack<string>(args.Skip(2));
             while (pending.Count > 0)
             {
                 string name = pending.Pop();
@@ -106,24 +190,23 @@ static class RecoveredRepairs
         }
         if ((args.Length == 3 || args.Length == 4) && args[0] == "refs")
         {
-            SteamRefs.Report r = SteamRefs.Find(Read(args[1]), args[2]);
+            AssemblyRefs.Report r = AssemblyRefs.Find(Read(args[1]), args[2], a.All("native"));
             Console.WriteLine(r.Summary(args[2]));
-            if (args.Length == 4) SteamRefs.Write(r, args[3]);
+            if (args.Length == 4) AssemblyRefs.Write(r, args[3]);
             return 0;
         }
         if (args.Length == 4 && args[0] == "bind") return Bind.Run(args[1], args[2], args[3]);
-        if (args.Length == 3 && args[0] == "platform")
+        if (args.Length == 4 && args[0] == "pass")
         {
-            ModuleDefinition module = Read(args[1]);
-            if (!PlatformPass(module, module.Assembly.Name.Name)) return 1;
-            return WriteChecked(module, args[2], true) ? 0 : 1;
+            ModuleDefinition module = Read(args[2]);
+            if (!Passes(module, module.Assembly.Name.Name, new[] { args[1] }, forbid, forbidNative)) return 1;
+            return WriteChecked(module, args[3], forbid, forbidNative) ? 0 : 1;
         }
-        // The compile gate alone, for tests: gate <assembly name> <in.dll> <out.dll> <gate list>.
         if (args.Length == 5 && args[0] == "gate")
         {
             ModuleDefinition module = Read(args[2]);
-            var lines = new System.Collections.Generic.List<string>();
-            var errors = new System.Collections.Generic.List<string>();
+            var lines = new List<string>();
+            var errors = new List<string>();
             int gated = Gate.Run(module, args[1], args[4], lines, errors);
             foreach (string l in lines) Console.WriteLine(l);
             foreach (string err in errors) Console.WriteLine("ERROR " + err);
@@ -136,9 +219,9 @@ static class RecoveredRepairs
         {
             ModuleDefinition module = Read(args[2]);
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            // RADICAL_REPAIRS_PIN=1: also take rules without hashes and print the hashes to paste in (the port's --pin).
+            // RADICAL_REPAIRS_PIN=1: also take rules without hashes and print the hashes to paste in (the engine's pin mode).
             bool pin = Environment.GetEnvironmentVariable("RADICAL_REPAIRS_PIN") == "1";
-            Engine engine = Engine.Run(module, pin ? Mode.Pin : Mode.Strict, RulesFor(args[1]), true);
+            Engine engine = Engine.Run(module, pin ? Mode.Pin : Mode.Strict, RulesFor(a), true);
             foreach (string p in engine.Pins) Console.WriteLine("PIN " + p);
             foreach (string w in engine.Warnings) Console.WriteLine("WARNING " + w);
             foreach (string e in engine.Errors) Console.WriteLine("ERROR " + e);
@@ -148,13 +231,11 @@ static class RecoveredRepairs
                     Console.WriteLine("  " + f.Key + ": " + f.Value.Removed + " markers in " + f.Value.Methods + " finished methods");
             Console.WriteLine(args[1] + ": " + engine.RuleCount + " rules, " + engine.SiteCount + " sites, " + engine.Errors.Count + " errors, " + watch.ElapsedMilliseconds + " ms");
             if (engine.Errors.Count > 0 || (engine.Pins.Count > 0 && !pin)) return 1;
-            // Steam out of the game's code, after the engine (its rules' hashes see Rewind's IL) and before the shape
-            // passes (which then don't meet the stubbed Steam code).
-            bool platform = args[1] == Platform.GameAssembly;
-            if (platform && !PlatformPass(module, args[1])) return 1;
-            // Shapes of Rewind's output that the port's 2018.2 pipeline never met (InControl and Steamworks
-            // were replaced there), after the engine so its hashes see Rewind's IL.
-            var lines = new System.Collections.Generic.List<string>();
+            // The pack's passes, after the engine (its rules' hashes see Rewind's IL) and before the shape passes
+            // (which then don't meet the code a pass took out).
+            if (!Passes(module, args[1], a.All("pass"), forbid, forbidNative)) return 1;
+            // Shapes of Rewind's output, after the engine so its hashes see Rewind's IL.
+            var lines = new List<string>();
             int structBits = StructBits.Run(module, lines);
             foreach (string l in lines) Console.WriteLine(l);
             Console.WriteLine(args[1] + ": struct-bits pattern, " + structBits + " sites");
@@ -175,15 +256,15 @@ static class RecoveredRepairs
             foreach (string l in lines) Console.WriteLine(l);
             Console.WriteLine(args[1] + ": struct-array-store pattern, " + stores + " sites");
             lines.Clear();
-            var gateErrors = new System.Collections.Generic.List<string>();
+            var gateErrors = new List<string>();
             int gated = Gate.Run(module, args[1], args.Length == 5 ? args[4] : null, lines, gateErrors);
             foreach (string l in lines) Console.WriteLine(l);
             foreach (string err in gateErrors) Console.WriteLine("ERROR " + err);
             Console.WriteLine(args[1] + ": compile gate, " + gated + " methods");
             if (gateErrors.Count > 0) return 1;
-            return WriteChecked(module, args[3], platform) ? 0 : 1;
+            return WriteChecked(module, args[3], forbid, forbidNative) ? 0 : 1;
         }
-        Console.WriteLine("usage: RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>] | platform <in.dll> <out.dll> | gaps <dll> <out.txt> | refs <dll> <assembly name> [<out.tsv>] | bind <dll> <assembly name> <dir> | closure <dir> <assembly name>...");
+        Console.WriteLine(Usage);
         return 2;
     }
 }
