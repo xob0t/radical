@@ -156,18 +156,44 @@ static void* managed_main(void*)
     return NULL;
 }
 
+extern "C" SceUID __real_sceKernelCreateThread(const char* name, SceKernelThreadEntry entry, int initPriority,
+                                               int stackSize, SceUInt attr, int cpuAffinityMask,
+                                               const SceKernelThreadOptParam* option);
+
+static int probe_entry(SceSize, void*)
+{
+    return 0;
+}
+
+// What the kernel answers to thread creation with and without the VM attribute (0x04000000) and at a few stack sizes,
+// logged before the managed thread is made, so a refusal on a console shows its code.
+static void probe_thread_creation()
+{
+    const SceUInt attrs[] = {0, 0x04000000U};
+    const int stacks[] = {64 * 1024, 4 * 1024 * 1024};
+    for (SceUInt attr : attrs)
+        for (int stack : stacks)
+        {
+            SceUID uid = __real_sceKernelCreateThread("radical_probe", probe_entry, 0x10000100, stack, attr, 0, NULL);
+            logf("HOST thread probe: attr 0x%08x stack %d KiB -> 0x%08x", (unsigned)attr, stack / 1024, (unsigned)uid);
+            if (uid >= 0)
+                sceKernelDeleteThread(uid);
+        }
+}
+
 int main(int argc, char* argv[])
 {
     rt_log_open();
     logf("HOST radical il2cpp-vita test host, Unity 6000.0.60f1 libil2cpp, built " __DATE__ " " __TIME__);
+    probe_thread_creation();
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
     pthread_t thread;
-    if (pthread_create(&thread, &attr, managed_main, NULL) != 0)
+    if (int err = pthread_create(&thread, &attr, managed_main, NULL))
     {
-        logf("HOST pthread_create failed");
+        logf("HOST pthread_create failed: %d", err);
         rt_log_close();
         sceKernelExitProcess(1);
         return 1;
