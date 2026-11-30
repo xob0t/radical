@@ -2,8 +2,6 @@
 # the method by its full managed name (Namespace.Type::name(ParamTypes), as the gap lists spell it).
 # A C++ error that resolves to a method not listed here stops the build and prints the line to add. Add one only
 # after reading why its recovered IL doesn't compile; remove it when a repair makes it compile.
-Assembly-CSharp	com.twissgreen.unity.SteamManager::DownloadJustMe(String,Int32)	# C2440
-Assembly-CSharp	com.twissgreen.unity.SteamManager::DownloadTop10(String,Int32)	# C2440
 InControl	InControl.Internal.RingBuffer`1::Dequeue()	# C2338
 InControl	InControl.NativeDeviceProfiles.EightBitdoSN30ProWindowsNativeProfile::Define()	# C2664
 InControl	InControl.NativeInputDeviceManager::Update(UInt64,Single)	# C2664
@@ -16,5 +14,3 @@ InControl	InControl.XInputDeviceManager::Destroy()	# C2664
 InControl	InControl.XInputDeviceManager::StopWorker()	# C2664
 InControl	InControl.XInputDeviceManager::Update(UInt64,Single)	# C2664
 InControl	XInputDotNetPure.GamePad::GetState(PlayerIndex)	# C2664
-Steamworks	Steamworks.CallbackDispatcher::RunFrame(Boolean)	# C2440
-Steamworks	Steamworks.Callback`1::OnRunCallback(IntPtr)	# C2440

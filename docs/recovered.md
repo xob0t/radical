@@ -2,21 +2,33 @@
 
 The Vita can't run T2D's shipped x64 `GameAssembly.dll`, so the Vita build must compile the game's code from IL that Rewind recovers from that binary. The plan's verification step (`docs/plan.md`, "Managed code") builds the same recovered IL for Windows, runs it under Radical with the user's own game data, and compares it with the shipped binary on the same input. Recovery bugs then show up on PC. This page covers the pipeline, the gaps, what the comparison found, and what's left for the Vita.
 
-Measured on 2026-11-29 from main at e5ffd81. T2D is Steam build 24040403 (Unity 6000.0.60f1). Rewind is the T2D port's fork at 39afe89 with its 6000.0.60f1 signature library.
+Measured on 2026-11-29 from main at e5ffd81; the Steam removal (below) on 2026-11-30 from main at 3054922. T2D is Steam build 24040403 (Unity 6000.0.60f1). Rewind is the T2D port's fork at 39afe89 with its 6000.0.60f1 signature library.
 
-## Blocker: Steam on this PC
+## Steam
 
-**Neither build gets past frame 0 on this PC right now, and the cause is the environment, not Radical.**
+The recovered builds don't use Steam. On every target, PC and the Vita, the repair stage's platform pass (below) takes every Steamworks call out of the game's code. The game then starts without Steam and never loads `steam_api64.dll`, and Steamworks.dll isn't built. The shipped `GameAssembly.dll` still calls the real Steam, and serves only as the reference.
 
-- The game folder's `Plugins/x86_64/steam_api64.dll` was replaced on 2026-11-29 at 14:11 by the RUNE Steam emulator. It is 981 KB and its Authenticode check gives `HashMismatch`, next to `steam_emu.ini` ("RUNE"). Valve's own DLL sits beside it as `steam_api64.rne` and `steam_api64 - Copy.dll` (300 KB, signature `Valid`, Valve Corp.).
-- AGENTS.md forbids Steam emulation, and that includes running through a `--plugins` override. So nothing may run the game on this PC until the installed DLL is Valve's again.
-  - `radical.exe` checks the installed `steam_api64.dll` and any override before it loads anything (WinVerifyTrust; the signer must be O=Valve Corp.). If either fails, it refuses with exit 1.
-  - `tools/recovered/compare.py` makes the same checks before its runs.
-  - The frame-0 results below come from one comparison made earlier, through a `--plugins` folder holding Valve's DLL, before that rule was written down. They aren't repeated.
-- With Valve's DLL, `SteamAPI_InitFlat` fails with `ConnectToGlobalUser failed` (checked directly with ctypes from `work/steamcheck`). The Steam client is running, and its active user is the app's `LastOwner`. So the game logs `SteamAPI_Init() failed` and calls `Application.Quit` in `SteamManager.Awake`, as Unity's player would. `--ignore-quit` isn't used to get past it (AGENTS.md).
-- Someone needs to restore Valve's DLL (Steam: Verify integrity of game files) and get Steam's client connection working again, for example by restarting Steam. After that, the title screen, the level-1 script and `run_levels.py` can run on both builds with the tools here. Until then, the comparison covers start-up and frame 0 only.
+Owning the game is still required:
+- `build.py`'s recover stage refuses to read the game unless two checks pass:
+  - The game's installed `Plugins/x86_64/steam_api64.dll` must pass `radical.exe --check-steam-api`, which uses WinVerifyTrust and needs the signer O=Valve Corp. Only exit 0 together with radical.exe's own pass line (`<file>: valid, signed by O=Valve Corp.`) counts. Any other output, a timeout (60 s) or a launch error is a refusal.
+  - `GameAssembly.dll` and `global-metadata.dat` must be Steam build 24040403's, by SHA-256, the pair the T2D port's `doctor.py` uses.
+  - Rewind then gets exactly those two files (`decompile <GameAssembly.dll> --metadata <global-metadata.dat>`), never the folder. Given a folder, Rewind searches it: the binary by ABI rank and then path length, the metadata by shortest path (`GameInput.FromDirectory`), so a stale copy elsewhere in the install could be read instead. The stage also checks Rewind's `binary:` and `metadata:` log lines name the checked files.
+- `radical.exe` checks the installed DLL itself before it loads anything (AGENTS.md).
+- Neither check can be switched off.
 
-The level runs in `docs/coverage.md` can't be repeated on this PC either until this is fixed.
+### Runs on this PC (2026-11-30)
+
+Valve's `steam_api64.dll` is back in the game folder: its Authenticode status is `Valid`, the signer is Valve Corp., and `radical.exe --check-steam-api` passes it. On 2026-11-29 it had been replaced by the RUNE Steam emulator. That copy is still in the folder under another name with its `steam_emu.ini`, and nothing loads either. With that DLL in place:
+
+- `build.py` without `--rewind-output` passes the ownership check ("Steam build 24040403, with Valve's steam_api64.dll"). Rewind reads exactly the checked `GameAssembly.dll` and `global-metadata.dat`, as its log says. It writes Assembly-CSharp and InControl byte-identical to the port's `work/recover/assemblies`, with the same gap counts, and the built `global-metadata.dat` is identical too.
+- The recovered x64 build runs under Radical (`RADICAL_WINDOW=hidden RADICAL_AUDIO=null RADICAL_FIXED_DT=1`, no `--plugins`) and exits 0. `Main.main()` runs and no SteamManager is made, but **the game never draws or ticks**. Every shot is black: the title at frames 60, 300 and 599, and `t2d-level1-pause.txt` at frames 600, 1500 and 3099. The cause is gap 9 below:
+  - InControl's set-up throws in `UnityMain.OnEnable` (`NativeInputDeviceManager`'s constructor, `__store4(__frame(), 0)`).
+  - So `InputManager` is never set up, and `UnityMain.FixedUpdate` throws a NullReferenceException in `JoinButtonWasPressedOnListener` on every frame: 600 of 600 frames, and 3,100 of 3,100.
+  - This is Rewind's recovered IL. Neither the Steam removal nor this PR's fixes caused it.
+- `run_levels.py make-save --game-assembly ... --il2cpp-data ...` works: the game's own `SaveStats.saveStats` writes the save. Level 0 run the same way exits 0 but never reaches the level: the same two exceptions, 3,526 times in all. The other 18 levels weren't run, because they would all stall the same way.
+- The high-score table and the options menu's achievement list can't be checked until the game draws.
+
+The shipped build still needs Steam's client connection (`SteamAPI_Init` failed with `ConnectToGlobalUser failed` on 2026-11-29). It wasn't run again for these runs, and `--ignore-quit` isn't used to get past it (AGENTS.md). The level runs in `docs/coverage.md` weren't repeated.
 
 ## Pipeline
 
@@ -24,9 +36,9 @@ The level runs in `docs/coverage.md` can't be repeated on this PC either until t
 
 | Stage | What it does |
 | --- | --- |
-| `recover` | Rewind (`rewind.exe decompile <game> -o work/recovered/rewind --no-source --signatures <port's 60f1 library>`). With `--rewind-output <dir>` it copies an existing output instead. The port's `work/recover/assemblies` is that output, made from the same game files, Rewind build and library (`t2d-recover.txt` stamps it), and is what these figures use. |
-| `repair` | The port's repair engine (`Engine`, `Edit`, `IL`, `Support`, `Expr`, `KnownBits`, `Patterns`) and all of its rules, plus this repo's rules (`tools/recovered/rules`) and shape passes (`tools/recovered/repairs`). They are compiled with the .NET Framework's csc against Cecil 0.10.0-beta6, as the port does. Our driver (`RecoveredRepairs.cs`) runs the engine on Rewind's IL as Rewind wrote it and writes the result **without the 2018.2 retargeting, fold-back or platform passes**: Radical keeps Unity 6's engine and class libraries, InControl and Steam. Output: `work/recovered/il`, plus the gap lists. |
-| `link` | UnityLinker 6000.0.60f1 on Assembly-CSharp, InControl and Steamworks as root assemblies. It links against the IL2CPP Windows player's own engine modules (`Variations/il2cpp/Managed`) and `unityaot-win32`, with `--rule-set=Minimal --core-action=link`. Rewind's own mscorlib and engine modules are not used. It keeps 42 assemblies, the same set the game ships minus `UnityEngine.dll` and `__Generated.dll`. |
+| `recover` | First the ownership check (see "Steam"): no Valve-signed `steam_api64.dll`, or a different game build, and the stage stops before Rewind reads anything. Then Rewind on the two checked files (`rewind.exe decompile <game>/GameAssembly.dll --metadata <data>/il2cpp_data/Metadata/global-metadata.dat -o work/recovered/rewind --no-source --signatures <port's 60f1 library>`). With `--rewind-output <dir>` it copies an existing output instead and doesn't read the game. That folder may not be in the game install. Only Assembly-CSharp, InControl and the assemblies they reference, transitively (`RecoveredRepairs closure`), are copied, 15 of the port's 44, each resolved inside the folder. The port's `work/recover/assemblies` is that output, made from the same game files, Rewind build and library (`t2d-recover.txt` stamps it). |
+| `repair` | The port's repair engine (`Engine`, `Edit`, `IL`, `Support`, `Expr`, `KnownBits`, `Patterns`) and all of its rules, plus this repo's rules (`tools/recovered/rules`), the platform pass and the shape passes (`tools/recovered/repairs`). They are compiled with the .NET Framework's csc against Cecil 0.10.0-beta6, as the port does. Our driver (`RecoveredRepairs.cs`) runs the engine on Rewind's IL as Rewind wrote it. On Assembly-CSharp it then runs the platform pass, which takes Steamworks out (below). It reads the written assembly back, and that assembly must name Steamworks nowhere. It doesn't run the port's 2018.2 retargeting, its InControl replacement or its fold-back passes: Radical keeps Unity 6's engine and class libraries, and InControl. Steamworks isn't repaired or built. Output: `work/recovered/il`, plus the gap lists. |
+| `link` | UnityLinker 6000.0.60f1 on Assembly-CSharp and InControl as root assemblies. Steamworks.dll is neither a root nor on the search path, so a reference left to it would stop the link. It links against the IL2CPP Windows player's own engine modules (`Variations/il2cpp/Managed`) and `unityaot-win32`, with `--rule-set=Minimal --core-action=link`. Rewind's own mscorlib and engine modules are not used. It keeps 41 assemblies: the set the game ships minus `UnityEngine.dll`, `__Generated.dll` and `Steamworks.dll`. |
 | `il2cpp` | `il2cpp.exe --convert-to-cpp --compile-cpp`, WindowsDesktop x64 or x86, with null checks and array bounds checks on and incremental GC at 3 ms (T2D's settings). It compiles with the installed MSVC 14.44 (VS 2022 Build Tools) through IL2CPP's own Bee build. Release configuration by default, `--config Master` for ReleasePlus (T2D's). If the C++ compiler rejects a method, the stage resolves each error to exactly one managed method (`cpp_errors.py`, below) and gates it, but only if the checked-in `tools/recovered/gate.txt` names it. Then it runs repair, link and il2cpp again. |
 | `package` | `work/recovered-build/<arch>`: `GameAssembly.dll`, the PDB, `baselib.dll` (the player's, byte-identical to the game's), `Data/il2cpp_data/{Metadata,Resources}`, `build-info.json` (hashes, gap counts) and `radical-manifest.txt`. The manifest holds the SHA-256 of the DLL and of its `global-metadata.dat`, and `radical.exe` checks both before loading the DLL. |
 
@@ -55,34 +67,29 @@ python -I -m unittest discover -s tools/recovered/tests      # the checks below,
 
 Methods with a Rewind marker left after each step. A marker method throws `NotSupportedException` when it reaches the marker. A gated method throws on entry, because its recovered IL doesn't compile.
 
-| Assembly | Rewind | After the port's rules and patterns | Now, markers + gated |
-| --- | ---: | ---: | ---: |
-| Assembly-CSharp | 163 methods, 1,050 markers | 10 methods, 163 markers | 4 + 2 |
-| InControl | 183 methods, 933 markers | 112 methods, 836 markers (patterns only) | 87 (638 markers) + 12 |
-| Steamworks | 52 methods, 224 markers | 52 methods, 224 markers | 44 (137 markers) + 2 |
+| Assembly | Rewind | After the port's rules and patterns | Before the Steam removal, markers + gated | Now, markers + gated |
+| --- | ---: | ---: | ---: | ---: |
+| Assembly-CSharp | 163 methods, 1,050 markers | 10 methods, 163 markers | 4 + 2 | 3 (135 markers) + 0 |
+| InControl | 183 methods, 933 markers | 112 methods, 836 markers (patterns only) | 87 (638 markers) + 12 | 87 (638 markers) + 12 |
+| Steamworks | 52 methods, 224 markers | 52 methods, 224 markers | 44 (137 markers) + 2 | not built |
 
-The port's rules apply to this Rewind output unchanged: 71 rules, 434 sites, no drift errors. Its family patterns finish 86 methods in Assembly-CSharp and 71 in InControl. The port never repaired InControl or Steamworks, because its Vita build replaces both, and Rewind leaves both full of gaps.
+The port's rules apply to this Rewind output unchanged: 71 rules, 429 sites, no drift errors. The count was 434 before this repo's two Steam rules were retired. Its family patterns finish 86 methods in Assembly-CSharp and 71 in InControl. The port never repaired InControl or Steamworks, because its Vita build replaces both, and Rewind leaves both full of gaps.
+
+In Assembly-CSharp the platform pass took `SteamManager.DownloadTop10` and `DownloadJustMe` off the gate, because they are stubs now. It also removed `UnityMain.dlcSteamFound`'s one marker. Three methods still have markers: `SaveStats.saveStats` (119), `Runtime.eq` (9) and `HighscoreTable.draw` (7). All seven of `draw`'s markers sit in its leaderboard branch, which runs only with `STEAM_BUILD`.
 
 What this repo adds:
 
+- **The platform pass** (`tools/recovered/repairs/Platform.cs`, adapted from the port's `PlatformRules.cs` and `PlatformPasses.cs`; see "The platform pass" below).
 - **Shape passes** (`tools/recovered/repairs`, naming no game method; each logs every site):
   - `StructBits.cs`: an 8-byte two-field struct shifted and narrowed as an integer becomes reads of its two fields. 8 sites.
   - `Typing.cs`:
-    - an inlined `typeof(T)` (`InternalBoxEnum(typeof(T), …) + 32`, then `GetType()`) becomes `ldtoken T; Type.GetTypeFromHandle`. 25 sites.
+    - an inlined `typeof(T)` (`InternalBoxEnum(typeof(T), …) + 32`, then `GetType()`) becomes `ldtoken T; Type.GetTypeFromHandle`. 19 sites, all in InControl. There were 25 before the Steam removal took out SteamManager's code and Steamworks.
     - an inlined `this.GetType()`, which Rewind recovers as a `RuntimeFieldInfo::GetParentType` callvirt. 2 sites.
     - the cast that a narrower-typed local needs (Rewind issue 24's shape). 1 site.
-  - `Delegates.cs`: an inlined `new D(target, method)`, written as stores to `Delegate`'s fields (with x64 addresses in `extra_arg`), becomes `newobj D(target, ldftn)`. 5 sites.
+  - `Delegates.cs`: an inlined `new D(target, method)`, written as stores to `Delegate`'s fields (with x64 addresses in `extra_arg`), becomes `newobj D(target, ldftn)`. 5 sites before the Steam removal, all in `SteamManager.OnEnable`, which is now a stub, so the pass finds none in this game.
   - `ArrayStores.cs`: `__ArraySetAt(arr, i, __frame())` after a struct is built into a local becomes `stelem`. 97 sites, in InControl's key table.
   - `Gate.cs`: the compile gate.
-- **Rules** (`tools/recovered/rules`, in the port's style, pinned by hash, written from the native code read with `tools/recovered/disasm.py`):
-  - `SteamManager.cs`:
-    - `Awake`: `RestartAppIfNecessary`, `BIsSubscribedApp`, and `Packsize.Test`'s typeofs.
-    - `OnEnable`: `SetWarningMessageHook`.
-  - `Steamworks.cs`:
-    - `InitEx`: `AllocHGlobal`, `SteamInternal_SteamAPI_Init` and `FreeHGlobal`.
-    - `UTF8StringHandle`: its constructor and `ReleaseHandle`.
-    - `PtrToStringUTF8`.
-    - the `ByValArray(50)` marshaling of `RemoteStorageEnumerateUserSubscribedFilesResult_t`.
+- **Rules** (`tools/recovered/rules`, in the port's style, pinned by hash, written from the native code read with `tools/recovered/disasm.py`). The Steam rules are retired. `SteamManager.cs` covered `Awake` and `OnEnable`. `Steamworks.cs` covered `InitEx`, `UTF8StringHandle`, `PtrToStringUTF8` and the `ByValArray(50)` marshaling that `Packsize.Test` checks. They existed only to make the real Steam work, and now the platform pass stubs those methods or leaves them out of the build. Git history keeps them.
   - `InControl.cs`:
     - `InputDevice` ctor: `Guid.NewGuid()`.
     - `InputManager.SetupInternal`: `AsReadOnly()` twice.
@@ -91,12 +98,57 @@ What this repo adds:
     - `InputDeviceProfile.CreateInstanceOfType(string)`: a silent wrong callee.
     - the device managers: six `List<T>.Add` calls.
 
+### The platform pass
+
+`tools/recovered/repairs/Platform.cs` runs on Assembly-CSharp after the port's engine, whose rule hashes see Rewind's IL, and before the shape passes. Its rules are data written in the game's own names, as in the port. Each rule must match as written, or the pass fails and writes nothing. These all fail it:
+- a rule that matches nothing (`NO MATCH`);
+- a named stub whose full signature isn't exactly one method of its type (an overload is left alone);
+- a run of instructions found 0 times or more than once;
+- a sequence whose branch goes the other way: from the constant, the code that follows must reach the rule's continuation, and must not reach it with the opposite value;
+- a call found a different number of times than expected;
+- a branch into a replaced run;
+- a bad stack in a changed method (the port's `StackCheck`).
+
+So a different release of the game stops the build instead of building wrong.
+
+| Kind | Target | Becomes | Sites |
+| --- | --- | --- | ---: |
+| Stub (defaults) | `SteamManager`: every method of it and of its 4 closures, but not its constructors | `Awake` never calls `SteamAPI.InitEx` or `RestartAppIfNecessary` and never quits. `Update`, `OnEnable`, `OnDestroy` and the leaderboard methods return defaults. `getInstance()` returns null | 21 |
+| | `System.Void Utils::setSteamDeck()`, `System.Boolean UnityMain::dlcSteamFound(System.Int32)` (no callers), by full signature | defaults | 2 |
+| Sequence | `UnityMain.Start`: `SteamManager.getInstance().m_bInitialized`, followed by `ldc.i4.0; ceq; brtrue` | `true`: `Main.main()` runs without waiting for Steam, and no SteamManager is made. The pass checks that true falls through to `call Main::main()` and false branches past it | 1 |
+| | `Utils.initUtils`: `STEAM_BUILD = true` | `false` | 1 |
+| | `Utils.initUtils`: `STEAM_DECK = ISteamUtils.IsSteamRunningOnSteamDeck()` (inlined) | `false` | 1 |
+| Default | `SteamUserStats.SetAchievement` and `StoreStats` (`Achievements.unlock`, `Platform.awardTrophy`, `mapTrophiesAndAward`) | arguments popped, `false` | 3 + 3 |
+| | `SteamUserStats.SetStat` (`Game.storyModeCompleted`, `Platform.sendEventTotalKills`, `sendEventCompleteGame`) | arguments popped, `false` | 5 |
+| Forward | `Utils.systemLanguageSteam` | `Utils.systemLanguageStandalone()` (`Application.systemLanguage`), which it fell back to without Steam. Radical's `Application.systemLanguage` is the user's: on PC their UI language (`GetUserDefaultUILanguage`), on the Vita the system language (`sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_LANG)`), mapped to Unity's `SystemLanguage` (`runtime/core/language.cpp`, tested by `radical_language_test`). It used to be English always | 1 |
+| Constructor store | `SteamManager`'s static constructor: `_pendingFinds`, `_pendingUploads`, `_pendingDownloads` (`List<CallResult<T>>`) | not set | 3 |
+| Prune | what still names Steamworks and nothing uses: 7 SteamManager fields, `LeaderboardState.Handle`, the 4 closures' `cr` fields and `b__0` callbacks, `OnGameOverlayActivated`, `OnUserStatsReceived`, the `MonoPInvokeCallback(typeof(SteamAPIWarningMessageHook_t))` on `SteamAPIDebugTextHook`, and the stubbed bodies' unused locals, which become `object` | removed | 19, plus locals |
+
+After the pass, nothing in the module may name the Steamworks assembly: no instruction operand, signature, field, local, attribute or type reference. Attribute arguments are searched at any depth: a `typeof`, a `Type[]` or `object[]`, and a value boxed in an `object` parameter. The pass drops the assembly reference. The driver checks again on the assembly it wrote, because Cecil keeps a read module's type reference table until it writes. `RecoveredRepairs refs <dll> Steamworks` (`SteamRefs.cs`, adapted from the port's `Inventory.cs`) counts the references:
+
+| Assembly-CSharp | Steamworks members | Instruction sites | Methods | Other references (fields, locals, signatures, attributes, type refs) |
+| --- | ---: | ---: | ---: | ---: |
+| Rewind's output | 109 | 173 | 25 | 87 |
+| After the port's engine | 109 | 173 | 25 | 58, not counting the type reference table |
+| After the platform pass, as written | 0 | 0 | 0 | 0 |
+
+The port's inventory counts 75 members at 123 sites in 23 methods, because it matches only a member's declaring type. This count also includes every operand whose signature names a Steamworks type anywhere, such as `List<CallResult<T>>::Add` and the `ldftn` of a closure that takes a Steamworks parameter.
+
+With the pass, the linked set holds no Steamworks.dll. The built `GameAssembly.dll`, its `global-metadata.dat` and the generated C++ hold no `steam_api` or `Steamworks` string. The DLL imports only system DLLs and `baselib.dll`.
+
+`STEAM_BUILD` is false. The port made the same choice, and it gives the game's plain PC build:
+- `HighscoreTable` shows the local scores. With `true` it would ask SteamManager for leaderboards that never answer. The "- STEAM" mode and `leaderboardRange` are reachable only with `STEAM_BUILD` or `EPIC_BUILD`, and so are `draw`'s seven leaderboard markers.
+- `MainMenu.showOptions` lists the game's own achievements. It hides them when `CONSOLE_BUILD`, `STEAM_BUILD` or `EPIC_BUILD` is set.
+- `Achievements.unlock` records the achievement in the save, as before, and shows the game's own banner and sound. On Steam it leaves that to Steam's overlay.
+
+`STEAM_DECK` is false, so there are no Steam Deck glyphs. The other switches keep the game's own logic: the console ones (from `Application.platform`), `FULL_SCREEN`, `NO_EXIT`, `VIBRATION_BUILD` and `CIRCLE_ENTER`. `Utils.setSteamBuild`, which sets `STEAM_BUILD = true`, has no caller and is left alone.
+
+Unlike the port, the pass doesn't stub `EpicManager`, `GalaxyManager`, `PlayerPrefsX` or the console DLC loaders. They don't touch Steam, and nothing calls them. It doesn't need the port's `Achievements.unlock` cut either: after the port's repairs, `StoreStats` there is a plain call, which the Default rule covers.
+
 ### The compile gate
 
-The 16 gated methods are these:
+The gate now holds 12 methods. Four left it with the Steam removal: `SteamManager.DownloadTop10`, `SteamManager.DownloadJustMe`, `CallbackDispatcher.RunFrame` and `Callback<T>.OnRunCallback`. The 12 are these:
 
-- **Assembly-CSharp:** `SteamManager.DownloadTop10` and `DownloadJustMe`.
-- **Steamworks:** `CallbackDispatcher.RunFrame` and `Callback<T>.OnRunCallback`.
 - **InControl:**
   - `XInputDeviceManager.Update`, `StopWorker` and `Destroy`;
   - `GamePad.GetState`;
@@ -123,17 +175,13 @@ How the gate decides:
 
 These are on paths the game runs, so on PC they matter where they didn't for the port:
 
-- **Every frame once Steam is up:** `CallbackDispatcher.RunFrame` (gated), through `SteamAPI.RunCallbacks` in `SteamManager.Update`. Steam callbacks (the overlay pause, stats) never arrive.
-- **The high-score table with Steam (`STEAM_BUILD` is true on PC):**
-  - `HighscoreTable.draw`'s 7 leaderboard-row markers;
-  - `SteamManager.FindLeaderboard`, `UploadScore`, `DownloadTop10` and `DownloadJustMe`. The last two are gated.
 - **Start-up, every run:** InControl's set-up path, on which the recovered build now stops (below). The keyboard provider's table is repaired.
 - **Every frame, depending on the devices:**
   - `UnityInputDevice.ReadRaw*` (gated), the Unity-joystick path;
   - `XInputDeviceManager.Update` and `GamePad.GetState` (gated), the XInput path;
   - `NativeInputDeviceManager.Update` (gated), InControl's native path.
 
-Off the game's paths, as the port found: `SaveStats.saveStats` (119 markers, the Xbox and UWP writers), `Runtime.eq`'s Decimal path (9), and `UnityMain.dlcSteamFound` (1, never called).
+Off the game's paths, as the port found: `SaveStats.saveStats` (119 markers, the Xbox and UWP writers) and `Runtime.eq`'s Decimal path (9). Since the Steam removal, `HighscoreTable.draw`'s leaderboard branch (7) is off them too.
 
 ## Comparison tooling
 
@@ -165,15 +213,15 @@ Off the game's paths, as the port found: `SaveStats.saveStats` (119 markers, the
 
 ## Divergences found
 
-Only frames -1 and 0 can be compared on this PC (see the blocker). Results from `compare.py run --name f0 --frames 60`:
+Only frames -1 and 0 were compared, through a `--plugins` folder before that was ruled out; the shipped build still needs Steam's client connection (see "Runs on this PC"). Results from `compare.py run --name f0 --frames 60`:
 
 | # | Where | What | Class | Status |
 | --- | --- | --- | --- | --- |
 | 1 | Start-up: InControl's `InputManager` initializer | `InputDevice`'s constructor hits `__frame()`, the lost stack address of an inlined `Guid.NewGuid()`, so every InControl type fails to initialize | Rewind gap | Rule |
 | 2 | `SteamManager` initializer | the local typed `OrdinalCaseSensitiveComparer` that `StringComparer.Ordinal` is stored into doesn't compile, so the whole class is unusable and the game never starts | Rewind error (issue 24's shape) | Narrow-store pass |
-| 3 | `SteamManager.Awake`, `OnEnable` | P/Invokes lost (`RestartAppIfNecessary`, `BIsSubscribedApp`, `SetWarningMessageHook`), inlined delegates and typeofs | Rewind gaps | Rules, typeof and delegate passes |
-| 4 | `SteamAPI.InitEx`, `UTF8StringHandle`, `PtrToStringUTF8` | `Marshal.AllocHGlobal` and `FreeHGlobal` compiled to kernel32 imports (`GlobalAlloc`, `GlobalFree`; Rewind prints their import-name RVAs), the lost `SteamInternal_SteamAPI_Init` P/Invoke, `ReadByte` and `Copy` inlined | Rewind gaps | Rules |
-| 5 | `Packsize.Test` in `SteamManager.Awake` | The recovered build logs "Packsize Test returned false". `RemoteStorageEnumerateUserSubscribedFilesResult_t` lost `[MarshalAs(ByValArray, SizeConst = 50)]` on two fields: IL2CPP keeps no FieldMarshal in its metadata, so `Marshal.SizeOf` falls short of the 616 Packsize.Test expects. Every Steam callback struct with a fixed array or a `ByValTStr` is marshaled wrong the same way | Rewind error (metadata loss) | Rule for this struct. The general fix, from the metadata's native sizes, belongs in Rewind |
+| 3 | `SteamManager.Awake`, `OnEnable` | P/Invokes lost (`RestartAppIfNecessary`, `BIsSubscribedApp`, `SetWarningMessageHook`), inlined delegates and typeofs | Rewind gaps | Was rules, typeof and delegate passes; now a stub (platform pass) |
+| 4 | `SteamAPI.InitEx`, `UTF8StringHandle`, `PtrToStringUTF8` | `Marshal.AllocHGlobal` and `FreeHGlobal` compiled to kernel32 imports (`GlobalAlloc`, `GlobalFree`; Rewind prints their import-name RVAs), the lost `SteamInternal_SteamAPI_Init` P/Invoke, `ReadByte` and `Copy` inlined | Rewind gaps | Was rules; Steamworks isn't built now |
+| 5 | `Packsize.Test` in `SteamManager.Awake` | The recovered build logs "Packsize Test returned false". `RemoteStorageEnumerateUserSubscribedFilesResult_t` lost `[MarshalAs(ByValArray, SizeConst = 50)]` on two fields: IL2CPP keeps no FieldMarshal in its metadata, so `Marshal.SizeOf` falls short of the 616 Packsize.Test expects. Every Steam callback struct with a fixed array or a `ByValTStr` is marshaled wrong the same way | Rewind error (metadata loss) | Was a rule for this struct; now `Awake` is a stub and Steamworks isn't built. The general fix, from the metadata's native sizes, still belongs in Rewind |
 | 6 | `InputDeviceProfile.CreateInstanceOfType(string)` | IL2CPP compiles `Type.GetType(string)` into `il2cpp_codegen_get_type`, and Rewind recovered that as a call to the method itself. Silent, no marker | Rewind error | Rule |
 | 7 | `InputDeviceProfile.Define`, `IsHidden` | `this.GetType()` recovered as a virtual `RuntimeFieldInfo.GetParentType(bool)` on an undefined value | Rewind error | Pass |
 | 8 | InControl device managers | `List<T>.Add` shared code (0x180066270) not identified | Rewind gap | Rules |
@@ -182,10 +230,16 @@ Only frames -1 and 0 can be compared on this PC (see the blocker). Results from 
 Where the comparison stands:
 
 - The shipped build makes 453 icalls at start-up. The recovered build matches the first 18 (InControl reading `Application.unityVersion` in `SetupInternal`), then stops at #9. Its InControl set-up throws, and it makes no InControl calls after that.
-- Both builds then log `SteamAPI_Init() failed` and quit in frame 0.
+- Both builds then logged `SteamAPI_Init() failed` and quit in frame 0. That was before the Steam removal. The recovered build now makes no SteamManager.
 - The frame-0 draw commands match up to `Graphics.Internal_GetMaxDrawMeshInstanceCount`: the shipped build reaches `Graphics`' static constructor through InControl's code first.
 - Progress lines and both screenshots (frames 0 and 59) are identical.
 - No engine or nondeterminism divergence has shown up yet.
+- After the Steam removal the two builds part on purpose in `UnityMain.Start`:
+  - The shipped build makes SteamManager's GameObject, runs its `Awake` and `OnEnable` (the `GameObject`, `AddComponent` and `DontDestroyOnLoad` icalls) and waits for Steam.
+  - The recovered build goes straight to `Main.main()`.
+  - The high-score table and the options menu differ too (`STEAM_BUILD`).
+
+  `compare.py` will report the first of these as the divergence, so it needs to account for them before it can compare past start-up (next steps).
 
 ## Pointer size: x86
 
@@ -194,21 +248,21 @@ Where the comparison stands:
 What to expect on 32-bit:
 
 - Rewind's int64-for-native-int artifacts compile on x86, because IL2CPP's C++ widens `intptr_t`. The repaired IL has 3,913 `conv.i8`/`conv.u8` in Assembly-CSharp. It also has 36 `GetCachedPtr()` results compared with `ldc.i8 0`.
-- One x64 image address is still baked in as `ldc.i8`, in InControl. The delegate pass removed SteamManager's.
+- One x64 image address is still baked in as `ldc.i8`, in InControl. SteamManager's went with the delegate pass, and its code is a stub now anyway.
 - Struct offsets and sizes that Rewind computed for x64 (`__store8(t + 40L)` and similar in marker text) would be wrong on x86, but the repairs here compile them only where the rule binds a field.
 
 These need a 32-bit host or the Vita to test.
 
 ## Next steps
 
-1. **Restore Steam** (see the blocker), then run `compare.py` on the title screen, `t2d-level1-pause.txt` and `run_levels.py`'s levels. `run_levels.py` will need `--game-assembly` and `--il2cpp-data` passed through.
-2. **InControl's start-up path:**
+1. **InControl's set-up (gap 9) first**: until it works, the recovered build never ticks (see "Runs on this PC"). Then repeat the title, `t2d-level1-pause.txt` and `run_levels.py --game-assembly ... --il2cpp-data ...` across the 19 levels. Check that the options menu lists the achievements, the high-score table is local, and an unlock shows the game's banner.
+2. **Compare across the Steam difference.** Make `compare.py` account for the start-up divergence the Steam removal causes on purpose: SteamManager's GameObject and its calls in the shipped trace. One way is to compare from `Main.main()` on. The shipped build also needs Steam's client connection.
+3. **InControl's start-up path:**
    - `NativeInputDeviceManager`'s constructor (`Native.Init` with its options struct);
    - then `Update` and the device detection;
    - then the XInput and Unity-joystick managers.
 
    Re-run `compare.py` after each fix: the first divergence moves forward.
-3. **Steamworks.** Most remaining Steamworks gaps are one shape, `__call_indirect(__pinvoke(), CSteamAPIContext.GetSteamX(), ...)` inside `SteamX.Foo`, which is `NativeMethods.ISteamX_Foo(...)`. A pass keyed on Steamworks.NET's naming would clear them. `CallbackDispatcher.RunFrame` needs a rule.
 4. **Rewind issues to file:**
    - FieldMarshal recovery from the metadata's native sizes;
    - `il2cpp_codegen_get_type` as `Type.GetType`;
@@ -219,6 +273,5 @@ These need a 32-bit host or the Vita to test.
    - kernel32 import calls as `Marshal` methods.
 5. **For the Vita**, this pipeline is the template: the same `repair` output, linked for the Vita's IL2CPP target and compiled with vitasdk GCC. What blocks T2D's code there:
    - InControl and Steamworks as Rewind leaves them. The Vita plan runs InControl "as shipped", and that needs the repairs above.
-   - Steam calls the Vita can't make. They need the port's offline-store approach or stubs.
    - The x64 artifacts listed above.
    - libil2cpp on vitasdk itself (PR #9).

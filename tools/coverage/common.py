@@ -55,10 +55,15 @@ def child_env(**extra):
     return env
 
 
-def run_radical(exe, game, work, schemas, frames, env, timeout=1800):
-    """Runs radical.exe with an explicit --frames; returns its exit code."""
+def run_radical(exe, game, work, schemas, frames, env, timeout=1800, game_assembly=None, il2cpp_data=None):
+    """Runs radical.exe with an explicit --frames; returns its exit code. game_assembly and il2cpp_data (together)
+    run a build of the game's code from recovered IL (tools/recovered/build.py) instead of the game's own."""
     if int(frames) <= 0:
         raise ValueError("an explicit positive --frames is required")
+    if (game_assembly is None) != (il2cpp_data is None):
+        raise ValueError("--game-assembly and --il2cpp-data go together")
     cmd = [str(exe), "--game", str(game), "--frames", str(int(frames)), "--work", str(work), "--schemas", str(schemas)]
+    if game_assembly is not None:
+        cmd += ["--game-assembly", str(game_assembly), "--il2cpp-data", str(il2cpp_data)]
     with open(Path(work) / "stdout.txt", "w", encoding="utf-8", errors="replace") as out:
         return subprocess.run(cmd, env=env, stdout=out, stderr=subprocess.STDOUT, timeout=timeout).returncode

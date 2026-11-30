@@ -23,7 +23,9 @@ exited 0 from a positive --frames, both traces exist with at least one frame, an
 value the trace can't normalize (<unsupported:..>); a missing run, a failed child, an empty trace, a missing
 screenshot or such a frame makes the result inconclusive.
 
-Steam: the runs use real Steam through Valve's steam_api64.dll. Before running, the tool checks the game's
+Steam: the shipped run uses real Steam through Valve's steam_api64.dll. The recovered build has Steam taken out
+of the game's code (build.py's platform pass), so the two part on purpose in UnityMain.Start: the shipped one
+makes SteamManager and waits for Steam, the recovered one doesn't (docs/recovered.md). Before running, the tool checks the game's
 installed Plugins/x86_64/steam_api64.dll, always, and the one in --plugins if given: each must have Authenticode
 status Valid (PowerShell exiting 0) and a signer whose O= attribute is exactly "Valve Corp.". Otherwise it
 refuses: Radical does no Steam emulation (AGENTS.md), and radical.exe makes the same check itself.

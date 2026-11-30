@@ -20,6 +20,7 @@ target_link_libraries(radical_vita PRIVATE
   SceShaccCg_stub
   SceSysmodule_stub
   SceAppMgr_stub
+  SceAppUtil_stub
   # The whole of pthread: libstdc++'s std::thread checks for its weak symbols at run time
   # ("Enable multithreading to use std::thread") and a static link would leave them out.
   -Wl,--whole-archive pthread -Wl,--no-whole-archive

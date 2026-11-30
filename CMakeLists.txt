@@ -21,6 +21,7 @@ include(runtime/serialize/serialize.cmake OPTIONAL)
 # else references still get linked.
 add_library(radical_runtime OBJECT
   runtime/core/log.cpp
+  runtime/core/language.cpp
   runtime/core/object.cpp
   runtime/scripting/il2cpp_api.cpp
   runtime/scripting/managed.cpp
@@ -62,6 +63,13 @@ if(WIN32)
   target_link_libraries(radical PRIVATE radical_runtime wintrust crypt32 bcrypt)
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_options(radical PRIVATE -static -municode)
+  # Unit tests of pure engine code (ctest --test-dir build).
+  enable_testing()
+  add_executable(radical_language_test tests/core/language_test.cpp runtime/core/language.cpp)
+  target_include_directories(radical_language_test PRIVATE runtime)
+  target_compile_options(radical_language_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_language_test PRIVATE -static)
+  add_test(NAME language COMMAND radical_language_test)
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 elseif(VITA)

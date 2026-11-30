@@ -46,4 +46,8 @@ void display_modes(std::vector<DisplayMode>& modes, DisplayMode& current);
 // window frame). False when there's no such limit.
 bool window_client_limit(int& max_w, int& max_h);
 
+// The user's language as Unity's SystemLanguage (core/language.h), for Application.systemLanguage. PC: the user's
+// UI language (GetUserDefaultUILanguage). Vita: the system language (sceAppUtilSystemParamGetInt).
+int32_t system_language();
+
 }  // namespace radical::platform

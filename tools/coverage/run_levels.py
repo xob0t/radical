@@ -21,6 +21,9 @@ folder under <out>/<NN-slug>/ with a fresh copy of the save's sandbox; the game 
   python -I tools/coverage/run_levels.py --game "<T2D folder>" run [--levels 0,3,18] [--play-frames 7200]
   python -I tools/coverage/run_levels.py summary          # table from the last runs' results
 
+--game-assembly <dll> --il2cpp-data <dir> (with make-save and run) runs the build of the game's code from recovered
+IL (tools/recovered/build.py, docs/recovered.md) instead of the game's own GameAssembly.dll.
+
 Outputs (all under work/, never committed): <out>/<NN-slug>/run/{radical.log,icall-report.txt},
 <out>/<NN-slug>/render/shot-*.png, <out>/<NN-slug>/result.json and <out>/summary.md. --out must be
 inside the repo's work/ folder, and only folders this tool created (they carry common.MARKER) are
@@ -196,7 +199,8 @@ def level_script(pos, play_frames):
 
 def run_radical(args, work, frames, env):
     t0 = time.time()
-    rc = common.run_radical(args.exe, args.game, work, args.schemas, frames, env)
+    rc = common.run_radical(args.exe, args.game, work, args.schemas, frames, env,
+                            game_assembly=args.game_assembly, il2cpp_data=args.il2cpp_data)
     return rc, time.time() - t0
 
 
@@ -445,7 +449,14 @@ def main():
     ap.add_argument("--keep-wav", action="store_true")
     ap.add_argument("--shot-every", type=int, default=0,
                     help="screenshot every N frames of play (default: the fixed list of 10)")
+    ap.add_argument("--game-assembly", type=Path, help="with --il2cpp-data: run this GameAssembly.dll (the recovered "
+                    "build, work/recovered-build/x64/GameAssembly.dll) instead of the game's own")
+    ap.add_argument("--il2cpp-data", type=Path, help="the il2cpp_data folder built with --game-assembly")
     args = ap.parse_args()
+    if (args.game_assembly is None) != (args.il2cpp_data is None):
+        ap.error("--game-assembly and --il2cpp-data go together")
+    if args.game_assembly is not None:
+        args.game_assembly, args.il2cpp_data = args.game_assembly.resolve(), args.il2cpp_data.resolve()
     args.out = common.output_dir(args.out)
     args.exe = args.exe.resolve()
     args.schemas = args.schemas.resolve()
