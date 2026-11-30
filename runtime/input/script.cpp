@@ -10,6 +10,8 @@
 //   frame 200 button joystick1 0 down  joystick 1..16, button 0..19, down|up
 //                                      (Joystick1Button0 and JoystickButton0 work with down/up too)
 //   frame 210 connect joystick2 "Some Pad"   name a joystick (a scripted one connects on first use)
+//   frame -1 connect joystick1 "PS Vita"     a joystick there at start-up: named before the scene's Awake
+//                                            (frame -1 takes only connect)
 //   frame 300 mouse 100 200            mouse position, window pixels from the bottom left
 //   frame 300 mousedown 0 / mouseup 0  mouse buttons 0..6
 //   frame 300 scroll -1 [dx]           wheel notches (vertical, then optional horizontal)
@@ -260,8 +262,12 @@ bool parse(const std::string& path) {
         }
         if (tok.empty()) continue;
         int frame = 0;
-        if (tok.size() < 3 || tok[0] != "frame" || !parse_int(tok[1], 0, 1 << 30, frame)) {
+        if (tok.size() < 3 || tok[0] != "frame" || !parse_int(tok[1], -1, 1 << 30, frame)) {
             fail("expected 'frame <n> <verb> ...'");
+            continue;
+        }
+        if (frame == -1 && tok[2] != "connect") {
+            fail("frame -1 (start-up) takes only connect");
             continue;
         }
         std::vector<std::string> args(tok.begin() + 3, tok.end());

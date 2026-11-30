@@ -230,6 +230,39 @@ class Paths:
         self.csc = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 
 
+# --- the InControl mode of each stage's output ------------------------------------------------------
+
+# Each stage from repair on writes the --incontrol mode it built with next to its output, and each later stage checks
+# its input's stamp against its own --incontrol before it starts: `build.py package` alone after a build with
+# --incontrol recovered would otherwise label that build "replacement" in build-info.json.
+STAMP = "incontrol-mode.txt"
+
+
+def stamp_file(where):
+    return Path(where) / STAMP
+
+
+def write_stamp(where, mode):
+    stamp_file(where).write_text(mode + "\n", encoding="utf-8")
+
+
+def clear_stamp(where):
+    f = stamp_file(where)
+    if f.is_file():
+        f.unlink()
+
+
+def check_stamp(where, mode, stage, made_by):
+    """Exits unless the stamp in `where` says `mode`."""
+    f = stamp_file(where)
+    if not f.is_file():
+        sys.exit(f"{stage}: {where} has no {STAMP}: run the {made_by} stage first (with --incontrol {mode})")
+    got = f.read_text(encoding="utf-8").strip()
+    if got != mode:
+        sys.exit(f"{stage}: {where} was built with --incontrol {got}, not {mode}; run from {made_by} on with "
+                 f"--incontrol {mode}, or pass --incontrol {got}")
+
+
 # --- recover --------------------------------------------------------------------------------------
 
 def rewind_command(p, binary, metadata, out):
@@ -376,6 +409,7 @@ def stage_repair(p, a):
         # replacement (name and full signature), or the link would fail or bind wrong.
         run([exe, "bind", il / "Assembly-CSharp.dll", "InControl", il], out=p.root / "bind-InControl.log")
         log("  " + (p.root / "bind-InControl.log").read_text(encoding="utf-8").splitlines()[-1])
+    write_stamp(il, a.incontrol)
 
 
 def build_incontrol(p, out):
@@ -393,6 +427,9 @@ def build_incontrol(p, out):
 # --- link -----------------------------------------------------------------------------------------
 
 def stage_link(p, a):
+    check_stamp(p.il, a.incontrol, "link", "repair")
+    p.arch_dir.mkdir(parents=True, exist_ok=True)
+    clear_stamp(p.arch_dir)
     game = fresh(p.arch_dir / "input")
     for n in GAME_ASSEMBLIES:
         shutil.copy2(p.il / f"{n}.dll", game)
@@ -404,14 +441,17 @@ def stage_link(p, a):
             "--platform=WindowsDesktop", f"--architecture={a.arch}",
             f"--descriptor-directory={p.unity / 'il2cpp/LinkerDescriptors'}", "--strip-security", "--i18n=none"]
     run(cmd, out=p.arch_dir / "unitylinker.log")
+    write_stamp(p.arch_dir, a.incontrol)  # beside linked/, which holds only what UnityLinker wrote
     log(f"  {len(list(linked.glob('*.dll')))} assemblies in {linked}")
 
 
 # --- il2cpp ---------------------------------------------------------------------------------------
 
 def stage_il2cpp(p, a):
+    check_stamp(p.arch_dir, a.incontrol, "il2cpp", "link")
     out = inside_work(p.il2cpp_out)
     out.mkdir(parents=True, exist_ok=True)
+    clear_stamp(out)
     for sub in ("cpp", "Data", "symbols", "build"):
         if (out / sub).exists():
             shutil.rmtree(out / sub)
@@ -427,6 +467,7 @@ def stage_il2cpp(p, a):
     for attempt in range(1, 9):
         rc = run(cmd, cwd=out, env=env, out=p.arch_dir / "il2cpp.log", ok=None)
         if rc == 0:
+            write_stamp(out, a.incontrol)
             return
         # C++ the compiler rejects: resolve each error to exactly one managed method (cpp_errors.resolve), check
         # the checked-in gate list names it, gate it (Gate.cs), then repair, link and convert again. The compiler
@@ -464,6 +505,7 @@ def stage_il2cpp(p, a):
 # --- package --------------------------------------------------------------------------------------
 
 def stage_package(p, a):
+    check_stamp(p.il2cpp_out, a.incontrol, "package", "il2cpp")
     built = p.il2cpp_out / "build"
     dst = fresh(p.package)
     shutil.copy2(built / "GameAssembly.dll", dst)

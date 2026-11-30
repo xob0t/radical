@@ -24,15 +24,6 @@ namespace InControl
             }
         }
 
-        // Modifier keys, which a listener takes as keys of their own only when asked to
-        // (BindingListenOptions.IncludeModifiersAsFirstClassKeys).
-        static readonly HashSet<Key> Modifiers = new HashSet<Key>
-        {
-            Key.Shift, Key.Alt, Key.Command, Key.Control,
-            Key.LeftShift, Key.LeftAlt, Key.LeftCommand, Key.LeftControl,
-            Key.RightShift, Key.RightAlt, Key.RightCommand, Key.RightControl,
-        };
-
         static readonly Dictionary<Key, Entry> table = new Dictionary<Key, Entry>
         {
             { Key.None, new Entry("None", KeyCode.None) },
@@ -188,34 +179,6 @@ namespace InControl
             foreach (KeyCode code in entry.Codes)
                 if (Input.GetKey(code)) return true;
             return false;
-        }
-
-        // The key that went down since the last tick, for rebinding; None when there is none, and on the first tick asked
-        // (a key held when the listening started, such as the one that chose the menu item, doesn't count). By tick, not
-        // Input.GetKeyDown: the game updates its input from FixedUpdate, which runs zero or more times a frame. The
-        // combined modifiers (Shift, Alt, ...) are never offered: their left and right keys are.
-        static HashSet<Key> held = new HashSet<Key>();
-        static ulong heldTick;
-
-        public static Key PressedNow(ulong tick, bool modifiersAsKeys)
-        {
-            var now = new HashSet<Key>();
-            Key found = Key.None;
-            foreach (KeyValuePair<Key, Entry> pair in table)
-            {
-                Key key = pair.Key;
-                if (key == Key.None || key == Key.Shift || key == Key.Alt ||
-                    key == Key.Command || key == Key.Control)
-                    continue;
-                if (!modifiersAsKeys && Modifiers.Contains(key)) continue;
-                if (!IsHeld(key)) continue;
-                now.Add(key);
-                if (found == Key.None && !held.Contains(key)) found = key;
-            }
-            bool consecutive = heldTick + 1 == tick;
-            held = now;
-            heldTick = tick;
-            return consecutive ? found : Key.None;
         }
 
         // A one-key array, for the game's keyboard bindings (new Key[] { key }): repairs of the game's

@@ -6,7 +6,10 @@ signature. Synthetic assemblies only; no game file is read.
 
 A synthetic Lib (the shipped InControl's stand-in) and a Game built against it; then replacements of Lib, built
 separately under the same assembly name, that keep every member, drop one, change a return type, change a field's
-type, or turn a virtual into a non-virtual. Only the first binds. The Game's folder also holds the original Lib,
+type, turn a virtual into a non-virtual, make an instance method or field static, make a method internal or a field
+protected, seal the method the game overrides, or seal the class the game derives from. Only the first binds: Cecil
+resolves all but the first four, so the bind check must look at HasThis, the field opcodes, access and finality
+itself. The Game's folder also holds the original Lib,
 which must not be the one bound to (the build's il folder holds Rewind's InControl beside the replacement).
 
 Everything is written under work/tests/recovered/bind.
@@ -30,6 +33,10 @@ namespace L {
     public State thisState;
 #if FIELD
     public int lowerDeadZone;
+#elif STATICFIELD
+    public static float lowerDeadZone;
+#elif PROTECTEDFIELD
+    protected float lowerDeadZone;
 #else
     public float lowerDeadZone;
 #endif
@@ -39,14 +46,32 @@ namespace L {
     public float Value { get { return 0f; } }
 #endif
   }
+#if FINAL
+  public abstract class Root {
+    public virtual void Update() {}
+  }
+  public abstract class Set : Root {
+    protected Set() {}
+    public sealed override void Update() {}
+#else
+#if SEALED
+  public sealed class Set {
+    public Set() {}
+#else
   public abstract class Set {
     protected Set() {}
-#if NONVIRTUAL
+#endif
+#if NONVIRTUAL || SEALED
     public void Update() {}
 #else
     public virtual void Update() {}
 #endif
-#if !MISSING
+#endif
+#if STATICMETHOD
+    public static string Save() { return ""; }
+#elif INTERNAL
+    internal string Save() { return ""; }
+#elif !MISSING
     public string Save() { return ""; }
 #endif
     public static T Make<T>() where T : new() { return new T(); }
@@ -81,7 +106,8 @@ class BindCheck(unittest.TestCase):
         game.mkdir()
         cls.csc(game / "Lib.dll", cls.dir / "Lib.cs")
         cls.csc(game / "Game.dll", cls.dir / "Game.cs", f"-r:{game / 'Lib.dll'}")
-        for variant in ("same", "MISSING", "RETURN", "FIELD", "NONVIRTUAL"):
+        for variant in ("same", "MISSING", "RETURN", "FIELD", "NONVIRTUAL", "STATICMETHOD", "STATICFIELD", "INTERNAL",
+                        "PROTECTEDFIELD", "FINAL", "SEALED"):
             d = cls.dir / variant
             d.mkdir()
             cls.csc(d / "Lib.dll", cls.dir / "Lib.cs", *([] if variant == "same" else [f"-define:{variant}"]))
@@ -122,6 +148,36 @@ class BindCheck(unittest.TestCase):
         rc, out = self.bind("NONVIRTUAL")
         self.assertEqual(rc, 1, out)
         self.assertIn("UNRESOLVED override", out)
+
+    def test_instance_call_to_static_method(self):
+        rc, out = self.bind("STATICMETHOD")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED method System.String L.Set::Save() (the reference is instance", out)
+
+    def test_instance_field_made_static(self):
+        rc, out = self.bind("STATICFIELD")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED field System.Single L.Control::lowerDeadZone: ldfld on a static field", out)
+
+    def test_internal_method(self):
+        rc, out = self.bind("INTERNAL")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED method System.String L.Set::Save(): not accessible", out)
+
+    def test_protected_field_from_another_type(self):
+        rc, out = self.bind("PROTECTEDFIELD")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED field System.Single L.Control::lowerDeadZone: not accessible", out)
+
+    def test_final_override_target(self):
+        rc, out = self.bind("FINAL")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED override System.Void G.Actions::Update() (System.Void L.Set::Update() is final)", out)
+
+    def test_sealed_base(self):
+        rc, out = self.bind("SEALED")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED type G.Actions derives from the sealed L.Set", out)
 
 
 if __name__ == "__main__":

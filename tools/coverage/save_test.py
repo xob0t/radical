@@ -61,7 +61,11 @@ def script_a(achievements=False):
     f = taps(s, f, "Return", note="listen for Melee's key")
     f = taps(s, f + 60, "K", note="K")
     shot_rebound = f + 60
-    f = taps(s, f + 80, "DownArrow", 3, note="Controls' Back")
+    # The game listens again after a binding while the action has fewer than 4 (PlayerActions' OnBindingAdded), and a
+    # menu key then ends the listening with the error sound instead of moving the cursor (its OnBindingFound). With
+    # InControl's listeners (press, then release) that key is this Down; it doesn't move.
+    f = taps(s, f + 80, "DownArrow", note="end the listening")
+    f = taps(s, f + 40, "DownArrow", 3, note="Controls' Back")
     f = taps(s, f, "Return")
     f = taps(s, f + 60, "DownArrow", 2, note="Audio")
     f = taps(s, f, "Return")

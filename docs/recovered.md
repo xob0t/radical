@@ -28,7 +28,7 @@ Valve's `steam_api64.dll` is back in the game folder: its Authenticode status is
   - `save_test.py --game-assembly ... --il2cpp-data ...`: PASS. Run A rebinds Melee from V to K in Options → Controls, lowers the music and starts a story. The settings then hold `controllerKeyboard` in InControl's own format (13 actions, 15 bindings, Melee = K alone). Run B loads both files unchanged, draws the slider where A left it, and shows K for Melee in the Controls menu.
 - The options menu lists the game's own **Achievements**, and the **high-score table is local** (Arcade Mode and Infinite Mode, the game's default entries, no "- STEAM" mode). Both follow from `STEAM_BUILD` false.
 - Because of that extra Achievements item, the Options menu has one item more than the shipped Steam build's before Language, the Cheat Menu and Back. `run_levels.py` and `save_test.py` press Down once more for the recovered build (`--game-assembly`). Without that, the first level pass went into the language menu and played in French with no cheats.
-- **Not settled:** the Options and pause menus draw their items over the title (the first items of the Options list sit on the rows of later ones). The shipped build couldn't be run to compare (below), so it isn't known whether the game itself draws them so, or this is a Radical bug or a recovery bug.
+- The Options and pause menus used to draw their items over the title and over each other. That was a recovery bug, divergence 10 below: Rewind lost `_top + 16` on two of the three paths of `MainMenu.addFullScreenOption`'s inlined `String.Equals`. With the rule `MainMenuAddFullScreenOption` (`tools/recovered/rules/MainMenu.cs`) both menus lay their rows out one under the other.
 
 The shipped build still needs Steam's client connection. Run again on 2026-11-30 with the Steam client running, it still stops in `UnityMain.Start` (SteamManager made, `m_bInitialized` false), so `Main.main()` never runs. `--ignore-quit` isn't used to get past it (AGENTS.md). So the comparison above is against `docs/coverage.md`'s level runs of the shipped build from 2026-11-29, not a new run.
 
@@ -51,7 +51,7 @@ Toolchain choices:
 - **Release, not Master.** It's faster to iterate. Master adds LTCG. Neither was compared for behaviour.
 - Bee runs each compile through `cmd /c`, and this machine's AutoRun calls doskey. So il2cpp runs in a folder with a no-op `doskey.cmd`, and `NoDefaultCurrentDirectoryInExePath` is dropped, as the port's `build_sigtest.py` does.
 
-`--incontrol replacement|recovered` (default `replacement`) picks the InControl, and `build-info.json` records which.
+`--incontrol replacement|recovered` (default `replacement`) picks the InControl, and `build-info.json` records which. Each stage from `repair` on writes the mode next to its output (`incontrol-mode.txt` in `il`, in `<arch>-<config>` beside `linked`, and in `il2cpp`). Each later stage refuses an input built with the other mode, or with no stamp, so `build.py package` on its own can't relabel a legacy build as the replacement.
 
 Running it uses the new host options (`hosts/pc/main.cpp`), once the installed `steam_api64.dll` is Valve's:
 
@@ -77,7 +77,7 @@ Methods with a Rewind marker left after each step. A marker method throws `NotSu
 | InControl | 183 methods, 933 markers | 112 methods, 836 markers (patterns only) | 87 (638 markers) + 12 | 87 (638 markers) + 12 | replaced; 87 + 12 with `--incontrol recovered` |
 | Steamworks | 52 methods, 224 markers | 52 methods, 224 markers | 44 (137 markers) + 2 | not built | not built |
 
-The port's rules apply to this Rewind output unchanged: 71 rules, 429 sites, no drift errors. The count was 434 before this repo's two Steam rules were retired. Its family patterns finish 86 methods in Assembly-CSharp and 71 in InControl. The port never repaired InControl or Steamworks, because its Vita build replaces both, and Rewind leaves both full of gaps.
+The port's rules apply to this Rewind output unchanged: 71 rules, 429 sites, no drift errors. With this repo's `MainMenu.cs` rule the Assembly-CSharp run is 72 rules and 431 sites. The count was 434 before this repo's two Steam rules were retired. Its family patterns finish 86 methods in Assembly-CSharp and 71 in InControl. The port never repaired InControl or Steamworks, because its Vita build replaces both, and Rewind leaves both full of gaps.
 
 In Assembly-CSharp the platform pass took `SteamManager.DownloadTop10` and `DownloadJustMe` off the gate, because they are stubs now. It also removed `UnityMain.dlcSteamFound`'s one marker. Three methods still have markers: `SaveStats.saveStats` (119), `Runtime.eq` (9) and `HighscoreTable.draw` (7). All seven of `draw`'s markers sit in its leaderboard branch, which runs only with `STEAM_BUILD`.
 
@@ -94,6 +94,7 @@ What this repo adds:
   - `ArrayStores.cs`: `__ArraySetAt(arr, i, __frame())` after a struct is built into a local becomes `stelem`. 97 sites, in InControl's key table.
   - `Gate.cs`: the compile gate.
 - **Rules** (`tools/recovered/rules`, in the port's style, pinned by hash, written from the native code read with `tools/recovered/disasm.py`). The Steam rules are retired. `SteamManager.cs` covered `Awake` and `OnEnable`. `Steamworks.cs` covered `InitEx`, `UTF8StringHandle`, `PtrToStringUTF8` and the `ByValArray(50)` marshaling that `Packsize.Test` checks. They existed only to make the real Steam work, and now the platform pass stubs those methods or leaves them out of the build. Git history keeps them.
+  - `MainMenu.cs`: `MainMenu.addFullScreenOption`, a silent error (divergence 10). The native code (0x1804E7BF0) does `add ebx, 0x10` on all three exits of the inlined `String.Equals` of the display state against `StageDisplayState.NORMAL`: the same object (0x1804E7DB0), a null or a length mismatch (0x1804E7DA4), and the characters compared (0x1804E7D67). Rewind kept only the last. On the other two the row's y and the return value stayed 0, and `MainMenu.showOptions` and `Game.pause` placed every row after it from 0. The rule moves the store before the compare. A scan of all 31 `String.Equals` sites in the repaired Assembly-CSharp (an inlined `String.Equals` or `op_Equality` whose fast paths skip code between the slow path's flag store and the flag's test) finds no other one, so this is a rule rather than a shape pass. The port has no rule for this method.
   - `InControl.cs`:
     - `InputDevice` ctor: `Guid.NewGuid()`.
     - `InputManager.SetupInternal`: `AsReadOnly()` twice.
@@ -116,8 +117,12 @@ The port's version is renamed `T2DCompat.InControl_<Name>` and reached through a
 Changes from the port's version:
 - **Saved bindings use InControl's own format**: base64 of "BIND", version 2, and each action's name and bindings, read from Rewind's IL of `PlayerActionSet.SaveData`/`LoadData`, `PlayerAction.Save`/`Load`, `KeyCombo` and each binding source's `Save`/`Load`. The port wrote its own text format, so the controller strings in a PC save (`SettingsBlob.controllerKeyboard`, `controllerXB1`, ...) were lost there. Here they load, and a save the recovered build writes loads in the shipped one. Mouse and unknown-device bindings in a save are read, kept and written back, but read no value.
 - A device binding's `Name` is the control's name on the device the action reads, or the control type's name ("Action1") with no device, as in InControl's `DeviceBindingSource`. The game maps both to glyphs.
-- The PS Vita layout is chosen when joystick 1 is "PS Vita", as Radical's Vita names it, or when the platform is PSP2. Radical answers `WindowsPlayer` on every target, and Unity 6 has no PSP2.
-- Each PC trigger reads the larger of its own axis (8 or 9) and its half of the shared axis 2. Radical reads an axis the InputManager doesn't name as 0 where Unity throws, so the port's way of telling the two apart doesn't work here.
+- The PS Vita layout is chosen when joystick 1 is "PS Vita", as Radical's Vita names it, or when the platform is PSP2. Radical answers `WindowsPlayer` on every target, and Unity 6 has no PSP2. Radical publishes the pads there at start-up before the scene's first Awake (`input::init`), so `UnityMain.OnEnable`, which sets InControl up and adds the default bindings, already sees "PS Vita". `Pad.Vita` keeps its answer only once joystick 1 has a name. An empty list gives "not the PS Vita" for now and is asked again, so it can't fix the PC layout for good. An input script names a pad at start-up with `frame -1 connect joystick1 "PS Vita"`.
+- Each PC trigger reads its own axis, 8 or 9. T2D's InputManager names axes 0 to 7 per pad, so on the shared axis 2 the triggers cancel: LT and RT held together read 0, and a full LT stops Aim as RT rises. Radical answers `joystick <n> analog <a>` from the device when the InputManager doesn't name it (`input::get_axis`; Unity throws there). The shared axis is read only when axes 8 and 9 can't be.
+- As in InControl, the active device is the one whose controls had input (`HasInput`: any value after the dead zone) latest. On equal ticks the active one stays. Before any input the first pad is active, as in the port.
+- One `InputDevice` per pad slot. A pad that comes back is attached again as the same object, as InControl's XInput manager does, because the game finds a player by its device (`UnityMain.FindPlayerUsingJoystick`). A detached device's controls are cleared, so nothing stays held.
+- Rebinding follows InControl's listeners. Each one waits until nothing is held, then for a press, then for its release, and only then calls `OnBindingFound`. Keys go through InControl's `KeyCombo.Detect`; T2D sets `IncludeModifiersAsFirstClassKeys`, so a modifier binds alone. `OnBindingEnded` runs at the action's next update, so a callback that listens again still gets it.
+- `Load` reads the whole saved string before it changes any action. It refuses a key combination outside 0 to 8 keys, and an action or binding count below 0 or larger than the bytes left could hold, and then keeps the default bindings. Before, a `BIND` v2 string with `includeSize` -1 loaded and then threw `OverflowException` when the controls menu read the binding's name. `tools/recovered/tests/test_incontrol.py` has the fixtures.
 - The pad log is `RADICAL_INCONTROL_LOG=1`.
 
 Why the replacement and not repairs:
@@ -262,6 +267,7 @@ Only frames -1 and 0 were compared, through a `--plugins` folder before that was
 | 7 | `InputDeviceProfile.Define`, `IsHidden` | `this.GetType()` recovered as a virtual `RuntimeFieldInfo.GetParentType(bool)` on an undefined value | Rewind error | Pass |
 | 8 | InControl device managers | `List<T>.Add` shared code (0x180066270) not identified | Rewind gap | Rules |
 | 9 | `NativeInputDeviceManager`'s constructor | `__store4(__frame(), 0)`: the stack-built `NativeInputOptions` struct for the `Native.Init` P/Invoke | Rewind gap | InControl replaced (see "InControl"); open with `--incontrol recovered` |
+| 10 | `MainMenu.addFullScreenOption` | `_top + 16` kept only on the character-compare path of the inlined `String.Equals`. On the same-object and null/length paths the full-screen row sat at y 0 and 0 came back, so the Options and pause menus drew their rows over the title and each other. Silent, no marker | Rewind error (a computation MSVC duplicated into each exit of an inlined compare, kept on one) | Rule (`MainMenu.cs`) |
 
 Where the comparison stands:
 
@@ -295,7 +301,7 @@ These need a 32-bit host or the Vita to test.
 
 ## Next steps
 
-1. **The menus drawn over their titles** (see "Runs on this PC"): find out whether the shipped build draws the Options and pause menus the same way. That needs either the shipped build past Steam or a reading of the menus' layout code. Also check that an achievement unlock shows the game's banner.
+1. **Achievements:** check that an achievement unlock shows the game's banner. (The menus drawn over their titles were divergence 10, now fixed.)
 2. **Compare across the Steam difference.** Make `compare.py` account for the start-up divergence the Steam removal causes on purpose: SteamManager's GameObject and its calls in the shipped trace. One way is to compare from `Main.main()` on. The shipped build also needs Steam's client connection.
 3. **InControl:** the replacement makes `compare.py`'s icall traces part in frame -1 (InControl's own start-up calls). To compare past start-up, compare from `Main.main()` on (item 2), or leave out InControl's calls. Only with `--incontrol recovered`: its start-up path (gap 9, `Native.Init` with its options struct), then `Update` and the device detection, then the XInput and Unity-joystick managers.
 4. **Rewind issues to file:**

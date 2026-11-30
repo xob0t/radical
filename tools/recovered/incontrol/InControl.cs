@@ -24,8 +24,11 @@ using UnityEngine;
 //   InputDevice's controls, then updates every PlayerActionSet alive: each action's value is the largest of its
 //   bindings' (a device control's, or 1 for a key combination held), with its dead zone and state threshold.
 // - A set without a Device reads InputManager.ActiveDevice (the game's join listener); one with a Device reads it.
-// - Rebinding: ListenForBindingReplacing listens for the next control pressed (or key, by ListenOptions); the game's
-//   OnBindingFound, OnBindingAdded and OnBindingRejected run as InControl runs them.
+// - Rebinding: ListenForBindingReplacing listens as InControl's listeners do: nothing held, then a control (or key
+//   combination, KeyCombo.Detect) held, then its release gives the binding; the game's OnBindingFound,
+//   OnBindingAdded and OnBindingRejected run then, and OnBindingEnded at the action's next update.
+// - The active device is the one with the latest input (any value past its dead zone), and a pad that comes back is
+//   the same InputDevice object, its controls cleared while it was gone.
 // - Save and Load use InControl's own format (PlayerActionSet.SaveData: "BIND", version 2, each action's name and
 //   bindings; base64), read from Rewind's IL of InControl, so the bindings strings in a PC save load, and the other
 //   way round. Unlike the port, which wrote its own text format.
@@ -123,6 +126,10 @@ namespace InControl
         public float UpperDeadZone { get { return upperDeadZone; } set { upperDeadZone = Mathf.Clamp01(value); } }
         public float StateThreshold { get { return stateThreshold; } set { stateThreshold = Mathf.Clamp01(value); } }
 
+        // InControl's HasInput: any value at all after the dead zone, not only past the state threshold. A device with a
+        // control that has input is the one being used (InputDevice.Update, InputManager's active device).
+        internal bool HasInput { get { return enabled && ownerEnabled && Math.Abs(thisState.Value) > 1e-7f; } }
+
         void Prepare(ulong tick)
         {
             if (tick <= pendingTick) return;
@@ -149,16 +156,21 @@ namespace InControl
             return range <= 0f ? Math.Sign(value) : Math.Sign(value) * (magnitude - lowerDeadZone) / range;
         }
 
+        // As InControl's Commit: the first commit after ClearInputState makes the new state the last one too (no press
+        // or release edge) and always stamps the tick, even when every control is neutral; otherwise the tick is stamped
+        // when the state or the value differs from the last tick's.
         public void Commit()
         {
-            bool changed = thisState.State != nextState.State || Math.Abs(thisState.Value - nextState.Value) > 1e-7f;
             thisState = nextState;
             if (clearInputState)
             {
                 lastState = nextState;
+                UpdateTick = pendingTick;
                 clearInputState = false;
+                return;
             }
-            if (changed) UpdateTick = pendingTick;
+            if (thisState.State != lastState.State || Math.Abs(thisState.Value - lastState.Value) > 1e-7f)
+                UpdateTick = pendingTick;
         }
 
         public void CommitWithValue(float value, ulong tick)
@@ -216,6 +228,12 @@ namespace InControl
             return value;
         }
 
+        internal void Clear()
+        {
+            X = 0f;
+            Y = 0f;
+        }
+
         public static Vector2 Circular(float x, float y, float lower, float upper)
         {
             var raw = new Vector2(x, y);
@@ -238,7 +256,7 @@ namespace InControl
         readonly TwoAxisInputControl rightStick = new TwoAxisInputControl();
         internal readonly Pad.Reader Reader;
 
-        public string Name { get; private set; }
+        public string Name { get; internal set; }
         public InputDeviceStyle DeviceStyle { get; private set; }
         public bool IsAttached { get; internal set; }
         public ulong LastInputTick { get; private set; }
@@ -328,18 +346,33 @@ namespace InControl
                     default: value = Reader.Control(control.Target); break;
                 }
                 control.CommitWithValue(value, tick);
-                if (control.State) input = true;
+                if (control.HasInput) input = true;
             }
             if (input) LastInputTick = tick;
         }
 
-        // The control pressed this tick, for rebinding (InControl's DeviceBindingSourceListener): a button, a trigger
-        // or a stick direction past half way.
-        internal InputControl PressedNow()
+        // InControl's InputDevice.ClearInputState, when the pad goes: no control keeps the input it had last.
+        internal void ClearInputState()
+        {
+            leftStick.Clear();
+            rightStick.Clear();
+            foreach (InputControl control in controls.Values) control.ClearInputState();
+        }
+
+        // The first control held past half way, in the device's order, for rebinding (InControl's
+        // DeviceBindingSourceListener.ListenForControl); never a signed axis (LeftStickX ...), which the game doesn't
+        // offer. None when there is none.
+        internal InputControlType PressedControl()
         {
             foreach (InputControl control in controls.Values)
-                if (control.WasPressed && Math.Abs(control.Value) >= 0.5f && !Pad.IsAxisPair(control.Target)) return control;
-            return null;
+                if (!Pad.IsAxisPair(control.Target) && IsPressed(control)) return control.Target;
+            return InputControlType.None;
+        }
+
+        internal static bool IsPressed(InputControl control)
+        {
+            float value = control.Value;
+            return value < -0.5f || value > 0.5f;
         }
     }
 
@@ -452,6 +485,37 @@ namespace InControl
             return (Key)(int)((excludeData >> (index * 8)) & 0xFF);
         }
 
+        // InControl's KeyCombo.Detect, the keys held now, for a key listener. With modifiersAsKeys (T2D sets
+        // IncludeModifiersAsFirstClassKeys): the first of Left Shift ... Right Control held, alone (Left Control with
+        // Right Alt held is AltGr's pair: both), else the first other key held. Without: the combined Shift, Alt, Command
+        // and Control held, with the first other key held; modifiers alone are no combination.
+        public static KeyCombo Detect(bool modifiersAsKeys)
+        {
+            var combo = new KeyCombo();
+            if (modifiersAsKeys)
+            {
+                for (Key key = Key.LeftShift; key <= Key.RightControl; key++)
+                {
+                    if (!KeyTable.IsHeld(key)) continue;
+                    combo.AddInclude(key);
+                    if (key == Key.LeftControl && KeyTable.IsHeld(Key.RightAlt)) combo.AddInclude(Key.RightAlt);
+                    return combo;
+                }
+            }
+            else
+            {
+                for (Key key = Key.Shift; key <= Key.Control; key++)
+                    if (KeyTable.IsHeld(key)) combo.AddInclude(key);
+            }
+            for (Key key = Key.Escape; key <= Key.QuestionMark; key++)
+            {
+                if (!KeyTable.IsHeld(key)) continue;
+                combo.AddInclude(key);
+                return combo;
+            }
+            return new KeyCombo();
+        }
+
         public int IncludeCount { get { return includeSize; } }
         public int KeyCount { get { return includeSize; } }
 
@@ -531,15 +595,23 @@ namespace InControl
             writer.Write(excludeData);
         }
 
+        // A size outside 0-8 is refused: InControl never writes one, and a combination with one would throw later, where
+        // the game reads its keys or its name.
         internal void Load(BinaryReader reader, ushort dataFormatVersion)
         {
             if (dataFormatVersion != 1 && dataFormatVersion != 2)
                 throw new InvalidDataException("Unknown data format version: " + dataFormatVersion);
-            includeSize = reader.ReadInt32();
+            includeSize = Size(reader.ReadInt32(), "include");
             includeData = reader.ReadUInt64();
             if (dataFormatVersion == 1) return;
-            excludeSize = reader.ReadInt32();
+            excludeSize = Size(reader.ReadInt32(), "exclude");
             excludeData = reader.ReadUInt64();
+        }
+
+        static int Size(int size, string what)
+        {
+            if (size < 0 || size > 8) throw new InvalidDataException("A key combination's " + what + " size is " + size + ", not 0 to 8.");
+            return size;
         }
     }
 
@@ -552,6 +624,11 @@ namespace InControl
         public KeyBindingSource(params Key[] keys)
         {
             Control = new KeyCombo(keys);
+        }
+
+        public KeyBindingSource(KeyCombo keyCombo)
+        {
+            Control = keyCombo;
         }
 
         public override string Name { get { return Control.ToString(); } }
@@ -719,21 +796,29 @@ namespace InControl
             ListenForBindingReplacing(null);
         }
 
+        // As InControl: the listeners start over (each waits for nothing held, then a press, then its release).
         public void ListenForBindingReplacing(BindingSource binding)
         {
             Options.ReplaceBinding = binding;
             Owner.listenWithAction = this;
-            Owner.listenStartTick = InputManager.CurrentTick;
+            deviceListener.Reset();
+            keyListener.Reset();
         }
 
+        // As InControl: OnBindingEnded runs at the action's next update, not here, so a callback that listens again
+        // (the game's do) still gets it.
         public void StopListeningForBinding()
         {
             if (Owner.listenWithAction != this) return;
             Owner.listenWithAction = null;
-            BindingListenOptions options = Options;
-            if (options.OnBindingEnded != null) options.OnBindingEnded(this);
+            bindingEnded = true;
         }
 
+        readonly DeviceListener deviceListener = new DeviceListener();
+        readonly KeyListener keyListener = new KeyListener();
+        bool bindingEnded;
+
+        // InControl's PlayerAction.Update: the value from the bindings, the deferred OnBindingEnded, then the listeners.
         internal void Update(ulong tick, InputDevice device)
         {
             // While the set listens for a binding, its actions read nothing (InControl's PreventInputWhileListeningForBinding).
@@ -745,24 +830,98 @@ namespace InControl
                     if (Math.Abs(v) > Math.Abs(value)) value = v;
                 }
             CommitWithValue(value, tick);
+            if (bindingEnded)
+            {
+                bindingEnded = false;
+                BindingListenOptions options = Options;
+                if (options.OnBindingEnded != null) options.OnBindingEnded(this);
+            }
+            Detect(device);
         }
 
-        // A new binding while listening (InControl's PlayerAction.DetectBindings).
-        internal void Detect(InputDevice device)
+        // InControl's DeviceBindingSourceListener: phase 0 waits until no control is held past half way, phase 1 for one
+        // that is, phase 2 for that one's release, which gives the binding.
+        sealed class DeviceListener
         {
-            if (Owner.listenWithAction != this || InputManager.CurrentTick <= Owner.listenStartTick) return;
+            InputControlType found;
+            int phase;
+
+            public void Reset()
+            {
+                found = InputControlType.None;
+                phase = 0;
+            }
+
+            public BindingSource Listen(BindingListenOptions options, InputDevice device)
+            {
+                if (!options.IncludeControllers || device == null || device.IsNull) return null;
+                if (found != InputControlType.None && phase == 2)
+                {
+                    InputControl held = device.GetControl(found);
+                    if (held == null || !InputDevice.IsPressed(held))
+                    {
+                        var binding = new DeviceBindingSource(found);
+                        Reset();
+                        return binding;
+                    }
+                }
+                InputControlType now = device.PressedControl();
+                if (now == InputControlType.None)
+                {
+                    if (phase == 0) phase = 1;
+                }
+                else if (phase == 1)
+                {
+                    found = now;
+                    phase = 2;
+                }
+                return null;
+            }
+        }
+
+        // InControl's KeyBindingSourceListener: the same three phases over KeyCombo.Detect; the combination held when the
+        // press is seen is the one bound, once it is no longer held.
+        sealed class KeyListener
+        {
+            KeyCombo found;
+            int phase;
+
+            public void Reset()
+            {
+                found = new KeyCombo();
+                phase = 0;
+            }
+
+            public BindingSource Listen(BindingListenOptions options)
+            {
+                if (!options.IncludeKeys) return null;
+                if (found.IncludeCount > 0 && !found.IsPressed && phase == 2)
+                {
+                    var binding = new KeyBindingSource(found);
+                    Reset();
+                    return binding;
+                }
+                KeyCombo now = KeyCombo.Detect(options.IncludeModifiersAsFirstClassKeys);
+                if (now.IncludeCount == 0)
+                {
+                    if (phase == 0) phase = 1;
+                }
+                else if (phase == 1)
+                {
+                    found = now;
+                    phase = 2;
+                }
+                return null;
+            }
+        }
+
+        // A new binding while listening (InControl's PlayerAction.DetectBindings): the device listener first, then the
+        // keys, as InControl orders its listeners (its unknown-device and mouse listeners aren't here).
+        void Detect(InputDevice device)
+        {
+            if (Owner.listenWithAction != this) return;
             BindingListenOptions options = Options;
-            BindingSource found = null;
-            if (options.IncludeControllers && device != null && !device.IsNull)
-            {
-                InputControl control = device.PressedNow();
-                if (control != null) found = new DeviceBindingSource(control.Target);
-            }
-            if (found == null && options.IncludeKeys)
-            {
-                Key key = KeyTable.PressedNow(InputManager.CurrentTick, options.IncludeModifiersAsFirstClassKeys);
-                if (key != Key.None) found = new KeyBindingSource(key);
-            }
+            BindingSource found = deviceListener.Listen(options, device) ?? keyListener.Listen(options);
             if (found == null) return;
             if (options.OnBindingFound != null && !options.OnBindingFound(this, found)) return;
             if (HasBinding(found))
@@ -818,26 +977,69 @@ namespace InControl
             }
         }
 
-        // InControl's PlayerAction.Load: replaces the regular bindings.
-        internal void Load(BinaryReader reader, ushort dataFormatVersion)
+        // A saved action's bindings (SavedBindings.Parse) replace the regular ones.
+        internal void SetBindings(List<BindingSource> loaded)
         {
             ClearBindings();
-            int count = reader.ReadInt32();
-            for (int i = 0; i < count; i++)
+            foreach (BindingSource binding in loaded) AddBinding(binding);
+        }
+    }
+
+    // InControl's saved bindings (PlayerActionSet.SaveData and LoadData, PlayerAction.Save and Load), read whole before
+    // any action changes: base64 of "BIND", the format version (1 or 2), the number of actions, then each action's
+    // name, its number of bindings and each binding's type and data. Anything else throws (InvalidDataException,
+    // EndOfStreamException, FormatException): a count below 0 or larger than the bytes left could hold, an unknown
+    // binding type, a key combination of more than 8 keys (KeyCombo.Load). Nothing here touches Unity, so
+    // tools/recovered/tests/test_incontrol.py runs it on the .NET Framework.
+    internal static class SavedBindings
+    {
+        internal const uint Magic = 0x444E4942;  // "BIND"
+
+        internal static List<KeyValuePair<string, List<BindingSource>>> Parse(string data)
+        {
+            byte[] bytes = Convert.FromBase64String(data);
+            var actions = new List<KeyValuePair<string, List<BindingSource>>>();
+            using (var stream = new MemoryStream(bytes))
+            using (var reader = new BinaryReader(stream, Encoding.UTF8))
             {
-                var type = (BindingSourceType)reader.ReadInt32();
-                BindingSource binding;
-                switch (type)
+                if (reader.ReadUInt32() != Magic) throw new InvalidDataException("Unknown data format.");
+                ushort version = reader.ReadUInt16();
+                if (version < 1 || version > 2) throw new InvalidDataException("Unknown data format version: " + version);
+                // An action is at least its name's length byte and its binding count.
+                int count = Count(reader.ReadInt32(), stream, 5, "action");
+                for (int i = 0; i < count; i++)
                 {
-                    case BindingSourceType.DeviceBindingSource: binding = new DeviceBindingSource(); break;
-                    case BindingSourceType.KeyBindingSource: binding = new KeyBindingSource(); break;
-                    case BindingSourceType.MouseBindingSource:
-                    case BindingSourceType.UnknownDeviceBindingSource: binding = new UnreadBindingSource(type); break;
-                    default: throw new InvalidDataException("Don't know how to load BindingSourceType: " + type);
+                    string name = reader.ReadString();
+                    // A binding is at least its type and an int of data.
+                    int bindings = Count(reader.ReadInt32(), stream, 8, "binding");
+                    var list = new List<BindingSource>(bindings);
+                    for (int b = 0; b < bindings; b++)
+                    {
+                        var type = (BindingSourceType)reader.ReadInt32();
+                        BindingSource binding;
+                        switch (type)
+                        {
+                            case BindingSourceType.DeviceBindingSource: binding = new DeviceBindingSource(); break;
+                            case BindingSourceType.KeyBindingSource: binding = new KeyBindingSource(); break;
+                            case BindingSourceType.MouseBindingSource:
+                            case BindingSourceType.UnknownDeviceBindingSource: binding = new UnreadBindingSource(type); break;
+                            default: throw new InvalidDataException("Don't know how to load BindingSourceType: " + type);
+                        }
+                        binding.Load(reader, version);
+                        list.Add(binding);
+                    }
+                    actions.Add(new KeyValuePair<string, List<BindingSource>>(name, list));
                 }
-                binding.Load(reader, dataFormatVersion);
-                AddBinding(binding);
             }
+            return actions;
+        }
+
+        static int Count(int count, Stream stream, int leastBytes, string what)
+        {
+            long left = stream.Length - stream.Position;
+            if (count < 0 || count > left / leastBytes)
+                throw new InvalidDataException("The " + what + " count is " + count + ", more than the " + left + " bytes left hold.");
+            return count;
         }
     }
 
@@ -846,7 +1048,6 @@ namespace InControl
         readonly List<PlayerAction> actions = new List<PlayerAction>();
         PlayerAction[] actionsNow = new PlayerAction[0];
         internal PlayerAction listenWithAction;
-        internal ulong listenStartTick;
 
         public InputDevice Device { get; set; }
         public BindingListenOptions ListenOptions { get; set; }
@@ -926,30 +1127,27 @@ namespace InControl
         }
 
         // InControl's PlayerActionSet.Load and LoadData: each saved action, by name, gets its saved bindings; an action
-        // the data doesn't name keeps its own. Data it can't read (not base64, not "BIND" version 1 or 2, cut short)
-        // is logged, and the set gets its default bindings.
+        // the data doesn't name keeps its own. The whole of the data is read first (SavedBindings.Parse): data it can't
+        // read (not base64, not "BIND" version 1 or 2, cut short, a bad count or key combination) changes no action
+        // from it; it is logged, and the set gets its default bindings.
         public void Load(string data)
         {
             if (data == null) return;
+            List<KeyValuePair<string, List<BindingSource>>> saved;
             try
             {
-                using (var reader = new BinaryReader(new MemoryStream(Convert.FromBase64String(data))))
-                {
-                    if (reader.ReadUInt32() != 0x444E4942) throw new InvalidDataException("Unknown data format.");
-                    ushort version = reader.ReadUInt16();
-                    if (version < 1 || version > 2) throw new InvalidDataException("Unknown data format version: " + version);
-                    int count = reader.ReadInt32();
-                    for (int i = 0; i < count; i++)
-                    {
-                        PlayerAction action = this[reader.ReadString()];
-                        if (action != null) action.Load(reader, version);
-                    }
-                }
+                saved = SavedBindings.Parse(data);
             }
             catch (Exception e)
             {
                 Debug.LogError("[InControl] Provided state could not be loaded: " + e.Message);
                 Reset();
+                return;
+            }
+            foreach (KeyValuePair<string, List<BindingSource>> entry in saved)
+            {
+                PlayerAction action = this[entry.Key];
+                if (action != null) action.SetBindings(entry.Value);
             }
         }
 
@@ -969,8 +1167,6 @@ namespace InControl
                 action.Update(tick, device);
                 if (action.UpdateTick > UpdateTick) UpdateTick = action.UpdateTick;
             }
-            PlayerAction listening = listenWithAction;
-            if (listening != null) listening.Detect(device);
         }
     }
 
@@ -990,6 +1186,10 @@ namespace InControl
 
         static readonly List<PlayerActionSet> sets = new List<PlayerActionSet>();
         static readonly List<InputDevice> devices = new List<InputDevice>();
+        // One device per pad slot (Pad.Reader), made once and attached again when the pad comes back, as InControl's
+        // XInput manager keeps one device per slot: the game finds a player by its device object
+        // (UnityMain.FindPlayerUsingJoystick), so a reconnected pad must be the same object.
+        static readonly Dictionary<Pad.Reader, InputDevice> slotDevices = new Dictionary<Pad.Reader, InputDevice>();
         static InputDevice active = InputDevice.Null;
         static ulong tick;
         static bool setUp;
@@ -1034,18 +1234,16 @@ namespace InControl
             if (!setUp) SetupInternal();
             if (Time.realtimeSinceStartup >= nextScan) ScanDevices();
             tick++;
-            InputDevice latest = null;
+            foreach (InputDevice device in devices) device.Update(tick);
+            // InControl's UpdateActiveDevice: a device becomes the active one only with input later than the active
+            // one's (InputDevice.LastInputTick, from HasInput); on equal ticks the active one stays, and among the
+            // others the first in order wins. Before any input the first pad is active (the PS Vita's own, for its
+            // binding names), as the T2D port has it; InControl leaves the Null device active until then.
+            InputDevice was = active;
             foreach (InputDevice device in devices)
-            {
-                device.Update(tick);
-                if (device.LastInputTick == tick) latest = device;
-            }
-            if (latest == null && active.IsNull && devices.Count > 0) latest = devices[0];
-            if (latest != null && latest != active)
-            {
-                active = latest;
-                if (OnActiveDeviceChanged != null) OnActiveDeviceChanged(active);
-            }
+                if (device.LastInputTick > active.LastInputTick) active = device;
+            if (active.IsNull && devices.Count > 0) active = devices[0];
+            if (active != was && OnActiveDeviceChanged != null) OnActiveDeviceChanged(active);
             // A copy, as before, into a buffer kept from tick to tick (see PlayerActionSet.Update).
             int count = sets.Count;
             if (setsNow.Length < count) setsNow = new PlayerActionSet[count];
@@ -1091,17 +1289,27 @@ namespace InControl
             foreach (Pad.Reader reader in found)
             {
                 if (devices.Exists(d => d.Reader == reader)) continue;
-                var device = new InputDevice(reader.Name, reader.Style, reader) { IsAttached = true };
+                InputDevice device;
+                if (!slotDevices.TryGetValue(reader, out device))
+                {
+                    device = new InputDevice(reader.Name, reader.Style, reader);
+                    slotDevices[reader] = device;
+                }
+                device.Name = reader.Name;
+                device.IsAttached = true;
                 devices.Add(device);
                 Debug.Log("T2D_INPUT attached " + reader.Name + " (" + reader.Style + ")");
                 if (OnDeviceAttached != null) OnDeviceAttached(device);
             }
         }
 
+        // The device keeps no input from before it went (InputDevice.ClearInputState): it isn't updated while detached,
+        // and an action set that still names it reads it as neutral.
         static void Detach(InputDevice device)
         {
             devices.Remove(device);
             device.IsAttached = false;
+            device.ClearInputState();
             Debug.Log("T2D_INPUT detached " + device.Name);
             if (active == device) active = InputDevice.Null;
             if (OnDeviceDetached != null) OnDeviceDetached(device);

@@ -65,6 +65,8 @@ void apply(int number, const Gamepad& g) {
 
 }  // namespace
 
+void xinput_poll(int frame);
+
 void xinput_init() {
     const char* env = std::getenv("RADICAL_XINPUT");
     bool forced = env && std::strcmp(env, "1") == 0;
@@ -88,7 +90,11 @@ void xinput_init() {
             }
         }
     }
-    if (!g_get_state) RWARN("input", "no XInput DLL: gamepads are not read");
+    if (!g_get_state) {
+        RWARN("input", "no XInput DLL: gamepads are not read");
+        return;
+    }
+    xinput_poll(0);  // the pads there now are named before the game starts (input::init publishes them)
 }
 
 void xinput_poll(int frame) {

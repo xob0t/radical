@@ -19,10 +19,11 @@ using UnityEngine;
 // - Elsewhere (PC), each joystick that has a name, in the layout Unity's Windows player gives an XInput pad, which
 //   Radical's XInput pads have ("Controller (Xbox One For Windows)"): A, B, X, Y on buttons 0-3, the bumpers 4 and
 //   5, View 6, Menu 7, the stick clicks 8 and 9, the sticks and d-pad on the same axes as the PS Vita, the triggers
-//   on axes 8 and 9 and together on axis 2 (left positive, right negative). Each trigger reads the larger of the two,
-//   so it works whether or not the game's InputManager names axes 8 and 9 (Radical reads an axis it doesn't name as
-//   0; Unity throws, and such an axis isn't read). The device style is XboxOne, as InControl's native XInput
-//   profiles give an Xbox One pad on Windows.
+//   on axes 8 and 9 and together on axis 2 (left positive, right negative). Each trigger reads its own axis, 8 or 9:
+//   T2D's InputManager names axes 0-7 only, and Radical answers "joystick <n> analog <a>" from the device when the
+//   InputManager doesn't name it (runtime/input: input::get_axis). The shared axis 2, on which the two cancel, is read
+//   only where 8 and 9 can't be (Unity throws for an axis its InputManager doesn't name). The device style is
+//   XboxOne, as InControl's native XInput profiles give an Xbox One pad on Windows.
 //
 // The names are InControl's (its profiles' control names), which the game turns into glyphs
 // (MainMenu.parseBindingButtonsForAction): on the PS Vita, L and R are "L1" and "R1", the PlayStation glyphs
@@ -52,18 +53,25 @@ namespace InControl
         };
 
         // Unity's PSP2 player (RuntimePlatform 26, gone from Unity 6's enum), or Radical's Vita, which names joystick 1
-        // "PS Vita" from the start. Asked once: the answer can't change while the game runs.
+        // "PS Vita" before the game's first Awake (runtime/input: input::init publishes the pads there at start-up).
+        // The answer is kept once joystick 1 has a name, or the platform says PSP2: it can't change then. While
+        // joystick 1 has no name (no pad yet, or a runtime that names it late) the answer is "not the PS Vita" for now
+        // and is asked again, so an early empty list can't fix the PC layout for good.
         static bool? vita;
 
         public static bool Vita
         {
             get
             {
-                if (vita == null)
+                if (vita != null) return vita.Value;
+                if ((int)Application.platform == 26)
                 {
-                    string[] names = Input.GetJoystickNames();
-                    vita = (int)Application.platform == 26 || (names.Length > 0 && names[0] == "PS Vita");
+                    vita = true;
+                    return true;
                 }
+                string[] names = Input.GetJoystickNames();
+                if (names.Length == 0 || string.IsNullOrEmpty(names[0])) return false;
+                vita = names[0] == "PS Vita";
                 return vita.Value;
             }
         }
@@ -168,6 +176,7 @@ namespace InControl
             readonly string[] axisNames = new string[10];
             readonly bool[] axisDefined = new bool[10];
             readonly int firstButton;
+            readonly bool separateTriggers;
             int polledFrame = -1;
             int[] logged;
 
@@ -185,6 +194,7 @@ namespace InControl
                     axisNames[a] = "joystick " + joystick + " analog " + a;
                     axisDefined[a] = Defined(axisNames[a]);
                 }
+                separateTriggers = axisDefined[LeftTriggerAxis] && axisDefined[RightTriggerAxis];
             }
 
             static bool Defined(string axis)
@@ -228,10 +238,11 @@ namespace InControl
                 }
                 if (!vita && (control == InputControlType.LeftTrigger || control == InputControlType.RightTrigger))
                 {
+                    // Each trigger's own axis when there is one: on the shared axis the two cancel (both held reads 0)
+                    // and one hides the other (a full LT reads as RT released). Only without them, the shared axis.
                     bool left = control == InputControlType.LeftTrigger;
-                    float own = Mathf.Clamp01(axes[left ? LeftTriggerAxis : RightTriggerAxis]);
-                    float both = left ? Math.Max(0f, axes[Triggers]) : Math.Max(0f, -axes[Triggers]);
-                    return Math.Max(own, both);
+                    if (separateTriggers) return Mathf.Clamp01(axes[left ? LeftTriggerAxis : RightTriggerAxis]);
+                    return left ? Math.Max(0f, axes[Triggers]) : Math.Max(0f, -axes[Triggers]);
                 }
                 int button;
                 if (!(vita ? VitaButtons : XInputButtons).TryGetValue((int)control, out button)) return 0f;
