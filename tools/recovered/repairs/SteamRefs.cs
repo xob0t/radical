@@ -83,13 +83,27 @@ static class SteamRefs
         return member.FullName;
     }
 
-    static bool Names(CustomAttribute attribute, string assembly)
+    // The attribute's type and constructor, and every argument, named or not, at any depth: a typeof(T) is a
+    // TypeReference value, a Type[] or object[] is an array of arguments, and an object parameter holds its value
+    // boxed, as an argument inside the argument.
+    public static bool Names(CustomAttribute attribute, string assembly)
     {
         if (Names(attribute.AttributeType, assembly) || Names((MemberReference)attribute.Constructor, assembly)) return true;
         if (!attribute.HasConstructorArguments && !attribute.HasFields && !attribute.HasProperties) return false;
         IEnumerable<CustomAttributeArgument> args = attribute.ConstructorArguments
             .Concat(attribute.Fields.Select(f => f.Argument)).Concat(attribute.Properties.Select(p => p.Argument));
-        return args.Any(a => Names(a.Type, assembly) || (a.Value is TypeReference && Names((TypeReference)a.Value, assembly)));
+        return args.Any(a => Names(a, assembly, 0));
+    }
+
+    static bool Names(CustomAttributeArgument argument, string assembly, int depth)
+    {
+        if (depth > 32) return false;
+        if (Names(argument.Type, assembly)) return true;
+        object value = argument.Value;
+        if (value is TypeReference) return Names((TypeReference)value, assembly);
+        if (value is CustomAttributeArgument) return Names((CustomAttributeArgument)value, assembly, depth + 1);
+        var array = value as CustomAttributeArgument[];
+        return array != null && array.Any(e => Names(e, assembly, depth + 1));
     }
 
     static void Attributes(Report r, string where, ICustomAttributeProvider provider, string assembly)

@@ -7,8 +7,10 @@ Stages, in order (all of them when none is named):
     recover   Rewind (the T2D port's fork and its 6000.0.60f1 signature library) decompiles the shipped
               GameAssembly.dll and global-metadata.dat into work/recovered/rewind. Before it reads the game,
               the install must pass the ownership check (check_game: Valve's steam_api64.dll, the build the
-              rules were written for). --rewind-output <dir> takes an existing output instead (the port's
-              work/recover/assemblies, made the same way); then the game isn't read.
+              rules were written for). Rewind is given exactly the two files the check hashed, not the folder.
+              --rewind-output <dir> takes an existing output instead (the port's work/recover/assemblies, made
+              the same way; not a folder in the game install), copying only the game assemblies and what they
+              reference; then the game isn't read.
     repair    The T2D port's repair engine on Rewind's IL as Rewind wrote it, with no 2018.2 retargeting:
               the port's rules and family patterns on Assembly-CSharp, the family patterns on InControl,
               this repo's own rules (tools/recovered/rules), and on Assembly-CSharp the platform pass
@@ -136,18 +138,43 @@ class Refused(Exception):
     pass
 
 
+# radical.exe --check-steam-api prints "<file>: <why>" and exits 0 only for Valve's DLL; the why of a pass is this.
+VALVE_OK = "valid, signed by O=Valve Corp."
+CHECK_TIMEOUT = 60
+
+
 def valve_signed(dll):
-    """(ok, why) from radical.exe's own check of one file (hosts/pc: WinVerifyTrust, signer O=Valve Corp.)."""
+    """(ok, why) from radical.exe's own check of one file (hosts/pc: WinVerifyTrust, signer O=Valve Corp.). It passes
+    only with exit 0 and the one line radical.exe prints for a pass; anything else, a timeout or a launch error
+    included, is a refusal."""
     if not RADICAL_EXE.is_file():
         return False, f"no {RADICAL_EXE} to check it with (build it: cmake -G Ninja -B build && cmake --build build)"
-    r = subprocess.run([str(RADICAL_EXE), "--check-steam-api", str(dll)], capture_output=True, text=True, errors="replace")
-    why = (r.stdout.strip().splitlines() or [f"exit {r.returncode}"])[-1]
-    return r.returncode == 0, why
+    try:
+        r = subprocess.run([str(RADICAL_EXE), "--check-steam-api", str(dll)], capture_output=True, text=True,
+                           errors="replace", timeout=CHECK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return False, f"{RADICAL_EXE.name} --check-steam-api gave no answer in {CHECK_TIMEOUT} s"
+    except OSError as e:
+        return False, f"{RADICAL_EXE.name} --check-steam-api didn't start ({e})"
+    lines = r.stdout.strip().splitlines()
+    if r.returncode != 0:
+        return False, lines[-1] if lines else f"exit {r.returncode}, no output"
+    expected = f"{dll}: {VALVE_OK}"
+    if lines != [expected]:
+        return False, f"exit 0, but it printed {r.stdout.strip()!r}, not {expected!r}"
+    return True, lines[0]
 
 
-def game_build(game):
+def game_files(game):
+    """The two files the rules were written for, and the only ones Rewind is given: GameAssembly.dll and its
+    global-metadata.dat."""
+    game = Path(game)
+    return game / "GameAssembly.dll", game / GAME_DATA / "il2cpp_data" / "Metadata" / "global-metadata.dat"
+
+
+def game_build(game, files=None):
     """The known build the install's GameAssembly.dll and global-metadata.dat are, by SHA-256; raises Refused."""
-    files = [game / "GameAssembly.dll", game / GAME_DATA / "il2cpp_data" / "Metadata" / "global-metadata.dat"]
+    files = files or game_files(game)
     for f in files:
         if not f.is_file():
             raise Refused(f"no {f}")
@@ -161,15 +188,17 @@ def game_build(game):
 
 def check_game(game):
     """Before anything reads the game: its installed steam_api64.dll must be Valve's, and its code the known build.
-    Returns the build's name; raises Refused. Radical does no Steam emulation and needs a genuine install (AGENTS.md)."""
-    game = Path(game)
+    Returns (the build's name, GameAssembly.dll, global-metadata.dat): the exact files it hashed, which are the only
+    ones Rewind is given. Raises Refused. Radical does no Steam emulation and needs a genuine install (AGENTS.md)."""
+    game = Path(game).resolve()
     dll = game / GAME_DATA / "Plugins" / "x86_64" / "steam_api64.dll"
     if not dll.is_file():
         raise Refused(f"no {dll}")
     ok, why = valve_signed(dll)
     if not ok:
         raise Refused(f"{dll} is not Valve's ({why}); have it restored (Steam: Verify integrity of game files)")
-    return game_build(game)
+    files = game_files(game)
+    return (game_build(game, files),) + files
 
 
 class Paths:
@@ -203,29 +232,90 @@ class Paths:
 
 # --- recover --------------------------------------------------------------------------------------
 
+def rewind_command(p, binary, metadata, out):
+    """Rewind on exactly these two files. Given a folder, Rewind searches it (GameInput.FromDirectory: the binary by
+    ABI rank, then path length, and the shortest metadata path), so a stale copy elsewhere in the folder could be
+    read instead of the checked pair. Given the binary and --metadata, it reads those two (FromLooseFiles)."""
+    return [p.rewind_exe, "decompile", binary, "--metadata", metadata, "-o", out,
+            "--no-source", "--signatures", p.signatures]
+
+
+def rewind_read(log_path, binary, metadata):
+    """Raises Refused unless Rewind's log says it read exactly the checked files (its "binary:" and "metadata:"
+    lines)."""
+    seen = {}
+    for line in Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines():
+        for key in ("binary:", "metadata:"):
+            if line.startswith(key) and key not in seen:
+                seen[key] = line[len(key):].strip().rsplit(" (", 1)[0]
+    for key, want in (("binary:", binary), ("metadata:", metadata)):
+        got = seen.get(key)
+        if got is None or Path(got).resolve() != Path(want).resolve():
+            raise Refused(f"Rewind read {key[:-1]} {got}, not the checked {want}")
+
+
+def cached_assemblies(src, game):
+    """The DLLs of a --rewind-output folder, each resolved and inside it. Raises Refused if the folder is the game
+    install or inside it, lacks a game assembly, or a file resolves elsewhere (a link)."""
+    src = Path(src).resolve()
+    game = Path(game).resolve()
+    same = lambda x, y: os.path.normcase(x) == os.path.normcase(y)  # Windows paths ignore case
+    if any(same(d, game) for d in (src, *src.parents)):
+        raise Refused(f"{src} is inside the game install ({game}); give a Rewind output folder outside it")
+    missing = [n for n in GAME_ASSEMBLIES if not (src / f"{n}.dll").is_file()]
+    if missing:
+        raise Refused(f"{src} lacks {', '.join(missing)}")
+    files = {}
+    for f in sorted(src.glob("*.dll")):
+        r = f.resolve()
+        if r.parent != src or not r.is_file():
+            raise Refused(f"{f} resolves to {r}, outside {src}")
+        files[f.stem] = r
+    return src, files
+
+
 def stage_recover(p, a):
     if a.rewind_output:
-        src = Path(a.rewind_output).resolve()
-        missing = [n for n in GAME_ASSEMBLIES if not (src / f"{n}.dll").is_file()]
-        if missing:
-            sys.exit(f"{src} lacks {', '.join(missing)}")
+        try:
+            src, files = cached_assemblies(a.rewind_output, p.game)
+        except Refused as e:
+            sys.exit(f"refusing the Rewind output: {e}")
+        # Only what the pipeline needs: the game assemblies and what they reference, transitively (Cecil, in the
+        # repair tools). The engine and class library stubs among them are what the repair engine resolves against.
+        exe = build_repairs(p)
+        listing = p.root / "rewind-closure.txt"
+        run([exe, "closure", src, *GAME_ASSEMBLIES], out=listing)
+        lines = [l.strip() for l in listing.read_text(encoding="utf-8").splitlines() if l.strip()]
+        names = [l for l in lines if not l.startswith("missing ")]
+        unknown = [n for n in names if n not in files]
+        if not all(n in names for n in GAME_ASSEMBLIES) or unknown:
+            sys.exit(f"{src}: can't take the assemblies the game's code needs ({', '.join(unknown) or 'none listed'}); see {listing}")
+        for l in lines:
+            if l.startswith("missing "):
+                log(f"  note: {src} has no {l[len('missing '):]}.dll, which the game's code references")
         dst = fresh(p.rewind_out / "assemblies")
-        for f in src.glob("*.dll"):
-            shutil.copy2(f, dst)
-        (p.rewind_out / "source.txt").write_text(f"copied from {src}\n")
-        log(f"recover: copied Rewind's output from {src}")
+        for n in names:
+            shutil.copy2(files[n], dst / f"{n}.dll")
+        (p.rewind_out / "source.txt").write_text(f"copied from {src}: {' '.join(names)}\n")
+        log(f"recover: copied {len(names)} of the {len(files)} assemblies in {src}")
         return
     try:
-        log(f"recover: {p.game} is {check_game(p.game)}, with Valve's steam_api64.dll")
+        name, binary, metadata = check_game(p.game)
+        log(f"recover: {p.game} is {name}, with Valve's steam_api64.dll")
     except Refused as e:
         sys.exit(f"refusing to read the game: {e}")
     if not p.rewind_exe.is_file():
         sys.exit(f"no Rewind at {p.rewind_exe} (the T2D port's setup builds it)")
     out = fresh(p.rewind_out)
-    run([p.rewind_exe, "decompile", p.game, "-o", out, "--no-source", "--signatures", p.signatures],
-        out=p.root / "rewind.log")
+    rewind_log = p.root / "rewind.log"
+    run(rewind_command(p, binary, metadata, out), out=rewind_log)
+    try:
+        rewind_read(rewind_log, binary, metadata)
+    except Refused as e:
+        shutil.rmtree(out)
+        sys.exit(f"refusing Rewind's output: {e}")
     if not all((out / "assemblies" / f"{n}.dll").is_file() for n in GAME_ASSEMBLIES):
-        sys.exit(f"Rewind wrote no game assemblies into {out / 'assemblies'}; see {p.root / 'rewind.log'}")
+        sys.exit(f"Rewind wrote no game assemblies into {out / 'assemblies'}; see {rewind_log}")
 
 
 # --- repair ---------------------------------------------------------------------------------------

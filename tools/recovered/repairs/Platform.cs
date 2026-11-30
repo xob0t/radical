@@ -12,11 +12,12 @@ using Mono.Cecil.Cil;
 // the port sent to T2DCompat.Store becomes the default the call would return.
 //
 // What it does, by rule (each must match exactly as described, or the run fails; see Run):
-// - Stubbed: SteamManager (every method of it and of its closures, but not its constructors), Utils.setSteamDeck and
-//   UnityMain.dlcSteamFound return their defaults. Nothing makes a SteamManager any more (Sequences), so its Awake
-//   never calls SteamAPI.InitEx or RestartAppIfNecessary and never quits.
+// - Stubbed: SteamManager (every method of it and of its closures, but not its constructors), Utils.setSteamDeck() and
+//   UnityMain.dlcSteamFound(int), each by its full signature, return their defaults. Nothing makes a SteamManager any
+//   more (Sequences), so its Awake never calls SteamAPI.InitEx or RestartAppIfNecessary and never quits.
 // - Sequences: UnityMain.Start's `SteamManager.getInstance().m_bInitialized` is true, so the game runs Main.main()
-//   without waiting for Steam. Utils.initUtils sets STEAM_BUILD false and STEAM_DECK false.
+//   without waiting for Steam; the rule pins the branch after it and checks that true reaches Main.main() and false
+//   doesn't. Utils.initUtils sets STEAM_BUILD false and STEAM_DECK false.
 // - Defaults: SteamUserStats.SetAchievement, SetStat and StoreStats become "pop the arguments, push false". The
 //   game's own unlocks stay: Achievements.unlock records the achievement in the save and, with STEAM_BUILD false,
 //   shows its own banner.
@@ -44,27 +45,38 @@ static class Platform
     public const string Steam = "Steamworks";
 
     // { type, method }: the body returns the default (null, false, 0, a zeroed struct; out parameters zeroed). "*"
-    // is every method of the type and of its nested types but the constructors.
+    // is every method of the type and of its nested types but the constructors. Otherwise the method is its full
+    // signature (MethodDefinition.FullName), and exactly one method of the type must have it: an overload is left
+    // alone, and a changed signature is NO MATCH.
     public static readonly string[][] Stubbed =
     {
         new[] { "com.twissgreen.unity.SteamManager", "*" },
         // ISteamUtils.IsSteamRunningOnSteamDeck; no caller (initUtils inlined it, see Sequences).
-        new[] { "com.twissgreen.engine.utils.Utils", "setSteamDeck" },
+        new[] { "com.twissgreen.engine.utils.Utils", "System.Void com.twissgreen.engine.utils.Utils::setSteamDeck()" },
         // ISteamApps.BIsDlcInstalled (a Rewind gap); no caller.
-        new[] { "com.twissgreen.unity.UnityMain", "dlcSteamFound" },
+        new[] { "com.twissgreen.unity.UnityMain", "System.Boolean com.twissgreen.unity.UnityMain::dlcSteamFound(System.Int32)" },
     };
 
-    // { method, value, instruction... }: a run of instructions, each its opcode and operand as Cecil prints them,
-    // that matches exactly once in the method and becomes `ldc.i4 <value>`. An instruction written "> ..." must
-    // follow the run and stays. The run must push one value, and no branch may land inside it.
+    // { method, value, instruction... }: a run of instructions, each its opcode and operand as Cecil prints them
+    // (Show: a branch is its opcode alone, in the long form), that matches exactly once in the method and becomes
+    // `ldc.i4 <value>`. An instruction written "> ..." must follow the run and stays. The run must push one value,
+    // and no branch may land inside it. A last "=> <instruction>" is the continuation: run from the constant, the
+    // instructions that follow (constants, ceq, the branches they decide, then straight-line code and br) must
+    // reach it with the value, and must not reach it with the opposite truth value. That pins which way the branch
+    // goes, so a check written the other way round fails the pass instead of being made always true.
     public static readonly string[][] Sequences =
     {
         // if (!SteamManager.getInstance().m_bInitialized) return; ... Main.main();
+        // Rewind writes the test as `m_bInitialized == 0`, then brtrue past the start-up.
         new[]
         {
             "com.twissgreen.unity.UnityMain::Start", "1",
             "call com.twissgreen.unity.SteamManager com.twissgreen.unity.SteamManager::getInstance()",
             "ldfld System.Boolean com.twissgreen.unity.SteamManager::m_bInitialized",
+            "> ldc.i4.0",
+            "> ceq",
+            "> brtrue",
+            "=> call System.Void com.bitmapbureau.terminator.Main::main()",
         },
         // STEAM_BUILD = true;
         new[]
@@ -154,21 +166,31 @@ static class Platform
         foreach (string[] rule in Stubbed)
         {
             TypeDefinition type = module.GetType(rule[0]);
-            int count = 0;
-            if (type != null)
+            if (type == null) { errors.Add("platform stub " + rule[0] + "::" + rule[1] + ": NO MATCH (no type)"); continue; }
+            MethodDefinition[] methods;
+            if (rule[1] == "*")
+                methods = SteamRefs.AllTypes(new[] { type }).SelectMany(t => t.Methods).Where(m => m.HasBody && !m.IsConstructor).ToArray();
+            else
             {
-                IEnumerable<TypeDefinition> types = rule[1] == "*" ? SteamRefs.AllTypes(new[] { type }) : new[] { type };
-                foreach (TypeDefinition t in types)
-                    foreach (MethodDefinition method in t.Methods)
-                    {
-                        if (!method.HasBody || method.IsConstructor || (rule[1] != "*" && method.Name != rule[1])) continue;
-                        string why = Stub(method);
-                        if (why != null) errors.Add("platform stub " + method.FullName + ": " + why);
-                        else { count++; changed.Add(method); log.Add("PLATFORM stub " + Repairs.Engine.Name(method)); }
-                    }
+                methods = type.Methods.Where(m => m.FullName == rule[1]).ToArray();
+                if (methods.Length != 1 || !methods[0].HasBody || methods[0].IsConstructor)
+                {
+                    string name = rule[1].Substring(rule[1].IndexOf("::", StringComparison.Ordinal) + 2);
+                    name = name.Substring(0, name.IndexOf('('));
+                    errors.Add("platform stub " + rule[1] + ": " + (methods.Length == 0 ? "NO MATCH" : methods.Length + " matches, or no body") +
+                               "; " + rule[0] + " has " + string.Join(", ", type.Methods.Where(m => m.Name == name).Select(m => m.FullName).DefaultIfEmpty("no " + name)));
+                    continue;
+                }
             }
-            if (count == 0) errors.Add("platform stub " + rule[0] + "::" + rule[1] + ": NO MATCH");
-            total += count;
+            if (methods.Length == 0) { errors.Add("platform stub " + rule[0] + "::" + rule[1] + ": NO MATCH"); continue; }
+            foreach (MethodDefinition method in methods)
+            {
+                string why = Stub(method);
+                if (why != null) { errors.Add("platform stub " + method.FullName + ": " + why); continue; }
+                changed.Add(method);
+                log.Add("PLATFORM stub " + Repairs.Engine.Name(method));
+                total++;
+            }
         }
         return total;
     }
@@ -181,11 +203,13 @@ static class Platform
             MethodDefinition method = FindMethod(module, rule[0], errors);
             if (method == null) { errors.Add("platform sequence in " + rule[0] + ": NO MATCH (no method)"); continue; }
             string[] wanted = rule.Skip(2).ToArray();
+            string continuation = wanted.Length > 0 && wanted[wanted.Length - 1].StartsWith("=> ") ? wanted[wanted.Length - 1].Substring(3) : null;
+            if (continuation != null) wanted = wanted.Take(wanted.Length - 1).ToArray();
             int replaced = wanted.TakeWhile(w => !w.StartsWith("> ")).Count();
             string[] pattern = wanted.Select(w => w.StartsWith("> ") ? w.Substring(2) : w).ToArray();
-            if (replaced == 0 || wanted.Skip(replaced).Any(w => !w.StartsWith("> ")))
+            if (replaced == 0 || wanted.Skip(replaced).Any(w => !w.StartsWith("> ")) || wanted.Any(w => w.StartsWith("=> ")))
             {
-                errors.Add("platform sequence in " + rule[0] + ": kept instructions must come last");
+                errors.Add("platform sequence in " + rule[0] + ": kept instructions must come last, and the continuation after them");
                 continue;
             }
             List<int> starts = Find(method, pattern);
@@ -202,8 +226,20 @@ static class Platform
                 errors.Add("platform sequence in " + rule[0] + ": a branch or handler lands inside it");
                 continue;
             }
-            // The first instruction is kept as the constant, so branches to it still land on the run's value.
             int value = int.Parse(rule[1]);
+            if (continuation != null)
+            {
+                // From the instruction after the run, with the run's value on the stack and then with its opposite.
+                Instruction next = at + replaced < all.Count ? all[at + replaced] : null;
+                bool with = Reaches(next, value, continuation), without = Reaches(next, value != 0 ? 0 : 1, continuation);
+                if (!with || without)
+                {
+                    errors.Add("platform sequence in " + rule[0] + ": " + (with ? "reaches " + continuation + " whatever the value" :
+                               "doesn't reach " + continuation + " with " + value) + " (the branch after the run goes the other way)");
+                    continue;
+                }
+            }
+            // The first instruction is kept as the constant, so branches to it still land on the run's value.
             all[at].OpCode = value == 0 ? OpCodes.Ldc_I4_0 : value == 1 ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4;
             all[at].Operand = value == 0 || value == 1 ? null : (object)value;
             ILProcessor il = method.Body.GetILProcessor();
@@ -368,9 +404,7 @@ static class Platform
                 }
                 foreach (CustomAttribute a in method.CustomAttributes.ToArray())
                 {
-                    bool names = a.ConstructorArguments.Any(x => x.Value is TypeReference && SteamRefs.Names((TypeReference)x.Value, Steam)) ||
-                                 SteamRefs.Names(a.AttributeType, Steam);
-                    if (!names) continue;
+                    if (!SteamRefs.Names(a, Steam)) continue;
                     method.CustomAttributes.Remove(a);
                     log.Add("PLATFORM prune attribute [" + a.AttributeType.FullName + "] on " + Repairs.Engine.Name(method));
                     n++;
@@ -407,10 +441,73 @@ static class Platform
         return found.Length == 1 ? found[0] : null;
     }
 
+    // An instruction as the rules write it: opcode and operand. A branch is its opcode alone, in the long form
+    // (Rewind writes the short forms; where it lands is the continuation's business, not the text's).
     public static string Show(Instruction instruction)
     {
+        if (instruction.OpCode.OperandType == OperandType.ShortInlineBrTarget || instruction.OpCode.OperandType == OperandType.InlineBrTarget)
+        {
+            string name = instruction.OpCode.Name;
+            return name.EndsWith(".s") ? name.Substring(0, name.Length - 2) : name;
+        }
         var member = instruction.Operand as MemberReference;
         return instruction.OpCode.Name + (member != null ? " " + member.FullName : instruction.Operand != null ? " " + instruction.Operand : "");
+    }
+
+    // Whether running from `from` with `value` on the stack reaches the instruction shown as `wanted`. While the
+    // stack holds known values, only constants, ceq, nop and the branches they decide are followed; once it is
+    // empty, straight-line code and unconditional branches. Anything else (a branch on an unknown value, a ret, a
+    // throw, an instruction that would use a known value) stops the walk without reaching it.
+    static bool Reaches(Instruction from, int value, string wanted)
+    {
+        var stack = new Stack<int>();
+        stack.Push(value);
+        Instruction i = from;
+        for (int steps = 0; i != null && steps < 512; steps++)
+        {
+            if (stack.Count == 0 && Show(i) == wanted) return true;
+            Code c = i.OpCode.Code;
+            if (c == Code.Nop) { i = i.Next; continue; }
+            if (c == Code.Br || c == Code.Br_S) { i = (Instruction)i.Operand; continue; }
+            if (stack.Count > 0)
+            {
+                int k;
+                if (Constant(i, out k)) { stack.Push(k); i = i.Next; continue; }
+                if (c == Code.Ceq && stack.Count >= 2) { int b = stack.Pop(), a = stack.Pop(); stack.Push(a == b ? 1 : 0); i = i.Next; continue; }
+                if (c == Code.Brtrue || c == Code.Brtrue_S || c == Code.Brfalse || c == Code.Brfalse_S)
+                {
+                    bool taken = (stack.Pop() != 0) == (c == Code.Brtrue || c == Code.Brtrue_S);
+                    i = taken ? (Instruction)i.Operand : i.Next;
+                    continue;
+                }
+                return false;
+            }
+            FlowControl f = i.OpCode.FlowControl;
+            if (f == FlowControl.Cond_Branch || f == FlowControl.Branch || f == FlowControl.Return || f == FlowControl.Throw) return false;
+            i = i.Next;
+        }
+        return false;
+    }
+
+    static bool Constant(Instruction i, out int value)
+    {
+        switch (i.OpCode.Code)
+        {
+            case Code.Ldc_I4_M1: value = -1; return true;
+            case Code.Ldc_I4_0: value = 0; return true;
+            case Code.Ldc_I4_1: value = 1; return true;
+            case Code.Ldc_I4_2: value = 2; return true;
+            case Code.Ldc_I4_3: value = 3; return true;
+            case Code.Ldc_I4_4: value = 4; return true;
+            case Code.Ldc_I4_5: value = 5; return true;
+            case Code.Ldc_I4_6: value = 6; return true;
+            case Code.Ldc_I4_7: value = 7; return true;
+            case Code.Ldc_I4_8: value = 8; return true;
+            case Code.Ldc_I4_S: value = (sbyte)i.Operand; return true;
+            case Code.Ldc_I4: value = (int)i.Operand; return true;
+        }
+        value = 0;
+        return false;
     }
 
     static List<int> Find(MethodDefinition method, string[] wanted)

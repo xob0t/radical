@@ -1,6 +1,8 @@
 // The platform layer on Windows; see platform.h.
 #include "core/platform.h"
 
+#include "core/language.h"
+
 #include <windows.h>
 #include <psapi.h>
 
@@ -74,6 +76,8 @@ void sleep_until(double deadline) {
         }
     }
 }
+
+int32_t system_language() { return int32_t(language::from_windows_langid(GetUserDefaultUILanguage())); }
 
 void wait_for_events(int ms) { MsgWaitForMultipleObjects(0, nullptr, FALSE, DWORD(ms), QS_ALLINPUT); }
 

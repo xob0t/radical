@@ -2,9 +2,16 @@
 #include "core/platform.h"
 
 #include <malloc.h>
+#include <psp2/apputil.h>
+#include <psp2/system_param.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+
+#include <cstring>
+
+#include "core/language.h"
+#include "core/log.h"
 
 namespace radical::platform {
 
@@ -61,5 +68,29 @@ void display_modes(std::vector<DisplayMode>& modes, DisplayMode& current) {
 }
 
 bool window_client_limit(int&, int&) { return false; }
+
+// language::from_vita_lang's table is in SceSystemParamLang's order.
+static_assert(SCE_SYSTEM_PARAM_LANG_JAPANESE == 0 && SCE_SYSTEM_PARAM_LANG_CHINESE_S == 11 &&
+                  SCE_SYSTEM_PARAM_LANG_PORTUGUESE_BR == 17 && SCE_SYSTEM_PARAM_LANG_TURKISH == 19,
+              "SceSystemParamLang changed; update core/language.cpp");
+
+int32_t system_language() {
+    // The system parameters need the AppUtil library started; read once.
+    static const int32_t language = [] {
+        SceAppUtilInitParam init;
+        SceAppUtilBootParam boot;
+        std::memset(&init, 0, sizeof init);
+        std::memset(&boot, 0, sizeof boot);
+        sceAppUtilInit(&init, &boot);  // an error if something started it already, which is fine
+        int lang = 0;
+        int rc = sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_LANG, &lang);
+        if (rc < 0) {
+            RWARN("platform", "sceAppUtilSystemParamGetInt(LANG) failed (0x%08x); systemLanguage is Unknown", unsigned(rc));
+            return int32_t(language::Unknown);
+        }
+        return int32_t(language::from_vita_lang(lang));
+    }();
+    return language;
+}
 
 }  // namespace radical::platform

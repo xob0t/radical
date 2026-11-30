@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include "core/log.h"
+#include "core/platform.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -13,7 +14,6 @@ using player::state;
 namespace {
 
 constexpr int32_t kRuntimePlatformWindowsPlayer = 2;
-constexpr int32_t kSystemLanguageEnglish = 10;
 
 struct RationalTime {
     int64_t count;
@@ -34,8 +34,10 @@ RADICAL_ICALL("UnityEngine.Application::get_isEditor()", bool, application_get_i
 
 RADICAL_ICALL("UnityEngine.Application::get_isBatchMode()", bool, application_get_is_batch_mode, ()) { return false; }
 
+// The user's language, as Unity's players report it (core/language.h). T2D's Utils.systemLanguageStandalone picks
+// its text from this; with Steam taken out, systemLanguageSteam forwards to it too (tools/recovered/repairs/Platform.cs).
 RADICAL_ICALL("UnityEngine.Application::get_systemLanguage()", int32_t, application_get_system_language, ()) {
-    return kSystemLanguageEnglish;
+    return platform::system_language();
 }
 
 RADICAL_ICALL("UnityEngine.Application::get_unityVersion_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,

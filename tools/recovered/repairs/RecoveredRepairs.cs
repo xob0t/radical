@@ -20,6 +20,8 @@ using Repairs;
 //       The platform pass alone, with the same check (for tests).
 //   RecoveredRepairs refs <dll> <assembly name> [<out.tsv>]
 //       Where the assembly names the other one (SteamRefs.cs).
+//   RecoveredRepairs closure <dir> <assembly name>...
+//       The named assemblies of the folder and what they reference, transitively (build.py --rewind-output).
 //   RecoveredRepairs gaps <dll> <out.txt>
 //       Every method with Rewind markers left: name, tab, marker count.
 static class RecoveredRepairs
@@ -77,6 +79,27 @@ static class RecoveredRepairs
                     int n = Markers.Find(m).Count;
                     if (n > 0) w.WriteLine(Engine.Name(m) + "\t" + n);
                 }
+            return 0;
+        }
+        if (args.Length >= 3 && args[0] == "closure")
+        {
+            // The named assemblies of the folder and every assembly they reference, transitively: one name per line,
+            // "missing <name>" for a reference the folder doesn't hold. Only the folder's own <name>.dll files are read.
+            string dir = Path.GetFullPath(args[1]);
+            var seen = new System.Collections.Generic.SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            var missing = new System.Collections.Generic.SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pending = new System.Collections.Generic.Stack<string>(args.Skip(2));
+            while (pending.Count > 0)
+            {
+                string name = pending.Pop();
+                if (seen.Contains(name) || missing.Contains(name)) continue;
+                string file = Path.Combine(dir, name + ".dll");
+                if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || !File.Exists(file)) { missing.Add(name); continue; }
+                seen.Add(name);
+                foreach (AssemblyNameReference r in ModuleDefinition.ReadModule(file).AssemblyReferences) pending.Push(r.Name);
+            }
+            foreach (string n in seen) Console.WriteLine(n);
+            foreach (string n in missing) Console.WriteLine("missing " + n);
             return 0;
         }
         if ((args.Length == 3 || args.Length == 4) && args[0] == "refs")
@@ -157,7 +180,7 @@ static class RecoveredRepairs
             if (gateErrors.Count > 0) return 1;
             return WriteChecked(module, args[3], platform) ? 0 : 1;
         }
-        Console.WriteLine("usage: RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>] | platform <in.dll> <out.dll> | gaps <dll> <out.txt> | refs <dll> <assembly name> [<out.tsv>]");
+        Console.WriteLine("usage: RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>] | platform <in.dll> <out.dll> | gaps <dll> <out.txt> | refs <dll> <assembly name> [<out.tsv>] | closure <dir> <assembly name>...");
         return 2;
     }
 }

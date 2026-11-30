@@ -98,11 +98,20 @@ namespace Steamworks {
 """
 
 # The game's Steam code, as Rewind's output and the port's repairs leave it (the shapes Platform.cs's rules name).
-# DRIFT: UnityMain.Start checks Steam another way. EXTRA: a Steamworks call no rule covers.
+# DRIFT: UnityMain.Start checks Steam another way. EXTRA: a Steamworks call no rule covers. OVERLOAD: a setSteamDeck(int)
+# beside setSteamDeck(). SIGDRIFT: setSteamDeck takes an int. ATTRS: Steamworks types in attribute arguments.
 GAME = """
 using System.Collections.Generic;
 using Steamworks;
 namespace AOT { public class MonoPInvokeCallbackAttribute : System.Attribute { public MonoPInvokeCallbackAttribute(System.Type t) {} } }
+public class TypesAttribute : System.Attribute { public TypesAttribute(System.Type[] t) {} }
+public class BoxAttribute : System.Attribute { public BoxAttribute(object o) {} public object[] Many; }
+#if ATTRS
+// Steamworks types inside attribute arguments: a Type[], a boxed typeof, and an object[] named argument.
+[Types(new[] { typeof(SteamLeaderboard_t) })] public class TaggedArray {}
+[Box(typeof(GameOverlayActivated_t))] public class TaggedBoxed {}
+[Box(1, Many = new object[] { 2, typeof(LeaderboardFindResult_t) })] public class TaggedNamed {}
+#endif
 namespace com.twissgreen.engine.utils {
   public static class Utils {
     public static bool CONSOLE_BUILD, STEAM_BUILD, STEAM_DECK, VIBRATION_BUILD;
@@ -113,10 +122,18 @@ namespace com.twissgreen.engine.utils {
       STEAM_DECK = NativeMethods.ISteamUtils_IsSteamRunningOnSteamDeck(CSteamAPIContext.GetSteamUtils());
       VIBRATION_BUILD = true;
     }
+#if SIGDRIFT
+    public static void setSteamDeck(int v) {
+#else
     public static void setSteamDeck() {
+#endif
       InteropHelp.TestIfAvailableClient();
       STEAM_DECK = NativeMethods.ISteamUtils_IsSteamRunningOnSteamDeck(CSteamAPIContext.GetSteamUtils());
     }
+#if OVERLOAD
+    // Not Steam's: the stub rule names setSteamDeck() by its signature and leaves this one alone.
+    public static void setSteamDeck(int v) { STEAM_DECK = v != 0; }
+#endif
     public static int systemLanguageSteam() {
       InteropHelp.TestIfAvailableClient();
       string s = InteropHelp.PtrToStringUTF8(NativeMethods.ISteamApps_GetCurrentGameLanguage(CSteamAPIContext.GetSteamApps()));
@@ -157,12 +174,12 @@ namespace com.twissgreen.unity {
     }
     public static string persona() { return SteamFriends.GetPersonaName(); }
   }
-  public class Main { public static bool started; public static void main() { started = true; } }
   public class UnityMain {
 #if DRIFT
-    public void Start() { SteamManager m = SteamManager.getInstance(); if (m == null || !m.m_bInitialized) return; Main.main(); }
+    public void Start() { SteamManager m = SteamManager.getInstance(); if (m == null || !m.m_bInitialized) return; com.bitmapbureau.terminator.Main.main(); }
 #else
-    public void Start() { if (!SteamManager.getInstance().m_bInitialized) return; Main.main(); }
+    // SHAPER rewrites it in Rewind's shape of `if (!SteamManager.getInstance().m_bInitialized) return; Main.main();`
+    public void Start() { SteamManager.getInstance(); com.bitmapbureau.terminator.Main.main(); }
 #endif
     public bool dlcSteamFound(int id) { InteropHelp.TestIfAvailableClient(); return NativeMethods.ISteamApps_BIsDlcInstalled(CSteamAPIContext.GetSteamApps(), (uint)id); }
   }
@@ -176,6 +193,7 @@ namespace com.twissgreen.unity {
 #endif
   }
 }
+namespace com.bitmapbureau.terminator { public class Main { public static bool started; public static void main() { started = true; } } }
 namespace com.bitmapbureau.terminator.ui {
   public static class Achievements {
     public static bool[] unlocked = new bool[4];
@@ -197,6 +215,46 @@ namespace com.bitmapbureau.terminator.game {
 }
 """
 
+# Writes UnityMain.Start as Rewind recovers it from the game (`m_bInitialized == 0`, then brtrue past the start-up),
+# which csc doesn't emit: "plain". "reversed" is the check the other way round (`if (m_bInitialized) return;`,
+# brfalse), and "swapped" keeps the instructions but swaps the arms (the branch goes to Main.main, the fall-through
+# returns). Both must fail the pass.
+SHAPER = """
+using System.Linq;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+static class S {
+  static int Main(string[] a) {
+    var m = ModuleDefinition.ReadModule(a[0]);
+    var start = m.GetType("com.twissgreen.unity.UnityMain").Methods.Single(x => x.Name == "Start");
+    var get = m.GetType("com.twissgreen.unity.SteamManager").Methods.Single(x => x.Name == "getInstance");
+    var flag = m.GetType("com.twissgreen.unity.SteamManager").Fields.Single(x => x.Name == "m_bInitialized");
+    var main = m.GetType("com.bitmapbureau.terminator.Main").Methods.Single(x => x.Name == "main");
+    start.Body = new MethodBody(start);
+    var il = start.Body.GetILProcessor();
+    Instruction end = il.Create(OpCodes.Nop), call = il.Create(OpCodes.Call, main);
+    il.Emit(OpCodes.Nop);
+    il.Emit(OpCodes.Call, get);
+    il.Emit(OpCodes.Ldfld, flag);
+    il.Emit(OpCodes.Ldc_I4_0);
+    il.Emit(OpCodes.Ceq);
+    if (a[2] == "swapped") {
+      il.Emit(OpCodes.Brtrue_S, call);
+      il.Emit(OpCodes.Nop);
+      il.Emit(OpCodes.Ret);
+    } else {
+      il.Emit(a[2] == "reversed" ? OpCodes.Brfalse_S : OpCodes.Brtrue_S, end);
+      il.Emit(OpCodes.Nop);
+    }
+    il.Append(call);
+    il.Append(end);
+    il.Emit(OpCodes.Ret);
+    m.Write(a[1]);
+    return 0;
+  }
+}
+"""
+
 # Runs the passed assembly with no Steamworks.dll beside it; prints what it saw.
 HARNESS = """
 using com.twissgreen.engine.utils;
@@ -210,7 +268,7 @@ static class H {
     Platform.sendEventTotalKills(5, 0);
     com.bitmapbureau.terminator.game.Game.storyModeCompleted();
     Platform.awardTrophy(1, 0);
-    System.Console.WriteLine("started=" + com.twissgreen.unity.Main.started + " steam_build=" + Utils.STEAM_BUILD + " steam_deck=" + Utils.STEAM_DECK +
+    System.Console.WriteLine("started=" + com.bitmapbureau.terminator.Main.started + " steam_build=" + Utils.STEAM_BUILD + " steam_deck=" + Utils.STEAM_DECK +
       " vibration=" + Utils.VIBRATION_BUILD + " unlocked=" + Achievements.unlocked[2] + " banners=" + Achievements.banners +
       " language=" + Utils.systemLanguageSteam() + " dlc=" + new UnityMain().dlcSteamFound(3) +
       " instance=" + (SteamManager.getInstance() == null ? "null" : "set"));
@@ -231,13 +289,26 @@ class PlatformPass(unittest.TestCase):
         (cls.dir / "Steamworks.cs").write_text(STEAMWORKS, encoding="utf-8")
         (cls.dir / "Game.cs").write_text(GAME, encoding="utf-8")
         (cls.dir / "H.cs").write_text(HARNESS, encoding="utf-8")
+        (cls.dir / "Shaper.cs").write_text(SHAPER, encoding="utf-8")
         cls.csc(cls.dir / "Steamworks.dll", cls.dir / "Steamworks.cs")
-        for variant, define in (("plain", None), ("drift", "DRIFT"), ("extra", "EXTRA")):
+        shutil.copy2(cls.p.cecil, cls.dir)
+        cls.csc(cls.dir / "Shaper.exe", cls.dir / "Shaper.cs", f"-r:{cls.dir / 'Mono.Cecil.dll'}")
+        # variant: (define, the shape SHAPER gives UnityMain.Start; None keeps csc's)
+        variants = {"plain": (None, "plain"), "drift": ("DRIFT", None), "extra": ("EXTRA", "plain"),
+                    "reversed": (None, "reversed"), "swapped": (None, "swapped"), "overload": ("OVERLOAD", "plain"),
+                    "sigdrift": ("SIGDRIFT", "plain"), "attrs": ("ATTRS", "plain")}
+        for variant, (define, shape) in variants.items():
             d = cls.dir / variant
             d.mkdir()
             shutil.copy2(cls.dir / "Steamworks.dll", d)
-            cls.csc(d / "Assembly-CSharp.dll", cls.dir / "Game.cs", f"-r:{d / 'Steamworks.dll'}",
-                    *([f"-define:{define}"] if define else []))
+            raw = (d / "csc" if shape else d) / "Assembly-CSharp.dll"  # the assembly's name is the file's
+            raw.parent.mkdir(exist_ok=True)
+            cls.csc(raw, cls.dir / "Game.cs", f"-r:{d / 'Steamworks.dll'}", *([f"-define:{define}"] if define else []))
+            if shape:
+                r = subprocess.run([str(cls.dir / "Shaper.exe"), str(raw), str(d / "Assembly-CSharp.dll"), shape],
+                                   capture_output=True, text=True, cwd=d, timeout=60)
+                assert r.returncode == 0, r.stdout + r.stderr
+                shutil.rmtree(raw.parent)
 
     @classmethod
     def csc(cls, out, src, *extra):
@@ -289,6 +360,64 @@ class PlatformPass(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("platform sequence in com.twissgreen.unity.UnityMain::Start: 0 matches", out)
         self.assertFalse(dll.exists())
+
+    def test_reversed_condition_fails(self):
+        # `if (m_bInitialized) return;`: made true, the game would never start. The pinned brtrue doesn't match.
+        rc, out, dll = self.run_pass("reversed")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("platform sequence in com.twissgreen.unity.UnityMain::Start: 0 matches", out)
+        self.assertFalse(dll.exists())
+
+    def test_swapped_arms_fail(self):
+        # The same instructions, but the branch goes to Main.main and the fall-through returns: the continuation
+        # check sees that true wouldn't reach Main.main.
+        rc, out, dll = self.run_pass("swapped")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("platform sequence in com.twissgreen.unity.UnityMain::Start: doesn't reach "
+                      "call System.Void com.bitmapbureau.terminator.Main::main() with 1", out)
+        self.assertFalse(dll.exists())
+
+    def test_overload_left_alone(self):
+        rc, out, dll = self.run_pass("overload")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PLATFORM stub com.twissgreen.engine.utils.Utils::setSteamDeck()", out.splitlines())
+        self.assertNotIn("setSteamDeck(Int32)", out)
+        dump = subprocess.run([str(self.p.ildump), str(dll), "Utils::setSteamDeck(Int32)"], capture_output=True, text=True)
+        self.assertIn("stsfld System.Boolean com.twissgreen.engine.utils.Utils::STEAM_DECK", dump.stdout)
+
+    def test_changed_signature_fails(self):
+        rc, out, dll = self.run_pass("sigdrift")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("platform stub System.Void com.twissgreen.engine.utils.Utils::setSteamDeck(): NO MATCH; "
+                      "com.twissgreen.engine.utils.Utils has System.Void com.twissgreen.engine.utils.Utils::setSteamDeck(System.Int32)", out)
+        self.assertFalse(dll.exists())
+
+    def test_attribute_arguments_fail(self):
+        # Before the pass: refs sees all three. The pass doesn't prune attributes on types, so it must refuse.
+        tsv = self.dir / "attrs" / "refs.tsv"
+        r = subprocess.run([str(self.exe), "refs", str(self.dir / "attrs" / "Assembly-CSharp.dll"), "Steamworks", str(tsv)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        found = tsv.read_text(encoding="utf-8")
+        rc, out, dll = self.run_pass("attrs")
+        self.assertEqual(rc, 1, out)
+        for owner, attribute in (("TaggedArray", "TypesAttribute"), ("TaggedBoxed", "BoxAttribute"), ("TaggedNamed", "BoxAttribute")):
+            self.assertIn(f"attribute\t{owner} [{attribute}]", found)
+            self.assertIn(f"still names Steamworks: attribute\t{owner} [{attribute}]", out)
+        self.assertFalse(dll.exists())
+
+    def test_closure(self):
+        # What build.py --rewind-output copies: the named assembly and what it references, not the rest.
+        d = self.dir / "closure"
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir()
+        shutil.copy2(self.dir / "plain" / "Assembly-CSharp.dll", d)
+        shutil.copy2(self.dir / "Steamworks.dll", d)
+        shutil.copy2(self.dir / "Steamworks.dll", d / "Unrelated.dll")
+        r = subprocess.run([str(self.exe), "closure", str(d), "Assembly-CSharp"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.stdout.splitlines(), ["Assembly-CSharp", "Steamworks", "missing mscorlib"])
 
     def test_uncovered_call_fails(self):
         rc, out, dll = self.run_pass("extra")
@@ -359,6 +488,116 @@ class OwnershipCheck(unittest.TestCase):
         with mock.patch.dict(build.KNOWN_BUILDS, {(h(b"a"), h(b"b")): "synthetic"}):
             with self.assertRaises(build.Refused):
                 build.check_game(game)
+
+    def test_valve_dll_passes(self):
+        src = valve_dll()
+        if not build.RADICAL_EXE.is_file() or not src:
+            self.skipTest("no build/radical.exe or no Valve steam_api64.dll")
+        ok, why = build.valve_signed(src)
+        self.assertTrue(ok, why)
+        self.assertEqual(why, f"{src}: {build.VALVE_OK}")
+
+    def test_check_output(self):
+        # Only exit 0 with radical.exe's own pass line counts. A wrapper that exits 0 and prints nothing, or prints
+        # something else, a timeout and a launch error are refusals.
+        dll = OUT / "some" / "steam_api64.dll"
+        done = lambda code, out: subprocess.CompletedProcess([], code, out, "")
+        cases = [
+            (done(0, ""), False, "printed ''"),
+            (done(0, f"{dll}: valid signature, but the signer's organization is 'X', not Valve Corp.\n"), False, "not "),
+            (done(0, f"{dll}: {build.VALVE_OK}\nextra\n"), False, "printed"),
+            (done(0, f"{OUT / 'other.dll'}: {build.VALVE_OK}\n"), False, "printed"),
+            (done(1, f"{dll}: {build.VALVE_OK}\n"), False, build.VALVE_OK),
+            (done(1, ""), False, "exit 1, no output"),
+            (subprocess.TimeoutExpired("radical.exe", build.CHECK_TIMEOUT), False, "no answer"),
+            (OSError("bad exe"), False, "didn't start"),
+            (done(0, f"{dll}: {build.VALVE_OK}\n"), True, build.VALVE_OK),
+        ]
+        with mock.patch.object(build, "RADICAL_EXE", Path(__file__)):
+            for result, ok, text in cases:
+                with self.subTest(result=result):
+                    def fake(cmd, **kw):
+                        self.assertEqual(kw.get("timeout"), build.CHECK_TIMEOUT)
+                        if isinstance(result, BaseException):
+                            raise result
+                        return result
+                    with mock.patch.object(build.subprocess, "run", fake):
+                        got, why = build.valve_signed(dll)
+                    self.assertEqual(got, ok, why)
+                    self.assertIn(text, why)
+
+    def test_rewind_reads_the_checked_pair(self):
+        # A stale copy under a shorter path in the game folder: given the folder, Rewind would pick it. It must be
+        # given the two files the check hashed, and its log must say it read them.
+        game = self.game("own-pair", Path(__file__), code=(b"real dll", b"real metadata"))  # valve_signed is faked
+        stale = game / "a"
+        stale.mkdir()
+        (stale / "GameAssembly.dll").write_bytes(b"stale dll")
+        (stale / "global-metadata.dat").write_bytes(b"stale metadata")
+        h = lambda b: hashlib.sha256(b).hexdigest()
+        p = paths()
+        p.game = game
+        p.rewind_exe = Path(__file__)  # exists; never run
+        p.root = OUT / "own-pair" / "recovered"
+        p.rewind_out = p.root / "rewind"
+        p.root.mkdir(parents=True)
+        seen = []
+
+        def fake_run(cmd, out=None, **kw):
+            seen.append([str(c) for c in cmd])
+            Path(out).write_text(f"binary:   {game / 'GameAssembly.dll'} (0.0 MB)\n"
+                                 f"metadata: {stale / 'global-metadata.dat'} (0.0 MB)\n", encoding="utf-8")
+            return 0
+
+        a = type("A", (), {"rewind_output": None})
+        with mock.patch.dict(build.KNOWN_BUILDS, {(h(b"real dll"), h(b"real metadata")): "synthetic"}), \
+                mock.patch.object(build, "valve_signed", lambda dll: (True, "test")), \
+                mock.patch.object(build, "run", fake_run), mock.patch.object(build, "WORK", OUT):
+            with self.assertRaises(SystemExit) as e:
+                build.stage_recover(p, a)
+        dll, meta = build.game_files(game.resolve())
+        self.assertTrue(seen, str(e.exception))
+        cmd = seen[0]
+        self.assertEqual(cmd[1:5], ["decompile", str(dll), "--metadata", str(meta)])
+        self.assertNotIn(str(game.resolve()), cmd[5:])
+        # The fake log names the stale metadata: refused, and the output removed.
+        self.assertIn("refusing Rewind's output", str(e.exception))
+        self.assertIn(str(stale / "global-metadata.dat"), str(e.exception))
+        self.assertFalse(p.rewind_out.exists())
+
+    def test_rewind_output_in_game_refused(self):
+        game = self.game("own-cache")
+        cache = game / "rewind" / "assemblies"
+        cache.mkdir(parents=True)
+        for n in build.GAME_ASSEMBLIES:
+            (cache / f"{n}.dll").write_bytes(b"x")
+        for src in (game, cache, Path(str(cache).upper())):
+            with self.assertRaises(build.Refused) as e:
+                build.cached_assemblies(src, game)
+            self.assertIn("inside the game install", str(e.exception))
+        outside = fresh("own-cache-ok")
+        for n in build.GAME_ASSEMBLIES + ["Other"]:
+            (outside / f"{n}.dll").write_bytes(b"x")
+        src, files = build.cached_assemblies(outside, game)
+        self.assertEqual(sorted(files), sorted(build.GAME_ASSEMBLIES + ["Other"]))
+        self.assertTrue(all(f.parent == src for f in files.values()))
+
+    def test_rewind_output_link_refused(self):
+        game = self.game("own-link")
+        cache = fresh("own-link-cache")
+        elsewhere = fresh("own-link-elsewhere")
+        for n in build.GAME_ASSEMBLIES:
+            (cache / f"{n}.dll").write_bytes(b"x")
+        (elsewhere / "Evil.dll").write_bytes(b"x")
+        try:
+            os.symlink(elsewhere / "Evil.dll", cache / "Evil.dll")
+        except OSError:
+            # Without the symlink privilege: a junction, which any user may make, named like a DLL.
+            import _winapi
+            _winapi.CreateJunction(str(elsewhere), str(cache / "Evil.dll"))
+        with self.assertRaises(build.Refused) as e:
+            build.cached_assemblies(cache, game)
+        self.assertIn("outside", str(e.exception))
 
     def test_recover_stage_refuses(self):
         game = self.game("own-recover", build.RADICAL_EXE if build.RADICAL_EXE.is_file() else None)

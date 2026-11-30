@@ -9,7 +9,10 @@ Measured on 2026-11-29 from main at e5ffd81; the Steam removal (below) on 2026-1
 The recovered builds don't use Steam. On every target, PC and the Vita, the repair stage's platform pass (below) takes every Steamworks call out of the game's code. The game then starts without Steam and never loads `steam_api64.dll`, and Steamworks.dll isn't built. The shipped `GameAssembly.dll` still calls the real Steam, and serves only as the reference.
 
 Owning the game is still required:
-- `build.py`'s recover stage refuses to read the game unless two checks pass. The game's installed `Plugins/x86_64/steam_api64.dll` must pass `radical.exe --check-steam-api`, which uses WinVerifyTrust and needs the signer O=Valve Corp. And `GameAssembly.dll` and `global-metadata.dat` must be Steam build 24040403's, by SHA-256, the pair the T2D port's `doctor.py` uses.
+- `build.py`'s recover stage refuses to read the game unless two checks pass:
+  - The game's installed `Plugins/x86_64/steam_api64.dll` must pass `radical.exe --check-steam-api`, which uses WinVerifyTrust and needs the signer O=Valve Corp. Only exit 0 together with radical.exe's own pass line (`<file>: valid, signed by O=Valve Corp.`) counts. Any other output, a timeout (60 s) or a launch error is a refusal.
+  - `GameAssembly.dll` and `global-metadata.dat` must be Steam build 24040403's, by SHA-256, the pair the T2D port's `doctor.py` uses.
+  - Rewind then gets exactly those two files (`decompile <GameAssembly.dll> --metadata <global-metadata.dat>`), never the folder. Given a folder, Rewind searches it: the binary by ABI rank and then path length, the metadata by shortest path (`GameInput.FromDirectory`), so a stale copy elsewhere in the install could be read instead. The stage also checks Rewind's `binary:` and `metadata:` log lines name the checked files.
 - `radical.exe` checks the installed DLL itself before it loads anything (AGENTS.md).
 - Neither check can be switched off.
 
@@ -33,7 +36,7 @@ The level runs in `docs/coverage.md` can't be repeated on this PC either until t
 
 | Stage | What it does |
 | --- | --- |
-| `recover` | First the ownership check (see "Steam"): no Valve-signed `steam_api64.dll`, or a different game build, and the stage stops before Rewind reads anything. Then Rewind (`rewind.exe decompile <game> -o work/recovered/rewind --no-source --signatures <port's 60f1 library>`). With `--rewind-output <dir>` it copies an existing output instead and doesn't read the game. The port's `work/recover/assemblies` is that output, made from the same game files, Rewind build and library (`t2d-recover.txt` stamps it), and is what these figures use. |
+| `recover` | First the ownership check (see "Steam"): no Valve-signed `steam_api64.dll`, or a different game build, and the stage stops before Rewind reads anything. Then Rewind on the two checked files (`rewind.exe decompile <game>/GameAssembly.dll --metadata <data>/il2cpp_data/Metadata/global-metadata.dat -o work/recovered/rewind --no-source --signatures <port's 60f1 library>`). With `--rewind-output <dir>` it copies an existing output instead and doesn't read the game. That folder may not be in the game install. Only Assembly-CSharp, InControl and the assemblies they reference, transitively (`RecoveredRepairs closure`), are copied, 15 of the port's 44, each resolved inside the folder. The port's `work/recover/assemblies` is that output, made from the same game files, Rewind build and library (`t2d-recover.txt` stamps it). |
 | `repair` | The port's repair engine (`Engine`, `Edit`, `IL`, `Support`, `Expr`, `KnownBits`, `Patterns`) and all of its rules, plus this repo's rules (`tools/recovered/rules`), the platform pass and the shape passes (`tools/recovered/repairs`). They are compiled with the .NET Framework's csc against Cecil 0.10.0-beta6, as the port does. Our driver (`RecoveredRepairs.cs`) runs the engine on Rewind's IL as Rewind wrote it. On Assembly-CSharp it then runs the platform pass, which takes Steamworks out (below). It reads the written assembly back, and that assembly must name Steamworks nowhere. It doesn't run the port's 2018.2 retargeting, its InControl replacement or its fold-back passes: Radical keeps Unity 6's engine and class libraries, and InControl. Steamworks isn't repaired or built. Output: `work/recovered/il`, plus the gap lists. |
 | `link` | UnityLinker 6000.0.60f1 on Assembly-CSharp and InControl as root assemblies. Steamworks.dll is neither a root nor on the search path, so a reference left to it would stop the link. It links against the IL2CPP Windows player's own engine modules (`Variations/il2cpp/Managed`) and `unityaot-win32`, with `--rule-set=Minimal --core-action=link`. Rewind's own mscorlib and engine modules are not used. It keeps 41 assemblies: the set the game ships minus `UnityEngine.dll`, `__Generated.dll` and `Steamworks.dll`. |
 | `il2cpp` | `il2cpp.exe --convert-to-cpp --compile-cpp`, WindowsDesktop x64 or x86, with null checks and array bounds checks on and incremental GC at 3 ms (T2D's settings). It compiles with the installed MSVC 14.44 (VS 2022 Build Tools) through IL2CPP's own Bee build. Release configuration by default, `--config Master` for ReleasePlus (T2D's). If the C++ compiler rejects a method, the stage resolves each error to exactly one managed method (`cpp_errors.py`, below) and gates it, but only if the checked-in `tools/recovered/gate.txt` names it. Then it runs repair, link and il2cpp again. |
@@ -99,7 +102,9 @@ What this repo adds:
 
 `tools/recovered/repairs/Platform.cs` runs on Assembly-CSharp after the port's engine, whose rule hashes see Rewind's IL, and before the shape passes. Its rules are data written in the game's own names, as in the port. Each rule must match as written, or the pass fails and writes nothing. These all fail it:
 - a rule that matches nothing (`NO MATCH`);
+- a named stub whose full signature isn't exactly one method of its type (an overload is left alone);
 - a run of instructions found 0 times or more than once;
+- a sequence whose branch goes the other way: from the constant, the code that follows must reach the rule's continuation, and must not reach it with the opposite value;
 - a call found a different number of times than expected;
 - a branch into a replaced run;
 - a bad stack in a changed method (the port's `StackCheck`).
@@ -109,17 +114,17 @@ So a different release of the game stops the build instead of building wrong.
 | Kind | Target | Becomes | Sites |
 | --- | --- | --- | ---: |
 | Stub (defaults) | `SteamManager`: every method of it and of its 4 closures, but not its constructors | `Awake` never calls `SteamAPI.InitEx` or `RestartAppIfNecessary` and never quits. `Update`, `OnEnable`, `OnDestroy` and the leaderboard methods return defaults. `getInstance()` returns null | 21 |
-| | `Utils.setSteamDeck`, `UnityMain.dlcSteamFound` (no callers) | defaults | 2 |
-| Sequence | `UnityMain.Start`: `SteamManager.getInstance().m_bInitialized` | `true`: `Main.main()` runs without waiting for Steam, and no SteamManager is made | 1 |
+| | `System.Void Utils::setSteamDeck()`, `System.Boolean UnityMain::dlcSteamFound(System.Int32)` (no callers), by full signature | defaults | 2 |
+| Sequence | `UnityMain.Start`: `SteamManager.getInstance().m_bInitialized`, followed by `ldc.i4.0; ceq; brtrue` | `true`: `Main.main()` runs without waiting for Steam, and no SteamManager is made. The pass checks that true falls through to `call Main::main()` and false branches past it | 1 |
 | | `Utils.initUtils`: `STEAM_BUILD = true` | `false` | 1 |
 | | `Utils.initUtils`: `STEAM_DECK = ISteamUtils.IsSteamRunningOnSteamDeck()` (inlined) | `false` | 1 |
 | Default | `SteamUserStats.SetAchievement` and `StoreStats` (`Achievements.unlock`, `Platform.awardTrophy`, `mapTrophiesAndAward`) | arguments popped, `false` | 3 + 3 |
 | | `SteamUserStats.SetStat` (`Game.storyModeCompleted`, `Platform.sendEventTotalKills`, `sendEventCompleteGame`) | arguments popped, `false` | 5 |
-| Forward | `Utils.systemLanguageSteam` | `Utils.systemLanguageStandalone()` (`Application.systemLanguage`), which it fell back to without Steam | 1 |
+| Forward | `Utils.systemLanguageSteam` | `Utils.systemLanguageStandalone()` (`Application.systemLanguage`), which it fell back to without Steam. Radical's `Application.systemLanguage` is the user's: on PC their UI language (`GetUserDefaultUILanguage`), on the Vita the system language (`sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_LANG)`), mapped to Unity's `SystemLanguage` (`runtime/core/language.cpp`, tested by `radical_language_test`). It used to be English always | 1 |
 | Constructor store | `SteamManager`'s static constructor: `_pendingFinds`, `_pendingUploads`, `_pendingDownloads` (`List<CallResult<T>>`) | not set | 3 |
 | Prune | what still names Steamworks and nothing uses: 7 SteamManager fields, `LeaderboardState.Handle`, the 4 closures' `cr` fields and `b__0` callbacks, `OnGameOverlayActivated`, `OnUserStatsReceived`, the `MonoPInvokeCallback(typeof(SteamAPIWarningMessageHook_t))` on `SteamAPIDebugTextHook`, and the stubbed bodies' unused locals, which become `object` | removed | 19, plus locals |
 
-After the pass, nothing in the module may name the Steamworks assembly: no instruction operand, signature, field, local, attribute or type reference. The pass drops the assembly reference. The driver checks again on the assembly it wrote, because Cecil keeps a read module's type reference table until it writes. `RecoveredRepairs refs <dll> Steamworks` (`SteamRefs.cs`, adapted from the port's `Inventory.cs`) counts the references:
+After the pass, nothing in the module may name the Steamworks assembly: no instruction operand, signature, field, local, attribute or type reference. Attribute arguments are searched at any depth: a `typeof`, a `Type[]` or `object[]`, and a value boxed in an `object` parameter. The pass drops the assembly reference. The driver checks again on the assembly it wrote, because Cecil keeps a read module's type reference table until it writes. `RecoveredRepairs refs <dll> Steamworks` (`SteamRefs.cs`, adapted from the port's `Inventory.cs`) counts the references:
 
 | Assembly-CSharp | Steamworks members | Instruction sites | Methods | Other references (fields, locals, signatures, attributes, type refs) |
 | --- | ---: | ---: | ---: | ---: |
