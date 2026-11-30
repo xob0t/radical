@@ -9,6 +9,7 @@
 #include <map>
 #include <tuple>
 
+#include "audio/vorbis_setup.h"
 #include "core/log.h"
 #include "serialize/io.h"
 
@@ -289,8 +290,6 @@ private:
     uint64_t window_start_ = 0;
 };
 
-std::vector<uint8_t> packet_bytes(const ogg_packet& p) { return std::vector<uint8_t>(p.packet, p.packet + p.bytes); }
-
 }  // namespace
 
 bool can_decode(Codec c) {
@@ -307,28 +306,23 @@ std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint
     const double t0 = now_seconds();
     std::shared_ptr<VorbisHeaders> found;
     // libvorbis's VBR modes from quality 1.0 down to -0.1. Its setup header depends only on
-    // channels, rate and quality (and is the same across a range of qualities).
+    // channels, rate and quality (and is the same across a range of qualities). The headers are
+    // packed from the encoder's setup alone (vorbis_setup.c): the same bytes as through
+    // vorbis_analysis_init, without building the encoder's tables.
     for (int qi = 100; qi >= -10 && !found; qi--) {
         const float q = float(qi) / 100.0f;
         vorbis_info vi;
         vorbis_info_init(&vi);
-        if (vorbis_encode_init_vbr(&vi, channels, rate, q) == 0) {
-            vorbis_dsp_state vd;
-            vorbis_comment vc;
-            vorbis_comment_init(&vc);
-            if (vorbis_analysis_init(&vd, &vi) == 0) {
-                ogg_packet id, comment, setup;
-                if (vorbis_analysis_headerout(&vd, &vc, &id, &comment, &setup) == 0 &&
-                    crc32(setup.packet, size_t(setup.bytes)) == crc) {
-                    found = std::make_shared<VorbisHeaders>();
-                    found->ident = packet_bytes(id);
-                    found->comment = packet_bytes(comment);
-                    found->setup = packet_bytes(setup);
-                    found->quality = q;
-                }
-                vorbis_dsp_clear(&vd);
+        RadicalVorbisHeaders h;
+        if (vorbis_encode_init_vbr(&vi, channels, rate, q) == 0 && radical_vorbis_headers(&vi, &h)) {
+            if (crc32(h.setup, size_t(h.setup_bytes)) == crc) {
+                found = std::make_shared<VorbisHeaders>();
+                found->ident.assign(h.ident, h.ident + h.ident_bytes);
+                found->comment.assign(h.comment, h.comment + h.comment_bytes);
+                found->setup.assign(h.setup, h.setup + h.setup_bytes);
+                found->quality = q;
             }
-            vorbis_comment_clear(&vc);
+            radical_vorbis_headers_free(&h);
         }
         vorbis_info_clear(&vi);
     }

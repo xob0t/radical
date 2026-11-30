@@ -36,6 +36,8 @@
 #include "audio/fsb5.h"
 #include "audio/mixer.h"
 #include "audio/output.h"
+#include "audio/vorbis_setup.h"
+#include <vorbis/vorbisenc.h>
 #include "core/log.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
@@ -519,6 +521,43 @@ bool wait_for(const std::function<bool()>& done) {
     return done();
 }
 
+// The Vorbis headers packed from an encoder setup alone (vorbis_setup.c) are libvorbis's own, as
+// vorbis_analysis_init and vorbis_analysis_headerout make them.
+void vorbis_setup_tests() {
+    std::printf("Vorbis setup headers without the encoder's state:\n");
+    int same = 0, total = 0;
+    for (int ch : {1, 2, 6})
+        for (int rate : {22050, 32000, 44100, 48000})
+            for (int qi : {100, 70, 40, 10, -10}) {
+                vorbis_info vi;
+                vorbis_info_init(&vi);
+                if (vorbis_encode_init_vbr(&vi, ch, rate, float(qi) / 100.0f) != 0) {
+                    vorbis_info_clear(&vi);
+                    continue;
+                }
+                total++;
+                RadicalVorbisHeaders h;
+                vorbis_dsp_state vd;
+                vorbis_comment vc;
+                vorbis_comment_init(&vc);
+                ogg_packet id, comment, setup;
+                if (radical_vorbis_headers(&vi, &h) && vorbis_analysis_init(&vd, &vi) == 0) {
+                    if (vorbis_analysis_headerout(&vd, &vc, &id, &comment, &setup) == 0 && id.bytes == h.ident_bytes &&
+                        comment.bytes == h.comment_bytes && setup.bytes == h.setup_bytes &&
+                        std::memcmp(id.packet, h.ident, size_t(id.bytes)) == 0 &&
+                        std::memcmp(comment.packet, h.comment, size_t(comment.bytes)) == 0 &&
+                        std::memcmp(setup.packet, h.setup, size_t(setup.bytes)) == 0)
+                        same++;
+                    vorbis_dsp_clear(&vd);
+                    radical_vorbis_headers_free(&h);
+                }
+                vorbis_comment_clear(&vc);
+                vorbis_info_clear(&vi);
+            }
+    check(total > 0 && same == total, "%d of %d encoder setups (1, 2, 6 channels; 22.05-48 kHz; quality -0.1 to 1) pack "
+          "the same three headers as through vorbis_analysis_init", same, total);
+}
+
 void first_play_tests() {
     std::printf("First plays (the loader reads, the streamer opens, the voice waits):\n");
     BankSpec spec;
@@ -777,6 +816,7 @@ void review_tests() {
     }
 
     first_play_tests();
+    vorbis_setup_tests();
 
     std::printf("Loop turned off at the boundary:\n");
     {
