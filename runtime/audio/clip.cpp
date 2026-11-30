@@ -34,9 +34,17 @@ private:
 }  // namespace
 
 std::shared_ptr<ClipAudio> ClipAudio::load(const std::string& name, std::shared_ptr<Bytes> bank, LoadType load_type,
-                                           std::string* error) {
+                                           std::string* error, double* file_seconds) {
+    double unused = 0;
+    double& file_time = file_seconds ? *file_seconds : unused;
+    auto read = [&](uint64_t offset, void* dst, size_t len) {
+        const double t0 = now_seconds();
+        const bool ok = bank->read(offset, dst, len);
+        file_time += now_seconds() - t0;
+        return ok;
+    };
     std::vector<uint8_t> head(std::min<uint64_t>(bank->size(), 4096));
-    if (!bank->read(0, head.data(), head.size())) {
+    if (!read(0, head.data(), head.size())) {
         if (error) *error = "cannot read the bank header";
         return nullptr;
     }
@@ -45,7 +53,7 @@ std::shared_ptr<ClipAudio> ClipAudio::load(const std::string& name, std::shared_
     if (!parse_fsb5(head.data(), head.size(), bank->size(), s, error, &need)) {
         if (need <= head.size() || need > bank->size()) return nullptr;
         head.resize(need);
-        if (!bank->read(0, head.data(), head.size()) || !parse_fsb5(head.data(), head.size(), bank->size(), s, error))
+        if (!read(0, head.data(), head.size()) || !parse_fsb5(head.data(), head.size(), bank->size(), s, error))
             return nullptr;
     }
     if (!can_decode(s.codec)) {
@@ -62,7 +70,7 @@ std::shared_ptr<ClipAudio> ClipAudio::load(const std::string& name, std::shared_
         data = std::make_shared<SliceBytes>(bank, s.data_offset, s.data_size);
     } else {
         std::vector<uint8_t> bytes(size_t(s.data_size));
-        if (!bank->read(s.data_offset, bytes.data(), bytes.size())) {
+        if (!read(s.data_offset, bytes.data(), bytes.size())) {
             if (error) *error = "cannot read the sound data";
             return nullptr;
         }

@@ -14,7 +14,9 @@
 #include "audio/output.h"
 #include "core/log.h"
 #include "core/native_thread.h"
+#include "core/platform.h"
 #include "core/profile.h"
+#include "player/player.h"
 #include "serialize/io.h"
 
 namespace radical::audio {
@@ -88,8 +90,26 @@ std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
 uint64_t g_clip_reads = 0;
 std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;
 
+FrameFigures g_frame;  // since the last take_frame; main thread
+int g_call_depth = 0;  // MainCall nesting
+
+bool trace() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADICAL_AUDIO_TRACE");
+        return v && *v == '1';
+    }();
+    return on;
+}
+
+int frame_now() { return int(player::state.frame_count); }
+
 void start() {
     g.tried = true;
+    const double t_start = platform::now();
+    struct Timed {
+        double t0;
+        ~Timed() { g_frame.start_seconds += platform::now() - t0; }
+    } timed{t_start};
     const AudioManagerData am = read_audio_manager();
     std::string spec = env("RADICAL_AUDIO");
     if (spec.empty()) {
@@ -184,9 +204,17 @@ void start() {
     }
     if (am.volume != 1.0f) g.mixer->set_listener_volume(am.volume);
     g.buf.resize(4096 * 2);
-    RLOG("audio", "engine: output %s, %s clock, %d Hz stereo, DSP block %d, %d real / %d virtual voices%s%s",
-         g.mode.c_str(), g.frame_driven ? "frame-driven" : "real-time", cfg.rate, cfg.block, cfg.real_voices,
-         cfg.virtual_voices, g.mode == "wav" ? ", file " : "", g.mode == "wav" ? wav_path.c_str() : "");
+    if (trace())
+        g.mixer->set_open_hook([](const OpenTimes& o) {
+            RLOG("audio", "trace: frame %d opens '%s' at clip frame %lld on the %s thread: decoder %.2f ms, first %zu "
+                 "frames %.2f ms; of it the file %.2f ms", frame_now(), o.clip ? o.clip->name().c_str() : "?",
+                 (long long)o.frame, o.worker ? "streamer" : "main", o.decoder_seconds * 1000, o.frames,
+                 o.fill_seconds * 1000, o.file_seconds * 1000);
+        });
+    RLOG("audio", "engine: output %s, %s clock, %d Hz stereo, DSP block %d, %d real / %d virtual voices%s%s; started in "
+         "%.1f ms", g.mode.c_str(), g.frame_driven ? "frame-driven" : "real-time", cfg.rate, cfg.block, cfg.real_voices,
+         cfg.virtual_voices, g.mode == "wav" ? ", file " : "", g.mode == "wav" ? wav_path.c_str() : "",
+         (platform::now() - t_start) * 1000);
 }
 
 std::shared_ptr<SharedFile> shared_file(const std::string& stream_path) {
@@ -226,13 +254,16 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
     g_clip_reads++;
     static profile::Counter* const timed_loads = profile::counter("audio: clip bank header read");
     profile::Scope timed(timed_loads);
+    const double t0 = platform::now();
+    double opened = t0, file_seconds = 0;
     std::shared_ptr<const ClipAudio> audio;
     if (clip->resource.empty()) {
         RWARN("audio", "AudioClip '%s' has no audio data", clip->name.c_str());
     } else if (std::shared_ptr<SharedFile> file = shared_file(clip->resource.path)) {
+        opened = platform::now();
         auto bank = std::make_shared<FileBytes>(file, clip->resource.offset, clip->resource.size);
         std::string error;
-        audio = ClipAudio::load(clip->name, bank, LoadType(clip->load_type), &error);
+        audio = ClipAudio::load(clip->name, bank, LoadType(clip->load_type), &error, &file_seconds);
         if (!audio)
             RERROR("audio", "AudioClip '%s': %s", clip->name.c_str(), error.c_str());
         else if (audio->length() > 0 && clip->frequency > 0 &&
@@ -240,8 +271,46 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
             RWARN("audio", "AudioClip '%s': bank says %d ch %d Hz, clip says %d ch %d Hz", clip->name.c_str(),
                   audio->channels(), audio->rate(), clip->channels, clip->frequency);
     }
+    const double t1 = platform::now();
+    g_frame.clip_reads++;
+    g_frame.read_seconds += t1 - t0;
+    // The file's open is timed as the file's: it is a card access too.
+    g_frame.file_seconds += file_seconds + (opened - t0);
+    if (trace()) {
+        static const char* const kLoad[] = {"decompress on load", "compressed in memory", "streaming"};
+        RLOG("audio", "trace: frame %d reads clip '%s' (%s, %s %d ch %d Hz, bank %llu bytes) on the main thread in "
+             "%.2f ms: the file's open %.2f ms, reads %.2f ms", frame_now(), clip->name.c_str(),
+             clip->load_type >= 0 && clip->load_type <= 2 ? kLoad[clip->load_type] : "?",
+             audio ? codec_name(audio->codec()) : "unreadable", audio ? audio->channels() : 0, audio ? audio->rate() : 0,
+             (unsigned long long)clip->resource.size, (t1 - t0) * 1000, (opened - t0) * 1000,
+             file_seconds * 1000);
+    }
     g_clips[clip] = audio;
     return audio;
+}
+
+MainCall::MainCall(bool play) : t0_(platform::now()), outer_(g_call_depth++ == 0) {
+    if (play) g_frame.plays++;
+}
+
+MainCall::~MainCall() {
+    g_call_depth--;
+    if (outer_) g_frame.main_seconds += platform::now() - t0_;
+}
+
+FrameFigures take_frame() {
+    FrameFigures f = g_frame;
+    g_frame = FrameFigures();
+    if (g.mixer) {
+        const Mixer::MainOpens o = g.mixer->take_main_opens();
+        f.opens = o.opens;
+        f.open_seconds = o.seconds;
+        f.file_seconds += o.file_seconds;
+        int64_t delay = 0;
+        g.mixer->take_starts(f.starts, delay);
+        f.start_delay_max = double(delay) / double(g.mixer->rate());
+    }
+    return f;
 }
 
 bool clip_audio_read(const AudioClip* clip) { return g_clips.count(clip) != 0; }
@@ -300,11 +369,11 @@ void shutdown() {
     if (g.output) g.output->close();
     const Mixer::Stats& s = g.mixer->stats();
     RLOG("audio", "mixer: %llu blocks (dspTime %.3f s), %llu voices started, %llu ended, peak %llu at once, "
-         "%llu underruns, %llu blocks over the real-voice limit, %llu stolen",
+         "%llu underruns, %llu blocks over the real-voice limit, %llu stolen; longest start delay %.1f ms",
          (unsigned long long)s.blocks.load(), g.mixer->dsp_time(), (unsigned long long)s.voices_started.load(),
          (unsigned long long)s.voices_ended.load(), (unsigned long long)s.peak_voices.load(),
          (unsigned long long)s.underruns.load(), (unsigned long long)s.virtual_blocks.load(),
-         (unsigned long long)s.stolen.load());
+         (unsigned long long)s.stolen.load(), double(s.start_delay_max.load()) * 1000.0 / double(g.mixer->rate()));
     uint64_t memory = 0;
     size_t loaded = 0;
     for (auto& [clip, audio] : g_clips)

@@ -79,7 +79,7 @@ public:
             } else {
                 n = std::min<int64_t>(n, int64_t(kChunk / frame_bytes));
                 scratch_.resize(size_t(n) * frame_bytes);
-                if (!data_->read(uint64_t(position_) * frame_bytes, scratch_.data(), scratch_.size())) {
+                if (!read_bytes(*data_, uint64_t(position_) * frame_bytes, scratch_.data(), scratch_.size())) {
                     failed_ = true;
                     break;
                 }
@@ -254,7 +254,7 @@ private:
             if (off >= data_->size()) return false;
             size_t want = size_t(std::min<uint64_t>(std::max<size_t>(kWindow, len), data_->size() - off));
             window_.resize(want);
-            if (!data_->read(off, window_.data(), want)) {
+            if (!read_bytes(*data_, off, window_.data(), want)) {
                 failed_ = true;
                 window_.clear();
                 return false;
@@ -298,6 +298,7 @@ std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint
     auto key = std::make_tuple(channels, rate, crc);
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
+    const double t0 = now_seconds();
     std::shared_ptr<VorbisHeaders> found;
     // libvorbis's VBR modes from quality 1.0 down to -0.1. Its setup header depends only on
     // channels, rate and quality (and is the same across a range of qualities).
@@ -326,11 +327,11 @@ std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint
         vorbis_info_clear(&vi);
     }
     if (found)
-        RLOG("audio", "Vorbis setup %08x (%d ch, %d Hz): rebuilt with libvorbis at quality %.2f (%zu bytes)", crc,
-             channels, rate, double(found->quality), found->setup.size());
+        RLOG("audio", "Vorbis setup %08x (%d ch, %d Hz): rebuilt with libvorbis at quality %.2f (%zu bytes) in %.1f ms",
+             crc, channels, rate, double(found->quality), found->setup.size(), (now_seconds() - t0) * 1000);
     else
-        RERROR("audio", "Vorbis setup %08x (%d ch, %d Hz): no libvorbis VBR mode has this setup header", crc, channels,
-               rate);
+        RERROR("audio", "Vorbis setup %08x (%d ch, %d Hz): no libvorbis VBR mode has this setup header (%.1f ms)", crc,
+               channels, rate, (now_seconds() - t0) * 1000);
     cache[key] = found;
     return found;
 }

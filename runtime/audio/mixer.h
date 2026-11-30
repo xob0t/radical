@@ -18,6 +18,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -44,6 +45,8 @@ public:
     const std::shared_ptr<const ClipAudio>& clip() const { return clip_; }
     int channels() const { return channels_; }
     bool file_backed() const { return !clip_->in_memory(); }
+    // The producer's time reading the file so far.
+    double file_seconds() const { return decoder_->file_seconds(); }
 
     std::atomic<bool> loop{false};
     std::atomic<bool> released{false};  // the mixer is done with it
@@ -89,6 +92,17 @@ struct Source {
     uint32_t oneshot_serial = 0, oneshot_mark = 0, stop_serial = 0;
     std::shared_ptr<Stream> stream;  // the main voice's
     std::shared_ptr<SourceShared> shared;
+};
+
+// Where a stream's opening took its time (Mixer::set_open_hook).
+struct OpenTimes {
+    const ClipAudio* clip = nullptr;
+    int64_t frame = 0;            // the clip frame it starts at
+    bool worker = false;          // opened on the streamer thread, not the main thread
+    double decoder_seconds = 0;   // the decoder made and seeked (a Vorbis setup's rebuild included)
+    double fill_seconds = 0;      // the first part decoded into the ring
+    double file_seconds = 0;      // of both, the file's reads
+    size_t frames = 0;            // frames in that first part
 };
 
 struct MixerConfig {
@@ -140,6 +154,18 @@ public:
     // Frees streams the mixer released. Main thread, any time (also done by the other calls).
     void collect();
 
+    // Called after each stream is opened, on the thread that opened it (tracing). Set before any play.
+    void set_open_hook(std::function<void(const OpenTimes&)> hook) { open_hook_ = std::move(hook); }
+    // Streams opened on the main thread since the last call, and their time (OpenTimes): main thread.
+    struct MainOpens {
+        int opens = 0;
+        double seconds = 0, file_seconds = 0;
+    };
+    MainOpens take_main_opens();
+    // Voices that started sounding since the last call, and the longest delay among them in output
+    // frames: from the clock at their Play (or their scheduled start) to their first output sample.
+    void take_starts(int& starts, int64_t& delay_max_frames);
+
     // --- Mixer thread -----------------------------------------------------------------------
     // Mixes `frames` stereo frames (interleaved float) into out, in whole DSP blocks (the rest
     // of a block waits for the next call).
@@ -149,6 +175,7 @@ public:
     struct Stats {
         std::atomic<uint64_t> blocks{0}, voices_started{0}, voices_ended{0}, underruns{0}, virtual_blocks{0},
             stolen{0}, peak_voices{0};
+        std::atomic<int64_t> start_delay_max{0};  // the run's longest start delay, output frames
     };
     const Stats& stats() const { return stats_; }
 
@@ -167,7 +194,9 @@ private:
     int64_t first_output(const Voice& v, int64_t now) const;
 
     MixerConfig config_;
+    std::function<void(const OpenTimes&)> open_hook_;
     // Main thread.
+    MainOpens main_opens_;
     std::vector<std::shared_ptr<Stream>> streams_;  // every live stream (owner)
     float listener_volume_ = 1;
     bool listener_paused_ = false;
@@ -186,6 +215,8 @@ private:
     bool paused_all_ = false;
     std::atomic<int64_t> clock_{0};
     Stats stats_;
+    std::atomic<int> frame_starts_{0};
+    std::atomic<int64_t> frame_delay_max_{0};
     // Streamer.
     std::mutex streams_mutex_;  // guards streams_ against the streamer
     std::condition_variable streamer_cv_;

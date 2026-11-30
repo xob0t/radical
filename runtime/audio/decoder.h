@@ -5,6 +5,7 @@
 // interleaved float in [-1, 1], at the sound's own rate and channel count.
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -18,6 +19,11 @@ class IFile;
 }
 
 namespace radical::audio {
+
+// A steady clock in seconds, for the audio code's own timing.
+inline double now_seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 class Bytes {
 public:
@@ -82,11 +88,22 @@ public:
     int64_t length() const { return length_; }  // frames
     int64_t position() const { return position_; }
     bool failed() const { return failed_; }
+    // Seconds spent reading a file (data that isn't in memory) so far.
+    double file_seconds() const { return file_seconds_; }
 
 protected:
+    // Reads through `data`, timing it when it reads a file.
+    bool read_bytes(Bytes& data, uint64_t offset, void* dst, size_t len) {
+        if (data.in_memory()) return data.read(offset, dst, len);
+        const double t0 = now_seconds();
+        const bool ok = data.read(offset, dst, len);
+        file_seconds_ += now_seconds() - t0;
+        return ok;
+    }
     int channels_ = 0, rate_ = 0;
     int64_t length_ = 0, position_ = 0;
     bool failed_ = false;
+    double file_seconds_ = 0;
 };
 
 // A decoder for `sound`, whose data (only the sound's data range, not the whole bank) is

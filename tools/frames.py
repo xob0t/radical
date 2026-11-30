@@ -11,7 +11,10 @@ time went: reading, SHA-256 and decoding, LZ4 and RGBA 4444's expansion), the GC
 them (the Vita's gc_collections, gc_ms and gc_pause_ms: how many, the collector's own time and the time the world was
 stopped, in all and the most in one frame; with gc_stops and gc_stop_max_ms, the stops and the longest one; with
 gc_slice_ms, the player's frame slices for the incremental GC; with gc_alloc_kib, what managed code allocated, in all
-and per frame p50 and max), and the peak of every other column the host added (the Vita's heaps: c_heap_used_mib,
+and per frame p50 and max), audio when the record has its au_ columns (the play calls; the main thread's time in audio
+icalls, in all and its worst frame; the clips read and the streams opened on the main thread and on the streamer
+thread, and their time; the voices started and the longest delay from a Play to its first sample; the most voices
+waiting for their data at a frame's end), and the peak of every other column the host added (the Vita's heaps: c_heap_used_mib,
 gc_heap_mib, cdram_used_mib, ...; host_ms is the time those took, outside work_ms). Quantiles are nearest rank, as the
 log's.
 
@@ -121,12 +124,33 @@ def summarize(rows, first, last):
         'gc_alloc_kib': sum(r.get('gc_alloc_kib', 0) for r in sel),
         'gc_alloc_kib_p50': quantile([r.get('gc_alloc_kib', 0) for r in sel], 0.5),
         'gc_alloc_kib_max': max((r.get('gc_alloc_kib', 0) for r in sel), default=0),
+        'audio': 'au_plays' in sel[0],
         'peaks': {},
     }
+    if out['audio']:
+        worst = max(sel, key=lambda r: r.get('au_main_ms', 0))
+        out.update({
+            'au_plays': sum(r.get('au_plays', 0) for r in sel),
+            'au_main_ms': sum(r.get('au_main_ms', 0) for r in sel),
+            'au_main_ms_max': worst.get('au_main_ms', 0),
+            'au_main_worst_frame': int(worst['frame']),
+            'au_clip_reads': sum(r.get('au_clip_reads', 0) for r in sel),
+            'au_read_ms': sum(r.get('au_read_ms', 0) for r in sel),
+            'au_opens': sum(r.get('au_opens', 0) for r in sel),
+            'au_open_ms': sum(r.get('au_open_ms', 0) for r in sel),
+            'au_file_ms': sum(r.get('au_file_ms', 0) for r in sel),
+            'au_start_ms': sum(r.get('au_start_ms', 0) for r in sel),
+            'au_worker_reads': sum(r.get('au_worker_reads', 0) for r in sel),
+            'au_worker_opens': sum(r.get('au_worker_opens', 0) for r in sel),
+            'au_worker_ms': sum(r.get('au_worker_ms', 0) for r in sel),
+            'au_starts': sum(r.get('au_starts', 0) for r in sel),
+            'au_start_delay_max': max((r.get('au_start_delay_ms', 0) for r in sel), default=0),
+            'au_waiting_max': max((r.get('au_waiting', 0) for r in sel), default=0),
+        })
     base = {'frame', 'work_ms', 'trim_ms', 'draw_mesh', 'device_draws', 'gc_collections', 'gc_ms', 'gc_pause_ms',
             'gc_stops', 'gc_stop_max_ms', 'gc_slice_ms', 'gc_alloc_kib'}
     for k in sel[0]:
-        if k not in base and not k.startswith('tp_'):
+        if k not in base and not k.startswith(('tp_', 'au_')):
             out['peaks'][k] = max(r[k] for r in sel)
     return out
 
@@ -182,6 +206,14 @@ def main(argv=None):
             if s['gc_alloc']:
                 gc += (f", {s['gc_alloc_kib'] / 1024:.1f} MiB allocated (per frame p50 {s['gc_alloc_kib_p50']:.1f} KiB, "
                        f"max {s['gc_alloc_kib_max']:.0f} KiB)")
+        if s['audio']:
+            gc += (f"; audio: {s['au_plays']:.0f} plays, the main thread {s['au_main_ms']:.1f} ms in audio calls (at "
+                   f"most {s['au_main_ms_max']:.1f} in a frame, frame {s['au_main_worst_frame']}; the engine's start "
+                   f"{s['au_start_ms']:.1f}), {s['au_clip_reads']:.0f} clips read there ({s['au_read_ms']:.1f} ms) and "
+                   f"{s['au_opens']:.0f} streams opened ({s['au_open_ms']:.1f} ms), the file {s['au_file_ms']:.1f} ms of "
+                   f"it; the streamer read {s['au_worker_reads']:.0f} clips and opened {s['au_worker_opens']:.0f} streams "
+                   f"({s['au_worker_ms']:.1f} ms); {s['au_starts']:.0f} voices started, the longest delay "
+                   f"{s['au_start_delay_max']:.1f} ms; at most {s['au_waiting_max']:.0f} waiting for data")
         if a.markdown:
             cells = ''
             if s['preload']:
