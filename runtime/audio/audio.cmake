@@ -63,6 +63,9 @@ add_library(radical_audio STATIC
 if(WIN32)
   target_sources(radical_audio PRIVATE runtime/audio/output_wasapi.cpp)
   target_link_libraries(radical_audio PUBLIC ole32)
+elseif(VITA)
+  target_sources(radical_audio PRIVATE runtime/audio/output_vita.cpp)  # sceAudioOut
+  target_link_libraries(radical_audio PUBLIC SceAudio_stub)
 endif()
 target_include_directories(radical_audio PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
 target_link_libraries(radical_audio PUBLIC radical_vorbis radical_serialize)
@@ -75,6 +78,10 @@ target_sources(radical_runtime PRIVATE
   runtime/bindings/audio.cpp
 )
 target_link_libraries(radical_runtime PUBLIC radical_audio)
+
+if(VITA)
+  return()  # radical-audio is a PC tool
+endif()
 
 # radical-audio: codec census, decoding clips to raw float for comparisons, mixer tests.
 add_executable(radical-audio hosts/audio/main.cpp runtime/core/log.cpp)

@@ -188,8 +188,7 @@ std::shared_ptr<SharedFile> shared_file(const std::string& stream_path) {
     full += name;
     auto it = g_files.find(full);
     if (it != g_files.end()) return it->second;
-    ser::StdFileSystem fs;
-    std::unique_ptr<ser::IFile> f = fs.open(full);
+    std::unique_ptr<ser::IFile> f = ser::default_file_system().open(full);
     if (!f) {
         RERROR("audio", "cannot open %s", full.c_str());
         return g_files[full] = nullptr;

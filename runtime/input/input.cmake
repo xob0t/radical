@@ -16,4 +16,6 @@ if(WIN32)
     runtime/input/xinput_win32.cpp
   )
   target_link_libraries(radical_runtime PUBLIC winmm)
+elseif(VITA)
+  target_sources(radical_runtime PRIVATE runtime/input/input_vita.cpp)  # sceCtrl and sceTouch
 endif()

@@ -1,14 +1,13 @@
 // Screen, the window and application focus; see screen.h.
 #include "player/screen.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cstring>
 
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "core/platform.h"
 #include "gfx/device.h"
 #include "player/player.h"
 
@@ -37,12 +36,8 @@ bool is_hidden_mode() { return std::strcmp(gfx::window_mode(), "normal") != 0; }
 // Fits a client size into the monitor's work area (less the window frame), keeping its aspect.
 void fit_to_work_area(int& w, int& h) {
     if (std::strcmp(gfx::window_mode(), "hidden") == 0) return;  // never shown: any size
-    RECT work;
-    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) return;
-    RECT frame = {0, 0, 0, 0};
-    AdjustWindowRect(&frame, WS_OVERLAPPEDWINDOW, FALSE);
-    int max_w = (work.right - work.left) - (frame.right - frame.left);
-    int max_h = (work.bottom - work.top) - (frame.bottom - frame.top);
+    int max_w, max_h;
+    if (!platform::window_client_limit(max_w, max_h)) return;
     if (w <= max_w && h <= max_h) return;
     double s = std::min(double(max_w) / w, double(max_h) / h);
     w = std::max(1, int(w * s));
@@ -66,11 +61,11 @@ void apply_size(int w, int h, const char* why) {
 void init() {
     if (g_inited) return;
     g_inited = true;
-    DEVMODEW dm = {};
-    dm.dmSize = sizeof dm;
-    for (DWORD i = 0; EnumDisplaySettingsW(nullptr, i, &dm); i++) {
-        if (dm.dmBitsPerPel != 32 && dm.dmBitsPerPel != 0) continue;
-        Resolution r{int32_t(dm.dmPelsWidth), int32_t(dm.dmPelsHeight), dm.dmDisplayFrequency, 1};
+    std::vector<platform::DisplayMode> modes;
+    platform::DisplayMode current;
+    platform::display_modes(modes, current);
+    for (const platform::DisplayMode& dm : modes) {
+        Resolution r{int32_t(dm.width), int32_t(dm.height), dm.hz, 1};
         bool dup = false;
         for (const Resolution& m : g_modes)
             dup |= m.width == r.width && m.height == r.height && m.numerator == r.numerator;
@@ -81,9 +76,9 @@ void init() {
         if (a.height != b.height) return a.height < b.height;
         return double(a.numerator) / a.denominator < double(b.numerator) / b.denominator;
     });
-    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm)) {
-        g_desktop = {int32_t(dm.dmPelsWidth), int32_t(dm.dmPelsHeight), dm.dmDisplayFrequency, 1};
-        if (dm.dmDisplayFrequency > 1) g_refresh = dm.dmDisplayFrequency;
+    if (current.width > 0) {
+        g_desktop = {int32_t(current.width), int32_t(current.height), current.hz, 1};
+        if (current.hz > 1) g_refresh = current.hz;
     }
     if (g_modes.empty()) g_modes.push_back(g_desktop);
 

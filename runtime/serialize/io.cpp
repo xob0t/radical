@@ -51,6 +51,13 @@ std::unique_ptr<IFile> StdFileSystem::open(const std::string& path) {
     return std::unique_ptr<IFile>(new StdFile(f, static_cast<uint64_t>(size)));
 }
 
+#ifndef __vita__
+IFileSystem& default_file_system() {
+    static StdFileSystem fs;
+    return fs;
+}
+#endif
+
 bool MemoryFile::read(uint64_t offset, void* dst, size_t len) {
     if (offset > data_.size() || len > data_.size() - offset) return false;
     if (len) std::memcpy(dst, data_.data() + offset, len);

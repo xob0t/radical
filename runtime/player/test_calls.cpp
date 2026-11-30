@@ -1,7 +1,9 @@
 // TEST-ONLY harness: an allowlist of the game's own static methods at given frames; see test_calls.h.
 #include "player/test_calls.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <cerrno>
 #include <cstdint>
@@ -149,6 +151,7 @@ void run(const Call& c) {
     if (!ok) RWARN("test-calls", "line %d threw (see the managed exception above)", c.line);
 }
 
+#ifdef _WIN32
 std::wstring widen(const std::string& s) {
     if (s.empty()) return std::wstring();
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
@@ -172,6 +175,42 @@ std::wstring canonical(const std::string& p) {
     for (wchar_t& c : r) c = wchar_t(std::towlower(c));
     return r;
 }
+
+#else
+// The Vita's paths are always absolute ("ux0:data/..."): '\' separators, lower case (its file
+// systems ignore case), "." and ".." resolved lexically, no trailing separator; empty for a
+// relative path or a ".." above the device.
+std::wstring canonical(const std::string& p) {
+    size_t colon = p.find(':');
+    if (colon == std::string::npos || colon == 0) return std::wstring();
+    std::vector<std::string> parts;
+    std::string part;
+    auto flush = [&]() {
+        if (part == "..") {
+            if (parts.empty()) return false;
+            parts.pop_back();
+        } else if (!part.empty() && part != ".") {
+            parts.push_back(part);
+        }
+        part.clear();
+        return true;
+    };
+    for (size_t i = colon + 1; i <= p.size(); i++) {
+        if (i == p.size() || p[i] == '/' || p[i] == '\\') {
+            if (!flush()) return std::wstring();
+        } else {
+            part += p[i];
+        }
+    }
+    std::wstring r;
+    for (size_t i = 0; i <= colon; i++) r += wchar_t(std::towlower(wchar_t(uint8_t(p[i]))));
+    for (size_t i = 0; i < parts.size(); i++) {
+        if (i) r += L'\\';
+        for (char c : parts[i]) r += wchar_t(std::towlower(wchar_t(uint8_t(c))));
+    }
+    return r;
+}
+#endif
 
 }  // namespace
 

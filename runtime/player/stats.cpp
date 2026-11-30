@@ -1,9 +1,6 @@
 // Frame and memory statistics for the log; see stats.h.
 #include "player/stats.h"
 
-#include <windows.h>
-#include <psapi.h>
-
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +10,7 @@
 
 #include "core/log.h"
 #include "core/object.h"
+#include "core/platform.h"
 #include "render/geometry_pool.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -48,15 +46,6 @@ DrawFrame draw_totals() {
     return {r.draw_mesh, r.draw_mesh_now, g.draws, g.buffer_writes, g.buffer_write_bytes, r.batches, r.batched_draws};
 }
 
-// Milliseconds since the process was created.
-double process_age_ms() {
-    FILETIME created, exited, kernel, user, now;
-    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return -1;
-    GetSystemTimePreciseAsFileTime(&now);
-    auto ticks = [](const FILETIME& f) { return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
-    return double(ticks(now) - ticks(created)) / 1e4;
-}
-
 double mib(double bytes) { return bytes / (1024.0 * 1024.0); }
 
 // The q-quantile (0..1) of `v`, nearest rank; `v` is reordered.
@@ -80,8 +69,6 @@ size_t texture_device_bytes(const gfx::Texture* t) {
 }
 
 void log_memory(const char* when) {
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    pmc.cb = sizeof pmc;
     // A figure that can't be read is logged as "unavailable", never as 0 MiB.
     auto figure = [](bool ok, double bytes) {
         if (!ok) return std::string("unavailable");
@@ -89,11 +76,10 @@ void log_memory(const char* when) {
         std::snprintf(buf, sizeof buf, "%.1f MiB", mib(bytes));
         return std::string(buf);
     };
-    const bool process_ok =
-        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc) != 0;
-    if (!process_ok) {
+    const platform::ProcessMemory pm = platform::process_memory();
+    if (pm.private_bytes < 0 || pm.working_set < 0) {
         static bool warned = false;
-        if (!warned) RWARN("mem", "GetProcessMemoryInfo failed (%lu): process figures unavailable", GetLastError());
+        if (!warned) RWARN("mem", "%s: process figures unavailable", platform::process_memory_error().c_str());
         warned = true;
     }
     int64_t gc_heap = il2cpp::il2cpp_gc_get_heap_size ? il2cpp::il2cpp_gc_get_heap_size() : -1;
@@ -137,7 +123,7 @@ void log_memory(const char* when) {
          "Mesh %.2f MiB CPU + %.2f MiB device; Mesh objects %.2f MiB native (%zu heap blocks, %.2f MiB with heap "
          "overhead), mesh blobs %zu (%zu uploaded), %.2f MiB with heap overhead; geometry pool %zu + %zu buffers, %.2f "
          "MiB; object tables %.2f MiB with heap overhead; device buffers %lld vertex + %lld index, %.2f MiB",
-         when, figure(process_ok, double(pmc.PrivateUsage)).c_str(), figure(process_ok, double(pmc.WorkingSetSize)).c_str(),
+         when, figure(pm.private_bytes >= 0, double(pm.private_bytes)).c_str(), figure(pm.working_set >= 0, double(pm.working_set)).c_str(),
          figure(gc_heap >= 0, double(gc_heap)).c_str(), figure(gc_used >= 0, double(gc_used)).c_str(),
          all_objects().size(), count[ClassID::GameObject],
          count[ClassID::MonoBehaviour], count[ClassID::Mesh], count[ClassID::Texture2D], count[ClassID::RenderTexture],
@@ -199,7 +185,7 @@ void frame_end(int frame, double work_seconds) {
                              t.batched_draws - g_draw_last.batched_draws});
     g_draw_last = t;
     for (int f : kStartupFrames)
-        if (frame == f) RLOG("stats", "start-up: frame %d ended %.0f ms after the process started", frame, process_age_ms());
+        if (frame == f) RLOG("stats", "start-up: frame %d ended %.0f ms after the process started", frame, platform::process_age_ms());
     if (g_window_first < 0) g_window_first = frame;
     g_window.push_back(ms);
     if (frame >= kSkipFrames) g_all.push_back(ms);

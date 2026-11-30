@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <map>
 #include <unordered_map>
 
@@ -452,10 +453,10 @@ void draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props,
 
 bool pass_drawn_by_camera(const ShaderPass& p) {
     for (auto& t : p.tags)
-        if (_stricmp(t.first.c_str(), "LightMode") == 0) {
+        if (strcasecmp(t.first.c_str(), "LightMode") == 0) {
             const std::string& m = t.second;
-            return _stricmp(m.c_str(), "Always") == 0 || _stricmp(m.c_str(), "ForwardBase") == 0 ||
-                   _stricmp(m.c_str(), "SRPDefaultUnlit") == 0;
+            return strcasecmp(m.c_str(), "Always") == 0 || strcasecmp(m.c_str(), "ForwardBase") == 0 ||
+                   strcasecmp(m.c_str(), "SRPDefaultUnlit") == 0;
         }
     return true;
 }
@@ -511,7 +512,7 @@ bool batching_enabled() {
 
 bool subshader_disables_batching(const SubShader& sub) {
     for (auto& t : sub.tags)
-        if (_stricmp(t.first.c_str(), "DisableBatching") == 0) return _stricmp(t.second.c_str(), "True") == 0;
+        if (strcasecmp(t.first.c_str(), "DisableBatching") == 0) return strcasecmp(t.second.c_str(), "True") == 0;
     return false;
 }
 

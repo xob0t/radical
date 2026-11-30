@@ -310,3 +310,42 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+==============================================================================
+The T2D Vita port's Cg shaders (t2d-no-fate-vita, tools/downgrade/shaders)
+  used for: the Cg ports of Terminator 2D: NO FATE's three shaders in
+  runtime/render/vita_programs.cpp (Vita builds), written after the port's
+  hand-written Cg versions and its docs/shaders.md
+==============================================================================
+
+MIT License
+
+Copyright (c) 2026 xob0t
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+vitasdk's runtime libraries (Vita builds only)
+  used for: newlib (C library), libstdc++ and libgcc (GCC runtime, under the
+  GCC Runtime Library Exception), pthread-embedded, and vitasdk's import stubs,
+  linked into the Vita VPK by the vitasdk/vitasdk toolchain. Their licences
+  come with vitasdk (https://github.com/vitasdk). The console's Cg compiler
+  (libshacccg.suprx) is not part of any build: it is loaded from the device's
+  ur0:data at run time.
+==============================================================================

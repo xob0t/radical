@@ -1,8 +1,6 @@
 // Frame time and pacing; see timing.h.
 #include "player/timing.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -10,26 +8,22 @@
 #include <string>
 
 #include "core/log.h"
+#include "core/platform.h"
 #include "gfx/device.h"
 #include "player/player.h"
 #include "player/screen.h"
-
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
 
 namespace radical::player::timing {
 
 namespace {
 
-LARGE_INTEGER g_freq, g_start;
+double g_start = 0;                // platform::now() at init
 bool g_inited = false;
 bool g_fixed = false;
 int g_vsync_override = -1;        // RADICAL_VSYNC, like a driver's vsync override
 double g_fixed_step = 0;          // deterministic mode: seconds per frame, 0 = fixedDeltaTime
 double g_frame_start = 0;         // real time the current frame started
 double g_next_deadline = 0;       // targetFrameRate pacing
-HANDLE g_timer = nullptr;
 
 // Stats for the log: real frame times over a window.
 int g_stat_frames = 0;
@@ -37,41 +31,16 @@ double g_stat_start = 0, g_stat_min = 1e9, g_stat_max = 0;
 int g_stat_fixed_steps_base = 0;
 double g_stat_game_base = 0;
 
-double now() {
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return double(t.QuadPart - g_start.QuadPart) / double(g_freq.QuadPart);
-}
+double now() { return platform::now() - g_start; }
 
-void sleep_until(double deadline) {
-    for (;;) {
-        double left = deadline - now();
-        if (left <= 0) return;
-        if (left > 0.0015) {
-            // Waitable timer to ~0.5 ms before, then spin: Sleep alone overshoots by a tick.
-            double coarse = left - 0.001;
-            if (g_timer) {
-                LARGE_INTEGER due;
-                due.QuadPart = -LONGLONG(coarse * 1e7);  // relative, 100 ns units
-                if (SetWaitableTimer(g_timer, &due, 0, nullptr, nullptr, FALSE)) {
-                    WaitForSingleObject(g_timer, INFINITE);
-                    continue;
-                }
-            }
-            Sleep(DWORD(coarse * 1000));
-        } else {
-            YieldProcessor();
-        }
-    }
-}
+void sleep_until(double deadline) { platform::sleep_until(deadline + g_start); }
 
 }  // namespace
 
 void init() {
     if (g_inited) return;
     g_inited = true;
-    QueryPerformanceFrequency(&g_freq);
-    QueryPerformanceCounter(&g_start);
+    g_start = platform::now();
     if (const char* e = std::getenv("RADICAL_FIXED_DT"); e && *e && std::strcmp(e, "0") != 0) {
         g_fixed = true;
         double v = std::atof(e);
@@ -80,11 +49,6 @@ void init() {
     if (const char* e = std::getenv("RADICAL_VSYNC"); e && *e) {
         g_vsync_override = std::clamp(std::atoi(e), 0, 4);
         RLOG("time", "RADICAL_VSYNC=%d: overrides QualitySettings.vSyncCount for pacing", g_vsync_override);
-    }
-    g_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (!g_timer) {
-        g_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
-        timeBeginPeriod(1);
     }
     if (g_fixed)
         RLOG("time", "deterministic time (RADICAL_FIXED_DT): %s per frame, no pacing",
