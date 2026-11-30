@@ -53,7 +53,7 @@ private:
 void log(const char* when, int top = 40);
 // Called by the player at each frame's end with the frame's work time. A frame whose work took at
 // least RADICAL_PROFILE_SLOW_MS (default 50) gets its own breakdown in the log, the first 200 such
-// frames: the frame's time in timed scopes and outside them, and its counters by self time (at most
+// frames after frame 0 (whose start-up "frame 0 end" covers): the frame's time in timed scopes and outside them, and its counters by self time (at most
 // `top`). So a slow frame's icalls, asset loads and engine phases can be told from the game's code.
 void frame_end(int frame, double work_ms, int top = 12);
 // Writes every counter as a TSV (name, calls, total ms, self ms); false if it can't.

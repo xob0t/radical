@@ -647,6 +647,21 @@ size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
     return off;
 }
 
+// The rings are made at the first frame rendered, not at the first batch: on the Vita a ring's device memory (a kernel
+// block of its own for the 4 MiB vertex ring, mapped for the GPU, and both cleared) took 68 ms, in whichever frame first
+// batched (T2D: frame 393, in its attract sequence). The first frame is usually a loading one.
+void make_rings(gfx::Device* dev) {
+    static bool made = false;
+    if (made || !dev || !batching_enabled()) return;
+    made = true;
+    for (int k = 0; k < 2; k++) {
+        Ring& r = g_ring[k];
+        if (r.buf) continue;
+        r.buf = dev->create_buffer(gfx::BufferKind(k), r.space.capacity(), nullptr, gfx::BufferUsage::Static);
+        r.space.reset();
+    }
+}
+
 // After the frame's present: the rings' ranges this frame wrote are fenced, and those the GPU is done with are free.
 void rings_end_frame(gfx::Device* dev) {
     if (!dev) return;
@@ -1377,6 +1392,7 @@ void render_camera_scene(Camera* cam) {
 void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
     gfx::Device* dev = device();
     if (dev && !dev->pump_events()) player::state.quit_requested = true;
+    make_rings(dev);
     std::vector<Camera*> cams = cameras;
     std::stable_sort(cams.begin(), cams.end(), [](Camera* a, Camera* b) {
         bool ta = a->target_texture != nullptr, tb = b->target_texture != nullptr;

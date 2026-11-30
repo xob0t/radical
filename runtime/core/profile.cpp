@@ -107,7 +107,8 @@ void frame_end(int frame, double work_ms, int top) {
         const double ms = v ? std::atof(v) : 0.0;
         return ms > 0 ? ms : 50.0;
     }();
-    if (work_ms >= slow_ms && g_slow_frames_logged < 200) {
+    // Frame 0 (start-up, and the scopes before it) is in the "frame 0 end" profile.
+    if (frame > 0 && work_ms >= slow_ms && g_slow_frames_logged < 200) {
         g_slow_frames_logged++;
         std::sort(g_frame_counters.begin(), g_frame_counters.end(),
                   [](Counter* a, Counter* b) { return a->frame_self_ns > b->frame_self_ns; });

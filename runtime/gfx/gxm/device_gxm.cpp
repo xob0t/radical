@@ -170,23 +170,27 @@ private:
         return nullptr;
     }
 
+    // A kernel memory block, mapped for the GPU. On a console this takes tens of milliseconds (27-61 ms seen for 4 and
+    // 16 MiB), so each is logged with its time.
     Block* new_block(size_t size, bool own) {
         const double t0 = platform::now();
-        Block* b = make_block(size, own);
-        g_blocks.seconds += platform::now() - t0;
-        g_blocks.made += b != nullptr;
-        return b;
-    }
-
-    Block* make_block(size_t size, bool own) {
         SceUID uid = sceKernelAllocMemBlock(own ? "radical_gxm_own" : "radical_gxm_heap", type_, SceSize(size), nullptr);
         if (uid < 0) {
+            g_blocks.seconds += platform::now() - t0;
             RWARN("gxm", "%s: sceKernelAllocMemBlock(%zu KiB) failed: 0x%08x", name_, size >> 10, unsigned(uid));
             return nullptr;
         }
         void* base = nullptr;
         sceKernelGetMemBlockBase(uid, &base);
+        const double t1 = platform::now();
         int r = sceGxmMapMemory(base, SceSize(size), SceGxmMemoryAttribFlags(SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE));
+        const double t2 = platform::now();
+        g_blocks.seconds += t2 - t0;
+        if (r >= 0) {
+            g_blocks.made++;
+            RLOG("gxm", "%s: block of %zu KiB%s made: allocated in %.1f ms, mapped in %.1f ms", name_, size >> 10,
+                 own ? " (one allocation's own)" : "", (t1 - t0) * 1000, (t2 - t1) * 1000);
+        }
         if (r < 0) {
             RERROR("gxm", "%s: sceGxmMapMemory failed: 0x%08x", name_, unsigned(r));
             sceKernelFreeMemBlock(uid);
@@ -208,9 +212,13 @@ private:
         Block* b = blocks_[i];
         const double t0 = platform::now();
         sceGxmUnmapMemory(b->base);
+        const double t1 = platform::now();
         sceKernelFreeMemBlock(b->uid);
-        g_blocks.seconds += platform::now() - t0;
+        const double t2 = platform::now();
+        g_blocks.seconds += t2 - t0;
         g_blocks.released++;
+        RLOG("gxm", "%s: block of %zu KiB%s released: unmapped in %.1f ms, freed in %.1f ms", name_, b->size >> 10,
+             b->own ? " (one allocation's own)" : "", (t1 - t0) * 1000, (t2 - t1) * 1000);
         stats_.reserved -= b->size;
         stats_.blocks--;
         blocks_.erase(blocks_.begin() + ptrdiff_t(i));
