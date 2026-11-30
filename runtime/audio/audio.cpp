@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <future>
@@ -92,6 +93,8 @@ uint64_t g_clip_reads = 0;
 std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;  // under g_files_mutex: the loader opens them
 std::mutex g_files_mutex;
 std::atomic<int> g_frame_no{0};  // the frame, for the worker threads' trace lines
+std::mutex g_trace_mutex;
+std::vector<std::string> g_trace_lines;  // the worker threads' trace lines, logged by take_frame
 
 FrameFigures g_frame;  // since the last take_frame; main thread
 int g_call_depth = 0;  // MainCall nesting
@@ -218,21 +221,31 @@ void start() {
     g.buf.resize(4096 * 2);
     if (trace())
         g.mixer->set_open_hook([](const OpenTimes& o) {
-            // The worker threads' lines name the frame the main thread was in, about.
+            // The worker threads' lines name the frame the main thread was in, about. They are kept for
+            // the main thread to log at the frame's end (take_frame): a log line is a write to the card,
+            // and the streamer must not wait on one while the voices it fills play.
             const int frame = o.worker ? g_frame_no.load(std::memory_order_relaxed) : frame_now();
             const ClipAudio* c = o.clip;
-            if (o.clip_read) {
-                RLOG("audio", "trace: frame %d reads clip '%s' (%s, %s %d ch %d Hz, %llu bytes read ahead) on the loader "
-                     "thread in %.2f ms: the file's open and reads %.2f ms%s", frame, c->name().c_str(),
-                     load_type_name(c->load_type()), o.ok ? codec_name(c->codec()) : "unreadable", c->channels(),
-                     c->rate(), (unsigned long long)c->read_ahead_bytes(), o.decoder_seconds * 1000,
-                     o.file_seconds * 1000, o.ok ? "" : "; it failed");
+            char line[512];
+            if (o.clip_read)
+                std::snprintf(line, sizeof line, "trace: frame %d reads clip '%s' (%s, %s %d ch %d Hz, %llu bytes read "
+                              "ahead) on the loader thread in %.2f ms: the file's open and reads %.2f ms%s", frame,
+                              c->name().c_str(), load_type_name(c->load_type()),
+                              o.ok ? codec_name(c->codec()) : "unreadable", c->channels(), c->rate(),
+                              (unsigned long long)c->read_ahead_bytes(), o.decoder_seconds * 1000,
+                              o.file_seconds * 1000, o.ok ? "" : "; it failed");
+            else
+                std::snprintf(line, sizeof line, "trace: frame %d opens '%s' at clip frame %lld on the %s thread: decoder "
+                              "%.2f ms, first %u frames %.2f ms; of it the file %.2f ms%s", frame,
+                              c ? c->name().c_str() : "?", (long long)o.frame, o.worker ? "streamer" : "main",
+                              o.decoder_seconds * 1000, unsigned(o.frames), o.fill_seconds * 1000,
+                              o.file_seconds * 1000, o.ok ? "" : "; it failed");
+            if (!o.worker) {
+                RLOG("audio", "%s", line);
                 return;
             }
-            RLOG("audio", "trace: frame %d opens '%s' at clip frame %lld on the %s thread: decoder %.2f ms, first %zu "
-                 "frames %.2f ms; of it the file %.2f ms%s", frame, c ? c->name().c_str() : "?", (long long)o.frame,
-                 o.worker ? "streamer" : "main", o.decoder_seconds * 1000, o.frames, o.fill_seconds * 1000,
-                 o.file_seconds * 1000, o.ok ? "" : "; it failed");
+            std::lock_guard<std::mutex> lock(g_trace_mutex);
+            g_trace_lines.emplace_back(line);
         });
     RLOG("audio", "engine: output %s, %s clock, %d Hz stereo, DSP block %d, %d real / %d virtual voices%s%s; started in "
          "%.1f ms", g.mode.c_str(), g.frame_driven ? "frame-driven" : "real-time", cfg.rate, cfg.block, cfg.real_voices,
@@ -342,6 +355,14 @@ FrameFigures take_frame() {
     FrameFigures f = g_frame;
     g_frame = FrameFigures();
     g_frame_no.store(frame_now() + 1, std::memory_order_relaxed);
+    if (trace()) {
+        std::vector<std::string> lines;
+        {
+            std::lock_guard<std::mutex> lock(g_trace_mutex);
+            lines.swap(g_trace_lines);
+        }
+        for (const std::string& l : lines) RLOG("audio", "%s", l.c_str());
+    }
     if (g.mixer) {
         g.mixer->take_worker(f.worker_reads, f.worker_opens, f.worker_seconds);
         f.waiting = g.mixer->waiting();
