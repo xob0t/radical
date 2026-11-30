@@ -47,13 +47,13 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/appmgr.h>
 #include <psp2/power.h>
 
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <atomic>
 #include <algorithm>
 #include <exception>
 #include <string>
@@ -196,71 +196,211 @@ void log_memory(const char* when) {
          mib(fm.size_cdram), mib(fm.size_phycont));
 }
 
-// GC collections, timed from Boehm's collection events (GC_EVENT_START to GC_EVENT_END: with the non-incremental
-// collector the game build uses, the world is stopped for all of it). libil2cpp registers its own callback
-// (BoehmGC.cpp), so ours chains to it. The callback runs under the GC lock on whichever thread collects.
+// GC collections, timed from Boehm's collection events. A collection runs from GC_EVENT_START to GC_EVENT_END. The
+// world is stopped only from GC_EVENT_PRE_STOP_WORLD to GC_EVENT_POST_START_WORLD: the mark phase (bdwgc's
+// GC_stopped_mark). The sweep that follows runs with the other threads going, though one that allocates waits for the
+// collector's lock. So frames.tsv and the log's gc line give both: gc_ms, the collections, and gc_pause_ms, the world
+// stopped. libil2cpp registers its own callback (BoehmGC.cpp), so ours chains to it.
+// The callback runs under the collector's lock, on whichever thread collects. What it writes is read under that lock
+// too (GC_call_with_alloc_lock): a snapshot is one moment's, and the end-of-run copy can't race a collection. Nothing
+// here allocates in the callback: the per-collection lists are reserved before it is set and never grow.
 extern "C" {
 typedef void (*GcEventProc)(int);
+typedef void* (*GcFn)(void*);
 GcEventProc GC_get_on_collection_event(void);
 void GC_set_on_collection_event(GcEventProc);
+void* GC_call_with_alloc_lock(GcFn, void*);
 }
+enum { kGcStart = 0, kGcEnd = 5, kGcPreStopWorld = 6, kGcPostStartWorld = 9 };  // bdwgc's GCEventType (gc.h)
+struct GcTotals {
+    uint32_t collections = 0;
+    uint64_t collection_us = 0;
+    uint32_t pauses = 0;
+    uint64_t pause_us = 0;
+};
+constexpr size_t kGcKept = 8192;  // the collections whose times are kept for the end's quantiles
+bool g_gc_timed = false;
 GcEventProc g_gc_chained = nullptr;
-SceInt64 g_gc_start_us = 0;
-std::atomic<uint32_t> g_gc_count{0};
-std::atomic<uint64_t> g_gc_total_us{0};
-std::vector<float> g_gc_pauses_ms;  // every collection's time; written under the GC lock, read at the end of the run
+SceInt64 g_gc_start_us = 0, g_gc_stop_us = 0;  // under the collector's lock
+GcTotals g_gc;                                 // under the collector's lock
+std::vector<float> g_gc_ms, g_gc_pause_ms;     // each collection's, and each stop's; under the collector's lock
+GcTotals g_gc_row;                             // frames.tsv's: the totals at the first frame's start, then each row's
 
 void on_gc_event(int event) {
-    if (event == 0) {  // GC_EVENT_START
-        g_gc_start_us = sceKernelGetProcessTimeWide();
-    } else if (event == 5 && g_gc_start_us) {  // GC_EVENT_END
-        const SceInt64 us = sceKernelGetProcessTimeWide() - g_gc_start_us;
-        g_gc_start_us = 0;
-        g_gc_total_us += uint64_t(us);
-        g_gc_count++;
-        if (g_gc_pauses_ms.size() < 100000) g_gc_pauses_ms.push_back(float(us) / 1000.0f);
+    const SceInt64 now = sceKernelGetProcessTimeWide();
+    switch (event) {
+        case kGcStart:
+            g_gc_start_us = now;
+            break;
+        case kGcPreStopWorld:
+            g_gc_stop_us = now;
+            break;
+        case kGcPostStartWorld:
+            if (g_gc_stop_us) {
+                const SceInt64 us = now - g_gc_stop_us;
+                g_gc_stop_us = 0;
+                g_gc.pauses++;
+                g_gc.pause_us += uint64_t(us);
+                if (g_gc_pause_ms.size() < kGcKept) g_gc_pause_ms.push_back(float(us) / 1000.0f);
+            }
+            break;
+        case kGcEnd:
+            if (g_gc_start_us) {
+                const SceInt64 us = now - g_gc_start_us;
+                g_gc_start_us = 0;
+                g_gc.collections++;
+                g_gc.collection_us += uint64_t(us);
+                if (g_gc_ms.size() < kGcKept) g_gc_ms.push_back(float(us) / 1000.0f);
+            }
+            break;
+        default:
+            break;
     }
     if (g_gc_chained) g_gc_chained(event);
 }
 
+void* copy_gc_totals(void* out) {
+    *static_cast<GcTotals*>(out) = g_gc;
+    return nullptr;
+}
+
+// The totals, as one moment's (under the collector's lock).
+GcTotals gc_totals() {
+    GcTotals t;
+    if (g_gc_timed) GC_call_with_alloc_lock(copy_gc_totals, &t);
+    return t;
+}
+
 void time_gc() {
-    g_gc_pauses_ms.reserve(4096);
+    g_gc_ms.reserve(kGcKept);
+    g_gc_pause_ms.reserve(kGcKept);
     g_gc_chained = GC_get_on_collection_event();
     GC_set_on_collection_event(on_gc_event);
+    g_gc_timed = true;
+}
+
+struct GcCopy {
+    GcTotals totals;
+    std::vector<float> ms, pause_ms;  // reserved to kGcKept before the copy, so it doesn't allocate under the lock
+};
+
+void* copy_gc(void* out) {
+    GcCopy& c = *static_cast<GcCopy*>(out);
+    c.totals = g_gc;
+    c.ms.assign(g_gc_ms.begin(), g_gc_ms.end());
+    c.pause_ms.assign(g_gc_pause_ms.begin(), g_gc_pause_ms.end());
+    return nullptr;
+}
+
+// Nearest rank, as frames.py and the log's other quantiles.
+double quantile_of(std::vector<float>& v, double q) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return double(v[size_t(q * double(v.size() - 1) + 0.5)]);
 }
 
 void log_gc() {
-    std::vector<float> p = g_gc_pauses_ms;
-    std::sort(p.begin(), p.end());
-    auto at = [&](double q) { return p.empty() ? 0.0 : double(p[std::min(p.size() - 1, size_t(q * double(p.size())))]); };
-    RLOG("gc", "%u collections, %.1f ms in all; each p50 %.2f / p90 %.2f / max %.2f ms", unsigned(g_gc_count.load()),
-         double(g_gc_total_us.load()) / 1000.0, at(0.5), at(0.9), p.empty() ? 0.0 : double(p.back()));
+    if (!g_gc_timed) return;
+    GcCopy c;
+    c.ms.reserve(kGcKept);
+    c.pause_ms.reserve(kGcKept);
+    GC_call_with_alloc_lock(copy_gc, &c);
+    RLOG("gc", "%u collections, %.1f ms in all, each p50 %.2f / p90 %.2f / max %.2f ms; the world stopped %u times, "
+         "%.1f ms in all, each p50 %.2f / p90 %.2f / max %.2f ms", unsigned(c.totals.collections),
+         double(c.totals.collection_us) / 1000.0, quantile_of(c.ms, 0.5), quantile_of(c.ms, 0.9),
+         quantile_of(c.ms, 1.0), unsigned(c.totals.pauses), double(c.totals.pause_us) / 1000.0,
+         quantile_of(c.pause_ms, 0.5), quantile_of(c.pause_ms, 0.9), quantile_of(c.pause_ms, 1.0));
 }
 
-// The CPU, bus and GPU clocks. An app starts at the system's defaults (CPU 333 MHz, GPU 111 MHz on a console); the
-// game asks for the highest an app may set, as the Vita's ports do, unless RADICAL_VITA_CLOCKS=system.
+// The CPU and GPU clocks. An app starts at the system's defaults (CPU 333 MHz, GPU 111 MHz on a console); the game
+// asks for the highest an app may set, as the Vita's ports do, unless RADICAL_VITA_CLOCKS=system. Each setter's result
+// and what the clock reads back are logged. The bus clock is only read: no hardware test has shown that setting it
+// does anything (it reads 222 MHz before and after). A suspend and resume can put the system's clocks back, so the
+// resume watch (watch_resume) applies them again; with RADICAL_VITA_CLOCKS=system it only logs what they read.
+constexpr int kCpuMHz = 444, kGpuMHz = 222, kGpuXbarMHz = 166;
+bool g_system_clocks = false;
+
+void apply_clocks(const char* when) {
+    if (g_system_clocks) {
+        RLOG("host", "clocks (%s): the system's, RADICAL_VITA_CLOCKS=system: CPU %d MHz, bus %d MHz, GPU %d MHz, GPU "
+             "crossbar %d MHz", when, scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(),
+             scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
+        return;
+    }
+    const int r_cpu = scePowerSetArmClockFrequency(kCpuMHz);
+    const int r_gpu = scePowerSetGpuClockFrequency(kGpuMHz);
+    const int r_xbar = scePowerSetGpuXbarClockFrequency(kGpuXbarMHz);
+    const int cpu = scePowerGetArmClockFrequency(), gpu = scePowerGetGpuClockFrequency();
+    const int xbar = scePowerGetGpuXbarClockFrequency(), bus = scePowerGetBusClockFrequency();
+    const bool ok = r_cpu >= 0 && r_gpu >= 0 && r_xbar >= 0 && cpu == kCpuMHz && gpu == kGpuMHz && xbar == kGpuXbarMHz;
+    if (ok) {
+        RLOG("host", "clocks (%s): CPU %d MHz set (0x%08X), reads %d; GPU %d MHz set (0x%08X), reads %d; GPU crossbar %d "
+             "MHz set (0x%08X), reads %d; bus reads %d MHz (not set)", when, kCpuMHz, unsigned(r_cpu), cpu, kGpuMHz,
+             unsigned(r_gpu), gpu, kGpuXbarMHz, unsigned(r_xbar), xbar, bus);
+    } else {
+        RWARN("host", "clocks (%s): not all as asked: CPU %d MHz set (0x%08X), reads %d; GPU %d MHz set (0x%08X), reads "
+              "%d; GPU crossbar %d MHz set (0x%08X), reads %d; bus reads %d MHz (not set)", when, kCpuMHz,
+              unsigned(r_cpu), cpu, kGpuMHz, unsigned(r_gpu), gpu, kGpuXbarMHz, unsigned(r_xbar), xbar, bus);
+    }
+}
+
 void set_clocks() {
     const char* e = std::getenv("RADICAL_VITA_CLOCKS");
-    if (!(e && std::strcmp(e, "system") == 0)) {
-        scePowerSetArmClockFrequency(444);
-        scePowerSetBusClockFrequency(222);
-        scePowerSetGpuClockFrequency(222);
-        scePowerSetGpuXbarClockFrequency(166);
-    }
-    RLOG("host", "clocks (%s): CPU %d MHz, bus %d MHz, GPU %d MHz, GPU crossbar %d MHz",
-         e && std::strcmp(e, "system") == 0 ? "the system's, RADICAL_VITA_CLOCKS=system" : "set by the host",
-         scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(),
-         scePowerGetGpuXbarClockFrequency());
+    g_system_clocks = e && std::strcmp(e, "system") == 0;
+    apply_clocks("start");
 }
 
-// The Vita's heaps, in every row of frames.tsv (player/stats.h), and the GC collections that frame (count and ms).
+// ScePower's notifications: a system resume (SCE_POWER_CB_SYSTEM_RESUME, or the one after it) applies the clocks again.
+// Every notification is logged, so a run shows what the console sent.
+int on_power(int, int, int info, void*) {
+    RLOG("host", "power notification 0x%08X", unsigned(info));
+    if (info & (SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME)) apply_clocks("resumed: power callback");
+    return 0;
+}
+
+// The resume watch: a thread of its own (made through the thread wrap, like every thread here, so the collector can
+// stop it) that holds the power callback (callbacks run on the thread that made them, while it waits with CB) and
+// polls AppMgr's system events, whose SCE_APPMGR_SYSTEMEVENT_ON_RESUME comes when the app is resumed from the
+// LiveArea. Either one applies the clocks again.
+void* watch_resume(void*) {
+    const SceUID cb = sceKernelCreateCallback("radical_power", 0, on_power, nullptr);
+    const int r = cb < 0 ? cb : scePowerRegisterCallback(cb);
+    RLOG("host", "resume watch: power callback %s (0x%08X); AppMgr's resume event polled every 500 ms",
+         r >= 0 ? "registered" : "NOT registered", unsigned(r));
+    for (;;) {
+        sceKernelDelayThreadCB(500 * 1000);
+        for (int i = 0; i < 4; i++) {
+            SceAppMgrSystemEvent ev;
+            std::memset(&ev, 0, sizeof ev);
+            if (sceAppMgrReceiveSystemEvent(&ev) < 0) break;
+            RLOG("host", "AppMgr system event 0x%08X", unsigned(ev.systemEvent));
+            if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_RESUME) apply_clocks("resumed: AppMgr event");
+        }
+    }
+    return nullptr;
+}
+
+void start_resume_watch() {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    if (pthread_create(&t, &attr, watch_resume, nullptr) != 0) RWARN("host", "resume watch: pthread_create failed");
+    pthread_attr_destroy(&attr);
+}
+
+// The Vita's heaps, in every row of frames.tsv (player/stats.h), and the collections since the row before: their
+// count, their time (gc_ms) and the time the world was stopped (gc_pause_ms). The first row counts from the first
+// frame's start, not from il2cpp_init.
 void add_heap_columns() {
+    player::stats::set_host_frame_begin([](int frame) {
+        if (frame == 0) g_gc_row = gc_totals();
+    });
     player::stats::set_host_columns(
         {"c_heap_used_mib", "c_heap_taken_mib", "gc_heap_mib", "cdram_used_mib", "lpddr_used_mib", "kernel_user_free_mib",
-         "kernel_cdram_free_mib", "gc_collections", "gc_ms"},
+         "kernel_cdram_free_mib", "gc_collections", "gc_ms", "gc_pause_ms"},
         [](std::vector<float>& out) {
-            static uint32_t last_count = 0;
-            static uint64_t last_us = 0;
             struct mallinfo mi = mallinfo();
             gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
             gfx::gxm::FreeMemory f = gfx::gxm::free_memory();
@@ -272,12 +412,11 @@ void add_heap_columns() {
             out.push_back(float(mib(double(g.lpddr.used))));
             out.push_back(float(mib(double(f.kernel_user))));
             out.push_back(float(mib(double(f.kernel_cdram))));
-            const uint32_t count = g_gc_count.load();
-            const uint64_t us = g_gc_total_us.load();
-            out.push_back(float(count - last_count));
-            out.push_back(float(double(us - last_us) / 1000.0));
-            last_count = count;
-            last_us = us;
+            const GcTotals t = gc_totals();
+            out.push_back(float(t.collections - g_gc_row.collections));
+            out.push_back(float(double(t.collection_us - g_gc_row.collection_us) / 1000.0));
+            out.push_back(float(double(t.pause_us - g_gc_row.pause_us) / 1000.0));
+            g_gc_row = t;
         });
 }
 
@@ -458,6 +597,7 @@ int run_game() {
     }
     RLOG("host", "il2cpp_init done in %.0f ms", (platform::now() - t0) * 1000);
     time_gc();
+    start_resume_watch();
     il2cpp::il2cpp_set_config("app0:/eboot.bin");
     log_memory("il2cpp_init");
     if (!managed::init()) return 1;

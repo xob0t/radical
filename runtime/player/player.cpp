@@ -480,6 +480,7 @@ int run(const Options& options) {
         icalls::trace_frame(frame);
         screen::begin_frame();
         timing::begin_frame(frame);
+        stats::frame_begin(frame);
         std::string where = "frame " + std::to_string(frame);
         input::begin_frame(frame, state.unscaled_delta_time);
         test_calls::run_frame(frame);  // TEST-ONLY, off unless RADICAL_TEST_CALLS is set
