@@ -18,7 +18,7 @@ namespace radical::platform {
 namespace {
 
 // The process's default priority (SCE_KERNEL_DEFAULT_PRIORITY_USER in Sony's headers; vitasdk names
-// no constant for it), as il2cpp-vita/host/main.cpp's probe thread uses.
+// no constant for it), for a creator whose priority can't be read.
 constexpr int kDefaultPriority = 0x10000100;
 
 int entry(SceSize, void* argp) {
@@ -37,9 +37,13 @@ int entry(SceSize, void* argp) {
 bool NativeThread::start_body(const char* name, std::unique_ptr<Body> body, size_t stack_bytes) {
     if (stack_bytes < 64 * 1024) stack_bytes = 64 * 1024;
     stack_bytes = (stack_bytes + 4095) & ~size_t(4095);
-    // Ordinary attributes: no SCE_KERNEL_THREAD_ATTR_VM (native_thread.h). The process's default
-    // priority and any core, as pthread-embedded's threads get.
-    const SceUID uid = __real_sceKernelCreateThread(name && *name ? name : "radical", entry, kDefaultPriority,
+    // Ordinary attributes: no SCE_KERNEL_THREAD_ATTR_VM (native_thread.h). The creating thread's
+    // priority, and any core. The engine's threads are made by the game's thread, a pthread, so they
+    // run at the priority pthread-embedded gives (one above the process default), as they did as
+    // std::threads. At the default they ran below the thread that waits for them.
+    const int current = sceKernelGetThreadCurrentPriority();
+    const int priority = current > 0 ? current : kDefaultPriority;
+    const SceUID uid = __real_sceKernelCreateThread(name && *name ? name : "radical", entry, priority,
                                                     SceSize(stack_bytes), 0, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT,
                                                     nullptr);
     if (uid < 0) return false;

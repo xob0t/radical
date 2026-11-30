@@ -10,7 +10,8 @@
 // need that: they hold no managed references, are never registered with the collector, and it never
 // stops them. So they skip the wrap (__real_sceKernelCreateThread; every Vita link that has this
 // file wraps that call: hosts/vita/vita.cmake, il2cpp-vita/il2cpp.cmake) and keep working wherever
-// the kernel refuses or limits VM threads. Managed threads still go through pthreads and the wrap.
+// the kernel refuses or limits VM threads. They take their creator's priority (the game thread's,
+// as std::threads on pthreads did) and any core. Managed threads still go through pthreads and the wrap.
 //
 // The body may use std::mutex and std::condition_variable (pthread-embedded's). It starts with
 // cancellation turned off for its implicit pthread handle, so pthread-embedded's waits don't look for
