@@ -43,6 +43,15 @@
 //                bytes falls back as no device memory does;
 //   binding      on GXM, a declaration whose Cg digests aren't the programs GXM runs decodes;
 //   pinned       pages come from the folder the manifest was opened in (not on the Vita).
+// And the Vita host's review (radical#26):
+//   reclaim      the cache full (eight pages resident, no budget), then a large render texture: it
+//                evicts pages and is made, rather than failing (and on GXM, with CDRAM held full by
+//                gfx::gxm::limit_cdram_for_tests, it is made in CDRAM, not LPDDR); then pages that
+//                may only go in fast memory find none and are drawn from the fallback, not placed
+//                in LPDDR;
+//   zero         a budget of 0 is a cache of no capacity, not no budget: draws still go to pages,
+//                and no page stays once nothing pending needs it;
+//   digest       a pack opened with the manifest's SHA-256 opens; with another, it doesn't.
 #include "player/probe_texture_pack.h"
 #include "player/player.h"
 
@@ -57,6 +66,9 @@
 #include "core/log.h"
 #include "core/sha256.h"
 #include "gfx/device.h"
+#ifdef __vita__
+#include "gfx/gxm/gxm.h"
+#endif
 #include "render/formats.h"
 #include "render/image.h"
 #include "render/material.h"
@@ -519,7 +531,7 @@ void case_independent(const std::string& undeclared_dir, const std::string& dir)
     // A pack that declares no pass: even a draw inside one frame decodes.
     tp::close();
     own.objects.clear();
-    if (!tp::open(undeclared_dir + "/manifest.bin", 0)) {
+    if (!tp::open(undeclared_dir + "/manifest.bin", tp::kNoBudget)) {
         check(false, "independent: the undeclared pack opens");
         return;
     }
@@ -532,7 +544,7 @@ void case_independent(const std::string& undeclared_dir, const std::string& dir)
         check(!tp::is_stand_in(s) && outcome(tp::Outcome::DecodedPass) > pass, "independent: ... decoded its source");
     }
     tp::close();
-    if (!tp::open(dir + "/manifest.bin", 0)) check(false, "independent: the pack opens again");
+    if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) check(false, "independent: the pack opens again");
 }
 
 void case_edits() {
@@ -696,7 +708,7 @@ void case_loads() {
 }
 
 void case_pages(const std::string& bad_dir) {
-    if (!tp::open(bad_dir + "/manifest.bin", 0)) {
+    if (!tp::open(bad_dir + "/manifest.bin", tp::kNoBudget)) {
         check(false, "pages: the damaged pack's manifest opens");
         return;
     }
@@ -830,7 +842,7 @@ void case_unbind(const std::string& dir) {
 }
 
 void case_check(const std::string& dir) {
-    if (!tp::open(dir + "/manifest.bin", 0)) return;
+    if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) return;
     std::vector<tp::CheckResult> results = tp::check_draws(0, 64, "");
     int failed = 0;
     for (const tp::CheckResult& r : results) failed += r.failed;
@@ -840,7 +852,7 @@ void case_check(const std::string& dir) {
 }
 
 void case_close(const std::string& dir) {
-    if (!tp::open(dir + "/manifest.bin", 0)) return;
+    if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) return;
     Owned own;
     bool ran = false;
     tp::on_close([&ran] { ran = true; });
@@ -1033,7 +1045,7 @@ void case_shared_sampler() {
 // stays one, the page isn't marked unusable, and the next draw goes to it. A texture whose device
 // texture couldn't be made tries again at its next use.
 void case_nomemory(const std::string& dir) {
-    if (!tp::open(dir + "/manifest.bin", 0)) return;
+    if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) return;
     Owned own;
     Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0);
     Material *ms = material(own, s), *mr = material(own, r);
@@ -1064,7 +1076,7 @@ void case_nomemory(const std::string& dir) {
     check(redirected() == red + 1, "nomemory: ... went to the page");
     tp::close();
     own.objects.clear();
-    if (!tp::open(dir + "/manifest.bin", 0)) return;
+    if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) return;
     {
         // The page and then the fallback's texture fail: this draw can't show the source, but nothing
         // is given up for later draws.
@@ -1083,6 +1095,9 @@ void case_nomemory(const std::string& dir) {
         expect_same("nomemory: after the page and the fallback both had no memory, the next draw", got2, want2);
         check(kept && redirected() == red2 + 1, "nomemory: ... the stand-in and the page stayed usable, and it went to the page");
     }
+    // Nothing the reclaim hook could give back (texture_pack.h: the pack is gfx's reclaim handler
+    // while it is open), so the failure stands.
+    tp::close();
     {
         // An ordinary texture: its device texture fails once; the next use makes it.
         Owned o3;
@@ -1131,6 +1146,142 @@ void case_evict(const std::string& dir) {
                                            (c ? "kept" : "evicted"));
 }
 
+// Render textures made by the cases below, kept to the probe's end: on Vita3K a freed target's
+// memory keeps being read as that target (see camera_target).
+std::vector<std::unique_ptr<RenderTexture>> g_kept_rts;
+
+// Finding 2 of radical#26: the cache can't crowd out a render target made later.
+void case_reclaim(const std::string& dir) {
+    tp::OpenOptions options;
+    options.pages_fast_memory_only = true;
+    if (!tp::open(dir + "/manifest.bin", tp::kNoBudget, options)) {
+        check(false, "reclaim: the pack opens");
+        return;
+    }
+    Owned own;
+    // Pages 0 and 1 of every source resident (frames 0 and 2; frame 4 has no border, so its quad
+    // decodes its source with this sampler).
+    std::vector<Draw> pack, ref;
+    for (int k = 0; k < kSources; k++) {
+        Texture2D *s = stand_in(own, k, 0), *r = decoded(own, k, 0);
+        for (int f : {0, 2}) {
+            Mesh* m = frame_quad(own, f, float(2 + 15 * k), float(2 + 20 * (f / 2)));
+            pack.push_back({m, material(own, s)});
+            ref.push_back({m, material(own, r)});
+        }
+    }
+    const auto want = draw_now(ref);
+    expect_same("reclaim: every page drawn", draw_now(pack), want);
+    tp::trim();
+    const tp::Snapshot full = tp::snapshot();
+    const size_t page_count = size_t(kSources * 2);
+    size_t resident_pages = 0;
+    for (int k = 0; k < kSources; k++)
+        for (int p : {0, 1}) resident_pages += tp::page_state(k * kPagesPerSource + p).resident;
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    check(resident_pages == page_count, "reclaim: the cache is full: " + z(resident_pages) + " of " + z(page_count) +
+                                            " pages resident, " + z(full.resident) + " bytes");
+    // A render texture bigger than what is left, but not than what the pages hold.
+    std::unique_ptr<RenderTexture> big(new RenderTexture());
+    big->width = big->height = kS;
+    big->color_format = fmt::R8G8B8A8_UNorm;
+    big->depth_format = fmt::None;
+#ifdef __vita__
+    // CDRAM full: 4 KiB more may be taken, and the target needs 16 KiB.
+    const size_t lpddr_before = gfx::gxm::memory_stats().lpddr.used;
+    gfx::gxm::limit_cdram_for_tests(4096);
+#else
+    // D3D11 has no memory to fill here: the device has none for the target until pages go.
+    gfx::inject_texture_failures(1);
+#endif
+    big->create();
+#ifdef __vita__
+    const size_t lpddr_after = gfx::gxm::memory_stats().lpddr.used;
+#else
+    gfx::inject_texture_failures(0);
+#endif
+    const tp::Snapshot after = tp::snapshot();
+    std::string line = "reclaim: a " + z(kS) + "x" + z(kS) + " render texture made with the cache full: " +
+                       (big->created() ? "made" : "NOT made") + "; " + z(after.reclaims - full.reclaims) + " reclaims evicted " +
+                       z(after.reclaim_evictions - full.reclaim_evictions) + " pages (" + z(after.reclaimed - full.reclaimed) +
+                       " bytes back), " + z(after.resident) + " bytes still resident";
+    bool ok = big->created() && after.reclaims > full.reclaims && after.reclaim_evictions >= 1 && after.resident < full.resident;
+#ifdef __vita__
+    line += "; LPDDR used " + z(lpddr_before) + " -> " + z(lpddr_after) + " bytes";
+    ok = ok && lpddr_after == lpddr_before;  // the target went to CDRAM the pages gave back
+#endif
+    check(ok, line);
+    g_kept_rts.push_back(std::move(big));
+#ifdef __vita__
+    // CDRAM still full: pages that may only go there aren't loaded (nor put in LPDDR), and their
+    // draws come from the fallback, drawn the same.
+    gfx::gxm::limit_cdram_for_tests(1);
+    const tp::Snapshot before = tp::snapshot();
+    const size_t lpddr_pages = gfx::gxm::memory_stats().lpddr.used;
+    const auto got = draw_now(pack);
+    const tp::Snapshot then = tp::snapshot();
+    expect_same("reclaim: with CDRAM full, every page drawn again", got, want);
+    const uint64_t fell_back = then.outcomes[int(tp::Outcome::FallbackNoMemory)] - before.outcomes[int(tp::Outcome::FallbackNoMemory)];
+    check(then.failed_allocations > before.failed_allocations && fell_back > 0,
+          "reclaim: ... pages with no CDRAM failed to load (" + z(then.failed_allocations - before.failed_allocations) +
+              ") rather than go to LPDDR, and " + z(fell_back) + " draws came from the fallback; resident " +
+              z(before.resident) + " -> " + z(then.resident) + " bytes; LPDDR " + z(lpddr_pages) + " -> " +
+              z(gfx::gxm::memory_stats().lpddr.used) + " bytes (fallbacks only)");
+    gfx::gxm::limit_cdram_for_tests(0);
+#endif
+    tp::trim();
+}
+
+// Finding 3 of radical#26: a budget of 0 is a cache of no capacity, not no budget.
+void case_zero(const std::string& dir) {
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    for (const size_t budget : {size_t(0), tp::kNoBudget}) {
+        if (!tp::open(dir + "/manifest.bin", budget)) {
+            check(false, "zero: the pack opens");
+            return;
+        }
+        Owned own;
+        Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0);
+        Mesh* q = frame_quad(own, 0, 3, 3);
+        const uint64_t red = redirected();
+        const auto want = draw_now({{q, material(own, r)}});
+        const auto got = draw_now({{q, material(own, s)}});
+        const bool to_page = redirected() == red + 1;
+        tp::trim();
+        const tp::Snapshot snap = tp::snapshot();
+        const std::string name = budget == 0 ? "budget 0" : "no budget";
+        expect_same("zero: " + name + ": a draw", got, want);
+        if (budget == 0)
+            check(to_page && snap.budget == 0 && snap.resident == 0 && snap.loads == 1,
+                  "zero: budget 0: the draw went to its page (" + std::string(to_page ? "yes" : "no") + "), and after the "
+                  "frame " + z(snap.resident) + " bytes stay resident (" + z(snap.loads) + " loads)");
+        else
+            check(to_page && snap.budget == tp::kNoBudget && snap.resident > 0,
+                  "zero: no budget: the draw went to its page, and its " + z(snap.resident) + " bytes stay resident");
+    }
+}
+
+// Finding 1 of radical#26: a host that can't pin the folder names the manifest's SHA-256.
+void case_digest(const std::string& dir) {
+    std::vector<uint8_t> bytes;
+    std::string why;
+    if (!tp::read_whole_file(dir + "/manifest.bin", size_t(64) << 20, bytes, why)) {
+        check(false, "digest: the manifest reads: " + why);
+        return;
+    }
+    uint8_t d[32];
+    sha256(bytes.data(), bytes.size(), d);
+    tp::OpenOptions right, wrong;
+    right.manifest_sha256 = hex(d, 32);
+    d[0] ^= 1;
+    wrong.manifest_sha256 = hex(d, 32);
+    const bool opened = tp::open(dir + "/manifest.bin", tp::kNoBudget, right);
+    const bool same = opened && tp::manifest_sha256() == right.manifest_sha256;
+    const bool refused = !tp::open(dir + "/manifest.bin", tp::kNoBudget, wrong) && !tp::active();
+    check(opened && same && refused, std::string("digest: the manifest's own SHA-256 opens it (") + (opened ? "yes" : "no") +
+                                         "), another is refused (" + (refused ? "yes" : "no") + ")");
+}
+
 // A manifest of one source and one page with these sides (the page file isn't written).
 bool write_cap_manifest(const std::string& path, int source_side, int page_side) {
     std::vector<uint8_t> man = {'R', 'D', 'T', 'X', 'P', 'A', 'C', 'K'};
@@ -1172,11 +1323,11 @@ void case_caps(const std::string& root, const std::string& dir) {
             check(false, std::string("caps: ") + c.what + ": the manifest is written");
             continue;
         }
-        const bool opened = tp::open(path, 0);
+        const bool opened = tp::open(path, tp::kNoBudget);
         check(!opened, std::string("caps: a manifest with ") + c.what + " is refused");
     }
     tp::close();
-    if (!tp::open(dir + "/manifest.bin", 0)) {
+    if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
         check(false, "caps: the pack opens again");
         return;
     }
@@ -1201,7 +1352,7 @@ void case_caps(const std::string& root, const std::string& dir) {
 // runs; Direct3D 11 runs the game's DXBC, which the declaration names too.
 void case_binding(const std::string& root, const std::string& dir) {
     const std::string other = root + "/other-cg";
-    if (!write_pack(other, PackKind::OtherCg) || !tp::open(other + "/manifest.bin", 0)) {
+    if (!write_pack(other, PackKind::OtherCg) || !tp::open(other + "/manifest.bin", tp::kNoBudget)) {
         check(false, "binding: a pack declaring other Cg programs opens");
         return;
     }
@@ -1221,7 +1372,7 @@ void case_binding(const std::string& root, const std::string& dir) {
 #endif
     }
     tp::close();
-    if (!tp::open(dir + "/manifest.bin", 0)) {
+    if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
         check(false, "binding: the pack opens again");
         return;
     }
@@ -1247,7 +1398,7 @@ void case_pinned(const std::string& root) {
         const std::string d = root + "/pinned" + std::to_string(n);
         if (RADICAL_MKDIR(d.c_str()) == 0) dir = d;
     }
-    if (dir.empty() || !write_pack(dir, PackKind::Good) || !tp::open(dir + "/manifest.bin", 0)) {
+    if (dir.empty() || !write_pack(dir, PackKind::Good) || !tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
         check(false, "pinned: a copy of the pack opens");
         return;
     }
@@ -1305,7 +1456,7 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
     rt->create();
     g_rt = rt.get();
     if (tp::active()) info("closes the texture pack this run opened");
-    check(tp::open(dir + "/manifest.bin", 0), "the synthetic pack opens");
+    check(tp::open(dir + "/manifest.bin", tp::kNoBudget), "the synthetic pack opens");
     if (want("queue")) case_queue();
     if (want("unmapped")) case_unmapped();
     if (want("independent")) case_independent(undeclared, dir);
@@ -1347,11 +1498,21 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
         tp::log_run_end();
     }
     if (want("unbind")) case_unbind(dir);
+    if (want("zero")) {
+        case_zero(dir);
+        tp::log_run_end();
+    }
+    if (want("digest")) case_digest(dir);
+    if (want("reclaim")) {
+        case_reclaim(dir);
+        tp::log_run_end();
+    }
     if (want("check")) case_check(dir);
     if (want("close")) case_close(dir);
     tp::close();
     g_rt = nullptr;
     g_cam_rts.clear();
+    g_kept_rts.clear();
 }
 
 void probe_texture_pack_synthetic() {

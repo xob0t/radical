@@ -51,7 +51,8 @@ class Chain(unittest.TestCase):
                     "game": {"binary": "GameAssembly.dll", "metadata": "D_Data/il2cpp_data/Metadata/global-metadata.dat",
                              "builds": [{"name": "v1", "binary": "a" * 64, "metadata": "b" * 64}]},
                     "vita": {"title_id": "DEMO00001", "title": "Demo", "data": "ux0:radical-data/demo/Data",
-                             "platform": "WindowsPlayer"},
+                             "platform": "WindowsPlayer",
+                             "texture_pack": "ux0:radical-data/demo/texture-pack/manifest.bin"},
                     "assemblies": [{"name": "Game"}]}
         (pd / "game-pack.json").write_text(json.dumps(manifest), encoding="utf-8")
         self.unity = self.dir / "unity"
@@ -115,7 +116,9 @@ class VitaPackage(Chain):
         pkg = self.p.package
         self.assertFalse((pkg / "cpp" / "extra.cpp").exists())
         self.assertEqual(sorted(f.name for f in (pkg / "cpp").iterdir()), ["Game.cpp", "Game_CodeGen.c"])
-        self.assertIn("platform WindowsPlayer", (pkg / "radical-game.txt").read_text(encoding="utf-8"))
+        cfg = (pkg / "radical-game.txt").read_text(encoding="utf-8")
+        self.assertIn("platform WindowsPlayer\n", cfg)
+        self.assertIn("texture_pack ux0:radical-data/demo/texture-pack/manifest.bin\n", cfg)
         files, digest = vita.package_files(pkg)
         self.assertEqual([n for _, n in files], ["cpp/Game.cpp", "cpp/Game_CodeGen.c",
                                                  "il2cpp_data/Metadata/global-metadata.dat",

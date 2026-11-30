@@ -419,6 +419,12 @@ void engine_managed_init() {
 
 int run(const Options& options) {
     timing::init();
+    // The per-frame record goes beside the icall report (stats.h).
+    if (!options.report_path.empty()) {
+        const size_t slash = options.report_path.find_last_of("/\\");
+        stats::set_frames_file((slash == std::string::npos ? std::string() : options.report_path.substr(0, slash + 1)) +
+                               "frames.tsv");
+    }
     apply_settings();
     screen::init();
     input::init();
@@ -505,6 +511,7 @@ int run(const Options& options) {
         send_all(&Messages::late_update, "LateUpdate", where);
         render_cameras(where);
         audio::end_frame(state.unscaled_delta_time);
+        stats::trim();  // part of the frame's work: it may wait for the GPU
         stats::frame_end(frame, timing::frame_work_seconds());
         timing::end_frame();
         report::note_frame(frame);

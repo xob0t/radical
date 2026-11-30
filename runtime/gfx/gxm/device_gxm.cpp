@@ -50,6 +50,7 @@ namespace {
 constexpr int kDisplayWidth = 960, kDisplayHeight = 544, kDisplayStride = 960;
 constexpr int kDisplayBuffers = 3;
 constexpr int kMaxPendingSwaps = 2;
+constexpr size_t kCdramBlock = size_t(16) << 20;  // the CDRAM heap's shared blocks
 constexpr int kSlots = 16;
 // Empty scenes read_pixels runs on the target before copying, for Vita3K's surface sync.
 constexpr int kReadbackScenes = 2;
@@ -85,6 +86,7 @@ public:
 
     uint8_t* alloc(size_t size, size_t align, size_t& got) {
         size = align_up(std::max<size_t>(size, 16), 16);
+        if (limit_ && stats_.used + (size >= block_size_ / 2 ? align_up(size, granule_) : size) > limit_) return nullptr;
         if (size >= block_size_ / 2) {
             Block* b = new_block(align_up(size, granule_), true);
             if (!b) return nullptr;
@@ -142,6 +144,8 @@ public:
 
     const gxm::HeapStats& stats() const { return stats_; }
     const char* name() const { return name_; }
+    // For the probes: allocations that would take `used` past this fail (0: no limit).
+    void set_limit(size_t limit) { limit_ = limit; }
 
 private:
     uint8_t* fit(Block& b, size_t size, size_t align) {
@@ -205,6 +209,7 @@ private:
     const char* name_;
     std::vector<Block*> blocks_;
     gxm::HeapStats stats_;
+    size_t limit_ = 0;
 };
 
 // --- objects ---------------------------------------------------------------------------------
@@ -468,10 +473,14 @@ public:
     void forget(GxmTexture* t);  // a texture going away: unbound everywhere
     void release_program(GxmProgram* p);  // a program going away: its variants, then itself
     gxm::MemoryStats stats() const;
+    void limit_cdram(size_t free_bytes) {
+        if (heaps_[0]) heaps_[0]->set_limit(free_bytes ? heaps_[0]->stats().used + free_bytes : 0);
+    }
 
 private:
     Allocation alloc(int heap, size_t size, size_t align, bool fallback);
-    Allocation alloc_texture_memory(size_t size, size_t align) { return alloc(0, size, align, true); }
+    // CDRAM; LPDDR when CDRAM is full, unless the texture is fast_memory_only.
+    Allocation alloc_texture_memory(size_t size, size_t align, bool fast_only) { return alloc(0, size, align, !fast_only); }
     void collect_retired();
     void* fixed_alloc(SceKernelMemBlockType type, size_t size);
     void* usse_alloc(bool vertex, size_t size, unsigned& offset);
@@ -633,7 +642,7 @@ bool GxmDevice::init() {
     }
     gxm_up_ = true;
     // CDRAM blocks are 256 KiB-granular; heap blocks of 16 MiB, LPDDR ones of 4 MiB.
-    heaps_[0] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, size_t(16) << 20, 256 * 1024, "CDRAM");
+    heaps_[0] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, kCdramBlock, 256 * 1024, "CDRAM");
     heaps_[1] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size_t(4) << 20, 4096, "LPDDR");
 
     void* vdm = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE);
@@ -952,11 +961,16 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback) 
     collect_retired();
     Allocation a;
     size_t got = 0;
-    if (uint8_t* p = heaps_[heap]->alloc(size, align, got)) {
-        a.ptr = p;
-        a.size = got;
-        a.heap = heap;
-        return a;
+    for (;;) {
+        if (uint8_t* p = heaps_[heap]->alloc(size, align, got)) {
+            a.ptr = p;
+            a.size = got;
+            a.heap = heap;
+            return a;
+        }
+        // CDRAM: what the reclaim handler can give back first (the texture pack's pages), then LPDDR.
+        if (heap != 0 || !reclaim_memory(size)) break;
+        collect_retired();
     }
     if (fallback && heap == 0) {
         if (uint8_t* p = heaps_[1]->alloc(size, align, got)) {
@@ -968,7 +982,8 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback) 
             a.heap = 1;
         }
     }
-    if (!a) RERROR("gxm", "out of %s memory for %zu KiB", heaps_[heap]->name(), size >> 10);
+    // CDRAM only (a fast_memory_only texture): its caller says what it does instead.
+    if (!a && (heap != 0 || fallback)) RERROR("gxm", "out of %s memory for %zu KiB", heaps_[heap]->name(), size >> 10);
     return a;
 }
 
@@ -1055,7 +1070,9 @@ SceGxmRenderTarget* GxmDevice::render_target(int w, int h) {
 }
 
 std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, const void* data, size_t pitch) {
-    if (take_injected_texture_failure()) return nullptr;
+    // An injected failure is no memory: what the reclaim handler gives back is tried (gfx/device.h).
+    while (take_injected_texture_failure())
+        if (!reclaim_memory(texture_memory_for(desc))) return nullptr;
     auto t = std::make_unique<GxmTexture>();
     t->desc = desc;
     const int w = std::max(1, desc.width), h = std::max(1, desc.height);
@@ -1090,7 +1107,7 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         }
         size_t stride_px = align_up(size_t(w), 32);
         t->stride = stride_px * 4;
-        t->mem = alloc_texture_memory(t->stride * size_t(h), 256);
+        t->mem = alloc_texture_memory(t->stride * size_t(h), 256, desc.fast_memory_only);
         if (!t->mem) return nullptr;
         std::memset(t->mem.ptr, 0, t->stride * size_t(h));
         sceGxmColorSurfaceInit(&t->color, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
@@ -1105,13 +1122,14 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
             return nullptr;
         }
         t->swizzled = true;
-        t->mem = alloc_texture_memory(image_size(desc.format, std::max(w, 4), std::max(h, 4)), SCE_GXM_TEXTURE_ALIGNMENT);
+        t->mem = alloc_texture_memory(image_size(desc.format, std::max(w, 4), std::max(h, 4)), SCE_GXM_TEXTURE_ALIGNMENT,
+                                      desc.fast_memory_only);
         if (!t->mem) return nullptr;
         sceGxmTextureInitSwizzled(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), 0);
     } else {
         // Linear: rows padded to 8 texels, which is the stride GXM assumes for linear textures.
         t->stride = align_up(size_t(w), 8) * format_bytes(desc.format);
-        t->mem = alloc_texture_memory(t->stride * size_t(h), SCE_GXM_TEXTURE_ALIGNMENT);
+        t->mem = alloc_texture_memory(t->stride * size_t(h), SCE_GXM_TEXTURE_ALIGNMENT, desc.fast_memory_only);
         if (!t->mem) return nullptr;
         sceGxmTextureInitLinear(&t->tex, t->mem.ptr, tf, unsigned(w), unsigned(h), 0);
     }
@@ -1994,6 +2012,29 @@ void set_window_hook(WindowHook) {}
 namespace gxm {
 
 MemoryStats memory_stats() { return g_device ? g_device->stats() : MemoryStats(); }
+
+void limit_cdram_for_tests(size_t free_bytes) {
+    if (g_device) g_device->limit_cdram(free_bytes);
+}
+
+FreeMemory free_memory() {
+    FreeMemory f;
+    if (g_device) {
+        // reserved - used: own blocks are used whole, so this is what the shared blocks have free.
+        const MemoryStats s = g_device->stats();
+        f.heap_cdram = s.cdram.reserved - s.cdram.used;
+        f.heap_lpddr = s.lpddr.reserved - s.lpddr.used;
+    }
+    SceKernelFreeMemorySizeInfo fm;
+    std::memset(&fm, 0, sizeof fm);
+    fm.size = sizeof fm;
+    if (sceKernelGetFreeMemorySize(&fm) >= 0) {
+        f.kernel_cdram = size_t(fm.size_cdram);
+        f.kernel_user = size_t(fm.size_user);
+    }
+    f.cdram_for_textures = f.heap_cdram + f.kernel_cdram / kCdramBlock * kCdramBlock;
+    return f;
+}
 
 double take_gpu_wait_seconds() {
     double w = g_gpu_wait;

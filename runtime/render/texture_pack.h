@@ -50,11 +50,25 @@ class Mesh;
 
 namespace radical::render::texture_pack {
 
+// No cap on the device bytes the pages hold. A budget of 0 is a cache of no capacity: a page is
+// loaded for the draws that need it and goes as soon as nothing pending needs it.
+constexpr size_t kNoBudget = SIZE_MAX;
+struct OpenOptions {
+    // Pages only in the device's fast texture memory (gfx::TextureDesc::fast_memory_only; sceGxm:
+    // CDRAM). A page that doesn't fit there isn't loaded: its draws use the one-frame fallback.
+    bool pages_fast_memory_only = false;
+    // If not empty, the SHA-256 (64 lower-case hex digits) the manifest's bytes must have: the pack
+    // must be that version, or it isn't opened. A host that can't pin the folder (the Vita) is given
+    // a folder that never changes, and this makes sure it is the one the port meant.
+    std::string manifest_sha256;
+};
 // Opens a manifest; its pages are files in the same folder, which stays open (pinned) until the pack
 // closes (render/texture_pack_file.h, PackFolder). budget_bytes caps the device bytes the pages hold
-// (0: no cap). False, with the reason logged, if the manifest isn't usable. A pack already open is
-// closed first.
-bool open(const std::string& manifest_path, size_t budget_bytes);
+// (kNoBudget: no cap; 0: none may stay). False, with the reason logged, if the manifest isn't usable.
+// A pack already open is closed first. While it is open, the pack is gfx's reclaim handler
+// (gfx::set_reclaim_handler): a texture or render target the device has no memory for evicts pages
+// no pending draw needs, least recently drawn first, before it fails or goes to slower memory.
+bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptions& options = {});
 // Closes the pack: stand-ins become empty textures, pages and mesh copies go, and so does
 // everything registered with on_close.
 void close();
@@ -128,12 +142,30 @@ enum class Outcome {
 void count(Outcome o, Texture2D* stand_in);
 
 size_t resident_bytes();
+// The budget open() was given, in device bytes (kNoBudget: none).
+size_t budget();
+// The SHA-256 of the open manifest's bytes, in lower-case hex ("" when none is open).
+const std::string& manifest_sha256();
+
+// One frame's figures, for the per-frame record (player/stats.cpp, frames.tsv): counted since the
+// last call, which the player makes once a frame, after trim(). Zeros when no pack is open.
+struct FrameFigures {
+    size_t resident = 0, in_flight = 0;  // device bytes at the frame's end
+    uint32_t drawn = 0;                  // distinct pages drawn from
+    uint32_t loads = 0, evictions = 0, waits = 0;
+    double load_seconds = 0, wait_seconds = 0;  // loads (read, SHA-256, upload) and waits for the GPU
+    uint32_t redirected = 0;   // draws that went to a page
+    uint32_t from_source = 0;  // draws from a stand-in that didn't: decoded, or from a fallback
+};
+FrameFigures take_frame();
 // The figures so far, for the probes.
 struct Snapshot {
     size_t resident = 0, in_flight = 0, peak = 0, budget = 0;
     size_t worst_over = 0;  // the most resident + in flight ever was over the budget
     uint64_t loads = 0, evictions = 0, over_budget = 0, copies = 0, failed_allocations = 0;
     uint64_t fallbacks = 0, fallback_failures = 0;  // fallback textures made, and ones that had no memory
+    uint64_t reclaims = 0, reclaim_evictions = 0;    // other allocations' calls, and the pages they evicted
+    size_t reclaimed = 0;                            // and the device bytes that came back
     int pinned = 0, bad = 0;
     uint64_t outcomes[int(Outcome::Count)] = {};
 };

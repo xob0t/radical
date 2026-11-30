@@ -18,6 +18,18 @@
 //   frame 300 text "hello # 1"         Input.inputString; UTF-8; quote text with spaces or '#'
 //   frame 400 focus 0                  the app loses focus (1: gets it back)
 //   frame 500 close                    posts WM_CLOSE to the window, as its close button does
+//   frame 900 end                      the end of the script (below); no event may come after it
+//
+// A joystick the platform already named (the Vita's joystick 1 "PS Vita") keeps its name when the
+// script first uses it; one nobody named is connected as "Radical Input Script".
+//
+// The end of a script. Without `end`, the script drives input to the end of the run: after its last
+// event every key, button and axis stays as the script left it, and the platform's own devices stay
+// unread (the Vita's pad and touch panel are off, PC reads no XInput pads). `end` hands input back:
+// every key, joystick button and axis and mouse button is released (as at a focus loss, Unity's
+// legacy input sees the releases at the next latch), joysticks the script connected itself are
+// disconnected, the script stops, and the platform reads its own devices from the next frame (the
+// Vita's pad and touch panel; XInput pads when the window isn't hidden or RADICAL_XINPUT=1).
 //
 // Quoted arguments ("...") may hold spaces and '#'; inside them \" is a quote and \\ a backslash.
 // A line with a missing or bad argument is an error: the run stops before the first frame.
@@ -30,6 +42,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -43,7 +56,7 @@ namespace radical::input {
 
 namespace {
 
-enum class Verb { Down, Up, Axis, Button, Connect, Mouse, MouseDown, MouseUp, Scroll, Text, Focus, Close };
+enum class Verb { Down, Up, Axis, Button, Connect, Mouse, MouseDown, MouseUp, Scroll, Text, Focus, Close, End };
 
 struct Event {
     int frame = 0;
@@ -61,6 +74,7 @@ std::multimap<int, Event> g_events;
 bool g_active = false;
 bool g_failed = false;
 bool g_joy_connected[kMaxJoysticks + 1] = {};
+bool g_joy_named_by_script[kMaxJoysticks + 1] = {};  // the script gave it its name: disconnected at `end`
 
 // --- parsing ---------------------------------------------------------------------------------
 
@@ -229,6 +243,11 @@ std::string parse_event(const std::string& verb, const std::vector<std::string>&
         e.verb = Verb::Close;
         return "";
     }
+    if (verb == "end") {
+        if (!(err = want(0, 0, "end")).empty()) return err;
+        e.verb = Verb::End;
+        return "";
+    }
     if (verb == "focus") {
         if (!(err = want(1, 1, "focus 0|1")).empty()) return err;
         e.verb = Verb::Focus;
@@ -293,6 +312,16 @@ bool parse(const std::string& path) {
             count++;
         }
     }
+    // Nothing after the end: `end` is the script's last event (several at its frame run first, in file order).
+    for (auto it = g_events.begin(); it != g_events.end(); ++it)
+        if (it->second.verb == Verb::End) {
+            for (auto later = std::next(it); later != g_events.end(); ++later) {
+                errors++;
+                RERROR("input-script", "%s:%d: an event after the end (line %d): %s", path.c_str(), later->second.line,
+                       it->second.line, later->second.source.c_str());
+            }
+            break;
+        }
     if (errors) {
         RERROR("input-script", "%s: %d bad line(s); not running", path.c_str(), errors);
         return false;
@@ -303,10 +332,22 @@ bool parse(const std::string& path) {
 
 // --- applying --------------------------------------------------------------------------------
 
+// A joystick the script uses: one the platform named keeps its name (the Vita's "PS Vita").
 void ensure_joystick(int n) {
     if (n < 1 || n > kMaxJoysticks || g_joy_connected[n]) return;
     g_joy_connected[n] = true;
+    if (!joystick_name(n).empty()) return;
+    g_joy_named_by_script[n] = true;
     joystick_connect(n, "Radical Input Script");
+}
+
+void end_script() {
+    release_all();
+    for (int n = 1; n <= kMaxJoysticks; n++)
+        if (g_joy_named_by_script[n]) joystick_connect(n, "");
+    g_active = false;
+    RLOG("input-script", "end: the script's keys, buttons and axes are released; the platform's devices drive input");
+    platform_script_ended();
 }
 
 void key(int code, bool down) {
@@ -340,6 +381,7 @@ void apply(const Event& e) {
             break;
         case Verb::Connect:
             g_joy_connected[e.joystick] = true;
+            if (joystick_name(e.joystick) != e.text) g_joy_named_by_script[e.joystick] = true;
             joystick_connect(e.joystick, e.text);
             break;
         case Verb::Mouse:
@@ -364,6 +406,9 @@ void apply(const Event& e) {
         case Verb::Focus:
             screen::script_focus(e.flag);
             break;
+        case Verb::End:
+            end_script();
+            break;
     }
 }
 
@@ -382,7 +427,7 @@ bool script_failed() { return g_failed; }
 void script_poll(int frame) {
     if (!g_active) return;
     auto range = g_events.equal_range(frame);
-    for (auto it = range.first; it != range.second; ++it) apply(it->second);
+    for (auto it = range.first; it != range.second && g_active; ++it) apply(it->second);
 }
 
 bool script_resume_focus(int frame) {

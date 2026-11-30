@@ -494,7 +494,9 @@ D3D11Device::~D3D11Device() {
 }
 
 std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, const void* data, size_t pitch) {
-    if (take_injected_texture_failure()) return nullptr;
+    // An injected failure is no memory: what the reclaim handler gives back is tried (gfx/device.h).
+    while (take_injected_texture_failure())
+        if (!reclaim_memory(texture_memory_for(desc))) return nullptr;
     auto t = std::make_unique<D3DTexture>();
     t->desc = desc;
     DXGI_FORMAT fmt = dxgi_format(desc.format);
@@ -518,6 +520,7 @@ std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, co
         if (!block && td.MipLevels > 1) td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
     }
     HRESULT hr = dev_->CreateTexture2D(&td, nullptr, &t->tex);
+    while (hr == E_OUTOFMEMORY && reclaim_memory(texture_memory_for(desc))) hr = dev_->CreateTexture2D(&td, nullptr, &t->tex);
     if (FAILED(hr)) {
         RERROR("d3d11", "CreateTexture2D %dx%d format %d failed: 0x%08lx", desc.width, desc.height, int(desc.format), hr);
         return nullptr;

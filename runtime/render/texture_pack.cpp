@@ -51,11 +51,14 @@ struct Page {
     int64_t lru = 0;
     uint32_t loads = 0;
     uint64_t no_memory = 0;  // the frame (epoch) in which it last had no memory: not tried again in it
+    uint64_t drawn_epoch = 0;  // the frame (epoch) in which it was last drawn from
 };
 
 struct Stats {
     uint64_t loads = 0, evictions = 0, over_budget = 0, copies = 0, failed_allocations = 0;
     uint64_t fallbacks = 0, fallback_failures = 0;
+    uint64_t reclaims = 0, reclaim_evictions = 0;
+    size_t reclaimed = 0;
     uint64_t outcomes[int(Outcome::Count)] = {};
     double load_seconds = 0, worst_load = 0, verify_seconds = 0, wait_seconds = 0;
     uint64_t waits = 0;
@@ -68,7 +71,10 @@ struct State {
     std::string dir, path;
     std::unique_ptr<PackFolder> folder;  // the manifest's folder, open while the pack is
     uint64_t epoch = 1;                  // frames, counted by trim()
-    size_t budget = 0;
+    size_t budget = kNoBudget;
+    bool fast_only = false;              // pages only in the device's fast memory (OpenOptions)
+    bool allocating = false;             // in the pack's own create_texture: not a reclaim handler then
+    std::string manifest_sha256;
     Manifest manifest;
     std::vector<Source> sources;
     std::vector<Page> pages;
@@ -82,6 +88,8 @@ struct State {
     uint64_t window_loads = 0, window_evictions = 0;
     size_t window_peak = 0;
     std::vector<char> drawn_in_window;
+    Stats frame_base;          // the counters at the last take_frame()
+    uint32_t frame_drawn = 0;  // pages drawn from since then
     std::vector<std::function<void()>> on_close;
 };
 State g;
@@ -106,6 +114,7 @@ gfx::TextureDesc page_desc(const ManifestPage& m) {
     d.width = m.width;
     d.height = m.height;
     d.mips = 1;
+    d.fast_memory_only = g.fast_only;
 #ifdef __vita__
     d.format = m.format == kRGBA8 ? gfx::Format::RGBA8 : gfx::Format::RGBA4;  // GXM U4U4U4U4_ABGR, as it is
 #else
@@ -137,7 +146,7 @@ void note_peak() {
     const size_t held = g.resident + in_flight_bytes();
     g.stats.peak = std::max(g.stats.peak, held);
     g.window_peak = std::max(g.window_peak, held);
-    if (g.budget && held > g.budget) g.stats.worst_over = std::max(g.stats.worst_over, held - g.budget);
+    if (g.budget != kNoBudget && held > g.budget) g.stats.worst_over = std::max(g.stats.worst_over, held - g.budget);
 }
 
 // A page may go only if no pending draw needs it, and the work that last used it is work the
@@ -199,7 +208,7 @@ uint64_t fence_covering(size_t need) {
 // drawn first. False if they still don't fit: what is left is pinned, or in use by work the device
 // can't finish yet.
 bool make_room(size_t need, bool all = false) {
-    if (!g.budget && !all) return true;
+    if (g.budget == kNoBudget && !all) return true;
     gfx::Device* dev = gfx::existing_device();
     if (all) {
         for (size_t i = 0; i < g.pages.size(); i++)
@@ -233,6 +242,57 @@ bool make_room(size_t need, bool all = false) {
         const uint64_t f = fence_covering(1);
         if (!f || !wait_for(f)) return false;
     }
+}
+
+// The pack as gfx's reclaim handler (gfx/device.h): another texture or render target needs `bytes`
+// of device memory. Pages that may go go, least recently drawn first, until what they and the frees
+// already in flight give back covers it; then the device is waited for where it can finish without
+// breaking the work in progress, so the memory is free when this returns. Pinned pages and pages
+// the scene in progress uses stay. Returns the device bytes that came back.
+size_t reclaim(size_t bytes) {
+    if (!g.active || g.allocating) return 0;
+    gfx::Device* dev = gfx::existing_device();
+    const size_t before = g.resident + in_flight_bytes();
+    auto waitable = [&] {
+        size_t n = 0;
+        for (const auto& f : g.in_flight)
+            if (!dev || dev->fence_done(f.first) || dev->fence_waitable(f.first)) n += f.second;
+        return n;
+    };
+    uint64_t evicted = 0;
+    while (waitable() < bytes) {
+        int victim = -1;
+        for (size_t i = 0; i < g.pages.size(); i++) {
+            const Page& p = g.pages[i];
+            if (!evictable(p, dev)) continue;
+            if (victim < 0 || p.lru < g.pages[size_t(victim)].lru) victim = int(i);
+        }
+        if (victim < 0) break;
+        evict(victim);
+        evicted++;
+    }
+    // What can finish now, so its memory is back before the caller tries again.
+    while (const uint64_t f = fence_covering(1))
+        if (!wait_for(f)) break;
+    const size_t after = g.resident + in_flight_bytes();
+    const size_t got = before > after ? before - after : 0;
+    g.stats.reclaims++;
+    g.stats.reclaim_evictions += evicted;
+    g.stats.reclaimed += got;
+    if (g.stats.reclaims <= 8)
+        RLOG("texture-pack", "another allocation needs %s: %llu pages evicted, %s came back (%s resident, %s in flight)%s",
+             size_str(double(bytes)).c_str(), (unsigned long long)evicted, size_str(double(got)).c_str(),
+             size_str(double(g.resident)).c_str(), size_str(double(in_flight_bytes())).c_str(),
+             g.stats.reclaims == 8 ? " (said for the first 8)" : "");
+    return got;
+}
+
+// The pack's own device textures: no reclaim from inside them (the pack makes its own room).
+std::unique_ptr<gfx::Texture> create_own(gfx::Device* dev, const gfx::TextureDesc& d) {
+    g.allocating = true;
+    std::unique_ptr<gfx::Texture> t = dev->create_texture(d, nullptr);
+    g.allocating = false;
+    return t;
 }
 
 void free_fallback(Source& s) {
@@ -304,7 +364,7 @@ void build_index(Source& s) {
 
 }  // namespace
 
-bool open(const std::string& manifest_path, size_t budget_bytes) {
+bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptions& options) {
     close();
     std::vector<uint8_t> data;
     std::string why;
@@ -318,6 +378,14 @@ bool open(const std::string& manifest_path, size_t budget_bytes) {
         RERROR("texture-pack", "cannot read %s: %s", manifest_path.c_str(), why.c_str());
         return false;
     }
+    uint8_t digest[32];
+    sha256(data.data(), data.size(), digest);
+    const std::string manifest_digest = hex(digest, 32);
+    if (!options.manifest_sha256.empty() && options.manifest_sha256 != manifest_digest) {
+        RERROR("texture-pack", "%s: manifest SHA-256 %s, not the %s asked for (another version of the pack)",
+               manifest_path.c_str(), manifest_digest.c_str(), options.manifest_sha256.c_str());
+        return false;
+    }
     Manifest m;
     if (!parse_manifest(data.data(), data.size(), m, why)) {
         RERROR("texture-pack", "%s: %s", manifest_path.c_str(), why.c_str());
@@ -328,6 +396,8 @@ bool open(const std::string& manifest_path, size_t budget_bytes) {
     g.dir = dir;
     g.folder = std::move(folder);
     g.budget = budget_bytes;
+    g.fast_only = options.pages_fast_memory_only;
+    g.manifest_sha256 = manifest_digest;
     g.pages.resize(g.manifest.pages.size());
     for (size_t i = 0; i < g.pages.size(); i++) g.pages[i].m = &g.manifest.pages[i];
     // Pages the device can't make are never drawn from (the format's cap is every backend's, so
@@ -356,17 +426,23 @@ bool open(const std::string& manifest_path, size_t budget_bytes) {
     }
     g.drawn_in_window.assign(g.pages.size(), 0);
     g.active = true;
+    gfx::set_reclaim_handler(reclaim);
     size_t total = 0;
     for (const Page& p : g.pages) total += p.m->bytes;
-    RLOG("texture-pack", "%s: %zu sources, %zu frames, %zu pages (%.1f MiB as %s), %zu declared passes; budget %s",
+    const std::string budget_text = g.budget == kNoBudget ? std::string("none")
+                                    : g.budget == 0      ? std::string("0 (no page stays once nothing pending needs it)")
+                                                         : size_str(double(g.budget)) + " of device memory";
+    RLOG("texture-pack", "%s: %zu sources, %zu frames, %zu pages (%.1f MiB as %s), %zu declared passes; budget %s%s; "
+         "manifest SHA-256 %s",
          manifest_path.c_str(), g.sources.size(), frames, g.pages.size(), mib(double(total)),
-         pages_rgba4444() ? "RGBA 4444" : "RGBA8", g.manifest.passes.size(),
-         g.budget ? (size_str(double(g.budget)) + " of device memory").c_str() : "none");
+         pages_rgba4444() ? "RGBA 4444" : "RGBA8", g.manifest.passes.size(), budget_text.c_str(),
+         g.fast_only ? ", pages in fast device memory only" : "", g.manifest_sha256.c_str());
     if (g.manifest.passes.empty()) RWARN("texture-pack", "the manifest declares no passes: every draw from a stand-in decodes its source");
     return true;
 }
 
 void close() {
+    if (g.active) gfx::set_reclaim_handler(nullptr);
     // Resources made for this pack go first, while the pack is still as they knew it.
     std::vector<std::function<void()>> callbacks = std::move(g.on_close);
     g.on_close.clear();
@@ -700,6 +776,10 @@ gfx::Texture* acquire(int i, Acquire* result) {
     if (p.bad) return nullptr;
     p.lru = ++g.touches;
     g.drawn_in_window[size_t(i)] = 1;
+    if (p.drawn_epoch != g.epoch) {
+        p.drawn_epoch = g.epoch;
+        g.frame_drawn++;
+    }
     if (p.tex) {
         p.pins++;
         res = Acquire::Ok;
@@ -739,11 +819,11 @@ gfx::Texture* acquire(int i, Acquire* result) {
                   size_str(double(in_flight_bytes())).c_str(), g.stats.over_budget == 4 ? " (said for the first 4)" : "");
     }
     // The device texture first: if there is no memory for it, nothing is read.
-    p.tex = dev->create_texture(d, nullptr);
+    p.tex = create_own(dev, d);
     if (!p.tex) {
         // Everything that may go goes, and it is tried once more.
         make_room(0, true);
-        p.tex = dev->create_texture(d, nullptr);
+        p.tex = create_own(dev, d);
     }
     if (!p.tex) return no_memory("device", "the device couldn't make the texture");
     std::vector<uint8_t> data;
@@ -815,7 +895,7 @@ gfx::Texture* fallback(Texture2D* stand_in) {
     d.height = s->m->height;
     d.mips = 1;  // a stand-in that maps to pages has none
     d.format = gfx::Format::RGBA8;
-    if (decoded) s->fallback = dev->create_texture(d, nullptr);
+    if (decoded) s->fallback = create_own(dev, d);
     if (!s->fallback) {
         s->fallback_failed = g.epoch;
         g.stats.fallback_failures++;
@@ -834,7 +914,7 @@ void release(int i) {
     Page& p = g.pages[size_t(i)];
     if (p.pins > 0) p.pins--;
     // Back within the budget as soon as nothing pending needs the pages.
-    if (g.budget && g.resident + in_flight_bytes() > g.budget) make_room(0);
+    if (g.budget != kNoBudget && g.resident + in_flight_bytes() > g.budget) make_room(0);
     note_peak();
 }
 
@@ -842,7 +922,7 @@ void trim() {
     if (!g.active) return;
     g.epoch++;
     for (Source& s : g.sources) free_fallback(s);
-    if (!g.budget) return;
+    if (g.budget == kNoBudget) return;
     if (g.resident + in_flight_bytes() > g.budget) make_room(0);
     note_peak();
 }
@@ -853,6 +933,30 @@ void count(Outcome o, Texture2D* stand_in) {
 }
 
 size_t resident_bytes() { return g.resident; }
+size_t budget() { return g.budget; }
+const std::string& manifest_sha256() { return g.manifest_sha256; }
+
+FrameFigures take_frame() {
+    FrameFigures f;
+    if (!g.active) return f;
+    const Stats& s = g.stats;
+    const Stats& b = g.frame_base;
+    f.resident = g.resident;
+    f.in_flight = in_flight_bytes();
+    f.drawn = g.frame_drawn;
+    f.loads = uint32_t(s.loads - b.loads);
+    f.evictions = uint32_t(s.evictions - b.evictions);
+    f.waits = uint32_t(s.waits - b.waits);
+    f.load_seconds = s.load_seconds - b.load_seconds;
+    f.wait_seconds = s.wait_seconds - b.wait_seconds;
+    f.redirected = uint32_t(s.outcomes[int(Outcome::Redirected)] - b.outcomes[int(Outcome::Redirected)]);
+    for (Outcome o : {Outcome::DecodedNoFrame, Outcome::DecodedPass, Outcome::DecodedUnsupported, Outcome::DecodedPage,
+                      Outcome::FallbackNoMemory})
+        f.from_source += uint32_t(s.outcomes[int(o)] - b.outcomes[int(o)]);
+    g.frame_base = g.stats;
+    g.frame_drawn = 0;
+    return f;
+}
 
 Snapshot snapshot() {
     Snapshot s;
@@ -868,6 +972,9 @@ Snapshot snapshot() {
     s.failed_allocations = g.stats.failed_allocations;
     s.fallbacks = g.stats.fallbacks;
     s.fallback_failures = g.stats.fallback_failures;
+    s.reclaims = g.stats.reclaims;
+    s.reclaim_evictions = g.stats.reclaim_evictions;
+    s.reclaimed = g.stats.reclaimed;
     for (const Page& p : g.pages) {
         s.pinned += p.pins > 0;
         s.bad += p.bad;
@@ -921,14 +1028,17 @@ void log_run_end() {
     RLOG("texture-pack",
          "run: %llu page loads (%.0f ms in all, %.0f ms of it SHA-256, worst %.1f ms), %llu evictions, %llu waits for the "
          "GPU (%.0f ms), peak %s (resident and in flight, as the device allocates; budget %s, at most %s over), %llu loads "
-         "over budget, %llu failed allocations, %d pages unusable; draws: %llu to pages, %llu texture-independent, decoded "
+         "over budget, %llu failed allocations, %d pages unusable; %llu reclaims by other allocations (%llu pages, %s); "
+         "draws: %llu to pages, %llu texture-independent, decoded "
          "for %llu in no frame, %llu by pass, %llu unsupported, %llu by a page that failed, %llu from a fallback (%llu made, "
          "%llu without memory); %llu mesh copies; %d sources decoded",
          (unsigned long long)g.stats.loads, g.stats.load_seconds * 1000, g.stats.verify_seconds * 1000,
          g.stats.worst_load * 1000, (unsigned long long)g.stats.evictions, (unsigned long long)g.stats.waits,
          g.stats.wait_seconds * 1000, size_str(double(g.stats.peak)).c_str(),
-         g.budget ? size_str(double(g.budget)).c_str() : "none", size_str(double(g.stats.worst_over)).c_str(),
+         g.budget == kNoBudget ? "none" : size_str(double(g.budget)).c_str(), size_str(double(g.stats.worst_over)).c_str(),
          (unsigned long long)g.stats.over_budget, (unsigned long long)g.stats.failed_allocations, bad,
+         (unsigned long long)g.stats.reclaims, (unsigned long long)g.stats.reclaim_evictions,
+         size_str(double(g.stats.reclaimed)).c_str(),
          (unsigned long long)o[int(Outcome::Redirected)], (unsigned long long)o[int(Outcome::Independent)],
          (unsigned long long)o[int(Outcome::DecodedNoFrame)], (unsigned long long)o[int(Outcome::DecodedPass)],
          (unsigned long long)o[int(Outcome::DecodedUnsupported)], (unsigned long long)o[int(Outcome::DecodedPage)],

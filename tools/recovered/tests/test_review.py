@@ -565,7 +565,7 @@ class Options(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", str(TOOLS / "build.py"), "--api-version"], capture_output=True,
                            text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), {"pipeline": 2, "run_harness": 1, "vita_target": 2})
+        self.assertEqual(json.loads(r.stdout), {"pipeline": 2, "run_harness": 1, "vita_target": 3})
 
     def test_vita_target_options(self):
         """The vpk stage is the armv7 target's only, and armv7 builds Release only; both are refused before a pack

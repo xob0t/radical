@@ -617,7 +617,7 @@ void probe_texture_pack() {
                          (present ? ", but that manifest is another (" + hex(digest, 32).substr(0, 16) + "...)" : ": " + why));
         return;
     }
-    if (!texture_pack::open(manifest, 0)) {
+    if (!texture_pack::open(manifest, texture_pack::kNoBudget)) {
         check(false, "texture-pack: the manifest opens");
         return;
     }

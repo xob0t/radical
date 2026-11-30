@@ -22,6 +22,7 @@ FetchContent_MakeAvailable(wuffs)  # a single C file: nothing to build on its ow
 
 target_sources(radical_runtime PRIVATE
   runtime/gfx/device.cpp
+  runtime/render/texture_budget.cpp
   runtime/render/texture_pack.cpp
   runtime/render/texture_pack_check.cpp
   runtime/render/texture_pack_manifest.cpp

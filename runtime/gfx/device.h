@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -77,6 +78,9 @@ struct TextureDesc {
     int mips = 1;
     Format format = Format::RGBA8;
     bool render_target = false;  // colour target, or depth target for depth formats
+    // Only in the device's fast texture memory (sceGxm: CDRAM): create_texture fails rather than
+    // fall back to slower memory the CPU's heaps grow into (sceGxm: LPDDR). D3D11 ignores it.
+    bool fast_memory_only = false;
 };
 
 class Texture {
@@ -316,6 +320,16 @@ Device* existing_device();
 // (every backend checks take_injected_texture_failure() first). 0 turns it off.
 void inject_texture_failures(int n);
 bool take_injected_texture_failure();
+// Memory pressure. When a backend can't get device memory for a texture or render target (an
+// injected failure counts), it asks the reclaim handler for `bytes` before it gives up or falls
+// back to slower memory (sceGxm: LPDDR), and tries again while the handler gives something back.
+// The handler frees what may go of what it holds (the texture pack's page cache: pages no pending
+// draw needs, after the GPU is done with them, never breaking the work in progress) and returns the
+// bytes that came back. It isn't called from inside itself. One handler; null removes it.
+using ReclaimHandler = std::function<size_t(size_t bytes)>;
+void set_reclaim_handler(ReclaimHandler handler);
+// For backends: what the handler gave back (0 without one, or from inside it).
+size_t reclaim_memory(size_t bytes);
 // RADICAL_WINDOW: "normal" (shown and activated), "noactivate" (shown behind other windows,
 // never focused) or "hidden" (never shown; rendering and readback still work). Always "normal"
 // on the Vita, whose display is always shown.

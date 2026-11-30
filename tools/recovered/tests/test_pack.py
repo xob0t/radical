@@ -231,8 +231,11 @@ class PackLoad(unittest.TestCase):
         data["vita"] = {"title_id": "DEMO00001", "title": "Demo (Radical)", "data": "ux0:radical-data/demo/Data",
                         "platform": "WindowsPlayer"}
         v = packs.load(self.write(data, "vita"), self.env).vita
-        self.assertEqual((v.title_id, v.title, v.data, v.platform),
-                         ("DEMO00001", "Demo (Radical)", "ux0:radical-data/demo/Data", "WindowsPlayer"))
+        self.assertEqual((v.title_id, v.title, v.data, v.platform, v.texture_pack),
+                         ("DEMO00001", "Demo (Radical)", "ux0:radical-data/demo/Data", "WindowsPlayer", None))
+        data["vita"]["texture_pack"] = "ux0:radical-data/demo/texture-pack/manifest.bin"
+        v = packs.load(self.write(data, "vita-pack"), self.env).vita
+        self.assertEqual(v.texture_pack, "ux0:radical-data/demo/texture-pack/manifest.bin")
 
     def test_vita_refused(self):
         good = {"title_id": "DEMO00001", "title": "Demo", "data": "ux0:radical-data/demo/Data", "platform": "WindowsPlayer"}
@@ -241,7 +244,12 @@ class PackLoad(unittest.TestCase):
                                ("platform", "PSP2", "vita.platform"), ("platform", "WindowsPlayer\n", "vita.platform"),
                                ("title", "two\nlines", "vita.title"), ("data", "ux0:../x", "vita.data"),
                                ("data", "app0:Data", "vita.data"), ("data", "ux0:a/../b", "vita.data"),
-                               ("data", "C:\\Data", "vita.data"), ("data", "ux0:radical data", "vita.data")):
+                               ("data", "C:\\Data", "vita.data"), ("data", "ux0:radical data", "vita.data"),
+                               ("texture_pack", "", "vita.texture_pack"),
+                               ("texture_pack", "ux0:a/../manifest.bin", "vita.texture_pack"),
+                               ("texture_pack", "ux0:manifest", "vita.texture_pack"),
+                               ("texture_pack", "app0:p/manifest.bin", "vita.texture_pack"),
+                               ("texture_pack", "ux0:p/manifest.bin\n", "vita.texture_pack")):
             with self.subTest(key=key, bad=bad):
                 self.refused(lambda d: d.update(vita=dict(good, **{key: bad})), text)
         self.refused(lambda d: d.update(vita={"title_id": "DEMO00001", "title": "Demo", "platform": "WindowsPlayer"}),

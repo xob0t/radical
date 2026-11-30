@@ -11,7 +11,7 @@ A port usually wraps `build.py` in a script of its own that finds Radical, sets 
 
 ## Versions
 
-`tools/api.json` holds the numbers a port checks before it uses Radical's tools: `pipeline` (this format, `pack.py` and `build.py`'s stages and options), `run_harness` (`tools/coverage/common.py` and `nrbf.py`, [run-harness.md](run-harness.md)) and `vita_target` (the `vita` section below, `build.py --arch armv7`, `tools/recovered/vita.py` and `vita_emu.sh`, [vita-game.md](vita-game.md)). Each goes up by one when a change can break a port that uses it. `build.py --api-version` prints them. This is pipeline 2: the pack no longer names `steam_api`, and stages keep provenance records. It is vita_target 2: the `vita` section needs `platform`, and `vita_emu.sh` fails a run that didn't end with exit 0.
+`tools/api.json` holds the numbers a port checks before it uses Radical's tools: `pipeline` (this format, `pack.py` and `build.py`'s stages and options), `run_harness` (`tools/coverage/common.py` and `nrbf.py`, [run-harness.md](run-harness.md)) and `vita_target` (the `vita` section below, `build.py --arch armv7`, `tools/recovered/vita.py` and `vita_emu.sh`, [vita-game.md](vita-game.md)). Each goes up by one when a change can break a port that uses it. `build.py --api-version` prints them. This is pipeline 2: the pack no longer names `steam_api`, and stages keep provenance records. It is vita_target 3: the `vita` section may name a `texture_pack`, which the game host opens (2: the section needs `platform`, and `vita_emu.sh` fails a run that didn't end with exit 0).
 
 ## What a pack is trusted with
 
@@ -129,6 +129,7 @@ Needed only for `--arch armv7`, the PS Vita ([vita-game.md](vita-game.md)). Its 
 | `title` | yes | the VPK's name, one line of at most 64 characters |
 | `data` | yes | where the port stages the game's Unity data folder on the Vita, a plain path on `ux0:`, `uma0:`, `imc0:`, `grw0:` or `ur0:` (for example `ux0:radical-data/<game>/Data`) |
 | `platform` | yes | what `Application.platform` answers on the Vita: `WindowsPlayer`, `LinuxPlayer`, `OSXPlayer` or `Android`. A game's code branches on the player it shipped for (menus, input, saves), and its recovered code is that player's, so the pack says which one its Vita build behaves as. Unity's own Vita player (`PSP2`) is gone from Unity 6. On PC, Radical answers `WindowsPlayer`. |
+| `texture_pack` | no | the game port's texture pack on the Vita ([texture-pack.md](texture-pack.md)): its manifest's path, a plain file path on the same devices as `data` (for example `ux0:radical-data/<game>/texture-pack/manifest.bin`). The port stages the manifest and its pages there. The game host opens it before the first scene loads, with a budget from free CDRAM ([vita-game.md](vita-game.md), "The texture pack"). |
 
 Every key is matched whole: a value with a trailing newline or anything else around it is refused.
 

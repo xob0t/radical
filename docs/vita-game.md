@@ -29,6 +29,8 @@ bash tools/recovered/vita_emu.sh --vpk <dir>/recovered-build/armv7/vpk/radical_v
     --frames 600 --seconds 150 --env RADICAL_RENDER_SHOT=60,300,599 [--input <script>] [--clear-saves]
 ```
 
+`python -I -B tools/frames.py <run>/frames.tsv [first-last ...]` summarizes a run's per-frame record by frame range: work time p50, p99 and max, the texture pack's residency, page loads and evictions, and the peak of each heap the host records.
+
 The game's data folder must be on green where the pack's `vita.data` says before a run (`ux0:radical-data/<game>/Data`, with the schemas in `ux0:radical-data/typetrees`). The port stages it from the user's own install after its ownership check, and Radical has no staging tool of its own. `vita_emu.sh` refuses a run when the data isn't there.
 
 `vita_emu.sh` exits 0 only for a run that passed (`vita_result.py`): `vita3k shot` exited 0 and named this run's results folder (there is no fallback to the newest folder), the guest's `radical.log` names the run ID the script put in `run.txt`, its last line of the kind is `RESULT exit 0`, and with `--frames` the icall report says that many frames completed. `--input` copies an input script next to `run.txt` and sets `RADICAL_INPUT_SCRIPT`. The saves (`ux0:data/radical`) stay on the instance between runs and come back in `<run>/saves/`; `--clear-saves` starts with none.
@@ -43,7 +45,7 @@ Stages and provenance are the PC pipeline's (recovered.md, "Pipeline"). The repa
 |---|---|
 | `link` | UnityLinker with `--platform=Android --architecture=ARMv7 --dotnetprofile=unityaot-linux`, against the `unityaot-linux` class libraries and the IL2CPP Windows player's engine modules (`Variations/il2cpp/Managed`) |
 | `il2cpp` | `il2cpp.exe --convert-to-cpp` only, with gate 1's settings: Android ARMv7, `unityaot-linux`, Release, null checks and array bounds checks on. Every C++ file and the metadata are recorded outputs. |
-| `package` | `recovered-build/armv7/`: exactly the files the il2cpp record lists, each checked after the copy (a file planted in il2cpp's output isn't packaged): `cpp/`, `il2cpp_data/{Metadata,Resources}`; then `radical-game.txt` (from the pack's `vita` section), `build-info.json`, `radical-manifest.txt` (a digest of the C++ and the metadata's SHA-256) |
+| `package` | `recovered-build/armv7/`: exactly the files the il2cpp record lists, each checked after the copy (a file planted in il2cpp's output isn't packaged): `cpp/`, `il2cpp_data/{Metadata,Resources}`; then `radical-game.txt` (from the pack's `vita` section: `title_id`, `title`, `data`, `platform`, and `texture_pack` if the pack names one), `build-info.json`, `radical-manifest.txt` (a digest of the C++ and the metadata's SHA-256) |
 | `vpk` | `tools/recovered/vita.py` on green: CMake with `RADICAL_VITA_GAME=<package>`, Ninja, in `vitasdk/vitasdk`. Output `recovered-build/armv7/vpk/`: the VPK, the link map, `size.txt`, the build log. The ELF stays on green (`/opt/vita3k/radical/game/<title>/build/radical_vita_game`) for gdb. The record names the build's heap and optimization flags and, by the digests that keyed their copies on green, Radical's sources and Unity's libil2cpp. |
 
 How the vpk stage keeps builds apart and their inputs exact:
@@ -58,7 +60,7 @@ Choices:
 - **No compile gate on GCC.** The compile gate maps MSVC's errors to methods (`cpp_errors.py`). An error in vitasdk GCC stops the vpk stage and is shown with the build log. The PC build's gate list still applies, because the repaired IL is shared.
 - **The pack's `vita` section** (game-pack.md): `title_id`, `title`, `data`, the folder on the Vita where the port stages the game's `_Data`, and `platform`, what `Application.platform` answers there. An armv7 package needs it.
 - **`Application.platform` is the pack's choice.** The game's code was written for the players it shipped on and branches on this (T2D's menus and input on PC are `WindowsPlayer`'s). Unity 6 has no Vita player, so there is no right answer for Radical to give; the pack names one, and the host logs it.
-- `tools/api.json`'s `vita_target` (2) versions all of this for ports. 2: the `vita` section needs `platform`, and `vita_emu.sh` fails a run that didn't pass.
+- `tools/api.json`'s `vita_target` (3) versions all of this for ports. 2: the `vita` section needs `platform`, and `vita_emu.sh` fails a run that didn't pass. 3: the `vita` section may name a `texture_pack`, which goes into `radical-game.txt` and the host opens.
 
 ## The game VPK
 
@@ -76,15 +78,41 @@ Other choices:
 ### The host (`hosts/vita/game_main.cpp`)
 
 The counterpart of `hosts/pc/main.cpp`:
-1. It reads `app0:radical-game.txt` and then `ux0:data/radical-game/<title>/run.txt`. The second is for test runs: `frames N`, and `env NAME=VALUE` lines set before the engine starts (`RADICAL_RENDER_SHOT`, `RADICAL_FIXED_DT` and the other engine variables), since there is no shell.
-2. It logs to `ux0:data/radical-game/<title>/radical.log` and writes `icall-report.txt` and the screenshots there.
+1. It reads `app0:radical-game.txt` and then `ux0:data/radical-game/<title>/run.txt`. The second is for test runs: `frames N`, the texture pack's keys (below), and `env NAME=VALUE` lines set before the engine starts (`RADICAL_RENDER_SHOT`, `RADICAL_FIXED_DT` and the other engine variables), since there is no shell.
+2. It logs to `ux0:data/radical-game/<title>/radical.log` and writes `icall-report.txt`, `frames.tsv` (below) and the screenshots there.
 3. Managed code runs on a 4 MiB pthread, as in gate 1, with `GC_stackbottom` at its top.
 4. It opens the asset database on the staged data, binds the IL2CPP API, runs `il2cpp_init` on `app0:/il2cpp_data`, then `managed::init` and `icalls::bind_all`.
 5. It sets `Application.platform` from `radical-game.txt`'s `platform` (the pack's choice) and the paths, as device paths: `persistentDataPath` is `ux0:data/radical/<product>` (plan.md), with PlayerPrefs and `temporaryCachePath` (`temp`) under it; `dataPath` is the staged data folder and `streamingAssetsPath` its `StreamingAssets`. It logs each and whether it is there.
-   - The texture pack (texture-pack.md) isn't opened here yet. The hook point is marked in `run_game`, before `engine_managed_init`: it gets `texture_pack <file>` / `RADICAL_TEXTURE_PACK` as the PC host has.
+   - Then it opens the game port's texture pack, if one is named, before the first scene loads ("The texture pack", below).
 6. It runs `player::engine_managed_init` (moved from the PC host, so both hosts share it) and `player::run`, the PC player loop: the first scene from the data, Awake, Start, FixedUpdate and Update, rendering, audio.
-7. It logs memory (the C heap, the GC heap, GXM's CDRAM and LPDDR, kernel free memory) at each step and at the end, next to the engine's own per-frame stats.
+7. It logs memory (the C heap, the GC heap, GXM's CDRAM and LPDDR, kernel free memory) at each step and at the end, next to the engine's own per-frame stats. Every frame's heaps also go into `frames.tsv`: `c_heap_used_mib`, `c_heap_taken_mib`, `gc_heap_mib`, `cdram_used_mib`, `lpddr_used_mib`, `kernel_user_free_mib`, `kernel_cdram_free_mib`.
 8. `abort()` and `std::terminate` log a backtrace (libgcc's EHABI unwinder) and write the icall report before the process ends.
+
+### The texture pack
+
+A game whose atlases don't fit decodes nothing for them when its port gives a texture pack ([texture-pack.md](texture-pack.md)). The host opens it in `run_game`, after the paths and before `engine_managed_init` and the first scene, so the game's first `LoadImage` of a source already makes a stand-in.
+
+| Key (`radical-game.txt`, then `run.txt`) | Variable (wins over the key) | |
+|---|---|---|
+| `texture_pack <file>` | `RADICAL_TEXTURE_PACK` | the manifest, with its pages beside it; from the pack's `vita.texture_pack`. Empty or `none`: no pack |
+| `texture_pack_sha256 <hex>` | `RADICAL_TEXTURE_PACK_SHA256` | the SHA-256 the manifest must have; another version isn't opened |
+| `texture_budget <MiB>` | `RADICAL_TEXTURE_BUDGET` | the device memory the pages may hold, 0 to 4095; `auto` (the default) below. `0` is a cache of no capacity, not "no budget" |
+| `texture_reserve <MiB>` | `RADICAL_TEXTURE_RESERVE` | what the auto budget leaves for the rest, 0 to 4095 (default 16) |
+
+- **Sizes are range-checked before they become bytes** (`render/texture_budget.h`). `size_t` is 32 bits here, so 4096 MiB would be 0: `texture_budget 4096` used to mean no budget, and `texture_reserve 4096` no reserve. Both are now refused, and the run stops and names the limit. A budget of 0 is its own value: no page stays once nothing pending needs it (`texture_pack::kNoBudget` is "none", and only the PC's `--texture-budget` left out gives it).
+- **The auto budget** is the CDRAM textures can still get once GXM is up, less the reserve. The host starts the device first (`gfx::device()`), then reads `gfx::gxm::free_memory()`: free bytes in the CDRAM heap's blocks plus the kernel's free CDRAM in whole 16 MiB heap blocks (`cdram_for_textures`). Pages smaller than half a block share those blocks, so CDRAM that doesn't make a whole block can't hold them. The reserve is for what the game makes after the scene loads: its render targets and its textures that aren't sources.
+  - With the default reserve, a budget under 4 MiB is raised to 4 MiB, with a warning: the reserve is that much smaller. Pages still go back when the game needs the memory (next point).
+  - A `texture_reserve` given in a key or the variable is kept whole: no floor. If it leaves nothing, the budget is 0 and the log says so: each page is loaded for the draws that need it and goes when they are done, and one that finds no CDRAM is drawn from its source, decoded for that frame.
+- **The game comes first.** While the pack is open it is gfx's reclaim handler (`gfx::set_reclaim_handler`). A texture or render target that finds no CDRAM first evicts pages no pending draw needs, least recently drawn first. It doesn't break the scene in progress: GXM's pages that scene uses stay. It waits for the GPU where it can, then tries again, and goes to LPDDR only after that. So a budget made before the game's render targets exist can't crowd them out (synthetic case `reclaim`).
+- **CDRAM only.** GXM's textures go to LPDDR when CDRAM is full, but LPDDR is the kernel's user memory, which the C heap's arena and the GC heap grow into. With the auto budget, pages are made `fast_memory_only`. A page that finds no CDRAM, even after the pack has evicted what may go, isn't loaded; its draws come from the one-frame fallback (texture-pack.md, "Pages and the budget"). Before, it went to LPDDR. A `texture_budget` in MiB places pages as other textures are placed.
+- **One version for the whole run.** A port that publishes pack versions by switching a link (T2D's stager) passes the version's own folder in `RADICAL_TEXTURE_PACK` and its manifest's SHA-256 in `RADICAL_TEXTURE_PACK_SHA256`, and keeps that version until the run exits. The Vita can't pin a folder the way PC does (texture-pack.md, "Pages and the budget"): Vita3K follows the host's links on every open. So the path given must be one that never changes, and the digest makes sure it is the version meant.
+- **A named pack must open.** If it is missing, damaged or another version than the digest names, or a setting is bad, the run stops with exit 1 and says why, rather than drawing untextured.
+- The log has the budget and how it was made, and `mem` lines after the pack opens.
+
+**`frames.tsv`** (`player/stats.h`, every host: the player writes it beside the icall report) has one row a frame: `frame`, `work_ms`, `trim_ms`, `draw_mesh`, `device_draws`, the texture pack's `tp_resident_mib` and `tp_in_flight_mib` at the frame's end, its `tp_drawn` pages, `tp_loads`, `tp_evictions`, `tp_waits`, `tp_load_ms`, `tp_wait_ms`, `tp_redirected` and `tp_from_source` draws (`texture_pack::take_frame`), `host_ms`, then the host's columns. With a pack open the log's end has a `texture-pack per frame` line: how many frames loaded pages, and the loads and load time per frame among them.
+- **Written while the run goes** (`player/frame_record.h`). The header goes out at the first frame. Rows go out in chunks of 120, each flushed, so a crash loses at most the last chunk. The record holds at most 1,000,000 rows. The log says when that limit cut it off, or when a write failed, with the frames written and the ones lost. Before, it was all kept in memory, written at the end, and stopped silently at 200,000 frames.
+- **`work_ms` includes the texture pack's end-of-frame trim**, which can wait for the GPU; `trim_ms` is that part alone. Before, the trim ran after the work time was taken. The host's columns (the Vita's include `sceKernelGetFreeMemorySize`) are taken after it, and their time is `host_ms`, outside `work_ms`.
+- `tools/frames.py` reports an empty file (no header, exit 1), a header with no frames (exit 0), and a last row cut short by a crash (left out, and said).
 
 ### ARM icall thunks (`runtime/scripting/stubs_arm.*`)
 
@@ -98,6 +126,19 @@ Homebrew has no writable executable memory by default, so the thunks aren't gene
 - Both entries carry EHABI unwind directives.
 - The icall trace (`trace.cpp`) reads Win64 registers, so it is not there on ARM.
 
+## With a texture pack (on Vita3K)
+
+On 2026-11-30 a game's recovered code ran under this target with its port's texture pack staged next to its data, opened by the host from the pack's `vita.texture_pack` with the auto budget (80 MiB on Vita3K: 96 MiB of CDRAM for textures once GXM is up, less the 16 MiB reserve). Every atlas the game decodes became a stand-in, every draw from one went to a page or was declared independent, and nothing was decoded. Through its title, menus and first level the pages took at most 31 MiB; under an 8 MiB budget the same route evicted 392 times, stayed at 8.0 MiB with no load over the budget, and its screenshots matched. The game's figures, screenshots and input script are in its port (T2D: t2d-radical `docs/vita.md`).
+
+After the review fixes (radical#26), the same runs gave the same figures:
+- title: 93 loads, 16.6 MiB;
+- level 1: 183 loads, 31.2 MiB, playing at 16.48 / 16.64 ms p50 / p99;
+- 8 MiB: 461 loads, 426 evictions, 0 over budget.
+
+Each run held one published version of the pack and gave the host its own folder and manifest SHA-256 ("The texture pack", above). A run during which the port published another version read 65 pages after the publish, all from its own version, with none unusable. The port's `docs/vita.md` has the runs.
+
+A page is read, hashed and uploaded at its first draw. The worst frames load 5 to 26 pages at once and take 32 to 42 ms for it, most of it SHA-256 (texture-pack.md, "What's left", 1).
+
 ## What the first game run found
 
 On Vita3K (2026-11-30), a game's recovered code ran under this target from `Main` to its title menu. The game's own results, numbers and images are in its port (T2D: t2d-radical `docs/vita.md`). These were Vita-only problems in Radical, fixed here:
@@ -109,11 +150,12 @@ On Vita3K (2026-11-30), a game's recovered code ran under this target from `Main
 - **Device paths weren't rooted for the class libraries.** The `unityaot-linux` class libraries treat only `/...` as rooted, so `Path.GetFullPath("ux0:data/x")` is `app0:/ux0:data/x` (the current directory joined on; gate 1 logs it). Vita3K happens to map that path to `ux0:data`, so on the emulator saves still landed in the right place, but a console's `app0:` is the read-only app folder. `il2cpp-vita/os/Vita/FilePaths.cpp` wraps the newlib calls both the MonoIO icalls (through `os/Posix/File.cpp`, `Directory.cpp`) and the System.Native PAL end in: `open`, `stat`, `lstat`, `chmod`, `unlink`, `rename` (both paths), `utime`, `utimes`, `access`, `chdir`, `mkdir`, `rmdir`, `opendir`. Each path starts at its last device (`DevicePath.h`: a component that is a device name and a colon, as `/` roots a POSIX path), so `app0:/app0:/ux0:data/x` is `ux0:data/x`. In T2D's runs Vita3K's log now has no `app0:/ux0:` path at all.
 - **rename lost the old file.** vitasdk newlib's `_rename_r` removes an existing destination and then renames, so a rename that failed after the remove lost the file it was replacing (a save). The wrap replaces a file in three steps: the old file to `<dest>.radical-replace`, the new one onto `<dest>`, then the old copy goes; if the second step fails the old file is put back. If the process ends between the first two steps, the next `open`, `stat` or `lstat` of the missing path puts the old copy back. Gate 1 checks the replace, the recovery and a move with two device paths (`device-path-directory`, `rename-replaces`, `rename-recovers-old-copy`, `move-both-device-paths`, `directory-files`: 121/121 on 2026-11-30).
 - **symlink** wasn't in newlib; System.Native's `Symlink` is linked in once code that can reach it is (File.Replace's path). `os/Vita/Stubs.cpp` answers ENOSYS.
+- **Input scripts on the pad.** The PC's pads stay off while an input script drives input (`xinput_win32.cpp`), but `input_vita.cpp` polled sceCtrl every frame after the script and put the real pad's state, nothing pressed, over the script's buttons and axes. A script's pad presses never reached the game. With a script the Vita's pad and touch panel now stay off too; joystick 1 is still "PS Vita", which the script plays. The script's first use of joystick 1 keeps that name. Before, its implicit connect renamed it "Radical Input Script", which the game's pad profile (InControl's PS Vita) doesn't know. A script that ends with `frame N end` hands input back: the keys, buttons and axes it holds are released, and the pad and touch panel are read from the next frame (`runtime/input/script.cpp`). Without `end` the script holds input to the end of the run.
 - **The save round trip** works on Vita3K: T2D's settings and stats written in one run are read in the next (t2d-radical `coverage/vita_save_test.py`, `docs/vita.md`).
 
 Open:
 - **File.Copy** (and File.Replace with a backup name, which copies) fails with "Sharing violation" and leaves an empty destination. It is the class libraries' copy (System.Native's CopyFile and the stream it opens), separate from rename. Gate 1 logs it as INFO. Games that copy files need it.
-- **The texture pack in the game host.** radical#22 is on main; the host doesn't open a pack yet (the hook point is marked in `run_game`). Until it does, `LoadImage` of a 4096² PNG needs two 64 MiB buffers in the C heap at once, and CDRAM holds one such texture, so a game with atlas-sized images draws untextured.
+- **Loading pages ahead of a scene.** A page is read at its first draw (texture-pack.md, "What's left").
 - **The report's progress probes** (`runtime/player/report.cpp`'s `read_probes`) name T2D's classes. They belong in the game's pack, but the PC host reads no pack at run time, so moving them needs a probe list both hosts can read. Not done here.
 - **No compile gate for GCC errors**, and no `-Os` for cold generated code (docs/vita-il2cpp.md measured -34% `.text`).
 - **Caller addresses** in the icall report are absolute eboot addresses (Vita3K loads the module at 0x81000000), printed as `GameAssembly+`.

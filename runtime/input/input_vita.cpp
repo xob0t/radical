@@ -41,16 +41,34 @@ float stick(uint8_t v) {
 
 }  // namespace
 
-void platform_init() {
+void start_devices() {
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
     sceTouchGetPanelInfo(SCE_TOUCH_PORT_FRONT, &g_panel);
-    joystick_connect(1, "PS Vita");
-    mouse_present(true);
-    set_touch_supported(true);
     g_ready = true;
     RLOG("input", "PS Vita pad as joystick 1; front touch panel %dx%d as the touch screen (mouse simulated)",
          int(g_panel.maxAaX - g_panel.minAaX), int(g_panel.maxAaY - g_panel.minAaY));
+}
+
+void platform_init() {
+    joystick_connect(1, "PS Vita");
+    mouse_present(true);
+    set_touch_supported(true);
+    if (script_active()) {
+        // An input script drives input (input/script.cpp): the pad and the touch panel stay off until its `end`, as
+        // the PC's pads do, or each poll would put the real pad's state over the script's buttons and axes. Joystick 1
+        // keeps its name and the layout (the script uses it as it is), so the game sees the PS Vita's pad, which the
+        // script plays.
+        RLOG("input", "PS Vita pad as joystick 1, driven by the input script (the pad and the touch panel are off until "
+                      "the script's end)");
+        return;
+    }
+    start_devices();
+}
+
+void platform_script_ended() {
+    joystick_connect(1, "PS Vita");  // if the script named joystick 1 otherwise, `end` disconnected it
+    if (!g_ready) start_devices();
 }
 
 void platform_poll(int) {

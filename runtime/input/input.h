@@ -44,6 +44,8 @@ void mouse_present(bool present);
 // Joysticks: number 1..16. connect() names the joystick (Input.GetJoystickNames); an empty name
 // disconnects it and releases its buttons and axes.
 void joystick_connect(int number, const std::string& name);
+// The joystick's name now ("" when none is connected there).
+std::string joystick_name(int number);
 void joystick_button(int number, int button, bool down);
 void joystick_axis(int number, int axis, float value);
 // Focus loss releases every key and button, as Unity's player does (and cancels touches).

@@ -66,11 +66,12 @@ class Assembly:
 
 
 class Vita:
-    def __init__(self, title_id, title, data, platform):
+    def __init__(self, title_id, title, data, platform, texture_pack=None):
         self.title_id = title_id  # the VPK's title ID, four capital letters and five digits
         self.title = title        # the VPK's name
         self.data = data          # where the port stages the game's data folder on the Vita (ux0:...)
         self.platform = platform  # Application.platform there: one of VITA_PLATFORMS
+        self.texture_pack = texture_pack  # the texture pack's manifest on the Vita (ux0:.../manifest.bin), or None
 
 
 class Pack:
@@ -378,7 +379,7 @@ def load(path, env=None):
                 if not other or other is a:
                     raise PackError(f"{a.name}.replacement.bound_by: {b} is not another assembly of the pack")
     if "vita" in data:
-        v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"])
+        v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"], ["texture_pack"])
         tid, title, where = _str(v, "title_id", "vita"), _str(v, "title", "vita"), _str(v, "data", "vita")
         plat = _str(v, "platform", "vita")
         if plat not in VITA_PLATFORMS:
@@ -389,7 +390,11 @@ def load(path, env=None):
             raise PackError("vita.title: one line of at most 64 characters")
         if not VITA_DIR.fullmatch(where) or ".." in where.split("/"):
             raise PackError(f"vita.data: {where!r} is not a folder on the Vita's storage (ux0:radical-data/<game>/Data)")
-        pack.vita = Vita(tid, title, where, plat)
+        tp = _str(v, "texture_pack", "vita") if "texture_pack" in v else None
+        if tp is not None and (not VITA_DIR.fullmatch(tp) or ".." in tp.split("/") or "/" not in tp):
+            raise PackError(f"vita.texture_pack: {tp!r} is not a file in a folder on the Vita's storage "
+                            "(ux0:radical-data/<game>/texture-pack/manifest.bin)")
+        pack.vita = Vita(tid, title, where, plat, tp)
     if any(a.passes for a in pack.assemblies) and not pack.pass_sources:
         raise PackError("an assembly names passes, but pass_sources lists no file")
     pack.digest = content_digest(pack)
@@ -411,7 +416,8 @@ def main():
     print(f"  toolchain: {', '.join(sorted(p.toolchain_values)) or 'none'}")
     print(f"  {len(p.rules)} rule files, {len(p.pass_sources)} pass files, gate list: {p.gate or 'none'}")
     if p.vita:
-        print(f"  vita: {p.vita.title_id} \"{p.vita.title}\", data {p.vita.data}, Application.platform {p.vita.platform}")
+        print(f"  vita: {p.vita.title_id} \"{p.vita.title}\", data {p.vita.data}, Application.platform {p.vita.platform}"
+              + (f", texture pack {p.vita.texture_pack}" if p.vita.texture_pack else ""))
     for a in p.assemblies:
         extra = f"replaced by {len(a.replacement.sources)} files" if a.replacement else ""
         print(f"  {a.name}: rules {a.rules or 'none'}; passes {', '.join(a.passes) or 'none'}; "

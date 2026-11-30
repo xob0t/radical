@@ -264,6 +264,10 @@ void platform_init() {
     xinput_init();
 }
 
+// The window's keyboard and mouse never stopped; XInput pads are read from now on where they would
+// have been without a script (not with a hidden window, unless RADICAL_XINPUT=1).
+void platform_script_ended() { xinput_init(); }
+
 void platform_poll(int frame) {
     if (gfx::Device* dev = gfx::existing_device()) {
         // The renderer pumps again before drawing and sees WM_CLOSE through the device.

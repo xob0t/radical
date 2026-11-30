@@ -46,7 +46,11 @@ The tests are in `tests/core/texture_pack_manifest_test.cpp`.
 radical.exe --game <game> --frames N --texture-pack <manifest> [--texture-budget <MiB>]
 ```
 
-`RADICAL_TEXTURE_PACK` and `RADICAL_TEXTURE_BUDGET` set the same when the options aren't given. A relative manifest path is resolved against the launch directory, as `--game` is.
+`RADICAL_TEXTURE_PACK` and `RADICAL_TEXTURE_BUDGET` set the same when the options aren't given. A relative manifest path is resolved against the launch directory, as `--game` is. With no budget given, pages have no cap (`texture_pack::kNoBudget`). `--texture-budget 0` is a cache of no capacity: a page is loaded for the draws that need it and goes as soon as nothing pending needs it. Sizes are whole MiB, range-checked before they become bytes (`render/texture_budget.h`).
+
+On the Vita, the game host opens the pack the game pack's `vita.texture_pack` names, with a budget from free CDRAM by default ([vita-game.md](vita-game.md), "The texture pack"). It can be given the manifest's SHA-256 too (`OpenOptions::manifest_sha256`), and then opens only that version.
+
+Every host writes `frames.tsv` beside the icall report: per frame, the pages resident and in flight, the pages drawn, loads, evictions, waits and their time ([vita-game.md](vita-game.md)).
 
 ## What the engine does
 
@@ -96,13 +100,15 @@ A draw that can't go to a page has two ways out:
 - **The pack's folder is pinned.** `open` opens the manifest's folder once, and the manifest and every page are read through it (`render/texture_pack_file.h`, `PackFolder`). The path isn't looked up again while the pack is open.
   - On Windows the folder's handle is opened without `FILE_SHARE_DELETE`, so the folder can't be renamed or removed while it is open. Each file is opened relative to the handle (`NtCreateFile` with `RootDirectory`).
   - POSIX hosts use `openat` relative to the folder's descriptor.
-  - The Vita has no relative opens and no links: files are opened by the folder's path.
+  - The Vita has no relative opens: files are opened by the folder's path. A console's file systems have no links, but Vita3K's `ux0:` is a host folder whose links it follows on every open, so a folder published by switching a link isn't pinned there. A host on the Vita is given a folder that never changes (a version's own folder) and the manifest's SHA-256 (`OpenOptions::manifest_sha256`): another version's manifest isn't opened, and every page is checked against the manifest that was.
 - A page is read at its first draw. It must be a regular file right in the pack's folder: a symbolic link, a junction or another reparse point, a folder or a device is refused without following it. Its type and size are checked on the open handle (on the Vita, `sceIoGetstatByFd` on the descriptor) it is then read from, before anything is read or hashed. Its SHA-256 is checked against the manifest every time it is read, before it is used, and then it is uploaded.
 - The device texture is made before the file is read, so a load with no device memory reads nothing.
 - **A page is marked unusable only for its integrity:** missing, not a regular file, the wrong size, a failed read, the wrong SHA-256, or bigger than the device can make. Its draws fall back to the source mesh and the source texture (materialized), for good.
 - **No memory is not damage.** A page whose device texture can't be made (after everything that may go has gone, and one more try), or whose bytes have no CPU memory, isn't tried again in that frame, and is tried again from the next frame (`trim`). Each of that frame's draws from it is drawn from the source mesh and a **fallback**: the source decoded into a device texture of its own for that frame's draws, freed at the frame's end (`texture_pack::fallback`). The stand-in stays a stand-in. If the fallback has no memory either, those draws get the shader's default texture, as an ordinary texture's draws do when its device texture can't be made, and the next frame tries both again.
 - **Ordinary textures retry too.** `Texture2D::gpu` keeps the texture's pending upload until its pixels are on the device. With no device, or no memory for its device texture now, the next use tries again. Before, it gave up at the first failure, and later draws got the default texture.
 - Materializing a stand-in whose decode has no CPU memory leaves it a stand-in, and the next use tries again.
+- **Fast memory only** (`OpenOptions::pages_fast_memory_only`, the Vita host's auto budget). Pages are made `gfx::TextureDesc::fast_memory_only`, which on GXM means CDRAM or nothing: a page that finds none is a page with no device memory (above), not a page in LPDDR.
+- **Other allocations come first.** While a pack is open it is gfx's reclaim handler (`gfx::set_reclaim_handler`, `texture_pack::open`). A backend that has no memory for a texture or render target, an injected failure included, asks it for the bytes before it gives up or (GXM) goes to LPDDR, and tries again while something comes back. The pack evicts pages that may go, least recently drawn first: none pinned, none the work in progress uses (`Device::fence_waitable`). It does so until what they and the frees in flight give back covers the request, then waits for the fences the device can finish now. The pack's own loads and fallbacks don't reclaim from it: they make room by the budget's rules. The run line counts the reclaims, the pages they evicted and the bytes that came back.
 - **The budget** (`--texture-budget`) counts what the backend allocated for the pages (`Device::texture_memory`). On GXM that includes linear textures' rows padded to 8 texels and the heap's granules. On PC, RGBA 4444 pages are expanded, so they count 4 bytes a texel. Evicted pages the GPU may still read count too, until their fence passes (`Device::release_fence`: on GXM, the last scene that used the page).
 - **Pinning.** A page is pinned while a pending draw holds it: from the moment a queued draw or batch is prepared until it has been submitted. A draw to another page than the pending batch's flushes the batch first, so at most one batch's page is pinned while the next one loads.
 - **The work in progress keeps its pages.** A page the device's unfinished work uses, and the device can't finish without breaking it, isn't evicted (`Device::fence_waitable`). On GXM that is the scene in progress: ending it would lose its depth, and evicting would free nothing before the scene ends anyway. So each page has at most one copy at a time, and a scene that draws A, B, A, B loads A and B once each. The scene's overshoot of the budget is at most the pages it draws beyond it, each counted once, and the `run` line reports the worst.
@@ -137,7 +143,12 @@ A draw that can't go to a page has two ways out:
   - `binding`: a pack whose declarations name the game's programs but other Cg programs. On D3D11 its draws go to pages; on GXM they decode;
   - `pinned`: after the pack opens, its folder is moved and a damaged copy put in its place. Before, the move worked and the page was read from the damaged copy. Now the folder can't be moved while the pack is open. Not run on the Vita.
 
-  Fault injection for these: `gfx::inject_texture_failures(n)`, honoured by every backend's `create_texture`, and `texture_pack::inject_read_alloc_failures(n)`.
+  And the cases of the Vita host's review (radical#26):
+  - `reclaim`: eight pages resident under no budget, then a 64x64 render texture the device has no memory for. On D3D11 that is an injected failure. On GXM, CDRAM is held full with `gfx::gxm::limit_cdram_for_tests` and LPDDR's use is compared. The target evicts pages and is made, on GXM in CDRAM. Then, with CDRAM still full, pages that may only go in CDRAM fail to load and their draws come from the fallback, drawn the same. Before, the target got no memory (D3D11), or went to LPDDR (GXM), and the pages went to LPDDR;
+  - `zero`: a budget of 0 is a cache of no capacity, where the draw goes to its page and no byte stays after the frame. No budget keeps the page. Before, 0 meant no budget;
+  - `digest`: a pack opened with its manifest's SHA-256 opens; with another, it doesn't.
+
+  Fault injection for these: `gfx::inject_texture_failures(n)`, honoured by every backend's `create_texture` (an injected failure is no memory, so the reclaim handler is asked first), `texture_pack::inject_read_alloc_failures(n)`, and on GXM `gfx::gxm::limit_cdram_for_tests(bytes)`.
 
   The cameras' targets live for the whole probe. On Vita3K, memory that was a render target is still read as that target's surface after it is freed, so a texture made later at the same address draws the old target's pixels. With targets freed between cases, 15 comparisons failed there because their decoded references were wrong. The cause was found by dumping the read-backs (failed comparisons write `failed-N-{pack,source}.png`), and turning off Vita3K's texture cache didn't change it.
 - **`--probe texture-pack`** (with `--texture-pack`, `runtime/render/texture_pack_check.cpp`) is the full draw check.
@@ -151,8 +162,8 @@ A draw that can't go to a page has two ways out:
 
 ## What's left
 
-1. **Loading ahead.** A page is read at its first draw, which stalls that frame. The engine doesn't know a game's scenes. A port could add scene keys to the manifest so pages load before a scene starts, with a background loader.
-2. **A budget on the Vita** from free CDRAM, with overflow to LPDDR.
+1. **Loading ahead.** A page is read at its first draw, which stalls that frame. On Vita3K a game's worst frames loaded 5 to 26 pages, 32 to 42 ms, about 83% of it SHA-256 (vita-game.md). The engine doesn't know a game's scenes, but a port's packer groups pages by the scene sets that draw them. A proposal: the manifest names those groups (page lists), and the first draw from a group queues the group's other pages on a background thread that reads and hashes them, so the main thread only uploads. No game knowledge goes into the engine, and a group the game never reaches is never read.
+2. **The Vita's budget counts CDRAM only** (vita-game.md), and with the auto budget pages never go to LPDDR. Using LPDDR too would need a budget for the C heap and the GC heap as well.
 3. **More declarations.** A pass that reads `_MainTex_TexelSize` or a non-identity `_MainTex_ST` could be served by declaring and moving the derived values too. Today it decodes its source.
 4. **Sources whose sides aren't powers of two** can't be in a pack: their pages couldn't be tori with exact UVs, and GXM can't repeat a linear texture that isn't a power of two.
-5. **Pinning on the Vita.** The Vita has no relative opens, so its pages are opened by path. Its file systems have no links, and type and size are checked on the descriptor.
+5. **Pinning on the Vita.** The Vita has no relative opens, so its pages are opened by path. A console's file systems have no links, and type and size are checked on the descriptor. On Vita3K the host's links are followed, so the port passes a folder that never changes and the manifest's SHA-256 ("Pages and the budget").
