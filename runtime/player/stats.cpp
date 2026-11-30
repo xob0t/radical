@@ -47,6 +47,7 @@ constexpr size_t kBaseColumns = sizeof kColumns / sizeof kColumns[0];
 std::string g_frames_path;
 std::vector<std::string> g_host_names;
 std::function<void(std::vector<float>&)> g_host_values;
+std::function<void(int)> g_host_frame_begin;
 FrameRecord g_record;
 bool g_record_tried = false;
 std::vector<float> g_row;
@@ -329,6 +330,12 @@ void run_end() {
 }
 
 void set_frames_file(const std::string& path) { g_frames_path = path; }
+
+void set_host_frame_begin(std::function<void(int)> begin) { g_host_frame_begin = std::move(begin); }
+
+void frame_begin(int frame) {
+    if (g_host_frame_begin) g_host_frame_begin(frame);
+}
 
 void set_host_columns(std::vector<std::string> names, std::function<void(std::vector<float>&)> values) {
     g_host_names = std::move(names);

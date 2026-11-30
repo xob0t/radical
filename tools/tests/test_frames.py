@@ -89,5 +89,26 @@ class FramesTest(unittest.TestCase):
         self.assertIn("100-200: no frames", out)
 
 
+class GcColumns(unittest.TestCase):
+    """The Vita host's GC columns: summed and their worst frame, not shown as peaks."""
+
+    def test_gc_summary(self):
+        header = "frame\twork_ms\tgc_heap_mib\tgc_collections\tgc_ms\tgc_pause_ms\n"
+        rows = "".join(f"{i}\t{10 + i}\t{20 + i}\t{1 if i in (12, 15) else 0}\t{80.0 if i in (12, 15) else 0}\t"
+                       f"{30.0 if i == 12 else 25.0 if i == 15 else 0}\n" for i in range(20))
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "frames.tsv"
+            p.write_text(header + rows, encoding="utf-8")
+            s = frames.summarize(frames.read(p), 10, 19)
+            self.assertEqual((s["gc_collections"], s["gc_frames"], s["gc_ms"], s["gc_pause_ms"], s["gc_pause_ms_max"]),
+                             (2, 2, 160.0, 55.0, 30.0))
+            self.assertEqual(list(s["peaks"]), ["gc_heap_mib"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                frames.main([str(p)])
+            self.assertIn("GC: 2 collections in 2 frames, 160.0 ms (at most 80.0 in a frame), the world stopped 55.0 ms",
+                          out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
