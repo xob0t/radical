@@ -26,11 +26,24 @@
 // frame-driven runs (and without a streamer thread) the main thread reads and opens at the Play,
 // as before, so a WAV run stays deterministic.
 //
-// Who waits for whom. The streamer tops up the streams that play before it opens a new one, and
-// opens one at a time, only while none of them is below half its ring. The loader reads a bank in
-// pieces and waits between them while a stream that plays is below half. A stream whose voice is
-// gone (Stop, another Play, the source destroyed) before it opened is never opened. Files are
-// shared through SharedFile, which opens a file again rather than hold one reader behind another.
+// Who waits for whom. The streamer tops up the streams that play before it opens a new one that reads
+// the file, and opens those one at a time, only while none of them is below half its ring. A stream
+// whose first part is in memory (its clip's read-ahead covers it, or the clip is in memory) reads no
+// file to open: it doesn't wait for that, and opens first, before the top-ups, unless a stream that
+// plays is below half. Its voice starts at the next DSP block. The loader reads a bank in pieces and
+// waits between them while a stream that plays is below half. A stream whose voice is gone (Stop,
+// another Play, the source destroyed) before it opened is never opened. Files are shared through
+// SharedFile, which opens a file again rather than hold one reader behind another.
+//
+// Priming (Unity's preloadAudioData; prime_clip). A clip can be read ahead of its first play, on
+// the loader thread, after everything a play is waiting for: the loader primes only when no clip is
+// queued for a play, no stream that plays is below half, and no read the frame waits for is in
+// progress (core/foreground_io.h), with kPrimeGapMs between two primes so other reads get the disk.
+// The queue is the shortest clips first (by their declared length): sound effects, whose delay to
+// the first sample is heard, before music. A primed streaming clip keeps its header, and of its start
+// what a stream's first part needs (ClipAudio::read, prime_frames) within the primes' share of the
+// read-ahead budget. A clip a play queues while it is waiting to be primed is read for the play,
+// first. Frame-driven runs don't prime: they read at the Play, as before.
 //
 // The mixer thread (render) never waits on a lock but its own queue's (taken with try_lock), never
 // reads a file, never logs and doesn't allocate in steady state: what a stream would log (a decode
@@ -57,6 +70,7 @@ struct OpenTimes {
     int64_t frame = 0;            // the clip frame it starts at
     bool worker = false;          // opened on the streamer thread, not the main thread
     bool clip_read = false;       // this is the loader's read of the clip, not a stream's opening
+    bool prime = false;           // that read was a prime (Mixer::prime_clip), not for a play
     bool ok = true;               // the read or the opening worked
     double decoder_seconds = 0;   // the decoder made and seeked (a Vorbis setup's rebuild included); a clip read's time
     double fill_seconds = 0;      // the first part decoded into the ring
@@ -221,6 +235,19 @@ public:
     // runs, now. Any thread but the mixer's. Plays do this themselves; this is for loading ahead (Unity's
     // loadInBackground).
     void load_clip(const std::shared_ptr<const ClipAudio>& clip);
+    // Primes a clip that isn't read yet: the loader reads it when nothing more urgent is waiting ("Priming"
+    // above). False, and nothing done, in frame-driven runs, without a loader thread, or for a clip read (or
+    // queued to be primed) already. Main thread.
+    bool prime_clip(const std::shared_ptr<const ClipAudio>& clip);
+    // Clips primed since the last call (main thread), and over the run with the loader's time on them.
+    int take_primes() { return primes_.exchange(0); }
+    struct PrimeStats {
+        uint64_t queued = 0, primed = 0, kept = 0;  // clips queued, read, and of those keeping their start
+        uint64_t played_first = 0;  // read for a play while still queued to be primed
+        double seconds = 0, gave_way_seconds = 0;  // the loader's reads, and its waits before them
+    };
+    PrimeStats prime_stats();
+    static constexpr int kPrimeGapMs = 4;
 
     // Called after each stream is opened and each clip read by the loader, on the thread that did it
     // (tracing). Set before any play.
@@ -279,6 +306,7 @@ private:
     void streamer_main();
     void loader_main();
     void open_on_streamer(Stream& s);
+    size_t prefill() const { return size_t(config_.block) * 4; }  // the frames an open decodes
     size_t capacity_for(const ClipAudio& clip) const;
     bool main_alive(const Source& s) const;  // the main voice was started and hasn't ended
     double start_time(const Voice& v, int64_t now) const;
@@ -320,11 +348,21 @@ private:
     std::mutex load_mutex_;
     std::condition_variable load_cv_;
     std::vector<std::shared_ptr<const ClipAudio>> load_queue_;
+    struct Prime {
+        int64_t length;  // the clip's declared length: the shortest first
+        uint64_t order;  // then in the order queued
+        std::shared_ptr<const ClipAudio> clip;
+    };
+    std::vector<Prime> prime_queue_;  // a heap (std::push_heap), under load_mutex_
+    uint64_t prime_order_ = 0;
+    PrimeStats prime_stats_;  // under load_mutex_
+    std::atomic<int> primes_{0};
     platform::NativeThread loader_;  // never runs managed code either
     bool loader_running_ = false;
     // Worker figures (take_worker), and the voices waiting (mixer thread).
     std::atomic<int> worker_reads_{0}, worker_opens_{0};
     std::atomic<bool> streams_low_{false};  // a stream that plays is below half its ring (the streamer's last pass)
+    std::atomic<bool> cached_pending_{false};  // a Play made a stream whose first part is in memory (streamer_main)
     std::atomic<int64_t> worker_ns_{0};
     std::atomic<int> waiting_{0};
     // Start records (main thread), and the delays the mixer thread hands back for them (a ring it writes, collect()

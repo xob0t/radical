@@ -1056,6 +1056,159 @@ void first_play_review_tests() {
     }
 }
 
+// --- Priming (preloadAudioData; mixer.h, "Priming") and opening from memory ----------------------------------
+
+void prime_tests() {
+    std::printf("Priming, and streams opened from memory:\n");
+    BankSpec spec;
+    spec.samples = 60000;
+    std::vector<int16_t> pcm;
+    const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+    auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+    // A streaming clip of `bytes`, deferred as the engine makes it: its bank is opened when it is read.
+    auto deferred = [](const char* name, std::shared_ptr<Bytes> bytes, int64_t samples) {
+        return ClipAudio::deferred(name, LoadType::Streaming, 2, 44100, samples,
+                                   [bytes](std::string*, double*) -> std::shared_ptr<Bytes> { return bytes; });
+    };
+    {
+        // A prime keeps what a stream's first part needs (4096 frames of PCM16 stereo: 16 KiB), within the primes'
+        // share of the budget; a clip read for a play still keeps its read-ahead from the rest.
+        ClipAudio::set_read_ahead(32 * 1024, 100000, 40000);
+        std::vector<std::shared_ptr<ClipAudio>> primed;
+        for (const char* n : {"p1", "p2", "p3"}) {
+            primed.push_back(deferred(n, std::make_shared<LoggedBytes>(bank), spec.samples));
+            primed.back()->read(nullptr, nullptr, 4096);
+        }
+        auto played = deferred("played", std::make_shared<LoggedBytes>(bank), spec.samples);
+        played->read();
+        const uint64_t k1 = primed[0]->read_ahead_bytes(), k2 = primed[1]->read_ahead_bytes(),
+                       k3 = primed[2]->read_ahead_bytes(), kp = played->read_ahead_bytes();
+        const uint64_t used = ClipAudio::read_ahead_used(), by_primes = ClipAudio::read_ahead_primed();
+        check(k1 == 16384 && k2 == 16384 && k3 == 0 && primed[2]->ready() && primed[2]->primed() && kp > 16384 &&
+                  by_primes == 32768 && used == 32768 + kp,
+              "primes keep 16 KiB each up to their share (40000 bytes: %llu, %llu, then %llu, its header read); a clip "
+              "read for a play keeps %llu bytes beside them", (unsigned long long)k1, (unsigned long long)k2,
+              (unsigned long long)k3, (unsigned long long)kp);
+        check(primed[0]->start_cached(0, 4096) && !primed[0]->start_cached(1, 4096) && !primed[2]->start_cached(0, 4096) &&
+                  played->start_cached(4000, 4096),
+              "start_cached: a prime covers a stream's first part from frame 0, not from frame 1; a header alone none");
+        primed.clear();
+        played.reset();
+        check(ClipAudio::read_ahead_used() == 0 && ClipAudio::read_ahead_primed() == 0,
+              "freed clips give their read-ahead back, primes' included");
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+    }
+    {
+        // The shortest clips are primed first; frame-driven runs don't prime.
+        std::mutex m;
+        std::vector<std::string> order;
+        auto logged = [&](const char* name, int64_t samples) {
+            BankSpec bs;
+            bs.samples = int(samples);
+            auto bytes = std::make_shared<LoggedBytes>(make_bank(bs));
+            return ClipAudio::deferred(name, LoadType::Streaming, 2, 44100, samples,
+                                       [bytes, name, &m, &order](std::string*, double*) -> std::shared_ptr<Bytes> {
+                                           std::lock_guard<std::mutex> lock(m);
+                                           order.push_back(name);
+                                           return bytes;
+                                       });
+        };
+        RtRig rig(44100);
+        auto a = logged("5000", 5000), b = logged("1000", 1000), c = logged("3000", 3000);
+        const bool queued = rig.mixer.prime_clip(a) && rig.mixer.prime_clip(b) && rig.mixer.prime_clip(c);
+        const bool again = rig.mixer.prime_clip(b);
+        wait_for([&] { return a->ready() && b->ready() && c->ready(); });
+        std::string got;
+        for (const std::string& n : order) got += (got.empty() ? "" : ", ") + n;
+        const Mixer::PrimeStats ps = rig.mixer.prime_stats();
+        check(queued && !again && got == "1000, 3000, 5000" && ps.primed == 3 && b->primed(),
+              "three clips primed, the shortest first: %s (a clip queued twice is primed once)", got.c_str());
+        Rig fd(44100);
+        auto d = logged("fd", 1000);
+        check(!fd.mixer.prime_clip(d) && d->state() == ClipAudio::State::Pending,
+              "a frame-driven mixer doesn't prime (its reads stay at the Play)");
+    }
+    {
+        // A primed clip's first Play opens from memory: the voice starts at the next DSP block, bit-exact.
+        auto bytes = std::make_shared<LoggedBytes>(bank);
+        auto clip = deferred("primed", bytes, spec.samples);
+        RtRig rig(44100);
+        rig.mixer.prime_clip(clip);
+        wait_for([&] { return clip->ready(); });
+        bytes->delay_ms = 200;  // the disk is slow now: an open that read it would show
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);
+        run_realtime(rig, 4 * 1024);
+        int started = 0;
+        int64_t delay = 0;
+        rig.mixer.take_starts(started, delay);
+        const int64_t s0 = rig.first_sound();
+        bool exact = s0 >= 0;
+        for (int64_t f = 0; exact && f < 2048; f++) exact = rig.l(s0 + f) == clip_l(f);
+        check(clip->primed() && started == 1 && delay <= 1024 && exact,
+              "a primed clip's first Play, with a 200 ms disk: it sounds %lld frames after its Play (at most a block), "
+              "from frame 0 exactly", (long long)delay);
+        bytes->delay_ms = 0;
+    }
+    {
+        // A stream whose start is in memory doesn't wait for the streams that play to be half full: with one starved
+        // by a slow disk (150 ms a read), a first play of a clip whose start is cached sounds within a pass.
+        auto slow = std::make_shared<LoggedBytes>(bank);
+        std::string err;
+        ClipAudio::set_read_ahead(4096, 8 << 20);  // the header alone: its refills read the disk
+        auto starved = ClipAudio::load("starved", slow, LoadType::Streaming, &err);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+        auto cached = ClipAudio::load("cached", std::make_shared<LoggedBytes>(bank), LoadType::Streaming, &err);
+        RtRig rig(44100);
+        Source a, b;
+        a.clip = starved;
+        a.loop = true;
+        rig.mixer.play(a);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        slow->delay_ms = 150;
+        run_realtime(rig, 12 * 1024);  // its ring runs down below half
+        b.clip = cached;
+        rig.mixer.play(b);
+        int started = 0;
+        int64_t delay = 0;
+        rig.mixer.take_starts(started, delay);
+        run_realtime(rig, 24 * 1024);
+        rig.mixer.take_starts(started, delay);
+        check(started == 1 && delay <= 13 * 1024,
+              "a stream that plays below half its ring on a 150 ms disk (a top-up is one or two reads): a cached first "
+              "play sounds %lld frames after its Play, after at most the top-up in progress, not held for the streams "
+              "that play", (long long)delay);
+        slow->delay_ms = 0;
+    }
+    {
+        // A Play of a clip still queued to be primed reads it for the play, ahead of the primes queued before it.
+        RtRig rig(44100);
+        std::vector<std::shared_ptr<ClipAudio>> clips;
+        for (int i = 0; i < 40; i++) {
+            auto bytes = std::make_shared<LoggedBytes>(make_bank(BankSpec()));
+            bytes->delay_ms = 25;
+            clips.push_back(deferred("queued", bytes, 1000 + i));  // the last is primed last
+            rig.mixer.prime_clip(clips.back());
+        }
+        Source s;
+        s.clip = clips.back();
+        rig.mixer.play(s);
+        const double t0 = now_seconds();
+        wait_for([&] { return clips.back()->ready(); });
+        const double waited = now_seconds() - t0;
+        int primed = 0;
+        for (const auto& c : clips) primed += c->primed();
+        check(clips.back()->ready() && !clips.back()->primed() && primed < 10 && waited < 0.2,
+              "a Play of the last of 40 clips queued to be primed (25 ms a read): read for the play in %.0f ms, %d "
+              "primed before it", waited * 1000, primed);
+        wait_for([&] { return rig.mixer.prime_stats().primed + rig.mixer.prime_stats().played_first == 40; });
+        const Mixer::PrimeStats ps = rig.mixer.prime_stats();
+        check(ps.primed == 39 && ps.played_first == 1, "then the other 39 are primed (%llu), and it isn't read again (%llu "
+              "read for a play first)", (unsigned long long)ps.primed, (unsigned long long)ps.played_first);
+    }
+}
+
 void review_tests() {
     std::printf("FSB5 parsing of bad banks:\n");
     {
@@ -1168,6 +1321,7 @@ void review_tests() {
 
     first_play_tests();
     first_play_review_tests();
+    prime_tests();
     vorbis_setup_tests();
 
     std::printf("Loop turned off at the boundary:\n");

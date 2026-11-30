@@ -9,6 +9,9 @@
 //   RADICAL_AUDIO_CLOCK=frames|realtime   who drives the mixer (default: frames for wav,
 //                                         realtime otherwise)
 //   RADICAL_AUDIO_RATE=<hz>      output rate where the output doesn't impose one (null, wav)
+//   RADICAL_AUDIO_PRIME=0        don't prime streaming clips with preloadAudioData (mixer.h, "Priming")
+//   RADICAL_AUDIO_STARTS=1       log each voice's delay to its first sample at shutdown (the summary is
+//                                always logged)
 //
 // The output opens lazily, on the first audio call. If the device can't open, the engine
 // falls back to null, so dspTime keeps running and the game goes on.
@@ -57,7 +60,8 @@ void set_source_clip(AudioSourceComponent* s, AudioClip* clip);
 // The source's clip's data, read now if set_source_clip left it (clip_audio); also made the mixer's
 // source's clip. Null with no clip, or one that can't be played. Main thread.
 const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s);
-// Called when an AudioClip is loaded: with preloadAudioData, its data is loaded now.
+// Called when an AudioClip is loaded: with preloadAudioData, its data is loaded now (a streaming clip's is
+// primed on the mixer's loader thread once the engine has started; audio.cpp, clip_loaded).
 void clip_loaded(AudioClip* clip);
 
 // Frame-driven runs: mixes the frame's share of samples (unscaled delta time). Call once per
@@ -87,6 +91,7 @@ struct FrameFigures {
     double start_delay_max = 0;  // the longest delay among them, in seconds: from the Play call (its scheduled
                                  // time for PlayScheduled and PlayDelayed) to the voice's first output sample
     int waiting = 0;           // voices at the frame's end that were played and wait for their data
+    int primes = 0;            // clips primed on the loader thread (preloadAudioData; Mixer::prime_clip)
 };
 FrameFigures take_frame();
 

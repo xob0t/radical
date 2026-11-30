@@ -57,9 +57,15 @@ public:
     // With `between_reads`, a bank larger than 256 KiB is read in pieces of that size, and it is called between
     // them (the mixer's loader waits there while a voice's stream needs the disk).
     using Yield = std::function<void()>;
-    bool read(ReadTimes* times = nullptr, const Yield& between_reads = nullptr) const;
-    // For the mixer's loader: true the first time it is called (the clip is queued once).
+    // `prime_frames` > 0: a read ahead of any play (preloadAudioData; Mixer::prime_clip). A streaming clip then
+    // keeps of its start only what a stream's first `prime_frames` frames need, and only within the primes' share
+    // of the budget (set_read_ahead), so the clips first read at a play keep room of their own.
+    bool read(ReadTimes* times = nullptr, const Yield& between_reads = nullptr, size_t prime_frames = 0) const;
+    // For the mixer's loader: true the first time each is called (the clip is queued once for each).
     bool claim_load() const { return !load_claimed_.exchange(true); }
+    bool claim_prime() const { return !prime_claimed_.exchange(true); }
+    // Read ahead of any play (read with prime_frames).
+    bool primed() const { return ready() && primed_; }
 
     // A decoder positioned at `frame`. Null on an error (logged once per clip), or before the data is read.
     std::unique_ptr<Decoder> open(int64_t frame) const;
@@ -91,13 +97,19 @@ public:
     // left, that clip keeps none: nothing is evicted (decoders read the kept bytes without a lock), and a clip's
     // part is given back only when the clip is freed. A game with more streaming clips than the budget holds keeps
     // the read-ahead of the first ones played.
-    static void set_read_ahead(size_t bytes, uint64_t budget);
+    // Primes (reads with prime_frames) keep at most `prime_budget` of it (half the budget by default: 4 MiB), so
+    // the clips read ahead of a play can't leave none for the clips the game plays that weren't.
+    static constexpr uint64_t kHalf = UINT64_MAX;
+    static void set_read_ahead(size_t bytes, uint64_t budget, uint64_t prime_budget = kHalf);
+    // Bytes kept over all clips, and of them by primes.
+    static uint64_t read_ahead_used();
+    static uint64_t read_ahead_primed();
 
 private:
     ClipAudio() = default;
     // Fills sound_ and data_ from the bank; false and *error on failure.
     bool load_from(const std::shared_ptr<Bytes>& bank, std::string* error, double& file_seconds,
-                   const Yield& between_reads) const;
+                   const Yield& between_reads, size_t prime_frames) const;
 
     std::string name_;
     LoadType load_type_ = LoadType::Streaming;
@@ -111,6 +123,8 @@ private:
     mutable std::atomic<int> state_{int(State::Pending)};
     mutable std::mutex read_mutex_;
     mutable std::atomic<bool> load_claimed_{false};
+    mutable std::atomic<bool> prime_claimed_{false};
+    mutable bool primed_ = false;  // written before state_ is Ready (release), read after (acquire)
     mutable std::atomic<bool> open_failed_logged_{false};
     mutable std::atomic<uint32_t> plays_{0};
 };

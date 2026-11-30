@@ -8,6 +8,7 @@
 #include <thread>
 #include <utility>
 
+#include "core/foreground_io.h"
 #include "core/log.h"
 
 namespace radical::audio {
@@ -358,6 +359,26 @@ void Mixer::load_clip(const std::shared_ptr<const ClipAudio>& clip) {
     load_cv_.notify_one();
 }
 
+bool Mixer::prime_clip(const std::shared_ptr<const ClipAudio>& clip) {
+    if (!clip || config_.frame_driven || !loader_running_ || clip->state() != ClipAudio::State::Pending) return false;
+    if (!clip->claim_prime()) return false;
+    {
+        std::lock_guard<std::mutex> lock(load_mutex_);
+        prime_queue_.push_back(Prime{clip->length(), prime_order_++, clip});
+        std::push_heap(prime_queue_.begin(), prime_queue_.end(), [](const Prime& a, const Prime& b) {
+            return a.length != b.length ? a.length > b.length : a.order > b.order;
+        });
+        prime_stats_.queued++;
+    }
+    load_cv_.notify_one();
+    return true;
+}
+
+Mixer::PrimeStats Mixer::prime_stats() {
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    return prime_stats_;
+}
+
 size_t Mixer::capacity_for(const ClipAudio& clip) const {
     // A file stream holds half a second; a clip in memory only what the next blocks need.
     return clip.in_memory() ? size_t(std::max(4096, config_.block * 4))
@@ -409,6 +430,7 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
             std::lock_guard<std::mutex> lock(streams_mutex_);
             streams_.push_back(s);
         }
+        if (clip->start_cached(frame, prefill())) cached_pending_.store(true);  // the streamer opens it first
         streamer_cv_.notify_one();
         return s;
     }
@@ -1068,7 +1090,7 @@ void Mixer::open_on_streamer(Stream& s) {
     t.frame = s.first_frame();
     t.worker = true;
     const double t0 = now_seconds();
-    s.open(capacity_for(*s.clip()), size_t(config_.block) * 4, &t);
+    s.open(capacity_for(*s.clip()), prefill(), &t);
     worker_opens_.fetch_add(1);
     worker_ns_.fetch_add(int64_t((now_seconds() - t0) * 1e9));
     if (open_hook_) open_hook_(t);
@@ -1076,11 +1098,28 @@ void Mixer::open_on_streamer(Stream& s) {
 
 void Mixer::streamer_main() {
     std::vector<std::pair<size_t, std::shared_ptr<Stream>>> work;  // with what each held when looked at
-    std::vector<std::shared_ptr<Stream>> opening;
+    std::vector<std::shared_ptr<Stream>> opening, cached;
     int opens_held = 0;  // passes an open waited for the streams that play
+    // Streams whose first part is in memory open before anything else: such an open takes the streamer a moment
+    // and no read of the file, and its voice starts at the next block. They are looked for at each pass and,
+    // when a Play made one (cached_pending_), before each top-up, so one waits for at most the read in progress.
+    auto open_cached = [&]() -> size_t {
+        cached.clear();
+        {
+            std::lock_guard<std::mutex> lock(streams_mutex_);
+            for (const auto& s : streams_)
+                if (s.use_count() > 1 && !s->released.load() && !s->settled() && !s->cancelled.load() &&
+                    s->clip()->start_cached(s->first_frame(), prefill()))
+                    cached.push_back(s);
+        }
+        for (const auto& s : cached) open_on_streamer(*s);
+        return cached.size();
+    };
     while (!quit_.load()) {
         work.clear();
         opening.clear();
+        cached_pending_.store(false);
+        size_t done = open_cached();
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
             for (const auto& s : streams_) {
@@ -1096,12 +1135,15 @@ void Mixer::streamer_main() {
         // The streams that play first, the emptiest first: a voice hears a refill that comes late. (Sorted on what
         // they held when looked at: the mixer reads them meanwhile.)
         std::sort(work.begin(), work.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        size_t done = 0;
         bool low = false;
         for (const auto& w : work) {
+            if (cached_pending_.exchange(false)) done += open_cached();
             done += w.second->fill(8192);
             low = low || w.second->low();
         }
+        // What is left to open reads the file (cached ones opened above have settled).
+        opening.erase(std::remove_if(opening.begin(), opening.end(), [](const auto& s) { return s->settled(); }),
+                      opening.end());
         streams_low_.store(low, std::memory_order_relaxed);
         if (low && done > 0 && !opening.empty() && opens_held < 8) {
             opens_held++;
@@ -1142,26 +1184,67 @@ void Mixer::loader_main() {
         for (int i = 0; i < 50 && streams_low_.load(std::memory_order_relaxed) && !quit_.load(); i++)
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
     };
+    const auto by_length = [](const Prime& a, const Prime& b) {
+        return a.length != b.length ? a.length > b.length : a.order > b.order;
+    };
     while (true) {
         std::shared_ptr<const ClipAudio> clip;
+        bool prime = false;
         {
             std::unique_lock<std::mutex> lock(load_mutex_);
-            load_cv_.wait(lock, [this] { return quit_.load() || !load_queue_.empty(); });
+            load_cv_.wait(lock, [this] { return quit_.load() || !load_queue_.empty() || !prime_queue_.empty(); });
             if (quit_.load()) return;
-            clip = std::move(load_queue_.front());
-            load_queue_.erase(load_queue_.begin());
+            if (!load_queue_.empty()) {
+                clip = std::move(load_queue_.front());
+                load_queue_.erase(load_queue_.begin());
+            } else {
+                // A prime, once nothing more urgent waits: the gap since the last read (a play's read queued meanwhile
+                // goes first), then no stream that plays below half and no read the frame waits for (each up to
+                // 100 ms, so priming still moves).
+                const double t0 = now_seconds();
+                if (load_cv_.wait_for(lock, std::chrono::milliseconds(kPrimeGapMs),
+                                      [this] { return quit_.load() || !load_queue_.empty(); }))
+                    continue;
+                lock.unlock();
+                for (int i = 0; i < 50 && (streams_low_.load(std::memory_order_relaxed) || io::foreground_reading()) &&
+                                !quit_.load();
+                     i++)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                lock.lock();
+                prime_stats_.gave_way_seconds += now_seconds() - t0;
+                if (quit_.load()) return;
+                if (!load_queue_.empty() || prime_queue_.empty()) continue;
+                std::pop_heap(prime_queue_.begin(), prime_queue_.end(), by_length);
+                clip = std::move(prime_queue_.back().clip);
+                prime_queue_.pop_back();
+                if (clip->state() != ClipAudio::State::Pending) {  // read for a play meanwhile
+                    prime_stats_.played_first++;
+                    continue;
+                }
+                prime = true;
+            }
         }
-        give_way();
+        if (!prime) give_way();
         ClipAudio::ReadTimes t;
-        const bool ok = clip->read(&t, give_way);
+        const bool ok = clip->read(&t, give_way, prime ? prefill() : 0);
+        if (t.read && prime) {
+            std::lock_guard<std::mutex> lock(load_mutex_);
+            prime_stats_.primed++;
+            prime_stats_.kept += clip->read_ahead_bytes() > 0;
+            prime_stats_.seconds += t.seconds;
+            primes_.fetch_add(1);
+        }
         if (t.read) {
-            worker_reads_.fetch_add(1);
-            worker_ns_.fetch_add(int64_t(t.seconds * 1e9));
+            if (!prime) {  // a prime's time is its own (prime_stats), not a play's
+                worker_reads_.fetch_add(1);
+                worker_ns_.fetch_add(int64_t(t.seconds * 1e9));
+            }
             if (open_hook_) {
                 OpenTimes o;
                 o.clip = clip.get();
                 o.worker = true;
                 o.clip_read = true;
+                o.prime = prime;
                 o.ok = ok;
                 o.decoder_seconds = t.seconds;
                 o.file_seconds = t.file_seconds;

@@ -16,6 +16,7 @@
 
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
+#include "core/foreground_io.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/sha256.h"
@@ -1493,6 +1494,7 @@ gfx::Texture* acquire(int i, Acquire* result) {
                     if (pl) pl->end_main_io();
                 }
             } io(g.preloader.get());
+            const io::ForegroundRead frame_waits;  // readers ahead of need (audio primes) give way too
             try {
                 rr = read_page(*g.folder, g.reads[size_t(i)], data, packed, why, times);
             } catch (const std::bad_alloc&) {
