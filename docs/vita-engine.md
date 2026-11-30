@@ -22,7 +22,7 @@ Status (2026-11-30):
 | `runtime/render/vita_programs.cpp` | The Cg ports: T2D's three shaders, Hidden/BlitCopy and Hidden/Internal-Colored |
 | `runtime/audio/output_vita.cpp` | sceAudioOut output, clamped to 16 bits. On an output error it reopens the port, and if that fails it mixes on the wall clock, so dspTime never stops |
 | `runtime/input/input_vita.cpp` | sceCtrl and sceTouch in Unity's PSP2 layout |
-| `runtime/scripting/stubs_generic.cpp` | Icall thunks for targets without generated ones (see "Not done"), and a no-op icall trace (`trace.cpp` reads Win64 registers, so it is PC-only) |
+| `runtime/scripting/stubs_arm.{S,cpp}` | ARM icall thunks that carry the icall's index ([vita-game.md](vita-game.md)), and a no-op icall trace (`trace.cpp` reads Win64 registers, so it is PC-only) |
 | `hosts/vita/main.cpp`, `vita.cmake` | The probe host and its VPK (title RDCL00010) |
 | `tools/vita-engine/build.sh` | Builds on green in `vitasdk/vitasdk` |
 | `tools/vita-engine/emu.sh` | Runs the VPK on Vita3K under the instance lock and fetches the results |
@@ -57,10 +57,10 @@ The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$
 - **newlib.**
   - `_GNU_SOURCE` for `fseeko` and `strnlen` under strict `-std=c++17`.
   - vitasdk's newlib printf has no C99 length modifiers: `%zu` prints `zu` and shifts the remaining arguments. `logf` rewrites the format on the Vita: `z` and `t` are dropped, since `size_t` is 32-bit, and `j` becomes `ll`. `%lld` and `%llu` work as they are.
-  - A few non-log `snprintf` calls still use `%zu`: `managed_fields` error text, `report.cpp`, the value dumper. None of them runs in the probes.
+  - A few non-log `snprintf` calls still use `%zu`: the value dumper and the PC-only probes. `report.cpp` and `managed_fields`, which a game run on the Vita reaches, no longer do.
 - **Threads.**
   - libstdc++'s `std::thread` needs pthread linked whole (`--whole-archive`). Without it, it throws "Enable multithreading to use std::thread".
-  - vitasdk's pthreads get a tiny default stack, so the host wraps `sceKernelCreateThread` (`--wrap`) and raises every stack to at least 256 KiB. This is gate 1's fix too. Once libil2cpp is linked in, this wrap and gate 1's (which adds `SCE_KERNEL_THREAD_ATTR_VM`) must become one.
+  - vitasdk's pthreads get a tiny default stack, so the probe host wraps `sceKernelCreateThread` (`--wrap`) and raises every stack to at least 256 KiB. This is gate 1's fix too. In a game build, where libil2cpp is linked in, gate 1's wrap (which adds `SCE_KERNEL_THREAD_ATTR_VM`) is the only one and raises stacks to 256 KiB ([vita-game.md](vita-game.md)).
 - **32-bit.** Nothing needed changing: the loader already keeps 64-bit offsets, and the build has no warnings with `-Wall -Wextra`.
 - **The D3D11 device interface** gained `ProgramLayout` (below) and `Format::RGBA4`, which is GXM only and unknown to D3D11.
 
@@ -209,13 +209,10 @@ A game that keeps big decoded atlases can't fit them in the Vita's memory as the
 ## Not done, and next
 
 1. **A console run** of this VPK, by the console queue. It needs the user's `libshacccg.suprx` in `ur0:data` (see above).
-2. **The managed side.**
-   - Link the libil2cpp port and the recovered-IL ARM build, and bind `il2cpp_api` statically.
-   - Generate ARM icall thunks that carry the icall's index, as Win64's do. `stubs_generic.cpp` is a placeholder: it neither counts calls nor says which stub was reached.
-   - Merge the two `sceKernelCreateThread` wraps.
-3. **Texture substitution's next steps** ([texture-pack.md](texture-pack.md), "What's left"): loading pages ahead of their first draw, and a budget from free CDRAM.
+2. **The managed side**: done in [vita-game.md](vita-game.md). libil2cpp is linked, `il2cpp_api` is bound statically, the ARM icall thunks carry the icall's index, and a game build has one thread-creation wrap.
+3. **Texture substitution's next steps** ([texture-pack.md](texture-pack.md), "What's left"): loading pages ahead of their first draw, and a budget from free CDRAM. The Vita game host doesn't open a texture pack yet ([vita-game.md](vita-game.md), "Open").
 4. **GXM features T2D doesn't need yet:** mip chains, stencil, MSAA, depth kept across scene splits, BC7 decode, non-square swizzle check, instancing.
 5. **Batch rings.** The renderer's batch rings are 4 + 1 MiB; T2D writes at most 28 KiB a frame into them. Sizing them per platform would save about 4.5 MiB of LPDDR.
 6. **Audio peaks.** The audio output clamps. A limiter would keep T2D's 2x peaks from clipping audibly.
 7. **Input presses** on Vita3K's VNC mode (`vita3k key`), and on a console.
-8. **The rest of the `%zu` uses** outside the log, if those paths get used on the Vita.
+8. **The rest of the `%zu` uses** outside the log (the value dumper, the probes), if those paths get used on the Vita.

@@ -110,8 +110,8 @@ bool write(const std::string& path) {
         else lib++;
     }
     std::fprintf(f, "Radical icall report\n====================\n\n");
-    std::fprintf(f, "Engine icalls bound: %zu (implemented %d, stubbed %d, already registered by libil2cpp %d)\n",
-                 all.size(), impl, stub, lib);
+    std::fprintf(f, "Engine icalls bound: %d (implemented %d, stubbed %d, already registered by libil2cpp %d)\n",
+                 int(all.size()), impl, stub, lib);
     std::fprintf(f, "Frames completed: %d\n", g_last_frame + 1);
     if (player::state.quit_requested)
         std::fprintf(f, "Application.Quit(%d) was called\n%s", player::state.quit_code, player::state.quit_stack.c_str());
@@ -132,8 +132,8 @@ bool write(const std::string& path) {
 
     auto called = icalls::called_in_order();
     int called_impl = 0, called_stub = 0;
-    for (auto* ic : called) (ic->kind == icalls::Kind::Implemented ? called_impl : called_stub)++;
-    std::fprintf(f, "\nIcalls called, in first-call order (%zu: %d implemented, %d stubbed)\n", called.size(), called_impl,
+    for (const auto& ic : called) (ic.kind == icalls::Kind::Implemented ? called_impl : called_stub)++;
+    std::fprintf(f, "\nIcalls called, in first-call order (%d: %d implemented, %d stubbed)\n", int(called.size()), called_impl,
                  called_stub);
     std::fprintf(f, "-----------------------------------------------------------------\n");
     std::fprintf(f, "  kinds: impl = ours; STUB = logging stub (returns zero, zeroes struct returns);\n"
@@ -141,16 +141,16 @@ bool write(const std::string& path) {
                     "         native object (and returned true where the icall returns bool)\n");
     std::fprintf(f, "  #  kind       calls  name\n"
                     "                       [phase of first call] caller RVA; managed stack at first call\n");
-    for (auto* ic : called) {
-        std::fprintf(f, "%3d  %-6s %9llu  %s\n", ic->first_order, kind_name(*ic), (unsigned long long)ic->calls,
-                     ic->name.c_str());
-        std::fprintf(f, "                       [%s] caller GameAssembly+0x%llx\n", ic->first_phase.c_str(),
-                     (unsigned long long)ic->first_caller_rva);
-        if (!ic->first_stack.empty()) std::fprintf(f, "%s", ic->first_stack.c_str());
+    for (const auto& ic : called) {
+        std::fprintf(f, "%3d  %-6s %9llu  %s\n", ic.first_order, kind_name(ic), (unsigned long long)ic.calls,
+                     ic.name.c_str());
+        std::fprintf(f, "                       [%s] caller GameAssembly+0x%llx\n", ic.first_phase.c_str(),
+                     (unsigned long long)ic.first_caller_rva);
+        if (!ic.first_stack.empty()) std::fprintf(f, "%s", ic.first_stack.c_str());
     }
 
     const auto& exc = managed::exceptions();
-    std::fprintf(f, "\nManaged exceptions (%zu distinct)\n--------------------------------\n", exc.size());
+    std::fprintf(f, "\nManaged exceptions (%d distinct)\n--------------------------------\n", int(exc.size()));
     for (const auto& e : exc) {
         std::fprintf(f, "x%d first in %s [%s]\n  %s\n%s\n", e.count, e.first_where.c_str(), e.first_phase.c_str(),
                      e.text.c_str(), e.trace.c_str());

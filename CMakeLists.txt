@@ -12,6 +12,10 @@ endif()
 if(VITA)
   # newlib hides POSIX and GNU declarations (fseeko, strnlen) under strict -std=c++17.
   add_compile_definitions(_GNU_SOURCE)
+  enable_language(ASM)  # the icall thunks (runtime/scripting/stubs_arm.S)
+  # A game's code from IL2CPP (hosts/vita/game.cmake) instead of the engine probes: the folder the recovered
+  # pipeline's armv7 package stage wrote (tools/recovered/build.py --arch armv7; docs/vita-game.md).
+  set(RADICAL_VITA_GAME "" CACHE PATH "a game package (cpp/, il2cpp_data/, game.txt) to build into a VPK")
 endif()
 
 # The serialized-file loader and its dump tool. Kept in its own file so it can grow on its own.
@@ -27,6 +31,7 @@ add_library(radical_runtime OBJECT
   runtime/scripting/il2cpp_api.cpp
   runtime/scripting/managed.cpp
   runtime/scripting/icalls.cpp
+  runtime/scripting/abi.cpp
   runtime/player/player.cpp
   runtime/player/report.cpp
   runtime/player/test_calls.cpp
@@ -44,7 +49,9 @@ if(WIN32)
   target_sources(radical_runtime PRIVATE runtime/scripting/stubs_win64.cpp runtime/scripting/trace.cpp
                  runtime/core/platform_win32.cpp)
 elseif(VITA)
-  target_sources(radical_runtime PRIVATE runtime/core/platform_vita.cpp runtime/scripting/stubs_generic.cpp)
+  # 32-bit ARM icall thunks that carry the icall's index (no trace: trace.cpp reads Win64 registers).
+  target_sources(radical_runtime PRIVATE runtime/core/platform_vita.cpp runtime/scripting/stubs_arm.cpp
+                 runtime/scripting/stubs_arm.S)
 endif()
 target_include_directories(radical_runtime PUBLIC runtime)
 if(WIN32)
@@ -71,6 +78,16 @@ if(WIN32)
   target_compile_options(radical_language_test PRIVATE -Wall -Wextra)
   target_link_options(radical_language_test PRIVATE -static)
   add_test(NAME language COMMAND radical_language_test)
+  add_executable(radical_abi_test tests/scripting/abi_test.cpp runtime/scripting/abi.cpp)
+  target_include_directories(radical_abi_test PRIVATE runtime)
+  target_compile_options(radical_abi_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_abi_test PRIVATE -static)
+  add_test(NAME abi COMMAND radical_abi_test)
+  add_executable(radical_device_path_test tests/vita-il2cpp/device_path_test.cpp)
+  target_include_directories(radical_device_path_test PRIVATE il2cpp-vita/os/Vita)
+  target_compile_options(radical_device_path_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_device_path_test PRIVATE -static)
+  add_test(NAME device_path COMMAND radical_device_path_test)
   add_executable(radical_texture_pack_manifest_test tests/core/texture_pack_manifest_test.cpp
                  runtime/render/texture_pack_manifest.cpp runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp)
   target_include_directories(radical_texture_pack_manifest_test PRIVATE runtime)
@@ -79,6 +96,9 @@ if(WIN32)
   add_test(NAME texture_pack_manifest COMMAND radical_texture_pack_manifest_test)
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
+elseif(VITA AND RADICAL_VITA_GAME)
+  # A game on the Vita: its IL2CPP output, libil2cpp and Boehm (il2cpp-vita), and the engine, in one VPK.
+  include(hosts/vita/game.cmake)
 elseif(VITA)
   # The Vita host (vitasdk's toolchain file sets VITA): engine probes through the GXM backend.
   include(hosts/vita/vita.cmake)

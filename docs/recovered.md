@@ -136,7 +136,7 @@ These need a 32-bit host or the Vita to test.
 
 ## For the Vita
 
-This pipeline is the template: the same `repair` output, linked for the Vita's IL2CPP target and compiled with vitasdk GCC. What blocks it, beyond each game's own gaps: the x64 artifacts above, and libil2cpp on vitasdk itself ([vita-il2cpp.md](vita-il2cpp.md)).
+`build.py --arch armv7` is the Vita target: the same `repair` output, linked and converted for 32-bit ARM as Vita gate 1 is, compiled with vitasdk GCC against the libil2cpp port, and linked with Radical's engine into a VPK ([vita-game.md](vita-game.md)). The x64 artifacts above show up in its 32-bit layout.
 
 ## Rewind issues to file
 

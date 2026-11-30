@@ -393,6 +393,30 @@ Component* get_component(GameObject* go, Il2CppClass* klass) {
 
 std::vector<Camera*> cameras() { return objects_of_class<Camera>(ClassID::Camera); }
 
+// What Unity's player runs in managed code after il2cpp_init and before loading the first scene.
+void engine_managed_init() {
+    struct Call {
+        const char* ns;
+        const char* klass;
+        const char* method;
+    };
+    const Call calls[] = {
+        {"UnityEngine", "ClassLibraryInitializer", "Init"},
+        {"UnityEngine", "UnitySynchronizationContext", "InitializeSynchronizationContext"},
+    };
+    for (const Call& c : calls) {
+        Il2CppClass* k = managed::find_class("UnityEngine.CoreModule.dll", c.ns, c.klass);
+        const MethodInfo* m = k ? il2cpp::il2cpp_class_get_method_from_name(k, c.method, 0) : nullptr;
+        if (!m) {
+            RWARN("player", "engine init %s.%s.%s not found", c.ns, c.klass, c.method);
+            continue;
+        }
+        std::string what = std::string(c.klass) + "." + c.method;
+        icalls::set_phase("engine init " + what);
+        managed::invoke(m, nullptr, nullptr, what.c_str());
+    }
+}
+
 int run(const Options& options) {
     timing::init();
     apply_settings();

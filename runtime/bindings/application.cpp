@@ -13,8 +13,6 @@ using player::state;
 
 namespace {
 
-constexpr int32_t kRuntimePlatformWindowsPlayer = 2;
-
 struct RationalTime {
     int64_t count;
     uint32_t numerator, denominator;
@@ -25,7 +23,7 @@ struct RationalTime {
 // --- Application -------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Application::get_platform()", int32_t, application_get_platform, ()) {
-    return kRuntimePlatformWindowsPlayer;
+    return state.platform;
 }
 
 RADICAL_ICALL("UnityEngine.Application::get_isPlaying()", bool, application_get_is_playing, ()) { return true; }

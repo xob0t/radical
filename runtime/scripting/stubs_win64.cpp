@@ -123,6 +123,8 @@ uint8_t* emit_mov_imm64(uint8_t* p, uint8_t rex, uint8_t opcode, uint64_t value)
 
 }  // namespace
 
+size_t thunk_capacity() { return SIZE_MAX; }  // made as needed; alloc_thunk failing fails the binding
+
 void* make_stub_thunk(size_t index) {
     uint8_t* start = alloc_thunk();
     if (!start) return nullptr;

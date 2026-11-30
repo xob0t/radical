@@ -288,7 +288,7 @@ private:
     bool fail(const std::string& path, const std::string& why) {
         if (error.empty()) {
             char at[64];
-            std::snprintf(at, sizeof at, " (at byte %zu of %zu)", r_.pos(), r_.size());
+            std::snprintf(at, sizeof at, " (at byte %llu of %llu)", (unsigned long long)r_.pos(), (unsigned long long)r_.size());
             error = path + ": " + why + at;
         }
         return false;

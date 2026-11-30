@@ -1,5 +1,6 @@
 {
-  "comment": "What game ports check before they use Radical's tools. pipeline: tools/recovered (build.py, pack.py, the game-pack format, docs/game-pack.md). run_harness: tools/coverage/common.py and nrbf.py (docs/run-harness.md). Each goes up by one when a change can break a port's use of it.",
+  "comment": "What game ports check before they use Radical's tools. pipeline: tools/recovered (build.py, pack.py, the game-pack format, docs/game-pack.md). run_harness: tools/coverage/common.py and nrbf.py (docs/run-harness.md). vita_target: the armv7 target of tools/recovered/build.py, its vpk stage, the pack's vita section, tools/recovered/vita.py and vita_emu.sh (docs/vita-game.md). Each goes up by one when a change can break a port's use of it.",
   "pipeline": 2,
-  "run_harness": 1
+  "run_harness": 1,
+  "vita_target": 2
 }

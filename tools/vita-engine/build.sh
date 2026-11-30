@@ -25,13 +25,16 @@ done
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 
-# Sources: only what git would see (no work/, no build/), synced when their content hash changes.
+# Sources: only what git would see (no work/, no build/), synced when their content hash changes. tar restores each
+# file's own time, so after a branch switch a changed file older than its object in the shared build-$TYPE folder
+# wasn't rebuilt. The new tree goes to src.new, tools/recovered/retime.py (from that tree) gives every file that
+# differs from the old tree's the time of the sync and keeps the old time on the rest, and then it replaces src.
 LIST=$(mktemp)
 git ls-files -co --exclude-standard -z | grep -zv '^work/' > "$LIST" || true
 SUM=$(xargs -0 sha1sum < "$LIST" | sha1sum | cut -c1-40)
 if [ "$(ssh "$HOST" "cat $REMOTE/src/.sha1 2>/dev/null || true")" != "$SUM" ]; then
   echo "syncing sources -> $HOST:$REMOTE/src"
-  tar -cf - --null -T "$LIST" | ssh "$HOST" "rm -rf $REMOTE/src && mkdir -p $REMOTE/src && cd $REMOTE/src && tar xf - && echo $SUM > .sha1"
+  tar -cf - --null -T "$LIST" | ssh "$HOST" "set -e; rm -rf $REMOTE/src.new && mkdir -p $REMOTE/src.new &&     tar xf - -C $REMOTE/src.new && python3 $REMOTE/src.new/tools/recovered/retime.py $REMOTE/src $REMOTE/src.new &&     echo $SUM > $REMOTE/src.new/.sha1 && rm -rf $REMOTE/src && mv -T $REMOTE/src.new $REMOTE/src"
 fi
 rm -f "$LIST"
 
