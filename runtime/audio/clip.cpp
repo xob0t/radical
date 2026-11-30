@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 
 #include "core/log.h"
@@ -9,6 +10,10 @@
 namespace radical::audio {
 
 namespace {
+
+std::atomic<size_t> g_read_ahead_bytes{32 * 1024};
+std::atomic<int64_t> g_read_ahead_budget{8 * 1024 * 1024};
+std::atomic<int64_t> g_read_ahead_used{0};
 
 // A sub-range of another Bytes (the sound's data inside a bank held in memory).
 class SliceBytes : public Bytes {
@@ -25,62 +30,106 @@ public:
         const uint8_t* d = base_->data();
         return d ? d + offset_ : nullptr;
     }
+    const uint8_t* view(uint64_t offset, size_t len) const override {
+        return offset <= size_ && len <= size_ - offset ? base_->view(offset_ + offset, len) : nullptr;
+    }
 
 private:
     std::shared_ptr<Bytes> base_;
     uint64_t offset_, size_;
 };
 
+// A file range whose first bytes are also kept in memory (a streaming clip's read-ahead): reads inside them are
+// served from memory, and view() shows them.
+class HeadBytes : public Bytes {
+public:
+    HeadBytes(std::shared_ptr<Bytes> base, std::vector<uint8_t> head) : base_(std::move(base)), head_(std::move(head)) {}
+    ~HeadBytes() override { g_read_ahead_used.fetch_sub(int64_t(head_.size())); }
+    uint64_t size() const override { return base_->size(); }
+    bool read(uint64_t offset, void* dst, size_t len) override {
+        if (const uint8_t* v = view(offset, len)) {
+            std::memcpy(dst, v, len);
+            return true;
+        }
+        return base_->read(offset, dst, len);
+    }
+    bool in_memory() const override { return false; }
+    const uint8_t* view(uint64_t offset, size_t len) const override {
+        return offset <= head_.size() && len <= head_.size() - offset ? head_.data() + offset : nullptr;
+    }
+
+private:
+    std::shared_ptr<Bytes> base_;
+    std::vector<uint8_t> head_;
+};
+
 }  // namespace
 
-std::shared_ptr<ClipAudio> ClipAudio::load(const std::string& name, std::shared_ptr<Bytes> bank, LoadType load_type,
-                                           std::string* error, double* file_seconds) {
-    double unused = 0;
-    double& file_time = file_seconds ? *file_seconds : unused;
+ClipAudio::~ClipAudio() = default;
+
+void ClipAudio::set_read_ahead(size_t bytes, uint64_t budget) {
+    g_read_ahead_bytes.store(bytes);
+    g_read_ahead_budget.store(int64_t(budget));
+}
+
+bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error, double& file_seconds) const {
     auto read = [&](uint64_t offset, void* dst, size_t len) {
         const double t0 = now_seconds();
         const bool ok = bank->read(offset, dst, len);
-        file_time += now_seconds() - t0;
+        file_seconds += now_seconds() - t0;
         return ok;
     };
-    std::vector<uint8_t> head(std::min<uint64_t>(bank->size(), 4096));
+    // One read where it can be: a streaming clip's header with the start of its sound (the read-ahead), and the
+    // whole bank of a clip kept in memory.
+    const bool streaming = load_type_ == LoadType::Streaming;
+    const uint64_t first = streaming ? std::max<uint64_t>(4096, g_read_ahead_bytes.load()) : bank->size();
+    std::vector<uint8_t> head(size_t(std::min<uint64_t>(bank->size(), first)));
     if (!read(0, head.data(), head.size())) {
-        if (error) *error = "cannot read the bank header";
-        return nullptr;
+        if (error) *error = "cannot read the bank";
+        return false;
     }
     Fsb5Sound s;
     size_t need = 0;
     if (!parse_fsb5(head.data(), head.size(), bank->size(), s, error, &need)) {
-        if (need <= head.size() || need > bank->size()) return nullptr;
+        if (need <= head.size() || need > bank->size()) return false;
         head.resize(need);
         if (!read(0, head.data(), head.size()) || !parse_fsb5(head.data(), head.size(), bank->size(), s, error))
-            return nullptr;
+            return false;
     }
     if (!can_decode(s.codec)) {
         if (error) *error = std::string("codec ") + codec_name(s.codec) + " is not decoded";
-        return nullptr;
+        return false;
     }
-    auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
-    clip->name_ = name;
-    clip->original_codec_ = s.codec;
-    clip->load_type_ = load_type;
+    original_codec_ = s.codec;
 
     std::shared_ptr<Bytes> data;
-    if (load_type == LoadType::Streaming) {
+    if (streaming) {
         data = std::make_shared<SliceBytes>(bank, s.data_offset, s.data_size);
+        // The sound's part of what was read stays, if the budget has room for it.
+        const uint64_t from = std::min<uint64_t>(s.data_offset, head.size());
+        const uint64_t keep = std::min<uint64_t>(head.size() - from, s.data_size);
+        if (keep > 0 && g_read_ahead_used.fetch_add(int64_t(keep)) + int64_t(keep) <= g_read_ahead_budget.load()) {
+            data = std::make_shared<HeadBytes>(data, std::vector<uint8_t>(head.begin() + ptrdiff_t(from),
+                                                                          head.begin() + ptrdiff_t(from + keep)));
+            head_bytes_ = keep;
+        } else if (keep > 0) {
+            g_read_ahead_used.fetch_sub(int64_t(keep));
+        }
     } else {
         std::vector<uint8_t> bytes(size_t(s.data_size));
-        if (!read(s.data_offset, bytes.data(), bytes.size())) {
+        if (head.size() >= s.data_offset + s.data_size) {
+            std::memcpy(bytes.data(), head.data() + s.data_offset, bytes.size());
+        } else if (!read(s.data_offset, bytes.data(), bytes.size())) {
             if (error) *error = "cannot read the sound data";
-            return nullptr;
+            return false;
         }
         data = std::make_shared<MemoryBytes>(std::move(bytes));
     }
 
-    if (load_type == LoadType::DecompressOnLoad && s.codec != Codec::PCM16) {
+    if (load_type_ == LoadType::DecompressOnLoad && s.codec != Codec::PCM16) {
         // Decode now, keep PCM16 (as FMOD does for decompressed samples).
         std::unique_ptr<Decoder> dec = make_decoder(s, data, error);
-        if (!dec) return nullptr;
+        if (!dec) return false;
         std::vector<int16_t> pcm(size_t(dec->length()) * size_t(s.channels));
         std::vector<float> buf(4096 * size_t(s.channels));
         size_t at = 0;
@@ -96,9 +145,57 @@ std::shared_ptr<ClipAudio> ClipAudio::load(const std::string& name, std::shared_
         s.codec = Codec::PCM16;
         s.vorbis_seek.clear();
     }
-    clip->sound_ = s;
-    clip->data_ = std::move(data);
+    sound_ = s;
+    data_ = std::move(data);
+    return true;
+}
+
+std::shared_ptr<ClipAudio> ClipAudio::load(const std::string& name, std::shared_ptr<Bytes> bank, LoadType load_type,
+                                           std::string* error, double* file_seconds) {
+    auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
+    clip->name_ = name;
+    clip->load_type_ = load_type;
+    double file_time = 0;
+    const bool ok = clip->load_from(bank, error, file_time);
+    if (file_seconds) *file_seconds += file_time;
+    if (!ok) return nullptr;
+    clip->state_.store(int(State::Ready), std::memory_order_release);
     return clip;
+}
+
+std::shared_ptr<ClipAudio> ClipAudio::deferred(const std::string& name, LoadType load_type, int channels, int rate,
+                                               int64_t samples, BankOpener open_bank) {
+    auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
+    clip->name_ = name;
+    clip->load_type_ = load_type;
+    clip->declared_.channels = channels;
+    clip->declared_.rate = rate;
+    clip->declared_.samples = std::max<int64_t>(0, samples);
+    clip->open_bank_ = std::move(open_bank);
+    return clip;
+}
+
+bool ClipAudio::read(ReadTimes* times) const {
+    std::lock_guard<std::mutex> lock(read_mutex_);
+    if (state() != State::Pending) return ready();
+    const double t0 = now_seconds();
+    double file_seconds = 0;
+    std::string error = "no bank";
+    std::shared_ptr<Bytes> bank = open_bank_ ? open_bank_(&error, &file_seconds) : nullptr;
+    const bool ok = bank && load_from(bank, &error, file_seconds);
+    if (!ok)
+        RERROR("audio", "AudioClip '%s': %s", name_.c_str(), error.c_str());
+    else if (sound_.samples > 0 && declared_.rate > 0 &&
+             (sound_.channels != declared_.channels || sound_.rate != declared_.rate))
+        RWARN("audio", "AudioClip '%s': bank says %d ch %d Hz, clip says %d ch %d Hz", name_.c_str(), sound_.channels,
+              sound_.rate, declared_.channels, declared_.rate);
+    state_.store(int(ok ? State::Ready : State::Failed), std::memory_order_release);
+    if (times) {
+        times->seconds = now_seconds() - t0;
+        times->file_seconds = file_seconds;
+        times->read = true;
+    }
+    return ok;
 }
 
 std::shared_ptr<ClipAudio> ClipAudio::from_pcm16(const std::string& name, std::vector<int16_t> samples, int channels,
@@ -116,17 +213,17 @@ std::shared_ptr<ClipAudio> ClipAudio::from_pcm16(const std::string& name, std::v
     std::vector<uint8_t> bytes(samples.size() * 2);
     std::memcpy(bytes.data(), samples.data(), bytes.size());
     clip->data_ = std::make_shared<MemoryBytes>(std::move(bytes));
+    clip->state_.store(int(State::Ready), std::memory_order_release);
     return clip;
 }
 
 std::unique_ptr<Decoder> ClipAudio::open(int64_t frame) const {
+    if (!ready()) return nullptr;  // not read yet, or the read failed (logged then)
     std::string error;
     std::unique_ptr<Decoder> d = make_decoder(sound_, data_, &error);
     if (d && frame > 0 && !d->seek(frame)) d.reset(), error = "seek failed";
-    if (!d && !open_failed_logged_) {
-        open_failed_logged_ = true;
+    if (!d && !open_failed_logged_.exchange(true))
         RERROR("audio", "clip '%s': cannot decode: %s", name_.c_str(), error.c_str());
-    }
     return d;
 }
 

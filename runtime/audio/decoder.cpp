@@ -76,6 +76,8 @@ public:
             int64_t n = frames - done;
             if (const uint8_t* mem = data_->data()) {
                 src = mem + uint64_t(position_) * frame_bytes;
+            } else if (const uint8_t* head = data_->view(uint64_t(position_) * frame_bytes, size_t(n) * frame_bytes)) {
+                src = head;  // a file range's read-ahead
             } else {
                 n = std::min<int64_t>(n, int64_t(kChunk / frame_bytes));
                 scratch_.resize(size_t(n) * frame_bytes);
@@ -248,6 +250,10 @@ private:
         if (const uint8_t* mem = data_->data()) {
             if (off > data_->size() || len > data_->size() - off) return false;
             std::memcpy(dst, mem + off, len);
+            return true;
+        }
+        if (const uint8_t* head = data_->view(off, len)) {  // a file range's read-ahead
+            std::memcpy(dst, head, len);
             return true;
         }
         if (off < window_start_ || off + len > window_start_ + window_.size()) {

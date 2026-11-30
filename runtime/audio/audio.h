@@ -39,13 +39,15 @@ public:
 // The mixer, starting the engine on first use. Null only if audio is disabled.
 Mixer* mixer();
 bool started();
-// The clip's playable data, loaded by its load type on first use: for a streaming clip, its FSB5 bank's
-// header (a 4 KiB read at the clip's offset in its .resource file), and for the others, the bank whole.
-// Main thread only; the mixer's and the streamer's threads never call it. Null if there is no data, or it
-// can't be read or decoded, and that null is kept: the game's data doesn't change while it runs, so a
-// clip that failed is logged once and plays nothing, rather than reading the card again at every Play.
+// The clip's playable data, made on first use. A streaming clip's, and one that loads in the background,
+// are read later by the mixer's loader thread (ClipAudio::deferred; mixer.h, "Opening"): for a streaming
+// clip, its FSB5 bank's header with the read-ahead. Any other is read here, the bank whole, as is every
+// clip in frame-driven runs. Main thread only. Null if there is no data, or a read here failed, and that
+// is kept: the game's data doesn't change while it runs, so a clip that failed is logged once and plays
+// nothing, rather than reading the card again at every Play (a clip the loader fails to read is kept as
+// failed the same way).
 std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip);
-// Whether clip_audio has read the clip (its data, or a failure); and how many clips it has read.
+// Whether clip_audio has made the clip's data (read it, or left it to the loader, or failed); and how many.
 bool clip_audio_read(const AudioClip* clip);
 uint64_t clip_audio_reads();
 // AudioSource.clip (and .resource): the clip the source plays from now on. A different clip stops what

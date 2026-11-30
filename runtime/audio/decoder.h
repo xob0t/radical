@@ -35,6 +35,12 @@ public:
     virtual bool in_memory() const = 0;
     // Memory ranges: the bytes themselves, else null.
     virtual const uint8_t* data() const { return nullptr; }
+    // The `len` bytes at `offset` if they are in memory (all of a memory range, or a file range's read-ahead),
+    // else null.
+    virtual const uint8_t* view(uint64_t offset, size_t len) const {
+        const uint8_t* d = data();
+        return d && offset <= size() && len <= size() - offset ? d + offset : nullptr;
+    }
 };
 
 class MemoryBytes : public Bytes {

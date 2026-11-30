@@ -322,6 +322,14 @@ void probe_audio() {
         return s;
     };
     auto ptr = [](Object* o) { return intptr_t(o); };
+    // The mixer's loader reads streaming clips: wait (up to 2 s) for what it does.
+    auto settles = [](const std::function<bool()>& done) {
+        for (int i = 0; i < 400 && !done(); i++) {
+            audio::mixer()->collect();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return done();
+    };
     AudioClip *a = streaming_clip("probe clip A", 0), *b = streaming_clip("probe clip B", 0),
               *bad = streaming_clip("probe clip with no bank", 1), *timed = streaming_clip("probe clip C", 0);
     audio::AudioSourceComponent *s = source(), *t = source(), *u = source();
@@ -332,7 +340,13 @@ void probe_audio() {
           "AudioSource.clip = a streaming clip: its bank header isn't read");
     play(ptr(s), 0);
     check(audio::clip_audio_read(a) && audio::clip_audio_reads() == reads + 1 && is_playing(ptr(s)),
-          "its first Play reads it (once) and plays");
+          "its first Play makes its data (once; the mixer's loader reads it) and plays");
+    {
+        const std::shared_ptr<const audio::ClipAudio> data = audio::clip_audio(a);
+        check(data && settles([&] { return data->ready(); }) && data->read_ahead_bytes() > 0,
+              "the loader reads its bank's header with the start of its sound (%llu bytes kept)",
+              (unsigned long long)(data ? data->read_ahead_bytes() : 0));
+    }
     stop(ptr(s), true);
     play(ptr(s), 0);
     check(audio::clip_audio_reads() == reads + 1 && is_playing(ptr(s)), "Stop, then Play again: not read again, and plays");
@@ -352,8 +366,10 @@ void probe_audio() {
     reads = audio::clip_audio_reads();
     set_resource(ptr(t), ptr(bad));
     play(ptr(t), 0);
-    check(audio::clip_audio_read(bad) && audio::clip_audio_reads() == reads + 1 && !is_playing(ptr(t)),
-          "a clip whose bank header can't be read: its Play reads it once, logs the error, and plays nothing");
+    check(audio::clip_audio_read(bad) && audio::clip_audio_reads() == reads + 1 &&
+              settles([&] { return !is_playing(ptr(t)); }),
+          "a clip whose bank header can't be read: its Play has it read once, the error is logged, and its voice "
+          "ends without a sound");
     play(ptr(t), 0);
     set_resource(ptr(t), ptr(a));
     set_resource(ptr(t), ptr(bad));
@@ -365,7 +381,8 @@ void probe_audio() {
     set_resource(ptr(u), ptr(timed));
     set_time(ptr(u), 0.5f);
     check(audio::clip_audio_read(timed) && audio::clip_audio_reads() == reads + 1 && !is_playing(ptr(u)),
-          "AudioSource.time set on a clip not yet read: it is read then (its rate converts the time), and nothing plays");
+          "AudioSource.time set on a clip not yet read: its data is made then (the clip's frequency converts the "
+          "time), and nothing plays");
     play(ptr(u), 0);
     check(audio::clip_audio_reads() == reads + 1 && is_playing(ptr(u)), "and Play plays it, without reading it again");
     stop(ptr(u), true);

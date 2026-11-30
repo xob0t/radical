@@ -483,6 +483,189 @@ struct FakePort : DevicePort {
     const char* last_error() const override { return "injected failure"; }
 };
 
+// --- A Play costs the main thread nothing; voices wait for their data (mixer.h, "Opening") --------------
+
+// A real-time mixer (a streamer and a loader thread), rendered by the test as the device would.
+struct RtRig {
+    Mixer mixer;
+    std::vector<float> out;
+    explicit RtRig(int rate) : mixer(cfg(rate)) {}
+    static MixerConfig cfg(int rate) {
+        MixerConfig c;
+        c.rate = rate;
+        c.block = 1024;
+        c.frame_driven = false;
+        return c;
+    }
+    void run(int64_t frames, int pace_ms = 0) {
+        for (int64_t k = 0; k < frames; k += 1024) {
+            size_t at = out.size();
+            out.resize(at + 1024 * 2);
+            mixer.render(&out[at], 1024);
+            mixer.collect();
+            if (pace_ms) std::this_thread::sleep_for(std::chrono::milliseconds(pace_ms));
+        }
+    }
+    int64_t first_sound() const {
+        for (size_t i = 0; i < out.size() / 2; i++)
+            if (out[2 * i] != 0) return int64_t(i);
+        return -1;
+    }
+};
+
+// Waits (up to 2 s) until `done`, for the worker threads.
+bool wait_for(const std::function<bool()>& done) {
+    for (int i = 0; i < 400 && !done(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return done();
+}
+
+void first_play_tests() {
+    std::printf("First plays (the loader reads, the streamer opens, the voice waits):\n");
+    BankSpec spec;
+    spec.samples = 30000;
+    std::vector<int16_t> pcm;
+    const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+    auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+    // A deferred streaming clip on a gated "file": the opener counts the bank's opens and the threads they ran on.
+    struct Opened {
+        std::shared_ptr<GatedBytes> bytes;
+        std::atomic<int> opens{0};
+        std::atomic<bool> on_test_thread{false};
+    };
+    const std::thread::id test_thread = std::this_thread::get_id();
+    auto deferred = [&](const char* name, Opened& o, bool fail = false) {
+        return ClipAudio::deferred(name, LoadType::Streaming, 2, 44100, spec.samples,
+                                   [&o, fail, test_thread](std::string* error, double*) -> std::shared_ptr<Bytes> {
+                                       o.opens++;
+                                       if (std::this_thread::get_id() == test_thread) o.on_test_thread = true;
+                                       if (fail) {
+                                           *error = "no such file (test)";
+                                           return nullptr;
+                                       }
+                                       return o.bytes;
+                                   });
+    };
+    {
+        Opened o;
+        o.bytes = std::make_shared<GatedBytes>(bank);  // allowed 0: every read waits for the gate
+        auto clip = deferred("slow", o);
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);
+        check(rig.mixer.is_playing(s) && clip->state() == ClipAudio::State::Pending && !o.on_test_thread,
+              "Play of a clip not read yet returns at once, reads nothing on its thread, and isPlaying is true");
+        rig.run(8192, 2);
+        check(rig.first_sound() < 0 && rig.mixer.waiting() == 1 && rig.mixer.is_playing(s),
+              "while its read waits for the disk the voice waits, silent (1 waiting), and isPlaying stays true");
+        o.bytes->open_all = true;
+        check(wait_for([&] { return clip->ready(); }), "the loader reads it once the disk answers");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the streamer opens it
+        rig.run(4096 * 9, 1);
+        const int64_t s0 = rig.first_sound();
+        bool whole = s0 >= 8192 && s0 % 1024 == 0;
+        for (int64_t f = 0; whole && f < spec.samples; f++) whole = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
+        check(whole, "then it starts at a DSP block (output frame %lld) from the clip's first frame, whole",
+              (long long)s0);
+        check(o.opens == 1 && !o.on_test_thread && rig.mixer.stats().underruns.load() == 0,
+              "its bank was opened once, on a worker thread, with no underrun");
+        check(!rig.mixer.is_playing(s) && rig.mixer.waiting() == 0, "and isPlaying is false after it ended");
+    }
+    {
+        Opened o;
+        o.bytes = std::make_shared<GatedBytes>(bank);
+        o.bytes->open_all = true;
+        auto clip = deferred("scheduled", o);
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s, Mixer::When::AtDsp, 0.5);  // frame 22050
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        rig.run(22050 + 32000, 1);
+        const int64_t s0 = rig.first_sound();
+        bool exact = s0 == 22050;
+        for (int64_t f = 0; exact && f < spec.samples; f++) exact = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
+        check(exact, "PlayScheduled of a clip not read yet, its read done in time: it starts on its exact sample "
+              "(%lld)", (long long)s0);
+        int starts = 0;
+        int64_t delay = -1;
+        rig.mixer.take_starts(starts, delay);
+        check(starts == 1 && delay == 0, "and its start delay is 0 (%d started, %lld frames)", starts, (long long)delay);
+    }
+    {
+        Opened o;
+        o.bytes = std::make_shared<GatedBytes>(bank);
+        auto clip = deferred("late", o);
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s, Mixer::When::AtDsp, 4096.0 / 44100);
+        rig.run(10240, 1);  // past its time, the read still waiting
+        o.bytes->open_all = true;
+        wait_for([&] { return clip->ready(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        rig.run(4096 * 9, 1);
+        const int64_t s0 = rig.first_sound();
+        bool whole = s0 >= 10240;
+        for (int64_t f = 0; whole && f < spec.samples; f++) whole = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
+        check(whole, "PlayScheduled whose read comes after its time: it starts late (%lld), from its first frame, "
+              "whole", (long long)s0);
+    }
+    {
+        Opened o;
+        auto clip = deferred("missing", o, true);
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);
+        check(rig.mixer.is_playing(s), "Play of a clip whose read will fail: isPlaying at first");
+        wait_for([&] { return clip->state() == ClipAudio::State::Failed; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        rig.run(4096, 1);
+        check(!rig.mixer.is_playing(s) && rig.first_sound() < 0 && rig.mixer.waiting() == 0,
+              "then the voice ends, silent: isPlaying false");
+        Source t;
+        t.clip = clip;
+        rig.mixer.play(t);
+        check(!rig.mixer.is_playing(t) && o.opens == 1, "a later Play of it plays nothing and reads nothing again");
+    }
+    {
+        // The read-ahead: header and the start of the sound in one read; the prefill needs no other.
+        Opened o;
+        o.bytes = std::make_shared<GatedBytes>(bank);
+        o.bytes->allowed = 32 * 1024;  // the read-ahead only
+        auto clip = deferred("ahead", o);
+        check(clip->read() && clip->read_ahead_bytes() == 32 * 1024 - (0x3c + 8),
+              "a streaming clip's read keeps the start of its sound (%llu bytes) with the header, in one read",
+              (unsigned long long)clip->read_ahead_bytes());
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        rig.run(4096, 1);
+        const int64_t s0 = rig.first_sound();
+        bool head = s0 >= 0;
+        for (int64_t f = 0; head && f < 3072 - s0; f++) head = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
+        check(head, "its voice opens and plays its first frames from the read-ahead, the disk not answering");
+        o.bytes->open_all = true;
+    }
+    {
+        // Frame-driven runs read and open at the Play, on the caller's thread.
+        Opened o;
+        o.bytes = std::make_shared<GatedBytes>(bank);
+        o.bytes->open_all = true;
+        auto clip = deferred("frame-driven", o);
+        Rig rig(44100);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);
+        check(clip->ready() && o.on_test_thread, "frame-driven: the Play reads a deferred clip itself");
+        rig.run(4096);
+        check(rig.l(5) == clip_l(5) && rig.l(100) == clip_l(100), "and its voice starts at once");
+    }
+}
+
 void review_tests() {
     std::printf("FSB5 parsing of bad banks:\n");
     {
@@ -550,7 +733,9 @@ void review_tests() {
         auto gated = std::make_shared<GatedBytes>(make_bank(spec, &pcm));
         gated->allowed = 0x3c + 8 + 4096 * 4;  // the header and 4096 frames, the prefill
         std::string err;
+        ClipAudio::set_read_ahead(4096, 8 << 20);  // the header alone: the prefill reads the file
         auto clip = ClipAudio::load("gated", gated, LoadType::Streaming, &err);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
         auto loop = ramp_clip("loop", 5000, 44100, 9);
         MixerConfig cfg;
         cfg.rate = 44100;
@@ -562,6 +747,7 @@ void review_tests() {
         b.loop = true;
         m.play(a, Mixer::When::AtDsp, 0.5);                            // frame 22050
         m.play(b, Mixer::When::AtDsp, 0.5 + double(spec.samples) / 44100);  // exactly at a's end
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the streamer opens both, well before 0.5 s
         std::vector<float> out(size_t(22050 + 60000 + 10000) * 2);
         int64_t at = 0;
         auto render = [&](int64_t frames, int pace_ms) {
@@ -589,6 +775,8 @@ void review_tests() {
               "the loop scheduled at a's end still joins sample for sample (underruns counted: %llu)",
               (unsigned long long)m.stats().underruns.load());
     }
+
+    first_play_tests();
 
     std::printf("Loop turned off at the boundary:\n");
     {
