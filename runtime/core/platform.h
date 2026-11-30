@@ -2,9 +2,12 @@
 // clocks, sleeping, the process's memory figures and the display. One implementation per
 // platform: platform_win32.cpp (PC) and platform_vita.cpp (sceKernel, vitasdk).
 //
-// Threads are std::thread everywhere. On the Vita, vitasdk's libstdc++ runs them on its
-// pthreads, whose default stack is tiny, so the Vita host raises every new thread's stack to
-// a safe minimum (hosts/vita, a link-time wrap of sceKernelCreateThread).
+// Threads: the engine's own threads, which never run managed code (the audio output, the mixer's
+// streamer, the texture pack's loader), are core/native_thread.h's NativeThread. On the Vita that
+// is a kernel thread with ordinary attributes and its own stack size, outside the GC's wrap of
+// sceKernelCreateThread. Other std::threads run on vitasdk's pthreads, whose default stack is tiny,
+// so the Vita hosts raise every such thread's stack to a safe minimum (a link-time wrap of
+// sceKernelCreateThread).
 #pragma once
 
 #include <cstddef>

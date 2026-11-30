@@ -22,7 +22,8 @@
 //     where the declaration says, draws without the stand-in's texels. Otherwise the stand-in decodes
 //     its source, as the game would have (materialize). So does anything else that reaches a
 //     stand-in's texels: another texture slot, GL, Blit, a pass the port didn't declare.
-//   - Pages are read, checked against their SHA-256 and uploaded at their first draw, and evicted
+//   - Pages are read, checked against their SHA-256 and uploaded at their first draw, or read and
+//     checked ahead on a worker thread when the manifest groups them (loading ahead, below), and evicted
 //     least recently drawn first to stay within a budget of device bytes (the backend's own
 //     allocation sizes), counting frees the GPU hasn't finished with. Pages a pending draw needs are
 //     pinned, and pages the device's work in progress uses are kept until it ends, so a page has one
@@ -30,6 +31,19 @@
 //     source texture and the source mesh (materialize). A page the device or the CPU has no memory
 //     for now isn't damaged: that draw is drawn from the source decoded for it alone (fallback), the
 //     stand-in stays one, and the page is tried again from the next frame.
+//   - Loading ahead (render/texture_pack_preload.h). The first draw from a page of a manifest group
+//     queues the group's other pages for a worker thread, which reads each through the pack's folder,
+//     checks its SHA-256 and prepares its texels. The draw that then needs one only makes the device
+//     texture and copies them in; a page the worker is reading is waited for, and a queued one is
+//     taken off the queue and read on the main thread, and one being read that budget pressure
+//     cancelled is claimed back for that draw. The loader's buffers take at most
+//     OpenOptions::preload_bytes of heap, counted until their upload is done, and a group queues only
+//     pages that fit the budget's headroom (tried again in a later frame for the ones that didn't);
+//     it takes no device memory, so the budget, eviction and fence rules are the ones above. Budget
+//     pressure (a load that has to evict or wait, a reclaim, no memory) cancels the queue and drops
+//     what was prepared. A newer group's pages are read first and may replace pages prepared for
+//     older groups; pages no draw took within 3600 frames go too. No page is used before its
+//     bytes match the manifest's SHA-256, on whichever thread read them.
 #pragma once
 
 #include <cstddef>
@@ -53,6 +67,7 @@ namespace radical::render::texture_pack {
 // No cap on the device bytes the pages hold. A budget of 0 is a cache of no capacity: a page is
 // loaded for the draws that need it and goes as soon as nothing pending needs it.
 constexpr size_t kNoBudget = SIZE_MAX;
+constexpr size_t kDefaultPreloadBytes = size_t(32) << 20;
 struct OpenOptions {
     // Pages only in the device's fast texture memory (gfx::TextureDesc::fast_memory_only; sceGxm:
     // CDRAM). A page that doesn't fit there isn't loaded: its draws use the one-frame fallback.
@@ -61,6 +76,10 @@ struct OpenOptions {
     // must be that version, or it isn't opened. A host that can't pin the folder (the Vita) is given
     // a folder that never changes, and this makes sure it is the one the port meant.
     std::string manifest_sha256;
+    // Heap bytes the loader's buffers may take at once (texture_pack_preload.h): pages being read,
+    // prepared, being uploaded and pooled, expanded texels included. 0: no loading ahead. Only a
+    // manifest with page groups loads ahead.
+    size_t preload_bytes = kDefaultPreloadBytes;
 };
 // Opens a manifest; its pages are files in the same folder, which stays open (pinned) until the pack
 // closes (render/texture_pack_file.h, PackFolder). budget_bytes caps the device bytes the pages hold
@@ -156,6 +175,17 @@ struct FrameFigures {
     double load_seconds = 0, wait_seconds = 0;  // loads (read, SHA-256, upload) and waits for the GPU
     uint32_t redirected = 0;   // draws that went to a page
     uint32_t from_source = 0;  // draws from a stand-in that didn't: decoded, or from a fallback
+    // Loading ahead. loads = main_loads + preload_hits.
+    uint32_t main_loads = 0;      // loads that read and checked the page on the main thread
+    uint32_t preload_hits = 0;    // loads of pages the worker prepared (preload hits)
+    uint32_t preload_waits = 0;   // of those, ones the main thread waited for while the worker read them
+    double main_load_seconds = 0, preload_wait_seconds = 0;
+    uint32_t preload_queued = 0;     // pages queued for the worker
+    uint32_t preloaded = 0;          // pages the worker read and checked
+    uint32_t preload_wasted = 0;     // prepared (or being prepared) and dropped undrawn
+    uint32_t preload_cancelled = 0;  // queued and cancelled, or taken over by the main thread, before the worker read them
+    double worker_seconds = 0;       // the worker's reading and checking, for the pages it finished in the frame
+    size_t prepared_bytes = 0;       // the loader's heap bytes at the frame's end (prepared, being read or uploaded, pooled)
 };
 FrameFigures take_frame();
 // The figures so far, for the probes.
@@ -168,8 +198,23 @@ struct Snapshot {
     size_t reclaimed = 0;                            // and the device bytes that came back
     int pinned = 0, bad = 0;
     uint64_t outcomes[int(Outcome::Count)] = {};
+    // Loading ahead.
+    uint64_t main_loads = 0, preload_hits = 0, preload_waits = 0, preload_skipped = 0, preload_pressure = 0;
+    uint64_t preload_queued = 0, preloaded = 0, preload_failed = 0, preload_wasted = 0, preload_cancelled = 0;
+    uint64_t group_retries = 0, preload_retried = 0;  // groups tried again for pages past the headroom, pages queued so
+    uint64_t preload_reclaimed = 0;  // pages cancelled while being read and claimed back by the draw that waited
+    uint64_t pool_reuses = 0;        // the worker's reads into pooled buffers
+    // The loader's heap bytes (texture_pack_preload.h): all its buffers, the ones being uploaded
+    // (leased) and the pooled ones, now; and the most at once.
+    size_t prepared_bytes = 0, prepared_peak = 0, preload_leased = 0, preload_pooled = 0;
 };
 Snapshot snapshot();
+// Whether pages are being read ahead (a manifest with groups, and preload_bytes > 0).
+bool preloading();
+// For the probes: waits until the worker has nothing queued or being read (at most `seconds`).
+bool preload_settle(double seconds);
+// For the probes: the worker sleeps this long before each read, so a probe can act while it reads.
+void preload_test_delay_ms(int ms);
 struct PageState {
     bool resident = false, bad = false;
     int pins = 0;

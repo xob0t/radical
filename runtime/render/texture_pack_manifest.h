@@ -3,8 +3,8 @@
 // game port declares may draw from pages. Pure parsing, no engine state, so it is unit-tested on its
 // own (tests/core/texture_pack_manifest_test.cpp).
 //
-// Format 3, little-endian:
-//   char[8] "RDTXPACK", u32 version (3), u32 sources, u32 pages, u32 passes, u32 flags (0)
+// Format 4, little-endian:
+//   char[8] "RDTXPACK", u32 version (4), u32 sources, u32 pages, u32 passes, u32 flags (0), u32 groups
 //   per page:   u16 name length (1..64), the name ([A-Za-z0-9_.-], not starting with '.': a file
 //               next to the manifest), u16 width, u16 height (powers of two, 1..kMaxPageSide), u8
 //               texel format, u8[3] 0, u32 bytes (width * height * the format's bytes a texel),
@@ -20,7 +20,18 @@
 //               (the decoded size: powers of two, 1..kMaxSide), u8 edge (an Edge), u8[3] 0, u32 frames;
 //               per frame: u16 x, y, w, h in the source (y from the bottom, w and h > 0), u16 page,
 //               u8 border (0..kMaxBorder), u8 0
+//   per group:  u16 name length (1..64), the name ([A-Za-z0-9_.:,+-]), u32 pages (1..the pack's
+//               pages), u16 page indices, strictly increasing
 //   and nothing after.
+//
+// Format 3 is format 4 without the header's group count and without groups; it is read as a pack
+// with no groups. Formats 1 and 2 are refused.
+//
+// A page group is a set of pages the port expects to be drawn close together in time (such as the
+// pages of one set of scenes). The first draw from a page of a group has the engine read and check
+// the group's other pages ahead, on a background thread (texture_pack.h, preloading). A page may
+// be in several groups, or in none. Groups are hints: they change when a page's bytes are read,
+// never which bytes are drawn.
 //
 // A frame's place in its page is not stored: it is its place in the source modulo the page's size
 // (x mod page width, y mod page height). Every page side divides the side of every source with a
@@ -102,16 +113,24 @@ struct ManifestSource {
     std::vector<ManifestFrame> frames;
 };
 
+struct ManifestGroup {
+    std::string name;
+    std::vector<uint16_t> pages;  // strictly increasing
+};
+
 struct Manifest {
+    uint32_t version = 0;  // the format read: 3 (no groups) or 4
     std::vector<ManifestPage> pages;
     std::vector<ManifestPass> passes;
     std::vector<ManifestSource> sources;
+    std::vector<ManifestGroup> groups;
     // The frame index texture_pack builds (kIndexCell squares per source, each listing the frames
     // whose rect and border overlap it): its size, computed and capped while parsing.
     uint64_t index_cells = 0, index_entries = 0;
 };
 
-constexpr uint32_t kManifestVersion = 3;
+constexpr uint32_t kManifestVersion = 4;
+constexpr uint32_t kOldestManifestVersion = 3;  // read as a pack with no groups
 constexpr int kMaxSide = 16384;     // sources
 constexpr int kMaxPageSide = 4096;  // pages: every backend can make them (sceGxm's limit)
 // The most bytes a page's file has (and its read takes): 4096 x 4096 RGBA8, 64 MiB.
@@ -121,6 +140,8 @@ constexpr uint32_t kMaxSources = 4096;
 constexpr uint32_t kMaxPages = 65535;
 constexpr uint32_t kMaxPasses = 1024;
 constexpr uint64_t kMaxFrames = uint64_t(1) << 21;
+constexpr uint32_t kMaxGroups = 65535;
+constexpr uint64_t kMaxGroupEntries = uint64_t(1) << 20;  // page indices in all groups
 constexpr int kIndexCell = 64;
 constexpr uint64_t kMaxIndexCells = uint64_t(1) << 22;
 constexpr uint64_t kMaxIndexEntries = uint64_t(1) << 23;

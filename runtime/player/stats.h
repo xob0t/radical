@@ -32,6 +32,17 @@
 //                                       the frame's pages drawn from, loads, evictions, waits for
 //                                       the GPU and their time, and draws that went to a page or
 //                                       didn't (render/texture_pack.h, take_frame)
+//   tp_main_loads, tp_preload_hits, tp_preload_waits, tp_main_load_ms, tp_preload_wait_ms
+//                                       loading ahead: the frame's loads read and checked on the main
+//                                       thread, and loads of pages the worker prepared (tp_loads is
+//                                       their sum), of those the ones waited for while the worker read
+//                                       them, the main thread's load time for the first kind and its
+//                                       waits for the worker
+//   tp_preload_queued, tp_preloaded, tp_preload_wasted, tp_preload_cancelled, tp_worker_ms,
+//   tp_prepared_mib                     pages queued for the worker, read and checked there, prepared
+//                                       and dropped undrawn (stale, or budget pressure), cancelled or
+//                                       taken over before the worker read them; the worker's time for
+//                                       the pages it finished; CPU MiB prepared at the frame's end
 //   host_ms                             the time taken by the host's columns, after the frame's
 //                                       work and not in work_ms (the Vita's include kernel queries)
 //   then the host's own columns (set_host_columns; the Vita's heaps).

@@ -39,7 +39,10 @@ constexpr int kStartupFrames[] = {0, 100};  // frames whose end gets a "start-up
 // The per-frame record (frames.tsv, player/frame_record.h): kColumns values a frame, then the host's.
 const char* const kColumns[] = {"frame", "work_ms", "trim_ms", "draw_mesh", "device_draws", "tp_resident_mib",
                                 "tp_in_flight_mib", "tp_drawn", "tp_loads", "tp_evictions", "tp_waits", "tp_load_ms",
-                                "tp_wait_ms", "tp_redirected", "tp_from_source", "host_ms"};
+                                "tp_wait_ms", "tp_redirected", "tp_from_source", "tp_main_loads", "tp_preload_hits",
+                                "tp_preload_waits", "tp_main_load_ms", "tp_preload_wait_ms", "tp_preload_queued",
+                                "tp_preloaded", "tp_preload_wasted", "tp_preload_cancelled", "tp_worker_ms",
+                                "tp_prepared_mib", "host_ms"};
 constexpr size_t kBaseColumns = sizeof kColumns / sizeof kColumns[0];
 std::string g_frames_path;
 std::vector<std::string> g_host_names;
@@ -286,7 +289,12 @@ void frame_end(int frame, double work_seconds) {
         const float row[] = {float(frame), ms, float(g_trim_seconds * 1000), float(d.draw_mesh), float(d.device_draws),
                              float(mib(double(tp.resident))), float(mib(double(tp.in_flight))), float(tp.drawn),
                              float(tp.loads), float(tp.evictions), float(tp.waits), float(tp.load_seconds * 1000),
-                             float(tp.wait_seconds * 1000), float(tp.redirected), float(tp.from_source), 0.0f};
+                             float(tp.wait_seconds * 1000), float(tp.redirected), float(tp.from_source),
+                             float(tp.main_loads), float(tp.preload_hits), float(tp.preload_waits),
+                             float(tp.main_load_seconds * 1000), float(tp.preload_wait_seconds * 1000),
+                             float(tp.preload_queued), float(tp.preloaded), float(tp.preload_wasted),
+                             float(tp.preload_cancelled), float(tp.worker_seconds * 1000),
+                             float(mib(double(tp.prepared_bytes))), 0.0f};
         static_assert(sizeof row / sizeof row[0] == kBaseColumns, "a value for every column");
         record(row, kBaseColumns);
         g_trim_seconds = 0;

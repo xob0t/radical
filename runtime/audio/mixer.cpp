@@ -207,13 +207,17 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
     dead_.reserve(1024);
     block_buf_.assign(size_t(config_.block) * 2, 0.0f);
     block_used_ = config_.block;
-    if (!config_.frame_driven) streamer_ = std::thread([this] { streamer_main(); });
+    if (!config_.frame_driven && !streamer_.start("radical_audio_stream", [this] { streamer_main(); })) {
+        // No thread for the streamer: render() fills the streams itself, as in a frame-driven run.
+        RWARN("audio", "no streamer thread: streams are decoded by the mixer as it renders");
+        config_.frame_driven = true;
+    }
 }
 
 Mixer::~Mixer() {
     quit_.store(true);
     streamer_cv_.notify_all();
-    if (streamer_.joinable()) streamer_.join();
+    streamer_.join();
     for (Voice* v : voices_) delete v;
     for (Voice* v : dead_) delete v;
     for (Voice* v : graveyard_) delete v;

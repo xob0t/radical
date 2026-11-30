@@ -60,6 +60,16 @@ if(WIN32)
 endif()
 target_compile_options(radical_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
+# Engine threads that never run managed code (core/native_thread.h): the audio library's and the
+# texture pack loader's. On the Vita they aren't VM threads, so every Vita link with this library
+# wraps sceKernelCreateThread (hosts/vita/vita.cmake, il2cpp-vita/il2cpp.cmake).
+add_library(radical_native_thread STATIC runtime/core/native_thread.cpp)
+target_include_directories(radical_native_thread PUBLIC runtime)
+target_compile_options(radical_native_thread PRIVATE -Wall -Wextra)
+find_package(Threads REQUIRED)
+target_link_libraries(radical_native_thread PUBLIC Threads::Threads)
+target_link_libraries(radical_runtime PUBLIC radical_native_thread)
+
 # Areas that grow on their own add their sources here with target_sources(radical_runtime ...).
 include(runtime/assets/assets.cmake OPTIONAL)   # loaded scenes and assets, Resources, prefs
 include(runtime/render/render.cmake OPTIONAL)   # window, gfx device, render objects, drawing
@@ -95,6 +105,13 @@ if(WIN32)
   target_compile_options(radical_texture_pack_manifest_test PRIVATE -Wall -Wextra)
   target_link_options(radical_texture_pack_manifest_test PRIVATE -static)
   add_test(NAME texture_pack_manifest COMMAND radical_texture_pack_manifest_test)
+  add_executable(radical_texture_pack_preload_test tests/core/texture_pack_preload_test.cpp
+                 runtime/render/texture_pack_preload.cpp runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp)
+  target_include_directories(radical_texture_pack_preload_test PRIVATE runtime)
+  target_link_libraries(radical_texture_pack_preload_test PRIVATE radical_native_thread)
+  target_compile_options(radical_texture_pack_preload_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_texture_pack_preload_test PRIVATE -static)
+  add_test(NAME texture_pack_preload COMMAND radical_texture_pack_preload_test)
   add_executable(radical_texture_budget_test tests/core/texture_budget_test.cpp runtime/render/texture_budget.cpp)
   target_include_directories(radical_texture_budget_test PRIVATE runtime)
   target_compile_options(radical_texture_budget_test PRIVATE -Wall -Wextra)

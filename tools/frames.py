@@ -4,7 +4,9 @@
 
 For each range of frames (default: the whole run from frame 10): the frame work time (p50, p99, max; the texture
 pack's end-of-frame trim is part of it, and trim_ms shows it alone), the texture pack's pages (resident at the end and
-at most, drawn per frame, the frames that loaded pages, loads and load time per such frame), and the peak of every
+at most, drawn per frame, the frames that loaded pages, loads and load time per such frame; with loading ahead, the
+loads read on the main thread and those of pages the worker prepared, the main thread's worst load time in a frame, the
+worker's pages and time, and the pages it prepared that no draw took), and the peak of every
 column the host added (the Vita's heaps: c_heap_used_mib, gc_heap_mib, cdram_used_mib, ...; host_ms is the time those
 took, outside work_ms). Quantiles are nearest rank, as the log's.
 
@@ -78,6 +80,16 @@ def summarize(rows, first, last):
         'tp_load_ms_p50': quantile([r['tp_load_ms'] for r in loading], 0.5),
         'tp_load_ms_max': max((r['tp_load_ms'] for r in loading), default=0),
         'tp_from_source': sum(r.get('tp_from_source', 0) for r in sel),
+        'preload': 'tp_preload_hits' in sel[0],
+        'tp_main_loads': sum(r.get('tp_main_loads', 0) for r in sel),
+        'tp_preload_hits': sum(r.get('tp_preload_hits', 0) for r in sel),
+        'tp_preload_waits': sum(r.get('tp_preload_waits', 0) for r in sel),
+        'tp_main_load_ms_max': max((r.get('tp_main_load_ms', 0) for r in sel), default=0),
+        'tp_main_load_frames': sum(1 for r in sel if r.get('tp_main_loads', 0) > 0),
+        'tp_preloaded': sum(r.get('tp_preloaded', 0) for r in sel),
+        'tp_preload_wasted': sum(r.get('tp_preload_wasted', 0) for r in sel),
+        'tp_worker_ms': sum(r.get('tp_worker_ms', 0) for r in sel),
+        'tp_prepared_max': max((r.get('tp_prepared_mib', 0) for r in sel), default=0),
         'peaks': {},
     }
     base = {'frame', 'work_ms', 'trim_ms', 'draw_mesh', 'device_draws'}
@@ -113,18 +125,29 @@ def main(argv=None):
             print(f'{lo}-{hi}: no frames')
             continue
         peaks = ', '.join(f'{k} {v:.1f}' for k, v in s['peaks'].items())
+        ahead = ''
+        if s['preload']:
+            ahead = (f"; loading ahead: {s['tp_main_loads']:.0f} loads on the main thread (in {s['tp_main_load_frames']} "
+                     f"frames, at most {s['tp_main_load_ms_max']:.2f} ms in one), {s['tp_preload_hits']:.0f} from pages "
+                     f"prepared ahead ({s['tp_preload_waits']:.0f} waited for); the worker prepared {s['tp_preloaded']:.0f} "
+                     f"({s['tp_worker_ms']:.0f} ms), {s['tp_preload_wasted']:.0f} wasted, at most "
+                     f"{s['tp_prepared_max']:.1f} MiB prepared")
         if a.markdown:
+            cells = ''
+            if s['preload']:
+                cells = (f" {s['tp_main_loads']:.0f} / {s['tp_preload_hits']:.0f} ({s['tp_main_load_ms_max']:.1f} ms) | "
+                         f"{s['tp_preloaded']:.0f} ({s['tp_preload_wasted']:.0f} wasted) |")
             print(f"| {s['frames']} | {s['work_p50']:.2f} / {s['work_p99']:.2f} / {s['work_max']:.1f} | "
                   f"{s['tp_resident_max']:.1f} | {s['tp_drawn_p50']:.0f} ({s['tp_drawn_max']:.0f}) | "
                   f"{s['tp_loads']:.0f} in {s['tp_load_frames']} frames (max {s['tp_loads_per_frame_max']:.0f}, "
-                  f"{s['tp_load_ms_max']:.1f} ms) | {s['tp_evictions']:.0f} | {peaks} |")
+                  f"{s['tp_load_ms_max']:.1f} ms) | {s['tp_evictions']:.0f} |{cells} {peaks} |")
         else:
             print(f"frames {s['frames']} ({s['count']}): work p50 {s['work_p50']:.2f} p99 {s['work_p99']:.2f} max "
                   f"{s['work_max']:.2f} ms; pages resident {s['tp_resident_end']:.1f} MiB at the end, at most "
                   f"{s['tp_resident_max']:.1f}; drawn per frame p50 {s['tp_drawn_p50']:.0f} max {s['tp_drawn_max']:.0f}; "
                   f"{s['tp_loads']:.0f} loads in {s['tp_load_frames']} frames (at most {s['tp_loads_per_frame_max']:.0f} "
                   f"a frame; load time per such frame p50 {s['tp_load_ms_p50']:.2f} max {s['tp_load_ms_max']:.2f} ms), "
-                  f"{s['tp_evictions']:.0f} evictions, {s['tp_from_source']:.0f} draws from the source; peaks: {peaks}")
+                  f"{s['tp_evictions']:.0f} evictions, {s['tp_from_source']:.0f} draws from the source{ahead}; peaks: {peaks}")
     return 0
 
 

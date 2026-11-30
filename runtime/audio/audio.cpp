@@ -6,7 +6,6 @@
 #include <cstring>
 #include <future>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -14,6 +13,7 @@
 #include "assets/assets.h"
 #include "audio/output.h"
 #include "core/log.h"
+#include "core/native_thread.h"
 #include "serialize/io.h"
 
 namespace radical::audio {
@@ -71,14 +71,14 @@ struct Engine {
     std::string mode;
     std::unique_ptr<Mixer> mixer;
     std::unique_ptr<Output> output;  // frame-driven runs; real-time outputs live on the thread
-    std::thread thread;
+    platform::NativeThread thread;  // the output's; never runs managed code: not a GC thread on the Vita
     std::atomic<bool> quit{false};
     double frame_time = 0;
     int64_t frames_fed = 0;
     std::vector<float> buf;
     ~Engine() {
         quit.store(true);
-        if (thread.joinable()) thread.join();
+        thread.join();
     }
 };
 Engine g;
@@ -152,7 +152,8 @@ void start() {
         std::future<std::pair<int, std::string>> rate_future = rate_promise.get_future();
         std::shared_future<Mixer*> mixer_future = mixer_promise.get_future().share();
         const int preferred = cfg.rate;
-        g.thread = std::thread([make, preferred, kind, rate_promise = std::move(rate_promise), mixer_future]() mutable {
+        const bool started = g.thread.start("radical_audio_out", [make, preferred, kind, rate_promise = std::move(rate_promise),
+                                                                   mixer_future]() mutable {
             std::unique_ptr<Output> out = make();
             int rate = preferred;
             bool fallback = false;
@@ -168,6 +169,11 @@ void start() {
             if (m) out->run(*m, g.quit);
             out->close();
         });
+        if (!started) {
+            RERROR("audio", "no thread for the %s output: no audio", kind.c_str());
+            g.mode = "none";
+            return;
+        }
         auto [rate, name] = rate_future.get();
         cfg.rate = rate;
         g.mode = name;
@@ -257,7 +263,7 @@ void end_frame(double dt) {
 void shutdown() {
     if (!g.mixer) return;
     g.quit.store(true);
-    if (g.thread.joinable()) g.thread.join();
+    g.thread.join();
     if (g.output) g.output->close();
     const Mixer::Stats& s = g.mixer->stats();
     RLOG("audio", "mixer: %llu blocks (dspTime %.3f s), %llu voices started, %llu ended, peak %llu at once, "

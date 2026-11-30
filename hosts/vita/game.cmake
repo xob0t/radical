@@ -30,8 +30,10 @@ if(NOT _title)
   set(_title "${_title_id}")
 endif()
 
-# libil2cpp, Boehm and the platform layer. Their thread-creation wrap is the program's only one, so it also gives
-# the engine's threads (audio output, the mixer's streamer) the 256 KiB the probe host's own wrap used to.
+# libil2cpp, Boehm and the platform layer. Their thread-creation wrap is the program's only one: every pthread gets
+# SCE_KERNEL_THREAD_ATTR_VM and at least 256 KiB of stack. The engine's own threads (audio output, the mixer's
+# streamer, the texture pack's loader) never run managed code and skip it (runtime/core/native_thread.h): ordinary
+# attributes, 256 KiB of stack.
 set(RADICAL_MIN_THREAD_STACK_KB 256)
 include(${CMAKE_SOURCE_DIR}/il2cpp-vita/il2cpp.cmake)
 radical_il2cpp_generated(radical_game_code ${_G}/cpp)

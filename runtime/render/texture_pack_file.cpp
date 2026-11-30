@@ -2,6 +2,7 @@
 #include "render/texture_pack_file.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <new>
@@ -22,12 +23,14 @@ namespace radical::render::texture_pack {
 
 namespace {
 
-int g_injected_alloc_failures = 0;
+// Atomic: the preloader's worker reads pages too (texture_pack_preload.h).
+std::atomic<int> g_injected_alloc_failures{0};
 
 bool take_injected_alloc_failure() {
-    if (g_injected_alloc_failures <= 0) return false;
-    g_injected_alloc_failures--;
-    return true;
+    int n = g_injected_alloc_failures.load();
+    while (n > 0)
+        if (g_injected_alloc_failures.compare_exchange_weak(n, n - 1)) return true;
+    return false;
 }
 
 bool plain_name(const std::string& n) {

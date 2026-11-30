@@ -21,7 +21,9 @@
 // docs/texture-pack.md): its manifest, with its pages next to it. --texture-budget caps the device memory the pages
 // hold, frees the GPU hasn't finished counted (default: no cap; 0: a cache of no capacity, where a page goes as soon as
 // nothing pending needs it; at most 1 TiB, render/texture_budget.h); past it the least recently drawn pages go.
-// RADICAL_TEXTURE_PACK and RADICAL_TEXTURE_BUDGET set the same when the options aren't given.
+// RADICAL_TEXTURE_PACK and RADICAL_TEXTURE_BUDGET set the same when the options aren't given. RADICAL_TEXTURE_PRELOAD
+// is the CPU memory, in MiB, the pack's worker may hold for pages it reads ahead (default 32; 0: no loading ahead;
+// render/texture_pack.h).
 //
 // Steam: before it loads anything of the game's, radical checks the game's installed
 // <name>_Data/Plugins/x86_64/steam_api64.dll and, if --plugins names another folder, the steam_api64.dll there
@@ -487,6 +489,12 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "no texture pack manifest %s\n", narrow(pack_manifest).c_str());
         return 2;
     }
+    int64_t preload_mib = -1;
+    if (const wchar_t* e = _wgetenv(L"RADICAL_TEXTURE_PRELOAD"))
+        if (!parse_mib(e, preload_mib)) {
+            std::fprintf(stderr, "RADICAL_TEXTURE_PRELOAD takes a size in MiB\n");
+            return 2;
+        }
     if (pack_budget_mib >= 0 && pack_manifest.empty()) {
         std::fprintf(stderr, "--texture-budget needs --texture-pack\n");
         return 2;
@@ -541,10 +549,14 @@ int wmain(int argc, wchar_t** argv) {
         std::fclose(f);
     }
     log_open(narrow(run_dir + L"\\radical.log").c_str());
-    if (!pack_manifest.empty() &&
-        !render::texture_pack::open(narrow(pack_manifest), pack_budget_mib < 0 ? render::texture_pack::kNoBudget
-                                                                                 : size_t(uint64_t(pack_budget_mib) << 20)))
-        return 2;
+    if (!pack_manifest.empty()) {
+        render::texture_pack::OpenOptions options;
+        if (preload_mib >= 0) options.preload_bytes = size_t(uint64_t(preload_mib) << 20);
+        if (!render::texture_pack::open(narrow(pack_manifest),
+                                        pack_budget_mib < 0 ? render::texture_pack::kNoBudget : size_t(uint64_t(pack_budget_mib) << 20),
+                                        options))
+            return 2;
+    }
     g_report_path = narrow(run_dir + L"\\icall-report.txt");
     AddVectoredExceptionHandler(1, first_chance);
     SetUnhandledExceptionFilter(unhandled);
