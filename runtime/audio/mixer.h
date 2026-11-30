@@ -1,5 +1,5 @@
 // The float mixer: voices with AudioSource semantics, mixed to stereo at the output rate.
-// Portable C++ (std::thread/atomic only); the output backends are elsewhere.
+// Portable C++ (core/native_thread.h, atomics); the output backends are elsewhere.
 //
 // Threads. The main thread owns Source objects and calls the Mixer's source methods; they
 // queue commands. render() runs on the mixer thread (or on the main thread in frame-driven
@@ -20,10 +20,10 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <vector>
 
 #include "audio/clip.h"
+#include "core/native_thread.h"
 
 namespace radical::audio {
 
@@ -189,7 +189,7 @@ private:
     // Streamer.
     std::mutex streams_mutex_;  // guards streams_ against the streamer
     std::condition_variable streamer_cv_;
-    std::thread streamer_;
+    platform::NativeThread streamer_;  // never runs managed code: not a GC thread on the Vita
     std::atomic<bool> quit_{false};
 };
 

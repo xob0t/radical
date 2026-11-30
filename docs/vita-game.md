@@ -70,7 +70,8 @@ Choices:
 - the game host and the static IL2CPP API.
 
 Other choices:
-- **One thread-creation wrap.** The GC's `__wrap_sceKernelCreateThread` (gc/vita_platform.inc) sets `SCE_KERNEL_THREAD_ATTR_VM` on every thread so the collector can stop it. In the game build it also raises every stack to 256 KiB (`RADICAL_MIN_THREAD_STACK_KB`), which the engine probe host's own wrap did for the engine's audio threads. The game build has no other wrap.
+- **One thread-creation wrap.** The GC's `__wrap_sceKernelCreateThread` (gc/vita_platform.inc) sets `SCE_KERNEL_THREAD_ATTR_VM` on every thread made through it, so the collector can stop it. In the game build it also raises every stack to 256 KiB (`RADICAL_MIN_THREAD_STACK_KB`). The game build has no other wrap.
+- **The engine's own threads aren't VM threads.** The audio output, the mixer's streamer and the texture pack's loader never run managed code, and the collector never stops them. They are `platform::NativeThread`s (`runtime/core/native_thread.h`): made with `__real_sceKernelCreateThread`, past the wrap, with ordinary attributes and 256 KiB of stack, and with pthread cancellation off so pthread-embedded's mutexes and condition variables work on them. So whatever the kernel allows VM threads, these start. Managed threads, and libil2cpp's and Boehm's, still go through the wrap.
 - **The newlib heap** is 192 MiB by default (`--vita-heap-mb`). It holds libil2cpp's allocations and the engine's (decoded images, meshes, audio clips). The GC heap and GXM's heaps are kernel memory blocks of their own.
 - **Extended memory.** The SFO asks for the extended user memory mode (`ATTRIBUTE2=12`, the 109 MiB expansion; `RADICAL_VITA_EXTENDED_MEMORY`).
 - **Files in the VPK:** `eboot.bin`, `radical-game.txt`, and `il2cpp_data/` (`il2cpp_set_data_dir("app0:/il2cpp_data")`). The game's own data is not in the VPK. It is read from `ux0:` where the port staged it.
@@ -167,7 +168,7 @@ On Vita3K (2026-11-30), a game's recovered code ran under this target from `Main
 Open:
 - **File.Copy** (and File.Replace with a backup name, which copies) fails with "Sharing violation" and leaves an empty destination. It is the class libraries' copy (System.Native's CopyFile and the stream it opens), separate from rename. Gate 1 logs it as INFO. Games that copy files need it.
 - **Loading pages ahead of a scene's first draw.** A group's pages are read ahead once one of them is drawn; a frame that is the first to draw from its groups still loads them itself (texture-pack.md, "What's left", 1).
-- **The loader thread on a console.** It runs at the default priority and affinity, on a console that gives an application three cores. Vita3K's reads and hashes are faster than a console's, so the console's figures are still to be measured.
+- **The loader thread on a console.** It is a native thread (above), at the process's default priority and on any core, on a console that gives an application three cores. Vita3K's reads and hashes are faster than a console's, so the console's figures are still to be measured.
 - **The report's progress probes** (`runtime/player/report.cpp`'s `read_probes`) name T2D's classes. They belong in the game's pack, but the PC host reads no pack at run time, so moving them needs a probe list both hosts can read. Not done here.
 - **No compile gate for GCC errors**, and no `-Os` for cold generated code (docs/vita-il2cpp.md measured -34% `.text`).
 - **Caller addresses** in the icall report are absolute eboot addresses (Vita3K loads the module at 0x81000000), printed as `GameAssembly+`.

@@ -109,7 +109,8 @@ endfunction()
 # What a program that links these needs:
 # --wrap=sceKernelCreateThread: every thread (pthread-embedded's too) is created with SCE_KERNEL_THREAD_ATTR_VM, so
 # the collector can suspend it and read its registers, and with at least RADICAL_MIN_THREAD_STACK_KB of stack
-# (gc/vita_platform.inc). It must be the program's only wrap of that call.
+# (gc/vita_platform.inc). It must be the program's only wrap of that call. Radical's engine threads that never run
+# managed code call __real_sceKernelCreateThread and get ordinary attributes (runtime/core/native_thread.h).
 # --wrap=GC_register_my_thread: the collector records each thread's stack bounds.
 # --wrap=sysconf: the processor count newlib's sysconf doesn't know (os/Vita/Stubs.cpp).
 # --wrap of the file calls libil2cpp's OS layer and class-library PAL make (os/Vita/FilePaths.cpp): device paths the

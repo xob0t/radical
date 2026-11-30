@@ -61,6 +61,7 @@ The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$
 - **Threads.**
   - libstdc++'s `std::thread` needs pthread linked whole (`--whole-archive`). Without it, it throws "Enable multithreading to use std::thread".
   - vitasdk's pthreads get a tiny default stack, so the probe host wraps `sceKernelCreateThread` (`--wrap`) and raises every stack to at least 256 KiB. This is gate 1's fix too. In a game build, where libil2cpp is linked in, gate 1's wrap (which adds `SCE_KERNEL_THREAD_ATTR_VM`) is the only one and raises stacks to 256 KiB ([vita-game.md](vita-game.md)).
+  - The engine's own threads (audio output, the mixer's streamer, the texture pack's loader) are `platform::NativeThread`s (`runtime/core/native_thread.h`). They call `__real_sceKernelCreateThread`, past either wrap, with ordinary attributes and 256 KiB of stack. Every Vita link that has them wraps that call.
 - **32-bit.** Nothing needed changing: the loader already keeps 64-bit offsets, and the build has no warnings with `-Wall -Wextra`.
 - **The D3D11 device interface** gained `ProgramLayout` (below) and `Format::RGBA4`, which is GXM only and unknown to D3D11.
 

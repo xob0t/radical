@@ -1,6 +1,5 @@
-"""Reads a texture pack's manifest (runtime/render/texture_pack_manifest.h, formats 3
-and 4) and answers questions the
-tools ask of it.
+"""Reads a texture pack's manifest (runtime/render/texture_pack_manifest.h, formats 3 and 4) and answers questions
+the tools ask of it.
 
     python -I -B tools/texture-pack/manifest.py <manifest> summary
     python -I -B tools/texture-pack/manifest.py <manifest> probe-pages [--source N]
@@ -14,6 +13,7 @@ one per line; all-files the manifest's name and every page's; sha256 the manifes
 
 import argparse
 import hashlib
+import re
 import struct
 import sys
 from pathlib import Path
@@ -24,6 +24,11 @@ MAGIC = b'RDTXPACK'
 VERSIONS = (3, 4)  # 3: no page groups
 FORMATS = {1: 'RGBA 4444', 2: 'RGBA8'}
 KINDS = {1: 'samples uv0', 2: 'independent at 0', 3: 'samples uv0, independent at 0'}
+# The engine's checks of a group (texture_pack_manifest.{h,cpp}): its name, 1 to 64 of these characters; 1 to the
+# pack's pages, strictly increasing; at most MAX_GROUPS groups and MAX_GROUP_ENTRIES page indices in all.
+GROUP_NAME = re.compile(rb'[A-Za-z0-9_.:,+-]{1,64}')
+MAX_GROUPS = 65535
+MAX_GROUP_ENTRIES = 1 << 20
 
 
 def read(data):
@@ -46,6 +51,8 @@ def read_groups(data):
     if version >= 4:
         (ngroups,) = struct.unpack_from('<I', data, pos)
         pos += 4
+        if ngroups > MAX_GROUPS:
+            raise ValueError(f'{ngroups} groups: more than {MAX_GROUPS}')
     for _ in range(npages):
         (n,) = struct.unpack_from('<H', data, pos)
         name = data[pos + 2 : pos + 2 + n].decode('ascii')
@@ -67,14 +74,29 @@ def read_groups(data):
         frames = [struct.unpack_from('<HHHHHBx', data, pos + 12 * i) for i in range(n)]
         pos += 12 * n
         sources.append({'size': size, 'sha256': digest, 'width': w, 'height': h, 'edge': edge, 'frames': frames})
-    for _ in range(ngroups):
+    entries = 0
+    for k in range(ngroups):
         (n,) = struct.unpack_from('<H', data, pos)
-        name = data[pos + 2 : pos + 2 + n].decode('ascii')
+        raw = data[pos + 2 : pos + 2 + n]
+        if len(raw) != n or not GROUP_NAME.fullmatch(raw):
+            raise ValueError(f'group {k}: bad name')
+        name = raw.decode('ascii')
         (count,) = struct.unpack_from('<I', data, pos + 2 + n)
         pos += 6 + n
+        if count == 0:
+            raise ValueError(f'group {name}: no pages')
+        if count > npages:
+            raise ValueError(f'group {name}: {count} pages, more than the pack\'s')
+        entries += count
+        if entries > MAX_GROUP_ENTRIES:
+            raise ValueError(f'group {name}: more than {MAX_GROUP_ENTRIES} group entries in all')
+        if 2 * count > len(data) - pos:
+            raise ValueError(f'group {name}: {count} pages don\'t fit the file')
         members = list(struct.unpack_from(f'<{count}H', data, pos))
         if any(p >= npages for p in members):
             raise ValueError(f'group {name}: a page that isn\'t there')
+        if any(b <= a for a, b in zip(members, members[1:])):
+            raise ValueError(f'group {name}: pages not strictly increasing')
         pos += 2 * count
         groups.append({'name': name, 'pages': members})
     if pos != len(data):

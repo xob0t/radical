@@ -71,8 +71,9 @@ extern "C" {
 unsigned int _newlib_heap_size_user = 192 * 1024 * 1024;
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
-// Every thread gets a usable stack: vitasdk's pthreads default to a few KiB, and std::thread
-// (the audio output and the mixer's streamer) runs on them.
+// Every thread gets a usable stack: vitasdk's pthreads default to a few KiB. The engine's own
+// threads (core/native_thread.h) don't come through here: they call the kernel past this wrap, with
+// the stack they ask for (256 KiB by default).
 SceUID __real_sceKernelCreateThread(const char* name, SceKernelThreadEntry entry, int priority, SceSize stack,
                                     SceUInt attr, int affinity, const SceKernelThreadOptParam* option);
 SceUID __wrap_sceKernelCreateThread(const char* name, SceKernelThreadEntry entry, int priority, SceSize stack,

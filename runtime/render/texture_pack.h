@@ -35,8 +35,10 @@
 //     queues the group's other pages for a worker thread, which reads each through the pack's folder,
 //     checks its SHA-256 and prepares its texels. The draw that then needs one only makes the device
 //     texture and copies them in; a page the worker is reading is waited for, and a queued one is
-//     taken off the queue and read on the main thread. The worker holds at most
-//     OpenOptions::preload_bytes of CPU memory, and queues only pages that fit the budget's headroom;
+//     taken off the queue and read on the main thread, and one being read that budget pressure
+//     cancelled is claimed back for that draw. The loader's buffers take at most
+//     OpenOptions::preload_bytes of heap, counted until their upload is done, and a group queues only
+//     pages that fit the budget's headroom (tried again in a later frame for the ones that didn't);
 //     it takes no device memory, so the budget, eviction and fence rules are the ones above. Budget
 //     pressure (a load that has to evict or wait, a reclaim, no memory) cancels the queue and drops
 //     what was prepared. A newer group's pages are read first and may replace pages prepared for
@@ -74,8 +76,9 @@ struct OpenOptions {
     // must be that version, or it isn't opened. A host that can't pin the folder (the Vita) is given
     // a folder that never changes, and this makes sure it is the one the port meant.
     std::string manifest_sha256;
-    // CPU bytes the worker may hold prepared ahead (texture_pack_preload.h); 0: no loading ahead.
-    // Only a manifest with page groups loads ahead.
+    // Heap bytes the loader's buffers may take at once (texture_pack_preload.h): pages being read,
+    // prepared, being uploaded and pooled, expanded texels included. 0: no loading ahead. Only a
+    // manifest with page groups loads ahead.
     size_t preload_bytes = kDefaultPreloadBytes;
 };
 // Opens a manifest; its pages are files in the same folder, which stays open (pinned) until the pack
@@ -182,7 +185,7 @@ struct FrameFigures {
     uint32_t preload_wasted = 0;     // prepared (or being prepared) and dropped undrawn
     uint32_t preload_cancelled = 0;  // queued and cancelled, or taken over by the main thread, before the worker read them
     double worker_seconds = 0;       // the worker's reading and checking, for the pages it finished in the frame
-    size_t prepared_bytes = 0;       // CPU bytes prepared at the frame's end
+    size_t prepared_bytes = 0;       // the loader's heap bytes at the frame's end (prepared, being read or uploaded, pooled)
 };
 FrameFigures take_frame();
 // The figures so far, for the probes.
@@ -198,13 +201,20 @@ struct Snapshot {
     // Loading ahead.
     uint64_t main_loads = 0, preload_hits = 0, preload_waits = 0, preload_skipped = 0, preload_pressure = 0;
     uint64_t preload_queued = 0, preloaded = 0, preload_failed = 0, preload_wasted = 0, preload_cancelled = 0;
-    size_t prepared_bytes = 0, prepared_peak = 0;
+    uint64_t group_retries = 0, preload_retried = 0;  // groups tried again for pages past the headroom, pages queued so
+    uint64_t preload_reclaimed = 0;  // pages cancelled while being read and claimed back by the draw that waited
+    uint64_t pool_reuses = 0;        // the worker's reads into pooled buffers
+    // The loader's heap bytes (texture_pack_preload.h): all its buffers, the ones being uploaded
+    // (leased) and the pooled ones, now; and the most at once.
+    size_t prepared_bytes = 0, prepared_peak = 0, preload_leased = 0, preload_pooled = 0;
 };
 Snapshot snapshot();
 // Whether pages are being read ahead (a manifest with groups, and preload_bytes > 0).
 bool preloading();
 // For the probes: waits until the worker has nothing queued or being read (at most `seconds`).
 bool preload_settle(double seconds);
+// For the probes: the worker sleeps this long before each read, so a probe can act while it reads.
+void preload_test_delay_ms(int ms);
 struct PageState {
     bool resident = false, bad = false;
     int pins = 0;

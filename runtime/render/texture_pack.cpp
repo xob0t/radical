@@ -32,6 +32,9 @@ constexpr size_t kMaxManifestBytes = size_t(64) << 20;
 // Prepared pages that no draw took in this many frames (a minute at 60 fps) are dropped, so a scene
 // the game left doesn't keep their CPU memory. Newer groups' pages replace them before that.
 constexpr uint64_t kPreloadStaleFrames = 3600;
+// Buffers the preloader keeps for reuse are freed after this many frames unused (5 s at 60 fps): long
+// enough for a scene's burst of loads, short enough not to hold the C heap after it.
+constexpr uint64_t kPreloadPoolFrames = 300;
 
 struct Source {
     const ManifestSource* m = nullptr;
@@ -65,6 +68,11 @@ struct Group {
     const ManifestGroup* m = nullptr;
     uint64_t generation = 1;  // raised when one of its pages is evicted
     uint64_t scheduled = 0;   // the generation it was last queued in
+    // Pages it couldn't queue for the budget's headroom: it is tried again at a later frame's draw
+    // from one of its pages, once the headroom holds the smallest of them.
+    bool incomplete = false;
+    size_t smallest_skipped = 0;
+    uint64_t tried_epoch = 0;
 };
 
 struct Stats {
@@ -80,6 +88,7 @@ struct Stats {
     uint64_t main_loads = 0, preload_hits = 0, preload_waits = 0;
     double main_load_seconds = 0;
     uint64_t groups_scheduled = 0, preload_skipped = 0;  // pages not queued: past the budget's headroom
+    uint64_t group_retries = 0, preload_retried = 0;     // groups tried again for those, and pages that then went
     uint64_t pressure = 0;  // budget pressure that cancelled the queue and dropped what was prepared
     size_t peak = 0;        // resident + in flight
     size_t worst_over = 0;  // the most that was over the budget
@@ -96,6 +105,7 @@ struct State {
     std::vector<std::vector<uint32_t>> groups_of_page;
     Preloader::Counters preload_base;  // the preloader's counters at the last take_frame()
     uint64_t trigger_serial = 0;       // groups queued so far: a newer group's pages go first
+    std::vector<int> pending_scratch;  // pending_pages()'s list, reserved for every page at open
     uint64_t epoch = 1;                  // frames, counted by trim()
     size_t budget = kNoBudget;
     bool fast_only = false;              // pages only in the device's fast memory (OpenOptions)
@@ -208,8 +218,7 @@ void evict(int i) {
 // prepared is dropped.
 void preload_pressure() {
     if (!g.preloader) return;
-    const Preloader::Counters c = g.preloader->counters();
-    if (c.held == 0 && g.preloader->pending_pages().empty()) return;
+    if (!g.preloader->has_work()) return;
     // The page being loaded keeps what was prepared for it: it is the one draw this load is for.
     g.preloader->cancel_all(g.loading);
     g.stats.pressure++;
@@ -467,10 +476,28 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
         for (uint16_t p : g.manifest.groups[k].pages) g.groups_of_page[p].push_back(uint32_t(k));
     }
     if (!g.groups.empty() && options.preload_bytes > 0) {
-        g.preloader = std::make_unique<Preloader>(*g.folder, options.preload_bytes);
-        if (g.preloader->start()) {
+        // Everything the preloader keeps per page is allocated here, once: its slots and queue, and
+        // the list of its pending pages.
+        try {
+            std::vector<PreloadPage> pages(g.pages.size());
+            for (size_t i = 0; i < pages.size(); i++) {
+                const ManifestPage& m = *g.pages[i].m;
+                pages[i].file = m.file;
+                pages[i].bytes = m.bytes;
+                std::memcpy(pages[i].sha256, m.sha256, 32);
+#ifndef __vita__
+                pages[i].expand_rgba4444 = m.format == kRGBA4444;
+#endif
+            }
+            g.pending_scratch.reserve(g.pages.size() + 1);
+            g.preloader = std::make_unique<Preloader>(*g.folder, std::move(pages), options.preload_bytes);
+        } catch (const std::bad_alloc&) {
+            g.preloader.reset();
+            RWARN("texture-pack", "no memory for loading pages ahead: every page is read at its first draw");
+        }
+        if (g.preloader && g.preloader->start()) {
             g.preload_cap = options.preload_bytes;
-        } else {
+        } else if (g.preloader) {
             RWARN("texture-pack", "no thread for loading pages ahead: every page is read at its first draw");
             g.preloader.reset();
         }
@@ -502,7 +529,7 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
     if (g.manifest.passes.empty()) RWARN("texture-pack", "the manifest declares no passes: every draw from a stand-in decodes its source");
     if (g.preloader)
         RLOG("texture-pack", "format %u, %zu page groups: a group's pages are read ahead on a worker at the first draw from "
-             "one of them, up to %s prepared at once", g.manifest.version, g.groups.size(), size_str(double(g.preload_cap)).c_str());
+             "one of them, its buffers at most %s at once", g.manifest.version, g.groups.size(), size_str(double(g.preload_cap)).c_str());
     else
         RLOG("texture-pack", "format %u, %zu page groups: no loading ahead (%s)", g.manifest.version, g.groups.size(),
              g.groups.empty() ? "the manifest names no groups" : "turned off");
@@ -839,45 +866,62 @@ void forget_mesh(const Mesh* m) {
 
 namespace {
 
+// The budget's headroom for reading ahead while page i is drawn: the budget, less what is resident
+// and in flight, less page i (about to load, if it isn't resident), less the pages already queued,
+// being read or prepared. Each page counts once: page i is left out of the pending ones, and so is a
+// pending page that is resident.
+size_t preload_headroom(int i) {
+    if (g.budget == kNoBudget) return SIZE_MAX;
+    const Page& pi = g.pages[size_t(i)];
+    size_t held = g.resident + in_flight_bytes() + (pi.tex ? 0 : page_bytes(pi));
+    g.preloader->pending_pages(g.pending_scratch);
+    for (int q : g.pending_scratch)
+        if (q != i && !g.pages[size_t(q)].tex) held += page_bytes(g.pages[size_t(q)]);
+    return held >= g.budget ? 0 : g.budget - held;
+}
+
 // Queues the other pages of page i's groups for the worker, if the group hasn't been queued since
 // its pages were last evicted. Only pages that fit the budget's headroom are queued, counting the
 // pages already queued or prepared: the worker never reads more than the budget could take without
-// evicting a page. They take no device memory until a draw needs them; then they load as any page
-// does, by the budget's rules.
+// evicting a page. A group that had to leave pages out is tried again at a draw from one of its
+// pages in a later frame, once the headroom holds the smallest of them. The pages take no device
+// memory until a draw needs them; then they load as any page does, by the budget's rules.
 void schedule_groups(int i) {
     if (!g.preloader || size_t(i) >= g.groups_of_page.size()) return;
     for (uint32_t k : g.groups_of_page[size_t(i)]) {
         Group& gr = g.groups[k];
-        if (gr.scheduled == gr.generation) continue;
-        gr.scheduled = gr.generation;
-        g.stats.groups_scheduled++;
-        const uint64_t serial = ++g.trigger_serial;
-        size_t headroom = SIZE_MAX;
-        if (g.budget != kNoBudget) {
-            // The page being drawn is about to load: its bytes are the scene's, not the headroom's.
-            size_t held = g.resident + in_flight_bytes() + (g.pages[size_t(i)].tex ? 0 : page_bytes(g.pages[size_t(i)]));
-            for (int q : g.preloader->pending_pages()) held += page_bytes(g.pages[size_t(q)]);
-            headroom = held >= g.budget ? 0 : g.budget - held;
+        const bool fresh = gr.scheduled != gr.generation;
+        if (!fresh && !(gr.incomplete && gr.tried_epoch != g.epoch)) continue;
+        gr.tried_epoch = g.epoch;
+        size_t headroom = preload_headroom(i);
+        if (!fresh && headroom < gr.smallest_skipped) continue;  // nothing more fits yet
+        if (fresh) {
+            gr.scheduled = gr.generation;
+            g.stats.groups_scheduled++;
+        } else {
+            g.stats.group_retries++;
         }
+        const uint64_t serial = ++g.trigger_serial;
+        bool skipped = false;
+        size_t smallest = SIZE_MAX;
         for (uint16_t q : gr.m->pages) {
             const Page& p = g.pages[q];
             if (int(q) == i || p.tex || p.bad || p.no_memory == g.epoch) continue;
             const size_t need = page_bytes(p);
             if (need > headroom) {
-                g.stats.preload_skipped++;
+                if (g.preloader->pending(q)) continue;  // queued for another group: counted already
+                skipped = true;
+                smallest = std::min(smallest, need);
+                if (fresh) g.stats.preload_skipped++;
                 continue;
             }
-            PreloadJob job;
-            job.page = q;
-            job.file = p.m->file;
-            job.bytes = p.m->bytes;
-            job.serial = serial;
-            std::memcpy(job.sha256, p.m->sha256, 32);
-#ifndef __vita__
-            job.expand_rgba4444 = p.m->format == kRGBA4444;
-#endif
-            if (g.preloader->enqueue(job) && headroom != SIZE_MAX) headroom -= need;
+            if (g.preloader->enqueue(q, serial)) {
+                if (headroom != SIZE_MAX) headroom -= need;
+                if (!fresh) g.stats.preload_retried++;
+            }
         }
+        gr.incomplete = skipped;
+        gr.smallest_skipped = skipped ? smallest : 0;
     }
 }
 
@@ -952,22 +996,34 @@ gfx::Texture* acquire(int i, Acquire* result) {
         return no_memory("device", "the device couldn't make the texture");
     }
     std::vector<uint8_t> data;
-    std::vector<uint8_t> expanded;
     const uint8_t* texels = nullptr;
     // What the worker prepared: read from the pack's folder and checked against the manifest's
     // SHA-256 there, and (PC) expanded. A page it is reading now is waited for; a queued one is
-    // taken off its queue and read here.
+    // taken off its queue and read here. The lease keeps its bytes counted until the upload is done.
+    Prepared prepared;
     Preloader::Take taken = Preloader::Take::Absent;
     if (g.preloader) {
         double waited = 0;
-        taken = g.preloader->take(i, data, &waited);
+        taken = g.preloader->take(i, prepared, &waited);
         if (taken != Preloader::Take::Absent) {
-            texels = data.data();
+            texels = prepared.data();
             g.stats.preload_hits++;
             if (taken == Preloader::Take::Waited) g.stats.preload_waits++;
         }
     }
     if (!texels) {
+#ifndef __vita__
+        // RGBA 4444 is expanded in the buffer it is read into: room for the texels from the start.
+        const bool expand = p.m->format == kRGBA4444;
+        if (expand) {
+            try {
+                data.reserve(size_t(p.m->bytes) * 2);
+            } catch (const std::bad_alloc&) {
+                preload_pressure();
+                return no_memory("CPU", "expanding RGBA 4444");
+            }
+        }
+#endif
         std::string why;
         // A regular file right in the pack's folder, of the manifest's size, checked on the handle it
         // is read from, before anything is read or hashed.
@@ -983,23 +1039,18 @@ gfx::Texture* acquire(int i, Acquire* result) {
         g.stats.verify_seconds += now_seconds() - tv;
         if (std::memcmp(digest, p.m->sha256, 32) != 0)
             return unusable("not the page the manifest describes (SHA-256 " + hex(digest, 32) + ")");
-        texels = data.data();
 #ifndef __vita__
-        if (p.m->format == kRGBA4444) {
+        if (expand) {
             // Each nibble n becomes n * 17, the value the GPU reads.
-            try {
-                expanded.resize(size_t(p.m->width) * p.m->height * 4);
-            } catch (const std::bad_alloc&) {
-                preload_pressure();
-                return no_memory("CPU", "expanding RGBA 4444");
-            }
-            expand_rgba4444(data.data(), size_t(p.m->width) * p.m->height, expanded.data());
-            texels = expanded.data();
+            data.resize(size_t(p.m->bytes) * 2);  // within the capacity reserved
+            expand_rgba4444_in_place(data.data(), size_t(p.m->width) * p.m->height);
         }
 #endif
+        texels = data.data();
         g.stats.main_loads++;
     }
     dev->update_texture(p.tex.get(), 0, texels);
+    prepared.reset();  // the copy is done: its buffer goes back to the preloader
     p.device_bytes = dev->texture_memory(p.tex.get());
     g.resident += p.device_bytes;
     p.loads++;
@@ -1071,7 +1122,7 @@ void trim() {
     if (!g.active) return;
     g.epoch++;
     for (Source& s : g.sources) free_fallback(s);
-    if (g.preloader) g.preloader->tick(g.epoch, kPreloadStaleFrames);
+    if (g.preloader) g.preloader->tick(g.epoch, kPreloadStaleFrames, kPreloadPoolFrames);
     if (g.budget == kNoBudget) return;
     if (g.resident + in_flight_bytes() > g.budget) make_room(0);
     note_peak();
@@ -1083,6 +1134,10 @@ void count(Outcome o, Texture2D* stand_in) {
 }
 
 bool preloading() { return g.preloader != nullptr; }
+
+void preload_test_delay_ms(int ms) {
+    if (g.preloader) g.preloader->set_test_delay_ms(ms);
+}
 
 bool preload_settle(double seconds) {
     if (!g.preloader) return true;
@@ -1158,6 +1213,8 @@ Snapshot snapshot() {
     s.preload_waits = g.stats.preload_waits;
     s.preload_skipped = g.stats.preload_skipped;
     s.preload_pressure = g.stats.pressure;
+    s.group_retries = g.stats.group_retries;
+    s.preload_retried = g.stats.preload_retried;
     if (g.preloader) {
         const Preloader::Counters c = g.preloader->counters();
         s.preload_queued = c.queued;
@@ -1167,6 +1224,10 @@ Snapshot snapshot() {
         s.preload_cancelled = c.cancelled + c.taken_over;
         s.prepared_bytes = c.held;
         s.prepared_peak = c.peak_held;
+        s.preload_leased = c.leased;
+        s.preload_pooled = c.pooled;
+        s.preload_reclaimed = c.reclaimed;
+        s.pool_reuses = c.pool_reuses;
     }
     for (const Page& p : g.pages) {
         s.pinned += p.pins > 0;
@@ -1242,14 +1303,17 @@ void log_run_end() {
         RLOG("texture-pack",
              "loading ahead: %llu loads read on the main thread (%.0f ms), %llu from pages prepared ahead (%llu of them "
              "waited for, %.0f ms); %llu groups queued, %llu pages queued, %llu prepared (%.0f ms on the worker), %llu "
-             "failed there, %llu wasted (%s, prepared and not drawn), %llu cancelled or taken over; %llu not queued for the "
-             "budget's headroom; %llu cancels by budget pressure; at most %s prepared (cap %s)",
+             "failed there, %llu wasted (%s, prepared and not drawn), %llu cancelled or taken over, %llu claimed back by a "
+             "draw after a cancel; %llu not queued for the budget's headroom, %llu queued by %llu retries; %llu cancels by "
+             "budget pressure; %llu reads into pooled buffers; at most %s held (cap %s)",
              (unsigned long long)g.stats.main_loads, g.stats.main_load_seconds * 1000, (unsigned long long)g.stats.preload_hits,
              (unsigned long long)g.stats.preload_waits, c.wait_seconds * 1000, (unsigned long long)g.stats.groups_scheduled,
              (unsigned long long)c.queued, (unsigned long long)c.prepared, c.worker_seconds * 1000,
              (unsigned long long)c.failed, (unsigned long long)c.wasted, size_str(double(c.wasted_bytes)).c_str(),
-             (unsigned long long)(c.cancelled + c.taken_over), (unsigned long long)g.stats.preload_skipped,
-             (unsigned long long)g.stats.pressure, size_str(double(c.peak_held)).c_str(), size_str(double(g.preload_cap)).c_str());
+             (unsigned long long)(c.cancelled + c.taken_over), (unsigned long long)c.reclaimed,
+             (unsigned long long)g.stats.preload_skipped, (unsigned long long)g.stats.preload_retried,
+             (unsigned long long)g.stats.group_retries, (unsigned long long)g.stats.pressure,
+             (unsigned long long)c.pool_reuses, size_str(double(c.peak_held)).c_str(), size_str(double(g.preload_cap)).c_str());
     }
 }
 
