@@ -58,12 +58,28 @@
 //                draws; a damaged LZ4 file, one cut short, a block whose digest matches but decodes
 //                to fewer bytes than the page's, and a malformed block whose digest matches are each
 //                refused, on the worker and on the main thread, and their draws decode.
+// And which bytes are a source (manifest format 6: size and XXH3-128; 3 to 5: size and SHA-256):
+//   identity     each source's own bytes make its stand-in, which draws from its pages, in format 6
+//                and in format 5; bytes one longer or shorter than a source, and bytes of its size
+//                with one bit flipped (at the start, the middle and the end), make none, and aren't
+//                hashed unless they are of a source's size; a format 6 manifest whose XXH3-128 for a
+//                source is wrong makes no stand-in of it, even with the right SHA-256; a format 5
+//                manifest whose SHA-256 is wrong makes none either.
+// And which TextAsset a stand-in's source is read again from (radical#37's review):
+//   hint         two sources A and B of one size whose bytes agree in their first and last 4 KiB and at
+//                256 points between. TextAsset.bytes gives A's array, and the game changes it to B's
+//                before LoadImage: the stand-in is B's, and its bytes are read again from B's TextAsset,
+//                not A's (in format 6, by XXH3-128, and in format 5, by comparing bytes). With B's
+//                TextAsset not loaded, the bytes are decoded as usual, and a later LoadImage of B's own
+//                array makes a stand-in read from B's. A reread that gives other bytes is dropped: B's
+//                TextAsset, if loaded, takes its place, and if none is, a later LoadImage gives one.
 #include "player/probe_texture_pack.h"
 #include "player/player.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -71,9 +87,11 @@
 
 #include <lz4.h>
 
+#include "assets/asset_objects.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/sha256.h"
+#include "core/xxh3.h"
 #include "gfx/device.h"
 #ifdef __vita__
 #include "gfx/gxm/gxm.h"
@@ -140,6 +158,8 @@ struct Synth {
     std::vector<ProgramPair> blit, sprite;
 };
 Synth g_synth;
+// Encoded bytes write_pack gives a source in place of the PNG it encodes (none: its own).
+std::vector<uint8_t> g_png_override[kSources];
 
 uint32_t texel(int s, int x, int y) {
     uint32_t h = uint32_t(x * 2654435761u) ^ uint32_t(y * 40503u) ^ uint32_t((s + 1) * 2246822519u);
@@ -203,10 +223,12 @@ enum class Lz4Damage {
 // reads the other two ahead; without, it names none (and nothing is read ahead). version: the format
 // written (3 has no group count). overlapping (with groups): two groups per source that share its
 // page 1, "src<k>a" (pages 0 and 1) and "src<k>b" (pages 1 and 2).
-// codec: how the pages are stored (format 5 only); lz4_damage: what is wrong with an LZ4 pack's
-// source 0 page 0.
+// codec: how the pages are stored (format 5 on); lz4_damage: what is wrong with an LZ4 pack's
+// source 0 page 0. id_damage: which of source 0's digests the manifest has wrong.
+enum class IdDamage { None, Sha256, Xxh3 };
 bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint32_t version = tp::kManifestVersion,
-                bool overlapping = false, tp::Codec codec = tp::kCodecNone, Lz4Damage lz4_damage = Lz4Damage::None) {
+                bool overlapping = false, tp::Codec codec = tp::kCodecNone, Lz4Damage lz4_damage = Lz4Damage::None,
+                IdDamage id_damage = IdDamage::None) {
     RADICAL_MKDIR(dir.c_str());
     for (int s = 0; s < kSources; s++) {
         std::vector<uint8_t>& rgba = g_synth.rgba[s];
@@ -219,6 +241,7 @@ bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint
         std::vector<uint8_t> top(rgba.size());  // PNG rows run top first
         for (int y = 0; y < kS; y++) std::memcpy(&top[size_t(y) * kS * 4], &rgba[size_t(kS - 1 - y) * kS * 4], size_t(kS) * 4);
         if (!image::encode_png(top.data(), kS, kS, g_synth.png[s])) return false;
+        if (!g_png_override[s].empty()) g_synth.png[s] = g_png_override[s];
     }
     std::vector<uint8_t> pages, passes, sources;
     int npasses = 0;
@@ -300,9 +323,15 @@ bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint
         }
     for (int s = 0; s < kSources; s++) {
         put(sources, g_synth.png[s].size(), 8);
-        uint8_t digest[32];
+        uint8_t digest[32], x[16];
         sha256(g_synth.png[s].data(), g_synth.png[s].size(), digest);
+        if (s == 0 && id_damage == IdDamage::Sha256) digest[31] ^= 1;
         sources.insert(sources.end(), digest, digest + 32);
+        if (version >= 6) {
+            xxh3_128(g_synth.png[s].data(), g_synth.png[s].size(), x);
+            if (s == 0 && id_damage == IdDamage::Xxh3) x[15] ^= 1;
+            sources.insert(sources.end(), x, x + 16);
+        }
         put(sources, kS, 2);
         put(sources, kS, 2);
         put(sources, tp::kEdgeRepeat, 4);
@@ -1858,6 +1887,294 @@ void case_lz4(const std::string& root) {
     tp::close();
 }
 
+// Which bytes are a source: format 6 by size and XXH3-128, formats 3 to 5 by size and SHA-256.
+void case_identity(const std::string& root) {
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    const std::string v6 = root + "/id-format6", v5 = root + "/id-format5", bad_x = root + "/id-wrong-xxh3",
+                      bad_s6 = root + "/id-wrong-sha256", bad_s5 = root + "/id-format5-wrong-sha256";
+    if (!write_pack(v6, PackKind::Good, false, 6) || !write_pack(v5, PackKind::Good, false, 5) ||
+        !write_pack(bad_x, PackKind::Good, false, 6, false, tp::kCodecNone, Lz4Damage::None, IdDamage::Xxh3) ||
+        !write_pack(bad_s6, PackKind::Good, false, 6, false, tp::kCodecNone, Lz4Damage::None, IdDamage::Sha256) ||
+        !write_pack(bad_s5, PackKind::Good, false, 5, false, tp::kCodecNone, Lz4Damage::None, IdDamage::Sha256)) {
+        check(false, "identity: the packs are written");
+        return;
+    }
+    // Whether LoadImage's bytes make a stand-in, and of which source (-1: none). A texture they don't
+    // make one of is left as it was.
+    auto adopts = [](Owned& own, const std::vector<uint8_t>& bytes, int& source) {
+        auto* t = own.keep(new Texture2D());
+        auto copy = std::make_shared<std::vector<uint8_t>>(bytes);
+        const bool ok = tp::adopt(t, copy->data(), copy->size(), false, [copy](std::vector<uint8_t>&, const uint8_t*& d, size_t& n) {
+            d = copy->data();
+            n = copy->size();
+            return true;
+        });
+        source = ok ? t->pack_source : -1;
+        return ok && tp::is_stand_in(t);
+    };
+    for (const std::string& dir : {v6, v5}) {
+        const uint32_t version = dir == v6 ? 6 : 5;
+        const std::string at = "identity, format " + z(version) + ": ";
+        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget) || tp::manifest().version != version) {
+            check(false, at + "the pack opens");
+            continue;
+        }
+        Owned own;
+        for (int k = 0; k < kSources; k++) {
+            int got = -1;
+            const bool ok = adopts(own, g_synth.png[k], got);
+            check(ok && got == k,
+                  at + "source " + z(uint64_t(k)) + "'s own bytes make its stand-in (" + z(uint64_t(g_synth.png[k].size())) + " bytes)");
+            Texture2D *s = stand_in(own, k, 0), *r = decoded(own, k, 0);
+            Mesh* q = frame_quad(own, 0, 3, 3);
+            const uint64_t red = redirected();
+            expect_same(at + "source " + z(uint64_t(k)) + " frame 0", draw_now({{q, material(own, s)}}), draw_now({{q, material(own, r)}}));
+            check(redirected() == red + 1, at + "source " + z(uint64_t(k)) + "'s draw went to its page");
+        }
+        const std::vector<uint8_t>& png = g_synth.png[0];
+        std::vector<uint8_t> longer = png, shorter = png;
+        longer.push_back(0);
+        shorter.pop_back();
+        // A size no source has isn't hashed at all.
+        bool other_size = true;
+        for (int k = 0; k < kSources; k++)
+            other_size = other_size && g_synth.png[k].size() != longer.size() && g_synth.png[k].size() != shorter.size();
+        const uint64_t hashes = tp::snapshot().source_hashes;
+        int got = -1;
+        const bool l = adopts(own, longer, got), sh = adopts(own, shorter, got);
+        check(!l && !sh && (!other_size || tp::snapshot().source_hashes == hashes),
+              at + "source 0's bytes with one byte more, and with one fewer, make no stand-in" +
+                  (other_size ? " and aren't hashed (no source has their size)" : ""));
+        for (size_t pos : {size_t(0), png.size() / 2, png.size() - 1}) {
+            std::vector<uint8_t> flipped = png;
+            flipped[pos] ^= 0x01;
+            const uint64_t before = tp::snapshot().source_hashes;
+            check(!adopts(own, flipped, got) && tp::snapshot().source_hashes == before + 1,
+                  at + "source 0's size with one bit flipped at byte " + z(pos) + " of " + z(png.size()) +
+                      ": hashed, and no stand-in");
+        }
+        tp::log_run_end();
+    }
+    struct Wrong {
+        std::string dir;
+        uint32_t version;
+        bool adopted;
+        const char* what;
+    };
+    const Wrong wrongs[] = {
+        {bad_x, 6, false, "a format 6 manifest with source 0's XXH3-128 wrong (its SHA-256 right): its bytes make no stand-in"},
+        {bad_s6, 6, true,
+         "a format 6 manifest with source 0's SHA-256 wrong (its XXH3-128 right): its bytes make a stand-in (the engine matches "
+         "by XXH3-128; the full draw check checks the SHA-256 too)"},
+        {bad_s5, 5, false, "a format 5 manifest with source 0's SHA-256 wrong: its bytes make no stand-in"},
+    };
+    for (const Wrong& w : wrongs) {
+        if (!tp::open(w.dir + "/manifest.bin", tp::kNoBudget) || tp::manifest().version != w.version) {
+            check(false, std::string("identity: ") + w.what + ": the pack opens");
+            continue;
+        }
+        Owned own;
+        int got0 = -1, got1 = -1;
+        const bool a0 = adopts(own, g_synth.png[0], got0), a1 = adopts(own, g_synth.png[1], got1);
+        check(a0 == w.adopted && (!a0 || got0 == 0) && a1 && got1 == 1, std::string("identity: ") + w.what + "; source 1's do");
+        tp::log_run_end();
+    }
+    tp::close();
+}
+
+uint32_t png_crc(const uint8_t* p, size_t n) {
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
+    }
+    return ~c;
+}
+
+// Whether a and b (of one size) agree where radical#37's first hint check looked: the first and last
+// 4 KiB, and 256 bytes spread between.
+bool agree_where_sampled(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    const size_t size = a.size(), edge = std::min<size_t>(size, 4096);
+    if (b.size() != size || std::memcmp(a.data(), b.data(), edge) != 0 ||
+        std::memcmp(a.data() + size - edge, b.data() + size - edge, edge) != 0)
+        return false;
+    for (size_t i = 0; i < 256; i++)
+        if (a[size / 256 * i] != b[size / 256 * i]) return false;
+    return true;
+}
+
+// Two valid PNGs of one size and one image, A and B: `base` with a private ancillary chunk after IHDR
+// whose data is zeros in A and has one byte set in B. The byte and the chunk's CRC are where
+// agree_where_sampled doesn't look.
+bool same_sample_pair(const std::vector<uint8_t>& base, std::vector<uint8_t>& a, std::vector<uint8_t>& b) {
+    constexpr size_t kAt = 8 + 25;  // after the signature and IHDR
+    for (size_t len = 20000; len < 20200; len++) {
+        const size_t size = base.size() + 12 + len, stride = size / 256;
+        size_t flip = kAt + 8 + len / 2;
+        if (flip % stride == 0) flip++;
+        const size_t crc = kAt + 8 + len;
+        bool clear = flip % stride != 0 && crc + 4 <= size - 4096;
+        for (size_t i = crc; i < crc + 4; i++) clear = clear && i % stride != 0;
+        if (!clear) continue;
+        auto make = [&](std::vector<uint8_t>& out, bool flipped) {
+            std::vector<uint8_t> chunk = {'r', 'd', 'X', 't'};  // ancillary, private, safe to copy
+            chunk.resize(4 + len, 0);
+            if (flipped) chunk[flip - (kAt + 4)] = 1;
+            const uint32_t c = png_crc(chunk.data(), chunk.size());
+            out.assign(base.begin(), base.begin() + kAt);
+            for (int i = 3; i >= 0; i--) out.push_back(uint8_t(len >> (8 * i)));
+            out.insert(out.end(), chunk.begin(), chunk.end());
+            for (int i = 3; i >= 0; i--) out.push_back(uint8_t(c >> (8 * i)));
+            out.insert(out.end(), base.begin() + kAt, base.end());
+        };
+        make(a, false);
+        make(b, true);
+        return a.size() == size && a != b && agree_where_sampled(a, b);
+    }
+    return false;
+}
+
+void case_hint(const std::string& root) {
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    // The sources as the other cases know them, given back at the end.
+    std::vector<uint8_t> saved[kSources];
+    std::vector<uint8_t> a, b;
+    if (!write_pack(root + "/hint-base", PackKind::Good) || !same_sample_pair(g_synth.png[0], a, b)) {
+        check(false, "hint: two PNGs of one size that agree where sampled are made");
+        return;
+    }
+    for (int k = 0; k < kSources; k++) saved[k] = g_synth.png[k];
+    info("hint: A and B are " + z(a.size()) + " bytes, and agree in their first and last 4 KiB and at 256 points between");
+    TextAsset ta_a, ta_b;
+    ta_a.name = "A";
+    ta_b.name = "B";
+    ta_a.bytes.assign(a.begin(), a.end());
+    ta_b.bytes.assign(b.begin(), b.end());
+    std::map<const TextAsset*, int> reads;
+    auto reread = [&reads](const TextAsset* t) -> tp::Reread {
+        return [t, &reads](std::vector<uint8_t>&, const uint8_t*& d, size_t& n) {
+            reads[t]++;
+            d = reinterpret_cast<const uint8_t*>(t->bytes.data());
+            n = t->bytes.size();
+            return true;
+        };
+    };
+    for (uint32_t version : {6u, 5u}) {
+        const std::string at = "hint, format " + z(version) + ": ", dir = root + "/hint-format" + z(version);
+        g_png_override[0] = a;
+        g_png_override[1] = b;
+        const bool written = write_pack(dir, PackKind::Good, false, version);
+        g_png_override[0].clear();
+        g_png_override[1].clear();
+        if (!written || !tp::open(dir + "/manifest.bin", tp::kNoBudget) || tp::manifest().version != version) {
+            check(false, at + "the pack of A and B opens");
+            continue;
+        }
+        std::vector<uint8_t> ref;  // B (and A: one image) decoded as LoadImage decodes it
+        {
+            Owned own;
+            ref = decoded(own, 1, 0)->pixels;
+        }
+        // Each block's textures go before the pack closes.
+        Owned* own = nullptr;
+        // LoadImage of an array TextAsset.bytes made of `hint` (none: no hint), its bytes first changed
+        // to `changed_to`'s if given; the stand-in, or null.
+        auto adopt = [&](const std::vector<uint8_t>& bytes, const TextAsset* hint, const std::vector<uint8_t>* changed_to,
+                         tp::Reread r = nullptr) -> Texture2D* {
+            auto* t = own->keep(new Texture2D());
+            auto array = std::make_shared<std::vector<uint8_t>>(bytes);
+            if (hint) tp::note_text_asset_bytes(array->data(), array->size(), hint);
+            if (changed_to) std::memcpy(array->data(), changed_to->data(), array->size());
+            return tp::adopt(t, array->data(), array->size(), false, std::move(r)) ? t : nullptr;
+        };
+        // Materialized from B's bytes: B's image. (From A's, which fail B's digest, it would be left empty.)
+        auto materializes = [&](Texture2D* t) {
+            if (!t) return false;
+            tp::materialize(t);
+            return !tp::is_stand_in(t) && t->pack_source < 0 && !t->pixels.empty() && t->pixels == ref;
+        };
+        {
+            Owned owned;
+            own = &owned;
+            reads.clear();
+            tp::set_text_assets_for_tests({&ta_a, &ta_b}, reread);
+            const tp::Snapshot before = tp::snapshot();
+            Texture2D* t = adopt(a, &ta_a, &b);
+            const tp::Snapshot after = tp::snapshot();
+            check(t && t->pack_source == 1 && after.text_hints_wrong == before.text_hints_wrong + 1 &&
+                      after.text_scans == before.text_scans + 1 && after.text_hints == before.text_hints,
+                  at + "A's array from TextAsset.bytes, changed to B's bytes before LoadImage: a stand-in of B; the hint "
+                       "(A's TextAsset) is found wrong, and B's TextAsset is found by comparing bytes");
+            const bool ok = materializes(t);
+            check(ok && reads[&ta_b] > 0 && reads[&ta_a] == 0,
+                  at + "it materializes B's image from B's TextAsset (read " + z(uint64_t(reads[&ta_b])) + " times; A's " +
+                      z(uint64_t(reads[&ta_a])) + ")");
+            Texture2D* direct = adopt(b, &ta_b, nullptr);
+            check(direct && direct->pack_source == 1 && materializes(direct), at + "then B's own array materializes B's image");
+        }
+        tp::close();
+        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) continue;
+        {
+            Owned owned;
+            own = &owned;
+            reads.clear();
+            tp::set_text_assets_for_tests({&ta_a}, reread);
+            Texture2D* t = adopt(a, &ta_a, &b);
+            check(!t, at + "the same with B's TextAsset not loaded: no stand-in (the bytes are decoded as usual)");
+            tp::set_text_assets_for_tests({&ta_a, &ta_b}, reread);
+            const tp::Snapshot before = tp::snapshot();
+            Texture2D* direct = adopt(b, &ta_b, nullptr);
+            const bool hinted = tp::snapshot().text_hints == before.text_hints + 1;
+            check(direct && direct->pack_source == 1 && hinted && materializes(direct) && reads[&ta_a] == 0,
+                  at + "B's TextAsset loaded later: B's own array makes a stand-in by its hint, and it materializes B's image");
+        }
+        tp::close();
+        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) continue;
+        {
+            // A reread that gives other bytes (A's, for source B) is dropped when it is read.
+            Owned owned;
+            own = &owned;
+            reads.clear();
+            tp::set_text_assets_for_tests({&ta_a}, reread);
+            Texture2D* t = adopt(b, nullptr, nullptr, reread(&ta_a));
+            const tp::Snapshot before = tp::snapshot();
+            if (t) tp::materialize(t);
+            check(t && !tp::is_stand_in(t) && t->pixels.empty() && tp::snapshot().reread_rejected == before.reread_rejected + 1,
+                  at + "a stand-in of B whose reread gives A's bytes, with no TextAsset of B's loaded: the reread is dropped, "
+                       "and the texture is left empty");
+            tp::set_text_assets_for_tests({&ta_a, &ta_b}, reread);
+            const tp::Snapshot mid = tp::snapshot();
+            Texture2D* later = adopt(b, &ta_b, nullptr);
+            const tp::Snapshot after = tp::snapshot();
+            check(later && after.text_hints == mid.text_hints + 1 && after.text_known == mid.text_known && materializes(later),
+                  at + "a later LoadImage of B's own array isn't held to the dropped reread: B's TextAsset by its hint, and "
+                       "B's image");
+        }
+        tp::close();
+        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) continue;
+        {
+            Owned owned;
+            own = &owned;
+            reads.clear();
+            tp::set_text_assets_for_tests({&ta_a, &ta_b}, reread);
+            Texture2D* t = adopt(b, nullptr, nullptr, reread(&ta_a));
+            const tp::Snapshot before = tp::snapshot();
+            const bool ok = materializes(t);
+            check(ok && tp::snapshot().reread_rejected == before.reread_rejected + 1 && reads[&ta_b] > 0,
+                  at + "a stand-in of B whose reread gives A's bytes, B's TextAsset loaded: the reread is dropped for B's "
+                       "TextAsset (found by its " + std::string(version >= 6 ? "XXH3-128" : "SHA-256") + "), and B's image");
+            const tp::Snapshot mid = tp::snapshot();
+            Texture2D* again = adopt(b, nullptr, nullptr);
+            check(again && tp::snapshot().text_known == mid.text_known + 1 && materializes(again),
+                  at + "B's bytes again: its TextAsset is known, not looked for");
+        }
+        tp::log_run_end();
+    }
+    tp::set_text_assets_for_tests({}, nullptr);
+    tp::close();
+    for (int k = 0; k < kSources; k++) g_synth.png[k] = saved[k];
+}
+
 void texture_pack_synthetic(const std::string& dir_in, const std::string& cases, const ProbeCheck& check_fn, const ProbeInfo& info_fn) {
     g_check = check_fn;
     g_info = info_fn;
@@ -1946,6 +2263,8 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
     if (want("digest")) case_digest(dir);
     if (want("preload")) case_preload(dir_in);
     if (want("lz4")) case_lz4(dir_in);
+    if (want("identity")) case_identity(dir_in);
+    if (want("hint")) case_hint(dir_in);
     if (want("reclaim")) {
         case_reclaim(dir);
         tp::log_run_end();

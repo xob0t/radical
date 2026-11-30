@@ -6,7 +6,9 @@
 
 #include "assets/asset_objects.h"
 #include "core/log.h"
+#include "core/profile.h"
 #include "scripting/managed.h"
+#include "serialize/classes.h"
 
 namespace radical::assets {
 
@@ -36,6 +38,18 @@ std::vector<Object*> g_loaded;
 int32_t g_next_persistent_id = 0;
 
 Key key_of(ser::ObjectHandle h) { return {h.file, h.info->path_id}; }
+
+// The profile's counter for loads of a class (core/profile.h): "load <class>", self time less the
+// loads its factory makes of other objects.
+profile::Counter* load_counter(int32_t class_id) {
+    static std::unordered_map<int32_t, profile::Counter*> counters;
+    profile::Counter*& c = counters[class_id];
+    if (!c) {
+        const char* n = ser::unity::bound_class_name(class_id);
+        c = profile::counter(("load " + (n ? std::string(n) : "class " + std::to_string(class_id))).c_str());
+    }
+    return c;
+}
 
 bool is_scene_file(const ser::SerializedFile* f) {
     const std::string& n = f->name();
@@ -186,6 +200,7 @@ Object* load(ser::ObjectHandle h) {
     Object* o = nullptr;
     auto f = registry().factories.find(h.info->class_id);
     if (f != registry().factories.end()) {
+        profile::Scope timed(profile::enabled() ? load_counter(h.info->class_id) : nullptr);
         o = f->second(h);
         if (!o)
             RWARN("assets", "%s path id %lld: factory for class %d failed; using a placeholder", h.file->name().c_str(),

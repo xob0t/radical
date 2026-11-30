@@ -3,8 +3,8 @@
 // game port declares may draw from pages. Pure parsing, no engine state, so it is unit-tested on its
 // own (tests/core/texture_pack_manifest_test.cpp).
 //
-// Format 5, little-endian:
-//   char[8] "RDTXPACK", u32 version (5), u32 sources, u32 pages, u32 passes, u32 flags (0), u32 groups
+// Format 6, little-endian:
+//   char[8] "RDTXPACK", u32 version (6), u32 sources, u32 pages, u32 passes, u32 flags (0), u32 groups
 //   per page:   u16 name length (1..64), the name ([A-Za-z0-9_.-], not starting with '.': a file
 //               next to the manifest), u16 width, u16 height (powers of two, 1..kMaxPageSide), u8
 //               texel format, u8 codec (a Codec), u8[2] 0, u32 bytes (the texels: width * height *
@@ -18,17 +18,24 @@
 //               kZeroIndependent), u8 component mask (kZeroIndependent: bits 0-3 for x y z w, not 0;
 //               otherwise 0), u16 property name length (kZeroIndependent: 1..64, otherwise 0), the
 //               name
-//   per source: u64 size of the encoded bytes (> 0), u8[32] SHA-256 of them, u16 width, u16 height
-//               (the decoded size: powers of two, 1..kMaxSide), u8 edge (an Edge), u8[3] 0, u32 frames;
+//   per source: u64 size of the encoded bytes (> 0), u8[32] SHA-256 of them, u8[16] XXH3-128 of them
+//               (core/xxh3.h's bytes), u16 width, u16 height (the decoded size: powers of two,
+//               1..kMaxSide), u8 edge (an Edge), u8[3] 0, u32 frames;
 //               per frame: u16 x, y, w, h in the source (y from the bottom, w and h > 0), u16 page,
 //               u8 border (0..kMaxBorder), u8 0
 //   per group:  u16 name length (1..64), the name ([A-Za-z0-9_.:,+-]), u32 pages (1..the pack's
 //               pages), u16 page indices, strictly increasing
 //   and nothing after.
 //
-// Format 4 is format 5 with every page kCodecNone: its page record has u8[3] 0 after the texel
-// format and no `stored`. Format 3 is format 4 without the header's group count and without groups;
-// it is read as a pack with no groups. Formats 1 and 2 are refused.
+// Format 5 is format 6 without the sources' XXH3-128. Format 4 is format 5 with every page
+// kCodecNone: its page record has u8[3] 0 after the texel format and no `stored`. Format 3 is format
+// 4 without the header's group count and without groups; it is read as a pack with no groups.
+// Formats 1 and 2 are refused.
+//
+// Which bytes are a source (texture_pack::adopt, at LoadImage): with format 6, bytes of the source's
+// size whose XXH3-128 is the source's; with 3 to 5, of its size and SHA-256. The SHA-256 stays in
+// format 6 for tools and for the full draw check, which checks both against the game's data
+// (render/texture_pack_check.cpp). Why: docs/texture-pack.md, "Identifying sources".
 //
 // Codecs: kCodecNone, the file is the texels; kCodecLz4, the file is one LZ4 block (the reference
 // library's block format, no frame) that decodes to exactly `bytes` bytes. The SHA-256 is checked on
@@ -124,6 +131,7 @@ struct ManifestFrame {
 struct ManifestSource {
     uint64_t size = 0;
     uint8_t sha256[32] = {};
+    uint8_t xxh3[16] = {};  // format 6 on; all zero before
     int width = 0, height = 0;
     Edge edge = kEdgeNone;
     std::vector<ManifestFrame> frames;
@@ -135,7 +143,9 @@ struct ManifestGroup {
 };
 
 struct Manifest {
-    uint32_t version = 0;  // the format read: 3 (no groups), 4 (no codecs) or 5
+    uint32_t version = 0;  // the format read: 3 (no groups), 4 (no codecs), 5 (no XXH3-128) or 6
+    // Sources are identified by size and XXH3-128 (format 6 on), not size and SHA-256.
+    bool sources_by_xxh3() const { return version >= 6; }
     std::vector<ManifestPage> pages;
     std::vector<ManifestPass> passes;
     std::vector<ManifestSource> sources;
@@ -145,7 +155,7 @@ struct Manifest {
     uint64_t index_cells = 0, index_entries = 0;
 };
 
-constexpr uint32_t kManifestVersion = 5;
+constexpr uint32_t kManifestVersion = 6;
 constexpr uint32_t kOldestManifestVersion = 3;  // read as a pack with no groups
 constexpr int kMaxSide = 16384;     // sources
 constexpr int kMaxPageSide = 4096;  // pages: every backend can make them (sceGxm's limit)

@@ -169,6 +169,21 @@ class HostAndLock(unittest.TestCase):
         del env["VITA_DEVICE_LOCK"]  # lock.py's default file is .139's
         self.assertEqual(device.require_lock(HOST, env, self.alive), self.lock)
 
+    def test_close_after_a_timed_out_connection(self):
+        """close() on a connection whose QUIT times out ends quietly, so the error that ended the step is the one shown
+        (ftplib.all_errors is a tuple: nested in another except tuple it raised TypeError over the real error)."""
+        c = device.Console(HOST, env=self.env, alive=self.alive)
+        ftp = mock.Mock()
+        ftp.quit.side_effect = OSError("cannot read from timed out object")
+        c._ftp = ftp
+        c.close()
+        self.assertIsNone(c._ftp)
+        ftp = mock.Mock()
+        ftp.quit.side_effect = EOFError()
+        c._ftp = ftp
+        c.close()
+        self.assertIsNone(c._ftp)
+
     def test_bad_receipts_refused(self):
         other = self.home / "vita-device-151.lock"
         other.write_text("mrb: run 12:00\npid 4242 777\n", encoding="utf-8")

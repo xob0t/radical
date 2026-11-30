@@ -40,13 +40,6 @@ void note_play(const char* what, AudioSourceComponent* s, const AudioClip* clip,
          double(s->source.pan), m ? m->dsp_time() : 0.0);
 }
 
-void set_clip(AudioSourceComponent* s, AudioClip* clip) {
-    s->clip = clip;
-    audio::Mixer* m = audio::mixer();
-    if (!m) return;
-    m->set_clip(s->source, audio::clip_audio(clip));
-}
-
 }  // namespace
 
 // Play() and the obsolete Play(ulong delay): delay in samples at 44.1 kHz.
@@ -56,6 +49,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::PlayHelper_Injected(System.IntPtr,System
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
     note_play("Play", s, s->clip, double(delay));
+    audio::source_clip(s);  // the clip's data, read at its first Play (audio::set_source_clip)
     if (delay == 0) m->play(s->source);
     else m->play(s->source, audio::Mixer::When::AfterSeconds, double(delay) / 44100.0);
 }
@@ -67,6 +61,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::Play_Injected(System.IntPtr,System.Doubl
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
     note_play(delay > 0 ? "PlayScheduled" : delay < 0 ? "PlayDelayed" : "Play", s, s->clip, delay);
+    audio::source_clip(s);
     if (delay > 0) m->play(s->source, audio::Mixer::When::AtDsp, delay);
     else if (delay < 0) m->play(s->source, audio::Mixer::When::AfterSeconds, -delay);
     else m->play(s->source);
@@ -128,8 +123,10 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_time_Injected(System.IntPtr,System.S
               (intptr_t self, float seconds)) {
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
-    if (!s || !m || !s->source.clip || !(seconds >= 0)) return;
-    m->set_position(s->source, int64_t(double(seconds) * double(s->source.clip->rate())));
+    if (!s || !m || !(seconds >= 0)) return;
+    const std::shared_ptr<const audio::ClipAudio>& clip = audio::source_clip(s);
+    if (!clip) return;
+    m->set_position(s->source, int64_t(double(seconds) * double(clip->rate())));
 }
 
 // AudioSource.clip and .resource (an AudioClip, or null; AudioRandomContainer is not modelled).
@@ -143,7 +140,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_resource_Injected(System.IntPtr,Syst
         if (!logged) RWARN("audio", "AudioSource.resource: not an AudioClip; treated as null (logged once)");
         logged = true;
     }
-    set_clip(s, clip);
+    audio::set_source_clip(s, clip);
 }
 
 // The mixer's sample clock.

@@ -1,4 +1,4 @@
-"""Reads a texture pack's manifest (runtime/render/texture_pack_manifest.h, formats 3 to 5) and answers questions
+"""Reads a texture pack's manifest (runtime/render/texture_pack_manifest.h, formats 3 to 6) and answers questions
 the tools ask of it.
 
     python -I -B tools/texture-pack/manifest.py <manifest> summary
@@ -15,7 +15,16 @@ page decodes to exactly its texels' size (that needs the lz4 package; without it
 decode and said so). Exit 1 if any page fails.
 
 Format 5 gives each page a codec (0: the texels as they are; 1: one LZ4 block) and the file's stored size; the
-SHA-256 covers the stored bytes. Formats 3 and 4 are read as every page uncompressed.
+SHA-256 covers the stored bytes. Formats 3 and 4 are read as every page uncompressed. Format 6 gives each source the
+XXH3-128 of its encoded bytes beside their SHA-256 (`xxh3`, hex, as Python's xxhash gives `xxh3_128().hexdigest()`;
+None before format 6): the engine identifies sources by size and XXH3-128 from format 6, by size and SHA-256 before.
+
+source_proof() and check_source_proof() are for a port's packer and stager: the packer recomputes each source's size,
+SHA-256 and XXH3-128 from the game's own bytes, requires the manifest's records to be those, and records the result
+(the proof) beside the pack; the stager refuses a format 6 pack whose proof is missing, is of another manifest, or
+doesn't name every source record the manifest has. From format 6 the engine checks only a source's size and XXH3-128
+at LoadImage, so two records whose size and XXH3-128 were swapped would give each atlas the other's pages; the proof
+is what rules that out before a pack is sent.
 """
 
 import argparse
@@ -31,7 +40,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 MAGIC = b'RDTXPACK'
-VERSIONS = (3, 4, 5)  # 3: no page groups; 4: no codecs
+VERSIONS = (3, 4, 5, 6)  # 3: no page groups; 4: no codecs; 5: no sources' XXH3-128
 NEWEST = VERSIONS[-1]
 FORMATS = {1: 'RGBA 4444', 2: 'RGBA8'}
 TEXEL_BYTES = {1: 2, 2: 4}
@@ -187,15 +196,17 @@ def _parse(data):
             raise ValueError(f'{at}: the same programs as pass {seen[(vs, ps)]}')
         seen[(vs, ps)] = i
         passes.append({'vs': vs, 'ps': ps, 'cg_vs': cg_vs, 'cg_ps': cg_ps, 'kind': kind, 'mask': mask, 'property': prop})
-    if nsources > (len(data) - pos) // 52:
+    source_bytes = 68 if version >= 6 else 52
+    if nsources > (len(data) - pos) // source_bytes:
         raise ValueError(f"{nsources} sources don't fit the file")
     frames_total = index_cells = index_entries = 0
     for s in range(nsources):
         at = f'source {s}'
         (size,) = struct.unpack_from('<Q', data, pos)
         digest = data[pos + 8 : pos + 40].hex()
-        w, h, edge, n = struct.unpack_from('<HHII', data, pos + 40)  # the edge byte and three zeros
-        pos += 52
+        xxh3 = data[pos + 40 : pos + 56].hex() if version >= 6 else None
+        w, h, edge, n = struct.unpack_from('<HHII', data, pos + source_bytes - 12)  # the edge byte and three zeros
+        pos += source_bytes
         if size == 0:
             raise ValueError(f'{at}: no encoded size')
         if w < 1 or h < 1 or w > MAX_SIDE or h > MAX_SIDE:
@@ -238,7 +249,7 @@ def _parse(data):
             if index_entries > MAX_INDEX_ENTRIES:
                 raise ValueError(f'{fat}: the frame index would be too big (entries)')
             frames.append((x, y, fw, fh, page, border))
-        sources.append({'size': size, 'sha256': digest, 'width': w, 'height': h, 'edge': edge, 'frames': frames})
+        sources.append({'size': size, 'sha256': digest, 'xxh3': xxh3, 'width': w, 'height': h, 'edge': edge, 'frames': frames})
     if ngroups > (len(data) - pos) // 9:
         raise ValueError(f"{ngroups} groups don't fit the file")
     entries = 0
@@ -268,11 +279,14 @@ def _parse(data):
         groups.append({'name': name, 'pages': members})
     if pos != len(data):
         raise ValueError(f'{len(data) - pos} bytes after the last record')
-    first = {}
-    for s, src in enumerate(sources):
-        if src['sha256'] in first:
-            raise ValueError(f"source {s}: the same digest as source {first[src['sha256']]}")
-        first[src['sha256']] = s
+    for key, what in (('sha256', 'SHA-256'), ('xxh3', 'XXH3-128')):
+        if key == 'xxh3' and version < 6:
+            continue
+        first = {}
+        for s, src in enumerate(sources):
+            if src[key] in first:
+                raise ValueError(f"source {s}: the same digest ({what}) as source {first[src[key]]}")
+            first[src[key]] = s
     return pages, passes, sources, groups
 
 
@@ -280,6 +294,85 @@ def _cells(lo, hi, side):
     """Index cells [first, last] that [lo, hi) covers, clipped to a source side (the engine's cells())."""
     lo, hi = max(lo, 0), min(hi, side)
     return lo // INDEX_CELL, (max(hi, lo + 1) - 1) // INDEX_CELL
+
+
+# The proof's record (source_proof): its version, and XXH3-128 digests the xxhash package must give (xxHash's own for
+# no bytes, and for b'abc'), so a proof is made with the digest the engine computes (core/xxh3.h).
+SOURCE_PROOF_VERSION = 1
+XXH3_KNOWN = ((b'', '99aa06d3014798d86001c324468d497f'), (b'abc', '06b05ab6733a618578af5f94892f3950'))
+
+
+def xxh3_128_hex(data):
+    """XXH3-128 of data, hex, as the engine's core/xxh3.h gives it (XXH128_canonical_t). Needs the xxhash package;
+    ValueError if there is none, or it gives other digests for known input."""
+    try:
+        import xxhash
+    except ImportError:
+        raise ValueError('no xxhash package for XXH3-128 (python -m pip install xxhash)') from None
+    for known, want in XXH3_KNOWN:
+        if xxhash.xxh3_128(known).hexdigest() != want:
+            raise ValueError(f'the xxhash package gives XXH3-128 {xxhash.xxh3_128(known).hexdigest()} for {known!r}, '
+                             f'not {want}')
+    return xxhash.xxh3_128(data).hexdigest()
+
+
+def source_identity(data):
+    """What a manifest names a source's encoded bytes by: {'size', 'sha256', 'xxh3'} (hex)."""
+    return {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'xxh3': xxh3_128_hex(data)}
+
+
+def source_proof(manifest_data, source_bytes):
+    """The proof that a manifest's source records are the bytes they name. source_bytes: each source's encoded bytes,
+    in the manifest's order, as read from the game's own data (not from anything the packer wrote). Each record's size
+    and SHA-256 (and from format 6 its XXH3-128) must be those bytes' (ValueError, naming the first that differs).
+    Returns a record to keep beside the pack: {'version', 'manifest_sha256', 'manifest_format', 'sources': [{'size',
+    'sha256', 'xxh3'}]}, every value recomputed from source_bytes."""
+    version = version_of(manifest_data)
+    _, _, sources, _ = read_groups(manifest_data)
+    source_bytes = list(source_bytes)
+    if len(source_bytes) != len(sources):
+        raise ValueError(f'{len(source_bytes)} sources given, and the manifest has {len(sources)}')
+    got = []
+    for k, (src, data) in enumerate(zip(sources, source_bytes)):
+        ident = source_identity(data)
+        for key, what in (('size', 'size'), ('sha256', 'SHA-256'), ('xxh3', 'XXH3-128')):
+            if key == 'xxh3' and version < 6:
+                continue
+            if src[key] != ident[key]:
+                raise ValueError(f"source {k}: the manifest's {what} is {src[key]}, and the source's bytes have "
+                                 f'{ident[key]}')
+        got.append(ident)
+    return {'version': SOURCE_PROOF_VERSION, 'manifest_sha256': hashlib.sha256(manifest_data).hexdigest(),
+            'manifest_format': version, 'sources': got}
+
+
+def check_source_proof(manifest_data, proof):
+    """None if `proof` (source_proof's record) is of this very manifest and names each of its source records as they
+    are, the reason otherwise."""
+    if not isinstance(proof, dict):
+        return 'no record of the source check (source_identity)'
+    if proof.get('version') != SOURCE_PROOF_VERSION:
+        return f'the source check is recorded as version {proof.get("version")!r}, not {SOURCE_PROOF_VERSION}'
+    digest = hashlib.sha256(manifest_data).hexdigest()
+    if proof.get('manifest_sha256') != digest:
+        return f'the source check was of manifest {proof.get("manifest_sha256")!r}, not this one ({digest})'
+    version = version_of(manifest_data)
+    _, _, sources, _ = read_groups(manifest_data)
+    got = proof.get('sources')
+    if proof.get('manifest_format') != version or not isinstance(got, list) or len(got) != len(sources):
+        return (f'the source check names {len(got) if isinstance(got, list) else "no"} sources of format '
+                f'{proof.get("manifest_format")!r}; the manifest has {len(sources)}, format {version}')
+    for k, (src, ident) in enumerate(zip(sources, got)):
+        if not isinstance(ident, dict):
+            return f'source {k}: no record in the source check'
+        for key in ('size', 'sha256', 'xxh3'):
+            if key == 'xxh3' and version < 6:
+                ok = isinstance(ident.get(key), str)  # recomputed, though the manifest has none to match
+            else:
+                ok = ident.get(key) == src[key]
+            if not ok:
+                return f"source {k}: the source check found {key} {ident.get(key)!r}, the manifest says {src[key]!r}"
+    return None
 
 
 def lz4_decoder():

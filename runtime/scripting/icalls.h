@@ -10,28 +10,47 @@
 // bind_all() walks every method of every class in the UnityEngine* images, and for each
 // internal call registers our implementation or a stub with il2cpp_add_internal_call. Both
 // go through a small thunk that counts calls, so the report sees implemented icalls too.
+//
+// With RADICAL_PROFILE=1 (core/profile.h), an implementation is bound through Timed<&fn>::call
+// instead: the same signature, so the same calling convention, timing the call under the icall's
+// name. Without it, the implementation is bound directly and nothing is timed.
 #pragma once
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
+#include "core/profile.h"
+
 struct MethodInfo;
 
 namespace radical::icalls {
 
 struct Registration {
-    Registration(const char* name, void* fn);
+    Registration(const char* name, void* fn, void* timed = nullptr, profile::Counter** counter = nullptr);
     const char* name;
     void* fn;
+    void* timed;                 // fn timed under `*counter` (bound with the profile on)
+    profile::Counter** counter;  // set by bind_all when it binds `timed`
     Registration* next;
     bool used = false;
 };
 
-#define RADICAL_ICALL(icall_name, ret, fn, params)                                   \
-    static ret fn params;                                                            \
-    static ::radical::icalls::Registration fn##_registration(icall_name,             \
-                                                             reinterpret_cast<void*>(&fn)); \
+// An implementation timed: the same parameters and result, so the same calling convention.
+template <auto F> struct Timed;
+template <class R, class... A, R (*F)(A...)> struct Timed<F> {
+    static inline profile::Counter* counter = nullptr;
+    static R call(A... a) {
+        profile::Scope s(counter);
+        return F(a...);
+    }
+};
+
+#define RADICAL_ICALL(icall_name, ret, fn, params)                                                                 \
+    static ret fn params;                                                                                          \
+    static ::radical::icalls::Registration fn##_registration(icall_name, reinterpret_cast<void*>(&fn),             \
+                                                             reinterpret_cast<void*>(&::radical::icalls::Timed<&fn>::call), \
+                                                             &::radical::icalls::Timed<&fn>::counter);              \
     static ret fn params
 
 enum class Kind { Implemented, Stubbed, Libil2cpp };

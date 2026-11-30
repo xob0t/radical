@@ -8,7 +8,9 @@
 // codec, an uncompressed page of another stored size, an LZ4 size of 0 or past the bound, reserved
 // bytes that aren't 0), page files that aren't
 // regular files right in the pack's folder, the folder pinned while open, and a read whose buffer
-// can't be allocated.
+// can't be allocated. Format 6's sources with their XXH3-128 (two sources with one XXH3-128 refused,
+// format 5 still read without it), and XXH3-128 itself (core/xxh3.h) against known digests: xxHash's
+// own for no bytes, and the ones Python's `xxhash` package gives, which ports' packers write.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +22,7 @@
 #endif
 
 #include "core/sha256.h"
+#include "core/xxh3.h"
 #include "render/texture_pack_file.h"
 #include "render/texture_pack_manifest.h"
 
@@ -51,9 +54,17 @@ struct PageRec {
     uint8_t tag;
 };
 
+struct SourceRec {
+    uint64_t size;
+    uint8_t tag, xtag;
+    int w, h, edge;
+    std::vector<Frame> frames;
+};
+
 struct Builder {
     std::vector<PageRec> page_recs;
-    std::vector<uint8_t> passes, sources, groups;
+    std::vector<SourceRec> source_recs;
+    std::vector<uint8_t> passes, groups;
     uint32_t npages = 0, npasses = 0, nsources = 0, ngroups = 0;
     void group(const std::string& name, const std::vector<int>& members, int count = -1) {
         put(groups, name.size(), 2);
@@ -105,21 +116,33 @@ struct Builder {
         passes.insert(passes.end(), prop.begin(), prop.end());
         npasses++;
     }
-    void source(uint64_t size, uint8_t tag, int w, int h, const std::vector<Frame>& frames, int edge = kEdgeRepeat) {
-        put(sources, size, 8);
-        uint8_t d[32] = {tag};
-        sources.insert(sources.end(), d, d + 32);
-        put(sources, w, 2);
-        put(sources, h, 2);
-        put(sources, edge, 1);
-        put(sources, 0, 3);
-        put(sources, frames.size(), 4);
-        for (const Frame& f : frames) {
-            for (int v : {f.x, f.y, f.w, f.h, f.page}) put(sources, uint32_t(v), 2);
-            put(sources, f.border, 1);
-            put(sources, 0, 1);
-        }
+    // tag: the SHA-256's first byte; xtag: the XXH3-128's (format 6 on), `tag` unless given.
+    void source(uint64_t size, uint8_t tag, int w, int h, const std::vector<Frame>& frames, int edge = kEdgeRepeat, int xtag = -1) {
+        source_recs.push_back({size, tag, uint8_t(xtag < 0 ? tag : xtag), w, h, edge, frames});
         nsources++;
+    }
+    std::vector<uint8_t> sources(uint32_t version) const {
+        std::vector<uint8_t> o;
+        for (const SourceRec& r : source_recs) {
+            put(o, r.size, 8);
+            uint8_t d[32] = {r.tag};
+            o.insert(o.end(), d, d + 32);
+            if (version >= 6) {
+                uint8_t x[16] = {r.xtag};
+                o.insert(o.end(), x, x + 16);
+            }
+            put(o, r.w, 2);
+            put(o, r.h, 2);
+            put(o, r.edge, 1);
+            put(o, 0, 3);
+            put(o, r.frames.size(), 4);
+            for (const Frame& f : r.frames) {
+                for (int v : {f.x, f.y, f.w, f.h, f.page}) put(o, uint32_t(v), 2);
+                put(o, f.border, 1);
+                put(o, 0, 1);
+            }
+        }
+        return o;
     }
     std::vector<uint8_t> bytes(uint32_t version = kManifestVersion) const {
         std::vector<uint8_t> o = {'R', 'D', 'T', 'X', 'P', 'A', 'C', 'K'};
@@ -132,7 +155,8 @@ struct Builder {
         const std::vector<uint8_t> pg = pages(version);
         o.insert(o.end(), pg.begin(), pg.end());
         o.insert(o.end(), passes.begin(), passes.end());
-        o.insert(o.end(), sources.begin(), sources.end());
+        const std::vector<uint8_t> src = sources(version);
+        o.insert(o.end(), src.begin(), src.end());
         if (version >= 4) o.insert(o.end(), groups.begin(), groups.end());
         return o;
     }
@@ -267,6 +291,31 @@ int main() {
         s.finish(d);
         expect(hex(d, 32) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "SHA-256 of a million 'a's");
     }
+    // XXH3-128, as core/xxh3.h gives it (XXH128_canonical_t's bytes): no bytes (xxHash's own test
+    // value), and digests Python's xxhash 3.6.0 (xxHash 0.8.2) gives, `xxh3_128(data).hexdigest()`,
+    // over lengths that take each of XXH3's paths (1-3, 4-8, 9-16, 17-128, 129-240, and longer, in
+    // stripes and blocks).
+    {
+        uint8_t x[16];
+        xxh3_128("", 0, x);
+        expect(hex(x, 16) == "99aa06d3014798d86001c324468d497f", "XXH3-128 of nothing");
+        xxh3_128("abc", 3, x);
+        expect(hex(x, 16) == "06b05ab6733a618578af5f94892f3950", "XXH3-128 of \"abc\"");
+        std::vector<uint8_t> data(size_t(1) << 20);
+        for (size_t i = 0; i < data.size(); i++) data[i] = uint8_t((i * 7 + (i >> 8) * 13) & 255);
+        struct Known {
+            size_t n;
+            const char* hex;
+        };
+        for (const Known& k : {Known{5, "f72d100531dfb71357c3cf21d8799995"}, Known{12, "e24b58c4560565d9279145497900c103"},
+                               Known{17, "263f67af63088041735fe434ded90c3c"}, Known{100, "858be3b5082c7eb73dc31a0ba04530cd"},
+                               Known{1000, "1bb8785e564e31a22770859dd531476d"}, Known{4099, "80f4f4bcf02c3dde7fada7925aabcb2b"}, Known{129, "00433635cf8d872e7f4accb76587485b"},
+                               Known{240, "89e3a0a2ee355d25d10beb4e0599e4b3"}, Known{data.size(), "6cf0e255c2b2d21e0897bfa3a6d80f14"}}) {
+            xxh3_128(data.data(), k.n, x);
+            expect(hex(x, 16) == k.hex, "XXH3-128 of " + std::to_string(k.n) + " bytes of the pattern (" + hex(x, 16) + ")");
+        }
+        std::printf("XXH3-128 built for %s\n", xxh3_vector());
+    }
 
     // A well-formed manifest.
     {
@@ -277,14 +326,45 @@ int main() {
         expect(ok && m.pages.size() == 2 && m.sources.size() == 2 && m.pages[1].file == "p001.bin" &&
                    m.pages[1].format == kRGBA4444 && m.sources[0].size == 1234 && m.sources[0].frames.size() == 2 &&
                    m.sources[0].frames[1].x == 40 && m.sources[0].frames[1].border == 2 && m.sources[1].width == 128 &&
-                   m.sources[0].sha256[0] == 1 && m.sources[0].edge == kEdgeRepeat && m.sources[1].edge == kEdgeClamp &&
+                   m.sources[0].sha256[0] == 1 && m.sources[0].xxh3[0] == 1 && m.sources[0].edge == kEdgeRepeat && m.sources[1].edge == kEdgeClamp &&
                    m.passes.size() == 2 && m.passes[1].zero_property == "_Color" && m.passes[1].mask == 15 &&
                    m.passes[0].kind == kSamplesUV0 && m.index_cells == 1 + 2 && m.index_entries == 3 &&
                    m.passes[0].gxm_declared() && m.passes[0].gxm_vs_sha256[0] == 5 && m.passes[0].gxm_ps_sha256[0] == 6 &&
-                   !m.passes[1].gxm_declared() && m.version == 5 && m.groups.size() == 2 && m.groups[0].name == "scenes:1,2" &&
+                   !m.passes[1].gxm_declared() && m.version == 6 && m.sources_by_xxh3() && m.groups.size() == 2 && m.groups[0].name == "scenes:1,2" &&
                    m.groups[0].pages.size() == 2 && m.groups[0].pages[1] == 1 && m.groups[1].pages.size() == 1 &&
                    m.pages[0].codec == kCodecNone && m.pages[0].stored == m.pages[0].bytes && m.pages[1].stored == 16 * 8 * 2,
                "parses a well-formed manifest" + (ok ? std::string() : " (" + why + ")"));
+    }
+    // Format 5: sources without their XXH3-128, identified by SHA-256.
+    {
+        std::vector<uint8_t> data = good().bytes(5);
+        Manifest m;
+        std::string why;
+        bool ok = parse_manifest(data.data(), data.size(), m, why);
+        bool zero = true;
+        for (const ManifestSource& s : m.sources)
+            for (uint8_t b : s.xxh3) zero = zero && b == 0;
+        expect(ok && m.version == 5 && !m.sources_by_xxh3() && m.sources.size() == 2 && m.sources[0].sha256[0] == 1 &&
+                   m.sources[1].frames.size() == 1 && zero && m.groups.size() == 2,
+               "parses format 5: sources without an XXH3-128, identified by SHA-256" + (ok ? std::string() : " (" + why + ")"));
+        // The version decides the source record's layout.
+        std::vector<uint8_t> v5 = good().bytes(5);
+        v5[8] = 6;
+        refuses("a format 5 manifest labelled format 6", v5);
+        std::vector<uint8_t> v6 = good().bytes(6);
+        v6[8] = 5;
+        refuses("a format 6 manifest labelled format 5", v6);
+        // Two sources with one XXH3-128 (and other SHA-256s): LoadImage, which matches by XXH3-128 from
+        // format 6, couldn't tell them apart. Format 5 doesn't read the XXH3-128, so it doesn't care.
+        Builder b = one_page();
+        b.source(10, 1, 64, 64, {}, kEdgeRepeat, 7);
+        b.source(11, 2, 64, 64, {}, kEdgeRepeat, 7);
+        refuses("two sources with one XXH3-128", b.bytes(6), "XXH3-128");
+        expect(parses(b.bytes(5), why), "parses the same two sources as format 5 (no XXH3-128 there)");
+        Builder c = one_page();
+        c.source(10, 1, 64, 64, {}, kEdgeRepeat, 7);
+        c.source(11, 1, 64, 64, {}, kEdgeRepeat, 8);
+        refuses("two sources with one SHA-256 and other XXH3-128s", c.bytes(6), "SHA-256");
     }
     // Format 3: the same records without groups, read as a pack with none.
     {
@@ -320,7 +400,7 @@ int main() {
         Manifest m;
         std::string why;
         bool ok = parse_manifest(data.data(), data.size(), m, why);
-        expect(ok && m.version == 5 && m.pages[0].codec == kCodecLz4 && m.pages[0].stored == 100 && m.pages[0].bytes == texels &&
+        expect(ok && m.version == 6 && m.pages[0].codec == kCodecLz4 && m.pages[0].stored == 100 && m.pages[0].bytes == texels &&
                    m.pages[1].codec == kCodecLz4 && m.pages[1].stored == 40 && m.pages[1].format == kRGBA4444,
                "parses LZ4 pages: their stored and texel sizes" + (ok ? std::string() : " (" + why + ")"));
         data = lz4_page(kCodecLz4, int64_t(lz4_bound(texels)));
@@ -392,7 +472,7 @@ int main() {
         extra.push_back(0);
         refuses("a byte after the last record", extra);
         refuses("format 1", good().bytes(1));
-        refuses("format 6", good().bytes(6), "version");
+        refuses("format 7", good().bytes(7), "version");
         refuses("format 2 (passes without Cg digests, and the weaker kSamplesUV0)", good().bytes(2), "version");
         std::vector<uint8_t> magic = data;
         magic[0] = 'X';

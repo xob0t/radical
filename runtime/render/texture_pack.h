@@ -57,6 +57,10 @@
 #include "gfx/device.h"
 #include "render/texture_pack_manifest.h"
 
+namespace radical {
+class TextAsset;
+}
+
 namespace radical::render {
 class Texture;
 class Texture2D;
@@ -106,6 +110,15 @@ using Reread = std::function<bool(std::vector<uint8_t>& storage, const uint8_t*&
 // ImageConversion.LoadImage: true if `data` is one of the sources, after making `t` its stand-in.
 // False (t untouched) for other bytes, and for a source with no way to read it again.
 bool adopt(Texture2D* t, const uint8_t* data, size_t size, bool mark_non_readable, Reread reread = nullptr);
+// TextAsset.bytes handed out a copy of `text`'s bytes at `data`: a hint for adopt, which then needn't
+// look for the TextAsset by comparing every same-size one's bytes (render/texture_pack.cpp,
+// find_text_asset). Called on the main thread. A hint's TextAsset is used only once its own bytes are
+// known to be the source's (its XXH3-128 from format 6, compared whole before); a wrong one (the array
+// changed since, or collected and its memory reused) costs the full search.
+void note_text_asset_bytes(const void* data, size_t size, const TextAsset* text);
+// Tests: the TextAssets adopt and the fallback look among (in place of the assets loaded), and each one's
+// reread (null: not persistent). A null `reread` goes back to the assets loaded.
+void set_text_assets_for_tests(std::vector<const TextAsset*> loaded, std::function<Reread(const TextAsset*)> reread);
 bool is_stand_in(const Texture* t);
 // The stand-in's source decoded into it; from then on an ordinary texture.
 void materialize(Texture2D* t);
@@ -222,6 +235,11 @@ struct Snapshot {
     uint64_t main_yields = 0, main_dropped = 0, main_drains = 0, pool_resized = 0;
     // Time spent making texels (LZ4 decode, RGBA 4444 expansion), on the main thread and the worker.
     double main_decode_seconds = 0, worker_decode_seconds = 0;
+    // LoadImages of bytes of a source's size, hashed to see whether they are that source (adopt).
+    uint64_t source_hashes = 0;
+    // Their TextAssets: found by hint, by comparing bytes, hints whose TextAsset wasn't the source,
+    // LoadImages whose source's TextAsset was known already; and rereads dropped for giving other bytes.
+    uint64_t text_hints = 0, text_scans = 0, text_hints_wrong = 0, text_known = 0, reread_rejected = 0;
 };
 Snapshot snapshot();
 // Whether pages are being read ahead (a manifest with groups, and preload_bytes > 0).

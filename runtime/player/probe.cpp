@@ -7,6 +7,9 @@
 //   resources  Resources.Load(string, Type) of a TextAsset and an AudioClip from the data's
 //              Resources container; type filtering, case, identity, TextAsset.bytes/text,
 //              AudioClip.length, UnloadUnusedAssets + AsyncOperation.isDone
+//   audio      when a clip's data is read: AudioSource.clip doesn't read a streaming clip's bank header,
+//              its first Play (or AudioSource.time) does, once; a header that can't be read is read
+//              once, and the clip plays nothing (the AudioSource icalls, called directly)
 //   find       Object.FindObjectsByType for Camera, Transform, Behaviour, MonoBehaviour,
 //              GameObject; Resources.FindObjectsOfTypeAll when the build has it
 //   scene      level0 as managed code sees it: names, camera properties, transforms, the
@@ -47,6 +50,7 @@
 #include "assets/assets.h"
 #include "assets/scene.h"
 #include "assets/settings.h"
+#include "audio/audio.h"
 #include "core/log.h"
 #include "core/sha256.h"
 #include "gfx/device.h"
@@ -63,6 +67,7 @@
 #include "render/shader.h"
 #include "render/texture_pack.h"
 #include "render/objects.h"
+#include "scripting/icalls.h"
 #include "scripting/managed.h"
 
 namespace radical::player {
@@ -259,6 +264,110 @@ void probe_resources() {
                             "Resources.UnloadUnusedAssets");
     bool done = unbox<bool>(get(op, "get_isDone"));
     check(op && done, "Resources.UnloadUnusedAssets() -> %s, isDone %d", class_name(op).c_str(), done);
+}
+
+// audio: when a clip's data is read (radical#37's review). The bindings' icalls, called as the game's
+// code calls them, on clips made from the data's first Resources AudioClip that nothing has read.
+void probe_audio() {
+    const serialize::unity::ResourceManager* rm = assets::db().resource_manager();
+    serialize::SerializedFile* ggm = assets::db().file("globalgamemanagers");
+    AudioClip* data_clip = nullptr;
+    for (size_t i = 0; rm && i < rm->container.size() && !data_clip; i++) {
+        serialize::ObjectHandle h = assets::db().resolve(ggm, rm->container[i].object);
+        if (h && h.info->class_id == 83) data_clip = dynamic_cast<AudioClip*>(assets::load(h));
+    }
+    check(data_clip && !data_clip->resource.empty(), "the data's Resources have an AudioClip with a bank");
+    if (!data_clip || data_clip->resource.empty()) return;
+    auto icall = [](const char* name) -> void* {
+        const auto& all = icalls::all();
+        for (size_t i = 0; i < all.size(); i++)
+            if (all[i].name == name && all[i].kind == icalls::Kind::Implemented) return icalls::implementation(i);
+        return nullptr;
+    };
+    auto set_resource = reinterpret_cast<void (*)(intptr_t, intptr_t)>(
+        icall("UnityEngine.AudioSource::set_resource_Injected(System.IntPtr,System.IntPtr)"));
+    auto play = reinterpret_cast<void (*)(intptr_t, uint64_t)>(
+        icall("UnityEngine.AudioSource::PlayHelper_Injected(System.IntPtr,System.UInt64)"));
+    auto set_time = reinterpret_cast<void (*)(intptr_t, float)>(
+        icall("UnityEngine.AudioSource::set_time_Injected(System.IntPtr,System.Single)"));
+    auto stop = reinterpret_cast<void (*)(intptr_t, bool)>(icall("UnityEngine.AudioSource::Stop_Injected(System.IntPtr,System.Boolean)"));
+    auto is_playing = reinterpret_cast<bool (*)(intptr_t)>(icall("UnityEngine.AudioSource::get_isPlaying_Injected(System.IntPtr)"));
+    check(set_resource && play && set_time && stop && is_playing, "the AudioSource icalls are bound");
+    if (!set_resource || !play || !set_time || !stop || !is_playing) return;
+    if (!audio::mixer()) {
+        check(false, "audio: a mixer (RADICAL_AUDIO=null gives one)");
+        return;
+    }
+    std::vector<std::unique_ptr<Object>> own;
+    // A streaming clip of the data clip's bank, read by nothing yet; `offset_by` moves its bank (1: no
+    // FSB5 header there).
+    auto streaming_clip = [&](const char* name, uint64_t offset_by) {
+        // Kept for the run: the audio engine keys what it read by the clip's address.
+        auto* c = new AudioClip();
+        c->name = name;
+        c->load_type = 2;  // Streaming
+        c->channels = data_clip->channels;
+        c->frequency = data_clip->frequency;
+        c->length = data_clip->length;
+        c->resource = data_clip->resource;
+        c->resource.offset += offset_by;
+        return c;
+    };
+    auto source = [&] {
+        auto* s = new audio::AudioSourceComponent();
+        own.emplace_back(s);
+        return s;
+    };
+    auto ptr = [](Object* o) { return intptr_t(o); };
+    AudioClip *a = streaming_clip("probe clip A", 0), *b = streaming_clip("probe clip B", 0),
+              *bad = streaming_clip("probe clip with no bank", 1), *timed = streaming_clip("probe clip C", 0);
+    audio::AudioSourceComponent *s = source(), *t = source(), *u = source();
+
+    uint64_t reads = audio::clip_audio_reads();
+    set_resource(ptr(s), ptr(a));
+    check(!audio::clip_audio_read(a) && audio::clip_audio_reads() == reads,
+          "AudioSource.clip = a streaming clip: its bank header isn't read");
+    play(ptr(s), 0);
+    check(audio::clip_audio_read(a) && audio::clip_audio_reads() == reads + 1 && is_playing(ptr(s)),
+          "its first Play reads it (once) and plays");
+    stop(ptr(s), true);
+    play(ptr(s), 0);
+    check(audio::clip_audio_reads() == reads + 1 && is_playing(ptr(s)), "Stop, then Play again: not read again, and plays");
+    set_resource(ptr(s), ptr(b));
+    check(!is_playing(ptr(s)) && !audio::clip_audio_read(b) && audio::clip_audio_reads() == reads + 1,
+          "another clip assigned while it plays: the source stops (as Unity's does), and the new clip isn't read");
+    play(ptr(s), 0);
+    check(audio::clip_audio_read(b) && is_playing(ptr(s)), "Play: the new clip is read and plays");
+    set_resource(ptr(s), ptr(a));
+    play(ptr(s), 0);
+    check(audio::clip_audio_reads() == reads + 2 && is_playing(ptr(s)), "the first clip again: read already, not again");
+    stop(ptr(s), true);
+    set_resource(ptr(s), 0);
+    play(ptr(s), 0);
+    check(!is_playing(ptr(s)), "AudioSource.clip = null: Play plays nothing");
+
+    reads = audio::clip_audio_reads();
+    set_resource(ptr(t), ptr(bad));
+    play(ptr(t), 0);
+    check(audio::clip_audio_read(bad) && audio::clip_audio_reads() == reads + 1 && !is_playing(ptr(t)),
+          "a clip whose bank header can't be read: its Play reads it once, logs the error, and plays nothing");
+    play(ptr(t), 0);
+    set_resource(ptr(t), ptr(a));
+    set_resource(ptr(t), ptr(bad));
+    play(ptr(t), 0);
+    check(audio::clip_audio_reads() == reads + 1 && !is_playing(ptr(t)),
+          "its later Plays, on that source or after the clip is assigned again, don't read it again (the failure is kept)");
+
+    reads = audio::clip_audio_reads();
+    set_resource(ptr(u), ptr(timed));
+    set_time(ptr(u), 0.5f);
+    check(audio::clip_audio_read(timed) && audio::clip_audio_reads() == reads + 1 && !is_playing(ptr(u)),
+          "AudioSource.time set on a clip not yet read: it is read then (its rate converts the time), and nothing plays");
+    play(ptr(u), 0);
+    check(audio::clip_audio_reads() == reads + 1 && is_playing(ptr(u)), "and Play plays it, without reading it again");
+    stop(ptr(u), true);
+    for (auto* x : {s, t, u}) stop(ptr(x), true);
+    audio::mixer()->collect();
 }
 
 void probe_find() {
@@ -1186,7 +1295,7 @@ void probe_texture_pack_synthetic();
 
 int run_probes(const std::string& names) {
     const std::pair<const char*, std::function<void()>> all[] = {
-        {"scene", probe_scene}, {"find", probe_find}, {"resources", probe_resources},
+        {"scene", probe_scene}, {"find", probe_find}, {"resources", probe_resources}, {"audio", probe_audio},
         {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input},
         {"testcalls", probe_testcalls}, {"mesh", probe_mesh}, {"batching", probe_batching}, {"png", probe_png},
         {"texture-pack", probe_texture_pack}, {"texture-pack-synthetic", probe_texture_pack_synthetic},

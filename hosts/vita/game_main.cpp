@@ -70,6 +70,7 @@
 #include "assets/settings.h"
 #include "core/log.h"
 #include "core/platform.h"
+#include "core/profile.h"
 #include "gfx/gxm/gxm.h"
 #include "player/player.h"
 #include "player/report.h"
@@ -717,6 +718,7 @@ int run_game() {
          g_config.title_id.c_str(), g_config.title.c_str(), platform::process_age_ms());
     RLOG("host", "data %s; schemas %s; frames %d", g_config.data.c_str(), g_config.schemas.c_str(), g_config.frames);
     for (const std::string& e : g_config.env) RLOG("host", "env %s", e.c_str());
+    profile::set_main_thread();
     set_clocks();
     log_memory("start");
     if (g_config.data.empty()) {
@@ -735,7 +737,12 @@ int run_game() {
 
     // The game data: settings now, scenes and assets once managed code is up.
     double t0 = platform::now();
-    if (!assets::open(g_config.data, g_config.schemas)) {
+    bool opened;
+    {
+        profile::Scope timed(profile::counter("host: asset database open"));
+        opened = assets::open(g_config.data, g_config.schemas);
+    }
+    if (!opened) {
         RERROR("host", "game data not readable at %s (stage it with the game port's tool)", g_config.data.c_str());
         return 1;
     }
@@ -750,7 +757,12 @@ int run_game() {
 
     icalls::set_phase("il2cpp_init");
     t0 = platform::now();
-    if (!il2cpp::il2cpp_init("IL2CPP Root Domain")) {
+    bool inited;
+    {
+        profile::Scope timed(profile::counter("host: il2cpp_init"));
+        inited = il2cpp::il2cpp_init("IL2CPP Root Domain");
+    }
+    if (!inited) {
         RERROR("host", "il2cpp_init failed");
         return 1;
     }
@@ -760,9 +772,13 @@ int run_game() {
     start_resume_watch();
     il2cpp::il2cpp_set_config("app0:/eboot.bin");
     log_memory("il2cpp_init");
-    if (!managed::init()) return 1;
-    if (!icalls::bind_all()) {
-        RERROR("host", "no engine icalls found");
+    bool bound;
+    {
+        profile::Scope timed(profile::counter("host: managed init and icall binding"));
+        bound = managed::init() && icalls::bind_all();
+    }
+    if (!bound) {
+        RERROR("host", "managed init or icall binding failed (or no engine icalls found)");
         return 1;
     }
 
@@ -802,11 +818,19 @@ int run_game() {
     player::state.screen_height = 544;
 
     // The texture pack, before the first scene loads.
-    if (!open_texture_pack()) return 1;
+    bool pack_ok;
+    {
+        profile::Scope timed(profile::counter("host: texture pack open"));
+        pack_ok = open_texture_pack();
+    }
+    if (!pack_ok) return 1;
     log_memory("texture pack");
     add_heap_columns();
 
-    player::engine_managed_init();
+    {
+        profile::Scope timed(profile::counter("host: engine init"));
+        player::engine_managed_init();
+    }
     log_memory("engine init");
 
     player::Options options;
