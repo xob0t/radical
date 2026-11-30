@@ -207,14 +207,48 @@ RADICAL_ICALL("UnityEngine.Input::CheckDisabled()", bool, input_check_disabled, 
     return false;  // the legacy Input manager is on (activeInputHandler: old or both)
 }
 
-RADICAL_ICALL("UnityEngine.Input::GetTouchSupportedInternal()", bool, input_get_touch_supported, ()) { return false; }
+RADICAL_ICALL("UnityEngine.Input::GetTouchSupportedInternal()", bool, input_get_touch_supported, ()) {
+    return input::touch_supported();
+}
 
-RADICAL_ICALL("UnityEngine.Input::get_touchCount()", int32_t, input_get_touch_count, ()) { return 0; }
+RADICAL_ICALL("UnityEngine.Input::get_touchCount()", int32_t, input_get_touch_count, ()) { return input::touch_count(); }
 
 RADICAL_ICALL("UnityEngine.Input::GetTouch_Injected(System.Int32,UnityEngine.Touch&)", void, input_get_touch,
               (int32_t index, void* ret)) {
-    // No touches: Unity throws for any index; the struct (Touch, 68 bytes) is left zeroed.
-    std::memset(ret, 0, 68);
+    // UnityEngine.Touch, 68 bytes: m_FingerId, m_Position, m_RawPosition, m_PositionDelta,
+    // m_TimeDelta, m_TapCount, m_Phase, m_Type, m_Pressure, m_maximumPossiblePressure,
+    // m_Radius, m_RadiusVariance, m_AltitudeAngle, m_AzimuthAngle.
+    struct UnityTouch {
+        int32_t finger_id;
+        Vector2 position, raw_position, delta;
+        float time_delta;
+        int32_t tap_count, phase, type;
+        float pressure, max_pressure, radius, radius_variance, altitude, azimuth;
+    };
+    static_assert(sizeof(UnityTouch) == 68, "UnityEngine.Touch is 68 bytes");
+    UnityTouch u;
+    std::memset(&u, 0, sizeof u);
+    input::Touch t;
+    if (!input::get_touch(index, t)) {
+        // Unity throws ArgumentException ("Index out of bounds."); here it reads as zeros.
+        static bool warned = false;
+        if (!warned) RWARN("input", "Input.GetTouch(%d) with %d touches: index out of bounds", index, input::touch_count());
+        warned = true;
+        std::memcpy(ret, &u, sizeof u);
+        return;
+    }
+    u.finger_id = t.finger_id;
+    u.position = {t.x, t.y};
+    u.raw_position = {t.raw_x, t.raw_y};
+    u.delta = {t.dx, t.dy};
+    u.time_delta = t.dt;
+    u.tap_count = t.tap_count;
+    u.phase = int32_t(t.phase);
+    u.type = 0;  // TouchType.Direct
+    u.pressure = 1;  // no pressure sensing: Unity reports 1
+    u.max_pressure = 1;
+    u.altitude = 1.5707964f;  // perpendicular, as Unity reports for touch screens
+    std::memcpy(ret, &u, sizeof u);
 }
 
 RADICAL_ICALL("UnityEngine.Input::GetLastPenContactEvent_Injected(UnityEngine.PenData&)", void, input_get_pen,

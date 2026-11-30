@@ -9,6 +9,11 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
+if(VITA)
+  # newlib hides POSIX and GNU declarations (fseeko, strnlen) under strict -std=c++17.
+  add_compile_definitions(_GNU_SOURCE)
+endif()
+
 # The serialized-file loader and its dump tool. Kept in its own file so it can grow on its own.
 include(runtime/serialize/serialize.cmake OPTIONAL)
 
@@ -20,7 +25,6 @@ add_library(radical_runtime OBJECT
   runtime/scripting/il2cpp_api.cpp
   runtime/scripting/managed.cpp
   runtime/scripting/icalls.cpp
-  runtime/scripting/trace.cpp
   runtime/player/player.cpp
   runtime/player/report.cpp
   runtime/player/test_calls.cpp
@@ -34,7 +38,11 @@ add_library(radical_runtime OBJECT
 )
 if(WIN32)
   # Win64-only: the icall thunks (x86-64 machine code and SEH-annotated asm).
-  target_sources(radical_runtime PRIVATE runtime/scripting/stubs_win64.cpp)
+  # trace.cpp reads the thunks' saved Win64 argument registers, so it is Win64-only too.
+  target_sources(radical_runtime PRIVATE runtime/scripting/stubs_win64.cpp runtime/scripting/trace.cpp
+                 runtime/core/platform_win32.cpp)
+elseif(VITA)
+  target_sources(radical_runtime PRIVATE runtime/core/platform_vita.cpp runtime/scripting/stubs_generic.cpp)
 endif()
 target_include_directories(radical_runtime PUBLIC runtime)
 if(WIN32)
@@ -56,4 +64,7 @@ if(WIN32)
   target_link_options(radical PRIVATE -static -municode)
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
+elseif(VITA)
+  # The Vita host (vitasdk's toolchain file sets VITA): engine probes through the GXM backend.
+  include(hosts/vita/vita.cmake)
 endif()

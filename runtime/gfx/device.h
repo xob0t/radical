@@ -1,8 +1,10 @@
 // The portable graphics device: what runtime/render needs from a GPU API, and no more.
 //
-// Sized for D3D11 (gfx/d3d11) and later sceGxm. Programs are opaque platform blobs (DXBC on
-// PC, GXP on the Vita) that the renderer binds through the binding tables the game's own
-// shader data carries, so the device never sees Unity concepts above "slot n of stage s".
+// Backends: D3D11 (gfx/d3d11) on PC and sceGxm (gfx/gxm) on the Vita. Programs are opaque
+// platform blobs (DXBC on PC, GXP on the Vita) that the renderer binds through the binding
+// tables the game's own shader data carries, so the device never sees Unity concepts above
+// "slot n of stage s". A backend whose programs bind by name (GXP) is told the names behind
+// the slots when the program is made (ProgramLayout).
 // Pipeline state uses Unity's own ShaderLab enum values (BlendMode, BlendOp, CompareFunction,
 // CullMode, ColorWriteMask), so pass state goes through untranslated.
 //
@@ -17,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace radical::gfx {
@@ -44,6 +47,7 @@ enum class Format : uint8_t {
     BC4,
     BC5,
     BC7,
+    RGBA4,       // 16-bit, R in the low nibble (GXM U4U4U4U4_ABGR); not on D3D11
 };
 size_t format_bytes(Format f);  // bytes per pixel, or per 4x4 block for block formats
 bool is_depth(Format f);
@@ -117,6 +121,26 @@ enum SystemValueBits : uint32_t {
     kReadsInstanceId = 2,   // SV_InstanceID
     kReadsPrimitiveId = 4,  // SV_PrimitiveID
     kReadsOtherSystemValue = 8,  // any other the GPU generates (not position, face, sample, ...)
+};
+
+// The renderer's binding model for one program, by name: each constant-buffer member's slot,
+// byte offset and size, and each texture's slot (and its sampler's). Built from the game's own
+// reflection data (render/shader.cpp). D3D11 binds by register and ignores it; sceGxm maps its
+// GXP parameters onto it by name.
+struct ProgramLayout {
+    struct Constant {
+        std::string name;
+        int slot = 0;
+        int offset = 0;  // bytes into the slot's buffer
+        int bytes = 0;   // bytes the renderer writes there
+    };
+    struct TextureSlot {
+        std::string name;
+        int slot = 0;
+        int sampler_slot = -1;  // -1: the texture's own slot
+    };
+    std::vector<Constant> constants;
+    std::vector<TextureSlot> textures;
 };
 
 class Program {
@@ -215,8 +239,10 @@ public:
     // sceGxm: notifications.)
     virtual uint64_t insert_fence() = 0;
     virtual bool fence_done(uint64_t fence) = 0;
-    // A platform program blob (DXBC for D3D11). Null if the device rejects it.
-    virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size) = 0;
+    // A platform program blob (DXBC for D3D11, GXP for sceGxm) and the names behind its slots
+    // (may be null for programs that bind nothing by name). Null if the device rejects it.
+    virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size,
+                                                    const ProgramLayout* layout = nullptr) = 0;
 
     // --- state ---
     // color and depth may each be null. Both null: the window's back buffer and its depth.
@@ -267,7 +293,8 @@ void set_window_title(const char* title);
 // The device if it was created already; never creates it.
 Device* existing_device();
 // RADICAL_WINDOW: "normal" (shown and activated), "noactivate" (shown behind other windows,
-// never focused) or "hidden" (never shown; rendering and readback still work).
+// never focused) or "hidden" (never shown; rendering and readback still work). Always "normal"
+// on the Vita, whose display is always shown.
 const char* window_mode();
 // The native window (an HWND on Windows); null before the device exists.
 void* native_window();

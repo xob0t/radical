@@ -53,7 +53,7 @@ DXGI_FORMAT dxgi_format(Format f) {
         case Format::BC4: return DXGI_FORMAT_BC4_UNORM;
         case Format::BC5: return DXGI_FORMAT_BC5_UNORM;
         case Format::BC7: return DXGI_FORMAT_BC7_UNORM;
-        case Format::Unknown: break;
+        case Format::RGBA4: case Format::Unknown: break;  // RGBA4: sceGxm only
     }
     return DXGI_FORMAT_UNKNOWN;
 }
@@ -270,7 +270,7 @@ public:
     bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
     uint64_t insert_fence() override;
     bool fence_done(uint64_t fence) override;
-    std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size) override;
+    std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
     void target_size(int& width, int& height) const override;
@@ -651,7 +651,7 @@ bool D3D11Device::fence_done(uint64_t fence) {
     return fence <= done_fence_;
 }
 
-std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* blob, size_t size) {
+std::unique_ptr<Program> D3D11Device::create_program(Stage stage, const void* blob, size_t size, const ProgramLayout*) {
     auto p = std::make_unique<D3DProgram>();
     p->stage = stage;
     HRESULT hr;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <strings.h>
 #include <vector>
 
 namespace radical::render {
@@ -234,6 +235,40 @@ bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, i
         if (use_at[size_t(i)] != use_at[size_t(i) - 1] + 1) return false;
     if (uses[3].ops[0].index[0] != temp) return false;
     return true;
+}
+
+}  // namespace radical::render
+
+namespace radical::render {
+
+int dxbc_input_register(const uint8_t* blob, size_t size, const char* semantic, int index) {
+    if (!blob || size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return -1;
+    uint32_t chunks = 0;
+    std::memcpy(&chunks, blob + 28, 4);
+    for (uint32_t c = 0; c < chunks && 32 + size_t(c) * 4 + 4 <= size; c++) {
+        uint32_t off = 0;
+        std::memcpy(&off, blob + 32 + c * 4, 4);
+        if (size_t(off) + 12 > size || std::memcmp(blob + off, "ISGN", 4) != 0) continue;
+        const uint8_t* data = blob + off + 8;
+        uint32_t chunk_size = 0, count = 0;
+        std::memcpy(&chunk_size, blob + off + 4, 4);
+        if (size_t(off) + 8 + chunk_size > size) return -1;
+        std::memcpy(&count, data, 4);
+        for (uint32_t i = 0; i < count && 8 + size_t(i + 1) * 24 <= chunk_size; i++) {
+            const uint8_t* e = data + 8 + i * 24;
+            uint32_t name_off, sem_index, sysval, reg;
+            std::memcpy(&name_off, e, 4);
+            std::memcpy(&sem_index, e + 4, 4);
+            std::memcpy(&sysval, e + 8, 4);
+            std::memcpy(&reg, e + 16, 4);
+            if (sysval != 0 || name_off >= chunk_size || int(sem_index) != index) continue;
+            const char* name = reinterpret_cast<const char*>(data + name_off);
+            size_t room = chunk_size - name_off, n = std::strlen(semantic);
+            if (room <= n || strncasecmp(name, semantic, n) != 0 || name[n] != 0) continue;
+            return int(reg);
+        }
+    }
+    return -1;
 }
 
 }  // namespace radical::render

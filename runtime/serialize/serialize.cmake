@@ -15,8 +15,14 @@ add_library(radical_serialize STATIC
   runtime/serialize/asset_db.cpp
   runtime/serialize/bundle.cpp
 )
+if(VITA)
+  target_sources(radical_serialize PRIVATE runtime/serialize/io_vita.cpp)  # sceIo
+endif()
 target_include_directories(radical_serialize PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
 target_compile_options(radical_serialize PRIVATE -Wall -Wextra)
+if(VITA)
+  return()  # radical-dump is a PC tool
+endif()
 
 add_executable(radical-dump
   hosts/dump/main.cpp

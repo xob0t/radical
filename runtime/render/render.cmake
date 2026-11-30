@@ -29,6 +29,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/material.cpp
   runtime/render/mesh.cpp
   runtime/render/probe.cpp
+  runtime/render/program_source.cpp
   runtime/render/properties.cpp
   runtime/render/renderer.cpp
   runtime/render/shader.cpp
@@ -47,4 +48,10 @@ set_source_files_properties(runtime/render/renderer.cpp PROPERTIES COMPILE_OPTIO
 if(WIN32)
   target_sources(radical_runtime PRIVATE runtime/gfx/d3d11/device_d3d11.cpp)
   target_link_libraries(radical_runtime PUBLIC d3d11 dxgi)
+elseif(VITA)
+  target_sources(radical_runtime PRIVATE
+    runtime/gfx/gxm/device_gxm.cpp
+    runtime/gfx/gxm/shader_compiler.cpp
+    runtime/render/vita_programs.cpp
+  )
 endif()

@@ -23,4 +23,8 @@ namespace radical::render {
 // row 0 0 0 1) each coordinate is round(round(p * s) + t) whether mad is fused or not.
 bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, int cb_slot, int cb_reg);
 
+// The input register of a vertex program's attribute (semantic name, case-insensitive, and
+// index) from its input signature; -1 if it has none.
+int dxbc_input_register(const uint8_t* dxbc, size_t size, const char* semantic, int index);
+
 }  // namespace radical::render

@@ -1,0 +1,49 @@
+// What the engine needs from the operating system besides files, graphics, audio and input:
+// clocks, sleeping, the process's memory figures and the display. One implementation per
+// platform: platform_win32.cpp (PC) and platform_vita.cpp (sceKernel, vitasdk).
+//
+// Threads are std::thread everywhere. On the Vita, vitasdk's libstdc++ runs them on its
+// pthreads, whose default stack is tiny, so the Vita host raises every new thread's stack to
+// a safe minimum (hosts/vita, a link-time wrap of sceKernelCreateThread).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace radical::platform {
+
+// Monotonic seconds since the first call in the process (the first call returns about 0).
+double now();
+// Milliseconds since the process was created (before the first now()); -1 if unknown.
+double process_age_ms();
+// Sleeps until now() reaches `deadline`, to within about 0.1 ms on PC (a coarse sleep, then a
+// spin). Returns at once when the deadline has passed.
+void sleep_until(double deadline);
+// Waits up to `ms` milliseconds for window or system events (PC: window messages arriving).
+void wait_for_events(int ms);
+
+// Process memory, for the stats log. A figure is negative when the platform can't read it.
+struct ProcessMemory {
+    int64_t private_bytes = -1;  // PC: private commit; Vita: the C heap's arena (newlib)
+    int64_t working_set = -1;    // PC: resident pages; Vita: what is allocated in that arena
+};
+ProcessMemory process_memory();
+// What a failed read means, for one warning in the log (empty if nothing failed).
+std::string process_memory_error();
+
+// Creates one directory (its parent must exist). False if it doesn't exist afterwards.
+bool make_dir(const std::string& path);
+
+struct DisplayMode {
+    int width = 0, height = 0;
+    uint32_t hz = 0;
+};
+// The display's modes (any order, may repeat) and the current one. The Vita has one: 960x544.
+void display_modes(std::vector<DisplayMode>& modes, DisplayMode& current);
+// The largest client size a shown window can have on the desktop (the work area less the
+// window frame). False when there's no such limit.
+bool window_client_limit(int& max_w, int& max_h);
+
+}  // namespace radical::platform

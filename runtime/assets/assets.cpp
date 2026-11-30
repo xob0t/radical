@@ -22,7 +22,6 @@ Registry& registry() {
     return r;
 }
 
-ser::StdFileSystem g_fs;
 std::unique_ptr<ser::AssetDatabase> g_db;
 bool g_open = false;
 
@@ -134,7 +133,7 @@ void register_factory(ClassID id, Factory f) {
 
 bool open(const std::string& data_dir, const std::string& schema_dir) {
     if (g_open) return true;
-    g_db = std::make_unique<ser::AssetDatabase>(g_fs, data_dir, schema_dir);
+    g_db = std::make_unique<ser::AssetDatabase>(ser::default_file_system(), data_dir, schema_dir);
     size_t n = g_db->discover();
     size_t objects = 0;
     for (ser::SerializedFile* f : g_db->files()) objects += f->objects().size();
@@ -152,7 +151,7 @@ bool is_open() { return g_open; }
 ser::AssetDatabase& db() {
     if (!g_db) {
         RERROR("assets", "asset database used before open()");
-        g_db = std::make_unique<ser::AssetDatabase>(g_fs, std::string(), std::string());
+        g_db = std::make_unique<ser::AssetDatabase>(ser::default_file_system(), std::string(), std::string());
     }
     return *g_db;
 }
@@ -166,8 +165,9 @@ void adopt(ser::ObjectHandle h, Object* o) {
 
 Object* load(ser::ObjectHandle h) {
     if (!h) return nullptr;
-    if (!managed::classes.object) {
-        // Script and engine classes come from the managed runtime.
+    if (!managed::classes.object && il2cpp::il2cpp_domain_get) {
+        // Script and engine classes come from the managed runtime. (Without one at all, as in
+        // the Vita's engine-only probes, objects load without managed classes.)
         RERROR("assets", "load() before the managed runtime is up (%s path id %lld)", h.file->name().c_str(),
                (long long)h.info->path_id);
         return nullptr;

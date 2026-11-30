@@ -177,7 +177,7 @@ private:
 std::unique_ptr<Output> make_null_output() { return std::make_unique<NullOutput>(); }
 std::unique_ptr<Output> make_wav_output(const std::string& path) { return std::make_unique<WavOutput>(path); }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__vita__)
 std::unique_ptr<Output> make_device_output(bool) { return nullptr; }
 #endif
 

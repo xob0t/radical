@@ -18,8 +18,6 @@
 //
 // PNGs go to work/render/ (the run directory's ../render, or RADICAL_RENDER_PROBE_DIR): probe1-backbuffer, probe1-cam_rt,
 // probe1-rt128, probe2-crt-backbuffer, probe2-blitcopy.
-#include <windows.h>
-
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +27,7 @@
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "core/platform.h"
 #include "player/player.h"
 #include "player/report.h"
 #include "player/stats.h"
@@ -215,7 +214,7 @@ std::string out_dir() {
     // RADICAL_RENDER_PROBE_DIR, or <work>/render (the run directory is <work>/run).
     const char* env = std::getenv("RADICAL_RENDER_PROBE_DIR");
     std::string d = env ? env : "../render";
-    CreateDirectoryA(d.c_str(), nullptr);
+    platform::make_dir(d);
     return d + "/";
 }
 
@@ -400,8 +399,7 @@ void screenshots() {
     int f = frame_number();
     if (frames.empty() || std::find(frames.begin(), frames.end(), f) == frames.end() || !device()) return;
     // Reading back and encoding the PNGs is test tooling, not the frame's work.
-    LARGE_INTEGER t0, t1, freq;
-    QueryPerformanceCounter(&t0);
+    const double t0 = platform::now();
     int bw = 0, bh = 0;
     device()->backbuffer_size(bw, bh);
     std::string base = "shot-" + std::to_string(f);
@@ -410,9 +408,7 @@ void screenshots() {
     Il2CppClass* um = managed::find_class("Assembly-CSharp.dll", "com.twissgreen.unity", "UnityMain");
     if (um && managed::static_field(um, "cam_rt", &cam_rt) && cam_rt)
         if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(cam_rt))) save((base + "-cam_rt.png").c_str(), rt, rt->width, rt->height);
-    QueryPerformanceCounter(&t1);
-    QueryPerformanceFrequency(&freq);
-    player::stats::exclude(double(t1.QuadPart - t0.QuadPart) / double(freq.QuadPart));
+    player::stats::exclude(platform::now() - t0);
 }
 
 void probe_after_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks) {
