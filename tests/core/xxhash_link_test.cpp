@@ -1,0 +1,47 @@
+// Radical's xxHash beside another copy of xxhash.c (review of radical#37): libil2cpp builds one of its
+// own (il2cpp-vita/il2cpp.cmake), with XXH32, XXH64, XXH3_128bits and the rest as public names, and a
+// game's program links both. Radical's is built with XXH_NAMESPACE (runtime/render/render.cmake), so
+// its symbols are radical_XXH...: this program links every object of radical_xxhash and a plain
+// xxhash.c, and would fail to link with two definitions of each name otherwise. It then checks that
+// both give the same digests.
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <xxhash.h>  // the plain copy's names, as libil2cpp's code calls them
+
+#include "core/xxh3.h"
+
+namespace {
+
+int g_failed = 0, g_passed = 0;
+
+void expect(bool ok, const std::string& what) {
+    if (ok) {
+        g_passed++;
+    } else {
+        g_failed++;
+        std::printf("FAILED: %s\n", what.c_str());
+    }
+}
+
+}  // namespace
+
+int main() {
+    std::vector<uint8_t> data(5000);
+    for (size_t i = 0; i < data.size(); i++) data[i] = uint8_t(i * 131 + 7);
+    for (size_t size : {size_t(0), size_t(3), size_t(17), size_t(129), size_t(240), size_t(241), size_t(5000)}) {
+        uint8_t ours[16];
+        radical::xxh3_128(data.data(), size, ours);
+        XXH128_canonical_t plain;
+        XXH128_canonicalFromHash(&plain, XXH3_128bits(data.data(), size));
+        expect(std::memcmp(ours, plain.digest, 16) == 0, "XXH3-128 of " + std::to_string(size) + " bytes: Radical's and the plain copy's agree");
+    }
+    // The plain copy's other names are there to be called, as libil2cpp's are.
+    expect(XXH32("abc", 3, 0) == 0x32D153FFu, "the plain copy's XXH32(\"abc\")");
+    expect(XXH64("abc", 3, 0) == 0x44BC2CF5AD770999ull, "the plain copy's XXH64(\"abc\")");
+    std::printf("xxhash link: %d passed, %d failed\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}

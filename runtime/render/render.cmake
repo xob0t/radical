@@ -44,6 +44,10 @@ FetchContent_Declare(xxhash
 FetchContent_MakeAvailable(xxhash)
 add_library(radical_xxhash STATIC ${xxhash_SOURCE_DIR}/xxhash.c ${CMAKE_SOURCE_DIR}/runtime/core/xxh3.cpp)
 target_include_directories(radical_xxhash BEFORE PRIVATE ${xxhash_SOURCE_DIR})
+# Every public symbol prefixed (radical_XXH3_128bits, ...): libil2cpp builds an xxhash.c of its own
+# (il2cpp-vita/il2cpp.cmake), with the same names, and a program that links both would have two
+# definitions of each. tests/core/xxhash_link_test.cpp links the two.
+target_compile_definitions(radical_xxhash PRIVATE XXH_NAMESPACE=radical_)
 target_include_directories(radical_xxhash PUBLIC ${CMAKE_SOURCE_DIR}/runtime)
 target_link_libraries(radical_runtime PUBLIC radical_xxhash)
 
