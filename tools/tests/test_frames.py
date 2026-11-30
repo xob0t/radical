@@ -82,6 +82,24 @@ class FramesTest(unittest.TestCase):
         self.assertIn("| 1 / 4 (2.5 ms) | 3 (1 wasted) |", out)
         rc, out = self.run_main(HEADER + row(10, 5))
         self.assertNotIn("loading ahead", out)
+        self.assertNotIn("decoding", self.run_main(header + "".join(rows))[1])
+
+    def test_split_columns(self):
+        # Where the loads' time went (Radical's player/stats.h): reading, SHA-256 and decoding, per thread.
+        cols = ["tp_main_loads", "tp_preload_hits", "tp_preload_waits", "tp_main_load_ms", "tp_preload_wait_ms",
+                "tp_preload_queued", "tp_preloaded", "tp_preload_wasted", "tp_preload_cancelled", "tp_worker_ms",
+                "tp_prepared_mib", "tp_main_read_ms", "tp_main_hash_ms", "tp_main_decode_ms", "tp_worker_read_ms",
+                "tp_worker_hash_ms", "tp_worker_decode_ms"]
+        header = HEADER.replace("tp_from_source\t", "tp_from_source\t" + "\t".join(cols) + "\t")
+        rows = []
+        for i in range(20):
+            extra = [0] * 11 + ([1.0, 2.0, 3.0, 4.0, 5.0, 6.0] if i in (12, 13) else [0] * 6)
+            base = row(i, 10).rstrip("\n").split("\t")
+            rows.append("\t".join(base[:15] + [str(v) for v in extra] + base[15:]) + "\n")
+        rc, out = self.run_main(header + "".join(rows))
+        self.assertEqual(rc, 0)
+        self.assertIn("main thread 2 ms reading, 4 ms SHA-256, 6 ms decoding; worker 8 ms reading, 10 ms SHA-256, "
+                      "12 ms decoding", out)
 
     def test_range_without_frames(self):
         rc, out = self.run_main(HEADER + row(0, 5), "100-200")

@@ -52,6 +52,12 @@
 //   zero         a budget of 0 is a cache of no capacity, not no budget: draws still go to pages,
 //                and no page stays once nothing pending needs it;
 //   digest       a pack opened with the manifest's SHA-256 opens; with another, it doesn't.
+// And LZ4 pages (manifest format 5):
+//   lz4          every frame of every source drawn from LZ4 pages, read on the main thread and
+//                prepared on the worker, identical; the same pack as format 4 (uncompressed) still
+//                draws; a damaged LZ4 file, one cut short, a block whose digest matches but decodes
+//                to fewer bytes than the page's, and a malformed block whose digest matches are each
+//                refused, on the worker and on the main thread, and their draws decode.
 #include "player/probe_texture_pack.h"
 #include "player/player.h"
 
@@ -62,6 +68,8 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include <lz4.h>
 
 #include "core/log.h"
 #include "core/platform.h"
@@ -179,6 +187,14 @@ bool drawable_here(const char* shader) {
 }
 
 enum class PackKind { Good, Damaged, Undeclared, OtherCg };
+// What an LZ4 pack's source 0 page 0 is (the manifest's size and digest match the file unless said).
+enum class Lz4Damage {
+    None,
+    Flipped,    // a byte of the file flipped: its digest doesn't match
+    Truncated,  // the file cut by 7 bytes: its size doesn't match
+    Short,      // the block of the texels less their last 4 bytes: it decodes to too few
+    Malformed,  // the block cut by 7 bytes: it doesn't decode
+};
 
 // The sources, their pages and a manifest in `dir`. Damaged: source 0's page 0 gets a flipped byte
 // and its page 1 isn't written. Undeclared: no pass declarations. OtherCg: the declarations name the
@@ -187,8 +203,10 @@ enum class PackKind { Good, Damaged, Undeclared, OtherCg };
 // reads the other two ahead; without, it names none (and nothing is read ahead). version: the format
 // written (3 has no group count). overlapping (with groups): two groups per source that share its
 // page 1, "src<k>a" (pages 0 and 1) and "src<k>b" (pages 1 and 2).
+// codec: how the pages are stored (format 5 only); lz4_damage: what is wrong with an LZ4 pack's
+// source 0 page 0.
 bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint32_t version = tp::kManifestVersion,
-                bool overlapping = false) {
+                bool overlapping = false, tp::Codec codec = tp::kCodecNone, Lz4Damage lz4_damage = Lz4Damage::None) {
     RADICAL_MKDIR(dir.c_str());
     for (int s = 0; s < kSources; s++) {
         std::vector<uint8_t>& rgba = g_synth.rgba[s];
@@ -243,19 +261,41 @@ bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint
             }
             std::vector<uint8_t> page(cell.size() * 4);
             std::memcpy(page.data(), cell.data(), page.size());
+            // What is stored: the texels, or one LZ4 block of them.
+            std::vector<uint8_t> stored = page;
+            const bool first = s == 0 && p == 0;
+            if (codec == tp::kCodecLz4) {
+                const size_t n = first && lz4_damage == Lz4Damage::Short ? page.size() - 4 : page.size();
+                stored.assign(size_t(LZ4_compressBound(int(n))), 0);
+                const int got = LZ4_compress_default(reinterpret_cast<const char*>(page.data()), reinterpret_cast<char*>(stored.data()),
+                                                     int(n), int(stored.size()));
+                if (got <= 0) return false;
+                stored.resize(size_t(got));
+                if (first && lz4_damage == Lz4Damage::Malformed) stored.resize(stored.size() - 7);
+            }
             uint8_t digest[32];
-            sha256(page.data(), page.size(), digest);
+            sha256(stored.data(), stored.size(), digest);
             char name[32];
             std::snprintf(name, sizeof name, "s%dp%d.bin", s, p);
-            std::vector<uint8_t> file = page;
-            if (kind == PackKind::Damaged && s == 0 && p == 0) file[100] ^= 0x40;
+            std::vector<uint8_t> file = stored;
+            if (kind == PackKind::Damaged && first) file[100] ^= 0x40;
+            if (first && lz4_damage == Lz4Damage::Flipped) file[file.size() / 2] ^= 0x40;
+            if (first && lz4_damage == Lz4Damage::Truncated) file.resize(file.size() - 7);
             if (!(kind == PackKind::Damaged && s == 0 && p == 1) && !write_file(dir + "/" + name, file)) return false;
             put(pages, std::strlen(name), 2);
             pages.insert(pages.end(), name, name + std::strlen(name));
             put(pages, side, 2);
             put(pages, side, 2);
-            put(pages, tp::kRGBA8, 4);
-            put(pages, page.size(), 4);
+            if (version >= 5) {
+                put(pages, tp::kRGBA8, 1);
+                put(pages, codec, 1);
+                put(pages, 0, 2);
+                put(pages, page.size(), 4);
+                put(pages, stored.size(), 4);
+            } else {
+                put(pages, tp::kRGBA8, 4);
+                put(pages, page.size(), 4);
+            }
             pages.insert(pages.end(), digest, digest + 32);
         }
     for (int s = 0; s < kSources; s++) {
@@ -1318,8 +1358,9 @@ bool write_cap_manifest(const std::string& path, int source_side, int page_side)
     man.insert(man.end(), name.begin(), name.end());
     put(man, uint32_t(page_side), 2);
     put(man, uint32_t(page_side), 2);
-    put(man, tp::kRGBA8, 4);
+    put(man, tp::kRGBA8, 4);  // format 5: the format, kCodecNone and two zeros
     put(man, uint64_t(page_side) * uint64_t(page_side) * 4, 4);
+    put(man, uint64_t(page_side) * uint64_t(page_side) * 4, 4);  // stored
     for (int i = 0; i < 32; i++) man.push_back(0);
     put(man, 1, 8);
     for (int i = 0; i < 32; i++) man.push_back(0);
@@ -1686,6 +1727,108 @@ void case_preload(const std::string& root) {
     }
 }
 
+// LZ4 pages (manifest format 5): read on the main thread and prepared on the worker, the very
+// texels; damage refused on both, before or by the decode.
+void case_lz4(const std::string& root) {
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    const std::string good = root + "/lz4", v4 = root + "/lz4-format4";
+    if (!write_pack(good, PackKind::Good, true, tp::kManifestVersion, false, tp::kCodecLz4) || !write_pack(v4, PackKind::Good, true, 4)) {
+        check(false, "lz4: the LZ4 pack and the format 4 pack are written");
+        return;
+    }
+    // Every frame of every source, one frame a draw (a trim between, as the player's frame end).
+    auto draw_all = [&](const std::string& what, int& to_page, int& draws) {
+        Owned own;
+        to_page = draws = 0;
+        for (int k = 0; k < kSources; k++)
+            for (int f = 0; f < kFrameCount; f++) {
+                Texture2D *s = stand_in(own, k, 0), *r = decoded(own, k, 0);
+                const FrameAt& fr = kFrames[f];
+                Mesh* q = fr.border ? frame_quad(own, f, 3, 3)
+                                    : quad(own, 3, 3, float(fr.w - 1), float(fr.h - 1), fr.x + 0.5, fr.x + fr.w - 0.5, fr.y + 0.5,
+                                           fr.y + fr.h - 0.5);
+                const uint64_t red = redirected();
+                const auto got = draw_now({{q, material(own, s)}});
+                to_page += redirected() == red + 1;
+                draws++;
+                expect_same("lz4: " + what + ", source " + z(uint64_t(k)) + " frame " + z(uint64_t(f)), got,
+                            draw_now({{q, material(own, r)}}));
+                tp::trim();
+                tp::preload_settle(5);
+            }
+    };
+    int to_page = 0, draws = 0;
+    if (tp::open(good + "/manifest.bin", tp::kNoBudget)) {
+        draw_all("an LZ4 pack", to_page, draws);
+        const tp::Snapshot a = tp::snapshot();
+        check(to_page == draws && a.bad == 0 && a.main_loads >= 1 && a.preload_hits >= 1 && a.main_loads + a.preload_hits == a.loads &&
+                  a.preload_failed == 0,
+              "lz4: every draw went to its LZ4 page (" + z(uint64_t(to_page)) + " of " + z(uint64_t(draws)) + "), " +
+                  z(a.main_loads) + " decoded on the main thread and " + z(a.preload_hits) + " on the worker, none unusable");
+        check(a.main_decode_seconds > 0 && a.worker_decode_seconds > 0 && a.main_buffers_peak >= 32 * 32 * 4,
+              "lz4: decoding was timed on both threads, and the main thread's buffers counted (" + z(a.main_buffers_peak) +
+                  " bytes at most)");
+        tp::log_run_end();
+    } else {
+        check(false, "lz4: the LZ4 pack opens");
+    }
+    if (tp::open(v4 + "/manifest.bin", tp::kNoBudget)) {
+        draw_all("the same pack as format 4", to_page, draws);
+        check(to_page == draws && tp::manifest().version == 4 && tp::snapshot().bad == 0,
+              "lz4: a format 4 pack (uncompressed, no codecs) still opens and draws from its pages (" + z(uint64_t(to_page)) +
+                  " of " + z(uint64_t(draws)) + ")");
+        tp::log_run_end();
+    }
+    // Damage in source 0's page 0. Each pack is drawn twice: once with the page read on the worker
+    // (a draw from page 1 queues the group), once on the main thread (no loading ahead).
+    struct Bad {
+        Lz4Damage d;
+        const char* name;
+        const char* what;
+    };
+    const Bad bads[] = {{Lz4Damage::Flipped, "lz4-flipped", "a flipped byte in the LZ4 file"},
+                        {Lz4Damage::Truncated, "lz4-truncated", "the LZ4 file cut short"},
+                        {Lz4Damage::Short, "lz4-short", "a block (its digest declared) of 4 bytes fewer than the page"},
+                        {Lz4Damage::Malformed, "lz4-malformed", "a malformed block (its digest declared)"}};
+    for (const Bad& b : bads) {
+        const std::string dir = root + "/" + b.name;
+        if (!write_pack(dir, PackKind::Good, true, tp::kManifestVersion, false, tp::kCodecLz4, b.d)) {
+            check(false, std::string("lz4: the pack with ") + b.what + " is written");
+            continue;
+        }
+        for (int ahead = 1; ahead >= 0; ahead--) {
+            tp::OpenOptions o;
+            o.preload_bytes = ahead ? tp::kDefaultPreloadBytes : 0;
+            if (!tp::open(dir + "/manifest.bin", tp::kNoBudget, o)) {
+                check(false, std::string("lz4: the pack with ") + b.what + " opens");
+                continue;
+            }
+            Owned own;
+            if (ahead) {
+                // Page 1 (frame 2) first: the group queues pages 0 and 2 for the worker.
+                Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0);
+                Mesh* q = frame_quad(own, 2, 3, 3);
+                expect_same(std::string("lz4: ") + b.what + ": a draw from page 1", draw_now({{q, material(own, s)}}),
+                            draw_now({{q, material(own, r)}}));
+                tp::trim();
+                tp::preload_settle(5);
+            }
+            Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0);
+            Mesh* q = frame_quad(own, 0, 3, 3);
+            const uint64_t red = redirected(), dec = outcome(tp::Outcome::DecodedPage);
+            expect_same(std::string("lz4: ") + b.what + (ahead ? ", read ahead" : ", read on the main thread"),
+                        draw_now({{q, material(own, s)}}), draw_now({{q, material(own, r)}}));
+            const tp::Snapshot a = tp::snapshot();
+            check(redirected() == red && outcome(tp::Outcome::DecodedPage) == dec + 1 && tp::page_state(0).bad && !tp::is_stand_in(s) &&
+                      (!ahead || (a.preload_failed == 1 && a.preload_hits == 0)),
+                  std::string("lz4: ") + b.what + ": refused" + (ahead ? " on the worker (" + z(a.preload_failed) + " failed there) and" : "") +
+                      " on the main thread, for good, and its draw decoded its source");
+            tp::log_run_end();
+        }
+    }
+    tp::close();
+}
+
 void texture_pack_synthetic(const std::string& dir_in, const std::string& cases, const ProbeCheck& check_fn, const ProbeInfo& info_fn) {
     g_check = check_fn;
     g_info = info_fn;
@@ -1773,6 +1916,7 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
     }
     if (want("digest")) case_digest(dir);
     if (want("preload")) case_preload(dir_in);
+    if (want("lz4")) case_lz4(dir_in);
     if (want("reclaim")) {
         case_reclaim(dir);
         tp::log_run_end();

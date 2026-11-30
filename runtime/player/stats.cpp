@@ -42,7 +42,8 @@ const char* const kColumns[] = {"frame", "work_ms", "trim_ms", "draw_mesh", "dev
                                 "tp_wait_ms", "tp_redirected", "tp_from_source", "tp_main_loads", "tp_preload_hits",
                                 "tp_preload_waits", "tp_main_load_ms", "tp_preload_wait_ms", "tp_preload_queued",
                                 "tp_preloaded", "tp_preload_wasted", "tp_preload_cancelled", "tp_worker_ms",
-                                "tp_prepared_mib", "host_ms"};
+                                "tp_prepared_mib", "tp_main_read_ms", "tp_main_hash_ms", "tp_main_decode_ms",
+                                "tp_worker_read_ms", "tp_worker_hash_ms", "tp_worker_decode_ms", "host_ms"};
 constexpr size_t kBaseColumns = sizeof kColumns / sizeof kColumns[0];
 std::string g_frames_path;
 std::vector<std::string> g_host_names;
@@ -294,7 +295,10 @@ void frame_end(int frame, double work_seconds) {
                              float(tp.main_load_seconds * 1000), float(tp.preload_wait_seconds * 1000),
                              float(tp.preload_queued), float(tp.preloaded), float(tp.preload_wasted),
                              float(tp.preload_cancelled), float(tp.worker_seconds * 1000),
-                             float(mib(double(tp.prepared_bytes))), 0.0f};
+                             float(mib(double(tp.prepared_bytes))), float(tp.main_read_seconds * 1000),
+                             float(tp.main_hash_seconds * 1000), float(tp.main_decode_seconds * 1000),
+                             float(tp.worker_read_seconds * 1000), float(tp.worker_hash_seconds * 1000),
+                             float(tp.worker_decode_seconds * 1000), 0.0f};
         static_assert(sizeof row / sizeof row[0] == kBaseColumns, "a value for every column");
         record(row, kBaseColumns);
         g_trim_seconds = 0;

@@ -3,12 +3,14 @@
 // game port declares may draw from pages. Pure parsing, no engine state, so it is unit-tested on its
 // own (tests/core/texture_pack_manifest_test.cpp).
 //
-// Format 4, little-endian:
-//   char[8] "RDTXPACK", u32 version (4), u32 sources, u32 pages, u32 passes, u32 flags (0), u32 groups
+// Format 5, little-endian:
+//   char[8] "RDTXPACK", u32 version (5), u32 sources, u32 pages, u32 passes, u32 flags (0), u32 groups
 //   per page:   u16 name length (1..64), the name ([A-Za-z0-9_.-], not starting with '.': a file
 //               next to the manifest), u16 width, u16 height (powers of two, 1..kMaxPageSide), u8
-//               texel format, u8[3] 0, u32 bytes (width * height * the format's bytes a texel),
-//               u8[32] SHA-256 of the file
+//               texel format, u8 codec (a Codec), u8[2] 0, u32 bytes (the texels: width * height *
+//               the format's bytes a texel), u32 stored (the file's size: `bytes` with kCodecNone,
+//               1..lz4_bound(bytes) with kCodecLz4), u8[32] SHA-256 of the file (the bytes stored,
+//               compressed or not)
 //   per pass:   u8[32] SHA-256 of the vertex program, u8[32] of the fragment program (the game's own
 //               program bytes: DXBC for Direct3D 11); u8[32] and u8[32] the Cg digests of the
 //               vertex and fragment programs Radical runs for them on GXM (render/program_source.h,
@@ -24,8 +26,14 @@
 //               pages), u16 page indices, strictly increasing
 //   and nothing after.
 //
-// Format 3 is format 4 without the header's group count and without groups; it is read as a pack
-// with no groups. Formats 1 and 2 are refused.
+// Format 4 is format 5 with every page kCodecNone: its page record has u8[3] 0 after the texel
+// format and no `stored`. Format 3 is format 4 without the header's group count and without groups;
+// it is read as a pack with no groups. Formats 1 and 2 are refused.
+//
+// Codecs: kCodecNone, the file is the texels; kCodecLz4, the file is one LZ4 block (the reference
+// library's block format, no frame) that decodes to exactly `bytes` bytes. The SHA-256 is checked on
+// the file's bytes before they are decoded, and a block that is malformed or decodes to any other
+// size is damage, as a wrong digest is (render/texture_pack_preload.h, read_page).
 //
 // A page group is a set of pages the port expects to be drawn close together in time (such as the
 // pages of one set of scenes). The first draw from a page of a group has the engine read and check
@@ -53,6 +61,12 @@
 namespace radical::render::texture_pack {
 
 enum TexelFormat : uint8_t { kRGBA4444 = 1, kRGBA8 = 2 };
+
+// How a page's file stores its texels.
+enum Codec : uint8_t {
+    kCodecNone = 0,  // the texels as they are
+    kCodecLz4 = 1,   // one LZ4 block
+};
 
 // What a page's border texels past the source's edge hold.
 enum Edge : uint8_t {
@@ -85,7 +99,9 @@ struct ManifestPage {
     std::string file;
     int width = 0, height = 0;
     TexelFormat format = kRGBA8;
-    uint32_t bytes = 0;
+    Codec codec = kCodecNone;
+    uint32_t bytes = 0;   // the texels
+    uint32_t stored = 0;  // the file (what the SHA-256 covers): `bytes` with kCodecNone
     uint8_t sha256[32] = {};
 };
 
@@ -119,7 +135,7 @@ struct ManifestGroup {
 };
 
 struct Manifest {
-    uint32_t version = 0;  // the format read: 3 (no groups) or 4
+    uint32_t version = 0;  // the format read: 3 (no groups), 4 (no codecs) or 5
     std::vector<ManifestPage> pages;
     std::vector<ManifestPass> passes;
     std::vector<ManifestSource> sources;
@@ -129,12 +145,15 @@ struct Manifest {
     uint64_t index_cells = 0, index_entries = 0;
 };
 
-constexpr uint32_t kManifestVersion = 4;
+constexpr uint32_t kManifestVersion = 5;
 constexpr uint32_t kOldestManifestVersion = 3;  // read as a pack with no groups
 constexpr int kMaxSide = 16384;     // sources
 constexpr int kMaxPageSide = 4096;  // pages: every backend can make them (sceGxm's limit)
 // The most bytes a page's file has (and its read takes): 4096 x 4096 RGBA8, 64 MiB.
 constexpr uint64_t kMaxPageBytes = uint64_t(kMaxPageSide) * kMaxPageSide * 4;
+// The most bytes an LZ4 block of `bytes` input bytes takes (LZ4_COMPRESSBOUND): a stored size past it
+// can't be a block the compressor wrote.
+constexpr uint64_t lz4_bound(uint64_t bytes) { return bytes + bytes / 255 + 16; }
 constexpr int kMaxBorder = 16;
 constexpr uint32_t kMaxSources = 4096;
 constexpr uint32_t kMaxPages = 65535;

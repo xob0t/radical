@@ -6,7 +6,8 @@ For each range of frames (default: the whole run from frame 10): the frame work 
 pack's end-of-frame trim is part of it, and trim_ms shows it alone), the texture pack's pages (resident at the end and
 at most, drawn per frame, the frames that loaded pages, loads and load time per such frame; with loading ahead, the
 loads read on the main thread and those of pages the worker prepared, the main thread's worst load time in a frame, the
-worker's pages and time, and the pages it prepared that no draw took), and the peak of every
+worker's pages and time, and the pages it prepared that no draw took; with the split columns, where each thread's
+time went: reading, SHA-256 and decoding, LZ4 and RGBA 4444's expansion), and the peak of every
 column the host added (the Vita's heaps: c_heap_used_mib, gc_heap_mib, cdram_used_mib, ...; host_ms is the time those
 took, outside work_ms). Quantiles are nearest rank, as the log's.
 
@@ -57,6 +58,10 @@ def read(path):
     return rows
 
 
+SPLIT = ('tp_main_read_ms', 'tp_main_hash_ms', 'tp_main_decode_ms', 'tp_worker_read_ms', 'tp_worker_hash_ms',
+         'tp_worker_decode_ms')
+
+
 def summarize(rows, first, last):
     sel = [r for r in rows if first <= r['frame'] <= last]
     if not sel:
@@ -90,6 +95,8 @@ def summarize(rows, first, last):
         'tp_preload_wasted': sum(r.get('tp_preload_wasted', 0) for r in sel),
         'tp_worker_ms': sum(r.get('tp_worker_ms', 0) for r in sel),
         'tp_prepared_max': max((r.get('tp_prepared_mib', 0) for r in sel), default=0),
+        'split': 'tp_main_read_ms' in sel[0],
+        **{k: sum(r.get(k, 0) for r in sel) for k in SPLIT},
         'peaks': {},
     }
     base = {'frame', 'work_ms', 'trim_ms', 'draw_mesh', 'device_draws'}
@@ -132,6 +139,10 @@ def main(argv=None):
                      f"prepared ahead ({s['tp_preload_waits']:.0f} waited for); the worker prepared {s['tp_preloaded']:.0f} "
                      f"({s['tp_worker_ms']:.0f} ms), {s['tp_preload_wasted']:.0f} wasted, at most "
                      f"{s['tp_prepared_max']:.1f} MiB prepared")
+        if s['split']:
+            ahead += (f"; main thread {s['tp_main_read_ms']:.0f} ms reading, {s['tp_main_hash_ms']:.0f} ms SHA-256, "
+                      f"{s['tp_main_decode_ms']:.0f} ms decoding; worker {s['tp_worker_read_ms']:.0f} ms reading, "
+                      f"{s['tp_worker_hash_ms']:.0f} ms SHA-256, {s['tp_worker_decode_ms']:.0f} ms decoding")
         if a.markdown:
             cells = ''
             if s['preload']:

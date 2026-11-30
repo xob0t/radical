@@ -4,7 +4,9 @@
 // hold or the caps refuse, an index too big, zero sizes, sides that aren't powers of two or over
 // the caps, bad names, frames outside their source or bigger than their page, pass declarations
 // that don't make sense, page groups that don't, trailing bytes, duplicate sources, format 2), format
-// 3 read as a pack with no groups, page files that aren't
+// 3 read as a pack with no groups, format 4 as pages with no codec, format 5's codecs (an unknown
+// codec, an uncompressed page of another stored size, an LZ4 size of 0 or past the bound, reserved
+// bytes that aren't 0), page files that aren't
 // regular files right in the pack's folder, the folder pinned while open, and a read whose buffer
 // can't be allocated.
 #include <cstdio>
@@ -41,8 +43,17 @@ struct Frame {
     int x, y, w, h, page, border;
 };
 
+struct PageRec {
+    std::string name;
+    int w, h, fmt;
+    uint32_t bytes, stored;
+    int codec, zero;
+    uint8_t tag;
+};
+
 struct Builder {
-    std::vector<uint8_t> pages, passes, sources, groups;
+    std::vector<PageRec> page_recs;
+    std::vector<uint8_t> passes, sources, groups;
     uint32_t npages = 0, npasses = 0, nsources = 0, ngroups = 0;
     void group(const std::string& name, const std::vector<int>& members, int count = -1) {
         put(groups, name.size(), 2);
@@ -51,17 +62,33 @@ struct Builder {
         for (int p : members) put(groups, uint32_t(p), 2);
         ngroups++;
     }
-    void page(const std::string& name, int w, int h, int fmt, uint32_t bytes) {
-        put(pages, name.size(), 2);
-        pages.insert(pages.end(), name.begin(), name.end());
-        put(pages, w, 2);
-        put(pages, h, 2);
-        put(pages, fmt, 1);
-        put(pages, 0, 3);
-        put(pages, bytes, 4);
-        uint8_t d[32] = {uint8_t(npages)};
-        pages.insert(pages.end(), d, d + 32);
+    // stored < 0: `bytes` (uncompressed). Format 4 and older have no codec and no stored size.
+    void page(const std::string& name, int w, int h, int fmt, uint32_t bytes, int codec = kCodecNone, int64_t stored = -1,
+              int zero = 0) {
+        page_recs.push_back({name, w, h, fmt, bytes, stored < 0 ? bytes : uint32_t(stored), codec, zero, uint8_t(npages)});
         npages++;
+    }
+    std::vector<uint8_t> pages(uint32_t version) const {
+        std::vector<uint8_t> o;
+        for (const PageRec& r : page_recs) {
+            put(o, r.name.size(), 2);
+            o.insert(o.end(), r.name.begin(), r.name.end());
+            put(o, r.w, 2);
+            put(o, r.h, 2);
+            put(o, r.fmt, 1);
+            if (version >= 5) {
+                put(o, r.codec, 1);
+                put(o, r.zero, 2);
+                put(o, r.bytes, 4);
+                put(o, r.stored, 4);
+            } else {
+                put(o, 0, 3);
+                put(o, r.bytes, 4);
+            }
+            uint8_t d[32] = {r.tag};
+            o.insert(o.end(), d, d + 32);
+        }
+        return o;
     }
     void pass(uint8_t vs, uint8_t ps, int kind, int mask, const std::string& prop, uint8_t cg_vs = 0, uint8_t cg_ps = 0) {
         uint8_t d[32] = {vs};
@@ -102,7 +129,8 @@ struct Builder {
         put(o, npasses, 4);
         put(o, 0, 4);
         if (version >= 4) put(o, ngroups, 4);
-        o.insert(o.end(), pages.begin(), pages.end());
+        const std::vector<uint8_t> pg = pages(version);
+        o.insert(o.end(), pg.begin(), pg.end());
         o.insert(o.end(), passes.begin(), passes.end());
         o.insert(o.end(), sources.begin(), sources.end());
         if (version >= 4) o.insert(o.end(), groups.begin(), groups.end());
@@ -253,8 +281,9 @@ int main() {
                    m.passes.size() == 2 && m.passes[1].zero_property == "_Color" && m.passes[1].mask == 15 &&
                    m.passes[0].kind == kSamplesUV0 && m.index_cells == 1 + 2 && m.index_entries == 3 &&
                    m.passes[0].gxm_declared() && m.passes[0].gxm_vs_sha256[0] == 5 && m.passes[0].gxm_ps_sha256[0] == 6 &&
-                   !m.passes[1].gxm_declared() && m.version == 4 && m.groups.size() == 2 && m.groups[0].name == "scenes:1,2" &&
-                   m.groups[0].pages.size() == 2 && m.groups[0].pages[1] == 1 && m.groups[1].pages.size() == 1,
+                   !m.passes[1].gxm_declared() && m.version == 5 && m.groups.size() == 2 && m.groups[0].name == "scenes:1,2" &&
+                   m.groups[0].pages.size() == 2 && m.groups[0].pages[1] == 1 && m.groups[1].pages.size() == 1 &&
+                   m.pages[0].codec == kCodecNone && m.pages[0].stored == m.pages[0].bytes && m.pages[1].stored == 16 * 8 * 2,
                "parses a well-formed manifest" + (ok ? std::string() : " (" + why + ")"));
     }
     // Format 3: the same records without groups, read as a pack with none.
@@ -268,9 +297,54 @@ int main() {
         Builder b = good();
         b.ngroups = 0;
         b.groups.clear();
-        data = b.bytes();
+        data = b.bytes(4);
         ok = parse_manifest(data.data(), data.size(), m, why);
         expect(ok && m.version == 4 && m.groups.empty(), "parses format 4 with no groups");
+        data = good().bytes(4);
+        ok = parse_manifest(data.data(), data.size(), m, why);
+        expect(ok && m.version == 4 && m.groups.size() == 2 && m.pages[0].codec == kCodecNone &&
+                   m.pages[0].stored == 32 * 32 * 4 && m.pages[1].stored == 16 * 8 * 2,
+               "parses format 4 as pages stored uncompressed" + (ok ? std::string() : " (" + why + ")"));
+    }
+    // Format 5's codecs.
+    {
+        const uint32_t texels = 32 * 32 * 4;
+        auto lz4_page = [&](int codec, int64_t stored, int zero = 0) {
+            Builder b;
+            b.page("p.bin", 32, 32, kRGBA8, texels, codec, stored, zero);
+            b.page("q.bin", 16, 16, kRGBA4444, 16 * 16 * 2, kCodecLz4, 40);
+            b.source(10, 1, 64, 64, {{0, 0, 8, 4, 0, 0}, {8, 0, 8, 4, 1, 0}});
+            return b.bytes();
+        };
+        std::vector<uint8_t> data = lz4_page(kCodecLz4, 100);
+        Manifest m;
+        std::string why;
+        bool ok = parse_manifest(data.data(), data.size(), m, why);
+        expect(ok && m.version == 5 && m.pages[0].codec == kCodecLz4 && m.pages[0].stored == 100 && m.pages[0].bytes == texels &&
+                   m.pages[1].codec == kCodecLz4 && m.pages[1].stored == 40 && m.pages[1].format == kRGBA4444,
+               "parses LZ4 pages: their stored and texel sizes" + (ok ? std::string() : " (" + why + ")"));
+        data = lz4_page(kCodecLz4, int64_t(lz4_bound(texels)));
+        expect(parses(data, why), "parses an LZ4 page of exactly the bound, " + std::to_string(lz4_bound(texels)) + " bytes");
+        data = lz4_page(kCodecLz4, 1);
+        expect(parses(data, why), "parses an LZ4 page of 1 byte (the decode decides whether it is one)");
+        refuses("an LZ4 page past the bound", lz4_page(kCodecLz4, int64_t(lz4_bound(texels)) + 1), "LZ4 bytes");
+        refuses("an LZ4 page of 0 bytes", lz4_page(kCodecLz4, 0), "LZ4 bytes");
+        refuses("an unknown codec", lz4_page(2, 100), "unknown codec");
+        refuses("an unknown codec (255)", lz4_page(255, 100), "unknown codec");
+        refuses("an uncompressed page stored smaller than its texels", lz4_page(kCodecNone, texels - 1), "uncompressed");
+        refuses("an uncompressed page stored bigger than its texels", lz4_page(kCodecNone, texels + 1), "uncompressed");
+        refuses("a page whose reserved bytes aren't 0", lz4_page(kCodecLz4, 100, 1), "reserved");
+        refuses("a page whose reserved bytes aren't 0 (high byte)", lz4_page(kCodecNone, -1, 0x100), "reserved");
+        // A format 4 manifest's page record read as format 5 is damage, not a page: the version
+        // decides the layout.
+        Builder b = one_page();
+        b.source(10, 1, 64, 64, {});
+        std::vector<uint8_t> v4 = b.bytes(4);
+        v4[8] = 5;
+        refuses("a format 4 page record labelled format 5", v4);
+        std::vector<uint8_t> v5 = b.bytes(5);
+        v5[8] = 4;
+        refuses("a format 5 page record labelled format 4", v5);
     }
     // Groups.
     {
@@ -318,7 +392,7 @@ int main() {
         extra.push_back(0);
         refuses("a byte after the last record", extra);
         refuses("format 1", good().bytes(1));
-        refuses("format 5", good().bytes(5), "version");
+        refuses("format 6", good().bytes(6), "version");
         refuses("format 2 (passes without Cg digests, and the weaker kSamplesUV0)", good().bytes(2), "version");
         std::vector<uint8_t> magic = data;
         magic[0] = 'X';

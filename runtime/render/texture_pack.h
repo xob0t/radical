@@ -22,7 +22,8 @@
 //     where the declaration says, draws without the stand-in's texels. Otherwise the stand-in decodes
 //     its source, as the game would have (materialize). So does anything else that reaches a
 //     stand-in's texels: another texture slot, GL, Blit, a pass the port didn't declare.
-//   - Pages are read, checked against their SHA-256 and uploaded at their first draw, or read and
+//   - Pages are read, checked against their SHA-256 (of the file: an LZ4 page is checked before it is
+//     decoded, and must decode to exactly its size) and uploaded at their first draw, or read and
 //     checked ahead on a worker thread when the manifest groups them (loading ahead, below), and evicted
 //     least recently drawn first to stay within a budget of device bytes (the backend's own
 //     allocation sizes), counting frees the GPU hasn't finished with. Pages a pending draw needs are
@@ -185,6 +186,10 @@ struct FrameFigures {
     uint32_t preload_wasted = 0;     // prepared (or being prepared) and dropped undrawn
     uint32_t preload_cancelled = 0;  // queued and cancelled, or taken over by the main thread, before the worker read them
     double worker_seconds = 0;       // the worker's reading and checking, for the pages it finished in the frame
+    // Where the time went: reading the file, its SHA-256, and making the texels (LZ4 decode, RGBA
+    // 4444 expansion); on the main thread (part of main_load_seconds) and on the worker (worker_seconds).
+    double main_read_seconds = 0, main_hash_seconds = 0, main_decode_seconds = 0;
+    double worker_read_seconds = 0, worker_hash_seconds = 0, worker_decode_seconds = 0;
     size_t prepared_bytes = 0;       // the loader's heap bytes at the frame's end (prepared, being read or uploaded, pooled)
 };
 FrameFigures take_frame();
@@ -207,6 +212,10 @@ struct Snapshot {
     // The loader's heap bytes (texture_pack_preload.h): all its buffers, the ones being uploaded
     // (leased) and the pooled ones, now; and the most at once.
     size_t prepared_bytes = 0, prepared_peak = 0, preload_leased = 0, preload_pooled = 0;
+    // The most the main thread's buffers for one page's read held (texels and compressed bytes).
+    size_t main_buffers_peak = 0;
+    // Time spent making texels (LZ4 decode, RGBA 4444 expansion), on the main thread and the worker.
+    double main_decode_seconds = 0, worker_decode_seconds = 0;
 };
 Snapshot snapshot();
 // Whether pages are being read ahead (a manifest with groups, and preload_bytes > 0).

@@ -99,9 +99,11 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
     if (npages > kMaxPages) return fail(why, std::to_string(npages) + " pages: more than " + std::to_string(kMaxPages));
     if (nsources > kMaxSources) return fail(why, std::to_string(nsources) + " sources: more than " + std::to_string(kMaxSources));
     if (npasses > kMaxPasses) return fail(why, std::to_string(npasses) + " passes: more than " + std::to_string(kMaxPasses));
-    // The smallest page record is 2 + 1 + 44 bytes, the smallest pass 132 and the smallest source
-    // 52: counts beyond what the file can hold are damage, found before anything is allocated.
-    if (npages > r.left() / 47) return fail(why, std::to_string(npages) + " pages don't fit the file");
+    // The smallest page record is 2 + 1 + 44 bytes (format 5: 2 + 1 + 48), the smallest pass 132 and the
+    // smallest source 52: counts beyond what the file can hold are damage, found before anything is
+    // allocated.
+    const size_t min_page = version >= 5 ? 51 : 47;
+    if (npages > r.left() / min_page) return fail(why, std::to_string(npages) + " pages don't fit the file");
     out.pages.resize(npages);
     for (uint32_t i = 0; i < npages; i++) {
         ManifestPage& pg = out.pages[i];
@@ -110,8 +112,16 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
         if (!valid_name(pg.file, true)) return fail(why, at + ": bad file name");
         pg.width = r.u16();
         pg.height = r.u16();
-        const uint32_t fmt = r.u32();  // the format byte and three zeros
+        uint32_t fmt, codec = kCodecNone, zero = 0;
+        if (version >= 5) {
+            fmt = r.u8();
+            codec = r.u8();
+            zero = r.u16();
+        } else {
+            fmt = r.u32();  // the format byte and three zeros
+        }
         pg.bytes = r.u32();
+        pg.stored = version >= 5 ? r.u32() : pg.bytes;
         r.take(pg.sha256, 32);
         if (r.bad) return fail(why, "truncated page records");
         if (pg.width < 1 || pg.height < 1) return fail(why, at + ": bad size");
@@ -123,6 +133,14 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
         pg.format = TexelFormat(fmt);
         if (uint64_t(pg.width) * uint64_t(pg.height) * uint64_t(texel_bytes(pg.format)) != pg.bytes)
             return fail(why, at + ": byte count isn't width x height x texel size");
+        if (zero != 0) return fail(why, at + ": reserved bytes not 0");
+        if (codec != kCodecNone && codec != kCodecLz4) return fail(why, at + ": unknown codec " + std::to_string(codec));
+        pg.codec = Codec(codec);
+        if (pg.codec == kCodecNone && pg.stored != pg.bytes)
+            return fail(why, at + ": stored " + std::to_string(pg.stored) + " bytes uncompressed, not its " + std::to_string(pg.bytes));
+        if (pg.codec == kCodecLz4 && (pg.stored == 0 || pg.stored > lz4_bound(pg.bytes)))
+            return fail(why, at + ": " + std::to_string(pg.stored) + " LZ4 bytes, not 1 to " + std::to_string(lz4_bound(pg.bytes)) +
+                                 " for " + std::to_string(pg.bytes));
     }
     if (npasses > r.left() / 132) return fail(why, std::to_string(npasses) + " passes don't fit the file");
     out.passes.resize(npasses);

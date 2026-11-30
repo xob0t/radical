@@ -10,8 +10,15 @@
 // waits is a cache miss that wakes it; the cap counts heap bytes (expanded texels, and pages handed
 // out until their lease goes), with a pool of buffers; a draw that claims a page whose read was
 // cancelled gets that read's result; and queuing and handing out allocate nothing.
+//
+// And LZ4 pages (manifest format 5): blocks decoded within their buffers (input and output end at
+// pages no access is allowed to, so a read or write past either faults), cut short, too long,
+// hand-made bad blocks and 20,000 randomly damaged ones; read_page refusing a damaged file by its
+// SHA-256 before decoding, a truncated one by its size, and blocks that decode to another size than
+// the manifest's; and the cap counting the compressed bytes until they are decoded.
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +33,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+
+#include <lz4.h>
 
 #include "core/sha256.h"
 #include "render/texture_pack_file.h"
@@ -117,11 +126,268 @@ std::vector<PreloadPage> table(size_t n) {
     std::vector<PreloadPage> t(kPages);
     for (int i = 0; i < kPages; i++) {
         t[size_t(i)].file = "p" + std::to_string(i) + ".bin";
-        t[size_t(i)].bytes = uint32_t(n);
+        t[size_t(i)].bytes = t[size_t(i)].stored = uint32_t(n);
         std::vector<uint8_t> b = page_bytes(i, n);
         sha256(b.data(), b.size(), t[size_t(i)].sha256);
     }
     return t;
+}
+
+// --- LZ4 pages ---------------------------------------------------------------------------------
+
+// A compressible page: runs of transparent padding with noisy rows between, as a torus page has.
+std::vector<uint8_t> padded_bytes(int i, size_t n) {
+    std::vector<uint8_t> b(n, 0);
+    for (size_t k = 0; k < n; k++)
+        if ((k / 512 + size_t(i)) % 3 == 0) b[k] = uint8_t(k * 131 + size_t(i) * 17 + (k >> 9));
+    return b;
+}
+
+std::vector<uint8_t> lz4_compress(const std::vector<uint8_t>& raw) {
+    std::vector<uint8_t> out(size_t(LZ4_compressBound(int(raw.size()))));
+    const int n = LZ4_compress_default(reinterpret_cast<const char*>(raw.data()), reinterpret_cast<char*>(out.data()),
+                                       int(raw.size()), int(out.size()));
+    out.resize(size_t(n > 0 ? n : 0));
+    return out;
+}
+
+// `n` bytes whose end is the end of a readable and writable region followed by a page no access is
+// allowed to: a read or write one byte past it faults, and the test dies.
+struct Guarded {
+    uint8_t* base = nullptr;
+    size_t span = 0;
+    explicit Guarded(size_t n) {
+        const size_t pg = 4096;
+        span = (n + pg - 1) / pg * pg + pg;  // at least one usable page
+        base = static_cast<uint8_t*>(VirtualAlloc(nullptr, span + pg, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        DWORD old;
+        VirtualProtect(base + span, pg, PAGE_NOACCESS, &old);
+    }
+    ~Guarded() { VirtualFree(base, 0, MEM_RELEASE); }
+    uint8_t* end_at(size_t n) const { return base + span - n; }
+    Guarded(const Guarded&) = delete;
+    Guarded& operator=(const Guarded&) = delete;
+};
+
+// Decodes `in` from a buffer ending at a no-access page into one of `out_size` bytes ending at
+// another, with 64 guard bytes before the output: true if it decoded exactly, and `out` gets the
+// bytes. A read past the input or a write past the output faults; a write before it shows.
+bool guarded_decode(const std::vector<uint8_t>& in, size_t out_size, std::vector<uint8_t>* out = nullptr, bool* guard_ok = nullptr) {
+    Guarded gi(in.size()), go(out_size + 64);
+    uint8_t* src = gi.end_at(in.size());
+    if (!in.empty()) std::memcpy(src, in.data(), in.size());
+    uint8_t* dst = go.end_at(out_size);
+    std::memset(dst - 64, 0xA5, 64 + out_size);
+    const bool ok = lz4_decode_exact(src, in.size(), dst, out_size);
+    bool guard = true;
+    for (int k = 1; k <= 64; k++) guard &= dst[-k] == 0xA5;
+    if (guard_ok) *guard_ok = guard;
+    if (out) out->assign(dst, dst + out_size);
+    return ok;
+}
+
+void lz4_cases(const PackFolder& folder) {
+    // Round trips, from 1 byte to 1 MiB, of noise and of padding.
+    {
+        bool all = true;
+        for (size_t n : {size_t(1), size_t(5), size_t(12), size_t(13), size_t(64), size_t(4096), size_t(65536), size_t(1) << 20})
+            for (int kind = 0; kind < 2; kind++) {
+                const std::vector<uint8_t> raw = kind ? padded_bytes(3, n) : page_bytes(3, n);
+                std::vector<uint8_t> got;
+                bool guard = false;
+                const bool ok = guarded_decode(lz4_compress(raw), n, &got, &guard);
+                if (!ok || got != raw || !guard) {
+                    all = false;
+                    std::printf("  round trip of %zu bytes (%s) failed\n", n, kind ? "padding" : "noise");
+                }
+            }
+        expect(all, "LZ4: blocks of 1 byte to 1 MiB decode to their bytes, within their buffers");
+    }
+    const std::vector<uint8_t> raw = padded_bytes(1, 16384), block = lz4_compress(raw);
+    {
+        bool guard = false;
+        expect(!guarded_decode(block, raw.size() - 1, nullptr, &guard) && guard,
+               "LZ4: a block that decodes to more than the page's size fails, writing nothing past it");
+        expect(!guarded_decode(block, raw.size() + 1, nullptr, &guard) && guard, "LZ4: one that decodes to less fails");
+        expect(!guarded_decode(block, 0) && !guarded_decode({}, raw.size()), "LZ4: empty blocks and empty outputs fail");
+        bool all = true;
+        for (size_t n = 0; n < block.size(); n++) {
+            std::vector<uint8_t> cut(block.begin(), block.begin() + std::ptrdiff_t(n));
+            if (guarded_decode(cut, raw.size(), nullptr, &guard) || !guard) all = false;
+        }
+        expect(all, "LZ4: the block cut to each of its " + std::to_string(block.size()) + " shorter lengths fails, reading nothing past it");
+        std::vector<uint8_t> longer = block;
+        longer.push_back(0);
+        expect(!guarded_decode(longer, raw.size()), "LZ4: a byte after the block fails");
+        // Hand-made blocks: [token][literals][offset][...], then 5 literals at the end.
+        const std::vector<uint8_t> before_start = {0x10, 'a', 0x05, 0x00, 0x50, 'b', 'c', 'd', 'e', 'f'};
+        expect(!guarded_decode(before_start, 10, nullptr, &guard) && guard,
+               "LZ4: a match 5 bytes back after 1 byte of output (before the buffer) fails");
+        const std::vector<uint8_t> past_input = {0xF0, 0xFF, 0xFF, 0x10, 'a', 'b'};
+        expect(!guarded_decode(past_input, 600, nullptr, &guard) && guard, "LZ4: literals longer than the block fail");
+        std::vector<uint8_t> long_match = {0x1F, 'a', 0x01, 0x00};
+        for (int k = 0; k < 64; k++) long_match.push_back(0xFF);
+        long_match.push_back(0x00);
+        for (char c : {'P', 'b', 'c', 'd', 'e', 'f'}) long_match.push_back(uint8_t(c));
+        expect(!guarded_decode(long_match, 100, nullptr, &guard) && guard,
+               "LZ4: a match run of 16,000 bytes into a 100-byte page fails, writing nothing past it");
+        uint8_t dummy[4] = {};
+        expect(!lz4_decode_exact(dummy, size_t(INT_MAX) + 1, dummy, 4) && !lz4_decode_exact(dummy, 4, dummy, size_t(INT_MAX) + 1),
+               "LZ4: sizes over INT_MAX are refused before decoding");
+    }
+    // Random damage: whatever the bytes, nothing is read or written out of bounds, and a block that
+    // decodes is exactly the page's size.
+    {
+        std::mt19937 rng(1234);
+        int decoded = 0, faults = 0;
+        const std::vector<uint8_t> small = padded_bytes(2, 2048), sblock = lz4_compress(small);
+        Guarded gi(sblock.size() + 64), go(small.size() + 64);
+        for (int it = 0; it < 20000; it++) {
+            std::vector<uint8_t> b = sblock;
+            const int edits = 1 + int(rng() % 4);
+            for (int e = 0; e < edits; e++) {
+                switch (rng() % 3) {
+                    case 0: b[rng() % b.size()] ^= uint8_t(1 + rng() % 255); break;
+                    case 1: b[rng() % b.size()] = uint8_t(rng()); break;
+                    default: b.resize(1 + rng() % (b.size() + 32), uint8_t(rng())); break;
+                }
+            }
+            uint8_t* src = gi.end_at(b.size());
+            std::memcpy(src, b.data(), b.size());
+            uint8_t* dst = go.end_at(small.size());
+            std::memset(dst - 64, 0xA5, 64);
+            if (lz4_decode_exact(src, b.size(), dst, small.size())) decoded++;
+            for (int k = 1; k <= 64; k++) faults += dst[-k] != 0xA5;
+        }
+        expect(faults == 0, "LZ4: 20,000 damaged blocks read and wrote nothing out of bounds (" + std::to_string(decoded) +
+                                " still decoded to exactly the page's size)");
+    }
+
+    // read_page on LZ4 files: the same texels as the uncompressed page; damage refused.
+    const std::string dir = folder.path();
+    auto write = [&](const std::string& name, const std::vector<uint8_t>& b) { write_page(name, b); };
+    auto lz4_page = [&](const std::string& name, const std::vector<uint8_t>& file, uint32_t bytes) {
+        PreloadPage p;
+        p.file = name;
+        p.bytes = bytes;
+        p.stored = uint32_t(file.size());
+        p.lz4 = true;
+        sha256(file.data(), file.size(), p.sha256);
+        return p;
+    };
+    write("z0.bin", block);
+    {
+        std::vector<uint8_t> texels, packed;
+        std::string why;
+        PageTimes t;
+        ReadResult rr;
+        PreloadPage p = lz4_page("z0.bin", block, uint32_t(raw.size()));
+        rr = read_page(folder, p, texels, packed, why, t);
+        expect(rr == ReadResult::Ok && texels == raw && packed.size() == block.size(),
+               "read_page: an LZ4 page (" + std::to_string(block.size()) + " bytes for " + std::to_string(raw.size()) +
+                   ") gives the page's texels" + (why.empty() ? "" : " (" + why + ")"));
+        expect(t.read > 0 && t.hash > 0 && t.decode > 0, "read_page: its read, hash and decode are timed");
+        p.expand_rgba4444 = true;
+        std::vector<uint8_t> want(raw.size() * 2);
+        expand_rgba4444(raw.data(), raw.size() / 2, want.data());
+        rr = read_page(folder, p, texels, packed, why, t);
+        expect(rr == ReadResult::Ok && texels == want,
+               "read_page: an LZ4 RGBA 4444 page is decoded, then expanded");
+        PreloadPage plain;
+        plain.file = "p0.bin";
+        plain.bytes = plain.stored = 64 * 1024;
+        const std::vector<uint8_t> p0 = page_bytes(0, 64 * 1024);
+        sha256(p0.data(), p0.size(), plain.sha256);
+        rr = read_page(folder, plain, texels, packed, why, t);
+        expect(rr == ReadResult::Ok && texels == p0 && t.decode < 0.01,
+               "read_page: an uncompressed page is read into the texels' buffer as before");
+
+        std::vector<uint8_t> flipped = block;
+        flipped[flipped.size() / 2] ^= 0x10;
+        write("z1.bin", flipped);
+        PreloadPage q = p;
+        q.file = "z1.bin";
+        rr = read_page(folder, q, texels, packed, why, t);
+        expect(rr == ReadResult::Invalid && why.find("SHA-256") != std::string::npos &&
+                   t.decode == 0,
+               "read_page: a damaged LZ4 file fails its SHA-256 before it is decoded (" + why + ")");
+        std::vector<uint8_t> cut(block.begin(), block.end() - 7);
+        write("z2.bin", cut);
+        q.file = "z2.bin";
+        rr = read_page(folder, q, texels, packed, why, t);
+        expect(rr == ReadResult::Invalid && t.hash == 0,
+               "read_page: a truncated LZ4 file is refused by its size before it is hashed (" + why + ")");
+        // Its digest declared, so only the decode can find it: the manifest's own sizes are wrong.
+        PreloadPage cut_page = lz4_page("z2.bin", cut, uint32_t(raw.size()));
+        rr = read_page(folder, cut_page, texels, packed, why, t);
+        expect(rr == ReadResult::Invalid,
+               "read_page: a truncated block whose digest matches fails to decode (" + why + ")");
+        PreloadPage big = lz4_page("z0.bin", block, uint32_t(raw.size() + 2));
+        rr = read_page(folder, big, texels, packed, why, t);
+        expect(rr == ReadResult::Invalid && why.find("decodes to") != std::string::npos,
+               "read_page: a page declared bigger than its block decodes to is refused (" + why + ")");
+        PreloadPage small_page = lz4_page("z0.bin", block, uint32_t(raw.size() - 2));
+        rr = read_page(folder, small_page, texels, packed, why, t);
+        expect(rr == ReadResult::Invalid,
+               "read_page: a page declared smaller than its block decodes to is refused (" + why + ")");
+        PreloadPage wrong_stored = p;
+        wrong_stored.expand_rgba4444 = false;
+        wrong_stored.stored = uint32_t(block.size() + 1);
+        rr = read_page(folder, wrong_stored, texels, packed, why, t);
+        expect(rr == ReadResult::Invalid,
+               "read_page: a stored size that isn't the file's is refused (" + why + ")");
+        const std::vector<uint8_t> bad_block = {0x10, 'a', 0x05, 0x00, 0x50, 'b', 'c', 'd', 'e', 'f'};
+        write("z3.bin", bad_block);
+        rr = read_page(folder, lz4_page("z3.bin", bad_block, 10), texels, packed, why, t);
+        expect(rr == ReadResult::Invalid,
+               "read_page: a malformed block whose digest matches is refused (" + why + ")");
+        inject_read_alloc_failures(1);
+        const ReadResult nm = read_page(folder, lz4_page("z0.bin", block, uint32_t(raw.size())), texels, packed, why, t);
+        inject_read_alloc_failures(0);
+        expect(nm == ReadResult::NoMemory, "read_page: no memory for the compressed bytes is NoMemory, not damage");
+    }
+    // The preloader with LZ4 pages: the cap counts the compressed bytes until they are decoded.
+    {
+        std::vector<PreloadPage> t(4);
+        t[0] = lz4_page("z0.bin", block, uint32_t(raw.size()));
+        t[1] = lz4_page("z0.bin", block, uint32_t(raw.size() + 2));  // decodes to another size
+        t[2] = t[0];
+        t[2].sha256[0] ^= 1;
+        t[3] = t[0];
+        Preloader pl(folder, t, raw.size() + block.size() + 16);
+        pl.start();
+        expect(pl.enqueue(0, 0) && eventually([&] { return pl.counters().prepared == 1; }), "an LZ4 page is prepared");
+        Prepared out;
+        expect(pl.take(0, out) == Preloader::Take::Prepared && taken(out) == raw && out.times().decode > 0,
+               "... decoded on the worker, its decode timed");
+        const Preloader::Counters c = pl.counters();
+        expect(c.peak_held == raw.size() + block.size() && c.held == raw.size(),
+               "the cap counted the texels and the compressed bytes while it was read (" + std::to_string(c.peak_held) +
+                   "), the texels alone after (" + std::to_string(c.held) + ")");
+        out.reset();
+        expect(pl.enqueue(1, 0) && pl.enqueue(2, 0) && eventually([&] { return pl.counters().failed == 2; }) &&
+                   pl.take(1, out) == Preloader::Take::Absent && pl.take(2, out) == Preloader::Take::Absent,
+               "a block that decodes to another size and a damaged one fail on the worker and aren't handed out");
+        Preloader tight(folder, t, raw.size() + block.size() - 1);
+        tight.start();
+        expect(!tight.enqueue(3, 0), "a page whose texels fit the cap but not with its compressed bytes isn't queued");
+        // A pooled buffer takes a page's texels; its compressed bytes are charged beside it.
+        std::vector<PreloadPage> two(3, t[0]);
+        Preloader pooled(folder, two, 2 * raw.size() + block.size());
+        pooled.start();
+        pooled.enqueue(0, 1);
+        expect(eventually([&] { return pooled.counters().prepared == 1; }), "pool: page 0 prepared");
+        pooled.take(0, out);
+        out.reset();  // its buffer goes to the pool
+        pooled.enqueue(1, 2);
+        pooled.enqueue(2, 3);
+        expect(eventually([&] { return pooled.counters().prepared == 3; }), "pool: two more LZ4 pages prepared");
+        const Preloader::Counters pc = pooled.counters();
+        expect(pc.peak_held <= pooled.cap() && pc.pool_reuses == 1,
+               "pool: one read reused the pooled buffer, and at most " + std::to_string(pc.peak_held) + " of " +
+                   std::to_string(pooled.cap()) + " bytes were held");
+    }
+    for (int i = 0; i < 4; i++) DeleteFileA((dir + "\\z" + std::to_string(i) + ".bin").c_str());
 }
 #endif
 
@@ -144,8 +410,8 @@ int main() {
         std::vector<PreloadPage> t = table(kPage);
         t[1].sha256[0] ^= 1;          // a page whose digest doesn't match
         t[2].file = "missing.bin";    // a missing page
-        t[3].bytes = uint32_t(kPage + 2);  // a page of another size
-        t[5].bytes = uint32_t(9 * kPage);  // bigger than the cap
+        t[3].bytes = t[3].stored = uint32_t(kPage + 2);  // a page of another size
+        t[5].bytes = t[5].stored = uint32_t(9 * kPage);  // bigger than the cap
         Preloader pl(folder, t, 8 * kPage);
         expect(pl.start(), "starts the worker");
         expect(pl.enqueue(0, 0), "queues a page");
@@ -477,6 +743,8 @@ int main() {
                    std::to_string(c.taken_over) + " taken over, " + std::to_string(c.cancelled) + " cancelled, " +
                    std::to_string(c.wasted) + " wasted, " + std::to_string(c.pool_reuses) + " pool reuses)");
     }
+    // LZ4 pages (manifest format 5): the decoder's bounds, read_page's checks, and the cap.
+    lz4_cases(folder);
     folder.close();
     for (int i = 0; i < kPages; i++) DeleteFileA((g_dir + "\\p" + std::to_string(i) + ".bin").c_str());
     RemoveDirectoryA(g_dir.c_str());
