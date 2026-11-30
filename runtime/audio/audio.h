@@ -39,13 +39,15 @@ public:
 // The mixer, starting the engine on first use. Null only if audio is disabled.
 Mixer* mixer();
 bool started();
-// The clip's playable data, loaded by its load type on first use: for a streaming clip, its FSB5 bank's
-// header (a 4 KiB read at the clip's offset in its .resource file), and for the others, the bank whole.
-// Main thread only; the mixer's and the streamer's threads never call it. Null if there is no data, or it
-// can't be read or decoded, and that null is kept: the game's data doesn't change while it runs, so a
-// clip that failed is logged once and plays nothing, rather than reading the card again at every Play.
+// The clip's playable data, made on first use. A streaming clip's, and one that loads in the background,
+// are read later by the mixer's loader thread (ClipAudio::deferred; mixer.h, "Opening"): for a streaming
+// clip, its FSB5 bank's header with the read-ahead. Any other is read here, the bank whole, as is every
+// clip in frame-driven runs. Main thread only. Null if there is no data, or a read here failed, and that
+// is kept: the game's data doesn't change while it runs, so a clip that failed is logged once and plays
+// nothing, rather than reading the card again at every Play (a clip the loader fails to read is kept as
+// failed the same way).
 std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip);
-// Whether clip_audio has read the clip (its data, or a failure); and how many clips it has read.
+// Whether clip_audio has made the clip's data (read it, or left it to the loader, or failed); and how many.
 bool clip_audio_read(const AudioClip* clip);
 uint64_t clip_audio_reads();
 // AudioSource.clip (and .resource): the clip the source plays from now on. A different clip stops what
@@ -63,5 +65,42 @@ void clip_loaded(AudioClip* clip);
 void end_frame(double unscaled_delta_time);
 // Stops the output thread and closes the WAV file. Logs the mixer's counters.
 void shutdown();
+
+// What audio cost since the last take_frame, for frames.tsv (player/stats.h takes it once a frame).
+// Every audio icall is timed on the main thread (two clock reads), so the figures are always there.
+// RADICAL_AUDIO_TRACE=1 also logs each clip read and each stream opened, with the frame and where
+// the time went.
+struct FrameFigures {
+    int plays = 0;             // Play, PlayDelayed, PlayScheduled and PlayOneShot calls
+    int clip_reads = 0;        // clips whose data was read on the main thread (each clip's first use)
+    int opens = 0;             // voices' streams opened on the main thread
+    double main_seconds = 0;   // the main thread's time in audio icalls (the engine's start included)
+    double start_seconds = 0;  // the engine's start: the output, its thread and the mixer (the first audio call)
+    double read_seconds = 0;   // reading clips on the main thread: the file's open, the bank, decoding on load
+    double open_seconds = 0;   // opening streams on the main thread: the decoder (and its Vorbis setup), the seek
+                               // and the first part of the sound decoded
+    double file_seconds = 0;   // of read_seconds and open_seconds, the file's open and reads
+    int worker_reads = 0;      // clips read, and streams opened, on the streamer thread
+    int worker_opens = 0;
+    double worker_seconds = 0;  // the streamer's time on them
+    int starts = 0;            // voices that started sounding
+    double start_delay_max = 0;  // the longest delay among them, in seconds: from the Play call (its scheduled
+                                 // time for PlayScheduled and PlayDelayed) to the voice's first output sample
+    int waiting = 0;           // voices at the frame's end that were played and wait for their data
+};
+FrameFigures take_frame();
+
+// Times an audio icall on the main thread (the outermost one: nested calls aren't counted twice).
+class MainCall {
+public:
+    explicit MainCall(bool play = false);
+    ~MainCall();
+    MainCall(const MainCall&) = delete;
+    MainCall& operator=(const MainCall&) = delete;
+
+private:
+    double t0_;
+    bool outer_;
+};
 
 }  // namespace radical::audio

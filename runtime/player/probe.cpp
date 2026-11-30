@@ -297,6 +297,23 @@ void probe_audio() {
     auto is_playing = reinterpret_cast<bool (*)(intptr_t)>(icall("UnityEngine.AudioSource::get_isPlaying_Injected(System.IntPtr)"));
     check(set_resource && play && set_time && stop && is_playing, "the AudioSource icalls are bound");
     if (!set_resource || !play || !set_time || !stop || !is_playing) return;
+    // A clip that loads in the background, loaded before any audio call: loading it doesn't start the engine,
+    // so a frame-driven run (a WAV) starts its clock where it did before (radical#40's review). Its data waits for
+    // the engine, which then has it read.
+    auto* background = new AudioClip();  // kept for the run, as the clips below
+    background->name = "probe background clip";
+    background->load_type = 1;  // CompressedInMemory
+    background->preload_audio_data = true;
+    background->load_in_background = true;
+    background->channels = data_clip->channels;
+    background->frequency = data_clip->frequency;
+    background->length = data_clip->length;
+    background->resource = data_clip->resource;
+    if (!audio::started()) {
+        audio::clip_loaded(background);
+        check(!audio::started() && audio::clip_audio_read(background),
+              "a loadInBackground clip loaded before any audio call doesn't start the audio engine");
+    }
     if (!audio::mixer()) {
         check(false, "audio: a mixer (RADICAL_AUDIO=null gives one)");
         return;
@@ -322,6 +339,14 @@ void probe_audio() {
         return s;
     };
     auto ptr = [](Object* o) { return intptr_t(o); };
+    // The mixer's loader reads streaming clips: wait (up to 2 s) for what it does.
+    auto settles = [](const std::function<bool()>& done) {
+        for (int i = 0; i < 400 && !done(); i++) {
+            audio::mixer()->collect();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return done();
+    };
     AudioClip *a = streaming_clip("probe clip A", 0), *b = streaming_clip("probe clip B", 0),
               *bad = streaming_clip("probe clip with no bank", 1), *timed = streaming_clip("probe clip C", 0);
     audio::AudioSourceComponent *s = source(), *t = source(), *u = source();
@@ -332,7 +357,13 @@ void probe_audio() {
           "AudioSource.clip = a streaming clip: its bank header isn't read");
     play(ptr(s), 0);
     check(audio::clip_audio_read(a) && audio::clip_audio_reads() == reads + 1 && is_playing(ptr(s)),
-          "its first Play reads it (once) and plays");
+          "its first Play makes its data (once; the mixer's loader reads it) and plays");
+    {
+        const std::shared_ptr<const audio::ClipAudio> data = audio::clip_audio(a);
+        check(data && settles([&] { return data->ready(); }) && data->read_ahead_bytes() > 0,
+              "the loader reads its bank's header with the start of its sound (%llu bytes kept)",
+              (unsigned long long)(data ? data->read_ahead_bytes() : 0));
+    }
     stop(ptr(s), true);
     play(ptr(s), 0);
     check(audio::clip_audio_reads() == reads + 1 && is_playing(ptr(s)), "Stop, then Play again: not read again, and plays");
@@ -352,8 +383,10 @@ void probe_audio() {
     reads = audio::clip_audio_reads();
     set_resource(ptr(t), ptr(bad));
     play(ptr(t), 0);
-    check(audio::clip_audio_read(bad) && audio::clip_audio_reads() == reads + 1 && !is_playing(ptr(t)),
-          "a clip whose bank header can't be read: its Play reads it once, logs the error, and plays nothing");
+    check(audio::clip_audio_read(bad) && audio::clip_audio_reads() == reads + 1 &&
+              settles([&] { return !is_playing(ptr(t)); }),
+          "a clip whose bank header can't be read: its Play has it read once, the error is logged, and its voice "
+          "ends without a sound");
     play(ptr(t), 0);
     set_resource(ptr(t), ptr(a));
     set_resource(ptr(t), ptr(bad));
@@ -361,13 +394,26 @@ void probe_audio() {
     check(audio::clip_audio_reads() == reads + 1 && !is_playing(ptr(t)),
           "its later Plays, on that source or after the clip is assigned again, don't read it again (the failure is kept)");
 
+    if (audio::clip_audio_read(background)) {
+        const std::shared_ptr<const audio::ClipAudio> data = audio::clip_audio(background);
+        check(data && settles([&] { return data->ready(); }) && data->memory_bytes() > 0,
+              "and once the engine has started, its data is read (%llu bytes in memory)",
+              (unsigned long long)(data ? data->memory_bytes() : 0));
+    }
+
     reads = audio::clip_audio_reads();
     set_resource(ptr(u), ptr(timed));
     set_time(ptr(u), 0.5f);
     check(audio::clip_audio_read(timed) && audio::clip_audio_reads() == reads + 1 && !is_playing(ptr(u)),
-          "AudioSource.time set on a clip not yet read: it is read then (its rate converts the time), and nothing plays");
+          "AudioSource.time set on a clip not yet read: its data is made then (the clip's frequency converts the "
+          "time), and nothing plays");
+    const int64_t preset = audio::mixer()->position(u->source);
     play(ptr(u), 0);
+    const int64_t at_play = audio::mixer()->position(u->source);
     check(audio::clip_audio_reads() == reads + 1 && is_playing(ptr(u)), "and Play plays it, without reading it again");
+    check(preset > 0 && at_play >= preset,
+          "its position right after the Play, before the voice has its data: %lld, the preset %lld (not 0)",
+          (long long)at_play, (long long)preset);
     stop(ptr(u), true);
     for (auto* x : {s, t, u}) stop(ptr(x), true);
     audio::mixer()->collect();

@@ -45,6 +45,7 @@ void note_play(const char* what, AudioSourceComponent* s, const AudioClip* clip,
 // Play() and the obsolete Play(ulong delay): delay in samples at 44.1 kHz.
 RADICAL_ICALL("UnityEngine.AudioSource::PlayHelper_Injected(System.IntPtr,System.UInt64)", void, audio_source_play_helper,
               (intptr_t self, uint64_t delay)) {
+    audio::MainCall timed(true);
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
@@ -57,6 +58,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::PlayHelper_Injected(System.IntPtr,System
 // PlayScheduled(time) passes the DSP time (>= 0); PlayDelayed(d) passes -d.
 RADICAL_ICALL("UnityEngine.AudioSource::Play_Injected(System.IntPtr,System.Double)", void, audio_source_play,
               (intptr_t self, double delay)) {
+    audio::MainCall timed(true);
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
@@ -69,6 +71,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::Play_Injected(System.IntPtr,System.Doubl
 
 RADICAL_ICALL("UnityEngine.AudioSource::PlayOneShotHelper_Injected(System.IntPtr,System.IntPtr,System.Single)", void,
               audio_source_play_one_shot, (intptr_t self, intptr_t clip, float volume_scale)) {
+    audio::MainCall timed(true);
     auto* s = source_of(self);
     auto* c = object_cast<AudioClip>(clip);
     audio::Mixer* m = audio::mixer();
@@ -79,6 +82,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::PlayOneShotHelper_Injected(System.IntPtr
 
 RADICAL_ICALL("UnityEngine.AudioSource::Stop_Injected(System.IntPtr,System.Boolean)", void, audio_source_stop,
               (intptr_t self, bool stop_one_shots)) {
+    audio::MainCall timed;
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
@@ -87,6 +91,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::Stop_Injected(System.IntPtr,System.Boole
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_isPlaying_Injected(System.IntPtr)", bool, audio_source_is_playing,
               (intptr_t self)) {
+    audio::MainCall timed;
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
     return s && m && m->is_playing(s->source);
@@ -94,6 +99,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_isPlaying_Injected(System.IntPtr)", 
 
 RADICAL_ICALL("UnityEngine.AudioSource::set_loop_Injected(System.IntPtr,System.Boolean)", void, audio_source_set_loop,
               (intptr_t self, bool loop)) {
+    audio::MainCall timed;
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
@@ -102,6 +108,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_loop_Injected(System.IntPtr,System.B
 
 RADICAL_ICALL("UnityEngine.AudioSource::set_volume_Injected(System.IntPtr,System.Single)", void,
               audio_source_set_volume, (intptr_t self, float volume)) {
+    audio::MainCall timed;
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
@@ -111,6 +118,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_volume_Injected(System.IntPtr,System
 
 RADICAL_ICALL("UnityEngine.AudioSource::set_panStereo_Injected(System.IntPtr,System.Single)", void,
               audio_source_set_pan_stereo, (intptr_t self, float pan)) {
+    audio::MainCall timed;
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
     if (!s || !m) return;
@@ -121,6 +129,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_panStereo_Injected(System.IntPtr,Sys
 // AudioSource.time: seconds into the clip.
 RADICAL_ICALL("UnityEngine.AudioSource::set_time_Injected(System.IntPtr,System.Single)", void, audio_source_set_time,
               (intptr_t self, float seconds)) {
+    audio::MainCall timed;
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
     if (!s || !m || !(seconds >= 0)) return;
@@ -132,6 +141,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_time_Injected(System.IntPtr,System.S
 // AudioSource.clip and .resource (an AudioClip, or null; AudioRandomContainer is not modelled).
 RADICAL_ICALL("UnityEngine.AudioSource::set_resource_Injected(System.IntPtr,System.IntPtr)", void,
               audio_source_set_resource, (intptr_t self, intptr_t resource)) {
+    audio::MainCall timed;
     auto* s = source_of(self);
     if (!s) return;
     auto* clip = object_cast<AudioClip>(resource);
@@ -145,6 +155,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_resource_Injected(System.IntPtr,Syst
 
 // The mixer's sample clock.
 RADICAL_ICALL("UnityEngine.AudioSettings::get_dspTime()", double, audio_settings_get_dsp_time, ()) {
+    audio::MainCall timed;
     audio::Mixer* m = audio::mixer();
     return m ? m->dsp_time() : 0.0;
 }

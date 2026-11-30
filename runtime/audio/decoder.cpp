@@ -9,6 +9,7 @@
 #include <map>
 #include <tuple>
 
+#include "audio/vorbis_setup.h"
 #include "core/log.h"
 #include "serialize/io.h"
 
@@ -22,12 +23,45 @@ bool MemoryBytes::read(uint64_t offset, void* dst, size_t len) {
     return true;
 }
 
-SharedFile::SharedFile(std::unique_ptr<serialize::IFile> file) : file_(std::move(file)) {}
+SharedFile::SharedFile(std::unique_ptr<serialize::IFile> file, Reopen reopen)
+    : reopen_(std::move(reopen)), can_reopen_(bool(reopen_)) {
+    if (!file) return;
+    size_ = file->size();
+    handles_[0] = std::make_unique<Handle>();
+    handles_[0]->file = std::move(file);
+    count_.store(1, std::memory_order_release);
+}
+
 SharedFile::~SharedFile() = default;
-uint64_t SharedFile::size() const { return file_ ? file_->size() : 0; }
+
 bool SharedFile::read(uint64_t offset, void* dst, size_t len) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return file_ && file_->read(offset, dst, len);
+    const int n = count_.load(std::memory_order_acquire);
+    if (n == 0) return false;
+    // A free handle.
+    for (int i = 0; i < n; i++) {
+        std::unique_lock<std::mutex> lock(handles_[i]->mutex, std::try_to_lock);
+        if (lock.owns_lock()) return handles_[i]->file->read(offset, dst, len);
+    }
+    // Every handle reads: another one, if the file can be opened again.
+    if (n < kMaxHandles && can_reopen_.load(std::memory_order_relaxed)) {
+        std::unique_lock<std::mutex> open_lock(open_mutex_);
+        const int at = count_.load(std::memory_order_acquire);
+        if (at < kMaxHandles) {
+            auto h = std::make_unique<Handle>();
+            h->file = reopen_();
+            if (h->file) {
+                Handle* mine = h.get();
+                std::lock_guard<std::mutex> lock(mine->mutex);
+                handles_[at] = std::move(h);
+                count_.store(at + 1, std::memory_order_release);
+                open_lock.unlock();
+                return mine->file->read(offset, dst, len);
+            }
+            can_reopen_.store(false);  // it can't be opened again: share the ones there are
+        }
+    }
+    std::lock_guard<std::mutex> lock(handles_[0]->mutex);
+    return handles_[0]->file->read(offset, dst, len);
 }
 
 bool FileBytes::read(uint64_t offset, void* dst, size_t len) {
@@ -76,10 +110,12 @@ public:
             int64_t n = frames - done;
             if (const uint8_t* mem = data_->data()) {
                 src = mem + uint64_t(position_) * frame_bytes;
+            } else if (const uint8_t* head = data_->view(uint64_t(position_) * frame_bytes, size_t(n) * frame_bytes)) {
+                src = head;  // a file range's read-ahead
             } else {
                 n = std::min<int64_t>(n, int64_t(kChunk / frame_bytes));
                 scratch_.resize(size_t(n) * frame_bytes);
-                if (!data_->read(uint64_t(position_) * frame_bytes, scratch_.data(), scratch_.size())) {
+                if (!read_bytes(*data_, uint64_t(position_) * frame_bytes, scratch_.data(), scratch_.size())) {
                     failed_ = true;
                     break;
                 }
@@ -250,11 +286,15 @@ private:
             std::memcpy(dst, mem + off, len);
             return true;
         }
+        if (const uint8_t* head = data_->view(off, len)) {  // a file range's read-ahead
+            std::memcpy(dst, head, len);
+            return true;
+        }
         if (off < window_start_ || off + len > window_start_ + window_.size()) {
             if (off >= data_->size()) return false;
             size_t want = size_t(std::min<uint64_t>(std::max<size_t>(kWindow, len), data_->size() - off));
             window_.resize(want);
-            if (!data_->read(off, window_.data(), want)) {
+            if (!read_bytes(*data_, off, window_.data(), want)) {
                 failed_ = true;
                 window_.clear();
                 return false;
@@ -283,8 +323,6 @@ private:
     uint64_t window_start_ = 0;
 };
 
-std::vector<uint8_t> packet_bytes(const ogg_packet& p) { return std::vector<uint8_t>(p.packet, p.packet + p.bytes); }
-
 }  // namespace
 
 bool can_decode(Codec c) {
@@ -298,39 +336,35 @@ std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint
     auto key = std::make_tuple(channels, rate, crc);
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
+    const double t0 = now_seconds();
     std::shared_ptr<VorbisHeaders> found;
     // libvorbis's VBR modes from quality 1.0 down to -0.1. Its setup header depends only on
-    // channels, rate and quality (and is the same across a range of qualities).
+    // channels, rate and quality (and is the same across a range of qualities). The headers are
+    // packed from the encoder's setup alone (vorbis_setup.c): the same bytes as through
+    // vorbis_analysis_init, without building the encoder's tables.
     for (int qi = 100; qi >= -10 && !found; qi--) {
         const float q = float(qi) / 100.0f;
         vorbis_info vi;
         vorbis_info_init(&vi);
-        if (vorbis_encode_init_vbr(&vi, channels, rate, q) == 0) {
-            vorbis_dsp_state vd;
-            vorbis_comment vc;
-            vorbis_comment_init(&vc);
-            if (vorbis_analysis_init(&vd, &vi) == 0) {
-                ogg_packet id, comment, setup;
-                if (vorbis_analysis_headerout(&vd, &vc, &id, &comment, &setup) == 0 &&
-                    crc32(setup.packet, size_t(setup.bytes)) == crc) {
-                    found = std::make_shared<VorbisHeaders>();
-                    found->ident = packet_bytes(id);
-                    found->comment = packet_bytes(comment);
-                    found->setup = packet_bytes(setup);
-                    found->quality = q;
-                }
-                vorbis_dsp_clear(&vd);
+        RadicalVorbisHeaders h;
+        if (vorbis_encode_init_vbr(&vi, channels, rate, q) == 0 && radical_vorbis_headers(&vi, &h)) {
+            if (crc32(h.setup, size_t(h.setup_bytes)) == crc) {
+                found = std::make_shared<VorbisHeaders>();
+                found->ident.assign(h.ident, h.ident + h.ident_bytes);
+                found->comment.assign(h.comment, h.comment + h.comment_bytes);
+                found->setup.assign(h.setup, h.setup + h.setup_bytes);
+                found->quality = q;
             }
-            vorbis_comment_clear(&vc);
+            radical_vorbis_headers_free(&h);
         }
         vorbis_info_clear(&vi);
     }
     if (found)
-        RLOG("audio", "Vorbis setup %08x (%d ch, %d Hz): rebuilt with libvorbis at quality %.2f (%zu bytes)", crc,
-             channels, rate, double(found->quality), found->setup.size());
+        RLOG("audio", "Vorbis setup %08x (%d ch, %d Hz): rebuilt with libvorbis at quality %.2f (%zu bytes) in %.1f ms",
+             crc, channels, rate, double(found->quality), found->setup.size(), (now_seconds() - t0) * 1000);
     else
-        RERROR("audio", "Vorbis setup %08x (%d ch, %d Hz): no libvorbis VBR mode has this setup header", crc, channels,
-               rate);
+        RERROR("audio", "Vorbis setup %08x (%d ch, %d Hz): no libvorbis VBR mode has this setup header (%.1f ms)", crc,
+               channels, rate, (now_seconds() - t0) * 1000);
     cache[key] = found;
     return found;
 }

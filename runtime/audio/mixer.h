@@ -13,11 +13,35 @@
 // Streams. Each voice reads its clip through a Stream: a decoder and a ring buffer. Streams of
 // clips in memory are filled by the mixer itself; streams that read a file are filled by the
 // streamer thread (or by the mixer in frame-driven runs, where nothing may lag).
+//
+// Opening. A Play costs the main thread no file access and no decoding. In real-time runs its
+// stream is made unopened, and the streamer opens it: the decoder at its start frame and the first
+// part of the sound. A clip not read yet (ClipAudio::deferred) is first read by the loader thread,
+// which is the only one to read a clip's bank. Until its stream is open a voice waits, silent,
+// outside the voice limits, its cursor still; isPlaying is true, and its position is where it will
+// start. It then starts at the first DSP block after, or at its scheduled time if that is still
+// ahead, as Unity's PlayScheduled prepares a stream ahead of its time. A seek (AudioSource.time) of
+// a voice that plays gives it a new stream, which it waits for the same way, and it goes on from
+// exactly the frame asked for. A clip whose read fails ends its voices, as if they had ended. In
+// frame-driven runs (and without a streamer thread) the main thread reads and opens at the Play,
+// as before, so a WAV run stays deterministic.
+//
+// Who waits for whom. The streamer tops up the streams that play before it opens a new one, and
+// opens one at a time, only while none of them is below half its ring. The loader reads a bank in
+// pieces and waits between them while a stream that plays is below half. A stream whose voice is
+// gone (Stop, another Play, the source destroyed) before it opened is never opened. Files are
+// shared through SharedFile, which opens a file again rather than hold one reader behind another.
+//
+// The mixer thread (render) never waits on a lock but its own queue's (taken with try_lock), never
+// reads a file, never logs and doesn't allocate in steady state: what a stream would log (a decode
+// error, data shorter than its header says) is kept in the stream and logged by collect() on the
+// main thread. It still decodes the streams of clips in memory itself (Vorbis included).
 #pragma once
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -27,37 +51,81 @@
 
 namespace radical::audio {
 
+// Where a stream's opening took its time (Mixer::set_open_hook).
+struct OpenTimes {
+    const ClipAudio* clip = nullptr;
+    int64_t frame = 0;            // the clip frame it starts at
+    bool worker = false;          // opened on the streamer thread, not the main thread
+    bool clip_read = false;       // this is the loader's read of the clip, not a stream's opening
+    bool ok = true;               // the read or the opening worked
+    double decoder_seconds = 0;   // the decoder made and seeked (a Vorbis setup's rebuild included); a clip read's time
+    double fill_seconds = 0;      // the first part decoded into the ring
+    double file_seconds = 0;      // of both, the file's open and reads
+    size_t frames = 0;            // frames in that first part
+};
+
 class Stream {
 public:
+    // A stream opened now, with its decoder.
     Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames, bool loop);
+    // A stream opened later by open(), at clip frame `frame` (the streamer's).
+    Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop);
+    // Producer, once, on a stream made unopened whose clip is read: makes the decoder and a ring of
+    // `capacity_frames`, decodes the first `prefill` frames, then shows the stream opened. False if the
+    // clip can't be decoded: the stream ends then (drained). `times` gets where the time went.
+    bool open(size_t capacity_frames, size_t prefill, OpenTimes* times = nullptr);
+    // Ends a stream that can't be opened (its clip's read failed).
+    void fail();
+    bool opened() const { return state_.load(std::memory_order_acquire) == kOpened; }
+    bool settled() const { return state_.load(std::memory_order_acquire) != kUnopened; }  // opened or failed
+    // Below half its ring, and more to come: the streamer tops it up before it opens another stream.
+    bool low() const;
     // Producer: decodes into the free space (up to max_frames when >= 0), wrapping to the start
-    // while `loop` is set. Returns frames written.
+    // while `loop` is set. Returns frames written. Only on an opened stream.
     size_t fill(int64_t max_frames = -1);
-    bool wants_fill() const;  // free space is a quarter of the ring or more
+    bool wants_fill() const;  // free space is a quarter of the ring or more (an opened stream)
     // Consumer.
     size_t available() const { return write_.load(std::memory_order_acquire) - read_.load(std::memory_order_relaxed); }
     size_t read(float* dst, size_t frames);
     size_t skip(size_t frames);  // drops up to `frames` frames; returns how many
-    // The producer will write no more (end without loop, or a decode error) and all was read.
+    // The producer will write no more (end without loop, a decode error, or no opening) and all was read.
     bool drained() const;
 
     const std::shared_ptr<const ClipAudio>& clip() const { return clip_; }
+    // Once opened: the clip's channels, and the clip frame the stream starts at.
     int channels() const { return channels_; }
-    bool file_backed() const { return !clip_->in_memory(); }
+    int64_t first_frame() const { return first_frame_; }
+    // Read by the streamer: not opened yet, or a clip that isn't in memory.
+    bool file_backed() const { return !opened() || !clip_->in_memory(); }
+    // The producer's time reading the file so far.
+    double file_seconds() const { return decoder_ ? decoder_->file_seconds() : 0; }
 
     std::atomic<bool> loop{false};
-    std::atomic<bool> released{false};  // the mixer is done with it
+    std::atomic<bool> released{false};   // the mixer is done with it: the streamer neither opens nor fills it
+    std::atomic<bool> cancelled{false};  // no voice will start on it (main thread): the streamer doesn't open it
+
+    // Main thread (Mixer::collect): logs what the stream met since the last call (a decode error, data
+    // shorter than the header says, a clip with too many channels). The threads that fill it don't log.
+    bool has_report() const { return report_.load(std::memory_order_acquire) != 0; }
+    void report();
 
 private:
+    enum { kUnopened, kOpened, kFailed };
     std::shared_ptr<const ClipAudio> clip_;
     std::unique_ptr<Decoder> decoder_;
     int channels_;
-    size_t capacity_;
+    int64_t first_frame_ = 0;
+    std::atomic<int> state_{kUnopened};
+    size_t capacity_ = 0;
     std::vector<float> ring_;
     std::atomic<size_t> write_{0}, read_{0};  // frames, monotonic
     std::atomic<bool> finished_{false};
     std::atomic<bool> error_{false};
     int64_t position_ = 0;  // clip frame the producer decodes next
+    // What report() logs: bits set by the producer, and the clip frame where it happened.
+    enum : int { kReportDecodeError = 1, kReportShort = 2, kReportChannels = 4 };
+    std::atomic<int> report_{0};
+    std::atomic<int64_t> report_decode_at_{0}, report_short_at_{0};
     bool warned_short_ = false;
 };
 
@@ -68,8 +136,11 @@ struct SourceShared {
     std::atomic<uint32_t> stop_seen{0};      // last stop serial the mixer received
     std::atomic<int32_t> oneshots_live{0};   // one-shot voices the mixer holds
     std::atomic<int64_t> position{0};        // clip frame of the main voice
-    std::atomic<uint32_t> position_serial{0};
+    std::atomic<uint64_t> position_tag{0};   // the voice's serial and seek it is of (position_tag_of), stored after it
 };
+
+// position_tag: which voice, and which seek of it, a published position is of.
+inline uint64_t position_tag_of(uint32_t serial, uint32_t seek) { return uint64_t(serial) << 32 | seek; }
 
 // One AudioSource, main-thread side.
 struct Source {
@@ -83,6 +154,8 @@ struct Source {
     int64_t start_frame = 0;
     // State.
     uint32_t serial = 0;   // main voice generation; changes on every play, stop and clip change
+    uint32_t seek = 0;     // seeks of the main voice (AudioSource.time while it plays)
+    int64_t play_frame = 0;  // the clip frame the main voice was played or last seeked at
     bool active = false;   // the main voice was started and not stopped
     bool paused = false;
     double scheduled_start = -1;  // DSP frame of a PlayScheduled start still ahead, else -1
@@ -137,8 +210,34 @@ public:
     int64_t dsp_frames() const { return clock_.load(std::memory_order_acquire); }
     double dsp_time() const { return double(dsp_frames()) / double(config_.rate); }
 
-    // Frees streams the mixer released. Main thread, any time (also done by the other calls).
+    // Frees streams the mixer released, and logs what streams met (Stream::report). Main thread, any time
+    // (also done by the other calls).
     void collect();
+    // Stops the streamer and the loader and waits for them (audio::shutdown, before the files and the trace
+    // they use go away). Streams that aren't opened yet stay so. Main thread.
+    void stop_workers();
+
+    // Reads a clip that isn't read yet (ClipAudio::deferred) on the loader thread, once; in frame-driven
+    // runs, now. Any thread but the mixer's. Plays do this themselves; this is for loading ahead (Unity's
+    // loadInBackground).
+    void load_clip(const std::shared_ptr<const ClipAudio>& clip);
+
+    // Called after each stream is opened and each clip read by the loader, on the thread that did it
+    // (tracing). Set before any play.
+    void set_open_hook(std::function<void(const OpenTimes&)> hook) { open_hook_ = std::move(hook); }
+    // Streams opened on the main thread since the last call, and their time (OpenTimes): main thread.
+    struct MainOpens {
+        int opens = 0;
+        double seconds = 0, file_seconds = 0;
+    };
+    MainOpens take_main_opens();
+    // Voices that started sounding since the last call, and the longest delay among them in output
+    // frames: from the clock at their Play (or their scheduled start) to their first output sample.
+    void take_starts(int& starts, int64_t& delay_max_frames);
+    // Clips the loader read and streams the streamer opened since the last call, and their time.
+    void take_worker(int& reads, int& opens, double& seconds);
+    // Voices waiting for their stream to open, at the last DSP block.
+    int waiting() const { return waiting_.load(std::memory_order_relaxed); }
 
     // --- Mixer thread -----------------------------------------------------------------------
     // Mixes `frames` stereo frames (interleaved float) into out, in whole DSP blocks (the rest
@@ -149,6 +248,7 @@ public:
     struct Stats {
         std::atomic<uint64_t> blocks{0}, voices_started{0}, voices_ended{0}, underruns{0}, virtual_blocks{0},
             stolen{0}, peak_voices{0};
+        std::atomic<int64_t> start_delay_max{0};  // the run's longest start delay, output frames
     };
     const Stats& stats() const { return stats_; }
 
@@ -162,17 +262,23 @@ private:
     void finish_voice(Voice& v);
     void apply(Command& c);
     void streamer_main();
+    void loader_main();
+    void open_on_streamer(Stream& s);
+    size_t capacity_for(const ClipAudio& clip) const;
     bool main_alive(const Source& s) const;  // the main voice was started and hasn't ended
     double start_time(const Voice& v, int64_t now) const;
     int64_t first_output(const Voice& v, int64_t now) const;
 
     MixerConfig config_;
+    std::function<void(const OpenTimes&)> open_hook_;
     // Main thread.
+    MainOpens main_opens_;
     std::vector<std::shared_ptr<Stream>> streams_;  // every live stream (owner)
     float listener_volume_ = 1;
     bool listener_paused_ = false;
     // Queue.
     std::mutex queue_mutex_;
+    std::vector<Voice*> collected_;  // main thread: graveyard_'s spare, so neither loses its capacity
     std::vector<Command>* pending_;
     std::vector<Command>* taken_;
     // Mixer thread.
@@ -186,11 +292,24 @@ private:
     bool paused_all_ = false;
     std::atomic<int64_t> clock_{0};
     Stats stats_;
+    std::atomic<int> frame_starts_{0};
+    std::atomic<int64_t> frame_delay_max_{0};
     // Streamer.
     std::mutex streams_mutex_;  // guards streams_ against the streamer
     std::condition_variable streamer_cv_;
     platform::NativeThread streamer_;  // never runs managed code: not a GC thread on the Vita
     std::atomic<bool> quit_{false};
+    // Loader.
+    std::mutex load_mutex_;
+    std::condition_variable load_cv_;
+    std::vector<std::shared_ptr<const ClipAudio>> load_queue_;
+    platform::NativeThread loader_;  // never runs managed code either
+    bool loader_running_ = false;
+    // Worker figures (take_worker), and the voices waiting (mixer thread).
+    std::atomic<int> worker_reads_{0}, worker_opens_{0};
+    std::atomic<bool> streams_low_{false};  // a stream that plays is below half its ring (the streamer's last pass)
+    std::atomic<int64_t> worker_ns_{0};
+    std::atomic<int> waiting_{0};
 };
 
 }  // namespace radical::audio

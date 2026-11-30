@@ -251,12 +251,48 @@ T2D's start-up on .139 (2026-11-30, t2d-radical `docs/vita.md`, "Start-up") came
 - **Sources by XXH3-128** (texture-pack.md, "Identifying sources"): SHA-256 of 47 MB of atlases was 5.0 s, XXH3-128 is 0.27 s.
 - **The source's TextAsset by `TextAsset.bytes`' hint** (texture-pack.md, "Stand-ins"): comparing the bytes was 0.76 s.
 - **A streaming AudioClip's bank header is read at its first play** (`audio::clip_loaded`, `audio::set_source_clip`). With `preloadAudioData`, every clip read its FSB5 bank's header (a 4 KiB read at its offset in the resource file) as it loaded, though a streaming clip keeps nothing in memory. T2D loads 930 of them in `Main.main`: 5.3 s, 5.7 ms a read. A clip that isn't streamed still loads its data with it.
-  - Exactly when: assigning a clip to an AudioSource (`AudioSource.clip` or `.resource`) reads nothing; it stops what the source played, as Unity's does. The header is read on the main thread by the first of `Play`, `PlayDelayed`, `PlayScheduled`, `PlayOneShot` or setting `AudioSource.time` with that clip, once per clip. The mixer's and the streamer's threads never read it: they get the clip's data only from a `Play`.
+  - Exactly when: assigning a clip to an AudioSource (`AudioSource.clip` or `.resource`) reads nothing; it stops what the source played, as Unity's does. The first of `Play`, `PlayDelayed`, `PlayScheduled`, `PlayOneShot` or setting `AudioSource.time` with that clip makes its data, once per clip, and the mixer's loader thread reads the header when a voice of it opens ("First plays on a console", below). Before that change the main thread read it at that first use.
   - A header that can't be read (no file, or no FSB5 bank at the clip's offset) is logged once, and the clip plays nothing from then on: the failure is kept, not read again at every `Play`. The game's data doesn't change while it runs, so a second read would fail the same way and cost a card read each time.
   - The `audio` probe (`--probe audio`) checks each of these with the AudioSource icalls on clips of the data's own bank.
   - On PC the title's audio (1,500 frames, to a WAV) is byte-identical before and after, and before and after the read moved from `AudioSource.clip` to the first play. On .139 after that move, frame 0 ended at 15.3 s and frame 100 at 22.5 s (15.2 and 22.7 s before).
 
 What the rest is, and what is left, is in the port's page.
+
+## First plays on a console
+
+On .139 the worst frames left in T2D's level 1 were the ones where a sound played for the first time: 392 (the attract sequence's first sounds and the audio engine's start) and 2939 (the level's music) took 154-199 ms in every run. `RADICAL_AUDIO_TRACE=1` and the `au_` columns of `frames.tsv` (`player/stats.h`, `audio::take_frame`) showed where a first play went, all of it on the main thread, in the `Play` call:
+- **The Vorbis setup header's rebuild**: 92-96 ms, once per setup (`audio::vorbis_headers`). It ran `vorbis_analysis_init`, which builds the encoder's transforms, envelope and psychoacoustic tables only to own the header packets' memory.
+- **The clip's bank header**: a 4 KiB read, 3-7 ms.
+- **The stream's open**: the decoder (about 10 ms for a Vorbis clip, its synthesis state) and the first 4,096 frames, whose 64 KiB read of the card took 3-12 ms and up to 130 ms while other reads ran.
+- That first part's read came at **every** `Play` of a streaming clip, not only the first: T2D's sound effects are streaming PCM16, so each shot read the card for 3-11 ms on the main thread.
+- **The engine's start** at the first audio call (the sceAudioOut port and the output's thread): 10-15 ms.
+
+Now (`runtime/audio/mixer.h`, "Opening"):
+- **A `Play` costs the main thread no file access and no decoding.** A clip's data is made deferred (`ClipAudio::deferred`, with the format its AudioClip declares). The mixer's loader thread reads the clip, the only thread that reads a bank, and the streamer thread opens each voice's stream: the decoder at its start frame and the first part. Until then the voice waits, silent, outside the voice limits and with its cursor still; `isPlaying` is true, and its position is the frame it will start at (a preset `time`, or 0). It starts at the first DSP block after, or at its scheduled time if that is still ahead: Unity documents `PlayScheduled` as the way to have a stream prepared ahead of its time. A seek (`AudioSource.time`) of a voice that plays gives it a new stream, which it waits for the same way, and it goes on from exactly the frame asked for. A voice whose clip can't be read ends, as if it had ended, and so does one whose stream fails later, a looping one included. The AudioClip's declared format only stands in until the bank is read: a clip that declares 0 channels still plays by its bank's.
+- **One read for a streaming clip's header and the start of its sound.** The loader reads the bank's first 32 KiB at once and keeps the sound's part (`ClipAudio::set_read_ahead`), so a voice's first 4,096 frames decode from memory, at every `Play`. A read that runs past the kept part takes what it holds from memory and only the rest from the card. At most 8 MiB are kept over all clips; a clip whose part doesn't fit in what is left keeps none (nothing is evicted, since decoders read the kept bytes without a lock), and a clip's part is given back when the clip is freed.
+- **A clip kept in memory is its bank as read**, one buffer: the sound is a range of it, not a copy (a 25 MiB PCM16 clip needed about 50 MiB free before). A clip decompressed at load decodes straight into the PCM it keeps and lets the compressed bank go. The loader reads a bank in pieces of 256 KiB.
+- **The Vorbis headers are packed from the encoder's setup alone** (`runtime/audio/vorbis_setup.c`): the same bytes, which `radical-audio mixtest` checks for 60 setups, in 1.4 ms on the console.
+- **Unity's other loads**: a clip that isn't streamed loads on the main thread at its first use, as Unity's does, unless it loads in the background (`loadInBackground`), which the loader reads. Loading such a clip doesn't start the audio engine: one loaded before the first audio call waits for the engine, so a frame-driven run's clock starts where it did. Frame-driven runs (a WAV) read and open at the `Play` as before, so their mix is deterministic: T2D's title and level audio on PC are byte-identical to main's.
+- **The voices that play come first.** The streamer tops up the streams that play (the emptiest first) before it opens a new one, and opens one at a time, only while none is below half its ring (or after 8 passes held back). Between the pieces of a bank the loader waits while a stream that plays is below half. A stream whose voice is gone before it opened (`Stop`, another `Play`, the source destroyed) is never opened. A resource file is read through `SharedFile`, which opens it again (up to 3 handles) rather than hold the streamer's refill behind the loader's read of another clip in the same file.
+- **The mixer thread doesn't log, read a file or allocate in steady state.** What a stream meets (a decode error, data shorter than its header says) is kept in the stream and logged by the main thread (`Mixer::collect`); the voice limits sort without `stable_sort`'s buffer; the voices' graveyard keeps its room. It still decodes the streams of clips kept in memory itself, Vorbis included. The worker threads' trace lines are logged by the main thread at the frame's end, since a log line is a flushed write to the card.
+- **Shutdown** stops the loader and the streamer (`Mixer::stop_workers`) before the files, clips and trace they use go, and the engine is torn down before them too.
+
+T2D on .139 (2026-12-01, 444 MHz, the format 7 pack, untraced; two level 1 runs and two title runs each, interleaved; t2d-radical `docs/vita.md`, "First plays"):
+
+| | main (`76ff3c6`) | this change |
+|---|---|---|
+| Level 1, frames 100-3999: work p50 / p99 / max | 16.50 / 18.01 / 188.7; 16.50 / 17.72 / 185.4 | 16.49 / 16.58 / 106.1; 16.49 / 16.73 / 104.5 |
+| Level 1, playing (3000-3699): p99 | 20.15; 18.36 | 16.58; 17.22 |
+| Frame 392 (level / title) | 189, 185 / 176, 195 | 39, 47 / 48, 44 |
+| Frame 2939 (the level's music) | 174, 154 | 100, 96 (0.3 ms of it audio) |
+| The main thread in audio calls, a level run | 1,144 and 1,126 ms (clip reads 254, opens 692-702) | 212 and 210 ms (no reads, no opens) |
+| Frames with a first play: audio on the main thread, p50 / max | 9.8 / 167 ms; 8.2 / 164 | 0.14 / 15 ms; 0.14 / 19 |
+| The longest delay from a `Play` (or its scheduled time) to its first sample | 21.3 ms (one block) | 64.0 ms |
+| Underruns | 0 | 0 |
+
+After the review's fixes (`f6a7a25`; a second session the same night, two level 1 runs and one title run each, interleaved against the same main VPK): every run passed with 0 underruns. Level 1, frames 100-3999: p99 16.64 and 16.64, max 104.8 and 105.4 ms (main 19.75 and 19.23, max 197.5 and 209.1); playing (3000-3699) p99 16.82 and 17.45 (main 21.89 and 23.31); frame 392 67 and 85, title 58 (main 198, 209 and 196); frame 2939 105 and 105, none of it audio (main 168 and 166). After the 32 logged plays a `Play` costs the main thread 0.24 ms (0.26 before the fixes). The session's log writes cost more on both sides, about 100 ms over the first 32 plays. The longest delay to a first sample was 85 and 107 ms in the level runs (64 in the title): a new stream now waits for the streams that play.
+
+What remains of the audio's main-thread time is the log: the first 32 play events and the icalls' first calls each write a line, and on the console each line is a flushed write to `ux0:` of 5-10 ms. Frame 2939's other 96-100 ms are the game's own work as the level starts (287 KiB allocated) and two such lines.
 
 ## What the first game run found
 

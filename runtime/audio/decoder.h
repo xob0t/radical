@@ -5,7 +5,10 @@
 // interleaved float in [-1, 1], at the sound's own rate and channel count.
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -19,6 +22,11 @@ class IFile;
 
 namespace radical::audio {
 
+// A steady clock in seconds, for the audio code's own timing.
+inline double now_seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 class Bytes {
 public:
     virtual ~Bytes() = default;
@@ -29,6 +37,12 @@ public:
     virtual bool in_memory() const = 0;
     // Memory ranges: the bytes themselves, else null.
     virtual const uint8_t* data() const { return nullptr; }
+    // The `len` bytes at `offset` if they are in memory (all of a memory range, or a file range's read-ahead),
+    // else null.
+    virtual const uint8_t* view(uint64_t offset, size_t len) const {
+        const uint8_t* d = data();
+        return d && offset <= size() && len <= size() - offset ? d + offset : nullptr;
+    }
 };
 
 class MemoryBytes : public Bytes {
@@ -43,17 +57,31 @@ private:
     std::vector<uint8_t> bytes_;
 };
 
-// A file opened once and read from any thread (reads are serialized).
+// A file read from any thread. Each handle reads one thing at a time; a read that finds every handle busy
+// opens another (up to kMaxHandles, given `reopen`), so a slow read (the loader's of a clip's bank) never
+// holds a read of the same file by another thread (the streamer's refill of a voice that plays). Past
+// kMaxHandles a read waits for the first handle.
 class SharedFile {
 public:
-    explicit SharedFile(std::unique_ptr<serialize::IFile> file);
+    static constexpr int kMaxHandles = 3;
+    using Reopen = std::function<std::unique_ptr<serialize::IFile>()>;
+    explicit SharedFile(std::unique_ptr<serialize::IFile> file, Reopen reopen = nullptr);
     ~SharedFile();
-    uint64_t size() const;
+    uint64_t size() const { return size_; }
     bool read(uint64_t offset, void* dst, size_t len);
+    int handles() const { return count_.load(std::memory_order_acquire); }
 
 private:
-    std::unique_ptr<serialize::IFile> file_;
-    std::mutex mutex_;
+    struct Handle {
+        std::unique_ptr<serialize::IFile> file;
+        std::mutex mutex;
+    };
+    uint64_t size_ = 0;
+    Reopen reopen_;  // set once, at construction
+    std::atomic<bool> can_reopen_{false};
+    std::unique_ptr<Handle> handles_[kMaxHandles];  // the first count_ are set, and stay
+    std::atomic<int> count_{0};
+    std::mutex open_mutex_;  // one thread adds a handle at a time
 };
 
 class FileBytes : public Bytes {
@@ -82,11 +110,22 @@ public:
     int64_t length() const { return length_; }  // frames
     int64_t position() const { return position_; }
     bool failed() const { return failed_; }
+    // Seconds spent reading a file (data that isn't in memory) so far.
+    double file_seconds() const { return file_seconds_; }
 
 protected:
+    // Reads through `data`, timing it when it reads a file.
+    bool read_bytes(Bytes& data, uint64_t offset, void* dst, size_t len) {
+        if (data.in_memory()) return data.read(offset, dst, len);
+        const double t0 = now_seconds();
+        const bool ok = data.read(offset, dst, len);
+        file_seconds_ += now_seconds() - t0;
+        return ok;
+    }
     int channels_ = 0, rate_ = 0;
     int64_t length_ = 0, position_ = 0;
     bool failed_ = false;
+    double file_seconds_ = 0;
 };
 
 // A decoder for `sound`, whose data (only the sound's data range, not the whole bank) is

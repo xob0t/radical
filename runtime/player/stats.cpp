@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "audio/audio.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/platform.h"
@@ -45,7 +46,10 @@ const char* const kColumns[] = {"frame", "work_ms", "trim_ms", "draw_mesh", "dev
                                 "tp_preloaded", "tp_preload_wasted", "tp_preload_cancelled", "tp_worker_ms",
                                 "tp_prepared_mib", "tp_main_read_ms", "tp_main_hash_ms", "tp_main_decode_ms",
                                 "tp_worker_read_ms", "tp_worker_hash_ms", "tp_worker_decode_ms", "tp_main_open_ms",
-                                "tp_worker_open_ms", "tp_worker_gated_ms", "host_ms"};
+                                "tp_worker_open_ms", "tp_worker_gated_ms", "au_plays", "au_clip_reads", "au_opens",
+                                "au_main_ms", "au_start_ms", "au_read_ms", "au_open_ms", "au_file_ms",
+                                "au_worker_reads", "au_worker_opens", "au_worker_ms", "au_starts", "au_start_delay_ms",
+                                "au_waiting", "host_ms"};
 constexpr size_t kBaseColumns = sizeof kColumns / sizeof kColumns[0];
 std::string g_frames_path;
 std::vector<std::string> g_host_names;
@@ -291,6 +295,7 @@ void frame_end(int frame, double work_seconds) {
     g_draw_last = t;
     // The texture pack's figures are taken every frame, so each row counts that frame alone.
     const render::texture_pack::FrameFigures tp = render::texture_pack::take_frame();
+    const audio::FrameFigures au = audio::take_frame();
     g_recorded_frames++;
     if (tp.loads > 0) {
         g_load_counts.push_back(float(tp.loads));
@@ -310,7 +315,12 @@ void frame_end(int frame, double work_seconds) {
                              float(tp.main_hash_seconds * 1000), float(tp.main_decode_seconds * 1000),
                              float(tp.worker_read_seconds * 1000), float(tp.worker_hash_seconds * 1000),
                              float(tp.worker_decode_seconds * 1000), float(tp.main_open_seconds * 1000),
-                             float(tp.worker_open_seconds * 1000), float(tp.worker_gated_seconds * 1000), 0.0f};
+                             float(tp.worker_open_seconds * 1000), float(tp.worker_gated_seconds * 1000),
+                             float(au.plays), float(au.clip_reads), float(au.opens), float(au.main_seconds * 1000),
+                             float(au.start_seconds * 1000), float(au.read_seconds * 1000),
+                             float(au.open_seconds * 1000), float(au.file_seconds * 1000), float(au.worker_reads),
+                             float(au.worker_opens), float(au.worker_seconds * 1000), float(au.starts),
+                             float(au.start_delay_max * 1000), float(au.waiting), 0.0f};
         static_assert(sizeof row / sizeof row[0] == kBaseColumns, "a value for every column");
         record(row, kBaseColumns);
         g_trim_seconds = 0;

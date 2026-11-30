@@ -141,6 +141,35 @@ class GcColumns(unittest.TestCase):
             self.assertIn("GC: 2 collections in 2 frames, 160.0 ms (at most 80.0 in a frame), the world stopped 55.0 ms",
                           out.getvalue())
 
+    def test_audio_summary(self):
+        cols = ["frame", "work_ms", "au_plays", "au_clip_reads", "au_opens", "au_main_ms", "au_start_ms", "au_read_ms",
+                "au_open_ms", "au_file_ms", "au_worker_reads", "au_worker_opens", "au_worker_ms", "au_starts",
+                "au_start_delay_ms", "au_waiting", "c_heap_used_mib"]
+        rows = ""
+        for i in range(20):
+            first = i == 14
+            v = {"frame": i, "work_ms": 16.5, "au_plays": 2 if first else 0, "au_clip_reads": 1 if first else 0,
+                 "au_opens": 2 if first else 0, "au_main_ms": 9.5 if first else 0.25, "au_start_ms": 0,
+                 "au_read_ms": 4.0 if first else 0, "au_open_ms": 5.0 if first else 0, "au_file_ms": 6.0 if first else 0,
+                 "au_worker_reads": 0, "au_worker_opens": 1 if i == 15 else 0, "au_worker_ms": 3.0 if i == 15 else 0,
+                 "au_starts": 2 if i == 15 else 0, "au_start_delay_ms": 21.3 if i == 15 else 0,
+                 "au_waiting": 1 if first else 0, "c_heap_used_mib": 40}
+            rows += "\t".join(str(v[c]) for c in cols) + "\n"
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "frames.tsv"
+            p.write_text("\t".join(cols) + "\n" + rows, encoding="utf-8")
+            s = frames.summarize(frames.read(p), 10, 19)
+            self.assertEqual((s["au_plays"], s["au_main_ms_max"], s["au_main_worst_frame"], s["au_clip_reads"],
+                              s["au_worker_opens"], s["au_start_delay_max"], s["au_waiting_max"]),
+                             (2, 9.5, 14, 1, 1, 21.3, 1))
+            self.assertEqual(list(s["peaks"]), ["c_heap_used_mib"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                frames.main([str(p)])
+            self.assertIn("audio: 2 plays, the main thread 11.75 ms"[:28], out.getvalue())
+            self.assertIn("at most 9.5 in a frame, frame 14", out.getvalue())
+            self.assertIn("2 voices started, the longest delay 21.3 ms", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

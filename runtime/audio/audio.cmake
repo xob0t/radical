@@ -43,8 +43,9 @@ add_library(radical_vorbis STATIC
   ${V}/lookup.c ${V}/block.c ${V}/codebook.c ${V}/envelope.c ${V}/floor0.c ${V}/floor1.c ${V}/info.c ${V}/lpc.c
   ${V}/lsp.c ${V}/mapping0.c ${V}/mdct.c ${V}/registry.c ${V}/res0.c ${V}/sharedbook.c ${V}/smallft.c
   ${V}/synthesis.c ${V}/window.c ${V}/psy.c ${V}/bitrate.c ${V}/analysis.c
-  # encoder setup (header rebuild only)
+  # encoder setup (header rebuild only), and its headers packed without the encoder's state
   ${V}/vorbisenc.c
+  ${CMAKE_CURRENT_LIST_DIR}/vorbis_setup.c
 )
 target_include_directories(radical_vorbis SYSTEM PUBLIC
   ${RADICAL_OGG_CONFIG_DIR} ${xiph_ogg_SOURCE_DIR}/include ${xiph_vorbis_SOURCE_DIR}/include)
