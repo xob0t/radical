@@ -51,6 +51,7 @@ struct Page {
     int64_t lru = 0;
     uint32_t loads = 0;
     uint64_t no_memory = 0;  // the frame (epoch) in which it last had no memory: not tried again in it
+    uint64_t drawn_epoch = 0;  // the frame (epoch) in which it was last drawn from
 };
 
 struct Stats {
@@ -82,6 +83,8 @@ struct State {
     uint64_t window_loads = 0, window_evictions = 0;
     size_t window_peak = 0;
     std::vector<char> drawn_in_window;
+    Stats frame_base;          // the counters at the last take_frame()
+    uint32_t frame_drawn = 0;  // pages drawn from since then
     std::vector<std::function<void()>> on_close;
 };
 State g;
@@ -700,6 +703,10 @@ gfx::Texture* acquire(int i, Acquire* result) {
     if (p.bad) return nullptr;
     p.lru = ++g.touches;
     g.drawn_in_window[size_t(i)] = 1;
+    if (p.drawn_epoch != g.epoch) {
+        p.drawn_epoch = g.epoch;
+        g.frame_drawn++;
+    }
     if (p.tex) {
         p.pins++;
         res = Acquire::Ok;
@@ -853,6 +860,29 @@ void count(Outcome o, Texture2D* stand_in) {
 }
 
 size_t resident_bytes() { return g.resident; }
+size_t budget() { return g.budget; }
+
+FrameFigures take_frame() {
+    FrameFigures f;
+    if (!g.active) return f;
+    const Stats& s = g.stats;
+    const Stats& b = g.frame_base;
+    f.resident = g.resident;
+    f.in_flight = in_flight_bytes();
+    f.drawn = g.frame_drawn;
+    f.loads = uint32_t(s.loads - b.loads);
+    f.evictions = uint32_t(s.evictions - b.evictions);
+    f.waits = uint32_t(s.waits - b.waits);
+    f.load_seconds = s.load_seconds - b.load_seconds;
+    f.wait_seconds = s.wait_seconds - b.wait_seconds;
+    f.redirected = uint32_t(s.outcomes[int(Outcome::Redirected)] - b.outcomes[int(Outcome::Redirected)]);
+    for (Outcome o : {Outcome::DecodedNoFrame, Outcome::DecodedPass, Outcome::DecodedUnsupported, Outcome::DecodedPage,
+                      Outcome::FallbackNoMemory})
+        f.from_source += uint32_t(s.outcomes[int(o)] - b.outcomes[int(o)]);
+    g.frame_base = g.stats;
+    g.frame_drawn = 0;
+    return f;
+}
 
 Snapshot snapshot() {
     Snapshot s;

@@ -42,6 +42,16 @@ float stick(uint8_t v) {
 }  // namespace
 
 void platform_init() {
+    if (script_active()) {
+        // An input script drives input (input/script.cpp): the pad and the touch panel stay off, as the PC's pads
+        // do, or each poll would put the real pad's state over the script's buttons and axes. Joystick 1 keeps its
+        // name and the layout, so the game sees the PS Vita's pad, which the script plays.
+        joystick_connect(1, "PS Vita");
+        mouse_present(true);
+        set_touch_supported(true);
+        RLOG("input", "PS Vita pad as joystick 1, driven by the input script (the pad and the touch panel are off)");
+        return;
+    }
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
     sceTouchGetPanelInfo(SCE_TOUCH_PORT_FRONT, &g_panel);

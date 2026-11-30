@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -33,6 +34,18 @@ int g_slow_logged = 0;
 constexpr float kSlowMs = 50.0f;  // frames slower than this get their own line
 constexpr int kSlowLines = 200;   // at most this many
 constexpr int kStartupFrames[] = {0, 100};  // frames whose end gets a "start-up" line
+
+// The per-frame record (frames.tsv): kColumns values a frame, then the host's.
+const char* const kColumns[] = {"frame", "work_ms", "draw_mesh", "device_draws", "tp_resident_mib", "tp_in_flight_mib",
+                                "tp_drawn", "tp_loads", "tp_evictions", "tp_waits", "tp_load_ms", "tp_wait_ms",
+                                "tp_redirected", "tp_from_source"};
+constexpr size_t kMaxRecordFrames = 200000;  // about 14 MiB at most with a few host columns
+std::string g_frames_path;
+std::vector<std::string> g_host_names;
+std::function<void(std::vector<float>&)> g_host_values;
+std::vector<float> g_record;  // row after row
+size_t g_row_width = 0;
+std::vector<float> g_host_row;
 
 // Per-frame draw figures of the current window.
 struct DrawFrame {
@@ -162,6 +175,56 @@ void log_draws(int first, int last) {
     g_draw_window.clear();
 }
 
+// frames.tsv, and the texture pack's per-frame summary line.
+void write_record() {
+    if (g_frames_path.empty() || !g_row_width) return;
+    const size_t rows = g_record.size() / g_row_width;
+    std::vector<float> loaded_ms, loads;
+    for (size_t r = 0; r < rows; r++) {
+        const float* row = &g_record[r * g_row_width];
+        if (row[7] > 0) {  // tp_loads
+            loads.push_back(row[7]);
+            loaded_ms.push_back(row[10]);
+        }
+    }
+    if (render::texture_pack::active()) {
+        if (loads.empty()) {
+            RLOG("stats", "texture-pack per frame: no frame loaded a page");
+        } else {
+            const size_t n = loads.size();
+            float l50 = quantile(loads, 0.5), l99 = quantile(loads, 0.99), lmax = *std::max_element(loads.begin(), loads.end());
+            float t50 = quantile(loaded_ms, 0.5), t99 = quantile(loaded_ms, 0.99);
+            float tmax = *std::max_element(loaded_ms.begin(), loaded_ms.end());
+            RLOG("stats", "texture-pack per frame: %zu of %zu frames loaded pages; among them loads p50 %.0f p99 %.0f max %.0f, "
+                 "load time p50 %.2f p99 %.2f max %.2f ms", n, rows, l50, l99, lmax, t50, t99, tmax);
+        }
+    }
+    std::FILE* f = std::fopen(g_frames_path.c_str(), "w");
+    if (!f) {
+        RWARN("stats", "cannot write %s", g_frames_path.c_str());
+        return;
+    }
+    std::string line;
+    for (const char* c : kColumns) line += std::string(line.empty() ? "" : "\t") + c;
+    for (const std::string& c : g_host_names) line += "\t" + c;
+    std::fprintf(f, "%s\n", line.c_str());
+    char buf[32];
+    for (size_t r = 0; r < rows; r++) {
+        line.clear();
+        for (size_t c = 0; c < g_row_width; c++) {
+            const float v = g_record[r * g_row_width + c];
+            // Counts as integers, times and sizes with two decimals.
+            if (v == float(int64_t(v)) && v < 1e9f && v > -1e9f) std::snprintf(buf, sizeof buf, "%lld", (long long)v);
+            else std::snprintf(buf, sizeof buf, "%.2f", double(v));
+            if (c) line += '\t';
+            line += buf;
+        }
+        std::fprintf(f, "%s\n", line.c_str());
+    }
+    std::fclose(f);
+    RLOG("stats", "per-frame record: %s (%zu frames)", g_frames_path.c_str(), rows);
+}
+
 }  // namespace
 
 void exclude(double seconds) { g_excluded += seconds; }
@@ -188,6 +251,21 @@ void frame_end(int frame, double work_seconds) {
                              t.buffer_write_bytes - g_draw_last.buffer_write_bytes, t.batches - g_draw_last.batches,
                              t.batched_draws - g_draw_last.batched_draws});
     g_draw_last = t;
+    // The texture pack's figures are taken every frame, so each row counts that frame alone.
+    const render::texture_pack::FrameFigures tp = render::texture_pack::take_frame();
+    if (!g_frames_path.empty() && size_t(frame) < kMaxRecordFrames) {
+        const DrawFrame& d = g_draw_window.back();
+        const float row[] = {float(frame), ms, float(d.draw_mesh), float(d.device_draws), float(mib(double(tp.resident))),
+                             float(mib(double(tp.in_flight))), float(tp.drawn), float(tp.loads), float(tp.evictions),
+                             float(tp.waits), float(tp.load_seconds * 1000), float(tp.wait_seconds * 1000),
+                             float(tp.redirected), float(tp.from_source)};
+        g_host_row.clear();
+        if (g_host_values) g_host_values(g_host_row);
+        g_host_row.resize(g_host_names.size(), 0.0f);
+        g_row_width = std::size(row) + g_host_names.size();
+        g_record.insert(g_record.end(), std::begin(row), std::end(row));
+        g_record.insert(g_record.end(), g_host_row.begin(), g_host_row.end());
+    }
     for (int f : kStartupFrames)
         if (frame == f) RLOG("stats", "start-up: frame %d ended %.0f ms after the process started", frame, platform::process_age_ms());
     if (g_window_first < 0) g_window_first = frame;
@@ -214,6 +292,14 @@ void run_end() {
     }
     log_memory("end of run");
     render::texture_pack::log_run_end();
+    write_record();
+}
+
+void set_frames_file(const std::string& path) { g_frames_path = path; }
+
+void set_host_columns(std::vector<std::string> names, std::function<void(std::vector<float>&)> values) {
+    g_host_names = std::move(names);
+    g_host_values = std::move(values);
 }
 
 }  // namespace radical::player::stats

@@ -419,6 +419,12 @@ void engine_managed_init() {
 
 int run(const Options& options) {
     timing::init();
+    // The per-frame record goes beside the icall report (stats.h).
+    if (!options.report_path.empty()) {
+        const size_t slash = options.report_path.find_last_of("/\\");
+        stats::set_frames_file((slash == std::string::npos ? std::string() : options.report_path.substr(0, slash + 1)) +
+                               "frames.tsv");
+    }
     apply_settings();
     screen::init();
     input::init();

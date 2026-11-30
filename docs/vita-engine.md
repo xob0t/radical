@@ -210,7 +210,7 @@ A game that keeps big decoded atlases can't fit them in the Vita's memory as the
 
 1. **A console run** of this VPK, by the console queue. It needs the user's `libshacccg.suprx` in `ur0:data` (see above).
 2. **The managed side**: done in [vita-game.md](vita-game.md). libil2cpp is linked, `il2cpp_api` is bound statically, the ARM icall thunks carry the icall's index, and a game build has one thread-creation wrap.
-3. **Texture substitution's next steps** ([texture-pack.md](texture-pack.md), "What's left"): loading pages ahead of their first draw, and a budget from free CDRAM. The Vita game host doesn't open a texture pack yet ([vita-game.md](vita-game.md), "Open").
+3. **Texture substitution's next steps** ([texture-pack.md](texture-pack.md), "What's left"): loading pages ahead of their first draw. The Vita game host opens a port's texture pack with a budget from free CDRAM ([vita-game.md](vita-game.md), "The texture pack").
 4. **GXM features T2D doesn't need yet:** mip chains, stencil, MSAA, depth kept across scene splits, BC7 decode, non-square swizzle check, instancing.
 5. **Batch rings.** The renderer's batch rings are 4 + 1 MiB; T2D writes at most 28 KiB a frame into them. Sizing them per platform would save about 4.5 MiB of LPDDR.
 6. **Audio peaks.** The audio output clamps. A limiter would keep T2D's 2x peaks from clipping audibly.

@@ -48,6 +48,10 @@ radical.exe --game <game> --frames N --texture-pack <manifest> [--texture-budget
 
 `RADICAL_TEXTURE_PACK` and `RADICAL_TEXTURE_BUDGET` set the same when the options aren't given. A relative manifest path is resolved against the launch directory, as `--game` is.
 
+On the Vita, the game host opens the pack the game pack's `vita.texture_pack` names, with a budget from free CDRAM by default ([vita-game.md](vita-game.md), "The texture pack").
+
+Every host writes `frames.tsv` beside the icall report: per frame, the pages resident and in flight, the pages drawn, loads, evictions, waits and their time ([vita-game.md](vita-game.md)).
+
 ## What the engine does
 
 All of it is in `runtime/render/texture_pack.{h,cpp}`, with the draw-side rules in `runtime/render/renderer.cpp` ("texture packs: which draws may leave the stand-in").
@@ -151,8 +155,8 @@ A draw that can't go to a page has two ways out:
 
 ## What's left
 
-1. **Loading ahead.** A page is read at its first draw, which stalls that frame. The engine doesn't know a game's scenes. A port could add scene keys to the manifest so pages load before a scene starts, with a background loader.
-2. **A budget on the Vita** from free CDRAM, with overflow to LPDDR.
+1. **Loading ahead.** A page is read at its first draw, which stalls that frame. On Vita3K a game's worst frames loaded 5 to 26 pages, 32 to 42 ms, about 83% of it SHA-256 (vita-game.md). The engine doesn't know a game's scenes, but a port's packer groups pages by the scene sets that draw them. A proposal: the manifest names those groups (page lists), and the first draw from a group queues the group's other pages on a background thread that reads and hashes them, so the main thread only uploads. No game knowledge goes into the engine, and a group the game never reaches is never read.
+2. **The Vita's budget counts CDRAM only** (vita-game.md). Overflow into LPDDR would need a budget for the C heap and the GC heap too.
 3. **More declarations.** A pass that reads `_MainTex_TexelSize` or a non-identity `_MainTex_ST` could be served by declaring and moving the derived values too. Today it decodes its source.
 4. **Sources whose sides aren't powers of two** can't be in a pack: their pages couldn't be tori with exact UVs, and GXM can't repeat a linear texture that isn't a power of two.
 5. **Pinning on the Vita.** The Vita has no relative opens, so its pages are opened by path. Its file systems have no links, and type and size are checked on the descriptor.

@@ -32,6 +32,22 @@ struct MemoryStats {
 };
 MemoryStats memory_stats();
 
+// What new device memory could still be had now. Textures take CDRAM first: what the CDRAM heap's
+// shared blocks have free, then the kernel's free CDRAM in new blocks (an allocation of half a
+// block or more gets a block of its own). Only when CDRAM is full do they go to LPDDR, which is
+// the kernel's user memory that the C heap's arena and the GC heap grow into too.
+struct FreeMemory {
+    size_t heap_cdram = 0;    // free in the CDRAM heap's shared blocks
+    size_t kernel_cdram = 0;  // the kernel's free CDRAM (sceKernelGetFreeMemorySize)
+    size_t heap_lpddr = 0;    // free in the LPDDR heap's shared blocks
+    size_t kernel_user = 0;   // the kernel's free user memory
+    // What textures smaller than half a heap block can still get in CDRAM: the heap's free bytes,
+    // plus the kernel's free CDRAM in whole heap blocks (16 MiB).
+    size_t cdram_for_textures = 0;
+};
+// Zeros for the heaps when the device isn't up; the kernel's figures either way.
+FreeMemory free_memory();
+
 // Per-frame GPU figures for the probes: how long the CPU waited for the GPU (fences, read-back,
 // finish) since the last call.
 double take_gpu_wait_seconds();

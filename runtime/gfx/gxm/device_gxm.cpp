@@ -50,6 +50,7 @@ namespace {
 constexpr int kDisplayWidth = 960, kDisplayHeight = 544, kDisplayStride = 960;
 constexpr int kDisplayBuffers = 3;
 constexpr int kMaxPendingSwaps = 2;
+constexpr size_t kCdramBlock = size_t(16) << 20;  // the CDRAM heap's shared blocks
 constexpr int kSlots = 16;
 // Empty scenes read_pixels runs on the target before copying, for Vita3K's surface sync.
 constexpr int kReadbackScenes = 2;
@@ -633,7 +634,7 @@ bool GxmDevice::init() {
     }
     gxm_up_ = true;
     // CDRAM blocks are 256 KiB-granular; heap blocks of 16 MiB, LPDDR ones of 4 MiB.
-    heaps_[0] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, size_t(16) << 20, 256 * 1024, "CDRAM");
+    heaps_[0] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, kCdramBlock, 256 * 1024, "CDRAM");
     heaps_[1] = new Heap(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size_t(4) << 20, 4096, "LPDDR");
 
     void* vdm = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE);
@@ -1994,6 +1995,25 @@ void set_window_hook(WindowHook) {}
 namespace gxm {
 
 MemoryStats memory_stats() { return g_device ? g_device->stats() : MemoryStats(); }
+
+FreeMemory free_memory() {
+    FreeMemory f;
+    if (g_device) {
+        // reserved - used: own blocks are used whole, so this is what the shared blocks have free.
+        const MemoryStats s = g_device->stats();
+        f.heap_cdram = s.cdram.reserved - s.cdram.used;
+        f.heap_lpddr = s.lpddr.reserved - s.lpddr.used;
+    }
+    SceKernelFreeMemorySizeInfo fm;
+    std::memset(&fm, 0, sizeof fm);
+    fm.size = sizeof fm;
+    if (sceKernelGetFreeMemorySize(&fm) >= 0) {
+        f.kernel_cdram = size_t(fm.size_cdram);
+        f.kernel_user = size_t(fm.size_user);
+    }
+    f.cdram_for_textures = f.heap_cdram + f.kernel_cdram / kCdramBlock * kCdramBlock;
+    return f;
+}
 
 double take_gpu_wait_seconds() {
     double w = g_gpu_wait;

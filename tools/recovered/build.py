@@ -947,7 +947,8 @@ def vita_config(p):
     """radical-game.txt: the Vita host's configuration (hosts/vita/game_main.cpp), from the pack's vita section."""
     v = p.pack.vita
     return (f"# The game host's configuration (Radical's hosts/vita/game_main.cpp), from the {p.pack.name} pack.\n"
-            f"title_id {v.title_id}\ntitle {v.title}\ndata {v.data}\nplatform {v.platform}\n")
+            f"title_id {v.title_id}\ntitle {v.title}\ndata {v.data}\nplatform {v.platform}\n"
+            + (f"texture_pack {v.texture_pack}\n" if v.texture_pack else ""))
 
 
 def stage_package_vita(p, a, after):
@@ -989,7 +990,7 @@ def stage_package_vita(p, a, after):
         "cpp": cpp_digest,
         "global-metadata.dat": copied["il2cpp_data/Metadata/global-metadata.dat"],
         "vita": {"title_id": p.pack.vita.title_id, "title": p.pack.vita.title, "data": p.pack.vita.data,
-                 "platform": p.pack.vita.platform},
+                 "platform": p.pack.vita.platform, "texture_pack": p.pack.vita.texture_pack},
         "replaced": replaced(p, a),
         "provenance": {s: sha256(record_file(p, s)[0]) for s in STAGES[:STAGES.index("package")]},
         "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines()

@@ -128,6 +128,20 @@ enum class Outcome {
 void count(Outcome o, Texture2D* stand_in);
 
 size_t resident_bytes();
+// The budget open() was given, in device bytes (0: none).
+size_t budget();
+
+// One frame's figures, for the per-frame record (player/stats.cpp, frames.tsv): counted since the
+// last call, which the player makes once a frame, after trim(). Zeros when no pack is open.
+struct FrameFigures {
+    size_t resident = 0, in_flight = 0;  // device bytes at the frame's end
+    uint32_t drawn = 0;                  // distinct pages drawn from
+    uint32_t loads = 0, evictions = 0, waits = 0;
+    double load_seconds = 0, wait_seconds = 0;  // loads (read, SHA-256, upload) and waits for the GPU
+    uint32_t redirected = 0;   // draws that went to a page
+    uint32_t from_source = 0;  // draws from a stand-in that didn't: decoded, or from a fallback
+};
+FrameFigures take_frame();
 // The figures so far, for the probes.
 struct Snapshot {
     size_t resident = 0, in_flight = 0, peak = 0, budget = 0;
