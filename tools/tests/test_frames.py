@@ -60,6 +60,29 @@ class FramesTest(unittest.TestCase):
         self.assertIn("1 row(s) cut short", out)
         self.assertIn("frames 10-14 (5)", out)
 
+    def test_preload_columns(self):
+        # The loading-ahead columns (Radical's player/stats.h); a record without them reads as before.
+        cols = ["tp_main_loads", "tp_preload_hits", "tp_preload_waits", "tp_main_load_ms", "tp_preload_wait_ms",
+                "tp_preload_queued", "tp_preloaded", "tp_preload_wasted", "tp_preload_cancelled", "tp_worker_ms",
+                "tp_prepared_mib"]
+        header = HEADER.replace("tp_from_source\t", "tp_from_source\t" + "\t".join(cols) + "\t")
+        rows = []
+        for i in range(30):
+            main, hits = (1, 4) if i == 20 else (0, 0)
+            extra = [main, hits, 1 if hits else 0, 2.5 * main, 0, 3 if i == 12 else 0, 3 if i == 13 else 0,
+                     1 if i == 25 else 0, 0, 6.0 if i == 13 else 0, 1.5]
+            base = row(i, 10, loads=main + hits).rstrip("\n").split("\t")
+            rows.append("\t".join(base[:15] + [str(v) for v in extra] + base[15:]) + "\n")
+        rc, out = self.run_main(header + "".join(rows))
+        self.assertEqual(rc, 0)
+        self.assertIn("5 loads in 1 frames", out)
+        self.assertIn("loading ahead: 1 loads on the main thread (in 1 frames, at most 2.50 ms in one), 4 from pages "
+                      "prepared ahead (1 waited for); the worker prepared 3 (6 ms), 1 wasted, at most 1.5 MiB prepared", out)
+        rc, out = self.run_main(header + "".join(rows), "--markdown")
+        self.assertIn("| 1 / 4 (2.5 ms) | 3 (1 wasted) |", out)
+        rc, out = self.run_main(HEADER + row(10, 5))
+        self.assertNotIn("loading ahead", out)
+
     def test_range_without_frames(self):
         rc, out = self.run_main(HEADER + row(0, 5), "100-200")
         self.assertEqual(rc, 0)

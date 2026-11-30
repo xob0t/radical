@@ -4,7 +4,7 @@ Some games decode big texture atlases at start and keep them. A few 4096² PNGs 
 
 ## What the port gives the engine
 
-The port gives a **texture pack**: one manifest and the page files next to it. The manifest is format 3 of `runtime/render/texture_pack_manifest.h`. It holds:
+The port gives a **texture pack**: one manifest and the page files next to it. The manifest is format 4 of `runtime/render/texture_pack_manifest.h`. It holds:
 
 - Each **source** texture it replaces. A source is identified by the SHA-256 and size of the encoded bytes the game hands to `ImageConversion.LoadImage`. The record also gives the size the source decodes to (powers of two), and what its pages' borders hold past the source's edge (`Edge`: nothing, Clamp's texels or Repeat's).
 - Each source's **frames**: a rect in the source, the page that holds it, and a **border**, the number of texels of the source's own neighbours the page holds around the rect.
@@ -17,6 +17,10 @@ The port gives a **texture pack**: one manifest and the page files next to it. T
   - `kZeroIndependent`: the output doesn't depend on `_MainTex` while the named property is 0 in the given components.
 
   `radical --probe programs` lists a game's programs (`programs.tsv` in the run folder; `RADICAL_PROGRAMS_SHADERS=<name>,...` narrows it): the DXBC's SHA-256 and the Cg digests, on every target.
+
+- The **page groups**: named sets of pages the port expects to be drawn close together in time (T2D's: the pages of one scene set). The first draw from a page of a group has the engine read the group's other pages ahead ("Loading ahead", below). A page may be in several groups, or in none. Groups change only when a page's bytes are read, never which bytes are drawn.
+
+Format 3 is format 4 without groups (its header has no group count), and is still read, as a pack with no groups: nothing is read ahead. `tools/api.json`'s `texture_pack` is the newest format the engine reads (4), so a port that writes format 4 can refuse an older Radical.
 
 **Why the Cg digests.** On the Vita no DXBC runs. Each pass runs a Cg port from `runtime/render/vita_programs.cpp`, chosen by shader name and pass, compiled with the variant's keywords and `HAS_<name>` defines from the reflection data (`render/program_source.cpp`). A port that samples differently from the game's program would still match a declaration made for the DXBC. So a declaration names, beside the DXBC, the program GXM actually runs: `cg_program_digest` is SHA-256 of a schema tag, the stage's profile, SceShaccCg's compile options (`kCgCompileOptions`; the compiler refuses to compile if its own options differ), the port's source, the defines, and the binding layout (every constant's name, slot, offset and size, and every texture's name, slot and sampler slot). That is everything the console's compiler is given and everything the renderer binds by. The other choice, a table in Radical of which built-in Cg ports are equivalent to which DXBC programs, would have Radical vouch for a game's programs, and its table would name them. With the digest, the port makes the claim about both programs, as it does for the DXBC, and any change to a port, its defines or its bindings changes the digest. Old declarations then stop matching, and the draws decode their source until the port checks the new program and pins it. The digest is computed on every target from the same inputs, so the port's build reads it on PC. On PC the DXBC is what runs, and the Cg digests aren't consulted.
 
@@ -35,8 +39,9 @@ The parser checks every count against what is left of the file, and against caps
 - borders over 16;
 - unknown kinds, masks or property names in pass declarations;
 - two sources with one digest, two declarations of one pair of programs;
+- groups with no pages, more pages than the pack, a page that isn't there, pages not strictly increasing (so none twice), or a name that isn't 1 to 64 of `[A-Za-z0-9_.:,+-]`; more than 65,535 groups, or more than 2^20 page indices in all;
 - trailing bytes;
-- format 2, whose declarations had no Cg digests and a weaker `kSamplesUV0`.
+- formats 1 and 2 (2's declarations had no Cg digests and a weaker `kSamplesUV0`), and formats newer than 4.
 
 The tests are in `tests/core/texture_pack_manifest_test.cpp`.
 
@@ -46,11 +51,11 @@ The tests are in `tests/core/texture_pack_manifest_test.cpp`.
 radical.exe --game <game> --frames N --texture-pack <manifest> [--texture-budget <MiB>]
 ```
 
-`RADICAL_TEXTURE_PACK` and `RADICAL_TEXTURE_BUDGET` set the same when the options aren't given. A relative manifest path is resolved against the launch directory, as `--game` is. With no budget given, pages have no cap (`texture_pack::kNoBudget`). `--texture-budget 0` is a cache of no capacity: a page is loaded for the draws that need it and goes as soon as nothing pending needs it. Sizes are whole MiB, range-checked before they become bytes (`render/texture_budget.h`).
+`RADICAL_TEXTURE_PACK` and `RADICAL_TEXTURE_BUDGET` set the same when the options aren't given. `RADICAL_TEXTURE_PRELOAD=<MiB>` is the memory the loader thread may hold for pages it reads ahead (default 32, `texture_pack::kDefaultPreloadBytes`; 0 turns loading ahead off). `RADICAL_TEXTURE_PACK_TRACE=1` logs every page load: the frame, the page, its time, and whether it was read on the main thread or prepared ahead. A relative manifest path is resolved against the launch directory, as `--game` is. With no budget given, pages have no cap (`texture_pack::kNoBudget`). `--texture-budget 0` is a cache of no capacity: a page is loaded for the draws that need it and goes as soon as nothing pending needs it. Sizes are whole MiB, range-checked before they become bytes (`render/texture_budget.h`).
 
 On the Vita, the game host opens the pack the game pack's `vita.texture_pack` names, with a budget from free CDRAM by default ([vita-game.md](vita-game.md), "The texture pack"). It can be given the manifest's SHA-256 too (`OpenOptions::manifest_sha256`), and then opens only that version.
 
-Every host writes `frames.tsv` beside the icall report: per frame, the pages resident and in flight, the pages drawn, loads, evictions, waits and their time ([vita-game.md](vita-game.md)).
+Every host writes `frames.tsv` beside the icall report: per frame, the pages resident and in flight, the pages drawn, loads, evictions, waits and their time, and loading ahead's figures: loads read on the main thread and loads of pages prepared ahead, the worker's pages and time, and pages it prepared that no draw took ([vita-game.md](vita-game.md)).
 
 ## What the engine does
 
@@ -115,6 +120,31 @@ A draw that can't go to a page has two ways out:
 - **Making room** for a load evicts pages that may go, least recently drawn first. An evicted page counts until its fence passes, so evicting only moves its bytes from resident to in flight. Before it evicts another page, making room checks whether frees already in flight, whose fences the device can finish now, cover what is missing. If they do, it waits for the earliest fence that covers it (`Device::wait_fence`: D3D11 flushes and waits, GXM waits only for scenes already submitted) instead of evicting more. So a load evicts no more than it needs. Before, while the first eviction was in flight, it went on and evicted every page that could go. When nothing more may go, it waits for what can finish. A load that still doesn't fit goes ahead over the budget and is counted. After each submission, and at the end of every frame (`texture_pack::trim`, from the player), the pages are trimmed back within the budget as far as the device allows.
 - **Unbinding.** Evicting a page unbinds it wherever the device still has it bound (`release_fence`). On D3D11, a bound SRV would otherwise keep the texture alive in its slot.
 - **Closing a pack** runs what was registered for it (`texture_pack::on_close`), turns stand-ins into empty textures, and frees its pages and mesh copies. The draw check owns everything it makes.
+### Loading ahead
+
+A page read at its first draw stalls that frame. On Vita3K the worst frames loaded 5 to 26 pages, 32 to 42 ms, about 83% of it SHA-256 ([vita-game.md](vita-game.md)). The engine doesn't know a game's scenes, but the port does: its manifest names page groups, and the engine reads a group's pages on a worker thread once one of them is drawn (`runtime/render/texture_pack_preload.{h,cpp}`, and `schedule_groups` in `texture_pack.cpp`).
+
+- **The trigger.** The first draw from a page of a group queues the group's other pages. The group isn't queued again until one of its pages is evicted; its next draw then queues what isn't resident. A group the game never draws from is never read.
+- **The worker.** One thread reads each queued page through the pack's pinned folder, with the same rules as a load on the main thread: a regular file right in the folder, of the manifest's size, checked on the handle it is read from. It then checks the SHA-256 against the manifest and makes the texels the device takes (on PC, RGBA 4444 expanded to RGBA8). It makes no device texture.
+- **The load.** A draw from a page that isn't resident makes its device texture as before, by the budget's rules (making room, fences, reclaim). Then:
+  - if the worker prepared the page, its texels are copied in: a **preload hit**, with no read or hash on the main thread;
+  - if the worker is reading it now, the main thread waits for it (what is left takes no longer than reading it again);
+  - if it is queued, it is taken off the queue and read here, while the worker goes on with the others;
+  - otherwise it is read and checked here, as before.
+- **The upload stays on the main thread.** On GXM a texture is CPU-mapped memory, and the upload is a copy of rows into it (`GxmDevice::update_texture`), so the worker could write it. But the device texture would then be made when the page is queued, so a guess would hold device memory and count against the budget. And the GXM heap, its fences and its bindings are the main thread's. So the worker prepares texels only, and the device side is unchanged. The copy is a small part of a load; the read and the hash are most of it.
+- **Integrity.** No page is used before its bytes match the manifest's SHA-256, on whichever thread read them. The prepared bytes stay in the loader's own memory from the check to the upload. A page the worker can't read, or whose digest doesn't match, isn't handed out: the main thread reads it at its draw, finds the same damage, and marks it unusable as before. Failures are never decided on the worker alone.
+- **Order.** Each group trigger has a serial. A newer trigger's pages go ahead of every older one's in the queue, in the manifest's order within a group, because the scene that just started is likelier to be what the game draws next. On T2D's attract sequence, a plain queue let an older group's leftover pages hold the loader's memory, and only 11 of 93 loads were hits. With the newer trigger first, 81 were.
+- **Memory.** The loader holds at most `OpenOptions::preload_bytes` of page-file bytes, prepared or being read. That is twice the memory where RGBA 4444 is expanded (PC). When the next page doesn't fit, pages prepared for older triggers are dropped, oldest first. A group's own pages never push each other out: a group bigger than the cap waits for draws to take its pages. A prepared page no draw took within 3,600 frames is dropped too.
+- **The budget.** Prepared pages take no device memory, so the budget, eviction and fence rules are the ones above, and no speculative read evicts a page. A trigger queues only the group's pages that fit the budget's headroom: the budget, less what is resident and in flight, less the page being loaded, less the pages already queued or prepared. With no budget, every page is queued.
+- **Budget pressure cancels.** A load that has to evict or wait to fit the budget, a reclaim by another allocation, and a page that finds no device or CPU memory all cancel the queue and drop what was prepared, except the page being loaded. Under such pressure a guess would only push out what the scene draws.
+- **Shutdown.** Closing the pack stops the worker first: the queue is cancelled, the page being read finishes, and the thread is joined before the folder closes. The worker shares only what a mutex guards; every other call is the main thread's.
+- **Figures.** `frames.tsv` has, per frame: `tp_main_loads` and `tp_preload_hits` (their sum is `tp_loads`), `tp_preload_waits`, `tp_main_load_ms`, `tp_preload_wait_ms`, `tp_preload_queued`, `tp_preloaded`, `tp_preload_wasted` (prepared and dropped undrawn: stale, replaced or cancelled), `tp_preload_cancelled` (queued, cancelled or taken over before the worker read them), `tp_worker_ms` and `tp_prepared_mib`. The log's end has a `loading ahead` line with the run's totals. `tools/frames.py` summarizes them.
+
+**Cheaper verification, considered.**
+- *Verify on the worker only.* That is what loading ahead does for every page it prepares: the main thread neither reads nor hashes a hit. A page that isn't prepared in time is still read and hashed on the main thread, because the bytes it uses must be the ones checked.
+- *A per-run cache of verified pages.* A page's bytes aren't kept after its upload, so an evicted page is read again, and a read is checked again: the file could have changed since. Skipping the hash for a page checked earlier in the run would need its bytes kept in memory, which is the same as keeping it prepared. On the Vita that memory is the C heap that the game also uses. It would help only a budget that thrashes (T2D's 8 MiB run reloads 400 pages), and that case is better served by a bigger budget. So it isn't done. Loading ahead's cap already bounds the verified bytes held.
+- *A faster hash* (`core/sha256.cpp` is portable C++; the Vita's Cortex-A9 has no SHA instructions) would shorten every load, wherever it runs. It isn't done here.
+
 - Every 300 frames the log has a `texture-pack` line: the pages and MiB drawn in the window, resident and in-flight MiB, and the window and run peaks. At the end it has a `run` line: loads, load and SHA-256 time, evictions, waits, the peak and the worst overshoot, loads over budget, failed allocations, unusable pages, how each draw went (fallbacks included, and fallbacks that had no memory), mesh copies, and the sources decoded. The `mem` lines count resident pages as "texture pack pages".
 
 ## Checks
@@ -148,6 +178,16 @@ A draw that can't go to a page has two ways out:
   - `zero`: a budget of 0 is a cache of no capacity, where the draw goes to its page and no byte stays after the frame. No budget keeps the page. Before, 0 meant no budget;
   - `digest`: a pack opened with its manifest's SHA-256 opens; with another, it doesn't.
 
+  And loading ahead's (`preload`), on packs this case writes: one group per source (its three pages), a damaged copy, and the same pack as format 3:
+  - the first draw from a source's page reads it on the main thread and queues the other two, which the worker reads; their draws are hits; the group isn't queued again;
+  - a group whose pages are damaged and missing: the worker's two reads fail, nothing it read is used, and the damaged page's draw is refused on the main thread and decodes;
+  - under a one-page budget the group's other pages aren't queued (past the headroom); with room for one more 16×16 page, one is queued and one isn't;
+  - then a load that has to evict cancels the queue and drops what was prepared, and the dropped page's draw is read on the main thread;
+  - with `preload_bytes` 0, and with a format 3 manifest, nothing is read ahead;
+  - the pack closes while the worker has work queued.
+
+  Every draw is compared with the decoded source, and all are identical. `tests/core/texture_pack_preload_test.cpp` tests the loader on its own (49 checks): a page read and checked on the worker; damaged, missing, wrong-size and unallocatable pages never handed out; RGBA 4444 expanded; a page being read waited for, and a queued one taken off the queue; the cap; a newer trigger's pages first, replacing an older one's; cancelling, which keeps the page being loaded; stale pages; stopping with work queued; and 3,000 random enqueues, takes, cancels and ticks against the worker, where every page handed out is its own bytes and every queued page is accounted for.
+
   Fault injection for these: `gfx::inject_texture_failures(n)`, honoured by every backend's `create_texture` (an injected failure is no memory, so the reclaim handler is asked first), `texture_pack::inject_read_alloc_failures(n)`, and on GXM `gfx::gxm::limit_cdram_for_tests(bytes)`.
 
   The cameras' targets live for the whole probe. On Vita3K, memory that was a render target is still read as that target's surface after it is freed, so a texture made later at the same address draws the old target's pixels. With targets freed between cases, 15 comparisons failed there because their decoded references were wrong. The cause was found by dumping the read-backs (failed comparisons write `failed-N-{pack,source}.png`), and turning off Vita3K's texture cache didn't change it.
@@ -162,7 +202,7 @@ A draw that can't go to a page has two ways out:
 
 ## What's left
 
-1. **Loading ahead.** A page is read at its first draw, which stalls that frame. On Vita3K a game's worst frames loaded 5 to 26 pages, 32 to 42 ms, about 83% of it SHA-256 (vita-game.md). The engine doesn't know a game's scenes, but a port's packer groups pages by the scene sets that draw them. A proposal: the manifest names those groups (page lists), and the first draw from a group queues the group's other pages on a background thread that reads and hashes them, so the main thread only uploads. No game knowledge goes into the engine, and a group the game never reaches is never read.
+1. **Loading ahead of a group's first draw.** Done for a group's other pages ("Loading ahead"). A frame that first draws from several groups at once, as T2D's cut into its first level does, still loads those pages itself: nothing was drawn from those groups before. Reading them earlier would need a trigger before the draw, such as a port's scene keys, which the engine doesn't have.
 2. **The Vita's budget counts CDRAM only** (vita-game.md), and with the auto budget pages never go to LPDDR. Using LPDDR too would need a budget for the C heap and the GC heap as well.
 3. **More declarations.** A pass that reads `_MainTex_TexelSize` or a non-identity `_MainTex_ST` could be served by declaring and moving the derived values too. Today it decodes its source.
 4. **Sources whose sides aren't powers of two** can't be in a pack: their pages couldn't be tori with exact UVs, and GXM can't repeat a linear texture that isn't a power of two.
