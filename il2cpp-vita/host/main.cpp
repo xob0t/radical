@@ -176,6 +176,8 @@ static void probe_thread_creation()
         {
             SceUID uid = __real_sceKernelCreateThread("radical_probe", probe_entry, 0x10000100, stack, attr, 0, NULL);
             logf("HOST thread probe: attr 0x%08x stack %d KiB -> 0x%08x", (unsigned)attr, stack / 1024, (unsigned)uid);
+            if (attr && uid == (SceUID)0x8002000E)
+                logf("HOST the kernel refuses VM threads: is this eboot UNSAFE? The GC needs a safe one");
             if (uid >= 0)
                 sceKernelDeleteThread(uid);
         }

@@ -55,7 +55,10 @@ target_link_libraries(radical_il2cpp_test
   ${RADICAL_IL2CPP_SYSTEM_LIBS}
 )
 
-vita_create_self(eboot.bin radical_il2cpp_test UNSAFE)
+# Safe, not UNSAFE: on a console the kernel refuses SCE_KERNEL_THREAD_ATTR_VM to an UNSAFE eboot (0x8002000E), and the
+# GC stops threads with the ForVM calls, which need it (docs/vita-il2cpp.md, "On a console"). A safe eboot still loads
+# ur0:data/libshacccg.suprx and reads and writes ux0:data and ux0:radical-data.
+vita_create_self(eboot.bin radical_il2cpp_test)
 # app0:/Data: everything il2cpp.exe wrote, the metadata and the class libraries' resources (exception texts).
 file(GLOB_RECURSE DATA_FILES RELATIVE ${DATA} ${DATA}/*)
 list(FILTER DATA_FILES EXCLUDE REGEX "(^|/)\\.")

@@ -1,11 +1,12 @@
 /* Radical: Boehm's PS Vita platform layer, included at the end of vita_gc.c (after all of bdwgc).
  *
  * Stop-the-world. The Vita has no POSIX signals, so pthread_stop_world.c can't interrupt threads. Its kernel has
- * sceKernelSuspendThreadForVM / sceKernelResumeThreadForVM and _sceKernelGetThreadContextForVM, the calls the
- * console's VM runtimes (PlayStation Mobile's Mono) stop threads with. They act only on threads created with
- * SCE_KERNEL_THREAD_ATTR_VM (a thread without it gets 0x80020008), so every thread is created with it: the link
+ * sceKernelSuspendThreadForVM / sceKernelResumeThreadForVM and libkernel's sceKernelGetThreadContextForVM, the
+ * calls the console's VM runtimes (PlayStation Mobile's Mono) stop threads with. They act only on threads created
+ * with SCE_KERNEL_THREAD_ATTR_VM (a thread without it gets 0x80020008), so every thread is created with it: the link
  * wraps sceKernelCreateThread (__wrap_sceKernelCreateThread below; pthread-embedded creates its threads through
- * it). The collecting thread holds the allocation lock. It suspends every other registered thread and takes a
+ * it). On a console the kernel refuses that attribute (0x8002000E) to an eboot made UNSAFE, so every VPK that links
+ * this layer is a safe one (docs/vita-il2cpp.md, "On a console"). The collecting thread holds the allocation lock. It suspends every other registered thread and takes a
  * complete snapshot of each: core and VFP registers in one context read, with sp checked against the stack bounds
  * recorded when the thread registered. GC_push_all_stacks scans each stack from the saved sp to its cold end plus
  * the saved registers, and GC_start_world resumes them. A collection never marks from a partial root set: if any
@@ -24,7 +25,7 @@
 
 #define RADICAL_THREAD_ATTR_VM 0x04000000U
 
-/* The register blocks of _sceKernelGetThreadContextForVM: each starts with its own size. */
+/* The register blocks of sceKernelGetThreadContextForVM: each starts with its own size. */
 typedef struct RadicalVmCpuRegs {
     SceSize size;
     SceUInt32 cpsr;
@@ -43,7 +44,10 @@ typedef struct RadicalVmVfpRegs {
 
 int sceKernelSuspendThreadForVM(SceUID thid);
 int sceKernelResumeThreadForVM(SceUID thid);
-int _sceKernelGetThreadContextForVM(SceUID thid, RadicalVmCpuRegs *cpu, RadicalVmVfpRegs *vfp);
+/* libkernel's (SceLibKernel, NID 0x22C9595E). The syscall it wraps, _sceKernelGetThreadContextForVM (SceThreadmgr), fails
+ * on a console with SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS (0x80022005) for blocks on the caller's stack; Vita3K
+ * accepts both. */
+int sceKernelGetThreadContextForVM(SceUID thid, RadicalVmCpuRegs *cpu, RadicalVmVfpRegs *vfp);
 
 /* Per thread, in its own GC_Thread_Rep (stop_info.registers is ours with PLATFORM_GC_REG_STORAGE_SIZE, see
  * vita_gc.c), so any number of threads can be stopped: the snapshot of r0-r12, lr and d0-d31 (scanned as roots),
@@ -115,10 +119,16 @@ SceUID __real_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry
 SceUID __wrap_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, int initPriority, int stackSize,
                                     SceUInt attr, int cpuAffinityMask, const SceKernelThreadOptParam *option)
 {
+    SceUID uid;
     if (stackSize < RADICAL_MIN_THREAD_STACK)
         stackSize = RADICAL_MIN_THREAD_STACK;
-    return __real_sceKernelCreateThread(name, entry, initPriority, stackSize, attr | RADICAL_THREAD_ATTR_VM,
-                                        cpuAffinityMask, option);
+    uid = __real_sceKernelCreateThread(name, entry, initPriority, stackSize, attr | RADICAL_THREAD_ATTR_VM,
+                                       cpuAffinityMask, option);
+    if (uid == (SceUID)0x8002000E && !(attr & RADICAL_THREAD_ATTR_VM))
+        sceClibPrintf("vita_platform: the kernel refuses SCE_KERNEL_THREAD_ATTR_VM (0x8002000E) for thread '%s'. An "
+                      "eboot made UNSAFE can't have VM threads; build it safe (vita_create_self without UNSAFE).\n",
+                      name ? name : "");
+    return uid;
 }
 
 /* pthread-embedded's pthread_t points at its pte_thread_t, whose first field is the kernel thread's SceUID.
@@ -250,10 +260,10 @@ static GC_bool radical_stop_all(void)
                 radical_fault_context_reads--;
                 r = (int)0x80020001;  /* injected (tests) */
             } else {
-                r = _sceKernelGetThreadContextForVM(uid, &regs, &vfp);
+                r = sceKernelGetThreadContextForVM(uid, &regs, &vfp);
             }
             if (r < 0) {
-                radical_fail_what = "_sceKernelGetThreadContextForVM (core and VFP registers)";
+                radical_fail_what = "sceKernelGetThreadContextForVM (core and VFP registers)";
                 radical_fail_uid = uid;
                 radical_fail_code = r;
                 return FALSE;

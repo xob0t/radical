@@ -32,8 +32,8 @@ target_link_options(radical_vita PRIVATE
   -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita.map
 )
 
-# UNSAFE: the probes load the system's Cg compiler module from ur0:data.
-vita_create_self(eboot.bin radical_vita UNSAFE)
+# Safe, like the game VPK (game.cmake): a safe eboot loads ur0:data/libshacccg.suprx and reads ux0:radical-data.
+vita_create_self(eboot.bin radical_vita)
 vita_create_vpk(radical_vita.vpk ${RADICAL_VITA_TITLEID} eboot.bin
   VERSION ${RADICAL_VITA_VERSION}
   NAME "Radical engine probes"
