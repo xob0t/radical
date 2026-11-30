@@ -7,7 +7,8 @@
 //   char[8] "RDTXPACK", u32 version (7), u32 sources, u32 pages, u32 passes, u32 flags (0), u32 groups,
 //   u32 containers (1..kMaxContainers; 0 only with no pages)
 //   per container: u16 name length (1..64), the name ([A-Za-z0-9_.-], not starting with '.': a file
-//               next to the manifest; no two the same), u64 size (the file's, > 0)
+//               next to the manifest; no two the same, letter case aside, since the PC's and the
+//               Vita's file systems ignore it), u64 size (the file's, > 0)
 //   per page:   u16 width, u16 height (powers of two, 1..kMaxPageSide), u8 texel format, u8 codec (a
 //               Codec), u16 container (its index), u32 bytes (the texels: width * height * the
 //               format's bytes a texel), u32 stored (`bytes` with kCodecNone, 1..lz4_bound(bytes) with

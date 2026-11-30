@@ -335,9 +335,17 @@ void Preloader::end_main_read() {
 }
 
 void Preloader::begin_main_io() {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     main_io_ = true;
     c_.main_io++;
+    // From now the worker starts no call (Gate::enter). One it started before, perhaps preempted
+    // between the gate and the device, is waited for: it is one piece of a read, or one open or
+    // close, and it takes no lock until it leaves, so the wait is bounded by that call.
+    if (!yield_ || !worker_io_) return;
+    const double t0 = now_seconds();
+    io_cv_.wait(lk, [&] { return !yield_ || !worker_io_; });
+    c_.main_io_waited++;
+    c_.main_io_wait_seconds += now_seconds() - t0;
 }
 
 void Preloader::end_main_io() {
@@ -356,14 +364,32 @@ void Preloader::set_yield(bool on) {
     io_cv_.notify_all();
 }
 
-void Preloader::Gate::wait() const {
+void Preloader::Gate::enter() const {
     Preloader& p = *owner;
-    std::unique_lock<std::mutex> lk(p.mu_);
-    if (!p.yield_ || !p.main_io_ || p.stop_) return;
-    const double t0 = now_seconds();
-    p.io_cv_.wait(lk, [&] { return !p.yield_ || !p.main_io_ || p.stop_; });
-    p.c_.worker_gated++;
-    p.c_.worker_gated_seconds += now_seconds() - t0;
+    void (*hook)() = nullptr;
+    {
+        std::unique_lock<std::mutex> lk(p.mu_);
+        if (p.yield_ && p.main_io_ && !p.stop_) {
+            const double t0 = now_seconds();
+            p.io_cv_.wait(lk, [&] { return !p.yield_ || !p.main_io_ || p.stop_; });
+            p.c_.worker_gated++;
+            p.c_.worker_gated_seconds += now_seconds() - t0;
+        }
+        // Under the lock begin_main_io checks: from here until leave() the main thread knows a call
+        // of the worker's is in flight.
+        p.worker_io_ = true;
+        hook = p.test_io_hook_;
+    }
+    if (hook) hook();
+}
+
+void Preloader::Gate::leave() const {
+    Preloader& p = *owner;
+    {
+        std::lock_guard<std::mutex> lk(p.mu_);
+        p.worker_io_ = false;
+    }
+    p.io_cv_.notify_all();
 }
 
 bool Preloader::enqueue(int page, uint64_t serial) {
@@ -517,6 +543,11 @@ void Preloader::set_test_delay_ms(int ms) {
 void Preloader::set_test_publish_hook(void (*hook)(bool before)) {
     std::lock_guard<std::mutex> lk(mu_);
     test_publish_hook_ = hook;
+}
+
+void Preloader::set_test_io_hook(void (*hook)()) {
+    std::lock_guard<std::mutex> lk(mu_);
+    test_io_hook_ = hook;
 }
 
 void Preloader::run() {

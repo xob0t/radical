@@ -330,6 +330,9 @@ class ContainerTest(unittest.TestCase):
         self.refused(self.two(0), 'no bytes')
         self.refused(self.two(box1=1), 'no container')
         self.refused(self.two(off1=0, box1=1, boxes=[(b'a.bin', 100), (b'a.bin', 40)]), 'same name')
+        # One file on NTFS (opened case-insensitively) and the Vita's exFAT.
+        self.refused(self.two(off1=0, box1=1, boxes=[(b'pages.bin', 100), (b'PAGES.BIN', 40)]), 'same name')
+        self.refused(self.two(off1=0, box1=1, boxes=[(b'a.bin', 100), (b'A.bin', 40)]), 'same name')
         self.refused(self.two(off1=0, box1=1, boxes=[(b'a.bin', 100), (b'b.bin', 40), (b'c.bin', 10)]), 'pages hold')
         for name in (b'../c.bin', b'a/b.bin', b'.hidden', b'a:b'):
             self.refused(self.two(boxes=[(name, 140)]), 'name')
@@ -361,15 +364,17 @@ class ContainerTest(unittest.TestCase):
         dec = manifest.lz4_decoder()
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / 'pages.bin').write_bytes(box)
-            files = {}
-            self.assertEqual(manifest.verify_pack(d, data, dec, files), [])
-            self.assertEqual(files, {'pages.bin': box})
+            digests = {}
+            self.assertEqual(manifest.verify_pack(d, data, dec, digests), [])
+            self.assertEqual(digests, {'pages.bin': hashlib.sha256(box).hexdigest()})
             flipped = bytearray(box)
             flipped[offsets[1] + 3] ^= 1
             (Path(d) / 'pages.bin').write_bytes(bytes(flipped))
-            bad = manifest.verify_pack(d, data, dec)
+            digests = {}
+            bad = manifest.verify_pack(d, data, dec, digests)
             self.assertEqual([i for i, _ in bad], [1])
             self.assertIn('SHA-256', bad[0][1])
+            self.assertEqual(digests, {})  # no digest for a file a page failed in
             (Path(d) / 'pages.bin').write_bytes(box + b'\0')
             bad = manifest.verify_pack(d, data, dec)
             self.assertEqual(len(bad), 3)
@@ -377,6 +382,90 @@ class ContainerTest(unittest.TestCase):
             (Path(d) / 'pages.bin').unlink()
             self.assertEqual(len(manifest.verify_pack(d, data, dec)), 3)
             self.assertIn('container', manifest.verify_page(d, manifest.read_groups(data)[0][0], dec))
+
+    def test_verify_streams(self):
+        """radical#39's review, finding 4: a container is read a page at a time, never whole, and read through once."""
+        import tempfile
+        bodies = [bytes([i]) * 1024 for i in range(6)]
+        box = b''.join(bodies)
+        data = pack7([(0, 1024, 1024, 0, 1024 * i, bodies[i]) for i in range(6)])
+        reads = []
+        real = manifest.open_pack_file
+
+        class Recording:
+            def __init__(self, fh):
+                self.fh = fh
+
+            def read(self, n=-1):
+                reads.append(n)
+                return self.fh.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.fh.close()
+
+        def recording(folder, name, size):
+            fh, why = real(folder, name, size)
+            return (Recording(fh) if fh else None), why
+
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'pages.bin').write_bytes(box)
+            manifest.open_pack_file = recording
+            try:
+                digests = {}
+                self.assertEqual(manifest.verify_pack(d, data, None, digests), [])
+            finally:
+                manifest.open_pack_file = real
+            self.assertEqual(reads, [1024] * 6 + [1])  # a page at a time, then the end
+            self.assertEqual(digests['pages.bin'], hashlib.sha256(box).hexdigest())
+            # The CLI too.
+            (Path(d) / 'manifest.bin').write_bytes(data)
+            import subprocess
+            import sys
+            script = Path(__file__).resolve().parents[1] / 'texture-pack' / 'manifest.py'
+            r = subprocess.run([sys.executable, '-I', '-B', str(script), str(Path(d) / 'manifest.bin'), 'verify'],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('6 of 6 pages verified in 1 container', r.stdout)
+
+    def test_probe_files(self):
+        """radical#39's review, finding 2: the engine opens every container when it opens the pack, so the probe's
+        staging lists them all, not only the one source 0's pages are in."""
+        data = pack7([(0, 1024, 1024, 0, 0, b'a'), (0, 1024, 1024, 1, 0, b'b')],
+                     boxes=[(b'pages.bin', 1024), (b'more.bin', 1024)])
+        self.assertEqual(manifest.probe_files(data), ['pages.bin', 'more.bin'])
+        # Before format 7, source 0's page files alone.
+        six = pack([], npages=2, version=6, records=[(0, 1024, 0, b''), (0, 1024, 0, b'')],
+                   sources=[source(xxh3=b'\x01' * 16)])
+        self.assertEqual(manifest.probe_files(six), ['p0.bin'])
+
+
+class LegacyVerifyTest(unittest.TestCase):
+    """radical#39's review, finding 5: formats 3 to 6 records that name one file are each checked on their own."""
+
+    def test_repeated_file(self):
+        import tempfile
+        a = bytes(range(256)) * 4
+        # Page 0 is p0.bin as it is; page 1 names it too, as an LZ4 block of 500 bytes with another digest.
+        data = pack([], npages=2, version=5, records=[(0, 1024, 0, a), (1, 500, 0, b'x' * 500)],
+                    names=[b'p0.bin', b'p0.bin'])
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'p0.bin').write_bytes(a)
+            digests = {}
+            bad = manifest.verify_pack(d, data, None, digests)
+            self.assertEqual([i for i, _ in bad], [1])  # page 1 alone, not page 0
+            self.assertIn('1024 bytes, not 500', bad[0][1])
+            self.assertEqual(digests, {})
+            # Both records of one file, both right: one digest.
+            data = pack([], npages=2, version=5, records=[(0, 1024, 0, a), (0, 1024, 0, a)], names=[b'p0.bin', b'p0.bin'])
+            digests = {}
+            self.assertEqual(manifest.verify_pack(d, data, None, digests), [])
+            self.assertEqual(digests, {'p0.bin': hashlib.sha256(a).hexdigest()})
+            # Page 0 wrong, page 1 right: page 0 alone.
+            data = pack([], npages=2, version=5, records=[(0, 1024, 0, b'y'), (0, 1024, 0, a)], names=[b'p0.bin', b'p0.bin'])
+            self.assertEqual([i for i, _ in manifest.verify_pack(d, data, None)], [0])
 
 
 if __name__ == '__main__':

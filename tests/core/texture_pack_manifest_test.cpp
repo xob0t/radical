@@ -345,15 +345,37 @@ void files() {
         }
         const int c = f.open_container("pages.bin", big.size(), why);
         expect(c == 0 && f.containers() == 1, "opens a container of its size" + (c < 0 ? " (" + why + ")" : ""));
+        // Counts the calls the gate lets through, and checks each one leaves before the next enters.
         struct Counting : ReadGate {
-            mutable int calls = 0;
-            void wait() const override { calls++; }
+            mutable int calls = 0, inside = 0, nested = 0;
+            void enter() const override {
+                calls++;
+                if (inside++) nested++;
+            }
+            void leave() const override { inside--; }
         } gate;
         ReadTimes t;
         bool ok = f.read_at(c, 0, big.size(), out, why, &gate, &t) == ReadResult::Ok && out.size() == big.size() &&
                   std::memcmp(out.data(), big.data(), big.size()) == 0;
-        expect(ok && gate.calls == 3 && t.open == 0, "reads a whole container in 3 pieces of at most " + std::to_string(kReadChunk) +
-                                                        " bytes, the gate asked before each (" + std::to_string(gate.calls) + ")");
+        expect(ok && gate.calls == 3 && gate.inside == 0 && gate.nested == 0 && t.open == 0 && t.read > 0,
+               "reads a whole container in 3 pieces of at most " + std::to_string(kReadChunk) +
+                   " bytes, each one call through the gate, left before the next (" + std::to_string(gate.calls) + ")");
+        // A page's own file through the gate: its open (with the type and size check), each piece and
+        // its close are calls; the open and close are timed as `open`, the pieces alone as `read`.
+        gate = Counting();
+        t = ReadTimes();
+        ok = f.read("pages.bin", big.size(), true, out, why, &gate, &t) == ReadResult::Ok && out.size() == big.size();
+        expect(ok && gate.calls == 5 && gate.inside == 0 && gate.nested == 0 && t.open > 0 && t.read > 0,
+               "a page file: its open, 3 pieces and its close are 5 calls through the gate (" + std::to_string(gate.calls) + ")");
+        gate = Counting();
+        ok = f.read("pages.bin", 10, true, out, why, &gate, &t) == ReadResult::Invalid && gate.calls == 2 && gate.inside == 0;
+        expect(ok, "a page file of the wrong size: its open and close, nothing read, every call left (" + std::to_string(gate.calls) + ")");
+        gate = Counting();
+        expect(f.read("missing.bin", 10, true, out, why, &gate, &t) == ReadResult::Invalid && gate.calls == 1 && gate.inside == 0,
+               "a missing page file: one call, left");
+        gate = Counting();
+        ok = f.read_at(c, big.size() - 3, 4, out, why, &gate, &t) == ReadResult::Invalid && gate.calls == 0;
+        expect(ok, "a range past a container's end: no call");
         ok = f.read_at(c, 70000, 5, out, why) == ReadResult::Ok && out.size() == 5 && std::memcmp(out.data(), big.data() + 70000, 5) == 0;
         expect(ok, "reads 5 bytes at an offset");
         ok = f.read_at(c, big.size() - 3, 3, out, why) == ReadResult::Ok && out.size() == 3;
@@ -514,6 +536,10 @@ int main() {
         Builder same = two;
         same.container_recs = {{"a.bin", -1}, {"a.bin", -1}};
         refuses("two containers of one name", same.bytes(), "same name");
+        same.container_recs = {{"pages.bin", -1}, {"PAGES.BIN", -1}};
+        refuses("two containers whose names differ only in case (one file on NTFS and exFAT)", same.bytes(), "same name");
+        same.container_recs = {{"a.bin", -1}, {"A.bin", -1}};
+        refuses("... a.bin and A.bin", same.bytes(), "same name");
         Builder empty = two;
         empty.container_recs.push_back({"c.bin", 10});
         refuses("a container no page is in", empty.bytes(), "pages hold");

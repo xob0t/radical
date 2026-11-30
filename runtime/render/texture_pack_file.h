@@ -18,19 +18,27 @@ enum class ReadResult {
     NoMemory,  // the buffer for its bytes couldn't be allocated: try again later
 };
 
-// What a read does between its pieces. Reads go to the device in pieces of at most kReadChunk bytes,
-// and before each one (the open of a page's own file included) the read calls wait(), which may
-// block: the loader's worker waits there while the main thread reads, so a page a draw needs now
-// doesn't queue behind read-ahead on a slow card (texture_pack_preload.h).
+// What a read does around each call it makes to the device. Reads go to the device in pieces of at
+// most kReadChunk bytes; each piece, and the open, type and size check and close of a page's own
+// file, is one call. The read calls enter() before it, which may block, and leave() once it returns,
+// always as a pair: the loader's worker waits in enter() while the main thread reads, and the main
+// thread, when it starts reading, waits for the one call the worker is between enter() and leave()
+// in, so a page a draw needs now doesn't queue behind read-ahead on a slow card
+// (texture_pack_preload.h).
 class ReadGate {
 public:
     virtual ~ReadGate() = default;
-    virtual void wait() const = 0;
+    virtual void enter() const = 0;
+    virtual void leave() const = 0;
 };
 constexpr size_t kReadChunk = size_t(128) << 10;
 
-// A read's time: opening the file (a page's own file; 0 for a container, which is open already),
-// reading its bytes, and apart from both the time the gate held it back.
+// A read's time, the same for a page's own file and a page in a container:
+//   open   opening a page's own file, checking its type and size and closing it (0 in a container,
+//          which is open already);
+//   read   the positional reads of its bytes, and nothing else;
+//   gated  apart from both, the time the gate held its calls back.
+// The buffer's allocation is in none of them.
 struct ReadTimes {
     double open = 0, read = 0, gated = 0;
 };

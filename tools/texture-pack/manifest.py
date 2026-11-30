@@ -168,9 +168,10 @@ def _parse(data):
             if size == 0:
                 raise ValueError(f'{at}: no bytes')
             name = raw.decode('ascii')
+            # The PC's and the Vita's file systems ignore letter case: names equal but for it are one file.
             for k, b in enumerate(boxes):
-                if b['file'] == name:
-                    raise ValueError(f'{at}: the same name as container {k}')
+                if b['file'].lower() == name.lower():
+                    raise ValueError(f'{at}: the same name as container {k} (letter case aside)')
             boxes.append({'file': name, 'size': size})
     min_page = 56 if version >= 7 else 51 if version >= 5 else 47
     if npages > (len(data) - pos) // min_page:
@@ -456,10 +457,9 @@ def lz4_decoder():
     return lz4.block.decompress
 
 
-def read_page_file(folder, name, stored):
-    """The bytes of a page file, read as the engine reads it (texture_pack_file.h): a regular file right in the folder,
-    not a link, opened once, whose size on the open handle is `stored`, and read whole from that handle. (bytes, None),
-    or (None, why not)."""
+def open_pack_file(folder, name, size):
+    """A file of the pack opened as the engine opens it (texture_pack_file.h): a regular file right in the folder, not a
+    link, opened once, whose size on the open handle is `size`. (a binary file object, None), or (None, why not)."""
     path = Path(folder) / name
     try:
         if path.is_symlink() or Path(os.path.realpath(path)).parent != Path(os.path.realpath(folder)):
@@ -468,12 +468,26 @@ def read_page_file(folder, name, stored):
         fd = os.open(path, flags)
     except OSError as e:
         return None, f'not readable ({e.strerror or e})'
-    with os.fdopen(fd, 'rb') as fh:
-        st = os.fstat(fh.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            return None, 'not a regular file'
-        if st.st_size != stored:
-            return None, f'{st.st_size} bytes, not {stored}'
+    fh = os.fdopen(fd, 'rb')
+    st = os.fstat(fh.fileno())
+    why = None
+    if not stat.S_ISREG(st.st_mode):
+        why = 'not a regular file'
+    elif st.st_size != size:
+        why = f'{st.st_size} bytes, not {size}'
+    if why:
+        fh.close()
+        return None, why
+    return fh, None
+
+
+def read_page_file(folder, name, stored):
+    """The bytes of a page file, read as the engine reads it (open_pack_file), whole from that handle. (bytes, None), or
+    (None, why not)."""
+    fh, why = open_pack_file(folder, name, stored)
+    if why:
+        return None, why
+    with fh:
         data = fh.read(stored + 1)
     if len(data) != stored:
         return None, f'{len(data)} bytes read, not {stored}'
@@ -510,6 +524,17 @@ def verify_page(folder, page, decompress):
     return why if why else check_page_bytes(page, data, decompress)
 
 
+def probe_files(data, source=0):
+    """The files the engine probe needs besides the manifest to draw source `source`: format 7's containers, every one,
+    since the engine opens them all when it opens the pack (one missing is a pack that doesn't open); before format 7,
+    the files of that source's pages."""
+    pages, _, sources, _, boxes = read_all(data)
+    if version_of(data) >= 7:
+        return [b['file'] for b in boxes]
+    need = sorted({f[4] for f in sources[source]['frames']})
+    return list(dict.fromkeys(pages[p]['file'] for p in need))
+
+
 def pack_files(data):
     """The files a pack's folder holds besides its manifest, as [(name, size)]: format 7's containers, or each page's own
     file (its stored size)."""
@@ -519,30 +544,93 @@ def pack_files(data):
     return [(p['file'], p['stored']) for p in pages]
 
 
-def verify_pack(folder, data, decompress, files=None):
+def _container_pages(folder, box, pages, members, digests):
+    """Format 7: yields (page index, its stored bytes or None, why not) for each page of one container (`members`, the
+    indices of its pages), read from one handle opened as the engine opens it (open_pack_file), page after page in the
+    container's order. The parser has checked that its pages tile it exactly, so reading them in offset order reads
+    every byte once and holds one page at a time. digests: gets {name: SHA-256} of the whole file, hashed from those
+    reads, once every page was read and nothing followed."""
+    fh, why = open_pack_file(folder, box['file'], box['size'])
+    if why:
+        for i in members:
+            yield i, None, why
+        return
+    whole = hashlib.sha256()
+    with fh:
+        at, failed = 0, None
+        for i in sorted(members, key=lambda k: pages[k]['offset']):
+            p = pages[i]
+            if failed:
+                yield i, None, failed
+                continue
+            if p['offset'] != at:  # the parser refuses gaps and overlaps: only a guard
+                failed = f'page {i} is at {p["offset"]}, not right after the page before ({at})'
+                yield i, None, failed
+                continue
+            chunk = fh.read(p['stored'])
+            if len(chunk) != p['stored']:
+                failed = f'the file ends at {at + len(chunk)}, in a page of {p["stored"]} bytes at {at}'
+                yield i, None, failed
+                continue
+            whole.update(chunk)
+            at += len(chunk)
+            yield i, chunk, None
+        if not failed and fh.read(1):
+            failed = f'more than its {box["size"]} bytes when read'
+        if failed is None and digests is not None:
+            digests[box['file']] = whole.hexdigest()
+
+
+def verify_pack(folder, data, decompress, digests=None):
     """Every page of the manifest `data`, checked as the engine checks it before upload: [(page index, why)] for each
-    that fails, [] when all pass. Each file of the pack (pack_files) is read once, as the engine opens it: a regular
-    file right in the folder, of the manifest's size on its handle (read_page_file); then each page's stored bytes (the
-    file, or its range of a container) by check_page_bytes. files: a dict that gets {name: bytes} of every file read,
-    for a caller that sends what it checked."""
+    that fails, in page order, [] when all pass. Each page gets its own result.
+      - Format 7: each container is opened once, as the engine opens it (a regular file right in the folder, of the
+        manifest's size on its handle), and read through once, a page's range at a time, each page checked by
+        check_page_bytes as it is read. One page's bytes are held at a time, never the container.
+      - Formats 3 to 6: each page's own file is opened and read for that page alone, with its stored size, so two
+        records that name one file are each checked against their own size and digest.
+    digests: a dict that gets {name: SHA-256} of each file whose pages all passed, hashed from the very bytes those pages
+    were checked in, for a caller that sends the files and checks what arrives. A page file two records name is hashed
+    at each read, and a page whose read gave other bytes than an earlier one fails."""
     pages, _, _, _, boxes = read_all(data)
-    got, bad = {}, []
-    for name, size in pack_files(data):
-        body, why = read_page_file(folder, name, size)
-        got[name] = (body, why)
-        if files is not None and body is not None:
-            files[name] = body
-    for i, p in enumerate(pages):
-        name = p['file'] if p['container'] is None else boxes[p['container']]['file']
-        body, why = got[name]
-        if why:
-            bad.append((i, f'{name}: {why}'))
-            continue
-        chunk = body if p['container'] is None else body[p['offset'] : p['offset'] + p['stored']]
-        why = check_page_bytes(p, chunk, decompress)
-        if why:
-            bad.append((i, why if p['container'] is None else f"{name} at {p['offset']}: {why}"))
-    return bad
+    bad = {}
+    if version_of(data) >= 7:
+        members = [[] for _ in boxes]
+        for i, p in enumerate(pages):
+            members[p['container']].append(i)
+        for k, box in enumerate(boxes):
+            got = {}
+            for i, chunk, why in _container_pages(folder, box, pages, members[k], got):
+                if why is None:
+                    why = check_page_bytes(pages[i], chunk, decompress)
+                    why = why and f"{box['file']} at {pages[i]['offset']}: {why}"
+                else:
+                    why = f"{box['file']}: {why}"
+                if why:
+                    bad[i] = why
+            if digests is not None and box['file'] in got and not any(i in bad for i in members[k]):
+                digests[box['file']] = got[box['file']]
+    else:
+        seen = {}
+        for i, p in enumerate(pages):
+            body, why = read_page_file(folder, p['file'], p['stored'])
+            if why:
+                bad[i] = f"{p['file']}: {why}"
+                continue
+            why = check_page_bytes(p, body, decompress)
+            if why:
+                bad[i] = why
+                continue
+            digest = hashlib.sha256(body).hexdigest()
+            first = seen.setdefault(p['file'], (i, digest))
+            if first[1] != digest:
+                bad[i] = f"{p['file']}: other bytes than when page {first[0]} read it"
+        if digests is not None:
+            failed = {pages[i]['file'] for i in bad}
+            for name, (_, digest) in seen.items():
+                if name not in failed:
+                    digests[name] = digest
+    return sorted(bad.items())
 
 
 def main():
@@ -590,10 +678,8 @@ def main():
         for name, _size in pack_files(data):
             print(name)
         return
-    need = sorted({f[4] for f in sources[a.source]['frames']})
     print(path.name)
-    names = [pages[p]['file'] if pages[p]['container'] is None else boxes[pages[p]['container']]['file'] for p in need]
-    for name in dict.fromkeys(names):
+    for name in probe_files(data, a.source):
         print(name)
 
 

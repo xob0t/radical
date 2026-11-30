@@ -62,8 +62,9 @@ def read(path):
     return rows
 
 
-# tp_*_open_ms (since texture pack manifest format 7's change) were part of tp_*_read_ms before; 0 for pages in a
-# container. tp_worker_gated_ms: the worker's reads held back while the main thread read.
+# tp_*_open_ms (since texture pack manifest format 7's change): opening a page's own file, checking it and closing it,
+# 0 for pages in a container; tp_*_read_ms is the device's reads alone. Before, tp_*_read_ms included all of it.
+# tp_worker_gated_ms: the worker's reads held back while the main thread read.
 SPLIT = ('tp_main_open_ms', 'tp_main_read_ms', 'tp_main_hash_ms', 'tp_main_decode_ms', 'tp_worker_open_ms',
          'tp_worker_read_ms', 'tp_worker_hash_ms', 'tp_worker_decode_ms', 'tp_worker_gated_ms')
 

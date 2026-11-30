@@ -1504,6 +1504,7 @@ Snapshot snapshot() {
         s.worker_open_seconds = c.worker_open_seconds;
         s.worker_gated = c.worker_gated;
         s.main_io = c.main_io;
+        s.main_io_waited = c.main_io_waited;
         s.buffers_peak = c.peak_with_main;
         s.main_yields = c.main_yields;
         s.main_dropped = c.main_dropped;
@@ -1598,7 +1599,8 @@ void log_run_end() {
              "draw after a cancel; %llu not queued for the budget's headroom, %llu queued by %llu retries; %llu cancels by "
              "budget pressure; %llu reads into pooled buffers (%llu pooled buffers too big for the room given back); at "
              "most %s held (cap %s); main-thread reads in the same cap: %llu, %llu of them made room (%llu prepared "
-             "pages dropped, %llu reads waited for, %.0f ms), at most %s held with the loader's",
+             "pages dropped, %llu reads waited for, %.0f ms), at most %s held with the loader's; %llu main reads waited "
+             "%.1f ms for a call the worker had in flight",
              (unsigned long long)g.stats.main_loads, g.stats.main_load_seconds * 1000, (unsigned long long)g.stats.preload_hits,
              (unsigned long long)g.stats.preload_waits, c.wait_seconds * 1000, (unsigned long long)g.stats.groups_scheduled,
              (unsigned long long)c.queued, (unsigned long long)c.prepared, c.worker_seconds * 1000,
@@ -1611,7 +1613,7 @@ void log_run_end() {
              (unsigned long long)c.pool_reuses, (unsigned long long)c.pool_resized, size_str(double(c.peak_held)).c_str(),
              size_str(double(g.preload_cap)).c_str(), (unsigned long long)c.main_reads, (unsigned long long)c.main_yields,
              (unsigned long long)c.main_dropped, (unsigned long long)c.main_drains, c.main_drain_seconds * 1000,
-             size_str(double(c.peak_with_main)).c_str());
+             size_str(double(c.peak_with_main)).c_str(), (unsigned long long)c.main_io_waited, c.main_io_wait_seconds * 1000);
     }
 }
 

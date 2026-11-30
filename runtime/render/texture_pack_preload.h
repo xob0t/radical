@@ -9,8 +9,11 @@
 //
 // The device. Both threads read the same card, and on a PS Vita a read the main thread needs now
 // waited behind read-ahead's. So while the main thread reads (begin_main_io to end_main_io) the worker
-// starts no piece of a read and opens no file: it waits at its ReadGate (texture_pack_file.h), and
-// the main read waits for at most the one piece of kReadChunk bytes the worker is reading.
+// starts no call to the device (a piece of a read, or a page file's open or close): it waits at its
+// ReadGate (texture_pack_file.h). A call it had started is marked in flight under the lock
+// begin_main_io takes, from before the gate lets it through until it returns, so begin_main_io
+// sees it even if the worker was preempted between the gate and the device, and waits for it: the
+// main read waits for at most that one call (a piece of kReadChunk bytes, an open or a close).
 //
 // Order. Each queued page carries the serial of the trigger that queued it (a group's first draw); a
 // newer trigger is likelier to be what the game draws next. Its pages go ahead of every older
@@ -82,8 +85,8 @@ struct PreloadPage {
     size_t packed_bytes() const { return lz4 ? size_t(stored) : 0; }
 };
 
-// Where a page read's time went: opening its file (its type and size; 0 for a page in a container,
-// which is open already), reading its stored bytes, their SHA-256, and making the texels (decoding
+// Where a page read's time went: opening its file, checking its type and size and closing it (0 for
+// a page in a container, which is open already), reading its stored bytes (the device's reads alone), their SHA-256, and making the texels (decoding
 // LZ4, expanding RGBA 4444). Apart from those, the time its read waited at the gate (the worker, for
 // the main thread's reads).
 struct PageTimes {
@@ -194,8 +197,10 @@ public:
     void end_main_read();
 
     // The main thread reads page bytes from the device now (around its read_page, after
-    // begin_main_read): the worker starts no piece of a read and opens no file until end_main_io(),
-    // so the main read waits for at most the piece the worker is reading. Never waits itself.
+    // begin_main_read): the worker starts no call to the device until end_main_io(). Waits for the
+    // one call the worker has in flight, if any (a piece of a read, an open or a close), so when it
+    // returns the device is the main thread's. The worker takes no lock the main thread holds during
+    // its call, so this can't deadlock. With yielding off it never waits.
     void begin_main_io();
     void end_main_io();
     // Whether the worker gives way to the main thread's reads (on by default). Off, both read at
@@ -244,6 +249,8 @@ public:
         uint64_t worker_gated = 0;       // pieces of the worker's reads held back while the main thread read
         double worker_gated_seconds = 0; // and the time they waited (not in worker_seconds)
         uint64_t main_io = 0;            // main-thread reads (begin_main_io)
+        uint64_t main_io_waited = 0;     // of those, ones that waited for a call the worker had in flight
+        double main_io_wait_seconds = 0; // and the main thread's time waiting
     };
     Counters counters() const;
     size_t cap() const { return cap_; }
@@ -255,14 +262,19 @@ public:
     // For the tests: called on the worker just before (true) and after (false) it publishes a page it
     // read and checked, outside the lock. A test makes allocation fail in between.
     void set_test_publish_hook(void (*hook)(bool before));
+    // For the tests: called on the worker each time its gate lets a call through, inside the call
+    // (marked in flight), before it reaches the device. A test blocks there to stand for a worker
+    // preempted between the gate and the device.
+    void set_test_io_hook(void (*hook)());
 
 private:
     friend class Prepared;
     enum class State : uint8_t { Idle, Queued, Working, Ready };
-    // The worker's gate: it waits while the main thread reads.
+    // The worker's gate: it waits while the main thread reads, and marks its call in flight.
     struct Gate : ReadGate {
         Preloader* owner = nullptr;
-        void wait() const override;
+        void enter() const override;
+        void leave() const override;
     };
     struct Slot {
         PreloadPage page;
@@ -301,7 +313,8 @@ private:
     mutable std::mutex mu_;
     std::condition_variable work_cv_, done_cv_, io_cv_;
     Gate gate_;
-    bool main_io_ = false;  // the main thread is reading (begin_main_io)
+    bool main_io_ = false;    // the main thread is reading (begin_main_io)
+    bool worker_io_ = false;  // the worker has a call to the device in flight (Gate::enter to leave)
     bool yield_ = true;
     std::vector<Slot> slots_;
     std::vector<int> queue_;  // newest trigger first; capacity: the pack's pages
@@ -318,6 +331,7 @@ private:
     int test_delay_ms_ = 0;
     bool test_paused_ = false;
     void (*test_publish_hook_)(bool) = nullptr;
+    void (*test_io_hook_)() = nullptr;
     Counters c_;
     platform::NativeThread thread_;
 };

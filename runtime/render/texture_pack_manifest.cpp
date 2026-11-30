@@ -88,6 +88,20 @@ void cells(int lo, int hi, int side, int& first, int& last) {
 
 }  // namespace
 
+namespace {
+// ASCII letters compared without their case (container names are ASCII).
+bool same_name_folded(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = char(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = char(y - 'A' + 'a');
+        if (x != y) return false;
+    }
+    return true;
+}
+}  // namespace
+
 bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string& why) {
     out = Manifest();
     Reader r{data, size};
@@ -122,8 +136,12 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
             c.size = r.u64();
             if (r.bad) return fail(why, "truncated container records");
             if (c.size == 0) return fail(why, at + ": no bytes");
+            // Names are ASCII ([A-Za-z0-9_.-]), and the PC's and the Vita's file systems (NTFS opened
+            // case-insensitively, exFAT on ux0:) take "pages.bin" and "PAGES.BIN" for one file: names
+            // equal but for case are the same name.
             for (uint32_t k = 0; k < i; k++)
-                if (out.containers[k].file == c.file) return fail(why, at + ": the same name as container " + std::to_string(k));
+                if (same_name_folded(out.containers[k].file, c.file))
+                    return fail(why, at + ": the same name as container " + std::to_string(k) + " (letter case aside)");
         }
     }
     // The smallest page record is 2 + 1 + 44 bytes (formats 5 and 6: 2 + 1 + 48; format 7: 56), the

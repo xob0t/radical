@@ -93,21 +93,42 @@ long read_piece(Handle h, uint8_t* buf, size_t n, uint64_t offset) {
 #endif
 }
 
-// Asks the gate, and counts the time it held the read back.
-void pass_gate(const ReadGate* gate, ReadTimes* times) {
-    if (!gate) return;
-    if (!times) return gate->wait();
-    const double t0 = now_seconds();
-    gate->wait();
-    times->gated += now_seconds() - t0;
-}
+// One call to the device, between the gate's enter() and leave(): the time enter() held it back is
+// counted, and leave() always follows.
+class GateCall {
+public:
+    GateCall(const ReadGate* gate, ReadTimes* times) : gate_(gate) {
+        if (!gate_) return;
+        if (!times) {
+            gate_->enter();
+            return;
+        }
+        const double t0 = now_seconds();
+        gate_->enter();
+        times->gated += now_seconds() - t0;
+    }
+    ~GateCall() {
+        if (gate_) gate_->leave();
+    }
+    GateCall(const GateCall&) = delete;
+    GateCall& operator=(const GateCall&) = delete;
 
-// `out` (sized already) filled from `offset` on, in pieces of kReadChunk, the gate asked before each.
+private:
+    const ReadGate* gate_;
+};
+
+// `out` (sized already) filled from `offset` on, in pieces of kReadChunk, each one call through the
+// gate. times->read gets the pieces' time, and only theirs.
 bool read_range(Handle h, uint64_t offset, std::vector<uint8_t>& out, const ReadGate* gate, ReadTimes* times, std::string& why) {
     size_t got = 0;
     while (got < out.size()) {
-        pass_gate(gate, times);
-        const long n = read_piece(h, out.data() + got, std::min(out.size() - got, kReadChunk), offset + got);
+        long n;
+        {
+            GateCall call(gate, times);
+            const double t0 = now_seconds();
+            n = read_piece(h, out.data() + got, std::min(out.size() - got, kReadChunk), offset + got);
+            if (times) times->read += now_seconds() - t0;
+        }
         if (n <= 0) {
             why = n == 0 ? "the file ends early" : "a read failed";
             return false;
@@ -176,14 +197,13 @@ bool regular_size(Handle h, uint64_t& size, std::string& why) {
     return true;
 }
 
-// The handle's type and size are checked, then its bytes read. Closes `h`.
-ReadResult read_handle(Handle h, bool exact, uint64_t bytes, std::vector<uint8_t>& out, std::string& why, const ReadGate* gate,
-                       ReadTimes* times) {
+// The handle's type and size are checked, then its bytes read. Closes `h`. No gate.
+ReadResult read_handle(Handle h, bool exact, uint64_t bytes, std::vector<uint8_t>& out, std::string& why) {
     ReadResult r = ReadResult::Invalid;
     uint64_t size = 0;
     if (regular_size(h, size, why) && size_ok(size, exact, bytes, why)) {
         if (!make_room(out, size, why)) r = ReadResult::NoMemory;
-        else if (read_range(h, 0, out, gate, times, why)) r = ReadResult::Ok;
+        else if (read_range(h, 0, out, nullptr, nullptr, why)) r = ReadResult::Ok;
     }
     close_handle(h);
     if (r != ReadResult::Ok) out.clear();
@@ -380,22 +400,38 @@ ReadResult PackFolder::read(const std::string& name, uint64_t bytes, bool exact,
         why = "not a plain file name";
         return ReadResult::Invalid;
     }
-    pass_gate(gate, times);  // the open is a request to the device too
-    const double t0 = now_seconds();
+    // Opening the file and checking its type and size, one call through the gate; reading it, a call a
+    // piece; closing it, one more. times->open gets the first and the last (format 7 has neither),
+    // times->read the pieces alone (read_at's too), and the buffer's allocation is in neither.
     Handle h{};
+    bool opened = false, typed = false;
+    uint64_t size = 0;
+    {
+        GateCall call(gate, times);
+        const double t0 = now_seconds();
 #ifdef _WIN32
-    const bool opened = open_in(handle_, name, true, h, why);
+        opened = open_in(handle_, name, true, h, why);
 #elif defined(__vita__)
-    const bool opened = open_in(path_, name, h, why);
+        opened = open_in(path_, name, h, why);
 #else
-    const bool opened = open_in(fd_, name, h, why);
+        opened = open_in(fd_, name, h, why);
 #endif
-    const double t1 = now_seconds();
-    if (times) times->open = t1 - t0;
+        typed = opened && regular_size(h, size, why) && size_ok(size, exact, bytes, why);
+        if (times) times->open += now_seconds() - t0;
+    }
     if (!opened) return ReadResult::Invalid;
-    const double gated = times ? times->gated : 0;
-    const ReadResult r = read_handle(h, exact, bytes, out, why, gate, times);
-    if (times) times->read = now_seconds() - t1 - (times->gated - gated);  // the gate's waits apart
+    ReadResult r = ReadResult::Invalid;
+    if (typed) {
+        if (!make_room(out, size, why)) r = ReadResult::NoMemory;
+        else if (read_range(h, 0, out, gate, times, why)) r = ReadResult::Ok;
+    }
+    {
+        GateCall call(gate, times);
+        const double t0 = now_seconds();
+        close_handle(h);
+        if (times) times->open += now_seconds() - t0;
+    }
+    if (r != ReadResult::Ok) out.clear();
     return r;
 }
 
@@ -444,10 +480,7 @@ ReadResult PackFolder::read_at(int c, uint64_t offset, uint64_t bytes, std::vect
         return ReadResult::Invalid;
     }
     if (!make_room(out, bytes, why)) return ReadResult::NoMemory;
-    const double t0 = now_seconds();
-    const bool ok = read_range(k.h, offset, out, gate, times, why);
-    if (times) times->read = now_seconds() - t0 - times->gated;  // the gate's waits apart
-    if (!ok) {
+    if (!read_range(k.h, offset, out, gate, times, why)) {
         why = k.name + ": " + why;
         out.clear();
         return ReadResult::Invalid;
@@ -469,21 +502,21 @@ bool read_whole_file(const std::string& path, size_t limit, std::vector<uint8_t>
         why = "can't be opened";
         return false;
     }
-    return read_handle(h, false, limit, out, why, nullptr, nullptr) == ReadResult::Ok;
+    return read_handle(h, false, limit, out, why) == ReadResult::Ok;
 #elif defined(__vita__)
     const SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
     if (fd < 0) {
         why = "can't be opened";
         return false;
     }
-    return read_handle(fd, false, limit, out, why, nullptr, nullptr) == ReadResult::Ok;
+    return read_handle(fd, false, limit, out, why) == ReadResult::Ok;
 #else
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
         why = "can't be opened (or a symbolic link)";
         return false;
     }
-    return read_handle(fd, false, limit, out, why, nullptr, nullptr) == ReadResult::Ok;
+    return read_handle(fd, false, limit, out, why) == ReadResult::Ok;
 #endif
 }
 
