@@ -40,8 +40,8 @@ struct Icall {
     std::string name;    // full name with parameters
     std::string image;
     Kind kind = Kind::Stubbed;
-    // Stubs: bytes of the struct the stub must zero and return through RCX (Win64 hidden
-    // return pointer), 0 when the result comes back in RAX/XMM0.
+    // Stubs: bytes of the struct the stub must zero and return through the hidden return pointer
+    // (Win64: in RCX; 32-bit ARM: in r0), 0 when the result comes back in registers.
     int32_t hidden_return_size = 0;
     std::string return_type;
     // Stubs of engine-object constructors (static, "Create" in the name, first parameter the
@@ -66,6 +66,8 @@ bool bind_all();
 bool dump_names(const char* path);
 
 const std::vector<Icall>& all();
+// Per icall (same index as all()): the implementation its counting thunk forwards to, null for stubs.
+void* implementation(size_t index);
 // Per icall (same index as all()): its MethodInfo.
 std::vector<const MethodInfo*> methods();
 // Icalls in the order of their first call.

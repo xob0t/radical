@@ -26,6 +26,11 @@ struct Options {
     std::string report_path;
 };
 
+// What Unity's player runs in managed code after il2cpp_init and before the first scene
+// (ClassLibraryInitializer.Init, UnitySynchronizationContext). Every host calls it once, after
+// icalls::bind_all and with the State paths set.
+void engine_managed_init();
+
 // Engine state the bindings read and write.
 struct State {
     // Time (timing.h): real frame times, or a fixed step with RADICAL_FIXED_DT.

@@ -359,32 +359,6 @@ LONG WINAPI unhandled(EXCEPTION_POINTERS* info) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-// --- Engine-side managed initialisation ---------------------------------------------------------
-
-// What Unity's player runs in managed code after il2cpp_init and before loading the first scene.
-void run_engine_managed_init() {
-    struct Call {
-        const char* ns;
-        const char* klass;
-        const char* method;
-    };
-    const Call calls[] = {
-        {"UnityEngine", "ClassLibraryInitializer", "Init"},
-        {"UnityEngine", "UnitySynchronizationContext", "InitializeSynchronizationContext"},
-    };
-    for (const Call& c : calls) {
-        Il2CppClass* k = managed::find_class("UnityEngine.CoreModule.dll", c.ns, c.klass);
-        const MethodInfo* m = k ? il2cpp::il2cpp_class_get_method_from_name(k, c.method, 0) : nullptr;
-        if (!m) {
-            RWARN("host", "engine init %s.%s.%s not found", c.ns, c.klass, c.method);
-            continue;
-        }
-        std::string what = std::string(c.klass) + "." + c.method;
-        icalls::set_phase("engine init " + what);
-        managed::invoke(m, nullptr, nullptr, what.c_str());
-    }
-}
-
 // Makes a path-valued environment variable absolute against the current (launch) directory, so it
 // still names the same file after the host enters <work>/run. `prefix` is a value prefix that is
 // not part of the path ("wav:" in RADICAL_AUDIO); values without it are left alone. Returns false,
@@ -650,7 +624,7 @@ int wmain(int argc, wchar_t** argv) {
     player::state.temporary_cache_path = forward_slashes(narrow(sandbox_dir + L"\\temp"));
     player::state.streaming_assets_path = forward_slashes(data_u8) + "/StreamingAssets";
 
-    run_engine_managed_init();
+    player::engine_managed_init();
 
     player::Options options;
     options.frames = frames;

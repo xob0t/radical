@@ -45,6 +45,7 @@ Paths:
 | `rules` | no | C# files of repair rules, in order |
 | `pass_sources` | no | C# files compiled into the driver: the pack's passes and their helpers |
 | `gate` | no | the compile-gate list |
+| `vita` | no | what the PS Vita target needs (`build.py --arch armv7`); see below |
 
 ### `game`
 
@@ -117,6 +118,16 @@ Every assembly the repair stage writes, repaired or built from a replacement, go
 ### `gate`
 
 The compile gate's list: one `assembly <tab> method` line per method, by full managed name (`Namespace.Type::name(ParamTypes)`, as the gap lists spell it), with `#` comments. If IL2CPP's C++ for a method doesn't compile, the il2cpp stage resolves the error to exactly one method. It gates that method (a body that throws `NotSupportedException`) only if this list names it. Otherwise the build stops and prints the line to add. A pack with no gate list gates nothing.
+
+### `vita`
+
+Needed only for `--arch armv7`, the PS Vita ([vita-game.md](vita-game.md)). Its package stage writes these into the VPK's `radical-game.txt`, which the game host reads.
+
+| Key | Required | What it is |
+| --- | --- | --- |
+| `title_id` | yes | the VPK's title ID: four capital letters and five digits |
+| `title` | yes | the VPK's name, one line of at most 64 characters |
+| `data` | yes | where the port stages the game's Unity data folder on the Vita, a plain path on `ux0:`, `uma0:`, `imc0:`, `grw0:` or `ur0:` (for example `ux0:radical-data/<game>/Data`) |
 
 ## An example
 

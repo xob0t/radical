@@ -102,8 +102,15 @@ SceUID __real_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry
                                     SceUInt attr, int cpuAffinityMask, const SceKernelThreadOptParam *option);
 
 /* Every thread also gets at least 64 KB of stack: GC_clear_stack alone scrubs 8 KB below sp in any thread that
- * allocates, and pthread-embedded's default is 4 KB, which overflows into the next memory block. */
+ * allocates, and pthread-embedded's default is 4 KB, which overflows into the next memory block. A program can ask
+ * for more (il2cpp.cmake's RADICAL_MIN_THREAD_STACK_KB; Radical's engine threads need 256 KB). This is the program's
+ * only wrap of sceKernelCreateThread. */
+#ifndef RADICAL_MIN_THREAD_STACK
 #define RADICAL_MIN_THREAD_STACK (64 * 1024)
+#endif
+#if RADICAL_MIN_THREAD_STACK < 64 * 1024
+#error "RADICAL_MIN_THREAD_STACK must be at least 64 KB"
+#endif
 
 SceUID __wrap_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, int initPriority, int stackSize,
                                     SceUInt attr, int cpuAffinityMask, const SceKernelThreadOptParam *option)
@@ -122,16 +129,21 @@ static SceUID radical_thread_uid(pthread_t id)
 }
 
 /* The calling thread's stack block, from the kernel's thread info. */
-static GC_bool radical_current_stack(word *lo, word *hi)
+static GC_bool radical_thread_stack(SceUID uid, word *lo, word *hi)
 {
     SceKernelThreadInfo info;
     memset(&info, 0, sizeof(info));
     info.size = sizeof(info);
-    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) < 0)
+    if (sceKernelGetThreadInfo(uid, &info) < 0)
         return FALSE;
     *lo = (word)info.stack;
     *hi = (word)info.stack + info.stackSize;
     return TRUE;
+}
+
+static GC_bool radical_current_stack(word *lo, word *hi)
+{
+    return radical_thread_stack(sceKernelGetThreadId(), lo, hi);
 }
 
 /* Records the calling thread's stack bounds in its GC_Thread_Rep. Called with the allocation lock held. */
@@ -247,6 +259,16 @@ static GC_bool radical_stop_all(void)
                 return FALSE;
             }
             sp = regs.reg[13];
+            /* A thread that __real_GC_register_my_thread has entered into the table but whose wrap hasn't recorded
+             * its bounds yet: the wrap needs the allocation lock, which this collection holds through every retry,
+             * so it never would. Its stack is the kernel's, read here for its uid. */
+            if (w[RADICAL_STACK_HI_SLOT] == 0 &&
+                !radical_thread_stack(uid, &w[RADICAL_STACK_LO_SLOT], &w[RADICAL_STACK_HI_SLOT])) {
+                radical_fail_what = "sceKernelGetThreadInfo (the stack of a thread still registering)";
+                radical_fail_uid = uid;
+                radical_fail_code = 0;
+                return FALSE;
+            }
             if (w[RADICAL_STACK_HI_SLOT] == 0 || sp < w[RADICAL_STACK_LO_SLOT] || sp > w[RADICAL_STACK_HI_SLOT]) {
                 radical_fail_what = "the thread's sp is outside the stack it registered with";
                 radical_fail_uid = uid;

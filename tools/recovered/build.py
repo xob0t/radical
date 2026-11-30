@@ -1,7 +1,8 @@
-"""Builds a game's code from Rewind-recovered IL into a GameAssembly.dll that radical.exe can run on PC.
+"""Builds a game's code from Rewind-recovered IL into a GameAssembly.dll that radical.exe can run on PC, or into a
+PS Vita VPK under Radical's engine (--arch armv7, docs/vita-game.md).
 
-    python -I tools/recovered/build.py --pack <game pack> [--work <dir>] [--arch x64|x86] [--config Release|Master]
-                                       [--recovered <assembly>]... [stage ...]
+    python -I tools/recovered/build.py --pack <game pack> [--work <dir>] [--arch x64|x86|armv7]
+                                       [--config Release|Master] [--recovered <assembly>]... [stage ...]
     python -I tools/recovered/build.py tools [--pack <game pack> | --engine <dir> --cecil <dll>]
     python -I tools/recovered/build.py --api-version
 
@@ -9,7 +10,7 @@ The game pack (docs/game-pack.md) comes from the game's port. It names the game'
 pack's own passes, the compile-gate list, replacement assemblies, the toolchain (Rewind and its signature library, the
 repair engine, Mono.Cecil, Unity's extracted editor) and the builds of the game the rules were written for.
 
-Stages, in order (all of them but tools when none is named):
+Stages, in order (all of them but tools when none is named; vpk only for armv7):
 
     tools     Compiles the repair driver (RecoveredRepairs.exe, ILDump.exe) from the repair engine, the pack's rules and
               passes, and Radical's driver and shape passes. The repair stage does this itself. With no pack it needs
@@ -35,6 +36,16 @@ Stages, in order (all of them but tools when none is named):
     package   <work>/recovered-build/<arch>: GameAssembly.dll, baselib.dll (the player's), Data/il2cpp_data/
               {Metadata,Resources}, build-info.json and radical-manifest.txt (the SHA-256 of the DLL and of its
               metadata, which radical.exe checks).
+    vpk       armv7 only: the package compiled with vitasdk GCC on the build host (green), with Unity's libil2cpp and
+              Boehm on our platform layer (il2cpp-vita) and Radical's engine (hosts/vita/game.cmake), into
+              <work>/recovered-build/armv7/vpk/radical_vita_game.vpk (tools/recovered/vita.py).
+
+The armv7 target is the PS Vita. It links and converts as Vita gate 1 does (docs/vita-il2cpp.md): UnityLinker and
+il2cpp.exe for Android ARMv7, the one 32-bit ARM target of this IL2CPP, against the unityaot-linux class libraries
+(their POSIX PAL is what libil2cpp's Vita layer implements), with the IL2CPP Windows player's engine modules as on PC
+(the icalls Radical implements are theirs). il2cpp.exe only converts; the vpk stage compiles the C++. Its package
+holds cpp/, il2cpp_data/{Metadata,Resources} and radical-game.txt, the host's configuration from the pack's vita
+section (title ID, name, and where the port stages the game's data on the Vita).
 
 Each stage from recover on writes a provenance record beside its output (PROVENANCE): the pack's name and content
 digest, the digest of the record before it, the replacements, the toolchain files that made it and the SHA-256 of each
@@ -82,7 +93,8 @@ API = json.loads((REPO / "tools" / "api.json").read_text(encoding="utf-8"))  # w
 WORK = REPO / "work"  # --work replaces it
 RADICAL_EXE = REPO / "build" / "radical.exe"
 CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
-STAGES = ["recover", "repair", "link", "il2cpp", "package"]
+STAGES = ["recover", "repair", "link", "il2cpp", "package", "vpk"]
+VITA_ARCH = "armv7"  # the PS Vita target
 # The repair engine's own sources, compiled with the driver. Its RepairsMain.cs is left out: the driver picks the rules
 # per assembly.
 ENGINE_FILES = ("Engine", "Edit", "IL", "Support", "Expr", "KnownBits", "Patterns")
@@ -268,6 +280,7 @@ class Paths:
         self._tools = {}
         self.arch = a.arch
         self.config = a.config
+        self.vita = a.arch == VITA_ARCH
         self.root = WORK / "recovered"
         self.rewind_out = self.root / "rewind"
         self.il = self.root / "il"
@@ -276,6 +289,7 @@ class Paths:
         self.linked = self.arch_dir / "linked"
         self.il2cpp_out = self.arch_dir / "il2cpp"
         self.package = WORK / "recovered-build" / (a.arch if a.config == "Release" else f"{a.arch}-{a.config.lower()}")
+        self.vpk = self.package / "vpk"
         self.gate = self.root / "gate-work.txt"  # what this build gates: resolved from its errors, in the pack's list
         self.exe = self.bin / "RecoveredRepairs" / "RecoveredRepairs.exe"
         self.ildump = self.bin / "RecoveredRepairs" / "ILDump.exe"
@@ -314,8 +328,12 @@ class Paths:
                     sys.exit(f"bad game pack: {e}")
         return self._tools["game"]
 
-    # Unity's files, inside toolchain.unity.
+    # Unity's files, inside toolchain.unity. bcl: what replacements compile against (in the repair stage, which every
+    # arch shares); profile and link_bcl: what the link and il2cpp stages use for this arch.
     bcl = property(lambda self: self.unity / "MonoBleedingEdge/lib/mono/unityaot-win32")
+    profile = property(lambda self: "unityaot-linux" if self.vita else "unityaot-win32")
+    link_bcl = property(lambda self: self.unity / "MonoBleedingEdge/lib/mono" / self.profile)
+    platform = property(lambda self: ("Android", "ARMv7") if self.vita else ("WindowsDesktop", self.arch))
     engine_managed = property(lambda self: self.unity / "PlaybackEngines/windowsstandalonesupport/Variations/il2cpp/Managed")
     variation = property(lambda self: self.unity / "PlaybackEngines/windowsstandalonesupport/Variations" /
                          ("win64_player_nondevelopment_il2cpp" if self.arch == "x64" else "win32_player_nondevelopment_il2cpp"))
@@ -351,6 +369,7 @@ def record_file(p, stage):
         "link": (p.arch_dir / "link-provenance.json", p.arch_dir),  # beside linked/, which holds only UnityLinker's
         "il2cpp": (p.il2cpp_out / PROVENANCE, p.il2cpp_out),
         "package": (p.package / PROVENANCE, p.package),
+        "vpk": (p.vpk / PROVENANCE, p.vpk),
     }[stage]
 
 
@@ -386,7 +405,14 @@ TOOLCHAIN = {
     "link": ("unitylinker", "unity_libraries"),
     "il2cpp": ("il2cpp", "unity_libraries", "player"),
     "package": ("player",),
+    "vpk": ("libil2cpp", "radical_sources"),
 }
+# The armv7 target uses no Windows player.
+VITA_TOOLCHAIN = {"il2cpp": ("il2cpp", "unity_libraries"), "package": ()}
+
+
+def stage_toolchain(p, stage):
+    return VITA_TOOLCHAIN.get(stage, TOOLCHAIN[stage]) if p.vita else TOOLCHAIN[stage]
 
 
 def toolchain(p, keys):
@@ -409,9 +435,14 @@ def toolchain(p, keys):
         elif k == "il2cpp":
             out[k] = files_digest([p.deploy / "il2cpp.exe"])
         elif k == "unity_libraries":
-            out[k] = ":".join(str(listing_digest(d, "*.dll")) for d in (p.bcl, p.engine_managed))
+            out[k] = ":".join(str(listing_digest(d, "*.dll")) for d in (p.link_bcl, p.engine_managed))
         elif k == "player":
             out[k] = str(listing_digest(p.variation))
+        elif k == "libil2cpp":
+            out[k] = str(listing_digest(p.unity / "il2cpp"))
+        elif k == "radical_sources":
+            import vita
+            out[k] = vita.content_digest(vita.source_files())
     return out
 
 
@@ -429,9 +460,9 @@ def write_record(p, a, stage, after, outs, toolchain_keys=None, extra=None):
         "pack": {"name": p.pack.name, "digest": p.pack.digest},
         "after": after,
         "replaced": replaced(p, a) if stage != "recover" else None,
-        "arch": a.arch if stage in ("link", "il2cpp", "package") else None,
-        "config": a.config if stage in ("link", "il2cpp", "package") else None,
-        "toolchain": toolchain(p, TOOLCHAIN[stage] if toolchain_keys is None else toolchain_keys),
+        "arch": a.arch if stage in ("link", "il2cpp", "package", "vpk") else None,
+        "config": a.config if stage in ("link", "il2cpp", "package", "vpk") else None,
+        "toolchain": toolchain(p, stage_toolchain(p, stage) if toolchain_keys is None else toolchain_keys),
         "outputs": outputs(folder, outs),
     }
     rec.update(extra or {})
@@ -440,13 +471,15 @@ def write_record(p, a, stage, after, outs, toolchain_keys=None, extra=None):
 
 
 def invalidate(p, stage):
-    """A stage that starts: its record and every later stage's go, and the package with them."""
+    """A stage that starts: its record and every later stage's go, and the package with them (for the vpk stage, only
+    its own output inside the package)."""
     for s in STAGES[STAGES.index(stage):]:
         f = record_file(p, s)[0]
         if f.is_file():
             inside_work(f).unlink()
-    if p.package.exists():
-        shutil.rmtree(inside_work(p.package))
+    target = p.vpk if stage == "vpk" else p.package
+    if target.exists():
+        shutil.rmtree(inside_work(target))
 
 
 def read_record(p, stage):
@@ -498,7 +531,7 @@ def check_chain(p, a, stage):
     pack's name and one of its builds), these replacements, this arch and config, and the toolchain it shares with
     this stage. Returns the digest of the record just before it. Exits if anything doesn't fit."""
     upto = STAGES.index(stage)
-    mine = toolchain(p, TOOLCHAIN[stage])
+    mine = toolchain(p, stage_toolchain(p, stage))
     want = replaced(p, a)
     after = None
     try:
@@ -517,7 +550,7 @@ def check_chain(p, a, stage):
                 if rec.get("replaced") != want:
                     raise Refused(f"{s}: built with replacements for {' '.join(rec.get('replaced') or []) or 'none'}, "
                                   f"not {' '.join(want) or 'none'}; run from repair on with the same --recovered options")
-                if s in ("link", "il2cpp", "package") and (rec.get("arch"), rec.get("config")) != (a.arch, a.config):
+                if s in ("link", "il2cpp", "package", "vpk") and (rec.get("arch"), rec.get("config")) != (a.arch, a.config):
                     raise Refused(f"{s}: built for {rec.get('arch')} {rec.get('config')}")
                 check_outputs(rec, folder, s, exact=(p.linked, "*.dll") if s == "link" else None)
             for k, v in mine.items():
@@ -800,11 +833,12 @@ def stage_link(p, a):
     for n in names:
         shutil.copy2(p.il / f"{n}.dll", game)
     linked = fresh(p.linked)
-    search = ",".join(str(d) for d in (game, p.engine_managed, p.bcl, p.bcl / "Facades"))
+    search = ",".join(str(d) for d in (game, p.engine_managed, p.link_bcl, p.link_bcl / "Facades"))
     cmd = [p.deploy / "UnityLinker.exe", f"--search-directory={search}", f"--out={linked}"]
     cmd += [f"--include-unity-root-assembly={game / (n + '.dll')}" for n in names]
-    cmd += ["--rule-set=Minimal", "--core-action=link", "--dotnetprofile=unityaot-win32", "--dotnetruntime=il2cpp",
-            "--platform=WindowsDesktop", f"--architecture={a.arch}",
+    platform, arch = p.platform
+    cmd += ["--rule-set=Minimal", "--core-action=link", f"--dotnetprofile={p.profile}", "--dotnetruntime=il2cpp",
+            f"--platform={platform}", f"--architecture={arch}",
             f"--descriptor-directory={p.unity / 'il2cpp/LinkerDescriptors'}", "--strip-security", "--i18n=none"]
     run(cmd, out=p.arch_dir / "unitylinker.log")
     # The inputs must still be the files the repair stage wrote.
@@ -821,9 +855,35 @@ def stage_link(p, a):
 IL2CPP_OUTPUTS = ("build/GameAssembly.dll", "Data/Metadata/global-metadata.dat")
 
 
+def il2cpp_convert_vita(p, a, after):
+    """armv7: il2cpp.exe converts only, with Vita gate 1's settings (tools/vita-il2cpp/convert.py): Android ARMv7,
+    unityaot-linux, Release, null and array bounds checks. The vpk stage compiles the C++ with vitasdk GCC."""
+    out = inside_work(p.il2cpp_out)
+    out.mkdir(parents=True, exist_ok=True)
+    for sub in ("cpp", "Data"):
+        if (out / sub).exists():
+            shutil.rmtree(out / sub)
+    platform, arch = p.platform
+    cmd = [p.deploy / "il2cpp.exe", "--convert-to-cpp", f"--directory={p.linked}", f"--generatedcppdir={out / 'cpp'}",
+           f"--data-folder={out / 'Data'}", f"--cachedirectory={out / 'cache'}", f"--platform={platform}",
+           f"--architecture={arch}", "--configuration=Release", "--emit-null-checks", "--enable-array-bounds-check",
+           f"--dotnetprofile={p.profile}"]
+    run(cmd, cwd=out, out=p.arch_dir / "il2cpp.log")
+    check_chain(p, a, "il2cpp")  # linked/ must still be what the link stage wrote
+    cpp = sorted(f.relative_to(out).as_posix() for f in (out / "cpp").rglob("*") if f.is_file())
+    data = sorted(f.relative_to(out).as_posix() for f in (out / "Data").rglob("*") if f.is_file())
+    if "Data/Metadata/global-metadata.dat" not in data:
+        sys.exit(f"il2cpp wrote no Data/Metadata/global-metadata.dat; see {p.arch_dir / 'il2cpp.log'}")
+    write_record(p, a, "il2cpp", after, cpp + data)
+    log(f"  {len(cpp)} C++ files, {sum((out / f).stat().st_size for f in cpp) / 2**20:.0f} MiB")
+
+
 def stage_il2cpp(p, a):
     p.need("unity")
     after = check_chain(p, a, "il2cpp")
+    if p.vita:
+        invalidate(p, "il2cpp")
+        return il2cpp_convert_vita(p, a, after)
     invalidate(p, "il2cpp")
     out = inside_work(p.il2cpp_out)
     out.mkdir(parents=True, exist_ok=True)
@@ -882,9 +942,66 @@ def stage_il2cpp(p, a):
 
 # --- package --------------------------------------------------------------------------------------
 
+def vita_config(p):
+    """radical-game.txt: the Vita host's configuration (hosts/vita/game_main.cpp), from the pack's vita section."""
+    v = p.pack.vita
+    return (f"# The game host's configuration (Radical's hosts/vita/game_main.cpp), from the {p.pack.name} pack.\n"
+            f"title_id {v.title_id}\ntitle {v.title}\ndata {v.data}\n")
+
+
+def stage_package_vita(p, a, after):
+    if not p.pack.vita:
+        sys.exit("package: the pack has no vita section (title_id, title, data), which the armv7 target needs "
+                 "(docs/game-pack.md)")
+    il2cpp_rec = json.loads(record_file(p, "il2cpp")[0].read_text(encoding="utf-8"))
+    dst = fresh(p.package)
+    shutil.copytree(p.il2cpp_out / "cpp", dst / "cpp")
+    shutil.copytree(p.il2cpp_out / "Data" / "Metadata", dst / "il2cpp_data" / "Metadata")
+    if (p.il2cpp_out / "Data" / "Resources").is_dir():
+        shutil.copytree(p.il2cpp_out / "Data" / "Resources", dst / "il2cpp_data" / "Resources")
+    copied = {}
+    for rel, want in il2cpp_rec["outputs"].items():
+        if rel.startswith("cpp/"):
+            local = rel
+        elif rel.startswith(("Data/Metadata/", "Data/Resources/")):
+            local = "il2cpp_data/" + rel[len("Data/"):]
+        else:
+            continue
+        if sha256(dst / local) != want:
+            shutil.rmtree(dst)
+            sys.exit(f"package: {rel} changed while it was copied")
+        copied[local] = want
+    with open(dst / "radical-game.txt", "w", encoding="utf-8", newline="\n") as f:
+        f.write(vita_config(p))
+    cpp_digest = hashlib.sha256("".join(f"{k}\0{v}\n" for k, v in sorted(copied.items()) if k.startswith("cpp/"))
+                                .encode("utf-8")).hexdigest()
+    recover = json.loads(record_file(p, "recover")[0].read_text(encoding="utf-8"))
+    info = {
+        "pack": p.pack.name,
+        "pack_digest": p.pack.digest,
+        "game_build": recover["game"]["build"],
+        "arch": a.arch,
+        "config": a.config,
+        "cpp": cpp_digest,
+        "global-metadata.dat": copied["il2cpp_data/Metadata/global-metadata.dat"],
+        "vita": {"title_id": p.pack.vita.title_id, "title": p.pack.vita.title, "data": p.pack.vita.data},
+        "replaced": replaced(p, a),
+        "provenance": {s: sha256(record_file(p, s)[0]) for s in STAGES[:STAGES.index("package")]},
+        "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines()
+        if (p.root / "gaps-summary.txt").is_file() else [],
+    }
+    (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    (dst / "radical-manifest.txt").write_text(f"cpp {cpp_digest}\nglobal-metadata.dat {info['global-metadata.dat']}\n",
+                                              encoding="utf-8")
+    write_record(p, a, "package", after, sorted(copied) + ["radical-game.txt", "build-info.json", "radical-manifest.txt"])
+    log(f"package: {dst}")
+
+
 def stage_package(p, a):
     p.need("unity")
     after = check_chain(p, a, "package")
+    if p.vita:
+        return stage_package_vita(p, a, after)
     swap = replaced(p, a)
     built = p.il2cpp_out / "build"
     dst = fresh(p.package)
@@ -931,6 +1048,25 @@ def stage_package(p, a):
     log(f"package: {dst}")
 
 
+# --- vpk ------------------------------------------------------------------------------------------
+
+def stage_vpk(p, a):
+    if not p.vita:
+        sys.exit(f"vpk: only for --arch {VITA_ARCH} (the PS Vita)")
+    p.need("unity")
+    after = check_chain(p, a, "vpk")
+    invalidate(p, "vpk")
+    import vita
+    try:
+        vita.build(p.package, p.unity, inside_work(p.vpk), host=a.vita_host, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb,
+                   opt=a.vita_opt)
+    except vita.Failed as e:
+        sys.exit(f"vpk: {e}")
+    write_record(p, a, "vpk", after, ["radical_vita_game.vpk"],
+                 extra={"vita_build": {"host": a.vita_host, "heap_mb": a.vita_heap_mb, "opt": a.vita_opt}})
+    log(f"vpk: {p.vpk / 'radical_vita_game.vpk'}")
+
+
 def parser():
     # allow_abbrev=False: no option can be given by a prefix of its name (--pa for --pack), so a port's wrapper that
     # fixes --pack and --work knows every spelling of them.
@@ -939,7 +1075,8 @@ def parser():
     ap.add_argument("--api-version", action="store_true", help="print the pipeline and run-harness API versions")
     ap.add_argument("--pack", help="the game pack: a folder holding game-pack.json, or the file (docs/game-pack.md)")
     ap.add_argument("--work", help="where everything is written (default: this repo's work/)")
-    ap.add_argument("--arch", choices=["x64", "x86"], default="x64")
+    ap.add_argument("--arch", choices=["x64", "x86", VITA_ARCH], default="x64",
+                    help=f"{VITA_ARCH} is the PS Vita (docs/vita-game.md)")
     ap.add_argument("--config", choices=["Release", "Master"], default="Release")
     ap.add_argument("--game", help="the game install (default: the pack's game.install)")
     ap.add_argument("--recovered", action="append", default=[], metavar="ASSEMBLY",
@@ -948,6 +1085,10 @@ def parser():
                                             "instead of running Rewind")
     for k in packs.TOOLS:
         ap.add_argument(f"--{k}", help=f"instead of the pack's toolchain.{k}")
+    ap.add_argument("--vita-host", default="green", help="vpk: the build host (an ssh name) with Docker and vitasdk/vitasdk")
+    ap.add_argument("--vita-jobs", type=int, default=12, help="vpk: parallel compiles on the build host")
+    ap.add_argument("--vita-heap-mb", type=int, help="vpk: the newlib heap in MiB (default: hosts/vita/game.cmake's)")
+    ap.add_argument("--vita-opt", help="vpk: optimization flags for Unity's code and the generated code (default -O2)")
     return ap
 
 
@@ -955,13 +1096,17 @@ def main(argv=None):
     global WORK
     a = parser().parse_args(argv)
     if a.api_version:
-        print(json.dumps({"pipeline": API["pipeline"], "run_harness": API["run_harness"]}))
+        print(json.dumps({k: API[k] for k in ("pipeline", "run_harness", "vita_target")}))
         return
     if a.work:
         WORK = Path(a.work).resolve()
-    stages = a.stages or STAGES
+    stages = a.stages or [s for s in STAGES if s != "vpk" or a.arch == VITA_ARCH]
     if "tools" in stages and len(stages) > 1:
         sys.exit("the tools stage runs alone")
+    if "vpk" in stages and a.arch != VITA_ARCH:
+        sys.exit(f"the vpk stage is for --arch {VITA_ARCH}")
+    if a.arch == VITA_ARCH and a.config != "Release":
+        sys.exit(f"--arch {VITA_ARCH} builds Release only, with Vita gate 1's settings")
     pack = None
     if a.pack:
         try:

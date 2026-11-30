@@ -34,6 +34,9 @@ REFERENCE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*\.dll$", re.IGNORECASE)
 NATIVE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
 RULE_PREFIX = re.compile(r"^[A-Za-z0-9_]+$")
 PASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+# The Vita target (build.py --arch armv7): a VPK title ID, and a folder on the Vita's own storage.
+TITLE_ID = re.compile(r"^[A-Z]{4}[0-9]{5}$")
+VITA_DIR = re.compile(r"^(ux0|uma0|imc0|grw0|ur0):[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-][A-Za-z0-9_.\-]*)*$")
 DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{d}{i}" for d in ("COM", "LPT") for i in range(10)}
 UNSAFE = set('<>:"/\\|?*') | {chr(c) for c in range(32)}
 
@@ -59,6 +62,13 @@ class Assembly:
         self.replacement = replacement      # Replacement or None
 
 
+class Vita:
+    def __init__(self, title_id, title, data):
+        self.title_id = title_id  # the VPK's title ID, four capital letters and five digits
+        self.title = title        # the VPK's name
+        self.data = data          # where the port stages the game's data folder on the Vita (ux0:...)
+
+
 class Pack:
     def __init__(self):
         self.dir = None
@@ -77,6 +87,7 @@ class Pack:
         self.pass_sources = []   # [Path], other C# sources compiled into the driver (passes and their helpers)
         self.gate = None         # Path or None
         self.assemblies = []     # [Assembly], in order; the link roots
+        self.vita = None         # Vita or None: what the armv7 target's package and VPK need
 
     def assembly(self, name):
         return next((a for a in self.assemblies if a.name == name), None)
@@ -274,7 +285,8 @@ def load(path, env=None):
     pack.env = env
     pack.manifest = manifest.resolve()
     pack.dir = pack.manifest.parent
-    _take(data, "pack", ["format", "name", "game", "assemblies"], ["toolchain", "rules", "pass_sources", "gate"])
+    _take(data, "pack", ["format", "name", "game", "assemblies"],
+          ["toolchain", "rules", "pass_sources", "gate", "vita"])
     if type(data["format"]) is not int or data["format"] != FORMAT:
         raise PackError(f"pack.format: {data['format']!r}; this Radical reads format {FORMAT}, an integer")
     pack.name = _str(data, "name", "pack")
@@ -361,6 +373,16 @@ def load(path, env=None):
                 other = pack.assembly(b)
                 if not other or other is a:
                     raise PackError(f"{a.name}.replacement.bound_by: {b} is not another assembly of the pack")
+    if "vita" in data:
+        v = _take(data["vita"], "vita", ["title_id", "title", "data"])
+        tid, title, where = _str(v, "title_id", "vita"), _str(v, "title", "vita"), _str(v, "data", "vita")
+        if not TITLE_ID.match(tid):
+            raise PackError(f"vita.title_id: {tid!r} is not four capital letters and five digits")
+        if any(ord(c) < 32 for c in title) or len(title) > 64:
+            raise PackError("vita.title: one line of at most 64 characters")
+        if not VITA_DIR.match(where) or ".." in where.split("/"):
+            raise PackError(f"vita.data: {where!r} is not a folder on the Vita's storage (ux0:radical-data/<game>/Data)")
+        pack.vita = Vita(tid, title, where)
     if any(a.passes for a in pack.assemblies) and not pack.pass_sources:
         raise PackError("an assembly names passes, but pass_sources lists no file")
     pack.digest = content_digest(pack)
@@ -381,6 +403,8 @@ def main():
     print(f"  checked: {p.binary}, {p.metadata}, and Valve's {p.steam_api}")
     print(f"  toolchain: {', '.join(sorted(p.toolchain_values)) or 'none'}")
     print(f"  {len(p.rules)} rule files, {len(p.pass_sources)} pass files, gate list: {p.gate or 'none'}")
+    if p.vita:
+        print(f"  vita: {p.vita.title_id} \"{p.vita.title}\", data {p.vita.data}")
     for a in p.assemblies:
         extra = f"replaced by {len(a.replacement.sources)} files" if a.replacement else ""
         print(f"  {a.name}: rules {a.rules or 'none'}; passes {', '.join(a.passes) or 'none'}; "

@@ -66,8 +66,37 @@ void note_first_call(Icall& ic, uint64_t return_address) {
 
 bool is_engine_image(const char* name) { return std::strncmp(name, "UnityEngine", 11) == 0; }
 
-// Win64 returns structs of 1, 2, 4 or 8 bytes in RAX; anything else through a pointer the caller
-// passes in RCX.
+#if defined(__arm__)
+// AAPCS-VFP: a homogeneous aggregate of one to four floats, or of one to four doubles (nested structs included),
+// comes back in s0-s3 or d0-d3. `base` is 4 or 8 once a field has set it.
+bool homogeneous_float(Il2CppClass* k, int& base, int& count, int depth) {
+    if (depth > 8) return false;
+    void* iter = nullptr;
+    while (FieldInfo* f = il2cpp::il2cpp_class_get_fields(k, &iter)) {
+        if (il2cpp::il2cpp_field_get_flags(f) & kFieldStatic) continue;
+        const Il2CppType* t = il2cpp::il2cpp_field_get_type(f);
+        if (il2cpp::il2cpp_type_is_byref(t)) return false;
+        int e = il2cpp::il2cpp_type_get_type(t);
+        if (e == IL2CPP_TYPE_R4 || e == IL2CPP_TYPE_R8) {
+            int b = e == IL2CPP_TYPE_R4 ? 4 : 8;
+            if (base && base != b) return false;
+            base = b;
+            if (++count > 4) return false;
+        } else if (e == IL2CPP_TYPE_VALUETYPE || e == IL2CPP_TYPE_GENERICINST) {
+            Il2CppClass* fk = il2cpp::il2cpp_class_from_type(t);
+            if (!fk || !il2cpp::il2cpp_class_is_valuetype(fk) || il2cpp::il2cpp_class_is_enum(fk)) return false;
+            if (!homogeneous_float(fk, base, count, depth + 1)) return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
+// Where a stub's struct result goes. Win64 returns structs of 1, 2, 4 or 8 bytes in RAX, anything else through a
+// pointer the caller passes in RCX. 32-bit ARM (AAPCS-VFP) returns a struct of up to 4 bytes in r0 and a homogeneous
+// float aggregate in VFP registers, anything else through a pointer the caller passes in r0.
 int32_t hidden_return_size(const Il2CppType* ret) {
     if (il2cpp::il2cpp_type_is_byref(ret)) return 0;
     int t = il2cpp::il2cpp_type_get_type(ret);
@@ -76,7 +105,14 @@ int32_t hidden_return_size(const Il2CppType* ret) {
     if (!k || !il2cpp::il2cpp_class_is_valuetype(k) || il2cpp::il2cpp_class_is_enum(k)) return 0;
     uint32_t align = 0;
     int32_t size = il2cpp::il2cpp_class_value_size(k, &align);
+#if defined(__arm__)
+    if (size <= 4) return 0;
+    int base = 0, count = 0;
+    if (homogeneous_float(k, base, count, 0) && count >= 1) return 0;
+    return size;
+#else
     return (size == 1 || size == 2 || size == 4 || size == 8) ? 0 : size;
+#endif
 }
 
 bool constructs_engine_object(const MethodInfo* m) {
@@ -190,6 +226,7 @@ bool dump_names(const char* path) {
 }
 
 const std::vector<Icall>& all() { return g_icalls; }
+void* implementation(size_t index) { return index < g_targets.size() ? g_targets[index] : nullptr; }
 std::vector<const MethodInfo*> methods() { return g_method_infos; }
 
 std::vector<const Icall*> called_in_order() {
