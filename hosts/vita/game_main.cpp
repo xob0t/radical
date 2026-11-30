@@ -47,11 +47,14 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/power.h>
 
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <algorithm>
 #include <exception>
 #include <string>
 #include <vector>
@@ -193,12 +196,71 @@ void log_memory(const char* when) {
          mib(fm.size_cdram), mib(fm.size_phycont));
 }
 
-// The Vita's heaps, in every row of frames.tsv (player/stats.h).
+// GC collections, timed from Boehm's collection events (GC_EVENT_START to GC_EVENT_END: with the non-incremental
+// collector the game build uses, the world is stopped for all of it). libil2cpp registers its own callback
+// (BoehmGC.cpp), so ours chains to it. The callback runs under the GC lock on whichever thread collects.
+extern "C" {
+typedef void (*GcEventProc)(int);
+GcEventProc GC_get_on_collection_event(void);
+void GC_set_on_collection_event(GcEventProc);
+}
+GcEventProc g_gc_chained = nullptr;
+SceInt64 g_gc_start_us = 0;
+std::atomic<uint32_t> g_gc_count{0};
+std::atomic<uint64_t> g_gc_total_us{0};
+std::vector<float> g_gc_pauses_ms;  // every collection's time; written under the GC lock, read at the end of the run
+
+void on_gc_event(int event) {
+    if (event == 0) {  // GC_EVENT_START
+        g_gc_start_us = sceKernelGetProcessTimeWide();
+    } else if (event == 5 && g_gc_start_us) {  // GC_EVENT_END
+        const SceInt64 us = sceKernelGetProcessTimeWide() - g_gc_start_us;
+        g_gc_start_us = 0;
+        g_gc_total_us += uint64_t(us);
+        g_gc_count++;
+        if (g_gc_pauses_ms.size() < 100000) g_gc_pauses_ms.push_back(float(us) / 1000.0f);
+    }
+    if (g_gc_chained) g_gc_chained(event);
+}
+
+void time_gc() {
+    g_gc_pauses_ms.reserve(4096);
+    g_gc_chained = GC_get_on_collection_event();
+    GC_set_on_collection_event(on_gc_event);
+}
+
+void log_gc() {
+    std::vector<float> p = g_gc_pauses_ms;
+    std::sort(p.begin(), p.end());
+    auto at = [&](double q) { return p.empty() ? 0.0 : double(p[std::min(p.size() - 1, size_t(q * double(p.size())))]); };
+    RLOG("gc", "%u collections, %.1f ms in all; each p50 %.2f / p90 %.2f / max %.2f ms", unsigned(g_gc_count.load()),
+         double(g_gc_total_us.load()) / 1000.0, at(0.5), at(0.9), p.empty() ? 0.0 : double(p.back()));
+}
+
+// The CPU, bus and GPU clocks. An app starts at the system's defaults (CPU 333 MHz, GPU 111 MHz on a console); the
+// game asks for the highest an app may set, as the Vita's ports do, unless RADICAL_VITA_CLOCKS=system.
+void set_clocks() {
+    const char* e = std::getenv("RADICAL_VITA_CLOCKS");
+    if (!(e && std::strcmp(e, "system") == 0)) {
+        scePowerSetArmClockFrequency(444);
+        scePowerSetBusClockFrequency(222);
+        scePowerSetGpuClockFrequency(222);
+        scePowerSetGpuXbarClockFrequency(166);
+    }
+    RLOG("host", "clocks (%s): CPU %d MHz, bus %d MHz, GPU %d MHz, GPU crossbar %d MHz",
+         e && std::strcmp(e, "system") == 0 ? "the system's, RADICAL_VITA_CLOCKS=system" : "set by the host",
+         scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(),
+         scePowerGetGpuXbarClockFrequency());
+}
+
+// The Vita's heaps, in every row of frames.tsv (player/stats.h), and the GC collections that frame (count and ms).
 void add_heap_columns() {
     player::stats::set_host_columns(
         {"c_heap_used_mib", "c_heap_taken_mib", "gc_heap_mib", "cdram_used_mib", "lpddr_used_mib", "kernel_user_free_mib",
-         "kernel_cdram_free_mib"},
+         "kernel_cdram_free_mib", "gc_collections", "gc_ms"},
         [](std::vector<float>& out) {
+            static uint32_t last_count = 0;
+            static uint64_t last_us = 0;
             struct mallinfo mi = mallinfo();
             gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
             gfx::gxm::FreeMemory f = gfx::gxm::free_memory();
@@ -210,6 +272,12 @@ void add_heap_columns() {
             out.push_back(float(mib(double(g.lpddr.used))));
             out.push_back(float(mib(double(f.kernel_user))));
             out.push_back(float(mib(double(f.kernel_cdram))));
+            const uint32_t count = g_gc_count.load();
+            const uint64_t us = g_gc_total_us.load();
+            out.push_back(float(count - last_count));
+            out.push_back(float(double(us - last_us) / 1000.0));
+            last_count = count;
+            last_us = us;
         });
 }
 
@@ -351,6 +419,7 @@ int run_game() {
          g_config.title_id.c_str(), g_config.title.c_str(), platform::process_age_ms());
     RLOG("host", "data %s; schemas %s; frames %d", g_config.data.c_str(), g_config.schemas.c_str(), g_config.frames);
     for (const std::string& e : g_config.env) RLOG("host", "env %s", e.c_str());
+    set_clocks();
     log_memory("start");
     if (g_config.data.empty()) {
         RERROR("host", "app0:radical-game.txt names no data folder");
@@ -388,6 +457,7 @@ int run_game() {
         return 1;
     }
     RLOG("host", "il2cpp_init done in %.0f ms", (platform::now() - t0) * 1000);
+    time_gc();
     il2cpp::il2cpp_set_config("app0:/eboot.bin");
     log_memory("il2cpp_init");
     if (!managed::init()) return 1;
@@ -442,6 +512,7 @@ int run_game() {
     RLOG("gxm", "peak CDRAM %.1f MiB, peak LPDDR %.1f MiB; %zu vertex and %zu fragment program variants, %zu scenes, "
          "%zu draws", mib(g.cdram.peak), mib(g.lpddr.peak), g.vertex_programs, g.fragment_programs, g.scenes, g.draws);
     struct mallinfo mi = mallinfo();
+    log_gc();
     RLOG("host", "done in %.1f s, exit code %d; C heap peak taken %.1f MiB", platform::now() - t_start, rc,
          mib(mi.arena));
     return rc;
