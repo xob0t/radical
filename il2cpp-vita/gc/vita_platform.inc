@@ -71,6 +71,10 @@ GC_STATIC_ASSERT_RADICAL_SLOTS_FIT(RADICAL_SLOTS);
 /* Stopping is retried this many times (resuming everything in between) before the collector aborts. */
 #define RADICAL_STOP_ATTEMPTS 4
 static unsigned long radical_stop_retries;
+/* The time from each stop's start to its last attempt: the failed attempts (every thread resumed after each) and the
+ * waits between them, while the world runs. The world-stopped time (radical_world_us, and the host's stop timing)
+ * leaves it out. */
+static unsigned long long radical_stop_retry_us;
 
 /* Test switch (rt_gc_inject_context_faults): the next n context reads report a failure. */
 static volatile int radical_fault_context_reads;
@@ -83,6 +87,14 @@ void radical_gc_inject_context_faults(int n)
 unsigned long radical_gc_stop_retries(void)
 {
     return radical_stop_retries;
+}
+
+/* The retries so far and their time (radical_stop_retry_us). Read under the allocation lock, or by the host's
+ * collection-event callback, which runs under it. */
+void radical_gc_retry_stats(unsigned long *retries, unsigned long long *us_total)
+{
+    *retries = radical_stop_retries;
+    *us_total = radical_stop_retry_us;
 }
 
 /* Diagnostic (docs/vita-il2cpp.md, "An intermittent Vita3K crash"): kernel TLS word 5 makes sceKernelLockLwMutex
@@ -326,10 +338,12 @@ GC_INNER void GC_stop_world(void)
     SceUInt64 t0 = sceKernelGetProcessTimeWide();
 
     GC_ASSERT(I_HOLD_LOCK());
-    radical_world_t0 = t0;
     for (attempt = 1;; attempt++) {
         GC_bool ok;
         int suspended = 0;
+        /* The world is stopped from the start of the attempt that succeeds; earlier ones count as retries. */
+        SceUInt64 attempt_t0 = attempt == 1 ? t0 : sceKernelGetProcessTimeWide();
+        radical_world_t0 = attempt_t0;
         /* As pthread_stop_world.c: no thread may be stopped in the middle of setting a dirty bit (incremental
          * mode's write barrier). A no-op where the bits are set atomically. */
         GC_acquire_dirty_lock();
@@ -350,6 +364,7 @@ GC_INNER void GC_stop_world(void)
                 if (fdt > radical_fence_us_max)
                     radical_fence_us_max = fdt;
             }
+            radical_stop_retry_us += attempt_t0 - t0;
             break;
         }
         radical_resume_all();

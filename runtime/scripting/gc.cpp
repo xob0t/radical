@@ -5,6 +5,7 @@
 
 #include "core/log.h"
 #include "core/platform.h"
+#include "scripting/gc_rules.h"
 #include "scripting/il2cpp_api.h"
 
 namespace radical::gc {
@@ -18,7 +19,7 @@ SliceFigures g_figures;
 void init() {
     g_inited = true;
     const bool calls = il2cpp::il2cpp_gc_is_incremental && il2cpp::il2cpp_gc_collect_a_little &&
-                       il2cpp::il2cpp_gc_get_max_time_slice_ns;
+                       il2cpp::il2cpp_gc_get_max_time_slice_ns && il2cpp::il2cpp_gc_is_disabled;
     if (!calls) {
         RLOG("gc", "frame slice: off (the IL2CPP API has no incremental GC calls)");
         return;
@@ -49,16 +50,15 @@ void init() {
 void frame_slice() {
     if (!g_inited) init();
     if (g_slice <= 0) return;
-    const double t0 = platform::now();
     // Each call marks a little (Boehm's GC_collect_a_little: GC_RATE steps), or starts a collection that is due, or
-    // finishes one, and says whether one is still in progress. A call that finds none due returns at once.
-    bool busy = false;
-    while (il2cpp::il2cpp_gc_collect_a_little()) {
-        busy = true;
-        if (platform::now() - t0 >= g_slice) break;
-    }
-    g_figures.seconds += platform::now() - t0;
-    if (busy) g_figures.busy_slices++;
+    // finishes one, and says whether one is still in progress. A call that finds none due returns at once. With the GC
+    // disabled the slice stops at once (gc_rules.h, run_slice).
+    const SliceRun r = run_slice(
+        g_slice, [] { return platform::now(); }, [] { return il2cpp::il2cpp_gc_is_disabled(); },
+        [] { return il2cpp::il2cpp_gc_collect_a_little() != 0; });
+    g_figures.seconds += r.seconds;
+    if (r.busy) g_figures.busy_slices++;
+    if (r.disabled) g_figures.disabled_slices++;
 }
 
 SliceFigures take_slices() {

@@ -1059,11 +1059,16 @@ def stage_vpk(p, a):
         sys.exit(f"vpk: only for --arch {VITA_ARCH} (the PS Vita)")
     p.need("unity")
     after = check_chain(p, a, "vpk")
-    invalidate(p, "vpk")
     import vita
+    # The GC mode: the option, else the pack's (what the game shipped with), else vita.py's default.
+    gc = a.vita_gc_time_slice_ms if a.vita_gc_time_slice_ms is not None else p.pack.vita.gc_time_slice_ms
+    # The settings are checked before the last VPK goes: a bad value leaves it, and its record, as they were.
     try:
-        # The GC mode: the option, else the pack's (what the game shipped with), else vita.py's default.
-        gc = a.vita_gc_time_slice_ms if a.vita_gc_time_slice_ms is not None else p.pack.vita.gc_time_slice_ms
+        vita.settings(a.vita_heap_mb, a.vita_opt, gc)
+    except vita.Failed as e:
+        sys.exit(f"vpk: {e}")
+    invalidate(p, "vpk")
+    try:
         used = vita.build(p.package, p.unity, inside_work(p.vpk), host=a.vita_host, jobs=a.vita_jobs,
                           heap_mb=a.vita_heap_mb, opt=a.vita_opt, gc_time_slice_ms=gc)
     except vita.Failed as e:

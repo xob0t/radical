@@ -7,6 +7,7 @@
 #   vita_gc, il2cpp_vm, il2cpp_vita_os                static libraries
 #   RADICAL_IL2CPP_DEFINES, _INCLUDES, _FLAGS, _PREFIX what code that includes libil2cpp's headers is built with
 #   RADICAL_IL2CPP_LINK_OPTIONS, _SYSTEM_LIBS          what a program that links them needs
+#   RADICAL_IL2CPP_WRITE_BARRIERS                      1 if IL2CPP's write barriers are built in, else 0
 #   radical_il2cpp_generated(<target> <dir>)           a static library of il2cpp.exe's C++ output in <dir>
 # Options: RADICAL_GC_INCREMENTAL, RADICAL_GC_TIME_SLICE_MS, RADICAL_OPT, RADICAL_MIN_THREAD_STACK_KB.
 
@@ -47,7 +48,12 @@ if(RADICAL_GC_INCREMENTAL)
   endif()
   list(APPEND RADICAL_IL2CPP_DEFINES IL2CPP_ENABLE_WRITE_BARRIERS=1
     IL2CPP_INCREMENTAL_TIME_SLICE=${RADICAL_GC_TIME_SLICE_MS})
+  set(RADICAL_IL2CPP_WRITE_BARRIERS 1)
+else()
+  set(RADICAL_IL2CPP_WRITE_BARRIERS 0)
 endif()
+# RADICAL_IL2CPP_WRITE_BARRIERS (1 or 0): whether this build has IL2CPP's write barriers, for a host that must know
+# (hosts/vita/game_main.cpp refuses the environment that would turn Boehm's incremental mode on without them).
 
 set(RADICAL_IL2CPP_INCLUDES
   ${_V}/config

@@ -33,7 +33,9 @@
 //     env NAME=VALUE          set before the engine starts: RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
 //                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables. RADICAL_TEXTURE_PACK,
 //                             RADICAL_TEXTURE_PACK_SHA256, RADICAL_TEXTURE_BUDGET, RADICAL_TEXTURE_RESERVE and
-//                             RADICAL_TEXTURE_PRELOAD, when set, win over the five keys.
+//                             RADICAL_TEXTURE_PRELOAD, when set, win over the five keys. A build without write
+//                             barriers (vita.gc_time_slice_ms 0) refuses GC_ENABLE_INCREMENTAL, which turns Boehm's
+//                             incremental mode on whatever its value: the run fails before the engine starts.
 //
 // Output, in ux0:data/radical-game/<ID>/: radical.log, icall-report.txt, frames.tsv (one row a frame: work time,
 // draws, the texture pack's residency, loads and evictions, and the Vita's heaps; player/stats.h), and the
@@ -75,6 +77,7 @@
 #include "render/texture_budget.h"
 #include "render/texture_pack.h"
 #include "scripting/gc.h"
+#include "scripting/gc_rules.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
@@ -262,6 +265,9 @@ void GC_set_on_collection_event(GcEventProc);
 void* GC_call_with_alloc_lock(GcFn, void*);
 size_t GC_get_total_bytes(void);
 int GC_is_incremental_mode(void);
+// il2cpp-vita/gc/vita_platform.inc: the stops that failed and were retried, and the time from each stop's start to its
+// last attempt (the failed attempts, which resume every thread, and the 1 ms waits between them).
+void radical_gc_retry_stats(unsigned long* retries, unsigned long long* us_total);
 }
 // bdwgc's GCEventType (gc.h)
 enum {
@@ -279,8 +285,11 @@ struct GcTotals {
     uint64_t whole_us = 0;
     uint64_t busy_us = 0;           // inside START..END, a stop or a reclaim
     uint32_t pauses = 0;            // stops of the world
-    uint64_t pause_us = 0;
+    uint64_t pause_us = 0;          // the world stopped: each stop from its last attempt, without failed ones
     uint32_t row_pause_max_us = 0;  // the longest stop since the last row of frames.tsv took it
+    uint32_t stop_retries = 0;      // failed stop attempts, retried (vita_platform.inc)
+    uint64_t stop_retry_us = 0;     // and the time they and their waits took, the world running
+    size_t allocated = 0;           // GC_get_total_bytes, read with the totals under the collector's lock
 };
 constexpr size_t kGcKept = 8192;  // the collections and stops whose times are kept for the end's quantiles
 bool g_gc_timed = false;
@@ -288,13 +297,16 @@ GcEventProc g_gc_chained = nullptr;
 // Under the collector's lock:
 bool g_gc_in_whole = false, g_gc_in_stop = false, g_gc_in_reclaim = false;
 SceInt64 g_gc_busy_us = 0, g_gc_whole_us = 0, g_gc_stop_us = 0;  // when each span began
+unsigned long g_gc_stop_retries0 = 0;  // radical_gc_retry_stats at the open stop's start
+unsigned long long g_gc_stop_retry_us0 = 0;
 GcTotals g_gc;
 std::vector<float> g_gc_ms, g_gc_pause_ms;  // each whole collection's time, and each stop's
 // The main thread's, for frames.tsv and the end's line:
 GcTotals g_gc_row;          // the totals at the first frame's start, then each row's
-size_t g_gc_alloc_row = 0;  // GC_get_total_bytes at the last row
+size_t g_gc_alloc_row = 0;  // GC_get_total_bytes at the last row whose sample was an advance (gc::counter_advance)
 double g_gc_slice_ms = 0;   // the player's frame slices, in all
 int g_gc_busy_slices = 0;   // and how many found a collection in progress
+int g_gc_disabled_slices = 0;  // and how many found the GC disabled
 
 // Opens or closes one of the spans the collector's time is made of, and counts the time while any of them is open.
 void gc_span(bool& span, bool open, SceInt64 now) {
@@ -335,11 +347,20 @@ void on_gc_event(int event) {
             break;
         case kGcPreStopWorld:
             g_gc_stop_us = now;
+            radical_gc_retry_stats(&g_gc_stop_retries0, &g_gc_stop_retry_us0);
             gc_span(g_gc_in_stop, true, now);
             break;
         case kGcPostStartWorld:
             if (g_gc_in_stop) {
-                const SceInt64 us = now - g_gc_stop_us;
+                // A stop whose thread-context read failed resumed every thread, waited 1 ms and tried again
+                // (vita_platform.inc): that time is counted apart, as retries, not as the world stopped.
+                unsigned long retries = 0;
+                unsigned long long retry_us = 0;
+                radical_gc_retry_stats(&retries, &retry_us);
+                const SceInt64 wasted = SceInt64(retry_us - g_gc_stop_retry_us0);
+                g_gc.stop_retries += uint32_t(retries - g_gc_stop_retries0);
+                g_gc.stop_retry_us += uint64_t(wasted);
+                const SceInt64 us = std::max<SceInt64>(0, now - g_gc_stop_us - wasted);
                 g_gc.pauses++;
                 g_gc.pause_us += uint64_t(us);
                 g_gc.row_pause_max_us = std::max(g_gc.row_pause_max_us, uint32_t(us));
@@ -354,8 +375,11 @@ void on_gc_event(int event) {
 }
 
 // The totals, as one moment's; the longest stop since the last call starts again.
+// The allocation counter is read here too: GC_get_total_bytes sums two counters a collection moves bytes between, so
+// only under the lock is it one moment's.
 void* take_gc_totals_locked(void* out) {
     *static_cast<GcTotals*>(out) = g_gc;
+    static_cast<GcTotals*>(out)->allocated = GC_get_total_bytes();
     g_gc.row_pause_max_us = 0;
     return nullptr;
 }
@@ -366,14 +390,32 @@ GcTotals take_gc_totals() {
     return t;
 }
 
+// Whether the build has IL2CPP's write barriers (il2cpp-vita/il2cpp.cmake): without them, Boehm's incremental mode would
+// miss what the game changes during a mark and free objects still in use.
+#ifndef RADICAL_GC_WRITE_BARRIERS
+#error "RADICAL_GC_WRITE_BARRIERS: hosts/vita/game.cmake passes il2cpp.cmake's RADICAL_IL2CPP_WRITE_BARRIERS"
+#endif
+constexpr bool kWriteBarriers = RADICAL_GC_WRITE_BARRIERS != 0;
+
+// After il2cpp_init: the GC's mode must be one the build can run. Returns false for incremental mode without barriers.
+bool check_gc_mode() {
+    const bool incremental = GC_is_incremental_mode() != 0;
+    RLOG("gc", "build: %s; GC: %s", kWriteBarriers ? "write barriers" : "no write barriers",
+         incremental ? "incremental (a collection marks in steps)"
+                     : "a collection stops the world for its whole mark");
+    if (incremental && !kWriteBarriers) {
+        RERROR("gc", "the GC is incremental, but this build has no write barriers: it would free objects still in use");
+        return false;
+    }
+    return true;
+}
+
 void time_gc() {
     g_gc_ms.reserve(kGcKept);
     g_gc_pause_ms.reserve(kGcKept);
     g_gc_chained = GC_get_on_collection_event();
     GC_set_on_collection_event(on_gc_event);
     g_gc_timed = true;
-    RLOG("gc", "%s", GC_is_incremental_mode() ? "incremental (write barriers; a collection marks in steps)"
-                                              : "a collection stops the world for its whole mark (no write barriers)");
 }
 
 struct GcCopy {
@@ -384,6 +426,7 @@ struct GcCopy {
 void* copy_gc(void* out) {
     GcCopy& c = *static_cast<GcCopy*>(out);
     c.totals = g_gc;
+    c.totals.allocated = GC_get_total_bytes();
     c.ms.assign(g_gc_ms.begin(), g_gc_ms.end());
     c.pause_ms.assign(g_gc_pause_ms.begin(), g_gc_pause_ms.end());
     return nullptr;
@@ -404,12 +447,14 @@ void log_gc() {
     GC_call_with_alloc_lock(copy_gc, &c);
     RLOG("gc", "%u collections, the collector's own time %.1f ms in all; %u run whole, %.1f ms in all, each p50 %.2f / "
          "p90 %.2f / max %.2f ms; the world stopped %u times, %.1f ms in all, each p50 %.2f / p90 %.2f / max %.2f ms; "
-         "frame slices %.1f ms in all, %d with a collection in progress; %.1f MiB allocated in all",
+         "%u stop attempts failed and were retried, %.1f ms with the world running; frame slices %.1f ms in all, %d "
+         "with a collection in progress, %d with the GC disabled; %.1f MiB allocated in all",
          unsigned(c.totals.collections), double(c.totals.busy_us) / 1000.0, unsigned(c.totals.whole),
          double(c.totals.whole_us) / 1000.0, quantile_of(c.ms, 0.5), quantile_of(c.ms, 0.9), quantile_of(c.ms, 1.0),
          unsigned(c.totals.pauses), double(c.totals.pause_us) / 1000.0, quantile_of(c.pause_ms, 0.5),
-         quantile_of(c.pause_ms, 0.9), quantile_of(c.pause_ms, 1.0), g_gc_slice_ms, g_gc_busy_slices,
-         mib(double(GC_get_total_bytes())));
+         quantile_of(c.pause_ms, 0.9), quantile_of(c.pause_ms, 1.0), unsigned(c.totals.stop_retries),
+         double(c.totals.stop_retry_us) / 1000.0, g_gc_slice_ms, g_gc_busy_slices, g_gc_disabled_slices,
+         mib(double(c.totals.allocated)));
 }
 
 // The CPU and GPU clocks. An app starts at the system's defaults (CPU 333 MHz, GPU 111 MHz on a console); the game
@@ -499,7 +544,7 @@ void add_heap_columns() {
     player::stats::set_host_frame_begin([](int frame) {
         if (frame != 0) return;
         g_gc_row = take_gc_totals();
-        g_gc_alloc_row = GC_get_total_bytes();
+        g_gc_alloc_row = g_gc_row.allocated;
         gc::take_slices();
     });
     player::stats::set_host_columns(
@@ -528,10 +573,9 @@ void add_heap_columns() {
             const gc::SliceFigures slices = gc::take_slices();
             g_gc_slice_ms += slices.seconds * 1000.0;
             g_gc_busy_slices += slices.busy_slices;
+            g_gc_disabled_slices += slices.disabled_slices;
             out.push_back(float(slices.seconds * 1000.0));
-            const size_t allocated = GC_get_total_bytes();  // size_t: the difference is right across a wrap
-            out.push_back(float(double(allocated - g_gc_alloc_row) / 1024.0));
-            g_gc_alloc_row = allocated;
+            out.push_back(float(double(gc::counter_advance(g_gc_alloc_row, t.allocated)) / 1024.0));
         });
 }
 
@@ -711,6 +755,7 @@ int run_game() {
         return 1;
     }
     RLOG("host", "il2cpp_init done in %.0f ms", (platform::now() - t0) * 1000);
+    if (!check_gc_mode()) return 1;
     time_gc();
     start_resume_watch();
     il2cpp::il2cpp_set_config("app0:/eboot.bin");
@@ -810,12 +855,28 @@ int main() {
     read_config((g_out + "/run.txt").c_str(), g_config);
     // The engine's variables (render shots, fixed time step, input scripts) come from run.txt; there is no shell.
     setenv("RADICAL_RENDER_PROBE_DIR", g_out.c_str(), 1);
+    // Before the GC starts: what this build's GC can't run is refused (scripting/gc_rules.h, env_allowed).
+    std::vector<std::string> refused;
     for (const std::string& e : g_config.env) {
+        if (!gc::env_allowed(e, kWriteBarriers)) {
+            refused.push_back(e);
+            continue;
+        }
         size_t eq = e.find('=');
         if (eq != std::string::npos && eq > 0) setenv(e.substr(0, eq).c_str(), e.substr(eq + 1).c_str(), 1);
     }
     log_open((g_out + "/radical.log").c_str());
     g_report_path = g_out + "/icall-report.txt";
+    if (!refused.empty()) {
+        for (const std::string& e : refused)
+            RERROR("host", "env %s refused: this build has no write barriers (the pack's vita.gc_time_slice_ms 0), and "
+                   "Boehm would turn incremental mode on, whatever the value, and free objects still in use",
+                   e.c_str());
+        RLOG("host", "RESULT exit 1");
+        log_close();
+        sceKernelExitProcess(1);
+        return 1;
+    }
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);

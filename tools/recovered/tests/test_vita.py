@@ -10,6 +10,8 @@
   holds any other (cpp/extra.cpp planted there), a changed file, and a title ID that isn't one.
 - vita.unity_digest keys on content: a same-size edit changes it. Every build passes the heap and optimization
   values, defaults too, from a fresh CMake cache; a bad --opt or CMake option is refused.
+- The vpk stage checks its settings (--vita-gc-time-slice-ms, the heap, --opt) before it removes the last VPK: a bad one
+  leaves that VPK and its record as they were.
 - vita_result.verdict: a run passes only with this run's results folder, this run's radical.log (its run ID), a last
   "RESULT exit 0" and, with --frames, that many completed frames.
 
@@ -141,6 +143,32 @@ class VitaPackage(Chain):
         (pkg / "cpp" / "Game.cpp").write_text("changed", encoding="utf-8")
         with self.assertRaisesRegex(vita.Failed, "not the file the package stage wrote"):
             vita.package_files(pkg)
+
+    def test_bad_vpk_setting_keeps_the_last_vpk(self):
+        """A bad --vita-gc-time-slice-ms (or heap, or --opt) is refused before the vpk stage removes anything: the last
+        VPK and its record stay as they were, and nothing is built (review finding: 101 deleted them first)."""
+        self.chain()
+        build.stage_package(self.p, self.a)
+        after = build.sha256(build.record_file(self.p, "package")[0])
+        self.p.vpk.mkdir()
+        (self.p.vpk / "radical_vita_game.vpk").write_bytes(b"last vpk")
+        build.write_record(self.p, self.a, "vpk", after, ["radical_vita_game.vpk"])
+        record = build.record_file(self.p, "vpk")[0]
+        before = record.read_bytes()
+
+        def real_checks(*args, **kw):  # vita.build checks its settings first, as here; it must not get that far
+            vita.settings(kw.get("heap_mb"), kw.get("opt"), kw.get("gc_time_slice_ms"))
+            raise AssertionError("built")
+
+        for gc, heap, opt in ((101, None, None), (-1, None, None), (None, 8, None), (None, None, "O2")):
+            a = type("A", (), dict(vars(self.a), vita_gc_time_slice_ms=gc, vita_heap_mb=heap, vita_opt=opt,
+                                   vita_host="green", vita_jobs=1))()
+            with self.subTest(gc=gc, heap=heap, opt=opt),                     mock.patch.object(build, "check_chain", return_value=after),                     mock.patch.object(vita, "build", side_effect=real_checks) as built,                     self.assertRaises(SystemExit) as e:
+                build.stage_vpk(self.p, a)
+            self.assertIn("vpk: --", str(e.exception))
+            built.assert_not_called()
+            self.assertEqual((self.p.vpk / "radical_vita_game.vpk").read_bytes(), b"last vpk")
+            self.assertEqual(record.read_bytes(), before)
 
     def test_bad_title_id_refused(self):
         self.chain()
