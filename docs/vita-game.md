@@ -60,7 +60,7 @@ Choices:
 - **No compile gate on GCC.** The compile gate maps MSVC's errors to methods (`cpp_errors.py`). An error in vitasdk GCC stops the vpk stage and is shown with the build log. The PC build's gate list still applies, because the repaired IL is shared.
 - **The pack's `vita` section** (game-pack.md): `title_id`, `title`, `data`, the folder on the Vita where the port stages the game's `_Data`, and `platform`, what `Application.platform` answers there. An armv7 package needs it.
 - **`Application.platform` is the pack's choice.** The game's code was written for the players it shipped on and branches on this (T2D's menus and input on PC are `WindowsPlayer`'s). Unity 6 has no Vita player, so there is no right answer for Radical to give; the pack names one, and the host logs it.
-- `tools/api.json`'s `vita_target` (3) versions all of this for ports. 2: the `vita` section needs `platform`, and `vita_emu.sh` fails a run that didn't pass. 3: the `vita` section may name a `texture_pack`, which goes into `radical-game.txt` and the host opens.
+- `tools/api.json`'s `vita_target` (4) versions all of this for ports. 2: the `vita` section needs `platform`, and `vita_emu.sh` fails a run that didn't pass. 3: the `vita` section may name a `texture_pack`, which goes into `radical-game.txt` and the host opens. 4: `data` and `texture_pack` must be inside `ux0:radical-data/`, the folder a safe eboot can open for them ([vita-il2cpp.md](vita-il2cpp.md), "What a safe eboot can open"); `pack.py` and `vita_emu.sh` refuse anything else.
 
 ## The game VPK
 
@@ -70,7 +70,7 @@ Choices:
 - the game host and the static IL2CPP API.
 
 Other choices:
-- **One thread-creation wrap.** The GC's `__wrap_sceKernelCreateThread` (gc/vita_platform.inc) sets `SCE_KERNEL_THREAD_ATTR_VM` on every thread so the collector can stop it. In the game build it also raises every stack to 256 KiB (`RADICAL_MIN_THREAD_STACK_KB`), which the engine probe host's own wrap did for the engine's audio threads. The game build has no other wrap.
+- **One thread-creation wrap.** The GC's `__wrap_sceKernelCreateThread` (gc/vita_platform.inc) sets `SCE_KERNEL_THREAD_ATTR_VM` on every thread so the collector can stop it. A console gives that attribute only to a safe eboot, so the game's eboot is safe (`vita_create_self` without `UNSAFE`). A safe eboot still loads `ur0:data/libshacccg.suprx` and reads `ux0:radical-data` and `ux0:data` ([vita-il2cpp.md](vita-il2cpp.md), "On a console"). In the game build it also raises every stack to 256 KiB (`RADICAL_MIN_THREAD_STACK_KB`), which the engine probe host's own wrap did for the engine's audio threads. The game build has no other wrap.
 - **The newlib heap** is 192 MiB by default (`--vita-heap-mb`). It holds libil2cpp's allocations and the engine's (decoded images, meshes, audio clips). The GC heap and GXM's heaps are kernel memory blocks of their own.
 - **Extended memory.** The SFO asks for the extended user memory mode (`ATTRIBUTE2=12`, the 109 MiB expansion; `RADICAL_VITA_EXTENDED_MEMORY`).
 - **Files in the VPK:** `eboot.bin`, `radical-game.txt`, and `il2cpp_data/` (`il2cpp_set_data_dir("app0:/il2cpp_data")`). The game's own data is not in the VPK. It is read from `ux0:` where the port staged it.
@@ -159,4 +159,4 @@ Open:
 - **The report's progress probes** (`runtime/player/report.cpp`'s `read_probes`) name T2D's classes. They belong in the game's pack, but the PC host reads no pack at run time, so moving them needs a probe list both hosts can read. Not done here.
 - **No compile gate for GCC errors**, and no `-Os` for cold generated code (docs/vita-il2cpp.md measured -34% `.text`).
 - **Caller addresses** in the icall report are absolute eboot addresses (Vita3K loads the module at 0x81000000), printed as `GameAssembly+`.
-- **Blocked on a console.** On 2026-11-30, Vita gate 1 showed that the console refuses `SCE_KERNEL_THREAD_ATTR_VM` threads with 0x8002000E ([vita-il2cpp.md](vita-il2cpp.md), "On a console"). This host links the same thread-creation wrap, so a game would stop at its first thread. A game run on the console waits for that fix.
+- **A console run.** On 2026-11-30 a console refused `SCE_KERNEL_THREAD_ATTR_VM` threads to the UNSAFE eboots Radical built, with 0x8002000E, so a game would have stopped at its first thread. The game's eboot is now safe, and gate 1 passes on the console with the same GC layer ([vita-il2cpp.md](vita-il2cpp.md), "On a console"). A game hasn't run on a console yet: it needs the game's data staged there (2.3 GB for T2D). Full collections cost 12.9 ms per MB of live data on the console, so the game's live heap decides the GC mode.

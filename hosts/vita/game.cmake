@@ -52,8 +52,10 @@ target_link_libraries(radical_vita_game PRIVATE
   ${RADICAL_IL2CPP_SYSTEM_LIBS}
 )
 
-# UNSAFE: the engine loads the system's Cg compiler module from ur0:data (runtime/gfx/gxm/shader_compiler.cpp).
-vita_create_self(eboot.bin radical_vita_game UNSAFE)
+# Safe, not UNSAFE: on a console the kernel refuses SCE_KERNEL_THREAD_ATTR_VM to an UNSAFE eboot (0x8002000E), and the
+# GC stops threads with the ForVM calls, which need it (docs/vita-il2cpp.md, "On a console"). A safe eboot still loads
+# ur0:data/libshacccg.suprx and reads and writes ux0:data and ux0:radical-data.
+vita_create_self(eboot.bin radical_vita_game)
 file(GLOB_RECURSE _DATA_FILES RELATIVE ${_G}/il2cpp_data ${_G}/il2cpp_data/*)
 list(FILTER _DATA_FILES EXCLUDE REGEX "(^|/)\\.")
 set(_VPK_FILES FILE ${_G}/radical-game.txt radical-game.txt)

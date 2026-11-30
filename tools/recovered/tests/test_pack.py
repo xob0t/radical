@@ -249,7 +249,19 @@ class PackLoad(unittest.TestCase):
                                ("texture_pack", "ux0:a/../manifest.bin", "vita.texture_pack"),
                                ("texture_pack", "ux0:manifest", "vita.texture_pack"),
                                ("texture_pack", "app0:p/manifest.bin", "vita.texture_pack"),
-                               ("texture_pack", "ux0:p/manifest.bin\n", "vita.texture_pack")):
+                               ("texture_pack", "ux0:p/manifest.bin\n", "vita.texture_pack"),
+                               # Outside ux0:radical-data: folders a safe eboot can't open (0x80010002), ux0:data
+                               # and the root itself.
+                               ("data", "ux0:app/DEMO00001/Data", "inside ux0:radical-data/"),
+                               ("data", "ux0:appmeta/Data", "inside ux0:radical-data/"),
+                               ("data", "ur0:data/Data", "inside ux0:radical-data/"),
+                               ("data", "uma0:radical-data/demo/Data", "inside ux0:radical-data/"),
+                               ("data", "ux0:radical-data", "inside ux0:radical-data/"),
+                               ("data", "ux0:data/demo/Data", "inside ux0:radical-data/"),
+                               ("data", "ux0:radical-datax/Data", "inside ux0:radical-data/"),
+                               ("data", "ux0:radical-data/../app/Data", "vita.data"),
+                               ("texture_pack", "ux0:app/DEMO00001/manifest.bin", "inside ux0:radical-data/"),
+                               ("texture_pack", "imc0:radical-data/manifest.bin", "inside ux0:radical-data/")):
             with self.subTest(key=key, bad=bad):
                 self.refused(lambda d: d.update(vita=dict(good, **{key: bad})), text)
         self.refused(lambda d: d.update(vita={"title_id": "DEMO00001", "title": "Demo", "platform": "WindowsPlayer"}),
