@@ -8,8 +8,10 @@ at most, drawn per frame, the frames that loaded pages, loads and load time per 
 loads read on the main thread and those of pages the worker prepared, the main thread's worst load time in a frame, the
 worker's pages and time, and the pages it prepared that no draw took; with the split columns, where each thread's
 time went: reading, SHA-256 and decoding, LZ4 and RGBA 4444's expansion), the GC collections when the host records
-them (the Vita's gc_collections, gc_ms and gc_pause_ms: how many, their time and the time the world was stopped, in all
-and the most in one frame), and the peak of every other column the host added (the Vita's heaps: c_heap_used_mib,
+them (the Vita's gc_collections, gc_ms and gc_pause_ms: how many, the collector's own time and the time the world was
+stopped, in all and the most in one frame; with gc_stops and gc_stop_max_ms, the stops and the longest one; with
+gc_slice_ms, the player's frame slices for the incremental GC; with gc_alloc_kib, what managed code allocated, in all
+and per frame p50 and max), and the peak of every other column the host added (the Vita's heaps: c_heap_used_mib,
 gc_heap_mib, cdram_used_mib, ...; host_ms is the time those took, outside work_ms). Quantiles are nearest rank, as the
 log's.
 
@@ -106,9 +108,20 @@ def summarize(rows, first, last):
         'gc_ms_max': max((r.get('gc_ms', 0) for r in sel), default=0),
         'gc_pause_ms': sum(r.get('gc_pause_ms', 0) for r in sel),
         'gc_pause_ms_max': max((r.get('gc_pause_ms', 0) for r in sel), default=0),
+        'gc_stops': 'gc_stops' in sel[0],
+        'gc_stop_count': sum(r.get('gc_stops', 0) for r in sel),
+        'gc_stop_max': max((r.get('gc_stop_max_ms', 0) for r in sel), default=0),
+        'gc_slice': 'gc_slice_ms' in sel[0],
+        'gc_slice_ms': sum(r.get('gc_slice_ms', 0) for r in sel),
+        'gc_slice_ms_max': max((r.get('gc_slice_ms', 0) for r in sel), default=0),
+        'gc_alloc': 'gc_alloc_kib' in sel[0],
+        'gc_alloc_kib': sum(r.get('gc_alloc_kib', 0) for r in sel),
+        'gc_alloc_kib_p50': quantile([r.get('gc_alloc_kib', 0) for r in sel], 0.5),
+        'gc_alloc_kib_max': max((r.get('gc_alloc_kib', 0) for r in sel), default=0),
         'peaks': {},
     }
-    base = {'frame', 'work_ms', 'trim_ms', 'draw_mesh', 'device_draws', 'gc_collections', 'gc_ms', 'gc_pause_ms'}
+    base = {'frame', 'work_ms', 'trim_ms', 'draw_mesh', 'device_draws', 'gc_collections', 'gc_ms', 'gc_pause_ms',
+            'gc_stops', 'gc_stop_max_ms', 'gc_slice_ms', 'gc_alloc_kib'}
     for k in sel[0]:
         if k not in base and not k.startswith('tp_'):
             out['peaks'][k] = max(r[k] for r in sel)
@@ -157,14 +170,22 @@ def main(argv=None):
             gc = (f"; GC: {s['gc_collections']:.0f} collections in {s['gc_frames']} frames, {s['gc_ms']:.1f} ms "
                   f"(at most {s['gc_ms_max']:.1f} in a frame), the world stopped {s['gc_pause_ms']:.1f} ms (at most "
                   f"{s['gc_pause_ms_max']:.1f} in a frame)")
+            if s['gc_stops']:
+                gc += f" in {s['gc_stop_count']:.0f} stops (the longest {s['gc_stop_max']:.1f} ms)"
+            if s['gc_slice']:
+                gc += f", frame slices {s['gc_slice_ms']:.1f} ms (at most {s['gc_slice_ms_max']:.1f} in a frame)"
+            if s['gc_alloc']:
+                gc += (f", {s['gc_alloc_kib'] / 1024:.1f} MiB allocated (per frame p50 {s['gc_alloc_kib_p50']:.1f} KiB, "
+                       f"max {s['gc_alloc_kib_max']:.0f} KiB)")
         if a.markdown:
             cells = ''
             if s['preload']:
                 cells = (f" {s['tp_main_loads']:.0f} / {s['tp_preload_hits']:.0f} ({s['tp_main_load_ms_max']:.1f} ms) | "
                          f"{s['tp_preloaded']:.0f} ({s['tp_preload_wasted']:.0f} wasted) |")
             if s['gc']:
+                stop_max = s['gc_stop_max'] if s['gc_stops'] else s['gc_pause_ms_max']
                 cells += (f" {s['gc_collections']:.0f}, {s['gc_ms']:.0f} ms ({s['gc_pause_ms']:.0f} stopped, max "
-                          f"{s['gc_pause_ms_max']:.1f}) |")
+                          f"{stop_max:.1f}) |")
             print(f"| {s['frames']} | {s['work_p50']:.2f} / {s['work_p99']:.2f} / {s['work_max']:.1f} | "
                   f"{s['tp_resident_max']:.1f} | {s['tp_drawn_p50']:.0f} ({s['tp_drawn_max']:.0f}) | "
                   f"{s['tp_loads']:.0f} in {s['tp_load_frames']} frames (max {s['tp_loads_per_frame_max']:.0f}, "

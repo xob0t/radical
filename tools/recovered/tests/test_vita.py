@@ -10,6 +10,8 @@
   holds any other (cpp/extra.cpp planted there), a changed file, and a title ID that isn't one.
 - vita.unity_digest keys on content: a same-size edit changes it. Every build passes the heap and optimization
   values, defaults too, from a fresh CMake cache; a bad --opt or CMake option is refused.
+- The vpk stage checks its settings (--vita-gc-time-slice-ms, the heap, --opt) before it removes the last VPK: a bad one
+  leaves that VPK and its record as they were.
 - vita_result.verdict: a run passes only with this run's results folder, this run's radical.log (its run ID), a last
   "RESULT exit 0" and, with --frames, that many completed frames.
 
@@ -142,6 +144,32 @@ class VitaPackage(Chain):
         with self.assertRaisesRegex(vita.Failed, "not the file the package stage wrote"):
             vita.package_files(pkg)
 
+    def test_bad_vpk_setting_keeps_the_last_vpk(self):
+        """A bad --vita-gc-time-slice-ms (or heap, or --opt) is refused before the vpk stage removes anything: the last
+        VPK and its record stay as they were, and nothing is built (review finding: 101 deleted them first)."""
+        self.chain()
+        build.stage_package(self.p, self.a)
+        after = build.sha256(build.record_file(self.p, "package")[0])
+        self.p.vpk.mkdir()
+        (self.p.vpk / "radical_vita_game.vpk").write_bytes(b"last vpk")
+        build.write_record(self.p, self.a, "vpk", after, ["radical_vita_game.vpk"])
+        record = build.record_file(self.p, "vpk")[0]
+        before = record.read_bytes()
+
+        def real_checks(*args, **kw):  # vita.build checks its settings first, as here; it must not get that far
+            vita.settings(kw.get("heap_mb"), kw.get("opt"), kw.get("gc_time_slice_ms"))
+            raise AssertionError("built")
+
+        for gc, heap, opt in ((101, None, None), (-1, None, None), (None, 8, None), (None, None, "O2")):
+            a = type("A", (), dict(vars(self.a), vita_gc_time_slice_ms=gc, vita_heap_mb=heap, vita_opt=opt,
+                                   vita_host="green", vita_jobs=1))()
+            with self.subTest(gc=gc, heap=heap, opt=opt),                     mock.patch.object(build, "check_chain", return_value=after),                     mock.patch.object(vita, "build", side_effect=real_checks) as built,                     self.assertRaises(SystemExit) as e:
+                build.stage_vpk(self.p, a)
+            self.assertIn("vpk: --", str(e.exception))
+            built.assert_not_called()
+            self.assertEqual((self.p.vpk / "radical_vita_game.vpk").read_bytes(), b"last vpk")
+            self.assertEqual(record.read_bytes(), before)
+
     def test_bad_title_id_refused(self):
         self.chain()
         build.stage_package(self.p, self.a)
@@ -165,11 +193,13 @@ class VitaBuild(unittest.TestCase):
         self.assertNotEqual(vita.content_digest(vita.unity_files(d)), first)
 
     def test_settings_explicit(self):
-        self.assertEqual(vita.settings(), {"heap_mb": 192, "opt": "-O2"})
-        self.assertEqual(vita.settings(160, "-Os"), {"heap_mb": 160, "opt": "-Os"})
-        for heap, opt in ((8, None), (None, "-O2; rm -rf /"), (None, "O2"), (None, "-O2 $(x)")):
-            with self.subTest(heap=heap, opt=opt), self.assertRaises(vita.Failed):
-                vita.settings(heap, opt)
+        self.assertEqual(vita.settings(), {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3})
+        self.assertEqual(vita.settings(160, "-Os", 0), {"heap_mb": 160, "opt": "-Os", "gc_time_slice_ms": 0})
+        for heap, opt, gc in ((8, None, None), (None, "-O2; rm -rf /", None), (None, "O2", None),
+                              (None, "-O2 $(x)", None), (None, None, -1), (None, None, 101), (None, None, "3"),
+                              (None, None, True)):
+            with self.subTest(heap=heap, opt=opt, gc=gc), self.assertRaises(vita.Failed):
+                vita.settings(heap, opt, gc)
 
     def test_every_build_passes_its_settings(self):
         """The defaults go to CMake too, from a fresh cache, so a custom heap or -Os from the last build can't stay."""
@@ -193,6 +223,15 @@ class VitaBuild(unittest.TestCase):
             docker = next(c for c in commands if "docker run" in c)
             self.assertIn("-DRADICAL_VITA_HEAP_MB=192", docker)
             self.assertIn("-DRADICAL_OPT=-O2", docker)
+            self.assertIn("-DRADICAL_GC_INCREMENTAL=ON", docker)
+            self.assertIn("-DRADICAL_GC_TIME_SLICE_MS=3", docker)
+            commands.clear()
+            with self.assertRaises(vita.Failed):
+                vita.build(pkg, "unity", pkg.parent / "out", gc_time_slice_ms=0)
+            docker0 = next(c for c in commands if "docker run" in c)
+            self.assertIn("-DRADICAL_GC_INCREMENTAL=OFF", docker0)
+            with self.assertRaisesRegex(vita.Failed, "--gc-time-slice-ms"):
+                vita.build(pkg, "unity", pkg.parent / "out", extra=["-DRADICAL_GC_INCREMENTAL=OFF"])
             self.assertIn("rm -f build/CMakeCache.txt", docker)
             self.assertIn("--label radical.game-build=DEMO00001", docker)
             self.assertNotIn("docker rm -f radical-game-build-demo00001 ", docker)

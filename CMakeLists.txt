@@ -32,6 +32,7 @@ add_library(radical_runtime OBJECT
   runtime/scripting/managed.cpp
   runtime/scripting/icalls.cpp
   runtime/scripting/abi.cpp
+  runtime/scripting/gc.cpp
   runtime/player/player.cpp
   runtime/player/report.cpp
   runtime/player/test_calls.cpp
@@ -94,6 +95,11 @@ if(WIN32)
   target_compile_options(radical_abi_test PRIVATE -Wall -Wextra)
   target_link_options(radical_abi_test PRIVATE -static)
   add_test(NAME abi COMMAND radical_abi_test)
+  add_executable(radical_gc_rules_test tests/scripting/gc_rules_test.cpp)
+  target_include_directories(radical_gc_rules_test PRIVATE runtime)
+  target_compile_options(radical_gc_rules_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_gc_rules_test PRIVATE -static)
+  add_test(NAME gc_rules COMMAND radical_gc_rules_test)
   add_executable(radical_device_path_test tests/vita-il2cpp/device_path_test.cpp)
   target_include_directories(radical_device_path_test PRIVATE il2cpp-vita/os/Vita)
   target_compile_options(radical_device_path_test PRIVATE -Wall -Wextra)

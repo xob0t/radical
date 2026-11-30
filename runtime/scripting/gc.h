@@ -1,0 +1,33 @@
+// The incremental GC's work at the end of a frame, as Unity's player does it.
+//
+// A game built with Unity's incremental GC (IL2CPP's write barriers, Boehm's incremental mode) marks in small steps
+// instead of stopping the world for the whole mark. Boehm takes those steps when a thread allocates; Unity's player also
+// gives the collector a slice of time after each frame's work (GarbageCollector.incrementalTimeSliceNanoseconds, the
+// build's time slice by default), so most of the marking happens between frames, and a collection that is due starts
+// there rather than in the middle of a frame's scripts.
+//
+// frame_slice() does that: while a collection is in progress (or one is due and starts), il2cpp_gc_collect_a_little
+// until the slice is spent. It does nothing when the runtime's GC isn't incremental, or when the IL2CPP API lacks the
+// calls (an older GameAssembly), and stops at once while the game has the GC disabled: Boehm then does no work but
+// still says a collection is in progress, so polling would spend the whole slice for nothing.
+//
+// RADICAL_GC_FRAME_SLICE=<ms> sets the slice (0 turns it off); unset, it is the build's time slice
+// (il2cpp_gc_get_max_time_slice_ns: 3 ms in Unity's default and in Radical's builds).
+#pragma once
+
+namespace radical::gc {
+
+// Called once a frame, after the frame's scripts and rendering and before its work time is taken, on the thread that
+// runs managed code.
+void frame_slice();
+
+// The time frame_slice took since the last call, in seconds; how many of its calls did collector work (found a
+// collection in progress); and how many found the GC disabled (GarbageCollector.GCMode), and so did nothing.
+struct SliceFigures {
+    double seconds = 0;
+    int busy_slices = 0;
+    int disabled_slices = 0;
+};
+SliceFigures take_slices();
+
+}  // namespace radical::gc

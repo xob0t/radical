@@ -160,6 +160,11 @@ enum Il2CppTypeEnum : int {
     /* runtime/player/stats: memory figures for the log */                                          \
     X(int64_t, il2cpp_gc_get_heap_size, (), false)                                                   \
     X(int64_t, il2cpp_gc_get_used_size, (), false)                                                   \
+    /* runtime/scripting/gc: the incremental GC's slice at a frame's end */                         \
+    X(bool, il2cpp_gc_is_incremental, (), false)                                                     \
+    X(int32_t, il2cpp_gc_collect_a_little, (), false)                                                \
+    X(int64_t, il2cpp_gc_get_max_time_slice_ns, (), false)                                           \
+    X(bool, il2cpp_gc_is_disabled, (), false)                                                        \
     /* runtime/assets: managed field deserialization, Resources */                                   \
     X(bool, il2cpp_field_has_attribute, (FieldInfo* field, Il2CppClass* attr_class), true)            \
     X(int, il2cpp_class_array_element_size, (const Il2CppClass* klass), true)                        \

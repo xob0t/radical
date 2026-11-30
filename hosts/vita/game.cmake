@@ -39,7 +39,8 @@ include(${CMAKE_SOURCE_DIR}/il2cpp-vita/il2cpp.cmake)
 radical_il2cpp_generated(radical_game_code ${_G}/cpp)
 
 add_executable(radical_vita_game hosts/vita/game_main.cpp hosts/vita/il2cpp_static.cpp)
-target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB})
+target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB}
+  RADICAL_GC_WRITE_BARRIERS=${RADICAL_IL2CPP_WRITE_BARRIERS})
 target_compile_options(radical_vita_game PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_options(radical_vita_game PRIVATE ${RADICAL_IL2CPP_LINK_OPTIONS} -Wl,--wrap=abort
   -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita_game.map)

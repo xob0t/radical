@@ -19,6 +19,7 @@
 #include "player/test_calls.h"
 #include "player/timing.h"
 #include "render/renderer.h"
+#include "scripting/gc.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -512,6 +513,7 @@ int run(const Options& options) {
         send_all(&Messages::late_update, "LateUpdate", where);
         render_cameras(where);
         audio::end_frame(state.unscaled_delta_time);
+        gc::frame_slice();  // the incremental GC's slice between frames, in the frame's work (scripting/gc.h)
         stats::trim();  // part of the frame's work: it may wait for the GPU
         stats::frame_end(frame, timing::frame_work_seconds());
         timing::end_frame();
