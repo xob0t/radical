@@ -214,6 +214,12 @@ struct Snapshot {
     size_t prepared_bytes = 0, prepared_peak = 0, preload_leased = 0, preload_pooled = 0;
     // The most the main thread's buffers for one page's read held (texels and compressed bytes).
     size_t main_buffers_peak = 0;
+    // One budget for both threads' reads (texture_pack_preload.h): the most the loader's buffers and
+    // a main-thread read held together; main reads that read-ahead gave way to, the prepared pages
+    // dropped and the reads in progress waited for to make room for them; and pooled buffers given
+    // back for a fresh one of a page's size.
+    size_t buffers_peak = 0;
+    uint64_t main_yields = 0, main_dropped = 0, main_drains = 0, pool_resized = 0;
     // Time spent making texels (LZ4 decode, RGBA 4444 expansion), on the main thread and the worker.
     double main_decode_seconds = 0, worker_decode_seconds = 0;
 };
@@ -224,6 +230,8 @@ bool preloading();
 bool preload_settle(double seconds);
 // For the probes: the worker sleeps this long before each read, so a probe can act while it reads.
 void preload_test_delay_ms(int ms);
+// For the probes: while paused, the worker starts no read.
+void preload_test_pause(bool paused);
 struct PageState {
     bool resident = false, bad = false;
     int pins = 0;

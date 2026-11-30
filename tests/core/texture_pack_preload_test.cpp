@@ -387,7 +387,93 @@ void lz4_cases(const PackFolder& folder) {
                "pool: one read reused the pooled buffer, and at most " + std::to_string(pc.peak_held) + " of " +
                    std::to_string(pooled.cap()) + " bytes were held");
     }
-    for (int i = 0; i < 4; i++) DeleteFileA((dir + "\\z" + std::to_string(i) + ".bin").c_str());
+    // A pooled buffer bigger than the page (up to twice) that leaves no room for the compressed bytes,
+    // where a new buffer of the page's size would: it goes, and the page is read into a new one.
+    // Before, room_for put it back and the worker waited, with nothing to wake it but the pool's
+    // timeout.
+    {
+        const std::vector<uint8_t> raw2 = padded_bytes(5, 40000), block2 = lz4_compress(raw2);
+        write("z4.bin", block2);
+        std::vector<PreloadPage> t(2);
+        t[0].file = "p0.bin";  // 64 KiB, uncompressed: its buffer goes to the pool
+        t[0].bytes = t[0].stored = 64 * 1024;
+        const std::vector<uint8_t> p0 = page_bytes(0, 64 * 1024);
+        sha256(p0.data(), p0.size(), t[0].sha256);
+        t[1] = lz4_page("z4.bin", block2, uint32_t(raw2.size()));  // 40,000 bytes of texels: 64 KiB is within twice
+        Preloader pl(folder, t, 64 * 1024 + block2.size() - 1);
+        pl.start();
+        Prepared out;
+        expect(pl.enqueue(0, 1) && eventually([&] { return pl.counters().prepared == 1; }) &&
+                   pl.take(0, out) == Preloader::Take::Prepared,
+               "resize: a 64 KiB page prepared and taken");
+        out.reset();
+        expect(pl.counters().pooled == 64 * 1024, "resize: its buffer is pooled");
+        expect(pl.enqueue(1, 2) && eventually([&] { return pl.counters().prepared == 2; }),
+               "resize: an LZ4 page whose texels the pooled buffer holds, but not with its compressed bytes beside it, "
+               "is prepared");
+        const Preloader::Counters c = pl.counters();
+        expect(c.pool_resized == 1 && c.pool_reuses == 0 && c.peak_held <= pl.cap() &&
+                   pl.take(1, out) == Preloader::Take::Prepared && taken(out) == raw2,
+               "resize: into a new buffer of its size, the pooled one given back, within the cap (" +
+                   std::to_string(c.peak_held) + " of " + std::to_string(pl.cap()) + ")");
+        out.reset();
+    }
+    // One budget for both threads' reads: a main-thread read is charged to the cap and comes first.
+    {
+        const size_t kp = 16384;  // raw's size
+        std::vector<PreloadPage> t(4, lz4_page("z0.bin", block, uint32_t(raw.size())));
+        const size_t one = kp + block.size();  // a read's charge while it is read
+        Preloader pl(folder, t, 2 * kp + block.size());
+        pl.start();
+        pl.enqueue(0, 1);
+        pl.enqueue(1, 1);
+        expect(eventually([&] { return pl.counters().prepared == 2; }) && pl.counters().held == 2 * kp,
+               "main read: two prepared pages fill the cap");
+        pl.begin_main_read(one);
+        Preloader::Counters c = pl.counters();
+        expect(c.main_dropped == 1 && c.main_yields == 1 && c.held + c.main_held <= pl.cap() && pl.pending(1) &&
+                   !pl.pending(0),
+               "main read: the oldest prepared page is dropped to make room for it, and only that one (" +
+                   std::to_string(c.held + c.main_held) + " of " + std::to_string(pl.cap()) + ")");
+        pl.enqueue(2, 2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        c = pl.counters();
+        expect(c.prepared == 2 && pl.pending(2) && c.peak_with_main <= pl.cap(),
+               "main read: the worker starts no read that doesn't fit beside it, and drops nothing for it");
+        pl.end_main_read();
+        expect(eventually([&] { return pl.counters().prepared == 3; }), "main read: then the worker goes on");
+        Prepared out;
+        pl.take(1, out);
+        out.reset();
+        pl.take(2, out);
+        out.reset();
+        pl.cancel_all();
+        // A read in progress is waited for, and dropped if the main read still has no room.
+        pl.set_test_delay_ms(300);
+        pl.enqueue(3, 3);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the worker is on page 3
+        const auto t0 = std::chrono::steady_clock::now();
+        pl.begin_main_read(2 * kp);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        c = pl.counters();
+        expect(c.main_drains == 1 && ms > 50 && c.held == 0 && !pl.pending(3) && c.prepared == 4,
+               "main read: a read in progress is waited for (" + std::to_string(int(ms)) +
+                   " ms) and dropped, so the two never hold more than the cap together");
+        pl.end_main_read();
+        pl.set_test_delay_ms(0);
+        // A main read bigger than the cap goes ahead alone.
+        pl.enqueue(3, 4);
+        expect(eventually([&] { return pl.counters().prepared == 5; }), "main read: page 3 prepared again");
+        pl.begin_main_read(4 * kp);
+        c = pl.counters();
+        expect(c.held == 0 && c.main_held == 4 * kp && !pl.pending(3),
+               "main read: one bigger than the cap goes ahead with nothing of the loader's held");
+        pl.end_main_read();
+        c = pl.counters();
+        expect(c.main_reads == 3 && c.main_held == 0 && c.peak_with_main == 4 * kp,
+               "main read: three charged, none held after, the most held with the loader's the big one alone");
+    }
+    for (int i = 0; i < 5; i++) DeleteFileA((dir + "\\z" + std::to_string(i) + ".bin").c_str());
 }
 #endif
 

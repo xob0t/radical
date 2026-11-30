@@ -21,7 +21,9 @@ SHA-256 covers the stored bytes. Formats 3 and 4 are read as every page uncompre
 import argparse
 import collections
 import hashlib
+import os
 import re
+import stat
 import struct
 import sys
 from pathlib import Path
@@ -30,87 +32,215 @@ sys.dont_write_bytecode = True
 
 MAGIC = b'RDTXPACK'
 VERSIONS = (3, 4, 5)  # 3: no page groups; 4: no codecs
+NEWEST = VERSIONS[-1]
 FORMATS = {1: 'RGBA 4444', 2: 'RGBA8'}
 TEXEL_BYTES = {1: 2, 2: 4}
 CODEC_NONE, CODEC_LZ4 = 0, 1
 CODECS = {CODEC_NONE: 'uncompressed', CODEC_LZ4: 'LZ4'}
+KINDS = {1: 'samples uv0', 2: 'independent at 0', 3: 'samples uv0, independent at 0'}
+# The engine's limits (texture_pack_manifest.h). The parser below makes parse_manifest's checks, in its order, so a
+# manifest these tools accept is one the engine opens.
+MAX_SIDE = 16384       # sources
+MAX_PAGE_SIDE = 4096   # pages
+MAX_BORDER = 16
+MAX_SOURCES = 4096
+MAX_PAGES = 65535
+MAX_PASSES = 1024
+MAX_FRAMES = 1 << 21
+MAX_GROUPS = 65535
+MAX_GROUP_ENTRIES = 1 << 20
+INDEX_CELL = 64
+MAX_INDEX_CELLS = 1 << 22
+MAX_INDEX_ENTRIES = 1 << 23
+EDGE_REPEAT = 2
+SAMPLES_UV0, ZERO_INDEPENDENT = 1, 2
+# A page's file name: 1 to 64 of [A-Za-z0-9_.-], not starting with a dot; a property's: 1 to 64 of [A-Za-z0-9_];
+# a group's: 1 to 64 of [A-Za-z0-9_.:,+-] (valid_name and valid_group_name).
+PAGE_NAME = re.compile(rb'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}')
+PROPERTY_NAME = re.compile(rb'[A-Za-z0-9_]{1,64}')
+GROUP_NAME = re.compile(rb'[A-Za-z0-9_.:,+-]{1,64}')
 
 
 def lz4_bound(n):
     """The most bytes an LZ4 block of n input bytes takes (LZ4_COMPRESSBOUND; the engine's lz4_bound)."""
     return n + n // 255 + 16
-KINDS = {1: 'samples uv0', 2: 'independent at 0', 3: 'samples uv0, independent at 0'}
-# The engine's checks of a group (texture_pack_manifest.{h,cpp}): its name, 1 to 64 of these characters; 1 to the
-# pack's pages, strictly increasing; at most MAX_GROUPS groups and MAX_GROUP_ENTRIES page indices in all.
-GROUP_NAME = re.compile(rb'[A-Za-z0-9_.:,+-]{1,64}')
-MAX_GROUPS = 65535
-MAX_GROUP_ENTRIES = 1 << 20
+
+
+def pow2(n):
+    return n > 0 and n & (n - 1) == 0
+
+
+def version_of(data):
+    """The manifest's format, from its header: what a host must read to open it. ValueError if it isn't one these
+    tools and the engine read."""
+    if data[:8] != MAGIC or len(data) < 12:
+        raise ValueError('not a texture pack manifest')
+    (version,) = struct.unpack_from('<I', data, 8)
+    if version not in VERSIONS:
+        raise ValueError(f'version {version}, not {VERSIONS[0]} to {NEWEST}')
+    return version
 
 
 def read(data):
     """(pages, passes, sources); read_groups gives the groups too. pages: dicts with file, width, height, format, codec,
-    bytes (the texels), stored (the file's size), sha256 (of the file); passes: dicts with vs,
-    ps, cg_vs, cg_ps (the Cg digests GXM's programs must have; all zero: none), kind, mask, property; sources: dicts with size, sha256, width, height, edge, frames [(x, y, w, h, page,
-    border)]. Raises ValueError on a damaged manifest (the engine's parser checks much more)."""
+    bytes (the texels), stored (the file's size), sha256 (of the file); passes: dicts with vs, ps, cg_vs, cg_ps (the
+    Cg digests GXM's programs must have; all zero: none), kind, mask, property; sources: dicts with size, sha256,
+    width, height, edge, frames [(x, y, w, h, page, border)]. Raises ValueError on every manifest the engine's parser
+    refuses (texture_pack_manifest.cpp, parse_manifest): the same checks, in the same order."""
     pages, passes, sources, _groups = read_groups(data)
     return pages, passes, sources
 
 
 def read_groups(data):
     """(pages, passes, sources, groups), groups as dicts with name and pages (indices); none in format 3."""
-    if data[:8] != MAGIC:
-        raise ValueError('not a texture pack manifest')
-    version, nsources, npages, npasses, flags = struct.unpack_from('<IIIII', data, 8)
-    if version not in VERSIONS or flags:
-        raise ValueError(f'version {version}, flags {flags}')
+    try:
+        return _parse(data)
+    except struct.error as e:
+        raise ValueError(f'truncated ({e})') from None
+
+
+def _parse(data):
+    version = version_of(data)
+    _, nsources, npages, npasses, flags = struct.unpack_from('<IIIII', data, 8)
     pos, pages, passes, sources, groups = 28, [], [], [], []
     ngroups = 0
     if version >= 4:
         (ngroups,) = struct.unpack_from('<I', data, pos)
         pos += 4
-        if ngroups > MAX_GROUPS:
-            raise ValueError(f'{ngroups} groups: more than {MAX_GROUPS}')
+    if flags:
+        raise ValueError('unknown flags')
+    if ngroups > MAX_GROUPS:
+        raise ValueError(f'{ngroups} groups: more than {MAX_GROUPS}')
+    if npages > MAX_PAGES:
+        raise ValueError(f'{npages} pages: more than {MAX_PAGES}')
+    if nsources > MAX_SOURCES:
+        raise ValueError(f'{nsources} sources: more than {MAX_SOURCES}')
+    if npasses > MAX_PASSES:
+        raise ValueError(f'{npasses} passes: more than {MAX_PASSES}')
+    if npages > (len(data) - pos) // (51 if version >= 5 else 47):
+        raise ValueError(f"{npages} pages don't fit the file")
     for i in range(npages):
+        at = f'page {i}'
         (n,) = struct.unpack_from('<H', data, pos)
-        name = data[pos + 2 : pos + 2 + n].decode('ascii')
+        raw = data[pos + 2 : pos + 2 + n]
+        if len(raw) != n:
+            raise ValueError(f'{at}: bad name length')
+        if not PAGE_NAME.fullmatch(raw):
+            raise ValueError(f'{at}: bad file name {raw!r}')
+        name = raw.decode('ascii')
         pos += 2 + n
         if version >= 5:
             w, h, fmt, codec, zero, size, stored = struct.unpack_from('<HHBBHII', data, pos)
             pos += 16
         else:
-            w, h, fmt, size = struct.unpack_from('<HHB3xI', data, pos)
+            w, h, fmt, size = struct.unpack_from('<HHII', data, pos)  # the format byte and three zeros
             codec, zero, stored = CODEC_NONE, 0, size
             pos += 12
-        if zero:
-            raise ValueError(f'page {i}: reserved bytes not 0')
-        if fmt in TEXEL_BYTES and w * h * TEXEL_BYTES[fmt] != size:
-            raise ValueError(f"page {i}: byte count isn't width x height x texel size")
-        if codec not in CODECS:
-            raise ValueError(f'page {i}: unknown codec {codec}')
-        if codec == CODEC_NONE and stored != size:
-            raise ValueError(f'page {i}: stored {stored} bytes uncompressed, not its {size}')
-        if codec == CODEC_LZ4 and not 0 < stored <= lz4_bound(size):
-            raise ValueError(f'page {i}: {stored} LZ4 bytes, not 1 to {lz4_bound(size)} for {size}')
         digest = data[pos : pos + 32]
         if len(digest) != 32:
             raise ValueError('truncated page records')
+        pos += 32
+        if w < 1 or h < 1:
+            raise ValueError(f'{at}: bad size')
+        if w > MAX_PAGE_SIDE or h > MAX_PAGE_SIDE:
+            raise ValueError(f'{at}: {w}x{h} is over the {MAX_PAGE_SIDE} a page may be on every backend')
+        if not pow2(w) or not pow2(h):
+            raise ValueError(f"{at}: {w}x{h}: a side isn't a power of two")
+        if fmt not in TEXEL_BYTES:
+            raise ValueError(f'{at}: unknown texel format {fmt}')
+        if w * h * TEXEL_BYTES[fmt] != size:
+            raise ValueError(f"{at}: byte count isn't width x height x texel size")
+        if zero:
+            raise ValueError(f'{at}: reserved bytes not 0')
+        if codec not in CODECS:
+            raise ValueError(f'{at}: unknown codec {codec}')
+        if codec == CODEC_NONE and stored != size:
+            raise ValueError(f'{at}: stored {stored} bytes uncompressed, not its {size}')
+        if codec == CODEC_LZ4 and not 0 < stored <= lz4_bound(size):
+            raise ValueError(f'{at}: {stored} LZ4 bytes, not 1 to {lz4_bound(size)} for {size}')
         pages.append({'file': name, 'width': w, 'height': h, 'format': fmt, 'codec': codec, 'bytes': size, 'stored': stored,
                       'sha256': digest.hex()})
-        pos += 32
-    for _ in range(npasses):
-        vs, ps, cg_vs, cg_ps = (data[pos + 32 * i : pos + 32 * (i + 1)].hex() for i in range(4))
+    if npasses > (len(data) - pos) // 132:
+        raise ValueError(f"{npasses} passes don't fit the file")
+    seen = {}
+    for i in range(npasses):
+        at = f'pass {i}'
+        if len(data) - pos < 132:
+            raise ValueError('truncated pass records')
+        vs, ps, cg_vs, cg_ps = (data[pos + 32 * k : pos + 32 * (k + 1)].hex() for k in range(4))
         kind, mask, n = struct.unpack_from('<BBH', data, pos + 128)
-        prop = data[pos + 132 : pos + 132 + n].decode('ascii')
-        pos += 132 + n
+        pos += 132
+        prop = ''
+        if kind == 0 or kind & ~(SAMPLES_UV0 | ZERO_INDEPENDENT):
+            raise ValueError(f'{at}: unknown kind')
+        if kind & ZERO_INDEPENDENT:
+            if mask == 0 or mask > 15:
+                raise ValueError(f'{at}: bad component mask')
+            raw = data[pos : pos + n]
+            if len(raw) != n or not PROPERTY_NAME.fullmatch(raw):
+                raise ValueError(f'{at}: bad property name')
+            prop = raw.decode('ascii')
+            pos += n
+        elif mask or n:
+            raise ValueError(f'{at}: a mask or a property without kZeroIndependent')
+        if (vs, ps) in seen:
+            raise ValueError(f'{at}: the same programs as pass {seen[(vs, ps)]}')
+        seen[(vs, ps)] = i
         passes.append({'vs': vs, 'ps': ps, 'cg_vs': cg_vs, 'cg_ps': cg_ps, 'kind': kind, 'mask': mask, 'property': prop})
-    for _ in range(nsources):
+    if nsources > (len(data) - pos) // 52:
+        raise ValueError(f"{nsources} sources don't fit the file")
+    frames_total = index_cells = index_entries = 0
+    for s in range(nsources):
+        at = f'source {s}'
         (size,) = struct.unpack_from('<Q', data, pos)
         digest = data[pos + 8 : pos + 40].hex()
-        w, h, edge, n = struct.unpack_from('<HHB3xI', data, pos + 40)
+        w, h, edge, n = struct.unpack_from('<HHII', data, pos + 40)  # the edge byte and three zeros
         pos += 52
-        frames = [struct.unpack_from('<HHHHHBx', data, pos + 12 * i) for i in range(n)]
-        pos += 12 * n
+        if size == 0:
+            raise ValueError(f'{at}: no encoded size')
+        if w < 1 or h < 1 or w > MAX_SIDE or h > MAX_SIDE:
+            raise ValueError(f'{at}: {w}x{h}: a side is 0 or over {MAX_SIDE}')
+        if not pow2(w) or not pow2(h):
+            raise ValueError(f"{at}: {w}x{h}: a side isn't a power of two")
+        if edge > EDGE_REPEAT:
+            raise ValueError(f'{at}: unknown edge')
+        frames_total += n
+        if frames_total > MAX_FRAMES:
+            raise ValueError(f'{at}: more than {MAX_FRAMES} frames in all')
+        if n > (len(data) - pos) // 12:
+            raise ValueError(f"{at}: {n} frames don't fit the file")
+        index_cells += -(-w // INDEX_CELL) * -(-h // INDEX_CELL)
+        if index_cells > MAX_INDEX_CELLS:
+            raise ValueError(f'{at}: the frame index would be too big (cells)')
+        frames = []
+        for i in range(n):
+            x, y, fw, fh, page, border, zero = struct.unpack_from('<HHHHHBB', data, pos)
+            pos += 12
+            fat = f'{at} frame {i}'
+            if fw == 0 or fh == 0:
+                raise ValueError(f'{fat}: empty')
+            if zero:
+                raise ValueError(f'{fat}: reserved byte not 0')
+            if x + fw > w or y + fh > h:
+                raise ValueError(f'{fat}: outside the source')
+            if border > MAX_BORDER:
+                raise ValueError(f'{fat}: border over {MAX_BORDER}')
+            if page >= npages:
+                raise ValueError(f'{fat}: no page {page}')
+            pg = pages[page]
+            if pg['width'] > w or pg['height'] > h:  # powers of two: "divides" is "not bigger"
+                raise ValueError(f'{fat}: its page is bigger than the source')
+            if fw > pg['width'] or fh > pg['height']:
+                raise ValueError(f'{fat}: bigger than its page')
+            cx0, cx1 = _cells(x - border, x + fw + border, w)
+            cy0, cy1 = _cells(y - border, y + fh + border, h)
+            index_entries += (cx1 - cx0 + 1) * (cy1 - cy0 + 1)
+            if index_entries > MAX_INDEX_ENTRIES:
+                raise ValueError(f'{fat}: the frame index would be too big (entries)')
+            frames.append((x, y, fw, fh, page, border))
         sources.append({'size': size, 'sha256': digest, 'width': w, 'height': h, 'edge': edge, 'frames': frames})
+    if ngroups > (len(data) - pos) // 9:
+        raise ValueError(f"{ngroups} groups don't fit the file")
     entries = 0
     for k in range(ngroups):
         (n,) = struct.unpack_from('<H', data, pos)
@@ -123,22 +253,33 @@ def read_groups(data):
         if count == 0:
             raise ValueError(f'group {name}: no pages')
         if count > npages:
-            raise ValueError(f'group {name}: {count} pages, more than the pack\'s')
+            raise ValueError(f"group {name}: {count} pages, more than the pack's")
         entries += count
         if entries > MAX_GROUP_ENTRIES:
             raise ValueError(f'group {name}: more than {MAX_GROUP_ENTRIES} group entries in all')
         if 2 * count > len(data) - pos:
-            raise ValueError(f'group {name}: {count} pages don\'t fit the file')
+            raise ValueError(f"group {name}: {count} pages don't fit the file")
         members = list(struct.unpack_from(f'<{count}H', data, pos))
         if any(p >= npages for p in members):
-            raise ValueError(f'group {name}: a page that isn\'t there')
+            raise ValueError(f"group {name}: a page that isn't there")
         if any(b <= a for a, b in zip(members, members[1:])):
             raise ValueError(f'group {name}: pages not strictly increasing')
         pos += 2 * count
         groups.append({'name': name, 'pages': members})
     if pos != len(data):
         raise ValueError(f'{len(data) - pos} bytes after the last record')
+    first = {}
+    for s, src in enumerate(sources):
+        if src['sha256'] in first:
+            raise ValueError(f"source {s}: the same digest as source {first[src['sha256']]}")
+        first[src['sha256']] = s
     return pages, passes, sources, groups
+
+
+def _cells(lo, hi, side):
+    """Index cells [first, last] that [lo, hi) covers, clipped to a source side (the engine's cells())."""
+    lo, hi = max(lo, 0), min(hi, side)
+    return lo // INDEX_CELL, (max(hi, lo + 1) - 1) // INDEX_CELL
 
 
 def lz4_decoder():
@@ -150,13 +291,36 @@ def lz4_decoder():
     return lz4.block.decompress
 
 
-def verify_page(folder, page, decompress):
-    """None if the page's file is what the manifest says (as the engine checks it before upload), else why not.
-    decompress: lz4.block.decompress, or None to stop an LZ4 page's check before its decode."""
-    path = Path(folder) / page['file']
-    if not path.is_file() or path.is_symlink():
-        return 'not a regular file'
-    data = path.read_bytes()
+def read_page_file(folder, name, stored):
+    """The bytes of a page file, read as the engine reads it (texture_pack_file.h): a regular file right in the folder,
+    not a link, opened once, whose size on the open handle is `stored`, and read whole from that handle. (bytes, None),
+    or (None, why not)."""
+    path = Path(folder) / name
+    try:
+        if path.is_symlink() or Path(os.path.realpath(path)).parent != Path(os.path.realpath(folder)):
+            return None, "not a regular file in the pack's folder"
+        flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(path, flags)
+    except OSError as e:
+        return None, f'not readable ({e.strerror or e})'
+    with os.fdopen(fd, 'rb') as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return None, 'not a regular file'
+        if st.st_size != stored:
+            return None, f'{st.st_size} bytes, not {stored}'
+        data = fh.read(stored + 1)
+    if len(data) != stored:
+        return None, f'{len(data)} bytes read, not {stored}'
+    return data, None
+
+
+def check_page_bytes(page, data, decompress):
+    """None if a page file's bytes are what the manifest says, as the engine checks them before upload: the stored
+    size, the SHA-256, checked before anything decodes them, and an LZ4 block that decodes to exactly the page's
+    texels (LZ4_decompress_safe into a buffer of exactly that size; a block that decodes to fewer bytes is refused,
+    as the engine refuses it). decompress: lz4.block.decompress, or None to stop an LZ4 page's check before its
+    decode."""
     if len(data) != page['stored']:
         return f'{len(data)} bytes, not {page["stored"]}'
     if hashlib.sha256(data).hexdigest() != page['sha256']:
@@ -169,6 +333,13 @@ def verify_page(folder, page, decompress):
         if len(texels) != page['bytes']:
             return f'its LZ4 block decodes to {len(texels)} bytes, not {page["bytes"]}'
     return None
+
+
+def verify_page(folder, page, decompress):
+    """None if the page's file is what the manifest says (as the engine checks it before upload), else why not.
+    decompress: lz4.block.decompress, or None to stop an LZ4 page's check before its decode."""
+    data, why = read_page_file(folder, page['file'], page['stored'])
+    return why if why else check_page_bytes(page, data, decompress)
 
 
 def main():

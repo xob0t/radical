@@ -20,7 +20,18 @@
 // the pool: a few buffers kept for reuse, so a scene's burst of pages of the same sizes doesn't
 // allocate and free large blocks over and over (the Vita's C heap is 192 MiB, shared with the game).
 // Pooled buffers go first when room is needed, at budget pressure, and when unused for a while
-// (tick). Everything else is allocated once, when the preloader is made: one slot per page and a
+// (tick). A pooled buffer bigger than the page needs (up to twice) that leaves no room is given back
+// and the page's exact size tried instead, before any prepared page is dropped or the worker waits.
+//
+// One budget for both threads' reads. A page the main thread reads itself (a miss) is charged to the
+// same cap from before its buffers are allocated until they are freed (begin_main_read,
+// end_main_read), and comes first: when what the preloader holds leaves no room for it, pooled
+// buffers go, then prepared pages, oldest first, then the read in progress is waited for and
+// dropped if there is still no room. The worker starts no read that doesn't fit beside it. A main
+// read bigger than the cap goes ahead alone. So the loader's and the main thread's read buffers
+// together hold at most max(cap, the biggest main read: a page's texels and compressed bytes).
+//
+// Everything else is allocated once, when the preloader is made: one slot per page and a
 // queue as long as the pack's pages. So queuing, publishing a prepared page and handing it out never
 // allocate, and the overhead is bounded by the pack's page count.
 //
@@ -161,6 +172,14 @@ public:
     // result serves this draw even if budget pressure cancelled it; a queued one is taken off the queue.
     Take take(int page, Prepared& out, double* waited_seconds = nullptr);
 
+    // The main thread is about to read page bytes itself: `bytes`, its texels and compressed bytes.
+    // They are charged to the cap until end_main_read(), and the preloader makes room for them
+    // first: pooled buffers, then prepared pages (oldest first), then it waits for the read in
+    // progress and drops it if it must. Queued pages stay queued; the worker reads them once they
+    // fit beside the main read. Never allocates. One main read at a time.
+    void begin_main_read(size_t bytes);
+    void end_main_read();
+
     // Budget pressure: every queued page is cancelled and every prepared one dropped, except `keep`'s
     // (the page the main thread is loading now), if it is prepared or being read. The pool is freed.
     void cancel_all(int keep = -1);
@@ -189,12 +208,24 @@ public:
         size_t leased = 0;          // of those, handed out and not yet given back
         size_t pooled = 0;          // of those, in the pool
         size_t peak_held = 0;
+        // A main-thread read in progress (begin_main_read), and the most it and the preloader's
+        // buffers held together.
+        size_t main_held = 0;
+        size_t peak_with_main = 0;
+        uint64_t main_reads = 0;         // main-thread reads charged to the cap
+        uint64_t main_yields = 0;        // of those, ones read-ahead gave way to (pool freed, pages dropped, a read waited for)
+        uint64_t main_dropped = 0;       // prepared pages dropped for them (counted as wasted too)
+        uint64_t main_drains = 0;        // reads in progress waited for
+        double main_drain_seconds = 0;   // and the main thread's time waiting
+        uint64_t pool_resized = 0;       // pooled buffers given back for a fresh one of the page's size
     };
     Counters counters() const;
     size_t cap() const { return cap_; }
 
     // For the tests: the worker sleeps this long before each read, so a test can catch it reading.
     void set_test_delay_ms(int ms);
+    // For the tests: while paused, the worker starts no read (queued pages stay queued).
+    void set_test_paused(bool paused);
     // For the tests: called on the worker just before (true) and after (false) it publishes a page it
     // read and checked, outside the lock. A test makes allocation fail in between.
     void set_test_publish_hook(void (*hook)(bool before));
@@ -227,8 +258,10 @@ private:
     void remove_ready(int page);       // from ready_; the lock is held
     // Makes room for a texel buffer of `need` bytes and a compressed one of `extra` bytes for a page
     // of trigger `serial`: the texel buffer pooled if one is that big (taken into `reuse`), and room
-    // under the cap for the rest, freeing pooled buffers and then pages prepared for older triggers,
-    // oldest first. False (a pooled buffer taken goes back) if there isn't. The lock is held.
+    // under the cap for the rest, beside a main-thread read: freeing the other pooled buffers, then
+    // the pooled buffer taken if a new one of `need` bytes would fit where it doesn't, then pages
+    // prepared for older triggers, oldest first. False (a pooled buffer still taken goes back) if
+    // there isn't. The lock is held.
     bool room_for(size_t need, size_t extra, uint64_t serial, std::vector<uint8_t>& reuse, bool& reused);
     void returned(std::vector<uint8_t>&& buf, size_t charge);  // a lease's buffer, from Prepared::reset
 
@@ -243,11 +276,13 @@ private:
     int working_ = -1;            // the page being read
     bool drop_working_ = false;   // cancelled while being read: dropped when done, unless a draw claims it
     int claimed_ = -1;            // the page a draw waits for: kept when cancelled, and not dropped until taken
+    size_t main_held_ = 0;        // a main-thread read's bytes (begin_main_read): charged beside held
     bool stop_ = false;
     bool started_ = false;
     uint64_t frame_ = 0;
     uint64_t made_ = 0;
     int test_delay_ms_ = 0;
+    bool test_paused_ = false;
     void (*test_publish_hook_)(bool) = nullptr;
     Counters c_;
     platform::NativeThread thread_;

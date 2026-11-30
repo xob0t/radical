@@ -1657,7 +1657,9 @@ void case_preload(const std::string& root) {
     }
     // The loader's memory is heap bytes, held until the upload is done, with a pool. A cap of one and
     // a half 16x16 pages: B is read, C waits for room. B's draw uploads it and gives the buffer back
-    // to the pool; C is read into it.
+    // to the pool; C is read into it. A's read on the main thread (32x32, more than the cap) is charged
+    // to the same cap and goes ahead alone: the worker is held back until it has started, so B's read
+    // doesn't race it (that case, B dropped for A, is the unit test's and `lz4`'s one-page cap).
     {
         // Polls until `n` pages were prepared (at most 5 s): page 2 stays queued, so the worker
         // isn't idle.
@@ -1670,7 +1672,9 @@ void case_preload(const std::string& root) {
         o.preload_bytes = small_file + small_file / 2;
         if (tp::open(grouped + "/manifest.bin", tp::kNoBudget, o)) {
             Owned own;
+            tp::preload_test_pause(true);
             draw_frame(own, 0, 0, "page 0, with room for one 16x16 page ahead");
+            tp::preload_test_pause(false);
             prepared(1);
             const tp::Snapshot a = tp::snapshot();
             const bool p1 = draw_frame(own, 0, 2, "page 1, prepared ahead");
@@ -1679,11 +1683,13 @@ void case_preload(const std::string& root) {
             const bool p2 = draw_frame(own, 0, 4, "page 2, read into page 1's buffer");
             const tp::Snapshot c = tp::snapshot();
             check(a.preloaded == 1 && a.prepared_bytes == small_file && b.preloaded == 2 && b.pool_reuses == 1 && p1 && p2 &&
-                      c.preload_hits == 2 && c.preload_leased == 0 && c.prepared_peak <= o.preload_bytes,
+                      c.preload_hits == 2 && c.preload_leased == 0 && c.prepared_peak <= o.preload_bytes &&
+                      c.buffers_peak == 32 * 32 * 4,
                   "preload: one 16x16 page fits the cap at a time (" + z(a.preloaded) + " prepared, " + z(a.prepared_bytes) +
                       " bytes held); the next is read into the buffer its upload gave back (" + z(b.pool_reuses) +
                       " reuses); nothing is leased after the uploads, and at most " + z(c.prepared_peak) + " of " +
-                      z(o.preload_bytes) + " bytes were held");
+                      z(o.preload_bytes) + " bytes were held; A's main-thread read, bigger than the cap, held " +
+                      z(c.buffers_peak) + " alone");
             tp::log_run_end();
         }
     }
@@ -1771,6 +1777,29 @@ void case_lz4(const std::string& root) {
         tp::log_run_end();
     } else {
         check(false, "lz4: the LZ4 pack opens");
+    }
+    // One budget for both threads' reads: with a cap of about one page's read, every main-thread
+    // read is charged to it, and the loader's buffers and a main read never hold more than
+    // max(cap, the biggest main read) together.
+    {
+        tp::OpenOptions o;
+        o.preload_bytes = 32 * 32 * 4 + 32 * 32;  // a 32x32 page's texels on PC and part of its block
+        if (tp::open(good + "/manifest.bin", tp::kNoBudget, o)) {
+            size_t biggest = 0;
+            for (const tp::ManifestPage& pg : tp::manifest().pages)
+                biggest = std::max(biggest, size_t(pg.bytes) + size_t(pg.stored));  // RGBA8 pages: none expanded
+            draw_all("an LZ4 pack, a loading-ahead cap of one page", to_page, draws);
+            const tp::Snapshot a = tp::snapshot();
+            check(to_page == draws && a.bad == 0 && a.main_loads >= 1 && a.buffers_peak <= std::max(o.preload_bytes, biggest),
+                  "lz4: under a one-page cap every draw went to its page (" + z(uint64_t(to_page)) + " of " +
+                      z(uint64_t(draws)) + "), " + z(a.main_loads) + " read on the main thread in the same cap, and the " +
+                      "loader's and the main thread's buffers held at most " + z(a.buffers_peak) + " bytes together (bound " +
+                      z(std::max(o.preload_bytes, biggest)) + "; " + z(a.main_yields) + " main reads made room, " +
+                      z(a.main_dropped) + " prepared pages dropped, " + z(a.main_drains) + " reads waited for)");
+            tp::log_run_end();
+        } else {
+            check(false, "lz4: the LZ4 pack opens with a one-page cap");
+        }
     }
     if (tp::open(v4 + "/manifest.bin", tp::kNoBudget)) {
         draw_all("the same pack as format 4", to_page, draws);

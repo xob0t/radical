@@ -1008,6 +1008,20 @@ gfx::Texture* acquire(int i, Acquire* result) {
         preload_pressure();
         return no_memory("device", "the device couldn't make the texture");
     }
+    // A read on this thread, charged to the loader's cap while its buffers live (declared
+    // before them, so it ends after they are freed on every path).
+    struct MainRead {
+        Preloader* pl = nullptr;
+        void begin(Preloader* p, size_t bytes) {
+            pl = p;
+            if (pl) pl->begin_main_read(bytes);
+        }
+        void end() {
+            if (pl) pl->end_main_read();
+            pl = nullptr;
+        }
+        ~MainRead() { end(); }
+    } main_read;
     std::vector<uint8_t> data;
     const uint8_t* texels = nullptr;
     // What the worker prepared: read from the pack's folder and checked against the manifest's
@@ -1034,6 +1048,10 @@ gfx::Texture* acquire(int i, Acquire* result) {
         // in the buffer it was read or decoded into (read_page, as the worker does).
         std::string why;
         std::vector<uint8_t> packed;  // an LZ4 page's compressed bytes, freed before the upload
+        // One budget for the CPU buffers of both threads' reads: this read is charged to the
+        // loader's cap from before its buffers are allocated until the upload is done, and comes
+        // first (read-ahead gives way: Preloader::begin_main_read).
+        main_read.begin(g.preloader.get(), g.reads[size_t(i)].texel_bytes() + g.reads[size_t(i)].packed_bytes());
         ReadResult rr = ReadResult::Invalid;
         if (!g.folder) {
             why = "the pack's folder isn't open";
@@ -1059,6 +1077,8 @@ gfx::Texture* acquire(int i, Acquire* result) {
     }
     dev->update_texture(p.tex.get(), 0, texels);
     prepared.reset();  // the copy is done: its buffer goes back to the preloader
+    std::vector<uint8_t>().swap(data);  // and a read here frees its buffer, and its charge goes
+    main_read.end();
     p.device_bytes = dev->texture_memory(p.tex.get());
     g.resident += p.device_bytes;
     p.loads++;
@@ -1148,6 +1168,10 @@ void count(Outcome o, Texture2D* stand_in) {
 }
 
 bool preloading() { return g.preloader != nullptr; }
+
+void preload_test_pause(bool paused) {
+    if (g.preloader) g.preloader->set_test_paused(paused);
+}
 
 void preload_test_delay_ms(int ms) {
     if (g.preloader) g.preloader->set_test_delay_ms(ms);
@@ -1251,6 +1275,11 @@ Snapshot snapshot() {
         s.preload_reclaimed = c.reclaimed;
         s.pool_reuses = c.pool_reuses;
         s.worker_decode_seconds = c.worker_decode_seconds;
+        s.buffers_peak = c.peak_with_main;
+        s.main_yields = c.main_yields;
+        s.main_dropped = c.main_dropped;
+        s.main_drains = c.main_drains;
+        s.pool_resized = c.pool_resized;
     }
     for (const Page& p : g.pages) {
         s.pinned += p.pins > 0;
@@ -1331,7 +1360,9 @@ void log_run_end() {
              "reading, %.0f ms SHA-256, %.0f ms decoding), %llu "
              "failed there, %llu wasted (%s, prepared and not drawn), %llu cancelled or taken over, %llu claimed back by a "
              "draw after a cancel; %llu not queued for the budget's headroom, %llu queued by %llu retries; %llu cancels by "
-             "budget pressure; %llu reads into pooled buffers; at most %s held (cap %s)",
+             "budget pressure; %llu reads into pooled buffers (%llu pooled buffers too big for the room given back); at "
+             "most %s held (cap %s); main-thread reads in the same cap: %llu, %llu of them made room (%llu prepared "
+             "pages dropped, %llu reads waited for, %.0f ms), at most %s held with the loader's",
              (unsigned long long)g.stats.main_loads, g.stats.main_load_seconds * 1000, (unsigned long long)g.stats.preload_hits,
              (unsigned long long)g.stats.preload_waits, c.wait_seconds * 1000, (unsigned long long)g.stats.groups_scheduled,
              (unsigned long long)c.queued, (unsigned long long)c.prepared, c.worker_seconds * 1000,
@@ -1340,7 +1371,10 @@ void log_run_end() {
              (unsigned long long)(c.cancelled + c.taken_over), (unsigned long long)c.reclaimed,
              (unsigned long long)g.stats.preload_skipped, (unsigned long long)g.stats.preload_retried,
              (unsigned long long)g.stats.group_retries, (unsigned long long)g.stats.pressure,
-             (unsigned long long)c.pool_reuses, size_str(double(c.peak_held)).c_str(), size_str(double(g.preload_cap)).c_str());
+             (unsigned long long)c.pool_reuses, (unsigned long long)c.pool_resized, size_str(double(c.peak_held)).c_str(),
+             size_str(double(g.preload_cap)).c_str(), (unsigned long long)c.main_reads, (unsigned long long)c.main_yields,
+             (unsigned long long)c.main_dropped, (unsigned long long)c.main_drains, c.main_drain_seconds * 1000,
+             size_str(double(c.peak_with_main)).c_str());
     }
 }
 

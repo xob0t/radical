@@ -192,7 +192,7 @@ void Preloader::drop(int page) {
 void Preloader::give_back(std::vector<uint8_t>&& buf, size_t charge) {
     c_.held -= charge;
     const size_t capacity = buf.capacity();
-    if (!stop_ && capacity > 0 && pool_.size() < kPoolBuffers && c_.held + capacity <= cap_) {
+    if (!stop_ && capacity > 0 && pool_.size() < kPoolBuffers && c_.held + main_held_ + capacity <= cap_) {
         pool_.push_back(Pooled{std::move(buf), frame_});  // within the capacity reserved: no allocation
         c_.held += capacity;
         c_.pooled += capacity;
@@ -235,13 +235,25 @@ bool Preloader::room_for(size_t need, size_t extra, uint64_t serial, std::vector
         pool_.erase(pool_.begin() + std::ptrdiff_t(best));
         reused = true;
     }
-    // A pooled buffer is charged already; a new one, and the compressed bytes, aren't.
-    const size_t more = (reused ? 0 : need) + extra;
-    while (c_.held + more > cap_) {
+    // A pooled buffer is charged already; a new one, and the compressed bytes, aren't. A main-thread
+    // read in progress is charged beside them (begin_main_read).
+    size_t more = (reused ? 0 : need) + extra;
+    while (c_.held + main_held_ + more > cap_) {
         if (!pool_.empty()) {
             c_.held -= pool_.back().buf.capacity();
             c_.pooled -= pool_.back().buf.capacity();
             pool_.pop_back();
+            continue;
+        }
+        if (reused && reuse.capacity() > need && c_.held - reuse.capacity() + main_held_ + need + extra <= cap_) {
+            // The pooled buffer taken is bigger than the page (up to twice) and leaves no room, where a
+            // new one of the page's size would fit: it goes, before any page is dropped or the worker
+            // waits for room that a buffer of the right size doesn't need.
+            c_.held -= reuse.capacity();
+            release(reuse);
+            reused = false;
+            more = need + extra;
+            c_.pool_resized++;
             continue;
         }
         int oldest = -1;
@@ -263,6 +275,56 @@ bool Preloader::room_for(size_t need, size_t extra, uint64_t serial, std::vector
     }
     if (reused) c_.pool_reuses++;
     return true;
+}
+
+void Preloader::begin_main_read(size_t bytes) {
+    std::unique_lock<std::mutex> lk(mu_);
+    main_held_ = bytes;
+    c_.main_held = bytes;
+    c_.main_reads++;
+    bool yielded = false;
+    // The main read comes first: what the preloader holds gives way until both fit the cap, or
+    // nothing of the preloader's is left (a main read bigger than the cap goes ahead alone).
+    while (c_.held + main_held_ > cap_) {
+        if (!pool_.empty()) {
+            c_.held -= pool_.back().buf.capacity();
+            c_.pooled -= pool_.back().buf.capacity();
+            pool_.pop_back();
+            yielded = true;
+            continue;
+        }
+        int oldest = -1;
+        for (int r : ready_)
+            if (r != claimed_ && (oldest < 0 || slots_[size_t(r)].order < slots_[size_t(oldest)].order)) oldest = r;
+        if (oldest >= 0) {
+            c_.main_dropped++;
+            drop(oldest);
+            yielded = true;
+            continue;
+        }
+        if (working_ >= 0) {
+            // Its buffers are allocated already: wait for the read to end, then drop what it made.
+            const int w = working_;
+            const double t0 = now_seconds();
+            done_cv_.wait(lk, [&] { return working_ != w; });
+            c_.main_drains++;
+            c_.main_drain_seconds += now_seconds() - t0;
+            yielded = true;
+            continue;
+        }
+        break;  // only leases are left (none while the main thread reads), or nothing
+    }
+    if (yielded) c_.main_yields++;
+    c_.peak_with_main = std::max(c_.peak_with_main, c_.held + main_held_);
+}
+
+void Preloader::end_main_read() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        main_held_ = 0;
+        c_.main_held = 0;
+    }
+    work_cv_.notify_one();  // room for the worker's next read
 }
 
 bool Preloader::enqueue(int page, uint64_t serial) {
@@ -400,6 +462,14 @@ Preloader::Counters Preloader::counters() const {
     return c_;
 }
 
+void Preloader::set_test_paused(bool paused) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        test_paused_ = paused;
+    }
+    work_cv_.notify_all();
+}
+
 void Preloader::set_test_delay_ms(int ms) {
     std::lock_guard<std::mutex> lk(mu_);
     test_delay_ms_ = ms;
@@ -419,7 +489,7 @@ void Preloader::run() {
         bool reused = false;
         work_cv_.wait(lk, [&] {
             if (stop_) return true;
-            if (queue_.empty()) return false;
+            if (queue_.empty() || test_paused_) return false;
             const Slot& next = slots_[size_t(queue_.front())];
             return room_for(next.page.texel_bytes(), next.page.packed_bytes(), next.serial, buf, reused);
         });
@@ -440,6 +510,7 @@ void Preloader::run() {
         size_t charge = reused ? buf.capacity() : need;
         c_.held += (reused ? 0 : need) + extra;
         c_.peak_held = std::max(c_.peak_held, c_.held);
+        c_.peak_with_main = std::max(c_.peak_with_main, c_.held + main_held_);
         const int delay = test_delay_ms_;
         void (*hook)(bool) = test_publish_hook_;
         lk.unlock();
@@ -474,6 +545,7 @@ void Preloader::run() {
             c_.held = c_.held - charge + buf.capacity();
             charge = buf.capacity();
             c_.peak_held = std::max(c_.peak_held, c_.held);
+            c_.peak_with_main = std::max(c_.peak_with_main, c_.held + main_held_);
         }
         const bool keep = !stop_ && (!drop_working_ || claimed_ == page);
         if (!ok) {
