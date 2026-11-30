@@ -15,6 +15,7 @@
 #include "render/formats.h"
 #include "render/geometry_pool.h"
 #include "render/material.h"
+#include "render/ring_space.h"
 #include "render/texture_pack.h"
 #include "scripting/icalls.h"
 
@@ -609,26 +610,49 @@ bool same_layout(const Mesh* a, const Mesh* b) {
     return true;
 }
 
+// The batches' vertices and indices: a ring buffer each, written in place (render/ring_space.h).
 struct Ring {
     std::unique_ptr<gfx::Buffer> buf;
-    size_t head = 0;
+    RingSpace space;
 };
-Ring g_ring[2];
+Ring g_ring[2] = {Ring{nullptr, RingSpace(kRingVertexBytes)}, Ring{nullptr, RingSpace(kRingIndexBytes)}};
+
+struct DeviceFences final : RingFences {
+    explicit DeviceFences(gfx::Device* d) : dev(d) {}
+    uint64_t insert() override { return dev->insert_fence(); }
+    bool done(uint64_t fence) override { return dev->fence_done(fence); }
+    bool wait(uint64_t fence) override { return dev->fence_waitable(fence) && dev->wait_fence(fence); }
+    gfx::Device* dev;
+};
 
 // Appends bytes to a ring buffer; returns their offset, or SIZE_MAX if there's no device.
 size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
     gfx::Device* dev = device();
     Ring& r = g_ring[int(kind)];
-    size_t cap = kind == gfx::BufferKind::Vertex ? kRingVertexBytes : kRingIndexBytes;
+    const size_t cap = r.space.capacity();
     if (!dev || bytes > cap) return SIZE_MAX;
-    if (!r.buf) r.buf = dev->create_buffer(kind, cap, nullptr, gfx::BufferUsage::Dynamic);
-    if (!r.buf) return SIZE_MAX;
-    size_t want = (bytes + 15) & ~size_t(15);
-    if (r.head + want > cap) r.head = 0;  // offset 0 starts the buffer over (see write_buffer)
-    size_t off = r.head;
+    DeviceFences fences(dev);
+    const size_t want = (bytes + 15) & ~size_t(15);
+    size_t off = r.buf ? r.space.place(want, fences) : RingSpace::kNoRoom;
+    if (off == RingSpace::kNoRoom) {
+        // A new buffer (the first, or the old one is full of what draws in flight read: the device frees it once they
+        // are done).
+        r.buf = dev->create_buffer(kind, cap, nullptr, gfx::BufferUsage::Static);
+        r.space.reset();
+        if (!r.buf) return SIZE_MAX;
+        off = r.space.place(want, fences);
+        if (off == RingSpace::kNoRoom) return SIZE_MAX;
+    }
     if (!dev->write_buffer(r.buf.get(), off, data, bytes)) return SIZE_MAX;
-    r.head += want;
     return off;
+}
+
+// After the frame's present: the rings' ranges this frame wrote are fenced, and those the GPU is done with are free.
+void rings_end_frame(gfx::Device* dev) {
+    if (!dev) return;
+    DeviceFences fences(dev);
+    for (Ring& r : g_ring)
+        if (r.buf) r.space.end_frame(fences);
 }
 
 // A queued draw as one camera draws it: the queue entry stays as it was queued; a texture pack's
@@ -1413,6 +1437,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     bind_device_target(g_active);
     probe_after_cameras(cams, hooks);
     if (dev) dev->present(player::present_interval());
+    rings_end_frame(dev);
     geometry::end_frame(g_frame);
     // Items for no particular camera live for the frame.
     g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [](const Queued& q) { return q.camera == nullptr; }),

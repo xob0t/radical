@@ -70,6 +70,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/vita_programs.cpp
   runtime/render/properties.cpp
   runtime/render/renderer.cpp
+  runtime/render/ring_space.cpp
   runtime/render/shader.cpp
   runtime/render/texture.cpp
   runtime/bindings/graphics.cpp
