@@ -2,7 +2,7 @@
 
 The Vita can't run T2D's shipped x64 `GameAssembly.dll`, so the Vita build must compile the game's code from IL that Rewind recovers from that binary. The plan's verification step (`docs/plan.md`, "Managed code") builds the same recovered IL for Windows, runs it under Radical with the user's own game data, and compares it with the shipped binary on the same input. Recovery bugs then show up on PC. This page covers the pipeline, the gaps, what the comparison found, and what's left for the Vita.
 
-Measured on 2026-11-29 from main at e5ffd81; the Steam removal (below) on 2026-11-30 from main at 3054922. T2D is Steam build 24040403 (Unity 6000.0.60f1). Rewind is the T2D port's fork at 39afe89 with its 6000.0.60f1 signature library.
+Measured on 2026-11-29 from main at e5ffd81; the Steam removal (below) on 2026-11-30 from main at 3054922; InControl's replacement (below) on 2026-11-30 from main at acc9d44. T2D is Steam build 24040403 (Unity 6000.0.60f1). Rewind is the T2D port's fork at 39afe89 with its 6000.0.60f1 signature library.
 
 ## Steam
 
@@ -18,17 +18,19 @@ Owning the game is still required:
 
 ### Runs on this PC (2026-11-30)
 
-Valve's `steam_api64.dll` is back in the game folder: its Authenticode status is `Valid`, the signer is Valve Corp., and `radical.exe --check-steam-api` passes it. On 2026-11-29 it had been replaced by the RUNE Steam emulator. That copy is still in the folder under another name with its `steam_emu.ini`, and nothing loads either. With that DLL in place:
+Valve's `steam_api64.dll` is back in the game folder: its Authenticode status is `Valid`, the signer is Valve Corp., and `radical.exe --check-steam-api` passes it. On 2026-11-29 it had been replaced by the RUNE Steam emulator. That copy is still in the folder under another name with its `steam_emu.ini`, and nothing loads either. With that DLL in place, and with InControl's replacement (see "InControl"):
 
-- `build.py` without `--rewind-output` passes the ownership check ("Steam build 24040403, with Valve's steam_api64.dll"). Rewind reads exactly the checked `GameAssembly.dll` and `global-metadata.dat`, as its log says. It writes Assembly-CSharp and InControl byte-identical to the port's `work/recover/assemblies`, with the same gap counts, and the built `global-metadata.dat` is identical too.
-- The recovered x64 build runs under Radical (`RADICAL_WINDOW=hidden RADICAL_AUDIO=null RADICAL_FIXED_DT=1`, no `--plugins`) and exits 0. `Main.main()` runs and no SteamManager is made, but **the game never draws or ticks**. Every shot is black: the title at frames 60, 300 and 599, and `t2d-level1-pause.txt` at frames 600, 1500 and 3099. The cause is gap 9 below:
-  - InControl's set-up throws in `UnityMain.OnEnable` (`NativeInputDeviceManager`'s constructor, `__store4(__frame(), 0)`).
-  - So `InputManager` is never set up, and `UnityMain.FixedUpdate` throws a NullReferenceException in `JoinButtonWasPressedOnListener` on every frame: 600 of 600 frames, and 3,100 of 3,100.
-  - This is Rewind's recovered IL. Neither the Steam removal nor this PR's fixes caused it.
-- `run_levels.py make-save --game-assembly ... --il2cpp-data ...` works: the game's own `SaveStats.saveStats` writes the save. Level 0 run the same way exits 0 but never reaches the level: the same two exceptions, 3,526 times in all. The other 18 levels weren't run, because they would all stall the same way.
-- The high-score table and the options menu's achievement list can't be checked until the game draws.
+- `build.py` with no options, straight from the game, passes the ownership check ("Steam build 24040403, with Valve's steam_api64.dll"). Rewind reads exactly the checked `GameAssembly.dll` and `global-metadata.dat`, as its log says. It writes Assembly-CSharp and InControl byte-identical to the port's `work/recover/assemblies`, with the same gap counts. The repair stage builds the replacement InControl, and all 91 of Assembly-CSharp's member references into InControl bind to it. One il2cpp pass compiles everything, and nothing is gated.
+- **The recovered x64 build plays.** It runs under Radical with `RADICAL_WINDOW=hidden RADICAL_AUDIO=null RADICAL_FIXED_DT=1`, no `--plugins`, and every run below exits 0 with no managed exception and no icall stub:
+  - The title, 600 frames: the intro draws at frames 60, 300 and 599. Before, every shot was black and every frame threw.
+  - `t2d-level1-pause.txt`, 3,100 frames: Select Mode, Difficulty, the opening, Desert Town (walking, shooting with Z, jumping), then the pause menu, with Down moving in it.
+  - `run_levels.py make-save` and then `run --play-frames 14400`, both with `--game-assembly ... --il2cpp-data ...`: **all 19 levels** go through the game's own menus (Options, Cheat Menu, Level Training) and play 14,400 frames each. Exceptions, stubs and warnings are 0 in every level. The scripts get as far as `docs/coverage.md` says for the shipped build: the roof's "Jump down" in Desert Town, the Corral's door in the Biker Bar, the helicopter in the Freeway Chase, the laser room in Future War 3. Mesh, Texture2D, RenderTexture and Material counts are those of the shipped build's earlier runs (154,078 / 13 / 4 / 4 in the Biker Bar for both). Frame work p50 is 0.23 to 0.55 ms against about 1.6 ms in `docs/coverage.md`, which may or may not be the absent native InControl and XInput work: the two weren't measured in the same session.
+  - `save_test.py --game-assembly ... --il2cpp-data ...`: PASS. Run A rebinds Melee from V to K in Options → Controls, lowers the music and starts a story. The settings then hold `controllerKeyboard` in InControl's own format (13 actions, 15 bindings, Melee = K alone). Run B loads both files unchanged, draws the slider where A left it, and shows K for Melee in the Controls menu.
+- The options menu lists the game's own **Achievements**, and the **high-score table is local** (Arcade Mode and Infinite Mode, the game's default entries, no "- STEAM" mode). Both follow from `STEAM_BUILD` false.
+- Because of that extra Achievements item, the Options menu has one item more than the shipped Steam build's before Language, the Cheat Menu and Back. `run_levels.py` and `save_test.py` press Down once more for the recovered build (`--game-assembly`). Without that, the first level pass went into the language menu and played in French with no cheats.
+- **Not settled:** the Options and pause menus draw their items over the title (the first items of the Options list sit on the rows of later ones). The shipped build couldn't be run to compare (below), so it isn't known whether the game itself draws them so, or this is a Radical bug or a recovery bug.
 
-The shipped build still needs Steam's client connection (`SteamAPI_Init` failed with `ConnectToGlobalUser failed` on 2026-11-29). It wasn't run again for these runs, and `--ignore-quit` isn't used to get past it (AGENTS.md). The level runs in `docs/coverage.md` weren't repeated.
+The shipped build still needs Steam's client connection. Run again on 2026-11-30 with the Steam client running, it still stops in `UnityMain.Start` (SteamManager made, `m_bInitialized` false), so `Main.main()` never runs. `--ignore-quit` isn't used to get past it (AGENTS.md). So the comparison above is against `docs/coverage.md`'s level runs of the shipped build from 2026-11-29, not a new run.
 
 ## Pipeline
 
@@ -37,7 +39,7 @@ The shipped build still needs Steam's client connection (`SteamAPI_Init` failed 
 | Stage | What it does |
 | --- | --- |
 | `recover` | First the ownership check (see "Steam"): no Valve-signed `steam_api64.dll`, or a different game build, and the stage stops before Rewind reads anything. Then Rewind on the two checked files (`rewind.exe decompile <game>/GameAssembly.dll --metadata <data>/il2cpp_data/Metadata/global-metadata.dat -o work/recovered/rewind --no-source --signatures <port's 60f1 library>`). With `--rewind-output <dir>` it copies an existing output instead and doesn't read the game. That folder may not be in the game install. Only Assembly-CSharp, InControl and the assemblies they reference, transitively (`RecoveredRepairs closure`), are copied, 15 of the port's 44, each resolved inside the folder. The port's `work/recover/assemblies` is that output, made from the same game files, Rewind build and library (`t2d-recover.txt` stamps it). |
-| `repair` | The port's repair engine (`Engine`, `Edit`, `IL`, `Support`, `Expr`, `KnownBits`, `Patterns`) and all of its rules, plus this repo's rules (`tools/recovered/rules`), the platform pass and the shape passes (`tools/recovered/repairs`). They are compiled with the .NET Framework's csc against Cecil 0.10.0-beta6, as the port does. Our driver (`RecoveredRepairs.cs`) runs the engine on Rewind's IL as Rewind wrote it. On Assembly-CSharp it then runs the platform pass, which takes Steamworks out (below). It reads the written assembly back, and that assembly must name Steamworks nowhere. It doesn't run the port's 2018.2 retargeting, its InControl replacement or its fold-back passes: Radical keeps Unity 6's engine and class libraries, and InControl. Steamworks isn't repaired or built. Output: `work/recovered/il`, plus the gap lists. |
+| `repair` | The port's repair engine (`Engine`, `Edit`, `IL`, `Support`, `Expr`, `KnownBits`, `Patterns`) and all of its rules, plus this repo's rules (`tools/recovered/rules`), the platform pass and the shape passes (`tools/recovered/repairs`). They are compiled with the .NET Framework's csc against Cecil 0.10.0-beta6, as the port does. Our driver (`RecoveredRepairs.cs`) runs the engine on Rewind's IL as Rewind wrote it. On Assembly-CSharp it then runs the platform pass, which takes Steamworks out (below). It reads the written assembly back, and that assembly must name Steamworks nowhere. It doesn't run the port's 2018.2 retargeting or its fold-back passes: Radical keeps Unity 6's engine and class libraries. Steamworks isn't repaired or built. InControl isn't repaired either: the stage compiles the replacement (`tools/recovered/incontrol`, see "InControl") into `il/InControl.dll` in its place, then checks that every reference Assembly-CSharp makes into InControl binds to it (`RecoveredRepairs bind`, `bind-InControl.log`). `--incontrol recovered` repairs Rewind's InControl instead, as before. Output: `work/recovered/il`, plus the gap lists. |
 | `link` | UnityLinker 6000.0.60f1 on Assembly-CSharp and InControl as root assemblies. Steamworks.dll is neither a root nor on the search path, so a reference left to it would stop the link. It links against the IL2CPP Windows player's own engine modules (`Variations/il2cpp/Managed`) and `unityaot-win32`, with `--rule-set=Minimal --core-action=link`. Rewind's own mscorlib and engine modules are not used. It keeps 41 assemblies: the set the game ships minus `UnityEngine.dll`, `__Generated.dll` and `Steamworks.dll`. |
 | `il2cpp` | `il2cpp.exe --convert-to-cpp --compile-cpp`, WindowsDesktop x64 or x86, with null checks and array bounds checks on and incremental GC at 3 ms (T2D's settings). It compiles with the installed MSVC 14.44 (VS 2022 Build Tools) through IL2CPP's own Bee build. Release configuration by default, `--config Master` for ReleasePlus (T2D's). If the C++ compiler rejects a method, the stage resolves each error to exactly one managed method (`cpp_errors.py`, below) and gates it, but only if the checked-in `tools/recovered/gate.txt` names it. Then it runs repair, link and il2cpp again. |
 | `package` | `work/recovered-build/<arch>`: `GameAssembly.dll`, the PDB, `baselib.dll` (the player's, byte-identical to the game's), `Data/il2cpp_data/{Metadata,Resources}`, `build-info.json` (hashes, gap counts) and `radical-manifest.txt`. The manifest holds the SHA-256 of the DLL and of its `global-metadata.dat`, and `radical.exe` checks both before loading the DLL. |
@@ -48,6 +50,8 @@ Toolchain choices:
 - **MSVC through IL2CPP's Bee**, not MinGW or clang. libil2cpp's Windows build is Bee's, and Bee drives MSVC. The game itself was built with 14.50, which the port has in `tools/external/msvc-14.50`; for behaviour the installed 14.44 is close enough. `build_sigtest.py`'s `replay_msvc.py` can relink with 14.50 if a byte-level match is ever needed.
 - **Release, not Master.** It's faster to iterate. Master adds LTCG. Neither was compared for behaviour.
 - Bee runs each compile through `cmd /c`, and this machine's AutoRun calls doskey. So il2cpp runs in a folder with a no-op `doskey.cmd`, and `NoDefaultCurrentDirectoryInExePath` is dropped, as the port's `build_sigtest.py` does.
+
+`--incontrol replacement|recovered` (default `replacement`) picks the InControl, and `build-info.json` records which.
 
 Running it uses the new host options (`hosts/pc/main.cpp`), once the installed `steam_api64.dll` is Valve's:
 
@@ -67,11 +71,11 @@ python -I -m unittest discover -s tools/recovered/tests      # the checks below,
 
 Methods with a Rewind marker left after each step. A marker method throws `NotSupportedException` when it reaches the marker. A gated method throws on entry, because its recovered IL doesn't compile.
 
-| Assembly | Rewind | After the port's rules and patterns | Before the Steam removal, markers + gated | Now, markers + gated |
-| --- | ---: | ---: | ---: | ---: |
-| Assembly-CSharp | 163 methods, 1,050 markers | 10 methods, 163 markers | 4 + 2 | 3 (135 markers) + 0 |
-| InControl | 183 methods, 933 markers | 112 methods, 836 markers (patterns only) | 87 (638 markers) + 12 | 87 (638 markers) + 12 |
-| Steamworks | 52 methods, 224 markers | 52 methods, 224 markers | 44 (137 markers) + 2 | not built |
+| Assembly | Rewind | After the port's rules and patterns | Before the Steam removal, markers + gated | After it, markers + gated | Now |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Assembly-CSharp | 163 methods, 1,050 markers | 10 methods, 163 markers | 4 + 2 | 3 (135 markers) + 0 | 3 (135 markers) + 0 |
+| InControl | 183 methods, 933 markers | 112 methods, 836 markers (patterns only) | 87 (638 markers) + 12 | 87 (638 markers) + 12 | replaced; 87 + 12 with `--incontrol recovered` |
+| Steamworks | 52 methods, 224 markers | 52 methods, 224 markers | 44 (137 markers) + 2 | not built | not built |
 
 The port's rules apply to this Rewind output unchanged: 71 rules, 429 sites, no drift errors. The count was 434 before this repo's two Steam rules were retired. Its family patterns finish 86 methods in Assembly-CSharp and 71 in InControl. The port never repaired InControl or Steamworks, because its Vita build replaces both, and Rewind leaves both full of gaps.
 
@@ -97,6 +101,37 @@ What this repo adds:
     - `UnityMouseProvider.Update`: an inlined `Array.Copy`.
     - `InputDeviceProfile.CreateInstanceOfType(string)`: a silent wrong callee.
     - the device managers: six `List<T>.Add` calls.
+
+### InControl
+
+The recovered build doesn't use Rewind's InControl. It links a replacement: `tools/recovered/incontrol` (`InControl.cs`, `Pad.cs`, `Keys.cs`), adapted from the T2D port's `tools/downgrade/compat` (MIT, credited in the files and in `THIRD_PARTY_NOTICES`), which its Vita build runs on the console. It is the subset of InControl the game uses, written over Unity's legacy Input:
+- `InputManager`'s set-up, update and device events;
+- `PlayerActionSet` and `PlayerAction` with InControl's dead zones, thresholds and `WasPressed`/`WasReleased` ticks;
+- device and key bindings, rebinding (`ListenForBindingReplacing` with `BindingListenOptions` and the game's callbacks);
+- binding names (InControl's control and key names, which the game turns into glyphs), device styles;
+- `Save` and `Load`.
+
+The port's version is renamed `T2DCompat.InControl_<Name>` and reached through a rewriter. Here the types keep InControl's own namespace, names and signatures and are built as an assembly named `InControl`, so Assembly-CSharp binds to them as Rewind wrote it, with no rewriting. `RecoveredRepairs bind` (`tools/recovered/repairs/Bind.cs`) checks that during the build: each of the 19 types and 91 members Assembly-CSharp references must resolve by name and full signature, and each override must have a virtual to override. The game reads and writes some of InControl's fields itself, inlined by IL2CPP (`OneAxisInputControl.thisState`, `lastState`, `enabled`, `ownerEnabled`, `lowerDeadZone`, `stateThreshold`), so those are public fields of the same names and types.
+
+Changes from the port's version:
+- **Saved bindings use InControl's own format**: base64 of "BIND", version 2, and each action's name and bindings, read from Rewind's IL of `PlayerActionSet.SaveData`/`LoadData`, `PlayerAction.Save`/`Load`, `KeyCombo` and each binding source's `Save`/`Load`. The port wrote its own text format, so the controller strings in a PC save (`SettingsBlob.controllerKeyboard`, `controllerXB1`, ...) were lost there. Here they load, and a save the recovered build writes loads in the shipped one. Mouse and unknown-device bindings in a save are read, kept and written back, but read no value.
+- A device binding's `Name` is the control's name on the device the action reads, or the control type's name ("Action1") with no device, as in InControl's `DeviceBindingSource`. The game maps both to glyphs.
+- The PS Vita layout is chosen when joystick 1 is "PS Vita", as Radical's Vita names it, or when the platform is PSP2. Radical answers `WindowsPlayer` on every target, and Unity 6 has no PSP2.
+- Each PC trigger reads the larger of its own axis (8 or 9) and its half of the shared axis 2. Radical reads an axis the InputManager doesn't name as 0 where Unity throws, so the port's way of telling the two apart doesn't work here.
+- The pad log is `RADICAL_INCONTROL_LOG=1`.
+
+Why the replacement and not repairs:
+- Rewind's InControl still had 87 methods with markers and 12 that don't compile. They sit on the paths the game runs: `PlayerAction.AddDefaultBinding`, `AddBinding`, `ReplaceBinding`, `ResetBindings`, `InputManager.UpdateActiveDevice` and `AttachDevice`, `SingletonMonoBehavior<T>`, `RingBuffer<T>`, and every device manager (native, XInput, Unity joystick) with their profiles' `Define` methods. Gap 9 was only the first.
+- The shipped build's native path needs `InControlNative.dll`. Radical doesn't implement it: under Radical, the shipped build loads the game's own DLL from its plugins folder. The Vita has no such DLL, so InControl there would need the Unity-joystick manager, whose methods are among the gated ones.
+- Radical's PC pads are XInput pads, which it reports in the layout of Unity's Windows player and names "Controller (Xbox One For Windows)", the layout `Pad.cs` reads. The Vita's pad is joystick 1 in the PSP2 layout, the other layout `Pad.cs` reads. The replacement is proven on the console.
+
+What is lost on PC against the shipped InControl:
+- non-XInput pads through InControl's native HID path (a DualShock over USB with its PlayStation glyphs, for example). Radical doesn't read such pads anyway;
+- per-pad profiles: every PC pad is an Xbox One pad;
+- vibration and light colour, which do nothing;
+- mouse and touch bindings, which the game doesn't use.
+
+`--incontrol recovered` still builds the repaired Rewind InControl, with the rules in `tools/recovered/rules/InControl.cs` and the gate list's 12 InControl entries, for work on it.
 
 ### The platform pass
 
@@ -147,7 +182,7 @@ Unlike the port, the pass doesn't stub `EpicManager`, `GalaxyManager`, `PlayerPr
 
 ### The compile gate
 
-The gate now holds 12 methods. Four left it with the Steam removal: `SteamManager.DownloadTop10`, `SteamManager.DownloadJustMe`, `CallbackDispatcher.RunFrame` and `Callback<T>.OnRunCallback`. The 12 are these:
+With InControl's replacement the default build gates nothing: all 12 entries are InControl's, and apply only with `--incontrol recovered`. The gate holds 12 methods. Four left it with the Steam removal: `SteamManager.DownloadTop10`, `SteamManager.DownloadJustMe`, `CallbackDispatcher.RunFrame` and `Callback<T>.OnRunCallback`. The 12 are these:
 
 - **InControl:**
   - `XInputDeviceManager.Update`, `StopWorker` and `Destroy`;
@@ -175,7 +210,8 @@ How the gate decides:
 
 These are on paths the game runs, so on PC they matter where they didn't for the port:
 
-- **Start-up, every run:** InControl's set-up path, on which the recovered build now stops (below). The keyboard provider's table is repaired.
+With InControl replaced, none. With `--incontrol recovered`:
+- **Start-up, every run:** InControl's set-up path, on which that build stops (gap 9). The keyboard provider's table is repaired.
 - **Every frame, depending on the devices:**
   - `UnityInputDevice.ReadRaw*` (gated), the Unity-joystick path;
   - `XInputDeviceManager.Update` and `GamePad.GetState` (gated), the XInput path;
@@ -225,9 +261,13 @@ Only frames -1 and 0 were compared, through a `--plugins` folder before that was
 | 6 | `InputDeviceProfile.CreateInstanceOfType(string)` | IL2CPP compiles `Type.GetType(string)` into `il2cpp_codegen_get_type`, and Rewind recovered that as a call to the method itself. Silent, no marker | Rewind error | Rule |
 | 7 | `InputDeviceProfile.Define`, `IsHidden` | `this.GetType()` recovered as a virtual `RuntimeFieldInfo.GetParentType(bool)` on an undefined value | Rewind error | Pass |
 | 8 | InControl device managers | `List<T>.Add` shared code (0x180066270) not identified | Rewind gap | Rules |
-| 9 | **Open**: `NativeInputDeviceManager`'s constructor | `__store4(__frame(), 0)`: the stack-built `NativeInputOptions` struct for the `Native.Init` P/Invoke | Rewind gap | Next |
+| 9 | `NativeInputDeviceManager`'s constructor | `__store4(__frame(), 0)`: the stack-built `NativeInputOptions` struct for the `Native.Init` P/Invoke | Rewind gap | InControl replaced (see "InControl"); open with `--incontrol recovered` |
 
 Where the comparison stands:
+
+- On 2026-11-30, with the replacement, `compare.py run --name title --frames 600 --shots 60,300,599` diverges, as expected: in frame -1 at call 3. The shipped build's InControl reads `Application.platform` there, and the replacement reads `Input.GetJoystickNames` first (`Pad.Vita`). The shipped build makes 453 calls in frame -1, the recovered 7: the shipped InControl's start-up (its native manager, profiles and `Application.unityVersion`) isn't in the replacement. Both exit 0 with no exception or stub, but the shipped build then stops in `UnityMain.Start` for Steam and draws nothing, so its three screenshots are missing. Past start-up there is nothing to compare against until the shipped build gets past Steam.
+
+Before the replacement, on 2026-11-29:
 
 - The shipped build makes 453 icalls at start-up. The recovered build matches the first 18 (InControl reading `Application.unityVersion` in `SetupInternal`), then stops at #9. Its InControl set-up throws, and it makes no InControl calls after that.
 - Both builds then logged `SteamAPI_Init() failed` and quit in frame 0. That was before the Steam removal. The recovered build now makes no SteamManager.
@@ -255,14 +295,9 @@ These need a 32-bit host or the Vita to test.
 
 ## Next steps
 
-1. **InControl's set-up (gap 9) first**: until it works, the recovered build never ticks (see "Runs on this PC"). Then repeat the title, `t2d-level1-pause.txt` and `run_levels.py --game-assembly ... --il2cpp-data ...` across the 19 levels. Check that the options menu lists the achievements, the high-score table is local, and an unlock shows the game's banner.
+1. **The menus drawn over their titles** (see "Runs on this PC"): find out whether the shipped build draws the Options and pause menus the same way. That needs either the shipped build past Steam or a reading of the menus' layout code. Also check that an achievement unlock shows the game's banner.
 2. **Compare across the Steam difference.** Make `compare.py` account for the start-up divergence the Steam removal causes on purpose: SteamManager's GameObject and its calls in the shipped trace. One way is to compare from `Main.main()` on. The shipped build also needs Steam's client connection.
-3. **InControl's start-up path:**
-   - `NativeInputDeviceManager`'s constructor (`Native.Init` with its options struct);
-   - then `Update` and the device detection;
-   - then the XInput and Unity-joystick managers.
-
-   Re-run `compare.py` after each fix: the first divergence moves forward.
+3. **InControl:** the replacement makes `compare.py`'s icall traces part in frame -1 (InControl's own start-up calls). To compare past start-up, compare from `Main.main()` on (item 2), or leave out InControl's calls. Only with `--incontrol recovered`: its start-up path (gap 9, `Native.Init` with its options struct), then `Update` and the device detection, then the XInput and Unity-joystick managers.
 4. **Rewind issues to file:**
    - FieldMarshal recovery from the metadata's native sizes;
    - `il2cpp_codegen_get_type` as `Type.GetType`;
@@ -272,6 +307,6 @@ These need a 32-bit host or the Vita to test.
    - `typeof`;
    - kernel32 import calls as `Marshal` methods.
 5. **For the Vita**, this pipeline is the template: the same `repair` output, linked for the Vita's IL2CPP target and compiled with vitasdk GCC. What blocks T2D's code there:
-   - InControl and Steamworks as Rewind leaves them. The Vita plan runs InControl "as shipped", and that needs the repairs above.
+   - Steamworks is out. InControl is the replacement, which reads Radical's Vita pad (joystick 1 "PS Vita", the PSP2 layout) and has run on the console in the port. Not yet run under Radical on the Vita.
    - The x64 artifacts listed above.
    - libil2cpp on vitasdk itself (PR #9).

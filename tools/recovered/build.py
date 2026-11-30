@@ -331,7 +331,7 @@ def build_repairs(p):
     src = [p.repairs_src / f"{n}.cs" for n in ("Engine", "Edit", "IL", "Support", "Expr", "KnownBits", "Patterns")]
     src += sorted((p.repairs_src / "rules").glob("*.cs"))
     src += sorted((HERE / "rules").glob("*.cs"))
-    src += [HERE / "repairs" / n for n in ("RecoveredRepairs.cs", "StructBits.cs", "Typing.cs", "Delegates.cs", "ArrayStores.cs", "Gate.cs", "SteamRefs.cs", "Platform.cs")]
+    src += [HERE / "repairs" / n for n in ("RecoveredRepairs.cs", "StructBits.cs", "Typing.cs", "Delegates.cs", "ArrayStores.cs", "Gate.cs", "SteamRefs.cs", "Platform.cs", "Bind.cs")]
     exe = out / "RecoveredRepairs.exe"
     run([p.csc, "-nologo", "-langversion:5", "-debug:pdbonly", f"-out:{exe}", f"-r:{p.cecil}", *src],
         out=p.root / "repairs-build.log")
@@ -349,13 +349,20 @@ def stage_repair(p, a):
     for f in src.glob("*.dll"):
         shutil.copy2(f, il)
     report = []
+    count = lambda path: [l.split("\t") for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
     for name in GAME_ASSEMBLIES:
         before = p.root / f"gaps-{name}-rewind.txt"
         after = p.root / f"gaps-{name}.txt"
         run([exe, "gaps", src / f"{name}.dll", before], out=p.root / f"gaps-{name}-rewind.log")
+        if name == "InControl" and a.incontrol == "replacement":
+            build_incontrol(p, il / "InControl.dll")
+            b = count(before)
+            line = f"InControl: Rewind {len(b)} gap methods, {sum(int(x[1]) for x in b)} markers; replaced (tools/recovered/incontrol)"
+            report.append(line)
+            log("  " + line)
+            continue
         run([exe, "apply", name, src / f"{name}.dll", il / f"{name}.dll", p.gate], out=p.root / f"repair-{name}.log")
         run([exe, "gaps", il / f"{name}.dll", after], out=p.root / f"gaps-{name}.log")
-        count = lambda path: [l.split("\t") for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
         b, c = count(before), count(after)
         gated = [l[len("GATED "):] for l in (p.root / f"repair-{name}.log").read_text(encoding="utf-8").splitlines() if l.startswith("GATED ")]
         (p.root / f"gated-{name}.txt").write_text("".join(g + "\n" for g in gated), encoding="utf-8")
@@ -364,6 +371,23 @@ def stage_repair(p, a):
         report.append(line)
         log("  " + line)
     (p.root / "gaps-summary.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
+    if a.incontrol == "replacement":
+        # Assembly-CSharp's references into InControl were made against the shipped one: each must bind to the
+        # replacement (name and full signature), or the link would fail or bind wrong.
+        run([exe, "bind", il / "Assembly-CSharp.dll", "InControl", il], out=p.root / "bind-InControl.log")
+        log("  " + (p.root / "bind-InControl.log").read_text(encoding="utf-8").splitlines()[-1])
+
+
+def build_incontrol(p, out):
+    """InControl's replacement (tools/recovered/incontrol, adapted from the T2D port's compat InControl): the
+    subset of InControl the game uses, over Unity's Input, as an assembly named InControl. Compiled with the .NET
+    Framework's csc (C# 5) against the IL2CPP Windows player's engine modules and unityaot-win32, which UnityLinker
+    links it with."""
+    src = sorted((HERE / "incontrol").glob("*.cs"))
+    refs = [p.bcl / "mscorlib.dll", p.bcl / "System.dll", p.bcl / "System.Core.dll", p.bcl / "Facades/netstandard.dll",
+            p.engine_managed / "UnityEngine.CoreModule.dll", p.engine_managed / "UnityEngine.InputLegacyModule.dll"]
+    run([p.csc, "-nologo", "-nostdlib", "-noconfig", "-target:library", "-langversion:5", "-optimize+", "-debug:pdbonly",
+         "-warnaserror+", f"-out:{out}", *[f"-r:{r}" for r in refs], *src], out=p.root / "incontrol-build.log")
 
 
 # --- link -----------------------------------------------------------------------------------------
@@ -458,6 +482,7 @@ def stage_package(p, a):
         "config": a.config,
         "GameAssembly.dll": sha256(dst / "GameAssembly.dll"),
         "global-metadata.dat": sha256(data / "Metadata" / "global-metadata.dat"),
+        "incontrol": a.incontrol,
         "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines() if (p.root / "gaps-summary.txt").is_file() else [],
     }
     (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
@@ -475,6 +500,8 @@ def main():
     ap.add_argument("--port", default=str(default_port()))
     ap.add_argument("--unity")
     ap.add_argument("--game", default=str(STEAM_GAME))
+    ap.add_argument("--incontrol", choices=["replacement", "recovered"], default="replacement",
+                    help="InControl: the replacement over Unity's Input (tools/recovered/incontrol, the default), or Rewind's, repaired")
     ap.add_argument("--rewind-output", help="use this Rewind output (an assemblies folder) instead of running Rewind")
     a = ap.parse_args()
     stages = a.stages or STAGES
