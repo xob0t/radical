@@ -49,6 +49,15 @@ struct Reader {
     }
 };
 
+bool valid_group_name(const std::string& s) {
+    if (s.empty() || s.size() > 64) return false;
+    for (char c : s)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' ||
+              c == ',' || c == '+' || c == '-'))
+            return false;
+    return true;
+}
+
 bool valid_name(const std::string& s, bool file) {
     if (s.empty() || s.size() > 64 || (file && s[0] == '.')) return false;
     for (char c : s)
@@ -79,8 +88,14 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
     if (!r.take(magic, 8) || std::memcmp(magic, "RDTXPACK", 8) != 0) return fail(why, "not a texture pack manifest");
     const uint32_t version = r.u32(), nsources = r.u32(), npages = r.u32(), npasses = r.u32(), flags = r.u32();
     if (r.bad) return fail(why, "truncated header");
-    if (version != kManifestVersion) return fail(why, "version " + std::to_string(version) + ", not " + std::to_string(kManifestVersion));
+    if (version < kOldestManifestVersion || version > kManifestVersion)
+        return fail(why, "version " + std::to_string(version) + ", not " + std::to_string(kOldestManifestVersion) + " to " +
+                             std::to_string(kManifestVersion));
+    const uint32_t ngroups = version >= 4 ? r.u32() : 0;
+    if (r.bad) return fail(why, "truncated header");
+    out.version = version;
     if (flags != 0) return fail(why, "unknown flags");
+    if (ngroups > kMaxGroups) return fail(why, std::to_string(ngroups) + " groups: more than " + std::to_string(kMaxGroups));
     if (npages > kMaxPages) return fail(why, std::to_string(npages) + " pages: more than " + std::to_string(kMaxPages));
     if (nsources > kMaxSources) return fail(why, std::to_string(nsources) + " sources: more than " + std::to_string(kMaxSources));
     if (npasses > kMaxPasses) return fail(why, std::to_string(npasses) + " passes: more than " + std::to_string(kMaxPasses));
@@ -185,6 +200,29 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
             cells(f.y - f.border, f.y + f.h + f.border, src.height, cy0, cy1);
             out.index_entries += uint64_t(cx1 - cx0 + 1) * uint64_t(cy1 - cy0 + 1);
             if (out.index_entries > kMaxIndexEntries) return fail(why, fat + ": the frame index would be too big (entries)");
+        }
+    }
+    // The smallest group record is 2 + 1 + 4 + 2 bytes.
+    if (ngroups > r.left() / 9) return fail(why, std::to_string(ngroups) + " groups don't fit the file");
+    out.groups.resize(ngroups);
+    uint64_t group_entries = 0;
+    for (uint32_t i = 0; i < ngroups; i++) {
+        ManifestGroup& gr = out.groups[i];
+        const std::string at = "group " + std::to_string(i);
+        if (!r.name(r.u16(), gr.name)) return fail(why, at + ": bad name length");
+        if (!valid_group_name(gr.name)) return fail(why, at + ": bad name");
+        const uint32_t n = r.u32();
+        if (r.bad) return fail(why, "truncated group records");
+        if (n == 0) return fail(why, at + ": no pages");
+        if (n > npages) return fail(why, at + ": " + std::to_string(n) + " pages, more than the pack's");
+        group_entries += n;
+        if (group_entries > kMaxGroupEntries) return fail(why, at + ": more than " + std::to_string(kMaxGroupEntries) + " group entries in all");
+        if (n > r.left() / 2) return fail(why, at + ": " + std::to_string(n) + " pages don't fit the file");
+        gr.pages.resize(n);
+        for (uint32_t k = 0; k < n; k++) {
+            gr.pages[k] = r.u16();
+            if (gr.pages[k] >= npages) return fail(why, at + ": no page " + std::to_string(gr.pages[k]));
+            if (k > 0 && gr.pages[k] <= gr.pages[k - 1]) return fail(why, at + ": pages not strictly increasing");
         }
     }
     if (r.bad) return fail(why, "truncated");

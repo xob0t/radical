@@ -3,7 +3,8 @@
 // the damage the parser must refuse before it allocates for it (truncation, counts the file can't
 // hold or the caps refuse, an index too big, zero sizes, sides that aren't powers of two or over
 // the caps, bad names, frames outside their source or bigger than their page, pass declarations
-// that don't make sense, trailing bytes, duplicate sources, format 2), page files that aren't
+// that don't make sense, page groups that don't, trailing bytes, duplicate sources, format 2), format
+// 3 read as a pack with no groups, page files that aren't
 // regular files right in the pack's folder, the folder pinned while open, and a read whose buffer
 // can't be allocated.
 #include <cstdio>
@@ -41,8 +42,15 @@ struct Frame {
 };
 
 struct Builder {
-    std::vector<uint8_t> pages, passes, sources;
-    uint32_t npages = 0, npasses = 0, nsources = 0;
+    std::vector<uint8_t> pages, passes, sources, groups;
+    uint32_t npages = 0, npasses = 0, nsources = 0, ngroups = 0;
+    void group(const std::string& name, const std::vector<int>& members, int count = -1) {
+        put(groups, name.size(), 2);
+        groups.insert(groups.end(), name.begin(), name.end());
+        put(groups, uint32_t(count < 0 ? int(members.size()) : count), 4);
+        for (int p : members) put(groups, uint32_t(p), 2);
+        ngroups++;
+    }
     void page(const std::string& name, int w, int h, int fmt, uint32_t bytes) {
         put(pages, name.size(), 2);
         pages.insert(pages.end(), name.begin(), name.end());
@@ -93,9 +101,11 @@ struct Builder {
         put(o, npages, 4);
         put(o, npasses, 4);
         put(o, 0, 4);
+        if (version >= 4) put(o, ngroups, 4);
         o.insert(o.end(), pages.begin(), pages.end());
         o.insert(o.end(), passes.begin(), passes.end());
         o.insert(o.end(), sources.begin(), sources.end());
+        if (version >= 4) o.insert(o.end(), groups.begin(), groups.end());
         return o;
     }
 };
@@ -108,6 +118,8 @@ Builder good() {
     b.pass(3, 4, kSamplesUV0 | kZeroIndependent, 15, "_Color");
     b.source(1234, 1, 64, 64, {{2, 3, 10, 7, 0, 1}, {40, 40, 8, 6, 1, 2}});
     b.source(99, 2, 128, 32, {{0, 0, 16, 8, 1, 0}}, kEdgeClamp);
+    b.group("scenes:1,2", {0, 1});
+    b.group("lang-JP", {1});
     return b;
 }
 
@@ -241,8 +253,59 @@ int main() {
                    m.passes.size() == 2 && m.passes[1].zero_property == "_Color" && m.passes[1].mask == 15 &&
                    m.passes[0].kind == kSamplesUV0 && m.index_cells == 1 + 2 && m.index_entries == 3 &&
                    m.passes[0].gxm_declared() && m.passes[0].gxm_vs_sha256[0] == 5 && m.passes[0].gxm_ps_sha256[0] == 6 &&
-                   !m.passes[1].gxm_declared(),
+                   !m.passes[1].gxm_declared() && m.version == 4 && m.groups.size() == 2 && m.groups[0].name == "scenes:1,2" &&
+                   m.groups[0].pages.size() == 2 && m.groups[0].pages[1] == 1 && m.groups[1].pages.size() == 1,
                "parses a well-formed manifest" + (ok ? std::string() : " (" + why + ")"));
+    }
+    // Format 3: the same records without groups, read as a pack with none.
+    {
+        std::vector<uint8_t> data = good().bytes(3);
+        Manifest m;
+        std::string why;
+        bool ok = parse_manifest(data.data(), data.size(), m, why);
+        expect(ok && m.version == 3 && m.groups.empty() && m.pages.size() == 2 && m.sources.size() == 2,
+               "parses format 3 as a pack with no groups" + (ok ? std::string() : " (" + why + ")"));
+        Builder b = good();
+        b.ngroups = 0;
+        b.groups.clear();
+        data = b.bytes();
+        ok = parse_manifest(data.data(), data.size(), m, why);
+        expect(ok && m.version == 4 && m.groups.empty(), "parses format 4 with no groups");
+    }
+    // Groups.
+    {
+        Builder b = good();
+        b.group("x", {2});
+        refuses("a group naming a page that isn't there", b.bytes(), "no page");
+        Builder c = good();
+        c.group("x", {1, 0});
+        refuses("a group whose pages aren't increasing", c.bytes(), "increasing");
+        Builder d = good();
+        d.group("x", {1, 1});
+        refuses("a group naming a page twice", d.bytes(), "increasing");
+        Builder e = good();
+        e.group("x", {});
+        refuses("an empty group", e.bytes(), "no pages");
+        Builder f = good();
+        f.group("a b", {0});
+        refuses("a group name that isn't one", f.bytes(), "bad name");
+        Builder g = good();
+        g.group("", {0});
+        refuses("a group with no name", g.bytes(), "name");
+        Builder h = good();
+        h.group("x", {0}, 3);
+        refuses("a group of more pages than the pack has", h.bytes(), "more than the pack's");
+        Builder k = good();
+        k.group("x", {0, 1}, 2);
+        std::vector<uint8_t> cut = k.bytes();
+        cut.resize(cut.size() - 1);
+        refuses("a group cut short", cut);
+        std::vector<uint8_t> many = good().bytes();
+        many[28] = 0xff;
+        many[29] = 0xff;  // 65535 groups of at least 9 bytes
+        refuses("a group count the file can't hold", many, "don't fit");
+        many[30] = 1;
+        refuses("a group count over the cap", many, "more than");
     }
     // Damage.
     {
@@ -255,6 +318,7 @@ int main() {
         extra.push_back(0);
         refuses("a byte after the last record", extra);
         refuses("format 1", good().bytes(1));
+        refuses("format 5", good().bytes(5), "version");
         refuses("format 2 (passes without Cg digests, and the weaker kSamplesUV0)", good().bytes(2), "version");
         std::vector<uint8_t> magic = data;
         magic[0] = 'X';

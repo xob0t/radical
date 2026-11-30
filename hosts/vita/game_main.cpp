@@ -22,13 +22,15 @@
 //                             texture_reserve, with the pages in CDRAM only (see open_texture_pack)
 //     texture_reserve <MiB>   what the auto budget leaves for the game's other textures and render targets, 0 to 4095
 //                             (default 16, and then a budget of at least 4 MiB; one given is kept whole)
+//     texture_preload <MiB>   the C heap the pack's worker may hold for pages it reads ahead, 0 to 4095 (default 32;
+//                             0: no loading ahead; render/texture_pack.h). A manifest without page groups reads none.
 //     frames <N>              stop after N frames; 0 (the default) runs until the game quits
 //   ux0:data/radical-game/<ID>/run.txt   optional, read after it, for test runs (tools/recovered/vita_emu.sh writes
 //                             it): the same keys, plus
 //     env NAME=VALUE          set before the engine starts: RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
 //                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables. RADICAL_TEXTURE_PACK,
-//                             RADICAL_TEXTURE_PACK_SHA256, RADICAL_TEXTURE_BUDGET and RADICAL_TEXTURE_RESERVE, when set,
-//                             win over the four keys.
+//                             RADICAL_TEXTURE_PACK_SHA256, RADICAL_TEXTURE_BUDGET, RADICAL_TEXTURE_RESERVE and
+//                             RADICAL_TEXTURE_PRELOAD, when set, win over the five keys.
 //
 // Output, in ux0:data/radical-game/<ID>/: radical.log, icall-report.txt, frames.tsv (one row a frame: work time,
 // draws, the texture pack's residency, loads and evictions, and the Vita's heaps; player/stats.h), and the
@@ -106,6 +108,7 @@ struct Config {
     std::string texture_pack_sha256;
     std::string texture_budget = "auto";
     std::string texture_reserve;  // "": the default (texture_budget::kDefaultReserveMiB)
+    std::string texture_preload;  // "": the default (texture_pack::kDefaultPreloadBytes)
     int frames = 0;
     std::vector<std::string> env;
 };
@@ -140,6 +143,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "texture_pack_sha256") c.texture_pack_sha256 = value;
         else if (key == "texture_budget") c.texture_budget = value;
         else if (key == "texture_reserve") c.texture_reserve = value;
+        else if (key == "texture_preload") c.texture_preload = value;
         else if (key == "frames") c.frames = std::atoi(value.c_str());
         else if (key == "env") c.env.push_back(value);
         else sceClibPrintf("radical_vita_game: %s: unknown key '%s'\n", path, key.c_str());
@@ -232,6 +236,8 @@ bool open_texture_pack() {
     if (const char* e = std::getenv("RADICAL_TEXTURE_PACK_SHA256")) digest = e;
     if (const char* e = std::getenv("RADICAL_TEXTURE_BUDGET")) budget = e;
     if (const char* e = std::getenv("RADICAL_TEXTURE_RESERVE")) reserve = e;
+    std::string preload = g_config.texture_preload;
+    if (const char* e = std::getenv("RADICAL_TEXTURE_PRELOAD")) preload = e;
     if (manifest.empty() || manifest == "none") {
         RLOG("host", "no texture pack (%s): sources the game decodes are decoded whole", manifest.empty() ? "none named" : where);
         return true;
@@ -253,6 +259,11 @@ bool open_texture_pack() {
     }
     if (reserve_given && !tb::parse_mib(reserve, max, reserve_mib, why)) {
         RERROR("host", "texture_reserve: %s; expected a whole number of MiB, 0 to %llu", why.c_str(), (unsigned long long)max);
+        return false;
+    }
+    uint64_t preload_mib = uint64_t(render::texture_pack::kDefaultPreloadBytes >> 20);
+    if (!preload.empty() && !tb::parse_mib(preload, max, preload_mib, why)) {
+        RERROR("host", "texture_preload: %s; expected a whole number of MiB, 0 to %llu", why.c_str(), (unsigned long long)max);
         return false;
     }
     if (!automatic && reserve_given) RWARN("host", "texture_reserve is for the auto budget: texture_budget %s ignores it", budget.c_str());
@@ -290,6 +301,7 @@ bool open_texture_pack() {
     render::texture_pack::OpenOptions options;
     options.pages_fast_memory_only = automatic;
     options.manifest_sha256 = digest;
+    options.preload_bytes = size_t(preload_mib << 20);
     double t0 = platform::now();
     if (!render::texture_pack::open(manifest, size_t(bytes), options)) {
         RERROR("host", "texture pack %s can't be opened (stage it with the game port's tool, or set texture_pack none)",

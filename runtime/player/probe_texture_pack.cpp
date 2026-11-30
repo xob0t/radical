@@ -181,8 +181,11 @@ enum class PackKind { Good, Damaged, Undeclared, OtherCg };
 
 // The sources, their pages and a manifest in `dir`. Damaged: source 0's page 0 gets a flipped byte
 // and its page 1 isn't written. Undeclared: no pass declarations. OtherCg: the declarations name the
-// game's programs, but Cg programs other than the ones GXM runs for them.
-bool write_pack(const std::string& dir, PackKind kind) {
+// game's programs, but Cg programs other than the ones GXM runs for them. groups: the manifest names
+// one page group per source ("src<k>": its three pages), so drawing from one of a source's pages
+// reads the other two ahead; without, it names none (and nothing is read ahead). version: the format
+// written (3 has no group count).
+bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint32_t version = tp::kManifestVersion) {
     RADICAL_MKDIR(dir.c_str());
     for (int s = 0; s < kSources; s++) {
         std::vector<uint8_t>& rgba = g_synth.rgba[s];
@@ -268,14 +271,23 @@ bool write_pack(const std::string& dir, PackKind kind) {
         }
     }
     std::vector<uint8_t> man = {'R', 'D', 'T', 'X', 'P', 'A', 'C', 'K'};
-    put(man, tp::kManifestVersion, 4);
+    put(man, version, 4);
     put(man, kSources, 4);
     put(man, kSources * kPagesPerSource, 4);
     put(man, npasses, 4);
     put(man, 0, 4);
+    if (version >= 4) put(man, groups ? kSources : 0, 4);
     man.insert(man.end(), pages.begin(), pages.end());
     man.insert(man.end(), passes.begin(), passes.end());
     man.insert(man.end(), sources.begin(), sources.end());
+    if (groups && version >= 4)
+        for (int s = 0; s < kSources; s++) {
+            const std::string name = "src" + std::to_string(s);
+            put(man, name.size(), 2);
+            man.insert(man.end(), name.begin(), name.end());
+            put(man, kPagesPerSource, 4);
+            for (int p = 0; p < kPagesPerSource; p++) put(man, s * kPagesPerSource + p, 2);
+        }
     return write_file(dir + "/manifest.bin", man);
 }
 
@@ -1290,6 +1302,7 @@ bool write_cap_manifest(const std::string& path, int source_side, int page_side)
     put(man, 1, 4);
     put(man, 0, 4);
     put(man, 0, 4);
+    put(man, 0, 4);  // groups
     const std::string name = "big.bin";
     put(man, name.size(), 2);
     man.insert(man.end(), name.begin(), name.end());
@@ -1417,6 +1430,136 @@ void case_pinned(const std::string& root) {
 
 }  // namespace
 
+// Loading ahead (texture_pack_preload.h): the pack names a group per source; a draw from one of a
+// source's pages has the worker read the other two, and their draws upload what it prepared.
+// Draws are made one frame at a time (a trim between them, as the player's frame end), and each is
+// compared with the decoded source.
+void case_preload(const std::string& root) {
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    const std::string grouped = root + "/grouped", damaged = root + "/grouped-damaged", v3 = root + "/format3";
+    if (!write_pack(grouped, PackKind::Good, true) || !write_pack(damaged, PackKind::Damaged, true) ||
+        !write_pack(v3, PackKind::Good, false, 3)) {
+        check(false, "preload: the grouped packs are written");
+        return;
+    }
+    // Frames 0, 2 and 4 are on source k's pages 0, 1 and 2. Frame 4 has no border: its quad is
+    // inset by half a texel, so point sampling stays inside it and the draw goes to its page.
+    auto draw_frame = [&](Owned& own, int k, int f, const std::string& what) {
+        Texture2D *s = stand_in(own, k, 0), *r = decoded(own, k, 0);
+        const FrameAt& fr = kFrames[f];
+        Mesh* q = fr.border ? frame_quad(own, f, 3, 3)
+                            : quad(own, 3, 3, float(fr.w - 1), float(fr.h - 1), fr.x + 0.5, fr.x + fr.w - 0.5, fr.y + 0.5,
+                                   fr.y + fr.h - 0.5);
+        const uint64_t red = redirected();
+        const auto got = draw_now({{q, material(own, s)}});
+        const bool to_page = redirected() == red + 1;
+        expect_same("preload: " + what, got, draw_now({{q, material(own, r)}}));
+        tp::trim();
+        return to_page;
+    };
+    // The group's other pages are read on the worker, and their draws are hits.
+    if (tp::open(grouped + "/manifest.bin", tp::kNoBudget)) {
+        Owned own;
+        const bool first = draw_frame(own, 0, 0, "a draw from source 0's page 0");
+        const bool settled = tp::preload_settle(5);
+        const tp::Snapshot a = tp::snapshot();
+        const bool p1 = draw_frame(own, 0, 2, "a draw from page 1, prepared ahead");
+        const bool p2 = draw_frame(own, 0, 4, "a draw from page 2, prepared ahead");
+        draw_frame(own, 0, 0, "page 0 again");
+        const tp::Snapshot b = tp::snapshot();
+        check(tp::preloading() && first && settled && a.preload_queued == 2 && a.preloaded == 2 && a.main_loads == 1,
+              "preload: the first draw from the group read its page on the main thread (" + z(a.main_loads) + ") and queued "
+              "the other two (" + z(a.preload_queued) + "), which the worker read and checked (" + z(a.preloaded) + ")");
+        check(p1 && p2 && b.preload_hits == 2 && b.main_loads == 1 && b.loads == 3 && b.preload_queued == 2 && b.bad == 0,
+              "preload: their draws went to their pages from what was prepared (" + z(b.preload_hits) + " hits, " +
+                  z(b.main_loads) + " main-thread load, " + z(b.loads) + " loads); the group isn't queued again (" +
+                  z(b.preload_queued) + " queued)");
+        tp::log_run_end();
+    } else {
+        check(false, "preload: the grouped pack opens");
+    }
+    // Damage the worker finds is never used: the main thread reads the page itself and refuses it.
+    if (tp::open(damaged + "/manifest.bin", tp::kNoBudget)) {
+        Owned own;
+        draw_frame(own, 0, 4, "a draw from source 0's page 2 (its group's pages 0 and 1 are damaged and missing)");
+        tp::preload_settle(5);
+        const tp::Snapshot a = tp::snapshot();
+        draw_frame(own, 0, 0, "a draw from the damaged page");
+        const tp::Snapshot b = tp::snapshot();
+        check(a.preload_queued == 2 && a.preload_failed == 2 && b.preload_hits == 0 && tp::page_state(0).bad &&
+                  b.outcomes[int(tp::Outcome::DecodedPage)] >= 1,
+              "preload: the worker's reads of the damaged and the missing page failed (" + z(a.preload_failed) + "), nothing it "
+              "read was used (" + z(b.preload_hits) + " hits), and the main thread refused the damaged page and decoded");
+        tp::log_run_end();
+    }
+    // The budget's headroom: only pages that fit it without evicting are queued.
+    {
+        const size_t big = page_bytes_here(32), small = page_bytes_here(16);
+        if (tp::open(grouped + "/manifest.bin", big)) {
+            Owned own;
+            draw_frame(own, 0, 0, "page 0 under a one-page budget");
+            tp::preload_settle(5);
+            const tp::Snapshot a = tp::snapshot();
+            check(a.preload_queued == 0 && a.preload_skipped == 2 && a.evictions == 0,
+                  "preload: under a one-page budget the group's other pages aren't queued (" + z(a.preload_skipped) +
+                      " past the headroom, " + z(a.preload_queued) + " queued, " + z(a.evictions) + " evictions)");
+            tp::log_run_end();
+        }
+        if (tp::open(grouped + "/manifest.bin", big + small)) {
+            Owned own;
+            draw_frame(own, 0, 0, "page 0 under a budget with room for one more 16x16 page");
+            tp::preload_settle(5);
+            const tp::Snapshot a = tp::snapshot();
+            check(a.preload_queued == 1 && a.preload_skipped == 1 && a.preloaded == 1,
+                  "preload: with room for one more page, one is queued (" + z(a.preload_queued) + ") and one isn't (" +
+                      z(a.preload_skipped) + ")");
+            // Source 1's page 0 needs room: the load evicts, which is budget pressure, and what was
+            // prepared is dropped.
+            draw_frame(own, 1, 0, "source 1's page 0, which has to evict");
+            const tp::Snapshot b = tp::snapshot();
+            check(b.preload_pressure >= 1 && b.preload_wasted >= 1 && b.evictions >= 1 && b.resident <= big + small,
+                  "preload: a load that evicts cancels the queue and drops what was prepared (" + z(b.preload_pressure) +
+                      " pressure, " + z(b.preload_wasted) + " wasted, " + z(b.evictions) + " evictions, " + z(b.resident) +
+                      " bytes resident of " + z(big + small) + ")");
+            const uint64_t main_before = b.main_loads;
+            const bool p1 = draw_frame(own, 0, 2, "source 0's page 1 after its prepared bytes were dropped");
+            const tp::Snapshot c = tp::snapshot();
+            check(p1 && c.main_loads == main_before + 1 && c.preload_hits == 0,
+                  "preload: ... it is read on the main thread (" + z(c.main_loads - main_before) + "), not from what was dropped");
+            tp::log_run_end();
+        }
+    }
+    // Turned off, and a format 3 manifest (no groups): every page is read at its draw.
+    {
+        tp::OpenOptions off;
+        off.preload_bytes = 0;
+        for (int which = 0; which < 2; which++) {
+            const std::string path = (which == 0 ? grouped : v3) + "/manifest.bin";
+            if (!tp::open(path, tp::kNoBudget, which == 0 ? off : tp::OpenOptions())) {
+                check(false, "preload: " + std::string(which == 0 ? "the grouped pack" : "the format 3 pack") + " opens");
+                continue;
+            }
+            Owned own;
+            draw_frame(own, 0, 0, which == 0 ? "page 0, loading ahead off" : "page 0 from a format 3 pack");
+            draw_frame(own, 0, 2, which == 0 ? "page 1, loading ahead off" : "page 1 from a format 3 pack");
+            const tp::Snapshot a = tp::snapshot();
+            check(!tp::preloading() && a.preload_queued == 0 && a.main_loads == 2 && a.preload_hits == 0,
+                  std::string("preload: ") + (which == 0 ? "with preload_bytes 0" : "a format 3 manifest opens, and") +
+                      " nothing is read ahead (" + z(a.main_loads) + " main-thread loads)");
+            tp::log_run_end();
+        }
+    }
+    // Closing the pack while the worker has work: it stops and the pack closes.
+    if (tp::open(grouped + "/manifest.bin", tp::kNoBudget)) {
+        Owned own;
+        Texture2D* s = stand_in(own, 2, 0);
+        Mesh* q = frame_quad(own, 0, 3, 3);
+        draw_now({{q, material(own, s)}});
+        tp::close();
+        check(!tp::active() && !tp::preloading(), "preload: the pack closes with the worker's work queued");
+    }
+}
+
 void texture_pack_synthetic(const std::string& dir_in, const std::string& cases, const ProbeCheck& check_fn, const ProbeInfo& info_fn) {
     g_check = check_fn;
     g_info = info_fn;
@@ -1503,6 +1646,7 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
         tp::log_run_end();
     }
     if (want("digest")) case_digest(dir);
+    if (want("preload")) case_preload(dir_in);
     if (want("reclaim")) {
         case_reclaim(dir);
         tp::log_run_end();
