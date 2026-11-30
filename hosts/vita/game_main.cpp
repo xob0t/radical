@@ -27,6 +27,9 @@
 //     frames <N>              stop after N frames; 0 (the default) runs until the game quits
 //   ux0:data/radical-game/<ID>/run.txt   optional, read after it, for test runs (tools/recovered/vita_emu.sh writes
 //                             it): the same keys, plus
+//     clear_saves 1           empty the game's save folder (ux0:data/radical/<product>, as resolved below) before the
+//                             game starts; only that folder, never another game's (tools/vita-console/run.py
+//                             --clear-saves). It logs "saves cleared: <folder> ..." or fails the run.
 //     env NAME=VALUE          set before the engine starts: RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
 //                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables. RADICAL_TEXTURE_PACK,
 //                             RADICAL_TEXTURE_PACK_SHA256, RADICAL_TEXTURE_BUDGET, RADICAL_TEXTURE_RESERVE and
@@ -42,6 +45,8 @@
 // (il2cpp-vita/gc/vita_platform.inc), the program's only one, so the collector can stop it.
 #include <malloc.h>
 #include <pthread.h>
+#include <psp2/io/dirent.h>
+#include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
@@ -110,6 +115,7 @@ struct Config {
     std::string texture_reserve;  // "": the default (texture_budget::kDefaultReserveMiB)
     std::string texture_preload;  // "": the default (texture_pack::kDefaultPreloadBytes)
     int frames = 0;
+    bool clear_saves = false;
     std::vector<std::string> env;
 };
 
@@ -145,6 +151,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "texture_reserve") c.texture_reserve = value;
         else if (key == "texture_preload") c.texture_preload = value;
         else if (key == "frames") c.frames = std::atoi(value.c_str());
+        else if (key == "clear_saves") c.clear_saves = value == "1";
         else if (key == "env") c.env.push_back(value);
         else sceClibPrintf("radical_vita_game: %s: unknown key '%s'\n", path, key.c_str());
     }
@@ -176,6 +183,40 @@ bool dir_exists(const std::string& path) {
 }
 
 double mib(double b) { return b / 1048576.0; }
+
+// Removes everything inside dir (not dir itself), counting files and folders. Returns the first error (< 0), or 0.
+int remove_contents(const std::string& dir, unsigned& files, unsigned& dirs) {
+    SceUID d = sceIoDopen(dir.c_str());
+    if (d < 0) return d;
+    std::vector<std::pair<std::string, bool>> entries;
+    SceIoDirent e;
+    for (;;) {
+        std::memset(&e, 0, sizeof e);
+        int r = sceIoDread(d, &e);
+        if (r < 0) {
+            sceIoDclose(d);
+            return r;
+        }
+        if (r == 0) break;
+        if (!std::strcmp(e.d_name, ".") || !std::strcmp(e.d_name, "..")) continue;
+        entries.emplace_back(e.d_name, SCE_S_ISDIR(e.d_stat.st_mode));
+    }
+    sceIoDclose(d);
+    for (const auto& [name, is_dir] : entries) {
+        const std::string p = dir + "/" + name;
+        int r = 0;
+        if (is_dir) {
+            r = remove_contents(p, files, dirs);
+            if (r >= 0) r = sceIoRmdir(p.c_str());
+            if (r >= 0) dirs++;
+        } else {
+            r = sceIoRemove(p.c_str());
+            if (r >= 0) files++;
+        }
+        if (r < 0) return r;
+    }
+    return 0;
+}
 
 // The Vita's own memory figures, beside the engine's per-frame stats (player/stats.cpp).
 void log_memory(const char* when) {
@@ -401,6 +442,16 @@ int run_game() {
     const std::string product = safe_component(settings.product_name.empty() ? g_config.title_id : settings.product_name);
     const std::string persistent = base + "/" + product;
     platform::make_dir(base);
+    if (g_config.clear_saves) {
+        // run.txt's clear_saves: this game's folder only. safe_component makes product one name, never "." or "..".
+        unsigned files = 0, dirs = 0;
+        const int r = dir_exists(persistent) ? remove_contents(persistent, files, dirs) : 0;
+        if (r < 0) {
+            RERROR("host", "clear_saves: removing what is in %s failed (0x%08X)", persistent.c_str(), unsigned(r));
+            return 1;
+        }
+        RLOG("host", "saves cleared: %s (%u files, %u folders removed)", persistent.c_str(), files, dirs);
+    }
     platform::make_dir(persistent);
     platform::make_dir(persistent + "/temp");
     // Device paths ("ux0:..."), as Unity's Vita player gives them. The class libraries treat them as relative, and the

@@ -6,19 +6,26 @@ tools/recovered/vita_emu.sh (a game) and tools/vita-engine/emu.sh (the engine pr
     python -I tools/vita-console/run.py --host <ip> probes --vpk <file> --out <dir> [--seconds S] [--keep-cache]
         [--texture-pack <console manifest path> --texture-pack-sha256 <hex>] [--no-install]
 
-The host is given, with no default, and the run must be inside the console's lock (rubinite-vita's
-`lock.py run vita-device ...`; tools/vita-console/device.py checks it). Publishing staged data takes the same lock,
-so nothing a run reads changes under it.
+The host is given, with no default, and must be a console Radical's tools drive (192.168.1.139), and the run must be
+inside that console's own lock (rubinite-vita's `lock.py run vita-device ...`, started with device.wrapper_env(host);
+tools/vita-console/device.py checks the receipt before every connection). Publishing staged data takes the same lock,
+so nothing a run reads changes under it. Before anything else a run settles what earlier runs and stagings left
+(device.settle_runs, device.reconcile). It writes a run marker for the title before it launches it, and removes it
+only once the title is seen quit, also when the run fails or its connection breaks; a marker left blocks publishing
+until it is settled.
 
 game: the VPK's title (param.sfo) and data folder (radical-game.txt) are read; the data must be staged there
 (<data>/globalgamemanagers). The VPK is installed with vitacompanion, ux0:data/radical-game/<title>/ is emptied (but
-its shader-cache with --keep-cache), run.txt is written (frames, env lines, RADICAL_RUN_ID, the input script) and the
-title launched. If radical-game.txt names a texture pack, the manifest staged there is read over FTP and its SHA-256
+its shader-cache with --keep-cache), run.txt is written (frames, env lines, RADICAL_RUN_ID, the input script, and
+clear_saves with --clear-saves: the host empties the game's own save folder, the one it resolves, before the game
+starts) and the title launched. If radical-game.txt names a texture pack, the manifest staged there is read over FTP and its SHA-256
 pinned (RADICAL_TEXTURE_PACK_SHA256), unless an --env names the pack itself. While it runs, vitacompanion's perf (clocks, CPU load, the system's own fps count, battery) is logged
 every 10 s to perf.txt. The run ends at the log's RESULT line, when the app is gone without one, or at --seconds.
-Then everything in that folder but the shader cache comes back to <out>/<run>/, with the saves (ux0:data/radical).
-It passes (exit 0) only when radical.log names this run's ID, ends with RESULT exit 0, and, with --frames, the icall
-report says that many frames completed (tools/recovered/vita_result.py's rules, without Vita3K's).
+Then everything in that folder but the shader cache comes back to <out>/<run>/, with the game's saves: the
+persistentDataPath radical.log names (ux0:data/radical/<product>), and nothing else of ux0:data/radical.
+It passes (exit 0) only when radical.log names this run's ID, ends with RESULT exit 0, with --frames the icall
+report says that many frames completed (tools/recovered/vita_result.py's rules, without Vita3K's), and with
+--clear-saves the host logged that it cleared the saves.
 
 probes: the engine probe VPK (hosts/vita/vita.cmake, RDCL00010). ux0:data/radical-engine/ is emptied (but its
 shader-cache with --keep-cache); with --texture-pack, ux0:radical-data/texture-pack.request names that manifest and
@@ -42,7 +49,6 @@ import device  # noqa: E402
 PROBE_TITLE = "RDCL00010"
 PROBE_OUT = "ux0:data/radical-engine"
 PROBE_REQUEST = "ux0:radical-data/texture-pack.request"
-SAVES = "ux0:data/radical"
 
 
 def vpk_info(vpk):
@@ -79,12 +85,21 @@ def app_running(c, title):
     return (m.group(1).strip() not in ("none", "")), out
 
 
+def plain_entries(folder, entries):
+    """A listing's entries, once every name is checked (device.plain_name): nothing is removed or written for a
+    listing with a name that could reach outside the folder."""
+    bad = [n for n, _, _ in entries if not device.plain_name(n)]
+    if bad:
+        raise device.Failed(f"{folder}: the listing has names that aren't plain: {bad[:5]!r}")
+    return entries
+
+
 def empty_folder(c, folder, keep=()):
     entries = c.listing(folder)
     if entries is None:
         c.mkdirs(folder)
         return
-    for name, is_dir, _ in entries:
+    for name, is_dir, _ in plain_entries(folder, entries):
         if name in keep:
             continue
         p = f"{folder}/{name}"
@@ -93,7 +108,7 @@ def empty_folder(c, folder, keep=()):
 
 def fetch_folder(c, folder, dest, skip=()):
     dest.mkdir(parents=True, exist_ok=True)
-    for name, is_dir, _ in c.listing(folder) or []:
+    for name, is_dir, _ in plain_entries(folder, c.listing(folder) or []):
         if name in skip:
             continue
         if is_dir:
@@ -102,13 +117,24 @@ def fetch_folder(c, folder, dest, skip=()):
             (dest / name).write_bytes(c.get(f"{folder}/{name}"))
 
 
+def saves_folder(log_text):
+    """The game's own save folder, as the host logged it ("persistentDataPath ux0:data/radical/<product> (there)"),
+    or None. Only a folder right inside ux0:data/radical counts: nothing else there is fetched."""
+    m = re.search(r"persistentDataPath (ux0:data/radical/(.+?)) \((?:there|MISSING)\);", log_text)
+    if not m or not device.plain_name(m.group(2)):
+        return None
+    return m.group(1)
+
+
 def launch_and_wait(c, title, log_path, marker_re, seconds, perf_log):
+    """Launches title and waits for its log's marker. The caller has written the run marker (device.mark_run) and
+    ends the run with device.end_run, however this ends."""
     c.cmd("quit all", timeout=5)
     time.sleep(2)
     t_launch = time.time()
     reply = c.cmd(f"launch {title}", timeout=5)
     print(f"launch {title}: {reply}", flush=True)
-    seen_running, gone_polls, last_perf, data = False, 0, 0.0, None
+    seen_running, gone_polls, last_perf, data, lost = False, 0, 0.0, None, 0
     while time.time() - t_launch < seconds:
         c.awake()
         now = time.time()
@@ -121,7 +147,17 @@ def launch_and_wait(c, title, log_path, marker_re, seconds, perf_log):
                 seen_running, gone_polls = True, 0
             elif running is False and seen_running:
                 gone_polls += 1
-        data = c.get_or_none(log_path)
+        try:
+            data = c.get_or_none(log_path)
+            lost = 0
+        except device.LOST as e:
+            # The console's FTP server drops a connection now and then: a new one carries on.
+            lost += 1
+            c.close()
+            if lost >= 10:
+                raise device.Failed(f"FTP to {c.host} failed 10 times in a row while the run went ({e!r})")
+            time.sleep(3)
+            continue
         if data is not None and re.search(marker_re, data):
             return data, time.time() - t_launch, "ended"
         if gone_polls >= 3:
@@ -146,11 +182,11 @@ def run_game(c, a):
         t = time.time()
         print(c.install(a.vpk), f"({time.time() - t:.0f} s)", flush=True)
     empty_folder(c, out, keep=("shader-cache",) if a.keep_cache else ())
-    if a.clear_saves and c.listing(SAVES) is not None:
-        c.remove_tree(SAVES)
     lines = [f"# tools/vita-console/run.py, run {run_id}"]
     if a.frames is not None:
         lines.append(f"frames {a.frames}")
+    if a.clear_saves:
+        lines.append("clear_saves 1")  # the host empties ux0:data/radical/<product>, the folder it resolves
     lines += [f"env {e}" for e in a.env]
     pack = cfg.get("texture_pack", "")
     own_pack = any(e.startswith(("RADICAL_TEXTURE_PACK=", "RADICAL_TEXTURE_PACK_SHA256=")) for e in a.env)
@@ -169,25 +205,32 @@ def run_game(c, a):
     lines.append(f"env RADICAL_RUN_ID={run_id}")
     c.put_bytes(("\n".join(lines) + "\n").encode(), f"{out}/run.txt")
     (dest / "run.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    with open(dest / "perf.txt", "w", encoding="utf-8") as perf:
-        data, secs, how = launch_and_wait(c, title, f"{out}/radical.log", rb"RESULT exit -?[0-9]+", a.seconds, perf)
-    print(f"{how} after {secs:.0f} s", flush=True)
-    time.sleep(3)  # the icall report and frames.tsv are written after the RESULT line's flush
-    c.cmd("quit all", timeout=5)
-    time.sleep(2)
+    device.mark_run(c, title, run_id)
+    try:
+        with open(dest / "perf.txt", "w", encoding="utf-8") as perf:
+            data, secs, how = launch_and_wait(c, title, f"{out}/radical.log", rb"RESULT exit -?[0-9]+", a.seconds,
+                                              perf)
+        print(f"{how} after {secs:.0f} s", flush=True)
+        time.sleep(3)  # the icall report and frames.tsv are written after the RESULT line's flush
+    finally:
+        ended = device.end_run(c, title)  # quits it, confirms, then drops the marker; or leaves it
     fetch_folder(c, out, dest, skip=("shader-cache", "input.txt"))
-    if c.listing(SAVES) is not None:
-        fetch_folder(c, SAVES, dest / "saves")
-    (dest / "console-run.txt").write_text(f"host {c.host}\ntitle {title}\nrun {run_id}\nwall {secs:.1f} s\n{how}\n",
-                                          encoding="utf-8")
+    log = dest / "radical.log"
+    saves = saves_folder(log.read_text(encoding="utf-8", errors="replace")) if log.is_file() else None
+    if saves and c.listing(saves) is not None:
+        fetch_folder(c, saves, dest / "saves")
+    (dest / "console-run.txt").write_text(
+        f"host {c.host}\ntitle {title}\nrun {run_id}\nwall {secs:.1f} s\n{how}\n"
+        f"saves {saves or 'none named in the log'}\nquit {'confirmed' if ended else 'NOT confirmed: the run marker stays'}\n",
+        encoding="utf-8")
     print(f"results: {dest}")
-    why = verdict(dest, run_id, a.frames)
+    why = verdict(dest, run_id, a.frames, a.clear_saves)
     print(f"FAIL: {why}" if why else f"PASS: run {run_id}, RESULT exit 0" +
           (f", {a.frames} frames" if a.frames is not None else ""))
     return 1 if why else 0
 
 
-def verdict(dest, run_id, frames):
+def verdict(dest, run_id, frames, clear_saves=False):
     log = dest / "radical.log"
     if not log.is_file():
         return "the game wrote no radical.log"
@@ -199,6 +242,8 @@ def verdict(dest, run_id, frames):
         return "the game logged no RESULT line (it crashed or hung, or needs more --seconds)"
     if results[-1] != "0":
         return f"the game ended with RESULT exit {results[-1]}"
+    if clear_saves and not re.search(r"saves cleared: ux0:data/radical/", text):
+        return "--clear-saves: the host didn't log that it cleared the saves (a VPK from before clear_saves?)"
     if frames is not None:
         report = dest / "icall-report.txt"
         m = re.search(r"^Frames completed: ([0-9]+)", report.read_text(encoding="utf-8", errors="replace"), re.M) \
@@ -225,19 +270,19 @@ def run_probes(c, a):
         if not re.fullmatch(r"[0-9a-f]{64}", a.texture_pack_sha256):
             sys.exit("--texture-pack-sha256 takes 64 hex digits")
         c.put_bytes(f"{a.texture_pack_sha256} {a.texture_pack}\n".encode(), PROBE_REQUEST)
+    device.mark_run(c, PROBE_TITLE, dest.name)
     try:
         with open(dest / "perf.txt", "w", encoding="utf-8") as perf:
             data, secs, how = launch_and_wait(c, PROBE_TITLE, f"{PROBE_OUT}/log.txt", rb"RESULT (PASS|FAIL)",
                                               a.seconds, perf)
     finally:
+        device.end_run(c, PROBE_TITLE)
         if a.texture_pack:
             try:
                 c.remove(PROBE_REQUEST)
             except Exception:
                 pass
     print(f"{how} after {secs:.0f} s", flush=True)
-    c.cmd("quit all", timeout=5)
-    time.sleep(2)
     fetch_folder(c, PROBE_OUT, dest, skip=("shader-cache",))
     print(f"results: {dest}")
     text = (dest / "log.txt").read_text(encoding="utf-8", errors="replace") if (dest / "log.txt").is_file() else ""
@@ -271,6 +316,8 @@ def main(argv=None):
             sys.exit(f"--env takes RADICAL_NAME=value, and not RADICAL_RUN_ID or RADICAL_INPUT_SCRIPT: {e}")
     try:
         c = device.Console(a.host)
+        device.settle_runs(c)  # what earlier runs and stagings left, before anything else
+        device.reconcile(c)
         rc = run_game(c, a) if a.what == "game" else run_probes(c, a)
         c.close()
     except device.Failed as e:

@@ -2,7 +2,14 @@
 
 The tools that put a port's staged data on a real console and run Radical's VPKs there: the console's counterparts of green's staging and `tools/recovered/vita_emu.sh` / `tools/vita-engine/emu.sh`. They talk to vitacompanion (FTP on port 1337, commands on 1338) and to a small app of ours, the console agent. Everything is generic: a port stages its own data with its own tool (T2D: t2d-radical `scripts/vita/stage_data.py --console <host>`).
 
-Shared hardware (AGENTS.md): every step runs inside the console's lock, rubinite-vita's `lock.py run vita-device ...` (Radical's console, 192.168.1.139). The tools check that they run inside it (`RUB_LOCKS`), and take the host as an argument with no default.
+Shared hardware (AGENTS.md): every step runs inside the console's own lock, rubinite-vita's `lock.py run vita-device ...`. The tools take the host as an argument with no default, and drive only the consoles in `device.DEVICES`, each bound to its lock file: 192.168.1.139 with `~/.t3/vita-device.lock`. 192.168.1.151 is refused outright, and so is any other address, before anything connects.
+
+Before every connection (FTP, the command server, the installer), `device.Console` checks the lock receipt `lock.py run` gives its command:
+- `RUB_LOCKS` names `vita-device`;
+- `VITA_DEVICE_LOCK` (or lock.py's default, `~/.t3/vita-device.lock`) is this host's lock file;
+- that file's `pid` line is `RUB_DEVICE_LOCK_PID`, and that lock.py process is still running.
+
+Start lock.py with `VITA_DEVICE_LOCK` set to the host's file (`device.wrapper_env(host)` makes that environment; a port's wrapper uses it), so a lock taken for another console can't cover this one.
 
 ## What is where
 
@@ -10,8 +17,9 @@ Shared hardware (AGENTS.md): every step runs inside the console's lock, rubinite
 |---|---|
 | `tools/vita-console/agent/agent.cpp` | The console agent (title RDCT00001, a safe eboot): reads `ux0:data/radical-console/request.txt`, answers in `result.txt` and exits. `df <device>`: size and free space. `hash <folder>`: every file under it, its size and SHA-256 (`runtime/core/sha256.cpp`). |
 | `tools/vita-console/build.sh` | Builds the agent on green in `vitasdk/vitasdk`; the VPK goes to `work/vita-console/`. |
-| `tools/vita-console/device.py` | The console from Python: FTP (get, put, size, listings, renames, removing trees), vitacompanion's commands and installer, and the agent (`df`, `hash`). It installs the agent when the one on the console isn't this build's. Ports load it by path. |
+| `tools/vita-console/device.py` | The console from Python: the host's lock check, FTP (get, put, size, listings, renames, removing trees), vitacompanion's commands and installer, and the agent (`df`, `hash`). It installs the agent when the one on the console isn't this build's. It also holds run markers, the publish journal and pruning (below). Ports load it by path. |
 | `tools/vita-console/run.py` | Runs a game VPK (`game`) or the engine probes (`probes`) on the console and fetches what they wrote. |
+| `tools/tests/test_vita_console.py` | device.py and run.py on a fake console: the host binding and lock receipt, the publish journal, run markers, pruning, listing names, saves. |
 
 ## Repeat it
 
@@ -19,6 +27,7 @@ Shared hardware (AGENTS.md): every step runs inside the console's lock, rubinite
 bash tools/vita-console/build.sh                    # the agent, once
 bash tools/vita-engine/build.sh                     # the probe VPK
 cd <rubinite-vita>
+export VITA_DEVICE_LOCK=~/.t3/vita-device.lock      # .139's lock (device.wrapper_env does this for a wrapper)
 uv run tools/downgrade/lock.py run vita-device "<you>: df" --wait 1800 -- \
     python -I <radical>/tools/vita-console/device.py --host 192.168.1.139 df ux0:
 uv run tools/downgrade/lock.py run vita-device "<you>: probes" --wait 1800 -- \
@@ -29,8 +38,22 @@ uv run tools/downgrade/lock.py run vita-device "<you>: game" --wait 1800 -- \
         --frames 2400 --seconds 900 --env RADICAL_FIXED_DT=1 --env RADICAL_RENDER_SHOT=1200,2399 [--input <script>] [--keep-cache] [--clear-saves]
 ```
 
-- **game.** Reads the VPK's title (param.sfo) and data folder (radical-game.txt), and refuses a run when the data isn't on the console. Installs the VPK, empties `ux0:data/radical-game/<title>/` (but its shader cache with `--keep-cache`), writes `run.txt` (frames, env lines, a fresh `RADICAL_RUN_ID`, the input script) and launches the title. If radical-game.txt names a texture pack, it reads the staged manifest over FTP and pins its SHA-256 (`RADICAL_TEXTURE_PACK_SHA256`). While the game runs it logs vitacompanion's `perf` every 10 s to `perf.txt`: clocks, load per core, the system's own frame rate count and the battery. The run ends at the log's `RESULT` line, when the app is gone for three polls without one, or at `--seconds`. Everything in the folder but the shader cache comes back to `<out>/<run>/`, with the saves. It passes on `tools/recovered/vita_result.py`'s rules without Vita3K's: this run's ID in the log, `RESULT exit 0`, and with `--frames` that many frames in the icall report.
+- **Both.** First the run settles what earlier runs and stagings left (`device.settle_runs`, `device.reconcile`, below). It writes the title's run marker before it launches it, and in a `finally` quits every app, confirms with `perf` and only then removes the marker, also when the run failed or the connection broke (it tries again over new connections). If it can't confirm the quit, the marker stays, and publishing waits for it.
+- **game.** Reads the VPK's title (param.sfo) and data folder (radical-game.txt), and refuses a run when the data isn't on the console. Installs the VPK, empties `ux0:data/radical-game/<title>/` (but its shader cache with `--keep-cache`), writes `run.txt` (frames, env lines, a fresh `RADICAL_RUN_ID`, the input script, and `clear_saves 1` with `--clear-saves`) and launches the title. If radical-game.txt names a texture pack, it reads the staged manifest over FTP and pins its SHA-256 (`RADICAL_TEXTURE_PACK_SHA256`). While the game runs it logs vitacompanion's `perf` every 10 s to `perf.txt`: clocks, load per core, the system's own frame rate count and the battery. The run ends at the log's `RESULT` line, when the app is gone for three polls without one, or at `--seconds`. Everything in the folder but the shader cache comes back to `<out>/<run>/`, with the game's saves. It passes on `tools/recovered/vita_result.py`'s rules without Vita3K's: this run's ID in the log, `RESULT exit 0`, and with `--frames` that many frames in the icall report.
+- **Saves.** `ux0:data/radical` holds every Radical game's saves, one folder per game (`<product>`, resolved by the game host from the game's settings). `--clear-saves` doesn't touch that root: the host empties only the folder it resolves, before the game starts, and logs `saves cleared: <folder>`; a run with `--clear-saves` and no such line fails (a VPK from before `clear_saves`). The saves fetched are that folder only, the `persistentDataPath` radical.log names.
 - **probes.** The engine probe VPK (RDCL00010). With `--texture-pack`, `ux0:radical-data/texture-pack.request` names the manifest and its SHA-256 (the probe host now accepts `<sha256> <path inside ux0:radical-data/>`, so it checks a port's pack where it is staged), and is removed after the run. Passes on `RESULT PASS`.
+
+## Publishing data a run reads
+
+A port's stager publishes a verified folder with `device.publish(c, dest, tmp, digest, record, owner, keep)`. T2D's `stage_data.py --console` does. A console has no links, so a publish is two renames: the folder in place goes aside as `<dest>.v-<its digest>`, then the new one takes its name.
+- **Nothing runs.** First the run markers are settled: every app is quit and that confirmed, or nothing is published. Then `perf` must show no app; an app shown refuses the publish. Then every app is quit anyway, since `perf` shows a paused app (the display's timeout) and one still starting as `none`. Whether vitacompanion's `quit all` also ends an app suspended in the LiveArea isn't tested: `perf` can't show one, so neither the publish nor a run marker can confirm it is gone.
+- **The journal.** Before the first rename, the intent (destination, new folder, the name the old one goes to, the new version's digest) is written to `ux0:data/radical-console/publish/`. A rename whose FTP reply is lost is followed by a new connection and a look at what is where. The publish is then finished if the new folder is still whole (its version record is the digest), or the old folder is put back. An intent left by a tool that was killed between the renames is settled the same way by `device.reconcile`. Every run and every staging calls it, under the lock, before anything else. `device.py --host <ip> settle` does it by hand.
+- **Pruning.** After a publish, all but the newest `keep` versions go, but only versions this stager wrote and verified: a `<dest>.v-<16 hex>` folder with the stager's marker (`.radical-stager`: the owner and the digest), whose name and version record match that digest. Its own interrupted uploads go too (`.tmp-` folders with its marker). Anything else beside the destination is kept and named: another tool's, one from before markers, or an unverified one.
+- **Deletes.** `device.remove_tree` starts only at a folder of Radical's (inside `ux0:data/` or `ux0:radical-data/`, two levels down). It checks every name the FTP listing gives before it removes anything: a slash, a backslash, a control character, surrounding spaces, `.` or `..` stop it. run.py checks listings the same way before it empties or fetches a folder.
+
+## The agent's writes
+
+The agent checks every write: a short write is continued, and a failed one is reported. A failed progress write goes into the answer (`error progress ...`, which device.py prints as a warning). If the answer itself can't be written, or the final rename fails, the agent writes `error.txt` (the request's id and what failed), prints it to the system log and exits 1. device.py raises that at once instead of waiting out its timeout.
 
 ## What the console allows
 

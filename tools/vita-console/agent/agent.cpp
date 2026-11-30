@@ -14,10 +14,15 @@
 //   DONE <token>
 // ux0:data/radical-console/progress.txt holds the bytes hashed so far, rewritten every 64 MiB, so the host can tell a
 // long hash from a hung app.
+// Every write is checked: a short write is continued, and a failed one (or the final rename) is reported. A failed
+// progress write goes into the answer ("error progress ..."); when the answer itself can't be written, the agent
+// writes ux0:data/radical-console/error.txt ("id <token>" and what failed), which device.py raises at once, and
+// prints it to the system log.
 //
 // The agent is built safe (vita_create_self without UNSAFE), like Radical's other eboots: what a safe app can open is
 // what Radical's apps open (docs/vita-il2cpp.md, "What a safe eboot can open"). It only reads, but for its own folder.
 #include <psp2/appmgr.h>
+#include <psp2/kernel/clib.h>
 #include <psp2/io/dirent.h>
 #include <psp2/io/devctl.h>
 #include <psp2/io/fcntl.h>
@@ -41,8 +46,10 @@ const char* const kDir = "ux0:data/radical-console";
 const std::string kRequest = std::string(kDir) + "/request.txt";
 const std::string kResult = std::string(kDir) + "/result.txt";
 const std::string kProgress = std::string(kDir) + "/progress.txt";
+const std::string kError = std::string(kDir) + "/error.txt";
 
 std::string out;
+std::string progress_error;  // the first failed progress write, reported in the answer
 uint64_t hashed = 0, next_progress = 64ull << 20;
 std::vector<uint8_t> buffer(1 << 20);
 
@@ -56,11 +63,31 @@ void appendf(const char* fmt, ...) {
     out += line;
 }
 
-void write_file(const std::string& path, const std::string& data) {
+// Writes the whole of data to path: short writes are continued. "" on success, else what failed.
+std::string write_file(const std::string& path, const std::string& data) {
+    char why[200];
     SceUID fd = sceIoOpen(path.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
-    if (fd < 0) return;
-    sceIoWrite(fd, data.data(), data.size());
-    sceIoClose(fd);
+    if (fd < 0) {
+        snprintf(why, sizeof why, "open %s: 0x%08X", path.c_str(), unsigned(fd));
+        return why;
+    }
+    size_t done = 0;
+    while (done < data.size()) {
+        const int n = sceIoWrite(fd, data.data() + done, data.size() - done);
+        if (n <= 0) {
+            sceIoClose(fd);
+            snprintf(why, sizeof why, "write %s at %zu of %zu bytes: 0x%08X", path.c_str(), done, data.size(),
+                     unsigned(n));
+            return why;
+        }
+        done += size_t(n);
+    }
+    const int r = sceIoClose(fd);
+    if (r < 0) {
+        snprintf(why, sizeof why, "close %s: 0x%08X", path.c_str(), unsigned(r));
+        return why;
+    }
+    return "";
 }
 
 void progress() {
@@ -69,7 +96,8 @@ void progress() {
     next_progress = hashed + (64ull << 20);
     char line[40];
     snprintf(line, sizeof line, "%llu\n", (unsigned long long)hashed);
-    write_file(kProgress, line);
+    const std::string err = write_file(kProgress, line);
+    if (!err.empty() && progress_error.empty()) progress_error = err;
 }
 
 // SceIoDevInfo, as sceIoDevctl 0x3001 fills it.
@@ -209,6 +237,13 @@ std::string read_request() {
     return s;
 }
 
+// The answer couldn't be written: error.txt says why (the host raises it), and so does the system log.
+void report_failure(const std::string& token, const std::string& what) {
+    sceClibPrintf("radical console agent: %s\n", what.c_str());
+    const std::string err = write_file(kError, "id " + token + "\n" + what + "\n");
+    if (!err.empty()) sceClibPrintf("radical console agent: and error.txt: %s\n", err.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -216,6 +251,7 @@ int main() {
     sceIoMkdir(kDir, 0777);
     sceIoRemove(kResult.c_str());
     sceIoRemove(kProgress.c_str());
+    sceIoRemove(kError.c_str());
     const std::string req = read_request();
     std::string token = "-";
     size_t pos = 0;
@@ -239,9 +275,24 @@ int main() {
             appendf("unknown %s\n", cmd.c_str());
         }
     }
+    if (!progress_error.empty()) appendf("error progress %s\n", progress_error.c_str());
     appendf("DONE %s\n", token.c_str());
-    write_file(kResult + ".tmp", out);
-    sceIoRename((kResult + ".tmp").c_str(), kResult.c_str());
+    const std::string tmp = kResult + ".tmp";
+    std::string err = write_file(tmp, out);
+    if (err.empty()) {
+        sceIoRemove(kResult.c_str());
+        const int r = sceIoRename(tmp.c_str(), kResult.c_str());
+        if (r < 0) {
+            char why[200];
+            snprintf(why, sizeof why, "rename %s to %s: 0x%08X", tmp.c_str(), kResult.c_str(), unsigned(r));
+            err = why;
+        }
+    }
+    if (!err.empty()) {
+        report_failure(token, err);
+        sceKernelExitProcess(1);
+        return 1;
+    }
     sceKernelExitProcess(0);
     return 0;
 }
