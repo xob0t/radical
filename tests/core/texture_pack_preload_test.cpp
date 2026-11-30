@@ -16,6 +16,12 @@
 // hand-made bad blocks and 20,000 randomly damaged ones; read_page refusing a damaged file by its
 // SHA-256 before decoding, a truncated one by its size, and blocks that decode to another size than
 // the manifest's; and the cap counting the compressed bytes until they are decoded.
+//
+// And containers (manifest format 7): pages read at their offsets in one file opened once, in
+// another order than their indices, uncompressed and LZ4; a damaged byte refused by that page's
+// SHA-256 alone; a range past the end refused; the worker reading from the container; and the gate:
+// while the main thread reads (begin_main_io) the worker starts no piece of a read, and goes on
+// once it ends; with yielding off it reads regardless.
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -479,6 +485,112 @@ void lz4_cases(const PackFolder& folder) {
 
 }  // namespace
 
+#ifdef _WIN32
+void container_cases() {
+    constexpr size_t kPage = 64 * 1024;
+    // Four uncompressed pages and an LZ4 one in one file, laid out 3, 2, 1, 0, then the LZ4 page.
+    std::vector<PreloadPage> t(5);
+    std::vector<uint8_t> box;
+    for (int i = 3; i >= 0; i--) {
+        PreloadPage& pg = t[size_t(i)];
+        const std::vector<uint8_t> b = page_bytes(i, kPage);
+        pg.file = "box.bin";
+        pg.container = 0;
+        pg.offset = box.size();
+        pg.bytes = pg.stored = uint32_t(kPage);
+        sha256(b.data(), b.size(), pg.sha256);
+        box.insert(box.end(), b.begin(), b.end());
+    }
+    const std::vector<uint8_t> raw = padded_bytes(4, kPage), block = lz4_compress(raw);
+    PreloadPage& z = t[4];
+    z.file = "box.bin";
+    z.container = 0;
+    z.offset = box.size();
+    z.bytes = uint32_t(raw.size());
+    z.stored = uint32_t(block.size());
+    z.lz4 = true;
+    sha256(block.data(), block.size(), z.sha256);
+    box.insert(box.end(), block.begin(), block.end());
+    write_page("box.bin", box);
+    std::vector<uint8_t> bad = box;
+    bad[size_t(t[2].offset) + 100] ^= 1;  // page 2's bytes
+    write_page("box-bad.bin", bad);
+
+    PackFolder folder;
+    std::string why;
+    folder.open(g_dir, why);
+    const int c = folder.open_container("box.bin", box.size(), why);
+    const int d = folder.open_container("box-bad.bin", bad.size(), why);
+    expect(c == 0 && d == 1, "opens two containers");
+    std::vector<uint8_t> texels, packed;
+    PageTimes times;
+    bool all = true;
+    for (int i = 0; i < 4; i++)
+        all = all && read_page(folder, t[size_t(i)], texels, packed, why, times) == ReadResult::Ok && texels == page_bytes(i, kPage) &&
+              times.open == 0;
+    expect(all, "read_page: each page at its offset in the container, in another order than their indices, with no open");
+    expect(read_page(folder, z, texels, packed, why, times) == ReadResult::Ok && texels == raw && times.decode > 0,
+           "read_page: an LZ4 page in the container, decoded");
+    std::vector<PreloadPage> damaged = t;
+    for (PreloadPage& pg : damaged) pg.container = 1;
+    bool refused = read_page(folder, damaged[2], texels, packed, why, times) == ReadResult::Invalid && why.find("SHA-256") != std::string::npos;
+    expect(refused, "read_page: a flipped byte in a container fails its page's SHA-256 (" + why + ")");
+    expect(read_page(folder, damaged[1], texels, packed, why, times) == ReadResult::Ok && texels == page_bytes(1, kPage) &&
+               read_page(folder, damaged[3], texels, packed, why, times) == ReadResult::Ok,
+           "... and only that page: its neighbours on both sides read");
+    PreloadPage past = t[4];
+    past.offset = box.size() - 10;
+    refused = read_page(folder, past, texels, packed, why, times) == ReadResult::Invalid && texels.empty() &&
+              why.find("past") != std::string::npos;
+    expect(refused, "read_page: a range past the container's end is refused (" + why + ")");
+    PreloadPage none = t[0];
+    none.container = 2;
+    expect(read_page(folder, none, texels, packed, why, times) == ReadResult::Invalid, "read_page: a container that isn't open is refused");
+
+    // The worker reads from the container too.
+    {
+        Preloader pl(folder, t, 8 * kPage);
+        pl.start();
+        for (int i = 0; i < 5; i++) pl.enqueue(i, 0);
+        expect(eventually([&] { return pl.counters().prepared == 5; }), "the worker reads five pages from the container");
+        bool own = true;
+        for (int i = 0; i < 5; i++) {
+            Prepared out;
+            own = own && pl.take(i, out) == Preloader::Take::Prepared && taken(out) == (i < 4 ? page_bytes(i, kPage) : raw);
+        }
+        expect(own, "... each its own bytes");
+    }
+    // The gate: while the main thread reads, the worker starts no piece of a read.
+    {
+        Preloader pl(folder, t, 8 * kPage);
+        pl.start();
+        pl.begin_main_io();
+        pl.enqueue(0, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        expect(pl.counters().prepared == 0 && !pl.idle(), "while the main thread reads, the worker holds its read");
+        pl.end_main_io();
+        expect(eventually([&] { return pl.counters().prepared == 1; }), "... and reads once the main read ends");
+        const Preloader::Counters k = pl.counters();
+        expect(k.worker_gated == 1 && k.worker_gated_seconds > 0.2 && k.main_io == 1,
+               "... counted: 1 piece held back for " + std::to_string(k.worker_gated_seconds) + " s");
+        pl.set_yield(false);
+        pl.begin_main_io();
+        pl.enqueue(1, 0);
+        expect(eventually([&] { return pl.counters().prepared == 2; }), "with yielding off, the worker reads while the main thread does");
+        pl.end_main_io();
+        pl.set_yield(true);
+        pl.begin_main_io();
+        pl.enqueue(2, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        pl.stop();  // a worker held at the gate stops
+        expect(pl.counters().prepared == 2, "stopping lets go of a worker held at the gate");
+    }
+    folder.close();
+    DeleteFileA((g_dir + "\\box.bin").c_str());
+    DeleteFileA((g_dir + "\\box-bad.bin").c_str());
+}
+#endif
+
 int main() {
     g_main_id = std::this_thread::get_id();
 #ifdef _WIN32
@@ -831,6 +943,8 @@ int main() {
     }
     // LZ4 pages (manifest format 5): the decoder's bounds, read_page's checks, and the cap.
     lz4_cases(folder);
+    // Containers (manifest format 7), and the gate.
+    container_cases();
     folder.close();
     for (int i = 0; i < kPages; i++) DeleteFileA((g_dir + "\\p" + std::to_string(i) + ".bin").c_str());
     RemoveDirectoryA(g_dir.c_str());

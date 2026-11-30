@@ -98,8 +98,22 @@ class FramesTest(unittest.TestCase):
             rows.append("\t".join(base[:15] + [str(v) for v in extra] + base[15:]) + "\n")
         rc, out = self.run_main(header + "".join(rows))
         self.assertEqual(rc, 0)
-        self.assertIn("main thread 2 ms reading, 4 ms SHA-256, 6 ms decoding; worker 8 ms reading, 10 ms SHA-256, "
-                      "12 ms decoding", out)
+        # A record from before texture pack manifest format 7 has no open or held-back columns: they read 0.
+        self.assertIn("main thread 0 ms opening files, 2 ms reading, 4 ms SHA-256, 6 ms decoding; worker 0 ms opening "
+                      "files, 8 ms reading, 10 ms SHA-256, 12 ms decoding, 0 ms held back", out)
+        # And with them.
+        more = ["tp_main_open_ms", "tp_worker_open_ms", "tp_worker_gated_ms"]
+        header2 = header.replace("tp_worker_decode_ms\t", "tp_worker_decode_ms\t" + "\t".join(more) + "\t")
+        rows2 = []
+        for r in rows:
+            v = r.rstrip("\n").split("\t")
+            k = 15 + len(cols)
+            i = int(v[0])
+            rows2.append("\t".join(v[:k] + (["0.5", "1.5", "2.5"] if i in (12, 13) else ["0", "0", "0"]) + v[k:]) + "\n")
+        rc, out = self.run_main(header2 + "".join(rows2))
+        self.assertEqual(rc, 0)
+        self.assertIn("main thread 1 ms opening files, 2 ms reading, 4 ms SHA-256, 6 ms decoding; worker 3 ms opening "
+                      "files, 8 ms reading, 10 ms SHA-256, 12 ms decoding, 5 ms held back", out)
 
     def test_range_without_frames(self):
         rc, out = self.run_main(HEADER + row(0, 5), "100-200")

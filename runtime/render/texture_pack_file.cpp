@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <new>
@@ -31,6 +32,11 @@ bool take_injected_alloc_failure() {
     while (n > 0)
         if (g_injected_alloc_failures.compare_exchange_weak(n, n - 1)) return true;
     return false;
+}
+
+double now_seconds() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
 bool plain_name(const std::string& n) {
@@ -63,6 +69,128 @@ bool make_room(std::vector<uint8_t>& out, uint64_t size, std::string& why) {
 }
 
 #ifdef _WIN32
+using Handle = HANDLE;
+#elif defined(__vita__)
+using Handle = SceUID;
+#else
+using Handle = int;
+#endif
+
+// One positional read of at most kReadChunk bytes: the bytes read, 0 at the end, < 0 on failure.
+long read_piece(Handle h, uint8_t* buf, size_t n, uint64_t offset) {
+#ifdef _WIN32
+    OVERLAPPED ov{};
+    ov.Offset = DWORD(offset);
+    ov.OffsetHigh = DWORD(offset >> 32);
+    DWORD got = 0;
+    if (!ReadFile(h, buf, DWORD(n), &got, &ov)) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
+    return long(got);
+#elif defined(__vita__)
+    return long(sceIoPread(h, buf, SceSize(n), SceOff(offset)));
+#else
+    const ssize_t got = ::pread(h, buf, n, off_t(offset));
+    return long(got);
+#endif
+}
+
+// Asks the gate, and counts the time it held the read back.
+void pass_gate(const ReadGate* gate, ReadTimes* times) {
+    if (!gate) return;
+    if (!times) return gate->wait();
+    const double t0 = now_seconds();
+    gate->wait();
+    times->gated += now_seconds() - t0;
+}
+
+// `out` (sized already) filled from `offset` on, in pieces of kReadChunk, the gate asked before each.
+bool read_range(Handle h, uint64_t offset, std::vector<uint8_t>& out, const ReadGate* gate, ReadTimes* times, std::string& why) {
+    size_t got = 0;
+    while (got < out.size()) {
+        pass_gate(gate, times);
+        const long n = read_piece(h, out.data() + got, std::min(out.size() - got, kReadChunk), offset + got);
+        if (n <= 0) {
+            why = n == 0 ? "the file ends early" : "a read failed";
+            return false;
+        }
+        got += size_t(n);
+    }
+    return true;
+}
+
+void close_handle(Handle h) {
+#ifdef _WIN32
+    CloseHandle(h);
+#elif defined(__vita__)
+    sceIoClose(h);
+#else
+    ::close(h);
+#endif
+}
+
+// The handle's own type and size: a regular file (not a reparse point, folder or device). Its size,
+// or false with the reason.
+bool regular_size(Handle h, uint64_t& size, std::string& why) {
+#ifdef _WIN32
+    BY_HANDLE_FILE_INFORMATION info;
+    LARGE_INTEGER sz;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info)) {
+        why = "not a file";
+        return false;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        why = "a symbolic link or other reparse point";
+        return false;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        why = "a folder";
+        return false;
+    }
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
+        why = "no size";
+        return false;
+    }
+    size = uint64_t(sz.QuadPart);
+#elif defined(__vita__)
+    SceIoStat st;
+    if (sceIoGetstatByFd(h, &st) < 0) {
+        why = "no status";
+        return false;
+    }
+    if (!SCE_S_ISREG(st.st_mode)) {
+        why = "not a regular file";
+        return false;
+    }
+    if (st.st_size < 0) {
+        why = "no size";
+        return false;
+    }
+    size = uint64_t(st.st_size);
+#else
+    struct stat st;
+    if (fstat(h, &st) != 0 || !S_ISREG(st.st_mode)) {
+        why = "not a regular file";
+        return false;
+    }
+    size = uint64_t(st.st_size);
+#endif
+    return true;
+}
+
+// The handle's type and size are checked, then its bytes read. Closes `h`.
+ReadResult read_handle(Handle h, bool exact, uint64_t bytes, std::vector<uint8_t>& out, std::string& why, const ReadGate* gate,
+                       ReadTimes* times) {
+    ReadResult r = ReadResult::Invalid;
+    uint64_t size = 0;
+    if (regular_size(h, size, why) && size_ok(size, exact, bytes, why)) {
+        if (!make_room(out, size, why)) r = ReadResult::NoMemory;
+        else if (read_range(h, 0, out, gate, times, why)) r = ReadResult::Ok;
+    }
+    close_handle(h);
+    if (r != ReadResult::Ok) out.clear();
+    return r;
+}
+
+#ifdef _WIN32
 std::wstring wide(const std::string& s) {
     if (s.empty()) return std::wstring();
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), int(s.size()), nullptr, 0);
@@ -70,42 +198,6 @@ std::wstring wide(const std::string& s) {
     std::wstring w(size_t(n), L'\0');
     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), int(s.size()), &w[0], n);
     return w;
-}
-
-// The handle's own type, attributes and size are checked, then its bytes read. Closes `h`.
-ReadResult read_handle(HANDLE h, bool exact, uint64_t bytes, std::vector<uint8_t>& out, std::string& why) {
-    ReadResult r = ReadResult::Invalid;
-    BY_HANDLE_FILE_INFORMATION info;
-    LARGE_INTEGER size;
-    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info)) {
-        why = "not a file";
-    } else if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-        why = "a symbolic link or other reparse point";
-    } else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-        why = "a folder";
-    } else if (!GetFileSizeEx(h, &size) || size.QuadPart < 0) {
-        why = "no size";
-    } else if (size_ok(uint64_t(size.QuadPart), exact, bytes, why)) {
-        if (!make_room(out, uint64_t(size.QuadPart), why)) {
-            r = ReadResult::NoMemory;
-        } else {
-            size_t got = 0;
-            r = ReadResult::Ok;
-            while (got < out.size()) {
-                DWORD n = 0;
-                const DWORD want = DWORD(std::min<size_t>(out.size() - got, size_t(1) << 30));
-                if (!ReadFile(h, out.data() + got, want, &n, nullptr) || n == 0) {
-                    why = "a read failed";
-                    r = ReadResult::Invalid;
-                    break;
-                }
-                got += n;
-            }
-        }
-    }
-    CloseHandle(h);
-    if (r != ReadResult::Ok) out.clear();
-    return r;
 }
 
 // NtCreateFile, for opening a file relative to a folder's handle (no path lookup of the folder).
@@ -137,69 +229,17 @@ NtCreateFileFn nt_create_file() {
     }();
     return f;
 }
-#elif defined(__vita__)
-ReadResult read_fd(SceUID fd, bool exact, uint64_t bytes, std::vector<uint8_t>& out, std::string& why) {
-    ReadResult r = ReadResult::Invalid;
-    SceIoStat st;
-    if (sceIoGetstatByFd(fd, &st) < 0) {
-        why = "no status";
-    } else if (!SCE_S_ISREG(st.st_mode)) {
-        why = "not a regular file";
-    } else if (st.st_size < 0) {
-        why = "no size";
-    } else if (size_ok(uint64_t(st.st_size), exact, bytes, why)) {
-        if (!make_room(out, uint64_t(st.st_size), why)) {
-            r = ReadResult::NoMemory;
-        } else {
-            size_t got = 0;
-            r = ReadResult::Ok;
-            while (got < out.size()) {
-                const int n = sceIoPread(fd, out.data() + got, SceSize(std::min<size_t>(out.size() - got, size_t(1) << 24)),
-                                         SceOff(got));
-                if (n <= 0) {
-                    why = "a read failed";
-                    r = ReadResult::Invalid;
-                    break;
-                }
-                got += size_t(n);
-            }
-        }
-    }
-    sceIoClose(fd);
-    if (r != ReadResult::Ok) out.clear();
-    return r;
-}
-#else
-ReadResult read_fd(int fd, bool exact, uint64_t bytes, std::vector<uint8_t>& out, std::string& why) {
-    ReadResult r = ReadResult::Invalid;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        why = "not a regular file";
-    } else if (size_ok(uint64_t(st.st_size), exact, bytes, why)) {
-        if (!make_room(out, uint64_t(st.st_size), why)) {
-            r = ReadResult::NoMemory;
-        } else {
-            size_t got = 0;
-            r = ReadResult::Ok;
-            while (got < out.size()) {
-                const ssize_t n = ::read(fd, out.data() + got, out.size() - got);
-                if (n <= 0) {
-                    why = "a read failed";
-                    r = ReadResult::Invalid;
-                    break;
-                }
-                got += size_t(n);
-            }
-        }
-    }
-    ::close(fd);
-    if (r != ReadResult::Ok) out.clear();
-    return r;
-}
 #endif
 
 }  // namespace
 
+struct PackFolder::Container {
+    std::string name;
+    uint64_t size = 0;
+    Handle h{};
+};
+
+PackFolder::PackFolder() = default;
 PackFolder::~PackFolder() { close(); }
 
 bool PackFolder::is_open() const {
@@ -213,6 +253,8 @@ bool PackFolder::is_open() const {
 }
 
 void PackFolder::close() {
+    for (auto& c : containers_) close_handle(c->h);
+    containers_.clear();
 #ifdef _WIN32
     if (handle_) CloseHandle(HANDLE(handle_));
     handle_ = nullptr;
@@ -272,8 +314,64 @@ bool PackFolder::open(const std::string& dir, std::string& why) {
     return true;
 }
 
-ReadResult PackFolder::read(const std::string& name, uint64_t bytes, bool exact, std::vector<uint8_t>& out, std::string& why) const {
+namespace {
+
+// Opens a plain file name in the folder without following a link: the handle, or false with why.
+#ifdef _WIN32
+bool open_in(void* folder, const std::string& name, bool sequential, Handle& out, std::string& why) {
+    std::wstring w = wide(name);
+    if (w.empty() || w.size() > 32767) {
+        why = "not a UTF-8 name";
+        return false;
+    }
+    NtUnicodeString us{USHORT(w.size() * 2), USHORT(w.size() * 2), &w[0]};
+    NtObjectAttributes oa{sizeof(NtObjectAttributes), HANDLE(folder), &us, 0x40 /* OBJ_CASE_INSENSITIVE */, nullptr, nullptr};
+    NtIoStatusBlock io{};
+    HANDLE h = nullptr;
+    // FILE_OPEN; FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT (and
+    // FILE_SEQUENTIAL_ONLY for a file read once, whole): an existing file only, never a folder, never
+    // through a reparse point. Shared for reading only: no one may write, rename or delete it while
+    // it is open.
+    const ULONG options = 0x40 | 0x20 | 0x00200000 | (sequential ? 0x4 : 0);
+    const LONG st = nt_create_file()(&h, FILE_GENERIC_READ, &oa, &io, nullptr, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, 1, options,
+                                     nullptr, 0);
+    if (st < 0 || !h) {
+        char code[16];
+        std::snprintf(code, sizeof code, "0x%08lx", (unsigned long)st);
+        why = std::string("can't be opened (") + code + ")";
+        return false;
+    }
+    out = h;
+    return true;
+}
+#elif defined(__vita__)
+bool open_in(const std::string& dir, const std::string& name, Handle& out, std::string& why) {
+    const SceUID fd = sceIoOpen((dir + "/" + name).c_str(), SCE_O_RDONLY, 0);
+    if (fd < 0) {
+        why = "can't be opened";
+        return false;
+    }
+    out = fd;
+    return true;
+}
+#else
+bool open_in(int folder, const std::string& name, Handle& out, std::string& why) {
+    const int fd = ::openat(folder, name.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        why = "can't be opened (or a symbolic link)";
+        return false;
+    }
+    out = fd;
+    return true;
+}
+#endif
+
+}  // namespace
+
+ReadResult PackFolder::read(const std::string& name, uint64_t bytes, bool exact, std::vector<uint8_t>& out, std::string& why,
+                            const ReadGate* gate, ReadTimes* times) const {
     out.clear();
+    if (times) *times = ReadTimes();
     if (!is_open()) {
         why = "the pack's folder isn't open";
         return ReadResult::Invalid;
@@ -282,42 +380,79 @@ ReadResult PackFolder::read(const std::string& name, uint64_t bytes, bool exact,
         why = "not a plain file name";
         return ReadResult::Invalid;
     }
+    pass_gate(gate, times);  // the open is a request to the device too
+    const double t0 = now_seconds();
+    Handle h{};
 #ifdef _WIN32
-    std::wstring w = wide(name);
-    if (w.empty() || w.size() > 32767) {
-        why = "not a UTF-8 name";
-        return ReadResult::Invalid;
-    }
-    NtUnicodeString us{USHORT(w.size() * 2), USHORT(w.size() * 2), &w[0]};
-    NtObjectAttributes oa{sizeof(NtObjectAttributes), HANDLE(handle_), &us, 0x40 /* OBJ_CASE_INSENSITIVE */, nullptr, nullptr};
-    NtIoStatusBlock io{};
-    HANDLE h = nullptr;
-    // FILE_OPEN; FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_SEQUENTIAL_ONLY |
-    // FILE_OPEN_REPARSE_POINT: an existing file only, never a folder, never through a reparse point.
-    const LONG st = nt_create_file()(&h, FILE_GENERIC_READ, &oa, &io, nullptr, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, 1,
-                                     0x40 | 0x20 | 0x4 | 0x00200000, nullptr, 0);
-    if (st < 0 || !h) {
-        char code[16];
-        std::snprintf(code, sizeof code, "0x%08lx", (unsigned long)st);
-        why = std::string("can't be opened (") + code + ")";
-        return ReadResult::Invalid;
-    }
-    return read_handle(h, exact, bytes, out, why);
+    const bool opened = open_in(handle_, name, true, h, why);
 #elif defined(__vita__)
-    const SceUID fd = sceIoOpen((path_ + "/" + name).c_str(), SCE_O_RDONLY, 0);
-    if (fd < 0) {
-        why = "can't be opened";
-        return ReadResult::Invalid;
-    }
-    return read_fd(fd, exact, bytes, out, why);
+    const bool opened = open_in(path_, name, h, why);
 #else
-    const int fd = ::openat(fd_, name.c_str(), O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) {
-        why = "can't be opened (or a symbolic link)";
+    const bool opened = open_in(fd_, name, h, why);
+#endif
+    const double t1 = now_seconds();
+    if (times) times->open = t1 - t0;
+    if (!opened) return ReadResult::Invalid;
+    const double gated = times ? times->gated : 0;
+    const ReadResult r = read_handle(h, exact, bytes, out, why, gate, times);
+    if (times) times->read = now_seconds() - t1 - (times->gated - gated);  // the gate's waits apart
+    return r;
+}
+
+int PackFolder::open_container(const std::string& name, uint64_t size, std::string& why) {
+    if (!is_open()) {
+        why = "the pack's folder isn't open";
+        return -1;
+    }
+    if (!plain_name(name)) {
+        why = "not a plain file name";
+        return -1;
+    }
+    auto c = std::make_unique<Container>();
+    c->name = name;
+#ifdef _WIN32
+    if (!open_in(handle_, name, false, c->h, why)) return -1;
+#elif defined(__vita__)
+    if (!open_in(path_, name, c->h, why)) return -1;
+#else
+    if (!open_in(fd_, name, c->h, why)) return -1;
+#endif
+    uint64_t got = 0;
+    if (!regular_size(c->h, got, why) || !size_ok(got, true, size, why)) {
+        close_handle(c->h);
+        return -1;
+    }
+    c->size = size;
+    containers_.push_back(std::move(c));
+    return int(containers_.size() - 1);
+}
+
+size_t PackFolder::containers() const { return containers_.size(); }
+
+ReadResult PackFolder::read_at(int c, uint64_t offset, uint64_t bytes, std::vector<uint8_t>& out, std::string& why,
+                               const ReadGate* gate, ReadTimes* times) const {
+    out.clear();
+    if (times) *times = ReadTimes();
+    if (c < 0 || size_t(c) >= containers_.size()) {
+        why = "no such container";
         return ReadResult::Invalid;
     }
-    return read_fd(fd, exact, bytes, out, why);
-#endif
+    const Container& k = *containers_[size_t(c)];
+    if (offset > k.size || bytes > k.size - offset) {
+        why = "bytes " + std::to_string((unsigned long long)offset) + " + " + std::to_string((unsigned long long)bytes) +
+              " are past its container " + k.name + "'s " + std::to_string((unsigned long long)k.size);
+        return ReadResult::Invalid;
+    }
+    if (!make_room(out, bytes, why)) return ReadResult::NoMemory;
+    const double t0 = now_seconds();
+    const bool ok = read_range(k.h, offset, out, gate, times, why);
+    if (times) times->read = now_seconds() - t0 - times->gated;  // the gate's waits apart
+    if (!ok) {
+        why = k.name + ": " + why;
+        out.clear();
+        return ReadResult::Invalid;
+    }
+    return ReadResult::Ok;
 }
 
 bool read_whole_file(const std::string& path, size_t limit, std::vector<uint8_t>& out, std::string& why) {
@@ -334,21 +469,21 @@ bool read_whole_file(const std::string& path, size_t limit, std::vector<uint8_t>
         why = "can't be opened";
         return false;
     }
-    return read_handle(h, false, limit, out, why) == ReadResult::Ok;
+    return read_handle(h, false, limit, out, why, nullptr, nullptr) == ReadResult::Ok;
 #elif defined(__vita__)
     const SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
     if (fd < 0) {
         why = "can't be opened";
         return false;
     }
-    return read_fd(fd, false, limit, out, why) == ReadResult::Ok;
+    return read_handle(fd, false, limit, out, why, nullptr, nullptr) == ReadResult::Ok;
 #else
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
         why = "can't be opened (or a symbolic link)";
         return false;
     }
-    return read_fd(fd, false, limit, out, why) == ReadResult::Ok;
+    return read_handle(fd, false, limit, out, why, nullptr, nullptr) == ReadResult::Ok;
 #endif
 }
 

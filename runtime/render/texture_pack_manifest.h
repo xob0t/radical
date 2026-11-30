@@ -3,14 +3,16 @@
 // game port declares may draw from pages. Pure parsing, no engine state, so it is unit-tested on its
 // own (tests/core/texture_pack_manifest_test.cpp).
 //
-// Format 6, little-endian:
-//   char[8] "RDTXPACK", u32 version (6), u32 sources, u32 pages, u32 passes, u32 flags (0), u32 groups
-//   per page:   u16 name length (1..64), the name ([A-Za-z0-9_.-], not starting with '.': a file
-//               next to the manifest), u16 width, u16 height (powers of two, 1..kMaxPageSide), u8
-//               texel format, u8 codec (a Codec), u8[2] 0, u32 bytes (the texels: width * height *
-//               the format's bytes a texel), u32 stored (the file's size: `bytes` with kCodecNone,
-//               1..lz4_bound(bytes) with kCodecLz4), u8[32] SHA-256 of the file (the bytes stored,
-//               compressed or not)
+// Format 7, little-endian:
+//   char[8] "RDTXPACK", u32 version (7), u32 sources, u32 pages, u32 passes, u32 flags (0), u32 groups,
+//   u32 containers (1..kMaxContainers; 0 only with no pages)
+//   per container: u16 name length (1..64), the name ([A-Za-z0-9_.-], not starting with '.': a file
+//               next to the manifest; no two the same), u64 size (the file's, > 0)
+//   per page:   u16 width, u16 height (powers of two, 1..kMaxPageSide), u8 texel format, u8 codec (a
+//               Codec), u16 container (its index), u32 bytes (the texels: width * height * the
+//               format's bytes a texel), u32 stored (`bytes` with kCodecNone, 1..lz4_bound(bytes) with
+//               kCodecLz4), u64 offset (of its stored bytes in the container), u8[32] SHA-256 of the
+//               stored bytes (compressed or not)
 //   per pass:   u8[32] SHA-256 of the vertex program, u8[32] of the fragment program (the game's own
 //               program bytes: DXBC for Direct3D 11); u8[32] and u8[32] the Cg digests of the
 //               vertex and fragment programs Radical runs for them on GXM (render/program_source.h,
@@ -27,19 +29,29 @@
 //               pages), u16 page indices, strictly increasing
 //   and nothing after.
 //
-// Format 5 is format 6 without the sources' XXH3-128. Format 4 is format 5 with every page
-// kCodecNone: its page record has u8[3] 0 after the texel format and no `stored`. Format 3 is format
-// 4 without the header's group count and without groups; it is read as a pack with no groups.
-// Formats 1 and 2 are refused.
+// A container holds its pages' stored bytes and nothing else: each page's [offset, offset + stored)
+// lies in it, no two pages' ranges overlap, and together they cover it (its size is the sum of its
+// pages' stored sizes). So every byte of a container is a byte of exactly one page, and is checked by
+// that page's SHA-256 whenever it is read. Pages are in their containers in any order: a port lays
+// them out in the order they are read (by group, say), and the engine reads a page at its offset on
+// a handle opened once (texture_pack_file.h).
 //
-// Which bytes are a source (texture_pack::adopt, at LoadImage): with format 6, bytes of the source's
+// Format 6 is format 7 with a file per page and no containers: its header has no container count, and
+// its page record is u16 name length (1..64), the name ([A-Za-z0-9_.-], not starting with '.': a file
+// next to the manifest), u16 width, u16 height, u8 texel format, u8 codec, u8[2] 0, u32 bytes, u32
+// stored (the file's size), u8[32] SHA-256 of the file. Format 5 is format 6 without the sources'
+// XXH3-128. Format 4 is format 5 with every page kCodecNone: its page record has u8[3] 0 after the
+// texel format and no `stored`. Format 3 is format 4 without the header's group count and without
+// groups; it is read as a pack with no groups. Formats 1 and 2 are refused.
+//
+// Which bytes are a source (texture_pack::adopt, at LoadImage): from format 6, bytes of the source's
 // size whose XXH3-128 is the source's; with 3 to 5, of its size and SHA-256. The SHA-256 stays in
-// format 6 for tools and for the full draw check, which checks both against the game's data
+// formats 6 and 7 for tools and for the full draw check, which checks both against the game's data
 // (render/texture_pack_check.cpp). Why: docs/texture-pack.md, "Identifying sources".
 //
-// Codecs: kCodecNone, the file is the texels; kCodecLz4, the file is one LZ4 block (the reference
-// library's block format, no frame) that decodes to exactly `bytes` bytes. The SHA-256 is checked on
-// the file's bytes before they are decoded, and a block that is malformed or decodes to any other
+// Codecs: kCodecNone, the stored bytes are the texels; kCodecLz4, they are one LZ4 block (the
+// reference library's block format, no frame) that decodes to exactly `bytes` bytes. The SHA-256 is
+// checked on the stored bytes before they are decoded, and a block that is malformed or decodes to any other
 // size is damage, as a wrong digest is (render/texture_pack_preload.h, read_page).
 //
 // A page group is a set of pages the port expects to be drawn close together in time (such as the
@@ -103,12 +115,14 @@ enum PassKind : uint8_t {
 };
 
 struct ManifestPage {
-    std::string file;
+    std::string file;    // formats 3 to 6: its own file; empty in format 7
+    int container = -1;  // format 7: the container that holds it (an index into Manifest::containers)
+    uint64_t offset = 0; // format 7: where its stored bytes start in the container
     int width = 0, height = 0;
     TexelFormat format = kRGBA8;
     Codec codec = kCodecNone;
     uint32_t bytes = 0;   // the texels
-    uint32_t stored = 0;  // the file (what the SHA-256 covers): `bytes` with kCodecNone
+    uint32_t stored = 0;  // the stored bytes (what the SHA-256 covers): `bytes` with kCodecNone
     uint8_t sha256[32] = {};
 };
 
@@ -137,15 +151,24 @@ struct ManifestSource {
     std::vector<ManifestFrame> frames;
 };
 
+// A file of a format 7 pack that holds pages' stored bytes.
+struct ManifestContainer {
+    std::string file;
+    uint64_t size = 0;
+};
+
 struct ManifestGroup {
     std::string name;
     std::vector<uint16_t> pages;  // strictly increasing
 };
 
 struct Manifest {
-    uint32_t version = 0;  // the format read: 3 (no groups), 4 (no codecs), 5 (no XXH3-128) or 6
+    uint32_t version = 0;  // the format read: 3 (no groups), 4 (no codecs), 5 (no XXH3-128), 6 (a file a page) or 7
     // Sources are identified by size and XXH3-128 (format 6 on), not size and SHA-256.
     bool sources_by_xxh3() const { return version >= 6; }
+    // Pages are ranges of containers (format 7), not files of their own.
+    bool in_containers() const { return version >= 7; }
+    std::vector<ManifestContainer> containers;
     std::vector<ManifestPage> pages;
     std::vector<ManifestPass> passes;
     std::vector<ManifestSource> sources;
@@ -155,7 +178,7 @@ struct Manifest {
     uint64_t index_cells = 0, index_entries = 0;
 };
 
-constexpr uint32_t kManifestVersion = 6;
+constexpr uint32_t kManifestVersion = 7;
 constexpr uint32_t kOldestManifestVersion = 3;  // read as a pack with no groups
 constexpr int kMaxSide = 16384;     // sources
 constexpr int kMaxPageSide = 4096;  // pages: every backend can make them (sceGxm's limit)
@@ -170,6 +193,7 @@ constexpr uint32_t kMaxPages = 65535;
 constexpr uint32_t kMaxPasses = 1024;
 constexpr uint64_t kMaxFrames = uint64_t(1) << 21;
 constexpr uint32_t kMaxGroups = 65535;
+constexpr uint32_t kMaxContainers = 256;
 constexpr uint64_t kMaxGroupEntries = uint64_t(1) << 20;  // page indices in all groups
 constexpr int kIndexCell = 64;
 constexpr uint64_t kMaxIndexCells = uint64_t(1) << 22;
@@ -180,6 +204,8 @@ constexpr uint64_t kMaxIndexEntries = uint64_t(1) << 23;
 // them.
 bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string& why);
 int texel_bytes(TexelFormat f);
+// Where a page's bytes are, for messages: its file, or "<container>@<offset>".
+std::string page_location(const Manifest& m, size_t page);
 inline bool is_pow2(int v) { return v > 0 && (v & (v - 1)) == 0; }
 
 }  // namespace radical::render::texture_pack

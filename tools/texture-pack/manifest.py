@@ -1,4 +1,4 @@
-"""Reads a texture pack's manifest (runtime/render/texture_pack_manifest.h, formats 3 to 6) and answers questions
+"""Reads a texture pack's manifest (runtime/render/texture_pack_manifest.h, formats 3 to 7) and answers questions
 the tools ask of it.
 
     python -I -B tools/texture-pack/manifest.py <manifest> summary
@@ -7,12 +7,18 @@ the tools ask of it.
     python -I -B tools/texture-pack/manifest.py <manifest> sha256
     python -I -B tools/texture-pack/manifest.py <manifest> verify
 
-probe-pages prints the manifest's own file name and the page files the draw check needs for source N (the Vita
-probe's check, hosts/vita/main.cpp, which draws every frame of source 0, in tiles when it is bigger than the target),
-one per line; all-files the manifest's name and every page's; sha256 the manifest's SHA-256. verify checks every page
-file as the engine does before it uploads one: its size is the stored size, its SHA-256 the manifest's, and an LZ4
-page decodes to exactly its texels' size (that needs the lz4 package; without it, LZ4 pages are checked up to the
-decode and said so). Exit 1 if any page fails.
+probe-pages prints the manifest's own file name and the files the draw check needs for source N (the Vita probe's
+check, hosts/vita/main.cpp, which draws every frame of source 0, in tiles when it is bigger than the target): its
+pages' files, or the containers that hold them; one per line. all-files prints the manifest's name and every file
+of the pack (pages or containers); sha256 the manifest's SHA-256. verify checks every page as the engine does before
+it uploads one: a page's own file, or a container, opened once as a regular file of the size the manifest gives; a
+page's stored bytes (its file, or its range of a container) of its SHA-256; and an LZ4 page decoded to exactly its
+texels' size (that needs the lz4 package; without it, LZ4 pages are checked up to the decode and said so). Exit 1 if
+any page fails.
+
+Format 7 keeps the pages in containers: files that hold their pages' stored bytes and nothing else, each page at an
+offset (`container`, `offset` in its record; `file` None). A container's records are in containers(); pack_files()
+lists the files a pack's folder holds besides its manifest, in either layout, and verify_pack() checks them all.
 
 Format 5 gives each page a codec (0: the texels as they are; 1: one LZ4 block) and the file's stored size; the
 SHA-256 covers the stored bytes. Formats 3 and 4 are read as every page uncompressed. Format 6 gives each source the
@@ -40,7 +46,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 MAGIC = b'RDTXPACK'
-VERSIONS = (3, 4, 5, 6)  # 3: no page groups; 4: no codecs; 5: no sources' XXH3-128
+VERSIONS = (3, 4, 5, 6, 7)  # 3: no page groups; 4: no codecs; 5: no sources' XXH3-128; 6: a file a page
 NEWEST = VERSIONS[-1]
 FORMATS = {1: 'RGBA 4444', 2: 'RGBA8'}
 TEXEL_BYTES = {1: 2, 2: 4}
@@ -57,6 +63,7 @@ MAX_PAGES = 65535
 MAX_PASSES = 1024
 MAX_FRAMES = 1 << 21
 MAX_GROUPS = 65535
+MAX_CONTAINERS = 256
 MAX_GROUP_ENTRIES = 1 << 20
 INDEX_CELL = 64
 MAX_INDEX_CELLS = 1 << 22
@@ -102,6 +109,18 @@ def read(data):
 
 def read_groups(data):
     """(pages, passes, sources, groups), groups as dicts with name and pages (indices); none in format 3."""
+    pages, passes, sources, groups, _containers = read_all(data)
+    return pages, passes, sources, groups
+
+
+def containers(data):
+    """Format 7's containers, as dicts with file and size; [] before format 7."""
+    return read_all(data)[4]
+
+
+def read_all(data):
+    """(pages, passes, sources, groups, containers). A format 7 page has `container` (an index into containers) and
+    `offset`, and `file` None; before format 7, `container` is None and `offset` 0."""
     try:
         return _parse(data)
     except struct.error as e:
@@ -111,10 +130,13 @@ def read_groups(data):
 def _parse(data):
     version = version_of(data)
     _, nsources, npages, npasses, flags = struct.unpack_from('<IIIII', data, 8)
-    pos, pages, passes, sources, groups = 28, [], [], [], []
-    ngroups = 0
+    pos, pages, passes, sources, groups, boxes = 28, [], [], [], [], []
+    ngroups = ncontainers = 0
     if version >= 4:
         (ngroups,) = struct.unpack_from('<I', data, pos)
+        pos += 4
+    if version >= 7:
+        (ncontainers,) = struct.unpack_from('<I', data, pos)
         pos += 4
     if flags:
         raise ValueError('unknown flags')
@@ -126,19 +148,50 @@ def _parse(data):
         raise ValueError(f'{nsources} sources: more than {MAX_SOURCES}')
     if npasses > MAX_PASSES:
         raise ValueError(f'{npasses} passes: more than {MAX_PASSES}')
-    if npages > (len(data) - pos) // (51 if version >= 5 else 47):
+    if version >= 7:
+        if ncontainers > MAX_CONTAINERS:
+            raise ValueError(f'{ncontainers} containers: more than {MAX_CONTAINERS}')
+        if ncontainers == 0 and npages > 0:
+            raise ValueError('pages and no container')
+        if ncontainers > (len(data) - pos) // 11:
+            raise ValueError(f"{ncontainers} containers don't fit the file")
+        for i in range(ncontainers):
+            at = f'container {i}'
+            (n,) = struct.unpack_from('<H', data, pos)
+            raw = data[pos + 2 : pos + 2 + n]
+            if len(raw) != n or n == 0 or n > 64:
+                raise ValueError(f'{at}: bad name length')
+            if not PAGE_NAME.fullmatch(raw):
+                raise ValueError(f'{at}: bad file name {raw!r}')
+            (size,) = struct.unpack_from('<Q', data, pos + 2 + n)
+            pos += 10 + n
+            if size == 0:
+                raise ValueError(f'{at}: no bytes')
+            name = raw.decode('ascii')
+            for k, b in enumerate(boxes):
+                if b['file'] == name:
+                    raise ValueError(f'{at}: the same name as container {k}')
+            boxes.append({'file': name, 'size': size})
+    min_page = 56 if version >= 7 else 51 if version >= 5 else 47
+    if npages > (len(data) - pos) // min_page:
         raise ValueError(f"{npages} pages don't fit the file")
     for i in range(npages):
         at = f'page {i}'
-        (n,) = struct.unpack_from('<H', data, pos)
-        raw = data[pos + 2 : pos + 2 + n]
-        if len(raw) != n:
-            raise ValueError(f'{at}: bad name length')
-        if not PAGE_NAME.fullmatch(raw):
-            raise ValueError(f'{at}: bad file name {raw!r}')
-        name = raw.decode('ascii')
-        pos += 2 + n
-        if version >= 5:
+        name, container, offset = None, None, 0
+        if version < 7:
+            (n,) = struct.unpack_from('<H', data, pos)
+            raw = data[pos + 2 : pos + 2 + n]
+            if len(raw) != n:
+                raise ValueError(f'{at}: bad name length')
+            if not PAGE_NAME.fullmatch(raw):
+                raise ValueError(f'{at}: bad file name {raw!r}')
+            name = raw.decode('ascii')
+            pos += 2 + n
+        if version >= 7:
+            w, h, fmt, codec, container, size, stored, offset = struct.unpack_from('<HHBBHIIQ', data, pos)
+            zero = 0
+            pos += 24
+        elif version >= 5:
             w, h, fmt, codec, zero, size, stored = struct.unpack_from('<HHBBHII', data, pos)
             pos += 16
         else:
@@ -167,8 +220,27 @@ def _parse(data):
             raise ValueError(f'{at}: stored {stored} bytes uncompressed, not its {size}')
         if codec == CODEC_LZ4 and not 0 < stored <= lz4_bound(size):
             raise ValueError(f'{at}: {stored} LZ4 bytes, not 1 to {lz4_bound(size)} for {size}')
-        pages.append({'file': name, 'width': w, 'height': h, 'format': fmt, 'codec': codec, 'bytes': size, 'stored': stored,
-                      'sha256': digest.hex()})
+        if version >= 7:
+            if container >= ncontainers:
+                raise ValueError(f'{at}: no container {container}')
+            if offset > boxes[container]['size'] or stored > boxes[container]['size'] - offset:
+                raise ValueError(f"{at}: bytes {offset} + {stored} are past its container's {boxes[container]['size']}")
+        pages.append({'file': name, 'container': container, 'offset': offset, 'width': w, 'height': h, 'format': fmt,
+                      'codec': codec, 'bytes': size, 'stored': stored, 'sha256': digest.hex()})
+    if version >= 7:
+        # Each container is exactly its pages: no two ranges overlap, and they add up to its size.
+        order = sorted(range(npages), key=lambda i: (pages[i]['container'], pages[i]['offset'], i))
+        held = [0] * ncontainers
+        for k, i in enumerate(order):
+            pg = pages[i]
+            if k:
+                prev = pages[order[k - 1]]
+                if prev['container'] == pg['container'] and prev['offset'] + prev['stored'] > pg['offset']:
+                    raise ValueError(f"page {max(order[k - 1], i)}: its bytes overlap page {min(order[k - 1], i)}'s")
+            held[pg['container']] += pg['stored']
+        for c, b in enumerate(boxes):
+            if held[c] != b['size']:
+                raise ValueError(f"container {c}: {b['size']} bytes, and its pages hold {held[c]}")
     if npasses > (len(data) - pos) // 132:
         raise ValueError(f"{npasses} passes don't fit the file")
     seen = {}
@@ -287,7 +359,7 @@ def _parse(data):
             if src[key] in first:
                 raise ValueError(f"source {s}: the same digest ({what}) as source {first[src[key]]}")
             first[src[key]] = s
-    return pages, passes, sources, groups
+    return pages, passes, sources, groups, boxes
 
 
 def _cells(lo, hi, side):
@@ -429,10 +501,48 @@ def check_page_bytes(page, data, decompress):
 
 
 def verify_page(folder, page, decompress):
-    """None if the page's file is what the manifest says (as the engine checks it before upload), else why not.
-    decompress: lz4.block.decompress, or None to stop an LZ4 page's check before its decode."""
+    """None if a format 3 to 6 page's file is what the manifest says (as the engine checks it before upload), else why
+    not. decompress: lz4.block.decompress, or None to stop an LZ4 page's check before its decode. (A format 7 page is in
+    a container: verify_pack.)"""
+    if page['file'] is None:
+        return 'in a container: check it with verify_pack'
     data, why = read_page_file(folder, page['file'], page['stored'])
     return why if why else check_page_bytes(page, data, decompress)
+
+
+def pack_files(data):
+    """The files a pack's folder holds besides its manifest, as [(name, size)]: format 7's containers, or each page's own
+    file (its stored size)."""
+    pages, _, _, _, boxes = read_all(data)
+    if version_of(data) >= 7:
+        return [(b['file'], b['size']) for b in boxes]
+    return [(p['file'], p['stored']) for p in pages]
+
+
+def verify_pack(folder, data, decompress, files=None):
+    """Every page of the manifest `data`, checked as the engine checks it before upload: [(page index, why)] for each
+    that fails, [] when all pass. Each file of the pack (pack_files) is read once, as the engine opens it: a regular
+    file right in the folder, of the manifest's size on its handle (read_page_file); then each page's stored bytes (the
+    file, or its range of a container) by check_page_bytes. files: a dict that gets {name: bytes} of every file read,
+    for a caller that sends what it checked."""
+    pages, _, _, _, boxes = read_all(data)
+    got, bad = {}, []
+    for name, size in pack_files(data):
+        body, why = read_page_file(folder, name, size)
+        got[name] = (body, why)
+        if files is not None and body is not None:
+            files[name] = body
+    for i, p in enumerate(pages):
+        name = p['file'] if p['container'] is None else boxes[p['container']]['file']
+        body, why = got[name]
+        if why:
+            bad.append((i, f'{name}: {why}'))
+            continue
+        chunk = body if p['container'] is None else body[p['offset'] : p['offset'] + p['stored']]
+        why = check_page_bytes(p, chunk, decompress)
+        if why:
+            bad.append((i, why if p['container'] is None else f"{name} at {p['offset']}: {why}"))
+    return bad
 
 
 def main():
@@ -446,20 +556,18 @@ def main():
     if a.what == 'sha256':
         print(hashlib.sha256(data).hexdigest())
         return
-    pages, passes, sources, groups = read_groups(data)
+    pages, passes, sources, groups, boxes = read_all(data)
     if a.what == 'verify':
         decompress = lz4_decoder()
         lz4_pages = sum(1 for p in pages if p['codec'] == CODEC_LZ4)
-        bad = 0
-        for i, p in enumerate(pages):
-            why = verify_page(path.parent, p, decompress)
-            if why:
-                bad += 1
-                print(f'page {i} ({p["file"]}): {why}')
+        bad = verify_pack(path.parent, data, decompress)
+        for i, why in bad:
+            print(f'page {i}: {why}')
         note = ''
         if lz4_pages and not decompress:
             note = f'; {lz4_pages} LZ4 pages checked by size and SHA-256 only (no lz4 package to decode them)'
-        print(f'{len(pages) - bad} of {len(pages)} pages verified{note}')
+        where = f' in {len(boxes)} container{"s" if len(boxes) != 1 else ""}' if boxes else ''
+        print(f'{len(pages) - len(bad)} of {len(pages)} pages verified{where}{note}')
         sys.exit(1 if bad else 0)
     if a.what == 'summary':
         total = sum(p['bytes'] for p in pages)
@@ -467,8 +575,9 @@ def main():
         fmts = sorted({FORMATS.get(p['format'], '?') for p in pages})
         codecs = collections.Counter(CODECS[p['codec']] for p in pages)
         grouped = len({i for g in groups for i in g['pages']})
-        print(f'{len(sources)} sources, {sum(len(s["frames"]) for s in sources)} frames, {len(pages)} pages, '
-              f'{total / 2**20:.1f} MiB as {", ".join(fmts)}, {stored / 2**20:.1f} MiB of files '
+        where = f' in {len(boxes)} container{"s" if len(boxes) != 1 else ""}' if boxes else ''
+        print(f'format {version_of(data)}: {len(sources)} sources, {sum(len(s["frames"]) for s in sources)} frames, '
+              f'{len(pages)} pages, {total / 2**20:.1f} MiB as {", ".join(fmts)}, {stored / 2**20:.1f} MiB stored{where} '
               f'({", ".join(f"{n} {c}" for c, n in sorted(codecs.items()))}); {len(passes)} declared passes; '
               f'{len(groups)} page groups ({grouped} pages in at least one)')
         for p in passes:
@@ -478,13 +587,14 @@ def main():
         return
     if a.what == 'all-files':
         print(path.name)
-        for p in pages:
-            print(p['file'])
+        for name, _size in pack_files(data):
+            print(name)
         return
     need = sorted({f[4] for f in sources[a.source]['frames']})
     print(path.name)
-    for p in need:
-        print(pages[p]['file'])
+    names = [pages[p]['file'] if pages[p]['container'] is None else boxes[pages[p]['container']]['file'] for p in need]
+    for name in dict.fromkeys(names):
+        print(name)
 
 
 if __name__ == '__main__':

@@ -7,6 +7,13 @@ namespace radical::render::texture_pack {
 
 int texel_bytes(TexelFormat f) { return f == kRGBA4444 ? 2 : 4; }
 
+std::string page_location(const Manifest& m, size_t page) {
+    if (page >= m.pages.size()) return "page " + std::to_string(page);
+    const ManifestPage& p = m.pages[page];
+    if (p.container < 0 || size_t(p.container) >= m.containers.size()) return p.file;
+    return m.containers[size_t(p.container)].file + "@" + std::to_string((unsigned long long)p.offset);
+}
+
 bool ManifestPass::gxm_declared() const {
     for (int i = 0; i < 32; i++)
         if (gxm_vs_sha256[i] | gxm_ps_sha256[i]) return true;
@@ -92,6 +99,7 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
         return fail(why, "version " + std::to_string(version) + ", not " + std::to_string(kOldestManifestVersion) + " to " +
                              std::to_string(kManifestVersion));
     const uint32_t ngroups = version >= 4 ? r.u32() : 0;
+    const uint32_t ncontainers = version >= 7 ? r.u32() : 0;
     if (r.bad) return fail(why, "truncated header");
     out.version = version;
     if (flags != 0) return fail(why, "unknown flags");
@@ -99,21 +107,46 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
     if (npages > kMaxPages) return fail(why, std::to_string(npages) + " pages: more than " + std::to_string(kMaxPages));
     if (nsources > kMaxSources) return fail(why, std::to_string(nsources) + " sources: more than " + std::to_string(kMaxSources));
     if (npasses > kMaxPasses) return fail(why, std::to_string(npasses) + " passes: more than " + std::to_string(kMaxPasses));
-    // The smallest page record is 2 + 1 + 44 bytes (format 5 on: 2 + 1 + 48), the smallest pass 132 and
-    // the smallest source 52 (format 6: 68): counts beyond what the file can hold are damage, found before anything is
-    // allocated.
-    const size_t min_page = version >= 5 ? 51 : 47;
+    // Format 7's containers. The smallest record is 2 + 1 + 8 bytes.
+    if (version >= 7) {
+        if (ncontainers > kMaxContainers)
+            return fail(why, std::to_string(ncontainers) + " containers: more than " + std::to_string(kMaxContainers));
+        if (ncontainers == 0 && npages > 0) return fail(why, "pages and no container");
+        if (ncontainers > r.left() / 11) return fail(why, std::to_string(ncontainers) + " containers don't fit the file");
+        out.containers.resize(ncontainers);
+        for (uint32_t i = 0; i < ncontainers; i++) {
+            ManifestContainer& c = out.containers[i];
+            const std::string at = "container " + std::to_string(i);
+            if (!r.name(r.u16(), c.file)) return fail(why, at + ": bad name length");
+            if (!valid_name(c.file, true)) return fail(why, at + ": bad file name");
+            c.size = r.u64();
+            if (r.bad) return fail(why, "truncated container records");
+            if (c.size == 0) return fail(why, at + ": no bytes");
+            for (uint32_t k = 0; k < i; k++)
+                if (out.containers[k].file == c.file) return fail(why, at + ": the same name as container " + std::to_string(k));
+        }
+    }
+    // The smallest page record is 2 + 1 + 44 bytes (formats 5 and 6: 2 + 1 + 48; format 7: 56), the
+    // smallest pass 132 and the smallest source 52 (format 6 on: 68): counts beyond what the file can
+    // hold are damage, found before anything is allocated.
+    const size_t min_page = version >= 7 ? 56 : version >= 5 ? 51 : 47;
     if (npages > r.left() / min_page) return fail(why, std::to_string(npages) + " pages don't fit the file");
     out.pages.resize(npages);
     for (uint32_t i = 0; i < npages; i++) {
         ManifestPage& pg = out.pages[i];
         const std::string at = "page " + std::to_string(i);
-        if (!r.name(r.u16(), pg.file)) return fail(why, at + ": bad name length");
-        if (!valid_name(pg.file, true)) return fail(why, at + ": bad file name");
+        if (version < 7) {
+            if (!r.name(r.u16(), pg.file)) return fail(why, at + ": bad name length");
+            if (!valid_name(pg.file, true)) return fail(why, at + ": bad file name");
+        }
         pg.width = r.u16();
         pg.height = r.u16();
         uint32_t fmt, codec = kCodecNone, zero = 0;
-        if (version >= 5) {
+        if (version >= 7) {
+            fmt = r.u8();
+            codec = r.u8();
+            pg.container = r.u16();
+        } else if (version >= 5) {
             fmt = r.u8();
             codec = r.u8();
             zero = r.u16();
@@ -122,6 +155,7 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
         }
         pg.bytes = r.u32();
         pg.stored = version >= 5 ? r.u32() : pg.bytes;
+        if (version >= 7) pg.offset = r.u64();
         r.take(pg.sha256, 32);
         if (r.bad) return fail(why, "truncated page records");
         if (pg.width < 1 || pg.height < 1) return fail(why, at + ": bad size");
@@ -141,6 +175,37 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
         if (pg.codec == kCodecLz4 && (pg.stored == 0 || pg.stored > lz4_bound(pg.bytes)))
             return fail(why, at + ": " + std::to_string(pg.stored) + " LZ4 bytes, not 1 to " + std::to_string(lz4_bound(pg.bytes)) +
                                  " for " + std::to_string(pg.bytes));
+        if (version >= 7) {
+            if (pg.container >= int(ncontainers)) return fail(why, at + ": no container " + std::to_string(pg.container));
+            const uint64_t size = out.containers[size_t(pg.container)].size;
+            if (pg.offset > size || pg.stored > size - pg.offset)
+                return fail(why, at + ": bytes " + std::to_string(pg.offset) + " + " + std::to_string(pg.stored) +
+                                     " are past its container's " + std::to_string(size));
+        }
+    }
+    if (version >= 7) {
+        // Each container is exactly its pages: no two ranges overlap, and they add up to its size.
+        std::vector<uint32_t> order(npages);
+        for (uint32_t i = 0; i < npages; i++) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            const ManifestPage &x = out.pages[a], &y = out.pages[b];
+            return x.container != y.container ? x.container < y.container : x.offset != y.offset ? x.offset < y.offset : a < b;
+        });
+        std::vector<uint64_t> held(ncontainers, 0);
+        for (size_t k = 0; k < order.size(); k++) {
+            const ManifestPage& pg = out.pages[order[k]];
+            if (k > 0) {
+                const ManifestPage& prev = out.pages[order[k - 1]];
+                if (prev.container == pg.container && prev.offset + prev.stored > pg.offset)
+                    return fail(why, "page " + std::to_string(std::max(order[k - 1], order[k])) + ": its bytes overlap page " +
+                                         std::to_string(std::min(order[k - 1], order[k])) + "'s");
+            }
+            held[size_t(pg.container)] += pg.stored;
+        }
+        for (uint32_t c = 0; c < ncontainers; c++)
+            if (held[c] != out.containers[c].size)
+                return fail(why, "container " + std::to_string(c) + ": " + std::to_string(out.containers[c].size) +
+                                     " bytes, and its pages hold " + std::to_string(held[c]));
     }
     if (npasses > r.left() / 132) return fail(why, std::to_string(npasses) + " passes don't fit the file");
     out.passes.resize(npasses);

@@ -6,6 +6,9 @@ damaged, cut and wrongly sized LZ4 pages. It refuses the page sizes, formats and
 page, a side over 4096, an unknown format, a name with a slash), and the sources and passes it refuses; and a page
 whose LZ4 block decodes to fewer bytes than the page has, or whose size on disk isn't its stored size, isn't
 verified. Format 6's sources carry their XXH3-128 (two sources with one are refused), and format 5's don't.
+Format 7's pages are ranges of containers: the reader refuses what the engine refuses (gaps, overlaps, ranges past
+the end, unknown containers, bad or repeated names), and verify_pack reads each container once and checks each
+page's range, naming a damaged page alone.
 
     python -I -B -m unittest discover -s tools/tests
 """
@@ -156,7 +159,7 @@ class SourceIdTest(unittest.TestCase):
                      'same digest (SHA-256)')
         # The version decides the record's layout: a format 5 source read as format 6 isn't one.
         self.refused(pack([], npages=1, version=6, sources=[source()]), '')
-        self.refused(pack([], npages=1, version=7, sources=[source(xxh3=x)]), 'version 7')
+        self.refused(pack([], npages=1, version=8, sources=[source(xxh3=x)]), 'version 8')
 
 
 class SourceProofTest(unittest.TestCase):
@@ -267,6 +270,113 @@ class CodecTest(unittest.TestCase):
             flipped[len(block) // 2] ^= 1
             (Path(d) / 'p0.bin').write_bytes(bytes(flipped))
             self.assertIn('SHA-256', manifest.verify_page(d, page, dec))
+
+
+def pack7(pages, boxes=None, sources=None, groups=()):
+    """A format 7 manifest. pages: (codec, bytes, stored, container, offset, stored bytes); boxes: (name, size), by
+    default one 'pages.bin' of the pages' stored sizes."""
+    if boxes is None:
+        boxes = [(b'pages.bin', sum(pg[2] for pg in pages))]
+    if sources is None:
+        sources = [source(frames=((0, 0, 8, 8, 0, 1),), xxh3=b'\x09' * 16)]
+    out = bytearray(b'RDTXPACK' + struct.pack('<IIIIIII', 7, len(sources), len(pages), 0, 0, len(groups), len(boxes)))
+    for name, size in boxes:
+        out += struct.pack('<H', len(name)) + name + struct.pack('<Q', size)
+    for codec, nbytes, stored, box, offset, body in pages:
+        out += struct.pack('<HHBBHIIQ', 16, 16, 2, codec, box, nbytes, stored, offset) + hashlib.sha256(body).digest()
+    for src in sources:
+        out += src
+    for name, members in groups:
+        out += struct.pack('<H', len(name)) + name + struct.pack('<I', len(members)) + struct.pack(f'<{len(members)}H', *members)
+    return bytes(out)
+
+
+class ContainerTest(unittest.TestCase):
+    """Format 7: pages as ranges of containers, which tile them exactly (texture_pack_manifest.cpp)."""
+
+    def refused(self, data, what):
+        with self.assertRaises(ValueError) as e:
+            manifest.read_groups(data)
+        self.assertIn(what, str(e.exception))
+
+    @staticmethod
+    def two(size=None, off1=100, box1=0, boxes=None):
+        pages = [(1, 1024, 100, 0, 0, b'a'), (1, 1024, 40, box1, off1, b'b')]
+        return pack7(pages, boxes if boxes is not None else [(b'pages.bin', 140 if size is None else size)])
+
+    def test_good(self):
+        pages, _, _, _, boxes = manifest.read_all(self.two())
+        self.assertEqual(boxes, [{'file': 'pages.bin', 'size': 140}])
+        self.assertEqual([(p['file'], p['container'], p['offset'], p['stored']) for p in pages],
+                         [(None, 0, 0, 100), (None, 0, 100, 40)])
+        self.assertEqual(manifest.pack_files(self.two()), [('pages.bin', 140)])
+        # Laid out in another order than the pages' indices.
+        other = pack7([(1, 1024, 100, 0, 40, b'a'), (1, 1024, 40, 0, 0, b'b')])
+        self.assertEqual([p['offset'] for p in manifest.read_groups(other)[0]], [40, 0])
+        two = self.two(off1=0, box1=1, boxes=[(b'a.bin', 100), (b'b.bin', 40)])
+        self.assertEqual(manifest.pack_files(two), [('a.bin', 100), ('b.bin', 40)])
+        # Format 6 lists a file a page.
+        six = pack([], npages=2, version=6, records=[(0, 1024, 0, b''), (0, 1024, 0, b'')])
+        self.assertEqual(manifest.pack_files(six), [('p0.bin', 1024), ('p1.bin', 1024)])
+        self.assertEqual(manifest.containers(six), [])
+
+    def test_refused(self):
+        self.refused(self.two(141), 'pages hold')
+        self.refused(self.two(141, 101), 'pages hold')
+        self.refused(self.two(139), 'past its container')
+        self.refused(self.two(140, 99), 'overlap')
+        self.refused(self.two(100, 0), 'overlap')
+        self.refused(self.two(140, 2**63), 'past its container')
+        self.refused(self.two(0), 'no bytes')
+        self.refused(self.two(box1=1), 'no container')
+        self.refused(self.two(off1=0, box1=1, boxes=[(b'a.bin', 100), (b'a.bin', 40)]), 'same name')
+        self.refused(self.two(off1=0, box1=1, boxes=[(b'a.bin', 100), (b'b.bin', 40), (b'c.bin', 10)]), 'pages hold')
+        for name in (b'../c.bin', b'a/b.bin', b'.hidden', b'a:b'):
+            self.refused(self.two(boxes=[(name, 140)]), 'name')
+        self.refused(pack7([(1, 1024, 100, 0, 0, b'a')], boxes=[]), 'no container')
+        many = bytearray(self.two())
+        many[32] = 0xff
+        self.refused(bytes(many), "don't fit")
+        many[33] = 1
+        self.refused(bytes(many), 'more than')
+        # The version decides the layout.
+        six_as_seven = bytearray(pack([], npages=1, version=6, records=[(0, 1024, 0, b'')], sources=[source(xxh3=b'\x01' * 16)]))
+        six_as_seven[8] = 7
+        self.refused(bytes(six_as_seven), '')
+
+    def test_verify(self):
+        try:
+            import lz4.block
+        except ImportError:
+            self.skipTest('no lz4 package')
+        import tempfile
+        texels = [bytes(range(256)) * 4, bytes(reversed(range(256))) * 4, b'\0' * 1024]
+        blocks = [lz4.block.compress(t, mode='high_compression', compression=12, store_size=False) for t in texels]
+        # Laid out last page first.
+        offsets, box = {}, b''
+        for i in (2, 1, 0):
+            offsets[i] = len(box)
+            box += blocks[i]
+        data = pack7([(1, 1024, len(blocks[i]), 0, offsets[i], blocks[i]) for i in range(3)])
+        dec = manifest.lz4_decoder()
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'pages.bin').write_bytes(box)
+            files = {}
+            self.assertEqual(manifest.verify_pack(d, data, dec, files), [])
+            self.assertEqual(files, {'pages.bin': box})
+            flipped = bytearray(box)
+            flipped[offsets[1] + 3] ^= 1
+            (Path(d) / 'pages.bin').write_bytes(bytes(flipped))
+            bad = manifest.verify_pack(d, data, dec)
+            self.assertEqual([i for i, _ in bad], [1])
+            self.assertIn('SHA-256', bad[0][1])
+            (Path(d) / 'pages.bin').write_bytes(box + b'\0')
+            bad = manifest.verify_pack(d, data, dec)
+            self.assertEqual(len(bad), 3)
+            self.assertIn('bytes, not', bad[0][1])
+            (Path(d) / 'pages.bin').unlink()
+            self.assertEqual(len(manifest.verify_pack(d, data, dec)), 3)
+            self.assertIn('container', manifest.verify_page(d, manifest.read_groups(data)[0][0], dec))
 
 
 if __name__ == '__main__':
