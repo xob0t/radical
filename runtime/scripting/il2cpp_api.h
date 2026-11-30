@@ -160,6 +160,8 @@ enum Il2CppTypeEnum : int {
     /* runtime/player/stats: memory figures for the log */                                          \
     X(int64_t, il2cpp_gc_get_heap_size, (), false)                                                   \
     X(int64_t, il2cpp_gc_get_used_size, (), false)                                                   \
+    /* runtime/scripting/managed: the table that keeps wrappers alive */                            \
+    X(void*, il2cpp_gc_alloc_fixed, (size_t size), true)                                             \
     /* runtime/scripting/gc: the incremental GC's slice at a frame's end */                         \
     X(bool, il2cpp_gc_is_incremental, (), false)                                                     \
     X(int32_t, il2cpp_gc_collect_a_little, (), false)                                                \

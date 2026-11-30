@@ -64,7 +64,11 @@ public:
     uint32_t creation = 0;
     // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
     Il2CppClass* managed_class = nullptr;
-    // Strong GC handle to the managed wrapper, or null until one is made.
+    // The managed wrapper's place in the table that keeps wrappers alive (scripting/managed.cpp, "Wrappers"), from 1;
+    // 0 until one is bound.
+    uint32_t wrapper_slot = 0;
+    // The GC handle icalls return the wrapper as (managed::return_object), or null until one is asked for. It is
+    // strong; it also keeps the wrapper alive if the table is full.
     void* wrapper_handle = nullptr;
 
     bool is_component() const;

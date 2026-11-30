@@ -152,7 +152,58 @@ How a collection runs in each mode:
 - After start-up T2D allocates little: 0.6 KiB a frame on the title, about 1 KiB while playing (`gc_alloc_kib`). The start-up's collections come from the atlases' PNG bytes (frames 49-57 allocate 2.4-10.6 MiB each, in frames that take 0.6-2.4 s anyway). While playing, the GC that stops the world collected about every 2,600 frames (45 s), each a stop of about 85 ms; the incremental GC collects about every 1,500 frames, each costing one frame of about 36 ms.
 - Frames that read texture pages vary from run to run as much as between the modes (p99 while playing 20-111 ms in either), so the GC is compared by its own columns, not by p99.
 - On Vita3K the same runs stop the world for 23.5 ms (p50, max 28.1) against 3.1 ms (max 7.5).
-- **The finishing stop is most of what is left** (19-20 ms on the console). It pushes every root again, and IL2CPP's strong GC handles are roots (libil2cpp registers each block of them, `GCHandle.cpp`); Radical holds one strong handle for each native object's managed wrapper (`managed::bind_wrapper`), and T2D has about 155,000 of them (its Meshes). That the handles are most of the 19 ms is a guess, not measured. Weak handles for wrappers that hold no managed state would shrink it, but change when a wrapper is made again; not done here.
+- The finishing stop was 19-20 ms on the console: 16.7 ms of it was libil2cpp's GC handles for the wrappers. Fixed below ("The finishing stop").
+
+#### The finishing stop (2026-12-01)
+
+**Where its time went.** `RADICAL_GC_PROFILE` (below) timed every stop of a level 1 run on .139, on main's code. In each finishing stop of a partial collection while playing (19.2-19.6 ms):
+
+| | ms |
+|---|---|
+| suspending the other threads and reading their registers | 0.06 |
+| the core fence | 0.07-0.12 |
+| the dirty pages: the dirty bits read, the marked objects on 5-6 dirty pages pushed, and their marking | 2.3-2.6 |
+| **libil2cpp's registered roots, and their marking** | **16.6-16.8** |
+| the stacks and saved registers (2 KiB) | 0.05 |
+| the rest of the mark (ephemerons 0.01) | 0.01-0.02 |
+| resuming the threads | 0.02 |
+
+The registered roots are the blocks of strong GC handles: libil2cpp registers each block of 992 as a root (`GCHandle.cpp`), and nothing else registers one (the Mono debugger API aside). Boehm pushes every root in every stop. Under `MANUAL_VDB` it does so whether the memory changed or not, the finishing stop of an incremental collection included. Radical held one strong handle per native object's managed wrapper (`managed::bind_wrapper`), and T2D has 155,073 wrappers, nearly all Meshes its `Main.main` makes. Marking from 155k handles whose objects are already marked costs about 0.11 µs a handle. Before the Meshes exist the same phase costs 0.01-0.13 ms. Bdwgc has no static roots in this build (0 KiB: libil2cpp sets `GC_no_dls`, and keeps classes' static fields in uncollectable heap objects).
+
+**The fix** (`runtime/scripting/managed.cpp`, "Wrappers"):
+- A native object keeps its wrapper alive through a slot in a table, not through a GC handle.
+- The table is libil2cpp's uncollectable memory (`il2cpp_gc_alloc_fixed`, where libil2cpp keeps classes' static fields), in chunks of 504 slots (2016 bytes on the Vita, two to a heap block). Slots are written through the write barrier (`managed::store_ref`).
+- Boehm marks uncollectable objects like any other: a partial collection rescans only the blocks written since it last read the dirty bits, and a full one scans all of them, in steps, as it does all uncollectable objects. That is the mechanism libil2cpp's static fields already rely on in incremental mode.
+- **Lifetimes are unchanged.** A wrapper is held from `bind_wrapper` for as long as the native object is: the table never drops a slot, and a new bind of the same native object replaces it, as the handle was replaced before. The references are strong, as the handle's were.
+- **The handle icalls return.** Unity 6 icalls return an object as a GC handle (`Unmarshal.UnmarshalUnityObject` reads its target), so `managed::return_object` still needs one. It is now made at the object's first return, strong as before, kept with the native object, and freed by a new bind, as before. Only objects an icall has returned have one: 984 in T2D's level 1, against 155,073 before.
+- If the table were full (8.3 million wrappers) or its memory couldn't be had, a native object falls back to the strong handle it held before.
+- The run's end logs the counts: `gc  wrappers: N bound in the keep-alive table; M GC handles for them`.
+
+**After the fix**, the same profile's finishing stops while playing are 2.7-3.0 ms: the registered roots 0.12-0.17 ms, the dirty pages 2.4-2.6 ms, the rest as before. The dirty-page phase is now most of the stop. With 5 dirty pages there is little to mark. The phase also walks every heap block's header (`GC_push_next_marked_dirty`, about 7,300 blocks for 28.7 MiB) to find the dirty ones, and that walk is likely most of it; it wasn't timed apart. It is Boehm's own code, and isn't changed here.
+
+**A/B on .139** (2026-12-01, one session, interleaved: the title once each, level 1 twice each; 444 MHz, the format 6 pack `texture-pack-f6`, `RADICAL_FIXED_DT=1`, the shader cache kept; T2D's package from its main, the VPKs differing only in Radical: main `1cadab0` and this change; every run `RESULT exit 0` after every frame, 0 managed exceptions; t2d-radical `work/vita/console/20261130-2245..2305-console` of the run's worktree):
+
+| | main | this change |
+|---|---|---|
+| level 1: world stops, p50 / p90 / max | 3.29-3.32 / 19.23-19.25 / 19.48-19.85 ms | 2.81-2.86 / 3.22-3.25 / 4.31-4.36 ms |
+| level 1: the world stopped in all (stops) | 341.0-343.3 ms (41-42) | 88.9-89.4 ms (33) |
+| level 1: the collector's own time | 378-381 ms | 119 ms |
+| title: world stops p50 / max; in all | 3.29 / 19.44 ms; 276.5 ms | 2.85 / 3.99 ms; 87.6 ms |
+| collections, title / level 1 | 20 / 23 | 21 / 22 |
+| collections while playing (frames 100-3999) | 2, at 2294 and 3811-3813 | 1, at 2496 |
+| the frame that finishes such a collection | 34.6-36.9 ms (its stop 19.1-19.9) | 18.3-18.4 ms (its stop 2.3-2.4) |
+| the frame that starts it | 18.9-19.7 ms (a 3.0-3.2 ms stop) | 19.6 ms (a 3.0 ms stop) |
+| start-up: frame 100 ends (title; level runs) | 22.6 s; 22.9 and 25.2 s | 22.7 s; 22.8 and 25.1 s |
+| GC heap; C heap peak taken (level) | 28.7 MiB; 158.4 and 158.0 MiB | 28.7 MiB; 159.9 and 156.9 MiB |
+| level 1, frames 10-3999: work p50 / p99 | 16.52 / 26.9-29.2 ms | 16.51 / 28.1-122.3 ms |
+
+- The longest stop of a run falls from about 20 ms to about 4 ms. The frame that finishes a collection takes about as long as any other playing frame, and is no longer the longest the GC makes.
+- Start-up didn't change: 155k table writes in `Main.main` cost no more than 155k handle allocations did. The heaps are within the runs' spread. The table is 0.6 MiB of the GC heap, and the handle blocks it replaces were 0.6 MiB of the C heap.
+- Both branch level runs had their first collection after start-up 200 frames later than main's (frame 2494 against 2288). Neither 4,000-frame run lasted long enough for a second one. Collections start by bytes allocated against the heap's size, which the table's chunks add to; the gap between two collections wasn't measured.
+- On Vita3K (instance 44, the same level 1 run, this change): `RESULT exit 0` after 4,000 frames, the stops p50 0.72 / max 3.13 ms (3.1 / 7.5 before), 32.3 ms in all; the collection while playing finishes in an 18.9 ms frame. Gate 1 passes 121/121 on Vita3K in both GC modes with this platform layer (the profile off).
+- Page reads on the card again set p99. In the branch level run with a p99 of 122 ms, none of the frames over 60 ms after frame 100 has a GC stop, and most of them load pages on the main thread (100-1,070 ms; "Frames that read texture pages", above). So the GC is compared by its own columns.
+
+**`RADICAL_GC_PROFILE=1|2`** (Vita, `il2cpp-vita/gc/vita_gc_profile.h`): each stop of the world is timed in the phases above, and the end of the run logs one line a stop (`gc  stop N at T s: suspend fence dirty roots stacks rest [ephemerons] resume = total; dirty pages, static roots, stacks, mark stack, flags`). The phases' edges are the platform layer's own calls: the stop and the start of the world, `GC_push_other_roots` (wrapped while profiling), `GC_push_all_stacks`, and libil2cpp's mark-stack-empty proc. Mode 1 takes only the times at those edges, so the marking happens in whatever phase Boehm does it. Mode 2 also empties the mark stack at each edge, so each phase is charged with the marking of what it pushed. In mode 2 a stop can't be abandoned at the time limit while the mark stack is being emptied, so its start-up stops run longer than without it (up to 70-79 ms in T2D's start-up); compare stops of the same kind only. Off, a stop costs one test more.
 
 ### ARM icall thunks (`runtime/scripting/stubs_arm.*`)
 

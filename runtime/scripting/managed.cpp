@@ -1,8 +1,10 @@
 #include "scripting/managed.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #include "core/log.h"
 #include "core/object.h"
@@ -244,16 +246,85 @@ void set_cached_ptr(Il2CppObject* obj, const Object* native) {
         reinterpret_cast<intptr_t>(native);
 }
 
+// Wrappers. A native object keeps its managed wrapper alive for as long as it lives, as a strong GC handle would. It
+// used to be one: a strong handle per wrapper. libil2cpp registers every block of strong handles as a root
+// (GCHandle.cpp), and Boehm pushes every root again in each stop of the world, the stop that ends an incremental
+// collection included. With T2D's 155,000 Meshes that was 16.7 ms of a 19.3 ms finishing stop on a console
+// (docs/vita-game.md, "The GC"). The references are now kept in a table in libil2cpp's uncollectable memory
+// (il2cpp_gc_alloc_fixed, where it keeps classes' static fields) and stored through the write barrier. Boehm marks
+// such memory like any heap object: an incremental collection rescans only the pages written since it last looked,
+// and a full one all of it. A wrapper is held from bind_wrapper on, exactly as the handle held it; nothing removes
+// it but a new bind of the same native object, as before.
+// The GC handle an icall returns an object as (Unmarshal.UnmarshalUnityObject reads its target) is made when one is
+// first asked for, strong as before, and kept with the native object; so only objects that icalls return are roots.
+// Slots are only ever added: the table's chunks never move, so a slot is read without the lock.
+namespace {
+
+// 2016 bytes a chunk on 32-bit ARM: two to a 4 KiB heap block, so writing one slot dirties one block, whether or not
+// Boehm adds its byte past the end. On 64-bit (PC) a chunk is a block of its own.
+constexpr uint32_t kKeepChunk = 504;
+constexpr uint32_t kKeepChunks = 16384;  // 8.3 million wrappers; past that, a native object holds a strong handle
+std::atomic<Il2CppObject**> g_keep[kKeepChunks];
+std::mutex g_keep_mutex;
+uint32_t g_keep_used = 0;               // slots handed out, under g_keep_mutex
+std::atomic<uint32_t> g_wrapper_handles{0};  // wrapper handles alive (wrapper_handle)
+std::atomic<uint32_t> g_keep_full{0};        // native objects holding theirs with a handle: the table was full
+
+Il2CppObject** keep_slot(uint32_t slot) {
+    const uint32_t i = slot - 1;
+    return g_keep[i / kKeepChunk].load(std::memory_order_acquire) + i % kKeepChunk;
+}
+
+// A new slot holding wrapper, or 0 if the table is full or its memory can't be had.
+uint32_t keep_add(Il2CppObject* wrapper) {
+    std::lock_guard<std::mutex> lock(g_keep_mutex);
+    const uint32_t i = g_keep_used;
+    if (i >= kKeepChunk * kKeepChunks) return 0;
+    if (!g_keep[i / kKeepChunk].load(std::memory_order_relaxed)) {
+        void* chunk = il2cpp::il2cpp_gc_alloc_fixed(kKeepChunk * sizeof(Il2CppObject*));
+        if (!chunk) return 0;
+        std::memset(chunk, 0, kKeepChunk * sizeof(Il2CppObject*));
+        g_keep[i / kKeepChunk].store(static_cast<Il2CppObject**>(chunk), std::memory_order_release);
+    }
+    g_keep_used = i + 1;
+    store_ref(nullptr, keep_slot(i + 1), wrapper);
+    return i + 1;
+}
+
+}  // namespace
+
 void bind_wrapper(Object* native, Il2CppObject* wrapper) {
     set_cached_ptr(wrapper, native);
-    if (native->wrapper_handle) il2cpp::il2cpp_gchandle_free(native->wrapper_handle);
-    native->wrapper_handle = il2cpp::il2cpp_gchandle_new(wrapper, false);
+    // A handle returned for the wrapper this one replaces goes, as before; one for this wrapper is made when asked for.
+    if (native->wrapper_handle) {
+        il2cpp::il2cpp_gchandle_free(native->wrapper_handle);
+        native->wrapper_handle = nullptr;
+        g_wrapper_handles.fetch_sub(1, std::memory_order_relaxed);
+        if (!native->wrapper_slot) g_keep_full.fetch_sub(1, std::memory_order_relaxed);
+    }
+    if (native->wrapper_slot) {
+        store_ref(nullptr, keep_slot(native->wrapper_slot), wrapper);
+    } else {
+        native->wrapper_slot = keep_add(wrapper);
+        if (!native->wrapper_slot) {
+            native->wrapper_handle = il2cpp::il2cpp_gchandle_new(wrapper, false);
+            g_wrapper_handles.fetch_add(1, std::memory_order_relaxed);
+            g_keep_full.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     native->managed_class = il2cpp::il2cpp_object_get_class(wrapper);
+}
+
+Il2CppObject* bound_wrapper(const Object* native) {
+    if (!native) return nullptr;
+    if (native->wrapper_slot) return *keep_slot(native->wrapper_slot);
+    if (native->wrapper_handle) return il2cpp::il2cpp_gchandle_get_target(native->wrapper_handle);
+    return nullptr;
 }
 
 Il2CppObject* wrapper_of(Object* native) {
     if (!native) return nullptr;
-    if (native->wrapper_handle) return il2cpp::il2cpp_gchandle_get_target(native->wrapper_handle);
+    if (Il2CppObject* bound = bound_wrapper(native)) return bound;
     if (!native->managed_class) {
         RWARN("managed", "native %s %d has no managed class", class_id_name(native->class_id), native->instance_id);
         return nullptr;
@@ -264,8 +335,24 @@ Il2CppObject* wrapper_of(Object* native) {
 }
 
 intptr_t return_object(Object* native) {
-    if (!native || !wrapper_of(native)) return 0;
+    Il2CppObject* wrapper = wrapper_of(native);
+    if (!wrapper) return 0;
+    if (!native->wrapper_handle) {
+        native->wrapper_handle = il2cpp::il2cpp_gchandle_new(wrapper, false);
+        g_wrapper_handles.fetch_add(1, std::memory_order_relaxed);
+    }
     return reinterpret_cast<intptr_t>(native->wrapper_handle);
+}
+
+WrapperCounts wrapper_counts() {
+    WrapperCounts c;
+    {
+        std::lock_guard<std::mutex> lock(g_keep_mutex);
+        c.kept = g_keep_used;
+    }
+    c.handles = g_wrapper_handles.load(std::memory_order_relaxed);
+    c.table_full = g_keep_full.load(std::memory_order_relaxed);
+    return c;
 }
 
 void store_ref(Il2CppObject* holder, void* slot, Il2CppObject* value) {
