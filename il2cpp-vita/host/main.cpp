@@ -22,6 +22,7 @@ void rt_log_close(void);
 void radical_gc_stats(unsigned long* stops, unsigned long* threads, unsigned long long* suspend_us_total,
                       unsigned long long* suspend_us_max, unsigned long long* world_us_total,
                       unsigned long long* world_us_max, unsigned long* arena_blocks, unsigned long long* arena_bytes);
+void radical_gc_fence_stats(unsigned long* count, unsigned long long* us_total, unsigned long long* us_max);
 extern char* GC_stackbottom;  // bdwgc: the cold end of the thread that initializes the GC
 extern void* __stack_base__;  // bdwgc NOSYS's STACKBOTTOM
 
@@ -152,6 +153,11 @@ static void* managed_main(void*)
          "(max %.3f ms); world stopped %.1f ms in all (max %.2f ms); GC heap blocks %lu, %.1f MB",
          stops, threads, suspend_total / 1000.0, suspend_max / 1000.0, world_total / 1000.0, world_max / 1000.0,
          blocks, arena / 1048576.0);
+    unsigned long fences;
+    unsigned long long fence_total, fence_max;
+    radical_gc_fence_stats(&fences, &fence_total, &fence_max);
+    logf("HOST GC core fences: %lu, %.2f ms in all (max %.3f ms), part of suspending+reading", fences,
+         fence_total / 1000.0, fence_max / 1000.0);
     logf("HOST done in %.2f ms, exit code %d", (sceKernelGetSystemTimeWide() - t0) / 1000.0, g_exit_code);
     return NULL;
 }
@@ -176,6 +182,8 @@ static void probe_thread_creation()
         {
             SceUID uid = __real_sceKernelCreateThread("radical_probe", probe_entry, 0x10000100, stack, attr, 0, NULL);
             logf("HOST thread probe: attr 0x%08x stack %d KiB -> 0x%08x", (unsigned)attr, stack / 1024, (unsigned)uid);
+            if (attr && uid == (SceUID)0x8002000E)
+                logf("HOST the kernel refuses VM threads: is this eboot UNSAFE? The GC needs a safe one");
             if (uid >= 0)
                 sceKernelDeleteThread(uid);
         }

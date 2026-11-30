@@ -40,6 +40,11 @@ TITLE_ID = re.compile(r"^[A-Z]{4}[0-9]{5}$")
 # have been written for; the Vita host maps them to Unity's numbers).
 VITA_PLATFORMS = ("WindowsPlayer", "LinuxPlayer", "OSXPlayer", "Android")
 VITA_DIR = re.compile(r"^(ux0|uma0|imc0|grw0|ur0):[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-][A-Za-z0-9_.\-]*)*$")
+# Where a pack's files go on the Vita: inside ux0:radical-data (docs/game-pack.md, "vita"). Radical's VPKs are safe,
+# since the kernel gives VM threads, which the GC needs, only to a safe eboot, and a safe eboot sees ux0:app, the
+# system's folders and the other devices' roots as missing (0x80010002; docs/vita-il2cpp.md, "What a safe eboot can
+# open"). It can open ux0:data too, but that is where saves and run settings go, and on Vita3K each instance has its own.
+VITA_ROOT = "ux0:radical-data/"
 DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{d}{i}" for d in ("COM", "LPT") for i in range(10)}
 UNSAFE = set('<>:"/\\|?*') | {chr(c) for c in range(32)}
 
@@ -390,10 +395,16 @@ def load(path, env=None):
             raise PackError("vita.title: one line of at most 64 characters")
         if not VITA_DIR.fullmatch(where) or ".." in where.split("/"):
             raise PackError(f"vita.data: {where!r} is not a folder on the Vita's storage (ux0:radical-data/<game>/Data)")
+        if not where.startswith(VITA_ROOT):
+            raise PackError(f"vita.data: {where!r} is not inside {VITA_ROOT} (a safe eboot can't open ux0:app or the "
+                            "system's folders)")
         tp = _str(v, "texture_pack", "vita") if "texture_pack" in v else None
         if tp is not None and (not VITA_DIR.fullmatch(tp) or ".." in tp.split("/") or "/" not in tp):
             raise PackError(f"vita.texture_pack: {tp!r} is not a file in a folder on the Vita's storage "
                             "(ux0:radical-data/<game>/texture-pack/manifest.bin)")
+        if tp is not None and not tp.startswith(VITA_ROOT):
+            raise PackError(f"vita.texture_pack: {tp!r} is not inside {VITA_ROOT} (a safe eboot can't open ux0:app or "
+                            "the system's folders)")
         pack.vita = Vita(tid, title, where, plat, tp)
     if any(a.passes for a in pack.assemblies) and not pack.pass_sources:
         raise PackError("an assembly names passes, but pass_sources lists no file")

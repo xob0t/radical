@@ -7,7 +7,7 @@ Status (2026-11-30):
 - On Vita3K, the probe VPK reads T2D's data with our loader. It compiles the game's shaders' Cg ports to GXP with the console's own compiler and draws a T2D-like frame through the renderer: batched sprites into a 398x224 render texture, then blitted to the screen. It reads frames back to PNGs and plays the game's clips through sceAudioOut.
 - All 30 probe checks pass: the first 25, plus 5 added for the review fixes (below).
 - The PC build is still clean: no warnings, nothing changed in behaviour that the build can show. It could not be run, because the game's `steam_api64.dll` currently fails AGENTS.md's check.
-- Nothing has run on a console.
+- On a console (2026-11-30), without the game's data, the probes pass up to the asset database: SceShaccCg loaded from `ur0:data`, the GXM device, the first scene's fence, the GXP cache check (compiling with the console's compiler) and the 32-bit line strip ([vita-il2cpp.md](vita-il2cpp.md), "The engine probes on the console"). The VPK is safe now, not UNSAFE: a console gives VM threads only to a safe eboot, and a safe one still loads the compiler module and reads `ux0:radical-data`.
 
 ## What is where
 
@@ -209,7 +209,7 @@ A game that keeps big decoded atlases can't fit them in the Vita's memory as the
 
 ## Not done, and next
 
-1. **A console run** of this VPK, by the console queue. It needs the user's `libshacccg.suprx` in `ur0:data` (see above).
+1. **A full console run** of this VPK, with the game's data staged on the console (2.3 GB for T2D), for the game's shader compile and cached load times. A run without data passed everything before the asset database.
 2. **The managed side**: done in [vita-game.md](vita-game.md). libil2cpp is linked, `il2cpp_api` is bound statically, the ARM icall thunks carry the icall's index, and a game build has one thread-creation wrap.
 3. **Texture substitution's next steps** ([texture-pack.md](texture-pack.md), "What's left"): loading a group's pages before the group's own first draw. A group's other pages are read ahead since loading ahead (texture-pack.md, "Loading ahead"). The Vita game host opens a port's texture pack with a budget from free CDRAM ([vita-game.md](vita-game.md), "The texture pack").
 4. **GXM features T2D doesn't need yet:** mip chains, stencil, MSAA, depth kept across scene splits, BC7 decode, non-square swizzle check, instancing.
