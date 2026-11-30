@@ -15,7 +15,7 @@ Every run is hidden, silent and bounded (AGENTS.md): `RADICAL_WINDOW=hidden`, `R
 - `run_radical(exe, game, work, schemas, frames, env, game_assembly=None, il2cpp_data=None)`: one run with an explicit positive `--frames`, and stdout in `<work>/stdout.txt`. With `game_assembly` and `il2cpp_data` (together), it runs a recovered build (recovered.md).
 - `EXE` and `SCHEMAS`: Radical's `build/radical.exe` and `work/typetrees`.
 
-A port's script puts Radical's `tools/coverage` on `sys.path` and imports `common`.
+A port's script puts Radical's `tools/coverage` on `sys.path` and imports `common`. Before that it checks `run_harness` in Radical's `tools/api.json` (game-pack.md, "Versions"); this page describes version 1.
 
 ## What a run can be given
 

@@ -19,15 +19,15 @@ Status (2026-11-29): it does, on Vita3K. A C# test program covering the runtime 
 Repeat the whole run:
 
 ```
-python -I tools/vita-il2cpp/convert.py
-bash tools/vita-il2cpp/build.sh                    # default: -O2, non-incremental GC
+python -I tools/vita-il2cpp/convert.py --unity <Unity 6000.0.60f1>
+bash tools/vita-il2cpp/build.sh --unity <Unity 6000.0.60f1>    # default: -O2, non-incremental GC
 bash tools/vita-il2cpp/emu.sh --seconds 120        # results in work/vita-il2cpp/emu/<run>/log.txt
-bash tools/vita-il2cpp/build.sh --variant inc -- -DRADICAL_GC_INCREMENTAL=ON
+bash tools/vita-il2cpp/build.sh --unity <Unity 6000.0.60f1> --variant inc -- -DRADICAL_GC_INCREMENTAL=ON
 bash tools/vita-il2cpp/emu.sh --variant inc --seconds 120
 python -I tools/vita-il2cpp/size_report.py work/vita-il2cpp/out/radical_il2cpp_test.map
 ```
 
-`--unity <root>` selects another Unity extraction. The default is `C:\Users\admin\.t3\projects\t2d-no-fate-vita\tools\external\unity-6000.0.60f1`.
+`--unity <root>` is the extracted Unity 6000.0.60f1, the folder that holds `Editor/`. There is no default; `RADICAL_UNITY` stands in for it when set.
 
 ## The test program
 
@@ -66,7 +66,7 @@ Fault scenarios (`emu.sh --scenario NAME`) replace the test with a case that mus
 - **Short enums stay.** vitasdk, its newlib and its libstdc++ all use variable-size enums (`Tag_ABI_enum_size: small`). Baselib asserts that every enum is 4 bytes, to protect the ABI of its prebuilt binaries. Our Baselib is built from source with the same flags as everything that calls it, so the force-included `config/radical-prefix.h` redefines that assertion's macro. No managed-mirror struct in libil2cpp has an enum-typed field; IL2CPP emits managed enums as fixed-width integers.
 - **Boehm: Unity's single-file build plus our platform layer, as one translation unit** (`il2cpp-vita/gc/vita_gc.c` includes Unity's `extra/gc.c`, then `vita_platform.inc`). bdwgc configures itself as NOSYS ARM32 with `GC_PTHREADS` over pthread-embedded, with Unity's defines from Unity.IL2CPP.Bee.BuildLogic. bdwgc's own hooks select our pieces: `PLATFORM_STOP_WORLD`, `PLATFORM_GETMEM`, `PLATFORM_GC_REG_STORAGE_SIZE` and `HAVE_GET_STACK_BASE`. Atomics use GCC's builtins (`GC_BUILTIN_ATOMIC`). Its `sys/mman.h` include is satisfied by an empty shim.
 - **GC thread stop: the kernel's VM suspend.** The calls are `sceKernelSuspendThreadForVM`, `_sceKernelGetThreadContextForVM` and `sceKernelResumeThreadForVM`, the ones PlayStation Mobile's Mono runtime stopped threads with. They only act on threads created with `SCE_KERNEL_THREAD_ATTR_VM` (0x04000000). The link wraps `sceKernelCreateThread` to add that attribute to every thread, pthread-embedded's included. The collector holds the allocation lock and suspends every other registered thread. For each one it takes a complete snapshot in one context read, core registers (r0–r12, sp, lr) and VFP registers (d0–d31) together, and checks sp against the stack bounds recorded when the thread registered (a `--wrap` of `GC_register_my_thread`, and `GC_stop_init` for the initial thread). It then scans each stack from the saved sp to its cold end plus the saved registers, and resumes the threads. The snapshot lives in the thread's own `GC_Thread_Rep` (`PLATFORM_GC_REG_STORAGE_SIZE`), so there is no thread limit. A collection never marks from a partial root set. If a suspend, context read or sp check fails, every thread stopped so far is resumed and the stop is retried after 1 ms. After four failed attempts the collector aborts, naming the thread and the kernel's code. The dirty-bit lock is held while threads are suspended, as upstream does. pthread-embedded's `pthread_t` points at its thread record, whose first field is the SceUID; `GC_stop_init` checks this. Other options were considered:
-  - one mutator thread only: it breaks `Thread` and the finalizer thread, and T2D uses threads;
+  - one mutator thread only: it breaks `Thread` and the finalizer thread, and games use threads;
   - cooperative safepoints: IL2CPP emits none, so this would need converter changes;
   - `sceKernelSendSignal`: it is not asynchronous, it only wakes `sceKernelWaitSignal`.
 
@@ -74,7 +74,7 @@ Fault scenarios (`emu.sh --scenario NAME`) replace the test with a case that mus
 - **The GC heap is kernel memory blocks, not newlib's heap.** A mutator can be stopped while it holds newlib's malloc lock, and a collector that needs memory while the world is stopped must not wait for that lock. `GET_MEM` is always called under the allocation lock. It carves small requests from 4 MB `USER_RW` blocks and gives a request of 4 MB or more a block of its own. newlib's heap is 32 MB, for libil2cpp's own allocations (`RADICAL_NEWLIB_HEAP_MB`).
 - **Thread stacks: IL2CPP's 1 MB, and never under 64 KB.** libil2cpp passes its stack size (.NET's 1 MB) to pthread only with `IL2CPP_ENABLE_PLATFORM_THREAD_STACKSIZE`, which only iOS sets. Linux gets by without it on glibc's 8 MB default, but pthread-embedded's default is 4 KB, so every IL2CPP thread got a 4 KB stack. Boehm's `GC_clear_stack` scrubs 8 KB below sp in any thread that allocates, and on Vita3K each overflow landed in the next memory block, another thread's kernel TLS. That intermittently made `sceKernelLockLwMutex` fail with CAN_NOT_WAIT (TLS word 5 is the "no wait" flag), so newlib's heap lock failed and malloc returned NULL. The visible results were stalls, or a NULL `memcpy` that crashed the emulator: 13 of 26 Vita3K runs failed this way before the fix. Our config now sets the switch, our Baselib threads default to 1 MB, and the `sceKernelCreateThread` wrap raises any stack below 64 KB. Found with Vita3K under host gdb (`emu.sh --hostgdb`) and a watchdog that every collection still runs: it checks TLS word 5 of each stopped thread and logs a non-zero value. Here that value was a `GC_clear_stack_inner` frame.
 - **Managed code runs on a pthread with a 4 MB stack**, started from `main`. The kernel main thread's stack is small and fixed, and the thread must be created after the `sceKernelCreateThread` wrap is in place. Its stack top becomes Boehm's `GC_stackbottom`.
-- **Default GC mode: non-incremental.** Incremental mode, which T2D ships with (`IL2CPP_ENABLE_WRITE_BARRIERS`, 3 ms time slice), builds and passes too: Unity's bdwgc always defines `MANUAL_VDB`, and IL2CPP's write barriers feed it. Which one T2D should use on the Vita is a memory and pause trade-off; see the measurements below.
+- **Default GC mode: non-incremental.** Incremental mode, which a game built with Unity's incremental GC setting ships with (`IL2CPP_ENABLE_WRITE_BARRIERS`, 3 ms time slice), builds and passes too: Unity's bdwgc always defines `MANUAL_VDB`, and IL2CPP's write barriers feed it. Which one a game should use on the Vita is a memory and pause trade-off; see the measurements below.
 - **Divide by zero**: IL2CPP emits no check unless a method asks (`Il2CppSetOption(DivideByZeroChecks)`), the same as Unity's own builds. Unchecked, `10 / 0` gives 2147483647 here. The test checks both cases.
 - **C# arithmetic in the emitted C++** (checked in the generated code and tested at run time):
   - IL2CPP masks every shift count itself (`& 31`, `& 63`), so shifts have no C++ undefined behaviour, and `-fwrapv` covers wrapping `+ - *`.
@@ -99,14 +99,14 @@ All timings are Vita3K on green (dynarmic JIT on an x86 server), not console num
 | our OS layer, Baselib and host | 3 | 0 | 1 | 0 | 0 |
 | **all** | **2805** | **777** | **190** | **117** | **787** |
 
-The eboot.bin is 2.95 MB and the VPK 3.4 MB, with 1.07 MB of global-metadata.dat and 0.34 MB of mscorlib resources (exception texts). Compared with the 55–82 MB libil2cpp.so of rubinite's Android build, libil2cpp itself is small once unused code is dropped. Code size is the generated code, and it scales with the game. `-Os` (variant `os`) cuts the generated `.text` by 34% (2217 to 1461 KB, measured before the platform tests were added) and libil2cpp's by 33%. But it makes interface calls 2x slower (19.6 vs 9.7 ns) and Dictionary 3x slower. A per-library choice (`-Os` for cold generated code, `-O2` for libil2cpp, the GC and hot paths) is probably right for T2D.
+The eboot.bin is 2.95 MB and the VPK 3.4 MB, with 1.07 MB of global-metadata.dat and 0.34 MB of mscorlib resources (exception texts). Compared with the 55–82 MB libil2cpp.so of rubinite's Android build, libil2cpp itself is small once unused code is dropped. Code size is the generated code, and it scales with the game. `-Os` (variant `os`) cuts the generated `.text` by 34% (2217 to 1461 KB, measured before the platform tests were added) and libil2cpp's by 33%. But it makes interface calls 2x slower (19.6 vs 9.7 ns) and Dictionary 3x slower. A per-library choice (`-Os` for cold generated code, `-O2` for libil2cpp, the GC and hot paths) is probably right for a game.
 
 **Memory** (runs of 2026-11-29 17:32 and 17:34, after the thread stack fix; non-incremental, then incremental):
 - At start, once `il2cpp_init` is done: newlib heap in use 1.9 MB (libil2cpp's metadata structures and caches), GC heap 0.25 MB, in one 4 MB block.
 - Peak: GC heap 35.8 MB (non-incremental) or 47.8 MB (incremental), in 44.7 or 56.7 MB of memory blocks; newlib 3.4 MB.
 - Static data plus bss: 0.9 MB. Managed threads take 1 MB of stack each, the managed main thread 4 MB.
 - `il2cpp_init` takes 103 ms (incremental 120 ms).
-- The GC heap never shrinks: `PLATFORM_GETMEM` memory isn't returned, and Boehm's growth policy grew the heap to about twice the live data. A memory budget for T2D needs `GC_set_max_heap_size` and the free-space divisor tuned. Vita3K's user budget is 256 MB, plus 29, 77 or 109 MB with the SFO's `ATTRIBUTE2` expansion modes.
+- The GC heap never shrinks: `PLATFORM_GETMEM` memory isn't returned, and Boehm's growth policy grew the heap to about twice the live data. A game's memory budget needs `GC_set_max_heap_size` and the free-space divisor tuned. Vita3K's user budget is 256 MB, plus 29, 77 or 109 MB with the SFO's `ATTRIBUTE2` expansion modes.
 
 **GC pauses** (non-incremental, world-stopped time measured in the platform layer):
 
@@ -157,7 +157,7 @@ Nothing blocks the next step. These are open:
   - the GC timings.
 
   The first console run should be this VPK as it is; it writes the same log.
-- **The GC heap only grows**, and Boehm's defaults let it reach about 2x the live data; T2D needs a cap. Returning memory (`USE_MUNMAP` with memory-block unmapping) is possible but not done.
+- **The GC heap only grows**, and Boehm's defaults let it reach about 2x the live data; a game needs a cap. Returning memory (`USE_MUNMAP` with memory-block unmapping) is possible but not done.
 - **Allocation goes through the GC lock** (a spin lock). Boehm's `THREAD_LOCAL_ALLOC` would take it off the fast path; Unity doesn't enable it, and we haven't tried it.
 - **TLS is pthread-embedded's** (a list walk per lookup), which libil2cpp's thread lookups use. A faster `ThreadLocalValue` on the kernel's TLS slots (`sceKernelGetTLSAddr`) is a likely win.
 - **Not wired yet:** sockets (`IL2CPP_SUPPORT_SOCKETS 0`), time zones (UTC only), and `Environment` details. The SceNet import stub is linked through the class libraries' PAL, but nothing calls it.
@@ -176,5 +176,5 @@ Vita3K implements these kernel calls itself, so passing on it says nothing about
 
 1. Run the gate 1 VPK on the console, by the console queue, and compare it with these numbers.
 2. Update green's Vita3K image when no session needs it (it is the 2026-11-20 build, before Vita3K's ForVM and wait fixes of 2026-11-24..26), and rerun.
-3. The same pipeline for T2D's recovered IL: its code size with `-O2`/`-Os` per assembly, its live heap, and a GC heap cap.
+3. The same pipeline for a game's recovered IL: its code size with `-O2`/`-Os` per assembly, its live heap, and a GC heap cap.
 4. A faster TLS and Boehm thread-local allocation, measured on the console.

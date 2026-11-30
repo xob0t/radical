@@ -20,8 +20,8 @@
 // <name>_Data/Plugins/x86_64/steam_api64.dll and, if --plugins names another folder, the steam_api64.dll there
 // too. Each must carry a valid Authenticode signature (WinVerifyTrust) whose signer is O=Valve Corp.;
 // otherwise radical refuses to run (exit 1) and says why. Radical does no Steam emulation (AGENTS.md), and
-// there is no switch to skip this. `radical --check-steam-api <file>` runs the same check on one file and
-// exits 0 if it passes, 1 if not.
+// there is no switch to skip this. `radical --check-steam-api <file>` runs the same check on one file, which must
+// also be named steam_api64.dll, and exits 0 if it passes, 1 if not.
 //
 // Everything after "--" is ignored, so radical can stand in a Steam launch option
 // ("<path>/radical.exe" --game "<game dir>" -- %command%) and run as the Steam-launched game.
@@ -427,7 +427,7 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir;
     if (argc == 3 && std::wstring(argv[1]) == L"--check-steam-api") {
         std::string why;
-        bool ok = host::valve_signed(argv[2], why);
+        bool ok = host::valve_steam_api(argv[2], why);
         std::printf("%s: %s\n", narrow(argv[2]).c_str(), why.c_str());
         return ok ? 0 : 1;
     }

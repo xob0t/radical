@@ -9,8 +9,12 @@ using Mono.Cecil.Cil;
 // member's declaring type, its signature, a generic argument), then every other place in the metadata that does (base
 // types, interfaces, fields, method signatures, locals, custom attributes and their arguments, type references), and
 // every P/Invoke into a native module whose name starts with one of the given prefixes. It matches by the assembly a
-// type reference is scoped to. Adapted from tools/downgrade/compat/check/Inventory.cs in xob0t/t2d-no-fate-vita (MIT),
+// type reference is scoped to. Attributes are read on every custom-attribute provider (Providers), parameters and
+// return values included. Adapted from tools/downgrade/compat/check/Inventory.cs in xob0t/t2d-no-fate-vita (MIT),
 // which matches by type-name prefix.
+//
+// The native check (PInvokes) is separate from the assembly one: a prohibition of native modules holds with no
+// forbidden assembly at all.
 //
 // The driver uses it for a game pack's forbidden assemblies (docs/game-pack.md): the IL it writes must name them
 // nowhere. A pack's own passes may use it too (Names, AllTypes, Find).
@@ -111,9 +115,56 @@ static class AssemblyRefs
 
     static void Attributes(Report r, string where, ICustomAttributeProvider provider, string assembly)
     {
-        if (!provider.HasCustomAttributes) return;
+        if (provider == null || !provider.HasCustomAttributes) return;
         foreach (CustomAttribute a in provider.CustomAttributes)
-            if (Names(a, assembly)) r.Other.Add("attribute\t" + where + " [" + a.AttributeType.FullName + "]");
+            if (Names(a, assembly)) r.Other.Add("attribute	" + where + " [" + a.AttributeType.FullName + "]");
+    }
+
+    // Every custom-attribute provider in the module, with where it is: the assembly, the module, and for each type
+    // (nested ones too) the type, its generic parameters, its interface implementations, its fields, properties and
+    // events, and its methods with their generic parameters, parameters and return values. An attribute's typeof()
+    // argument is stored as a type name in the attribute's blob, not as a type reference, so on a parameter or a
+    // return value nothing else in the file would show it.
+    public static IEnumerable<KeyValuePair<string, ICustomAttributeProvider>> Providers(ModuleDefinition module)
+    {
+        if (module.Assembly != null) yield return Provider("assembly", module.Assembly);
+        yield return Provider("module", module);
+        foreach (TypeDefinition type in AllTypes(module.Types))
+        {
+            string owner = type.FullName;
+            yield return Provider(owner, type);
+            foreach (GenericParameter g in type.GenericParameters) yield return Provider(owner + " <" + g.Name + ">", g);
+            foreach (InterfaceImplementation i in type.Interfaces) yield return Provider(owner + " : " + i.InterfaceType.FullName, i);
+            foreach (FieldDefinition field in type.Fields) yield return Provider(owner + "::" + field.Name, field);
+            foreach (PropertyDefinition property in type.Properties) yield return Provider(owner + "::" + property.Name, property);
+            foreach (EventDefinition e in type.Events) yield return Provider(owner + "::" + e.Name, e);
+            foreach (MethodDefinition method in type.Methods)
+            {
+                string user = Repairs.Engine.Name(method);
+                yield return Provider(user, method);
+                foreach (GenericParameter g in method.GenericParameters) yield return Provider(user + " <" + g.Name + ">", g);
+                foreach (ParameterDefinition p in method.Parameters) yield return Provider(user + " parameter " + p.Name, p);
+                yield return Provider(user + " return", method.MethodReturnType);
+            }
+        }
+    }
+
+    static KeyValuePair<string, ICustomAttributeProvider> Provider(string where, ICustomAttributeProvider provider)
+    {
+        return new KeyValuePair<string, ICustomAttributeProvider>(where, provider);
+    }
+
+    // P/Invokes into a native module whose name starts with one of the prefixes (ignoring case): "pinvoke" lines.
+    public static SortedSet<string> PInvokes(ModuleDefinition module, string[] native)
+    {
+        var found = new SortedSet<string>(StringComparer.Ordinal);
+        if (native.Length == 0) return found;
+        foreach (TypeDefinition type in AllTypes(module.Types))
+            foreach (MethodDefinition method in type.Methods)
+                if (method.HasPInvokeInfo && method.PInvokeInfo.Module != null &&
+                    native.Any(n => method.PInvokeInfo.Module.Name.StartsWith(n, StringComparison.OrdinalIgnoreCase)))
+                    found.Add("pinvoke	" + Repairs.Engine.Name(method) + " -> " + method.PInvokeInfo.Module.Name);
+        return found;
     }
 
     public static IEnumerable<TypeDefinition> AllTypes(IEnumerable<TypeDefinition> types)
@@ -143,12 +194,12 @@ static class AssemblyRefs
             foreach (AssemblyNameReference a in module.AssemblyReferences)
                 if (a.Name == assembly) r.Other.Add("assemblyref\t" + a.FullName);
         }
-        Attributes(r, "assembly", module.Assembly, assembly);
-        Attributes(r, "module", module, assembly);
+        foreach (KeyValuePair<string, ICustomAttributeProvider> provider in Providers(module))
+            Attributes(r, provider.Key, provider.Value, assembly);
+        foreach (string pinvoke in PInvokes(module, native)) r.Other.Add(pinvoke);
         foreach (TypeDefinition type in AllTypes(module.Types))
         {
             string owner = type.FullName;
-            Attributes(r, owner, type, assembly);
             if (type.BaseType != null && Names(type.BaseType, assembly)) r.Other.Add("base\t" + owner + " : " + type.BaseType.FullName);
             foreach (InterfaceImplementation i in type.Interfaces)
                 if (Names(i.InterfaceType, assembly)) r.Other.Add("interface\t" + owner + " : " + i.InterfaceType.FullName);
@@ -156,10 +207,7 @@ static class AssemblyRefs
                 foreach (TypeReference c in g.Constraints)
                     if (Names(c, assembly)) r.Other.Add("constraint\t" + owner);
             foreach (FieldDefinition field in type.Fields)
-            {
                 if (Names(field.FieldType, assembly)) r.Other.Add("field\t" + owner + "::" + field.Name + " : " + field.FieldType.FullName);
-                Attributes(r, owner + "::" + field.Name, field, assembly);
-            }
             foreach (PropertyDefinition property in type.Properties)
                 if (Names(property.PropertyType, assembly)) r.Other.Add("property\t" + owner + "::" + property.Name);
             foreach (EventDefinition e in type.Events)
@@ -167,16 +215,13 @@ static class AssemblyRefs
             foreach (MethodDefinition method in type.Methods)
             {
                 string user = Repairs.Engine.Name(method);
-                Attributes(r, user, method, assembly);
+                foreach (GenericParameter g in method.GenericParameters)
+                    foreach (TypeReference c in g.Constraints)
+                        if (Names(c, assembly)) r.Other.Add("constraint\t" + user);
                 if (Names(method.ReturnType, assembly) || method.Parameters.Any(p => Names(p.ParameterType, assembly)))
                     r.Other.Add("signature\t" + user);
                 foreach (MethodReference o in method.Overrides)
                     if (Names((MemberReference)o, assembly)) r.Other.Add("override\t" + user);
-                // The forbidden assembly's own P/Invokes go to its native library; a game method that called that
-                // library directly would too.
-                if (method.HasPInvokeInfo && method.PInvokeInfo.Module != null &&
-                    native.Any(n => method.PInvokeInfo.Module.Name.StartsWith(n, StringComparison.OrdinalIgnoreCase)))
-                    r.Other.Add("pinvoke\t" + user + " -> " + method.PInvokeInfo.Module.Name);
                 if (!method.HasBody) continue;
                 foreach (VariableDefinition v in method.Body.Variables)
                     if (Names(v.VariableType, assembly)) r.Other.Add("local\t" + user + " V" + v.Index + " : " + v.VariableType.FullName);

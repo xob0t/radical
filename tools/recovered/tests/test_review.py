@@ -10,7 +10,9 @@
   unlisted method refused, and Gate.cs gating one overload of two and refusing an ambiguous or unknown name.
 - compare.py: failed, missing or empty runs and unsupported values are inconclusive (exit 3), never identical.
 
-- build.py: each stage's output carries the replacements it was built with, and a later stage refuses another.
+- build.py: each stage's provenance record, and the chain check every stage makes before it reads its input (pack,
+  replacements, outputs, predecessor, shared toolchain); invalidation of later stages; options that can't be
+  abbreviated; --api-version; toolchain values read only where they take effect.
 
 Valve's DLL is looked for in RADICAL_TEST_VALVE_DLL, else work/plugins/steam_api64.dll; the non-Valve signed
 file in RADICAL_TEST_OTHER_SIGNED_DLL, else the Python interpreter running the tests (python.org's is signed by the
@@ -38,6 +40,8 @@ sys.path.insert(0, str(TOOLS.parent / "coverage"))
 import compare  # noqa: E402
 import cpp_errors  # noqa: E402
 from helpers import CSC, driver, fresh, valve_dll  # noqa: E402
+from helpers import toolchain as helpers_toolchain  # noqa: E402
+from unittest import mock  # noqa: E402
 
 
 def other_signed_dll():
@@ -82,9 +86,14 @@ class SignatureParsing(unittest.TestCase):
 class SignatureFiles(unittest.TestCase):
     """The same files through compare.py's PowerShell check and radical.exe's WinVerifyTrust check."""
 
-    def both(self, path):
-        ps = compare.valve_signed(path)[0]
-        rc = subprocess.run([str(EXE), "--check-steam-api", str(path)], capture_output=True, text=True).returncode
+    def both(self, path, name="steam_api64.dll"):
+        """The file, copied as `name` into a folder of its own (radical.exe checks only files of that name)."""
+        d = self.dir / f"as-{Path(path).stem}-{name}"
+        d.mkdir(exist_ok=True)
+        f = d / name
+        shutil.copy2(path, f)
+        ps = compare.valve_signed(f)[0]
+        rc = subprocess.run([str(EXE), "--check-steam-api", str(f)], capture_output=True, text=True).returncode
         return ps, rc == 0
 
     @classmethod
@@ -116,6 +125,17 @@ class SignatureFiles(unittest.TestCase):
         if not src:
             self.skipTest("no Valve steam_api64.dll")
         self.assertEqual(self.both(src), (True, True))
+
+    def test_other_valve_file_refused(self):
+        # Valve signs other DLLs too; radical.exe's check takes only a file named steam_api64.dll. (Valve's own DLL
+        # under another name stands in for its overlay or client DLL.)
+        src = valve_dll()
+        if not src:
+            self.skipTest("no Valve steam_api64.dll")
+        for name in ("GameOverlayRenderer64.dll", "steam_api64.dll.bak", "steam_api.dll"):
+            with self.subTest(name=name):
+                self.assertFalse(self.both(src, name)[1])
+        self.assertTrue(self.both(src, "STEAM_API64.DLL")[1])
 
 
 class HostRefusal(unittest.TestCase):
@@ -378,42 +398,210 @@ class CompareVerdicts(unittest.TestCase):
         self.assertEqual(self.verdict(self.make("shots", dict(self.OK, shots="0"))), ("inconclusive", 3))
 
 
-class ReplacedStamp(unittest.TestCase):
-    """build.py: each stage's output carries which pack assemblies it replaced, and a later stage run alone refuses an
-    input built otherwise (package would otherwise label a build with --recovered as one with the replacement)."""
+class Provenance(unittest.TestCase):
+    """build.py's provenance records: each stage checks the whole chain before it reads its input, so a later stage
+    run alone can't take another pack's output, another --recovered choice's, a changed file or a stale link."""
+
+    TC = {"rewind": "r", "signatures": "s", "engine": "e", "cecil": "c", "driver": "d", "csc": "k",
+          "unitylinker": "u", "il2cpp": "i", "unity_libraries": "l", "player": "p"}
 
     def setUp(self):
         import build
-        self.build = build
-        self.dir = OUT / "stamp"
-        if self.dir.exists():
-            shutil.rmtree(self.dir)
-        self.dir.mkdir(parents=True)
+        import pack as packs
+        self.build, self.packs = build, packs
+        self.dir = fresh("provenance")
+        pd = self.dir / "pack"
+        (pd / "lib").mkdir(parents=True)
+        (pd / "lib" / "Lib.cs").write_text("// synthetic\n", encoding="utf-8")
+        manifest = {"format": 1, "name": "demo",
+                    "game": {"binary": "GameAssembly.dll", "metadata": "D_Data/il2cpp_data/Metadata/global-metadata.dat",
+                             "builds": [{"name": "v1", "binary": "a" * 64, "metadata": "b" * 64}]},
+                    "assemblies": [{"name": "Game"},
+                                   {"name": "Lib", "replacement": {"sources": ["lib/*.cs"], "references": ["mscorlib.dll"],
+                                                                   "bound_by": ["Game"]}}]}
+        (pd / "game-pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.pack = packs.load(pd)
+        self.a = type("A", (), {"arch": "x64", "config": "Release", "recovered": [], "game": None})()
+        self.work = mock.patch.object(build, "WORK", self.dir / "work")
+        self.work.start()
+        self.tc = dict(self.TC)
+        self.toolchain = mock.patch.object(build, "toolchain", lambda p, keys: {k: self.tc[k] for k in keys})
+        self.toolchain.start()
+        self.p = build.Paths(self.a, self.pack)
 
-    def test_mode(self):
-        self.assertEqual(self.build.replaced_mode([]), "none")
-        self.assertEqual(self.build.replaced_mode(["B", "A"]), "A B")
+    def tearDown(self):
+        self.toolchain.stop()
+        self.work.stop()
 
-    def test_matching_stamp_passes(self):
-        self.build.write_stamp(self.dir, "Lib")
-        self.build.check_stamp(self.dir, "Lib", "package", "il2cpp")
+    def stage(self, s, after):
+        """Writes a stage's outputs and record as the stage would; returns the record's digest."""
+        b, p = self.build, self.p
+        if s == "recover":
+            (p.rewind_out / "assemblies").mkdir(parents=True, exist_ok=True)
+            for n in ("Game", "Lib", "mscorlib"):
+                (p.rewind_out / "assemblies" / f"{n}.dll").write_bytes(f"rewind {n}".encode())
+            return b.write_record(p, self.a, s, None, [f"assemblies/{n}.dll" for n in ("Game", "Lib", "mscorlib")],
+                                  extra={"game": {"build": "v1", "binary": "a" * 64, "metadata": "b" * 64}})
+        if s == "repair":
+            p.il.mkdir(parents=True, exist_ok=True)
+            for n in ("Game", "Lib"):
+                (p.il / f"{n}.dll").write_bytes(f"repaired {n}".encode())
+            return b.write_record(p, self.a, s, after, ["Game.dll", "Lib.dll"])
+        if s == "link":
+            p.linked.mkdir(parents=True, exist_ok=True)
+            (p.linked / "Game.dll").write_bytes(b"linked")
+            return b.write_record(p, self.a, s, after, ["linked/Game.dll"])
+        if s == "il2cpp":
+            for rel in b.IL2CPP_OUTPUTS:
+                (p.il2cpp_out / rel).parent.mkdir(parents=True, exist_ok=True)
+                (p.il2cpp_out / rel).write_bytes(rel.encode())
+            return b.write_record(p, self.a, s, after, b.IL2CPP_OUTPUTS)
 
-    def test_other_mode_refused(self):
-        self.build.write_stamp(self.dir, "none")
+    def chain(self, upto):
+        after = None
+        for s in self.build.STAGES[:self.build.STAGES.index(upto)]:
+            after = self.stage(s, after)
+        return after
+
+    def refused(self, stage, text):
         with self.assertRaises(SystemExit) as e:
-            self.build.check_stamp(self.dir, "Lib", "package", "il2cpp")
-        self.assertIn("was built with replacements for none, not Lib", str(e.exception))
+            self.build.check_chain(self.p, self.a, stage)
+        self.assertIn(text, str(e.exception))
 
-    def test_missing_stamp_refused(self):
+    def test_whole_chain_passes(self):
+        last = self.chain("package")
+        self.assertEqual(self.build.check_chain(self.p, self.a, "package"), last)
+
+    def test_missing_record(self):
+        self.refused("repair", "no provenance record")
+        self.chain("link")
+        self.p.il.joinpath("provenance.json").unlink()
+        self.refused("link", "run the repair stage first")
+
+    def test_another_pack(self):
+        # package alone can't relabel another pack's build, or one built with another version of this pack.
+        self.chain("package")
+        self.p.pack.digest = "0" * 64
+        self.refused("package", "another pack")
+        self.refused("link", "another pack")
+
+    def test_other_replacements(self):
+        self.chain("package")
+        self.a.recovered = ["Lib"]
+        self.refused("package", "replacements for Lib, not none")
+
+    def test_changed_output(self):
+        self.chain("package")
+        (self.p.linked / "Game.dll").write_bytes(b"other")
+        self.refused("package", "not the file the link stage wrote")
+        self.refused("il2cpp", "not the file the link stage wrote")
+
+    def test_planted_file(self):
+        self.chain("il2cpp")
+        (self.p.linked / "Extra.dll").write_bytes(b"x")
+        self.refused("il2cpp", "Extra.dll wasn't written by the link stage")
+        self.chain("il2cpp")
+        (self.p.rewind_out / "assemblies" / "Extra.dll").write_bytes(b"x")
+        self.refused("repair", "wasn't written by the recover stage")
+
+    def test_upstream_rerun(self):
+        # A repair run after link: the link record was made after the old repair record, so il2cpp refuses it.
+        self.chain("il2cpp")
+        (self.p.il / "Game.dll").write_bytes(b"repaired again")
+        self.build.write_record(self.p, self.a, "repair", self.build.check_chain(self.p, self.a, "repair"),
+                                ["Game.dll", "Lib.dll"])
+        self.refused("il2cpp", "made after another repair stage's output")
+
+    def test_invalidate(self):
+        self.chain("package")
+        self.p.package.mkdir(parents=True)
+        (self.p.package / "GameAssembly.dll").write_bytes(b"old")
+        self.build.invalidate(self.p, "repair")
+        self.assertTrue(self.build.record_file(self.p, "recover")[0].is_file())
+        for s in ("repair", "link", "il2cpp", "package"):
+            self.assertFalse(self.build.record_file(self.p, s)[0].is_file(), s)
+        self.assertFalse(self.p.package.exists())
+
+    def test_toolchain_shared_with_upstream(self):
+        # il2cpp with another Unity's class libraries than the link stage used.
+        self.chain("il2cpp")
+        self.tc["unity_libraries"] = "other"
+        self.refused("il2cpp", "another unity_libraries")
+
+    def test_recover_for_another_pack(self):
+        self.chain("repair")
+        rec_path = self.build.record_file(self.p, "recover")[0]
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        rec["game"]["binary"] = "c" * 64
+        rec_path.write_text(json.dumps(rec), encoding="utf-8")
+        self.refused("repair", "not a build the pack lists")
+        rec["game"]["binary"] = "a" * 64
+        rec["pack"]["name"] = "other"
+        rec_path.write_text(json.dumps(rec), encoding="utf-8")
+        self.refused("repair", "made for the pack 'other'")
+
+    def test_record_format(self):
+        self.chain("repair")
+        rec_path = self.build.record_file(self.p, "recover")[0]
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        rec["format"] = 0
+        rec_path.write_text(json.dumps(rec), encoding="utf-8")
+        self.refused("repair", "not a format 1 record")
+
+
+class Options(unittest.TestCase):
+    """build.py's options can't be abbreviated, so a port's wrapper that fixes --pack and --work knows every spelling."""
+
+    def test_no_abbreviations(self):
+        import build
+        for argv in (["--pa", "x"], ["--wo", "x"], ["--pac=x"], ["--rewind-out", "x"], ["--recov", "Lib"]):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit) as e, mock.patch("sys.stderr"):
+                    build.parser().parse_args(argv)
+                self.assertEqual(e.exception.code, 2)
+        self.assertEqual(build.parser().parse_args(["--pack", "x"]).pack, "x")
+
+    def test_api_version(self):
+        r = subprocess.run([sys.executable, "-I", str(TOOLS / "build.py"), "--api-version"], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"pipeline": 2, "run_harness": 1})
+
+
+class ToolchainOverrides(unittest.TestCase):
+    """A tool given on the command line wins, and the pack's value for it, or for a tool no stage that runs uses, is
+    never read: an unset ${NAME} there is no error."""
+
+    def test_lazy(self):
+        import build
+        import pack as packs
+        d = fresh("toolchain-lazy")
+        manifest = {"format": 1, "name": "demo",
+                    "game": {"install": "${NOT_SET_GAME}", "binary": "GameAssembly.dll",
+                             "metadata": "D_Data/il2cpp_data/Metadata/global-metadata.dat",
+                             "builds": [{"name": "v1", "binary": "a" * 64, "metadata": "b" * 64}]},
+                    "toolchain": {"engine": "${NOT_SET_TOOLS}/engine", "cecil": "${NOT_SET_TOOLS}/Mono.Cecil.dll",
+                                  "rewind": "${NOT_SET_TOOLS}/rewind.exe"},
+                    "assemblies": [{"name": "Game"}]}
+        (d / "game-pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        pack = packs.load(d, env={})
+        a = type("A", (), {"arch": "x64", "config": "Release", "engine": str(d / "e"), "cecil": str(d / "c.dll"),
+                           "game": str(d / "g")})()
+        p = build.Paths(a, pack)
+        self.assertEqual(p.engine, (d / "e").resolve())
+        self.assertEqual(p.cecil, (d / "c.dll").resolve())
+        self.assertEqual(p.game, (d / "g").resolve())
         with self.assertRaises(SystemExit) as e:
-            self.build.check_stamp(self.dir, "Lib", "link", "repair")
-        self.assertIn("has no replaced.txt", str(e.exception))
-
-    def test_cleared_stamp_refused(self):
-        self.build.write_stamp(self.dir, "Lib")
-        self.build.clear_stamp(self.dir)
-        with self.assertRaises(SystemExit):
-            self.build.check_stamp(self.dir, "Lib", "il2cpp", "link")
+            p.rewind
+        self.assertIn("NOT_SET_TOOLS", str(e.exception))
+        t = helpers_toolchain()
+        if t:
+            # The tools stage end to end: the pack's engine and Cecil need ${NOT_SET_TOOLS}; the command line's win.
+            r = subprocess.run([sys.executable, "-I", str(TOOLS / "build.py"), "tools", "--pack", str(d),
+                                "--engine", t["engine"], "--cecil", t["cecil"], "--work", str(d / "work")],
+                               capture_output=True, text=True, timeout=300,
+                               env={k: v for k, v in os.environ.items() if not k.startswith("NOT_SET")})
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

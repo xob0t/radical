@@ -1,11 +1,13 @@
 #!/bin/bash
 # Vita gate 1, step 2 of 2: build the VPK on green in the vitasdk Docker image.
 #
-#   bash tools/vita-il2cpp/build.sh [--unity <Unity root>] [--work work/vita-il2cpp] [--jobs N] [--variant NAME]
+#   bash tools/vita-il2cpp/build.sh --unity <Unity root> [--work work/vita-il2cpp] [--jobs N] [--variant NAME]
 #                                   [-- extra cmake args]
 #
 # --variant NAME builds in build-NAME on green and writes <work>/out-NAME, so variants (for example
 # `--variant inc -- -DRADICAL_GC_INCREMENTAL=ON` or `--variant os -- -DRADICAL_OPT=-Os`) don't rebuild each other.
+#
+# --unity is the extracted Unity 6000.0.60f1 (the folder holding Editor/), or RADICAL_UNITY; there is no default.
 #
 # Runs from the repo root on the PC, after tools/vita-il2cpp/convert.py. It copies to green, under
 # /opt/vita3k/radical (outside any repo): Unity's libil2cpp and external/ sources (once; a read-only reference copy
@@ -13,7 +15,7 @@
 # vitasdk/vitasdk's GCC and copies the VPK, ELF and map back to <work>/out.
 set -euo pipefail
 
-UNITY='C:\Users\admin\.t3\projects\t2d-no-fate-vita\tools\external\unity-6000.0.60f1'
+UNITY="${RADICAL_UNITY:-}"
 WORK=work/vita-il2cpp
 JOBS=12
 REMOTE=/opt/vita3k/radical
@@ -31,6 +33,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+[ -n "$UNITY" ] || { echo "give --unity <Unity 6000.0.60f1 root> (or RADICAL_UNITY)" >&2; exit 2; }
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 [ -f "$WORK/data/Metadata/global-metadata.dat" ] || { echo "run tools/vita-il2cpp/convert.py first" >&2; exit 1; }

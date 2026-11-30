@@ -22,6 +22,8 @@ using Repairs;
 //         --forbid-native <prefix> and must have no P/Invoke into a native module starting with it (repeatable)
 //   RecoveredRepairs pass <class> <in.dll> <out.dll> [--forbid ...] [--forbid-native ...]
 //       One pass alone, with the same check (for a pack's tests).
+//   RecoveredRepairs check <dll> [--forbid <assembly>]... [--forbid-native <prefix>]...
+//       The same check on a file written elsewhere (build.py: a pack's replacement); deletes it on a failure.
 //   RecoveredRepairs refs <dll> <assembly name> [<out.tsv>] [--native <prefix>]...
 //       Where the assembly names the other one (AssemblyRefs.cs).
 //   RecoveredRepairs bind <dll> <assembly name> <dir>
@@ -115,23 +117,40 @@ static class RecoveredRepairs
         return true;
     }
 
-    // Writes the module, then reads it back: nothing in it may name a forbidden assembly, including its type and
-    // assembly reference tables (which in memory are still the input's).
+    // Writes the module, then validates the file written (Validate).
     static bool WriteChecked(ModuleDefinition module, string path, string[] forbid, string[] native)
     {
         module.Write(path);
-        if (forbid.Length == 0) return true;
+        return Validate(path, forbid, native);
+    }
+
+    // The one check on every assembly the build writes, repaired (apply, pass) or compiled from a pack's replacement
+    // (check): the file is read back, and nothing in it may name a forbidden assembly, its type and assembly reference
+    // tables included (which in memory are still the input's), nor P/Invoke a native module starting with a forbidden
+    // prefix. Each list is checked on its own, so a native prohibition holds with no forbidden assembly. On a failure
+    // the file is deleted.
+    static bool Validate(string path, string[] forbid, string[] native)
+    {
+        if (forbid.Length == 0 && native.Length == 0) return true;
         ModuleDefinition written = Read(path);
         bool ok = true;
         foreach (string f in forbid)
         {
-            AssemblyRefs.Report left = AssemblyRefs.Find(written, f, native);
+            AssemblyRefs.Report left = AssemblyRefs.Find(written, f, new string[0]);
             Console.WriteLine("written: " + left.Summary(f));
             if (left.Total == 0) continue;
             foreach (string o in left.Other) Console.WriteLine("ERROR still names " + f + ": " + o);
             foreach (string m in left.Sites.Keys) Console.WriteLine("ERROR still names " + f + ": " + m);
             ok = false;
         }
+        if (native.Length > 0)
+        {
+            SortedSet<string> pinvokes = AssemblyRefs.PInvokes(written, native);
+            Console.WriteLine("written: " + pinvokes.Count + " P/Invokes into " + string.Join(", ", native.Select(n => n + "*")));
+            foreach (string o in pinvokes) Console.WriteLine("ERROR still calls a forbidden native module: " + o);
+            if (pinvokes.Count > 0) ok = false;
+        }
+        written = null;
         if (!ok) File.Delete(path);
         return ok;
     }
@@ -146,7 +165,7 @@ static class RecoveredRepairs
 
     const string Usage = "usage: RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>] [--rules <prefix>|*|-] " +
         "[--rules-except <prefix>] [--pass <class>] [--forbid <assembly>] [--forbid-native <prefix>] | pass <class> <in.dll> <out.dll> " +
-        "[--forbid ...] [--forbid-native ...] | gaps <dll> <out.txt> | refs <dll> <assembly name> [<out.tsv>] [--native <prefix>] | " +
+        "[--forbid ...] [--forbid-native ...] | check <dll> [--forbid ...] [--forbid-native ...] | gaps <dll> <out.txt> | refs <dll> <assembly name> [<out.tsv>] [--native <prefix>] | " +
         "bind <dll> <assembly name> <dir> | closure <dir> <assembly name>... | gate <assembly name> <in.dll> <out.dll> <gate list>";
 
     static int Main(string[] argv)
@@ -196,6 +215,11 @@ static class RecoveredRepairs
             return 0;
         }
         if (args.Length == 4 && args[0] == "bind") return Bind.Run(args[1], args[2], args[3]);
+        if (args.Length == 2 && args[0] == "check")
+        {
+            if (forbid.Length == 0 && forbidNative.Length == 0) { Console.WriteLine("check: give --forbid or --forbid-native"); return 2; }
+            return Validate(args[1], forbid, forbidNative) ? 0 : 1;
+        }
         if (args.Length == 4 && args[0] == "pass")
         {
             ModuleDefinition module = Read(args[2]);

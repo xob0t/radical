@@ -7,9 +7,14 @@ pack. No game file is read and nothing is run against a game.
   RADICAL_TEST_VALVE_DLL or work/plugins/steam_api64.dll holds one) with code that isn't a build the pack lists.
 - The build hashes taken from the files the pack names, in order; the Valve check before the hashes.
 - radical.exe's own check: only exit 0 with its pass line counts.
-- The recover stage: Rewind is given exactly the two checked files and its log must say it read them; a
-  --rewind-output folder inside the game install or holding a link is refused; build.py recover refuses before it
-  looks for Rewind.
+- The files checked: steam_api64.dll is <data>/Plugins/x86_64/steam_api64.dll beside the metadata, whatever the pack
+  says; every file is resolved, and one behind a junction out of the install, or one that isn't a regular file, is
+  refused; an anchored path is never joined onto the install.
+- The recover stage: Rewind is given exactly the two checked files and its log must say it read them; build.py
+  recover refuses before it looks for Rewind.
+- --rewind-output: only a recover stage's output with its provenance record is taken, for a build the pack lists,
+  each file the one recorded and no other; a folder in the game install, a link out of it, the port's old cache (no
+  record) are refused; and importing still runs the ownership check on the install.
 
 Everything is written under work/tests/recovered.
 """
@@ -41,7 +46,6 @@ def make_pack(where, builds=(("0" * 64, "1" * 64, "synthetic build"),)):
         "game": {
             "binary": "GameAssembly.dll",
             "metadata": f"{DATA}/il2cpp_data/Metadata/global-metadata.dat",
-            "steam_api": f"{DATA}/Plugins/x86_64/steam_api64.dll",
             "builds": [{"name": n, "binary": b, "metadata": m} for b, m, n in builds],
         },
         "assemblies": [{"name": "Game"}],
@@ -110,14 +114,74 @@ class OwnershipCheck(unittest.TestCase):
         game = self.game("own-hashes", code=(b"dll bytes", b"metadata bytes"))
         with self.assertRaises(build.Refused):
             build.game_build(game, self.pack)
-        self.assertEqual(build.game_build(game, self.known((b"dll bytes", b"metadata bytes"))), "build 0")
+        self.assertEqual(build.game_build(game, self.known((b"dll bytes", b"metadata bytes")))[0], "build 0")
         with self.assertRaises(build.Refused):
             build.game_build(game, self.known((b"metadata bytes", b"dll bytes")))
 
     def test_files_from_the_pack(self):
-        game = Path("C:/somewhere/game")
+        game = self.game("own-files")
+        r = game.resolve()
         self.assertEqual(build.game_files(game, self.pack),
-                         (game / "GameAssembly.dll", game / DATA / "il2cpp_data" / "Metadata" / "global-metadata.dat"))
+                         (r / "GameAssembly.dll", r / DATA / "il2cpp_data" / "Metadata" / "global-metadata.dat"))
+
+    def test_steam_api_is_derived(self):
+        # The file checked is <data>/Plugins/x86_64/steam_api64.dll beside the metadata, whatever else is signed.
+        game = self.game("own-derived", Path(__file__))
+        self.assertEqual(build.steam_api_file(game, self.pack),
+                         (game / DATA / "Plugins" / "x86_64" / "steam_api64.dll").resolve())
+        seen = []
+        with mock.patch.object(build, "valve_signed", lambda dll: (seen.append(dll), (True, "test"))[1]):
+            build.check_game(game, self.known((b"MZ code", b"metadata")))
+        self.assertEqual(seen, [(game / DATA / "Plugins" / "x86_64" / "steam_api64.dll").resolve()])
+
+    def junction(self, link, target):
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+
+    def test_junction_out_of_the_install(self):
+        # A junction in the install that leads out of it: the files behind it are not the install's.
+        outside = fresh("own-junction-outside")
+        meta = outside / "Metadata"
+        meta.mkdir()
+        (meta / "global-metadata.dat").write_bytes(b"metadata")
+        game = self.game("own-junction", Path(__file__))
+        import shutil
+        shutil.rmtree(game / DATA / "il2cpp_data")
+        (game / DATA / "il2cpp_data").mkdir()
+        self.junction(game / DATA / "il2cpp_data" / "Metadata", meta)
+        pack = self.known((b"MZ code", b"metadata"))
+        with mock.patch.object(build, "valve_signed", lambda dll: (True, "test")):
+            with self.assertRaises(build.Refused) as e:
+                build.check_game(game, pack)
+        self.assertIn("outside the install", str(e.exception))
+
+    def test_steam_api_junction_out_of_the_install(self):
+        outside = fresh("own-junction-steam")
+        (outside / "steam_api64.dll").write_bytes(Path(__file__).read_bytes())
+        game = self.game("own-junction-steam-game")
+        import shutil
+        shutil.rmtree(game / DATA / "Plugins" / "x86_64")
+        self.junction(game / DATA / "Plugins" / "x86_64", outside)
+        with mock.patch.object(build, "valve_signed", lambda dll: (True, "test")):
+            with self.assertRaises(build.Refused) as e:
+                build.check_game(game, self.known((b"MZ code", b"metadata")))
+        self.assertIn("outside the install", str(e.exception))
+
+    def test_not_a_regular_file(self):
+        game = self.game("own-dir-dll")
+        (game / DATA / "Plugins" / "x86_64" / "steam_api64.dll").mkdir()
+        with mock.patch.object(build, "valve_signed", lambda dll: (True, "test")):
+            with self.assertRaises(build.Refused) as e:
+                build.check_game(game, self.known((b"MZ code", b"metadata")))
+        self.assertIn("not a regular file", str(e.exception))
+
+    def test_anchored_path_cant_leave(self):
+        # A path the loader would refuse, given to the check directly: still refused, never joined onto nothing.
+        game = self.game("own-anchored").resolve()
+        for rel in ("\\Windows\\notepad.exe", "C:Windows\\notepad.exe", "..\\x", "C:\\Windows\\notepad.exe"):
+            with self.subTest(rel=rel):
+                with self.assertRaises(build.Refused):
+                    build.install_file(game, rel)
 
     def test_valve_check_comes_first(self):
         # Matching code doesn't help when steam_api64.dll fails.
@@ -198,42 +262,96 @@ class OwnershipCheck(unittest.TestCase):
         self.assertIn(str(stale / "global-metadata.dat"), str(e.exception))
         self.assertFalse(p.rewind_out.exists())
 
-    def test_rewind_output_in_game_refused(self):
-        names = ["Game", "Lib"]
-        game = self.game("own-cache")
-        cache = game / "rewind" / "assemblies"
-        cache.mkdir(parents=True)
-        for n in names:
-            (cache / f"{n}.dll").write_bytes(b"x")
-        for src in (game, cache, Path(str(cache).upper())):
+    def recovered(self, name, pack, code=(b"MZ code", b"metadata"), names=("Game",)):
+        """A recover stage's output, with its provenance record, as stage_recover writes it."""
+        work = fresh(name)
+        a = type("A", (), {"rewind_output": None, "game": None, "arch": "x64", "config": "Release", "recovered": []})
+        with mock.patch.object(build, "WORK", work):
+            p = build.Paths(a, pack)
+            asm = p.rewind_out / "assemblies"
+            asm.mkdir(parents=True)
+            for n in names:
+                (asm / f"{n}.dll").write_bytes(f"assembly {n}".encode())
+            game = {"build": "build 0", "binary": sha(code[0]), "metadata": sha(code[1]), "steam_api": "0" * 64}
+            build.write_record(p, a, "recover", None, [f"assemblies/{n}.dll" for n in names], toolchain_keys=(),
+                               extra={"game": game})
+        return p.rewind_out
+
+    def test_rewind_output_needs_provenance(self):
+        # The port's old cache, or any folder of DLLs with no record from a recover stage that checked the install.
+        game = self.game("own-cache-game")
+        pack = self.known((b"MZ code", b"metadata"))
+        bare = fresh("own-cache-bare")
+        (bare / "assemblies").mkdir()
+        (bare / "assemblies" / "Game.dll").write_bytes(b"x")
+        for src in (bare, bare / "assemblies"):
             with self.assertRaises(build.Refused) as e:
-                build.cached_assemblies(src, game, names)
-            self.assertIn("inside the game install", str(e.exception))
-        outside = fresh("own-cache-ok")
-        for n in names + ["Other"]:
-            (outside / f"{n}.dll").write_bytes(b"x")
-        src, files = build.cached_assemblies(outside, game, names)
-        self.assertEqual(sorted(files), sorted(names + ["Other"]))
-        self.assertTrue(all(f.parent == src for f in files.values()))
+                build.cached_recovery(src, game, pack)
+            self.assertIn("no provenance.json", str(e.exception))
+        good = self.recovered("own-cache-good", pack)
+        src, rec, files = build.cached_recovery(good, game, pack)
+        self.assertEqual(sorted(files), ["Game"])
+        self.assertEqual(build.cached_recovery(good / "assemblies", game, pack)[0], src)
+
+    def test_rewind_output_must_fit(self):
+        game = self.game("own-cache-fit")
+        pack = self.known((b"MZ code", b"metadata"))
+        other_build = self.recovered("own-cache-otherbuild", pack, code=(b"other", b"code"))
         with self.assertRaises(build.Refused) as e:
-            build.cached_assemblies(outside, game, names + ["Missing"])
-        self.assertIn("lacks Missing", str(e.exception))
+            build.cached_recovery(other_build, game, pack)
+        self.assertIn("not a build the pack lists", str(e.exception))
+        tampered = self.recovered("own-cache-tampered", pack)
+        (tampered / "assemblies" / "Game.dll").write_bytes(b"changed")
+        with self.assertRaises(build.Refused) as e:
+            build.cached_recovery(tampered, game, pack)
+        self.assertIn("is not the file", str(e.exception))
+        extra = self.recovered("own-cache-extra", pack)
+        (extra / "assemblies" / "Planted.dll").write_bytes(b"x")
+        with self.assertRaises(build.Refused) as e:
+            build.cached_recovery(extra, game, pack)
+        self.assertIn("Planted.dll", str(e.exception))
+        lacking = self.recovered("own-cache-lacking", make_pack(fresh("own-pack-two"), [(sha(b"MZ code"), sha(b"metadata"), "b")]),
+                                 names=("Other",))
+        with self.assertRaises(build.Refused):
+            build.cached_recovery(lacking, game, pack)
+
+    def test_rewind_output_in_game_refused(self):
+        pack = self.known((b"MZ code", b"metadata"))
+        game = self.game("own-cache-in")
+        inside = game / "rewind"
+        good = self.recovered("own-cache-in-src", pack)
+        import shutil
+        shutil.copytree(good, inside)
+        for src in (inside, inside / "assemblies", Path(str(inside).upper())):
+            with self.assertRaises(build.Refused) as e:
+                build.cached_recovery(src, game, pack)
+            self.assertIn("inside the game install", str(e.exception))
 
     def test_rewind_output_link_refused(self):
+        pack = self.known((b"MZ code", b"metadata"))
         game = self.game("own-link")
-        cache = fresh("own-link-cache")
+        cache = self.recovered("own-link-cache", pack)
         elsewhere = fresh("own-link-elsewhere")
-        (cache / "Game.dll").write_bytes(b"x")
-        (elsewhere / "Evil.dll").write_bytes(b"x")
-        try:
-            os.symlink(elsewhere / "Evil.dll", cache / "Evil.dll")
-        except OSError:
-            # Without the symlink privilege: a junction, which any user may make, named like a DLL.
-            import _winapi
-            _winapi.CreateJunction(str(elsewhere), str(cache / "Evil.dll"))
+        (elsewhere / "assembly Game").write_bytes(b"assembly Game")
+        (cache / "assemblies" / "Game.dll").unlink()
+        import _winapi
+        _winapi.CreateJunction(str(elsewhere), str(cache / "assemblies" / "Game.dll"))
         with self.assertRaises(build.Refused) as e:
-            build.cached_assemblies(cache, game, ["Game"])
+            build.cached_recovery(cache, game, pack)
         self.assertIn("outside", str(e.exception))
+
+    def test_rewind_output_runs_the_ownership_check(self):
+        # Importing a recorded output still reads the install first: build.py recover --rewind-output refuses an
+        # install whose steam_api64.dll isn't Valve's, however good the record.
+        pack_dir = fresh("own-import-pack")
+        pack = make_pack(pack_dir, [(sha(b"MZ code"), sha(b"metadata"), "build 0")])
+        good = self.recovered("own-import-src", pack)
+        game = self.game("own-import-game", build.RADICAL_EXE if build.RADICAL_EXE.is_file() else None)
+        r = subprocess.run([sys.executable, "-I", str(TOOLS / "build.py"), "recover", "--pack", str(pack_dir),
+                            "--game", str(game), "--rewind-output", str(good),
+                            "--work", str(OUT / "own-import" / "work")], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("refusing to read the game", r.stdout + r.stderr)
 
     def test_recover_stage_refuses(self):
         # A pack whose toolchain names no Rewind: the stage must refuse on the ownership check, before it looks for one.

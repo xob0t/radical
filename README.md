@@ -12,7 +12,7 @@ There are no game files in this repository. You bring your own copy, and Radical
 
 - **PC:** Radical runs T2D's own shipped `GameAssembly.dll` under its own player.
   - All 19 levels load and run, with input, audio, frame pacing and saves (t2d-radical's `docs/coverage.md`).
-  - Frame CPU is about 0.3 ms ([docs/performance.md](docs/performance.md)).
+  - Frame CPU is about 0.3 ms (t2d-radical's `docs/performance.md`; how it is measured: [docs/performance.md](docs/performance.md)).
   - A game's recovered code can be built into our own `GameAssembly.dll` and compared with the shipped one, call by call ([docs/recovered.md](docs/recovered.md)). T2D's recovered build plays all 19 levels (t2d-radical's `docs/recovered.md`).
 - **PS Vita:**
   - Unity 6's IL2CPP runtime and Boehm GC build with the open vitasdk and pass their tests in the Vita3K emulator ([docs/vita-il2cpp.md](docs/vita-il2cpp.md)).

@@ -3,10 +3,16 @@ game-pack.json, and the format are described in docs/game-pack.md.
 
     python -I tools/recovered/pack.py <pack folder or game-pack.json>     # loads and checks it, prints a summary
 
-load() reads the manifest and checks it fully before anything runs: unknown keys, missing keys, wrong types, globs that
-match nothing, files that don't exist, malformed hashes and inconsistent assemblies are all errors (PackError).
+load() reads the manifest and checks it fully before anything runs: duplicate keys, unknown keys, missing keys, wrong
+types, names that aren't single Windows file names, globs that match nothing, files that don't exist, malformed hashes
+and inconsistent assemblies are all errors (PackError).
+
+The pack names the game's files only by where they are in the install. Where the install's steam_api64.dll is, the
+file the ownership check verifies, is not the pack's to say: it is <data>/Plugins/x86_64/steam_api64.dll, with <data>
+the Unity data folder that holds the pack's metadata (Pack.steam_api).
 """
 
+import hashlib
 import json
 import os
 import re
@@ -18,6 +24,18 @@ FORMAT = 1
 TOOLS = ("rewind", "signatures", "engine", "cecil", "unity")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# Where a Unity IL2CPP player keeps its metadata, under its <name>_Data folder, and its x64 Steam API.
+METADATA_IN_DATA = ("il2cpp_data", "Metadata", "global-metadata.dat")
+STEAM_API_IN_DATA = ("Plugins", "x86_64", "steam_api64.dll")
+# Single Windows file names: an assembly name (its file is <name>.dll), a reference's file name, a native module
+# prefix, a rule prefix and a pass's class name.
+ASSEMBLY = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
+REFERENCE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*\.dll$", re.IGNORECASE)
+NATIVE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
+RULE_PREFIX = re.compile(r"^[A-Za-z0-9_]+$")
+PASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{d}{i}" for d in ("COM", "LPT") for i in range(10)}
+UNSAFE = set('<>:"/\\|?*') | {chr(c) for c in range(32)}
 
 
 class PackError(Exception):
@@ -46,12 +64,15 @@ class Pack:
         self.dir = None
         self.manifest = None
         self.name = None
-        self.install = None      # Path or None: where the game usually is
+        self.digest = None       # SHA-256 over the manifest and every file it lists, in order (content_digest)
+        self.env = None          # the environment ${NAME} is taken from
+        self.install_value = None  # game.install as written, or None; see install()
         self.binary = None       # relative to the install
-        self.metadata = None     # relative to the install
-        self.steam_api = None    # relative to the install
+        self.metadata = None     # relative to the install: <data>/il2cpp_data/Metadata/global-metadata.dat
+        self.data = None         # relative to the install: the Unity data folder holding the metadata
+        self.steam_api = None    # relative to the install: <data>/Plugins/x86_64/steam_api64.dll, never the pack's
         self.builds = {}         # {(sha256 of binary, sha256 of metadata): name}
-        self.toolchain = {}      # {key in TOOLS: Path}
+        self.toolchain_values = {}  # {key in TOOLS: the value as written}; see tool()
         self.rules = []          # [Path], rule sources, in order
         self.pass_sources = []   # [Path], other C# sources compiled into the driver (passes and their helpers)
         self.gate = None         # Path or None
@@ -62,6 +83,20 @@ class Pack:
 
     def names(self):
         return [a.name for a in self.assemblies]
+
+    def install(self):
+        """The usual install folder (game.install, relative to the pack folder), or None. ${NAME} in it is read only
+        here, so a --game on the command line needs none of its variables."""
+        if self.install_value is None:
+            return None
+        return _path(self, self.install_value, self.env, "game.install", must_exist=False)
+
+    def tool(self, key):
+        """The pack's toolchain.<key> as a Path, or None. ${NAME} in it is read only here, so a tool given on the
+        command line, or one no stage that runs needs, needs none of its variables."""
+        if key not in self.toolchain_values:
+            return None
+        return _path(self, self.toolchain_values[key], self.env, f"toolchain.{key}", must_exist=False)
 
     def driver_args(self, asm, forbid_only=False):
         """The driver's options for one assembly: its rules, passes and forbidden assemblies (RecoveredRepairs.cs)."""
@@ -94,6 +129,15 @@ def expand(value, env, where):
     return VAR.sub(sub, value)
 
 
+def _no_duplicates(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise PackError(f"key {k!r} appears twice in one object")
+        out[k] = v
+    return out
+
+
 def _take(obj, where, required, optional=()):
     if not isinstance(obj, dict):
         raise PackError(f"{where}: expected an object")
@@ -120,9 +164,31 @@ def _strs(obj, key, where, default=()):
     return v
 
 
+def safe_file_name(s):
+    """Whether s is one Windows file name: no separator, drive, stream or wildcard, no device name, and no trailing dot
+    or space."""
+    if not s or s in (".", "..") or any(c in UNSAFE for c in s) or s[-1] in ". ":
+        return False
+    return s.split(".")[0].rstrip(" ").upper() not in DEVICES
+
+
+def _names(values, pattern, where, what, unique=True):
+    """Each value one Windows file name matching pattern; with unique, no two the same ignoring case."""
+    seen = {}
+    for v in values:
+        if not pattern.match(v) or not safe_file_name(v):
+            raise PackError(f"{where}: {v!r} is not {what}")
+        if unique and v.lower() in seen:
+            raise PackError(f"{where}: {v} and {seen[v.lower()]} are the same name")
+        seen[v.lower()] = v
+    return values
+
+
 def _path(pack, value, env, where, must_exist=True):
     p = Path(expand(value, env, where))
     if not p.is_absolute():
+        if PureWindowsPath(p).anchor:
+            raise PackError(f"{where}: {value} is rooted but not absolute; give a full path or one relative to the pack")
         p = pack.dir / p
     p = p.resolve()
     if must_exist and not p.exists():
@@ -134,6 +200,8 @@ def _glob(pack, value, env, where):
     """A path whose last part may hold * or ?: every match, sorted; PackError if none."""
     p = Path(expand(value, env, where))
     if not p.is_absolute():
+        if PureWindowsPath(p).anchor:
+            raise PackError(f"{where}: {value} is rooted but not absolute; give a full path or one relative to the pack")
         p = pack.dir / p
     if any(c in str(p.parent) for c in "*?["):
         raise PackError(f"{where}: only the last part of {value} may be a pattern")
@@ -145,11 +213,49 @@ def _glob(pack, value, env, where):
 
 
 def _relative(value, where):
-    """A path inside the game install: relative, with no .. part."""
+    """A path inside the game install: relative and unanchored (no drive, no leading separator, no \\\\server), each
+    part one Windows file name (so no .., no stream, no device)."""
     p = PureWindowsPath(value)
-    if p.is_absolute() or p.drive or ".." in p.parts:
-        raise PackError(f"{where}: {value} must be a path inside the game install")
-    return Path(*p.parts)
+    if p.anchor or p.drive or p.root:
+        raise PackError(f"{where}: {value} must be a path inside the game install, relative to it")
+    parts = p.parts
+    if not parts or not all(safe_file_name(x) for x in parts):
+        raise PackError(f"{where}: {value} must be a path inside the game install, each part a plain file name")
+    return Path(*parts)
+
+
+def _data_folder(metadata, where):
+    """The Unity data folder (<name>_Data) that holds the metadata at <data>/il2cpp_data/Metadata/global-metadata.dat."""
+    parts = metadata.parts
+    tail = tuple(x.lower() for x in parts[-3:])
+    if len(parts) < 4 or tail != tuple(x.lower() for x in METADATA_IN_DATA) or not parts[-4].lower().endswith("_data"):
+        raise PackError(f"{where}: {metadata} is not <name>_Data/{'/'.join(METADATA_IN_DATA)}, where Unity's IL2CPP "
+                        f"players keep it")
+    return Path(*parts[:-3])
+
+
+def content_digest(pack):
+    """SHA-256 over the manifest's bytes and, in order, each file it lists with what it is: the pack's identity for
+    the build's provenance records (build.py). Moving the pack or its toolchain doesn't change it; editing a rule,
+    a pass, the gate list or a replacement source does."""
+    h = hashlib.sha256()
+
+    def add(role, data):
+        h.update(f"{role}\0{len(data)}\0".encode("utf-8"))
+        h.update(data)
+
+    add("manifest", pack.manifest.read_bytes())
+    for f in pack.rules:
+        add("rule", f.read_bytes())
+    for f in pack.pass_sources:
+        add("pass", f.read_bytes())
+    if pack.gate:
+        add("gate", pack.gate.read_bytes())
+    for a in pack.assemblies:
+        if a.replacement:
+            for f in a.replacement.sources:
+                add(f"replacement {a.name}", f.read_bytes())
+    return h.hexdigest()
 
 
 def load(path, env=None):
@@ -159,23 +265,30 @@ def load(path, env=None):
     if not manifest.is_file():
         raise PackError(f"no {MANIFEST} at {path}")
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data = json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates)
     except ValueError as e:
         raise PackError(f"{manifest}: {e}")
+    except PackError as e:
+        raise PackError(f"{manifest}: {e}")
     pack = Pack()
+    pack.env = env
     pack.manifest = manifest.resolve()
     pack.dir = pack.manifest.parent
     _take(data, "pack", ["format", "name", "game", "assemblies"], ["toolchain", "rules", "pass_sources", "gate"])
-    if data["format"] != FORMAT:
-        raise PackError(f"pack.format: {data['format']!r}; this Radical reads format {FORMAT}")
+    if type(data["format"]) is not int or data["format"] != FORMAT:
+        raise PackError(f"pack.format: {data['format']!r}; this Radical reads format {FORMAT}, an integer")
     pack.name = _str(data, "name", "pack")
 
-    game = _take(data["game"], "game", ["binary", "metadata", "steam_api", "builds"], ["install"])
+    if isinstance(data["game"], dict) and "steam_api" in data["game"]:
+        raise PackError("game.steam_api: a pack doesn't say where steam_api64.dll is; Radical checks "
+                        f"<data>/{'/'.join(STEAM_API_IN_DATA)} beside the metadata (docs/game-pack.md)")
+    game = _take(data["game"], "game", ["binary", "metadata", "builds"], ["install"])
     if "install" in game:
-        pack.install = Path(expand(_str(game, "install", "game"), env, "game.install"))
+        pack.install_value = _str(game, "install", "game")
     pack.binary = _relative(_str(game, "binary", "game"), "game.binary")
     pack.metadata = _relative(_str(game, "metadata", "game"), "game.metadata")
-    pack.steam_api = _relative(_str(game, "steam_api", "game"), "game.steam_api")
+    pack.data = _data_folder(pack.metadata, "game.metadata")
+    pack.steam_api = pack.data.joinpath(*STEAM_API_IN_DATA)
     if not isinstance(game["builds"], list) or not game["builds"]:
         raise PackError("game.builds: expected a non-empty list")
     for i, b in enumerate(game["builds"]):
@@ -192,33 +305,50 @@ def load(path, env=None):
     _take(tc, "toolchain", [], TOOLS)
     for k in TOOLS:
         if k in tc:
-            pack.toolchain[k] = _path(pack, _str(tc, k, "toolchain"), env, f"toolchain.{k}", must_exist=False)
+            pack.toolchain_values[k] = _str(tc, k, "toolchain")
 
     pack.rules = [f for g in _strs(data, "rules", "pack") for f in _glob(pack, g, env, "rules")]
     pack.pass_sources = [f for g in _strs(data, "pass_sources", "pack") for f in _glob(pack, g, env, "pass_sources")]
     if "gate" in data:
         pack.gate = _path(pack, _str(data, "gate", "pack"), env, "gate")
+        if not pack.gate.is_file():
+            raise PackError(f"gate: {pack.gate} is not a file")
 
     if not isinstance(data["assemblies"], list) or not data["assemblies"]:
         raise PackError("assemblies: expected a non-empty list")
+    seen = {}
     for i, a in enumerate(data["assemblies"]):
         w = f"assemblies[{i}]"
         _take(a, w, ["name"], ["rules", "passes", "forbid", "forbid_native", "replacement"])
         name = _str(a, "name", w)
-        if pack.assembly(name):
-            raise PackError(f"{w}: {name} is listed twice")
+        _names([name], ASSEMBLY, f"{w}.name", "an assembly name (one file name, without .dll)")
+        if name.lower().endswith(".dll"):
+            raise PackError(f"{w}.name: {name} is a file name; give the assembly's name, without .dll")
+        if name.lower() in seen:
+            raise PackError(f"{w}: {name} is listed twice" + ("" if seen[name.lower()] == name else f" (as {seen[name.lower()]})"))
+        seen[name.lower()] = name
         rules = _str(a, "rules", w) if "rules" in a else None
+        if rules is not None and rules != "*" and not RULE_PREFIX.match(rules):
+            raise PackError(f"{w}.rules: {rules!r} is not \"*\" or a rule-name prefix (letters, digits, _)")
+        passes = _strs(a, "passes", w)
+        for p in passes:
+            if not PASS.match(p):
+                raise PackError(f"{w}.passes: {p!r} is not a class name")
+        forbid = _names(_strs(a, "forbid", w), ASSEMBLY, f"{w}.forbid", "an assembly name")
+        native = _names(_strs(a, "forbid_native", w), NATIVE, f"{w}.forbid_native", "a native module name prefix")
         repl = None
         if "replacement" in a:
             r = _take(a["replacement"], f"{w}.replacement", ["sources", "references"], ["bound_by"])
             sources = [f for g in _strs(r, "sources", f"{w}.replacement") for f in _glob(pack, g, env, f"{w}.replacement.sources")]
-            refs = _strs(r, "references", f"{w}.replacement")
+            refs = _names(_strs(r, "references", f"{w}.replacement"), REFERENCE, f"{w}.replacement.references",
+                          "a .dll file name")
             if not sources or not refs:
                 raise PackError(f"{w}.replacement: needs sources and references")
-            repl = Replacement(sources, refs, _strs(r, "bound_by", f"{w}.replacement"))
-        pack.assemblies.append(Assembly(name, rules, _strs(a, "passes", w), _strs(a, "forbid", w),
-                                        _strs(a, "forbid_native", w), repl))
-        if name in pack.assemblies[-1].forbid:
+            bound = _names(_strs(r, "bound_by", f"{w}.replacement"), ASSEMBLY, f"{w}.replacement.bound_by",
+                           "an assembly name")
+            repl = Replacement(sources, refs, bound)
+        pack.assemblies.append(Assembly(name, rules, passes, forbid, native, repl))
+        if name.lower() in (f.lower() for f in forbid):
             raise PackError(f"{w}: {name} forbids itself")
     if sum(1 for a in pack.assemblies if a.rules == "*") > 1:
         raise PackError("assemblies: only one may take the rules no prefix claims (\"*\")")
@@ -233,6 +363,7 @@ def load(path, env=None):
                     raise PackError(f"{a.name}.replacement.bound_by: {b} is not another assembly of the pack")
     if any(a.passes for a in pack.assemblies) and not pack.pass_sources:
         raise PackError("an assembly names passes, but pass_sources lists no file")
+    pack.digest = content_digest(pack)
     return pack
 
 
@@ -241,11 +372,14 @@ def main():
         sys.exit(__doc__)
     try:
         p = load(sys.argv[1])
+        install = p.install()
     except PackError as e:
         sys.exit(f"bad game pack: {e}")
     print(f"{p.name}: {p.manifest}")
-    print(f"  game: {p.install or '(no default install)'}; {len(p.builds)} known build(s): {', '.join(p.builds.values())}")
-    print(f"  toolchain: {', '.join(sorted(p.toolchain)) or 'none'}")
+    print(f"  content sha256 {p.digest}")
+    print(f"  game: {install or '(no default install)'}; {len(p.builds)} known build(s): {', '.join(p.builds.values())}")
+    print(f"  checked: {p.binary}, {p.metadata}, and Valve's {p.steam_api}")
+    print(f"  toolchain: {', '.join(sorted(p.toolchain_values)) or 'none'}")
     print(f"  {len(p.rules)} rule files, {len(p.pass_sources)} pass files, gate list: {p.gate or 'none'}")
     for a in p.assemblies:
         extra = f"replaced by {len(a.replacement.sources)} files" if a.replacement else ""
