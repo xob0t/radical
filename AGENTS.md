@@ -32,7 +32,11 @@ The user works on this PC while agents run.
 
 ## Shared hardware
 
-Other sessions also use the PS Vita and the Vita3K host `green`. Take the lock and queue described in rubinite-vita's `docs/console-queue.md` and in the `vita3k-debug` skill, and release it when you're done.
+Other sessions also use the PS Vitas and the Vita3K host `green`. Release every lock when you're done.
+- Radical uses the console at 192.168.1.139. Take its lock, `~/.t3/vita-device.lock`, through rubinite-vita's `tools/downgrade/lock.py` (see its `docs/console-queue.md`).
+- The console at 192.168.1.151 belongs to the Mother Russia Bleeds session. Don't touch it: an agent that drove it by mistake quit that session's game and hung the console.
+- Give every console helper an explicit host. Don't give it a default IP.
+- For `green`, see the `vita3k-debug` skill.
 
 While a `vpk` stage is building on `green`, leave Radical's sources alone. An edit makes the build fail with "radical_sources changed".
 
