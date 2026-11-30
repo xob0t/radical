@@ -16,19 +16,19 @@ Owning the game is still required:
 - `radical.exe` checks the installed DLL itself before it loads anything (AGENTS.md).
 - Neither check can be switched off.
 
-### Blocker on this PC
+### Runs on this PC (2026-11-30)
 
-**Nothing can run the game on this PC right now, and the cause is the environment, not Radical.**
+Valve's `steam_api64.dll` is back in the game folder: its Authenticode status is `Valid`, the signer is Valve Corp., and `radical.exe --check-steam-api` passes it. On 2026-11-29 it had been replaced by the RUNE Steam emulator. That copy is still in the folder under another name with its `steam_emu.ini`, and nothing loads either. With that DLL in place:
 
-- The game folder's `Plugins/x86_64/steam_api64.dll` was replaced on 2026-11-29 at 14:11 by the RUNE Steam emulator. It is 981 KB and its Authenticode check gives `HashMismatch`, next to `steam_emu.ini` ("RUNE"). Valve's own DLL sits beside it as `steam_api64.rne` and `steam_api64 - Copy.dll` (300 KB, signature `Valid`, Valve Corp.).
-- So `radical.exe` refuses both builds, and `build.py` refuses to run Rewind on the game. AGENTS.md forbids Steam emulation, and that includes running through a `--plugins` override.
-  - `tools/recovered/compare.py` makes the same checks before its runs.
-  - The frame-0 results below come from one comparison made earlier, through a `--plugins` folder holding Valve's DLL, before that rule was written down. They aren't repeated.
-- The Steam removal below was built and checked from the port's existing Rewind output (`--rewind-output`), which doesn't read the game folder. It hasn't run yet.
-- The shipped build has a second problem. With Valve's DLL, `SteamAPI_InitFlat` failed with `ConnectToGlobalUser failed` (checked directly with ctypes from `work/steamcheck`). The Steam client was running, and its active user is the app's `LastOwner`. So the shipped game logs `SteamAPI_Init() failed` and calls `Application.Quit` in `SteamManager.Awake`, as Unity's player would. `--ignore-quit` isn't used to get past it (AGENTS.md). The recovered build no longer depends on this.
-- Someone needs to restore Valve's DLL (Steam: Verify integrity of game files). Then the recovered build can run the title screen, the level-1 script and `run_levels.py`. The shipped build also needs Steam's client connection working, for example after restarting Steam, before the comparison can go past frame 0.
+- `build.py` without `--rewind-output` passes the ownership check ("Steam build 24040403, with Valve's steam_api64.dll"). Rewind reads exactly the checked `GameAssembly.dll` and `global-metadata.dat`, as its log says. It writes Assembly-CSharp and InControl byte-identical to the port's `work/recover/assemblies`, with the same gap counts, and the built `global-metadata.dat` is identical too.
+- The recovered x64 build runs under Radical (`RADICAL_WINDOW=hidden RADICAL_AUDIO=null RADICAL_FIXED_DT=1`, no `--plugins`) and exits 0. `Main.main()` runs and no SteamManager is made, but **the game never draws or ticks**. Every shot is black: the title at frames 60, 300 and 599, and `t2d-level1-pause.txt` at frames 600, 1500 and 3099. The cause is gap 9 below:
+  - InControl's set-up throws in `UnityMain.OnEnable` (`NativeInputDeviceManager`'s constructor, `__store4(__frame(), 0)`).
+  - So `InputManager` is never set up, and `UnityMain.FixedUpdate` throws a NullReferenceException in `JoinButtonWasPressedOnListener` on every frame: 600 of 600 frames, and 3,100 of 3,100.
+  - This is Rewind's recovered IL. Neither the Steam removal nor this PR's fixes caused it.
+- `run_levels.py make-save --game-assembly ... --il2cpp-data ...` works: the game's own `SaveStats.saveStats` writes the save. Level 0 run the same way exits 0 but never reaches the level: the same two exceptions, 3,526 times in all. The other 18 levels weren't run, because they would all stall the same way.
+- The high-score table and the options menu's achievement list can't be checked until the game draws.
 
-The level runs in `docs/coverage.md` can't be repeated on this PC either until this is fixed.
+The shipped build still needs Steam's client connection (`SteamAPI_Init` failed with `ConnectToGlobalUser failed` on 2026-11-29). It wasn't run again for these runs, and `--ignore-quit` isn't used to get past it (AGENTS.md). The level runs in `docs/coverage.md` weren't repeated.
 
 ## Pipeline
 
@@ -128,7 +128,7 @@ After the pass, nothing in the module may name the Steamworks assembly: no instr
 
 | Assembly-CSharp | Steamworks members | Instruction sites | Methods | Other references (fields, locals, signatures, attributes, type refs) |
 | --- | ---: | ---: | ---: | ---: |
-| Rewind's output | 109 | 173 | 25 | 86 |
+| Rewind's output | 109 | 173 | 25 | 87 |
 | After the port's engine | 109 | 173 | 25 | 58, not counting the type reference table |
 | After the platform pass, as written | 0 | 0 | 0 | 0 |
 
@@ -213,7 +213,7 @@ Off the game's paths, as the port found: `SaveStats.saveStats` (119 markers, the
 
 ## Divergences found
 
-Only frames -1 and 0 can be compared on this PC (see the blocker). Results from `compare.py run --name f0 --frames 60`:
+Only frames -1 and 0 were compared, through a `--plugins` folder before that was ruled out; the shipped build still needs Steam's client connection (see "Runs on this PC"). Results from `compare.py run --name f0 --frames 60`:
 
 | # | Where | What | Class | Status |
 | --- | --- | --- | --- | --- |
@@ -255,10 +255,7 @@ These need a 32-bit host or the Vita to test.
 
 ## Next steps
 
-1. **Restore Valve's `steam_api64.dll`** (see the blocker). Then:
-   - run the recovered build alone on the title screen, `t2d-level1-pause.txt` and `run_levels.py`'s levels. It no longer needs Steam's client. `run_levels.py` will need `--game-assembly` and `--il2cpp-data` passed through;
-   - run `build.py` without `--rewind-output`, so Rewind runs on the checked install;
-   - check in a run that the options menu lists the achievements, the high-score table is local, and an unlock shows the game's banner.
+1. **InControl's set-up (gap 9) first**: until it works, the recovered build never ticks (see "Runs on this PC"). Then repeat the title, `t2d-level1-pause.txt` and `run_levels.py --game-assembly ... --il2cpp-data ...` across the 19 levels. Check that the options menu lists the achievements, the high-score table is local, and an unlock shows the game's banner.
 2. **Compare across the Steam difference.** Make `compare.py` account for the start-up divergence the Steam removal causes on purpose: SteamManager's GameObject and its calls in the shipped trace. One way is to compare from `Main.main()` on. The shipped build also needs Steam's client connection.
 3. **InControl's start-up path:**
    - `NativeInputDeviceManager`'s constructor (`Native.Init` with its options struct);
