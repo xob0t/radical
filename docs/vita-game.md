@@ -79,7 +79,7 @@ Other choices:
 ### The host (`hosts/vita/game_main.cpp`)
 
 The counterpart of `hosts/pc/main.cpp`:
-1. It reads `app0:radical-game.txt` and then `ux0:data/radical-game/<title>/run.txt`. The second is for test runs: `frames N`, the texture pack's keys (below), and `env NAME=VALUE` lines set before the engine starts (`RADICAL_RENDER_SHOT`, `RADICAL_FIXED_DT` and the other engine variables), since there is no shell.
+1. It reads `app0:radical-game.txt` and then `ux0:data/radical-game/<title>/run.txt`. The second is for test runs: `frames N`, `clear_saves 1` (empty this game's own save folder, `ux0:data/radical/<product>` as step 5 resolves it, before the game starts, and log `saves cleared: <folder>`; no other game's saves are touched), the texture pack's keys (below), and `env NAME=VALUE` lines set before the engine starts (`RADICAL_RENDER_SHOT`, `RADICAL_FIXED_DT` and the other engine variables), since there is no shell.
 2. It logs to `ux0:data/radical-game/<title>/radical.log` and writes `icall-report.txt`, `frames.tsv` (below) and the screenshots there.
 3. Managed code runs on a 4 MiB pthread, as in gate 1, with `GC_stackbottom` at its top.
 4. It opens the asset database on the staged data, binds the IL2CPP API, runs `il2cpp_init` on `app0:/il2cpp_data`, then `managed::init` and `icalls::bind_all`.

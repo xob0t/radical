@@ -1,0 +1,711 @@
+"""A PS Vita console over vitacompanion (FTP on port 1337, commands on 1338) and Radical's console agent
+(tools/vita-console/agent, title RDCT00001): what a port's staging and run tools need on a console.
+
+Which console, and its lock (AGENTS.md, "Shared hardware"). The host is always given; there is no default. Radical's
+tools drive only the consoles in DEVICES, each bound to its own lock file: 192.168.1.139 with ~/.t3/vita-device.lock.
+192.168.1.151 belongs to another session and is refused outright, and so is any other address. Before every
+connection a Console checks the lock receipt rubinite-vita's `lock.py run vita-device` gives the command it runs:
+RUB_LOCKS names vita-device, VITA_DEVICE_LOCK (or lock.py's default, ~/.t3/vita-device.lock) is this host's lock file,
+that file's `pid` line is RUB_DEVICE_LOCK_PID, and that lock.py process is still alive. A typo in the host, or a lock
+taken for another console, stops the tool before it connects. wrapper_env(host) is the environment to start lock.py
+with, so it takes the host's own lock file.
+
+    python -I tools/vita-console/device.py --host <ip> df [ux0:]
+    python -I tools/vita-console/device.py --host <ip> hash <console folder>     # the agent's SHA-256 of every file
+    python -I tools/vita-console/device.py --host <ip> ls <console folder>
+    python -I tools/vita-console/device.py --host <ip> settle                    # run markers and publish intents
+
+As a library (a port's tools load it by path):
+    c = device.Console(host)          # checks the host and the lock receipt
+    c.df("ux0:") -> (max bytes, free bytes, how)
+    c.hash(folder) -> {relative path: (size, sha256)}, plus the folders, from the agent on the console
+    c.put(file, path), c.get(path) -> bytes, c.size(path), c.mkdirs(path), c.rename(a, b), c.listing(folder),
+    c.remove_tree(folder), c.install(vpk), c.cmd(chain), c.wait_file(path, marker, seconds)
+
+Data a run reads, and publishing it (the module's functions take a Console, or anything with its methods):
+- Run markers. A run writes ux0:data/radical-console/runs/<title> before it launches a title (mark_run) and removes
+  it only once the title is quit and perf shows no app (end_run). A run cut short (an FTP reset, a killed tool) leaves
+  it. settle_runs quits every app and confirms it before the marker goes; a publish settles first, and refuses while
+  any app shows as running.
+- Publishing a verified folder by renaming (publish). A console has no links, so the folder in place goes aside and
+  the new one takes its name: two renames. Before the first, the intent (the destination, the new folder, the name
+  the old one goes to, the new version's digest) is written to ux0:data/radical-console/publish/. Every run and every
+  staging reconciles intents left there before anything else (reconcile): it looks at what is where and finishes the
+  publish (the new folder is still whole) or puts the old folder back. A rename whose FTP reply is lost is reconciled
+  the same way at once, over a new connection.
+- Pruning (prune): only versions the stager wrote and verified: <dest>.v-<16 hex>[-<6 hex>] folders holding the
+  stager's marker (.radical-stager: its owner and the version's digest) and a version record with that digest, and
+  that stager's own interrupted uploads (<dest>.v-<16 hex>.tmp-*, with its marker). Anything else is kept and named.
+- Every recursive delete (remove_tree) checks the folder is inside ux0:data/ or ux0:radical-data/ and two levels down,
+  and every name an FTP listing gives before it removes anything: a name with a slash, a backslash, a control
+  character, surrounding spaces, or "." or "..", stops it.
+
+The agent is installed when the one on the console isn't this build's (its eboot's size and SHA-256 are compared
+over FTP: vitacompanion's FTP server can read ux0:app), then launched with a request and left to exit by itself.
+vitacompanion's `quit all` ends every app but the shell (whether it ends one suspended in the LiveArea isn't tested);
+`quit <title>` ends that one.
+"""
+
+import ctypes
+import ftplib
+import hashlib
+import io
+import json
+import os
+import posixpath
+import re
+import secrets
+import socket
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+AGENT_VPK = ROOT / "work" / "vita-console" / "radical_console_agent.vpk"  # tools/vita-console/build.sh
+AGENT_TITLE = "RDCT00001"
+AGENT_DIR = "ux0:data/radical-console"
+RUNS = f"{AGENT_DIR}/runs"        # a file per title a run launched and hasn't seen quit
+JOURNAL = f"{AGENT_DIR}/publish"  # a file per publish that hasn't finished
+LOCK = "vita-device"              # rubinite-vita lock.py's name for a console's lock
+
+# The consoles Radical's tools may drive, and each one's lock file in ~/.t3 (AGENTS.md, "Shared hardware").
+DEVICES = {"192.168.1.139": "vita-device.lock"}
+REFUSED = {"192.168.1.151": "it is the Mother Russia Bleeds session's console (AGENTS.md, \"Shared hardware\")"}
+DEFAULT_LOCK_FILE = "vita-device.lock"  # what lock.py takes when VITA_DEVICE_LOCK isn't set
+
+OWNER_FILE = ".radical-stager"     # in a version a stager wrote: {"owner", "digest"}
+RETIRED_FILE = ".radical-retired"  # in a version put aside: when, so pruning removes the oldest first
+# A connection that broke, or a reply that never came: the command may or may not have run.
+LOST = (OSError, EOFError, ftplib.error_temp, ftplib.error_reply, ftplib.error_proto)
+
+
+class Failed(Exception):
+    pass
+
+
+# ---- which console, and its lock ----
+def lock_home():
+    return Path.home() / ".t3"
+
+
+def lock_file(host):
+    """The lock file of a console Radical's tools may drive, or Failed."""
+    if not host:
+        raise Failed("no console host given (there is no default)")
+    if host in REFUSED:
+        raise Failed(f"refusing console {host}: {REFUSED[host]}")
+    if host not in DEVICES:
+        raise Failed(f"refusing console {host!r}: Radical's tools drive only {', '.join(sorted(DEVICES))} "
+                     "(AGENTS.md, \"Shared hardware\")")
+    return lock_home() / DEVICES[host]
+
+
+def wrapper_env(host, env=None):
+    """The environment to start rubinite-vita's `lock.py run vita-device` with for this host: VITA_DEVICE_LOCK names
+    the host's own lock file, whatever the caller's environment said."""
+    out = dict(os.environ if env is None else env)
+    out["VITA_DEVICE_LOCK"] = str(lock_file(host))
+    return out
+
+
+def _same(a, b):
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def process_start(pid):
+    """A live process's start time (a Windows FILETIME, as lock.py records it), or None when it has ended."""
+    if os.name != "nt":
+        raise Failed("the console's lock (rubinite-vita's lock.py) is Windows-only; so is checking its receipt")
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = ctypes.c_void_p
+    k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k.WaitForSingleObject.restype = ctypes.c_uint32
+    k.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = k.OpenProcess(0x101000, False, pid)  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        if k.WaitForSingleObject(handle, 0) != 258:  # not WAIT_TIMEOUT: it has exited (or can't be waited on)
+            return None
+        times = [ctypes.c_ulonglong() for _ in range(4)]
+        if not k.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        return times[0].value
+    finally:
+        k.CloseHandle(handle)
+
+
+def require_lock(host, env=None, alive=None):
+    """Checks that this process runs inside `lock.py run vita-device` holding this host's own lock, and that the lock
+    is live: the lock file's pid line is this run's receipt (RUB_DEVICE_LOCK_PID) and that lock.py is still running.
+    Returns the lock file; Failed otherwise. alive: process_start, for tests."""
+    env = os.environ if env is None else env
+    want = lock_file(host)
+    if LOCK not in (env.get("RUB_LOCKS") or "").split(","):
+        raise Failed(f"run this inside rubinite-vita's `uv run tools/downgrade/lock.py run {LOCK} ...`, started with "
+                     f"VITA_DEVICE_LOCK={want} ({host}'s lock; AGENTS.md \"Shared hardware\")")
+    held = env.get("VITA_DEVICE_LOCK") or str(lock_home() / DEFAULT_LOCK_FILE)
+    if not _same(held, want):
+        raise Failed(f"the console lock held here is {held}, not {want}: that lock doesn't cover {host}")
+    receipt = (env.get("RUB_DEVICE_LOCK_PID") or "").split()
+    if len(receipt) != 2 or not all(x.isdigit() for x in receipt):
+        raise Failed("no lock receipt (RUB_DEVICE_LOCK_PID): run this inside rubinite-vita's `lock.py run vita-device`")
+    try:
+        text = want.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        raise Failed(f"{want} isn't there: nobody holds {host}'s lock") from None
+    m = re.search(r"^pid (\d+) (\d+)\s*$", text, re.M)
+    if not m or [m[1], m[2]] != receipt:
+        first = (text.strip().splitlines() or ["?"])[0]
+        raise Failed(f"{want} is held by another run ({first}), not by the lock.py this runs under")
+    if (alive or process_start)(int(m[1])) != int(m[2]):
+        raise Failed(f"the lock.py that took {want} has ended: the lock isn't held")
+    return want
+
+
+# ---- console paths and names ----
+def plain_name(name):
+    """A name an FTP listing may give that is safe to join to a folder and remove: one component, printable."""
+    return (bool(name) and name == name.strip() and name not in (".", "..")
+            and not re.search(r"[\x00-\x1f\x7f/\\]", name))
+
+
+def checked_tree(folder):
+    """A folder a recursive delete may start at: inside ux0:data/ or ux0:radical-data/, made of plain names, at least
+    two levels down (never ux0:data/<one name> of another app's, unless it is ours: radical-console)."""
+    dev, _, rest = (folder or "").partition(":")
+    parts = rest.split("/")
+    if dev != "ux0" or not all(plain_name(p) for p in parts) or parts[0] not in ("data", "radical-data") \
+            or len(parts) < 2 or (parts[0] == "data" and len(parts) < 3 and parts[1] != "radical-console"):
+        raise Failed(f"refusing to remove {folder!r}: not a folder of Radical's on ux0:")
+    return folder
+
+
+def remove_tree(c, folder):
+    """Removes a console folder and everything in it. Every listed name is checked before anything is removed."""
+    checked_tree(folder)
+    entries = c.listing(folder)
+    if entries is None:
+        return
+    bad = [n for n, _, _ in entries if not plain_name(n)]
+    if bad:
+        raise Failed(f"refusing to remove {folder}: its listing has names that aren't plain: {bad[:5]!r}")
+    for name, is_dir, _ in entries:
+        p = f"{folder}/{name}"
+        if is_dir:
+            remove_tree(c, p)
+        else:
+            c.remove(p)
+    c.rmdir(folder)
+
+
+def text_or_none(c, path):
+    data = c.get_or_none(path)
+    return None if data is None else data.decode("utf-8", "replace").strip()
+
+
+# ---- what runs ----
+def app_status(c):
+    """perf's "app:" line: "none", the app it names, or None if perf can't tell (no answer, or no such line).
+    A game the display's timeout paused, and one still starting, show as "none" too."""
+    try:
+        out = c.cmd("perf", timeout=3)
+    except OSError:
+        return None
+    m = re.search(r"^app:\s*(.*)$", out, re.M)
+    if not m:
+        return None
+    return m.group(1).strip() or "none"
+
+
+def quit_all(c, attempts=8):
+    """vitacompanion's `quit all` (every app), then perf until it shows no app. True once
+    confirmed."""
+    for _ in range(attempts):
+        try:
+            c.cmd("quit all", timeout=5)
+        except OSError:
+            time.sleep(2)
+            continue
+        time.sleep(2)
+        if app_status(c) == "none":
+            return True
+    return False
+
+
+def mark_run(c, title, run_id):
+    """Before a run launches title: the marker a publish waits on until the title is seen quit."""
+    c.mkdirs(RUNS)
+    c.put_bytes(f"{run_id} {time.time():.0f}\n".encode(), f"{RUNS}/{title}")
+
+
+def end_run(c, title):
+    """After a run (however it ended): quit every app, confirm it, and only then remove the title's marker. On a
+    broken connection it tries again over new ones. False, with the marker left, when it can't confirm."""
+    for attempt in range(3):
+        try:
+            if quit_all(c):
+                c.close()
+                c.remove(f"{RUNS}/{title}")
+                return True
+        except ftplib.error_perm:
+            return True  # no marker
+        except LOST:
+            c.close()
+            time.sleep(3)
+    print(f"{title} couldn't be seen to quit on {c.host}: its run marker {RUNS}/{title} stays, and publishing data "
+          "there is refused until a run or a staging settles it", flush=True)
+    return False
+
+
+def settle_runs(c):
+    """Run markers left by runs cut short: every app is quit and that confirmed before they go; Failed if it can't be."""
+    markers = [n for n, is_dir, _ in c.listing(RUNS) or [] if not is_dir and plain_name(n)]
+    if not markers:
+        return
+    print(f"run markers left on {c.host}: {', '.join(markers)}; quitting every app first", flush=True)
+    if not quit_all(c):
+        raise Failed(f"{c.host}: apps from earlier runs ({', '.join(markers)}) couldn't be seen to quit")
+    for n in markers:
+        c.remove(f"{RUNS}/{n}")
+
+
+def require_idle(c):
+    """Before data a run reads changes: earlier runs settled, no app running (perf), and then every app quit, since
+    perf shows a paused or starting app as none. Failed otherwise."""
+    settle_runs(c)
+    c.awake()
+    time.sleep(2)
+    status = app_status(c)
+    if status is None:
+        raise Failed(f"can't tell whether an app runs on {c.host} (perf didn't answer): nothing published")
+    if status != "none":
+        raise Failed(f"{status} is running on {c.host}: publishing would change data under it; nothing published "
+                     "(quit it, or let its run end)")
+    if not quit_all(c):
+        raise Failed(f"{c.host}: couldn't confirm that no app runs; nothing published")
+
+
+# ---- publishing by renaming ----
+def owner_marker(owner, digest):
+    return (json.dumps({"owner": owner, "digest": digest}) + "\n").encode()
+
+
+def read_owner(c, folder):
+    try:
+        m = json.loads(text_or_none(c, f"{folder}/{OWNER_FILE}") or "null")
+    except ValueError:
+        return None
+    return m if isinstance(m, dict) and isinstance(m.get("owner"), str) and isinstance(m.get("digest"), str) else None
+
+
+def intent_path(dest):
+    return f"{JOURNAL}/{re.sub(r'[^A-Za-z0-9_.-]', '_', dest)}.json"
+
+
+def _version_name(dest, old):
+    return f"{dest}.v-{old[:16]}" if re.fullmatch(r"[0-9a-f]{64}", old or "") else f"{dest}.v-old-{secrets.token_hex(4)}"
+
+
+def publish(c, dest, tmp, digest, record, owner, keep):
+    """Puts the verified folder tmp (its version record holds digest) at dest: the folder there goes aside as
+    <dest>.v-<its digest>, tmp takes the name. The intent is journalled first, and any lost reply reconciled; then
+    versions beyond keep (the new one included) that this owner wrote go. Refused while an app runs."""
+    for p in (dest, tmp):
+        checked_tree(p)
+    require_idle(c)
+    reconcile(c)
+    if text_or_none(c, f"{tmp}/{record}") != digest:
+        raise Failed(f"{tmp} has no version record of {digest[:16]}: not verified, not published")
+    c.put_bytes(owner_marker(owner, digest), f"{tmp}/{OWNER_FILE}")
+    aside = None
+    if c.exists(dest):
+        first = aside = _version_name(dest, text_or_none(c, f"{dest}/{record}"))
+        while c.exists(aside):
+            aside = f"{first}-{secrets.token_hex(3)}"
+    intent = {"dest": dest, "tmp": tmp, "aside": aside, "digest": digest, "record": record}
+    c.mkdirs(JOURNAL)
+    c.put_bytes((json.dumps(intent) + "\n").encode(), intent_path(dest))
+    try:
+        if aside:
+            c.rename(dest, aside)
+            print(f"  {dest} -> {aside}", flush=True)
+        c.rename(tmp, dest)
+        print(f"  {tmp} -> {dest}", flush=True)
+    except LOST as e:
+        print(f"  a rename's reply was lost ({e!r}); reconnecting to see which landed", flush=True)
+        c.close()
+    how = settle_intent(c, intent)
+    if how != "published":
+        raise Failed(f"publishing {dest} was {how}")
+    if aside and c.exists(aside):
+        c.put_bytes(f"{time.time():.3f}\n".encode(), f"{aside}/{RETIRED_FILE}")
+    prune(c, dest, keep, owner, record)
+
+
+def settle_intent(c, intent):
+    """Finishes or undoes one journalled publish from what is on the console, then drops the intent: "published"
+    (the new version is at dest), "rolled back" (the old one is), or Failed when neither can be put there."""
+    dest, tmp, aside, digest, record = (intent.get(k) for k in ("dest", "tmp", "aside", "digest", "record"))
+    for p in (dest, tmp) + ((aside,) if aside else ()):
+        checked_tree(p)
+    if not re.fullmatch(r"[0-9a-f]{64}", digest or "") or not plain_name(record or ""):
+        raise Failed(f"a publish intent for {dest} isn't one this tool wrote: {intent!r}")
+    at_dest = c.exists(dest)
+    if at_dest and text_or_none(c, f"{dest}/{record}") == digest:
+        how = "published"
+    elif c.exists(tmp) and text_or_none(c, f"{tmp}/{record}") == digest:
+        # The new version is whole: finish the publish.
+        if at_dest:
+            if not aside or c.exists(aside):
+                aside = _version_name(dest, text_or_none(c, f"{dest}/{record}")) + "-" + secrets.token_hex(3)
+            c.rename(dest, aside)
+            print(f"  {dest} -> {aside} (finishing an earlier publish)", flush=True)
+        c.rename(tmp, dest)
+        print(f"  {tmp} -> {dest} (finishing an earlier publish)", flush=True)
+        how = "published"
+    elif not at_dest and aside and c.exists(aside):
+        c.rename(aside, dest)
+        print(f"  {aside} -> {dest} (the new version is gone: the old one is put back)", flush=True)
+        how = "rolled back"
+    elif at_dest:
+        how = "rolled back"  # nothing had moved, and the new version is gone
+    else:
+        raise Failed(f"{dest}: an earlier publish left nothing to put there ({tmp} and {aside} are gone); stage it again")
+    try:
+        c.remove(intent_path(dest))
+    except ftplib.error_perm:
+        pass
+    return how
+
+
+def reconcile(c):
+    """Every publish intent left on the console is settled (settle_intent). Run under the lock, before a run or a
+    staging reads or writes anything."""
+    for name, is_dir, _ in c.listing(JOURNAL) or []:
+        if is_dir or not name.endswith(".json") or not plain_name(name):
+            continue
+        try:
+            intent = json.loads(text_or_none(c, f"{JOURNAL}/{name}") or "")
+        except ValueError:
+            raise Failed(f"{JOURNAL}/{name}: not a publish intent this tool wrote") from None
+        if not isinstance(intent, dict) or intent_path(intent.get("dest") or "") != f"{JOURNAL}/{name}":
+            raise Failed(f"{JOURNAL}/{name}: not a publish intent this tool wrote")
+        print(f"{c.host}: a publish of {intent['dest']} didn't finish; settling it", flush=True)
+        print(f"  {settle_intent(c, intent)}", flush=True)
+
+
+def prune(c, dest, keep, owner, record, current_tmp=None):
+    """Removes all but the newest keep versions of dest (the one in place counts) among those this owner wrote and
+    verified, and this owner's other interrupted uploads. Anything else beside dest is kept, and said so."""
+    parent, base = posixpath.split(dest)
+    version = re.compile(re.escape(base) + r"\.v-([0-9a-f]{16})(-[0-9a-f]{6})?")
+    upload = re.compile(re.escape(base) + r"\.v-([0-9a-f]{16})\.tmp-[A-Za-z0-9-]+")
+    versions = []
+    for name, is_dir, _ in c.listing(parent) or []:
+        if not is_dir or not name.startswith(base + ".v-"):
+            continue
+        p = f"{parent}/{name}"
+        if not plain_name(name):
+            print(f"  kept {parent}/{name!r}: not a plain name", flush=True)
+            continue
+        mine = read_owner(c, p)
+        if upload.fullmatch(name):
+            if p != current_tmp and mine and mine["owner"] == owner:
+                remove_tree(c, p)
+                print(f"  removed {p} (an interrupted upload)", flush=True)
+            continue
+        m = version.fullmatch(name)
+        valid = (m and mine and mine["owner"] == owner and mine["digest"].startswith(m.group(1))
+                 and text_or_none(c, f"{p}/{record}") == mine["digest"])
+        if not valid:
+            print(f"  kept {p}: not a version this stager wrote and verified", flush=True)
+            continue
+        try:
+            when = float(text_or_none(c, f"{p}/{RETIRED_FILE}") or 0)
+        except ValueError:
+            when = 0.0
+        versions.append((when, name))
+    for _, name in sorted(versions, reverse=True)[max(keep - 1, 0):]:
+        remove_tree(c, f"{parent}/{name}")
+        print(f"  removed {parent}/{name}", flush=True)
+
+
+class Console:
+    def __init__(self, host, agent_vpk=AGENT_VPK, env=None, alive=None):
+        self._env, self._alive = env, alive
+        self.lock = require_lock(host, env, alive)
+        self.host = host
+        self.agent_vpk = Path(agent_vpk)
+        self._ftp = None
+        self._agent_ok = False
+
+    def check_lock(self):
+        """The lock receipt, again: before every new connection."""
+        require_lock(self.host, self._env, self._alive)
+
+    # ---- vitacompanion's command server ----
+    def cmd(self, chain, timeout=10):
+        self.check_lock()
+        with socket.create_connection((self.host, 1338), timeout=10) as s:
+            s.sendall((chain + "\n").encode())
+            s.settimeout(timeout)
+            out = b""
+            try:
+                while chunk := s.recv(4096):
+                    out += chunk
+            except (TimeoutError, socket.timeout):
+                pass
+        return out.decode(errors="replace").strip()
+
+    def awake(self):
+        try:
+            self.cmd("nosleep on; screen on", timeout=2)
+        except OSError:
+            pass
+
+    def install(self, vpk):
+        self.check_lock()
+        size = os.path.getsize(vpk)
+        with socket.create_connection((self.host, 1338), timeout=30) as s, open(vpk, "rb") as f:
+            s.sendall(f"install - {size}\n".encode())
+            s.settimeout(300)
+            while chunk := f.read(1 << 20):
+                s.sendall(chunk)
+            s.settimeout(1800)
+            reply = b""
+            while not reply.endswith(b"\n") and (chunk := s.recv(4096)):
+                reply += chunk
+        reply = reply.decode(errors="replace").strip()
+        if not reply.startswith("Installed"):
+            raise Failed(f"installing {vpk}: {reply or 'no answer'}")
+        return reply
+
+    # ---- FTP ----
+    def ftp(self):
+        if self._ftp is not None:
+            try:
+                self._ftp.voidcmd("NOOP")
+                return self._ftp
+            except ftplib.all_errors:
+                self._ftp = None
+        self.check_lock()
+        c = ftplib.FTP()
+        c.connect(self.host, 1337, timeout=60)
+        c.login()
+        self._ftp = c
+        return c
+
+    def close(self):
+        if self._ftp is not None:
+            try:
+                self._ftp.quit()
+            except (ftplib.all_errors, OSError, EOFError):
+                pass
+            self._ftp = None
+
+    def get(self, path):
+        buf = io.BytesIO()
+        self.ftp().retrbinary(f"RETR {path}", buf.write)
+        return buf.getvalue()
+
+    def get_or_none(self, path):
+        try:
+            return self.get(path)
+        except ftplib.error_perm:
+            return None
+
+    def put(self, src, path, blocksize=1 << 18):
+        with open(src, "rb") as f:
+            self.ftp().storbinary(f"STOR {path}", f, blocksize=blocksize)
+
+    def put_bytes(self, data, path):
+        self.ftp().storbinary(f"STOR {path}", io.BytesIO(data))
+
+    def size(self, path):
+        """The file's size, or None if there is no such file."""
+        try:
+            self.ftp().voidcmd("TYPE I")
+            return self.ftp().size(path)
+        except ftplib.error_perm:
+            return None
+
+    def listing(self, folder):
+        """[(name, is_folder, size)] of a folder, or None if it isn't one. FTPVita's LIST is ls -l style."""
+        lines = []
+        try:
+            self.ftp().retrlines(f"LIST {folder}", lines.append)
+        except ftplib.error_perm:
+            return None
+        out = []
+        for line in lines:
+            parts = line.split(None, 8)
+            if len(parts) < 9 or parts[8] in (".", ".."):
+                continue
+            out.append((parts[8], parts[0].startswith("d"), int(parts[4])))
+        return out
+
+    def exists(self, path):
+        parent, name = posixpath.split(path)
+        entries = self.listing(parent)
+        return entries is not None and any(n == name for n, _, _ in entries)
+
+    def mkdirs(self, path):
+        dev, _, rest = path.partition(":")
+        cur = dev + ":"
+        for part in [p for p in rest.split("/") if p]:
+            cur = f"{cur}/{part}" if not cur.endswith(":") else f"{cur}{part}"
+            try:
+                self.ftp().mkd(cur)
+            except ftplib.error_perm:
+                pass
+
+    def rename(self, a, b):
+        self.ftp().rename(a, b)
+
+    def remove(self, path):
+        self.ftp().delete(path)
+
+    def rmdir(self, path):
+        self.ftp().rmd(path)
+
+    def remove_tree(self, folder):
+        remove_tree(self, folder)
+
+    def wait_file(self, path, marker, seconds, poll=3):
+        """Polls a file until it holds marker (keeping the console awake). Returns its bytes, or None at the timeout."""
+        start = time.time()
+        data = None
+        while time.time() - start < seconds:
+            self.awake()
+            try:
+                data = self.get(path)
+            except (ftplib.error_perm, OSError, EOFError):
+                self._ftp = None
+            if data is not None and marker.encode() in data:
+                return data
+            time.sleep(poll)
+        return None
+
+    # ---- the agent ----
+    def ensure_agent(self):
+        if self._agent_ok:
+            return
+        if not self.agent_vpk.is_file():
+            raise Failed(f"no {self.agent_vpk}: build it with bash tools/vita-console/build.sh")
+        eboot = zipfile.ZipFile(self.agent_vpk).read("eboot.bin")
+        have = self.get_or_none(f"ux0:app/{AGENT_TITLE}/eboot.bin")
+        if have is None or hashlib.sha256(have).digest() != hashlib.sha256(eboot).digest():
+            print(f"installing the console agent ({AGENT_TITLE}) on {self.host}", flush=True)
+            self.cmd(f"quit {AGENT_TITLE}", timeout=3)
+            self.install(str(self.agent_vpk))
+        self._agent_ok = True
+
+    def agent(self, lines, seconds=600, progress=None):
+        """Runs the agent with a request ([command lines]) and returns its answer's lines, or raises Failed. The agent
+        writes error.txt when it can't write its answer (or its progress), and that is raised at once."""
+        self.ensure_agent()
+        token = secrets.token_hex(8)
+        self.mkdirs(AGENT_DIR)
+        for name in ("result.txt", "progress.txt", "error.txt"):
+            try:
+                self.remove(f"{AGENT_DIR}/{name}")
+            except ftplib.error_perm:
+                pass
+        self.put_bytes(("\n".join([f"id {token}"] + list(lines)) + "\n").encode(), f"{AGENT_DIR}/request.txt")
+        self.cmd(f"quit {AGENT_TITLE}", timeout=3)
+        time.sleep(1)
+        reply = self.cmd(f"launch {AGENT_TITLE}", timeout=5)
+        start = time.time()
+        last = None
+        while time.time() - start < seconds:
+            self.awake()
+            data = self.get_or_none(f"{AGENT_DIR}/result.txt")
+            if data is not None:
+                text = data.decode("utf-8", "replace")
+                out = text.splitlines()
+                if out and out[0] == f"id {token}" and out[-1] == f"DONE {token}":
+                    return out
+                raise Failed(f"the agent's answer isn't this request's (or is cut short): {text[:200]!r}")
+            err = self.get_or_none(f"{AGENT_DIR}/error.txt")
+            if err is not None and f"id {token}".encode() in err:
+                raise Failed(f"the agent couldn't write on the console: {err.decode('utf-8', 'replace').strip()[:300]}")
+            if progress:
+                p = self.get_or_none(f"{AGENT_DIR}/progress.txt")
+                if p and p != last:
+                    last = p
+                    progress(int(p.strip() or 0))
+            time.sleep(3)
+        raise Failed(f"no answer from the agent in {seconds} s (launch: {reply!r})")
+
+    def df(self, device="ux0:"):
+        for line in self.agent([f"df {device}"], seconds=120):
+            parts = line.split()
+            if parts[:2] == ["df", device]:
+                if parts[2] == "error":
+                    raise Failed(f"the console can't say how much is free on {device}: {line}")
+                return int(parts[3]), int(parts[5]), parts[7]
+        raise Failed(f"no df line for {device} in the agent's answer")
+
+    def hash(self, folder, seconds=None, progress=None):
+        """{relative path: (size, sha256)} and [relative folders] for every file under folder, hashed on the console,
+        and the seconds the hashing took there."""
+        lines = self.agent([f"hash {folder}"], seconds=seconds or 3600, progress=progress)
+        files, dirs, secs = {}, [], None
+        for line in lines:
+            if line.startswith("hash "):
+                parts = line.split()
+                if parts[2] == "error":
+                    raise Failed(f"hashing {folder} on the console failed: {line}")
+                secs = float(parts[-1])
+            elif line.startswith("file "):
+                name, size, digest = line[5:].split("\t")
+                files[name] = (int(size), digest)
+            elif line.startswith("dir "):
+                dirs.append(line[4:])
+            elif line.startswith("error progress "):
+                print(f"warning: the agent couldn't write its progress on the console: {line[15:]}", flush=True)
+            elif line.startswith("error "):
+                raise Failed(f"the agent: {line}")
+        if secs is None:
+            raise Failed(f"no hash line for {folder} in the agent's answer")
+        return files, dirs, secs
+
+
+def main(argv):
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--host", required=True)
+    ap.add_argument("what", choices=("df", "hash", "ls", "settle"))
+    ap.add_argument("path", nargs="?", default="ux0:")
+    a = ap.parse_args(argv)
+    try:
+        c = Console(a.host)
+        if a.what == "df":
+            mx, free, how = c.df(a.path)
+            print(f"{a.path} {free / 2**30:.2f} GiB free of {mx / 2**30:.2f} GiB ({how})")
+        elif a.what == "ls":
+            for name, is_dir, size in c.listing(a.path) or []:
+                print(f"{'d' if is_dir else '-'} {size:>12} {name}")
+        elif a.what == "settle":
+            settle_runs(c)
+            reconcile(c)
+            print(f"{a.host}: no run markers or publish intents left")
+        else:
+            files, dirs, secs = c.hash(a.path, progress=lambda b: print(f"  {b / 2**20:.0f} MiB", flush=True))
+            for name in sorted(files):
+                print(f"{files[name][1]}  {files[name][0]:>12}  {name}")
+            total = sum(s for s, _ in files.values())
+            print(f"{len(files)} files, {total / 2**20:.1f} MiB in {secs:.1f} s on the console "
+                  f"({total / 2**20 / max(secs, 0.001):.1f} MiB/s)")
+        c.close()
+    except Failed as e:
+        sys.exit(str(e))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
