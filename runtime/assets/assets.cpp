@@ -232,7 +232,7 @@ Object* load(ser::SerializedFile* from, const ser::unity::PPtr& p) {
 
 Il2CppObject* managed(Object* o) {
     if (!o) return nullptr;
-    if (o->wrapper_handle) return il2cpp::il2cpp_gchandle_get_target(o->wrapper_handle);
+    if (Il2CppObject* bound = managed::bound_wrapper(o)) return bound;
     if (!o->managed_class) o->managed_class = engine_class(class_id_of(o));
     return managed::wrapper_of(o);
 }

@@ -67,13 +67,31 @@ void bindings_free(void* p);
 intptr_t cached_ptr(Il2CppObject* obj);
 void set_cached_ptr(Il2CppObject* obj, const Object* native);
 
-// Binds an existing managed wrapper to a native object (sets m_CachedPtr, takes a GC handle).
+// Binds an existing managed wrapper to a native object: sets m_CachedPtr, and keeps the wrapper alive while the native
+// object lives (managed.cpp, "Wrappers"). Replaces a wrapper bound before. Thread-safe, as are the four below.
 void bind_wrapper(Object* native, Il2CppObject* wrapper);
+// A native object is being destroyed (~Object calls it, once init has run): its wrapper's m_CachedPtr is cleared, as
+// Unity clears it, and its slot and GC handle are released, so the wrapper can be collected.
+void release_wrapper(Object* native);
+// The wrapper bound to a native object, or null if none is.
+Il2CppObject* bound_wrapper(const Object* native);
 // The managed wrapper of a native object, creating one (without running a constructor, as
 // Unity does for native objects) when there is none yet. Null for null.
 Il2CppObject* wrapper_of(Object* native);
-// What Unity 6 icalls return for an object: a GCHandle as IntPtr (Unmarshal.UnmarshalUnityObject).
+// What Unity 6 icalls return for an object: a GCHandle as IntPtr (Unmarshal.UnmarshalUnityObject). The handle is made
+// at the object's first return and kept with it.
 intptr_t return_object(Object* native);
+struct WrapperCounts {
+    uint32_t kept = 0;           // native objects whose wrapper a slot of the table holds
+    uint32_t slots = 0;          // slots the table has handed out (its high-water mark)
+    uint32_t handles = 0;        // GC handles alive for wrappers (icall returns, and table_full)
+    uint32_t table_full = 0;     // native objects whose wrapper a handle holds because no slot could be had
+    uint64_t handles_made = 0;   // wrapper handles made, all time
+    uint64_t wrappers_made = 0;  // wrappers wrapper_of made and bound, all time
+};
+WrapperCounts wrapper_counts();
+// Caps the slots in use (tests: a full table). The cap is the table's size by default.
+void set_wrapper_table_limit(uint32_t slots);
 
 // Writes a reference into a managed array or object with the GC write barrier.
 void store_ref(Il2CppObject* holder, void* slot, Il2CppObject* value);

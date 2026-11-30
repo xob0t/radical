@@ -68,6 +68,7 @@ struct PointerSet {
     }
 };
 PointerSet g_live;
+ObjectDestroyHook g_destroy_hook = nullptr;
 
 int32_t creation_id(const Object* o) { return -int32_t(o->creation) - 1; }
 
@@ -109,7 +110,10 @@ Object::Object(ClassID id) : class_id(id) {
     g_classes[int32_t(id)].push_back(this);
 }
 
+void set_object_destroy_hook(ObjectDestroyHook hook) { g_destroy_hook = hook; }
+
 Object::~Object() {
+    if (g_destroy_hook) g_destroy_hook(this);
     g_slots[creation] = nullptr;
     g_live_count--;
     if (instance_id != creation_id(this)) g_moved.erase(instance_id);

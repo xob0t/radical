@@ -57,6 +57,8 @@
 #include <psp2/appmgr.h>
 #include <psp2/power.h>
 
+#include "../../il2cpp-vita/gc/vita_gc_profile.h"
+
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -411,12 +413,78 @@ bool check_gc_mode() {
     return true;
 }
 
+// RADICAL_GC_PROFILE=1 or 2: each stop of the world timed in its phases (il2cpp-vita/gc/vita_gc_profile.h), logged
+// at the end of the run.
+int g_gc_profile = 0;
+
 void time_gc() {
     g_gc_ms.reserve(kGcKept);
     g_gc_pause_ms.reserve(kGcKept);
     g_gc_chained = GC_get_on_collection_event();
     GC_set_on_collection_event(on_gc_event);
     g_gc_timed = true;
+    if (const char* e = std::getenv("RADICAL_GC_PROFILE"); e && *e) {
+        const int mode = std::atoi(e);
+        if (mode >= 1 && mode <= 2) {
+            g_gc_profile = mode;
+            radical_gc_profile_set(mode);
+            RLOG("gc", "stop profile on: mode %d (%s)", mode,
+                 mode == 2 ? "the mark stack emptied at each phase's end" : "times at the phases' edges");
+        } else {
+            RWARN("gc", "RADICAL_GC_PROFILE=%s: not 1 or 2; no stop profile", e);
+        }
+    }
+}
+
+struct GcProfileCopy {
+    std::vector<RadicalGcStopProfile> stops;
+    RadicalGcProfileSummary summary{};
+};
+
+void* copy_gc_profile(void* out) {
+    auto& c = *static_cast<GcProfileCopy*>(out);
+    const unsigned n = std::min<unsigned>(radical_gc_profile_count(), unsigned(c.stops.capacity()));
+    for (unsigned i = 0; i < n; i++) {
+        RadicalGcStopProfile r;
+        if (radical_gc_profile_get(i, &r)) c.stops.push_back(r);
+    }
+    radical_gc_profile_summary(&c.summary);
+    return nullptr;
+}
+
+unsigned stop_total_us(const RadicalGcStopProfile& r) {
+    return r.suspend_us + r.fence_us + r.dirty_us + r.roots_us + r.stacks_us + r.rest_us + r.resume_us;
+}
+
+void log_gc_stop(const char* label, size_t i, const RadicalGcStopProfile& r) {
+    RLOG("gc", "%s %zu at %.3f s: %.2f %.2f %.2f %.2f %.2f %.2f [%.2f] %.2f = %.2f; %u pages, %u KiB, %u KiB, %u, "
+         "%s%s%s%s", label, i, double(r.at_us) / 1e6, r.suspend_us / 1000.0, r.fence_us / 1000.0, r.dirty_us / 1000.0,
+         r.roots_us / 1000.0, r.stacks_us / 1000.0, r.rest_us / 1000.0, r.ephemeron_us / 1000.0, r.resume_us / 1000.0,
+         stop_total_us(r) / 1000.0, r.dirty_pages, r.static_root_bytes / 1024, r.stack_bytes / 1024,
+         r.mark_stack_entries, (r.flags & RADICAL_GC_PROFILE_FINISHED) ? "finished" : "abandoned",
+         (r.flags & RADICAL_GC_PROFILE_ROOTS) ? " roots" : "", (r.flags & RADICAL_GC_PROFILE_FULL) ? " full" : "",
+         (r.flags & RADICAL_GC_PROFILE_STACK_GREW) ? " stack-grew" : "");
+}
+
+// One line a stop kept (the run's first RADICAL_GC_PROFILE_KEPT): its phases in ms, then what it scanned. Then every
+// stop's sums, and the longest stop, whether kept or not.
+void log_gc_profile() {
+    if (!g_gc_profile) return;
+    GcProfileCopy c;
+    c.stops.reserve(RADICAL_GC_PROFILE_KEPT);
+    GC_call_with_alloc_lock(copy_gc_profile, &c);
+    const RadicalGcProfileSummary& s = c.summary;
+    RLOG("gc", "stop profile, mode %d: %u stops, the first %zu listed, %u not listed (ms: suspend fence dirty roots "
+         "stacks rest [ephemerons] resume = total; dirty pages, static roots KiB, stacks KiB, mark stack entries at "
+         "the end, flags)", g_gc_profile, s.stops, c.stops.size(), s.stops - unsigned(c.stops.size()));
+    for (size_t i = 0; i < c.stops.size(); i++) log_gc_stop("stop", i, c.stops[i]);
+    const unsigned long long total =
+        s.suspend_us + s.fence_us + s.dirty_us + s.roots_us + s.stacks_us + s.rest_us + s.resume_us;
+    RLOG("gc", "stop profile, all %u stops: %.2f %.2f %.2f %.2f %.2f %.2f [%.2f] %.2f = %.2f ms; %u finished a mark, "
+         "%u with stack-grew", s.stops, s.suspend_us / 1000.0, s.fence_us / 1000.0, s.dirty_us / 1000.0,
+         s.roots_us / 1000.0, s.stacks_us / 1000.0, s.rest_us / 1000.0, s.ephemeron_us / 1000.0, s.resume_us / 1000.0,
+         total / 1000.0, s.finished, s.stack_grew);
+    if (s.stops) log_gc_stop("longest: stop", s.worst_index, s.worst);
 }
 
 struct GcCopy {
@@ -456,6 +524,12 @@ void log_gc() {
          quantile_of(c.pause_ms, 0.9), quantile_of(c.pause_ms, 1.0), unsigned(c.totals.stop_retries),
          double(c.totals.stop_retry_us) / 1000.0, g_gc_slice_ms, g_gc_busy_slices, g_gc_disabled_slices,
          mib(double(c.totals.allocated)));
+    // Each GC handle is a root every stop of the world scans again; the table's wrappers aren't (managed.cpp).
+    const managed::WrapperCounts w = managed::wrapper_counts();
+    RLOG("gc", "wrappers: %u held by the keep-alive table (%u slots made); %u GC handles for them (icall returns), %u "
+         "of them holding a wrapper the full table couldn't; %llu wrappers and %llu handles made in all",
+         unsigned(w.kept), unsigned(w.slots), unsigned(w.handles), unsigned(w.table_full),
+         (unsigned long long)w.wrappers_made, (unsigned long long)w.handles_made);
 }
 
 // The CPU and GPU clocks. An app starts at the system's defaults (CPU 333 MHz, GPU 111 MHz on a console); the game
@@ -847,6 +921,7 @@ int run_game() {
          "%zu draws", mib(g.cdram.peak), mib(g.lpddr.peak), g.vertex_programs, g.fragment_programs, g.scenes, g.draws);
     struct mallinfo mi = mallinfo();
     log_gc();
+    log_gc_profile();
     RLOG("host", "done in %.1f s, exit code %d; C heap peak taken %.1f MiB", platform::now() - t_start, rc,
          mib(mi.arena));
     return rc;
