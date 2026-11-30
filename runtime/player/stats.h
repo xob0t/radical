@@ -64,6 +64,8 @@ namespace radical::player::stats {
 // The texture pack's end-of-frame trim, timed (it may wait for the GPU). The player calls it at the
 // end of the frame's work, before it takes the frame's work time.
 void trim();
+// Called at each frame's start, after its time is set: the host's frame-begin function, if any.
+void frame_begin(int frame);
 // Called once per frame after its work is done (before pacing), with the frame's work seconds.
 void frame_end(int frame, double work_seconds);
 // Seconds of the current frame spent on test tooling (RADICAL_RENDER_SHOT's read-back and PNG
@@ -76,5 +78,7 @@ void set_frames_file(const std::string& path);
 // Columns the host adds to every row of frames.tsv: their names, and a function that appends this
 // frame's values in that order, called once a frame.
 void set_host_columns(std::vector<std::string> names, std::function<void(std::vector<float>&)> values);
+// A function the host runs at each frame's start (frame_begin): the Vita's GC columns take their baseline at frame 0's.
+void set_host_frame_begin(std::function<void(int)> begin);
 
 }  // namespace radical::player::stats

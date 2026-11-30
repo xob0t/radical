@@ -27,6 +27,9 @@
 //     frames <N>              stop after N frames; 0 (the default) runs until the game quits
 //   ux0:data/radical-game/<ID>/run.txt   optional, read after it, for test runs (tools/recovered/vita_emu.sh writes
 //                             it): the same keys, plus
+//     clear_saves 1           empty the game's save folder (ux0:data/radical/<product>, as resolved below) before the
+//                             game starts; only that folder, never another game's (tools/vita-console/run.py
+//                             --clear-saves). It logs "saves cleared: <folder> ..." or fails the run.
 //     env NAME=VALUE          set before the engine starts: RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
 //                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables. RADICAL_TEXTURE_PACK,
 //                             RADICAL_TEXTURE_PACK_SHA256, RADICAL_TEXTURE_BUDGET, RADICAL_TEXTURE_RESERVE and
@@ -42,16 +45,21 @@
 // (il2cpp-vita/gc/vita_platform.inc), the program's only one, so the collector can stop it.
 #include <malloc.h>
 #include <pthread.h>
+#include <psp2/io/dirent.h>
+#include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/appmgr.h>
+#include <psp2/power.h>
 
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <exception>
 #include <string>
 #include <vector>
@@ -110,6 +118,7 @@ struct Config {
     std::string texture_reserve;  // "": the default (texture_budget::kDefaultReserveMiB)
     std::string texture_preload;  // "": the default (texture_pack::kDefaultPreloadBytes)
     int frames = 0;
+    bool clear_saves = false;
     std::vector<std::string> env;
 };
 
@@ -145,6 +154,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "texture_reserve") c.texture_reserve = value;
         else if (key == "texture_preload") c.texture_preload = value;
         else if (key == "frames") c.frames = std::atoi(value.c_str());
+        else if (key == "clear_saves") c.clear_saves = value == "1";
         else if (key == "env") c.env.push_back(value);
         else sceClibPrintf("radical_vita_game: %s: unknown key '%s'\n", path, key.c_str());
     }
@@ -177,6 +187,40 @@ bool dir_exists(const std::string& path) {
 
 double mib(double b) { return b / 1048576.0; }
 
+// Removes everything inside dir (not dir itself), counting files and folders. Returns the first error (< 0), or 0.
+int remove_contents(const std::string& dir, unsigned& files, unsigned& dirs) {
+    SceUID d = sceIoDopen(dir.c_str());
+    if (d < 0) return d;
+    std::vector<std::pair<std::string, bool>> entries;
+    SceIoDirent e;
+    for (;;) {
+        std::memset(&e, 0, sizeof e);
+        int r = sceIoDread(d, &e);
+        if (r < 0) {
+            sceIoDclose(d);
+            return r;
+        }
+        if (r == 0) break;
+        if (!std::strcmp(e.d_name, ".") || !std::strcmp(e.d_name, "..")) continue;
+        entries.emplace_back(e.d_name, SCE_S_ISDIR(e.d_stat.st_mode));
+    }
+    sceIoDclose(d);
+    for (const auto& [name, is_dir] : entries) {
+        const std::string p = dir + "/" + name;
+        int r = 0;
+        if (is_dir) {
+            r = remove_contents(p, files, dirs);
+            if (r >= 0) r = sceIoRmdir(p.c_str());
+            if (r >= 0) dirs++;
+        } else {
+            r = sceIoRemove(p.c_str());
+            if (r >= 0) files++;
+        }
+        if (r < 0) return r;
+    }
+    return 0;
+}
+
 // The Vita's own memory figures, beside the engine's per-frame stats (player/stats.cpp).
 void log_memory(const char* when) {
     SceKernelFreeMemorySizeInfo fm;
@@ -193,11 +237,210 @@ void log_memory(const char* when) {
          mib(fm.size_cdram), mib(fm.size_phycont));
 }
 
-// The Vita's heaps, in every row of frames.tsv (player/stats.h).
+// GC collections, timed from Boehm's collection events. A collection runs from GC_EVENT_START to GC_EVENT_END. The
+// world is stopped only from GC_EVENT_PRE_STOP_WORLD to GC_EVENT_POST_START_WORLD: the mark phase (bdwgc's
+// GC_stopped_mark). The sweep that follows runs with the other threads going, though one that allocates waits for the
+// collector's lock. So frames.tsv and the log's gc line give both: gc_ms, the collections, and gc_pause_ms, the world
+// stopped. libil2cpp registers its own callback (BoehmGC.cpp), so ours chains to it.
+// The callback runs under the collector's lock, on whichever thread collects. What it writes is read under that lock
+// too (GC_call_with_alloc_lock): a snapshot is one moment's, and the end-of-run copy can't race a collection. Nothing
+// here allocates in the callback: the per-collection lists are reserved before it is set and never grow.
+extern "C" {
+typedef void (*GcEventProc)(int);
+typedef void* (*GcFn)(void*);
+GcEventProc GC_get_on_collection_event(void);
+void GC_set_on_collection_event(GcEventProc);
+void* GC_call_with_alloc_lock(GcFn, void*);
+}
+enum { kGcStart = 0, kGcEnd = 5, kGcPreStopWorld = 6, kGcPostStartWorld = 9 };  // bdwgc's GCEventType (gc.h)
+struct GcTotals {
+    uint32_t collections = 0;
+    uint64_t collection_us = 0;
+    uint32_t pauses = 0;
+    uint64_t pause_us = 0;
+};
+constexpr size_t kGcKept = 8192;  // the collections whose times are kept for the end's quantiles
+bool g_gc_timed = false;
+GcEventProc g_gc_chained = nullptr;
+SceInt64 g_gc_start_us = 0, g_gc_stop_us = 0;  // under the collector's lock
+GcTotals g_gc;                                 // under the collector's lock
+std::vector<float> g_gc_ms, g_gc_pause_ms;     // each collection's, and each stop's; under the collector's lock
+GcTotals g_gc_row;                             // frames.tsv's: the totals at the first frame's start, then each row's
+
+void on_gc_event(int event) {
+    const SceInt64 now = sceKernelGetProcessTimeWide();
+    switch (event) {
+        case kGcStart:
+            g_gc_start_us = now;
+            break;
+        case kGcPreStopWorld:
+            g_gc_stop_us = now;
+            break;
+        case kGcPostStartWorld:
+            if (g_gc_stop_us) {
+                const SceInt64 us = now - g_gc_stop_us;
+                g_gc_stop_us = 0;
+                g_gc.pauses++;
+                g_gc.pause_us += uint64_t(us);
+                if (g_gc_pause_ms.size() < kGcKept) g_gc_pause_ms.push_back(float(us) / 1000.0f);
+            }
+            break;
+        case kGcEnd:
+            if (g_gc_start_us) {
+                const SceInt64 us = now - g_gc_start_us;
+                g_gc_start_us = 0;
+                g_gc.collections++;
+                g_gc.collection_us += uint64_t(us);
+                if (g_gc_ms.size() < kGcKept) g_gc_ms.push_back(float(us) / 1000.0f);
+            }
+            break;
+        default:
+            break;
+    }
+    if (g_gc_chained) g_gc_chained(event);
+}
+
+void* copy_gc_totals(void* out) {
+    *static_cast<GcTotals*>(out) = g_gc;
+    return nullptr;
+}
+
+// The totals, as one moment's (under the collector's lock).
+GcTotals gc_totals() {
+    GcTotals t;
+    if (g_gc_timed) GC_call_with_alloc_lock(copy_gc_totals, &t);
+    return t;
+}
+
+void time_gc() {
+    g_gc_ms.reserve(kGcKept);
+    g_gc_pause_ms.reserve(kGcKept);
+    g_gc_chained = GC_get_on_collection_event();
+    GC_set_on_collection_event(on_gc_event);
+    g_gc_timed = true;
+}
+
+struct GcCopy {
+    GcTotals totals;
+    std::vector<float> ms, pause_ms;  // reserved to kGcKept before the copy, so it doesn't allocate under the lock
+};
+
+void* copy_gc(void* out) {
+    GcCopy& c = *static_cast<GcCopy*>(out);
+    c.totals = g_gc;
+    c.ms.assign(g_gc_ms.begin(), g_gc_ms.end());
+    c.pause_ms.assign(g_gc_pause_ms.begin(), g_gc_pause_ms.end());
+    return nullptr;
+}
+
+// Nearest rank, as frames.py and the log's other quantiles.
+double quantile_of(std::vector<float>& v, double q) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return double(v[size_t(q * double(v.size() - 1) + 0.5)]);
+}
+
+void log_gc() {
+    if (!g_gc_timed) return;
+    GcCopy c;
+    c.ms.reserve(kGcKept);
+    c.pause_ms.reserve(kGcKept);
+    GC_call_with_alloc_lock(copy_gc, &c);
+    RLOG("gc", "%u collections, %.1f ms in all, each p50 %.2f / p90 %.2f / max %.2f ms; the world stopped %u times, "
+         "%.1f ms in all, each p50 %.2f / p90 %.2f / max %.2f ms", unsigned(c.totals.collections),
+         double(c.totals.collection_us) / 1000.0, quantile_of(c.ms, 0.5), quantile_of(c.ms, 0.9),
+         quantile_of(c.ms, 1.0), unsigned(c.totals.pauses), double(c.totals.pause_us) / 1000.0,
+         quantile_of(c.pause_ms, 0.5), quantile_of(c.pause_ms, 0.9), quantile_of(c.pause_ms, 1.0));
+}
+
+// The CPU and GPU clocks. An app starts at the system's defaults (CPU 333 MHz, GPU 111 MHz on a console); the game
+// asks for the highest an app may set, as the Vita's ports do, unless RADICAL_VITA_CLOCKS=system. Each setter's result
+// and what the clock reads back are logged. The bus clock is only read: no hardware test has shown that setting it
+// does anything (it reads 222 MHz before and after). A suspend and resume can put the system's clocks back, so the
+// resume watch (watch_resume) applies them again; with RADICAL_VITA_CLOCKS=system it only logs what they read.
+constexpr int kCpuMHz = 444, kGpuMHz = 222, kGpuXbarMHz = 166;
+bool g_system_clocks = false;
+
+void apply_clocks(const char* when) {
+    if (g_system_clocks) {
+        RLOG("host", "clocks (%s): the system's, RADICAL_VITA_CLOCKS=system: CPU %d MHz, bus %d MHz, GPU %d MHz, GPU "
+             "crossbar %d MHz", when, scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(),
+             scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
+        return;
+    }
+    const int r_cpu = scePowerSetArmClockFrequency(kCpuMHz);
+    const int r_gpu = scePowerSetGpuClockFrequency(kGpuMHz);
+    const int r_xbar = scePowerSetGpuXbarClockFrequency(kGpuXbarMHz);
+    const int cpu = scePowerGetArmClockFrequency(), gpu = scePowerGetGpuClockFrequency();
+    const int xbar = scePowerGetGpuXbarClockFrequency(), bus = scePowerGetBusClockFrequency();
+    const bool ok = r_cpu >= 0 && r_gpu >= 0 && r_xbar >= 0 && cpu == kCpuMHz && gpu == kGpuMHz && xbar == kGpuXbarMHz;
+    if (ok) {
+        RLOG("host", "clocks (%s): CPU %d MHz set (0x%08X), reads %d; GPU %d MHz set (0x%08X), reads %d; GPU crossbar %d "
+             "MHz set (0x%08X), reads %d; bus reads %d MHz (not set)", when, kCpuMHz, unsigned(r_cpu), cpu, kGpuMHz,
+             unsigned(r_gpu), gpu, kGpuXbarMHz, unsigned(r_xbar), xbar, bus);
+    } else {
+        RWARN("host", "clocks (%s): not all as asked: CPU %d MHz set (0x%08X), reads %d; GPU %d MHz set (0x%08X), reads "
+              "%d; GPU crossbar %d MHz set (0x%08X), reads %d; bus reads %d MHz (not set)", when, kCpuMHz,
+              unsigned(r_cpu), cpu, kGpuMHz, unsigned(r_gpu), gpu, kGpuXbarMHz, unsigned(r_xbar), xbar, bus);
+    }
+}
+
+void set_clocks() {
+    const char* e = std::getenv("RADICAL_VITA_CLOCKS");
+    g_system_clocks = e && std::strcmp(e, "system") == 0;
+    apply_clocks("start");
+}
+
+// ScePower's notifications: a system resume (SCE_POWER_CB_SYSTEM_RESUME, or the one after it) applies the clocks again.
+// Every notification is logged, so a run shows what the console sent.
+int on_power(int, int, int info, void*) {
+    RLOG("host", "power notification 0x%08X", unsigned(info));
+    if (info & (SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME)) apply_clocks("resumed: power callback");
+    return 0;
+}
+
+// The resume watch: a thread of its own (made through the thread wrap, like every thread here, so the collector can
+// stop it) that holds the power callback (callbacks run on the thread that made them, while it waits with CB) and
+// polls AppMgr's system events, whose SCE_APPMGR_SYSTEMEVENT_ON_RESUME comes when the app is resumed from the
+// LiveArea. Either one applies the clocks again.
+void* watch_resume(void*) {
+    const SceUID cb = sceKernelCreateCallback("radical_power", 0, on_power, nullptr);
+    const int r = cb < 0 ? cb : scePowerRegisterCallback(cb);
+    RLOG("host", "resume watch: power callback %s (0x%08X); AppMgr's resume event polled every 500 ms",
+         r >= 0 ? "registered" : "NOT registered", unsigned(r));
+    for (;;) {
+        sceKernelDelayThreadCB(500 * 1000);
+        for (int i = 0; i < 4; i++) {
+            SceAppMgrSystemEvent ev;
+            std::memset(&ev, 0, sizeof ev);
+            if (sceAppMgrReceiveSystemEvent(&ev) < 0) break;
+            RLOG("host", "AppMgr system event 0x%08X", unsigned(ev.systemEvent));
+            if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_RESUME) apply_clocks("resumed: AppMgr event");
+        }
+    }
+    return nullptr;
+}
+
+void start_resume_watch() {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    if (pthread_create(&t, &attr, watch_resume, nullptr) != 0) RWARN("host", "resume watch: pthread_create failed");
+    pthread_attr_destroy(&attr);
+}
+
+// The Vita's heaps, in every row of frames.tsv (player/stats.h), and the collections since the row before: their
+// count, their time (gc_ms) and the time the world was stopped (gc_pause_ms). The first row counts from the first
+// frame's start, not from il2cpp_init.
 void add_heap_columns() {
+    player::stats::set_host_frame_begin([](int frame) {
+        if (frame == 0) g_gc_row = gc_totals();
+    });
     player::stats::set_host_columns(
         {"c_heap_used_mib", "c_heap_taken_mib", "gc_heap_mib", "cdram_used_mib", "lpddr_used_mib", "kernel_user_free_mib",
-         "kernel_cdram_free_mib"},
+         "kernel_cdram_free_mib", "gc_collections", "gc_ms", "gc_pause_ms"},
         [](std::vector<float>& out) {
             struct mallinfo mi = mallinfo();
             gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
@@ -210,6 +453,11 @@ void add_heap_columns() {
             out.push_back(float(mib(double(g.lpddr.used))));
             out.push_back(float(mib(double(f.kernel_user))));
             out.push_back(float(mib(double(f.kernel_cdram))));
+            const GcTotals t = gc_totals();
+            out.push_back(float(t.collections - g_gc_row.collections));
+            out.push_back(float(double(t.collection_us - g_gc_row.collection_us) / 1000.0));
+            out.push_back(float(double(t.pause_us - g_gc_row.pause_us) / 1000.0));
+            g_gc_row = t;
         });
 }
 
@@ -351,6 +599,7 @@ int run_game() {
          g_config.title_id.c_str(), g_config.title.c_str(), platform::process_age_ms());
     RLOG("host", "data %s; schemas %s; frames %d", g_config.data.c_str(), g_config.schemas.c_str(), g_config.frames);
     for (const std::string& e : g_config.env) RLOG("host", "env %s", e.c_str());
+    set_clocks();
     log_memory("start");
     if (g_config.data.empty()) {
         RERROR("host", "app0:radical-game.txt names no data folder");
@@ -388,6 +637,8 @@ int run_game() {
         return 1;
     }
     RLOG("host", "il2cpp_init done in %.0f ms", (platform::now() - t0) * 1000);
+    time_gc();
+    start_resume_watch();
     il2cpp::il2cpp_set_config("app0:/eboot.bin");
     log_memory("il2cpp_init");
     if (!managed::init()) return 1;
@@ -401,6 +652,16 @@ int run_game() {
     const std::string product = safe_component(settings.product_name.empty() ? g_config.title_id : settings.product_name);
     const std::string persistent = base + "/" + product;
     platform::make_dir(base);
+    if (g_config.clear_saves) {
+        // run.txt's clear_saves: this game's folder only. safe_component makes product one name, never "." or "..".
+        unsigned files = 0, dirs = 0;
+        const int r = dir_exists(persistent) ? remove_contents(persistent, files, dirs) : 0;
+        if (r < 0) {
+            RERROR("host", "clear_saves: removing what is in %s failed (0x%08X)", persistent.c_str(), unsigned(r));
+            return 1;
+        }
+        RLOG("host", "saves cleared: %s (%u files, %u folders removed)", persistent.c_str(), files, dirs);
+    }
     platform::make_dir(persistent);
     platform::make_dir(persistent + "/temp");
     // Device paths ("ux0:..."), as Unity's Vita player gives them. The class libraries treat them as relative, and the
@@ -442,6 +703,7 @@ int run_game() {
     RLOG("gxm", "peak CDRAM %.1f MiB, peak LPDDR %.1f MiB; %zu vertex and %zu fragment program variants, %zu scenes, "
          "%zu draws", mib(g.cdram.peak), mib(g.lpddr.peak), g.vertex_programs, g.fragment_programs, g.scenes, g.draws);
     struct mallinfo mi = mallinfo();
+    log_gc();
     RLOG("host", "done in %.1f s, exit code %d; C heap peak taken %.1f MiB", platform::now() - t_start, rc,
          mib(mi.arena));
     return rc;

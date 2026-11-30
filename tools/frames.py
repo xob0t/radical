@@ -7,9 +7,11 @@ pack's end-of-frame trim is part of it, and trim_ms shows it alone), the texture
 at most, drawn per frame, the frames that loaded pages, loads and load time per such frame; with loading ahead, the
 loads read on the main thread and those of pages the worker prepared, the main thread's worst load time in a frame, the
 worker's pages and time, and the pages it prepared that no draw took; with the split columns, where each thread's
-time went: reading, SHA-256 and decoding, LZ4 and RGBA 4444's expansion), and the peak of every
-column the host added (the Vita's heaps: c_heap_used_mib, gc_heap_mib, cdram_used_mib, ...; host_ms is the time those
-took, outside work_ms). Quantiles are nearest rank, as the log's.
+time went: reading, SHA-256 and decoding, LZ4 and RGBA 4444's expansion), the GC collections when the host records
+them (the Vita's gc_collections, gc_ms and gc_pause_ms: how many, their time and the time the world was stopped, in all
+and the most in one frame), and the peak of every other column the host added (the Vita's heaps: c_heap_used_mib,
+gc_heap_mib, cdram_used_mib, ...; host_ms is the time those took, outside work_ms). Quantiles are nearest rank, as the
+log's.
 
 The record is written while the run goes, in flushed chunks (Radical's runtime/player/frame_record.h), so a run that
 crashed leaves the frames up to its last chunk, and a row cut short at the end. A file with no header (empty), or a
@@ -97,9 +99,16 @@ def summarize(rows, first, last):
         'tp_prepared_max': max((r.get('tp_prepared_mib', 0) for r in sel), default=0),
         'split': 'tp_main_read_ms' in sel[0],
         **{k: sum(r.get(k, 0) for r in sel) for k in SPLIT},
+        'gc': 'gc_collections' in sel[0],
+        'gc_collections': sum(r.get('gc_collections', 0) for r in sel),
+        'gc_frames': sum(1 for r in sel if r.get('gc_collections', 0) > 0),
+        'gc_ms': sum(r.get('gc_ms', 0) for r in sel),
+        'gc_ms_max': max((r.get('gc_ms', 0) for r in sel), default=0),
+        'gc_pause_ms': sum(r.get('gc_pause_ms', 0) for r in sel),
+        'gc_pause_ms_max': max((r.get('gc_pause_ms', 0) for r in sel), default=0),
         'peaks': {},
     }
-    base = {'frame', 'work_ms', 'trim_ms', 'draw_mesh', 'device_draws'}
+    base = {'frame', 'work_ms', 'trim_ms', 'draw_mesh', 'device_draws', 'gc_collections', 'gc_ms', 'gc_pause_ms'}
     for k in sel[0]:
         if k not in base and not k.startswith('tp_'):
             out['peaks'][k] = max(r[k] for r in sel)
@@ -143,11 +152,19 @@ def main(argv=None):
             ahead += (f"; main thread {s['tp_main_read_ms']:.0f} ms reading, {s['tp_main_hash_ms']:.0f} ms SHA-256, "
                       f"{s['tp_main_decode_ms']:.0f} ms decoding; worker {s['tp_worker_read_ms']:.0f} ms reading, "
                       f"{s['tp_worker_hash_ms']:.0f} ms SHA-256, {s['tp_worker_decode_ms']:.0f} ms decoding")
+        gc = ''
+        if s['gc']:
+            gc = (f"; GC: {s['gc_collections']:.0f} collections in {s['gc_frames']} frames, {s['gc_ms']:.1f} ms "
+                  f"(at most {s['gc_ms_max']:.1f} in a frame), the world stopped {s['gc_pause_ms']:.1f} ms (at most "
+                  f"{s['gc_pause_ms_max']:.1f} in a frame)")
         if a.markdown:
             cells = ''
             if s['preload']:
                 cells = (f" {s['tp_main_loads']:.0f} / {s['tp_preload_hits']:.0f} ({s['tp_main_load_ms_max']:.1f} ms) | "
                          f"{s['tp_preloaded']:.0f} ({s['tp_preload_wasted']:.0f} wasted) |")
+            if s['gc']:
+                cells += (f" {s['gc_collections']:.0f}, {s['gc_ms']:.0f} ms ({s['gc_pause_ms']:.0f} stopped, max "
+                          f"{s['gc_pause_ms_max']:.1f}) |")
             print(f"| {s['frames']} | {s['work_p50']:.2f} / {s['work_p99']:.2f} / {s['work_max']:.1f} | "
                   f"{s['tp_resident_max']:.1f} | {s['tp_drawn_p50']:.0f} ({s['tp_drawn_max']:.0f}) | "
                   f"{s['tp_loads']:.0f} in {s['tp_load_frames']} frames (max {s['tp_loads_per_frame_max']:.0f}, "
@@ -158,7 +175,7 @@ def main(argv=None):
                   f"{s['tp_resident_max']:.1f}; drawn per frame p50 {s['tp_drawn_p50']:.0f} max {s['tp_drawn_max']:.0f}; "
                   f"{s['tp_loads']:.0f} loads in {s['tp_load_frames']} frames (at most {s['tp_loads_per_frame_max']:.0f} "
                   f"a frame; load time per such frame p50 {s['tp_load_ms_p50']:.2f} max {s['tp_load_ms_max']:.2f} ms), "
-                  f"{s['tp_evictions']:.0f} evictions, {s['tp_from_source']:.0f} draws from the source{ahead}; peaks: {peaks}")
+                  f"{s['tp_evictions']:.0f} evictions, {s['tp_from_source']:.0f} draws from the source{ahead}{gc}; peaks: {peaks}")
     return 0
 
 

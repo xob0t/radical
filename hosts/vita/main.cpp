@@ -589,21 +589,33 @@ void probe_touch() {
 
 // Texture substitution through GXM (render/texture_pack.h). The synthetic cases always run
 // (player/probe_texture_pack.cpp: among them A, B, A, B in one scene under a one-page budget). A
-// game's pack runs when tools/texture-pack/stage.sh staged one: it writes the manifest's SHA-256 to
-// kTexturePackRequest, and then the pack must be there and be that manifest, or the step fails.
+// game's pack runs when one is requested: tools/texture-pack/stage.sh writes the manifest's SHA-256
+// to kTexturePackRequest; tools/vita-console/run.py writes it followed by the manifest's path inside
+// ux0:radical-data/ (a port's pack where it is staged on a console). Then the pack must be there and
+// be that manifest, or the step fails.
 void probe_texture_pack() {
     player::texture_pack_synthetic(kOut + "/texture-pack-synthetic",
                                    "all", check,
                                    [](const std::string& line) { RLOG("probe", "%s", line.c_str()); });
-    std::string want;
+    std::string want, manifest = kTexturePack + "/manifest.bin";
     if (std::FILE* f = std::fopen(kTexturePackRequest.c_str(), "rb")) {
-        char buf[80] = {};
+        char buf[400] = {};
         const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
         std::fclose(f);
         want.assign(buf, n);
         while (!want.empty() && (want.back() == '\n' || want.back() == '\r' || want.back() == ' ')) want.pop_back();
+        // "<sha256> <manifest path>": a pack staged elsewhere in ux0:radical-data (a console has no copy at kTexturePack).
+        const size_t sp = want.find(' ');
+        if (sp != std::string::npos) {
+            const std::string path = want.substr(sp + 1);
+            want.resize(sp);
+            if (path.rfind("ux0:radical-data/", 0) != 0 || path.find("..") != std::string::npos) {
+                check(false, "texture-pack: the request names " + path + ", not a file inside ux0:radical-data/");
+                return;
+            }
+            manifest = path;
+        }
     }
-    const std::string manifest = kTexturePack + "/manifest.bin";
     std::vector<uint8_t> bytes;
     std::string why;
     const bool present = texture_pack::read_whole_file(manifest, size_t(64) << 20, bytes, why);
