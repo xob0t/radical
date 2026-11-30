@@ -199,7 +199,7 @@ T2D's start-up on .139 (2026-11-30, t2d-radical `docs/vita.md`, "Start-up") came
   - Exactly when: assigning a clip to an AudioSource (`AudioSource.clip` or `.resource`) reads nothing; it stops what the source played, as Unity's does. The header is read on the main thread by the first of `Play`, `PlayDelayed`, `PlayScheduled`, `PlayOneShot` or setting `AudioSource.time` with that clip, once per clip. The mixer's and the streamer's threads never read it: they get the clip's data only from a `Play`.
   - A header that can't be read (no file, or no FSB5 bank at the clip's offset) is logged once, and the clip plays nothing from then on: the failure is kept, not read again at every `Play`. The game's data doesn't change while it runs, so a second read would fail the same way and cost a card read each time.
   - The `audio` probe (`--probe audio`) checks each of these with the AudioSource icalls on clips of the data's own bank.
-  - On PC the title's audio (14 clips played, 1,500 frames, to a WAV) is byte-identical before and after.
+  - On PC the title's audio (1,500 frames, to a WAV) is byte-identical before and after, and before and after the read moved from `AudioSource.clip` to the first play. On .139 after that move, frame 0 ended at 15.3 s and frame 100 at 22.5 s (15.2 and 22.7 s before).
 
 What the rest is, and what is left, is in the port's page.
 
