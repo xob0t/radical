@@ -132,10 +132,11 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_time_Injected(System.IntPtr,System.S
     audio::MainCall timed;
     auto* s = source_of(self);
     audio::Mixer* m = audio::mixer();
-    if (!s || !m || !(seconds >= 0)) return;
+    if (!s || !m || !std::isfinite(seconds) || seconds < 0.0f) return;
     const std::shared_ptr<const audio::ClipAudio>& clip = audio::source_clip(s);
     if (!clip) return;
-    m->set_position(s->source, int64_t(double(seconds) * double(clip->rate())));
+    int64_t frame = 0;
+    if (audio::seconds_to_sample(seconds, clip->rate(), frame)) m->set_position(s->source, frame);
 }
 
 // AudioSource.clip and .resource (an AudioClip, or null; AudioRandomContainer is not modelled).

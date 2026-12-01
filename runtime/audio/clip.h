@@ -81,8 +81,15 @@ public:
     int64_t length() const { return ready() ? sound_.samples : declared_.samples; }
     Codec codec() const { return ready() ? original_codec_ : Codec::None; }
     LoadType load_type() const { return load_type_; }
-    // True when playing never reads a file, so the mixer thread can decode it itself.
+    // True when playing never reads a file.
     bool in_memory() const { return ready() && data_->in_memory(); }
+    // True when the real-time mixer thread can decode it itself without heap allocations or heavy codec
+    // work: in-memory PCM (DecompressOnLoad decodes to PCM16 at load). CompressedInMemory Vorbis decodes
+    // on the streamer thread instead.
+    bool mixer_decodable() const {
+        return in_memory() && (sound_.codec == Codec::PCM8 || sound_.codec == Codec::PCM16 ||
+                               sound_.codec == Codec::PCM32 || sound_.codec == Codec::PCMFloat);
+    }
     uint64_t memory_bytes() const { return in_memory() ? data_->size() : 0; }
     // The sound's bytes when they are in memory, else null. They are the bank as read, not a copy of it.
     const uint8_t* memory_data() const { return in_memory() ? data_->data() : nullptr; }

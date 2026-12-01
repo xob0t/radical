@@ -159,7 +159,12 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
         if (!fits && keep > 0) g_read_ahead_used.fetch_sub(int64_t(keep));
         if (!fits && prime_frames > 0) {
             // A prime that can't keep the start: nothing of it stays, so its first play reads it as any other.
-            for (int64_t m = g_prime_miss.load(); int64_t(keep) < m && !g_prime_miss.compare_exchange_weak(m, int64_t(keep));) {
+            // Only record a positive size: keep == 0 (an empty sound, or data past the first read) must not set
+            // g_prime_miss to 0 and disable skipping for later primes.
+            if (keep > 0) {
+                for (int64_t m = g_prime_miss.load();
+                     int64_t(keep) < m && !g_prime_miss.compare_exchange_weak(m, int64_t(keep));) {
+                }
             }
             if (no_room) *no_room = true;
             return false;
@@ -235,11 +240,14 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
     std::lock_guard<std::mutex> lock(read_mutex_);
     if (state() != State::Pending) return ready();
     const int64_t miss = g_prime_miss.load();
-    if (prime_frames > 0 && load_type_ == LoadType::Streaming && miss != INT64_MAX &&
-        g_prime_budget.load() - g_prime_used.load() < miss) {
-        // A prime as large as one that didn't fit wouldn't fit now: left for its first play, without a read.
-        if (times) times->no_room = true;
-        return false;
+    if (prime_frames > 0 && load_type_ == LoadType::Streaming && miss != INT64_MAX) {
+        const int64_t room = std::min(g_read_ahead_budget.load() - g_read_ahead_used.load(),
+                                      g_prime_budget.load() - g_prime_used.load());
+        if (room < miss) {
+            // A prime as large as one that didn't fit wouldn't fit now: left for its first play, without a read.
+            if (times) times->no_room = true;
+            return false;
+        }
     }
     const double t0 = now_seconds();
     double file_seconds = 0;

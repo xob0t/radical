@@ -104,6 +104,10 @@ std::vector<AudioClip*> g_background_primes;  // preloadAudioData streaming clip
 // Those, and the ones loaded since the engine's start, not yet handed to the mixer (feed_primes), the shortest last;
 // main thread.
 std::vector<AudioClip*> g_prime_backlog;
+bool g_clip_tables_alive = true;
+struct ClipTablesGuard {
+    ~ClipTablesGuard() { g_clip_tables_alive = false; }
+} g_clip_tables_guard;  // destroyed before g_prime_backlog, g_background_primes and g_clips
 
 // RADICAL_AUDIO_PRIME=0 turns priming off (comparisons).
 bool priming() {
@@ -247,7 +251,7 @@ void start() {
     // preloadAudioData streaming clips loaded before the engine: primed in real-time runs (frame-driven ones read at
     // the Play, as before, and so make nothing here). Their data is made at the frames' ends, a few at a time, the
     // shortest first (feed_primes): making 841 at once cost T2D's frame 392 53 ms on a PS Vita. (No log line here
-    // either: on a console each is a flushed write of 5-10 ms; shutdown sums the primes up.)
+    // either: shutdown sums the primes up.)
     if (!g.frame_driven && priming() && !g_background_primes.empty()) {
         g_prime_backlog = std::move(g_background_primes);
         std::stable_sort(g_prime_backlog.begin(), g_prime_backlog.end(),
@@ -258,8 +262,9 @@ void start() {
     if (trace())
         g.mixer->set_open_hook([](const OpenTimes& o) {
             // The worker threads' lines name the frame the main thread was in, about. They are kept for
-            // the main thread to log at the frame's end (take_frame): a log line is a write to the card,
-            // and the streamer must not wait on one while the voices it fills play.
+            // the main thread to log at the frame's end (take_frame): even with the async log writer, a
+            // full queue (or RADICAL_LOG_SYNC=1) can block the caller, and the workers must not wait on
+            // logging while voices play.
             const int frame = o.worker ? g_frame_no.load(std::memory_order_relaxed) : frame_now();
             const ClipAudio* c = o.clip;
             char line[512];
@@ -515,6 +520,14 @@ void clip_loaded(AudioClip* clip) {
     else if (!g.tried) g_background_loads.push_back(audio);
 }
 
+void clip_gone(AudioClip* clip) {
+    if (!clip || !g_clip_tables_alive) return;
+    g_background_primes.erase(std::remove(g_background_primes.begin(), g_background_primes.end(), clip),
+                              g_background_primes.end());
+    g_prime_backlog.erase(std::remove(g_prime_backlog.begin(), g_prime_backlog.end(), clip), g_prime_backlog.end());
+    g_clips.erase(clip);
+}
+
 void end_frame(double dt) {
     if (!g.mixer) return;
     if (!g.frame_driven) {
@@ -534,9 +547,9 @@ void end_frame(double dt) {
 }
 
 // The run's delays from a Play (or its scheduled time) to the voice's first sample, from the mixer's start records:
-// the clips' first plays and the later ones, each in all and by codec (PCM and Vorbis; in T2D, the sound effects and
-// the music). With RADICAL_AUDIO_STARTS=1 (or RADICAL_AUDIO_TRACE=1) each voice too. Logged at shutdown, so the run's
-// frames don't pay for the lines.
+// the clips' first plays and the later ones, each in all and by codec format (PCM, Vorbis, other). With
+// RADICAL_AUDIO_STARTS=1 (or RADICAL_AUDIO_TRACE=1) each voice too. Logged at shutdown, so the run's frames don't
+// pay for the lines.
 namespace {
 
 void log_starts(const Mixer& m) {
@@ -574,15 +587,22 @@ void log_starts(const Mixer& m) {
              "mixer's ring was full; those plays sounded)", recs.size(), (unsigned long long)m.starts_unrecorded(),
              (unsigned long long)m.start_delays_lost());
     auto codec_of = [](const Mixer::StartRecord& r) { return r.clip->ready() ? r.clip->codec() : Codec::None; };
+    auto is_pcm = [](Codec c) {
+        return c == Codec::PCM8 || c == Codec::PCM16 || c == Codec::PCM24 || c == Codec::PCM32 || c == Codec::PCMFloat;
+    };
     for (int first = 1; first >= 0; first--) {
         const char* kind = first ? "first plays" : "later plays";
         auto is = [first](const Mixer::StartRecord& r) { return r.first == bool(first); };
         line(kind, is);
-        const std::string pcm = std::string(kind) + " of other clips (PCM)", vorbis = std::string(kind) + " of Vorbis clips";
-        line(pcm.c_str(), [&](const Mixer::StartRecord& r) {
-            return is(r) && (codec_of(r) != Codec::None && codec_of(r) != Codec::Vorbis);
-        });
+        const std::string pcm = std::string(kind) + " of PCM clips";
+        const std::string vorbis = std::string(kind) + " of Vorbis clips";
+        const std::string other = std::string(kind) + " of other-codec clips";
+        line(pcm.c_str(), [&](const Mixer::StartRecord& r) { return is(r) && is_pcm(codec_of(r)); });
         line(vorbis.c_str(), [&](const Mixer::StartRecord& r) { return is(r) && codec_of(r) == Codec::Vorbis; });
+        line(other.c_str(), [&](const Mixer::StartRecord& r) {
+            const Codec c = codec_of(r);
+            return is(r) && c != Codec::None && !is_pcm(c) && c != Codec::Vorbis;
+        });
     }
     static const bool each = [] {
         const char* v = std::getenv("RADICAL_AUDIO_STARTS");

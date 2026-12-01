@@ -7,14 +7,29 @@
 // thread: the line is dropped, and counted (core/log.h), rather than waited for.
 #pragma once
 
+#include <cstddef>
+#include <thread>
+
 #include "core/log.h"
 
 namespace radical::audio {
 
-// Marks the calling thread as an audio worker, for the rest of its life. Any thread.
-void worker_thread_logs();
-// The calling thread was marked. Any thread.
+// Marks the calling thread as an audio worker for the lifetime of this scope. Any thread.
+class WorkerThreadLogs {
+public:
+    WorkerThreadLogs();
+    ~WorkerThreadLogs();
+    WorkerThreadLogs(const WorkerThreadLogs&) = delete;
+    WorkerThreadLogs& operator=(const WorkerThreadLogs&) = delete;
+
+private:
+    std::thread::id id_;
+};
+
+// The calling thread is marked as an audio worker. Any thread.
 bool on_worker_thread();
+// Number of live threads currently marked (tests).
+size_t worker_thread_count();
 
 }  // namespace radical::audio
 

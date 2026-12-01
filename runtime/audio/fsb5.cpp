@@ -1,5 +1,6 @@
 #include "audio/fsb5.h"
 
+#include <cstdint>
 #include <cstring>
 
 namespace radical::audio {
@@ -54,16 +55,17 @@ bool parse_fsb5(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Sound& ou
     const uint32_t name_table = le32(d + 0x10);
     const uint32_t data_size = le32(d + 0x14);
     const uint32_t mode = le32(d + 0x18);
-    const size_t base = version == 0 ? 0x40 : 0x3c;
+    const uint64_t base = version == 0 ? 0x40 : 0x3c;
     if (sounds == 0) return fail(error, "FSB5 bank without sounds");
     // At least one whole sample record (its 8-byte packed header; extra chunks are checked as read).
     if (sample_headers < 8) return fail(error, "FSB5 sample headers too short for one sound");
-    const size_t header_end = base + size_t(sample_headers);
-    if (size < header_end) {
-        if (need) *need = header_end;
+    const uint64_t header_end = base + uint64_t(sample_headers);
+    if (bank_size && header_end > bank_size) return fail(error, "FSB5 sample headers past the bank");
+    if (header_end > size) {
+        if (need && header_end <= SIZE_MAX) *need = size_t(header_end);
         return fail(error, "short FSB5 sample headers");
     }
-    const uint64_t data_start = uint64_t(base) + sample_headers + name_table;
+    const uint64_t data_start = header_end + uint64_t(name_table);
 
     const uint8_t* h = d + base;
     const uint64_t packed = le64(h);
@@ -78,7 +80,7 @@ bool parse_fsb5(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Sound& ou
     out.codec = Codec(mode);
 
     // Extra chunks: 32-bit header (bit 0 more follow, bits 1..24 size, 25..31 type), then data.
-    size_t e = base + 8;
+    uint64_t e = base + 8;
     while (next) {
         if (e + 4 > header_end) return fail(error, "FSB5 extra chunk past the sample headers");
         const uint32_t c = le32(d + e);
@@ -86,7 +88,7 @@ bool parse_fsb5(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Sound& ou
         const uint32_t csize = (c >> 1) & 0xffffff;
         const uint32_t type = (c >> 25) & 0x7f;
         const uint8_t* body = d + e + 4;
-        if (e + 4 + csize > header_end) return fail(error, "FSB5 extra chunk too long");
+        if (e + 4 + uint64_t(csize) > header_end) return fail(error, "FSB5 extra chunk too long");
         switch (type) {
             case 1:  // channels
                 if (csize >= 1) out.channels = body[0];
@@ -112,7 +114,7 @@ bool parse_fsb5(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Sound& ou
                 break;
             default: break;
         }
-        e += 4 + csize;
+        e += 4 + uint64_t(csize);
     }
 
     // Data range: up to the next sound's offset, or the end of the data section; all of it
