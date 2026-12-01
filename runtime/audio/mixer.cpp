@@ -195,6 +195,24 @@ Source::Source() : shared(std::make_shared<SourceShared>()) {}
 namespace {
 constexpr int kChunk = 256;  // frames a voice takes from its stream at a time
 constexpr int kRampFrames = 64;  // volume changes ramp over this many frames
+constexpr float kMaxGain = 1024.0f;  // +60 dB: far above any real gain, keeps ramps and sums finite
+constexpr double kMaxPreMasterGain = 1e18;  // keeps intermediate voice mix finite before master_ scales it down
+inline float sanitize_nonneg(float v) { return (std::isfinite(v) && v > 0.0f) ? v : 0.0f; }
+inline float sanitize_gain(float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, kMaxGain) : 0.0f; }
+// Combines source volume and one-shot scale without clamping scale on its own, clamping only the
+// final combined gain (volume * scale * listener) to kMaxGain while keeping intermediate samples
+// finite. Bit-identical to `volume * scale` for normal gains.
+inline float combine_voice_gain(float volume, float scale, float listener_max) {
+    const float v = sanitize_nonneg(volume);
+    const float s = sanitize_nonneg(scale);
+    if (v == 0.0f || s == 0.0f) return 0.0f;
+    const double lm = double(sanitize_gain(listener_max));
+    const double cap = lm > 0.0 ? std::min(double(kMaxGain) / lm, kMaxPreMasterGain) : double(kMaxGain);
+    const double prod = double(v) * double(s);
+    if (prod > cap) return float(cap);
+    if (v <= kMaxGain && s <= kMaxGain) return v * s;
+    return float(prod);
+}
 }  // namespace
 
 struct Mixer::Voice {
@@ -257,11 +275,11 @@ struct Mixer::Voice {
         return size_t(std::max<int64_t>(0, have));
     }
     // Unity's virtualisation order within a priority: the loudest first. Muted counts as silent.
-    float audibility() const {
+    float audibility(float listener_max) const {
         if (mute) return 0.0f;
         const float p = std::isnan(pan) ? 0.0f : std::clamp(pan, -1.0f, 1.0f);
-        const float a = volume * scale * std::max(p > 0 ? 1.0f - p : 1.0f, p < 0 ? 1.0f + p : 1.0f);
-        return std::isnan(a) ? 0.0f : a;
+        const float vol = combine_voice_gain(volume, scale, listener_max);
+        return vol * std::max(p > 0 ? 1.0f - p : 1.0f, p < 0 ? 1.0f + p : 1.0f);
     }
     void reset_stream(std::shared_ptr<Stream> s, int64_t frame) {
         if (stream && stream != s) stream->released.store(true);  // mixer thread: nothing reads the old one now
@@ -711,7 +729,7 @@ void Mixer::play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& cli
     v->channels = clip->channels();
     v->clip_rate = clip->rate();
     v->volume = s.volume;
-    v->scale = std::isfinite(volume_scale) ? std::max(0.0f, volume_scale) : 0.0f;
+    v->scale = sanitize_nonneg(volume_scale);
     v->pitch = s.pitch;
     v->pan = s.pan;
     v->mute = s.mute;
@@ -864,7 +882,7 @@ bool Mixer::is_playing(const Source& s) const {
 }
 
 void Mixer::set_listener_volume(float v) {
-    listener_volume_ = std::isfinite(v) ? std::max(0.0f, v) : 0.0f;
+    listener_volume_ = sanitize_gain(v);
     Command c(Command::Listener);
     c.volume = listener_volume_;
     c.paused = listener_paused_;
@@ -892,7 +910,7 @@ void Mixer::retire_to_dead(Voice* v) {
 
 float Mixer::effective_audibility(const Voice& v) const {
     if (v.paused || (paused_all_ && !v.ignore_listener_pause)) return 0.0f;
-    return v.audibility();
+    return v.audibility(std::max(master_, master_target_));
 }
 
 bool Mixer::voice_better(const Voice& a, const Voice& b) const {
@@ -1153,7 +1171,7 @@ void Mixer::mix_block(float* out) {
     if (master_ != master_target_ || master_ != 1.0f) {
         const float from = master_, to = master_target_;
         for (int i = 0; i < n; i++) {
-            const float g = i < kRampFrames ? from + (to - from) * float(i + 1) / float(kRampFrames) : to;
+            const float g = i < kRampFrames ? from + (to - from) * (float(i + 1) / float(kRampFrames)) : to;
             out[2 * i] *= g;
             out[2 * i + 1] *= g;
         }
@@ -1276,8 +1294,9 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
         }
     }
 
-    const float raw_vol = (v.mute || !audible) ? 0.0f : v.volume * v.scale;
-    const float vol = std::isfinite(raw_vol) ? std::max(0.0f, raw_vol) : 0.0f;
+    const float vol = (v.mute || !audible)
+                          ? 0.0f
+                          : combine_voice_gain(v.volume, v.scale, std::max(master_, master_target_));
     const float pan = std::isnan(v.pan) ? 0.0f : std::clamp(v.pan, -1.0f, 1.0f);
     const float tl = vol * (pan > 0 ? 1.0f - pan : 1.0f);
     const float tr = vol * (pan < 0 ? 1.0f + pan : 1.0f);
@@ -1387,6 +1406,14 @@ void Mixer::mem_worker_main() {
                 }
             }
         }
+        if (!opening.empty() && has_mem_worker_open_hook_.load(std::memory_order_relaxed)) {
+            std::function<void()> hook;
+            {
+                std::lock_guard<std::mutex> lock(test_hook_mutex_);
+                hook = mem_worker_open_hook_;
+            }
+            if (hook) hook();
+        }
         size_t done = 0;
         for (const auto& s : opening) {
             if (s->cancelled.load() || s->released.load() || s->settled()) continue;
@@ -1429,17 +1456,18 @@ void Mixer::streamer_main() {
     // that finds its first part isn't all there stops short of the file, and opens later as any other), and its voice
     // starts at the next block. They are looked for at each pass and, when a Play or loader made one (cached_pending_),
     // before each top-up, so one waits for at most the read in progress.
-    auto run_scan_hook = [&] {
-        std::function<void()> hook;
+    auto run_scan_hook = [&](bool cached_scan) {
+        if (!has_streamer_scan_hook_.load(std::memory_order_relaxed)) return;
+        std::function<void(bool)> hook;
         {
             std::lock_guard<std::mutex> lock(test_hook_mutex_);
             hook = streamer_scan_hook_;
         }
-        if (hook) hook();
+        if (hook) hook(cached_scan);
     };
     auto open_cached = [&]() -> size_t {
         cached.clear();
-        run_scan_hook();
+        run_scan_hook(true);
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
             for (const auto& s : streams_)
@@ -1465,7 +1493,7 @@ void Mixer::streamer_main() {
         cached_pending_.store(false);
         size_t done = open_cached();
         uint64_t pass_epoch = 0;
-        run_scan_hook();
+        run_scan_hook(false);
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
             pass_epoch = streamer_epoch_;

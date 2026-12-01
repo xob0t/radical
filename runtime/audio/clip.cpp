@@ -178,15 +178,15 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
         const uint64_t from = std::min<uint64_t>(s.data_offset, head.size());
         uint64_t keep = std::min<uint64_t>(head.size() - from, s.data_size);
         if (prime_frames > 0 && s.samples > 0) {
-            // A prime keeps what a stream's first part needs: exact for PCM, whose frames are all one size; for the
-            // other codecs, the sound's mean bytes a frame with a quarter more, and 4 KiB for the packets that
-            // straddle the end.
-            const bool pcm = s.codec == Codec::PCM8 || s.codec == Codec::PCM16 || s.codec == Codec::PCM24 ||
-                             s.codec == Codec::PCM32 || s.codec == Codec::PCMFloat;
-            const double per_frame = double(s.data_size) / double(s.samples);
-            const double frames = double(std::min<int64_t>(s.samples, int64_t(prime_frames)));
-            const double need = pcm ? std::ceil(frames * per_frame) : std::ceil(frames * per_frame * 1.25) + 4096.0;
-            keep = std::min<uint64_t>(keep, uint64_t(need));
+            // A prime keeps what a stream's first part needs: exact for fixed-width PCM (frames * bytes per frame,
+            // ignoring any trailing bank padding); for the other codecs, the sound's mean bytes a frame with a
+            // quarter more, and 4 KiB for the packets that straddle the end.
+            const int bpf = pcm_bytes_per_frame(s.codec, s.channels);
+            const uint64_t frames = uint64_t(std::min<int64_t>(s.samples, int64_t(prime_frames)));
+            const uint64_t need =
+                bpf > 0 ? frames * uint64_t(bpf)
+                        : uint64_t(std::ceil(double(frames) * (double(s.data_size) / double(s.samples)) * 1.25) + 4096.0);
+            keep = std::min<uint64_t>(keep, need);
         }
         bool fits = keep > 0 && g_read_ahead_used.fetch_add(int64_t(keep)) + int64_t(keep) <= g_read_ahead_budget.load();
         if (fits && prime_frames > 0 && g_prime_used.fetch_add(int64_t(keep)) + int64_t(keep) > g_prime_budget.load()) {
@@ -205,9 +205,10 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
                 std::lock_guard<std::mutex> lock(t.mutex);
                 t.any_miss = true;
                 if (bpf > 0 && missed_frames > 0) {
+                    const int64_t miss_keep = std::min<int64_t>(int64_t(keep), missed_frames * int64_t(bpf));
                     PrimeMissEntry& e = t.by_bpf[bpf];
-                    if (int64_t(keep) < e.keep || (int64_t(keep) == e.keep && missed_frames < e.frames)) {
-                        e.keep = int64_t(keep);
+                    if (miss_keep < e.keep || (miss_keep == e.keep && missed_frames < e.frames)) {
+                        e.keep = miss_keep;
                         e.frames = missed_frames;
                     }
                 }
@@ -357,8 +358,10 @@ bool ClipAudio::start_cached(int64_t frame, size_t frames) const {
     if (!ready()) return false;
     if (data_->in_memory()) return true;
     if (head_bytes_ == 0 || sound_.samples <= 0) return false;
-    const double end = double(std::max<int64_t>(0, frame)) + double(frames);
-    const double bytes = std::min(end, double(sound_.samples)) * double(sound_.data_size) / double(sound_.samples);
+    const double end_frames = std::min(double(std::max<int64_t>(0, frame)) + double(frames), double(sound_.samples));
+    const int bpf = pcm_bytes_per_frame(sound_.codec, sound_.channels);
+    const double bytes = bpf > 0 ? std::min(end_frames * double(bpf), double(sound_.data_size))
+                                 : end_frames * double(sound_.data_size) / double(sound_.samples);
     return bytes <= double(head_bytes_);
 }
 

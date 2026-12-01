@@ -355,9 +355,15 @@ public:
     // Tests: a lower cap than kMaxStartRecords.
     void set_start_record_cap(size_t n) { start_record_cap_ = std::min(n, kMaxStartRecords); }
     // Tests: hooks to deterministically exercise worker handoff and mem_worker_ start failures.
-    void set_streamer_scan_hook(std::function<void()> hook) {
+    void set_streamer_scan_hook(std::function<void(bool cached_scan)> hook) {
         std::lock_guard<std::mutex> lock(test_hook_mutex_);
         streamer_scan_hook_ = std::move(hook);
+        has_streamer_scan_hook_.store(bool(streamer_scan_hook_), std::memory_order_release);
+    }
+    void set_mem_worker_open_hook(std::function<void()> hook) {
+        std::lock_guard<std::mutex> lock(test_hook_mutex_);
+        mem_worker_open_hook_ = std::move(hook);
+        has_mem_worker_open_hook_.store(bool(mem_worker_open_hook_), std::memory_order_release);
     }
     void set_fail_mem_worker_starts(int count) { fail_mem_worker_starts_.store(count); }
 
@@ -453,8 +459,11 @@ private:
     std::atomic<bool> mem_running_{false};
     bool mem_start_warned_ = false;  // guarded by mem_start_mutex_
     std::atomic<int> fail_mem_worker_starts_{0};
+    std::atomic<bool> has_streamer_scan_hook_{false};
+    std::atomic<bool> has_mem_worker_open_hook_{false};
     std::mutex test_hook_mutex_;
-    std::function<void()> streamer_scan_hook_;
+    std::function<void(bool cached_scan)> streamer_scan_hook_;
+    std::function<void()> mem_worker_open_hook_;
     std::atomic<bool> quit_{false};
     // Loader.
     std::mutex load_mutex_;
