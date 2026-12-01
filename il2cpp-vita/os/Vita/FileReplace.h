@@ -14,6 +14,7 @@
 namespace radical_vita {
 
 inline constexpr char kReplaceSuffix[] = ".radical-replace";
+inline constexpr char kReplacePrevSuffix[] = ".radical-replace.prev";
 
 struct FileReplaceState {
     std::mutex mu;
@@ -22,7 +23,20 @@ struct FileReplaceState {
     // that may have raced a concurrent replacement or another reader's recovery without locking
     // the common miss path.
     std::atomic<uint64_t> seq{0};
+    // Monotonic counter for unique directory-identity probe markers, guarded by `mu`.
+    uint64_t probe_seq = 0;
 };
+
+// Joins a child name onto a directory path, stripping redundant trailing '/' without modifying bare roots.
+inline std::string join_child_path(const char* dir, const std::string& child) {
+    std::string out(dir);
+    const size_t dev_len = device_name_length(out.c_str());
+    const size_t min_len = (dev_len > 0 && out[dev_len] == ':') ? (dev_len + 1) : 1;
+    while (out.size() > min_len && out.back() == '/') out.pop_back();
+    if (!out.empty() && out.back() != '/' && out.back() != ':') out.push_back('/');
+    out += child;
+    return out;
+}
 
 inline char ascii_lower(char c) {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
@@ -160,13 +174,17 @@ int replace_rename(FileReplaceState& state, Ops& ops, const char* from, const ch
         return -1;
     }
 
-    // Clear any stale backup for `from` while both `from` and `<from>.radical-replace` exist under
+    // Clear any stale backup for `from` while both `from` and `<from>.radical-replace[.prev]` exist under
     // state.mu (unless `to` is itself that backup), so moving `from` away cannot leave a stale
     // backup behind that a later stat/open would resurrect.
     if (!from_is_dir) {
         const std::string from_backup = std::string(from) + kReplaceSuffix;
         if (!same_path(from_backup.c_str(), to, true) && ops.exists(from_backup.c_str(), nullptr)) {
             ops.remove_raw(from_backup.c_str());
+        }
+        const std::string from_prev = std::string(from) + kReplacePrevSuffix;
+        if (!same_path(from_prev.c_str(), to, true) && ops.exists(from_prev.c_str(), nullptr)) {
+            ops.remove_raw(from_prev.c_str());
         }
     }
 
@@ -181,25 +199,31 @@ int replace_rename(FileReplaceState& state, Ops& ops, const char* from, const ch
     const bool fold_match = to_exists && same_path(from, to, true, both_dirs);
 
     if (!to_exists || to_is_dir) {
-        // When both `from` and `to` are directories and match only under case folding, probe
-        // without assuming whether the filesystem is case-sensitive or case-insensitive: move
-        // `to` aside briefly and check if `from` vanished.
+        // When both `from` and `to` are directories and match only under case folding, decide
+        // whether they refer to the same directory (case-insensitive FS) without moving `to` aside
+        // (which is not crash-recoverable for directory ops, races concurrent opendir, and
+        // misclassifies `from` paths that traverse `to/..`): create a unique temporary marker file
+        // inside `from`, check whether it appears under `to`, and remove it. If creating the marker
+        // fails (e.g. read-only FS or ENOSPC), fall through to plain rename_raw().
         if (to_exists && to_is_dir && from_is_dir && fold_match) {
-            std::string to_trim(to);
-            while (to_trim.size() > 1 && to_trim.back() == '/') to_trim.pop_back();
-            if (!to_trim.empty() && to_trim.back() != ':' && to_trim != "/") {
-                const std::string probe = to_trim + kReplaceSuffix;
-                state.seq.fetch_add(1, std::memory_order_acq_rel);
-                if (ops.rename_raw(to, probe.c_str()) == 0) {
-                    const bool same_entry = !ops.exists(from, nullptr);
-                    ops.rename_raw(probe.c_str(), to);
-                    state.seq.fetch_add(1, std::memory_order_release);
-                    if (same_entry) {
-                        errno = entry_errno;
-                        return 0;
-                    }
-                } else {
-                    state.seq.fetch_add(1, std::memory_order_release);
+            std::string from_marker, to_marker;
+            bool marker_created = false;
+            for (int attempt = 0; attempt < 8; attempt++) {
+                const std::string name = std::string(".radical-dir-probe.") + std::to_string(++state.probe_seq);
+                from_marker = join_child_path(from, name);
+                if (ops.create_exclusive(from_marker.c_str()) == 0) {
+                    to_marker = join_child_path(to, name);
+                    marker_created = true;
+                    break;
+                }
+                if (errno != EEXIST) break;
+            }
+            if (marker_created) {
+                const bool same_entry = ops.exists(to_marker.c_str(), nullptr);
+                ops.remove_raw(from_marker.c_str());
+                if (same_entry) {
+                    errno = entry_errno;
+                    return 0;
                 }
             }
         }
@@ -221,9 +245,13 @@ int replace_rename(FileReplaceState& state, Ops& ops, const char* from, const ch
     // Guard against `from` being `<to>.radical-replace` so removing/overwriting the backup does
     // not destroy the source file.
     const std::string to_backup = std::string(to) + kReplaceSuffix;
+    const std::string to_prev = std::string(to) + kReplacePrevSuffix;
     const bool from_is_to_backup = same_path(from, to_backup.c_str(), true);
-    const std::string backup = from_is_to_backup ? (to_backup + ".prev") : to_backup;
+    const std::string& backup = from_is_to_backup ? to_prev : to_backup;
     if (ops.exists(backup.c_str(), nullptr)) ops.remove_raw(backup.c_str());  // stale copy
+    if (!from_is_to_backup && !same_path(from, to_prev.c_str(), true) && ops.exists(to_prev.c_str(), nullptr)) {
+        ops.remove_raw(to_prev.c_str());  // stale orphaned .prev backup
+    }
 
     state.seq.fetch_add(1, std::memory_order_acq_rel);
     if (ops.rename_raw(to, backup.c_str()) < 0) {
@@ -233,11 +261,17 @@ int replace_rename(FileReplaceState& state, Ops& ops, const char* from, const ch
         return -1;
     }
     // Case-fold-only match: check whether moving `to` aside made `from` vanish. If so, both names
-    // resolved to the same entry (case-insensitive exFAT): restore `backup` -> `to` and return 0.
+    // resolved to the same entry (case-insensitive exFAT): restore `backup` -> `to` and return 0
+    // (or report the restore error if putting `backup` back fails).
     // Otherwise (case-sensitive FS with two distinct files), proceed with steps 2 and 3.
     if (fold_match && !ops.exists(from, nullptr)) {
-        ops.rename_raw(backup.c_str(), to);
+        const int rr = ops.rename_raw(backup.c_str(), to);
+        const int rr_errno = errno;
         state.seq.fetch_add(1, std::memory_order_release);
+        if (rr < 0) {
+            errno = rr_errno;
+            return -1;
+        }
         errno = entry_errno;
         return 0;
     }
@@ -271,14 +305,23 @@ int open_create(FileReplaceState& state, Ops& ops, const char* path, OpenFn&& op
     }
     const int saved_errno = errno;
     const std::string backup = std::string(path) + kReplaceSuffix;
+    const std::string prev_backup = std::string(path) + kReplacePrevSuffix;
     if (ops.exists(backup.c_str(), nullptr)) {
         if (!ops.exists(path, nullptr)) {
             state.seq.fetch_add(1, std::memory_order_acq_rel);
-            ops.rename_raw(backup.c_str(), path);
+            const int rr = ops.rename_raw(backup.c_str(), path);
+            const int rr_errno = errno;
             state.seq.fetch_add(1, std::memory_order_release);
+            if (rr < 0) {
+                errno = rr_errno;
+                return -1;
+            }
         } else {
             ops.remove_raw(backup.c_str());  // stale backup: destination already exists
         }
+    }
+    if (ops.exists(prev_backup.c_str(), nullptr)) {
+        ops.remove_raw(prev_backup.c_str());  // stale orphaned .prev backup
     }
     errno = saved_errno;
     return open_raw(path);
@@ -301,19 +344,30 @@ int replace_unlink(FileReplaceState& state, Ops& ops, const char* path, UnlinkFn
     const int r = unlink_raw(path);
     const int unlink_errno = errno;
     const std::string backup = std::string(path) + kReplaceSuffix;
+    const std::string prev_backup = std::string(path) + kReplacePrevSuffix;
     if (r == 0) {
         if (ops.exists(backup.c_str(), nullptr)) {
             ops.remove_raw(backup.c_str());
         }
+        if (ops.exists(prev_backup.c_str(), nullptr)) {
+            ops.remove_raw(prev_backup.c_str());
+        }
         errno = entry_errno;
         return 0;
     }
-    if (unlink_errno == ENOENT && ops.exists(backup.c_str(), nullptr)) {
-        // Prior replacement crashed between step 1 and step 2: delete the backup so the unlinked
-        // entry is gone and cannot be resurrected later.
-        if (ops.remove_raw(backup.c_str()) == 0) {
-            errno = entry_errno;
-            return 0;
+    if (unlink_errno == ENOENT) {
+        if (ops.exists(backup.c_str(), nullptr)) {
+            // Prior replacement crashed between step 1 and step 2: delete the backup so the unlinked
+            // entry is gone and cannot be resurrected later.
+            if (ops.remove_raw(backup.c_str()) == 0) {
+                if (ops.exists(prev_backup.c_str(), nullptr)) {
+                    ops.remove_raw(prev_backup.c_str());
+                }
+                errno = entry_errno;
+                return 0;
+            }
+        } else if (ops.exists(prev_backup.c_str(), nullptr)) {
+            ops.remove_raw(prev_backup.c_str());  // clean stale orphaned .prev backup
         }
     }
     errno = unlink_errno;
@@ -370,13 +424,22 @@ bool recover_replaced(FileReplaceState& state, Ops& ops, const char* path, uint6
     const bool concurrent_rename = (seq_now != seq_before) || ((seq_before & 1u) != 0);
     bool restored = false;
     if (ops.exists(backup.c_str(), nullptr)) {
+        const std::string prev_backup = std::string(path) + kReplacePrevSuffix;
         if (!ops.exists(path, nullptr)) {
             state.seq.fetch_add(1, std::memory_order_acq_rel);
             const int rr = ops.rename_raw(backup.c_str(), path);
             state.seq.fetch_add(1, std::memory_order_release);
-            if (rr == 0) restored = true;
+            if (rr == 0) {
+                restored = true;
+                if (ops.exists(prev_backup.c_str(), nullptr)) {
+                    ops.remove_raw(prev_backup.c_str());
+                }
+            }
         } else {
             ops.remove_raw(backup.c_str());  // stale backup: destination already exists
+            if (ops.exists(prev_backup.c_str(), nullptr)) {
+                ops.remove_raw(prev_backup.c_str());
+            }
         }
     }
     if (restored || concurrent_rename) return true;

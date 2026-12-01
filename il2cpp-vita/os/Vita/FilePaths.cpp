@@ -75,6 +75,12 @@ struct SceFsOps {
     }
     int rename_raw(const char* from, const char* to) { return sce_result(sceIoRename(from, to)); }
     int remove_raw(const char* path) { return sce_result(sceIoRemove(path)); }
+    int create_exclusive(const char* path) {
+        SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL, 0666);
+        if (fd < 0) return sce_result(fd);
+        sceIoClose(fd);
+        return 0;
+    }
 };
 
 radical_vita::FileReplaceState& replace_state() {

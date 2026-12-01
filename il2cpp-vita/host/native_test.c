@@ -208,3 +208,9 @@ int64_t rt_ticks_us(void)
 {
     return (int64_t)sceKernelGetProcessTimeWide();
 }
+
+/* Exercises --wrap=rename directly from managed tests (e.g. directory case-variant / to/.. paths). */
+int32_t rt_rename(const char *from, const char *to)
+{
+    return (int32_t)rename(from, to);
+}

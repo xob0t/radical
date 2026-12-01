@@ -105,6 +105,7 @@ namespace VitaTest
         [DllImport("__Internal")] public static extern int rt_baselib_selftest();
         [DllImport("__Internal")] public static extern void rt_baselib_invalid_semaphore();
         [DllImport("__Internal")] public static extern void rt_gc_pauses(out GcPauses pauses, int reset);
+        [DllImport("__Internal")] public static extern int rt_rename([MarshalAs(UnmanagedType.LPStr)] string from, [MarshalAs(UnmanagedType.LPStr)] string to);
     }
 
     // ---- Types for the tests ----
@@ -933,6 +934,45 @@ namespace VitaTest
                       "case-insensitive");
             }
             File.Delete(caseLower);
+
+            // Directory case-variant rename (including `from` traversing `to/..`):
+            // On case-sensitive Vita3K Linux ux0:, CaseDir and casedir are distinct directories, so
+            // rename(CaseDir, casedir) and rename(casedir/../CaseDir, casedir) must NOT short-circuit
+            // to 0, must keep both directories and their files intact, and must leave no probe marker.
+            // On case-insensitive exFAT, both resolve to the same directory and return 0 without moving it.
+            string dirUpper = saves + "/CaseDir";
+            string dirLower = saves + "/casedir";
+            if (Directory.Exists(dirUpper)) Directory.Delete(dirUpper, true);
+            if (Directory.Exists(dirLower)) Directory.Delete(dirLower, true);
+            Directory.CreateDirectory(dirUpper);
+            File.WriteAllText(dirUpper + "/u.txt", "U");
+            if (caseSensitive)
+            {
+                Directory.CreateDirectory(dirLower);
+                File.WriteAllText(dirLower + "/l.txt", "L");
+                int r1 = Native.rt_rename(dirUpper, dirLower);
+                int r2 = Native.rt_rename(dirLower + "/../CaseDir", dirLower);
+                Check("rename-dir-case-variant",
+                      r1 < 0 && r2 < 0 &&
+                      File.ReadAllText(dirUpper + "/u.txt") == "U" &&
+                      File.ReadAllText(dirLower + "/l.txt") == "L" &&
+                      Directory.GetFiles(dirUpper).Length == 1 &&
+                      Directory.GetFiles(dirLower).Length == 1,
+                      "cs r1=" + r1 + " r2=" + r2);
+                Directory.Delete(dirUpper, true);
+                Directory.Delete(dirLower, true);
+            }
+            else
+            {
+                int r1 = Native.rt_rename(dirUpper, dirLower);
+                int r2 = Native.rt_rename(dirLower + "/../CaseDir", dirLower);
+                Check("rename-dir-case-variant",
+                      r1 == 0 && r2 == 0 &&
+                      File.ReadAllText(dirUpper + "/u.txt") == "U" &&
+                      Directory.GetFiles(dirUpper).Length == 1,
+                      "ci r1=" + r1 + " r2=" + r2);
+                Directory.Delete(dirUpper, true);
+            }
 
             // Stale backup cleanup on File.Delete (unlink) + O_CREAT and on File.Move (rename-away) + stat.
             string delTarget = saves + "/del.dat";
