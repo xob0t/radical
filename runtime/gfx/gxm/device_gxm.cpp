@@ -149,6 +149,7 @@ public:
     const gxm::HeapStats& stats() const { return heap_.stats(); }
     const char* name() const { return heap_.name(); }
     void set_limit(size_t limit) { heap_.set_limit(limit); }
+    size_t prewarm(size_t target_reserved) { return heap_.prewarm(target_reserved); }
 
 private:
     VitaBlockBackend backend_;
