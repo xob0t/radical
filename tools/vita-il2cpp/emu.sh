@@ -131,6 +131,7 @@ fi
 SHOT_FILE=$(mktemp)
 
 sq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+QWORK_BASE=$(sq "$WORK_BASE")
 QGDB=""
 for g in "${GDB[@]}"; do
   QGDB+=" $(sq "$g")"
@@ -231,6 +232,7 @@ RSTAGE=""
 
 if [ "$MODE" = gdb ]; then
   sed -i "s/^gdbstub: .*/gdbstub: true/" "$CFG"
+  rm -f -- "/opt/vita3k/out/vnc-i$N.log"
   VNC=$((5900 + N))
   GDB_PORT=$((2159 + N))
   VNC_CMD="Xvfb :99 -screen 0 960x544x24 -nolisten tcp >/dev/null 2>&1 & for i in \$(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep .1; done; x11vnc -display :99 -forever -shared -nopw -quiet -rfbport 5900 >/dev/null 2>&1 & ./Vita3K --frontend sdl -r $TITLE 2>&1 | tee /out/vnc-i$N.log"
@@ -323,7 +325,7 @@ SHOT_RC=0
 SSH_IN_FLIGHT=1
 set +e
 tar -cf - -C "$STAGE_LOCAL" meta -C "$VPK_DIR" -- "$VPK_BASE" |
-  ssh green "bash -c $QREMOTE _ '$N' '$TITLE' '$SECS' '$SCENARIO' '$OWNER_TAG' '$RUN_LABEL' '$LOCK_WAIT' '$EMU_IMG' '$VPK_BASE' '$MODE' '$WORK_BASE' '$VARIANT' '$RUN_HEX'$QGDB" > "$SHOT_FILE" 2>&1
+  ssh green "bash -c $QREMOTE _ '$N' '$TITLE' '$SECS' '$SCENARIO' '$OWNER_TAG' '$RUN_LABEL' '$LOCK_WAIT' '$EMU_IMG' '$VPK_BASE' '$MODE' $QWORK_BASE '$VARIANT' '$RUN_HEX'$QGDB" > "$SHOT_FILE" 2>&1
 PS=("${PIPESTATUS[@]}")
 set -e
 TAR_RC=${PS[0]}
@@ -348,8 +350,9 @@ if [ "$MODE" = hostgdb ]; then
   SHOT_FILE=
   grep -n "received signal\|Unhandled\|^#[0-9]" "$OUTF" | head -40 || true
   echo "output: $OUTF"
+  [ "$SHOT_RC" -eq 0 ] || exit "$SHOT_RC"
   [ "$TAR_RC" -eq 0 ] || { echo "VPK tar transfer failed (exit $TAR_RC)" >&2; exit "$TAR_RC"; }
-  exit "$SHOT_RC"
+  exit 0
 fi
 
 if [ "$MODE" = gdb ]; then
@@ -357,8 +360,9 @@ if [ "$MODE" = gdb ]; then
   mv -f -- "$SHOT_FILE" "$OUTF"
   SHOT_FILE=
   cat "$OUTF"
+  [ "$SHOT_RC" -eq 0 ] || exit "$SHOT_RC"
   [ "$TAR_RC" -eq 0 ] || { echo "VPK tar transfer failed (exit $TAR_RC)" >&2; exit "$TAR_RC"; }
-  exit "$SHOT_RC"
+  exit 0
 fi
 
 SHOT=$(cat "$SHOT_FILE")

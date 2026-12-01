@@ -19,9 +19,11 @@
 #   (/opt/vita3k/radical/locks/app-RDCL00010.lock) across foreign-owner checks, VPK upload/install, container run, and
 #   label-based cleanup. These remote locks coordinate Radical's own tools; foreign sessions are checked via
 #   `docker ps -a` and owner.txt.
-# - Reader hold: before launching Vita3K, the remote session briefly acquires the texture-pack staging lock, inspects
-#   texture-pack.request, and holds a shared flock on `<version>.hold` for the entire container run so concurrent
-#   `tools/texture-pack/stage.sh` publishes/pruning or `--clear` cannot delete the version in use.
+# - Reader hold & pin: before launching Vita3K, the remote session briefly acquires the texture-pack staging lock,
+#   inspects texture-pack.request, holds a shared flock on `<version>.hold` for the entire container run so concurrent
+#   `tools/texture-pack/stage.sh` publishes/pruning or `--clear` cannot delete the version in use, and snapshots the
+#   held request (or "none") into the instance-private ux0:data/radical-engine/texture-pack.request so the guest reads
+#   only what was held rather than the mutable shared request file.
 # - Result fetch safety: fetching from /opt/vita3k/out/<YYYYMMDD-HHMMSS>-i<n> after the remote locks release is safe
 #   because each run creates a unique directory (mkdir retrying only on EEXIST), populates it before exiting, and later
 #   runs never overwrite or remove it (while the client still holds vita3k-<n>). scp errors are never swallowed.
@@ -71,7 +73,7 @@ done
 [[ "$EMU_IMG" =~ ^[A-Za-z0-9_.:/-]+$ ]] || { echo "bad EMU_IMG: $EMU_IMG" >&2; exit 2; }
 [ "$TP_ROOT" != "/" ] && [[ "$TP_ROOT" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$TP_ROOT" =~ (^|/)\.\.(/|$) ]] ||
   { echo "bad RADICAL_STAGE_ROOT: $TP_ROOT" >&2; exit 2; }
-[[ "$TP_LOCK" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$TP_LOCK" =~ (^|/)\.\.(/|$) ]] ||
+[ "$TP_LOCK" != "/" ] && [[ "$TP_LOCK" != */ ]] && [[ "$TP_LOCK" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$TP_LOCK" =~ (^|/)\.\.(/|$) ]] ||
   { echo "bad RADICAL_STAGE_LOCK: $TP_LOCK" >&2; exit 2; }
 if [ -n "$DATA_NAME" ]; then
   [[ "$DATA_NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--data takes a plain name" >&2; exit 2; }
@@ -95,6 +97,7 @@ if [ -z "${INNER:-}" ]; then
   LOCKDIR=$(cygpath -u "$LOCKS" 2>/dev/null || echo "$LOCKS")
   [ -f "$LOCKDIR/tools/downgrade/lock.py" ] || { echo "no rubinite-vita lock.py at $LOCKDIR (set RUBINITE_VITA)" >&2; exit 1; }
   cd "$LOCKDIR"
+  export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}RADICAL_STAGE_ROOT;RADICAL_STAGE_LOCK"
   exec uv run tools/downgrade/lock.py run vita3k-$N "radical: vita-engine probes" --wait "$LOCK_WAIT" -- \
     bash "$ROOT/tools/vita-engine/emu.sh" --inner "${ARGV[@]}" --work "$WORK"
 fi
@@ -184,30 +187,44 @@ if [ -n "$DATA_NAME" ] && [ ! -f "/opt/vita3k/data/Vita3K/ux0/radical-data/$DATA
 fi
 
 # Hold the active staged texture pack version (if any) with a shared flock on `<version>.hold` for the whole run,
-# acquired briefly under the texture-pack staging lock so pruning or --clear cannot delete it mid-run.
+# acquired briefly under the texture-pack staging lock so pruning or --clear cannot delete it mid-run. Snapshot the
+# held request (or "none") so the guest reads this private pinned file instead of the mutable shared request file.
 mkdir -p -- "$(dirname "$TP_LOCK")"
 exec 6>"$TP_LOCK"
 flock -w "$LOCK_WAIT" 6 || { echo "texture-pack staging lock stayed held on green" >&2; exit 75; }
 TP_REQ="$TP_ROOT/texture-pack.request"
 TP_VER=""
+TP_PIN="none"
 if [ -f "$TP_REQ" ] && [ ! -L "$TP_REQ" ]; then
   REQ_LINE=$(tr -d "\r\n" < "$TP_REQ" 2>/dev/null || true)
-  REQ_PATH=${REQ_LINE#* }
-  if [ "$REQ_PATH" != "$REQ_LINE" ] && [[ "$REQ_PATH" =~ ^ux0:radical-data/(texture-pack\.v-[0-9a-f]{16}-[0-9a-f]{16})/manifest\.bin$ ]]; then
-    TP_VER="${BASH_REMATCH[1]}"
-  elif [[ "$REQ_LINE" =~ ^[0-9a-f]{64}$ ]]; then
-    if [ -L "$TP_ROOT/texture-pack" ]; then
-      SYM=$(readlink "$TP_ROOT/texture-pack" || true)
-      if [[ "$SYM" =~ ^texture-pack\.v-[0-9a-f]{16}-[0-9a-f]{16}$ ]]; then
-        TP_VER="$SYM"
+  REQ_LINE="${REQ_LINE#"${REQ_LINE%%[![:space:]]*}"}"
+  REQ_LINE="${REQ_LINE%"${REQ_LINE##*[![:space:]]}"}"
+  if [ -n "$REQ_LINE" ] && [ "$REQ_LINE" != "none" ]; then
+    if [[ "$REQ_LINE" =~ ^([0-9a-f]{64})[[:space:]]+(ux0:radical-data/(texture-pack\.v-[0-9a-f]{16}-[0-9a-f]{16})/manifest\.bin)$ ]]; then
+      TP_VER="${BASH_REMATCH[3]}"
+      TP_PIN="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+    elif [[ "$REQ_LINE" =~ ^[0-9a-f]{64}$ ]]; then
+      if [ -L "$TP_ROOT/texture-pack" ]; then
+        SYM=$(readlink "$TP_ROOT/texture-pack" || true)
+        if [[ "$SYM" =~ ^texture-pack\.v-[0-9a-f]{16}-[0-9a-f]{16}$ ]] && [ -d "$TP_ROOT/$SYM" ] && [ ! -L "$TP_ROOT/$SYM" ]; then
+          TP_VER="$SYM"
+          TP_PIN="$REQ_LINE ux0:radical-data/$TP_VER/manifest.bin"
+        else
+          TP_PIN="$REQ_LINE"
+        fi
+      elif [ -d "$TP_ROOT/texture-pack" ]; then
+        TP_VER="texture-pack"
+        TP_PIN="$REQ_LINE ux0:radical-data/texture-pack/manifest.bin"
+      else
+        TP_PIN="$REQ_LINE"
       fi
-    elif [ -d "$TP_ROOT/texture-pack" ]; then
-      TP_VER="texture-pack"
+    else
+      TP_PIN="$REQ_LINE"
     fi
-  fi
-  if [ -n "$TP_VER" ] && [ -d "$TP_ROOT/$TP_VER" ] && [ ! -L "$TP_ROOT/$TP_VER" ]; then
-    exec 7>>"$TP_ROOT/$TP_VER.hold"
-    flock -s 7
+    if [ -n "$TP_VER" ] && [ -d "$TP_ROOT/$TP_VER" ] && [ ! -L "$TP_ROOT/$TP_VER" ]; then
+      exec 7>>"$TP_ROOT/$TP_VER.hold"
+      flock -s 7
+    fi
   fi
 fi
 flock -u 6
@@ -244,6 +261,8 @@ if [ -n "$KEEP_CACHE" ]; then
 else
   rm -rf "$DATA"/*
 fi
+printf "%s\n" "$TP_PIN" > "$DATA/texture-pack.request"
+echo "texture-pack pin: $TP_PIN"
 
 RUN_DIR=$(python3 - "$N" << "PYEOF"
 import os, sys, time
@@ -270,9 +289,32 @@ PYEOF
 RUN_NAME=$(basename "$RUN_DIR")
 
 VFS=/root/.local/share/Vita3K/Vita3K
+DEFAULT_TP_ROOT="/opt/vita3k/data/Vita3K/ux0/radical-data"
+EXTRA_MOUNTS=()
+if [ "$TP_ROOT" != "$DEFAULT_TP_ROOT" ]; then
+  mkdir -p -- "$TP_ROOT"
+  EXTRA_MOUNTS+=(-v "$TP_ROOT:$VFS/ux0/radical-data:ro")
+  for sub in typetrees t2d; do
+    if [ -d "$DEFAULT_TP_ROOT/$sub" ]; then
+      REAL_SUB=$(readlink -f "$DEFAULT_TP_ROOT/$sub")
+      [ -e "$TP_ROOT/$sub" ] || mkdir -p -- "$TP_ROOT/$sub"
+      if [ -d "$TP_ROOT/$sub" ] && [ -z "$(ls -A "$TP_ROOT/$sub" 2>/dev/null || true)" ]; then
+        EXTRA_MOUNTS+=(-v "$REAL_SUB:$VFS/ux0/radical-data/$sub:ro")
+      fi
+    fi
+  done
+  if [ -n "$DATA_NAME" ] && [ "$DATA_NAME" != "typetrees" ] && [ "$DATA_NAME" != "t2d" ] && [ -d "$DEFAULT_TP_ROOT/$DATA_NAME" ]; then
+    REAL_SUB=$(readlink -f "$DEFAULT_TP_ROOT/$DATA_NAME")
+    [ -e "$TP_ROOT/$DATA_NAME" ] || mkdir -p -- "$TP_ROOT/$DATA_NAME"
+    if [ -d "$TP_ROOT/$DATA_NAME" ] && [ -z "$(ls -A "$TP_ROOT/$DATA_NAME" 2>/dev/null || true)" ]; then
+      EXTRA_MOUNTS+=(-v "$REAL_SUB:$VFS/ux0/radical-data/$DATA_NAME:ro")
+    fi
+  fi
+fi
 INNER_CMD="Xvfb :99 -screen 0 960x544x24 -nolisten tcp >/dev/null 2>&1 & for i in \$(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep .1; done; ./Vita3K --frontend sdl -r $TITLE > /out/$RUN_NAME/vita3k.log 2>&1 & P=\$!; for i in \$(seq 3); do sleep \$(( $SECS / 3 )); kill -0 \$P 2>/dev/null || break; import -window root /out/$RUN_NAME/shot\$i.png; done; ps -o pcpu=,rss= -p \$P > /out/$RUN_NAME/cpu-rss.txt 2>/dev/null || true; kill \$P 2>/dev/null || true; wait \$P; echo exit=\$? >> /out/$RUN_NAME/vita3k.log; cp -r $VFS/ux0/data /out/$RUN_NAME/ux0-data 2>/dev/null || true; rm -rf /out/$RUN_NAME/ux0-data/shader_cache"
 timeout $((SECS + 120)) docker run --rm --name "$NAME" --label "$RUN_LABEL" \
   -v /opt/vita3k/data:/root/.local/share/Vita3K \
+  ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} \
   -v "$I/config:/root/.config/Vita3K" \
   -v "$I/ux0-data:$VFS/ux0/data" \
   -v "$I/ux0-user:$VFS/ux0/user" \

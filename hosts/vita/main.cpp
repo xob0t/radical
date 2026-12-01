@@ -89,7 +89,8 @@ const char* const kData = "ux0:radical-data/t2d/Data";
 const char* const kSchemas = "ux0:radical-data/typetrees";
 const std::string kOut = "ux0:data/radical-engine";
 const std::string kTexturePack = "ux0:radical-data/texture-pack";  // tools/texture-pack/stage.sh
-const std::string kTexturePackRequest = "ux0:radical-data/texture-pack.request";  // the staged manifest's SHA-256
+const std::string kTexturePackRequest = "ux0:radical-data/texture-pack.request";  // shared staged manifest request
+const std::string kTexturePackPinnedRequest = kOut + "/texture-pack.request";     // per-run pinned snapshot (emu.sh)
 constexpr int kFrames = 600;
 constexpr int kSprites = 240;
 constexpr double kHoldSeconds = 40;  // the run lasts at least this long (tools/vita-engine/emu.sh shots)
@@ -589,40 +590,58 @@ void probe_touch() {
 
 // Texture substitution through GXM (render/texture_pack.h). The synthetic cases always run
 // (player/probe_texture_pack.cpp: among them A, B, A, B in one scene under a one-page budget). A
-// game's pack runs when one is requested: tools/texture-pack/stage.sh writes the manifest's SHA-256
-// to kTexturePackRequest; tools/vita-console/run.py writes it followed by the manifest's path inside
-// ux0:radical-data/ (a port's pack where it is staged on a console). Then the pack must be there and
-// be that manifest, or the step fails.
+// game's pack runs when one is requested: tools/vita-engine/emu.sh snapshots the held version (or
+// "none") into the instance-private kTexturePackPinnedRequest before launch so concurrent staging
+// cannot change what the probe reads. When no per-run pin is present (for example on a console via
+// tools/vita-console/run.py), we fall back to the shared kTexturePackRequest. Then the pack must be
+// there and be that manifest, or the step fails.
 void probe_texture_pack() {
     player::texture_pack_synthetic(kOut + "/texture-pack-synthetic",
                                    "all", check,
                                    [](const std::string& line) { RLOG("probe", "%s", line.c_str()); });
-    std::string want, manifest = kTexturePack + "/manifest.bin";
-    if (std::FILE* f = std::fopen(kTexturePackRequest.c_str(), "rb")) {
+    std::string req_source = kTexturePackRequest;
+    bool pinned = false;
+    std::string raw;
+    if (std::FILE* f = std::fopen(kTexturePackPinnedRequest.c_str(), "rb")) {
+        pinned = true;
+        req_source = kTexturePackPinnedRequest;
         char buf[400] = {};
         const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
         std::fclose(f);
-        want.assign(buf, n);
-        while (!want.empty() && (want.back() == '\n' || want.back() == '\r' || want.back() == ' ')) want.pop_back();
-        // "<sha256> <manifest path>": a pack staged elsewhere in ux0:radical-data (a console has no copy at kTexturePack).
-        const size_t sp = want.find(' ');
-        if (sp != std::string::npos) {
-            const std::string path = want.substr(sp + 1);
-            want.resize(sp);
-            if (path.rfind("ux0:radical-data/", 0) != 0 || path.find("..") != std::string::npos) {
-                check(false, "texture-pack: the request names " + path + ", not a file inside ux0:radical-data/");
-                return;
-            }
-            manifest = path;
-        }
+        raw.assign(buf, n);
+    } else if (std::FILE* f = std::fopen(kTexturePackRequest.c_str(), "rb")) {
+        char buf[400] = {};
+        const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+        std::fclose(f);
+        raw.assign(buf, n);
     }
+    while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r' || raw.back() == ' ' || raw.back() == '\t'))
+        raw.pop_back();
+    const size_t first = raw.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos) raw.erase(0, first);
+    if (raw.empty() || raw == "none") {
+        RLOG("probe", "texture-pack: no pack requested (%s%s)", pinned ? "pinned: " : "", req_source.c_str());
+        return;
+    }
+    std::string want = raw, manifest = kTexturePack + "/manifest.bin";
+    // "<sha256> <manifest path>": a pack staged elsewhere in ux0:radical-data (a console has no copy at kTexturePack,
+    // and tools/vita-engine/emu.sh pins the held versioned directory here).
+    const size_t sp = want.find(' ');
+    if (sp != std::string::npos) {
+        const size_t pstart = want.find_first_not_of(" \t", sp);
+        const std::string path = pstart == std::string::npos ? std::string() : want.substr(pstart);
+        want.resize(sp);
+        if (path.rfind("ux0:radical-data/", 0) != 0 || path.find("..") != std::string::npos) {
+            check(false, "texture-pack: the request names " + path + ", not a file inside ux0:radical-data/");
+            return;
+        }
+        manifest = path;
+    }
+    RLOG("probe", "texture-pack: %s request %s -> %s (manifest SHA-256 %s...)", pinned ? "pinned" : "shared",
+         req_source.c_str(), manifest.c_str(), want.substr(0, 16).c_str());
     std::vector<uint8_t> bytes;
     std::string why;
     const bool present = texture_pack::read_whole_file(manifest, size_t(64) << 20, bytes, why);
-    if (want.empty()) {
-        RLOG("probe", "texture-pack: no pack requested (%s)%s", kTexturePackRequest.c_str(), present ? "; a staged one is ignored" : "");
-        return;
-    }
     uint8_t digest[32] = {};
     if (present) sha256(bytes.data(), bytes.size(), digest);
     if (!present || hex(digest, 32) != want) {

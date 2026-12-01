@@ -114,6 +114,20 @@ class StageScript(unittest.TestCase):
             "            and len(sys.argv) > 1 and sys.argv[1] == 'publish'\n"
             "            and os.path.basename(os.fspath(dst)) == 'texture-pack.request'):\n"
             "        raise OSError('injected request write failure')\n"
+            "    if (os.environ.get('TEST_TERM_REQ_PUBLISH') == '1'\n"
+            "            and len(sys.argv) > 1 and sys.argv[1] == 'publish'\n"
+            "            and os.path.basename(os.fspath(dst)) == 'texture-pack.request'):\n"
+            "        sys.exit(143)\n"
+            "    if (os.environ.get('TEST_FAIL_POST_EXCHANGE') == '1'\n"
+            "            and len(sys.argv) > 1 and sys.argv[1] == 'publish'\n"
+            "            and os.path.basename(os.fspath(src)).startswith('texture-pack.link-new.')\n"
+            "            and os.path.basename(os.fspath(dst)) == 'texture-pack'):\n"
+            "        raise OSError('injected swap failure')\n"
+            "    if (os.environ.get('TEST_FAIL_ROLLBACK') == '1'\n"
+            "            and len(sys.argv) > 1 and sys.argv[1] == 'publish'\n"
+            "            and os.path.basename(os.fspath(src)).startswith('texture-pack.legacy.')\n"
+            "            and os.path.basename(os.fspath(dst)) == 'texture-pack'):\n"
+            "        raise OSError('injected rollback failure')\n"
             "    return _orig_replace(src, dst)\n"
             "os.replace = _replace\n"
             "if os.name == 'nt':\n"
@@ -170,11 +184,13 @@ class StageScript(unittest.TestCase):
                                    cwd=str(REPO), capture_output=True, text=True, check=False)
                 self.assertEqual(r.returncode, 2, r.stderr + r.stdout)
 
-        # 2. RADICAL_STAGE_ROOT="/" is rejected.
-        r = subprocess.run([bash, "tools/texture-pack/stage.sh", "--clear"],
-                           cwd=str(REPO), env=dict(os.environ, RADICAL_STAGE_ROOT="/"),
-                           capture_output=True, text=True, check=False)
-        self.assertEqual(r.returncode, 2)
+        # 2. RADICAL_STAGE_ROOT="/" and RADICAL_STAGE_LOCK="/" (or trailing slash) are rejected.
+        for bad_env in ({"RADICAL_STAGE_ROOT": "/"}, {"RADICAL_STAGE_LOCK": "/"}, {"RADICAL_STAGE_LOCK": "/tmp/lock/"}):
+            with self.subTest(bad_env=bad_env):
+                r = subprocess.run([bash, "tools/texture-pack/stage.sh", "--clear"],
+                                   cwd=str(REPO), env=dict(os.environ, **bad_env),
+                                   capture_output=True, text=True, check=False)
+                self.assertEqual(r.returncode, 2, r.stderr + r.stdout)
 
         # 3. Trailing slashes on default RADICAL_STAGE_ROOT normalize so the default lock path is chosen.
         (fake_bin / "ssh").write_text(
@@ -226,7 +242,8 @@ class StageScript(unittest.TestCase):
             self.assertIn("failed manifest verification", r.stderr)
             self.assertFalse(ssh_log.exists())
 
-        # 2. Legacy real directory migration with an active reader hold on texture-pack.hold!
+        # 2. Held legacy real directory: migration MUST be deferred while texture-pack.hold is held so path-based
+        #    readers under texture-pack/ are not redirected into the new version.
         (pack_dir / "c0.bin").write_bytes(b"\x11" * 16)
         legacy_dir = remote_root / "texture-pack"
         legacy_dir.mkdir()
@@ -235,21 +252,22 @@ class StageScript(unittest.TestCase):
         r = subprocess.run([bash, "-c", wrapper, "_", str(fake_bin), str(remote_root), str(mpath)],
                            cwd=str(REPO), capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        v1_dir = active_dir()
-        self.assertTrue(v1_dir.name.startswith(f"texture-pack.v-{sha1[:16]}-"))
-        # Request file names the immutable versioned directory!
+        self.assertIn("migration deferred", r.stdout)
+        # Request file STILL commits the new immutable versioned directory!
+        v1_candidates = [p for p in remote_root.iterdir()
+                         if p.name.startswith(f"texture-pack.v-{sha1[:16]}-") and not p.name.endswith(".hold")]
+        self.assertEqual(len(v1_candidates), 1)
+        v1_dir = v1_candidates[0]
         want_req1 = f"{sha1} ux0:radical-data/{v1_dir.name}/manifest.bin"
         self.assertEqual((remote_root / "texture-pack.request").read_text(encoding="utf-8").strip(), want_req1)
-        # Migrated legacy directory MUST be preserved because texture-pack.hold was hard-linked to <legacy>.hold!
-        legacy_dirs = [p for p in remote_root.iterdir() if p.name.startswith("texture-pack.legacy.") and not p.name.endswith(".hold")]
-        self.assertEqual(len(legacy_dirs), 1)
-        self.assertEqual((legacy_dirs[0] / "manifest.bin").read_bytes(), b"old-legacy")
-        legacy_hold = remote_root / f"{legacy_dirs[0].name}.hold"
-        self.assertTrue(legacy_hold.is_file())
-        self.assertFalse((remote_root / "texture-pack.hold").exists())
+        # Legacy directory and its hold MUST stay untouched in place while held!
+        self.assertTrue(legacy_dir.is_dir() and not legacy_dir.is_symlink())
+        self.assertEqual((legacy_dir / "manifest.bin").read_bytes(), b"old-legacy")
+        self.assertTrue((remote_root / "texture-pack.hold").is_file())
+        self.assertEqual([p for p in remote_root.iterdir() if p.name.startswith("texture-pack.legacy.")], [])
 
-        # Release the legacy hold; next publish removes the migrated legacy dir and its hold file!
-        legacy_hold.write_bytes(b"")
+        # Release the legacy hold; next publish migrates the legacy dir to symlink + removes it and texture-pack.hold!
+        (remote_root / "texture-pack.hold").write_bytes(b"")
         # Also test full content_sha256 verification when vdir already exists (Nit 7b):
         # tamper content_sha256 (keeping the first 16 hex chars equal so the dir name still matches) -> must replace!
         verified_path = v1_dir / ".radical-verified"
@@ -260,11 +278,14 @@ class StageScript(unittest.TestCase):
         r = subprocess.run([bash, "-c", wrapper, "_", str(fake_bin), str(remote_root), str(mpath)],
                            cwd=str(REPO), capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        # Replaced with the real full content_sha256, and unheld legacy dir is now removed!
+        self.assertEqual(active_dir(), v1_dir)
+        # Replaced with the real full content_sha256, and unheld legacy dir + hold are now removed!
         self.assertEqual(json.loads((v1_dir / ".radical-verified").read_text(encoding="utf-8"))["content_sha256"], orig_csha)
         self.assertEqual([p for p in remote_root.iterdir() if p.name.startswith("texture-pack.legacy.")], [])
+        self.assertFalse((remote_root / "texture-pack.hold").exists())
 
-        # 3. Request update failure during publish() leaves prior request AND symlink untouched (single commit point).
+        # 3. Request update failure during publish() leaves prior request AND symlink untouched (single commit point),
+        #    and SystemExit(143) during publish() survives without being turned into exit code 1.
         pack2 = d / "pack2"
         mpath2, sha2 = _make_pack(pack2, "manifest.bin", b"\x22" * 16)
         r = subprocess.run([bash, "-c", wrapper, "_", str(fake_bin), str(remote_root), str(mpath2)],
@@ -272,6 +293,13 @@ class StageScript(unittest.TestCase):
                            capture_output=True, text=True, check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("prior active version untouched", r.stderr)
+        self.assertEqual(active_dir(), v1_dir)
+        self.assertEqual((remote_root / "texture-pack.request").read_text(encoding="utf-8").strip(), want_req1)
+
+        r = subprocess.run([bash, "-c", wrapper, "_", str(fake_bin), str(remote_root), str(mpath2)],
+                           cwd=str(REPO), env=dict(os.environ, TEST_TERM_REQ_PUBLISH="1"),
+                           capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 143, r.stderr + r.stdout)
         self.assertEqual(active_dir(), v1_dir)
         self.assertEqual((remote_root / "texture-pack.request").read_text(encoding="utf-8").strip(), want_req1)
 
@@ -360,6 +388,54 @@ class StageScript(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(list(remote_root.glob("texture-pack.v-*")), [])
 
+    def test_legacy_migration_hold_preserved_when_exchanged_and_cleaned_on_rollback(self):
+        bash, d, ssh_log, remote_root, fake_bin, _ = self._setup_stage_harness()
+        pack_dir = d / "pack"
+        mpath, _ = _make_pack(pack_dir, "manifest.bin", b"\x44" * 16)
+        wrapper = (
+            'FAKE_BIN=$(cygpath -u "$1" 2>/dev/null || echo "$1")\n'
+            'export PATH="$FAKE_BIN:$PATH"\n'
+            'export RADICAL_STAGE_ROOT=$(cygpath -u "$2" 2>/dev/null || echo "$2")\n'
+            f"ssh() {{ shift; printf '%s\\n' \"$*\" >> '{ssh_log.as_posix()}'; bash -c \"$*\"; }}\n"
+            "export -f ssh\n"
+            'bash tools/texture-pack/stage.sh "$3" --all\n'
+        )
+        # Case A: symlink swap fails after dest moved to legacy, and rollback SUCCEEDS -> legacy restored, new_hold removed.
+        legacy_dir = remote_root / "texture-pack"
+        legacy_dir.mkdir()
+        (legacy_dir / "manifest.bin").write_bytes(b"old-a")
+        (remote_root / "texture-pack.hold").write_bytes(b"")
+        r = subprocess.run(
+            [bash, "-c", wrapper, "_", str(fake_bin), str(remote_root), str(mpath)],
+            cwd=str(REPO),
+            env=dict(os.environ, TEST_FAIL_POST_EXCHANGE="1"),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(legacy_dir.is_dir())
+        self.assertEqual((legacy_dir / "manifest.bin").read_bytes(), b"old-a")
+        self.assertEqual([p for p in remote_root.iterdir() if p.name.startswith("texture-pack.legacy.")], [])
+        self.assertTrue((remote_root / "texture-pack.hold").is_file())
+
+        # Case B: symlink swap fails AND rollback ALSO fails -> dest stays at legacy, so <legacy>.hold MUST NOT be unlinked!
+        # Remove texture-pack.request left by Case A so reconcile does not migrate before publish().
+        (remote_root / "texture-pack.request").unlink()
+        r = subprocess.run(
+            [bash, "-c", wrapper, "_", str(fake_bin), str(remote_root), str(mpath)],
+            cwd=str(REPO),
+            env=dict(os.environ, TEST_FAIL_POST_EXCHANGE="1", TEST_FAIL_ROLLBACK="1"),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("rollback of legacy dir also failed", r.stderr)
+        legacy_dirs = [p for p in remote_root.iterdir() if p.name.startswith("texture-pack.legacy.") and not p.name.endswith(".hold")]
+        self.assertEqual(len(legacy_dirs), 1)
+        self.assertTrue((remote_root / f"{legacy_dirs[0].name}.hold").is_file())
+
+        # Also verify rename_exchange falls back on ENOSYS, EINVAL, EOPNOTSUPP in stage.sh.
+        stage_src = (REPO / "tools" / "texture-pack" / "stage.sh").read_text(encoding="utf-8")
+        self.assertIn("if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):", stage_src)
+
 
 class BuildAndEmuScripts(unittest.TestCase):
     """tools/vita-console/build.sh, tools/vita-engine/{build,emu}.sh, and tools/vita-il2cpp/emu.sh."""
@@ -397,9 +473,20 @@ class BuildAndEmuScripts(unittest.TestCase):
         self.assertEqual((launch / "rel-out" / "radical_console_agent.vpk").read_bytes(), b"FAKE_VPK_BYTES")
         self.assertEqual(len(ssh_count.read_text(encoding="utf-8").splitlines()), 1)
         ssh_cmds = ssh_log.read_text(encoding="utf-8")
-        self.assertIn("flock -E 3 -w", ssh_cmds)
+        self.assertIn("flock -E 75 -w", ssh_cmds)
         self.assertIn('--name "$CNAME" --label "$LABEL"', ssh_cmds)
         self.assertLess(ssh_cmds.index("docker ps -aq --filter"), ssh_cmds.index("tar -C"))
+
+        # Distinct flock exit code 75 maps to 3; ordinary remote exit 3 is NOT misreported as lock held.
+        for ssh_rc, want_rc, want_msg in ((75, 3, "stayed held"), (3, 3, "")):
+            (fake_bin / "ssh").write_text(f"#!/bin/sh\ncat >/dev/null\nexit {ssh_rc}\n", encoding="utf-8", newline="\n")
+            r = subprocess.run([bash, "-c", wrapper, "_", str(fake_bin), str(REPO / "tools" / "vita-console" / "build.sh")],
+                               cwd=str(launch), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, want_rc)
+            if want_msg:
+                self.assertIn(want_msg, r.stderr)
+            else:
+                self.assertNotIn("stayed held", r.stderr)
 
     def test_engine_build_and_emu_work_resolution_and_cmake_args(self):
         bash = _bash()
@@ -440,7 +527,7 @@ class BuildAndEmuScripts(unittest.TestCase):
         self.assertEqual((launch / "rel-eng" / "out" / "radical_vita.vpk").read_bytes(), b"PK-ENGINE")
         self.assertEqual((launch / "rel-eng" / "out" / "build.log").read_bytes(), b"ok\n")
         ssh_cmd = ssh_log.read_text(encoding="utf-8")
-        self.assertIn("flock -E 3 -w", ssh_cmd)
+        self.assertIn("flock -E 75 -w", ssh_cmd)
         self.assertLess(ssh_cmd.index("docker ps -aq --filter"), ssh_cmd.index("tar -C"))
         self.assertIn("'-DFOO=hello world'", ssh_cmd)
         self.assertIn("'-DBAR=a'\\''b'", ssh_cmd)
@@ -559,11 +646,21 @@ class BuildAndEmuScripts(unittest.TestCase):
         self.assertIn("app-$TITLE.lock", cmd)
         self.assertIn("flock -s 7", cmd)
         self.assertIn("7>&- 8>&- 9>&-", cmd)
+        self.assertIn('TP_PIN="none"', cmd)
+        self.assertIn('printf "%s\\n" "$TP_PIN" > "$DATA/texture-pack.request"', cmd)
         self.assertIn("FileExistsError", cmd)
         self.assertNotIn("while ! mkdir", cmd)
         self.assertGreaterEqual(cmd.count('--filter "label=$RUN_LABEL"'), 3)
         self.assertNotIn('docker rm -f "$NAME"', cmd)
         self.assertNotIn("ls -td /opt/vita3k/out", cmd)
+
+        # 2b. RADICAL_STAGE_LOCK="/" is rejected before ssh.
+        r = subprocess.run(
+            [bash, str(REPO / "tools" / "vita-engine" / "emu.sh"), "--inner", "--work", str(work), "--instance", "42"],
+            cwd=str(REPO), env=dict(os.environ, RADICAL_STAGE_LOCK="/"),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r.returncode, 2)
 
         # 3. scp failure is NOT swallowed (must exit non-zero and report error)
         (fake_bin / "ssh").write_text(
@@ -687,6 +784,35 @@ class BuildAndEmuScripts(unittest.TestCase):
         gdb_cmd = ssh_log.read_text(encoding="utf-8")
         self.assertIn("'break __wrap_abort'", gdb_cmd)
         self.assertIn("'print '\\''x'\\'''", gdb_cmd)
+        self.assertIn('rm -f -- "/opt/vita3k/out/vnc-i$N.log"', gdb_cmd)
+
+        # 5. WORK_BASE containing a single quote (and space) is safely escaped with sq().
+        quoted_work = d / "work 'quoted'"
+        (quoted_work / "out").mkdir(parents=True)
+        (quoted_work / "out" / "radical_il2cpp_test.vpk").write_bytes(b"PK")
+        ssh_log.unlink()
+        r = subprocess.run(
+            [bash, "-c", gdb_wrapper, "_", str(fake_bin), str(REPO / "tools" / "vita-il2cpp" / "emu.sh"), str(quoted_work)],
+            cwd=str(REPO), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("'work '\\''quoted'\\'''", ssh_log.read_text(encoding="utf-8"))
+
+        # 6. In --gdb and --hostgdb, SHOT_RC is checked before TAR_RC (so a broken pipe tar exit 141 doesn't mask ssh error).
+        (fake_bin / "tar").write_text("#!/bin/sh\nexit 141\n", encoding="utf-8", newline="\n")
+        (fake_bin / "ssh").write_text("#!/bin/sh\nexit 42\n", encoding="utf-8", newline="\n")
+        for flag in ("--hostgdb", "--gdb 'break main'"):
+            with self.subTest(flag=flag):
+                rc_wrapper = (
+                    'FAKE_BIN=$(cygpath -u "$1" 2>/dev/null || echo "$1")\n'
+                    'export PATH="$FAKE_BIN:$PATH"\n'
+                    f'bash "$2" --inner --work "$3" --instance 40 {flag}\n'
+                )
+                r = subprocess.run(
+                    [bash, "-c", rc_wrapper, "_", str(fake_bin), str(REPO / "tools" / "vita-il2cpp" / "emu.sh"), str(work)],
+                    cwd=str(REPO), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(r.returncode, 42, r.stderr + r.stdout)
 
 
 if __name__ == "__main__":

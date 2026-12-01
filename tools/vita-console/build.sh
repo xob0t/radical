@@ -36,7 +36,7 @@ LOCK_WAIT="${RADICAL_BUILD_LOCK_WAIT:-1800}"
 LABEL="${RADICAL_BUILD_LABEL:-radical.console-agent-build=$USER_TAG}"
 [[ "$REMOTE" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$REMOTE" =~ (^|/)\.\.(/|$) ]] ||
   { echo "bad RADICAL_BUILD_REMOTE: $REMOTE" >&2; exit 2; }
-[[ "$LOCK_PATH" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$LOCK_PATH" =~ (^|/)\.\.(/|$) ]] ||
+[ "$LOCK_PATH" != "/" ] && [[ "$LOCK_PATH" != */ ]] && [[ "$LOCK_PATH" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$LOCK_PATH" =~ (^|/)\.\.(/|$) ]] ||
   { echo "bad RADICAL_BUILD_LOCK: $LOCK_PATH" >&2; exit 2; }
 [[ "$LOCK_WAIT" =~ ^[0-9]+$ ]] || { echo "bad RADICAL_BUILD_LOCK_WAIT: $LOCK_WAIT" >&2; exit 2; }
 [[ "$LABEL" =~ ^[A-Za-z0-9_.-]+=[A-Za-z0-9_.-]+$ ]] || { echo "bad RADICAL_BUILD_LABEL: $LABEL" >&2; exit 2; }
@@ -89,9 +89,9 @@ SSH_IN_FLIGHT=1
 RC=0
 tar -cf - tools/vita-console/agent/CMakeLists.txt tools/vita-console/agent/agent.cpp runtime/core/sha256.h \
     runtime/core/sha256.cpp |
-  ssh "$HOST" "mkdir -p '$LOCK_DIR' && exec flock -E 3 -w $LOCK_WAIT '$LOCK_PATH' bash -c $QREMOTE _ '$REMOTE' '$LABEL' '$CNAME'" > "$OUT_TMP" || RC=$?
+  ssh "$HOST" "mkdir -p '$LOCK_DIR' && exec flock -E 75 -w $LOCK_WAIT '$LOCK_PATH' bash -c $QREMOTE _ '$REMOTE' '$LABEL' '$CNAME'" > "$OUT_TMP" || RC=$?
 SSH_IN_FLIGHT=0
-if [ "$RC" -eq 3 ]; then
+if [ "$RC" -eq 75 ]; then
   echo "$HOST:$LOCK_PATH stayed held (another console-agent build)" >&2
   exit 3
 fi

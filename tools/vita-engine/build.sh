@@ -44,7 +44,7 @@ LOCK_WAIT="${RADICAL_BUILD_LOCK_WAIT:-3600}"
 LABEL="${RADICAL_BUILD_LABEL:-radical.engine-build=1}"
 [[ "$REMOTE" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$REMOTE" =~ (^|/)\.\.(/|$) ]] ||
   { echo "bad RADICAL_BUILD_REMOTE: $REMOTE" >&2; exit 2; }
-[[ "$LOCK_PATH" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$LOCK_PATH" =~ (^|/)\.\.(/|$) ]] ||
+[ "$LOCK_PATH" != "/" ] && [[ "$LOCK_PATH" != */ ]] && [[ "$LOCK_PATH" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$LOCK_PATH" =~ (^|/)\.\.(/|$) ]] ||
   { echo "bad RADICAL_BUILD_LOCK: $LOCK_PATH" >&2; exit 2; }
 [[ "$LOCK_WAIT" =~ ^[0-9]+$ ]] || { echo "bad RADICAL_BUILD_LOCK_WAIT: $LOCK_WAIT" >&2; exit 2; }
 [[ "$LABEL" =~ ^[A-Za-z0-9_.-]+=[A-Za-z0-9_.-]+$ ]] || { echo "bad RADICAL_BUILD_LABEL: $LABEL" >&2; exit 2; }
@@ -141,11 +141,11 @@ LOCK_DIR=$(dirname "$LOCK_PATH")
 SSH_IN_FLIGHT=1
 RC=0
 tar -czf - --null -T "$LIST" |
-  ssh "$HOST" "mkdir -p '$LOCK_DIR' && exec flock -E 3 -w $LOCK_WAIT '$LOCK_PATH' bash -c $QREMOTE _ '$REMOTE' '$SUM' '$LABEL' '$CNAME' '$TYPE' '$JOBS'$QEXTRA" > "$OUT_TAR" || RC=$?
+  ssh "$HOST" "mkdir -p '$LOCK_DIR' && exec flock -E 75 -w $LOCK_WAIT '$LOCK_PATH' bash -c $QREMOTE _ '$REMOTE' '$SUM' '$LABEL' '$CNAME' '$TYPE' '$JOBS'$QEXTRA" > "$OUT_TAR" || RC=$?
 SSH_IN_FLIGHT=0
 rm -f -- "$LIST"
 LIST=
-if [ "$RC" -eq 3 ]; then
+if [ "$RC" -eq 75 ]; then
   echo "$HOST:$LOCK_PATH stayed held (another engine build)" >&2
   exit 3
 fi

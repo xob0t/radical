@@ -67,7 +67,7 @@ elif [ "$ROOT" = "$DEFAULT_ROOT" ]; then
 else
   LOCK_PATH="$ROOT/.texture-pack.lock"
 fi
-[[ "$LOCK_PATH" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$LOCK_PATH" =~ (^|/)\.\.(/|$) ]] ||
+[ "$LOCK_PATH" != "/" ] && [[ "$LOCK_PATH" != */ ]] && [[ "$LOCK_PATH" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$LOCK_PATH" =~ (^|/)\.\.(/|$) ]] ||
   { echo "bad RADICAL_STAGE_LOCK: $LOCK_PATH" >&2; exit 2; }
 [[ "$LOCK_WAIT" =~ ^[0-9]+$ ]] || { echo "bad RADICAL_STAGE_LOCK_WAIT: $LOCK_WAIT" >&2; exit 2; }
 [[ "$KEEP" =~ ^[1-9][0-9]*$ ]] || { echo "bad RADICAL_STAGE_KEEP: $KEEP" >&2; exit 2; }
@@ -265,7 +265,7 @@ def swap_symlink_atomic(root, dest, target_name):
 
 def rename_exchange(src, dst):
     """Atomically exchanges src and dst via Linux renameat2(RENAME_EXCHANGE). Returns True on success or False
-    when renameat2 is unavailable on this platform."""
+    when renameat2 is unavailable or unsupported on this platform/filesystem."""
     if sys.platform != "linux":
         return False
     libc = ctypes.CDLL(None, use_errno=True)
@@ -277,14 +277,16 @@ def rename_exchange(src, dst):
     rc = fn(-100, os.fsencode(src), -100, os.fsencode(dst), 2)
     if rc != 0:
         err = ctypes.get_errno()
+        if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            return False
         raise OSError(err, os.strerror(err), str(src), None, str(dst))
     return True
 
 
 def update_convenience_symlink(root, dest, target_name):
-    """Points `dest` at `target_name`. If `dest` is a legacy real directory, migrates it to `texture-pack.legacy.*`
-    atomically with renameat2(RENAME_EXCHANGE) so there is no ENOENT window, preserving any active reader hold on
-    `texture-pack.hold` by hard-linking it to `<legacy>.hold` before the exchange."""
+    """Points `dest` at `target_name`. If `dest` is a legacy real directory, defers migration while a reader holds
+    `texture-pack.hold` (so path-based reads under `texture-pack/` stay on the legacy version); once unheld, migrates
+    it to `texture-pack.legacy.*` atomically with renameat2(RENAME_EXCHANGE) so there is no ENOENT window."""
     if os.path.islink(dest):
         try:
             if os.readlink(dest) == target_name:
@@ -294,19 +296,26 @@ def update_convenience_symlink(root, dest, target_name):
         swap_symlink_atomic(root, dest, target_name)
         return
     if os.path.isdir(dest):
+        if not is_unheld(dest):
+            print("kept texture-pack: legacy directory is held by a reader; migration deferred")
+            return
         legacy = root / f"texture-pack.legacy.{os.getpid()}.{secrets.token_hex(4)}"
         old_hold = root / "texture-pack.hold"
         new_hold = root / f"{legacy.name}.hold"
         linked_hold = False
+        exchanged = False
         os.symlink(target_name, legacy)
         try:
             if os.path.lexists(old_hold) and not os.path.islink(old_hold) and os.path.isfile(old_hold):
                 os.link(old_hold, new_hold)
                 linked_hold = True
-            if not rename_exchange(legacy, dest):
-                # Non-Linux fallback (e.g. local Windows unit tests without renameat2).
+            if rename_exchange(legacy, dest):
+                exchanged = True
+            else:
+                # Non-Linux / unsupported-fs fallback.
                 os.unlink(legacy)
                 os.replace(dest, legacy)
+                exchanged = True
                 try:
                     swap_symlink_atomic(root, dest, target_name)
                 except BaseException as swap_err:
@@ -314,6 +323,7 @@ def update_convenience_symlink(root, dest, target_name):
                     try:
                         if not os.path.lexists(dest) and os.path.exists(legacy):
                             os.replace(legacy, dest)
+                            exchanged = False
                     except OSError as rb_err:
                         rollback_err = rb_err
                     if rollback_err is not None:
@@ -328,12 +338,12 @@ def update_convenience_symlink(root, dest, target_name):
                 except OSError:
                     pass
         except BaseException:
-            if os.path.islink(legacy):
+            if not exchanged and os.path.islink(legacy):
                 try:
                     os.unlink(legacy)
                 except OSError:
                     pass
-            if linked_hold and os.path.exists(old_hold) and os.path.exists(new_hold):
+            if not exchanged and linked_hold and os.path.exists(old_hold) and os.path.exists(new_hold):
                 try:
                     os.unlink(new_hold)
                 except OSError:
@@ -698,13 +708,13 @@ def publish(root, stage, want_sha, want_check_sha, keep):
     # The version directory is already verified and immutable; no re-hash or rollback is needed if this fails.
     try:
         write_file_atomic(root, req, format_request(want_sha, vname))
-    except BaseException as e:
+    except Exception as e:
         sys.exit(f"updating texture-pack.request failed (prior active version untouched): {e}")
 
     # Update the convenience symlink after the request commit point (migrating a legacy real dir without ENOENT).
     try:
         update_convenience_symlink(root, dest, vname)
-    except BaseException as e:
+    except Exception as e:
         sys.exit(f"texture-pack.request committed {vname}, but updating convenience symlink failed: {e}")
 
     cleanup_and_prune(root, vname, keep)
