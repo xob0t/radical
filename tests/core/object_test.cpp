@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <new>
 #include <thread>
 #include <type_traits>
@@ -21,6 +22,8 @@ namespace {
 std::atomic<int> g_fail_allocs{0};
 std::atomic<bool> g_fail_thread_set{false};
 std::thread::id g_fail_thread;
+std::atomic<size_t> g_alloc_calls{0};
+std::atomic<size_t> g_alloc_bytes{0};
 
 void arm_alloc_failure(int count) {
     g_fail_thread = std::this_thread::get_id();
@@ -48,6 +51,8 @@ bool should_fail_alloc() {
 
 __attribute__((noinline)) void* operator new(std::size_t n) {
     if (should_fail_alloc()) throw std::bad_alloc();
+    g_alloc_calls.fetch_add(1, std::memory_order_relaxed);
+    g_alloc_bytes.fetch_add(n, std::memory_order_relaxed);
     if (n == 0) n = 1;
     void* p = std::malloc(n);
     if (!p) throw std::bad_alloc();
@@ -214,6 +219,22 @@ int main() {
         worker.join();
         expect(main_ok && !worker_on_main.load(std::memory_order_acquire),
                "profile::on_main() returns true on the main thread and false on worker threads");
+    }
+
+    // 7. Registering many objects of the same class must grow g_classes[id] geometrically, not O(N^2).
+    // (cv.reserve(cv.size() + 1) in libstdc++ reallocates on every push_back, taking >4,000 allocs and >64 MiB here.)
+    {
+        const size_t n = 4096;
+        const size_t calls_before = g_alloc_calls.load(std::memory_order_relaxed);
+        const size_t bytes_before = g_alloc_bytes.load(std::memory_order_relaxed);
+        {
+            auto objs = std::make_unique<Placeholder[]>(n);
+            const size_t calls = g_alloc_calls.load(std::memory_order_relaxed) - calls_before;
+            const size_t bytes = g_alloc_bytes.load(std::memory_order_relaxed) - bytes_before;
+            expect(calls < 200, "registering 4096 same-class Objects does O(log N) allocations, not O(N)");
+            expect(bytes < 4 * 1024 * 1024, "registering 4096 same-class Objects allocates O(N) bytes, not O(N^2)");
+            (void)objs;
+        }
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);

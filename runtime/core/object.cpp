@@ -212,7 +212,11 @@ void Object::register_object() {
     g_live.insert(this);
     inserted_live = true;
     std::vector<Object*>& cv = g_classes[int32_t(class_id)];
-    cv.reserve(cv.size() + 1);  // last throwing operation
+    if (cv.size() == cv.capacity()) {
+        const size_t cap = cv.capacity();
+        const size_t next = cap ? (cap <= cv.max_size() / 2 ? cap * 2 : cap + 1) : 16;
+        cv.reserve(next);  // last throwing operation
+    }
 
     // Commit point (noexcept): publish count and registered_ only once all allocations succeeded.
     creation = g_next_creation++;
