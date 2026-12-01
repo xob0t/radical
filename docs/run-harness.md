@@ -12,10 +12,10 @@ Every run is hidden, silent and bounded (AGENTS.md): `RADICAL_WINDOW=hidden`, `R
 - `fresh_dir(path)`: empties and recreates a folder, but only one these tools made. Each carries the `.radical-coverage-output` marker, so a mistyped `--out` can't remove anything else.
 - `set_work(path)`: the work folder those two allow. It is Radical's `work/` by default. A port's script passes its own `work/`.
 - `child_env(**extra)`: a clean environment. Every inherited `RADICAL_*` variable is dropped. Then `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null` and `RADICAL_FIXED_DT=1` are set, plus only the `RADICAL_*` variables the caller names. It refuses a visible window or speaker audio.
-- `run_radical(exe, game, work, schemas, frames, env, game_assembly=None, il2cpp_data=None)`: one run with an explicit positive `--frames`, and stdout in `<work>/stdout.txt`. With `game_assembly` and `il2cpp_data` (together), it runs a recovered build (recovered.md).
+- `run_radical(exe, game, work, schemas, frames, env, game_assembly=None, il2cpp_data=None, steam_appid=None)`: one run with an explicit positive `--frames`, and stdout in `<work>/stdout.txt`. With `game_assembly` and `il2cpp_data` (together), it runs a recovered build (recovered.md). `steam_appid`, if given, is passed as `--steam-appid` for an un-stubbed Steam binary.
 - `EXE` and `SCHEMAS`: Radical's `build/radical.exe` and `work/typetrees`.
 
-A port's script puts Radical's `tools/coverage` on `sys.path` and imports `common`. Before that it checks `run_harness` in Radical's `tools/api.json` (game-pack.md, "Versions"); this page describes version 1.
+A port's script puts Radical's `tools/coverage` on `sys.path` and imports `common`. Before that it checks `run_harness` in Radical's `tools/api.json` (game-pack.md, "Versions"); this page describes version 2.
 
 ## What a run can be given
 

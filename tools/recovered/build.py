@@ -16,8 +16,8 @@ Stages, in order (all of them but tools when none is named; vpk only for armv7):
               passes, and Radical's driver and shape passes. The repair stage does this itself. With no pack it needs
               only the engine and Cecil (--engine, --cecil), and the driver then has no rules and no passes.
     recover   Rewind decompiles the game's binary and metadata into <work>/recovered/rewind. Before it reads the game,
-              the install must pass the ownership check (check_game: Valve's steam_api64.dll beside the metadata, a
-              build the pack lists). Rewind is given exactly the two files the check hashed, not the folder.
+              the install must pass the build identity check (check_game: binary and metadata match a build the pack
+              lists, by SHA-256). Rewind is given exactly the two files the check hashed, not the folder.
               --rewind-output <dir> takes the output of an earlier recover stage instead (its <work>/recovered/rewind,
               with the provenance record that stage wrote): the install must pass the same check and be the same build,
               and the files must be the ones recorded. Only the pack's assemblies and what they reference are copied.
@@ -61,12 +61,10 @@ Then run it with the user's own game data:
 
 Nothing is written outside --work (default: this repo's work/). The pack and its toolchain are only read.
 
-Owning the game is required. The recover stage refuses to read the game unless the install's steam_api64.dll passes
-radical.exe's own check (`radical.exe --check-steam-api`: WinVerifyTrust, signer O=Valve Corp.), and the binary and
-metadata are a build the pack lists, by SHA-256. Which steam_api64.dll is checked is Radical's to say, not the pack's:
-<data>/Plugins/x86_64/steam_api64.dll, with <data> the Unity data folder that holds the metadata. Every file is
-resolved, links and junctions included, and must be a regular file inside the resolved install. There is no switch to
-skip any of this.
+Build identity is checked before reading the game: the recover stage refuses to read the game unless the install's
+binary and metadata match a build the pack lists, by SHA-256 (a pack can list builds from any store, such as Steam or
+GOG). Every file is resolved, links and junctions included, and must be a regular file inside the resolved install.
+There is no switch to skip this check.
 
 Two quirks of this machine: Bee runs each compile through "cmd.exe /c" whose AutoRun calls doskey, so il2cpp runs in a
 folder holding a no-op doskey.cmd; and NoDefaultCurrentDirectoryInExePath is dropped from its environment.
@@ -91,7 +89,6 @@ import pack as packs  # noqa: E402  (the game pack: docs/game-pack.md)
 
 API = json.loads((REPO / "tools" / "api.json").read_text(encoding="utf-8"))  # what ports check (docs/game-pack.md)
 WORK = REPO / "work"  # --work replaces it
-RADICAL_EXE = REPO / "build" / "radical.exe"
 CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 STAGES = ["recover", "repair", "link", "il2cpp", "package", "vpk"]
 VITA_ARCH = "armv7"  # the PS Vita target
@@ -155,42 +152,15 @@ def is_under(path, root):
     return any(same_path(d, root) for d in Path(path).parents)
 
 
-# --- the ownership check ----------------------------------------------------------------------------
+# --- build identity check ---------------------------------------------------------------------------
 
 class Refused(Exception):
     pass
 
 
-# radical.exe --check-steam-api prints "<file>: <why>" and exits 0 only for Valve's DLL; the why of a pass is this.
-VALVE_OK = "valid, signed by O=Valve Corp."
-CHECK_TIMEOUT = 60
-STEAM_API = "steam_api64.dll"
-
 # What check_game found: the build's name, and the exact files it checked, resolved: the binary and metadata (the only
-# ones Rewind is given), the steam_api64.dll it verified, and the SHA-256 of each.
-Checked = namedtuple("Checked", "build binary metadata steam_api hashes")
-
-
-def valve_signed(dll):
-    """(ok, why) from radical.exe's own check of one file (hosts/pc: WinVerifyTrust, signer O=Valve Corp.). It passes
-    only with exit 0 and the one line radical.exe prints for a pass; anything else, a timeout or a launch error
-    included, is a refusal."""
-    if not RADICAL_EXE.is_file():
-        return False, f"no {RADICAL_EXE} to check it with (build it: cmake -G Ninja -B build && cmake --build build)"
-    try:
-        r = subprocess.run([str(RADICAL_EXE), "--check-steam-api", str(dll)], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=CHECK_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return False, f"{RADICAL_EXE.name} --check-steam-api gave no answer in {CHECK_TIMEOUT} s"
-    except OSError as e:
-        return False, f"{RADICAL_EXE.name} --check-steam-api didn't start ({e})"
-    lines = r.stdout.strip().splitlines()
-    if r.returncode != 0:
-        return False, lines[-1] if lines else f"exit {r.returncode}, no output"
-    expected = f"{dll}: {VALVE_OK}"
-    if lines != [expected]:
-        return False, f"exit 0, but it printed {r.stdout.strip()!r}, not {expected!r}"
-    return True, lines[0]
+# ones Rewind is given), and the SHA-256 of each.
+Checked = namedtuple("Checked", "build binary metadata hashes")
 
 
 def install_root(game):
@@ -228,22 +198,6 @@ def game_files(game, pack):
     return install_file(root, pack.binary), install_file(root, pack.metadata)
 
 
-def steam_api_file(game, pack):
-    """The installed steam_api64.dll the ownership check verifies. Radical derives it, the pack doesn't name it:
-    <data>/Plugins/x86_64/steam_api64.dll, with <data> the Unity data folder that holds the pack's metadata (pack.py).
-    Resolved, it must be a regular file inside the install, still named steam_api64.dll, and in the same resolved
-    data folder as the metadata."""
-    root = install_root(game)
-    dll = install_file(root, pack.steam_api)
-    metadata = install_file(root, pack.metadata)
-    if dll.name.lower() != STEAM_API:
-        raise Refused(f"{root / pack.steam_api} resolves to {dll}, not a {STEAM_API}")
-    data = metadata.parents[len(packs.METADATA_IN_DATA) - 1]
-    if not same_path(dll.parents[len(packs.STEAM_API_IN_DATA) - 1], data):
-        raise Refused(f"{dll} is not in the data folder of the metadata, {data}")
-    return dll
-
-
 def game_build(game, pack, files=None):
     """The build the install's binary and metadata are, by SHA-256, from the pack's list; raises Refused. Returns
     (name, (binary hash, metadata hash))."""
@@ -251,23 +205,18 @@ def game_build(game, pack, files=None):
     hashes = tuple(sha256(f) for f in files)
     name = pack.builds.get(hashes)
     if not name:
-        raise Refused(f"{files[0].name} {hashes[0]} and {files[1].name} {hashes[1]} are not a build the rules were "
-                      f"written for ({', '.join(pack.builds.values())}); have Steam verify the game's files")
+        raise Refused(f"{files[0].name} {hashes[0]} and {files[1].name} {hashes[1]} are not a build the pack lists "
+                      f"({', '.join(pack.builds.values())})")
     return name, hashes
 
 
 def check_game(game, pack):
-    """Before anything reads the game: its installed steam_api64.dll must be Valve's, and its code a build the pack
-    lists. Returns a Checked: the exact files it hashed, which are the only ones Rewind is given. Raises Refused.
-    Radical does no Steam emulation and needs a genuine install (AGENTS.md)."""
-    dll = steam_api_file(game, pack)
-    ok, why = valve_signed(dll)
-    if not ok:
-        raise Refused(f"{dll} is not Valve's ({why}); have it restored (Steam: Verify integrity of game files)")
+    """Before anything reads the game: its binary and metadata must match a build the pack lists, by SHA-256, as
+    regular files inside the resolved install. Returns a Checked: the exact files it hashed, which are the only ones
+    Rewind is given. Raises Refused."""
     files = game_files(game, pack)
     name, hashes = game_build(game, pack, files)
-    return Checked(name, files[0], files[1], dll, {"binary": hashes[0], "metadata": hashes[1],
-                                                   "steam_api": sha256(dll)})
+    return Checked(name, files[0], files[1], {"binary": hashes[0], "metadata": hashes[1]})
 
 
 class Paths:
@@ -711,7 +660,7 @@ def stage_recover(p, a):
         checked = check_game(p.game, p.pack)
     except Refused as e:
         sys.exit(f"refusing to read the game: {e}")
-    log(f"recover: {p.game} is {checked.build}, with Valve's steam_api64.dll ({checked.steam_api})")
+    log(f"recover: {p.game} is {checked.build}")
     game = {"build": checked.build, **checked.hashes}
     if a.rewind_output:
         try:

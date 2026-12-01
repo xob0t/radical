@@ -11,7 +11,7 @@
 # ux0:data/radical-game/<ID>/run.txt, which the game host reads after app0:radical-game.txt
 # (hosts/vita/game_main.cpp): for example --env RADICAL_RENDER_SHOT=60,300. --input copies an input script
 # (runtime/input/script.cpp) beside it and sets RADICAL_INPUT_SCRIPT to it. The game's data must already be staged
-# where the VPK's radical-game.txt says (ux0:radical-data/..., by the game port's own tool, after its ownership check);
+# where the VPK's radical-game.txt says (ux0:radical-data/..., by the game port's own tool, after its build identity check);
 # the run refuses otherwise. The saves (ux0:data/radical/<product>, resolved by the host) stay on the instance
 # from one run to the next, so a second run reads what the first wrote; --clear-saves writes `clear_saves 1` into
 # run.txt so the host empties only this game's save folder before starting, and checks for its `saves cleared:` log

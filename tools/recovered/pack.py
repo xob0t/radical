@@ -7,9 +7,8 @@ load() reads the manifest and checks it fully before anything runs: duplicate ke
 types, names that aren't single Windows file names, globs that match nothing, files that don't exist, malformed hashes
 and inconsistent assemblies are all errors (PackError).
 
-The pack names the game's files only by where they are in the install. Where the install's steam_api64.dll is, the
-file the ownership check verifies, is not the pack's to say: it is <data>/Plugins/x86_64/steam_api64.dll, with <data>
-the Unity data folder that holds the pack's metadata (Pack.steam_api).
+The pack names the game's files only by where they are in the install. The build identity check verifies the
+install's binary and metadata against the SHA-256 pairs in game.builds, independent of store.
 """
 
 import hashlib
@@ -24,9 +23,8 @@ FORMAT = 1
 TOOLS = ("rewind", "signatures", "engine", "cecil", "unity")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-# Where a Unity IL2CPP player keeps its metadata, under its <name>_Data folder, and its x64 Steam API.
+# Where a Unity IL2CPP player keeps its metadata, under its <name>_Data folder.
 METADATA_IN_DATA = ("il2cpp_data", "Metadata", "global-metadata.dat")
-STEAM_API_IN_DATA = ("Plugins", "x86_64", "steam_api64.dll")
 # Single Windows file names: an assembly name (its file is <name>.dll), a reference's file name, a native module
 # prefix, a rule prefix and a pass's class name.
 ASSEMBLY = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
@@ -95,7 +93,6 @@ class Pack:
         self.binary = None       # relative to the install
         self.metadata = None     # relative to the install: <data>/il2cpp_data/Metadata/global-metadata.dat
         self.data = None         # relative to the install: the Unity data folder holding the metadata
-        self.steam_api = None    # relative to the install: <data>/Plugins/x86_64/steam_api64.dll, never the pack's
         self.builds = {}         # {(sha256 of binary, sha256 of metadata): name}
         self.toolchain_values = {}  # {key in TOOLS: the value as written}; see tool()
         self.rules = []          # [Path], rule sources, in order
@@ -307,15 +304,14 @@ def load(path, env=None):
     pack.name = _str(data, "name", "pack")
 
     if isinstance(data["game"], dict) and "steam_api" in data["game"]:
-        raise PackError("game.steam_api: a pack doesn't say where steam_api64.dll is; Radical checks "
-                        f"<data>/{'/'.join(STEAM_API_IN_DATA)} beside the metadata (docs/game-pack.md)")
+        raise PackError("game.steam_api: Radical is store-agnostic and does not check steam_api64.dll; remove "
+                        "game.steam_api from game-pack.json (docs/game-pack.md)")
     game = _take(data["game"], "game", ["binary", "metadata", "builds"], ["install"])
     if "install" in game:
         pack.install_value = _str(game, "install", "game")
     pack.binary = _relative(_str(game, "binary", "game"), "game.binary")
     pack.metadata = _relative(_str(game, "metadata", "game"), "game.metadata")
     pack.data = _data_folder(pack.metadata, "game.metadata")
-    pack.steam_api = pack.data.joinpath(*STEAM_API_IN_DATA)
     if not isinstance(game["builds"], list) or not game["builds"]:
         raise PackError("game.builds: expected a non-empty list")
     for i, b in enumerate(game["builds"]):
@@ -432,7 +428,7 @@ def main():
     print(f"{p.name}: {p.manifest}")
     print(f"  content sha256 {p.digest}")
     print(f"  game: {install or '(no default install)'}; {len(p.builds)} known build(s): {', '.join(p.builds.values())}")
-    print(f"  checked: {p.binary}, {p.metadata}, and Valve's {p.steam_api}")
+    print(f"  checked: {p.binary}, {p.metadata}")
     print(f"  toolchain: {', '.join(sorted(p.toolchain_values)) or 'none'}")
     print(f"  {len(p.rules)} rule files, {len(p.pass_sources)} pass files, gate list: {p.gate or 'none'}")
     if p.vita:

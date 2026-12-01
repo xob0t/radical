@@ -6,7 +6,7 @@
 #
 # The probes read a game's data from ux0:radical-data/<name>/Data (kData in hosts/vita/main.cpp) and the type-tree
 # schemas from ux0:radical-data/typetrees (green: /opt/vita3k/data/Vita3K/ux0/radical-data, outside any repository).
-# A game's port puts them there from the user's own install, after its ownership check; Radical has no staging tool
+# A game's port puts them there from the user's own install, after its build identity check; Radical has no staging tool
 # of its own. --data NAME checks that ux0:radical-data/NAME/Data/globalgamemanagers is there before the run. The
 # probes write ux0:data/radical-engine.
 # --keep-cache keeps the GXP shader cache of the previous run (to time cached loads); by default it is cleared, so

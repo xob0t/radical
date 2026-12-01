@@ -11,17 +11,16 @@ A port usually wraps `build.py` in a script of its own that finds Radical, sets 
 
 ## Versions
 
-`tools/api.json` holds the numbers a port checks before it uses Radical's tools: `pipeline` (this format, `pack.py` and `build.py`'s stages and options), `run_harness` (`tools/coverage/common.py` and `nrbf.py`, [run-harness.md](run-harness.md)) and `vita_target` (the `vita` section below, `build.py --arch armv7`, `tools/recovered/vita.py` and `vita_emu.sh`, [vita-game.md](vita-game.md)). Each goes up by one when a change can break a port that uses it. `build.py --api-version` prints them. This is pipeline 3: `pack.py` reads the `vita` section, on every arch, with its `gc_time_slice_ms`, so a pack that names it needs pipeline 3 even for a PC build (an older `pack.py` refuses the key: "vita: unknown key"). 2: the pack no longer names `steam_api`, and stages keep provenance records. It is vita_target 6: adds the `Radical.Runtime.Target()` icall returning `"pc"` or `"vita"` (5: the `vita` section may name `gc_time_slice_ms`, the GC the vpk stage builds; 4: the `vita` section's `data` and `texture_pack` must be inside `ux0:radical-data/`, where a safe eboot can open them; 3: the section may name a `texture_pack`, which the game host opens; 2: the section needs `platform`, and `vita_emu.sh` fails a run that didn't end with exit 0).
+`tools/api.json` holds the numbers a port checks before it uses Radical's tools: `pipeline` (this format, `pack.py` and `build.py`'s stages and options), `run_harness` (`tools/coverage/common.py` and `nrbf.py`, [run-harness.md](run-harness.md); 2 adds `steam_appid` to `common.run_radical`) and `vita_target` (the `vita` section below, `build.py --arch armv7`, `tools/recovered/vita.py` and `vita_emu.sh`, [vita-game.md](vita-game.md)). Each goes up by one when a change can break a port that uses it. `build.py --api-version` prints them. This is pipeline 4: Radical is store-agnostic (`pack.py` drops `Pack.steam_api`, `build.py`'s `check_game` checks build identity by binary and metadata SHA-256 alone and returns `Checked(build, binary, metadata, hashes)`, and `radical.exe --check-steam-api` is removed; pipeline 2/3 packs without `game.steam_api` still load, and legacy `game.steam_api` fails with a clear error). (3: `pack.py` reads the `vita` section, on every arch, with its `gc_time_slice_ms`; 2: stages keep provenance records.) It is vita_target 6: adds the `Radical.Runtime.Target()` icall returning `"pc"` or `"vita"` (5: the `vita` section may name `gc_time_slice_ms`, the GC the vpk stage builds; 4: the `vita` section's `data` and `texture_pack` must be inside `ux0:radical-data/`, where a safe eboot can open them; 3: the section may name a `texture_pack`, which the game host opens; 2: the section needs `platform`, and `vita_emu.sh` fails a run that didn't end with exit 0).
 
 ## What a pack is trusted with
 
 The pack is the port's, and the user who runs it controls it. Radical can't know every game's builds, so it takes the pack's word for which builds the rules were written for (`game.builds`), and for the rules, passes and replacements it runs.
 
 Radical does guarantee these, whatever the pack or the command line says:
-- The Valve check runs on the real installed Steam API, `<data>/Plugins/x86_64/steam_api64.dll`, where `<data>` is the Unity data folder of the checked metadata. The pack can't name that file. `radical.exe --check-steam-api` refuses a file that isn't named `steam_api64.dll`, so the check can't be pointed at another file Valve signed.
 - The binary and metadata must hash to a build the pack lists before Rewind reads them, and Rewind reads only those two files.
 - Every game file the pipeline reads is a regular file inside the resolved install, after links and junctions are followed. Paths in the pack are relative, unanchored and free of `..`, devices and streams.
-- Nothing skips either check: no pack key, no option, no environment variable. `--rewind-output` imports only an earlier checked recovery, and runs the check again first.
+- Nothing skips the build identity check: no pack key, no option, no environment variable. `--rewind-output` imports only an earlier checked recovery, and runs the check again first.
 - A stage reads only its predecessors' outputs as their provenance records describe them (docs/recovered.md, "Pipeline").
 
 ## The manifest
@@ -56,7 +55,7 @@ Paths:
 | `metadata` | yes | its `global-metadata.dat`, at `<Game>_Data/il2cpp_data/Metadata/global-metadata.dat` |
 | `builds` | yes | the builds the rules were written for: `{"name", "binary", "metadata"}`, the last two the SHA-256 of `binary` and `metadata` in lower-case hex |
 
-These drive the ownership check. Before Rewind reads anything, the install's `steam_api64.dll` must pass `radical.exe --check-steam-api` (WinVerifyTrust, signer O=Valve Corp.), and `binary` and `metadata` must hash to one of `builds`. Rewind is then given exactly those two files. Which `steam_api64.dll` is checked comes from `metadata`: it is `<Game>_Data/Plugins/x86_64/steam_api64.dll` in the same data folder, so `metadata` must be where Unity's IL2CPP players keep it. Pipeline 1's `steam_api` key is an error. Neither check can be switched off, and a pack can't loosen it.
+These drive the build identity check. Before Rewind reads anything, `binary` and `metadata` must hash to one of `builds`, and Rewind is given exactly those two files. A pack can list builds from any store (Steam, GOG, etc.); Radical checks no store DLLs. `metadata` must sit at `<Game>_Data/il2cpp_data/Metadata/global-metadata.dat` so the data folder (`pack.data`) is known. Legacy `game.steam_api` keys fail with a clear error. The build identity check cannot be switched off, and a pack can't loosen it.
 
 ### `toolchain`
 
@@ -150,10 +149,10 @@ Some things only the game's code knows in time, such as which scene it is about 
   "format": 1,
   "name": "example",
   "game": {
-    "install": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Example",
+    "install": "C:\\Games\\Example",
     "binary": "GameAssembly.dll",
     "metadata": "Example_Data/il2cpp_data/Metadata/global-metadata.dat",
-    "builds": [{"name": "Steam build 1", "binary": "<sha-256>", "metadata": "<sha-256>"}]
+    "builds": [{"name": "PC build 1", "binary": "<sha-256>", "metadata": "<sha-256>"}]
   },
   "toolchain": {
     "rewind": "${EXAMPLE_TOOLS}/rewind/rewind.exe",

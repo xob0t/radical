@@ -2,22 +2,20 @@
 
 The Vita can't run a game's shipped x64 `GameAssembly.dll`. For an IL2CPP game, the Vita build must compile the game's code from IL that Rewind recovers from that binary. The plan's verification step (`docs/plan.md`, "Managed code") builds the same recovered IL for Windows, runs it under Radical with the user's own game data, and compares it with the shipped binary on the same input. Recovery bugs then show up on PC.
 
-This page covers Radical's side: the pipeline, the repair driver and its generic passes, the ownership check, and the comparison tools. They are generic. A game's port supplies the game-specific part as a **game pack**: rules, passes, the gate list, replacement assemblies, the known builds and the toolchain ([game-pack.md](game-pack.md)). The port also keeps the game's results: gap tables, divergences found and runs.
+This page covers Radical's side: the pipeline, the repair driver and its generic passes, the build identity check, and the comparison tools. They are generic. A game's port supplies the game-specific part as a **game pack**: rules, passes, the gate list, replacement assemblies, the known builds and the toolchain ([game-pack.md](game-pack.md)). The port also keeps the game's results: gap tables, divergences found and runs.
 
-## Ownership
+## Build identity
 
-Owning the game is required, and there is no Steam emulation (AGENTS.md):
+Radical is store-agnostic: it does not require, check or assume Steam or any other store. Instead, before reading the game, the pipeline checks which build it is reading:
 
-- `build.py`'s recover stage refuses to read the game unless two checks pass:
-  - The installed `steam_api64.dll` must pass `radical.exe --check-steam-api`, which uses WinVerifyTrust, needs the signer O=Valve Corp. and takes only a file named `steam_api64.dll`. Only exit 0 together with radical.exe's own pass line (`<file>: valid, signed by O=Valve Corp.`) counts. Any other output, a timeout (60 s) or a launch error is a refusal. Which file that is, is Radical's to say, not the pack's: `<data>/Plugins/x86_64/steam_api64.dll`, where `<data>` is the Unity data folder that holds the pack's `game.metadata`. Valve signs other DLLs too (its overlay, its client), and a pack can't point the check at one of them.
-  - The game's binary and metadata (`game.binary`, `game.metadata`) must be one of the pack's `game.builds`, by SHA-256.
-  - Every one of these files is resolved, links and junctions included, and must be a regular file inside the resolved install. The pack's paths are relative and unanchored (pack.py refuses `\foo`, `C:foo` and `..`), so none can be joined onto the install and land somewhere else.
+- `build.py`'s recover stage refuses to read the game unless the build identity check passes:
+  - The game's binary and metadata (`game.binary`, `game.metadata`) must match one of the pack's `game.builds`, by SHA-256. A pack can list builds from any store (Steam, GOG, etc.).
+  - Every file is resolved, links and junctions included, and must be a regular file inside the resolved install. The pack's paths are relative and unanchored (pack.py refuses `\foo`, `C:foo` and `..`), so none can be joined onto the install and land somewhere else.
   - Rewind then gets exactly those two files (`decompile <binary> --metadata <global-metadata.dat>`), never the folder. Given a folder, Rewind searches it: the binary by ABI rank and then path length, the metadata by shortest path (`GameInput.FromDirectory`), so a stale copy elsewhere in the install could be read instead. The stage also checks Rewind's `binary:` and `metadata:` log lines name the checked files, and that both still hash as they did.
 - `--rewind-output` doesn't skip the check (below).
-- `radical.exe` checks the installed DLL itself before it loads anything (AGENTS.md).
-- Neither check can be switched off, and no pack setting or option loosens them.
+- The check cannot be switched off, and no pack setting or option loosens it.
 
-A pack whose game uses Steam normally takes Steamworks out of the game's code with a pass of its own, and forbids the Steamworks assembly and `steam_api` P/Invokes (game-pack.md, "Forbidden assemblies"). The recovered build then never loads `steam_api64.dll`. The shipped `GameAssembly.dll` still calls the real Steam, and serves only as the reference.
+Store APIs (such as Steamworks) are each port's work: a pack whose game uses Steam normally stubs Steamworks in the game's code with a platform pass of its own, and forbids the Steamworks assembly and `steam_api` P/Invokes (game-pack.md, "Forbidden assemblies"). The recovered build then never loads `steam_api64.dll`. Running an un-stubbed Steam binary on PC can pass `--steam-appid <id>` to `radical.exe` if needed.
 
 ## Pipeline
 
@@ -26,7 +24,7 @@ A pack whose game uses Steam normally takes Steamworks out of the game's code wi
 | Stage | What it does |
 | --- | --- |
 | `tools` | Not part of a full run, which builds the driver as it needs it. Compiles the repair driver: the engine's files, the pack's rules, Radical's driver and shape passes, and the pack's passes, with the .NET Framework's csc (C# 5) against Mono.Cecil 0.10.0-beta6. With no pack (`--engine`, `--cecil`) the driver has no rules and no passes. |
-| `recover` | First the ownership check (above): if it fails, the stage stops before Rewind reads anything. Then Rewind on the two checked files (`rewind.exe decompile <binary> --metadata <metadata> -o <work>/recovered/rewind --no-source --signatures <library>`). With `--rewind-output <dir>` it imports an earlier recover stage's output instead (that stage's `<work>/recovered/rewind`), after the same ownership check on the install. The folder must hold that stage's provenance record, for this pack's name and the installed build, and each file in `assemblies/` must be one the record lists, by SHA-256, with no other DLL there. It may not be in the game install. Only the pack's assemblies and the assemblies they reference, transitively (`RecoveredRepairs closure`), are copied, each resolved inside the folder. A folder of DLLs with no record, such as a port's own Rewind cache, is refused: nothing says which build it came from. Rewind takes about 30 s, so a fresh recover stage is the way to make one. |
+| `recover` | First the build identity check (above): if it fails, the stage stops before Rewind reads anything. Then Rewind on the two checked files (`rewind.exe decompile <binary> --metadata <metadata> -o <work>/recovered/rewind --no-source --signatures <library>`). With `--rewind-output <dir>` it imports an earlier recover stage's output instead (that stage's `<work>/recovered/rewind`), after the same build identity check on the install. The folder must hold that stage's provenance record, for this pack's name and the installed build, and each file in `assemblies/` must be one the record lists, by SHA-256, with no other DLL there. It may not be in the game install. Only the pack's assemblies and the assemblies they reference, transitively (`RecoveredRepairs closure`), are copied, each resolved inside the folder. A folder of DLLs with no record, such as a port's own Rewind cache, is refused: nothing says which build it came from. Rewind takes about 30 s, so a fresh recover stage is the way to make one. |
 | `repair` | For each pack assembly, the driver (`RecoveredRepairs.cs`) runs the engine on Rewind's IL as Rewind wrote it: the rules the assembly selects and the engine's family patterns, then the pack's passes, then the shape passes and the compile gate (below). It reads the written assembly back, and that assembly must name nothing the pack forbids (`RecoveredRepairs check`, the same check for a replacement). There is no retargeting: Radical keeps Unity 6's engine and class libraries. An assembly with a replacement is compiled from the pack's sources instead, and each assembly the pack lists must bind to it (`RecoveredRepairs bind`, `bind-<assembly>.log`). `--recovered <assembly>` repairs Rewind's IL of it instead. Output: `<work>/recovered/il`, plus the gap lists. |
 | `link` | UnityLinker on the pack's assemblies as root assemblies. A forbidden assembly is neither a root nor on the search path, so a reference left to it would stop the link. It links against the IL2CPP Windows player's own engine modules (`Variations/il2cpp/Managed`) and `unityaot-win32`, with `--rule-set=Minimal --core-action=link`. Rewind's own mscorlib and engine modules are not used. |
 | `il2cpp` | `il2cpp.exe --convert-to-cpp --compile-cpp`, WindowsDesktop x64 or x86, with null checks and array bounds checks on and incremental GC at 3 ms. It compiles with the installed MSVC through IL2CPP's own Bee build. Release configuration by default, `--config Master` for ReleasePlus. If the C++ compiler rejects a method, the stage resolves each error to exactly one managed method (`cpp_errors.py`, below) and gates it, but only if the pack's gate list names it. Then it runs repair, link and il2cpp again. |
@@ -49,7 +47,7 @@ Toolchain choices:
 - **Release, not Master.** It's faster to iterate. Master adds LTCG. Neither was compared for behaviour.
 - Bee runs each compile through `cmd /c`, and this machine's AutoRun calls doskey. So il2cpp runs in a folder with a no-op `doskey.cmd`, and `NoDefaultCurrentDirectoryInExePath` is dropped.
 
-Running it uses the host options in `hosts/pc/main.cpp`, once the installed `steam_api64.dll` is Valve's:
+Running it uses the host options in `hosts/pc/main.cpp`:
 
 ```
 python -I tools/recovered/build.py --pack <pack> [--work <dir>]                 # all stages

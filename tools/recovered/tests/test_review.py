@@ -2,10 +2,9 @@
 
     python -I -m unittest discover -s tools/recovered/tests -v
 
-- Steam: the signature check in compare.py (PowerShell) and in radical.exe (WinVerifyTrust, --check-steam-api)
-  on an unsigned file, a validly signed file whose signer isn't Valve, a tampered copy of Valve's DLL and
-  Valve's DLL; radical.exe refusing a synthetic game folder whose steam_api64.dll isn't Valve's, with and
-  without --plugins; --plugins that doesn't exist or lacks the game's plugins.
+- Host checks: radical.exe starts without steam_api64.dll and writes steam_appid.txt only when --steam-appid is given;
+  --check-steam-api is gone; --plugins that doesn't exist or lacks the game's plugins, and --game-assembly manifest
+  checks are enforced.
 - The compile gate: C++ symbols resolved to exactly one overload, an ambiguous generic symbol refused, an
   unlisted method refused, and Gate.cs gating one overload of two and refusing an ambiguous or unknown name.
 - compare.py: failed, missing or empty runs and unsupported values are inconclusive (exit 3), never identical.
@@ -14,15 +13,12 @@
   replacements, outputs, predecessor, shared toolchain); invalidation of later stages; options that can't be
   abbreviated; --api-version; toolchain values read only where they take effect.
 
-Valve's DLL is looked for in RADICAL_TEST_VALVE_DLL, else work/plugins/steam_api64.dll; the non-Valve signed
-file in RADICAL_TEST_OTHER_SIGNED_DLL, else the Python interpreter running the tests (python.org's is signed by the
-Python Software Foundation). Tests that need a file that isn't there, or the repair driver when it isn't built
-(build.py tools), are skipped. Everything is written under work/tests/.
+Tests that need a file that isn't there, or the repair driver when it isn't built (build.py tools), are skipped.
+Everything is written under work/tests/.
 """
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import unittest
@@ -37,46 +33,36 @@ EXE = REPO / "build" / "radical.exe"
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(TOOLS.parent / "coverage"))
+import common  # noqa: E402
 import compare  # noqa: E402
 import cpp_errors  # noqa: E402
-from helpers import CSC, driver, fresh, valve_dll  # noqa: E402
+from helpers import CSC, driver, fresh  # noqa: E402
 from helpers import toolchain as helpers_toolchain  # noqa: E402
 from unittest import mock  # noqa: E402
 
 
-def other_signed_dll():
-    env = os.environ.get("RADICAL_TEST_OTHER_SIGNED_DLL")
-    if env:
-        return Path(env) if Path(env).is_file() else None
-    p = Path(sys.executable)
-    return p if p.is_file() else None
-
-
-def tampered(src, dst):
-    data = bytearray(src.read_bytes())
-    data[len(data) // 2] ^= 0xFF  # inside the signed image, so the hash no longer matches
-    dst.write_bytes(bytes(data))
-    return dst
-
-
 class CompareChecks(unittest.TestCase):
-    """Finding 8: compare.py reuses build.py's radical.exe --check-steam-api + containment checks, and takes --schemas."""
+    """compare.py install/plugins validation, --schemas and optional --steam-appid forwarding."""
 
-    def test_plugins_dir_refuses_junction_outside_install(self):
-        import _winapi
-        root = fresh("compare-junction")
-        outside = root / "outside"
-        outside.mkdir()
-        (outside / "steam_api64.dll").write_bytes(b"fake")
+    def test_plugins_dir_store_agnostic(self):
+        root = fresh("compare-plugins")
         game = root / "game"
-        (game / "Fake_Data" / "Plugins").mkdir(parents=True)
-        _winapi.CreateJunction(str(outside), str(game / "Fake_Data" / "Plugins" / "x86_64"))
-        with mock.patch.object(compare, "valve_signed", return_value=(True, "ok")), \
-                self.assertRaises(SystemExit) as e:
-            compare.plugins_dir(game, None)
-        self.assertIn("outside the install", str(e.exception))
+        (game / "Fake_Data").mkdir(parents=True)
+        # No Plugins/x86_64 or steam_api64.dll needed when --plugins isn't given.
+        self.assertIsNone(compare.plugins_dir(game, None))
+        override = root / "override"
+        override.mkdir()
+        self.assertEqual(compare.plugins_dir(game, str(override)), override.resolve())
+        with self.assertRaises(SystemExit) as e:
+            compare.plugins_dir(game, str(root / "no-such-dir"))
+        self.assertIn("refusing --plugins", str(e.exception))
+        empty = root / "no-data"
+        empty.mkdir()
+        with self.assertRaises(SystemExit) as e:
+            compare.plugins_dir(empty, None)
+        self.assertIn("no *_Data", str(e.exception))
 
-    def test_schemas_option_forwarded(self):
+    def test_schemas_and_steam_appid_forwarded(self):
         root = fresh("compare-schemas")
         custom = root / "my-schemas"
         custom.mkdir()
@@ -87,111 +73,54 @@ class CompareChecks(unittest.TestCase):
             return type("R", (), {"returncode": 0})()
 
         a = type("A", (), {"game": root / "game", "frames": 5, "shots": "", "trace_frames": "",
-                           "input_script": None, "schemas": str(custom), "build": str(root / "b")})()
+                           "input_script": None, "schemas": str(custom), "build": str(root / "b"),
+                           "steam_appid": None})()
         with mock.patch.object(compare.subprocess, "run", side_effect=fake_run):
-            compare.run_one("shipped", root / "out", a, root / "plugins")
+            compare.run_one("shipped", root / "out", a, None)
         self.assertEqual(len(seen), 1)
         idx = seen[0].index("--schemas")
         self.assertEqual(seen[0][idx + 1], str(custom.resolve()))
+        self.assertNotIn("--plugins", seen[0])
+        self.assertNotIn("--steam-appid", seen[0])
 
-    def test_valve_signed_decodes_utf8_on_non_ascii_path(self):
-        """Finding 9: valve_signed decodes radical.exe's UTF-8 stdout so non-ASCII paths pass."""
-        import build
-        dll = Path(r"C:\games\Café\Data\Plugins\x86_64\steam_api64.dll")
-        seen = {}
+        a.steam_appid = "480"
+        with mock.patch.object(compare.subprocess, "run", side_effect=fake_run):
+            compare.run_one("shipped", root / "out2", a, root / "plugins")
+        self.assertEqual(seen[1][seen[1].index("--steam-appid") + 1], "480")
+        self.assertEqual(seen[1][seen[1].index("--plugins") + 1], str(root / "plugins"))
+
+    def test_common_run_radical_steam_appid(self):
+        root = fresh("common-steam-appid")
+        seen = []
 
         def fake_run(cmd, **kw):
-            seen.update(kw)
-            self.assertEqual(kw.get("encoding"), "utf-8")
-            return type("R", (), {"returncode": 0, "stdout": f"{dll}: {build.VALVE_OK}\n", "stderr": ""})()
+            seen.append(cmd)
+            return type("R", (), {"returncode": 0})()
 
-        with mock.patch.object(Path, "is_file", return_value=True), \
-                mock.patch.object(build.subprocess, "run", side_effect=fake_run):
-            ok, why = compare.valve_signed(dll)
-        self.assertTrue(ok, why)
-        self.assertIn("Café", why)
-
-
-class SignatureFiles(unittest.TestCase):
-    """The same files through compare.valve_signed (build.valve_signed) and radical.exe's WinVerifyTrust check."""
-
-    def both(self, path, name="steam_api64.dll"):
-        """The file, copied as `name` into a folder of its own (radical.exe checks only files of that name)."""
-        d = self.dir / f"as-{Path(path).stem}-{name}"
-        d.mkdir(exist_ok=True)
-        f = d / name
-        shutil.copy2(path, f)
-        via_compare = compare.valve_signed(f)[0]
-        rc = subprocess.run([str(EXE), "--check-steam-api", str(f)], capture_output=True, text=True).returncode
-        return via_compare, rc == 0
-
-    @classmethod
-    def setUpClass(cls):
-        if not EXE.is_file():
-            raise unittest.SkipTest("no build/radical.exe")
-        cls.dir = fresh("signatures")
-
-    def test_unsigned(self):
-        f = self.dir / "unsigned.dll"
-        shutil.copy2(EXE, f)
-        self.assertEqual(self.both(f), (False, False))
-
-    def test_other_signer(self):
-        src = other_signed_dll()
-        if not src:
-            self.skipTest("no validly signed non-Valve DLL")
-        self.assertEqual(self.both(src), (False, False))
-
-    def test_tampered_valve(self):
-        src = valve_dll()
-        if not src:
-            self.skipTest("no Valve steam_api64.dll")
-        self.assertEqual(self.both(tampered(src, self.dir / "tampered.dll")), (False, False))
-
-    def test_valve(self):
-        src = valve_dll()
-        if not src:
-            self.skipTest("no Valve steam_api64.dll")
-        self.assertEqual(self.both(src), (True, True))
-
-    def test_valve_non_ascii_path(self):
-        """Finding 9 (end-to-end): real radical.exe --check-steam-api on a non-ASCII folder path."""
-        src = valve_dll()
-        if not src:
-            self.skipTest("no Valve steam_api64.dll")
-        d = self.dir / "Caf\u00e9"
-        d.mkdir(exist_ok=True)
-        f = d / "steam_api64.dll"
-        shutil.copy2(src, f)
-        ok, why = compare.valve_signed(f)
-        self.assertTrue(ok, why)
-
-    def test_other_valve_file_refused(self):
-        # Valve signs other DLLs too; radical.exe's check takes only a file named steam_api64.dll. (Valve's own DLL
-        # under another name stands in for its overlay or client DLL.)
-        src = valve_dll()
-        if not src:
-            self.skipTest("no Valve steam_api64.dll")
-        for name in ("GameOverlayRenderer64.dll", "steam_api64.dll.bak", "steam_api.dll"):
-            with self.subTest(name=name):
-                self.assertFalse(self.both(src, name)[1])
-        self.assertTrue(self.both(src, "STEAM_API64.DLL")[1])
+        env = common.child_env()
+        with mock.patch.object(common.subprocess, "run", side_effect=fake_run):
+            common.run_radical(EXE, root / "game", root, root / "schemas", 5, env)
+            common.run_radical(EXE, root / "game", root, root / "schemas", 5, env, steam_appid=1718460)
+        self.assertNotIn("--steam-appid", seen[0])
+        self.assertEqual(seen[1][seen[1].index("--steam-appid") + 1], "1718460")
 
 
 class HostRefusal(unittest.TestCase):
-    """radical.exe on a synthetic game folder: it must stop before loading anything (there is no GameAssembly)."""
+    """radical.exe on a synthetic game folder: store-agnostic startup, --steam-appid, --plugins and manifest checks."""
 
     @classmethod
     def setUpClass(cls):
         if not EXE.is_file():
             raise unittest.SkipTest("no build/radical.exe")
 
-    def game(self, name, steam):
+    def game(self, name, with_plugins=True):
         root = fresh(name)
-        plugins = root / "game" / "Fake_Data" / "Plugins" / "x86_64"
-        plugins.mkdir(parents=True)
-        shutil.copy2(steam, plugins / "steam_api64.dll")
-        (plugins / "Other.dll").write_bytes(b"MZ")
+        data = root / "game" / "Fake_Data"
+        data.mkdir(parents=True)
+        if with_plugins:
+            plugins = data / "Plugins" / "x86_64"
+            plugins.mkdir(parents=True)
+            (plugins / "Other.dll").write_bytes(b"MZ")
         return root
 
     def run_host(self, root, *extra):
@@ -201,39 +130,79 @@ class HostRefusal(unittest.TestCase):
                            capture_output=True, text=True, env=env, timeout=120)
         return r.returncode, r.stdout + r.stderr
 
-    def test_unsigned_installed(self):
-        root = self.game("host-unsigned", EXE)
+    def test_no_steam_api_does_not_refuse(self):
+        # A game folder with no Plugins/ and no steam_api64.dll is not refused for Steam; it proceeds to load
+        # GameAssembly.dll and writes no steam_appid.txt.
+        root = self.game("host-nosteam", with_plugins=False)
         rc, out = self.run_host(root)
-        self.assertEqual(rc, 1, out)
-        self.assertIn("refusing to run", out)
+        self.assertEqual(rc, 1, out)  # no GameAssembly.dll in the synthetic fixture
+        log = (root / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+        self.assertNotIn("steam_api64.dll", out + log)
+        self.assertIn("LoadLibrary", log)
+        self.assertFalse((root / "w" / "run" / "steam_appid.txt").exists())
 
-    def test_tampered_installed_with_valve_override(self):
-        src = valve_dll()
-        if not src:
-            self.skipTest("no Valve steam_api64.dll")
-        root = self.game("host-override", tampered(src, OUT / "tampered-for-host.dll"))
-        override = root / "plugins"
-        override.mkdir()
-        shutil.copy2(src, override / "steam_api64.dll")
-        (override / "Other.dll").write_bytes(b"MZ")
-        rc, out = self.run_host(root, "--plugins", str(override))
+    def test_steam_appid_option(self):
+        for valid in ("1", "480", "4294967295"):
+            with self.subTest(valid=valid):
+                root = self.game(f"host-appid-{valid}", with_plugins=False)
+                rc, out = self.run_host(root, "--steam-appid", valid)
+                self.assertEqual(rc, 1, out)
+                self.assertEqual((root / "w" / "run" / "steam_appid.txt").read_text(encoding="utf-8"), valid)
+        for bad in ("not-a-number", "", "0", "0000", "-1", "+480", "4294967296", "999999999999999999999", "480x"):
+            with self.subTest(bad=bad):
+                rc2, out2 = self.run_host(self.game("host-bad-appid", with_plugins=False), "--steam-appid", bad)
+                self.assertEqual(rc2, 2, out2)
+                self.assertIn("--steam-appid", out2)
+
+    def test_steam_appid_removed_when_omitted(self):
+        root = self.game("host-appid-clear", with_plugins=False)
+        appid_file = root / "w" / "run" / "steam_appid.txt"
+        rc, out = self.run_host(root, "--steam-appid", "480")
         self.assertEqual(rc, 1, out)
-        self.assertIn("refusing to run", out)
+        self.assertEqual(appid_file.read_text(encoding="utf-8"), "480")
+        # A subsequent run in the same --work without --steam-appid must remove the stale file.
+        rc2, out2 = self.run_host(root)
+        self.assertEqual(rc2, 1, out2)
+        self.assertFalse(appid_file.exists(), "stale steam_appid.txt was not removed")
+        log = (root / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("LoadLibrary", log)
+
+    def test_steam_appid_write_failure(self):
+        root = self.game("host-appid-write-fail", with_plugins=False)
+        # Pre-creating steam_appid.txt as a directory makes fopen(L"wb") fail reliably on Windows.
+        (root / "w" / "run" / "steam_appid.txt").mkdir(parents=True)
+        rc, out = self.run_host(root, "--steam-appid", "480")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("cannot write", out)
+        log = (root / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("cannot write", log)
+        self.assertNotIn("LoadLibrary", log)
+        # Omitting --steam-appid when a stale entry cannot be removed also fails explicitly.
+        rc2, out2 = self.run_host(root)
+        self.assertEqual(rc2, 1, out2)
+        self.assertIn("cannot remove stale", out2)
+        log2 = (root / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("cannot remove stale", log2)
+        self.assertNotIn("LoadLibrary", log2)
+
+    def test_check_steam_api_removed(self):
+        r = subprocess.run([str(EXE), "--check-steam-api", "steam_api64.dll"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
 
     def test_plugins_missing_folder(self):
-        root = self.game("host-typo", EXE)
+        root = self.game("host-typo")
         rc, out = self.run_host(root, "--plugins", str(root / "no-such-folder"))
         self.assertEqual(rc, 2, out)
 
     def test_plugins_lacking_game_plugins(self):
-        root = self.game("host-lacking", EXE)
+        root = self.game("host-lacking")
         (root / "plugins").mkdir()
         rc, out = self.run_host(root, "--plugins", str(root / "plugins"))
         self.assertEqual(rc, 2, out)
         self.assertIn("lacks the game's plugins", out)
 
     def test_game_assembly_without_manifest(self):
-        root = self.game("host-manifest", EXE)
+        root = self.game("host-manifest")
         data = root / "build" / "Data" / "il2cpp_data" / "Metadata"
         data.mkdir(parents=True)
         (data / "global-metadata.dat").write_bytes(b"x")
@@ -245,35 +214,24 @@ class HostRefusal(unittest.TestCase):
 
     def test_game_assembly_manifest_hashes(self):
         import hashlib
-        root = self.game("host-manifest-hash", EXE)
-        build = root / "build"
-        meta = build / "Data" / "il2cpp_data" / "Metadata"
+        root = self.game("host-manifest-hash")
+        build_dir = root / "build"
+        meta = build_dir / "Data" / "il2cpp_data" / "Metadata"
         meta.mkdir(parents=True)
         (meta / "global-metadata.dat").write_bytes(b"metadata")
-        (build / "GameAssembly.dll").write_bytes(b"MZ dll")
+        (build_dir / "GameAssembly.dll").write_bytes(b"MZ dll")
         h = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-        args = ("--game-assembly", str(build / "GameAssembly.dll"), "--il2cpp-data", str(build / "Data" / "il2cpp_data"))
-        (build / "radical-manifest.txt").write_text(f"GameAssembly.dll {h(build / 'GameAssembly.dll')}\nglobal-metadata.dat {'0' * 64}\n")
+        args = ("--game-assembly", str(build_dir / "GameAssembly.dll"), "--il2cpp-data", str(build_dir / "Data" / "il2cpp_data"))
+        (build_dir / "radical-manifest.txt").write_text(f"GameAssembly.dll {h(build_dir / 'GameAssembly.dll')}\nglobal-metadata.dat {'0' * 64}\n")
         rc, out = self.run_host(root, *args)
         self.assertEqual(rc, 2, out)
         self.assertIn("global-metadata.dat is not the one built", out)
-        (build / "radical-manifest.txt").write_text(f"GameAssembly.dll {h(build / 'GameAssembly.dll')}\n"
-                                                  f"global-metadata.dat {h(meta / 'global-metadata.dat')}\n")
+        (build_dir / "radical-manifest.txt").write_text(f"GameAssembly.dll {h(build_dir / 'GameAssembly.dll')}\n"
+                                                        f"global-metadata.dat {h(meta / 'global-metadata.dat')}\n")
         rc, out = self.run_host(root, *args)
-        self.assertEqual(rc, 1, out)  # past the manifest, stopped by the unsigned steam_api64.dll
-        self.assertIn("refusing to run", out)
-
-    def test_compare_refuses_installed_even_with_override(self):
-        src = valve_dll()
-        if not src:
-            self.skipTest("no Valve steam_api64.dll")
-        root = self.game("compare-override", tampered(src, OUT / "tampered-for-compare.dll"))
-        override = root / "plugins"
-        override.mkdir()
-        shutil.copy2(src, override / "steam_api64.dll")
-        with self.assertRaises(SystemExit) as e:
-            compare.plugins_dir(root / "game", str(override))
-        self.assertIn("refusing to run", str(e.exception))
+        self.assertEqual(rc, 1, out)  # past the manifest, stopped trying to LoadLibrary the synthetic DLL
+        log = (root / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("LoadLibrary", log)
 
 
 H1 = "A" * 40
@@ -797,8 +755,7 @@ class Provenance(unittest.TestCase):
         game_dir = self.dir / "fake-game"
         game_dir.mkdir(exist_ok=True)
         checked = self.build.Checked("v1", game_dir / "GameAssembly.dll", game_dir / "meta",
-                                     game_dir / "steam_api64.dll",
-                                     {"binary": "a" * 64, "metadata": "b" * 64, "steam_api": "c" * 64})
+                                     {"binary": "a" * 64, "metadata": "b" * 64})
         for target in (self.p.rewind_out, self.p.rewind_out / "assemblies"):
             with self.subTest(target=target):
                 a_self = type("A", (), {"arch": "x64", "config": "Release", "recovered": [],
@@ -890,7 +847,7 @@ class Options(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", str(TOOLS / "build.py"), "--api-version"], capture_output=True,
                            text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), {"pipeline": 3, "run_harness": 1, "vita_target": 6})
+        self.assertEqual(json.loads(r.stdout), {"pipeline": 4, "run_harness": 2, "vita_target": 6})
 
     def test_vita_target_options(self):
         """The vpk stage is the armv7 target's only, and armv7 builds Release only; both are refused before a pack
