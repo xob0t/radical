@@ -1199,14 +1199,15 @@ void Mixer::loader_main() {
                 load_queue_.erase(load_queue_.begin());
             } else {
                 // A prime, once nothing more urgent waits: the gap since the last read (a play's read queued meanwhile
-                // goes first), then no stream that plays below half and no read the frame waits for (each up to
-                // 100 ms, so priming still moves).
+                // goes first), then no stream that plays below half, and no read the frame waits for in progress or
+                // in the last kPrimeQuietMs (up to 500 ms in all, so priming still moves).
                 const double t0 = now_seconds();
                 if (load_cv_.wait_for(lock, std::chrono::milliseconds(kPrimeGapMs),
                                       [this] { return quit_.load() || !load_queue_.empty(); }))
                     continue;
                 lock.unlock();
-                for (int i = 0; i < 50 && (streams_low_.load(std::memory_order_relaxed) || io::foreground_reading()) &&
+                for (int i = 0; i < 250 &&
+                                (streams_low_.load(std::memory_order_relaxed) || io::foreground_recent(kPrimeQuietMs * 1e-3)) &&
                                 !quit_.load();
                      i++)
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));

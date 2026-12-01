@@ -420,12 +420,17 @@ void probe_audio() {
     {
         const bool frame_driven = std::getenv("RADICAL_AUDIO_CLOCK") && std::string(std::getenv("RADICAL_AUDIO_CLOCK")) == "frames";
         const char* prime_env = std::getenv("RADICAL_AUDIO_PRIME");
-        const bool priming = !frame_driven && !(prime_env && *prime_env == '0') && audio::mixer()->prime_stats().queued > 0;
+        const bool priming = !frame_driven && !(prime_env && *prime_env == '0');
         AudioClip* late = streaming_clip("probe preloaded clip, loaded after the engine", 0);
         late->preload_audio_data = true;
         audio::clip_loaded(late);
         for (AudioClip* c : {preloaded, late}) {
             if (c == preloaded && !preloaded_early) continue;
+            // Primes waiting since the engine's start are handed to the mixer at frames' ends (audio::end_frame).
+            for (int i = 0; i < 400 && !audio::clip_audio_read(c); i++) {
+                audio::end_frame(0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
             const bool made = audio::clip_audio_read(c);
             const std::shared_ptr<const audio::ClipAudio> data = made ? audio::clip_audio(c) : nullptr;
             const bool primed = data && settles([&] { return data->ready(); }) && data->primed();

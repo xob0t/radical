@@ -99,6 +99,8 @@ std::vector<std::string> g_trace_lines;  // the worker threads' trace lines, log
 
 std::vector<std::shared_ptr<const ClipAudio>> g_background_loads;  // loadInBackground clips loaded before the engine
 std::vector<AudioClip*> g_background_primes;  // preloadAudioData streaming clips loaded before the engine
+// Of those, the ones not yet handed to the mixer (feed_primes), the shortest last; main thread.
+std::vector<AudioClip*> g_prime_backlog;
 
 // RADICAL_AUDIO_PRIME=0 turns priming off (comparisons).
 bool priming() {
@@ -238,13 +240,15 @@ void start() {
     // loadInBackground clips loaded before the engine: the loader reads them now (frame-driven: read here).
     for (const auto& c : g_background_loads) g.mixer->load_clip(c);
     g_background_loads.clear();
-    // preloadAudioData streaming clips loaded before the engine: primed now in real-time runs (frame-driven ones
-    // read at the Play, as before, and so make nothing here).
-    if (!g.frame_driven && priming()) {
-        size_t queued = 0;
-        for (AudioClip* c : g_background_primes) queued += g.mixer->prime_clip(clip_audio(c));
-        if (queued)
-            RLOG("audio", "%zu streaming clips with preloadAudioData queued to be primed on the loader thread", queued);
+    // preloadAudioData streaming clips loaded before the engine: primed in real-time runs (frame-driven ones read at
+    // the Play, as before, and so make nothing here). Their data is made at the frames' ends, a few at a time, the
+    // shortest first (feed_primes): making 841 at once cost T2D's frame 392 53 ms on a PS Vita.
+    if (!g.frame_driven && priming() && !g_background_primes.empty()) {
+        g_prime_backlog = std::move(g_background_primes);
+        std::stable_sort(g_prime_backlog.begin(), g_prime_backlog.end(),
+                         [](const AudioClip* a, const AudioClip* b) { return a->length > b->length; });
+        RLOG("audio", "%zu streaming clips with preloadAudioData to be primed on the loader thread",
+             g_prime_backlog.size());
     }
     g_background_primes.clear();
     g.buf.resize(4096 * 2);
@@ -283,12 +287,28 @@ void start() {
          (platform::now() - t_start) * 1000);
 }
 
-// The data folder's file a StreamRef names. Main thread (the asset database).
-std::string resource_path(const std::string& stream_path) {
+// The data folder's file a StreamRef names, once per name (a game's clips share a few). Main thread (the asset
+// database).
+const std::string& resource_path(const std::string& stream_path) {
+    static std::unordered_map<std::string, std::string> paths;
+    auto it = paths.find(stream_path);
+    if (it != paths.end()) return it->second;
     const std::string name = ser::AssetDatabase::external_name(stream_path);
     std::string full = assets::db().data_dir();
     if (!full.empty() && full.back() != '/' && full.back() != '\\') full += '/';
-    return full + name;
+    return paths[stream_path] = full + name;
+}
+
+// Hands the primes waiting since the engine's start to the mixer, as many as fit in 0.5 ms of the frame (one at
+// least), the shortest first. Main thread, at each frame's end.
+void feed_primes() {
+    if (g_prime_backlog.empty() || !g.mixer) return;
+    const double end = platform::now() + 0.0005;
+    do {
+        AudioClip* c = g_prime_backlog.back();
+        g_prime_backlog.pop_back();
+        g.mixer->prime_clip(clip_audio(c));
+    } while (!g_prime_backlog.empty() && platform::now() < end);
 }
 
 // Opened once, and shared by every clip in it. Any thread.
@@ -469,6 +489,7 @@ void end_frame(double dt) {
     if (!g.mixer) return;
     if (!g.frame_driven) {
         g.mixer->collect();
+        feed_primes();
         return;
     }
     g.frame_time += dt;

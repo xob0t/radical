@@ -38,7 +38,8 @@
 // Priming (Unity's preloadAudioData; prime_clip). A clip can be read ahead of its first play, on
 // the loader thread, after everything a play is waiting for: the loader primes only when no clip is
 // queued for a play, no stream that plays is below half, and no read the frame waits for is in
-// progress (core/foreground_io.h), with kPrimeGapMs between two primes so other reads get the disk.
+// progress or ended in the last kPrimeQuietMs (core/foreground_io.h: a scene's first frames read
+// pages in bursts), with kPrimeGapMs between two primes so other reads get the disk.
 // The queue is the shortest clips first (by their declared length): sound effects, whose delay to
 // the first sample is heard, before music. A primed streaming clip keeps its header, and of its start
 // what a stream's first part needs (ClipAudio::read, prime_frames) within the primes' share of the
@@ -248,6 +249,7 @@ public:
     };
     PrimeStats prime_stats();
     static constexpr int kPrimeGapMs = 4;
+    static constexpr int kPrimeQuietMs = 50;
 
     // Called after each stream is opened and each clip read by the loader, on the thread that did it
     // (tracing). Set before any play.
