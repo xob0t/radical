@@ -1077,6 +1077,115 @@ int main() {
         pl.stop();
         for (const char* n : names) DeleteFileA((g_dir + "\\" + n).c_str());
     }
+    // Finding 3: room_for must NOT free pooled buffers or drop older triggers' prepared pages when
+    // enough room still cannot be made. Because room_for runs as the condition-variable wait
+    // predicate, mutating before returning false destroyed valid pages on every wakeup.
+    {
+        const size_t k8 = 8 * 1024, k16 = 16 * 1024, k24 = 24 * 1024, k32 = 32 * 1024, kCap = 48 * 1024;
+        const char* names[4] = {"rf16.bin", "rf24.bin", "rf8.bin", "rf32.bin"};
+        const size_t sizes[4] = {k16, k24, k8, k32};
+        std::vector<PreloadPage> t(4);
+        for (int i = 0; i < 4; i++) {
+            const std::vector<uint8_t> b = page_bytes(70 + i, sizes[i]);
+            write_page(names[i], b);
+            t[size_t(i)].file = names[i];
+            t[size_t(i)].bytes = t[size_t(i)].stored = uint32_t(sizes[i]);
+            sha256(b.data(), b.size(), t[size_t(i)].sha256);
+        }
+        Preloader pl(folder, t, kCap);
+        pl.start();
+        // Page 0 (16 KiB, serial 1) prepared; Page 1 (24 KiB, serial 2) prepared;
+        // Page 2 (8 KiB) prepared, taken and returned so its 8 KiB buffer sits in the pool.
+        pl.enqueue(0, 1);
+        pl.enqueue(1, 2);
+        pl.enqueue(2, 2);
+        expect(eventually([&] { return pl.counters().prepared == 3; }), "room_for: three initial pages prepared");
+        Prepared out;
+        expect(pl.take(2, out) == Preloader::Take::Prepared, "room_for: 8 KiB page taken");
+        out.reset();
+        expect(pl.counters().pooled == k8 && pl.counters().held == kCap, "room_for: 8 KiB buffer pooled, cap full (48 KiB)");
+        // Now enqueue Page 3 (32 KiB) for trigger 2: Page 1 (24 KiB, serial 2) cannot be dropped for
+        // trigger 2, so even freeing the 8 KiB pool + dropping Page 0 (16 KiB) leaves 24 + 32 > 48!
+        expect(pl.enqueue(3, 2), "room_for: 32 KiB page queued for trigger 2");
+        // Trigger extra wakeups to be sure repeated wait-predicate evaluations don't evict either.
+        pl.begin_main_read(0);
+        pl.end_main_read();
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        const Preloader::Counters c = pl.counters();
+        expect(pl.pending(0) && pl.pending(1) && c.pooled == k8 && c.replaced == 0 && c.wasted == 0 && c.prepared == 3,
+               "room_for: returns false without freeing pooled buffers or dropping older triggers' pages (" +
+                   std::to_string(c.pooled) + " pooled, " + std::to_string(c.replaced) + " replaced, " +
+                   std::to_string(c.wasted) + " wasted)");
+        // Once Page 1 is taken and returned, room CAN be made (pool 8 + pool 24 + drop 16? No, 8 + 24 = 32 >= 32!)
+        expect(pl.take(1, out) == Preloader::Take::Prepared, "room_for: trigger 2's 24 KiB page taken");
+        out.reset();
+        expect(eventually([&] { return pl.counters().prepared == 4; }) && pl.pending(0),
+               "room_for: once the 24 KiB buffer is free, 32 KiB fits by freeing the pool while keeping Page 0");
+        pl.stop();
+        for (const char* n : names) DeleteFileA((g_dir + "\\" + n).c_str());
+    }
+    // Finding 4: Batch claims a whole group under one lock and notifies once at the end, so the
+    // worker cannot wake between two pages of a group and evict a shared page whose serial hasn't
+    // been raised yet.
+    {
+        Preloader pl(folder, table(kPage), kPage);  // room for 1 page at a time
+        pl.start();
+        // Page 2 is already prepared under an older trigger (serial 1).
+        pl.enqueue(2, 1);
+        expect(eventually([&] { return pl.counters().prepared == 1; }), "batch claim: shared page 2 prepared under serial 1");
+        // Group {1, 2} claimed for serial 2 in one Batch: even with a pause between page 1 and page 2,
+        // the worker cannot wake and drop page 2 before page 2's serial becomes 2.
+        Preloader::Enqueued e1, e2;
+        {
+            Preloader::Batch batch(pl);
+            e1 = batch.claim(1, 2, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            e2 = batch.claim(2, 2, true);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        uint64_t s2 = 0;
+        const Preloader::Counters c = pl.counters();
+        expect(e1 == Preloader::Enqueued::Queued && e2 == Preloader::Enqueued::Adopted && pl.pending(2, &s2) && s2 == 2 &&
+                   c.replaced == 0 && c.wasted == 0,
+               "batch claim: shared page 2 is adopted to serial 2 without being evicted by the worker (" +
+                   std::to_string(c.replaced) + " replaced, " + std::to_string(c.adopted) + " adopted)");
+        Prepared out;
+        expect(pl.take(2, out) == Preloader::Take::Prepared && taken(out) == page_bytes(2, kPage),
+               "batch claim: shared page 2 is still ready to hand out");
+        out.reset();
+        expect(eventually([&] { return pl.counters().prepared == 2; }) && pl.take(1, out) == Preloader::Take::Prepared,
+               "batch claim: page 1 is then prepared once page 2 is taken");
+        out.reset();
+        pl.stop();
+    }
+    // Finding 6: overflow-free budget sums near SIZE_MAX (reproduces 32-bit 4095 MiB wrap on 64-bit PC).
+    {
+        const uint64_t MiB = uint64_t(1) << 20;
+        expect(!fits_budget(4095 * MiB, 4080 * MiB, 32 * MiB), "fits_budget: 4080 MiB + 32 MiB > 4095 MiB (no 32-bit wrap)");
+        expect(fits_budget(4095 * MiB, 4063 * MiB, 32 * MiB), "fits_budget: 4063 MiB + 32 MiB == 4095 MiB");
+        expect(!fits_budget(UINT64_MAX - 10, UINT64_MAX - 5, 10), "fits_budget: near UINT64_MAX does not wrap");
+        expect(!fits_budget(UINT64_MAX - 10, 100, UINT64_MAX - 50, 100), "fits_budget(3): near UINT64_MAX does not wrap");
+
+        const size_t huge_cap = SIZE_MAX - kPage / 2;
+        const size_t huge_main = SIZE_MAX - kPage / 4;  // kPage + huge_main wraps around SIZE_MAX!
+        Preloader pl(folder, table(kPage), huge_cap);
+        pl.start();
+        pl.enqueue(0, 1);
+        expect(eventually([&] { return pl.counters().prepared == 1; }), "overflow: page 0 prepared under huge cap");
+        // On the old code, c_.held + main_held_ wrapped past SIZE_MAX to ~3/4 kPage <= huge_cap,
+        // dropping nothing and letting the worker keep reading during huge_main!
+        pl.begin_main_read(huge_main);
+        expect(!pl.pending(0) && pl.counters().main_dropped == 1,
+               "overflow: begin_main_read drops prepared page instead of wrapping c_.held + main_held_");
+        expect(pl.enqueue(1, 2), "overflow: page 1 queued while huge main read is active");
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        expect(pl.counters().prepared == 1 && pl.pending(1),
+               "overflow: room_for holds page 1 while huge main read is active (no wrap)");
+        pl.end_main_read();
+        expect(eventually([&] { return pl.counters().prepared == 2; }),
+               "overflow: page 1 is prepared once the main read ends");
+        pl.stop();
+    }
     // Stopping with work queued and a page being read.
     {
         auto pl = std::make_unique<Preloader>(folder, table(kPage), 8 * kPage);

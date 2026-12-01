@@ -249,12 +249,12 @@ public:
     // The fence after which a texture destroyed now has given its memory back: once the GPU is
     // done with what has used it.
     // Unbinds `t` wherever the device still has it bound, so destroying it frees it.
-    virtual uint64_t release_fence(Texture* t) { return insert_fence(); }
+    virtual uint64_t release_fence(Texture*) { return insert_fence(); }
     // The fence of the last submitted or pending work that used `t` (0: none, or not tracked).
-    virtual uint64_t texture_fence(const Texture* t) { return 0; }
+    virtual uint64_t texture_fence(const Texture*) { return 0; }
     // Whether wait_fence(fence) can finish without breaking the work in progress (sceGxm: not for
     // the scene in progress, whose depth would be lost).
-    virtual bool fence_waitable(uint64_t fence) { return true; }
+    virtual bool fence_waitable(uint64_t) { return true; }
     // The device memory a texture with this description takes, as the backend allocates it (row
     // padding and allocation granules included), and what an existing texture took.
     virtual size_t texture_memory_for(const TextureDesc& d) { return image_size(d.format, d.width, d.height); }
@@ -262,7 +262,7 @@ public:
     // The largest texture side create_texture accepts (D3D11: 16384; sceGxm: 4096).
     virtual int max_texture_side() const { return 16384; }
     // Whether `t` is bound to a texture slot now (for the probes).
-    virtual bool texture_bound(const Texture* t) { return false; }
+    virtual bool texture_bound(const Texture*) { return false; }
     // A platform program blob (DXBC for D3D11, GXP for sceGxm) and the names behind its slots
     // (may be null for programs that bind nothing by name). Null if the device rejects it.
     virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size,

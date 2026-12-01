@@ -83,6 +83,7 @@
 #include "player/player.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -90,6 +91,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <lz4.h>
@@ -2043,6 +2045,36 @@ void case_named(const std::string& root) {
         tp::close();
         const int closed = on_thread("scene:0", tp::PreloadPriority::kNow);
         check(closed == -1, "named: with the pack closed, a request from another thread is -1");
+    }
+    // Finding 7b: keep_request moves an upgraded group to the back of the request queue, so
+    // Preload(A, later), Preload(B, now), Preload(A, now) gives A a newer serial than B.
+    {
+        tp::OpenOptions o;
+        // Exact size of one scene's 3 pages (32x32 + 16x16 + 16x16 RGBA8 = 6144 bytes on PC; on
+        // Vita RGBA8 is also 6144 because synthetic pages are RGBA8): only the highest-serial scene fits.
+        o.preload_bytes = (32 * 32 + 16 * 16 + 16 * 16) * 4;
+        if (tp::open(dir + "/manifest.bin", tp::kNoBudget, o)) {
+            Owned own;
+            check(tp::request_preload("scene:0", tp::PreloadPriority::kLater) == 1 &&
+                      tp::request_preload("scene:1", tp::PreloadPriority::kNow) == 1 &&
+                      tp::request_preload("scene:0", tp::PreloadPriority::kNow) == 1,
+                  "named: Preload(scene:0, later), Preload(scene:1, now), Preload(scene:0, now) all kept");
+            tp::trim();  // applies requests in order; worker prepares the highest-serial scene's 3 pages
+            const auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (tp::snapshot().preloaded < 3 && std::chrono::steady_clock::now() < t_end)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            const tp::Snapshot before = tp::snapshot();
+            bool all = true;
+            for (int f : {4, 2, 0}) all = draw_frame(own, 0, f, "scene:0 upgraded after scene:1") && all;
+            const tp::Snapshot after = tp::snapshot();
+            check(all && before.preloaded == 3 && after.preload_hits == 3 && after.main_loads == 0,
+                  "named: upgrading scene:0 after scene:1 gave scene:0 the newer serial (3 hits, 0 main loads; got " +
+                      z(after.preload_hits) + " hits, " + z(after.main_loads) + " main loads)");
+            tp::log_run_end();
+        } else {
+            check(false, "named: the pack opens for upgrade-ordering check");
+        }
     }
     tp::close();
 }
