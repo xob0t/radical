@@ -6,12 +6,17 @@
 // (tests/core/frame_record_test.cpp) runs it on its own.
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
+
+#include "core/native_thread.h"
 
 namespace radical::player {
 
@@ -20,6 +25,8 @@ public:
     struct Options {
         size_t chunk_rows = 120;     // rows a chunk: written and flushed together (2 s at 60 fps)
         size_t max_rows = 1000000;   // rows the record holds at most (about 4.6 hours at 60 fps)
+        bool async = false;          // offload chunk fwrite/fflush onto a writer thread (keeps game frames off disk)
+        size_t max_queued_chunks = 16;  // cap queued chunks when async so a stalled disk cannot grow memory unboundedly
     };
     // Where the bytes go: false on a write error. The default sink is the file open() opened.
     using Sink = std::function<bool(const char* data, size_t size)>;
@@ -57,8 +64,14 @@ public:
     size_t columns() const { return columns_; }
 
 private:
+    struct Chunk {
+        std::string bytes;
+        size_t rows = 0;
+    };
     bool write(const std::string& bytes);
     bool flush_chunk();
+    void writer_loop();
+    void stop_writer();
 
     std::FILE* file_ = nullptr;
     Sink sink_;
@@ -66,6 +79,15 @@ private:
     Options options_;
     size_t columns_ = 0, buffered_ = 0, written_ = 0, dropped_ = 0;
     bool open_ = false, truncated_ = false, failed_ = false;
+    bool async_active_ = false;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Chunk> queue_;
+    bool stop_ = false;
+    bool writer_failed_ = false;
+    std::string writer_error_;
+    size_t writer_written_ = 0, writer_dropped_ = 0;
+    platform::NativeThread writer_;
 };
 
 }  // namespace radical::player
