@@ -26,7 +26,7 @@ using Repairs;
 //       The same check on a file written elsewhere (build.py: a pack's replacement); deletes it on a failure.
 //   RecoveredRepairs refs <dll> <assembly name> [<out.tsv>] [--native <prefix>]...
 //       Where the assembly names the other one (AssemblyRefs.cs).
-//   RecoveredRepairs bind <dll> <assembly name> <dir>
+//   RecoveredRepairs bind <dll> <assembly name> <dir> [--search <dir>]...
 //       Whether the dll's references into that assembly all resolve against the one in <dir> (Bind.cs).
 //   RecoveredRepairs closure <dir> <assembly name>...
 //       The named assemblies of the folder and what they reference, transitively (build.py --rewind-output).
@@ -166,11 +166,11 @@ static class RecoveredRepairs
     const string Usage = "usage: RecoveredRepairs apply <assembly name> <in.dll> <out.dll> [<gate list>] [--rules <prefix>|*|-] " +
         "[--rules-except <prefix>] [--pass <class>] [--forbid <assembly>] [--forbid-native <prefix>] | pass <class> <in.dll> <out.dll> " +
         "[--forbid ...] [--forbid-native ...] | check <dll> [--forbid ...] [--forbid-native ...] | gaps <dll> <out.txt> | refs <dll> <assembly name> [<out.tsv>] [--native <prefix>] | " +
-        "bind <dll> <assembly name> <dir> | closure <dir> <assembly name>... | gate <assembly name> <in.dll> <out.dll> <gate list>";
+        "bind <dll> <assembly name> <dir> [--search <dir>]... | closure <dir> <assembly name>... | gate <assembly name> <in.dll> <out.dll> <gate list>";
 
     static int Main(string[] argv)
     {
-        var a = new Args(argv, "rules", "rules-except", "pass", "forbid", "forbid-native", "native");
+        var a = new Args(argv, "rules", "rules-except", "pass", "forbid", "forbid-native", "native", "search");
         if (a.Error != null) { Console.WriteLine(a.Error); Console.WriteLine(Usage); return 2; }
         string[] args = a.Positional.ToArray();
         string[] forbid = a.All("forbid");
@@ -214,7 +214,7 @@ static class RecoveredRepairs
             if (args.Length == 4) AssemblyRefs.Write(r, args[3]);
             return 0;
         }
-        if (args.Length == 4 && args[0] == "bind") return Bind.Run(args[1], args[2], args[3]);
+        if (args.Length == 4 && args[0] == "bind") return Bind.Run(args[1], args[2], args[3], a.All("search"));
         if (args.Length == 2 && args[0] == "check")
         {
             if (forbid.Length == 0 && forbidNative.Length == 0) { Console.WriteLine("check: give --forbid or --forbid-native"); return 2; }

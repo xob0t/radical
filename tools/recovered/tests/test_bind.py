@@ -424,6 +424,55 @@ class BindCheck(unittest.TestCase):
         self.assertIn("UNRESOLVED field System.Single L.Control::lowerDeadZone", r2.stdout)
         self.assertIn("MissingProtBase", r2.stdout)
 
+    def test_fallback_search_dir_catches_intermediate_interface_break(self):
+        """Lib/Mid/Game with L.IT::B(): when an intermediate assembly (Mid) lives in a fallback search folder
+        (such as rewind/assemblies or Unity's managed dirs) rather than Game's folder, --search resolves Mid and
+        catches concrete Game types that fail to implement a new abstract method on L.IT — while still pinning
+        Lib to the replacement folder even if an older Lib.dll also sits in the fallback folder."""
+        d = self.dir / "fallback-mid"
+        for sub in ("orig", "mid", "game", "repl"):
+            (d / sub).mkdir(parents=True)
+        (d / "Lib.cs").write_text(
+            "namespace L {\n"
+            "  public interface IT {\n"
+            "    void A();\n"
+            "#if BREAK\n"
+            "    void B();\n"
+            "#endif\n"
+            "  }\n"
+            "}\n", encoding="utf-8")
+        (d / "Mid.cs").write_text(
+            "namespace M {\n"
+            "  public abstract class MidBase : L.IT { public void A() {} }\n"
+            "  public interface IMid : L.IT {}\n"
+            "}\n", encoding="utf-8")
+        (d / "Game.cs").write_text(
+            "namespace G {\n"
+            "  public class ImplBase : M.MidBase {}\n"
+            "  public class ImplIface : M.IMid { public void A() {} }\n"
+            "}\n", encoding="utf-8")
+        self.csc(d / "orig" / "Lib.dll", d / "Lib.cs")
+        self.csc(d / "repl" / "Lib.dll", d / "Lib.cs", "-define:BREAK")
+        self.csc(d / "mid" / "Mid.dll", d / "Mid.cs", f"-r:{d / 'orig' / 'Lib.dll'}")
+        # Plant the original Lib.dll inside mid/ (like rewind/assemblies holds the original replaced DLL):
+        # PinnedResolver must still bind Lib to repl/Lib.dll, never mid/Lib.dll.
+        shutil.copy2(d / "orig" / "Lib.dll", d / "mid" / "Lib.dll")
+        self.csc(d / "game" / "Game.dll", d / "Game.cs",
+                 f"-r:{d / 'orig' / 'Lib.dll'}", f"-r:{d / 'mid' / 'Mid.dll'}")
+
+        # With --search mid against repl/Lib.dll: catches BOTH missing L.IT::B implementations.
+        r = subprocess.run([str(self.exe), "bind", str(d / "game" / "Game.dll"), "Lib", str(d / "repl"),
+                            "--search", str(d / "mid")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("UNRESOLVED interface L.IT::B not implemented by G.ImplBase", r.stdout)
+        self.assertIn("UNRESOLVED interface L.IT::B not implemented by G.ImplIface", r.stdout)
+
+        # With --search mid against orig/Lib.dll (no B()): binds cleanly.
+        r_ok = subprocess.run([str(self.exe), "bind", str(d / "game" / "Game.dll"), "Lib", str(d / "orig"),
+                               "--search", str(d / "mid")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn("0 unresolved", r_ok.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

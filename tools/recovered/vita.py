@@ -94,6 +94,17 @@ OPT = re.compile(r"-[A-Za-z0-9_=.,+-]+( -[A-Za-z0-9_=.,+-]+)*")
 CMAKE_DEF = re.compile(r"-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?=[A-Za-z0-9_=.,:/+-]*")
 LOCK_WAIT = 3600
 LOCK_LOST_RC = 42
+LOCK_BUSY_RC = 75
+SSH_OPTS = (
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=20",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=3",
+)
+SSH_SHORT_TIMEOUT = 60
+SSH_TRANSFER_TIMEOUT = 600
+SSH_CLEANUP_TIMEOUT = 30
+SSH_BUILD_TIMEOUT = None
 ARTIFACT_SHA_PREFIX = "RADICAL_ARTIFACT_SHA256 "
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 ARTIFACTS = (
@@ -113,13 +124,68 @@ def log(msg):
     print(msg, flush=True)
 
 
-def ssh(host, command, stdin=None, capture=True, check=True):
-    r = subprocess.run(["ssh", host, command], input=stdin, capture_output=capture)
+def _run_remote(cmd, desc, stdin=None, capture=True, timeout=SSH_SHORT_TIMEOUT):
+    kw = {"timeout": timeout}
+    if stdin is None:
+        kw["stdin"] = subprocess.DEVNULL
+    else:
+        kw["input"] = stdin
+    if capture == "stdout":
+        kw["stdout"] = subprocess.PIPE
+    elif capture:
+        kw["capture_output"] = True
+    try:
+        return subprocess.run(cmd, **kw)
+    except subprocess.TimeoutExpired:
+        raise Failed(f"{desc}: timed out after {timeout} s")
+
+
+def ssh_cmd(host, command, has_stdin=False):
+    return ["ssh", *SSH_OPTS, *([] if has_stdin else ["-n"]), host, command]
+
+
+def ssh_run(host, command, stdin=None, capture=True, timeout=SSH_SHORT_TIMEOUT):
+    cmd = ssh_cmd(host, command, has_stdin=stdin is not None)
+    short = f"{command[:120]}{' ...' if len(command) > 120 else ''}"
+    return _run_remote(cmd, f"ssh {host}: {short}", stdin=stdin, capture=capture, timeout=timeout)
+
+
+def ssh(host, command, stdin=None, capture=True, check=True, timeout=SSH_SHORT_TIMEOUT):
+    r = ssh_run(host, command, stdin=stdin, capture=capture, timeout=timeout)
     if check and r.returncode != 0:
         err = (r.stderr or b"").decode("utf-8", "replace").strip()
         raise Failed(f"ssh {host}: exit {r.returncode}: {command[:120]}{' ...' if len(command) > 120 else ''}"
                      + (f"\n{err}" if err else ""))
     return (r.stdout or b"").decode("utf-8", "replace") if capture else ""
+
+
+def scp(host, remote_path, dst, timeout=SSH_TRANSFER_TIMEOUT):
+    cmd = ["scp", "-q", *SSH_OPTS, f"{host}:{remote_path}", str(dst)]
+    return _run_remote(cmd, f"scp {host}:{remote_path}", capture=True, timeout=timeout)
+
+
+def swap_dir(staging, target):
+    """Replaces target directory with sibling staging directory as one unit. If target exists, moves it aside to a
+    sibling backup first and restores it if moving staging into place fails, so target is never left missing or
+    holding a mix of old and new files."""
+    staging = Path(staging)
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup = None
+    if target.exists():
+        backup = target.parent / f".{target.name}.old-{secrets.token_hex(6)}"
+        os.replace(target, backup)
+    try:
+        os.replace(staging, target)
+    except BaseException:
+        if backup is not None and backup.exists() and not target.exists():
+            try:
+                os.replace(backup, target)
+            except OSError:
+                pass
+        raise
+    if backup is not None and backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 def sha256(path):
@@ -184,12 +250,17 @@ def files_of(root, parts):
     return out
 
 
-def package_files(package):
+def package_files(package, ignore=()):
     """The package's files that go to the build host: exactly those its provenance record (the package stage's) lists
     under PACKAGE_PARTS, each a regular file inside the package with the recorded SHA-256. Any other file in the
-    package (but the record itself and the vpk stage's vpk/) is refused: it is not the stage's output. Returns
-    ([(path, name)], a digest of their names and hashes)."""
+    package (but the record itself, the vpk stage's vpk/, and any explicit top-level staging dir in `ignore`) is
+    refused: it is not the stage's output. Returns ([(path, name)], a digest of their names and hashes)."""
     package = Path(package).resolve()
+    ignore_names = {"vpk"}
+    for ig in ignore:
+        ig_p = Path(ig).resolve()
+        if ig_p.parent == package:
+            ignore_names.add(ig_p.name)
     try:
         rec = json.loads((package / PROVENANCE).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -228,7 +299,7 @@ def package_files(package):
     for d, dirs, files in os.walk(package):
         rel_d = Path(d).relative_to(package).as_posix()
         if rel_d == ".":
-            dirs[:] = [n for n in dirs if n != "vpk"]
+            dirs[:] = [n for n in dirs if n not in ignore_names]
         for n in files:
             rel = n if rel_d == "." else f"{rel_d}/{n}"
             if rel != PROVENANCE and rel not in listed:
@@ -297,8 +368,14 @@ def package_snapshot(package):
 
 
 class _Lock:
-    def __init__(self, owner_path, token, proc):
+    def __init__(self, owner_path, token, proc, lock_path=None):
         self.owner_path = owner_path
+        if lock_path is not None:
+            self.lock_path = lock_path
+        elif owner_path.endswith(".owner"):
+            self.lock_path = owner_path[:-len(".owner")] + ".lock"
+        else:
+            self.lock_path = None
         self.token = token
         self.proc = proc
 
@@ -307,21 +384,29 @@ class _Lock:
             raise Failed("remote lock ssh session ended unexpectedly")
 
 
-def lock_check_sh(lock, owner_path=None):
-    """Shell snippet that aborts with LOCK_LOST_RC if the remote lock owner token no longer matches."""
+def lock_check_sh(lock, owner_path=None, lock_path=None):
+    """Shell snippet that aborts with LOCK_LOST_RC if the remote flock is not held or the owner token no longer
+    matches."""
     if lock is None:
         return ""
     path = lock.owner_path if owner_path is None else owner_path
-    return (f"[ \"$(cat {shlex.quote(path)} 2>/dev/null || true)\" = "
+    lpath = lock.lock_path if lock_path is None else lock_path
+    flock_check = ""
+    if lpath:
+        lq = shlex.quote(lpath)
+        flock_check = (f"( rc=0; [ -f {lq} ] && flock -E {LOCK_BUSY_RC} -n {lq} true || rc=$?; "
+                       f"[ \"$rc\" -eq {LOCK_BUSY_RC} ] ) && ")
+    return (f"{flock_check}[ \"$(cat {shlex.quote(path)} 2>/dev/null || true)\" = "
             f"{shlex.quote(lock.token)} ] || {{ echo 'lock ownership lost' >&2; exit {LOCK_LOST_RC}; }}; ")
 
 
 def verify_remote_lock(host, lock):
-    """Verifies the lock ssh session is still alive and the remote owner token still matches this build."""
+    """Verifies the lock ssh session is still alive, the remote flock is held, and the remote owner token still
+    matches this build."""
     if lock is None:
         return
     lock.check_alive()
-    got = ssh(host, f"cat {shlex.quote(lock.owner_path)} 2>/dev/null || true").strip()
+    got = ssh(host, f"set -e; {lock_check_sh(lock)}cat {shlex.quote(lock.owner_path)} 2>/dev/null || true").strip()
     if got != lock.token:
         raise Failed("remote lock ownership lost")
 
@@ -362,7 +447,7 @@ def remote_lock(host, name, wait=LOCK_WAIT):
                f"sh -c {shlex.quote(helper)} _ {shlex.quote(token)} {shlex.quote(owner_path)}")
     log(f"taking {host}:{path}")
     t = time.time()
-    proc = subprocess.Popen(["ssh", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", host, command],
+    proc = subprocess.Popen(ssh_cmd(host, command, has_stdin=True),
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     if proc.stdout.readline().strip() != b"LOCKED":
         proc.kill()
@@ -371,7 +456,7 @@ def remote_lock(host, name, wait=LOCK_WAIT):
     if time.time() - t > 5:
         log(f"  waited {time.time() - t:.0f} s for it")
     try:
-        yield _Lock(owner_path, token, proc)
+        yield _Lock(owner_path, token, proc, lock_path=path)
     finally:
         try:
             proc.stdin.close()
@@ -447,7 +532,7 @@ def send(host, files, remote_dir, digest=None, require_digest=False, lock=None):
            f"{lock_check}"
            f"if [ -e {q} ]; then mv -T {q} {old_q}; fi; "
            f"mv -T {tmp_q} {q}; rm -rf {old_q}")
-    ssh(host, cmd, stdin=data)
+    ssh(host, cmd, stdin=data, timeout=SSH_TRANSFER_TIMEOUT)
     if lock is not None:
         lock.check_alive()
     log(f"  {len(data) / 2**20:.1f} MiB compressed, {time.time() - t:.0f} s")
@@ -479,19 +564,28 @@ def publish_unity(host, files, remote_base=REMOTE, digest=None):
            f"printf '%s\\n' {actual_digest} > {tmp}/{mq}; "
            f"chmod -R a-w {tmp}; "
            f"mv -T {tmp} {q} 2>/dev/null || {{ chmod -R u+w {tmp}; rm -rf {tmp}; }}")
-    ssh(host, cmd, stdin=data)
+    ssh(host, cmd, stdin=data, timeout=SSH_TRANSFER_TIMEOUT)
     have = ssh(host, f"cat {q}/{mq} 2>/dev/null || true").strip()
     if have != actual_digest:
         raise Failed(f"{host}:{remote_dir} holds another copy ({DIGEST_MARKER} {have or 'missing'}); remove it")
     return True, actual_digest, remote_dir
 
 
-def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None):
-    """Builds the package into <out>/radical_vita_game.vpk. Returns what it was built from: radical_sources,
-    libil2cpp, package (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt and
-    gc_time_slice_ms. Raises Failed."""
+def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
+          fail_out=None):
+    """Builds the package into <out>/radical_vita_game.vpk. Stages downloaded artifacts into a sibling directory and
+    swaps it into <out> as one unit; failed builds write their logs to <fail_out> (default: sibling <out>-failed, or
+    outside <package> when <out> sits directly inside <package>) without modifying <out>. Returns what it was built
+    from: radical_sources, libil2cpp, package (content digest), package_record (provenance.json SHA-256), title_id,
+    heap_mb, opt and gc_time_slice_ms. Raises Failed."""
     package = Path(package).resolve()
     out = Path(out).resolve()
+    if fail_out is not None:
+        fail_dir = Path(fail_out).resolve()
+    elif out.parent == package:
+        fail_dir = package.parent / f"{out.name}-failed"
+    else:
+        fail_dir = out.parent / f"{out.name}-failed"
     eff = settings(heap_mb, opt, gc_time_slice_ms)
     for d in extra:
         if not CMAKE_DEF.fullmatch(d):
@@ -517,12 +611,35 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
                 lock.check_alive()
             lock_check = lock_check_sh(lock)
             # Remove any container still running for an earlier holder of the lock (whose ssh was cut) and any
-            # leftover per-build staging dirs before replacing src/ or pkg/, checking lock ownership before each
-            # action. Avoid piping docker ps into xargs, which would mask docker ps failures.
+            # leftover per-build staging dirs whose owner isn't live before replacing src/ or pkg/, checking lock
+            # ownership before each action. Avoid piping docker ps into xargs (which would mask docker ps failures)
+            # and never run a bare `rm -rf out-*` glob outside the flock.
+            game_q = shlex.quote(game)
+            if lock is not None:
+                own_q = shlex.quote(lock.owner_path)
+                tok_q = shlex.quote(lock.token)
+                out_sweep = (
+                    f"for d in {game_q}/out-*; do "
+                    f"[ -e \"$d\" ] || continue; "
+                    f"base=$(basename \"$d\"); "
+                    f"if [ \"$base\" = \"out-\"{tok_q} ]; then continue; fi; "
+                    f"{lock_check}"
+                    f"cur=$(cat {own_q} 2>/dev/null || true); "
+                    f"if [ \"$base\" = \"out-$cur\" ]; then continue; fi; "
+                    f"rm -rf -- \"$d\"; "
+                    f"done"
+                )
+            else:
+                out_sweep = (
+                    f"for d in {game_q}/out-*; do "
+                    f"[ -e \"$d\" ] || continue; "
+                    f"rm -rf -- \"$d\"; "
+                    f"done"
+                )
             ssh(host, f"set -e; {lock_check}"
                       f"ids=$(docker ps -aq --filter label={shlex.quote(label)}); "
                       f"if [ -n \"$ids\" ]; then {lock_check}docker rm -f $ids >/dev/null; fi; "
-                      f"{lock_check}rm -rf {shlex.quote(game)}/out-*")
+                      f"{out_sweep}")
             unity_list = unity_files(unity)
             _, u_digest, unity_remote = publish_unity(host, unity_list)
             if lock is not None:
@@ -535,12 +652,17 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
             stage_rel = f"out-{build_id}"
             stage_remote = f"{game}/{stage_rel}"
             container_owner = None
+            container_lock = None
             if lock is not None:
                 if lock.owner_path.startswith(REMOTE + "/"):
                     container_owner = "/w/" + lock.owner_path[len(REMOTE) + 1:]
                 else:
                     container_owner = lock.owner_path
-            c_lock_check = lock_check_sh(lock, container_owner)
+                if lock.lock_path and lock.lock_path.startswith(REMOTE + "/"):
+                    container_lock = "/w/" + lock.lock_path[len(REMOTE) + 1:]
+                else:
+                    container_lock = lock.lock_path
+            c_lock_check = lock_check_sh(lock, container_owner, container_lock)
             mq = shlex.quote(DIGEST_MARKER)
             c_inputs_check = (
                 f"[ \"$(cat src/{mq} 2>/dev/null || true)\" = {shlex.quote(src_digest)} ] "
@@ -614,12 +736,11 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
             t = time.time()
             r = None
             tmp_out = None
-            out_existed = out.exists()
             fetched = []
             try:
-                r = subprocess.run(["ssh", host, f"docker run --rm --name {shlex.quote(name)} --label {shlex.quote(label)} "
-                                                 f"-v {REMOTE}:/w {IMAGE} bash -c {shlex.quote(script)}"],
-                                   stdout=subprocess.PIPE)
+                r = ssh_run(host, f"docker run --rm --name {shlex.quote(name)} --label {shlex.quote(label)} "
+                                  f"-v {REMOTE}:/w {IMAGE} bash -c {shlex.quote(script)}",
+                            capture="stdout", timeout=SSH_BUILD_TIMEOUT)
                 raw_out = getattr(r, "stdout", b"") or b""
                 if isinstance(raw_out, bytes):
                     raw_out = raw_out.decode("utf-8", "replace")
@@ -640,12 +761,13 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
                     want_files = [local for _, local in ARTIFACTS if local.endswith(".log") and local in expected_hashes]
 
                 if want_files:
-                    out.mkdir(parents=True, exist_ok=True)
-                    tmp_out = out / f".fetch-{secrets.token_hex(6)}"
+                    dest_dir = out if r.returncode == 0 else fail_dir
+                    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_out = dest_dir.parent / f".{dest_dir.name}.tmp-{secrets.token_hex(6)}"
                     tmp_out.mkdir()
                     for local in want_files:
                         dst = tmp_out / local
-                        scp_r = subprocess.run(["scp", "-q", f"{host}:{stage_remote}/{local}", str(dst)])
+                        scp_r = scp(host, f"{stage_remote}/{local}", dst, timeout=SSH_TRANSFER_TIMEOUT)
                         if scp_r.returncode != 0 or not dst.is_file():
                             if r.returncode == 0:
                                 raise Failed(f"failed to download {local} from {host}:{stage_remote}")
@@ -656,34 +778,31 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
                                          f"{expected_hashes[local]}")
                         fetched.append(local)
                     verify_remote_lock(host, lock)
-                    for local in fetched:
-                        os.replace(tmp_out / local, out / local)
                     if r.returncode == 0:
-                        for _, local in ARTIFACTS:
-                            if local not in fetched and (out / local).exists():
-                                (out / local).unlink()
+                        if not (tmp_out / "radical_vita_game.vpk").is_file():
+                            raise Failed(f"no VPK came back from {host}")
+                        swap_dir(tmp_out, out)
+                    elif fetched:
+                        swap_dir(tmp_out, fail_dir)
             finally:
                 if tmp_out is not None and tmp_out.exists():
                     shutil.rmtree(tmp_out, ignore_errors=True)
-                if not out_existed and out.is_dir():
-                    try:
-                        out.rmdir()
-                    except OSError:
-                        pass
                 if r is None or r.returncode != 0:
                     try:
-                        subprocess.run(["ssh", host, f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true"],
-                                       capture_output=True, timeout=30)
+                        ssh_run(host, f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true",
+                                timeout=SSH_CLEANUP_TIMEOUT)
                     except Exception:
                         pass
                 try:
-                    subprocess.run(["ssh", host, f"rm -rf {shlex.quote(stage_remote)} >/dev/null 2>&1 || true"],
-                                   capture_output=True, timeout=30)
+                    ssh_run(host, f"rm -rf {shlex.quote(stage_remote)} >/dev/null 2>&1 || true",
+                            timeout=SSH_CLEANUP_TIMEOUT)
                 except Exception:
                     pass
-        log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {out}")
         if r.returncode != 0:
-            raise Failed(f"the build on {host} failed (exit {r.returncode}); see {out / 'build.log'}")
+            log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {fail_dir}")
+            log_hint = fail_dir / ("build.log" if "build.log" in fetched else (fetched[0] if fetched else "build.log"))
+            raise Failed(f"the build on {host} failed (exit {r.returncode}); see {log_hint}")
+        log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {out}")
         if not (out / "radical_vita_game.vpk").is_file():
             raise Failed(f"no VPK came back from {host}")
         return {"radical_sources": src_digest, "libil2cpp": u_digest, "package": pkg_digest,

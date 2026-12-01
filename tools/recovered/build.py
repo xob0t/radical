@@ -76,6 +76,7 @@ import argparse
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import stat
 import subprocess
@@ -502,8 +503,11 @@ def outputs(folder, rels):
     return {r: sha256(folder / r) for r in sorted(rels)}
 
 
-def write_record(p, a, stage, after, outs, toolchain_keys=None, extra=None):
+def write_record(p, a, stage, after, outs, toolchain_keys=None, extra=None, dest=None):
     path, folder = record_file(p, stage)
+    if dest is not None:
+        folder = Path(dest)
+        path = folder / path.name
     rec = {
         "format": PROVENANCE_FORMAT,
         "stage": stage,
@@ -874,6 +878,11 @@ def stage_repair(p, a, reset_gate=True):
         log("  " + line)
     (p.root / "gaps-summary.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
     refs = {}
+    bind_search = []
+    if swap:
+        for d in (src, p.engine_managed, p.bcl, p.bcl / "Facades"):
+            if d.is_dir():
+                bind_search += ["--search", d]
     for asm in p.pack.assemblies:
         if asm.name not in swap:
             continue
@@ -882,7 +891,7 @@ def stage_repair(p, a, reset_gate=True):
         # bind to the replacement (name and full signature), or the link would fail or bind wrong.
         for user in asm.replacement.bound_by:
             bind_log = p.root / f"bind-{asm.name}.log" if len(asm.replacement.bound_by) == 1 else p.root / f"bind-{asm.name}-{user}.log"
-            run([exe, "bind", il / f"{user}.dll", asm.name, il], out=bind_log)
+            run([exe, "bind", il / f"{user}.dll", asm.name, il, *bind_search], out=bind_log)
             log("  " + bind_log.read_text(encoding="utf-8").splitlines()[-1])
     write_record(p, a, "repair", after, [f"{n}.dll" for n in p.pack.names()],
                  extra={"gate": file_or_none(p.gate), "replacement_references": refs})
@@ -1188,45 +1197,43 @@ def stage_vpk(p, a):
         vita.unity_files(p.unity)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
+    # Stage the entire build output and its provenance into a sibling directory, validate everything there, and then
+    # swap the directory into p.vpk as one unit so p.vpk never holds a mix of old and new files (and stays intact on
+    # any failure). Failed remote builds write their logs to p.arch_dir / "vpk-failed" without touching p.vpk.
+    stage_dir = inside_work(p.vpk.parent / f".{p.vpk.name}.stage-{secrets.token_hex(6)}")
+    fail_dir = inside_work(p.arch_dir / "vpk-failed")
     try:
-        used = vita.build(p.package, p.unity, inside_work(p.vpk), host=a.vita_host, jobs=a.vita_jobs,
-                          heap_mb=a.vita_heap_mb, opt=a.vita_opt, gc_time_slice_ms=gc)
-    except vita.Failed as e:
-        sys.exit(f"vpk: {e}")
-    # The record names what was built: the package, Radical sources and Unity files the build host actually had.
-    # Re-check the chain and package after the build so a package replaced during the lock wait is recorded under its
-    # own provenance (if valid and unchanged since upload), and any edit after upload makes the stage refuse.
-    try:
+        try:
+            used = vita.build(p.package, p.unity, stage_dir, host=a.vita_host, jobs=a.vita_jobs,
+                              heap_mb=a.vita_heap_mb, opt=a.vita_opt, gc_time_slice_ms=gc, fail_out=fail_dir)
+        except vita.Failed as e:
+            sys.exit(f"vpk: {e}")
+        # The record names what was built: the package, Radical sources and Unity files the build host actually had.
+        # Re-check the chain and package after the build so a package replaced during the lock wait is recorded under its
+        # own provenance (if valid and unchanged since upload), and any edit after upload makes the stage refuse.
         after = check_chain(p, a, "vpk")
-    except SystemExit:
-        if p.vpk.exists():
-            shutil.rmtree(inside_work(p.vpk))
-        raise
-    try:
-        _, cur_pkg = vita.package_files(p.package)
-        cur_tid = vita.title_id(p.package)
-    except vita.Failed as e:
-        if p.vpk.exists():
-            shutil.rmtree(inside_work(p.vpk))
-        sys.exit(f"vpk: package became invalid during the build ({e}); run the vpk stage again")
-    mine = toolchain(p, stage_toolchain(p, "vpk"))
-    for k in ("radical_sources", "libil2cpp"):
-        if used[k] != mine[k]:
-            if p.vpk.exists():
-                shutil.rmtree(inside_work(p.vpk))
-            sys.exit(f"vpk: {k} changed during the build; run the vpk stage again")
-    if used.get("package") != cur_pkg or used.get("package_record") != after or used.get("title_id") != cur_tid:
-        if p.vpk.exists():
-            shutil.rmtree(inside_work(p.vpk))
-        sys.exit("vpk: package changed during the build; run the vpk stage again")
-    if cur_tid != p.pack.vita.title_id:
-        if p.vpk.exists():
-            shutil.rmtree(inside_work(p.vpk))
-        sys.exit(f"vpk: package title_id {cur_tid!r} does not match pack {p.pack.vita.title_id!r}")
-    write_record(p, a, "vpk", after, ["radical_vita_game.vpk"],
-                 extra={"vita_build": {"host": a.vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
-                                       "gc_time_slice_ms": used["gc_time_slice_ms"],
-                                       "package": used["package"], "title_id": used["title_id"]}})
+        try:
+            _, cur_pkg = vita.package_files(p.package, ignore=(stage_dir,))
+            cur_tid = vita.title_id(p.package)
+        except vita.Failed as e:
+            sys.exit(f"vpk: package became invalid during the build ({e}); run the vpk stage again")
+        mine = toolchain(p, stage_toolchain(p, "vpk"))
+        for k in ("radical_sources", "libil2cpp"):
+            if used[k] != mine[k]:
+                sys.exit(f"vpk: {k} changed during the build; run the vpk stage again")
+        if used.get("package") != cur_pkg or used.get("package_record") != after or used.get("title_id") != cur_tid:
+            sys.exit("vpk: package changed during the build; run the vpk stage again")
+        if cur_tid != p.pack.vita.title_id:
+            sys.exit(f"vpk: package title_id {cur_tid!r} does not match pack {p.pack.vita.title_id!r}")
+        write_record(p, a, "vpk", after, ["radical_vita_game.vpk"],
+                     extra={"vita_build": {"host": a.vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
+                                           "gc_time_slice_ms": used["gc_time_slice_ms"],
+                                           "package": used["package"], "title_id": used["title_id"]}},
+                     dest=stage_dir)
+        vita.swap_dir(stage_dir, inside_work(p.vpk))
+    finally:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
     log(f"vpk: {p.vpk / 'radical_vita_game.vpk'}")
 
 

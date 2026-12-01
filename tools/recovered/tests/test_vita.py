@@ -39,7 +39,7 @@ import build  # noqa: E402
 import pack as packs  # noqa: E402
 import vita  # noqa: E402
 import vita_result  # noqa: E402
-from helpers import fresh  # noqa: E402
+from helpers import CSC, csc, fresh  # noqa: E402
 
 TC = {"rewind": "r", "signatures": "s", "engine": "e", "cecil": "c", "driver": "d", "csc": "k",
       "unitylinker": "u", "linker_descriptors": "ld", "il2cpp": "i", "unity_libraries": "l", "player": "p",
@@ -283,6 +283,159 @@ class VitaPackage(Chain):
         self.assertIn("package changed during the build", str(e.exception))
         self.assertFalse(self.p.vpk.exists())
 
+    def test_stage_vpk_swaps_atomically_and_preserves_previous_on_failure(self):
+        """stage_vpk builds into a sibling staging dir, validates and writes provenance there, and swaps it into
+        p.vpk as one unit: interruptions or post-build validation failures leave the previous p.vpk intact."""
+        self.chain()
+        build.stage_package(self.p, self.a)
+        for part in vita.UNITY_PARTS:
+            (self.unity / "il2cpp" / part).mkdir(parents=True, exist_ok=True)
+            (self.unity / "il2cpp" / part / "a.c").write_text("abc", encoding="utf-8")
+        (self.unity / "il2cpp" / "libil2cpp" / "il2cpp-api.h").write_text("x", encoding="utf-8")
+        after = build.sha256(build.record_file(self.p, "package")[0])
+        _, pkg_dig = vita.package_files(self.p.package)
+        a = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
+                           "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
+                           "vita_opt": None, "vita_host": "green", "vita_jobs": 1})()
+
+        # Seed a complete previous good build in p.vpk.
+        self.p.vpk.mkdir()
+        (self.p.vpk / "radical_vita_game.vpk").write_bytes(b"old-vpk")
+        (self.p.vpk / "build.log").write_text("old-good-log\n", encoding="utf-8")
+        (self.p.vpk / "old-only.txt").write_text("stale\n", encoding="utf-8")
+        build.write_record(self.p, a, "vpk", after, ["radical_vita_game.vpk"])
+        old_rec = (self.p.vpk / "provenance.json").read_bytes()
+
+        seen_outs = []
+        seen_fail_outs = []
+
+        def fake_build(pkg, u, out, **kw):
+            out = Path(out)
+            seen_outs.append(out)
+            seen_fail_outs.append(kw.get("fail_out"))
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "radical_vita_game.vpk").write_bytes(b"new-vpk")
+            (out / "build.log").write_text("new-good-log\n", encoding="utf-8")
+            return {"radical_sources": "y", "libil2cpp": "x", "package": pkg_dig, "package_record": after,
+                    "title_id": "DEMO00001", "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3}
+
+        # 1. Interruption while writing provenance.json leaves p.vpk completely untouched (no mixed files)
+        #    and removes the sibling staging directory.
+        with mock.patch.object(vita, "build", side_effect=fake_build), \
+                mock.patch.object(build, "write_record", side_effect=KeyboardInterrupt("interrupted")), \
+                self.assertRaises(KeyboardInterrupt):
+            build.stage_vpk(self.p, a)
+        self.assertNotEqual(seen_outs[-1], self.p.vpk)
+        self.assertEqual(seen_outs[-1].parent, self.p.vpk.parent)
+        self.assertFalse(seen_outs[-1].exists())
+        self.assertEqual(seen_fail_outs[-1], self.p.arch_dir / "vpk-failed")
+        self.assertEqual((self.p.vpk / "radical_vita_game.vpk").read_bytes(), b"old-vpk")
+        self.assertEqual((self.p.vpk / "build.log").read_text(encoding="utf-8"), "old-good-log\n")
+        self.assertEqual((self.p.vpk / "provenance.json").read_bytes(), old_rec)
+
+        # 2. Post-build validation failure (libil2cpp changed) preserves the previous good p.vpk intact.
+        def fake_build_drift(pkg, u, out, **kw):
+            res = fake_build(pkg, u, out, **kw)
+            res["libil2cpp"] = "different-digest"
+            return res
+
+        with mock.patch.object(vita, "build", side_effect=fake_build_drift), \
+                self.assertRaises(SystemExit) as e:
+            build.stage_vpk(self.p, a)
+        self.assertIn("libil2cpp changed during the build", str(e.exception))
+        self.assertFalse(seen_outs[-1].exists())
+        self.assertEqual((self.p.vpk / "radical_vita_game.vpk").read_bytes(), b"old-vpk")
+        self.assertEqual((self.p.vpk / "provenance.json").read_bytes(), old_rec)
+
+        # 3. Failed second os.replace inside swap_dir restores the previous p.vpk backup cleanly.
+        real_replace = os.replace
+        calls = [0]
+
+        def fail_second_replace(src, dst):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise OSError("simulated swap failure")
+            return real_replace(src, dst)
+
+        with mock.patch.object(vita, "build", side_effect=fake_build), \
+                mock.patch.object(vita.os, "replace", side_effect=fail_second_replace), \
+                self.assertRaises(OSError):
+            build.stage_vpk(self.p, a)
+        self.assertEqual((self.p.vpk / "radical_vita_game.vpk").read_bytes(), b"old-vpk")
+        self.assertEqual((self.p.vpk / "provenance.json").read_bytes(), old_rec)
+
+        # 4. Successful build swaps the complete directory (with provenance.json already inside) as one unit,
+        #    dropping old-only.txt and leaving no staging dirs in package.
+        with mock.patch.object(vita, "build", side_effect=fake_build):
+            build.stage_vpk(self.p, a)
+        self.assertEqual((self.p.vpk / "radical_vita_game.vpk").read_bytes(), b"new-vpk")
+        self.assertEqual((self.p.vpk / "build.log").read_text(encoding="utf-8"), "new-good-log\n")
+        self.assertFalse((self.p.vpk / "old-only.txt").exists())
+        new_rec = json.loads((self.p.vpk / "provenance.json").read_text(encoding="utf-8"))
+        self.assertEqual(new_rec["outputs"]["radical_vita_game.vpk"], vita.sha256(self.p.vpk / "radical_vita_game.vpk"))
+        # No leftover staging directories in p.package (package_files must still pass cleanly).
+        vita.package_files(self.p.package)
+
+    def test_stage_repair_passes_bind_search_dirs(self):
+        """stage_repair passes rewind/assemblies and Unity's managed folders via --search to RecoveredRepairs bind."""
+        d = fresh("repair-bind-search")
+        pd = d / "pack"
+        pd.mkdir()
+        (pd / "Repl.cs").write_text("public class R {}\n", encoding="utf-8")
+        manifest = {"format": 1, "name": "demo",
+                    "game": {"binary": "GameAssembly.dll", "metadata": "D_Data/il2cpp_data/Metadata/global-metadata.dat",
+                             "builds": [{"name": "v1", "binary": "a" * 64, "metadata": "b" * 64}]},
+                    "assemblies": [
+                        {"name": "Game"},
+                        {"name": "Lib", "replacement": {"sources": ["Repl.cs"], "references": ["mscorlib.dll"],
+                                                        "bound_by": ["Game"]}},
+                    ]}
+        (pd / "game-pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        unity = d / "unity"
+        for sub in ("MonoBleedingEdge/lib/mono/unityaot-win32/Facades",
+                    "PlaybackEngines/windowsstandalonesupport/Variations/il2cpp/Managed"):
+            (unity / sub).mkdir(parents=True)
+        (unity / "MonoBleedingEdge/lib/mono/unityaot-win32/mscorlib.dll").write_bytes(b"bcl")
+        a = type("A", (), {"arch": "x64", "config": "Release", "recovered": [], "game": None,
+                           "unity": str(unity), "engine": str(d / "eng"), "cecil": str(d / "cecil.dll")})()
+        (d / "eng").mkdir()
+        (d / "cecil.dll").write_bytes(b"c")
+        bind_cmds = []
+
+        def fake_run(cmd, cwd=None, env=None, out=None, ok=(0,)):
+            if len(cmd) >= 2 and cmd[1] == "bind":
+                bind_cmds.append([str(c) for c in cmd])
+                if out:
+                    Path(out).write_text("Lib: 0 types, 0 members referenced; 0 unresolved\n", encoding="utf-8")
+            elif len(cmd) >= 2 and cmd[1] == "gaps":
+                Path(cmd[3]).write_text("", encoding="utf-8")
+            elif len(cmd) >= 2 and cmd[1] == "apply":
+                Path(cmd[4]).write_bytes(b"repaired")
+                if out:
+                    Path(out).write_text("", encoding="utf-8")
+            return 0
+
+        with mock.patch.object(build, "WORK", d / "work"), \
+                mock.patch.object(build, "toolchain", lambda p, keys: {k: TC[k] for k in keys}), \
+                mock.patch.object(build, "check_chain", return_value="recover-digest"), \
+                mock.patch.object(build, "build_repairs", return_value=d / "RecoveredRepairs.exe"), \
+                mock.patch.object(build, "build_replacement", side_effect=lambda p, asm, out: Path(out).write_bytes(b"repl")), \
+                mock.patch.object(build, "run", side_effect=fake_run):
+            p = build.Paths(a, packs.load(pd))
+            (p.rewind_out / "assemblies").mkdir(parents=True)
+            (p.rewind_out / "assemblies" / "Game.dll").write_bytes(b"game")
+            (p.rewind_out / "assemblies" / "Lib.dll").write_bytes(b"lib")
+            build.stage_repair(p, a)
+        self.assertEqual(len(bind_cmds), 1)
+        cmd = bind_cmds[0]
+        searched = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "--search"]
+        self.assertEqual(searched, [
+            str(p.rewind_out / "assemblies"),
+            str(p.engine_managed),
+            str(p.bcl),
+            str(p.bcl / "Facades"),
+        ])
+
     def test_bad_title_id_refused(self):
         self.chain()
         build.stage_package(self.p, self.a)
@@ -509,7 +662,7 @@ class VitaBuild(unittest.TestCase):
         out = d / "out"
 
         def fake_ssh(host, cmd, stdin=None, **kw):
-            if "game-BBBB00002.owner" in cmd and cmd.startswith("cat "):
+            if "game-BBBB00002.owner" in cmd and "cat " in cmd:
                 return "tok-game-BBBB00002\n"
             return ""
 
@@ -591,7 +744,7 @@ class VitaBuild(unittest.TestCase):
                     yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-build-1", FakeProc())
 
                 def fake_ssh(host, cmd, stdin=None, **kw):
-                    if ".owner" in cmd and cmd.startswith("cat "):
+                    if ".owner" in cmd and "cat " in cmd:
                         return state["owner"] + "\n"
                     return ""
 
@@ -658,7 +811,7 @@ class VitaBuild(unittest.TestCase):
 
         def fake_ssh(host, cmd, **kw):
             ssh_cmds.append(cmd)
-            if ".owner" in cmd and cmd.startswith("cat "):
+            if ".owner" in cmd and "cat " in cmd:
                 return "tok-step\n"
             return ""
 
@@ -682,10 +835,14 @@ class VitaBuild(unittest.TestCase):
 
         orphan_cmd = next(c for c in ssh_cmds if "docker ps -aq" in c)
         self.assertLess(orphan_cmd.index("tok-step"), orphan_cmd.index("docker ps -aq"))
-        self.assertIn("rm -rf /opt/vita3k/radical/game/DEMO00001/out-*", orphan_cmd)
+        self.assertIn("flock -E 75 -n /opt/vita3k/radical/locks/game-DEMO00001.lock true", orphan_cmd)
+        self.assertNotIn("rm -rf /opt/vita3k/radical/game/DEMO00001/out-*", orphan_cmd)
+        self.assertIn("for d in /opt/vita3k/radical/game/DEMO00001/out-*", orphan_cmd)
+        self.assertIn('if [ "$base" = "out-$cur" ]; then continue; fi;', orphan_cmd)
         self.assertEqual(len(docker_cmds), 1)
         self.assertLess(docker_cmds[0].index("tok-step"), docker_cmds[0].index("rm -f build/CMakeCache.txt"))
         self.assertIn("/w/locks/game-DEMO00001.owner", docker_cmds[0])
+        self.assertIn("flock -E 75 -n /w/locks/game-DEMO00001.lock true", docker_cmds[0])
         self.assertIn("/w/game/DEMO00001/out-tok-step", docker_cmds[0])
         self.assertIn("s" * 64, docker_cmds[0])
         self.assertIn("p" * 64, docker_cmds[0])
@@ -748,7 +905,8 @@ class VitaBuild(unittest.TestCase):
         self.assertTrue(any("docker rm -f radical-game-build-demo00001-" in c for c in run_cmds))
         # Finding 3: orphan sweep must not pipe docker ps into xargs (which masks docker ps failure).
         self.assertEqual(len(orphan_cmds), 1)
-        self.assertNotIn("|", orphan_cmds[0])
+        self.assertNotIn("xargs", orphan_cmds[0])
+        self.assertNotRegex(orphan_cmds[0], r"docker ps[^;]*\|(?!\|)")
         self.assertIn("set -e;", orphan_cmds[0])
 
     def test_game_cmake_utf8_title_and_51_byte_limit(self):
@@ -907,6 +1065,366 @@ class VitaBuild(unittest.TestCase):
             self.assertNotIn("docker rm -f radical-game-build-demo00001 ", docker)
             with self.assertRaisesRegex(vita.Failed, "-DNAME=value only"):
                 vita.build(pkg, "unity", pkg.parent / "out", extra=["-DX=1;id"])
+
+    def test_failed_build_preserves_previous_out_and_logs(self):
+        """A failed remote build writes its logs into fail_out / <out>-failed and never overwrites a previous good
+        build's VPK or logs in place."""
+        import hashlib
+        d = fresh("vita-fail-preserves-logs")
+        pkg = d / "pkg"
+        (pkg / "cpp").mkdir(parents=True)
+        (pkg / "cpp" / "Game.cpp").write_text("int a;\n", encoding="utf-8")
+        (pkg / "il2cpp_data" / "Metadata").mkdir(parents=True)
+        (pkg / "il2cpp_data" / "Metadata" / "global-metadata.dat").write_bytes(b"meta")
+        (pkg / "radical-game.txt").write_text("title_id DEMO00001\ntitle Demo\n", encoding="utf-8")
+        outs = {
+            "cpp/Game.cpp": vita.sha256(pkg / "cpp" / "Game.cpp"),
+            "il2cpp_data/Metadata/global-metadata.dat": vita.sha256(pkg / "il2cpp_data" / "Metadata" / "global-metadata.dat"),
+            "radical-game.txt": vita.sha256(pkg / "radical-game.txt"),
+        }
+        (pkg / "provenance.json").write_text(json.dumps({"stage": "package", "outputs": outs}), encoding="utf-8")
+        unity = d / "unity"
+        for part in vita.UNITY_PARTS:
+            (unity / "il2cpp" / part).mkdir(parents=True)
+            (unity / "il2cpp" / part / "a.c").write_text("u", encoding="utf-8")
+        (unity / "il2cpp" / "libil2cpp" / "il2cpp-api.h").write_text("x", encoding="utf-8")
+
+        out = d / "out"
+        out.mkdir()
+        (out / "radical_vita_game.vpk").write_bytes(b"prev-good-vpk")
+        (out / "build.log").write_text("prev-good-build-log\n", encoding="utf-8")
+        (out / "cmake.log").write_text("prev-good-cmake-log\n", encoding="utf-8")
+        fail_log = b"error: broken C++\n"
+        fail_cmake = b"cmake ok\n"
+        fail_log_sha = hashlib.sha256(fail_log).hexdigest()
+        fail_cmake_sha = hashlib.sha256(fail_cmake).hexdigest()
+
+        @contextlib.contextmanager
+        def fake_lock(host, name, **kw):
+            yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-fail", None)
+
+        def fake_ssh(host, cmd, **kw):
+            if ".owner" in cmd and "cat " in cmd:
+                return "tok-fail\n"
+            return ""
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "ssh" and "docker run" in cmd[-1]:
+                lines = (f"{vita.ARTIFACT_SHA_PREFIX}tok-fail build.log {fail_log_sha}\n"
+                         f"{vita.ARTIFACT_SHA_PREFIX}tok-fail cmake.log {fail_cmake_sha}\n")
+                return type("R", (), {"returncode": 1, "stdout": lines.encode("utf-8")})()
+            if cmd[0] == "scp" and cmd[-2].endswith("/build.log"):
+                Path(cmd[-1]).write_bytes(fail_log)
+            elif cmd[0] == "scp" and cmd[-2].endswith("/cmake.log"):
+                Path(cmd[-1]).write_bytes(fail_cmake)
+            return type("R", (), {"returncode": 0, "stdout": b""})()
+
+        fail_dir = d / "custom-failed"
+        with mock.patch.object(vita, "remote_lock", fake_lock), \
+                mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
+                mock.patch.object(vita, "source_files", return_value=[]), \
+                mock.patch.object(vita, "publish_unity", return_value=(False, "u" * 64, "/opt/vita3k/radical/unity-il2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
+                mock.patch.object(vita.subprocess, "run", side_effect=fake_run), \
+                self.assertRaises(vita.Failed) as e:
+            vita.build(pkg, unity, out, fail_out=fail_dir)
+        self.assertIn(str(fail_dir / "build.log"), str(e.exception))
+        self.assertEqual((fail_dir / "build.log").read_bytes(), fail_log)
+        self.assertEqual((fail_dir / "cmake.log").read_bytes(), fail_cmake)
+        # Previous good build in out/ is completely untouched.
+        self.assertEqual((out / "radical_vita_game.vpk").read_bytes(), b"prev-good-vpk")
+        self.assertEqual((out / "build.log").read_text(encoding="utf-8"), "prev-good-build-log\n")
+        self.assertEqual((out / "cmake.log").read_text(encoding="utf-8"), "prev-good-cmake-log\n")
+
+    def test_lock_check_and_out_sweep_enforce_flock_and_live_owner(self):
+        """lock_check_sh rejects a stale .owner file when flock is not held, and the out-* sweep only removes
+        directories belonging to dead owners (never a live owner's out-<token>)."""
+        bash = shutil.which("bash")
+        if not bash and Path(r"C:\Program Files\Git\bin\bash.exe").is_file():
+            bash = r"C:\Program Files\Git\bin\bash.exe"
+        if not bash:
+            self.skipTest("no bash available")
+        d = fresh("vita-flock-sweep")
+        locks = d / "locks"
+        locks.mkdir()
+        game = d / "game"
+        game.mkdir()
+        lock_file = locks / "game-DEMO00001.lock"
+        owner_file = locks / "game-DEMO00001.owner"
+        lock_file.write_text("", encoding="utf-8")
+        owner_file.write_text("tok-a\n", encoding="utf-8")
+        fake_bin = d / "bin"
+        fake_bin.mkdir()
+        # Controllable flock stub: exits 75 (LOCK_BUSY_RC) when HELD_LOCK_FLAG exists, else 0 (lock unlocked).
+        held_flag = d / "lock.held"
+        (fake_bin / "flock").write_text(
+            "#!/bin/sh\n"
+            f"if [ -f '{held_flag.as_posix()}' ]; then exit 75; fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        lock = vita._Lock(owner_file.as_posix(), "tok-a", None, lock_path=lock_file.as_posix())
+        check_sh = vita.lock_check_sh(lock)
+
+        def run_sh(script):
+            wrapper = (
+                f'FAKE_BIN=$(cygpath -u "{fake_bin.as_posix()}" 2>/dev/null || echo "{fake_bin.as_posix()}")\n'
+                'export PATH="$FAKE_BIN:$PATH"\n'
+                f"{script}\n"
+            )
+            return subprocess.run([bash, "-c", wrapper], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                  timeout=30)
+
+        # 1. Stale .owner (token matches, but flock is NOT held) -> fails with LOCK_LOST_RC (42).
+        r = run_sh(f"set -e; {check_sh} echo OK")
+        self.assertEqual(r.returncode, vita.LOCK_LOST_RC, r.stdout + r.stderr)
+        self.assertNotIn("OK", r.stdout)
+
+        # 2. Flock held AND token matches -> succeeds.
+        held_flag.write_text("1", encoding="utf-8")
+        r = run_sh(f"set -e; {check_sh} echo OK")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OK", r.stdout)
+
+        # 3. Safe out-* sweep: capture the exact sweep command vita.build generates.
+        sweeps = []
+
+        def capture_ssh(host, cmd, **kw):
+            if "docker ps -aq" in cmd:
+                sweeps.append(cmd)
+                raise vita.Failed("stop")
+            return ""
+
+        @contextlib.contextmanager
+        def fake_lock(host, name, **kw):
+            yield lock
+
+        with mock.patch.object(vita, "title_id", return_value="DEMO00001"), \
+                mock.patch.object(vita, "package_files", return_value=([], "p")), \
+                mock.patch.object(vita, "package_snapshot", return_value=([], "p", "r", "DEMO00001")), \
+                mock.patch.object(vita, "unity_files", return_value=[]), \
+                mock.patch.object(vita, "remote_lock", fake_lock), \
+                mock.patch.object(vita, "ssh", side_effect=capture_ssh), \
+                self.assertRaises(vita.Failed):
+            vita.build(d / "pkg", d / "unity", d / "out")
+        sweep_cmd = sweeps[0].replace("/opt/vita3k/radical/game/DEMO00001", game.as_posix())
+        # Stub docker ps to print nothing so we exercise the out-* loop directly.
+        (fake_bin / "docker").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+
+        # 3a. With flock held and owner == tok-a: removes dead out-dead1, preserves our own out-tok-a.
+        (game / "out-dead1").mkdir()
+        (game / "out-dead1" / "stale").write_text("x", encoding="utf-8")
+        (game / "out-tok-a").mkdir()
+        (game / "out-tok-a" / "mine").write_text("y", encoding="utf-8")
+        r = run_sh(sweep_cmd)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((game / "out-dead1").exists())
+        self.assertTrue((game / "out-tok-a" / "mine").is_file())
+
+        # 3b. With flock NOT held (stale .owner): aborts with 42 and removes nothing.
+        held_flag.unlink()
+        (game / "out-other").mkdir()
+        r = run_sh(sweep_cmd)
+        self.assertEqual(r.returncode, vita.LOCK_LOST_RC, r.stdout + r.stderr)
+        self.assertTrue((game / "out-other").exists())
+
+        # 3c. With another live owner (tok-b) holding the lock: aborts with 42 and preserves out-tok-b.
+        held_flag.write_text("1", encoding="utf-8")
+        owner_file.write_text("tok-b\n", encoding="utf-8")
+        (game / "out-tok-b").mkdir()
+        (game / "out-tok-b" / "live").write_text("z", encoding="utf-8")
+        r = run_sh(sweep_cmd)
+        self.assertEqual(r.returncode, vita.LOCK_LOST_RC, r.stdout + r.stderr)
+        self.assertTrue((game / "out-tok-b" / "live").is_file())
+
+
+FAKE_SSH_CS = r"""
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+static class FakeSsh {
+    static int Main(string[] args) {
+        string mode = Environment.GetEnvironmentVariable("FAKE_SSH_MODE") ?? "ok";
+        string pidFile = Environment.GetEnvironmentVariable("FAKE_SSH_PID");
+        if (!string.IsNullOrEmpty(pidFile))
+            File.WriteAllText(pidFile, Process.GetCurrentProcess().Id.ToString());
+        if (mode == "read_stdin") {
+            Console.In.ReadToEnd();
+            Console.WriteLine("STDIN_CLOSED_OK");
+            return 0;
+        }
+        if (mode == "sleep") {
+            Thread.Sleep(30000);
+            return 0;
+        }
+        if (mode == "record_args") {
+            foreach (string a in args) Console.WriteLine(a);
+            return 0;
+        }
+        if (mode == "echo_stdin") {
+            Console.Write(Console.In.ReadToEnd());
+            return 0;
+        }
+        return 0;
+    }
+}
+"""
+
+
+class VitaSshHang(unittest.TestCase):
+    """Real-process regression tests for the Windows ssh/scp hang (open inherited stdin & missing timeout)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = fresh("vita-ssh-hang")
+        cls.fake_bin = cls.dir / "bin"
+        cls.fake_bin.mkdir()
+        if os.name == "nt":
+            if not CSC.is_file():
+                raise unittest.SkipTest("no csc.exe to build fake ssh.exe")
+            src = cls.dir / "FakeSsh.cs"
+            src.write_text(FAKE_SSH_CS, encoding="utf-8")
+            csc(cls.fake_bin / "ssh.exe", src)
+            shutil.copy2(cls.fake_bin / "ssh.exe", cls.fake_bin / "scp.exe")
+        else:
+            py = (
+                f"#!{sys.executable}\n"
+                "import os, sys, time\n"
+                "mode = os.environ.get('FAKE_SSH_MODE', 'ok')\n"
+                "pf = os.environ.get('FAKE_SSH_PID')\n"
+                "if pf:\n"
+                "    open(pf, 'w').write(str(os.getpid()))\n"
+                "if mode == 'read_stdin':\n"
+                "    sys.stdin.read()\n"
+                "    print('STDIN_CLOSED_OK')\n"
+                "elif mode == 'sleep':\n"
+                "    time.sleep(30)\n"
+                "elif mode == 'record_args':\n"
+                "    for a in sys.argv[1:]: print(a)\n"
+                "elif mode == 'echo_stdin':\n"
+                "    sys.stdout.write(sys.stdin.read())\n"
+            )
+            for name in ("ssh", "scp"):
+                p = cls.fake_bin / name
+                p.write_text(py, encoding="utf-8", newline="\n")
+                p.chmod(0o755)
+
+    def _env(self, mode, pid_file=None):
+        env = dict(os.environ, PATH=f"{self.fake_bin}{os.pathsep}{os.environ.get('PATH', '')}", FAKE_SSH_MODE=mode)
+        if pid_file is not None:
+            env["FAKE_SSH_PID"] = str(pid_file)
+        else:
+            env.pop("FAKE_SSH_PID", None)
+        return env
+
+    @staticmethod
+    def _pid_alive(pid):
+        if os.name == "nt":
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == STILL_ACTIVE
+                return False
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def test_ssh_and_scp_do_not_hang_on_open_stdin(self):
+        """A fake ssh/scp that never exits until its stdin closes finishes immediately even when the caller's stdin
+        stays open (would hang indefinitely on main)."""
+        for label, snippet in (
+            ("ssh", f'import sys; sys.path.insert(0, {str(TOOLS)!r}); import vita; print(vita.ssh("green", "cat /x").strip())'),
+            ("ssh_run", f'import sys; sys.path.insert(0, {str(TOOLS)!r}); import vita; r = vita.ssh_run("green", "docker run x", capture="stdout"); print(r.stdout.decode().strip())'),
+            ("scp", f'import sys; sys.path.insert(0, {str(TOOLS)!r}); import vita; r = vita.scp("green", "/x", "dst"); print(r.stdout.decode().strip())'),
+        ):
+            with self.subTest(call=label):
+                p = subprocess.Popen(
+                    [sys.executable, "-I", "-c", snippet],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=self._env("read_stdin"),
+                )
+                try:
+                    # Keep p.stdin OPEN while waiting: child must close ssh/scp stdin itself (DEVNULL).
+                    p.wait(timeout=10)
+                    out = p.stdout.read().decode("utf-8", "replace")
+                    err = p.stderr.read().decode("utf-8", "replace")
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                    self.fail(f"vita.{label} hung waiting on inherited open stdin")
+                finally:
+                    try:
+                        p.stdin.close()
+                    except OSError:
+                        pass
+                self.assertEqual(p.returncode, 0, out + err)
+                self.assertIn("STDIN_CLOSED_OK", out)
+
+    def test_ssh_and_scp_timeout_kills_process_and_raises_failed(self):
+        """A fake ssh/scp that sleeps past the timeout is killed and raises a clear vita.Failed."""
+        import time
+        for label, call in (
+            ("ssh", lambda: vita.ssh("green", "sleep 30", timeout=0.5)),
+            ("scp", lambda: vita.scp("green", "/x", str(self.dir / "dst"), timeout=0.5)),
+        ):
+            with self.subTest(call=label):
+                pid_file = self.dir / f"sleep-{label}.pid"
+                if pid_file.exists():
+                    pid_file.unlink()
+                t0 = time.monotonic()
+                with mock.patch.dict(os.environ, self._env("sleep", pid_file), clear=True), \
+                        self.assertRaisesRegex(vita.Failed, "timed out after 0.5 s"):
+                    call()
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 10.0)
+                if pid_file.is_file():
+                    pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    # Give the OS a moment to finalize process termination after kill().
+                    for _ in range(20):
+                        if not self._pid_alive(pid):
+                            break
+                        time.sleep(0.05)
+                    self.assertFalse(self._pid_alive(pid), f"timed-out fake {label} process {pid} still alive")
+
+    def test_ssh_scp_and_lock_options(self):
+        """Factored helpers pass BatchMode, ConnectTimeout, keepalives, and -n (only when stdin is None)."""
+        with mock.patch.dict(os.environ, self._env("record_args"), clear=True):
+            args_no_stdin = vita.ssh("green", "echo hi").splitlines()
+            args_with_stdin = vita.ssh("green", "cat", stdin=b"hello").splitlines()
+            scp_args = vita.scp("green", "/remote/a", str(self.dir / "a")).stdout.decode("utf-8").splitlines()
+        for opt_pair in (("-o", "BatchMode=yes"), ("-o", "ConnectTimeout=20"),
+                         ("-o", "ServerAliveInterval=15"), ("-o", "ServerAliveCountMax=3")):
+            for argv in (args_no_stdin, args_with_stdin, scp_args):
+                idx = argv.index(opt_pair[1])
+                self.assertEqual(argv[idx - 1], opt_pair[0])
+        self.assertIn("-n", args_no_stdin)
+        self.assertNotIn("-n", args_with_stdin)
+        self.assertNotIn("-n", scp_args)
+        self.assertEqual(args_no_stdin[-2:], ["green", "echo hi"])
+        self.assertEqual(scp_args[0], "-q")
+        # Stdin piping still works end-to-end when stdin is supplied.
+        with mock.patch.dict(os.environ, self._env("echo_stdin"), clear=True):
+            self.assertEqual(vita.ssh("green", "cat", stdin=b"payload-123"), "payload-123")
+        # remote_lock uses SSH_OPTS without -n and keeps stdin=PIPE.
+        lock_cmd = vita.ssh_cmd("green", "flock ...", has_stdin=True)
+        self.assertEqual(lock_cmd[0], "ssh")
+        self.assertIn("BatchMode=yes", lock_cmd)
+        self.assertIn("ConnectTimeout=20", lock_cmd)
+        self.assertIn("ServerAliveInterval=15", lock_cmd)
+        self.assertIn("ServerAliveCountMax=3", lock_cmd)
+        self.assertNotIn("-n", lock_cmd)
 
 
 class VitaResult(unittest.TestCase):

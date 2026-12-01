@@ -11,7 +11,7 @@ using Mono.Cecil.Cil;
 // (docs/game-pack.md), which stands in for a recovered one under the same assembly and type names: the game's
 // references were made against the shipped assembly and are bound to the replacement unchanged.
 //
-//   RecoveredRepairs bind <dll> <assembly name> <dir of that assembly>
+//   RecoveredRepairs bind <dll> <assembly name> <dir of that assembly> [--search <dir>]...
 //
 // prints "<assembly>: T types, M members referenced; U unresolved", then "UNRESOLVED <reference>" for each one and
 // exits 1 if there is any. Cecil resolves by name and signature only, so a resolved member is also checked the way the
@@ -30,12 +30,22 @@ using Mono.Cecil.Cil;
 //   class, or through a base interface). Default interface methods with bodies are not required to be re-implemented.
 static class Bind
 {
-    public static int Run(string dll, string assembly, string dir)
+    public static int Run(string dll, string assembly, string dir, params string[] searchDirs)
     {
         // The named assembly comes from <dir> only (the dll's own folder may hold another one of that name); the
-        // rest from the dll's folder.
+        // rest from the dll's folder, then any fallback --search directories (rewind/assemblies, Unity managed).
         var resolver = new PinnedResolver(assembly, Path.Combine(Path.GetFullPath(dir), assembly + ".dll"));
-        resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(dll)));
+        var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string dllDir = Path.GetDirectoryName(Path.GetFullPath(dll));
+        if (!string.IsNullOrEmpty(dllDir) && seenDirs.Add(dllDir))
+            resolver.AddSearchDirectory(dllDir);
+        if (searchDirs != null)
+            foreach (string s in searchDirs)
+            {
+                if (string.IsNullOrEmpty(s) || !Directory.Exists(s)) continue;
+                string full = Path.GetFullPath(s);
+                if (seenDirs.Add(full)) resolver.AddSearchDirectory(full);
+            }
         var read = new ReaderParameters { AssemblyResolver = resolver, ReadingMode = ReadingMode.Immediate, InMemory = true };
         ModuleDefinition module = ModuleDefinition.ReadModule(dll, read);
         Console.WriteLine(assembly + ": bound to " + resolver.Pinned.MainModule.FileName);
@@ -693,28 +703,25 @@ static class Bind
         public PinnedResolver(string name, string file)
         {
             this.name = name;
+            foreach (string d in GetSearchDirectories()) RemoveSearchDirectory(d);
             Pinned = AssemblyDefinition.ReadAssembly(file, new ReaderParameters { AssemblyResolver = this, InMemory = true });
         }
 
         public override AssemblyDefinition Resolve(AssemblyNameReference reference)
         {
-            if (string.Equals(reference.Name, name, StringComparison.OrdinalIgnoreCase)) return Pinned;
-            if (missing.Contains(reference.FullName)) throw new AssemblyResolutionException(reference);
-            try
-            {
-                return base.Resolve(reference);
-            }
-            catch (AssemblyResolutionException)
-            {
-                missing.Add(reference.FullName);
-                throw;
-            }
+            return Resolve(reference, new ReaderParameters { AssemblyResolver = this, InMemory = true });
         }
 
         public override AssemblyDefinition Resolve(AssemblyNameReference reference, ReaderParameters parameters)
         {
             if (string.Equals(reference.Name, name, StringComparison.OrdinalIgnoreCase)) return Pinned;
             if (missing.Contains(reference.FullName)) throw new AssemblyResolutionException(reference);
+            if (parameters == null) parameters = new ReaderParameters { AssemblyResolver = this, InMemory = true };
+            else
+            {
+                if (parameters.AssemblyResolver == null) parameters.AssemblyResolver = this;
+                parameters.InMemory = true;
+            }
             try
             {
                 return base.Resolve(reference, parameters);
