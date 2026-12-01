@@ -1014,7 +1014,8 @@ class VitaResult(unittest.TestCase):
         inner_idx = lines.index("--inner")
         script_arg = lines[inner_idx - 1]
         self.assertTrue(script_arg.endswith("/tools/recovered/vita_emu.sh"), script_arg)
-        self.assertTrue(script_arg.startswith("/"), script_arg)
+        # Absolute either way: Git Bash may resolve it as /c/... or C:/... depending on the bash found.
+        self.assertRegex(script_arg, r"^(/|[A-Za-z]:/)", script_arg)
 
     def _run_vita_emu_inner(self, tag, product_line, create_save=None, check_mode="normal", tar_mode="normal",
                             scp_mode="normal"):
