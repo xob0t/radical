@@ -1,0 +1,131 @@
+// Unit tests for GxmHeap (runtime/gfx/gxm/gxm_memory.h), including prewarm() and empty-block reclamation.
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "gfx/gxm/gxm_memory.h"
+
+namespace {
+
+using namespace radical::gfx::gxm;
+
+int g_passed = 0, g_failed = 0;
+
+void expect(bool ok, const std::string& what) {
+    if (ok) {
+        g_passed++;
+    } else {
+        g_failed++;
+        std::printf("FAILED: %s\n", what.c_str());
+    }
+}
+
+class FakeBackend final : public BlockBackend {
+public:
+    size_t max_bytes = 64 * 1024 * 1024;
+    size_t live_bytes = 0;
+    int alloc_calls = 0;
+    int free_calls = 0;
+    int bad_frees = 0;
+    int32_t next_uid = 1;
+
+    BlockHandle alloc_block(size_t size, bool /*own*/, bool /*quiet*/) override {
+        alloc_calls++;
+        if (live_bytes + size > max_bytes) return {};
+        auto* mem = static_cast<uint8_t*>(std::malloc(size));
+        if (!mem) return {};
+        live_bytes += size;
+        return BlockHandle{next_uid++, mem};
+    }
+
+    void free_block(BlockHandle handle, size_t size, bool /*own*/) override {
+        free_calls++;
+        live_bytes -= size;
+        std::free(handle.base);
+    }
+
+    void log_bad_free(const char* /*name*/, void* /*ptr*/) override { bad_frees++; }
+};
+
+void test_prewarm_and_zero_midframe_blocks() {
+    constexpr size_t kBlock = 16 * 1024 * 1024;
+    constexpr size_t kGranule = 256 * 1024;
+    FakeBackend be;
+    be.max_bytes = 64 * 1024 * 1024;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    // Allocate one initial block (simulating init) then prewarm to 64 MiB.
+    size_t got = 0;
+    uint8_t* p0 = heap.alloc(1024 * 1024, 64, got);
+    expect(p0 != nullptr && heap.stats().blocks == 1 && heap.stats().reserved == kBlock, "initial alloc reserves 1 block");
+
+    const size_t res = heap.prewarm(64 * 1024 * 1024);
+    expect(res == 64 * 1024 * 1024, "prewarm reserves full 64 MiB");
+    expect(heap.stats().blocks == 4 && be.alloc_calls == 4, "prewarm allocated 3 more shared blocks (4 total)");
+
+    // Idempotent when already at or above target.
+    expect(heap.prewarm(48 * 1024 * 1024) == 64 * 1024 * 1024 && be.alloc_calls == 4, "prewarm is idempotent");
+
+    // Subsequent suballocations across all 64 MiB perform zero kernel block allocations.
+    std::vector<std::pair<uint8_t*, size_t>> allocs;
+    for (int i = 0; i < 60; i++) {
+        size_t g = 0;
+        uint8_t* p = heap.alloc(1024 * 1024, 64, g);
+        expect(p != nullptr, "suballocation " + std::to_string(i) + " succeeds");
+        if (p) allocs.push_back({p, g});
+    }
+    expect(be.alloc_calls == 4, "zero mid-frame kernel block allocations after prewarm");
+
+    for (auto [p, g] : allocs) heap.free(p, g);
+    heap.free(p0, got);
+    expect(heap.stats().used == 0 && heap.has_empty_shared(), "all prewarmed blocks return to empty shared state");
+    expect(be.bad_frees == 0, "no bad frees");
+}
+
+void test_prewarm_reclaimable_for_dedicated_alloc() {
+    constexpr size_t kBlock = 16 * 1024 * 1024;
+    constexpr size_t kGranule = 256 * 1024;
+    FakeBackend be;
+    be.max_bytes = 64 * 1024 * 1024;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    expect(heap.prewarm(64 * 1024 * 1024) == 64 * 1024 * 1024, "prewarm fills 64 MiB backend");
+
+    // A dedicated allocation (>= block_size/2 = 8 MiB) fails on the full backend, automatically
+    // releases empty prewarmed shared blocks, and succeeds on retry.
+    size_t got = 0;
+    uint8_t* big = heap.alloc(10 * 1024 * 1024, 64, got);
+    expect(big != nullptr && got == 10 * 1024 * 1024, "dedicated alloc reclaims empty prewarmed shared blocks");
+    expect(be.free_calls == 4, "all 4 empty prewarmed blocks released on retry");
+    heap.free(big, got);
+    expect(be.live_bytes == 0 && be.bad_frees == 0, "all blocks freed cleanly");
+}
+
+void test_prewarm_respects_backend_and_limit() {
+    constexpr size_t kBlock = 16 * 1024 * 1024;
+    constexpr size_t kGranule = 256 * 1024;
+    FakeBackend be;
+    be.max_bytes = 32 * 1024 * 1024;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    expect(heap.prewarm(64 * 1024 * 1024) == 32 * 1024 * 1024, "prewarm stops cleanly when backend runs out");
+    expect(heap.stats().blocks == 2, "2 blocks reserved up to backend cap");
+
+    FakeBackend be2;
+    be2.max_bytes = 64 * 1024 * 1024;
+    GxmHeap limited(be2, kBlock, kGranule, "CDRAM");
+    limited.set_limit(32 * 1024 * 1024);
+    expect(limited.prewarm(64 * 1024 * 1024) == 32 * 1024 * 1024, "prewarm respects explicit test limit");
+}
+
+}  // namespace
+
+int main() {
+    test_prewarm_and_zero_midframe_blocks();
+    test_prewarm_reclaimable_for_dedicated_alloc();
+    test_prewarm_respects_backend_and_limit();
+    std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}
