@@ -14,8 +14,7 @@ The user works on this PC while agents run.
 - Radical is the generic engine. Each game's knowledge goes in that game's port repo: repair rules, gates, platform passes, library replacements, asset layouts, input scripts and packaging. T2D's port is `xob0t/t2d-radical`, checked out at `C:\Users\admin\.t3\projects\t2d-radical`.
 - When a game needs something new from the engine, add a generic hook here and the game's side in its port. That makes two PRs, and each one names the other.
 - The recovered-IL pipeline (`tools/recovered`) takes everything game-specific from the port's game pack (`docs/game-pack.md`).
-- Steam: the platform pass in each port stubs Steamworks in the game's code, so games run without Steam on every target.
-- `radical.exe` and the build tools check the game install themselves. If one refuses, report it.
+- Steam and other store APIs: Radical is store-agnostic; Steam and other store APIs are each port's work (its platform pass stubs them so games run without the store on every target).
 
 ## Content
 

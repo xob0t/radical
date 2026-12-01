@@ -19,11 +19,11 @@ There are no game files in this repository. You bring your own copy, and Radical
   - The engine's GXM port is in progress.
   - Texture substitution: a game port can ship small pages that replace the big textures a game decodes, from a manifest, with no change to the game's code ([docs/texture-pack.md](docs/texture-pack.md)). T2D's repack is in its port, [t2d-radical](https://github.com/xob0t/t2d-radical).
   - Nothing has run on a real console yet.
-- **Steam:** Radical stubs Steam in the game's own code (recovered builds), so the game runs without it; leaderboards and Steam achievements are off, and the game's own achievements and local high scores stay. A platform pass in the game's pack does this in the recovered build's repair stage, and the pipeline checks that the written code names Steamworks nowhere ([docs/recovered.md](docs/recovered.md), "Ownership"). It does no Steam emulation, and it only reads a genuine install: it refuses to start if the game's `steam_api64.dll` isn't Valve's. The shipped binary on PC still calls the real Steam.
+- **Store APIs:** Radical is store-agnostic: it does not require, check or emulate Steam or any other store. Store APIs (such as Steamworks) are each game port's work. A platform pass in the game's pack stubs them in the recovered build's repair stage, and the pipeline can verify that the written IL names no forbidden store assembly or P/Invoke ([docs/recovered.md](docs/recovered.md), "Build identity"; [docs/game-pack.md](docs/game-pack.md), "Forbidden assemblies"). Running an un-stubbed Steam binary on PC can pass `--steam-appid <id>` if its `steam_api64.dll` needs `steam_appid.txt`.
 
 ## Building on Windows
 
-You need MinGW-w64 GCC 15, CMake, Ninja and Python 3, and the game installed through Steam.
+You need MinGW-w64 GCC 15, CMake, Ninja, Python 3, and your own copy of the game.
 
 ```sh
 cmake -G Ninja -B build && cmake --build build
@@ -35,14 +35,16 @@ The schemas come from UnityPy's type-tree package, whose source data has no lice
 ## Running
 
 ```sh
-build/radical.exe --game "C:\Program Files (x86)\Steam\steamapps\common\Terminator 2D NO FATE"
+build/radical.exe --game "<path to game folder>"
+# e.g. an un-stubbed Steam install:
+# build/radical.exe --game "C:\Program Files (x86)\Steam\steamapps\common\<Game>" --steam-appid <id>
 ```
 
 Logs and the icall report go to `work/run/`, and saves go to a sandbox in `work/sandbox/`, never your real save folder. `radical.exe --help` lists the options and exit codes. For automated runs, use `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null` and an explicit `--frames N`; [AGENTS.md](AGENTS.md) covers the other `RADICAL_*` variables tests use.
 
 ## Working on it
 
-[AGENTS.md](AGENTS.md) holds the rules every contributor and coding agent follows: no game files, no Steam emulation, hidden and silent test runs, one topic per pull request.
+[AGENTS.md](AGENTS.md) holds the rules every contributor and coding agent follows: no game files, store-agnostic engine (store APIs belong in each port), hidden and silent test runs, one topic per pull request.
 
 ## Licence
 

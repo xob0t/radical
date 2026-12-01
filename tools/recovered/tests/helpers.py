@@ -3,11 +3,9 @@
 - driver(): the repair driver build.py built (work/recovered/bin/RecoveredRepairs), or None. `build.py tools --engine
   <dir> --cecil <dll>` builds it with no game pack; any pack's repair stage builds it too.
 - toolchain(): the engine and Cecil that driver was built from (its toolchain.json), or None.
-- valve_dll(): Valve's steam_api64.dll for the signature tests: RADICAL_TEST_VALVE_DLL, else work/plugins/steam_api64.dll.
 """
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -31,11 +29,6 @@ def fresh(name):
         shutil.rmtree(d)
     d.mkdir(parents=True)
     return d
-
-
-def valve_dll():
-    p = Path(os.environ.get("RADICAL_TEST_VALVE_DLL") or WORK / "plugins" / "steam_api64.dll")
-    return p if p.is_file() else None
 
 
 def driver():

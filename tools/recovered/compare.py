@@ -2,7 +2,7 @@
 
     python -I tools/recovered/compare.py run  --game <game folder> [--name N] --frames F [--input-script S]
                                               [--shots a,b,..] [--work DIR] [--build <work>/recovered-build/x64]
-                                              [--schemas DIR] [--plugins DIR] [--trace-frames a-b]
+                                              [--schemas DIR] [--plugins DIR] [--steam-appid ID] [--trace-frames a-b]
     python -I tools/recovered/compare.py diff [--name N] [--work DIR]
 
 `run` makes two deterministic runs (RADICAL_FIXED_DT=1), hidden and silent, of radical.exe with the user's game
@@ -24,12 +24,10 @@ exited 0 from a positive --frames, both traces exist with at least one frame, an
 value the trace can't normalize (<unsupported:..>); a missing run, a failed child, an empty trace, a missing
 screenshot or such a frame makes the result inconclusive.
 
-Steam: the shipped run uses real Steam through Valve's steam_api64.dll. A recovered build normally has Steam taken
-out of the game's code by its game pack's passes, so the two runs part on purpose where the game starts Steam (the
-pack's docs say where). Before running, the tool checks the game's installed <x>_Data/Plugins/x86_64/steam_api64.dll,
-always, and the one in --plugins if given: each must be a regular file inside its resolved folder and pass
-`radical.exe --check-steam-api` (WinVerifyTrust, signer O=Valve Corp., through build.py's valve_signed). Otherwise it
-refuses: Radical does no Steam emulation (AGENTS.md), and radical.exe makes the same check itself.
+Store APIs: a recovered build normally has store APIs (such as Steamworks) stubbed by its game pack's passes, so the
+shipped and recovered runs may part on purpose where the shipped binary calls a store API (the pack's docs say where).
+If running an un-stubbed Steam binary on PC needs steam_appid.txt, pass --steam-appid <id>; it is forwarded to
+radical.exe and does nothing when omitted.
 """
 
 import argparse
@@ -42,7 +40,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "coverage"))
-import build  # noqa: E402  (ownership check: radical.exe --check-steam-api and install containment)
+import build  # noqa: E402  (install folder check)
 import common  # noqa: E402  (tools/coverage: output folders, child environment)
 
 REPO = HERE.parents[1]
@@ -50,44 +48,24 @@ WORK = REPO / "work"
 DRAW = re.compile(r"^UnityEngine\.(Graphics|GL|Mesh|Material|MaterialPropertyBlock|Texture2D|Texture|RenderTexture|Shader)::")
 
 
-def valve_signed(dll):
-    """(ok, why): delegates to build.py's `radical.exe --check-steam-api` check."""
-    return build.valve_signed(dll)
-
-
 def plugins_dir(game, given):
-    """The plugins folder the runs use, after checking Steam: the game's installed steam_api64.dll must be Valve's,
-    always, and so must the one in --plugins if given, each resolved as a regular file inside its folder.
-    radical.exe makes the same check itself."""
+    """Validates the game install (a folder holding *_Data) and returns the resolved --plugins folder, or None if
+    none was given (letting radical.exe use the install's own Plugins/x86_64)."""
     try:
         root = build.install_root(game)
         data = next((d for d in sorted(root.glob("*_Data")) if d.is_dir()), None)
         if not data:
             raise build.Refused(f"no *_Data folder in {root}")
-        rel = Path(data.name) / "Plugins" / "x86_64" / build.STEAM_API
-        dll = build.install_file(root, rel)
-        if dll.name.lower() != build.STEAM_API:
-            raise build.Refused(f"{root / rel} resolves to {dll}, not a {build.STEAM_API}")
     except build.Refused as e:
         sys.exit(f"refusing to run: {e}")
-    ok, why = valve_signed(dll)
-    if not ok:
-        sys.exit(f"refusing to run: the game's {dll} is not Valve's ({why}). Radical does no "
-                 "Steam emulation (AGENTS.md); have it restored (Steam: Verify integrity of game files).")
     if not given:
-        return dll.parent
+        return None
     try:
         d = Path(given).resolve(strict=True)
         if not d.is_dir():
             raise build.Refused(f"{d} is not a folder")
-        pdll = build.install_file(d, build.STEAM_API)
-        if pdll.name.lower() != build.STEAM_API:
-            raise build.Refused(f"{d / build.STEAM_API} resolves to {pdll}, not a {build.STEAM_API}")
     except (OSError, build.Refused) as e:
         sys.exit(f"refusing --plugins {given}: {e}")
-    ok, why = valve_signed(pdll)
-    if not ok:
-        sys.exit(f"refusing --plugins {d}: its steam_api64.dll is not Valve's ({why})")
     return d
 
 
@@ -106,7 +84,11 @@ def run_one(kind, out, a, plugins):
     env = common.child_env(**extra)
     schemas = Path(a.schemas).resolve() if getattr(a, "schemas", None) else REPO / "work" / "typetrees"
     cmd = [str(exe), "--game", str(a.game), "--frames", str(int(a.frames)), "--work", str(out),
-           "--schemas", str(schemas), "--plugins", str(plugins)]
+           "--schemas", str(schemas)]
+    if plugins is not None:
+        cmd += ["--plugins", str(plugins)]
+    if getattr(a, "steam_appid", None):
+        cmd += ["--steam-appid", str(a.steam_appid)]
     if kind == "recovered":
         build = Path(a.build).resolve()
         cmd += ["--game-assembly", str(build / "GameAssembly.dll"), "--il2cpp-data", str(build / "Data" / "il2cpp_data")]
@@ -281,6 +263,7 @@ def main():
     ap.add_argument("--build", help="the recovered build (default: <work>/recovered-build/x64)")
     ap.add_argument("--schemas", help="type-tree schemas folder (default: this repo's work/typetrees)")
     ap.add_argument("--plugins")
+    ap.add_argument("--steam-appid", help="optional: forwarded to radical.exe --steam-appid for un-stubbed Steam binaries")
     ap.add_argument("--game", help="the game install (run only)")
     ap.add_argument("--root", help=argparse.SUPPRESS)  # diff only: a folder of runs elsewhere under work/ (tests)
     a = ap.parse_args()

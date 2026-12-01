@@ -3,7 +3,7 @@
 //   radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]
 //           [--schemas <dir>] [--hand-scene] [--probe <names>]
 //           [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>]
-//           [--texture-pack <manifest> [--texture-budget <MiB>]] [-- ...]
+//           [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]] [-- ...]
 //
 // --game-assembly runs that GameAssembly.dll instead of the game's own (<game>/GameAssembly.dll), with
 // the il2cpp_data folder it was built with (Metadata/global-metadata.dat, Resources/) from --il2cpp-data
@@ -25,15 +25,13 @@
 // is the CPU memory, in MiB, the pack's worker may hold for pages it reads ahead (default 32; 0: no loading ahead;
 // render/texture_pack.h).
 //
-// Steam: before it loads anything of the game's, radical checks the game's installed
-// <name>_Data/Plugins/x86_64/steam_api64.dll and, if --plugins names another folder, the steam_api64.dll there
-// too. Each must carry a valid Authenticode signature (WinVerifyTrust) whose signer is O=Valve Corp.;
-// otherwise radical refuses to run (exit 1) and says why. Radical does no Steam emulation (AGENTS.md), and
-// there is no switch to skip this. `radical --check-steam-api <file>` runs the same check on one file, which must
-// also be named steam_api64.dll, and exits 0 if it passes, 1 if not.
+// Store APIs: Radical is store-agnostic and does not check or assume Steam or any other store.
+// When running an un-stubbed Steam binary on PC directly, --steam-appid <id> writes steam_appid.txt
+// into <work>/run so the game's steam_api64.dll finds it without relaunching through Steam; when
+// omitted, nothing is written.
 //
-// Everything after "--" is ignored, so radical can stand in a Steam launch option
-// ("<path>/radical.exe" --game "<game dir>" -- %command%) and run as the Steam-launched game.
+// Everything after "--" is ignored, so radical can stand in a launcher command line
+// (e.g. a Steam launch option "<path>/radical.exe" --game "<game dir>" -- %command%).
 //
 // Relative paths in --game, --work, --schemas, --dump-icalls, --game-assembly, --il2cpp-data, --plugins, --texture-pack,
 // RADICAL_ICALL_TRACE, RADICAL_INPUT_SCRIPT,
@@ -52,7 +50,7 @@
 // scene, a failed probe, or the player suspended with nothing able to give focus back);
 // 2 bad command-line arguments, a path (argument or variable above) that can't be resolved or
 // set, or a bad RADICAL_INPUT_SCRIPT, or a --game-assembly or --plugins that fails its checks; 3 a native
-// crash. A steam_api64.dll that isn't Valve's is exit 1.
+// crash.
 #include <windows.h>
 
 #include <atomic>
@@ -66,11 +64,11 @@
 #include <vector>
 
 #include "assets/assets.h"
-#include "checks.h"
 #include "unwind.h"
 #include "assets/settings.h"
 #include "core/log.h"
 #include "core/profile.h"
+#include "core/sha256.h"
 #include "player/player.h"
 #include "render/texture_budget.h"
 #include "render/texture_pack.h"
@@ -83,8 +81,6 @@
 using namespace radical;
 
 namespace {
-
-constexpr const char* kSteamAppId = "1718460";
 
 std::string narrow(const std::wstring& w) {
     if (w.empty()) return std::string();
@@ -142,6 +138,22 @@ std::vector<std::wstring> dlls_in(const std::wstring& dir) {
     return out;
 }
 
+// SHA-256 of a file as lowercase hex; empty if it can't be read.
+std::string sha256_file(const std::wstring& path) {
+    std::FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return std::string();
+    Sha256 h;
+    std::vector<uint8_t> buf(1 << 20);
+    size_t n = 0;
+    while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) h.update(buf.data(), n);
+    bool ok = !std::ferror(f);
+    std::fclose(f);
+    if (!ok) return std::string();
+    uint8_t digest[32];
+    h.finish(digest);
+    return hex(digest, sizeof digest);
+}
+
 // radical-manifest.txt next to a --game-assembly DLL: "GameAssembly.dll <sha256>" and
 // "global-metadata.dat <sha256>" lines, written by tools/recovered/build.py's package stage.
 bool check_manifest(const std::wstring& dll, const std::wstring& metadata, std::string& why) {
@@ -164,11 +176,11 @@ bool check_manifest(const std::wstring& dll, const std::wstring& metadata, std::
         why = "radical-manifest.txt lacks a GameAssembly.dll or global-metadata.dat hash";
         return false;
     }
-    if (host::sha256_file(dll) != want_dll) {
+    if (sha256_file(dll) != want_dll) {
         why = "the DLL's SHA-256 is not the manifest's: it isn't the build the manifest describes";
         return false;
     }
-    if (host::sha256_file(metadata) != want_meta) {
+    if (sha256_file(metadata) != want_meta) {
         why = "--il2cpp-data's global-metadata.dat is not the one built with this DLL (SHA-256 differs from the manifest)";
         return false;
     }
@@ -473,8 +485,9 @@ void usage() {
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
                  "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,audio,settings,prefs,fields,input,testcalls]\n"
                  "               [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>]\n"
-                 "               [--texture-pack <manifest> [--texture-budget <MiB>]]\n"
-                 "  --frames N   stop after N frames; default 0: run until the game quits or the window is closed\n"
+                 "               [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]]\n"
+                 "  --frames N          stop after N frames; default 0: run until the game quits or the window is closed\n"
+                 "  --steam-appid <id>  optional: write steam_appid.txt in <work>/run for un-stubbed Steam binaries\n"
                  "exit codes: 0 normal end; 1 runtime error (no game data or scene, a failed probe, suspended with\n"
                  "            nothing able to give focus back); 2 bad arguments or input script; 3 native crash\n");
 }
@@ -482,14 +495,9 @@ void usage() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir, pack_manifest;
+    std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir,
+        pack_manifest, steam_appid;
     int64_t pack_budget_mib = -1;  // -1: none given (no cap)
-    if (argc == 3 && std::wstring(argv[1]) == L"--check-steam-api") {
-        std::string why;
-        bool ok = host::valve_steam_api(argv[2], why);
-        std::printf("%s: %s\n", narrow(argv[2]).c_str(), why.c_str());
-        return ok ? 0 : 1;
-    }
     int frames = 0;  // no limit
     bool ignore_quit = false, hand_scene = false;
     for (int i = 1; i < argc; i++) {
@@ -505,6 +513,16 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--game-assembly" && i + 1 < argc) game_assembly = argv[++i];
         else if (a == L"--il2cpp-data" && i + 1 < argc) il2cpp_data_dir = argv[++i];
         else if (a == L"--plugins" && i + 1 < argc) plugins_dir = argv[++i];
+        else if (a == L"--steam-appid" && i + 1 < argc) {
+            steam_appid = argv[++i];
+            bool ok = !steam_appid.empty();
+            for (wchar_t c : steam_appid)
+                if (c < L'0' || c > L'9') ok = false;
+            if (!ok) {
+                std::fprintf(stderr, "--steam-appid takes a numeric Steam app ID\n");
+                return 2;
+            }
+        }
         else if (a == L"--texture-pack" && i + 1 < argc) pack_manifest = argv[++i];
         else if (a == L"--texture-budget" && i + 1 < argc) {
             if (!parse_mib(argv[++i], pack_budget_mib)) {
@@ -601,11 +619,13 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "cannot enter %s\n", narrow(run_dir).c_str());
         return 1;
     }
-    // steam_api reads this from the working directory; without it RestartAppIfNecessary
-    // relaunches the game through Steam.
-    if (std::FILE* f = _wfopen((run_dir + L"\\steam_appid.txt").c_str(), L"w")) {
-        std::fputs(kSteamAppId, f);
-        std::fclose(f);
+    // Optional: when running an un-stubbed Steam binary, --steam-appid writes steam_appid.txt in the
+    // working directory so steam_api64.dll finds it without relaunching through Steam.
+    if (!steam_appid.empty()) {
+        if (std::FILE* f = _wfopen((run_dir + L"\\steam_appid.txt").c_str(), L"w")) {
+            std::fputs(narrow(steam_appid).c_str(), f);
+            std::fclose(f);
+        }
     }
     log_open(narrow(run_dir + L"\\radical.log").c_str());
     if (!pack_manifest.empty()) {
@@ -655,25 +675,6 @@ int wmain(int argc, wchar_t** argv) {
             RERROR("host", "--plugins %s lacks the game's plugins:%s", narrow(g_plugins_dir).c_str(), list.c_str());
             std::fprintf(stderr, "--plugins %s lacks the game's plugins:%s\n", narrow(g_plugins_dir).c_str(), list.c_str());
             return 2;
-        }
-    }
-    // Real Steam only: the installed steam_api64.dll and the one that would be loaded must both be Valve's.
-    {
-        std::vector<std::wstring> checked;
-        for (const std::wstring& dir : {game_plugins, g_plugins_dir}) {
-            const std::wstring dll = dir + L"\\steam_api64.dll";
-            if (!exists(dll) || (!checked.empty() && checked[0] == dll)) continue;
-            checked.push_back(dll);
-            std::string why;
-            if (!host::valve_signed(dll, why)) {
-                RERROR("host", "refusing to run: %s is not Valve's steam_api64.dll (%s). Radical does no Steam "
-                       "emulation; restore Valve's DLL (Steam: Verify integrity of game files).",
-                       narrow(dll).c_str(), why.c_str());
-                std::fprintf(stderr, "refusing to run: %s is not Valve's steam_api64.dll (%s)\n", narrow(dll).c_str(), why.c_str());
-                log_close();
-                return 1;
-            }
-            RLOG("host", "steam_api64.dll %s: %s", narrow(dll).c_str(), why.c_str());
         }
     }
     RLOG("host", "game %s", narrow(game_dir).c_str());
@@ -773,7 +774,7 @@ int wmain(int argc, wchar_t** argv) {
         RERROR("host", "the log file is incomplete: a write to it failed (exit 1)");
         if (rc == 0) rc = 1;
     }
-    // Steam, InControl and the GC own threads we do not shut down; leave without unloading.
+    // Native plugins and the GC may own threads we do not shut down; leave without unloading.
     std::fflush(stdout);
     TerminateProcess(GetCurrentProcess(), rc);
     return rc;

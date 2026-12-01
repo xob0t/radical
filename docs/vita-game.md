@@ -31,7 +31,7 @@ bash tools/recovered/vita_emu.sh --vpk <dir>/recovered-build/armv7/vpk/radical_v
 
 `python -I -B tools/frames.py <run>/frames.tsv [first-last ...]` summarizes a run's per-frame record by frame range: work time p50, p99 and max, the texture pack's residency, page loads and evictions, and the peak of each heap the host records.
 
-The game's data folder must be on green where the pack's `vita.data` says before a run (`ux0:radical-data/<game>/Data`, with the schemas in `ux0:radical-data/typetrees`). The port stages it from the user's own install after its ownership check, and Radical has no staging tool of its own. `vita_emu.sh` refuses a run when the data isn't there.
+The game's data folder must be on green where the pack's `vita.data` says before a run (`ux0:radical-data/<game>/Data`, with the schemas in `ux0:radical-data/typetrees`). The port stages it from the user's own install after its build identity check, and Radical has no staging tool of its own. `vita_emu.sh` refuses a run when the data isn't there.
 
 `vita_emu.sh` exits 0 only for a run that passed (`vita_result.py`): `vita3k shot` exited 0 and named this run's results folder (there is no fallback to the newest folder), the guest's `radical.log` names the run ID the script put in `run.txt`, its last line of the kind is `RESULT exit 0`, and with `--frames` the icall report says that many frames completed. `--input` copies an input script next to `run.txt` and sets `RADICAL_INPUT_SCRIPT`. The saves (`ux0:data/radical`) stay on the instance between runs and come back in `<run>/saves/`; `--clear-saves` starts with none.
 

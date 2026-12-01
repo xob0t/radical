@@ -3,8 +3,8 @@ r"""Tests for the game pack loader (tools/recovered/pack.py, docs/game-pack.md) 
     python -I -m unittest discover -s tools/recovered/tests -v
 
 A full pack loads with its paths resolved against the pack folder and ${NAME} taken from the environment; the driver
-options come out as the driver reads them; the steam_api64.dll the ownership check verifies is derived from the
-metadata's data folder, and a pack can't name it. Each of these is refused: unknown, missing or duplicate keys; a
+options come out as the driver reads them; the build identity check verifies binary and metadata hashes, and legacy
+game.steam_api is refused. Each of these is refused: unknown, missing or duplicate keys; a
 format that isn't the integer 1; an unset variable (only where its value is used); a glob that matches nothing; a game
 path that is absolute, anchored (\foo, C:foo, \\server\share) or leaves the install; metadata outside a <name>_Data
 folder; a bad hash; assembly names that aren't single Windows file names or repeat ignoring case; reference strings
@@ -85,7 +85,8 @@ class PackLoad(unittest.TestCase):
         self.assertEqual(p.name, "demo")
         self.assertEqual(p.install(), (self.root / "game").resolve())
         self.assertEqual(p.metadata, Path("Demo_Data/il2cpp_data/Metadata/global-metadata.dat"))
-        self.assertEqual(p.steam_api, Path("Demo_Data/Plugins/x86_64/steam_api64.dll"))
+        self.assertEqual(p.data, Path("Demo_Data"))
+        self.assertFalse(hasattr(p, "steam_api"))
         self.assertEqual(p.builds, {(H, "b" * 64): "v1"})
         self.assertEqual(p.tool("engine"), (self.tools / "engine").resolve())
         self.assertIsNone(p.tool("unity"))
@@ -164,11 +165,12 @@ class PackLoad(unittest.TestCase):
         self.refused(lambda d: d["game"].update(metadata="\\Demo_Data\\il2cpp_data\\Metadata\\global-metadata.dat"),
                      "inside the game install")
 
-    def test_steam_api_is_not_the_packs(self):
-        # The pack can't point the Valve check at another signed file (GameOverlayRenderer64.dll, say).
+    def test_legacy_steam_api_key_refused(self):
+        # Legacy packs that still set game.steam_api fail with a clear message.
         self.refused(lambda d: d["game"].update(steam_api="GameOverlayRenderer64.dll"),
-                     "doesn't say where steam_api64.dll is")
-        self.refused(lambda d: d["game"].update(steam_api="Demo_Data/Plugins/x86_64/steam_api64.dll"), "doesn't say")
+                     "store-agnostic")
+        self.refused(lambda d: d["game"].update(steam_api="Demo_Data/Plugins/x86_64/steam_api64.dll"),
+                     "game.steam_api")
 
     def test_metadata_layout(self):
         for bad in ("global-metadata.dat", "Demo/il2cpp_data/Metadata/global-metadata.dat",

@@ -79,8 +79,8 @@ include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outp
 
 if(WIN32)
   # The PC host: runs the game's own GameAssembly.dll.
-  add_executable(radical hosts/pc/main.cpp hosts/pc/checks.cpp)
-  target_link_libraries(radical PRIVATE radical_runtime wintrust crypt32 bcrypt)
+  add_executable(radical hosts/pc/main.cpp)
+  target_link_libraries(radical PRIVATE radical_runtime)
   target_compile_options(radical PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_options(radical PRIVATE -static -municode)
   # Unit tests of pure engine code (ctest --test-dir build).

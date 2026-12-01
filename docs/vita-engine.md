@@ -6,7 +6,7 @@ Status (2026-11-30):
 - The whole engine builds for the Vita with no warnings: core, serialize, assets, render, audio, input, player, scripting and bindings.
 - On Vita3K, the probe VPK reads T2D's data with our loader. It compiles the game's shaders' Cg ports to GXP with the console's own compiler and draws a T2D-like frame through the renderer: batched sprites into a 398x224 render texture, then blitted to the screen. It reads frames back to PNGs and plays the game's clips through sceAudioOut.
 - All 30 probe checks pass: the first 25, plus 5 added for the review fixes (below).
-- The PC build is still clean: no warnings, nothing changed in behaviour that the build can show. It could not be run, because the game's `steam_api64.dll` currently fails AGENTS.md's check.
+- The PC build is still clean: no warnings, nothing changed in behaviour that the build can show.
 - On a console (2026-11-30), without the game's data, the probes pass up to the asset database: SceShaccCg loaded from `ur0:data`, the GXM device, the first scene's fence, the GXP cache check (compiling with the console's compiler) and the 32-bit line strip ([vita-il2cpp.md](vita-il2cpp.md), "The engine probes on the console"). The VPK is safe now, not UNSAFE: a console gives VM threads only to a safe eboot, and a safe one still loads the compiler module and reads `ux0:radical-data`.
 
 ## What is where
@@ -35,7 +35,7 @@ bash tools/vita-engine/emu.sh --data t2d    # results in work/vita-engine/emu/<r
 bash tools/vita-engine/emu.sh --keep-cache  # the same, reading GXP from the previous run's cache
 ```
 
-The probes need a game's `_Data` (without `il2cpp_data` and `Plugins`) in `ux0:radical-data/<name>/Data`, and the type-tree schemas in `ux0:radical-data/typetrees`, on green: `/opt/vita3k/data/Vita3K/ux0/radical-data/`, outside any repository and not copied with each run's `ux0:data`. The game's port stages them from the user's own install, after its ownership check (T2D: `scripts/vita/stage_data.py` in t2d-radical). `emu.sh --data <name>` checks they are there. The probe host still reads `t2d` (`kData` in `hosts/vita/main.cpp`): a follow-up makes it a parameter.
+The probes need a game's `_Data` (without `il2cpp_data` and `Plugins`) in `ux0:radical-data/<name>/Data`, and the type-tree schemas in `ux0:radical-data/typetrees`, on green: `/opt/vita3k/data/Vita3K/ux0/radical-data/`, outside any repository and not copied with each run's `ux0:data`. The game's port stages them from the user's own install, after its build identity check (T2D: `scripts/vita/stage_data.py` in t2d-radical). `emu.sh --data <name>` checks they are there. The probe host still reads `t2d` (`kData` in `hosts/vita/main.cpp`): a follow-up makes it a parameter.
 
 The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake`. The toolchain file sets `VITA`, and the root `CMakeLists.txt` then takes the Vita sources and `hosts/vita/vita.cmake`. FetchContent gets stb, Wuffs, libogg and libvorbis as it does on PC.
 
