@@ -1139,7 +1139,8 @@ def stage_vpk(p, a):
         sys.exit(f"vpk: {e}")
     try:
         used = vita.build(p.package, p.unity, inside_work(p.vpk), host=a.vita_host, jobs=a.vita_jobs,
-                          heap_mb=a.vita_heap_mb, opt=a.vita_opt, gc_time_slice_ms=gc)
+                          heap_mb=a.vita_heap_mb, opt=a.vita_opt, gc_time_slice_ms=gc,
+                          fail_out=inside_work(p.arch_dir / "vpk-failed"))
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
     # The record names what was built: the package, Radical sources and Unity files the build host actually had.

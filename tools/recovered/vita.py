@@ -40,10 +40,12 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -94,6 +96,20 @@ OPT = re.compile(r"-[A-Za-z0-9_=.,+-]+( -[A-Za-z0-9_=.,+-]+)*")
 CMAKE_DEF = re.compile(r"-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?=[A-Za-z0-9_=.,:/+-]*")
 LOCK_WAIT = 3600
 LOCK_LOST_RC = 42
+SSH_OPTS = (
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=20",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=3",
+)
+SSH_SHORT_TIMEOUT = 60
+SSH_ORPHAN_TIMEOUT = 300
+SSH_TRANSFER_FLOOR = 120
+SSH_TRANSFER_RATE = 64 * 1024  # conservative 64 KiB/s
+SSH_TRANSFER_TIMEOUT = 600
+SSH_CLEANUP_TIMEOUT = 30
+SSH_BUILD_REMOTE_TIMEOUT = 7200  # 2h remote limit around docker run
+SSH_BUILD_TIMEOUT = SSH_BUILD_REMOTE_TIMEOUT + 120  # matching local deadline with grace
 ARTIFACT_SHA_PREFIX = "RADICAL_ARTIFACT_SHA256 "
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 ARTIFACTS = (
@@ -113,13 +129,119 @@ def log(msg):
     print(msg, flush=True)
 
 
-def ssh(host, command, stdin=None, capture=True, check=True):
-    r = subprocess.run(["ssh", host, command], input=stdin, capture_output=capture)
+def transfer_timeout(nbytes):
+    """Transfer deadline in seconds: a floor plus payload size at a conservative 64 KiB/s rate."""
+    return max(SSH_TRANSFER_FLOOR, int(SSH_TRANSFER_FLOOR + max(0, int(nbytes)) / SSH_TRANSFER_RATE))
+
+
+def _kill_tree(proc):
+    """Terminates proc and all of its descendants so grandchildren (such as ssh.exe spawned by scp.exe on Windows)
+    cannot outlive a timeout or keep handles open."""
+    if proc is None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run_remote(cmd, desc, stdin=None, capture=True, timeout=SSH_SHORT_TIMEOUT):
+    """Runs a remote helper command (ssh/scp) with temp-file output capture (never blocking on pipe closure when a
+    grandchild holds a pipe open) and full process-tree termination on timeout or interruption."""
+    stdin_f = None
+    stdout_f = None
+    stderr_f = None
+    try:
+        popen_kw = {}
+        if stdin is None:
+            popen_kw["stdin"] = subprocess.DEVNULL
+        else:
+            stdin_f = tempfile.TemporaryFile()
+            stdin_f.write(stdin.encode("utf-8") if isinstance(stdin, str) else stdin)
+            stdin_f.flush()
+            stdin_f.seek(0)
+            popen_kw["stdin"] = stdin_f
+        if capture == "stdout":
+            stdout_f = tempfile.TemporaryFile()
+            popen_kw["stdout"] = stdout_f
+        elif capture:
+            stdout_f = tempfile.TemporaryFile()
+            stderr_f = tempfile.TemporaryFile()
+            popen_kw["stdout"] = stdout_f
+            popen_kw["stderr"] = stderr_f
+        if os.name != "nt":
+            popen_kw["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kw)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            raise Failed(f"{desc}: timed out after {timeout} s")
+        except BaseException:
+            _kill_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            raise
+        out_bytes = None
+        err_bytes = None
+        if stdout_f is not None:
+            stdout_f.seek(0)
+            out_bytes = stdout_f.read()
+        if stderr_f is not None:
+            stderr_f.seek(0)
+            err_bytes = stderr_f.read()
+        return subprocess.CompletedProcess(cmd, proc.returncode, out_bytes, err_bytes)
+    finally:
+        for fh in (stdin_f, stdout_f, stderr_f):
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+
+def ssh_cmd(host, command, has_stdin=False):
+    return ["ssh", *SSH_OPTS, *([] if has_stdin else ["-n"]), host, command]
+
+
+def ssh_run(host, command, stdin=None, capture=True, timeout=SSH_SHORT_TIMEOUT):
+    cmd = ssh_cmd(host, command, has_stdin=stdin is not None)
+    short = f"{command[:120]}{' ...' if len(command) > 120 else ''}"
+    return _run_remote(cmd, f"ssh {host}: {short}", stdin=stdin, capture=capture, timeout=timeout)
+
+
+def ssh(host, command, stdin=None, capture=True, check=True, timeout=SSH_SHORT_TIMEOUT):
+    r = ssh_run(host, command, stdin=stdin, capture=capture, timeout=timeout)
     if check and r.returncode != 0:
         err = (r.stderr or b"").decode("utf-8", "replace").strip()
         raise Failed(f"ssh {host}: exit {r.returncode}: {command[:120]}{' ...' if len(command) > 120 else ''}"
                      + (f"\n{err}" if err else ""))
     return (r.stdout or b"").decode("utf-8", "replace") if capture else ""
+
+
+def scp(host, remote_path, dst, timeout=SSH_TRANSFER_TIMEOUT):
+    cmd = ["scp", "-q", *SSH_OPTS, f"{host}:{remote_path}", str(dst)]
+    return _run_remote(cmd, f"scp {host}:{remote_path}", capture=True, timeout=timeout)
 
 
 def sha256(path):
@@ -362,7 +484,7 @@ def remote_lock(host, name, wait=LOCK_WAIT):
                f"sh -c {shlex.quote(helper)} _ {shlex.quote(token)} {shlex.quote(owner_path)}")
     log(f"taking {host}:{path}")
     t = time.time()
-    proc = subprocess.Popen(["ssh", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", host, command],
+    proc = subprocess.Popen(ssh_cmd(host, command, has_stdin=True),
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     if proc.stdout.readline().strip() != b"LOCKED":
         proc.kill()
@@ -447,7 +569,7 @@ def send(host, files, remote_dir, digest=None, require_digest=False, lock=None):
            f"{lock_check}"
            f"if [ -e {q} ]; then mv -T {q} {old_q}; fi; "
            f"mv -T {tmp_q} {q}; rm -rf {old_q}")
-    ssh(host, cmd, stdin=data)
+    ssh(host, cmd, stdin=data, timeout=transfer_timeout(max(len(data), size)))
     if lock is not None:
         lock.check_alive()
     log(f"  {len(data) / 2**20:.1f} MiB compressed, {time.time() - t:.0f} s")
@@ -479,19 +601,38 @@ def publish_unity(host, files, remote_base=REMOTE, digest=None):
            f"printf '%s\\n' {actual_digest} > {tmp}/{mq}; "
            f"chmod -R a-w {tmp}; "
            f"mv -T {tmp} {q} 2>/dev/null || {{ chmod -R u+w {tmp}; rm -rf {tmp}; }}")
-    ssh(host, cmd, stdin=data)
+    ssh(host, cmd, stdin=data, timeout=transfer_timeout(max(len(data), size)))
     have = ssh(host, f"cat {q}/{mq} 2>/dev/null || true").strip()
     if have != actual_digest:
         raise Failed(f"{host}:{remote_dir} holds another copy ({DIGEST_MARKER} {have or 'missing'}); remove it")
     return True, actual_digest, remote_dir
 
 
-def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None):
+def _clear_fail_logs(fail_dir, owned_dir):
+    """Clears stale failure logs at the start of an attempt. When `owned_dir` is True (pipeline's vpk-failed/),
+    removes the whole directory; for a standalone caller's default <out>-failed, removes only known log artifacts."""
+    if owned_dir:
+        if fail_dir.exists():
+            shutil.rmtree(fail_dir)
+    elif fail_dir.is_dir():
+        for _, local in ARTIFACTS:
+            if local.endswith(".log") and (fail_dir / local).is_file():
+                (fail_dir / local).unlink()
+
+
+def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
+          fail_out=None):
     """Builds the package into <out>/radical_vita_game.vpk. Returns what it was built from: radical_sources,
     libil2cpp, package (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt and
     gc_time_slice_ms. Raises Failed."""
     package = Path(package).resolve()
     out = Path(out).resolve()
+    if fail_out is not None:
+        fail_dir = Path(fail_out).resolve()
+    elif out.parent == package:
+        fail_dir = package.parent / f"{out.name}-failed"
+    else:
+        fail_dir = out.parent / f"{out.name}-failed"
     eff = settings(heap_mb, opt, gc_time_slice_ms)
     for d in extra:
         if not CMAKE_DEF.fullmatch(d):
@@ -503,6 +644,7 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
     title_id(package)
     package_files(package)
     unity_files(unity)
+    _clear_fail_logs(fail_dir, owned_dir=fail_out is not None)
     for _ in range(4):
         tid = title_id(package)
         game = f"{REMOTE}/game/{tid}"
@@ -522,7 +664,8 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
             ssh(host, f"set -e; {lock_check}"
                       f"ids=$(docker ps -aq --filter label={shlex.quote(label)}); "
                       f"if [ -n \"$ids\" ]; then {lock_check}docker rm -f $ids >/dev/null; fi; "
-                      f"{lock_check}rm -rf {shlex.quote(game)}/out-*")
+                      f"{lock_check}rm -rf {shlex.quote(game)}/out-*",
+                timeout=SSH_ORPHAN_TIMEOUT)
             unity_list = unity_files(unity)
             _, u_digest, unity_remote = publish_unity(host, unity_list)
             if lock is not None:
@@ -614,12 +757,20 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
             t = time.time()
             r = None
             tmp_out = None
-            out_existed = out.exists()
+            dest_dir = None
+            dest_existed = False
             fetched = []
             try:
-                r = subprocess.run(["ssh", host, f"docker run --rm --name {shlex.quote(name)} --label {shlex.quote(label)} "
-                                                 f"-v {REMOTE}:/w {IMAGE} bash -c {shlex.quote(script)}"],
-                                   stdout=subprocess.PIPE)
+                docker_cmd = (
+                    f"rc=0; "
+                    f"timeout -k 30 {int(SSH_BUILD_REMOTE_TIMEOUT)} "
+                    f"docker run --rm --name {shlex.quote(name)} --label {shlex.quote(label)} "
+                    f"-v {REMOTE}:/w {IMAGE} bash -c {shlex.quote(script)} || rc=$?; "
+                    f"if [ \"$rc\" -eq 124 ] || [ \"$rc\" -eq 137 ]; then "
+                    f"timeout -k 10 {int(SSH_CLEANUP_TIMEOUT)} docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true; "
+                    f"fi; exit $rc"
+                )
+                r = ssh_run(host, docker_cmd, capture="stdout", timeout=SSH_BUILD_TIMEOUT)
                 raw_out = getattr(r, "stdout", b"") or b""
                 if isinstance(raw_out, bytes):
                     raw_out = raw_out.decode("utf-8", "replace")
@@ -640,12 +791,30 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
                     want_files = [local for _, local in ARTIFACTS if local.endswith(".log") and local in expected_hashes]
 
                 if want_files:
-                    out.mkdir(parents=True, exist_ok=True)
-                    tmp_out = out / f".fetch-{secrets.token_hex(6)}"
+                    size_map = {}
+                    try:
+                        sz_cmd = (
+                            f"for f in {' '.join(shlex.quote(local) for local in want_files)}; do "
+                            f"p={shlex.quote(stage_remote)}/\"$f\"; "
+                            f"[ -f \"$p\" ] && printf '%s %s\\n' \"$f\" \"$(wc -c < \"$p\" | tr -d '[:space:]')\"; "
+                            f"done"
+                        )
+                        sz_out = ssh(host, sz_cmd, check=False, timeout=SSH_SHORT_TIMEOUT)
+                        for line in sz_out.splitlines():
+                            parts = line.split()
+                            if len(parts) == 2 and parts[1].isdigit():
+                                size_map[parts[0]] = int(parts[1])
+                    except Failed:
+                        pass
+                    dest_dir = out if r.returncode == 0 else fail_dir
+                    dest_existed = dest_dir.exists()
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_out = dest_dir / f".fetch-{secrets.token_hex(6)}"
                     tmp_out.mkdir()
                     for local in want_files:
                         dst = tmp_out / local
-                        scp_r = subprocess.run(["scp", "-q", f"{host}:{stage_remote}/{local}", str(dst)])
+                        dl_timeout = transfer_timeout(size_map[local]) if local in size_map else SSH_TRANSFER_TIMEOUT
+                        scp_r = scp(host, f"{stage_remote}/{local}", dst, timeout=dl_timeout)
                         if scp_r.returncode != 0 or not dst.is_file():
                             if r.returncode == 0:
                                 raise Failed(f"failed to download {local} from {host}:{stage_remote}")
@@ -657,7 +826,7 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
                         fetched.append(local)
                     verify_remote_lock(host, lock)
                     for local in fetched:
-                        os.replace(tmp_out / local, out / local)
+                        os.replace(tmp_out / local, dest_dir / local)
                     if r.returncode == 0:
                         for _, local in ARTIFACTS:
                             if local not in fetched and (out / local).exists():
@@ -665,25 +834,32 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
             finally:
                 if tmp_out is not None and tmp_out.exists():
                     shutil.rmtree(tmp_out, ignore_errors=True)
-                if not out_existed and out.is_dir():
+                if dest_dir is not None and not dest_existed and dest_dir.is_dir():
                     try:
-                        out.rmdir()
+                        dest_dir.rmdir()
                     except OSError:
                         pass
                 if r is None or r.returncode != 0:
                     try:
-                        subprocess.run(["ssh", host, f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true"],
-                                       capture_output=True, timeout=30)
+                        ssh_run(host, f"timeout -k 5 20 docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true",
+                                timeout=SSH_CLEANUP_TIMEOUT)
                     except Exception:
                         pass
                 try:
-                    subprocess.run(["ssh", host, f"rm -rf {shlex.quote(stage_remote)} >/dev/null 2>&1 || true"],
-                                   capture_output=True, timeout=30)
+                    ssh_run(host, f"rm -rf {shlex.quote(stage_remote)} >/dev/null 2>&1 || true",
+                            timeout=SSH_CLEANUP_TIMEOUT)
                 except Exception:
                     pass
-        log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {out}")
         if r.returncode != 0:
-            raise Failed(f"the build on {host} failed (exit {r.returncode}); see {out / 'build.log'}")
+            log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {fail_dir}")
+            prefix = (f"the build on {host} timed out after {SSH_BUILD_REMOTE_TIMEOUT} s"
+                      if r.returncode == 124 else f"the build on {host} failed (exit {r.returncode})")
+            if "build.log" in fetched and (fail_dir / "build.log").is_file():
+                raise Failed(f"{prefix}; see {fail_dir / 'build.log'}")
+            if fetched and (fail_dir / fetched[0]).is_file():
+                raise Failed(f"{prefix}; see {fail_dir / fetched[0]}")
+            raise Failed(f"{prefix}; no build log was produced")
+        log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {out}")
         if not (out / "radical_vita_game.vpk").is_file():
             raise Failed(f"no VPK came back from {host}")
         return {"radical_sources": src_digest, "libil2cpp": u_digest, "package": pkg_digest,
