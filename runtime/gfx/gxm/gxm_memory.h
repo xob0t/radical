@@ -1,8 +1,8 @@
 // Pure-logic memory management for the sceGxm backend (device_gxm.cpp):
-//   - GxmHeap: suballocates first-fit from shared kernel memory blocks up to `block_size_` (so
-//     8-16 MiB textures share and reuse mapped 16 MiB CDRAM blocks instead of paying a 27-61 ms
-//     kernel allocation hitch on reload), gives requests larger than `block_size_` a dedicated
-//     block (`own`), and releases empty shared blocks when a kernel allocation fails (retrying
+//   - GxmHeap: suballocates first-fit from shared kernel memory blocks for requests below
+//     `block_size_ / 2`, gives requests of `block_size_ / 2` or more a right-sized dedicated
+//     block (`own`) so mixed-size allocations don't strand small live allocations across multiple
+//     shared blocks, and releases empty shared blocks when a kernel allocation fails (retrying
 //     once) or when asked during reclaim.
 //   - RetiredQueue: allocations waiting on a GPU scene fence, popped in scene order (min-heap) so
 //     an entry from the scene in progress never blocks freeing older finished entries behind it.
@@ -49,14 +49,15 @@ public:
     GxmHeap(const GxmHeap&) = delete;
     GxmHeap& operator=(const GxmHeap&) = delete;
 
-    // Requests larger than one shared block always need a dedicated kernel block.
+    // Requests of at least half a shared block get their own right-sized kernel block so
+    // mixed-size allocations don't strand small live allocations across multiple shared blocks.
     bool needs_own_block(size_t size) const {
-        return align_up_size(std::max<size_t>(size, 16), 16) > block_size_;
+        return align_up_size(std::max<size_t>(size, 16), 16) >= block_size_ / 2;
     }
 
     uint8_t* alloc(size_t size, size_t align, size_t& got) {
         size = align_up_size(std::max<size_t>(size, 16), 16);
-        const bool own_only = size > block_size_;
+        const bool own_only = size >= block_size_ / 2;
         const size_t limit_need = own_only ? align_up_size(size, granule_) : size;
         if (limit_ && uint64_t(stats_.used) + uint64_t(limit_need) > uint64_t(limit_)) return nullptr;
         if (own_only) {
@@ -78,18 +79,6 @@ public:
                 got = size;
                 note_alloc(got);
                 return p;
-            }
-        }
-        // If kernel memory has less than a full shared block free (e.g. 8-15 MiB of CDRAM left)
-        // and the request is at least half a block, try a right-sized dedicated block.
-        if (size >= block_size_ / 2) {
-            const size_t own_size = align_up_size(size, granule_);
-            if (own_size < block_size_ && (!limit_ || uint64_t(stats_.used) + uint64_t(own_size) <= uint64_t(limit_))) {
-                if (Block* b = new_block_with_retry(own_size, true)) {
-                    got = b->size;
-                    note_alloc(got);
-                    return b->base;
-                }
             }
         }
         return nullptr;

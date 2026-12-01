@@ -120,6 +120,16 @@ void publish_hook(bool before) {
     t_publishing_fails = before && g_fail_publish.load();
 }
 
+// A publish hook that holds the worker after a successful read and before it publishes, so a test
+// can cancel and then adopt the in-flight page before publish runs.
+std::atomic<bool> g_adopt_before_publish{false};
+std::atomic<bool> g_adopt_resume_worker{false};
+void adopt_hold_hook(bool before) {
+    if (!before) return;
+    g_adopt_before_publish = true;
+    while (!g_adopt_resume_worker.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
 #ifdef _WIN32
 std::string g_dir;
 constexpr int kPages = 48;
@@ -1155,6 +1165,34 @@ int main() {
         out.reset();
         expect(eventually([&] { return pl.counters().prepared == 2; }) && pl.take(1, out) == Preloader::Take::Prepared,
                "batch claim: page 1 is then prepared once page 2 is taken");
+        out.reset();
+        pl.stop();
+    }
+    // Review Finding 2: Batch::claim adopting a cancelled in-flight read must clear drop_working_
+    // so the worker publishes the page instead of discarding it as wasted.
+    {
+        g_adopt_before_publish = false;
+        g_adopt_resume_worker = false;
+        Preloader pl(folder, table(kPage), 2 * kPage);
+        pl.set_test_publish_hook(adopt_hold_hook);
+        expect(pl.start() && pl.enqueue(0, 1), "adopt cancelled: worker starts reading page 0");
+        expect(eventually([&] { return g_adopt_before_publish.load(); }),
+               "adopt cancelled: worker paused after read, before publish");
+        pl.cancel_all();
+        Preloader::Enqueued status;
+        {
+            Preloader::Batch batch(pl);
+            status = batch.claim(0, Preloader::kUpperBand + 2, true);
+        }
+        expect(status == Preloader::Enqueued::Adopted, "adopt cancelled: claim reports Adopted");
+        g_adopt_resume_worker = true;
+        expect(eventually([&] { return pl.idle(); }), "adopt cancelled: worker finishes publishing");
+        const Preloader::Counters c = pl.counters();
+        Prepared out;
+        const Preloader::Take result = pl.take(0, out);
+        expect(c.adopted == 1 && c.wasted == 0 && c.prepared == 1 && c.failed == 0 &&
+                   result == Preloader::Take::Prepared && taken(out) == page_bytes(0, kPage),
+               "adopt cancelled: adopted page is published and handed out (not wasted)");
         out.reset();
         pl.stop();
     }

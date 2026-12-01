@@ -232,8 +232,9 @@ public:
     // A buffer (see BufferUsage). data, if given, is its initial contents (size bytes).
     virtual std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data = nullptr,
                                                   BufferUsage usage = BufferUsage::Dynamic) = 0;
-    // Dynamic buffers: replaces the contents with size bytes.
-    virtual void update_buffer(Buffer* b, const void* data, size_t size) = 0;
+    // Dynamic buffers: replaces the contents with size bytes. False if nothing was written (the
+    // buffer's contents are then unchanged).
+    virtual bool update_buffer(Buffer* b, const void* data, size_t size) = 0;
     // Writes size bytes at offset (see BufferUsage for the rules of each kind). False if nothing
     // was written (the range's contents are then unchanged).
     virtual bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) = 0;

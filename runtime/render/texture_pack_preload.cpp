@@ -449,6 +449,9 @@ Preloader::Enqueued Preloader::claim_locked(int page, uint64_t serial, bool take
         if (s.state != State::Queued) {
             // Being read or prepared for an older trigger: it is this one's now, so it is dropped no sooner than this
             // trigger's own pages (room_for, begin_main_read) and counted in its band (pending_pages).
+            // If it is the read in flight and budget pressure had marked it to drop, adopting it for a newer trigger
+            // keeps its result.
+            if (s.state == State::Working && working_ == page) drop_working_ = false;
             s.serial = serial;
             c_.adopted++;
             return Enqueued::Adopted;

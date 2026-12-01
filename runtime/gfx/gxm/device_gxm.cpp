@@ -182,6 +182,7 @@ public:
     Allocation mem;     // the current memory
     uint8_t* base = nullptr;  // where draws read (mem.ptr, or transient memory after update_buffer)
     uint64_t last_use = 0;    // the scene number of the last draw that read `mem`
+    bool counted = false;     // true once create_buffer added this buffer to counters()
 };
 
 class GxmProgram : public Program {
@@ -382,7 +383,7 @@ public:
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
     void generate_mips(Texture* t) override;
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
-    void update_buffer(Buffer* b, const void* data, size_t size) override;
+    bool update_buffer(Buffer* b, const void* data, size_t size) override;
     bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
     uint64_t insert_fence() override;
     bool fence_done(uint64_t fence) override;
@@ -931,7 +932,7 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, 
         // CDRAM: what the reclaim handler can give back first (the texture pack's pages), then LPDDR.
         if (heap != 0 || !reclaim_memory(size)) break;
         collect_retired();
-        // Dedicated allocations (> 16 MiB) need kernel CDRAM back from emptied shared blocks.
+        // Dedicated allocations (>= block_size / 2) need kernel CDRAM back from emptied shared blocks.
         if (heaps_[0]->needs_own_block(size)) heaps_[0]->release_empty_shared();
     }
     if (fallback && heap == 0) {
@@ -1155,13 +1156,13 @@ std::unique_ptr<Buffer> GxmDevice::create_buffer(BufferKind kind, size_t size, c
     counters().buffers_created++;
     counters().buffers_live[int(kind)]++;
     counters().buffer_bytes_live[int(kind)] += int64_t(b->size);
+    b->counted = true;
     return b;
 }
 
-void GxmDevice::update_buffer(Buffer* buf, const void* data, size_t size) {
+bool GxmDevice::update_buffer(Buffer* buf, const void* data, size_t size) {
     auto* b = static_cast<GxmBuffer*>(buf);
-    if (!b || !size) return;
-    size = std::min(size, b->size);
+    if (!b || !data || !size || size > b->size) return false;
     // Earlier draws keep what they read: the new contents go to fresh transient memory.
     if (uint8_t* p = transient(size)) {
         std::memcpy(p, data, size);
@@ -1169,17 +1170,18 @@ void GxmDevice::update_buffer(Buffer* buf, const void* data, size_t size) {
     } else {
         if (b->last_use && !fence_done(b->last_use)) {
             Allocation fresh = alloc(1, b->size, 16, false, AllocKind::Buffer);
-            if (!fresh) return;
+            if (!fresh) return false;
             retire(b->mem, b->last_use);
             b->mem = fresh;
             b->last_use = 0;
         }
-        if (!b->mem) return;
+        if (!b->mem) return false;
         std::memcpy(b->mem.ptr, data, size);
         b->base = b->mem.ptr;
     }
     counters().buffer_writes++;
     counters().buffer_write_bytes += size;
+    return true;
 }
 
 bool GxmDevice::write_buffer(Buffer* buf, size_t offset, const void* data, size_t size) {
@@ -1236,7 +1238,7 @@ bool GxmDevice::wait_fence(uint64_t fence) {
 
 size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
     // As create_texture allocates it, and as GxmHeap::alloc rounds that (16 bytes; a dedicated
-    // block in whole granules above kCdramBlock).
+    // block in whole granules from half a block up).
     const size_t w = size_t(std::max(1, d.width)), h = size_t(std::max(1, d.height));
     size_t bytes;
     if (d.render_target && !is_depth(d.format)) bytes = align_up(w, 32) * 4 * h;
@@ -1244,7 +1246,7 @@ size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
     else if (is_depth(d.format)) return image_size(d.format, int(w), int(h));
     else bytes = align_up(w, 8) * format_bytes(d.format) * h;
     bytes = align_up(std::max<size_t>(bytes, 16), 16);
-    if (bytes > kCdramBlock) bytes = align_up(bytes, size_t(256) * 1024);
+    if (bytes >= kCdramBlock / 2) bytes = align_up(bytes, size_t(256) * 1024);
     return bytes;
 }
 
@@ -1516,7 +1518,8 @@ void GxmDevice::begin_scene(bool readback_sync) {
     scene_color_ = color_;
     scene_depth_ = depth_;
     if (!color_ && !depth_ && !readback_sync) back_drawn_ = true;
-    if (color_) color_->last_use = scene_number_;
+    if (scene_color_) scene_color_->last_use = scene_number_;
+    if (scene_depth_) scene_depth_->last_use = scene_number_;
     apply_viewport();
 }
 
@@ -1527,6 +1530,8 @@ bool GxmDevice::end_scene() {
     n.value = uint32_t(scene_number_);
     int r = sceGxmEndScene(ctx_, nullptr, &n);
     in_scene_ = false;
+    scene_color_ = nullptr;
+    scene_depth_ = nullptr;
     if (r < 0) {
         // Its notification may never come: its fence stays pending for good (ended_scenes_
         // doesn't reach it), so nothing its draws read is reused, and the device stops.
@@ -1622,6 +1627,8 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
         sceGxmSetVertexStream(ctx_, 0, clear_vertices_);
         r = sceGxmDraw(ctx_, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, linear_indices_, 3);
         if (r < 0) RERROR("gxm", "clear: sceGxmDraw failed: 0x%08x", unsigned(r));
+        if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_number_;
+        if (scene_depth_ && write_depth) scene_depth_->last_use = scene_number_;
     };
     if (depth && (scene_depth_ || !scene_color_)) {
         viewport_ = {0, 0, target_w_, target_h_};
@@ -1970,8 +1977,10 @@ GxmProgram::~GxmProgram() {
 }
 
 GxmBuffer::~GxmBuffer() {
-    counters().buffers_live[int(kind)]--;
-    counters().buffer_bytes_live[int(kind)] -= int64_t(size);
+    if (counted) {
+        counters().buffers_live[int(kind)]--;
+        counters().buffer_bytes_live[int(kind)] -= int64_t(size);
+    }
     if (g_device) g_device->retire(mem, last_use);
 }
 

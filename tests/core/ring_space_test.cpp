@@ -218,58 +218,100 @@ int main() {
             expect(heap.stats().blocks == 0 && bk.allocated == 0, "gxm heap: freeing 32 MiB own block releases it");
         }
 
-        // Finding 1b: 8 MiB and 16 MiB requests suballocate/reuse shared 16 MiB blocks without
-        // kernel allocation hitches on reload.
+        // Finding 1b (review): mixed-size allocations must not strand small live allocations across
+        // multiple shared 16 MiB blocks. With a 48 MiB contiguous backing store, allocating 4, 8, 8
+        // and 6 MiB then freeing both 8 MiB allocations leaves 4 and 6 MiB in one shared 16 MiB
+        // block (because >= block_size/2 gets its own right-sized block), so a 32 MiB request
+        // succeeds.
         {
-            FakeBackend bk(96 * MiB);
+            struct ContiguousBackend final : BlockBackend {
+                explicit ContiguousBackend(size_t mib_cap) : used(mib_cap, false) {}
+                std::vector<bool> used;
+                int alloc_ok = 0, freed = 0, bad_frees = 0;
+                BlockHandle alloc_block(size_t size, bool, bool) override {
+                    const size_t count = size / MiB;
+                    if (!count || count * MiB != size) return {};
+                    for (size_t i = 0; i + count <= used.size(); i++) {
+                        bool busy = false;
+                        for (size_t j = 0; j < count; j++)
+                            if (used[i + j]) {
+                                busy = true;
+                                break;
+                            }
+                        if (busy) continue;
+                        for (size_t j = 0; j < count; j++) used[i + j] = true;
+                        alloc_ok++;
+                        return {int32_t(i), reinterpret_cast<uint8_t*>(uintptr_t(0x20000000u) + i * MiB)};
+                    }
+                    return {};
+                }
+                void free_block(BlockHandle handle, size_t size, bool) override {
+                    for (size_t j = 0; j < size / MiB; j++) used[size_t(handle.uid) + j] = false;
+                    freed++;
+                }
+                void log_bad_free(const char*, void*) override { bad_frees++; }
+            };
+
+            ContiguousBackend bk(48);
             GxmHeap heap(bk, kBlock, kGranule, "CDRAM");
-            size_t g1 = 0, g2 = 0, g3 = 0;
-            uint8_t* a = heap.alloc(8 * MiB, 16, g1);
-            uint8_t* b = heap.alloc(8 * MiB, 16, g2);
-            expect(a != nullptr && b != nullptr && bk.alloc_ok == 1 && heap.stats().blocks == 1,
-                   "gxm heap: two 8 MiB allocations share one 16 MiB block");
-            heap.free(a, g1);
-            uint8_t* c = heap.alloc(8 * MiB, 16, g3);
-            expect(c != nullptr && bk.alloc_ok == 1 && bk.free_calls == 0,
-                   "gxm heap: reloading an 8 MiB page reuses the shared block with zero kernel calls");
-            heap.free(b, g2);
-            heap.free(c, g3);
-            // 16 MiB fits in the same already-mapped empty 16 MiB shared block.
-            size_t g16 = 0;
-            uint8_t* p16 = heap.alloc(16 * MiB, 16, g16);
-            expect(p16 != nullptr && g16 == 16 * MiB && bk.alloc_ok == 1 && bk.free_calls == 0,
-                   "gxm heap: a 16 MiB page reuses an empty 16 MiB shared block with zero kernel calls");
-            heap.free(p16, g16);
-            p16 = heap.alloc(16 * MiB, 16, g16);
-            expect(p16 != nullptr && bk.alloc_ok == 1 && bk.free_calls == 0,
-                   "gxm heap: reloading a 16 MiB page also costs zero kernel calls");
-            heap.free(p16, g16);
+            expect(!heap.needs_own_block(4 * MiB) && heap.needs_own_block(8 * MiB) && heap.needs_own_block(16 * MiB),
+                   "gxm heap: cutoff is block_size / 2 (8 MiB and up get dedicated blocks)");
+            size_t gs1 = 0, gl1 = 0, gl2 = 0, gs2 = 0, g32 = 0;
+            uint8_t* small_first = heap.alloc(4 * MiB, 16, gs1);
+            uint8_t* large_first = heap.alloc(8 * MiB, 16, gl1);
+            uint8_t* large_second = heap.alloc(8 * MiB, 16, gl2);
+            uint8_t* small_second = heap.alloc(6 * MiB, 16, gs2);
+            expect(small_first && large_first && large_second && small_second,
+                   "gxm heap: 4, 8, 8, 6 MiB all allocate in 48 MiB contiguous CDRAM");
+            heap.free(large_first, gl1);
+            heap.free(large_second, gl2);
+            expect(heap.stats().used == 10 * MiB && heap.stats().reserved == 16 * MiB && !heap.has_empty_shared(),
+                   "gxm heap: after freeing both 8 MiB own blocks, 4 + 6 MiB share one 16 MiB block");
+            uint8_t* p32 = heap.alloc(32 * MiB, 16, g32);
+            expect(p32 != nullptr && g32 == 32 * MiB && bk.bad_frees == 0,
+                   "gxm heap: 32 MiB request succeeds beside 4 + 6 MiB in one shared block");
+            heap.free(p32, g32);
+            heap.free(small_first, gs1);
+            heap.free(small_second, gs2);
+            expect(heap.has_empty_shared() && heap.release_empty_shared() == 16 * MiB && bk.bad_frees == 0,
+                   "gxm heap: remaining shared block releases cleanly when emptied");
+
+            // Shared block with a retired suballocation: released only after the remaining scene passes.
+            struct Alloc { uint8_t* ptr = nullptr; size_t size = 0; };
+            ContiguousBackend bk2(48);
+            GxmHeap heap2(bk2, kBlock, kGranule, "CDRAM");
+            RetiredQueue<Alloc> retired;
+            Alloc pending, freed_early;
+            pending.ptr = heap2.alloc(4 * MiB, 16, pending.size);
+            freed_early.ptr = heap2.alloc(4 * MiB, 16, freed_early.size);
+            expect(pending.ptr && freed_early.ptr, "gxm heap: two 4 MiB suballocations in shared block");
+            retired.push(pending, 9);
+            retired.push(freed_early, 4);
+            auto collect = [&](uint64_t complete) {
+                return retired.collect([&](uint64_t scene) { return scene <= complete; },
+                                       [&](Alloc a) { heap2.free(a.ptr, a.size); });
+            };
+            expect(collect(4) == 1 && heap2.release_empty_shared() == 0 && bk2.freed == 0,
+                   "gxm heap: shared block stays reserved while one suballocation's scene is still in flight");
+            expect(collect(9) == 1 && heap2.release_empty_shared() == 16 * MiB && bk2.freed == 1,
+                   "gxm heap: shared block releases once the remaining scene passes");
         }
 
-        // Finding 1c: 8 MiB falls back to a right-sized own block when kernel has 8-15 MiB free.
-        {
-            FakeBackend bk(24 * MiB);
-            GxmHeap heap(bk, kBlock, kGranule, "CDRAM");
-            size_t g16 = 0, g8 = 0;
-            uint8_t* p16 = heap.alloc(16 * MiB, 16, g16);
-            uint8_t* p8 = heap.alloc(8 * MiB, 16, g8);
-            expect(p16 != nullptr && p8 != nullptr && g8 == 8 * MiB && bk.allocated == 24 * MiB,
-                   "gxm heap: 8 MiB falls back to an 8 MiB own block when only 8 MiB remains in kernel");
-            heap.free(p8, g8);
-            heap.free(p16, g16);
-        }
-
-        // Finding 1d: explicit release_empty_shared during reclaim returns empty blocks.
+        // Finding 1c: explicit release_empty_shared during reclaim returns only empty shared blocks.
         {
             FakeBackend bk(64 * MiB);
             GxmHeap heap(bk, kBlock, kGranule, "CDRAM");
-            size_t g1 = 0, g2 = 0;
-            uint8_t* p1 = heap.alloc(16 * MiB, 16, g1);
-            uint8_t* p2 = heap.alloc(16 * MiB, 16, g2);
-            heap.free(p1, g1);
+            size_t g1 = 0, g2 = 0, g3 = 0;
+            uint8_t* p1 = heap.alloc(6 * MiB, 16, g1);
+            uint8_t* p2 = heap.alloc(6 * MiB, 16, g2);
+            uint8_t* p3 = heap.alloc(6 * MiB, 16, g3);  // spills to second shared 16 MiB block
+            expect(p1 && p2 && p3 && heap.stats().blocks == 2 && bk.allocated == 32 * MiB,
+                   "gxm heap: three 6 MiB allocations span two shared 16 MiB blocks");
+            heap.free(p3, g3);
             const size_t returned = heap.release_empty_shared();
             expect(returned == 16 * MiB && heap.stats().blocks == 1 && bk.allocated == 16 * MiB,
                    "gxm heap: release_empty_shared returns only empty shared blocks");
+            heap.free(p1, g1);
             heap.free(p2, g2);
         }
 

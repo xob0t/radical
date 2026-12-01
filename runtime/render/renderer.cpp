@@ -1111,7 +1111,7 @@ void draw_immediate(const std::vector<ImmVertex>& tris, gfx::Topology topo, cons
     size_t bytes = tris.size() * sizeof(ImmVertex);
     if (!g_imm_vb || g_imm_vb->size < bytes) g_imm_vb = dev->create_buffer(gfx::BufferKind::Vertex, std::max<size_t>(bytes, 4096));
     if (!g_imm_vb) return;
-    dev->update_buffer(g_imm_vb.get(), tris.data(), bytes);
+    if (!dev->update_buffer(g_imm_vb.get(), tris.data(), bytes)) return;
     static const gfx::VertexAttrib attribs[3] = {
         {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
         {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 3, 0, 12},
