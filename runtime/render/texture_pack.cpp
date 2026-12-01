@@ -1365,6 +1365,37 @@ MapResult map(Texture2D* stand_in, Mesh* mesh, int submesh, const gfx::Sampler& 
     return MapResult::Mapped;
 }
 
+MapResult map_uv_rect(Texture2D* stand_in, double u0, double v0, double u1, double v1, const gfx::Sampler& sampler,
+                      QuadMap& out) {
+    Source* s = source_of(stand_in);
+    if (!s) return MapResult::Unsupported;
+    if (stand_in->mip_count > 1 || (sampler.aniso > 1 && sampler.filter != gfx::Filter::Point)) return MapResult::Unsupported;
+    if (!std::isfinite(u0) || !std::isfinite(v0) || !std::isfinite(u1) || !std::isfinite(v1)) return MapResult::Unsupported;
+    const double lo_u = std::min(u0, u1), hi_u = std::max(u0, u1);
+    const double lo_v = std::min(v0, v1), hi_v = std::max(v0, v1);
+    if (std::fabs(lo_u) > 1e6 || std::fabs(hi_u) > 1e6 || std::fabs(lo_v) > 1e6 || std::fabs(hi_v) > 1e6)
+        return MapResult::Unsupported;
+    const int W = s->m->width, H = s->m->height;
+    const double ku = sampler.wrap_u == gfx::Wrap::Repeat ? std::floor((lo_u + hi_u) / 2) : 0;
+    const double kv = sampler.wrap_v == gfx::Wrap::Repeat ? std::floor((lo_v + hi_v) / 2) : 0;
+    const bool point = sampler.filter == gfx::Filter::Point;
+    int64_t x0, x1, y0, y1;
+    footprint((lo_u - ku) * W, (hi_u - ku) * W, point, x0, x1);
+    footprint((lo_v - kv) * H, (hi_v - kv) * H, point, y0, y1);
+    const int frame = find_frame(*s, sampler, x0, x1, y0, y1);
+    if (frame < 0) return MapResult::NoFrame;
+    const ManifestFrame& f = s->m->frames[size_t(frame)];
+    const ManifestPage& pg = *g.pages[f.page].m;
+    out.page = f.page;
+    out.ku = float(W / pg.width);
+    out.kv = float(H / pg.height);
+    out.sampler = gfx::Sampler();
+    out.sampler.filter = sampler.filter;
+    out.sampler.wrap_u = out.sampler.wrap_v = gfx::Wrap::Repeat;
+    out.sampler.aniso = 1;
+    return MapResult::Mapped;
+}
+
 const char* map_result_name(MapResult r) {
     switch (r) {
         case MapResult::Mapped: return "mapped";
