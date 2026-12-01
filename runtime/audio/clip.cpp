@@ -17,7 +17,21 @@ std::atomic<int64_t> g_read_ahead_budget{8 * 1024 * 1024};
 std::atomic<int64_t> g_read_ahead_used{0};
 std::atomic<int64_t> g_prime_budget{4 * 1024 * 1024};
 std::atomic<int64_t> g_prime_used{0};  // of g_read_ahead_used, kept by primes
-std::atomic<int64_t> g_prime_miss{INT64_MAX};  // the least a prime needed that didn't fit (read: no_room)
+
+// Smallest prime miss (keep bytes, frames) per channel count, so a large clip (e.g. 8-ch) missing the budget
+// never causes a smaller clip (e.g. stereo, mono, or shorter) that would fit to be skipped.
+struct PrimeMissEntry {
+    int64_t keep = INT64_MAX;
+    int64_t frames = INT64_MAX;
+};
+struct PrimeMissTable {
+    std::mutex mutex;
+    PrimeMissEntry by_channels[kMaxChannels + 1];
+};
+PrimeMissTable& prime_miss_table() {
+    static PrimeMissTable* table = new PrimeMissTable();
+    return *table;
+}
 
 // A sub-range of another Bytes (the sound's data inside a bank held in memory).
 class SliceBytes : public Bytes {
@@ -88,7 +102,9 @@ void ClipAudio::set_read_ahead(size_t bytes, uint64_t budget, uint64_t prime_bud
     g_read_ahead_bytes.store(bytes);
     g_read_ahead_budget.store(int64_t(budget));
     g_prime_budget.store(int64_t(std::min(budget, prime_budget == kHalf ? budget / 2 : prime_budget)));
-    g_prime_miss.store(INT64_MAX);
+    PrimeMissTable& t = prime_miss_table();
+    std::lock_guard<std::mutex> lock(t.mutex);
+    for (PrimeMissEntry& e : t.by_channels) e = PrimeMissEntry{};
 }
 
 uint64_t ClipAudio::read_ahead_used() { return uint64_t(std::max<int64_t>(0, g_read_ahead_used.load())); }
@@ -159,11 +175,16 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
         if (!fits && keep > 0) g_read_ahead_used.fetch_sub(int64_t(keep));
         if (!fits && prime_frames > 0) {
             // A prime that can't keep the start: nothing of it stays, so its first play reads it as any other.
-            // Only record a positive size: keep == 0 (an empty sound, or data past the first read) must not set
-            // g_prime_miss to 0 and disable skipping for later primes.
-            if (keep > 0) {
-                for (int64_t m = g_prime_miss.load();
-                     int64_t(keep) < m && !g_prime_miss.compare_exchange_weak(m, int64_t(keep));) {
+            // Record the smallest positive miss per channel count so larger clips (e.g. 8-ch) never skip smaller
+            // clips that would still fit, and keep == 0 never poisons skipping.
+            if (keep > 0 && s.channels >= 1 && s.channels <= kMaxChannels && s.samples > 0) {
+                const int64_t missed_frames = std::min<int64_t>(s.samples, int64_t(prime_frames));
+                PrimeMissTable& t = prime_miss_table();
+                std::lock_guard<std::mutex> lock(t.mutex);
+                PrimeMissEntry& e = t.by_channels[s.channels];
+                if (int64_t(keep) < e.keep || (int64_t(keep) == e.keep && missed_frames < e.frames)) {
+                    e.keep = int64_t(keep);
+                    e.frames = missed_frames;
                 }
             }
             if (no_room) *no_room = true;
@@ -239,14 +260,24 @@ std::shared_ptr<ClipAudio> ClipAudio::deferred(const std::string& name, LoadType
 bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_frames) const {
     std::lock_guard<std::mutex> lock(read_mutex_);
     if (state() != State::Pending) return ready();
-    const int64_t miss = g_prime_miss.load();
-    if (prime_frames > 0 && load_type_ == LoadType::Streaming && miss != INT64_MAX) {
-        const int64_t room = std::min(g_read_ahead_budget.load() - g_read_ahead_used.load(),
-                                      g_prime_budget.load() - g_prime_used.load());
-        if (room < miss) {
-            // A prime as large as one that didn't fit wouldn't fit now: left for its first play, without a read.
-            if (times) times->no_room = true;
-            return false;
+    if (prime_frames > 0 && load_type_ == LoadType::Streaming && declared_.channels >= 1 &&
+        declared_.channels <= kMaxChannels && declared_.samples > 0) {
+        const int64_t want_frames = std::min<int64_t>(declared_.samples, int64_t(prime_frames));
+        PrimeMissEntry miss;
+        {
+            PrimeMissTable& t = prime_miss_table();
+            std::lock_guard<std::mutex> lock(t.mutex);
+            miss = t.by_channels[declared_.channels];
+        }
+        if (miss.keep != INT64_MAX && want_frames >= miss.frames) {
+            const int64_t room = std::min(g_read_ahead_budget.load() - g_read_ahead_used.load(),
+                                          g_prime_budget.load() - g_prime_used.load());
+            if (room < miss.keep) {
+                // A prime with this channel count and at most as many frames already failed to fit:
+                // leave this clip unread for its first play without touching the file.
+                if (times) times->no_room = true;
+                return false;
+            }
         }
     }
     const double t0 = now_seconds();

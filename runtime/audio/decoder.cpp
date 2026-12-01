@@ -20,30 +20,41 @@ namespace radical::audio {
 // --- Worker threads' log lines (worker_log.h) ------------------------------------------------------
 
 namespace {
-std::mutex g_workers_mutex;
-std::vector<std::thread::id> g_workers;  // a few: two a mixer
+struct WorkerRegistry {
+    std::mutex mutex;
+    std::vector<std::thread::id> ids;  // a few: two or three a mixer
+};
+// Never destroyed: outlives every global Engine/Mixer regardless of static destruction order across TUs.
+WorkerRegistry& worker_registry() {
+    static WorkerRegistry* reg = new WorkerRegistry();
+    return *reg;
+}
 }  // namespace
 
 WorkerThreadLogs::WorkerThreadLogs() : id_(std::this_thread::get_id()) {
-    std::lock_guard<std::mutex> lock(g_workers_mutex);
-    g_workers.push_back(id_);
+    WorkerRegistry& reg = worker_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.ids.push_back(id_);
 }
 
 WorkerThreadLogs::~WorkerThreadLogs() {
-    std::lock_guard<std::mutex> lock(g_workers_mutex);
-    auto it = std::find(g_workers.begin(), g_workers.end(), id_);
-    if (it != g_workers.end()) g_workers.erase(it);
+    WorkerRegistry& reg = worker_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    auto it = std::find(reg.ids.begin(), reg.ids.end(), id_);
+    if (it != reg.ids.end()) reg.ids.erase(it);
 }
 
 bool on_worker_thread() {
     const std::thread::id me = std::this_thread::get_id();
-    std::lock_guard<std::mutex> lock(g_workers_mutex);
-    return std::find(g_workers.begin(), g_workers.end(), me) != g_workers.end();
+    WorkerRegistry& reg = worker_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    return std::find(reg.ids.begin(), reg.ids.end(), me) != reg.ids.end();
 }
 
 size_t worker_thread_count() {
-    std::lock_guard<std::mutex> lock(g_workers_mutex);
-    return g_workers.size();
+    WorkerRegistry& reg = worker_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    return reg.ids.size();
 }
 
 // --- Bytes ----------------------------------------------------------------------------------------

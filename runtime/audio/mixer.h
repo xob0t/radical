@@ -11,9 +11,10 @@
 // clock, so PlayScheduled lands on an exact sample.
 //
 // Streams. Each voice reads its clip through a Stream: a decoder and a ring buffer. Streams of
-// in-memory PCM clips are filled by the mixer itself; streams that read a file or decode compressed
-// audio (such as CompressedInMemory Vorbis) are filled by the streamer thread (or by the mixer in
-// frame-driven runs, where nothing may lag).
+// in-memory PCM clips are filled by the mixer itself; file-backed streams are filled by the streamer
+// thread; and CompressedInMemory compressed streams (such as Vorbis) are decoded by a dedicated
+// in-memory worker thread so they never wait behind disk I/O (in frame-driven runs the mixer fills
+// every stream itself, where nothing may lag).
 //
 // Opening. A Play costs the main thread no file access and no decoding. In real-time runs its
 // stream is made unopened, and the streamer opens it: the decoder at its start frame and the first
@@ -57,10 +58,12 @@
 // the Play, as before.
 //
 // The mixer thread (render) never waits on a lock but its own queue's (taken with try_lock), never
-// reads a file, never logs and never allocates or frees heap memory in steady state: what a stream
-// would log (a decode error, data shorter than its header says) is kept in the stream and logged by
-// collect() on the main thread; applied commands and retired voices are handed back to collect()
-// through intrusive lists; and CompressedInMemory Vorbis decodes on the streamer thread.
+// reads a file, never logs and never allocates or frees heap memory: voice storage and sort scratch
+// are fixed-capacity arrays preallocated to virtual_voices (enforcing the limit on admission across
+// all voice states); what a stream would log (a decode error, data shorter than its header says) is
+// kept in the stream and logged by collect() on the main thread; applied commands and retired voices
+// are handed back to collect() through intrusive lists; and CompressedInMemory Vorbis decodes on the
+// dedicated in-memory worker thread.
 #pragma once
 
 #include <atomic>
@@ -140,9 +143,11 @@ public:
     bool drained() const;
 
     const std::shared_ptr<const ClipAudio>& clip() const { return clip_; }
-    // Once opened: the clip's channels, and the clip frame the stream starts at.
+    // Once opened: the clip's channels, and the clip frame the stream starts at (atomic; requested_frame()
+    // is the immutable start frame requested at construction).
     int channels() const { return channels_; }
-    int64_t first_frame() const { return first_frame_; }
+    int64_t first_frame() const { return first_frame_.load(std::memory_order_acquire); }
+    int64_t requested_frame() const { return requested_frame_; }
     // Filled by the streamer thread: not opened yet, or not safe to decode on the mixer thread
     // (file-backed clips, and compressed in-memory clips such as Vorbis).
     bool streamer_filled() const { return !opened() || !clip_->mixer_decodable(); }
@@ -166,7 +171,8 @@ private:
     std::shared_ptr<const ClipAudio> clip_;
     std::unique_ptr<Decoder> decoder_;
     int channels_;
-    int64_t first_frame_ = 0;
+    int64_t requested_frame_ = 0;       // immutable after construction
+    std::atomic<int64_t> first_frame_{0};
     std::atomic<int> state_{kUnopened};
     bool needs_file_ = false;  // an open from memory stopped short of the file (the producer's)
     size_t capacity_ = 0;
@@ -360,8 +366,14 @@ private:
     void mix_block(float* out);
     void mix_voice(Voice& v, float* out, int64_t now, int n, bool audible);
     void finish_voice(Voice& v);
+    void retire_to_dead(Voice* v);
+    float effective_audibility(const Voice& v) const;
+    bool voice_better(const Voice& a, const Voice& b) const;
+    void admit_voice(Voice* v);
     void apply(Command& c);
     void streamer_main();
+    void mem_worker_main();
+    bool ensure_mem_worker();
     void loader_main();
     // Opens a stream on the streamer; with `from_memory` false if it stopped short of the file (Stream::open).
     bool open_on_streamer(Stream& s, bool from_memory);
@@ -389,9 +401,16 @@ private:
     size_t free_batch_count_ = 0;            // guarded by queue_mutex_
     Voice* graveyard_head_ = nullptr;        // guarded by queue_mutex_; freed by collect()
     Voice* graveyard_tail_ = nullptr;
-    // Mixer thread.
-    std::vector<Voice*> voices_;
-    std::vector<Voice*> order_;
+    // Mixer thread (fixed-capacity preallocated storage: never allocates or grows on render()).
+    size_t voice_cap_ = 0;
+    std::unique_ptr<Voice*[]> voices_;
+    size_t voice_count_ = 0;
+    size_t done_in_voices_ = 0;
+    size_t worst_idx_ = 0;
+    bool worst_valid_ = false;
+    uint64_t next_voice_seq_ = 0;
+    std::unique_ptr<Voice*[]> order_;
+    size_t order_count_ = 0;
     Voice* dead_head_ = nullptr;             // retired this block, spliced to graveyard_ next block
     Voice* dead_tail_ = nullptr;
     CommandBatch* done_head_ = nullptr;      // applied this block, spliced to retired_ next block
@@ -404,11 +423,16 @@ private:
     Stats stats_;
     std::atomic<int> frame_starts_{0};
     std::atomic<int64_t> frame_delay_max_{0};
-    // Streamer.
-    std::mutex streams_mutex_;  // guards streams_ and streamer_epoch_ against the streamer
+    // Streamer (file-backed streams) and dedicated in-memory decode worker (never waits on disk I/O).
+    std::mutex streams_mutex_;  // guards streams_, streamer_epoch_, and mem_epoch_
     std::condition_variable streamer_cv_;
-    uint64_t streamer_epoch_ = 0;  // bumped under streams_mutex_ whenever new work arrives
+    uint64_t streamer_epoch_ = 0;  // bumped under streams_mutex_ whenever file-stream work arrives
     platform::NativeThread streamer_;  // never runs managed code: not a GC thread on the Vita
+    std::mutex mem_start_mutex_;
+    std::condition_variable mem_cv_;
+    uint64_t mem_epoch_ = 0;  // bumped under streams_mutex_ whenever in-memory stream work arrives
+    platform::NativeThread mem_worker_;
+    std::atomic<bool> mem_running_{false};
     std::atomic<bool> quit_{false};
     // Loader.
     std::mutex load_mutex_;
