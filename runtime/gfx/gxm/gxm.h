@@ -56,7 +56,9 @@ FreeMemory free_memory();
 double take_gpu_wait_seconds();
 // The same per frame for the hosts' frames.tsv columns, with the device memory work: kernel memory
 // blocks made (allocated, mapped for the GPU) and released (unmapped, freed) and their time, and the
-// time new buffers took to clear. Each call takes the figures since the last.
+// time new buffers took to clear. Each call takes the figures since the last; a host takes them at the
+// frame's start too, so a row covers what its work_ms covers. What happens inside a profile::Excluded
+// scope (the screenshots) isn't counted, as it isn't in work_ms.
 struct FrameFigures {
     double gpu_wait_seconds = 0;
     uint64_t blocks_made = 0, blocks_released = 0;

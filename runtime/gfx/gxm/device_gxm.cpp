@@ -40,6 +40,7 @@
 
 #include "core/log.h"
 #include "core/platform.h"
+#include "core/profile.h"
 #include "gfx/device.h"
 #include "gfx/gxm/gxm.h"
 
@@ -60,12 +61,15 @@ size_t align_up(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 // --- memory ----------------------------------------------------------------------------------
 
 // This frame's kernel memory block work (gxm::take_frame_figures): blocks made (allocated and
-// mapped for the GPU) and released (unmapped and freed), and their time.
+// mapped for the GPU) and released (unmapped and freed), and their time. What test tooling does
+// (profile::Excluded: the screenshots) isn't counted, as it isn't in the frame's work.
 struct BlockFigures {
     uint64_t made = 0, released = 0;
     double seconds = 0;
 };
 BlockFigures g_blocks;
+BlockFigures g_blocks_ignored;  // the same, inside an Excluded scope
+BlockFigures& frame_blocks() { return profile::excluding() ? g_blocks_ignored : g_blocks; }
 
 struct Block {
     SceUID uid = -1;
@@ -176,7 +180,7 @@ private:
         const double t0 = platform::now();
         SceUID uid = sceKernelAllocMemBlock(own ? "radical_gxm_own" : "radical_gxm_heap", type_, SceSize(size), nullptr);
         if (uid < 0) {
-            g_blocks.seconds += platform::now() - t0;
+            frame_blocks().seconds += platform::now() - t0;
             RWARN("gxm", "%s: sceKernelAllocMemBlock(%zu KiB) failed: 0x%08x", name_, size >> 10, unsigned(uid));
             return nullptr;
         }
@@ -185,9 +189,9 @@ private:
         const double t1 = platform::now();
         int r = sceGxmMapMemory(base, SceSize(size), SceGxmMemoryAttribFlags(SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE));
         const double t2 = platform::now();
-        g_blocks.seconds += t2 - t0;
+        frame_blocks().seconds += t2 - t0;
         if (r >= 0) {
-            g_blocks.made++;
+            frame_blocks().made++;
             RLOG("gxm", "%s: block of %zu KiB%s made: allocated in %.1f ms, mapped in %.1f ms", name_, size >> 10,
                  own ? " (one allocation's own)" : "", (t1 - t0) * 1000, (t2 - t1) * 1000);
         }
@@ -215,8 +219,8 @@ private:
         const double t1 = platform::now();
         sceKernelFreeMemBlock(b->uid);
         const double t2 = platform::now();
-        g_blocks.seconds += t2 - t0;
-        g_blocks.released++;
+        frame_blocks().seconds += t2 - t0;
+        frame_blocks().released++;
         RLOG("gxm", "%s: block of %zu KiB%s released: unmapped in %.1f ms, freed in %.1f ms", name_, b->size >> 10,
              b->own ? " (one allocation's own)" : "", (t1 - t0) * 1000, (t2 - t1) * 1000);
         stats_.reserved -= b->size;
@@ -454,7 +458,7 @@ double g_frame_gpu_wait = 0;  // the same waits, for take_frame_figures
 double g_clear_seconds = 0;   // create_buffer's clearing of new buffers (uncached memory), this frame
 void add_gpu_wait(double seconds) {
     g_gpu_wait += seconds;
-    g_frame_gpu_wait += seconds;
+    if (!profile::excluding()) g_frame_gpu_wait += seconds;  // the frame's column: as its work, less test tooling
 }
 
 class GxmDevice : public Device {
@@ -1216,7 +1220,7 @@ std::unique_ptr<Buffer> GxmDevice::create_buffer(BufferKind kind, size_t size, c
     b->base = b->mem.ptr;
     const double t0 = platform::now();
     std::memset(b->mem.ptr, 0, b->size);
-    g_clear_seconds += platform::now() - t0;
+    if (!profile::excluding()) g_clear_seconds += platform::now() - t0;
     if (data) std::memcpy(b->mem.ptr, data, size);
     counters().buffers_created++;
     counters().buffers_live[int(kind)]++;
@@ -2080,6 +2084,7 @@ FrameFigures take_frame_figures() {
     f.clear_seconds = g_clear_seconds;
     g_frame_gpu_wait = 0;
     g_blocks = BlockFigures();
+    g_blocks_ignored = BlockFigures();
     g_clear_seconds = 0;
     return f;
 }

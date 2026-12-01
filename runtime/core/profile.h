@@ -45,17 +45,44 @@ private:
     Counter* c_;
     Scope* parent_;
     uint64_t start_ns_ = 0, child_ns_ = 0;
+    // For the frame's share: the excluded time when it began, and its children's time less theirs.
+    uint64_t excluded_start_ns_ = 0, child_frame_ns_ = 0;
 };
+
+// Test tooling inside a frame (the screenshots' read-back and encoding), on the main thread: its time
+// is left out of every per-frame figure, so they all share the frame's boundaries. The frame's work
+// (player::stats, work_ms) is less it; the GXM columns (gpu_wait_ms, the blocks, the clears) leave out
+// what happens inside it; and in the slow-frame profile (frame_end) a scope's share of the frame is less
+// the excluded time inside it. Works with the profile off. Scopes nest.
+class Excluded {
+public:
+    Excluded();
+    ~Excluded();
+    Excluded(const Excluded&) = delete;
+    Excluded& operator=(const Excluded&) = delete;
+
+private:
+    uint64_t start_ns_;
+};
+// Whether an Excluded scope is open (on the main thread).
+bool excluding();
+// The excluded time since the frame began (frame_begin). Called at the frame's end.
+double frame_excluded_seconds();
 
 // Logs the counters by self time, the most first (at most `top` of them, and the rest summed), and
 // the wall time since the profile started that no counter covered on the main thread. `when` names
 // the moment ("frame 0 end").
 void log(const char* when, int top = 40);
-// Called by the player at each frame's end with the frame's work time. A frame whose work took at
-// least RADICAL_PROFILE_SLOW_MS (default 50) gets its own breakdown in the log, the first 200 such
-// frames after frame 0 (whose start-up "frame 0 end" covers): the frame's time in timed scopes and outside them, and its counters by self time (at most
-// `top`). So a slow frame's icalls, asset loads and engine phases can be told from the game's code.
-void frame_end(int frame, double work_ms, int top = 12);
+// Called by the player as each frame's work begins (where its work time starts): the frame's figures
+// start from here, so time between frames counts in none of them.
+void frame_begin();
+// Called by the player at each frame's end with the frame's work time (less the excluded time). A
+// frame whose work took at least RADICAL_PROFILE_SLOW_MS (default 50) gets its own breakdown in the
+// log, the first 200 such frames after frame 0 (whose start-up "frame 0 end" covers): the frame's
+// time in timed scopes and outside them, and its counters by self time (at most `top`). So a slow
+// frame's icalls, asset loads and engine phases can be told from the game's code. Returns the frame's
+// time in timed scopes, in ms (0 with the profile off).
+double frame_end(int frame, double work_ms, int top = 12);
 // Writes every counter as a TSV (name, calls, total ms, self ms); false if it can't.
 bool write_tsv(const char* path);
 

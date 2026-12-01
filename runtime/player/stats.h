@@ -81,13 +81,13 @@ namespace radical::player::stats {
 // The texture pack's end-of-frame trim, timed (it may wait for the GPU). The player calls it at the
 // end of the frame's work, before it takes the frame's work time.
 void trim();
-// Called at each frame's start, after its time is set: the host's frame-begin function, if any.
+// Called at each frame's start, after its time is set: the per-frame figures (profile::frame_begin)
+// start here, then the host's frame-begin function, if any, runs.
 void frame_begin(int frame);
 // Called once per frame after its work is done (before pacing), with the frame's work seconds.
 void frame_end(int frame, double work_seconds);
-// Seconds of the current frame spent on test tooling (RADICAL_RENDER_SHOT's read-back and PNG
-// encoding): left out of the frame's work.
-void exclude(double seconds);
+// Test tooling inside a frame (RADICAL_RENDER_SHOT's read-back and PNG encoding) runs in a
+// profile::Excluded scope: left out of the frame's work and of every other per-frame figure.
 // The whole-run summary, and frames.tsv.
 void run_end();
 // Where frames.tsv goes ("" for nowhere, the default).
