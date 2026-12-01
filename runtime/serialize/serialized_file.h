@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -96,8 +97,8 @@ public:
     const ObjectInfo* find(int64_t path_id) const;
     // Reads an object's bytes.
     bool read_object(const ObjectInfo& obj, std::vector<uint8_t>& out) const;
-    // Reads any byte range of the underlying file.
-    bool read_range(uint64_t offset, void* dst, size_t len) const { return file_->read(offset, dst, len); }
+    // Reads any byte range of the underlying file (small reads use a lazy read-ahead window).
+    bool read_range(uint64_t offset, void* dst, size_t len) const;
 
     // Layout for an object: its embedded type tree if the file has one, else the schema's.
     void set_schema(const Schema* schema) { schema_ = schema; }
@@ -132,6 +133,10 @@ private:
     const Schema* schema_ = nullptr;
     mutable std::vector<TypeLayout> layouts_;  // per type index, filled lazily
     mutable std::unordered_map<int32_t, TypeLayout> layouts_by_class_;  // formats < 16
+    mutable std::mutex read_cache_mutex_;
+    mutable std::vector<uint8_t> read_cache_;
+    mutable uint64_t cache_start_ = 0;
+    mutable size_t cache_len_ = 0;
 };
 
 }  // namespace radical::serialize

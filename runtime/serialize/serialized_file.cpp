@@ -214,9 +214,35 @@ const ObjectInfo* SerializedFile::find(int64_t path_id) const {
     return it == by_path_id_.end() ? nullptr : &objects_[it->second];
 }
 
+bool SerializedFile::read_range(uint64_t offset, void* dst, size_t len) const {
+    const uint64_t total = file_->size();
+    if (offset > total || len > total - offset) return false;
+    if (len == 0) return true;
+    constexpr size_t kWindow = 256 * 1024;
+    constexpr size_t kMaxBuffered = 32 * 1024;
+    constexpr uint64_t kAlign = 16 * 1024;
+    if (len > kMaxBuffered) return file_->read(offset, dst, len);
+    std::lock_guard<std::mutex> lock(read_cache_mutex_);
+    if (offset < cache_start_ || offset - cache_start_ > cache_len_ ||
+        len > cache_len_ - size_t(offset - cache_start_)) {
+        const uint64_t fill_start = offset & ~(kAlign - 1);
+        const uint64_t avail = total - fill_start;
+        const size_t chunk = avail < kWindow ? size_t(avail) : kWindow;
+        read_cache_.resize(chunk);
+        if (!file_->read(fill_start, read_cache_.data(), chunk)) {
+            cache_len_ = 0;
+            return false;
+        }
+        cache_start_ = fill_start;
+        cache_len_ = chunk;
+    }
+    std::memcpy(dst, read_cache_.data() + size_t(offset - cache_start_), len);
+    return true;
+}
+
 bool SerializedFile::read_object(const ObjectInfo& obj, std::vector<uint8_t>& out) const {
     out.resize(obj.size);
-    return file_->read(obj.offset, out.data(), obj.size);
+    return read_range(obj.offset, out.data(), obj.size);
 }
 
 const TypeLayout& SerializedFile::layout(const ObjectInfo& obj) const {
