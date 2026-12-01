@@ -19,9 +19,15 @@ Everything is written under work/tests/recovered.
 """
 
 import contextlib
+import io
 import json
+import os
+import shutil
+import struct
+import subprocess
 import sys
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -913,13 +919,302 @@ class VitaResult(unittest.TestCase):
         if report is not None:
             (self.d / "icall-report.txt").write_text(report, encoding="utf-8")
 
-    def verdict(self, rc=0, folder=None, frames=None, run_id="R1"):
-        return vita_result.verdict(self.d, run_id, 44, rc, self.run if folder is None else folder, frames)
+    def verdict(self, rc=0, folder=None, frames=None, run_id="R1", clear_saves=False, save_error=None,
+                fetch_error=None):
+        return vita_result.verdict(self.d, run_id, 44, rc, self.run if folder is None else folder, frames, clear_saves,
+                                   save_error, fetch_error)
 
     def test_pass(self):
         self.write("I host     env RADICAL_RUN_ID=R1\nI host     RESULT exit 0\n", "Frames completed: 600\n")
         self.assertIsNone(self.verdict(frames=600))
         self.assertIsNone(self.verdict())
+
+    def test_clear_saves_needs_host_line(self):
+        base = "I host     env RADICAL_RUN_ID=R1\nI host     RESULT exit 0\n"
+        self.write(base)
+        self.assertIsNone(self.verdict(clear_saves=False))
+        self.assertIn("clear", self.verdict(clear_saves=True))
+        self.write("I host     saves cleared: ux0:data/radical/Demo Game (2 files, 0 folders removed)\n" + base)
+        self.assertIsNone(self.verdict(clear_saves=True))
+
+    def test_fetch_error_fails_verdict(self):
+        self.write("I host     env RADICAL_RUN_ID=R1\nI host     RESULT exit 0\n")
+        self.assertIn("scp exit 1", self.verdict(fetch_error="fetching vita3k.log failed (scp exit 1)"))
+
+    def test_saves_product(self):
+        line = ("I host     persistentDataPath ux0:data/radical/Terminator 2D_ NO FATE (there); temporaryCachePath "
+                "ux0:data/radical/Terminator 2D_ NO FATE/temp (there); dataPath ...")
+        self.assertEqual(vita_result.saves_product(line), "Terminator 2D_ NO FATE")
+        tricky = ("I host     persistentDataPath ux0:data/radical/Demo (there); Deluxe (there); temporaryCachePath "
+                  "ux0:data/radical/Demo (there); Deluxe/temp (there); dataPath ux0:radical-data/demo/Data (there); "
+                  "streamingAssetsPath ux0:radical-data/demo/Data/StreamingAssets (none (the game has none)); "
+                  "PlayerPrefs ux0:data/radical/Demo (there); Deluxe/PlayerPrefs.txt")
+        self.assertEqual(vita_result.saves_product(tricky), "Demo (there); Deluxe")
+        tricky_missing = ("I host     persistentDataPath ux0:data/radical/Demo (MISSING); Deluxe (MISSING); "
+                          "temporaryCachePath ux0:data/radical/Demo (MISSING); Deluxe/temp (MISSING); dataPath x")
+        self.assertEqual(vita_result.saves_product(tricky_missing), "Demo (MISSING); Deluxe")
+        self.assertIsNone(vita_result.saves_product(
+            "I host     persistentDataPath ux0:data/radical/Demo (there); temporaryCachePath "
+            "ux0:data/radical/Other/temp (there); dataPath x"))
+        self.assertIsNone(vita_result.saves_product("no such line"))
+        self.assertIsNone(vita_result.saves_product(
+            "persistentDataPath ux0:data/radical/a/b (there); temporaryCachePath ux0:data/radical/a/b/temp (there); dataPath x"))
+        self.assertIsNone(vita_result.saves_product(
+            "persistentDataPath ux0:data/radical/.. (there); temporaryCachePath ux0:data/radical/../temp (there); dataPath x"))
+        self.write(line + "\n")
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = vita_result.main(["--saves-product", str(self.d / "radical.log")])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "Terminator 2D_ NO FATE")
+
+    def test_saves_product_utf8_on_ascii_stdout(self):
+        """Printing a non-ASCII product name writes UTF-8 even when stdout uses an ASCII/Windows codepage."""
+        product = "Caf\u00e9 (there); \u65e5\u672c\u8a9e"
+        self.write(
+            f"I host     persistentDataPath ux0:data/radical/{product} (there); "
+            f"temporaryCachePath ux0:data/radical/{product}/temp (there); dataPath x\n"
+        )
+        raw = io.BytesIO()
+        wrapped = io.TextIOWrapper(raw, encoding="ascii")
+        with mock.patch.object(sys, "stdout", wrapped):
+            rc = vita_result.main(["--saves-product", str(self.d / "radical.log")])
+        self.assertEqual(rc, 0)
+        self.assertEqual(raw.getvalue().decode("utf-8").strip(), product)
+
+    def test_vita_emu_relative_path_and_rubinite_vita_env(self):
+        """Relative `bash tools/recovered/vita_emu.sh` resolves its own dir before cd $LOCKDIR and honors RUBINITE_VITA."""
+        bash = shutil.which("bash")
+        if not bash and Path(r"C:\Program Files\Git\bin\bash.exe").is_file():
+            bash = r"C:\Program Files\Git\bin\bash.exe"
+        if not bash:
+            self.skipTest("no bash available")
+        repo = TOOLS.parents[1]
+        locks = self.d / "fake-rubinite-vita"
+        (locks / "tools" / "downgrade").mkdir(parents=True)
+        (locks / "tools" / "downgrade" / "lock.py").write_text("# stub\n", encoding="utf-8")
+        fake_bin = self.d / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "uv").write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8", newline="\n")
+        vpk = self.d / "dummy.vpk"
+        vpk.write_bytes(b"PK")
+        out = self.d / "out"
+        env = dict(os.environ, RUBINITE_VITA=str(locks))
+        wrapper = (
+            'FAKE_BIN=$(cygpath -u "$1" 2>/dev/null || echo "$1")\n'
+            'export PATH="$FAKE_BIN:$PATH"\n'
+            'case "$(command -v uv)" in "$FAKE_BIN"/*) ;; *) echo "uv not intercepted: $(command -v uv)" >&2; exit 99 ;; esac\n'
+            'bash tools/recovered/vita_emu.sh --vpk "$2" --out "$3" --clear-saves\n'
+        )
+        r = subprocess.run([bash, "-c", wrapper, "_", str(fake_bin), str(vpk), str(out)],
+                           cwd=str(repo), env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        lines = r.stdout.splitlines()
+        self.assertIn("--inner", lines)
+        inner_idx = lines.index("--inner")
+        script_arg = lines[inner_idx - 1]
+        self.assertTrue(script_arg.endswith("/tools/recovered/vita_emu.sh"), script_arg)
+        self.assertTrue(script_arg.startswith("/"), script_arg)
+
+    def _run_vita_emu_inner(self, tag, product_line, create_save=None, check_mode="normal", tar_mode="normal",
+                            scp_mode="normal"):
+        """Helper to run tools/recovered/vita_emu.sh --inner with mocked ssh/scp under a single-session flock."""
+        bash = shutil.which("bash")
+        if not bash and Path(r"C:\Program Files\Git\bin\bash.exe").is_file():
+            bash = r"C:\Program Files\Git\bin\bash.exe"
+        if not bash:
+            self.skipTest("no bash available")
+        repo = TOOLS.parents[1]
+        case_dir = self.d / tag
+        case_dir.mkdir(parents=True)
+        vpk = case_dir / "demo.vpk"
+        key, val = b"TITLE_ID\0", b"DEMO00001\0"
+        sfo = (struct.pack("<4sIIII", b"\0PSF", 0x00000101, 36, 36 + len(key), 1)
+               + struct.pack("<HHIII", 0, 0x0204, len(val), len(val), 0) + key + val)
+        with zipfile.ZipFile(vpk, "w") as z:
+            z.writestr("sce_sys/param.sfo", sfo)
+            z.writestr("radical-game.txt", "data ux0:radical-data/demo/Data\n")
+
+        remote_run = case_dir / "remote_run"
+        (remote_run / "ux0-data" / "radical" / "Other Game").mkdir(parents=True)
+        (remote_run / "ux0-data" / "radical" / "Other Game" / "secret.dat").write_bytes(b"other")
+        if create_save is not None:
+            (remote_run / "ux0-data" / "radical" / create_save).mkdir(parents=True)
+            (remote_run / "ux0-data" / "radical" / create_save / "save.dat").write_bytes(b"mine")
+        game_out = remote_run / "ux0-data" / "radical-game" / "DEMO00001"
+        game_out.mkdir(parents=True)
+
+        fake_bin = case_dir / "bin_inner"
+        fake_bin.mkdir()
+        ssh_log = case_dir / "ssh.log"
+        runcfg_log = case_dir / "run.txt"
+        staged_dir = case_dir / "staged_tar"
+        staged_dir.mkdir()
+        run_folder = "/opt/vita3k/out/20261201-120000-i44"
+        product_log_file = case_dir / "product_line.txt"
+        product_log_file.write_text(product_line, encoding="utf-8", newline="\n")
+        (fake_bin / "ssh").write_text(
+            "#!/bin/sh\n"
+            'shift\n'
+            f"printf '%s\\n---\\n' \"$*\" >> '{ssh_log.as_posix()}'\n"
+            'case "$*" in\n'
+            '  *vita3k-inst-*docker*run*)\n'
+            f"    tar -C '{staged_dir.as_posix()}' -xf -\n"
+            f"    cp '{(staged_dir / 'meta' / 'run.txt').as_posix()}' '{runcfg_log.as_posix()}'\n"
+            f"    RID=$(sed -n 's/^env RADICAL_RUN_ID=//p' '{runcfg_log.as_posix()}')\n"
+            f"    {{\n"
+            f"      printf 'I host     saves cleared: ux0:data/radical/Demo Game (0 files, 0 folders removed)\\n'\n"
+            f"      cat '{product_log_file.as_posix()}'\n"
+            f"      printf 'I host     env RADICAL_RUN_ID=%s\\nI host     RESULT exit 0\\n' \"$RID\"\n"
+            f"    }} > '{(game_out / 'radical.log').as_posix()}'\n"
+            f"    printf 'Frames completed: 10\\n' > '{(game_out / 'icall-report.txt').as_posix()}'\n"
+            f'    echo "== {run_folder}"\n'
+            '    echo "== LOG PRESENT"\n'
+            '    echo "== DATA PRESENT"\n'
+            '    ;;\n'
+            '  *"echo PRESENT; else echo ABSENT"*)\n'
+            f'    if [ "{check_mode}" = "drop" ]; then cat >/dev/null; exit 255; fi\n'
+            '    p=$(cat)\n'
+            f"    if [ -d '{(remote_run / 'ux0-data' / 'radical').as_posix()}'/\"$p\" ]; then echo PRESENT; else echo ABSENT; fi\n"
+            '    ;;\n'
+            '  *"tar -C "*"/ux0-data/radical"*)\n'
+            f'    if [ "{tar_mode}" = "fail" ]; then cat >/dev/null; exit 255; fi\n'
+            '    p=$(cat)\n'
+            f"    tar -C '{(remote_run / 'ux0-data' / 'radical').as_posix()}' -cf - -- \"$p\"\n"
+            '    ;;\n'
+            'esac\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (fake_bin / "scp").write_text(
+            "#!/bin/sh\n"
+            'for a in "$@"; do last="$a"; done\n'
+            f'if [ "{scp_mode}" = "fail-log" ] && echo "$*" | grep -q "vita3k.log"; then exit 1; fi\n'
+            f'if [ "{scp_mode}" = "fail-data" ] && echo "$*" | grep -q "radical-game/DEMO00001"; then exit 1; fi\n'
+            'case "$*" in\n'
+            '  *"/ux0-data/radical-game/DEMO00001/."*|*"/ux0-data/radical-game/DEMO00001/*"*)\n'
+            f"    cp -r '{game_out.as_posix()}'/* \"$last\"/\n"
+            '    ;;\n'
+            '  *"/vita3k.log"*)\n'
+            '    printf "ok\\n" > "$last/vita3k.log"\n'
+            '    ;;\n'
+            'esac\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        out = case_dir / "out_inner"
+        wrapper = (
+            'FAKE_BIN=$(cygpath -u "$1" 2>/dev/null || echo "$1")\n'
+            'export PATH="$FAKE_BIN:$PATH"\n'
+            'case "$(command -v ssh)" in "$FAKE_BIN"/*) ;; *) echo "ssh not intercepted" >&2; exit 99 ;; esac\n'
+            'bash tools/recovered/vita_emu.sh --inner --vpk "$2" --out "$3" --frames 10 --clear-saves\n'
+        )
+        r = subprocess.run([bash, "-c", wrapper, "_", str(fake_bin), str(vpk), str(out)],
+                           cwd=str(repo), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", check=False)
+        return r, out / "20261201-120000-i44", runcfg_log, ssh_log
+
+    def test_vita_emu_inner_clear_saves_and_scoped_save_fetch(self):
+        """--clear-saves writes `clear_saves 1` into run.txt (never `rm -rf ux0-data/radical`), holds both remote
+        instance + title locks in one ssh session, sweeps by label before and after wait $DPID, uses bounded
+        EEXIST-only RUN_DIR creation, and fetches only the game's own save folder."""
+        product = "Demo (there); Deluxe"
+        pline = (
+            f"I host     persistentDataPath ux0:data/radical/{product} (there); "
+            f"temporaryCachePath ux0:data/radical/{product}/temp (there); "
+            f"dataPath ux0:radical-data/demo/Data (there); "
+            f"streamingAssetsPath ux0:radical-data/demo/Data/StreamingAssets (none (the game has none)); "
+            f"PlayerPrefs ux0:data/radical/{product}/PlayerPrefs.txt\n"
+        )
+        r, dest, runcfg_log, ssh_log = self._run_vita_emu_inner("scoped", pline, create_save=product)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("PASS:", r.stdout)
+        runcfg = runcfg_log.read_text(encoding="utf-8")
+        self.assertIn("clear_saves 1\n", runcfg)
+        ssh_cmds = ssh_log.read_text(encoding="utf-8")
+        self.assertNotRegex(ssh_cmds, r"rm -rf /opt/vita3k/inst/44/ux0-data/radical(?![-A-Za-z0-9_])")
+        self.assertIn("vita3k-inst-$N.lock", ssh_cmds)
+        self.assertIn("app-$TITLE.lock", ssh_cmds)
+        self.assertIn('--label "$RUN_LABEL"', ssh_cmds)
+        self.assertIn("FileExistsError", ssh_cmds)
+        self.assertNotIn("while ! mkdir", ssh_cmds)
+        # Sweep by label appears before wait "$DPID", after wait "$DPID" inside cleanup_remote, and after wait in main.
+        self.assertGreaterEqual(ssh_cmds.count('--filter "label=$RUN_LABEL"'), 3)
+        self.assertNotIn('docker rm -f "$NAME"', ssh_cmds)
+        self.assertNotIn("docker rm -f vita3k-44", ssh_cmds)
+        self.assertEqual((dest / "saves" / product / "save.dat").read_bytes(), b"mine")
+        self.assertFalse((dest / "saves" / "Other Game").exists())
+
+    def test_vita_emu_does_not_swallow_scp_errors(self):
+        """scp errors for vita3k.log or game output fail the run loudly instead of being swallowed."""
+        pline = (
+            "I host     persistentDataPath ux0:data/radical/Demo (there); "
+            "temporaryCachePath ux0:data/radical/Demo/temp (there); dataPath x\n"
+        )
+        r, _, _, _ = self._run_vita_emu_inner("scp_fail_log", pline, create_save="Demo", scp_mode="fail-log")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("FAIL:", r.stdout)
+        self.assertIn("vita3k.log", r.stdout)
+
+        r, _, _, _ = self._run_vita_emu_inner("scp_fail_data", pline, create_save="Demo", scp_mode="fail-data")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("FAIL:", r.stdout)
+        self.assertIn("radical-game/DEMO00001", r.stdout)
+
+    def test_vita_emu_refuses_instance_zero(self):
+        """--instance 0 uses Vita3K's shared default config and container name 'vita3k', so vita_emu.sh refuses it."""
+        bash = shutil.which("bash")
+        if not bash and Path(r"C:\Program Files\Git\bin\bash.exe").is_file():
+            bash = r"C:\Program Files\Git\bin\bash.exe"
+        if not bash:
+            self.skipTest("no bash available")
+        repo = TOOLS.parents[1]
+        vpk = self.d / "zero.vpk"
+        vpk.write_bytes(b"PK")
+        r = subprocess.run(
+            [bash, str(repo / "tools" / "recovered" / "vita_emu.sh"),
+             "--vpk", str(vpk), "--out", str(self.d / "out_zero"), "--instance", "0"],
+            cwd=str(repo), capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("instance 0", r.stderr)
+
+    def test_vita_emu_save_collection_edge_cases(self):
+        """Save collection handles non-ASCII product names, skips cleanly when absent or unknown, and fails loudly
+        on SSH connection drop during folder check or failed tar transfer (without leaving partial saves)."""
+        non_ascii = "Caf\u00e9"
+        pline_utf8 = (
+            f"I host     persistentDataPath ux0:data/radical/{non_ascii} (there); "
+            f"temporaryCachePath ux0:data/radical/{non_ascii}/temp (there); dataPath x\n"
+        )
+        r, dest, _, _ = self._run_vita_emu_inner("utf8", pline_utf8, create_save=non_ascii)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("PASS:", r.stdout)
+        self.assertEqual((dest / "saves" / non_ascii / "save.dat").read_bytes(), b"mine")
+
+        r, dest, _, _ = self._run_vita_emu_inner("absent", pline_utf8, create_save=None)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("PASS:", r.stdout)
+        self.assertFalse((dest / "saves").exists())
+
+        r, dest, _, _ = self._run_vita_emu_inner("unknown", "", create_save=None)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("PASS:", r.stdout)
+        self.assertFalse((dest / "saves").exists())
+
+        r, dest, _, _ = self._run_vita_emu_inner("check_drop", pline_utf8, create_save=non_ascii, check_mode="drop")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("PASS:", r.stdout)
+        self.assertIn("FAIL:", r.stdout)
+        self.assertIn("checking saves", r.stdout)
+
+        r, dest, _, _ = self._run_vita_emu_inner("tar_fail", pline_utf8, create_save=non_ascii, tar_mode="fail")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("PASS:", r.stdout)
+        self.assertIn("FAIL:", r.stdout)
+        self.assertIn("transferring saves", r.stdout)
+        self.assertFalse((dest / "saves").exists())
+        self.assertEqual(list(dest.glob(".saves.tmp.*")), [])
 
     def test_refusals(self):
         self.write("I host     env RADICAL_RUN_ID=R1\nI host     RESULT exit 0\n", "Frames completed: 599\n")

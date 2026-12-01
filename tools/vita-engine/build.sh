@@ -5,13 +5,14 @@
 #
 # Copies the worktree's sources (git's tracked files and untracked ones that aren't ignored) to green under
 # /opt/vita3k/radical/engine (outside any repo), configures with vitasdk's toolchain file and builds with Ninja.
+# The whole remote sequence (stale container cleanup, source sync, Docker build, output download) runs inside one
+# flock over a single ssh session on green's /opt/vita3k/radical/locks/engine.lock.
 # The VPK, the unstripped ELF and the link map come back to <work>/out. Nothing from Sony's SDK is used.
 set -euo pipefail
-WORK=work/vita-engine
+LAUNCH_DIR=$PWD
+WORK=
 JOBS=12
 TYPE=Release
-HOST=green
-REMOTE=/opt/vita3k/radical/engine
 EXTRA=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -22,34 +23,140 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
 done
+[[ "$JOBS" =~ ^[0-9]+$ ]] && [ "$JOBS" -ge 1 ] || { echo "bad --jobs: $JOBS" >&2; exit 2; }
+[[ "$TYPE" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "bad --type: $TYPE" >&2; exit 2; }
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+if [ -z "$WORK" ]; then
+  WORK="$ROOT/work/vita-engine"
+else
+  WORK=$(cygpath -u "$WORK" 2>/dev/null || echo "$WORK")
+  case "$WORK" in
+    /*) ;;
+    *) WORK="$LAUNCH_DIR/$WORK" ;;
+  esac
+fi
 cd "$ROOT"
+
+HOST="${RADICAL_BUILD_HOST:-green}"
+REMOTE="${RADICAL_BUILD_REMOTE:-/opt/vita3k/radical/engine}"
+LOCK_PATH="${RADICAL_BUILD_LOCK:-/opt/vita3k/radical/locks/engine.lock}"
+LOCK_WAIT="${RADICAL_BUILD_LOCK_WAIT:-3600}"
+LABEL="${RADICAL_BUILD_LABEL:-radical.engine-build=1}"
+[[ "$REMOTE" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$REMOTE" =~ (^|/)\.\.(/|$) ]] ||
+  { echo "bad RADICAL_BUILD_REMOTE: $REMOTE" >&2; exit 2; }
+[ "$LOCK_PATH" != "/" ] && [[ "$LOCK_PATH" != */ ]] && [[ "$LOCK_PATH" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$LOCK_PATH" =~ (^|/)\.\.(/|$) ]] ||
+  { echo "bad RADICAL_BUILD_LOCK: $LOCK_PATH" >&2; exit 2; }
+[[ "$LOCK_WAIT" =~ ^[0-9]+$ ]] || { echo "bad RADICAL_BUILD_LOCK_WAIT: $LOCK_WAIT" >&2; exit 2; }
+[[ "$LABEL" =~ ^[A-Za-z0-9_.-]+=[A-Za-z0-9_.-]+$ ]] || { echo "bad RADICAL_BUILD_LABEL: $LABEL" >&2; exit 2; }
+
+CNAME="radical-engine-build-$$-$RANDOM"
+SSH_IN_FLIGHT=0
+LIST=
+OUT_TAR=
+CLEANED=0
+cleanup() {
+  [ "$CLEANED" = 1 ] && return
+  CLEANED=1
+  [ -z "$LIST" ] || rm -f -- "$LIST"
+  [ -z "$OUT_TAR" ] || rm -f -- "$OUT_TAR"
+  if [ "$SSH_IN_FLIGHT" = 1 ]; then
+    ssh "$HOST" "docker rm -f '$CNAME' >/dev/null 2>&1; true" || true
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # Sources: only what git would see (no work/, no build/), synced when their content hash changes. tar restores each
 # file's own time, so after a branch switch a changed file older than its object in the shared build-$TYPE folder
 # wasn't rebuilt. The new tree goes to src.new, tools/recovered/retime.py (from that tree) gives every file that
 # differs from the old tree's the time of the sync and keeps the old time on the rest, and then it replaces src.
 LIST=$(mktemp)
+OUT_TAR=$(mktemp)
 git ls-files -co --exclude-standard -z | grep -zv '^work/' > "$LIST" || true
 SUM=$(xargs -0 sha1sum < "$LIST" | sha1sum | cut -c1-40)
-if [ "$(ssh "$HOST" "cat $REMOTE/src/.sha1 2>/dev/null || true")" != "$SUM" ]; then
-  echo "syncing sources -> $HOST:$REMOTE/src"
-  tar -cf - --null -T "$LIST" | ssh "$HOST" "set -e; rm -rf $REMOTE/src.new && mkdir -p $REMOTE/src.new &&     tar xf - -C $REMOTE/src.new && python3 $REMOTE/src.new/tools/recovered/retime.py $REMOTE/src $REMOTE/src.new &&     echo $SUM > $REMOTE/src.new/.sha1 && rm -rf $REMOTE/src && mv -T $REMOTE/src.new $REMOTE/src"
-fi
-rm -f "$LIST"
 
-echo "building on $HOST (vitasdk/vitasdk, $TYPE)"
-ssh "$HOST" "docker run --rm --name radical-engine-build -v $REMOTE:/w -w /w vitasdk/vitasdk bash -c '
-  set -e
-  cmake -S /w/src -B build-$TYPE -G Ninja -DCMAKE_TOOLCHAIN_FILE=\$VITASDK/share/vita.toolchain.cmake \
-    -DCMAKE_BUILD_TYPE=$TYPE ${EXTRA[*]:-} > build-$TYPE.cmake.log 2>&1 || { tail -30 build-$TYPE.cmake.log; exit 1; }
-  ninja -C build-$TYPE -k 0 -j$JOBS > build-$TYPE.log 2>&1 || { grep -E \"error|warning|undefined reference|FAILED\" build-$TYPE.log | head -200; exit 1; }
-  echo \"warnings: \$(grep -c \"warning:\" build-$TYPE.log || true)\"
-  ls -la build-$TYPE/*.vpk 2>/dev/null || true
-'"
-mkdir -p "$WORK/out"
-for f in radical_vita.vpk radical_vita radical_vita.map; do
-  scp -q "$HOST:$REMOTE/build-$TYPE/$f" "$WORK/out/" 2>/dev/null || true
+sq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+QEXTRA=""
+for arg in "${EXTRA[@]}"; do
+  QEXTRA+=" $(sq "$arg")"
 done
-scp -q "$HOST:$REMOTE/build-$TYPE.log" "$WORK/out/build.log" 2>/dev/null || true
+
+REMOTE_SCRIPT='
+set -euo pipefail
+REMOTE=$1
+SUM=$2
+LABEL=$3
+CNAME=$4
+TYPE=$5
+JOBS=$6
+shift 6
+exec 3>&1 1>&2
+cleanup_remote() {
+  docker rm -f "$CNAME" >/dev/null 2>&1 || true
+}
+trap cleanup_remote EXIT
+trap "exit 130" INT
+trap "exit 143" TERM
+trap "exit 129" HUP
+docker ps -aq --filter "label=$LABEL" | xargs -r docker rm -f >/dev/null
+mkdir -p -- "$REMOTE"
+if [ "$(cat "$REMOTE/src/.sha1" 2>/dev/null || true)" != "$SUM" ]; then
+  echo "syncing sources -> $REMOTE/src"
+  rm -rf -- "$REMOTE/src.new" && mkdir -p -- "$REMOTE/src.new"
+  tar -C "$REMOTE/src.new" -xzf -
+  python3 "$REMOTE/src.new/tools/recovered/retime.py" "$REMOTE/src" "$REMOTE/src.new"
+  printf "%s\n" "$SUM" > "$REMOTE/src.new/.sha1"
+  rm -rf -- "$REMOTE/src.old"
+  if [ -e "$REMOTE/src" ]; then mv -T -- "$REMOTE/src" "$REMOTE/src.old"; fi
+  mv -T -- "$REMOTE/src.new" "$REMOTE/src"
+  rm -rf -- "$REMOTE/src.old"
+else
+  cat >/dev/null
+fi
+echo "building (vitasdk/vitasdk, $TYPE)"
+docker run --rm --name "$CNAME" --label "$LABEL" -v "$REMOTE:/w" -w /w vitasdk/vitasdk bash -c '\''
+  set -e
+  type=$1
+  jobs=$2
+  shift 2
+  cmake -S /w/src -B "build-$type" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
+    -DCMAKE_BUILD_TYPE="$type" "$@" > "build-$type.cmake.log" 2>&1 || { tail -30 "build-$type.cmake.log"; exit 1; }
+  ninja -C "build-$type" -k 0 "-j$jobs" > "build-$type.log" 2>&1 || { grep -E "error|warning|undefined reference|FAILED" "build-$type.log" | head -200; exit 1; }
+  echo "warnings: $(grep -c "warning:" "build-$type.log" || true)"
+  ls -la "build-$type"/*.vpk 2>/dev/null || true
+'\'' _ "$TYPE" "$JOBS" "$@"
+out_args=()
+for f in radical_vita.vpk radical_vita radical_vita.map; do
+  [ -f "$REMOTE/build-$TYPE/$f" ] && out_args+=(-C "$REMOTE/build-$TYPE" "$f")
+done
+[ -f "$REMOTE/build-$TYPE.log" ] && out_args+=(-C "$REMOTE" "build-$TYPE.log")
+if [ ${#out_args[@]} -gt 0 ]; then
+  tar -cf - "${out_args[@]}" >&3
+fi
+'
+QREMOTE="'${REMOTE_SCRIPT//\'/\'\\\'\'}'"
+LOCK_DIR=$(dirname "$LOCK_PATH")
+SSH_IN_FLIGHT=1
+RC=0
+tar -czf - --null -T "$LIST" |
+  ssh "$HOST" "mkdir -p '$LOCK_DIR' && exec flock -E 75 -w $LOCK_WAIT '$LOCK_PATH' bash -c $QREMOTE _ '$REMOTE' '$SUM' '$LABEL' '$CNAME' '$TYPE' '$JOBS'$QEXTRA" > "$OUT_TAR" || RC=$?
+SSH_IN_FLIGHT=0
+rm -f -- "$LIST"
+LIST=
+if [ "$RC" -eq 75 ]; then
+  echo "$HOST:$LOCK_PATH stayed held (another engine build)" >&2
+  exit 3
+fi
+if [ "$RC" -ne 0 ]; then
+  exit "$RC"
+fi
+mkdir -p -- "$WORK/out"
+if [ -s "$OUT_TAR" ]; then
+  tar -C "$WORK/out" -xf "$OUT_TAR"
+  [ ! -f "$WORK/out/build-$TYPE.log" ] || mv -f -- "$WORK/out/build-$TYPE.log" "$WORK/out/build.log"
+fi
+rm -f -- "$OUT_TAR"
+OUT_TAR=
 ls -la "$WORK/out" 2>/dev/null || true
