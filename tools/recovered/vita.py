@@ -32,6 +32,7 @@ for gdb. Nothing from Sony's SDK is used.
 """
 
 import argparse
+import ctypes
 import hashlib
 import io
 import json
@@ -39,7 +40,6 @@ import os
 import re
 import secrets
 import shlex
-import shutil
 import signal
 import stat
 import subprocess
@@ -49,6 +49,9 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+if os.name == "nt":
+    from ctypes import wintypes
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -111,6 +114,9 @@ SSH_CLEANUP_TIMEOUT = 30
 SSH_BUILD_REMOTE_TIMEOUT = 7200  # 2h remote limit around docker run
 SSH_BUILD_TIMEOUT = SSH_BUILD_REMOTE_TIMEOUT + 120  # matching local deadline with grace
 ARTIFACT_SHA_PREFIX = "RADICAL_ARTIFACT_SHA256 "
+BUILD_STAGE_PREFIX = "RADICAL_BUILD_STAGE "
+BUILD_TIMEOUT_PREFIX = "RADICAL_BUILD_TIMEOUT "
+BUILD_STAGE_NAME = re.compile(r"[a-z0-9_-]+")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 ARTIFACTS = (
     ("build/radical_vita_game.vpk", "radical_vita_game.vpk"),
@@ -134,9 +140,122 @@ def transfer_timeout(nbytes):
     return max(SSH_TRANSFER_FLOOR, int(SSH_TRANSFER_FLOOR + max(0, int(nbytes)) / SSH_TRANSFER_RATE))
 
 
-def _kill_tree(proc):
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
+_KERNEL32 = None
+
+if os.name == "nt":
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+
+def _win_kernel32():
+    global _KERNEL32
+    if _KERNEL32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        _KERNEL32 = k32
+    return _KERNEL32
+
+
+class _WinJob:
+    """Windows Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so descendants of a remote call are
+    killed on timeout or handle close even if the direct child already exited."""
+
+    def __init__(self, handle):
+        self._handle = handle
+
+    @classmethod
+    def create(cls):
+        if os.name != "nt":
+            return None
+        try:
+            k32 = _win_kernel32()
+            h = k32.CreateJobObjectW(None, None)
+            if not h:
+                return None
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(h, _JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                                               ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(h)
+                return None
+            return cls(h)
+        except Exception:
+            return None
+
+    def assign(self, proc):
+        if not self._handle or proc is None:
+            return False
+        try:
+            return bool(_win_kernel32().AssignProcessToJobObject(self._handle, int(proc._handle)))
+        except Exception:
+            return False
+
+    def terminate(self, exit_code=1):
+        if not self._handle:
+            return False
+        try:
+            return bool(_win_kernel32().TerminateJobObject(self._handle, int(exit_code)))
+        except Exception:
+            return False
+
+    def close(self):
+        h = self._handle
+        if h:
+            self._handle = None
+            try:
+                _win_kernel32().CloseHandle(h)
+            except Exception:
+                pass
+
+
+def _kill_tree(proc, job=None):
     """Terminates proc and all of its descendants so grandchildren (such as ssh.exe spawned by scp.exe on Windows)
-    cannot outlive a timeout or keep handles open."""
+    cannot outlive a timeout or keep handles open. On Windows, terminates the Job Object when available so descendants
+    are killed even if proc already exited; falls back to taskkill /T /F otherwise."""
+    if os.name == "nt" and job is not None:
+        if job.terminate():
+            return
     if proc is None:
         return
     if os.name == "nt":
@@ -165,6 +284,7 @@ def _run_remote(cmd, desc, stdin=None, capture=True, timeout=SSH_SHORT_TIMEOUT):
     stdin_f = None
     stdout_f = None
     stderr_f = None
+    job = None
     try:
         popen_kw = {}
         if stdin is None:
@@ -185,18 +305,23 @@ def _run_remote(cmd, desc, stdin=None, capture=True, timeout=SSH_SHORT_TIMEOUT):
             popen_kw["stderr"] = stderr_f
         if os.name != "nt":
             popen_kw["start_new_session"] = True
+        else:
+            job = _WinJob.create()
         proc = subprocess.Popen(cmd, **popen_kw)
+        if job is not None and not job.assign(proc):
+            job.close()
+            job = None
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            _kill_tree(proc)
+            _kill_tree(proc, job)
             try:
                 proc.wait(timeout=5)
             except (subprocess.TimeoutExpired, OSError):
                 pass
             raise Failed(f"{desc}: timed out after {timeout} s")
         except BaseException:
-            _kill_tree(proc)
+            _kill_tree(proc, job)
             try:
                 proc.wait(timeout=5)
             except (subprocess.TimeoutExpired, OSError):
@@ -212,6 +337,8 @@ def _run_remote(cmd, desc, stdin=None, capture=True, timeout=SSH_SHORT_TIMEOUT):
             err_bytes = stderr_f.read()
         return subprocess.CompletedProcess(cmd, proc.returncode, out_bytes, err_bytes)
     finally:
+        if job is not None:
+            job.close()
         for fh in (stdin_f, stdout_f, stderr_f):
             if fh is not None:
                 try:
@@ -448,11 +575,16 @@ def verify_remote_lock(host, lock):
         raise Failed("remote lock ownership lost")
 
 
-def parse_artifact_hashes(stdout, build_id):
-    """Parses RADICAL_ARTIFACT_SHA256 <build_id> <name> <sha256> lines from the container build's stdout.
-    Returns ({local_name: sha256}, visible_lines)."""
+def parse_build_output(stdout, build_id):
+    """Parses structured markers emitted by the remote build wrapper and container script:
+    - RADICAL_ARTIFACT_SHA256 <build_id> <name> <sha256>
+    - RADICAL_BUILD_STAGE <build_id> <stage>
+    - RADICAL_BUILD_TIMEOUT <build_id> <124|137>
+    Returns ({local_name: sha256}, visible_lines, failed_stage, timed_out)."""
     hashes = {}
     visible = []
+    failed_stage = None
+    timed_out = False
     allowed = {local for _, local in ARTIFACTS}
     for line in (stdout or "").splitlines():
         if line.startswith(ARTIFACT_SHA_PREFIX):
@@ -460,8 +592,44 @@ def parse_artifact_hashes(stdout, build_id):
             if len(parts) == 4 and parts[1] == build_id and parts[2] in allowed and SHA256_HEX.fullmatch(parts[3]):
                 hashes[parts[2]] = parts[3]
                 continue
+        elif line.startswith(BUILD_STAGE_PREFIX):
+            parts = line.split()
+            if len(parts) == 3 and parts[1] == build_id and BUILD_STAGE_NAME.fullmatch(parts[2]):
+                failed_stage = parts[2]
+                continue
+        elif line.startswith(BUILD_TIMEOUT_PREFIX):
+            parts = line.split()
+            if len(parts) == 3 and parts[1] == build_id and parts[2] in ("124", "137"):
+                timed_out = True
+                continue
         visible.append(line)
+    return hashes, visible, failed_stage, timed_out
+
+
+def parse_artifact_hashes(stdout, build_id):
+    """Parses RADICAL_ARTIFACT_SHA256 <build_id> <name> <sha256> lines from the container build's stdout.
+    Returns ({local_name: sha256}, visible_lines)."""
+    hashes, visible, _, _ = parse_build_output(stdout, build_id)
     return hashes, visible
+
+
+def _remote_build_wrapper(inner_cmd, name, build_id, remote_timeout=SSH_BUILD_REMOTE_TIMEOUT,
+                          kill_after=30, cleanup_timeout=SSH_CLEANUP_TIMEOUT):
+    """Wraps a remote docker run command with GNU timeout and emits an explicit RADICAL_BUILD_TIMEOUT marker when
+    timeout's own deadline fires (both soft 124 and hard 137 after kill_after), without mistaking an early SIGKILL
+    (e.g. OOM) for a deadline timeout."""
+    limit = int(remote_timeout)
+    return (
+        f"rc=0; t0=$(date +%s); "
+        f"timeout -k {int(kill_after)} {limit} {inner_cmd} || rc=$?; "
+        f"elapsed=$(($(date +%s) - t0)); "
+        f"if [ \"$rc\" -eq 124 ] || {{ [ \"$rc\" -eq 137 ] && [ \"$elapsed\" -ge {limit} ]; }}; then "
+        f"printf '{BUILD_TIMEOUT_PREFIX}%s %s\\n' {shlex.quote(build_id)} \"$rc\"; "
+        f"fi; "
+        f"if [ \"$rc\" -eq 124 ] || [ \"$rc\" -eq 137 ]; then "
+        f"timeout -k 10 {int(cleanup_timeout)} docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true; "
+        f"fi; exit $rc"
+    )
 
 
 @contextmanager
@@ -608,16 +776,111 @@ def publish_unity(host, files, remote_base=REMOTE, digest=None):
     return True, actual_digest, remote_dir
 
 
-def _clear_fail_logs(fail_dir, owned_dir):
-    """Clears stale failure logs at the start of an attempt. When `owned_dir` is True (pipeline's vpk-failed/),
-    removes the whole directory; for a standalone caller's default <out>-failed, removes only known log artifacts."""
-    if owned_dir:
-        if fail_dir.exists():
-            shutil.rmtree(fail_dir)
-    elif fail_dir.is_dir():
-        for _, local in ARTIFACTS:
-            if local.endswith(".log") and (fail_dir / local).is_file():
-                (fail_dir / local).unlink()
+def _is_link_or_junction(path):
+    """True if path is a symlink or (on Windows) a junction / reparse point."""
+    p = os.fspath(Path(path))
+    if os.path.islink(p):
+        return True
+    if os.name == "nt":
+        if hasattr(os.path, "isjunction") and os.path.isjunction(p):
+            return True
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        return bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    return False
+
+
+def _same_path(x, y):
+    return os.path.normcase(str(x)) == os.path.normcase(str(y))
+
+
+def _paths_overlap(a, b):
+    """True if resolved paths a and b are the same or either contains the other."""
+    a = Path(a).resolve()
+    b = Path(b).resolve()
+    if _same_path(a, b):
+        return True
+    return any(_same_path(p, b) for p in a.parents) or any(_same_path(p, a) for p in b.parents)
+
+
+def validate_fail_dir(fail_dir, out, package):
+    """Refuses a failure-log path that is a symlink/junction, is not a directory, or whose resolved path equals or
+    overlaps (contains or is contained by) the resolved output or package directory. Returns the resolved path."""
+    raw = Path(fail_dir)
+    if _is_link_or_junction(raw):
+        raise Failed(f"refusing failure-log path {raw}: it is a symlink or junction")
+    resolved_fail = raw.resolve()
+    resolved_out = Path(out).resolve()
+    resolved_pkg = Path(package).resolve()
+    if _paths_overlap(resolved_fail, resolved_out):
+        raise Failed(f"refusing failure-log path {raw} ({resolved_fail}): overlaps output directory {resolved_out}")
+    if _paths_overlap(resolved_fail, resolved_pkg):
+        raise Failed(f"refusing failure-log path {raw} ({resolved_fail}): overlaps package directory {resolved_pkg}")
+    try:
+        st = os.lstat(raw)
+    except FileNotFoundError:
+        return resolved_fail
+    if not stat.S_ISDIR(st.st_mode):
+        raise Failed(f"refusing failure-log path {raw}: not a directory")
+    return resolved_fail
+
+
+def _remove_staging_dir(tmp_dir):
+    """Removes an attempt's own staging subdirectory without following symlinks or junctions."""
+    if tmp_dir is None:
+        return
+    p = Path(tmp_dir)
+    if _is_link_or_junction(p):
+        return
+    try:
+        entries = list(p.iterdir())
+    except OSError:
+        return
+    for child in entries:
+        if _is_link_or_junction(child):
+            continue
+        try:
+            st = os.lstat(child)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            try:
+                child.unlink()
+            except OSError:
+                pass
+    try:
+        p.rmdir()
+    except OSError:
+        pass
+
+
+def _clear_fail_logs(raw_fail_dir, out, package):
+    """Validates raw_fail_dir and removes only the known .log artifacts without following links. Removes the
+    directory itself only if it is empty and not a link/junction."""
+    fail_dir = validate_fail_dir(raw_fail_dir, out, package)
+    if not Path(raw_fail_dir).exists():
+        return
+    for _, local in ARTIFACTS:
+        if not local.endswith(".log"):
+            continue
+        p = fail_dir / local
+        if _is_link_or_junction(p):
+            raise Failed(f"refusing to remove failure log {p}: it is a symlink or junction")
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            p.unlink()
+        else:
+            raise Failed(f"refusing to remove failure log {p}: not a regular file")
+    if not _is_link_or_junction(raw_fail_dir):
+        try:
+            Path(raw_fail_dir).rmdir()
+        except OSError:
+            pass
 
 
 def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
@@ -628,11 +891,11 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
     package = Path(package).resolve()
     out = Path(out).resolve()
     if fail_out is not None:
-        fail_dir = Path(fail_out).resolve()
+        raw_fail_dir = Path(fail_out)
     elif out.parent == package:
-        fail_dir = package.parent / f"{out.name}-failed"
+        raw_fail_dir = package.parent / f"{out.name}-failed"
     else:
-        fail_dir = out.parent / f"{out.name}-failed"
+        raw_fail_dir = out.parent / f"{out.name}-failed"
     eff = settings(heap_mb, opt, gc_time_slice_ms)
     for d in extra:
         if not CMAKE_DEF.fullmatch(d):
@@ -640,11 +903,12 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
         if re.match(r"-DRADICAL_GC_(INCREMENTAL|TIME_SLICE_MS)[:=]", d):
             raise Failed(f"CMake option {d!r}: the GC mode is --gc-time-slice-ms (the pack's vita.gc_time_slice_ms)")
     # Fast-fail local validation before waiting for the remote lock; re-read inside the lock so edits or a replaced
-    # package during the wait are caught and built under the right title and provenance.
+    # package during the wait are caught and built under the right title and provenance. Failure-log cleanup runs
+    # only after taking remote_lock so a waiting attempt cannot erase an in-flight attempt's logs.
     title_id(package)
     package_files(package)
     unity_files(unity)
-    _clear_fail_logs(fail_dir, owned_dir=fail_out is not None)
+    fail_dir = validate_fail_dir(raw_fail_dir, out, package)
     for _ in range(4):
         tid = title_id(package)
         game = f"{REMOTE}/game/{tid}"
@@ -657,6 +921,7 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
                 continue
             if lock is not None:
                 lock.check_alive()
+            _clear_fail_logs(raw_fail_dir, out, package)
             lock_check = lock_check_sh(lock)
             # Remove any container still running for an earlier holder of the lock (whose ssh was cut) and any
             # leftover per-build staging dirs before replacing src/ or pkg/, checking lock ownership before each
@@ -705,6 +970,9 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
             # or compiling, before and after copying artifacts into this build's unique staging dir, and each
             # staged artifact's SHA-256 is emitted on stdout so the download proves provenance to this build.
             script = f"""set -e
+bid={bid_q}
+stage=setup
+trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "$rc" -ne {LOCK_LOST_RC} ]; then printf "{BUILD_STAGE_PREFIX}%s %s\\n" "$bid" "$stage"; fi' EXIT
 cd /w/game/{tid}
 {c_lock_check}{c_inputs_check}
 out_dir={stage_q}
@@ -712,26 +980,29 @@ rm -rf "$out_dir"
 mkdir -p "$out_dir"
 rm -f build/CMakeCache.txt build/radical_vita_game.vpk build/eboot.bin build/radical_vita_game build/size.txt \\
   build/radical_vita_game.map build.log cmake.log
+stage=cmake
 cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake {cmake} > cmake.log 2>&1 || {{
   {c_lock_check}cp -f cmake.log "$out_dir/cmake.log" 2>/dev/null || true
   if [ -f "$out_dir/cmake.log" ]; then
-    printf '{ARTIFACT_SHA_PREFIX}%s cmake.log %s\\n' {bid_q} "$(sha256sum "$out_dir/cmake.log" | awk '{{print $1}}')"
+    printf '{ARTIFACT_SHA_PREFIX}%s cmake.log %s\\n' "$bid" "$(sha256sum "$out_dir/cmake.log" | awk '{{print $1}}')"
   fi
   tail -40 cmake.log
   exit 1
 }}
 {c_lock_check}{c_inputs_check}
+stage=ninja
 ninja -C build -k 0 -j{int(jobs)} > build.log 2>&1 || {{
   {c_lock_check}cp -f cmake.log "$out_dir/cmake.log" 2>/dev/null || true
   cp -f build.log "$out_dir/build.log" 2>/dev/null || true
   for f in build.log cmake.log; do
     if [ -f "$out_dir/$f" ]; then
-      printf '{ARTIFACT_SHA_PREFIX}%s %s %s\\n' {bid_q} "$f" "$(sha256sum "$out_dir/$f" | awk '{{print $1}}')"
+      printf '{ARTIFACT_SHA_PREFIX}%s %s %s\\n' "$bid" "$f" "$(sha256sum "$out_dir/$f" | awk '{{print $1}}')"
     fi
   done
   grep -E "error|undefined reference|FAILED|multiple definition" build.log | head -120
   exit 1
 }}
+stage=package
 arm-vita-eabi-size -A build/radical_vita_game > build/size.txt
 {c_lock_check}{c_inputs_check}
 for pair in {pairs}; do
@@ -745,7 +1016,7 @@ done
 {c_lock_check}{c_inputs_check}
 for dst_f in {locals_sh}; do
   if [ -f "$out_dir/$dst_f" ]; then
-    printf '{ARTIFACT_SHA_PREFIX}%s %s %s\\n' {bid_q} "$dst_f" "$(sha256sum "$out_dir/$dst_f" | awk '{{print $1}}')"
+    printf '{ARTIFACT_SHA_PREFIX}%s %s %s\\n' "$bid" "$dst_f" "$(sha256sum "$out_dir/$dst_f" | awk '{{print $1}}')"
   fi
 done
 echo "warnings: $(grep -c 'warning:' build.log || true)"
@@ -760,21 +1031,20 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
             dest_dir = None
             dest_existed = False
             fetched = []
+            dl_errors = []
+            failed_stage = None
+            timed_out = False
             try:
-                docker_cmd = (
-                    f"rc=0; "
-                    f"timeout -k 30 {int(SSH_BUILD_REMOTE_TIMEOUT)} "
+                docker_inner = (
                     f"docker run --rm --name {shlex.quote(name)} --label {shlex.quote(label)} "
-                    f"-v {REMOTE}:/w {IMAGE} bash -c {shlex.quote(script)} || rc=$?; "
-                    f"if [ \"$rc\" -eq 124 ] || [ \"$rc\" -eq 137 ]; then "
-                    f"timeout -k 10 {int(SSH_CLEANUP_TIMEOUT)} docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true; "
-                    f"fi; exit $rc"
+                    f"-v {REMOTE}:/w {IMAGE} bash -c {shlex.quote(script)}"
                 )
+                docker_cmd = _remote_build_wrapper(docker_inner, name, build_id)
                 r = ssh_run(host, docker_cmd, capture="stdout", timeout=SSH_BUILD_TIMEOUT)
                 raw_out = getattr(r, "stdout", b"") or b""
                 if isinstance(raw_out, bytes):
                     raw_out = raw_out.decode("utf-8", "replace")
-                expected_hashes, visible_lines = parse_artifact_hashes(raw_out, build_id)
+                expected_hashes, visible_lines, failed_stage, parsed_timed_out = parse_build_output(raw_out, build_id)
                 if visible_lines:
                     log("\n".join(visible_lines))
                 if lock is not None:
@@ -788,53 +1058,91 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
                         raise Failed(f"the build on {host} reported no VPK checksum")
                     want_files = [local for _, local in ARTIFACTS if local in expected_hashes]
                 else:
+                    timed_out = parsed_timed_out or (r.returncode == 124)
+                    if failed_stage is None:
+                        if "build.log" in expected_hashes:
+                            failed_stage = "ninja"
+                        elif "cmake.log" in expected_hashes:
+                            failed_stage = "cmake"
                     want_files = [local for _, local in ARTIFACTS if local.endswith(".log") and local in expected_hashes]
 
                 if want_files:
-                    size_map = {}
                     try:
-                        sz_cmd = (
-                            f"for f in {' '.join(shlex.quote(local) for local in want_files)}; do "
-                            f"p={shlex.quote(stage_remote)}/\"$f\"; "
-                            f"[ -f \"$p\" ] && printf '%s %s\\n' \"$f\" \"$(wc -c < \"$p\" | tr -d '[:space:]')\"; "
-                            f"done"
-                        )
-                        sz_out = ssh(host, sz_cmd, check=False, timeout=SSH_SHORT_TIMEOUT)
-                        for line in sz_out.splitlines():
-                            parts = line.split()
-                            if len(parts) == 2 and parts[1].isdigit():
-                                size_map[parts[0]] = int(parts[1])
-                    except Failed:
-                        pass
-                    dest_dir = out if r.returncode == 0 else fail_dir
-                    dest_existed = dest_dir.exists()
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                    tmp_out = dest_dir / f".fetch-{secrets.token_hex(6)}"
-                    tmp_out.mkdir()
-                    for local in want_files:
-                        dst = tmp_out / local
-                        dl_timeout = transfer_timeout(size_map[local]) if local in size_map else SSH_TRANSFER_TIMEOUT
-                        scp_r = scp(host, f"{stage_remote}/{local}", dst, timeout=dl_timeout)
-                        if scp_r.returncode != 0 or not dst.is_file():
-                            if r.returncode == 0:
-                                raise Failed(f"failed to download {local} from {host}:{stage_remote}")
-                            continue
-                        got_sha = sha256(dst)
-                        if got_sha != expected_hashes[local]:
-                            raise Failed(f"downloaded {local} SHA-256 {got_sha} does not match this build's "
-                                         f"{expected_hashes[local]}")
-                        fetched.append(local)
-                    verify_remote_lock(host, lock)
-                    for local in fetched:
-                        os.replace(tmp_out / local, dest_dir / local)
-                    if r.returncode == 0:
-                        for _, local in ARTIFACTS:
-                            if local not in fetched and (out / local).exists():
-                                (out / local).unlink()
+                        size_map = {}
+                        try:
+                            sz_cmd = (
+                                f"for f in {' '.join(shlex.quote(local) for local in want_files)}; do "
+                                f"p={shlex.quote(stage_remote)}/\"$f\"; "
+                                f"[ -f \"$p\" ] && printf '%s %s\\n' \"$f\" \"$(wc -c < \"$p\" | tr -d '[:space:]')\"; "
+                                f"done"
+                            )
+                            sz_out = ssh(host, sz_cmd, check=False, timeout=SSH_SHORT_TIMEOUT)
+                            for line in sz_out.splitlines():
+                                parts = line.split()
+                                if len(parts) == 2 and parts[1].isdigit():
+                                    size_map[parts[0]] = int(parts[1])
+                        except Failed:
+                            pass
+                        if r.returncode == 0:
+                            dest_dir = out
+                        else:
+                            fail_dir = validate_fail_dir(raw_fail_dir, out, package)
+                            dest_dir = fail_dir
+                        dest_existed = dest_dir.exists()
+                        dest_dir.mkdir(parents=True, exist_ok=True)
+                        tmp_out = dest_dir / f".fetch-{secrets.token_hex(6)}"
+                        tmp_out.mkdir()
+                        for local in want_files:
+                            dst = tmp_out / local
+                            dl_timeout = transfer_timeout(size_map[local]) if local in size_map else SSH_TRANSFER_TIMEOUT
+                            try:
+                                scp_r = scp(host, f"{stage_remote}/{local}", dst, timeout=dl_timeout)
+                            except Failed as e:
+                                if r.returncode == 0:
+                                    raise
+                                dl_errors.append(f"{local}: {e}")
+                                continue
+                            if scp_r.returncode != 0 or not dst.is_file():
+                                err = (getattr(scp_r, "stderr", None) or b"").decode("utf-8", "replace").strip()
+                                detail = f"exit {scp_r.returncode}" if scp_r.returncode != 0 else "file not written"
+                                if err:
+                                    detail += f": {err}"
+                                msg = f"failed to download {local} from {host}:{stage_remote} ({detail})"
+                                if r.returncode == 0:
+                                    raise Failed(msg)
+                                dl_errors.append(msg)
+                                continue
+                            got_sha = sha256(dst)
+                            if got_sha != expected_hashes[local]:
+                                msg = (f"downloaded {local} SHA-256 {got_sha} does not match this build's "
+                                       f"{expected_hashes[local]}")
+                                if r.returncode == 0:
+                                    raise Failed(msg)
+                                dl_errors.append(msg)
+                                continue
+                            fetched.append(local)
+                        if r.returncode == 0 or fetched:
+                            verify_remote_lock(host, lock)
+                            if r.returncode != 0:
+                                validate_fail_dir(raw_fail_dir, out, package)
+                                for local in fetched:
+                                    if _is_link_or_junction(dest_dir / local):
+                                        raise Failed(f"refusing to overwrite failure log {dest_dir / local}: "
+                                                     f"it is a symlink or junction")
+                            for local in fetched:
+                                os.replace(tmp_out / local, dest_dir / local)
+                        if r.returncode == 0:
+                            for _, local in ARTIFACTS:
+                                if local not in fetched and (out / local).exists():
+                                    (out / local).unlink()
+                    except Failed as e:
+                        if r.returncode == 0:
+                            raise
+                        dl_errors.append(str(e))
+                        fetched.clear()
             finally:
-                if tmp_out is not None and tmp_out.exists():
-                    shutil.rmtree(tmp_out, ignore_errors=True)
-                if dest_dir is not None and not dest_existed and dest_dir.is_dir():
+                _remove_staging_dir(tmp_out)
+                if dest_dir is not None and not dest_existed and not _is_link_or_junction(dest_dir) and dest_dir.is_dir():
                     try:
                         dest_dir.rmdir()
                     except OSError:
@@ -852,13 +1160,21 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
                     pass
         if r.returncode != 0:
             log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {fail_dir}")
-            prefix = (f"the build on {host} timed out after {SSH_BUILD_REMOTE_TIMEOUT} s"
-                      if r.returncode == 124 else f"the build on {host} failed (exit {r.returncode})")
+            stage_note = f" at {failed_stage}" if failed_stage else ""
+            if timed_out:
+                prefix = f"build exceeded the 2 h limit on {host}{stage_note} (exit {r.returncode})"
+            else:
+                prefix = f"the build on {host} failed{stage_note} (exit {r.returncode})"
+            parts = [prefix]
             if "build.log" in fetched and (fail_dir / "build.log").is_file():
-                raise Failed(f"{prefix}; see {fail_dir / 'build.log'}")
-            if fetched and (fail_dir / fetched[0]).is_file():
-                raise Failed(f"{prefix}; see {fail_dir / fetched[0]}")
-            raise Failed(f"{prefix}; no build log was produced")
+                parts.append(f"see {fail_dir / 'build.log'}")
+            elif fetched and (fail_dir / fetched[0]).is_file():
+                parts.append(f"see {fail_dir / fetched[0]}")
+            elif not dl_errors:
+                parts.append("no build log was produced")
+            if dl_errors:
+                parts.append(f"failed to fetch failure logs: {'; '.join(dl_errors)}")
+            raise Failed("; ".join(parts))
         log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {out}")
         if not (out / "radical_vita_game.vpk").is_file():
             raise Failed(f"no VPK came back from {host}")

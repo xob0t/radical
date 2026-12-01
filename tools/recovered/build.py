@@ -1130,17 +1130,20 @@ def stage_vpk(p, a):
     # Settings and inputs are checked before the build runs, and vita.build stages downloads before replacing
     # files in p.vpk: a bad value, an invalid package, a lost lock, or a VPK checksum mismatch leaves the last
     # VPK and its record intact.
+    fail_out = p.arch_dir / "vpk-failed"
     try:
         vita.settings(a.vita_heap_mb, a.vita_opt, gc)
         vita.title_id(p.package)
         vita.package_files(p.package)
         vita.unity_files(p.unity)
+        vita.validate_fail_dir(fail_out, p.vpk, p.package)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
+    inside_work(fail_out)
     try:
         used = vita.build(p.package, p.unity, inside_work(p.vpk), host=a.vita_host, jobs=a.vita_jobs,
                           heap_mb=a.vita_heap_mb, opt=a.vita_opt, gc_time_slice_ms=gc,
-                          fail_out=inside_work(p.arch_dir / "vpk-failed"))
+                          fail_out=fail_out)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
     # The record names what was built: the package, Radical sources and Unity files the build host actually had.
