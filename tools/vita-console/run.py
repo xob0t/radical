@@ -232,7 +232,7 @@ def run_game(c, a):
     if not a.no_install:
         t = time.time()
         print(c.install(a.vpk), f"({time.time() - t:.0f} s)", flush=True)
-    empty_folder(c, out, keep=("shader-cache",) if a.keep_cache else ())
+    empty_folder(c, out, keep=("shader-cache", "source-cache.bin") if a.keep_cache else ())
     lines = [f"# tools/vita-console/run.py, run {run_id}"]
     if a.frames is not None:
         lines.append(f"frames {a.frames}")
