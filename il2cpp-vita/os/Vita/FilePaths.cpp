@@ -47,6 +47,7 @@ int __real_chdir(const char* path);
 int __real_mkdir(const char* path, mode_t mode);
 int __real_rmdir(const char* path);
 DIR* __real_opendir(const char* path);
+int radical_gc_world_stopped(void);
 }
 
 namespace {
@@ -64,7 +65,11 @@ int sce_result(int ret) {
 struct SceFsOps {
     bool exists(const char* path, bool* is_dir) {
         SceIoStat st;
-        if (sceIoGetstat(path, &st) < 0) return false;
+        int r = sceIoGetstat(path, &st);
+        if (r < 0) {
+            sce_result(r);
+            return false;
+        }
         if (is_dir) *is_dir = SCE_S_ISDIR(st.st_mode);
         return true;
     }
@@ -79,7 +84,7 @@ radical_vita::FileReplaceState& replace_state() {
 
 bool recover_replaced(const char* path, uint64_t seq_before) {
     SceFsOps ops;
-    return radical_vita::recover_replaced(replace_state(), ops, path, seq_before);
+    return radical_vita::recover_replaced(replace_state(), ops, path, seq_before, radical_gc_world_stopped() != 0);
 }
 
 }  // namespace
@@ -92,9 +97,16 @@ int __wrap_open(const char* path, int flags, ...) {
     int mode = (flags & O_CREAT) ? va_arg(ap, int) : 0;
     va_end(ap);
     path = device_path(path);
+    if (flags & O_CREAT) {
+        SceFsOps ops;
+        return radical_vita::open_create(
+            replace_state(), ops, path,
+            [flags, mode](const char* p) { return __real_open(p, flags, mode); },
+            radical_gc_world_stopped() != 0);
+    }
     const uint64_t seq = radical_vita::rename_seq(replace_state());
     int fd = __real_open(path, flags, mode);
-    if (fd < 0 && errno == ENOENT && !(flags & O_CREAT) && recover_replaced(path, seq)) {
+    if (fd < 0 && errno == ENOENT && recover_replaced(path, seq)) {
         fd = __real_open(path, flags, mode);
     }
     return fd;
@@ -133,7 +145,7 @@ DIR* __wrap_opendir(const char* path) { return __real_opendir(device_path(path))
 // Not newlib's: see the top of this file.
 int __wrap_rename(const char* from, const char* to) {
     SceFsOps ops;
-    return radical_vita::replace_rename(replace_state(), ops, from, to);
+    return radical_vita::replace_rename(replace_state(), ops, from, to, radical_gc_world_stopped() != 0);
 }
 
 }  // extern "C"

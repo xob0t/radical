@@ -36,11 +36,12 @@ static inline void *radical_arena_alloc(RadicalMemArena *arena, size_t bytes,
 {
     size_t rounded = radical_arena_round_pages(bytes);
     char *p;
-    if (rounded == 0)
+    if (!arena || rounded == 0)
         return NULL;
     if (rounded >= RADICAL_ARENA_CHUNK) {
         p = (char *)alloc_block(rounded, ctx);
-    } else if ((size_t)(arena->end - arena->next) >= rounded) {
+    } else if (arena->next && arena->end && arena->end > arena->next &&
+               (size_t)(arena->end - arena->next) >= rounded) {
         p = arena->next;
         arena->next += rounded;
     } else {

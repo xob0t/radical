@@ -27,6 +27,19 @@ namespace os
             const char* e = std::getenv("RADICAL_FIXED_DT");
             return e && *e && std::strcmp(e, "0") != 0;
         }
+
+        void fill_deterministic_random(unsigned char* data, size_t length)
+        {
+            pthread_mutex_lock(&s_random_lock);
+            for (size_t i = 0; i < length; i++)
+            {
+                s_random_state ^= s_random_state << 13;
+                s_random_state ^= s_random_state >> 7;
+                s_random_state ^= s_random_state << 17;
+                data[i] = static_cast<unsigned char>(s_random_state >> 24);
+            }
+            pthread_mutex_unlock(&s_random_lock);
+        }
     }
 
     void* Cryptography::GetCryptographyProvider()
@@ -51,15 +64,7 @@ namespace os
             return false;
         if (deterministic_rng())
         {
-            pthread_mutex_lock(&s_random_lock);
-            for (intptr_t i = 0; i < length; i++)
-            {
-                s_random_state ^= s_random_state << 13;
-                s_random_state ^= s_random_state >> 7;
-                s_random_state ^= s_random_state << 17;
-                data[i] = static_cast<unsigned char>(s_random_state >> 24);
-            }
-            pthread_mutex_unlock(&s_random_lock);
+            fill_deterministic_random(data, static_cast<size_t>(length));
             return true;
         }
         // sceKernelGetRandomNumber takes at most 64 bytes per call.
@@ -74,6 +79,23 @@ namespace os
         return true;
     }
 }
+}
+
+// System.Random's GenerateGlobalSeed reaches SystemNative_GetNonCryptographicallySecureRandomBytes
+// (os/ClassLibraryPAL/pal_random.cpp), which calls arc4random_buf() under IL2CPP_HAVE_ARC4RANDOM_BUF.
+// Wrap it (il2cpp.cmake: --wrap=arc4random_buf) so RADICAL_FIXED_DT shares the same deterministic
+// stream as os::Cryptography and PC's BCryptGenRandom patch (hosts/pc/main.cpp).
+extern "C" void __real_arc4random_buf(void* buf, size_t nbytes);
+extern "C" void __wrap_arc4random_buf(void* buf, size_t nbytes)
+{
+    if (nbytes == 0 || !buf)
+        return;
+    if (il2cpp::os::deterministic_rng())
+    {
+        il2cpp::os::fill_deterministic_random(static_cast<unsigned char*>(buf), nbytes);
+        return;
+    }
+    __real_arc4random_buf(buf, nbytes);
 }
 
 #endif

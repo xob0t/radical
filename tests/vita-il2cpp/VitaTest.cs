@@ -99,6 +99,8 @@ namespace VitaTest
         [DllImport("__Internal")] public static extern long rt_bench_native(int kind, int n);
         [DllImport("__Internal")] public static extern void rt_gc_inject_context_faults(int n);
         [DllImport("__Internal")] public static extern long rt_gc_stop_retries();
+        [DllImport("__Internal")] public static extern int rt_gc_enter_reused_rep_gap();
+        [DllImport("__Internal")] public static extern int rt_gc_finish_reused_rep_gap();
         [DllImport("__Internal")] public static extern int rt_scenario();
         [DllImport("__Internal")] public static extern int rt_baselib_selftest();
         [DllImport("__Internal")] public static extern void rt_baselib_invalid_semaphore();
@@ -299,6 +301,7 @@ namespace VitaTest
             Run("exception-across-native", TestExceptionAcrossNative);
             Run("threads-monitor", TestThreads);
             Run("gc-stress-threads", TestGcStressThreads);
+            Run("gc-reused-rep-stale-bounds", TestGcReusedThreadRepStaleBounds);
             Run("gc-stop-retry", TestGcStopRetry);
             Run("finalizers", TestFinalizers);
             Run("gc-pause-scaling", TestGcPauseScaling);
@@ -351,6 +354,18 @@ namespace VitaTest
             {
                 Native.rt_baselib_invalid_semaphore();
                 return 1;
+            }
+            if (scenario == 3)
+            {
+                var vals = new List<int>();
+                for (int i = 0; i < 4; i++)
+                {
+                    var rng = new Random();
+                    vals.Add(rng.Next());
+                    vals.Add(rng.Next());
+                }
+                Log("SCENARIO fixed-dt-random: " + string.Join(",", vals));
+                return 0;
             }
             Log("SCENARIO unknown name in scenario.txt");
             return 2;
@@ -1308,6 +1323,76 @@ namespace VitaTest
                 th.Join();
             Log("stress: " + rounds + " list rounds on " + workers + " threads, " + spawned + " short-lived threads, " + GC.CollectionCount(0) + " collections so far");
             Check("gc-stress-threads", failures == 0 && rounds > workers, "failures=" + failures + " rounds=" + rounds);
+        }
+
+        // Targeted test for a reused FINISHED GC_Thread_Rep with stale non-zero stack bounds during the
+        // registration gap: forces the thread through pthread_support.c's FINISHED branch before
+        // radical_record_stack() runs, triggers collections with heavy churn, and verifies that
+        // radical_stop_all() refreshes the bounds without retrying and keeps a stack-only root alive.
+        static void TestGcReusedThreadRepStaleBounds()
+        {
+            const int nodeCount = 500;
+            using (var inGap = new ManualResetEvent(false))
+            using (var releaseGap = new ManualResetEvent(false))
+            {
+                WeakReference weakRoot = null;
+                bool entered = false;
+                bool refreshed = false;
+                bool intact = false;
+
+                var worker = new Thread(() =>
+                {
+                    Node head = null;
+                    for (int i = 0; i < nodeCount; i++)
+                        head = new Node { Value = i, Left = head, Label = "gap-" + i, Data = new int[] { i, ~i } };
+                    Volatile.Write(ref weakRoot, new WeakReference(head));
+
+                    entered = Native.rt_gc_enter_reused_rep_gap() != 0;
+                    inGap.Set();
+                    releaseGap.WaitOne();
+
+                    if (entered)
+                        refreshed = Native.rt_gc_finish_reused_rep_gap() != 0;
+
+                    bool ok = true;
+                    int expect = nodeCount - 1;
+                    for (var n = head; n != null; n = n.Left, expect--)
+                    {
+                        if (n.Value != expect || n.Label != "gap-" + expect ||
+                            n.Data == null || n.Data.Length != 2 || n.Data[0] != expect || n.Data[1] != ~expect)
+                            ok = false;
+                    }
+                    intact = ok && expect == -1;
+                    GC.KeepAlive(head);
+                });
+
+                worker.Start();
+                inGap.WaitOne();
+
+                long retriesBefore = Native.rt_gc_stop_retries();
+                for (int round = 0; round < 6; round++)
+                {
+                    for (int j = 0; j < 2000; j++)
+                    {
+                        var junk = new byte[192];
+                        junk[0] = (byte)round;
+                    }
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                }
+                long retriesDelta = Native.rt_gc_stop_retries() - retriesBefore;
+                var wr = Volatile.Read(ref weakRoot);
+                bool aliveDuringGap = wr != null && wr.IsAlive;
+
+                releaseGap.Set();
+                worker.Join();
+
+                Check("gc-reused-rep-stale-bounds",
+                      entered && refreshed && aliveDuringGap && intact && retriesDelta == 0,
+                      "entered=" + entered + " refreshed=" + refreshed + " alive=" + aliveDuringGap +
+                      " intact=" + intact + " retries=" + retriesDelta);
+            }
         }
 
         // Context reads that fail during a stop-the-world must not leave a partial root set: the collector resumes

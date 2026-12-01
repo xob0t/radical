@@ -19,6 +19,7 @@ extern "C" {
 void rt_log(const char* line);
 void rt_log_open(void);
 void rt_log_close(void);
+int32_t rt_scenario(void);
 void radical_gc_stats(unsigned long* stops, unsigned long* threads, unsigned long long* suspend_us_total,
                       unsigned long long* suspend_us_max, unsigned long long* world_us_total,
                       unsigned long long* world_us_max, unsigned long* arena_blocks, unsigned long long* arena_bytes);
@@ -107,6 +108,8 @@ static void* managed_main(void*)
     GC_set_abort_func(gc_abort);
 
     SceUInt64 t0 = sceKernelGetSystemTimeWide();
+    if (rt_scenario() == 3)
+        setenv("RADICAL_FIXED_DT", "1", 1);
     il2cpp_set_data_dir("app0:/Data");
     const char* argv[] = { "app0:/eboot.bin" };
     il2cpp_set_commandline_arguments(1, argv, NULL);

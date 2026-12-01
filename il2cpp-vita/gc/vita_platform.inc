@@ -119,6 +119,15 @@ static unsigned long radical_threads_suspended;
 static unsigned long long radical_stop_us_total, radical_stop_us_max;
 static unsigned long long radical_world_us_total, radical_world_us_max;
 static SceUInt64 radical_world_t0;
+/* Non-zero while mutator threads are suspended by GC_stop_world() until GC_start_world() resumes them.
+ * Used by os/Vita/FilePaths.cpp so a GC profiler callback cannot deadlock on a mutex held by a
+ * suspended mutator. */
+static volatile int radical_world_stopped;
+
+int radical_gc_world_stopped(void)
+{
+    return __atomic_load_n(&radical_world_stopped, __ATOMIC_ACQUIRE);
+}
 
 SceUID __real_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, int initPriority, int stackSize,
                                     SceUInt attr, int cpuAffinityMask, const SceKernelThreadOptParam *option);
@@ -532,6 +541,7 @@ GC_INNER void GC_stop_world(void)
         ok = radical_stop_all(&suspended);
         GC_release_dirty_lock();
         if (ok) {
+            __atomic_store_n(&radical_world_stopped, 1, __ATOMIC_RELEASE);
             if (radical_prof_open) {
                 radical_prof_t = attempt_t0;
                 radical_prof_lap(&radical_prof_rec->suspend_us);
@@ -580,6 +590,7 @@ GC_INNER void GC_start_world(void)
     GC_ASSERT(I_HOLD_LOCK());
     radical_prof_end_mark();
     radical_resume_all();
+    __atomic_store_n(&radical_world_stopped, 0, __ATOMIC_RELEASE);
     if (radical_prof_open) {
         radical_prof_lap(&radical_prof_rec->resume_us);
         radical_prof_close();
@@ -659,6 +670,86 @@ GC_API int GC_CALL GC_get_stack_base(struct GC_stack_base *sb)
         return GC_UNIMPLEMENTED;
     sb->mem_base = end;
     return GC_SUCCESS;
+}
+
+/* Test hooks (VitaTest.cs): exercise a reused FINISHED GC_Thread_Rep with stale non-zero stack bounds
+ * during the gap between __real_GC_register_my_thread and radical_record_stack. */
+int radical_gc_enter_reused_rep_gap(void)
+{
+    struct GC_stack_base sb;
+    GC_thread me;
+    word *w;
+    unsigned char old_flags;
+    int r;
+    DCL_LOCK_STATE;
+
+    if (GC_get_stack_base(&sb) != GC_SUCCESS)
+        return 0;
+    LOCK();
+    me = GC_lookup_thread(pthread_self());
+    if (!me) {
+        UNLOCK();
+        return 0;
+    }
+    old_flags = me->flags;
+    w = RADICAL_REG_WORDS(me);
+    w[RADICAL_STACK_LO_SLOT] = (word)0x1000u;
+    w[RADICAL_STACK_HI_SLOT] = (word)0x2000u;
+    w[RADICAL_STACK_UID_SLOT] = (word)0x7FFFFFFFu;
+    me->flags = (unsigned char)((me->flags & ~DETACHED) | FINISHED);
+    UNLOCK();
+
+    r = __real_GC_register_my_thread(&sb);
+
+    LOCK();
+    me = GC_lookup_thread(pthread_self());
+    if (r != GC_SUCCESS || !me) {
+        if (me) {
+            me->flags = old_flags;
+            radical_record_stack(me);
+        }
+        UNLOCK();
+        return 0;
+    }
+    w = RADICAL_REG_WORDS(me);
+    {
+        int stale = (me->flags & FINISHED) == 0 &&
+                    w[RADICAL_STACK_LO_SLOT] == (word)0x1000u &&
+                    w[RADICAL_STACK_HI_SLOT] == (word)0x2000u &&
+                    w[RADICAL_STACK_UID_SLOT] == (word)0x7FFFFFFFu;
+        if (!stale) {
+            me->flags |= DETACHED;
+            radical_record_stack(me);
+        }
+        UNLOCK();
+        return stale;
+    }
+}
+
+int radical_gc_finish_reused_rep_gap(void)
+{
+    GC_thread me;
+    word *w;
+    word lo = 0, hi = 0;
+    SceUID self = sceKernelGetThreadId();
+    int ok = 0;
+    DCL_LOCK_STATE;
+
+    if (radical_thread_stack(self, &lo, &hi) < 0)
+        return 0;
+    LOCK();
+    me = GC_lookup_thread(pthread_self());
+    if (me) {
+        w = RADICAL_REG_WORDS(me);
+        ok = (w[RADICAL_STACK_LO_SLOT] == lo &&
+              w[RADICAL_STACK_HI_SLOT] == hi &&
+              w[RADICAL_STACK_UID_SLOT] == (word)self);
+        me->flags |= DETACHED;
+        if (!ok)
+            radical_record_stack(me);
+    }
+    UNLOCK();
+    return ok;
 }
 
 /* ---- The GC heap: kernel memory blocks (Boehm never gives GET_MEM memory back in this configuration) ----

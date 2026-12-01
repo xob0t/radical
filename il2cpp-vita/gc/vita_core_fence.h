@@ -106,16 +106,16 @@ fail:
         radical_fence[c].go = -1;
     }
     for (j = 0; j < c; j++) {
-        /* Deleting `go` wakes the helper with an error so it returns cleanly. */
-        if (radical_fence[j].go >= 0) {
+        /* Deleting `go` wakes the helper with an error so it returns cleanly; clear the field only
+         * after the helper exits so it never races on reading `f->go`. */
+        if (radical_fence[j].go >= 0)
             sceKernelDeleteSema(radical_fence[j].go);
-            radical_fence[j].go = -1;
-        }
         if (radical_fence[j].thread >= 0) {
             sceKernelWaitThreadEnd(radical_fence[j].thread, NULL, NULL);
             sceKernelDeleteThread(radical_fence[j].thread);
             radical_fence[j].thread = -1;
         }
+        radical_fence[j].go = -1;
         radical_fence[j].cpu = -1;
     }
     if (radical_fence_done >= 0) {
