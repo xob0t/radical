@@ -34,13 +34,25 @@ std::mutex g_first;
 int g_next_order = 0;
 uintptr_t g_game_base = 0, g_game_size = 0;
 
-// The current phase lives in a ring of fixed buffers published by an atomic index so crash and
-// stopped-world paths can read it without taking any lock or allocating.
+// The current phase lives in a ring of fixed buffers published by an atomic index, with a per-slot
+// seqlock and atomic byte storage so crash and stopped-world paths can read it without locks,
+// allocations, data races, or torn reads if the ring wraps while a reader is paused.
 constexpr size_t kPhaseSlots = 8;
 constexpr size_t kPhaseBytes = 256;
-char g_phase_slots[kPhaseSlots][kPhaseBytes] = {"startup"};
+struct PhaseSlot {
+    std::atomic<uint32_t> seq{0};  // even = stable, odd = write in progress
+    std::atomic<char> text[kPhaseBytes];
+    PhaseSlot() : PhaseSlot("") {}
+    explicit PhaseSlot(const char* init) {
+        size_t i = 0;
+        for (; i + 1 < kPhaseBytes && init[i]; i++) text[i].store(init[i], std::memory_order_relaxed);
+        for (; i < kPhaseBytes; i++) text[i].store('\0', std::memory_order_relaxed);
+    }
+};
+PhaseSlot g_phase_slots[kPhaseSlots] = {PhaseSlot("startup")};
 std::atomic<uint32_t> g_phase_active{0};
 std::mutex g_phase_write;
+std::atomic<PhaseReadHookForTest> g_phase_read_hook{nullptr};
 
 struct FrameCollector {
     std::string text;
@@ -198,18 +210,47 @@ void set_game_module(uintptr_t base, uintptr_t size) {
 void set_phase(const std::string& phase) {
     std::lock_guard<std::mutex> lock(g_phase_write);
     const uint32_t next = (g_phase_active.load(std::memory_order_relaxed) + 1) % kPhaseSlots;
+    PhaseSlot& slot = g_phase_slots[next];
+    const uint32_t s = slot.seq.load(std::memory_order_relaxed);
+    slot.seq.store(s + 1, std::memory_order_relaxed);  // odd: write in progress
+    std::atomic_thread_fence(std::memory_order_release);
     const size_t n = std::min(phase.size(), kPhaseBytes - 1);
-    std::memcpy(g_phase_slots[next], phase.data(), n);
-    g_phase_slots[next][n] = '\0';
+    for (size_t i = 0; i < n; i++) slot.text[i].store(phase[i], std::memory_order_relaxed);
+    slot.text[n].store('\0', std::memory_order_relaxed);
+    slot.seq.store(s + 2, std::memory_order_release);  // even: stable
     g_phase_active.store(next, std::memory_order_release);
+}
+
+void set_phase_read_hook_for_test(PhaseReadHookForTest hook) {
+    g_phase_read_hook.store(hook, std::memory_order_release);
 }
 
 void current_phase_copy(char* out, size_t size) {
     if (!out || size == 0) return;
-    const uint32_t idx = g_phase_active.load(std::memory_order_acquire);
-    const char* src = g_phase_slots[idx];
+    constexpr int kMaxAttempts = 16;
+    for (int attempt = 0; attempt < kMaxAttempts; attempt++) {
+        const uint32_t idx = g_phase_active.load(std::memory_order_acquire);
+        const PhaseSlot& slot = g_phase_slots[idx];
+        const uint32_t seq1 = slot.seq.load(std::memory_order_acquire);
+        if (seq1 & 1u) continue;
+        size_t i = 0;
+        for (; i + 1 < size && i < kPhaseBytes; i++) {
+            const char c = slot.text[i].load(std::memory_order_relaxed);
+            out[i] = c;
+            if (c == '\0') break;
+            if (i == 7) {
+                if (PhaseReadHookForTest hook = g_phase_read_hook.load(std::memory_order_acquire)) hook();
+            }
+        }
+        out[i] = '\0';
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t seq2 = slot.seq.load(std::memory_order_relaxed);
+        if (seq1 == seq2) return;
+    }
+    // Writer wrapped or was suspended mid-write on every attempt: never print a torn string.
+    const char* fallback = "<changing>";
     size_t i = 0;
-    for (; i + 1 < size && src[i]; i++) out[i] = src[i];
+    for (; i + 1 < size && fallback[i]; i++) out[i] = fallback[i];
     out[i] = '\0';
 }
 

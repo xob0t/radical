@@ -312,9 +312,50 @@ bool patch_import(HMODULE module, const char* dll, const char* function, void* r
 // thread. They must not allocate or take blocking locks.
 
 std::string g_report_path;
-DWORD g_veh_tls = TLS_OUT_OF_INDEXES;
+// Lock-free, allocation-free per-thread re-entrancy guard for first_chance(): never calls TlsSetValue
+// (which allocates a TLS expansion array on first use of an index >= 64) or compiler emutls.
+constexpr size_t kVehGuardSlots = 64;
+std::atomic<DWORD> g_veh_active_tid[kVehGuardSlots];
 std::atomic<int> g_first_chance_logged{0};
 std::atomic<bool> g_in_unhandled{false};
+
+int veh_guard_enter(DWORD tid) {
+    if (tid == 0) return -1;
+    for (size_t i = 0; i < kVehGuardSlots; i++) {
+        if (g_veh_active_tid[i].load(std::memory_order_acquire) == tid) return -1;
+    }
+    for (size_t i = 0; i < kVehGuardSlots; i++) {
+        DWORD expected = 0;
+        if (g_veh_active_tid[i].compare_exchange_strong(expected, tid, std::memory_order_acq_rel)) return int(i);
+    }
+    return -1;
+}
+
+void veh_guard_leave(int slot) {
+    if (slot >= 0 && size_t(slot) < kVehGuardSlots) g_veh_active_tid[slot].store(0, std::memory_order_release);
+}
+
+DWORD64 context_gpr(const CONTEXT& ctx, uint8_t reg) {
+    switch (reg) {
+        case 0: return ctx.Rax;
+        case 1: return ctx.Rcx;
+        case 2: return ctx.Rdx;
+        case 3: return ctx.Rbx;
+        case 4: return ctx.Rsp;
+        case 5: return ctx.Rbp;
+        case 6: return ctx.Rsi;
+        case 7: return ctx.Rdi;
+        case 8: return ctx.R8;
+        case 9: return ctx.R9;
+        case 10: return ctx.R10;
+        case 11: return ctx.R11;
+        case 12: return ctx.R12;
+        case 13: return ctx.R13;
+        case 14: return ctx.R14;
+        case 15: return ctx.R15;
+        default: return 0;
+    }
+}
 
 void describe_address_raw(uintptr_t a, char* buf, size_t size) {
     if (g_game_size && a >= g_game_base && a < g_game_base + g_game_size) {
@@ -345,19 +386,35 @@ bool readable_memory(uintptr_t addr, size_t n) {
 
 bool step_frame(CONTEXT& ctx) {
     const DWORD64 prev_rip = ctx.Rip, prev_rsp = ctx.Rsp;
+    if (!readable_memory(uintptr_t(ctx.Rsp), sizeof(DWORD64))) return false;
     DWORD64 image_base = 0;
     PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
     if (!fn) {
         // Leaf function: the return address is at [rsp].
-        if (!readable_memory(uintptr_t(ctx.Rsp), sizeof(DWORD64))) return false;
         ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
         ctx.Rsp += 8;
-        return ctx.Rip != 0 && (ctx.Rip != prev_rip || ctx.Rsp != prev_rsp);
+        return ctx.Rip != 0 && ctx.Rsp > prev_rsp && (ctx.Rip != prev_rip || ctx.Rsp != prev_rsp);
+    }
+    // Validate the runtime function entry, its UNWIND_INFO, and any frame register before calling
+    // RtlVirtualUnwind so a corrupt non-leaf frame stops unwinding instead of faulting inside the unwinder.
+    if (!readable_memory(uintptr_t(fn), sizeof(RUNTIME_FUNCTION))) return false;
+    const uintptr_t unwind_addr = uintptr_t(image_base) + uintptr_t(fn->UnwindData & ~DWORD(1));
+    if (fn->UnwindData & 1u) {
+        if (!readable_memory(unwind_addr, sizeof(RUNTIME_FUNCTION))) return false;
+    } else {
+        if (!readable_memory(unwind_addr, 4)) return false;
+        const auto* hdr = reinterpret_cast<const uint8_t*>(unwind_addr);
+        const uint8_t version = hdr[0] & 0x07u;
+        if (version != 1 && version != 2) return false;
+        const size_t code_slots = (size_t(hdr[2]) + 1u) & ~size_t(1u);
+        if (!readable_memory(unwind_addr, 4 + code_slots * 2)) return false;
+        const uint8_t frame_reg = hdr[3] & 0x0fu;
+        if (frame_reg != 0 && !readable_memory(uintptr_t(context_gpr(ctx, frame_reg)), sizeof(DWORD64))) return false;
     }
     void* handler_data = nullptr;
     DWORD64 establisher = 0;
     RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &establisher, nullptr);
-    return ctx.Rip != 0 && (ctx.Rip != prev_rip || ctx.Rsp != prev_rsp);
+    return ctx.Rip != 0 && ctx.Rsp > prev_rsp && (ctx.Rip != prev_rip || ctx.Rsp != prev_rsp);
 }
 
 bool is_fatal_code(DWORD code) {
@@ -395,28 +452,31 @@ LONG CALLBACK first_chance(EXCEPTION_POINTERS* info) {
     const DWORD code = info->ExceptionRecord->ExceptionCode;
     if (code == EXCEPTION_STACK_OVERFLOW || !is_fatal_code(code)) return EXCEPTION_CONTINUE_SEARCH;
     if (g_first_chance_logged.load(std::memory_order_relaxed) >= 8) return EXCEPTION_CONTINUE_SEARCH;
-    if (g_veh_tls != TLS_OUT_OF_INDEXES) {
-        if (TlsGetValue(g_veh_tls)) return EXCEPTION_CONTINUE_SEARCH;
-        TlsSetValue(g_veh_tls, reinterpret_cast<void*>(uintptr_t(1)));
-    }
+    const int guard_slot = veh_guard_enter(GetCurrentThreadId());
+    if (guard_slot < 0) return EXCEPTION_CONTINUE_SEARCH;
     if (g_first_chance_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
         char head[384];
         format_exception_head(info->ExceptionRecord, head, sizeof head);
-        char frames[1536];
-        size_t pos = 0;
-        frames[0] = '\0';
-        CONTEXT ctx = *info->ContextRecord;
-        for (int i = 0; i < 32 && ctx.Rip && pos + 8 < sizeof frames; i++) {
-            char a[64];
-            describe_address_raw(uintptr_t(ctx.Rip), a, sizeof a);
-            int n = std::snprintf(frames + pos, sizeof frames - pos, "\n    %s", a);
-            if (n <= 0) break;
-            pos += std::min(size_t(n), sizeof frames - pos - 1);
-            if (!step_frame(ctx)) break;
+        // Emit the diagnostic line BEFORE unwinding so a corrupt frame that faults or stops unwinding
+        // cannot lose the exception summary.
+        logf_nowait(LogLevel::Warn, "native", "first-chance %s", head);
+        if (info->ContextRecord) {
+            char frames[1536];
+            size_t pos = 0;
+            frames[0] = '\0';
+            CONTEXT ctx = *info->ContextRecord;
+            for (int i = 0; i < 32 && ctx.Rip && pos + 8 < sizeof frames; i++) {
+                char a[64];
+                describe_address_raw(uintptr_t(ctx.Rip), a, sizeof a);
+                int n = std::snprintf(frames + pos, sizeof frames - pos, "\n    %s", a);
+                if (n <= 0) break;
+                pos += std::min(size_t(n), sizeof frames - pos - 1);
+                if (!step_frame(ctx)) break;
+            }
+            if (pos > 0) logf_nowait(LogLevel::Warn, "native", "first-chance stack:%s", frames);
         }
-        logf_nowait(LogLevel::Warn, "native", "first-chance %s%s", head, frames);
     }
-    if (g_veh_tls != TLS_OUT_OF_INDEXES) TlsSetValue(g_veh_tls, nullptr);
+    veh_guard_leave(guard_slot);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -630,7 +690,6 @@ int wmain(int argc, wchar_t** argv) {
         auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(g_exe_base + dos->e_lfanew);
         g_exe_size = nt->OptionalHeader.SizeOfImage;
     }
-    g_veh_tls = TlsAlloc();
     AddVectoredExceptionHandler(1, first_chance);
     SetUnhandledExceptionFilter(unhandled);
     std::signal(SIGABRT, on_abort_signal);

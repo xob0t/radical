@@ -622,6 +622,112 @@ int main() {
         radical::log_set_device_hook_for_test(nullptr);
     }
 
+    // Emergency drain while another thread is held inside a condition variable notify (simulating Vita's
+    // pthread_cond_broadcast internal mutex held by a GC-suspended thread): emergency_drain must not touch CVs.
+    {
+        static std::atomic<void*> g_held_cv{nullptr};
+        static std::atomic<bool> g_in_notify{false};
+        static std::atomic<bool> g_release_notify{false};
+        static std::atomic<bool> g_deadlocked{false};
+        g_held_cv.store(nullptr);
+        g_in_notify.store(false);
+        g_release_notify.store(false);
+        g_deadlocked.store(false);
+
+        auto cv_hook = [](void* cv) {
+            void* expected = nullptr;
+            if (g_held_cv.compare_exchange_strong(expected, cv)) {
+                g_in_notify.store(true);
+                while (!g_release_notify.load()) sleep_ms(1);
+            } else if (expected == cv) {
+                // Another thread trying to notify the same CV while the first thread holds its internal mutex!
+                g_deadlocked.store(true);
+                while (!g_release_notify.load()) sleep_ms(1);
+            }
+        };
+
+        radical::log_open(path.c_str());
+        radical::log_set_cv_notify_hook_for_test(cv_hook);
+        std::thread paused_notifier([] { RLOG("cv", "triggers notify_all on progress"); });
+        while (!g_in_notify.load()) sleep_ms(1);
+
+        std::atomic<bool> emerg_done{false};
+        std::thread emerg([&] {
+            radical::log_enter_emergency();
+            RERROR("gc", "emergency while thread stopped inside cv notify");
+            emerg_done.store(true);
+        });
+        for (int i = 0; i < 1000 && !emerg_done.load(); i++) sleep_ms(1);
+        const bool completed_without_block = emerg_done.load() && !g_deadlocked.load();
+        g_release_notify.store(true);
+        emerg.join();
+        paused_notifier.join();
+        radical::log_set_cv_notify_hook_for_test(nullptr);
+        radical::log_close();
+        expect(completed_without_block && contains(lines_of(path), "emergency while thread stopped inside cv notify"),
+               "emergency_drain does not call CV notify while another thread is held inside a CV notify");
+    }
+
+    // RADICAL_LOG_SYNC=1: logf_nowait() never blocks on direct_out() (drops and counts instead).
+    {
+#ifdef _WIN32
+        _putenv_s("RADICAL_LOG_SYNC", "1");
+#else
+        setenv("RADICAL_LOG_SYNC", "1", 1);
+#endif
+        radical::log_open(path.c_str());
+        const bool ok_info = RLOG_NOWAIT("audio", "dropped in sync mode");
+        const bool ok_err = RERROR_NOWAIT("audio", "error dropped in sync mode");
+        const unsigned long long dropped = radical::log_dropped_for_test();
+        radical::log_close();
+        const std::vector<std::string> lines = lines_of(path);
+        expect(!ok_info && !ok_err && dropped == 2 && !contains(lines, "dropped in sync mode"),
+               "RADICAL_LOG_SYNC=1: logf_nowait drops and counts without blocking on direct_out");
+#ifdef _WIN32
+        _putenv_s("RADICAL_LOG_SYNC", "");
+#else
+        unsetenv("RADICAL_LOG_SYNC");
+#endif
+    }
+
+#ifdef _WIN32
+    // Emergency mode on PC with a full 4 KiB stderr pipe and no reader: never blocks on stderr,
+    // and every emergency line reaches the log file.
+    {
+        HANDLE read_end = nullptr, write_end = nullptr;
+        CreatePipe(&read_end, &write_end, nullptr, 4096);
+        std::fflush(stderr);
+        const int saved_fd = _dup(2);
+        const HANDLE saved_handle = GetStdHandle(STD_ERROR_HANDLE);
+        const int pipe_fd = _open_osfhandle(intptr_t(write_end), _O_BINARY);
+        _dup2(pipe_fd, 2);
+        SetStdHandle(STD_ERROR_HANDLE, write_end);
+        // Pre-fill the 4 KiB pipe so any blocking WriteFile to stderr would immediately hang.
+        {
+            char fill[4096];
+            std::memset(fill, 'X', sizeof fill);
+            DWORD w = 0;
+            WriteFile(write_end, fill, sizeof fill, &w, nullptr);
+        }
+        radical::log_open(path.c_str());
+        {
+            Watchdog dog(10, "emergency mode with a full stderr pipe");
+            radical::log_enter_emergency();
+            for (int i = 0; i < 64; i++)
+                RERROR("emerg", "pipe-full line %02d %s", i, std::string(200, 'e').c_str());
+        }
+        const std::vector<std::string> lines = lines_of(path);
+        expect(contains(lines, "pipe-full line 63"), "emergency mode with full stderr pipe writes all lines without blocking");
+        radical::log_close();
+        std::fflush(stderr);
+        _dup2(saved_fd, 2);
+        SetStdHandle(STD_ERROR_HANDLE, saved_handle);
+        _close(saved_fd);
+        _close(pipe_fd);
+        CloseHandle(read_end);
+    }
+#endif
+
     // A host that returns from main with the log open: the writer is stopped at exit, not left waiting.
     radical::log_open(path.c_str());
     RLOG("test", "left open");

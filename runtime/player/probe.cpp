@@ -1542,6 +1542,103 @@ void probe_objects() {
             if (ic.creates_placeholder && ic.hidden_return_size != 0) bad_stubs++;
         check(bad_stubs == 0, "icalls: no stub sets both creates_placeholder and hidden_return_size (%d bad)", bad_stubs);
     }
+
+    // 7. Registry snapshot protects object lifetime while main thread deletes the object.
+    {
+        auto* victim = new Placeholder();
+        victim->name = "snapshot-lifetime-victim";
+        std::atomic<bool> reader_holding{false}, deleted{false}, saw_deleted_while_holding{false},
+            read_ok{false};
+        std::thread reader([&] {
+            auto snap = all_objects();
+            bool found = false;
+            for (Object* o : snap)
+                if (o == victim) found = true;
+            reader_holding.store(true, std::memory_order_release);
+            // Pause while holding the snapshot; the main thread attempts to delete `victim`.
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            if (deleted.load(std::memory_order_acquire)) {
+                saw_deleted_while_holding.store(true, std::memory_order_release);
+            } else if (found) {
+                read_ok.store(victim->name == "snapshot-lifetime-victim" && !victim->is_component(),
+                              std::memory_order_release);
+            }
+        });
+        while (!reader_holding.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        delete victim;
+        deleted.store(true, std::memory_order_release);
+        reader.join();
+        check(!saw_deleted_while_holding.load() && read_ok.load(),
+              "objects: registry snapshot defers destruction until reader finishes (deleted_early=%d read_ok=%d)",
+              int(saw_deleted_while_holding.load()), int(read_ok.load()));
+    }
+
+    // 7b. Derived objects are not published to the registry until their constructor finishes.
+    {
+        struct SlowObject : public Component {
+            std::atomic<bool>& mid_ctor;
+            std::atomic<bool>& resume_ctor;
+            uint32_t sentinel = 0;
+            SlowObject(std::atomic<bool>& mid, std::atomic<bool>& res)
+                : Component(ClassID::Placeholder, DeferRegister{}), mid_ctor(mid), resume_ctor(res) {
+                mid_ctor.store(true, std::memory_order_release);
+                while (!resume_ctor.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                sentinel = 0x5A5A1234u;
+                register_object();
+            }
+            ~SlowObject() override { begin_destroy(); }
+        };
+        std::atomic<bool> mid_ctor{false}, resume_ctor{false};
+        std::atomic<SlowObject*> constructed{nullptr};
+        std::thread builder([&] { constructed.store(new SlowObject(mid_ctor, resume_ctor), std::memory_order_release); });
+        while (!mid_ctor.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const size_t count_during = live_object_count();
+        resume_ctor.store(true, std::memory_order_release);
+        builder.join();
+        SlowObject* obj = constructed.load(std::memory_order_acquire);
+        const size_t count_after = live_object_count();
+        const bool visible_after = object_from_ptr(reinterpret_cast<intptr_t>(obj)) == obj &&
+                                   find_object(obj->instance_id) == obj && obj->sentinel == 0x5A5A1234u;
+        delete obj;
+        check(count_after == count_during + 1 && visible_after,
+              "objects: derived object is published only once fully constructed (during=%zu after=%zu)",
+              count_during, count_after);
+    }
+
+    // 8. Phase-ring wraparound under a paused reader never returns a torn phase string.
+    {
+        const std::string saved = icalls::current_phase();
+        static std::atomic<bool> g_hook_armed{false};
+        static std::atomic<bool> g_reader_paused{false};
+        static std::atomic<bool> g_writer_wrapped{false};
+        g_hook_armed.store(true);
+        g_reader_paused.store(false);
+        g_writer_wrapped.store(false);
+        auto hook = []() {
+            if (!g_hook_armed.exchange(false)) return;
+            g_reader_paused.store(true, std::memory_order_release);
+            while (!g_writer_wrapped.load(std::memory_order_acquire))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+        icalls::set_phase("AAAAAAAAAAAAAAAA");
+        icalls::set_phase_read_hook_for_test(hook);
+        char buf[64] = {};
+        std::thread reader([&] { icalls::current_phase_copy(buf, sizeof buf); });
+        while (!g_reader_paused.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        for (int i = 0; i < 8; i++) icalls::set_phase("BBBBBBBBBBBBBBBB");
+        g_writer_wrapped.store(true, std::memory_order_release);
+        reader.join();
+        icalls::set_phase_read_hook_for_test(nullptr);
+        icalls::set_phase(saved);
+        const bool untorn = std::strcmp(buf, "AAAAAAAAAAAAAAAA") == 0 ||
+                            std::strcmp(buf, "BBBBBBBBBBBBBBBB") == 0 ||
+                            std::strcmp(buf, "<changing>") == 0;
+        check(untorn, "icalls: phase ring wraparound under paused reader is never torn (got '%s')", buf);
+    }
 }
 
 // For probes in other files (player/probe_texture_pack.cpp).

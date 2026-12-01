@@ -102,6 +102,9 @@ std::vector<Icall> called_in_order();
 void set_phase(const std::string& phase);
 std::string current_phase();
 void current_phase_copy(char* out, size_t size);
+// TEST-ONLY: called mid-copy inside current_phase_copy() to test ring wraparound under a paused reader.
+using PhaseReadHookForTest = void (*)();
+void set_phase_read_hook_for_test(PhaseReadHookForTest hook);
 
 // The icall trace (trace.cpp, RADICAL_ICALL_TRACE): opened after bind_all, a line per frame start, closed
 // before the process ends.

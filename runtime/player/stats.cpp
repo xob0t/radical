@@ -117,7 +117,7 @@ void log_memory(const char* when) {
     std::map<ClassID, int> count;
     size_t tex_cpu = 0, tex_dev = 0, rt_dev = 0, mesh_cpu = 0, mesh_dev = 0;
     HeapBytes mesh_native;
-    const std::vector<Object*> live_objs = all_objects();
+    const ObjectSnapshot live_objs = all_objects();
     for (Object* o : live_objs) {
         count[o->class_id]++;
         switch (o->class_id) {

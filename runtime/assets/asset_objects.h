@@ -14,14 +14,16 @@ namespace radical {
 
 class TextAsset : public Object {
 public:
-    TextAsset() : Object(ClassID::TextAsset) {}
+    TextAsset() : Object(ClassID::TextAsset, DeferRegister{}) { register_object(); }
+    ~TextAsset() override { begin_destroy(); }
     std::string bytes;  // m_Script: the file's bytes, text or binary
 };
 
 // Clip metadata as serialized. No decoding or playback: the audio engine comes later.
 class AudioClip : public Object {
 public:
-    AudioClip() : Object(ClassID::AudioClip) {}
+    AudioClip() : Object(ClassID::AudioClip, DeferRegister{}) { register_object(); }
+    ~AudioClip() override { begin_destroy(); }
     int32_t load_type = 0;  // AudioClipLoadType: 0 DecompressOnLoad, 1 CompressedInMemory, 2 Streaming
     int32_t channels = 0;
     int32_t frequency = 0;
@@ -41,7 +43,8 @@ private:
 
 class MonoScript : public Object {
 public:
-    MonoScript() : Object(ClassID::MonoScript) {}
+    MonoScript() : Object(ClassID::MonoScript, DeferRegister{}) { register_object(); }
+    ~MonoScript() override { begin_destroy(); }
     std::string class_name;
     std::string name_space;
     std::string assembly_name;

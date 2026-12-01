@@ -57,13 +57,17 @@ class GameObject;
 
 class Object {
 public:
+    // Publishes a direct Object immediately (used when instantiating Object itself). Derived classes
+    // construct their base with DeferRegister{} and call register_object() at the end of their most-derived
+    // constructor so half-constructed objects are never visible in the registry, and call begin_destroy() at
+    // the start of their most-derived destructor so active snapshots finish before derived members tear down.
     explicit Object(ClassID class_id);
     virtual ~Object();
     Object(const Object&) = delete;
     Object& operator=(const Object&) = delete;
 
     // Must stay the first data member: managed code reads it at a fixed offset.
-    int32_t instance_id;
+    int32_t instance_id = 0;
     ClassID class_id;
     std::string name;
     uint32_t hide_flags = 0;
@@ -82,18 +86,30 @@ public:
     std::atomic<void*> wrapper_handle{nullptr};
 
     bool is_component() const;
+
+protected:
+    struct DeferRegister {};
+    Object(ClassID class_id, DeferRegister);
+    void register_object();
+    void begin_destroy();
+
+private:
+    std::atomic<bool> registered_{false};
 };
 
 class Component : public Object {
 public:
-    using Object::Object;
+    explicit Component(ClassID id) : Object(id, DeferRegister{}) { register_object(); }
     ~Component() override;
     GameObject* game_object = nullptr;
+
+protected:
+    Component(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
 };
 
 class Transform : public Component {
 public:
-    Transform() : Component(ClassID::Transform) {}
+    Transform() : Component(ClassID::Transform, DeferRegister{}) { register_object(); }
     ~Transform() override;
     Vector3 local_position{0, 0, 0};
     Quaternion local_rotation{0, 0, 0, 1};
@@ -107,13 +123,18 @@ public:
 
 class Behaviour : public Component {
 public:
-    using Component::Component;
+    explicit Behaviour(ClassID id) : Component(id, DeferRegister{}) { register_object(); }
+    ~Behaviour() override { begin_destroy(); }
     bool enabled = true;
+
+protected:
+    Behaviour(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
 };
 
 class Camera : public Behaviour {
 public:
-    Camera() : Behaviour(ClassID::Camera) {}
+    Camera() : Behaviour(ClassID::Camera, DeferRegister{}) { register_object(); }
+    ~Camera() override { begin_destroy(); }
     float depth = 0;
     float orthographic_size = 5;
     bool orthographic = true;
@@ -128,7 +149,8 @@ public:
 
 class MonoBehaviour : public Behaviour {
 public:
-    MonoBehaviour() : Behaviour(ClassID::MonoBehaviour) {}
+    MonoBehaviour() : Behaviour(ClassID::MonoBehaviour, DeferRegister{}) { register_object(); }
+    ~MonoBehaviour() override { begin_destroy(); }
     bool did_awake = false;
     bool did_start = false;
     bool start_pending = false;
@@ -138,7 +160,8 @@ public:
 // reach a stub with a valid self pointer instead of a NullReferenceException.
 class Placeholder : public Component {
 public:
-    Placeholder() : Component(ClassID::Placeholder) {}
+    Placeholder() : Component(ClassID::Placeholder, DeferRegister{}) { register_object(); }
+    ~Placeholder() override { begin_destroy(); }
     bool component = false;
     // Unity class id of the serialized object it stands for (0 when made at run time).
     int32_t serialized_class_id = 0;
@@ -146,7 +169,7 @@ public:
 
 class GameObject : public Object {
 public:
-    GameObject() : Object(ClassID::GameObject) {}
+    GameObject() : Object(ClassID::GameObject, DeferRegister{}) { register_object(); }
     ~GameObject() override;
     std::vector<Component*> components;  // components[0] is the Transform
     bool active = true;
@@ -160,14 +183,46 @@ public:
 // Offset of Object::instance_id inside every native object.
 int32_t instance_id_offset();
 
-// Snapshot of all live native objects (safe to create or destroy objects while iterating).
-std::vector<Object*> all_objects();
+// Scoped snapshot of live native objects.
+// Guarantee: while an ObjectSnapshot is alive, every Object* in it was fully constructed before publication
+// (derived constructors publish via register_object() only once built), and any other thread destroying an
+// Object blocks in Object::begin_destroy() (before derived members, vtable, or wrappers are torn down) until
+// this snapshot is released. Destroy on the same thread that created it; keep snapshots short-lived and do
+// not hold one across managed callbacks or object deletion.
+class ObjectSnapshot {
+public:
+    ObjectSnapshot() = default;
+    ~ObjectSnapshot();
+    ObjectSnapshot(const ObjectSnapshot&) = delete;
+    ObjectSnapshot& operator=(const ObjectSnapshot&) = delete;
+    ObjectSnapshot(ObjectSnapshot&& other) noexcept;
+    ObjectSnapshot& operator=(ObjectSnapshot&& other) noexcept;
+
+    auto begin() const { return objects_.begin(); }
+    auto end() const { return objects_.end(); }
+    size_t size() const { return objects_.size(); }
+    bool empty() const { return objects_.empty(); }
+    Object* operator[](size_t i) const { return objects_[i]; }
+    const std::vector<Object*>& objects() const { return objects_; }
+
+private:
+    friend ObjectSnapshot all_objects();
+    friend ObjectSnapshot objects_of_class_raw(ClassID id);
+    ObjectSnapshot(std::vector<Object*> objects, bool active);
+    std::vector<Object*> objects_;
+    bool active_ = false;
+};
+
+// Scoped snapshot of all live native objects (protects object lifetime while held).
+ObjectSnapshot all_objects();
 size_t live_object_count();
-// Snapshot of live objects whose class_id is id (safe to create or destroy objects while iterating).
-std::vector<Object*> objects_of_class_raw(ClassID id);
+// Scoped snapshot of live objects whose class_id is id (protects object lifetime while held).
+ObjectSnapshot objects_of_class_raw(ClassID id);
+// Main-thread convenience copy: takes a short-lived snapshot and releases it before returning,
+// for main-thread loops (player script/camera dispatch) that invoke managed callbacks or render.
 template <class T>
 std::vector<T*> objects_of_class(ClassID id) {
-    std::vector<Object*> v = objects_of_class_raw(id);
+    ObjectSnapshot v = objects_of_class_raw(id);
     std::vector<T*> out;
     out.reserve(v.size());
     for (Object* o : v) out.push_back(static_cast<T*>(o));

@@ -17,7 +17,7 @@ namespace radical::render {
 
 class Texture : public Object {
 public:
-    using Object::Object;
+    ~Texture() override { begin_destroy(); }
     int width = 0;
     int height = 0;
     int mip_count = 1;
@@ -29,11 +29,14 @@ public:
     // The device texture to sample, made or updated on demand. Null if there is none.
     virtual gfx::Texture* gpu() = 0;
     gfx::Sampler sampler() const;
+
+protected:
+    Texture(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
 };
 
 class Texture2D : public Texture {
 public:
-    Texture2D() : Texture(ClassID::Texture2D) {}
+    Texture2D() : Texture(ClassID::Texture2D, DeferRegister{}) { register_object(); }
     ~Texture2D() override;
     int32_t texture_format = 4;  // TextureFormat
     bool readable = true;
@@ -68,7 +71,7 @@ public:
 
 class RenderTexture : public Texture {
 public:
-    RenderTexture() : Texture(ClassID::RenderTexture) {}
+    RenderTexture() : Texture(ClassID::RenderTexture, DeferRegister{}) { register_object(); }
     ~RenderTexture() override;
     int32_t color_format = 8;   // GraphicsFormat, None for depth-only
     int32_t depth_format = 0;   // GraphicsFormat of the depth/stencil buffer, None for none
@@ -141,7 +144,7 @@ MeshBlobStats mesh_blob_stats();
 // draws from device copies of its own, and every read or write of its data fails as in Unity.
 class Mesh : public Object {
 public:
-    Mesh() : Object(ClassID::Mesh) {}
+    Mesh() : Object(ClassID::Mesh, DeferRegister{}) { register_object(); }
     ~Mesh() override;
     static constexpr int kChannels = 14;  // VertexAttribute: Position, Normal, Tangent, Color,
                                           // TexCoord0..7, BlendWeight, BlendIndices
@@ -234,14 +237,15 @@ private:
 
 class Shader : public Object {
 public:
-    Shader() : Object(ClassID::Shader) {}
+    Shader() : Object(ClassID::Shader, DeferRegister{}) { register_object(); }
+    ~Shader() override { begin_destroy(); }
     std::shared_ptr<ShaderData> data;
     int maximum_lod = -1;
 };
 
 class Material : public Object {
 public:
-    Material() : Object(ClassID::Material) {}
+    Material() : Object(ClassID::Material, DeferRegister{}) { register_object(); }
     ~Material() override;
     Shader* shader = nullptr;
     PropertySheet props;

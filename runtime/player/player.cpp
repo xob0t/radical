@@ -547,7 +547,6 @@ int run(const Options& options) {
             profile::Scope timed(audio_frame);
             audio::end_frame(state.unscaled_delta_time);
         }
-        managed::end_frame();  // drain retired wrapper GC handles from prior frames before the GC slice
         gc::frame_slice();  // the incremental GC's slice between frames, in the frame's work (scripting/gc.h)
         stats::trim();  // part of the frame's work: it may wait for the GPU
         stats::frame_end(frame, timing::frame_work_seconds());
@@ -577,7 +576,6 @@ int run(const Options& options) {
     if (last_frame > 0 && !(limited && last_frame + 1 == options.frames))
         probe_progress("frame " + std::to_string(last_frame) + " end");
     icalls::set_phase("shutdown");
-    managed::flush_retired_handles();
     save_player_prefs();
     audio::shutdown();
     stats::run_end();

@@ -1,9 +1,11 @@
 #include "core/object.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 #include "core/log.h"
 
@@ -18,6 +20,10 @@ namespace {
 // g_live answers "is this pointer a live object" for m_CachedPtr values; g_classes lists each class's live
 // objects with O(1) swap-and-pop removal via Object::class_index.
 std::mutex g_objects_mutex;
+std::condition_variable g_snapshot_cv;
+size_t g_active_snapshots = 0;
+size_t g_destroy_waiters = 0;
+thread_local size_t t_snapshot_depth = 0;
 std::vector<Object*> g_slots;
 std::vector<uint32_t> g_free_slots;
 size_t g_live_count = 0;
@@ -116,7 +122,12 @@ const char* class_id_name(ClassID id) {
     return "?";
 }
 
-Object::Object(ClassID id) : class_id(id) {
+Object::Object(ClassID id, DeferRegister) : class_id(id) {}
+
+Object::Object(ClassID id) : class_id(id) { register_object(); }
+
+void Object::register_object() {
+    if (registered_.exchange(true, std::memory_order_acq_rel)) return;
     // Unity hands out positive ids to objects loaded from files and negative ones to objects
     // made at run time. Ours are all made at run time.
     std::lock_guard<std::mutex> lock(g_objects_mutex);
@@ -144,36 +155,47 @@ Object::Object(ClassID id) : class_id(id) {
     }
     g_live_count++;
     g_live.insert(this);
-    std::vector<Object*>& cv = g_classes[int32_t(id)];
+    std::vector<Object*>& cv = g_classes[int32_t(class_id)];
     class_index = uint32_t(cv.size());
     cv.push_back(this);
 }
 
 void set_object_destroy_hook(ObjectDestroyHook hook) { g_destroy_hook.store(hook, std::memory_order_release); }
 
-Object::~Object() {
+void Object::begin_destroy() {
+    if (!registered_.exchange(false, std::memory_order_acq_rel)) return;
+    {
+        std::unique_lock<std::mutex> lock(g_objects_mutex);
+        if (slot < g_slots.size() && g_slots[slot] == this) {
+            g_slots[slot] = nullptr;
+            g_free_slots.push_back(slot);
+        }
+        g_live_count--;
+        if (instance_id != slot_id(slot)) {
+            auto it = g_moved.find(instance_id);
+            if (it != g_moved.end() && it->second == this) g_moved.erase(it);
+        }
+        g_live.erase(this);
+        std::vector<Object*>& c = g_classes[int32_t(class_id)];
+        const uint32_t idx = class_index;
+        if (idx < c.size() && c[idx] == this) {
+            Object* last = c.back();
+            c[idx] = last;
+            last->class_index = idx;
+            c.pop_back();
+        }
+        // Defer member teardown and wrapper release while any other thread holds an ObjectSnapshot.
+        if (g_active_snapshots > t_snapshot_depth) {
+            g_destroy_waiters++;
+            while (g_active_snapshots > t_snapshot_depth) g_snapshot_cv.wait(lock);
+            g_destroy_waiters--;
+        }
+    }
     // Run the destroy hook outside g_objects_mutex so it never nests with managed.cpp's bind lock.
     if (ObjectDestroyHook hook = g_destroy_hook.load(std::memory_order_acquire)) hook(this);
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
-    if (slot < g_slots.size() && g_slots[slot] == this) {
-        g_slots[slot] = nullptr;
-        g_free_slots.push_back(slot);
-    }
-    g_live_count--;
-    if (instance_id != slot_id(slot)) {
-        auto it = g_moved.find(instance_id);
-        if (it != g_moved.end() && it->second == this) g_moved.erase(it);
-    }
-    g_live.erase(this);
-    std::vector<Object*>& c = g_classes[int32_t(class_id)];
-    const uint32_t idx = class_index;
-    if (idx < c.size() && c[idx] == this) {
-        Object* last = c.back();
-        c[idx] = last;
-        last->class_index = idx;
-        c.pop_back();
-    }
 }
+
+Object::~Object() { begin_destroy(); }
 
 bool Object::is_component() const {
     switch (class_id) {
@@ -204,6 +226,7 @@ bool Object::is_component() const {
 }
 
 Component::~Component() {
+    begin_destroy();
     if (game_object) {
         auto& comps = game_object->components;
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
@@ -212,6 +235,7 @@ Component::~Component() {
 }
 
 Transform::~Transform() {
+    begin_destroy();
     if (parent) {
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
@@ -224,6 +248,7 @@ Transform::~Transform() {
 }
 
 GameObject::~GameObject() {
+    begin_destroy();
     // Unlink without deleting components: components may be owned independently (e.g. AssetDatabase cache).
     for (Component* c : components) {
         if (c && c->game_object == this) c->game_object = nullptr;
@@ -271,13 +296,47 @@ int32_t instance_id_offset() {
 #pragma GCC diagnostic pop
 }
 
-std::vector<Object*> all_objects() {
+ObjectSnapshot::ObjectSnapshot(std::vector<Object*> objects, bool active)
+    : objects_(std::move(objects)), active_(active) {}
+
+ObjectSnapshot::ObjectSnapshot(ObjectSnapshot&& other) noexcept
+    : objects_(std::move(other.objects_)), active_(other.active_) {
+    other.active_ = false;
+}
+
+ObjectSnapshot& ObjectSnapshot::operator=(ObjectSnapshot&& other) noexcept {
+    if (this == &other) return *this;
+    if (active_) {
+        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        t_snapshot_depth--;
+        g_active_snapshots--;
+        if (g_destroy_waiters > 0) g_snapshot_cv.notify_all();
+    }
+    objects_ = std::move(other.objects_);
+    active_ = other.active_;
+    other.active_ = false;
+    return *this;
+}
+
+ObjectSnapshot::~ObjectSnapshot() {
+    if (!active_) return;
     std::lock_guard<std::mutex> lock(g_objects_mutex);
+    t_snapshot_depth--;
+    g_active_snapshots--;
+    if (g_destroy_waiters > 0) g_snapshot_cv.notify_all();
+}
+
+ObjectSnapshot all_objects() {
     std::vector<Object*> out;
-    out.reserve(g_live_count);
-    for (Object* o : g_slots)
-        if (o) out.push_back(o);
-    return out;
+    {
+        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        g_active_snapshots++;
+        t_snapshot_depth++;
+        out.reserve(g_live_count);
+        for (Object* o : g_slots)
+            if (o) out.push_back(o);
+    }
+    return ObjectSnapshot(std::move(out), true);
 }
 
 size_t live_object_count() {
@@ -285,10 +344,16 @@ size_t live_object_count() {
     return g_live_count;
 }
 
-std::vector<Object*> objects_of_class_raw(ClassID id) {
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
-    auto it = g_classes.find(int32_t(id));
-    return it == g_classes.end() ? std::vector<Object*>() : it->second;
+ObjectSnapshot objects_of_class_raw(ClassID id) {
+    std::vector<Object*> out;
+    {
+        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        g_active_snapshots++;
+        t_snapshot_depth++;
+        auto it = g_classes.find(int32_t(id));
+        if (it != g_classes.end()) out = it->second;
+    }
+    return ObjectSnapshot(std::move(out), true);
 }
 
 HeapBytes object_table_bytes() {

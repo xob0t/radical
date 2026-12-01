@@ -10,7 +10,7 @@
 
 namespace radical::render {
 
-Material::~Material() {}
+Material::~Material() { begin_destroy(); }
 
 void Material::apply_shader_defaults() {
     if (!shader || !shader->data) return;

@@ -27,8 +27,17 @@ Il2CppClass* class_of(Il2CppReflectionType* type) {
 }
 
 Il2CppClass* class_of_object(Object* o) {
-    if (!o->managed_class) o->managed_class = assets::engine_class(assets::class_id_of(o));
-    return o->managed_class;
+    Il2CppClass* k = o->managed_class.load(std::memory_order_acquire);
+    if (!k) {
+        k = assets::engine_class(assets::class_id_of(o));
+        if (k) {
+            Il2CppClass* expected = nullptr;
+            if (!o->managed_class.compare_exchange_strong(expected, k, std::memory_order_acq_rel,
+                                                          std::memory_order_acquire))
+                k = expected;
+        }
+    }
+    return k;
 }
 
 std::string normalize_resource_path(std::string p) {
@@ -137,8 +146,9 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAsyncInternal_Injected(Unit
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::FindObjectsOfTypeAll(System.Type)", Il2CppArray*,
               resources_find_objects_of_type_all, (Il2CppReflectionType* type)) {
     Il2CppClass* k = class_of(type);
+    const ObjectSnapshot snap = all_objects();
     std::vector<Object*> out;
-    for (Object* o : all_objects())
+    for (Object* o : snap)
         if (managed::is_subclass(class_of_object(o), k)) out.push_back(o);
     return object_array(out, k);
 }
@@ -218,8 +228,9 @@ RADICAL_ICALL("UnityEngine.Object::FindObjectsByType(System.Type,UnityEngine.Fin
               (Il2CppReflectionType* type, int32_t find_inactive, int32_t sort_mode)) {
     // FindObjectsInactive: 0 Exclude, 1 Include. FindObjectsSortMode: 0 None, 1 InstanceID.
     Il2CppClass* k = class_of(type);
+    const ObjectSnapshot snap = all_objects();
     std::vector<Object*> out;
-    for (Object* o : all_objects()) {
+    for (Object* o : snap) {
         if (!managed::is_subclass(class_of_object(o), k) || !is_scene_object(o)) continue;
         if (find_inactive == 0 && !active_for_find(o)) continue;
         out.push_back(o);
