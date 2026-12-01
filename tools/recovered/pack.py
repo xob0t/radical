@@ -34,8 +34,10 @@ REFERENCE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*\.dll$", re.IGNORECASE)
 NATIVE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
 RULE_PREFIX = re.compile(r"^[A-Za-z0-9_]+$")
 PASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
-# The Vita target (build.py --arch armv7): a VPK title ID, and a folder on the Vita's own storage.
+# The Vita target (build.py --arch armv7): a VPK title ID, title (param.sfo STITLE max_len is 52 bytes incl. NUL),
+# and a folder on the Vita's own storage.
 TITLE_ID = re.compile(r"^[A-Z]{4}[0-9]{5}$")
+VITA_TITLE_MAX_BYTES = 51
 # What Application.platform answers on the Vita (UnityEngine.RuntimePlatform's names of the players the game's code may
 # have been written for; the Vita host maps them to Unity's numbers).
 VITA_PLATFORMS = ("WindowsPlayer", "LinuxPlayer", "OSXPlayer", "Android")
@@ -394,8 +396,8 @@ def load(path, env=None):
             raise PackError(f"vita.platform: {plat!r} is not one of {', '.join(VITA_PLATFORMS)}")
         if not TITLE_ID.fullmatch(tid):
             raise PackError(f"vita.title_id: {tid!r} is not four capital letters and five digits")
-        if any(ord(c) < 32 for c in title) or len(title) > 64:
-            raise PackError("vita.title: one line of at most 64 characters")
+        if any(ord(c) < 32 or ord(c) == 0x7F or c == ";" for c in title) or len(title.encode("utf-8")) > VITA_TITLE_MAX_BYTES:
+            raise PackError(f"vita.title: one line of at most {VITA_TITLE_MAX_BYTES} UTF-8 bytes, without ';' or control characters")
         if not VITA_DIR.fullmatch(where) or ".." in where.split("/"):
             raise PackError(f"vita.data: {where!r} is not a folder on the Vita's storage (ux0:radical-data/<game>/Data)")
         if not where.startswith(VITA_ROOT):

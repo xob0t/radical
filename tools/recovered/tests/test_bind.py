@@ -76,13 +76,34 @@ namespace L {
 #endif
     public static T Make<T>() where T : new() { return new T(); }
   }
+#if CLASS_IFACE
+  public class IListener { public virtual void OnTick(int n) {} }
+#elif INTERNAL_IFACE
+  internal interface IListener { void OnTick(int n); }
+#else
+  public interface IListener {
+    void OnTick(int n);
+#if EXTRA_IFACE_METHOD
+    void OnStop();
+#endif
+  }
+#endif
+  public interface IBox<T> {
+#if BAD_EXPLICIT_IFACE
+    void Put(long value);
+#else
+    void Put(T value);
+#endif
+  }
 }
 """
 
 GAME = """
 namespace G {
-  public class Actions : L.Set {
+  public class Actions : L.Set, L.IListener, L.IBox<int> {
     public override void Update() {}
+    public void OnTick(int n) {}
+    void L.IBox<int>.Put(int value) {}
     public float Read(L.Control c) { return c.Value + c.lowerDeadZone + (c.thisState.On ? 1 : 0); }
     public string Store() { return Save(); }
     public L.State Fresh() { return L.Set.Make<L.State>(); }
@@ -106,7 +127,8 @@ class BindCheck(unittest.TestCase):
         cls.csc(game / "Lib.dll", cls.dir / "Lib.cs")
         cls.csc(game / "Game.dll", cls.dir / "Game.cs", f"-r:{game / 'Lib.dll'}")
         for variant in ("same", "MISSING", "RETURN", "FIELD", "NONVIRTUAL", "STATICMETHOD", "STATICFIELD", "INTERNAL",
-                        "PROTECTEDFIELD", "FINAL", "SEALED"):
+                        "PROTECTEDFIELD", "FINAL", "SEALED", "CLASS_IFACE", "INTERNAL_IFACE", "EXTRA_IFACE_METHOD",
+                        "BAD_EXPLICIT_IFACE"):
             d = cls.dir / variant
             d.mkdir()
             cls.csc(d / "Lib.dll", cls.dir / "Lib.cs", *([] if variant == "same" else [f"-define:{variant}"]))
@@ -177,6 +199,26 @@ class BindCheck(unittest.TestCase):
         rc, out = self.bind("SEALED")
         self.assertEqual(rc, 1, out)
         self.assertIn("UNRESOLVED type G.Actions derives from the sealed L.Set", out)
+
+    def test_interface_turned_into_class(self):
+        rc, out = self.bind("CLASS_IFACE")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED type G.Actions implements non-interface L.IListener", out)
+
+    def test_internal_interface(self):
+        rc, out = self.bind("INTERNAL_IFACE")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED type G.Actions implements inaccessible interface L.IListener", out)
+
+    def test_unimplemented_interface_method(self):
+        rc, out = self.bind("EXTRA_IFACE_METHOD")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED interface L.IListener::OnStop not implemented by G.Actions", out)
+
+    def test_bad_explicit_interface_override(self):
+        rc, out = self.bind("BAD_EXPLICIT_IFACE")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED", out)
 
 
 if __name__ == "__main__":

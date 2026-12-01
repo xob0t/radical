@@ -66,7 +66,7 @@ bool Schema::load_memory(const uint8_t* data, size_t size, std::string* error) {
         if (name >= nstr || base >= nstr) return set_error(error, "bad class string index");
         c.name = strings_[name];
         c.base = strings_[base];
-        if (c.node_count > r.remaining() / 16) return set_error(error, "bad node count");
+        if (c.node_count > r.remaining() / 20) return set_error(error, "bad node count");
         c.first_node = static_cast<uint32_t>(nodes_.size());
         for (uint32_t k = 0; k < c.node_count; ++k) {
             RawNode n;

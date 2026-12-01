@@ -28,7 +28,7 @@ followed by that many bytes (UTF-8, no terminator).
         u32  base class name (string index; empty string for none)
         u32  TPK class flags (1 abstract, 2 sealed, 4 editor only, 8 release only, 16 stripped)
         u64  TPK version entry the layout came from (major<<48 | minor<<32 | build<<16 | type<<8 | n)
-        u32  node count N (0 when the class has no release layout), then N x node (16 bytes):
+        u32  node count N (0 when the class has no release layout), then N x node (20 bytes):
              u8 level, u8 type flags, i16 version, u32 type name, u32 field name,
              i32 byte size (-1 = variable), u32 meta flags (0x4000 = align to 4 after this node)
         -- nodes are the release (player) type tree in pre-order, root first at level 0

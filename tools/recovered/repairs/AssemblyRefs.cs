@@ -59,7 +59,7 @@ static class AssemblyRefs
         if (type.IsGenericParameter) return false;
         while (type.DeclaringType != null) type = type.DeclaringType;
         var scope = type.Scope as AssemblyNameReference;
-        return scope != null && scope.Name == assembly;
+        return scope != null && string.Equals(scope.Name, assembly, StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool Names(MemberReference member, string assembly)
@@ -192,7 +192,7 @@ static class AssemblyRefs
             foreach (TypeReference reference in module.GetTypeReferences())
                 if (Names(reference, assembly)) r.Other.Add("typeref\t" + reference.FullName);
             foreach (AssemblyNameReference a in module.AssemblyReferences)
-                if (a.Name == assembly) r.Other.Add("assemblyref\t" + a.FullName);
+                if (string.Equals(a.Name, assembly, StringComparison.OrdinalIgnoreCase)) r.Other.Add("assemblyref\t" + a.FullName);
         }
         foreach (KeyValuePair<string, ICustomAttributeProvider> provider in Providers(module))
             Attributes(r, provider.Key, provider.Value, assembly);

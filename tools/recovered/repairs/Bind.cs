@@ -22,7 +22,10 @@ using Mono.Cecil.Cil;
 // - a type, field or method must be accessible from the game: public, or family (protected) for a game type deriving
 //   from its declaring type; nested types public all the way out;
 // - a game type may not derive from a sealed type, and what it overrides must be a virtual, non-final, accessible
-//   method there (Assembly-CSharp's PlayerActions overrides nothing, so this holds trivially today).
+//   method there;
+// - a game type implementing one of the assembly's interfaces must implement an accessible interface, its explicit
+//   overrides into the assembly must resolve to virtual non-final methods, and a concrete type must implement every
+//   method of that interface (and its base interfaces).
 static class Bind
 {
     public static int Run(string dll, string assembly, string dir)
@@ -102,26 +105,180 @@ static class Bind
                 if (gm == null || !Scoped(gm.DeclaringType, assembly)) continue;
                 if (gm.Resolve() == null) unresolved.Add("method " + gm.FullName + " (in " + md.FullName + ")");
             }
-        // A game type deriving from one of the assembly's types: what it overrides must be virtual there.
+        // A game type deriving from one of the assembly's types, or implementing one of its interfaces.
         foreach (TypeDefinition t in module.GetTypes())
         {
-            if (t.BaseType == null || !Scoped(t.BaseType, assembly)) continue;
-            TypeDefinition baseDef = t.BaseType.Resolve();
-            if (baseDef == null) continue;
-            if (baseDef.IsSealed) unresolved.Add("type " + t.FullName + " derives from the sealed " + baseDef.FullName);
-            if (!Accessible(baseDef, t)) unresolved.Add("type " + t.FullName + " derives from the inaccessible " + baseDef.FullName);
-            foreach (MethodDefinition md in t.Methods.Where(x => x.IsVirtual && x.IsReuseSlot))
+            if (t.BaseType != null && Scoped(t.BaseType, assembly))
             {
-                MethodDefinition over = FindVirtual(baseDef, md);
-                if (over == null) unresolved.Add("override " + md.FullName + " (no virtual " + md.Name + " in " + baseDef.FullName + ")");
-                else if (over.IsFinal) unresolved.Add("override " + md.FullName + " (" + over.FullName + " is final)");
-                else if (!(over.IsPublic || over.IsFamily || over.IsFamilyOrAssembly))
-                    unresolved.Add("override " + md.FullName + " (" + over.FullName + " isn't accessible)");
+                TypeDefinition baseDef = t.BaseType.Resolve();
+                if (baseDef != null)
+                {
+                    if (baseDef.IsSealed) unresolved.Add("type " + t.FullName + " derives from the sealed " + baseDef.FullName);
+                    if (!Accessible(baseDef, t)) unresolved.Add("type " + t.FullName + " derives from the inaccessible " + baseDef.FullName);
+                    foreach (MethodDefinition md in t.Methods.Where(x => x.IsVirtual && x.IsReuseSlot))
+                    {
+                        MethodDefinition over = FindVirtual(baseDef, md);
+                        if (over == null) unresolved.Add("override " + md.FullName + " (no virtual " + md.Name + " in " + baseDef.FullName + ")");
+                        else if (over.IsFinal) unresolved.Add("override " + md.FullName + " (" + over.FullName + " is final)");
+                        else if (!(over.IsPublic || over.IsFamily || over.IsFamilyOrAssembly))
+                            unresolved.Add("override " + md.FullName + " (" + over.FullName + " isn't accessible)");
+                    }
+                }
+            }
+            // Explicit overrides (interface implementations or base overrides) targeting the assembly.
+            foreach (MethodDefinition md in t.Methods)
+                foreach (MethodReference ov in md.Overrides)
+                {
+                    if (ov.DeclaringType == null || !Scoped(ov.DeclaringType, assembly)) continue;
+                    MethodDefinition odef = ov.Resolve();
+                    if (odef == null) unresolved.Add("override " + md.FullName + " -> " + ov.FullName);
+                    else if (!odef.IsVirtual) unresolved.Add("override " + md.FullName + " (" + odef.FullName + " is not virtual)");
+                    else if (odef.IsFinal) unresolved.Add("override " + md.FullName + " (" + odef.FullName + " is final)");
+                }
+            // Interface implementations targeting the assembly.
+            foreach (InterfaceImplementation impl in t.Interfaces)
+            {
+                if (!Scoped(impl.InterfaceType, assembly)) continue;
+                TypeDefinition ifaceDef = impl.InterfaceType.Resolve();
+                if (ifaceDef == null) continue;  // reported above by GetTypeReferences
+                if (!ifaceDef.IsInterface)
+                {
+                    unresolved.Add("type " + t.FullName + " implements non-interface " + ifaceDef.FullName);
+                    continue;
+                }
+                if (!Accessible(ifaceDef, t))
+                    unresolved.Add("type " + t.FullName + " implements inaccessible interface " + ifaceDef.FullName);
+                if (t.IsInterface || t.IsAbstract) continue;
+                CheckInterfaceMethods(t, impl.InterfaceType, ifaceDef, new HashSet<string>(StringComparer.Ordinal), unresolved);
             }
         }
         Console.WriteLine(assembly + ": " + types + " types, " + members + " members referenced; " + unresolved.Count + " unresolved");
         foreach (string u in unresolved) Console.WriteLine("UNRESOLVED " + u);
         return unresolved.Count == 0 ? 0 : 1;
+    }
+
+    static void CheckInterfaceMethods(TypeDefinition implType, TypeReference ifaceRef, TypeDefinition ifaceDef,
+                                      HashSet<string> visited, SortedSet<string> unresolved)
+    {
+        string key = TypeName(ifaceRef, null);
+        if (!visited.Add(key)) return;
+        TypeReference[] ifaceArgs = TypeArgsOf(ifaceRef, null);
+        foreach (MethodDefinition im in ifaceDef.Methods)
+        {
+            if (im.IsStatic) continue;
+            if (!Implements(implType, ifaceRef, ifaceArgs, im))
+                unresolved.Add("interface " + key + "::" + im.Name + " not implemented by " + implType.FullName);
+        }
+        foreach (InterfaceImplementation baseImpl in ifaceDef.Interfaces)
+        {
+            TypeDefinition baseDef = baseImpl.InterfaceType.Resolve();
+            if (baseDef == null) continue;
+            TypeReference substituted = SubstituteType(baseImpl.InterfaceType, ifaceArgs);
+            CheckInterfaceMethods(implType, substituted, baseDef, visited, unresolved);
+        }
+    }
+
+    static bool Implements(TypeDefinition implType, TypeReference ifaceRef, TypeReference[] ifaceArgs, MethodDefinition im)
+    {
+        string wantIface = TypeName(ifaceRef, null);
+        string wantRet = TypeName(im.ReturnType, ifaceArgs);
+        string[] wantParams = im.Parameters.Select(p => TypeName(p.ParameterType, ifaceArgs)).ToArray();
+        TypeDefinition cur = implType;
+        TypeReference[] curArgs = null;
+        while (cur != null)
+        {
+            foreach (MethodDefinition m in cur.Methods)
+            {
+                if (m.HasOverrides)
+                    foreach (MethodReference ov in m.Overrides)
+                    {
+                        if (ov.Name != im.Name || ov.GenericParameters.Count != im.GenericParameters.Count ||
+                            ov.Parameters.Count != im.Parameters.Count) continue;
+                        if (TypeName(ov.DeclaringType, curArgs) != wantIface) continue;
+                        TypeReference[] ovArgs = TypeArgsOf(ov.DeclaringType, curArgs);
+                        if (TypeName(ov.ReturnType, ovArgs) != wantRet) continue;
+                        bool match = true;
+                        for (int k = 0; k < wantParams.Length; k++)
+                            if (TypeName(ov.Parameters[k].ParameterType, ovArgs) != wantParams[k]) { match = false; break; }
+                        if (match) return true;
+                    }
+                if (!m.IsPublic || !m.IsVirtual || m.IsStatic) continue;
+                if (m.Name != im.Name || m.GenericParameters.Count != im.GenericParameters.Count ||
+                    m.Parameters.Count != im.Parameters.Count) continue;
+                if (TypeName(m.ReturnType, curArgs) != wantRet) continue;
+                bool sigMatch = true;
+                for (int k = 0; k < wantParams.Length; k++)
+                    if (TypeName(m.Parameters[k].ParameterType, curArgs) != wantParams[k]) { sigMatch = false; break; }
+                if (sigMatch) return true;
+            }
+            if (cur.BaseType == null) break;
+            TypeReference nextRef = cur.BaseType;
+            curArgs = TypeArgsOf(nextRef, curArgs);
+            cur = nextRef.Resolve();
+        }
+        return false;
+    }
+
+    static TypeReference[] TypeArgsOf(TypeReference typeRef, TypeReference[] outerArgs)
+    {
+        var gi = typeRef as GenericInstanceType;
+        if (gi == null) return null;
+        var args = new TypeReference[gi.GenericArguments.Count];
+        for (int i = 0; i < args.Length; i++)
+            args[i] = SubstituteType(gi.GenericArguments[i], outerArgs);
+        return args;
+    }
+
+    static TypeReference SubstituteType(TypeReference tr, TypeReference[] typeArgs)
+    {
+        if (tr == null || typeArgs == null) return tr;
+        var gp = tr as GenericParameter;
+        if (gp != null && gp.Type == GenericParameterType.Type && gp.Position >= 0 && gp.Position < typeArgs.Length)
+            return typeArgs[gp.Position];
+        var gi = tr as GenericInstanceType;
+        if (gi != null)
+        {
+            var copy = new GenericInstanceType(gi.ElementType);
+            foreach (TypeReference a in gi.GenericArguments) copy.GenericArguments.Add(SubstituteType(a, typeArgs));
+            return copy;
+        }
+        var arr = tr as ArrayType;
+        if (arr != null)
+        {
+            var copy = new ArrayType(SubstituteType(arr.ElementType, typeArgs), arr.Rank);
+            return copy;
+        }
+        var byref = tr as ByReferenceType;
+        if (byref != null) return new ByReferenceType(SubstituteType(byref.ElementType, typeArgs));
+        var ptr = tr as PointerType;
+        if (ptr != null) return new PointerType(SubstituteType(ptr.ElementType, typeArgs));
+        return tr;
+    }
+
+    static string TypeName(TypeReference tr, TypeReference[] typeArgs)
+    {
+        if (tr == null) return "";
+        var gp = tr as GenericParameter;
+        if (gp != null)
+        {
+            if (gp.Type == GenericParameterType.Method) return "!!" + gp.Position;
+            if (typeArgs != null && gp.Position >= 0 && gp.Position < typeArgs.Length)
+                return TypeName(typeArgs[gp.Position], null);
+            return "!" + gp.Position;
+        }
+        var gi = tr as GenericInstanceType;
+        if (gi != null)
+            return gi.ElementType.FullName + "<" + string.Join(",", gi.GenericArguments.Select(a => TypeName(a, typeArgs))) + ">";
+        var arr = tr as ArrayType;
+        if (arr != null)
+            return TypeName(arr.ElementType, typeArgs) + "[" + new string(',', arr.Rank - 1) + "]";
+        var byref = tr as ByReferenceType;
+        if (byref != null) return TypeName(byref.ElementType, typeArgs) + "&";
+        var ptr = tr as PointerType;
+        if (ptr != null) return TypeName(ptr.ElementType, typeArgs) + "*";
+        var spec = tr as TypeSpecification;
+        if (spec != null) return TypeName(spec.ElementType, typeArgs);
+        return tr.FullName;
     }
 
     static MethodDefinition FindVirtual(TypeDefinition type, MethodDefinition md)
@@ -162,7 +319,7 @@ static class Bind
     static bool Derives(TypeDefinition type, TypeDefinition ancestor)
     {
         for (TypeDefinition t = type; t != null; t = t.BaseType == null ? null : t.BaseType.Resolve())
-            if (t == ancestor || t.FullName == ancestor.FullName && t.Module.Assembly.Name.Name == ancestor.Module.Assembly.Name.Name) return true;
+            if (t == ancestor || t.FullName == ancestor.FullName && string.Equals(t.Module.Assembly.Name.Name, ancestor.Module.Assembly.Name.Name, StringComparison.OrdinalIgnoreCase)) return true;
         // a nested type sees its outer types' protected members too
         return type != null && type.DeclaringType != null && Derives(type.DeclaringType, ancestor);
     }
@@ -174,7 +331,7 @@ static class Bind
         if (type.IsGenericParameter) return false;
         while (type.DeclaringType != null) type = type.DeclaringType;
         var scope = type.Scope as AssemblyNameReference;
-        return scope != null && scope.Name == assembly;
+        return scope != null && string.Equals(scope.Name, assembly, StringComparison.OrdinalIgnoreCase);
     }
 
     sealed class PinnedResolver : DefaultAssemblyResolver
@@ -190,7 +347,7 @@ static class Bind
 
         public override AssemblyDefinition Resolve(AssemblyNameReference reference)
         {
-            if (reference.Name == name) return Pinned;
+            if (string.Equals(reference.Name, name, StringComparison.OrdinalIgnoreCase)) return Pinned;
             return base.Resolve(reference);
         }
     }

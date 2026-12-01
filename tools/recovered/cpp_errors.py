@@ -23,9 +23,9 @@ import sys
 from collections import OrderedDict
 from pathlib import Path
 
-ERR = re.compile(r"^(?P<file>[A-Za-z]:\\[^(]+\.cpp)\((?P<line>\d+)\): (?:fatal )?error (?P<code>C\d+): (?P<text>.*)$")
-HEADER_ERR = re.compile(r"^[A-Za-z]:\\[^(]+\.h\(\d+\): (?:fatal )?error (?P<code>C\d+): (?P<text>.*)$")
-NOTE = re.compile(r"^(?P<file>[A-Za-z]:\\[^(]+\.cpp)\((?P<line>\d+)\): note: see reference to")
+ERR = re.compile(r"^(?P<file>[A-Za-z]:\\.+?\.cpp)\((?P<line>\d+)(?:,\d+)?\): (?:fatal )?error (?P<code>C\d+): (?P<text>.*)$")
+HEADER_ERR = re.compile(r"^[A-Za-z]:\\.+?\.h(?:pp|xx)?\(\d+(?:,\d+)?\): (?:fatal )?error (?P<code>C\d+): (?P<text>.*)$")
+NOTE = re.compile(r"^(?P<file>[A-Za-z]:\\.+?\.cpp)\((?P<line>\d+)(?:,\d+)?\): note: see reference to")
 # A C++ method definition: the whole generated symbol.
 SIG = re.compile(r"\b(?P<sig>\w+?_m[0-9A-F]{40}(?:_gshared)?)(?:_inline)?\s*\(")
 POINTER = re.compile(r"^\s*(?P<sym>\w+_m[0-9A-F]{40}|NULL)\s*,?\s*$")

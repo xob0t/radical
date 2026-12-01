@@ -8,8 +8,8 @@ C++), il2cpp_data/ (the metadata and the class libraries' resources) and radical
 build.py's vpk stage runs this; it can also be run on its own.
 
 What goes to the build host, under /opt/vita3k/radical (outside any repository), each only when its content changed:
-- Radical's sources: git's tracked files and untracked ones that aren't ignored, without work/ (as
-  tools/vita-engine/build.sh sends them), to game/<title>/src;
+- Radical's build sources (CMakeLists.txt, runtime/, hosts/vita/, il2cpp-vita/: tracked files and untracked ones that
+  aren't ignored), to game/<title>/src;
 - Unity's libil2cpp and the parts of external/ it needs, from the local Unity extraction, read-only, to
   unity-il2cpp-<digest>. The digest is the SHA-256 of their names and contents, the value the vpk stage's provenance
   records, so another Unity build or a changed file gets its own copy. A copy is unpacked into a folder of its own and
@@ -53,6 +53,9 @@ REMOTE = "/opt/vita3k/radical"
 IMAGE = "vitasdk/vitasdk"
 UNITY_PARTS = ("libil2cpp", "external/bdwgc", "external/baselib", "external/xxHash", "external/zlib", "external/google")
 PACKAGE_PARTS = ("cpp", "il2cpp_data", "radical-game.txt")
+# Only what CMake configures and compiles for a Vita game VPK (CMakeLists.txt -> hosts/vita/game.cmake ->
+# il2cpp-vita/il2cpp.cmake + runtime/*), so editing docs/, tools/, tests/ or hosts/pc/ does not invalidate the build.
+SOURCE_PATHS = ("CMakeLists.txt", "runtime", "hosts/vita", "il2cpp-vita")
 PROVENANCE = "provenance.json"  # build.py's record of the package stage
 RETIME = (HERE / "retime.py").read_text(encoding="utf-8")
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
@@ -171,11 +174,19 @@ def package_files(package):
             raise Failed(f"{f} is gone; run the package stage again")
         if package not in r.parents or not stat.S_ISREG(os.lstat(f).st_mode):
             raise Failed(f"{f} is not a regular file inside {package}")
-        if sha256(r) != listed[rel]:
-            raise Failed(f"{f} is not the file the package stage wrote; run it again")
         if rel == "radical-game.txt" or rel.split("/", 1)[0] in ("cpp", "il2cpp_data"):
+            fh_hash = hashlib.sha256()
+            h.update(rel.encode("utf-8") + b"\0")
+            with open(r, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    fh_hash.update(chunk)
+                    h.update(chunk)
+            h.update(b"\0")
+            if fh_hash.hexdigest() != listed[rel]:
+                raise Failed(f"{f} is not the file the package stage wrote; run it again")
             out.append((r, rel))
-            h.update(f"{rel}\0{listed[rel]}\n".encode("utf-8"))
+        elif sha256(r) != listed[rel]:
+            raise Failed(f"{f} is not the file the package stage wrote; run it again")
     names = {rel for _, rel in out}
     for part in PACKAGE_PARTS:
         if part not in names and not any(n.startswith(part + "/") for n in names):
@@ -193,7 +204,8 @@ def package_files(package):
 
 
 def source_files():
-    r = subprocess.run(["git", "-C", str(REPO), "ls-files", "-co", "--exclude-standard", "-z"], capture_output=True)
+    r = subprocess.run(["git", "-C", str(REPO), "ls-files", "-co", "--exclude-standard", "-z", "--", *SOURCE_PATHS],
+                       capture_output=True)
     if r.returncode != 0:
         raise Failed("git ls-files failed in " + str(REPO))
     names = sorted(n for n in r.stdout.decode("utf-8").split("\0") if n and not n.startswith("work/"))
@@ -212,9 +224,6 @@ def content_digest(files):
     return h.hexdigest()
 
 
-_unity = {}
-
-
 def unity_files(unity):
     """Unity's libil2cpp and the parts of external/ the build needs, from the extracted editor's Editor/Data."""
     il2cpp_dir = Path(unity) / "il2cpp"
@@ -224,12 +233,8 @@ def unity_files(unity):
 
 
 def unity_digest(unity):
-    """content_digest of unity_files: it names the copy on the build host, and the vpk stage records it. Computed once
-    per process and folder."""
-    key = str(Path(unity).resolve())
-    if key not in _unity:
-        _unity[key] = content_digest(unity_files(unity))
-    return _unity[key]
+    """content_digest of unity_files: it names the copy on the build host, and the vpk stage records it."""
+    return content_digest(unity_files(unity))
 
 
 @contextmanager
@@ -258,48 +263,81 @@ def remote_lock(host, name, wait=LOCK_WAIT):
             proc.kill()
 
 
-def tar_of(files):
+def tar_and_digest(files):
+    """Reads each file once into a gzip'd tar, returning (tar bytes, content_digest of those exact bytes, raw size)."""
     buf = io.BytesIO()
+    h = hashlib.sha256()
+    total = 0
     with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tar:
         for f, name in files:
-            tar.add(str(f), arcname=name, recursive=False)
-    return buf.getvalue()
+            with open(f, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                raw = fh.read()
+            h.update(name.encode("utf-8") + b"\0")
+            h.update(raw)
+            h.update(b"\0")
+            total += len(raw)
+            info = tarfile.TarInfo(name=name)
+            info.size = len(raw)
+            info.mode = stat.S_IMODE(st.st_mode)
+            info.mtime = int(st.st_mtime)
+            tar.addfile(info, io.BytesIO(raw))
+    return buf.getvalue(), h.hexdigest(), total
 
 
-def send(host, files, remote_dir, digest):
-    """Replaces remote_dir with the files (a gzip'd tar over ssh) unless its .sha256 is digest already. Only under the
-    title's lock, which makes remote_dir.new this build's."""
+def tar_of(files):
+    return tar_and_digest(files)[0]
+
+
+def send(host, files, remote_dir, digest=None, require_digest=False):
+    """Replaces remote_dir with the files (a gzip'd tar over ssh) unless its .sha256 already matches. Only under the
+    title's lock, which makes remote_dir.new this build's. The .sha256 stamped on the host is always the digest of
+    the exact bytes put into the tar. Returns (uploaded, digest)."""
     q = shlex.quote(remote_dir)
-    if ssh(host, f"cat {q}/.sha256 2>/dev/null || true").strip() == digest:
-        return False
-    size = sum(f.stat().st_size for f, _ in files)
-    log(f"sending {len(files)} files, {size / 2**20:.1f} MiB -> {host}:{remote_dir}")
+    have = ssh(host, f"cat {q}/.sha256 2>/dev/null || true").strip()
+    if digest is None:
+        digest = content_digest(files)
+    if have == digest:
+        return False, digest
     t = time.time()
-    data = tar_of(files)
+    data, actual_digest, size = tar_and_digest(files)
+    if require_digest and actual_digest != digest:
+        raise Failed(f"{remote_dir}: files changed while reading them; run the package stage again")
+    if have == actual_digest:
+        return False, actual_digest
+    log(f"sending {len(files)} files, {size / 2**20:.1f} MiB -> {host}:{remote_dir}")
     ssh(host, f"rm -rf {q}.new && mkdir -p {q}.new && tar xzf - -C {q}.new && "
               f"python3 -c {shlex.quote(RETIME)} {q} {q}.new && "
-              f"echo {digest} > {q}.new/.sha256 && rm -rf {q} && mv -T {q}.new {q}", stdin=data)
+              f"echo {actual_digest} > {q}.new/.sha256 && rm -rf {q} && mv -T {q}.new {q}", stdin=data)
     log(f"  {len(data) / 2**20:.1f} MiB compressed, {time.time() - t:.0f} s")
-    return True
+    return True, actual_digest
 
 
-def publish_unity(host, files, remote_dir, digest):
+def publish_unity(host, files, remote_base=REMOTE, digest=None):
     """Unity's files, shared by every title's build and never changed once there: unpacked into a folder of this
     build's own, made read-only and renamed into place in one step. A build that finds the folder sees it whole. When
-    two publish at once, the first rename wins and the other copy is dropped."""
+    two publish at once, the first rename wins and the other copy is dropped. The .sha256 and folder name always
+    come from the exact bytes put into the tar. Returns (published, digest, remote_dir)."""
+    if digest is None:
+        digest = content_digest(files)
+    remote_dir = f"{remote_base}/unity-il2cpp-{digest[:16]}"
     q = shlex.quote(remote_dir)
     if ssh(host, f"cat {q}/.sha256 2>/dev/null || true").strip() == digest:
-        return False
+        return False, digest, remote_dir
+    data, actual_digest, size = tar_and_digest(files)
+    remote_dir = f"{remote_base}/unity-il2cpp-{actual_digest[:16]}"
+    q = shlex.quote(remote_dir)
+    if ssh(host, f"cat {q}/.sha256 2>/dev/null || true").strip() == actual_digest:
+        return False, actual_digest, remote_dir
     tmp = shlex.quote(f"{remote_dir}.tmp-{secrets.token_hex(6)}")
-    size = sum(f.stat().st_size for f, _ in files)
     log(f"publishing {len(files)} files, {size / 2**20:.1f} MiB -> {host}:{remote_dir}")
-    ssh(host, f"mkdir -p {tmp} && tar xzf - -C {tmp} && echo {digest} > {tmp}/.sha256 && chmod -R a-w {tmp} && "
+    ssh(host, f"mkdir -p {tmp} && tar xzf - -C {tmp} && echo {actual_digest} > {tmp}/.sha256 && chmod -R a-w {tmp} && "
               f"{{ mv -T {tmp} {q} 2>/dev/null || {{ chmod -R u+w {tmp}; rm -rf {tmp}; }}; }}",
-        stdin=tar_of(files))
+        stdin=data)
     have = ssh(host, f"cat {q}/.sha256 2>/dev/null || true").strip()
-    if have != digest:
+    if have != actual_digest:
         raise Failed(f"{host}:{remote_dir} holds another copy (.sha256 {have or 'missing'}); remove it")
-    return True
+    return True, actual_digest, remote_dir
 
 
 def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None):
@@ -314,21 +352,30 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
             raise Failed(f"CMake option {d!r}: -DNAME=value only")
         if re.match(r"-DRADICAL_GC_(INCREMENTAL|TIME_SLICE_MS)[:=]", d):
             raise Failed(f"CMake option {d!r}: the GC mode is --gc-time-slice-ms (the pack's vita.gc_time_slice_ms)")
-    pkg_files, pkg_digest = package_files(package)
-    unity_list = unity_files(unity)
-    u_digest = unity_digest(unity)
-    unity_remote = f"{REMOTE}/unity-il2cpp-{u_digest[:16]}"
-    src_files = source_files()
-    src_digest = content_digest(src_files)
+    # Check local inputs before waiting for the remote lock; re-read inside the lock so edits during the wait are caught.
+    package_files(package)
+    unity_files(unity)
     game = f"{REMOTE}/game/{tid}"
+    label = f"radical.game-build={tid}"
+    name = f"radical-game-build-{tid.lower()}-{secrets.token_hex(4)}"
+    with remote_lock(host, f"game-{tid}"):
+        # Remove any container still running for an earlier holder of the lock (whose ssh was cut) before replacing
+        # src/ or pkg/, so it cannot read or write them during the sync.
+        ssh(host, f"docker ps -aq --filter label={shlex.quote(label)} | xargs -r docker rm -f >/dev/null")
+        unity_list = unity_files(unity)
+        _, u_digest, unity_remote = publish_unity(host, unity_list)
+        src_files = source_files()
+        _, src_digest = send(host, src_files, f"{game}/src")
+        pkg_files, pkg_digest = package_files(package)
+        send(host, pkg_files, f"{game}/pkg", pkg_digest, require_digest=True)
 
-    defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{tid}/pkg",
-            f"-DUNITY_IL2CPP=/w/{Path(unity_remote).name}", f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}",
-            f"-DRADICAL_OPT={eff['opt']}"] + gc_defs(eff) + list(extra)
-    cmake = " ".join(shlex.quote(d) for d in defs)
-    # A fresh CMake cache every time, so only the options given here count; Ninja still rebuilds only what changed (a
-    # changed command line counts). The artifacts go first, so a failed build can't hand back the last one's.
-    script = f"""set -e
+        defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{tid}/pkg",
+                f"-DUNITY_IL2CPP=/w/{Path(unity_remote).name}", f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}",
+                f"-DRADICAL_OPT={eff['opt']}"] + gc_defs(eff) + list(extra)
+        cmake = " ".join(shlex.quote(d) for d in defs)
+        # A fresh CMake cache every time, so only the options given here count; Ninja still rebuilds only what changed (a
+        # changed command line counts). The artifacts go first, so a failed build can't hand back the last one's.
+        script = f"""set -e
 cd /w/game/{tid}
 rm -f build/CMakeCache.txt build/radical_vita_game.vpk build/eboot.bin build/radical_vita_game build/size.txt \\
   build/radical_vita_game.map build.log cmake.log
@@ -338,18 +385,19 @@ arm-vita-eabi-size -A build/radical_vita_game > build/size.txt
 echo "warnings: $(grep -c 'warning:' build.log || true)"
 ls -la build/radical_vita_game.vpk build/eboot.bin
 """
-    label = f"radical.game-build={tid}"
-    name = f"radical-game-build-{tid.lower()}-{secrets.token_hex(4)}"
-    with remote_lock(host, f"game-{tid}"):
-        publish_unity(host, unity_list, unity_remote, u_digest)
-        send(host, src_files, f"{game}/src", src_digest)
-        send(host, pkg_files, f"{game}/pkg", pkg_digest)
         log(f"building {tid} on {host} ({IMAGE}; heap {eff['heap_mb']} MiB, {eff['opt']}, {gc_text(eff)})")
         t = time.time()
-        # A container still running for an earlier holder of the lock (whose ssh was cut) would write into this build.
-        r = subprocess.run(["ssh", host, f"docker ps -aq --filter label={label} | xargs -r docker rm -f >/dev/null; "
-                                         f"docker run --rm --name {name} --label {label} -v {REMOTE}:/w {IMAGE} "
-                                         f"bash -c {shlex.quote(script)}"])
+        r = None
+        try:
+            r = subprocess.run(["ssh", host, f"docker run --rm --name {shlex.quote(name)} --label {shlex.quote(label)} "
+                                             f"-v {REMOTE}:/w {IMAGE} bash -c {shlex.quote(script)}"])
+        finally:
+            if r is None or r.returncode != 0:
+                try:
+                    subprocess.run(["ssh", host, f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true"],
+                                   capture_output=True, timeout=30)
+                except Exception:
+                    pass
         out.mkdir(parents=True, exist_ok=True)
         fetched = []
         for remote, local in (("build/radical_vita_game.vpk", "radical_vita_game.vpk"),

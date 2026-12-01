@@ -466,6 +466,44 @@ class ContainerTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn('6 of 6 pages verified in 1 container', r.stdout)
 
+    def test_verify_trailing_bytes_reported_as_failure(self):
+        """If a container grows after open_pack_file's fstat, trailing bytes after the last page must fail verify_pack."""
+        import tempfile
+        bodies = [bytes([i]) * 1024 for i in range(2)]
+        box = b''.join(bodies)
+        data = pack7([(0, 1024, 1024, 0, 1024 * i, bodies[i]) for i in range(2)])
+        real = manifest.open_pack_file
+
+        class Growing:
+            def __init__(self, fh):
+                self.fh = fh
+
+            def read(self, n=-1):
+                chunk = self.fh.read(n)
+                return b'X' if n == 1 and chunk == b'' else chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.fh.close()
+
+        def growing(folder, name, size):
+            fh, why = real(folder, name, size)
+            return (Growing(fh) if fh else None), why
+
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'pages.bin').write_bytes(box)
+            manifest.open_pack_file = growing
+            try:
+                digests = {}
+                bad = manifest.verify_pack(d, data, None, digests)
+            finally:
+                manifest.open_pack_file = real
+            self.assertEqual(len(bad), 1)
+            self.assertIn('more than its 2048 bytes', bad[0][1])
+            self.assertEqual(digests, {})
+
     def test_probe_files(self):
         """radical#39's review, finding 2: the engine opens every container when it opens the pack, so the probe's
         staging lists them all, not only the one source 0's pages are in."""

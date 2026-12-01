@@ -168,6 +168,18 @@ class Driver(unittest.TestCase):
         self.assertIn("ERROR still names Store", text)
         self.assertFalse(dll.exists())
 
+    def test_forbid_case_insensitive(self):
+        """AssemblyRefs matches forbidden assembly names ignoring case (types, members, assembly refs)."""
+        for name in ("store", "STORE", "sToRe"):
+            with self.subTest(name=name):
+                rc, text = self.drive("refs", self.dir / "plain" / "Game.dll", name)
+                self.assertEqual(rc, 0, text)
+                self.assertIn(f"{name}: 1 members at 1 sites in 1 methods", text)
+                rc, text, dll = self.run_pass("Keep", "plain", "--forbid", name)
+                self.assertEqual(rc, 1, text)
+                self.assertIn(f"ERROR still names {name}", text)
+                self.assertFalse(dll.exists())
+
     def test_native_prefix(self):
         rc, text = self.drive("refs", self.dir / "native" / "Game.dll", "Nothing", "--native", "store_api")
         self.assertIn("1 other references", text)

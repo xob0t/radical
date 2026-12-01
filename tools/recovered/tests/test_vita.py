@@ -36,8 +36,8 @@ import vita_result  # noqa: E402
 from helpers import fresh  # noqa: E402
 
 TC = {"rewind": "r", "signatures": "s", "engine": "e", "cecil": "c", "driver": "d", "csc": "k",
-      "unitylinker": "u", "il2cpp": "i", "unity_libraries": "l", "player": "p", "libil2cpp": "x",
-      "radical_sources": "y"}
+      "unitylinker": "u", "linker_descriptors": "ld", "il2cpp": "i", "unity_libraries": "l", "player": "p",
+      "libil2cpp": "x", "radical_sources": "y"}
 
 
 class Chain(unittest.TestCase):
@@ -188,9 +188,175 @@ class VitaBuild(unittest.TestCase):
             (d / "il2cpp" / part).mkdir(parents=True)
             (d / "il2cpp" / part / "a.c").write_text("abc", encoding="utf-8")
         (d / "il2cpp" / "libil2cpp" / "il2cpp-api.h").write_text("x", encoding="utf-8")
-        first = vita.content_digest(vita.unity_files(d))
+        first = vita.unity_digest(d)
         (d / "il2cpp" / "libil2cpp" / "a.c").write_text("abd", encoding="utf-8")  # same name, same size
-        self.assertNotEqual(vita.content_digest(vita.unity_files(d)), first)
+        self.assertNotEqual(vita.unity_digest(d), first)
+
+    def test_stage_vpk_detects_libil2cpp_change_during_build(self):
+        """Finding 1: unity_digest is not memoized, so stage_vpk's post-build libil2cpp check actually fires."""
+        d = fresh("vita-vpk-libil2cpp-drift")
+        pd = d / "pack"
+        pd.mkdir()
+        manifest = {"format": 1, "name": "demo",
+                    "game": {"binary": "GameAssembly.dll", "metadata": "D_Data/il2cpp_data/Metadata/global-metadata.dat",
+                             "builds": [{"name": "v1", "binary": "a" * 64, "metadata": "b" * 64}]},
+                    "vita": {"title_id": "DEMO00001", "title": "Demo", "data": "ux0:radical-data/demo/Data",
+                             "platform": "WindowsPlayer"},
+                    "assemblies": [{"name": "Game"}]}
+        (pd / "game-pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        unity = d / "unity"
+        for part in vita.UNITY_PARTS:
+            (unity / "il2cpp" / part).mkdir(parents=True)
+            (unity / "il2cpp" / part / "a.c").write_text("abc", encoding="utf-8")
+        (unity / "il2cpp" / "libil2cpp" / "il2cpp-api.h").write_text("x", encoding="utf-8")
+        a = type("A", (), {"arch": "armv7", "config": "Release", "recovered": [], "game": None,
+                           "unity": str(unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
+                           "vita_opt": None, "vita_host": "green", "vita_jobs": 1})()
+        before_u = vita.unity_digest(unity)
+
+        def fake_build(pkg, u, out, **kw):
+            out = Path(out)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "radical_vita_game.vpk").write_bytes(b"vpk")
+            # Edit libil2cpp on disk during the build; return the digest that was actually built.
+            (unity / "il2cpp" / "libil2cpp" / "a.c").write_text("xyz", encoding="utf-8")
+            return {"radical_sources": "src", "libil2cpp": before_u, "heap_mb": 192, "opt": "-O2",
+                    "gc_time_slice_ms": 3}
+
+        with mock.patch.object(build, "WORK", d / "work"):
+            p = build.Paths(a, packs.load(pd))
+            with mock.patch.object(build, "check_chain", return_value="after"), \
+                    mock.patch.object(vita, "build", side_effect=fake_build), \
+                    mock.patch.object(vita, "source_files", return_value=[]), \
+                    mock.patch.object(vita, "content_digest", side_effect=lambda files: "src" if not files else vita.tar_and_digest(files)[1]), \
+                    self.assertRaises(SystemExit) as e:
+                build.stage_vpk(p, a)
+        self.assertIn("libil2cpp changed during the build", str(e.exception))
+        self.assertFalse(p.vpk.exists())
+
+    def test_send_stamps_exact_tar_digest(self):
+        """Finding 1: send() stamps .sha256 with the digest of the exact bytes put into the tar."""
+        import io
+        import tarfile
+        d = fresh("vita-send-tar")
+        f = d / "a.txt"
+        f.write_bytes(b"state-A")
+        files = [(f, "a.txt")]
+        sent = {}
+
+        def fake_ssh(host, cmd, stdin=None, **kw):
+            if "cat " in cmd:
+                # Mutate the file after the initial remote check, before tar_and_digest reads it.
+                f.write_bytes(b"state-B")
+                return ""
+            sent["cmd"] = cmd
+            sent["stdin"] = stdin
+            return ""
+
+        with mock.patch.object(vita, "ssh", side_effect=fake_ssh):
+            uploaded, digest = vita.send("green", files, "/opt/vita3k/radical/game/DEMO00001/src")
+        self.assertTrue(uploaded)
+        with tarfile.open(fileobj=io.BytesIO(sent["stdin"]), mode="r:gz") as tf:
+            archived = tf.extractfile("a.txt").read()
+        self.assertEqual(archived, b"state-B")
+        want_b = vita.content_digest(files)
+        self.assertEqual(digest, want_b)
+        self.assertIn(f"echo {want_b} >", sent["cmd"])
+
+    def test_build_hashes_inside_lock_and_cleans_orphans_first(self):
+        """Findings 1 & 2: inside remote_lock, orphan containers are removed before sync, files are read inside the
+        lock, and an abnormal exit removes this build's container."""
+        d = fresh("vita-lock-order")
+        src_file = d / "src.cpp"
+        src_file.write_bytes(b"before-lock")
+        unity = d / "unity"
+        for part in vita.UNITY_PARTS:
+            (unity / "il2cpp" / part).mkdir(parents=True)
+            (unity / "il2cpp" / part / "a.c").write_text("u1", encoding="utf-8")
+        (unity / "il2cpp" / "libil2cpp" / "il2cpp-api.h").write_text("x", encoding="utf-8")
+        events = []
+
+        @contextlib.contextmanager
+        def lock_that_edits(*args, **kw):
+            # Simulate an edit made while waiting for the remote lock.
+            src_file.write_bytes(b"inside-lock")
+            events.append("locked")
+            yield
+
+        def fake_ssh(host, cmd, stdin=None, **kw):
+            if "docker ps -aq --filter label=" in cmd:
+                events.append("clean-orphans")
+                return ""
+            if "cat " in cmd:
+                return ""
+            events.append("ssh-upload")
+            return ""
+
+        run_cmds = []
+
+        def fake_run(cmd, **kw):
+            run_cmds.append(cmd[-1])
+            if "docker run" in cmd[-1]:
+                events.append("docker-run")
+                raise KeyboardInterrupt("ctrl-c")
+            if "docker rm -f" in cmd[-1]:
+                events.append("cleanup-on-abort")
+            return type("R", (), {"returncode": 0})()
+
+        with mock.patch.object(vita, "title_id", return_value="DEMO00001"), \
+                mock.patch.object(vita, "package_files", return_value=([], "p")), \
+                mock.patch.object(vita, "source_files", return_value=[(src_file, "src.cpp")]), \
+                mock.patch.object(vita, "remote_lock", lock_that_edits), \
+                mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
+                mock.patch.object(vita, "publish_unity", side_effect=lambda h, fl: (events.append("publish-unity"), (False, "u" * 64, "/opt/vita3k/radical/unity-il2cpp-" + "u" * 16))[1]), \
+                mock.patch.object(vita, "send", side_effect=lambda h, fl, rd, *a, **k: (events.append(f"send:{Path(rd).name}"), (False, vita.content_digest(fl)))[1]), \
+                mock.patch.object(vita.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(KeyboardInterrupt):
+                vita.build(d / "pkg", unity, d / "out")
+        self.assertEqual(events[:5], ["locked", "clean-orphans", "publish-unity", "send:src", "send:pkg"])
+        self.assertIn("cleanup-on-abort", events)
+        self.assertTrue(any("docker rm -f radical-game-build-demo00001-" in c for c in run_cmds))
+
+    def test_source_files_excludes_docs_and_tools(self):
+        """Finding 10d: source_files() includes only what the Vita VPK build compiles, not docs/ or tools/."""
+        names = [name for _, name in vita.source_files()]
+        self.assertIn("CMakeLists.txt", names)
+        self.assertTrue(any(n.startswith("runtime/") for n in names))
+        self.assertTrue(any(n.startswith("hosts/vita/") for n in names))
+        self.assertTrue(any(n.startswith("il2cpp-vita/") for n in names))
+        for forbidden in ("docs/", "tools/", "tests/", "hosts/pc/"):
+            self.assertFalse(any(n.startswith(forbidden) for n in names), forbidden)
+
+    def test_il2cpp_cmake_splits_radical_opt(self):
+        """Finding 3: multi-flag RADICAL_OPT is split into separate compiler arguments via separate_arguments."""
+        import shutil
+        import subprocess
+        if not shutil.which("cmake"):
+            self.skipTest("no cmake on PATH")
+        d = fresh("vita-opt-cmake")
+        il2cpp_cmake = (Path(__file__).resolve().parents[3] / "il2cpp-vita" / "il2cpp.cmake").as_posix()
+        unity = d / "unity_il2cpp"
+        (unity / "libil2cpp").mkdir(parents=True)
+        (unity / "external" / "zlib").mkdir(parents=True)
+        (unity / "external" / "xxHash").mkdir(parents=True)
+        (unity / "external" / "xxHash" / "xxhash.c").write_text("int x;\n", encoding="utf-8")
+        (d / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\n"
+            "project(opt_test C CXX)\n"
+            f'include("{il2cpp_cmake}")\n'
+            'list(GET RADICAL_IL2CPP_FLAGS 0 _f0)\n'
+            'list(GET RADICAL_IL2CPP_FLAGS 1 _f1)\n'
+            'list(GET RADICAL_IL2CPP_FLAGS 2 _f2)\n'
+            'message(STATUS "SPLIT_OPT=${_f0}|${_f1}|${_f2}")\n',
+            encoding="utf-8",
+        )
+        r = subprocess.run(
+            ["cmake", "-S", str(d), "-B", str(d / "b"), "-G", "Ninja",
+             f"-DUNITY_IL2CPP={unity.as_posix()}", "-DRADICAL_OPT=-O2 -fno-inline -fomit-frame-pointer"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SPLIT_OPT=-O2|-fno-inline|-fomit-frame-pointer", r.stdout)
 
     def test_settings_explicit(self):
         self.assertEqual(vita.settings(), {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3})
@@ -213,10 +379,11 @@ class VitaBuild(unittest.TestCase):
         with mock.patch.object(vita, "title_id", return_value="DEMO00001"), \
                 mock.patch.object(vita, "package_files", return_value=([], "p")), \
                 mock.patch.object(vita, "unity_files", return_value=[]), \
-                mock.patch.object(vita, "unity_digest", return_value="u" * 64), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
                 mock.patch.object(vita, "remote_lock", lambda *a, **k: contextlib.nullcontext()), \
-                mock.patch.object(vita, "publish_unity"), mock.patch.object(vita, "send"), \
+                mock.patch.object(vita, "ssh", return_value=""), \
+                mock.patch.object(vita, "publish_unity", return_value=(False, "u" * 64, "/opt/vita3k/radical/unity-il2cpp-" + "u" * 16)), \
+                mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita.subprocess, "run", run):
             with self.assertRaises(vita.Failed):
                 vita.build(pkg, "unity", pkg.parent / "out")
