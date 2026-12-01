@@ -518,7 +518,7 @@ void Baselib_Memory_SetPageStateEx(void* addressOfFirstPage, uint64_t pageSize, 
 {
     if (!addressOfFirstPage || pageCount == 0)
         return;
-    char* first = (char*)addressOfFirstPage;
+    const uintptr_t first = reinterpret_cast<uintptr_t>(addressOfFirstPage);
     uint64_t bytes;
     bool covered = false, sizeMatches = false;
     if (!__builtin_mul_overflow(pageSize, pageCount, &bytes))
@@ -526,12 +526,17 @@ void Baselib_Memory_SetPageStateEx(void* addressOfFirstPage, uint64_t pageSize, 
         pthread_mutex_lock(&s_PageLock);
         for (PageAllocationRecord* r = s_PageAllocations; r; r = r->next)
         {
-            uint64_t size = r->pageSize * r->pageCount;
-            if (first >= r->ptr && (uint64_t)(first - r->ptr) + bytes <= size)
+            const uintptr_t base = reinterpret_cast<uintptr_t>(r->ptr);
+            const uint64_t size = r->pageSize * r->pageCount;
+            if (first >= base)
             {
-                covered = true;
-                sizeMatches = r->pageSize == pageSize && ((uint64_t)(first - r->ptr) % pageSize) == 0;
-                break;
+                const uint64_t offset = static_cast<uint64_t>(first - base);
+                if (offset <= size && bytes <= size - offset)
+                {
+                    covered = true;
+                    sizeMatches = r->pageSize == pageSize && (offset % pageSize) == 0;
+                    break;
+                }
             }
         }
         pthread_mutex_unlock(&s_PageLock);

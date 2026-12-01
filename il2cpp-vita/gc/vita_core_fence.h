@@ -42,6 +42,7 @@ typedef struct RadicalFenceCore {
 
 static RadicalFenceCore radical_fence[RADICAL_FENCE_CORES] __attribute__((aligned(32)));
 static SceUID radical_fence_done = -1;
+static int radical_fence_ready = 0;
 
 int sceKernelGetCpuId(void);
 
@@ -59,33 +60,69 @@ static int radical_fence_helper(SceSize args, void *argp)
     }
 }
 
-/* Creates the helpers. 0, or the kernel's error code. */
+/* Creates the helpers. 0, or the kernel's error code. On partial failure, cleans up every object
+ * created so a later retry starts cleanly instead of falsely reporting success. */
 static int radical_fence_init(void)
 {
-    int c, r;
-    if (radical_fence_done >= 0)
+    int c, j, r;
+    if (radical_fence_ready)
         return 0;
+    for (c = 0; c < RADICAL_FENCE_CORES; c++) {
+        radical_fence[c].seen = 0;
+        radical_fence[c].asked = 0;
+        radical_fence[c].go = -1;
+        radical_fence[c].thread = -1;
+        radical_fence[c].cpu = -1;
+    }
     r = sceKernelCreateSema("radical_fence_done", 0, 0, RADICAL_FENCE_CORES, NULL);
     if (r < 0)
         return r;
     radical_fence_done = r;
     for (c = 0; c < RADICAL_FENCE_CORES; c++) {
         RadicalFenceCore *f = &radical_fence[c];
-        f->cpu = -1;
         r = sceKernelCreateSema("radical_fence_go", 0, 0, 1, NULL);
         if (r < 0)
-            return r;
+            goto fail;
         f->go = r;
         r = RADICAL_FENCE_CREATE_THREAD("radical_fence", radical_fence_helper, RADICAL_FENCE_PRIORITY, 0x4000, 0,
                                         SCE_KERNEL_CPU_MASK_USER_0 << c, NULL);
         if (r < 0)
-            return r;
+            goto fail;
         f->thread = r;
         r = sceKernelStartThread(f->thread, sizeof(c), &c);
         if (r < 0)
-            return r;
+            goto fail;
     }
+    radical_fence_ready = 1;
     return 0;
+
+fail:
+    if (radical_fence[c].thread >= 0) {
+        sceKernelDeleteThread(radical_fence[c].thread);
+        radical_fence[c].thread = -1;
+    }
+    if (radical_fence[c].go >= 0) {
+        sceKernelDeleteSema(radical_fence[c].go);
+        radical_fence[c].go = -1;
+    }
+    for (j = 0; j < c; j++) {
+        /* Deleting `go` wakes the helper with an error so it returns cleanly. */
+        if (radical_fence[j].go >= 0) {
+            sceKernelDeleteSema(radical_fence[j].go);
+            radical_fence[j].go = -1;
+        }
+        if (radical_fence[j].thread >= 0) {
+            sceKernelWaitThreadEnd(radical_fence[j].thread, NULL, NULL);
+            sceKernelDeleteThread(radical_fence[j].thread);
+            radical_fence[j].thread = -1;
+        }
+        radical_fence[j].cpu = -1;
+    }
+    if (radical_fence_done >= 0) {
+        sceKernelDeleteSema(radical_fence_done);
+        radical_fence_done = -1;
+    }
+    return r;
 }
 
 /* The release on every user core and the acquire here. 0, or the kernel's error code (a negative value) if a
@@ -94,6 +131,8 @@ static int radical_fence_cores(SceUInt timeout_us)
 {
     int c, r;
     SceUInt timeout = timeout_us;
+    if (!radical_fence_ready)
+        return (int)0x80028001;  /* SCE_KERNEL_ERROR_INVALID_ARGUMENT */
     for (c = 0; c < RADICAL_FENCE_CORES; c++) {
         radical_fence[c].asked++;
         r = sceKernelSignalSema(radical_fence[c].go, 1);

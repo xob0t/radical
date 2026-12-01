@@ -24,11 +24,14 @@ struct Counter {
     uint64_t frame_serial = 0, frame_calls = 0, frame_total_ns = 0, frame_self_ns = 0;
 };
 
-// Whether RADICAL_PROFILE was 1 at the first call (read once).
+// Whether RADICAL_PROFILE is 1. Before set_main_thread() runs this reads the environment directly
+// (so early calls before a host's setenv loop don't latch false); set_main_thread() latches the
+// value for the rest of the run so hot-path checks are a single atomic load.
 bool enabled();
-// Records the calling thread as the main thread (the hosts' game thread, before the engine
-// starts). Always records the main thread id (for on_main() / UnityEngine.Object::CurrentThreadIsMainThread);
-// when RADICAL_PROFILE=1, scopes on this thread are timed from here.
+// Records the calling thread as the main thread (the hosts' game thread, before the engine starts)
+// and latches RADICAL_PROFILE / RADICAL_PROFILE_SLOW_MS. Always records the main thread id (for
+// on_main() / UnityEngine.Object::CurrentThreadIsMainThread and Excluded / excluding()); when
+// RADICAL_PROFILE=1, scopes on this thread are timed from here. Scopes on other threads aren't timed.
 void set_main_thread();
 // True if set_main_thread() has been called and the calling thread is that main thread.
 bool on_main();
@@ -67,7 +70,8 @@ public:
     Excluded& operator=(const Excluded&) = delete;
 
 private:
-    uint64_t start_ns_;
+    uint64_t start_ns_ = 0;
+    bool active_ = false;
 };
 // Whether an Excluded scope is open (on the main thread).
 bool excluding();

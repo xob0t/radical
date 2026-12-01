@@ -279,7 +279,7 @@ GXM init after `main`, the GXM device with the compiler loaded, took 1.12 s on t
 ## Risks and blockers
 
 - **Full collections are slow on the console**: 12.9 ms per MB of live data ("On a console"). A game's live heap decides whether the non-incremental mode is usable; the incremental mode kept the worst single allocation at 22 ms in the churn test, and a game's VPK builds it by default ([vita-game.md](vita-game.md), "The GC").
-- **Cross-core visibility after a suspend** is unproven in isolation. The collector may run on another core than the thread it stops, and every store that thread made has to be visible before its stack and objects are scanned. 7 console runs of gate 1, about 4,000 suspensions each in the incremental runs, found no lost object (the graph checks, the second-mutator and stress checks all passed), but no test targets it alone.
+- **Cross-core visibility after a suspend** was tested in isolation (`order` in `vmprobe`: 600,000 rounds x 2 runs across all six ordered core pairs, 0 stale reads), and the collector runs its own per-core `dmb ish` barrier after every stop (`vita_core_fence.h`, ~0.11 ms per stop; "Memory ordering across cores" above) rather than relying on the kernel's suspend path.
 - **The GC heap only grows**, and Boehm's defaults let it reach about 2x the live data; a game needs a cap. Returning memory (`USE_MUNMAP` with memory-block unmapping) is possible but not done.
 - **Allocation goes through the GC lock** (a spin lock). Boehm's `THREAD_LOCAL_ALLOC` would take it off the fast path; Unity doesn't enable it, and we haven't tried it.
 - **TLS is pthread-embedded's** (a list walk per lookup), which libil2cpp's thread lookups use. A faster `ThreadLocalValue` on the kernel's TLS slots (`sceKernelGetTLSAddr`) is a likely win.
@@ -288,17 +288,15 @@ GXM init after `main`, the GXM device with the compiler loaded, took 1.12 s on t
 
 ## What only a console can show
 
-Vita3K implements these kernel calls itself, so passing on it says nothing about the following. The console runs of 2026-11-30 answered most of them ("On a console"):
+Vita3K implements these kernel calls itself, so passing on it says nothing about the following. The console runs of 2026-11-30 answered all of them ("On a console"):
 - **Permissions.** VM threads need a safe eboot; an UNSAFE one gets 0x8002000E.
 - **The register blocks.** Read with libkernel's `sceKernelGetThreadContextForVM`, at the sizes taken from Vita3K's implementation; the syscall form fails with 0x80022005.
 - **Register coherence for a thread asleep in a kernel wait.** A thread suspended in `sceKernelWaitSema` reads back its own r4–r11, d8–d15 and sp. LwMutex waits and delays weren't probed separately.
-- **Cross-core visibility after a suspend.** Not tested on its own (Risks, above).
+- **Cross-core visibility after a suspend.** Measured across all six ordered core pairs (`order` in `vmprobe`: 1,200,000 rounds total, 0 stale reads), and backed by the collector's own per-core fence (`vita_core_fence.h`, ~0.11 ms per stop; "Memory ordering across cores" above).
 - **Latency and timings.** A suspend takes about 16 µs and a context read 13 µs; with four allocating threads a whole stop took at most 0.5 ms. The GC, exception and allocation timings are in "On a console".
 
 ## Next
 
-1. Stage a game's data on the console (2.3 GB for T2D) and run the engine probes with it, for the game's shader compile and cached load times; then a game run.
-2. Update green's Vita3K image when no session needs it (it is the 2026-11-20 build, before Vita3K's ForVM and wait fixes of 2026-11-24..26), and rerun.
-3. The same pipeline for a game's recovered IL: its code size with `-O2`/`-Os` per assembly, its live heap, a GC heap cap, and which GC mode it needs on the console.
-4. A faster TLS and Boehm thread-local allocation, measured on the console.
-5. A test aimed at cross-core visibility after a suspend.
+1. Update green's Vita3K image when no session needs it (it is the 2026-11-20 build, before Vita3K's ForVM and wait fixes of 2026-11-24..26), and rerun.
+2. Per-assembly `-O2`/`-Os` tuning and a GC heap cap for game VPKs (T2D's recovered IL, texture pack, audio and incremental GC are now running on the console; see [vita-game.md](vita-game.md)).
+3. A faster TLS and Boehm thread-local allocation, measured on the console.

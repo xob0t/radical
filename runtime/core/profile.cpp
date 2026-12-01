@@ -22,6 +22,8 @@ std::mutex g_names;  // counter() by name
 // thread-local storage. Scopes on other threads time nothing.
 std::thread::id g_main;
 std::atomic<bool> g_main_set{false};
+std::atomic<bool> g_enabled{false};
+std::atomic<double> g_slow_ms{50.0};
 Scope* g_top = nullptr;      // the innermost timed scope on that thread
 uint64_t g_covered_ns = 0;   // the outermost scopes' time on it
 double g_started_ms = -1;    // the process's age when the main thread was set
@@ -30,13 +32,24 @@ uint64_t g_frame_serial = 1;
 std::vector<Counter*> g_frame_counters;
 uint64_t g_frame_covered_ns = 0;
 int g_slow_frames_logged = 0;
-// Excluded scopes: how many are open, their time in all (for the scopes' shares), and since the frame began.
+// Excluded scopes (main thread only): how many are open, their time in all (for the scopes' shares), and since the frame began.
 std::atomic<int> g_excluding{0};
 uint64_t g_excluded_ns = 0;
 uint64_t g_excluded_open_ns = 0;  // when the outermost open Excluded scope began
 uint64_t g_frame_excluded_ns = 0;
 
 uint64_t now_ns() { return uint64_t(platform::now() * 1e9); }
+
+bool read_env_enabled() {
+    const char* v = std::getenv("RADICAL_PROFILE");
+    return v && std::strcmp(v, "1") == 0;
+}
+
+double read_env_slow_ms() {
+    const char* v = std::getenv("RADICAL_PROFILE_SLOW_MS");
+    const double ms = v ? std::atof(v) : 0.0;
+    return ms > 0 ? ms : 50.0;
+}
 
 }  // namespace
 
@@ -50,20 +63,21 @@ Counter::Counter(const char* n) : name(n) {
 }
 
 bool enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("RADICAL_PROFILE");
-        return v && std::strcmp(v, "1") == 0;
-    }();
-    return on;
+    if (g_main_set.load(std::memory_order_acquire)) return g_enabled.load(std::memory_order_relaxed);
+    return read_env_enabled();
 }
 
 void set_main_thread() {
+    const bool on = read_env_enabled();
     g_main = std::this_thread::get_id();
-    g_main_set.store(true, std::memory_order_release);
-    if (!enabled()) return;
     g_started_ms = platform::process_age_ms();
-    RLOG("profile", "on (RADICAL_PROFILE=1): this thread's icalls, asset loads and engine phases are timed from here, "
-         "%.0f ms after the process started", g_started_ms);
+    g_enabled.store(on, std::memory_order_relaxed);
+    g_slow_ms.store(read_env_slow_ms(), std::memory_order_relaxed);
+    g_main_set.store(true, std::memory_order_release);
+    if (on) {
+        RLOG("profile", "on (RADICAL_PROFILE=1): this thread's icalls, asset loads and engine phases are timed from here, "
+             "%.0f ms after the process started", g_started_ms);
+    }
 }
 
 Counter* counter(const char* name) {
@@ -114,18 +128,25 @@ Scope::~Scope() {
     }
 }
 
-Excluded::Excluded() : start_ns_(now_ns()) {
+Excluded::Excluded() {
+    if (g_main_set.load(std::memory_order_acquire) && !on_main()) return;
+    active_ = true;
+    start_ns_ = now_ns();
     if (g_excluding.fetch_add(1, std::memory_order_relaxed) == 0) g_excluded_open_ns = start_ns_;
 }
 
 Excluded::~Excluded() {
+    if (!active_) return;
     if (g_excluding.fetch_sub(1, std::memory_order_relaxed) != 1) return;  // nested: the outermost counts
     const uint64_t dt = now_ns() - start_ns_;
     g_excluded_ns += dt;
     g_frame_excluded_ns += dt;
 }
 
-bool excluding() { return g_excluding.load(std::memory_order_relaxed) > 0; }
+bool excluding() {
+    if (g_main_set.load(std::memory_order_acquire) && !on_main()) return false;
+    return g_excluding.load(std::memory_order_relaxed) > 0;
+}
 
 double frame_excluded_seconds() { return double(g_frame_excluded_ns) * 1e-9; }
 
@@ -137,12 +158,8 @@ void frame_begin() {
 }
 
 double frame_end(int frame, double work_ms, int top) {
-    if (!enabled() || !g_main_set.load() || !on_main()) return 0;
-    static const double slow_ms = [] {
-        const char* v = std::getenv("RADICAL_PROFILE_SLOW_MS");
-        const double ms = v ? std::atof(v) : 0.0;
-        return ms > 0 ? ms : 50.0;
-    }();
+    if (!enabled() || !on_main()) return 0;
+    const double slow_ms = g_slow_ms.load(std::memory_order_relaxed);
     // Frame 0 (start-up, and the scopes before it) is in the "frame 0 end" profile.
     if (frame > 0 && work_ms >= slow_ms && g_slow_frames_logged < 200) {
         g_slow_frames_logged++;

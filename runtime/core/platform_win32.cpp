@@ -2,6 +2,7 @@
 #include "core/platform.h"
 
 #include "core/language.h"
+#include "core/platform_win32_dir.h"
 
 #include <windows.h>
 #include <psapi.h>
@@ -17,15 +18,22 @@ namespace radical::platform {
 namespace {
 
 struct Clock {
-    LARGE_INTEGER freq, start;
-    HANDLE timer = nullptr;
+    LARGE_INTEGER freq{}, start{};
+    double initial_age_ms = 0.0;
+    bool has_age = false;
     Clock() {
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&start);
-        timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (!timer) {
-            timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
-            timeBeginPeriod(1);
+        // Anchor process_age_ms() once at init; subsequent calls advance purely on QPC (monotonic),
+        // so wall-clock steps can never cause negative jumps or unsigned underflow.
+        FILETIME created, exited, kernel, user, sys_now;
+        if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+            GetSystemTimePreciseAsFileTime(&sys_now);
+            auto ticks = [](const FILETIME& f) { return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+            const uint64_t t_now = ticks(sys_now);
+            const uint64_t t_created = ticks(created);
+            initial_age_ms = t_now >= t_created ? double(t_now - t_created) / 1e4 : 0.0;
+            has_age = true;
         }
     }
 };
@@ -33,6 +41,30 @@ struct Clock {
 Clock& clock() {
     static Clock c;
     return c;
+}
+
+struct ThreadTimer {
+    HANDLE handle = nullptr;
+    bool raised_period = false;
+    ThreadTimer() {
+        handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!handle) {
+            handle = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+            if (handle) {
+                timeBeginPeriod(1);
+                raised_period = true;
+            }
+        }
+    }
+    ~ThreadTimer() {
+        if (raised_period) timeEndPeriod(1);
+        if (handle) CloseHandle(handle);
+    }
+};
+
+HANDLE thread_timer() {
+    thread_local ThreadTimer t;
+    return t.handle;
 }
 
 DWORD g_memory_error = 0;
@@ -47,26 +79,25 @@ double now() {
 }
 
 double process_age_ms() {
-    FILETIME created, exited, kernel, user, now;
-    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return -1;
-    GetSystemTimePreciseAsFileTime(&now);
-    auto ticks = [](const FILETIME& f) { return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
-    return double(ticks(now) - ticks(created)) / 1e4;
+    Clock& c = clock();
+    if (!c.has_age) return -1;
+    return c.initial_age_ms + now() * 1000.0;
 }
 
 void sleep_until(double deadline) {
-    Clock& c = clock();
+    HANDLE timer = thread_timer();
     for (;;) {
         double left = deadline - now();
         if (left <= 0) return;
         if (left > 0.0015) {
             // Waitable timer to ~0.5 ms before, then spin: Sleep alone overshoots by a tick.
             double coarse = left - 0.001;
-            if (c.timer) {
+            if (coarse > 1.0) coarse = 1.0;
+            if (timer) {
                 LARGE_INTEGER due;
                 due.QuadPart = -LONGLONG(coarse * 1e7);  // relative, 100 ns units
-                if (SetWaitableTimer(c.timer, &due, 0, nullptr, nullptr, FALSE)) {
-                    WaitForSingleObject(c.timer, INFINITE);
+                if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                    WaitForSingleObject(timer, INFINITE);
                     continue;
                 }
             }
@@ -102,11 +133,7 @@ std::string process_memory_error() {
     return buf;
 }
 
-bool make_dir(const std::string& path) {
-    if (CreateDirectoryA(path.c_str(), nullptr)) return true;
-    DWORD a = GetFileAttributesA(path.c_str());
-    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
-}
+bool make_dir(const std::string& path) { return detail::make_dir_utf8(path); }
 
 void display_modes(std::vector<DisplayMode>& modes, DisplayMode& current) {
     DEVMODEW dm = {};

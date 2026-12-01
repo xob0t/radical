@@ -65,7 +65,8 @@ int sceKernelGetThreadContextForVM(SceUID thid, RadicalVmCpuRegs *cpu, RadicalVm
 #define RADICAL_SUSPENDED_SLOT 79
 #define RADICAL_STACK_LO_SLOT 80
 #define RADICAL_STACK_HI_SLOT 81
-#define RADICAL_SLOTS 82
+#define RADICAL_STACK_UID_SLOT 82
+#define RADICAL_SLOTS 83
 GC_STATIC_ASSERT_RADICAL_SLOTS_FIT(RADICAL_SLOTS);
 
 /* Stopping is retried this many times (resuming everything in between) before the collector aborts. */
@@ -162,30 +163,29 @@ static SceUID radical_thread_uid(pthread_t id)
     return *(volatile SceUID *)(uintptr_t)id;
 }
 
-/* The calling thread's stack block, from the kernel's thread info. */
-static GC_bool radical_thread_stack(SceUID uid, word *lo, word *hi)
+/* The thread's stack block, from the kernel's thread info. Returns 0 or the kernel's error code. */
+static int radical_thread_stack(SceUID uid, word *lo, word *hi)
 {
     SceKernelThreadInfo info;
+    int r;
     memset(&info, 0, sizeof(info));
     info.size = sizeof(info);
-    if (sceKernelGetThreadInfo(uid, &info) < 0)
-        return FALSE;
+    r = sceKernelGetThreadInfo(uid, &info);
+    if (r < 0)
+        return r;
     *lo = (word)info.stack;
     *hi = (word)info.stack + info.stackSize;
-    return TRUE;
-}
-
-static GC_bool radical_current_stack(word *lo, word *hi)
-{
-    return radical_thread_stack(sceKernelGetThreadId(), lo, hi);
+    return 0;
 }
 
 /* Records the calling thread's stack bounds in its GC_Thread_Rep. Called with the allocation lock held. */
 static void radical_record_stack(GC_thread t)
 {
     word *w = RADICAL_REG_WORDS(t);
-    if (!radical_current_stack(&w[RADICAL_STACK_LO_SLOT], &w[RADICAL_STACK_HI_SLOT]))
+    SceUID self = sceKernelGetThreadId();
+    if (radical_thread_stack(self, &w[RADICAL_STACK_LO_SLOT], &w[RADICAL_STACK_HI_SLOT]) < 0)
         ABORT("vita_platform: sceKernelGetThreadInfo failed for a registering thread");
+    w[RADICAL_STACK_UID_SLOT] = (word)self;
 }
 
 GC_INNER void GC_stop_init(void)
@@ -302,15 +302,23 @@ static GC_bool radical_stop_all(int *suspended)
                 return FALSE;
             }
             sp = regs.reg[13];
-            /* A thread that __real_GC_register_my_thread has entered into the table but whose wrap hasn't recorded
-             * its bounds yet: the wrap needs the allocation lock, which this collection holds through every retry,
-             * so it never would. Its stack is the kernel's, read here for its uid. */
-            if (w[RADICAL_STACK_HI_SLOT] == 0 &&
-                !radical_thread_stack(uid, &w[RADICAL_STACK_LO_SLOT], &w[RADICAL_STACK_HI_SLOT])) {
-                radical_fail_what = "sceKernelGetThreadInfo (the stack of a thread still registering)";
-                radical_fail_uid = uid;
-                radical_fail_code = 0;
-                return FALSE;
+            /* Refresh the cached stack bounds when they haven't been recorded yet (the thread is between
+             * __real_GC_register_my_thread and our wrap, which can't acquire the allocation lock while we hold it),
+             * when a FINISHED GC_Thread_Rep was reused in place (pthread_support.c:GC_register_my_thread does not
+             * zero stop_info.registers), or when sp falls outside the cached bounds. */
+            if (w[RADICAL_STACK_HI_SLOT] == 0 || w[RADICAL_STACK_UID_SLOT] != (word)uid ||
+                sp < w[RADICAL_STACK_LO_SLOT] || sp > w[RADICAL_STACK_HI_SLOT]) {
+                word lo = 0, hi = 0;
+                int sr = radical_thread_stack(uid, &lo, &hi);
+                if (sr < 0) {
+                    radical_fail_what = "sceKernelGetThreadInfo (thread stack bounds)";
+                    radical_fail_uid = uid;
+                    radical_fail_code = sr;
+                    return FALSE;
+                }
+                w[RADICAL_STACK_LO_SLOT] = lo;
+                w[RADICAL_STACK_HI_SLOT] = hi;
+                w[RADICAL_STACK_UID_SLOT] = (word)uid;
             }
             if (w[RADICAL_STACK_HI_SLOT] == 0 || sp < w[RADICAL_STACK_LO_SLOT] || sp > w[RADICAL_STACK_HI_SLOT]) {
                 radical_fail_what = "the thread's sp is outside the stack it registered with";
@@ -393,12 +401,13 @@ static void radical_prof_lap(unsigned *field)
     radical_prof_t = now;
 }
 
-/* Mode 2: marks from everything pushed so far, so the phase that pushed it is charged with its marking. */
+/* Mode 2: marks from everything pushed so far, so the phase that pushed it is charged with its marking.
+ * Stops on mark stack overflow (MS_INVALID) so GC_mark_some_inner grows the mark stack and recovers cleanly. */
 static void radical_prof_drain(void)
 {
     if (radical_prof_mode < 2)
         return;
-    while ((word)GC_mark_stack_top >= (word)GC_mark_stack) {
+    while ((word)GC_mark_stack_top >= (word)GC_mark_stack && GC_mark_state != MS_INVALID) {
         MARK_FROM_MARK_STACK();
     }
 }
@@ -656,17 +665,26 @@ GC_API int GC_CALL GC_get_stack_base(struct GC_stack_base *sb)
  * Small requests (the GC's own tables, heap growth below a chunk) are carved from 4 MB blocks; a request of a chunk
  * or more gets a block of its own, so the current chunk's tail stays in use. */
 
-#define RADICAL_ARENA_CHUNK (4u << 20)
-static char *radical_arena_next, *radical_arena_end;
+#include "vita_mem_arena.h"
+static RadicalMemArena radical_arena;
 static unsigned long radical_arena_blocks;
 static unsigned long long radical_arena_bytes;
 
-static void *radical_alloc_block(size_t size)
+static void *radical_alloc_block(size_t size, void *ctx)
 {
     void *base = NULL;
-    SceUID uid = sceKernelAllocMemBlock("radical_gc", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, NULL);
-    if (uid < 0 || sceKernelGetMemBlockBase(uid, &base) < 0) {
+    int r;
+    SceUID uid;
+    (void)ctx;
+    uid = sceKernelAllocMemBlock("radical_gc", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, NULL);
+    if (uid < 0) {
         sceClibPrintf("vita_platform: GC heap block of %u bytes failed: 0x%08X\n", (unsigned)size, uid);
+        return NULL;
+    }
+    r = sceKernelGetMemBlockBase(uid, &base);
+    if (r < 0) {
+        sceClibPrintf("vita_platform: sceKernelGetMemBlockBase for %u bytes failed: 0x%08X\n", (unsigned)size, r);
+        sceKernelFreeMemBlock(uid);
         return NULL;
     }
     radical_arena_blocks++;
@@ -676,23 +694,10 @@ static void *radical_alloc_block(size_t size)
 
 void *platform_get_mem(size_t bytes)
 {
-    char *p;
-    bytes = (bytes + 4095u) & ~(size_t)4095u;
-    if (bytes >= RADICAL_ARENA_CHUNK) {
-        p = (char *)radical_alloc_block(bytes);
-    } else {
-        if ((size_t)(radical_arena_end - radical_arena_next) < bytes) {
-            char *base = (char *)radical_alloc_block(RADICAL_ARENA_CHUNK);
-            if (!base)
-                return NULL;
-            radical_arena_next = base;
-            radical_arena_end = base + RADICAL_ARENA_CHUNK;
-        }
-        p = radical_arena_next;
-        radical_arena_next += bytes;
-    }
+    size_t rounded = 0;
+    void *p = radical_arena_alloc(&radical_arena, bytes, radical_alloc_block, NULL, &rounded);
     if (p)
-        memset(p, 0, bytes);
+        memset(p, 0, rounded);
     return p;
 }
 
