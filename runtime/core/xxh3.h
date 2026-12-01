@@ -10,6 +10,20 @@
 
 namespace radical {
 
+class Xxh3_128 {
+public:
+    Xxh3_128();
+    ~Xxh3_128();
+    Xxh3_128(const Xxh3_128&) = delete;
+    Xxh3_128& operator=(const Xxh3_128&) = delete;
+    bool ok() const { return state_ != nullptr; }
+    void update(const void* data, size_t size);
+    void finish(uint8_t out[16]);
+
+private:
+    void* state_ = nullptr;
+};
+
 void xxh3_128(const void* data, size_t size, uint8_t out[16]);
 // The instruction set xxHash's XXH3 was compiled for here: "scalar", "SSE2", "AVX2", "NEON", ...
 const char* xxh3_vector();

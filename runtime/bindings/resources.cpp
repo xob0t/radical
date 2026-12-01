@@ -264,11 +264,14 @@ RADICAL_ICALL("UnityEngine.TextAsset::get_bytes_Injected(System.IntPtr)", Il2Cpp
               (intptr_t self)) {
     static Il2CppClass* byte_class = managed::find_class("System", "Byte");
     auto* t = object_cast<TextAsset>(self);
-    size_t n = t ? t->bytes.size() : 0;
+    size_t n = t ? t->byte_size() : 0;
     Il2CppArray* arr = il2cpp::il2cpp_array_new(byte_class, n);
-    if (n) std::memcpy(managed::array_data(arr), t->bytes.data(), n);
-    // LoadImage on these bytes then finds their TextAsset without comparing them (render/texture_pack.h).
-    if (n && arr) render::texture_pack::note_text_asset_bytes(managed::array_data(arr), n, t);
+    if (n && arr) {
+        void* dst = managed::array_data(arr);
+        if (!t->read_bytes(dst, n)) std::memset(dst, 0, n);
+        // LoadImage on these bytes then finds their TextAsset without comparing them (render/texture_pack.h).
+        render::texture_pack::note_text_asset_bytes(dst, n, t);
+    }
     return arr;
 }
 

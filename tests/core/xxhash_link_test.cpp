@@ -38,6 +38,20 @@ int main() {
         XXH128_canonical_t plain;
         XXH128_canonicalFromHash(&plain, XXH3_128bits(data.data(), size));
         expect(std::memcmp(ours, plain.digest, 16) == 0, "XXH3-128 of " + std::to_string(size) + " bytes: Radical's and the plain copy's agree");
+
+        // Streaming Xxh3_128 must match one-shot xxh3_128 across arbitrary chunk boundaries.
+        for (size_t chunk : {size_t(1), size_t(13), size_t(241), size_t(4096)}) {
+            radical::Xxh3_128 s;
+            expect(s.ok(), "Xxh3_128 state allocated");
+            for (size_t off = 0; off < size; off += chunk) {
+                const size_t n = (size - off) < chunk ? (size - off) : chunk;
+                s.update(data.data() + off, n);
+            }
+            uint8_t streamed[16];
+            s.finish(streamed);
+            expect(std::memcmp(streamed, ours, 16) == 0,
+                   "streaming Xxh3_128 of " + std::to_string(size) + " bytes in " + std::to_string(chunk) + "-byte chunks");
+        }
     }
     // The plain copy's other names are there to be called, as libil2cpp's are.
     expect(XXH32("abc", 3, 0) == 0x32D153FFu, "the plain copy's XXH32(\"abc\")");

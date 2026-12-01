@@ -7,7 +7,10 @@
 // unaffected. IL2CPP resolves an icall by its full name at its first call, as it does Unity's.
 #include <cstdint>
 
+#include "assets/asset_objects.h"
+#include "core/object.h"
 #include "core/platform.h"
+#include "render/objects.h"
 #include "render/texture_pack.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
@@ -39,6 +42,21 @@ RADICAL_ICALL("Radical.TexturePack::Preload(System.String,System.Int32)", int32_
     return render::texture_pack::request_preload(
         managed::to_utf8(group),
         priority == 0 ? render::texture_pack::PreloadPriority::kNow : render::texture_pack::PreloadPriority::kLater);
+}
+
+// static extern bool Radical.TexturePack.LoadImage(Texture2D tex, TextAsset asset, bool markNonReadable)
+//
+// Adopts `tex` as a stand-in for `asset` directly from the open texture pack without allocating or
+// reading `asset.bytes` into managed memory. Returns true if `tex` was adopted; false if no pack is
+// open or `asset` is not a pack source (caller falls back to ImageConversion.LoadImage(tex, asset.bytes)).
+RADICAL_ICALL("Radical.TexturePack::LoadImage(UnityEngine.Texture2D,UnityEngine.TextAsset,System.Boolean)", bool,
+              radical_texture_pack_load_image,
+              (Il2CppObject* tex_obj, Il2CppObject* text_obj, bool mark_non_readable)) {
+    if (!tex_obj || !text_obj) return false;
+    auto* tex = object_cast<render::Texture2D>(managed::cached_ptr(tex_obj));
+    auto* text = object_cast<TextAsset>(managed::cached_ptr(text_obj));
+    if (!tex || !text) return false;
+    return render::texture_pack::adopt_text_asset(tex, text, mark_non_readable);
 }
 
 }  // namespace

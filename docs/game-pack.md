@@ -141,6 +141,7 @@ Some things only the game's code knows in time, such as which scene it is about 
 | --- | --- | --- |
 | `static string Radical.Runtime.Target()` | `vita_target` 6 | Returns `"pc"` on the PC host and `"vita"` on the PS Vita host. Lets shared game-pack IL (recovered once and linked per target) make host-specific choices at run time without changing `UnityEngine.Application.platform`. |
 | `static int Radical.TexturePack.Preload(string group, int priority)` | `texture_pack` 8 | Names a texture pack group the game is about to draw (a named group, format 8): its pages are read ahead on the loader thread, for now (0) or for later (any other value). Any thread may call it: it only keeps the request, and the main thread applies it at its next draw from the pack or the frame's end. Returns 1 when the request is kept, 0 if nothing will be read ahead, -1 if no pack is open or it has no such group. Never waits. [texture-pack.md](texture-pack.md), "Groups the game names". |
+| `static bool Radical.TexturePack.LoadImage(Texture2D tex, TextAsset asset, bool markNonReadable)` | `texture_pack` 8 | Adopts `tex` as a texture-pack stand-in directly from `asset` without reading `asset.bytes` into managed memory, identifying `asset` from the verified `source-cache.bin` or by streaming its digest once. Returns `true` if `tex` was adopted; `false` if no pack is open or `asset` is not a pack source (caller falls back to `ImageConversion.LoadImage(tex, asset.bytes, markNonReadable)`). |
 
 ## An example
 

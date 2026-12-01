@@ -27,6 +27,7 @@
 #include "render/texture_pack_file.h"
 #include "render/texture_pack_preload.h"
 #include "scripting/icalls.h"
+#include "serialize/serialized_file.h"
 
 namespace radical::render::texture_pack {
 
@@ -139,6 +140,16 @@ struct State {
     bool fast_only = false;              // pages only in the device's fast memory (OpenOptions)
     bool allocating = false;             // in the pack's own create_texture: not a reclaim handler then
     std::string manifest_sha256;
+    std::string cache_dir;
+    struct SourceCacheEntry {
+        int source_index = -1;
+        uint64_t file_size = 0;
+        uint64_t lazy_offset = 0;
+        uint32_t lazy_size = 0;
+        uint8_t sample_xxh3[16] = {};
+        std::string file_name;
+    };
+    std::vector<SourceCacheEntry> source_cache;
     Manifest manifest;
     std::vector<Source> sources;
     std::vector<Page> pages;
@@ -467,9 +478,17 @@ Reread reread_of(const TextAsset* text) {
     if (g_test_texts.active) return g_test_texts.reread_of ? g_test_texts.reread_of(text) : nullptr;
     serialize::ObjectHandle h = assets::handle_of(text);
     if (!h) return nullptr;
-    return [h](std::vector<uint8_t>&, const uint8_t*& d, size_t& n) {
+    return [h](std::vector<uint8_t>& storage, const uint8_t*& d, size_t& n) {
         auto* t = dynamic_cast<TextAsset*>(assets::load(h));
         if (!t) return false;
+        if (t->is_lazy()) {
+            const size_t sz = t->byte_size();
+            storage.resize(sz);
+            if (!t->read_bytes(storage.data(), sz)) return false;
+            d = storage.data();
+            n = sz;
+            return true;
+        }
         d = reinterpret_cast<const uint8_t*>(t->bytes.data());
         n = t->bytes.size();
         return true;
@@ -478,15 +497,205 @@ Reread reread_of(const TextAsset* text) {
 
 const uint8_t* text_bytes(const TextAsset* t) { return reinterpret_cast<const uint8_t*>(t->bytes.data()); }
 
+// Streams a TextAsset (lazy or in-memory) into the manifest's source digest (XXH3-128 from format 6, else SHA-256).
+bool stream_text_asset_digest(const TextAsset* t, uint8_t out[32]) {
+    const size_t sz = t->byte_size();
+    if (!t->is_lazy()) {
+        source_digest(text_bytes(t), sz, out);
+        return true;
+    }
+    uint8_t buf[65536];
+    if (g.manifest.sources_by_xxh3()) {
+        Xxh3_128 h;
+        if (!h.ok()) return false;
+        for (size_t off = 0; off < sz; off += sizeof buf) {
+            const size_t n = std::min(sizeof buf, sz - off);
+            if (!t->read_slice(off, buf, n)) return false;
+            h.update(buf, n);
+        }
+        h.finish(out);
+        return true;
+    }
+    Sha256 h;
+    for (size_t off = 0; off < sz; off += sizeof buf) {
+        const size_t n = std::min(sizeof buf, sz - off);
+        if (!t->read_slice(off, buf, n)) return false;
+        h.update(buf, n);
+    }
+    h.finish(out);
+    return true;
+}
+
+bool text_asset_equals(const TextAsset* t, const uint8_t* data, size_t size) {
+    if (t->byte_size() != size) return false;
+    if (!t->is_lazy()) return std::memcmp(text_bytes(t), data, size) == 0;
+    uint8_t buf[65536];
+    for (size_t off = 0; off < size; off += sizeof buf) {
+        const size_t n = std::min(sizeof buf, size - off);
+        if (!t->read_slice(off, buf, n) || std::memcmp(buf, data + off, n) != 0) return false;
+    }
+    return true;
+}
+
+// Fast 8 KiB sample fingerprint (size + first <=4 KiB + last <=4 KiB) used to validate source-cache.bin hits.
+bool text_asset_sample_xxh3(const TextAsset* t, uint8_t out[16]) {
+    const size_t sz = t->byte_size();
+    Xxh3_128 h;
+    if (!h.ok()) return false;
+    const uint64_t sz64 = uint64_t(sz);
+    h.update(&sz64, sizeof sz64);
+    uint8_t buf[4096];
+    const size_t head = std::min<size_t>(sz, sizeof buf);
+    if (head) {
+        if (!t->read_slice(0, buf, head)) return false;
+        h.update(buf, head);
+    }
+    if (sz > sizeof buf) {
+        const size_t tail = std::min<size_t>(sz - sizeof buf, sizeof buf);
+        if (!t->read_slice(sz - tail, buf, tail)) return false;
+        h.update(buf, tail);
+    }
+    h.finish(out);
+    return true;
+}
+
+bool parse_hex16(const char* s, uint8_t out[16]) {
+    if (!s || std::strlen(s) != 32) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (int i = 0; i < 16; i++) {
+        int hi = nib(s[i * 2]), lo = nib(s[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = uint8_t((hi << 4) | lo);
+    }
+    return true;
+}
+
+std::string source_cache_path() {
+    if (g.cache_dir.empty()) return std::string();
+    return g.cache_dir + "/source-cache.bin";
+}
+
+void load_source_cache() {
+    g.source_cache.clear();
+    const std::string p = source_cache_path();
+    if (p.empty()) return;
+    std::FILE* f = std::fopen(p.c_str(), "r");
+    if (!f) return;
+    char line[512];
+    if (!std::fgets(line, sizeof line, f)) {
+        std::fclose(f);
+        return;
+    }
+    char magic[16] = {}, sha[128] = {};
+    if (std::sscanf(line, "%15s %127s", magic, sha) != 2 || std::strcmp(magic, "RDSC1") != 0 ||
+        g.manifest_sha256 != sha) {
+        std::fclose(f);
+        return;
+    }
+    while (std::fgets(line, sizeof line, f)) {
+        int idx = -1;
+        unsigned long long fsz = 0, loff = 0;
+        unsigned lsz = 0;
+        char shex[64] = {}, fname[256] = {};
+        if (std::sscanf(line, "%d %llu %llu %u %63s %255[^\r\n]", &idx, &fsz, &loff, &lsz, shex, fname) != 6)
+            continue;
+        State::SourceCacheEntry e;
+        if (idx < 0 || size_t(idx) >= g.sources.size() || !parse_hex16(shex, e.sample_xxh3)) continue;
+        e.source_index = idx;
+        e.file_size = uint64_t(fsz);
+        e.lazy_offset = uint64_t(loff);
+        e.lazy_size = uint32_t(lsz);
+        e.file_name = fname;
+        g.source_cache.push_back(std::move(e));
+    }
+    std::fclose(f);
+}
+
+void save_source_cache() {
+    const std::string p = source_cache_path();
+    if (p.empty()) return;
+    const std::string tmp = p + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "w");
+    if (!f) return;
+    bool ok = std::fprintf(f, "RDSC1 %s\n", g.manifest_sha256.c_str()) > 0;
+    for (const State::SourceCacheEntry& e : g.source_cache) {
+        if (!ok) break;
+        ok = std::fprintf(f, "%d %llu %llu %u %s %s\n", e.source_index, (unsigned long long)e.file_size,
+                          (unsigned long long)e.lazy_offset, unsigned(e.lazy_size), hex(e.sample_xxh3, 16).c_str(),
+                          e.file_name.c_str()) > 0;
+    }
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) {
+        std::remove(tmp.c_str());
+        return;
+    }
+    std::remove(p.c_str());
+    std::rename(tmp.c_str(), p.c_str());
+}
+
+int lookup_source_cache(const TextAsset* t, const uint8_t sample[16]) {
+    if (!t || !t->is_lazy()) return -1;
+    const std::string& fname = t->lazy_file->name();
+    const uint64_t fsz = t->lazy_file->file_size();
+    for (const State::SourceCacheEntry& e : g.source_cache) {
+        if (e.lazy_offset == t->lazy_offset && e.lazy_size == t->lazy_size && e.file_size == fsz &&
+            e.file_name == fname && std::memcmp(e.sample_xxh3, sample, 16) == 0 && e.source_index >= 0 &&
+            size_t(e.source_index) < g.sources.size() && g.sources[size_t(e.source_index)].m->size == t->lazy_size)
+            return e.source_index;
+    }
+    return -1;
+}
+
+void record_source_cache(const TextAsset* t, const uint8_t sample[16], int source_index) {
+    if (!t || !t->is_lazy() || g.cache_dir.empty()) return;
+    const std::string& fname = t->lazy_file->name();
+    const uint64_t fsz = t->lazy_file->file_size();
+    for (State::SourceCacheEntry& e : g.source_cache) {
+        if (e.lazy_offset == t->lazy_offset && e.lazy_size == t->lazy_size && e.file_size == fsz &&
+            e.file_name == fname) {
+            e.source_index = source_index;
+            std::memcpy(e.sample_xxh3, sample, 16);
+            save_source_cache();
+            return;
+        }
+    }
+    State::SourceCacheEntry e;
+    e.source_index = source_index;
+    e.file_size = fsz;
+    e.lazy_offset = t->lazy_offset;
+    e.lazy_size = t->lazy_size;
+    std::memcpy(e.sample_xxh3, sample, 16);
+    e.file_name = fname;
+    g.source_cache.push_back(std::move(e));
+    save_source_cache();
+}
+
 // Whether a TextAsset holds source s's bytes, all of them. `data` (LoadImage's bytes) are s's by
 // digest, so a TextAsset equal to them is s. From format 6 its own XXH3-128 tells (one read of its
 // bytes, at memory speed); before, its bytes are compared with `data` (SHA-256 took seconds on a Vita).
 bool text_asset_is_source(const TextAsset* t, const Source& s, const uint8_t* data, size_t size) {
-    if (t->bytes.size() != size || size != s.m->size) return false;
-    if (!g.manifest.sources_by_xxh3()) return std::memcmp(text_bytes(t), data, size) == 0;
-    uint8_t digest[32];
-    xxh3_128(text_bytes(t), size, digest);
-    return std::memcmp(digest, s.m->xxh3, 16) == 0;
+    if (t->byte_size() != size || size != s.m->size) return false;
+    uint8_t sample[16] = {};
+    const bool have_sample = t->is_lazy() && text_asset_sample_xxh3(t, sample);
+    if (have_sample) {
+        const int cached = lookup_source_cache(t, sample);
+        if (cached >= 0 && &g.sources[size_t(cached)] == &s) return true;
+    }
+    bool match = false;
+    if (!g.manifest.sources_by_xxh3()) {
+        match = text_asset_equals(t, data, size);
+    } else {
+        uint8_t digest[32];
+        if (!stream_text_asset_digest(t, digest)) return false;
+        match = std::memcmp(digest, s.m->xxh3, 16) == 0;
+    }
+    if (match && have_sample) record_source_cache(t, sample, int(&s - g.sources.data()));
+    return match;
 }
 
 // A persistent TextAsset whose bytes are source s's (`data`, LoadImage's bytes): the fallback reads them
@@ -518,7 +727,7 @@ Reread find_text_asset(const Source& s, int k, const uint8_t* data, size_t size)
     g.stats.text_scans++;
     Reread found;
     each_text_asset([&](const TextAsset* t) {
-        if (t->bytes.size() != size || std::memcmp(text_bytes(t), data, size) != 0) return false;
+        if (!text_asset_equals(t, data, size)) return false;
         found = reread_of(t);
         return bool(found);
     });
@@ -530,9 +739,9 @@ Reread find_text_asset(const Source& s, int k, const uint8_t* data, size_t size)
 Reread find_text_asset_by_digest(const Source& s) {
     Reread found;
     each_text_asset([&](const TextAsset* t) {
-        if (t->bytes.size() != s.m->size) return false;
+        if (t->byte_size() != s.m->size) return false;
         uint8_t digest[32];
-        source_digest(text_bytes(t), t->bytes.size(), digest);
+        if (!stream_text_asset_digest(t, digest)) return false;
         if (!source_matches(*s.m, digest)) return false;
         found = reread_of(t);
         return bool(found);
@@ -700,6 +909,8 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
         g.by_size.emplace(s.m->size, int(k));
     }
     g.drawn_in_window.assign(g.pages.size(), 0);
+    g.cache_dir = options.cache_dir;
+    load_source_cache();
     g.active = true;
     {
         // From here the game's code may name groups from any thread (request_preload).
@@ -843,6 +1054,47 @@ bool adopt(Texture2D* t, const uint8_t* data, size_t size, bool mark_non_readabl
     if (std::find(g.stand_ins.begin(), g.stand_ins.end(), t) == g.stand_ins.end()) g.stand_ins.push_back(t);
     RLOG("texture-pack", "LoadImage: source %d (%zu bytes, %dx%d, %d mips) is a stand-in served from pages (%s in %.1f ms)", k,
          size, s.m->width, s.m->height, t->mip_count, source_digest_name(), hash_ms);
+    return true;
+}
+
+bool adopt_text_asset(Texture2D* t, const TextAsset* text, bool mark_non_readable) {
+    if (!g.active || !t || !text) return false;
+    const size_t size = text->byte_size();
+    auto range = g.by_size.equal_range(uint64_t(size));
+    if (range.first == range.second) return false;
+    const double t0 = now_seconds();
+    uint8_t sample[16] = {};
+    const bool have_sample = text->is_lazy() && text_asset_sample_xxh3(text, sample);
+    int k = have_sample ? lookup_source_cache(text, sample) : -1;
+    bool from_cache = k >= 0;
+    if (k < 0) {
+        uint8_t digest[32];
+        {
+            static profile::Counter* const timed = profile::counter("texture pack: LoadImage(TextAsset) source digest");
+            profile::Scope scope(timed);
+            if (!stream_text_asset_digest(text, digest)) return false;
+        }
+        for (auto it = range.first; it != range.second; ++it)
+            if (source_matches(*g.sources[size_t(it->second)].m, digest)) k = it->second;
+        if (k < 0) return false;
+        if (have_sample) record_source_cache(text, sample, k);
+    }
+    Source& s = g.sources[size_t(k)];
+    Reread reread = s.reread ? nullptr : reread_of(text);
+    if (!reread && !s.reread) {
+        RWARN("texture-pack", "LoadImage(TextAsset): source %d ('%s') is not persistent; falling back", k,
+              text->name.c_str());
+        return false;
+    }
+    t->set_loaded_image(s.m->width, s.m->height, std::vector<uint8_t>());
+    t->dirty = false;
+    t->readable = !mark_non_readable;
+    t->pack_source = int32_t(k);
+    if (!s.reread) s.reread = std::move(reread);
+    if (std::find(g.stand_ins.begin(), g.stand_ins.end(), t) == g.stand_ins.end()) g.stand_ins.push_back(t);
+    const double ms = (now_seconds() - t0) * 1000;
+    RLOG("texture-pack", "LoadImage(TextAsset): source %d (%zu bytes, %dx%d, %d mips) is a stand-in (%s in %.1f ms)", k,
+         size, s.m->width, s.m->height, t->mip_count, from_cache ? "source cache" : source_digest_name(), ms);
     return true;
 }
 
