@@ -49,14 +49,7 @@ def other_signed_dll():
     if env:
         return Path(env) if Path(env).is_file() else None
     p = Path(sys.executable)
-    return p if compare.parse_signature(*_signature(p))[1].startswith("valid signature, but") else None
-
-
-def _signature(path):
-    env = dict(os.environ, RADICAL_CHECK_FILE=str(path))
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", compare.SIG_SCRIPT],
-                       capture_output=True, text=True, env=env)
-    return r.returncode, r.stdout
+    return p if p.is_file() else None
 
 
 def tampered(src, dst):
@@ -66,25 +59,61 @@ def tampered(src, dst):
     return dst
 
 
-class SignatureParsing(unittest.TestCase):
-    def test_needs_exit_zero(self):
-        self.assertFalse(compare.parse_signature(1, "STATUS=Valid\nO=Valve Corp.")[0])
+class CompareChecks(unittest.TestCase):
+    """Finding 8: compare.py reuses build.py's radical.exe --check-steam-api + containment checks, and takes --schemas."""
 
-    def test_needs_valid_status(self):
-        self.assertFalse(compare.parse_signature(0, "STATUS=HashMismatch\nO=Valve Corp.")[0])
-        self.assertFalse(compare.parse_signature(0, "STATUS=NotSigned")[0])
+    def test_plugins_dir_refuses_junction_outside_install(self):
+        import _winapi
+        root = fresh("compare-junction")
+        outside = root / "outside"
+        outside.mkdir()
+        (outside / "steam_api64.dll").write_bytes(b"fake")
+        game = root / "game"
+        (game / "Fake_Data" / "Plugins").mkdir(parents=True)
+        _winapi.CreateJunction(str(outside), str(game / "Fake_Data" / "Plugins" / "x86_64"))
+        with mock.patch.object(compare, "valve_signed", return_value=(True, "ok")), \
+                self.assertRaises(SystemExit) as e:
+            compare.plugins_dir(game, None)
+        self.assertIn("outside the install", str(e.exception))
 
-    def test_organization_is_exact(self):
-        self.assertTrue(compare.parse_signature(0, "STATUS=Valid\nCN=Valve Corp.\nO=Valve Corp.\nC=US")[0])
-        self.assertFalse(compare.parse_signature(0, "STATUS=Valid\nCN=Valve Corp.\nO=Not Valve Corp.")[0])
-        self.assertFalse(compare.parse_signature(0, "STATUS=Valid\nO=Valve Corp. Ltd")[0])
-        self.assertFalse(compare.parse_signature(0, "STATUS=Valid\nOU=O=Valve Corp.")[0])
-        self.assertFalse(compare.parse_signature(0, "STATUS=Valid\nCN=O=Valve Corp.")[0])
-        self.assertFalse(compare.parse_signature(0, "STATUS=Valid\nO=Valve Corp.\nO=Someone else")[0])
+    def test_schemas_option_forwarded(self):
+        root = fresh("compare-schemas")
+        custom = root / "my-schemas"
+        custom.mkdir()
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append(cmd)
+            return type("R", (), {"returncode": 0})()
+
+        a = type("A", (), {"game": root / "game", "frames": 5, "shots": "", "trace_frames": "",
+                           "input_script": None, "schemas": str(custom), "build": str(root / "b")})()
+        with mock.patch.object(compare.subprocess, "run", side_effect=fake_run):
+            compare.run_one("shipped", root / "out", a, root / "plugins")
+        self.assertEqual(len(seen), 1)
+        idx = seen[0].index("--schemas")
+        self.assertEqual(seen[0][idx + 1], str(custom.resolve()))
+
+    def test_valve_signed_decodes_utf8_on_non_ascii_path(self):
+        """Finding 9: valve_signed decodes radical.exe's UTF-8 stdout so non-ASCII paths pass."""
+        import build
+        dll = Path(r"C:\games\Café\Data\Plugins\x86_64\steam_api64.dll")
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(kw)
+            self.assertEqual(kw.get("encoding"), "utf-8")
+            return type("R", (), {"returncode": 0, "stdout": f"{dll}: {build.VALVE_OK}\n", "stderr": ""})()
+
+        with mock.patch.object(Path, "is_file", return_value=True), \
+                mock.patch.object(build.subprocess, "run", side_effect=fake_run):
+            ok, why = compare.valve_signed(dll)
+        self.assertTrue(ok, why)
+        self.assertIn("Café", why)
 
 
 class SignatureFiles(unittest.TestCase):
-    """The same files through compare.py's PowerShell check and radical.exe's WinVerifyTrust check."""
+    """The same files through compare.valve_signed (build.valve_signed) and radical.exe's WinVerifyTrust check."""
 
     def both(self, path, name="steam_api64.dll"):
         """The file, copied as `name` into a folder of its own (radical.exe checks only files of that name)."""
@@ -92,9 +121,9 @@ class SignatureFiles(unittest.TestCase):
         d.mkdir(exist_ok=True)
         f = d / name
         shutil.copy2(path, f)
-        ps = compare.valve_signed(f)[0]
+        via_compare = compare.valve_signed(f)[0]
         rc = subprocess.run([str(EXE), "--check-steam-api", str(f)], capture_output=True, text=True).returncode
-        return ps, rc == 0
+        return via_compare, rc == 0
 
     @classmethod
     def setUpClass(cls):
@@ -111,7 +140,6 @@ class SignatureFiles(unittest.TestCase):
         src = other_signed_dll()
         if not src:
             self.skipTest("no validly signed non-Valve DLL")
-        self.assertEqual(compare.parse_signature(0, "STATUS=Valid\nO=Unity Technologies SF")[0], False)
         self.assertEqual(self.both(src), (False, False))
 
     def test_tampered_valve(self):
@@ -125,6 +153,18 @@ class SignatureFiles(unittest.TestCase):
         if not src:
             self.skipTest("no Valve steam_api64.dll")
         self.assertEqual(self.both(src), (True, True))
+
+    def test_valve_non_ascii_path(self):
+        """Finding 9 (end-to-end): real radical.exe --check-steam-api on a non-ASCII folder path."""
+        src = valve_dll()
+        if not src:
+            self.skipTest("no Valve steam_api64.dll")
+        d = self.dir / "Caf\u00e9"
+        d.mkdir(exist_ok=True)
+        f = d / "steam_api64.dll"
+        shutil.copy2(src, f)
+        ok, why = compare.valve_signed(f)
+        self.assertTrue(ok, why)
 
     def test_other_valve_file_refused(self):
         # Valve signs other DLLs too; radical.exe's check takes only a file named steam_api64.dll. (Valve's own DLL
@@ -291,6 +331,44 @@ class GateResolution(unittest.TestCase):
         log.write_text(f"{cpp}(4): error C2664: cannot convert\n", encoding="utf-8")
         self.assertEqual(list(cpp_errors.scan(log)), [f"Foo_Bar_m{H2}"])
 
+    def test_scan_parentheses_in_path(self):
+        """Finding 6: paths containing parentheses (e.g. Program Files (x86)) match ERR, HEADER_ERR and NOTE."""
+        d = fresh("scan-parens") / "Program Files (x86)" / "work"
+        d.mkdir(parents=True)
+        cpp = d / "Asm__1.cpp"
+        cpp.write_text(f"IL2CPP_EXTERN_C IL2CPP_METHOD_ATTR void Foo_Bar_m{H1} (int32_t a, const RuntimeMethod* method) \n"
+                       "{\n\tbad1;\n}\n"
+                       f"IL2CPP_EXTERN_C IL2CPP_METHOD_ATTR void Foo_Bar_m{H2} (String_t* a, const RuntimeMethod* method) \n"
+                       "{\n\tbad2;\n}\n", encoding="utf-8")
+        hdr = d / "libil2cpp" / "helper.h"
+        log = d / "il2cpp.log"
+        log.write_text(
+            f"{cpp}(3): error C2664: direct error\n"
+            f"{hdr}(12): error C2440: template error\n"
+            f"{cpp}(7): note: see reference to function template instantiation 'void f<int>()'\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(list(cpp_errors.scan(log)), [f"Foo_Bar_m{H1}", f"Foo_Bar_m{H2}"])
+
+    def test_scan_does_not_span_quoted_diagnostic(self):
+        """Finding 11: ERR/HEADER_ERR/NOTE must not pull diagnostic text into the filename."""
+        d = fresh("scan-quoted")
+        cpp = d / "Asm__1.cpp"
+        cpp.write_text(f"IL2CPP_EXTERN_C IL2CPP_METHOD_ATTR void Foo_Bar_m{H1} (int32_t a, const RuntimeMethod* method) \n"
+                       "{\n\tbad1;\n}\n"
+                       f"IL2CPP_EXTERN_C IL2CPP_METHOD_ATTR void Foo_Bar_m{H2} (String_t* a, const RuntimeMethod* method) \n"
+                       "{\n\tbad2;\n}\n", encoding="utf-8")
+        log = d / "il2cpp.log"
+        log.write_text(
+            # Warning or non-cpp diagnostic quoting a cpp(line): error string must not match ERR.
+            f"{d / 'other.c'}(10): error C1000: while building {cpp}(7): error C2664: quoted\n"
+            f"{cpp}(3): warning C4000: note {cpp}(7): error C2664: quoted\n"
+            # Direct error whose text quotes another cpp(line): error must keep the real file/line (line 3 -> H1).
+            f"{cpp}(3): error C2664: cannot convert; see {cpp}(7): error C2440: inner\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(list(cpp_errors.scan(log)), [f"Foo_Bar_m{H1}"])
+
 
 class GateApply(unittest.TestCase):
     """Gate.cs on a synthetic assembly: one overload of two gated; an ambiguous or unknown name refused."""
@@ -403,7 +481,8 @@ class Provenance(unittest.TestCase):
     run alone can't take another pack's output, another --recovered choice's, a changed file or a stale link."""
 
     TC = {"rewind": "r", "signatures": "s", "engine": "e", "cecil": "c", "driver": "d", "csc": "k",
-          "unitylinker": "u", "il2cpp": "i", "unity_libraries": "l", "player": "p"}
+          "unitylinker": "u", "linker_descriptors": "ld", "il2cpp": "i", "unity_libraries": "l", "player": "p",
+          "libil2cpp": "x", "radical_sources": "y"}
 
     def setUp(self):
         import build
@@ -547,6 +626,252 @@ class Provenance(unittest.TestCase):
         rec["format"] = 0
         rec_path.write_text(json.dumps(rec), encoding="utf-8")
         self.refused("repair", "not a format 1 record")
+
+    def test_radical_api_validated(self):
+        """Finding 4: radical_api in provenance records is validated by read_record and check_chain."""
+        self.chain("link")
+        rec_path = self.build.record_file(self.p, "repair")[0]
+        rec = json.loads(rec_path.read_text(encoding="utf-8"))
+        rec["radical_api"] = 999
+        rec_path.write_text(json.dumps(rec), encoding="utf-8")
+        self.refused("link", "Radical pipeline API 999")
+
+    def test_vpk_switches_unity_refused(self):
+        """Finding 4: vpk checks upstream Unity keys (link/il2cpp) so switching --unity is refused."""
+        self.a.arch = "armv7"
+        self.p = self.build.Paths(self.a, self.pack)
+        after = self.chain("il2cpp")
+        for rel in ("cpp/Game.cpp", "Data/Metadata/global-metadata.dat"):
+            (self.p.il2cpp_out / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.p.il2cpp_out / rel).write_bytes(rel.encode())
+        after = self.build.write_record(self.p, self.a, "il2cpp", after,
+                                        ["cpp/Game.cpp", "Data/Metadata/global-metadata.dat"])
+        self.p.package.mkdir(parents=True, exist_ok=True)
+        (self.p.package / "radical-game.txt").write_text("title_id DEMO00001\n", encoding="utf-8")
+        self.build.write_record(self.p, self.a, "package", after, ["radical-game.txt"])
+        self.build.check_chain(self.p, self.a, "vpk")
+        for key in ("unity_libraries", "unitylinker", "linker_descriptors", "il2cpp"):
+            with self.subTest(key=key):
+                old = self.tc[key]
+                self.tc[key] = "unity-B"
+                try:
+                    self.refused("vpk", f"another {key}")
+                finally:
+                    self.tc[key] = old
+
+    def test_driver_and_engine_edits_seen_downstream(self):
+        """Finding 4: driver edits (always) and engine edits (when configured) invalidate downstream stages."""
+        self.chain("package")
+        self.tc["driver"] = "edited-driver"
+        self.refused("link", "another driver")
+        self.refused("package", "another driver")
+        self.tc["driver"] = self.TC["driver"]
+        self.a.engine = str(self.dir / "engine")
+        self.p = self.build.Paths(self.a, self.pack)
+        self.tc["engine"] = "edited-engine"
+        self.refused("link", "another engine")
+
+    def test_replacement_references_checked(self):
+        """Finding 4: replacement_references in repair's record is verified by downstream stages."""
+        unity = self.dir / "unity"
+        bcl = unity / "MonoBleedingEdge/lib/mono/unityaot-win32"
+        bcl.mkdir(parents=True)
+        mscorlib = bcl / "mscorlib.dll"
+        mscorlib.write_bytes(b"mscorlib-v1")
+        self.a.unity = str(unity)
+        self.p = self.build.Paths(self.a, self.pack)
+        after = self.stage("recover", None)
+        self.p.il.mkdir(parents=True, exist_ok=True)
+        for n in ("Game", "Lib"):
+            (self.p.il / f"{n}.dll").write_bytes(f"repaired {n}".encode())
+        self.build.write_record(
+            self.p, self.a, "repair", after, ["Game.dll", "Lib.dll"],
+            extra={"gate": None, "replacement_references": {"Lib": {"mscorlib.dll": self.build.sha256(mscorlib)}}},
+        )
+        self.build.check_chain(self.p, self.a, "link")
+        mscorlib.write_bytes(b"mscorlib-v2")
+        self.refused("link", "replacement references")
+
+    def test_il2cpp_and_linker_descriptors_hashed(self):
+        """Findings 4 & 6: Unity toolchain hashes deploy (incl. monolinker.dll, bee_backend.exe), LinkerDescriptors,
+        libil2cpp/external, and hashes class library / player contents rather than mtimes."""
+        unity = self.dir / "real-unity"
+        deploy = unity / "il2cpp/build/deploy"
+        bee = deploy / "bee_backend/win-x64"
+        bee.mkdir(parents=True)
+        (deploy / "UnityLinker.exe").write_bytes(b"linker-exe")
+        (deploy / "monolinker.dll").write_bytes(b"monolinker-v1")
+        (deploy / "il2cpp.exe").write_bytes(b"exe")
+        (deploy / "Unity.IL2CPP.Compile.dll").write_bytes(b"dll-v1")
+        (bee / "bee_backend.exe").write_bytes(b"bee-v1")
+        desc = unity / "il2cpp/LinkerDescriptors"
+        desc.mkdir(parents=True)
+        (desc / "mscorlib.xml").write_text("<linker/>", encoding="utf-8")
+        (unity / "il2cpp/libil2cpp").mkdir(parents=True)
+        (unity / "il2cpp/libil2cpp/a.cpp").write_bytes(b"lib-v1")
+        (unity / "il2cpp/external/bdwgc").mkdir(parents=True)
+        (unity / "il2cpp/external/bdwgc/gc.c").write_bytes(b"gc-v1")
+        bcl = unity / "MonoBleedingEdge/lib/mono/unityaot-win32"
+        bcl.mkdir(parents=True)
+        mscorlib = bcl / "mscorlib.dll"
+        mscorlib.write_bytes(b"mscorlib-v1")
+        managed = unity / "PlaybackEngines/windowsstandalonesupport/Variations/il2cpp/Managed"
+        managed.mkdir(parents=True)
+        (managed / "UnityEngine.dll").write_bytes(b"eng-v1")
+        player = unity / "PlaybackEngines/windowsstandalonesupport/Variations/win64_player_nondevelopment_il2cpp"
+        player.mkdir(parents=True)
+        (player / "baselib.dll").write_bytes(b"base-v1")
+        a = type("A", (), {"arch": "x64", "config": "Release", "recovered": [], "unity": str(unity)})()
+        p = self.build.Paths(a, self.pack)
+        self.toolchain.stop()
+        try:
+            keys = ("unitylinker", "il2cpp", "linker_descriptors", "unity_libraries", "player")
+            tc1 = self.build.toolchain(p, keys)
+            # Touching a byte-identical class library or player file must NOT change content hashes.
+            st = mscorlib.stat()
+            os.utime(mscorlib, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+            self.assertEqual(self.build.toolchain(p, ("unity_libraries",))["unity_libraries"], tc1["unity_libraries"])
+            # Same-size content edit in a class library MUST change unity_libraries.
+            mscorlib.write_bytes(b"mscorlib-v2")
+            self.assertNotEqual(self.build.toolchain(p, ("unity_libraries",))["unity_libraries"], tc1["unity_libraries"])
+            # monolinker.dll edit changes unitylinker.
+            (deploy / "monolinker.dll").write_bytes(b"monolinker-v2")
+            self.assertNotEqual(self.build.toolchain(p, ("unitylinker",))["unitylinker"], tc1["unitylinker"])
+            # bee_backend.exe and external/bdwgc edits change il2cpp.
+            tc_before_bee = self.build.toolchain(p, ("il2cpp",))["il2cpp"]
+            (bee / "bee_backend.exe").write_bytes(b"bee-v2")
+            tc_after_bee = self.build.toolchain(p, ("il2cpp",))["il2cpp"]
+            self.assertNotEqual(tc_after_bee, tc_before_bee)
+            (unity / "il2cpp/external/bdwgc/gc.c").write_bytes(b"gc-v2")
+            self.assertNotEqual(self.build.toolchain(p, ("il2cpp",))["il2cpp"], tc_after_bee)
+            # LinkerDescriptors edit changes linker_descriptors.
+            (desc / "mscorlib.xml").write_text("<linker><assembly/></linker>", encoding="utf-8")
+            self.assertNotEqual(self.build.toolchain(p, ("linker_descriptors",))["linker_descriptors"],
+                                tc1["linker_descriptors"])
+        finally:
+            self.toolchain.start()
+
+    def test_shared_gate_coexists_with_armv7_and_detects_drift(self):
+        """Finding 5: gate-work.txt lives with the shared recovered/il output, so armv7 link reuses a gated x64
+        build's IL and gates while x64 stays intact, and tampering with gate-work.txt is caught."""
+        a_vita = type("A", (), {"arch": "armv7", "config": "Release", "recovered": [], "game": None})()
+        p_vita = self.build.Paths(a_vita, self.pack)
+        self.assertEqual(self.p.gate, self.p.root / "gate-work.txt")
+        self.assertEqual(p_vita.gate, self.p.gate)
+        # Write a gate for a gated x64 build, complete x64 through package.
+        self.p.gate.parent.mkdir(parents=True, exist_ok=True)
+        self.p.gate.write_text("Game\tNs.T::M()\n", encoding="utf-8")
+        after = self.stage("recover", None)
+        self.p.il.mkdir(parents=True, exist_ok=True)
+        for n in ("Game", "Lib"):
+            (self.p.il / f"{n}.dll").write_bytes(f"repaired {n}".encode())
+        after = self.build.write_record(self.p, self.a, "repair", after, ["Game.dll", "Lib.dll"],
+                                        extra={"gate": self.build.file_or_none(self.p.gate)})
+        after = self.stage("link", after)
+        after = self.stage("il2cpp", after)
+        # armv7 link can reuse the shared gated repair output directly!
+        self.build.check_chain(p_vita, a_vita, "link")
+        # Write armv7 link record and verify x64 can still resume package without interference.
+        p_vita.linked.mkdir(parents=True, exist_ok=True)
+        (p_vita.linked / "Game.dll").write_bytes(b"linked-armv7")
+        self.build.write_record(p_vita, a_vita, "link", self.build.check_chain(p_vita, a_vita, "link"),
+                                ["linked/Game.dll"])
+        self.build.check_chain(p_vita, a_vita, "il2cpp")
+        self.build.check_chain(self.p, self.a, "package")
+        # Editing or deleting gate-work.txt after repair is caught for both targets.
+        self.p.gate.write_text("Game\tNs.T::Other()\n", encoding="utf-8")
+        self.refused("link", "another gate list")
+        with self.assertRaises(SystemExit) as e:
+            self.build.check_chain(p_vita, a_vita, "link")
+        self.assertIn("another gate list", str(e.exception))
+
+    def test_recover_refuses_self_import_without_deleting(self):
+        """Finding 1: --rewind-output pointing at the current work/recovered/rewind (or its assemblies/ subfolder)
+        is refused before anything is deleted."""
+        self.chain("package")
+        self.p.package.mkdir(parents=True, exist_ok=True)
+        (self.p.package / "GameAssembly.dll").write_bytes(b"keep-me")
+        rec_path = self.build.record_file(self.p, "recover")[0]
+        rec_before = rec_path.read_bytes()
+        asm_before = (self.p.rewind_out / "assemblies" / "Game.dll").read_bytes()
+        game_dir = self.dir / "fake-game"
+        game_dir.mkdir(exist_ok=True)
+        checked = self.build.Checked("v1", game_dir / "GameAssembly.dll", game_dir / "meta",
+                                     game_dir / "steam_api64.dll",
+                                     {"binary": "a" * 64, "metadata": "b" * 64, "steam_api": "c" * 64})
+        for target in (self.p.rewind_out, self.p.rewind_out / "assemblies"):
+            with self.subTest(target=target):
+                a_self = type("A", (), {"arch": "x64", "config": "Release", "recovered": [],
+                                        "game": str(game_dir), "rewind_output": str(target)})()
+                p_self = self.build.Paths(a_self, self.pack)
+                with mock.patch.object(self.build, "check_game", return_value=checked), \
+                        self.assertRaises(SystemExit) as e:
+                    self.build.stage_recover(p_self, a_self)
+                self.assertIn("overlaps this build's recovery folder", str(e.exception))
+                self.assertEqual(rec_path.read_bytes(), rec_before)
+                self.assertEqual((self.p.rewind_out / "assemblies" / "Game.dll").read_bytes(), asm_before)
+                self.assertTrue((self.p.package / "GameAssembly.dll").is_file())
+
+    def test_recover_validates_before_invalidating(self):
+        """Finding 5: stage_recover validates inputs before deleting existing recover..package records."""
+        self.chain("package")
+        self.p.package.mkdir(parents=True, exist_ok=True)
+        (self.p.package / "GameAssembly.dll").write_bytes(b"keep-me")
+        rec_before = self.build.record_file(self.p, "recover")[0].read_bytes()
+        a_bad = type("A", (), {"arch": "x64", "config": "Release", "recovered": [], "game": None,
+                               "rewind_output": None})()
+        p_bad = self.build.Paths(a_bad, self.pack)
+        with self.assertRaises(SystemExit):
+            self.build.stage_recover(p_bad, a_bad)
+        self.assertEqual(self.build.record_file(self.p, "recover")[0].read_bytes(), rec_before)
+        self.assertTrue((self.p.package / "GameAssembly.dll").is_file())
+
+    def test_repair_validates_before_invalidating_and_deleting_gate(self):
+        """Finding 5: stage_repair checks engine/cecil/unity before check_chain, invalidation, or deleting gate."""
+        self.chain("package")
+        self.p.package.mkdir(parents=True, exist_ok=True)
+        (self.p.package / "GameAssembly.dll").write_bytes(b"keep-me")
+        self.p.gate.parent.mkdir(parents=True, exist_ok=True)
+        self.p.gate.write_text("Game\tNs.T::M()\n", encoding="utf-8")
+        repair_rec = self.build.record_file(self.p, "repair")[0].read_bytes()
+        # Missing engine/cecil must exit cleanly (not TypeError) and leave outputs & gate untouched.
+        with self.assertRaises(SystemExit) as e:
+            self.build.stage_repair(self.p, self.a)
+        self.assertIn("no engine, cecil", str(e.exception))
+        self.assertEqual(self.build.record_file(self.p, "repair")[0].read_bytes(), repair_rec)
+        self.assertTrue(self.p.gate.is_file())
+        self.assertTrue((self.p.package / "GameAssembly.dll").is_file())
+        # With engine/cecil given, missing unity (needed for Lib's replacement) also exits before deleting anything.
+        a_no_unity = type("A", (), {"arch": "x64", "config": "Release", "recovered": [], "game": None,
+                                    "engine": str(self.dir / "e"), "cecil": str(self.dir / "c.dll")})()
+        p_no_unity = self.build.Paths(a_no_unity, self.pack)
+        with self.assertRaises(SystemExit) as e:
+            self.build.stage_repair(p_no_unity, a_no_unity)
+        self.assertIn("no unity", str(e.exception))
+        self.assertEqual(self.build.record_file(self.p, "repair")[0].read_bytes(), repair_rec)
+        self.assertTrue(self.p.gate.is_file())
+        self.assertTrue((self.p.package / "GameAssembly.dll").is_file())
+
+    def test_il2cpp_missing_ildump_exits_cleanly(self):
+        """Finding 10c: stage_il2cpp checks p.ildump exists before running it to map C++ errors."""
+        self.a.unity = str(self.dir / "unity")
+        self.p = self.build.Paths(self.a, self.pack)
+        self.chain("il2cpp")
+        # Override check_chain to pass (since unity doesn't have real mscorlib in this minimal dir) and simulate
+        # il2cpp failing with a C++ error while ILDump.exe does not exist.
+        cpp_file = self.p.il2cpp_out / "cpp" / "Game.cpp"
+
+        def fake_run(cmd, out=None, **kw):
+            cpp_file.parent.mkdir(parents=True, exist_ok=True)
+            cpp_file.write_text(f"IL2CPP_EXTERN_C void Foo_Bar_m{H1} ()\n{{\n\tbad;\n}}\n", encoding="utf-8")
+            Path(out).write_text(f"{cpp_file}(3): error C2664: bad\n", encoding="utf-8")
+            return 1
+
+        with mock.patch.object(self.build, "check_chain", return_value="after"), \
+                mock.patch.object(self.build, "run", side_effect=fake_run), \
+                self.assertRaises(SystemExit) as e:
+            self.build.stage_il2cpp(self.p, self.a)
+        self.assertIn("ILDump.exe", str(e.exception))
 
 
 class Options(unittest.TestCase):

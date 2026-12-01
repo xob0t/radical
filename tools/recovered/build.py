@@ -179,7 +179,7 @@ def valve_signed(dll):
         return False, f"no {RADICAL_EXE} to check it with (build it: cmake -G Ninja -B build && cmake --build build)"
     try:
         r = subprocess.run([str(RADICAL_EXE), "--check-steam-api", str(dll)], capture_output=True, text=True,
-                           errors="replace", timeout=CHECK_TIMEOUT)
+                           encoding="utf-8", errors="replace", timeout=CHECK_TIMEOUT)
     except subprocess.TimeoutExpired:
         return False, f"{RADICAL_EXE.name} --check-steam-api gave no answer in {CHECK_TIMEOUT} s"
     except OSError as e:
@@ -290,7 +290,7 @@ class Paths:
         self.il2cpp_out = self.arch_dir / "il2cpp"
         self.package = WORK / "recovered-build" / (a.arch if a.config == "Release" else f"{a.arch}-{a.config.lower()}")
         self.vpk = self.package / "vpk"
-        self.gate = self.root / "gate-work.txt"  # what this build gates: resolved from its errors, in the pack's list
+        self.gate = self.root / "gate-work.txt"  # shared with recovered/il: resolved from PC errors, in the pack's list
         self.exe = self.bin / "RecoveredRepairs" / "RecoveredRepairs.exe"
         self.ildump = self.bin / "RecoveredRepairs" / "ILDump.exe"
         self.csc = CSC
@@ -308,6 +308,22 @@ class Paths:
             else:
                 self._tools[key] = None
         return self._tools[key]
+
+    def try_tool(self, key):
+        """Like _tool(key), but returns None instead of exiting when a pack's tool names an unset ${NAME}."""
+        if key in self._tools:
+            return self._tools[key]
+        given = getattr(self.a, key, None)
+        if given:
+            self._tools[key] = Path(given).resolve()
+            return self._tools[key]
+        if self.pack:
+            try:
+                self._tools[key] = self.pack.tool(key)
+                return self._tools[key]
+            except packs.PackError:
+                return None
+        return None
 
     engine = property(lambda self: self._tool("engine"))
     cecil = property(lambda self: self._tool("cecil"))
@@ -350,8 +366,8 @@ class Paths:
 
 # Each stage from recover on writes one record beside its output, and checks the chain of records before it reads its
 # input. A record is JSON: format, stage, the Radical API, the pack's name and content digest (pack.content_digest),
-# `after` (the SHA-256 of the record before it), the replacements, the toolchain files that made it (SHA-256, or a
-# listing digest for a folder), the stage's options and the SHA-256 of each output, relative to the stage's folder.
+# `after` (the SHA-256 of the record before it), the replacements, the toolchain files that made it (SHA-256 of their
+# contents), the stage's options and the SHA-256 of each output, relative to the stage's folder.
 PROVENANCE = "provenance.json"
 PROVENANCE_FORMAT = 1
 
@@ -373,23 +389,23 @@ def record_file(p, stage):
     }[stage]
 
 
-def listing_digest(folder, pattern="*"):
-    """A folder's files that match, by relative name, size and modification time (Unity's folders are too big to hash
-    on every stage). Missing: None."""
+def tree_digest(folder, pattern="*"):
+    """SHA-256 of every file under folder that matches pattern, by relative name and content. Missing: None."""
     folder = Path(folder)
     if not folder.is_dir():
         return None
     h = hashlib.sha256()
     for f in sorted(folder.rglob(pattern)):
         if f.is_file():
-            s = f.stat()
-            h.update(f"{f.relative_to(folder).as_posix()}\0{s.st_size}\0{s.st_mtime_ns}\n".encode("utf-8"))
+            h.update(f"{f.relative_to(folder).as_posix()}\0{sha256(f)}\n".encode("utf-8"))
     return h.hexdigest()
 
 
 def files_digest(files):
     h = hashlib.sha256()
     for f in files:
+        if not Path(f).is_file():
+            raise Refused(f"no {f}")
         h.update(f"{Path(f).name}\0{sha256(f)}\n".encode("utf-8"))
     return h.hexdigest()
 
@@ -402,13 +418,15 @@ def file_or_none(f):
 TOOLCHAIN = {
     "recover": ("rewind", "signatures"),
     "repair": ("engine", "cecil", "driver", "csc"),
-    "link": ("unitylinker", "unity_libraries"),
+    "link": ("unitylinker", "unity_libraries", "linker_descriptors"),
     "il2cpp": ("il2cpp", "unity_libraries", "player"),
     "package": ("player",),
     "vpk": ("libil2cpp", "radical_sources"),
 }
 # The armv7 target uses no Windows player.
 VITA_TOOLCHAIN = {"il2cpp": ("il2cpp", "unity_libraries"), "package": ()}
+UNITY_STAGES = frozenset(("link", "il2cpp", "package", "vpk"))
+UNITY_TOOLCHAIN_KEYS = frozenset(("unitylinker", "unity_libraries", "linker_descriptors", "il2cpp", "player", "libil2cpp"))
 
 
 def stage_toolchain(p, stage):
@@ -417,27 +435,59 @@ def stage_toolchain(p, stage):
 
 def toolchain(p, keys):
     out = {}
+    deploy_cache = None
+
+    def deploy_digest():
+        nonlocal deploy_cache
+        if deploy_cache is None:
+            deploy_cache = str(tree_digest(p.deploy))
+        return deploy_cache
+
     for k in keys:
         if k == "rewind":
+            if not Path(p.rewind).is_file():
+                raise Refused(f"no {p.rewind}")
             out[k] = sha256(p.rewind)
         elif k == "signatures":
+            if not Path(p.signatures).is_file():
+                raise Refused(f"no {p.signatures}")
             out[k] = sha256(p.signatures)
         elif k == "engine":
             out[k] = files_digest([p.engine / f"{n}.cs" for n in ENGINE_FILES])
         elif k == "cecil":
+            if not Path(p.cecil).is_file():
+                raise Refused(f"no {p.cecil}")
             out[k] = sha256(p.cecil)
         elif k == "driver":
             out[k] = files_digest([HERE / "repairs" / n for n in DRIVER_FILES])
         elif k == "csc":
+            if not Path(p.csc).is_file():
+                raise Refused(f"no {p.csc}")
             out[k] = sha256(p.csc)
         elif k == "unitylinker":
-            out[k] = files_digest([p.deploy / "UnityLinker.exe", p.deploy / "UnityLinker.dll"])
+            if not (p.deploy / "UnityLinker.exe").is_file():
+                raise Refused(f"no {p.deploy / 'UnityLinker.exe'}")
+            out[k] = deploy_digest()
+        elif k == "linker_descriptors":
+            out[k] = str(tree_digest(p.unity / "il2cpp" / "LinkerDescriptors"))
         elif k == "il2cpp":
-            out[k] = files_digest([p.deploy / "il2cpp.exe"])
+            if not (p.deploy / "il2cpp.exe").is_file():
+                raise Refused(f"no {p.deploy / 'il2cpp.exe'}")
+            il2cpp_root = p.unity / "il2cpp"
+            parts = [
+                ("deploy", deploy_digest()),
+                ("extra_types", str(file_or_none(il2cpp_root / "il2cpp_default_extra_types.txt"))),
+                ("libil2cpp", str(tree_digest(il2cpp_root / "libil2cpp"))),
+                ("external", str(tree_digest(il2cpp_root / "external"))),
+            ]
+            h = hashlib.sha256()
+            for name, val in parts:
+                h.update(f"{name}\0{val}\n".encode("utf-8"))
+            out[k] = h.hexdigest()
         elif k == "unity_libraries":
-            out[k] = ":".join(str(listing_digest(d, "*.dll")) for d in (p.link_bcl, p.engine_managed))
+            out[k] = ":".join(str(tree_digest(d, "*.dll")) for d in (p.link_bcl, p.engine_managed))
         elif k == "player":
-            out[k] = str(listing_digest(p.variation))
+            out[k] = str(tree_digest(p.variation))
         elif k == "libil2cpp":
             import vita
             out[k] = vita.unity_digest(p.unity)  # by content: the same digest names its copy on the build host
@@ -493,6 +543,9 @@ def read_record(p, stage):
         raise Refused(f"{path}: {e}")
     if not isinstance(rec, dict) or rec.get("format") != PROVENANCE_FORMAT or rec.get("stage") != stage:
         raise Refused(f"{path} is not a format {PROVENANCE_FORMAT} record of the {stage} stage; run from {stage} on")
+    if rec.get("radical_api") != API["pipeline"]:
+        raise Refused(f"{path} was written by Radical pipeline API {rec.get('radical_api')!r}, not {API['pipeline']}; "
+                      f"run from {stage} on")
     return rec, sha256(path), folder
 
 
@@ -529,14 +582,29 @@ def check_recover_record(rec, pack, stage="recover"):
 def check_chain(p, a, stage):
     """Before `stage` reads its input: the records of every stage before it, back to recover, each one the one its
     successor was made after, each one's outputs unchanged, each one made with this pack's content (recover: this
-    pack's name and one of its builds), these replacements, this arch and config, and the toolchain it shares with
-    this stage. Returns the digest of the record just before it. Exits if anything doesn't fit."""
+    pack's name and one of its builds), these replacements, this arch and config, the gate list, replacement
+    references, and the toolchain (every Unity key for Unity stages, plus repair's driver/csc and engine/cecil when
+    configured). Returns the digest of the record just before it. Exits if anything doesn't fit."""
     upto = STAGES.index(stage)
-    mine = toolchain(p, stage_toolchain(p, stage))
+    upstream = STAGES[:upto]
     want = replaced(p, a)
     after = None
     try:
-        for s in STAGES[:upto]:
+        needed_keys = list(stage_toolchain(p, stage))
+        if stage in UNITY_STAGES:
+            for s in upstream:
+                for k in stage_toolchain(p, s):
+                    if k in UNITY_TOOLCHAIN_KEYS and k not in needed_keys:
+                        needed_keys.append(k)
+        if "repair" in upstream:
+            for k in ("driver", "csc"):
+                if k not in needed_keys:
+                    needed_keys.append(k)
+            for k in ("engine", "cecil"):
+                if k not in needed_keys and p.try_tool(k) is not None:
+                    needed_keys.append(k)
+        mine = toolchain(p, needed_keys)
+        for s in upstream:
             rec, digest, folder = read_record(p, s)
             if rec.get("after") != after:
                 raise Refused(f"{s}: made after another {STAGES[STAGES.index(s) - 1]} stage's output; run from "
@@ -553,9 +621,22 @@ def check_chain(p, a, stage):
                                   f"not {' '.join(want) or 'none'}; run from repair on with the same --recovered options")
                 if s in ("link", "il2cpp", "package", "vpk") and (rec.get("arch"), rec.get("config")) != (a.arch, a.config):
                     raise Refused(f"{s}: built for {rec.get('arch')} {rec.get('config')}")
+                if s == "repair":
+                    if rec.get("gate") != file_or_none(p.gate):
+                        raise Refused(f"repair: built with another gate list than {p.gate}; run from repair on")
+                    if want and p.try_tool("unity") is not None:
+                        cur_refs = {asm.name: {r.name: sha256(r) for r in resolve_replacement_references(p, asm)}
+                                    for asm in p.pack.assemblies if asm.name in want}
+                        if rec.get("replacement_references") != cur_refs:
+                            raise Refused("repair: built with other replacement references; run from repair on")
                 check_outputs(rec, folder, s, exact=(p.linked, "*.dll") if s == "link" else None)
+            rec_tc = rec.get("toolchain") or {}
+            expected_tc = set(stage_toolchain(p, s))
             for k, v in mine.items():
-                if k in rec.get("toolchain", {}) and rec["toolchain"][k] != v:
+                if s != "recover" and k in expected_tc:
+                    if rec_tc.get(k) != v:
+                        raise Refused(f"{s}: made with another {k} than this {stage} stage's; run from {s} on")
+                elif k in rec_tc and rec_tc[k] != v:
                     raise Refused(f"{s}: made with another {k} than this {stage} stage's; run from {s} on")
             after = digest
     except Refused as e:
@@ -608,6 +689,8 @@ def cached_recovery(src, game, pack):
         raise Refused(f"{record}: {e}")
     if not isinstance(rec, dict) or rec.get("format") != PROVENANCE_FORMAT or rec.get("stage") != "recover":
         raise Refused(f"{record} is not a format {PROVENANCE_FORMAT} record of a recover stage")
+    if rec.get("radical_api") != API["pipeline"]:
+        raise Refused(f"{record} was written by Radical pipeline API {rec.get('radical_api')!r}, not {API['pipeline']}")
     check_recover_record(rec, pack, "--rewind-output")
     check_outputs(rec, src, "--rewind-output", exact=(src / "assemblies", "*.dll"))
     files = {}
@@ -623,7 +706,6 @@ def cached_recovery(src, game, pack):
 
 def stage_recover(p, a):
     names = p.pack.names()
-    invalidate(p, "recover")
     p.need("game")
     try:
         checked = check_game(p.game, p.pack)
@@ -638,6 +720,11 @@ def stage_recover(p, a):
                 raise Refused(f"it was recovered from {rec['game'].get('build')}, not from the installed {checked.build}")
         except Refused as e:
             sys.exit(f"refusing the Rewind output: {e}")
+        dst_root = p.rewind_out.resolve()
+        if (same_path(src, dst_root) or is_under(src, dst_root) or is_under(dst_root, src)
+                or any(is_under(f, dst_root) for f in files.values())):
+            sys.exit(f"refusing the Rewind output: {src} overlaps this build's recovery folder ({dst_root}); "
+                     "run from repair on, or import from another --work folder")
         # Only what the pipeline needs: the game assemblies and what they reference, transitively (Cecil, in the
         # repair tools). The engine and class library stubs among them are what the repair engine resolves against.
         exe = build_repairs(p)
@@ -651,6 +738,7 @@ def stage_recover(p, a):
         for l in lines:
             if l.startswith("missing "):
                 log(f"  note: {src} has no {l[len('missing '):]}.dll, which the game's code references")
+        invalidate(p, "recover")
         out = fresh(p.rewind_out)
         dst = out / "assemblies"
         dst.mkdir()
@@ -666,6 +754,9 @@ def stage_recover(p, a):
     p.need("rewind", "signatures")
     if not p.rewind.is_file():
         sys.exit(f"no Rewind at {p.rewind} (the game pack's toolchain.rewind)")
+    if not p.signatures.is_file():
+        sys.exit(f"no signature library at {p.signatures} (the game pack's toolchain.signatures)")
+    invalidate(p, "recover")
     out = fresh(p.rewind_out)
     rewind_log = p.root / "rewind.log"
     run(rewind_command(p, checked.binary, checked.metadata, out), out=rewind_log)
@@ -738,8 +829,18 @@ def check_written(p, exe, asm, dll, log_path):
         sys.exit(f"{asm.name}: the written {Path(dll).name} names what the pack forbids; see {log_path}")
 
 
-def stage_repair(p, a):
+def stage_repair(p, a, reset_gate=True):
+    p.need("engine", "cecil")
+    swap = replaced(p, a)
+    if swap:
+        p.need("unity")
+        for asm in p.pack.assemblies:
+            if asm.name in swap:
+                replacement_references(p, asm)
     after = check_chain(p, a, "repair")
+    # A top-level repair run starts the compile gate afresh: a rule may have made a gated method compile.
+    if reset_gate and p.gate.is_file():
+        inside_work(p.gate).unlink()
     invalidate(p, "repair")
     exe = build_repairs(p)
     src = p.rewind_out / "assemblies"
@@ -748,7 +849,6 @@ def stage_repair(p, a):
         shutil.copy2(f, il)
     report = []
     count = lambda path: [l.split("\t") for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    swap = replaced(p, a)
     for asm in p.pack.assemblies:
         name = asm.name
         before = p.root / f"gaps-{name}-rewind.txt"
@@ -788,28 +888,37 @@ def stage_repair(p, a):
                  extra={"gate": file_or_none(p.gate), "replacement_references": refs})
 
 
-def replacement_references(p, asm):
+def resolve_replacement_references(p, asm):
     """The replacement's references, each looked up by file name where UnityLinker looks: the class libraries, their
-    facades and the player's engine modules. Each must resolve to a regular file in that folder."""
-    p.need("unity")
+    facades and the player's engine modules. Each must resolve to a regular file in that folder. Raises Refused."""
+    if p.unity is None:
+        raise Refused(f"{asm.name}'s replacement needs --unity")
     dirs = (p.bcl, p.bcl / "Facades", p.engine_managed)
     out = []
     for r in asm.replacement.references:
         if not packs.REFERENCE.fullmatch(r) or not packs.safe_file_name(r):
-            sys.exit(f"{asm.name}'s replacement references {r!r}, which is not a .dll file name")
+            raise Refused(f"{asm.name}'s replacement references {r!r}, which is not a .dll file name")
         hit = None
         for d in dirs:
             f = d / r
             if f.is_file():
                 res = f.resolve()
                 if not same_path(res.parent, d.resolve()):
-                    sys.exit(f"{asm.name}'s replacement reference {f} resolves to {res}, outside {d}")
+                    raise Refused(f"{asm.name}'s replacement reference {f} resolves to {res}, outside {d}")
                 hit = res
                 break
         if hit is None:
-            sys.exit(f"{asm.name}'s replacement references {r}, which isn't in {', '.join(str(d) for d in dirs)}")
+            raise Refused(f"{asm.name}'s replacement references {r}, which isn't in {', '.join(str(d) for d in dirs)}")
         out.append(hit)
     return out
+
+
+def replacement_references(p, asm):
+    p.need("unity")
+    try:
+        return resolve_replacement_references(p, asm)
+    except Refused as e:
+        sys.exit(str(e))
 
 
 def build_replacement(p, asm, out):
@@ -915,6 +1024,9 @@ def stage_il2cpp(p, a):
         if not found:
             sys.exit(f"il2cpp failed (exit {rc}) with no C++ error to map; see {p.arch_dir / 'il2cpp.log'}")
         cpp = p.il2cpp_out / "cpp"
+        if not p.ildump.is_file():
+            sys.exit(f"il2cpp failed (exit {rc}); no {p.ildump} to map C++ errors (run the tools or repair stage); "
+                     f"see {p.arch_dir / 'il2cpp.log'}")
         tables, methods = {}, {}
         for n in p.pack.names():
             listing = p.arch_dir / f"methods-{n}.tsv"
@@ -932,10 +1044,11 @@ def stage_il2cpp(p, a):
         new = [k for k in wanted if k not in known]
         if not new:
             sys.exit(f"il2cpp failed (exit {rc}) in methods already gated; see {p.arch_dir / 'il2cpp.log'}")
+        p.gate.parent.mkdir(parents=True, exist_ok=True)
         with open(p.gate, "a", encoding="utf-8") as f:
             f.writelines(f"{asm}\t{name}\n" for asm, name in new)
         log(f"  round {attempt}: {len(new)} more methods to gate ({p.gate}); repairing and linking again")
-        stage_repair(p, a)
+        stage_repair(p, a, reset_gate=False)
         stage_link(p, a)
         after = check_chain(p, a, "il2cpp")
     sys.exit("il2cpp still fails after 8 rounds of gating")
@@ -1057,32 +1170,63 @@ def stage_package(p, a):
 def stage_vpk(p, a):
     if not p.vita:
         sys.exit(f"vpk: only for --arch {VITA_ARCH} (the PS Vita)")
+    if not p.pack.vita:
+        sys.exit("vpk: the pack has no vita section (title_id, title, data), which the armv7 target needs "
+                 "(docs/game-pack.md)")
     p.need("unity")
-    after = check_chain(p, a, "vpk")
+    check_chain(p, a, "vpk")
     import vita
     # The GC mode: the option, else the pack's (what the game shipped with), else vita.py's default.
     gc = a.vita_gc_time_slice_ms if a.vita_gc_time_slice_ms is not None else p.pack.vita.gc_time_slice_ms
-    # The settings are checked before the last VPK goes: a bad value leaves it, and its record, as they were.
+    # Settings and inputs are checked before the build runs, and vita.build stages downloads before replacing
+    # files in p.vpk: a bad value, an invalid package, a lost lock, or a VPK checksum mismatch leaves the last
+    # VPK and its record intact.
     try:
         vita.settings(a.vita_heap_mb, a.vita_opt, gc)
+        vita.title_id(p.package)
+        vita.package_files(p.package)
+        vita.unity_files(p.unity)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
-    invalidate(p, "vpk")
     try:
         used = vita.build(p.package, p.unity, inside_work(p.vpk), host=a.vita_host, jobs=a.vita_jobs,
                           heap_mb=a.vita_heap_mb, opt=a.vita_opt, gc_time_slice_ms=gc)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
-    # The record names what was built: the sources and Unity's files the build host had, by the digests that keyed
-    # their copies there. Anything that changed here meanwhile makes the record refuse.
+    # The record names what was built: the package, Radical sources and Unity files the build host actually had.
+    # Re-check the chain and package after the build so a package replaced during the lock wait is recorded under its
+    # own provenance (if valid and unchanged since upload), and any edit after upload makes the stage refuse.
+    try:
+        after = check_chain(p, a, "vpk")
+    except SystemExit:
+        if p.vpk.exists():
+            shutil.rmtree(inside_work(p.vpk))
+        raise
+    try:
+        _, cur_pkg = vita.package_files(p.package)
+        cur_tid = vita.title_id(p.package)
+    except vita.Failed as e:
+        if p.vpk.exists():
+            shutil.rmtree(inside_work(p.vpk))
+        sys.exit(f"vpk: package became invalid during the build ({e}); run the vpk stage again")
     mine = toolchain(p, stage_toolchain(p, "vpk"))
     for k in ("radical_sources", "libil2cpp"):
         if used[k] != mine[k]:
-            shutil.rmtree(inside_work(p.vpk))
+            if p.vpk.exists():
+                shutil.rmtree(inside_work(p.vpk))
             sys.exit(f"vpk: {k} changed during the build; run the vpk stage again")
+    if used.get("package") != cur_pkg or used.get("package_record") != after or used.get("title_id") != cur_tid:
+        if p.vpk.exists():
+            shutil.rmtree(inside_work(p.vpk))
+        sys.exit("vpk: package changed during the build; run the vpk stage again")
+    if cur_tid != p.pack.vita.title_id:
+        if p.vpk.exists():
+            shutil.rmtree(inside_work(p.vpk))
+        sys.exit(f"vpk: package title_id {cur_tid!r} does not match pack {p.pack.vita.title_id!r}")
     write_record(p, a, "vpk", after, ["radical_vita_game.vpk"],
                  extra={"vita_build": {"host": a.vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
-                                       "gc_time_slice_ms": used["gc_time_slice_ms"]}})
+                                       "gc_time_slice_ms": used["gc_time_slice_ms"],
+                                       "package": used["package"], "title_id": used["title_id"]}})
     log(f"vpk: {p.vpk / 'radical_vita_game.vpk'}")
 
 
@@ -1145,9 +1289,6 @@ def main(argv=None):
     if a.rewind_output and "recover" not in stages:
         sys.exit("--rewind-output is for the recover stage")
     p = Paths(a, pack)
-    # A repair run starts the compile gate afresh: a rule may have made a gated method compile.
-    if "repair" in stages and p.gate.is_file():
-        p.gate.unlink()
     WORK.mkdir(parents=True, exist_ok=True)
     p.root.mkdir(parents=True, exist_ok=True)
     if pack:

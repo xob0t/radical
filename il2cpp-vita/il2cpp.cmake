@@ -73,7 +73,8 @@ set(_UNITY_WARN -w)
 # defined (-fwrapv; Unity's GNU toolchain passes -fno-strict-overflow). .NET floating point does no fused multiply-add.
 # -U_GNU_SOURCE: Radical's own build defines it for newlib (the root CMakeLists.txt), but with it newlib declares the
 # GNU strerror_r, and libil2cpp's class-library PAL expects the POSIX one. Unity's code is built as gate 1 built it.
-set(RADICAL_IL2CPP_FLAGS ${RADICAL_OPT} -g -ffunction-sections -fdata-sections -fno-strict-aliasing -fno-strict-overflow
+separate_arguments(_RADICAL_OPT_LIST UNIX_COMMAND "${RADICAL_OPT}")
+set(RADICAL_IL2CPP_FLAGS ${_RADICAL_OPT_LIST} -g -ffunction-sections -fdata-sections -fno-strict-aliasing -fno-strict-overflow
   -fwrapv -ffp-contract=off -fexceptions -U_GNU_SOURCE)
 # C++ only: config/radical-prefix.h (Baselib's enum-size guard, see there).
 set(RADICAL_IL2CPP_PREFIX $<$<COMPILE_LANGUAGE:CXX>:-include ${_V}/config/radical-prefix.h>)

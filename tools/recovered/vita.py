@@ -8,8 +8,8 @@ C++), il2cpp_data/ (the metadata and the class libraries' resources) and radical
 build.py's vpk stage runs this; it can also be run on its own.
 
 What goes to the build host, under /opt/vita3k/radical (outside any repository), each only when its content changed:
-- Radical's sources: git's tracked files and untracked ones that aren't ignored, without work/ (as
-  tools/vita-engine/build.sh sends them), to game/<title>/src;
+- Radical's build sources (CMakeLists.txt, runtime/, hosts/vita/, il2cpp-vita/: tracked files and untracked ones that
+  aren't ignored), to game/<title>/src;
 - Unity's libil2cpp and the parts of external/ it needs, from the local Unity extraction, read-only, to
   unity-il2cpp-<digest>. The digest is the SHA-256 of their names and contents, the value the vpk stage's provenance
   records, so another Unity build or a changed file gets its own copy. A copy is unpacked into a folder of its own and
@@ -39,6 +39,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -53,8 +54,33 @@ REMOTE = "/opt/vita3k/radical"
 IMAGE = "vitasdk/vitasdk"
 UNITY_PARTS = ("libil2cpp", "external/bdwgc", "external/baselib", "external/xxHash", "external/zlib", "external/google")
 PACKAGE_PARTS = ("cpp", "il2cpp_data", "radical-game.txt")
+# Only what CMake configures and compiles for a Vita game VPK (CMakeLists.txt -> hosts/vita/game.cmake ->
+# il2cpp-vita/il2cpp.cmake + runtime/*), so editing docs/, tools/, tests/ or hosts/pc/ does not invalidate the build.
+SOURCE_PATHS = ("CMakeLists.txt", "runtime", "hosts/vita", "il2cpp-vita")
 PROVENANCE = "provenance.json"  # build.py's record of the package stage
-RETIME = (HERE / "retime.py").read_text(encoding="utf-8")
+# Versioned marker written only after verifying the unpacked remote tree's content_digest. Older bare .sha256 markers
+# written before remote verification and unique temp dirs are ignored.
+DIGEST_MARKER = ".sha256.v2"
+VERIFY_TREE = (
+    "import hashlib, os, sys\n"
+    "root, want = sys.argv[1], sys.argv[2]\n"
+    "files = []\n"
+    "for d, _, ns in os.walk(root):\n"
+    "    for n in ns:\n"
+    "        p = os.path.join(d, n)\n"
+    "        files.append((os.path.relpath(p, root).replace(os.sep, '/'), p))\n"
+    "files.sort()\n"
+    "h = hashlib.sha256()\n"
+    "for name, p in files:\n"
+    "    h.update(name.encode('utf-8') + b'\\0')\n"
+    "    with open(p, 'rb') as fh:\n"
+    "        for c in iter(lambda: fh.read(1 << 20), b''):\n"
+    "            h.update(c)\n"
+    "    h.update(b'\\0')\n"
+    "got = h.hexdigest()\n"
+    "if got != want:\n"
+    "    sys.exit(f'unpacked digest {got} != {want}')\n"
+)
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 # The defaults of hosts/vita/game.cmake (RADICAL_VITA_HEAP_MB) and il2cpp-vita/il2cpp.cmake (RADICAL_OPT). Every build
 # passes its values, defaults too.
@@ -67,6 +93,16 @@ DEFAULT_GC_TIME_SLICE_MS = 3
 OPT = re.compile(r"-[A-Za-z0-9_=.,+-]+( -[A-Za-z0-9_=.,+-]+)*")
 CMAKE_DEF = re.compile(r"-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?=[A-Za-z0-9_=.,:/+-]*")
 LOCK_WAIT = 3600
+LOCK_LOST_RC = 42
+ARTIFACT_SHA_PREFIX = "RADICAL_ARTIFACT_SHA256 "
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+ARTIFACTS = (
+    ("build/radical_vita_game.vpk", "radical_vita_game.vpk"),
+    ("build/radical_vita_game.map", "radical_vita_game.map"),
+    ("build/size.txt", "size.txt"),
+    ("build.log", "build.log"),
+    ("cmake.log", "cmake.log"),
+)
 
 
 class Failed(Exception):
@@ -131,7 +167,7 @@ def title_id(package):
 
 
 def files_of(root, parts):
-    """(path, name in the archive) for every file under root/part, sorted; a part may be a file."""
+    """(path, name in the archive) for every file under root/part, sorted by archive name; a part may be a file."""
     out = []
     root = Path(root)
     for part in parts:
@@ -139,11 +175,12 @@ def files_of(root, parts):
         if p.is_file():
             out.append((p, part))
         elif p.is_dir():
-            for f in sorted(p.rglob("*")):
+            for f in p.rglob("*"):
                 if f.is_file():
                     out.append((f, f.relative_to(root).as_posix()))
         else:
             raise Failed(f"no {p}")
+    out.sort(key=lambda x: x[1])
     return out
 
 
@@ -171,11 +208,19 @@ def package_files(package):
             raise Failed(f"{f} is gone; run the package stage again")
         if package not in r.parents or not stat.S_ISREG(os.lstat(f).st_mode):
             raise Failed(f"{f} is not a regular file inside {package}")
-        if sha256(r) != listed[rel]:
-            raise Failed(f"{f} is not the file the package stage wrote; run it again")
         if rel == "radical-game.txt" or rel.split("/", 1)[0] in ("cpp", "il2cpp_data"):
+            fh_hash = hashlib.sha256()
+            h.update(rel.encode("utf-8") + b"\0")
+            with open(r, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    fh_hash.update(chunk)
+                    h.update(chunk)
+            h.update(b"\0")
+            if fh_hash.hexdigest() != listed[rel]:
+                raise Failed(f"{f} is not the file the package stage wrote; run it again")
             out.append((r, rel))
-            h.update(f"{rel}\0{listed[rel]}\n".encode("utf-8"))
+        elif sha256(r) != listed[rel]:
+            raise Failed(f"{f} is not the file the package stage wrote; run it again")
     names = {rel for _, rel in out}
     for part in PACKAGE_PARTS:
         if part not in names and not any(n.startswith(part + "/") for n in names):
@@ -193,7 +238,8 @@ def package_files(package):
 
 
 def source_files():
-    r = subprocess.run(["git", "-C", str(REPO), "ls-files", "-co", "--exclude-standard", "-z"], capture_output=True)
+    r = subprocess.run(["git", "-C", str(REPO), "ls-files", "-co", "--exclude-standard", "-z", "--", *SOURCE_PATHS],
+                       capture_output=True)
     if r.returncode != 0:
         raise Failed("git ls-files failed in " + str(REPO))
     names = sorted(n for n in r.stdout.decode("utf-8").split("\0") if n and not n.startswith("work/"))
@@ -201,18 +247,15 @@ def source_files():
 
 
 def content_digest(files):
-    """SHA-256 of each file's name and content, in order."""
+    """SHA-256 of each file's name and content, sorted by archive name."""
     h = hashlib.sha256()
-    for f, name in files:
+    for f, name in sorted(files, key=lambda x: x[1]):
         h.update(name.encode("utf-8") + b"\0")
         with open(f, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
         h.update(b"\0")
     return h.hexdigest()
-
-
-_unity = {}
 
 
 def unity_files(unity):
@@ -224,24 +267,103 @@ def unity_files(unity):
 
 
 def unity_digest(unity):
-    """content_digest of unity_files: it names the copy on the build host, and the vpk stage records it. Computed once
-    per process and folder."""
-    key = str(Path(unity).resolve())
-    if key not in _unity:
-        _unity[key] = content_digest(unity_files(unity))
-    return _unity[key]
+    """content_digest of unity_files: it names the copy on the build host, and the vpk stage records it."""
+    return content_digest(unity_files(unity))
+
+
+def retime_script():
+    """Loads retime.py on demand (after acquiring the build lock, not at import time)."""
+    return (HERE / "retime.py").read_text(encoding="utf-8")
+
+
+def package_snapshot(package):
+    """Reads and validates a package consistently: returns (files, content_digest, record_digest, title_id).
+    Raises Failed if the provenance record or files change while being read."""
+    package = Path(package).resolve()
+    rec_path = package / PROVENANCE
+    try:
+        rec_before = sha256(rec_path)
+    except OSError as e:
+        raise Failed(f"{package} has no readable provenance record ({PROVENANCE}): {e}")
+    files, digest = package_files(package)
+    tid = title_id(package)
+    try:
+        rec_after = sha256(rec_path)
+    except OSError as e:
+        raise Failed(f"{rec_path} disappeared while reading the package: {e}")
+    if rec_before != rec_after:
+        raise Failed(f"{rec_path} changed while reading the package; run the vpk stage again")
+    return files, digest, rec_after, tid
+
+
+class _Lock:
+    def __init__(self, owner_path, token, proc):
+        self.owner_path = owner_path
+        self.token = token
+        self.proc = proc
+
+    def check_alive(self):
+        if self.proc is not None and self.proc.poll() is not None:
+            raise Failed("remote lock ssh session ended unexpectedly")
+
+
+def lock_check_sh(lock, owner_path=None):
+    """Shell snippet that aborts with LOCK_LOST_RC if the remote lock owner token no longer matches."""
+    if lock is None:
+        return ""
+    path = lock.owner_path if owner_path is None else owner_path
+    return (f"[ \"$(cat {shlex.quote(path)} 2>/dev/null || true)\" = "
+            f"{shlex.quote(lock.token)} ] || {{ echo 'lock ownership lost' >&2; exit {LOCK_LOST_RC}; }}; ")
+
+
+def verify_remote_lock(host, lock):
+    """Verifies the lock ssh session is still alive and the remote owner token still matches this build."""
+    if lock is None:
+        return
+    lock.check_alive()
+    got = ssh(host, f"cat {shlex.quote(lock.owner_path)} 2>/dev/null || true").strip()
+    if got != lock.token:
+        raise Failed("remote lock ownership lost")
+
+
+def parse_artifact_hashes(stdout, build_id):
+    """Parses RADICAL_ARTIFACT_SHA256 <build_id> <name> <sha256> lines from the container build's stdout.
+    Returns ({local_name: sha256}, visible_lines)."""
+    hashes = {}
+    visible = []
+    allowed = {local for _, local in ARTIFACTS}
+    for line in (stdout or "").splitlines():
+        if line.startswith(ARTIFACT_SHA_PREFIX):
+            parts = line.split()
+            if len(parts) == 4 and parts[1] == build_id and parts[2] in allowed and SHA256_HEX.fullmatch(parts[3]):
+                hashes[parts[2]] = parts[3]
+                continue
+        visible.append(line)
+    return hashes, visible
 
 
 @contextmanager
 def remote_lock(host, name, wait=LOCK_WAIT):
     """Holds flock on <REMOTE>/locks/<name>.lock on the build host while the block runs. A remote process holds it
-    while this ssh session's input stays open, so the lock goes when this process ends, however it ends."""
+    while this ssh session's input stays open, so the lock goes when this process ends, however it ends. Writes a
+    unique owner token atomically to <name>.owner under the lock (and removes it on exit while still holding the
+    lock) so stale uploads, builds, or downloads from a dropped session cannot act on or return another build's state."""
     path = f"{REMOTE}/locks/{name}.lock"
+    owner_path = f"{REMOTE}/locks/{name}.owner"
+    token = secrets.token_hex(12)
+    helper = (
+        'tok="$1"; own="$2"; tmp="$own.tmp.$$"; '
+        'cleanup() { rm -f "$tmp"; [ "$(cat "$own" 2>/dev/null || true)" = "$tok" ] && rm -f "$own"; true; }; '
+        'trap cleanup EXIT; '
+        'trap \'cleanup; trap - EXIT; exit 1\' HUP INT TERM; '
+        'printf "%s\\n" "$tok" > "$tmp" && mv -f "$tmp" "$own" && echo LOCKED && cat >/dev/null'
+    )
     command = (f"mkdir -p {REMOTE}/locks && exec flock -w {int(wait)} {shlex.quote(path)} "
-               f"sh -c 'echo LOCKED; exec cat >/dev/null'")
+               f"sh -c {shlex.quote(helper)} _ {shlex.quote(token)} {shlex.quote(owner_path)}")
     log(f"taking {host}:{path}")
     t = time.time()
-    proc = subprocess.Popen(["ssh", host, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    proc = subprocess.Popen(["ssh", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", host, command],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     if proc.stdout.readline().strip() != b"LOCKED":
         proc.kill()
         proc.wait()
@@ -249,124 +371,324 @@ def remote_lock(host, name, wait=LOCK_WAIT):
     if time.time() - t > 5:
         log(f"  waited {time.time() - t:.0f} s for it")
     try:
-        yield
+        yield _Lock(owner_path, token, proc)
     finally:
-        proc.stdin.close()
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
         try:
             proc.wait(timeout=60)
         except subprocess.TimeoutExpired:
             proc.kill()
 
 
-def tar_of(files):
+def tar_and_digest(files):
+    """Reads each file once into a gzip'd tar, returning (tar bytes, content_digest of those exact bytes, raw size)."""
     buf = io.BytesIO()
+    h = hashlib.sha256()
+    total = 0
     with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tar:
-        for f, name in files:
-            tar.add(str(f), arcname=name, recursive=False)
-    return buf.getvalue()
+        for f, name in sorted(files, key=lambda x: x[1]):
+            with open(f, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                raw = fh.read()
+            h.update(name.encode("utf-8") + b"\0")
+            h.update(raw)
+            h.update(b"\0")
+            total += len(raw)
+            info = tarfile.TarInfo(name=name)
+            info.size = len(raw)
+            info.mode = stat.S_IMODE(st.st_mode)
+            info.mtime = int(st.st_mtime)
+            tar.addfile(info, io.BytesIO(raw))
+    return buf.getvalue(), h.hexdigest(), total
 
 
-def send(host, files, remote_dir, digest):
-    """Replaces remote_dir with the files (a gzip'd tar over ssh) unless its .sha256 is digest already. Only under the
-    title's lock, which makes remote_dir.new this build's."""
+def tar_of(files):
+    return tar_and_digest(files)[0]
+
+
+def send(host, files, remote_dir, digest=None, require_digest=False, lock=None):
+    """Replaces remote_dir with the files (a gzip'd tar over ssh) unless its DIGEST_MARKER already matches.
+    Unpacks into a per-upload unique temp dir, verifies the unpacked tree's digest on the remote host, writes the
+    digest marker only after verification, and atomically swaps it into place (checking the lock owner token when
+    `lock` is given). Returns (uploaded, digest)."""
     q = shlex.quote(remote_dir)
-    if ssh(host, f"cat {q}/.sha256 2>/dev/null || true").strip() == digest:
-        return False
-    size = sum(f.stat().st_size for f, _ in files)
-    log(f"sending {len(files)} files, {size / 2**20:.1f} MiB -> {host}:{remote_dir}")
+    mq = shlex.quote(DIGEST_MARKER)
+    if lock is not None:
+        lock.check_alive()
+    lock_check = lock_check_sh(lock)
+    have = ssh(host, f"set -e; {lock_check}cat {q}/{mq} 2>/dev/null || true").strip()
+    if digest is None:
+        digest = content_digest(files)
+    if have == digest:
+        if lock is not None:
+            lock.check_alive()
+        return False, digest
     t = time.time()
-    data = tar_of(files)
-    ssh(host, f"rm -rf {q}.new && mkdir -p {q}.new && tar xzf - -C {q}.new && "
-              f"python3 -c {shlex.quote(RETIME)} {q} {q}.new && "
-              f"echo {digest} > {q}.new/.sha256 && rm -rf {q} && mv -T {q}.new {q}", stdin=data)
+    data, actual_digest, size = tar_and_digest(files)
+    if require_digest and actual_digest != digest:
+        raise Failed(f"{remote_dir}: files changed while reading them; run the package stage again")
+    if have == actual_digest:
+        verify_remote_lock(host, lock)
+        return False, actual_digest
+    if lock is not None:
+        lock.check_alive()
+    nonce = secrets.token_hex(6)
+    tmp_q = shlex.quote(f"{remote_dir}.tmp-{nonce}")
+    old_q = shlex.quote(f"{remote_dir}.old-{nonce}")
+    log(f"sending {len(files)} files, {size / 2**20:.1f} MiB -> {host}:{remote_dir}")
+    cmd = (f"set -e; trap 'rm -rf {tmp_q} {old_q}' EXIT; "
+           f"mkdir -p {tmp_q}; tar xzf - -C {tmp_q}; "
+           f"python3 -c {shlex.quote(VERIFY_TREE)} {tmp_q} {actual_digest}; "
+           f"python3 -c {shlex.quote(retime_script())} {q} {tmp_q}; "
+           f"printf '%s\\n' {actual_digest} > {tmp_q}/{mq}; "
+           f"{lock_check}"
+           f"if [ -e {q} ]; then mv -T {q} {old_q}; fi; "
+           f"mv -T {tmp_q} {q}; rm -rf {old_q}")
+    ssh(host, cmd, stdin=data)
+    if lock is not None:
+        lock.check_alive()
     log(f"  {len(data) / 2**20:.1f} MiB compressed, {time.time() - t:.0f} s")
-    return True
+    return True, actual_digest
 
 
-def publish_unity(host, files, remote_dir, digest):
-    """Unity's files, shared by every title's build and never changed once there: unpacked into a folder of this
-    build's own, made read-only and renamed into place in one step. A build that finds the folder sees it whole. When
-    two publish at once, the first rename wins and the other copy is dropped."""
+def publish_unity(host, files, remote_base=REMOTE, digest=None):
+    """Unity's files, shared by every title's build and never changed once there: unpacked into a per-upload unique
+    folder, verified on the remote host before stamping DIGEST_MARKER, made read-only and renamed into place in one
+    step. Older unverified unity-il2cpp-<hash> folders and bare .sha256 markers are ignored. Returns (published,
+    digest, remote_dir)."""
+    if digest is None:
+        digest = content_digest(files)
+    mq = shlex.quote(DIGEST_MARKER)
+    remote_dir = f"{remote_base}/unity-il2cpp-v2-{digest[:16]}"
     q = shlex.quote(remote_dir)
-    if ssh(host, f"cat {q}/.sha256 2>/dev/null || true").strip() == digest:
-        return False
+    if ssh(host, f"cat {q}/{mq} 2>/dev/null || true").strip() == digest:
+        return False, digest, remote_dir
+    data, actual_digest, size = tar_and_digest(files)
+    remote_dir = f"{remote_base}/unity-il2cpp-v2-{actual_digest[:16]}"
+    q = shlex.quote(remote_dir)
+    if ssh(host, f"cat {q}/{mq} 2>/dev/null || true").strip() == actual_digest:
+        return False, actual_digest, remote_dir
     tmp = shlex.quote(f"{remote_dir}.tmp-{secrets.token_hex(6)}")
-    size = sum(f.stat().st_size for f, _ in files)
     log(f"publishing {len(files)} files, {size / 2**20:.1f} MiB -> {host}:{remote_dir}")
-    ssh(host, f"mkdir -p {tmp} && tar xzf - -C {tmp} && echo {digest} > {tmp}/.sha256 && chmod -R a-w {tmp} && "
-              f"{{ mv -T {tmp} {q} 2>/dev/null || {{ chmod -R u+w {tmp}; rm -rf {tmp}; }}; }}",
-        stdin=tar_of(files))
-    have = ssh(host, f"cat {q}/.sha256 2>/dev/null || true").strip()
-    if have != digest:
-        raise Failed(f"{host}:{remote_dir} holds another copy (.sha256 {have or 'missing'}); remove it")
-    return True
+    cmd = (f"set -e; trap 'chmod -R u+w {tmp} 2>/dev/null || true; rm -rf {tmp}' EXIT; "
+           f"mkdir -p {tmp}; tar xzf - -C {tmp}; "
+           f"python3 -c {shlex.quote(VERIFY_TREE)} {tmp} {actual_digest}; "
+           f"printf '%s\\n' {actual_digest} > {tmp}/{mq}; "
+           f"chmod -R a-w {tmp}; "
+           f"mv -T {tmp} {q} 2>/dev/null || {{ chmod -R u+w {tmp}; rm -rf {tmp}; }}")
+    ssh(host, cmd, stdin=data)
+    have = ssh(host, f"cat {q}/{mq} 2>/dev/null || true").strip()
+    if have != actual_digest:
+        raise Failed(f"{host}:{remote_dir} holds another copy ({DIGEST_MARKER} {have or 'missing'}); remove it")
+    return True, actual_digest, remote_dir
 
 
 def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None):
-    """Builds the package into <out>/radical_vita_game.vpk. Returns what it was built from: radical_sources and
-    libil2cpp (their digests), heap_mb, opt and gc_time_slice_ms. Raises Failed."""
+    """Builds the package into <out>/radical_vita_game.vpk. Returns what it was built from: radical_sources,
+    libil2cpp, package (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt and
+    gc_time_slice_ms. Raises Failed."""
     package = Path(package).resolve()
     out = Path(out).resolve()
-    tid = title_id(package)
     eff = settings(heap_mb, opt, gc_time_slice_ms)
     for d in extra:
         if not CMAKE_DEF.fullmatch(d):
             raise Failed(f"CMake option {d!r}: -DNAME=value only")
         if re.match(r"-DRADICAL_GC_(INCREMENTAL|TIME_SLICE_MS)[:=]", d):
             raise Failed(f"CMake option {d!r}: the GC mode is --gc-time-slice-ms (the pack's vita.gc_time_slice_ms)")
-    pkg_files, pkg_digest = package_files(package)
-    unity_list = unity_files(unity)
-    u_digest = unity_digest(unity)
-    unity_remote = f"{REMOTE}/unity-il2cpp-{u_digest[:16]}"
-    src_files = source_files()
-    src_digest = content_digest(src_files)
-    game = f"{REMOTE}/game/{tid}"
+    # Fast-fail local validation before waiting for the remote lock; re-read inside the lock so edits or a replaced
+    # package during the wait are caught and built under the right title and provenance.
+    title_id(package)
+    package_files(package)
+    unity_files(unity)
+    for _ in range(4):
+        tid = title_id(package)
+        game = f"{REMOTE}/game/{tid}"
+        label = f"radical.game-build={tid}"
+        name = f"radical-game-build-{tid.lower()}-{secrets.token_hex(4)}"
+        with remote_lock(host, f"game-{tid}") as lock:
+            pkg_files, pkg_digest, pkg_rec_digest, cur_tid = package_snapshot(package)
+            if cur_tid != tid:
+                log(f"package title_id changed during lock wait ({tid} -> {cur_tid}); taking {cur_tid}'s lock")
+                continue
+            if lock is not None:
+                lock.check_alive()
+            lock_check = lock_check_sh(lock)
+            # Remove any container still running for an earlier holder of the lock (whose ssh was cut) and any
+            # leftover per-build staging dirs before replacing src/ or pkg/, checking lock ownership before each
+            # action. Avoid piping docker ps into xargs, which would mask docker ps failures.
+            ssh(host, f"set -e; {lock_check}"
+                      f"ids=$(docker ps -aq --filter label={shlex.quote(label)}); "
+                      f"if [ -n \"$ids\" ]; then {lock_check}docker rm -f $ids >/dev/null; fi; "
+                      f"{lock_check}rm -rf {shlex.quote(game)}/out-*")
+            unity_list = unity_files(unity)
+            _, u_digest, unity_remote = publish_unity(host, unity_list)
+            if lock is not None:
+                lock.check_alive()
+            src_files = source_files()
+            _, src_digest = send(host, src_files, f"{game}/src", lock=lock)
+            send(host, pkg_files, f"{game}/pkg", pkg_digest, require_digest=True, lock=lock)
 
-    defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{tid}/pkg",
-            f"-DUNITY_IL2CPP=/w/{Path(unity_remote).name}", f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}",
-            f"-DRADICAL_OPT={eff['opt']}"] + gc_defs(eff) + list(extra)
-    cmake = " ".join(shlex.quote(d) for d in defs)
-    # A fresh CMake cache every time, so only the options given here count; Ninja still rebuilds only what changed (a
-    # changed command line counts). The artifacts go first, so a failed build can't hand back the last one's.
-    script = f"""set -e
+            build_id = lock.token if lock is not None else secrets.token_hex(12)
+            stage_rel = f"out-{build_id}"
+            stage_remote = f"{game}/{stage_rel}"
+            container_owner = None
+            if lock is not None:
+                if lock.owner_path.startswith(REMOTE + "/"):
+                    container_owner = "/w/" + lock.owner_path[len(REMOTE) + 1:]
+                else:
+                    container_owner = lock.owner_path
+            c_lock_check = lock_check_sh(lock, container_owner)
+            mq = shlex.quote(DIGEST_MARKER)
+            c_inputs_check = (
+                f"[ \"$(cat src/{mq} 2>/dev/null || true)\" = {shlex.quote(src_digest)} ] "
+                f"|| {{ echo 'remote src changed' >&2; exit {LOCK_LOST_RC}; }}; "
+                f"[ \"$(cat pkg/{mq} 2>/dev/null || true)\" = {shlex.quote(pkg_digest)} ] "
+                f"|| {{ echo 'remote pkg changed' >&2; exit {LOCK_LOST_RC}; }}; "
+            )
+
+            defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{tid}/pkg",
+                    f"-DUNITY_IL2CPP=/w/{Path(unity_remote).name}", f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}",
+                    f"-DRADICAL_OPT={eff['opt']}"] + gc_defs(eff) + list(extra)
+            cmake = " ".join(shlex.quote(d) for d in defs)
+            stage_q = shlex.quote(f"/w/game/{tid}/{stage_rel}")
+            bid_q = shlex.quote(build_id)
+            pairs = " ".join(f"{shlex.quote(rmt)}:{shlex.quote(loc)}" for rmt, loc in ARTIFACTS)
+            locals_sh = " ".join(shlex.quote(loc) for _, loc in ARTIFACTS)
+            # A fresh CMake cache every time, so only the options given here count; Ninja still rebuilds only what
+            # changed (a changed command line counts). Lock ownership and input markers are checked before clearing
+            # or compiling, before and after copying artifacts into this build's unique staging dir, and each
+            # staged artifact's SHA-256 is emitted on stdout so the download proves provenance to this build.
+            script = f"""set -e
 cd /w/game/{tid}
+{c_lock_check}{c_inputs_check}
+out_dir={stage_q}
+rm -rf "$out_dir"
+mkdir -p "$out_dir"
 rm -f build/CMakeCache.txt build/radical_vita_game.vpk build/eboot.bin build/radical_vita_game build/size.txt \\
   build/radical_vita_game.map build.log cmake.log
-cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake {cmake} > cmake.log 2>&1 || {{ tail -40 cmake.log; exit 1; }}
-ninja -C build -k 0 -j{int(jobs)} > build.log 2>&1 || {{ grep -E "error|undefined reference|FAILED|multiple definition" build.log | head -120; exit 1; }}
+cmake -S src -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake {cmake} > cmake.log 2>&1 || {{
+  {c_lock_check}cp -f cmake.log "$out_dir/cmake.log" 2>/dev/null || true
+  if [ -f "$out_dir/cmake.log" ]; then
+    printf '{ARTIFACT_SHA_PREFIX}%s cmake.log %s\\n' {bid_q} "$(sha256sum "$out_dir/cmake.log" | awk '{{print $1}}')"
+  fi
+  tail -40 cmake.log
+  exit 1
+}}
+{c_lock_check}{c_inputs_check}
+ninja -C build -k 0 -j{int(jobs)} > build.log 2>&1 || {{
+  {c_lock_check}cp -f cmake.log "$out_dir/cmake.log" 2>/dev/null || true
+  cp -f build.log "$out_dir/build.log" 2>/dev/null || true
+  for f in build.log cmake.log; do
+    if [ -f "$out_dir/$f" ]; then
+      printf '{ARTIFACT_SHA_PREFIX}%s %s %s\\n' {bid_q} "$f" "$(sha256sum "$out_dir/$f" | awk '{{print $1}}')"
+    fi
+  done
+  grep -E "error|undefined reference|FAILED|multiple definition" build.log | head -120
+  exit 1
+}}
 arm-vita-eabi-size -A build/radical_vita_game > build/size.txt
+{c_lock_check}{c_inputs_check}
+for pair in {pairs}; do
+  src_f=${{pair%%:*}}
+  dst_f=${{pair#*:}}
+  if [ -f "$src_f" ]; then
+    cp -f "$src_f" "$out_dir/$dst_f"
+  fi
+done
+[ -f "$out_dir/radical_vita_game.vpk" ]
+{c_lock_check}{c_inputs_check}
+for dst_f in {locals_sh}; do
+  if [ -f "$out_dir/$dst_f" ]; then
+    printf '{ARTIFACT_SHA_PREFIX}%s %s %s\\n' {bid_q} "$dst_f" "$(sha256sum "$out_dir/$dst_f" | awk '{{print $1}}')"
+  fi
+done
 echo "warnings: $(grep -c 'warning:' build.log || true)"
-ls -la build/radical_vita_game.vpk build/eboot.bin
+ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
 """
-    label = f"radical.game-build={tid}"
-    name = f"radical-game-build-{tid.lower()}-{secrets.token_hex(4)}"
-    with remote_lock(host, f"game-{tid}"):
-        publish_unity(host, unity_list, unity_remote, u_digest)
-        send(host, src_files, f"{game}/src", src_digest)
-        send(host, pkg_files, f"{game}/pkg", pkg_digest)
-        log(f"building {tid} on {host} ({IMAGE}; heap {eff['heap_mb']} MiB, {eff['opt']}, {gc_text(eff)})")
-        t = time.time()
-        # A container still running for an earlier holder of the lock (whose ssh was cut) would write into this build.
-        r = subprocess.run(["ssh", host, f"docker ps -aq --filter label={label} | xargs -r docker rm -f >/dev/null; "
-                                         f"docker run --rm --name {name} --label {label} -v {REMOTE}:/w {IMAGE} "
-                                         f"bash -c {shlex.quote(script)}"])
-        out.mkdir(parents=True, exist_ok=True)
-        fetched = []
-        for remote, local in (("build/radical_vita_game.vpk", "radical_vita_game.vpk"),
-                              ("build/radical_vita_game.map", "radical_vita_game.map"), ("build/size.txt", "size.txt"),
-                              ("build.log", "build.log"), ("cmake.log", "cmake.log")):
-            dst = out / local
-            if dst.exists():
-                dst.unlink()
-            if r.returncode == 0 or local.endswith(".log"):
-                if subprocess.run(["scp", "-q", f"{host}:{game}/{remote}", str(dst)]).returncode == 0:
-                    fetched.append(dst)
-    log(f"  {time.time() - t:.0f} s; fetched {', '.join(p.name for p in fetched) or 'nothing'} into {out}")
-    if r.returncode != 0:
-        raise Failed(f"the build on {host} failed (exit {r.returncode}); see {out / 'build.log'}")
-    if not (out / "radical_vita_game.vpk").is_file():
-        raise Failed(f"no VPK came back from {host}")
-    return {"radical_sources": src_digest, "libil2cpp": u_digest, **eff}
+            if lock is not None:
+                lock.check_alive()
+            log(f"building {tid} on {host} ({IMAGE}; heap {eff['heap_mb']} MiB, {eff['opt']}, {gc_text(eff)})")
+            t = time.time()
+            r = None
+            tmp_out = None
+            out_existed = out.exists()
+            fetched = []
+            try:
+                r = subprocess.run(["ssh", host, f"docker run --rm --name {shlex.quote(name)} --label {shlex.quote(label)} "
+                                                 f"-v {REMOTE}:/w {IMAGE} bash -c {shlex.quote(script)}"],
+                                   stdout=subprocess.PIPE)
+                raw_out = getattr(r, "stdout", b"") or b""
+                if isinstance(raw_out, bytes):
+                    raw_out = raw_out.decode("utf-8", "replace")
+                expected_hashes, visible_lines = parse_artifact_hashes(raw_out, build_id)
+                if visible_lines:
+                    log("\n".join(visible_lines))
+                if lock is not None:
+                    lock.check_alive()
+                if r.returncode == LOCK_LOST_RC:
+                    raise Failed(f"remote lock ownership lost during build on {host}")
+                verify_remote_lock(host, lock)
+
+                if r.returncode == 0:
+                    if "radical_vita_game.vpk" not in expected_hashes:
+                        raise Failed(f"the build on {host} reported no VPK checksum")
+                    want_files = [local for _, local in ARTIFACTS if local in expected_hashes]
+                else:
+                    want_files = [local for _, local in ARTIFACTS if local.endswith(".log") and local in expected_hashes]
+
+                if want_files:
+                    out.mkdir(parents=True, exist_ok=True)
+                    tmp_out = out / f".fetch-{secrets.token_hex(6)}"
+                    tmp_out.mkdir()
+                    for local in want_files:
+                        dst = tmp_out / local
+                        scp_r = subprocess.run(["scp", "-q", f"{host}:{stage_remote}/{local}", str(dst)])
+                        if scp_r.returncode != 0 or not dst.is_file():
+                            if r.returncode == 0:
+                                raise Failed(f"failed to download {local} from {host}:{stage_remote}")
+                            continue
+                        got_sha = sha256(dst)
+                        if got_sha != expected_hashes[local]:
+                            raise Failed(f"downloaded {local} SHA-256 {got_sha} does not match this build's "
+                                         f"{expected_hashes[local]}")
+                        fetched.append(local)
+                    verify_remote_lock(host, lock)
+                    for local in fetched:
+                        os.replace(tmp_out / local, out / local)
+                    if r.returncode == 0:
+                        for _, local in ARTIFACTS:
+                            if local not in fetched and (out / local).exists():
+                                (out / local).unlink()
+            finally:
+                if tmp_out is not None and tmp_out.exists():
+                    shutil.rmtree(tmp_out, ignore_errors=True)
+                if not out_existed and out.is_dir():
+                    try:
+                        out.rmdir()
+                    except OSError:
+                        pass
+                if r is None or r.returncode != 0:
+                    try:
+                        subprocess.run(["ssh", host, f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true"],
+                                       capture_output=True, timeout=30)
+                    except Exception:
+                        pass
+                try:
+                    subprocess.run(["ssh", host, f"rm -rf {shlex.quote(stage_remote)} >/dev/null 2>&1 || true"],
+                                   capture_output=True, timeout=30)
+                except Exception:
+                    pass
+        log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {out}")
+        if r.returncode != 0:
+            raise Failed(f"the build on {host} failed (exit {r.returncode}); see {out / 'build.log'}")
+        if not (out / "radical_vita_game.vpk").is_file():
+            raise Failed(f"no VPK came back from {host}")
+        return {"radical_sources": src_digest, "libil2cpp": u_digest, "package": pkg_digest,
+                "package_record": pkg_rec_digest, "title_id": tid, **eff}
+    raise Failed("package title_id kept changing while waiting for the lock")
 
 
 def main():

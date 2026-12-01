@@ -126,7 +126,7 @@ Needed only for `--arch armv7`, the PS Vita ([vita-game.md](vita-game.md)). Its 
 | Key | Required | What it is |
 | --- | --- | --- |
 | `title_id` | yes | the VPK's title ID: four capital letters and five digits |
-| `title` | yes | the VPK's name, one line of at most 64 characters |
+| `title` | yes | the VPK's name, one line of at most 51 UTF-8 bytes (param.sfo's `STITLE` limit), without `;` or control characters |
 | `data` | yes | where the port stages the game's Unity data folder on the Vita: a plain path inside `ux0:radical-data/` (for example `ux0:radical-data/<game>/Data`). Radical's VPKs are safe eboots, which the kernel needs before it gives the GC its VM threads, and a safe eboot can't open `ux0:app`, the system's folders or the other devices' roots ([vita-il2cpp.md](vita-il2cpp.md), "What a safe eboot can open"). |
 | `platform` | yes | what `Application.platform` answers on the Vita: `WindowsPlayer`, `LinuxPlayer`, `OSXPlayer` or `Android`. A game's code branches on the player it shipped for (menus, input, saves), and its recovered code is that player's, so the pack says which one its Vita build behaves as. Unity's own Vita player (`PSP2`) is gone from Unity 6. On PC, Radical answers `WindowsPlayer`. |
 | `texture_pack` | no | the game port's texture pack on the Vita ([texture-pack.md](texture-pack.md)): its manifest's path, a plain file path inside `ux0:radical-data/` too (for example `ux0:radical-data/<game>/texture-pack/manifest.bin`). The port stages the manifest and its pages there. The game host opens it before the first scene loads, with a budget from free CDRAM ([vita-game.md](vita-game.md), "The texture pack"). |

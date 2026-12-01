@@ -120,6 +120,30 @@ class FramesTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("100-200: no frames", out)
 
+    def test_short_run_default_range(self):
+        rc, out = self.run_main(HEADER + "".join(row(i, 10 + i) for i in range(5)))
+        self.assertEqual(rc, 0)
+        self.assertIn("frames 0-4 (5)", out)
+        self.assertNotIn("no frames", out)
+
+    def test_hints_and_audio_primes(self):
+        cols = ["frame", "work_ms", "tp_preload_hits", "tp_main_loads", "tp_preload_waits", "tp_main_load_ms",
+                "tp_preloaded", "tp_preload_wasted", "tp_worker_ms", "tp_prepared_mib", "tp_hints",
+                "tp_preload_promoted", "au_plays", "au_main_ms", "au_clip_reads", "au_read_ms", "au_opens",
+                "au_open_ms", "au_file_ms", "au_start_ms", "au_worker_reads", "au_worker_opens", "au_worker_ms",
+                "au_starts", "au_start_delay_ms", "au_waiting", "au_primes"]
+        rows = ""
+        for i in range(15):
+            v = {c: 0 for c in cols}
+            v["frame"], v["work_ms"] = i, 12.0
+            if i == 12:
+                v["tp_hints"], v["tp_preload_promoted"], v["au_primes"] = 3, 2, 4
+            rows += "\t".join(str(v[c]) for c in cols) + "\n"
+        rc, out = self.run_main("\t".join(cols) + "\n" + rows)
+        self.assertEqual(rc, 0)
+        self.assertIn("3 hints (2 promoted)", out)
+        self.assertIn("4 primed", out)
+
 
 class GcColumns(unittest.TestCase):
     """The Vita host's GC columns: summed and their worst frame, not shown as peaks."""
