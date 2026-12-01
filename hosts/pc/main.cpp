@@ -26,9 +26,9 @@
 // render/texture_pack.h).
 //
 // Store APIs: Radical is store-agnostic and does not check or assume Steam or any other store.
-// When running an un-stubbed Steam binary on PC directly, --steam-appid <id> writes steam_appid.txt
-// into <work>/run so the game's steam_api64.dll finds it without relaunching through Steam; when
-// omitted, nothing is written.
+// When running an un-stubbed Steam binary on PC directly, --steam-appid <id> (non-zero uint32)
+// writes steam_appid.txt into <work>/run so the game's steam_api64.dll finds it without
+// relaunching through Steam; when omitted, any existing <work>/run/steam_appid.txt is removed.
 //
 // Everything after "--" is ignored, so radical can stand in a launcher command line
 // (e.g. a Steam launch option "<path>/radical.exe" --game "<game dir>" -- %command%).
@@ -54,7 +54,9 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cerrno>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -123,6 +125,20 @@ bool parse_mib(const wchar_t* v, int64_t& out) {
 bool is_dir(const std::wstring& p) {
     DWORD a = GetFileAttributesW(p.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// Non-zero unsigned 32-bit decimal integer (1..UINT32_MAX).
+bool parse_steam_appid(const std::wstring& s, uint32_t& out) {
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    for (wchar_t c : s) {
+        if (c < L'0' || c > L'9') return false;
+        v = v * 10 + uint64_t(c - L'0');
+        if (v > UINT32_MAX) return false;
+    }
+    if (v == 0) return false;
+    out = uint32_t(v);
+    return true;
 }
 
 // The names of the *.dll files in a folder (none if it doesn't exist).
@@ -487,7 +503,8 @@ void usage() {
                  "               [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>]\n"
                  "               [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]]\n"
                  "  --frames N          stop after N frames; default 0: run until the game quits or the window is closed\n"
-                 "  --steam-appid <id>  optional: write steam_appid.txt in <work>/run for un-stubbed Steam binaries\n"
+                 "  --steam-appid <id>  optional: write steam_appid.txt (1..4294967295) in <work>/run for un-stubbed\n"
+                 "                      Steam binaries; when omitted, any existing steam_appid.txt is removed\n"
                  "exit codes: 0 normal end; 1 runtime error (no game data or scene, a failed probe, suspended with\n"
                  "            nothing able to give focus back); 2 bad arguments or input script; 3 native crash\n");
 }
@@ -496,7 +513,8 @@ void usage() {
 
 int wmain(int argc, wchar_t** argv) {
     std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir,
-        pack_manifest, steam_appid;
+        pack_manifest;
+    uint32_t steam_appid = 0;
     int64_t pack_budget_mib = -1;  // -1: none given (no cap)
     int frames = 0;  // no limit
     bool ignore_quit = false, hand_scene = false;
@@ -514,12 +532,8 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--il2cpp-data" && i + 1 < argc) il2cpp_data_dir = argv[++i];
         else if (a == L"--plugins" && i + 1 < argc) plugins_dir = argv[++i];
         else if (a == L"--steam-appid" && i + 1 < argc) {
-            steam_appid = argv[++i];
-            bool ok = !steam_appid.empty();
-            for (wchar_t c : steam_appid)
-                if (c < L'0' || c > L'9') ok = false;
-            if (!ok) {
-                std::fprintf(stderr, "--steam-appid takes a numeric Steam app ID\n");
+            if (!parse_steam_appid(argv[++i], steam_appid)) {
+                std::fprintf(stderr, "--steam-appid takes a non-zero unsigned 32-bit integer (1..4294967295)\n");
                 return 2;
             }
         }
@@ -619,15 +633,39 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "cannot enter %s\n", narrow(run_dir).c_str());
         return 1;
     }
+    log_open(narrow(run_dir + L"\\radical.log").c_str());
     // Optional: when running an un-stubbed Steam binary, --steam-appid writes steam_appid.txt in the
-    // working directory so steam_api64.dll finds it without relaunching through Steam.
-    if (!steam_appid.empty()) {
-        if (std::FILE* f = _wfopen((run_dir + L"\\steam_appid.txt").c_str(), L"w")) {
-            std::fputs(narrow(steam_appid).c_str(), f);
-            std::fclose(f);
+    // working directory so steam_api64.dll finds it without relaunching through Steam. When omitted,
+    // remove any stale steam_appid.txt so an ID from an earlier run does not stay in effect.
+    const std::wstring appid_path = run_dir + L"\\steam_appid.txt";
+    if (steam_appid != 0) {
+        const std::string text = std::to_string(steam_appid);
+        std::FILE* f = _wfopen(appid_path.c_str(), L"wb");
+        bool ok = false;
+        int err = errno;
+        if (f) {
+            ok = std::fwrite(text.data(), 1, text.size(), f) == text.size() && std::fflush(f) == 0;
+            if (!ok) err = errno;
+            if (std::fclose(f) != 0 && ok) {
+                ok = false;
+                err = errno;
+            }
+        }
+        if (!ok) {
+            RERROR("host", "cannot write %s: %s", narrow(appid_path).c_str(), std::strerror(err));
+            std::fprintf(stderr, "cannot write %s: %s\n", narrow(appid_path).c_str(), std::strerror(err));
+            log_close();
+            return 1;
+        }
+    } else if (!DeleteFileW(appid_path.c_str())) {
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND) {
+            RERROR("host", "cannot remove stale %s: error %lu", narrow(appid_path).c_str(), err);
+            std::fprintf(stderr, "cannot remove stale %s: error %lu\n", narrow(appid_path).c_str(), err);
+            log_close();
+            return 1;
         }
     }
-    log_open(narrow(run_dir + L"\\radical.log").c_str());
     if (!pack_manifest.empty()) {
         render::texture_pack::OpenOptions options;
         if (preload_mib >= 0) options.preload_bytes = size_t(uint64_t(preload_mib) << 20);

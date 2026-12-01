@@ -33,6 +33,7 @@ EXE = REPO / "build" / "radical.exe"
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(TOOLS.parent / "coverage"))
+import common  # noqa: E402
 import compare  # noqa: E402
 import cpp_errors  # noqa: E402
 from helpers import CSC, driver, fresh  # noqa: E402
@@ -88,6 +89,21 @@ class CompareChecks(unittest.TestCase):
         self.assertEqual(seen[1][seen[1].index("--steam-appid") + 1], "480")
         self.assertEqual(seen[1][seen[1].index("--plugins") + 1], str(root / "plugins"))
 
+    def test_common_run_radical_steam_appid(self):
+        root = fresh("common-steam-appid")
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append(cmd)
+            return type("R", (), {"returncode": 0})()
+
+        env = common.child_env()
+        with mock.patch.object(common.subprocess, "run", side_effect=fake_run):
+            common.run_radical(EXE, root / "game", root, root / "schemas", 5, env)
+            common.run_radical(EXE, root / "game", root, root / "schemas", 5, env, steam_appid=1718460)
+        self.assertNotIn("--steam-appid", seen[0])
+        self.assertEqual(seen[1][seen[1].index("--steam-appid") + 1], "1718460")
+
 
 class HostRefusal(unittest.TestCase):
     """radical.exe on a synthetic game folder: store-agnostic startup, --steam-appid, --plugins and manifest checks."""
@@ -126,13 +142,48 @@ class HostRefusal(unittest.TestCase):
         self.assertFalse((root / "w" / "run" / "steam_appid.txt").exists())
 
     def test_steam_appid_option(self):
-        root = self.game("host-appid", with_plugins=False)
+        for valid in ("1", "480", "4294967295"):
+            with self.subTest(valid=valid):
+                root = self.game(f"host-appid-{valid}", with_plugins=False)
+                rc, out = self.run_host(root, "--steam-appid", valid)
+                self.assertEqual(rc, 1, out)
+                self.assertEqual((root / "w" / "run" / "steam_appid.txt").read_text(encoding="utf-8"), valid)
+        for bad in ("not-a-number", "", "0", "0000", "-1", "+480", "4294967296", "999999999999999999999", "480x"):
+            with self.subTest(bad=bad):
+                rc2, out2 = self.run_host(self.game("host-bad-appid", with_plugins=False), "--steam-appid", bad)
+                self.assertEqual(rc2, 2, out2)
+                self.assertIn("--steam-appid", out2)
+
+    def test_steam_appid_removed_when_omitted(self):
+        root = self.game("host-appid-clear", with_plugins=False)
+        appid_file = root / "w" / "run" / "steam_appid.txt"
         rc, out = self.run_host(root, "--steam-appid", "480")
         self.assertEqual(rc, 1, out)
-        self.assertEqual((root / "w" / "run" / "steam_appid.txt").read_text(encoding="utf-8"), "480")
-        rc2, out2 = self.run_host(self.game("host-bad-appid", with_plugins=False), "--steam-appid", "not-a-number")
-        self.assertEqual(rc2, 2, out2)
-        self.assertIn("--steam-appid", out2)
+        self.assertEqual(appid_file.read_text(encoding="utf-8"), "480")
+        # A subsequent run in the same --work without --steam-appid must remove the stale file.
+        rc2, out2 = self.run_host(root)
+        self.assertEqual(rc2, 1, out2)
+        self.assertFalse(appid_file.exists(), "stale steam_appid.txt was not removed")
+        log = (root / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("LoadLibrary", log)
+
+    def test_steam_appid_write_failure(self):
+        root = self.game("host-appid-write-fail", with_plugins=False)
+        # Pre-creating steam_appid.txt as a directory makes fopen(L"wb") fail reliably on Windows.
+        (root / "w" / "run" / "steam_appid.txt").mkdir(parents=True)
+        rc, out = self.run_host(root, "--steam-appid", "480")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("cannot write", out)
+        log = (root / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("cannot write", log)
+        self.assertNotIn("LoadLibrary", log)
+        # Omitting --steam-appid when a stale entry cannot be removed also fails explicitly.
+        rc2, out2 = self.run_host(root)
+        self.assertEqual(rc2, 1, out2)
+        self.assertIn("cannot remove stale", out2)
+        log2 = (root / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("cannot remove stale", log2)
+        self.assertNotIn("LoadLibrary", log2)
 
     def test_check_steam_api_removed(self):
         r = subprocess.run([str(EXE), "--check-steam-api", "steam_api64.dll"], capture_output=True, text=True, timeout=60)
@@ -796,7 +847,7 @@ class Options(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", str(TOOLS / "build.py"), "--api-version"], capture_output=True,
                            text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), {"pipeline": 4, "run_harness": 1, "vita_target": 6})
+        self.assertEqual(json.loads(r.stdout), {"pipeline": 4, "run_harness": 2, "vita_target": 6})
 
     def test_vita_target_options(self):
         """The vpk stage is the armv7 target's only, and armv7 builds Release only; both are refused before a pack
