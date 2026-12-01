@@ -20,7 +20,8 @@ its shader-cache with --keep-cache), run.txt is written (frames, env lines, RADI
 clear_saves with --clear-saves: the host empties the game's own save folder, the one it resolves, before the game
 starts) and the title launched. If radical-game.txt names a texture pack, the manifest staged there is read over FTP and its SHA-256
 pinned (RADICAL_TEXTURE_PACK_SHA256), unless an --env names the pack itself. While it runs, vitacompanion's perf (clocks, CPU load, the system's own fps count, battery) is logged
-every 10 s to perf.txt. The run ends at the log's RESULT line, when the app is gone without one, or at --seconds.
+every 10 s to perf.txt. The run ends at the log's RESULT line, when the app is gone without one, or at --seconds; run.txt and input.txt are then
+removed from the console so a later LiveArea launch starts normally.
 Then everything in that folder but the shader cache comes back to <out>/<run>/, with the game's saves: the
 persistentDataPath radical.log names (ux0:data/radical/<product>), and nothing else of ux0:data/radical.
 It passes (exit 0) only when radical.log names this run's ID, ends with RESULT exit 0, with --frames the icall
@@ -175,6 +176,23 @@ def launch_and_wait(c, title, log_path, marker_re, seconds, perf_log):
     return data, time.time() - t_launch, f"no RESULT line in {seconds} s"
 
 
+def remove_if_present(c, path):
+    """Removes a file from the console if present, reconnecting once on a dropped FTP socket."""
+    for attempt in range(2):
+        try:
+            c.remove(path)
+            return
+        except ftplib.error_perm:
+            return
+        except device.LOST:
+            if attempt == 0:
+                c.close()
+                continue
+            return
+        except Exception:
+            return
+
+
 def valid_data_path(path):
     """A path inside ux0:radical-data/, made of plain names (no .., no trailing or doubled slashes)."""
     return (bool(re.fullmatch(r"ux0:radical-data/[A-Za-z0-9_./-]+", path))
@@ -224,21 +242,29 @@ def run_game(c, a):
     if pack_digest is not None:
         lines.append(f"env RADICAL_TEXTURE_PACK_SHA256={pack_digest}")
         print(f"texture pack {pack}: manifest SHA-256 {pack_digest[:16]}... pinned for the run", flush=True)
-    if a.input:
-        c.put(a.input, f"{out}/input.txt")
-        lines.append(f"env RADICAL_INPUT_SCRIPT={out}/input.txt")
-    lines.append(f"env RADICAL_RUN_ID={run_id}")
-    c.put_bytes(("\n".join(lines) + "\n").encode(), f"{out}/run.txt")
-    (dest / "run.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    device.mark_run(c, title, run_id)
+    marked = False
+    ended = False
     try:
+        if a.input:
+            c.put(a.input, f"{out}/input.txt")
+            lines.append(f"env RADICAL_INPUT_SCRIPT={out}/input.txt")
+        lines.append(f"env RADICAL_RUN_ID={run_id}")
+        c.put_bytes(("\n".join(lines) + "\n").encode(), f"{out}/run.txt")
+        (dest / "run.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        device.mark_run(c, title, run_id)
+        marked = True
         with open(dest / "perf.txt", "w", encoding="utf-8") as perf:
             data, secs, how = launch_and_wait(c, title, f"{out}/radical.log", rb"RESULT exit -?[0-9]+", a.seconds,
                                               perf)
         print(f"{how} after {secs:.0f} s", flush=True)
         time.sleep(3)  # icall-report.txt and frames.tsv are written before RESULT exit; let log_close() finish and the process exit
     finally:
-        ended = device.end_run(c, title)  # quits it, confirms, then drops the marker; or leaves it
+        if marked:
+            ended = device.end_run(c, title)  # quits it, confirms, then drops the marker; or leaves it
+        # Remove run.txt and input.txt so a later manual launch from LiveArea isn't hijacked by test flags/scripts.
+        remove_if_present(c, f"{out}/run.txt")
+        if a.input:
+            remove_if_present(c, f"{out}/input.txt")
     fetch_folder(c, out, dest, skip=("shader-cache", "input.txt"))
     log = dest / "radical.log"
     saves = saves_folder(log.read_text(encoding="utf-8", errors="replace")) if log.is_file() else None

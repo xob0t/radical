@@ -974,12 +974,98 @@ class RunValidation(Quick):
         # 3. Valid pack streams via ftp().retrbinary and pins RADICAL_TEXTURE_PACK_SHA256 in run.txt
         ok_c = GameStreamingConsole(sum(len(x) for x in chunks), chunks)
         ok_c.get = lambda p: ok_c.files[p]
-        with mock.patch.object(run, "launch_and_wait", return_value=(b"", 1.0, "ended")), \
+        seen_on_console = {}
+
+        def fake_launch(*args, **kwargs):
+            seen_on_console["run.txt"] = ok_c.files.get("ux0:data/radical-game/DEMO00001/run.txt")
+            return (b"", 1.0, "ended")
+
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_launch), \
                 contextlib.redirect_stdout(io.StringIO()):
             run.run_game(ok_c, self._game_args(vpk))
         self.assertEqual(ok_c.retr_calls, 1)
-        run_txt = ok_c.files["ux0:data/radical-game/DEMO00001/run.txt"].decode("utf-8")
-        self.assertIn(f"env RADICAL_TEXTURE_PACK_SHA256={want_sha}\n", run_txt)
+        self.assertIsNotNone(seen_on_console["run.txt"])
+        self.assertIn(f"env RADICAL_TEXTURE_PACK_SHA256={want_sha}\n", seen_on_console["run.txt"].decode("utf-8"))
+        self.assertNotIn("ux0:data/radical-game/DEMO00001/run.txt", ok_c.files)
+        local_runs = list(self.out.glob("*-console/run.txt"))
+        self.assertEqual(len(local_runs), 1)
+        self.assertIn(f"env RADICAL_TEXTURE_PACK_SHA256={want_sha}\n", local_runs[0].read_text(encoding="utf-8"))
+
+    def test_run_game_cleans_up_run_and_input_txt(self):
+        """run_game removes run.txt and input.txt from the console on exit, on failure, and across a dropped FTP socket."""
+        vpk = self.dir / "game-cleanup.vpk"
+        make_vpk(vpk, "DEMO00001", ["data ux0:radical-data/demo/Data"])
+        inp = self.dir / "script.txt"
+        inp.write_text("0 press cross\n", encoding="utf-8")
+        out_dir = "ux0:data/radical-game/DEMO00001"
+        run_path = f"{out_dir}/run.txt"
+        inp_path = f"{out_dir}/input.txt"
+
+        def make_console():
+            c = FakeConsole()
+            c.files["ux0:radical-data/demo/Data/globalgamemanagers"] = b"ggm"
+            c.size = lambda p: len(c.files[p]) if p in c.files else None
+            c.get = lambda p: c.files[p]
+            c.install = lambda p: "Installed"
+            c.put = lambda src, dst: c.put_bytes(Path(src).read_bytes(), dst)
+            return c
+
+        # 1. Normal completion: both present during run, both removed after, local run.txt kept.
+        c1 = make_console()
+        during = {}
+
+        def fake_launch(*args, **kwargs):
+            during["run"] = run_path in c1.files
+            during["inp"] = inp_path in c1.files
+            return (b"", 1.0, "ended")
+
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_launch), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run.run_game(c1, self._game_args(vpk, inp=inp))
+        self.assertEqual(during, {"run": True, "inp": True})
+        self.assertNotIn(run_path, c1.files)
+        self.assertNotIn(inp_path, c1.files)
+        self.assertEqual(len(list(self.out.glob("*-console/run.txt"))), 1)
+
+        # 2. Exception during launch_and_wait: finally still removes both files.
+        out2 = self.dir / "out2"
+        out2.mkdir()
+        c2 = make_console()
+        args2 = self._game_args(vpk, inp=inp)
+        args2.out = str(out2)
+        with mock.patch.object(run, "launch_and_wait", side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                run.run_game(c2, args2)
+        self.assertNotIn(run_path, c2.files)
+        self.assertNotIn(inp_path, c2.files)
+
+        # 3. Dropped FTP socket on first remove: reconnects via close() and deletes on retry.
+        out3 = self.dir / "out3"
+        out3.mkdir()
+        c3 = make_console()
+        closes = []
+        dropped_once = {"done": False}
+        orig_remove = c3.remove
+
+        def flaky_remove(p):
+            if p == run_path and not dropped_once["done"]:
+                dropped_once["done"] = True
+                raise EOFError("stale ftp socket")
+            return orig_remove(p)
+
+        c3.remove = flaky_remove
+        c3.close = lambda: closes.append(1) if dropped_once["done"] else None
+        args3 = self._game_args(vpk, inp=inp)
+        args3.out = str(out3)
+        with mock.patch.object(run, "launch_and_wait", return_value=(b"", 1.0, "ended")), \
+                mock.patch.object(run.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run.run_game(c3, args3)
+        self.assertEqual(len(closes), 1)
+        self.assertNotIn(run_path, c3.files)
+        self.assertNotIn(inp_path, c3.files)
 
 
 if __name__ == "__main__":
