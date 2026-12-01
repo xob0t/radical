@@ -1,133 +1,131 @@
-"""A PS Vita over vitacompanion: its FTP server (port 1337) and command server (1338). Run it only while you hold
-the console's lock (AGENTS.md, "Shared hardware"); RADICAL_VITA_HOST names the console, with no default.
+"""A thin CLI over tools/vita-console/device.py (vitacompanion FTP on 1337, commands on 1338).
 
-    console.py install <vpk>                 stream a VPK to vitacompanion's installer
-    console.py cmd "<chain>" [seconds]       run a command chain ("launch RDVM00001", "quit all", ...)
-    console.py get <console path> <out>      fetch a file
-    console.py put <file> <console path>     send a file
-    console.py wait <console path> <out> <marker> <seconds>
-                                             poll a log until it holds the marker (keeping the screen on), fetch it
-    console.py ls <console dir>
-    console.py rm <console path>
-    console.py mkdir <console dir>
-    console.py rmdir <console dir>
+The host is given with --host (no default) and enforced through device.Console: only consoles in device.DEVICES are
+allowed (192.168.1.151 and any other address are refused before connecting), and the live lock receipt from
+rubinite-vita's `lock.py run vita-device` is checked before every connection and FTP call.
+
+    console.py --host <ip> check                          verify host and live lock receipt without connecting
+    console.py --host <ip> install <vpk>                  stream a VPK to vitacompanion's installer
+    console.py --host <ip> cmd "<chain>" [seconds]        run a command chain ("launch RDVM00001", "quit all", ...)
+    console.py --host <ip> get <console path> <out>       fetch a file
+    console.py --host <ip> put <file> <console path>      send a file
+    console.py --host <ip> wait <console path> <out> <marker> <seconds>
+                                                          poll a log until it holds the marker, fetch it
+    console.py --host <ip> ls <console dir>
+    console.py --host <ip> rm <console path>
+    console.py --host <ip> mkdir <console dir>
+    console.py --host <ip> rmdir <console dir>
 """
+
+import argparse
 import ftplib
-import io
-import os
-import socket
 import sys
 import time
+from pathlib import Path
 
-HOST = os.environ.get('RADICAL_VITA_HOST') or sys.exit('console.py: set RADICAL_VITA_HOST to the console you hold the lock for')
-
-
-def ftp(timeout=30):
-    c = ftplib.FTP()
-    c.connect(HOST, 1337, timeout=timeout)
-    c.login()
-    return c
+CONSOLE_DIR = Path(__file__).resolve().parents[1] / "vita-console"
+if str(CONSOLE_DIR) not in sys.path:
+    sys.path.insert(0, str(CONSOLE_DIR))
+import device  # noqa: E402
 
 
-def cmd(chain, timeout=10):
-    with socket.create_connection((HOST, 1338), timeout=10) as s:
-        s.sendall((chain + '\n').encode())
-        s.settimeout(timeout)
-        out = b''
-        try:
-            while chunk := s.recv(4096):
-                out += chunk
-        except (TimeoutError, socket.timeout):
-            pass
-    return out.decode(errors='replace').strip()
-
-
-def get_bytes(path):
-    buf = io.BytesIO()
-    with ftp() as c:
-        c.retrbinary(f'RETR {path}', buf.write)
-    return buf.getvalue()
-
-
-def install(vpk):
-    size = os.path.getsize(vpk)
-    with socket.create_connection((HOST, 1338), timeout=30) as s, open(vpk, 'rb') as f:
-        s.sendall(f'install - {size}\n'.encode())
-        s.settimeout(300)
-        while chunk := f.read(1 << 20):
-            s.sendall(chunk)
-        s.settimeout(1800)
-        reply = b''
-        while not reply.endswith(b'\n') and (chunk := s.recv(4096)):
-            reply += chunk
-    reply = reply.decode(errors='replace').strip()
-    print(reply)
-    return 0 if reply.startswith('Installed') else 1
-
-
-def wait(path, out, marker, seconds):
+def _wait(c, path, out, marker, seconds):
     start = time.time()
-    data = b''
-    seen = False
-    while time.time() - start < seconds:
+    data = c.wait_file(path, marker, seconds)
+    found = data is not None
+    if not found:
         try:
-            cmd('nosleep on; screen on', timeout=2)
-        except OSError:
-            pass
-        try:
-            data = get_bytes(path)
-            seen = True
-        except (ftplib.error_perm, OSError):
-            data = data
-        if marker.encode() in data:
-            break
-        time.sleep(3)
-    open(out, 'wb').write(data)
-    found = marker.encode() in data
-    print(f'{"found" if found else "NOT found"} {marker!r} after {time.time() - start:.0f} s; {len(data)} bytes'
-          f'{"" if seen else " (log never seen)"}')
+            data = c.get_or_none(path)
+        except device.LOST:
+            data = None
+    seen = data is not None
+    Path(out).write_bytes(data or b"")
+    print(f'{"found" if found else "NOT found"} {marker!r} after {time.time() - start:.0f} s; '
+          f'{len(data or b"")} bytes{"" if seen else " (log never seen)"}')
     return 0 if found else 2
 
 
-def main(argv):
-    what = argv[0] if argv else ''
-    if what == 'install':
-        return install(argv[1])
-    if what == 'cmd':
-        print(cmd(argv[1], timeout=float(argv[2]) if len(argv) > 2 else 10))
-        return 0
-    if what == 'get':
-        data = get_bytes(argv[1])
-        open(argv[2], 'wb').write(data)
-        print(len(data))
-        return 0
-    if what == 'wait':
-        return wait(argv[1], argv[2], argv[3], float(argv[4]))
-    if what == 'put':
-        with ftp() as c, open(argv[1], 'rb') as f:
-            c.storbinary(f'STOR {argv[2]}', f)
-        return 0
-    if what in ('mkdir', 'rmdir'):
-        with ftp() as c:
+def _parser():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False)
+    ap.add_argument("--host", required=True, help="the console's address (no default)")
+    sub = ap.add_subparsers(dest="what", required=True)
+    sub.add_parser("check")
+    p = sub.add_parser("install")
+    p.add_argument("vpk")
+    p = sub.add_parser("cmd")
+    p.add_argument("chain")
+    p.add_argument("seconds", nargs="?", type=float, default=10.0)
+    p = sub.add_parser("get")
+    p.add_argument("path")
+    p.add_argument("out")
+    p = sub.add_parser("put")
+    p.add_argument("file")
+    p.add_argument("path")
+    p = sub.add_parser("wait")
+    p.add_argument("path")
+    p.add_argument("out")
+    p.add_argument("marker")
+    p.add_argument("seconds", type=float)
+    for name in ("ls", "rm", "mkdir", "rmdir"):
+        p = sub.add_parser(name)
+        p.add_argument("path")
+    return ap
+
+
+def main(argv=None, env=None, alive=None):
+    a = _parser().parse_args(argv)
+    c = None
+    try:
+        c = device.Console(a.host, env=env, alive=alive)
+        if a.what == "check":
+            return 0
+        if a.what == "install":
+            print(c.install(a.vpk))
+            return 0
+        if a.what == "cmd":
+            print(c.cmd(a.chain, timeout=a.seconds))
+            return 0
+        if a.what == "get":
+            data = c.get(a.path)
+            Path(a.out).write_bytes(data)
+            print(len(data))
+            return 0
+        if a.what == "put":
+            c.put(a.file, a.path)
+            return 0
+        if a.what == "wait":
+            return _wait(c, a.path, a.out, a.marker, a.seconds)
+        if a.what == "ls":
+            entries = c.listing(a.path)
+            if entries is None:
+                print(f"{a.path}: not found", file=sys.stderr)
+                return 1
+            for name, is_dir, size in entries:
+                print(f"{'d' if is_dir else '-'} {size:>12} {name}")
+            return 0
+        if a.what == "mkdir":
+            c.mkdirs(a.path)
+            return 0
+        if a.what == "rmdir":
             try:
-                (c.mkd if what == 'mkdir' else c.rmd)(argv[1])
+                c.rmdir(a.path)
             except ftplib.error_perm as e:
                 print(e)
-        return 0
-    if what == 'ls':
-        with ftp() as c:
-            c.retrlines(f'LIST {argv[1]}')
-        return 0
-    if what == 'rm':
-        with ftp() as c:
+            return 0
+        if a.what == "rm":
             try:
-                c.delete(argv[1])
+                c.remove(a.path)
             except ftplib.error_perm as e:
                 print(e)
-        return 0
-    print(__doc__)
+            return 0
+    except device.Failed as e:
+        print(e, file=sys.stderr)
+        return 1
+    finally:
+        if c is not None:
+            c.close()
     return 1
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

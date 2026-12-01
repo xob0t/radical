@@ -33,6 +33,7 @@ its SHA-256 for the probe's texture-pack check, and is removed after the run. Pa
 """
 
 import argparse
+import ftplib
 import hashlib
 import re
 import secrets
@@ -49,6 +50,9 @@ import device  # noqa: E402
 PROBE_TITLE = "RDCL00010"
 PROBE_OUT = "ux0:data/radical-engine"
 PROBE_REQUEST = "ux0:radical-data/texture-pack.request"
+MANIFEST_MAX_BYTES = 64 << 20        # runtime/render/texture_pack.cpp & hosts/vita/main.cpp: 64 MiB limit
+PROBE_MANIFEST_MAX_BYTES = MANIFEST_MAX_BYTES
+PROBE_REQUEST_MAX_BYTES = 399        # hosts/vita/main.cpp: char buf[400], fread(..., sizeof buf - 1, ...)
 
 
 def vpk_info(vpk):
@@ -118,10 +122,15 @@ def fetch_folder(c, folder, dest, skip=()):
 
 
 def saves_folder(log_text):
-    """The game's own save folder, as the host logged it ("persistentDataPath ux0:data/radical/<product> (there)"),
-    or None. Only a folder right inside ux0:data/radical counts: nothing else there is fetched."""
-    m = re.search(r"persistentDataPath (ux0:data/radical/(.+?)) \((?:there|MISSING)\);", log_text)
-    if not m or not device.plain_name(m.group(2)):
+    """The game's own save folder, as the host logged it ("persistentDataPath ux0:data/radical/<product> (there); "
+    "temporaryCachePath ux0:data/radical/<product>/temp (there); dataPath ..."), or None. Only a folder right inside
+    ux0:data/radical counts: nothing else there is fetched."""
+    m = re.search(
+        r"persistentDataPath (ux0:data/radical/(?P<product>[^\r\n/\\]+)) \((?:there|MISSING)\); "
+        r"temporaryCachePath ux0:data/radical/(?P=product)/temp \((?:there|MISSING)\); dataPath ",
+        log_text,
+    )
+    if not m or not device.plain_name(m.group("product")):
         return None
     return m.group(1)
 
@@ -166,13 +175,37 @@ def launch_and_wait(c, title, log_path, marker_re, seconds, perf_log):
     return data, time.time() - t_launch, f"no RESULT line in {seconds} s"
 
 
+def valid_data_path(path):
+    """A path inside ux0:radical-data/, made of plain names (no .., no trailing or doubled slashes)."""
+    return (bool(re.fullmatch(r"ux0:radical-data/[A-Za-z0-9_./-]+", path))
+            and all(device.plain_name(p) for p in path.split(":", 1)[1].split("/")))
+
+
 def run_game(c, a):
     title, cfg = vpk_info(a.vpk)
     data_dir = cfg.get("data", "")
-    if not re.fullmatch(r"ux0:radical-data/[A-Za-z0-9_./-]+", data_dir) or ".." in data_dir.split("/"):
+    if not valid_data_path(data_dir):
         sys.exit(f"radical-game.txt's data {data_dir!r} is not a folder inside ux0:radical-data")
+    if a.input and not Path(a.input).is_file():
+        sys.exit(f"no input script: {a.input}")
+    pack = cfg.get("texture_pack", "")
+    own_pack = any(e.startswith(("RADICAL_TEXTURE_PACK=", "RADICAL_TEXTURE_PACK_SHA256=")) for e in a.env)
+    pin_pack = bool(pack and pack != "none" and not own_pack)
+    if pin_pack and not valid_data_path(pack):
+        sys.exit(f"radical-game.txt's texture_pack {pack!r} is not a file inside ux0:radical-data")
     if c.size(f"{data_dir}/globalgamemanagers") is None:
         sys.exit(f"no game data at {data_dir} on {c.host}: stage it with the game port's tool")
+    pack_digest = None
+    if pin_pack:
+        # The run reads the version staged now: the host opens only a manifest of this SHA-256 (docs/vita-game.md,
+        # "The texture pack"). A console has no links, and publishing takes the console's lock, so it stays put.
+        try:
+            res = stream_sha256_or_none(c, pack, MANIFEST_MAX_BYTES)
+        except _ManifestTooLarge as e:
+            sys.exit(f"the VPK names the texture pack {pack}, which on {c.host} exceeds the 64 MiB manifest limit ({e.args[0]} bytes)")
+        if res is None:
+            sys.exit(f"the VPK names the texture pack {pack}, which isn't on {c.host}: stage it with the port's tool")
+        _, pack_digest = res
     out = f"ux0:data/radical-game/{title}"
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
     dest = Path(a.out) / time.strftime("%Y%m%d-%H%M%S-console")
@@ -188,17 +221,9 @@ def run_game(c, a):
     if a.clear_saves:
         lines.append("clear_saves 1")  # the host empties ux0:data/radical/<product>, the folder it resolves
     lines += [f"env {e}" for e in a.env]
-    pack = cfg.get("texture_pack", "")
-    own_pack = any(e.startswith(("RADICAL_TEXTURE_PACK=", "RADICAL_TEXTURE_PACK_SHA256=")) for e in a.env)
-    if pack and pack != "none" and not own_pack:
-        # The run reads the version staged now: the host opens only a manifest of this SHA-256 (docs/vita-game.md,
-        # "The texture pack"). A console has no links, and publishing takes the console's lock, so it stays put.
-        manifest = c.get_or_none(pack)
-        if manifest is None:
-            sys.exit(f"the VPK names the texture pack {pack}, which isn't on {c.host}: stage it with the port's tool")
-        digest = hashlib.sha256(manifest).hexdigest()
-        lines.append(f"env RADICAL_TEXTURE_PACK_SHA256={digest}")
-        print(f"texture pack {pack}: manifest SHA-256 {digest[:16]}... pinned for the run", flush=True)
+    if pack_digest is not None:
+        lines.append(f"env RADICAL_TEXTURE_PACK_SHA256={pack_digest}")
+        print(f"texture pack {pack}: manifest SHA-256 {pack_digest[:16]}... pinned for the run", flush=True)
     if a.input:
         c.put(a.input, f"{out}/input.txt")
         lines.append(f"env RADICAL_INPUT_SCRIPT={out}/input.txt")
@@ -211,7 +236,7 @@ def run_game(c, a):
             data, secs, how = launch_and_wait(c, title, f"{out}/radical.log", rb"RESULT exit -?[0-9]+", a.seconds,
                                               perf)
         print(f"{how} after {secs:.0f} s", flush=True)
-        time.sleep(3)  # the icall report and frames.tsv are written after the RESULT line's flush
+        time.sleep(3)  # icall-report.txt and frames.tsv are written before RESULT exit; let log_close() finish and the process exit
     finally:
         ended = device.end_run(c, title)  # quits it, confirms, then drops the marker; or leaves it
     fetch_folder(c, out, dest, skip=("shader-cache", "input.txt"))
@@ -254,12 +279,70 @@ def verdict(dest, run_id, frames, clear_saves=False):
     return None
 
 
+class _ManifestTooLarge(Exception):
+    pass
+
+
+def stream_sha256_or_none(c, path, max_bytes):
+    """Streams `path` from the console into SHA-256 without buffering the file whole, returning (size, hex) or None
+    when the file does not exist. Raises _ManifestTooLarge if FTP SIZE or streamed bytes exceed `max_bytes`."""
+    sz = c.size(path)
+    if sz is not None and sz > max_bytes:
+        raise _ManifestTooLarge(sz)
+    h = hashlib.sha256()
+    total = 0
+
+    def on_chunk(chunk):
+        nonlocal total
+        total += len(chunk)
+        if total > max_bytes:
+            raise _ManifestTooLarge(total)
+        h.update(chunk)
+
+    if hasattr(c, "ftp"):
+        try:
+            c.ftp().retrbinary(f"RETR {path}", on_chunk)
+        except ftplib.error_perm:
+            return None
+        except _ManifestTooLarge:
+            if hasattr(c, "_drop_ftp"):
+                c._drop_ftp()
+            else:
+                c.close()
+            raise
+        return total, h.hexdigest()
+
+    data = c.get_or_none(path)
+    if data is None:
+        return None
+    if len(data) > max_bytes:
+        raise _ManifestTooLarge(len(data))
+    on_chunk(data)
+    return total, h.hexdigest()
+
+
 def run_probes(c, a):
     title, _ = vpk_info(a.vpk)
     if title != PROBE_TITLE:
         sys.exit(f"{a.vpk} is {title}, not the engine probes ({PROBE_TITLE})")
     if bool(a.texture_pack) != bool(a.texture_pack_sha256):
         sys.exit("--texture-pack and --texture-pack-sha256 go together")
+    if a.texture_pack:
+        if not valid_data_path(a.texture_pack) or ".." in a.texture_pack:
+            sys.exit(f"--texture-pack {a.texture_pack!r} is not a valid file path inside ux0:radical-data (no '..' anywhere)")
+        if not re.fullmatch(r"[0-9a-f]{64}", a.texture_pack_sha256):
+            sys.exit("--texture-pack-sha256 takes 64 hex digits")
+        if len(f"{a.texture_pack_sha256} {a.texture_pack}") > PROBE_REQUEST_MAX_BYTES:
+            sys.exit(f"--texture-pack request exceeds the Vita probe's {PROBE_REQUEST_MAX_BYTES}-byte limit")
+        try:
+            res = stream_sha256_or_none(c, a.texture_pack, PROBE_MANIFEST_MAX_BYTES)
+        except _ManifestTooLarge as e:
+            sys.exit(f"--texture-pack {a.texture_pack} on {c.host} exceeds the Vita probe's 64 MiB limit ({e.args[0]} bytes)")
+        if res is None:
+            sys.exit(f"--texture-pack {a.texture_pack} isn't on {c.host}: stage it with the port's tool")
+        _, got = res
+        if got != a.texture_pack_sha256:
+            sys.exit(f"--texture-pack {a.texture_pack} on {c.host} has SHA-256 {got}, not {a.texture_pack_sha256}")
     dest = Path(a.out) / time.strftime("%Y%m%d-%H%M%S-console")
     dest.mkdir(parents=True, exist_ok=False)
     c.cmd("quit all", timeout=5)
@@ -267,8 +350,6 @@ def run_probes(c, a):
         print(c.install(a.vpk), flush=True)
     empty_folder(c, PROBE_OUT, keep=("shader-cache",) if a.keep_cache else ())
     if a.texture_pack:
-        if not re.fullmatch(r"[0-9a-f]{64}", a.texture_pack_sha256):
-            sys.exit("--texture-pack-sha256 takes 64 hex digits")
         c.put_bytes(f"{a.texture_pack_sha256} {a.texture_pack}\n".encode(), PROBE_REQUEST)
     device.mark_run(c, PROBE_TITLE, dest.name)
     try:
