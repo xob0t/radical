@@ -113,6 +113,42 @@ int main() {
         const float row[] = {0, 0, 0};
         expect(r.add(row, 3) == FrameRecord::Add::Off, "... and nothing is recorded");
     }
+    {
+        // Async mode writes every row on the background thread and drains cleanly on close().
+        FrameRecord r;
+        FrameRecord::Options o;
+        o.chunk_rows = 40;
+        o.max_rows = 1000;
+        o.async = true;
+        expect(r.open(path, cols, o), "async record opens");
+        for (int i = 0; i < 150; i++) {
+            const float row[] = {float(i), 8.5f, 2};
+            if (r.add(row, 3) != FrameRecord::Add::Ok) expect(false, "async row " + std::to_string(i) + " is taken");
+        }
+        expect(r.close() && !r.failed() && !r.truncated(), "async record closes cleanly");
+        std::vector<std::string> l = lines_of(path);
+        expect(l.size() == 1 + 150 && r.rows_written() == 150 && l.back() == "149\t8.50\t2",
+               "async record wrote all 150 rows (" + std::to_string(l.size() - 1) + ")");
+    }
+    {
+        // Async mode surfaces a writer failure and accounts for written/dropped rows on close().
+        int writes = 0;
+        FrameRecord::Sink sink = [&](const char*, size_t) {
+            return ++writes < 3;  // header + 1st chunk succeed; 2nd chunk fails
+        };
+        FrameRecord r;
+        FrameRecord::Options o;
+        o.chunk_rows = 5;
+        o.async = true;
+        expect(r.open("(async-sink)", cols, o, sink), "async sink record opens");
+        for (int i = 0; i < 15; i++) {
+            const float row[] = {float(i), 1.0f, 1};
+            r.add(row, 3);
+        }
+        expect(!r.close() && r.failed() && r.rows_written() == 5 && r.rows_dropped() == 10,
+               "async sink failure reported on close: written=" + std::to_string(r.rows_written()) +
+                   " dropped=" + std::to_string(r.rows_dropped()));
+    }
     std::remove(path.c_str());
     std::printf("frame record: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

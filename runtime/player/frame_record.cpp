@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <utility>
 
 namespace radical::player {
 
@@ -22,6 +23,69 @@ bool FrameRecord::write(const std::string& bytes) {
     return ok;
 }
 
+void FrameRecord::writer_loop() {
+    for (;;) {
+        Chunk chunk;
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+            if (queue_.empty()) {
+                if (stop_) return;
+                continue;
+            }
+            chunk = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        if (writer_failed_) {
+            std::lock_guard<std::mutex> lock(mu_);
+            writer_dropped_ += chunk.rows;
+            continue;
+        }
+        bool ok = false;
+        std::string err;
+        if (sink_) {
+            ok = sink_(chunk.bytes.data(), chunk.bytes.size());
+            if (!ok) err = "write failed";
+        } else {
+            errno = 0;
+            ok = std::fwrite(chunk.bytes.data(), 1, chunk.bytes.size(), file_) == chunk.bytes.size() &&
+                 std::fflush(file_) == 0;
+            if (!ok) err = std::string("write failed: ") + (errno ? std::strerror(errno) : "short write");
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        if (ok) {
+            writer_written_ += chunk.rows;
+        } else {
+            writer_failed_ = true;
+            writer_error_ = std::move(err);
+            writer_dropped_ += chunk.rows;
+        }
+    }
+}
+
+void FrameRecord::stop_writer() {
+    if (!async_active_) return;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    writer_.join();
+    async_active_ = false;
+    written_ = writer_written_;
+    dropped_ += writer_dropped_;
+    if (writer_failed_ && !failed_) {
+        failed_ = true;
+        error_ = writer_error_;
+    }
+    queue_.clear();
+    stop_ = false;
+    writer_failed_ = false;
+    writer_error_.clear();
+    writer_written_ = 0;
+    writer_dropped_ = 0;
+}
+
 bool FrameRecord::open(const std::string& path, const std::vector<std::string>& columns, const Options& options, Sink sink) {
     close();
     buffer_.clear();
@@ -31,6 +95,7 @@ bool FrameRecord::open(const std::string& path, const std::vector<std::string>& 
     path_ = path;
     options_ = options;
     if (options_.chunk_rows == 0) options_.chunk_rows = 1;
+    if (options_.max_queued_chunks == 0) options_.max_queued_chunks = 1;
     columns_ = columns.size();
     sink_ = std::move(sink);
     if (!sink_) {
@@ -46,13 +111,46 @@ bool FrameRecord::open(const std::string& path, const std::vector<std::string>& 
     std::string header;
     for (const std::string& c : columns) header += (header.empty() ? "" : "\t") + c;
     header += '\n';
-    return write(header);
+    if (!write(header)) return false;
+    if (options_.async) {
+        stop_ = false;
+        writer_failed_ = false;
+        writer_error_.clear();
+        writer_written_ = 0;
+        writer_dropped_ = 0;
+        queue_.clear();
+        async_active_ = writer_.start("radical_frames", [this] { writer_loop(); }, 64 * 1024);
+    }
+    return true;
 }
 
 bool FrameRecord::flush_chunk() {
     if (!buffered_) return true;
     const size_t rows = buffered_;
     buffered_ = 0;
+    if (async_active_) {
+        std::string bytes;
+        bytes.swap(buffer_);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (writer_failed_) {
+                failed_ = true;
+                error_ = writer_error_;
+                dropped_ += rows;
+                return false;
+            }
+            if (queue_.size() >= options_.max_queued_chunks) {
+                failed_ = true;
+                error_ = "writer queue full";
+                dropped_ += rows;
+                return false;
+            }
+            queue_.push_back({std::move(bytes), rows});
+        }
+        cv_.notify_one();
+        written_ += rows;  // rows accepted; close() reconciles exact writer_written_/writer_dropped_
+        return true;
+    }
     if (!write(buffer_)) {
         dropped_ += rows;
         buffer_.clear();
@@ -64,6 +162,17 @@ bool FrameRecord::flush_chunk() {
 }
 
 FrameRecord::Add FrameRecord::add(const float* values, size_t count) {
+    if (async_active_ && open_ && !failed_) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (writer_failed_) {
+            failed_ = true;
+            error_ = writer_error_;
+            dropped_ += buffered_ + 1;  // buffered rows plus this row
+            buffered_ = 0;
+            buffer_.clear();
+            return Add::Failed;
+        }
+    }
     if (!recording()) {
         if (open_) dropped_++;
         return Add::Off;
@@ -94,6 +203,8 @@ bool FrameRecord::close() {
     if (!failed_) flush_chunk();
     else dropped_ += buffered_;
     buffered_ = 0;
+    buffer_.clear();
+    stop_writer();
     if (file_) {
         if (std::fclose(file_) != 0 && !failed_) {
             failed_ = true;

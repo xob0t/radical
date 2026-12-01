@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <string>
@@ -167,6 +169,38 @@ void log_memory(const char* when) {
          mib(double(gfx::counters().buffer_bytes_live[0] + gfx::counters().buffer_bytes_live[1])));
 }
 
+// O(1) periodic memory line during gameplay: avoids walking 150k+ live Objects, Mesh::native_bytes(),
+// BlobTable slots, or mallinfo() on the game thread every 300 frames (which stalled Vita by ~300-350 ms).
+// The full walk still runs at end of run, or every 300 frames when RADICAL_MEM_LOG=1 is set.
+void log_memory_light(const char* when) {
+    auto figure = [](bool ok, double bytes) {
+        if (!ok) return std::string("unavailable");
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%.1f MiB", mib(bytes));
+        return std::string(buf);
+    };
+    int64_t gc_heap = il2cpp::il2cpp_gc_get_heap_size ? il2cpp::il2cpp_gc_get_heap_size() : -1;
+    int64_t gc_used = il2cpp::il2cpp_gc_get_used_size ? il2cpp::il2cpp_gc_get_used_size() : -1;
+    render::geometry::Stats gv = render::geometry::stats(gfx::BufferKind::Vertex),
+                            gi = render::geometry::stats(gfx::BufferKind::Index);
+    RLOG("mem",
+         "%s: GC heap %s (used %s); objects %zu; texture pack pages %.1f MiB device; geometry pool %zu + %zu buffers, "
+         "%.2f MiB; device buffers %lld vertex + %lld index, %.2f MiB",
+         when, figure(gc_heap >= 0, double(gc_heap)).c_str(), figure(gc_used >= 0, double(gc_used)).c_str(),
+         live_object_count(), mib(double(render::texture_pack::resident_bytes())), gv.pages, gi.pages,
+         mib(double(gv.capacity + gi.capacity)), (long long)gfx::counters().buffers_live[0],
+         (long long)gfx::counters().buffers_live[1],
+         mib(double(gfx::counters().buffer_bytes_live[0] + gfx::counters().buffer_bytes_live[1])));
+}
+
+bool periodic_full_memory_log() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADICAL_MEM_LOG");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 void log_draws(int first, int last) {
     if (g_draw_window.empty()) return;
     double n = double(g_draw_window.size());
@@ -234,7 +268,9 @@ void record(const float* base, size_t n) {
         g_record_tried = true;
         std::vector<std::string> cols(std::begin(kColumns), std::end(kColumns));
         cols.insert(cols.end(), g_host_names.begin(), g_host_names.end());
-        if (!g_record.open(g_frames_path, cols, FrameRecord::Options()))
+        FrameRecord::Options opts;
+        opts.async = true;
+        if (!g_record.open(g_frames_path, cols, opts))
             RERROR("stats", "per-frame record %s: %s; no frames are recorded", g_frames_path.c_str(), g_record.error().c_str());
     }
     if (!g_record.recording()) {
@@ -338,7 +374,9 @@ void frame_end(int frame, double work_seconds) {
     float p50 = quantile(w, 0.5), p99 = quantile(w, 0.99), mx = *std::max_element(w.begin(), w.end());
     RLOG("stats", "frames %d-%d: work p50 %.2f p99 %.2f max %.2f ms", g_window_first, frame, p50, p99, mx);
     log_draws(g_window_first, frame);
-    log_memory(("frame " + std::to_string(frame)).c_str());
+    const std::string tag = "frame " + std::to_string(frame);
+    if (periodic_full_memory_log()) log_memory(tag.c_str());
+    else log_memory_light(tag.c_str());
     render::texture_pack::log_window(g_window_first, frame);
     g_window.clear();
     g_window_first = -1;
