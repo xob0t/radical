@@ -1,5 +1,6 @@
 #include "audio/audio.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "audio/output.h"
+#include "audio/worker_log.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/platform.h"
@@ -79,6 +81,7 @@ struct Engine {
     platform::NativeThread thread;  // the output's; never runs managed code: not a GC thread on the Vita
     std::atomic<bool> quit{false};
     double frame_time = 0;
+    double started_at = 0;  // platform::now() at the engine's start
     int64_t frames_fed = 0;
     std::vector<float> buf;
     ~Engine() {
@@ -97,6 +100,19 @@ std::mutex g_trace_mutex;
 std::vector<std::string> g_trace_lines;  // the worker threads' trace lines, logged by take_frame
 
 std::vector<std::shared_ptr<const ClipAudio>> g_background_loads;  // loadInBackground clips loaded before the engine
+std::vector<AudioClip*> g_background_primes;  // preloadAudioData streaming clips loaded before the engine
+// Those, and the ones loaded since the engine's start, not yet handed to the mixer (feed_primes), the shortest last;
+// main thread.
+std::vector<AudioClip*> g_prime_backlog;
+
+// RADICAL_AUDIO_PRIME=0 turns priming off (comparisons).
+bool priming() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADICAL_AUDIO_PRIME");
+        return !(v && *v == '0');
+    }();
+    return on;
+}
 
 FrameFigures g_frame;  // since the last take_frame; main thread
 int g_call_depth = 0;  // MainCall nesting
@@ -223,10 +239,21 @@ void start() {
         g.mixer = std::make_unique<Mixer>(cfg);
         mixer_promise.set_value(g.mixer.get());
     }
+    g.started_at = platform::now();
     if (am.volume != 1.0f) g.mixer->set_listener_volume(am.volume);
     // loadInBackground clips loaded before the engine: the loader reads them now (frame-driven: read here).
     for (const auto& c : g_background_loads) g.mixer->load_clip(c);
     g_background_loads.clear();
+    // preloadAudioData streaming clips loaded before the engine: primed in real-time runs (frame-driven ones read at
+    // the Play, as before, and so make nothing here). Their data is made at the frames' ends, a few at a time, the
+    // shortest first (feed_primes): making 841 at once cost T2D's frame 392 53 ms on a PS Vita. (No log line here
+    // either: on a console each is a flushed write of 5-10 ms; shutdown sums the primes up.)
+    if (!g.frame_driven && priming() && !g_background_primes.empty()) {
+        g_prime_backlog = std::move(g_background_primes);
+        std::stable_sort(g_prime_backlog.begin(), g_prime_backlog.end(),
+                         [](const AudioClip* a, const AudioClip* b) { return a->length > b->length; });
+    }
+    g_background_primes.clear();
     g.buf.resize(4096 * 2);
     if (trace())
         g.mixer->set_open_hook([](const OpenTimes& o) {
@@ -237,8 +264,9 @@ void start() {
             const ClipAudio* c = o.clip;
             char line[512];
             if (o.clip_read)
-                std::snprintf(line, sizeof line, "trace: frame %d reads clip '%s' (%s, %s %d ch %d Hz, %llu bytes read "
+                std::snprintf(line, sizeof line, "trace: frame %d %s clip '%s' (%s, %s %d ch %d Hz, %llu bytes read "
                               "ahead) on the loader thread in %.2f ms: the file's open and reads %.2f ms%s", frame,
+                              o.prime ? "primes" : "reads",
                               c->name().c_str(), load_type_name(c->load_type()),
                               o.ok ? codec_name(c->codec()) : "unreadable", c->channels(), c->rate(),
                               (unsigned long long)c->read_ahead_bytes(), o.decoder_seconds * 1000,
@@ -262,27 +290,65 @@ void start() {
          (platform::now() - t_start) * 1000);
 }
 
-// The data folder's file a StreamRef names. Main thread (the asset database).
-std::string resource_path(const std::string& stream_path) {
+// The data folder's file a StreamRef names, once per name (a game's clips share a few). Main thread (the asset
+// database).
+const std::string& resource_path(const std::string& stream_path) {
+    static std::unordered_map<std::string, std::string> paths;
+    auto it = paths.find(stream_path);
+    if (it != paths.end()) return it->second;
     const std::string name = ser::AssetDatabase::external_name(stream_path);
     std::string full = assets::db().data_dir();
     if (!full.empty() && full.back() != '/' && full.back() != '\\') full += '/';
-    return full + name;
+    return paths[stream_path] = full + name;
 }
 
-// Opened once, and shared by every clip in it. Any thread.
+// A preloadAudioData streaming clip waits in the backlog to be handed to the mixer, in its place by length. Main
+// thread.
+void queue_prime(AudioClip* clip) {
+    auto at = std::upper_bound(g_prime_backlog.begin(), g_prime_backlog.end(), clip,
+                               [](const AudioClip* a, const AudioClip* b) { return a->length > b->length; });
+    g_prime_backlog.insert(at, clip);
+}
+
+// Hands the waiting primes to the mixer, as many as fit in 0.5 ms of the frame (one at least), the shortest first,
+// from kPrimeDelay after the engine's start: a game's first audio call tends to come as a scene starts, when the
+// frame reads the most (T2D's frame 393 read its pages 4-8 ms slower on a PS Vita while the first primes went to
+// the card). The same for every clip with the flag, loaded before the engine's start or after it: a scene that
+// loads many makes their data a few at a time too. Main thread, at each frame's end.
+constexpr double kPrimeDelay = 1.0;
+void feed_primes() {
+    if (g_prime_backlog.empty() || !g.mixer || platform::now() < g.started_at + kPrimeDelay) return;
+    const double end = platform::now() + 0.0005;
+    do {
+        AudioClip* c = g_prime_backlog.back();
+        g_prime_backlog.pop_back();
+        g.mixer->prime_clip(clip_audio(c));
+    } while (!g_prime_backlog.empty() && platform::now() < end);
+}
+
+// Opened once, and shared by every clip in it. Any thread: the loader's (a prime's read) among them, so the lock is
+// never held over the file's open or a log line, and the line never waits (worker_log.h): a resource that can't be
+// opened for a clip nobody played doesn't hold a play's read of another file.
 std::shared_ptr<SharedFile> shared_file(const std::string& full) {
-    std::lock_guard<std::mutex> lock(g_files_mutex);
-    auto it = g_files.find(full);
-    if (it != g_files.end()) return it->second;
-    std::unique_ptr<ser::IFile> f = ser::default_file_system().open(full);
-    if (!f) {
-        RERROR("audio", "cannot open %s", full.c_str());
-        return g_files[full] = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_files_mutex);
+        auto it = g_files.find(full);
+        if (it != g_files.end()) return it->second;
     }
+    std::unique_ptr<ser::IFile> f = ser::default_file_system().open(full);
     // Opened again for a read that finds the file busy (SharedFile): the loader's read of one clip's bank
     // doesn't hold the streamer's refill of another clip in the same file.
-    return g_files[full] = std::make_shared<SharedFile>(std::move(f), [full] { return ser::default_file_system().open(full); });
+    std::shared_ptr<SharedFile> file =
+        f ? std::make_shared<SharedFile>(std::move(f), [full] { return ser::default_file_system().open(full); }) : nullptr;
+    bool first = false;
+    {
+        std::lock_guard<std::mutex> lock(g_files_mutex);
+        auto [it, added] = g_files.emplace(full, file);
+        if (!added) return it->second;  // another thread opened it meanwhile: one SharedFile a path
+        first = true;
+    }
+    if (!file && first) AUDIO_LOG(Error, "cannot open %s", full.c_str());
+    return file;
 }
 
 }  // namespace
@@ -379,6 +445,7 @@ FrameFigures take_frame() {
     }
     if (g.mixer) {
         g.mixer->take_worker(f.worker_reads, f.worker_opens, f.worker_seconds);
+        f.primes = g.mixer->take_primes();
         f.waiting = g.mixer->waiting();
         const Mixer::MainOpens o = g.mixer->take_main_opens();
         f.opens = o.opens;
@@ -392,6 +459,8 @@ FrameFigures take_frame() {
 }
 
 bool clip_audio_read(const AudioClip* clip) { return g_clips.count(clip) != 0; }
+
+size_t primes_waiting() { return g_prime_backlog.size() + g_background_primes.size(); }
 
 uint64_t clip_audio_reads() { return g_clip_reads; }
 
@@ -413,18 +482,30 @@ const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s) {
     return s->source.clip;
 }
 
-// preloadAudioData: the clip's data loads with it. A streaming clip keeps none in memory: loading it
-// reads its bank's header (a read at the clip's offset in the resource file, with the read-ahead) and
-// nothing else, and that read waits for the clip's first Play (or PlayOneShot, or AudioSource.time set
-// on it), on the mixer's loader thread: assigning it to an AudioSource doesn't read it (set_source_clip).
-// On a PS Vita's card each read took about 5.7 ms, and T2D loads 930 streaming clips at start-up: 5.3 s
-// before its first frame (t2d-radical docs/vita.md). A clip that loads in the background (Unity's
-// loadInBackground) is queued for the mixer's loader. Loading a clip doesn't start the audio engine (as on
-// main): a frame-driven run (a WAV) starts its clock at the first audio call, so its output doesn't move.
-// A background clip loaded before the engine waits for it: then the loader reads it, or in a frame-driven
-// run the engine's start does.
+// preloadAudioData: the clip's data loads with it.
+//
+// A streaming clip's data is its bank's header and the start of its sound (the read-ahead): the stream's
+// opening. Nothing is read at its load: on a PS Vita's card each read took about 5.7 ms, and T2D loads
+// 930 streaming clips at start-up, 5.3 s before its first frame (t2d-radical docs/vita.md). It is primed
+// instead (Mixer::prime_clip; mixer.h, "Priming"): read on the mixer's loader thread at low priority, once
+// the engine has started, so that its first Play opens from memory. Before the engine starts it waits for
+// it (the AudioClip, not its data: whether the run is frame-driven isn't known yet), and a frame-driven
+// run (a WAV) doesn't prime, so its output doesn't move. A streaming clip without the flag is read at its
+// first Play (or PlayOneShot, or AudioSource.time set on it), on the loader thread: assigning it to an
+// AudioSource doesn't read it (set_source_clip).
+//
+// A clip that loads in the background (Unity's loadInBackground) is queued for the mixer's loader.
+// Loading a clip doesn't start the audio engine (as on main): a frame-driven run starts its clock at the
+// first audio call. A background clip loaded before the engine waits for it: then the loader reads it,
+// or in a frame-driven run the engine's start does.
 void clip_loaded(AudioClip* clip) {
-    if (!clip || !clip->preload_audio_data || LoadType(clip->load_type) == LoadType::Streaming) return;
+    if (!clip || !clip->preload_audio_data) return;
+    if (LoadType(clip->load_type) == LoadType::Streaming) {
+        if (!priming() || clip->resource.empty()) return;
+        if (!g.tried) g_background_primes.push_back(clip);
+        else if (g.mixer && !g.frame_driven) queue_prime(clip);  // handed over at a frame's end (feed_primes)
+        return;
+    }
     std::shared_ptr<const ClipAudio> audio = clip_audio(clip);
     if (!audio || audio->state() != ClipAudio::State::Pending) return;
     if (g.mixer) g.mixer->load_clip(audio);
@@ -435,6 +516,7 @@ void end_frame(double dt) {
     if (!g.mixer) return;
     if (!g.frame_driven) {
         g.mixer->collect();
+        feed_primes();
         return;
     }
     g.frame_time += dt;
@@ -448,12 +530,92 @@ void end_frame(double dt) {
     g.mixer->collect();
 }
 
+// The run's delays from a Play (or its scheduled time) to the voice's first sample, from the mixer's start records:
+// the clips' first plays and the later ones, each in all and by codec (PCM and Vorbis; in T2D, the sound effects and
+// the music). With RADICAL_AUDIO_STARTS=1 (or RADICAL_AUDIO_TRACE=1) each voice too. Logged at shutdown, so the run's
+// frames don't pay for the lines.
+namespace {
+
+void log_starts(const Mixer& m) {
+    const std::vector<Mixer::StartRecord>& recs = m.start_records();
+    if (recs.empty()) return;
+    auto quantile = [](std::vector<double> v, double q) {
+        std::sort(v.begin(), v.end());
+        return v[std::min(v.size() - 1, size_t(q * double(v.size() - 1) + 0.5))];
+    };
+    // A record without a delay sounded if the mixer says so: its delay was dropped (the ring was full), not waited for.
+    auto lost = [&](const Mixer::StartRecord& r) { return r.delay_seconds < 0 && m.start_sounded(size_t(&r - recs.data())); };
+    auto line = [&](const char* what, auto keep) {
+        std::vector<double> d;
+        size_t silent = 0, unknown = 0, cached = 0;
+        for (const Mixer::StartRecord& r : recs) {
+            if (!keep(r)) continue;
+            if (r.delay_seconds >= 0) d.push_back(r.delay_seconds * 1000);
+            else if (lost(r)) unknown++;
+            else silent++;
+            cached += r.start_cached;
+        }
+        if (d.empty() && !silent && !unknown) return;
+        std::string rest;
+        if (unknown) rest += ", " + std::to_string(unknown) + " sounded with their delay lost";
+        if (silent) rest += ", " + std::to_string(silent) + " never sounded";
+        if (d.empty()) {
+            RLOG("audio", "starts, %s: none with a delay%s", what, rest.c_str());
+            return;
+        }
+        RLOG("audio", "starts, %s: %zu sounded, delay p50 %.1f / p95 %.1f / max %.1f ms; %zu with their start in memory "
+             "at the Play%s", what, d.size(), quantile(d, 0.5), quantile(d, 0.95), quantile(d, 1.0), cached, rest.c_str());
+    };
+    if (m.starts_unrecorded() || m.start_delays_lost())
+        RLOG("audio", "starts: partial figures: the first %zu plays recorded, %llu later not; %llu delays lost (the "
+             "mixer's ring was full; those plays sounded)", recs.size(), (unsigned long long)m.starts_unrecorded(),
+             (unsigned long long)m.start_delays_lost());
+    auto codec_of = [](const Mixer::StartRecord& r) { return r.clip->ready() ? r.clip->codec() : Codec::None; };
+    for (int first = 1; first >= 0; first--) {
+        const char* kind = first ? "first plays" : "later plays";
+        auto is = [first](const Mixer::StartRecord& r) { return r.first == bool(first); };
+        line(kind, is);
+        const std::string pcm = std::string(kind) + " of other clips (PCM)", vorbis = std::string(kind) + " of Vorbis clips";
+        line(pcm.c_str(), [&](const Mixer::StartRecord& r) {
+            return is(r) && (codec_of(r) != Codec::None && codec_of(r) != Codec::Vorbis);
+        });
+        line(vorbis.c_str(), [&](const Mixer::StartRecord& r) { return is(r) && codec_of(r) == Codec::Vorbis; });
+    }
+    static const bool each = [] {
+        const char* v = std::getenv("RADICAL_AUDIO_STARTS");
+        return (v && *v == '1') || trace();
+    }();
+    if (!each) return;
+    for (const Mixer::StartRecord& r : recs)
+        RLOG("audio", "start: '%s' %s%s%s at dspTime %.3f: %s; %s", r.clip->name().c_str(), r.first ? "first play" : "play",
+             r.oneshot ? " (one-shot)" : "", r.scheduled ? " (scheduled)" : "", r.due,
+             r.delay_seconds >= 0 ? (std::to_string(int(std::lround(r.delay_seconds * 1000))) + " ms").c_str()
+             : lost(r)            ? "sounded, delay lost"
+                                  : "never sounded",
+             r.start_cached ? "its start in memory" : r.clip_ready ? "clip read, its start not in memory" : "clip not read");
+}
+
+}  // namespace
+
 void shutdown() {
     if (!g.mixer) return;
     g.quit.store(true);
     g.thread.join();
     g.mixer->stop_workers();  // before the files, the clips and the trace they use go
     if (g.output) g.output->close();
+    g.mixer->collect();
+    log_starts(*g.mixer);
+    const Mixer::PrimeStats ps = g.mixer->prime_stats();
+    if (ps.queued || !g_prime_backlog.empty())
+        RLOG("audio", "primes: %llu queued, %llu primed (their start kept), %llu left for their first play (no room for "
+             "their start; %llu of them read to know it), %llu read for a play first, %llu left; the loader's reads "
+             "%.0f ms, its waits before them %.0f ms; read-ahead %.2f MiB, of it primes %.2f MiB%s",
+             (unsigned long long)ps.queued, (unsigned long long)ps.primed, (unsigned long long)ps.no_room,
+             (unsigned long long)ps.no_room_reads, (unsigned long long)ps.played_first,
+             (unsigned long long)(ps.queued - ps.primed - ps.no_room - ps.played_first), ps.seconds * 1000,
+             ps.gave_way_seconds * 1000, double(ClipAudio::read_ahead_used()) / (1024.0 * 1024.0),
+             double(ClipAudio::read_ahead_primed()) / (1024.0 * 1024.0),
+             g_prime_backlog.empty() ? "" : (", " + std::to_string(g_prime_backlog.size()) + " never queued").c_str());
     const Mixer::Stats& s = g.mixer->stats();
     RLOG("audio", "mixer: %llu blocks (dspTime %.3f s), %llu voices started, %llu ended, peak %llu at once, "
          "%llu underruns, %llu blocks over the real-voice limit, %llu stolen; longest start delay %.1f ms",

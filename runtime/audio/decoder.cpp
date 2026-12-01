@@ -7,13 +7,33 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <thread>
 #include <tuple>
 
 #include "audio/vorbis_setup.h"
+#include "audio/worker_log.h"
 #include "core/log.h"
 #include "serialize/io.h"
 
 namespace radical::audio {
+
+// --- Worker threads' log lines (worker_log.h) ------------------------------------------------------
+
+namespace {
+std::mutex g_workers_mutex;
+std::vector<std::thread::id> g_workers;  // a few: two a mixer
+}  // namespace
+
+void worker_thread_logs() {
+    std::lock_guard<std::mutex> lock(g_workers_mutex);
+    g_workers.push_back(std::this_thread::get_id());
+}
+
+bool on_worker_thread() {
+    const std::thread::id me = std::this_thread::get_id();
+    std::lock_guard<std::mutex> lock(g_workers_mutex);
+    return std::find(g_workers.begin(), g_workers.end(), me) != g_workers.end();
+}
 
 // --- Bytes ----------------------------------------------------------------------------------------
 
@@ -112,6 +132,15 @@ public:
                 src = mem + uint64_t(position_) * frame_bytes;
             } else if (const uint8_t* head = data_->view(uint64_t(position_) * frame_bytes, size_t(n) * frame_bytes)) {
                 src = head;  // a file range's read-ahead
+            } else if (memory_only_) {
+                // What the read-ahead holds of it, and no more.
+                const uint64_t at = uint64_t(position_) * frame_bytes, have = data_->memory_prefix();
+                n = std::min<int64_t>(n, at < have ? int64_t((have - at) / frame_bytes) : 0);
+                src = n > 0 ? data_->view(at, size_t(n) * frame_bytes) : nullptr;
+                if (!src) {
+                    blocked_ = true;
+                    break;
+                }
             } else {
                 n = std::min<int64_t>(n, int64_t(kChunk / frame_bytes));
                 scratch_.resize(size_t(n) * frame_bytes);
@@ -259,11 +288,11 @@ private:
     bool feed_packet() {
         if (ended_) return false;
         uint8_t sz[2];
-        if (!fetch(offset_, sz, 2)) return end();
+        if (!fetch(offset_, sz, 2)) return blocked_ ? false : end();  // blocked: the same packet next time
         const size_t size = size_t(sz[0]) | size_t(sz[1]) << 8;
         if (size == 0) return end();
         packet_.resize(size);
-        if (!fetch(offset_ + 2, packet_.data(), size)) return end();
+        if (!fetch(offset_ + 2, packet_.data(), size)) return blocked_ ? false : end();
         offset_ += 2 + size;
         ogg_packet op{};
         op.packet = packet_.data();
@@ -292,6 +321,10 @@ private:
         }
         if (off < window_start_ || off + len > window_start_ + window_.size()) {
             if (off >= data_->size()) return false;
+            if (memory_only_) {  // the file's turn comes later
+                blocked_ = true;
+                return false;
+            }
             size_t want = size_t(std::min<uint64_t>(std::max<size_t>(kWindow, len), data_->size() - off));
             window_.resize(want);
             if (!read_bytes(*data_, off, window_.data(), want)) {
@@ -360,10 +393,10 @@ std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint
         vorbis_info_clear(&vi);
     }
     if (found)
-        RLOG("audio", "Vorbis setup %08x (%d ch, %d Hz): rebuilt with libvorbis at quality %.2f (%zu bytes) in %.1f ms",
+        AUDIO_LOG(Info, "Vorbis setup %08x (%d ch, %d Hz): rebuilt with libvorbis at quality %.2f (%zu bytes) in %.1f ms",
              crc, channels, rate, double(found->quality), found->setup.size(), (now_seconds() - t0) * 1000);
     else
-        RERROR("audio", "Vorbis setup %08x (%d ch, %d Hz): no libvorbis VBR mode has this setup header (%.1f ms)", crc,
+        AUDIO_LOG(Error, "Vorbis setup %08x (%d ch, %d Hz): no libvorbis VBR mode has this setup header (%.1f ms)", crc,
                channels, rate, (now_seconds() - t0) * 1000);
     cache[key] = found;
     return found;

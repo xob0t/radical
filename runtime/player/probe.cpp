@@ -309,10 +309,25 @@ void probe_audio() {
     background->frequency = data_clip->frequency;
     background->length = data_clip->length;
     background->resource = data_clip->resource;
+    // A streaming clip with preloadAudioData loaded before any audio call: nothing of it is made or read until the
+    // engine starts (whether the run is frame-driven isn't known yet), then it is primed.
+    auto* preloaded = new AudioClip();
+    preloaded->name = "probe preloaded streaming clip";
+    preloaded->load_type = 2;  // Streaming
+    preloaded->preload_audio_data = true;
+    preloaded->channels = data_clip->channels;
+    preloaded->frequency = data_clip->frequency;
+    preloaded->length = data_clip->length;
+    preloaded->resource = data_clip->resource;
+    bool preloaded_early = false;
     if (!audio::started()) {
         audio::clip_loaded(background);
         check(!audio::started() && audio::clip_audio_read(background),
               "a loadInBackground clip loaded before any audio call doesn't start the audio engine");
+        audio::clip_loaded(preloaded);
+        preloaded_early = true;
+        check(!audio::started() && !audio::clip_audio_read(preloaded),
+              "a streaming clip with preloadAudioData loaded before any audio call: nothing made, nothing read, no engine");
     }
     if (!audio::mixer()) {
         check(false, "audio: a mixer (RADICAL_AUDIO=null gives one)");
@@ -399,6 +414,52 @@ void probe_audio() {
         check(data && settles([&] { return data->ready(); }) && data->memory_bytes() > 0,
               "and once the engine has started, its data is read (%llu bytes in memory)",
               (unsigned long long)(data ? data->memory_bytes() : 0));
+    }
+
+    // preloadAudioData on a streaming clip: primed on the loader (real-time runs), so its first Play reads nothing.
+    {
+        const bool frame_driven = std::getenv("RADICAL_AUDIO_CLOCK") && std::string(std::getenv("RADICAL_AUDIO_CLOCK")) == "frames";
+        const char* prime_env = std::getenv("RADICAL_AUDIO_PRIME");
+        const bool priming = !frame_driven && !(prime_env && *prime_env == '0');
+        AudioClip* late = streaming_clip("probe preloaded clip, loaded after the engine", 0);
+        late->preload_audio_data = true;
+        const size_t waiting_before = audio::primes_waiting();
+        const uint64_t queued_before = audio::mixer() ? audio::mixer()->prime_stats().queued : 0;
+        audio::clip_loaded(late);
+        if (priming)
+            // As the clips loaded before the engine: it waits for a frame's end (0.5 ms of them a frame, from 1 s after
+            // the engine's start), and nothing of it is made or queued at its load (radical#42 review).
+            check(audio::primes_waiting() == waiting_before + 1 && !audio::clip_audio_read(late) &&
+                      audio::mixer()->prime_stats().queued == queued_before,
+                  "a streaming clip with preloadAudioData loaded after the engine's start: it waits for a frame's end "
+                  "(%llu waiting), nothing made or queued at its load", (unsigned long long)audio::primes_waiting());
+        for (AudioClip* c : {preloaded, late}) {
+            if (c == preloaded && !preloaded_early) continue;
+            // Primes waiting since the engine's start are handed to the mixer at frames' ends (audio::end_frame).
+            for (int i = 0; i < 400 && !audio::clip_audio_read(c); i++) {
+                audio::end_frame(0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            const bool made = audio::clip_audio_read(c);
+            const std::shared_ptr<const audio::ClipAudio> data = made ? audio::clip_audio(c) : nullptr;
+            const bool primed = data && settles([&] { return data->ready(); }) && data->primed();
+            if (priming || (!frame_driven && made))
+                check(primed && data->read_ahead_bytes() > 0,
+                      "%s: primed by the loader (%llu bytes of its start kept), no Play needed", c->name.c_str(),
+                      (unsigned long long)(data ? data->read_ahead_bytes() : 0));
+            else
+                info("%s: not primed (frame-driven, or RADICAL_AUDIO_PRIME=0)", c->name.c_str());
+        }
+        if (priming) {
+            audio::AudioSourceComponent* v = source();
+            reads = audio::clip_audio_reads();
+            set_resource(ptr(v), ptr(late));
+            play(ptr(v), 0);
+            const bool sounds = settles([&] { return audio::mixer()->waiting() == 0; });
+            check(audio::clip_audio_reads() == reads && is_playing(ptr(v)) && sounds,
+                  "its first Play: read already, not again, and its voice doesn't wait for data");
+            stop(ptr(v), true);
+        }
     }
 
     reads = audio::clip_audio_reads();

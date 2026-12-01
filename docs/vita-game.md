@@ -298,6 +298,46 @@ After the review's fixes (`f6a7a25`; a second session the same night, two level 
 
 What remains of the audio's main-thread time is the log: the first 32 play events and the icalls' first calls each write a line, and on the console each line is a flushed write to `ux0:` of 5-10 ms. Frame 2939's other 96-100 ms are the game's own work as the level starts (287 KiB allocated) and two such lines.
 
+### Priming: Unity's preloadAudioData (2026-12-01)
+
+The cost of the change above was the delay from a `Play` to its first sample at a clip's first play: the loader read the clip's header and start, then the streamer opened the stream, which waited while the streams that play were below half their ring. On .139 the longest such delay was 107 ms (one block, 21 ms, before). Each voice's delay is now recorded (`Mixer::start_records`): shutdown logs p50 / p95 / max for first and later plays, in all and by codec (`starts, ...` lines), and `RADICAL_AUDIO_STARTS=1` logs each voice. In T2D, PCM clips are the sound effects and Vorbis clips the music.
+
+Now (`runtime/audio/mixer.h`, "Priming"; `audio::clip_loaded`):
+- **`preloadAudioData` on a streaming clip primes it**: the mixer's loader reads its header and start ahead of any play, at low priority. Unity loads such a clip's data with the clip, in the background with `loadInBackground`; for a streaming clip that data is the stream's opening. Nothing is read when the clip loads (radical#37's 5.3 s at T2D's start-up stay away). Clips loaded before the engine starts wait for it. Every clip with the flag, loaded before the engine's start or after it, is handed to the mixer from 1 s after its start, at the frames' ends, 0.5 ms a frame, the shortest first. Making T2D's 841 at once took 53 ms off frame 392, and the first primes slowed frame 393's page reads by 4-8 ms. Frame-driven runs (a WAV) don't prime, so their mix doesn't move. `RADICAL_AUDIO_PRIME=0` turns priming off.
+- **The loader primes only when nothing more urgent waits.** It primes when:
+  - no clip is queued for a play (a play of a clip still waiting to be primed has it read first);
+  - no stream that plays is below half its ring;
+  - no read the frame waits for is in progress or ended in the last 50 ms (`core/foreground_io.h`; the texture pack's main-thread page reads mark themselves, and so does a draw's wait for a page the preloader is reading);
+  - 4 ms have passed since its last read.
+
+  It waits on its condition variable, so a play queued meanwhile wakes it and is read at once, and it never starts a prime while one of those conditions holds, however long that lasts. The loader and the streamer log only lines that never wait (`audio/worker_log.h`, the `NOWAIT` calls), so a prime of a clip whose resource is missing can't hold a play's read behind a log write.
+- **The cache cap holds, and decides what keeps its start.** Primes keep at most half the read-ahead budget (4 of 8 MiB), so the clips a game plays that weren't primed keep room for their read-ahead. A prime keeps only what a stream's first part needs: 4,096 frames, 16 KiB for stereo PCM16, against 32 KiB for a clip read at a play. The shortest clips go first (by their declared length): sound effects, whose delay is heard, before music. A clip whose start doesn't fit is left unread: its first play reads it, and its start goes to the shared budget as for any clip read at a play, so its later plays open from memory. (Before the review, such a clip kept its header alone and could never keep its start: a gunshot read the card at every play.) Once one hasn't fit, the later ones that wouldn't are skipped without a read. In T2D, 841 of 930 clips have `preloadAudioData` (all but 89 music clips): 257 keep their start (the shortest, up to 0.45 s). No list from the port is needed: the data marks the clips.
+- **A stream whose start is in memory doesn't wait for the streams that play.** The streamer opens it before anything else, and before each top-up when a `Play` made one, from memory only: such an open reads no file. If its first part turns out not to be all in memory (a Vorbis clip's first packets can be larger than the clip's mean, which `start_cached` goes by), it stops short of the file, keeps what it decoded and opens later as the others do. So it waits at most for the read in progress, and its voice starts at the next DSP block. The streams that read the card to open still wait as before.
+- **Top-ups go by need, the older streams below half first.** Each pass of the streamer tops up, the emptiest first in each group: the older streams below half their ring; then the new streams' first top-ups (their voices start on the 4,096 frames the open decoded, 85-93 ms); then the older streams at half or more, which hold a quarter second or more. Before the review a new stream, emptier, could go ahead of an older one below half, and a slow first read of the new one made the older one underrun. The review asked for every older stream first; on .139 that made new voices run dry behind the card reads of older streams that didn't need them yet (151 underruns in one level run, see below), so the older streams at half or more come after the new ones. `radical-audio mixtest` checks both: an older voice below half beside a new stream whose first read takes 250 ms, and a new voice beside an older one at half or more on an 80 ms disk; each fails with the other order.
+- **Start records** count what they miss: a delay the mixer's ring had no room for is counted, and its play known to have sounded; plays past the 65,536 records are counted; the summary says when it is partial. `SetScheduledStartTime` moves the delay's reference with the start.
+
+T2D on .139 after the review's fixes (main `6c65068` with radical#43, `texture-pack-f8`; 444 MHz, untraced; three level 1 runs and one title run each, interleaved, each run in the console's lock on its own; t2d-radical `docs/vita.md`, "Priming"). "Main" is main plus the start records (`2873bd1`), "change" this branch at `f47cdc3`. Delays are p50 / p95 / max in ms; the DSP block is 21.3 ms.
+
+| | main | change |
+|---|---|---|
+| Sound effects' first plays, level 1 (37-38 a run) | 21 / 43 / 64; 21 / 43 / 43; 21 / 43 / 64 | 0 / 21 / 64; 0 / 43 / 43; 0 / 43 / 43 |
+| Of those, the 15-16 a run whose start was primed | | 0 / 0 / 0; 0 / 0 / 21; 0 / 21 / 21 |
+| Music's first plays (8; not primed: no `preloadAudioData`) | 43 / 85 / 85; 43 / 107 / 107; 43 / 107 / 107 | 43 / 85 / 85; 43 / 85 / 85; 43 / 64 / 64 |
+| Later plays (79-80) | 0 / 21 / 21 (all three) | 0 / 21 / 21; 0 / 0 / 21; 0 / 0 / 21 |
+| Level 1, frames 100-3999: work p50 / p99 / max | 16.48 / 16.58 / 109.2; 16.47 / 16.58 / 104.3; 16.47 / 16.61 / 94.3 | 16.48 / 16.59 / 102.8; 16.48 / 16.61 / 95.3; 16.47 / 16.64 / 109.2 |
+| Level 1, playing (3000-3699): p99 / max | 16.57 / 41.9; 16.62 / 51.4; 16.78 / 42.6 | 16.62 / 42.1; 16.58 / 49.0; 16.71 / 42.3 |
+| Start-up, frame 0 / frame 100 (level) | 14.4 / 21.4; 14.4 / 21.4; 14.3 / 21.3 s | 14.8 / 21.7; 14.8 / 21.9; 14.7 / 21.8 s |
+| Title: sound effects' / music's first plays | 21 / 21 / 43; 21 / 43 / 43 | 21 / 21 / 43; 43 / 64 / 64 |
+| C heap peak used / taken (level) | 149.7 / 159.7-160.0 MiB | 153.7 / 165.8-166.4 MiB |
+| Underruns | 0 | 0 |
+
+- **Primes**: 840 queued, 257 primed (4.00 MiB), 580 left for their first play (one read to learn that), 3 read for a play first. The loader's reads took 2.2 s, against 5.9-6.7 s when the clips that didn't fit had their header read.
+- **Frames** are main's within the runs' spread; the worst are the same frames on both sides (2939, the game's level start, 94-109 ms).
+- **Start-up** came 0.3-0.4 s later in the three level runs, not in the title runs (14.5 / 21.6 against 14.6 / 21.5 s) nor in the session on the old main (14.7, 14.8 against 14.9, 15.2 s). Nothing of the change runs before frame 392, where the engine starts, so this is taken as the session's spread, not measured further.
+- **The heap**: 4.0 MiB more used (the primes' 4 MiB); 6 MiB more taken.
+- **The first order of the review's fix** (every older stream topped up before a new one's first top-up, `061e2b5`, on the old main `c6dcd54`) had 151 underruns in one of two level runs, and 59 in its title run beside a 1.86 s page read. With the order above, three more runs on the old main and the six here had none.
+- **Vita3K** (green, instance 44, level 1, 4,000 frames, the change on the new main): `RESULT exit 0`, 0 underruns, 257 primed; the emulator's timings aren't the console's.
+
 ## Frame hitches on a console
 
 What made T2D's frames on .139 spike after start-up, besides first audio plays and page reads (2026-12-01, on main with radical#40; the runs, both builds' figures and the worst frames are in t2d-radical `docs/vita.md`, "Frame hitches"). The slow-frame profile (`RADICAL_PROFILE=1`, "The host", 9) and the GXM columns found them:

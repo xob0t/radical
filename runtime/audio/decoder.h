@@ -43,6 +43,9 @@ public:
         const uint8_t* d = data();
         return d && offset <= size() && len <= size() - offset ? d + offset : nullptr;
     }
+    // Bytes from the start held in memory (view() shows any range inside them): all of a memory range, a file
+    // range's read-ahead, else 0.
+    virtual uint64_t memory_prefix() const { return data() ? size() : 0; }
 };
 
 class MemoryBytes : public Bytes {
@@ -112,6 +115,13 @@ public:
     bool failed() const { return failed_; }
     // Seconds spent reading a file (data that isn't in memory) so far.
     double file_seconds() const { return file_seconds_; }
+    // From memory only: reads stop where the data in memory ends, short of the file, and blocked() says so. Nothing
+    // is lost: once it is off, the next read goes on from there (Stream::open, from_memory).
+    void set_memory_only(bool on) {
+        memory_only_ = on;
+        blocked_ = false;
+    }
+    bool blocked() const { return blocked_; }
 
 protected:
     // Reads through `data`, timing it when it reads a file.
@@ -125,6 +135,7 @@ protected:
     int channels_ = 0, rate_ = 0;
     int64_t length_ = 0, position_ = 0;
     bool failed_ = false;
+    bool memory_only_ = false, blocked_ = false;
     double file_seconds_ = 0;
 };
 

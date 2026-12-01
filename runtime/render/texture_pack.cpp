@@ -16,6 +16,7 @@
 
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
+#include "core/foreground_io.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/sha256.h"
@@ -1475,6 +1476,10 @@ gfx::Texture* acquire(int i, Acquire* result) {
         // in the buffer it was read or decoded into (read_page, as the worker does).
         std::string why;
         std::vector<uint8_t> packed;  // an LZ4 page's compressed bytes, freed before the upload
+        // The frame waits for this read, and for what it waits on first (the preloader's read in progress, drained
+        // for room or for the device): readers ahead of need (audio primes) give way to all of it, and to the quiet
+        // spell after it (core/foreground_io.h).
+        const io::ForegroundRead frame_waits;
         // One budget for the CPU buffers of both threads' reads: this read is charged to the
         // loader's cap from before its buffers are allocated until the upload is done, and comes
         // first (read-ahead gives way: Preloader::begin_main_read).
