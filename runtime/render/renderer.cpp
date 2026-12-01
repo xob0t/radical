@@ -902,13 +902,22 @@ enum class PassUse { None, MainTex, Other };
 // what submission sends (an explicit _MainTex_ST in a MaterialPropertyBlock, the material or the
 // globals wins over the texture's own scale and offset, as it does there).
 template <class F> bool each_sent(const ProgramVariant* v, int32_t prop, const Props& p, F&& f) {
+    uint8_t stack_buf[512];
+    std::vector<uint8_t> heap_buf;
     for (const CBLayout& cb : v->cbs)
         for (const CBParam& cp : cb.params) {
             if (cp.prop != prop) continue;
             if (cb.size <= 0 || cp.offset < 0 || cp.offset >= cb.size) return false;
-            std::vector<uint8_t> buf(size_t(cb.size), 0);
-            write_param(cp, DrawEnv(), p, buf.data(), buf.size());
-            if (!f(cp, buf.data() + cp.offset, size_t(cb.size - cp.offset))) return false;
+            const size_t sz = size_t(cb.size);
+            uint8_t* ptr = stack_buf;
+            if (sz <= sizeof stack_buf) {
+                std::memset(stack_buf, 0, sz);
+            } else {
+                heap_buf.assign(sz, 0);
+                ptr = heap_buf.data();
+            }
+            write_param(cp, DrawEnv(), p, ptr, sz);
+            if (!f(cp, ptr + cp.offset, size_t(cb.size - cp.offset))) return false;
         }
     return true;
 }
@@ -959,18 +968,28 @@ constexpr bool kDeviceRunsCg = false;
 // The declaration for the programs this device runs for a pass: by the game's programs' SHA-256,
 // and on a device that runs Cg ports, by their Cg digests too.
 const texture_pack::ManifestPass* declaration_for(const ProgramVariant* vs, const ProgramVariant* ps) {
+    static uint64_t cached_gen = UINT64_MAX;
+    static std::map<std::pair<const ProgramVariant*, const ProgramVariant*>, const texture_pack::ManifestPass*> cache;
+    const uint64_t gen = texture_pack::generation();
+    if (cached_gen != gen) {
+        cache.clear();
+        cached_gen = gen;
+    }
+    const auto key = std::make_pair(vs, ps);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
     const texture_pack::ManifestPass* decl = texture_pack::declared_pass(vs->sha256, ps->sha256);
-    if (!decl || !kDeviceRunsCg) return decl;
+    if (!decl || !kDeviceRunsCg) return cache.emplace(key, decl).first->second;
     if (vs->has_cg && ps->has_cg && std::memcmp(decl->gxm_vs_sha256, vs->cg_sha256, 32) == 0 &&
         std::memcmp(decl->gxm_ps_sha256, ps->cg_sha256, 32) == 0)
-        return decl;
+        return cache.emplace(key, decl).first->second;
     static std::map<std::pair<const void*, const void*>, bool> warned;
     if (warned.emplace(std::make_pair(vs, ps), true).second)
         RWARN("texture-pack", "a pass declared by its programs' SHA-256 runs Cg programs %s / %s here, not the ones declared "
               "(%s / %s): its draws decode their source", vs->has_cg ? hex(vs->cg_sha256, 8).c_str() : "(no port)",
               ps->has_cg ? hex(ps->cg_sha256, 8).c_str() : "(no port)", hex(decl->gxm_vs_sha256, 8).c_str(),
               hex(decl->gxm_ps_sha256, 8).c_str());
-    return nullptr;
+    return cache.emplace(key, nullptr).first->second;
 }
 
 bool drawable(const ShaderPass& pass, const ShaderData& sd, const std::vector<std::string>& kw, const ProgramVariant*& vs,
@@ -985,7 +1004,15 @@ bool drawable(const ShaderPass& pass, const ShaderData& sd, const std::vector<st
 // declared property, and every constant that reads it gets 0 in every component of the mask, as
 // write_param sends it (each_sent: an unset property reads 0).
 bool zero_holds(const texture_pack::ManifestPass& decl, const ProgramVariant* vs, const ProgramVariant* ps, const Props& p) {
-    const int32_t id = property_id(decl.zero_property);
+    static std::unordered_map<std::string, int32_t> prop_cache;
+    int32_t id = -1;
+    auto pit = prop_cache.find(decl.zero_property);
+    if (pit != prop_cache.end()) {
+        id = pit->second;
+    } else {
+        id = property_id(decl.zero_property);
+        prop_cache.emplace(decl.zero_property, id);
+    }
     float scratch[16] = {};
     if (!reads_param(vs, id) && !reads_param(ps, id)) return false;
     if (builtin_value(id, DrawEnv(), scratch) || derived(id).kind != Derived::None) return false;
@@ -1290,6 +1317,7 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
     static Batch batch;
     static PreparedPass cand;
     const bool batching = batching_enabled();
+    const DrawEnv identity_env = make_env(Matrix4::identity());
     batch.items.clear();
     for (const Key& k : keys) {
         Item& it = *k.it;
@@ -1316,7 +1344,7 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
             continue;
         }
         Props p = props_of(it, &sd);
-        if (!prepare_pass(sd, *only, p, q.material->keywords, make_env(Matrix4::identity()), cand)) {  // draws nothing
+        if (!prepare_pass(sd, *only, p, q.material->keywords, identity_env, cand)) {  // draws nothing
             release_item(it);
             continue;
         }

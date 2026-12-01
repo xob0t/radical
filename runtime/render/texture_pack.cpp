@@ -38,6 +38,10 @@ constexpr size_t kMaxManifestBytes = size_t(64) << 20;
 // Prepared pages that no draw took in this many frames (a minute at 60 fps) are dropped, so a scene
 // the game left doesn't keep their CPU memory. Newer groups' pages replace them before that.
 constexpr uint64_t kPreloadStaleFrames = 3600;
+// Resident and prepared pages unused for at least this many frames (2 s at 60 fps) don't consume
+// headroom for a newer scene's preloading: they stay cached until displaced or stale, while letting
+// new scenes preload cleanly even after the LRU cache warms up across multiple levels.
+constexpr uint64_t kActiveHeadroomFrames = 120;
 // Buffers the preloader keeps for reuse are freed after this many frames unused (5 s at 60 fps): long
 // enough for a scene's burst of loads, short enough not to hold the C heap after it.
 constexpr uint64_t kPreloadPoolFrames = 300;
@@ -170,6 +174,7 @@ struct State {
     int loading = -1;    // the page acquire() is loading
 };
 State g;
+uint64_t g_generation = 0;
 
 // Groups the game's code names (request_preload), from any thread: kept here, under their own lock, until
 // the main thread applies them (apply_requests) at its next draw from the pack or frame's end. Nothing
@@ -912,6 +917,7 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
     g.cache_dir = options.cache_dir;
     load_source_cache();
     g.active = true;
+    g_generation++;
     {
         // From here the game's code may name groups from any thread (request_preload).
         std::lock_guard<std::mutex> lk(g_requests.mu);
@@ -980,9 +986,11 @@ void close() {
     for (size_t i = 0; i < g.pages.size(); i++) evict(int(i));
     forget_mesh(nullptr);
     g = State();
+    g_generation++;
 }
 
 bool active() { return g.active; }
+uint64_t generation() { return g_generation; }
 
 void on_close(std::function<void()> f) {
     if (g.active && f) g.on_close.push_back(std::move(f));
@@ -1398,11 +1406,24 @@ constexpr uint64_t kSerialNow = Preloader::kUpperBand;
 // serials) aren't counted for a trigger of the upper band (min_serial): they are guesses the loader
 // drops first, and counting them kept a scene named for now from being read (T2D's briefing named
 // its level for later, and the tutorial after it found no headroom).
+uint64_t active_resident_bytes() {
+    uint64_t active = in_flight_bytes();
+    for (const Page& p : g.pages) {
+        if (!p.tex) continue;
+        if (p.pins > 0 || g.epoch < p.drawn_epoch + kActiveHeadroomFrames) active += p.device_bytes;
+    }
+    return active;
+}
+
+uint64_t active_ready_min_frame() {
+    return g.epoch >= kActiveHeadroomFrames ? g.epoch - kActiveHeadroomFrames + 1 : 0;
+}
+
 size_t preload_headroom_locked(const Preloader::Batch& batch, int i, uint64_t min_serial, uint64_t base_held) {
     if (g.budget == kNoBudget) return SIZE_MAX;
     uint64_t held = base_held;
     if (i >= 0 && !g.pages[size_t(i)].tex) held += page_bytes(g.pages[size_t(i)]);
-    batch.pending_pages(g.pending_scratch, min_serial);
+    batch.pending_pages(g.pending_scratch, min_serial, active_ready_min_frame());
     for (int q : g.pending_scratch)
         if (q != i && !g.pages[size_t(q)].tex) held += page_bytes(g.pages[size_t(q)]);
     return held >= uint64_t(g.budget) ? 0 : size_t(uint64_t(g.budget) - held);
@@ -1421,7 +1442,8 @@ void schedule_groups(int i) {
         const bool fresh = gr.scheduled != gr.generation;
         if (!fresh && !(gr.incomplete && gr.tried_epoch != g.epoch)) continue;
         gr.tried_epoch = g.epoch;
-        const uint64_t base_held = g.budget == kNoBudget ? 0 : uint64_t(g.resident) + uint64_t(in_flight_bytes());
+        const uint64_t base_held = g.budget == kNoBudget ? 0 : active_resident_bytes();
+        const uint64_t min_ready = active_ready_min_frame();
         // Claim the whole group under one lock and notify once at the end, so the worker can't wake
         // between two pages of the group and evict a shared page whose serial hasn't been raised yet.
         Preloader::Batch batch(*g.preloader);
@@ -1439,9 +1461,9 @@ void schedule_groups(int i) {
         for (uint16_t q : gr.m->pages) {
             const Page& p = g.pages[q];
             if (int(q) == i || p.tex || p.bad || p.no_memory == g.epoch) continue;
-            uint64_t was = 0;
-            const bool pending = batch.pending(q, &was);
-            if (pending && was >= kSerialNow) continue;  // pending for another draw or a name for now: counted already
+            uint64_t was = 0, rframe = 0;
+            const bool pending = batch.pending(q, &was, &rframe);
+            if (pending && was >= kSerialNow && rframe >= min_ready) continue;  // active in upper band: counted already
             // Not pending, or pending for a group named for later, which this headroom doesn't count: this draw's group
             // takes it over (moved up from the lower band, read before those guesses and dropped after them), charged
             // to the headroom as a new page is.
@@ -1474,7 +1496,8 @@ int apply_group(uint32_t index, PreloadPriority priority, const std::string& nam
     const Group& gr = g.groups[index];
     const bool now = priority == PreloadPriority::kNow;
     const uint64_t serial = (now ? kSerialNow : 0) + ++g.trigger_serial;
-    const uint64_t base_held = g.budget == kNoBudget ? 0 : uint64_t(g.resident) + uint64_t(in_flight_bytes());
+    const uint64_t base_held = g.budget == kNoBudget ? 0 : active_resident_bytes();
+    const uint64_t min_ready = active_ready_min_frame();
     // The lead: what this trigger may hold of the loader's memory, its pages counted as the loader charges them
     // (texels and compressed bytes), whether they are queued now or were pending already and are now this trigger's.
     // Within it, the loader can always make room for the group's next page by dropping older triggers' pages: its
@@ -1502,19 +1525,20 @@ int apply_group(uint32_t index, PreloadPriority priority, const std::string& nam
                 past_lead++;  // a later, smaller page may still fit
                 continue;
             }
-            uint64_t was = 0;
-            const bool pending = batch.pending(q, &was);
-            if (pending && was >= serial) {
+            uint64_t was = 0, rframe = 0;
+            const bool pending = batch.pending(q, &was, &rframe);
+            if (pending && was >= serial && rframe >= min_ready) {
                 // Pending for a newer trigger (in the lower band: a newer name for later; in the upper: a newer draw or name
                 // for now) or for this one: counted already, and not this trigger's to move.
                 led += charge;
                 present++;
                 continue;
             }
-            // The headroom counts the pending pages of this trigger's band and above. A page pending for a lower band (a
-            // name for later, taken over by a name for now) isn't in it: charged now, as a new page is. Without the
-            // charge, a page named for later and then for now with another page of the headroom's size reserved both.
-            const bool counted = pending && (!now || was >= kSerialNow);
+            // The headroom counts the active pending pages of this trigger's band and above. A page pending for a lower
+            // band (a name for later, taken over by a name for now) or a stale Ready page isn't in it: charged now, as a
+            // new page is. Without the charge, a page named for later and then for now with another page of the headroom's
+            // size reserved both.
+            const bool counted = pending && (!now || was >= kSerialNow) && rframe >= min_ready;
             const size_t need = page_bytes(p);
             if (!counted && need > headroom) {
                 skipped++;
