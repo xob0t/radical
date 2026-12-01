@@ -3,26 +3,48 @@
 //
 // While a log file is open, lines are written by a writer thread of their own (core/native_thread.h),
 // not by the thread that logs them. A line is formatted on the caller's thread and copied into a
-// bounded queue (kQueueBytes) in the order the calls took the queue's lock; the writer takes all
-// that is queued, writes it to the console and the file in one write, and flushes the file. So the
-// caller never waits for the device: on the PS Vita a flushed write to the memory card costs 5-10 ms,
-// and every line used to cost the frame that logged it that much.
+// bounded queue (kLogQueueBytes). The writer takes whole lines from it, at most kLogBatchBytes at a
+// time, writes them to the file, and then hands them to the console. So the caller never waits for
+// the device: on the PS Vita a write to the memory card costs 5-10 ms, and every line used to cost
+// the frame that logged it that much.
 //
-// - Order: lines reach the console and the file in the order they were queued, one whole line at a
-//   time. A line logged while no file is open (before log_open, after log_close) is written at once
-//   on the caller's thread, as every line was before.
-// - A full queue: the caller waits for room. No line is dropped and none is reordered; log_close
-//   reports how often a caller waited and for how long.
+// - Written: handed to the system with one write call (WriteFile, sceIoWrite) that took every byte.
+//   A written line can be read from the file by any reader at once. It is not synced to storage: a
+//   power cut can still lose it.
+// - Order: one sequence for admission and writing. Callers take the queue in turn (first come, first
+//   in, even when the queue is full and a short line would fit before a long one), and the file gets
+//   the lines in that order, each whole. Lines logged while no writer runs (before log_open, after
+//   log_close, under RADICAL_LOG_SYNC=1) are written at once on the caller's thread.
+// - A full queue: the caller waits for room. No line is dropped; log_close reports how often a
+//   caller waited and for how long. The *_NOWAIT macros never wait: their line is dropped (and
+//   counted) instead. The audio thread's device-loss lines use them.
+// - The file first, the console after: the console is fed by a thread of its own from a buffer of
+//   its own, and a console that doesn't keep up (an unread stderr pipe) loses console lines, never
+//   file lines, and holds nothing up.
 // - Lines that must reach the file before anything else happens are written through: an Error
 //   line, and a line whose message starts with "RESULT" (the hosts' verdicts, which the run tools
-//   parse), return only once they and every line before them are written and flushed.
+//   parse), return once they and every line before them are written. A write the device takes only
+//   part of is retried for the rest; a write that keeps failing loses its lines from the file (they
+//   still go to the console), and an Error or RESULT line among them is written again directly.
+//   logf returns false, and log_close too, when the file didn't get a line.
 // - log_flush() waits for everything logged so far. log_close() writes the rest, stops the writer
-//   and closes the file; the hosts call it on every exit path and in their crash handlers (abort,
-//   std::terminate, an unhandled exception). A crash handler that runs on the writer thread itself
-//   writes the queue directly.
-// - What a hard crash with no handler loses (the Vita has no signals): the lines queued but not yet
-//   written, at most the last few milliseconds' worth. RADICAL_LOG_SYNC=1 writes every line on its
-//   caller's thread, flushed, as before, for chasing such a crash.
+//   and closes the file. The hosts call it on every exit path, and an atexit callback calls it for
+//   a host that returns from main.
+// - Crash, abort and stopped-world paths (the hosts' crash handlers, the GC's abort hook) call
+//   log_enter_emergency() first. From then on no line takes a lock another thread may hold: what is
+//   queued is written straight to the file if the queue's lock comes free within some 50 ms (a
+//   thread the GC stopped, or the crashing thread itself, may hold it; then the queued lines are
+//   lost and a line says so), and every later line, on any thread, is written straight to the file
+//   and the console by its caller. A line logged on the writer thread itself (a handler that runs
+//   there) is written straight away too.
+// - What isn't covered:
+//   - a fault no handler sees (the Vita has no signals: a raw fault, or vitacompanion's `quit`,
+//     ends the process at once) loses what is queued and the batch being written: at most
+//     kLogQueueBytes + kLogBatchBytes, and normally the last few milliseconds' lines;
+//   - lines logged after log_close (static destructors after the atexit callback, a host's last
+//     words after it closes the log) go to the console only.
+//   RADICAL_LOG_SYNC=1 writes every line on its caller's thread, as before, for chasing a crash
+//   with no handler.
 #pragma once
 
 #include <cstdarg>
@@ -34,21 +56,48 @@ enum class LogLevel { Info, Warn, Error };
 
 // The queue's size: some 2,500 lines of a typical length (about 100 bytes), or 60 of the longest.
 constexpr size_t kLogQueueBytes = size_t(256) << 10;
+// The most the writer takes for one write: whole lines, so a lost write loses at most this much.
+constexpr size_t kLogBatchBytes = size_t(64) << 10;
 
 void log_open(const char* path);
-void log_close();
-// Returns once every line logged before the call is written and the file flushed.
+// False if the file failed to take a line since log_open (the close's summary line says so too).
+bool log_close();
+// Returns once every line logged before the call is written.
 void log_flush();
-// TEST-ONLY (tests/core/log_test.cpp): while held, the writer takes nothing, so the queue fills.
-void log_hold_writer_for_test(bool hold);
-void logf(LogLevel level, const char* tag, const char* fmt, ...)
+// See above: crash, abort and stopped-world paths call it before they log.
+void log_enter_emergency();
+// Returns false when the line was dropped (a *_NOWAIT line that found no room), or when it is an
+// Error or RESULT line the file didn't take. Lines that aren't written through return true.
+bool logf(LogLevel level, const char* tag, const char* fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(gnu_printf, 3, 4)))
+#endif
+    ;
+// The same, but never waits: not for room in the queue, not for the line to be written, not for
+// another thread's direct write. The line is dropped instead (log_close counts them).
+bool logf_nowait(LogLevel level, const char* tag, const char* fmt, ...)
 #if defined(__GNUC__)
     __attribute__((format(gnu_printf, 3, 4)))
 #endif
     ;
 
+// TEST-ONLY (tests/core/log_test.cpp).
+// While held, the writer takes nothing, so the queue fills.
+void log_hold_writer_for_test(bool hold);
+// Takes (true) or gives back (false) the queue's lock on the calling thread, as a thread the GC
+// stopped while it held the lock would.
+void log_hold_queue_lock_for_test(bool hold);
+// Called before each write to the log file with its size; returns how many bytes the "device" takes
+// (at most n; 0 or less fails the write). Null: the device takes what it takes.
+using LogDeviceHookForTest = long (*)(size_t n);
+void log_set_device_hook_for_test(LogDeviceHookForTest hook);
+// Waits (at most `seconds`) until the console thread has written everything handed to it.
+bool log_console_idle_for_test(double seconds);
+
 #define RLOG(tag, ...) ::radical::logf(::radical::LogLevel::Info, tag, __VA_ARGS__)
 #define RWARN(tag, ...) ::radical::logf(::radical::LogLevel::Warn, tag, __VA_ARGS__)
 #define RERROR(tag, ...) ::radical::logf(::radical::LogLevel::Error, tag, __VA_ARGS__)
+#define RLOG_NOWAIT(tag, ...) ::radical::logf_nowait(::radical::LogLevel::Info, tag, __VA_ARGS__)
+#define RERROR_NOWAIT(tag, ...) ::radical::logf_nowait(::radical::LogLevel::Error, tag, __VA_ARGS__)
 
 }  // namespace radical

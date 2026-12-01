@@ -617,6 +617,7 @@ void start_resume_watch() {
 // first frame's start, not from il2cpp_init.
 void add_heap_columns() {
     player::stats::set_host_frame_begin([](int frame) {
+        gfx::gxm::take_frame_figures();  // the GXM columns cover the frame's work, as work_ms does
         if (frame != 0) return;
         g_gc_row = take_gc_totals();
         g_gc_alloc_row = g_gc_row.allocated;
@@ -768,6 +769,7 @@ _Unwind_Reason_Code print_frame(struct _Unwind_Context* context, void* arg) {
 }
 
 void fatal(const char* why) {
+    log_enter_emergency();  // no lock another thread may hold (core/log.h)
     RERROR("native", "%s on thread 0x%08X [%s], backtrace:", why, unsigned(sceKernelGetThreadId()),
            icalls::current_phase().c_str());
     int n = 0;
@@ -782,7 +784,11 @@ void on_terminate() {
     __real_abort();
 }
 
-void gc_abort(const char* msg) { RERROR("gc", "GC abort: %s", msg ? msg : "(null)"); }
+// The world may be stopped, and a stopped thread may hold the log's lock: the emergency route takes none.
+void gc_abort(const char* msg) {
+    log_enter_emergency();
+    RERROR("gc", "GC abort: %s", msg ? msg : "(null)");
+}
 
 void* stack_top_of_current_thread() {
     SceKernelThreadInfo info;
@@ -995,7 +1001,10 @@ int main() {
     }
     pthread_join(thread, nullptr);
     RLOG("host", "RESULT exit %d", g_rc);
-    log_close();
+    if (!log_close()) {
+        RERROR("host", "the log file is incomplete: a write to it failed (exit 1)");  // the console only
+        if (g_rc == 0) g_rc = 1;
+    }
     // Audio, the GC and the game own threads that aren't shut down; leave without unwinding them.
     sceKernelExitProcess(g_rc);
     return g_rc;
