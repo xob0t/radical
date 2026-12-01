@@ -20,19 +20,41 @@ namespace radical::audio {
 // --- Worker threads' log lines (worker_log.h) ------------------------------------------------------
 
 namespace {
-std::mutex g_workers_mutex;
-std::vector<std::thread::id> g_workers;  // a few: two a mixer
+struct WorkerRegistry {
+    std::mutex mutex;
+    std::vector<std::thread::id> ids;  // a few: two or three a mixer
+};
+// Never destroyed: outlives every global Engine/Mixer regardless of static destruction order across TUs.
+WorkerRegistry& worker_registry() {
+    static WorkerRegistry* reg = new WorkerRegistry();
+    return *reg;
+}
 }  // namespace
 
-void worker_thread_logs() {
-    std::lock_guard<std::mutex> lock(g_workers_mutex);
-    g_workers.push_back(std::this_thread::get_id());
+WorkerThreadLogs::WorkerThreadLogs() : id_(std::this_thread::get_id()) {
+    WorkerRegistry& reg = worker_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.ids.push_back(id_);
+}
+
+WorkerThreadLogs::~WorkerThreadLogs() {
+    WorkerRegistry& reg = worker_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    auto it = std::find(reg.ids.begin(), reg.ids.end(), id_);
+    if (it != reg.ids.end()) reg.ids.erase(it);
 }
 
 bool on_worker_thread() {
     const std::thread::id me = std::this_thread::get_id();
-    std::lock_guard<std::mutex> lock(g_workers_mutex);
-    return std::find(g_workers.begin(), g_workers.end(), me) != g_workers.end();
+    WorkerRegistry& reg = worker_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    return std::find(reg.ids.begin(), reg.ids.end(), me) != reg.ids.end();
+}
+
+size_t worker_thread_count() {
+    WorkerRegistry& reg = worker_registry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    return reg.ids.size();
 }
 
 // --- Bytes ----------------------------------------------------------------------------------------
@@ -371,11 +393,12 @@ std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint
     if (it != cache.end()) return it->second;
     const double t0 = now_seconds();
     std::shared_ptr<VorbisHeaders> found;
-    // libvorbis's VBR modes from quality 1.0 down to -0.1. Its setup header depends only on
-    // channels, rate and quality (and is the same across a range of qualities). The headers are
-    // packed from the encoder's setup alone (vorbis_setup.c): the same bytes as through
-    // vorbis_analysis_init, without building the encoder's tables.
-    for (int qi = 100; qi >= -10 && !found; qi--) {
+    // libvorbis's VBR modes from quality -0.1 to 1.0 (in 0.01 steps). Its setup header depends only on
+    // channels, rate and quality (and is the same across a range of qualities). The headers are packed
+    // from the encoder's setup alone (vorbis_setup.c): the same bytes as through vorbis_analysis_init,
+    // without building the encoder's tables. Try Unity's default (0.7) and the 0.1 steps first so
+    // common settings match quickly, then the remaining 0.01 steps so every quality is still covered.
+    auto try_quality = [&](int qi) {
         const float q = float(qi) / 100.0f;
         vorbis_info vi;
         vorbis_info_init(&vi);
@@ -391,6 +414,15 @@ std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint
             radical_vorbis_headers_free(&h);
         }
         vorbis_info_clear(&vi);
+    };
+    static constexpr int kCommon[] = {70, 100, 80, 90, 60, 50, 40, 30, 20, 10, 0, -10};
+    for (int qi : kCommon) {
+        if (found) break;
+        try_quality(qi);
+    }
+    for (int qi = 100; qi >= -10 && !found; qi--) {
+        if (qi % 10 == 0) continue;  // already tried in kCommon
+        try_quality(qi);
     }
     if (found)
         AUDIO_LOG(Info, "Vorbis setup %08x (%d ch, %d Hz): rebuilt with libvorbis at quality %.2f (%zu bytes) in %.1f ms",

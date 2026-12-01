@@ -40,9 +40,11 @@ public:
     // time.
     using BankOpener = std::function<std::shared_ptr<Bytes>(std::string* error, double* file_seconds)>;
     // A clip whose data read() reads later. Until then its channels, rate and length are the declared ones (the
-    // AudioClip's), which the bank's replace once read.
+    // AudioClip's), which the bank's replace once read. `declared_codec` (Codec::None if unknown) lets prime
+    // short-circuiting distinguish fixed-bytes-per-frame PCM codecs from compressed / different-width codecs.
     static std::shared_ptr<ClipAudio> deferred(const std::string& name, LoadType load_type, int channels, int rate,
-                                               int64_t samples, BankOpener open_bank);
+                                               int64_t samples, BankOpener open_bank,
+                                               Codec declared_codec = Codec::None);
 
     enum class State : int { Pending, Ready, Failed };
     State state() const { return State(state_.load(std::memory_order_acquire)); }
@@ -81,8 +83,15 @@ public:
     int64_t length() const { return ready() ? sound_.samples : declared_.samples; }
     Codec codec() const { return ready() ? original_codec_ : Codec::None; }
     LoadType load_type() const { return load_type_; }
-    // True when playing never reads a file, so the mixer thread can decode it itself.
+    // True when playing never reads a file.
     bool in_memory() const { return ready() && data_->in_memory(); }
+    // True when the real-time mixer thread can decode it itself without heap allocations or heavy codec
+    // work: in-memory PCM (DecompressOnLoad decodes to PCM16 at load). CompressedInMemory Vorbis decodes
+    // on the streamer thread instead.
+    bool mixer_decodable() const {
+        return in_memory() && (sound_.codec == Codec::PCM8 || sound_.codec == Codec::PCM16 ||
+                               sound_.codec == Codec::PCM32 || sound_.codec == Codec::PCMFloat);
+    }
     uint64_t memory_bytes() const { return in_memory() ? data_->size() : 0; }
     // The sound's bytes when they are in memory, else null. They are the bank as read, not a copy of it.
     const uint8_t* memory_data() const { return in_memory() ? data_->data() : nullptr; }

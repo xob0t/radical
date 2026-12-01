@@ -23,7 +23,7 @@ public:
 class AudioClip final : public Object {
 public:
     AudioClip() : Object(ClassID::AudioClip, DeferRegister{}) { register_object(); }
-    ~AudioClip() override { begin_destroy(); }
+    ~AudioClip() override;
     int32_t load_type = 0;  // AudioClipLoadType: 0 DecompressOnLoad, 1 CompressedInMemory, 2 Streaming
     int32_t channels = 0;
     int32_t frequency = 0;

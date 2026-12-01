@@ -22,12 +22,13 @@ Stream::Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> d
     ring_.resize(capacity_ * size_t(channels_));
     loop.store(loop_);
     position_ = decoder_->position();
-    first_frame_ = position_;
+    requested_frame_ = position_;
+    first_frame_.store(position_, std::memory_order_relaxed);
     state_.store(kOpened, std::memory_order_release);
 }
 
-Stream::Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop_)
-    : clip_(std::move(clip)), channels_(clip_->channels()), first_frame_(frame) {
+Stream::Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop_, Owner owner)
+    : clip_(std::move(clip)), channels_(clip_->channels()), owner_(owner), requested_frame_(frame), first_frame_(frame) {
     loop.store(loop_);
 }
 
@@ -43,8 +44,8 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
             if (times) times->ok = false;
             return Opening::Failed;
         }
-        first_frame_ = std::clamp<int64_t>(first_frame_, 0, std::max<int64_t>(0, clip_->length() - 1));
-        decoder_ = clip_->open(first_frame_);
+        const int64_t clamped = std::clamp<int64_t>(requested_frame_, 0, std::max<int64_t>(0, clip_->length() - 1));
+        decoder_ = clip_->open(clamped);
         if (!decoder_) {
             fail();
             if (times) times->ok = false;
@@ -54,7 +55,7 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
         capacity_ = capacity_frames;
         ring_.resize(capacity_ * size_t(channels_));
         position_ = decoder_->position();
-        first_frame_ = position_;
+        first_frame_.store(position_, std::memory_order_release);
     }
     const double t1 = now_seconds();
     // The first part (what an earlier open from memory decoded of it stays: nothing has read the ring yet).
@@ -65,7 +66,7 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
     decoder_->set_memory_only(false);
     const size_t first = write_.load(std::memory_order_relaxed);
     if (times) {
-        times->frame = first_frame_;
+        times->frame = first_frame_.load(std::memory_order_relaxed);
         times->decoder_seconds = t1 - t0;
         times->fill_seconds = now_seconds() - t1;
         times->file_seconds = decoder_->file_seconds();
@@ -200,7 +201,7 @@ struct Mixer::Voice {
     std::shared_ptr<SourceShared> src;
     uint32_t serial = 0;
     uint32_t seek = 0;  // the source's seek this voice's stream is of
-    int order_key = 0;  // its place in voices_ this block: the voice limits' ties keep it
+    uint64_t seq = 0;   // monotonic arrival sequence: breaks priority/audibility ties
     bool oneshot = false;
     std::shared_ptr<Stream> stream;
     int64_t length = 0;
@@ -232,6 +233,7 @@ struct Mixer::Voice {
     int64_t missing = 0;
     float chunk[kChunk * kMaxChannels];
     int chunk_pos = 0, chunk_len = 0;
+    Voice* next_dead = nullptr;  // intrusive link for dead_ and graveyard_
 
     bool advance(bool loop_now);  // to the next clip frame; false at the end without a loop
     bool pull(float out[2]) {
@@ -257,8 +259,9 @@ struct Mixer::Voice {
     // Unity's virtualisation order within a priority: the loudest first. Muted counts as silent.
     float audibility() const {
         if (mute) return 0.0f;
-        const float p = std::clamp(pan, -1.0f, 1.0f);
-        return volume * scale * std::max(p > 0 ? 1.0f - p : 1.0f, p < 0 ? 1.0f + p : 1.0f);
+        const float p = std::isnan(pan) ? 0.0f : std::clamp(pan, -1.0f, 1.0f);
+        const float a = volume * scale * std::max(p > 0 ? 1.0f - p : 1.0f, p < 0 ? 1.0f + p : 1.0f);
+        return std::isnan(a) ? 0.0f : a;
     }
     void reset_stream(std::shared_ptr<Stream> s, int64_t frame) {
         if (stream && stream != s) stream->released.store(true);  // mixer thread: nothing reads the old one now
@@ -288,19 +291,28 @@ struct Mixer::Command {
     int priority = 128;
 };
 
+struct Mixer::CommandBatch {
+    std::vector<Command> cmds;
+    CommandBatch* next = nullptr;
+};
+
 // --- Mixer ----------------------------------------------------------------------------------------
 
 Mixer::Mixer(const MixerConfig& config) : config_(config) {
     if (config_.block <= 0) config_.block = 1024;
-    pending_ = new std::vector<Command>();
-    taken_ = new std::vector<Command>();
-    pending_->reserve(256);
-    taken_->reserve(256);
-    voices_.reserve(1024);
-    order_.reserve(1024);
-    dead_.reserve(1024);
-    graveyard_.reserve(1024);
-    collected_.reserve(1024);
+    if (config_.virtual_voices < 0) config_.virtual_voices = 0;
+    voice_cap_ = size_t(config_.virtual_voices);
+    if (voice_cap_ > 0) {
+        voices_ = std::make_unique<Voice*[]>(voice_cap_);
+        order_ = std::make_unique<Voice*[]>(voice_cap_);
+    }
+    for (int i = 0; i < 2; i++) {
+        auto* b = new CommandBatch();
+        b->cmds.reserve(256);
+        b->next = free_batches_;
+        free_batches_ = b;
+        free_batch_count_++;
+    }
     block_buf_.assign(size_t(config_.block) * 2, 0.0f);
     block_used_ = config_.block;
     if (!config_.frame_driven && !streamer_.start("radical_audio_stream", [this] { streamer_main(); })) {
@@ -314,33 +326,111 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
     }
 }
 
+bool Mixer::ensure_mem_worker() {
+    if (config_.frame_driven) return false;
+    if (mem_running_.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lock(mem_start_mutex_);
+    if (quit_.load() || mem_running_.load(std::memory_order_relaxed))
+        return mem_running_.load(std::memory_order_relaxed);
+    auto warn_once = [&] {
+        if (!mem_start_warned_) {
+            mem_start_warned_ = true;
+            AUDIO_LOG(Warn, "no in-memory decode thread: in-memory compressed streams fall back to the streamer");
+        }
+    };
+    int fail_left = fail_mem_worker_starts_.load();
+    while (fail_left > 0) {
+        if (fail_mem_worker_starts_.compare_exchange_weak(fail_left, fail_left - 1)) {
+            warn_once();
+            return false;
+        }
+    }
+    if (mem_worker_.start("radical_audio_mem", [this] { mem_worker_main(); })) {
+        mem_running_.store(true, std::memory_order_release);
+        return true;
+    }
+    warn_once();
+    return false;
+}
+
 void Mixer::stop_workers() {
-    quit_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(mem_start_mutex_);
+        quit_.store(true);
+    }
     {
         std::lock_guard<std::mutex> lock(load_mutex_);  // so the loader can't miss the wake-up
     }
     {
-        std::lock_guard<std::mutex> lock(streams_mutex_);  // nor the streamer
+        std::lock_guard<std::mutex> lock(streams_mutex_);  // nor the streamer or in-memory worker
+        streamer_epoch_++;
+        mem_epoch_++;
     }
     load_cv_.notify_all();
     streamer_cv_.notify_all();
+    mem_cv_.notify_all();
     loader_.join();
     streamer_.join();
+    mem_worker_.join();
 }
 
 Mixer::~Mixer() {
     stop_workers();
-    for (Voice* v : voices_) delete v;
-    for (Voice* v : dead_) delete v;
-    for (Voice* v : graveyard_) delete v;
-    for (Command& c : *pending_) delete c.voice;
-    delete pending_;
-    delete taken_;
+    for (size_t i = 0; i < voice_count_; i++) delete voices_[i];
+    auto delete_voices = [](Voice* head) {
+        while (head) {
+            Voice* next = head->next_dead;
+            delete head;
+            head = next;
+        }
+    };
+    delete_voices(dead_head_);
+    delete_voices(graveyard_head_);
+    if (pending_) {
+        for (Command& c : pending_->cmds) delete c.voice;
+        delete pending_;
+    }
+    auto delete_batches = [](CommandBatch* head) {
+        while (head) {
+            CommandBatch* next = head->next;
+            delete head;
+            head = next;
+        }
+    };
+    delete_batches(done_head_);
+    delete_batches(retired_head_);
+    delete_batches(free_batches_);
 }
 
 void Mixer::push(Command&& c) {
     std::lock_guard<std::mutex> lock(queue_mutex_);
-    pending_->push_back(std::move(c));
+    if (!pending_) {
+        if (free_batches_) {
+            pending_ = free_batches_;
+            free_batches_ = free_batches_->next;
+            pending_->next = nullptr;
+            free_batch_count_--;
+        } else {
+            pending_ = new CommandBatch();
+            pending_->cmds.reserve(256);
+        }
+    }
+    pending_->cmds.push_back(std::move(c));
+}
+
+void Mixer::flush_to_main_locked() {
+    if (dead_head_) {
+        if (graveyard_tail_) graveyard_tail_->next_dead = dead_head_;
+        else graveyard_head_ = dead_head_;
+        graveyard_tail_ = dead_tail_;
+        dead_head_ = dead_tail_ = nullptr;
+    }
+    if (done_head_) {
+        if (retired_tail_) retired_tail_->next = done_head_;
+        else retired_head_ = done_head_;
+        retired_tail_ = done_tail_;
+        done_head_ = done_tail_ = nullptr;
+    }
 }
 
 Mixer::MainOpens Mixer::take_main_opens() {
@@ -395,9 +485,9 @@ Mixer::PrimeStats Mixer::prime_stats() {
 }
 
 size_t Mixer::capacity_for(const ClipAudio& clip) const {
-    // A file stream holds half a second; a clip in memory only what the next blocks need.
-    return clip.in_memory() ? size_t(std::max(4096, config_.block * 4))
-                            : size_t(std::max(clip.rate() / 2, config_.block * 8));
+    // Streams the streamer fills hold half a second; in-memory PCM clips only what the next blocks need.
+    return clip.mixer_decodable() ? size_t(std::max(4096, config_.block * 4))
+                                  : size_t(std::max(clip.rate() / 2, config_.block * 8));
 }
 
 void Mixer::collect() {
@@ -408,12 +498,51 @@ void Mixer::collect() {
             start_records_[d.record - 1].delay_seconds = double(d.frames) / double(config_.rate);
         start_tail_.store(t + 1, std::memory_order_release);
     }
+    Voice* dead = nullptr;
+    CommandBatch* retired = nullptr;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        collected_.swap(graveyard_);  // graveyard_ gets the spare's room: the mixer thread doesn't allocate
+        dead = graveyard_head_;
+        graveyard_head_ = graveyard_tail_ = nullptr;
+        retired = retired_head_;
+        retired_head_ = retired_tail_ = nullptr;
     }
-    for (Voice* v : collected_) delete v;
-    collected_.clear();
+    while (dead) {
+        Voice* next = dead->next_dead;
+        delete dead;
+        dead = next;
+    }
+    // Destroy applied commands' shared_ptrs on the main thread, outside queue_mutex_, and recycle empty batches.
+    constexpr size_t kMaxFreeBatches = 4;
+    CommandBatch* recycle = nullptr;
+    size_t recycle_count = 0;
+    while (retired) {
+        CommandBatch* next = retired->next;
+        retired->cmds.clear();
+        if (recycle_count < kMaxFreeBatches) {
+            retired->next = recycle;
+            recycle = retired;
+            recycle_count++;
+        } else {
+            delete retired;
+        }
+        retired = next;
+    }
+    if (recycle) {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        while (recycle && free_batch_count_ < kMaxFreeBatches) {
+            CommandBatch* b = recycle;
+            recycle = b->next;
+            b->next = free_batches_;
+            free_batches_ = b;
+            free_batch_count_++;
+        }
+    }
+    while (recycle) {
+        CommandBatch* next = recycle->next;
+        delete recycle;
+        recycle = next;
+    }
     std::vector<std::shared_ptr<Stream>> reports;
     {
         std::lock_guard<std::mutex> lock(streams_mutex_);
@@ -439,14 +568,26 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
     };
     if (clip->ready() && bad_channels()) return nullptr;
     if (!config_.frame_driven) {
-        // The streamer opens it (and has the clip read first if it isn't): nothing here touches the file.
-        auto s = std::make_shared<Stream>(clip, frame, loop);
+        // Assign a single immutable owner worker for this stream's lifetime before inserting it into streams_.
+        // Streams of in-memory clips (or deferred non-streaming clips when the loader is running) go to mem_worker_
+        // if it is running; if mem_worker_ cannot start, those streams stay owned by streamer_ permanently.
+        const bool want_mem = clip->in_memory() || (clip->load_type() != LoadType::Streaming && loader_running_);
+        const Stream::Owner owner = (want_mem && ensure_mem_worker()) ? Stream::Owner::MemWorker : Stream::Owner::Streamer;
+        auto s = std::make_shared<Stream>(clip, frame, loop, owner);
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
             streams_.push_back(s);
+            if (owner == Stream::Owner::MemWorker) {
+                mem_epoch_++;
+            } else {
+                // Set cached_pending_ after inserting s under streams_mutex_ so streamer_main cannot consume
+                // the flag and scan streams_ before s is visible.
+                if (clip->start_cached(frame, prefill())) cached_pending_.store(true);
+                streamer_epoch_++;
+            }
         }
-        if (clip->start_cached(frame, prefill())) cached_pending_.store(true);  // the streamer opens it first
-        streamer_cv_.notify_one();
+        if (owner == Stream::Owner::MemWorker) mem_cv_.notify_one();
+        else streamer_cv_.notify_one();
         return s;
     }
     if (!clip->read() || bad_channels()) return nullptr;
@@ -570,7 +711,7 @@ void Mixer::play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& cli
     v->channels = clip->channels();
     v->clip_rate = clip->rate();
     v->volume = s.volume;
-    v->scale = volume_scale;
+    v->scale = std::isfinite(volume_scale) ? std::max(0.0f, volume_scale) : 0.0f;
     v->pitch = s.pitch;
     v->pan = s.pan;
     v->mute = s.mute;
@@ -723,7 +864,7 @@ bool Mixer::is_playing(const Source& s) const {
 }
 
 void Mixer::set_listener_volume(float v) {
-    listener_volume_ = std::max(0.0f, v);
+    listener_volume_ = std::isfinite(v) ? std::max(0.0f, v) : 0.0f;
     Command c(Command::Listener);
     c.volume = listener_volume_;
     c.paused = listener_paused_;
@@ -740,33 +881,107 @@ void Mixer::set_listener_pause(bool paused) {
 
 // --- Mixer thread ---------------------------------------------------------------------------------
 
+void Mixer::retire_to_dead(Voice* v) {
+    v->stream->released.store(true);  // nothing will read it: the streamer neither opens nor fills it
+    stats_.voices_ended++;
+    v->next_dead = nullptr;
+    if (dead_tail_) dead_tail_->next_dead = v;
+    else dead_head_ = v;
+    dead_tail_ = v;
+}
+
+float Mixer::effective_audibility(const Voice& v) const {
+    if (v.paused || (paused_all_ && !v.ignore_listener_pause)) return 0.0f;
+    return v.audibility();
+}
+
+bool Mixer::voice_better(const Voice& a, const Voice& b) const {
+    if (a.priority != b.priority) return a.priority < b.priority;
+    float aa = effective_audibility(a), ab = effective_audibility(b);
+    if (std::isnan(aa)) aa = 0.0f;
+    if (std::isnan(ab)) ab = 0.0f;
+    if (aa != ab) return aa > ab;
+    return a.seq < b.seq;
+}
+
+void Mixer::admit_voice(Voice* v) {
+    v->seq = next_voice_seq_++;
+    if (voice_cap_ == 0) {
+        finish_voice(*v);
+        stats_.stolen++;
+        retire_to_dead(v);
+        return;
+    }
+    if (voice_count_ < voice_cap_) {
+        voices_[voice_count_++] = v;
+        worst_valid_ = false;
+        return;
+    }
+    // At capacity: first reclaim any slot whose voice was already ended by Stop or Play replacement in this batch.
+    if (done_in_voices_ > 0) {
+        for (size_t i = 0; i < voice_count_; i++) {
+            if (voices_[i]->done) {
+                Voice* old = voices_[i];
+                voices_[i] = v;
+                done_in_voices_--;
+                worst_valid_ = false;
+                retire_to_dead(old);
+                return;
+            }
+        }
+        done_in_voices_ = 0;
+    }
+    // All voice_cap_ slots hold live voices: steal the lowest-ranked voice if v outranks it, else reject v.
+    if (!worst_valid_) {
+        worst_idx_ = 0;
+        for (size_t i = 1; i < voice_count_; i++) {
+            if (voice_better(*voices_[worst_idx_], *voices_[i])) worst_idx_ = i;
+        }
+        worst_valid_ = true;
+    }
+    Voice* victim = voices_[worst_idx_];
+    if (voice_better(*v, *victim)) {
+        finish_voice(*victim);
+        stats_.stolen++;
+        voices_[worst_idx_] = v;
+        worst_valid_ = false;
+        retire_to_dead(victim);
+    } else {
+        finish_voice(*v);
+        stats_.stolen++;
+        retire_to_dead(v);
+    }
+}
+
 void Mixer::apply(Command& c) {
     auto end_voice = [&](Voice* v) {
         if (v->done) return;
         v->done = true;
+        done_in_voices_++;
         if (v->oneshot) v->src->oneshots_live.fetch_sub(1);
     };
     switch (c.type) {
         case Command::Play:
             if (c.voice->start_at < double(clock_.load(std::memory_order_relaxed))) c.voice->start_at = -1;  // late: now
-            for (Voice* v : voices_)
-                if (v->src == c.src && !v->oneshot) end_voice(v);
-            voices_.push_back(c.voice);
+            for (size_t i = 0; i < voice_count_; i++)
+                if (voices_[i]->src == c.src && !voices_[i]->oneshot) end_voice(voices_[i]);
+            admit_voice(c.voice);
             c.voice = nullptr;
             break;
         case Command::OneShot:
             c.voice->src->oneshots_live.fetch_add(1);
-            voices_.push_back(c.voice);
+            admit_voice(c.voice);
             c.voice = nullptr;
             c.src->oneshot_seen.store(c.serial);
             break;
         case Command::Stop:
-            for (Voice* v : voices_)
-                if (v->src == c.src && (!v->oneshot || c.stop_one_shots)) end_voice(v);
+            for (size_t i = 0; i < voice_count_; i++)
+                if (voices_[i]->src == c.src && (!voices_[i]->oneshot || c.stop_one_shots)) end_voice(voices_[i]);
             if (c.stop_one_shots) c.src->stop_seen.store(c.serial);
             break;
         case Command::Params:
-            for (Voice* v : voices_)
+            for (size_t i = 0; i < voice_count_; i++) {
+                Voice* v = voices_[i];
                 if (v->src == c.src) {
                     v->volume = c.volume;
                     v->pitch = c.pitch;
@@ -774,35 +989,55 @@ void Mixer::apply(Command& c) {
                     v->mute = c.mute;
                     v->priority = c.priority;
                     v->ignore_listener_pause = c.ignore_listener_pause;
+                    worst_valid_ = false;
                 }
+            }
             break;
         case Command::Pause:
-            for (Voice* v : voices_)
-                if (v->src == c.src) v->paused = c.paused;
+            for (size_t i = 0; i < voice_count_; i++) {
+                Voice* v = voices_[i];
+                if (v->src == c.src) {
+                    v->paused = c.paused;
+                    worst_valid_ = false;
+                }
+            }
             break;
-        case Command::SetStream:
-            for (Voice* v : voices_)
+        case Command::SetStream: {
+            bool matched = false;
+            for (size_t i = 0; i < voice_count_; i++) {
+                Voice* v = voices_[i];
                 if (v->src == c.src && !v->oneshot && v->serial == c.serial && !v->done) {
                     // The voice waits for the new stream with its cursor still, and goes on from c.frame
                     // (mix_block), whether it had started or not.
                     v->reset_stream(c.stream, c.frame);
                     v->seek = c.seek;
+                    matched = true;
                 }
+            }
+            if (!matched && c.stream) c.stream->released.store(true);
             break;
+        }
         case Command::ScheduleStart:
-            for (Voice* v : voices_)
+            for (size_t i = 0; i < voice_count_; i++) {
+                Voice* v = voices_[i];
                 if (v->src == c.src && !v->oneshot && v->serial == c.serial && !v->started) {
                     v->start_at = c.at;
                     v->due = std::max(c.at, double(clock_.load(std::memory_order_relaxed)));  // its delay is from now on
                 }
+            }
             break;
         case Command::ScheduleEnd:
-            for (Voice* v : voices_)
+            for (size_t i = 0; i < voice_count_; i++) {
+                Voice* v = voices_[i];
                 if (v->src == c.src && !v->oneshot && v->serial == c.serial) v->end_at = int64_t(std::llround(c.at));
+            }
             break;
         case Command::Listener:
             master_target_ = c.volume;
-            paused_all_ = c.paused;
+            if (paused_all_ != c.paused) {
+                paused_all_ = c.paused;
+                worst_valid_ = false;
+            }
             break;
     }
 }
@@ -824,39 +1059,46 @@ void Mixer::render(float* out, int frames) {
 void Mixer::mix_block(float* out) {
     const int n = config_.block;
     const int64_t now = clock_.load(std::memory_order_relaxed);
+    CommandBatch* batch = nullptr;
     {
         std::unique_lock<std::mutex> lock(queue_mutex_, std::defer_lock);
         if (config_.frame_driven) lock.lock();
         else (void)lock.try_lock();  // never wait on the main thread; take the queue next block instead
         if (lock.owns_lock()) {
-            std::swap(pending_, taken_);
-            if (!dead_.empty()) {
-                graveyard_.insert(graveyard_.end(), dead_.begin(), dead_.end());
-                dead_.clear();
-            }
-            lock.unlock();
-            for (Command& c : *taken_) apply(c);
-            taken_->clear();
+            batch = pending_;
+            pending_ = nullptr;
+            flush_to_main_locked();
         }
+    }
+    if (batch) {
+        for (Command& c : batch->cmds) apply(c);
+        // Hand the applied batch back to collect() rather than clearing here: commands hold shared_ptr<SourceShared>
+        // and shared_ptr<Stream>, whose last reference must not run delete on the mixer thread.
+        batch->next = nullptr;
+        if (done_tail_) done_tail_->next = batch;
+        else done_head_ = batch;
+        done_tail_ = batch;
     }
     std::memset(out, 0, size_t(n) * 2 * sizeof(float));
 
-    // Voice limits: the voices that would sound this block, by priority (0 first) and then
-    // audibility (Unity: "the loudest voice is picked"; muted is silent); past the real voices
-    // they run silently (virtual), past the virtual ones they stop.
+    // Voice limits: virtual_voices is enforced on admission in apply(), so voices_ never exceeds voice_cap_.
+    // Here we pick which live voices that would sound this block get the real_voices audible slots, by priority
+    // (0 first) and then audibility (Unity: "the loudest voice is picked"; muted is silent); the rest run
+    // silently (virtual).
     //
     // AudioListener.pause (Unity's documented behaviour): sources pause except those with
     // ignoreListenerPause, dspTime is frozen, new plays start paused and scheduled starts and ends
     // are frozen in time, since they are on the DSP clock.
-    order_.clear();
+    order_count_ = 0;
     int waiting = 0;
-    for (Voice* v : voices_) {
+    for (size_t i = 0; i < voice_count_; i++) {
+        Voice* v = voices_[i];
         if (v->done || v->paused || (paused_all_ && !v->ignore_listener_pause)) continue;
         if (!v->primed) {
             const Stream& st = *v->stream;
             if (!st.opened()) {
-                // Its stream isn't open yet (a first play, or a seek): the voice waits, silent, outside the
-                // limits, its cursor still. A clip that can't be read or decoded ends it.
+                // Its stream isn't open yet (a first play, or a seek): the voice waits, silent, its cursor still.
+                // A clip that can't be read or decoded ends it.
                 if (st.drained()) finish_voice(*v);
                 else waiting++;
                 continue;
@@ -869,33 +1111,24 @@ void Mixer::mix_block(float* out) {
             v->first_frame = v->cur_index = st.first_frame();
             if (!v->started && first_output(*v, now) >= now + n) continue;
         }
-        v->order_key = int(order_.size());
-        order_.push_back(v);
+        order_[order_count_++] = v;
     }
     waiting_.store(waiting, std::memory_order_relaxed);
-    if (int(order_.size()) > config_.real_voices) {
-        // The order of voices_ breaks ties (as a stable sort would), without the stable sort's buffer.
-        std::sort(order_.begin(), order_.end(), [](const Voice* a, const Voice* b) {
-            if (a->priority != b->priority) return a->priority < b->priority;
-            const float aa = a->audibility(), ab = b->audibility();
-            if (aa != ab) return aa > ab;
-            return a->order_key < b->order_key;
-        });
-        for (size_t i = size_t(std::max(0, config_.virtual_voices)); i < order_.size(); i++) {
-            finish_voice(*order_[i]);
-            stats_.stolen++;
-        }
+    if (int(order_count_) > config_.real_voices) {
+        // Arrival sequence breaks ties (as a stable sort would), without stable_sort's temporary buffer.
+        std::sort(order_.get(), order_.get() + order_count_,
+                  [this](const Voice* a, const Voice* b) { return voice_better(*a, *b); });
         stats_.virtual_blocks++;
     }
-    if (order_.size() > stats_.peak_voices) stats_.peak_voices = order_.size();
-    for (size_t i = 0; i < order_.size(); i++) {
+    if (order_count_ > stats_.peak_voices) stats_.peak_voices = order_count_;
+    for (size_t i = 0; i < order_count_; i++) {
         Voice* v = order_[i];
         if (v->done) continue;
         mix_voice(*v, out, now, n, int(i) < config_.real_voices);
     }
 
     // Retire finished voices; the main thread frees them (collect()).
-    for (size_t i = 0; i < voices_.size();) {
+    for (size_t i = 0; i < voice_count_;) {
         Voice* v = voices_[i];
         if (!v->done) {
             if (!v->oneshot) {
@@ -906,16 +1139,14 @@ void Mixer::mix_block(float* out) {
             i++;
             continue;
         }
-        v->stream->released.store(true);  // nothing will read it: the streamer neither opens nor fills it
-        stats_.voices_ended++;
-        voices_[i] = voices_.back();
-        voices_.pop_back();
-        dead_.push_back(v);
+        voices_[i] = voices_[--voice_count_];
+        worst_valid_ = false;
+        retire_to_dead(v);
     }
-    if (config_.frame_driven) {
+    done_in_voices_ = 0;
+    if (config_.frame_driven && (dead_head_ || done_head_)) {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        graveyard_.insert(graveyard_.end(), dead_.begin(), dead_.end());
-        dead_.clear();
+        flush_to_main_locked();
     }
 
     // Listener volume, ramped.
@@ -1017,7 +1248,7 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
         const int64_t left = v.length - (v.primed ? v.cur_index + 2 : v.first_frame);
         need = std::min<uint64_t>(need, uint64_t(std::max<int64_t>(0, left)));
     }
-    if (st.opened() && (!st.file_backed() || config_.frame_driven)) {
+    if (st.opened() && (!st.streamer_filled() || config_.frame_driven)) {
         if (v.buffered() < need) st.fill();
     }
     // A stream that is behind doesn't hold the voice: its cursor keeps time with the DSP clock
@@ -1045,8 +1276,9 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
         }
     }
 
-    const float vol = (v.mute || !audible) ? 0.0f : v.volume * v.scale;
-    const float pan = std::clamp(v.pan, -1.0f, 1.0f);
+    const float raw_vol = (v.mute || !audible) ? 0.0f : v.volume * v.scale;
+    const float vol = std::isfinite(raw_vol) ? std::max(0.0f, raw_vol) : 0.0f;
+    const float pan = std::isnan(v.pan) ? 0.0f : std::clamp(v.pan, -1.0f, 1.0f);
     const float tl = vol * (pan > 0 ? 1.0f - pan : 1.0f);
     const float tr = vol * (pan < 0 ? 1.0f + pan : 1.0f);
     if (!v.gains_set) {
@@ -1117,11 +1349,13 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     if (ends_here) finish_voice(v);
 }
 
-bool Mixer::open_on_streamer(Stream& s, bool from_memory) {
+bool Mixer::open_on_worker(Stream& s, bool from_memory, OpenTimes::Opener opener) {
+    if (s.cancelled.load() || s.released.load() || s.settled()) return false;
     OpenTimes t;
     t.clip = s.clip().get();
-    t.frame = s.first_frame();
+    t.frame = s.requested_frame();
     t.worker = true;
+    t.opener = opener;
     const double t0 = now_seconds();
     const Stream::Opening r = s.open(capacity_for(*s.clip()), prefill(), &t, from_memory);
     worker_ns_.fetch_add(int64_t((now_seconds() - t0) * 1e9));
@@ -1131,8 +1365,61 @@ bool Mixer::open_on_streamer(Stream& s, bool from_memory) {
     return true;
 }
 
+void Mixer::mem_worker_main() {
+    WorkerThreadLogs worker_logs;
+    std::vector<std::shared_ptr<Stream>> opening;
+    std::vector<std::pair<size_t, std::shared_ptr<Stream>>> fills;
+    auto by_held = [](const auto& a, const auto& b) { return a.first < b.first; };
+    while (!quit_.load()) {
+        opening.clear();
+        fills.clear();
+        uint64_t pass_epoch = 0;
+        {
+            std::lock_guard<std::mutex> lock(streams_mutex_);
+            pass_epoch = mem_epoch_;
+            for (const auto& s : streams_) {
+                if (s.use_count() <= 1 || s->released.load()) continue;
+                if (s->owner() != Stream::Owner::MemWorker) continue;
+                if (!s->settled()) {
+                    if (!s->cancelled.load()) opening.push_back(s);
+                } else if (s->streamer_filled() && s->wants_fill()) {
+                    fills.emplace_back(s->available(), s);
+                }
+            }
+        }
+        size_t done = 0;
+        for (const auto& s : opening) {
+            if (s->cancelled.load() || s->released.load() || s->settled()) continue;
+            const std::shared_ptr<const ClipAudio>& clip = s->clip();
+            const ClipAudio::State state = clip->state();
+            if (state == ClipAudio::State::Pending && loader_running_) {
+                load_clip(clip);  // the loader reads it; mem_worker_ opens it once ready
+                continue;
+            }
+            if (state == ClipAudio::State::Failed || state == ClipAudio::State::Pending) {
+                s->fail();
+                done++;
+                continue;
+            }
+            s->note_worker(Stream::Owner::MemWorker);
+            done += open_on_worker(*s, true, OpenTimes::Opener::MemWorker);
+        }
+        std::sort(fills.begin(), fills.end(), by_held);
+        for (const auto& w : fills) {
+            if (w.second->released.load()) continue;
+            w.second->note_worker(Stream::Owner::MemWorker);
+            done += w.second->fill(8192);
+        }
+        if (done == 0) {
+            std::unique_lock<std::mutex> lock(streams_mutex_);
+            mem_cv_.wait_for(lock, std::chrono::milliseconds(4),
+                             [&] { return quit_.load() || mem_epoch_ != pass_epoch; });
+        }
+    }
+}
+
 void Mixer::streamer_main() {
-    worker_thread_logs();
+    WorkerThreadLogs worker_logs;
     // The streams to top up, with what each held when looked at: older ones below half, new ones (not topped up since
     // they opened), and the older ones at half or more.
     std::vector<std::pair<size_t, std::shared_ptr<Stream>>> urgent, fresh, rest;
@@ -1140,19 +1427,33 @@ void Mixer::streamer_main() {
     int opens_held = 0;  // passes an open waited for the streams that play
     // Streams whose first part is in memory open before anything else: such an open reads no file (from memory: one
     // that finds its first part isn't all there stops short of the file, and opens later as any other), and its voice
-    // starts at the next block. They are looked for at each pass and, when a Play made one (cached_pending_), before
-    // each top-up, so one waits for at most the read in progress.
+    // starts at the next block. They are looked for at each pass and, when a Play or loader made one (cached_pending_),
+    // before each top-up, so one waits for at most the read in progress.
+    auto run_scan_hook = [&] {
+        std::function<void()> hook;
+        {
+            std::lock_guard<std::mutex> lock(test_hook_mutex_);
+            hook = streamer_scan_hook_;
+        }
+        if (hook) hook();
+    };
     auto open_cached = [&]() -> size_t {
         cached.clear();
+        run_scan_hook();
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
             for (const auto& s : streams_)
                 if (s.use_count() > 1 && !s->released.load() && !s->settled() && !s->cancelled.load() &&
-                    !s->needs_file() && s->clip()->start_cached(s->first_frame(), prefill()))
+                    s->owner() == Stream::Owner::Streamer && !s->needs_file() &&
+                    s->clip()->start_cached(s->requested_frame(), prefill()))
                     cached.push_back(s);
         }
         size_t opened = 0;
-        for (const auto& s : cached) opened += open_on_streamer(*s, true);
+        for (const auto& s : cached) {
+            if (s->cancelled.load() || s->released.load() || s->settled()) continue;
+            s->note_worker(Stream::Owner::Streamer);
+            opened += open_on_worker(*s, true, OpenTimes::Opener::Streamer);
+        }
         return opened;
     };
     auto by_held = [](const auto& a, const auto& b) { return a.first < b.first; };
@@ -1163,14 +1464,19 @@ void Mixer::streamer_main() {
         opening.clear();
         cached_pending_.store(false);
         size_t done = open_cached();
+        uint64_t pass_epoch = 0;
+        run_scan_hook();
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
+            pass_epoch = streamer_epoch_;
             for (const auto& s : streams_) {
                 // Released (the mixer is done with it) or no longer referenced: collect() frees it.
                 if (s.use_count() <= 1 || s->released.load()) continue;
+                // Only touch streams owned by streamer_; streams owned by mem_worker_ stay there permanently.
+                if (s->owner() != Stream::Owner::Streamer) continue;
                 if (!s->settled()) {
                     if (!s->cancelled.load()) opening.push_back(s);  // a voice still waits for it
-                } else if (s->file_backed() && s->wants_fill()) {
+                } else if (s->streamer_filled() && s->wants_fill()) {
                     (!s->topped_up ? fresh : s->low() ? urgent : rest).emplace_back(s->available(), s);
                 }
             }
@@ -1186,13 +1492,20 @@ void Mixer::streamer_main() {
             std::sort(list->begin(), list->end(), by_held);
             for (const auto& w : *list) {
                 if (cached_pending_.exchange(false)) done += open_cached();
+                if (w.second->released.load()) continue;
+                w.second->note_worker(Stream::Owner::Streamer);
                 done += w.second->fill(8192);
                 w.second->topped_up = true;
                 low = low || w.second->low();
             }
         }
-        // What is left to open reads the file (cached ones opened above have settled).
-        opening.erase(std::remove_if(opening.begin(), opening.end(), [](const auto& s) { return s->settled(); }),
+        if (cached_pending_.exchange(false)) done += open_cached();
+        // What is left to open reads the file (cached ones opened above have settled, and cancelled/released ones
+        // must not open after top-ups that may have taken tens of milliseconds).
+        opening.erase(std::remove_if(opening.begin(), opening.end(),
+                                     [](const auto& s) {
+                                         return s->settled() || s->cancelled.load() || s->released.load();
+                                     }),
                       opening.end());
         streams_low_.store(low, std::memory_order_relaxed);
         if (low && done > 0 && !opening.empty() && opens_held < 8) {
@@ -1205,6 +1518,7 @@ void Mixer::streamer_main() {
         if (!opening.empty()) {
             opens_held = 0;
             for (const auto& s : opening) {
+                if (s->cancelled.load() || s->released.load() || s->settled()) continue;
                 const std::shared_ptr<const ClipAudio>& clip = s->clip();
                 const ClipAudio::State state = clip->state();
                 if (state == ClipAudio::State::Pending && loader_running_) {
@@ -1214,7 +1528,8 @@ void Mixer::streamer_main() {
                 if (state == ClipAudio::State::Failed || (state == ClipAudio::State::Pending && !clip->read())) {
                     s->fail();
                 } else {
-                    open_on_streamer(*s, false);
+                    s->note_worker(Stream::Owner::Streamer);
+                    open_on_worker(*s, false, OpenTimes::Opener::Streamer);
                 }
                 done++;
                 break;
@@ -1222,13 +1537,14 @@ void Mixer::streamer_main() {
         }
         if (done == 0) {
             std::unique_lock<std::mutex> lock(streams_mutex_);
-            if (!quit_.load()) streamer_cv_.wait_for(lock, std::chrono::milliseconds(4));
+            streamer_cv_.wait_for(lock, std::chrono::milliseconds(4),
+                                  [&] { return quit_.load() || streamer_epoch_ != pass_epoch; });
         }
     }
 }
 
 void Mixer::loader_main() {
-    worker_thread_logs();
+    WorkerThreadLogs worker_logs;
     // Between the pieces of a large bank the loader waits while a stream that plays is below half its ring, so the
     // streamer's refills go first to the card (up to 100 ms a piece, so a load still moves).
     const ClipAudio::Yield give_way = [this] {
@@ -1306,7 +1622,26 @@ void Mixer::loader_main() {
                 open_hook_(o);
             }
         }
-        streamer_cv_.notify_one();  // its streams can open now
+        bool wake_mem = false;
+        bool wake_streamer = false;
+        {
+            std::lock_guard<std::mutex> lock(streams_mutex_);
+            for (const auto& s : streams_) {
+                if (s.use_count() <= 1 || s->released.load() || s->settled() || s->cancelled.load() ||
+                    s->clip() != clip)
+                    continue;
+                if (s->owner() == Stream::Owner::MemWorker) {
+                    wake_mem = true;
+                } else {
+                    if (ok && clip->start_cached(s->requested_frame(), prefill())) cached_pending_.store(true);
+                    wake_streamer = true;
+                }
+            }
+            if (wake_mem) mem_epoch_++;
+            if (wake_streamer) streamer_epoch_++;
+        }
+        if (wake_mem) mem_cv_.notify_one();
+        if (wake_streamer) streamer_cv_.notify_one();  // its streams can open now
     }
 }
 

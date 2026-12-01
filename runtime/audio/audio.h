@@ -63,6 +63,8 @@ const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s);
 // Called when an AudioClip is loaded: with preloadAudioData, its data is loaded now (a streaming clip's is
 // primed on the mixer's loader thread once the engine has started; audio.cpp, clip_loaded).
 void clip_loaded(AudioClip* clip);
+// Called when an AudioClip is destroyed: removes it from the prime queues and the clip map. Main thread.
+void clip_gone(AudioClip* clip);
 // preloadAudioData streaming clips waiting to be handed to the mixer's loader (the probe's check). Main thread.
 size_t primes_waiting();
 
