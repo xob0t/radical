@@ -23,9 +23,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from helpers import CSC, driver, fresh  # noqa: E402
+from helpers import BIN, CSC, driver, fresh  # noqa: E402
 
 LIB = """
+#if INTERNAL_IFACE_IVT
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Game")]
+#endif
 namespace L {
   public enum Kind { None = 0, Key = 2 }
   public struct State { public bool On; public float Value; }
@@ -78,7 +81,7 @@ namespace L {
   }
 #if CLASS_IFACE
   public class IListener { public virtual void OnTick(int n) {} }
-#elif INTERNAL_IFACE
+#elif INTERNAL_IFACE || INTERNAL_IFACE_IVT
   internal interface IListener { void OnTick(int n); }
 #else
   public interface IListener {
@@ -109,6 +112,31 @@ namespace G {
     public L.State Fresh() { return L.Set.Make<L.State>(); }
     public L.Kind K() { return L.Kind.Key; }
   }
+  public abstract class BaseActions : L.IListener {
+    public void OnTick(int n) {}
+  }
+  public class SubActions : BaseActions {
+  }
+}
+"""
+
+ADD_DIM_TOOL = """
+using System.Linq;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+
+static class AddDim {
+  static void Main(string[] args) {
+    var asm = AssemblyDefinition.ReadAssembly(args[0], new ReaderParameters { InMemory = true });
+    var iface = asm.MainModule.GetType("L.IListener");
+    var m = new MethodDefinition("DefaultHelper",
+        MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig | MethodAttributes.NewSlot,
+        asm.MainModule.TypeSystem.Void);
+    var il = m.Body.GetILProcessor();
+    il.Append(il.Create(OpCodes.Ret));
+    iface.Methods.Add(m);
+    asm.Write(args[1]);
+  }
 }
 """
 
@@ -127,11 +155,25 @@ class BindCheck(unittest.TestCase):
         cls.csc(game / "Lib.dll", cls.dir / "Lib.cs")
         cls.csc(game / "Game.dll", cls.dir / "Game.cs", f"-r:{game / 'Lib.dll'}")
         for variant in ("same", "MISSING", "RETURN", "FIELD", "NONVIRTUAL", "STATICMETHOD", "STATICFIELD", "INTERNAL",
-                        "PROTECTEDFIELD", "FINAL", "SEALED", "CLASS_IFACE", "INTERNAL_IFACE", "EXTRA_IFACE_METHOD",
-                        "BAD_EXPLICIT_IFACE"):
+                        "PROTECTEDFIELD", "FINAL", "SEALED", "CLASS_IFACE", "INTERNAL_IFACE", "INTERNAL_IFACE_IVT",
+                        "EXTRA_IFACE_METHOD", "BAD_EXPLICIT_IFACE"):
             d = cls.dir / variant
             d.mkdir()
             cls.csc(d / "Lib.dll", cls.dir / "Lib.cs", *([] if variant == "same" else [f"-define:{variant}"]))
+        # Create DIM variant: same/Lib.dll with a concrete default interface method (body, !IsAbstract) added via Cecil.
+        cecil = BIN / "Mono.Cecil.dll"
+        dim_dir = cls.dir / "DIM"
+        dim_dir.mkdir()
+        (cls.dir / "AddDim.cs").write_text(ADD_DIM_TOOL, encoding="utf-8")
+        tool_dir = cls.dir / "dimtool"
+        tool_dir.mkdir()
+        shutil.copy2(cecil, tool_dir / "Mono.Cecil.dll")
+        r = subprocess.run([str(CSC), "-nologo", "-target:exe", f"-out:{tool_dir / 'AddDim.exe'}",
+                            f"-r:{cecil}", str(cls.dir / "AddDim.cs")], capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout
+        r = subprocess.run([str(tool_dir / "AddDim.exe"), str(cls.dir / "same" / "Lib.dll"),
+                            str(dim_dir / "Lib.dll")], capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + r.stderr
 
     @classmethod
     def csc(cls, out, src, *extra):
@@ -219,6 +261,56 @@ class BindCheck(unittest.TestCase):
         rc, out = self.bind("BAD_EXPLICIT_IFACE")
         self.assertEqual(rc, 1, out)
         self.assertIn("UNRESOLVED", out)
+
+    def test_default_interface_method_with_body_binds(self):
+        """Finding 8: a default interface method that has a body (!IsAbstract) does not fail binding."""
+        rc, out = self.bind("DIM")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0 unresolved", out)
+
+    def test_internal_interface_with_internals_visible_to_binds(self):
+        """Finding 8: an internal interface exposed via InternalsVisibleTo is accepted."""
+        rc, out = self.bind("INTERNAL_IFACE_IVT")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0 unresolved", out)
+
+    def test_abstract_base_inherited_interface_unimplemented_refused(self):
+        """Finding 8: an abstract member added to an interface inherited through an abstract base must fail on
+        the concrete subclass."""
+        rc, out = self.bind("EXTRA_IFACE_METHOD")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED interface L.IListener::OnStop not implemented by G.SubActions", out)
+
+    def test_same_typename_distinct_assemblies_refused(self):
+        """Finding 8: signature matching includes assembly identity, so identical type names from distinct
+        assemblies do not match."""
+        dup = self.dir / "dup-asm"
+        (dup / "game").mkdir(parents=True)
+        (dup / "repl").mkdir(parents=True)
+        (dup / "Token.cs").write_text("namespace Shared { public class Token {} }\n", encoding="utf-8")
+        (dup / "LibDup.cs").write_text(
+            "namespace L {\n"
+            "  public interface IDup { void Handle(Shared.Token t); }\n"
+            "  public abstract class DupBase { public virtual void Over(Shared.Token t) {} }\n"
+            "}\n", encoding="utf-8")
+        (dup / "GameDup.cs").write_text(
+            "namespace G {\n"
+            "  public class Impl : L.DupBase, L.IDup {\n"
+            "    public void Handle(Shared.Token t) {}\n"
+            "    public override void Over(Shared.Token t) {}\n"
+            "  }\n"
+            "}\n", encoding="utf-8")
+        self.csc(dup / "game" / "TypeA.dll", dup / "Token.cs")
+        self.csc(dup / "repl" / "TypeB.dll", dup / "Token.cs")
+        self.csc(dup / "game" / "LibDup.dll", dup / "LibDup.cs", f"-r:{dup / 'game' / 'TypeA.dll'}")
+        self.csc(dup / "game" / "GameDup.dll", dup / "GameDup.cs",
+                 f"-r:{dup / 'game' / 'TypeA.dll'}", f"-r:{dup / 'game' / 'LibDup.dll'}")
+        self.csc(dup / "repl" / "LibDup.dll", dup / "LibDup.cs", f"-r:{dup / 'repl' / 'TypeB.dll'}")
+        r = subprocess.run([str(self.exe), "bind", str(dup / "game" / "GameDup.dll"), "LibDup", str(dup / "repl")],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("UNRESOLVED interface L.IDup::Handle not implemented by G.Impl", r.stdout)
+        self.assertIn("UNRESOLVED override System.Void G.Impl::Over(Shared.Token)", r.stdout)
 
 
 if __name__ == "__main__":

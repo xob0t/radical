@@ -19,13 +19,15 @@ using Mono.Cecil.Cil;
 // - a method's HasThis, ExplicitThis and calling convention must be the reference's (an instance call bound to a static
 //   method, or the other way round, fails);
 // - a field used by ldfld/stfld/ldflda must be an instance field, and by ldsfld/stsfld/ldsflda a static one;
-// - a type, field or method must be accessible from the game: public, or family (protected) for a game type deriving
-//   from its declaring type; nested types public all the way out;
+// - a type, field or method must be accessible from the game: public, family (protected) for a game type deriving
+//   from its declaring type, or internal when the assembly grants InternalsVisibleTo to the game; nested types
+//   accessible all the way out;
 // - a game type may not derive from a sealed type, and what it overrides must be a virtual, non-final, accessible
 //   method there;
 // - a game type implementing one of the assembly's interfaces must implement an accessible interface, its explicit
-//   overrides into the assembly must resolve to virtual non-final methods, and a concrete type must implement every
-//   method of that interface (and its base interfaces).
+//   overrides into the assembly must resolve to virtual non-final methods, and every concrete type must implement
+//   every abstract instance method of every interface from the assembly it implements (directly, through a base
+//   class, or through a base interface). Default interface methods with bodies are not required to be re-implemented.
 static class Bind
 {
     public static int Run(string dll, string assembly, string dir)
@@ -84,14 +86,20 @@ static class Bind
                     bool instanceOp = i.OpCode.Code == Code.Ldfld || i.OpCode.Code == Code.Stfld || i.OpCode.Code == Code.Ldflda;
                     if ((staticOp && !fd.IsStatic) || (instanceOp && fd.IsStatic))
                         unresolved.Add("field " + fr.FullName + ": " + i.OpCode.Name + " on " + (fd.IsStatic ? "a static" : "an instance") + " field" + where);
-                    if (!Accessible(fd.DeclaringType, user.DeclaringType) || !MemberAccessible(fd.IsPublic, fd.IsFamily || fd.IsFamilyOrAssembly, fd.DeclaringType, user.DeclaringType))
+                    if (!Accessible(fd.DeclaringType, user.DeclaringType) ||
+                        !MemberAccessible(fd.IsPublic, fd.IsFamily || fd.IsFamilyOrAssembly,
+                                          fd.IsAssembly || fd.IsFamilyOrAssembly, fd.IsFamilyAndAssembly,
+                                          fd.DeclaringType, user.DeclaringType))
                         unresolved.Add("field " + fr.FullName + ": not accessible" + where);
                 }
                 else
                 {
                     MethodDefinition md = mr.Resolve();
                     if (md == null) continue;
-                    if (!Accessible(md.DeclaringType, user.DeclaringType) || !MemberAccessible(md.IsPublic, md.IsFamily || md.IsFamilyOrAssembly, md.DeclaringType, user.DeclaringType))
+                    if (!Accessible(md.DeclaringType, user.DeclaringType) ||
+                        !MemberAccessible(md.IsPublic, md.IsFamily || md.IsFamilyOrAssembly,
+                                          md.IsAssembly || md.IsFamilyOrAssembly, md.IsFamilyAndAssembly,
+                                          md.DeclaringType, user.DeclaringType))
                         unresolved.Add("method " + mr.FullName + ": not accessible" + where);
                     if (i.OpCode.Code == Code.Newobj && (md.IsStatic || !md.IsConstructor))
                         unresolved.Add("method " + mr.FullName + ": newobj on a method that isn't an instance constructor" + where);
@@ -117,10 +125,12 @@ static class Bind
                     if (!Accessible(baseDef, t)) unresolved.Add("type " + t.FullName + " derives from the inaccessible " + baseDef.FullName);
                     foreach (MethodDefinition md in t.Methods.Where(x => x.IsVirtual && x.IsReuseSlot))
                     {
-                        MethodDefinition over = FindVirtual(baseDef, md);
+                        MethodDefinition over = FindVirtual(t.BaseType, md);
                         if (over == null) unresolved.Add("override " + md.FullName + " (no virtual " + md.Name + " in " + baseDef.FullName + ")");
                         else if (over.IsFinal) unresolved.Add("override " + md.FullName + " (" + over.FullName + " is final)");
-                        else if (!(over.IsPublic || over.IsFamily || over.IsFamilyOrAssembly))
+                        else if (!MemberAccessible(over.IsPublic, over.IsFamily || over.IsFamilyOrAssembly,
+                                                   over.IsAssembly || over.IsFamilyOrAssembly, over.IsFamilyAndAssembly,
+                                                   over.DeclaringType, t))
                             unresolved.Add("override " + md.FullName + " (" + over.FullName + " isn't accessible)");
                     }
                 }
@@ -135,7 +145,7 @@ static class Bind
                     else if (!odef.IsVirtual) unresolved.Add("override " + md.FullName + " (" + odef.FullName + " is not virtual)");
                     else if (odef.IsFinal) unresolved.Add("override " + md.FullName + " (" + odef.FullName + " is final)");
                 }
-            // Interface implementations targeting the assembly.
+            // Direct interface implementations targeting the assembly: must be an accessible interface.
             foreach (InterfaceImplementation impl in t.Interfaces)
             {
                 if (!Scoped(impl.InterfaceType, assembly)) continue;
@@ -148,8 +158,26 @@ static class Bind
                 }
                 if (!Accessible(ifaceDef, t))
                     unresolved.Add("type " + t.FullName + " implements inaccessible interface " + ifaceDef.FullName);
-                if (t.IsInterface || t.IsAbstract) continue;
-                CheckInterfaceMethods(t, impl.InterfaceType, ifaceDef, new HashSet<string>(StringComparer.Ordinal), unresolved);
+            }
+            // Concrete types must implement every abstract instance method of every interface from the assembly they
+            // implement directly, through a base class (including abstract bases), or through a base interface.
+            if (!t.IsInterface && !t.IsAbstract)
+            {
+                var visited = new HashSet<string>(StringComparer.Ordinal);
+                TypeDefinition cur = t;
+                TypeReference[] curArgs = null;
+                while (cur != null)
+                {
+                    foreach (InterfaceImplementation impl in cur.Interfaces)
+                    {
+                        TypeReference ifaceRef = SubstituteType(impl.InterfaceType, curArgs);
+                        CheckInheritedInterfaces(t, ifaceRef, assembly, visited, unresolved);
+                    }
+                    if (cur.BaseType == null) break;
+                    TypeReference nextRef = cur.BaseType;
+                    curArgs = TypeArgsOf(nextRef, curArgs);
+                    cur = nextRef.Resolve();
+                }
             }
         }
         Console.WriteLine(assembly + ": " + types + " types, " + members + " members referenced; " + unresolved.Count + " unresolved");
@@ -157,58 +185,65 @@ static class Bind
         return unresolved.Count == 0 ? 0 : 1;
     }
 
-    static void CheckInterfaceMethods(TypeDefinition implType, TypeReference ifaceRef, TypeDefinition ifaceDef,
-                                      HashSet<string> visited, SortedSet<string> unresolved)
+    static void CheckInheritedInterfaces(TypeDefinition implType, TypeReference ifaceRef, string assembly,
+                                         HashSet<string> visited, SortedSet<string> unresolved)
     {
-        string key = TypeName(ifaceRef, null);
+        string key = TypeKey(ifaceRef, null);
         if (!visited.Add(key)) return;
+        TypeDefinition ifaceDef = ifaceRef.Resolve();
+        if (ifaceDef == null || !ifaceDef.IsInterface) return;
         TypeReference[] ifaceArgs = TypeArgsOf(ifaceRef, null);
-        foreach (MethodDefinition im in ifaceDef.Methods)
+        bool inTarget = ifaceDef.Module != null && ifaceDef.Module.Assembly != null &&
+            string.Equals(ifaceDef.Module.Assembly.Name.Name, assembly, StringComparison.OrdinalIgnoreCase);
+        if (inTarget)
         {
-            if (im.IsStatic) continue;
-            if (!Implements(implType, ifaceRef, ifaceArgs, im))
-                unresolved.Add("interface " + key + "::" + im.Name + " not implemented by " + implType.FullName);
+            string display = TypeDisplay(ifaceRef, null);
+            foreach (MethodDefinition im in ifaceDef.Methods)
+            {
+                if (im.IsStatic || !im.IsAbstract || im.HasBody) continue;
+                if (!Implements(implType, ifaceRef, ifaceArgs, im))
+                    unresolved.Add("interface " + display + "::" + im.Name + " not implemented by " + implType.FullName);
+            }
         }
         foreach (InterfaceImplementation baseImpl in ifaceDef.Interfaces)
         {
-            TypeDefinition baseDef = baseImpl.InterfaceType.Resolve();
-            if (baseDef == null) continue;
             TypeReference substituted = SubstituteType(baseImpl.InterfaceType, ifaceArgs);
-            CheckInterfaceMethods(implType, substituted, baseDef, visited, unresolved);
+            CheckInheritedInterfaces(implType, substituted, assembly, visited, unresolved);
         }
     }
 
     static bool Implements(TypeDefinition implType, TypeReference ifaceRef, TypeReference[] ifaceArgs, MethodDefinition im)
     {
-        string wantIface = TypeName(ifaceRef, null);
-        string wantRet = TypeName(im.ReturnType, ifaceArgs);
-        string[] wantParams = im.Parameters.Select(p => TypeName(p.ParameterType, ifaceArgs)).ToArray();
+        string wantIface = TypeKey(ifaceRef, null);
+        string wantRet = TypeKey(im.ReturnType, ifaceArgs);
+        string[] wantParams = im.Parameters.Select(p => TypeKey(p.ParameterType, ifaceArgs)).ToArray();
         TypeDefinition cur = implType;
         TypeReference[] curArgs = null;
         while (cur != null)
         {
             foreach (MethodDefinition m in cur.Methods)
             {
+                if (m.IsAbstract) continue;
                 if (m.HasOverrides)
                     foreach (MethodReference ov in m.Overrides)
                     {
                         if (ov.Name != im.Name || ov.GenericParameters.Count != im.GenericParameters.Count ||
                             ov.Parameters.Count != im.Parameters.Count) continue;
-                        if (TypeName(ov.DeclaringType, curArgs) != wantIface) continue;
+                        if (TypeKey(ov.DeclaringType, curArgs) != wantIface) continue;
                         TypeReference[] ovArgs = TypeArgsOf(ov.DeclaringType, curArgs);
-                        if (TypeName(ov.ReturnType, ovArgs) != wantRet) continue;
+                        if (TypeKey(ov.ReturnType, ovArgs) != wantRet) continue;
                         bool match = true;
                         for (int k = 0; k < wantParams.Length; k++)
-                            if (TypeName(ov.Parameters[k].ParameterType, ovArgs) != wantParams[k]) { match = false; break; }
+                            if (TypeKey(ov.Parameters[k].ParameterType, ovArgs) != wantParams[k]) { match = false; break; }
                         if (match) return true;
                     }
                 if (!m.IsPublic || !m.IsVirtual || m.IsStatic) continue;
                 if (m.Name != im.Name || m.GenericParameters.Count != im.GenericParameters.Count ||
                     m.Parameters.Count != im.Parameters.Count) continue;
-                if (TypeName(m.ReturnType, curArgs) != wantRet) continue;
+                if (TypeKey(m.ReturnType, curArgs) != wantRet) continue;
                 bool sigMatch = true;
                 for (int k = 0; k < wantParams.Length; k++)
-                    if (TypeName(m.Parameters[k].ParameterType, curArgs) != wantParams[k]) { sigMatch = false; break; }
+                    if (TypeKey(m.Parameters[k].ParameterType, curArgs) != wantParams[k]) { sigMatch = false; break; }
                 if (sigMatch) return true;
             }
             if (cur.BaseType == null) break;
@@ -252,10 +287,31 @@ static class Bind
         if (byref != null) return new ByReferenceType(SubstituteType(byref.ElementType, typeArgs));
         var ptr = tr as PointerType;
         if (ptr != null) return new PointerType(SubstituteType(ptr.ElementType, typeArgs));
+        var req = tr as RequiredModifierType;
+        if (req != null) return new RequiredModifierType(SubstituteType(req.ModifierType, typeArgs), SubstituteType(req.ElementType, typeArgs));
+        var opt = tr as OptionalModifierType;
+        if (opt != null) return new OptionalModifierType(SubstituteType(opt.ModifierType, typeArgs), SubstituteType(opt.ElementType, typeArgs));
         return tr;
     }
 
-    static string TypeName(TypeReference tr, TypeReference[] typeArgs)
+    static string AssemblyOf(TypeReference tr)
+    {
+        TypeDefinition resolved = null;
+        try { resolved = tr.Resolve(); }
+        catch { }
+        if (resolved != null && resolved.Module != null && resolved.Module.Assembly != null)
+            return resolved.Module.Assembly.Name.Name.ToLowerInvariant();
+        TypeReference outer = tr;
+        while (outer.DeclaringType != null) outer = outer.DeclaringType;
+        var anr = outer.Scope as AssemblyNameReference;
+        if (anr != null) return anr.Name.ToLowerInvariant();
+        var mod = outer.Scope as ModuleDefinition;
+        if (mod != null && mod.Assembly != null) return mod.Assembly.Name.Name.ToLowerInvariant();
+        return outer.Scope != null ? outer.Scope.Name.ToLowerInvariant() : "";
+    }
+
+    // Assembly-qualified canonical key for signature and type equality comparisons.
+    static string TypeKey(TypeReference tr, TypeReference[] typeArgs)
     {
         if (tr == null) return "";
         var gp = tr as GenericParameter;
@@ -263,32 +319,77 @@ static class Bind
         {
             if (gp.Type == GenericParameterType.Method) return "!!" + gp.Position;
             if (typeArgs != null && gp.Position >= 0 && gp.Position < typeArgs.Length)
-                return TypeName(typeArgs[gp.Position], null);
+                return TypeKey(typeArgs[gp.Position], null);
             return "!" + gp.Position;
         }
         var gi = tr as GenericInstanceType;
         if (gi != null)
-            return gi.ElementType.FullName + "<" + string.Join(",", gi.GenericArguments.Select(a => TypeName(a, typeArgs))) + ">";
+            return TypeKey(gi.ElementType, null) + "<" + string.Join(",", gi.GenericArguments.Select(a => TypeKey(a, typeArgs))) + ">";
         var arr = tr as ArrayType;
         if (arr != null)
-            return TypeName(arr.ElementType, typeArgs) + "[" + new string(',', arr.Rank - 1) + "]";
+            return TypeKey(arr.ElementType, typeArgs) + "[" + new string(',', arr.Rank - 1) + "]";
         var byref = tr as ByReferenceType;
-        if (byref != null) return TypeName(byref.ElementType, typeArgs) + "&";
+        if (byref != null) return TypeKey(byref.ElementType, typeArgs) + "&";
         var ptr = tr as PointerType;
-        if (ptr != null) return TypeName(ptr.ElementType, typeArgs) + "*";
+        if (ptr != null) return TypeKey(ptr.ElementType, typeArgs) + "*";
+        var req = tr as RequiredModifierType;
+        if (req != null) return TypeKey(req.ElementType, typeArgs) + " modreq(" + TypeKey(req.ModifierType, typeArgs) + ")";
+        var opt = tr as OptionalModifierType;
+        if (opt != null) return TypeKey(opt.ElementType, typeArgs) + " modopt(" + TypeKey(opt.ModifierType, typeArgs) + ")";
         var spec = tr as TypeSpecification;
-        if (spec != null) return TypeName(spec.ElementType, typeArgs);
+        if (spec != null) return TypeKey(spec.ElementType, typeArgs);
+        return "[" + AssemblyOf(tr) + "]" + tr.FullName;
+    }
+
+    static string TypeDisplay(TypeReference tr, TypeReference[] typeArgs)
+    {
+        if (tr == null) return "";
+        var gp = tr as GenericParameter;
+        if (gp != null)
+        {
+            if (gp.Type == GenericParameterType.Method) return "!!" + gp.Position;
+            if (typeArgs != null && gp.Position >= 0 && gp.Position < typeArgs.Length)
+                return TypeDisplay(typeArgs[gp.Position], null);
+            return "!" + gp.Position;
+        }
+        var gi = tr as GenericInstanceType;
+        if (gi != null)
+            return gi.ElementType.FullName + "<" + string.Join(",", gi.GenericArguments.Select(a => TypeDisplay(a, typeArgs))) + ">";
+        var arr = tr as ArrayType;
+        if (arr != null)
+            return TypeDisplay(arr.ElementType, typeArgs) + "[" + new string(',', arr.Rank - 1) + "]";
+        var byref = tr as ByReferenceType;
+        if (byref != null) return TypeDisplay(byref.ElementType, typeArgs) + "&";
+        var ptr = tr as PointerType;
+        if (ptr != null) return TypeDisplay(ptr.ElementType, typeArgs) + "*";
+        var spec = tr as TypeSpecification;
+        if (spec != null) return TypeDisplay(spec.ElementType, typeArgs);
         return tr.FullName;
     }
 
-    static MethodDefinition FindVirtual(TypeDefinition type, MethodDefinition md)
+    static MethodDefinition FindVirtual(TypeReference baseTypeRef, MethodDefinition md)
     {
-        for (TypeDefinition t = type; t != null; t = t.BaseType == null ? null : t.BaseType.Resolve())
+        string wantRet = TypeKey(md.ReturnType, null);
+        string[] wantParams = md.Parameters.Select(p => TypeKey(p.ParameterType, null)).ToArray();
+        TypeReference curRef = baseTypeRef;
+        TypeReference[] curArgs = null;
+        while (curRef != null)
+        {
+            curArgs = TypeArgsOf(curRef, curArgs);
+            TypeDefinition t = curRef.Resolve();
+            if (t == null) break;
             foreach (MethodDefinition m in t.Methods)
-                if (m.IsVirtual && m.Name == md.Name && m.Parameters.Count == md.Parameters.Count &&
-                    m.ReturnType.FullName == md.ReturnType.FullName &&
-                    m.Parameters.Select(p => p.ParameterType.FullName).SequenceEqual(md.Parameters.Select(p => p.ParameterType.FullName)))
-                    return m;
+            {
+                if (!m.IsVirtual || m.Name != md.Name || m.GenericParameters.Count != md.GenericParameters.Count ||
+                    m.Parameters.Count != md.Parameters.Count) continue;
+                if (TypeKey(m.ReturnType, curArgs) != wantRet) continue;
+                bool match = true;
+                for (int k = 0; k < wantParams.Length; k++)
+                    if (TypeKey(m.Parameters[k].ParameterType, curArgs) != wantParams[k]) { match = false; break; }
+                if (match) return m;
+            }
+            curRef = t.BaseType;
+        }
         return null;
     }
 
@@ -297,23 +398,75 @@ static class Bind
         return (m.HasThis ? "instance" : "static") + (m.ExplicitThis ? " explicit-this" : "") + " " + m.CallingConvention;
     }
 
-    // The type, and every type it is nested in, is visible from another assembly.
+    static bool HasInternalsAccess(AssemblyDefinition target, AssemblyDefinition from)
+    {
+        if (target == null || from == null) return false;
+        if (target == from) return true;
+        string fromName = from.Name.Name;
+        byte[] fromKey = from.Name.PublicKey;
+        bool fromSigned = fromKey != null && fromKey.Length > 0;
+        string fromKeyHex = fromSigned ? BitConverter.ToString(fromKey).Replace("-", "") : null;
+        bool targetSigned = target.Name.PublicKey != null && target.Name.PublicKey.Length > 0;
+        foreach (CustomAttribute attr in target.CustomAttributes)
+        {
+            if (attr.AttributeType.FullName != "System.Runtime.CompilerServices.InternalsVisibleToAttribute") continue;
+            if (!attr.HasConstructorArguments || attr.ConstructorArguments.Count != 1) continue;
+            var raw = attr.ConstructorArguments[0].Value as string;
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string[] parts = raw.Split(',');
+            string friendName = parts[0].Trim();
+            if (!string.Equals(friendName, fromName, StringComparison.OrdinalIgnoreCase)) continue;
+            string wantedKey = null;
+            bool badProp = false;
+            for (int i = 1; i < parts.Length; i++)
+            {
+                string part = parts[i].Trim();
+                if (part.Length == 0) continue;
+                int eq = part.IndexOf('=');
+                if (eq <= 0) { badProp = true; break; }
+                string k = part.Substring(0, eq).Trim();
+                string v = part.Substring(eq + 1).Trim();
+                if (string.Equals(k, "PublicKey", StringComparison.OrdinalIgnoreCase)) wantedKey = v;
+                else { badProp = true; break; }
+            }
+            if (badProp) continue;
+            if (wantedKey != null)
+            {
+                if (fromSigned && string.Equals(wantedKey, fromKeyHex, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            else if (!targetSigned)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The type, and every type it is nested in, is visible from `from`'s assembly (respecting InternalsVisibleTo).
     static bool Accessible(TypeDefinition type, TypeDefinition from)
     {
+        bool internals = HasInternalsAccess(type.Module.Assembly, from.Module.Assembly);
         for (TypeDefinition t = type; t != null; t = t.DeclaringType)
         {
             if (t.IsPublic || t.IsNestedPublic) continue;
+            if (internals && (t.IsNotPublic || t.IsNestedAssembly || t.IsNestedFamilyOrAssembly)) continue;
             if ((t.IsNestedFamily || t.IsNestedFamilyOrAssembly) && Derives(from, t.DeclaringType)) continue;
+            if (internals && t.IsNestedFamilyAndAssembly && Derives(from, t.DeclaringType)) continue;
             return false;
         }
         return true;
     }
 
-    // A member seen from another assembly: public, or protected (family, or family-or-assembly) from a type deriving
-    // from its declaring type.
-    static bool MemberAccessible(bool isPublic, bool isFamily, TypeDefinition declaring, TypeDefinition from)
+    // A member seen from another assembly: public, protected from a subclass, or internal when InternalsVisibleTo grants it.
+    static bool MemberAccessible(bool isPublic, bool isFamily, bool isAssembly, bool isFamAndAssem, TypeDefinition declaring, TypeDefinition from)
     {
-        return isPublic || (isFamily && Derives(from, declaring));
+        if (isPublic) return true;
+        bool internals = HasInternalsAccess(declaring.Module.Assembly, from.Module.Assembly);
+        if (isAssembly && internals) return true;
+        if (isFamily && Derives(from, declaring)) return true;
+        if (isFamAndAssem && internals && Derives(from, declaring)) return true;
+        return false;
     }
 
     static bool Derives(TypeDefinition type, TypeDefinition ancestor)

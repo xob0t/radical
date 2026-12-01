@@ -19,8 +19,8 @@ foreach(f cpp il2cpp_data/Metadata/global-metadata.dat radical-game.txt)
 endforeach()
 
 # The VPK's title ID and name, from radical-game.txt.
-file(STRINGS ${_G}/radical-game.txt _title_id REGEX "^title_id ")
-file(STRINGS ${_G}/radical-game.txt _title REGEX "^title ")
+file(STRINGS "${_G}/radical-game.txt" _title_id REGEX "^title_id " ENCODING UTF-8)
+file(STRINGS "${_G}/radical-game.txt" _title REGEX "^title " ENCODING UTF-8)
 list(LENGTH _title _title_n)
 if(_title_n GREATER 1 OR "${_title}" MATCHES ";")
   message(FATAL_ERROR "radical-game.txt: title may not contain ';' or appear more than once")
@@ -32,6 +32,10 @@ if(NOT _title_id MATCHES "^[A-Z][A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9]$")
 endif()
 if(NOT _title)
   set(_title "${_title_id}")
+endif()
+string(LENGTH "${_title}" _title_bytes)
+if(_title_bytes GREATER 51)
+  message(FATAL_ERROR "radical-game.txt: title '${_title}' is ${_title_bytes} UTF-8 bytes; at most 51 fit in param.sfo STITLE")
 endif()
 
 # libil2cpp, Boehm and the platform layer. Their thread-creation wrap is the program's only one: every pthread gets
