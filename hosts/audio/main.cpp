@@ -2547,89 +2547,109 @@ void audio_review_fixes_tests() {
         Source fs;
         fs.clip = fclip;
         fs.loop = true;
-        rig.mixer.play(fs);
-        wait_for([&] { return fs.stream && fs.stream->opened(); });
-        rig.run(4096, 2);  // streamer_ is actively cycling streaming clips, mem_worker_ not started yet
-        rig.mixer.set_streamer_scan_hook([&](bool cached_scan) {
-            std::unique_lock<std::mutex> lock(hook_mu);
-            if (cached_scan && !streamer_at_cached_scan) {
-                streamer_at_cached_scan = true;
-                hook_cv.notify_all();
-                hook_cv.wait(lock, [&] { return release_streamer; });
-            } else if (!cached_scan && release_streamer && !streamer_finished_cached_scan) {
-                streamer_finished_cached_scan = true;
-                hook_cv.notify_all();
-            }
-        });
-        rig.mixer.set_mem_worker_open_hook([&] {
-            std::unique_lock<std::mutex> lock(hook_mu);
-            if (!mem_at_open) {
-                mem_at_open = true;
-                hook_cv.notify_all();
-                hook_cv.wait(lock, [&] { return release_mem; });
-            }
-        });
-        // 1. Wait deterministically for streamer_ to pause inside open_cached() right before streams_mutex_.
-        {
-            std::unique_lock<std::mutex> lock(hook_mu);
-            hook_cv.wait_for(lock, std::chrono::seconds(5), [&] { return streamer_at_cached_scan; });
-        }
-        // 2. Play in-memory Vorbis clips (calls ensure_mem_worker() and starts mem_worker_ while streamer_
-        //    is held at the open_cached() scan boundary), then wait for mem_worker_ to pause before opening.
         constexpr int kMemStreams = 4;
         std::vector<Source> vs(kMemStreams);
-        for (int i = 0; i < kMemStreams; i++) {
-            vs[size_t(i)].clip = vclip;
-            vs[size_t(i)].loop = true;
-            rig.mixer.play(vs[size_t(i)]);
-        }
-        {
-            std::unique_lock<std::mutex> lock(hook_mu);
-            hook_cv.wait_for(lock, std::chrono::seconds(5), [&] { return mem_at_open; });
-        }
-        // 3. Release streamer_ while mem_worker_ is still held before opening, and wait until streamer_
-        //    has completed open_cached() (reaches the main scan right after).
-        {
-            std::lock_guard<std::mutex> lock(hook_mu);
-            release_streamer = true;
-        }
-        hook_cv.notify_all();
-        {
-            std::unique_lock<std::mutex> lock(hook_mu);
-            hook_cv.wait_for(lock, std::chrono::seconds(5), [&] { return streamer_finished_cached_scan; });
-        }
-        int opened_while_mem_held = 0;
-        for (const Source& s : vs)
-            if (s.stream && s.stream->opened()) opened_while_mem_held++;
-        // 4. Release mem_worker_ so it opens and refills its streams, then join all workers before checks/teardown.
-        {
-            std::lock_guard<std::mutex> lock(hook_mu);
-            release_mem = true;
-        }
-        hook_cv.notify_all();
-        wait_for([&] {
+        rig.mixer.play(fs);
+        do {
+            if (!wait_for([&] { return fs.stream && fs.stream->opened(); })) {
+                check(false, "F1a: timed out waiting for streaming clip to open");
+                break;
+            }
+            rig.run(4096, 2);  // streamer_ is actively cycling streaming clips, mem_worker_ not started yet
+            rig.mixer.set_streamer_scan_hook([&](bool cached_scan) {
+                std::unique_lock<std::mutex> lock(hook_mu);
+                if (cached_scan && !streamer_at_cached_scan) {
+                    streamer_at_cached_scan = true;
+                    hook_cv.notify_all();
+                    hook_cv.wait(lock, [&] { return release_streamer; });
+                } else if (!cached_scan && release_streamer && !streamer_finished_cached_scan) {
+                    streamer_finished_cached_scan = true;
+                    hook_cv.notify_all();
+                }
+            });
+            rig.mixer.set_mem_worker_open_hook([&] {
+                std::unique_lock<std::mutex> lock(hook_mu);
+                if (!mem_at_open) {
+                    mem_at_open = true;
+                    hook_cv.notify_all();
+                    hook_cv.wait(lock, [&] { return release_mem; });
+                }
+            });
+            // 1. Wait deterministically for streamer_ to pause inside open_cached() right before streams_mutex_.
+            bool b1 = false;
+            {
+                std::unique_lock<std::mutex> lock(hook_mu);
+                b1 = hook_cv.wait_for(lock, std::chrono::seconds(5), [&] { return streamer_at_cached_scan; });
+            }
+            if (!b1) {
+                check(false, "F1a: timed out waiting for streamer_ to reach open_cached() barrier");
+                break;
+            }
+            // 2. Play in-memory Vorbis clips (calls ensure_mem_worker() and starts mem_worker_ while streamer_
+            //    is held at the open_cached() scan boundary), then wait for mem_worker_ to pause before opening.
+            for (int i = 0; i < kMemStreams; i++) {
+                vs[size_t(i)].clip = vclip;
+                vs[size_t(i)].loop = true;
+                rig.mixer.play(vs[size_t(i)]);
+            }
+            bool b2 = false;
+            {
+                std::unique_lock<std::mutex> lock(hook_mu);
+                b2 = hook_cv.wait_for(lock, std::chrono::seconds(5), [&] { return mem_at_open; });
+            }
+            if (!b2) {
+                check(false, "F1a: timed out waiting for mem_worker_ to reach open barrier");
+                break;
+            }
+            // 3. Release streamer_ while mem_worker_ is still held before opening, and wait until streamer_
+            //    has completed open_cached() (reaches the main scan right after).
+            {
+                std::lock_guard<std::mutex> lock(hook_mu);
+                release_streamer = true;
+            }
+            hook_cv.notify_all();
+            bool b3 = false;
+            {
+                std::unique_lock<std::mutex> lock(hook_mu);
+                b3 = hook_cv.wait_for(lock, std::chrono::seconds(5), [&] { return streamer_finished_cached_scan; });
+            }
+            if (!b3) {
+                check(false, "F1a: timed out waiting for streamer_ to finish open_cached()");
+                break;
+            }
+            int opened_while_mem_held = 0;
             for (const Source& s : vs)
-                if (!s.stream || !s.stream->opened()) return false;
-            return true;
-        });
-        rig.run(24 * 1024, 2);
-        rig.mixer.stop_workers();  // join workers while hook_mu, hook_cv, and counters are still alive
-        int dual_worker = 0, wrong_worker = 0;
-        for (const Source& s : vs) {
-            const uint8_t m = s.stream ? s.stream->worker_mask() : 0;
-            if (m == 3) dual_worker++;
-            if (m != 2) wrong_worker++;
-        }
-        const uint8_t fmask = fs.stream ? fs.stream->worker_mask() : 0;
-        check(streamer_at_cached_scan && mem_at_open && streamer_finished_cached_scan &&
-                  opened_while_mem_held == 0 && fmask == 1 && dual_worker == 0 && wrong_worker == 0 &&
-                  streamer_opens == 1 && mem_opens == kMemStreams && wrong_opener == 0,
-              "F1a: barrier-forced ensure_mem_worker() while streamer paused at open_cached() and mem_worker held: "
-              "0 stolen opens (%d), 0 dual/wrong workers (%d/%d, file_mask=%u, opens=%d/%d, wrong_opener=%d, "
-              "barriers=%d/%d/%d)",
-              opened_while_mem_held, dual_worker, wrong_worker, unsigned(fmask), streamer_opens.load(),
-              mem_opens.load(), wrong_opener.load(), int(streamer_at_cached_scan), int(mem_at_open),
-              int(streamer_finished_cached_scan));
+                if (s.stream && s.stream->opened()) opened_while_mem_held++;
+            // 4. Release mem_worker_ so it opens and refills its streams, then join all workers before checks/teardown.
+            {
+                std::lock_guard<std::mutex> lock(hook_mu);
+                release_mem = true;
+            }
+            hook_cv.notify_all();
+            if (!wait_for([&] {
+                    for (const Source& s : vs)
+                        if (!s.stream || !s.stream->opened()) return false;
+                    return true;
+                })) {
+                check(false, "F1a: timed out waiting for mem_worker_ to open in-memory streams");
+                break;
+            }
+            rig.run(24 * 1024, 2);
+            rig.mixer.stop_workers();  // join workers while hook_mu, hook_cv, and counters are still alive
+            int dual_worker = 0, wrong_worker = 0;
+            for (const Source& s : vs) {
+                const uint8_t m = s.stream ? s.stream->worker_mask() : 0;
+                if (m == 3) dual_worker++;
+                if (m != 2) wrong_worker++;
+            }
+            const uint8_t fmask = fs.stream ? fs.stream->worker_mask() : 0;
+            check(opened_while_mem_held == 0 && fmask == 1 && dual_worker == 0 && wrong_worker == 0 &&
+                      streamer_opens == 1 && mem_opens == kMemStreams && wrong_opener == 0,
+                  "F1a: barrier-forced ensure_mem_worker() while streamer paused at open_cached() and mem_worker held: "
+                  "0 stolen opens (%d), 0 dual/wrong workers (%d/%d, file_mask=%u, opens=%d/%d, wrong_opener=%d)",
+                  opened_while_mem_held, dual_worker, wrong_worker, unsigned(fmask), streamer_opens.load(),
+                  mem_opens.load(), wrong_opener.load());
+        } while (false);
     }
     // F1b. If mem_worker_ fails to start for an in-memory clip, that stream stays on streamer_ forever even
     // after a later retry starts mem_worker_ for new in-memory clips.
@@ -2917,6 +2937,53 @@ void audio_review_fixes_tests() {
               "F3b: FLT_MAX listener/voice/oneshot gains stay finite across ramps and preserve silence "
               "(silent_zero=%d, finite=%d, listener_vol=%g)",
               int(silent_zero), int(extreme_finite), double(rig3.mixer.listener_volume()));
+
+        // F3c. PlayOneShot scale is not clamped by itself: only the final combined gain
+        // (source volume * one-shot scale * listener) is clamped to the maximum (1024.0f), while
+        // NaN/Inf/negative scales still produce silence.
+        Rig rig4(44100);
+        Source tiny_src;
+        tiny_src.volume = 0.0001f;
+        rig4.mixer.play_one_shot(tiny_src, c, 2000.0f);  // 0.0001 * 2000 * 1.0 = 0.2
+        rig4.run(1024);
+        const float want_02 = 0.2f * s16(111);
+        const bool ok_small_vol = std::fabs(rig4.l(100) - want_02) < 1e-5f;
+
+        Rig rig5(44100);
+        rig5.mixer.set_listener_volume(0.0001f);
+        rig5.run(1024);  // settle listener ramp to 0.0001
+        Source unit_src;
+        unit_src.volume = 1.0f;
+        rig5.mixer.play_one_shot(unit_src, c, 2000.0f);  // 1.0 * 2000 * 0.0001 = 0.2
+        rig5.run(1024);
+        const bool ok_small_listener = std::fabs(rig5.l(1024 + 100) - want_02) < 1e-5f;
+
+        Rig rig6(44100);
+        rig6.mixer.set_listener_volume(100.0f);
+        rig6.run(1024);  // settle listener ramp to 100.0
+        Source big_src;
+        big_src.volume = 100.0f;
+        rig6.mixer.play_one_shot(big_src, c, 100.0f);  // 100 * 100 * 100 = 1e6 -> clamped to 1024
+        rig6.run(1024);
+        const float want_cap = 1024.0f * s16(111);
+        const bool ok_combined_cap = std::isfinite(rig6.l(1024 + 100)) &&
+                                     std::fabs(rig6.l(1024 + 100) - want_cap) < 1e-2f;
+
+        Rig rig7(44100);
+        Source bad_src;
+        bad_src.volume = 0.0001f;
+        rig7.mixer.play_one_shot(bad_src, c, NAN);
+        rig7.mixer.play_one_shot(bad_src, c, INFINITY);
+        rig7.mixer.play_one_shot(bad_src, c, -INFINITY);
+        rig7.mixer.play_one_shot(bad_src, c, -2000.0f);
+        rig7.run(1024);
+        bool bad_silent = true;
+        for (float x : rig7.out) bad_silent &= (x == 0.0f);
+        check(ok_small_vol && ok_small_listener && ok_combined_cap && bad_silent,
+              "F3c: PlayOneShot clamps combined gain only (0.0001*2000*1=%g want %g, 1*2000*0.0001=%g, "
+              "100^3->cap=%g want %g, bad_silent=%d)",
+              double(rig4.l(100)), double(want_02), double(rig5.l(1024 + 100)),
+              double(rig6.l(1024 + 100)), double(want_cap), int(bad_silent));
     }
     // F4. An orphaned Stream from Command::SetStream (when no live voice matches in apply()) must be marked
     // released so workers never open or fill it.

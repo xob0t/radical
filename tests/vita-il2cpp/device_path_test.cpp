@@ -57,20 +57,19 @@ struct FakeFs {
     int exists_calls = 0;
     int rename_calls = 0;
     int remove_calls = 0;
-    int create_calls = 0;
     bool case_insensitive = false;
+    bool allow_same_dir_case_rename = false;
     std::string stat_err_path;
     int stat_err_no = 0;
     std::string fail_rename_from;
     int fail_rename_errno = EIO;
-    int fail_create_errno = 0;
     std::function<void(const char*, const char*)> on_after_rename;
     std::vector<std::string> raw_paths;
     bool record_raw_paths = false;
 
     void reset_counts() {
         std::lock_guard<std::mutex> lk(fs_mu);
-        exists_calls = rename_calls = remove_calls = create_calls = 0;
+        exists_calls = rename_calls = remove_calls = 0;
         raw_paths.clear();
     }
 
@@ -272,21 +271,27 @@ struct FakeFs {
             }
             auto dst = files.find(kto);
             if (dst != files.end()) {
-                if (!it->second.is_dir && dst->second.is_dir) {
-                    errno = EISDIR;
+                if (allow_same_dir_case_rename && case_insensitive && it->second.is_dir && dst->second.is_dir &&
+                    kfrom == kto) {
+                    cb = on_after_rename;
+                } else {
+                    if (!it->second.is_dir && dst->second.is_dir) {
+                        errno = EISDIR;
+                        return -1;
+                    }
+                    if (it->second.is_dir && !dst->second.is_dir) {
+                        errno = ENOTDIR;
+                        return -1;
+                    }
+                    errno = EEXIST;
                     return -1;
                 }
-                if (it->second.is_dir && !dst->second.is_dir) {
-                    errno = ENOTDIR;
-                    return -1;
-                }
-                errno = EEXIST;
-                return -1;
+            } else {
+                FakeEntry e = std::move(it->second);
+                files.erase(it);
+                files.emplace(kto, std::move(e));
+                cb = on_after_rename;
             }
-            FakeEntry e = std::move(it->second);
-            files.erase(it);
-            files.emplace(kto, std::move(e));
-            cb = on_after_rename;
         }
         if (cb) cb(from, to);
         return 0;
@@ -308,42 +313,6 @@ struct FakeFs {
             return -1;
         }
         files.erase(it);
-        return 0;
-    }
-
-    int create_exclusive(const char* path) {
-        std::lock_guard<std::mutex> lk(fs_mu);
-        create_calls++;
-        if (record_raw_paths && path) raw_paths.emplace_back(path);
-        if (fail_create_errno != 0) {
-            errno = fail_create_errno;
-            return -1;
-        }
-        std::string key;
-        bool trailing = false;
-        int err = ENOENT;
-        if (!resolve_locked(path, &key, &trailing, &err)) {
-            errno = err;
-            return -1;
-        }
-        if (trailing) {
-            errno = EISDIR;
-            return -1;
-        }
-        const size_t slash = key.rfind('/');
-        if (slash != std::string::npos && slash > 0) {
-            const std::string parent = key.substr(0, slash);
-            int dir_err = ENOENT;
-            if (!is_existing_dir_locked(parent, &dir_err)) {
-                errno = dir_err;
-                return -1;
-            }
-        }
-        if (files.count(key) != 0) {
-            errno = EEXIST;
-            return -1;
-        }
-        files.emplace(key, FakeEntry{"", false});
         return 0;
     }
 
@@ -622,14 +591,16 @@ void test_file_replace() {
         expect(cs_dir2file.files["ux0:data/sub"].data == "keep-file" && cs_dir2file.files["ux0:data/Sub"].is_dir,
                "failed dir-onto-file rename leaves both entries intact");
 
-        //     Case-insensitive same directory `Dir` -> `dir` succeeds and preserves it.
+        //     Case-insensitive directory `Dir` -> `dir` is passed straight to rename_raw with no probe.
         FakeFs ci_dir;
         ci_dir.case_insensitive = true;
+        ci_dir.allow_same_dir_case_rename = true;
         ci_dir.files[ci_dir.norm("ux0:data/Dir")] = {"", true};
         expect(radical_vita::replace_rename(state, ci_dir, "ux0:data/Dir", "ux0:data/dir") == 0,
-               "case-insensitive same-directory Dir -> dir succeeds");
-        expect(ci_dir.files.count(ci_dir.norm("ux0:data/Dir")) == 1 && ci_dir.files[ci_dir.norm("ux0:data/Dir")].is_dir,
-               "case-insensitive same-directory rename preserves directory");
+               "case-insensitive directory Dir -> dir passes through rename_raw result");
+        expect(ci_dir.rename_calls == 1 && ci_dir.files.count(ci_dir.norm("ux0:data/Dir")) == 1 &&
+                   ci_dir.files[ci_dir.norm("ux0:data/Dir")].is_dir,
+               "case-insensitive directory Dir -> dir makes exactly one raw rename call");
     }
 
     // 9. Finding 4: O_CREAT opens coordinate with replace_rename() and recover an interrupted backup
@@ -952,32 +923,49 @@ void test_file_replace() {
                "stopped-world uncontended replace_rename performs normal safe replace");
     }
 
-    // 15. Nit 6a: guard against `from` being `<to>.radical-replace`.
+    // 15. Reserved internal backup names: replace_rename refuses any `from` or `to` whose final
+    //     component ends in `.radical-replace` or `.radical-replace.prev` with EINVAL.
     {
         radical_vita::FileReplaceState state;
         FakeFs fs;
         fs.files["ux0:data/save.dat"] = {"current", false};
-        fs.files["ux0:data/save.dat.radical-replace"] = {"source-from-backup", false};
-        expect(radical_vita::replace_rename(state, fs, "ux0:data/save.dat.radical-replace", "ux0:data/save.dat") == 0,
-               "replace_rename(to.radical-replace, to) succeeds instead of deleting source");
-        expect(fs.files["ux0:data/save.dat"].data == "source-from-backup",
-               "replace_rename(to.radical-replace, to) installs source content");
-        expect(fs.files.count("ux0:data/save.dat.radical-replace") == 0,
-               "replace_rename(to.radical-replace, to) moves source away");
+        fs.files["ux0:data/save.dat.radical-replace"] = {"backup", false};
+        fs.files["ux0:data/save.dat.radical-replace.prev"] = {"user-prev", false};
 
-        // Rollback if step 2 fails when from == <to>.radical-replace: neither file is lost.
-        fs.files.clear();
-        fs.files["ux0:data/save.dat"] = {"keep-dst", false};
-        fs.files["ux0:data/save.dat.radical-replace"] = {"keep-src", false};
-        fs.fail_rename_from = "ux0:data/save.dat.radical-replace";
-        fs.fail_rename_errno = EIO;
-        expect(radical_vita::replace_rename(state, fs, "ux0:data/save.dat.radical-replace", "ux0:data/save.dat") ==
+        errno = 0;
+        expect(radical_vita::replace_rename(state, fs, "ux0:data/save.dat.radical-replace", "ux0:data/save.dat") == -1 &&
+                   errno == EINVAL,
+               "replace_rename(from .radical-replace) fails with EINVAL");
+        errno = 0;
+        expect(radical_vita::replace_rename(state, fs, "ux0:data/save.dat", "ux0:data/save.dat.radical-replace") == -1 &&
+                   errno == EINVAL,
+               "replace_rename(to .radical-replace) fails with EINVAL");
+        errno = 0;
+        expect(radical_vita::replace_rename(state, fs, "ux0:data/save.dat.radical-replace.prev", "ux0:data/save.dat") ==
                        -1 &&
-                   errno == EIO,
-               "replace_rename(to.radical-replace, to) returns step 2 errno on failure");
-        expect(fs.files["ux0:data/save.dat"].data == "keep-dst" &&
-                   fs.files["ux0:data/save.dat.radical-replace"].data == "keep-src",
-               "replace_rename(to.radical-replace, to) rollback preserves both files");
+                   errno == EINVAL,
+               "replace_rename(from .radical-replace.prev) fails with EINVAL");
+        errno = 0;
+        expect(radical_vita::replace_rename(state, fs, "ux0:data/save.dat", "ux0:data/save.dat.radical-replace.prev") ==
+                       -1 &&
+                   errno == EINVAL,
+               "replace_rename(to .radical-replace.prev) fails with EINVAL");
+        errno = 0;
+        expect(radical_vita::replace_rename(state, fs, "app0:/ux0:data/save.dat.RADICAL-REPLACE/", "ux0:data/save.dat") ==
+                       -1 &&
+                   errno == EINVAL,
+               "replace_rename refuses uppercase and trailing-slash reserved names with EINVAL");
+        errno = 0;
+        expect(radical_vita::replace_rename(state, fs, "ux0:data/save.dat", "ux0:data/save.dat.Radical-Replace.Prev/.") ==
+                       -1 &&
+                   errno == EINVAL,
+               "replace_rename refuses mixed-case .prev with trailing /. with EINVAL");
+        expect(fs.rename_calls == 0 && fs.remove_calls == 0 && fs.exists_calls == 0,
+               "reserved-name rename rejections perform zero filesystem calls");
+        expect(fs.files["ux0:data/save.dat"].data == "current" &&
+                   fs.files["ux0:data/save.dat.radical-replace"].data == "backup" &&
+                   fs.files["ux0:data/save.dat.radical-replace.prev"].data == "user-prev",
+               "reserved-name rename rejections leave all files intact");
     }
 
     // 16. Finding 4: replace_unlink serialises with state.mu and clears stale backups so
@@ -1071,25 +1059,37 @@ void test_file_replace() {
                "concurrent replace_unlink leaves neither target nor backup");
     }
 
-    // 17. Follow-up items 5 & 6: directory case-fold probe must not move `to` aside (no directory
-    //     rename during probe, handles trailing slashes and read-only fallback) and must not
-    //     misclassify `from` paths traversing `to/..`.
+    // 17. Directory case-variant renames: no probe, no marker, no move-aside. Passed straight to
+    //     rename_raw(from, to) with its result and errno returned unchanged in exactly one call.
     {
         radical_vita::FileReplaceState state;
 
-        // 17a. Case-insensitive same directory: marker probe confirms same directory with 0 renames
-        //      (never moves `to` aside) and cleans up its temporary marker, including with trailing '/'.
-        FakeFs ci;
-        ci.case_insensitive = true;
-        ci.files[ci.norm("ux0:data/Dir")] = {"", true};
-        expect(radical_vita::replace_rename(state, ci, "ux0:data/Dir/", "ux0:data/dir/") == 0,
-               "case-insensitive Dir/ -> dir/ succeeds via marker probe");
-        expect(ci.rename_calls == 0, "directory case-fold probe performs zero renames on same directory");
-        expect(ci.create_calls == 1 && ci.remove_calls == 1 && ci.files.size() == 1,
-               "marker file created and removed cleanly");
+        // 17a. Case-insensitive directory Dir/ -> dir/ when the filesystem returns EEXIST:
+        //      exactly 1 rename_raw call, returns -1 with EEXIST unchanged, no markers created.
+        FakeFs ci_eexist;
+        ci_eexist.case_insensitive = true;
+        ci_eexist.files[ci_eexist.norm("ux0:data/Dir")] = {"", true};
+        errno = 0;
+        expect(radical_vita::replace_rename(state, ci_eexist, "ux0:data/Dir/", "ux0:data/dir/") == -1 &&
+                   errno == EEXIST,
+               "case-insensitive Dir/ -> dir/ returns rename_raw EEXIST unchanged");
+        expect(ci_eexist.rename_calls == 1 && ci_eexist.remove_calls == 0 && ci_eexist.files.size() == 1,
+               "directory case-variant rename makes exactly one raw rename call and leaves no marker");
 
-        // 17b. Case-sensitive distinct directories: `to` is never moved aside (only the final
-        //      rename_raw(from, to) runs, so rename_calls == 1, never 3).
+        // 17b. Case-insensitive directory Dir -> dir when the filesystem accepts the case rename:
+        //      exactly 1 rename_raw call, returns 0, preserves entry_errno.
+        FakeFs ci_ok;
+        ci_ok.case_insensitive = true;
+        ci_ok.allow_same_dir_case_rename = true;
+        ci_ok.files[ci_ok.norm("ux0:data/Dir")] = {"", true};
+        errno = EAGAIN;
+        expect(radical_vita::replace_rename(state, ci_ok, "ux0:data/Dir", "ux0:data/dir") == 0 && errno == EAGAIN,
+               "case-insensitive Dir -> dir returns 0 and preserves entry errno when rename_raw succeeds");
+        expect(ci_ok.rename_calls == 1 && ci_ok.remove_calls == 0 && ci_ok.files.size() == 1,
+               "case-insensitive Dir -> dir makes exactly one raw rename call");
+
+        // 17c. Case-sensitive distinct directories (including `from` traversing `to/..`):
+        //      only the single rename_raw(from, to) runs; both directories stay intact.
         FakeFs cs;
         cs.case_insensitive = false;
         cs.files["ux0:data/Dir"] = {"", true};
@@ -1097,12 +1097,9 @@ void test_file_replace() {
         errno = 0;
         expect(radical_vita::replace_rename(state, cs, "ux0:data/Dir", "ux0:data/dir") == -1 && errno == EEXIST,
                "case-sensitive Dir -> dir fails with EEXIST");
-        expect(cs.rename_calls == 1, "case-sensitive Dir -> dir does not move `to` aside before rename_raw");
-        expect(cs.files.size() == 2 && cs.files.count("ux0:data/Dir") == 1 && cs.files.count("ux0:data/dir") == 1,
-               "both distinct directories remain intact with no leftover marker");
+        expect(cs.rename_calls == 1 && cs.remove_calls == 0 && cs.files.size() == 2,
+               "case-sensitive Dir -> dir makes exactly one raw rename call");
 
-        // 17c. Item 6: `from` traversing `to/..` on case-sensitive FS (`ux0:data/dir/../Dir` -> `ux0:data/dir`)
-        //      must NOT be misclassified as the same entry!
         FakeFs cs_dotdot;
         cs_dotdot.case_insensitive = false;
         cs_dotdot.files["ux0:data/Dir"] = {"", true};
@@ -1110,96 +1107,123 @@ void test_file_replace() {
         errno = 0;
         expect(radical_vita::replace_rename(state, cs_dotdot, "ux0:data/dir/../Dir", "ux0:data/dir") == -1 &&
                    errno == EEXIST,
-               "case-sensitive dir/../Dir -> dir is not misclassified as same directory");
-        expect(cs_dotdot.rename_calls == 1 && cs_dotdot.files.size() == 2,
-               "case-sensitive dir/../Dir -> dir leaves both directories intact and no marker");
+               "case-sensitive dir/../Dir -> dir fails with EEXIST");
+        expect(cs_dotdot.rename_calls == 1 && cs_dotdot.remove_calls == 0 && cs_dotdot.files.size() == 2,
+               "case-sensitive dir/../Dir -> dir makes exactly one raw rename call");
 
-        //      Same path on case-insensitive FS resolves to the same directory and succeeds without moving `to`.
-        FakeFs ci_dotdot;
-        ci_dotdot.case_insensitive = true;
-        ci_dotdot.files[ci_dotdot.norm("ux0:data/Dir")] = {"", true};
-        expect(radical_vita::replace_rename(state, ci_dotdot, "ux0:data/dir/../Dir", "ux0:data/dir") == 0,
-               "case-insensitive dir/../Dir -> dir succeeds");
-        expect(ci_dotdot.rename_calls == 0 && ci_dotdot.files.size() == 1,
-               "case-insensitive dir/../Dir -> dir performs 0 renames and leaves no marker");
-
-        // 17d. Read-only FS fallback when creating marker fails (EROFS): falls through to rename_raw().
+        // 17d. Arbitrary filesystem error (e.g. EROFS) is passed straight back unchanged.
         FakeFs ro;
         ro.case_insensitive = true;
         ro.files[ro.norm("ux0:data/Dir")] = {"", true};
-        ro.fail_create_errno = EROFS;
+        ro.fail_rename_from = "ux0:data/Dir";
+        ro.fail_rename_errno = EROFS;
         errno = 0;
-        expect(radical_vita::replace_rename(state, ro, "ux0:data/Dir", "ux0:data/dir") == -1 && errno == EEXIST,
-               "directory probe falls back to rename_raw when marker creation fails");
+        expect(radical_vita::replace_rename(state, ro, "ux0:data/Dir", "ux0:data/dir") == -1 && errno == EROFS,
+               "directory case-variant rename passes rename_raw errno (EROFS) through unchanged");
         expect(ro.rename_calls == 1 && ro.files.size() == 1,
-               "fallback invokes rename_raw once and leaves directory intact");
+               "EROFS directory case-variant rename invokes rename_raw once");
     }
 
-    // 18. Follow-up item 7: orphaned `.radical-replace.prev` backups are cleaned up under state.mu
-    //     everywhere stale backups are cleaned.
+    // 18. Reserved names in open_create / replace_unlink, and unrelated `.radical-replace.prev`
+    //     files are never deleted by any wrapper operation.
     {
         radical_vita::FileReplaceState state;
         FakeFs fs;
         auto raw_unlink = [&](const char* p) { return fs.remove_raw(p); };
 
-        // 18a. open_create cleans orphaned .prev both when target exists and after restoring backup.
-        fs.files["ux0:data/save.dat"] = {"cur", false};
-        fs.files["ux0:data/save.dat.radical-replace.prev"] = {"orphan-prev", false};
-        expect(radical_vita::open_create(state, fs, "ux0:data/save.dat", [](const char*) { return 1; }) == 1,
-               "open_create succeeds with orphaned .prev");
-        expect(fs.files.count("ux0:data/save.dat.radical-replace.prev") == 0 &&
-                   fs.files["ux0:data/save.dat"].data == "cur",
-               "open_create cleans orphaned .prev without harming destination");
+        // 18a. open_create and replace_unlink refuse reserved names with EINVAL without touching FS.
+        fs.files["ux0:data/save.dat.radical-replace"] = {"keep-bak", false};
+        fs.files["ux0:data/save.dat.radical-replace.prev"] = {"keep-prev", false};
+        bool open_called = false;
+        auto raw_open = [&](const char*) {
+            open_called = true;
+            return 1;
+        };
+        errno = 0;
+        expect(radical_vita::open_create(state, fs, "ux0:data/save.dat.radical-replace", raw_open) == -1 &&
+                   errno == EINVAL,
+               "open_create refuses .radical-replace with EINVAL");
+        errno = 0;
+        expect(radical_vita::open_create(state, fs, "ux0:data/save.dat.radical-replace.prev", raw_open) == -1 &&
+                   errno == EINVAL,
+               "open_create refuses .radical-replace.prev with EINVAL");
+        errno = 0;
+        expect(radical_vita::open_create(state, fs, "app0:/ux0:data/save.dat.RADICAL-REPLACE/", raw_open) == -1 &&
+                   errno == EINVAL,
+               "open_create refuses uppercase/trailing-slash reserved name with EINVAL");
+        expect(!open_called, "rejected open_create does not invoke open_raw");
 
-        // 18b. replace_unlink cleans orphaned .prev.
-        fs.files["ux0:data/save.dat.radical-replace.prev"] = {"orphan-prev", false};
-        expect(radical_vita::replace_unlink(state, fs, "ux0:data/save.dat", raw_unlink) == 0,
-               "replace_unlink succeeds with orphaned .prev");
-        expect(fs.files.count("ux0:data/save.dat.radical-replace.prev") == 0,
-               "replace_unlink cleans orphaned .prev");
+        bool unlink_called = false;
+        auto spy_unlink = [&](const char* p) {
+            unlink_called = true;
+            return fs.remove_raw(p);
+        };
+        errno = 0;
+        expect(radical_vita::replace_unlink(state, fs, "ux0:data/save.dat.radical-replace", spy_unlink) == -1 &&
+                   errno == EINVAL,
+               "replace_unlink refuses .radical-replace with EINVAL");
+        errno = 0;
+        expect(radical_vita::replace_unlink(state, fs, "ux0:data/save.dat.radical-replace.prev", spy_unlink) == -1 &&
+                   errno == EINVAL,
+               "replace_unlink refuses .radical-replace.prev with EINVAL");
+        errno = 0;
+        expect(radical_vita::replace_unlink(state, fs, "ux0:data/save.dat.Radical-Replace.Prev/", spy_unlink) == -1 &&
+                   errno == EINVAL,
+               "replace_unlink refuses mixed-case .prev with EINVAL");
+        expect(!unlink_called, "rejected replace_unlink does not invoke unlink_raw");
+        expect(fs.files["ux0:data/save.dat.radical-replace"].data == "keep-bak" &&
+                   fs.files["ux0:data/save.dat.radical-replace.prev"].data == "keep-prev",
+               "rejected open_create/replace_unlink leave reserved-name files untouched");
 
-        // 18c. replace_rename cleans orphaned .prev on `to` (replacement) and on `from` (rename-away),
-        //      while still allowing rename(to.radical-replace.prev, to) without deleting its own source.
+        // 18b. An unrelated user file named `<path>.radical-replace.prev` is NEVER deleted by
+        //      open_create, replace_rename (target or source), replace_unlink, or recover_replaced.
         fs.files.clear();
-        fs.files["ux0:data/new.dat"] = {"v2", false};
         fs.files["ux0:data/save.dat"] = {"v1", false};
-        fs.files["ux0:data/save.dat.radical-replace.prev"] = {"orphan-prev", false};
+        fs.files["ux0:data/new.dat"] = {"v2", false};
+        fs.files["ux0:data/save.dat.radical-replace.prev"] = {"unrelated-user-file", false};
+
+        expect(radical_vita::open_create(state, fs, "ux0:data/save.dat", [](const char*) { return 1; }) == 1,
+               "open_create succeeds alongside unrelated .prev file");
+        expect(fs.files.count("ux0:data/save.dat.radical-replace.prev") == 1 &&
+                   fs.files["ux0:data/save.dat.radical-replace.prev"].data == "unrelated-user-file",
+               "open_create leaves unrelated .prev file untouched");
+
         expect(radical_vita::replace_rename(state, fs, "ux0:data/new.dat", "ux0:data/save.dat") == 0,
-               "replace_rename cleans orphaned .prev on destination");
+               "replace_rename target succeeds alongside unrelated .prev file");
         expect(fs.files["ux0:data/save.dat"].data == "v2" &&
-                   fs.files.count("ux0:data/save.dat.radical-replace.prev") == 0,
-               "destination replaced and orphaned .prev deleted");
+                   fs.files["ux0:data/save.dat.radical-replace.prev"].data == "unrelated-user-file",
+               "replace_rename target leaves unrelated .prev file untouched");
 
-        fs.files["ux0:data/save.dat.radical-replace.prev"] = {"orphan-prev", false};
         expect(radical_vita::replace_rename(state, fs, "ux0:data/save.dat", "ux0:data/moved.dat") == 0,
-               "rename-away cleans orphaned .prev on source");
+               "rename-away source succeeds alongside unrelated .prev file");
         expect(fs.files["ux0:data/moved.dat"].data == "v2" &&
-                   fs.files.count("ux0:data/save.dat.radical-replace.prev") == 0,
-               "source moved and orphaned .prev deleted");
+                   fs.files["ux0:data/save.dat.radical-replace.prev"].data == "unrelated-user-file",
+               "rename-away source leaves unrelated .prev file untouched");
 
-        fs.files.clear();
-        fs.files["ux0:data/save.dat"] = {"old", false};
-        fs.files["ux0:data/save.dat.radical-replace.prev"] = {"from-prev", false};
-        expect(radical_vita::replace_rename(state, fs, "ux0:data/save.dat.radical-replace.prev",
-                                            "ux0:data/save.dat") == 0,
-               "replace_rename(to.radical-replace.prev, to) succeeds without deleting source");
-        expect(fs.files["ux0:data/save.dat"].data == "from-prev" &&
-                   fs.files.count("ux0:data/save.dat.radical-replace.prev") == 0,
-               "source .prev installed as destination");
+        fs.files["ux0:data/save.dat"] = {"v3", false};
+        expect(radical_vita::replace_unlink(state, fs, "ux0:data/save.dat", raw_unlink) == 0,
+               "replace_unlink succeeds alongside unrelated .prev file");
+        expect(fs.files["ux0:data/save.dat.radical-replace.prev"].data == "unrelated-user-file",
+               "replace_unlink leaves unrelated .prev file untouched");
 
-        // 18d. recover_replaced cleans orphaned .prev after restoring interrupted backup (and when
-        //      destination already exists with stale backup + .prev).
-        fs.files.clear();
+        // Interrupted replacement recovery and stale backup cleanup also leave `.prev` untouched.
         fs.files["ux0:data/save.dat.radical-replace"] = {"restored", false};
-        fs.files["ux0:data/save.dat.radical-replace.prev"] = {"orphan-prev", false};
         const uint64_t seq = radical_vita::rename_seq(state);
         errno = ENOENT;
         expect(radical_vita::recover_replaced(state, fs, "ux0:data/save.dat", seq),
-               "recover_replaced restores backup when .prev is also present");
+               "recover_replaced restores backup alongside unrelated .prev file");
         expect(fs.files["ux0:data/save.dat"].data == "restored" &&
                    fs.files.count("ux0:data/save.dat.radical-replace") == 0 &&
-                   fs.files.count("ux0:data/save.dat.radical-replace.prev") == 0,
-               "recover_replaced cleans orphaned .prev alongside restored backup");
+                   fs.files["ux0:data/save.dat.radical-replace.prev"].data == "unrelated-user-file",
+               "recover_replaced restores backup without deleting unrelated .prev file");
+
+        fs.files["ux0:data/save.dat.radical-replace"] = {"stale", false};
+        errno = ENOENT;
+        expect(!radical_vita::recover_replaced(state, fs, "ux0:data/save.dat", radical_vita::rename_seq(state)),
+               "recover_replaced cleans stale backup when target exists");
+        expect(fs.files.count("ux0:data/save.dat.radical-replace") == 0 &&
+                   fs.files["ux0:data/save.dat.radical-replace.prev"].data == "unrelated-user-file",
+               "stale backup cleanup leaves unrelated .prev file untouched");
     }
 
     // 19. Follow-up item 8: failed restore in open_create() and regular-file case-fold rename must

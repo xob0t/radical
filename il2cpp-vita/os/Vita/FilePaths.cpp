@@ -15,7 +15,9 @@
 //   3. the old copy is removed. If step 2 fails, the old copy is renamed back and rename fails with step 2's error.
 // Until step 3 the previous file is on the storage under one of the two names. If the process ends between steps 1
 // and 2, the destination is missing and <dest>.radical-replace holds it: open, stat and lstat of a missing path put
-// that copy back first. A directory destination is renamed onto directly, without a copy.
+// that copy back first. Final path components ending in .radical-replace or .radical-replace.prev are reserved
+// (EINVAL). Directory renames (including renaming a directory between two case spellings) are passed straight to the
+// filesystem (sceIoRename) without a probe or backup.
 #include "il2cpp-config.h"
 
 #if IL2CPP_TARGET_VITA
@@ -75,12 +77,6 @@ struct SceFsOps {
     }
     int rename_raw(const char* from, const char* to) { return sce_result(sceIoRename(from, to)); }
     int remove_raw(const char* path) { return sce_result(sceIoRemove(path)); }
-    int create_exclusive(const char* path) {
-        SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL, 0666);
-        if (fd < 0) return sce_result(fd);
-        sceIoClose(fd);
-        return 0;
-    }
 };
 
 radical_vita::FileReplaceState& replace_state() {

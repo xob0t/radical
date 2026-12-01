@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
@@ -209,8 +210,26 @@ int64_t rt_ticks_us(void)
     return (int64_t)sceKernelGetProcessTimeWide();
 }
 
-/* Exercises --wrap=rename directly from managed tests (e.g. directory case-variant / to/.. paths). */
+/* Exercises --wrap=rename directly from managed tests (e.g. directory case-variant / reserved names). */
 int32_t rt_rename(const char *from, const char *to)
 {
     return (int32_t)rename(from, to);
+}
+
+/* Writes a file directly through sceIo, bypassing the POSIX --wrap layer, so tests can stage simulated
+ * crash-recovery `.radical-replace` backups or external `.radical-replace.prev` files. */
+int32_t rt_write_raw_file(const char *path, const char *text)
+{
+    SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0)
+        return (int32_t)fd;
+    int len = (int)strlen(text);
+    int w = len > 0 ? sceIoWrite(fd, text, len) : 0;
+    sceIoClose(fd);
+    return w == len ? 0 : -1;
+}
+
+int32_t rt_remove_raw_file(const char *path)
+{
+    return (int32_t)sceIoRemove(path);
 }

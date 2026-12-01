@@ -106,6 +106,8 @@ namespace VitaTest
         [DllImport("__Internal")] public static extern void rt_baselib_invalid_semaphore();
         [DllImport("__Internal")] public static extern void rt_gc_pauses(out GcPauses pauses, int reset);
         [DllImport("__Internal")] public static extern int rt_rename([MarshalAs(UnmanagedType.LPStr)] string from, [MarshalAs(UnmanagedType.LPStr)] string to);
+        [DllImport("__Internal")] public static extern int rt_write_raw_file([MarshalAs(UnmanagedType.LPStr)] string path, [MarshalAs(UnmanagedType.LPStr)] string text);
+        [DllImport("__Internal")] public static extern int rt_remove_raw_file([MarshalAs(UnmanagedType.LPStr)] string path);
     }
 
     // ---- Types for the tests ----
@@ -901,7 +903,7 @@ namespace VitaTest
             }
             // A replacement cut off after it moved the old file aside: the next look at the file puts it back.
             File.Delete(save);
-            File.WriteAllText(save + ".radical-replace", "kept");
+            Check("stage-raw-backup", Native.rt_write_raw_file(save + ".radical-replace", "kept") == 0);
             Check("rename-recovers-old-copy", File.Exists(save) && File.ReadAllText(save) == "kept" &&
                   !File.Exists(save + ".radical-replace"));
             File.WriteAllText(save + ".old", "old");
@@ -936,10 +938,10 @@ namespace VitaTest
             File.Delete(caseLower);
 
             // Directory case-variant rename (including `from` traversing `to/..`):
+            // Directory renames are passed straight to the filesystem with no probe or marker.
             // On case-sensitive Vita3K Linux ux0:, CaseDir and casedir are distinct directories, so
-            // rename(CaseDir, casedir) and rename(casedir/../CaseDir, casedir) must NOT short-circuit
-            // to 0, must keep both directories and their files intact, and must leave no probe marker.
-            // On case-insensitive exFAT, both resolve to the same directory and return 0 without moving it.
+            // rename(CaseDir, casedir) and rename(casedir/../CaseDir, casedir) fail and keep both intact.
+            // On case-insensitive exFAT, the filesystem's own result is returned and the directory stays intact.
             string dirUpper = saves + "/CaseDir";
             string dirLower = saves + "/casedir";
             if (Directory.Exists(dirUpper)) Directory.Delete(dirUpper, true);
@@ -967,17 +969,46 @@ namespace VitaTest
                 int r1 = Native.rt_rename(dirUpper, dirLower);
                 int r2 = Native.rt_rename(dirLower + "/../CaseDir", dirLower);
                 Check("rename-dir-case-variant",
-                      r1 == 0 && r2 == 0 &&
                       File.ReadAllText(dirUpper + "/u.txt") == "U" &&
                       Directory.GetFiles(dirUpper).Length == 1,
                       "ci r1=" + r1 + " r2=" + r2);
                 Directory.Delete(dirUpper, true);
             }
 
+            // Reserved internal backup names (.radical-replace and .radical-replace.prev) are refused
+            // with EINVAL, and an external `.radical-replace.prev` file is never deleted by save ops.
+            {
+                string prevFile = save + ".radical-replace.prev";
+                bool createRefused = false;
+                try
+                {
+                    File.WriteAllText(save + ".radical-replace", "no");
+                }
+                catch (IOException)
+                {
+                    createRefused = true;
+                }
+                catch (ArgumentException)
+                {
+                    createRefused = true;
+                }
+                int rr1 = Native.rt_rename(save, save + ".radical-replace");
+                int rr2 = Native.rt_rename(save + ".radical-replace", save);
+                int rr3 = Native.rt_rename(save, prevFile);
+                bool stagedPrev = Native.rt_write_raw_file(prevFile, "untouched-prev") == 0;
+                File.WriteAllText(save + ".v2", "v2");
+                File.Replace(save + ".v2", save, null);
+                bool prevSurvived = File.Exists(prevFile) && File.ReadAllText(prevFile) == "untouched-prev";
+                Native.rt_remove_raw_file(prevFile);
+                Check("reserved-replace-names",
+                      createRefused && rr1 < 0 && rr2 < 0 && rr3 < 0 && stagedPrev && prevSurvived,
+                      "createRefused=" + createRefused + " rr=" + rr1 + "/" + rr2 + "/" + rr3 + " prev=" + prevSurvived);
+            }
+
             // Stale backup cleanup on File.Delete (unlink) + O_CREAT and on File.Move (rename-away) + stat.
             string delTarget = saves + "/del.dat";
             File.WriteAllText(delTarget, "fresh");
-            File.WriteAllText(delTarget + ".radical-replace", "old-stale");
+            Native.rt_write_raw_file(delTarget + ".radical-replace", "old-stale");
             File.Delete(delTarget);
             string afterCreate;
             using (var fs = new FileStream(delTarget, FileMode.OpenOrCreate, FileAccess.ReadWrite))
@@ -991,7 +1022,7 @@ namespace VitaTest
             string awaySrc = saves + "/away.dat";
             string awayDst = saves + "/away-moved.dat";
             File.WriteAllText(awaySrc, "moved-cur");
-            File.WriteAllText(awaySrc + ".radical-replace", "away-stale");
+            Native.rt_write_raw_file(awaySrc + ".radical-replace", "away-stale");
             File.Move(awaySrc, awayDst);
             Check("rename-away-clears-stale-backup",
                   !File.Exists(awaySrc) && !File.Exists(awaySrc + ".radical-replace") &&
