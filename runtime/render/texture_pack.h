@@ -195,6 +195,8 @@ struct FrameFigures {
     uint32_t preload_waits = 0;   // of those, ones the main thread waited for while the worker read them
     double main_load_seconds = 0, preload_wait_seconds = 0;
     uint32_t preload_queued = 0;     // pages queued for the worker
+    uint32_t preload_promoted = 0;   // queued pages moved up by a group the game named
+    uint32_t hints = 0;              // groups the game's code named (preload_group calls)
     uint32_t preloaded = 0;          // pages the worker read and checked
     uint32_t preload_wasted = 0;     // prepared (or being prepared) and dropped undrawn
     uint32_t preload_cancelled = 0;  // queued and cancelled, or taken over by the main thread, before the worker read them
@@ -209,6 +211,36 @@ struct FrameFigures {
     size_t prepared_bytes = 0;       // the loader's heap bytes at the frame's end (prepared, being read or uploaded, pooled)
 };
 FrameFigures take_frame();
+
+// How soon the game expects to draw a group it names (preload_group).
+enum class PreloadPriority {
+    kNow = 0,    // the scene it is cutting to now: read ahead of what is queued, as a draw's group is
+    kLater = 1,  // a scene expected later: read behind every draw's group and every group named for now,
+                 // and the first dropped when the loader's memory is short
+};
+// The game's code names a page group it expects to draw soon (a port's hook before a scene cut,
+// docs/texture-pack.md, "Groups the game names"). Its pages that aren't resident, pending or
+// unusable are queued for the loader thread in the group's order, as far as the budget's headroom
+// goes (each page counted as a draw's group counts it) and as far as the lead goes: the loader's
+// memory one trigger may take (OpenOptions::preload_bytes for now, half of it for later), its
+// pending pages included. Pages already pending for an older trigger become this one's; a page pending
+// for a group named for later that a name for now takes over is charged to the headroom then, as a new
+// page is. Nothing is read or uploaded here, and nothing waits: the worker reads and checks them as
+// it does a draw's group, within OpenOptions::preload_bytes, and the draws that come take them. A
+// name no group has, a wrong guess or a late one costs nothing but the loader's memory and the
+// card's time: what is drawn is decided by the draws alone, and budget pressure cancels the queue as
+// before. Returns the pages queued (or moved up), 0 when nothing is read ahead (no groups, or
+// preload_bytes 0), and -1 when no pack is open or it has no group of that name. Main thread only:
+// it reads the budget and the GPU's fences, as the draws do. The game's code calls request_preload.
+int preload_group(const std::string& name, PreloadPriority priority);
+// The same, from any thread (the icall Radical.TexturePack.Preload): the name is looked up and the
+// request kept, under a lock of its own, and the main thread applies it (preload_group) at its next
+// draw from the pack or at the frame's end (trim), whichever comes first, in the order the requests
+// came. A group already waiting is kept once, at the sooner priority. Returns 1 when the request is
+// kept, 0 when nothing will be read ahead (loading ahead off, or 64 requests waiting already: dropped
+// and counted), and -1 when no pack is open or it has no group of that name. Never waits for a read;
+// the lock is held by the main thread only to copy the waiting requests out.
+int request_preload(const std::string& name, PreloadPriority priority);
 // The figures so far, for the probes.
 struct Snapshot {
     size_t resident = 0, in_flight = 0, peak = 0, budget = 0;
@@ -223,6 +255,13 @@ struct Snapshot {
     uint64_t main_loads = 0, preload_hits = 0, preload_waits = 0, preload_skipped = 0, preload_pressure = 0;
     uint64_t preload_queued = 0, preloaded = 0, preload_failed = 0, preload_wasted = 0, preload_cancelled = 0;
     uint64_t group_retries = 0, preload_retried = 0;  // groups tried again for pages past the headroom, pages queued so
+    // Groups the game's code named (preload_group): calls, ones for no group, the pages they queued (or moved up),
+    // pages resident or pending already, pages past the budget's headroom; and queued pages moved up.
+    uint64_t hints = 0, hints_unknown = 0, hint_queued = 0, hint_present = 0, hint_skipped = 0, preload_promoted = 0;
+    uint64_t hint_past_lead = 0;  // pages past the loader's memory one trigger may take
+    uint64_t hints_dropped = 0;   // requests dropped from a full request queue (request_preload)
+    uint64_t preload_adopted = 0; // pages being read or prepared that a newer trigger took over
+    uint64_t draw_promoted = 0;   // pages pending for a group named for later that a draw's group took over
     uint64_t preload_reclaimed = 0;  // pages cancelled while being read and claimed back by the draw that waited
     uint64_t pool_reuses = 0;        // the worker's reads into pooled buffers
     // The loader's heap bytes (texture_pack_preload.h): all its buffers, the ones being uploaded
@@ -235,7 +274,7 @@ struct Snapshot {
     // dropped and the reads in progress waited for to make room for them; and pooled buffers given
     // back for a fresh one of a page's size.
     size_t buffers_peak = 0;
-    uint64_t main_yields = 0, main_dropped = 0, main_drains = 0, pool_resized = 0;
+    uint64_t main_yields = 0, main_dropped = 0, main_drains = 0;
     // Time spent making texels (LZ4 decode, RGBA 4444 expansion), on the main thread and the worker.
     double main_decode_seconds = 0, worker_decode_seconds = 0;
     // Time spent opening pages' own files (none for pages in a container), on the main thread and the

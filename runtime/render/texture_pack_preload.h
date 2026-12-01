@@ -15,12 +15,14 @@
 // sees it even if the worker was preempted between the gate and the device, and waits for it: the
 // main read waits for at most that one call (a piece of kReadChunk bytes, an open or a close).
 //
-// Order. Each queued page carries the serial of the trigger that queued it (a group's first draw); a
-// newer trigger is likelier to be what the game draws next. Its pages go ahead of every older
-// trigger's in the queue (in the order given within one trigger), and when the memory held leaves no
-// room under the cap for its next page, the oldest pages prepared for an older trigger are dropped
-// for it. Pages of one trigger never push each other out: a group bigger than the cap waits for
-// draws to take its pages.
+// Order. Each queued page carries the serial of the trigger that queued it (a group's first draw, or a
+// group the game's code names); a newer trigger is likelier to be what the game draws next. Its pages
+// go ahead of every older trigger's in the queue (in the order given within one trigger), and when the
+// memory held leaves no room under the cap for its next page, pages prepared for older triggers are
+// dropped for it. Serials come in two bands (kUpperBand): what the game draws now (a draw's group, a
+// group named for now) above what it expects later (a group named for later). The lower band's prepared
+// pages are dropped first, then the oldest made. Pages of one trigger never push each other out: a
+// group bigger than the cap waits for draws to take its pages.
 //
 // Memory. The cap counts heap bytes: every buffer the preloader holds is charged at its capacity from
 // the moment it is allocated until it is freed. That covers the buffer being read (it is the texel
@@ -30,13 +32,13 @@
 // the pool: a few buffers kept for reuse, so a scene's burst of pages of the same sizes doesn't
 // allocate and free large blocks over and over (the Vita's C heap is 192 MiB, shared with the game).
 // Pooled buffers go first when room is needed, at budget pressure, and when unused for a while
-// (tick). A pooled buffer bigger than the page needs (up to twice) that leaves no room is given back
-// and the page's exact size tried instead, before any prepared page is dropped or the worker waits.
+// (tick). A pooled buffer is reused only for a page of its exact size, so a prepared page is charged
+// its texels' bytes, the measure a trigger's lead counts (texture_pack.cpp, preload_group).
 //
 // One budget for both threads' reads. A page the main thread reads itself (a miss) is charged to the
 // same cap from before its buffers are allocated until they are freed (begin_main_read,
 // end_main_read), and comes first: when what the preloader holds leaves no room for it, pooled
-// buffers go, then prepared pages, oldest first, then the read in progress is waited for and
+// buffers go, then prepared pages (the lower band's first, then the oldest), then the read in progress is waited for and
 // dropped if there is still no room. The worker starts no read that doesn't fit beside it. A main
 // read bigger than the cap goes ahead alone. So the loader's and the main thread's read buffers
 // together hold at most max(cap, the biggest main read: a page's texels and compressed bytes).
@@ -164,19 +166,35 @@ public:
     // prepared and pooled. Leases handed out stay valid. Safe to call twice.
     void stop();
 
+    // Serials at or above this are the upper band: what the game draws now (a draw's group, a group
+    // named for now). Below it, the lower band: groups named for later, read behind the upper band's and
+    // dropped first when room is short.
+    static constexpr uint64_t kUpperBand = uint64_t(1) << 62;
+
     // Queues a page: ahead of every page of an older trigger, behind those of its own and newer
     // ones. False if it is already queued, being read or prepared, its read takes more than the cap
     // (texels and compressed bytes), or the worker isn't running. Never allocates.
     bool enqueue(int page, uint64_t serial);
-    // Whether a page is queued, being read or prepared.
-    bool pending(int page) const;
+    enum class Enqueued {
+        No,        // not queued (as enqueue's false), or pending for this trigger or a newer one already
+        Queued,    // queued, as enqueue
+        Promoted,  // it was queued for an older trigger: moved up to this one's place
+        Adopted,   // it was being read or prepared for an older trigger: it is this one's now
+    };
+    // As enqueue; with `take_over`, a page pending for an older trigger becomes this one's: moved up in
+    // the queue, or (being read or prepared) given this serial, so it counts in this trigger's band
+    // (pending_pages) and is dropped no sooner than this trigger's own pages. Never allocates.
+    Enqueued claim(int page, uint64_t serial, bool take_over);
+    // Whether a page is queued, being read or prepared; `serial` gets its trigger's serial.
+    bool pending(int page, uint64_t* serial = nullptr) const;
     // Nothing queued and nothing being read.
     bool idle() const;
     // Something that budget pressure would cancel or free: queued, being read, prepared or pooled.
     bool has_work() const;
     // The pages queued, being read or prepared (for the budget's reservations), into `out`, which is
-    // cleared first. Reserve it to the pack's page count and this never allocates.
-    void pending_pages(std::vector<int>& out) const;
+    // cleared first; only those of triggers whose serial is at least `min_serial`. Reserve it to the
+    // pack's page count and this never allocates.
+    void pending_pages(std::vector<int>& out, uint64_t min_serial = 0) const;
 
     enum class Take {
         Prepared,  // `out` holds its checked texels
@@ -190,7 +208,7 @@ public:
 
     // The main thread is about to read page bytes itself: `bytes`, its texels and compressed bytes.
     // They are charged to the cap until end_main_read(), and the preloader makes room for them
-    // first: pooled buffers, then prepared pages (oldest first), then it waits for the read in
+    // first: pooled buffers, then prepared pages (the lower band's first, then the oldest), then it waits for the read in
     // progress and drops it if it must. Queued pages stay queued; the worker reads them once they
     // fit beside the main read. Never allocates. One main read at a time.
     void begin_main_read(size_t bytes);
@@ -217,6 +235,8 @@ public:
 
     struct Counters {
         uint64_t queued = 0;     // pages enqueued
+        uint64_t promoted = 0;   // queued pages moved up for a newer trigger (claim)
+        uint64_t adopted = 0;    // pages being read or prepared that a newer trigger took over (claim)
         uint64_t prepared = 0;   // read and checked by the worker
         uint64_t failed = 0;     // the worker's read, check or allocation failed (the main thread reads those itself)
         uint64_t taken = 0;      // handed to the main thread (Prepared or Waited)
@@ -244,7 +264,6 @@ public:
         uint64_t main_dropped = 0;       // prepared pages dropped for them (counted as wasted too)
         uint64_t main_drains = 0;        // reads in progress waited for
         double main_drain_seconds = 0;   // and the main thread's time waiting
-        uint64_t pool_resized = 0;       // pooled buffers given back for a fresh one of the page's size
         double worker_open_seconds = 0;  // of worker_seconds: opening pages' own files
         uint64_t worker_gated = 0;       // pieces of the worker's reads held back while the main thread read
         double worker_gated_seconds = 0; // and the time they waited (not in worker_seconds)
@@ -300,12 +319,14 @@ private:
     void drop(int page);               // a Ready page, as wasted; the lock is held
     void remove_ready(int page);       // from ready_; the lock is held
     // Makes room for a texel buffer of `need` bytes and a compressed one of `extra` bytes for a page
-    // of trigger `serial`: the texel buffer pooled if one is that big (taken into `reuse`), and room
-    // under the cap for the rest, beside a main-thread read: freeing the other pooled buffers, then
-    // the pooled buffer taken if a new one of `need` bytes would fit where it doesn't, then pages
-    // prepared for older triggers, oldest first. False (a pooled buffer still taken goes back) if
+    // of trigger `serial`: the texel buffer pooled if one is exactly that big (taken into `reuse`), and
+    // room under the cap for the rest, beside a main-thread read: freeing the other pooled buffers, then
+    // pages prepared for older triggers (first_to_drop). False (a pooled buffer still taken goes back) if
     // there isn't. The lock is held.
     bool room_for(size_t need, size_t extra, uint64_t serial, std::vector<uint8_t>& reuse, bool& reused);
+    // The prepared page to drop first among those of triggers below `below` (none claimed by a draw): the
+    // lower band's before the upper band's, then the oldest made; -1 if none. The lock is held.
+    int first_to_drop(uint64_t below) const;
     void returned(std::vector<uint8_t>&& buf, size_t charge);  // a lease's buffer, from Prepared::reset
 
     const PackFolder& folder_;

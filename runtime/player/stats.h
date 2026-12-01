@@ -55,6 +55,9 @@
 //                                       what tp_*_read_ms alone was before format 7
 //   tp_worker_gated_ms                  the worker's reads held back while the main thread read (not
 //                                       in tp_worker_ms)
+//   tp_hints, tp_preload_promoted       groups the game's code named (texture_pack::preload_group),
+//                                       and queued pages they moved up (their new pages are in
+//                                       tp_preload_queued)
 //   au_plays, au_clip_reads, au_opens, au_main_ms, au_start_ms, au_read_ms, au_open_ms, au_file_ms,
 //   au_worker_reads, au_worker_opens, au_worker_ms, au_starts, au_start_delay_ms, au_waiting
 //                                       audio (audio/audio.h, take_frame): the frame's play calls; the

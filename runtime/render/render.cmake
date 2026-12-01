@@ -79,6 +79,7 @@ target_sources(radical_runtime PRIVATE
   runtime/bindings/material.cpp
   runtime/bindings/shader.cpp
   runtime/bindings/gl.cpp
+  runtime/bindings/radical.cpp
 )
 set_source_files_properties(runtime/render/image.cpp PROPERTIES INCLUDE_DIRECTORIES "${stb_SOURCE_DIR};${wuffs_SOURCE_DIR}/release/c")
 # The batcher repeats the vertex program's world-position arithmetic exactly: no fused mul-adds.

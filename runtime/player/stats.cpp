@@ -45,7 +45,7 @@ const char* const kColumns[] = {"frame", "work_ms", "trim_ms", "draw_mesh", "dev
                                 "tp_preloaded", "tp_preload_wasted", "tp_preload_cancelled", "tp_worker_ms",
                                 "tp_prepared_mib", "tp_main_read_ms", "tp_main_hash_ms", "tp_main_decode_ms",
                                 "tp_worker_read_ms", "tp_worker_hash_ms", "tp_worker_decode_ms", "tp_main_open_ms",
-                                "tp_worker_open_ms", "tp_worker_gated_ms", "au_plays", "au_clip_reads", "au_opens",
+                                "tp_worker_open_ms", "tp_worker_gated_ms", "tp_hints", "tp_preload_promoted", "au_plays", "au_clip_reads", "au_opens",
                                 "au_main_ms", "au_start_ms", "au_read_ms", "au_open_ms", "au_file_ms",
                                 "au_worker_reads", "au_worker_opens", "au_worker_ms", "au_starts", "au_start_delay_ms",
                                 "au_waiting", "host_ms"};
@@ -314,6 +314,7 @@ void frame_end(int frame, double work_seconds) {
                              float(tp.worker_read_seconds * 1000), float(tp.worker_hash_seconds * 1000),
                              float(tp.worker_decode_seconds * 1000), float(tp.main_open_seconds * 1000),
                              float(tp.worker_open_seconds * 1000), float(tp.worker_gated_seconds * 1000),
+                             float(tp.hints), float(tp.preload_promoted),
                              float(au.plays), float(au.clip_reads), float(au.opens), float(au.main_seconds * 1000),
                              float(au.start_seconds * 1000), float(au.read_seconds * 1000),
                              float(au.open_seconds * 1000), float(au.file_seconds * 1000), float(au.worker_reads),

@@ -225,15 +225,40 @@ void Preloader::returned(std::vector<uint8_t>&& buf, size_t charge) {
     work_cv_.notify_one();  // room for the next one
 }
 
+namespace {
+
+// Which prepared page goes first when room is short: the lower band's (a group named for later) before the
+// upper band's (a draw's group, a group named for now), and within a band the oldest made. True if a goes before b.
+bool drops_before(uint64_t serial_a, uint64_t order_a, uint64_t serial_b, uint64_t order_b) {
+    const bool upper_a = serial_a >= Preloader::kUpperBand, upper_b = serial_b >= Preloader::kUpperBand;
+    if (upper_a != upper_b) return !upper_a;
+    return order_a < order_b;
+}
+
+}  // namespace
+
+int Preloader::first_to_drop(uint64_t below) const {
+    int best = -1;
+    for (int r : ready_) {
+        const Slot& s = slots_[size_t(r)];
+        if (r == claimed_ || s.serial >= below) continue;
+        if (best < 0 || drops_before(s.serial, s.order, slots_[size_t(best)].serial, slots_[size_t(best)].order)) best = r;
+    }
+    return best;
+}
+
 bool Preloader::room_for(size_t need, size_t extra, uint64_t serial, std::vector<uint8_t>& reuse, bool& reused) {
-    // A pooled buffer of about the texels' size: the smallest that holds them, and not more than
-    // twice it, so a big buffer isn't charged for a small page.
+    // A pooled buffer of exactly the texels' size. A prepared page is then charged its texels' bytes, as a
+    // trigger's lead counts it (texture_pack::preload_group): a bigger buffer (the pool used to lend one of up to
+    // twice the page's size) charged the excess too, and a group that fit its lead could stop the queue behind
+    // its own prepared pages, with no older trigger's page left to drop.
     reused = false;
     size_t best = pool_.size();
-    for (size_t k = 0; k < pool_.size(); k++) {
-        const size_t c = pool_[k].buf.capacity();
-        if (c >= need && c <= 2 * need && (best == pool_.size() || c < pool_[best].buf.capacity())) best = k;
-    }
+    for (size_t k = 0; k < pool_.size(); k++)
+        if (pool_[k].buf.capacity() == need) {
+            best = k;
+            break;
+        }
     uint64_t pooled_frame = 0;
     if (best < pool_.size()) {
         reuse = std::move(pool_[best].buf);
@@ -244,7 +269,7 @@ bool Preloader::room_for(size_t need, size_t extra, uint64_t serial, std::vector
     }
     // A pooled buffer is charged already; a new one, and the compressed bytes, aren't. A main-thread
     // read in progress is charged beside them (begin_main_read).
-    size_t more = (reused ? 0 : need) + extra;
+    const size_t more = (reused ? 0 : need) + extra;
     while (c_.held + main_held_ + more > cap_) {
         if (!pool_.empty()) {
             c_.held -= pool_.back().buf.capacity();
@@ -252,23 +277,9 @@ bool Preloader::room_for(size_t need, size_t extra, uint64_t serial, std::vector
             pool_.pop_back();
             continue;
         }
-        if (reused && reuse.capacity() > need && c_.held - reuse.capacity() + main_held_ + need + extra <= cap_) {
-            // The pooled buffer taken is bigger than the page (up to twice) and leaves no room, where a
-            // new one of the page's size would fit: it goes, before any page is dropped or the worker
-            // waits for room that a buffer of the right size doesn't need.
-            c_.held -= reuse.capacity();
-            release(reuse);
-            reused = false;
-            more = need + extra;
-            c_.pool_resized++;
-            continue;
-        }
-        int oldest = -1;
-        for (int r : ready_) {
-            const Slot& s = slots_[size_t(r)];
-            if (r != claimed_ && s.serial < serial && (oldest < 0 || s.order < slots_[size_t(oldest)].order)) oldest = r;
-        }
-        if (oldest < 0) {
+        // Pages prepared for older triggers: the lower band's first, then the oldest made.
+        const int victim = first_to_drop(serial);
+        if (victim < 0) {
             if (reused) {
                 // Back where it was: the pool had room for it a moment ago, so this doesn't allocate.
                 c_.pooled += reuse.capacity();
@@ -278,7 +289,7 @@ bool Preloader::room_for(size_t need, size_t extra, uint64_t serial, std::vector
             return false;
         }
         c_.replaced++;
-        drop(oldest);
+        drop(victim);
     }
     if (reused) c_.pool_reuses++;
     return true;
@@ -300,12 +311,10 @@ void Preloader::begin_main_read(size_t bytes) {
             yielded = true;
             continue;
         }
-        int oldest = -1;
-        for (int r : ready_)
-            if (r != claimed_ && (oldest < 0 || slots_[size_t(r)].order < slots_[size_t(oldest)].order)) oldest = r;
-        if (oldest >= 0) {
+        const int victim = first_to_drop(UINT64_MAX);  // the lower band's first, then the oldest made
+        if (victim >= 0) {
             c_.main_dropped++;
-            drop(oldest);
+            drop(victim);
             yielded = true;
             continue;
         }
@@ -392,29 +401,50 @@ void Preloader::Gate::leave() const {
     p.io_cv_.notify_all();
 }
 
-bool Preloader::enqueue(int page, uint64_t serial) {
-    if (page < 0 || size_t(page) >= slots_.size()) return false;
+bool Preloader::enqueue(int page, uint64_t serial) { return claim(page, serial, false) == Enqueued::Queued; }
+
+Preloader::Enqueued Preloader::claim(int page, uint64_t serial, bool take_over) {
+    if (page < 0 || size_t(page) >= slots_.size()) return Enqueued::No;
     Slot& s = slots_[size_t(page)];
-    if (s.page.texel_bytes() + s.page.packed_bytes() > cap_ || s.page.bytes == 0) return false;
+    if (s.page.texel_bytes() + s.page.packed_bytes() > cap_ || s.page.bytes == 0) return Enqueued::No;
+    Enqueued result = Enqueued::Queued;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (stop_ || !started_ || s.state != State::Idle) return false;
+        if (stop_ || !started_) return Enqueued::No;
+        if (s.state != State::Idle) {
+            if (!take_over || s.serial >= serial) return Enqueued::No;
+            if (s.state != State::Queued) {
+                // Being read or prepared for an older trigger: it is this one's now, so it is dropped no sooner than this
+                // trigger's own pages (room_for, begin_main_read) and counted in its band (pending_pages).
+                s.serial = serial;
+                c_.adopted++;
+                return Enqueued::Adopted;
+            }
+            // Queued for an older trigger: moved up to this one's place (removed first, so the queue still holds each
+            // page once and never grows).
+            queue_.erase(std::find(queue_.begin(), queue_.end(), page));
+            c_.promoted++;
+            result = Enqueued::Promoted;
+        } else {
+            c_.queued++;
+        }
         // Behind its own trigger's and newer ones, ahead of older ones. Each page is in the queue at
         // most once, so it never outgrows the capacity reserved for every page.
         auto at = std::find_if(queue_.begin(), queue_.end(), [&](int q) { return slots_[size_t(q)].serial < serial; });
         queue_.insert(at, page);
         s.state = State::Queued;
         s.serial = serial;
-        c_.queued++;
     }
     work_cv_.notify_one();
-    return true;
+    return result;
 }
 
-bool Preloader::pending(int page) const {
+bool Preloader::pending(int page, uint64_t* serial) const {
     if (page < 0 || size_t(page) >= slots_.size()) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    return slots_[size_t(page)].state != State::Idle;
+    const Slot& s = slots_[size_t(page)];
+    if (serial) *serial = s.serial;
+    return s.state != State::Idle;
 }
 
 bool Preloader::idle() const {
@@ -427,12 +457,14 @@ bool Preloader::has_work() const {
     return !queue_.empty() || working_ >= 0 || !ready_.empty() || !pool_.empty();
 }
 
-void Preloader::pending_pages(std::vector<int>& out) const {
+void Preloader::pending_pages(std::vector<int>& out, uint64_t min_serial) const {
     out.clear();
     std::lock_guard<std::mutex> lk(mu_);
-    out.insert(out.end(), ready_.begin(), ready_.end());
-    if (working_ >= 0) out.push_back(working_);
-    out.insert(out.end(), queue_.begin(), queue_.end());
+    for (int r : ready_)
+        if (slots_[size_t(r)].serial >= min_serial) out.push_back(r);
+    if (working_ >= 0 && slots_[size_t(working_)].serial >= min_serial) out.push_back(working_);
+    for (int q : queue_)
+        if (slots_[size_t(q)].serial >= min_serial) out.push_back(q);
 }
 
 Preloader::Take Preloader::take(int page, Prepared& out, double* waited_seconds) {

@@ -305,31 +305,54 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
             if (out.index_entries > kMaxIndexEntries) return fail(why, fat + ": the frame index would be too big (entries)");
         }
     }
-    // The smallest group record is 2 + 1 + 4 + 2 bytes.
-    if (ngroups > r.left() / 9) return fail(why, std::to_string(ngroups) + " groups don't fit the file");
+    // The smallest group record is 2 + 1 + 4 + 2 bytes (format 8: and 4 of flags).
+    const bool group_flags = version >= 8;
+    if (ngroups > r.left() / (group_flags ? 13 : 9)) return fail(why, std::to_string(ngroups) + " groups don't fit the file");
     out.groups.resize(ngroups);
     uint64_t group_entries = 0;
+    // Format 8: a named group's pages may come in any order (its read order), each once; `seen` marks
+    // the group's pages (by the group's index + 1), allocated once a named group is met.
+    std::vector<uint32_t> seen;
     for (uint32_t i = 0; i < ngroups; i++) {
         ManifestGroup& gr = out.groups[i];
         const std::string at = "group " + std::to_string(i);
         if (!r.name(r.u16(), gr.name)) return fail(why, at + ": bad name length");
         if (!valid_group_name(gr.name)) return fail(why, at + ": bad name");
+        gr.flags = group_flags ? r.u32() : 0;
         const uint32_t n = r.u32();
         if (r.bad) return fail(why, "truncated group records");
+        if (gr.flags & ~uint32_t(kGroupNamed)) return fail(why, at + ": unknown flags");
         if (n == 0) return fail(why, at + ": no pages");
         if (n > npages) return fail(why, at + ": " + std::to_string(n) + " pages, more than the pack's");
         group_entries += n;
         if (group_entries > kMaxGroupEntries) return fail(why, at + ": more than " + std::to_string(kMaxGroupEntries) + " group entries in all");
         if (n > r.left() / 2) return fail(why, at + ": " + std::to_string(n) + " pages don't fit the file");
+        const bool any_order = gr.named();
+        if (any_order && seen.empty()) seen.assign(npages, 0);
         gr.pages.resize(n);
         for (uint32_t k = 0; k < n; k++) {
             gr.pages[k] = r.u16();
             if (gr.pages[k] >= npages) return fail(why, at + ": no page " + std::to_string(gr.pages[k]));
-            if (k > 0 && gr.pages[k] <= gr.pages[k - 1]) return fail(why, at + ": pages not strictly increasing");
+            if (any_order) {
+                if (seen[gr.pages[k]] == i + 1) return fail(why, at + ": page " + std::to_string(gr.pages[k]) + " twice");
+                seen[gr.pages[k]] = i + 1;
+            } else if (k > 0 && gr.pages[k] <= gr.pages[k - 1]) {
+                return fail(why, at + ": pages not strictly increasing");
+            }
         }
     }
     if (r.bad) return fail(why, "truncated");
     if (r.pos != size) return fail(why, std::to_string(size - r.pos) + " bytes after the last record");
+    // Format 8 names groups for the game's code to read ahead (texture_pack::preload_group): one name, one group.
+    if (group_flags && ngroups > 1) {
+        std::vector<uint32_t> by_name(ngroups);
+        for (uint32_t i = 0; i < ngroups; i++) by_name[i] = i;
+        std::sort(by_name.begin(), by_name.end(), [&](uint32_t a, uint32_t b) { return out.groups[a].name < out.groups[b].name; });
+        for (uint32_t i = 1; i < ngroups; i++)
+            if (out.groups[by_name[i - 1]].name == out.groups[by_name[i]].name)
+                return fail(why, "group " + std::to_string(std::max(by_name[i - 1], by_name[i])) + ": the same name as group " +
+                                     std::to_string(std::min(by_name[i - 1], by_name[i])));
+    }
     // Two sources with one digest would make LoadImage's match ambiguous: refused for the SHA-256, and
     // from format 6 for the XXH3-128 that LoadImage matches by.
     std::vector<uint32_t> order(nsources);

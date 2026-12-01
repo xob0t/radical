@@ -2,12 +2,14 @@
 #include "render/texture_pack.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <mutex>
 #include <new>
 #include <thread>
 #include <unordered_map>
@@ -96,6 +98,12 @@ struct Stats {
     double main_load_seconds = 0;
     uint64_t groups_scheduled = 0, preload_skipped = 0;  // pages not queued: past the budget's headroom
     uint64_t group_retries = 0, preload_retried = 0;     // groups tried again for those, and pages that then went
+    // Groups the game's code named (preload_group): calls, names no group has, the pages they queued or moved up,
+    // the pages already resident or pending, and the pages past the budget's headroom.
+    uint64_t hints = 0, hints_unknown = 0, hint_queued = 0, hint_present = 0, hint_skipped = 0;
+    uint64_t hint_past_lead = 0;  // pages past the loader's memory a trigger may take (preload_group)
+    uint64_t hints_dropped = 0;   // requests dropped from a full request queue (request_preload)
+    uint64_t draw_promoted = 0;   // pages pending for a group named for later that a draw's group took over
     uint64_t pressure = 0;  // budget pressure that cancelled the queue and dropped what was prepared
     size_t peak = 0;        // resident + in flight
     size_t worst_over = 0;  // the most that was over the budget
@@ -120,7 +128,8 @@ struct State {
     size_t preload_cap = 0;
     bool preload_yield = true;  // the worker gives way to the main thread's reads (Preloader::set_yield)
     std::vector<Group> groups;
-    std::vector<std::vector<uint32_t>> groups_of_page;
+    std::vector<std::vector<uint32_t>> groups_of_page;  // the draw groups each page is in (not named groups)
+    std::unordered_map<std::string, uint32_t> group_index;  // a group's name -> its index (the first of a name)
     Preloader::Counters preload_base;  // the preloader's counters at the last take_frame()
     uint64_t trigger_serial = 0;       // groups queued so far: a newer group's pages go first
     std::vector<int> pending_scratch;  // pending_pages()'s list, reserved for every page at open
@@ -149,6 +158,26 @@ struct State {
     int loading = -1;    // the page acquire() is loading
 };
 State g;
+
+// Groups the game's code names (request_preload), from any thread: kept here, under their own lock, until
+// the main thread applies them (apply_requests) at its next draw from the pack or frame's end. Nothing
+// else of the pack is touched off the main thread: the lookup of a name reads g.group_index, which only
+// open() and close() change, and they do it while `open` is false.
+struct Requests {
+    struct Request {
+        uint32_t group = 0;
+        PreloadPriority priority = PreloadPriority::kLater;
+    };
+    static constexpr size_t kMax = 64;  // a frame's names; more are dropped, and counted
+    std::mutex mu;
+    bool open = false;  // a pack is open, with g.group_index and g.preloader as open() made them
+    Request queue[kMax];
+    size_t count = 0;
+    uint64_t unknown = 0, dropped = 0;  // since the main thread last took them into g.stats
+    uint64_t warned = 0;                // names no group has, said in the log (the first 8 of the pack's)
+    std::atomic<bool> waiting{false};   // count > 0: checked at every draw without the lock
+};
+Requests g_requests;
 
 double now_seconds() {
     using namespace std::chrono;
@@ -612,8 +641,12 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
     }
     g.groups.resize(g.manifest.groups.size());
     g.groups_of_page.assign(g.pages.size(), {});
+    g.group_index.reserve(g.groups.size());
     for (size_t k = 0; k < g.groups.size(); k++) {
         g.groups[k].m = &g.manifest.groups[k];
+        g.group_index.emplace(g.manifest.groups[k].name, uint32_t(k));
+        // A named group is read ahead only when the game's code names it (preload_group), never at a draw.
+        if (g.manifest.groups[k].named()) continue;
         for (uint16_t p : g.manifest.groups[k].pages) g.groups_of_page[p].push_back(uint32_t(k));
     }
     g.reads.resize(g.pages.size());
@@ -666,6 +699,14 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
     }
     g.drawn_in_window.assign(g.pages.size(), 0);
     g.active = true;
+    {
+        // From here the game's code may name groups from any thread (request_preload).
+        std::lock_guard<std::mutex> lk(g_requests.mu);
+        g_requests.open = true;
+        g_requests.count = 0;
+        g_requests.unknown = g_requests.dropped = g_requests.warned = 0;
+        g_requests.waiting.store(false);
+    }
     gfx::set_reclaim_handler(reclaim);
     size_t total = 0, stored = 0, lz4 = 0;
     for (const Page& p : g.pages) {
@@ -702,6 +743,13 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
 }
 
 void close() {
+    {
+        // No request looks at the pack from here, and none waiting is applied.
+        std::lock_guard<std::mutex> lk(g_requests.mu);
+        g_requests.open = false;
+        g_requests.count = 0;
+        g_requests.waiting.store(false);
+    }
     if (g.active) gfx::set_reclaim_handler(nullptr);
     for (BytesHint& h : g_hints) h = BytesHint();
     // The worker reads through the pack's folder: it stops before anything else goes.
@@ -1082,15 +1130,24 @@ void forget_mesh(const Mesh* m) {
 
 namespace {
 
+// Triggers' serials (Preloader::enqueue: a higher serial is read first, and its pages drop a lower
+// one's prepared pages when room is short). A draw's group and a group named for now are in the upper
+// band, newest first; a group named for later (PreloadPriority::kLater) is in the lower band, behind
+// every one of them, newest first among themselves.
+constexpr uint64_t kSerialNow = Preloader::kUpperBand;
+
 // The budget's headroom for reading ahead while page i is drawn: the budget, less what is resident
 // and in flight, less page i (about to load, if it isn't resident), less the pages already queued,
 // being read or prepared. Each page counts once: page i is left out of the pending ones, and so is a
-// pending page that is resident.
-size_t preload_headroom(int i) {
+// pending page that is resident. i < 0: no page is being drawn (preload_group). Pages pending for a
+// group named for later (the lower band of serials) aren't counted for a trigger of the upper band
+// (min_serial): they are guesses the loader drops first, and counting them kept a scene named for now
+// from being read (T2D's briefing named its level for later, and the tutorial after it found no headroom).
+size_t preload_headroom(int i, uint64_t min_serial) {
     if (g.budget == kNoBudget) return SIZE_MAX;
-    const Page& pi = g.pages[size_t(i)];
-    size_t held = g.resident + in_flight_bytes() + (pi.tex ? 0 : page_bytes(pi));
-    g.preloader->pending_pages(g.pending_scratch);
+    size_t held = g.resident + in_flight_bytes();
+    if (i >= 0 && !g.pages[size_t(i)].tex) held += page_bytes(g.pages[size_t(i)]);
+    g.preloader->pending_pages(g.pending_scratch, min_serial);
     for (int q : g.pending_scratch)
         if (q != i && !g.pages[size_t(q)].tex) held += page_bytes(g.pages[size_t(q)]);
     return held >= g.budget ? 0 : g.budget - held;
@@ -1109,7 +1166,7 @@ void schedule_groups(int i) {
         const bool fresh = gr.scheduled != gr.generation;
         if (!fresh && !(gr.incomplete && gr.tried_epoch != g.epoch)) continue;
         gr.tried_epoch = g.epoch;
-        size_t headroom = preload_headroom(i);
+        size_t headroom = preload_headroom(i, kSerialNow);
         if (!fresh && headroom < gr.smallest_skipped) continue;  // nothing more fits yet
         if (fresh) {
             gr.scheduled = gr.generation;
@@ -1117,28 +1174,191 @@ void schedule_groups(int i) {
         } else {
             g.stats.group_retries++;
         }
-        const uint64_t serial = ++g.trigger_serial;
+        const uint64_t serial = kSerialNow + ++g.trigger_serial;
         bool skipped = false;
         size_t smallest = SIZE_MAX;
         for (uint16_t q : gr.m->pages) {
             const Page& p = g.pages[q];
             if (int(q) == i || p.tex || p.bad || p.no_memory == g.epoch) continue;
+            uint64_t was = 0;
+            const bool pending = g.preloader->pending(q, &was);
+            if (pending && was >= kSerialNow) continue;  // pending for another draw or a name for now: counted already
+            // Not pending, or pending for a group named for later, which this headroom doesn't count: this draw's group
+            // takes it over (moved up from the lower band, read before those guesses and dropped after them), charged
+            // to the headroom as a new page is.
             const size_t need = page_bytes(p);
             if (need > headroom) {
-                if (g.preloader->pending(q)) continue;  // queued for another group: counted already
                 skipped = true;
                 smallest = std::min(smallest, need);
                 if (fresh) g.stats.preload_skipped++;
                 continue;
             }
-            if (g.preloader->enqueue(q, serial)) {
-                if (headroom != SIZE_MAX) headroom -= need;
-                if (!fresh) g.stats.preload_retried++;
-            }
+            const Preloader::Enqueued e = g.preloader->claim(q, serial, true);
+            if (e == Preloader::Enqueued::No) continue;
+            if (headroom != SIZE_MAX) headroom -= need;
+            if (pending) g.stats.draw_promoted++;
+            if (!fresh) g.stats.preload_retried++;
         }
         gr.incomplete = skipped;
         gr.smallest_skipped = skipped ? smallest : 0;
     }
+}
+
+}  // namespace
+
+namespace {
+
+// preload_group for the group at `index` (its name for the trace).
+int apply_group(uint32_t index, PreloadPriority priority, const std::string& name) {
+    g.stats.hints++;
+    if (!g.preloader) return 0;
+    const Group& gr = g.groups[index];
+    const bool now = priority == PreloadPriority::kNow;
+    const uint64_t serial = (now ? kSerialNow : 0) + ++g.trigger_serial;
+    size_t headroom = preload_headroom(-1, now ? kSerialNow : 0);
+    // The lead: what this trigger may hold of the loader's memory, its pages counted as the loader charges them
+    // (texels and compressed bytes), whether they are queued now or were pending already and are now this trigger's.
+    // Within it, the loader can always make room for the group's next page by dropping older triggers' pages: its
+    // own pages never push each other out, so a group bigger than the cap would stop the queue at its first page
+    // that doesn't fit, behind pages prepared for it that the scene may draw much later. A group named for later
+    // takes half, so a scene named for now still finds room beside it.
+    const size_t lead = now ? g.preload_cap : g.preload_cap / 2;
+    size_t led = 0;
+    int queued = 0, present = 0, skipped = 0, past_lead = 0;
+    size_t bytes = 0;
+    // In the group's order: a port lists first the pages the scene draws first.
+    for (uint16_t q : gr.m->pages) {
+        const Page& p = g.pages[q];
+        if (p.tex || p.bad || p.no_memory == g.epoch) {
+            present += p.tex != nullptr;
+            continue;
+        }
+        const size_t charge = g.reads[q].texel_bytes() + g.reads[q].packed_bytes();
+        if (led + charge > lead) {
+            past_lead++;  // a later, smaller page may still fit
+            continue;
+        }
+        uint64_t was = 0;
+        const bool pending = g.preloader->pending(q, &was);
+        if (pending && was >= serial) {
+            // Pending for a newer trigger (in the lower band: a newer name for later; in the upper: a newer draw or name
+            // for now) or for this one: counted already, and not this trigger's to move.
+            led += charge;
+            present++;
+            continue;
+        }
+        // The headroom counts the pending pages of this trigger's band and above. A page pending for a lower band (a
+        // name for later, taken over by a name for now) isn't in it: charged now, as a new page is. Without the
+        // charge, a page named for later and then for now with another page of the headroom's size reserved both.
+        const bool counted = pending && (!now || was >= kSerialNow);
+        const size_t need = page_bytes(p);
+        if (!counted && need > headroom) {
+            skipped++;
+            continue;
+        }
+        const Preloader::Enqueued e = g.preloader->claim(q, serial, true);
+        if (e == Preloader::Enqueued::No) {
+            present += pending;
+            continue;
+        }
+        led += charge;
+        // Queued or moved up in the queue; one being read or prepared is this trigger's now, but not queued.
+        if (e == Preloader::Enqueued::Adopted) present++;
+        else queued++;
+        if (!counted) {
+            if (!pending) bytes += need;
+            if (headroom != SIZE_MAX) headroom -= need;
+        }
+    }
+    g.stats.hint_queued += uint64_t(queued);
+    g.stats.hint_present += uint64_t(present);
+    g.stats.hint_skipped += uint64_t(skipped);
+    g.stats.hint_past_lead += uint64_t(past_lead);
+    if (g.trace)
+        RLOG("texture-pack", "trace: frame %llu preload %s (%s): %d pages queued (%s new), %d resident or pending, %d past "
+             "the budget's headroom, %d past the lead (%s of %s)", (unsigned long long)g.epoch, name.c_str(),
+             now ? "now" : "later", queued, size_str(double(bytes)).c_str(), present, skipped, past_lead,
+             size_str(double(led)).c_str(), size_str(double(lead)).c_str());
+    return queued;
+}
+
+}  // namespace
+
+int preload_group(const std::string& name, PreloadPriority priority) {
+    if (!g.active) return -1;
+    auto it = g.group_index.find(name);
+    if (it == g.group_index.end()) {
+        if (++g.stats.hints_unknown <= 8)
+            RWARN("texture-pack", "preload: the pack has no group \"%s\"%s", name.c_str(),
+                  g.stats.hints_unknown == 8 ? " (said for the first 8)" : "");
+        return -1;
+    }
+    return apply_group(it->second, priority, name);
+}
+
+namespace {
+
+// request_preload for the group at `index`; g_requests.mu is held.
+int keep_request(uint32_t index, PreloadPriority priority) {
+    Requests& r = g_requests;
+    if (!g.preloader) return 0;
+    // The same group already waiting: once, at the sooner of the two priorities.
+    for (size_t k = 0; k < r.count; k++)
+        if (r.queue[k].group == index) {
+            if (priority == PreloadPriority::kNow) r.queue[k].priority = priority;
+            return 1;
+        }
+    if (r.count == Requests::kMax) {
+        r.dropped++;
+        r.waiting.store(true, std::memory_order_release);
+        return 0;
+    }
+    r.queue[r.count].group = index;
+    r.queue[r.count].priority = priority;
+    r.count++;
+    r.waiting.store(true, std::memory_order_release);
+    return 1;
+}
+
+}  // namespace
+
+int request_preload(const std::string& name, PreloadPriority priority) {
+    uint64_t warn = 0;  // the name no group has is said after the lock is let go
+    {
+        std::lock_guard<std::mutex> lk(g_requests.mu);
+        Requests& r = g_requests;
+        if (!r.open) return -1;
+        // g.group_index and g.preloader stay as open() made them while `open` is true (close() clears it first).
+        auto it = g.group_index.find(name);
+        if (it != g.group_index.end()) return keep_request(it->second, priority);
+        r.unknown++;
+        r.waiting.store(true, std::memory_order_release);  // counted into g.stats when the main thread applies requests
+        warn = ++r.warned;
+    }
+    if (warn <= 8)
+        RWARN("texture-pack", "preload: the pack has no group \"%s\"%s", name.c_str(), warn == 8 ? " (said for the first 8)" : "");
+    return -1;
+}
+
+namespace {
+
+// The requests waiting (request_preload), applied on the main thread in the order they came.
+void apply_requests() {
+    if (!g_requests.waiting.load(std::memory_order_acquire)) return;
+    Requests::Request taken[Requests::kMax];
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_requests.mu);
+        n = g_requests.count;
+        std::copy(g_requests.queue, g_requests.queue + n, taken);
+        g_requests.count = 0;
+        g_requests.waiting.store(false, std::memory_order_relaxed);
+        g.stats.hints_unknown += g_requests.unknown;
+        g.stats.hints_dropped += g_requests.dropped;
+        g_requests.unknown = g_requests.dropped = 0;
+    }
+    // In the order they came: a later request's serial is newer.
+    for (size_t k = 0; k < n && g.active; k++) apply_group(taken[k].group, taken[k].priority, g.manifest.groups[taken[k].group].name);
 }
 
 }  // namespace
@@ -1156,7 +1376,9 @@ gfx::Texture* acquire(int i, Acquire* result) {
         p.drawn_epoch = g.epoch;
         g.frame_drawn++;
     }
-    // Before this page's own load, so the worker starts on the others while it loads.
+    // Names the game's code gave since the last draw, then this page's groups: before this page's own load, so
+    // the worker starts on the others while it loads.
+    apply_requests();
     schedule_groups(i);
     if (p.tex) {
         p.pins++;
@@ -1370,6 +1592,7 @@ void release(int i) {
 
 void trim() {
     if (!g.active) return;
+    apply_requests();  // names given after the frame's last draw
     g.epoch++;
     for (Source& s : g.sources) free_fallback(s);
     if (g.preloader) g.preloader->tick(g.epoch, kPreloadStaleFrames, kPreloadPoolFrames);
@@ -1436,6 +1659,7 @@ FrameFigures take_frame() {
         const Preloader::Counters c = g.preloader->counters();
         const Preloader::Counters& pb = g.preload_base;
         f.preload_queued = uint32_t(c.queued - pb.queued);
+        f.preload_promoted = uint32_t(c.promoted - pb.promoted);
         f.preloaded = uint32_t(c.prepared - pb.prepared);
         f.preload_wasted = uint32_t(c.wasted - pb.wasted);
         f.preload_cancelled = uint32_t(c.cancelled - pb.cancelled + c.taken_over - pb.taken_over);
@@ -1449,6 +1673,7 @@ FrameFigures take_frame() {
         f.prepared_bytes = c.held;
         g.preload_base = c;
     }
+    f.hints = uint32_t(s.hints + s.hints_unknown - b.hints - b.hints_unknown);
     g.frame_base = g.stats;
     g.frame_drawn = 0;
     return f;
@@ -1478,6 +1703,14 @@ Snapshot snapshot() {
     s.preload_pressure = g.stats.pressure;
     s.group_retries = g.stats.group_retries;
     s.preload_retried = g.stats.preload_retried;
+    s.hints = g.stats.hints;
+    s.hints_unknown = g.stats.hints_unknown;
+    s.hint_queued = g.stats.hint_queued;
+    s.hint_present = g.stats.hint_present;
+    s.hint_skipped = g.stats.hint_skipped;
+    s.hint_past_lead = g.stats.hint_past_lead;
+    s.hints_dropped = g.stats.hints_dropped;
+    s.draw_promoted = g.stats.draw_promoted;
     s.main_buffers_peak = g.stats.main_buffers_peak;
     s.main_decode_seconds = g.stats.decode_seconds;
     s.main_open_seconds = g.stats.open_seconds;
@@ -1490,6 +1723,7 @@ Snapshot snapshot() {
     if (g.preloader) {
         const Preloader::Counters c = g.preloader->counters();
         s.preload_queued = c.queued;
+        s.preload_promoted = c.promoted;
         s.preloaded = c.prepared;
         s.preload_failed = c.failed;
         s.preload_wasted = c.wasted;
@@ -1509,7 +1743,7 @@ Snapshot snapshot() {
         s.main_yields = c.main_yields;
         s.main_dropped = c.main_dropped;
         s.main_drains = c.main_drains;
-        s.pool_resized = c.pool_resized;
+        s.preload_adopted = c.adopted;
     }
     for (const Page& p : g.pages) {
         s.pinned += p.pins > 0;
@@ -1597,7 +1831,7 @@ void log_run_end() {
              "while the main thread read), %llu "
              "failed there, %llu wasted (%s, prepared and not drawn), %llu cancelled or taken over, %llu claimed back by a "
              "draw after a cancel; %llu not queued for the budget's headroom, %llu queued by %llu retries; %llu cancels by "
-             "budget pressure; %llu reads into pooled buffers (%llu pooled buffers too big for the room given back); at "
+             "budget pressure; %llu reads into pooled buffers; at "
              "most %s held (cap %s); main-thread reads in the same cap: %llu, %llu of them made room (%llu prepared "
              "pages dropped, %llu reads waited for, %.0f ms), at most %s held with the loader's; %llu main reads waited "
              "%.1f ms for a call the worker had in flight",
@@ -1610,10 +1844,21 @@ void log_run_end() {
              (unsigned long long)(c.cancelled + c.taken_over), (unsigned long long)c.reclaimed,
              (unsigned long long)g.stats.preload_skipped, (unsigned long long)g.stats.preload_retried,
              (unsigned long long)g.stats.group_retries, (unsigned long long)g.stats.pressure,
-             (unsigned long long)c.pool_reuses, (unsigned long long)c.pool_resized, size_str(double(c.peak_held)).c_str(),
+             (unsigned long long)c.pool_reuses, size_str(double(c.peak_held)).c_str(),
              size_str(double(g.preload_cap)).c_str(), (unsigned long long)c.main_reads, (unsigned long long)c.main_yields,
              (unsigned long long)c.main_dropped, (unsigned long long)c.main_drains, c.main_drain_seconds * 1000,
              size_str(double(c.peak_with_main)).c_str(), (unsigned long long)c.main_io_waited, c.main_io_wait_seconds * 1000);
+        size_t named = 0;
+        for (const ManifestGroup& mg : g.manifest.groups) named += mg.named();
+        RLOG("texture-pack",
+             "groups named by the game's code: %llu calls (%llu for no group of the pack, %llu dropped from a full request "
+             "queue; %d named groups), %llu pages queued, %llu resident or pending already, %llu past the budget's headroom, "
+             "%llu past the lead; pending pages taken over by a newer trigger: %llu moved up in the queue (%llu by a draw's "
+             "group), %llu being read or prepared", (unsigned long long)(g.stats.hints + g.stats.hints_unknown),
+             (unsigned long long)g.stats.hints_unknown, (unsigned long long)g.stats.hints_dropped, int(named),
+             (unsigned long long)g.stats.hint_queued, (unsigned long long)g.stats.hint_present,
+             (unsigned long long)g.stats.hint_skipped, (unsigned long long)g.stats.hint_past_lead, (unsigned long long)c.promoted,
+             (unsigned long long)g.stats.draw_promoted, (unsigned long long)c.adopted);
     }
 }
 
