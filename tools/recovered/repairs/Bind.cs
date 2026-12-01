@@ -33,7 +33,7 @@ static class Bind
     public static int Run(string dll, string assembly, string dir, params string[] searchDirs)
     {
         // The named assembly comes from <dir> only (the dll's own folder may hold another one of that name); the
-        // rest from the dll's folder, then any fallback --search directories (rewind/assemblies, Unity managed).
+        // rest from the dll's folder, then any fallback --search directories (Unity managed/BCL, then rewind/assemblies).
         var resolver = new PinnedResolver(assembly, Path.Combine(Path.GetFullPath(dir), assembly + ".dll"));
         var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string dllDir = Path.GetDirectoryName(Path.GetFullPath(dll));
@@ -697,6 +697,7 @@ static class Bind
     sealed class PinnedResolver : DefaultAssemblyResolver
     {
         readonly string name;
+        readonly Dictionary<string, AssemblyDefinition> cache = new Dictionary<string, AssemblyDefinition>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public readonly AssemblyDefinition Pinned;
 
@@ -709,12 +710,15 @@ static class Bind
 
         public override AssemblyDefinition Resolve(AssemblyNameReference reference)
         {
-            return Resolve(reference, new ReaderParameters { AssemblyResolver = this, InMemory = true });
+            return Resolve(reference, null);
         }
 
         public override AssemblyDefinition Resolve(AssemblyNameReference reference, ReaderParameters parameters)
         {
+            if (reference == null) throw new ArgumentNullException("reference");
             if (string.Equals(reference.Name, name, StringComparison.OrdinalIgnoreCase)) return Pinned;
+            AssemblyDefinition cached;
+            if (cache.TryGetValue(reference.FullName, out cached)) return cached;
             if (missing.Contains(reference.FullName)) throw new AssemblyResolutionException(reference);
             if (parameters == null) parameters = new ReaderParameters { AssemblyResolver = this, InMemory = true };
             else
@@ -724,13 +728,26 @@ static class Bind
             }
             try
             {
-                return base.Resolve(reference, parameters);
+                AssemblyDefinition asm = base.Resolve(reference, parameters);
+                cache[reference.FullName] = asm;
+                return asm;
             }
             catch (AssemblyResolutionException)
             {
                 missing.Add(reference.FullName);
                 throw;
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                foreach (AssemblyDefinition asm in cache.Values) asm.Dispose();
+                cache.Clear();
+                if (Pinned != null) Pinned.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 }

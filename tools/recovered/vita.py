@@ -32,18 +32,23 @@ for gdb. Nothing from Sony's SDK is used.
 """
 
 import argparse
+import base64
 import hashlib
 import io
 import json
 import os
+import queue
 import re
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -102,9 +107,13 @@ SSH_OPTS = (
     "-o", "ServerAliveCountMax=3",
 )
 SSH_SHORT_TIMEOUT = 60
+SSH_ORPHAN_TIMEOUT = 300
+SSH_TRANSFER_FLOOR = 120
+SSH_TRANSFER_RATE = 64 * 1024  # conservative 64 KiB/s
 SSH_TRANSFER_TIMEOUT = 600
 SSH_CLEANUP_TIMEOUT = 30
-SSH_BUILD_TIMEOUT = None
+SSH_BUILD_REMOTE_TIMEOUT = 7200  # 2h remote limit around docker run
+SSH_BUILD_TIMEOUT = SSH_BUILD_REMOTE_TIMEOUT + 120  # matching local deadline with grace
 ARTIFACT_SHA_PREFIX = "RADICAL_ARTIFACT_SHA256 "
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 ARTIFACTS = (
@@ -124,20 +133,95 @@ def log(msg):
     print(msg, flush=True)
 
 
-def _run_remote(cmd, desc, stdin=None, capture=True, timeout=SSH_SHORT_TIMEOUT):
-    kw = {"timeout": timeout}
-    if stdin is None:
-        kw["stdin"] = subprocess.DEVNULL
+def transfer_timeout(nbytes):
+    """Transfer deadline in seconds: a floor plus payload size at a conservative 64 KiB/s rate."""
+    return max(SSH_TRANSFER_FLOOR, int(SSH_TRANSFER_FLOOR + max(0, int(nbytes)) / SSH_TRANSFER_RATE))
+
+
+def _kill_tree(proc):
+    """Terminates proc and all of its descendants so grandchildren (such as ssh.exe spawned by scp.exe on Windows)
+    cannot outlive a timeout or keep handles open."""
+    if proc is None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     else:
-        kw["input"] = stdin
-    if capture == "stdout":
-        kw["stdout"] = subprocess.PIPE
-    elif capture:
-        kw["capture_output"] = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
     try:
-        return subprocess.run(cmd, **kw)
-    except subprocess.TimeoutExpired:
-        raise Failed(f"{desc}: timed out after {timeout} s")
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run_remote(cmd, desc, stdin=None, capture=True, timeout=SSH_SHORT_TIMEOUT):
+    """Runs a remote helper command (ssh/scp) with temp-file output capture (never blocking on pipe closure when a
+    grandchild holds a pipe open) and full process-tree termination on timeout or interruption."""
+    stdin_f = None
+    stdout_f = None
+    stderr_f = None
+    try:
+        popen_kw = {}
+        if stdin is None:
+            popen_kw["stdin"] = subprocess.DEVNULL
+        else:
+            stdin_f = tempfile.TemporaryFile()
+            stdin_f.write(stdin.encode("utf-8") if isinstance(stdin, str) else stdin)
+            stdin_f.flush()
+            stdin_f.seek(0)
+            popen_kw["stdin"] = stdin_f
+        if capture == "stdout":
+            stdout_f = tempfile.TemporaryFile()
+            popen_kw["stdout"] = stdout_f
+        elif capture:
+            stdout_f = tempfile.TemporaryFile()
+            stderr_f = tempfile.TemporaryFile()
+            popen_kw["stdout"] = stdout_f
+            popen_kw["stderr"] = stderr_f
+        if os.name != "nt":
+            popen_kw["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kw)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            raise Failed(f"{desc}: timed out after {timeout} s")
+        except BaseException:
+            _kill_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            raise
+        out_bytes = None
+        err_bytes = None
+        if stdout_f is not None:
+            stdout_f.seek(0)
+            out_bytes = stdout_f.read()
+        if stderr_f is not None:
+            stderr_f.seek(0)
+            err_bytes = stderr_f.read()
+        return subprocess.CompletedProcess(cmd, proc.returncode, out_bytes, err_bytes)
+    finally:
+        for fh in (stdin_f, stdout_f, stderr_f):
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
 
 
 def ssh_cmd(host, command, has_stdin=False):
@@ -164,25 +248,146 @@ def scp(host, remote_path, dst, timeout=SSH_TRANSFER_TIMEOUT):
     return _run_remote(cmd, f"scp {host}:{remote_path}", capture=True, timeout=timeout)
 
 
-def swap_dir(staging, target):
-    """Replaces target directory with sibling staging directory as one unit. If target exists, moves it aside to a
-    sibling backup first and restores it if moving staging into place fails, so target is never left missing or
-    holding a mix of old and new files."""
+@contextmanager
+def local_lock(path, wait=LOCK_WAIT):
+    """Holds an exclusive OS-enforced lock on `path` while the block runs. The OS releases the lock automatically if
+    this process crashes or is killed. Never deletes the lock file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    acquired = False
+    t0 = time.monotonic()
+    deadline = t0 + max(0.0, float(wait))
+    logged_wait = False
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError:
+                now = time.monotonic()
+                if now >= deadline:
+                    raise Failed(f"local lock {path} stayed held for {wait} s (another vpk build using this work directory)")
+                if not logged_wait and now - t0 >= 1.0:
+                    log(f"waiting for local lock {path}")
+                    logged_wait = True
+                time.sleep(min(0.05, max(0.0, deadline - now)))
+        yield path
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def recover_vpk_dir(target, search_dirs=None):
+    """Recovers from an earlier crashed vpk swap under the local lock: if `target` is missing and a `.{name}.old-*`
+    backup exists, restores the best backup to `target`; deletes any stale `.{name}.old-*` and `.{name}.stage-*`
+    directories across `search_dirs`."""
+    target = Path(target)
+    if search_dirs is None:
+        dirs = [target.parent]
+    else:
+        dirs = []
+        seen = set()
+        for d in search_dirs:
+            dp = Path(d)
+            key = os.path.normcase(str(dp.resolve())) if dp.exists() else os.path.normcase(str(dp))
+            if key not in seen:
+                seen.add(key)
+                dirs.append(dp)
+    old_prefix = f".{target.name}.old-"
+    stage_prefix = f".{target.name}.stage-"
+    old_dirs = []
+    stage_dirs = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for entry in d.iterdir():
+            if entry.name.startswith(old_prefix):
+                old_dirs.append(entry)
+            elif entry.name.startswith(stage_prefix):
+                stage_dirs.append(entry)
+    if not target.exists() and old_dirs:
+        def _rank(p):
+            has_vpk = (p / "radical_vita_game.vpk").is_file()
+            has_prov = (p / PROVENANCE).is_file()
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            return (1 if (has_vpk and has_prov) else (0.5 if has_vpk else 0), mtime)
+        old_dirs.sort(key=_rank, reverse=True)
+        best = old_dirs[0]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.replace(best, target)
+        except OSError as e:
+            raise Failed(f"failed to restore previous {target} from {best}: {e}; "
+                         f"move {best} back to {target} manually before retrying") from e
+        log(f"vpk: recovered previous {target} from {best}")
+        old_dirs = old_dirs[1:]
+    for od in old_dirs:
+        try:
+            if od.is_dir() and not od.is_symlink():
+                shutil.rmtree(od)
+            elif od.exists() or od.is_symlink():
+                od.unlink()
+        except OSError as e:
+            raise Failed(f"failed to remove stale backup {od}: {e}") from e
+    for sd in stage_dirs:
+        try:
+            if sd.is_dir() and not sd.is_symlink():
+                shutil.rmtree(sd)
+            elif sd.exists() or sd.is_symlink():
+                sd.unlink()
+        except OSError as e:
+            raise Failed(f"failed to remove stale staging directory {sd}: {e}") from e
+
+
+def swap_dir(staging, target, backup_parent=None):
+    """Replaces a pipeline-owned target directory with `staging` as one unit. If target exists, moves it aside to a
+    backup under `backup_parent` (default: target.parent) first and restores it if moving staging into place fails.
+    Never swallows a rollback failure: reports both errors and the backup path for recovery."""
     staging = Path(staging)
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
+    bparent = target.parent if backup_parent is None else Path(backup_parent)
+    bparent.mkdir(parents=True, exist_ok=True)
     backup = None
     if target.exists():
-        backup = target.parent / f".{target.name}.old-{secrets.token_hex(6)}"
+        backup = bparent / f".{target.name}.old-{secrets.token_hex(6)}"
         os.replace(target, backup)
     try:
         os.replace(staging, target)
-    except BaseException:
+    except BaseException as swap_err:
         if backup is not None and backup.exists() and not target.exists():
             try:
                 os.replace(backup, target)
-            except OSError:
-                pass
+            except OSError as rb_err:
+                raise Failed(
+                    f"failed to replace {target} with {staging} ({swap_err}), AND rollback of the previous build "
+                    f"from {backup} failed ({rb_err}); your previous build is still at {backup} — re-run the vpk "
+                    f"stage to recover it automatically or move {backup} back to {target}"
+                ) from swap_err
         raise
     if backup is not None and backup.exists():
         shutil.rmtree(backup, ignore_errors=True)
@@ -368,7 +573,9 @@ def package_snapshot(package):
 
 
 class _Lock:
-    def __init__(self, owner_path, token, proc, lock_path=None):
+    """Handle for a remote flock session (optionally backed by a synchronous command channel running inside flock)."""
+
+    def __init__(self, owner_path, token, proc, lock_path=None, held_path=None, host="green", _reader_q=None):
         self.owner_path = owner_path
         if lock_path is not None:
             self.lock_path = lock_path
@@ -376,39 +583,204 @@ class _Lock:
             self.lock_path = owner_path[:-len(".owner")] + ".lock"
         else:
             self.lock_path = None
+        if held_path is not None:
+            self.held_path = held_path
+        elif owner_path.endswith(".owner"):
+            self.held_path = owner_path[:-len(".owner")] + ".held"
+        elif self.lock_path and self.lock_path.endswith(".lock"):
+            self.held_path = self.lock_path[:-len(".lock")] + ".held"
+        else:
+            self.held_path = None
         self.token = token
         self.proc = proc
+        self.host = host
+        self._reader_q = _reader_q
+        self._seq = 0
+        self._closed = False
+
+    @property
+    def has_channel(self):
+        return (not self._closed and self._reader_q is not None and self.proc is not None
+                and self.proc.stdin is not None)
 
     def check_alive(self):
-        if self.proc is not None and self.proc.poll() is not None:
+        if self._closed or (self.proc is not None and self.proc.poll() is not None):
+            self._closed = True
             raise Failed("remote lock ssh session ended unexpectedly")
 
+    def _read_line(self, deadline, desc, timeout):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            self._closed = True
+            _kill_tree(self.proc)
+            raise Failed(f"{desc}: timed out after {timeout} s")
+        try:
+            line = self._reader_q.get(timeout=remaining)
+        except queue.Empty:
+            self._closed = True
+            _kill_tree(self.proc)
+            raise Failed(f"{desc}: timed out after {timeout} s")
+        if line is None:
+            self._closed = True
+            raise Failed("remote lock ssh session ended unexpectedly")
+        return line
 
-def lock_check_sh(lock, owner_path=None, lock_path=None):
-    """Shell snippet that aborts with LOCK_LOST_RC if the remote flock is not held or the owner token no longer
-    matches."""
+    def run(self, command, capture=True, timeout=SSH_SHORT_TIMEOUT):
+        """Runs a shell command synchronously inside the remote flock-holding process through the lock ssh channel."""
+        self.check_alive()
+        if not self.has_channel:
+            raise Failed("remote lock session has no active command channel")
+        self._seq += 1
+        seq = self._seq
+        mode = "stdout" if capture == "stdout" else "all"
+        b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
+        short = f"{command[:120]}{' ...' if len(command) > 120 else ''}"
+        desc = f"ssh {self.host} (lock): {short}"
+        try:
+            self.proc.stdin.write(f"RUN {seq} {mode} {b64}\n".encode("ascii"))
+            self.proc.stdin.flush()
+        except OSError:
+            self._closed = True
+            raise Failed("remote lock ssh session ended unexpectedly")
+        done_prefix = f"__RADICAL_DONE_{self.token}__ {seq} ".encode("ascii")
+        err_prefix = f"__RADICAL_ERR_{self.token}__ {seq} ".encode("ascii")
+        deadline = time.monotonic() + (timeout if timeout is not None else 10**9)
+        out_chunks = []
+        err_bytes = b"" if mode == "all" else None
+        while True:
+            line = self._read_line(deadline, desc, timeout)
+            if mode == "all" and line.startswith(err_prefix):
+                raw_b64 = line[len(err_prefix):].strip()
+                err_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
+                continue
+            if line.startswith(done_prefix):
+                try:
+                    rc = int(line[len(done_prefix):].strip())
+                except ValueError:
+                    self._closed = True
+                    raise Failed(f"{desc}: malformed lock channel status")
+                break
+            out_chunks.append(line)
+        out_bytes = b"".join(out_chunks)
+        # Strip the single framing newline printed immediately before the sentinel.
+        if out_bytes.endswith(b"\r\n"):
+            out_bytes = out_bytes[:-2]
+        elif out_bytes.endswith(b"\n"):
+            out_bytes = out_bytes[:-1]
+        return subprocess.CompletedProcess(["lock-channel", command], rc, out_bytes, err_bytes)
+
+    def ssh(self, command, capture=True, check=True, timeout=SSH_SHORT_TIMEOUT):
+        r = self.run(command, capture=capture, timeout=timeout)
+        if check and r.returncode != 0:
+            if r.returncode == LOCK_LOST_RC:
+                raise Failed("remote lock ownership lost")
+            err = (r.stderr or b"").decode("utf-8", "replace").strip()
+            raise Failed(f"ssh {self.host}: exit {r.returncode}: {command[:120]}{' ...' if len(command) > 120 else ''}"
+                         + (f"\n{err}" if err else ""))
+        return (r.stdout or b"").decode("utf-8", "replace") if capture else ""
+
+    def verify(self, timeout=SSH_SHORT_TIMEOUT):
+        """Verifies through the lock command channel that this exact flock-holding process is alive and owns .owner."""
+        self.check_alive()
+        if not self.has_channel:
+            raise Failed("remote lock session has no active command channel")
+        self._seq += 1
+        seq = self._seq
+        try:
+            self.proc.stdin.write(f"PING {seq}\n".encode("ascii"))
+            self.proc.stdin.flush()
+        except OSError:
+            self._closed = True
+            raise Failed("remote lock ssh session ended unexpectedly")
+        done_prefix = f"__RADICAL_DONE_{self.token}__ {seq} ".encode("ascii")
+        deadline = time.monotonic() + timeout
+        while True:
+            line = self._read_line(deadline, f"ssh {self.host} (lock ping)", timeout)
+            if line.startswith(done_prefix):
+                try:
+                    rc = int(line[len(done_prefix):].strip())
+                except ValueError:
+                    self._closed = True
+                    raise Failed("remote lock ownership lost")
+                if rc != 0:
+                    raise Failed("remote lock ownership lost")
+                return
+
+    def close(self):
+        if self.proc is None:
+            self._closed = True
+            return
+        if not self._closed and self.proc.stdin is not None:
+            try:
+                self.proc.stdin.write(b"QUIT\n")
+                self.proc.stdin.flush()
+            except OSError:
+                pass
+        self._closed = True
+        if self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            _kill_tree(self.proc)
+            try:
+                self.proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+
+
+def lock_check_sh(lock, owner_path=None, lock_path=None, held_path=None):
+    """Linearizable shell check (owner -> held flock -> owner) that aborts with LOCK_LOST_RC if this lock is no
+    longer held. Because remote_lock writes .owner BEFORE acquiring .held (while holding outer .lock), a stale
+    .owner token can never pass once the previous holder releases .held."""
     if lock is None:
         return ""
     path = lock.owner_path if owner_path is None else owner_path
-    lpath = lock.lock_path if lock_path is None else lock_path
-    flock_check = ""
-    if lpath:
-        lq = shlex.quote(lpath)
-        flock_check = (f"( rc=0; [ -f {lq} ] && flock -E {LOCK_BUSY_RC} -n {lq} true || rc=$?; "
-                       f"[ \"$rc\" -eq {LOCK_BUSY_RC} ] ) && ")
-    return (f"{flock_check}[ \"$(cat {shlex.quote(path)} 2>/dev/null || true)\" = "
-            f"{shlex.quote(lock.token)} ] || {{ echo 'lock ownership lost' >&2; exit {LOCK_LOST_RC}; }}; ")
+    hpath = held_path if held_path is not None else (lock.held_path or (lock.lock_path if lock_path is None else lock_path))
+    oq = shlex.quote(path)
+    tq = shlex.quote(lock.token)
+    owner_eq = f'[ "$(cat {oq} 2>/dev/null || true)" = {tq} ]'
+    if hpath:
+        hq = shlex.quote(hpath)
+        held_check = (f"( rc=0; [ -f {hq} ] && flock -E {LOCK_BUSY_RC} -n {hq} true || rc=$?; "
+                      f"[ \"$rc\" -eq {LOCK_BUSY_RC} ] )")
+        return f"{owner_eq} && {held_check} && {owner_eq} || {{ echo 'lock ownership lost' >&2; exit {LOCK_LOST_RC}; }}; "
+    return f"{owner_eq} || {{ echo 'lock ownership lost' >&2; exit {LOCK_LOST_RC}; }}; "
 
 
 def verify_remote_lock(host, lock):
-    """Verifies the lock ssh session is still alive, the remote flock is held, and the remote owner token still
-    matches this build."""
+    """Verifies lock ownership: through the flock-holding command channel when active, or via ssh probe for
+    channel-less test doubles."""
     if lock is None:
         return
     lock.check_alive()
+    if lock.has_channel:
+        lock.verify()
+        return
     got = ssh(host, f"set -e; {lock_check_sh(lock)}cat {shlex.quote(lock.owner_path)} 2>/dev/null || true").strip()
     if got != lock.token:
         raise Failed("remote lock ownership lost")
+
+
+def _lock_run(host, lock, command, capture=True, timeout=SSH_SHORT_TIMEOUT):
+    if lock is not None:
+        lock.check_alive()
+        if lock.has_channel:
+            return lock.run(command, capture=capture, timeout=timeout)
+        return ssh_run(host, f"set -e; {lock_check_sh(lock)}{command}", capture=capture, timeout=timeout)
+    return ssh_run(host, command, capture=capture, timeout=timeout)
+
+
+def _lock_ssh(host, lock, command, capture=True, check=True, timeout=SSH_SHORT_TIMEOUT):
+    if lock is not None:
+        lock.check_alive()
+        if lock.has_channel:
+            return lock.ssh(command, capture=capture, check=check, timeout=timeout)
+        return ssh(host, f"set -e; {lock_check_sh(lock)}{command}", capture=capture, check=check, timeout=timeout)
+    return ssh(host, command, capture=capture, check=check, timeout=timeout)
 
 
 def parse_artifact_hashes(stdout, build_id):
@@ -427,45 +799,115 @@ def parse_artifact_hashes(stdout, build_id):
     return hashes, visible
 
 
-@contextmanager
-def remote_lock(host, name, wait=LOCK_WAIT):
-    """Holds flock on <REMOTE>/locks/<name>.lock on the build host while the block runs. A remote process holds it
-    while this ssh session's input stays open, so the lock goes when this process ends, however it ends. Writes a
-    unique owner token atomically to <name>.owner under the lock (and removes it on exit while still holding the
-    lock) so stale uploads, builds, or downloads from a dropped session cannot act on or return another build's state."""
-    path = f"{REMOTE}/locks/{name}.lock"
-    owner_path = f"{REMOTE}/locks/{name}.owner"
-    token = secrets.token_hex(12)
-    helper = (
-        'tok="$1"; own="$2"; tmp="$own.tmp.$$"; '
-        'cleanup() { rm -f "$tmp"; [ "$(cat "$own" 2>/dev/null || true)" = "$tok" ] && rm -f "$own"; true; }; '
+def _remote_lock_command(lock_path, owner_path, held_path, token, wait):
+    """Builds the remote shell command for remote_lock:
+    1. Acquires outer flock on <lock_path> (serializing all builders).
+    2. While <held_path> is STILL UNLOCKED, atomically writes <token> to <owner_path>, so no probe can ever see
+       <held_path> locked while <owner_path> still holds an earlier builder's stale token.
+    3. Acquires inner flock on <held_path> and runs a synchronous command loop (PING / RUN / QUIT) so every
+       mutation of shared remote state runs strictly inside the process holding the flock."""
+    loop = (
+        'tok="$1"; own="$2"; cmdf=""; errf=""; '
+        'cleanup() { '
+        '[ -n "$cmdf" ] && rm -f "$cmdf"; '
+        '[ -n "$errf" ] && rm -f "$errf"; '
+        '[ "$(cat "$own" 2>/dev/null || true)" = "$tok" ] && rm -f "$own"; '
+        'true; }; '
         'trap cleanup EXIT; '
         'trap \'cleanup; trap - EXIT; exit 1\' HUP INT TERM; '
-        'printf "%s\\n" "$tok" > "$tmp" && mv -f "$tmp" "$own" && echo LOCKED && cat >/dev/null'
+        'printf "LOCKED %s\\n" "$tok"; '
+        'while IFS= read -r hdr; do '
+        'case "$hdr" in '
+        'QUIT) break ;; '
+        'PING\\ *) '
+        'seq=${hdr#PING }; '
+        'cur=$(cat "$own" 2>/dev/null || true); '
+        'if [ "$cur" = "$tok" ]; then '
+        'printf "__RADICAL_DONE_%s__ %s 0\\n" "$tok" "$seq"; '
+        'else '
+        f'printf "__RADICAL_DONE_%s__ %s {LOCK_LOST_RC}\\n" "$tok" "$seq"; '
+        'fi ;; '
+        'RUN\\ *) '
+        'rest=${hdr#RUN }; '
+        'seq=${rest%% *}; rest=${rest#* }; '
+        'mode=${rest%% *}; b64=${rest#* }; '
+        'cmdf=$(mktemp); errf=$(mktemp); '
+        'printf "%s" "$b64" | base64 -d > "$cmdf"; '
+        'rc=0; '
+        'if [ "$mode" = "stdout" ]; then '
+        'sh "$cmdf" </dev/null || rc=$?; '
+        'rm -f "$cmdf" "$errf"; cmdf=""; errf=""; '
+        'printf "\\n__RADICAL_DONE_%s__ %s %d\\n" "$tok" "$seq" "$rc"; '
+        'else '
+        'sh "$cmdf" </dev/null 2>"$errf" || rc=$?; '
+        'eb64=$(base64 < "$errf" | tr -d "\\r\\n"); '
+        'rm -f "$cmdf" "$errf"; cmdf=""; errf=""; '
+        'printf "\\n__RADICAL_ERR_%s__ %s %s\\n" "$tok" "$seq" "$eb64"; '
+        'printf "__RADICAL_DONE_%s__ %s %d\\n" "$tok" "$seq" "$rc"; '
+        'fi ;; '
+        'esac; '
+        'done'
     )
-    command = (f"mkdir -p {REMOTE}/locks && exec flock -w {int(wait)} {shlex.quote(path)} "
-               f"sh -c {shlex.quote(helper)} _ {shlex.quote(token)} {shlex.quote(owner_path)}")
+    outer = (
+        'tok="$1"; own="$2"; held="$3"; tmp="$own.tmp.$$"; '
+        'printf "%s\\n" "$tok" > "$tmp" && mv -f "$tmp" "$own" || { rm -f "$tmp"; exit 1; }; '
+        f'exec flock -w 30 "$held" sh -c {shlex.quote(loop)} _ "$tok" "$own"'
+    )
+    lock_dir = shlex.quote(str(Path(lock_path).parent.as_posix()))
+    return (f"mkdir -p {lock_dir} && exec flock -w {int(wait)} {shlex.quote(lock_path)} "
+            f"sh -c {shlex.quote(outer)} _ {shlex.quote(token)} {shlex.quote(owner_path)} {shlex.quote(held_path)}")
+
+
+@contextmanager
+def remote_lock(host, name, wait=LOCK_WAIT):
+    """Holds flock on <REMOTE>/locks/<name>.lock (and <name>.held, acquired only after atomically updating
+    <name>.owner) on the build host while the block runs, and exposes a synchronous command channel inside the
+    flock-holding process so every mutation of shared remote state runs strictly while this process holds the lock."""
+    path = f"{REMOTE}/locks/{name}.lock"
+    owner_path = f"{REMOTE}/locks/{name}.owner"
+    held_path = f"{REMOTE}/locks/{name}.held"
+    token = secrets.token_hex(12)
+    command = _remote_lock_command(path, owner_path, held_path, token, wait)
     log(f"taking {host}:{path}")
     t = time.time()
-    proc = subprocess.Popen(ssh_cmd(host, command, has_stdin=True),
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    if proc.stdout.readline().strip() != b"LOCKED":
-        proc.kill()
-        proc.wait()
+    popen_kw = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
+    if os.name != "nt":
+        popen_kw["start_new_session"] = True
+    proc = subprocess.Popen(ssh_cmd(host, command, has_stdin=True), **popen_kw)
+    q = queue.Queue()
+
+    def _reader():
+        try:
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                q.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    want_banner = f"LOCKED {token}".encode("ascii")
+    try:
+        first = q.get(timeout=max(10.0, float(wait) + 60.0))
+    except queue.Empty:
+        first = None
+    if first is None or first.strip() != want_banner:
+        _kill_tree(proc)
+        try:
+            proc.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
         raise Failed(f"{host}:{path} stayed held for {int(wait)} s (another build of this title)")
     if time.time() - t > 5:
         log(f"  waited {time.time() - t:.0f} s for it")
+    lock = _Lock(owner_path, token, proc, lock_path=path, held_path=held_path, host=host, _reader_q=q)
     try:
-        yield _Lock(owner_path, token, proc, lock_path=path)
+        yield lock
     finally:
-        try:
-            proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        lock.close()
 
 
 def tar_and_digest(files):
@@ -496,15 +938,12 @@ def tar_of(files):
 
 def send(host, files, remote_dir, digest=None, require_digest=False, lock=None):
     """Replaces remote_dir with the files (a gzip'd tar over ssh) unless its DIGEST_MARKER already matches.
-    Unpacks into a per-upload unique temp dir, verifies the unpacked tree's digest on the remote host, writes the
-    digest marker only after verification, and atomically swaps it into place (checking the lock owner token when
-    `lock` is given). Returns (uploaded, digest)."""
+    Streams and verifies the archive into a per-upload unique temp directory (never touching remote_dir), then
+    performs retime + atomic swap strictly through the lock's flock-holding command channel so a stalled or
+    timed-out upload can never move another build's inputs aside. Returns (uploaded, digest)."""
     q = shlex.quote(remote_dir)
     mq = shlex.quote(DIGEST_MARKER)
-    if lock is not None:
-        lock.check_alive()
-    lock_check = lock_check_sh(lock)
-    have = ssh(host, f"set -e; {lock_check}cat {q}/{mq} 2>/dev/null || true").strip()
+    have = _lock_ssh(host, lock, f"cat {q}/{mq} 2>/dev/null || true", timeout=SSH_SHORT_TIMEOUT).strip()
     if digest is None:
         digest = content_digest(files)
     if have == digest:
@@ -521,18 +960,41 @@ def send(host, files, remote_dir, digest=None, require_digest=False, lock=None):
     if lock is not None:
         lock.check_alive()
     nonce = secrets.token_hex(6)
-    tmp_q = shlex.quote(f"{remote_dir}.tmp-{nonce}")
-    old_q = shlex.quote(f"{remote_dir}.old-{nonce}")
+    tmp_dir = f"{remote_dir}.tmp-{nonce}"
+    old_dir = f"{remote_dir}.old-{nonce}"
+    tmp_q = shlex.quote(tmp_dir)
+    old_q = shlex.quote(old_dir)
     log(f"sending {len(files)} files, {size / 2**20:.1f} MiB -> {host}:{remote_dir}")
-    cmd = (f"set -e; trap 'rm -rf {tmp_q} {old_q}' EXIT; "
-           f"mkdir -p {tmp_q}; tar xzf - -C {tmp_q}; "
-           f"python3 -c {shlex.quote(VERIFY_TREE)} {tmp_q} {actual_digest}; "
-           f"python3 -c {shlex.quote(retime_script())} {q} {tmp_q}; "
-           f"printf '%s\\n' {actual_digest} > {tmp_q}/{mq}; "
-           f"{lock_check}"
-           f"if [ -e {q} ]; then mv -T {q} {old_q}; fi; "
-           f"mv -T {tmp_q} {q}; rm -rf {old_q}")
-    ssh(host, cmd, stdin=data, timeout=SSH_TRANSFER_TIMEOUT)
+    # Phase 1: upload and verify into an isolated unique temp directory only (never mutates remote_dir).
+    upload_cmd = (
+        f"set -e; ok=0; trap '[ \"$ok\" = 1 ] || rm -rf {tmp_q}' EXIT; "
+        f"mkdir -p {tmp_q}; tar xzf - -C {tmp_q}; "
+        f"python3 -c {shlex.quote(VERIFY_TREE)} {tmp_q} {actual_digest}; "
+        f"printf '%s\\n' {actual_digest} > {tmp_q}/{mq}; "
+        f"ok=1"
+    )
+    upload_timeout = transfer_timeout(max(len(data), size))
+    ssh(host, upload_cmd, stdin=data, timeout=upload_timeout)
+    # Phase 2: retime and swap into remote_dir strictly while holding the flock (via the lock command channel).
+    publish_cmd = (
+        f"set -e; trap 'rm -rf {tmp_q} {old_q}' EXIT; "
+        f"[ \"$(cat {tmp_q}/{mq} 2>/dev/null || true)\" = {shlex.quote(actual_digest)} ]; "
+        f"python3 -c {shlex.quote(retime_script())} {q} {tmp_q}; "
+        f"if [ -e {q} ]; then mv -T {q} {old_q}; fi; "
+        f"if ! mv -T {tmp_q} {q}; then "
+        f"if [ -e {old_q} ] && [ ! -e {q} ]; then mv -T {old_q} {q} || true; fi; exit 1; "
+        f"fi; "
+        f"rm -rf {old_q}"
+    )
+    try:
+        _lock_ssh(host, lock, publish_cmd, timeout=max(SSH_SHORT_TIMEOUT, 120))
+    except BaseException:
+        # Best-effort cleanup of our own unique temp dir only (never touches remote_dir).
+        try:
+            ssh_run(host, f"rm -rf {tmp_q} >/dev/null 2>&1 || true", timeout=SSH_CLEANUP_TIMEOUT)
+        except Exception:
+            pass
+        raise
     if lock is not None:
         lock.check_alive()
     log(f"  {len(data) / 2**20:.1f} MiB compressed, {time.time() - t:.0f} s")
@@ -564,20 +1026,33 @@ def publish_unity(host, files, remote_base=REMOTE, digest=None):
            f"printf '%s\\n' {actual_digest} > {tmp}/{mq}; "
            f"chmod -R a-w {tmp}; "
            f"mv -T {tmp} {q} 2>/dev/null || {{ chmod -R u+w {tmp}; rm -rf {tmp}; }}")
-    ssh(host, cmd, stdin=data, timeout=SSH_TRANSFER_TIMEOUT)
+    ssh(host, cmd, stdin=data, timeout=transfer_timeout(max(len(data), size)))
     have = ssh(host, f"cat {q}/{mq} 2>/dev/null || true").strip()
     if have != actual_digest:
         raise Failed(f"{host}:{remote_dir} holds another copy ({DIGEST_MARKER} {have or 'missing'}); remove it")
     return True, actual_digest, remote_dir
 
 
+def _clear_fail_logs(fail_dir, owned_dir):
+    """Clears stale failure logs at the start of an attempt. When `owned_dir` is True (pipeline's vpk-failed/),
+    removes the whole directory; for a standalone caller's default <out>-failed, removes only known log artifacts."""
+    if owned_dir:
+        if fail_dir.exists():
+            shutil.rmtree(fail_dir)
+    elif fail_dir.is_dir():
+        for _, local in ARTIFACTS:
+            if local.endswith(".log") and (fail_dir / local).is_file():
+                (fail_dir / local).unlink()
+
+
 def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
           fail_out=None):
-    """Builds the package into <out>/radical_vita_game.vpk. Stages downloaded artifacts into a sibling directory and
-    swaps it into <out> as one unit; failed builds write their logs to <fail_out> (default: sibling <out>-failed, or
-    outside <package> when <out> sits directly inside <package>) without modifying <out>. Returns what it was built
-    from: radical_sources, libil2cpp, package (content digest), package_record (provenance.json SHA-256), title_id,
-    heap_mb, opt and gc_time_slice_ms. Raises Failed."""
+    """Builds the package into <out>/radical_vita_game.vpk. Stages downloaded artifacts into a temp directory and
+    replaces only the known artifact files in <out> (leaving any unrelated files untouched; build.py's stage_vpk
+    stages into its own fresh dir and atomically swaps p.vpk). Failed builds write their logs to <fail_out>
+    (default: sibling <out>-failed, or outside <package> when <out> sits directly inside <package>) without
+    modifying <out>. Returns what it was built from: radical_sources, libil2cpp, package (content digest),
+    package_record (provenance.json SHA-256), title_id, heap_mb, opt and gc_time_slice_ms. Raises Failed."""
     package = Path(package).resolve()
     out = Path(out).resolve()
     if fail_out is not None:
@@ -597,6 +1072,7 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
     title_id(package)
     package_files(package)
     unity_files(unity)
+    _clear_fail_logs(fail_dir, owned_dir=fail_out is not None)
     for _ in range(4):
         tid = title_id(package)
         game = f"{REMOTE}/game/{tid}"
@@ -611,9 +1087,8 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
                 lock.check_alive()
             lock_check = lock_check_sh(lock)
             # Remove any container still running for an earlier holder of the lock (whose ssh was cut) and any
-            # leftover per-build staging dirs whose owner isn't live before replacing src/ or pkg/, checking lock
-            # ownership before each action. Avoid piping docker ps into xargs (which would mask docker ps failures)
-            # and never run a bare `rm -rf out-*` glob outside the flock.
+            # leftover per-build staging dirs whose owner isn't live before replacing src/ or pkg/. Runs through the
+            # flock-holding lock channel with a generous timeout, keeping per-entry owner checks on out-*.
             game_q = shlex.quote(game)
             if lock is not None:
                 own_q = shlex.quote(lock.owner_path)
@@ -627,19 +1102,27 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
                     f"cur=$(cat {own_q} 2>/dev/null || true); "
                     f"if [ \"$base\" = \"out-$cur\" ]; then continue; fi; "
                     f"rm -rf -- \"$d\"; "
-                    f"done"
-                )
-            else:
-                out_sweep = (
-                    f"for d in {game_q}/out-*; do "
+                    f"done; "
+                    f"for d in {game_q}/src.old-* {game_q}/pkg.old-*; do "
                     f"[ -e \"$d\" ] || continue; "
                     f"rm -rf -- \"$d\"; "
                     f"done"
                 )
-            ssh(host, f"set -e; {lock_check}"
-                      f"ids=$(docker ps -aq --filter label={shlex.quote(label)}); "
-                      f"if [ -n \"$ids\" ]; then {lock_check}docker rm -f $ids >/dev/null; fi; "
-                      f"{out_sweep}")
+            else:
+                out_sweep = (
+                    f"for d in {game_q}/out-* {game_q}/src.old-* {game_q}/pkg.old-*; do "
+                    f"[ -e \"$d\" ] || continue; "
+                    f"rm -rf -- \"$d\"; "
+                    f"done"
+                )
+            _lock_ssh(
+                host, lock,
+                f"set -e; {lock_check}"
+                f"ids=$(docker ps -aq --filter label={shlex.quote(label)}); "
+                f"if [ -n \"$ids\" ]; then {lock_check}docker rm -f $ids >/dev/null; fi; "
+                f"{out_sweep}",
+                timeout=SSH_ORPHAN_TIMEOUT,
+            )
             unity_list = unity_files(unity)
             _, u_digest, unity_remote = publish_unity(host, unity_list)
             if lock is not None:
@@ -652,17 +1135,18 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
             stage_rel = f"out-{build_id}"
             stage_remote = f"{game}/{stage_rel}"
             container_owner = None
-            container_lock = None
+            container_held = None
             if lock is not None:
                 if lock.owner_path.startswith(REMOTE + "/"):
                     container_owner = "/w/" + lock.owner_path[len(REMOTE) + 1:]
                 else:
                     container_owner = lock.owner_path
-                if lock.lock_path and lock.lock_path.startswith(REMOTE + "/"):
-                    container_lock = "/w/" + lock.lock_path[len(REMOTE) + 1:]
+                h_src = lock.held_path or lock.lock_path
+                if h_src and h_src.startswith(REMOTE + "/"):
+                    container_held = "/w/" + h_src[len(REMOTE) + 1:]
                 else:
-                    container_lock = lock.lock_path
-            c_lock_check = lock_check_sh(lock, container_owner, container_lock)
+                    container_held = h_src
+            c_lock_check = lock_check_sh(lock, container_owner, held_path=container_held)
             mq = shlex.quote(DIGEST_MARKER)
             c_inputs_check = (
                 f"[ \"$(cat src/{mq} 2>/dev/null || true)\" = {shlex.quote(src_digest)} ] "
@@ -738,9 +1222,16 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
             tmp_out = None
             fetched = []
             try:
-                r = ssh_run(host, f"docker run --rm --name {shlex.quote(name)} --label {shlex.quote(label)} "
-                                  f"-v {REMOTE}:/w {IMAGE} bash -c {shlex.quote(script)}",
-                            capture="stdout", timeout=SSH_BUILD_TIMEOUT)
+                docker_cmd = (
+                    f"rc=0; "
+                    f"timeout -k 30 {int(SSH_BUILD_REMOTE_TIMEOUT)} "
+                    f"docker run --rm --name {shlex.quote(name)} --label {shlex.quote(label)} "
+                    f"-v {REMOTE}:/w {IMAGE} bash -c {shlex.quote(script)} || rc=$?; "
+                    f"if [ \"$rc\" -eq 124 ] || [ \"$rc\" -eq 137 ]; then "
+                    f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true; "
+                    f"fi; exit $rc"
+                )
+                r = _lock_run(host, lock, docker_cmd, capture="stdout", timeout=SSH_BUILD_TIMEOUT)
                 raw_out = getattr(r, "stdout", b"") or b""
                 if isinstance(raw_out, bytes):
                     raw_out = raw_out.decode("utf-8", "replace")
@@ -761,13 +1252,29 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
                     want_files = [local for _, local in ARTIFACTS if local.endswith(".log") and local in expected_hashes]
 
                 if want_files:
+                    size_map = {}
+                    try:
+                        sz_cmd = (
+                            f"for f in {' '.join(shlex.quote(local) for local in want_files)}; do "
+                            f"p={shlex.quote(stage_remote)}/\"$f\"; "
+                            f"[ -f \"$p\" ] && printf '%s %s\\n' \"$f\" \"$(wc -c < \"$p\" | tr -d '[:space:]')\"; "
+                            f"done"
+                        )
+                        sz_out = _lock_ssh(host, lock, sz_cmd, check=False, timeout=SSH_SHORT_TIMEOUT)
+                        for line in sz_out.splitlines():
+                            parts = line.split()
+                            if len(parts) == 2 and parts[1].isdigit():
+                                size_map[parts[0]] = int(parts[1])
+                    except Failed:
+                        pass
                     dest_dir = out if r.returncode == 0 else fail_dir
                     dest_dir.parent.mkdir(parents=True, exist_ok=True)
                     tmp_out = dest_dir.parent / f".{dest_dir.name}.tmp-{secrets.token_hex(6)}"
                     tmp_out.mkdir()
                     for local in want_files:
                         dst = tmp_out / local
-                        scp_r = scp(host, f"{stage_remote}/{local}", dst, timeout=SSH_TRANSFER_TIMEOUT)
+                        dl_timeout = transfer_timeout(size_map[local]) if local in size_map else SSH_TRANSFER_TIMEOUT
+                        scp_r = scp(host, f"{stage_remote}/{local}", dst, timeout=dl_timeout)
                         if scp_r.returncode != 0 or not dst.is_file():
                             if r.returncode == 0:
                                 raise Failed(f"failed to download {local} from {host}:{stage_remote}")
@@ -781,27 +1288,48 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
                     if r.returncode == 0:
                         if not (tmp_out / "radical_vita_game.vpk").is_file():
                             raise Failed(f"no VPK came back from {host}")
-                        swap_dir(tmp_out, out)
+                        # Replace only the known artifact files in out so standalone callers' unrelated files stay intact.
+                        out.mkdir(parents=True, exist_ok=True)
+                        for local in fetched:
+                            os.replace(tmp_out / local, out / local)
+                        for _, local in ARTIFACTS:
+                            if local not in fetched and (out / local).exists():
+                                (out / local).unlink()
                     elif fetched:
-                        swap_dir(tmp_out, fail_dir)
+                        fail_dir.mkdir(parents=True, exist_ok=True)
+                        for local in fetched:
+                            os.replace(tmp_out / local, fail_dir / local)
             finally:
                 if tmp_out is not None and tmp_out.exists():
                     shutil.rmtree(tmp_out, ignore_errors=True)
                 if r is None or r.returncode != 0:
                     try:
-                        ssh_run(host, f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true",
-                                timeout=SSH_CLEANUP_TIMEOUT)
+                        if lock is not None and lock.has_channel:
+                            lock.run(f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true",
+                                     timeout=SSH_CLEANUP_TIMEOUT)
+                        else:
+                            ssh_run(host, f"docker rm -f {shlex.quote(name)} >/dev/null 2>&1 || true",
+                                    timeout=SSH_CLEANUP_TIMEOUT)
                     except Exception:
                         pass
                 try:
-                    ssh_run(host, f"rm -rf {shlex.quote(stage_remote)} >/dev/null 2>&1 || true",
-                            timeout=SSH_CLEANUP_TIMEOUT)
+                    if lock is not None and lock.has_channel:
+                        lock.run(f"rm -rf {shlex.quote(stage_remote)} >/dev/null 2>&1 || true",
+                                 timeout=SSH_CLEANUP_TIMEOUT)
+                    elif lock is None:
+                        ssh_run(host, f"rm -rf {shlex.quote(stage_remote)} >/dev/null 2>&1 || true",
+                                timeout=SSH_CLEANUP_TIMEOUT)
                 except Exception:
                     pass
         if r.returncode != 0:
             log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {fail_dir}")
-            log_hint = fail_dir / ("build.log" if "build.log" in fetched else (fetched[0] if fetched else "build.log"))
-            raise Failed(f"the build on {host} failed (exit {r.returncode}); see {log_hint}")
+            prefix = (f"the build on {host} timed out after {SSH_BUILD_REMOTE_TIMEOUT} s"
+                      if r.returncode == 124 else f"the build on {host} failed (exit {r.returncode})")
+            if "build.log" in fetched and (fail_dir / "build.log").is_file():
+                raise Failed(f"{prefix}; see {fail_dir / 'build.log'}")
+            if fetched and (fail_dir / fetched[0]).is_file():
+                raise Failed(f"{prefix}; see {fail_dir / fetched[0]}")
+            raise Failed(f"{prefix}; no build log was produced")
         log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {out}")
         if not (out / "radical_vita_game.vpk").is_file():
             raise Failed(f"no VPK came back from {host}")

@@ -473,6 +473,110 @@ class BindCheck(unittest.TestCase):
         self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
         self.assertIn("0 unresolved", r_ok.stdout)
 
+    def test_search_order_unity_before_rewind_avoids_false_rejection(self):
+        """Should-fix 6: searching Unity's engine/BCL directories before Rewind fallbacks prevents a stripped/older
+        Rewind Mid.dll from shadowing the Unity Mid.dll that UnityLinker links against and causing a false rejection."""
+        d = self.dir / "search-order-mid"
+        for sub in ("orig", "repl", "unity_engine", "rewind_asm", "game"):
+            (d / sub).mkdir(parents=True)
+        (d / "Lib.cs").write_text(
+            "namespace L {\n"
+            "  public interface IT {\n"
+            "    void A();\n"
+            "    void B();\n"
+            "  }\n"
+            "}\n", encoding="utf-8")
+        # Unity's real Mid.dll implements BOTH A() and B().
+        (d / "MidUnity.cs").write_text(
+            "namespace M {\n"
+            "  public abstract class MidBase : L.IT {\n"
+            "    public void A() {}\n"
+            "    public void B() {}\n"
+            "  }\n"
+            "}\n", encoding="utf-8")
+        # Rewind's recovered Mid.dll is missing B() (stripped/incomplete stub).
+        (d / "MidRewind.cs").write_text(
+            "namespace M {\n"
+            "  public abstract class MidBase : L.IT {\n"
+            "    public void A() {}\n"
+            "  }\n"
+            "}\n", encoding="utf-8")
+        (d / "Game.cs").write_text(
+            "namespace G {\n"
+            "  public class Impl : M.MidBase {}\n"
+            "}\n", encoding="utf-8")
+        self.csc(d / "orig" / "Lib.dll", d / "Lib.cs")
+        self.csc(d / "repl" / "Lib.dll", d / "Lib.cs")
+        self.csc(d / "unity_engine" / "Mid.dll", d / "MidUnity.cs", f"-r:{d / 'orig' / 'Lib.dll'}")
+        # Compile Rewind's stripped Mid against a Lib (same assembly name "Lib") without B() so csc accepts it.
+        (d / "LibNoB.cs").write_text("namespace L { public interface IT { void A(); } }\n", encoding="utf-8")
+        self.csc(d / "rewind_asm" / "Lib.dll", d / "LibNoB.cs")
+        self.csc(d / "rewind_asm" / "Mid.dll", d / "MidRewind.cs", f"-r:{d / 'rewind_asm' / 'Lib.dll'}")
+        self.csc(d / "game" / "Game.dll", d / "Game.cs",
+                 f"-r:{d / 'orig' / 'Lib.dll'}", f"-r:{d / 'unity_engine' / 'Mid.dll'}")
+
+        # Searching Unity engine BEFORE Rewind resolves Unity's Mid.dll -> binds cleanly.
+        r_good = subprocess.run([str(self.exe), "bind", str(d / "game" / "Game.dll"), "Lib", str(d / "repl"),
+                                 "--search", str(d / "unity_engine"), "--search", str(d / "rewind_asm")],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_good.returncode, 0, r_good.stdout + r_good.stderr)
+        self.assertIn("0 unresolved", r_good.stdout)
+
+        # Confirm the old reversed order (Rewind before Unity) reproduces the false rejection.
+        r_bad = subprocess.run([str(self.exe), "bind", str(d / "game" / "Game.dll"), "Lib", str(d / "repl"),
+                                "--search", str(d / "rewind_asm"), "--search", str(d / "unity_engine")],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_bad.returncode, 1, r_bad.stdout + r_bad.stderr)
+        self.assertIn("UNRESOLVED interface L.IT::B not implemented by G.Impl", r_bad.stdout)
+
+    def test_pinned_resolver_caches_fallback_assemblies(self):
+        """Should-fix 7: PinnedResolver caches fallback assemblies by full name so each fallback DLL is read once."""
+        cecil = BIN / "Mono.Cecil.dll"
+        if not cecil.is_file():
+            self.skipTest("no Mono.Cecil.dll next to RecoveredRepairs.exe")
+        d = self.dir / "resolver-cache"
+        for sub in ("repl", "mid", "probe"):
+            (d / sub).mkdir(parents=True)
+        (d / "Lib.cs").write_text("namespace L { public class C {} }\n", encoding="utf-8")
+        (d / "Mid.cs").write_text("namespace M { public class Helper {} }\n", encoding="utf-8")
+        self.csc(d / "repl" / "Lib.dll", d / "Lib.cs")
+        self.csc(d / "mid" / "Mid.dll", d / "Mid.cs")
+        (d / "probe" / "Probe.cs").write_text(
+            "using System;\n"
+            "using System.IO;\n"
+            "using System.Reflection;\n"
+            "using Mono.Cecil;\n"
+            "static class Probe {\n"
+            "  static int Main(string[] args) {\n"
+            "    Assembly drv = Assembly.LoadFrom(args[0]);\n"
+            "    Type prType = drv.GetType(\"Bind+PinnedResolver\", true);\n"
+            "    var resolver = (DefaultAssemblyResolver)Activator.CreateInstance(prType, new object[] { \"Lib\", args[1] });\n"
+            "    resolver.AddSearchDirectory(args[2]);\n"
+            "    var midRef = new AssemblyNameReference(\"Mid\", new Version(0, 0, 0, 0));\n"
+            "    AssemblyDefinition a1 = resolver.Resolve(midRef);\n"
+            "    // Delete Mid.dll from disk: subsequent lookups must hit the in-memory cache.\n"
+            "    File.Delete(Path.Combine(args[2], \"Mid.dll\"));\n"
+            "    AssemblyDefinition a2 = resolver.Resolve(midRef);\n"
+            "    AssemblyDefinition a3 = resolver.Resolve(midRef, new ReaderParameters());\n"
+            "    if (!Object.ReferenceEquals(a1, a2) || !Object.ReferenceEquals(a1, a3)) {\n"
+            "      Console.Error.WriteLine(\"cache miss: distinct AssemblyDefinition instances returned\");\n"
+            "      return 1;\n"
+            "    }\n"
+            "    Console.WriteLine(\"CACHE_HIT_OK\");\n"
+            "    return 0;\n"
+            "  }\n"
+            "}\n", encoding="utf-8")
+        probe_exe = d / "probe" / "Probe.exe"
+        shutil.copy2(cecil, d / "probe" / "Mono.Cecil.dll")
+        r_csc = subprocess.run([str(CSC), "-nologo", "-target:exe", f"-out:{probe_exe}",
+                                f"-r:{cecil}", str(d / "probe" / "Probe.cs")],
+                               capture_output=True, text=True)
+        self.assertEqual(r_csc.returncode, 0, r_csc.stdout + r_csc.stderr)
+        r = subprocess.run([str(probe_exe), str(self.exe), str(d / "repl" / "Lib.dll"), str(d / "mid")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("CACHE_HIT_OK", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
