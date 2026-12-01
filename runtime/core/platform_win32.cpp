@@ -129,4 +129,6 @@ bool window_client_limit(int& max_w, int& max_h) {
     return true;
 }
 
+const char* target() { return "pc"; }
+
 }  // namespace radical::platform
