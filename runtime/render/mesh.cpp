@@ -321,18 +321,48 @@ bool read_position(const MeshBlob* pos, int vertex_count, uint32_t i, Vector3& p
 void bounds_of(const MeshBlob* pos, int vertex_count, const MeshBlob* idx, int base, Vector3& center, Vector3& extents) {
     Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
     bool any = false;
-    auto add = [&](uint32_t i) {
-        Vector3 p;
-        if (!read_position(pos, vertex_count, i, p)) return;
-        any = true;
-        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
-        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
-    };
-    if (idx) {
-        if (!(idx->flags & MeshBlob::kNoCpuData))
-            for (uint32_t k = 0; k < idx->count(); k++) add(uint32_t(int64_t(index_at(idx, k)) + base));
+    const bool fast_pos = pos && !(pos->flags & MeshBlob::kNoCpuData) && pos->format == gfx::AttribFormat::Float32 &&
+                          pos->dim == 3 && vertex_count > 0;
+    if (fast_pos) {
+        const float* pf = reinterpret_cast<const float*>(pos->data());
+        auto add_fast = [&](uint32_t i) {
+            if (i >= uint32_t(vertex_count)) return;
+            const float* f = pf + size_t(i) * 3;
+            any = true;
+            if (f[0] < lo.x) lo.x = f[0];
+            if (f[1] < lo.y) lo.y = f[1];
+            if (f[2] < lo.z) lo.z = f[2];
+            if (f[0] > hi.x) hi.x = f[0];
+            if (f[1] > hi.y) hi.y = f[1];
+            if (f[2] > hi.z) hi.z = f[2];
+        };
+        if (idx) {
+            if (!(idx->flags & MeshBlob::kNoCpuData)) {
+                const uint32_t n = idx->count();
+                if (idx->format == gfx::AttribFormat::UInt16 && base == 0) {
+                    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(idx->data());
+                    for (uint32_t k = 0; k < n; k++) add_fast(p16[k]);
+                } else {
+                    for (uint32_t k = 0; k < n; k++) add_fast(uint32_t(int64_t(index_at(idx, k)) + base));
+                }
+            }
+        } else {
+            for (int i = 0; i < vertex_count; i++) add_fast(uint32_t(i));
+        }
     } else {
-        for (int i = 0; i < vertex_count; i++) add(uint32_t(i));
+        auto add = [&](uint32_t i) {
+            Vector3 p;
+            if (!read_position(pos, vertex_count, i, p)) return;
+            any = true;
+            lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+            hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+        };
+        if (idx) {
+            if (!(idx->flags & MeshBlob::kNoCpuData))
+                for (uint32_t k = 0; k < idx->count(); k++) add(uint32_t(int64_t(index_at(idx, k)) + base));
+        } else {
+            for (int i = 0; i < vertex_count; i++) add(uint32_t(i));
+        }
     }
     if (!any) {
         center = extents = {0, 0, 0};
@@ -455,6 +485,38 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
         return;
     }
     changed();
+    // Fast path: non-empty channel update/insert into inline channels_[0..2] without 14-channel gather/scatter.
+    const bool resizing_other_channels = (ch == 0 && count > 0 && count != vertex_count_ && (channel_mask_ & ~uint16_t(1u)) != 0);
+    if (count > 0 && !resizing_other_channels) {
+        if (ch == 0) {
+            if (!recalc) freeze_submesh_bounds();
+            vertex_count_ = count;
+        } else if (count != vertex_count_) {
+            static int logged = 0;
+            if (logged++ < 8)
+                RWARN("mesh", "'%s': channel %d set with %d elements, but the mesh has %d vertices (ignored, as Unity does)",
+                      name.c_str(), ch, count, vertex_count_);
+            return;
+        }
+        const bool present = has_channel(ch);
+        const int total = popcount16(channel_mask_);
+        if (present || total < 3) {
+            MeshBlob* b =
+                make_blob(MeshBlob::Vertex, format, dim, data, size_t(count) * gfx::attrib_format_bytes(format) * size_t(dim));
+            if (present) {
+                MeshBlob** slot = const_cast<MeshBlob**>(channel_slot(ch));
+                unref(*slot);
+                *slot = b;
+            } else {
+                const int k = popcount16(channel_mask_ & ((1u << ch) - 1));
+                for (int i = total; i > k; i--) channels_[i] = channels_[i - 1];
+                channels_[k] = b;
+                channel_mask_ |= uint16_t(1u << ch);
+            }
+            if (ch == 0 && recalc) recalculate_bounds();
+            return;
+        }
+    }
     MeshBlob* all[kChannels];
     gather(all);
     if (count <= 0) {
@@ -561,8 +623,11 @@ void Mesh::set_indices(int submesh, int topology, const uint32_t* idx, int count
     MeshBlob* b;
     uint8_t kind = uint8_t(MeshBlob::Indices + topology);
     if (fits16) {
-        std::vector<uint16_t> v(idx, idx + count);
-        b = make_blob(kind, gfx::AttribFormat::UInt16, 1, v.data(), v.size() * 2);
+        uint16_t stack_v[64];
+        std::vector<uint16_t> heap_v;
+        uint16_t* dst = count <= 64 ? stack_v : (heap_v.resize(size_t(count)), heap_v.data());
+        for (int i = 0; i < count; i++) dst[i] = uint16_t(idx[i]);
+        b = make_blob(kind, gfx::AttribFormat::UInt16, 1, dst, size_t(count) * 2);
     } else {
         b = make_blob(kind, gfx::AttribFormat::UInt32, 1, idx, size_t(count) * 4);
     }
@@ -642,38 +707,85 @@ void Mesh::recalculate_normals() {
         return;
     }
     const MeshBlob* pos = channel(0);
-    std::vector<float> n(size_t(vertex_count_) * 3, 0.0f);
+    float stack_n[64 * 3];
+    std::vector<float> heap_n;
+    float* n = nullptr;
+    if (vertex_count_ <= 64) {
+        std::memset(stack_n, 0, size_t(vertex_count_) * 3 * sizeof(float));
+        n = stack_n;
+    } else {
+        heap_n.assign(size_t(vertex_count_) * 3, 0.0f);
+        n = heap_n.data();
+    }
+    const bool fast_pos = pos && !(pos->flags & MeshBlob::kNoCpuData) && pos->format == gfx::AttribFormat::Float32 && pos->dim == 3;
+    const float* pf = fast_pos ? reinterpret_cast<const float*>(pos->data()) : nullptr;
     for (int si = 0; si < submesh_count_; si++) {
         const SubMesh* s = sub(si);
         if (s->topology != 0 || !s->indices) continue;
-        for (size_t i = 0; i + 2 < s->indices->count(); i += 3) {
-            uint32_t a = index_at(s->indices, i) + uint32_t(s->base_vertex), b = index_at(s->indices, i + 1) + uint32_t(s->base_vertex),
-                     c = index_at(s->indices, i + 2) + uint32_t(s->base_vertex);
+        const size_t ic = s->indices->count();
+        const bool fast_idx = fast_pos && s->indices->format == gfx::AttribFormat::UInt16 && s->base_vertex == 0;
+        const uint16_t* p16 = fast_idx ? reinterpret_cast<const uint16_t*>(s->indices->data()) : nullptr;
+        for (size_t i = 0; i + 2 < ic; i += 3) {
+            uint32_t a, b, c;
             Vector3 pa, pb, pc;
-            if (!read_position(pos, vertex_count_, a, pa) || !read_position(pos, vertex_count_, b, pb) ||
-                !read_position(pos, vertex_count_, c, pc))
-                continue;
+            if (fast_idx) {
+                a = p16[i];
+                b = p16[i + 1];
+                c = p16[i + 2];
+                if (a >= uint32_t(vertex_count_) || b >= uint32_t(vertex_count_) || c >= uint32_t(vertex_count_)) continue;
+                const float* fa = pf + size_t(a) * 3;
+                const float* fb = pf + size_t(b) * 3;
+                const float* fc = pf + size_t(c) * 3;
+                pa = {fa[0], fa[1], fa[2]};
+                pb = {fb[0], fb[1], fb[2]};
+                pc = {fc[0], fc[1], fc[2]};
+            } else {
+                a = index_at(s->indices, i) + uint32_t(s->base_vertex);
+                b = index_at(s->indices, i + 1) + uint32_t(s->base_vertex);
+                c = index_at(s->indices, i + 2) + uint32_t(s->base_vertex);
+                if (!read_position(pos, vertex_count_, a, pa) || !read_position(pos, vertex_count_, b, pb) ||
+                    !read_position(pos, vertex_count_, c, pc))
+                    continue;
+            }
             Vector3 u{pb.x - pa.x, pb.y - pa.y, pb.z - pa.z}, v{pc.x - pa.x, pc.y - pa.y, pc.z - pa.z};
             Vector3 f{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
-            float len = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
-            if (len <= 0) continue;
+            float nx, ny, nz;
+            if (f.x == 0.0f && f.y == 0.0f) {
+                if (f.z == 0.0f) continue;
+                nx = 0.0f;
+                ny = 0.0f;
+                nz = f.z > 0.0f ? 1.0f : -1.0f;
+            } else {
+                float len = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
+                if (len <= 0) continue;
+                float inv = 1.0f / len;
+                nx = f.x * inv;
+                ny = f.y * inv;
+                nz = f.z * inv;
+            }
             for (uint32_t k : {a, b, c}) {
-                n[k * 3] += f.x / len;
-                n[k * 3 + 1] += f.y / len;
-                n[k * 3 + 2] += f.z / len;
+                n[k * 3] += nx;
+                n[k * 3 + 1] += ny;
+                n[k * 3 + 2] += nz;
             }
         }
     }
     for (int i = 0; i < vertex_count_; i++) {
         float* p = &n[size_t(i) * 3];
+        if (p[0] == 0.0f && p[1] == 0.0f) {
+            if (p[2] > 0.0f) p[2] = 1.0f;
+            else if (p[2] < 0.0f) p[2] = -1.0f;
+            continue;
+        }
         float len = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
         if (len > 0) {
-            p[0] /= len;
-            p[1] /= len;
-            p[2] /= len;
+            float inv = 1.0f / len;
+            p[0] *= inv;
+            p[1] *= inv;
+            p[2] *= inv;
         }
     }
-    set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(n.data()), vertex_count_);
+    set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(n), vertex_count_);
 }
 
 void Mesh::clear(bool keep_layout) {

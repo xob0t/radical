@@ -86,6 +86,28 @@ struct PointerSet {
     }
 };
 PointerSet g_live;
+std::atomic<uint64_t> g_destroy_epoch{0};
+struct LiveCache {
+    Object* ptrs[4] = {};
+    uint8_t next = 0;
+    uint64_t epoch = ~uint64_t(0);
+};
+thread_local LiveCache t_live_cache;
+
+void cache_live_object(Object* o, uint64_t epoch) {
+    if (t_live_cache.epoch != epoch) {
+        t_live_cache.ptrs[0] = o;
+        t_live_cache.ptrs[1] = t_live_cache.ptrs[2] = t_live_cache.ptrs[3] = nullptr;
+        t_live_cache.next = 1;
+        t_live_cache.epoch = epoch;
+        return;
+    }
+    for (Object* p : t_live_cache.ptrs)
+        if (p == o) return;
+    t_live_cache.ptrs[t_live_cache.next] = o;
+    t_live_cache.next = uint8_t((t_live_cache.next + 1) & 3u);
+}
+
 std::atomic<ObjectDestroyHook> g_destroy_hook{nullptr};
 
 int32_t slot_id(uint32_t s) { return -int32_t(s) - 1; }
@@ -225,6 +247,7 @@ void Object::register_object() {
     g_live_count++;
     registered_.store(true, std::memory_order_release);
     committed = true;
+    cache_live_object(this, g_destroy_epoch.load(std::memory_order_relaxed));
 }
 
 void set_object_destroy_hook(ObjectDestroyHook hook) { g_destroy_hook.store(hook, std::memory_order_release); }
@@ -266,6 +289,7 @@ void Object::begin_destroy() {
             if (it != g_moved.end() && it->second == this) g_moved.erase(it);
         }
         g_live.erase(this);
+        g_destroy_epoch.fetch_add(1, std::memory_order_release);
         std::vector<Object*>& c = g_classes[int32_t(class_id)];
         const uint32_t idx = class_index;
         if (idx < c.size() && c[idx] == this) {
@@ -486,9 +510,16 @@ bool set_instance_id(Object* o, int32_t instance_id) {
 
 Object* object_from_ptr(intptr_t ptr) {
     if (!ptr) return nullptr;
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
     Object* o = reinterpret_cast<Object*>(ptr);
-    return g_live.contains(o) ? o : nullptr;
+    const uint64_t ep = g_destroy_epoch.load(std::memory_order_acquire);
+    if (t_live_cache.epoch == ep &&
+        (t_live_cache.ptrs[0] == o || t_live_cache.ptrs[1] == o || t_live_cache.ptrs[2] == o ||
+         t_live_cache.ptrs[3] == o))
+        return o;
+    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    if (!g_live.contains(o)) return nullptr;
+    cache_live_object(o, g_destroy_epoch.load(std::memory_order_relaxed));
+    return o;
 }
 
 }  // namespace radical

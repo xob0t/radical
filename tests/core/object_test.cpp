@@ -237,6 +237,22 @@ int main() {
         }
     }
 
+    // 8. object_from_ptr() thread-local live cache invalidates on same-thread and cross-thread destroy.
+    {
+        auto* a = new Placeholder();
+        auto* b = new Placeholder();
+        const intptr_t pa = reinterpret_cast<intptr_t>(a);
+        const intptr_t pb = reinterpret_cast<intptr_t>(b);
+        expect(object_from_ptr(pa) == a && object_from_ptr(pb) == b, "object_from_ptr() finds live cached objects");
+        delete a;
+        expect(object_from_ptr(pa) == nullptr, "object_from_ptr() invalidates cache after same-thread destroy");
+        expect(object_from_ptr(pb) == b, "object_from_ptr() still finds surviving object after another destroy");
+        // Warm cache on this thread, then destroy b on another thread.
+        std::thread killer([b] { delete b; });
+        killer.join();
+        expect(object_from_ptr(pb) == nullptr, "object_from_ptr() invalidates cache after cross-thread destroy");
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;

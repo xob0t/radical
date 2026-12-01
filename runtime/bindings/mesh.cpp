@@ -57,18 +57,21 @@ RADICAL_ICALL("UnityEngine.Mesh::SetIndicesImpl_Injected(System.IntPtr,System.In
                int32_t count, bool calc_bounds, int32_t base_vertex)) {
     auto* m = object_cast<Mesh>(self);
     if (!m) return;
-    std::vector<uint32_t> idx(size_t(count > 0 ? count : 0));
-    if (indices && count > 0) {
+    const size_t n = size_t(count > 0 ? count : 0);
+    uint32_t stack_idx[64];
+    std::vector<uint32_t> heap_idx;
+    uint32_t* dst = n <= 64 ? stack_idx : (heap_idx.resize(n), heap_idx.data());
+    if (indices && n > 0) {
         const uint8_t* p = static_cast<const uint8_t*>(managed::array_data(indices));
         if (index_format == 1) {
-            std::memcpy(idx.data(), p + size_t(start) * 4, idx.size() * 4);
+            std::memcpy(dst, p + size_t(start) * 4, n * 4);
         } else {
-            for (size_t i = 0; i < idx.size(); i++) {
+            for (size_t i = 0; i < n; i++) {
                 uint16_t v;
                 std::memcpy(&v, p + (size_t(start) + i) * 2, 2);
-                idx[i] = v;
+                dst[i] = v;
             }
         }
     }
-    m->set_indices(submesh, topology, idx.data(), int(idx.size()), calc_bounds, base_vertex);
+    m->set_indices(submesh, topology, dst, int(n), calc_bounds, base_vertex);
 }
