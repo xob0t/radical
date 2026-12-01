@@ -11,19 +11,24 @@
   stager wrote and verified; a recursive delete refuses names an FTP listing shouldn't give.
 """
 
+import contextlib
 import ftplib
 import hashlib
 import importlib.util
+import io
 import json
 import socket
+import struct
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
 TOOLS = Path(__file__).resolve().parents[1] / "vita-console"
+IL2CPP_TOOLS = Path(__file__).resolve().parents[1] / "vita-il2cpp"
 sys.path.insert(0, str(TOOLS))
 _spec = importlib.util.spec_from_file_location("device", TOOLS / "device.py")
 device = importlib.util.module_from_spec(_spec)
@@ -32,6 +37,9 @@ _spec.loader.exec_module(device)
 _spec = importlib.util.spec_from_file_location("radical_console_run", TOOLS / "run.py")
 run = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(run)
+_spec = importlib.util.spec_from_file_location("radical_il2cpp_console", IL2CPP_TOOLS / "console.py")
+il2cpp_console = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(il2cpp_console)
 
 HOST = "192.168.1.139"
 RECORD = ".radical-stage"
@@ -83,6 +91,8 @@ class FakeConsole:
         if how == "before":
             raise EOFError("connection lost before the rename")
         assert self.exists(a) and not self.exists(b), (a, b)
+        if a in self.files:
+            self.files[b] = self.files.pop(a)
         for k in list(self.under(a)):
             self.files[b + k[len(a):]] = self.files.pop(k)
         self.dirs = {b + d[len(a):] if d == a or d.startswith(a + "/") else d for d in self.dirs}
@@ -214,6 +224,174 @@ class HostAndLock(unittest.TestCase):
             with self.assertRaises(device.Failed):  # checked again before connecting
                 c.cmd("perf")
 
+    def test_ftp_rechecks_lock_on_reuse(self):
+        """Console.ftp() checks the lock receipt on every call, even when reusing an open FTP session, and drops the
+        socket without sending QUIT when the lock is lost."""
+        c = device.Console(HOST, env=self.env, alive=self.alive)
+        ftp = mock.Mock()
+        c._ftp = ftp
+        self.assertIs(c.ftp(), ftp)
+        ftp.voidcmd.assert_called_once_with("NOOP")
+        ftp.voidcmd.reset_mock()
+        self.lock.write_text("someone: else 12:00\npid 99 1\n", encoding="utf-8")
+        with self.assertRaises(device.Failed):
+            c.ftp()
+        ftp.voidcmd.assert_not_called()
+        ftp.quit.assert_not_called()
+        ftp.close.assert_called_once()
+        self.assertIsNone(c._ftp)
+
+    def test_close_drops_socket_without_quit_when_lock_invalid(self):
+        """Console.close() drops the socket locally without sending QUIT once the lock receipt check fails."""
+        c = device.Console(HOST, env=self.env, alive=self.alive)
+        ftp = mock.Mock()
+        c._ftp = ftp
+        self.lock.write_text("someone: else 12:00\npid 99 1\n", encoding="utf-8")
+        c.close()
+        ftp.quit.assert_not_called()
+        ftp.close.assert_called_once()
+        self.assertIsNone(c._ftp)
+
+    def test_exists_is_case_insensitive(self):
+        """ux0: is exFAT and case-insensitive: exists() matches regardless of letter case."""
+        c = device.Console(HOST, env=self.env, alive=self.alive)
+        c.listing = lambda parent: [("Data", True, 0), ("Manifest.BIN", False, 16)] if parent == "ux0:radical-data/game" else None
+        self.assertTrue(c.exists("ux0:radical-data/game/data"))
+        self.assertTrue(c.exists("ux0:radical-data/game/DATA"))
+        self.assertTrue(c.exists("ux0:radical-data/game/manifest.bin"))
+        self.assertFalse(c.exists("ux0:radical-data/game/other"))
+
+    def test_agent_retries_transient_ftp_drops(self):
+        """Console.agent() survives transient LOST errors during polling and fails once the retry bound is hit."""
+        c = device.Console(HOST, env=self.env, alive=self.alive)
+        c._agent_ok = True
+        c.mkdirs = mock.Mock()
+        c.remove = mock.Mock()
+        c.put_bytes = mock.Mock()
+        c.cmd = mock.Mock(return_value="launched")
+        c.awake = mock.Mock()
+        c.close = mock.Mock()
+        token = "0123456789abcdef"
+        calls = {"n": 0}
+
+        def flaky_get(path):
+            calls["n"] += 1
+            if calls["n"] in (1, 2):
+                raise EOFError("dropped")
+            if path.endswith("/result.txt"):
+                return f"id {token}\ndf ux0: max 100 free 50 how appmgr\nDONE {token}\n".encode()
+            return None
+
+        c.get_or_none = flaky_get
+        with mock.patch.object(device.secrets, "token_hex", return_value=token), \
+                mock.patch.object(device.time, "sleep", lambda s: None):
+            out = c.agent(["df ux0:"], seconds=60)
+        self.assertEqual(out[0], f"id {token}")
+        self.assertEqual(c.close.call_count, 2)
+
+        c.close.reset_mock()
+        c.get_or_none = mock.Mock(side_effect=ConnectionResetError("gone"))
+        with mock.patch.object(device.secrets, "token_hex", return_value=token), \
+                mock.patch.object(device.time, "sleep", lambda s: None), \
+                self.assertRaises(device.Failed) as e:
+            c.agent(["df ux0:"], seconds=600)
+        self.assertIn(f"failed {device.AGENT_POLL_RETRIES} times in a row", str(e.exception))
+        self.assertEqual(c.close.call_count, device.AGENT_POLL_RETRIES)
+
+    def test_agent_handles_error_and_result_immediately(self):
+        """Console.agent() raises error.txt immediately without reading progress.txt (so a drop on progress.txt can't
+        hide the real agent error), and returns result.txt immediately without reading error.txt or progress.txt."""
+        c = device.Console(HOST, env=self.env, alive=self.alive)
+        c._agent_ok = True
+        c.mkdirs = mock.Mock()
+        c.remove = mock.Mock()
+        c.put_bytes = mock.Mock()
+        c.cmd = mock.Mock(return_value="launched")
+        c.awake = mock.Mock()
+        c.close = mock.Mock()
+        token = "0123456789abcdef"
+        seen = []
+
+        def error_then_drop(path):
+            seen.append(path)
+            if path.endswith("/result.txt"):
+                return None
+            if path.endswith("/error.txt"):
+                return f"id {token}\nwrite result.txt.tmp: 0x8001001C\n".encode()
+            raise ConnectionResetError("progress read dropped")
+
+        c.get_or_none = error_then_drop
+        with mock.patch.object(device.secrets, "token_hex", return_value=token), \
+                mock.patch.object(device.time, "sleep", lambda s: None), \
+                self.assertRaises(device.Failed) as e:
+            c.agent(["hash ux0:radical-data/game"], seconds=60, progress=lambda b: None)
+        self.assertIn("0x8001001C", str(e.exception))
+        self.assertEqual(seen, [f"{device.AGENT_DIR}/result.txt", f"{device.AGENT_DIR}/error.txt"])
+        c.close.assert_not_called()
+
+        seen.clear()
+
+        def result_only(path):
+            seen.append(path)
+            if path.endswith("/result.txt"):
+                return f"id {token}\ndf ux0: max 100 free 50 how appmgr\nDONE {token}\n".encode()
+            raise ConnectionResetError("should not be read")
+
+        c.get_or_none = result_only
+        with mock.patch.object(device.secrets, "token_hex", return_value=token), \
+                mock.patch.object(device.time, "sleep", lambda s: None):
+            out = c.agent(["df ux0:"], seconds=60, progress=lambda b: None)
+        self.assertEqual(out[0], f"id {token}")
+        self.assertEqual(seen, [f"{device.AGENT_DIR}/result.txt"])
+
+
+class Il2cppConsoleCli(unittest.TestCase):
+    """tools/vita-il2cpp/console.py is a thin CLI over device.Console: explicit --host, allowlist, live lock."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="radical-cli-lock-"))
+        p = mock.patch.object(device, "lock_home", lambda: self.home)
+        p.start()
+        self.addCleanup(p.stop)
+        self.lock = self.home / "vita-device.lock"
+        self.lock.write_text("radical: test 12:00\npid 4242 777\n", encoding="utf-8")
+        self.env = {"RUB_LOCKS": "vita-device", "RUB_DEVICE_LOCK_PID": "4242 777", "VITA_DEVICE_LOCK": str(self.lock)}
+        self.alive = lambda pid: 777 if pid == 4242 else None
+
+    def test_requires_explicit_host_and_enforces_safety(self):
+        def no(*a, **k):
+            raise AssertionError("connected")
+        with mock.patch.object(socket, "create_connection", no), mock.patch.object(ftplib.FTP, "connect", no), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as e:
+                il2cpp_console.main(["cmd", "perf"], env=dict(self.env, RADICAL_VITA_HOST=HOST), alive=self.alive)
+            self.assertNotEqual(e.exception.code, 0)
+            for host in ("192.168.1.151", "10.0.0.5"):
+                self.assertEqual(il2cpp_console.main(["--host", host, "cmd", "perf"], env=self.env, alive=self.alive), 1)
+            bad_env = dict(self.env, RUB_LOCKS="vita-device")
+            del bad_env["RUB_DEVICE_LOCK_PID"]
+            self.assertEqual(il2cpp_console.main(["--host", HOST, "cmd", "perf"], env=bad_env, alive=self.alive), 1)
+            self.assertEqual(il2cpp_console.main(["--host", HOST, "check"], env=self.env, alive=self.alive), 0)
+
+    def test_ls_and_wait_delegate_to_console(self):
+        out_file = self.home / "log.txt"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(device.Console, "listing", return_value=None):
+                self.assertEqual(il2cpp_console.main(["--host", HOST, "ls", "ux0:radical-data"],
+                                                     env=self.env, alive=self.alive), 1)
+            with mock.patch.object(device.Console, "listing", return_value=[("vmprobe", True, 0)]):
+                self.assertEqual(il2cpp_console.main(["--host", HOST, "ls", "ux0:radical-data"],
+                                                     env=self.env, alive=self.alive), 0)
+            with mock.patch.object(device.Console, "wait_file", return_value=b"hello\nDONE\n"):
+                self.assertEqual(il2cpp_console.main(["--host", HOST, "wait", "ux0:data/x.txt", str(out_file), "DONE", "5"],
+                                                     env=self.env, alive=self.alive), 0)
+                self.assertEqual(out_file.read_bytes(), b"hello\nDONE\n")
+            with mock.patch.object(device.Console, "wait_file", return_value=None), \
+                    mock.patch.object(device.Console, "get_or_none", return_value=b"partial\n"):
+                self.assertEqual(il2cpp_console.main(["--host", HOST, "wait", "ux0:data/x.txt", str(out_file), "DONE", "5"],
+                                                     env=self.env, alive=self.alive), 2)
+                self.assertEqual(out_file.read_bytes(), b"partial\n")
+
 
 class Publish(Quick):
     """Finding 2: two renames, journalled; a lost reply or a cut is finished or undone from what is there."""
@@ -296,6 +474,36 @@ class Publish(Quick):
         self.c.put_bytes(json.dumps(bad).encode(), device.intent_path(bad["dest"]))
         with self.assertRaises(device.Failed):
             device.reconcile(self.c)
+
+    def test_interrupted_journal_upload_is_cleaned_and_never_acted_on(self):
+        """publish() uploads the intent to a .tmp-<hex> file and renames it into place; reconcile() removes leftover
+        temporary intents (partial or complete) without acting on them or blocking later runs."""
+        self.c.mkdirs(device.JOURNAL)
+        partial_tmp = f"{device.intent_path(self.DEST)}.tmp-deadbeef"
+        complete_tmp = f"{device.intent_path(self.DEST)}.tmp-01234567"
+        intent = {"dest": self.DEST, "tmp": self.tmp, "aside": self.aside, "digest": self.new, "record": RECORD}
+        self.c.put_bytes(b'{"dest": "ux0:rad', partial_tmp)
+        self.c.put_bytes((json.dumps(intent) + "\n").encode(), complete_tmp)
+        device.reconcile(self.c)
+        self.assertEqual(self.journal(), [])
+        # Neither temp intent was acted on: old DEST and staged tmp are untouched.
+        self.assertEqual(self.at(self.DEST), self.old)
+        self.assertEqual(self.at(self.tmp), self.new)
+        self.assertFalse(self.c.exists(self.aside))
+
+        # Verify publish() itself writes to .tmp-<hex> before renaming to the final .json path.
+        writes = []
+        real_put = self.c.put_bytes
+        real_rename = self.c.rename
+        renames = []
+        self.c.put_bytes = lambda data, p: (writes.append(p), real_put(data, p))
+        self.c.rename = lambda a, b: (renames.append((a, b)), real_rename(a, b))
+        device.publish(self.c, self.DEST, self.tmp, self.new, RECORD, OWNER, keep=2)
+        final = device.intent_path(self.DEST)
+        self.assertNotIn(final, writes)
+        journal_renames = [(a, b) for a, b in renames if b == final]
+        self.assertEqual(len(journal_renames), 1)
+        self.assertTrue(journal_renames[0][0].startswith(final + ".tmp-"))
 
 
 class RunsBlockPublishing(Quick):
@@ -411,10 +619,13 @@ class Names(unittest.TestCase):
             self.assertFalse(device.plain_name(bad), repr(bad))
 
     def test_tree_roots(self):
-        for ok in ("ux0:radical-data/t2d", "ux0:data/radical-game/TNFR00001/x", "ux0:data/radical-console/runs"):
+        for ok in ("ux0:radical-data/t2d", "ux0:data/radical/MyGame", "ux0:data/radical-game/TNFR00001",
+                   "ux0:data/radical-game/TNFR00001/x", "ux0:data/radical-engine/shader-cache",
+                   "ux0:data/radical-console/runs"):
             self.assertEqual(device.checked_tree(ok), ok)
-        for bad in ("ux0:data/radical", "ux0:data", "ux0:radical-data", "ur0:data/radical-game/x", "ux0:app/X/y",
-                    "ux0:radical-data/../app", "ux0:radical-data/t2d/", "ux0:data/radical-engine"):
+        for bad in ("ux0:data/radical", "ux0:data/radical-game", "ux0:data/radical-engine", "ux0:data/radical-console",
+                    "ux0:data/other-app/saves", "ux0:data/radical-other/x", "ux0:data", "ux0:radical-data",
+                    "ur0:data/radical-game/x", "ux0:app/X/y", "ux0:radical-data/../app", "ux0:radical-data/t2d/"):
             with self.assertRaises(device.Failed, msg=bad):
                 device.checked_tree(bad)
 
@@ -441,9 +652,22 @@ class Saves(unittest.TestCase):
         line = ("I host     persistentDataPath ux0:data/radical/Terminator 2D_ NO FATE (there); temporaryCachePath "
                 "ux0:data/radical/Terminator 2D_ NO FATE/temp (there); dataPath ...")
         self.assertEqual(run.saves_folder(line), "ux0:data/radical/Terminator 2D_ NO FATE")
+        tricky = ("I host     persistentDataPath ux0:data/radical/Demo (there); Deluxe (there); temporaryCachePath "
+                  "ux0:data/radical/Demo (there); Deluxe/temp (there); dataPath ux0:radical-data/demo/Data (there); "
+                  "streamingAssetsPath ux0:radical-data/demo/Data/StreamingAssets (none (the game has none)); "
+                  "PlayerPrefs ux0:data/radical/Demo (there); Deluxe/PlayerPrefs.txt")
+        self.assertEqual(run.saves_folder(tricky), "ux0:data/radical/Demo (there); Deluxe")
+        tricky_missing = ("I host     persistentDataPath ux0:data/radical/Demo (MISSING); Deluxe (MISSING); "
+                          "temporaryCachePath ux0:data/radical/Demo (MISSING); Deluxe/temp (MISSING); dataPath x")
+        self.assertEqual(run.saves_folder(tricky_missing), "ux0:data/radical/Demo (MISSING); Deluxe")
+        mismatched = ("I host     persistentDataPath ux0:data/radical/Demo (there); temporaryCachePath "
+                      "ux0:data/radical/Other/temp (there); dataPath x")
+        self.assertIsNone(run.saves_folder(mismatched))
         self.assertIsNone(run.saves_folder("no such line"))
-        self.assertIsNone(run.saves_folder("persistentDataPath ux0:data/radical/a/b (there); x"))
-        self.assertIsNone(run.saves_folder("persistentDataPath ux0:data/radical/.. (there); x"))
+        self.assertIsNone(run.saves_folder(
+            "persistentDataPath ux0:data/radical/a/b (there); temporaryCachePath ux0:data/radical/a/b/temp (there); dataPath x"))
+        self.assertIsNone(run.saves_folder(
+            "persistentDataPath ux0:data/radical/.. (there); temporaryCachePath ux0:data/radical/../temp (there); dataPath x"))
 
     def test_clear_saves_needs_the_hosts_line(self):
         d = Path(tempfile.mkdtemp(prefix="radical-verdict-"))
@@ -454,6 +678,308 @@ class Saves(unittest.TestCase):
         (d / "radical.log").write_text("I host     saves cleared: ux0:data/radical/G (1 files, 0 folders removed)\n"
                                        + base, encoding="utf-8")
         self.assertIsNone(run.verdict(d, "r1", None, clear_saves=True))
+
+
+def make_sfo(title_id):
+    key = b"TITLE_ID\0"
+    val = title_id.encode("ascii") + b"\0"
+    keys_off = 20 + 16
+    data_off = keys_off + len(key)
+    header = struct.pack("<4sIIII", b"\0PSF", 0x00000101, keys_off, data_off, 1)
+    entry = struct.pack("<HHIII", 0, 0x0204, len(val), len(val), 0)
+    return header + entry + key + val
+
+
+def make_vpk(path, title_id, cfg_lines=()):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("sce_sys/param.sfo", make_sfo(title_id))
+        if cfg_lines:
+            z.writestr("radical-game.txt", "\n".join(cfg_lines) + "\n")
+
+
+class RunValidation(Quick):
+    """run.py validates inputs, paths and staged packs before installing the VPK or emptying the console folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = Path(tempfile.mkdtemp(prefix="radical-run-val-"))
+        self.out = self.dir / "out"
+        self.out.mkdir()
+        self.c = FakeConsole()
+        self.c.size = lambda p: len(self.c.files[p]) if p in self.c.files else None
+        self.c.installed = []
+        self.c.install = lambda vpk: (self.c.installed.append(vpk), "Installed")[1]
+
+    def _game_args(self, vpk, inp=None, env=()):
+        return type("A", (), {
+            "vpk": str(vpk), "out": str(self.out), "frames": 10, "seconds": 60,
+            "env": list(env), "input": str(inp) if inp else None,
+            "clear_saves": False, "keep_cache": False, "no_install": False,
+        })()
+
+    def _probe_args(self, vpk, tp=None, sha=None):
+        return type("A", (), {
+            "vpk": str(vpk), "out": str(self.out), "seconds": 60,
+            "texture_pack": tp, "texture_pack_sha256": sha,
+            "keep_cache": False, "no_install": False,
+        })()
+
+    def test_run_game_validates_before_install_or_empty(self):
+        cache = "ux0:data/radical-game/DEMO00001/shader-cache/p.gxp"
+        self.c.mkdirs("ux0:data/radical-game/DEMO00001/shader-cache")
+        self.c.files[cache] = b"cached"
+        self.c.files["ux0:radical-data/demo/Data/globalgamemanagers"] = b"ggm"
+
+        # 1. Missing texture pack on console
+        vpk = self.dir / "game.vpk"
+        make_vpk(vpk, "DEMO00001", [
+            "data ux0:radical-data/demo/Data",
+            "texture_pack ux0:radical-data/demo/pack/manifest.bin",
+        ])
+        with self.assertRaises(SystemExit) as e:
+            run.run_game(self.c, self._game_args(vpk))
+        self.assertIn("texture pack", str(e.exception))
+        self.assertEqual(self.c.installed, [])
+        self.assertIn(cache, self.c.files)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        # 2. Bad texture_pack path in radical-game.txt
+        bad_vpk = self.dir / "bad_tp.vpk"
+        make_vpk(bad_vpk, "DEMO00001", [
+            "data ux0:radical-data/demo/Data",
+            "texture_pack ux0:data/other/manifest.bin",
+        ])
+        with self.assertRaises(SystemExit) as e:
+            run.run_game(self.c, self._game_args(bad_vpk))
+        self.assertIn("ux0:radical-data", str(e.exception))
+        self.assertEqual(self.c.installed, [])
+        self.assertIn(cache, self.c.files)
+
+        # 3. Missing local --input script (even when pack is present)
+        self.c.files["ux0:radical-data/demo/pack/manifest.bin"] = b"manifest"
+        with self.assertRaises(SystemExit) as e:
+            run.run_game(self.c, self._game_args(vpk, inp=self.dir / "missing.txt"))
+        self.assertIn("input script", str(e.exception))
+        self.assertEqual(self.c.installed, [])
+        self.assertIn(cache, self.c.files)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_run_probes_validates_before_install_or_empty(self):
+        cache = f"{run.PROBE_OUT}/shader-cache/p.gxp"
+        self.c.mkdirs(f"{run.PROBE_OUT}/shader-cache")
+        self.c.files[cache] = b"cached"
+        vpk = self.dir / "probes.vpk"
+        make_vpk(vpk, run.PROBE_TITLE)
+
+        # Bad sha256
+        with self.assertRaises(SystemExit) as e:
+            run.run_probes(self.c, self._probe_args(vpk, "ux0:radical-data/demo/pack/manifest.bin", "not-hex"))
+        self.assertIn("64 hex digits", str(e.exception))
+        self.assertEqual(self.c.installed, [])
+        self.assertIn(cache, self.c.files)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        # Bad texture-pack path
+        with self.assertRaises(SystemExit) as e:
+            run.run_probes(self.c, self._probe_args(vpk, "ux0:data/other/manifest.bin", "a" * 64))
+        self.assertIn("ux0:radical-data", str(e.exception))
+        self.assertEqual(self.c.installed, [])
+        self.assertIn(cache, self.c.files)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        # Missing manifest on console (well-formed path and digest, but not staged)
+        pack_path = "ux0:radical-data/demo/pack/manifest.bin"
+        want_sha = hashlib.sha256(b"real-manifest").hexdigest()
+        with self.assertRaises(SystemExit) as e:
+            run.run_probes(self.c, self._probe_args(vpk, pack_path, want_sha))
+        self.assertIn("isn't on", str(e.exception))
+        self.assertEqual(self.c.installed, [])
+        self.assertIn(cache, self.c.files)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        # Manifest present on console with mismatched SHA-256
+        self.c.files[pack_path] = b"different-manifest"
+        with self.assertRaises(SystemExit) as e:
+            run.run_probes(self.c, self._probe_args(vpk, pack_path, want_sha))
+        self.assertIn("has SHA-256", str(e.exception))
+        self.assertEqual(self.c.installed, [])
+        self.assertIn(cache, self.c.files)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        # Path containing '..' anywhere (even inside a filename component) is rejected by hosts/vita/main.cpp
+        dotdot_path = "ux0:radical-data/demo..v2/pack/manifest.bin"
+        self.c.files[dotdot_path] = b"real-manifest"
+        with self.assertRaises(SystemExit) as e:
+            run.run_probes(self.c, self._probe_args(vpk, dotdot_path, want_sha))
+        self.assertIn("..", str(e.exception))
+        self.assertEqual(self.c.installed, [])
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        # Request line exceeding the Vita probe's 399-byte buffer is rejected
+        long_path = "ux0:radical-data/" + ("a" * 340) + "/manifest.bin"
+        self.c.files[long_path] = b"real-manifest"
+        with self.assertRaises(SystemExit) as e:
+            run.run_probes(self.c, self._probe_args(vpk, long_path, want_sha))
+        self.assertIn("399", str(e.exception))
+        self.assertEqual(self.c.installed, [])
+
+    def test_run_probes_streams_hash_and_enforces_64mib_cap(self):
+        """run_probes hashes the manifest via streaming FTP RETR (never buffering whole) and rejects > 64 MiB
+        both upfront via SIZE and mid-stream when SIZE is unavailable."""
+        vpk = self.dir / "probes.vpk"
+        make_vpk(vpk, run.PROBE_TITLE)
+        pack_path = "ux0:radical-data/demo/pack/manifest.bin"
+        chunks = [b"chunk-1-", b"chunk-2-", b"chunk-3"]
+        want_sha = hashlib.sha256(b"".join(chunks)).hexdigest()
+
+        class StreamingConsole(FakeConsole):
+            def __init__(self, reported_size, stream_chunks):
+                super().__init__()
+                self._reported_size = reported_size
+                self._stream_chunks = stream_chunks
+                self.retr_calls = 0
+                self.dropped = 0
+                self.installed = []
+
+            def size(self, p):
+                return self._reported_size
+
+            def _drop_ftp(self):
+                self.dropped += 1
+
+            def get_or_none(self, p):
+                raise AssertionError("run_probes must stream via ftp().retrbinary instead of buffering with get_or_none")
+
+            def ftp(self):
+                outer = self
+
+                class _Ftp:
+                    def retrbinary(self, cmd, cb):
+                        outer.retr_calls += 1
+                        for ch in outer._stream_chunks:
+                            cb(ch)
+
+                return _Ftp()
+
+        # 1. FTP SIZE > 64 MiB is rejected BEFORE issuing RETR
+        big = StreamingConsole(run.PROBE_MANIFEST_MAX_BYTES + 1, chunks)
+        with self.assertRaises(SystemExit) as e:
+            run.run_probes(big, self._probe_args(vpk, pack_path, want_sha))
+        self.assertIn("64 MiB", str(e.exception))
+        self.assertEqual(big.retr_calls, 0)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        # 2. FTP SIZE unavailable (None), stream exceeds 64 MiB: aborts mid-stream and drops dirty FTP connection
+        #    without reading further chunks.
+        read_count = {"n": 0}
+
+        def oversized_chunks():
+            for _ in range(70):
+                read_count["n"] += 1
+                yield b"\x00" * (1 << 20)
+
+        stream_big = StreamingConsole(None, oversized_chunks())
+        with self.assertRaises(SystemExit) as e:
+            run.run_probes(stream_big, self._probe_args(vpk, pack_path, want_sha))
+        self.assertIn("64 MiB", str(e.exception))
+        self.assertEqual(stream_big.retr_calls, 1)
+        self.assertEqual(read_count["n"], 65)  # stopped immediately on the 65th 1 MiB chunk
+        self.assertEqual(stream_big.dropped, 1)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        # 3. Valid streaming download matches SHA-256 and never calls get_or_none
+        ok_c = StreamingConsole(sum(len(x) for x in chunks), chunks)
+        got_size, got_sha = run.stream_sha256_or_none(ok_c, pack_path, run.PROBE_MANIFEST_MAX_BYTES)
+        self.assertEqual(got_size, sum(len(x) for x in chunks))
+        self.assertEqual(got_sha, want_sha)
+        self.assertEqual(ok_c.retr_calls, 1)
+
+    def test_run_game_streams_hash_and_enforces_64mib_cap(self):
+        """run_game hashes its texture pack manifest via streaming FTP RETR (never buffering via get_or_none) and
+        enforces the 64 MiB limit both via SIZE and mid-stream."""
+        pack_path = "ux0:radical-data/demo/pack/manifest.bin"
+        vpk = self.dir / "game-stream.vpk"
+        make_vpk(vpk, "DEMO00001", [
+            "data ux0:radical-data/demo/Data",
+            f"texture_pack {pack_path}",
+        ])
+        chunks = [b"game-chunk-1-", b"game-chunk-2"]
+        want_sha = hashlib.sha256(b"".join(chunks)).hexdigest()
+
+        class GameStreamingConsole(FakeConsole):
+            def __init__(self, reported_size, stream_chunks):
+                super().__init__()
+                self.files["ux0:radical-data/demo/Data/globalgamemanagers"] = b"ggm"
+                self._reported_size = reported_size
+                self._stream_chunks = stream_chunks
+                self.retr_calls = 0
+                self.dropped = 0
+                self.installed = []
+
+            def size(self, p):
+                if p == pack_path:
+                    return self._reported_size
+                return len(self.files[p]) if p in self.files else None
+
+            def _drop_ftp(self):
+                self.dropped += 1
+
+            def get_or_none(self, p):
+                if p == pack_path:
+                    raise AssertionError("run_game must stream via ftp().retrbinary instead of get_or_none")
+                return super().get_or_none(p)
+
+            def install(self, p):
+                self.installed.append(p)
+                return "Installed"
+
+            def ftp(self):
+                outer = self
+
+                class _Ftp:
+                    def retrbinary(self, cmd, cb):
+                        outer.retr_calls += 1
+                        for ch in outer._stream_chunks:
+                            cb(ch)
+
+                return _Ftp()
+
+        # 1. FTP SIZE > 64 MiB rejected before RETR or install
+        big = GameStreamingConsole(run.MANIFEST_MAX_BYTES + 1, chunks)
+        with self.assertRaises(SystemExit) as e:
+            run.run_game(big, self._game_args(vpk))
+        self.assertIn("64 MiB", str(e.exception))
+        self.assertEqual(big.retr_calls, 0)
+        self.assertEqual(big.installed, [])
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        # 2. SIZE unavailable, stream > 64 MiB aborts mid-stream and drops FTP connection
+        read_count = {"n": 0}
+
+        def oversized_chunks():
+            for _ in range(70):
+                read_count["n"] += 1
+                yield b"\x00" * (1 << 20)
+
+        stream_big = GameStreamingConsole(None, oversized_chunks())
+        with self.assertRaises(SystemExit) as e:
+            run.run_game(stream_big, self._game_args(vpk))
+        self.assertIn("64 MiB", str(e.exception))
+        self.assertEqual(stream_big.retr_calls, 1)
+        self.assertEqual(read_count["n"], 65)
+        self.assertEqual(stream_big.dropped, 1)
+        self.assertEqual(stream_big.installed, [])
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        # 3. Valid pack streams via ftp().retrbinary and pins RADICAL_TEXTURE_PACK_SHA256 in run.txt
+        ok_c = GameStreamingConsole(sum(len(x) for x in chunks), chunks)
+        ok_c.get = lambda p: ok_c.files[p]
+        with mock.patch.object(run, "launch_and_wait", return_value=(b"", 1.0, "ended")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run.run_game(ok_c, self._game_args(vpk))
+        self.assertEqual(ok_c.retr_calls, 1)
+        run_txt = ok_c.files["ux0:data/radical-game/DEMO00001/run.txt"].decode("utf-8")
+        self.assertIn(f"env RADICAL_TEXTURE_PACK_SHA256={want_sha}\n", run_txt)
 
 
 if __name__ == "__main__":

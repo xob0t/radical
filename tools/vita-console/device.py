@@ -36,9 +36,10 @@ Data a run reads, and publishing it (the module's functions take a Console, or a
 - Pruning (prune): only versions the stager wrote and verified: <dest>.v-<16 hex>[-<6 hex>] folders holding the
   stager's marker (.radical-stager: its owner and the version's digest) and a version record with that digest, and
   that stager's own interrupted uploads (<dest>.v-<16 hex>.tmp-*, with its marker). Anything else is kept and named.
-- Every recursive delete (remove_tree) checks the folder is inside ux0:data/ or ux0:radical-data/ and two levels down,
-  and every name an FTP listing gives before it removes anything: a name with a slash, a backslash, a control
-  character, surrounding spaces, or "." or "..", stops it.
+- Every recursive delete (remove_tree) checks the folder is inside ux0:radical-data/ (one level down) or one of
+  Radical's own roots under ux0:data/ (DATA_ROOTS, one level below the root), and every name an FTP listing gives
+  before it removes anything: a name with a slash, a backslash, a control character, surrounding spaces, or "." or
+  "..", stops it.
 
 The agent is installed when the one on the console isn't this build's (its eboot's size and SHA-256 are compared
 over FTP: vitacompanion's FTP server can read ux0:app), then launched with a request and left to exit by itself.
@@ -77,6 +78,9 @@ DEFAULT_LOCK_FILE = "vita-device.lock"  # what lock.py takes when VITA_DEVICE_LO
 
 OWNER_FILE = ".radical-stager"     # in a version a stager wrote: {"owner", "digest"}
 RETIRED_FILE = ".radical-retired"  # in a version put aside: when, so pruning removes the oldest first
+# Radical's own roots under ux0:data/ (saves, game runs, engine probes, console agent).
+DATA_ROOTS = ("radical", "radical-game", "radical-engine", "radical-console")
+AGENT_POLL_RETRIES = 10            # consecutive transient FTP drops allowed while waiting for the agent
 # A connection that broke, or a reply that never came: the command may or may not have run.
 LOST = (OSError, EOFError, ftplib.error_temp, ftplib.error_reply, ftplib.error_proto)
 
@@ -175,14 +179,16 @@ def plain_name(name):
 
 
 def checked_tree(folder):
-    """A folder a recursive delete may start at: inside ux0:data/ or ux0:radical-data/, made of plain names, at least
-    two levels down (never ux0:data/<one name> of another app's, unless it is ours: radical-console)."""
+    """A folder a recursive delete may start at: inside ux0:radical-data/ (at least one level down) or one of Radical's
+    own roots under ux0:data/ (DATA_ROOTS, at least one level below the root), made of plain names."""
     dev, _, rest = (folder or "").partition(":")
     parts = rest.split("/")
-    if dev != "ux0" or not all(plain_name(p) for p in parts) or parts[0] not in ("data", "radical-data") \
-            or len(parts) < 2 or (parts[0] == "data" and len(parts) < 3 and parts[1] != "radical-console"):
-        raise Failed(f"refusing to remove {folder!r}: not a folder of Radical's on ux0:")
-    return folder
+    if dev == "ux0" and all(plain_name(p) for p in parts):
+        if parts[0] == "radical-data" and len(parts) >= 2:
+            return folder
+        if parts[0] == "data" and len(parts) >= 3 and parts[1] in DATA_ROOTS:
+            return folder
+    raise Failed(f"refusing to remove {folder!r}: not a folder of Radical's on ux0:")
 
 
 def remove_tree(c, folder):
@@ -303,6 +309,9 @@ def read_owner(c, folder):
     return m if isinstance(m, dict) and isinstance(m.get("owner"), str) and isinstance(m.get("digest"), str) else None
 
 
+TEMP_INTENT = re.compile(r".+\.json\.tmp-[0-9a-f]+")
+
+
 def intent_path(dest):
     return f"{JOURNAL}/{re.sub(r'[^A-Za-z0-9_.-]', '_', dest)}.json"
 
@@ -329,7 +338,10 @@ def publish(c, dest, tmp, digest, record, owner, keep):
             aside = f"{first}-{secrets.token_hex(3)}"
     intent = {"dest": dest, "tmp": tmp, "aside": aside, "digest": digest, "record": record}
     c.mkdirs(JOURNAL)
-    c.put_bytes((json.dumps(intent) + "\n").encode(), intent_path(dest))
+    final_intent = intent_path(dest)
+    tmp_intent = f"{final_intent}.tmp-{secrets.token_hex(4)}"
+    c.put_bytes((json.dumps(intent) + "\n").encode(), tmp_intent)
+    c.rename(tmp_intent, final_intent)
     try:
         if aside:
             c.rename(dest, aside)
@@ -385,9 +397,17 @@ def settle_intent(c, intent):
 
 def reconcile(c):
     """Every publish intent left on the console is settled (settle_intent). Run under the lock, before a run or a
-    staging reads or writes anything."""
+    staging reads or writes anything. Temporary partial intent uploads (*.json.tmp-*) are removed and never acted on."""
     for name, is_dir, _ in c.listing(JOURNAL) or []:
-        if is_dir or not name.endswith(".json") or not plain_name(name):
+        if is_dir or not plain_name(name):
+            continue
+        if TEMP_INTENT.fullmatch(name):
+            try:
+                c.remove(f"{JOURNAL}/{name}")
+            except ftplib.error_perm:
+                pass
+            continue
+        if not name.endswith(".json"):
             continue
         try:
             intent = json.loads(text_or_none(c, f"{JOURNAL}/{name}") or "")
@@ -444,9 +464,21 @@ class Console:
         self._ftp = None
         self._agent_ok = False
 
+    def _drop_ftp(self):
+        if self._ftp is not None:
+            try:
+                self._ftp.close()
+            except Exception:
+                pass
+            self._ftp = None
+
     def check_lock(self):
-        """The lock receipt, again: before every new connection."""
-        require_lock(self.host, self._env, self._alive)
+        """The lock receipt, again: before every command or FTP operation."""
+        try:
+            require_lock(self.host, self._env, self._alive)
+        except Failed:
+            self._drop_ftp()
+            raise
 
     # ---- vitacompanion's command server ----
     def cmd(self, chain, timeout=10):
@@ -487,13 +519,13 @@ class Console:
 
     # ---- FTP ----
     def ftp(self):
+        self.check_lock()
         if self._ftp is not None:
             try:
                 self._ftp.voidcmd("NOOP")
                 return self._ftp
             except ftplib.all_errors:
-                self._ftp = None
-        self.check_lock()
+                self._drop_ftp()
         c = ftplib.FTP()
         c.connect(self.host, 1337, timeout=60)
         c.login()
@@ -503,10 +535,16 @@ class Console:
     def close(self):
         if self._ftp is not None:
             try:
+                require_lock(self.host, self._env, self._alive)
+            except Failed:
+                self._drop_ftp()
+                return
+            try:
                 self._ftp.quit()
             except ftplib.all_errors + (EOFError,):  # all_errors is a tuple: nested in another, it raises TypeError
-                pass
-            self._ftp = None
+                self._drop_ftp()
+            else:
+                self._ftp = None
 
     def get(self, path):
         buf = io.BytesIO()
@@ -552,7 +590,8 @@ class Console:
     def exists(self, path):
         parent, name = posixpath.split(path)
         entries = self.listing(parent)
-        return entries is not None and any(n == name for n, _, _ in entries)
+        want = name.lower()  # ux0: is exFAT and case-insensitive
+        return entries is not None and any(n.lower() == want for n, _, _ in entries)
 
     def mkdirs(self, path):
         dev, _, rest = path.partition(":")
@@ -584,8 +623,10 @@ class Console:
             self.awake()
             try:
                 data = self.get(path)
-            except (ftplib.error_perm, OSError, EOFError):
-                self._ftp = None
+            except ftplib.error_perm:
+                pass
+            except LOST:
+                self.close()
             if data is not None and marker.encode() in data:
                 return data
             time.sleep(poll)
@@ -622,23 +663,32 @@ class Console:
         reply = self.cmd(f"launch {AGENT_TITLE}", timeout=5)
         start = time.time()
         last = None
+        lost = 0
         while time.time() - start < seconds:
             self.awake()
-            data = self.get_or_none(f"{AGENT_DIR}/result.txt")
-            if data is not None:
-                text = data.decode("utf-8", "replace")
-                out = text.splitlines()
-                if out and out[0] == f"id {token}" and out[-1] == f"DONE {token}":
-                    return out
-                raise Failed(f"the agent's answer isn't this request's (or is cut short): {text[:200]!r}")
-            err = self.get_or_none(f"{AGENT_DIR}/error.txt")
-            if err is not None and f"id {token}".encode() in err:
-                raise Failed(f"the agent couldn't write on the console: {err.decode('utf-8', 'replace').strip()[:300]}")
-            if progress:
-                p = self.get_or_none(f"{AGENT_DIR}/progress.txt")
-                if p and p != last:
-                    last = p
-                    progress(int(p.strip() or 0))
+            try:
+                data = self.get_or_none(f"{AGENT_DIR}/result.txt")
+                if data is not None:
+                    text = data.decode("utf-8", "replace")
+                    out = text.splitlines()
+                    if out and out[0] == f"id {token}" and out[-1] == f"DONE {token}":
+                        return out
+                    raise Failed(f"the agent's answer isn't this request's (or is cut short): {text[:200]!r}")
+                err = self.get_or_none(f"{AGENT_DIR}/error.txt")
+                if err is not None and f"id {token}".encode() in err:
+                    raise Failed(f"the agent couldn't write on the console: {err.decode('utf-8', 'replace').strip()[:300]}")
+                p = self.get_or_none(f"{AGENT_DIR}/progress.txt") if progress else None
+                lost = 0
+            except LOST as e:
+                lost += 1
+                self.close()
+                if lost >= AGENT_POLL_RETRIES:
+                    raise Failed(f"FTP to {self.host} failed {lost} times in a row while waiting for the agent ({e!r})")
+                time.sleep(3)
+                continue
+            if progress and p and p != last:
+                last = p
+                progress(int(p.strip() or 0))
             time.sleep(3)
         raise Failed(f"no answer from the agent in {seconds} s (launch: {reply!r})")
 

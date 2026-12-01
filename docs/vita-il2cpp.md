@@ -19,7 +19,7 @@ On a PS Vita (2026-11-30) it passes too: 121/121 in all 7 runs (4 non-incrementa
 | `tools/vita-il2cpp/emu.sh` | Runs the VPK headless on green's Vita3K instance 40 and fetches the logs. Every mode takes the `vita3k-40` lock and holds it through cleanup (a trap stops our containers); it refuses an instance another session owns. `--gdb '<cmd>'` attaches the guest debugger, `--hostgdb` runs Vita3K itself under host gdb (via `emu_hostgdb_remote.sh`), `--scenario NAME` runs a fault scenario that must abort. |
 | `tools/vita-il2cpp/size_report.py` | Bytes per section and origin, from the linker map. |
 | `tools/vita-il2cpp/vmprobe/` | A small VPK, built safe and UNSAFE, that checks VM threads on a console: creation, suspend, the context read and every register in it, memory ordering across cores with and without the GC's core fence, timings, and the folders the eboot can open ("On a console"). `build.sh` builds it on green, and `run.sh` runs it on a console inside the console's lock. |
-| `tools/vita-il2cpp/console.py` | vitacompanion's FTP and command servers: install a VPK, launch it, and fetch its log. Only inside the console's lock, with `RADICAL_VITA_HOST` set. |
+| `tools/vita-il2cpp/console.py` | Thin CLI over `tools/vita-console/device.py` for vitacompanion's FTP and command servers: install a VPK, launch it, and fetch its log. Takes `--host <ip>` explicitly and enforces the console allowlist and live lock receipt. |
 | `tools/vita-il2cpp/callers.sh`, `disasm_calls.sh` | On green: who calls a function in the ELF, and the calls in a function. |
 | `il2cpp-vita/` | The port: CMake build, platform config, our Baselib, `os/Vita`, the Boehm platform layer, and the host. |
 
