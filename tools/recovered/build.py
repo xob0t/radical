@@ -1178,8 +1178,9 @@ def stage_vpk(p, a):
     import vita
     # The GC mode: the option, else the pack's (what the game shipped with), else vita.py's default.
     gc = a.vita_gc_time_slice_ms if a.vita_gc_time_slice_ms is not None else p.pack.vita.gc_time_slice_ms
-    # Settings and inputs are checked before the last VPK goes: a bad value or an invalid package (e.g. a stray
-    # cpp/extra.cpp) leaves the last VPK and its record as they were.
+    # Settings and inputs are checked before the build runs, and vita.build stages downloads before replacing
+    # files in p.vpk: a bad value, an invalid package, a lost lock, or a VPK checksum mismatch leaves the last
+    # VPK and its record intact.
     try:
         vita.settings(a.vita_heap_mb, a.vita_opt, gc)
         vita.title_id(p.package)
@@ -1187,7 +1188,6 @@ def stage_vpk(p, a):
         vita.unity_files(p.unity)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
-    invalidate(p, "vpk")
     try:
         used = vita.build(p.package, p.unity, inside_work(p.vpk), host=a.vita_host, jobs=a.vita_jobs,
                           heap_mb=a.vita_heap_mb, opt=a.vita_opt, gc_time_slice_ms=gc)

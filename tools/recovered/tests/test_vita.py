@@ -193,6 +193,30 @@ class VitaPackage(Chain):
         self.assertEqual((self.p.vpk / "radical_vita_game.vpk").read_bytes(), b"good vpk")
         self.assertEqual(record.read_bytes(), before)
 
+    def test_stage_vpk_keeps_previous_vpk_on_lock_loss(self):
+        """A lock loss or checksum mismatch during vita.build leaves the previous local VPK and its record intact."""
+        self.chain()
+        build.stage_package(self.p, self.a)
+        for part in vita.UNITY_PARTS:
+            (self.unity / "il2cpp" / part).mkdir(parents=True, exist_ok=True)
+            (self.unity / "il2cpp" / part / "a.c").write_text("abc", encoding="utf-8")
+        (self.unity / "il2cpp" / "libil2cpp" / "il2cpp-api.h").write_text("x", encoding="utf-8")
+        after = build.sha256(build.record_file(self.p, "package")[0])
+        self.p.vpk.mkdir()
+        (self.p.vpk / "radical_vita_game.vpk").write_bytes(b"good vpk")
+        build.write_record(self.p, self.a, "vpk", after, ["radical_vita_game.vpk"])
+        record = build.record_file(self.p, "vpk")[0]
+        before = record.read_bytes()
+        a = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
+                           "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
+                           "vita_opt": None, "vita_host": "green", "vita_jobs": 1})()
+        with mock.patch.object(vita, "build", side_effect=vita.Failed("remote lock ownership lost")), \
+                self.assertRaises(SystemExit) as e:
+            build.stage_vpk(self.p, a)
+        self.assertIn("remote lock ownership lost", str(e.exception))
+        self.assertEqual((self.p.vpk / "radical_vita_game.vpk").read_bytes(), b"good vpk")
+        self.assertEqual(record.read_bytes(), before)
+
     def test_stage_vpk_records_replaced_package_and_rejects_post_upload_edit(self):
         """Finding 2: stage_vpk records the package actually uploaded under the lock (if replaced during lock wait
         with a valid package), and refuses if the package changes after upload."""
@@ -462,7 +486,11 @@ class VitaBuild(unittest.TestCase):
         locks_taken = []
         sent_targets = []
         docker_cmds = []
+        scp_sources = []
         swapped = [False]
+        vpk_bytes = b"vpk-b"
+        import hashlib
+        vpk_sha = hashlib.sha256(vpk_bytes).hexdigest()
 
         @contextlib.contextmanager
         def fake_lock(host, name, **kw):
@@ -470,19 +498,27 @@ class VitaBuild(unittest.TestCase):
             if name == "game-AAAA00001" and not swapped[0]:
                 swapped[0] = True
                 write_pkg("BBBB00002", "int b;\n")
-            yield None
+            yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", f"tok-{name}", None)
 
         out = d / "out"
+
+        def fake_ssh(host, cmd, stdin=None, **kw):
+            if "game-BBBB00002.owner" in cmd and cmd.startswith("cat "):
+                return "tok-game-BBBB00002\n"
+            return ""
 
         def fake_run(cmd, **kw):
             if cmd[0] == "ssh" and "docker run" in cmd[-1]:
                 docker_cmds.append(cmd[-1])
-            elif cmd[0] == "scp" and cmd[-2].endswith("radical_vita_game.vpk"):
-                Path(cmd[-1]).write_bytes(b"vpk-b")
-            return type("R", (), {"returncode": 0})()
+                line = f"{vita.ARTIFACT_SHA_PREFIX}tok-game-BBBB00002 radical_vita_game.vpk {vpk_sha}\n"
+                return type("R", (), {"returncode": 0, "stdout": line.encode("utf-8")})()
+            if cmd[0] == "scp" and cmd[-2].endswith("radical_vita_game.vpk"):
+                scp_sources.append(cmd[-2])
+                Path(cmd[-1]).write_bytes(vpk_bytes)
+            return type("R", (), {"returncode": 0, "stdout": b""})()
 
         with mock.patch.object(vita, "remote_lock", fake_lock), \
-                mock.patch.object(vita, "ssh", return_value=""), \
+                mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
                 mock.patch.object(vita, "publish_unity", return_value=(False, "u" * 64, "/opt/vita3k/radical/unity-il2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", side_effect=lambda h, fl, rd, *a, **k: (sent_targets.append(rd), (False, vita.content_digest(fl)))[1]), \
@@ -496,6 +532,157 @@ class VitaBuild(unittest.TestCase):
         self.assertEqual(used["package_record"], want_rec)
         self.assertTrue(all("/game/BBBB00002/" in t for t in sent_targets), sent_targets)
         self.assertIn("--label radical.game-build=BBBB00002", docker_cmds[0])
+        self.assertEqual(len(scp_sources), 1)
+        self.assertIn("/game/BBBB00002/out-tok-game-BBBB00002/radical_vita_game.vpk", scp_sources[0])
+        self.assertEqual((out / "radical_vita_game.vpk").read_bytes(), vpk_bytes)
+
+    def test_lock_loss_during_download_fails_and_keeps_previous_vpk(self):
+        """If the lock is lost during VPK download (another build takes the lock and replaces the output, or the lock
+        SSH session drops, or the owner token changes), vita.build fails and leaves the previous local VPK intact."""
+        import hashlib
+        d = fresh("vita-lock-loss-download")
+        pkg = d / "pkg"
+        (pkg / "cpp").mkdir(parents=True)
+        (pkg / "cpp" / "Game.cpp").write_text("int a;\n", encoding="utf-8")
+        (pkg / "il2cpp_data" / "Metadata").mkdir(parents=True)
+        (pkg / "il2cpp_data" / "Metadata" / "global-metadata.dat").write_bytes(b"meta")
+        (pkg / "radical-game.txt").write_text("title_id DEMO00001\ntitle Demo\n", encoding="utf-8")
+        outs = {
+            "cpp/Game.cpp": vita.sha256(pkg / "cpp" / "Game.cpp"),
+            "il2cpp_data/Metadata/global-metadata.dat": vita.sha256(pkg / "il2cpp_data" / "Metadata" / "global-metadata.dat"),
+            "radical-game.txt": vita.sha256(pkg / "radical-game.txt"),
+        }
+        (pkg / "provenance.json").write_text(json.dumps({"stage": "package", "outputs": outs}), encoding="utf-8")
+        unity = d / "unity"
+        for part in vita.UNITY_PARTS:
+            (unity / "il2cpp" / part).mkdir(parents=True)
+            (unity / "il2cpp" / part / "a.c").write_text("u", encoding="utf-8")
+        (unity / "il2cpp" / "libil2cpp" / "il2cpp-api.h").write_text("x", encoding="utf-8")
+
+        build1_vpk = b"build-1-vpk"
+        build1_sha = hashlib.sha256(build1_vpk).hexdigest()
+        build2_vpk = b"build-2-other-vpk"
+        prev_vpk = b"previous-local-vpk"
+
+        cases = (
+            ("replaced_vpk_and_owner_changed", build2_vpk, "tok-build-2", None),
+            ("owner_changed_during_download", build1_vpk, "tok-build-2", None),
+            ("session_dropped_during_download", build1_vpk, "tok-build-1", 255),
+        )
+        for label, downloaded_bytes, owner_after_scp, poll_after_scp in cases:
+            with self.subTest(case=label):
+                out = d / f"out-{label}"
+                out.mkdir()
+                (out / "radical_vita_game.vpk").write_bytes(prev_vpk)
+                state = {"owner": "tok-build-1", "poll": None}
+
+                class FakeProc:
+                    def poll(self):
+                        return state["poll"]
+
+                @contextlib.contextmanager
+                def fake_lock(host, name, **kw):
+                    yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-build-1", FakeProc())
+
+                def fake_ssh(host, cmd, stdin=None, **kw):
+                    if ".owner" in cmd and cmd.startswith("cat "):
+                        return state["owner"] + "\n"
+                    return ""
+
+                def fake_run(cmd, **kw):
+                    if cmd[0] == "ssh" and "docker run" in cmd[-1]:
+                        prefix = getattr(vita, "ARTIFACT_SHA_PREFIX", "RADICAL_ARTIFACT_SHA256 ")
+                        line = f"{prefix}tok-build-1 radical_vita_game.vpk {build1_sha}\n"
+                        return type("R", (), {"returncode": 0, "stdout": line.encode("utf-8")})()
+                    if cmd[0] == "scp" and cmd[-2].endswith("radical_vita_game.vpk"):
+                        # Simulate lock loss occurring during the scp download.
+                        state["owner"] = owner_after_scp
+                        state["poll"] = poll_after_scp
+                        Path(cmd[-1]).write_bytes(downloaded_bytes)
+                    return type("R", (), {"returncode": 0, "stdout": b""})()
+
+                with mock.patch.object(vita, "remote_lock", fake_lock), \
+                        mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
+                        mock.patch.object(vita, "source_files", return_value=[]), \
+                        mock.patch.object(vita, "publish_unity", return_value=(False, "u" * 64, "/opt/vita3k/radical/unity-il2cpp-v2-" + "u" * 16)), \
+                        mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
+                        mock.patch.object(vita.subprocess, "run", side_effect=fake_run), \
+                        self.assertRaises(vita.Failed):
+                    vita.build(pkg, unity, out)
+                # The previous local VPK must remain intact and untouched, with no temp dir left behind.
+                self.assertEqual((out / "radical_vita_game.vpk").read_bytes(), prev_vpk)
+                self.assertEqual([p.name for p in out.iterdir()], ["radical_vita_game.vpk"])
+
+    def test_lock_ownership_checked_on_cache_hit_orphan_sweep_and_container(self):
+        """Self-review lock-loss checks: send() checks lock ownership even on a digest cache hit, orphan sweep checks
+        owner token before docker ps / docker rm, and the container script verifies owner token and input markers."""
+        d = fresh("vita-lock-steps")
+        f = d / "a.txt"
+        f.write_bytes(b"same")
+        files = [(f, "a.txt")]
+        digest = vita.content_digest(files)
+
+        # 1. send() cache hit must check lock.check_alive() and include lock token in remote cat command.
+        class DeadProc:
+            def poll(self):
+                return 255
+
+        dead_lock = vita._Lock("/opt/vita3k/radical/locks/game-DEMO00001.owner", "tok-dead", DeadProc())
+        with mock.patch.object(vita, "ssh", return_value=digest + "\n"), \
+                self.assertRaisesRegex(vita.Failed, "ssh session ended"):
+            vita.send("green", files, "/opt/vita3k/radical/game/DEMO00001/src", lock=dead_lock)
+
+        seen_cat_cmds = []
+        live_lock = vita._Lock("/opt/vita3k/radical/locks/game-DEMO00001.owner", "tok-live", None)
+        with mock.patch.object(vita, "ssh", side_effect=lambda h, cmd, **kw: (seen_cat_cmds.append(cmd), digest + "\n")[1]):
+            uploaded, got = vita.send("green", files, "/opt/vita3k/radical/game/DEMO00001/src", lock=live_lock)
+        self.assertFalse(uploaded)
+        self.assertEqual(got, digest)
+        self.assertEqual(len(seen_cat_cmds), 1)
+        self.assertIn("tok-live", seen_cat_cmds[0])
+        self.assertIn("game-DEMO00001.owner", seen_cat_cmds[0])
+
+        # 2. Orphan sweep and docker run script must both check owner token before mutating remote state.
+        ssh_cmds = []
+        docker_cmds = []
+
+        @contextlib.contextmanager
+        def fake_lock(host, name, **kw):
+            yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-step", None)
+
+        def fake_ssh(host, cmd, **kw):
+            ssh_cmds.append(cmd)
+            if ".owner" in cmd and cmd.startswith("cat "):
+                return "tok-step\n"
+            return ""
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "ssh" and "docker run" in cmd[-1]:
+                docker_cmds.append(cmd[-1])
+            return type("R", (), {"returncode": 1, "stdout": b""})()
+
+        with mock.patch.object(vita, "title_id", return_value="DEMO00001"), \
+                mock.patch.object(vita, "package_files", return_value=([], "p" * 64)), \
+                mock.patch.object(vita, "package_snapshot", return_value=([], "p" * 64, "r" * 64, "DEMO00001")), \
+                mock.patch.object(vita, "unity_files", return_value=[]), \
+                mock.patch.object(vita, "source_files", return_value=[]), \
+                mock.patch.object(vita, "remote_lock", fake_lock), \
+                mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
+                mock.patch.object(vita, "publish_unity", return_value=(False, "u" * 64, "/opt/vita3k/radical/unity-il2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
+                mock.patch.object(vita.subprocess, "run", side_effect=fake_run), \
+                self.assertRaises(vita.Failed):
+            vita.build(d / "pkg", d / "unity", d / "out")
+
+        orphan_cmd = next(c for c in ssh_cmds if "docker ps -aq" in c)
+        self.assertLess(orphan_cmd.index("tok-step"), orphan_cmd.index("docker ps -aq"))
+        self.assertIn("rm -rf /opt/vita3k/radical/game/DEMO00001/out-*", orphan_cmd)
+        self.assertEqual(len(docker_cmds), 1)
+        self.assertLess(docker_cmds[0].index("tok-step"), docker_cmds[0].index("rm -f build/CMakeCache.txt"))
+        self.assertIn("/w/locks/game-DEMO00001.owner", docker_cmds[0])
+        self.assertIn("/w/game/DEMO00001/out-tok-step", docker_cmds[0])
+        self.assertIn("s" * 64, docker_cmds[0])
+        self.assertIn("p" * 64, docker_cmds[0])
 
     def test_build_hashes_inside_lock_and_cleans_orphans_first(self):
         """Findings 1, 2 & 3: inside remote_lock, orphan containers are removed (without pipe-masking docker ps
