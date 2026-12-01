@@ -1348,7 +1348,7 @@ void prime_review_tests() {
     };
     {
         // An older voice plays, below half its ring after its disk stalled, when a new stream whose start is in
-        // memory opens. The new stream's first read of the disk (350 ms: a card busy then) comes after the older
+        // memory opens. The new stream's first read of the disk (250 ms: a card busy then) comes after the older
         // stream's top-up, so the older voice never underruns: its output is its clip, sample for sample, from its
         // first sound to the end. (Before the fix the new stream, emptier, was topped up first, and the older voice
         // ran dry during its read.)
@@ -1372,10 +1372,10 @@ void prime_review_tests() {
             render_block(rig);
             std::this_thread::sleep_for(std::chrono::milliseconds(23));
         }
-        // 10 blocks more: about 5,700 of its 22,050 frames are left, below half. With the top-up that waited, it
-        // has about 11,000 when the new stream opens: enough for 350 ms after one more top-up, not without it.
-        for (int i = 0; i < 10; i++) render_block(rig);
-        new_bytes->delay_once_ms = 350;
+        // 13 blocks more: about 2,600 of its 22,050 frames are left. With the top-up that waited it has 8,000-10,000
+        // when the new stream opens, below half: enough for 250 ms after one more top-up, not without it.
+        for (int i = 0; i < 13; i++) render_block(rig);
+        new_bytes->delay_once_ms = 250;
         b.clip = fresh;
         rig.mixer.play(b);
         old_bytes->hold = false;
@@ -1387,8 +1387,47 @@ void prime_review_tests() {
             if (rig.l(f) != clip_l((f - s0) % spec.samples)) bad = f - s0;
         check(fresh->start_cached(0, 4096) && s0 >= 0 && bad < 0 && old_bytes->waiting.load(),
               "an older voice below half its ring, and a new stream with its start in memory whose first disk read "
-              "takes 350 ms: the older voice never underruns (%lld frames exact%s)", (long long)(total - std::max<int64_t>(0, s0)),
+              "takes 250 ms: the older voice never underruns (%lld frames exact%s)", (long long)(total - std::max<int64_t>(0, s0)),
               bad >= 0 ? (", first wrong at " + std::to_string(bad)).c_str() : "");
+    }
+    {
+        // The other way round: an older voice at half its ring or more, on a disk whose reads take 80 ms, and a new
+        // stream whose start is in memory (4,096 frames, 93 ms). The new stream's first top-up (a quick read) comes
+        // before the older stream's, which can wait: the new voice never underruns either. (With every older stream
+        // first, the new voice ran dry behind the older one's read: T2D's sound effects on a PS Vita, behind the
+        // music's and the other effects' card reads.)
+        std::vector<uint8_t> quiet = make_bank(spec);  // the older clip is silent: the output is the new voice's
+        std::fill(quiet.begin() + 0x3c + 8, quiet.end(), uint8_t(0));
+        std::string err;
+        auto old_bytes = std::make_shared<HoldBytes>(quiet);
+        ClipAudio::set_read_ahead(4096, 8 << 20);
+        auto older = ClipAudio::load("older, silent", old_bytes, LoadType::Streaming, &err);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+        auto fresh = ClipAudio::load("new", std::make_shared<HoldBytes>(bank), LoadType::Streaming, &err);
+        RtRig rig(44100);
+        Source a, b;
+        a.clip = older;
+        a.loop = true;
+        rig.mixer.play(a);
+        run_realtime(rig, 16 * 1024);
+        old_bytes->delay_ms = 80;  // a top-up is one or two reads: it keeps up, with little to spare
+        run_realtime(rig, 8 * 1024);
+        b.clip = fresh;
+        const size_t from = rig.out.size() / 2;
+        rig.mixer.play(b);
+        run_realtime(rig, 40 * 1024);
+        int64_t s0 = -1;
+        for (size_t i = from; i < rig.out.size() / 2 && s0 < 0; i++)
+            if (rig.out[2 * i] != 0) s0 = int64_t(i);
+        int64_t bad = -1;
+        const int64_t total = int64_t(rig.out.size() / 2);
+        for (int64_t f = s0; s0 >= 0 && f < total && f - s0 < spec.samples && bad < 0; f++)
+            if (rig.l(f) != clip_l(f - s0)) bad = f - s0;
+        check(fresh->start_cached(0, 4096) && s0 >= 0 && bad < 0,
+              "an older voice at half its ring or more on an 80 ms disk, and a new stream with its start in memory: "
+              "the new voice never underruns (%lld frames exact%s)", (long long)(total - std::max<int64_t>(0, s0)),
+              bad >= 0 ? (", first wrong at " + std::to_string(bad)).c_str() : "");
+        old_bytes->delay_ms = 0;
     }
     {
         // The loader waits to prime while a read the frame waits for is in progress, and a Play queued meanwhile wakes

@@ -32,8 +32,8 @@
 // first, before the top-ups, from memory only: that open reads no file, and one that finds its first
 // part isn't all in memory (a Vorbis clip's packets needn't be the size start_cached estimates) stops
 // there and opens later as the others do. Its voice starts at the next DSP block. A new stream's
-// first top-up, which may read the file, comes after the top-ups of every stream that played before
-// it, and waits for another pass of those while one is still below half (2 passes at most). The
+// first top-up, which may read the file, comes after the top-ups of the older streams below half,
+// and before those of the older ones at half or more (a quarter second or more in their ring). The
 // loader reads a bank in pieces and waits between them while a stream that plays is below half. A
 // stream whose voice is gone (Stop, another Play, the source destroyed) before it opened is never
 // opened. Files are shared through SharedFile, which opens a file again rather than hold one reader
@@ -131,7 +131,7 @@ public:
 
     std::atomic<bool> loop{false};
     // The streamer's own (no other thread reads it): it was topped up since it opened. Until then it is a new
-    // stream, whose refill waits for the streams that played before it (Mixer::streamer_main).
+    // stream, whose refill waits for the older streams below half (Mixer::streamer_main).
     bool topped_up = false;
     std::atomic<bool> released{false};   // the mixer is done with it: the streamer neither opens nor fills it
     std::atomic<bool> cancelled{false};  // no voice will start on it (main thread): the streamer doesn't open it

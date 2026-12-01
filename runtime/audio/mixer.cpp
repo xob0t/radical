@@ -1133,10 +1133,11 @@ bool Mixer::open_on_streamer(Stream& s, bool from_memory) {
 
 void Mixer::streamer_main() {
     worker_thread_logs();
-    std::vector<std::pair<size_t, std::shared_ptr<Stream>>> work, fresh;  // with what each held when looked at
+    // The streams to top up, with what each held when looked at: older ones below half, new ones (not topped up since
+    // they opened), and the older ones at half or more.
+    std::vector<std::pair<size_t, std::shared_ptr<Stream>>> urgent, fresh, rest;
     std::vector<std::shared_ptr<Stream>> opening, cached;
-    int opens_held = 0;   // passes an open waited for the streams that play
-    int fresh_held = 0;   // passes new streams' first top-ups waited for the older ones
+    int opens_held = 0;  // passes an open waited for the streams that play
     // Streams whose first part is in memory open before anything else: such an open reads no file (from memory: one
     // that finds its first part isn't all there stops short of the file, and opens later as any other), and its voice
     // starts at the next block. They are looked for at each pass and, when a Play made one (cached_pending_), before
@@ -1156,8 +1157,9 @@ void Mixer::streamer_main() {
     };
     auto by_held = [](const auto& a, const auto& b) { return a.first < b.first; };
     while (!quit_.load()) {
-        work.clear();
+        urgent.clear();
         fresh.clear();
+        rest.clear();
         opening.clear();
         cached_pending_.store(false);
         size_t done = open_cached();
@@ -1169,40 +1171,26 @@ void Mixer::streamer_main() {
                 if (!s->settled()) {
                     if (!s->cancelled.load()) opening.push_back(s);  // a voice still waits for it
                 } else if (s->file_backed() && s->wants_fill()) {
-                    (s->topped_up ? work : fresh).emplace_back(s->available(), s);
+                    (!s->topped_up ? fresh : s->low() ? urgent : rest).emplace_back(s->available(), s);
                 }
             }
         }
-        // The streams that played before this pass first, the emptiest first: a voice hears a refill that comes late.
-        // (Sorted on what they held when looked at: the mixer reads them meanwhile.)
-        std::sort(work.begin(), work.end(), by_held);
+        // The top-ups, each list the emptiest first (sorted on what they held when looked at: the mixer reads them
+        // meanwhile). First the older streams below half: a voice hears a refill that comes late, and a new stream's
+        // first top-up, which may read the card for a long while, must not come before them. Then the new streams'
+        // first top-ups: their voices start on the first part the open decoded, a few blocks. Then the older streams
+        // at half or more, which hold a quarter second or more. (All older ones first made the new voices run dry on
+        // a PS Vita, behind the card reads of streams that didn't need them yet.)
         bool low = false;
-        for (const auto& w : work) {
-            if (cached_pending_.exchange(false)) done += open_cached();
-            done += w.second->fill(8192);
-            low = low || w.second->low();
-        }
-        // Then the new streams' first top-ups. Their voices start on the first part the open decoded; a top-up may
-        // read the file for a long while (a card busy with other reads), and an older voice's refill must not wait
-        // behind it. While an older stream is still below half they wait for another pass of the older ones' top-ups
-        // (2 at most: a new voice's first part lasts a few blocks).
-        bool fresh_low = false;
-        if (!fresh.empty()) {
-            if (low && done > 0 && fresh_held < 2) {
-                fresh_held++;
-                for (const auto& f : fresh) fresh_low = fresh_low || f.second->low();
-            } else {
-                fresh_held = 0;
-                std::sort(fresh.begin(), fresh.end(), by_held);
-                for (const auto& f : fresh) {
-                    if (cached_pending_.exchange(false)) done += open_cached();
-                    done += f.second->fill(8192);
-                    f.second->topped_up = true;
-                    fresh_low = fresh_low || f.second->low();
-                }
+        for (auto* list : {&urgent, &fresh, &rest}) {
+            std::sort(list->begin(), list->end(), by_held);
+            for (const auto& w : *list) {
+                if (cached_pending_.exchange(false)) done += open_cached();
+                done += w.second->fill(8192);
+                w.second->topped_up = true;
+                low = low || w.second->low();
             }
         }
-        low = low || fresh_low;
         // What is left to open reads the file (cached ones opened above have settled).
         opening.erase(std::remove_if(opening.begin(), opening.end(), [](const auto& s) { return s->settled(); }),
                       opening.end());
