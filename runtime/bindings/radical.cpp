@@ -7,13 +7,24 @@
 // unaffected. IL2CPP resolves an icall by its full name at its first call, as it does Unity's.
 #include <cstdint>
 
+#include "core/platform.h"
 #include "render/texture_pack.h"
 #include "scripting/icalls.h"
+#include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 
 using namespace radical;
 
 namespace {
+
+// static extern string Radical.Runtime.Target()
+//
+// Which host Radical is running on: "pc" on PC, "vita" on the PS Vita. Lets shared game-pack IL
+// (recovered once and linked per target) distinguish the host at run time without changing
+// UnityEngine.Application.platform.
+RADICAL_ICALL("Radical.Runtime::Target()", Il2CppString*, radical_runtime_target, ()) {
+    return il2cpp::il2cpp_string_new(platform::target());
+}
 
 // static extern int Radical.TexturePack.Preload(string group, int priority)
 //

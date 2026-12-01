@@ -93,4 +93,6 @@ int32_t system_language() {
     return language;
 }
 
+const char* target() { return "vita"; }
+
 }  // namespace radical::platform
