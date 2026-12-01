@@ -10,13 +10,26 @@
 
 struct Il2CppClass;
 
+namespace radical::serialize {
+class SerializedFile;
+}
+
 namespace radical {
 
 class TextAsset final : public Object {
 public:
     TextAsset() : Object(ClassID::TextAsset, DeferRegister{}) { register_object(); }
     ~TextAsset() override { begin_destroy(); }
-    std::string bytes;  // m_Script: the file's bytes, text or binary
+    std::string bytes;  // m_Script: populated for runtime-created or small serialized TextAssets
+    // Lazy file backing for large serialized TextAssets (avoids pinning multi-MB blobs in C heap).
+    const serialize::SerializedFile* lazy_file = nullptr;
+    uint64_t lazy_offset = 0;
+    uint32_t lazy_size = 0;
+
+    bool is_lazy() const { return lazy_file != nullptr; }
+    size_t byte_size() const { return lazy_file ? size_t(lazy_size) : bytes.size(); }
+    bool read_bytes(void* dst, size_t max_len) const;
+    bool read_slice(uint64_t rel_offset, void* dst, size_t len) const;
 };
 
 // Clip metadata as serialized. No decoding or playback: the audio engine comes later.

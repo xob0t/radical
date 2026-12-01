@@ -175,12 +175,24 @@ std::vector<CheckResult> check_draws(int source_limit, int target, const std::st
                             hex(src.sha256, 32).substr(0, 16) + "...)");
             continue;
         }
-        const auto* bytes = reinterpret_cast<const uint8_t*>(text->bytes.data());
+        std::vector<uint8_t> lazy_buf;
+        const size_t nbytes = text->byte_size();
+        const uint8_t* bytes = nullptr;
+        if (text->is_lazy()) {
+            lazy_buf.resize(nbytes);
+            if (!text->read_bytes(lazy_buf.data(), nbytes)) {
+                fail_all(k, "failed to read lazy TextAsset '" + text->name + "'");
+                continue;
+            }
+            bytes = lazy_buf.data();
+        } else {
+            bytes = reinterpret_cast<const uint8_t*>(text->bytes.data());
+        }
         // From format 6 the engine identifies a source by its XXH3-128, not its SHA-256: the bytes
         // the SHA-256 found must have the manifest's XXH3-128 too, or the game would decode them.
         if (man.sources_by_xxh3()) {
             uint8_t x[16];
-            xxh3_128(bytes, text->bytes.size(), x);
+            xxh3_128(bytes, nbytes, x);
             if (std::memcmp(x, src.xxh3, 16) != 0) {
                 fail_all(k, "its bytes have the manifest's SHA-256 but XXH3-128 " + hex(x, 16) + ", not the manifest's " +
                                 hex(src.xxh3, 16));
@@ -189,7 +201,7 @@ std::vector<CheckResult> check_draws(int source_limit, int target, const std::st
         }
         std::unique_ptr<Texture2D> tex_a(new Texture2D()), tex_b(new Texture2D());
         tex_a->mip_count = tex_b->mip_count = 1;
-        bool ok_a = tex_a->load_image(bytes, text->bytes.size(), false);
+        bool ok_a = tex_a->load_image(bytes, nbytes, false);
         // RGBA 4444 pages hold each channel rounded to 4 bits, to nearest: the source is drawn
         // rounded the same way, so both draws blend the same texels.
         if (ok_a && rgba4444) {
@@ -204,7 +216,7 @@ std::vector<CheckResult> check_draws(int source_limit, int target, const std::st
 #endif
         }
         if (ok_a) tex_a->apply(false, true);
-        bool ok_b = adopt(tex_b.get(), bytes, text->bytes.size(), true);
+        bool ok_b = adopt(tex_b.get(), bytes, nbytes, true);
         if (!ok_a || !ok_b) {
             fail_all(k, ok_a ? "its bytes don't make a stand-in" : "its bytes don't decode");
             continue;

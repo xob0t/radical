@@ -669,6 +669,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!pack_manifest.empty()) {
         render::texture_pack::OpenOptions options;
         if (preload_mib >= 0) options.preload_bytes = size_t(uint64_t(preload_mib) << 20);
+        options.cache_dir = narrow(run_dir);
         if (!render::texture_pack::open(narrow(pack_manifest),
                                         pack_budget_mib < 0 ? render::texture_pack::kNoBudget : size_t(uint64_t(pack_budget_mib) << 20),
                                         options))

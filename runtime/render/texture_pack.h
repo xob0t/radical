@@ -85,6 +85,8 @@ struct OpenOptions {
     // prepared, being uploaded and pooled, expanded texels included. 0: no loading ahead. Only a
     // manifest with page groups loads ahead.
     size_t preload_bytes = kDefaultPreloadBytes;
+    // Optional writable directory for source-cache.bin (verified TextAsset -> source mappings, like shader-cache).
+    std::string cache_dir;
 };
 // Opens a manifest; its pages are files in the same folder, which stays open (pinned) until the pack
 // closes (render/texture_pack_file.h, PackFolder). budget_bytes caps the device bytes the pages hold
@@ -110,6 +112,9 @@ using Reread = std::function<bool(std::vector<uint8_t>& storage, const uint8_t*&
 // ImageConversion.LoadImage: true if `data` is one of the sources, after making `t` its stand-in.
 // False (t untouched) for other bytes, and for a source with no way to read it again.
 bool adopt(Texture2D* t, const uint8_t* data, size_t size, bool mark_non_readable, Reread reread = nullptr);
+// Direct TextAsset adoption (Radical.TexturePack.LoadImage): identifies `text` without copying its bytes
+// into managed memory, using source-cache.bin when verified on an earlier run or streaming its digest once.
+bool adopt_text_asset(Texture2D* t, const TextAsset* text, bool mark_non_readable);
 // TextAsset.bytes handed out a copy of `text`'s bytes at `data`: a hint for adopt, which then needn't
 // look for the TextAsset by comparing every same-size one's bytes (render/texture_pack.cpp,
 // find_text_asset). Called on the main thread. A hint's TextAsset is used only once its own bytes are

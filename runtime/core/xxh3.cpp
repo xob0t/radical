@@ -11,6 +11,28 @@
 
 namespace radical {
 
+Xxh3_128::Xxh3_128() : state_(XXH3_createState()) {
+    if (state_) XXH3_128bits_reset(static_cast<XXH3_state_t*>(state_));
+}
+
+Xxh3_128::~Xxh3_128() {
+    if (state_) XXH3_freeState(static_cast<XXH3_state_t*>(state_));
+}
+
+void Xxh3_128::update(const void* data, size_t size) {
+    if (state_ && size) XXH3_128bits_update(static_cast<XXH3_state_t*>(state_), data, size);
+}
+
+void Xxh3_128::finish(uint8_t out[16]) {
+    if (!state_) {
+        for (int i = 0; i < 16; i++) out[i] = 0;
+        return;
+    }
+    XXH128_canonical_t c;
+    XXH128_canonicalFromHash(&c, XXH3_128bits_digest(static_cast<XXH3_state_t*>(state_)));
+    for (int i = 0; i < 16; i++) out[i] = c.digest[i];
+}
+
 void xxh3_128(const void* data, size_t size, uint8_t out[16]) {
     XXH128_canonical_t c;
     XXH128_canonicalFromHash(&c, XXH3_128bits(data, size));

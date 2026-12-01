@@ -778,6 +778,7 @@ bool open_texture_pack() {
     options.pages_fast_memory_only = automatic;
     options.manifest_sha256 = digest;
     options.preload_bytes = size_t(preload_mib << 20);
+    options.cache_dir = g_out;
     double t0 = platform::now();
     if (!render::texture_pack::open(manifest, size_t(bytes), options)) {
         RERROR("host", "texture pack %s can't be opened (stage it with the game port's tool, or set texture_pack none)",

@@ -1,11 +1,13 @@
 #include "assets/asset_objects.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 
 #include "assets/assets.h"
 #include "audio/audio.h"
 #include "core/log.h"
+#include "serialize/serialized_file.h"
 
 namespace radical {
 
@@ -48,7 +50,44 @@ const ser::Field kClipFields[] = {
 #undef CF
 const ser::FieldTable kClipTable = {"AudioClip (assets)", kClipFields, sizeof(kClipFields) / sizeof(kClipFields[0])};
 
+// Large serialized TextAssets (> 64 KiB) keep only their file slice so multi-MB PNGs/data aren't pinned
+// in the C heap forever. Reads only the first <= 512 bytes to parse m_Name and m_Script's offset/size.
+bool try_load_lazy_text_asset(ser::ObjectHandle h, TextAsset*& out) {
+    constexpr uint32_t kLazyThreshold = 64 * 1024;
+    if (!h.file || !h.info || h.info->size <= kLazyThreshold) return false;
+    const ser::TypeLayout& l = h.file->layout(*h.info);
+    if (!l.tree || l.tree->nodes.empty()) return false;
+    const uint32_t c0 = l.tree->first_child(0);
+    if (c0 == ser::kNoNode || std::strcmp(l.tree->name(c0), "m_Name") != 0 || l.tree->nodes[c0].prim != ser::Prim::String)
+        return false;
+    const uint32_t c1 = l.tree->next_sibling(0, c0);
+    if (c1 == ser::kNoNode || std::strcmp(l.tree->name(c1), "m_Script") != 0) return false;
+    const ser::Prim p1 = l.tree->nodes[c1].prim;
+    if (p1 != ser::Prim::String && p1 != ser::Prim::TypelessData) return false;
+
+    uint8_t head[512];
+    const size_t head_len = std::min<size_t>(h.info->size, sizeof head);
+    if (!h.file->read_range(h.info->offset, head, head_len)) return false;
+    ser::ByteReader r(head, head_len, h.file->big_endian());
+    std::string name;
+    if (!r.aligned_string(name)) return false;
+    const int32_t script_len = r.i32();
+    if (!r.ok() || script_len < 0) return false;
+    const uint64_t rel_off = r.pos();
+    if (rel_off + uint64_t(script_len) > h.info->size) return false;
+
+    auto* t = new TextAsset();
+    t->name = std::move(name);
+    t->lazy_file = h.file;
+    t->lazy_offset = h.info->offset + rel_off;
+    t->lazy_size = uint32_t(script_len);
+    out = t;
+    return true;
+}
+
 Object* load_text_asset(ser::ObjectHandle h) {
+    TextAsset* lazy = nullptr;
+    if (try_load_lazy_text_asset(h, lazy)) return lazy;
     u::TextAsset data;
     if (!assets::db().load_into(h, u::TextAsset::kFields, &data)) return nullptr;
     auto* t = new TextAsset();
@@ -82,6 +121,24 @@ const bool g_registered = (assets::register_factory(ClassID::TextAsset, load_tex
 uint32_t le32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 
 }  // namespace
+
+bool TextAsset::read_bytes(void* dst, size_t max_len) const {
+    const size_t n = byte_size();
+    if (max_len < n) return false;
+    if (n == 0) return true;
+    if (lazy_file) return lazy_file->read_range(lazy_offset, dst, n);
+    std::memcpy(dst, bytes.data(), n);
+    return true;
+}
+
+bool TextAsset::read_slice(uint64_t rel_offset, void* dst, size_t len) const {
+    const size_t n = byte_size();
+    if (rel_offset > n || len > n - rel_offset) return false;
+    if (len == 0) return true;
+    if (lazy_file) return lazy_file->read_range(lazy_offset + rel_offset, dst, len);
+    std::memcpy(dst, bytes.data() + rel_offset, len);
+    return true;
+}
 
 AudioClip::~AudioClip() {
     begin_destroy();
