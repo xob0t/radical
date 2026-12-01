@@ -57,7 +57,7 @@ public:
             if (r < 0) {
                 // The port is reopened (a few tries); if that fails, the mix goes on on the wall
                 // clock, as the null output, so the mixer and dspTime never stop.
-                RERROR("audio", "sceAudioOutOutput failed: 0x%08x; reopening the port", unsigned(r));
+                RERROR_NOWAIT("audio", "sceAudioOutOutput failed: 0x%08x; reopening the port", unsigned(r));
                 close();
                 bool reopened = false;
                 for (int tries = 0; tries < 3 && !reopened && !quit.load(std::memory_order_relaxed); tries++) {
@@ -65,7 +65,7 @@ public:
                     reopened = open_port();
                 }
                 if (!reopened) {
-                    RERROR("audio", "sceAudioOut is gone: mixing on the wall clock (no sound) from now on");
+                    RERROR_NOWAIT("audio", "sceAudioOut is gone: mixing on the wall clock (no sound) from now on");
                     make_null_output()->run(mixer, quit);
                     return;
                 }
@@ -80,7 +80,7 @@ public:
     void close() override {
         if (port_ < 0) return;
         sceAudioOutReleasePort(port_);
-        RLOG("audio", "sceAudioOut: %llu frames played, %llu samples clamped to 16 bits", (unsigned long long)frames_,
+        RLOG_NOWAIT("audio", "sceAudioOut: %llu frames played, %llu samples clamped to 16 bits", (unsigned long long)frames_,
              (unsigned long long)clipped_);
         port_ = -1;
     }
@@ -91,7 +91,7 @@ private:
     bool open_port() {
         port_ = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, kGrain, kRate, SCE_AUDIO_OUT_MODE_STEREO);
         if (port_ < 0) {
-            RERROR("audio", "sceAudioOutOpenPort failed: 0x%08x", unsigned(port_));
+            RERROR_NOWAIT("audio", "sceAudioOutOpenPort failed: 0x%08x", unsigned(port_));
             port_ = -1;
             return false;
         }

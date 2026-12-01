@@ -28,9 +28,9 @@
 #include "assets/assets.h"
 #include "core/log.h"
 #include "core/platform.h"
+#include "core/profile.h"
 #include "player/player.h"
 #include "player/report.h"
-#include "player/stats.h"
 #include "render/image.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
@@ -398,8 +398,8 @@ void screenshots() {
     }
     int f = frame_number();
     if (frames.empty() || std::find(frames.begin(), frames.end(), f) == frames.end() || !device()) return;
-    // Reading back and encoding the PNGs is test tooling, not the frame's work.
-    const double t0 = platform::now();
+    // Reading back and encoding the PNGs is test tooling, not the frame's work: left out of every per-frame figure.
+    profile::Excluded tooling;
     int bw = 0, bh = 0;
     device()->backbuffer_size(bw, bh);
     std::string base = "shot-" + std::to_string(f);
@@ -408,7 +408,6 @@ void screenshots() {
     Il2CppClass* um = managed::find_class("Assembly-CSharp.dll", "com.twissgreen.unity", "UnityMain");
     if (um && managed::static_field(um, "cam_rt", &cam_rt) && cam_rt)
         if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(cam_rt))) save((base + "-cam_rt.png").c_str(), rt, rt->width, rt->height);
-    player::stats::exclude(platform::now() - t0);
 }
 
 void probe_after_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks) {

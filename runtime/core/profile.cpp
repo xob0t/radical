@@ -25,6 +25,16 @@ std::atomic<bool> g_main_set{false};
 Scope* g_top = nullptr;      // the innermost timed scope on that thread
 uint64_t g_covered_ns = 0;   // the outermost scopes' time on it
 double g_started_ms = -1;    // the process's age when the main thread was set
+// The current frame (frame_end): its serial, the counters it touched and its outermost scopes' time.
+uint64_t g_frame_serial = 1;
+std::vector<Counter*> g_frame_counters;
+uint64_t g_frame_covered_ns = 0;
+int g_slow_frames_logged = 0;
+// Excluded scopes: how many are open, their time in all (for the scopes' shares), and since the frame began.
+std::atomic<int> g_excluding{0};
+uint64_t g_excluded_ns = 0;
+uint64_t g_excluded_open_ns = 0;  // when the outermost open Excluded scope began
+uint64_t g_frame_excluded_ns = 0;
 
 uint64_t now_ns() { return uint64_t(platform::now() * 1e9); }
 
@@ -69,18 +79,99 @@ Scope::Scope(Counter* c) : c_(c), parent_(nullptr) {
     }
     parent_ = g_top;
     g_top = this;
+    excluded_start_ns_ = g_excluded_ns;
     start_ns_ = now_ns();
 }
 
 Scope::~Scope() {
     if (!c_) return;
-    const uint64_t dt = now_ns() - start_ns_;
+    const uint64_t end_ns = now_ns();
+    const uint64_t dt = end_ns - start_ns_;
     c_->calls.fetch_add(1, std::memory_order_relaxed);
     c_->total_ns.fetch_add(dt, std::memory_order_relaxed);
     c_->self_ns.fetch_add(dt > child_ns_ ? dt - child_ns_ : 0, std::memory_order_relaxed);
+    // The frame's share: less the excluded time inside the scope (its children's shares are less theirs).
+    // Excluded scopes closed inside it, and the part of one still open that it covers.
+    uint64_t excluded = g_excluded_ns - excluded_start_ns_;
+    if (excluding()) excluded += end_ns - std::max(start_ns_, g_excluded_open_ns);
+    const uint64_t fdt = dt > excluded ? dt - excluded : 0;
+    if (c_->frame_serial != g_frame_serial) {
+        c_->frame_serial = g_frame_serial;
+        c_->frame_calls = c_->frame_total_ns = c_->frame_self_ns = 0;
+        g_frame_counters.push_back(c_);
+    }
+    c_->frame_calls++;
+    c_->frame_total_ns += fdt;
+    c_->frame_self_ns += fdt > child_frame_ns_ ? fdt - child_frame_ns_ : 0;
     g_top = parent_;
-    if (parent_) parent_->child_ns_ += dt;
-    else g_covered_ns += dt;
+    if (parent_) {
+        parent_->child_ns_ += dt;
+        parent_->child_frame_ns_ += fdt;
+    } else {
+        g_covered_ns += dt;
+        g_frame_covered_ns += fdt;
+    }
+}
+
+Excluded::Excluded() : start_ns_(now_ns()) {
+    if (g_excluding.fetch_add(1, std::memory_order_relaxed) == 0) g_excluded_open_ns = start_ns_;
+}
+
+Excluded::~Excluded() {
+    if (g_excluding.fetch_sub(1, std::memory_order_relaxed) != 1) return;  // nested: the outermost counts
+    const uint64_t dt = now_ns() - start_ns_;
+    g_excluded_ns += dt;
+    g_frame_excluded_ns += dt;
+}
+
+bool excluding() { return g_excluding.load(std::memory_order_relaxed) > 0; }
+
+double frame_excluded_seconds() { return double(g_frame_excluded_ns) * 1e-9; }
+
+void frame_begin() {
+    g_frame_excluded_ns = 0;
+    g_frame_serial++;
+    g_frame_counters.clear();
+    g_frame_covered_ns = 0;
+}
+
+double frame_end(int frame, double work_ms, int top) {
+    if (!enabled() || !g_main_set.load() || !on_main()) return 0;
+    static const double slow_ms = [] {
+        const char* v = std::getenv("RADICAL_PROFILE_SLOW_MS");
+        const double ms = v ? std::atof(v) : 0.0;
+        return ms > 0 ? ms : 50.0;
+    }();
+    // Frame 0 (start-up, and the scopes before it) is in the "frame 0 end" profile.
+    if (frame > 0 && work_ms >= slow_ms && g_slow_frames_logged < 200) {
+        g_slow_frames_logged++;
+        std::sort(g_frame_counters.begin(), g_frame_counters.end(),
+                  [](Counter* a, Counter* b) { return a->frame_self_ns > b->frame_self_ns; });
+        const double covered = double(g_frame_covered_ns) * 1e-6;
+        RLOG("profile", "frame %d: %.1f ms of work; %.1f ms in timed scopes, %.1f ms outside "
+             "them (the game's own code, the collector, untimed engine work); %zu counters, by self time:",
+             frame, work_ms, covered, work_ms - covered, g_frame_counters.size());
+        double rest_self = 0;
+        uint64_t rest_calls = 0;
+        for (size_t i = 0; i < g_frame_counters.size(); i++) {
+            const Counter* c = g_frame_counters[i];
+            if (int(i) < top)
+                RLOG("profile", "  %8.2f ms self %8.2f ms total %7llu calls  %s", double(c->frame_self_ns) * 1e-6,
+                     double(c->frame_total_ns) * 1e-6, (unsigned long long)c->frame_calls, c->name);
+            else {
+                rest_self += double(c->frame_self_ns) * 1e-6;
+                rest_calls += c->frame_calls;
+            }
+        }
+        if (int(g_frame_counters.size()) > top)
+            RLOG("profile", "  %8.2f ms self %26llu calls  (%zu more counters)", rest_self, (unsigned long long)rest_calls,
+                 g_frame_counters.size() - size_t(top));
+    }
+    const double covered_ms = double(g_frame_covered_ns) * 1e-6;
+    g_frame_serial++;
+    g_frame_counters.clear();
+    g_frame_covered_ns = 0;
+    return covered_ms;
 }
 
 void log(const char* when, int top) {

@@ -32,7 +32,6 @@ std::vector<float> g_window;  // work ms of the current window
 std::vector<float> g_all;     // work ms of every frame after kSkipFrames
 int g_window_first = -1;
 int64_t g_last_gc_used = -1;
-double g_excluded = 0;  // this frame's test-tooling seconds
 int g_slow_logged = 0;
 constexpr float kSlowMs = 50.0f;  // frames slower than this get their own line
 constexpr int kSlowLines = 200;   // at most this many
@@ -263,8 +262,6 @@ void record(const float* base, size_t n) {
 
 }  // namespace
 
-void exclude(double seconds) { g_excluded += seconds; }
-
 void trim() {
     // Pages the frame's scenes kept past the budget go once the device can let them (texture_pack.h). It may wait for
     // the GPU, so the player calls it before it takes the frame's work time.
@@ -274,8 +271,8 @@ void trim() {
 }
 
 void frame_end(int frame, double work_seconds) {
-    float ms = float(std::max(0.0, work_seconds - g_excluded) * 1000.0);
-    g_excluded = 0;
+    // Less test tooling (profile::Excluded: the screenshots), as every per-frame figure is.
+    float ms = float(std::max(0.0, work_seconds - profile::frame_excluded_seconds()) * 1000.0);
     // A slow frame with the GC's used bytes before and after: a drop means a collection ran.
     int64_t gc_used = il2cpp::il2cpp_gc_get_used_size ? il2cpp::il2cpp_gc_get_used_size() : -1;
     if (ms >= kSlowMs && frame > 0 && g_slow_logged < kSlowLines) {
@@ -287,6 +284,7 @@ void frame_end(int frame, double work_seconds) {
             RLOG("stats", "slow frame %d: %.1f ms; GC used unavailable", frame, ms);
     }
     g_last_gc_used = gc_used;
+    profile::frame_end(frame, ms);
     DrawFrame t = draw_totals();
     g_draw_window.push_back({t.draw_mesh - g_draw_last.draw_mesh, t.draw_mesh_now - g_draw_last.draw_mesh_now,
                              t.device_draws - g_draw_last.device_draws, t.buffer_writes - g_draw_last.buffer_writes,
@@ -362,6 +360,7 @@ void set_frames_file(const std::string& path) { g_frames_path = path; }
 void set_host_frame_begin(std::function<void(int)> begin) { g_host_frame_begin = std::move(begin); }
 
 void frame_begin(int frame) {
+    profile::frame_begin();
     if (g_host_frame_begin) g_host_frame_begin(frame);
 }
 

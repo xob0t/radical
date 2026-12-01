@@ -54,6 +54,18 @@ FreeMemory free_memory();
 // Per-frame GPU figures for the probes: how long the CPU waited for the GPU (fences, read-back,
 // finish) since the last call.
 double take_gpu_wait_seconds();
+// The same per frame for the hosts' frames.tsv columns, with the device memory work: kernel memory
+// blocks made (allocated, mapped for the GPU) and released (unmapped, freed) and their time, and the
+// time new buffers took to clear. Each call takes the figures since the last; a host takes them at the
+// frame's start too, so a row covers what its work_ms covers. What happens inside a profile::Excluded
+// scope (the screenshots) isn't counted, as it isn't in work_ms.
+struct FrameFigures {
+    double gpu_wait_seconds = 0;
+    uint64_t blocks_made = 0, blocks_released = 0;
+    double block_seconds = 0;
+    double clear_seconds = 0;
+};
+FrameFigures take_frame_figures();
 
 // Packs RGBA8 rows into RGBA4444 (GXM U4U4U4U4_ABGR: R in bits 0-3, A in 12-15), rounding each
 // channel to the nearest of 16 levels. Half the memory of RGBA8 for atlases that tolerate it.

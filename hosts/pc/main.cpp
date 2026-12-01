@@ -55,6 +55,7 @@
 // crash. A steam_api64.dll that isn't Valve's is exit 1.
 #include <windows.h>
 
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -374,6 +375,7 @@ LONG CALLBACK first_chance(EXCEPTION_POINTERS* info) {
 }
 
 LONG WINAPI unhandled(EXCEPTION_POINTERS* info) {
+    log_enter_emergency();  // no lock another thread may hold (core/log.h)
     std::string text = describe_exception(info);
     RERROR("native", "UNHANDLED %s", text.c_str());
     report::note_crash(text);
@@ -382,6 +384,13 @@ LONG WINAPI unhandled(EXCEPTION_POINTERS* info) {
     log_close();
     TerminateProcess(GetCurrentProcess(), 3);
     return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// abort() (std::terminate's too) runs no atexit callback: what the log has queued is written here.
+void on_abort_signal(int) {
+    log_enter_emergency();
+    RERROR("native", "abort() [%s]", icalls::current_phase().c_str());
+    log_close();
 }
 
 // Makes a path-valued environment variable absolute against the current (launch) directory, so it
@@ -561,6 +570,7 @@ int wmain(int argc, wchar_t** argv) {
     g_report_path = narrow(run_dir + L"\\icall-report.txt");
     AddVectoredExceptionHandler(1, first_chance);
     SetUnhandledExceptionFilter(unhandled);
+    std::signal(SIGABRT, on_abort_signal);
 
     // The game's executable is "<name>.exe" next to "<name>_Data".
     std::wstring data_dir, exe_path;
@@ -704,7 +714,10 @@ int wmain(int argc, wchar_t** argv) {
     options.report_path = g_report_path;
     int rc = player::run(options);
     icalls::trace_close();
-    log_close();
+    if (!log_close()) {
+        RERROR("host", "the log file is incomplete: a write to it failed (exit 1)");
+        if (rc == 0) rc = 1;
+    }
     // Steam, InControl and the GC own threads we do not shut down; leave without unloading.
     std::fflush(stdout);
     TerminateProcess(GetCurrentProcess(), rc);

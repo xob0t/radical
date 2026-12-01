@@ -660,6 +660,7 @@ void probe_texture_pack() {
 
 // An exception nothing caught: say what it was before the abort.
 void on_terminate() {
+    log_enter_emergency();  // no lock another thread may hold (core/log.h)
     std::exception_ptr e = std::current_exception();
     try {
         if (e) std::rethrow_exception(e);

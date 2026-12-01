@@ -39,7 +39,7 @@ bool run_device_loop(Mixer& mixer, const std::atomic<bool>& quit, DevicePort& po
     std::vector<float> mix;
     int silent_waits = 0, retries = 0;
     auto fall_back = [&](const char* why) {
-        RERROR("audio", "device lost: %s; mixing on the wall clock instead", why);
+        RERROR_NOWAIT("audio", "device lost: %s; mixing on the wall clock instead", why);
         make_null_output()->run(mixer, quit);
         return true;
     };
@@ -136,7 +136,7 @@ private:
         if (failed_) return;
         failed_ = true;
         reason_ = why;
-        RERROR("audio", "wav: %s on %s after %llu frames; capture stopped, mixing goes on", why, path_.c_str(),
+        RERROR_NOWAIT("audio", "wav: %s on %s after %llu frames; capture stopped, mixing goes on", why, path_.c_str(),
                (unsigned long long)frames_);
     }
 

@@ -28,7 +28,7 @@ add_executable(radical-dump
   hosts/dump/main.cpp
   runtime/core/log.cpp
 )
-target_link_libraries(radical-dump PRIVATE radical_serialize)
+target_link_libraries(radical-dump PRIVATE radical_serialize radical_native_thread)  # core/log.cpp's writer
 target_compile_options(radical-dump PRIVATE -Wall -Wextra)
 if(WIN32)
   target_link_options(radical-dump PRIVATE -static)

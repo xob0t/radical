@@ -1,0 +1,513 @@
+// Unit tests of the log (core/log.h): with a file open, lines go through the writer thread and still
+// arrive whole, each thread's in its order; a full queue makes the caller wait, no line is lost, and
+// callers go in in turn (a short line doesn't pass a long one that came first); Error and RESULT
+// lines and log_flush return only once the file holds them, through log_close too; a device that
+// takes part of a write gets the rest, and one that fails is reported to the caller; the emergency
+// route works re-entered on the writer thread during its write and with the queue's lock held by a
+// thread that can't run on; *_NOWAIT lines never wait; a console nobody reads (Windows: a stderr pipe)
+// holds up neither the file nor RESULT; RADICAL_LOG_SYNC=1 writes each line before the call returns.
+// Writes under the build folder (ctest's working directory). The lines also go to stderr, which
+// ctest keeps.
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#endif
+
+#include "core/log.h"
+
+namespace {
+
+int g_failed = 0, g_passed = 0;
+
+void expect(bool ok, const std::string& what) {
+    if (ok) {
+        g_passed++;
+    } else {
+        g_failed++;
+        std::printf("FAILED: %s\n", what.c_str());
+        std::fflush(stdout);
+    }
+}
+
+std::vector<std::string> lines_of(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    std::vector<std::string> out;
+    for (std::string l; std::getline(f, l);) out.push_back(l);
+    return out;
+}
+
+bool contains(const std::vector<std::string>& lines, const std::string& text) {
+    for (const std::string& l : lines)
+        if (l.find(text) != std::string::npos) return true;
+    return false;
+}
+
+int index_of(const std::vector<std::string>& lines, const std::string& text) {
+    for (size_t i = 0; i < lines.size(); i++)
+        if (lines[i].find(text) != std::string::npos) return int(i);
+    return -1;
+}
+
+void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+// Ends the test if a step hangs (a deadlock is what some of these look for).
+class Watchdog {
+public:
+    Watchdog(int seconds, std::string what) : what_(std::move(what)) {
+        thread_ = std::thread([this, seconds] {
+            for (int i = 0; i < seconds * 100; i++) {
+                if (done_.load()) return;
+                sleep_ms(10);
+            }
+            std::printf("FAILED: hung: %s\n", what_.c_str());
+            std::fflush(stdout);
+            std::_Exit(1);
+        });
+    }
+    ~Watchdog() {
+        done_.store(true);
+        thread_.join();
+    }
+
+private:
+    std::string what_;
+    std::atomic<bool> done_{false};
+    std::thread thread_;
+};
+
+// The test device (log_set_device_hook_for_test).
+std::atomic<long> g_device_max{0};      // > 0: the most a write takes
+std::atomic<int> g_device_fail{0};      // writes left to fail
+std::atomic<bool> g_device_reenter{false};
+long test_device(size_t n) {
+    if (g_device_reenter.exchange(false)) {
+        // A handler that runs on the writer thread during its write: the write never finishes.
+        radical::log_enter_emergency();
+        RERROR("test", "re-entered on the writer thread");
+        return 0;
+    }
+    if (g_device_fail.load() > 0) {
+        g_device_fail.fetch_sub(1);
+        return 0;
+    }
+    const long max = g_device_max.load();
+    return max > 0 && long(n) > max ? max : long(n);
+}
+
+}  // namespace
+
+int main() {
+    const std::string path = "log_test.log";
+
+    // Several threads at once: every line whole, each thread's lines in its order.
+    {
+        radical::log_open(path.c_str());
+        constexpr int kThreads = 4, kLines = 2000;
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; t++)
+            threads.emplace_back([t] {
+                for (int i = 0; i < kLines; i++)
+                    RLOG("test", "thread %d line %d %s", t, i, std::string(size_t(i % 97), char('a' + t)).c_str());
+            });
+        for (std::thread& th : threads) th.join();
+        radical::log_close();
+        const std::vector<std::string> lines = lines_of(path);
+        int next[kThreads] = {};
+        bool whole = true, ordered = true;
+        for (const std::string& l : lines) {
+            int t = -1, i = -1;
+            if (std::sscanf(l.c_str(), "I test     thread %d line %d", &t, &i) != 2) continue;
+            if (t < 0 || t >= kThreads) continue;
+            const std::string tail(size_t(i % 97), char('a' + t));
+            const std::string want = "I test     thread " + std::to_string(t) + " line " + std::to_string(i) + " " + tail;
+            if (l != want) whole = false;
+            if (i != next[t]) ordered = false;
+            next[t] = i + 1;
+        }
+        bool all = true;
+        for (int t = 0; t < kThreads; t++) all = all && next[t] == kLines;
+        expect(whole, "every line arrives whole");
+        expect(ordered, "each thread's lines arrive in its order");
+        expect(all, "every line arrives");
+        expect(contains(lines, "written by the log's thread"), "log_close reports the writer's figures");
+    }
+
+    // Far more than the queue holds, from one thread: the caller waits for room and nothing is lost.
+    {
+        radical::log_open(path.c_str());
+        const int n = int(radical::kLogQueueBytes / 1000) * 8;
+        radical::log_hold_writer_for_test(true);
+        std::atomic<int> logged{0};
+        std::thread filler([&] {
+            const std::string body(990, 'x');
+            for (int i = 0; i < n; i++) {
+                RLOG("fill", "%06d %s", i, body.c_str());
+                logged++;
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const int while_held = logged.load();
+        expect(while_held > 0 && while_held <= int(radical::kLogQueueBytes / 1000) + 1,
+               "a full queue makes the caller wait (" + std::to_string(while_held) + " lines queued while the writer was held)");
+        radical::log_hold_writer_for_test(false);
+        filler.join();
+        radical::log_close();
+        const std::vector<std::string> lines = lines_of(path);
+        int seen = 0;
+        bool ordered = true;
+        for (const std::string& l : lines) {
+            int i = -1;
+            if (std::sscanf(l.c_str(), "I fill     %d", &i) != 1) continue;
+            if (i != seen) ordered = false;
+            seen++;
+        }
+        for (const std::string& l : lines)
+            if (l.find("written by the log's thread") != std::string::npos) std::printf("full queue: %s\n", l.c_str());
+        expect(seen == n && ordered, "a full queue loses and reorders nothing (" + std::to_string(seen) + " of " +
+                                         std::to_string(n) + ")");
+    }
+
+    // Error and RESULT lines, and log_flush, are in the file when the call returns; log_close writes the rest.
+    {
+        radical::log_open(path.c_str());
+        RLOG("test", "before the error");
+        RERROR("test", "an error");
+        std::vector<std::string> lines = lines_of(path);
+        expect(contains(lines, "before the error") && contains(lines, "E test     an error"),
+               "an Error line and the lines before it are written when RERROR returns");
+        RLOG("host", "RESULT exit 0");
+        lines = lines_of(path);
+        expect(contains(lines, "I host     RESULT exit 0"), "a RESULT line is written when it returns");
+        RLOG("test", "flushed");
+        radical::log_flush();
+        expect(contains(lines_of(path), "I test     flushed"), "log_flush writes what was logged before it");
+        for (int i = 0; i < 100; i++) RLOG("test", "queued %d", i);
+        radical::log_close();
+        lines = lines_of(path);
+        expect(contains(lines, "I test     queued 99"), "log_close writes what is queued");
+        RLOG("test", "after close");  // stderr only: no file, no writer
+        expect(!contains(lines_of(path), "after close"), "a line after log_close goes to no file");
+    }
+
+    // Callers go in in turn: with the queue full, a short line logged after a long one that is waiting for room
+    // waits behind it, and the file has them in that order.
+    {
+        radical::log_open(path.c_str());
+        radical::log_hold_writer_for_test(true);
+        const std::string fill(990, 'x');
+        const int fills = int(radical::kLogQueueBytes / 1009);  // "I fill     000000 " + 990 + '\n'
+        for (int i = 0; i < fills; i++) RLOG("fill", "%06d %s", i, fill.c_str());
+        std::atomic<bool> long_done{false}, short_done{false};
+        std::thread long_line([&] {
+            RLOG("order", "long %s", std::string(3900, 'L').c_str());
+            long_done.store(true);
+        });
+        sleep_ms(200);
+        std::thread short_line([&] {
+            RLOG("order", "short");
+            short_done.store(true);
+        });
+        sleep_ms(200);
+        expect(!long_done.load() && !short_done.load(), "with no room for the first, the second waits too");
+        radical::log_hold_writer_for_test(false);
+        long_line.join();
+        short_line.join();
+        radical::log_close();
+        const std::vector<std::string> lines = lines_of(path);
+        const int l = index_of(lines, "I order    long "), sh = index_of(lines, "I order    short");
+        expect(l >= 0 && sh > l, "the long line, first in, is written first (" + std::to_string(l) + ", " +
+                                     std::to_string(sh) + ")");
+    }
+
+    // An Error line logged before log_close is acknowledged only once written, though the close begins before
+    // the writer gets to it.
+    {
+        radical::log_open(path.c_str());
+        radical::log_hold_writer_for_test(true);
+        std::atomic<bool> returned{false}, in_file_at_return{false};
+        std::thread producer([&] {
+            RERROR("close", "acknowledged");
+            in_file_at_return.store(contains(lines_of(path), "E close    acknowledged"));
+            returned.store(true);
+        });
+        sleep_ms(100);
+        std::thread closer([] { radical::log_close(); });
+        sleep_ms(100);
+        expect(!returned.load(), "an Error line isn't acknowledged before it is written, close or not");
+        radical::log_hold_writer_for_test(false);
+        producer.join();
+        closer.join();
+        expect(in_file_at_return.load(), "an Error line is in the file when its call returns, through log_close");
+    }
+
+    // Threads logging while the log closes, many times: each thread's lines in the file are its first ones, whole,
+    // in order, with no gap, and every line acknowledged before the close began is among them.
+    {
+        bool ordered = true, acknowledged_in_file = true;
+        for (int round = 0; round < 20; round++) {
+            radical::log_open(path.c_str());
+            constexpr int kThreads = 4;
+            std::atomic<bool> closing{false};
+            std::atomic<bool> stop{false};
+            int acked[kThreads];
+            std::vector<std::thread> threads;
+            for (int t = 0; t < kThreads; t++) {
+                acked[t] = -1;
+                threads.emplace_back([&, t] {
+                    for (int i = 0; !stop.load(); i++) {
+                        const bool before = !closing.load();
+                        if (i % 2) RERROR("churn", "t%d i%d", t, i);
+                        else RLOG("churn", "t%d i%d", t, i);
+                        if (before && !closing.load()) acked[t] = i;
+                    }
+                });
+            }
+            sleep_ms(5 + round % 5);
+            closing.store(true);
+            radical::log_close();
+            stop.store(true);
+            for (std::thread& th : threads) th.join();
+            int next[kThreads] = {};
+            for (const std::string& l : lines_of(path)) {
+                int t = -1, i = -1;
+                if (l.size() < 2 || std::sscanf(l.c_str() + 2, "churn    t%d i%d", &t, &i) != 2 || t < 0 || t >= kThreads)
+                    continue;
+                if (i != next[t]) ordered = false;
+                next[t] = i + 1;
+            }
+            for (int t = 0; t < kThreads; t++)
+                if (next[t] <= acked[t]) acknowledged_in_file = false;
+        }
+        expect(ordered, "lines logged during log_close: each thread's in order, none missing between them");
+        expect(acknowledged_in_file, "every line acknowledged before log_close began is in the file");
+    }
+
+    // A device that takes 7 bytes a write: the rest of each write is written, every line arrives whole, in order.
+    {
+        radical::log_set_device_hook_for_test(test_device);
+        g_device_max.store(7);
+        radical::log_open(path.c_str());
+        for (int i = 0; i < 200; i++) RLOG("part", "%d %s", i, std::string(size_t(i % 50), 'p').c_str());
+        const bool result = RLOG("host", "RESULT exit 0");
+        const bool closed = radical::log_close();
+        g_device_max.store(0);
+        radical::log_set_device_hook_for_test(nullptr);
+        const std::vector<std::string> lines = lines_of(path);
+        int seen = 0;
+        bool whole = true;
+        for (const std::string& l : lines) {
+            int i = -1;
+            if (std::sscanf(l.c_str(), "I part     %d", &i) != 1) continue;
+            if (i != seen || l != "I part     " + std::to_string(i) + " " + std::string(size_t(i % 50), 'p')) whole = false;
+            seen++;
+        }
+        expect(seen == 200 && whole, "partial writes: every line whole and in order (" + std::to_string(seen) + ")");
+        expect(result && closed && contains(lines, "I host     RESULT exit 0"), "partial writes: RESULT written, reported");
+    }
+
+    // A device that fails for a while: the writer gives the batch up, and the RESULT line in it is written again
+    // directly; the caller hears it was written, log_close that the file lost bytes.
+    {
+        radical::log_set_device_hook_for_test(test_device);
+        radical::log_open(path.c_str());
+        RLOG("test", "before the failure");
+        radical::log_flush();
+        g_device_fail.store(4);  // the writer's write and its three retries
+        const bool result = RLOG("host", "RESULT exit 0");
+        expect(result && contains(lines_of(path), "I host     RESULT exit 0"),
+               "a failed write: the RESULT line is written directly and its caller told so");
+        const bool closed = radical::log_close();
+        expect(!closed, "a failed write: log_close says the file lost lines");
+        expect(contains(lines_of(path), "the file didn't take"), "a failed write: the summary says so");
+        radical::log_set_device_hook_for_test(nullptr);
+    }
+
+    // A device that fails for good: the RESULT line isn't written, and its caller and log_close say so.
+    {
+        radical::log_set_device_hook_for_test(test_device);
+        radical::log_open(path.c_str());
+        RLOG("test", "before the failure");
+        radical::log_flush();
+        g_device_fail.store(1 << 30);
+        bool result = true;
+        {
+            Watchdog dog(10, "a device that fails for good");
+            result = RLOG("host", "RESULT exit 0");
+        }
+        g_device_fail.store(0);
+        const bool closed = radical::log_close();
+        radical::log_set_device_hook_for_test(nullptr);
+        const std::vector<std::string> lines = lines_of(path);
+        expect(!result && !closed && !contains(lines, "RESULT exit 0") && contains(lines, "before the failure"),
+               "a device that fails: RESULT not written, and its caller and log_close told so");
+    }
+
+    // The emergency route re-entered on the writer thread during its write: no deadlock; the batch it was writing,
+    // the queue and the handler's line all reach the file, in that order.
+    {
+        radical::log_set_device_hook_for_test(test_device);
+        radical::log_open(path.c_str());
+        for (int i = 0; i < 50; i++) RLOG("test", "before %d", i);
+        radical::log_flush();
+        Watchdog dog(10, "the emergency route re-entered on the writer thread");
+        g_device_reenter.store(true);
+        RLOG("test", "being written");
+        std::vector<std::string> lines;
+        for (int i = 0; i < 300 && !contains(lines, "re-entered on the writer thread"); i++) {
+            sleep_ms(10);
+            lines = lines_of(path);
+        }
+        RERROR("test", "after the emergency, from another thread");
+        lines = lines_of(path);
+        const int b = index_of(lines, "before 49"), w = index_of(lines, "being written"),
+                  r = index_of(lines, "re-entered on the writer thread"), a = index_of(lines, "after the emergency");
+        expect(b >= 0 && w > b && r > w && a > r, "re-entry on the writer: every line written, in order (" +
+                                                       std::to_string(b) + ", " + std::to_string(w) + ", " +
+                                                       std::to_string(r) + ", " + std::to_string(a) + ")");
+        radical::log_close();
+        radical::log_set_device_hook_for_test(nullptr);
+    }
+
+    // The emergency route with the queue's lock held by a thread that can't run on (as one the GC stopped): it
+    // doesn't wait for it, says the queued lines are lost, and writes its own.
+    {
+        radical::log_open(path.c_str());
+        radical::log_hold_writer_for_test(true);
+        RLOG("test", "queued behind the stopped thread");
+        std::atomic<bool> holding{false}, release{false};
+        std::thread stopped([&] {
+            radical::log_hold_queue_lock_for_test(true);
+            holding.store(true);
+            while (!release.load()) sleep_ms(1);
+            radical::log_hold_queue_lock_for_test(false);
+        });
+        while (!holding.load()) sleep_ms(1);
+        {
+            Watchdog dog(10, "the emergency route with the queue's lock held");
+            radical::log_enter_emergency();
+            RERROR("gc", "GC abort: while the queue's lock is held");
+        }
+        const std::vector<std::string> lines = lines_of(path);
+        expect(contains(lines, "E gc       GC abort: while the queue's lock is held"),
+               "the queue's lock held elsewhere: the emergency line is written");
+        expect(contains(lines, "held by a thread that can't run on"), "the queue's lock held elsewhere: a line says so");
+        release.store(true);
+        stopped.join();
+        radical::log_close();
+    }
+
+    // The emergency route entered by the thread that holds the queue's lock itself (a fault in the middle of
+    // logging): no deadlock.
+    {
+        radical::log_open(path.c_str());
+        radical::log_hold_queue_lock_for_test(true);
+        {
+            Watchdog dog(10, "the emergency route on the thread that holds the queue's lock");
+            radical::log_enter_emergency();
+            RERROR("native", "abort() while holding the queue's lock");
+        }
+        expect(contains(lines_of(path), "E native   abort() while holding the queue's lock"),
+               "the queue's lock held by this thread: the emergency line is written");
+        radical::log_hold_queue_lock_for_test(false);
+        radical::log_close();
+    }
+
+    // *_NOWAIT lines never wait: with the queue full they are dropped and counted.
+    {
+        radical::log_open(path.c_str());
+        radical::log_hold_writer_for_test(true);
+        int queued = 0;
+        bool dropped = false;
+        {
+            Watchdog dog(10, "RERROR_NOWAIT with the queue full");
+            for (int i = 0; i < 10000 && !dropped; i++) {
+                if (RERROR_NOWAIT("audio", "device lost %d %s", i, std::string(200, 'a').c_str())) queued++;
+                else dropped = true;
+            }
+        }
+        radical::log_hold_writer_for_test(false);
+        radical::log_close();
+        expect(dropped && queued > 0, "a NOWAIT line finds the queue full and is dropped, not waited for (" +
+                                          std::to_string(queued) + " queued)");
+        expect(contains(lines_of(path), "lines dropped (no room, no wait)"), "log_close counts the dropped lines");
+    }
+
+#ifdef _WIN32
+    // A console nobody reads: stderr is a pipe with a 4 KiB buffer and no reader. The file and RESULT go on.
+    {
+        HANDLE read_end = nullptr, write_end = nullptr;
+        CreatePipe(&read_end, &write_end, nullptr, 4096);
+        std::fflush(stderr);
+        const int saved_fd = _dup(2);
+        const HANDLE saved_handle = GetStdHandle(STD_ERROR_HANDLE);
+        const int pipe_fd = _open_osfhandle(intptr_t(write_end), _O_BINARY);
+        _dup2(pipe_fd, 2);
+        SetStdHandle(STD_ERROR_HANDLE, write_end);
+        radical::log_open(path.c_str());
+        bool result = false;
+        {
+            Watchdog dog(20, "RESULT with a console nobody reads");
+            for (int i = 0; i < 3000; i++) RLOG("pipe", "%d %s", i, std::string(100, 'c').c_str());
+            result = RLOG("host", "RESULT exit 0");
+        }
+        const std::vector<std::string> lines = lines_of(path);
+        int seen = 0;
+        for (const std::string& l : lines) seen += l.rfind("I pipe     ", 0) == 0;
+        expect(result && contains(lines, "I host     RESULT exit 0") && seen == 3000,
+               "a stuck console: every line and RESULT reach the file (" + std::to_string(seen) + ")");
+        std::thread reader([read_end] {
+            char buf[4096];
+            DWORD n = 0;
+            while (ReadFile(read_end, buf, sizeof buf, &n, nullptr) && n) {
+            }
+        });
+        expect(radical::log_console_idle_for_test(10), "a console read again catches up");
+        radical::log_close();
+        radical::log_console_idle_for_test(10);
+        std::fflush(stderr);
+        _dup2(saved_fd, 2);
+        SetStdHandle(STD_ERROR_HANDLE, saved_handle);
+        _close(saved_fd);
+        _close(pipe_fd);
+        reader.join();
+        CloseHandle(read_end);
+    }
+#endif
+
+    // RADICAL_LOG_SYNC=1: every line is in the file when the call returns.
+    {
+#ifdef _WIN32
+        _putenv_s("RADICAL_LOG_SYNC", "1");
+#else
+        setenv("RADICAL_LOG_SYNC", "1", 1);
+#endif
+        radical::log_open(path.c_str());
+        RLOG("test", "synchronous");
+        expect(contains(lines_of(path), "I test     synchronous"), "RADICAL_LOG_SYNC=1 writes each line at once");
+        radical::log_close();
+        expect(!contains(lines_of(path), "written by the log's thread"), "no writer under RADICAL_LOG_SYNC=1");
+#ifdef _WIN32
+        _putenv_s("RADICAL_LOG_SYNC", "");
+#else
+        unsetenv("RADICAL_LOG_SYNC");
+#endif
+    }
+
+    // A host that returns from main with the log open: the writer is stopped at exit, not left waiting.
+    radical::log_open(path.c_str());
+    RLOG("test", "left open");
+
+    std::printf("log: %d passed, %d failed\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}

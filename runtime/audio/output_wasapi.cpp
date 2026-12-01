@@ -95,7 +95,7 @@ public:
 
     void run(Mixer& mixer, const std::atomic<bool>& quit) override {
         if (FAILED(client_->Start())) {
-            RERROR("audio", "device: Start failed; mixing on the wall clock instead");
+            RERROR_NOWAIT("audio", "device: Start failed; mixing on the wall clock instead");
             make_null_output()->run(mixer, quit);
             return;
         }
