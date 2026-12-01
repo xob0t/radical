@@ -3023,6 +3023,92 @@ void audio_review_fixes_tests() {
               "F4: orphaned Stream from unmatched Command::SetStream is marked released (%d) and never opened (%d)",
               int(marked_released), int(never_opened));
     }
+
+    // F5. Streaming stall resilience:
+    //   (a) stream_buffer_ms=3000 rides through a 1.5 s file stall with 0 underruns and bit-exact samples.
+    //   (b) A short Streaming clip whose entire data fits in HeadBytes (fully_cached) opens on MemWorker
+    //       immediately while streamer_ is blocked inside a file read.
+    {
+        BankSpec long_spec;
+        long_spec.samples = 44100 * 4;  // 4 s stereo PCM16 (~705 KiB)
+        std::vector<int16_t> long_pcm;
+        auto long_bytes = std::make_shared<HoldBytes>(make_bank(long_spec, &long_pcm));
+
+        BankSpec short_spec;
+        short_spec.samples = 6000;  // ~24 KiB: fits completely inside 32 KiB read-ahead HeadBytes
+        std::vector<int16_t> short_pcm;
+        auto short_bytes = std::make_shared<LoggedBytes>(make_bank(short_spec, &short_pcm));
+
+        std::string err;
+        ClipAudio::set_read_ahead(4096, 8 << 20);
+        auto long_clip = ClipAudio::load("long-stream", long_bytes, LoadType::Streaming, &err);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+        auto short_clip = ClipAudio::load("short-cached-stream", short_bytes, LoadType::Streaming, &err);
+
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.frame_driven = false;
+        cfg.stream_buffer_ms = 3000;
+        Mixer m(cfg);
+
+        Source s_long, s_short;
+        s_long.clip = long_clip;
+        s_long.loop = true;
+        m.play(s_long);
+        wait_for([&] { return s_long.stream && s_long.stream->opened() && s_long.stream->available() >= 44100 * 2 + 20000; });
+
+        // Hold the long stream's next file refill, then consume 1.5 s (66,150 frames -> 65 blocks = 66,560 frames).
+        long_bytes->waiting = false;
+        long_bytes->hold = true;
+        std::vector<float> out(65 * 1024 * 2);
+        bool stall_entered = false;
+        bool short_opened_during_stall = false;
+        double short_open_ms = -1.0;
+        auto read_count = [&] {
+            std::lock_guard<std::mutex> lock(short_bytes->mutex);
+            return int(short_bytes->reads.size());
+        };
+        const int short_reads_before = read_count();
+        for (int b = 0; b < 65; b++) {
+            m.render(&out[size_t(b) * 1024 * 2], 1024);
+            if (!stall_entered && long_bytes->waiting.load()) {
+                stall_entered = true;
+                // While streamer_ is blocked inside long_bytes->read(), play the fully-cached Streaming SFX.
+                s_short.clip = short_clip;
+                const double t0 = now_seconds();
+                m.play(s_short);
+                short_opened_during_stall = wait_for([&] { return s_short.stream && s_short.stream->opened(); });
+                short_open_ms = (now_seconds() - t0) * 1000.0;
+                m.stop(s_short);
+            }
+            if (b < 20 && !stall_entered) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        const int short_reads_after = read_count();
+        const uint64_t underruns = m.stats().underruns.load();
+        long_bytes->hold = false;
+        m.stop(s_long);
+        std::vector<float> discard(1024 * 2);
+        m.render(discard.data(), 1024);
+        m.collect();
+
+        // Check every rendered frame of the long stream was bit-exact during the 1.5 s stall (skipping any
+        // block where s_short overlapped if it ever sounded; s_short was stopped before the next render()).
+        bool exact = true;
+        for (int64_t f = 0; f < 65 * 1024; f++) {
+            if (out[size_t(2 * f)] != s16(long_pcm[size_t(2 * f)]) ||
+                out[size_t(2 * f + 1)] != s16(long_pcm[size_t(2 * f + 1)])) {
+                exact = false;
+                break;
+            }
+        }
+        check(short_clip && short_clip->fully_cached() && short_clip->mixer_decodable() && !long_clip->fully_cached() &&
+                  stall_entered && underruns == 0 && exact,
+              "F5a: 3 s stream buffer rides through 1.5 s disk stall (stall=%d, underruns=%llu, exact=%d)",
+              int(stall_entered), (unsigned long long)underruns, int(exact));
+        check(short_opened_during_stall && short_open_ms < 200.0 && short_reads_after == short_reads_before,
+              "F5b: fully-cached Streaming SFX opens on MemWorker while streamer is stalled (opened=%d in %.1f ms, extra reads=%d)",
+              int(short_opened_during_stall), short_open_ms, short_reads_after - short_reads_before);
+    }
 }
 
 void review_tests() {

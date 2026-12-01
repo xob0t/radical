@@ -270,6 +270,11 @@ void record(const float* base, size_t n) {
         cols.insert(cols.end(), g_host_names.begin(), g_host_names.end());
         FrameRecord::Options opts;
         opts.async = true;
+#ifdef __vita__
+        // On PS Vita, flushing frames.tsv to ux0: every 2 s triggers periodic 0.65-2.0 s SD write stalls
+        // that block audio and texture-pack reads. Batch ~30 s per chunk instead.
+        opts.chunk_rows = 1800;
+#endif
         if (!g_record.open(g_frames_path, cols, opts))
             RERROR("stats", "per-frame record %s: %s; no frames are recorded", g_frames_path.c_str(), g_record.error().c_str());
     }

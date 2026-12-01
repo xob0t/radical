@@ -190,6 +190,11 @@ void start() {
     cfg.real_voices = am.real_voices > 0 ? am.real_voices : 32;
     cfg.virtual_voices = std::max(cfg.real_voices, am.virtual_voices > 0 ? am.virtual_voices : 512);
     cfg.frame_driven = g.frame_driven;
+    // Real-time runs buffer 3 s per long streamed voice (music/ambience) and keep up to 128 KiB of each
+    // played streaming clip (16 MiB total, 4 MiB for primes) so short SFX sit completely in RAM on MemWorker
+    // and long streams ride smoothly through storage write stalls (0.65-2.0 s seen on PS Vita ux0:).
+    cfg.stream_buffer_ms = g.frame_driven ? 500 : 3000;
+    if (!g.frame_driven) ClipAudio::set_read_ahead(128 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024);
 
     auto make = [kind, wav_path]() -> std::unique_ptr<Output> {
         if (kind == "wav") return make_wav_output(wav_path);
@@ -231,7 +236,7 @@ void start() {
             Mixer* m = mixer_future.get();
             if (m) out->run(*m, g.quit);
             out->close();
-        });
+        }, platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::High);
         if (!started) {
             RERROR("audio", "no thread for the %s output: no audio", kind.c_str());
             g.mode = "none";

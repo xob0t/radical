@@ -106,6 +106,8 @@ bool FrameRecord::open(const std::string& path, const std::vector<std::string>& 
             failed_ = true;
             return false;
         }
+        // Avoid tiny 1 KiB newlib stdio writes (many syscalls per chunk on Vita ux0:).
+        std::setvbuf(file_, nullptr, _IOFBF, 64 * 1024);
     }
     open_ = true;
     std::string header;
@@ -119,7 +121,8 @@ bool FrameRecord::open(const std::string& path, const std::vector<std::string>& 
         writer_written_ = 0;
         writer_dropped_ = 0;
         queue_.clear();
-        async_active_ = writer_.start("radical_frames", [this] { writer_loop(); }, 64 * 1024);
+        async_active_ = writer_.start("radical_frames", [this] { writer_loop(); }, 64 * 1024,
+                                      platform::NativeThread::Priority::Low);
     }
     return true;
 }
