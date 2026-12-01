@@ -67,6 +67,7 @@
 
 #include "assets/assets.h"
 #include "checks.h"
+#include "unwind.h"
 #include "assets/settings.h"
 #include "core/log.h"
 #include "core/profile.h"
@@ -335,28 +336,6 @@ void veh_guard_leave(int slot) {
     if (slot >= 0 && size_t(slot) < kVehGuardSlots) g_veh_active_tid[slot].store(0, std::memory_order_release);
 }
 
-DWORD64 context_gpr(const CONTEXT& ctx, uint8_t reg) {
-    switch (reg) {
-        case 0: return ctx.Rax;
-        case 1: return ctx.Rcx;
-        case 2: return ctx.Rdx;
-        case 3: return ctx.Rbx;
-        case 4: return ctx.Rsp;
-        case 5: return ctx.Rbp;
-        case 6: return ctx.Rsi;
-        case 7: return ctx.Rdi;
-        case 8: return ctx.R8;
-        case 9: return ctx.R9;
-        case 10: return ctx.R10;
-        case 11: return ctx.R11;
-        case 12: return ctx.R12;
-        case 13: return ctx.R13;
-        case 14: return ctx.R14;
-        case 15: return ctx.R15;
-        default: return 0;
-    }
-}
-
 void describe_address_raw(uintptr_t a, char* buf, size_t size) {
     if (g_game_size && a >= g_game_base && a < g_game_base + g_game_size) {
         std::snprintf(buf, size, "GameAssembly+0x%llx", (unsigned long long)(a - g_game_base));
@@ -369,53 +348,7 @@ void describe_address_raw(uintptr_t a, char* buf, size_t size) {
     std::snprintf(buf, size, "0x%llx", (unsigned long long)a);
 }
 
-bool readable_memory(uintptr_t addr, size_t n) {
-    if (!addr || n == 0) return false;
-    MEMORY_BASIC_INFORMATION mbi;
-    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi)) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-    const DWORD prot = mbi.Protect & 0xffu;
-    const bool ok = prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
-                    prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY;
-    if (!ok) return false;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-    const uintptr_t end = base + mbi.RegionSize;
-    return addr >= base && n <= end - addr;
-}
-
-bool step_frame(CONTEXT& ctx) {
-    const DWORD64 prev_rip = ctx.Rip, prev_rsp = ctx.Rsp;
-    if (!readable_memory(uintptr_t(ctx.Rsp), sizeof(DWORD64))) return false;
-    DWORD64 image_base = 0;
-    PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
-    if (!fn) {
-        // Leaf function: the return address is at [rsp].
-        ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
-        ctx.Rsp += 8;
-        return ctx.Rip != 0 && ctx.Rsp > prev_rsp && (ctx.Rip != prev_rip || ctx.Rsp != prev_rsp);
-    }
-    // Validate the runtime function entry, its UNWIND_INFO, and any frame register before calling
-    // RtlVirtualUnwind so a corrupt non-leaf frame stops unwinding instead of faulting inside the unwinder.
-    if (!readable_memory(uintptr_t(fn), sizeof(RUNTIME_FUNCTION))) return false;
-    const uintptr_t unwind_addr = uintptr_t(image_base) + uintptr_t(fn->UnwindData & ~DWORD(1));
-    if (fn->UnwindData & 1u) {
-        if (!readable_memory(unwind_addr, sizeof(RUNTIME_FUNCTION))) return false;
-    } else {
-        if (!readable_memory(unwind_addr, 4)) return false;
-        const auto* hdr = reinterpret_cast<const uint8_t*>(unwind_addr);
-        const uint8_t version = hdr[0] & 0x07u;
-        if (version != 1 && version != 2) return false;
-        const size_t code_slots = (size_t(hdr[2]) + 1u) & ~size_t(1u);
-        if (!readable_memory(unwind_addr, 4 + code_slots * 2)) return false;
-        const uint8_t frame_reg = hdr[3] & 0x0fu;
-        if (frame_reg != 0 && !readable_memory(uintptr_t(context_gpr(ctx, frame_reg)), sizeof(DWORD64))) return false;
-    }
-    void* handler_data = nullptr;
-    DWORD64 establisher = 0;
-    RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &establisher, nullptr);
-    return ctx.Rip != 0 && ctx.Rsp > prev_rsp && (ctx.Rip != prev_rip || ctx.Rsp != prev_rsp);
-}
+bool step_frame(CONTEXT& ctx) { return pc_unwind::step_frame(ctx); }
 
 bool is_fatal_code(DWORD code) {
     switch (code) {

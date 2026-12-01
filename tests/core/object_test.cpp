@@ -1,0 +1,222 @@
+// Unit tests for Object registry exception safety and ObjectSnapshot thread/move invariants:
+// - all_objects() and objects_of_class_raw() do not leak g_active_snapshots on bad_alloc;
+// - Object::register_object() does not corrupt g_live_count or tables on bad_alloc;
+// - ObjectSnapshot is non-movable;
+// - two threads each holding an ObjectSnapshot and each destroying an Object do not AB-BA deadlock.
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <new>
+#include <thread>
+#include <type_traits>
+
+#include "assets/asset_objects.h"
+#include "core/object.h"
+#include "core/profile.h"
+
+namespace {
+
+std::atomic<int> g_fail_allocs{0};
+std::atomic<bool> g_fail_thread_set{false};
+std::thread::id g_fail_thread;
+
+void arm_alloc_failure(int count) {
+    g_fail_thread = std::this_thread::get_id();
+    g_fail_thread_set.store(true, std::memory_order_release);
+    g_fail_allocs.store(count, std::memory_order_release);
+}
+
+void disarm_alloc_failure() {
+    g_fail_allocs.store(0, std::memory_order_release);
+    g_fail_thread_set.store(false, std::memory_order_release);
+}
+
+bool should_fail_alloc() {
+    if (g_fail_allocs.load(std::memory_order_relaxed) <= 0) return false;
+    if (!g_fail_thread_set.load(std::memory_order_acquire)) return false;
+    if (std::this_thread::get_id() != g_fail_thread) return false;
+    int prev = g_fail_allocs.load(std::memory_order_relaxed);
+    while (prev > 0) {
+        if (g_fail_allocs.compare_exchange_weak(prev, prev - 1, std::memory_order_acq_rel)) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+__attribute__((noinline)) void* operator new(std::size_t n) {
+    if (should_fail_alloc()) throw std::bad_alloc();
+    if (n == 0) n = 1;
+    void* p = std::malloc(n);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+namespace {
+
+int g_passed = 0, g_failed = 0;
+
+void expect(bool ok, const char* what) {
+    if (ok) {
+        g_passed++;
+    } else {
+        g_failed++;
+        std::printf("FAILED: %s\n", what);
+        std::fflush(stdout);
+    }
+}
+
+void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+bool wait_until(std::function<bool()> pred, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        sleep_ms(1);
+    }
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    using namespace radical;
+
+    // 1. ObjectSnapshot must be non-movable (C++17 guaranteed elision covers returns).
+    expect(!std::is_move_constructible_v<ObjectSnapshot> && !std::is_move_assignable_v<ObjectSnapshot>,
+           "ObjectSnapshot deletes move construction and move assignment");
+
+    // 2. all_objects() bad_alloc must not leak g_active_snapshots and deadlock later destroy on another thread.
+    {
+        auto* a = new Placeholder();
+        auto* b = new Placeholder();
+        bool threw = false;
+        arm_alloc_failure(1);
+        try {
+            const ObjectSnapshot snap = all_objects();
+            (void)snap;
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        disarm_alloc_failure();
+        expect(threw, "all_objects() threw simulated bad_alloc");
+
+        std::atomic<bool> destroyed{false};
+        std::thread destroyer([&] {
+            delete a;
+            destroyed.store(true, std::memory_order_release);
+        });
+        const bool ok = wait_until([&] { return destroyed.load(std::memory_order_acquire); }, 500);
+        if (ok) {
+            destroyer.join();
+        } else {
+            destroyer.detach();
+        }
+        expect(ok, "all_objects() bad_alloc does not leak snapshot count and deadlock destroy");
+        if (ok) delete b;
+    }
+
+    // 3. objects_of_class_raw() bad_alloc must not leak g_active_snapshots and deadlock later destroy.
+    {
+        auto* a = new Placeholder();
+        auto* b = new Placeholder();
+        bool threw = false;
+        arm_alloc_failure(1);
+        try {
+            const ObjectSnapshot snap = objects_of_class_raw(ClassID::Placeholder);
+            (void)snap;
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        disarm_alloc_failure();
+        expect(threw, "objects_of_class_raw() threw simulated bad_alloc");
+
+        std::atomic<bool> destroyed{false};
+        std::thread destroyer([&] {
+            delete a;
+            destroyed.store(true, std::memory_order_release);
+        });
+        const bool ok = wait_until([&] { return destroyed.load(std::memory_order_acquire); }, 500);
+        if (ok) {
+            destroyer.join();
+        } else {
+            destroyer.detach();
+        }
+        expect(ok, "objects_of_class_raw() bad_alloc does not leak snapshot count and deadlock destroy");
+        if (ok) delete b;
+    }
+
+    // 4. register_object() bad_alloc must not underflow g_live_count or corrupt the registry.
+    {
+        const size_t before = live_object_count();
+        bool threw = false;
+        // First TextAsset ever created must allocate a new g_classes[TextAsset] entry (and vector buffer).
+        arm_alloc_failure(1);
+        try {
+            TextAsset stack_ta;
+            (void)stack_ta;
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        disarm_alloc_failure();
+        const size_t after = live_object_count();
+        expect(threw, "register_object() threw simulated bad_alloc");
+        expect(after == before, "register_object() bad_alloc does not underflow or corrupt live_object_count");
+    }
+
+    // 5. AB-BA: two threads each holding an ObjectSnapshot and each destroying an Object must not deadlock.
+    {
+        set_allow_destroy_under_snapshot_for_test(true);
+        auto* o1 = new Placeholder();
+        auto* o2 = new Placeholder();
+        std::atomic<int> holding{0};
+        std::atomic<int> done{0};
+
+        std::thread t1([&] {
+            const ObjectSnapshot snap = all_objects();
+            (void)snap;
+            holding.fetch_add(1, std::memory_order_acq_rel);
+            while (holding.load(std::memory_order_acquire) < 2) sleep_ms(1);
+            delete o1;
+            done.fetch_add(1, std::memory_order_acq_rel);
+        });
+        std::thread t2([&] {
+            const ObjectSnapshot snap = all_objects();
+            (void)snap;
+            holding.fetch_add(1, std::memory_order_acq_rel);
+            while (holding.load(std::memory_order_acquire) < 2) sleep_ms(1);
+            delete o2;
+            done.fetch_add(1, std::memory_order_acq_rel);
+        });
+        const bool ok = wait_until([&] { return done.load(std::memory_order_acquire) == 2; }, 1000);
+        if (ok) {
+            t1.join();
+            t2.join();
+        } else {
+            t1.detach();
+            t2.detach();
+        }
+        set_allow_destroy_under_snapshot_for_test(false);
+        expect(ok, "two threads each holding an ObjectSnapshot and destroying an Object do not AB-BA deadlock");
+    }
+
+    // 6. Main-thread tracking (profile::set_main_thread / profile::on_main) works even without RADICAL_PROFILE=1.
+    {
+        profile::set_main_thread();
+        const bool main_ok = profile::main_thread_set() && profile::on_main();
+        std::atomic<bool> worker_on_main{true};
+        std::thread worker([&] { worker_on_main.store(profile::on_main(), std::memory_order_release); });
+        worker.join();
+        expect(main_ok && !worker_on_main.load(std::memory_order_acquire),
+               "profile::on_main() returns true on the main thread and false on worker threads");
+    }
+
+    std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
+    if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
+    return 0;
+}

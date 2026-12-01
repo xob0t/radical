@@ -38,9 +38,10 @@ uint64_t g_frame_excluded_ns = 0;
 
 uint64_t now_ns() { return uint64_t(platform::now() * 1e9); }
 
-bool on_main() { return g_main_set.load(std::memory_order_acquire) && std::this_thread::get_id() == g_main; }
-
 }  // namespace
+
+bool on_main() { return g_main_set.load(std::memory_order_acquire) && std::this_thread::get_id() == g_main; }
+bool main_thread_set() { return g_main_set.load(std::memory_order_acquire); }
 
 Counter::Counter(const char* n) : name(n) {
     Counter* head = g_counters.load();
@@ -57,10 +58,10 @@ bool enabled() {
 }
 
 void set_main_thread() {
-    if (!enabled()) return;
     g_main = std::this_thread::get_id();
-    g_started_ms = platform::process_age_ms();
     g_main_set.store(true, std::memory_order_release);
+    if (!enabled()) return;
+    g_started_ms = platform::process_age_ms();
     RLOG("profile", "on (RADICAL_PROFILE=1): this thread's icalls, asset loads and engine phases are timed from here, "
          "%.0f ms after the process started", g_started_ms);
 }

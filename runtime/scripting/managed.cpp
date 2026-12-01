@@ -10,6 +10,7 @@
 
 #include "core/log.h"
 #include "core/object.h"
+#include "core/profile.h"
 #include "scripting/icalls.h"
 
 namespace radical::managed {
@@ -428,22 +429,35 @@ Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klas
                     cached_ptr(old_wrapper) == reinterpret_cast<intptr_t>(native))
                     set_cached_ptr(old_wrapper, nullptr);
                 set_cached_ptr(wrapper, native);
+                // Publish the new slot or handle BEFORE retiring any previous handle so a lock-free
+                // bound_wrapper() reader never observes wrapper_slot == 0 && wrapper_handle == nullptr.
                 // A handle already returned for the replaced wrapper stays alive until native is destroyed so a paused
                 // reader can never resolve it to null or a reused target; a handle for this same wrapper stays active.
-                if (old_wrapper != wrapper) retain_handle_locked(native);
                 if (existing_slot) {
                     write_slot(existing_slot, wrapper);
+                    if (old_wrapper != wrapper) retain_handle_locked(native);
                 } else if (const uint32_t slot = keep_add_locked(wrapper)) {
                     native->wrapper_slot.store(slot, std::memory_order_release);
+                    if (old_wrapper != wrapper) retain_handle_locked(native);
                     if (was_full) g_full_wrappers.erase(native);
                 } else {
-                    if (!native->wrapper_handle.load(std::memory_order_relaxed)) {
+                    g_full_wrappers[native] = wrapper;
+                    if (old_wrapper != wrapper) {
+                        void* old_h = native->wrapper_handle.exchange(spare_handle, std::memory_order_acq_rel);
+                        spare_handle = nullptr;
+                        if (old_h) {
+                            g_retained_handles[native].push_back(old_h);
+                            g_retained_handle_count.fetch_add(1, std::memory_order_release);
+                        } else {
+                            g_wrapper_handles++;
+                        }
+                        g_handles_made++;
+                    } else if (!native->wrapper_handle.load(std::memory_order_relaxed)) {
                         native->wrapper_handle.store(spare_handle, std::memory_order_release);
                         spare_handle = nullptr;
                         g_wrapper_handles++;
                         g_handles_made++;
                     }
-                    g_full_wrappers[native] = wrapper;
                 }
                 native->managed_class.store(klass, std::memory_order_release);
                 const bool full = held_by_handle(native);
@@ -486,7 +500,12 @@ void bind_wrapper(Object* native, Il2CppObject* wrapper) {
 Il2CppObject* bound_wrapper(const Object* native) {
     if (!native) return nullptr;
     if (const uint32_t slot = native->wrapper_slot.load(std::memory_order_acquire)) return read_slot(slot);
-    if (!native->wrapper_handle.load(std::memory_order_acquire)) return nullptr;
+    if (!native->wrapper_handle.load(std::memory_order_acquire)) {
+        // Re-check wrapper_slot in case a concurrent table-full -> slot rebind published a slot
+        // and then retired the old handle between the two loads above.
+        if (const uint32_t slot = native->wrapper_slot.load(std::memory_order_acquire)) return read_slot(slot);
+        return nullptr;
+    }
     // Rare table-full fallback: read g_full_wrappers under g_bind_mutex rather than dereferencing wrapper_handle
     // lock-free with il2cpp_gchandle_get_target().
     std::lock_guard<std::mutex> lock(g_bind_mutex);
@@ -512,6 +531,12 @@ Il2CppObject* wrapper_of(Object* native) {
 
 intptr_t return_object(Object* native) {
     if (!native) return 0;
+    if (profile::main_thread_set() && !profile::on_main()) {
+        static std::atomic<bool> warned_off_main{false};
+        if (!warned_off_main.exchange(true, std::memory_order_relaxed))
+            RWARN("managed", "return_object() called off the main thread (%s %d)", class_id_name(native->class_id),
+                  native->instance_id);
+    }
     if (void* h = native->wrapper_handle.load(std::memory_order_acquire)) return reinterpret_cast<intptr_t>(h);
     Il2CppObject* wrapper = wrapper_of(native);
     if (!wrapper) return 0;

@@ -583,6 +583,45 @@ void lock_and_null_safety() {
                     fmt("wrappers: concurrent return_object/bound_wrapper vs rebinds: %d reads, %d bad handles, %d bad wrappers",
                         reads.load(), bad_handles.load(), bad_wrappers.load()));
         destroy(natives);
+
+        // Table-full concurrent bound_wrapper() vs bind_wrapper() rebinds: bound_wrapper() must never see nullptr.
+        const managed::WrapperCounts before_full = managed::wrapper_counts();
+        managed::set_wrapper_table_limit(before_full.kept);
+        std::vector<Object*> full_natives = make_natives(8);
+        for (Object* o : full_natives) managed::wrapper_of(o);
+        std::atomic<bool> stop_full{false};
+        std::atomic<int> bad_full_wrappers{0}, full_reads{0};
+        std::vector<std::thread> full_readers, full_writers;
+        for (int r = 0; r < 2; r++) {
+            full_readers.emplace_back([&] {
+                Il2CppThread* th = il2cpp::il2cpp_thread_attach(il2cpp::il2cpp_domain_get());
+                while (!stop_full.load(std::memory_order_relaxed)) {
+                    for (Object* o : full_natives) {
+                        Il2CppObject* bw = managed::bound_wrapper(o);
+                        if (!bw || il2cpp::il2cpp_object_get_class(bw) != g_class) bad_full_wrappers.fetch_add(1);
+                        full_reads.fetch_add(1);
+                    }
+                }
+                il2cpp::il2cpp_thread_detach(th);
+            });
+        }
+        for (int w = 0; w < 2; w++) {
+            full_writers.emplace_back([&] {
+                Il2CppThread* th = il2cpp::il2cpp_thread_attach(il2cpp::il2cpp_domain_get());
+                for (int round = 0; round < 300; round++) {
+                    for (Object* o : full_natives) managed::bind_wrapper(o, il2cpp::il2cpp_object_new(g_class));
+                }
+                il2cpp::il2cpp_thread_detach(th);
+            });
+        }
+        for (std::thread& th : full_writers) th.join();
+        stop_full.store(true);
+        for (std::thread& th : full_readers) th.join();
+        probe_check(bad_full_wrappers.load() == 0 && full_reads.load() > 0,
+                    fmt("wrappers: table-full concurrent bound_wrapper vs rebinds: %d reads, %d bad wrappers",
+                        full_reads.load(), bad_full_wrappers.load()));
+        destroy(full_natives);
+        managed::set_wrapper_table_limit(UINT32_MAX);
     }
     // 6d. Paused handle reader vs main-thread rebind + unrelated handle allocation:
     // a handle value returned by return_object() must never resolve to null or to a different object.

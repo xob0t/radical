@@ -1,6 +1,7 @@
 #include "core/object.h"
 
 #include <algorithm>
+#include <cassert>
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
@@ -8,6 +9,7 @@
 #include <utility>
 
 #include "core/log.h"
+#include "core/profile.h"
 
 namespace radical {
 
@@ -22,8 +24,10 @@ namespace {
 std::mutex g_objects_mutex;
 std::condition_variable g_snapshot_cv;
 size_t g_active_snapshots = 0;
+size_t g_blocked_snapshots = 0;  // snapshots held by threads currently blocked inside begin_destroy()
 size_t g_destroy_waiters = 0;
 thread_local size_t t_snapshot_depth = 0;
+std::atomic<bool> g_allow_destroy_under_snapshot_for_test{false};
 std::vector<Object*> g_slots;
 std::vector<uint32_t> g_free_slots;
 size_t g_live_count = 0;
@@ -44,9 +48,10 @@ struct PointerSet {
     size_t mask() const { return slots.size() - 1; }
     void insert(const Object* p) {
         if ((used + 1) * 2 > slots.size()) {
+            std::vector<const Object*> grown(slots.empty() ? 1024 : slots.size() * 2, nullptr);
             std::vector<const Object*> old;
             old.swap(slots);
-            slots.assign(old.empty() ? 1024 : old.size() * 2, nullptr);
+            slots.swap(grown);
             for (const Object* o : old)
                 if (o) place(o);
         }
@@ -122,53 +127,134 @@ const char* class_id_name(ClassID id) {
     return "?";
 }
 
-Object::Object(ClassID id, DeferRegister) : class_id(id) {}
+Object::Object(ClassID id, DeferRegister) : class_id(id), deferred_register_(true) {}
 
 Object::Object(ClassID id) : class_id(id) { register_object(); }
 
 void Object::register_object() {
-    if (registered_.exchange(true, std::memory_order_acq_rel)) return;
+    if (registered_.load(std::memory_order_acquire)) return;
     // Unity hands out positive ids to objects loaded from files and negative ones to objects
     // made at run time. Ours are all made at run time.
     std::lock_guard<std::mutex> lock(g_objects_mutex);
-    creation = g_next_creation++;
+    if (registered_.load(std::memory_order_relaxed)) return;
+
+    const uint32_t prev_creation = creation;
+    const uint32_t prev_slot = slot;
+    const int32_t prev_id = instance_id;
+    const uint32_t prev_class_index = class_index;
+    bool used_free = false;
+    bool pushed_slot = false;
+    bool inserted_moved = false;
+    bool inserted_live = false;
+    bool committed = false;
+
+    struct Rollback {
+        Object* self;
+        uint32_t prev_creation, prev_slot, prev_class_index;
+        int32_t prev_id;
+        bool &used_free, &pushed_slot, &inserted_moved, &inserted_live, &committed;
+        ~Rollback() {
+            if (committed) return;
+            if (inserted_live) g_live.erase(self);
+            if (inserted_moved) g_moved.erase(self->instance_id);
+            if (used_free) {
+                g_slots[self->slot] = nullptr;
+                g_free_slots.push_back(self->slot);  // capacity already held this element
+            } else if (pushed_slot) {
+                g_slots.pop_back();
+            }
+            self->creation = prev_creation;
+            self->slot = prev_slot;
+            self->instance_id = prev_id;
+            self->class_index = prev_class_index;
+        }
+    } rollback{this,      prev_creation,  prev_slot,     prev_class_index, prev_id,
+               used_free, pushed_slot,    inserted_moved, inserted_live,   committed};
+
+    uint32_t new_slot = 0;
+    int32_t new_id = 0;
+    bool take_free = false;
+    bool need_moved = false;
     if (!g_free_slots.empty()) {
-        slot = g_free_slots.back();
-        g_free_slots.pop_back();
-        g_slots[slot] = this;
+        new_slot = g_free_slots.back();
+        take_free = true;
         // A recycled slot gets a fresh negative id so a stale id from the previous occupant never resolves here.
         do {
-            instance_id = g_next_recycled_id--;
-        } while (find_object_locked(instance_id) != nullptr);
-        g_moved[instance_id] = this;
+            new_id = g_next_recycled_id--;
+        } while (find_object_locked(new_id) != nullptr);
+        need_moved = true;
     } else {
-        slot = uint32_t(g_slots.size());
-        g_slots.push_back(this);
-        instance_id = slot_id(slot);
+        new_slot = uint32_t(g_slots.size());
+        new_id = slot_id(new_slot);
         // If set_instance_id previously placed another object at this id, give this one a unique recycled id.
-        if (g_moved.count(instance_id)) {
+        if (g_moved.count(new_id)) {
             do {
-                instance_id = g_next_recycled_id--;
-            } while (find_object_locked(instance_id) != nullptr);
-            g_moved[instance_id] = this;
+                new_id = g_next_recycled_id--;
+            } while (find_object_locked(new_id) != nullptr);
+            need_moved = true;
         }
     }
-    g_live_count++;
+
+    slot = new_slot;
+    instance_id = new_id;
+    if (take_free) {
+        g_free_slots.pop_back();
+        g_slots[slot] = this;
+        used_free = true;
+    } else {
+        g_slots.push_back(this);
+        pushed_slot = true;
+    }
+    if (need_moved) {
+        g_moved.emplace(instance_id, this);
+        inserted_moved = true;
+    }
     g_live.insert(this);
+    inserted_live = true;
     std::vector<Object*>& cv = g_classes[int32_t(class_id)];
+    cv.reserve(cv.size() + 1);  // last throwing operation
+
+    // Commit point (noexcept): publish count and registered_ only once all allocations succeeded.
+    creation = g_next_creation++;
     class_index = uint32_t(cv.size());
     cv.push_back(this);
+    g_live_count++;
+    registered_.store(true, std::memory_order_release);
+    committed = true;
 }
 
 void set_object_destroy_hook(ObjectDestroyHook hook) { g_destroy_hook.store(hook, std::memory_order_release); }
 
+void set_allow_destroy_under_snapshot_for_test(bool allow) {
+    g_allow_destroy_under_snapshot_for_test.store(allow, std::memory_order_release);
+}
+
 void Object::begin_destroy() {
     if (!registered_.exchange(false, std::memory_order_acq_rel)) return;
+    if (profile::main_thread_set() && !profile::on_main()) {
+        static std::atomic<bool> warned_off_main{false};
+        if (!warned_off_main.exchange(true, std::memory_order_relaxed))
+            RWARN("object", "Object::begin_destroy() called off the main thread (%s %d)", class_id_name(class_id),
+                  instance_id);
+    }
+    if (t_snapshot_depth > 0) {
+        // Contract: a thread holding an ObjectSnapshot must not destroy Objects (risk of AB-BA wait with
+        // another thread doing the same). Debug builds assert; release builds warn once and avoid AB-BA hang.
+        static std::atomic<bool> warned_snap{false};
+        if (!warned_snap.exchange(true, std::memory_order_relaxed))
+            RWARN("object", "Object::begin_destroy() called while holding an ObjectSnapshot (%s %d)",
+                  class_id_name(class_id), instance_id);
+        assert((g_allow_destroy_under_snapshot_for_test.load(std::memory_order_acquire) || t_snapshot_depth == 0) &&
+               "must not destroy an Object while holding an ObjectSnapshot");
+    }
     {
         std::unique_lock<std::mutex> lock(g_objects_mutex);
         if (slot < g_slots.size() && g_slots[slot] == this) {
             g_slots[slot] = nullptr;
-            g_free_slots.push_back(slot);
+            try {
+                g_free_slots.push_back(slot);
+            } catch (...) {
+            }
         }
         g_live_count--;
         if (instance_id != slot_id(slot)) {
@@ -185,17 +271,34 @@ void Object::begin_destroy() {
             c.pop_back();
         }
         // Defer member teardown and wrapper release while any other thread holds an ObjectSnapshot.
-        if (g_active_snapshots > t_snapshot_depth) {
+        // Normal destroyers (t_snapshot_depth == 0) wait until every snapshot on every other thread finishes.
+        // If a thread violates the contract and destroys while holding a snapshot (t_snapshot_depth > 0),
+        // exclude snapshots held by blocked destroyers so two such threads cannot AB-BA deadlock while still
+        // waiting for any unblocked snapshot reader.
+        if (t_snapshot_depth == 0) {
+            if (g_active_snapshots > 0) {
+                g_destroy_waiters++;
+                while (g_active_snapshots > 0) g_snapshot_cv.wait(lock);
+                g_destroy_waiters--;
+            }
+        } else if (g_active_snapshots > t_snapshot_depth + g_blocked_snapshots) {
+            g_blocked_snapshots += t_snapshot_depth;
             g_destroy_waiters++;
-            while (g_active_snapshots > t_snapshot_depth) g_snapshot_cv.wait(lock);
+            g_snapshot_cv.notify_all();
+            while (g_active_snapshots > g_blocked_snapshots) g_snapshot_cv.wait(lock);
             g_destroy_waiters--;
+            g_blocked_snapshots -= t_snapshot_depth;
         }
     }
     // Run the destroy hook outside g_objects_mutex so it never nests with managed.cpp's bind lock.
     if (ObjectDestroyHook hook = g_destroy_hook.load(std::memory_order_acquire)) hook(this);
 }
 
-Object::~Object() { begin_destroy(); }
+Object::~Object() {
+    assert((!deferred_register_ || !registered_.load(std::memory_order_acquire)) &&
+           "Derived Object destructor forgot to call begin_destroy()");
+    begin_destroy();
+}
 
 bool Object::is_component() const {
     switch (class_id) {
@@ -296,30 +399,12 @@ int32_t instance_id_offset() {
 #pragma GCC diagnostic pop
 }
 
-ObjectSnapshot::ObjectSnapshot(std::vector<Object*> objects, bool active)
-    : objects_(std::move(objects)), active_(active) {}
-
-ObjectSnapshot::ObjectSnapshot(ObjectSnapshot&& other) noexcept
-    : objects_(std::move(other.objects_)), active_(other.active_) {
-    other.active_ = false;
-}
-
-ObjectSnapshot& ObjectSnapshot::operator=(ObjectSnapshot&& other) noexcept {
-    if (this == &other) return *this;
-    if (active_) {
-        std::lock_guard<std::mutex> lock(g_objects_mutex);
-        t_snapshot_depth--;
-        g_active_snapshots--;
-        if (g_destroy_waiters > 0) g_snapshot_cv.notify_all();
-    }
-    objects_ = std::move(other.objects_);
-    active_ = other.active_;
-    other.active_ = false;
-    return *this;
-}
+ObjectSnapshot::ObjectSnapshot(std::vector<Object*>&& objects, bool active) noexcept
+    : objects_(std::move(objects)), owner_(std::this_thread::get_id()), active_(active) {}
 
 ObjectSnapshot::~ObjectSnapshot() {
     if (!active_) return;
+    assert(owner_ == std::this_thread::get_id() && "ObjectSnapshot must be destroyed on the thread that created it");
     std::lock_guard<std::mutex> lock(g_objects_mutex);
     t_snapshot_depth--;
     g_active_snapshots--;
@@ -330,11 +415,12 @@ ObjectSnapshot all_objects() {
     std::vector<Object*> out;
     {
         std::lock_guard<std::mutex> lock(g_objects_mutex);
-        g_active_snapshots++;
-        t_snapshot_depth++;
         out.reserve(g_live_count);
         for (Object* o : g_slots)
             if (o) out.push_back(o);
+        // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
+        g_active_snapshots++;
+        t_snapshot_depth++;
     }
     return ObjectSnapshot(std::move(out), true);
 }
@@ -348,10 +434,11 @@ ObjectSnapshot objects_of_class_raw(ClassID id) {
     std::vector<Object*> out;
     {
         std::lock_guard<std::mutex> lock(g_objects_mutex);
-        g_active_snapshots++;
-        t_snapshot_depth++;
         auto it = g_classes.find(int32_t(id));
         if (it != g_classes.end()) out = it->second;
+        // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
+        g_active_snapshots++;
+        t_snapshot_depth++;
     }
     return ObjectSnapshot(std::move(out), true);
 }

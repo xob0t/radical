@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/heap_bytes.h"
@@ -95,6 +96,7 @@ protected:
 
 private:
     std::atomic<bool> registered_{false};
+    bool deferred_register_ = false;
 };
 
 class Component : public Object {
@@ -107,7 +109,7 @@ protected:
     Component(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
 };
 
-class Transform : public Component {
+class Transform final : public Component {
 public:
     Transform() : Component(ClassID::Transform, DeferRegister{}) { register_object(); }
     ~Transform() override;
@@ -131,7 +133,7 @@ protected:
     Behaviour(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
 };
 
-class Camera : public Behaviour {
+class Camera final : public Behaviour {
 public:
     Camera() : Behaviour(ClassID::Camera, DeferRegister{}) { register_object(); }
     ~Camera() override { begin_destroy(); }
@@ -147,7 +149,7 @@ public:
     Object* target_texture = nullptr;
 };
 
-class MonoBehaviour : public Behaviour {
+class MonoBehaviour final : public Behaviour {
 public:
     MonoBehaviour() : Behaviour(ClassID::MonoBehaviour, DeferRegister{}) { register_object(); }
     ~MonoBehaviour() override { begin_destroy(); }
@@ -158,7 +160,7 @@ public:
 
 // A native object of a class we do not model yet. Keeps identity so later icalls on it
 // reach a stub with a valid self pointer instead of a NullReferenceException.
-class Placeholder : public Component {
+class Placeholder final : public Component {
 public:
     Placeholder() : Component(ClassID::Placeholder, DeferRegister{}) { register_object(); }
     ~Placeholder() override { begin_destroy(); }
@@ -167,7 +169,7 @@ public:
     int32_t serialized_class_id = 0;
 };
 
-class GameObject : public Object {
+class GameObject final : public Object {
 public:
     GameObject() : Object(ClassID::GameObject, DeferRegister{}) { register_object(); }
     ~GameObject() override;
@@ -187,16 +189,17 @@ int32_t instance_id_offset();
 // Guarantee: while an ObjectSnapshot is alive, every Object* in it was fully constructed before publication
 // (derived constructors publish via register_object() only once built), and any other thread destroying an
 // Object blocks in Object::begin_destroy() (before derived members, vtable, or wrappers are torn down) until
-// this snapshot is released. Destroy on the same thread that created it; keep snapshots short-lived and do
-// not hold one across managed callbacks or object deletion.
+// this snapshot is released. Non-copyable and non-movable (C++17 guaranteed copy elision covers returns).
+// Destroy on the same thread that created it; keep snapshots short-lived and do not hold one across managed
+// callbacks or object destruction (a thread holding an ObjectSnapshot must not destroy Objects).
 class ObjectSnapshot {
 public:
     ObjectSnapshot() = default;
     ~ObjectSnapshot();
     ObjectSnapshot(const ObjectSnapshot&) = delete;
     ObjectSnapshot& operator=(const ObjectSnapshot&) = delete;
-    ObjectSnapshot(ObjectSnapshot&& other) noexcept;
-    ObjectSnapshot& operator=(ObjectSnapshot&& other) noexcept;
+    ObjectSnapshot(ObjectSnapshot&&) = delete;
+    ObjectSnapshot& operator=(ObjectSnapshot&&) = delete;
 
     auto begin() const { return objects_.begin(); }
     auto end() const { return objects_.end(); }
@@ -208,8 +211,9 @@ public:
 private:
     friend ObjectSnapshot all_objects();
     friend ObjectSnapshot objects_of_class_raw(ClassID id);
-    ObjectSnapshot(std::vector<Object*> objects, bool active);
+    ObjectSnapshot(std::vector<Object*>&& objects, bool active) noexcept;
     std::vector<Object*> objects_;
+    std::thread::id owner_{};
     bool active_ = false;
 };
 
@@ -244,5 +248,9 @@ template <class T>
 T* object_cast(intptr_t ptr) {
     return dynamic_cast<T*>(object_from_ptr(ptr));
 }
+
+// TEST-ONLY (tests/core/object_test.cpp): suppresses the debug assert for destroying an Object while holding
+// an ObjectSnapshot so the AB-BA deadlock-avoidance test can run in Debug builds.
+void set_allow_destroy_under_snapshot_for_test(bool allow);
 
 }  // namespace radical

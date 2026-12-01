@@ -34,7 +34,7 @@ protected:
     Texture(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
 };
 
-class Texture2D : public Texture {
+class Texture2D final : public Texture {
 public:
     Texture2D() : Texture(ClassID::Texture2D, DeferRegister{}) { register_object(); }
     ~Texture2D() override;
@@ -69,7 +69,7 @@ public:
     void load_source();
 };
 
-class RenderTexture : public Texture {
+class RenderTexture final : public Texture {
 public:
     RenderTexture() : Texture(ClassID::RenderTexture, DeferRegister{}) { register_object(); }
     ~RenderTexture() override;
@@ -142,7 +142,7 @@ MeshBlobStats mesh_blob_stats();
 //
 // UploadMeshData(markNoLongerReadable) frees the mesh's CPU data, as Unity does: the mesh then
 // draws from device copies of its own, and every read or write of its data fails as in Unity.
-class Mesh : public Object {
+class Mesh final : public Object {
 public:
     Mesh() : Object(ClassID::Mesh, DeferRegister{}) { register_object(); }
     ~Mesh() override;
@@ -235,7 +235,7 @@ private:
     uint16_t submesh_count_ = 0;
 };
 
-class Shader : public Object {
+class Shader final : public Object {
 public:
     Shader() : Object(ClassID::Shader, DeferRegister{}) { register_object(); }
     ~Shader() override { begin_destroy(); }
@@ -243,7 +243,7 @@ public:
     int maximum_lod = -1;
 };
 
-class Material : public Object {
+class Material final : public Object {
 public:
     Material() : Object(ClassID::Material, DeferRegister{}) { register_object(); }
     ~Material() override;

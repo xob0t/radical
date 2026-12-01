@@ -81,6 +81,7 @@ const ThreadToken kNoThread{};
 std::atomic<LogDeviceHookForTest> g_device_hook{nullptr};
 std::atomic<bool> g_fail_writer_start{false};
 std::atomic<LogCvNotifyHookForTest> g_cv_notify_hook{nullptr};
+std::atomic<LogInflightHookForTest> g_inflight_hook{nullptr};
 
 void notify_cv(std::condition_variable& cv, bool all) {
     if (LogCvNotifyHookForTest hook = g_cv_notify_hook.load(std::memory_order_acquire)) hook(&cv);
@@ -444,8 +445,17 @@ struct QLock {
         release_q_state();
     }
     bool acquire_q_state() {
+        if (s.emergency.load(std::memory_order_acquire)) {
+            owns_q_state = false;
+            return false;
+        }
         int expected = 0;
         if (s.q_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            if (s.emergency.load(std::memory_order_acquire)) {
+                s.q_state.store(0, std::memory_order_release);
+                owns_q_state = false;
+                return false;
+            }
             owns_q_state = true;
             s.q_owner.store(this_thread(), std::memory_order_release);
             return true;
@@ -465,9 +475,9 @@ struct QLock {
         release_q_state();
         lock.unlock();
     }
-    void wait(std::condition_variable& cv) {
+    void wait(std::condition_variable& cv, int timeout_ms = 50) {
         release_q_state();
-        cv.wait_for(lock, std::chrono::milliseconds(50));
+        cv.wait_for(lock, std::chrono::milliseconds(timeout_ms));
         acquire_q_state();
     }
 };
@@ -528,7 +538,7 @@ void writer_main(Log& s) {
             // The last empty check closes admission in the same step, so no caller can queue a line no one writes.
             if (s.stop && !s.used && s.next_ticket == s.serving) break;
             s.writer_idle = true;
-            lock.wait(s.wake);
+            lock.wait(s.wake, 250);
         }
         if (s.emergency.load(std::memory_order_acquire) || !lock.owns_q_state) {
             s.async.store(false, std::memory_order_release);
@@ -537,7 +547,7 @@ void writer_main(Log& s) {
         s.writer_idle = false;
         if (!s.used) {
             s.async.store(false, std::memory_order_release);
-            notify_cv(s.progress, true);
+            if (!s.emergency.load(std::memory_order_acquire)) notify_cv(s.progress, true);
             break;
         }
         // Whole lines, at most a batch.
@@ -554,7 +564,7 @@ void writer_main(Log& s) {
         s.batch_n.store(n, std::memory_order_release);
         s.batch_done.store(0, std::memory_order_release);
         s.inflight.store(1, std::memory_order_release);
-        notify_cv(s.progress, true);  // room
+        if (!s.emergency.load(std::memory_order_acquire)) notify_cv(s.progress, true);  // room
         lock.unlock();
 
         const double t0 = now_seconds();
@@ -568,27 +578,37 @@ void writer_main(Log& s) {
             int expected = 1;
             if (!s.inflight.compare_exchange_strong(expected, 3, std::memory_order_acq_rel)) break;
             const long w = s.file.write_some(b + off, n - off);
-            int active = 3;
-            const bool still_mine = s.inflight.compare_exchange_strong(active, 1, std::memory_order_acq_rel);
             if (w > 0) {
                 off += size_t(w);
+                // Store batch_done BEFORE the 3 -> 1 transition so emergency_drain() observing prev == 1
+                // always reads the exact byte offset already written.
                 s.batch_done.store(off, std::memory_order_release);
                 failures = 0;
-                if (!still_mine) break;
+            }
+            int active = 3;
+            const bool still_mine = s.inflight.compare_exchange_strong(active, 1, std::memory_order_acq_rel);
+            if (!still_mine) break;
+            if (w > 0) {
+                if (off < n) {
+                    if (LogInflightHookForTest hook = g_inflight_hook.load(std::memory_order_acquire)) hook();
+                }
                 continue;
             }
-            if (!still_mine) break;
             if (++failures > 3) break;  // a hard failure: these lines are lost from the file
             sleep_ms(10);
         }
         const double dt = now_seconds() - t0;
         int expected = 1;
         const bool mine = s.inflight.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
-        if (mine) s.console.give(b, n);
+        if (mine && !s.emergency.load(std::memory_order_acquire)) s.console.give(b, n);
 
+        if (s.emergency.load(std::memory_order_acquire)) {
+            s.async.store(false, std::memory_order_release);
+            break;
+        }
         lock.lock.lock();
-        if (!lock.acquire_q_state()) {
-            // Emergency claimed the ring while we wrote; exit without touching queue state or CVs.
+        if (s.emergency.load(std::memory_order_acquire) || !lock.acquire_q_state()) {
+            // Emergency started or claimed the ring while we wrote; exit without touching queue state or CVs.
             s.async.store(false, std::memory_order_release);
             break;
         }
@@ -599,7 +619,7 @@ void writer_main(Log& s) {
         s.done = std::max(s.done, at + n);  // the emergency route may have marked more done
         s.writes++;
         if (dt > s.longest_write) s.longest_write = dt;
-        notify_cv(s.progress, true);  // written
+        if (!s.emergency.load(std::memory_order_acquire)) notify_cv(s.progress, true);  // written
     }
     s.writer_exited.store(true, std::memory_order_release);
 }
@@ -620,21 +640,42 @@ void emergency_drain(Log& s) {
         // Another thread: let the writer's in-flight batch finish (console batches take 651-821 ms) so lines
         // stay in order; if it still hasn't finished, claim inflight (2) so the writer stops before its next
         // write_some(). A write_some() already blocked in the kernel cannot be cancelled from user space.
-        for (int i = 0; i < 1500; i++) {
+        const double inflight_deadline = now_seconds() + 1.5;
+        for (int i = 0; i < 1500 && now_seconds() < inflight_deadline; i++) {
             const int st = s.inflight.load(std::memory_order_acquire);
             if (st != 1 && st != 3) break;
             sleep_ms(1);
         }
-        s.inflight.exchange(2, std::memory_order_acq_rel);
+        const int prev = s.inflight.exchange(2, std::memory_order_acq_rel);
+        if (prev == 1) {
+            // Writer is not inside write_some() and cannot enter again (inflight == 2), and batch_done was
+            // stored before its 3 -> 1 transition: write the exact remaining batch bytes directly.
+            const size_t n = s.batch_n.load(std::memory_order_acquire);
+            const size_t at = s.batch_done.load(std::memory_order_acquire);
+            if (at < n) raw_out(s, s.batch.get() + at, n - at);
+        } else if (prev == 3) {
+            // Writer is still blocked inside write_some(); do not duplicate its bytes, but note the loss.
+            const size_t n = s.batch_n.load(std::memory_order_acquire);
+            const size_t at = s.batch_done.load(std::memory_order_acquire);
+            if (at < n) {
+                char line[200];
+                const int m = std::snprintf(line, sizeof line,
+                                            "E %-8s the log's writer is still in a write: up to %llu in-flight bytes may be lost\n",
+                                            "log", (unsigned long long)(n - at));
+                if (m > 0) raw_out(s, line, std::min(size_t(m), sizeof line - 1));
+            }
+        }
     }
     // Claim ring ownership purely atomically (0 -> 2): never touch std::mutex q.
     bool claimed_ring = false;
     if (s.q_owner.load(std::memory_order_acquire) != me) {
+        const double ring_deadline = now_seconds() + 0.05;
         for (int i = 0; i < 50 && !claimed_ring; i++) {
             int expected = 0;
             if (s.q_state.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) {
                 claimed_ring = true;
             } else {
+                if (now_seconds() >= ring_deadline) break;
                 sleep_ms(1);
             }
         }
@@ -781,7 +822,8 @@ size_t format_line(char* line, LogLevel level, const char* tag, const char* fmt,
 bool close_emergency(Log& s) {
     // No lock is taken: a thread that can't run on may hold one. The writer stops at its next look (the
     // emergency woke it); one stuck in a write is left be, and the file stays open for the emergency route.
-    for (int i = 0; i < 1000 && !s.writer_exited.load(); i++) sleep_ms(1);
+    const double deadline = now_seconds() + 1.0;
+    for (int i = 0; i < 1000 && !s.writer_exited.load() && now_seconds() < deadline; i++) sleep_ms(1);
     if (s.writer_exited.load() && !s.thread_joined.exchange(true)) {
         s.thread.join();
         s.writer.store(kNoThread);
@@ -807,28 +849,33 @@ bool close_locked(Log& s) {
         s.thread.join();  // it has written every line admitted, and closed admission
         s.writer.store(kNoThread);
     }
+    if (s.emergency.load(std::memory_order_acquire)) return close_emergency(s);
     uint64_t lines = 0, bytes = 0, writes = 0, waits = 0, lost_bytes = 0;
     double wait_seconds = 0, longest = 0;
     {
         QLock lock(s);
-        if (lock.owns_q_state) {
-            s.stop = false;
-            lines = s.lines;
-            bytes = s.bytes;
-            writes = s.writes;
-            waits = s.waits;
-            lost_bytes = s.lost_bytes;
-            wait_seconds = s.wait_seconds;
-            longest = s.longest_write;
-            s.lines = 0;
+        if (s.emergency.load(std::memory_order_acquire) || !lock.owns_q_state) {
+            lock.unlock();
+            return close_emergency(s);
         }
+        s.stop = false;
+        lines = s.lines;
+        bytes = s.bytes;
+        writes = s.writes;
+        waits = s.waits;
+        lost_bytes = s.lost_bytes;
+        wait_seconds = s.wait_seconds;
+        longest = s.longest_write;
+        s.lines = 0;
     }
     std::lock_guard<std::mutex> io(s.io);
+    if (s.emergency.load(std::memory_order_acquire)) return close_emergency(s);
     const uint64_t dropped = s.dropped.exchange(0);
     const bool failed = s.file_failed.load();
     if (had_writer) {
         // The console's lines before the summary (a console that doesn't keep up isn't waited for long).
         s.console.wait_idle(2.0);
+        if (s.emergency.load(std::memory_order_acquire)) return close_emergency(s);
         char line[512];
         int n = std::snprintf(line, sizeof line,
                               "I %-8s %llu lines (%.1f KiB) written by the log's thread in %llu writes, the longest %.1f ms; "
@@ -848,8 +895,10 @@ bool close_locked(Log& s) {
             direct_out(s, line, m);
         }
     }
+    if (s.emergency.load(std::memory_order_acquire)) return close_emergency(s);
     // Stop and join the console thread once it drains, unless stderr is stuck on an unread pipe.
     if (s.console.started.load() && s.console.wait_idle(2.0)) s.console.stop();
+    if (s.emergency.load(std::memory_order_acquire)) return close_emergency(s);
     s.file.close();
     return !failed;
 }
@@ -889,6 +938,7 @@ void log_open(const char* path) {
     {
         // Hold q across thread.start so async is never observed true if starting the writer fails.
         QLock lock(s);
+        if (s.emergency.load(std::memory_order_acquire) || !lock.owns_q_state) return;
         s.read = s.used = 0;
         s.queued = s.done = 0;
         s.next_ticket = s.serving = 0;
@@ -968,6 +1018,7 @@ bool log_console_running_for_test() { return g().console.started.load(); }
 void log_fail_writer_start_for_test(bool fail) { g_fail_writer_start.store(fail); }
 void log_set_cv_notify_hook_for_test(LogCvNotifyHookForTest hook) { g_cv_notify_hook.store(hook, std::memory_order_release); }
 unsigned long long log_dropped_for_test() { return g().dropped.load(std::memory_order_relaxed); }
+void log_set_inflight_hook_for_test(LogInflightHookForTest hook) { g_inflight_hook.store(hook, std::memory_order_release); }
 
 bool log_close() {
     Log& s = g();

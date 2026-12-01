@@ -12,7 +12,7 @@ struct Il2CppClass;
 
 namespace radical {
 
-class TextAsset : public Object {
+class TextAsset final : public Object {
 public:
     TextAsset() : Object(ClassID::TextAsset, DeferRegister{}) { register_object(); }
     ~TextAsset() override { begin_destroy(); }
@@ -20,7 +20,7 @@ public:
 };
 
 // Clip metadata as serialized. No decoding or playback: the audio engine comes later.
-class AudioClip : public Object {
+class AudioClip final : public Object {
 public:
     AudioClip() : Object(ClassID::AudioClip, DeferRegister{}) { register_object(); }
     ~AudioClip() override { begin_destroy(); }
@@ -41,7 +41,7 @@ private:
     int64_t samples_ = -2;  // -2: not read yet
 };
 
-class MonoScript : public Object {
+class MonoScript final : public Object {
 public:
     MonoScript() : Object(ClassID::MonoScript, DeferRegister{}) { register_object(); }
     ~MonoScript() override { begin_destroy(); }
