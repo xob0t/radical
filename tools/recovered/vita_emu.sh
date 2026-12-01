@@ -240,7 +240,7 @@ mkdir -p "$I/ux0-data" "$I/ux0-user" "$I/config"
 [ -f "$CFG" ] || cp /opt/vita3k/config/config.yml "$CFG"
 sed -i "s/^gdbstub: .*/gdbstub: false/; s/^disable-surface-sync: .*/disable-surface-sync: false/; s/^memory-mapping: .*/memory-mapping: double-buffer/; s/^async-pipeline-compilation: .*/async-pipeline-compilation: false/" "$CFG"
 if [ -n "$KEEP_CACHE" ]; then
-  find "$OUT" -mindepth 1 -maxdepth 1 ! -name shader-cache -exec rm -rf {} +
+  find "$OUT" -mindepth 1 -maxdepth 1 ! -name shader-cache ! -name source-cache.bin -exec rm -rf {} +
 else
   rm -rf "$OUT"/*
 fi
