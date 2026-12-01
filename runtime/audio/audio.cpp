@@ -80,6 +80,7 @@ struct Engine {
     platform::NativeThread thread;  // the output's; never runs managed code: not a GC thread on the Vita
     std::atomic<bool> quit{false};
     double frame_time = 0;
+    double started_at = 0;  // platform::now() at the engine's start
     int64_t frames_fed = 0;
     std::vector<float> buf;
     ~Engine() {
@@ -236,19 +237,19 @@ void start() {
         g.mixer = std::make_unique<Mixer>(cfg);
         mixer_promise.set_value(g.mixer.get());
     }
+    g.started_at = platform::now();
     if (am.volume != 1.0f) g.mixer->set_listener_volume(am.volume);
     // loadInBackground clips loaded before the engine: the loader reads them now (frame-driven: read here).
     for (const auto& c : g_background_loads) g.mixer->load_clip(c);
     g_background_loads.clear();
     // preloadAudioData streaming clips loaded before the engine: primed in real-time runs (frame-driven ones read at
     // the Play, as before, and so make nothing here). Their data is made at the frames' ends, a few at a time, the
-    // shortest first (feed_primes): making 841 at once cost T2D's frame 392 53 ms on a PS Vita.
+    // shortest first (feed_primes): making 841 at once cost T2D's frame 392 53 ms on a PS Vita. (No log line here
+    // either: on a console each is a flushed write of 5-10 ms; shutdown sums the primes up.)
     if (!g.frame_driven && priming() && !g_background_primes.empty()) {
         g_prime_backlog = std::move(g_background_primes);
         std::stable_sort(g_prime_backlog.begin(), g_prime_backlog.end(),
                          [](const AudioClip* a, const AudioClip* b) { return a->length > b->length; });
-        RLOG("audio", "%zu streaming clips with preloadAudioData to be primed on the loader thread",
-             g_prime_backlog.size());
     }
     g_background_primes.clear();
     g.buf.resize(4096 * 2);
@@ -300,9 +301,12 @@ const std::string& resource_path(const std::string& stream_path) {
 }
 
 // Hands the primes waiting since the engine's start to the mixer, as many as fit in 0.5 ms of the frame (one at
-// least), the shortest first. Main thread, at each frame's end.
+// least), the shortest first, from kPrimeDelay after the engine's start: a game's first audio call tends to come
+// as a scene starts, when the frame reads the most (T2D's frame 393 read its pages 4-8 ms slower on a PS Vita
+// while the first primes went to the card). Main thread, at each frame's end.
+constexpr double kPrimeDelay = 1.0;
 void feed_primes() {
-    if (g_prime_backlog.empty() || !g.mixer) return;
+    if (g_prime_backlog.empty() || !g.mixer || platform::now() < g.started_at + kPrimeDelay) return;
     const double end = platform::now() + 0.0005;
     do {
         AudioClip* c = g_prime_backlog.back();
