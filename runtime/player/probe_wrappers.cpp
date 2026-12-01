@@ -11,6 +11,7 @@
 // Collectability is checked through weak handles. Boehm scans stacks conservatively, so a stale stack word can keep a
 // wrapper alive: those checks want most of a batch collected, not all of it.
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -251,8 +252,9 @@ void concurrent() {
                         (unsigned long long)(after.handles_made - before.handles_made), after.handles - before.handles,
                         kBatch));
         destroy(natives);
+        managed::flush_retired_handles();
         const managed::WrapperCounts gone = managed::wrapper_counts();
-        probe_check(gone.kept == before.kept && gone.handles == before.handles,
+        probe_check(gone.kept == before.kept && gone.handles == before.handles && gone.retired_handles == before.retired_handles,
                     fmt("wrappers: ... and destroying them gives back every slot and handle (%u, %u over)",
                         gone.kept - before.kept, gone.handles - before.handles));
     }
@@ -291,8 +293,9 @@ void concurrent() {
     }
 }
 
-// 3. A rebind of returned objects.
+// 3. A rebind of returned objects: clears replaced wrappers' m_CachedPtr and retires old handles until drained.
 void rebind() {
+    managed::flush_retired_handles();
     std::vector<Object*> natives = make_natives(kBatch);
     return_all(natives);
     std::vector<uint32_t> slots;
@@ -306,15 +309,36 @@ void rebind() {
     const managed::WrapperCounts before = managed::wrapper_counts();
     std::vector<void*> w_new = rebind_new(natives);
     const managed::WrapperCounts mid = managed::wrapper_counts();
-    int same_slot = 0, unreturned = 0;
+    int same_slot = 0, unreturned = 0, old_cleared = 0, old_handles_still_valid = 0;
     for (size_t i = 0; i < natives.size(); i++) {
         same_slot += natives[i]->wrapper_slot.load() == slots[i] && slots[i] != 0;
         unreturned += natives[i]->wrapper_handle.load() == nullptr;
+        Il2CppObject* ow = target(w_old[i]);
+        old_cleared += ow && managed::cached_ptr(ow) == 0;
+        old_handles_still_valid += ow && target(reinterpret_cast<void*>(old_handles[i])) == ow;
     }
     probe_check(same_slot == kBatch && unreturned == kBatch && mid.kept == before.kept &&
-                    before.handles - mid.handles == kBatch,
-                fmt("wrappers: rebinding %d returned objects keeps their slots (%d) and frees the handles returned for "
-                    "the old wrappers (%d; %u freed)", kBatch, same_slot, unreturned, before.handles - mid.handles));
+                    before.handles - mid.handles == kBatch && mid.retired_handles - before.retired_handles == kBatch,
+                fmt("wrappers: rebinding %d returned objects keeps their slots (%d) and retires the handles returned "
+                    "for the old wrappers (%d; %u retired)", kBatch, same_slot, unreturned,
+                    mid.retired_handles - before.retired_handles));
+    probe_check(old_cleared == kBatch,
+                fmt("wrappers: ... clears the replaced wrappers' m_CachedPtr (%d of %d)", old_cleared, kBatch));
+    probe_check(old_handles_still_valid == kBatch,
+                fmt("wrappers: ... keeps retired handles valid for concurrent readers until drained (%d of %d)",
+                    old_handles_still_valid, kBatch));
+    // One frame boundary rotates pending -> ready (still valid for readers that raced the frame edge).
+    managed::end_frame();
+    int still_valid_after_1 = 0;
+    for (size_t i = 0; i < natives.size(); i++)
+        still_valid_after_1 += target(reinterpret_cast<void*>(old_handles[i])) == target(w_old[i]);
+    probe_check(still_valid_after_1 == kBatch,
+                fmt("wrappers: ... stays valid across one end_frame() (%d of %d)", still_valid_after_1, kBatch));
+    // A second frame boundary frees the retired handles.
+    managed::end_frame();
+    const managed::WrapperCounts drained = managed::wrapper_counts();
+    probe_check(drained.retired_handles == before.retired_handles,
+                fmt("wrappers: ... freed after the second end_frame() (%u retired left)", drained.retired_handles));
     int fresh = 0;
     for (size_t i = 0; i < natives.size(); i++) {
         const intptr_t h = managed::return_object(natives[i]);
@@ -330,10 +354,12 @@ void rebind() {
     free_all(w_old);
     free_all(w_new);
     destroy(natives);
+    managed::flush_retired_handles();
 }
 
 // 4. Destroying bound objects.
 void destruction() {
+    managed::flush_retired_handles();
     const managed::WrapperCounts before = managed::wrapper_counts();
     std::vector<Object*> natives = make_natives(kBatch);
     std::vector<void*> w = bind_new(natives);
@@ -344,10 +370,14 @@ void destruction() {
                 fmt("wrappers: %d objects bound (%u slots), %d of them returned (%u handles)", kBatch,
                     bound.kept - before.kept, kBatch / 2, bound.handles - before.handles));
     destroy(natives);
+    const managed::WrapperCounts after_destroy = managed::wrapper_counts();
+    managed::flush_retired_handles();
     const managed::WrapperCounts after = managed::wrapper_counts();
-    probe_check(after.kept == before.kept && after.handles == before.handles,
-                fmt("wrappers: destroying them gives back every slot and handle (%u, %u over)", after.kept - before.kept,
-                    after.handles - before.handles));
+    probe_check(after_destroy.kept == before.kept && after_destroy.handles == before.handles &&
+                    after_destroy.retired_handles - before.retired_handles == kBatch / 2 &&
+                    after.retired_handles == before.retired_handles,
+                fmt("wrappers: destroying them gives back every slot and retires/frees every handle (%u, %u over)",
+                    after.kept - before.kept, after.handles - before.handles));
     int cleared = 0;
     for (void* h : w) {
         Il2CppObject* o = target(h);
@@ -368,10 +398,12 @@ void destruction() {
                     reused.slots - after.slots));
     free_all(w2);
     destroy(again);
+    managed::flush_retired_handles();
 }
 
 // 5. The table full: handles hold the wrappers.
 void table_full() {
+    managed::flush_retired_handles();
     const managed::WrapperCounts before = managed::wrapper_counts();
     managed::set_wrapper_table_limit(before.kept);
     std::vector<Object*> natives = make_natives(kBatch);
@@ -395,17 +427,20 @@ void table_full() {
     full_collect();
     probe_check(still_bound(natives, w) == kBatch,
                 fmt("wrappers: ... which keep the wrappers through a collection (%d)", still_bound(natives, w)));
-    // A rebind while full: the old wrapper's handle goes, the new one's comes.
+    // A rebind while full: the old wrapper's handle is retired, its m_CachedPtr cleared, the new one's handle comes.
     std::vector<Object*> one(natives.begin(), natives.begin() + 1);
     std::vector<void*> w1 = rebind_new(one);
     const managed::WrapperCounts rebound = managed::wrapper_counts();
+    Il2CppObject* old_one = target(w[0]);
     probe_check(rebound.handles == returned.handles && rebound.table_full == returned.table_full &&
-                    target(one[0]->wrapper_handle.load()) == target(w1[0]),
-                "wrappers: ... a rebind while full swaps the handle, and the counts stay");
+                    target(one[0]->wrapper_handle.load()) == target(w1[0]) && old_one && managed::cached_ptr(old_one) == 0,
+                "wrappers: ... a rebind while full swaps the handle, clears old m_CachedPtr, and the counts stay");
     free_all(w1);
     destroy(natives);
+    managed::flush_retired_handles();
     const managed::WrapperCounts after = managed::wrapper_counts();
-    probe_check(after.handles == before.handles && after.table_full == before.table_full,
+    probe_check(after.handles == before.handles && after.table_full == before.table_full &&
+                    after.retired_handles == before.retired_handles,
                 fmt("wrappers: ... and destroying them frees every handle (%u over; %u counted full)",
                     after.handles - before.handles, after.table_full - before.table_full));
     full_collect();
@@ -413,6 +448,145 @@ void table_full() {
     probe_check(gone >= kBatch / 2, fmt("wrappers: ... and the wrappers are collected (%d of %d)", gone, kBatch));
     free_all(w);
     managed::set_wrapper_table_limit(UINT32_MAX);
+}
+
+// 6. Lock-safety and null checks:
+// - wrapper_of() null-checks il2cpp_object_new;
+// - g_bind_mutex is not held across il2cpp_gc_alloc_fixed, il2cpp_gchandle_new or il2cpp_gchandle_free;
+// - concurrent lock-free return_object()/bound_wrapper() while another thread rebinds never sees a freed handle.
+namespace lock_hook {
+il2cpp::il2cpp_gc_alloc_fixed_fn real_alloc_fixed = nullptr;
+il2cpp::il2cpp_gchandle_new_fn real_gchandle_new = nullptr;
+il2cpp::il2cpp_gchandle_free_fn real_gchandle_free = nullptr;
+il2cpp::il2cpp_object_new_fn real_object_new = nullptr;
+std::atomic<int> alloc_calls{0}, alloc_unlocked{0};
+std::atomic<int> new_calls{0}, new_unlocked{0};
+std::atomic<int> free_calls{0}, free_unlocked{0};
+
+bool bind_mutex_is_unlocked() {
+    std::atomic<bool> done{false};
+    std::thread probe([&] {
+        (void)managed::wrapper_counts();
+        done.store(true);
+    });
+    for (int i = 0; i < 200 && !done.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (done.load()) {
+        probe.join();
+        return true;
+    }
+    probe.detach();  // old code deadlocked on g_bind_mutex
+    return false;
+}
+
+void* hooked_alloc_fixed(size_t size) {
+    alloc_calls.fetch_add(1);
+    if (bind_mutex_is_unlocked()) alloc_unlocked.fetch_add(1);
+    return real_alloc_fixed(size);
+}
+Il2CppGCHandle hooked_gchandle_new(Il2CppObject* obj, bool pinned) {
+    new_calls.fetch_add(1);
+    if (bind_mutex_is_unlocked()) new_unlocked.fetch_add(1);
+    return real_gchandle_new(obj, pinned);
+}
+void hooked_gchandle_free(Il2CppGCHandle h) {
+    free_calls.fetch_add(1);
+    if (bind_mutex_is_unlocked()) free_unlocked.fetch_add(1);
+    real_gchandle_free(h);
+}
+Il2CppObject* null_object_new(const Il2CppClass*) { return nullptr; }
+}  // namespace lock_hook
+
+void lock_and_null_safety() {
+    managed::flush_retired_handles();
+    // 6a. wrapper_of() handles null from il2cpp_object_new cleanly.
+    {
+        auto* p = new Placeholder();
+        p->managed_class = g_class;
+        lock_hook::real_object_new = il2cpp::il2cpp_object_new;
+        il2cpp::il2cpp_object_new = lock_hook::null_object_new;
+        Il2CppObject* r = managed::wrapper_of(p);
+        il2cpp::il2cpp_object_new = lock_hook::real_object_new;
+        probe_check(r == nullptr && p->wrapper_slot.load() == 0 && p->wrapper_handle.load() == nullptr,
+                    "wrappers: wrapper_of() returns null cleanly when il2cpp_object_new returns null");
+        delete p;
+    }
+    // 6b. g_bind_mutex is not held across il2cpp_gc_alloc_fixed, il2cpp_gchandle_new or il2cpp_gchandle_free.
+    {
+        lock_hook::alloc_calls = lock_hook::alloc_unlocked = 0;
+        lock_hook::new_calls = lock_hook::new_unlocked = 0;
+        lock_hook::free_calls = lock_hook::free_unlocked = 0;
+        lock_hook::real_alloc_fixed = il2cpp::il2cpp_gc_alloc_fixed;
+        lock_hook::real_gchandle_new = il2cpp::il2cpp_gchandle_new;
+        lock_hook::real_gchandle_free = il2cpp::il2cpp_gchandle_free;
+        il2cpp::il2cpp_gc_alloc_fixed = lock_hook::hooked_alloc_fixed;
+        il2cpp::il2cpp_gchandle_new = lock_hook::hooked_gchandle_new;
+        il2cpp::il2cpp_gchandle_free = lock_hook::hooked_gchandle_free;
+        // Consume any existing free slots plus > 503 more so at least one brand-new chunk must be allocated.
+        const managed::WrapperCounts cur = managed::wrapper_counts();
+        const int need = int(cur.slots - cur.kept) + 600;
+        std::vector<Object*> chunk_objs = make_natives(need);
+        for (Object* o : chunk_objs) managed::wrapper_of(o);
+        managed::return_object(chunk_objs[0]);
+        destroy(chunk_objs);
+        managed::flush_retired_handles();
+        il2cpp::il2cpp_gc_alloc_fixed = lock_hook::real_alloc_fixed;
+        il2cpp::il2cpp_gchandle_new = lock_hook::real_gchandle_new;
+        il2cpp::il2cpp_gchandle_free = lock_hook::real_gchandle_free;
+        probe_check(lock_hook::alloc_calls.load() > 0 && lock_hook::alloc_unlocked.load() == lock_hook::alloc_calls.load(),
+                    fmt("wrappers: il2cpp_gc_alloc_fixed ran outside g_bind_mutex (%d/%d unlocked)",
+                        lock_hook::alloc_unlocked.load(), lock_hook::alloc_calls.load()));
+        probe_check(lock_hook::new_calls.load() > 0 && lock_hook::new_unlocked.load() == lock_hook::new_calls.load(),
+                    fmt("wrappers: il2cpp_gchandle_new ran outside g_bind_mutex (%d/%d unlocked)",
+                        lock_hook::new_unlocked.load(), lock_hook::new_calls.load()));
+        probe_check(lock_hook::free_calls.load() > 0 && lock_hook::free_unlocked.load() == lock_hook::free_calls.load(),
+                    fmt("wrappers: il2cpp_gchandle_free ran outside g_bind_mutex (%d/%d unlocked)",
+                        lock_hook::free_unlocked.load(), lock_hook::free_calls.load()));
+    }
+    // 6c. Concurrent return_object()/bound_wrapper() vs bind_wrapper() rebinds (handles retired, not freed live).
+    if (il2cpp::il2cpp_thread_attach && il2cpp::il2cpp_thread_detach) {
+        std::vector<Object*> natives = make_natives(16);
+        return_all(natives);
+        std::atomic<bool> stop{false};
+        std::atomic<int> bad_handles{0}, bad_wrappers{0}, reads{0};
+        std::vector<std::thread> readers, writers;
+        for (int r = 0; r < 2; r++) {
+            readers.emplace_back([&] {
+                Il2CppThread* th = il2cpp::il2cpp_thread_attach(il2cpp::il2cpp_domain_get());
+                while (!stop.load(std::memory_order_relaxed)) {
+                    for (Object* o : natives) {
+                        intptr_t h = managed::return_object(o);
+                        if (!h) {
+                            bad_handles.fetch_add(1);
+                        } else {
+                            Il2CppObject* w = target(reinterpret_cast<void*>(h));
+                            if (!w || il2cpp::il2cpp_object_get_class(w) != g_class) bad_handles.fetch_add(1);
+                        }
+                        Il2CppObject* bw = managed::bound_wrapper(o);
+                        if (!bw || il2cpp::il2cpp_object_get_class(bw) != g_class) bad_wrappers.fetch_add(1);
+                        reads.fetch_add(1);
+                    }
+                }
+                il2cpp::il2cpp_thread_detach(th);
+            });
+        }
+        for (int w = 0; w < 2; w++) {
+            writers.emplace_back([&] {
+                Il2CppThread* th = il2cpp::il2cpp_thread_attach(il2cpp::il2cpp_domain_get());
+                for (int round = 0; round < 50; round++) {
+                    for (Object* o : natives) managed::bind_wrapper(o, il2cpp::il2cpp_object_new(g_class));
+                }
+                il2cpp::il2cpp_thread_detach(th);
+            });
+        }
+        for (std::thread& th : writers) th.join();
+        stop.store(true);
+        for (std::thread& th : readers) th.join();
+        probe_check(bad_handles.load() == 0 && bad_wrappers.load() == 0 && reads.load() > 0,
+                    fmt("wrappers: concurrent return_object/bound_wrapper vs rebinds: %d reads, %d bad handles, %d bad wrappers",
+                        reads.load(), bad_handles.load(), bad_wrappers.load()));
+        destroy(natives);
+        managed::flush_retired_handles();
+    }
 }
 
 }  // namespace
@@ -428,6 +602,7 @@ void probe_wrappers() {
     rebind();
     destruction();
     table_full();
+    lock_and_null_safety();
 }
 
 }  // namespace radical::player

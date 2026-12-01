@@ -117,7 +117,8 @@ void log_memory(const char* when) {
     std::map<ClassID, int> count;
     size_t tex_cpu = 0, tex_dev = 0, rt_dev = 0, mesh_cpu = 0, mesh_dev = 0;
     HeapBytes mesh_native;
-    for (Object* o : all_objects()) {
+    const std::vector<Object*> live_objs = all_objects();
+    for (Object* o : live_objs) {
         count[o->class_id]++;
         switch (o->class_id) {
             case ClassID::Texture2D: {
@@ -155,7 +156,7 @@ void log_memory(const char* when) {
          "MiB; object tables %.2f MiB with heap overhead; device buffers %lld vertex + %lld index, %.2f MiB",
          when, figure(pm.private_bytes >= 0, double(pm.private_bytes)).c_str(), figure(pm.working_set >= 0, double(pm.working_set)).c_str(),
          figure(gc_heap >= 0, double(gc_heap)).c_str(), figure(gc_used >= 0, double(gc_used)).c_str(),
-         all_objects().size(), count[ClassID::GameObject],
+         live_objs.size(), count[ClassID::GameObject],
          count[ClassID::MonoBehaviour], count[ClassID::Mesh], count[ClassID::Texture2D], count[ClassID::RenderTexture],
          count[ClassID::Material], count[ClassID::Shader], count[ClassID::AudioSource], count[ClassID::AudioClip],
          mib(double(tex_cpu)), mib(double(tex_dev)), mib(double(render::texture_pack::resident_bytes())), mib(double(rt_dev)), mib(double(mesh_cpu)), mib(double(mesh_dev)),

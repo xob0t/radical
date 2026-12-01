@@ -67,10 +67,13 @@ public:
     ClassID class_id;
     std::string name;
     uint32_t hide_flags = 0;
-    // Creation number: the object's place in the object tables (core/object.cpp).
+    // Creation number (monotonic) and internal table indices (core/object.cpp).
     uint32_t creation = 0;
+    uint32_t slot = 0;
+    uint32_t class_index = 0;
     // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
-    Il2CppClass* managed_class = nullptr;
+    // Atomic: written under managed.cpp's bind lock and read lock-free.
+    std::atomic<Il2CppClass*> managed_class{nullptr};
     // The managed wrapper's place in the table that keeps wrappers alive (scripting/managed.cpp, "Wrappers"), from 1;
     // 0 until one is bound. Changed only under managed.cpp's lock; read without it.
     std::atomic<uint32_t> wrapper_slot{0};
@@ -84,12 +87,14 @@ public:
 class Component : public Object {
 public:
     using Object::Object;
+    ~Component() override;
     GameObject* game_object = nullptr;
 };
 
 class Transform : public Component {
 public:
     Transform() : Component(ClassID::Transform) {}
+    ~Transform() override;
     Vector3 local_position{0, 0, 0};
     Quaternion local_rotation{0, 0, 0, 1};
     Vector3 local_scale{1, 1, 1};
@@ -142,6 +147,7 @@ public:
 class GameObject : public Object {
 public:
     GameObject() : Object(ClassID::GameObject) {}
+    ~GameObject() override;
     std::vector<Component*> components;  // components[0] is the Transform
     bool active = true;
     int32_t layer = 0;
@@ -154,46 +160,14 @@ public:
 // Offset of Object::instance_id inside every native object.
 int32_t instance_id_offset();
 
-// All live native objects, in creation order: for (Object* o : all_objects()) ...
-class ObjectRange {
-public:
-    class iterator {
-    public:
-        iterator(Object* const* p, Object* const* end) : p_(p), end_(end) { skip(); }
-        Object* operator*() const { return *p_; }
-        iterator& operator++() {
-            ++p_;
-            skip();
-            return *this;
-        }
-        bool operator!=(const iterator& o) const { return p_ != o.p_; }
-
-    private:
-        void skip() {
-            while (p_ != end_ && !*p_) ++p_;
-        }
-        Object* const* p_;
-        Object* const* end_;
-    };
-    ObjectRange(Object* const* b, Object* const* e, size_t n) : b_(b), e_(e), n_(n) {}
-    iterator begin() const { return iterator(b_, e_); }
-    iterator end() const { return iterator(e_, e_); }
-    size_t size() const { return n_; }
-
-private:
-    Object* const* b_;
-    Object* const* e_;
-    size_t n_;
-};
-// Don't create or destroy objects while iterating.
-ObjectRange all_objects();
-// The live objects whose class_id is id, in creation order (a copy: safe to create or destroy
-// objects while using it). objects_of_class_raw is the table itself: don't create or destroy
-// objects of that class while iterating it.
-const std::vector<Object*>& objects_of_class_raw(ClassID id);
+// Snapshot of all live native objects (safe to create or destroy objects while iterating).
+std::vector<Object*> all_objects();
+size_t live_object_count();
+// Snapshot of live objects whose class_id is id (safe to create or destroy objects while iterating).
+std::vector<Object*> objects_of_class_raw(ClassID id);
 template <class T>
 std::vector<T*> objects_of_class(ClassID id) {
-    const std::vector<Object*>& v = objects_of_class_raw(id);
+    std::vector<Object*> v = objects_of_class_raw(id);
     std::vector<T*> out;
     out.reserve(v.size());
     for (Object* o : v) out.push_back(static_cast<T*>(o));
@@ -205,7 +179,8 @@ HeapBytes object_table_bytes();
 inline size_t string_heap_bytes(const std::string& s) { return s.capacity() > 15 ? s.capacity() + 1 : 0; }
 Object* find_object(int32_t instance_id);
 // Gives an object a new instance id (objects loaded from files get positive ones, like Unity's).
-void set_instance_id(Object* o, int32_t instance_id);
+// Returns false without changing the object if another live object already owns instance_id.
+bool set_instance_id(Object* o, int32_t instance_id);
 
 // Treats a managed m_CachedPtr / _unity_self value as a native object. Returns null for
 // zero and for pointers that are not live objects of ours.

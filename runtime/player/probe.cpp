@@ -38,6 +38,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -1398,6 +1399,151 @@ void probe_programs() {
           lines, only.empty() ? names.size() : only.size(), missing);
 }
 
+void probe_objects() {
+    // 1. Object::is_component() returns true only for component classes (not assets, GameObject or Object).
+    {
+        Object base(ClassID::Object);
+        GameObject go;
+        Transform tr;
+        Behaviour beh(ClassID::Behaviour);
+        Camera cam;
+        MonoBehaviour mb;
+        Behaviour al(ClassID::AudioListener);
+        audio::AudioSourceComponent as;
+        TextAsset ta;
+        AudioClip ac;
+        MonoScript ms;
+        render::Material mat;
+        render::Texture2D tex;
+        render::Mesh mesh;
+        render::Shader sh;
+        render::RenderTexture rt;
+        Placeholder ph_asset, ph_comp;
+        ph_asset.component = false;
+        ph_comp.component = true;
+        const bool comps_ok = tr.is_component() && beh.is_component() && cam.is_component() && mb.is_component() &&
+                              al.is_component() && as.is_component() && ph_comp.is_component();
+        const bool non_comps_ok = !base.is_component() && !go.is_component() && !ta.is_component() &&
+                                  !ac.is_component() && !ms.is_component() && !mat.is_component() &&
+                                  !tex.is_component() && !mesh.is_component() && !sh.is_component() &&
+                                  !rt.is_component() && !ph_asset.is_component();
+        check(comps_ok && non_comps_ok, "objects: is_component() is true only for components, false for every asset class");
+    }
+
+    // 2. Slot reuse without tombstone growth, unique recycled ids (no stale-id collision) and O(1) destruction.
+    {
+        auto* first = new Placeholder();
+        const uint32_t first_slot = first->slot;
+        const int32_t first_id = first->instance_id;
+        delete first;
+        auto* second = new Placeholder();
+        check(second->slot == first_slot && second->instance_id != first_id && find_object(first_id) == nullptr &&
+                  find_object(second->instance_id) == second,
+              "objects: destroyed slots are reused with fresh unique ids (old id stays dead)");
+        delete second;
+
+        const size_t cap_before = object_table_bytes().requested;
+        for (int round = 0; round < 500; round++) {
+            std::vector<Placeholder*> batch;
+            for (int i = 0; i < 16; i++) batch.push_back(new Placeholder());
+            for (Placeholder* p : batch) delete p;
+        }
+        const size_t cap_after = object_table_bytes().requested;
+        check(cap_after <= cap_before + 8192,
+              "objects: 8,000 create/destroy churn reuses slots without unbounded tombstone growth (%zu -> %zu bytes)",
+              cap_before, cap_after);
+
+        // O(1) class list removal: destroying from the front stays fast even with thousands of objects.
+        std::vector<Placeholder*> many;
+        many.reserve(4000);
+        for (int i = 0; i < 4000; i++) many.push_back(new Placeholder());
+        const auto t0 = std::chrono::steady_clock::now();
+        for (Placeholder* p : many) delete p;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        check(ms < 200.0, "objects: destroying 4,000 same-class objects from the front is O(1) each (%.2f ms)", ms);
+    }
+
+    // 3. set_instance_id refuses collisions without overwriting or breaking lookup on destroy.
+    {
+        auto* a = new Placeholder();
+        auto* b = new Placeholder();
+        const int32_t b_orig = b->instance_id;
+        const bool ok_a = set_instance_id(a, 777001);
+        const bool ok_b = set_instance_id(b, 777001);
+        check(ok_a && !ok_b && a->instance_id == 777001 && b->instance_id == b_orig &&
+                  find_object(777001) == a && find_object(b_orig) == b,
+              "objects: set_instance_id refuses colliding ids without overwriting the existing owner");
+        delete b;
+        check(find_object(777001) == a, "objects: destroying the colliding object leaves the owner's id intact");
+        delete a;
+        check(find_object(777001) == nullptr, "objects: destroying the owner removes its moved id");
+    }
+
+    // 4. Destructors unlink GameObject, Component and Transform in either destruction order.
+    {
+        auto* go = new GameObject();
+        auto* tr = new Transform();
+        auto* cam = new Camera();
+        go->add_component(tr);
+        go->add_component(cam);
+        delete cam;
+        check(go->components.size() == 1 && go->components[0] == tr,
+              "objects: ~Component unlinks itself from GameObject::components");
+        delete go;
+        check(tr->game_object == nullptr, "objects: ~GameObject clears Component::game_object");
+        delete tr;
+
+        auto* parent = new Transform();
+        auto* child = new Transform();
+        child->parent = parent;
+        parent->children.push_back(child);
+        delete child;
+        check(parent->children.empty(), "objects: ~Transform unlinks itself from parent->children");
+        auto* child2 = new Transform();
+        child2->parent = parent;
+        parent->children.push_back(child2);
+        delete parent;
+        check(child2->parent == nullptr, "objects: ~Transform clears children's parent pointers");
+        delete child2;
+    }
+
+    // 5. Concurrent object creation, lookup and destruction across threads.
+    {
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; t++) {
+            threads.emplace_back([&] {
+                for (int i = 0; i < 200; i++) {
+                    auto* p = new Placeholder();
+                    if (object_from_ptr(reinterpret_cast<intptr_t>(p)) != p) failures.fetch_add(1);
+                    if (find_object(p->instance_id) != p) failures.fetch_add(1);
+                    delete p;
+                }
+            });
+        }
+        for (std::thread& th : threads) th.join();
+        check(failures.load() == 0, "objects: 4 threads creating, looking up and destroying objects concurrently (%d errors)",
+              failures.load());
+    }
+
+    // 6. Icall invariants (Findings 1 and 7): lock-free current_phase_copy, no placeholder+hidden-return clash.
+    {
+        const std::string saved = icalls::current_phase();
+        icalls::set_phase("probe-phase-check-12345");
+        char full[64] = {}, tiny[8] = {};
+        icalls::current_phase_copy(full, sizeof full);
+        icalls::current_phase_copy(tiny, sizeof tiny);
+        icalls::set_phase(saved);
+        check(std::strcmp(full, "probe-phase-check-12345") == 0 && std::strcmp(tiny, "probe-p") == 0,
+              "icalls: current_phase_copy returns the exact phase and truncates cleanly");
+
+        int bad_stubs = 0;
+        for (const icalls::Icall& ic : icalls::all())
+            if (ic.creates_placeholder && ic.hidden_return_size != 0) bad_stubs++;
+        check(bad_stubs == 0, "icalls: no stub sets both creates_placeholder and hidden_return_size (%d bad)", bad_stubs);
+    }
+}
+
 // For probes in other files (player/probe_texture_pack.cpp).
 void probe_check(bool ok, const std::string& line) { check(ok, "%s", line.c_str()); }
 void probe_info(const std::string& line) { info("%s", line.c_str()); }
@@ -1410,7 +1556,7 @@ int run_probes(const std::string& names) {
         {"settings", probe_settings}, {"prefs", probe_prefs}, {"fields", probe_fields}, {"input", probe_input},
         {"testcalls", probe_testcalls}, {"mesh", probe_mesh}, {"batching", probe_batching}, {"png", probe_png},
         {"texture-pack", probe_texture_pack}, {"texture-pack-synthetic", probe_texture_pack_synthetic},
-        {"programs", probe_programs}, {"wrappers", probe_wrappers}};
+        {"programs", probe_programs}, {"wrappers", probe_wrappers}, {"objects", probe_objects}};
     std::vector<std::string> wanted;
     std::stringstream ss(names);
     for (std::string n; std::getline(ss, n, ',');) wanted.push_back(n);

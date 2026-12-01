@@ -81,13 +81,20 @@ Il2CppObject* wrapper_of(Object* native);
 // What Unity 6 icalls return for an object: a GCHandle as IntPtr (Unmarshal.UnmarshalUnityObject). The handle is made
 // at the object's first return and kept with it.
 intptr_t return_object(Object* native);
+// Frees retired wrapper GC handles that are at least one full frame old, and advances the current
+// frame's retired handles to the next epoch. Called once per frame at a frame boundary so lock-free
+// readers in bound_wrapper()/return_object() never see a freed or reused handle.
+void end_frame();
+// Frees all retired wrapper GC handles at once (shutdown and quiescent tests).
+void flush_retired_handles();
 struct WrapperCounts {
-    uint32_t kept = 0;           // native objects whose wrapper a slot of the table holds
-    uint32_t slots = 0;          // slots the table has handed out (its high-water mark)
-    uint32_t handles = 0;        // GC handles alive for wrappers (icall returns, and table_full)
-    uint32_t table_full = 0;     // native objects whose wrapper a handle holds because no slot could be had
-    uint64_t handles_made = 0;   // wrapper handles made, all time
-    uint64_t wrappers_made = 0;  // wrappers wrapper_of made and bound, all time
+    uint32_t kept = 0;             // native objects whose wrapper a slot of the table holds
+    uint32_t slots = 0;            // slots the table has handed out (its high-water mark)
+    uint32_t handles = 0;          // active GC handles on live objects (icall returns, and table_full)
+    uint32_t retired_handles = 0;  // replaced/released handles waiting for a frame boundary to be freed
+    uint32_t table_full = 0;       // native objects whose wrapper a handle holds because no slot could be had
+    uint64_t handles_made = 0;     // wrapper handles committed, all time
+    uint64_t wrappers_made = 0;    // wrappers wrapper_of made and bound, all time
 };
 WrapperCounts wrapper_counts();
 // Caps the slots in use (tests: a full table). The cap is the table's size by default.

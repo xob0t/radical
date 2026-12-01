@@ -51,6 +51,7 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
+#include <psp2/kernel/modulemgr.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
@@ -59,6 +60,7 @@
 
 #include "../../il2cpp-vita/gc/vita_gc_profile.h"
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -71,6 +73,7 @@
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "core/native_thread.h"
 #include "core/platform.h"
 #include "core/profile.h"
 #include "gfx/gxm/gxm.h"
@@ -570,25 +573,34 @@ void set_clocks() {
     apply_clocks("start");
 }
 
+platform::NativeThread g_resume_thread;
+std::atomic<bool> g_resume_stop{false};
+
 // ScePower's notifications: a system resume (SCE_POWER_CB_SYSTEM_RESUME, or the one after it) applies the clocks again.
 // Every notification is logged, so a run shows what the console sent.
 int on_power(int, int, int info, void*) {
+    if (g_resume_stop.load(std::memory_order_acquire)) return 0;
     RLOG("host", "power notification 0x%08X", unsigned(info));
     if (info & (SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME)) apply_clocks("resumed: power callback");
     return 0;
 }
 
-// The resume watch: a thread of its own (made through the thread wrap, like every thread here, so the collector can
-// stop it) that holds the power callback (callbacks run on the thread that made them, while it waits with CB) and
-// polls AppMgr's system events, whose SCE_APPMGR_SYSTEMEVENT_ON_RESUME comes when the app is resumed from the
-// LiveArea. Either one applies the clocks again.
-void* watch_resume(void*) {
+// The resume watch: a native engine thread (never runs managed code and is not registered with the GC, so
+// it doesn't need SCE_KERNEL_THREAD_ATTR_VM or a 256 KiB stack) that holds the power callback (callbacks run
+// on the thread that made them, while it waits with CB) and polls AppMgr's system events, whose
+// SCE_APPMGR_SYSTEMEVENT_ON_RESUME comes when the app is resumed from the LiveArea. Either one applies the
+// clocks again. Stopped and joined before log_close().
+void watch_resume() {
     const SceUID cb = sceKernelCreateCallback("radical_power", 0, on_power, nullptr);
     const int r = cb < 0 ? cb : scePowerRegisterCallback(cb);
     RLOG("host", "resume watch: power callback %s (0x%08X); AppMgr's resume event polled every 500 ms",
          r >= 0 ? "registered" : "NOT registered", unsigned(r));
-    for (;;) {
-        sceKernelDelayThreadCB(500 * 1000);
+    int ticks = 0;
+    while (!g_resume_stop.load(std::memory_order_acquire)) {
+        sceKernelDelayThreadCB(50 * 1000);
+        if (g_resume_stop.load(std::memory_order_acquire)) break;
+        if (++ticks < 10) continue;
+        ticks = 0;
         for (int i = 0; i < 4; i++) {
             SceAppMgrSystemEvent ev;
             std::memset(&ev, 0, sizeof ev);
@@ -597,18 +609,26 @@ void* watch_resume(void*) {
             if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_RESUME) apply_clocks("resumed: AppMgr event");
         }
     }
-    return nullptr;
+    if (r >= 0) scePowerUnregisterCallback(cb);
+    if (cb >= 0) sceKernelDeleteCallback(cb);
 }
 
 void start_resume_watch() {
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 64 * 1024);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t t;
-    if (pthread_create(&t, &attr, watch_resume, nullptr) != 0) RWARN("host", "resume watch: pthread_create failed");
-    pthread_attr_destroy(&attr);
+    g_resume_stop.store(false, std::memory_order_release);
+    if (!g_resume_thread.start("radical_resume", watch_resume, 64 * 1024))
+        RWARN("host", "resume watch: thread start failed");
 }
+
+void stop_resume_watch() {
+    g_resume_stop.store(true, std::memory_order_release);
+    g_resume_thread.join();
+}
+
+// mallinfo() takes newlib's malloc lock and walks every chunk of the C heap, so sample it every
+// kMallinfoPeriod frames (plus frame 0) and carry the last reading forward on the frames between.
+constexpr uint32_t kMallinfoPeriod = 60;
+uint32_t g_mallinfo_frame = 0;
+float g_last_c_heap_used_mib = 0.0f, g_last_c_heap_taken_mib = 0.0f;
 
 // The Vita's heaps, in every row of frames.tsv (player/stats.h), and the GC since the row before: the collections
 // finished (gc_collections), the collector's own time (gc_ms) and the world stopped (gc_pause_ms), as on_gc_event
@@ -616,6 +636,9 @@ void start_resume_watch() {
 // scripting/gc.h); and what managed code allocated (gc_alloc_kib, GC_get_total_bytes). The first row counts from the
 // first frame's start, not from il2cpp_init.
 void add_heap_columns() {
+    g_mallinfo_frame = 0;
+    g_last_c_heap_used_mib = 0.0f;
+    g_last_c_heap_taken_mib = 0.0f;
     player::stats::set_host_frame_begin([](int frame) {
         gfx::gxm::take_frame_figures();  // the GXM columns cover the frame's work, as work_ms does
         if (frame != 0) return;
@@ -628,12 +651,17 @@ void add_heap_columns() {
          "kernel_cdram_free_mib", "gc_collections", "gc_ms", "gc_pause_ms", "gc_stops", "gc_stop_max_ms", "gc_slice_ms",
          "gc_alloc_kib", "gpu_wait_ms", "gxm_blocks_made", "gxm_blocks_released", "gxm_block_ms", "gxm_clear_ms"},
         [](std::vector<float>& out) {
-            struct mallinfo mi = mallinfo();
+            if (g_mallinfo_frame % kMallinfoPeriod == 0) {
+                struct mallinfo mi = mallinfo();
+                g_last_c_heap_used_mib = float(mib(mi.uordblks));
+                g_last_c_heap_taken_mib = float(mib(mi.arena));
+            }
+            g_mallinfo_frame++;
             gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
             gfx::gxm::FreeMemory f = gfx::gxm::free_memory();
             int64_t gc_heap = il2cpp::il2cpp_gc_get_heap_size ? il2cpp::il2cpp_gc_get_heap_size() : -1;
-            out.push_back(float(mib(mi.uordblks)));
-            out.push_back(float(mib(mi.arena)));
+            out.push_back(g_last_c_heap_used_mib);
+            out.push_back(g_last_c_heap_taken_mib);
             out.push_back(gc_heap >= 0 ? float(mib(double(gc_heap))) : -1.0f);
             out.push_back(float(mib(double(g.cdram.used))));
             out.push_back(float(mib(double(g.lpddr.used))));
@@ -682,7 +710,7 @@ bool open_texture_pack() {
         where = "RADICAL_TEXTURE_PACK";
     }
     if (const char* e = std::getenv("RADICAL_TEXTURE_PACK_SHA256")) digest = e;
-    if (const char* e = std::getenv("RADICAL_TEXTURE_BUDGET")) budget = e;
+    if (const char* e = std::getenv("RADICAL_TEXTURE_BUDGET"); e && *e) budget = e;
     if (const char* e = std::getenv("RADICAL_TEXTURE_RESERVE")) reserve = e;
     std::string preload = g_config.texture_preload;
     if (const char* e = std::getenv("RADICAL_TEXTURE_PRELOAD")) preload = e;
@@ -768,15 +796,19 @@ _Unwind_Reason_Code print_frame(struct _Unwind_Context* context, void* arg) {
     return ++*n < 40 ? 0 : 5;
 }
 
+std::atomic<bool> g_in_fatal{false};
+
 void fatal(const char* why) {
+    if (g_in_fatal.exchange(true)) return;
     log_enter_emergency();  // no lock another thread may hold (core/log.h)
-    RERROR("native", "%s on thread 0x%08X [%s], backtrace:", why, unsigned(sceKernelGetThreadId()),
-           icalls::current_phase().c_str());
+    char phase[256];
+    icalls::current_phase_copy(phase, sizeof phase);
+    RERROR("native", "%s on thread 0x%08X [%s], backtrace:", why, unsigned(sceKernelGetThreadId()), phase);
     int n = 0;
     _Unwind_Backtrace(print_frame, &n);
-    report::note_crash(why);
-    if (!g_report_path.empty()) report::write(g_report_path);
-    log_close();
+    // Skip report::note_crash(), report::write() and log_close(): all take locks or allocate (or join a
+    // thread whose teardown frees memory), which can deadlock when Boehm aborts with the world stopped.
+    // log_enter_emergency() already drained the queue and every RERROR above went straight to the file.
 }
 
 void on_terminate() {
@@ -804,6 +836,26 @@ int run_game() {
          g_config.title_id.c_str(), g_config.title.c_str(), platform::process_age_ms());
     RLOG("host", "data %s; schemas %s; frames %d", g_config.data.c_str(), g_config.schemas.c_str(), g_config.frames);
     for (const std::string& e : g_config.env) RLOG("host", "env %s", e.c_str());
+    {
+        const uintptr_t self_pc = reinterpret_cast<uintptr_t>(&run_game) & ~uintptr_t(1);
+        SceUID modules[64];
+        SceSize count = sizeof modules / sizeof modules[0];
+        if (sceKernelGetModuleList(0xFF, modules, &count) >= 0) {
+            for (SceSize i = 0; i < count; i++) {
+                SceKernelModuleInfo info;
+                std::memset(&info, 0, sizeof info);
+                info.size = sizeof info;
+                if (sceKernelGetModuleInfo(modules[i], &info) < 0) continue;
+                const uintptr_t base = reinterpret_cast<uintptr_t>(info.segments[0].vaddr);
+                const uintptr_t size = info.segments[0].memsz;
+                if (base && size && self_pc >= base && self_pc < base + size) {
+                    icalls::set_game_module(base, size);
+                    RLOG("host", "eboot text segment at 0x%08X, %u bytes", unsigned(base), unsigned(size));
+                    break;
+                }
+            }
+        }
+    }
     profile::set_main_thread();
     set_clocks();
     log_memory("start");
@@ -993,14 +1045,23 @@ int main() {
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
     pthread_t thread;
-    if (pthread_create(&thread, &attr, managed_main, nullptr) != 0) {
+    const int created = pthread_create(&thread, &attr, managed_main, nullptr);
+    pthread_attr_destroy(&attr);
+    if (created != 0) {
         RERROR("host", "pthread_create failed");
+        RLOG("host", "RESULT exit 1");
         log_close();
         sceKernelExitProcess(1);
         return 1;
     }
     pthread_join(thread, nullptr);
-    RLOG("host", "RESULT exit %d", g_rc);
+    stop_resume_watch();
+    log_flush();
+    if (g_rc == 0 && log_had_failure()) {
+        RERROR("host", "the log file is incomplete: an earlier write to it failed (exit 1)");
+        g_rc = 1;
+    }
+    if (!RLOG("host", "RESULT exit %d", g_rc) && g_rc == 0) g_rc = 1;
     if (!log_close()) {
         RERROR("host", "the log file is incomplete: a write to it failed (exit 1)");  // the console only
         if (g_rc == 0) g_rc = 1;

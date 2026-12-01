@@ -144,8 +144,12 @@ bool write(const std::string& path) {
     for (const auto& ic : called) {
         std::fprintf(f, "%3d  %-6s %9llu  %s\n", ic.first_order, kind_name(ic), (unsigned long long)ic.calls,
                      ic.name.c_str());
-        std::fprintf(f, "                       [%s] caller GameAssembly+0x%llx\n", ic.first_phase.c_str(),
-                     (unsigned long long)ic.first_caller_rva);
+        if (ic.first_caller_in_game)
+            std::fprintf(f, "                       [%s] caller GameAssembly+0x%llx\n", ic.first_phase.c_str(),
+                         (unsigned long long)ic.first_caller_rva);
+        else
+            std::fprintf(f, "                       [%s] caller 0x%llx\n", ic.first_phase.c_str(),
+                         (unsigned long long)ic.first_caller_rva);
         if (!ic.first_stack.empty()) std::fprintf(f, "%s", ic.first_stack.c_str());
     }
 

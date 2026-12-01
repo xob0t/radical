@@ -78,6 +78,7 @@ const ThreadToken kNoThread{};
 #endif
 
 std::atomic<LogDeviceHookForTest> g_device_hook{nullptr};
+std::atomic<bool> g_fail_writer_start{false};
 
 // The log file, written with the system's own call (sceIoWrite, WriteFile): no FILE and no C library
 // lock, so the emergency route can write to it from any thread, a crashing one included, and each
@@ -225,15 +226,17 @@ struct Console {
     std::unique_ptr<char[]> ring, out;
     size_t read = 0, used = 0;
     bool busy = false;
+    bool stop_req = false;
     std::atomic<bool> writing{false};  // in a console write (the emergency route skips the console then)
     uint64_t dropped_lines = 0, dropped_unreported = 0;
-    bool started = false;
+    std::atomic<bool> started{false};
     platform::NativeThread thread;
 
     void run() {
         std::unique_lock<std::mutex> lock(m);
         for (;;) {
-            while ((!used && !dropped_unreported) || busy) cv.wait(lock);
+            while ((!used && !dropped_unreported && !stop_req) || busy) cv.wait(lock);
+            if (stop_req && !used && !dropped_unreported) break;
             size_t n = 0;
             if (dropped_unreported) {
                 n = size_t(std::snprintf(out.get(), 160, "I %-8s %llu lines weren't shown here: the console was too slow\n",
@@ -261,12 +264,31 @@ struct Console {
         }
     }
     bool start() {
-        if (started) return true;
+        if (started.load()) return true;
         ring.reset(new (std::nothrow) char[kCap]);
         out.reset(new (std::nothrow) char[kLogBatchBytes + 1]);
         if (!ring || !out) return false;
-        started = thread.start("radical_console", [this] { run(); }, size_t(16) << 10);
-        return started;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            stop_req = false;
+        }
+        if (!thread.start("radical_console", [this] { run(); }, size_t(16) << 10)) return false;
+        started.store(true);
+        return true;
+    }
+    void stop() {
+        if (!started.load()) return;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            stop_req = true;
+            cv.notify_one();
+        }
+        thread.join();
+        {
+            std::lock_guard<std::mutex> lock(m);
+            stop_req = false;
+            started.store(false);
+        }
     }
     // Copies whole lines in; never waits for the console itself. The lines that don't fit are dropped.
     void give(const char* text, size_t n) {
@@ -309,6 +331,7 @@ struct Console {
     }
     bool wait_idle(double seconds) {
         std::unique_lock<std::mutex> lock(m);
+        if (!started.load()) return true;
         const double end = now_seconds() + seconds;
         while (used || busy || dropped_unreported) {
             const double left = end - now_seconds();
@@ -319,8 +342,10 @@ struct Console {
     }
 };
 
-// Lock order: io, then q; the console's lock is taken alone, or last.
+// Lock order: close_mutex, then io, then q; the console's lock is taken alone, or last.
 struct Log {
+    // Serializes log_open and normal log_close so two threads never join the writer thread concurrently.
+    std::mutex close_mutex;
     // Direct writes (no writer: before log_open, after log_close, RADICAL_LOG_SYNC): one at a time,
     // so lines are never interleaved.
     std::mutex io;
@@ -340,10 +365,11 @@ struct Log {
     uint64_t next_ticket = 0, serving = 0;
     // Stream ranges the file didn't take (merged when they touch).
     std::vector<std::pair<uint64_t, uint64_t>> lost;
-    bool async = false;  // a writer takes the queue; cleared by the writer at its last empty check
+    std::atomic<bool> async{false};  // a writer takes the queue; cleared by the writer at its last empty check
     bool stop = false, writer_idle = false, held = false;
     std::atomic<ThreadToken> writer{kNoThread};
     std::atomic<bool> writer_exited{true};
+    std::atomic<bool> thread_joined{true};
     platform::NativeThread thread;
 
     // The writer's batch, and how far its write has got (read by the emergency route without q).
@@ -372,10 +398,18 @@ Log& g() {
 struct QLock {
     Log& s;
     std::unique_lock<std::mutex> lock;
-    explicit QLock(Log& log) : s(log), lock(log.q) { s.q_owner.store(this_thread()); }
+    explicit QLock(Log& log, bool block = true) : s(log), lock(log.q, std::defer_lock) {
+        if (block) {
+            lock.lock();
+            s.q_owner.store(this_thread());
+        } else if (lock.try_lock()) {
+            s.q_owner.store(this_thread());
+        }
+    }
     ~QLock() {
         if (lock.owns_lock()) s.q_owner.store(kNoThread);
     }
+    bool owns_lock() const { return lock.owns_lock(); }
     void unlock() {
         s.q_owner.store(kNoThread);
         lock.unlock();
@@ -417,7 +451,7 @@ bool direct_out(Log& s, char* text, size_t n) {
         s.sync_failed = true;
         s.file_failed.store(true);
     }
-    if (s.console.started) {
+    if (s.console.started.load()) {
         s.console.direct(text, n);  // the console's order kept, and a stuck console not waited for
     } else {
         console_write(text, n);
@@ -442,7 +476,7 @@ void writer_main(Log& s) {
         }
         s.writer_idle = false;
         if (s.emergency.load() || !s.used) {
-            s.async = false;
+            s.async.store(false);
             s.progress.notify_all();
             break;
         }
@@ -507,8 +541,11 @@ void emergency_drain(Log& s) {
             if (at < n) raw_out(s, s.batch.get() + at, n - at);
         }
     } else {
-        // Another thread: the writer's write in progress is let finish, for a while, so the lines stay in order.
-        for (int i = 0; i < 250 && s.inflight.load() == 1; i++) sleep_ms(1);
+        // Another thread: let the writer's in-flight batch finish (console batches take 651-821 ms) so lines
+        // stay in order; if it still hasn't finished, claim inflight so the writer stops issuing further writes.
+        for (int i = 0; i < 1500 && s.inflight.load() == 1; i++) sleep_ms(1);
+        int expected = 1;
+        s.inflight.compare_exchange_strong(expected, 2);
     }
     bool locked = false;
     if (s.q_owner.load() != me) {
@@ -529,7 +566,7 @@ void emergency_drain(Log& s) {
         s.done = s.queued;
         s.q_owner.store(kNoThread);
         s.q.unlock();
-    } else if (s.async) {
+    } else if (s.async.load()) {
         char line[200];
         const int n = std::snprintf(line, sizeof line,
                                     "E %-8s the log's queue is held by a thread that can't run on: lines queued before this "
@@ -555,12 +592,16 @@ bool submit(LogLevel level, char* line, size_t n, bool result, bool may_wait) {
     if (s.emergency.load()) return raw_out(s, line, n);
     // A line from the writer's own thread (a handler that runs there): it can't wait for itself.
     if (s.writer.load() == this_thread()) return raw_out(s, line, n);
-    QLock lock(s);
+    QLock lock(s, may_wait);
+    if (!lock.owns_lock()) {
+        s.dropped.fetch_add(1);
+        return false;
+    }
     if (s.emergency.load()) {  // entered while this caller waited for the lock: the queue is no longer written
         lock.unlock();
         return raw_out(s, line, n);
     }
-    if (!s.async) {
+    if (!s.async.load()) {
         lock.unlock();
         std::unique_lock<std::mutex> io(s.io, std::defer_lock);
         if (may_wait) {
@@ -581,7 +622,7 @@ bool submit(LogLevel level, char* line, size_t n, bool result, bool may_wait) {
         if (s.serving != ticket || s.cap - s.used < n) {
             const double t0 = now_seconds();
             s.waits++;
-            while (!s.emergency.load() && (s.serving != ticket || s.cap - s.used < n)) {
+            while (!s.emergency.load() && s.async.load() && (s.serving != ticket || s.cap - s.used < n)) {
                 if (s.writer_idle) s.wake.notify_one();
                 lock.wait(s.progress);
             }
@@ -610,7 +651,7 @@ bool submit(LogLevel level, char* line, size_t n, bool result, bool may_wait) {
     s.progress.notify_all();  // the next caller's turn
     if (!may_wait || (level != LogLevel::Error && !result)) return true;
     const uint64_t end = s.queued;
-    while (!s.emergency.load() && s.done < end) lock.wait(s.progress);
+    while (!s.emergency.load() && s.async.load() && s.done < end) lock.wait(s.progress);
     if (s.emergency.load()) return true;  // written by the emergency route, or lost with a note
     if (!overlaps_lost(s, begin, end)) return true;
     // The file didn't take it: written again directly (the device may take it now).
@@ -639,125 +680,31 @@ size_t format_line(char* line, LogLevel level, const char* tag, const char* fmt,
     return n;
 }
 
-}  // namespace
-
-void log_open(const char* path) {
-    Log& s = g();
-    log_close();
-    {
-        std::lock_guard<std::mutex> io(s.io);
-        s.sync_failed = false;
-        s.file_failed.store(false);
-        s.dropped.store(0);
-        // A writer an emergency left running keeps the old route: from here, lines are written directly.
-        if (s.writer_exited.load()) s.emergency.store(false);
-        if (!s.file.open(path)) return;
-    }
-    const char* sync = std::getenv("RADICAL_LOG_SYNC");
-    if (sync && std::strcmp(sync, "1") == 0) return;
-    if (s.emergency.load() || !s.writer_exited.load()) return;
-    if (!s.ring) {
-        s.ring.reset(new (std::nothrow) char[kLogQueueBytes]);
-        s.batch.reset(new (std::nothrow) char[kLogBatchBytes + 1]);
-        if (!s.ring || !s.batch) {
-            s.ring.reset();
-            s.batch.reset();
-            return;
-        }
-        s.cap = kLogQueueBytes;
-    }
-    if (!s.console.start()) return;  // lines stay synchronous
-    {
-        QLock lock(s);
-        s.read = s.used = 0;
-        s.queued = s.done = 0;
-        s.next_ticket = s.serving = 0;
-        s.lost.clear();
-        s.lines = s.bytes = s.writes = s.waits = s.lost_bytes = 0;
-        s.wait_seconds = s.longest_write = 0;
-        s.stop = false;
-        s.writer_idle = false;
-        s.held = false;
-        s.inflight.store(0);
+bool close_emergency(Log& s) {
+    // No lock is taken: a thread that can't run on may hold one. The writer stops at its next look (the
+    // emergency woke it); one stuck in a write is left be, and the file stays open for the emergency route.
+    for (int i = 0; i < 1000 && !s.writer_exited.load(); i++) sleep_ms(1);
+    if (s.writer_exited.load() && !s.thread_joined.exchange(true)) {
+        s.thread.join();
         s.writer.store(kNoThread);
-        s.writer_exited.store(false);
-        s.async = true;
     }
-    if (!s.thread.start("radical_log", [&s] { writer_main(s); }, size_t(64) << 10)) {
-        QLock lock(s);
-        s.async = false;  // lines stay synchronous
-        s.writer_exited.store(true);
-        return;
-    }
-    if (!s.atexit_set) {
-        s.atexit_set = true;
-        std::atexit(close_at_exit);  // a host that returns from main without log_close
-    }
+    return !s.file_failed.load();
 }
 
-void log_enter_emergency() { enter_emergency(g()); }
-
-void log_flush() {
-    Log& s = g();
-    if (s.emergency.load() || s.writer.load() == this_thread()) return;
-    QLock lock(s);
-    if (!s.async) return;
-    const uint64_t target = s.queued;
-    if (s.writer_idle && s.used) s.wake.notify_one();
-    while (!s.emergency.load() && s.done < target) lock.wait(s.progress);
-}
-
-void log_hold_writer_for_test(bool hold) {
-    Log& s = g();
-    QLock lock(s);
-    s.held = hold;
-    s.wake.notify_one();
-}
-
-void log_hold_queue_lock_for_test(bool hold) {
-    Log& s = g();
-    if (hold) {
-        s.q.lock();
-        s.q_owner.store(this_thread());
-    } else {
-        s.q_owner.store(kNoThread);
-        s.q.unlock();
-    }
-}
-
-void log_set_device_hook_for_test(LogDeviceHookForTest hook) { g_device_hook.store(hook); }
-
-bool log_console_idle_for_test(double seconds) {
-    Log& s = g();
-    return !s.console.started || s.console.wait_idle(seconds);
-}
-
-bool log_close() {
-    Log& s = g();
-    if (s.writer.load() == this_thread()) {
-        // A crash handler on the writer thread: it can't wait for itself. The process is ending.
-        enter_emergency(s);
-        return !s.file_failed.load();
-    }
-    if (s.emergency.load()) {
-        // No lock is taken: a thread that can't run on may hold one. The writer stops at its next look (the
-        // emergency woke it); one stuck in a write is left be, and the file stays open for the emergency route.
-        for (int i = 0; i < 1000 && !s.writer_exited.load(); i++) sleep_ms(1);
-        if (s.writer_exited.load()) {
-            s.thread.join();
-            s.writer.store(kNoThread);
-        }
-        return !s.file_failed.load();
-    }
+// Under s.close_mutex (non-emergency path).
+bool close_locked(Log& s) {
+    if (s.emergency.load()) return close_emergency(s);
     bool had_writer = false;
     {
         QLock lock(s);
-        had_writer = s.async;
+        had_writer = s.async.load();
         s.stop = true;
         s.wake.notify_one();
     }
-    if (had_writer) s.thread.join();  // it has written every line admitted, and closed admission
-    s.writer.store(kNoThread);
+    if (had_writer && !s.thread_joined.exchange(true)) {
+        s.thread.join();  // it has written every line admitted, and closed admission
+        s.writer.store(kNoThread);
+    }
     uint64_t lines, bytes, writes, waits, lost_bytes;
     double wait_seconds, longest;
     {
@@ -796,10 +743,127 @@ bool log_close() {
             line[m] = 0;
             direct_out(s, line, m);
         }
-        s.console.wait_idle(2.0);
     }
+    // Stop and join the console thread once it drains, unless stderr is stuck on an unread pipe.
+    if (s.console.started.load() && s.console.wait_idle(2.0)) s.console.stop();
     s.file.close();
     return !failed;
+}
+
+}  // namespace
+
+void log_open(const char* path) {
+    Log& s = g();
+    std::lock_guard<std::mutex> cl(s.close_mutex);
+    close_locked(s);
+    {
+        std::lock_guard<std::mutex> io(s.io);
+        s.sync_failed = false;
+        s.file_failed.store(false);
+        s.dropped.store(0);
+        // A writer an emergency left running keeps the old route: from here, lines are written directly.
+        if (s.writer_exited.load()) s.emergency.store(false);
+        if (!s.file.open(path)) return;
+    }
+    const char* sync = std::getenv("RADICAL_LOG_SYNC");
+    if (sync && std::strcmp(sync, "1") == 0) return;
+    if (s.emergency.load() || !s.writer_exited.load()) return;
+    if (!s.ring) {
+        s.ring.reset(new (std::nothrow) char[kLogQueueBytes]);
+        s.batch.reset(new (std::nothrow) char[kLogBatchBytes + 1]);
+        if (!s.ring || !s.batch) {
+            s.ring.reset();
+            s.batch.reset();
+            return;
+        }
+        s.cap = kLogQueueBytes;
+    }
+    if (!s.console.start()) return;  // lines stay synchronous
+    {
+        // Hold q across thread.start so async is never observed true if starting the writer fails.
+        QLock lock(s);
+        s.read = s.used = 0;
+        s.queued = s.done = 0;
+        s.next_ticket = s.serving = 0;
+        s.lost.clear();
+        s.lines = s.bytes = s.writes = s.waits = s.lost_bytes = 0;
+        s.wait_seconds = s.longest_write = 0;
+        s.stop = false;
+        s.writer_idle = false;
+        s.held = false;
+        s.inflight.store(0);
+        s.writer.store(kNoThread);
+        s.writer_exited.store(false);
+        const bool started = !g_fail_writer_start.load() &&
+                             s.thread.start("radical_log", [&s] { writer_main(s); }, size_t(64) << 10);
+        if (!started) {
+            s.async.store(false);
+            s.writer_exited.store(true);
+            s.thread_joined.store(true);
+            return;
+        }
+        s.thread_joined.store(false);
+        s.async.store(true);
+    }
+    if (!s.atexit_set) {
+        s.atexit_set = true;
+        std::atexit(close_at_exit);  // a host that returns from main without log_close
+    }
+}
+
+void log_enter_emergency() { enter_emergency(g()); }
+
+bool log_had_failure() { return g().file_failed.load(); }
+
+void log_flush() {
+    Log& s = g();
+    if (s.emergency.load() || s.writer.load() == this_thread()) return;
+    QLock lock(s);
+    if (!s.async.load()) return;
+    const uint64_t target = s.queued;
+    if (s.writer_idle && s.used) s.wake.notify_one();
+    while (!s.emergency.load() && s.async.load() && s.done < target) lock.wait(s.progress);
+}
+
+void log_hold_writer_for_test(bool hold) {
+    Log& s = g();
+    QLock lock(s);
+    s.held = hold;
+    s.wake.notify_one();
+}
+
+void log_hold_queue_lock_for_test(bool hold) {
+    Log& s = g();
+    if (hold) {
+        s.q.lock();
+        s.q_owner.store(this_thread());
+    } else {
+        s.q_owner.store(kNoThread);
+        s.q.unlock();
+    }
+}
+
+void log_set_device_hook_for_test(LogDeviceHookForTest hook) { g_device_hook.store(hook); }
+
+bool log_console_idle_for_test(double seconds) {
+    Log& s = g();
+    return s.console.wait_idle(seconds);
+}
+
+bool log_console_running_for_test() { return g().console.started.load(); }
+
+void log_fail_writer_start_for_test(bool fail) { g_fail_writer_start.store(fail); }
+
+bool log_close() {
+    Log& s = g();
+    if (s.writer.load() == this_thread()) {
+        // A crash handler on the writer thread: it can't wait for itself. The process is ending.
+        enter_emergency(s);
+        return !s.file_failed.load();
+    }
+    if (s.emergency.load()) return close_emergency(s);
+    std::lock_guard<std::mutex> cl(s.close_mutex);
+    return close_locked(s);
 }
 
 bool logf(LogLevel level, const char* tag, const char* fmt, ...) {

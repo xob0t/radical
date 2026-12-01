@@ -62,6 +62,9 @@ constexpr size_t kLogBatchBytes = size_t(64) << 10;
 void log_open(const char* path);
 // False if the file failed to take a line since log_open (the close's summary line says so too).
 bool log_close();
+// True if any write to the log file failed since log_open. Call after log_flush() before logging a
+// final RESULT line so the log itself reflects earlier write failures.
+bool log_had_failure();
 // Returns once every line logged before the call is written.
 void log_flush();
 // See above: crash, abort and stopped-world paths call it before they log.
@@ -93,6 +96,10 @@ using LogDeviceHookForTest = long (*)(size_t n);
 void log_set_device_hook_for_test(LogDeviceHookForTest hook);
 // Waits (at most `seconds`) until the console thread has written everything handed to it.
 bool log_console_idle_for_test(double seconds);
+// True while the console thread is running.
+bool log_console_running_for_test();
+// Forces the writer thread start in log_open to fail, to test the synchronous fallback.
+void log_fail_writer_start_for_test(bool fail);
 
 #define RLOG(tag, ...) ::radical::logf(::radical::LogLevel::Info, tag, __VA_ARGS__)
 #define RWARN(tag, ...) ::radical::logf(::radical::LogLevel::Warn, tag, __VA_ARGS__)

@@ -90,7 +90,14 @@ private:
 std::atomic<long> g_device_max{0};      // > 0: the most a write takes
 std::atomic<int> g_device_fail{0};      // writes left to fail
 std::atomic<bool> g_device_reenter{false};
+std::atomic<int> g_device_delay_ms{0};  // delay before one write (tests slow in-flight batch)
+std::atomic<bool> g_device_in_delay{false};
 long test_device(size_t n) {
+    if (const int delay = g_device_delay_ms.exchange(0); delay > 0) {
+        g_device_in_delay.store(true);
+        sleep_ms(delay);
+        g_device_in_delay.store(false);
+    }
     if (g_device_reenter.exchange(false)) {
         // A handler that runs on the writer thread during its write: the write never finishes.
         radical::log_enter_emergency();
@@ -502,6 +509,117 @@ int main() {
 #else
         unsetenv("RADICAL_LOG_SYNC");
 #endif
+    }
+
+    // *_NOWAIT lines never wait: with the queue's lock held on another thread, they drop without blocking.
+    {
+        radical::log_open(path.c_str());
+        std::atomic<bool> holding{false}, release{false};
+        std::thread holder([&] {
+            radical::log_hold_queue_lock_for_test(true);
+            holding.store(true);
+            while (!release.load()) sleep_ms(1);
+            radical::log_hold_queue_lock_for_test(false);
+        });
+        while (!holding.load()) sleep_ms(1);
+        bool ok_info = true, ok_err = true;
+        {
+            Watchdog dog(5, "NOWAIT with queue lock held");
+            ok_info = RLOG_NOWAIT("audio", "dropped while queue lock held");
+            ok_err = RERROR_NOWAIT("audio", "error dropped while queue lock held");
+        }
+        release.store(true);
+        holder.join();
+        radical::log_close();
+        expect(!ok_info && !ok_err, "NOWAIT lines drop without blocking when the queue lock is held");
+        expect(contains(lines_of(path), "2 lines dropped (no room, no wait)"),
+               "NOWAIT lines dropped on contended queue lock are counted");
+    }
+
+    // log_had_failure() reports an earlier write failure before the final RESULT line and log_close().
+    {
+        radical::log_set_device_hook_for_test(test_device);
+        radical::log_open(path.c_str());
+        expect(!radical::log_had_failure(), "log_had_failure is false initially");
+        g_device_fail.store(4);  // fail the writer's write and its three retries
+        RLOG("test", "this write fails");
+        radical::log_flush();
+        expect(radical::log_had_failure(), "log_had_failure is true after a failed write, before log_close");
+        RLOG("host", "RESULT exit %d", radical::log_had_failure() ? 1 : 0);
+        const bool closed = radical::log_close();
+        radical::log_set_device_hook_for_test(nullptr);
+        expect(!closed && contains(lines_of(path), "I host     RESULT exit 1"),
+               "checking log_had_failure before RESULT lets the log itself say exit 1");
+    }
+
+    // Concurrent log_close() calls: only one thread joins the writer, no crash or double-join.
+    {
+        bool ok = true;
+        for (int round = 0; round < 10; round++) {
+            radical::log_open(path.c_str());
+            for (int i = 0; i < 50; i++) RLOG("close", "round %d line %d", round, i);
+            std::atomic<int> ready{0};
+            std::vector<std::thread> closers;
+            for (int t = 0; t < 4; t++) {
+                closers.emplace_back([&] {
+                    ready.fetch_add(1);
+                    while (ready.load() < 4) {}
+                    if (!radical::log_close()) ok = false;
+                });
+            }
+            for (std::thread& th : closers) th.join();
+            if (!contains(lines_of(path), "round " + std::to_string(round) + " line 49")) ok = false;
+        }
+        expect(ok, "concurrent log_close calls are safe and lose no lines");
+    }
+
+    // Writer thread start failure in log_open: falls back to synchronous writes without hanging callers.
+    {
+        radical::log_fail_writer_start_for_test(true);
+        radical::log_open(path.c_str());
+        bool err_ok = false, res_ok = false;
+        {
+            Watchdog dog(5, "logging after writer thread start failure");
+            err_ok = RERROR("test", "sync fallback error");
+            res_ok = RLOG("host", "RESULT exit 0");
+        }
+        radical::log_fail_writer_start_for_test(false);
+        const bool closed = radical::log_close();
+        const std::vector<std::string> lines = lines_of(path);
+        expect(err_ok && res_ok && closed && contains(lines, "E test     sync fallback error") &&
+                   contains(lines, "I host     RESULT exit 0"),
+               "failed writer start falls back to synchronous logging without hanging");
+    }
+
+    // Console thread stops and is joined on log_close().
+    {
+        radical::log_open(path.c_str());
+        const bool running_open = radical::log_console_running_for_test();
+        RLOG("test", "console lifecycle");
+        radical::log_close();
+        const bool running_closed = radical::log_console_running_for_test();
+        expect(running_open && !running_closed, "console thread runs while open and stops on log_close");
+    }
+
+    // Emergency drain waits longer than 250 ms for a slow in-flight batch (console batches take 651-821 ms)
+    // so the in-flight batch lands in order before emergency lines.
+    {
+        radical::log_set_device_hook_for_test(test_device);
+        radical::log_open(path.c_str());
+        g_device_delay_ms.store(400);
+        RLOG("slow", "in-flight batch line");
+        while (!g_device_in_delay.load()) sleep_ms(1);
+        {
+            Watchdog dog(10, "emergency_drain waiting for 400 ms in-flight batch");
+            radical::log_enter_emergency();
+            RERROR("slow", "emergency after slow batch");
+        }
+        const std::vector<std::string> lines = lines_of(path);
+        const int a = index_of(lines, "in-flight batch line"), b = index_of(lines, "emergency after slow batch");
+        expect(a >= 0 && b > a, "emergency_drain waits for a 400 ms in-flight batch (" + std::to_string(a) + ", " +
+                                    std::to_string(b) + ")");
+        radical::log_close();
+        radical::log_set_device_hook_for_test(nullptr);
     }
 
     // A host that returns from main with the log open: the writer is stopped at exit, not left waiting.
