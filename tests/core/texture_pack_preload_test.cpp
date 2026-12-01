@@ -1373,6 +1373,35 @@ int main() {
                    std::to_string(c.taken_over) + " taken over, " + std::to_string(c.cancelled) + " cancelled, " +
                    std::to_string(c.wasted) + " wasted, " + std::to_string(c.pool_reuses) + " pool reuses)");
     }
+    // Stale Ready pages older than min_ready_frame are excluded from pending_pages headroom queries,
+    // stay available to take() until displaced or ticked out, and refresh their ready frame when adopted.
+    {
+        Preloader pl(folder, table(kPage), 4 * kPage);
+        pl.start();
+        pl.tick(10, 3600, 300);
+        expect(pl.claim(0, Preloader::kUpperBand + 1, true) == Preloader::Enqueued::Queued, "stale-headroom: page 0 queued");
+        expect(eventually([&] { return pl.counters().prepared == 1; }), "stale-headroom: page 0 prepared at frame 10");
+        pl.tick(200, 3600, 300);
+        std::vector<int> all_p, fresh_p;
+        pl.pending_pages(all_p, Preloader::kUpperBand, 0);
+        pl.pending_pages(fresh_p, Preloader::kUpperBand, 81);
+        uint64_t s0 = 0, rf0 = 0;
+        const bool is_p = pl.pending(0, &s0, &rf0);
+        expect(is_p && rf0 == 10 && all_p.size() == 1 && fresh_p.empty(),
+               "stale-headroom: page 0 prepared at frame 10 excluded by min_ready_frame=81");
+        // Adopting page 0 for a newer trigger refreshes its ready frame to current frame (200).
+        expect(pl.claim(0, Preloader::kUpperBand + 2, true) == Preloader::Enqueued::Adopted,
+               "stale-headroom: page 0 adopted by newer trigger");
+        pl.pending_pages(fresh_p, Preloader::kUpperBand, 81);
+        pl.pending(0, &s0, &rf0);
+        expect(rf0 == 200 && fresh_p.size() == 1 && fresh_p[0] == 0,
+               "stale-headroom: adopting page 0 refreshes ready frame to 200");
+        Prepared out;
+        expect(pl.take(0, out) == Preloader::Take::Prepared && taken(out) == page_bytes(0, kPage),
+               "stale-headroom: page 0 still hands out intact bytes");
+        out.reset();
+        pl.stop();
+    }
     // LZ4 pages (manifest format 5): the decoder's bounds, read_page's checks, and the cap.
     lz4_cases(folder);
     // Containers (manifest format 7), and the gate.

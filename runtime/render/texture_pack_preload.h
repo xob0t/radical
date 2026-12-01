@@ -204,8 +204,8 @@ public:
         Batch(const Batch&) = delete;
         Batch& operator=(const Batch&) = delete;
 
-        void pending_pages(std::vector<int>& out, uint64_t min_serial = 0) const;
-        bool pending(int page, uint64_t* serial = nullptr) const;
+        void pending_pages(std::vector<int>& out, uint64_t min_serial = 0, uint64_t min_ready_frame = 0) const;
+        bool pending(int page, uint64_t* serial = nullptr, uint64_t* ready_frame = nullptr) const;
         Enqueued claim(int page, uint64_t serial, bool take_over);
 
     private:
@@ -214,15 +214,16 @@ public:
         bool notify_ = false;
     };
     // Whether a page is queued, being read or prepared; `serial` gets its trigger's serial.
-    bool pending(int page, uint64_t* serial = nullptr) const;
+    bool pending(int page, uint64_t* serial = nullptr, uint64_t* ready_frame = nullptr) const;
     // Nothing queued and nothing being read.
     bool idle() const;
     // Something that budget pressure would cancel or free: queued, being read, prepared or pooled.
     bool has_work() const;
     // The pages queued, being read or prepared (for the budget's reservations), into `out`, which is
-    // cleared first; only those of triggers whose serial is at least `min_serial`. Reserve it to the
-    // pack's page count and this never allocates.
-    void pending_pages(std::vector<int>& out, uint64_t min_serial = 0) const;
+    // cleared first; only those of triggers whose serial is at least `min_serial` and (for Ready
+    // pages) whose ready frame is at least `min_ready_frame`. Reserve it to the pack's page count
+    // and this never allocates.
+    void pending_pages(std::vector<int>& out, uint64_t min_serial = 0, uint64_t min_ready_frame = 0) const;
 
     enum class Take {
         Prepared,  // `out` holds its checked texels
@@ -359,8 +360,8 @@ private:
     void returned(std::vector<uint8_t>&& buf, size_t charge);  // a lease's buffer, from Prepared::reset
     Enqueued claim_locked(int page, uint64_t serial, bool take_over, bool& should_notify);
     bool working_dropped_locked(int page) const { return page >= 0 && working_ == page && drop_working_ && claimed_ != page; }
-    bool pending_locked(int page, uint64_t* serial) const;
-    void pending_pages_locked(std::vector<int>& out, uint64_t min_serial) const;
+    bool pending_locked(int page, uint64_t* serial, uint64_t* ready_frame = nullptr) const;
+    void pending_pages_locked(std::vector<int>& out, uint64_t min_serial, uint64_t min_ready_frame = 0) const;
 
     const PackFolder& folder_;
     const size_t cap_;

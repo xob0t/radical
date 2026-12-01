@@ -99,6 +99,8 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
 // everything registered with on_close.
 void close();
 bool active();
+// Monotonic counter bumped on open() and close(), so renderer caches invalidate across pack lifecycles.
+uint64_t generation();
 // Runs `f` when the pack closes (once): for resources made for this pack, such as a check's.
 void on_close(std::function<void()> f);
 

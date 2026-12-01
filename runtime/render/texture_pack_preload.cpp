@@ -426,11 +426,13 @@ Preloader::Batch::~Batch() {
     if (notify) p_.work_cv_.notify_one();
 }
 
-void Preloader::Batch::pending_pages(std::vector<int>& out, uint64_t min_serial) const {
-    p_.pending_pages_locked(out, min_serial);
+void Preloader::Batch::pending_pages(std::vector<int>& out, uint64_t min_serial, uint64_t min_ready_frame) const {
+    p_.pending_pages_locked(out, min_serial, min_ready_frame);
 }
 
-bool Preloader::Batch::pending(int page, uint64_t* serial) const { return p_.pending_locked(page, serial); }
+bool Preloader::Batch::pending(int page, uint64_t* serial, uint64_t* ready_frame) const {
+    return p_.pending_locked(page, serial, ready_frame);
+}
 
 Preloader::Enqueued Preloader::Batch::claim(int page, uint64_t serial, bool take_over) {
     return p_.claim_locked(page, serial, take_over, notify_);
@@ -458,6 +460,7 @@ Preloader::Enqueued Preloader::claim_locked(int page, uint64_t serial, bool take
             // Being read or prepared for an older trigger: it is this one's now, so it is dropped no sooner than this
             // trigger's own pages (room_for, begin_main_read) and counted in its band (pending_pages).
             s.serial = serial;
+            if (s.state == State::Ready) s.frame = frame_;
             c_.adopted++;
             return Enqueued::Adopted;
         }
@@ -484,20 +487,22 @@ Preloader::Enqueued Preloader::claim(int page, uint64_t serial, bool take_over) 
     return b.claim(page, serial, take_over);
 }
 
-bool Preloader::pending_locked(int page, uint64_t* serial) const {
+bool Preloader::pending_locked(int page, uint64_t* serial, uint64_t* ready_frame) const {
     if (page < 0 || size_t(page) >= slots_.size()) return false;
     const Slot& s = slots_[size_t(page)];
     if (s.state == State::Idle || working_dropped_locked(page)) {
         if (serial) *serial = 0;
+        if (ready_frame) *ready_frame = 0;
         return false;
     }
     if (serial) *serial = s.serial;
+    if (ready_frame) *ready_frame = s.state == State::Ready ? s.frame : UINT64_MAX;
     return true;
 }
 
-bool Preloader::pending(int page, uint64_t* serial) const {
+bool Preloader::pending(int page, uint64_t* serial, uint64_t* ready_frame) const {
     std::lock_guard<std::mutex> lk(mu_);
-    return pending_locked(page, serial);
+    return pending_locked(page, serial, ready_frame);
 }
 
 bool Preloader::idle() const {
@@ -510,19 +515,19 @@ bool Preloader::has_work() const {
     return !queue_.empty() || working_ >= 0 || !ready_.empty() || !pool_.empty();
 }
 
-void Preloader::pending_pages_locked(std::vector<int>& out, uint64_t min_serial) const {
+void Preloader::pending_pages_locked(std::vector<int>& out, uint64_t min_serial, uint64_t min_ready_frame) const {
     out.clear();
     for (int r : ready_)
-        if (slots_[size_t(r)].serial >= min_serial) out.push_back(r);
+        if (slots_[size_t(r)].serial >= min_serial && slots_[size_t(r)].frame >= min_ready_frame) out.push_back(r);
     if (working_ >= 0 && !working_dropped_locked(working_) && slots_[size_t(working_)].serial >= min_serial)
         out.push_back(working_);
     for (int q : queue_)
         if (slots_[size_t(q)].serial >= min_serial) out.push_back(q);
 }
 
-void Preloader::pending_pages(std::vector<int>& out, uint64_t min_serial) const {
+void Preloader::pending_pages(std::vector<int>& out, uint64_t min_serial, uint64_t min_ready_frame) const {
     std::lock_guard<std::mutex> lk(mu_);
-    pending_pages_locked(out, min_serial);
+    pending_pages_locked(out, min_serial, min_ready_frame);
 }
 
 Preloader::Take Preloader::take(int page, Prepared& out, double* waited_seconds) {
