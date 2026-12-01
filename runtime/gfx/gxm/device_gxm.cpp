@@ -427,6 +427,7 @@ public:
     void limit_cdram(size_t free_bytes) {
         if (heaps_[0]) heaps_[0]->set_limit(free_bytes ? heaps_[0]->stats().used + free_bytes : 0);
     }
+    size_t prewarm_cdram(size_t target_bytes) { return heaps_[0] ? heaps_[0]->prewarm(target_bytes) : 0; }
 
 private:
     Allocation alloc(int heap, size_t size, size_t align, bool fallback, AllocKind kind);
@@ -1128,7 +1129,11 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     }
     const size_t row = size_t(w) * format_bytes(t->desc.format);
     const size_t in_pitch = pitch ? pitch : row;
-    for (int y = 0; y < h; y++) std::memcpy(t->mem.ptr + size_t(y) * t->stride, src + size_t(y) * in_pitch, row);
+    if (in_pitch == t->stride && row == t->stride) {
+        std::memcpy(t->mem.ptr, src, t->stride * size_t(h));
+    } else {
+        for (int y = 0; y < h; y++) std::memcpy(t->mem.ptr + size_t(y) * t->stride, src + size_t(y) * in_pitch, row);
+    }
 }
 
 void GxmDevice::generate_mips(Texture*) {}
@@ -2033,6 +2038,8 @@ FreeMemory free_memory() {
     f.cdram_for_textures = f.heap_cdram + f.kernel_cdram / kCdramBlock * kCdramBlock;
     return f;
 }
+
+size_t prewarm_cdram(size_t target_bytes) { return g_device ? g_device->prewarm_cdram(target_bytes) : 0; }
 
 FrameFigures take_frame_figures() {
     FrameFigures f;

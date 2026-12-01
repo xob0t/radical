@@ -50,6 +50,9 @@ struct FreeMemory {
 };
 // Zeros for the heaps when the device isn't up; the kernel's figures either way.
 FreeMemory free_memory();
+// Pre-allocates shared CDRAM heap blocks up to `target_bytes` so later texture uploads don't stall
+// mid-frame on sceKernelAllocMemBlock + sceGxmMapMemory. Empty blocks remain reclaimable.
+size_t prewarm_cdram(size_t target_bytes);
 
 // Per-frame GPU figures for the probes: how long the CPU waited for the GPU (fences, read-back,
 // finish) since the last call.

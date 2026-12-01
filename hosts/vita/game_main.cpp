@@ -786,6 +786,13 @@ bool open_texture_pack() {
         return false;
     }
     RLOG("host", "texture pack open in %.0f ms", (platform::now() - t0) * 1000);
+    if (bytes > 0) {
+        // Pre-allocate shared CDRAM blocks up to the pack's budget now (startup) so mid-gameplay
+        // page uploads don't stall for ~27 ms on sceKernelAllocMemBlock + sceGxmMapMemory.
+        const double tw = platform::now();
+        const size_t reserved = gfx::gxm::prewarm_cdram(size_t(bytes));
+        RLOG("host", "CDRAM prewarmed to %.1f MiB in %.0f ms", mib(double(reserved)), (platform::now() - tw) * 1000);
+    }
     return true;
 }
 

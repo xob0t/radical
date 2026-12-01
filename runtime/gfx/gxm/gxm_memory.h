@@ -135,6 +135,17 @@ public:
         return false;
     }
 
+    // Pre-allocates shared blocks until at least `target_reserved` bytes are reserved so later
+    // suballocations avoid kernel block allocation and GPU mapping stalls mid-frame. Empty
+    // prewarmed blocks stay reclaimable via release_empty_shared(). Returns stats_.reserved.
+    size_t prewarm(size_t target_reserved) {
+        while (stats_.reserved < target_reserved) {
+            if (limit_ && uint64_t(stats_.reserved) + uint64_t(block_size_) > uint64_t(limit_)) break;
+            if (!new_block(block_size_, false, true)) break;
+        }
+        return stats_.reserved;
+    }
+
     const HeapStats& stats() const { return stats_; }
     const char* name() const { return name_; }
     // For the probes: allocations that would take `used` past this fail (0: no limit).
