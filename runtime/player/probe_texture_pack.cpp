@@ -1908,6 +1908,21 @@ void case_named(const std::string& root) {
                   z(a.hint_skipped) + "), and nothing is loaded or evicted");
         tp::log_run_end();
     }
+    // Pages pending for later don't take a scene named for now's headroom: under a budget of one source's three
+    // pages, scene:1 named for later queues its three; scene:0 named for now then queues its three too (before: none,
+    // past the headroom the later pages held).
+    if (tp::open(dir + "/manifest.bin", page_bytes_here(32) + 2 * page_bytes_here(16))) {
+        tp::preload_test_pause(true);
+        const int later = tp::preload_group("scene:1", tp::PreloadPriority::kLater);
+        const int now = tp::preload_group("scene:0", tp::PreloadPriority::kNow);
+        tp::preload_test_pause(false);
+        tp::preload_settle(5);
+        const tp::Snapshot a = tp::snapshot();
+        check(later == 3 && now == 3 && a.hint_skipped == 0 && a.evictions == 0,
+              "named: under a one-source budget, scene:1 for later queues 3 (" + z(uint64_t(later)) + ") and scene:0 for now "
+              "3 more (" + z(uint64_t(now)) + "): pages pending for later don't hold the headroom");
+        tp::log_run_end();
+    }
     // Loading ahead off: naming a group is 0, and nothing is read.
     {
         tp::OpenOptions off;

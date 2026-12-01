@@ -179,8 +179,9 @@ public:
     // Something that budget pressure would cancel or free: queued, being read, prepared or pooled.
     bool has_work() const;
     // The pages queued, being read or prepared (for the budget's reservations), into `out`, which is
-    // cleared first. Reserve it to the pack's page count and this never allocates.
-    void pending_pages(std::vector<int>& out) const;
+    // cleared first; only those of triggers whose serial is at least `min_serial`. Reserve it to the
+    // pack's page count and this never allocates.
+    void pending_pages(std::vector<int>& out, uint64_t min_serial = 0) const;
 
     enum class Take {
         Prepared,  // `out` holds its checked texels

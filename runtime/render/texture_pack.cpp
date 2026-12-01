@@ -1100,12 +1100,15 @@ constexpr uint64_t kSerialNow = uint64_t(1) << 62;
 // The budget's headroom for reading ahead while page i is drawn: the budget, less what is resident
 // and in flight, less page i (about to load, if it isn't resident), less the pages already queued,
 // being read or prepared. Each page counts once: page i is left out of the pending ones, and so is a
-// pending page that is resident. i < 0: no page is being drawn (preload_group).
-size_t preload_headroom(int i) {
+// pending page that is resident. i < 0: no page is being drawn (preload_group). Pages pending for a
+// group named for later (the lower band of serials) aren't counted for a trigger of the upper band
+// (min_serial): they are guesses the loader drops first, and counting them kept a scene named for now
+// from being read (T2D's briefing named its level for later, and the tutorial after it found no headroom).
+size_t preload_headroom(int i, uint64_t min_serial) {
     if (g.budget == kNoBudget) return SIZE_MAX;
     size_t held = g.resident + in_flight_bytes();
     if (i >= 0 && !g.pages[size_t(i)].tex) held += page_bytes(g.pages[size_t(i)]);
-    g.preloader->pending_pages(g.pending_scratch);
+    g.preloader->pending_pages(g.pending_scratch, min_serial);
     for (int q : g.pending_scratch)
         if (q != i && !g.pages[size_t(q)].tex) held += page_bytes(g.pages[size_t(q)]);
     return held >= g.budget ? 0 : g.budget - held;
@@ -1124,7 +1127,7 @@ void schedule_groups(int i) {
         const bool fresh = gr.scheduled != gr.generation;
         if (!fresh && !(gr.incomplete && gr.tried_epoch != g.epoch)) continue;
         gr.tried_epoch = g.epoch;
-        size_t headroom = preload_headroom(i);
+        size_t headroom = preload_headroom(i, kSerialNow);
         if (!fresh && headroom < gr.smallest_skipped) continue;  // nothing more fits yet
         if (fresh) {
             gr.scheduled = gr.generation;
@@ -1172,7 +1175,7 @@ int preload_group(const std::string& name, PreloadPriority priority) {
     const Group& gr = g.groups[it->second];
     const bool now = priority == PreloadPriority::kNow;
     const uint64_t serial = (now ? kSerialNow : 0) + ++g.trigger_serial;
-    size_t headroom = preload_headroom(-1);
+    size_t headroom = preload_headroom(-1, now ? kSerialNow : 0);
     // The lead: what this trigger may hold of the loader's memory, its pages counted as the loader charges them
     // (texels and compressed bytes), whether they are queued now or were pending already and are now this trigger's.
     // Within it, the loader can always make room for the group's next page by dropping older triggers' pages: its

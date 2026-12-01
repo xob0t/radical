@@ -441,12 +441,14 @@ bool Preloader::has_work() const {
     return !queue_.empty() || working_ >= 0 || !ready_.empty() || !pool_.empty();
 }
 
-void Preloader::pending_pages(std::vector<int>& out) const {
+void Preloader::pending_pages(std::vector<int>& out, uint64_t min_serial) const {
     out.clear();
     std::lock_guard<std::mutex> lk(mu_);
-    out.insert(out.end(), ready_.begin(), ready_.end());
-    if (working_ >= 0) out.push_back(working_);
-    out.insert(out.end(), queue_.begin(), queue_.end());
+    for (int r : ready_)
+        if (slots_[size_t(r)].serial >= min_serial) out.push_back(r);
+    if (working_ >= 0 && slots_[size_t(working_)].serial >= min_serial) out.push_back(working_);
+    for (int q : queue_)
+        if (slots_[size_t(q)].serial >= min_serial) out.push_back(q);
 }
 
 Preloader::Take Preloader::take(int page, Prepared& out, double* waited_seconds) {
