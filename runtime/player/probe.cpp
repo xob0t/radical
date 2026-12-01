@@ -423,7 +423,16 @@ void probe_audio() {
         const bool priming = !frame_driven && !(prime_env && *prime_env == '0');
         AudioClip* late = streaming_clip("probe preloaded clip, loaded after the engine", 0);
         late->preload_audio_data = true;
+        const size_t waiting_before = audio::primes_waiting();
+        const uint64_t queued_before = audio::mixer() ? audio::mixer()->prime_stats().queued : 0;
         audio::clip_loaded(late);
+        if (priming)
+            // As the clips loaded before the engine: it waits for a frame's end (0.5 ms of them a frame, from 1 s after
+            // the engine's start), and nothing of it is made or queued at its load (radical#42 review).
+            check(audio::primes_waiting() == waiting_before + 1 && !audio::clip_audio_read(late) &&
+                      audio::mixer()->prime_stats().queued == queued_before,
+                  "a streaming clip with preloadAudioData loaded after the engine's start: it waits for a frame's end "
+                  "(%llu waiting), nothing made or queued at its load", (unsigned long long)audio::primes_waiting());
         for (AudioClip* c : {preloaded, late}) {
             if (c == preloaded && !preloaded_early) continue;
             // Primes waiting since the engine's start are handed to the mixer at frames' ends (audio::end_frame).

@@ -10,6 +10,7 @@
 
 #include <lz4.h>
 
+#include "core/foreground_io.h"
 #include "core/sha256.h"
 
 namespace radical::render::texture_pack {
@@ -493,6 +494,9 @@ Preloader::Take Preloader::take(int page, Prepared& out, double* waited_seconds)
         // draw claims it, so its result serves this draw even if budget pressure cancelled it.
         claimed_ = page;
         const double t0 = now_seconds();
+        // The frame waits for this read as for one of its own: readers ahead of need (audio primes) give way to it,
+        // and to the quiet spell after it (core/foreground_io.h).
+        const io::ForegroundRead frame_waits;
         done_cv_.wait(lk, [&] { return working_ != page; });
         const double dt = now_seconds() - t0;
         c_.wait_seconds += dt;

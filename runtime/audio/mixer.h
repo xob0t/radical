@@ -28,23 +28,32 @@
 //
 // Who waits for whom. The streamer tops up the streams that play before it opens a new one that reads
 // the file, and opens those one at a time, only while none of them is below half its ring. A stream
-// whose first part is in memory (its clip's read-ahead covers it, or the clip is in memory) reads no
-// file to open: it doesn't wait for that, and opens first, before the top-ups, unless a stream that
-// plays is below half. Its voice starts at the next DSP block. The loader reads a bank in pieces and
-// waits between them while a stream that plays is below half. A stream whose voice is gone (Stop,
-// another Play, the source destroyed) before it opened is never opened. Files are shared through
-// SharedFile, which opens a file again rather than hold one reader behind another.
+// whose first part is in memory (its clip's read-ahead covers it, or the clip is in memory) opens
+// first, before the top-ups, from memory only: that open reads no file, and one that finds its first
+// part isn't all in memory (a Vorbis clip's packets needn't be the size start_cached estimates) stops
+// there and opens later as the others do. Its voice starts at the next DSP block. A new stream's
+// first top-up, which may read the file, comes after the top-ups of every stream that played before
+// it, and waits for another pass of those while one is still below half (2 passes at most). The
+// loader reads a bank in pieces and waits between them while a stream that plays is below half. A
+// stream whose voice is gone (Stop, another Play, the source destroyed) before it opened is never
+// opened. Files are shared through SharedFile, which opens a file again rather than hold one reader
+// behind another. The loader and the streamer log only lines that never wait (core/log.h, NOWAIT):
+// a log write must not hold a read a voice waits for.
 //
 // Priming (Unity's preloadAudioData; prime_clip). A clip can be read ahead of its first play, on
 // the loader thread, after everything a play is waiting for: the loader primes only when no clip is
 // queued for a play, no stream that plays is below half, and no read the frame waits for is in
 // progress or ended in the last kPrimeQuietMs (core/foreground_io.h: a scene's first frames read
-// pages in bursts), with kPrimeGapMs between two primes so other reads get the disk.
+// pages in bursts), with kPrimeGapMs between two primes so other reads get the disk. It waits on its
+// condition variable, so a play queued meanwhile wakes it and is read at once; and it never starts a
+// prime while one of those conditions holds, however long it lasts.
 // The queue is the shortest clips first (by their declared length): sound effects, whose delay to
-// the first sample is heard, before music. A primed streaming clip keeps its header, and of its start
-// what a stream's first part needs (ClipAudio::read, prime_frames) within the primes' share of the
-// read-ahead budget. A clip a play queues while it is waiting to be primed is read for the play,
-// first. Frame-driven runs don't prime: they read at the Play, as before.
+// the first sample is heard, before music. A prime keeps the clip's header and, of its start, what a
+// stream's first part needs (ClipAudio::read, prime_frames) within the primes' share of the
+// read-ahead budget. A clip whose start doesn't fit is left unread (no_room): its first play reads it
+// and keeps its start in the shared budget, as a clip without the flag. A clip a play queues while it
+// is waiting to be primed is read for the play, first. Frame-driven runs don't prime: they read at
+// the Play, as before.
 //
 // The mixer thread (render) never waits on a lock but its own queue's (taken with try_lock), never
 // reads a file, never logs and doesn't allocate in steady state: what a stream would log (a decode
@@ -85,10 +94,15 @@ public:
     Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames, bool loop);
     // A stream opened later by open(), at clip frame `frame` (the streamer's).
     Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop);
-    // Producer, once, on a stream made unopened whose clip is read: makes the decoder and a ring of
-    // `capacity_frames`, decodes the first `prefill` frames, then shows the stream opened. False if the
-    // clip can't be decoded: the stream ends then (drained). `times` gets where the time went.
-    bool open(size_t capacity_frames, size_t prefill, OpenTimes* times = nullptr);
+    // Producer, on a stream made unopened whose clip is read: makes the decoder and a ring of
+    // `capacity_frames`, decodes the first `prefill` frames, then shows the stream opened (Opened). Failed if
+    // the clip can't be decoded: the stream ends then (drained). `times` gets where the time went.
+    // With `from_memory` it reads no file: if the first part isn't all in memory (a Vorbis clip's packets
+    // needn't be the size start_cached estimates), it keeps what it decoded, stays unopened and returns
+    // NeedsFile (needs_file() is then set); a later open() without it goes on from there.
+    enum class Opening { Opened, Failed, NeedsFile };
+    Opening open(size_t capacity_frames, size_t prefill, OpenTimes* times = nullptr, bool from_memory = false);
+    bool needs_file() const { return needs_file_; }
     // Ends a stream that can't be opened (its clip's read failed).
     void fail();
     bool opened() const { return state_.load(std::memory_order_acquire) == kOpened; }
@@ -116,6 +130,9 @@ public:
     double file_seconds() const { return decoder_ ? decoder_->file_seconds() : 0; }
 
     std::atomic<bool> loop{false};
+    // The streamer's own (no other thread reads it): it was topped up since it opened. Until then it is a new
+    // stream, whose refill waits for the streams that played before it (Mixer::streamer_main).
+    bool topped_up = false;
     std::atomic<bool> released{false};   // the mixer is done with it: the streamer neither opens nor fills it
     std::atomic<bool> cancelled{false};  // no voice will start on it (main thread): the streamer doesn't open it
 
@@ -131,6 +148,7 @@ private:
     int channels_;
     int64_t first_frame_ = 0;
     std::atomic<int> state_{kUnopened};
+    bool needs_file_ = false;  // an open from memory stopped short of the file (the producer's)
     size_t capacity_ = 0;
     std::vector<float> ring_;
     std::atomic<size_t> write_{0}, read_{0};  // frames, monotonic
@@ -174,6 +192,7 @@ struct Source {
     bool active = false;   // the main voice was started and not stopped
     bool paused = false;
     double scheduled_start = -1;  // DSP frame of a PlayScheduled start still ahead, else -1
+    uint32_t record = 0;          // the main voice's start record (Mixer::start_records) + 1, 0 for none
     uint32_t oneshot_serial = 0, oneshot_mark = 0, stop_serial = 0;
     std::shared_ptr<Stream> stream;  // the main voice's
     std::shared_ptr<SourceShared> shared;
@@ -243,7 +262,10 @@ public:
     // Clips primed since the last call (main thread), and over the run with the loader's time on them.
     int take_primes() { return primes_.exchange(0); }
     struct PrimeStats {
-        uint64_t queued = 0, primed = 0, kept = 0;  // clips queued, read, and of those keeping their start
+        uint64_t queued = 0, primed = 0;  // clips queued, and read keeping their start
+        // Left unread because their start doesn't fit in the primes' share (their first play reads them), and of
+        // those the ones read before that was known (ClipAudio::ReadTimes::no_room).
+        uint64_t no_room = 0, no_room_reads = 0;
         uint64_t played_first = 0;  // read for a play while still queued to be primed
         double seconds = 0, gave_way_seconds = 0;  // the loader's reads, and its waits before them
     };
@@ -268,8 +290,10 @@ public:
     // Voices waiting for their stream to open, at the last DSP block.
     int waiting() const { return waiting_.load(std::memory_order_relaxed); }
 
-    // Every voice played (up to kMaxStartRecords), and when it started sounding: what the run's start delays are
-    // made of (audio::shutdown sums them up). Main thread; the delays are filled in by collect().
+    // Every voice played (the first kMaxStartRecords), and when it started sounding: what the run's start delays
+    // are made of (audio::shutdown sums them up). Main thread; the delays are filled in by collect(). A record
+    // whose delay is still -1 sounded if start_sounded() says so: the mixer thread hands the delays back through a
+    // ring it never waits on, and drops one when the ring is full (start_delays_lost() counts those).
     struct StartRecord {
         std::shared_ptr<const ClipAudio> clip;
         double due = 0;               // the DSP time it was asked to start at: the clock at its Play, or its schedule
@@ -278,10 +302,20 @@ public:
         bool scheduled = false;       // a start still ahead at its Play (PlayScheduled, PlayDelayed)
         bool clip_ready = false;      // the clip was read when it was played
         bool start_cached = false;    // and its stream's first part was in memory (read-ahead, or a clip in memory)
-        double delay_seconds = -1;    // from due to the first output sample; -1 if it never sounded
+        double delay_seconds = -1;    // from due to the first output sample; -1 if not known (start_sounded)
     };
     static constexpr size_t kMaxStartRecords = 1 << 16;
     const std::vector<StartRecord>& start_records() const { return start_records_; }
+    // Record i's voice started sounding (any thread; the mixer thread sets it as the voice starts, never dropped).
+    bool start_sounded(size_t i) const {
+        return i < kMaxStartRecords &&
+               (start_sounded_[i / 32].load(std::memory_order_acquire) >> (i % 32) & 1u) != 0;
+    }
+    // Delays the ring dropped (their records sounded, delay unknown), and plays past the records' cap (none kept).
+    uint64_t start_delays_lost() const { return start_lost_.load(std::memory_order_relaxed); }
+    uint64_t starts_unrecorded() const { return starts_unrecorded_; }
+    // Tests: a lower cap than kMaxStartRecords.
+    void set_start_record_cap(size_t n) { start_record_cap_ = std::min(n, kMaxStartRecords); }
 
     // --- Mixer thread -----------------------------------------------------------------------
     // Mixes `frames` stereo frames (interleaved float) into out, in whole DSP blocks (the rest
@@ -307,7 +341,8 @@ private:
     void apply(Command& c);
     void streamer_main();
     void loader_main();
-    void open_on_streamer(Stream& s);
+    // Opens a stream on the streamer; with `from_memory` false if it stopped short of the file (Stream::open).
+    bool open_on_streamer(Stream& s, bool from_memory);
     size_t prefill() const { return size_t(config_.block) * 4; }  // the frames an open decodes
     size_t capacity_for(const ClipAudio& clip) const;
     bool main_alive(const Source& s) const;  // the main voice was started and hasn't ended
@@ -370,6 +405,10 @@ private:
     // Start records (main thread), and the delays the mixer thread hands back for them (a ring it writes, collect()
     // reads; a full ring drops the figure, so the mixer never waits).
     std::vector<StartRecord> start_records_;
+    size_t start_record_cap_ = kMaxStartRecords;
+    uint64_t starts_unrecorded_ = 0;  // plays past the cap (main thread)
+    std::atomic<uint32_t> start_sounded_[kMaxStartRecords / 32] = {};  // a bit a record (mixer thread sets)
+    std::atomic<uint64_t> start_lost_{0};                               // delays the full ring dropped
     static constexpr uint32_t kStartRing = 1024;
     struct StartDelay {
         uint32_t record;

@@ -52,14 +52,19 @@ public:
     // logged once, and kept: the game's data doesn't change while it runs.
     struct ReadTimes {
         double seconds = 0, file_seconds = 0;  // the read's time, and of it the file's open and reads
-        bool read = false;                     // this call read it
+        bool read = false;                     // this call read it (the file)
+        bool no_room = false;  // a prime whose start doesn't fit: the clip is left unread (Pending), for a play
     };
     // With `between_reads`, a bank larger than 256 KiB is read in pieces of that size, and it is called between
     // them (the mixer's loader waits there while a voice's stream needs the disk).
     using Yield = std::function<void()>;
     // `prime_frames` > 0: a read ahead of any play (preloadAudioData; Mixer::prime_clip). A streaming clip then
     // keeps of its start only what a stream's first `prime_frames` frames need, and only within the primes' share
-    // of the budget (set_read_ahead), so the clips first read at a play keep room of their own.
+    // of the budget (set_read_ahead), so the clips first read at a play keep room of their own. If that doesn't
+    // fit, the clip is left unread (false, times->no_room): a clip read with its header alone could never keep its
+    // start, and its first play reads it, keeping its start in the shared budget as any clip read for a play. Once
+    // a prime hasn't fit, a later one is left unread without a read while the share has less room than that one
+    // needed (they go shortest first, and need about as much or more).
     bool read(ReadTimes* times = nullptr, const Yield& between_reads = nullptr, size_t prime_frames = 0) const;
     // For the mixer's loader: true the first time each is called (the clip is queued once for each).
     bool claim_load() const { return !load_claimed_.exchange(true); }
@@ -109,7 +114,7 @@ private:
     ClipAudio() = default;
     // Fills sound_ and data_ from the bank; false and *error on failure.
     bool load_from(const std::shared_ptr<Bytes>& bank, std::string* error, double& file_seconds,
-                   const Yield& between_reads, size_t prime_frames) const;
+                   const Yield& between_reads, size_t prime_frames, bool* no_room) const;
 
     std::string name_;
     LoadType load_type_ = LoadType::Streaming;
