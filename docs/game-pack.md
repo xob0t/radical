@@ -140,7 +140,7 @@ Some things only the game's code knows in time, such as which scene it is about 
 
 | Icall | Since | What it does |
 | --- | --- | --- |
-| `static int Radical.TexturePack.Preload(string group, int priority)` | `texture_pack` 8 | Names a texture pack group the game is about to draw (a named group, format 8): its pages are read ahead on the loader thread, for now (0) or for later (any other value). Returns the pages queued, 0 if nothing is read ahead, -1 if no pack is open or it has no such group. Never waits. [texture-pack.md](texture-pack.md), "Groups the game names". |
+| `static int Radical.TexturePack.Preload(string group, int priority)` | `texture_pack` 8 | Names a texture pack group the game is about to draw (a named group, format 8): its pages are read ahead on the loader thread, for now (0) or for later (any other value). Any thread may call it: it only keeps the request, and the main thread applies it at its next draw from the pack or the frame's end. Returns 1 when the request is kept, 0 if nothing will be read ahead, -1 if no pack is open or it has no such group. Never waits. [texture-pack.md](texture-pack.md), "Groups the game names". |
 
 ## An example
 

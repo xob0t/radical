@@ -17,14 +17,15 @@ namespace {
 
 // static extern int Radical.TexturePack.Preload(string group, int priority)
 //
-// The game's code names a texture pack group it is about to draw (texture_pack::preload_group,
+// The game's code names a texture pack group it is about to draw (texture_pack::request_preload,
 // docs/texture-pack.md, "Groups the game names"). priority 0: the scene it is cutting to now; any
-// other value: a scene expected later. Returns the pages queued, 0 if nothing is read ahead, -1 if no
-// pack is open or the pack has no such group (or `group` is null). Never waits for a read.
+// other value: a scene expected later. Any thread: the request is kept, and the main thread applies it
+// at its next draw from the pack or the frame's end. Returns 1 when kept, 0 if nothing will be read
+// ahead, -1 if no pack is open or the pack has no such group (or `group` is null). Never waits for a read.
 RADICAL_ICALL("Radical.TexturePack::Preload(System.String,System.Int32)", int32_t, radical_texture_pack_preload,
               (Il2CppString* group, int32_t priority)) {
     if (!group) return -1;
-    return render::texture_pack::preload_group(
+    return render::texture_pack::request_preload(
         managed::to_utf8(group),
         priority == 0 ? render::texture_pack::PreloadPriority::kNow : render::texture_pack::PreloadPriority::kLater);
 }

@@ -396,10 +396,9 @@ void lz4_cases(const PackFolder& folder) {
                "pool: one read reused the pooled buffer, and at most " + std::to_string(pc.peak_held) + " of " +
                    std::to_string(pooled.cap()) + " bytes were held");
     }
-    // A pooled buffer bigger than the page (up to twice) that leaves no room for the compressed bytes,
-    // where a new buffer of the page's size would: it goes, and the page is read into a new one.
-    // Before, room_for put it back and the worker waited, with nothing to wake it but the pool's
-    // timeout.
+    // A pooled buffer of another size than the page's texels isn't reused: it goes when room is needed,
+    // and the page is read into a new one of its size (radical#39: a bigger one that left no room for the
+    // compressed bytes was put back and the worker waited, with nothing to wake it but the pool's timeout).
     {
         const std::vector<uint8_t> raw2 = padded_bytes(5, 40000), block2 = lz4_compress(raw2);
         write("z4.bin", block2);
@@ -421,9 +420,9 @@ void lz4_cases(const PackFolder& folder) {
                "resize: an LZ4 page whose texels the pooled buffer holds, but not with its compressed bytes beside it, "
                "is prepared");
         const Preloader::Counters c = pl.counters();
-        expect(c.pool_resized == 1 && c.pool_reuses == 0 && c.peak_held <= pl.cap() &&
-                   pl.take(1, out) == Preloader::Take::Prepared && taken(out) == raw2,
-               "resize: into a new buffer of its size, the pooled one given back, within the cap (" +
+        expect(c.pool_reuses == 0 && c.peak_held <= pl.cap() && pl.take(1, out) == Preloader::Take::Prepared &&
+                   taken(out) == raw2 && out.size() == raw2.size(),
+               "resize: into a new buffer of its size, the pooled one freed, within the cap (" +
                    std::to_string(c.peak_held) + " of " + std::to_string(pl.cap()) + ")");
         out.reset();
     }
@@ -977,6 +976,106 @@ int main() {
         g_fail_main = false;
         expect(handed >= 8 && g_failed_news.load() == before, "pages handed out with allocation failing (" +
                                                                     std::to_string(handed) + " of them)");
+    }
+    // radical#43's review. Prepared pages are dropped in band order: what the game expects later (serials below
+    // kUpperBand) before what it draws now, then the oldest made. Before, the oldest went whatever its band: an
+    // urgent page made before a guess was dropped for the next page and the guess kept.
+    {
+        const uint64_t up = Preloader::kUpperBand;
+        Preloader pl(folder, table(kPage), 2 * kPage);
+        pl.start();
+        pl.enqueue(38, up + 1);
+        expect(eventually([&] { return pl.counters().prepared == 1; }), "bands: a page for now prepared first");
+        pl.enqueue(39, 5);
+        expect(eventually([&] { return pl.counters().prepared == 2; }), "bands: a page for later prepared after it");
+        pl.enqueue(40, up + 2);
+        expect(eventually([&] { return pl.counters().prepared == 3; }), "bands: a newer trigger's page needs room");
+        expect(pl.pending(38) && !pl.pending(39) && pl.pending(40) && pl.counters().replaced == 1,
+               "bands: the page for later is dropped for it, not the older page for now");
+        // A page for later finds no room among pages for now: it waits, and drops none of them.
+        pl.enqueue(41, 6);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        expect(pl.pending(38) && pl.pending(40) && pl.pending(41) && pl.counters().prepared == 3 && pl.counters().replaced == 1,
+               "bands: a newer page for later doesn't drop pages for now");
+    }
+    {
+        // A main-thread read drops in the same order.
+        const uint64_t up = Preloader::kUpperBand;
+        Preloader pl(folder, table(kPage), 2 * kPage);
+        pl.start();
+        pl.enqueue(42, up + 1);
+        expect(eventually([&] { return pl.counters().prepared == 1; }), "bands: main read: a page for now prepared");
+        pl.enqueue(43, 1);
+        expect(eventually([&] { return pl.counters().prepared == 2; }), "bands: main read: a page for later prepared after it");
+        pl.begin_main_read(kPage);
+        expect(pl.pending(42) && !pl.pending(43) && pl.counters().main_dropped == 1,
+               "bands: a main-thread read drops the page for later, not the older page for now");
+        pl.end_main_read();
+    }
+    // claim: a newer trigger takes over a page pending for an older one; moved up when queued, given the newer
+    // serial when being read or prepared; never taken from a newer trigger.
+    {
+        const uint64_t up = Preloader::kUpperBand;
+        Preloader pl(folder, table(kPage), 8 * kPage);
+        pl.start();
+        pl.set_test_paused(true);
+        uint64_t serial = 0;
+        expect(pl.claim(44, 3, true) == Preloader::Enqueued::Queued && pl.pending(44, &serial) && serial == 3,
+               "claim: an idle page is queued");
+        expect(pl.claim(44, up + 1, false) == Preloader::Enqueued::No, "claim: without take_over a pending page isn't");
+        expect(pl.claim(44, 2, true) == Preloader::Enqueued::No && pl.pending(44, &serial) && serial == 3,
+               "claim: an older trigger takes nothing over");
+        expect(pl.claim(44, up + 1, true) == Preloader::Enqueued::Promoted && pl.pending(44, &serial) && serial == up + 1 &&
+                   pl.counters().promoted == 1 && pl.counters().queued == 1,
+               "claim: a queued page is moved up to a newer trigger, counted as promoted, not queued again");
+        pl.enqueue(45, 4);
+        pl.set_test_paused(false);
+        expect(eventually([&] { return pl.counters().prepared == 2; }), "claim: both read");
+        expect(pl.claim(45, up + 2, true) == Preloader::Enqueued::Adopted && pl.pending(45, &serial) && serial == up + 2 &&
+                   pl.counters().adopted == 1,
+               "claim: a prepared page for later becomes the newer trigger's (its band)");
+        std::vector<int> upper;
+        pl.pending_pages(upper, up);
+        expect(upper.size() == 2, "claim: both are in the upper band's pending pages now");
+    }
+    // The cap counts a prepared page at its texels' bytes, as a trigger's lead does: a pooled buffer of another size
+    // isn't lent. With a 32 KiB cap, after a 32 KiB page's buffer was pooled, a trigger of two 16 KiB pages fits it
+    // exactly. Before, the first took the pooled 32 KiB buffer (up to twice its size was lent) and was charged 32 KiB;
+    // the second found no room, and none to make (its own trigger's page), until a draw took the first.
+    {
+        const size_t k16 = 16 * 1024, k32 = 32 * 1024;
+        write_page("h32.bin", page_bytes(60, k32));
+        write_page("h16a.bin", page_bytes(61, k16));
+        write_page("h16b.bin", page_bytes(62, k16));
+        std::vector<PreloadPage> t(3);
+        const char* names[3] = {"h32.bin", "h16a.bin", "h16b.bin"};
+        const size_t sizes[3] = {k32, k16, k16};
+        for (int i = 0; i < 3; i++) {
+            t[size_t(i)].file = names[i];
+            t[size_t(i)].bytes = t[size_t(i)].stored = uint32_t(sizes[i]);
+            const std::vector<uint8_t> b = page_bytes(60 + i, sizes[i]);
+            sha256(b.data(), b.size(), t[size_t(i)].sha256);
+        }
+        Preloader pl(folder, t, k32);
+        pl.start();
+        Prepared out;
+        expect(pl.enqueue(0, 1) && eventually([&] { return pl.counters().prepared == 1; }) &&
+                   pl.take(0, out) == Preloader::Take::Prepared,
+               "32 KiB cap: a 32 KiB page prepared and taken");
+        out.reset();
+        expect(pl.counters().pooled == k32, "32 KiB cap: its buffer is pooled");
+        pl.enqueue(1, 2);
+        pl.enqueue(2, 2);
+        const bool both = eventually([&] { return pl.counters().prepared == 3; });
+        const Preloader::Counters c = pl.counters();
+        expect(both && c.held == 2 * k16 && c.pool_reuses == 0 && c.peak_held <= k32,
+               "32 KiB cap: one trigger's two 16 KiB pages are both prepared, each charged 16 KiB (" + std::to_string(c.held) +
+                   " held, " + std::to_string(c.peak_held) + " at most)");
+        expect(pl.take(1, out) == Preloader::Take::Prepared && taken(out) == page_bytes(61, k16) && out.size() == k16,
+               "32 KiB cap: in a buffer of its own size");
+        out.reset();
+        pl.stop();
+        for (const char* n : names) DeleteFileA((g_dir + "\\" + n).c_str());
     }
     // Stopping with work queued and a page being read.
     {

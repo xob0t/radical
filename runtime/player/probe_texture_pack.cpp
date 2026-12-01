@@ -82,6 +82,7 @@
 #include "player/probe_texture_pack.h"
 #include "player/player.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -95,6 +96,7 @@
 
 #include "assets/asset_objects.h"
 #include "core/log.h"
+#include "core/native_thread.h"
 #include "core/platform.h"
 #include "core/sha256.h"
 #include "core/xxh3.h"
@@ -1827,6 +1829,9 @@ void case_preload(const std::string& root) {
 // Groups the game's code names (texture_pack::preload_group, the icall Radical.TexturePack.Preload):
 // read ahead when named, never at a draw; queued in the group's order within the budget's headroom;
 // a later name moves pages up; unknown names and no pack are -1; a wrong name changes nothing drawn.
+// And radical#43's review: a request from another thread (request_preload, the icall's path) is only
+// kept, and the main thread applies it at its next draw or frame's end; pages pending for later that a
+// name for now takes over are charged to its headroom; a draw's group moves up pages queued for later.
 void case_named(const std::string& root) {
     auto z = [](uint64_t v) { return std::to_string(v); };
     const std::string dir = root + "/named", both = root + "/named-and-draw";
@@ -1923,6 +1928,23 @@ void case_named(const std::string& root) {
               "3 more (" + z(uint64_t(now)) + "): pages pending for later don't hold the headroom");
         tp::log_run_end();
     }
+    // A page pending for later and then named for now is charged to the headroom for now. Under a one-32x32-page
+    // budget, scene:1 named for later queues its two 16x16 pages (the 32x32 one is past the headroom); named for now,
+    // the two are moved up and charged, so its 32x32 page is still past the headroom. Before, the two were moved up
+    // free, and the 32x32 page was queued beside them: half again the budget reserved.
+    if (tp::open(dir + "/manifest.bin", page_bytes_here(32))) {
+        tp::preload_test_pause(true);
+        const int later = tp::preload_group("scene:1", tp::PreloadPriority::kLater);
+        const int now = tp::preload_group("scene:1", tp::PreloadPriority::kNow);
+        const tp::Snapshot a = tp::snapshot();
+        tp::preload_test_pause(false);
+        tp::preload_settle(5);
+        check(later == 2 && now == 2 && a.preload_promoted == 2 && a.preload_queued == 2 && a.hint_skipped == 2,
+              "named: under a one-page budget, scene:1 for later queues 2 (" + z(uint64_t(later)) + "); for now, those 2 are "
+              "moved up (" + z(a.preload_promoted) + ") and charged, so its third is still past the headroom (" +
+                  z(a.preload_queued) + " queued in all, " + z(a.hint_skipped) + " past it)");
+        tp::log_run_end();
+    }
     // Loading ahead off: naming a group is 0, and nothing is read.
     {
         tp::OpenOptions off;
@@ -1942,6 +1964,85 @@ void case_named(const std::string& root) {
               "named: with both kinds, a draw queues its draw group's other pages (" + z(a.preload_queued) +
                   "), and naming the named group of the same pages then queues none (" + z(uint64_t(queued)) + ")");
         tp::log_run_end();
+    }
+    // A draw's group moves up pages queued for later: scene:2 named for later queues source 2's three pages; a draw
+    // from its page 0 then takes over the other two for its draw group (read before guesses, dropped after them),
+    // and takes page 0 off the queue to read it itself. Before, the draw's group left them in the lower band.
+    if (tp::open(both + "/manifest.bin", tp::kNoBudget)) {
+        Owned own;
+        tp::preload_test_pause(true);
+        const int later = tp::preload_group("scene:2", tp::PreloadPriority::kLater);
+        draw_frame(own, 2, 0, "source 2's page 0, its pages queued for later");
+        const tp::Snapshot a = tp::snapshot();
+        tp::preload_test_pause(false);
+        tp::preload_settle(5);
+        check(later == 3 && a.draw_promoted == 2 && a.preload_promoted == 2 && a.preload_queued == 3,
+              "named: a draw's group moves up the 2 pages of its group queued for later (" + z(a.draw_promoted) +
+                  "), and queues none again (" + z(a.preload_queued) + " queued in all)");
+        tp::log_run_end();
+    }
+    // From other threads (the icall may be called on any): request_preload only keeps the request; the main thread
+    // applies it at its next draw from the pack or the frame's end. Nothing of the pack is touched on the caller's
+    // thread (the review found preload_group erasing the in-flight list and polling the GPU's fences there).
+    if (tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
+        Owned own;
+        std::atomic<int> got{-2};
+        auto on_thread = [&](const std::string& name, tp::PreloadPriority pr) {
+            got = -2;
+            platform::NativeThread t;
+            if (!t.start("probe_tp_request", [&, name, pr] { got = tp::request_preload(name, pr); })) return -3;
+            t.join();
+            return got.load();
+        };
+        const int r = on_thread("scene:3", tp::PreloadPriority::kNow);
+        const tp::Snapshot a = tp::snapshot();
+        tp::trim();  // the frame's end applies it
+        tp::preload_settle(5);
+        const tp::Snapshot b = tp::snapshot();
+        check(r == 1 && a.hints == 0 && a.preload_queued == 0 && b.hints == 1 && b.hint_queued == 3 && b.preloaded == 3,
+              "named: a request from another thread is kept (" + std::to_string(r) + "), nothing queued on that thread (" +
+                  z(a.preload_queued) + "), and applied at the frame's end on the main thread (" + z(b.hint_queued) +
+                  " pages queued, " + z(b.preloaded) + " read)");
+        // Applied at the next draw too, before the draw's own load.
+        const int r2 = on_thread("scene:1", tp::PreloadPriority::kLater);
+        bool drawn = draw_frame(own, 3, 0, "source 3's page 0, after scene:1 was requested on another thread");
+        tp::preload_settle(5);
+        const tp::Snapshot c = tp::snapshot();
+        check(r2 == 1 && drawn && c.hints == 2 && c.hint_queued == 6 && c.preload_hits == 1,
+              "named: a request is applied at the next draw (" + z(c.hint_queued - 3) + " queued), and the draw is a hit "
+              "from scene:3's pages");
+        const int unknown = on_thread("scene:99", tp::PreloadPriority::kNow);
+        tp::trim();
+        check(unknown == -1 && tp::snapshot().hints_unknown == 1, "named: a name no group has is -1 on another thread too");
+        // Many threads naming groups while the main thread draws and ends frames: every request is kept or counted,
+        // and every draw is still its source's texels.
+        std::atomic<int> kept{0}, refused{0};
+        std::atomic<bool> stop{false};
+        platform::NativeThread threads[4];
+        int started = 0;
+        for (int k = 0; k < 4; k++)
+            started += threads[k].start("probe_tp_requests", [&, k] {
+                for (int n = 0; !stop.load(); n++) {
+                    const int v = tp::request_preload("scene:" + std::to_string((n + k) % kSources),
+                                                      (n & 1) ? tp::PreloadPriority::kLater : tp::PreloadPriority::kNow);
+                    (v >= 0 ? kept : refused)++;
+                }
+            });
+        bool all = true;
+        for (int f = 0; f < 40; f++)
+            all = draw_frame(own, f % kSources, f % 5, "a draw while 4 threads name groups") && all;
+        stop = true;
+        for (platform::NativeThread& t : threads) t.join();
+        tp::trim();
+        tp::preload_settle(5);
+        const tp::Snapshot d = tp::snapshot();
+        check(started == 4 && all && refused == 0 && kept > 0 && d.bad == 0,
+              "named: 4 threads named groups " + z(uint64_t(kept.load())) + " times while 40 frames were drawn: none refused, "
+              "every draw from its page and identical (" + z(d.hints) + " applied, the rest the same group already waiting)");
+        tp::log_run_end();
+        tp::close();
+        const int closed = on_thread("scene:0", tp::PreloadPriority::kNow);
+        check(closed == -1, "named: with the pack closed, a request from another thread is -1");
     }
     tp::close();
 }
