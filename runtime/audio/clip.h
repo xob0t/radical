@@ -40,9 +40,11 @@ public:
     // time.
     using BankOpener = std::function<std::shared_ptr<Bytes>(std::string* error, double* file_seconds)>;
     // A clip whose data read() reads later. Until then its channels, rate and length are the declared ones (the
-    // AudioClip's), which the bank's replace once read.
+    // AudioClip's), which the bank's replace once read. `declared_codec` (Codec::None if unknown) lets prime
+    // short-circuiting distinguish fixed-bytes-per-frame PCM codecs from compressed / different-width codecs.
     static std::shared_ptr<ClipAudio> deferred(const std::string& name, LoadType load_type, int channels, int rate,
-                                               int64_t samples, BankOpener open_bank);
+                                               int64_t samples, BankOpener open_bank,
+                                               Codec declared_codec = Codec::None);
 
     enum class State : int { Pending, Ready, Failed };
     State state() const { return State(state_.load(std::memory_order_acquire)); }

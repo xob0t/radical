@@ -98,9 +98,11 @@ inline bool seconds_to_sample(float seconds, int rate, int64_t& frame) {
 
 // Where a stream's opening took its time (Mixer::set_open_hook).
 struct OpenTimes {
+    enum class Opener : uint8_t { Main, Streamer, MemWorker };
     const ClipAudio* clip = nullptr;
     int64_t frame = 0;            // the clip frame it starts at
-    bool worker = false;          // opened on the streamer thread, not the main thread
+    bool worker = false;          // opened on a worker thread, not the main thread
+    Opener opener = Opener::Main; // which thread opened the stream
     bool clip_read = false;       // this is the loader's read of the clip, not a stream's opening
     bool prime = false;           // that read was a prime (Mixer::prime_clip), not for a play
     bool ok = true;               // the read or the opening worked
@@ -112,10 +114,13 @@ struct OpenTimes {
 
 class Stream {
 public:
+    // Which worker owns opening/filling this stream (immutable once constructed in open_stream()).
+    enum class Owner : uint8_t { Streamer, MemWorker };
+
     // A stream opened now, with its decoder.
     Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames, bool loop);
-    // A stream opened later by open(), at clip frame `frame` (the streamer's).
-    Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop);
+    // A stream opened later by open(), at clip frame `frame` (owned by `owner` for its entire lifetime).
+    Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop, Owner owner = Owner::Streamer);
     // Producer, on a stream made unopened whose clip is read: makes the decoder and a ring of
     // `capacity_frames`, decodes the first `prefill` frames, then shows the stream opened (Opened). Failed if
     // the clip can't be decoded: the stream ends then (drained). `times` gets where the time went.
@@ -166,14 +171,21 @@ public:
     bool has_report() const { return report_.load(std::memory_order_acquire) != 0; }
     void report();
 
+    // Immutable owner worker decided at construction: each worker touches only streams it owns.
+    Owner owner() const { return owner_; }
+    void note_worker(Owner who) { worker_mask_.fetch_or(who == Owner::Streamer ? 1u : 2u, std::memory_order_release); }
+    uint8_t worker_mask() const { return worker_mask_.load(std::memory_order_acquire); }
+
 private:
     enum { kUnopened, kOpened, kFailed };
     std::shared_ptr<const ClipAudio> clip_;
     std::unique_ptr<Decoder> decoder_;
     int channels_;
+    const Owner owner_ = Owner::Streamer;
     int64_t requested_frame_ = 0;       // immutable after construction
     std::atomic<int64_t> first_frame_{0};
     std::atomic<int> state_{kUnopened};
+    std::atomic<uint8_t> worker_mask_{0};
     bool needs_file_ = false;  // an open from memory stopped short of the file (the producer's)
     size_t capacity_ = 0;
     std::vector<float> ring_;
@@ -342,6 +354,12 @@ public:
     uint64_t starts_unrecorded() const { return starts_unrecorded_; }
     // Tests: a lower cap than kMaxStartRecords.
     void set_start_record_cap(size_t n) { start_record_cap_ = std::min(n, kMaxStartRecords); }
+    // Tests: hooks to deterministically exercise worker handoff and mem_worker_ start failures.
+    void set_streamer_scan_hook(std::function<void()> hook) {
+        std::lock_guard<std::mutex> lock(test_hook_mutex_);
+        streamer_scan_hook_ = std::move(hook);
+    }
+    void set_fail_mem_worker_starts(int count) { fail_mem_worker_starts_.store(count); }
 
     // --- Mixer thread -----------------------------------------------------------------------
     // Mixes `frames` stereo frames (interleaved float) into out, in whole DSP blocks (the rest
@@ -375,8 +393,8 @@ private:
     void mem_worker_main();
     bool ensure_mem_worker();
     void loader_main();
-    // Opens a stream on the streamer; with `from_memory` false if it stopped short of the file (Stream::open).
-    bool open_on_streamer(Stream& s, bool from_memory);
+    // Opens a stream on the owning worker; with `from_memory` false if it stopped short of the file (Stream::open).
+    bool open_on_worker(Stream& s, bool from_memory, OpenTimes::Opener opener);
     size_t prefill() const { return size_t(config_.block) * 4; }  // the frames an open decodes
     size_t capacity_for(const ClipAudio& clip) const;
     bool main_alive(const Source& s) const;  // the main voice was started and hasn't ended
@@ -433,6 +451,10 @@ private:
     uint64_t mem_epoch_ = 0;  // bumped under streams_mutex_ whenever in-memory stream work arrives
     platform::NativeThread mem_worker_;
     std::atomic<bool> mem_running_{false};
+    bool mem_start_warned_ = false;  // guarded by mem_start_mutex_
+    std::atomic<int> fail_mem_worker_starts_{0};
+    std::mutex test_hook_mutex_;
+    std::function<void()> streamer_scan_hook_;
     std::atomic<bool> quit_{false};
     // Loader.
     std::mutex load_mutex_;

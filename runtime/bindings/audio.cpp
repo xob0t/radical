@@ -76,6 +76,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::PlayOneShotHelper_Injected(System.IntPtr
     auto* c = object_cast<AudioClip>(clip);
     audio::Mixer* m = audio::mixer();
     if (!s || !c || !m) return;
+    volume_scale = std::isfinite(volume_scale) ? std::max(0.0f, volume_scale) : 0.0f;
     note_play("PlayOneShot", s, c, volume_scale);
     m->play_one_shot(s->source, audio::clip_audio(c), volume_scale);
 }

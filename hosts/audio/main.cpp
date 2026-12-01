@@ -434,8 +434,9 @@ float s16(int v) { return float(v) / 32768.0f; }
 
 // --- Hardening tests (review fixes) --------------------------------------------------------------
 
-// A synthetic FSB5 bank (version 1 unless `version0`), PCM16, one sound.
+// A synthetic FSB5 bank (version 1 unless `version0`), PCM16 (or PCM8), one sound.
 struct BankSpec {
+    Codec codec = Codec::PCM16;
     int channels = 2;
     int rate_index = 8;  // 44100
     int samples = 1000;
@@ -452,7 +453,8 @@ std::vector<uint8_t> make_bank(const BankSpec& b, std::vector<int16_t>* pcm_out 
         for (int i = 0; i < 4; i++) v.push_back(uint8_t(x >> (8 * i)));
     };
     const int file_ch = b.channel_chunk >= 0 ? b.channel_chunk : b.channels;
-    std::vector<int16_t> pcm(size_t(b.samples) * size_t(std::max(1, file_ch)));
+    const size_t nsamples = size_t(b.samples) * size_t(std::max(1, file_ch));
+    std::vector<int16_t> pcm(nsamples);
     for (size_t i = 0; i < pcm.size(); i++) pcm[i] = int16_t(int(i % 20000) + 1);
     std::vector<uint8_t> sh;
     const int chmode = b.channels == 1 ? 0 : b.channels == 2 ? 1 : b.channels == 6 ? 2 : 3;
@@ -466,15 +468,20 @@ std::vector<uint8_t> make_bank(const BankSpec& b, std::vector<int16_t>* pcm_out 
         sh.push_back(uint8_t(b.channel_chunk));
         while (sh.size() % 4) sh.push_back(0);
     }
-    std::vector<uint8_t> data(b.offset + pcm.size() * 2);
-    std::memcpy(data.data() + b.offset, pcm.data(), pcm.size() * 2);
+    const size_t bps = b.codec == Codec::PCM8 ? 1 : 2;
+    std::vector<uint8_t> data(b.offset + nsamples * bps);
+    if (b.codec == Codec::PCM8) {
+        for (size_t i = 0; i < nsamples; i++) data[b.offset + i] = uint8_t(int8_t((i % 100) + 1));
+    } else {
+        std::memcpy(data.data() + b.offset, pcm.data(), pcm.size() * 2);
+    }
     std::vector<uint8_t> bank = {'F', 'S', 'B', '5'};
     put32(bank, b.version0 ? 0 : 1);
     put32(bank, 1);
     put32(bank, uint32_t(b.sample_headers >= 0 ? b.sample_headers : int64_t(sh.size())));
     put32(bank, 0);
     put32(bank, uint32_t(b.declared_data >= 0 ? b.declared_data : int64_t(data.size())));
-    put32(bank, 2);  // PCM16
+    put32(bank, uint32_t(b.codec));
     bank.resize(b.version0 ? 0x40 : 0x3c, 0);
     bank.insert(bank.end(), sh.begin(), sh.end());
     bank.insert(bank.end(), data.begin(), data.end());
@@ -1194,7 +1201,8 @@ void prime_tests() {
     // A streaming clip of `bytes`, deferred as the engine makes it: its bank is opened when it is read.
     auto deferred = [](const char* name, std::shared_ptr<Bytes> bytes, int64_t samples) {
         return ClipAudio::deferred(name, LoadType::Streaming, 2, 44100, samples,
-                                   [bytes](std::string*, double*) -> std::shared_ptr<Bytes> { return bytes; });
+                                   [bytes](std::string*, double*) -> std::shared_ptr<Bytes> { return bytes; },
+                                   Codec::PCM16);
     };
     {
         // A prime keeps what a stream's first part needs (4096 frames of PCM16 stereo: 16 KiB), within the primes'
@@ -1810,7 +1818,8 @@ void audio_review_fixes_tests() {
             for (int i = 0; i < 5; i++) {
                 auto b = std::make_shared<LoggedBytes>(bank);
                 auto c = ClipAudio::deferred("p", LoadType::Streaming, 2, 44100, spec.samples,
-                                             [b](std::string*, double*) -> std::shared_ptr<Bytes> { return b; });
+                                             [b](std::string*, double*) -> std::shared_ptr<Bytes> { return b; },
+                                             Codec::PCM16);
                 ClipAudio::ReadTimes t;
                 c->read(&t, nullptr, 4096);
                 reads_count += !b->reads.empty();
@@ -2444,7 +2453,8 @@ void audio_review_fixes_tests() {
         const std::vector<uint8_t> bank1 = make_bank(s1);
         auto mk = [](const char* name, int ch, int samples, std::shared_ptr<LoggedBytes> b) {
             return ClipAudio::deferred(name, LoadType::Streaming, ch, 44100, samples,
-                                       [b](std::string*, double*) -> std::shared_ptr<Bytes> { return b; });
+                                       [b](std::string*, double*) -> std::shared_ptr<Bytes> { return b; },
+                                       Codec::PCM16);
         };
         auto b8a = std::make_shared<LoggedBytes>(bank8);
         auto b8b = std::make_shared<LoggedBytes>(bank8);
@@ -2479,6 +2489,336 @@ void audio_review_fixes_tests() {
               "(2000 B, primed=%d) still prime; repeat 8-ch (%d) and repeat stereo (%d) skip without reading",
               int(c2a->primed()), int(c2s->primed()), int(c1->primed()), int(b8b->reads.empty()), int(b2c->reads.empty()));
         ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+    }
+
+    // --- Round 3 review fixes (PR #46) -------------------------------------------------------------------
+    std::printf("PR #46 round-3 review fixes:\n");
+    // F1a. Starting mem_worker_ while streamer_ is actively cycling streaming clips (paused right before
+    // streams_mutex_, where 1cfb55a already loaded mem_running_ == false): no Stream may ever be touched
+    // by both streamer_ and mem_worker_, and OpenTimes::opener names the real opener.
+    {
+        BankSpec fspec;
+        fspec.samples = 44100;
+        const std::vector<uint8_t> fbank = make_bank(fspec);
+        const std::vector<uint8_t> vbank = make_vorbis_quiet_then_loud(44100, 6000);
+        std::string err;
+        ClipAudio::set_read_ahead(4096, 8 << 20);
+        auto fclip = ClipAudio::load("stream-cycle", std::make_shared<LoggedBytes>(fbank), LoadType::Streaming, &err);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+        auto vclip = ClipAudio::load("mem-vorbis", std::make_shared<MemoryBytes>(vbank), LoadType::CompressedInMemory, &err);
+        RtRig rig(44100);
+        std::atomic<int> streamer_opens{0}, mem_opens{0}, wrong_opener{0};
+        rig.mixer.set_open_hook([&](const OpenTimes& o) {
+            if (o.clip_read) return;
+            if (o.clip == fclip.get()) {
+                if (o.opener == OpenTimes::Opener::Streamer) streamer_opens++;
+                else wrong_opener++;
+            } else if (o.clip == vclip.get()) {
+                if (o.opener == OpenTimes::Opener::MemWorker) mem_opens++;
+                else wrong_opener++;
+            }
+        });
+        Source fs;
+        fs.clip = fclip;
+        fs.loop = true;
+        rig.mixer.play(fs);
+        wait_for([&] { return fs.stream && fs.stream->opened(); });
+        rig.run(4096, 2);  // streamer_ is actively cycling streaming clips, mem_worker_ not started yet
+        std::mutex hook_mu;
+        std::condition_variable hook_cv;
+        bool armed = true, paused = false, release = false;
+        rig.mixer.set_streamer_scan_hook([&] {
+            std::unique_lock<std::mutex> lock(hook_mu);
+            if (!armed) return;
+            armed = false;
+            paused = true;
+            hook_cv.notify_all();
+            hook_cv.wait(lock, [&] { return release; });
+        });
+        // Wait for streamer_ to enter its scan and pause before streams_mutex_.
+        for (int i = 0; i < 40; i++) {
+            {
+                std::lock_guard<std::mutex> lock(hook_mu);
+                if (paused) break;
+            }
+            rig.run(1024, 2);
+        }
+        // Play in-memory Vorbis clips (calls ensure_mem_worker() and starts mem_worker_ while streamer_
+        // is paused at the scan boundary), then wake streamer_ immediately via condition variable.
+        constexpr int kMemStreams = 24;
+        std::vector<Source> vs(kMemStreams);
+        for (int i = 0; i < kMemStreams; i++) {
+            vs[size_t(i)].clip = vclip;
+            vs[size_t(i)].loop = true;
+            rig.mixer.play(vs[size_t(i)]);
+            if (i == 0) {
+                std::lock_guard<std::mutex> lock(hook_mu);
+                release = true;
+                hook_cv.notify_all();
+            }
+        }
+        rig.mixer.set_streamer_scan_hook(nullptr);
+        wait_for([&] {
+            for (const Source& s : vs)
+                if (!s.stream || !s.stream->opened()) return false;
+            return true;
+        });
+        rig.run(24 * 1024, 2);
+        int dual_worker = 0, wrong_worker = 0;
+        for (const Source& s : vs) {
+            const uint8_t m = s.stream ? s.stream->worker_mask() : 0;
+            if (m == 3) dual_worker++;
+            if (m != 2) wrong_worker++;
+        }
+        const uint8_t fmask = fs.stream ? fs.stream->worker_mask() : 0;
+        check(paused && fmask == 1 && dual_worker == 0 && wrong_worker == 0 && streamer_opens == 1 &&
+                  mem_opens == kMemStreams && wrong_opener == 0,
+              "F1a: ensure_mem_worker() while streamer cycles streaming clips: 0 streams touched by both workers "
+              "(dual=%d, wrong=%d, file_mask=%u, opens=%d/%d, wrong_opener=%d)",
+              dual_worker, wrong_worker, unsigned(fmask), streamer_opens.load(), mem_opens.load(), wrong_opener.load());
+    }
+    // F1b. If mem_worker_ fails to start for an in-memory clip, that stream stays on streamer_ forever even
+    // after a later retry starts mem_worker_ for new in-memory clips.
+    {
+        const std::vector<uint8_t> vbank = make_vorbis_quiet_then_loud(44100, 6000);
+        std::string err;
+        auto vclip = ClipAudio::load("mem-retry", std::make_shared<MemoryBytes>(vbank), LoadType::CompressedInMemory, &err);
+        RtRig rig(44100);
+        std::atomic<int> s_opens{0}, m_opens{0};
+        rig.mixer.set_open_hook([&](const OpenTimes& o) {
+            if (o.clip_read) return;
+            if (o.opener == OpenTimes::Opener::Streamer) s_opens++;
+            else if (o.opener == OpenTimes::Opener::MemWorker) m_opens++;
+        });
+        rig.mixer.set_fail_mem_worker_starts(1);
+        Source s1, s2;
+        s1.clip = vclip;
+        s1.loop = true;
+        rig.mixer.play(s1);  // mem_worker_ start fails -> s1 owned by streamer_
+        wait_for([&] { return s1.stream && s1.stream->opened(); });
+        rig.run(8 * 1024, 2);
+        s2.clip = vclip;
+        s2.loop = true;
+        rig.mixer.play(s2);  // retry succeeds -> mem_worker_ starts, owns s2 only
+        wait_for([&] { return s2.stream && s2.stream->opened(); });
+        rig.run(24 * 1024, 2);
+        const uint8_t m1 = s1.stream ? s1.stream->worker_mask() : 0;
+        const uint8_t m2 = s2.stream ? s2.stream->worker_mask() : 0;
+        check(m1 == 1 && m2 == 2 && s_opens == 1 && m_opens == 1 && rig.mixer.stats().underruns.load() == 0,
+              "F1b: failed mem_worker_ start keeps s1 on streamer_ (mask=%u, s_opens=%d) after retry puts s2 on "
+              "mem_worker_ (mask=%u, m_opens=%d), %llu underruns",
+              unsigned(m1), s_opens.load(), unsigned(m2), m_opens.load(),
+              (unsigned long long)rig.mixer.stats().underruns.load());
+    }
+    // F1c. Deferred CompressedInMemory Vorbis clip (loaded asynchronously by loader_main) is owned solely by
+    // mem_worker_ from creation through opening and refills.
+    {
+        const std::vector<uint8_t> vbank = make_vorbis_quiet_then_loud(44100, 6000);
+        auto bytes = std::make_shared<LoggedBytes>(vbank);
+        auto vclip = ClipAudio::deferred("deferred-mem-vorbis", LoadType::CompressedInMemory, 2, 44100, 44100,
+                                         [bytes](std::string*, double*) -> std::shared_ptr<Bytes> { return bytes; },
+                                         Codec::Vorbis);
+        RtRig rig(44100);
+        std::atomic<int> mem_opens{0}, other_opens{0};
+        rig.mixer.set_open_hook([&](const OpenTimes& o) {
+            if (o.clip_read) return;
+            if (o.opener == OpenTimes::Opener::MemWorker) mem_opens++;
+            else other_opens++;
+        });
+        Source s;
+        s.clip = vclip;
+        s.loop = true;
+        rig.mixer.play(s);
+        wait_for([&] { return s.stream && s.stream->opened(); });
+        rig.run(16 * 1024, 2);
+        const uint8_t m = s.stream ? s.stream->worker_mask() : 0;
+        check(vclip->ready() && vclip->in_memory() && m == 2 && mem_opens == 1 && other_opens == 0,
+              "F1c: deferred CompressedInMemory Vorbis owned solely by mem_worker_ (mask=%u, mem_opens=%d, other=%d)",
+              unsigned(m), mem_opens.load(), other_opens.load());
+    }
+    // F2. Mixed-codec prime test: a stereo PCM16 miss must not skip stereo PCM8, stereo Vorbis, or unknown-codec
+    // clips that fit in the remaining prime budget, and a high-bitrate Vorbis miss must not skip a lower-bitrate
+    // Vorbis clip that fits; same-width PCM16 still skips, and room <= 0 skips all codecs after a miss.
+    {
+        BankSpec s16;
+        s16.codec = Codec::PCM16;
+        s16.channels = 2;
+        s16.samples = 8000;
+        const std::vector<uint8_t> bank16 = make_bank(s16);
+
+        BankSpec s8;
+        s8.codec = Codec::PCM8;
+        s8.channels = 2;
+        s8.samples = 8000;
+        const std::vector<uint8_t> bank8 = make_bank(s8);
+
+        // Low-bitrate quiet Vorbis (mean ~0.2 B/frame -> prime keep ~5 KiB) vs high-bitrate loud Vorbis (keep ~24 KiB).
+        int64_t vq_samples = 0, vl_samples = 0;
+        const std::vector<uint8_t> vbank_quiet = make_vorbis_bank(80000, 0, &vq_samples);
+        const std::vector<uint8_t> vbank_loud = make_vorbis_bank(80000, 80000, &vl_samples);
+
+        auto mk = [](const char* name, int ch, int64_t samples, std::shared_ptr<LoggedBytes> b, Codec c) {
+            return ClipAudio::deferred(name, LoadType::Streaming, ch, 44100, samples,
+                                       [b](std::string*, double*) -> std::shared_ptr<Bytes> { return b; }, c);
+        };
+
+        // Part A: Stereo PCM16 misses with 8 KiB left -> stereo PCM8 (8 KiB) fits and primes!
+        // Repeat stereo PCM16 still skips without reading disk.
+        {
+            ClipAudio::set_read_ahead(32 * 1024, 64 * 1024, 24 * 1024);
+            auto b16a = std::make_shared<LoggedBytes>(bank16);
+            auto b16b = std::make_shared<LoggedBytes>(bank16);
+            auto b16c = std::make_shared<LoggedBytes>(bank16);
+            auto b8 = std::make_shared<LoggedBytes>(bank8);
+            auto c16a = mk("p16a", 2, 8000, b16a, Codec::PCM16);
+            auto c16b = mk("p16b", 2, 8000, b16b, Codec::PCM16);
+            auto c16c = mk("p16c", 2, 8000, b16c, Codec::PCM16);
+            auto c8 = mk("p8", 2, 8000, b8, Codec::PCM8);
+            ClipAudio::ReadTimes t16a, t16b, t16c, t8;
+            c16a->read(&t16a, nullptr, 4096);  // 16 KiB <= 24 KiB: primes (8 KiB left)
+            c16b->read(&t16b, nullptr, 4096);  // 16 KiB > 8 KiB: reads and misses
+            c16c->read(&t16c, nullptr, 4096);  // repeat stereo PCM16: skips without reading
+            c8->read(&t8, nullptr, 4096);      // stereo PCM8 (8 KiB <= 8 KiB): MUST prime!
+            check(c16a->primed() && t16b.no_room && t16b.read && t16c.no_room && !t16c.read && b16c->reads.empty() &&
+                      c8->primed() && c8->read_ahead_bytes() == 8192 && !t8.no_room,
+                  "F2a: after stereo PCM16 miss (8 KiB left), stereo PCM8 primes (%llu B) while repeat PCM16 skips (%d)",
+                  (unsigned long long)c8->read_ahead_bytes(), int(b16c->reads.empty()));
+        }
+        // Part B: Stereo PCM16 misses with 8 KiB left -> high-bitrate Vorbis (~11 KiB) misses, low-bitrate Vorbis
+        // (~5 KiB) primes, and unknown-codec (Codec::None) PCM8 (2000 B) still primes while room > 0.
+        {
+            ClipAudio::set_read_ahead(32 * 1024, 64 * 1024, 24 * 1024);
+            auto b16a = std::make_shared<LoggedBytes>(bank16);
+            auto b16b = std::make_shared<LoggedBytes>(bank16);
+            auto bvl = std::make_shared<LoggedBytes>(vbank_loud);
+            auto bvq = std::make_shared<LoggedBytes>(vbank_quiet);
+            BankSpec s8s;
+            s8s.codec = Codec::PCM8;
+            s8s.channels = 2;
+            s8s.samples = 1000;  // 2000 bytes
+            auto b8u = std::make_shared<LoggedBytes>(make_bank(s8s));
+            auto c16a = mk("p16a", 2, 8000, b16a, Codec::PCM16);
+            auto c16b = mk("p16b", 2, 8000, b16b, Codec::PCM16);
+            auto cvl = mk("vloud", 2, vl_samples, bvl, Codec::Vorbis);
+            auto cvq = mk("vquiet", 2, vq_samples, bvq, Codec::Vorbis);
+            auto cunk = mk("unk-pcm8", 2, 1000, b8u, Codec::None);
+            ClipAudio::ReadTimes t16a, t16b, tvl, tvq, tunk;
+            c16a->read(&t16a, nullptr, 4096);  // 16 KiB <= 28 KiB: primes (12 KiB left)
+            c16b->read(&t16b, nullptr, 4096);  // 16 KiB > 12 KiB: misses
+            cvl->read(&tvl, nullptr, 4096);    // loud Vorbis (~24 KiB > 12 KiB): reads and misses
+            cvq->read(&tvq, nullptr, 4096);    // quiet Vorbis (~5 KiB <= 12 KiB): MUST prime!
+            cunk->read(&tunk, nullptr, 4096);  // unknown codec (2000 B <= remaining ~7 KiB): MUST prime!
+            check(c16a->primed() && t16b.no_room && tvl.no_room && tvl.read && cvq->primed() &&
+                      cvq->read_ahead_bytes() > 0 && cunk->primed() && cunk->read_ahead_bytes() == 2000,
+                  "F2b: after stereo PCM16 and loud Vorbis misses, quiet Vorbis (%llu B) and unknown-codec PCM8 "
+                  "(%llu B) still prime",
+                  (unsigned long long)cvq->read_ahead_bytes(), (unsigned long long)cunk->read_ahead_bytes());
+        }
+        // Part C: When prime budget has 0 bytes left, a Vorbis clip skips without reading after a miss.
+        {
+            ClipAudio::set_read_ahead(32 * 1024, 64 * 1024, 16 * 1024);
+            auto b16a = std::make_shared<LoggedBytes>(bank16);
+            auto b16b = std::make_shared<LoggedBytes>(bank16);
+            auto bvq = std::make_shared<LoggedBytes>(vbank_quiet);
+            auto c16a = mk("p16a", 2, 8000, b16a, Codec::PCM16);
+            auto c16b = mk("p16b", 2, 8000, b16b, Codec::PCM16);
+            auto cvq = mk("vquiet", 2, vq_samples, bvq, Codec::Vorbis);
+            ClipAudio::ReadTimes t16a, t16b, tvq;
+            c16a->read(&t16a, nullptr, 4096);  // fills all 16 KiB -> room == 0
+            c16b->read(&t16b, nullptr, 4096);  // misses -> any_miss = true
+            cvq->read(&tvq, nullptr, 4096);    // room == 0 -> skips without reading disk
+            check(c16a->primed() && t16b.no_room && tvq.no_room && !tvq.read && bvq->reads.empty(),
+                  "F2c: with 0 bytes of prime room left, Vorbis skips without reading after a miss (reads=%llu)",
+                  (unsigned long long)bvq->reads.size());
+        }
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+    }
+    // F3. NaN/Inf/negative volume_scale in PlayOneShot and NaN volume/pan in voice_better must preserve
+    // strict weak ordering in std::sort and admit_voice without UB or NaN samples in output.
+    {
+        Rig rig(44100, 4, 12);
+        auto c = ramp_clip("nan-test", 10000, 44100, 10);
+        Source oneshot_src;
+        // Mix NaN, +Inf, -Inf, negative one-shots with valid voices and direct NaN Source fields.
+        for (int i = 0; i < 16; i++) {
+            const float bad_scale = (i % 4 == 0) ? NAN : (i % 4 == 1) ? INFINITY : (i % 4 == 2) ? -INFINITY : -0.5f;
+            rig.mixer.play_one_shot(oneshot_src, c, bad_scale);
+        }
+        std::vector<Source> nan_srcs(4);
+        for (int i = 0; i < 4; i++) {
+            nan_srcs[size_t(i)].clip = c;
+            nan_srcs[size_t(i)].volume = (i % 2 == 0) ? NAN : 1.0f;
+            nan_srcs[size_t(i)].pan = (i % 2 == 1) ? NAN : 0.0f;
+            rig.mixer.play(nan_srcs[size_t(i)]);
+        }
+        std::vector<Source> good(4);
+        for (Source& s : good) {
+            s.clip = c;
+            s.volume = 0.5f;
+            rig.mixer.play(s);
+        }
+        rig.run(2048);
+        bool all_finite = true;
+        for (float x : rig.out) all_finite &= std::isfinite(x);
+        // The 4 good voices at volume 0.5 (audibility 0.5) plus 2 pan=NAN/vol=1.0 voices (audibility 1.0 -> pan treated as 0)
+        // or the 4 loudest voices win; importantly no crash, all outputs finite, and valid voices play cleanly.
+        bool good_alive = true;
+        for (const Source& s : good) good_alive &= rig.mixer.is_playing(s);
+        // Also test a pure NaN-volume_scale vs valid-voices scenario where good voices get all 4 real slots.
+        Rig rig2(44100, 4, 8);
+        Source os2;
+        for (int i = 0; i < 20; i++) rig2.mixer.play_one_shot(os2, c, NAN);
+        std::vector<Source> g2(4);
+        for (Source& s : g2) {
+            s.clip = c;
+            s.volume = 0.25f;
+            rig2.mixer.play(s);
+        }
+        rig2.run(1024);
+        bool all_finite2 = true;
+        for (float x : rig2.out) all_finite2 &= std::isfinite(x);
+        const bool exact_sum = std::fabs(rig2.l(100) - s16(111)) < 1e-5f;  // 4 * 0.25 * clip[100]
+        check(all_finite && good_alive && all_finite2 && exact_sum,
+              "F3: NaN/Inf/neg PlayOneShot & NaN voice params preserve strict weak ordering, finite mix, and valid voices win "
+              "(finite=%d/%d, exact=%d)", int(all_finite), int(all_finite2), int(exact_sum));
+    }
+    // F4. An orphaned Stream from Command::SetStream (when no live voice matches in apply()) must be marked
+    // released so workers never open or fill it.
+    {
+        BankSpec spec;
+        spec.samples = 10000;
+        auto gated = std::make_shared<GatedBytes>(make_bank(spec));
+        auto dclip = ClipAudio::deferred("orphan-seek", LoadType::Streaming, 2, 44100, spec.samples,
+                                         [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; },
+                                         Codec::PCM16);
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.real_voices = 1;
+        cfg.virtual_voices = 1;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+        Source low, high;
+        low.clip = dclip;
+        low.priority = 200;
+        high.clip = dclip;
+        high.priority = 0;
+        // Queue Play(low), Play(high) (which will steal low on apply()), then SetStream(low) in the same batch.
+        m.play(low);
+        m.play(high);
+        m.set_position(low, 500);
+        std::shared_ptr<Stream> orphan = low.stream;
+        std::vector<float> buf(1024 * 2);
+        m.render(buf.data(), 1024);
+        const bool marked_released = orphan && orphan->released.load();
+        gated->open_all = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const bool never_opened = orphan && !orphan->opened();
+        m.stop(high);
+        m.render(buf.data(), 1024);
+        m.collect();
+        check(marked_released && never_opened,
+              "F4: orphaned Stream from unmatched Command::SetStream is marked released (%d) and never opened (%d)",
+              int(marked_released), int(never_opened));
     }
 }
 

@@ -276,12 +276,16 @@ void start() {
                               o.ok ? codec_name(c->codec()) : "unreadable", c->channels(), c->rate(),
                               (unsigned long long)c->read_ahead_bytes(), o.decoder_seconds * 1000,
                               o.file_seconds * 1000, o.ok ? "" : "; it failed");
-            else
+            else {
+                const char* opener_name = o.opener == OpenTimes::Opener::MemWorker ? "in-memory worker"
+                                          : o.opener == OpenTimes::Opener::Streamer ? "streamer"
+                                                                                    : "main";
                 std::snprintf(line, sizeof line, "trace: frame %d opens '%s' at clip frame %lld on the %s thread: decoder "
                               "%.2f ms, first %u frames %.2f ms; of it the file %.2f ms%s", frame,
-                              c ? c->name().c_str() : "?", (long long)o.frame, o.worker ? "streamer" : "main",
+                              c ? c->name().c_str() : "?", (long long)o.frame, opener_name,
                               o.decoder_seconds * 1000, unsigned(o.frames), o.fill_seconds * 1000,
                               o.file_seconds * 1000, o.ok ? "" : "; it failed");
+            }
             if (!o.worker) {
                 RLOG("audio", "%s", line);
                 return;
@@ -388,6 +392,16 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
     const LoadType load_type = LoadType(clip->load_type);
     const std::string path = resource_path(clip->resource.path);
     const uint64_t offset = clip->resource.offset, size = clip->resource.size;
+    // Map Unity's AudioCompressionFormat + bits_per_sample when known (0 = PCM, 1 = Vorbis).
+    Codec declared_codec = Codec::None;
+    if (clip->compression_format == 0) {
+        if (clip->bits_per_sample == 8) declared_codec = Codec::PCM8;
+        else if (clip->bits_per_sample == 16) declared_codec = Codec::PCM16;
+        else if (clip->bits_per_sample == 24) declared_codec = Codec::PCM24;
+        else if (clip->bits_per_sample == 32) declared_codec = Codec::PCM32;
+    } else if (clip->compression_format == 1) {
+        declared_codec = Codec::Vorbis;
+    }
     // Nothing is read here: the bank is opened and read where the clip is read (ClipAudio::read).
     audio = ClipAudio::deferred(
         clip->name, load_type, clip->channels, clip->frequency,
@@ -401,7 +415,8 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
                 return nullptr;
             }
             return std::make_shared<FileBytes>(file, offset, size);
-        });
+        },
+        declared_codec);
     // Where Unity reads a clip's data: a streaming clip's (its header and the start of its sound) and one that
     // loads in the background off the main thread, before their first sound: the mixer's loader reads them when a
     // voice of theirs is opened (or ahead: clip_loaded). Any other clip loads on the main thread at its first use,
