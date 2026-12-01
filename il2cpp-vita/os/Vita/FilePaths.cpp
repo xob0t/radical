@@ -133,7 +133,12 @@ int __wrap_lstat(const char* path, struct stat* st) {
 }
 
 int __wrap_chmod(const char* path, mode_t mode) { return __real_chmod(device_path(path), mode); }
-int __wrap_unlink(const char* path) { return __real_unlink(device_path(path)); }
+int __wrap_unlink(const char* path) {
+    SceFsOps ops;
+    return radical_vita::replace_unlink(
+        replace_state(), ops, path, [](const char* p) { return __real_unlink(p); },
+        radical_gc_world_stopped() != 0);
+}
 int __wrap_utime(const char* path, const struct utimbuf* times) { return __real_utime(device_path(path), times); }
 int __wrap_utimes(const char* path, const struct timeval times[2]) { return __real_utimes(device_path(path), times); }
 int __wrap_access(const char* path, int mode) { return __real_access(device_path(path), mode); }

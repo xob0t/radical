@@ -119,14 +119,21 @@ static unsigned long radical_threads_suspended;
 static unsigned long long radical_stop_us_total, radical_stop_us_max;
 static unsigned long long radical_world_us_total, radical_world_us_max;
 static SceUInt64 radical_world_t0;
-/* Non-zero while mutator threads are suspended by GC_stop_world() until GC_start_world() resumes them.
- * Used by os/Vita/FilePaths.cpp so a GC profiler callback cannot deadlock on a mutex held by a
- * suspended mutator. */
-static volatile int radical_world_stopped;
+/* Tracks the collecting thread's SceUID while mutators are suspended (vita_world_stop.h).
+ * Set after radical_stop_all() succeeds and cleared BEFORE radical_resume_all(), so only
+ * the collecting thread itself (e.g. a GC profiler callback) takes the try_lock fallback
+ * in os/Vita/FilePaths.cpp; native threads and resumed mutators wait on state.mu normally. */
+#include "vita_world_stop.h"
+static RadicalWorldStop radical_world_stop = RADICAL_WORLD_STOP_INIT;
+
+static int radical_get_tid(void)
+{
+    return (int)sceKernelGetThreadId();
+}
 
 int radical_gc_world_stopped(void)
 {
-    return __atomic_load_n(&radical_world_stopped, __ATOMIC_ACQUIRE);
+    return radical_world_stop_is_stopper(&radical_world_stop, radical_get_tid);
 }
 
 SceUID __real_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, int initPriority, int stackSize,
@@ -541,7 +548,7 @@ GC_INNER void GC_stop_world(void)
         ok = radical_stop_all(&suspended);
         GC_release_dirty_lock();
         if (ok) {
-            __atomic_store_n(&radical_world_stopped, 1, __ATOMIC_RELEASE);
+            radical_world_stop_enter(&radical_world_stop, (int)sceKernelGetThreadId());
             if (radical_prof_open) {
                 radical_prof_t = attempt_t0;
                 radical_prof_lap(&radical_prof_rec->suspend_us);
@@ -589,8 +596,8 @@ GC_INNER void GC_start_world(void)
 {
     GC_ASSERT(I_HOLD_LOCK());
     radical_prof_end_mark();
+    radical_world_stop_leave(&radical_world_stop);
     radical_resume_all();
-    __atomic_store_n(&radical_world_stopped, 0, __ATOMIC_RELEASE);
     if (radical_prof_open) {
         radical_prof_lap(&radical_prof_rec->resume_us);
         radical_prof_close();
@@ -673,18 +680,36 @@ GC_API int GC_CALL GC_get_stack_base(struct GC_stack_base *sb)
 }
 
 /* Test hooks (VitaTest.cs): exercise a reused FINISHED GC_Thread_Rep with stale non-zero stack bounds
- * during the gap between __real_GC_register_my_thread and radical_record_stack. */
-int radical_gc_enter_reused_rep_gap(void)
+ * (uid_only == 0) or a UID-only mismatch whose cached bounds still cover sp (uid_only != 0) during
+ * the gap between __real_GC_register_my_thread and radical_record_stack. GC_dont_gc is raised across
+ * the brief FINISHED transition so a concurrent collection cannot skip this thread's stack roots
+ * before __real_GC_register_my_thread clears FINISHED. */
+int radical_gc_enter_reused_rep_gap(int uid_only)
 {
     struct GC_stack_base sb;
     GC_thread me;
     word *w;
     unsigned char old_flags;
+    word poison_lo = (word)0x1000u;
+    word poison_hi = (word)0x2000u;
+    word poison_uid = (word)0x7FFFFFFFu;
     int r;
     DCL_LOCK_STATE;
 
     if (GC_get_stack_base(&sb) != GC_SUCCESS)
         return 0;
+    if (uid_only) {
+        SceUID self = sceKernelGetThreadId();
+        word real_lo = 0, real_hi = 0;
+        if (radical_thread_stack(self, &real_lo, &real_hi) < 0)
+            return 0;
+        /* Keep sp inside [poison_lo, poison_hi] so only RADICAL_STACK_UID_SLOT != uid triggers refresh. */
+        poison_lo = ((word)&sb > real_lo + 16) ? (real_lo + 16) : real_lo;
+        poison_hi = real_hi;
+        poison_uid = (word)self ^ (word)0x12345u;
+        if (poison_uid == (word)self)
+            poison_uid ^= 1u;
+    }
     LOCK();
     me = GC_lookup_thread(pthread_self());
     if (!me) {
@@ -693,15 +718,17 @@ int radical_gc_enter_reused_rep_gap(void)
     }
     old_flags = me->flags;
     w = RADICAL_REG_WORDS(me);
-    w[RADICAL_STACK_LO_SLOT] = (word)0x1000u;
-    w[RADICAL_STACK_HI_SLOT] = (word)0x2000u;
-    w[RADICAL_STACK_UID_SLOT] = (word)0x7FFFFFFFu;
+    w[RADICAL_STACK_LO_SLOT] = poison_lo;
+    w[RADICAL_STACK_HI_SLOT] = poison_hi;
+    w[RADICAL_STACK_UID_SLOT] = poison_uid;
     me->flags = (unsigned char)((me->flags & ~DETACHED) | FINISHED);
+    GC_dont_gc++;
     UNLOCK();
 
     r = __real_GC_register_my_thread(&sb);
 
     LOCK();
+    GC_dont_gc--;
     me = GC_lookup_thread(pthread_self());
     if (r != GC_SUCCESS || !me) {
         if (me) {
@@ -714,9 +741,9 @@ int radical_gc_enter_reused_rep_gap(void)
     w = RADICAL_REG_WORDS(me);
     {
         int stale = (me->flags & FINISHED) == 0 &&
-                    w[RADICAL_STACK_LO_SLOT] == (word)0x1000u &&
-                    w[RADICAL_STACK_HI_SLOT] == (word)0x2000u &&
-                    w[RADICAL_STACK_UID_SLOT] == (word)0x7FFFFFFFu;
+                    w[RADICAL_STACK_LO_SLOT] == poison_lo &&
+                    w[RADICAL_STACK_HI_SLOT] == poison_hi &&
+                    w[RADICAL_STACK_UID_SLOT] == poison_uid;
         if (!stale) {
             me->flags |= DETACHED;
             radical_record_stack(me);

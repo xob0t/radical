@@ -5,6 +5,7 @@
 
 #include "os/Cryptography.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
@@ -24,8 +25,15 @@ namespace os
 
         bool deterministic_rng()
         {
-            const char* e = std::getenv("RADICAL_FIXED_DT");
-            return e && *e && std::strcmp(e, "0") != 0;
+            static std::atomic<int> cached{-1};
+            int v = cached.load(std::memory_order_relaxed);
+            if (v < 0)
+            {
+                const char* e = std::getenv("RADICAL_FIXED_DT");
+                v = (e && *e && std::strcmp(e, "0") != 0) ? 1 : 0;
+                cached.store(v, std::memory_order_relaxed);
+            }
+            return v != 0;
         }
 
         void fill_deterministic_random(unsigned char* data, size_t length)

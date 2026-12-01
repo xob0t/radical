@@ -158,7 +158,7 @@ int64_t rt_bench_native(int32_t kind, int32_t n)
 
 void radical_gc_inject_context_faults(int n);
 unsigned long radical_gc_stop_retries(void);
-int radical_gc_enter_reused_rep_gap(void);
+int radical_gc_enter_reused_rep_gap(int uid_only);
 int radical_gc_finish_reused_rep_gap(void);
 
 /* Test switch: the next n thread-context reads of the GC's stop-the-world fail (gc/vita_platform.inc). */
@@ -173,9 +173,9 @@ int64_t rt_gc_stop_retries(void)
     return (int64_t)radical_gc_stop_retries();
 }
 
-int32_t rt_gc_enter_reused_rep_gap(void)
+int32_t rt_gc_enter_reused_rep_gap(int32_t uid_only)
 {
-    return radical_gc_enter_reused_rep_gap();
+    return radical_gc_enter_reused_rep_gap(uid_only);
 }
 
 int32_t rt_gc_finish_reused_rep_gap(void)
