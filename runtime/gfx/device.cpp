@@ -51,6 +51,7 @@ size_t attrib_format_bytes(AttribFormat f) {
 
 namespace {
 int g_injected_texture_failures = 0;
+int g_injected_buffer_update_failures = 0;
 ReclaimHandler g_reclaim;
 bool g_reclaiming = false;
 }  // namespace
@@ -70,6 +71,14 @@ void inject_texture_failures(int n) { g_injected_texture_failures = n > 0 ? n : 
 bool take_injected_texture_failure() {
     if (g_injected_texture_failures <= 0) return false;
     g_injected_texture_failures--;
+    return true;
+}
+
+void inject_buffer_update_failures(int n) { g_injected_buffer_update_failures = n > 0 ? n : 0; }
+
+bool take_injected_buffer_update_failure() {
+    if (g_injected_buffer_update_failures <= 0) return false;
+    g_injected_buffer_update_failures--;
     return true;
 }
 

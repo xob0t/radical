@@ -24,6 +24,8 @@ double now_seconds() {
 
 void release(std::vector<uint8_t>& v) { std::vector<uint8_t>().swap(v); }
 
+size_t add_sat(size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; }
+
 // LZ4_decompress_safe: the bytes decoded, or -1 if the block is malformed or would decode to more
 // than out_size. It reads nothing past in + in_size and writes nothing past out + out_size.
 long lz4_decode(const uint8_t* in, size_t in_size, uint8_t* out, size_t out_size) {
@@ -200,7 +202,7 @@ void Preloader::drop(int page) {
 void Preloader::give_back(std::vector<uint8_t>&& buf, size_t charge) {
     c_.held -= charge;
     const size_t capacity = buf.capacity();
-    if (!stop_ && capacity > 0 && pool_.size() < kPoolBuffers && c_.held + main_held_ + capacity <= cap_) {
+    if (!stop_ && capacity > 0 && pool_.size() < kPoolBuffers && fits_budget(cap_, c_.held, main_held_, capacity)) {
         pool_.push_back(Pooled{std::move(buf), frame_});  // within the capacity reserved: no allocation
         c_.held += capacity;
         c_.pooled += capacity;
@@ -260,18 +262,32 @@ bool Preloader::room_for(size_t need, size_t extra, uint64_t serial, std::vector
             best = k;
             break;
         }
+    // A pooled buffer is charged already; a new one, and the compressed bytes, aren't. A main-thread
+    // read in progress is charged beside them (begin_main_read).
+    const bool has_exact = best < pool_.size();
+    const uint64_t more = uint64_t(has_exact ? 0 : need) + uint64_t(extra);
+    // Check whether enough can be reclaimed before touching the pool or any prepared page:
+    // room_for runs as the condition-variable wait predicate, so evicting before returning false
+    // would destroy valid pages on every wakeup.
+    if (!fits_budget(cap_, c_.held, main_held_, more)) {
+        uint64_t reclaimable = 0;
+        for (size_t k = 0; k < pool_.size(); k++)
+            if (k != best) reclaimable += pool_[k].buf.capacity();
+        for (int r : ready_) {
+            const Slot& s = slots_[size_t(r)];
+            if (r != claimed_ && s.serial < serial) reclaimable += s.cost;
+        }
+        if (!fits_budget(cap_, uint64_t(c_.held) - reclaimable, main_held_, more)) return false;
+    }
     uint64_t pooled_frame = 0;
-    if (best < pool_.size()) {
+    if (has_exact) {
         reuse = std::move(pool_[best].buf);
         pooled_frame = pool_[best].frame;
         c_.pooled -= reuse.capacity();
         pool_.erase(pool_.begin() + std::ptrdiff_t(best));
         reused = true;
     }
-    // A pooled buffer is charged already; a new one, and the compressed bytes, aren't. A main-thread
-    // read in progress is charged beside them (begin_main_read).
-    const size_t more = (reused ? 0 : need) + extra;
-    while (c_.held + main_held_ + more > cap_) {
+    while (!fits_budget(cap_, c_.held, main_held_, more)) {
         if (!pool_.empty()) {
             c_.held -= pool_.back().buf.capacity();
             c_.pooled -= pool_.back().buf.capacity();
@@ -304,7 +320,7 @@ void Preloader::begin_main_read(size_t bytes) {
     bool yielded = false;
     // The main read comes first: what the preloader holds gives way until both fit the cap, or
     // nothing of the preloader's is left (a main read bigger than the cap goes ahead alone).
-    while (c_.held + main_held_ > cap_) {
+    while (!fits_budget(cap_, c_.held, main_held_)) {
         if (!pool_.empty()) {
             c_.held -= pool_.back().buf.capacity();
             c_.pooled -= pool_.back().buf.capacity();
@@ -332,7 +348,7 @@ void Preloader::begin_main_read(size_t bytes) {
         break;  // only leases are left (none while the main thread reads), or nothing
     }
     if (yielded) c_.main_yields++;
-    c_.peak_with_main = std::max(c_.peak_with_main, c_.held + main_held_);
+    c_.peak_with_main = std::max(c_.peak_with_main, add_sat(c_.held, main_held_));
 }
 
 void Preloader::end_main_read() {
@@ -402,50 +418,86 @@ void Preloader::Gate::leave() const {
     p.io_cv_.notify_all();
 }
 
-bool Preloader::enqueue(int page, uint64_t serial) { return claim(page, serial, false) == Enqueued::Queued; }
+Preloader::Batch::Batch(Preloader& preloader) : p_(preloader), lk_(preloader.mu_) {}
 
-Preloader::Enqueued Preloader::claim(int page, uint64_t serial, bool take_over) {
+Preloader::Batch::~Batch() {
+    const bool notify = notify_;
+    lk_.unlock();
+    if (notify) p_.work_cv_.notify_one();
+}
+
+void Preloader::Batch::pending_pages(std::vector<int>& out, uint64_t min_serial) const {
+    p_.pending_pages_locked(out, min_serial);
+}
+
+bool Preloader::Batch::pending(int page, uint64_t* serial) const { return p_.pending_locked(page, serial); }
+
+Preloader::Enqueued Preloader::Batch::claim(int page, uint64_t serial, bool take_over) {
+    return p_.claim_locked(page, serial, take_over, notify_);
+}
+
+bool Preloader::enqueue(int page, uint64_t serial) { return claim(page, serial, false) != Enqueued::No; }
+
+Preloader::Enqueued Preloader::claim_locked(int page, uint64_t serial, bool take_over, bool& should_notify) {
     if (page < 0 || size_t(page) >= slots_.size()) return Enqueued::No;
     Slot& s = slots_[size_t(page)];
-    if (s.page.texel_bytes() + s.page.packed_bytes() > cap_ || s.page.bytes == 0) return Enqueued::No;
+    if (!fits_budget(cap_, s.page.texel_bytes(), s.page.packed_bytes()) || s.page.bytes == 0) return Enqueued::No;
+    if (stop_ || !started_) return Enqueued::No;
     Enqueued result = Enqueued::Queued;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (stop_ || !started_) return Enqueued::No;
-        if (s.state != State::Idle) {
-            if (!take_over || s.serial >= serial) return Enqueued::No;
-            if (s.state != State::Queued) {
-                // Being read or prepared for an older trigger: it is this one's now, so it is dropped no sooner than this
-                // trigger's own pages (room_for, begin_main_read) and counted in its band (pending_pages).
-                s.serial = serial;
-                c_.adopted++;
-                return Enqueued::Adopted;
-            }
-            // Queued for an older trigger: moved up to this one's place (removed first, so the queue still holds each
-            // page once and never grows).
-            queue_.erase(std::find(queue_.begin(), queue_.end(), page));
-            c_.promoted++;
-            result = Enqueued::Promoted;
-        } else {
-            c_.queued++;
+    if (s.state != State::Idle) {
+        if (working_dropped_locked(page)) {
+            // Cancelled in-flight read: treat it as unowned and adopt it for this trigger whatever its stale
+            // serial or take_over, so the worker publishes the result instead of discarding it.
+            drop_working_ = false;
+            s.serial = serial;
+            c_.adopted++;
+            return Enqueued::Adopted;
         }
-        // Behind its own trigger's and newer ones, ahead of older ones. Each page is in the queue at
-        // most once, so it never outgrows the capacity reserved for every page.
-        auto at = std::find_if(queue_.begin(), queue_.end(), [&](int q) { return slots_[size_t(q)].serial < serial; });
-        queue_.insert(at, page);
-        s.state = State::Queued;
-        s.serial = serial;
+        if (!take_over || s.serial >= serial) return Enqueued::No;
+        if (s.state != State::Queued) {
+            // Being read or prepared for an older trigger: it is this one's now, so it is dropped no sooner than this
+            // trigger's own pages (room_for, begin_main_read) and counted in its band (pending_pages).
+            s.serial = serial;
+            c_.adopted++;
+            return Enqueued::Adopted;
+        }
+        // Queued for an older trigger: moved up to this one's place (removed first, so the queue still holds each
+        // page once and never grows).
+        queue_.erase(std::find(queue_.begin(), queue_.end(), page));
+        c_.promoted++;
+        result = Enqueued::Promoted;
+    } else {
+        c_.queued++;
     }
-    work_cv_.notify_one();
+    // Behind its own trigger's and newer ones, ahead of older ones. Each page is in the queue at
+    // most once, so it never outgrows the capacity reserved for every page.
+    auto at = std::find_if(queue_.begin(), queue_.end(), [&](int q) { return slots_[size_t(q)].serial < serial; });
+    queue_.insert(at, page);
+    s.state = State::Queued;
+    s.serial = serial;
+    should_notify = true;
     return result;
 }
 
-bool Preloader::pending(int page, uint64_t* serial) const {
+Preloader::Enqueued Preloader::claim(int page, uint64_t serial, bool take_over) {
+    Batch b(*this);
+    return b.claim(page, serial, take_over);
+}
+
+bool Preloader::pending_locked(int page, uint64_t* serial) const {
     if (page < 0 || size_t(page) >= slots_.size()) return false;
-    std::lock_guard<std::mutex> lk(mu_);
     const Slot& s = slots_[size_t(page)];
+    if (s.state == State::Idle || working_dropped_locked(page)) {
+        if (serial) *serial = 0;
+        return false;
+    }
     if (serial) *serial = s.serial;
-    return s.state != State::Idle;
+    return true;
+}
+
+bool Preloader::pending(int page, uint64_t* serial) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pending_locked(page, serial);
 }
 
 bool Preloader::idle() const {
@@ -458,14 +510,19 @@ bool Preloader::has_work() const {
     return !queue_.empty() || working_ >= 0 || !ready_.empty() || !pool_.empty();
 }
 
-void Preloader::pending_pages(std::vector<int>& out, uint64_t min_serial) const {
+void Preloader::pending_pages_locked(std::vector<int>& out, uint64_t min_serial) const {
     out.clear();
-    std::lock_guard<std::mutex> lk(mu_);
     for (int r : ready_)
         if (slots_[size_t(r)].serial >= min_serial) out.push_back(r);
-    if (working_ >= 0 && slots_[size_t(working_)].serial >= min_serial) out.push_back(working_);
+    if (working_ >= 0 && !working_dropped_locked(working_) && slots_[size_t(working_)].serial >= min_serial)
+        out.push_back(working_);
     for (int q : queue_)
         if (slots_[size_t(q)].serial >= min_serial) out.push_back(q);
+}
+
+void Preloader::pending_pages(std::vector<int>& out, uint64_t min_serial) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    pending_pages_locked(out, min_serial);
 }
 
 Preloader::Take Preloader::take(int page, Prepared& out, double* waited_seconds) {
@@ -616,7 +673,7 @@ void Preloader::run() {
         size_t charge = reused ? buf.capacity() : need;
         c_.held += (reused ? 0 : need) + extra;
         c_.peak_held = std::max(c_.peak_held, c_.held);
-        c_.peak_with_main = std::max(c_.peak_with_main, c_.held + main_held_);
+        c_.peak_with_main = std::max(c_.peak_with_main, add_sat(c_.held, main_held_));
         const int delay = test_delay_ms_;
         void (*hook)(bool) = test_publish_hook_;
         lk.unlock();
@@ -652,7 +709,7 @@ void Preloader::run() {
             c_.held = c_.held - charge + buf.capacity();
             charge = buf.capacity();
             c_.peak_held = std::max(c_.peak_held, c_.held);
-            c_.peak_with_main = std::max(c_.peak_with_main, c_.held + main_held_);
+            c_.peak_with_main = std::max(c_.peak_with_main, add_sat(c_.held, main_held_));
         }
         const bool keep = !stop_ && (!drop_working_ || claimed_ == page);
         if (!ok) {

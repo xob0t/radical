@@ -2,7 +2,7 @@
 
     python -I tools/recovered/compare.py run  --game <game folder> [--name N] --frames F [--input-script S]
                                               [--shots a,b,..] [--work DIR] [--build <work>/recovered-build/x64]
-                                              [--plugins DIR] [--trace-frames a-b]
+                                              [--schemas DIR] [--plugins DIR] [--trace-frames a-b]
     python -I tools/recovered/compare.py diff [--name N] [--work DIR]
 
 `run` makes two deterministic runs (RADICAL_FIXED_DT=1), hidden and silent, of radical.exe with the user's game
@@ -27,21 +27,22 @@ screenshot or such a frame makes the result inconclusive.
 Steam: the shipped run uses real Steam through Valve's steam_api64.dll. A recovered build normally has Steam taken
 out of the game's code by its game pack's passes, so the two runs part on purpose where the game starts Steam (the
 pack's docs say where). Before running, the tool checks the game's installed <x>_Data/Plugins/x86_64/steam_api64.dll,
-always, and the one in --plugins if given: each must have Authenticode
-status Valid (PowerShell exiting 0) and a signer whose O= attribute is exactly "Valve Corp.". Otherwise it
+always, and the one in --plugins if given: each must be a regular file inside its resolved folder and pass
+`radical.exe --check-steam-api` (WinVerifyTrust, signer O=Valve Corp., through build.py's valve_signed). Otherwise it
 refuses: Radical does no Steam emulation (AGENTS.md), and radical.exe makes the same check itself.
 """
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "coverage"))
+import build  # noqa: E402  (ownership check: radical.exe --check-steam-api and install containment)
 import common  # noqa: E402  (tools/coverage: output folders, child environment)
 
 REPO = HERE.parents[1]
@@ -49,55 +50,42 @@ WORK = REPO / "work"
 DRAW = re.compile(r"^UnityEngine\.(Graphics|GL|Mesh|Material|MaterialPropertyBlock|Texture2D|Texture|RenderTexture|Shader)::")
 
 
-VALVE_ORG = "Valve Corp."
-# PowerShell prints the status, then the signer's subject one attribute per line (X500DistinguishedName.Format
-# with line breaks), so the organization is compared as a whole attribute, not as a substring of the DN.
-SIG_SCRIPT = ("$ErrorActionPreference = 'Stop'; "
-              "$s = Get-AuthenticodeSignature -LiteralPath $env:RADICAL_CHECK_FILE; "
-              "Write-Output ('STATUS=' + $s.Status.ToString()); "
-              "if ($s.SignerCertificate) { Write-Output $s.SignerCertificate.SubjectName.Format($true) }")
-
-
-def parse_signature(returncode, stdout):
-    """(ok, why) from the PowerShell check's exit code and output: ok needs exit 0, STATUS=Valid and an O= attribute
-    exactly equal to Valve's organization."""
-    if returncode != 0:
-        return False, f"signature check failed (PowerShell exit {returncode})"
-    lines = [l.strip() for l in stdout.splitlines() if l.strip()]
-    status = next((l[len("STATUS="):] for l in lines if l.startswith("STATUS=")), None)
-    if status != "Valid":
-        return False, f"Authenticode status {status or 'missing'}"
-    orgs = [l[2:] for l in lines if l.startswith("O=")]
-    if orgs != [VALVE_ORG]:
-        return False, f"valid signature, but the signer's organization is {orgs or 'missing'}, not {VALVE_ORG}"
-    return True, f"valid, signed by O={VALVE_ORG}"
-
-
 def valve_signed(dll):
-    """(ok, why): whether the file carries a valid Authenticode signature by O=Valve Corp."""
-    env = dict(os.environ, RADICAL_CHECK_FILE=str(dll))
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", SIG_SCRIPT], capture_output=True,
-                       text=True, env=env)
-    return parse_signature(r.returncode, r.stdout)
+    """(ok, why): delegates to build.py's `radical.exe --check-steam-api` check."""
+    return build.valve_signed(dll)
 
 
 def plugins_dir(game, given):
     """The plugins folder the runs use, after checking Steam: the game's installed steam_api64.dll must be Valve's,
-    always, and so must the one in --plugins if given. radical.exe makes the same check itself."""
-    data = next(game.glob("*_Data"), None)
-    installed = data / "Plugins" / "x86_64" if data else None
-    if not installed or not (installed / "steam_api64.dll").is_file():
-        sys.exit(f"no steam_api64.dll in {installed}")
-    ok, why = valve_signed(installed / "steam_api64.dll")
+    always, and so must the one in --plugins if given, each resolved as a regular file inside its folder.
+    radical.exe makes the same check itself."""
+    try:
+        root = build.install_root(game)
+        data = next((d for d in sorted(root.glob("*_Data")) if d.is_dir()), None)
+        if not data:
+            raise build.Refused(f"no *_Data folder in {root}")
+        rel = Path(data.name) / "Plugins" / "x86_64" / build.STEAM_API
+        dll = build.install_file(root, rel)
+        if dll.name.lower() != build.STEAM_API:
+            raise build.Refused(f"{root / rel} resolves to {dll}, not a {build.STEAM_API}")
+    except build.Refused as e:
+        sys.exit(f"refusing to run: {e}")
+    ok, why = valve_signed(dll)
     if not ok:
-        sys.exit(f"refusing to run: the game's {installed / 'steam_api64.dll'} is not Valve's ({why}). Radical does no "
+        sys.exit(f"refusing to run: the game's {dll} is not Valve's ({why}). Radical does no "
                  "Steam emulation (AGENTS.md); have it restored (Steam: Verify integrity of game files).")
     if not given:
-        return installed
-    d = Path(given).resolve()
-    if not (d / "steam_api64.dll").is_file():
-        sys.exit(f"--plugins {d} has no steam_api64.dll")
-    ok, why = valve_signed(d / "steam_api64.dll")
+        return dll.parent
+    try:
+        d = Path(given).resolve(strict=True)
+        if not d.is_dir():
+            raise build.Refused(f"{d} is not a folder")
+        pdll = build.install_file(d, build.STEAM_API)
+        if pdll.name.lower() != build.STEAM_API:
+            raise build.Refused(f"{d / build.STEAM_API} resolves to {pdll}, not a {build.STEAM_API}")
+    except (OSError, build.Refused) as e:
+        sys.exit(f"refusing --plugins {given}: {e}")
+    ok, why = valve_signed(pdll)
     if not ok:
         sys.exit(f"refusing --plugins {d}: its steam_api64.dll is not Valve's ({why})")
     return d
@@ -116,8 +104,9 @@ def run_one(kind, out, a, plugins):
     if a.input_script:
         extra["RADICAL_INPUT_SCRIPT"] = Path(a.input_script).resolve()
     env = common.child_env(**extra)
+    schemas = Path(a.schemas).resolve() if getattr(a, "schemas", None) else REPO / "work" / "typetrees"
     cmd = [str(exe), "--game", str(a.game), "--frames", str(int(a.frames)), "--work", str(out),
-           "--schemas", str(REPO / "work" / "typetrees"), "--plugins", str(plugins)]
+           "--schemas", str(schemas), "--plugins", str(plugins)]
     if kind == "recovered":
         build = Path(a.build).resolve()
         cmd += ["--game-assembly", str(build / "GameAssembly.dll"), "--il2cpp-data", str(build / "Data" / "il2cpp_data")]
@@ -290,6 +279,7 @@ def main():
     ap.add_argument("--trace-frames", default="")
     ap.add_argument("--work", help="the work folder: the output goes under it (default: this repo's work/)")
     ap.add_argument("--build", help="the recovered build (default: <work>/recovered-build/x64)")
+    ap.add_argument("--schemas", help="type-tree schemas folder (default: this repo's work/typetrees)")
     ap.add_argument("--plugins")
     ap.add_argument("--game", help="the game install (run only)")
     ap.add_argument("--root", help=argparse.SUPPRESS)  # diff only: a folder of runs elsewhere under work/ (tests)

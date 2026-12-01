@@ -228,6 +228,9 @@ class PackLoad(unittest.TestCase):
     def test_vita(self):
         self.assertIsNone(packs.load(self.write(FULL), self.env).vita)
         data = copy.deepcopy(FULL)
+        data["vita"] = {"title_id": "DEMO00001", "title": "a" * 51, "data": "ux0:radical-data/demo/Data",
+                        "platform": "WindowsPlayer"}
+        self.assertEqual(packs.load(self.write(data, "vita-51"), self.env).vita.title, "a" * 51)
         data["vita"] = {"title_id": "DEMO00001", "title": "Demo (Radical)", "data": "ux0:radical-data/demo/Data",
                         "platform": "WindowsPlayer"}
         v = packs.load(self.write(data, "vita"), self.env).vita
@@ -246,7 +249,12 @@ class PackLoad(unittest.TestCase):
         for key, bad, text in (("title_id", "demo00001", "title_id"), ("title_id", "DEMO0001", "title_id"),
                                ("title_id", "DEMO00001\n", "title_id"), ("data", "ux0:radical-data/x\n", "vita.data"),
                                ("platform", "PSP2", "vita.platform"), ("platform", "WindowsPlayer\n", "vita.platform"),
-                               ("title", "two\nlines", "vita.title"), ("data", "ux0:../x", "vita.data"),
+                               ("title", "two\nlines", "vita.title"),
+                               ("title", "a;b", "vita.title"),
+                               ("title", "bad\x7fchar", "vita.title"),
+                               ("title", "a" * 52, "vita.title"),
+                               ("title", "\u3042" * 18, "vita.title"),  # 54 UTF-8 bytes > 51
+                               ("data", "ux0:../x", "vita.data"),
                                ("data", "app0:Data", "vita.data"), ("data", "ux0:a/../b", "vita.data"),
                                ("data", "C:\\Data", "vita.data"), ("data", "ux0:radical data", "vita.data"),
                                ("texture_pack", "", "vita.texture_pack"),

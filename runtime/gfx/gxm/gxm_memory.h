@@ -1,0 +1,254 @@
+// Pure-logic memory management for the sceGxm backend (device_gxm.cpp):
+//   - GxmHeap: suballocates first-fit from shared kernel memory blocks for requests below
+//     `block_size_ / 2`, gives requests of `block_size_ / 2` or more a right-sized dedicated
+//     block (`own`) so mixed-size allocations don't strand small live allocations across multiple
+//     shared blocks, and releases empty shared blocks when a kernel allocation fails (retrying
+//     once) or when asked during reclaim.
+//   - RetiredQueue: allocations waiting on a GPU scene fence, popped in scene order (min-heap) so
+//     an entry from the scene in progress never blocks freeing older finished entries behind it.
+//
+// No Vita SDK dependencies, so unit tests run it on PC with a fake block backend.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <utility>
+#include <vector>
+
+#include "gfx/gxm/gxm.h"
+
+namespace radical::gfx::gxm {
+
+inline size_t align_up_size(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
+
+struct BlockHandle {
+    int32_t uid = -1;
+    uint8_t* base = nullptr;
+    explicit operator bool() const { return base != nullptr; }
+};
+
+class BlockBackend {
+public:
+    virtual ~BlockBackend() = default;
+    // Allocates and maps a block of `size` bytes (`own` is true for a single-allocation block).
+    // `quiet` is true when the caller can still release empty shared blocks and retry once.
+    virtual BlockHandle alloc_block(size_t size, bool own, bool quiet) = 0;
+    virtual void free_block(BlockHandle handle, size_t size, bool own) = 0;
+    virtual void log_bad_free(const char* name, void* ptr) = 0;
+};
+
+class GxmHeap {
+public:
+    GxmHeap(BlockBackend& backend, size_t block_size, size_t granule, const char* name)
+        : backend_(backend), block_size_(block_size), granule_(granule), name_(name) {}
+    ~GxmHeap() {
+        while (!blocks_.empty()) release_block(blocks_.size() - 1);
+    }
+    GxmHeap(const GxmHeap&) = delete;
+    GxmHeap& operator=(const GxmHeap&) = delete;
+
+    // Requests of at least half a shared block get their own right-sized kernel block so
+    // mixed-size allocations don't strand small live allocations across multiple shared blocks.
+    bool needs_own_block(size_t size) const {
+        return align_up_size(std::max<size_t>(size, 16), 16) >= block_size_ / 2;
+    }
+
+    uint8_t* alloc(size_t size, size_t align, size_t& got) {
+        size = align_up_size(std::max<size_t>(size, 16), 16);
+        const bool own_only = size >= block_size_ / 2;
+        const size_t limit_need = own_only ? align_up_size(size, granule_) : size;
+        if (limit_ && uint64_t(stats_.used) + uint64_t(limit_need) > uint64_t(limit_)) return nullptr;
+        if (own_only) {
+            Block* b = new_block_with_retry(align_up_size(size, granule_), true);
+            if (!b) return nullptr;
+            got = b->size;
+            note_alloc(got);
+            return b->base;
+        }
+        for (Block* b : blocks_)
+            if (!b->own)
+                if (uint8_t* p = fit(*b, size, align)) {
+                    got = size;
+                    note_alloc(got);
+                    return p;
+                }
+        if (Block* b = new_block_with_retry(block_size_, false)) {
+            if (uint8_t* p = fit(*b, size, align)) {
+                got = size;
+                note_alloc(got);
+                return p;
+            }
+        }
+        return nullptr;
+    }
+
+    void free(uint8_t* p, size_t size) {
+        for (size_t i = 0; i < blocks_.size(); i++) {
+            Block* b = blocks_[i];
+            if (p < b->base || p >= b->base + b->size) continue;
+            stats_.used -= size;
+            stats_.allocations--;
+            if (b->own) {
+                release_block(i);
+                return;
+            }
+            size_t off = size_t(p - b->base);
+            auto it = b->free.emplace(off, size).first;
+            // Coalesce with the neighbours.
+            if (it != b->free.begin()) {
+                auto prev = std::prev(it);
+                if (prev->first + prev->second == it->first) {
+                    prev->second += it->second;
+                    b->free.erase(it);
+                    it = prev;
+                }
+            }
+            auto next = std::next(it);
+            if (next != b->free.end() && it->first + it->second == next->first) {
+                it->second += next->second;
+                b->free.erase(next);
+            }
+            return;
+        }
+        backend_.log_bad_free(name_, static_cast<void*>(p));
+    }
+
+    // Releases every shared block that holds no live allocations; returns the bytes returned to the
+    // backend. Called automatically when a kernel block allocation fails (before retrying once),
+    // and during reclaim for dedicated allocations.
+    size_t release_empty_shared() {
+        size_t freed = 0;
+        for (size_t i = blocks_.size(); i-- > 0;) {
+            if (is_empty_shared(*blocks_[i])) {
+                freed += blocks_[i]->size;
+                release_block(i);
+            }
+        }
+        return freed;
+    }
+
+    bool has_empty_shared() const {
+        for (const Block* b : blocks_)
+            if (is_empty_shared(*b)) return true;
+        return false;
+    }
+
+    const HeapStats& stats() const { return stats_; }
+    const char* name() const { return name_; }
+    // For the probes: allocations that would take `used` past this fail (0: no limit).
+    void set_limit(size_t limit) { limit_ = limit; }
+
+private:
+    struct Block {
+        BlockHandle handle;
+        uint8_t* base = nullptr;
+        size_t size = 0;
+        std::map<size_t, size_t> free;  // offset -> size, coalesced
+        bool own = false;               // one allocation's own block
+    };
+
+    static bool is_empty_shared(const Block& b) {
+        return !b.own && b.free.size() == 1 && b.free.begin()->first == 0 && b.free.begin()->second == b.size;
+    }
+
+    uint8_t* fit(Block& b, size_t size, size_t align) {
+        for (auto it = b.free.begin(); it != b.free.end(); ++it) {
+            size_t start = align_up_size(it->first, align);
+            size_t pad = start - it->first;
+            if (pad + size > it->second) continue;
+            size_t off = it->first, len = it->second;
+            b.free.erase(it);
+            if (pad) b.free.emplace(off, pad);
+            if (pad + size < len) b.free.emplace(start + size, len - pad - size);
+            return b.base + start;
+        }
+        return nullptr;
+    }
+
+    Block* new_block(size_t size, bool own, bool quiet) {
+        BlockHandle h = backend_.alloc_block(size, own, quiet);
+        if (!h) return nullptr;
+        auto* b = new Block();
+        b->handle = h;
+        b->base = h.base;
+        b->size = size;
+        b->own = own;
+        if (!own) b->free.emplace(0, size);
+        blocks_.push_back(b);
+        stats_.reserved += size;
+        stats_.blocks++;
+        return b;
+    }
+
+    Block* new_block_with_retry(size_t size, bool own) {
+        const bool can_release = has_empty_shared();
+        if (Block* b = new_block(size, own, can_release)) return b;
+        if (can_release && release_empty_shared() > 0) return new_block(size, own, false);
+        return nullptr;
+    }
+
+    void release_block(size_t i) {
+        Block* b = blocks_[i];
+        backend_.free_block(b->handle, b->size, b->own);
+        stats_.reserved -= b->size;
+        stats_.blocks--;
+        blocks_.erase(blocks_.begin() + ptrdiff_t(i));
+        delete b;
+    }
+
+    void note_alloc(size_t n) {
+        stats_.used += n;
+        stats_.allocations++;
+        stats_.peak = std::max(stats_.peak, stats_.used);
+    }
+
+    BlockBackend& backend_;
+    size_t block_size_, granule_;
+    const char* name_;
+    std::vector<Block*> blocks_;
+    HeapStats stats_;
+    size_t limit_ = 0;
+};
+
+// Min-heap of retired resources ordered by their scene fence, so an entry from the scene in
+// progress never blocks freeing older finished entries behind it.
+template <class T>
+class RetiredQueue {
+public:
+    struct Entry {
+        T value;
+        uint64_t scene = 0;
+    };
+
+    void push(T value, uint64_t scene) {
+        heap_.push_back(Entry{std::move(value), scene});
+        std::push_heap(heap_.begin(), heap_.end(), greater_);
+    }
+
+    // Frees every entry whose scene satisfies `ready(scene)` (which must be downward-closed in
+    // scene: if scene s is ready, every scene < s is ready too). Returns how many were freed.
+    template <class Ready, class Free>
+    size_t collect(Ready&& ready, Free&& on_free) {
+        size_t freed = 0;
+        while (!heap_.empty() && ready(heap_.front().scene)) {
+            std::pop_heap(heap_.begin(), heap_.end(), greater_);
+            T value = std::move(heap_.back().value);
+            heap_.pop_back();
+            on_free(value);
+            freed++;
+        }
+        return freed;
+    }
+
+    bool empty() const { return heap_.empty(); }
+    size_t size() const { return heap_.size(); }
+    void clear() { heap_.clear(); }
+
+private:
+    static bool greater_(const Entry& a, const Entry& b) { return a.scene > b.scene; }
+    std::vector<Entry> heap_;
+};
+
+}  // namespace radical::gfx::gxm

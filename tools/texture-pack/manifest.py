@@ -1,4 +1,4 @@
-"""Reads a texture pack's manifest (runtime/render/texture_pack_manifest.h, formats 3 to 7) and answers questions
+"""Reads a texture pack's manifest (runtime/render/texture_pack_manifest.h, formats 3 to 8) and answers questions
 the tools ask of it.
 
     python -I -B tools/texture-pack/manifest.py <manifest> summary
@@ -577,8 +577,9 @@ def _container_pages(folder, box, pages, members, digests):
         return
     whole = hashlib.sha256()
     with fh:
+        ordered = sorted(members, key=lambda k: pages[k]['offset'])
         at, failed = 0, None
-        for i in sorted(members, key=lambda k: pages[k]['offset']):
+        for idx, i in enumerate(ordered):
             p = pages[i]
             if failed:
                 yield i, None, failed
@@ -594,9 +595,11 @@ def _container_pages(folder, box, pages, members, digests):
                 continue
             whole.update(chunk)
             at += len(chunk)
+            if idx == len(ordered) - 1 and fh.read(1):
+                failed = f'more than its {box["size"]} bytes when read'
+                yield i, None, failed
+                continue
             yield i, chunk, None
-        if not failed and fh.read(1):
-            failed = f'more than its {box["size"]} bytes when read'
         if failed is None and digests is not None:
             digests[box['file']] = whole.hexdigest()
 

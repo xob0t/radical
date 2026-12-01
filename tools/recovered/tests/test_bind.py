@@ -23,9 +23,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from helpers import CSC, driver, fresh  # noqa: E402
+from helpers import BIN, CSC, driver, fresh  # noqa: E402
 
 LIB = """
+#if INTERNAL_IFACE_IVT
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Game")]
+#endif
 namespace L {
   public enum Kind { None = 0, Key = 2 }
   public struct State { public bool On; public float Value; }
@@ -76,17 +79,63 @@ namespace L {
 #endif
     public static T Make<T>() where T : new() { return new T(); }
   }
+#if CLASS_IFACE
+  public class IListener { public virtual void OnTick(int n) {} }
+#elif INTERNAL_IFACE || INTERNAL_IFACE_IVT
+  internal interface IListener { void OnTick(int n); }
+#else
+  public interface IListener {
+    void OnTick(int n);
+#if EXTRA_IFACE_METHOD
+    void OnStop();
+#endif
+  }
+#endif
+  public interface IBox<T> {
+#if BAD_EXPLICIT_IFACE
+    void Put(long value);
+#else
+    void Put(T value);
+#endif
+  }
 }
 """
 
 GAME = """
 namespace G {
-  public class Actions : L.Set {
+  public class Actions : L.Set, L.IListener, L.IBox<int> {
     public override void Update() {}
+    public void OnTick(int n) {}
+    void L.IBox<int>.Put(int value) {}
     public float Read(L.Control c) { return c.Value + c.lowerDeadZone + (c.thisState.On ? 1 : 0); }
     public string Store() { return Save(); }
     public L.State Fresh() { return L.Set.Make<L.State>(); }
     public L.Kind K() { return L.Kind.Key; }
+  }
+  public abstract class BaseActions : L.IListener {
+    public void OnTick(int n) {}
+  }
+  public class SubActions : BaseActions {
+  }
+}
+"""
+
+ADD_DIM_TOOL = """
+using System.Linq;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+
+static class AddDim {
+  static void Main(string[] args) {
+    var asm = AssemblyDefinition.ReadAssembly(args[0], new ReaderParameters { InMemory = true });
+    var iface = asm.MainModule.GetType("L.IListener");
+    var m = new MethodDefinition("DefaultHelper",
+        MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig | MethodAttributes.NewSlot,
+        asm.MainModule.TypeSystem.Void);
+    var il = m.Body.GetILProcessor();
+    il.Append(il.Create(OpCodes.Ret));
+    iface.Methods.Add(m);
+    asm.Write(args[1]);
   }
 }
 """
@@ -106,10 +155,25 @@ class BindCheck(unittest.TestCase):
         cls.csc(game / "Lib.dll", cls.dir / "Lib.cs")
         cls.csc(game / "Game.dll", cls.dir / "Game.cs", f"-r:{game / 'Lib.dll'}")
         for variant in ("same", "MISSING", "RETURN", "FIELD", "NONVIRTUAL", "STATICMETHOD", "STATICFIELD", "INTERNAL",
-                        "PROTECTEDFIELD", "FINAL", "SEALED"):
+                        "PROTECTEDFIELD", "FINAL", "SEALED", "CLASS_IFACE", "INTERNAL_IFACE", "INTERNAL_IFACE_IVT",
+                        "EXTRA_IFACE_METHOD", "BAD_EXPLICIT_IFACE"):
             d = cls.dir / variant
             d.mkdir()
             cls.csc(d / "Lib.dll", cls.dir / "Lib.cs", *([] if variant == "same" else [f"-define:{variant}"]))
+        # Create DIM variant: same/Lib.dll with a concrete default interface method (body, !IsAbstract) added via Cecil.
+        cecil = BIN / "Mono.Cecil.dll"
+        dim_dir = cls.dir / "DIM"
+        dim_dir.mkdir()
+        (cls.dir / "AddDim.cs").write_text(ADD_DIM_TOOL, encoding="utf-8")
+        tool_dir = cls.dir / "dimtool"
+        tool_dir.mkdir()
+        shutil.copy2(cecil, tool_dir / "Mono.Cecil.dll")
+        r = subprocess.run([str(CSC), "-nologo", "-target:exe", f"-out:{tool_dir / 'AddDim.exe'}",
+                            f"-r:{cecil}", str(cls.dir / "AddDim.cs")], capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout
+        r = subprocess.run([str(tool_dir / "AddDim.exe"), str(cls.dir / "same" / "Lib.dll"),
+                            str(dim_dir / "Lib.dll")], capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + r.stderr
 
     @classmethod
     def csc(cls, out, src, *extra):
@@ -177,6 +241,188 @@ class BindCheck(unittest.TestCase):
         rc, out = self.bind("SEALED")
         self.assertEqual(rc, 1, out)
         self.assertIn("UNRESOLVED type G.Actions derives from the sealed L.Set", out)
+
+    def test_interface_turned_into_class(self):
+        rc, out = self.bind("CLASS_IFACE")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED type G.Actions implements non-interface L.IListener", out)
+
+    def test_internal_interface(self):
+        rc, out = self.bind("INTERNAL_IFACE")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED type G.Actions implements inaccessible interface L.IListener", out)
+
+    def test_unimplemented_interface_method(self):
+        rc, out = self.bind("EXTRA_IFACE_METHOD")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED interface L.IListener::OnStop not implemented by G.Actions", out)
+
+    def test_bad_explicit_interface_override(self):
+        rc, out = self.bind("BAD_EXPLICIT_IFACE")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED", out)
+
+    def test_default_interface_method_with_body_binds(self):
+        """Finding 8: a default interface method that has a body (!IsAbstract) does not fail binding."""
+        rc, out = self.bind("DIM")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0 unresolved", out)
+
+    def test_internal_interface_with_internals_visible_to_binds(self):
+        """Finding 8: an internal interface exposed via InternalsVisibleTo is accepted."""
+        rc, out = self.bind("INTERNAL_IFACE_IVT")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0 unresolved", out)
+
+    def test_abstract_base_inherited_interface_unimplemented_refused(self):
+        """Finding 8: an abstract member added to an interface inherited through an abstract base must fail on
+        the concrete subclass."""
+        rc, out = self.bind("EXTRA_IFACE_METHOD")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("UNRESOLVED interface L.IListener::OnStop not implemented by G.SubActions", out)
+
+    def test_same_typename_distinct_assemblies_refused(self):
+        """Finding 8: signature matching includes assembly identity, so identical type names from distinct
+        assemblies do not match."""
+        dup = self.dir / "dup-asm"
+        (dup / "game").mkdir(parents=True)
+        (dup / "repl").mkdir(parents=True)
+        (dup / "Token.cs").write_text("namespace Shared { public class Token {} }\n", encoding="utf-8")
+        (dup / "LibDup.cs").write_text(
+            "namespace L {\n"
+            "  public interface IDup { void Handle(Shared.Token t); }\n"
+            "  public abstract class DupBase { public virtual void Over(Shared.Token t) {} }\n"
+            "}\n", encoding="utf-8")
+        (dup / "GameDup.cs").write_text(
+            "namespace G {\n"
+            "  public class Impl : L.DupBase, L.IDup {\n"
+            "    public void Handle(Shared.Token t) {}\n"
+            "    public override void Over(Shared.Token t) {}\n"
+            "  }\n"
+            "}\n", encoding="utf-8")
+        self.csc(dup / "game" / "TypeA.dll", dup / "Token.cs")
+        self.csc(dup / "repl" / "TypeB.dll", dup / "Token.cs")
+        self.csc(dup / "game" / "LibDup.dll", dup / "LibDup.cs", f"-r:{dup / 'game' / 'TypeA.dll'}")
+        self.csc(dup / "game" / "GameDup.dll", dup / "GameDup.cs",
+                 f"-r:{dup / 'game' / 'TypeA.dll'}", f"-r:{dup / 'game' / 'LibDup.dll'}")
+        self.csc(dup / "repl" / "LibDup.dll", dup / "LibDup.cs", f"-r:{dup / 'repl' / 'TypeB.dll'}")
+        r = subprocess.run([str(self.exe), "bind", str(dup / "game" / "GameDup.dll"), "LibDup", str(dup / "repl")],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("UNRESOLVED interface L.IDup::Handle not implemented by G.Impl", r.stdout)
+        self.assertIn("UNRESOLVED override System.Void G.Impl::Over(Shared.Token)", r.stdout)
+
+    def test_unrelated_missing_base_assembly_binds(self):
+        """A base class or interface in an unrelated assembly missing from the search path must not crash Bind;
+        lazy resolution succeeds when the missing assembly cannot affect the replacement check."""
+        d = self.dir / "missing-unrelated"
+        (d / "ext").mkdir(parents=True)
+        (d / "game").mkdir(parents=True)
+        (d / "ext" / "MissingBase.cs").write_text(
+            "namespace Ext {\n"
+            "  public class ExternalBase { public virtual void Ping() {} }\n"
+            "  public interface IExternal { void Touch(); }\n"
+            "}\n", encoding="utf-8")
+        (d / "GameExt.cs").write_text(
+            "namespace G {\n"
+            "  public class UnrelatedWidget : Ext.ExternalBase, Ext.IExternal {\n"
+            "    public void Touch() {}\n"
+            "  }\n"
+            "  public class HybridListener : Ext.ExternalBase, L.IListener {\n"
+            "    public void OnTick(int n) {}\n"
+            "    public float Read(L.Control c) { return c.Value; }\n"
+            "  }\n"
+            "}\n", encoding="utf-8")
+        self.csc(d / "ext" / "MissingBase.dll", d / "ext" / "MissingBase.cs")
+        self.csc(d / "game" / "GameExt.dll", d / "GameExt.cs",
+                 f"-r:{d / 'ext' / 'MissingBase.dll'}", f"-r:{self.dir / 'game' / 'Lib.dll'}")
+        # MissingBase.dll is intentionally NOT in d/game or self.dir/same.
+        r = subprocess.run([str(self.exe), "bind", str(d / "game" / "GameExt.dll"), "Lib", str(self.dir / "same")],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertIn("0 unresolved", r.stdout)
+
+    def test_missing_base_needed_for_interface_check_reports_missing_assembly(self):
+        """When an unresolvable base assembly IS needed to decide whether a concrete type inherits an implementation
+        of a target interface method, Bind fails cleanly with a message naming the missing assembly."""
+        d = self.dir / "missing-needed-iface"
+        (d / "ext").mkdir(parents=True)
+        (d / "game").mkdir(parents=True)
+        (d / "ext" / "MissingProvider.cs").write_text(
+            "namespace Ext {\n"
+            "  public class ProviderBase { public virtual void OnTick(int n) {} }\n"
+            "}\n", encoding="utf-8")
+        (d / "GameNeed.cs").write_text(
+            "namespace G {\n"
+            "  public class NeedsBase : Ext.ProviderBase, L.IListener {}\n"
+            "}\n", encoding="utf-8")
+        self.csc(d / "ext" / "MissingProvider.dll", d / "ext" / "MissingProvider.cs")
+        self.csc(d / "game" / "GameNeed.dll", d / "GameNeed.cs",
+                 f"-r:{d / 'ext' / 'MissingProvider.dll'}", f"-r:{self.dir / 'game' / 'Lib.dll'}")
+        r = subprocess.run([str(self.exe), "bind", str(d / "game" / "GameNeed.dll"), "Lib", str(self.dir / "same")],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("Unhandled Exception", r.stderr)
+        self.assertIn("UNRESOLVED interface L.IListener::OnTick on G.NeedsBase", r.stdout)
+        self.assertIn("MissingProvider", r.stdout)
+
+    def test_missing_base_needed_for_override_and_protected_access_reports_missing_assembly(self):
+        """When an unresolvable base assembly IS needed to decide a base override (FindVirtual) or protected member
+        accessibility (Derives), Bind fails cleanly naming the missing assembly instead of crashing."""
+        # Case 1: FindVirtual needs missing base assembly of a replacement class.
+        d = self.dir / "missing-needed-virt"
+        (d / "ext").mkdir(parents=True)
+        (d / "game").mkdir(parents=True)
+        (d / "repl").mkdir(parents=True)
+        (d / "ext" / "MissingRoot.cs").write_text(
+            "namespace Ext {\n"
+            "  public abstract class RootBase { public virtual void Extra() {} }\n"
+            "}\n", encoding="utf-8")
+        (d / "LibVirt.cs").write_text(
+            "namespace L {\n"
+            "  public abstract class BaseSet : Ext.RootBase {}\n"
+            "}\n", encoding="utf-8")
+        (d / "GameVirt.cs").write_text(
+            "namespace G {\n"
+            "  public class Child : L.BaseSet {\n"
+            "    public override void Extra() {}\n"
+            "  }\n"
+            "}\n", encoding="utf-8")
+        self.csc(d / "ext" / "MissingRoot.dll", d / "ext" / "MissingRoot.cs")
+        self.csc(d / "game" / "LibVirt.dll", d / "LibVirt.cs", f"-r:{d / 'ext' / 'MissingRoot.dll'}")
+        self.csc(d / "repl" / "LibVirt.dll", d / "LibVirt.cs", f"-r:{d / 'ext' / 'MissingRoot.dll'}")
+        self.csc(d / "game" / "GameVirt.dll", d / "GameVirt.cs",
+                 f"-r:{d / 'ext' / 'MissingRoot.dll'}", f"-r:{d / 'game' / 'LibVirt.dll'}")
+        r = subprocess.run([str(self.exe), "bind", str(d / "game" / "GameVirt.dll"), "LibVirt", str(d / "repl")],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("Unhandled Exception", r.stderr)
+        self.assertIn("UNRESOLVED override System.Void G.Child::Extra()", r.stdout)
+        self.assertIn("MissingRoot", r.stdout)
+
+        # Case 2: Derives needs missing base assembly to check protected field access.
+        d2 = self.dir / "missing-needed-prot"
+        (d2 / "ext").mkdir(parents=True)
+        (d2 / "game").mkdir(parents=True)
+        (d2 / "ext" / "MissingProtBase.cs").write_text(
+            "namespace Ext { public class ProtBase {} }\n", encoding="utf-8")
+        (d2 / "GameProt.cs").write_text(
+            "namespace G {\n"
+            "  public class Reader : Ext.ProtBase {\n"
+            "    public float Read(L.Control c) { return c.lowerDeadZone; }\n"
+            "  }\n"
+            "}\n", encoding="utf-8")
+        self.csc(d2 / "ext" / "MissingProtBase.dll", d2 / "ext" / "MissingProtBase.cs")
+        self.csc(d2 / "game" / "GameProt.dll", d2 / "GameProt.cs",
+                 f"-r:{d2 / 'ext' / 'MissingProtBase.dll'}", f"-r:{self.dir / 'game' / 'Lib.dll'}")
+        r2 = subprocess.run([str(self.exe), "bind", str(d2 / "game" / "GameProt.dll"), "Lib",
+                             str(self.dir / "PROTECTEDFIELD")],
+                            capture_output=True, text=True, timeout=60)
+        self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
+        self.assertNotIn("Unhandled Exception", r2.stderr)
+        self.assertIn("UNRESOLVED field System.Single L.Control::lowerDeadZone", r2.stdout)
+        self.assertIn("MissingProtBase", r2.stdout)
 
 
 if __name__ == "__main__":

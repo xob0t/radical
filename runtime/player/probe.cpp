@@ -908,6 +908,69 @@ void probe_mesh() {
     check(!render::geometry::alloc(gfx::BufferKind::Vertex, small.data(), small.size(), failed) && vstats().spans == spans,
           "pool: a failed write allocates nothing");
     render::geometry::fail_next_allocs(0);
+
+    // update_buffer failure cases and draw_immediate skipping draws when update_buffer returns false.
+    {
+        auto buf = dev->create_buffer(gfx::BufferKind::Vertex, 64, nullptr, gfx::BufferUsage::Dynamic);
+        check(buf != nullptr && buf->size >= 64, "buffer: created 64-byte dynamic vertex buffer");
+        if (buf) {
+            std::vector<uint8_t> fit(buf->size, 0x5au);
+            std::vector<uint8_t> oversized(buf->size + 1, 0xa5u);
+            const uint64_t writes0 = gfx::counters().buffer_writes;
+            check(!dev->update_buffer(buf.get(), oversized.data(), oversized.size()),
+                  "buffer: update_buffer rejects oversized data");
+            check(!dev->update_buffer(buf.get(), nullptr, 16) && !dev->update_buffer(buf.get(), fit.data(), 0) &&
+                      !dev->update_buffer(nullptr, fit.data(), 16),
+                  "buffer: update_buffer rejects null data, zero size, and null buffer");
+            check(gfx::counters().buffer_writes == writes0, "buffer: rejected updates record no writes");
+            gfx::inject_buffer_update_failures(1);
+            check(!dev->update_buffer(buf.get(), fit.data(), 16) && gfx::counters().buffer_writes == writes0,
+                  "buffer: update_buffer returns false on failed map/allocation without recording a write");
+            gfx::inject_buffer_update_failures(0);
+            check(dev->update_buffer(buf.get(), fit.data(), 16) && gfx::counters().buffer_writes == writes0 + 1,
+                  "buffer: valid update_buffer succeeds after failures");
+            const int64_t live0 = gfx::counters().buffers_live[int(gfx::BufferKind::Vertex)];
+            const int64_t bytes0 = gfx::counters().buffer_bytes_live[int(gfx::BufferKind::Vertex)];
+            gfx::inject_buffer_update_failures(1);
+            auto failed_buf = dev->create_buffer(gfx::BufferKind::Vertex, 64, fit.data(), gfx::BufferUsage::Dynamic);
+            gfx::inject_buffer_update_failures(0);
+            check(!failed_buf && gfx::counters().buffers_live[int(gfx::BufferKind::Vertex)] == live0 &&
+                      gfx::counters().buffer_bytes_live[int(gfx::BufferKind::Vertex)] == bytes0,
+                  "buffer: create_buffer with failed initial dynamic upload returns null and restores live counters");
+        }
+        // draw_immediate (reached via render::blit) skips submitting a draw when update_buffer fails.
+        auto rt = std::make_unique<render::RenderTexture>();
+        rt->width = 4;
+        rt->height = 4;
+        auto src = std::make_unique<render::Texture2D>();
+        src->reinitialize(4, 4, false, 0xff0000ffu);  // opaque red
+        if (rt->create() && src->gpu() && render::find_shader("Hidden/BlitCopy")) {
+            render::set_active_target(rt.get());
+            render::gl_clear(false, true, Color{0, 0, 1, 1}, 1.0f);  // opaque blue
+            const uint64_t draws0 = gfx::counters().draws;
+            render::blit(src.get(), rt.get(), nullptr, -1);
+            std::vector<uint8_t> px;
+            const bool drew_red = render::read_back(rt.get(), 0, 0, 4, 4, px) && px.size() == 64 &&
+                                  px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255;
+            check(gfx::counters().draws == draws0 + 1 && drew_red,
+                  "draw_immediate: baseline blit submits draw and writes red pixels");
+
+            render::set_active_target(rt.get());
+            render::gl_clear(false, true, Color{0, 0, 1, 1}, 1.0f);  // back to blue
+            const uint64_t draws1 = gfx::counters().draws;
+            gfx::inject_buffer_update_failures(1);
+            render::blit(src.get(), rt.get(), nullptr, -1);
+            gfx::inject_buffer_update_failures(0);
+            render::set_active_target(nullptr);
+            px.clear();
+            const bool stayed_blue = render::read_back(rt.get(), 0, 0, 4, 4, px) && px.size() == 64 &&
+                                     px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255;
+            check(gfx::counters().draws == draws1 && stayed_blue,
+                  "draw_immediate: skips draw when update_buffer returns false (0 draws, target untouched)");
+        } else {
+            check(false, "draw_immediate: render target, source texture, and Hidden/BlitCopy ready");
+        }
+    }
 }
 
 namespace dxbc_test {

@@ -29,6 +29,7 @@
 #include <psp2/kernel/threadmgr.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,6 +44,7 @@
 #include "core/profile.h"
 #include "gfx/device.h"
 #include "gfx/gxm/gxm.h"
+#include "gfx/gxm/gxm_memory.h"
 
 namespace radical::gfx {
 
@@ -71,118 +73,29 @@ BlockFigures g_blocks;
 BlockFigures g_blocks_ignored;  // the same, inside an Excluded scope
 BlockFigures& frame_blocks() { return profile::excluding() ? g_blocks_ignored : g_blocks; }
 
-struct Block {
-    SceUID uid = -1;
-    uint8_t* base = nullptr;
-    size_t size = 0;
-    std::map<size_t, size_t> free;  // offset -> size, coalesced
-    bool own = false;               // one allocation's own block
-};
+enum class AllocKind : uint8_t { Texture, Buffer, Transient };
 
 struct Allocation {
     uint8_t* ptr = nullptr;
     size_t size = 0;
     int heap = -1;  // 0 CDRAM, 1 LPDDR
+    AllocKind kind = AllocKind::Texture;
     explicit operator bool() const { return ptr != nullptr; }
 };
 
-class Heap {
+class VitaBlockBackend final : public gxm::BlockBackend {
 public:
-    Heap(SceKernelMemBlockType type, size_t block_size, size_t granule, const char* name)
-        : type_(type), block_size_(block_size), granule_(granule), name_(name) {}
-    ~Heap() {
-        while (!blocks_.empty()) release_block(blocks_.size() - 1);
-    }
-    Heap(const Heap&) = delete;
-    Heap& operator=(const Heap&) = delete;
-
-    uint8_t* alloc(size_t size, size_t align, size_t& got) {
-        size = align_up(std::max<size_t>(size, 16), 16);
-        if (limit_ && stats_.used + (size >= block_size_ / 2 ? align_up(size, granule_) : size) > limit_) return nullptr;
-        if (size >= block_size_ / 2) {
-            Block* b = new_block(align_up(size, granule_), true);
-            if (!b) return nullptr;
-            got = b->size;
-            note_alloc(got);
-            return b->base;
-        }
-        for (Block* b : blocks_)
-            if (!b->own)
-                if (uint8_t* p = fit(*b, size, align)) {
-                    got = size;
-                    note_alloc(got);
-                    return p;
-                }
-        Block* b = new_block(block_size_, false);
-        if (!b) return nullptr;
-        uint8_t* p = fit(*b, size, align);
-        if (p) {
-            got = size;
-            note_alloc(got);
-        }
-        return p;
-    }
-
-    void free(uint8_t* p, size_t size) {
-        for (size_t i = 0; i < blocks_.size(); i++) {
-            Block* b = blocks_[i];
-            if (p < b->base || p >= b->base + b->size) continue;
-            stats_.used -= size;
-            stats_.allocations--;
-            if (b->own) {
-                release_block(i);
-                return;
-            }
-            size_t off = size_t(p - b->base);
-            auto it = b->free.emplace(off, size).first;
-            // Coalesce with the neighbours.
-            if (it != b->free.begin()) {
-                auto prev = std::prev(it);
-                if (prev->first + prev->second == it->first) {
-                    prev->second += it->second;
-                    b->free.erase(it);
-                    it = prev;
-                }
-            }
-            auto next = std::next(it);
-            if (next != b->free.end() && it->first + it->second == next->first) {
-                it->second += next->second;
-                b->free.erase(next);
-            }
-            return;
-        }
-        RERROR("gxm", "%s: free of %p, which no block holds", name_, static_cast<void*>(p));
-    }
-
-    const gxm::HeapStats& stats() const { return stats_; }
-    const char* name() const { return name_; }
-    // For the probes: allocations that would take `used` past this fail (0: no limit).
-    void set_limit(size_t limit) { limit_ = limit; }
-
-private:
-    uint8_t* fit(Block& b, size_t size, size_t align) {
-        for (auto it = b.free.begin(); it != b.free.end(); ++it) {
-            size_t start = align_up(it->first, align);
-            size_t pad = start - it->first;
-            if (pad + size > it->second) continue;
-            size_t off = it->first, len = it->second;
-            b.free.erase(it);
-            if (pad) b.free.emplace(off, pad);
-            if (pad + size < len) b.free.emplace(start + size, len - pad - size);
-            return b.base + start;
-        }
-        return nullptr;
-    }
+    VitaBlockBackend(SceKernelMemBlockType type, const char* name) : type_(type), name_(name) {}
 
     // A kernel memory block, mapped for the GPU. On a console this takes tens of milliseconds (27-61 ms seen for 4 and
     // 16 MiB), so each is logged with its time.
-    Block* new_block(size_t size, bool own) {
+    gxm::BlockHandle alloc_block(size_t size, bool own, bool quiet) override {
         const double t0 = platform::now();
         SceUID uid = sceKernelAllocMemBlock(own ? "radical_gxm_own" : "radical_gxm_heap", type_, SceSize(size), nullptr);
         if (uid < 0) {
             frame_blocks().seconds += platform::now() - t0;
-            RWARN("gxm", "%s: sceKernelAllocMemBlock(%zu KiB) failed: 0x%08x", name_, size >> 10, unsigned(uid));
-            return nullptr;
+            if (!quiet) RWARN("gxm", "%s: sceKernelAllocMemBlock(%zu KiB) failed: 0x%08x", name_, size >> 10, unsigned(uid));
+            return {};
         }
         void* base = nullptr;
         sceKernelGetMemBlockBase(uid, &base);
@@ -196,51 +109,50 @@ private:
                  own ? " (one allocation's own)" : "", (t1 - t0) * 1000, (t2 - t1) * 1000);
         }
         if (r < 0) {
-            RERROR("gxm", "%s: sceGxmMapMemory failed: 0x%08x", name_, unsigned(r));
+            if (!quiet) RERROR("gxm", "%s: sceGxmMapMemory failed: 0x%08x", name_, unsigned(r));
             sceKernelFreeMemBlock(uid);
-            return nullptr;
+            return {};
         }
-        auto* b = new Block();
-        b->uid = uid;
-        b->base = static_cast<uint8_t*>(base);
-        b->size = size;
-        b->own = own;
-        if (!own) b->free.emplace(0, size);
-        blocks_.push_back(b);
-        stats_.reserved += size;
-        stats_.blocks++;
-        return b;
+        return {int32_t(uid), static_cast<uint8_t*>(base)};
     }
 
-    void release_block(size_t i) {
-        Block* b = blocks_[i];
+    void free_block(gxm::BlockHandle h, size_t size, bool own) override {
         const double t0 = platform::now();
-        sceGxmUnmapMemory(b->base);
+        sceGxmUnmapMemory(h.base);
         const double t1 = platform::now();
-        sceKernelFreeMemBlock(b->uid);
+        sceKernelFreeMemBlock(SceUID(h.uid));
         const double t2 = platform::now();
         frame_blocks().seconds += t2 - t0;
         frame_blocks().released++;
-        RLOG("gxm", "%s: block of %zu KiB%s released: unmapped in %.1f ms, freed in %.1f ms", name_, b->size >> 10,
-             b->own ? " (one allocation's own)" : "", (t1 - t0) * 1000, (t2 - t1) * 1000);
-        stats_.reserved -= b->size;
-        stats_.blocks--;
-        blocks_.erase(blocks_.begin() + ptrdiff_t(i));
-        delete b;
+        RLOG("gxm", "%s: block of %zu KiB%s released: unmapped in %.1f ms, freed in %.1f ms", name_, size >> 10,
+             own ? " (one allocation's own)" : "", (t1 - t0) * 1000, (t2 - t1) * 1000);
     }
 
-    void note_alloc(size_t n) {
-        stats_.used += n;
-        stats_.allocations++;
-        stats_.peak = std::max(stats_.peak, stats_.used);
+    void log_bad_free(const char* name, void* ptr) override {
+        RERROR("gxm", "%s: free of %p, which no block holds", name, ptr);
     }
 
+private:
     SceKernelMemBlockType type_;
-    size_t block_size_, granule_;
     const char* name_;
-    std::vector<Block*> blocks_;
-    gxm::HeapStats stats_;
-    size_t limit_ = 0;
+};
+
+class Heap {
+public:
+    Heap(SceKernelMemBlockType type, size_t block_size, size_t granule, const char* name)
+        : backend_(type, name), heap_(backend_, block_size, granule, name) {}
+
+    uint8_t* alloc(size_t size, size_t align, size_t& got) { return heap_.alloc(size, align, got); }
+    void free(uint8_t* p, size_t size) { heap_.free(p, size); }
+    size_t release_empty_shared() { return heap_.release_empty_shared(); }
+    bool needs_own_block(size_t size) const { return heap_.needs_own_block(size); }
+    const gxm::HeapStats& stats() const { return heap_.stats(); }
+    const char* name() const { return heap_.name(); }
+    void set_limit(size_t limit) { heap_.set_limit(limit); }
+
+private:
+    VitaBlockBackend backend_;
+    gxm::GxmHeap heap_;
 };
 
 // --- objects ---------------------------------------------------------------------------------
@@ -270,6 +182,7 @@ public:
     Allocation mem;     // the current memory
     uint8_t* base = nullptr;  // where draws read (mem.ptr, or transient memory after update_buffer)
     uint64_t last_use = 0;    // the scene number of the last draw that read `mem`
+    bool counted = false;     // true once create_buffer added this buffer to counters()
 };
 
 class GxmProgram : public Program {
@@ -470,7 +383,7 @@ public:
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
     void generate_mips(Texture* t) override;
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
-    void update_buffer(Buffer* b, const void* data, size_t size) override;
+    bool update_buffer(Buffer* b, const void* data, size_t size) override;
     bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
     uint64_t insert_fence() override;
     bool fence_done(uint64_t fence) override;
@@ -482,6 +395,7 @@ public:
     static constexpr int kMaxSide = 4096;  // SCE_GXM_MAX_TEXTURE_DIMENSION
     int max_texture_side() const override { return kMaxSide; }
     size_t texture_memory(const Texture* t) override;
+    bool texture_bound(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
@@ -515,9 +429,11 @@ public:
     }
 
 private:
-    Allocation alloc(int heap, size_t size, size_t align, bool fallback);
+    Allocation alloc(int heap, size_t size, size_t align, bool fallback, AllocKind kind);
     // CDRAM; LPDDR when CDRAM is full, unless the texture is fast_memory_only.
-    Allocation alloc_texture_memory(size_t size, size_t align, bool fast_only) { return alloc(0, size, align, !fast_only); }
+    Allocation alloc_texture_memory(size_t size, size_t align, bool fast_only) {
+        return alloc(0, size, align, !fast_only, AllocKind::Texture);
+    }
     void collect_retired();
     void* fixed_alloc(SceKernelMemBlockType type, size_t size);
     void* usse_alloc(bool vertex, size_t size, unsigned& offset);
@@ -616,8 +532,10 @@ private:
     std::deque<std::pair<std::pair<size_t, size_t>, uint64_t>> transient_frames_;  // ([start, end), fence)
     size_t transient_frame_start_ = 0;
 
-    // Memory waiting for its fence.
-    std::deque<std::pair<Allocation, uint64_t>> retired_;
+    // Memory waiting for its fence, ordered by scene so an active scene never blocks older entries.
+    gxm::RetiredQueue<Allocation> retired_;
+    size_t texture_bytes_ = 0;  // live + retired texture/RT allocations, tracked directly
+    size_t buffer_bytes_ = 0;   // live + retired vertex/index buffer allocations, tracked directly
 
     size_t draws_ = 0, scenes_ = 0;
 };
@@ -775,7 +693,7 @@ bool GxmDevice::init() {
     fence_word_ = sceGxmGetNotificationRegion();
     *fence_word_ = 1;  // the sentinel scene 1: complete
 
-    transient_mem_ = alloc(1, size_t(1) << 20, 16, false);
+    transient_mem_ = alloc(1, size_t(1) << 20, 16, false, AllocKind::Transient);
     if (!transient_mem_) return false;
 
     // A white texel for unbound texture slots.
@@ -850,6 +768,8 @@ void GxmDevice::shutdown() {
     retired_.clear();
     transient_frames_.clear();
     transient_mem_ = Allocation();
+    texture_bytes_ = 0;
+    buffer_bytes_ = 0;
     for (Heap*& h : heaps_) {
         delete h;
         h = nullptr;
@@ -994,29 +914,33 @@ void GxmDevice::release_program(GxmProgram* p) {
 
 // --- memory ----------------------------------------------------------------------------------
 
-Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback) {
+Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback, AllocKind kind) {
     collect_retired();
     Allocation a;
     size_t got = 0;
+    auto record = [&](uint8_t* p, int h) {
+        a.ptr = p;
+        a.size = got;
+        a.heap = h;
+        a.kind = kind;
+        if (kind == AllocKind::Texture) texture_bytes_ += got;
+        else if (kind == AllocKind::Buffer) buffer_bytes_ += got;
+        return a;
+    };
     for (;;) {
-        if (uint8_t* p = heaps_[heap]->alloc(size, align, got)) {
-            a.ptr = p;
-            a.size = got;
-            a.heap = heap;
-            return a;
-        }
+        if (uint8_t* p = heaps_[heap]->alloc(size, align, got)) return record(p, heap);
         // CDRAM: what the reclaim handler can give back first (the texture pack's pages), then LPDDR.
         if (heap != 0 || !reclaim_memory(size)) break;
         collect_retired();
+        // Dedicated allocations (>= block_size / 2) need kernel CDRAM back from emptied shared blocks.
+        if (heaps_[0]->needs_own_block(size)) heaps_[0]->release_empty_shared();
     }
     if (fallback && heap == 0) {
         if (uint8_t* p = heaps_[1]->alloc(size, align, got)) {
             static bool warned = false;
             if (!warned) RWARN("gxm", "CDRAM is full: textures go to LPDDR from now on (%zu KiB)", size >> 10);
             warned = true;
-            a.ptr = p;
-            a.size = got;
-            a.heap = 1;
+            return record(p, 1);
         }
     }
     // CDRAM only (a fast_memory_only texture): its caller says what it does instead.
@@ -1025,20 +949,21 @@ Allocation GxmDevice::alloc(int heap, size_t size, size_t align, bool fallback) 
 }
 
 void GxmDevice::free_now(Allocation a) {
-    if (a) heaps_[a.heap]->free(a.ptr, a.size);
+    if (!a) return;
+    if (a.kind == AllocKind::Texture) texture_bytes_ -= a.size;
+    else if (a.kind == AllocKind::Buffer) buffer_bytes_ -= a.size;
+    heaps_[a.heap]->free(a.ptr, a.size);
 }
 
 void GxmDevice::retire(Allocation a, uint64_t scene) {
     if (!a) return;
     if (scene <= done_scene_ || (scene < scene_number_ && fence_done(scene))) free_now(a);
-    else retired_.push_back({a, scene});
+    else retired_.push(a, scene);
 }
 
 void GxmDevice::collect_retired() {
-    while (!retired_.empty() && retired_.front().second < scene_number_ && fence_done(retired_.front().second)) {
-        free_now(retired_.front().first);
-        retired_.pop_front();
-    }
+    retired_.collect([&](uint64_t scene) { return scene < scene_number_ && fence_done(scene); },
+                     [&](Allocation a) { free_now(a); });
     while (!program_releases_.empty() && program_releases_.front().fence < scene_number_ &&
            fence_done(program_releases_.front().fence)) {
         release_programs(program_releases_.front());
@@ -1121,7 +1046,7 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         if (!desc.render_target) return nullptr;
         unsigned aw = align_up(unsigned(w), SCE_GXM_TILE_SIZEX), ah = align_up(unsigned(h), SCE_GXM_TILE_SIZEY);
         size_t bytes = size_t(4) * aw * ah;
-        t->mem = alloc(1, bytes, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, false);
+        t->mem = alloc(1, bytes, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, false, AllocKind::Texture);
         if (!t->mem) return nullptr;
         SceGxmDepthStencilFormat f = desc.format == Format::D16 ? SCE_GXM_DEPTH_STENCIL_FORMAT_D16
                                    : desc.format == Format::D32F ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32
@@ -1215,38 +1140,49 @@ std::unique_ptr<Buffer> GxmDevice::create_buffer(BufferKind kind, size_t size, c
     b->kind = kind;
     b->usage = usage;
     b->size = align_up(std::max<size_t>(size, 16), 16);
-    b->mem = alloc(1, b->size, 16, false);
+    b->mem = alloc(1, b->size, 16, false, AllocKind::Buffer);
     if (!b->mem) return nullptr;
     b->base = b->mem.ptr;
-    const double t0 = platform::now();
-    std::memset(b->mem.ptr, 0, b->size);
-    if (!profile::excluding()) g_clear_seconds += platform::now() - t0;
-    if (data) std::memcpy(b->mem.ptr, data, size);
+    // Buffers are written (here, or via write_buffer/update_buffer) before any draw reads them;
+    // skipping the whole-buffer memset of uncached LPDDR avoids ~7 ms per 4 MiB ring on the Vita.
+    if (data) {
+        std::memcpy(b->mem.ptr, data, size);
+        if (b->size > size) {
+            const double t0 = platform::now();
+            std::memset(b->mem.ptr + size, 0, b->size - size);
+            if (!profile::excluding()) g_clear_seconds += platform::now() - t0;
+        }
+    }
     counters().buffers_created++;
     counters().buffers_live[int(kind)]++;
     counters().buffer_bytes_live[int(kind)] += int64_t(b->size);
+    b->counted = true;
     return b;
 }
 
-void GxmDevice::update_buffer(Buffer* buf, const void* data, size_t size) {
+bool GxmDevice::update_buffer(Buffer* buf, const void* data, size_t size) {
     auto* b = static_cast<GxmBuffer*>(buf);
-    if (!b || !size) return;
-    size = std::min(size, b->size);
+    if (!b || !data || !size || size > b->size) return false;
+    if (take_injected_buffer_update_failure()) return false;
     // Earlier draws keep what they read: the new contents go to fresh transient memory.
     if (uint8_t* p = transient(size)) {
         std::memcpy(p, data, size);
         b->base = p;
     } else {
-        if (b->last_use >= done_scene_ && !fence_done(b->last_use)) {
+        if (b->last_use && !fence_done(b->last_use)) {
+            Allocation fresh = alloc(1, b->size, 16, false, AllocKind::Buffer);
+            if (!fresh) return false;
             retire(b->mem, b->last_use);
-            b->mem = alloc(1, b->size, 16, false);
+            b->mem = fresh;
+            b->last_use = 0;
         }
-        if (!b->mem) return;
+        if (!b->mem) return false;
         std::memcpy(b->mem.ptr, data, size);
         b->base = b->mem.ptr;
     }
     counters().buffer_writes++;
     counters().buffer_write_bytes += size;
+    return true;
 }
 
 bool GxmDevice::write_buffer(Buffer* buf, size_t offset, const void* data, size_t size) {
@@ -1254,7 +1190,7 @@ bool GxmDevice::write_buffer(Buffer* buf, size_t offset, const void* data, size_
     if (!b || !size || offset >= b->size || size > b->size - offset) return false;
     if (b->usage == BufferUsage::Dynamic && offset == 0 && b->last_use && !fence_done(b->last_use)) {
         // Starting over while draws in flight still read the old contents: new memory.
-        Allocation fresh = alloc(1, b->size, 16, false);
+        Allocation fresh = alloc(1, b->size, 16, false, AllocKind::Buffer);
         if (!fresh) return false;
         retire(b->mem, b->last_use);
         b->mem = fresh;
@@ -1280,6 +1216,9 @@ bool GxmDevice::fence_done(uint64_t fence) {
     if (fence <= done_scene_) return true;
     if (fence > ended_scenes_) return false;  // not even submitted (or never: a lost device)
     uint32_t word = *fence_word_;
+    // Acquire barrier on ARMv7 so subsequent CPU reads/writes to memory the GPU finished with
+    // cannot reorder ahead of observing the notification word.
+    std::atomic_thread_fence(std::memory_order_acquire);
     // The word holds the low 32 bits of the last finished scene's number.
     uint64_t done = (ended_scenes_ & ~uint64_t(0xffffffffu)) | word;
     if (done > ended_scenes_) done -= uint64_t(1) << 32;
@@ -1299,8 +1238,8 @@ bool GxmDevice::wait_fence(uint64_t fence) {
 }
 
 size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
-    // As create_texture allocates it, and as Heap::alloc rounds that (16 bytes; a block of its own,
-    // in whole granules, from half a block up).
+    // As create_texture allocates it, and as GxmHeap::alloc rounds that (16 bytes; a dedicated
+    // block in whole granules from half a block up).
     const size_t w = size_t(std::max(1, d.width)), h = size_t(std::max(1, d.height));
     size_t bytes;
     if (d.render_target && !is_depth(d.format)) bytes = align_up(w, 32) * 4 * h;
@@ -1308,7 +1247,7 @@ size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
     else if (is_depth(d.format)) return image_size(d.format, int(w), int(h));
     else bytes = align_up(w, 8) * format_bytes(d.format) * h;
     bytes = align_up(std::max<size_t>(bytes, 16), 16);
-    if (bytes >= (size_t(16) << 20) / 2) bytes = align_up(bytes, size_t(256) * 1024);
+    if (bytes >= kCdramBlock / 2) bytes = align_up(bytes, size_t(256) * 1024);
     return bytes;
 }
 
@@ -1317,9 +1256,22 @@ size_t GxmDevice::texture_memory(const Texture* t) {
     return g ? g->mem.size : 0;
 }
 
+bool GxmDevice::texture_bound(const Texture* t) {
+    if (!t) return false;
+    for (const auto& stage : textures_)
+        for (const GxmTexture* slot : stage)
+            if (slot == t) return true;
+    return false;
+}
+
 uint64_t GxmDevice::release_fence(Texture* t) {
-    // ~GxmTexture retires its memory to the scene that last used it.
     auto* g = static_cast<GxmTexture*>(t);
+    if (g) {
+        for (auto& stage : textures_)
+            for (GxmTexture*& slot : stage)
+                if (slot == g) slot = nullptr;
+    }
+    // ~GxmTexture retires its memory to the scene that last used it.
     return g && g->last_use ? g->last_use : 1;
 }
 
@@ -1567,7 +1519,8 @@ void GxmDevice::begin_scene(bool readback_sync) {
     scene_color_ = color_;
     scene_depth_ = depth_;
     if (!color_ && !depth_ && !readback_sync) back_drawn_ = true;
-    if (color_) color_->last_use = scene_number_;
+    if (scene_color_) scene_color_->last_use = scene_number_;
+    if (scene_depth_) scene_depth_->last_use = scene_number_;
     apply_viewport();
 }
 
@@ -1578,6 +1531,8 @@ bool GxmDevice::end_scene() {
     n.value = uint32_t(scene_number_);
     int r = sceGxmEndScene(ctx_, nullptr, &n);
     in_scene_ = false;
+    scene_color_ = nullptr;
+    scene_depth_ = nullptr;
     if (r < 0) {
         // Its notification may never come: its fence stays pending for good (ended_scenes_
         // doesn't reach it), so nothing its draws read is reused, and the device stops.
@@ -1673,6 +1628,8 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
         sceGxmSetVertexStream(ctx_, 0, clear_vertices_);
         r = sceGxmDraw(ctx_, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, linear_indices_, 3);
         if (r < 0) RERROR("gxm", "clear: sceGxmDraw failed: 0x%08x", unsigned(r));
+        if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_number_;
+        if (scene_depth_ && write_depth) scene_depth_->last_use = scene_number_;
     };
     if (depth && (scene_depth_ || !scene_color_)) {
         viewport_ = {0, 0, target_w_, target_h_};
@@ -2000,8 +1957,8 @@ gxm::MemoryStats GxmDevice::stats() const {
     if (heaps_[0]) s.cdram = heaps_[0]->stats();
     if (heaps_[1]) s.lpddr = heaps_[1]->stats();
     s.fixed = fixed_bytes_;
-    s.buffers = size_t(counters().buffer_bytes_live[0] + counters().buffer_bytes_live[1]) + transient_mem_.size;
-    s.textures = s.cdram.used + s.lpddr.used - s.buffers;
+    s.buffers = buffer_bytes_ + transient_mem_.size;
+    s.textures = texture_bytes_;
     s.vertex_programs = vertex_programs_.size();
     s.fragment_programs = fragment_programs_.size();
     s.scenes = scenes_;
@@ -2021,8 +1978,10 @@ GxmProgram::~GxmProgram() {
 }
 
 GxmBuffer::~GxmBuffer() {
-    counters().buffers_live[int(kind)]--;
-    counters().buffer_bytes_live[int(kind)] -= int64_t(size);
+    if (counted) {
+        counters().buffers_live[int(kind)]--;
+        counters().buffer_bytes_live[int(kind)] -= int64_t(size);
+    }
     if (g_device) g_device->retire(mem, last_use);
 }
 

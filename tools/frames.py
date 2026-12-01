@@ -105,6 +105,9 @@ def summarize(rows, first, last):
         'tp_preload_wasted': sum(r.get('tp_preload_wasted', 0) for r in sel),
         'tp_worker_ms': sum(r.get('tp_worker_ms', 0) for r in sel),
         'tp_prepared_max': max((r.get('tp_prepared_mib', 0) for r in sel), default=0),
+        'tp_hints_col': 'tp_hints' in sel[0],
+        'tp_hints': sum(r.get('tp_hints', 0) for r in sel),
+        'tp_preload_promoted': sum(r.get('tp_preload_promoted', 0) for r in sel),
         'split': 'tp_main_read_ms' in sel[0],
         **{k: sum(r.get(k, 0) for r in sel) for k in SPLIT},
         'gc': 'gc_collections' in sel[0],
@@ -146,6 +149,8 @@ def summarize(rows, first, last):
             'au_starts': sum(r.get('au_starts', 0) for r in sel),
             'au_start_delay_max': max((r.get('au_start_delay_ms', 0) for r in sel), default=0),
             'au_waiting_max': max((r.get('au_waiting', 0) for r in sel), default=0),
+            'au_primes_col': 'au_primes' in sel[0],
+            'au_primes': sum(r.get('au_primes', 0) for r in sel),
         })
     base = {'frame', 'work_ms', 'trim_ms', 'draw_mesh', 'device_draws', 'gc_collections', 'gc_ms', 'gc_pause_ms',
             'gc_stops', 'gc_stop_max_ms', 'gc_slice_ms', 'gc_alloc_kib'}
@@ -172,7 +177,9 @@ def main(argv=None):
         print(f'{a.tsv}: a header and no frames')
         return 0
     ranges = []
-    for r in a.ranges or ['10-%d' % int(rows[-1]['frame'])]:
+    last = int(rows[-1]['frame'])
+    default_first = 10 if last >= 10 else int(rows[0]['frame'])
+    for r in a.ranges or [f'{default_first}-{last}']:
         lo, _, hi = r.partition('-')
         ranges.append((int(lo), int(hi)))
     for lo, hi in ranges:
@@ -188,6 +195,8 @@ def main(argv=None):
                      f"prepared ahead ({s['tp_preload_waits']:.0f} waited for); the worker prepared {s['tp_preloaded']:.0f} "
                      f"({s['tp_worker_ms']:.0f} ms), {s['tp_preload_wasted']:.0f} wasted, at most "
                      f"{s['tp_prepared_max']:.1f} MiB prepared")
+            if s['tp_hints_col']:
+                ahead += f", {s['tp_hints']:.0f} hints ({s['tp_preload_promoted']:.0f} promoted)"
         if s['split']:
             ahead += (f"; main thread {s['tp_main_open_ms']:.0f} ms opening files, {s['tp_main_read_ms']:.0f} ms reading, "
                       f"{s['tp_main_hash_ms']:.0f} ms SHA-256, {s['tp_main_decode_ms']:.0f} ms decoding; worker "
@@ -214,6 +223,8 @@ def main(argv=None):
                    f"it; the streamer read {s['au_worker_reads']:.0f} clips and opened {s['au_worker_opens']:.0f} streams "
                    f"({s['au_worker_ms']:.1f} ms); {s['au_starts']:.0f} voices started, the longest delay "
                    f"{s['au_start_delay_max']:.1f} ms; at most {s['au_waiting_max']:.0f} waiting for data")
+            if s['au_primes_col']:
+                gc += f"; {s['au_primes']:.0f} primed"
         if a.markdown:
             cells = ''
             if s['preload']:

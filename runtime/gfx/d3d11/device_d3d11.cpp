@@ -267,7 +267,7 @@ public:
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
     void generate_mips(Texture* t) override;
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
-    void update_buffer(Buffer* b, const void* data, size_t size) override;
+    bool update_buffer(Buffer* b, const void* data, size_t size) override;
     bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) override;
     uint64_t insert_fence() override;
     bool fence_done(uint64_t fence) override;
@@ -588,22 +588,23 @@ std::unique_ptr<Buffer> D3D11Device::create_buffer(BufferKind kind, size_t size,
         std::memset(m.pData, 0, b->size);
         if (data) std::memcpy(m.pData, data, size);
         ctx_->Unmap(b->buf, 0);
-    } else if (data) {
-        update_buffer(b.get(), data, size);
+    } else if (data && size) {
+        if (!update_buffer(b.get(), data, size)) return nullptr;  // the destructor fixes the counters
     }
     return b;
 }
 
-void D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
+bool D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
     auto* db = static_cast<D3DBuffer*>(b);
-    if (!db || !db->buf || !size) return;
-    if (size > b->size) size = b->size;
+    if (!db || !db->buf || !data || !size || size > b->size) return false;
+    if (take_injected_buffer_update_failure()) return false;
     D3D11_MAPPED_SUBRESOURCE m;
-    if (FAILED(ctx_->Map(db->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
+    if (FAILED(ctx_->Map(db->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return false;
     std::memcpy(m.pData, data, size);
     ctx_->Unmap(db->buf, 0);
     counters().buffer_writes++;
     counters().buffer_write_bytes += size;
+    return true;
 }
 
 bool D3D11Device::write_buffer(Buffer* b, size_t offset, const void* data, size_t size) {
