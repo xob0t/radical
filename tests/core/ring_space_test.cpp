@@ -169,8 +169,10 @@ int main() {
             int32_t next_uid = 1;
             uintptr_t next_addr = 0x10000000u;
             int alloc_calls = 0, alloc_ok = 0, free_calls = 0, bad_frees = 0;
-            BlockHandle alloc_block(size_t size, bool, bool) override {
+            std::vector<bool> quiet_calls;
+            BlockHandle alloc_block(size_t size, bool, bool quiet) override {
                 alloc_calls++;
+                quiet_calls.push_back(quiet);
                 if (allocated + size > capacity) return {};
                 allocated += size;
                 alloc_ok++;
@@ -313,6 +315,47 @@ int main() {
                    "gxm heap: release_empty_shared returns only empty shared blocks");
             heap.free(p1, g1);
             heap.free(p2, g2);
+        }
+
+        // Finding 1d (review): new_block_with_retry when the second attempt also fails:
+        // attempt 1 fails (quiet=true), empty shared blocks are released, attempt 2 fails
+        // (quiet=false), returns nullptr, alloc_calls == 2, and stats() stay consistent.
+        {
+            FakeBackend bk(32 * MiB);
+            GxmHeap heap(bk, kBlock, kGranule, "CDRAM");
+            size_t g1 = 0, g2 = 0, g3 = 0;
+            uint8_t* p1 = heap.alloc(6 * MiB, 16, g1);
+            uint8_t* p2 = heap.alloc(6 * MiB, 16, g2);
+            uint8_t* p3 = heap.alloc(6 * MiB, 16, g3);  // spills to second shared 16 MiB block
+            expect(p1 && p2 && p3 && heap.stats().blocks == 2 && bk.allocated == 32 * MiB,
+                   "gxm heap retry fail: two shared blocks fill 32 MiB");
+            heap.free(p3, g3);  // second shared block is now empty
+            expect(heap.has_empty_shared() && heap.stats().blocks == 2 && heap.stats().used == 12 * MiB &&
+                       heap.stats().allocations == 2,
+                   "gxm heap retry fail: second shared block is empty");
+            bk.alloc_calls = 0;
+            bk.free_calls = 0;
+            bk.quiet_calls.clear();
+            size_t g48 = 0;
+            uint8_t* p48 = heap.alloc(48 * MiB, 16, g48);  // exceeds 32 MiB even after releasing empty shared block
+            expect(p48 == nullptr && bk.alloc_calls == 2 && bk.quiet_calls == std::vector<bool>({true, false}) &&
+                       bk.free_calls == 1 && !heap.has_empty_shared(),
+                   "gxm heap retry fail: 2 alloc attempts, empty shared block released, returns nullptr");
+            expect(heap.stats().blocks == 1 && heap.stats().reserved == 16 * MiB && heap.stats().used == 12 * MiB &&
+                       heap.stats().allocations == 2 && bk.allocated == 16 * MiB && bk.bad_frees == 0,
+                   "gxm heap retry fail: stats() stay consistent with remaining live allocations");
+            // Same when all shared blocks are empty and the retry still fails.
+            heap.free(p1, g1);
+            heap.free(p2, g2);
+            bk.alloc_calls = 0;
+            bk.free_calls = 0;
+            bk.quiet_calls.clear();
+            uint8_t* p48b = heap.alloc(48 * MiB, 16, g48);
+            expect(p48b == nullptr && bk.alloc_calls == 2 && bk.quiet_calls == std::vector<bool>({true, false}) &&
+                       bk.free_calls == 1 && !heap.has_empty_shared() && heap.stats().blocks == 0 &&
+                       heap.stats().reserved == 0 && heap.stats().used == 0 && heap.stats().allocations == 0 &&
+                       bk.allocated == 0 && bk.bad_frees == 0,
+                   "gxm heap retry fail: all-empty retry releases final shared block and leaves stats zeroed");
         }
 
         // Finding 2: RetiredQueue frees finished entries even when an active-scene entry was

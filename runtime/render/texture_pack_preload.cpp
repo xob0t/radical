@@ -436,7 +436,7 @@ Preloader::Enqueued Preloader::Batch::claim(int page, uint64_t serial, bool take
     return p_.claim_locked(page, serial, take_over, notify_);
 }
 
-bool Preloader::enqueue(int page, uint64_t serial) { return claim(page, serial, false) == Enqueued::Queued; }
+bool Preloader::enqueue(int page, uint64_t serial) { return claim(page, serial, false) != Enqueued::No; }
 
 Preloader::Enqueued Preloader::claim_locked(int page, uint64_t serial, bool take_over, bool& should_notify) {
     if (page < 0 || size_t(page) >= slots_.size()) return Enqueued::No;
@@ -445,13 +445,18 @@ Preloader::Enqueued Preloader::claim_locked(int page, uint64_t serial, bool take
     if (stop_ || !started_) return Enqueued::No;
     Enqueued result = Enqueued::Queued;
     if (s.state != State::Idle) {
+        if (working_dropped_locked(page)) {
+            // Cancelled in-flight read: treat it as unowned and adopt it for this trigger whatever its stale
+            // serial or take_over, so the worker publishes the result instead of discarding it.
+            drop_working_ = false;
+            s.serial = serial;
+            c_.adopted++;
+            return Enqueued::Adopted;
+        }
         if (!take_over || s.serial >= serial) return Enqueued::No;
         if (s.state != State::Queued) {
             // Being read or prepared for an older trigger: it is this one's now, so it is dropped no sooner than this
             // trigger's own pages (room_for, begin_main_read) and counted in its band (pending_pages).
-            // If it is the read in flight and budget pressure had marked it to drop, adopting it for a newer trigger
-            // keeps its result.
-            if (s.state == State::Working && working_ == page) drop_working_ = false;
             s.serial = serial;
             c_.adopted++;
             return Enqueued::Adopted;
@@ -482,8 +487,12 @@ Preloader::Enqueued Preloader::claim(int page, uint64_t serial, bool take_over) 
 bool Preloader::pending_locked(int page, uint64_t* serial) const {
     if (page < 0 || size_t(page) >= slots_.size()) return false;
     const Slot& s = slots_[size_t(page)];
+    if (s.state == State::Idle || working_dropped_locked(page)) {
+        if (serial) *serial = 0;
+        return false;
+    }
     if (serial) *serial = s.serial;
-    return s.state != State::Idle;
+    return true;
 }
 
 bool Preloader::pending(int page, uint64_t* serial) const {
@@ -505,7 +514,8 @@ void Preloader::pending_pages_locked(std::vector<int>& out, uint64_t min_serial)
     out.clear();
     for (int r : ready_)
         if (slots_[size_t(r)].serial >= min_serial) out.push_back(r);
-    if (working_ >= 0 && slots_[size_t(working_)].serial >= min_serial) out.push_back(working_);
+    if (working_ >= 0 && !working_dropped_locked(working_) && slots_[size_t(working_)].serial >= min_serial)
+        out.push_back(working_);
     for (int q : queue_)
         if (slots_[size_t(q)].serial >= min_serial) out.push_back(q);
 }

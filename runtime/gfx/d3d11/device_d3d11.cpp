@@ -597,6 +597,7 @@ std::unique_ptr<Buffer> D3D11Device::create_buffer(BufferKind kind, size_t size,
 bool D3D11Device::update_buffer(Buffer* b, const void* data, size_t size) {
     auto* db = static_cast<D3DBuffer*>(b);
     if (!db || !db->buf || !data || !size || size > b->size) return false;
+    if (take_injected_buffer_update_failure()) return false;
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ctx_->Map(db->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return false;
     std::memcpy(m.pData, data, size);

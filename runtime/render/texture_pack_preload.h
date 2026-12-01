@@ -358,6 +358,7 @@ private:
     int first_to_drop(uint64_t below) const;
     void returned(std::vector<uint8_t>&& buf, size_t charge);  // a lease's buffer, from Prepared::reset
     Enqueued claim_locked(int page, uint64_t serial, bool take_over, bool& should_notify);
+    bool working_dropped_locked(int page) const { return page >= 0 && working_ == page && drop_working_ && claimed_ != page; }
     bool pending_locked(int page, uint64_t* serial) const;
     void pending_pages_locked(std::vector<int>& out, uint64_t min_serial) const;
 

@@ -321,6 +321,10 @@ Device* existing_device();
 // (every backend checks take_injected_texture_failure() first). 0 turns it off.
 void inject_texture_failures(int n);
 bool take_injected_texture_failure();
+// For the probes: the next n update_buffer calls fail (as if mapping or replacement allocation
+// failed). 0 turns it off.
+void inject_buffer_update_failures(int n);
+bool take_injected_buffer_update_failure();
 // Memory pressure. When a backend can't get device memory for a texture or render target (an
 // injected failure counts), it asks the reclaim handler for `bytes` before it gives up or falls
 // back to slower memory (sceGxm: LPDDR), and tries again while the handler gives something back.

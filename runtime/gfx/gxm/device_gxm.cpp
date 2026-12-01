@@ -1163,6 +1163,7 @@ std::unique_ptr<Buffer> GxmDevice::create_buffer(BufferKind kind, size_t size, c
 bool GxmDevice::update_buffer(Buffer* buf, const void* data, size_t size) {
     auto* b = static_cast<GxmBuffer*>(buf);
     if (!b || !data || !size || size > b->size) return false;
+    if (take_injected_buffer_update_failure()) return false;
     // Earlier draws keep what they read: the new contents go to fresh transient memory.
     if (uint8_t* p = transient(size)) {
         std::memcpy(p, data, size);
