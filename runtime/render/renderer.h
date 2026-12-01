@@ -71,6 +71,28 @@ void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, i
 // Drops what is queued for no camera in particular before the frame ends (probes).
 void discard_frame_queue();
 
+// --- batched quads (Radical.QuadBatch) ---------------------------------------------------
+//
+// Generic 2D quad batcher: collects textured quads (4 corners 0=RT, 1=RB, 2=LT, 3=LB; triangles
+// 0,1,2 and 2,1,3), redirects stand-in textures through the open texture pack without allocating
+// per-frame Mesh copies, merges consecutive runs sharing material/page/properties, and submits them
+// into the camera's draw queue sorted by z alongside Graphics.DrawMesh calls.
+struct QuadPush {
+    Texture* texture = nullptr;
+    Material* material = nullptr;
+    float pos[4][2] = {};
+    float uv[4][2] = {};
+    float z = 0.0f;
+    int32_t color_prop = -1;
+    float color[4] = {0, 0, 0, 0};
+    int32_t vec_prop = -1;
+    float vec[4] = {0, 0, 0, 0};
+};
+void quad_batch_push(const QuadPush& q);
+void quad_batch_draw_now(RenderTexture* target, float half_w, float half_h, const QuadPush& q);
+void quad_batch_flush(Camera* camera);
+void quad_batch_discard();
+
 // --- GL ----------------------------------------------------------------------------------
 
 void gl_push_matrix();

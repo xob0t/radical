@@ -137,6 +137,11 @@ struct Mapping {
     int page = -1;
     gfx::Sampler sampler;        // the page's: the stand-in's filter, Repeat
 };
+struct QuadMap {
+    int page = -1;
+    float ku = 1.0f, kv = 1.0f;
+    gfx::Sampler sampler;
+};
 enum class MapResult {
     Mapped,
     NoFrame,      // the texels its UVs reach lie in no single frame and its border
@@ -144,6 +149,10 @@ enum class MapResult {
 };
 // submesh < 0: every submesh.
 MapResult map(Texture2D* stand_in, Mesh* mesh, int submesh, const gfx::Sampler& sampler, Mapping& out);
+// Maps a single UV rect [u0, u1] x [v0, v1] of `stand_in` to its packed page and exact power-of-two
+// torus UV scale (ku, kv), without creating a Mesh copy.
+MapResult map_uv_rect(Texture2D* stand_in, double u0, double v0, double u1, double v1, const gfx::Sampler& sampler,
+                      QuadMap& out);
 const char* map_result_name(MapResult r);
 
 // A page's device texture, loaded if needed and pinned until release(). Null if the page can't be

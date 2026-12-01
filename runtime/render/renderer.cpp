@@ -48,6 +48,22 @@ struct PassSnapshot {
 };
 PassSnapshot g_pass;
 
+struct QuadVertex {
+    float pos[3];
+    float uv[2];
+};
+
+struct QuadBatchData {
+    std::vector<QuadVertex> vertices;
+    std::vector<uint16_t> indices;
+};
+
+struct StagedQuad {
+    QuadPush q;
+    uint64_t queue_seq = 0;
+};
+std::vector<StagedQuad> g_staged_quads;
+
 struct Queued {
     Mesh* mesh;
     int submesh;
@@ -58,6 +74,16 @@ struct Queued {
     PropertySheet props;
     bool has_props;
     uint64_t order;
+    // Non-null for batched quad runs submitted via quad_batch_flush() instead of a Mesh.
+    std::shared_ptr<QuadBatchData> quad_data;
+    uint32_t quad_first_vert = 0, quad_vert_count = 0;
+    uint32_t quad_first_idx = 0, quad_idx_count = 0;
+    float quad_sort_z = 0.0f;
+    int quad_page = -1;
+    float quad_ku = 1.0f, quad_kv = 1.0f;
+    gfx::Sampler quad_sampler;
+    bool quad_independent = false;
+    Texture2D* quad_stand_in = nullptr;
 };
 std::vector<Queued> g_queue;
 uint64_t g_queue_order = 0;
@@ -1274,9 +1300,20 @@ std::vector<Item> resolve_queue(Camera* cam) {
     std::vector<Item> items;
     for (Queued& q : g_queue) {
         if (q.camera ? q.camera != cam : !((cam->culling_mask >> (q.layer & 31)) & 1u)) continue;
-        if (!q.mesh || !q.material || !q.material->shader || !q.material->shader->data) continue;
+        if ((!q.mesh && !q.quad_data) || !q.material || !q.material->shader || !q.material->shader->data) continue;
         Item it;
         it.q = &q;
+        if (q.quad_data) {
+            it.stand_in = q.quad_stand_in;
+            if (q.quad_page >= 0 || q.quad_independent) {
+                it.sub.prop = builtins().main_tex;
+                it.sub.page = q.quad_page;
+                it.sub.sampler = q.quad_sampler;
+                it.sub.independent = q.quad_independent;
+            }
+            items.push_back(std::move(it));
+            continue;
+        }
         it.mesh = it.source = q.mesh;
         // Here, not at DrawMesh: a material's own texture is read when the camera draws, as in Unity.
         if (texture_pack::active())
@@ -1285,6 +1322,55 @@ std::vector<Item> resolve_queue(Camera* cam) {
         items.push_back(std::move(it));
     }
     return items;
+}
+
+void draw_quad_run(Item& it, const DrawEnv& identity_env) {
+    Queued& q = *it.q;
+    const ShaderData& sd = *q.material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub || !q.quad_data || q.quad_vert_count == 0 || q.quad_idx_count == 0) return;
+    const bool had_page = it.sub.page >= 0;
+    if (had_page) acquire_item(it, nullptr);
+    const bool using_page = had_page && it.sub.page >= 0 && it.sub.gpu != nullptr;
+
+    const QuadVertex* verts = &q.quad_data->vertices[q.quad_first_vert];
+    std::vector<QuadVertex> unscaled;
+    if (had_page && !using_page && (q.quad_ku != 1.0f || q.quad_kv != 1.0f)) {
+        // Rare OOM/bad-page fallback: restore original source UVs for the stand-in's decoded source.
+        unscaled.assign(verts, verts + q.quad_vert_count);
+        const float inv_u = 1.0f / q.quad_ku, inv_v = 1.0f / q.quad_kv;
+        for (QuadVertex& v : unscaled) {
+            v.uv[0] *= inv_u;
+            v.uv[1] *= inv_v;
+        }
+        verts = unscaled.data();
+    }
+    const size_t voff = ring_write(gfx::BufferKind::Vertex, verts, size_t(q.quad_vert_count) * sizeof(QuadVertex));
+    const size_t ioff =
+        ring_write(gfx::BufferKind::Index, &q.quad_data->indices[q.quad_first_idx], size_t(q.quad_idx_count) * 2);
+    if (voff != SIZE_MAX && ioff != SIZE_MAX) {
+        static const gfx::VertexAttrib attribs[2] = {
+            {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+            {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
+        };
+        gfx::DrawCall c;
+        c.attribs = attribs;
+        c.attrib_count = 2;
+        c.streams[0] = {g_ring[0].buf.get(), uint32_t(sizeof(QuadVertex)), uint32_t(voff)};
+        c.stream_count = 1;
+        c.index_buffer = g_ring[1].buf.get();
+        c.index32 = false;
+        c.index_count = q.quad_idx_count;
+        c.first_index = uint32_t(ioff / 2);
+        c.base_vertex = 0;
+        c.topology = gfx::Topology::Triangles;
+        Props p = props_of(it, &sd);
+        for (const ShaderPass& pass : sub->passes) {
+            if (!pass_drawn_by_camera(pass)) continue;
+            draw_pass(sd, pass, p, q.material->keywords, identity_env, c);
+        }
+    }
+    release_item(it);
 }
 
 void draw_items(Camera* cam, std::vector<Item>& items) {
@@ -1302,7 +1388,7 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
     std::vector<Key> keys;
     for (Item& it : items) {
         // The queued mesh's bounds, not a page copy's.
-        Vector3 c = it.q->matrix.point(it.q->mesh->center);
+        Vector3 c = it.q->quad_data ? Vector3{0, 0, it.q->quad_sort_z} : it.q->matrix.point(it.q->mesh->center);
         Vector3 d{c.x - cam_pos.x, c.y - cam_pos.y, c.z - cam_pos.z};
         float dist = cam->orthographic ? d.x * fwd.x + d.y * fwd.y + d.z * fwd.z : std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
         keys.push_back({&it, it.q->material->queue(), dist});
@@ -1322,6 +1408,11 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
     for (const Key& k : keys) {
         Item& it = *k.it;
         Queued& q = *it.q;
+        if (q.quad_data) {
+            flush_batch(batch);
+            draw_quad_run(it, identity_env);
+            continue;
+        }
         const ShaderData& sd = *q.material->shader->data;
         const SubShader* sub = sd.active();
         if (!sub) continue;
@@ -1564,7 +1655,15 @@ void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, i
                 const MaterialPropertyBlock* props) {
     render_counters().draw_mesh++;
     if (!mesh || !mat) return;
-    Queued q{mesh, submesh, matrix, mat, layer, cam, PropertySheet(), props != nullptr, g_queue_order++};
+    Queued q{};
+    q.mesh = mesh;
+    q.submesh = submesh;
+    q.matrix = matrix;
+    q.material = mat;
+    q.layer = layer;
+    q.camera = cam;
+    q.has_props = props != nullptr;
+    q.order = g_queue_order++;
     if (props) q.props = props->props;
     g_queue.push_back(std::move(q));
 }
@@ -1572,6 +1671,225 @@ void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, i
 void discard_frame_queue() {
     g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [](const Queued& q) { return q.camera == nullptr; }),
                   g_queue.end());
+}
+
+namespace {
+
+void fill_quad_props(const QuadPush& q, PropertySheet& props) {
+    if (q.texture) props.set_texture(builtins().main_tex, q.texture);
+    if (q.color_prop >= 0) props.set_vector(q.color_prop, q.color);
+    if (q.vec_prop >= 0) props.set_vector(q.vec_prop, q.vec);
+}
+
+struct QuadPackPlan {
+    Texture2D* stand_in = nullptr;
+    int page = -1;
+    float ku = 1.0f, kv = 1.0f;
+    gfx::Sampler sampler;
+    bool independent = false;
+};
+
+// Checks whether a material's camera passes may redirect `stand_in` to a texture pack page,
+// and maps the quad's UV rect to its page and exact torus scale.
+QuadPackPlan resolve_quad_pack(const QuadPush& q, const PropertySheet& override_props, int pass_index) {
+    QuadPackPlan plan;
+    if (!texture_pack::active() || !device() || !q.material || !q.material->shader || !q.material->shader->data) return plan;
+    if (!texture_pack::is_stand_in(q.texture)) return plan;
+    auto* stand_in = static_cast<Texture2D*>(q.texture);
+    const ShaderData& sd = *q.material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return plan;
+    Props p{&override_props, &q.material->props, &sd, nullptr};
+    bool reads = false, to_page = true, other = false, independent = true;
+    for (size_t i = 0; i < sub->passes.size(); i++) {
+        const ShaderPass& pass = sub->passes[i];
+        if (pass_index >= 0 ? int(i) != pass_index : !pass_drawn_by_camera(pass)) continue;
+        const ProgramVariant *vs, *ps;
+        if (!drawable(pass, sd, q.material->keywords, vs, ps)) continue;
+        const PassUse use = pass_use(vs, ps, q.texture, p);
+        if (use == PassUse::None) continue;
+        reads = true;
+        if (use == PassUse::Other) {
+            other = true;
+            break;
+        }
+        const texture_pack::ManifestPass* decl = declaration_for(vs, ps);
+        if (!decl || !(decl->kind & texture_pack::kSamplesUV0)) to_page = false;
+        if (!decl || !(decl->kind & texture_pack::kZeroIndependent) || !zero_holds(*decl, vs, ps, p)) independent = false;
+    }
+    if (!reads) return plan;
+    plan.stand_in = stand_in;
+    if (other) {
+        texture_pack::count(texture_pack::Outcome::DecodedPass, stand_in);
+        return plan;
+    }
+    if (to_page) {
+        double u0 = q.uv[0][0], u1 = q.uv[0][0], v0 = q.uv[0][1], v1 = q.uv[0][1];
+        for (int k = 1; k < 4; k++) {
+            u0 = std::min<double>(u0, q.uv[k][0]);
+            u1 = std::max<double>(u1, q.uv[k][0]);
+            v0 = std::min<double>(v0, q.uv[k][1]);
+            v1 = std::max<double>(v1, q.uv[k][1]);
+        }
+        texture_pack::QuadMap qm;
+        const texture_pack::MapResult r = texture_pack::map_uv_rect(stand_in, u0, v0, u1, v1, stand_in->sampler(), qm);
+        if (r == texture_pack::MapResult::Mapped) {
+            plan.page = qm.page;
+            plan.ku = qm.ku;
+            plan.kv = qm.kv;
+            plan.sampler = qm.sampler;
+            return plan;
+        }
+        if (independent) {
+            plan.independent = true;
+            texture_pack::count(texture_pack::Outcome::Independent, stand_in);
+            return plan;
+        }
+        texture_pack::count(r == texture_pack::MapResult::NoFrame ? texture_pack::Outcome::DecodedNoFrame
+                                                                  : texture_pack::Outcome::DecodedUnsupported,
+                            stand_in);
+        return plan;
+    }
+    if (independent) {
+        plan.independent = true;
+        texture_pack::count(texture_pack::Outcome::Independent, stand_in);
+        return plan;
+    }
+    texture_pack::count(texture_pack::Outcome::DecodedPass, stand_in);
+    return plan;
+}
+
+bool same_f4(const float a[4], const float b[4]) { return std::memcmp(a, b, 16) == 0; }
+
+}  // namespace
+
+void quad_batch_push(const QuadPush& q) {
+    if (!q.material) return;
+    g_staged_quads.push_back(StagedQuad{q, g_queue_order});
+}
+
+void quad_batch_discard() { g_staged_quads.clear(); }
+
+void quad_batch_flush(Camera* camera) {
+    if (g_staged_quads.empty()) return;
+    auto data = std::make_shared<QuadBatchData>();
+    data->vertices.reserve(g_staged_quads.size() * 4);
+    data->indices.reserve(g_staged_quads.size() * 6);
+
+    struct RunMeta {
+        QuadPush first;
+        uint64_t queue_seq = 0;
+        QuadPackPlan plan;
+        uint32_t first_vert = 0, vert_count = 0;
+        uint32_t first_idx = 0, idx_count = 0;
+    };
+    std::vector<RunMeta> runs;
+    runs.reserve(32);
+
+    PropertySheet scratch_props;
+    for (const StagedQuad& sq : g_staged_quads) {
+        const QuadPush& q = sq.q;
+        scratch_props.clear();
+        fill_quad_props(q, scratch_props);
+        const QuadPackPlan plan = resolve_quad_pack(q, scratch_props, -1);
+
+        const bool merge =
+            !runs.empty() && runs.back().queue_seq == sq.queue_seq && runs.back().first.material == q.material &&
+            runs.back().first.texture == q.texture && runs.back().plan.page == plan.page &&
+            runs.back().plan.independent == plan.independent && runs.back().first.color_prop == q.color_prop &&
+            runs.back().first.vec_prop == q.vec_prop &&
+            (q.color_prop < 0 || same_f4(runs.back().first.color, q.color)) &&
+            (q.vec_prop < 0 || same_f4(runs.back().first.vec, q.vec)) && runs.back().vert_count + 4 <= 65535;
+        if (!merge) {
+            RunMeta rm;
+            rm.first = q;
+            rm.queue_seq = sq.queue_seq;
+            rm.plan = plan;
+            rm.first_vert = uint32_t(data->vertices.size());
+            rm.first_idx = uint32_t(data->indices.size());
+            runs.push_back(rm);
+        }
+        RunMeta& cur = runs.back();
+        const uint16_t base = uint16_t(cur.vert_count);
+        for (int k = 0; k < 4; k++) {
+            data->vertices.push_back(QuadVertex{
+                {q.pos[k][0], q.pos[k][1], q.z},
+                {q.uv[k][0] * plan.ku, q.uv[k][1] * plan.kv},
+            });
+        }
+        const uint16_t tris[6] = {uint16_t(base),     uint16_t(base + 1), uint16_t(base + 2),
+                                  uint16_t(base + 2), uint16_t(base + 1), uint16_t(base + 3)};
+        data->indices.insert(data->indices.end(), tris, tris + 6);
+        cur.vert_count += 4;
+        cur.idx_count += 6;
+    }
+
+    const uint64_t quad_count = g_staged_quads.size();
+    g_staged_quads.clear();
+
+    for (const RunMeta& rm : runs) {
+        Queued entry{};
+        entry.mesh = nullptr;
+        entry.submesh = 0;
+        entry.matrix = Matrix4::identity();
+        entry.material = rm.first.material;
+        entry.layer = 0;
+        entry.camera = camera;
+        fill_quad_props(rm.first, entry.props);
+        entry.has_props = true;
+        entry.order = g_queue_order++;
+        entry.quad_data = data;
+        entry.quad_first_vert = rm.first_vert;
+        entry.quad_vert_count = rm.vert_count;
+        entry.quad_first_idx = rm.first_idx;
+        entry.quad_idx_count = rm.idx_count;
+        entry.quad_sort_z = rm.first.z;
+        entry.quad_page = rm.plan.page;
+        entry.quad_ku = rm.plan.ku;
+        entry.quad_kv = rm.plan.kv;
+        entry.quad_sampler = rm.plan.sampler;
+        entry.quad_independent = rm.plan.independent;
+        entry.quad_stand_in = rm.plan.stand_in;
+        g_queue.push_back(std::move(entry));
+    }
+    render_counters().draw_mesh += runs.size();
+    render_counters().batches += runs.size();
+    render_counters().batched_draws += quad_count;
+}
+
+void quad_batch_draw_now(RenderTexture* target, float half_w, float half_h, const QuadPush& q) {
+    if (!target || !q.material || !q.material->shader || !q.material->shader->data || !device()) return;
+    PropertySheet override_props;
+    fill_quad_props(q, override_props);
+    const QuadPackPlan plan = resolve_quad_pack(q, override_props, 0);
+    Item it;
+    it.stand_in = plan.stand_in;
+    if (plan.page >= 0 || plan.independent) {
+        it.sub.prop = builtins().main_tex;
+        it.sub.page = plan.page;
+        it.sub.sampler = plan.sampler;
+        it.sub.independent = plan.independent;
+    }
+    if (it.sub.page >= 0) acquire_item(it, nullptr);
+    const bool using_page = plan.page >= 0 && it.sub.page >= 0 && it.sub.gpu != nullptr;
+    const float ku = using_page ? plan.ku : 1.0f, kv = using_page ? plan.kv : 1.0f;
+
+    auto vert = [&](int k) -> ImmVertex {
+        return ImmVertex{{q.pos[k][0], q.pos[k][1], 0.0f}, {q.uv[k][0] * ku, q.uv[k][1] * kv, 0.0f}, {1, 1, 1, 1}};
+    };
+    const std::vector<ImmVertex> tris = {vert(0), vert(1), vert(2), vert(2), vert(1), vert(3)};
+
+    RenderTexture* saved_active = g_active;
+    MatrixState saved_gl = g_gl;
+    set_active_target(target);
+    gl_load_pixel_matrix(-half_w, half_w, -half_h, half_h);
+    Props p{&override_props, &q.material->props, q.material->shader->data.get(), it.sub.prop >= 0 ? &it.sub : nullptr};
+    draw_immediate(tris, gfx::Topology::Triangles, *q.material->shader->data, 0, p, q.material->keywords,
+                   Matrix4::identity());
+    g_gl = saved_gl;
+    set_active_target(saved_active);
+    release_item(it);
+    render_counters().draw_mesh_now++;
 }
 
 // --- GL --------------------------------------------------------------------------------------

@@ -11,6 +11,7 @@
 #include "core/object.h"
 #include "core/platform.h"
 #include "render/objects.h"
+#include "render/renderer.h"
 #include "render/texture_pack.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
@@ -58,5 +59,69 @@ RADICAL_ICALL("Radical.TexturePack::LoadImage(UnityEngine.Texture2D,UnityEngine.
     if (!tex || !text) return false;
     return render::texture_pack::adopt_text_asset(tex, text, mark_non_readable);
 }
+
+namespace {
+bool unpack_quad(Il2CppObject* tex_obj, Il2CppObject* mat_obj, Il2CppArray* coords_arr, int32_t color_prop,
+                 int32_t vec_prop, size_t min_len, render::QuadPush& out, const float*& raw) {
+    if (!mat_obj || !coords_arr) return false;
+    if (il2cpp::il2cpp_array_length(coords_arr) < min_len) return false;
+    auto* mat = object_cast<render::Material>(managed::cached_ptr(mat_obj));
+    if (!mat) return false;
+    render::Texture* tex = tex_obj ? object_cast<render::Texture>(managed::cached_ptr(tex_obj)) : nullptr;
+    raw = static_cast<const float*>(managed::array_data(coords_arr));
+    if (!raw) return false;
+    out.texture = tex;
+    out.material = mat;
+    for (int k = 0; k < 4; k++) {
+        out.pos[k][0] = raw[k * 2];
+        out.pos[k][1] = raw[k * 2 + 1];
+        out.uv[k][0] = raw[9 + k * 2];
+        out.uv[k][1] = raw[9 + k * 2 + 1];
+    }
+    out.z = raw[8];
+    out.color_prop = color_prop;
+    if (color_prop >= 0) {
+        for (int k = 0; k < 4; k++) out.color[k] = raw[17 + k];
+    }
+    out.vec_prop = vec_prop;
+    if (vec_prop >= 0) {
+        for (int k = 0; k < 4; k++) out.vec[k] = raw[21 + k];
+    }
+    return true;
+}
+}  // namespace
+
+// static extern void Radical.QuadBatch.Push(Texture tex, Material mat, float[] coords, int colorPropId, int vecPropId)
+RADICAL_ICALL("Radical.QuadBatch::Push(UnityEngine.Texture,UnityEngine.Material,System.Single[],System.Int32,System.Int32)",
+              void, radical_quad_batch_push,
+              (Il2CppObject* tex_obj, Il2CppObject* mat_obj, Il2CppArray* coords, int32_t color_prop, int32_t vec_prop)) {
+    render::QuadPush q;
+    const float* raw = nullptr;
+    if (!unpack_quad(tex_obj, mat_obj, coords, color_prop, vec_prop, 25, q, raw)) return;
+    render::quad_batch_push(q);
+}
+
+// static extern void Radical.QuadBatch.DrawNow(RenderTexture target, Texture tex, Material mat, float[] coords, int colorPropId, int vecPropId)
+RADICAL_ICALL("Radical.QuadBatch::DrawNow(UnityEngine.RenderTexture,UnityEngine.Texture,UnityEngine.Material,System.Single[],System.Int32,System.Int32)",
+              void, radical_quad_batch_draw_now,
+              (Il2CppObject* target_obj, Il2CppObject* tex_obj, Il2CppObject* mat_obj, Il2CppArray* coords,
+               int32_t color_prop, int32_t vec_prop)) {
+    if (!target_obj) return;
+    auto* rt = object_cast<render::RenderTexture>(managed::cached_ptr(target_obj));
+    if (!rt) return;
+    render::QuadPush q;
+    const float* raw = nullptr;
+    if (!unpack_quad(tex_obj, mat_obj, coords, color_prop, vec_prop, 27, q, raw)) return;
+    render::quad_batch_draw_now(rt, raw[25], raw[26], q);
+}
+
+// static extern void Radical.QuadBatch.Flush(Camera camera)
+RADICAL_ICALL("Radical.QuadBatch::Flush(UnityEngine.Camera)", void, radical_quad_batch_flush, (Il2CppObject* cam_obj)) {
+    auto* cam = cam_obj ? object_cast<Camera>(managed::cached_ptr(cam_obj)) : nullptr;
+    render::quad_batch_flush(cam);
+}
+
+// static extern void Radical.QuadBatch.Discard()
+RADICAL_ICALL("Radical.QuadBatch::Discard()", void, radical_quad_batch_discard, ()) { render::quad_batch_discard(); }
 
 }  // namespace
