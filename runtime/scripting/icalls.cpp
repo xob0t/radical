@@ -92,6 +92,9 @@ void count_call(size_t index, uint64_t return_address) {
 }
 
 bool is_engine_image(const char* name) { return std::strncmp(name, "UnityEngine", 11) == 0; }
+// Icalls Radical offers a game port's code (docs/game-pack.md, "Engine hooks"): registrations whose names start with
+// this namespace are bound in whichever image declares their class.
+constexpr const char* kRadicalNamespace = "Radical";
 
 #if defined(__arm__)
 #if !defined(__ARM_PCS_VFP)
@@ -201,15 +204,35 @@ bool bind_all() {
     size_t count = 0;
     const Il2CppAssembly** assemblies = il2cpp::il2cpp_domain_get_assemblies(il2cpp::il2cpp_domain_get(), &count);
     int images = 0;
+    // Radical's own icalls (kRadicalNamespace): the classes the registrations name, looked up by name in the other
+    // images, where a game port's code declares them (docs/game-pack.md, "Engine hooks").
+    std::vector<std::pair<std::string, std::string>> radical_classes;
+    for (Registration* r = g_registrations; r; r = r->next) {
+        const std::string name = r->name;
+        const size_t colons = name.find("::"), dot = name.rfind('.', colons);
+        if (name.compare(0, std::strlen(kRadicalNamespace) + 1, std::string(kRadicalNamespace) + ".") != 0 ||
+            colons == std::string::npos || dot == std::string::npos)
+            continue;
+        std::pair<std::string, std::string> k(name.substr(0, dot), name.substr(dot + 1, colons - dot - 1));
+        if (std::find(radical_classes.begin(), radical_classes.end(), k) == radical_classes.end()) radical_classes.push_back(k);
+    }
     for (size_t a = 0; a < count; a++) {
         const Il2CppImage* image = il2cpp::il2cpp_assembly_get_image(assemblies[a]);
         const char* image_name = il2cpp::il2cpp_image_get_name(image);
-        if (!is_engine_image(image_name)) continue;
-        images++;
-        size_t classes = il2cpp::il2cpp_image_get_class_count(image);
-        for (size_t c = 0; c < classes; c++) {
-            Il2CppClass* klass = const_cast<Il2CppClass*>(il2cpp::il2cpp_image_get_class(image, c));
-            if (!klass) continue;
+        std::vector<Il2CppClass*> klasses;
+        if (is_engine_image(image_name)) {
+            images++;
+            const size_t classes = il2cpp::il2cpp_image_get_class_count(image);
+            for (size_t c = 0; c < classes; c++)
+                if (Il2CppClass* k = const_cast<Il2CppClass*>(il2cpp::il2cpp_image_get_class(image, c))) klasses.push_back(k);
+        } else {
+            for (const auto& rc : radical_classes)
+                if (Il2CppClass* k = il2cpp::il2cpp_class_from_name(image, rc.first.c_str(), rc.second.c_str())) {
+                    klasses.push_back(k);
+                    RLOG("icalls", "%s declares %s.%s: Radical's icalls bound there", image_name, rc.first.c_str(), rc.second.c_str());
+                }
+        }
+        for (Il2CppClass* klass : klasses) {
             void* iter = nullptr;
             while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(klass, &iter)) {
                 uint32_t iflags = 0;
@@ -278,8 +301,14 @@ bool bind_all() {
         }
         il2cpp::il2cpp_add_internal_call(ic.name.c_str(), reinterpret_cast<Il2CppMethodPointer>(thunk));
     }
-    for (Registration* r = g_registrations; r; r = r->next)
-        if (!r->used) RWARN("icalls", "implementation matches no metadata method: %s", r->name);
+    for (Registration* r = g_registrations; r; r = r->next) {
+        if (r->used) continue;
+        if (std::strncmp(r->name, kRadicalNamespace, std::strlen(kRadicalNamespace)) == 0 &&
+            r->name[std::strlen(kRadicalNamespace)] == '.')
+            RLOG("icalls", "not declared by the game's code: %s", r->name);  // a hook the port doesn't use
+        else
+            RWARN("icalls", "implementation matches no metadata method: %s", r->name);
+    }
     return !g_icalls.empty();
 }
 

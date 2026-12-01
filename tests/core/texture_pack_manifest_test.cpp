@@ -77,7 +77,15 @@ struct SourceRec {
 struct Builder {
     std::vector<PageRec> page_recs;
     std::vector<SourceRec> source_recs;
-    std::vector<uint8_t> passes, groups;
+    std::vector<uint8_t> passes;
+    // Groups as records, written for the format asked for: format 8 has each group's flags.
+    struct GroupRec {
+        std::string name;
+        std::vector<int> members;
+        int count;
+        uint32_t flags;
+    };
+    std::vector<GroupRec> groups;
     // Format 7's containers; with none given, one called "pages.bin" holds every page.
     std::vector<ContainerRec> container_recs;
     uint32_t npages = 0, npasses = 0, nsources = 0, ngroups = 0;
@@ -97,12 +105,20 @@ struct Builder {
         }
         return at;
     }
-    void group(const std::string& name, const std::vector<int>& members, int count = -1) {
-        put(groups, name.size(), 2);
-        groups.insert(groups.end(), name.begin(), name.end());
-        put(groups, uint32_t(count < 0 ? int(members.size()) : count), 4);
-        for (int p : members) put(groups, uint32_t(p), 2);
+    void group(const std::string& name, const std::vector<int>& members, int count = -1, uint32_t flags = 0) {
+        groups.push_back({name, members, count, flags});
         ngroups++;
+    }
+    std::vector<uint8_t> group_bytes(uint32_t version) const {
+        std::vector<uint8_t> o;
+        for (const GroupRec& r : groups) {
+            put(o, r.name.size(), 2);
+            o.insert(o.end(), r.name.begin(), r.name.end());
+            if (version >= 8) put(o, r.flags, 4);
+            put(o, uint32_t(r.count < 0 ? int(r.members.size()) : r.count), 4);
+            for (int p : r.members) put(o, uint32_t(p), 2);
+        }
+        return o;
     }
     // stored < 0: `bytes` (uncompressed). Format 4 and older have no codec and no stored size.
     void page(const std::string& name, int w, int h, int fmt, uint32_t bytes, int codec = kCodecNone, int64_t stored = -1,
@@ -220,7 +236,10 @@ struct Builder {
         o.insert(o.end(), passes.begin(), passes.end());
         const std::vector<uint8_t> src = sources(version);
         o.insert(o.end(), src.begin(), src.end());
-        if (version >= 4) o.insert(o.end(), groups.begin(), groups.end());
+        if (version >= 4) {
+            const std::vector<uint8_t> gr = group_bytes(version);
+            o.insert(o.end(), gr.begin(), gr.end());
+        }
         return o;
     }
 };
@@ -467,7 +486,8 @@ int main() {
                    m.passes.size() == 2 && m.passes[1].zero_property == "_Color" && m.passes[1].mask == 15 &&
                    m.passes[0].kind == kSamplesUV0 && m.index_cells == 1 + 2 && m.index_entries == 3 &&
                    m.passes[0].gxm_declared() && m.passes[0].gxm_vs_sha256[0] == 5 && m.passes[0].gxm_ps_sha256[0] == 6 &&
-                   !m.passes[1].gxm_declared() && m.version == 7 && m.sources_by_xxh3() && m.groups.size() == 2 && m.groups[0].name == "scenes:1,2" &&
+                   !m.passes[1].gxm_declared() && m.version == 8 && m.sources_by_xxh3() && m.groups.size() == 2 && m.groups[0].name == "scenes:1,2" &&
+                   m.group_flags() && !m.groups[0].named() && m.groups[0].flags == 0 &&
                    m.groups[0].pages.size() == 2 && m.groups[0].pages[1] == 1 && m.groups[1].pages.size() == 1 &&
                    m.pages[0].codec == kCodecNone && m.pages[0].stored == m.pages[0].bytes && m.pages[1].stored == 16 * 8 * 2,
                "parses a well-formed manifest" + (ok ? std::string() : " (" + why + ")"));
@@ -628,7 +648,7 @@ int main() {
         Manifest m;
         std::string why;
         bool ok = parse_manifest(data.data(), data.size(), m, why);
-        expect(ok && m.version == 7 && m.pages[0].codec == kCodecLz4 && m.pages[0].stored == 100 && m.pages[0].bytes == texels &&
+        expect(ok && m.version == kManifestVersion && m.pages[0].codec == kCodecLz4 && m.pages[0].stored == 100 && m.pages[0].bytes == texels &&
                    m.pages[1].codec == kCodecLz4 && m.pages[1].stored == 40 && m.pages[1].format == kRGBA4444,
                "parses LZ4 pages: their stored and texel sizes" + (ok ? std::string() : " (" + why + ")"));
         data = lz4_page(kCodecLz4, int64_t(lz4_bound(texels)));
@@ -691,10 +711,50 @@ int main() {
         refuses("a group cut short", cut);
         std::vector<uint8_t> many = good().bytes();
         many[28] = 0xff;
-        many[29] = 0xff;  // 65535 groups of at least 9 bytes
+        many[29] = 0xff;  // 65535 groups of at least 13 bytes
         refuses("a group count the file can't hold", many, "don't fit");
         many[30] = 1;
         refuses("a group count over the cap", many, "more than");
+    }
+    // Format 8: named groups (flags), their pages in any order, each once; names unique. Format 7 has no flags.
+    {
+        Builder b = good();
+        b.group("app:Title", {1, 0}, -1, kGroupNamed);
+        std::vector<uint8_t> data = b.bytes();
+        Manifest m;
+        std::string why;
+        bool ok = parse_manifest(data.data(), data.size(), m, why);
+        expect(ok && m.groups.size() == 3 && m.groups[2].named() && m.groups[2].name == "app:Title" &&
+                   m.groups[2].pages.size() == 2 && m.groups[2].pages[0] == 1 && m.groups[2].pages[1] == 0 && !m.groups[0].named(),
+               "parses a named group whose pages are in its read order" + (ok ? std::string() : " (" + why + ")"));
+        data = good().bytes(7);
+        ok = parse_manifest(data.data(), data.size(), m, why);
+        expect(ok && m.version == 7 && !m.group_flags() && m.groups.size() == 2 && !m.groups[0].named() && !m.groups[1].named(),
+               "parses format 7, whose groups have no flags" + (ok ? std::string() : " (" + why + ")"));
+        Builder twice7 = good();
+        twice7.group("lang-JP", {0});
+        data = twice7.bytes(7);
+        expect(parse_manifest(data.data(), data.size(), m, why), "format 7 still takes two groups of one name");
+        refuses("two groups of one name (format 8)", twice7.bytes(), "the same name as group 1");
+        Builder dup2 = good();
+        dup2.page("p002.bin", 8, 8, kRGBA8, 8 * 8 * 4);
+        dup2.group("app:Title", {1, 0, 1}, -1, kGroupNamed);
+        refuses("a named group naming a page twice", dup2.bytes(), "twice");
+        Builder flags = good();
+        flags.group("x", {0}, -1, 2);
+        refuses("a group with unknown flags", flags.bytes(), "unknown flags");
+        Builder draw = good();
+        draw.group("x", {1, 0}, -1, 0);
+        refuses("a draw group whose pages aren't increasing (format 8)", draw.bytes(), "strictly increasing");
+        Builder named7 = good();
+        named7.group("app:Title", {1, 0});
+        refuses("format 7: a group whose pages aren't increasing", named7.bytes(7), "strictly increasing");
+        Builder nopages = good();
+        nopages.group("app:Title", {}, -1, kGroupNamed);
+        refuses("an empty named group", nopages.bytes(), "no pages");
+        Builder missing = good();
+        missing.group("app:Title", {5}, -1, kGroupNamed);
+        refuses("a named group naming a page that isn't there", missing.bytes(), "no page 5");
     }
     // Damage.
     {
@@ -707,7 +767,7 @@ int main() {
         extra.push_back(0);
         refuses("a byte after the last record", extra);
         refuses("format 1", good().bytes(1));
-        refuses("format 8", good().bytes(8), "version");
+        refuses("format 9", good().bytes(9), "version");
         refuses("format 2 (passes without Cg digests, and the weaker kSamplesUV0)", good().bytes(2), "version");
         std::vector<uint8_t> magic = data;
         magic[0] = 'X';

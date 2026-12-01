@@ -167,7 +167,11 @@ public:
     // Queues a page: ahead of every page of an older trigger, behind those of its own and newer
     // ones. False if it is already queued, being read or prepared, its read takes more than the cap
     // (texels and compressed bytes), or the worker isn't running. Never allocates.
-    bool enqueue(int page, uint64_t serial);
+    // With `promote` (a group the game's code named, texture_pack::preload_group), a page already
+    // queued for an older trigger is moved up to this one's place (true, counted as promoted, not
+    // queued), and one already prepared for an older trigger becomes this trigger's, so newer
+    // triggers' pages don't drop it before older ones' (false).
+    bool enqueue(int page, uint64_t serial, bool promote = false);
     // Whether a page is queued, being read or prepared.
     bool pending(int page) const;
     // Nothing queued and nothing being read.
@@ -217,6 +221,7 @@ public:
 
     struct Counters {
         uint64_t queued = 0;     // pages enqueued
+        uint64_t promoted = 0;   // queued pages moved up for a newer trigger (enqueue)
         uint64_t prepared = 0;   // read and checked by the worker
         uint64_t failed = 0;     // the worker's read, check or allocation failed (the main thread reads those itself)
         uint64_t taken = 0;      // handed to the main thread (Prepared or Waited)

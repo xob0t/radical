@@ -392,20 +392,34 @@ void Preloader::Gate::leave() const {
     p.io_cv_.notify_all();
 }
 
-bool Preloader::enqueue(int page, uint64_t serial) {
+bool Preloader::enqueue(int page, uint64_t serial, bool promote) {
     if (page < 0 || size_t(page) >= slots_.size()) return false;
     Slot& s = slots_[size_t(page)];
     if (s.page.texel_bytes() + s.page.packed_bytes() > cap_ || s.page.bytes == 0) return false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (stop_ || !started_ || s.state != State::Idle) return false;
+        if (stop_ || !started_) return false;
+        if (promote && s.state == State::Ready && s.serial < serial) {
+            // Prepared for an older trigger: it is this one's now, so a newer trigger's pages don't drop it.
+            s.serial = serial;
+            return false;
+        }
+        if (promote && s.state == State::Queued && s.serial < serial) {
+            // Queued for an older trigger: moved up to this one's place (removing it first, so the queue
+            // still holds each page once and never grows).
+            queue_.erase(std::find(queue_.begin(), queue_.end(), page));
+            c_.promoted++;
+        } else if (s.state != State::Idle) {
+            return false;
+        } else {
+            c_.queued++;
+        }
         // Behind its own trigger's and newer ones, ahead of older ones. Each page is in the queue at
         // most once, so it never outgrows the capacity reserved for every page.
         auto at = std::find_if(queue_.begin(), queue_.end(), [&](int q) { return slots_[size_t(q)].serial < serial; });
         queue_.insert(at, page);
         s.state = State::Queued;
         s.serial = serial;
-        c_.queued++;
     }
     work_cv_.notify_one();
     return true;

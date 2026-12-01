@@ -234,11 +234,12 @@ enum class Lz4Damage {
 // Format 7 puts every page in one container, pages.bin, last page first (so offsets aren't in the
 // pages' order). A missing page and a file cut short exist only with a file a page: Damaged and
 // Truncated packs are written as format 6 when format 7 is asked for (case_container has format 7's
-// own damage).
+// own damage). named (format 8): one named group per source too, "scene:<k>", its pages last
+// first (2, 1, 0), which only preload_group reads ahead.
 enum class IdDamage { None, Sha256, Xxh3 };
 bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint32_t version = tp::kManifestVersion,
                 bool overlapping = false, tp::Codec codec = tp::kCodecNone, Lz4Damage lz4_damage = Lz4Damage::None,
-                IdDamage id_damage = IdDamage::None) {
+                IdDamage id_damage = IdDamage::None, bool named = false) {
     RADICAL_MKDIR(dir.c_str());
     if (version >= 7 && (kind == PackKind::Damaged || lz4_damage == Lz4Damage::Truncated)) version = 6;
     for (int s = 0; s < kSources; s++) {
@@ -376,7 +377,8 @@ bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint
     put(man, kSources * kPagesPerSource, 4);
     put(man, npasses, 4);
     put(man, 0, 4);
-    if (version >= 4) put(man, groups ? kSources * (overlapping ? 2 : 1) : 0, 4);
+    if (named && version < 8) return false;
+    if (version >= 4) put(man, (groups ? kSources * (overlapping ? 2 : 1) : 0) + (named ? kSources : 0), 4);
     if (version >= 7) {
         std::vector<uint8_t> box;
         std::vector<uint64_t> offset(stored_of.size());
@@ -400,11 +402,21 @@ bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint
     man.insert(man.end(), pages.begin(), pages.end());
     man.insert(man.end(), passes.begin(), passes.end());
     man.insert(man.end(), sources.begin(), sources.end());
+    if (named)
+        for (int s = 0; s < kSources; s++) {
+            const std::string name = "scene:" + std::to_string(s);
+            put(man, name.size(), 2);
+            man.insert(man.end(), name.begin(), name.end());
+            put(man, tp::kGroupNamed, 4);
+            put(man, kPagesPerSource, 4);
+            for (int p = kPagesPerSource; p-- > 0;) put(man, s * kPagesPerSource + p, 2);
+        }
     if (groups && version >= 4)
         for (int s = 0; s < kSources; s++) {
             auto group = [&](const std::string& name, int first, int count) {
                 put(man, name.size(), 2);
                 man.insert(man.end(), name.begin(), name.end());
+                if (version >= 8) put(man, 0, 4);  // flags: a draw group
                 put(man, count, 4);
                 for (int p = first; p < first + count; p++) put(man, s * kPagesPerSource + p, 2);
             };
@@ -1812,6 +1824,113 @@ void case_preload(const std::string& root) {
 
 // LZ4 pages (manifest format 5): read on the main thread and prepared on the worker, the very
 // texels; damage refused on both, before or by the decode.
+// Groups the game's code names (texture_pack::preload_group, the icall Radical.TexturePack.Preload):
+// read ahead when named, never at a draw; queued in the group's order within the budget's headroom;
+// a later name moves pages up; unknown names and no pack are -1; a wrong name changes nothing drawn.
+void case_named(const std::string& root) {
+    auto z = [](uint64_t v) { return std::to_string(v); };
+    const std::string dir = root + "/named", both = root + "/named-and-draw";
+    if (!write_pack(dir, PackKind::Good, false, tp::kManifestVersion, false, tp::kCodecNone, Lz4Damage::None, IdDamage::None,
+                    true) ||
+        !write_pack(both, PackKind::Good, true, tp::kManifestVersion, false, tp::kCodecNone, Lz4Damage::None, IdDamage::None,
+                    true)) {
+        check(false, "named: the packs are written");
+        return;
+    }
+    auto draw_frame = [&](Owned& own, int k, int f, const std::string& what) {
+        Texture2D *s = stand_in(own, k, 0), *r = decoded(own, k, 0);
+        const FrameAt& fr = kFrames[f];
+        Mesh* q = fr.border ? frame_quad(own, f, 3, 3)
+                            : quad(own, 3, 3, float(fr.w - 1), float(fr.h - 1), fr.x + 0.5, fr.x + fr.w - 0.5, fr.y + 0.5,
+                                   fr.y + fr.h - 0.5);
+        const uint64_t red = redirected();
+        const auto got = draw_now({{q, material(own, s)}});
+        const bool to_page = redirected() == red + 1;
+        expect_same("named: " + what, got, draw_now({{q, material(own, r)}}));
+        tp::trim();
+        return to_page;
+    };
+    tp::close();
+    check(tp::preload_group("scene:0", tp::PreloadPriority::kNow) == -1, "named: with no pack open, naming a group is -1");
+    if (tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
+        Owned own;
+        check(tp::manifest().version == 8 && tp::preloading(), "named: a format 8 pack with named groups only reads ahead");
+        // A draw from a named group's page reads nothing ahead.
+        draw_frame(own, 1, 0, "source 1's page 0, in no draw group");
+        tp::preload_settle(5);
+        const tp::Snapshot a = tp::snapshot();
+        check(a.preload_queued == 0 && a.main_loads == 1,
+              "named: a draw from a page of a named group queues nothing (" + z(a.preload_queued) + " queued)");
+        // Named: the group's three pages are queued, read and checked; their draws are hits.
+        const int queued = tp::preload_group("scene:0", tp::PreloadPriority::kNow);
+        const bool settled = tp::preload_settle(5);
+        const tp::Snapshot b = tp::snapshot();
+        bool all = true;
+        for (int f : {4, 2, 0}) all = draw_frame(own, 0, f, "source 0's frame " + z(uint64_t(f)) + " after scene:0 was named") && all;
+        const tp::Snapshot c = tp::snapshot();
+        check(queued == 3 && settled && b.preload_queued == 3 && b.preloaded == 3 && b.hints == 1 && b.hint_queued == 3,
+              "named: naming scene:0 queued its three pages (" + z(uint64_t(queued)) + "), which the worker read (" +
+                  z(b.preloaded) + ")");
+        check(all && c.preload_hits == 3 && c.main_loads == 1 && c.bad == 0,
+              "named: their draws went to their pages from what was prepared (" + z(c.preload_hits) + " hits, " +
+                  z(c.main_loads - 1) + " main-thread loads)");
+        // Named again: everything is resident, so nothing is queued.
+        check(tp::preload_group("scene:0", tp::PreloadPriority::kNow) == 0 && tp::snapshot().hint_present >= 3,
+              "named: naming it again queues nothing: its pages are resident");
+        // A name no group has: -1, counted, and nothing changes.
+        check(tp::preload_group("scene:99", tp::PreloadPriority::kNow) == -1 && tp::snapshot().hints_unknown == 1,
+              "named: a name no group has is -1");
+        // Later, then now: the second call moves the queued pages up instead of queuing them twice.
+        tp::preload_test_pause(true);
+        const int later = tp::preload_group("scene:2", tp::PreloadPriority::kLater);
+        const int now = tp::preload_group("scene:2", tp::PreloadPriority::kNow);
+        const tp::Snapshot d = tp::snapshot();
+        tp::preload_test_pause(false);
+        tp::preload_settle(5);
+        const tp::Snapshot e = tp::snapshot();
+        check(later == 3 && now == 3 && d.preload_queued == 6 && d.preload_promoted == 3 && e.preloaded == 6,
+              "named: scene:2 named for later and then for now: 3 queued, then the same 3 moved up (" +
+                  z(d.preload_promoted) + "), each read once (" + z(e.preloaded - 3) + ")");
+        // A guess that is never drawn costs only memory: draws from another source are as before.
+        draw_frame(own, 3, 0, "source 3's page 0, with scene:2's pages prepared and undrawn");
+        tp::log_run_end();
+    } else {
+        check(false, "named: the pack opens");
+    }
+    // The budget's headroom, in the group's order (2, 1, 0): with room for one 32x32 page, the two 16x16
+    // pages are queued and the 32x32 one isn't, and nothing is evicted.
+    if (tp::open(dir + "/manifest.bin", page_bytes_here(32))) {
+        const int queued = tp::preload_group("scene:0", tp::PreloadPriority::kNow);
+        tp::preload_settle(5);
+        const tp::Snapshot a = tp::snapshot();
+        check(queued == 2 && a.hint_skipped == 1 && a.preloaded == 2 && a.evictions == 0 && a.resident == 0,
+              "named: under a one-page budget, 2 pages are queued (" + z(uint64_t(queued)) + "), 1 is past the headroom (" +
+                  z(a.hint_skipped) + "), and nothing is loaded or evicted");
+        tp::log_run_end();
+    }
+    // Loading ahead off: naming a group is 0, and nothing is read.
+    {
+        tp::OpenOptions off;
+        off.preload_bytes = 0;
+        if (tp::open(dir + "/manifest.bin", tp::kNoBudget, off))
+            check(tp::preload_group("scene:0", tp::PreloadPriority::kNow) == 0 && tp::snapshot().preload_queued == 0,
+                  "named: with loading ahead off, naming a group queues nothing");
+    }
+    // Draw groups and named groups in one pack: a draw queues its draw group, and a name its named group.
+    if (tp::open(both + "/manifest.bin", tp::kNoBudget)) {
+        Owned own;
+        draw_frame(own, 1, 0, "source 1's page 0, in draw group src1");
+        tp::preload_settle(5);
+        const tp::Snapshot a = tp::snapshot();
+        const int queued = tp::preload_group("scene:1", tp::PreloadPriority::kNow);
+        check(a.preload_queued == 2 && queued == 0,
+              "named: with both kinds, a draw queues its draw group's other pages (" + z(a.preload_queued) +
+                  "), and naming the named group of the same pages then queues none (" + z(uint64_t(queued)) + ")");
+        tp::log_run_end();
+    }
+    tp::close();
+}
+
 void case_lz4(const std::string& root) {
     auto z = [](uint64_t v) { return std::to_string(v); };
     const std::string good = root + "/lz4", v4 = root + "/lz4-format4";
@@ -1945,7 +2064,7 @@ void case_container(const std::string& root) {
     auto z = [](uint64_t v) { return std::to_string(v); };
     const std::string good = root + "/container", f6 = root + "/container-format6", flipped = root + "/container-flipped",
                       gone = root + "/container-missing", shorter = root + "/container-short", longer = root + "/container-long";
-    bool written = write_pack(good, PackKind::Good, true, tp::kManifestVersion, false, tp::kCodecLz4) &&
+    bool written = write_pack(good, PackKind::Good, true, 7, false, tp::kCodecLz4) &&
                    write_pack(f6, PackKind::Good, true, 6, false, tp::kCodecLz4);
     for (const std::string& d : {flipped, gone, shorter, longer})
         written = written && write_pack(d, PackKind::Good, true, tp::kManifestVersion, false, tp::kCodecLz4);
@@ -2433,6 +2552,7 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
     }
     if (want("digest")) case_digest(dir);
     if (want("preload")) case_preload(dir_in);
+    if (want("named")) case_named(dir_in);
     if (want("lz4")) case_lz4(dir_in);
     if (want("container")) case_container(dir_in);
     if (want("identity")) case_identity(dir_in);

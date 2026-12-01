@@ -55,7 +55,8 @@ class GroupsTest(unittest.TestCase):
     def test_good(self):
         pages, _, _, groups = manifest.read_groups(pack([(b'set-0', [0, 1]), (b'lang-JP:a,b+c.d_e', [2])]))
         self.assertEqual(len(pages), 3)
-        self.assertEqual(groups, [{'name': 'set-0', 'pages': [0, 1]}, {'name': 'lang-JP:a,b+c.d_e', 'pages': [2]}])
+        self.assertEqual(groups, [{'name': 'set-0', 'pages': [0, 1], 'named': False},
+                                  {'name': 'lang-JP:a,b+c.d_e', 'pages': [2], 'named': False}])
         self.assertEqual(manifest.read_groups(pack([], version=3))[3], [])
 
     def refused(self, data, what):
@@ -159,7 +160,7 @@ class SourceIdTest(unittest.TestCase):
                      'same digest (SHA-256)')
         # The version decides the record's layout: a format 5 source read as format 6 isn't one.
         self.refused(pack([], npages=1, version=6, sources=[source()]), '')
-        self.refused(pack([], npages=1, version=8, sources=[source(xxh3=x)]), 'version 8')
+        self.refused(pack([], npages=1, version=9, sources=[source(xxh3=x)]), 'version 9')
 
 
 class SourceProofTest(unittest.TestCase):
@@ -272,23 +273,58 @@ class CodecTest(unittest.TestCase):
             self.assertIn('SHA-256', manifest.verify_page(d, page, dec))
 
 
-def pack7(pages, boxes=None, sources=None, groups=()):
-    """A format 7 manifest. pages: (codec, bytes, stored, container, offset, stored bytes); boxes: (name, size), by
-    default one 'pages.bin' of the pages' stored sizes."""
+def pack7(pages, boxes=None, sources=None, groups=(), version=7):
+    """A format 7 manifest (or 8: groups are (name, pages, flags) then). pages: (codec, bytes, stored, container,
+    offset, stored bytes); boxes: (name, size), by default one 'pages.bin' of the pages' stored sizes."""
     if boxes is None:
         boxes = [(b'pages.bin', sum(pg[2] for pg in pages))]
     if sources is None:
         sources = [source(frames=((0, 0, 8, 8, 0, 1),), xxh3=b'\x09' * 16)]
-    out = bytearray(b'RDTXPACK' + struct.pack('<IIIIIII', 7, len(sources), len(pages), 0, 0, len(groups), len(boxes)))
+    out = bytearray(b'RDTXPACK' + struct.pack('<IIIIIII', version, len(sources), len(pages), 0, 0, len(groups), len(boxes)))
     for name, size in boxes:
         out += struct.pack('<H', len(name)) + name + struct.pack('<Q', size)
     for codec, nbytes, stored, box, offset, body in pages:
         out += struct.pack('<HHBBHIIQ', 16, 16, 2, codec, box, nbytes, stored, offset) + hashlib.sha256(body).digest()
     for src in sources:
         out += src
-    for name, members in groups:
-        out += struct.pack('<H', len(name)) + name + struct.pack('<I', len(members)) + struct.pack(f'<{len(members)}H', *members)
+    for group in groups:
+        name, members = group[0], group[1]
+        flags = struct.pack('<I', group[2]) if version >= 8 else b''
+        out += struct.pack('<H', len(name)) + name + flags + struct.pack('<I', len(members))
+        out += struct.pack(f'<{len(members)}H', *members)
     return bytes(out)
+
+
+class NamedGroupsTest(unittest.TestCase):
+    """Format 8: each group has flags, a named group's pages are in its read order, and names are unique
+    (texture_pack_manifest.cpp)."""
+
+    PAGES = [(1, 1024, 100, 0, 0, b'a'), (1, 1024, 40, 0, 100, b'b')]
+
+    def refused(self, data, what):
+        with self.assertRaises(ValueError) as e:
+            manifest.read_groups(data)
+        self.assertIn(what, str(e.exception))
+
+    def test_good(self):
+        data = pack7(self.PAGES, groups=[(b'set-0', [0, 1], 0), (b'app:Title', [1, 0], manifest.GROUP_NAMED)], version=8)
+        groups = manifest.read_groups(data)[3]
+        self.assertEqual(groups, [{'name': 'set-0', 'pages': [0, 1], 'named': False},
+                                  {'name': 'app:Title', 'pages': [1, 0], 'named': True}])
+        self.assertEqual(manifest.version_of(data), 8)
+        self.assertEqual(manifest.pack_files(data), [('pages.bin', 140)])
+
+    def test_refused(self):
+        named = manifest.GROUP_NAMED
+        self.refused(pack7(self.PAGES, groups=[(b'g', [1, 0], 0)], version=8), 'strictly increasing')
+        self.refused(pack7(self.PAGES, groups=[(b'g', [1, 1], named)], version=8), 'a page twice')
+        self.refused(pack7(self.PAGES, groups=[(b'g', [0], 2)], version=8), 'unknown flags')
+        self.refused(pack7(self.PAGES, groups=[(b'g', [0], 0), (b'g', [1], named)], version=8), 'the same name as group 0')
+        self.refused(pack7(self.PAGES, groups=[(b'g', [], named)], version=8), "don't fit")  # shorter than any record, as the engine finds
+        self.refused(pack7(self.PAGES, groups=[(b'g', [2], named)], version=8), "isn't there")
+        # Format 7 has no flags: a group out of order is refused, and two of one name are taken.
+        self.refused(pack7(self.PAGES, groups=[(b'g', [1, 0])]), 'strictly increasing')
+        manifest.read_groups(pack7(self.PAGES, groups=[(b'g', [0]), (b'g', [1])]))
 
 
 class ContainerTest(unittest.TestCase):

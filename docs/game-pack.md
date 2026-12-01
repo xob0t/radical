@@ -134,6 +134,14 @@ Needed only for `--arch armv7`, the PS Vita ([vita-game.md](vita-game.md)). Its 
 
 Every key is matched whole: a value with a trailing newline or anything else around it is refused.
 
+## Engine hooks
+
+Some things only the game's code knows in time, such as which scene it is about to show. Radical offers icalls for those in the `Radical` namespace (`runtime/bindings/radical.cpp`). A port declares the ones it uses in the game's own code, as extern methods marked `[MethodImpl(MethodImplOptions.InternalCall)]` in a class of that namespace, and calls them from code its passes add. Radical's binder looks each class up by name in every image after `il2cpp_init` and binds its methods there (`icalls.cpp`, `kRadicalNamespace`); IL2CPP resolves them by their full names at their first call, as it does Unity's. A game whose code declares none of them is unaffected. A port that calls one should catch the `MissingMethodException` an older Radical gives, and needs the API version that added it.
+
+| Icall | Since | What it does |
+| --- | --- | --- |
+| `static int Radical.TexturePack.Preload(string group, int priority)` | `texture_pack` 8 | Names a texture pack group the game is about to draw (a named group, format 8): its pages are read ahead on the loader thread, for now (0) or for later (any other value). Returns the pages queued, 0 if nothing is read ahead, -1 if no pack is open or it has no such group. Never waits. [texture-pack.md](texture-pack.md), "Groups the game names". |
+
 ## An example
 
 ```json

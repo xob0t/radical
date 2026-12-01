@@ -46,7 +46,9 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 MAGIC = b'RDTXPACK'
-VERSIONS = (3, 4, 5, 6, 7)  # 3: no page groups; 4: no codecs; 5: no sources' XXH3-128; 6: a file a page
+VERSIONS = (3, 4, 5, 6, 7, 8)  # 3: no page groups; 4: no codecs; 5: no sources' XXH3-128; 6: a file a page;
+# 7: no group flags (8: a group may be named, read ahead only when the game's code names it)
+GROUP_NAMED = 1  # format 8's group flag (texture_pack_manifest.h, kGroupNamed)
 NEWEST = VERSIONS[-1]
 FORMATS = {1: 'RGBA 4444', 2: 'RGBA8'}
 TEXEL_BYTES = {1: 2, 2: 4}
@@ -323,7 +325,8 @@ def _parse(data):
                 raise ValueError(f'{fat}: the frame index would be too big (entries)')
             frames.append((x, y, fw, fh, page, border))
         sources.append({'size': size, 'sha256': digest, 'xxh3': xxh3, 'width': w, 'height': h, 'edge': edge, 'frames': frames})
-    if ngroups > (len(data) - pos) // 9:
+    flagged = version >= 8
+    if ngroups > (len(data) - pos) // (13 if flagged else 9):
         raise ValueError(f"{ngroups} groups don't fit the file")
     entries = 0
     for k in range(ngroups):
@@ -332,8 +335,15 @@ def _parse(data):
         if len(raw) != n or not GROUP_NAME.fullmatch(raw):
             raise ValueError(f'group {k}: bad name')
         name = raw.decode('ascii')
-        (count,) = struct.unpack_from('<I', data, pos + 2 + n)
-        pos += 6 + n
+        pos += 2 + n
+        flags = 0
+        if flagged:
+            (flags,) = struct.unpack_from('<I', data, pos)
+            pos += 4
+        (count,) = struct.unpack_from('<I', data, pos)
+        pos += 4
+        if flags & ~GROUP_NAMED:
+            raise ValueError(f'group {k}: unknown flags')
         if count == 0:
             raise ValueError(f'group {name}: no pages')
         if count > npages:
@@ -346,12 +356,22 @@ def _parse(data):
         members = list(struct.unpack_from(f'<{count}H', data, pos))
         if any(p >= npages for p in members):
             raise ValueError(f"group {name}: a page that isn't there")
-        if any(b <= a for a, b in zip(members, members[1:])):
+        named = bool(flags & GROUP_NAMED)
+        if named:
+            if len(set(members)) != count:
+                raise ValueError(f'group {name}: a page twice')
+        elif any(b <= a for a, b in zip(members, members[1:])):
             raise ValueError(f'group {name}: pages not strictly increasing')
         pos += 2 * count
-        groups.append({'name': name, 'pages': members})
+        groups.append({'name': name, 'pages': members, 'named': named})
     if pos != len(data):
         raise ValueError(f'{len(data) - pos} bytes after the last record')
+    if flagged:
+        first = {}
+        for k, g in enumerate(groups):
+            if g['name'] in first:
+                raise ValueError(f"group {k}: the same name as group {first[g['name']]}")
+            first[g['name']] = k
     for key, what in (('sha256', 'SHA-256'), ('xxh3', 'XXH3-128')):
         if key == 'xxh3' and version < 6:
             continue

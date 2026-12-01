@@ -3,8 +3,8 @@
 // game port declares may draw from pages. Pure parsing, no engine state, so it is unit-tested on its
 // own (tests/core/texture_pack_manifest_test.cpp).
 //
-// Format 7, little-endian:
-//   char[8] "RDTXPACK", u32 version (7), u32 sources, u32 pages, u32 passes, u32 flags (0), u32 groups,
+// Format 8, little-endian:
+//   char[8] "RDTXPACK", u32 version (8), u32 sources, u32 pages, u32 passes, u32 flags (0), u32 groups,
 //   u32 containers (1..kMaxContainers; 0 only with no pages)
 //   per container: u16 name length (1..64), the name ([A-Za-z0-9_.-], not starting with '.': a file
 //               next to the manifest; no two the same, letter case aside, since the PC's and the
@@ -26,8 +26,9 @@
 //               1..kMaxSide), u8 edge (an Edge), u8[3] 0, u32 frames;
 //               per frame: u16 x, y, w, h in the source (y from the bottom, w and h > 0), u16 page,
 //               u8 border (0..kMaxBorder), u8 0
-//   per group:  u16 name length (1..64), the name ([A-Za-z0-9_.:,+-]), u32 pages (1..the pack's
-//               pages), u16 page indices, strictly increasing
+//   per group:  u16 name length (1..64), the name ([A-Za-z0-9_.:,+-]; no two groups of one name),
+//               u32 flags (kGroupNamed, or 0), u32 pages (1..the pack's pages), u16 page indices,
+//               each once, in the order the group is read ahead (a draw group's strictly increasing)
 //   and nothing after.
 //
 // A container holds its pages' stored bytes and nothing else: each page's [offset, offset + stored)
@@ -36,6 +37,9 @@
 // that page's SHA-256 whenever it is read. Pages are in their containers in any order: a port lays
 // them out in the order they are read (by group, say), and the engine reads a page at its offset on
 // a handle opened once (texture_pack_file.h).
+//
+// Format 7 is format 8 without the group's flags (every group is a draw group), with every group's
+// pages strictly increasing, and with names that may repeat.
 //
 // Format 6 is format 7 with a file per page and no containers: its header has no container count, and
 // its page record is u16 name length (1..64), the name ([A-Za-z0-9_.-], not starting with '.': a file
@@ -59,7 +63,9 @@
 // pages of one set of scenes). The first draw from a page of a group has the engine read and check
 // the group's other pages ahead, on a background thread (texture_pack.h, preloading). A page may
 // be in several groups, or in none. Groups are hints: they change when a page's bytes are read,
-// never which bytes are drawn.
+// never which bytes are drawn. A named group (kGroupNamed, format 8) is never read ahead at a draw:
+// only when the game's code names it (texture_pack::preload_group), such as a port's hook that
+// names the scene the game is about to cut to. Its pages are read in the group's order.
 //
 // A frame's place in its page is not stored: it is its place in the source modulo the page's size
 // (x mod page width, y mod page height). Every page side divides the side of every source with a
@@ -158,17 +164,27 @@ struct ManifestContainer {
     uint64_t size = 0;
 };
 
+// A group's flags (format 8).
+enum GroupFlags : uint32_t {
+    // Read ahead only when named (texture_pack::preload_group), never at a draw from one of its pages.
+    kGroupNamed = 1,
+};
+
 struct ManifestGroup {
     std::string name;
-    std::vector<uint16_t> pages;  // strictly increasing
+    uint32_t flags = 0;           // GroupFlags; 0 before format 8
+    std::vector<uint16_t> pages;  // each once, in read order; a draw group's strictly increasing
+    bool named() const { return (flags & kGroupNamed) != 0; }
 };
 
 struct Manifest {
-    uint32_t version = 0;  // the format read: 3 (no groups), 4 (no codecs), 5 (no XXH3-128), 6 (a file a page) or 7
+    uint32_t version = 0;  // the format read: 3 (no groups), 4 (no codecs), 5 (no XXH3-128), 6 (a file a page), 7 or 8
     // Sources are identified by size and XXH3-128 (format 6 on), not size and SHA-256.
     bool sources_by_xxh3() const { return version >= 6; }
     // Pages are ranges of containers (format 7), not files of their own.
     bool in_containers() const { return version >= 7; }
+    // Groups have flags, and named groups (format 8).
+    bool group_flags() const { return version >= 8; }
     std::vector<ManifestContainer> containers;
     std::vector<ManifestPage> pages;
     std::vector<ManifestPass> passes;
@@ -179,7 +195,7 @@ struct Manifest {
     uint64_t index_cells = 0, index_entries = 0;
 };
 
-constexpr uint32_t kManifestVersion = 7;
+constexpr uint32_t kManifestVersion = 8;
 constexpr uint32_t kOldestManifestVersion = 3;  // read as a pack with no groups
 constexpr int kMaxSide = 16384;     // sources
 constexpr int kMaxPageSide = 4096;  // pages: every backend can make them (sceGxm's limit)
