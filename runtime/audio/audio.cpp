@@ -353,9 +353,12 @@ std::shared_ptr<SharedFile> shared_file(const std::string& full) {
 
 }  // namespace
 
-AudioSourceComponent::AudioSourceComponent() : Behaviour(ClassID::AudioSource) {}
+AudioSourceComponent::AudioSourceComponent() : Behaviour(ClassID::AudioSource, DeferRegister{}) {
+    register_object();
+}
 
 AudioSourceComponent::~AudioSourceComponent() {
+    begin_destroy();
     if (g.mixer) g.mixer->stop(source, true);
 }
 

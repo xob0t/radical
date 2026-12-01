@@ -29,7 +29,7 @@ class AudioClip;
 namespace radical::audio {
 
 // The AudioSource component.
-class AudioSourceComponent : public Behaviour {
+class AudioSourceComponent final : public Behaviour {
 public:
     AudioSourceComponent();
     ~AudioSourceComponent() override;

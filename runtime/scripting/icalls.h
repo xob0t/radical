@@ -74,6 +74,7 @@ struct Icall {
     int first_order = -1;  // position in first-call order, -1 if never called
     std::string first_phase;
     uintptr_t first_caller_rva = 0;
+    bool first_caller_in_game = false;  // true: offset from game module base; false: absolute address
     std::string first_stack;  // managed frames at the first call, innermost first
 };
 
@@ -96,9 +97,14 @@ std::vector<Icall> called_in_order();
 
 // What the player is doing right now ("UnityMain.Awake", "frame 3 Update", ...); recorded with
 // first calls and exceptions.
-// Any thread may set and read it.
+// Any thread may set and read it; current_phase_copy is lock-free and allocation-free (safe in crash
+// and stopped-world paths).
 void set_phase(const std::string& phase);
 std::string current_phase();
+void current_phase_copy(char* out, size_t size);
+// TEST-ONLY: called mid-copy inside current_phase_copy() to test ring wraparound under a paused reader.
+using PhaseReadHookForTest = void (*)();
+void set_phase_read_hook_for_test(PhaseReadHookForTest hook);
 
 // The icall trace (trace.cpp, RADICAL_ICALL_TRACE): opened after bind_all, a line per frame start, closed
 // before the process ends.

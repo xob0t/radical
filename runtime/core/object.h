@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/heap_bytes.h"
@@ -57,20 +58,27 @@ class GameObject;
 
 class Object {
 public:
+    // Publishes a direct Object immediately (used when instantiating Object itself). Derived classes
+    // construct their base with DeferRegister{} and call register_object() at the end of their most-derived
+    // constructor so half-constructed objects are never visible in the registry, and call begin_destroy() at
+    // the start of their most-derived destructor so active snapshots finish before derived members tear down.
     explicit Object(ClassID class_id);
     virtual ~Object();
     Object(const Object&) = delete;
     Object& operator=(const Object&) = delete;
 
     // Must stay the first data member: managed code reads it at a fixed offset.
-    int32_t instance_id;
+    int32_t instance_id = 0;
     ClassID class_id;
     std::string name;
     uint32_t hide_flags = 0;
-    // Creation number: the object's place in the object tables (core/object.cpp).
+    // Creation number (monotonic) and internal table indices (core/object.cpp).
     uint32_t creation = 0;
+    uint32_t slot = 0;
+    uint32_t class_index = 0;
     // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
-    Il2CppClass* managed_class = nullptr;
+    // Atomic: written under managed.cpp's bind lock and read lock-free.
+    std::atomic<Il2CppClass*> managed_class{nullptr};
     // The managed wrapper's place in the table that keeps wrappers alive (scripting/managed.cpp, "Wrappers"), from 1;
     // 0 until one is bound. Changed only under managed.cpp's lock; read without it.
     std::atomic<uint32_t> wrapper_slot{0};
@@ -79,17 +87,32 @@ public:
     std::atomic<void*> wrapper_handle{nullptr};
 
     bool is_component() const;
+
+protected:
+    struct DeferRegister {};
+    Object(ClassID class_id, DeferRegister);
+    void register_object();
+    void begin_destroy();
+
+private:
+    std::atomic<bool> registered_{false};
+    bool deferred_register_ = false;
 };
 
 class Component : public Object {
 public:
-    using Object::Object;
+    explicit Component(ClassID id) : Object(id, DeferRegister{}) { register_object(); }
+    ~Component() override;
     GameObject* game_object = nullptr;
+
+protected:
+    Component(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
 };
 
-class Transform : public Component {
+class Transform final : public Component {
 public:
-    Transform() : Component(ClassID::Transform) {}
+    Transform() : Component(ClassID::Transform, DeferRegister{}) { register_object(); }
+    ~Transform() override;
     Vector3 local_position{0, 0, 0};
     Quaternion local_rotation{0, 0, 0, 1};
     Vector3 local_scale{1, 1, 1};
@@ -102,13 +125,18 @@ public:
 
 class Behaviour : public Component {
 public:
-    using Component::Component;
+    explicit Behaviour(ClassID id) : Component(id, DeferRegister{}) { register_object(); }
+    ~Behaviour() override { begin_destroy(); }
     bool enabled = true;
+
+protected:
+    Behaviour(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
 };
 
-class Camera : public Behaviour {
+class Camera final : public Behaviour {
 public:
-    Camera() : Behaviour(ClassID::Camera) {}
+    Camera() : Behaviour(ClassID::Camera, DeferRegister{}) { register_object(); }
+    ~Camera() override { begin_destroy(); }
     float depth = 0;
     float orthographic_size = 5;
     bool orthographic = true;
@@ -121,9 +149,10 @@ public:
     Object* target_texture = nullptr;
 };
 
-class MonoBehaviour : public Behaviour {
+class MonoBehaviour final : public Behaviour {
 public:
-    MonoBehaviour() : Behaviour(ClassID::MonoBehaviour) {}
+    MonoBehaviour() : Behaviour(ClassID::MonoBehaviour, DeferRegister{}) { register_object(); }
+    ~MonoBehaviour() override { begin_destroy(); }
     bool did_awake = false;
     bool did_start = false;
     bool start_pending = false;
@@ -131,17 +160,19 @@ public:
 
 // A native object of a class we do not model yet. Keeps identity so later icalls on it
 // reach a stub with a valid self pointer instead of a NullReferenceException.
-class Placeholder : public Component {
+class Placeholder final : public Component {
 public:
-    Placeholder() : Component(ClassID::Placeholder) {}
+    Placeholder() : Component(ClassID::Placeholder, DeferRegister{}) { register_object(); }
+    ~Placeholder() override { begin_destroy(); }
     bool component = false;
     // Unity class id of the serialized object it stands for (0 when made at run time).
     int32_t serialized_class_id = 0;
 };
 
-class GameObject : public Object {
+class GameObject final : public Object {
 public:
-    GameObject() : Object(ClassID::GameObject) {}
+    GameObject() : Object(ClassID::GameObject, DeferRegister{}) { register_object(); }
+    ~GameObject() override;
     std::vector<Component*> components;  // components[0] is the Transform
     bool active = true;
     int32_t layer = 0;
@@ -154,46 +185,48 @@ public:
 // Offset of Object::instance_id inside every native object.
 int32_t instance_id_offset();
 
-// All live native objects, in creation order: for (Object* o : all_objects()) ...
-class ObjectRange {
+// Scoped snapshot of live native objects.
+// Guarantee: while an ObjectSnapshot is alive, every Object* in it was fully constructed before publication
+// (derived constructors publish via register_object() only once built), and any other thread destroying an
+// Object blocks in Object::begin_destroy() (before derived members, vtable, or wrappers are torn down) until
+// this snapshot is released. Non-copyable and non-movable (C++17 guaranteed copy elision covers returns).
+// Destroy on the same thread that created it; keep snapshots short-lived and do not hold one across managed
+// callbacks or object destruction (a thread holding an ObjectSnapshot must not destroy Objects).
+class ObjectSnapshot {
 public:
-    class iterator {
-    public:
-        iterator(Object* const* p, Object* const* end) : p_(p), end_(end) { skip(); }
-        Object* operator*() const { return *p_; }
-        iterator& operator++() {
-            ++p_;
-            skip();
-            return *this;
-        }
-        bool operator!=(const iterator& o) const { return p_ != o.p_; }
+    ObjectSnapshot() = default;
+    ~ObjectSnapshot();
+    ObjectSnapshot(const ObjectSnapshot&) = delete;
+    ObjectSnapshot& operator=(const ObjectSnapshot&) = delete;
+    ObjectSnapshot(ObjectSnapshot&&) = delete;
+    ObjectSnapshot& operator=(ObjectSnapshot&&) = delete;
 
-    private:
-        void skip() {
-            while (p_ != end_ && !*p_) ++p_;
-        }
-        Object* const* p_;
-        Object* const* end_;
-    };
-    ObjectRange(Object* const* b, Object* const* e, size_t n) : b_(b), e_(e), n_(n) {}
-    iterator begin() const { return iterator(b_, e_); }
-    iterator end() const { return iterator(e_, e_); }
-    size_t size() const { return n_; }
+    auto begin() const { return objects_.begin(); }
+    auto end() const { return objects_.end(); }
+    size_t size() const { return objects_.size(); }
+    bool empty() const { return objects_.empty(); }
+    Object* operator[](size_t i) const { return objects_[i]; }
+    const std::vector<Object*>& objects() const { return objects_; }
 
 private:
-    Object* const* b_;
-    Object* const* e_;
-    size_t n_;
+    friend ObjectSnapshot all_objects();
+    friend ObjectSnapshot objects_of_class_raw(ClassID id);
+    ObjectSnapshot(std::vector<Object*>&& objects, bool active) noexcept;
+    std::vector<Object*> objects_;
+    std::thread::id owner_{};
+    bool active_ = false;
 };
-// Don't create or destroy objects while iterating.
-ObjectRange all_objects();
-// The live objects whose class_id is id, in creation order (a copy: safe to create or destroy
-// objects while using it). objects_of_class_raw is the table itself: don't create or destroy
-// objects of that class while iterating it.
-const std::vector<Object*>& objects_of_class_raw(ClassID id);
+
+// Scoped snapshot of all live native objects (protects object lifetime while held).
+ObjectSnapshot all_objects();
+size_t live_object_count();
+// Scoped snapshot of live objects whose class_id is id (protects object lifetime while held).
+ObjectSnapshot objects_of_class_raw(ClassID id);
+// Main-thread convenience copy: takes a short-lived snapshot and releases it before returning,
+// for main-thread loops (player script/camera dispatch) that invoke managed callbacks or render.
 template <class T>
 std::vector<T*> objects_of_class(ClassID id) {
-    const std::vector<Object*>& v = objects_of_class_raw(id);
+    ObjectSnapshot v = objects_of_class_raw(id);
     std::vector<T*> out;
     out.reserve(v.size());
     for (Object* o : v) out.push_back(static_cast<T*>(o));
@@ -205,7 +238,8 @@ HeapBytes object_table_bytes();
 inline size_t string_heap_bytes(const std::string& s) { return s.capacity() > 15 ? s.capacity() + 1 : 0; }
 Object* find_object(int32_t instance_id);
 // Gives an object a new instance id (objects loaded from files get positive ones, like Unity's).
-void set_instance_id(Object* o, int32_t instance_id);
+// Returns false without changing the object if another live object already owns instance_id.
+bool set_instance_id(Object* o, int32_t instance_id);
 
 // Treats a managed m_CachedPtr / _unity_self value as a native object. Returns null for
 // zero and for pointers that are not live objects of ours.
@@ -214,5 +248,9 @@ template <class T>
 T* object_cast(intptr_t ptr) {
     return dynamic_cast<T*>(object_from_ptr(ptr));
 }
+
+// TEST-ONLY (tests/core/object_test.cpp): suppresses the debug assert for destroying an Object while holding
+// an ObjectSnapshot so the AB-BA deadlock-avoidance test can run in Debug builds.
+void set_allow_destroy_under_snapshot_for_test(bool allow);
 
 }  // namespace radical

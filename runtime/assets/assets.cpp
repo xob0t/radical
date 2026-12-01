@@ -2,6 +2,7 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "assets/asset_objects.h"
@@ -33,6 +34,7 @@ struct Entry {
     bool loading = false;
 };
 std::map<Key, Entry> g_cache;
+std::mutex g_origin_mutex;
 std::unordered_map<const Object*, ser::ObjectHandle> g_origin;
 std::vector<Object*> g_loaded;
 int32_t g_next_persistent_id = 0;
@@ -104,13 +106,19 @@ Object* make_placeholder(ser::ObjectHandle h) {
 }
 
 void finish(ser::ObjectHandle h, Object* o) {
-    if (g_origin.count(o)) return;
-    g_origin[o] = h;
+    {
+        std::lock_guard<std::mutex> lock(g_origin_mutex);
+        if (g_origin.count(o)) return;
+        g_origin[o] = h;
+    }
     g_loaded.push_back(o);
     g_next_persistent_id += 2;
     set_instance_id(o, g_next_persistent_id);
     if (o->name.empty()) o->name = db().object_name(h);
-    if (!o->managed_class) o->managed_class = engine_class(class_id_of(o));
+    if (!o->managed_class.load(std::memory_order_acquire)) {
+        Il2CppClass* expected = nullptr;
+        o->managed_class.compare_exchange_strong(expected, engine_class(class_id_of(o)), std::memory_order_acq_rel);
+    }
 }
 
 // MonoScript: the managed class it names.
@@ -233,11 +241,15 @@ Object* load(ser::SerializedFile* from, const ser::unity::PPtr& p) {
 Il2CppObject* managed(Object* o) {
     if (!o) return nullptr;
     if (Il2CppObject* bound = managed::bound_wrapper(o)) return bound;
-    if (!o->managed_class) o->managed_class = engine_class(class_id_of(o));
+    if (!o->managed_class.load(std::memory_order_acquire)) {
+        Il2CppClass* expected = nullptr;
+        o->managed_class.compare_exchange_strong(expected, engine_class(class_id_of(o)), std::memory_order_acq_rel);
+    }
     return managed::wrapper_of(o);
 }
 
 ser::ObjectHandle handle_of(const Object* o) {
+    std::lock_guard<std::mutex> lock(g_origin_mutex);
     auto it = g_origin.find(o);
     return it == g_origin.end() ? ser::ObjectHandle{} : it->second;
 }
@@ -250,14 +262,21 @@ bool from_scene(const Object* o) {
 const std::vector<Object*>& loaded() { return g_loaded; }
 
 Il2CppClass* engine_class(int32_t class_id) {
+    static std::mutex cache_mutex;
     static std::unordered_map<int32_t, Il2CppClass*> cache;
-    auto it = cache.find(class_id);
-    if (it != cache.end()) return it->second;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = cache.find(class_id);
+        if (it != cache.end()) return it->second;
+    }
     Il2CppClass* k = nullptr;
     if (const char* name = engine_class_name(class_id)) k = managed::find_class("UnityEngine", name);
     if (!k) k = managed::classes.object;
-    cache[class_id] = k;
-    return k;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto [it, inserted] = cache.emplace(class_id, k);
+        return it->second;
+    }
 }
 
 int32_t class_id_of(const Object* o) {

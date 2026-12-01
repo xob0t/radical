@@ -10,6 +10,7 @@
 
 #include "core/log.h"
 #include "core/object.h"
+#include "core/profile.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -63,7 +64,7 @@ RADICAL_ICALL("UnityEngine.Object::GetOffsetOfInstanceIDInCPlusPlusObject()", in
 }
 
 RADICAL_ICALL("UnityEngine.Object::CurrentThreadIsMainThread()", bool, object_current_thread_is_main, ()) {
-    return true;
+    return profile::on_main();
 }
 
 RADICAL_ICALL("UnityEngine.Object::GetName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,

@@ -6,9 +6,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 #include "core/log.h"
 #include "core/object.h"
+#include "core/profile.h"
 #include "scripting/icalls.h"
 
 namespace radical::managed {
@@ -262,24 +264,53 @@ void set_cached_ptr(Il2CppObject* obj, const Object* native) {
 //
 // Every change to a native object's wrapper, slot or handle is made under g_bind_mutex, and checked again there, so
 // threads binding or returning the same object at once make one wrapper, one slot and at most one handle. Reads are
-// lock-free: an object's slot and handle are atomics, published after what they point to, and the table's chunks
-// never move. A destroyed object's slot goes on a free list for the next bind.
+// lock-free in the common cases: an object's slot, handle and managed_class are atomics, published after what they
+// point to, and the table's chunks never move. Neither GC allocations nor il2cpp_gchandle_* calls run while
+// g_bind_mutex is held: chunks and handles are allocated outside the lock and committed with a double-check inside it,
+// and handles are freed only outside the lock.
+//
+// GC handle lifetime guarantee:
+// - In Unity 6's libil2cpp (gc/GCHandle.cpp), a strong Il2CppGCHandle is a raw pointer into HandleData::entries[] with
+//   no generation counter, and managed UnmarshalUnityObject dereferences strong handles directly via GCHandle.GetRef.
+//   Calling il2cpp_gchandle_free() immediately vacates the slot for reuse by the next il2cpp_gchandle_new().
+// - Therefore, a handle value ever returned by return_object() is NEVER freed while its native object is alive. If a
+//   live object is rebound to a different wrapper, its previous handle is detached into g_retained_handles[native] and
+//   kept alive until native is destroyed; a paused reader holding the old handle still resolves to the original
+//   wrapper, never null or a different object.
+// - bound_wrapper() never calls il2cpp_gchandle_get_target() lock-free: slot-held objects read the keep-alive table
+//   lock-free, unbound objects see slot == 0 && handle == nullptr lock-free, and table-full fallback objects read
+//   g_full_wrappers under g_bind_mutex.
+// - Handles (current + any retained from rebinds) are freed only in release_wrapper() when the native object is
+//   destroyed (after Object::begin_destroy() removes the object from the registry and waits for active snapshots).
+//   As in Unity itself, managed icalls returning handles and native object destruction run on the main thread, so
+//   managed UnmarshalUnityObject finishes reading a returned handle on that thread before the object can be destroyed
+//   (C++ multi-threaded callers must likewise ensure no concurrent return_object() reader outlives delete).
+// - Growth bound: Unity and Radical bind each native object to a wrapper once at creation (0 rebinds in T2D), and any
+//   retained handles from rare rebinds are freed when their native object is destroyed. A destroyed object's slot goes
+//   on a free list for the next bind.
 namespace {
 
-// 2016 bytes a chunk on 32-bit ARM: two to a 4 KiB heap block, so writing one slot dirties one block, whether or not
-// Boehm adds its byte past the end. On 64-bit (PC) a chunk is a block of its own.
-constexpr uint32_t kKeepChunk = 504;
-constexpr uint32_t kKeepChunks = 16384;  // 8.3 million wrappers; past that, a native object holds a strong handle
+// 503 usable slots plus 1 dedicated write-barrier scratch word = 504 words per chunk: 2016 bytes on 32-bit ARM
+// (two to a 4 KiB heap block) and 4032 bytes on 64-bit PC (one HBLK-aligned 4 KiB block). Every slot and the
+// chunk's barrier scratch word live in the same 4 KiB HBLK, so write_slot stores to the slot atomically and
+// notifies Boehm's page write barrier via the scratch word without a non-atomic store to the slot itself.
+constexpr uint32_t kKeepChunk = 503;
+constexpr uint32_t kKeepChunkWords = kKeepChunk + 1;
+constexpr uint32_t kKeepChunks = 16384;  // ~8.24 million wrappers; past that, a native object holds a strong handle
 std::atomic<Il2CppObject**> g_keep[kKeepChunks];
 std::mutex g_bind_mutex;
 // Under g_bind_mutex:
-uint32_t g_keep_made = 0;              // slots handed out at least once (the table's high-water mark)
+uint32_t g_keep_made = 0;                          // slots handed out at least once (the table's high-water mark)
 uint32_t g_keep_limit = kKeepChunk * kKeepChunks;  // slots in use at most (set_wrapper_table_limit, for tests)
-std::vector<uint32_t> g_keep_free;     // released slots, for the next bind
-uint32_t g_wrapper_handles = 0;        // wrapper handles alive (Object::wrapper_handle)
-uint32_t g_keep_full = 0;              // native objects whose wrapper a handle holds: no slot could be had
-uint64_t g_handles_made = 0;           // wrapper handles made, all time
-uint64_t g_wrappers_made = 0;          // wrappers wrapper_of made and bound, all time
+std::vector<uint32_t> g_keep_free;                 // released slots, for the next bind
+std::vector<Il2CppObject**> g_spare_chunks;        // chunks allocated outside g_bind_mutex waiting to be installed
+std::unordered_map<const Object*, Il2CppObject*> g_full_wrappers;    // bound wrappers for table-full objects
+std::unordered_map<const Object*, std::vector<void*>> g_retained_handles;  // rebind handles kept until ~Object
+std::atomic<uint32_t> g_retained_handle_count{0};  // total entries across g_retained_handles (updated under lock)
+uint32_t g_wrapper_handles = 0;                    // active current wrapper handles on live objects
+uint32_t g_keep_full = 0;                          // native objects whose wrapper a handle holds: no slot could be had
+uint64_t g_handles_made = 0;                       // wrapper handles committed, all time
+uint64_t g_wrappers_made = 0;                      // wrappers wrapper_of made and bound, all time
 
 Il2CppObject** keep_slot(uint32_t slot) {
     const uint32_t i = slot - 1;
@@ -288,17 +319,34 @@ Il2CppObject** keep_slot(uint32_t slot) {
 
 Il2CppObject* read_slot(uint32_t slot) { return __atomic_load_n(keep_slot(slot), __ATOMIC_ACQUIRE); }
 
-// Under g_bind_mutex: a slot's new value, published after the wrapper's m_CachedPtr, through the write barrier.
+// Under g_bind_mutex: publishes a slot's new value atomically (after m_CachedPtr) and notifies the GC write barrier.
 void write_slot(uint32_t slot, Il2CppObject* wrapper) {
-    std::atomic_thread_fence(std::memory_order_release);
-    store_ref(nullptr, keep_slot(slot), wrapper);
+    const uint32_t i = slot - 1;
+    Il2CppObject** chunk = g_keep[i / kKeepChunk].load(std::memory_order_acquire);
+    Il2CppObject** cell = chunk + (i % kKeepChunk);
+    __atomic_store_n(cell, wrapper, __ATOMIC_RELEASE);
+    if (wrapper) {
+        // il2cpp_gc_wbarrier_set_field writes non-atomically to its target and marks that HBLK dirty via GC_dirty.
+        // Using the chunk's dedicated scratch word (same 4 KiB HBLK, never read lock-free) avoids racing with
+        // read_slot's atomic loads while still dirtying the exact same heap block; clearing it avoids retaining a
+        // dead wrapper.
+        void** barrier = reinterpret_cast<void**>(chunk + kKeepChunk);
+        il2cpp::il2cpp_gc_wbarrier_set_field(nullptr, barrier, wrapper);
+        *barrier = nullptr;
+    }
 }
 
 uint32_t slots_in_use() { return g_keep_made - uint32_t(g_keep_free.size()); }
 
-// Under g_bind_mutex: a slot holding wrapper (a released one first), or 0 if the table is full or its memory can't be
-// had.
-uint32_t keep_add(Il2CppObject* wrapper) {
+// Under g_bind_mutex: whether keep_add_locked needs a new uncollectable chunk to be allocated outside the lock.
+bool need_new_chunk_locked() {
+    if (slots_in_use() >= g_keep_limit || !g_keep_free.empty()) return false;
+    if (g_keep_made >= kKeepChunk * kKeepChunks) return false;
+    return !g_keep[g_keep_made / kKeepChunk].load(std::memory_order_relaxed) && g_spare_chunks.empty();
+}
+
+// Under g_bind_mutex: assigns a slot holding wrapper using only already-allocated memory, or returns 0.
+uint32_t keep_add_locked(Il2CppObject* wrapper) {
     if (slots_in_use() >= g_keep_limit) return 0;
     uint32_t slot;
     if (!g_keep_free.empty()) {
@@ -308,10 +356,10 @@ uint32_t keep_add(Il2CppObject* wrapper) {
         const uint32_t i = g_keep_made;
         if (i >= kKeepChunk * kKeepChunks) return 0;
         if (!g_keep[i / kKeepChunk].load(std::memory_order_relaxed)) {
-            void* chunk = il2cpp::il2cpp_gc_alloc_fixed(kKeepChunk * sizeof(Il2CppObject*));
-            if (!chunk) return 0;
-            std::memset(chunk, 0, kKeepChunk * sizeof(Il2CppObject*));
-            g_keep[i / kKeepChunk].store(static_cast<Il2CppObject**>(chunk), std::memory_order_release);
+            if (g_spare_chunks.empty()) return 0;
+            Il2CppObject** chunk = g_spare_chunks.back();
+            g_spare_chunks.pop_back();
+            g_keep[i / kKeepChunk].store(chunk, std::memory_order_release);
         }
         g_keep_made = i + 1;
         slot = i + 1;
@@ -320,11 +368,11 @@ uint32_t keep_add(Il2CppObject* wrapper) {
     return slot;
 }
 
-// Under g_bind_mutex.
+// Under g_bind_mutex: never calls il2cpp_gchandle_get_target().
 Il2CppObject* bound_locked(const Object* native) {
     if (const uint32_t slot = native->wrapper_slot.load(std::memory_order_relaxed)) return read_slot(slot);
-    if (void* h = native->wrapper_handle.load(std::memory_order_relaxed)) return il2cpp::il2cpp_gchandle_get_target(h);
-    return nullptr;
+    auto it = g_full_wrappers.find(native);
+    return it != g_full_wrappers.end() ? it->second : nullptr;
 }
 
 // Under g_bind_mutex: whether a handle holds the object's wrapper because it has no slot.
@@ -333,102 +381,226 @@ bool held_by_handle(const Object* native) {
            native->wrapper_handle.load(std::memory_order_relaxed);
 }
 
-void* new_handle(Il2CppObject* wrapper) {
-    void* h = il2cpp::il2cpp_gchandle_new(wrapper, false);
-    g_wrapper_handles++;
-    g_handles_made++;
-    return h;
-}
-
-void free_handle(Object* native) {
+// Under g_bind_mutex: detaches native's current handle on rebind and retains it until ~Object so any
+// paused reader still resolves it to the original wrapper, never null or an unrelated object.
+void retain_handle_locked(Object* native) {
     void* h = native->wrapper_handle.exchange(nullptr, std::memory_order_acq_rel);
     if (!h) return;
-    il2cpp::il2cpp_gchandle_free(h);
     g_wrapper_handles--;
+    g_retained_handles[native].push_back(h);
+    g_retained_handle_count.fetch_add(1, std::memory_order_release);
 }
 
-// Under g_bind_mutex: binds wrapper to native, replacing what was bound.
-void bind_locked(Object* native, Il2CppObject* wrapper) {
-    const bool was_full = held_by_handle(native);
-    set_cached_ptr(wrapper, native);
-    // A handle returned for the wrapper this one replaces goes, as before; one for this wrapper stays (a thread may be
-    // returning it right now).
-    if (void* h = native->wrapper_handle.load(std::memory_order_relaxed);
-        h && il2cpp::il2cpp_gchandle_get_target(h) != wrapper)
-        free_handle(native);
-    if (const uint32_t slot = native->wrapper_slot.load(std::memory_order_relaxed)) {
-        write_slot(slot, wrapper);
-    } else if (const uint32_t slot = keep_add(wrapper)) {
-        native->wrapper_slot.store(slot, std::memory_order_release);
-    } else if (!native->wrapper_handle.load(std::memory_order_relaxed)) {
-        native->wrapper_handle.store(new_handle(wrapper), std::memory_order_release);
+// Allocates any needed chunk or fallback handle outside g_bind_mutex, then commits under the lock.
+// If only_if_unbound is true and native already has a wrapper when committed, returns the existing wrapper
+// without modifying it (and increments g_wrappers_made only when wrapper is newly committed).
+Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klass, bool only_if_unbound) {
+    void* spare_handle = nullptr;
+    bool chunk_alloc_failed = false;
+    Il2CppObject* result = nullptr;
+    for (;;) {
+        bool need_chunk = false;
+        bool need_handle = false;
+        {
+            std::lock_guard<std::mutex> lock(g_bind_mutex);
+            Il2CppObject* old_wrapper = bound_locked(native);
+            if (only_if_unbound && old_wrapper) {
+                result = old_wrapper;
+                break;
+            }
+            const uint32_t existing_slot = native->wrapper_slot.load(std::memory_order_relaxed);
+            if (!existing_slot) {
+                if (!chunk_alloc_failed && need_new_chunk_locked()) {
+                    need_chunk = true;
+                } else {
+                    const bool can_take_slot =
+                        slots_in_use() < g_keep_limit &&
+                        (!g_keep_free.empty() ||
+                         (g_keep_made < kKeepChunk * kKeepChunks &&
+                          (g_keep[g_keep_made / kKeepChunk].load(std::memory_order_relaxed) || !g_spare_chunks.empty())));
+                    const bool keeping_same_handle =
+                        old_wrapper == wrapper && native->wrapper_handle.load(std::memory_order_relaxed) != nullptr;
+                    if (!can_take_slot && !keeping_same_handle && !spare_handle) need_handle = true;
+                }
+            }
+            if (!need_chunk && !need_handle) {
+                const bool was_full = held_by_handle(native);
+                if (old_wrapper && old_wrapper != wrapper &&
+                    cached_ptr(old_wrapper) == reinterpret_cast<intptr_t>(native))
+                    set_cached_ptr(old_wrapper, nullptr);
+                set_cached_ptr(wrapper, native);
+                // Publish the new slot or handle BEFORE retiring any previous handle so a lock-free
+                // bound_wrapper() reader never observes wrapper_slot == 0 && wrapper_handle == nullptr.
+                // A handle already returned for the replaced wrapper stays alive until native is destroyed so a paused
+                // reader can never resolve it to null or a reused target; a handle for this same wrapper stays active.
+                if (existing_slot) {
+                    write_slot(existing_slot, wrapper);
+                    if (old_wrapper != wrapper) retain_handle_locked(native);
+                } else if (const uint32_t slot = keep_add_locked(wrapper)) {
+                    native->wrapper_slot.store(slot, std::memory_order_release);
+                    if (old_wrapper != wrapper) retain_handle_locked(native);
+                    if (was_full) g_full_wrappers.erase(native);
+                } else {
+                    g_full_wrappers[native] = wrapper;
+                    if (old_wrapper != wrapper) {
+                        void* old_h = native->wrapper_handle.exchange(spare_handle, std::memory_order_acq_rel);
+                        spare_handle = nullptr;
+                        if (old_h) {
+                            g_retained_handles[native].push_back(old_h);
+                            g_retained_handle_count.fetch_add(1, std::memory_order_release);
+                        } else {
+                            g_wrapper_handles++;
+                        }
+                        g_handles_made++;
+                    } else if (!native->wrapper_handle.load(std::memory_order_relaxed)) {
+                        native->wrapper_handle.store(spare_handle, std::memory_order_release);
+                        spare_handle = nullptr;
+                        g_wrapper_handles++;
+                        g_handles_made++;
+                    }
+                }
+                native->managed_class.store(klass, std::memory_order_release);
+                const bool full = held_by_handle(native);
+                if (full != was_full) full ? g_keep_full++ : g_keep_full--;
+                if (only_if_unbound) g_wrappers_made++;
+                result = wrapper;
+                break;
+            }
+        }
+        if (need_chunk) {
+            void* mem = il2cpp::il2cpp_gc_alloc_fixed(kKeepChunkWords * sizeof(Il2CppObject*));
+            if (mem) {
+                std::memset(mem, 0, kKeepChunkWords * sizeof(Il2CppObject*));
+                std::lock_guard<std::mutex> lock(g_bind_mutex);
+                g_spare_chunks.push_back(static_cast<Il2CppObject**>(mem));
+            } else {
+                chunk_alloc_failed = true;
+            }
+        } else if (need_handle) {
+            spare_handle = il2cpp::il2cpp_gchandle_new(wrapper, false);
+            if (!spare_handle) {
+                RWARN("managed", "il2cpp_gchandle_new failed for %s %d", class_id_name(native->class_id),
+                      native->instance_id);
+                return nullptr;
+            }
+        }
     }
-    native->managed_class = il2cpp::il2cpp_object_get_class(wrapper);
-    const bool full = held_by_handle(native);
-    if (full != was_full) full ? g_keep_full++ : g_keep_full--;
+    // Unused spare_handle was never published to any other thread, so it can be freed right away outside the lock.
+    if (spare_handle) il2cpp::il2cpp_gchandle_free(spare_handle);
+    return result;
 }
 
 }  // namespace
 
 void bind_wrapper(Object* native, Il2CppObject* wrapper) {
-    std::lock_guard<std::mutex> lock(g_bind_mutex);
-    bind_locked(native, wrapper);
+    if (!native || !wrapper) return;
+    bind_impl(native, wrapper, il2cpp::il2cpp_object_get_class(wrapper), false);
 }
 
 Il2CppObject* bound_wrapper(const Object* native) {
     if (!native) return nullptr;
     if (const uint32_t slot = native->wrapper_slot.load(std::memory_order_acquire)) return read_slot(slot);
-    if (void* h = native->wrapper_handle.load(std::memory_order_acquire)) return il2cpp::il2cpp_gchandle_get_target(h);
-    return nullptr;
+    if (!native->wrapper_handle.load(std::memory_order_acquire)) {
+        // Re-check wrapper_slot in case a concurrent table-full -> slot rebind published a slot
+        // and then retired the old handle between the two loads above.
+        if (const uint32_t slot = native->wrapper_slot.load(std::memory_order_acquire)) return read_slot(slot);
+        return nullptr;
+    }
+    // Rare table-full fallback: read g_full_wrappers under g_bind_mutex rather than dereferencing wrapper_handle
+    // lock-free with il2cpp_gchandle_get_target().
+    std::lock_guard<std::mutex> lock(g_bind_mutex);
+    return bound_locked(native);
 }
 
 Il2CppObject* wrapper_of(Object* native) {
     if (!native) return nullptr;
     if (Il2CppObject* bound = bound_wrapper(native)) return bound;
-    Il2CppClass* klass = native->managed_class;
+    Il2CppClass* klass = native->managed_class.load(std::memory_order_acquire);
     if (!klass) {
         RWARN("managed", "native %s %d has no managed class", class_id_name(native->class_id), native->instance_id);
         return nullptr;
     }
     // Made outside the lock (it may collect). Another thread may bind one first; then this one is garbage.
     Il2CppObject* obj = il2cpp::il2cpp_object_new(klass);
-    std::lock_guard<std::mutex> lock(g_bind_mutex);
-    if (Il2CppObject* bound = bound_locked(native)) return bound;
-    bind_locked(native, obj);
-    g_wrappers_made++;
-    return obj;
+    if (!obj) {
+        RWARN("managed", "il2cpp_object_new failed for %s %d", class_id_name(native->class_id), native->instance_id);
+        return nullptr;
+    }
+    return bind_impl(native, obj, klass, true);
 }
 
 intptr_t return_object(Object* native) {
     if (!native) return 0;
-    if (void* h = native->wrapper_handle.load(std::memory_order_acquire)) return reinterpret_cast<intptr_t>(h);
-    if (!wrapper_of(native)) return 0;
-    std::lock_guard<std::mutex> lock(g_bind_mutex);
-    void* h = native->wrapper_handle.load(std::memory_order_relaxed);
-    if (!h) {
-        Il2CppObject* wrapper = bound_locked(native);
-        if (!wrapper) return 0;
-        h = new_handle(wrapper);
-        native->wrapper_handle.store(h, std::memory_order_release);
+    if (profile::main_thread_set() && !profile::on_main()) {
+        static std::atomic<bool> warned_off_main{false};
+        if (!warned_off_main.exchange(true, std::memory_order_relaxed))
+            RWARN("managed", "return_object() called off the main thread (%s %d)", class_id_name(native->class_id),
+                  native->instance_id);
     }
-    return reinterpret_cast<intptr_t>(h);
+    if (void* h = native->wrapper_handle.load(std::memory_order_acquire)) return reinterpret_cast<intptr_t>(h);
+    Il2CppObject* wrapper = wrapper_of(native);
+    if (!wrapper) return 0;
+    for (;;) {
+        if (void* h = native->wrapper_handle.load(std::memory_order_acquire)) return reinterpret_cast<intptr_t>(h);
+        void* candidate = il2cpp::il2cpp_gchandle_new(wrapper, false);
+        if (!candidate) return 0;
+        void* existing = nullptr;
+        Il2CppObject* current = nullptr;
+        bool committed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_bind_mutex);
+            existing = native->wrapper_handle.load(std::memory_order_relaxed);
+            if (!existing) {
+                current = bound_locked(native);
+                if (current == wrapper) {
+                    native->wrapper_handle.store(candidate, std::memory_order_release);
+                    g_wrapper_handles++;
+                    g_handles_made++;
+                    committed = true;
+                }
+            }
+        }
+        if (committed) return reinterpret_cast<intptr_t>(candidate);
+        // Never published: safe to free immediately outside g_bind_mutex.
+        il2cpp::il2cpp_gchandle_free(candidate);
+        if (existing) return reinterpret_cast<intptr_t>(existing);
+        if (!current) return 0;
+        wrapper = current;  // rebound concurrently; make a handle for the new wrapper
+    }
 }
 
 void release_wrapper(Object* native) {
-    if (!native->wrapper_slot.load(std::memory_order_acquire) && !native->wrapper_handle.load(std::memory_order_acquire))
+    if (!native->wrapper_slot.load(std::memory_order_acquire) &&
+        !native->wrapper_handle.load(std::memory_order_acquire) &&
+        g_retained_handle_count.load(std::memory_order_acquire) == 0)
         return;
-    std::lock_guard<std::mutex> lock(g_bind_mutex);
-    const bool was_full = held_by_handle(native);
-    // As Unity does for a destroyed object: its wrapper no longer points at it, so `== null` holds and a later object
-    // at the same address isn't reached through it.
-    if (Il2CppObject* wrapper = bound_locked(native); wrapper && cached_ptr(wrapper) == reinterpret_cast<intptr_t>(native))
-        set_cached_ptr(wrapper, nullptr);
-    if (const uint32_t slot = native->wrapper_slot.exchange(0, std::memory_order_acq_rel)) {
-        write_slot(slot, nullptr);
-        g_keep_free.push_back(slot);
+    std::vector<void*> to_free;
+    {
+        std::lock_guard<std::mutex> lock(g_bind_mutex);
+        const bool was_full = held_by_handle(native);
+        // As Unity does for a destroyed object: its wrapper no longer points at it, so `== null` holds and a later object
+        // at the same address isn't reached through it.
+        if (Il2CppObject* wrapper = bound_locked(native); wrapper && cached_ptr(wrapper) == reinterpret_cast<intptr_t>(native))
+            set_cached_ptr(wrapper, nullptr);
+        if (const uint32_t slot = native->wrapper_slot.exchange(0, std::memory_order_acq_rel)) {
+            write_slot(slot, nullptr);
+            g_keep_free.push_back(slot);
+        }
+        if (void* h = native->wrapper_handle.exchange(nullptr, std::memory_order_acq_rel)) {
+            g_wrapper_handles--;
+            to_free.push_back(h);
+        }
+        if (auto it = g_retained_handles.find(native); it != g_retained_handles.end()) {
+            g_retained_handle_count.fetch_sub(uint32_t(it->second.size()), std::memory_order_release);
+            to_free.insert(to_free.end(), it->second.begin(), it->second.end());
+            g_retained_handles.erase(it);
+        }
+        if (was_full) {
+            g_full_wrappers.erase(native);
+            g_keep_full--;
+        }
     }
-    free_handle(native);
-    if (was_full) g_keep_full--;
+    for (void* h : to_free) il2cpp::il2cpp_gchandle_free(h);
 }
 
 void set_wrapper_table_limit(uint32_t slots) {
@@ -442,6 +614,7 @@ WrapperCounts wrapper_counts() {
     c.kept = slots_in_use();
     c.slots = g_keep_made;
     c.handles = g_wrapper_handles;
+    c.retained_handles = g_retained_handle_count.load(std::memory_order_relaxed);
     c.table_full = g_keep_full;
     c.handles_made = g_handles_made;
     c.wrappers_made = g_wrappers_made;

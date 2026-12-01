@@ -68,10 +68,13 @@ intptr_t cached_ptr(Il2CppObject* obj);
 void set_cached_ptr(Il2CppObject* obj, const Object* native);
 
 // Binds an existing managed wrapper to a native object: sets m_CachedPtr, and keeps the wrapper alive while the native
-// object lives (managed.cpp, "Wrappers"). Replaces a wrapper bound before. Thread-safe, as are the four below.
+// object lives (managed.cpp, "Wrappers"). Replaces a wrapper bound before; any GC handle already returned for the
+// replaced wrapper stays alive until the native object is destroyed so an in-flight handle never resolves to another
+// object. Thread-safe, as are the four below.
 void bind_wrapper(Object* native, Il2CppObject* wrapper);
-// A native object is being destroyed (~Object calls it, once init has run): its wrapper's m_CachedPtr is cleared, as
-// Unity clears it, and its slot and GC handle are released, so the wrapper can be collected.
+// A native object is being destroyed (Object::begin_destroy calls it, after removing the object from the registry and
+// waiting for active snapshots): its wrapper's m_CachedPtr is cleared, as Unity clears it, and its slot and GC
+// handles (current and any retained from rebinds) are released, so the wrappers can be collected.
 void release_wrapper(Object* native);
 // The wrapper bound to a native object, or null if none is.
 Il2CppObject* bound_wrapper(const Object* native);
@@ -79,15 +82,16 @@ Il2CppObject* bound_wrapper(const Object* native);
 // Unity does for native objects) when there is none yet. Null for null.
 Il2CppObject* wrapper_of(Object* native);
 // What Unity 6 icalls return for an object: a GCHandle as IntPtr (Unmarshal.UnmarshalUnityObject). The handle is made
-// at the object's first return and kept with it.
+// at the object's first return and kept alive for the native object's lifetime (never freed on rebind).
 intptr_t return_object(Object* native);
 struct WrapperCounts {
-    uint32_t kept = 0;           // native objects whose wrapper a slot of the table holds
-    uint32_t slots = 0;          // slots the table has handed out (its high-water mark)
-    uint32_t handles = 0;        // GC handles alive for wrappers (icall returns, and table_full)
-    uint32_t table_full = 0;     // native objects whose wrapper a handle holds because no slot could be had
-    uint64_t handles_made = 0;   // wrapper handles made, all time
-    uint64_t wrappers_made = 0;  // wrappers wrapper_of made and bound, all time
+    uint32_t kept = 0;              // native objects whose wrapper a slot of the table holds
+    uint32_t slots = 0;             // slots the table has handed out (its high-water mark)
+    uint32_t handles = 0;           // active current GC handles on live objects (icall returns, and table_full)
+    uint32_t retained_handles = 0;  // handles from rebinds kept alive until their native object is destroyed
+    uint32_t table_full = 0;        // native objects whose wrapper a handle holds because no slot could be had
+    uint64_t handles_made = 0;      // wrapper handles committed, all time
+    uint64_t wrappers_made = 0;     // wrappers wrapper_of made and bound, all time
 };
 WrapperCounts wrapper_counts();
 // Caps the slots in use (tests: a full table). The cap is the table's size by default.

@@ -61,6 +61,7 @@ int mip_levels(int w, int h) {
 // --- Texture2D ---------------------------------------------------------------------------
 
 Texture2D::~Texture2D() {
+    begin_destroy();
     if (pack_source >= 0) texture_pack::stand_in_gone(this);
     forget_texture(this);
 }
@@ -195,6 +196,7 @@ gfx::Texture* Texture2D::gpu() {
 // --- RenderTexture -----------------------------------------------------------------------
 
 RenderTexture::~RenderTexture() {
+    begin_destroy();
     forget_texture(this);
     if (active_target() == this) set_active_target(nullptr);
 }

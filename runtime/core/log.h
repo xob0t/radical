@@ -31,12 +31,13 @@
 //   and closes the file. The hosts call it on every exit path, and an atexit callback calls it for
 //   a host that returns from main.
 // - Crash, abort and stopped-world paths (the hosts' crash handlers, the GC's abort hook) call
-//   log_enter_emergency() first. From then on no line takes a lock another thread may hold: what is
-//   queued is written straight to the file if the queue's lock comes free within some 50 ms (a
-//   thread the GC stopped, or the crashing thread itself, may hold it; then the queued lines are
-//   lost and a line says so), and every later line, on any thread, is written straight to the file
-//   and the console by its caller. A line logged on the writer thread itself (a handler that runs
-//   there) is written straight away too.
+//   log_enter_emergency() first. Guarantee: once emergency mode is entered, no path takes any mutex
+//   (not even try_lock/unlock) or calls any condition_variable notify (Vita's pthread_cond_broadcast
+//   locks an internal mutex that a GC-suspended thread may hold). Emergency mode uses only atomics
+//   and direct OS file writes; queued lines are drained if the atomic ring state is free within 50 ms
+//   (else a diagnostic line notes they were lost), and the writer/waiters observe the atomic emergency
+//   flag on a short poll timeout. On PC, emergency mode never writes to a stderr pipe (which can block).
+//   A line logged on the writer thread itself (a handler that runs there) is written straight away too.
 // - What isn't covered:
 //   - a fault no handler sees (the Vita has no signals: a raw fault, or vitacompanion's `quit`,
 //     ends the process at once) loses what is queued and the batch being written: at most
@@ -62,6 +63,9 @@ constexpr size_t kLogBatchBytes = size_t(64) << 10;
 void log_open(const char* path);
 // False if the file failed to take a line since log_open (the close's summary line says so too).
 bool log_close();
+// True if any write to the log file failed since log_open. Call after log_flush() before logging a
+// final RESULT line so the log itself reflects earlier write failures.
+bool log_had_failure();
 // Returns once every line logged before the call is written.
 void log_flush();
 // See above: crash, abort and stopped-world paths call it before they log.
@@ -74,7 +78,9 @@ bool logf(LogLevel level, const char* tag, const char* fmt, ...)
 #endif
     ;
 // The same, but never waits: not for room in the queue, not for the line to be written, not for
-// another thread's direct write. The line is dropped instead (log_close counts them).
+// synchronous file/stderr I/O (in RADICAL_LOG_SYNC=1 or without an async writer, drops and counts).
+// In async mode, briefly spins on queue-lock contention before dropping so brief contention does not
+// drop lines when room is available.
 bool logf_nowait(LogLevel level, const char* tag, const char* fmt, ...)
 #if defined(__GNUC__)
     __attribute__((format(gnu_printf, 3, 4)))
@@ -93,6 +99,20 @@ using LogDeviceHookForTest = long (*)(size_t n);
 void log_set_device_hook_for_test(LogDeviceHookForTest hook);
 // Waits (at most `seconds`) until the console thread has written everything handed to it.
 bool log_console_idle_for_test(double seconds);
+// True while the console thread is running.
+bool log_console_running_for_test();
+// Forces the writer thread start in log_open to fail, to test the synchronous fallback.
+void log_fail_writer_start_for_test(bool fail);
+// Called right before any condition variable notify on the log's queue CVs (simulates Vita's
+// pthread_cond internal mutex being held by a GC-suspended thread during emergency_drain).
+using LogCvNotifyHookForTest = void (*)(void* cv);
+void log_set_cv_notify_hook_for_test(LogCvNotifyHookForTest hook);
+// Returns the current dropped-line counter (for testing NOWAIT drops in sync mode).
+unsigned long long log_dropped_for_test();
+// When non-null, called by the writer thread right after finishing a partial write (while inflight == 1
+// and batch_done < batch_n), simulating a thread paused between writes during emergency_drain.
+using LogInflightHookForTest = void (*)();
+void log_set_inflight_hook_for_test(LogInflightHookForTest hook);
 
 #define RLOG(tag, ...) ::radical::logf(::radical::LogLevel::Info, tag, __VA_ARGS__)
 #define RWARN(tag, ...) ::radical::logf(::radical::LogLevel::Warn, tag, __VA_ARGS__)

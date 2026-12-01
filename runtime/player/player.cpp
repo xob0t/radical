@@ -15,7 +15,6 @@
 #include "input/input.h"
 #include "player/report.h"
 #include "player/screen.h"
-#include "player/test_calls.h"
 #include "player/stats.h"
 #include "player/test_calls.h"
 #include "player/timing.h"
@@ -90,7 +89,11 @@ const Messages& messages_of(Il2CppClass* klass) {
     return g_messages.emplace(klass, m).first->second;
 }
 
-std::vector<MonoBehaviour*> scripts() { return objects_of_class<MonoBehaviour>(ClassID::MonoBehaviour); }
+std::vector<MonoBehaviour*> scripts() {
+    std::vector<MonoBehaviour*> out = objects_of_class<MonoBehaviour>(ClassID::MonoBehaviour);
+    std::sort(out.begin(), out.end(), [](const MonoBehaviour* a, const MonoBehaviour* b) { return a->creation < b->creation; });
+    return out;
+}
 
 bool active_and_enabled(MonoBehaviour* mb) {
     return mb->enabled && mb->game_object && active_in_hierarchy(mb->game_object);
@@ -393,7 +396,11 @@ Component* get_component(GameObject* go, Il2CppClass* klass) {
     return nullptr;
 }
 
-std::vector<Camera*> cameras() { return objects_of_class<Camera>(ClassID::Camera); }
+std::vector<Camera*> cameras() {
+    std::vector<Camera*> out = objects_of_class<Camera>(ClassID::Camera);
+    std::sort(out.begin(), out.end(), [](const Camera* a, const Camera* b) { return a->creation < b->creation; });
+    return out;
+}
 
 // What Unity's player runs in managed code after il2cpp_init and before loading the first scene.
 void engine_managed_init() {

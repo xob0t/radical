@@ -26,9 +26,14 @@ struct Counter {
 
 // Whether RADICAL_PROFILE was 1 at the first call (read once).
 bool enabled();
-// Times scopes on the calling thread from now on (the hosts' game thread, before the engine
-// starts). Scopes on other threads aren't timed.
+// Records the calling thread as the main thread (the hosts' game thread, before the engine
+// starts). Always records the main thread id (for on_main() / UnityEngine.Object::CurrentThreadIsMainThread);
+// when RADICAL_PROFILE=1, scopes on this thread are timed from here.
 void set_main_thread();
+// True if set_main_thread() has been called and the calling thread is that main thread.
+bool on_main();
+// True once set_main_thread() has been called.
+bool main_thread_set();
 // A counter of this name, made on first use and kept to the end (a name made at run time, such as an
 // asset class's, is copied).
 Counter* counter(const char* name);

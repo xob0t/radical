@@ -55,16 +55,19 @@
 // crash. A steam_api64.dll that isn't Valve's is exit 1.
 #include <windows.h>
 
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "assets/assets.h"
 #include "checks.h"
+#include "unwind.h"
 #include "assets/settings.h"
 #include "core/log.h"
 #include "core/profile.h"
@@ -205,7 +208,9 @@ std::string forward_slashes(std::string s) {
 
 HMODULE g_game_assembly = nullptr;
 uintptr_t g_game_base = 0, g_game_size = 0;
+uintptr_t g_exe_base = 0, g_exe_size = 0;
 std::wstring g_plugins_dir;
+std::mutex g_plugin_paths_mutex;
 std::deque<std::wstring> g_plugin_paths;  // stable storage: libil2cpp keeps the pointers we return
 
 void* resolve_export(const char* name, void*) {
@@ -218,9 +223,22 @@ const Il2CppNativeChar* find_plugin(const Il2CppNativeChar* name) {
     if (n.find(L'\\') == std::wstring::npos && n.find(L'/') == std::wstring::npos) {
         for (const std::wstring& candidate : {g_plugins_dir + L"\\" + n, g_plugins_dir + L"\\" + n + L".dll"}) {
             if (exists(candidate)) {
-                g_plugin_paths.push_back(candidate);
+                const wchar_t* stored = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(g_plugin_paths_mutex);
+                    for (const std::wstring& existing : g_plugin_paths) {
+                        if (existing == candidate) {
+                            stored = existing.c_str();
+                            break;
+                        }
+                    }
+                    if (!stored) {
+                        g_plugin_paths.push_back(candidate);
+                        stored = g_plugin_paths.back().c_str();
+                    }
+                }
                 RLOG("plugin", "P/Invoke library '%s' -> %s", narrow(n).c_str(), narrow(candidate).c_str());
-                return g_plugin_paths.back().c_str();
+                return stored;
             }
         }
     }
@@ -290,49 +308,47 @@ bool patch_import(HMODULE module, const char* dll, const char* function, void* r
 }
 
 // --- Native crash reporting -------------------------------------------------------------------
+// Every handler below runs in an SEH, VEH or signal context where any user-mode lock (the heap,
+// the loader lock, icalls::g_first, the log queue) may already be held by a crashed or paused
+// thread. They must not allocate or take blocking locks.
 
 std::string g_report_path;
+// Lock-free, allocation-free per-thread re-entrancy guard for first_chance(): never calls TlsSetValue
+// (which allocates a TLS expansion array on first use of an index >= 64) or compiler emutls.
+constexpr size_t kVehGuardSlots = 64;
+std::atomic<DWORD> g_veh_active_tid[kVehGuardSlots];
+std::atomic<int> g_first_chance_logged{0};
+std::atomic<bool> g_in_unhandled{false};
 
-std::string describe_address(uintptr_t a) {
-    char buf[128];
-    if (a >= g_game_base && a < g_game_base + g_game_size) {
-        std::snprintf(buf, sizeof buf, "GameAssembly+0x%llx", (unsigned long long)(a - g_game_base));
-        return buf;
+int veh_guard_enter(DWORD tid) {
+    if (tid == 0) return -1;
+    for (size_t i = 0; i < kVehGuardSlots; i++) {
+        if (g_veh_active_tid[i].load(std::memory_order_acquire) == tid) return -1;
     }
-    HMODULE mod = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(a), &mod) && mod) {
-        wchar_t path[MAX_PATH];
-        GetModuleFileNameW(mod, path, MAX_PATH);
-        std::wstring p = path;
-        size_t slash = p.find_last_of(L"\\/");
-        std::snprintf(buf, sizeof buf, "%s+0x%llx", narrow(p.substr(slash + 1)).c_str(),
-                      (unsigned long long)(a - reinterpret_cast<uintptr_t>(mod)));
-        return buf;
+    for (size_t i = 0; i < kVehGuardSlots; i++) {
+        DWORD expected = 0;
+        if (g_veh_active_tid[i].compare_exchange_strong(expected, tid, std::memory_order_acq_rel)) return int(i);
     }
-    std::snprintf(buf, sizeof buf, "0x%llx", (unsigned long long)a);
-    return buf;
+    return -1;
 }
 
-std::string backtrace(const CONTEXT* start) {
-    CONTEXT ctx = *start;
-    std::string out;
-    for (int i = 0; i < 32 && ctx.Rip; i++) {
-        out += "    " + describe_address(ctx.Rip) + "\n";
-        DWORD64 image_base = 0;
-        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &image_base, nullptr);
-        if (!fn) {
-            // Leaf function: the return address is at [rsp].
-            ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
-            ctx.Rsp += 8;
-            continue;
-        }
-        void* handler_data = nullptr;
-        DWORD64 establisher = 0;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, ctx.Rip, fn, &ctx, &handler_data, &establisher, nullptr);
-    }
-    return out;
+void veh_guard_leave(int slot) {
+    if (slot >= 0 && size_t(slot) < kVehGuardSlots) g_veh_active_tid[slot].store(0, std::memory_order_release);
 }
+
+void describe_address_raw(uintptr_t a, char* buf, size_t size) {
+    if (g_game_size && a >= g_game_base && a < g_game_base + g_game_size) {
+        std::snprintf(buf, size, "GameAssembly+0x%llx", (unsigned long long)(a - g_game_base));
+        return;
+    }
+    if (g_exe_size && a >= g_exe_base && a < g_exe_base + g_exe_size) {
+        std::snprintf(buf, size, "radical.exe+0x%llx", (unsigned long long)(a - g_exe_base));
+        return;
+    }
+    std::snprintf(buf, size, "0x%llx", (unsigned long long)a);
+}
+
+bool step_frame(CONTEXT& ctx) { return pc_unwind::step_frame(ctx); }
 
 bool is_fatal_code(DWORD code) {
     switch (code) {
@@ -349,48 +365,81 @@ bool is_fatal_code(DWORD code) {
     return false;
 }
 
-std::string describe_exception(EXCEPTION_POINTERS* info) {
-    const EXCEPTION_RECORD* r = info->ExceptionRecord;
-    char head[256];
-    std::snprintf(head, sizeof head, "exception 0x%08lx at %s", r->ExceptionCode,
-                  describe_address(reinterpret_cast<uintptr_t>(r->ExceptionAddress)).c_str());
-    std::string s = head;
+void format_exception_head(const EXCEPTION_RECORD* r, char* out, size_t size) {
+    char addr[64];
+    describe_address_raw(reinterpret_cast<uintptr_t>(r->ExceptionAddress), addr, sizeof addr);
+    char phase[128];
+    icalls::current_phase_copy(phase, sizeof phase);
     if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
-        std::snprintf(head, sizeof head, " (%s 0x%llx)", r->ExceptionInformation[0] == 0 ? "read" : r->ExceptionInformation[0] == 1 ? "write" : "execute",
-                      (unsigned long long)r->ExceptionInformation[1]);
-        s += head;
+        const char* op = r->ExceptionInformation[0] == 0 ? "read" : r->ExceptionInformation[0] == 1 ? "write" : "execute";
+        std::snprintf(out, size, "exception 0x%08lx at %s (%s 0x%llx) [%s]", r->ExceptionCode, addr, op,
+                      (unsigned long long)r->ExceptionInformation[1], phase);
+    } else {
+        std::snprintf(out, size, "exception 0x%08lx at %s [%s]", r->ExceptionCode, addr, phase);
     }
-    s += " [" + icalls::current_phase() + "]\n" + backtrace(info->ContextRecord);
-    return s;
 }
 
 LONG CALLBACK first_chance(EXCEPTION_POINTERS* info) {
     // Logged, not handled: libil2cpp or the game may handle it. Only the first few.
-    static int logged = 0;
-    if (is_fatal_code(info->ExceptionRecord->ExceptionCode) && logged < 8) {
-        logged++;
-        RWARN("native", "first-chance %s", describe_exception(info).c_str());
+    // Skip stack overflow: walking or formatting on an exhausted stack would immediately recurse.
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_STACK_OVERFLOW || !is_fatal_code(code)) return EXCEPTION_CONTINUE_SEARCH;
+    if (g_first_chance_logged.load(std::memory_order_relaxed) >= 8) return EXCEPTION_CONTINUE_SEARCH;
+    const int guard_slot = veh_guard_enter(GetCurrentThreadId());
+    if (guard_slot < 0) return EXCEPTION_CONTINUE_SEARCH;
+    if (g_first_chance_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char head[384];
+        format_exception_head(info->ExceptionRecord, head, sizeof head);
+        // Emit the diagnostic line BEFORE unwinding so a corrupt frame that faults or stops unwinding
+        // cannot lose the exception summary.
+        logf_nowait(LogLevel::Warn, "native", "first-chance %s", head);
+        if (info->ContextRecord) {
+            char frames[1536];
+            size_t pos = 0;
+            frames[0] = '\0';
+            CONTEXT ctx = *info->ContextRecord;
+            for (int i = 0; i < 32 && ctx.Rip && pos + 8 < sizeof frames; i++) {
+                char a[64];
+                describe_address_raw(uintptr_t(ctx.Rip), a, sizeof a);
+                int n = std::snprintf(frames + pos, sizeof frames - pos, "\n    %s", a);
+                if (n <= 0) break;
+                pos += std::min(size_t(n), sizeof frames - pos - 1);
+                if (!step_frame(ctx)) break;
+            }
+            if (pos > 0) logf_nowait(LogLevel::Warn, "native", "first-chance stack:%s", frames);
+        }
     }
+    veh_guard_leave(guard_slot);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 LONG WINAPI unhandled(EXCEPTION_POINTERS* info) {
+    if (g_in_unhandled.exchange(true)) TerminateProcess(GetCurrentProcess(), 3);
     log_enter_emergency();  // no lock another thread may hold (core/log.h)
-    std::string text = describe_exception(info);
-    RERROR("native", "UNHANDLED %s", text.c_str());
-    report::note_crash(text);
-    if (!g_report_path.empty()) report::write(g_report_path);
-    icalls::trace_close();
-    log_close();
+    char head[384];
+    format_exception_head(info->ExceptionRecord, head, sizeof head);
+    RERROR("native", "UNHANDLED %s", head);
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW && info->ContextRecord) {
+        CONTEXT ctx = *info->ContextRecord;
+        for (int i = 0; i < 32 && ctx.Rip; i++) {
+            char a[64];
+            describe_address_raw(uintptr_t(ctx.Rip), a, sizeof a);
+            RERROR("native", "    %s", a);
+            if (!step_frame(ctx)) break;
+        }
+    }
+    // Skip report::write(), icalls::trace_close() and log_close(): all take locks or allocate;
+    // log_enter_emergency() already drained the queue and every RERROR above went straight to the file.
     TerminateProcess(GetCurrentProcess(), 3);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-// abort() (std::terminate's too) runs no atexit callback: what the log has queued is written here.
+// abort() (std::terminate's too) runs no atexit callback: drain and write straight to the file.
 void on_abort_signal(int) {
     log_enter_emergency();
-    RERROR("native", "abort() [%s]", icalls::current_phase().c_str());
-    log_close();
+    char phase[256];
+    icalls::current_phase_copy(phase, sizeof phase);
+    RERROR("native", "abort() [%s]", phase);
 }
 
 // Makes a path-valued environment variable absolute against the current (launch) directory, so it
@@ -489,7 +538,7 @@ int wmain(int argc, wchar_t** argv) {
     if (pack_manifest.empty())
         if (const wchar_t* e = _wgetenv(L"RADICAL_TEXTURE_PACK")) pack_manifest = e;
     if (pack_budget_mib < 0)
-        if (const wchar_t* e = _wgetenv(L"RADICAL_TEXTURE_BUDGET"))
+        if (const wchar_t* e = _wgetenv(L"RADICAL_TEXTURE_BUDGET"); e && *e)
             if (!parse_mib(e, pack_budget_mib)) {
                 std::fprintf(stderr, "RADICAL_TEXTURE_BUDGET takes a size in MiB\n");
                 return 2;
@@ -500,7 +549,7 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     int64_t preload_mib = -1;
-    if (const wchar_t* e = _wgetenv(L"RADICAL_TEXTURE_PRELOAD"))
+    if (const wchar_t* e = _wgetenv(L"RADICAL_TEXTURE_PRELOAD"); e && *e)
         if (!parse_mib(e, preload_mib)) {
             std::fprintf(stderr, "RADICAL_TEXTURE_PRELOAD takes a size in MiB\n");
             return 2;
@@ -568,6 +617,12 @@ int wmain(int argc, wchar_t** argv) {
             return 2;
     }
     g_report_path = narrow(run_dir + L"\\icall-report.txt");
+    if (HMODULE self = GetModuleHandleW(nullptr)) {
+        g_exe_base = reinterpret_cast<uintptr_t>(self);
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_exe_base);
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(g_exe_base + dos->e_lfanew);
+        g_exe_size = nt->OptionalHeader.SizeOfImage;
+    }
     AddVectoredExceptionHandler(1, first_chance);
     SetUnhandledExceptionFilter(unhandled);
     std::signal(SIGABRT, on_abort_signal);

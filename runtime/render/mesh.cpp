@@ -369,6 +369,7 @@ uint64_t g_mesh_revisions = 0;
 uint64_t Mesh::next_revision() { return ++g_mesh_revisions; }
 
 Mesh::~Mesh() {
+    begin_destroy();
     texture_pack::forget_mesh(this);
     MeshBlob* all[kChannels];
     gather(all);

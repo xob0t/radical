@@ -27,13 +27,32 @@ std::vector<const MethodInfo*> g_method_infos;  // per icall
 // 32-bit ARM) nor loses counts. Made in bind_all before any thunk is registered.
 std::unique_ptr<std::atomic<uint64_t>[]> g_calls;
 
-// The first-call records (Icall's first_* fields), the order counter and the phase are shared by the managed threads,
-// under g_first. Only the thread whose count went from 0 writes a record, once. The stack walk and the log line are
-// outside the lock.
+// The first-call records (Icall's first_* fields) and order counter are shared by the managed threads,
+// under g_first. Only the thread whose count went from 0 writes a record, once. The stack walk and the
+// log line are outside the lock.
 std::mutex g_first;
-std::string g_phase = "startup";
 int g_next_order = 0;
 uintptr_t g_game_base = 0, g_game_size = 0;
+
+// The current phase lives in a ring of fixed buffers published by an atomic index, with a per-slot
+// seqlock and atomic byte storage so crash and stopped-world paths can read it without locks,
+// allocations, data races, or torn reads if the ring wraps while a reader is paused.
+constexpr size_t kPhaseSlots = 8;
+constexpr size_t kPhaseBytes = 256;
+struct PhaseSlot {
+    std::atomic<uint32_t> seq{0};  // even = stable, odd = write in progress
+    std::atomic<char> text[kPhaseBytes];
+    PhaseSlot() : PhaseSlot("") {}
+    explicit PhaseSlot(const char* init) {
+        size_t i = 0;
+        for (; i + 1 < kPhaseBytes && init[i]; i++) text[i].store(init[i], std::memory_order_relaxed);
+        for (; i < kPhaseBytes; i++) text[i].store('\0', std::memory_order_relaxed);
+    }
+};
+PhaseSlot g_phase_slots[kPhaseSlots] = {PhaseSlot("startup")};
+std::atomic<uint32_t> g_phase_active{0};
+std::mutex g_phase_write;
+std::atomic<PhaseReadHookForTest> g_phase_read_hook{nullptr};
 
 struct FrameCollector {
     std::string text;
@@ -65,19 +84,23 @@ std::string managed_stack() {
 
 void note_first_call(size_t index, uint64_t return_address) {
     Icall& ic = g_icalls[index];
+#if defined(__arm__)
+    const uintptr_t ra = static_cast<uintptr_t>(return_address) & ~uintptr_t(1);
+#else
     const uintptr_t ra = static_cast<uintptr_t>(return_address);
-    const bool in_game = ra >= g_game_base && ra < g_game_base + g_game_size;
+#endif
+    const bool in_game = g_game_size != 0 && ra >= g_game_base && ra < g_game_base + g_game_size;
     const uintptr_t rva = in_game ? ra - g_game_base : ra;
     std::string stack = managed_stack();
+    std::string phase = current_phase();
     int order;
-    std::string phase;
     {
         std::lock_guard<std::mutex> lock(g_first);
         order = g_next_order++;
-        phase = g_phase;
         ic.first_order = order;
         ic.first_phase = phase;
         ic.first_caller_rva = rva;
+        ic.first_caller_in_game = in_game;
         ic.first_stack = stack;
     }
     const char* tag = ic.kind == Kind::Stubbed ? "stub" : "icall";
@@ -161,7 +184,9 @@ int32_t hidden_return_size(const Il2CppType* ret, const std::string& name) {
 #endif
 }
 
-bool constructs_engine_object(const MethodInfo* m) {
+bool constructs_engine_object(const MethodInfo* m, int32_t hidden_ret) {
+    // With a hidden struct return pointer, the first argument register holds the return buffer, not self.
+    if (hidden_ret != 0) return false;
     if (il2cpp::il2cpp_method_is_instance(m) || il2cpp::il2cpp_method_get_param_count(m) == 0) return false;
     if (!std::strstr(il2cpp::il2cpp_method_get_name(m), "Create")) return false;
     const Il2CppType* p0 = il2cpp::il2cpp_method_get_param(m, 0);
@@ -183,13 +208,56 @@ void set_game_module(uintptr_t base, uintptr_t size) {
 }
 
 void set_phase(const std::string& phase) {
-    std::lock_guard<std::mutex> lock(g_first);
-    g_phase = phase;
+    std::lock_guard<std::mutex> lock(g_phase_write);
+    const uint32_t next = (g_phase_active.load(std::memory_order_relaxed) + 1) % kPhaseSlots;
+    PhaseSlot& slot = g_phase_slots[next];
+    const uint32_t s = slot.seq.load(std::memory_order_relaxed);
+    slot.seq.store(s + 1, std::memory_order_relaxed);  // odd: write in progress
+    std::atomic_thread_fence(std::memory_order_release);
+    const size_t n = std::min(phase.size(), kPhaseBytes - 1);
+    for (size_t i = 0; i < n; i++) slot.text[i].store(phase[i], std::memory_order_relaxed);
+    slot.text[n].store('\0', std::memory_order_relaxed);
+    slot.seq.store(s + 2, std::memory_order_release);  // even: stable
+    g_phase_active.store(next, std::memory_order_release);
+}
+
+void set_phase_read_hook_for_test(PhaseReadHookForTest hook) {
+    g_phase_read_hook.store(hook, std::memory_order_release);
+}
+
+void current_phase_copy(char* out, size_t size) {
+    if (!out || size == 0) return;
+    constexpr int kMaxAttempts = 16;
+    for (int attempt = 0; attempt < kMaxAttempts; attempt++) {
+        const uint32_t idx = g_phase_active.load(std::memory_order_acquire);
+        const PhaseSlot& slot = g_phase_slots[idx];
+        const uint32_t seq1 = slot.seq.load(std::memory_order_acquire);
+        if (seq1 & 1u) continue;
+        size_t i = 0;
+        for (; i + 1 < size && i < kPhaseBytes; i++) {
+            const char c = slot.text[i].load(std::memory_order_relaxed);
+            out[i] = c;
+            if (c == '\0') break;
+            if (i == 7) {
+                if (PhaseReadHookForTest hook = g_phase_read_hook.load(std::memory_order_acquire)) hook();
+            }
+        }
+        out[i] = '\0';
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t seq2 = slot.seq.load(std::memory_order_relaxed);
+        if (seq1 == seq2) return;
+    }
+    // Writer wrapped or was suspended mid-write on every attempt: never print a torn string.
+    const char* fallback = "<changing>";
+    size_t i = 0;
+    for (; i + 1 < size && fallback[i]; i++) out[i] = fallback[i];
+    out[i] = '\0';
 }
 
 std::string current_phase() {
-    std::lock_guard<std::mutex> lock(g_first);
-    return g_phase;
+    char buf[kPhaseBytes];
+    current_phase_copy(buf, sizeof buf);
+    return buf;
 }
 
 bool bind_all() {
@@ -244,7 +312,7 @@ bool bind_all() {
                 const Il2CppType* ret = il2cpp::il2cpp_method_get_return_type(m);
                 ic.return_type = managed::type_full_name(ret);
                 ic.hidden_return_size = hidden_return_size(ret, ic.name);
-                ic.creates_placeholder = constructs_engine_object(m);
+                ic.creates_placeholder = constructs_engine_object(m, ic.hidden_return_size);
                 void* target = nullptr;
                 if (il2cpp::il2cpp_resolve_icall(ic.name.c_str())) {
                     ic.kind = Kind::Libil2cpp;
@@ -352,7 +420,7 @@ extern "C" uint64_t radical_stub_called(uint64_t index, uint64_t rcx, uint64_t r
     const radical::icalls::Icall& ic = radical::icalls::g_icalls[index];
     radical::icalls::count_call(index, return_address);
     radical::icalls::trace_stub(index);
-    if (ic.creates_placeholder && rcx) {
+    if (ic.creates_placeholder && ic.hidden_return_size == 0 && rcx) {
         auto* self = reinterpret_cast<Il2CppObject*>(rcx);
         if (!radical::managed::cached_ptr(self)) {
             auto* native = new radical::Placeholder();
