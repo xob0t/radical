@@ -1,13 +1,18 @@
-// Unit test of the per-frame boundaries (core/profile.h): a frame's work, its timed scopes and its
-// counters' shares all leave out what runs inside a profile::Excluded scope (the screenshots), and
-// all start at frame_begin, so time outside the timed scopes can't come out negative. The clock is
-// this file's: platform::now is defined here and moved by hand.
+// Unit tests of core/profile.h (init-order independence, thread filtering, and per-frame boundaries)
+// and platform_win32_dir.h (UTF-8 directory creation via CreateDirectoryW / GetFileAttributesW).
+// The clock is this file's: platform::now is defined here and moved by hand.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 
 #include "core/profile.h"
+#ifdef _WIN32
+#include "core/platform_win32_dir.h"
+#undef near
+#undef far
+#endif
 
 namespace radical::platform {
 namespace {
@@ -30,24 +35,118 @@ void expect(bool ok, const std::string& what) {
     }
 }
 
+void set_env(const char* k, const char* v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v && *v) setenv(k, v, 1);
+    else unsetenv(k);
+#endif
+}
+
 void advance_ms(double ms) { radical::platform::g_now += ms / 1000.0; }
 
 bool near(double a, double b) { return std::fabs(a - b) < 1e-6; }
 
+#ifdef _WIN32
+void test_utf8_make_dir() {
+    wchar_t temp_dir[MAX_PATH] = {};
+    const DWORD n = GetTempPathW(MAX_PATH, temp_dir);
+    expect(n > 0 && n < MAX_PATH, "GetTempPathW succeeded");
+    if (n == 0 || n >= MAX_PATH) return;
+
+    // Multi-byte UTF-8 directory name: "radical_utf8_café_テスト_<pid>"
+    const DWORD pid = GetCurrentProcessId();
+    const std::wstring wide_sub = std::wstring(temp_dir) + L"radical_utf8_caf\u00E9_\u30C6\u30B9\u30C8_" +
+                                  std::to_wstring(pid);
+    const int u8_len = WideCharToMultiByte(CP_UTF8, 0, wide_sub.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    expect(u8_len > 0, "WideCharToMultiByte length");
+    std::string utf8_sub(static_cast<size_t>(u8_len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide_sub.c_str(), -1, utf8_sub.data(), u8_len, nullptr, nullptr);
+
+    RemoveDirectoryW(wide_sub.c_str());  // clean any leftover from a prior interrupted run
+    expect(!radical::platform::detail::make_dir_utf8(""), "make_dir_utf8(\"\") returns false");
+    expect(radical::platform::detail::make_dir_utf8(utf8_sub), "make_dir_utf8 creates UTF-8 directory");
+
+    const DWORD attrs = GetFileAttributesW(wide_sub.c_str());
+    expect(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0,
+           "UTF-8 directory exists on disk with exact UTF-16 name");
+    expect(radical::platform::detail::make_dir_utf8(utf8_sub),
+           "make_dir_utf8 returns true when UTF-8 directory already exists");
+
+    // A regular file at the path is not a directory -> must return false.
+    const std::wstring wide_file = wide_sub + L"\\f\u00E9.txt";
+    HANDLE h = CreateFileW(wide_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    expect(h != INVALID_HANDLE_VALUE, "created test file inside UTF-8 directory");
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    const std::string utf8_file = utf8_sub + "\\f\xC3\xA9.txt";
+    expect(!radical::platform::detail::make_dir_utf8(utf8_file), "make_dir_utf8 returns false for an existing file");
+
+    DeleteFileW(wide_file.c_str());
+    expect(RemoveDirectoryW(wide_sub.c_str()) != 0, "cleaned up UTF-8 directory");
+}
+#endif
+
 }  // namespace
 
 int main() {
-#ifdef _WIN32
-    _putenv_s("RADICAL_PROFILE", "1");
-#else
-    setenv("RADICAL_PROFILE", "1", 1);
-#endif
     namespace profile = radical::profile;
+
+    // 1. Calling enabled() before set_main_thread() must not permanently cache false across a later setenv().
+    set_env("RADICAL_PROFILE", "");
+    expect(!profile::enabled(), "enabled() is false when RADICAL_PROFILE is unset");
+    set_env("RADICAL_PROFILE", "1");
+    expect(profile::enabled(), "enabled() sees RADICAL_PROFILE=1 set after an earlier call");
+
+    // 2. set_main_thread() with profiling OFF still records the main thread so excluding() filters by thread.
+    set_env("RADICAL_PROFILE", "0");
     profile::set_main_thread();
+    expect(!profile::enabled(), "enabled() is false after set_main_thread() with RADICAL_PROFILE=0");
+    profile::frame_begin();
+    {
+        profile::Excluded main_excl;
+        expect(profile::excluding(), "excluding() is true on main thread even with profiling off");
+        bool worker_saw_excluding = true;
+        std::thread worker([&] { worker_saw_excluding = profile::excluding(); });
+        worker.join();
+        expect(!worker_saw_excluding, "excluding() is false on a worker thread while main thread is excluded");
+        advance_ms(5);
+    }
+    expect(!profile::excluding(), "excluding() returns false after Excluded closes");
+    expect(near(profile::frame_excluded_seconds() * 1000.0, 5.0),
+           "Excluded on main thread records time with profiling off");
+    {
+        // An Excluded scope on a worker thread must not affect main-thread excluding() or frame_excluded_seconds().
+        bool worker_saw_excluding = true;
+        std::thread worker([&] {
+            profile::Excluded w_excl;
+            worker_saw_excluding = profile::excluding();
+        });
+        worker.join();
+        expect(!worker_saw_excluding, "Excluded on a worker thread does not set excluding()");
+        expect(near(profile::frame_excluded_seconds() * 1000.0, 5.0),
+               "Excluded on a worker thread does not add to frame_excluded_seconds()");
+    }
+
+    // 3. Re-enable profiling via set_main_thread() and verify frame boundaries and worker-thread scope filtering.
+    radical::platform::g_now = 200.0;
+    set_env("RADICAL_PROFILE", "1");
+    profile::set_main_thread();
+    expect(profile::enabled(), "enabled() is true after set_main_thread() with RADICAL_PROFILE=1");
     profile::Counter* render = profile::counter("render");
     profile::Counter* draw = profile::counter("draw");
     profile::Counter* readback = profile::counter("readback");
     profile::Counter* between = profile::counter("between frames");
+    profile::Counter* worker_c = profile::counter("worker");
+
+    // A scope on a worker thread counts nothing.
+    {
+        std::thread worker([&] {
+            profile::Scope s(worker_c);
+        });
+        worker.join();
+        expect(worker_c->calls.load() == 0, "Scope on a worker thread is not timed");
+    }
 
     // A scope between frames counts in neither.
     {
@@ -96,6 +195,10 @@ int main() {
     expect(profile::frame_excluded_seconds() == 0, "frame_begin starts the excluded time again");
     advance_ms(1);
     expect(near(profile::frame_end(2, 1.0), 0.0), "a frame with no scopes covers nothing");
+
+#ifdef _WIN32
+    test_utf8_make_dir();
+#endif
 
     std::printf("profile_frame: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

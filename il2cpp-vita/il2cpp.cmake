@@ -128,6 +128,8 @@ endfunction()
 # managed code call __real_sceKernelCreateThread and get ordinary attributes (runtime/core/native_thread.h).
 # --wrap=GC_register_my_thread: the collector records each thread's stack bounds.
 # --wrap=sysconf: the processor count newlib's sysconf doesn't know (os/Vita/Stubs.cpp).
+# --wrap=arc4random_buf: SystemNative_GetNonCryptographicallySecureRandomBytes (System.Random's seed) uses
+# deterministic xorshift64 under RADICAL_FIXED_DT, matching PC's BCryptGenRandom patch (os/Vita/Cryptography.cpp).
 # --wrap of the file calls libil2cpp's OS layer and class-library PAL make (os/Vita/FilePaths.cpp): device paths the
 # class libraries joined onto the current directory ("app0:/ux0:data/x") are given back their own device, and rename
 # replaces an existing file without removing it first.
@@ -135,7 +137,7 @@ endfunction()
 # vita-elf-create appends; without it the gap is whatever is left before the next 64 KiB boundary, and it can be
 # too small ("Cannot allocate ... bytes for SCE data at end of segment 0").
 set(RADICAL_IL2CPP_LINK_OPTIONS -Wl,--defsym,__sce_headroom=0x10000 -Wl,--gc-sections
-  -Wl,--wrap=sceKernelCreateThread -Wl,--wrap=GC_register_my_thread -Wl,--wrap=sysconf
+  -Wl,--wrap=sceKernelCreateThread -Wl,--wrap=GC_register_my_thread -Wl,--wrap=sysconf -Wl,--wrap=arc4random_buf
   -Wl,--wrap=open -Wl,--wrap=stat -Wl,--wrap=lstat -Wl,--wrap=chmod -Wl,--wrap=unlink -Wl,--wrap=rename
   -Wl,--wrap=utime -Wl,--wrap=utimes -Wl,--wrap=access -Wl,--wrap=chdir -Wl,--wrap=mkdir -Wl,--wrap=rmdir
   -Wl,--wrap=opendir)

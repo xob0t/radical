@@ -21,6 +21,7 @@
 #if IL2CPP_TARGET_VITA
 
 #include "DevicePath.h"
+#include "FileReplace.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -28,7 +29,6 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <stdarg.h>
-#include <string>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -47,13 +47,12 @@ int __real_chdir(const char* path);
 int __real_mkdir(const char* path, mode_t mode);
 int __real_rmdir(const char* path);
 DIR* __real_opendir(const char* path);
+int radical_gc_world_stopped(void);
 }
 
 namespace {
 
 using radical_vita::device_path;
-
-const char kReplaceSuffix[] = ".radical-replace";
 
 // sceIo's errors are SCE_ERROR_ERRNO_* (0x8001xxxx with the errno in the low bits) or others; -1 with errno.
 int sce_result(int ret) {
@@ -63,17 +62,29 @@ int sce_result(int ret) {
     return -1;
 }
 
-bool exists(const char* path, bool* is_dir = nullptr) {
-    SceIoStat st;
-    if (sceIoGetstat(path, &st) < 0) return false;
-    if (is_dir) *is_dir = SCE_S_ISDIR(st.st_mode);
-    return true;
+struct SceFsOps {
+    bool exists(const char* path, bool* is_dir) {
+        SceIoStat st;
+        int r = sceIoGetstat(path, &st);
+        if (r < 0) {
+            sce_result(r);
+            return false;
+        }
+        if (is_dir) *is_dir = SCE_S_ISDIR(st.st_mode);
+        return true;
+    }
+    int rename_raw(const char* from, const char* to) { return sce_result(sceIoRename(from, to)); }
+    int remove_raw(const char* path) { return sce_result(sceIoRemove(path)); }
+};
+
+radical_vita::FileReplaceState& replace_state() {
+    static radical_vita::FileReplaceState state;
+    return state;
 }
 
-// A replacement that was cut off between its steps 1 and 2 left the destination missing and its old copy beside it.
-void recover_replaced(const char* path) {
-    std::string backup = std::string(path) + kReplaceSuffix;
-    if (!exists(path) && exists(backup.c_str())) sceIoRename(backup.c_str(), path);
+bool recover_replaced(const char* path, uint64_t seq_before) {
+    SceFsOps ops;
+    return radical_vita::recover_replaced(replace_state(), ops, path, seq_before, radical_gc_world_stopped() != 0);
 }
 
 }  // namespace
@@ -86,9 +97,16 @@ int __wrap_open(const char* path, int flags, ...) {
     int mode = (flags & O_CREAT) ? va_arg(ap, int) : 0;
     va_end(ap);
     path = device_path(path);
+    if (flags & O_CREAT) {
+        SceFsOps ops;
+        return radical_vita::open_create(
+            replace_state(), ops, path,
+            [flags, mode](const char* p) { return __real_open(p, flags, mode); },
+            radical_gc_world_stopped() != 0);
+    }
+    const uint64_t seq = radical_vita::rename_seq(replace_state());
     int fd = __real_open(path, flags, mode);
-    if (fd < 0 && errno == ENOENT && !(flags & O_CREAT)) {
-        recover_replaced(path);
+    if (fd < 0 && errno == ENOENT && recover_replaced(path, seq)) {
         fd = __real_open(path, flags, mode);
     }
     return fd;
@@ -96,9 +114,9 @@ int __wrap_open(const char* path, int flags, ...) {
 
 int __wrap_stat(const char* path, struct stat* st) {
     path = device_path(path);
+    const uint64_t seq = radical_vita::rename_seq(replace_state());
     int r = __real_stat(path, st);
-    if (r < 0 && errno == ENOENT) {
-        recover_replaced(path);
+    if (r < 0 && errno == ENOENT && recover_replaced(path, seq)) {
         r = __real_stat(path, st);
     }
     return r;
@@ -106,16 +124,21 @@ int __wrap_stat(const char* path, struct stat* st) {
 
 int __wrap_lstat(const char* path, struct stat* st) {
     path = device_path(path);
+    const uint64_t seq = radical_vita::rename_seq(replace_state());
     int r = __real_lstat(path, st);
-    if (r < 0 && errno == ENOENT) {
-        recover_replaced(path);
+    if (r < 0 && errno == ENOENT && recover_replaced(path, seq)) {
         r = __real_lstat(path, st);
     }
     return r;
 }
 
 int __wrap_chmod(const char* path, mode_t mode) { return __real_chmod(device_path(path), mode); }
-int __wrap_unlink(const char* path) { return __real_unlink(device_path(path)); }
+int __wrap_unlink(const char* path) {
+    SceFsOps ops;
+    return radical_vita::replace_unlink(
+        replace_state(), ops, path, [](const char* p) { return __real_unlink(p); },
+        radical_gc_world_stopped() != 0);
+}
 int __wrap_utime(const char* path, const struct utimbuf* times) { return __real_utime(device_path(path), times); }
 int __wrap_utimes(const char* path, const struct timeval times[2]) { return __real_utimes(device_path(path), times); }
 int __wrap_access(const char* path, int mode) { return __real_access(device_path(path), mode); }
@@ -126,28 +149,8 @@ DIR* __wrap_opendir(const char* path) { return __real_opendir(device_path(path))
 
 // Not newlib's: see the top of this file.
 int __wrap_rename(const char* from, const char* to) {
-    from = device_path(from);
-    to = device_path(to);
-    if (!from || !to || !*from || !*to) {
-        errno = ENOENT;
-        return -1;
-    }
-    bool to_is_dir = false;
-    if (!exists(from)) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (!exists(to, &to_is_dir) || to_is_dir) return sce_result(sceIoRename(from, to));
-    const std::string backup = std::string(to) + kReplaceSuffix;
-    if (exists(backup.c_str())) sceIoRemove(backup.c_str());  // the destination is there, so this copy is stale
-    if (sce_result(sceIoRename(to, backup.c_str())) < 0) return -1;
-    int ret = sceIoRename(from, to);
-    if (ret < 0) {
-        sceIoRename(backup.c_str(), to);
-        return sce_result(ret);
-    }
-    sceIoRemove(backup.c_str());
-    return 0;
+    SceFsOps ops;
+    return radical_vita::replace_rename(replace_state(), ops, from, to, radical_gc_world_stopped() != 0);
 }
 
 }  // extern "C"

@@ -158,6 +158,8 @@ int64_t rt_bench_native(int32_t kind, int32_t n)
 
 void radical_gc_inject_context_faults(int n);
 unsigned long radical_gc_stop_retries(void);
+int radical_gc_enter_reused_rep_gap(int uid_only);
+int radical_gc_finish_reused_rep_gap(void);
 
 /* Test switch: the next n thread-context reads of the GC's stop-the-world fail (gc/vita_platform.inc). */
 void rt_gc_inject_context_faults(int32_t n)
@@ -171,8 +173,18 @@ int64_t rt_gc_stop_retries(void)
     return (int64_t)radical_gc_stop_retries();
 }
 
+int32_t rt_gc_enter_reused_rep_gap(int32_t uid_only)
+{
+    return radical_gc_enter_reused_rep_gap(uid_only);
+}
+
+int32_t rt_gc_finish_reused_rep_gap(void)
+{
+    return radical_gc_finish_reused_rep_gap();
+}
+
 /* The fault scenario for this run: emu.sh --scenario writes its name to ux0:data/radical-il2cpp-test/scenario.txt.
- * 0: none (the normal test), 1: gc-context-abort, 2: sema-invalid-abort, -1: an unknown name. */
+ * 0: none (the normal test), 1: gc-context-abort, 2: sema-invalid-abort, 3: fixed-dt-random, -1: an unknown name. */
 int32_t rt_scenario(void)
 {
     char name[64] = { 0 };
@@ -187,6 +199,8 @@ int32_t rt_scenario(void)
         return 1;
     if (strcmp(name, "sema-invalid-abort") == 0)
         return 2;
+    if (strcmp(name, "fixed-dt-random") == 0)
+        return 3;
     return name[0] ? -1 : 0;
 }
 

@@ -21,11 +21,15 @@ namespace {
 // no constant for it), for a creator whose priority can't be read.
 constexpr int kDefaultPriority = 0x10000100;
 
-int entry(SceSize, void* argp) {
+// noexcept so an exception escaping body->run() calls std::terminate rather than unwinding into
+// the kernel thread trampoline.
+int entry(SceSize, void* argp) noexcept {
     // sceKernelStartThread copied the pointer onto the new thread's stack.
     NativeThread::Body* body = *static_cast<NativeThread::Body**>(argp);
     // pthread-embedded's waits check for cancellation through per-thread data that only its own
-    // pthread_create makes; with cancellation off they are plain semaphore waits.
+    // pthread_create makes; with cancellation off they are plain semaphore waits. This creates an
+    // implicit pte_thread_t that pthread-embedded cannot free for a raw kernel thread (see
+    // native_thread.h), so NativeThreads must be long-lived singletons.
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, nullptr);
     body->run();
     delete body;

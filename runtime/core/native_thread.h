@@ -1,5 +1,6 @@
 // Engine threads that never run managed code and never touch the garbage collector: the audio
-// output, the mixer's streamer, the texture pack's loader. One class for every platform.
+// output, the mixer's streamer and loader, the texture pack's loader, and the log's writer and
+// console threads (radical_log, radical_console). One class for every platform.
 //
 // PC: a std::thread.
 //
@@ -15,8 +16,12 @@
 //
 // The body may use std::mutex and std::condition_variable (pthread-embedded's). It starts with
 // cancellation turned off for its implicit pthread handle, so pthread-embedded's waits don't look for
-// the per-thread data only its own pthread_create sets up. That handle (a small allocation) lives
-// as long as the process: these threads are few and made once.
+// the per-thread data only its own pthread_create sets up. Calling pthread_setcancelstate allocates
+// an implicit pte_thread_t and its cancellation mutex's kernel semaphore, which vitasdk's
+// pthread-embedded cannot free for a non-pthread kernel thread (pte_thread_detach_np calls
+// pte_osThreadDelete, which dereferences null vitasdk_get_pthread_data and deletes the running
+// thread). Because that per-thread handle cannot be reclaimed, NativeThreads must be long-lived
+// singletons (started once per subsystem, never churned in a loop).
 #pragma once
 
 #include <cstddef>

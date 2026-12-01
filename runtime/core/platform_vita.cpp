@@ -37,12 +37,29 @@ void sleep_until(double deadline) {
         double left = deadline - now();
         if (left <= 0) return;
         // The kernel's delay is good to about a tick (0.1 ms); spin only for the last bit.
-        if (left > 0.0003) sceKernelDelayThread(SceUInt(left * 1e6) - 200);
-        else sceKernelDelayThread(0);
+        // Sleep in clamped chunks of at most 1 s so `left * 1e6` never overflows 32-bit SceUInt.
+        if (left > 0.0003) {
+            double us = left * 1e6 - 200.0;
+            if (us > 1000000.0) us = 1000000.0;
+            sceKernelDelayThread(SceUInt(us));
+        } else {
+            sceKernelDelayThread(0);
+        }
     }
 }
 
-void wait_for_events(int ms) { sceKernelDelayThread(SceUInt(ms) * 1000); }
+void wait_for_events(int ms) {
+    if (ms <= 0) {
+        sceKernelDelayThread(0);
+        return;
+    }
+    uint64_t left = uint64_t(ms) * 1000u;
+    while (left > 0) {
+        const SceUInt chunk = left > 1000000u ? 1000000u : SceUInt(left);
+        sceKernelDelayThread(chunk);
+        left -= chunk;
+    }
+}
 
 ProcessMemory process_memory() {
     // The C heap: what newlib took from its heap block so far, and what is allocated in it.

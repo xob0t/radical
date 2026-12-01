@@ -3,6 +3,7 @@
 
 #if IL2CPP_TARGET_VITA
 
+#include "AlignedAlloc.h"
 #include "os/Socket.h"
 
 #include <errno.h>
@@ -23,11 +24,7 @@ namespace os
 // newlib on the Vita has memalign but not posix_memalign, which os/Posix/Memory.cpp uses.
 extern "C" int posix_memalign(void** out, size_t alignment, size_t size)
 {
-    void* p = memalign(alignment < sizeof(void*) ? sizeof(void*) : alignment, size ? size : 1);
-    if (!p)
-        return ENOMEM;
-    *out = p;
-    return 0;
+    return radical_vita::posix_memalign_with(out, alignment, size, memalign);
 }
 
 // newlib's sysconf doesn't know the processor count and fails, and os/Posix/Environment.cpp's GetProcessorCount

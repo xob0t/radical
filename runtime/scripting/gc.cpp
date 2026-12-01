@@ -13,7 +13,9 @@ namespace radical::gc {
 namespace {
 
 bool g_inited = false;
-double g_slice = 0;  // seconds; 0: no slice
+bool g_incremental = false;
+bool g_has_override = false;
+double g_override_slice = 0;  // seconds, when RADICAL_GC_FRAME_SLICE overrides the runtime setting
 SliceFigures g_figures;
 
 void init() {
@@ -28,6 +30,7 @@ void init() {
         RLOG("gc", "frame slice: off (the GC isn't incremental: each collection stops the world for its whole mark)");
         return;
     }
+    g_incremental = true;
     const double build_ms = double(il2cpp::il2cpp_gc_get_max_time_slice_ns()) / 1e6;
     double ms = build_ms;
     if (const char* e = std::getenv("RADICAL_GC_FRAME_SLICE"); e && *e) {
@@ -37,10 +40,11 @@ void init() {
             RWARN("gc", "RADICAL_GC_FRAME_SLICE=%s: not a number of ms from 0 to 100; using the build's %.1f ms", e,
                   build_ms);
         } else {
+            g_has_override = true;
+            g_override_slice = v / 1000.0;
             ms = v;
         }
     }
-    g_slice = ms / 1000.0;
     RLOG("gc", "incremental GC, time slice %.1f ms; frame slice %s%.1f ms", build_ms, ms > 0 ? "" : "off, ",
          ms);
 }
@@ -49,12 +53,16 @@ void init() {
 
 void frame_slice() {
     if (!g_inited) init();
-    if (g_slice <= 0) return;
+    if (!g_incremental) return;
+    // Re-read il2cpp_gc_get_max_time_slice_ns() unless RADICAL_GC_FRAME_SLICE overrides it, so
+    // runtime changes to GarbageCollector.incrementalTimeSliceNanoseconds take effect.
+    const double slice = g_has_override ? g_override_slice : double(il2cpp::il2cpp_gc_get_max_time_slice_ns()) / 1e9;
+    if (slice <= 0) return;
     // Each call marks a little (Boehm's GC_collect_a_little: GC_RATE steps), or starts a collection that is due, or
     // finishes one, and says whether one is still in progress. A call that finds none due returns at once. With the GC
     // disabled the slice stops at once (gc_rules.h, run_slice).
     const SliceRun r = run_slice(
-        g_slice, [] { return platform::now(); }, [] { return il2cpp::il2cpp_gc_is_disabled(); },
+        slice, [] { return platform::now(); }, [] { return il2cpp::il2cpp_gc_is_disabled(); },
         [] { return il2cpp::il2cpp_gc_collect_a_little() != 0; });
     g_figures.seconds += r.seconds;
     if (r.busy) g_figures.busy_slices++;
