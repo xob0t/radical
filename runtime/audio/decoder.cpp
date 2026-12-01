@@ -361,7 +361,7 @@ private:
         return true;
     }
 
-    static constexpr size_t kWindow = 64 * 1024;
+    static constexpr size_t kWindow = 128 * 1024;
     std::shared_ptr<Bytes> data_;
     std::vector<VorbisSeekEntry> seek_;
     std::shared_ptr<const VorbisHeaders> headers_;

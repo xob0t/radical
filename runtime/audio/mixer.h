@@ -242,6 +242,7 @@ struct MixerConfig {
     int real_voices = 32;      // AudioManager m_RealVoiceCount
     int virtual_voices = 512;  // AudioManager m_VirtualVoiceCount
     bool frame_driven = false; // no streamer thread; render() fills every stream itself
+    int stream_buffer_ms = 500;  // ring buffer target for streamed voices (ms); real-time audio uses 3000 ms
 };
 
 class Mixer {

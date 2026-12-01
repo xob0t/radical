@@ -46,11 +46,13 @@ public:
     NativeThread(const NativeThread&) = delete;
     NativeThread& operator=(const NativeThread&) = delete;
 
+    enum class Priority : uint8_t { Low, Normal, High };
+
     // Starts `body` on a new thread. name: the kernel's name for it (Vita, at most 31 characters).
     // stack_bytes: its stack on the Vita (PC: the system's default). False if it couldn't be made.
     // A thread already started must be joined first.
     template <class F>
-    bool start(const char* name, F&& body, size_t stack_bytes = kDefaultStack) {
+    bool start(const char* name, F&& body, size_t stack_bytes = kDefaultStack, Priority priority = Priority::Normal) {
         if (joinable()) return false;
         std::unique_ptr<Body> b;
         try {
@@ -58,7 +60,7 @@ public:
         } catch (...) {
             return false;
         }
-        return start_body(name, std::move(b), stack_bytes);
+        return start_body(name, std::move(b), stack_bytes, priority);
     }
     // Waits for the body to return. Safe to call when nothing was started, or twice.
     void join();
@@ -77,7 +79,7 @@ private:
         void run() override { f_(); }
         F f_;
     };
-    bool start_body(const char* name, std::unique_ptr<Body> body, size_t stack_bytes);
+    bool start_body(const char* name, std::unique_ptr<Body> body, size_t stack_bytes, Priority priority);
 
 #ifdef __vita__
     int uid_ = -1;

@@ -38,16 +38,19 @@ int entry(SceSize, void* argp) noexcept {
 
 }  // namespace
 
-bool NativeThread::start_body(const char* name, std::unique_ptr<Body> body, size_t stack_bytes) {
+bool NativeThread::start_body(const char* name, std::unique_ptr<Body> body, size_t stack_bytes, Priority priority) {
     if (stack_bytes < 64 * 1024) stack_bytes = 64 * 1024;
     stack_bytes = (stack_bytes + 4095) & ~size_t(4095);
     // Ordinary attributes: no SCE_KERNEL_THREAD_ATTR_VM (native_thread.h). The creating thread's
-    // priority, and any core. The engine's threads are made by the game's thread, a pthread, so they
-    // run at the priority pthread-embedded gives (one above the process default), as they did as
-    // std::threads. At the default they ran below the thread that waits for them.
+    // priority (or nudged higher/lower for real-time audio / background writers), and any core.
+    // On Vita, lower numeric values are higher priority (valid user range 64..191).
     const int current = sceKernelGetThreadCurrentPriority();
-    const int priority = current > 0 ? current : kDefaultPriority;
-    const SceUID uid = __real_sceKernelCreateThread(name && *name ? name : "radical", entry, priority,
+    int prio = current > 0 ? current : kDefaultPriority;
+    if (current >= 64 && current <= 191) {
+        if (priority == Priority::High) prio = current - 8 < 64 ? 64 : current - 8;
+        else if (priority == Priority::Low) prio = current + 8 > 191 ? 191 : current + 8;
+    }
+    const SceUID uid = __real_sceKernelCreateThread(name && *name ? name : "radical", entry, prio,
                                                     SceSize(stack_bytes), 0, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT,
                                                     nullptr);
     if (uid < 0) return false;
@@ -73,7 +76,7 @@ bool NativeThread::joinable() const { return uid_ >= 0; }
 
 #else
 
-bool NativeThread::start_body(const char*, std::unique_ptr<Body> body, size_t) {
+bool NativeThread::start_body(const char*, std::unique_ptr<Body> body, size_t, Priority) {
     Body* raw = body.release();  // the thread deletes it, and may be done before the constructor returns
     try {
         thread_ = std::thread([raw] {

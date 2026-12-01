@@ -106,7 +106,7 @@ void Stream::report() {
 bool Stream::wants_fill() const {
     if (!opened()) return false;
     if (finished_.load(std::memory_order_relaxed) && (error_.load() || !loop.load())) return false;
-    return capacity_ - available() >= capacity_ / 4;
+    return capacity_ - available() >= std::min<size_t>(capacity_ / 4, 8192);
 }
 
 size_t Stream::fill(int64_t max_frames) {
@@ -339,7 +339,8 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
         config_.frame_driven = true;
     }
     if (!config_.frame_driven) {
-        loader_running_ = loader_.start("radical_audio_load", [this] { loader_main(); });
+        loader_running_ = loader_.start("radical_audio_load", [this] { loader_main(); },
+                                        platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Low);
         if (!loader_running_) RWARN("audio", "no loader thread: the streamer reads clips itself");
     }
 }
@@ -363,7 +364,8 @@ bool Mixer::ensure_mem_worker() {
             return false;
         }
     }
-    if (mem_worker_.start("radical_audio_mem", [this] { mem_worker_main(); })) {
+    if (mem_worker_.start("radical_audio_mem", [this] { mem_worker_main(); },
+                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::High)) {
         mem_running_.store(true, std::memory_order_release);
         return true;
     }
@@ -503,9 +505,16 @@ Mixer::PrimeStats Mixer::prime_stats() {
 }
 
 size_t Mixer::capacity_for(const ClipAudio& clip) const {
-    // Streams the streamer fills hold half a second; in-memory PCM clips only what the next blocks need.
-    return clip.mixer_decodable() ? size_t(std::max(4096, config_.block * 4))
-                                  : size_t(std::max(clip.rate() / 2, config_.block * 8));
+    // Fully cached PCM clips are decoded on the mixer thread and only need what the next blocks consume.
+    // Streamed voices target stream_buffer_ms (3 s in real-time runs) so storage stalls never drain the ring,
+    // capped by the clip's own length (above the 0.5 s floor) so short clips don't over-allocate.
+    if (clip.mixer_decodable()) return size_t(std::max(4096, config_.block * 4));
+    const size_t floor = size_t(std::max(clip.rate() / 2, config_.block * 8));
+    const int buf_ms = std::max(500, config_.stream_buffer_ms);
+    const size_t target = size_t(std::max<int64_t>(int64_t(floor), int64_t(clip.rate()) * buf_ms / 1000));
+    if (clip.length() > 0 && uint64_t(clip.length()) < uint64_t(target))
+        return std::max(floor, size_t(clip.length()));
+    return target;
 }
 
 void Mixer::collect() {
@@ -587,9 +596,9 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
     if (clip->ready() && bad_channels()) return nullptr;
     if (!config_.frame_driven) {
         // Assign a single immutable owner worker for this stream's lifetime before inserting it into streams_.
-        // Streams of in-memory clips (or deferred non-streaming clips when the loader is running) go to mem_worker_
-        // if it is running; if mem_worker_ cannot start, those streams stay owned by streamer_ permanently.
-        const bool want_mem = clip->in_memory() || (clip->load_type() != LoadType::Streaming && loader_running_);
+        // Streams of fully-cached clips (in-memory, or streaming clips whose entire data sits in HeadBytes)
+        // or deferred non-streaming clips go to mem_worker_ so they never stall behind streamer_'s disk I/O.
+        const bool want_mem = clip->fully_cached() || (clip->load_type() != LoadType::Streaming && loader_running_);
         const Stream::Owner owner = (want_mem && ensure_mem_worker()) ? Stream::Owner::MemWorker : Stream::Owner::Streamer;
         auto s = std::make_shared<Stream>(clip, frame, loop, owner);
         {

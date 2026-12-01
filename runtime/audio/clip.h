@@ -83,14 +83,18 @@ public:
     int64_t length() const { return ready() ? sound_.samples : declared_.samples; }
     Codec codec() const { return ready() ? original_codec_ : Codec::None; }
     LoadType load_type() const { return load_type_; }
-    // True when playing never reads a file.
+    // True when playing never reads a file (non-streaming clips loaded into memory).
     bool in_memory() const { return ready() && data_->in_memory(); }
+    // True when every byte of the sound is already resident in memory (either in_memory(), or a
+    // streaming clip whose entire sound data fits in its read-ahead HeadBytes). Never touches disk.
+    bool fully_cached() const { return ready() && (data_->in_memory() || data_->memory_prefix() >= data_->size()); }
     // True when the real-time mixer thread can decode it itself without heap allocations or heavy codec
-    // work: in-memory PCM (DecompressOnLoad decodes to PCM16 at load). CompressedInMemory Vorbis decodes
-    // on the streamer thread instead.
+    // work: fully resident PCM (DecompressOnLoad decodes to PCM16 at load, and short streaming PCM clips
+    // whose whole sound fits in HeadBytes read straight from view()). CompressedInMemory or cached Vorbis
+    // decodes on the in-memory worker thread instead.
     bool mixer_decodable() const {
-        return in_memory() && (sound_.codec == Codec::PCM8 || sound_.codec == Codec::PCM16 ||
-                               sound_.codec == Codec::PCM32 || sound_.codec == Codec::PCMFloat);
+        return fully_cached() && (sound_.codec == Codec::PCM8 || sound_.codec == Codec::PCM16 ||
+                                  sound_.codec == Codec::PCM32 || sound_.codec == Codec::PCMFloat);
     }
     uint64_t memory_bytes() const { return in_memory() ? data_->size() : 0; }
     // The sound's bytes when they are in memory, else null. They are the bank as read, not a copy of it.

@@ -150,7 +150,11 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
     // One read where it can be: a streaming clip's header with the start of its sound (the read-ahead), and the
     // whole bank of a clip kept in memory.
     const bool streaming = load_type_ == LoadType::Streaming;
-    const uint64_t first = streaming ? std::max<uint64_t>(4096, g_read_ahead_bytes.load()) : bank->size();
+    const uint64_t read_ahead = g_read_ahead_bytes.load();
+    // Primes only keep the stream's prefill (~16 KiB for stereo PCM16), so avoid reading a large
+    // played-clip read-ahead (e.g. 128 KiB) only to discard most of it during background priming.
+    const uint64_t want_head = prime_frames > 0 ? std::min<uint64_t>(read_ahead, 32 * 1024) : read_ahead;
+    const uint64_t first = streaming ? std::max<uint64_t>(4096, want_head) : bank->size();
     std::vector<uint8_t> head(size_t(std::min<uint64_t>(bank->size(), first)));
     if (!read(0, head.data(), head.size())) {
         if (error) *error = "cannot read the bank";
