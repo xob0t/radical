@@ -120,6 +120,16 @@ void publish_hook(bool before) {
     t_publishing_fails = before && g_fail_publish.load();
 }
 
+// A publish hook that holds the worker after a successful read and before it publishes, so a test
+// can cancel and then adopt the in-flight page before publish runs.
+std::atomic<bool> g_adopt_before_publish{false};
+std::atomic<bool> g_adopt_resume_worker{false};
+void adopt_hold_hook(bool before) {
+    if (!before) return;
+    g_adopt_before_publish = true;
+    while (!g_adopt_resume_worker.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
 #ifdef _WIN32
 std::string g_dir;
 constexpr int kPages = 48;
@@ -1077,6 +1087,229 @@ int main() {
         pl.stop();
         for (const char* n : names) DeleteFileA((g_dir + "\\" + n).c_str());
     }
+    // Finding 3: room_for must NOT free pooled buffers or drop older triggers' prepared pages when
+    // enough room still cannot be made. Because room_for runs as the condition-variable wait
+    // predicate, mutating before returning false destroyed valid pages on every wakeup.
+    {
+        const size_t k8 = 8 * 1024, k16 = 16 * 1024, k24 = 24 * 1024, k32 = 32 * 1024, kCap = 48 * 1024;
+        const char* names[4] = {"rf16.bin", "rf24.bin", "rf8.bin", "rf32.bin"};
+        const size_t sizes[4] = {k16, k24, k8, k32};
+        std::vector<PreloadPage> t(4);
+        for (int i = 0; i < 4; i++) {
+            const std::vector<uint8_t> b = page_bytes(70 + i, sizes[i]);
+            write_page(names[i], b);
+            t[size_t(i)].file = names[i];
+            t[size_t(i)].bytes = t[size_t(i)].stored = uint32_t(sizes[i]);
+            sha256(b.data(), b.size(), t[size_t(i)].sha256);
+        }
+        Preloader pl(folder, t, kCap);
+        pl.start();
+        // Page 0 (16 KiB, serial 1) prepared; Page 1 (24 KiB, serial 2) prepared;
+        // Page 2 (8 KiB) prepared, taken and returned so its 8 KiB buffer sits in the pool.
+        pl.enqueue(0, 1);
+        pl.enqueue(1, 2);
+        pl.enqueue(2, 2);
+        expect(eventually([&] { return pl.counters().prepared == 3; }), "room_for: three initial pages prepared");
+        Prepared out;
+        expect(pl.take(2, out) == Preloader::Take::Prepared, "room_for: 8 KiB page taken");
+        out.reset();
+        expect(pl.counters().pooled == k8 && pl.counters().held == kCap, "room_for: 8 KiB buffer pooled, cap full (48 KiB)");
+        // Now enqueue Page 3 (32 KiB) for trigger 2: Page 1 (24 KiB, serial 2) cannot be dropped for
+        // trigger 2, so even freeing the 8 KiB pool + dropping Page 0 (16 KiB) leaves 24 + 32 > 48!
+        expect(pl.enqueue(3, 2), "room_for: 32 KiB page queued for trigger 2");
+        // Trigger extra wakeups to be sure repeated wait-predicate evaluations don't evict either.
+        pl.begin_main_read(0);
+        pl.end_main_read();
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        const Preloader::Counters c = pl.counters();
+        expect(pl.pending(0) && pl.pending(1) && c.pooled == k8 && c.replaced == 0 && c.wasted == 0 && c.prepared == 3,
+               "room_for: returns false without freeing pooled buffers or dropping older triggers' pages (" +
+                   std::to_string(c.pooled) + " pooled, " + std::to_string(c.replaced) + " replaced, " +
+                   std::to_string(c.wasted) + " wasted)");
+        // Once Page 1 is taken and returned, room CAN be made (pool 8 + pool 24 + drop 16? No, 8 + 24 = 32 >= 32!)
+        expect(pl.take(1, out) == Preloader::Take::Prepared, "room_for: trigger 2's 24 KiB page taken");
+        out.reset();
+        expect(eventually([&] { return pl.counters().prepared == 4; }) && pl.pending(0),
+               "room_for: once the 24 KiB buffer is free, 32 KiB fits by freeing the pool while keeping Page 0");
+        pl.stop();
+        for (const char* n : names) DeleteFileA((g_dir + "\\" + n).c_str());
+    }
+    // Finding 4: Batch claims a whole group under one lock and notifies once at the end, so the
+    // worker cannot wake between two pages of a group and evict a shared page whose serial hasn't
+    // been raised yet.
+    {
+        Preloader pl(folder, table(kPage), kPage);  // room for 1 page at a time
+        pl.start();
+        // Page 2 is already prepared under an older trigger (serial 1).
+        pl.enqueue(2, 1);
+        expect(eventually([&] { return pl.counters().prepared == 1; }), "batch claim: shared page 2 prepared under serial 1");
+        // Group {1, 2} claimed for serial 2 in one Batch: even with a pause between page 1 and page 2,
+        // the worker cannot wake and drop page 2 before page 2's serial becomes 2.
+        Preloader::Enqueued e1, e2;
+        {
+            Preloader::Batch batch(pl);
+            e1 = batch.claim(1, 2, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            e2 = batch.claim(2, 2, true);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        uint64_t s2 = 0;
+        const Preloader::Counters c = pl.counters();
+        expect(e1 == Preloader::Enqueued::Queued && e2 == Preloader::Enqueued::Adopted && pl.pending(2, &s2) && s2 == 2 &&
+                   c.replaced == 0 && c.wasted == 0,
+               "batch claim: shared page 2 is adopted to serial 2 without being evicted by the worker (" +
+                   std::to_string(c.replaced) + " replaced, " + std::to_string(c.adopted) + " adopted)");
+        Prepared out;
+        expect(pl.take(2, out) == Preloader::Take::Prepared && taken(out) == page_bytes(2, kPage),
+               "batch claim: shared page 2 is still ready to hand out");
+        out.reset();
+        expect(eventually([&] { return pl.counters().prepared == 2; }) && pl.take(1, out) == Preloader::Take::Prepared,
+               "batch claim: page 1 is then prepared once page 2 is taken");
+        out.reset();
+        pl.stop();
+    }
+    // Review Finding 2: Batch::claim adopting a cancelled in-flight read must clear drop_working_
+    // so the worker publishes the page instead of discarding it as wasted.
+    {
+        g_adopt_before_publish = false;
+        g_adopt_resume_worker = false;
+        Preloader pl(folder, table(kPage), 2 * kPage);
+        pl.set_test_publish_hook(adopt_hold_hook);
+        expect(pl.start() && pl.enqueue(0, 1), "adopt cancelled: worker starts reading page 0");
+        expect(eventually([&] { return g_adopt_before_publish.load(); }),
+               "adopt cancelled: worker paused after read, before publish");
+        pl.cancel_all();
+        Preloader::Enqueued status;
+        {
+            Preloader::Batch batch(pl);
+            status = batch.claim(0, Preloader::kUpperBand + 2, true);
+        }
+        expect(status == Preloader::Enqueued::Adopted, "adopt cancelled: claim reports Adopted");
+        g_adopt_resume_worker = true;
+        expect(eventually([&] { return pl.idle(); }), "adopt cancelled: worker finishes publishing");
+        const Preloader::Counters c = pl.counters();
+        Prepared out;
+        const Preloader::Take result = pl.take(0, out);
+        expect(c.adopted == 1 && c.wasted == 0 && c.prepared == 1 && c.failed == 0 &&
+                   result == Preloader::Take::Prepared && taken(out) == page_bytes(0, kPage),
+               "adopt cancelled: adopted page is published and handed out (not wasted)");
+        out.reset();
+        pl.stop();
+    }
+    // Round 3 Finding 1: a cancelled in-flight read must be treated as unowned by pending() and
+    // pending_pages(), and adoptable by claim() / enqueue() whatever its stale serial.
+    // Reviewer's scenario: draw groups G1 = {A, B} and G2 = {C, B}. Drawing A queues B for G1
+    // (upper-band serial); worker starts reading B; cancel_all(D) keeps another page D, leaving B
+    // working with drop_working_ = true; drawing C schedules G2 = {C, B} (mirrors schedule_groups).
+    // B must NOT appear pending or consume headroom, must be adopted by G2, and must be published
+    // rather than discarded as wasted.
+    {
+        const uint64_t kSerialNow = Preloader::kUpperBand;
+        constexpr int kPageB = 1, kPageD = 3;
+        g_adopt_before_publish = false;
+        g_adopt_resume_worker = false;
+        Preloader pl(folder, table(kPage), 4 * kPage);
+        pl.set_test_publish_hook(adopt_hold_hook);
+        expect(pl.start() && pl.claim(kPageB, kSerialNow + 1, true) == Preloader::Enqueued::Queued,
+               "cancelled working (G1->G2): drawing A schedules B for G1");
+        expect(eventually([&] { return g_adopt_before_publish.load(); }),
+               "cancelled working (G1->G2): worker paused reading B before publish");
+        pl.cancel_all(kPageD);
+        // Drawing C now schedules G2 = {C, B}, following schedule_groups()'s exact checks.
+        std::vector<int> upper_before, all_before, upper_after;
+        uint64_t was = 999;
+        bool was_pending = true;
+        Preloader::Enqueued status = Preloader::Enqueued::No;
+        {
+            Preloader::Batch batch(pl);
+            batch.pending_pages(upper_before, kSerialNow);
+            batch.pending_pages(all_before, 0);
+            was_pending = batch.pending(kPageB, &was);
+            if (!(was_pending && was >= kSerialNow)) status = batch.claim(kPageB, kSerialNow + 2, true);
+            batch.pending_pages(upper_after, kSerialNow);
+        }
+        expect(!was_pending && upper_before.empty() && all_before.empty(),
+               "cancelled working (G1->G2): doomed in-flight B is not pending and consumes no headroom");
+        expect(status == Preloader::Enqueued::Adopted && upper_after.size() == 1 && upper_after[0] == kPageB,
+               "cancelled working (G1->G2): scheduling G2 adopts B and restores it to upper-band pending_pages");
+        g_adopt_resume_worker = true;
+        expect(eventually([&] { return pl.idle(); }), "cancelled working (G1->G2): worker finishes");
+        const Preloader::Counters c = pl.counters();
+        Prepared out;
+        const Preloader::Take result = pl.take(kPageB, out);
+        expect(c.adopted == 1 && c.wasted == 0 && c.prepared == 1 && result == Preloader::Take::Prepared &&
+                   taken(out) == page_bytes(kPageB, kPage),
+               "cancelled working (G1->G2): B is published and handed out, not wasted");
+        out.reset();
+
+        // Adopting a cancelled upper-band in-flight read from a lower-band (kLater) claim, and from
+        // enqueue() (take_over == false) with a lower serial: both must adopt whatever the stale serial.
+        g_adopt_before_publish = false;
+        g_adopt_resume_worker = false;
+        expect(pl.claim(kPageB, kSerialNow + 10, true) == Preloader::Enqueued::Queued,
+               "cancelled working (kLater): B queued in upper band");
+        expect(eventually([&] { return g_adopt_before_publish.load(); }),
+               "cancelled working (kLater): worker paused reading B");
+        pl.cancel_all(kPageD);
+        {
+            Preloader::Batch batch(pl);
+            was_pending = batch.pending(kPageB, &was);
+            status = batch.claim(kPageB, 1, true);  // lower band: serial 1 < stale kSerialNow + 10
+        }
+        expect(!was_pending && status == Preloader::Enqueued::Adopted && pl.pending(kPageB, &was) && was == 1,
+               "cancelled working (kLater): lower-band claim adopts cancelled upper-band read");
+        g_adopt_resume_worker = true;
+        expect(eventually([&] { return pl.idle(); }), "cancelled working (kLater): worker finishes");
+        expect(pl.counters().wasted == 0 && pl.take(kPageB, out) == Preloader::Take::Prepared &&
+                   taken(out) == page_bytes(kPageB, kPage),
+               "cancelled working (kLater): adopted read is published and handed out");
+        out.reset();
+
+        g_adopt_before_publish = false;
+        g_adopt_resume_worker = false;
+        expect(pl.claim(kPageB, kSerialNow + 20, true) == Preloader::Enqueued::Queued,
+               "cancelled working (enqueue): B queued in upper band");
+        expect(eventually([&] { return g_adopt_before_publish.load(); }),
+               "cancelled working (enqueue): worker paused reading B");
+        pl.cancel_all(kPageD);
+        expect(pl.enqueue(kPageB, 2) && pl.pending(kPageB, &was) && was == 2,
+               "cancelled working (enqueue): enqueue() adopts cancelled in-flight read despite lower serial");
+        g_adopt_resume_worker = true;
+        expect(eventually([&] { return pl.idle(); }), "cancelled working (enqueue): worker finishes");
+        expect(pl.counters().wasted == 0 && pl.take(kPageB, out) == Preloader::Take::Prepared &&
+                   taken(out) == page_bytes(kPageB, kPage),
+               "cancelled working (enqueue): adopted read is published and handed out");
+        out.reset();
+        pl.stop();
+    }
+    // Finding 6: overflow-free budget sums near SIZE_MAX (reproduces 32-bit 4095 MiB wrap on 64-bit PC).
+    {
+        const uint64_t MiB = uint64_t(1) << 20;
+        expect(!fits_budget(4095 * MiB, 4080 * MiB, 32 * MiB), "fits_budget: 4080 MiB + 32 MiB > 4095 MiB (no 32-bit wrap)");
+        expect(fits_budget(4095 * MiB, 4063 * MiB, 32 * MiB), "fits_budget: 4063 MiB + 32 MiB == 4095 MiB");
+        expect(!fits_budget(UINT64_MAX - 10, UINT64_MAX - 5, 10), "fits_budget: near UINT64_MAX does not wrap");
+        expect(!fits_budget(UINT64_MAX - 10, 100, UINT64_MAX - 50, 100), "fits_budget(3): near UINT64_MAX does not wrap");
+
+        const size_t huge_cap = SIZE_MAX - kPage / 2;
+        const size_t huge_main = SIZE_MAX - kPage / 4;  // kPage + huge_main wraps around SIZE_MAX!
+        Preloader pl(folder, table(kPage), huge_cap);
+        pl.start();
+        pl.enqueue(0, 1);
+        expect(eventually([&] { return pl.counters().prepared == 1; }), "overflow: page 0 prepared under huge cap");
+        // On the old code, c_.held + main_held_ wrapped past SIZE_MAX to ~3/4 kPage <= huge_cap,
+        // dropping nothing and letting the worker keep reading during huge_main!
+        pl.begin_main_read(huge_main);
+        expect(!pl.pending(0) && pl.counters().main_dropped == 1,
+               "overflow: begin_main_read drops prepared page instead of wrapping c_.held + main_held_");
+        expect(pl.enqueue(1, 2), "overflow: page 1 queued while huge main read is active");
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        expect(pl.counters().prepared == 1 && pl.pending(1),
+               "overflow: room_for holds page 1 while huge main read is active (no wrap)");
+        pl.end_main_read();
+        expect(eventually([&] { return pl.counters().prepared == 2; }),
+               "overflow: page 1 is prepared once the main read ends");
+        pl.stop();
+    }
     // Stopping with work queued and a page being read.
     {
         auto pl = std::make_unique<Preloader>(folder, table(kPage), 8 * kPage);
@@ -1128,7 +1361,7 @@ int main() {
         held.reset();
         pl.cancel_all();
         std::vector<int> pending;
-        expect(eventually([&] { pl.pending_pages(pending); return pending.empty(); }), "the stress run settles");
+        expect(eventually([&] { pl.pending_pages(pending); return pl.idle() && pending.empty(); }), "the stress run settles");
         pl.cancel_all();  // a read that finished after the first cancel went to the pool
         const Preloader::Counters c = pl.counters();
         expect(bad == 0 && handed > 0, "stress: " + std::to_string(handed) + " pages handed out, every one its own bytes");

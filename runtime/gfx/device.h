@@ -232,8 +232,9 @@ public:
     // A buffer (see BufferUsage). data, if given, is its initial contents (size bytes).
     virtual std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data = nullptr,
                                                   BufferUsage usage = BufferUsage::Dynamic) = 0;
-    // Dynamic buffers: replaces the contents with size bytes.
-    virtual void update_buffer(Buffer* b, const void* data, size_t size) = 0;
+    // Dynamic buffers: replaces the contents with size bytes. False if nothing was written (the
+    // buffer's contents are then unchanged).
+    virtual bool update_buffer(Buffer* b, const void* data, size_t size) = 0;
     // Writes size bytes at offset (see BufferUsage for the rules of each kind). False if nothing
     // was written (the range's contents are then unchanged).
     virtual bool write_buffer(Buffer* b, size_t offset, const void* data, size_t size) = 0;
@@ -249,12 +250,12 @@ public:
     // The fence after which a texture destroyed now has given its memory back: once the GPU is
     // done with what has used it.
     // Unbinds `t` wherever the device still has it bound, so destroying it frees it.
-    virtual uint64_t release_fence(Texture* t) { return insert_fence(); }
+    virtual uint64_t release_fence(Texture*) { return insert_fence(); }
     // The fence of the last submitted or pending work that used `t` (0: none, or not tracked).
-    virtual uint64_t texture_fence(const Texture* t) { return 0; }
+    virtual uint64_t texture_fence(const Texture*) { return 0; }
     // Whether wait_fence(fence) can finish without breaking the work in progress (sceGxm: not for
     // the scene in progress, whose depth would be lost).
-    virtual bool fence_waitable(uint64_t fence) { return true; }
+    virtual bool fence_waitable(uint64_t) { return true; }
     // The device memory a texture with this description takes, as the backend allocates it (row
     // padding and allocation granules included), and what an existing texture took.
     virtual size_t texture_memory_for(const TextureDesc& d) { return image_size(d.format, d.width, d.height); }
@@ -262,7 +263,7 @@ public:
     // The largest texture side create_texture accepts (D3D11: 16384; sceGxm: 4096).
     virtual int max_texture_side() const { return 16384; }
     // Whether `t` is bound to a texture slot now (for the probes).
-    virtual bool texture_bound(const Texture* t) { return false; }
+    virtual bool texture_bound(const Texture*) { return false; }
     // A platform program blob (DXBC for D3D11, GXP for sceGxm) and the names behind its slots
     // (may be null for programs that bind nothing by name). Null if the device rejects it.
     virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size,
@@ -320,6 +321,10 @@ Device* existing_device();
 // (every backend checks take_injected_texture_failure() first). 0 turns it off.
 void inject_texture_failures(int n);
 bool take_injected_texture_failure();
+// For the probes: the next n update_buffer calls fail (as if mapping or replacement allocation
+// failed). 0 turns it off.
+void inject_buffer_update_failures(int n);
+bool take_injected_buffer_update_failure();
 // Memory pressure. When a backend can't get device memory for a texture or render target (an
 // injected failure counts), it asks the reclaim handler for `bytes` before it gives up or falls
 // back to slower memory (sceGxm: LPDDR), and tries again while the handler gives something back.

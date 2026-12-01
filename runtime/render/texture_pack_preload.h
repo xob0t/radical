@@ -70,6 +70,15 @@
 
 namespace radical::render::texture_pack {
 
+// Overflow-free budget checks: true if the sum of terms is <= cap, even near SIZE_MAX on 32-bit
+// targets (where budgets up to 4095 MiB are allowed) or near UINT64_MAX.
+inline bool fits_budget(uint64_t cap, uint64_t a, uint64_t b) {
+    return a <= cap && b <= cap - a;
+}
+inline bool fits_budget(uint64_t cap, uint64_t a, uint64_t b, uint64_t c) {
+    return a <= cap && b <= cap - a && c <= cap - a - b;
+}
+
 // A page as it is read (by the preloader, and by read_page on the main thread).
 struct PreloadPage {
     std::string file;     // its own file (formats 3 to 6), or for messages its container's name
@@ -185,6 +194,25 @@ public:
     // the queue, or (being read or prepared) given this serial, so it counts in this trigger's band
     // (pending_pages) and is dropped no sooner than this trigger's own pages. Never allocates.
     Enqueued claim(int page, uint64_t serial, bool take_over);
+    // Claims a whole group under one lock and notifies the worker once at the end, so the worker
+    // can't wake between two pages of a group and evict a page the group shares before its serial is
+    // raised. Never allocates.
+    class Batch {
+    public:
+        explicit Batch(Preloader& preloader);
+        ~Batch();
+        Batch(const Batch&) = delete;
+        Batch& operator=(const Batch&) = delete;
+
+        void pending_pages(std::vector<int>& out, uint64_t min_serial = 0) const;
+        bool pending(int page, uint64_t* serial = nullptr) const;
+        Enqueued claim(int page, uint64_t serial, bool take_over);
+
+    private:
+        Preloader& p_;
+        std::unique_lock<std::mutex> lk_;
+        bool notify_ = false;
+    };
     // Whether a page is queued, being read or prepared; `serial` gets its trigger's serial.
     bool pending(int page, uint64_t* serial = nullptr) const;
     // Nothing queued and nothing being read.
@@ -288,6 +316,7 @@ public:
 
 private:
     friend class Prepared;
+    friend class Batch;
     enum class State : uint8_t { Idle, Queued, Working, Ready };
     // The worker's gate: it waits while the main thread reads, and marks its call in flight.
     struct Gate : ReadGate {
@@ -328,6 +357,10 @@ private:
     // lower band's before the upper band's, then the oldest made; -1 if none. The lock is held.
     int first_to_drop(uint64_t below) const;
     void returned(std::vector<uint8_t>&& buf, size_t charge);  // a lease's buffer, from Prepared::reset
+    Enqueued claim_locked(int page, uint64_t serial, bool take_over, bool& should_notify);
+    bool working_dropped_locked(int page) const { return page >= 0 && working_ == page && drop_working_ && claimed_ != page; }
+    bool pending_locked(int page, uint64_t* serial) const;
+    void pending_pages_locked(std::vector<int>& out, uint64_t min_serial) const;
 
     const PackFolder& folder_;
     const size_t cap_;

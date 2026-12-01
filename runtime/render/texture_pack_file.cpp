@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <new>
 
 #ifdef _WIN32
@@ -118,15 +119,23 @@ private:
 };
 
 // `out` (sized already) filled from `offset` on, in pieces of kReadChunk, each one call through the
-// gate. times->read gets the pieces' time, and only theirs.
-bool read_range(Handle h, uint64_t offset, std::vector<uint8_t>& out, const ReadGate* gate, ReadTimes* times, std::string& why) {
+// gate. times->read gets the pieces' time, and only theirs. `io_mu`, if given, serialises
+// concurrent positional reads on one handle (used on the Vita, where SceIofilemgr's reentrancy
+// for concurrent sceIoPread on one SceUID isn't documented; with yielding on it is uncontended).
+bool read_range(Handle h, uint64_t offset, std::vector<uint8_t>& out, const ReadGate* gate, ReadTimes* times, std::string& why,
+                std::mutex* io_mu = nullptr) {
     size_t got = 0;
     while (got < out.size()) {
         long n;
         {
             GateCall call(gate, times);
             const double t0 = now_seconds();
-            n = read_piece(h, out.data() + got, std::min(out.size() - got, kReadChunk), offset + got);
+            if (io_mu) {
+                std::lock_guard<std::mutex> lk(*io_mu);
+                n = read_piece(h, out.data() + got, std::min(out.size() - got, kReadChunk), offset + got);
+            } else {
+                n = read_piece(h, out.data() + got, std::min(out.size() - got, kReadChunk), offset + got);
+            }
             if (times) times->read += now_seconds() - t0;
         }
         if (n <= 0) {
@@ -257,6 +266,10 @@ struct PackFolder::Container {
     std::string name;
     uint64_t size = 0;
     Handle h{};
+#ifdef __vita__
+    // Serialises concurrent sceIoPread calls on this SceUID (e.g. RADICAL_TEXTURE_PACK_YIELD=0).
+    mutable std::mutex io_mu;
+#endif
 };
 
 PackFolder::PackFolder() = default;
@@ -480,7 +493,12 @@ ReadResult PackFolder::read_at(int c, uint64_t offset, uint64_t bytes, std::vect
         return ReadResult::Invalid;
     }
     if (!make_room(out, bytes, why)) return ReadResult::NoMemory;
-    if (!read_range(k.h, offset, out, gate, times, why)) {
+#ifdef __vita__
+    std::mutex* io_mu = &k.io_mu;
+#else
+    std::mutex* io_mu = nullptr;
+#endif
+    if (!read_range(k.h, offset, out, gate, times, why, io_mu)) {
         why = k.name + ": " + why;
         out.clear();
         return ReadResult::Invalid;

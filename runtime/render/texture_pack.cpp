@@ -293,7 +293,7 @@ uint64_t fence_covering(size_t need) {
     for (const auto& f : g.in_flight)
         if (!dev->fence_done(f.first) && dev->fence_waitable(f.first)) waitable.push_back(f);
     std::sort(waitable.begin(), waitable.end());
-    size_t freed = 0;
+    uint64_t freed = 0;
     for (const auto& f : waitable) {
         freed += f.second;
         if (freed >= need) return f.first;
@@ -321,10 +321,11 @@ bool make_room(size_t need, bool all = false) {
         return true;
     }
     for (bool first = true;; first = false) {
-        const size_t held = g.resident + in_flight_bytes();
-        if (held + need <= g.budget) return true;
+        const uint64_t held = uint64_t(g.resident) + uint64_t(in_flight_bytes());
+        if (fits_budget(g.budget, held, need)) return true;
         if (first) preload_pressure();
-        const size_t missing = held + need - g.budget;
+        const uint64_t missing64 = held > g.budget ? (held - g.budget) + uint64_t(need) : uint64_t(need) - (g.budget - held);
+        const size_t missing = missing64 > SIZE_MAX ? SIZE_MAX : size_t(missing64);
         // Enough is already on its way back: wait for it rather than evict more.
         if (const uint64_t f = fence_covering(missing)) {
             if (!wait_for(f)) return false;
@@ -357,7 +358,7 @@ size_t reclaim(size_t bytes) {
     preload_pressure();
     const size_t before = g.resident + in_flight_bytes();
     auto waitable = [&] {
-        size_t n = 0;
+        uint64_t n = 0;
         for (const auto& f : g.in_flight)
             if (!dev || dev->fence_done(f.first) || dev->fence_waitable(f.first)) n += f.second;
         return n;
@@ -1138,20 +1139,21 @@ namespace {
 constexpr uint64_t kSerialNow = Preloader::kUpperBand;
 
 // The budget's headroom for reading ahead while page i is drawn: the budget, less what is resident
-// and in flight, less page i (about to load, if it isn't resident), less the pages already queued,
-// being read or prepared. Each page counts once: page i is left out of the pending ones, and so is a
-// pending page that is resident. i < 0: no page is being drawn (preload_group). Pages pending for a
-// group named for later (the lower band of serials) aren't counted for a trigger of the upper band
-// (min_serial): they are guesses the loader drops first, and counting them kept a scene named for now
-// from being read (T2D's briefing named its level for later, and the tutorial after it found no headroom).
-size_t preload_headroom(int i, uint64_t min_serial) {
+// and in flight (`base_held`, computed before locking the preloader), less page i (about to load, if
+// it isn't resident), less the pages already queued, being read or prepared. Each page counts once:
+// page i is left out of the pending ones, and so is a pending page that is resident. i < 0: no page
+// is being drawn (preload_group). Pages pending for a group named for later (the lower band of
+// serials) aren't counted for a trigger of the upper band (min_serial): they are guesses the loader
+// drops first, and counting them kept a scene named for now from being read (T2D's briefing named
+// its level for later, and the tutorial after it found no headroom).
+size_t preload_headroom_locked(const Preloader::Batch& batch, int i, uint64_t min_serial, uint64_t base_held) {
     if (g.budget == kNoBudget) return SIZE_MAX;
-    size_t held = g.resident + in_flight_bytes();
+    uint64_t held = base_held;
     if (i >= 0 && !g.pages[size_t(i)].tex) held += page_bytes(g.pages[size_t(i)]);
-    g.preloader->pending_pages(g.pending_scratch, min_serial);
+    batch.pending_pages(g.pending_scratch, min_serial);
     for (int q : g.pending_scratch)
         if (q != i && !g.pages[size_t(q)].tex) held += page_bytes(g.pages[size_t(q)]);
-    return held >= g.budget ? 0 : g.budget - held;
+    return held >= uint64_t(g.budget) ? 0 : size_t(uint64_t(g.budget) - held);
 }
 
 // Queues the other pages of page i's groups for the worker, if the group hasn't been queued since
@@ -1167,7 +1169,11 @@ void schedule_groups(int i) {
         const bool fresh = gr.scheduled != gr.generation;
         if (!fresh && !(gr.incomplete && gr.tried_epoch != g.epoch)) continue;
         gr.tried_epoch = g.epoch;
-        size_t headroom = preload_headroom(i, kSerialNow);
+        const uint64_t base_held = g.budget == kNoBudget ? 0 : uint64_t(g.resident) + uint64_t(in_flight_bytes());
+        // Claim the whole group under one lock and notify once at the end, so the worker can't wake
+        // between two pages of the group and evict a shared page whose serial hasn't been raised yet.
+        Preloader::Batch batch(*g.preloader);
+        size_t headroom = preload_headroom_locked(batch, i, kSerialNow, base_held);
         if (!fresh && headroom < gr.smallest_skipped) continue;  // nothing more fits yet
         if (fresh) {
             gr.scheduled = gr.generation;
@@ -1182,7 +1188,7 @@ void schedule_groups(int i) {
             const Page& p = g.pages[q];
             if (int(q) == i || p.tex || p.bad || p.no_memory == g.epoch) continue;
             uint64_t was = 0;
-            const bool pending = g.preloader->pending(q, &was);
+            const bool pending = batch.pending(q, &was);
             if (pending && was >= kSerialNow) continue;  // pending for another draw or a name for now: counted already
             // Not pending, or pending for a group named for later, which this headroom doesn't count: this draw's group
             // takes it over (moved up from the lower band, read before those guesses and dropped after them), charged
@@ -1194,7 +1200,7 @@ void schedule_groups(int i) {
                 if (fresh) g.stats.preload_skipped++;
                 continue;
             }
-            const Preloader::Enqueued e = g.preloader->claim(q, serial, true);
+            const Preloader::Enqueued e = batch.claim(q, serial, true);
             if (e == Preloader::Enqueued::No) continue;
             if (headroom != SIZE_MAX) headroom -= need;
             if (pending) g.stats.draw_promoted++;
@@ -1216,59 +1222,65 @@ int apply_group(uint32_t index, PreloadPriority priority, const std::string& nam
     const Group& gr = g.groups[index];
     const bool now = priority == PreloadPriority::kNow;
     const uint64_t serial = (now ? kSerialNow : 0) + ++g.trigger_serial;
-    size_t headroom = preload_headroom(-1, now ? kSerialNow : 0);
+    const uint64_t base_held = g.budget == kNoBudget ? 0 : uint64_t(g.resident) + uint64_t(in_flight_bytes());
     // The lead: what this trigger may hold of the loader's memory, its pages counted as the loader charges them
     // (texels and compressed bytes), whether they are queued now or were pending already and are now this trigger's.
     // Within it, the loader can always make room for the group's next page by dropping older triggers' pages: its
     // own pages never push each other out, so a group bigger than the cap would stop the queue at its first page
     // that doesn't fit, behind pages prepared for it that the scene may draw much later. A group named for later
     // takes half, so a scene named for now still finds room beside it.
-    const size_t lead = now ? g.preload_cap : g.preload_cap / 2;
-    size_t led = 0;
+    const uint64_t lead = now ? uint64_t(g.preload_cap) : uint64_t(g.preload_cap / 2);
+    uint64_t led = 0;
     int queued = 0, present = 0, skipped = 0, past_lead = 0;
-    size_t bytes = 0;
-    // In the group's order: a port lists first the pages the scene draws first.
-    for (uint16_t q : gr.m->pages) {
-        const Page& p = g.pages[q];
-        if (p.tex || p.bad || p.no_memory == g.epoch) {
-            present += p.tex != nullptr;
-            continue;
-        }
-        const size_t charge = g.reads[q].texel_bytes() + g.reads[q].packed_bytes();
-        if (led + charge > lead) {
-            past_lead++;  // a later, smaller page may still fit
-            continue;
-        }
-        uint64_t was = 0;
-        const bool pending = g.preloader->pending(q, &was);
-        if (pending && was >= serial) {
-            // Pending for a newer trigger (in the lower band: a newer name for later; in the upper: a newer draw or name
-            // for now) or for this one: counted already, and not this trigger's to move.
+    uint64_t bytes = 0;
+    {
+        // Claim the whole group under one lock and notify once at the end, so the worker can't wake
+        // between two pages of the group and evict a shared page whose serial hasn't been raised yet.
+        Preloader::Batch batch(*g.preloader);
+        size_t headroom = preload_headroom_locked(batch, -1, now ? kSerialNow : 0, base_held);
+        // In the group's order: a port lists first the pages the scene draws first.
+        for (uint16_t q : gr.m->pages) {
+            const Page& p = g.pages[q];
+            if (p.tex || p.bad || p.no_memory == g.epoch) {
+                present += p.tex != nullptr;
+                continue;
+            }
+            const uint64_t charge = uint64_t(g.reads[q].texel_bytes()) + uint64_t(g.reads[q].packed_bytes());
+            if (!fits_budget(lead, led, charge)) {
+                past_lead++;  // a later, smaller page may still fit
+                continue;
+            }
+            uint64_t was = 0;
+            const bool pending = batch.pending(q, &was);
+            if (pending && was >= serial) {
+                // Pending for a newer trigger (in the lower band: a newer name for later; in the upper: a newer draw or name
+                // for now) or for this one: counted already, and not this trigger's to move.
+                led += charge;
+                present++;
+                continue;
+            }
+            // The headroom counts the pending pages of this trigger's band and above. A page pending for a lower band (a
+            // name for later, taken over by a name for now) isn't in it: charged now, as a new page is. Without the
+            // charge, a page named for later and then for now with another page of the headroom's size reserved both.
+            const bool counted = pending && (!now || was >= kSerialNow);
+            const size_t need = page_bytes(p);
+            if (!counted && need > headroom) {
+                skipped++;
+                continue;
+            }
+            const Preloader::Enqueued e = batch.claim(q, serial, true);
+            if (e == Preloader::Enqueued::No) {
+                present += pending;
+                continue;
+            }
             led += charge;
-            present++;
-            continue;
-        }
-        // The headroom counts the pending pages of this trigger's band and above. A page pending for a lower band (a
-        // name for later, taken over by a name for now) isn't in it: charged now, as a new page is. Without the
-        // charge, a page named for later and then for now with another page of the headroom's size reserved both.
-        const bool counted = pending && (!now || was >= kSerialNow);
-        const size_t need = page_bytes(p);
-        if (!counted && need > headroom) {
-            skipped++;
-            continue;
-        }
-        const Preloader::Enqueued e = g.preloader->claim(q, serial, true);
-        if (e == Preloader::Enqueued::No) {
-            present += pending;
-            continue;
-        }
-        led += charge;
-        // Queued or moved up in the queue; one being read or prepared is this trigger's now, but not queued.
-        if (e == Preloader::Enqueued::Adopted) present++;
-        else queued++;
-        if (!counted) {
-            if (!pending) bytes += need;
-            if (headroom != SIZE_MAX) headroom -= need;
+            // Queued or moved up in the queue; one being read or prepared is this trigger's now, but not queued.
+            if (e == Preloader::Enqueued::Adopted) present++;
+            else queued++;
+            if (!counted) {
+                if (!pending) bytes += need;
+                if (headroom != SIZE_MAX) headroom -= need;
+            }
         }
     }
     g.stats.hint_queued += uint64_t(queued);
@@ -1303,10 +1315,21 @@ namespace {
 int keep_request(uint32_t index, PreloadPriority priority) {
     Requests& r = g_requests;
     if (!g.preloader) return 0;
-    // The same group already waiting: once, at the sooner of the two priorities.
+    // The same group already waiting: once, at the sooner of the two priorities. When the new
+    // request upgrades or matches the queued priority, move it to the back so its applied serial
+    // reflects the latest call (e.g. Preload(A, later), Preload(B, now), Preload(A, now) gives A
+    // a newer serial than B). A later-priority call after an existing now-priority entry keeps the
+    // entry where it is.
     for (size_t k = 0; k < r.count; k++)
         if (r.queue[k].group == index) {
-            if (priority == PreloadPriority::kNow) r.queue[k].priority = priority;
+            const PreloadPriority merged =
+                (priority == PreloadPriority::kNow || r.queue[k].priority == PreloadPriority::kNow) ? PreloadPriority::kNow
+                                                                                                    : PreloadPriority::kLater;
+            if (priority == PreloadPriority::kNow || r.queue[k].priority == PreloadPriority::kLater) {
+                for (size_t j = k + 1; j < r.count; j++) r.queue[j - 1] = r.queue[j];
+                r.queue[r.count - 1].group = index;
+                r.queue[r.count - 1].priority = merged;
+            }
             return 1;
         }
     if (r.count == Requests::kMax) {
@@ -1591,7 +1614,7 @@ void release(int i) {
     Page& p = g.pages[size_t(i)];
     if (p.pins > 0) p.pins--;
     // Back within the budget as soon as nothing pending needs the pages.
-    if (g.budget != kNoBudget && g.resident + in_flight_bytes() > g.budget) make_room(0);
+    if (g.budget != kNoBudget && !fits_budget(g.budget, g.resident, in_flight_bytes())) make_room(0);
     note_peak();
 }
 
@@ -1602,7 +1625,7 @@ void trim() {
     for (Source& s : g.sources) free_fallback(s);
     if (g.preloader) g.preloader->tick(g.epoch, kPreloadStaleFrames, kPreloadPoolFrames);
     if (g.budget == kNoBudget) return;
-    if (g.resident + in_flight_bytes() > g.budget) make_room(0);
+    if (!fits_budget(g.budget, g.resident, in_flight_bytes())) make_room(0);
     note_peak();
 }
 
