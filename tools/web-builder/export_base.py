@@ -1,0 +1,437 @@
+"""Generic verified Vita web-base exporter for Radical browser VPK builders.
+
+A Radical game port's browser builder needs the prebuilt Vita executable and metadata (`eboot.bin`, `param.sfo`,
+`il2cpp_data/`), Unity type-tree schemas, and a self-contained `app0:/` `radical-game.txt`. This module verifies
+the VPK's full provenance chain (`vpk` -> `package` -> `build-info.json`, VPK SHA-256, game pack digest, build
+identity, Radical source digest, and `param.sfo` `TITLE_ID`) before extracting anything, and exports a versioned
+`base-manifest.json` with `{path, size, sha256}` for every base file.
+
+Nothing game-specific lives here: ports supply their own game pack, browser UI, asset transforms and LiveArea art.
+"""
+
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import struct
+import sys
+import zipfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+RECOVERED_TOOLS = REPO / 'tools' / 'recovered'
+
+
+def _load_private_module(alias, path):
+    mod = sys.modules.get(alias)
+    if mod is not None:
+        return mod
+    spec = importlib.util.spec_from_file_location(alias, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[alias] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+pack_mod = _load_private_module('_radical_web_recovered_pack', RECOVERED_TOOLS / 'pack.py')
+vita_mod = _load_private_module('_radical_web_recovered_vita', RECOVERED_TOOLS / 'vita.py')
+
+API_JSON = REPO / 'tools' / 'api.json'
+BASE_MANIFEST_FORMAT = 1
+REL_PATH_RE = re.compile(r'^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$')
+SCHEMA_NAME_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
+SFO_MAGIC = b'\x00PSF'
+
+
+class ExportError(Exception):
+    pass
+
+
+def _sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _is_link_or_reparse(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, 'st_file_attributes', 0) & 0x400)
+
+
+def _read_regular_bytes(path):
+    """Reads a regular file once (refusing symlinks, reparse points, directories, and concurrent replacement)."""
+    p = Path(path)
+    try:
+        before = os.lstat(p)
+    except OSError as exc:
+        raise ExportError(f'{p}: {exc.strerror or exc}') from None
+    if not stat.S_ISREG(before.st_mode) or _is_link_or_reparse(p):
+        raise ExportError(f'{p}: not a regular file (a link, reparse point, or directory)')
+    data = p.read_bytes()
+    after = os.lstat(p)
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or len(data) != before.st_size:
+        raise ExportError(f'{p}: changed while it was read')
+    return data
+
+
+def _paths_overlap(a, b):
+    a_norm = Path(os.path.normcase(str(Path(a).resolve())))
+    b_norm = Path(os.path.normcase(str(Path(b).resolve())))
+    return a_norm == b_norm or a_norm in b_norm.parents or b_norm in a_norm.parents
+
+
+def strict_inside_work(out_path, work_root, forbidden_roots=()):
+    """Resolves `out_path` and requires it to be a strict descendant of `work_root` (never `work_root` itself)
+    and disjoint from every path in `forbidden_roots` (so staging can never delete `work/` or its own inputs)."""
+    work = Path(work_root).resolve()
+    out = Path(out_path).resolve()
+    work_norm = Path(os.path.normcase(str(work)))
+    out_norm = Path(os.path.normcase(str(out)))
+    if out_norm == work_norm:
+        raise ExportError(f'refusing to write directly to {work}: choose a subfolder inside it (e.g. work/web-site)')
+    if work_norm not in out_norm.parents:
+        raise ExportError(f'refusing to write {out}: outside {work}')
+    for forbidden in forbidden_roots:
+        if forbidden is None:
+            continue
+        f_resolved = Path(forbidden).resolve()
+        if _paths_overlap(out, f_resolved):
+            raise ExportError(f'refusing to write {out}: overlaps input path {f_resolved}')
+    return out
+
+
+def stage_into_temp_and_swap(out_dir, build_fn):
+    """Builds into a unique sibling temp folder and replaces `out_dir` only after `build_fn(tmp)` succeeds.
+
+    If `build_fn` raises, any previous directory at `out_dir` is left untouched and the temp folder is removed.
+    """
+    out = Path(out_dir)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.parent / f'.{out.name}.tmp-{secrets.token_hex(6)}'
+    backup = None
+    try:
+        tmp.mkdir(parents=False, exist_ok=False)
+        result = build_fn(tmp)
+        if out.exists():
+            backup = out.parent / f'.{out.name}.old-{secrets.token_hex(6)}'
+            os.replace(out, backup)
+        os.replace(tmp, out)
+        tmp = None
+    except BaseException:
+        if backup is not None and backup.exists() and not out.exists():
+            try:
+                os.replace(backup, out)
+            except OSError:
+                pass
+        if tmp is not None and tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    else:
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        return result
+
+
+def read_sfo_title_id(sfo_bytes):
+    """Extracts TITLE_ID from a PS Vita param.sfo binary (`\\x00PSF`). Raises ExportError if malformed or missing."""
+    if len(sfo_bytes) < 20 or sfo_bytes[:4] != SFO_MAGIC:
+        raise ExportError('param.sfo: invalid PSF magic or truncated header')
+    _ver, key_off, data_off, count = struct.unpack_from('<IIII', sfo_bytes, 4)
+    if key_off > len(sfo_bytes) or data_off > len(sfo_bytes) or 20 + count * 16 > len(sfo_bytes):
+        raise ExportError('param.sfo: table offsets past end of file')
+    for i in range(count):
+        k_rel, fmt, used_len, max_len, d_rel = struct.unpack_from('<HHIII', sfo_bytes, 20 + i * 16)
+        k_start = key_off + k_rel
+        k_end = sfo_bytes.find(b'\x00', k_start)
+        if k_start >= len(sfo_bytes) or k_end < 0:
+            raise ExportError(f'param.sfo: unterminated key at entry {i}')
+        key = sfo_bytes[k_start:k_end].decode('ascii', errors='replace')
+        if key != 'TITLE_ID':
+            continue
+        # 0x0204 = UTF-8 null-terminated string, 0x0004 = UTF-8 special
+        if fmt not in (0x0204, 0x0004):
+            raise ExportError(f'param.sfo: TITLE_ID has unexpected format 0x{fmt:04x}')
+        d_start = data_off + d_rel
+        d_end = d_start + min(used_len, max_len)
+        if d_start > len(sfo_bytes) or d_end > len(sfo_bytes):
+            raise ExportError('param.sfo: TITLE_ID value past end of file')
+        val = sfo_bytes[d_start:d_end].split(b'\x00', 1)[0].decode('ascii', errors='replace')
+        if not pack_mod.TITLE_ID.fullmatch(val):
+            raise ExportError(f'param.sfo: invalid TITLE_ID {val!r}')
+        return val
+    raise ExportError('param.sfo: missing TITLE_ID entry')
+
+
+def make_packaged_game_txt(game_pack, layout='app0', texture_pack_rel=None):
+    """Generates `radical-game.txt` for a self-contained VPK (`layout="app0"`).
+
+    `texture_pack_rel`, if given, must be a plain relative POSIX path inside the VPK (e.g.
+    `"texture-pack-f8/manifest.bin"`), which becomes `texture_pack app0:/<texture_pack_rel>`.
+    """
+    if layout != 'app0':
+        raise ExportError(f'unsupported packaged layout {layout!r} (expected "app0")')
+    if not game_pack.vita:
+        raise ExportError(f'game pack {game_pack.name!r} has no vita section')
+    v = game_pack.vita
+    if not pack_mod.TITLE_ID.fullmatch(v.title_id or ''):
+        raise ExportError(f'invalid title_id {v.title_id!r}')
+    if v.platform not in pack_mod.VITA_PLATFORMS:
+        raise ExportError(f'invalid platform {v.platform!r}')
+    lines = [
+        '# Self-contained VPK configuration (generated by Radical tools/web-builder).',
+        f'title_id {v.title_id}',
+        f'title {v.title}',
+        'data app0:/data',
+        'schemas app0:/typetrees',
+        f'platform {v.platform}',
+    ]
+    if texture_pack_rel:
+        if (not isinstance(texture_pack_rel, str)
+                or not REL_PATH_RE.fullmatch(texture_pack_rel)
+                or '..' in texture_pack_rel.split('/')
+                or '.' in texture_pack_rel.split('/')):
+            raise ExportError(f'invalid texture_pack_rel {texture_pack_rel!r}')
+        lines.append(f'texture_pack app0:/{texture_pack_rel}')
+    lines.append('')
+    return '\n'.join(lines).encode('utf-8')
+
+
+def _radical_sources_digest(radical_root):
+    """Recomputes vita.py's radical_sources content digest for `radical_root`."""
+    old_repo = vita_mod.REPO
+    vita_mod.REPO = Path(radical_root).resolve()
+    try:
+        return vita_mod.content_digest(vita_mod.source_files())
+    except vita_mod.Failed as exc:
+        raise ExportError(f'cannot hash Radical sources at {radical_root}: {exc}') from None
+    finally:
+        vita_mod.REPO = old_repo
+
+
+def verify_vpk_provenance(vpk_path, game_pack, build_name, radical_root=REPO, require_current_radical=True):
+    """Verifies a `vpk` stage's `radical_vita_game.vpk` against its full provenance chain and game pack.
+
+    Checks:
+      1. Regular file (no symlinks/reparse points) read once, SHA-256 matches `vpk/provenance.json`.
+      2. `vpk/provenance.json`: format 1, stage `vpk`, arch `armv7`, config `Release`, pack name & digest,
+         `vita_build.title_id == game_pack.vita.title_id`, and (if `require_current_radical`) `radical_sources`
+         matches `radical_root`.
+      3. Predecessor `package/provenance.json`: SHA-256 matches `vpk.after`, stage `package`, arch `armv7`,
+         pack name & digest.
+      4. `package/build-info.json`: SHA-256 matches `package.outputs["build-info.json"]`, `game_build == build_name`,
+         `vita.title_id == game_pack.vita.title_id`.
+      5. `sce_sys/param.sfo` inside the verified VPK bytes has `TITLE_ID == game_pack.vita.title_id`.
+
+    Returns `(vpk_bytes, provenance_summary)`.
+    """
+    if not game_pack.vita:
+        raise ExportError(f'game pack {game_pack.name!r} has no vita section')
+    vpk = Path(vpk_path)
+    if vpk.name != 'radical_vita_game.vpk':
+        raise ExportError(f'{vpk}: expected radical_vita_game.vpk from build.py --arch armv7 vpk')
+    vpk_dir = vpk.parent
+    pkg_dir = vpk_dir.parent
+    for d in (vpk_dir, pkg_dir):
+        if _is_link_or_reparse(d):
+            raise ExportError(f'{d}: a link or reparse point')
+
+    vpk_rec_path = vpk_dir / 'provenance.json'
+    vpk_rec_bytes = _read_regular_bytes(vpk_rec_path)
+    try:
+        vpk_rec = json.loads(vpk_rec_bytes.decode('utf-8'))
+    except ValueError as exc:
+        raise ExportError(f'{vpk_rec_path}: unreadable JSON ({exc})') from None
+
+    for key, want in (('format', 1), ('stage', 'vpk'), ('arch', 'armv7'), ('config', 'Release')):
+        if vpk_rec.get(key) != want:
+            raise ExportError(f'{vpk_rec_path}: {key} is {vpk_rec.get(key)!r}, expected {want!r}')
+    rec_pack = vpk_rec.get('pack') or {}
+    if rec_pack.get('name') != game_pack.name or rec_pack.get('digest') != game_pack.digest:
+        raise ExportError(
+            f'{vpk_rec_path}: built for pack {rec_pack.get("name")!r} ({rec_pack.get("digest")!r}), '
+            f'not {game_pack.name!r} ({game_pack.digest})'
+        )
+    vb = vpk_rec.get('vita_build') or {}
+    if vb.get('title_id') != game_pack.vita.title_id:
+        raise ExportError(
+            f'{vpk_rec_path}: title_id {vb.get("title_id")!r} != pack {game_pack.vita.title_id!r}'
+        )
+
+    vpk_sources = (vpk_rec.get('toolchain') or {}).get('radical_sources')
+    if not isinstance(vpk_sources, str) or len(vpk_sources) != 64:
+        raise ExportError(f'{vpk_rec_path}: missing toolchain.radical_sources digest')
+    if require_current_radical:
+        cur_sources = _radical_sources_digest(radical_root)
+        if vpk_sources != cur_sources:
+            raise ExportError(
+                f'{vpk_rec_path}: built from Radical sources {vpk_sources[:12]}..., '
+                f'but {radical_root} has {cur_sources[:12]}...; rebuild the VPK first'
+            )
+
+    listed_vpk_sha = (vpk_rec.get('outputs') or {}).get('radical_vita_game.vpk')
+    if not listed_vpk_sha:
+        raise ExportError(f'{vpk_rec_path}: lists no outputs["radical_vita_game.vpk"]')
+    vpk_bytes = _read_regular_bytes(vpk)
+    vpk_sha = _sha256_bytes(vpk_bytes)
+    if vpk_sha != listed_vpk_sha:
+        raise ExportError(f'{vpk}: SHA-256 {vpk_sha} does not match provenance {listed_vpk_sha}')
+
+    # Predecessor link: package stage provenance.json
+    pkg_rec_path = pkg_dir / 'provenance.json'
+    pkg_rec_bytes = _read_regular_bytes(pkg_rec_path)
+    pkg_rec_sha = _sha256_bytes(pkg_rec_bytes)
+    if pkg_rec_sha != vpk_rec.get('after'):
+        raise ExportError(
+            f'{vpk_rec_path}: after={vpk_rec.get("after")!r} does not match {pkg_rec_path} ({pkg_rec_sha})'
+        )
+    try:
+        pkg_rec = json.loads(pkg_rec_bytes.decode('utf-8'))
+    except ValueError as exc:
+        raise ExportError(f'{pkg_rec_path}: unreadable JSON ({exc})') from None
+    for key, want in (('format', 1), ('stage', 'package'), ('arch', 'armv7'), ('config', 'Release')):
+        if pkg_rec.get(key) != want:
+            raise ExportError(f'{pkg_rec_path}: {key} is {pkg_rec.get(key)!r}, expected {want!r}')
+    pkg_pack = pkg_rec.get('pack') or {}
+    if pkg_pack.get('name') != game_pack.name or pkg_pack.get('digest') != game_pack.digest:
+        raise ExportError(f'{pkg_rec_path}: pack mismatch with {game_pack.name!r}')
+
+    # Verify build-info.json recorded by the package stage
+    bi_path = pkg_dir / 'build-info.json'
+    bi_bytes = _read_regular_bytes(bi_path)
+    bi_sha = _sha256_bytes(bi_bytes)
+    listed_bi = (pkg_rec.get('outputs') or {}).get('build-info.json')
+    if bi_sha != listed_bi:
+        raise ExportError(f'{bi_path}: SHA-256 {bi_sha} does not match package provenance {listed_bi!r}')
+    try:
+        build_info = json.loads(bi_bytes.decode('utf-8'))
+    except ValueError as exc:
+        raise ExportError(f'{bi_path}: unreadable JSON ({exc})') from None
+    if build_info.get('game_build') != build_name:
+        raise ExportError(
+            f'{bi_path}: game_build is {build_info.get("game_build")!r}, not checked build {build_name!r}'
+        )
+    if (build_info.get('vita') or {}).get('title_id') != game_pack.vita.title_id:
+        raise ExportError(f'{bi_path}: vita.title_id does not match {game_pack.vita.title_id!r}')
+
+    # Verify param.sfo inside the verified VPK bytes matches title_id
+    try:
+        with zipfile.ZipFile(io.BytesIO(vpk_bytes), 'r') as zf:
+            names = set(zf.namelist())
+            for req in ('eboot.bin', 'sce_sys/param.sfo', 'il2cpp_data/Metadata/global-metadata.dat'):
+                if req not in names:
+                    raise ExportError(f'{vpk}: missing required VPK member {req}')
+            sfo_tid = read_sfo_title_id(zf.read('sce_sys/param.sfo'))
+    except zipfile.BadZipFile as exc:
+        raise ExportError(f'{vpk}: not a valid VPK zip ({exc})') from None
+    if sfo_tid != game_pack.vita.title_id:
+        raise ExportError(f'{vpk}: sce_sys/param.sfo TITLE_ID is {sfo_tid!r}, not {game_pack.vita.title_id!r}')
+
+    summary = {
+        'vpk_sha256': vpk_sha,
+        'vpk_provenance_sha256': _sha256_bytes(vpk_rec_bytes),
+        'package_provenance_sha256': pkg_rec_sha,
+        'recover_provenance_sha256': (build_info.get('provenance') or {}).get('recover'),
+        'radical_sources': vpk_sources,
+        'pack_name': game_pack.name,
+        'pack_digest': game_pack.digest,
+        'game_build': build_name,
+        'title_id': game_pack.vita.title_id,
+    }
+    return vpk_bytes, summary
+
+
+def _load_api():
+    return json.loads(API_JSON.read_text(encoding='utf-8'))
+
+
+def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_versions, out_base_dir,
+                    radical_root=REPO, texture_pack_rel=None, version='dev',
+                    require_current_radical=True, layout='app0', env=None):
+    """Verifies `vpk_path` and exports the generic Vita web-builder base into `out_base_dir`.
+
+    Writes:
+      eboot.bin
+      param.sfo
+      il2cpp_data/...
+      typetrees/<ver>.bin (for each ver in schema_versions)
+      radical-game.txt (self-contained app0:/ config)
+      version.txt
+      base-manifest.json (versioned descriptor with {path, size, sha256} for every file above)
+
+    Returns the base-manifest dict.
+    """
+    try:
+        game_pack = pack_mod.load(str(pack_path), env=env)
+    except pack_mod.PackError as exc:
+        raise ExportError(f'invalid game pack {pack_path}: {exc}') from None
+
+    vpk_bytes, prov = verify_vpk_provenance(
+        vpk_path, game_pack, build_name, radical_root=radical_root, require_current_radical=require_current_radical
+    )
+    cfg_bytes = make_packaged_game_txt(game_pack, layout=layout, texture_pack_rel=texture_pack_rel)
+
+    schemas_root = Path(schemas_dir)
+    schema_blobs = []
+    for ver in schema_versions:
+        name = ver if ver.endswith('.bin') else f'{ver}.bin'
+        if not SCHEMA_NAME_RE.fullmatch(name):
+            raise ExportError(f'invalid schema name {ver!r}')
+        schema_blobs.append((f'typetrees/{name}', _read_regular_bytes(schemas_root / name)))
+
+    base = Path(out_base_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    exported = []
+
+    def write_entry(rel_path, data):
+        dst = base / rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
+        exported.append({'path': rel_path, 'size': len(data), 'sha256': _sha256_bytes(data)})
+
+    with zipfile.ZipFile(io.BytesIO(vpk_bytes), 'r') as zf:
+        write_entry('eboot.bin', zf.read('eboot.bin'))
+        write_entry('param.sfo', zf.read('sce_sys/param.sfo'))
+        for info in sorted(zf.infolist(), key=lambda x: x.filename):
+            if info.is_dir() or not info.filename.startswith('il2cpp_data/'):
+                continue
+            if '..' in info.filename.split('/') or not REL_PATH_RE.fullmatch(info.filename):
+                raise ExportError(f'{vpk_path}: unsafe member path {info.filename!r}')
+            write_entry(info.filename, zf.read(info.filename))
+
+    for rel_path, blob in schema_blobs:
+        write_entry(rel_path, blob)
+
+    write_entry('radical-game.txt', cfg_bytes)
+    write_entry('version.txt', (str(version).strip() + '\n').encode('utf-8'))
+
+    api = _load_api()
+    manifest = {
+        'format': BASE_MANIFEST_FORMAT,
+        'api': {k: api[k] for k in ('pipeline', 'vita_target', 'texture_pack', 'web_builder') if k in api},
+        'layout': layout,
+        'title_id': game_pack.vita.title_id,
+        'title': game_pack.vita.title,
+        'platform': game_pack.vita.platform,
+        'build': build_name,
+        'provenance': prov,
+        'files': exported,
+    }
+    (base / 'base-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    return manifest
