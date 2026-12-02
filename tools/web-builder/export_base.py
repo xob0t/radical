@@ -46,6 +46,7 @@ vita_mod = _load_private_module('_radical_web_recovered_vita', RECOVERED_TOOLS /
 
 API_JSON = REPO / 'tools' / 'api.json'
 BASE_MANIFEST_FORMAT = 1
+AOT_BACKENDS = frozenset(('il2cpp', 'dn2cpp'))
 REL_PATH_RE = re.compile(r'^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$')
 SCHEMA_NAME_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
 SFO_MAGIC = b'\x00PSF'
@@ -330,13 +331,31 @@ def verify_vpk_provenance(vpk_path, game_pack, build_name, radical_root=REPO, re
     if (build_info.get('vita') or {}).get('title_id') != game_pack.vita.title_id:
         raise ExportError(f'{bi_path}: vita.title_id does not match {game_pack.vita.title_id!r}')
 
-    # Verify param.sfo inside the verified VPK bytes matches title_id
+    vpk_backend = vpk_rec.get('backend') or 'il2cpp'
+    pkg_backend = pkg_rec.get('backend') or 'il2cpp'
+    bi_backend = build_info.get('backend') or 'il2cpp'
+    for src_name, val in (('vpk provenance', vpk_backend), ('package provenance', pkg_backend), ('build-info.json', bi_backend)):
+        if val not in AOT_BACKENDS:
+            raise ExportError(f'{src_name}: unsupported AOT backend {val!r}')
+    if len({vpk_backend, pkg_backend, bi_backend}) != 1:
+        raise ExportError(
+            f'AOT backend mismatch across provenance records '
+            f'(vpk={vpk_backend!r}, package={pkg_backend!r}, build-info={bi_backend!r})'
+        )
+    aot_backend = vpk_backend
+
+    # Verify param.sfo inside the verified VPK bytes matches title_id and backend layout
     try:
         with zipfile.ZipFile(io.BytesIO(vpk_bytes), 'r') as zf:
             names = set(zf.namelist())
-            for req in ('eboot.bin', 'sce_sys/param.sfo', 'il2cpp_data/Metadata/global-metadata.dat'):
+            required_members = ['eboot.bin', 'sce_sys/param.sfo']
+            if aot_backend == 'il2cpp':
+                required_members.append('il2cpp_data/Metadata/global-metadata.dat')
+            for req in required_members:
                 if req not in names:
                     raise ExportError(f'{vpk}: missing required VPK member {req}')
+            if aot_backend == 'dn2cpp' and any(n.startswith('il2cpp_data/') for n in names):
+                raise ExportError(f'{vpk}: dn2cpp VPK must not contain Unity il2cpp_data/ members')
             sfo_tid = read_sfo_title_id(zf.read('sce_sys/param.sfo'))
     except zipfile.BadZipFile as exc:
         raise ExportError(f'{vpk}: not a valid VPK zip ({exc})') from None
@@ -344,6 +363,7 @@ def verify_vpk_provenance(vpk_path, game_pack, build_name, radical_root=REPO, re
         raise ExportError(f'{vpk}: sce_sys/param.sfo TITLE_ID is {sfo_tid!r}, not {game_pack.vita.title_id!r}')
 
     summary = {
+        'aot_backend': aot_backend,
         'vpk_sha256': vpk_sha,
         'vpk_provenance_sha256': _sha256_bytes(vpk_rec_bytes),
         'package_provenance_sha256': pkg_rec_sha,
@@ -425,6 +445,7 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
     manifest = {
         'format': BASE_MANIFEST_FORMAT,
         'api': {k: api[k] for k in ('pipeline', 'vita_target', 'texture_pack', 'web_builder') if k in api},
+        'aot_backend': prov['aot_backend'],
         'layout': layout,
         'title_id': game_pack.vita.title_id,
         'title': game_pack.vita.title,

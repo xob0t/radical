@@ -55,9 +55,10 @@ class WebBuilderEngineTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _make_synthetic_pack_and_vpk(self, title_id='TEST00001', sfo_title_id=None, build_name='Build 1'):
+    def _make_synthetic_pack_and_vpk(self, title_id='TEST00001', sfo_title_id=None, build_name='Build 1',
+                                     backend='il2cpp', include_il2cpp_data=None, vpk_backend_override=None):
         pack_dir = self.tmp / 'pack'
-        pack_dir.mkdir()
+        pack_dir.mkdir(exist_ok=True)
         gp = {
             'format': 1,
             'name': 'synth',
@@ -78,9 +79,10 @@ class WebBuilderEngineTests(unittest.TestCase):
         (pack_dir / 'game-pack.json').write_text(json.dumps(gp), encoding='utf-8')
         loaded = pack_mod.load(str(pack_dir))
 
-        pkg_dir = self.tmp / 'work' / 'recovered-build' / 'armv7'
+        pkg_name = 'armv7-dn2cpp' if backend == 'dn2cpp' else 'armv7'
+        pkg_dir = self.tmp / 'work' / 'recovered-build' / pkg_name
         vpk_dir = pkg_dir / 'vpk'
-        vpk_dir.mkdir(parents=True)
+        vpk_dir.mkdir(parents=True, exist_ok=True)
 
         bi = {
             'pack': loaded.name,
@@ -88,6 +90,7 @@ class WebBuilderEngineTests(unittest.TestCase):
             'game_build': build_name,
             'arch': 'armv7',
             'config': 'Release',
+            'backend': backend,
             'vita': {'title_id': title_id, 'title': 'Synthetic Game', 'platform': 'WindowsPlayer'},
             'provenance': {'recover': 'c' * 64},
         }
@@ -99,6 +102,7 @@ class WebBuilderEngineTests(unittest.TestCase):
             'stage': 'package',
             'arch': 'armv7',
             'config': 'Release',
+            'backend': backend,
             'pack': {'name': loaded.name, 'digest': loaded.digest},
             'outputs': {'build-info.json': _sha(bi_bytes)},
         }
@@ -107,11 +111,13 @@ class WebBuilderEngineTests(unittest.TestCase):
 
         vpk_path = vpk_dir / 'radical_vita_game.vpk'
         sfo_bytes = _make_sfo([('TITLE_ID', sfo_title_id or title_id), ('TITLE', 'Synthetic Game')])
+        want_il2cpp_data = (backend == 'il2cpp') if include_il2cpp_data is None else include_il2cpp_data
         with zipfile.ZipFile(vpk_path, 'w') as zf:
             zf.writestr('eboot.bin', b'ELF-EBOOT')
             zf.writestr('sce_sys/param.sfo', sfo_bytes)
-            zf.writestr('il2cpp_data/Metadata/global-metadata.dat', b'META')
-            zf.writestr('il2cpp_data/Resources/mscorlib.dll-resources.dat', b'RES')
+            if want_il2cpp_data:
+                zf.writestr('il2cpp_data/Metadata/global-metadata.dat', b'META')
+                zf.writestr('il2cpp_data/Resources/mscorlib.dll-resources.dat', b'RES')
         vpk_sha = _sha(vpk_path.read_bytes())
 
         vpk_rec = {
@@ -119,6 +125,7 @@ class WebBuilderEngineTests(unittest.TestCase):
             'stage': 'vpk',
             'arch': 'armv7',
             'config': 'Release',
+            'backend': vpk_backend_override or backend,
             'pack': {'name': loaded.name, 'digest': loaded.digest},
             'after': _sha(pkg_rec_bytes),
             'toolchain': {'radical_sources': 'd' * 64},
@@ -128,7 +135,7 @@ class WebBuilderEngineTests(unittest.TestCase):
         (vpk_dir / 'provenance.json').write_text(json.dumps(vpk_rec), encoding='utf-8')
 
         schemas_dir = self.tmp / 'schemas'
-        schemas_dir.mkdir()
+        schemas_dir.mkdir(exist_ok=True)
         (schemas_dir / '6000.0.60f1.bin').write_bytes(b'SCHEMA60')
         (schemas_dir / '6000.0.51f1.bin').write_bytes(b'SCHEMA51')
         return pack_dir, loaded, vpk_path, schemas_dir
@@ -219,6 +226,43 @@ class WebBuilderEngineTests(unittest.TestCase):
                 self.tmp / 'out-sfo', require_current_radical=False,
             )
         self.assertIn('TITLE_ID', str(ctx.exception))
+
+    def test_export_web_base_dn2cpp_zero_unity(self):
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(backend='dn2cpp')
+        out_base = self.tmp / 'out-dn2cpp' / 'base'
+        manifest = export_base.export_web_base(
+            pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1', '6000.0.51f1'),
+            out_base, texture_pack_rel='texture-pack-f8/manifest.bin', version='v-dn2cpp',
+            require_current_radical=False,
+        )
+        self.assertEqual(manifest['aot_backend'], 'dn2cpp')
+        self.assertEqual(manifest['provenance']['aot_backend'], 'dn2cpp')
+        paths = [entry['path'] for entry in manifest['files']]
+        self.assertIn('eboot.bin', paths)
+        self.assertIn('param.sfo', paths)
+        self.assertFalse(any(p.startswith('il2cpp_data/') for p in paths))
+        self.assertFalse((out_base / 'il2cpp_data').exists())
+
+    def test_export_web_base_dn2cpp_rejects_il2cpp_data_and_backend_mismatch(self):
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(
+            backend='dn2cpp', include_il2cpp_data=True
+        )
+        with self.assertRaises(export_base.ExportError) as ctx:
+            export_base.export_web_base(
+                pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',),
+                self.tmp / 'out-bad-dn2cpp', require_current_radical=False,
+            )
+        self.assertIn('il2cpp_data', str(ctx.exception))
+
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(
+            backend='dn2cpp', vpk_backend_override='il2cpp'
+        )
+        with self.assertRaises(export_base.ExportError) as ctx:
+            export_base.export_web_base(
+                pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',),
+                self.tmp / 'out-mismatch', require_current_radical=False,
+            )
+        self.assertIn('backend mismatch', str(ctx.exception))
 
     def test_make_packaged_game_txt_rejects_unsafe_texture_pack_rel(self):
         _pack_dir, loaded, _vpk_path, _schemas_dir = self._make_synthetic_pack_and_vpk()
