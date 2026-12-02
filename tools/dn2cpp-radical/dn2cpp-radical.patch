@@ -1,0 +1,430 @@
+diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
+index e4dd0c8..0a602a0 100644
+--- a/runtime/core/dn2cpp_gc.cpp
++++ b/runtime/core/dn2cpp_gc.cpp
+@@ -22,8 +22,8 @@
+ #include <cerrno>   // File.Delete errno/ENOENT
+ #include <cstdlib>  // Environment.GetEnvironmentVariable getenv
+ #include <cstring>  // Type.Assembly identity name compare (dn2cpp_assembly_equals)
+-#ifdef _MSC_VER
+-#include <malloc.h> // _aligned_malloc/_aligned_realloc/_aligned_free (no std::aligned_alloc on MSVC)
++#if defined(_WIN32) || defined(__vita__)
++#include <malloc.h> // _aligned_malloc/_aligned_realloc/_aligned_free / memalign
+ #endif
+ #ifdef _WIN32
+ // GetLastError() for dn2cpp_pinvoke_capture_last_error. NOMINMAX / WIN32_LEAN_AND_MEAN
+@@ -1331,8 +1331,10 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
+     // equivalent (note the reversed (size, alignment) argument order), paired
+     // with _aligned_free/_aligned_realloc below rather than plain free/realloc
+     // (mixing the two allocator families corrupts the heap on Windows).
+-#if defined(_MSC_VER)
++#if defined(_WIN32)
+     void* p = _aligned_malloc(rounded, effAlign);
++#elif defined(__vita__)
++    void* p = ::memalign(effAlign, rounded);
+ #elif defined(__ANDROID__)
+     // Bionic's own aligned_alloc requires API 28+; posix_memalign is available
+     // from a much lower API and is freed with plain free() just like
+@@ -1355,7 +1357,7 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
+ // to a plain AlignedAlloc, matching realloc / .NET.
+ void* dn2cpp_native_aligned_realloc(void* ptr, size_t byteCount, size_t alignment)
+ {
+-#ifdef _MSC_VER
++#ifdef _WIN32
+     // _aligned_realloc does its own copy-and-free (and behaves like
+     // _aligned_malloc when ptr is null), so no manual copy is needed here —
+     // unlike the portable arm below, which has no such primitive to call.
+@@ -1393,7 +1395,7 @@ void* dn2cpp_native_aligned_realloc(void* ptr, size_t byteCount, size_t alignmen
+ 
+ void dn2cpp_native_aligned_free(void* ptr)
+ {
+-#ifdef _MSC_VER
++#ifdef _WIN32
+     _aligned_free(ptr); // _aligned_free(nullptr) is a no-op too
+ #else
+     // macOS/Linux release aligned_alloc memory with plain free; free(nullptr) is
+diff --git a/runtime/core/intrinsics/dn2cpp_system_decimal.cpp b/runtime/core/intrinsics/dn2cpp_system_decimal.cpp
+index 873abc8..236cc50 100644
+--- a/runtime/core/intrinsics/dn2cpp_system_decimal.cpp
++++ b/runtime/core/intrinsics/dn2cpp_system_decimal.cpp
+@@ -17,7 +17,7 @@
+ // bignum (`DecBig`). Every operator rounds half to even to fit 96 bits /
+ // 28-place scale, and an inexact quotient drops its trailing zeros.
+ 
+-#if !(defined(_MSC_VER) && !defined(__clang__))
++#if defined(__SIZEOF_INT128__)
+ typedef unsigned __int128 dec_u128;
+ #else
+ // Real MSVC (cl.exe) has no 128-bit integer type, not even as an extension
+diff --git a/runtime/core/intrinsics/dn2cpp_system_math.cpp b/runtime/core/intrinsics/dn2cpp_system_math.cpp
+index 7aca11e..4fc1bcf 100644
+--- a/runtime/core/intrinsics/dn2cpp_system_math.cpp
++++ b/runtime/core/intrinsics/dn2cpp_system_math.cpp
+@@ -79,7 +79,7 @@ int32_t dn2cpp_math_ilogb_f(float x)
+ // x64-only, so the <intrin.h> _umul128/_mul128 pair is always available (the
+ // same MSVC/clang split as dn2cpp_system_decimal.cpp's dec_u128).
+ 
+-#if !(defined(_MSC_VER) && !defined(__clang__))
++#if defined(__SIZEOF_INT128__)
+ 
+ // Math.BigMul(ulong a, ulong b, out ulong low): the unsigned high half.
+ uint64_t dn2cpp_math_bigmul_u64(uint64_t a, uint64_t b, uint64_t* low)
+@@ -98,7 +98,7 @@ int64_t dn2cpp_math_bigmul_i64(int64_t a, int64_t b, int64_t* low)
+     return (int64_t)(uint64_t)((unsigned __int128)p >> 64);
+ }
+ 
+-#else
++#elif defined(_MSC_VER) && !defined(__clang__)
+ 
+ uint64_t dn2cpp_math_bigmul_u64(uint64_t a, uint64_t b, uint64_t* low)
+ {
+@@ -114,6 +114,31 @@ int64_t dn2cpp_math_bigmul_i64(int64_t a, int64_t b, int64_t* low)
+     return hi;
+ }
+ 
++#else
++
++uint64_t dn2cpp_math_bigmul_u64(uint64_t a, uint64_t b, uint64_t* low)
++{
++    uint64_t a0 = (uint32_t)a, a1 = a >> 32;
++    uint64_t b0 = (uint32_t)b, b1 = b >> 32;
++    uint64_t p00 = a0 * b0;
++    uint64_t p01 = a0 * b1;
++    uint64_t p10 = a1 * b0;
++    uint64_t p11 = a1 * b1;
++    uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
++    *dn2cpp_null_check(low) = (p00 & 0xFFFFFFFFULL) | (mid << 32);
++    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
++}
++
++int64_t dn2cpp_math_bigmul_i64(int64_t a, int64_t b, int64_t* low)
++{
++    uint64_t ulow = 0;
++    uint64_t hi = dn2cpp_math_bigmul_u64((uint64_t)a, (uint64_t)b, &ulow);
++    if (a < 0) hi -= (uint64_t)b;
++    if (b < 0) hi -= (uint64_t)a;
++    *dn2cpp_null_check(low) = (int64_t)ulow;
++    return (int64_t)hi;
++}
++
+ #endif
+ 
+ // ---- Math/MathF.Round(value, digits, mode) ----
+diff --git a/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs b/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs
+index 2af3e1c..9d99db2 100644
+--- a/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs
++++ b/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs
+@@ -1486,6 +1486,20 @@ internal sealed partial class Compilation
+                 IsStatic = true,
+             };
+         }
++        if (fld is null && cls.FullName == "System.Decimal")
++        {
++            if (name == "flags") fld = cls.Fields.FirstOrDefault(f => f.Name == "_flags");
++            else if (name == "hi") fld = cls.Fields.FirstOrDefault(f => f.Name == "_hi32");
++            else if (name == "ulomidLE") fld = cls.Fields.FirstOrDefault(f => f.Name == "_lo64");
++            else if (name is "lo" or "mid")
++                fld = new FieldInfo
++                {
++                    DeclaringClass = cls,
++                    Name = name == "lo" ? "_mono_lo32" : "_mono_mid32",
++                    Type = TypeDesc.MakePrimitive(PrimitiveTypeCode.Int32),
++                    IsStatic = false,
++                };
++        }
+         if (fld is null)
+             throw new NotSupportedException(
+                 $"field '{name}' not found on {cls.FullName} "
+diff --git a/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs b/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
+index 29c54f0..49df120 100644
+--- a/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
++++ b/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
+@@ -1687,6 +1687,7 @@ internal static partial class CoreIntrinsics
+         // CppTypes.KindOf special: the C++ type string is what the arms agree
+         // on; the stack kind is arm-divergent (see there).
+         ["System.RuntimeTypeHandle"] = "const Dn2CppTypeInfo*",
++        ["System.RuntimeFieldHandle"] = "const void*",
+         ["System.TypedReference"] = "Dn2CppTypedReference",
+         // The degraded stack-trace objects and the Parallel.For/ForEach result
+         // struct referenced without their defining IL (a signature naming them
+diff --git a/src/Dn2Cpp.Transpiler/CppEmitter.cs b/src/Dn2Cpp.Transpiler/CppEmitter.cs
+index 2aab79c..b0418ec 100644
+--- a/src/Dn2Cpp.Transpiler/CppEmitter.cs
++++ b/src/Dn2Cpp.Transpiler/CppEmitter.cs
+@@ -3564,6 +3564,21 @@ internal sealed partial class CppEmitter
+     /// epilogue references type-infos only for types that are really there.</summary>
+     internal bool IsEmitted(ClassInfo cls) => _emit.Contains(cls);
+ 
++    /// <summary>Whether <paramref name="cls"/> has a complete C++ struct definition emitted.</summary>
++    internal bool HasEmittedStruct(ClassInfo cls)
++    {
++        var carrier = (ClassInfo.ShareStructLayout && cls.SharedOwner is not null) ? cls.SharedOwner : cls;
++        return _emit.Contains(carrier) && !carrier.IsEnum && !carrier.IsInterface
++            && carrier.IntrinsicCppName is null && CoreIntrinsics.SpecialTypeCppName(carrier.FullName) is null;
++    }
++
++    /// <summary>Whether <paramref name="cls"/> has its own C++ instance fields emitted.</summary>
++    internal bool HasEmittedLayout(ClassInfo cls)
++    {
++        var carrier = (ClassInfo.ShareStructLayout && cls.SharedOwner is not null) ? cls.SharedOwner : cls;
++        return HasEmittedStruct(cls) && !IsOpaque(carrier) && !carrier.IsDelegate;
++    }
++
+     /// <summary>The noted SZArray element types, keyed by the mangle that names
+     /// their emitted <c>ti_arr_&lt;key&gt;</c> symbol — exposed so a backend
+     /// epilogue can register the precise array type-infos of this compilation.</summary>
+@@ -5957,9 +5972,9 @@ internal sealed partial class CppEmitter
+ 
+     // This pointer spelling is a value payload, not a managed object reference.
+     private static bool IsRuntimeTypeHandleValue(TypeDesc type) =>
+-        type is { Kind: TypeKind.Class, Class: { FullName: "System.RuntimeTypeHandle",
++        type is { Kind: TypeKind.Class, Class: { FullName: "System.RuntimeTypeHandle" or "System.RuntimeFieldHandle",
+             Module.AssemblyName: "System.Private.CoreLib" } }
+-        or { Kind: TypeKind.External, ExternalName: "System.RuntimeTypeHandle" };
++        or { Kind: TypeKind.External, ExternalName: "System.RuntimeTypeHandle" or "System.RuntimeFieldHandle" };
+ 
+     /// <summary>Emits (once per distinct C++ ABI shape) the signature-deduplicated
+     /// invoker thunk for a reachable method and returns its name. The thunk
+@@ -9117,6 +9132,8 @@ internal sealed partial class CppEmitter
+             return ise;
+         // These runtime representations are sized only for the cache's gap walk;
+         // ordinary explicit-layout support retains its existing field policy.
++        if (ct is "Dn2CppGCHandle" or "Dn2CppDependentHandle")
++            return (ptr, ptr);
+         if (taskCache)
+         {
+             switch (ct)
+diff --git a/src/Dn2Cpp.Transpiler/CppTypes.cs b/src/Dn2Cpp.Transpiler/CppTypes.cs
+index fc9798b..0881a71 100644
+--- a/src/Dn2Cpp.Transpiler/CppTypes.cs
++++ b/src/Dn2Cpp.Transpiler/CppTypes.cs
+@@ -106,6 +106,7 @@ internal static class CppTypes
+         // mapping is scoped to the unresolved-TypeRef form.
+         "System.Object" => "Dn2CppObject*",
+         "System.Type" => "Dn2CppType*",
++        "System.OrdinalCaseSensitiveComparer" => "Dn2CppObject*",
+         // The runtime-raised exception types referenced without the CoreLib
+         // IL (typed catch locals, throw temps): the same managed object
+         // reference — their shared runtime handles carry the type identity.
+@@ -870,6 +871,7 @@ internal static class CppTypes
+         // the two Of arms agree, whereas the stack kind is arm-divergent (a loaded
+         // Class-kind RuntimeTypeHandle is IsValueType -> Struct above).
+         TypeKind.External when t.ExternalName == "System.RuntimeTypeHandle" => StackKind.Ptr,
++        TypeKind.External when t.ExternalName == "System.RuntimeFieldHandle" => StackKind.Ptr,
+         TypeKind.External when t.ExternalName == "System.TypedReference" => StackKind.Struct,
+         // ParallelLoopResult lives in the optional Parallel facade, so a CoreLib-only
+         // transpile sees an External TypeRef. Its special C++ mapping is still a by-value
+diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.cs
+index 64c10d0..1746366 100644
+--- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.cs
++++ b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.cs
+@@ -15,6 +15,8 @@ internal sealed partial class MethodCompiler
+     {
+         if (TryEmitIntrinsic(declType, name, sig))
+             return;
++        if (TryEmitMonoCompatIntrinsic(declType, name, sig))
++            return;
+         throw new NotSupportedException(
+             $"{Method.DeclaringClass.FullName}.{Method.Name}: call to "
+             + (adoptedFrom is not { } af
+@@ -32,6 +34,99 @@ internal sealed partial class MethodCompiler
+     /// above. A miss is against an OVERLOAD, never a method — these intercepts are routed
+     /// by name and matched on the signature — so a message naming only the method would
+     /// read as a claim about a method dn2cpp DOES map.</summary>
++    private bool TryEmitMonoCompatIntrinsic(string declType, string name, MethodSignature<TypeDesc> sig)
++    {
++        int argc = sig.ParameterTypes.Length;
++        bool isInst = sig.Header.IsInstance;
++
++        if (declType == "System.Threading.Thread" && name == "get_CurrentCulture" && argc == 0)
++        {
++            if (isInst) Pop();
++            Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*", "dn2cpp_culture_current()");
++            return true;
++        }
++        if (declType == "System.Threading.Thread" && name == "set_CurrentCulture" && argc == 1)
++        {
++            var c = Pop();
++            if (isInst) Pop();
++            Emit($"dn2cpp_culture_set_current((const Dn2CppNumberFormatInfo*)({c.Expr}));");
++            return true;
++        }
++        if (declType == "System.Threading.Thread" && name == "get_CurrentUICulture" && argc == 0)
++        {
++            if (isInst) Pop();
++            Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*", "dn2cpp_culture_current_ui()");
++            return true;
++        }
++        if (declType == "System.Threading.Thread" && name == "set_CurrentUICulture" && argc == 1)
++        {
++            var c = Pop();
++            if (isInst) Pop();
++            Emit($"dn2cpp_culture_set_current_ui((const Dn2CppNumberFormatInfo*)({c.Expr}));");
++            return true;
++        }
++        if (declType == "System.Random" && name == "GenerateSeed" && argc == 0)
++        {
++            if (isInst) Pop();
++            Push(StackKind.I4, "int32_t",
++                "(int32_t)(std::chrono::steady_clock::now().time_since_epoch().count() ^ 0x5bd1e995)");
++            return true;
++        }
++        if (declType == "System.Exception" && name == "Init" && argc == 0)
++        {
++            if (isInst) Pop();
++            return true;
++        }
++        if (declType == "System.SpanHelpers" && name == "SequenceEqual" && argc == 3)
++        {
++            var len = Pop();
++            var second = Pop();
++            var first = Pop();
++            Push(StackKind.I4, "int32_t",
++                $"(std::memcmp((const void*)({first.Expr}), (const void*)({second.Expr}), (size_t)({len.Expr})) == 0 ? 1 : 0)");
++            return true;
++        }
++        if (declType == "System.Number" && name == "FormatInt32" && argc == 3)
++        {
++            var prov = Pop();
++            var fmt = Pop();
++            var val = Pop();
++            string tmpFmt = NewTemp("Dn2CppString*");
++            Emit($"{tmpFmt} = ({fmt.Expr}.f__length > 0 && {fmt.Expr}.f__reference != nullptr) ? dn2cpp_string_from_chars((const char16_t*){fmt.Expr}.f__reference, {fmt.Expr}.f__length) : nullptr;");
++            Push(StackKind.Ref, "Dn2CppString*",
++                $"dn2cpp_format_int_c((int32_t)({val.Expr}), 4, {tmpFmt}, (const Dn2CppNumberFormatInfo*)({prov.Expr}))");
++            return true;
++        }
++        if (declType == "System.Globalization.CompareInfo" && name == "IndexOfOrdinal" && argc == 5)
++        {
++            var ignoreCase = Pop();
++            var count = Pop();
++            var startIndex = Pop();
++            var value = Pop();
++            var source = Pop();
++            if (isInst) Pop();
++            string res = NewTemp("int32_t");
++            Emit($"{res} = ([](Dn2CppString* _src, Dn2CppString* _val, int32_t _st, int32_t _cnt, int32_t _ic) -> int32_t {{ " +
++                 "if (!_src || !_val) return -1; " +
++                 "if (_val->length == 0) return _st; " +
++                 "if (_st < 0 || _cnt < 0 || _st + _cnt > _src->length || _val->length > _cnt) return -1; " +
++                 "int32_t _lim = _st + _cnt - _val->length; " +
++                 "for (int32_t _i = _st; _i <= _lim; ++_i) { " +
++                 "  bool _m = true; " +
++                 "  for (int32_t _j = 0; _j < _val->length; ++_j) { " +
++                 "    char16_t _a = _src->chars[_i + _j], _b = _val->chars[_j]; " +
++                 "    if (_ic) { if (_a >= u'A' && _a <= u'Z') _a = (char16_t)(_a + 32); if (_b >= u'A' && _b <= u'Z') _b = (char16_t)(_b + 32); } " +
++                 "    if (_a != _b) { _m = false; break; } " +
++                 "  } " +
++                 "  if (_m) return _i; " +
++                 "} return -1; " +
++                 $"}})((Dn2CppString*)({source.Expr}), (Dn2CppString*)({value.Expr}), (int32_t)({startIndex.Expr}), (int32_t)({count.Expr}), (int32_t)({ignoreCase.Expr}));");
++            Push(StackKind.I4, "int32_t", res);
++            return true;
++        }
++        return false;
++    }
++
+     private static string SigArgs(MethodSignature<TypeDesc> sig) =>
+         "(" + string.Join(", ", sig.ParameterTypes.Select(p => p.ToString())) + ")";
+ 
+diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.GenericIntrinsic.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.GenericIntrinsic.cs
+index 646af68..1fbe0fa 100644
+--- a/src/Dn2Cpp.Transpiler/MethodCompiler.GenericIntrinsic.cs
++++ b/src/Dn2Cpp.Transpiler/MethodCompiler.GenericIntrinsic.cs
+@@ -1615,6 +1615,50 @@ internal sealed partial class MethodCompiler
+             return;
+         }
+ 
++        if (declType == "System.Array" && name == "IndexOfImpl" && methodArgs.Length == 1)
++        {
++            var t = methodArgs[0];
++            var count = Pop();
++            var startIndex = Pop();
++            var value = Pop();
++            var arr = Pop();
++            string res = NewTemp("int32_t");
++            string idx = NewTemp("int32_t");
++            string end = NewTemp("int32_t");
++            string ct = CppTypes.Of(t);
++            string storage = CppTypes.StorageOf(t);
++            string dataExpr = RepOf(t) switch
++            {
++                ArrRep.I4 => $"((Dn2CppArrayI4*)({arr.Expr}))->data",
++                ArrRep.Ref => $"((Dn2CppArrayRef*)({arr.Expr}))->data",
++                _ => $"(({storage}*)((Dn2CppArrayN*)({arr.Expr}))->data)",
++            };
++            string lenExpr = $"((Dn2CppArray*)({arr.Expr}))->length";
++            string elemRead = RepOf(t) == ArrRep.Ref
++                ? $"(({ct}){dataExpr}[{idx}])"
++                : $"(({ct}){dataExpr}[{idx}])";
++            string cmpExpr;
++            if (t.IsString)
++                cmpExpr = $"dn2cpp_str_equals((Dn2CppString*){elemRead}, (Dn2CppString*)({value.Expr}))";
++            else if (RepOf(t) == ArrRep.Ref)
++                cmpExpr = $"dn2cpp_object_equals((Dn2CppObject*){elemRead}, (Dn2CppObject*)({value.Expr}))";
++            else if (t.Kind == TypeKind.Primitive || (t.Kind == TypeKind.Class && t.Class is { IsEnum: true }))
++                cmpExpr = $"({elemRead} == ({ct})({value.Expr}))";
++            else
++                cmpExpr = $"(std::memcmp(&{dataExpr}[{idx}], &{value.Expr}, sizeof({storage})) == 0)";
++
++            Emit($"{res} = -1;");
++            Emit($"if ({arr.Expr} != nullptr) {{");
++            Emit($"    {end} = (int32_t)({startIndex.Expr}) + (int32_t)({count.Expr});");
++            Emit($"    if ({end} > {lenExpr}) {end} = {lenExpr};");
++            Emit($"    for ({idx} = (int32_t)({startIndex.Expr}); {idx} < {end}; ++{idx}) {{");
++            Emit($"        if ({cmpExpr}) {{ {res} = {idx}; break; }}");
++            Emit("    }");
++            Emit("}");
++            Push(StackKind.I4, "int32_t", res);
++            return;
++        }
++
+         // Array.Sort<T> / Array.Sort<TKey,TValue> / Array.Reverse<T> / Array.BinarySearch<T>
+         // — every generic overload. The real bodies route through ArraySortHelper<T>.Default
+         // (CreateInstanceForAnotherGenericParameter: a runtime type-loader operation with no
+diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
+index ff096f1..d472733 100644
+--- a/src/Dn2Cpp.Transpiler/MethodCompiler.cs
++++ b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
+@@ -3287,6 +3287,27 @@ internal sealed partial class MethodCompiler : IEvalStack
+                     Push(StackKind.Ref, ect, ExceptionFieldLValue(fld, exObj));
+                     break;
+                 }
++                if (cls.FullName == "System.Decimal")
++                {
++                    var decObj = Pop();
++                    string decVal = decObj.Kind == StackKind.Ptr
++                        ? $"(*(Dn2CppDecimal*)({decObj.Expr}))"
++                        : decObj.Kind == StackKind.Ref
++                            ? $"(*dn2cpp_boxed<Dn2CppDecimal>((Dn2CppObject*)({decObj.Expr})))"
++                            : decObj.Expr;
++                    if (fld.Name == "_flags") Push(StackKind.I4, "int32_t", $"({decVal})._flags");
++                    else if (fld.Name == "_hi32") Push(StackKind.I4, "int32_t", $"(int32_t)(({decVal})._hi32)");
++                    else if (fld.Name == "_mono_lo32") Push(StackKind.I4, "int32_t", $"(int32_t)(uint32_t)(({decVal})._lo64)");
++                    else if (fld.Name == "_mono_mid32") Push(StackKind.I4, "int32_t", $"(int32_t)(uint32_t)((({decVal})._lo64) >> 32)");
++                    else Push(StackKind.I8, "int64_t", $"(int64_t)(({decVal})._lo64)");
++                    break;
++                }
++                if (cls.FullName == "System.String" && fld.Name == "_firstChar" && !fld.IsStatic)
++                {
++                    var strObj = Pop();
++                    Push(StackKind.I4, "int32_t", $"(int32_t)((char16_t)dn2cpp_null_check({Cast(strObj, "Dn2CppString*")})->chars[0])");
++                    break;
++                }
+                 NoteFieldOwnerLayout(cls);
+                 var obj = Pop();
+                 // A shared-layout member is declared with the owner's erased
+@@ -3318,6 +3339,13 @@ internal sealed partial class MethodCompiler : IEvalStack
+             {
+                 var (cls, fld) = ResolveField(insn.Token, op);
+                 if (TryTaskSchedulerIdStorage(fld, op)) break;
++                if (cls.FullName == "System.String" && fld.Name == "_firstChar" && !fld.IsStatic)
++                {
++                    var strVal = Pop();
++                    var strObj = Pop();
++                    Emit($"((char16_t*)dn2cpp_null_check({Cast(strObj, "Dn2CppString*")})->chars)[0] = {Cast(strVal, "char16_t")};");
++                    break;
++                }
+                 if (IsExceptionBaseField(cls))
+                 {
+                     var exVal = Pop();

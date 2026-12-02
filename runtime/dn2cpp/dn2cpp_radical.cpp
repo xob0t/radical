@@ -1,0 +1,1050 @@
+// Radical <-> dn2cpp C ABI Bridge implementation (MIT License).
+// Exports every symbol in runtime/scripting/il2cpp_api.h (RADICAL_IL2CPP_FUNCTIONS)
+// backed by dn2cpp's runtime, Boehm GC, and RadicalBackend metadata tables.
+#include "dn2cpp_radical.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifdef DN2CPP_USE_BOEHM_GC
+#include <gc.h>
+#endif
+
+// Concrete opaque structs exposed through il2cpp_api.h.
+struct Il2CppDomain {
+    const char* name;
+};
+
+struct Il2CppImage {
+    const RadicalAssemblyDesc* desc;
+    std::vector<Il2CppClass*> classes;
+};
+
+struct Il2CppAssembly {
+    Il2CppImage* image;
+    const char* name;
+};
+
+struct Il2CppType {
+    const RadicalTypeDesc* desc;
+    Il2CppClass* klass;
+};
+
+struct FieldInfo {
+    const RadicalFieldDesc* desc;
+    Il2CppClass* parent;
+    Il2CppType* type;
+};
+
+struct MethodInfo {
+    const RadicalMethodDesc* desc;
+    Il2CppClass* klass;
+    Il2CppType* return_type;
+    std::vector<Il2CppType*> param_types;
+};
+
+struct Il2CppClass {
+    const RadicalClassDesc* desc;
+    const Dn2CppTypeInfo* ti;
+    Il2CppImage* image;
+    Il2CppClass* parent;
+    Il2CppClass* declaring_type;
+    Il2CppClass* element_class;
+    Il2CppType* byval_arg;
+    Il2CppType* enum_basetype;
+    std::vector<FieldInfo> fields;
+    std::vector<MethodInfo> methods;
+    // Dynamic class fields (when desc == nullptr).
+    std::string dyn_ns;
+    std::string dyn_name;
+    std::string dyn_full_name;
+    int32_t dyn_array_elem_size = 0;
+    uint8_t dyn_rank = 0;
+    RadicalTypeDesc dyn_type_desc{};
+};
+
+struct Il2CppThread {
+    bool attached;
+};
+
+namespace {
+
+Il2CppDomain g_domain{"RadicalDn2Cpp"};
+const RadicalModuleRegistration* g_reg = nullptr;
+bool g_initialized = false;
+
+std::vector<Il2CppAssembly*> g_assemblies;
+std::vector<Il2CppImage*> g_images;
+std::unordered_map<const Dn2CppTypeInfo*, Il2CppClass*> g_ti_to_class;
+std::unordered_map<std::string, Il2CppClass*> g_name_to_class;
+std::unordered_map<const RadicalTypeDesc*, Il2CppType*> g_td_to_type;
+std::vector<Il2CppClass*> g_owned_classes;
+std::vector<Il2CppType*> g_owned_types;
+
+struct ArrayKey {
+    Il2CppClass* elem;
+    uint32_t rank;
+    bool operator==(const ArrayKey& o) const { return elem == o.elem && rank == o.rank; }
+};
+struct ArrayKeyHash {
+    size_t operator()(const ArrayKey& k) const {
+        return std::hash<void*>()(k.elem) ^ (static_cast<size_t>(k.rank) * 2654435761u);
+    }
+};
+std::mutex g_array_mu;
+std::unordered_map<ArrayKey, Il2CppClass*, ArrayKeyHash> g_array_classes;
+
+std::mutex g_icall_mu;
+std::unordered_map<std::string, Il2CppMethodPointer> g_icalls;
+
+Il2CppLogCallback g_log_cb = nullptr;
+Il2CppSetFindPlugInCallback g_plugin_cb = nullptr;
+std::string g_data_dir;
+std::string g_config_dir;
+std::string g_config_exe;
+int64_t g_max_time_slice_ns = 3000000;
+thread_local Il2CppThread g_tls_thread{false};
+
+std::string utf16_to_utf8(const char16_t* s, int32_t len) {
+    std::string out;
+    if (!s || len <= 0) return out;
+    out.reserve(static_cast<size_t>(len));
+    for (int32_t i = 0; i < len; ++i) {
+        uint32_t cp = static_cast<uint16_t>(s[i]);
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len) {
+            uint32_t lo = static_cast<uint16_t>(s[i + 1]);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                ++i;
+            }
+        }
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
+std::vector<char16_t> utf8_to_utf16(const char* utf8, size_t len) {
+    std::vector<char16_t> out;
+    if (!utf8 || len == 0) return out;
+    out.reserve(len);
+    const auto* p = reinterpret_cast<const uint8_t*>(utf8);
+    size_t i = 0;
+    while (i < len) {
+        uint32_t cp = 0;
+        uint8_t c = p[i];
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
+            cp = ((c & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
+            cp = ((c & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
+            cp = ((c & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) | ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+            i += 4;
+        } else {
+            cp = 0xFFFD;
+            i += 1;
+        }
+        if (cp <= 0xFFFF) {
+            out.push_back(static_cast<char16_t>(cp));
+        } else {
+            cp -= 0x10000;
+            out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+        }
+    }
+    return out;
+}
+
+static void split_ns_and_name(const std::string& full, std::string& out_ns, std::string& out_name) {
+    // Nested types use '/' (e.g. "UnityEngine.Outer/Inner"): only split '.' before the first '/'.
+    size_t slash = full.find('/');
+    size_t search_end = (slash == std::string::npos) ? full.size() : slash;
+    size_t dot = full.rfind('.', search_end == 0 ? 0 : search_end - 1);
+    if (dot != std::string::npos && dot < search_end) {
+        out_ns = full.substr(0, dot);
+        out_name = full.substr(dot + 1);
+    } else {
+        out_ns.clear();
+        out_name = full;
+    }
+}
+
+Il2CppClass* class_from_full_name(const std::string& raw_name) {
+    if (raw_name.empty()) return nullptr;
+    std::string full = raw_name;
+    if (!full.empty() && full.back() == '&') full.pop_back();
+    auto it = g_name_to_class.find(full);
+    if (it != g_name_to_class.end()) return it->second;
+
+    auto* k = new Il2CppClass{};
+    k->dyn_full_name = full;
+    g_owned_classes.push_back(k);
+    g_name_to_class[full] = k;
+
+    // Handle SZArray ("T[]"), MDArray ("T[,]"), and Pointer ("T*").
+    if (full.size() >= 2 && full.compare(full.size() - 2, 2, "[]") == 0) {
+        k->element_class = class_from_full_name(full.substr(0, full.size() - 2));
+        k->dyn_rank = 1;
+        k->dyn_type_desc.type_enum = 0x1d;
+        split_ns_and_name(full, k->dyn_ns, k->dyn_name);
+    } else if (!full.empty() && full.back() == ']' && full.find('[') != std::string::npos) {
+        size_t lb = full.rfind('[');
+        uint8_t rank = 1;
+        for (size_t i = lb + 1; i + 1 < full.size(); ++i) {
+            if (full[i] == ',') ++rank;
+        }
+        k->element_class = class_from_full_name(full.substr(0, lb));
+        k->dyn_rank = rank;
+        k->dyn_type_desc.type_enum = 0x14;
+        split_ns_and_name(full, k->dyn_ns, k->dyn_name);
+    } else if (!full.empty() && full.back() == '*') {
+        k->element_class = class_from_full_name(full.substr(0, full.size() - 1));
+        k->dyn_type_desc.type_enum = 0x0f;
+        split_ns_and_name(full, k->dyn_ns, k->dyn_name);
+    } else {
+        size_t slash = full.rfind('/');
+        if (slash != std::string::npos) {
+            k->declaring_type = class_from_full_name(full.substr(0, slash));
+            k->dyn_ns.clear();
+            k->dyn_name = full.substr(slash + 1);
+        } else {
+            split_ns_and_name(full, k->dyn_ns, k->dyn_name);
+        }
+        k->dyn_type_desc.type_enum = 0x12;
+    }
+
+    k->dyn_type_desc.full_name = k->dyn_full_name.c_str();
+    k->dyn_type_desc.byref = false;
+    auto* ty = new Il2CppType{&k->dyn_type_desc, k};
+    k->byval_arg = ty;
+    g_owned_types.push_back(ty);
+    return k;
+}
+
+Il2CppClass* class_from_ti(const Dn2CppTypeInfo* ti) {
+    if (!ti) return nullptr;
+    auto it = g_ti_to_class.find(ti);
+    if (it != g_ti_to_class.end()) return it->second;
+    // Synthesize a lightweight wrapper for runtime-intrinsic Dn2CppTypeInfo (e.g. primitives/arrays).
+    auto* k = new Il2CppClass{};
+    k->ti = ti;
+    k->dyn_full_name = ti->name ? ti->name : "";
+    for (char& ch : k->dyn_full_name) {
+        if (ch == '+') ch = '/';
+    }
+    size_t slash = k->dyn_full_name.rfind('/');
+    if (slash != std::string::npos) {
+        k->declaring_type = class_from_full_name(k->dyn_full_name.substr(0, slash));
+        k->dyn_ns.clear();
+        k->dyn_name = k->dyn_full_name.substr(slash + 1);
+    } else {
+        split_ns_and_name(k->dyn_full_name, k->dyn_ns, k->dyn_name);
+    }
+    k->dyn_rank = static_cast<uint8_t>(ti->arrayRank);
+    k->dyn_type_desc.ti = ti;
+    k->dyn_type_desc.full_name = k->dyn_full_name.c_str();
+    k->dyn_type_desc.byref = false;
+    if (ti == &dn2cpp_void_type) k->dyn_type_desc.type_enum = 0x01;
+    else if (ti == &dn2cpp_bool_type) k->dyn_type_desc.type_enum = 0x02;
+    else if (ti == &dn2cpp_char_type) k->dyn_type_desc.type_enum = 0x03;
+    else if (ti == &dn2cpp_sbyte_type) k->dyn_type_desc.type_enum = 0x04;
+    else if (ti == &dn2cpp_byte_type) k->dyn_type_desc.type_enum = 0x05;
+    else if (ti == &dn2cpp_int16_type) k->dyn_type_desc.type_enum = 0x06;
+    else if (ti == &dn2cpp_uint16_type) k->dyn_type_desc.type_enum = 0x07;
+    else if (ti == &dn2cpp_int32_type) k->dyn_type_desc.type_enum = 0x08;
+    else if (ti == &dn2cpp_uint32_type) k->dyn_type_desc.type_enum = 0x09;
+    else if (ti == &dn2cpp_int64_type) k->dyn_type_desc.type_enum = 0x0a;
+    else if (ti == &dn2cpp_uint64_type) k->dyn_type_desc.type_enum = 0x0b;
+    else if (ti == &dn2cpp_single_type) k->dyn_type_desc.type_enum = 0x0c;
+    else if (ti == &dn2cpp_double_type) k->dyn_type_desc.type_enum = 0x0d;
+    else if (ti == &dn2cpp_string_type) k->dyn_type_desc.type_enum = 0x0e;
+    else if (ti == &dn2cpp_intptr_type) k->dyn_type_desc.type_enum = 0x18;
+    else if (ti == &dn2cpp_uintptr_type) k->dyn_type_desc.type_enum = 0x19;
+    else if (ti == &dn2cpp_object_type) k->dyn_type_desc.type_enum = 0x1c;
+    else if (ti->flags & DN2CPP_TF_ARRAY) k->dyn_type_desc.type_enum = (ti->arrayRank == 1) ? 0x1d : 0x14;
+    else if (ti->flags & DN2CPP_TF_VALUETYPE) k->dyn_type_desc.type_enum = 0x11;
+    else k->dyn_type_desc.type_enum = 0x12;
+
+    auto* ty = new Il2CppType{&k->dyn_type_desc, k};
+    k->byval_arg = ty;
+    g_owned_classes.push_back(k);
+    g_owned_types.push_back(ty);
+    g_ti_to_class[ti] = k;
+    if (!k->dyn_full_name.empty() && g_name_to_class.find(k->dyn_full_name) == g_name_to_class.end()) {
+        g_name_to_class[k->dyn_full_name] = k;
+    }
+    if (ti->base) k->parent = class_from_ti(ti->base);
+    if (ti->elementType) k->element_class = class_from_ti(ti->elementType);
+    if (ti->enumUnderlying) k->enum_basetype = class_from_ti(ti->enumUnderlying)->byval_arg;
+    return k;
+}
+
+Il2CppType* type_from_desc(const RadicalTypeDesc* td) {
+    if (!td) return nullptr;
+    auto it = g_td_to_type.find(td);
+    if (it != g_td_to_type.end()) return it->second;
+    Il2CppClass* klass = td->ti ? class_from_ti(td->ti) : class_from_full_name(td->full_name ? td->full_name : "");
+    auto* t = new Il2CppType{td, klass};
+    g_owned_types.push_back(t);
+    g_td_to_type[td] = t;
+    return t;
+}
+
+void build_tables() {
+    if (!g_reg) return;
+    // Pass 1: create all images, assemblies, and class shells so cross-references resolve.
+    for (uint32_t ai = 0; ai < g_reg->assembly_count; ++ai) {
+        const RadicalAssemblyDesc* ad = g_reg->assemblies[ai];
+        auto* img = new Il2CppImage{};
+        img->desc = ad;
+        auto* asm_obj = new Il2CppAssembly{img, ad->assembly_name};
+        g_images.push_back(img);
+        g_assemblies.push_back(asm_obj);
+
+        for (uint32_t ci = 0; ci < ad->class_count; ++ci) {
+            const RadicalClassDesc* cd = ad->classes[ci];
+            auto* k = new Il2CppClass{};
+            k->desc = cd;
+            k->ti = cd->ti;
+            k->image = img;
+            g_owned_classes.push_back(k);
+            img->classes.push_back(k);
+            if (cd->ti) g_ti_to_class[cd->ti] = k;
+            if (cd->full_name && *cd->full_name) g_name_to_class[cd->full_name] = k;
+        }
+    }
+
+    // Pass 2: wire parents, declaring types, fields, and methods.
+    for (Il2CppImage* img : g_images) {
+        for (Il2CppClass* k : img->classes) {
+            const RadicalClassDesc* cd = k->desc;
+            k->parent = cd->parent_ti ? class_from_ti(cd->parent_ti) : nullptr;
+            k->declaring_type = cd->declaring_ti ? class_from_ti(cd->declaring_ti) : nullptr;
+            k->element_class = cd->element_ti ? class_from_ti(cd->element_ti) : nullptr;
+            k->byval_arg = type_from_desc(cd->byval_type);
+            if (k->byval_arg && !k->byval_arg->klass) k->byval_arg->klass = k;
+            k->enum_basetype = type_from_desc(cd->enum_basetype);
+
+            k->fields.resize(cd->field_count);
+            for (uint32_t fi = 0; fi < cd->field_count; ++fi) {
+                const RadicalFieldDesc* fd = &cd->fields[fi];
+                k->fields[fi].desc = fd;
+                k->fields[fi].parent = k;
+                k->fields[fi].type = type_from_desc(fd->type);
+            }
+
+            k->methods.resize(cd->method_count);
+            for (uint32_t mi = 0; mi < cd->method_count; ++mi) {
+                const RadicalMethodDesc* md = &cd->methods[mi];
+                k->methods[mi].desc = md;
+                k->methods[mi].klass = k;
+                k->methods[mi].return_type = type_from_desc(md->return_type);
+                k->methods[mi].param_types.resize(md->param_count);
+                for (uint32_t pi = 0; pi < md->param_count; ++pi) {
+                    k->methods[mi].param_types[pi] = type_from_desc(md->param_types[pi]);
+                }
+            }
+        }
+    }
+
+    // Pass 3: ensure all built-in System.* primitive types are discoverable via il2cpp_class_from_name
+    // (e.g. managed::find_class("System", "Byte") for TextAsset.bytes / il2cpp_array_new).
+    Il2CppImage* corlib = nullptr;
+    for (Il2CppImage* img : g_images) {
+        if (img->desc && img->desc->assembly_name &&
+            (std::strcmp(img->desc->assembly_name, "System.Private.CoreLib") == 0 ||
+             std::strcmp(img->desc->assembly_name, "mscorlib") == 0)) {
+            corlib = img;
+            break;
+        }
+    }
+    if (!corlib && !g_images.empty()) corlib = g_images.front();
+    if (corlib) {
+        const Dn2CppTypeInfo* builtins[] = {
+            &dn2cpp_void_type, &dn2cpp_bool_type, &dn2cpp_char_type,
+            &dn2cpp_sbyte_type, &dn2cpp_byte_type,
+            &dn2cpp_int16_type, &dn2cpp_uint16_type,
+            &dn2cpp_int32_type, &dn2cpp_uint32_type,
+            &dn2cpp_int64_type, &dn2cpp_uint64_type,
+            &dn2cpp_single_type, &dn2cpp_double_type,
+            &dn2cpp_string_type, &dn2cpp_intptr_type, &dn2cpp_uintptr_type,
+            &dn2cpp_object_type, &dn2cpp_type_type,
+        };
+        for (const Dn2CppTypeInfo* bti : builtins) {
+            Il2CppClass* bk = class_from_ti(bti);
+            if (bk && !bk->image) {
+                bk->image = corlib;
+                corlib->classes.push_back(bk);
+            }
+        }
+    }
+}
+
+bool ti_is_subclass_of(const Dn2CppTypeInfo* sub, const Dn2CppTypeInfo* target, bool check_interfaces) {
+    if (!sub || !target) return false;
+    if (sub == target) return true;
+    if (target == &dn2cpp_object_type) return true;
+    if ((target->flags & DN2CPP_TF_SYSTEM_ARRAY) && (sub->flags & DN2CPP_TF_ARRAY)) return true;
+    for (const Dn2CppTypeInfo* cur = sub->base; cur; cur = cur->base) {
+        if (cur == target) return true;
+    }
+    if (check_interfaces && (target->flags & DN2CPP_TF_INTERFACE)) {
+        for (const Dn2CppTypeInfo* cur = sub; cur; cur = cur->base) {
+            for (int32_t i = 0; i < cur->interfaceCount; ++i) {
+                if (cur->interfaces[i].itf == target) return true;
+            }
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+extern "C" {
+
+RADICAL_DN2CPP_EXPORT void dn2cpp_radical_register_module(const RadicalModuleRegistration* reg) { g_reg = reg; }
+
+RADICAL_DN2CPP_EXPORT void* dn2cpp_radical_resolve_icall(const char* name) {
+    if (!name) return nullptr;
+    std::lock_guard<std::mutex> lk(g_icall_mu);
+    auto it = g_icalls.find(name);
+    if (it != g_icalls.end()) return reinterpret_cast<void*>(it->second);
+    const char* lp = std::strchr(name, '(');
+    if (lp) {
+        std::string short_name(name, static_cast<size_t>(lp - name));
+        auto it2 = g_icalls.find(short_name);
+        if (it2 != g_icalls.end()) return reinterpret_cast<void*>(it2->second);
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Complete RADICAL_IL2CPP_FUNCTIONS C ABI
+// ---------------------------------------------------------------------------
+
+RADICAL_DN2CPP_EXPORT int il2cpp_init(const char* domain_name) {
+    if (domain_name && *domain_name) g_domain.name = domain_name;
+    if (!g_initialized) {
+        g_initialized = true;
+        dn2cpp_radical_bootstrap_generated();
+        if (g_reg && g_reg->init_runtime) g_reg->init_runtime();
+        build_tables();
+        g_tls_thread.attached = true;
+    }
+    return 1;
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_set_data_dir(const char* data_path) { g_data_dir = data_path ? data_path : ""; }
+RADICAL_DN2CPP_EXPORT void il2cpp_set_config_dir(const char* config_path) { g_config_dir = config_path ? config_path : ""; }
+RADICAL_DN2CPP_EXPORT void il2cpp_set_config(const char* executable_path) { g_config_exe = executable_path ? executable_path : ""; }
+RADICAL_DN2CPP_EXPORT void il2cpp_set_commandline_arguments(int argc, const char* const argv[], const char* basedir) {
+    (void)argc;
+    (void)argv;
+    (void)basedir;
+}
+RADICAL_DN2CPP_EXPORT void il2cpp_set_find_plugin_callback(Il2CppSetFindPlugInCallback method) { g_plugin_cb = method; }
+RADICAL_DN2CPP_EXPORT void il2cpp_register_log_callback(Il2CppLogCallback method) { g_log_cb = method; }
+
+RADICAL_DN2CPP_EXPORT void il2cpp_add_internal_call(const char* name, Il2CppMethodPointer method) {
+    if (!name) return;
+    std::lock_guard<std::mutex> lk(g_icall_mu);
+    g_icalls[name] = method;
+    const char* lp = std::strchr(name, '(');
+    if (lp) {
+        std::string short_name(name, static_cast<size_t>(lp - name));
+        if (g_icalls.find(short_name) == g_icalls.end()) {
+            g_icalls[short_name] = method;
+        }
+    }
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppMethodPointer il2cpp_resolve_icall(const char* name) {
+    return reinterpret_cast<Il2CppMethodPointer>(dn2cpp_radical_resolve_icall(name));
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_free(void* ptr) { std::free(ptr); }
+
+RADICAL_DN2CPP_EXPORT Il2CppDomain* il2cpp_domain_get() { return &g_domain; }
+
+RADICAL_DN2CPP_EXPORT const Il2CppAssembly** il2cpp_domain_get_assemblies(const Il2CppDomain* domain, size_t* size) {
+    (void)domain;
+    if (size) *size = g_assemblies.size();
+    return g_assemblies.empty() ? nullptr : const_cast<const Il2CppAssembly**>(g_assemblies.data());
+}
+
+RADICAL_DN2CPP_EXPORT const Il2CppImage* il2cpp_assembly_get_image(const Il2CppAssembly* assembly) {
+    return assembly ? assembly->image : nullptr;
+}
+
+RADICAL_DN2CPP_EXPORT const char* il2cpp_image_get_name(const Il2CppImage* image) {
+    return (image && image->desc && image->desc->image_name) ? image->desc->image_name : "";
+}
+
+RADICAL_DN2CPP_EXPORT size_t il2cpp_image_get_class_count(const Il2CppImage* image) {
+    return image ? image->classes.size() : 0;
+}
+
+RADICAL_DN2CPP_EXPORT const Il2CppClass* il2cpp_image_get_class(const Il2CppImage* image, size_t index) {
+    if (!image || index >= image->classes.size()) return nullptr;
+    return image->classes[index];
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_class_from_name(const Il2CppImage* image, const char* ns, const char* name) {
+    if (!image || !name) return nullptr;
+    const char* want_ns = ns ? ns : "";
+    for (Il2CppClass* k : image->classes) {
+        const char* kns = k->desc ? (k->desc->namespaze ? k->desc->namespaze : "") : k->dyn_ns.c_str();
+        const char* knm = (k->desc && k->desc->name) ? k->desc->name : k->dyn_name.c_str();
+        if (std::strcmp(kns, want_ns) == 0 && std::strcmp(knm, name) == 0) return k;
+    }
+    return nullptr;
+}
+
+RADICAL_DN2CPP_EXPORT const MethodInfo* il2cpp_class_get_methods(Il2CppClass* klass, void** iter) {
+    if (!klass || !iter) return nullptr;
+    uintptr_t idx = reinterpret_cast<uintptr_t>(*iter);
+    if (idx >= klass->methods.size()) return nullptr;
+    *iter = reinterpret_cast<void*>(idx + 1);
+    return &klass->methods[idx];
+}
+
+RADICAL_DN2CPP_EXPORT const MethodInfo* il2cpp_class_get_method_from_name(Il2CppClass* klass, const char* name, int argc) {
+    if (!klass || !name) return nullptr;
+    for (Il2CppClass* cur = klass; cur; cur = cur->parent) {
+        for (const MethodInfo& m : cur->methods) {
+            if (std::strcmp(m.desc->name, name) == 0 &&
+                (argc < 0 || static_cast<int>(m.desc->param_count) == argc)) {
+                return &m;
+            }
+        }
+    }
+    return nullptr;
+}
+
+RADICAL_DN2CPP_EXPORT FieldInfo* il2cpp_class_get_fields(Il2CppClass* klass, void** iter) {
+    if (!klass || !iter) return nullptr;
+    uintptr_t idx = reinterpret_cast<uintptr_t>(*iter);
+    if (idx >= klass->fields.size()) return nullptr;
+    *iter = reinterpret_cast<void*>(idx + 1);
+    return &klass->fields[idx];
+}
+
+RADICAL_DN2CPP_EXPORT FieldInfo* il2cpp_class_get_field_from_name(Il2CppClass* klass, const char* name) {
+    if (!klass || !name) return nullptr;
+    for (Il2CppClass* cur = klass; cur; cur = cur->parent) {
+        for (FieldInfo& f : cur->fields) {
+            if (std::strcmp(f.desc->name, name) == 0) return &f;
+        }
+    }
+    return nullptr;
+}
+
+RADICAL_DN2CPP_EXPORT const char* il2cpp_class_get_name(Il2CppClass* klass) {
+    if (!klass) return "";
+    return klass->desc ? klass->desc->name : klass->dyn_name.c_str();
+}
+
+RADICAL_DN2CPP_EXPORT const char* il2cpp_class_get_namespace(Il2CppClass* klass) {
+    if (!klass) return "";
+    if (klass->desc) return klass->desc->namespaze ? klass->desc->namespaze : "";
+    return klass->dyn_ns.c_str();
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_class_get_parent(Il2CppClass* klass) { return klass ? klass->parent : nullptr; }
+RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_class_get_declaring_type(Il2CppClass* klass) { return klass ? klass->declaring_type : nullptr; }
+RADICAL_DN2CPP_EXPORT const Il2CppImage* il2cpp_class_get_image(Il2CppClass* klass) { return klass ? klass->image : nullptr; }
+RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_class_from_type(const Il2CppType* type) { return type ? type->klass : nullptr; }
+RADICAL_DN2CPP_EXPORT const Il2CppType* il2cpp_class_get_type(Il2CppClass* klass) { return klass ? klass->byval_arg : nullptr; }
+
+RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_class_from_system_type(Il2CppReflectionType* type) {
+    if (!type) return nullptr;
+    auto* rt = reinterpret_cast<Dn2CppType*>(type);
+    return class_from_ti(rt->typeInfo);
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_class_get_element_class(Il2CppClass* klass) {
+    return klass ? klass->element_class : nullptr;
+}
+
+RADICAL_DN2CPP_EXPORT bool il2cpp_class_is_valuetype(const Il2CppClass* klass) {
+    if (!klass) return false;
+    if (klass->desc) return klass->desc->is_valuetype;
+    return klass->ti && ((klass->ti->flags & DN2CPP_TF_VALUETYPE) != 0);
+}
+
+RADICAL_DN2CPP_EXPORT bool il2cpp_class_is_enum(const Il2CppClass* klass) {
+    if (!klass) return false;
+    if (klass->desc) return klass->desc->is_enum;
+    return klass->ti && ((klass->ti->flags & DN2CPP_TF_ENUM) != 0);
+}
+
+RADICAL_DN2CPP_EXPORT bool il2cpp_class_is_subclass_of(Il2CppClass* klass, Il2CppClass* klassc, bool check_interfaces) {
+    if (!klass || !klassc) return false;
+    if (klass == klassc) return true;
+    if (klass->ti && klassc->ti) return ti_is_subclass_of(klass->ti, klassc->ti, check_interfaces);
+    for (Il2CppClass* cur = klass->parent; cur; cur = cur->parent) {
+        if (cur == klassc) return true;
+    }
+    return false;
+}
+
+RADICAL_DN2CPP_EXPORT int32_t il2cpp_class_value_size(Il2CppClass* klass, uint32_t* align) {
+    if (!klass) return 0;
+    if (align) *align = (klass->desc && klass->desc->value_align) ? klass->desc->value_align : 4u;
+    if (klass->desc) return klass->desc->value_size;
+    return klass->ti ? klass->ti->instanceSize : 0;
+}
+
+RADICAL_DN2CPP_EXPORT int32_t il2cpp_class_instance_size(Il2CppClass* klass) {
+    if (!klass) return 0;
+    if (klass->desc) return klass->desc->instance_size;
+    if (klass->ti == &dn2cpp_object_type) return static_cast<int32_t>(sizeof(Dn2CppObject));
+    return klass->ti ? klass->ti->instanceSize : static_cast<int32_t>(sizeof(Dn2CppObject));
+}
+
+RADICAL_DN2CPP_EXPORT const char* il2cpp_method_get_name(const MethodInfo* method) {
+    return (method && method->desc) ? method->desc->name : "";
+}
+
+RADICAL_DN2CPP_EXPORT uint32_t il2cpp_method_get_flags(const MethodInfo* method, uint32_t* iflags) {
+    if (!method || !method->desc) {
+        if (iflags) *iflags = 0;
+        return 0;
+    }
+    if (iflags) *iflags = method->desc->iflags;
+    return method->desc->flags;
+}
+
+RADICAL_DN2CPP_EXPORT uint32_t il2cpp_method_get_param_count(const MethodInfo* method) {
+    return (method && method->desc) ? method->desc->param_count : 0;
+}
+
+RADICAL_DN2CPP_EXPORT const Il2CppType* il2cpp_method_get_param(const MethodInfo* method, uint32_t index) {
+    if (!method || index >= method->param_types.size()) return nullptr;
+    return method->param_types[index];
+}
+
+RADICAL_DN2CPP_EXPORT const Il2CppType* il2cpp_method_get_return_type(const MethodInfo* method) {
+    return method ? method->return_type : nullptr;
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_method_get_class(const MethodInfo* method) { return method ? method->klass : nullptr; }
+RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_method_get_declaring_type(const MethodInfo* method) { return method ? method->klass : nullptr; }
+RADICAL_DN2CPP_EXPORT bool il2cpp_method_is_instance(const MethodInfo* method) { return method && method->desc && method->desc->is_instance; }
+
+RADICAL_DN2CPP_EXPORT int il2cpp_type_get_type(const Il2CppType* type) {
+    return (type && type->desc) ? type->desc->type_enum : 0x01;
+}
+
+RADICAL_DN2CPP_EXPORT bool il2cpp_type_is_byref(const Il2CppType* type) {
+    return type && type->desc && type->desc->byref;
+}
+
+RADICAL_DN2CPP_EXPORT char* il2cpp_type_get_name(const Il2CppType* type) {
+    const char* s = (type && type->desc && type->desc->full_name) ? type->desc->full_name : "";
+    size_t len = std::strlen(s);
+    char* out = static_cast<char*>(std::malloc(len + 1));
+    std::memcpy(out, s, len + 1);
+    return out;
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_type_get_object(const Il2CppType* type) {
+    if (!type || !type->desc || !type->desc->ti) return nullptr;
+    return reinterpret_cast<Il2CppObject*>(dn2cpp_get_type_from_handle(type->desc->ti));
+}
+
+RADICAL_DN2CPP_EXPORT size_t il2cpp_field_get_offset(FieldInfo* field) { return (field && field->desc) ? field->desc->offset : 0; }
+RADICAL_DN2CPP_EXPORT const char* il2cpp_field_get_name(FieldInfo* field) { return (field && field->desc) ? field->desc->name : ""; }
+RADICAL_DN2CPP_EXPORT const Il2CppType* il2cpp_field_get_type(FieldInfo* field) { return field ? field->type : nullptr; }
+RADICAL_DN2CPP_EXPORT int il2cpp_field_get_flags(FieldInfo* field) { return (field && field->desc) ? field->desc->flags : 0; }
+
+RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_object_new(const Il2CppClass* klass) {
+    if (!klass) return nullptr;
+    size_t sz = static_cast<size_t>(il2cpp_class_instance_size(const_cast<Il2CppClass*>(klass)));
+    if (sz < sizeof(Dn2CppObject)) sz = sizeof(Dn2CppObject);
+    auto* o = static_cast<Dn2CppObject*>(dn2cpp_alloc(sz));
+    o->type = klass->ti;
+    return reinterpret_cast<Il2CppObject*>(o);
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_object_get_class(Il2CppObject* obj) {
+    if (!obj) return nullptr;
+    return class_from_ti(reinterpret_cast<Dn2CppObject*>(obj)->type);
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* method, void* obj, void** params,
+                                                          Il2CppException** exc) {
+    if (exc) *exc = nullptr;
+    if (!method || !method->desc || !method->desc->invoker) return nullptr;
+
+    using Dn2CppInvoker = Dn2CppObject* (*)(void* fn, Dn2CppObject* self, Dn2CppObject** args, const Dn2CppTypeInfo* retTi);
+    auto inv = reinterpret_cast<Dn2CppInvoker>(method->desc->invoker);
+
+    try {
+        dn2cpp_gc_ensure_thread_registered();
+        if (method->klass && method->klass->desc && method->klass->desc->cctor_ensure) {
+            method->klass->desc->cctor_ensure();
+        }
+        uint32_t pc = method->desc->param_count;
+        std::vector<Dn2CppObject*> boxed(pc, nullptr);
+        for (uint32_t i = 0; i < pc; ++i) {
+            if (!params || !params[i]) continue;
+            const Dn2CppTypeInfo* pti = method->desc->param_tis ? method->desc->param_tis[i] : nullptr;
+            bool is_byref = method->desc->param_types && method->desc->param_types[i]->byref;
+            if (!is_byref && pti && (pti->flags & DN2CPP_TF_VALUETYPE)) {
+                boxed[i] = dn2cpp_box_by_handle(pti, params[i]);
+            } else {
+                boxed[i] = reinterpret_cast<Dn2CppObject*>(params[i]);
+            }
+        }
+        Dn2CppObject* self = reinterpret_cast<Dn2CppObject*>(obj);
+        Dn2CppObject* res = inv(method->desc->fn_ptr, self, pc ? boxed.data() : nullptr, method->desc->return_ti);
+        return reinterpret_cast<Il2CppObject*>(res);
+    } catch (Dn2CppException& e) {
+        if (exc) *exc = reinterpret_cast<Il2CppException*>(e.obj);
+        return nullptr;
+    }
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_runtime_class_init(Il2CppClass* klass) {
+    if (klass && klass->desc && klass->desc->cctor_ensure) klass->desc->cctor_ensure();
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new(const char* str) {
+    if (!str) return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u"", 0));
+    auto u16 = utf8_to_utf16(str, std::strlen(str));
+    return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u16.data(), static_cast<int32_t>(u16.size())));
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new_len(const char* str, uint32_t length) {
+    if (!str || length == 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u"", 0));
+    auto u16 = utf8_to_utf16(str, length);
+    return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u16.data(), static_cast<int32_t>(u16.size())));
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new_utf16(const Il2CppChar* text, int32_t len) {
+    if (!text || len <= 0) return reinterpret_cast<Il2CppString*>(dn2cpp_string_from_chars(u"", 0));
+    return reinterpret_cast<Il2CppString*>(
+        dn2cpp_string_from_chars(reinterpret_cast<const char16_t*>(text), len));
+}
+
+RADICAL_DN2CPP_EXPORT int32_t il2cpp_string_length(Il2CppString* str) {
+    return str ? reinterpret_cast<Dn2CppString*>(str)->length : 0;
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppChar* il2cpp_string_chars(Il2CppString* str) {
+    if (!str) return nullptr;
+    return const_cast<Il2CppChar*>(reinterpret_cast<const Il2CppChar*>(reinterpret_cast<Dn2CppString*>(str)->chars));
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppArray* il2cpp_array_new(Il2CppClass* element_class, uintptr_t length) {
+    if (!element_class || !element_class->ti) return nullptr;
+    int32_t len = static_cast<int32_t>(length);
+    Dn2CppType* elem_ty = dn2cpp_get_type_from_handle(element_class->ti);
+    Dn2CppObject* arr = dn2cpp_array_create_instance(elem_ty, &len, 1);
+    return reinterpret_cast<Il2CppArray*>(arr);
+}
+
+RADICAL_DN2CPP_EXPORT uint32_t il2cpp_array_length(Il2CppArray* array) {
+    if (!array) return 0;
+    return static_cast<uint32_t>(dn2cpp_array_length_dyn(reinterpret_cast<Dn2CppObject*>(array)));
+}
+
+RADICAL_DN2CPP_EXPORT void* il2cpp_array_data_ptr(Il2CppArray* array) {
+    return dn2cpp_pinned_data_addr(reinterpret_cast<Dn2CppObject*>(array));
+}
+
+RADICAL_DN2CPP_EXPORT uint32_t il2cpp_array_object_header_size() {
+    Dn2CppArrayRef dummy{};
+    return static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(&dummy.data[0]) -
+                                 reinterpret_cast<const uint8_t*>(&dummy));
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_format_exception(const Il2CppException* ex, char* message, int message_size) {
+    if (!message || message_size <= 0) return;
+    if (!ex) {
+        message[0] = '\0';
+        return;
+    }
+    const auto* obj = reinterpret_cast<const Dn2CppObject*>(ex);
+    const char* tname = (obj->type && obj->type->name) ? obj->type->name : "System.Exception";
+    const auto* ex_obj = reinterpret_cast<const Dn2CppExceptionObject*>(ex);
+    std::string msg = ex_obj->message ? utf16_to_utf8(ex_obj->message->chars, ex_obj->message->length) : "";
+    std::string full = msg.empty() ? std::string(tname) : (std::string(tname) + ": " + msg);
+    std::snprintf(message, static_cast<size_t>(message_size), "%s", full.c_str());
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_format_stack_trace(const Il2CppException* ex, char* output, int output_size) {
+    if (!output || output_size <= 0) return;
+    output[0] = '\0';
+    (void)ex;
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_raise_exception(Il2CppException* ex) {
+    dn2cpp_throw(reinterpret_cast<Dn2CppObject*>(ex));
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppException* il2cpp_exception_from_name_msg(const Il2CppImage* image, const char* ns,
+                                                                      const char* name, const char* msg) {
+    Il2CppClass* k = il2cpp_class_from_name(image, ns, name);
+    const Dn2CppTypeInfo* ti = (k && k->ti) ? k->ti : &dn2cpp_exception_type;
+    size_t sz = sizeof(Dn2CppExceptionObject);
+    if (ti->instanceSize > 0 && static_cast<size_t>(ti->instanceSize) > sz) sz = static_cast<size_t>(ti->instanceSize);
+    auto* ex = static_cast<Dn2CppExceptionObject*>(dn2cpp_alloc(sz));
+    ex->type = ti;
+    ex->message = reinterpret_cast<Dn2CppString*>(il2cpp_string_new(msg ? msg : ""));
+    return reinterpret_cast<Il2CppException*>(ex);
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_current_thread_walk_frame_stack(Il2CppFrameWalkFunc func, void* user_data) {
+    (void)func;
+    (void)user_data;
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppGCHandle il2cpp_gchandle_new(Il2CppObject* obj, bool pinned) {
+    int32_t kind = pinned ? 3 : 2;  // GCHandleType.Pinned=3, Normal=2
+    return reinterpret_cast<Il2CppGCHandle>(dn2cpp_gchandle_internal_alloc(reinterpret_cast<Dn2CppObject*>(obj), kind));
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppGCHandle il2cpp_gchandle_new_weakref(Il2CppObject* obj, bool track_resurrection) {
+    int32_t kind = track_resurrection ? 1 : 0;  // WeakTrackResurrection=1, Weak=0
+    return reinterpret_cast<Il2CppGCHandle>(dn2cpp_gchandle_internal_alloc(reinterpret_cast<Dn2CppObject*>(obj), kind));
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_gchandle_get_target(Il2CppGCHandle handle) {
+    return reinterpret_cast<Il2CppObject*>(dn2cpp_gchandle_internal_get(reinterpret_cast<intptr_t>(handle)));
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_gchandle_free(Il2CppGCHandle handle) {
+    dn2cpp_gchandle_internal_free(reinterpret_cast<intptr_t>(handle));
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_gc_wbarrier_set_field(Il2CppObject* obj, void** targetAddress, void* object) {
+    (void)obj;
+    *targetAddress = object;
+    dn2cpp_gc_write_barrier(targetAddress);
+}
+
+RADICAL_DN2CPP_EXPORT int il2cpp_class_get_flags(const Il2CppClass* klass) {
+    return (klass && klass->desc) ? static_cast<int>(klass->desc->il_flags) : 0;
+}
+
+RADICAL_DN2CPP_EXPORT bool il2cpp_class_is_generic(const Il2CppClass* klass) {
+    if (!klass) return false;
+    if (klass->desc) return klass->desc->is_generic;
+    return klass->ti && (klass->ti->genericArgCount > 0 || (klass->ti->flags & DN2CPP_TF_GENERICDEF));
+}
+
+RADICAL_DN2CPP_EXPORT int il2cpp_class_get_rank(const Il2CppClass* klass) {
+    if (!klass) return 0;
+    if (klass->desc) return klass->desc->rank;
+    return klass->ti ? klass->ti->arrayRank : klass->dyn_rank;
+}
+
+RADICAL_DN2CPP_EXPORT const char* il2cpp_class_get_assemblyname(const Il2CppClass* klass) {
+    if (!klass) return "";
+    if (klass->desc && klass->desc->assembly_name) return klass->desc->assembly_name;
+    return "";
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_field_set_value(Il2CppObject* obj, FieldInfo* field, void* value) {
+    if (!obj || !field || !field->desc || !value) return;
+    uint8_t* dst = reinterpret_cast<uint8_t*>(obj) + field->desc->offset;
+    Il2CppClass* fk = field->type ? field->type->klass : nullptr;
+    if (fk && il2cpp_class_is_valuetype(fk)) {
+        int32_t sz = il2cpp_class_value_size(fk, nullptr);
+        if (sz > 0) std::memcpy(dst, value, static_cast<size_t>(sz));
+    } else {
+        *reinterpret_cast<void**>(dst) = value;
+        dn2cpp_gc_write_barrier(dst);
+    }
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_field_get_value(Il2CppObject* obj, FieldInfo* field, void* value) {
+    if (!obj || !field || !field->desc || !value) return;
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(obj) + field->desc->offset;
+    Il2CppClass* fk = field->type ? field->type->klass : nullptr;
+    if (fk && il2cpp_class_is_valuetype(fk)) {
+        int32_t sz = il2cpp_class_value_size(fk, nullptr);
+        if (sz > 0) std::memcpy(value, src, static_cast<size_t>(sz));
+    } else {
+        std::memcpy(value, src, sizeof(void*));
+    }
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_field_static_get_value(FieldInfo* field, void* value) {
+    if (!field || !field->desc || !field->desc->static_addr || !value) return;
+    if (field->parent) il2cpp_runtime_class_init(field->parent);
+    Il2CppClass* fk = field->type ? field->type->klass : nullptr;
+    if (fk && il2cpp_class_is_valuetype(fk)) {
+        int32_t sz = il2cpp_class_value_size(fk, nullptr);
+        if (sz > 0) std::memcpy(value, field->desc->static_addr, static_cast<size_t>(sz));
+    } else {
+        std::memcpy(value, field->desc->static_addr, sizeof(void*));
+    }
+}
+
+RADICAL_DN2CPP_EXPORT void* il2cpp_object_unbox(Il2CppObject* obj) {
+    if (!obj) return nullptr;
+    return reinterpret_cast<uint8_t*>(obj) + sizeof(Dn2CppObject);
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_value_box(Il2CppClass* klass, void* data) {
+    if (!klass || !klass->ti || !data) return nullptr;
+    return reinterpret_cast<Il2CppObject*>(dn2cpp_box_by_handle(klass->ti, data));
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppThread* il2cpp_thread_current() { return &g_tls_thread; }
+
+RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_heap_size() { return dn2cpp_gc_heap_size_bytes(); }
+
+RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_used_size() {
+    int64_t h = dn2cpp_gc_heap_size_bytes();
+    int64_t f = dn2cpp_gc_free_bytes();
+    return (h > f) ? (h - f) : 0;
+}
+
+RADICAL_DN2CPP_EXPORT void* il2cpp_gc_alloc_fixed(size_t size) {
+    if (size == 0) size = 1;
+#ifdef DN2CPP_USE_BOEHM_GC
+    void* p = GC_MALLOC_UNCOLLECTABLE(size);
+    if (p) std::memset(p, 0, size);
+    return p;
+#else
+    return std::calloc(1, size);
+#endif
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_gc_collect(int max_generations) {
+    (void)max_generations;
+    dn2cpp_gc_collect();
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_gc_start_incremental_collection() {
+#ifdef DN2CPP_USE_BOEHM_GC
+    GC_start_incremental_collection();
+#endif
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_gc_set_max_time_slice_ns(int64_t ns) {
+    g_max_time_slice_ns = ns;
+#ifdef DN2CPP_USE_BOEHM_GC
+    long ms = static_cast<long>(ns / 1000000);
+    if (ms < 1) ms = 1;
+    GC_set_time_limit(static_cast<unsigned long>(ms));
+#endif
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppThread* il2cpp_thread_attach(Il2CppDomain* domain) {
+    (void)domain;
+    dn2cpp_gc_ensure_thread_registered();
+    g_tls_thread.attached = true;
+    return &g_tls_thread;
+}
+
+RADICAL_DN2CPP_EXPORT void il2cpp_thread_detach(Il2CppThread* thread) {
+    (void)thread;
+    g_tls_thread.attached = false;
+}
+
+RADICAL_DN2CPP_EXPORT bool il2cpp_gc_is_incremental() {
+#ifdef DN2CPP_USE_BOEHM_GC
+    return GC_is_incremental_mode() != 0;
+#else
+    return false;
+#endif
+}
+
+RADICAL_DN2CPP_EXPORT int32_t il2cpp_gc_collect_a_little() {
+#ifdef DN2CPP_USE_BOEHM_GC
+    return GC_collect_a_little();
+#else
+    return 0;
+#endif
+}
+
+RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_max_time_slice_ns() { return g_max_time_slice_ns; }
+RADICAL_DN2CPP_EXPORT bool il2cpp_gc_is_disabled() { return false; }
+
+RADICAL_DN2CPP_EXPORT bool il2cpp_field_has_attribute(FieldInfo* field, Il2CppClass* attr_class) {
+    if (!field || !field->desc || !attr_class || !attr_class->ti) return false;
+    for (uint32_t i = 0; i < field->desc->custom_attr_count; ++i) {
+        if (field->desc->custom_attrs[i] == attr_class->ti) return true;
+    }
+    return false;
+}
+
+RADICAL_DN2CPP_EXPORT int il2cpp_class_array_element_size(const Il2CppClass* klass) {
+    if (!klass) return 0;
+    if (klass->desc && klass->desc->array_element_size > 0) return klass->desc->array_element_size;
+    if (klass->dyn_array_elem_size > 0) return klass->dyn_array_elem_size;
+    if (il2cpp_class_is_valuetype(klass)) {
+        int32_t vs = il2cpp_class_value_size(const_cast<Il2CppClass*>(klass), nullptr);
+        return vs > 0 ? vs : 1;
+    }
+    return static_cast<int>(sizeof(void*));
+}
+
+RADICAL_DN2CPP_EXPORT const Il2CppType* il2cpp_class_enum_basetype(const Il2CppClass* klass) {
+    return klass ? klass->enum_basetype : nullptr;
+}
+
+RADICAL_DN2CPP_EXPORT bool il2cpp_class_is_abstract(const Il2CppClass* klass) {
+    if (!klass) return false;
+    if (klass->desc) return klass->desc->is_abstract;
+    return klass->ti && ((klass->ti->flags & DN2CPP_TF_ABSTRACT) != 0);
+}
+
+RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_array_class_get(Il2CppClass* element_class, uint32_t rank) {
+    if (rank == 0) rank = 1;
+    std::lock_guard<std::mutex> lk(g_array_mu);
+    ArrayKey key{element_class, rank};
+    auto it = g_array_classes.find(key);
+    if (it != g_array_classes.end()) return it->second;
+
+    auto* k = new Il2CppClass{};
+    k->element_class = element_class;
+    k->dyn_rank = static_cast<uint8_t>(rank);
+    k->dyn_array_elem_size = element_class ? il2cpp_class_array_element_size(element_class) : static_cast<int>(sizeof(void*));
+    std::string suffix = "[";
+    for (uint32_t i = 1; i < rank; ++i) suffix.push_back(',');
+    suffix.push_back(']');
+    k->dyn_name = (element_class ? std::string(il2cpp_class_get_name(element_class)) : std::string("Object")) + suffix;
+    k->dyn_full_name =
+        (element_class && element_class->desc ? std::string(element_class->desc->full_name) : k->dyn_name) + suffix;
+    k->dyn_type_desc.ti = nullptr;
+    k->dyn_type_desc.type_enum = (rank == 1) ? 0x1d : 0x14;
+    k->dyn_type_desc.byref = false;
+    k->dyn_type_desc.full_name = k->dyn_full_name.c_str();
+    auto* ty = new Il2CppType{&k->dyn_type_desc, k};
+    k->byval_arg = ty;
+    g_owned_classes.push_back(k);
+    g_owned_types.push_back(ty);
+    g_array_classes.emplace(key, k);
+    return k;
+}
+
+}  // extern "C"

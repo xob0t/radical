@@ -123,20 +123,18 @@ constexpr const char* kRadicalNamespace = "Radical";
 #if !defined(__ARM_PCS_VFP)
 #error "Radical's ARM icall stubs follow AAPCS-VFP (-mfloat-abi=hard, the PS Vita's); softfp builds are not supported"
 #endif
-// sizeof(Il2CppObject): IL2CPP's offsets of a value type's fields include it (vm/Class.cpp removes it the same way).
-constexpr uint32_t kObjectHeader = 2 * sizeof(void*);
-
-// A struct's scalar leaves, nested structs flattened, at their offsets in IL2CPP's native layout (the layout the
+// A struct's scalar leaves, nested structs flattened, at their offsets in the runtime's native layout (the layout the
 // generated C++ structs have). False if a field can't be placed.
 bool layout_leaves(Il2CppClass* k, uint32_t base, std::vector<abi::Leaf>& out, int depth) {
     if (depth > 8) return false;
+    const uint32_t object_header = uint32_t(managed::object_header_size());
     void* iter = nullptr;
     while (FieldInfo* f = il2cpp::il2cpp_class_get_fields(k, &iter)) {
         if (il2cpp::il2cpp_field_get_flags(f) & kFieldStatic) continue;
         const Il2CppType* t = il2cpp::il2cpp_field_get_type(f);
         size_t raw = il2cpp::il2cpp_field_get_offset(f);
-        if (raw < kObjectHeader) return false;
-        uint32_t at = base + uint32_t(raw - kObjectHeader);
+        if (raw < object_header) return false;
+        uint32_t at = base + uint32_t(raw - object_header);
         int e = il2cpp::il2cpp_type_get_type(t);
         if (il2cpp::il2cpp_type_is_byref(t)) {
             out.push_back({at, abi::LeafKind::Other});
