@@ -2225,5 +2225,104 @@ class VitaResult(unittest.TestCase):
         self.assertIn("not this run's", self.verdict(run_id="R1"))
 
 
+class VitaDn2Cpp(unittest.TestCase):
+    """Clean-room dn2cpp backend in tools/recovered/vita.py and build.py."""
+
+    def setUp(self):
+        self.d = fresh("vita-dn2cpp-unit")
+
+    def _make_dn2cpp_root(self):
+        root = self.d / "dn2cpp"
+        (root / "runtime" / "core").mkdir(parents=True)
+        (root / "runtime" / "core" / "dn2cpp.h").write_text("// runtime\n", encoding="utf-8")
+        (root / "third_party" / "bdwgc-upstream" / "extra").mkdir(parents=True)
+        (root / "third_party" / "bdwgc-upstream" / "extra" / "gc.c").write_text("// gc\n", encoding="utf-8")
+        return root
+
+    def _make_dn2cpp_package(self, include_il2cpp_data=False, backend="dn2cpp"):
+        pkg = self.d / f"pkg-{backend}-{int(include_il2cpp_data)}"
+        (pkg / "cpp").mkdir(parents=True)
+        (pkg / "cpp" / "generated.cpp").write_text("// gen\n", encoding="utf-8")
+        (pkg / "radical-game.txt").write_text("title_id DEMO00001\ntitle Demo\ndata ux0:data/demo\n", encoding="utf-8")
+        outs = {
+            "cpp/generated.cpp": vita.sha256(pkg / "cpp" / "generated.cpp"),
+            "radical-game.txt": vita.sha256(pkg / "radical-game.txt"),
+        }
+        if include_il2cpp_data:
+            (pkg / "il2cpp_data" / "Metadata").mkdir(parents=True)
+            (pkg / "il2cpp_data" / "Metadata" / "global-metadata.dat").write_bytes(b"META")
+            outs["il2cpp_data/Metadata/global-metadata.dat"] = vita.sha256(
+                pkg / "il2cpp_data" / "Metadata" / "global-metadata.dat"
+            )
+        rec = {"format": 1, "stage": "package", "backend": backend, "outputs": outs}
+        (pkg / vita.PROVENANCE).write_text(json.dumps(rec), encoding="utf-8")
+        return pkg
+
+    def test_dn2cpp_files_and_package_validation(self):
+        dn = self._make_dn2cpp_root()
+        files = vita.dn2cpp_files(dn)
+        names = [name for _, name in files]
+        self.assertIn("runtime/core/dn2cpp.h", names)
+        self.assertIn("third_party/bdwgc-upstream/extra/gc.c", names)
+
+        pkg = self._make_dn2cpp_package()
+        pfiles, pdigest = vita.package_files(pkg, backend="dn2cpp")
+        self.assertEqual([n for _, n in pfiles], ["cpp/generated.cpp", "radical-game.txt"])
+        self.assertEqual(len(pdigest), 64)
+
+        # Mismatched backend refused
+        with self.assertRaises(vita.Failed):
+            vita.package_files(pkg, backend="il2cpp")
+
+        # dn2cpp package containing Unity il2cpp_data refused
+        bad_pkg = self._make_dn2cpp_package(include_il2cpp_data=True)
+        with self.assertRaises(vita.Failed) as ctx:
+            vita.package_files(bad_pkg, backend="dn2cpp")
+        self.assertIn("il2cpp_data", str(ctx.exception))
+
+    def test_vita_build_dn2cpp_passes_backend_and_skips_unity(self):
+        dn = self._make_dn2cpp_root()
+        pkg = self._make_dn2cpp_package()
+        out = self.d / "out"
+        seen = {"locks": [], "docker": []}
+
+        @contextlib.contextmanager
+        def fake_lock(host, name, wait=vita.LOCK_WAIT):
+            seen["locks"].append(name)
+            yield vita._Lock(f"{vita.REMOTE}/locks/{name}.owner", "tok123", None)
+
+        def fake_ssh_run(host, cmd, stdin=None, capture=True, timeout=vita.SSH_SHORT_TIMEOUT):
+            if "docker run" in cmd:
+                seen["docker"].append(cmd)
+                vpk_sha = vita.sha256(pkg / "radical-game.txt")
+                stdout = f"{vita.ARTIFACT_SHA_PREFIX}tok123 radical_vita_game.vpk {vpk_sha}\n".encode("utf-8")
+                return subprocess.CompletedProcess(["ssh"], 0, stdout, b"")
+            return subprocess.CompletedProcess(["ssh"], 0, b"tok123\n", b"")
+
+        def fake_scp(host, remote_path, dst, timeout=vita.SSH_TRANSFER_TIMEOUT):
+            shutil.copy2(pkg / "radical-game.txt", dst)
+            return subprocess.CompletedProcess(["scp"], 0, b"", b"")
+
+        with mock.patch.object(vita, "remote_lock", fake_lock), \
+             mock.patch.object(vita, "ssh", lambda *a, **kw: ""), \
+             mock.patch.object(vita, "ssh_run", fake_ssh_run), \
+             mock.patch.object(vita, "scp", fake_scp), \
+             mock.patch.object(vita, "verify_remote_lock", lambda *a, **kw: None), \
+             mock.patch.object(vita, "publish_dn2cpp", lambda h, fl: (False, "e" * 64, "/opt/vita3k/radical/dn2cpp-v2-eeeeeeeeeeeeeeee")), \
+             mock.patch.object(vita, "send", lambda *a, **kw: (False, "f" * 64)), \
+             mock.patch.object(vita, "source_files", lambda: [(pkg / "radical-game.txt", "CMakeLists.txt")]):
+            used = vita.build(pkg, None, out, backend="dn2cpp", dn2cpp=dn)
+
+        self.assertEqual(seen["locks"], ["game-DEMO00001-dn2cpp"])
+        self.assertEqual(used["backend"], "dn2cpp")
+        self.assertEqual(used["dn2cpp"], "e" * 64)
+        self.assertNotIn("libil2cpp", used)
+        self.assertEqual(len(seen["docker"]), 1)
+        cmd = seen["docker"][0]
+        self.assertIn("-DRADICAL_AOT_BACKEND=dn2cpp", cmd)
+        self.assertIn("-DDN2CPP_ROOT=/w/dn2cpp-v2-eeeeeeeeeeeeeeee", cmd)
+        self.assertNotIn("-DUNITY_IL2CPP", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

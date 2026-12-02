@@ -57,8 +57,11 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 REMOTE = "/opt/vita3k/radical"
 IMAGE = "vitasdk/vitasdk"
+AOT_BACKENDS = ("il2cpp", "dn2cpp")
 UNITY_PARTS = ("libil2cpp", "external/bdwgc", "external/baselib", "external/xxHash", "external/zlib", "external/google")
+DN2CPP_PARTS = ("runtime/core", "third_party/bdwgc-upstream")
 PACKAGE_PARTS = ("cpp", "il2cpp_data", "radical-game.txt")
+DN2CPP_PACKAGE_PARTS = ("cpp", "radical-game.txt")
 # Only what CMake configures and compiles for a Vita game VPK (CMakeLists.txt -> hosts/vita/game.cmake ->
 # il2cpp-vita/il2cpp.cmake + runtime/*), so editing docs/, tools/, tests/ or hosts/pc/ does not invalidate the build.
 SOURCE_PATHS = ("CMakeLists.txt", "runtime", "hosts/vita", "il2cpp-vita")
@@ -433,11 +436,11 @@ def files_of(root, parts):
     return out
 
 
-def package_files(package):
+def package_files(package, backend=None):
     """The package's files that go to the build host: exactly those its provenance record (the package stage's) lists
-    under PACKAGE_PARTS, each a regular file inside the package with the recorded SHA-256. Any other file in the
-    package (but the record itself and the vpk stage's vpk/) is refused: it is not the stage's output. Returns
-    ([(path, name)], a digest of their names and hashes)."""
+    under PACKAGE_PARTS (or DN2CPP_PACKAGE_PARTS for backend='dn2cpp'), each a regular file inside the package with the
+    recorded SHA-256. Any other file in the package (but the record itself and the vpk stage's vpk/) is refused: it is
+    not the stage's output. Returns ([(path, name)], a digest of their names and hashes)."""
     package = Path(package).resolve()
     try:
         rec = json.loads((package / PROVENANCE).read_text(encoding="utf-8"))
@@ -445,11 +448,19 @@ def package_files(package):
         raise Failed(f"{package} has no readable provenance record ({PROVENANCE}): {e}")
     if not isinstance(rec, dict) or rec.get("stage") != "package" or not isinstance(rec.get("outputs"), dict):
         raise Failed(f"{package / PROVENANCE} is not the package stage's record")
+    rec_backend = rec.get("backend") or "il2cpp"
+    if rec_backend not in AOT_BACKENDS:
+        raise Failed(f"{package / PROVENANCE}: unsupported AOT backend {rec_backend!r}")
+    if backend is not None and rec_backend != backend:
+        raise Failed(f"{package / PROVENANCE}: package was built for backend {rec_backend!r}, not {backend!r}")
+    wanted_parts = DN2CPP_PACKAGE_PARTS if rec_backend == "dn2cpp" else PACKAGE_PARTS
     listed = rec["outputs"]
     out, h = [], hashlib.sha256()
     for rel in sorted(listed):
         if not isinstance(rel, str) or rel.startswith("/") or "\\" in rel or ":" in rel or ".." in rel.split("/"):
             raise Failed(f"{package / PROVENANCE}: bad output name {rel!r}")
+        if rec_backend == "dn2cpp" and rel.split("/", 1)[0] == "il2cpp_data":
+            raise Failed(f"{package / PROVENANCE}: dn2cpp package must not list Unity il2cpp_data ({rel!r})")
         f = package / rel
         try:
             r = f.resolve(strict=True)
@@ -471,7 +482,7 @@ def package_files(package):
         elif sha256(r) != listed[rel]:
             raise Failed(f"{f} is not the file the package stage wrote; run it again")
     names = {rel for _, rel in out}
-    for part in PACKAGE_PARTS:
+    for part in wanted_parts:
         if part not in names and not any(n.startswith(part + "/") for n in names):
             raise Failed(f"{package}'s record lists no {part}: give the folder build.py's armv7 package stage wrote")
     for d, dirs, files in os.walk(package):
@@ -520,12 +531,29 @@ def unity_digest(unity):
     return content_digest(unity_files(unity))
 
 
+def dn2cpp_files(dn2cpp_root):
+    """dn2cpp core runtime and upstream MIT bdwgc sources needed by runtime/dn2cpp/dn2cpp_vita.cmake."""
+    if not dn2cpp_root:
+        raise Failed("no dn2cpp checkout (--dn2cpp or work/dn2cpp)")
+    root = Path(dn2cpp_root).resolve()
+    if not (root / "runtime" / "core" / "dn2cpp.h").is_file():
+        raise Failed(f"no dn2cpp runtime/core/dn2cpp.h in {root}")
+    if not (root / "third_party" / "bdwgc-upstream" / "extra" / "gc.c").is_file():
+        raise Failed(f"no upstream bdwgc (third_party/bdwgc-upstream/extra/gc.c) in {root}")
+    return files_of(root, DN2CPP_PARTS)
+
+
+def dn2cpp_digest(dn2cpp_root):
+    """content_digest of dn2cpp_files: it names the read-only copy on the build host, and the vpk stage records it."""
+    return content_digest(dn2cpp_files(dn2cpp_root))
+
+
 def retime_script():
     """Loads retime.py on demand (after acquiring the build lock, not at import time)."""
     return (HERE / "retime.py").read_text(encoding="utf-8")
 
 
-def package_snapshot(package):
+def package_snapshot(package, backend=None):
     """Reads and validates a package consistently: returns (files, content_digest, record_digest, title_id).
     Raises Failed if the provenance record or files change while being read."""
     package = Path(package).resolve()
@@ -534,7 +562,7 @@ def package_snapshot(package):
         rec_before = sha256(rec_path)
     except OSError as e:
         raise Failed(f"{package} has no readable provenance record ({PROVENANCE}): {e}")
-    files, digest = package_files(package)
+    files, digest = package_files(package, backend=backend)
     tid = title_id(package)
     try:
         rec_after = sha256(rec_path)
@@ -744,20 +772,18 @@ def send(host, files, remote_dir, digest=None, require_digest=False, lock=None):
     return True, actual_digest
 
 
-def publish_unity(host, files, remote_base=REMOTE, digest=None):
-    """Unity's files, shared by every title's build and never changed once there: unpacked into a per-upload unique
-    folder, verified on the remote host before stamping DIGEST_MARKER, made read-only and renamed into place in one
-    step. Older unverified unity-il2cpp-<hash> folders and bare .sha256 markers are ignored. Returns (published,
-    digest, remote_dir)."""
+def _publish_readonly(host, files, prefix, remote_base=REMOTE, digest=None):
+    """Shared read-only toolchain tree on the build host (unity-il2cpp-v2-* or dn2cpp-v2-*): unpacked into a unique
+    temp folder, verified on the remote host before stamping DIGEST_MARKER, made read-only, and swapped atomically."""
     if digest is None:
         digest = content_digest(files)
     mq = shlex.quote(DIGEST_MARKER)
-    remote_dir = f"{remote_base}/unity-il2cpp-v2-{digest[:16]}"
+    remote_dir = f"{remote_base}/{prefix}-{digest[:16]}"
     q = shlex.quote(remote_dir)
     if ssh(host, f"cat {q}/{mq} 2>/dev/null || true").strip() == digest:
         return False, digest, remote_dir
     data, actual_digest, size = tar_and_digest(files)
-    remote_dir = f"{remote_base}/unity-il2cpp-v2-{actual_digest[:16]}"
+    remote_dir = f"{remote_base}/{prefix}-{actual_digest[:16]}"
     q = shlex.quote(remote_dir)
     if ssh(host, f"cat {q}/{mq} 2>/dev/null || true").strip() == actual_digest:
         return False, actual_digest, remote_dir
@@ -774,6 +800,16 @@ def publish_unity(host, files, remote_base=REMOTE, digest=None):
     if have != actual_digest:
         raise Failed(f"{host}:{remote_dir} holds another copy ({DIGEST_MARKER} {have or 'missing'}); remove it")
     return True, actual_digest, remote_dir
+
+
+def publish_unity(host, files, remote_base=REMOTE, digest=None):
+    """Unity's files, shared by every title's il2cpp build and never changed once there."""
+    return _publish_readonly(host, files, "unity-il2cpp-v2", remote_base=remote_base, digest=digest)
+
+
+def publish_dn2cpp(host, files, remote_base=REMOTE, digest=None):
+    """dn2cpp + upstream bdwgc sources, shared by every title's dn2cpp build and never changed once there."""
+    return _publish_readonly(host, files, "dn2cpp-v2", remote_base=remote_base, digest=digest)
 
 
 def _is_link_or_junction(path):
@@ -884,10 +920,12 @@ def _clear_fail_logs(raw_fail_dir, out, package):
 
 
 def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
-          fail_out=None):
+          fail_out=None, backend="il2cpp", dn2cpp=None):
     """Builds the package into <out>/radical_vita_game.vpk. Returns what it was built from: radical_sources,
-    libil2cpp, package (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt and
-    gc_time_slice_ms. Raises Failed."""
+    libil2cpp (for il2cpp) or dn2cpp (for dn2cpp), backend, package (content digest), package_record (provenance.json
+    SHA-256), title_id, heap_mb, opt and gc_time_slice_ms. Raises Failed."""
+    if backend not in AOT_BACKENDS:
+        raise Failed(f"unsupported AOT backend {backend!r} (expected one of {', '.join(AOT_BACKENDS)})")
     package = Path(package).resolve()
     out = Path(out).resolve()
     if fail_out is not None:
@@ -896,7 +934,7 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
         raw_fail_dir = package.parent / f"{out.name}-failed"
     else:
         raw_fail_dir = out.parent / f"{out.name}-failed"
-    eff = settings(heap_mb, opt, gc_time_slice_ms)
+    eff = settings(heap_mb, opt, 0 if backend == "dn2cpp" else gc_time_slice_ms)
     for d in extra:
         if not CMAKE_DEF.fullmatch(d):
             raise Failed(f"CMake option {d!r}: -DNAME=value only")
@@ -906,16 +944,21 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
     # package during the wait are caught and built under the right title and provenance. Failure-log cleanup runs
     # only after taking remote_lock so a waiting attempt cannot erase an in-flight attempt's logs.
     title_id(package)
-    package_files(package)
-    unity_files(unity)
+    package_files(package, backend=backend)
+    if backend == "dn2cpp":
+        dn2cpp_files(dn2cpp)
+    else:
+        unity_files(unity)
     fail_dir = validate_fail_dir(raw_fail_dir, out, package)
+    suffix = "-dn2cpp" if backend == "dn2cpp" else ""
     for _ in range(4):
         tid = title_id(package)
-        game = f"{REMOTE}/game/{tid}"
-        label = f"radical.game-build={tid}"
-        name = f"radical-game-build-{tid.lower()}-{secrets.token_hex(4)}"
-        with remote_lock(host, f"game-{tid}") as lock:
-            pkg_files, pkg_digest, pkg_rec_digest, cur_tid = package_snapshot(package)
+        slot = f"{tid}{suffix}"
+        game = f"{REMOTE}/game/{slot}"
+        label = f"radical.game-build={slot}"
+        name = f"radical-game-build-{slot.lower()}-{secrets.token_hex(4)}"
+        with remote_lock(host, f"game-{slot}") as lock:
+            pkg_files, pkg_digest, pkg_rec_digest, cur_tid = package_snapshot(package, backend=backend)
             if cur_tid != tid:
                 log(f"package title_id changed during lock wait ({tid} -> {cur_tid}); taking {cur_tid}'s lock")
                 continue
@@ -931,8 +974,14 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
                       f"if [ -n \"$ids\" ]; then {lock_check}docker rm -f $ids >/dev/null; fi; "
                       f"{lock_check}rm -rf {shlex.quote(game)}/out-*",
                 timeout=SSH_ORPHAN_TIMEOUT)
-            unity_list = unity_files(unity)
-            _, u_digest, unity_remote = publish_unity(host, unity_list)
+            u_digest = None
+            d_digest = None
+            if backend == "dn2cpp":
+                dn_list = dn2cpp_files(dn2cpp)
+                _, d_digest, dn_remote = publish_dn2cpp(host, dn_list)
+            else:
+                unity_list = unity_files(unity)
+                _, u_digest, unity_remote = publish_unity(host, unity_list)
             if lock is not None:
                 lock.check_alive()
             src_files = source_files()
@@ -957,11 +1006,16 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
                 f"|| {{ echo 'remote pkg changed' >&2; exit {LOCK_LOST_RC}; }}; "
             )
 
-            defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{tid}/pkg",
-                    f"-DUNITY_IL2CPP=/w/{Path(unity_remote).name}", f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}",
-                    f"-DRADICAL_OPT={eff['opt']}"] + gc_defs(eff) + list(extra)
+            if backend == "dn2cpp":
+                defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{slot}/pkg",
+                        "-DRADICAL_AOT_BACKEND=dn2cpp", f"-DDN2CPP_ROOT=/w/{Path(dn_remote).name}",
+                        f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}", f"-DRADICAL_DN2CPP_OPT={eff['opt']}"] + list(extra)
+            else:
+                defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{slot}/pkg",
+                        f"-DUNITY_IL2CPP=/w/{Path(unity_remote).name}", f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}",
+                        f"-DRADICAL_OPT={eff['opt']}"] + gc_defs(eff) + list(extra)
             cmake = " ".join(shlex.quote(d) for d in defs)
-            stage_q = shlex.quote(f"/w/game/{tid}/{stage_rel}")
+            stage_q = shlex.quote(f"/w/game/{slot}/{stage_rel}")
             bid_q = shlex.quote(build_id)
             pairs = " ".join(f"{shlex.quote(rmt)}:{shlex.quote(loc)}" for rmt, loc in ARTIFACTS)
             locals_sh = " ".join(shlex.quote(loc) for _, loc in ARTIFACTS)
@@ -973,7 +1027,7 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
 bid={bid_q}
 stage=setup
 trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "$rc" -ne {LOCK_LOST_RC} ]; then printf "{BUILD_STAGE_PREFIX}%s %s\\n" "$bid" "$stage"; fi' EXIT
-cd /w/game/{tid}
+cd /w/game/{slot}
 {c_lock_check}{c_inputs_check}
 out_dir={stage_q}
 rm -rf "$out_dir"
@@ -1178,15 +1232,22 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
         log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {out}")
         if not (out / "radical_vita_game.vpk").is_file():
             raise Failed(f"no VPK came back from {host}")
-        return {"radical_sources": src_digest, "libil2cpp": u_digest, "package": pkg_digest,
-                "package_record": pkg_rec_digest, "title_id": tid, **eff}
+        res = {"radical_sources": src_digest, "backend": backend, "package": pkg_digest,
+               "package_record": pkg_rec_digest, "title_id": tid, **eff}
+        if backend == "dn2cpp":
+            res["dn2cpp"] = d_digest
+        else:
+            res["libil2cpp"] = u_digest
+        return res
     raise Failed("package title_id kept changing while waiting for the lock")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False)
     ap.add_argument("--package", required=True)
-    ap.add_argument("--unity", required=True, help="the extracted Unity editor's Editor/Data")
+    ap.add_argument("--backend", choices=AOT_BACKENDS, default="il2cpp", help="AOT runtime backend (default il2cpp)")
+    ap.add_argument("--unity", help="the extracted Unity editor's Editor/Data (required for --backend il2cpp)")
+    ap.add_argument("--dn2cpp", help="dn2cpp checkout root (required for --backend dn2cpp)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--host", default="green")
     ap.add_argument("--jobs", type=int, default=12)
@@ -1195,8 +1256,13 @@ def main():
     ap.add_argument("--gc-time-slice-ms", type=int, help="incremental GC time slice; 0: the GC stops the world (default 3)")
     ap.add_argument("cmake", nargs="*", help="more -DNAME=value options for CMake")
     a = ap.parse_args()
+    if a.backend == "il2cpp" and not a.unity:
+        ap.error("--unity is required for --backend il2cpp")
+    if a.backend == "dn2cpp" and not a.dn2cpp:
+        ap.error("--dn2cpp is required for --backend dn2cpp")
     try:
-        build(a.package, a.unity, a.out, a.host, a.jobs, a.heap_mb, a.opt, a.cmake, a.gc_time_slice_ms)
+        build(a.package, a.unity, a.out, a.host, a.jobs, a.heap_mb, a.opt, a.cmake, a.gc_time_slice_ms,
+              backend=a.backend, dn2cpp=a.dn2cpp)
     except Failed as e:
         sys.exit(str(e))
 
