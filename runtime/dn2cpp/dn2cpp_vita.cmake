@@ -76,6 +76,7 @@ add_library(dn2cpp_vita_runtime STATIC
   ${_DN_CORE_SRCS}
   ${_DN_INTRINSIC_SRCS}
   "${_RAD_DN}/dn2cpp_pal_vita.cpp"
+  "${_RAD_DN}/dn2cpp_win32_vita_shim.cpp"
   "${_RAD_DN}/dn2cpp_radical.cpp"
 )
 target_include_directories(dn2cpp_vita_runtime PUBLIC ${RADICAL_DN2CPP_INCLUDES})
