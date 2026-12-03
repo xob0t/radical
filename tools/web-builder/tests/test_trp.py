@@ -590,6 +590,21 @@ class TrpUnitTests(unittest.TestCase):
                 build_mod.main(['--arch', 'x64', '--vita-trophy', f'{comm_id}={trp_path}', 'package'])
             self.assertIn('--vita-trophy is for --arch armv7', str(ctx.exception))
 
+    def test_effective_trophy_comm_id_matches_host_parser(self):
+        pkg = self.tmp / 'cfg_pkg'
+        pkg.mkdir()
+        cfg = pkg / 'radical-game.txt'
+        cfg.write_text('title_id DEMO00001\n', encoding='utf-8')
+        self.assertEqual(build_mod._effective_trophy_comm_id(pkg, 'DEMO00001'), 'DEMO00001_00')
+
+        # Tab separator and last-occurrence wins.
+        cfg.write_text('trophy_comm_id FIRST0001_00\ntrophy_comm_id\tSECOND001_01\n', encoding='utf-8')
+        self.assertEqual(build_mod._effective_trophy_comm_id(pkg, 'DEMO00001'), 'SECOND001_01')
+
+        # Trailing empty value clears back to default <title_id>_00 just like hosts/vita/game_main.cpp.
+        cfg.write_text('trophy_comm_id\tCUSTOM001_01\ntrophy_comm_id\n', encoding='utf-8')
+        self.assertEqual(build_mod._effective_trophy_comm_id(pkg, 'DEMO00001'), 'DEMO00001_00')
+
     def test_livearea_and_trophy_vpk_injection_compose(self):
         import livearea
 

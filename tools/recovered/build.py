@@ -1424,17 +1424,27 @@ def parse_vita_trophy_arg(value):
 
 
 def _effective_trophy_comm_id(package_dir: Path, title_id: str) -> str:
-    """Returns the trophy NP comm ID the Vita host will load from `radical-game.txt` (default `<title_id>_00`)."""
+    """Returns the trophy NP comm ID the Vita host will load from `radical-game.txt` (default `<title_id>_00`).
+
+    Matches hosts/vita/game_main.cpp's `read_config` semantics: splits on the first space/tab, trims `" \\t\\r\\n"`,
+    and lets the last `trophy_comm_id` line win (an empty value resets to the default `<title_id>_00`).
+    """
     cfg = Path(package_dir) / "radical-game.txt"
+    comm_id = ""
     if cfg.is_file():
         for raw in cfg.read_text(encoding="utf-8").splitlines():
-            line = raw.strip()
+            line = raw.strip(" \t\r\n")
             if not line or line.startswith("#"):
                 continue
-            key, _, val = line.partition(" ")
-            if key == "trophy_comm_id" and val.strip():
-                return val.strip()
-    return f"{title_id}_00"
+            m = re.search(r"[ \t]", line)
+            if m is None:
+                key, val = line, ""
+            else:
+                key = line[:m.start()]
+                val = line[m.start():].strip(" \t\r\n")
+            if key == "trophy_comm_id":
+                comm_id = val
+    return comm_id if comm_id else f"{title_id}_00"
 
 
 def stage_vpk(p, a):
