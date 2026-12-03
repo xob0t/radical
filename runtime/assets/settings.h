@@ -8,7 +8,17 @@
 
 #include "serialize/classes.h"
 
+namespace radical::serialize {
+class AssetDatabase;
+}
+
 namespace radical::assets {
+
+struct SortingLayer {
+    std::string name;
+    uint32_t unique_id = 0;
+    int32_t order = 0;  // 0-based draw order (index in TagManager.m_SortingLayers)
+};
 
 struct Settings {
     bool loaded = false;
@@ -32,16 +42,24 @@ struct Settings {
     // InputManager axes, for the input system later (no devices yet).
     std::vector<serialize::unity::InputAxis> input_axes;
     // TagManager
-    std::vector<std::string> tags;    // custom tags; m_Tag 20000 + i
-    std::vector<std::string> layers;  // 32 layer names
+    std::vector<std::string> tags;          // custom tags; m_Tag 20000 + i
+    std::vector<std::string> layers;        // 32 layer names
+    std::vector<SortingLayer> sorting_layers;  // m_SortingLayers in draw order
     // BuildSettings: scene paths in build order (scene i is the file "level<i>")
     std::vector<std::string> scenes;
 };
+
+// Parses settings from an AssetDatabase into a Settings struct (used by settings() and unit tests).
+Settings read_settings(serialize::AssetDatabase& db);
 
 // Reads the settings (once; later calls return the same). Defaults stay where data is missing.
 const Settings& settings();
 
 // The tag string for a GameObject's m_Tag.
 std::string tag_name(uint16_t tag);
+
+// Sorting layer draw order for a SortingLayer uniqueID (falls back to Default layer's order, or 0).
+int32_t sorting_layer_order(const Settings& s, uint32_t unique_id);
+int32_t sorting_layer_order(uint32_t unique_id);
 
 }  // namespace radical::assets

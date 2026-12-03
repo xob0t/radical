@@ -314,6 +314,93 @@ class PackLoad(unittest.TestCase):
                 f.write_bytes(old)
         self.assertEqual(packs.load(d, self.env).digest, first)
 
+    def test_mono_pack_load(self):
+        data = {
+            "format": 1,
+            "name": "mono-demo",
+            "game": {
+                "scripting": "mono",
+                "install": "${DEMO_GAME}",
+                "binary": "Demo.exe",
+                "managed_dir": "Demo_Data/Managed",
+                "builds": [
+                    {
+                        "name": "Steam v1",
+                        "binary": "1" * 64,
+                        "files": {
+                            "Demo_Data/Managed/Assembly-CSharp.dll": "2" * 64,
+                            "Demo_Data/Managed/Helper.dll": "3" * 64,
+                        },
+                    },
+                    {
+                        "name": "GOG v1",
+                        "files": {
+                            "Demo_Data/Managed/Assembly-CSharp.dll": "4" * 64,
+                        },
+                    },
+                ],
+            },
+            "assemblies": [{"name": "Assembly-CSharp"}, {"name": "Helper"}],
+        }
+        p = packs.load(self.write(data, "mono-ok"), self.env)
+        self.assertEqual(p.scripting, "mono")
+        self.assertTrue(p.is_mono)
+        self.assertIsNone(p.metadata)
+        self.assertEqual(p.binary, Path("Demo.exe"))
+        self.assertEqual(p.managed_dir, Path("Demo_Data/Managed"))
+        self.assertEqual(p.data, Path("Demo_Data"))
+        self.assertEqual(len(p.builds), 2)
+        key1 = (
+            ("Demo.exe", "1" * 64),
+            ("Demo_Data/Managed/Assembly-CSharp.dll", "2" * 64),
+            ("Demo_Data/Managed/Helper.dll", "3" * 64),
+        )
+        key2 = (("Demo_Data/Managed/Assembly-CSharp.dll", "4" * 64),)
+        self.assertEqual(p.builds[key1], "Steam v1")
+        self.assertEqual(p.builds[key2], "GOG v1")
+        # Explicit scripting: "il2cpp" stays identical to default.
+        il = copy.deepcopy(FULL)
+        il["game"]["scripting"] = "il2cpp"
+        p_il = packs.load(self.write(il, "explicit-il2cpp"), self.env)
+        self.assertEqual(p_il.scripting, "il2cpp")
+        self.assertFalse(p_il.is_mono)
+
+    def test_mono_pack_refused(self):
+        base = {
+            "format": 1,
+            "name": "mono-bad",
+            "game": {
+                "scripting": "mono",
+                "managed_dir": "Demo_Data/Managed",
+                "builds": [{"name": "v1", "files": {"Demo_Data/Managed/Game.dll": "a" * 64}}],
+            },
+            "assemblies": [{"name": "Game"}],
+        }
+
+        def check_bad(change, text):
+            d = copy.deepcopy(base)
+            change(d)
+            with self.assertRaises(packs.PackError) as e:
+                packs.load(self.write(d, "mono-bad"), self.env)
+            self.assertIn(text, str(e.exception))
+
+        check_bad(lambda d: d["game"].update(scripting="wasm"), "game.scripting")
+        check_bad(lambda d: d["game"].pop("managed_dir"), "missing managed_dir")
+        check_bad(lambda d: d["game"].update(managed_dir="Demo/Managed"), "Mono players keep it")
+        check_bad(lambda d: d["game"].update(managed_dir="Demo_Data/Other"), "Mono players keep it")
+        check_bad(lambda d: d["game"].update(metadata="Demo_Data/il2cpp_data/Metadata/global-metadata.dat"),
+                  "unknown key metadata")
+        check_bad(lambda d: d["game"]["builds"][0].pop("files"), "missing files")
+        check_bad(lambda d: d["game"]["builds"][0].update(files={}), "non-empty object")
+        check_bad(lambda d: d["game"]["builds"][0].update(files={"../escape.dll": "a" * 64}), "inside the game install")
+        check_bad(lambda d: d["game"]["builds"][0].update(files={"Demo_Data/Managed/Game.dll": "Z" * 64}), "SHA-256")
+        check_bad(lambda d: d["game"]["builds"][0].update(binary="b" * 64), "game.binary must be set")
+        check_bad(lambda d: d["game"]["builds"][0].update(
+            files={"Demo_Data/Managed/Game.dll": "a" * 64, "demo_data/managed/game.dll": "a" * 64}),
+            "name the same file")
+        check_bad(lambda d: d["game"]["builds"].append({"name": "dup", "files": {"Demo_Data/Managed/Game.dll": "a" * 64}}),
+                  "same hashes")
+
 
 if __name__ == "__main__":
     unittest.main()

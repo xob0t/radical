@@ -15,10 +15,10 @@ namespace u = serialize::unity;
 // PlayerSettings fields beyond the loader's binding.
 struct PlayerData {
     std::string company_name, product_name;
-    int32_t default_screen_width = 1024, default_screen_height = 768;
-    int32_t active_color_space = 0;
+    int32_t default_screen_width = -1, default_screen_height = -1;
+    int32_t active_color_space = -1;
     bool run_in_background = false;
-    int32_t fullscreen_mode = 1;
+    int32_t fullscreen_mode = -1;
 };
 #define PF(path, kind, member) \
     ser::Field { path, ser::FieldKind::kind, static_cast<uint32_t>(offsetof(PlayerData, member)), nullptr, nullptr, true }
@@ -34,53 +34,131 @@ const ser::Field kPlayerFields[] = {
 #undef PF
 const ser::FieldTable kPlayerTable = {"PlayerSettings (assets)", kPlayerFields, sizeof(kPlayerFields) / sizeof(kPlayerFields[0])};
 
+struct SortingLayerData {
+    std::string name;
+    uint32_t unique_id = 0;
+};
+const ser::Field kSortingLayerFields[] = {
+    {"name", ser::FieldKind::String, static_cast<uint32_t>(offsetof(SortingLayerData, name)), nullptr, nullptr, false},
+    {"uniqueID", ser::FieldKind::U32, static_cast<uint32_t>(offsetof(SortingLayerData, unique_id)), nullptr, nullptr, false},
+};
+const ser::FieldTable kSortingLayerElem = {"SortingLayerEntry", kSortingLayerFields, 2};
+const ser::ArrayOps kSortingLayerVec = {&kSortingLayerElem, ser::vec_resize<std::vector<SortingLayerData>>,
+                                        ser::vec_at<std::vector<SortingLayerData>>};
+
 struct TagData {
     std::vector<std::string> tags, layers;
+    std::vector<SortingLayerData> sorting_layers;
 };
 const ser::Field kStringElemFields[] = {{"", ser::FieldKind::String, 0}};
 const ser::FieldTable kStringElem = {"string", kStringElemFields, 1};
 const ser::ArrayOps kStringVec = {&kStringElem, ser::vec_resize<std::vector<std::string>>,
                                   ser::vec_at<std::vector<std::string>>};
 const ser::Field kTagFields[] = {
-    {"tags", ser::FieldKind::Array, static_cast<uint32_t>(offsetof(TagData, tags)), nullptr, &kStringVec},
-    {"layers", ser::FieldKind::Array, static_cast<uint32_t>(offsetof(TagData, layers)), nullptr, &kStringVec},
+    {"tags", ser::FieldKind::Array, static_cast<uint32_t>(offsetof(TagData, tags)), nullptr, &kStringVec, false},
+    {"layers", ser::FieldKind::Array, static_cast<uint32_t>(offsetof(TagData, layers)), nullptr, &kStringVec, false},
+    {"m_SortingLayers", ser::FieldKind::Array, static_cast<uint32_t>(offsetof(TagData, sorting_layers)), nullptr,
+     &kSortingLayerVec, true},
 };
-const ser::FieldTable kTagTable = {"TagManager", kTagFields, 2};
+const ser::FieldTable kTagTable = {"TagManager", kTagFields, sizeof(kTagFields) / sizeof(kTagFields[0])};
 
 constexpr int32_t kTagManagerClassId = 78;
 
 Settings g_settings;
 bool g_tried = false;
 
-ser::ObjectHandle manager(int32_t class_id) {
-    ser::SerializedFile* ggm = db().file("globalgamemanagers");
+ser::ObjectHandle manager(ser::AssetDatabase& d, int32_t class_id) {
+    ser::SerializedFile* ggm = d.file("globalgamemanagers");
     if (!ggm) return {};
     for (const ser::ObjectInfo& o : ggm->objects())
         if (o.class_id == class_id) return {ggm, &o};
     return {};
 }
 
+// Reads Unity's <data_dir>/app.info: line 1 = companyName, line 2 = productName.
+bool read_app_info(ser::AssetDatabase& d, std::string& company, std::string& product) {
+    company.clear();
+    product.clear();
+    if (d.data_dir().empty()) return false;
+    std::unique_ptr<ser::IFile> f = d.file_system().open(ser::join_path(d.data_dir(), "app.info"));
+    if (!f) return false;
+    uint64_t sz = f->size();
+    if (sz == 0 || sz > 65536) return false;
+    std::string text(static_cast<size_t>(sz), '\0');
+    if (!f->read(0, &text[0], text.size())) return false;
+    // Strip optional UTF-8 BOM.
+    size_t start = 0;
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF) {
+        start = 3;
+    }
+    auto next_line = [&](std::string& out) -> bool {
+        if (start >= text.size()) return false;
+        size_t nl = text.find('\n', start);
+        size_t end = (nl == std::string::npos) ? text.size() : nl;
+        if (end > start && text[end - 1] == '\r') --end;
+        out.assign(text, start, end - start);
+        start = (nl == std::string::npos) ? text.size() : nl + 1;
+        return true;
+    };
+    bool got1 = next_line(company);
+    bool got2 = next_line(product);
+    return (got1 && !company.empty()) || (got2 && !product.empty());
+}
+
 }  // namespace
 
-const Settings& settings() {
-    if (g_tried || !is_open()) return g_settings;
-    g_tried = true;
-    Settings& s = g_settings;
-    ser::AssetDatabase& d = db();
+Settings read_settings(ser::AssetDatabase& d) {
+    Settings s;
 
     PlayerData pd;
-    if (d.load_into(manager(u::PlayerSettings::kClassId), kPlayerTable, &pd)) {
+    const bool ps_full = d.load_into(manager(d, u::PlayerSettings::kClassId), kPlayerTable, &pd);
+    if (ps_full) {
         s.company_name = pd.company_name;
         s.product_name = pd.product_name;
-        s.default_screen_width = pd.default_screen_width;
-        s.default_screen_height = pd.default_screen_height;
-        s.active_color_space = pd.active_color_space;
+        if (pd.default_screen_width > 0) s.default_screen_width = pd.default_screen_width;
+        if (pd.default_screen_height > 0) s.default_screen_height = pd.default_screen_height;
+        if (pd.active_color_space >= 0) s.active_color_space = pd.active_color_space;
         s.run_in_background = pd.run_in_background;
-        s.fullscreen_mode = pd.fullscreen_mode;
+        if (pd.fullscreen_mode >= 0) s.fullscreen_mode = pd.fullscreen_mode;
     } else {
-        RWARN("settings", "no PlayerSettings");
+        // PlayerSettings type trees can drift in minor Unity releases (e.g. 6000.3.23f1 vs 6000.3f1):
+        // keep any fields that parsed cleanly before EOF/drift and fall back to <data_dir>/app.info.
+        bool any_partial = false;
+        if (!pd.company_name.empty()) { s.company_name = pd.company_name; any_partial = true; }
+        if (!pd.product_name.empty()) { s.product_name = pd.product_name; any_partial = true; }
+        if (pd.default_screen_width > 0 && pd.default_screen_width <= 32768) {
+            s.default_screen_width = pd.default_screen_width;
+            any_partial = true;
+        }
+        if (pd.default_screen_height > 0 && pd.default_screen_height <= 32768) {
+            s.default_screen_height = pd.default_screen_height;
+            any_partial = true;
+        }
+        if (pd.active_color_space == 0 || pd.active_color_space == 1) {
+            s.active_color_space = pd.active_color_space;
+            any_partial = true;
+        }
+        if (any_partial) s.run_in_background = pd.run_in_background;
+        if (pd.fullscreen_mode >= 0 && pd.fullscreen_mode <= 4) {
+            s.fullscreen_mode = pd.fullscreen_mode;
+            any_partial = true;
+        }
+        std::string app_company, app_product;
+        const bool got_app_info = read_app_info(d, app_company, app_product);
+        if (got_app_info) {
+            if (!app_company.empty()) s.company_name = app_company;
+            if (!app_product.empty()) s.product_name = app_product;
+        }
+        if (any_partial || got_app_info) {
+            RWARN("settings", "PlayerSettings read incomplete; used %s",
+                  (any_partial && got_app_info) ? "partial PlayerSettings + app.info"
+                  : got_app_info ? "app.info fallback" : "partial PlayerSettings");
+        } else {
+            RWARN("settings", "no PlayerSettings");
+        }
     }
-    if (const u::TimeManager* tm = d.get<u::TimeManager>(manager(u::TimeManager::kClassId))) {
+    if (const u::TimeManager* tm = d.get<u::TimeManager>(manager(d, u::TimeManager::kClassId))) {
         s.fixed_delta_time = tm->fixed_timestep();
         s.maximum_delta_time = tm->maximum_timestep;
         s.time_scale = tm->time_scale;
@@ -88,7 +166,7 @@ const Settings& settings() {
     } else {
         RWARN("settings", "no TimeManager");
     }
-    if (const u::QualitySettings* qs = d.get<u::QualitySettings>(manager(u::QualitySettings::kClassId))) {
+    if (const u::QualitySettings* qs = d.get<u::QualitySettings>(manager(d, u::QualitySettings::kClassId))) {
         s.quality_level = qs->current_quality;
         if (qs->current_quality >= 0 && size_t(qs->current_quality) < qs->levels.size())
             s.quality_name = qs->levels[size_t(qs->current_quality)].name;
@@ -96,14 +174,22 @@ const Settings& settings() {
     } else {
         RWARN("settings", "no QualitySettings");
     }
-    if (const u::InputManager* im = d.get<u::InputManager>(manager(u::InputManager::kClassId)))
+    if (const u::InputManager* im = d.get<u::InputManager>(manager(d, u::InputManager::kClassId)))
         s.input_axes = im->axes;
     TagData td;
-    if (d.load_into(manager(kTagManagerClassId), kTagTable, &td)) {
-        s.tags = td.tags;
-        s.layers = td.layers;
+    if (d.load_into(manager(d, kTagManagerClassId), kTagTable, &td)) {
+        s.tags = std::move(td.tags);
+        s.layers = std::move(td.layers);
+        s.sorting_layers.reserve(td.sorting_layers.size());
+        for (size_t i = 0; i < td.sorting_layers.size(); ++i) {
+            SortingLayer sl;
+            sl.name = std::move(td.sorting_layers[i].name);
+            sl.unique_id = td.sorting_layers[i].unique_id;
+            sl.order = static_cast<int32_t>(i);
+            s.sorting_layers.push_back(std::move(sl));
+        }
     }
-    if (const u::BuildSettings* bs = d.get<u::BuildSettings>(manager(u::BuildSettings::kClassId))) s.scenes = bs->scenes;
+    if (const u::BuildSettings* bs = d.get<u::BuildSettings>(manager(d, u::BuildSettings::kClassId))) s.scenes = bs->scenes;
     s.loaded = true;
 
     RLOG("settings", "PlayerSettings: company '%s', product '%s', default screen %dx%d, color space %s",
@@ -114,10 +200,18 @@ const Settings& settings() {
          s.time_scale);
     RLOG("settings", "QualitySettings: level %d '%s', vSyncCount %d", s.quality_level, s.quality_name.c_str(),
          s.vsync_count);
-    RLOG("settings", "InputManager: %zu axes; TagManager: %zu tags, %zu layers; BuildSettings: %zu scenes",
-         s.input_axes.size(), s.tags.size(), s.layers.size(), s.scenes.size());
+    RLOG("settings",
+         "InputManager: %zu axes; TagManager: %zu tags, %zu layers, %zu sorting layers; BuildSettings: %zu scenes",
+         s.input_axes.size(), s.tags.size(), s.layers.size(), s.sorting_layers.size(), s.scenes.size());
     for (size_t i = 0; i < s.scenes.size(); i++) RLOG("settings", "  scene %zu: %s", i, s.scenes[i].c_str());
     return s;
+}
+
+const Settings& settings() {
+    if (g_tried || !is_open()) return g_settings;
+    g_tried = true;
+    g_settings = read_settings(db());
+    return g_settings;
 }
 
 std::string tag_name(uint16_t tag) {
@@ -133,6 +227,19 @@ std::string tag_name(uint16_t tag) {
     const Settings& s = settings();
     if (tag >= 20000 && size_t(tag - 20000) < s.tags.size()) return s.tags[tag - 20000];
     return "Untagged";
+}
+
+int32_t sorting_layer_order(const Settings& s, uint32_t unique_id) {
+    int32_t default_order = 0;
+    for (const SortingLayer& sl : s.sorting_layers) {
+        if (sl.unique_id == unique_id) return sl.order;
+        if (sl.unique_id == 0) default_order = sl.order;
+    }
+    return default_order;
+}
+
+int32_t sorting_layer_order(uint32_t unique_id) {
+    return sorting_layer_order(settings(), unique_id);
 }
 
 }  // namespace radical::assets

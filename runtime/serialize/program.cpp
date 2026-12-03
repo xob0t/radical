@@ -369,6 +369,7 @@ bool Program::run_block(uint32_t block, ByteReader& r, uint8_t* dst, uint64_t ob
             case Prim::Double: f = r.f64(); cls = 2; break;
             default: return false;
             }
+            if (!r.ok()) return false;
             store(dst + op.offset, op.dst, i, u, f, cls);
             break;
         }

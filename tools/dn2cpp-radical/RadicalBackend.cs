@@ -12,10 +12,46 @@ internal sealed class RadicalBackend : IEmitBackend
     {
         "Awake", "Start", "Update", "FixedUpdate", "LateUpdate",
         "OnEnable", "OnDisable", "OnDestroy",
-        "OnPreCull", "OnPreRender", "OnPostRender", "OnRenderImage",
+        "OnPreCull", "OnPreRender", "OnPostRender", "OnRenderImage", "OnWillRenderObject",
+        "OnBecameVisible", "OnBecameInvisible",
         "OnApplicationQuit", "OnApplicationPause", "OnApplicationFocus",
         "OnGUI", "Reset",
+        "OnTriggerEnter2D", "OnTriggerStay2D", "OnTriggerExit2D",
+        "OnCollisionEnter2D", "OnCollisionStay2D", "OnCollisionExit2D",
+        "OnTriggerEnter", "OnTriggerStay", "OnTriggerExit",
+        "OnCollisionEnter", "OnCollisionStay", "OnCollisionExit",
+        "OnAnimatorMove", "OnAnimatorIK",
+        "OnTransformParentChanged", "OnTransformChildrenChanged",
+        "OnRectTransformDimensionsChange", "OnCanvasGroupChanged", "OnDidApplyAnimationProperties",
+        "OnParticleSystemStopped",
     };
+
+    private static readonly HashSet<string> s_scriptableObjectMessages = new(StringComparer.Ordinal)
+    {
+        "Awake", "OnEnable", "OnDisable", "OnDestroy", "Reset",
+    };
+
+    private static readonly HashSet<string> s_stateMachineBehaviourMethods = new(StringComparer.Ordinal)
+    {
+        "OnStateEnter", "OnStateUpdate", "OnStateExit",
+        "OnStateMove", "OnStateIK",
+        "OnStateMachineEnter", "OnStateMachineExit",
+    };
+
+    private static readonly HashSet<string> s_playableBehaviourMethods = new(StringComparer.Ordinal)
+    {
+        "OnGraphStart", "OnGraphStop",
+        "OnPlayableCreate", "OnPlayableDestroy",
+        "OnBehaviourDelay", "OnBehaviourPlay", "OnBehaviourPause",
+        "PrepareData", "PrepareFrame", "ProcessFrame",
+    };
+
+    private static readonly HashSet<string> s_playableAssetMethods = new(StringComparer.Ordinal)
+    {
+        "CreatePlayable", "get_duration", "get_outputs",
+    };
+
+    private sealed record PreserveRule(string? Assembly, string TypeName, string? MethodName, string? FullSignature, bool AllMethods);
 
     private static readonly HashSet<string> s_unityEngineCoreClasses = new(StringComparer.Ordinal)
     {
@@ -47,13 +83,204 @@ internal sealed class RadicalBackend : IEmitBackend
 
     private readonly RadicalCallIntrinsics _callIntrinsics = new();
     private readonly bool _rootAllAppMethods;
+    private readonly HashSet<string> _rootAssemblies = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<PreserveRule> _preserveRules = new();
+    private readonly HashSet<string> _preserveGlobalMessages = new(StringComparer.Ordinal);
     private readonly List<ClassInfo> _seededClasses = new();
     private readonly HashSet<ClassInfo> _seededListClasses = new();
 
-    public RadicalBackend(bool rootAllAppMethods = true)
+    public RadicalBackend(
+        bool rootAllAppMethods = true,
+        IEnumerable<string>? rootAssemblies = null,
+        IEnumerable<string>? preserveListPaths = null)
     {
         _rootAllAppMethods = rootAllAppMethods;
+        if (rootAssemblies is not null)
+        {
+            foreach (string raw in rootAssemblies)
+            {
+                string trimmed = raw.Trim();
+                if (trimmed.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                    trimmed = trimmed[..^4];
+                if (!string.IsNullOrEmpty(trimmed))
+                    _rootAssemblies.Add(trimmed);
+            }
+        }
+        if (preserveListPaths is not null)
+        {
+            foreach (string path in preserveListPaths)
+                LoadPreserveList(path);
+        }
     }
+
+    private void LoadPreserveList(string path)
+    {
+        foreach (string rawLine in File.ReadLines(path))
+        {
+            string line = rawLine.Trim();
+            if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
+                continue;
+            string? asmFilter = null;
+            int tabIdx = line.IndexOf('\t');
+            if (tabIdx > 0)
+            {
+                asmFilter = NormalizeAssemblyName(line[..tabIdx]);
+                line = line[(tabIdx + 1)..].Trim();
+            }
+            else if (line.StartsWith('['))
+            {
+                int close = line.IndexOf(']');
+                if (close > 1)
+                {
+                    asmFilter = NormalizeAssemblyName(line[1..close]);
+                    line = line[(close + 1)..].Trim();
+                }
+            }
+            if (string.IsNullOrEmpty(line))
+                continue;
+
+            if (line.StartsWith("::", StringComparison.Ordinal))
+            {
+                string msgName = line[2..].Trim();
+                if (!string.IsNullOrEmpty(msgName))
+                    _preserveGlobalMessages.Add(msgName);
+                continue;
+            }
+
+            int sep = line.IndexOf("::", StringComparison.Ordinal);
+            if (sep < 0)
+            {
+                string typeName = NormalizeTypeName(line);
+                _preserveRules.Add(new PreserveRule(asmFilter, typeName, null, null, AllMethods: true));
+            }
+            else
+            {
+                string typeName = NormalizeTypeName(line[..sep].Trim());
+                string member = line[(sep + 2)..].Trim();
+                if (string.IsNullOrEmpty(typeName) || string.IsNullOrEmpty(member))
+                    continue;
+                if (member == "*")
+                {
+                    _preserveRules.Add(new PreserveRule(asmFilter, typeName, null, null, AllMethods: true));
+                }
+                else if (member.Contains('('))
+                {
+                    string normSig = typeName + "::" + member.Replace('+', '/');
+                    string mName = member[..member.IndexOf('(')];
+                    _preserveRules.Add(new PreserveRule(asmFilter, typeName, mName, normSig, AllMethods: false));
+                }
+                else
+                {
+                    _preserveRules.Add(new PreserveRule(asmFilter, typeName, member, null, AllMethods: false));
+                }
+            }
+        }
+    }
+
+    private static string NormalizeAssemblyName(string raw)
+    {
+        string s = raw.Trim();
+        if (s.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+            s = s[..^4];
+        return s;
+    }
+
+    private static string NormalizeTypeName(string raw) => raw.Trim().Replace('+', '/');
+
+    internal static bool IsCoreUnityEngineModule(string? asmName)
+    {
+        if (string.IsNullOrEmpty(asmName)) return false;
+        if (asmName.Equals("UnityEngine", StringComparison.OrdinalIgnoreCase)) return true;
+        return asmName.StartsWith("UnityEngine.", StringComparison.OrdinalIgnoreCase)
+            && asmName.EndsWith("Module", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool IsRootAssembly(Compilation c, ClassInfo cls)
+        => cls.Module == c.AppModule
+           || _rootAssemblies.Contains(cls.Module.AssemblyName ?? "");
+
+    private bool IsClassPreserved(ClassInfo cls)
+    {
+        if (_preserveRules.Count == 0) return false;
+        string clsName = cls.FullName.Replace('+', '/');
+        string asmName = cls.Module.AssemblyName ?? "";
+        foreach (var r in _preserveRules)
+        {
+            if (r.Assembly is not null && !r.Assembly.Equals(asmName, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (r.TypeName.Equals(clsName, StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    private bool IsMethodPreserved(ClassInfo cls, MethodInfo m)
+    {
+        if (_preserveRules.Count == 0) return false;
+        string clsName = cls.FullName.Replace('+', '/');
+        string asmName = cls.Module.AssemblyName ?? "";
+        string? fullSig = null;
+        foreach (var r in _preserveRules)
+        {
+            if (r.Assembly is not null && !r.Assembly.Equals(asmName, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!r.TypeName.Equals(clsName, StringComparison.Ordinal))
+                continue;
+            if (r.AllMethods)
+                return true;
+            if (r.FullSignature is not null)
+            {
+                fullSig ??= RadicalCallIntrinsics.IcallFullName(m);
+                if (r.FullSignature.Equals(fullSig, StringComparison.Ordinal))
+                    return true;
+            }
+            else if (r.MethodName is not null && r.MethodName.Equals(m.Name, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ImplementsInterface(ClassInfo cls, string interfaceFullName)
+    {
+        var visited = new HashSet<ClassInfo>();
+        var stack = new Stack<ClassInfo>();
+        for (ClassInfo? cur = cls; cur is not null; cur = cur.BaseClass)
+        {
+            foreach (string ext in cur.ExternalInterfaceNames)
+            {
+                if (ext == interfaceFullName) return true;
+            }
+            foreach (var itf in cur.Interfaces)
+            {
+                if (visited.Add(itf)) stack.Push(itf);
+            }
+        }
+        while (stack.Count > 0)
+        {
+            var cur = stack.Pop();
+            if (cur.FullName == interfaceFullName) return true;
+            foreach (string ext in cur.ExternalInterfaceNames)
+            {
+                if (ext == interfaceFullName) return true;
+            }
+            foreach (var parent in cur.Interfaces)
+            {
+                if (visited.Add(parent)) stack.Push(parent);
+            }
+        }
+        return false;
+    }
+
+    private static bool IsSerializationCallbackMethod(MethodInfo m)
+        => m.Name == "OnBeforeSerialize"
+           || m.Name == "OnAfterDeserialize"
+           || m.Name == "UnityEngine.ISerializationCallbackReceiver.OnBeforeSerialize"
+           || m.Name == "UnityEngine.ISerializationCallbackReceiver.OnAfterDeserialize";
+
+    private static bool HasRuntimeInitializeOnLoadMethod(MethodInfo m)
+        => m.HasMethodAttribute("UnityEngine.RuntimeInitializeOnLoadMethodAttribute");
 
     public string RuntimeHeader => "dn2cpp_radical.h";
 
@@ -140,13 +367,20 @@ internal sealed class RadicalBackend : IEmitBackend
                 continue;
             }
 
-            bool isUnityModule = asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase);
+            bool isCoreUnity = IsCoreUnityEngineModule(asmName);
             bool isUnityCore = s_unityEngineCoreClasses.Contains(cls.FullName);
-            bool isGameScript = !isUnityModule && (
+            bool isRootAsm = IsRootAssembly(c, cls);
+            bool isPreserved = IsClassPreserved(cls);
+            bool isGameScript = !isCoreUnity && (
                 InheritsFrom(cls, "UnityEngine.MonoBehaviour")
                 || InheritsFrom(cls, "UnityEngine.ScriptableObject")
-                || (_rootAllAppMethods && cls.Module == c.AppModule && !cls.IsAbstract)
-                || (!cls.IsAbstract && !cls.IsValueType && IsSerializableType(cls)));
+                || InheritsFrom(cls, "UnityEngine.StateMachineBehaviour")
+                || InheritsFrom(cls, "UnityEngine.Playables.PlayableBehaviour")
+                || InheritsFrom(cls, "UnityEngine.Playables.PlayableAsset")
+                || (!cls.IsAbstract && !cls.IsValueType && ImplementsInterface(cls, "UnityEngine.ISerializationCallbackReceiver"))
+                || (_rootAllAppMethods && isRootAsm && !cls.IsAbstract)
+                || (!cls.IsAbstract && !cls.IsValueType && IsSerializableType(cls))
+                || (!cls.IsAbstract && !cls.IsValueType && isPreserved));
 
             if (isUnityCore || isGameScript)
             {
@@ -264,22 +498,37 @@ internal sealed class RadicalBackend : IEmitBackend
                 continue;
             }
 
-            bool isUnityModule = asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase);
-            bool isMonoBehaviour = !isUnityModule && InheritsFrom(cls, "UnityEngine.MonoBehaviour");
-            bool isAppModule = _rootAllAppMethods && cls.Module == c.AppModule;
+            bool isCoreUnity = IsCoreUnityEngineModule(asmName);
+            bool isMonoBehaviour = !isCoreUnity && InheritsFrom(cls, "UnityEngine.MonoBehaviour");
+            bool isScriptableObject = !isCoreUnity && InheritsFrom(cls, "UnityEngine.ScriptableObject");
+            bool isStateMachineBehaviour = !isCoreUnity && InheritsFrom(cls, "UnityEngine.StateMachineBehaviour");
+            bool isPlayableBehaviour = !isCoreUnity && InheritsFrom(cls, "UnityEngine.Playables.PlayableBehaviour");
+            bool isPlayableAsset = !isCoreUnity && InheritsFrom(cls, "UnityEngine.Playables.PlayableAsset");
+            bool isSerCallback = !isCoreUnity && ImplementsInterface(cls, "UnityEngine.ISerializationCallbackReceiver");
+            bool isRootModule = _rootAllAppMethods && IsRootAssembly(c, cls);
             bool isUnityCore = s_unityEngineCoreClasses.Contains(cls.FullName);
+            bool isPreservedCls = IsClassPreserved(cls);
 
             foreach (var m in cls.Methods.ToList())
             {
                 if (IsOpenGenericMethod(m) || m.Rva == 0) continue;
                 if (ShouldSkipMethodBody(cls, m)) continue;
 
+                bool isParamlessCtor = m.Name == ".ctor" && m.Signature.ParameterTypes.Length == 0;
                 bool isEngineInit = cls.FullName == "UnityEngine.UnitySynchronizationContext"
                     && m.Name == "InitializeSynchronizationContext";
-                bool keep = isAppModule
+                bool keep = isRootModule
                     || isEngineInit
-                    || (isMonoBehaviour && (s_unityMessages.Contains(m.Name) || (m.Name == ".ctor" && m.Signature.ParameterTypes.Length == 0)))
-                    || (isUnityCore && m.Name == ".ctor" && m.Signature.ParameterTypes.Length == 0);
+                    || (isMonoBehaviour && (s_unityMessages.Contains(m.Name) || _preserveGlobalMessages.Contains(m.Name) || isParamlessCtor))
+                    || (isScriptableObject && (s_scriptableObjectMessages.Contains(m.Name) || isParamlessCtor))
+                    || (isStateMachineBehaviour && (s_stateMachineBehaviourMethods.Contains(m.Name) || isParamlessCtor))
+                    || (isPlayableBehaviour && (s_playableBehaviourMethods.Contains(m.Name) || isParamlessCtor))
+                    || (isPlayableAsset && (s_playableAssetMethods.Contains(m.Name) || isParamlessCtor))
+                    || (isSerCallback && (IsSerializationCallbackMethod(m) || isParamlessCtor))
+                    || (!isCoreUnity && HasRuntimeInitializeOnLoadMethod(m))
+                    || (isPreservedCls && isParamlessCtor)
+                    || IsMethodPreserved(cls, m)
+                    || (isUnityCore && isParamlessCtor);
                 if (keep)
                     yield return m;
             }
@@ -293,7 +542,7 @@ internal sealed class RadicalBackend : IEmitBackend
             if (IsOpenGenericClass(cls)) continue;
             string asmName = cls.Module.AssemblyName ?? "";
             if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName)) continue;
-            if (!asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase))
+            if (!IsCoreUnityEngineModule(asmName))
                 yield return cls;
         }
     }
@@ -542,10 +791,13 @@ internal sealed class RadicalBackend : IEmitBackend
             if (tiExpr == "nullptr")
             {
                 bool hasIcall = cls.Methods.Any(m => RadicalCallIntrinsics.IsRadicalInternalCall(cls, m));
+                bool hasRuntimeInit = cls.Methods.Any(HasRuntimeInitializeOnLoadMethod);
                 bool isUnityOrCore = asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase)
                     || s_unityEngineCoreClasses.Contains(cls.FullName)
-                    || emitter.IsAppModuleClass(cls);
-                if (!hasIcall && !isUnityOrCore) continue;
+                    || emitter.IsAppModuleClass(cls)
+                    || _rootAssemblies.Contains(asmName)
+                    || IsClassPreserved(cls);
+                if (!hasIcall && !hasRuntimeInit && !isUnityOrCore) continue;
                 string stubName = $"_rad_stub_ti_{stubTiId++}";
                 sb.AppendLine($"static const Dn2CppTypeInfo {stubName} = {{ {RadicalCallIntrinsics.EscapeCppString(cls.FullName.Replace('+', '/'))} }};");
                 tiExpr = "&" + stubName;

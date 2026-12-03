@@ -1,0 +1,399 @@
+// Unit tests for runtime/assets/settings.cpp:
+// - PlayerSettings partial/EOF resilience on Unity 6000.3 with <data_dir>/app.info fallback
+// - TagManager m_SortingLayers parsing (name, uniqueID, 0-based order) and sorting_layer_order()
+//
+// Also accepts optional `--smoke <data_dir> <schema_dir>` to inspect a real Unity game's settings.
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "assets/settings.h"
+#include "serialize/asset_db.h"
+#include "serialize/io.h"
+#include "serialize/schema.h"
+
+using namespace radical::assets;
+using namespace radical::serialize;
+
+namespace radical::assets {
+// Lightweight stubs so this test links settings.cpp without the full player/render/audio runtime.
+bool is_open() { return false; }
+AssetDatabase& db() { std::abort(); }
+}  // namespace radical::assets
+
+namespace {
+
+int g_passed = 0, g_failed = 0;
+
+void expect(bool ok, const char* what) {
+    if (ok) {
+        g_passed++;
+    } else {
+        g_failed++;
+        std::printf("FAILED: %s\n", what);
+    }
+}
+
+class MapFileSystem : public IFileSystem {
+public:
+    void add(const std::string& path, std::vector<uint8_t> bytes) { files_[path] = std::move(bytes); }
+    void add_text(const std::string& path, const std::string& text) {
+        files_[path] = std::vector<uint8_t>(text.begin(), text.end());
+    }
+    std::unique_ptr<IFile> open(const std::string& path) override {
+        auto it = files_.find(path);
+        if (it == files_.end()) return nullptr;
+        return std::make_unique<MemoryFile>(it->second);
+    }
+
+private:
+    std::unordered_map<std::string, std::vector<uint8_t>> files_;
+};
+
+void push_be32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(uint8_t(x >> 24));
+    v.push_back(uint8_t(x >> 16));
+    v.push_back(uint8_t(x >> 8));
+    v.push_back(uint8_t(x));
+}
+
+void push_le16(std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back(uint8_t(x));
+    v.push_back(uint8_t(x >> 8));
+}
+
+void push_le32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(uint8_t(x));
+    v.push_back(uint8_t(x >> 8));
+    v.push_back(uint8_t(x >> 16));
+    v.push_back(uint8_t(x >> 24));
+}
+
+void push_le64(std::vector<uint8_t>& v, uint64_t x) {
+    push_le32(v, uint32_t(x));
+    push_le32(v, uint32_t(x >> 32));
+}
+
+void push_rtts_str(std::vector<uint8_t>& v, const std::string& s) {
+    push_le32(v, uint32_t(s.size()));
+    v.insert(v.end(), s.begin(), s.end());
+}
+
+void push_unity_str(std::vector<uint8_t>& v, const std::string& s) {
+    push_le32(v, uint32_t(s.size()));
+    v.insert(v.end(), s.begin(), s.end());
+    while (v.size() % 4) v.push_back(0);
+}
+
+struct NodeSpec {
+    uint8_t level;
+    const char* type;
+    const char* name;
+    int32_t byte_size;
+    uint32_t meta_flag;
+};
+
+// Builds a minimal RTTS v1 schema for Unity 6000.3.23f1 with PlayerSettings (129) and TagManager (78).
+std::vector<uint8_t> build_schema() {
+    std::vector<std::string> strings;
+    std::unordered_map<std::string, uint32_t> str_idx;
+    auto sid = [&](const std::string& s) -> uint32_t {
+        auto it = str_idx.find(s);
+        if (it != str_idx.end()) return it->second;
+        uint32_t id = uint32_t(strings.size());
+        strings.push_back(s);
+        str_idx[s] = id;
+        return id;
+    };
+    sid("");
+
+    const std::vector<NodeSpec> ps_nodes = {
+        {0, "PlayerSettings", "Base", -1, 0},
+        {1, "string", "companyName", -1, 0x8000},
+        {2, "Array", "Array", -1, 0x4001},
+        {3, "int", "size", 4, 1},
+        {3, "char", "data", 1, 1},
+        {1, "string", "productName", -1, 0x8000},
+        {2, "Array", "Array", -1, 0x4001},
+        {3, "int", "size", 4, 1},
+        {3, "char", "data", 1, 1},
+        {1, "int", "defaultScreenWidth", 4, 0},
+        {1, "int", "defaultScreenHeight", 4, 0},
+        {1, "int", "m_ActiveColorSpace", 4, 0},
+        {1, "bool", "runInBackground", 1, 0x4000},
+        {1, "string", "macAppStoreCategory", -1, 0x8000},
+        {2, "Array", "Array", -1, 0x4001},
+        {3, "int", "size", 4, 1},
+        {3, "char", "data", 1, 1},
+        {1, "int", "fullscreenMode", 4, 0},
+    };
+
+    const std::vector<NodeSpec> tm_nodes = {
+        {0, "TagManager", "Base", -1, 0},
+        {1, "vector", "tags", -1, 0x8000},
+        {2, "Array", "Array", -1, 0xC000},
+        {3, "int", "size", 4, 0},
+        {3, "string", "data", -1, 0x8000},
+        {4, "Array", "Array", -1, 0x4001},
+        {5, "int", "size", 4, 1},
+        {5, "char", "data", 1, 1},
+        {1, "vector", "layers", -1, 0x8000},
+        {2, "Array", "Array", -1, 0xC000},
+        {3, "int", "size", 4, 0},
+        {3, "string", "data", -1, 0x8000},
+        {4, "Array", "Array", -1, 0x4001},
+        {5, "int", "size", 4, 1},
+        {5, "char", "data", 1, 1},
+        {1, "vector", "m_SortingLayers", -1, 0x8000},
+        {2, "Array", "Array", -1, 0xC000},
+        {3, "int", "size", 4, 0},
+        {3, "SortingLayerEntry", "data", -1, 0x8000},
+        {4, "string", "name", -1, 0x8000},
+        {5, "Array", "Array", -1, 0x4001},
+        {6, "int", "size", 4, 1},
+        {6, "char", "data", 1, 1},
+        {4, "unsigned int", "uniqueID", 4, 0x4000},
+    };
+
+    struct ClassDef {
+        int32_t id;
+        const char* name;
+        const std::vector<NodeSpec>* nodes;
+    };
+    const ClassDef classes[] = {
+        {78, "TagManager", &tm_nodes},
+        {129, "PlayerSettings", &ps_nodes},
+    };
+    // Pre-intern all strings.
+    for (const auto& c : classes) {
+        sid(c.name);
+        for (const auto& n : *c.nodes) {
+            sid(n.type);
+            sid(n.name);
+        }
+    }
+
+    std::vector<uint8_t> out;
+    out.insert(out.end(), {'R', 'T', 'T', 'S'});
+    push_le32(out, 1);
+    push_rtts_str(out, "6000.3.23f1");
+    push_rtts_str(out, "synthetic test schema");
+    push_le32(out, uint32_t(strings.size()));
+    for (const std::string& s : strings) push_rtts_str(out, s);
+    push_le32(out, 0);  // common strings
+    push_le32(out, 2);  // classes
+    for (const auto& c : classes) {
+        push_le32(out, uint32_t(c.id));
+        push_le32(out, sid(c.name));
+        push_le32(out, sid(""));
+        push_le32(out, 0);
+        push_le64(out, 0);
+        push_le32(out, uint32_t(c.nodes->size()));
+        for (const auto& n : *c.nodes) {
+            out.push_back(n.level);
+            out.push_back(0);
+            push_le16(out, 1);
+            push_le32(out, sid(n.type));
+            push_le32(out, sid(n.name));
+            push_le32(out, uint32_t(n.byte_size));
+            push_le32(out, n.meta_flag);
+        }
+    }
+    return out;
+}
+
+struct ObjSpec {
+    int32_t class_id;
+    std::vector<uint8_t> payload;
+};
+
+std::vector<uint8_t> build_ggm(const std::vector<ObjSpec>& objs) {
+    std::vector<uint8_t> meta;
+    const char* ver = "6000.3.23f1";
+    meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+    push_le32(meta, 5);
+    meta.push_back(0);  // enable_type_tree = false (uses schema)
+    push_le32(meta, uint32_t(objs.size()));
+    for (const auto& o : objs) {
+        push_le32(meta, uint32_t(o.class_id));
+        meta.push_back(0);
+        meta.push_back(0xFF);
+        meta.push_back(0xFF);
+        for (int i = 0; i < 16; i++) meta.push_back(0);
+    }
+    push_le32(meta, uint32_t(objs.size()));
+    while (meta.size() % 4) meta.push_back(0);
+
+    uint32_t rel_off = 0;
+    std::vector<uint8_t> payload_blob;
+    for (size_t i = 0; i < objs.size(); i++) {
+        push_le64(meta, int64_t(i + 1));
+        push_le32(meta, rel_off);
+        push_le32(meta, uint32_t(objs[i].payload.size()));
+        push_le32(meta, uint32_t(i));
+        payload_blob.insert(payload_blob.end(), objs[i].payload.begin(), objs[i].payload.end());
+        rel_off += uint32_t(objs[i].payload.size());
+    }
+    push_le32(meta, 0);  // scripts
+    push_le32(meta, 0);  // externals
+    meta.push_back(0);   // user_info
+
+    const uint32_t header_size = 20;
+    const uint32_t data_offset = (header_size + uint32_t(meta.size()) + 15u) & ~15u;
+    const uint32_t file_size = data_offset + uint32_t(payload_blob.size());
+
+    std::vector<uint8_t> file;
+    push_be32(file, uint32_t(meta.size()));
+    push_be32(file, file_size);
+    push_be32(file, 17);
+    push_be32(file, data_offset);
+    file.push_back(0);
+    file.push_back(0);
+    file.push_back(0);
+    file.push_back(0);
+    file.insert(file.end(), meta.begin(), meta.end());
+    file.resize(data_offset, 0);
+    file.insert(file.end(), payload_blob.begin(), payload_blob.end());
+    return file;
+}
+
+std::vector<uint8_t> make_tag_manager() {
+    std::vector<uint8_t> b;
+    // tags: ["Rock", "Wood"]
+    push_le32(b, 2);
+    push_unity_str(b, "Rock");
+    push_unity_str(b, "Wood");
+    // layers: ["Default"]
+    push_le32(b, 1);
+    push_unity_str(b, "Default");
+    // m_SortingLayers: Background (4227869939), Default (0), UI (1732545789)
+    push_le32(b, 3);
+    push_unity_str(b, "Background");
+    push_le32(b, 4227869939u);
+    push_unity_str(b, "Default");
+    push_le32(b, 0u);
+    push_unity_str(b, "UI");
+    push_le32(b, 1732545789u);
+    return b;
+}
+
+std::vector<uint8_t> make_player_settings(bool corrupt_late_string) {
+    std::vector<uint8_t> b;
+    push_unity_str(b, "StudioX");
+    push_unity_str(b, "GameY");
+    push_le32(b, 1920);
+    push_le32(b, 1080);
+    push_le32(b, 1);  // Linear
+    b.push_back(1);   // runInBackground = true
+    while (b.size() % 4) b.push_back(0);
+    if (corrupt_late_string) {
+        // Mimic 6000.3.23f1 drift: absurd string length at macAppStoreCategory causing EOF fail.
+        push_le32(b, 0x01000100u);
+    } else {
+        push_unity_str(b, "games.action");
+        push_le32(b, 3);  // fullscreenMode = 3
+    }
+    return b;
+}
+
+void run_unit_tests() {
+    const std::vector<uint8_t> schema_bytes = build_schema();
+
+    // 1. Full PlayerSettings + TagManager m_SortingLayers.
+    {
+        MapFileSystem fs;
+        fs.add("schemas/6000.3.23f1.bin", schema_bytes);
+        fs.add("data/globalgamemanagers", build_ggm({
+            {129, make_player_settings(false)},
+            {78, make_tag_manager()},
+        }));
+        AssetDatabase db(fs, "data", "schemas");
+        Settings s = read_settings(db);
+        expect(s.loaded, "full: loaded");
+        expect(s.company_name == "StudioX", "full: company_name");
+        expect(s.product_name == "GameY", "full: product_name");
+        expect(s.default_screen_width == 1920 && s.default_screen_height == 1080, "full: default screen");
+        expect(s.active_color_space == 1, "full: Linear color space");
+        expect(s.run_in_background == true, "full: runInBackground");
+        expect(s.fullscreen_mode == 3, "full: fullscreenMode");
+        expect(s.tags.size() == 2 && s.tags[0] == "Rock" && s.tags[1] == "Wood", "full: tags");
+        expect(s.sorting_layers.size() == 3, "full: 3 sorting layers");
+        if (s.sorting_layers.size() == 3) {
+            expect(s.sorting_layers[0].name == "Background" && s.sorting_layers[0].unique_id == 4227869939u &&
+                       s.sorting_layers[0].order == 0,
+                   "full: sorting layer 0");
+            expect(s.sorting_layers[1].name == "Default" && s.sorting_layers[1].unique_id == 0u &&
+                       s.sorting_layers[1].order == 1,
+                   "full: sorting layer 1");
+            expect(s.sorting_layers[2].name == "UI" && s.sorting_layers[2].unique_id == 1732545789u &&
+                       s.sorting_layers[2].order == 2,
+                   "full: sorting layer 2");
+        }
+        expect(sorting_layer_order(s, 4227869939u) == 0, "sorting_layer_order(Background) == 0");
+        expect(sorting_layer_order(s, 0u) == 1, "sorting_layer_order(Default) == 1");
+        expect(sorting_layer_order(s, 1732545789u) == 2, "sorting_layer_order(UI) == 2");
+        expect(sorting_layer_order(s, 999999u) == 1, "sorting_layer_order(unknown) falls back to Default order 1");
+    }
+
+    // 2. Partial/drifted PlayerSettings (6000.3.23f1 style) + app.info (with UTF-8 BOM and CRLF).
+    {
+        MapFileSystem fs;
+        fs.add("schemas/6000.3.23f1.bin", schema_bytes);
+        fs.add("data/globalgamemanagers", build_ggm({
+            {129, make_player_settings(true)},
+            {78, make_tag_manager()},
+        }));
+        fs.add_text("data/app.info", "\xEF\xBB\xBF" "Cup Dog Games\r\nRubinite\r\n");
+        AssetDatabase db(fs, "data", "schemas");
+        Settings s = read_settings(db);
+        expect(s.company_name == "Cup Dog Games", "partial+app.info: company from app.info");
+        expect(s.product_name == "Rubinite", "partial+app.info: product from app.info");
+        expect(s.default_screen_width == 1920 && s.default_screen_height == 1080,
+               "partial+app.info: screen dimensions preserved before drift");
+        expect(s.active_color_space == 1, "partial+app.info: activeColorSpace preserved before drift");
+        expect(s.run_in_background == true, "partial+app.info: runInBackground preserved before drift");
+        expect(s.fullscreen_mode == 1, "partial+app.info: unread trailing field keeps default");
+        expect(s.sorting_layers.size() == 3, "partial+app.info: sorting layers still loaded");
+    }
+
+    // 3. Missing PlayerSettings object altogether -> pure app.info fallback.
+    {
+        MapFileSystem fs;
+        fs.add("schemas/6000.3.23f1.bin", schema_bytes);
+        fs.add("data/globalgamemanagers", build_ggm({
+            {78, make_tag_manager()},
+        }));
+        fs.add_text("data/app.info", "FallbackCo\nFallbackProd\n");
+        AssetDatabase db(fs, "data", "schemas");
+        Settings s = read_settings(db);
+        expect(s.company_name == "FallbackCo", "missing PS: company from app.info");
+        expect(s.product_name == "FallbackProd", "missing PS: product from app.info");
+        expect(s.default_screen_width == 1024 && s.default_screen_height == 768,
+               "missing PS: default screen dimensions kept");
+        expect(s.sorting_layers.size() == 3, "missing PS: sorting layers loaded");
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--smoke") == 0) {
+        AssetDatabase db(default_file_system(), argv[2], argv[3]);
+        Settings s = read_settings(db);
+        std::printf("company=%s\nproduct=%s\nscreen=%dx%d\ncolor_space=%d\nsorting_layers=%zu\nscenes=%zu\n",
+                    s.company_name.c_str(), s.product_name.c_str(), s.default_screen_width, s.default_screen_height,
+                    s.active_color_space, s.sorting_layers.size(), s.scenes.size());
+        for (const auto& sl : s.sorting_layers) {
+            std::printf("  layer[%d] id=%u name=%s\n", sl.order, sl.unique_id, sl.name.c_str());
+        }
+        return (s.loaded && !s.company_name.empty() && !s.product_name.empty() && !s.sorting_layers.empty()) ? 0 : 1;
+    }
+
+    run_unit_tests();
+    std::printf("settings tests: %d passed, %d failed\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}
