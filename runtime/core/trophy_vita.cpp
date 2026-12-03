@@ -68,9 +68,11 @@ double g_setup_started = 0.0;
 double g_setup_timeout = kDefaultSetupTimeout;
 double g_abort_started = 0.0;
 double g_abort_last_try = 0.0;
+double g_term_last_try = 0.0;
 bool g_setup_aborted = false;
 bool g_abort_accepted = false;
 bool g_setup_abandoned = false;
+bool g_setup_term_pending = false;  // setup failed/aborted and Term() failed; cleanup-only retries until shutdown
 
 platform::NativeThread g_worker;
 
@@ -369,9 +371,11 @@ void init(const char* np_comm_id) {
     g_setup_started = platform::now();
     g_abort_started = 0.0;
     g_abort_last_try = 0.0;
+    g_term_last_try = 0.0;
     g_setup_aborted = false;
     g_abort_accepted = false;
     g_setup_abandoned = false;
+    g_setup_term_pending = false;
     g_stopping.store(false, std::memory_order_release);
     g_setup_running.store(true, std::memory_order_release);
     if (g_setup_timeout > 0.0)
@@ -386,6 +390,22 @@ bool is_setup_running() {
 
 void poll_setup() {
     if (!g_setup_running.load(std::memory_order_acquire)) return;
+
+    // Cleanup-only state: setup already failed or finished with a failed Term(); never re-read
+    // the result or re-enable trophies, only retry Term() at a bounded interval until it succeeds.
+    if (g_setup_term_pending) {
+        const double now = platform::now();
+        if (now - g_term_last_try < kAbortRetryInterval) return;
+        g_term_last_try = now;
+        const SceInt32 tr = sceNpTrophySetupDialogTerm();
+        const SceCommonDialogStatus after = sceNpTrophySetupDialogGetStatus();
+        if (tr >= 0 || after == SCE_COMMON_DIALOG_STATUS_NONE) {
+            g_setup_term_pending = false;
+            g_setup_running.store(false, std::memory_order_release);
+            cleanup_context_and_modules();
+        }
+        return;
+    }
 
     const SceCommonDialogStatus status = sceNpTrophySetupDialogGetStatus();
     if (status != SCE_COMMON_DIALOG_STATUS_FINISHED) {
@@ -403,8 +423,10 @@ void poll_setup() {
                 g_setup_running.store(false, std::memory_order_release);
                 cleanup_context_and_modules();
             } else {
+                g_setup_term_pending = true;
+                g_term_last_try = now;
                 RWARN("trophy",
-                      "trophy setup dialog Term failed (0x%08X, status=%d); deferring cleanup to shutdown",
+                      "trophy setup dialog Term failed (0x%08X, status=%d); deferring cleanup with bounded retries",
                       unsigned(tr), int(after));
             }
             return;
@@ -469,9 +491,11 @@ void poll_setup() {
     if (!dialog_terminated || g_setup_aborted || gr < 0 || res.result != SCE_COMMON_DIALOG_RESULT_OK) {
         const SceInt32 err = gr < 0 ? gr : res.result;
         if (!dialog_terminated) {
+            g_setup_term_pending = true;
+            g_term_last_try = platform::now();
             RWARN("trophy",
                   "trophy setup dialog Term failed after %.1f s (term=0x%08X, status=%d); "
-                  "trophies disabled, deferring cleanup",
+                  "trophies disabled, deferring cleanup with bounded retries",
                   open_for, unsigned(tr), int(after));
         } else if (g_setup_aborted) {
             RWARN("trophy", "trophy setup dialog closed %.1f s after the timeout's abort (getResult=0x%08X, "
