@@ -1,0 +1,144 @@
+// Radical <-> dn2cpp C ABI Bridge (MIT License).
+// Included as the RuntimeHeader by dn2cpp's RadicalBackend; bridges dn2cpp's
+// runtime metadata, GC, and generated code to Radical's il2cpp_api.h surface.
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+#include "dn2cpp.h"
+
+#if defined(_WIN32) && defined(RADICAL_DN2CPP_BUILD_DLL)
+#define RADICAL_DN2CPP_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#define RADICAL_DN2CPP_EXPORT __attribute__((visibility("default")))
+#else
+#define RADICAL_DN2CPP_EXPORT
+#endif
+
+// Forward declarations matching runtime/scripting/il2cpp_api.h.
+struct Il2CppDomain;
+struct Il2CppAssembly;
+struct Il2CppImage;
+struct Il2CppClass;
+struct Il2CppType;
+struct MethodInfo;
+struct FieldInfo;
+struct Il2CppObject;
+struct Il2CppString;
+struct Il2CppArray;
+struct Il2CppException;
+struct Il2CppThread;
+struct Il2CppReflectionType;
+
+typedef void (*Il2CppMethodPointer)();
+typedef uint16_t Il2CppChar;
+#if defined(_WIN32)
+typedef wchar_t Il2CppNativeChar;
+#else
+typedef char Il2CppNativeChar;
+#endif
+
+struct Il2CppStackFrameInfo {
+    const MethodInfo* method;
+    uintptr_t raw_ip;
+    int sourceCodeLineNumber;
+    int ilOffset;
+    const char* filePath;
+};
+typedef void (*Il2CppFrameWalkFunc)(const Il2CppStackFrameInfo* info, void* user_data);
+typedef const Il2CppNativeChar* (*Il2CppSetFindPlugInCallback)(const Il2CppNativeChar*);
+typedef void (*Il2CppLogCallback)(const char*);
+typedef void* Il2CppGCHandle;
+
+// ---------------------------------------------------------------------------
+// Static Descriptors Emitted by RadicalBackend (tools/dn2cpp-radical)
+// ---------------------------------------------------------------------------
+
+struct RadicalTypeDesc {
+    const Dn2CppTypeInfo* ti;
+    int32_t type_enum;    // ECMA-335 Il2CppTypeEnum (0x01..0x1e)
+    bool byref;
+    const char* full_name;
+};
+
+constexpr size_t kRadicalInvalidFieldOffset = static_cast<size_t>(-1);
+
+struct RadicalFieldDesc {
+    const char* name;
+    const RadicalTypeDesc* type;
+    const Dn2CppTypeInfo* parent_ti;
+    size_t offset;               // instance: byte offset (boxed offset for value types); kRadicalInvalidFieldOffset if unavailable/static
+    int32_t flags;               // ECMA-335 FieldAttributes
+    void* (*static_addr_fn)();   // non-null for static/thread-static fields with emitted storage
+    const Dn2CppTypeInfo* const* custom_attrs;
+    uint32_t custom_attr_count;
+};
+
+struct RadicalMethodDesc {
+    const char* name;
+    const Dn2CppTypeInfo* declaring_ti;
+    const RadicalTypeDesc* return_type;
+    const RadicalTypeDesc* const* param_types;
+    uint32_t param_count;
+    uint32_t flags;       // ECMA-335 MethodAttributes
+    uint32_t iflags;      // ECMA-335 MethodImplAttributes
+    bool is_instance;
+    void* fn_ptr;
+    void* invoker;        // dn2cpp invoker thunk
+    const Dn2CppTypeInfo* return_ti;
+    const Dn2CppTypeInfo* const* param_tis;
+};
+
+struct RadicalClassDesc {
+    const Dn2CppTypeInfo* ti;
+    const char* assembly_name;   // e.g. "Assembly-CSharp"
+    const char* image_name;      // e.g. "Assembly-CSharp.dll"
+    const char* namespaze;
+    const char* name;
+    const char* full_name;
+    const Dn2CppTypeInfo* parent_ti;
+    const Dn2CppTypeInfo* declaring_ti;
+    const Dn2CppTypeInfo* element_ti;
+    const RadicalTypeDesc* byval_type;
+    const RadicalTypeDesc* enum_basetype;
+    int32_t instance_size;
+    int32_t value_size;
+    uint32_t value_align;
+    int32_t array_element_size;
+    uint32_t il_flags;           // ECMA-335 TypeAttributes
+    bool is_valuetype;
+    bool is_enum;
+    bool is_abstract;
+    bool is_generic;
+    uint8_t rank;
+    const RadicalFieldDesc* fields;
+    uint32_t field_count;
+    const RadicalMethodDesc* methods;
+    uint32_t method_count;
+    void (*cctor_ensure)();
+};
+
+struct RadicalAssemblyDesc {
+    const char* assembly_name;   // e.g. "Assembly-CSharp"
+    const char* image_name;      // e.g. "Assembly-CSharp.dll"
+    const RadicalClassDesc* const* classes;
+    uint32_t class_count;
+};
+
+struct RadicalModuleRegistration {
+    const RadicalAssemblyDesc* const* assemblies;
+    uint32_t assembly_count;
+    void (*init_runtime)();          // runs dn2cpp InitCalls + module cctors
+    void (*reset_thread_statics)();  // zeros generated scalar thread_local [ThreadStatic] slots on detach
+};
+
+// Called by generated epilogue inside il2cpp_init().
+extern "C" void dn2cpp_radical_register_module(const RadicalModuleRegistration* reg);
+
+// Called by generated RadicalCallIntrinsics sites for UnityEngine.* / game InternalCalls.
+extern "C" void* dn2cpp_radical_resolve_icall(const char* name);
+
+// Provided by generated epilogue (generated.cpp).
+extern "C" void dn2cpp_radical_bootstrap_generated();

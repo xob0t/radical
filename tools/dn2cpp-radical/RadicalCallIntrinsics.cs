@@ -1,0 +1,179 @@
+// RadicalCallIntrinsics: lowers non-CoreLib MethodImplAttributes.InternalCall
+// declarations (UnityEngine.*, Radical.QuadBatch, etc.) directly to cached
+// dn2cpp_radical_resolve_icall("FullType::Method") invocations.
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Text;
+
+namespace Dn2Cpp.Radical;
+
+internal sealed class RadicalCallIntrinsics : ICallIntrinsics
+{
+    internal static bool IsCoreLibOrBcl(string? assemblyName)
+    {
+        if (string.IsNullOrEmpty(assemblyName)) return false;
+        return assemblyName.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.Equals("netstandard", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.Equals("System", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.Equals("System.Runtime", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.StartsWith("System.", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsRadicalInternalCall(ClassInfo cls, MethodInfo m)
+    {
+        if ((m.ImplAttributes & MethodImplAttributes.InternalCall) == 0)
+            return false;
+        if (m.Rva != 0)
+            return false;
+        return !IsCoreLibOrBcl(cls.Module.AssemblyName);
+    }
+
+    internal static string IcallFullName(MethodInfo m)
+    {
+        // Cecil/IL2CPP format matching Radical's managed::method_full_name:
+        // Nested types joined by '/', full parameter list in parens.
+        string clsName = m.DeclaringClass.FullName.Replace('+', '/');
+        var ps = m.Signature.ParameterTypes;
+        if (ps.Length == 0) return clsName + "::" + m.Name + "()";
+        var sb = new StringBuilder();
+        sb.Append(clsName).Append("::").Append(m.Name).Append('(');
+        for (int i = 0; i < ps.Length; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append(RadicalBackend.FullNameOf(ps[i]));
+        }
+        sb.Append(')');
+        return sb.ToString();
+    }
+
+    private static string IcallCppParamType(TypeDesc t)
+    {
+        if (t.Kind == TypeKind.Primitive)
+        {
+            return t.Primitive switch
+            {
+                PrimitiveTypeCode.Void => "void",
+                PrimitiveTypeCode.Boolean => "bool",
+                PrimitiveTypeCode.Char => "uint16_t",
+                PrimitiveTypeCode.SByte => "int8_t",
+                PrimitiveTypeCode.Byte => "uint8_t",
+                PrimitiveTypeCode.Int16 => "int16_t",
+                PrimitiveTypeCode.UInt16 => "uint16_t",
+                PrimitiveTypeCode.Int32 => "int32_t",
+                PrimitiveTypeCode.UInt32 => "uint32_t",
+                PrimitiveTypeCode.Int64 => "int64_t",
+                PrimitiveTypeCode.UInt64 => "uint64_t",
+                PrimitiveTypeCode.Single => "float",
+                PrimitiveTypeCode.Double => "double",
+                PrimitiveTypeCode.IntPtr => "intptr_t",
+                PrimitiveTypeCode.UIntPtr => "uintptr_t",
+                PrimitiveTypeCode.String => "Dn2CppString*",
+                PrimitiveTypeCode.Object => "Dn2CppObject*",
+                _ => CppTypes.Of(t),
+            };
+        }
+        return CppTypes.Of(t);
+    }
+
+    private static string MarshalArgExpr(StackEntry entry, TypeDesc paramType, string targetCpp)
+    {
+        if (paramType.Kind == TypeKind.Primitive && paramType.Primitive == PrimitiveTypeCode.Boolean)
+            return $"(({entry.Expr}) != 0)";
+        if (targetCpp.EndsWith("*", StringComparison.Ordinal))
+            return $"reinterpret_cast<{targetCpp}>({entry.Expr})";
+        if (entry.Kind == StackKind.Struct)
+            return entry.Expr;
+        return $"static_cast<{targetCpp}>({entry.Expr})";
+    }
+
+    public bool TryEmitCall(MethodCompiler mc, MethodInfo callee, bool isCallvirt)
+    {
+        if (!IsRadicalInternalCall(callee.DeclaringClass, callee))
+            return false;
+
+        var sig = callee.Signature;
+        int argc = sig.ParameterTypes.Length;
+        var popped = new StackEntry[argc];
+        for (int i = argc - 1; i >= 0; i--)
+            popped[i] = mc.Pop();
+
+        StackEntry? recv = callee.IsStatic ? null : mc.Pop();
+
+        string icallName = IcallFullName(callee);
+        string retCpp = IcallCppParamType(sig.ReturnType);
+        bool hasRet = !sig.ReturnType.IsVoid;
+
+        var fnParams = new List<string>();
+        var callArgs = new List<string>();
+
+        if (!callee.IsStatic && recv is not null)
+        {
+            string declCpp = CppTypes.Of(TypeDesc.MakeClass(callee.DeclaringClass));
+            string thisCpp = callee.DeclaringClass.IsValueType ? (declCpp + "*") : declCpp;
+            fnParams.Add(thisCpp);
+            callArgs.Add($"reinterpret_cast<{thisCpp}>({recv.Expr})");
+        }
+
+        for (int i = 0; i < argc; i++)
+        {
+            string pCpp = IcallCppParamType(sig.ParameterTypes[i]);
+            fnParams.Add(pCpp);
+            callArgs.Add(MarshalArgExpr(popped[i], sig.ParameterTypes[i], pCpp));
+        }
+
+        string fnType = $"{retCpp}(*)({string.Join(", ", fnParams)})";
+        string escapedName = EscapeCppString(icallName);
+
+        // Emit thread-safe cached resolution + direct indirect call.
+        string callStmt = $"reinterpret_cast<{fnType}>(_rad_p)({string.Join(", ", callArgs)})";
+        if (!hasRet)
+        {
+            mc.Emit(
+                $"{{ static std::atomic<void*> _rad_fn{{nullptr}}; " +
+                $"void* _rad_p = _rad_fn.load(std::memory_order_acquire); " +
+                $"if (!_rad_p) {{ _rad_p = dn2cpp_radical_resolve_icall({escapedName}); " +
+                $"if (!_rad_p) dn2cpp_throw_missing_method({escapedName}); " +
+                $"_rad_fn.store(_rad_p, std::memory_order_release); }} " +
+                $"{callStmt}; }}");
+        }
+        else
+        {
+            string dnCpp = CppTypes.Of(sig.ReturnType);
+            string retExpr = sig.ReturnType.Kind == TypeKind.Primitive && sig.ReturnType.Primitive == PrimitiveTypeCode.Boolean
+                ? $"static_cast<int32_t>({callStmt} ? 1 : 0)"
+                : (dnCpp == retCpp ? callStmt
+                    : (dnCpp.EndsWith("*", StringComparison.Ordinal) ? $"reinterpret_cast<{dnCpp}>({callStmt})" : $"static_cast<{dnCpp}>({callStmt})"));
+            string lambda =
+                $"([&]() -> {dnCpp} {{ static std::atomic<void*> _rad_fn{{nullptr}}; " +
+                $"void* _rad_p = _rad_fn.load(std::memory_order_acquire); " +
+                $"if (!_rad_p) {{ _rad_p = dn2cpp_radical_resolve_icall({escapedName}); " +
+                $"if (!_rad_p) dn2cpp_throw_missing_method({escapedName}); " +
+                $"_rad_fn.store(_rad_p, std::memory_order_release); }} " +
+                $"return {retExpr}; }}())";
+            mc.Push(CppTypes.KindOf(sig.ReturnType), dnCpp, lambda);
+        }
+
+        return true;
+    }
+
+    public bool TryEmitNewobj(MethodCompiler mc, MethodInfo ctor) => false;
+
+    internal static string EscapeCppString(string s)
+    {
+        var sb = new StringBuilder(s.Length + 2);
+        sb.Append('"');
+        foreach (char c in s)
+        {
+            if (c == '\\') sb.Append("\\\\");
+            else if (c == '"') sb.Append("\\\"");
+            else if (c == '\n') sb.Append("\\n");
+            else if (c == '\r') sb.Append("\\r");
+            else if (c == '\t') sb.Append("\\t");
+            else sb.Append(c);
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
+}

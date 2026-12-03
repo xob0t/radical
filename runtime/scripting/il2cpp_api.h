@@ -179,7 +179,9 @@ enum Il2CppTypeEnum : int {
     X(const Il2CppType*, il2cpp_class_enum_basetype, (Il2CppClass* klass), true)                 \
     X(bool, il2cpp_class_is_abstract, (const Il2CppClass* klass), true)                              \
     X(Il2CppClass*, il2cpp_array_class_get, (Il2CppClass* element_class, uint32_t rank), true)       \
-    X(Il2CppString*, il2cpp_string_new_len, (const char* str, uint32_t length), true)
+    X(Il2CppString*, il2cpp_string_new_len, (const char* str, uint32_t length), true)                \
+    /* optional backend hook: per-array payload pointer for runtimes with multiple array layouts */  \
+    X(void*, il2cpp_array_data_ptr, (Il2CppArray* array), false)
 
 namespace il2cpp {
 

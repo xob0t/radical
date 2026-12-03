@@ -1,0 +1,313 @@
+// End-to-end host test: loads a dn2cpp-compiled GameAssembly.dll through Radical's
+// real runtime/scripting/il2cpp_api.cpp loader and verifies icalls, fields,
+// [SerializeField], il2cpp_runtime_invoke, exceptions, arrays, strings, and GCHandles.
+#include <windows.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "scripting/il2cpp_api.h"
+
+namespace {
+
+int g_native_add_calls = 0;
+std::string g_last_report;
+
+int32_t native_add_icall(int32_t a, int32_t b) {
+    g_native_add_calls++;
+    return a + b + 1000;
+}
+
+void native_report_icall(Il2CppString* s) {
+    if (!s) return;
+    int32_t len = il2cpp::il2cpp_string_length(s);
+    const Il2CppChar* chars = il2cpp::il2cpp_string_chars(s);
+    g_last_report.clear();
+    for (int32_t i = 0; i < len; ++i) g_last_report.push_back(static_cast<char>(chars[i] & 0x7F));
+}
+
+void* resolve_export(const char* name, void* ctx) {
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(ctx), name));
+}
+
+Il2CppClass* find_class_any(const char* ns, const char* name) {
+    size_t count = 0;
+    const Il2CppAssembly** asms = il2cpp::il2cpp_domain_get_assemblies(il2cpp::il2cpp_domain_get(), &count);
+    for (size_t i = 0; i < count; ++i) {
+        const Il2CppImage* img = il2cpp::il2cpp_assembly_get_image(asms[i]);
+        if (Il2CppClass* k = il2cpp::il2cpp_class_from_name(img, ns, name)) return k;
+    }
+    return nullptr;
+}
+
+#define CHECK(cond, msg)                                                   \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); \
+            return 1;                                                      \
+        }                                                                  \
+    } while (0)
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: host_test <GameAssembly.dll>\n");
+        return 2;
+    }
+
+    HMODULE dll = LoadLibraryA(argv[1]);
+    CHECK(dll != nullptr, "LoadLibraryA(GameAssembly.dll)");
+
+    // 1. Verify EVERY required export in RADICAL_IL2CPP_FUNCTIONS resolves!
+    CHECK(il2cpp::load(resolve_export, dll), "il2cpp::load resolved all required exports");
+    CHECK(il2cpp::il2cpp_array_data_ptr != nullptr, "il2cpp_array_data_ptr exported");
+
+    // 2. Register UnityEngine.Debug InternalCalls before il2cpp_init / invocation.
+    il2cpp::il2cpp_add_internal_call("UnityEngine.Debug::NativeAdd",
+                                     reinterpret_cast<Il2CppMethodPointer>(&native_add_icall));
+    il2cpp::il2cpp_add_internal_call("UnityEngine.Debug::NativeReport",
+                                     reinterpret_cast<Il2CppMethodPointer>(&native_report_icall));
+
+    // 3. Boot runtime.
+    CHECK(il2cpp::il2cpp_init("RadicalDn2CppHostTest") == 1, "il2cpp_init succeeded");
+
+    // 4. Discover classes & verify inheritance and m_CachedPtr + [SerializeField].
+    Il2CppClass* obj_cls = find_class_any("UnityEngine", "Object");
+    Il2CppClass* mb_cls = find_class_any("UnityEngine", "MonoBehaviour");
+    Il2CppClass* sf_cls = find_class_any("UnityEngine", "SerializeField");
+    Il2CppClass* game_cls = find_class_any("RadicalBridgeTest", "GameBehaviour");
+    CHECK(obj_cls != nullptr, "found UnityEngine.Object");
+    CHECK(mb_cls != nullptr, "found UnityEngine.MonoBehaviour");
+    CHECK(sf_cls != nullptr, "found UnityEngine.SerializeField");
+    CHECK(game_cls != nullptr, "found RadicalBridgeTest.GameBehaviour");
+    CHECK(il2cpp::il2cpp_class_is_subclass_of(game_cls, mb_cls, false), "GameBehaviour : MonoBehaviour");
+    CHECK(il2cpp::il2cpp_class_is_subclass_of(game_cls, obj_cls, false), "GameBehaviour : Object");
+
+    FieldInfo* cached_ptr_f = il2cpp::il2cpp_class_get_field_from_name(obj_cls, "m_CachedPtr");
+    CHECK(cached_ptr_f != nullptr, "found UnityEngine.Object.m_CachedPtr");
+    CHECK(il2cpp::il2cpp_field_get_offset(cached_ptr_f) >= sizeof(void*), "m_CachedPtr offset past object header");
+
+    FieldInfo* hp_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "hp");
+    FieldInfo* label_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "label");
+    CHECK(hp_f != nullptr && label_f != nullptr, "found GameBehaviour.hp and label");
+    CHECK(il2cpp::il2cpp_field_has_attribute(hp_f, sf_cls), "hp has [SerializeField]");
+    CHECK(!il2cpp::il2cpp_field_has_attribute(label_f, sf_cls), "label does not have [SerializeField]");
+
+    // 5. Allocate managed wrapper, set hp via field API, call Awake() and FixedUpdateTick(3).
+    Il2CppObject* inst = il2cpp::il2cpp_object_new(game_cls);
+    CHECK(inst != nullptr, "il2cpp_object_new(GameBehaviour)");
+    int32_t hp_val = 42;
+    il2cpp::il2cpp_field_set_value(inst, hp_f, &hp_val);
+    int32_t hp_read = 0;
+    il2cpp::il2cpp_field_get_value(inst, hp_f, &hp_read);
+    CHECK(hp_read == 42, "field round-trip hp == 42");
+
+    const MethodInfo* awake_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "Awake", 0);
+    const MethodInfo* tick_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "FixedUpdateTick", 1);
+    const MethodInfo* boom_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "ThrowBoom", 0);
+    CHECK(awake_m != nullptr && tick_m != nullptr && boom_m != nullptr, "found GameBehaviour methods");
+
+    Il2CppException* exc = nullptr;
+    il2cpp::il2cpp_runtime_invoke(awake_m, inst, nullptr, &exc);
+    CHECK(exc == nullptr, "Awake threw no exception");
+    CHECK(g_last_report == "Awake:42", "UnityEngine.Debug::NativeReport received Awake:42");
+
+    int32_t step = 3;
+    void* args[1] = {&step};
+    Il2CppObject* boxed_ret = il2cpp::il2cpp_runtime_invoke(tick_m, inst, args, &exc);
+    CHECK(exc == nullptr && boxed_ret != nullptr, "FixedUpdateTick(3) returned boxed int");
+    int32_t ret = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(boxed_ret));
+    // Expected: icallSum(42+3+1000=1045) + linqSum((1+3+5)*3=27) + finallyHit(100) + _ticks(11 after _ticks++) = 1183
+    CHECK(ret == 1183, "FixedUpdateTick(3) == 1183");
+    CHECK(g_native_add_calls == 1, "NativeAdd icall invoked once");
+
+    // 6. Exception propagation through il2cpp_runtime_invoke & System.Exception._message layout.
+    il2cpp::il2cpp_runtime_invoke(boom_m, inst, nullptr, &exc);
+    CHECK(exc != nullptr, "ThrowBoom produced Il2CppException*");
+    char exc_buf[256] = {0};
+    il2cpp::il2cpp_format_exception(exc, exc_buf, sizeof(exc_buf));
+    CHECK(std::strstr(exc_buf, "boom-from-managed") != nullptr, "il2cpp_format_exception contains message");
+
+    Il2CppClass* exc_cls = find_class_any("System", "Exception");
+    if (exc_cls) {
+        FieldInfo* msg_f = il2cpp::il2cpp_class_get_field_from_name(exc_cls, "_message");
+        if (msg_f) {
+            CHECK(il2cpp::il2cpp_field_get_offset(msg_f) >= sizeof(void*), "System.Exception._message offset >= sizeof(void*)");
+            Il2CppString* exc_msg_str = nullptr;
+            il2cpp::il2cpp_field_get_value(reinterpret_cast<Il2CppObject*>(exc), msg_f, &exc_msg_str);
+            CHECK(exc_msg_str != nullptr && il2cpp::il2cpp_string_length(exc_msg_str) > 0,
+                  "System.Exception._message reads actual string without clobbering header");
+        }
+    }
+
+    // 7. Strings, arrays (il2cpp_array_data_ptr), and strong + native-heap weak GCHandles.
+    Il2CppString* s = il2cpp::il2cpp_string_new("RadicalAOT");
+    CHECK(il2cpp::il2cpp_string_length(s) == 10, "il2cpp_string_length == 10");
+
+    Il2CppGCHandle h = il2cpp::il2cpp_gchandle_new(inst, false);
+    CHECK(h != nullptr, "il2cpp_gchandle_new non-null");
+    CHECK(il2cpp::il2cpp_gchandle_get_target(h) == inst, "il2cpp_gchandle_get_target matches");
+    il2cpp::il2cpp_gchandle_free(h);
+
+    // Store a weak handle ONLY in native malloc'd memory (invisible to Boehm GC) and force GCs.
+    auto* native_weak_slot = static_cast<Il2CppGCHandle*>(std::malloc(sizeof(Il2CppGCHandle)));
+    CHECK(native_weak_slot != nullptr, "malloc native_weak_slot");
+    *native_weak_slot = il2cpp::il2cpp_gchandle_new_weakref(inst, false);
+    CHECK(*native_weak_slot != nullptr, "il2cpp_gchandle_new_weakref non-null");
+    for (int i = 0; i < 4; ++i) il2cpp::il2cpp_gc_collect(0);
+    CHECK(il2cpp::il2cpp_gchandle_get_target(*native_weak_slot) == inst,
+          "native-only weak handle cell survives GC while target is rooted");
+    il2cpp::il2cpp_gchandle_free(*native_weak_slot);
+    std::free(native_weak_slot);
+
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(game_cls, 4);
+    CHECK(arr != nullptr && il2cpp::il2cpp_array_length(arr) == 4, "il2cpp_array_new length == 4");
+    auto** elems = static_cast<Il2CppObject**>(il2cpp::il2cpp_array_data_ptr(arr));
+    CHECK(elems != nullptr, "il2cpp_array_data_ptr non-null");
+    il2cpp::il2cpp_gc_wbarrier_set_field(reinterpret_cast<Il2CppObject*>(arr),
+                                         reinterpret_cast<void**>(&elems[2]), inst);
+    CHECK(elems[2] == inst, "array element write barrier round-trip");
+
+    // 8. Class metadata: [Serializable] flags, enums (enum_basetype + value_size + field round-trip).
+    Il2CppClass* stats_cls = find_class_any("RadicalBridgeTest", "SerializedStats");
+    CHECK(stats_cls != nullptr, "found RadicalBridgeTest.SerializedStats");
+    CHECK((il2cpp::il2cpp_class_get_flags(stats_cls) & 0x2000) != 0,
+          "SerializedStats carries TypeAttributes.Serializable (0x2000)");
+
+    Il2CppClass* dmg_enum = find_class_any("RadicalBridgeTest", "DamageKind");
+    Il2CppClass* small_enum = find_class_any("RadicalBridgeTest", "SmallFlag");
+    CHECK(dmg_enum != nullptr && small_enum != nullptr, "found DamageKind and SmallFlag enums");
+    CHECK(il2cpp::il2cpp_class_is_enum(dmg_enum) && il2cpp::il2cpp_class_is_enum(small_enum), "enums report is_enum");
+    CHECK(il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(dmg_enum)) == 0x11,
+          "DamageKind byval_type reports IL2CPP_TYPE_VALUETYPE (0x11)");
+    CHECK(il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(small_enum)) == 0x11,
+          "SmallFlag byval_type reports IL2CPP_TYPE_VALUETYPE (0x11)");
+    const Il2CppType* dmg_base = il2cpp::il2cpp_class_enum_basetype(dmg_enum);
+    const Il2CppType* small_base = il2cpp::il2cpp_class_enum_basetype(small_enum);
+    CHECK(dmg_base != nullptr && il2cpp::il2cpp_type_get_type(dmg_base) == 0x08, "DamageKind base is Int32 (0x08)");
+    CHECK(small_base != nullptr && il2cpp::il2cpp_type_get_type(small_base) == 0x05, "SmallFlag base is Byte (0x05)");
+    CHECK(il2cpp::il2cpp_class_value_size(dmg_enum, nullptr) == 4, "DamageKind value_size == 4");
+    CHECK(il2cpp::il2cpp_class_value_size(small_enum, nullptr) == 1, "SmallFlag value_size == 1");
+
+    FieldInfo* dmg_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "damageKind");
+    FieldInfo* small_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "smallFlag");
+    CHECK(dmg_f != nullptr && small_f != nullptr, "found damageKind and smallFlag fields");
+    int32_t dmg_set = 7;
+    uint8_t small_set = 42;
+    il2cpp::il2cpp_field_set_value(inst, dmg_f, &dmg_set);
+    il2cpp::il2cpp_field_set_value(inst, small_f, &small_set);
+    int32_t dmg_got = 0;
+    uint8_t small_got = 0;
+    il2cpp::il2cpp_field_get_value(inst, dmg_f, &dmg_got);
+    il2cpp::il2cpp_field_get_value(inst, small_f, &small_got);
+    CHECK(dmg_got == 7 && small_got == 42, "enum field get/set round-trip");
+
+    // 8b. Serialized List<int> field metadata (managed_fields.cpp contract: GENERICINST, List`1, _items, _size, .ctor).
+    FieldInfo* scores_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "scores");
+    CHECK(scores_f != nullptr, "found GameBehaviour.scores (List<int>)");
+    const Il2CppType* scores_ty = il2cpp::il2cpp_field_get_type(scores_f);
+    CHECK(scores_ty != nullptr && il2cpp::il2cpp_type_get_type(scores_ty) == 0x15,
+          "List<int> field type reports IL2CPP_TYPE_GENERICINST (0x15)");
+    Il2CppClass* list_cls = il2cpp::il2cpp_class_from_type(scores_ty);
+    CHECK(list_cls != nullptr, "resolved List<int> Il2CppClass");
+    CHECK(il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(list_cls)) == 0x15,
+          "List<int> class byval_type reports IL2CPP_TYPE_GENERICINST (0x15)");
+    CHECK(std::strcmp(il2cpp::il2cpp_class_get_namespace(list_cls), "System.Collections.Generic") == 0,
+          "List<int> namespace is System.Collections.Generic");
+    CHECK(std::strcmp(il2cpp::il2cpp_class_get_name(list_cls), "List`1") == 0,
+          "List<int> managed name is List`1");
+    FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(list_cls, "_items");
+    FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_cls, "_size");
+    CHECK(items_f != nullptr && size_f != nullptr, "List<int> exposes _items and _size");
+    CHECK(il2cpp::il2cpp_field_get_offset(items_f) >= sizeof(void*) &&
+              il2cpp::il2cpp_field_get_offset(size_f) >= sizeof(void*),
+          "List<int> _items and _size offsets past object header");
+    Il2CppClass* items_arr_cls = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(items_f));
+    Il2CppClass* list_elem_cls = items_arr_cls ? il2cpp::il2cpp_class_get_element_class(items_arr_cls) : nullptr;
+    CHECK(list_elem_cls != nullptr &&
+              il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(list_elem_cls)) == 0x08,
+          "List<int>._items element class is System.Int32");
+    const MethodInfo* list_ctor = il2cpp::il2cpp_class_get_method_from_name(list_cls, ".ctor", 0);
+    CHECK(list_ctor != nullptr, "List<int> exposes 0-arg .ctor");
+    Il2CppObject* list_obj = il2cpp::il2cpp_object_new(list_cls);
+    CHECK(list_obj != nullptr, "il2cpp_object_new(List<int>)");
+    il2cpp::il2cpp_runtime_invoke(list_ctor, list_obj, nullptr, &exc);
+    CHECK(exc == nullptr, "List<int>..ctor() succeeded");
+
+    // 9. Static fields and [ThreadStatic] fields via il2cpp_field_static_get_value.
+    FieldInfo* seed_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticSeed");
+    FieldInfo* tag_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticTag");
+    FieldInfo* tc_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "ThreadCounter");
+    FieldInfo* tl_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "ThreadLabel");
+    CHECK(seed_f != nullptr && tag_f != nullptr && tc_f != nullptr && tl_f != nullptr, "found static & ThreadStatic fields");
+    int32_t seed_val = 0;
+    il2cpp::il2cpp_field_static_get_value(seed_f, &seed_val);
+    CHECK(seed_val == 777, "il2cpp_field_static_get_value(StaticSeed) == 777");
+    Il2CppString* tag_val = nullptr;
+    il2cpp::il2cpp_field_static_get_value(tag_f, &tag_val);
+    CHECK(tag_val != nullptr && il2cpp::il2cpp_string_length(tag_val) == 13, "il2cpp_field_static_get_value(StaticTag)");
+
+    // 10. Multi-argument boxed invocation with GC pressure inside managed callee.
+    const MethodInfo* multi_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "MultiBoxedSum", 6);
+    CHECK(multi_m != nullptr, "found MultiBoxedSum");
+    int32_t ma = 10, mb = 20, md = 40, mk = 7;
+    int64_t mc = 30;
+    uint8_t mf = 42;
+    void* multi_args[6] = {&ma, &mb, &mc, &md, &mk, &mf};
+    for (int iter = 0; iter < 8; ++iter) {
+        Il2CppObject* sum_box = il2cpp::il2cpp_runtime_invoke(multi_m, inst, multi_args, &exc);
+        CHECK(exc == nullptr && sum_box != nullptr, "MultiBoxedSum succeeded across GC");
+        int32_t sum_val = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(sum_box));
+        CHECK(sum_val == 149, "MultiBoxedSum == 149");
+    }
+
+    // 11. Foreign thread attach / ThreadStatic / GC / detach / exit lifecycle.
+    const MethodInfo* set_ts_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "SetThreadStatics", 2);
+    CHECK(set_ts_m != nullptr, "found SetThreadStatics");
+    bool thread_ok = true;
+    for (int ti = 0; ti < 3; ++ti) {
+        std::thread worker([&]() {
+            Il2CppThread* th = il2cpp::il2cpp_thread_attach(il2cpp::il2cpp_domain_get());
+            if (!th) { thread_ok = false; return; }
+            int32_t c_in = 100 + ti;
+            Il2CppString* l_in = il2cpp::il2cpp_string_new("worker");
+            void* ts_args[2] = {&c_in, l_in};
+            Il2CppException* t_exc = nullptr;
+            il2cpp::il2cpp_runtime_invoke(set_ts_m, inst, ts_args, &t_exc);
+            int32_t c_out = 0;
+            Il2CppString* l_out = nullptr;
+            il2cpp::il2cpp_field_static_get_value(tc_f, &c_out);
+            il2cpp::il2cpp_field_static_get_value(tl_f, &l_out);
+            il2cpp::il2cpp_gc_collect(0);
+            if (t_exc != nullptr || c_out != c_in || !l_out || il2cpp::il2cpp_string_length(l_out) != 6) {
+                thread_ok = false;
+            }
+            il2cpp::il2cpp_thread_detach(th);
+            // Reattach on the SAME OS thread: both scalar and GC-rooted [ThreadStatic] must be reset to default(T).
+            Il2CppThread* th2 = il2cpp::il2cpp_thread_attach(il2cpp::il2cpp_domain_get());
+            int32_t c_after_detach = -1;
+            Il2CppString* l_after_detach = l_out;
+            il2cpp::il2cpp_field_static_get_value(tc_f, &c_after_detach);
+            il2cpp::il2cpp_field_static_get_value(tl_f, &l_after_detach);
+            if (!th2 || c_after_detach != 0 || l_after_detach != nullptr) {
+                thread_ok = false;
+            }
+            il2cpp::il2cpp_thread_detach(th2);
+        });
+        worker.join();
+    }
+    CHECK(thread_ok, "foreign thread attach/ThreadStatic/GC/detach succeeded");
+    // Main thread's ThreadCounter must remain 0 (isolated from worker threads).
+    int32_t main_tc = -1;
+    il2cpp::il2cpp_field_static_get_value(tc_f, &main_tc);
+    CHECK(main_tc == 0, "main thread ThreadCounter remains 0");
+    il2cpp::il2cpp_gc_collect(0);
+
+    std::printf("DN2CPP_RADICAL_HOST_TEST_OK ret=%d report=%s exc=%s\n", ret, g_last_report.c_str(), exc_buf);
+    return 0;
+}

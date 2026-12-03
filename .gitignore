@@ -19,3 +19,7 @@ baselib.dll
 
 # Python bytecode
 __pycache__/
+
+# .NET build output (tools/dn2cpp-radical)
+tools/dn2cpp-radical/bin/
+tools/dn2cpp-radical/obj/

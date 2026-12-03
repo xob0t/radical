@@ -152,7 +152,7 @@ void format_fields(Il2CppClass* klass, const uint8_t* data, std::string& out, in
     out += "{";
     void* iter = nullptr;
     int n = 0;
-    const size_t header = 2 * sizeof(void*);  // value-type field offsets count the object header
+    const size_t header = managed::object_header_size();  // value-type field offsets count the object header
     while (FieldInfo* f = il2cpp::il2cpp_class_get_fields(klass, &iter)) {
         if (il2cpp::il2cpp_field_get_flags(f) & kFieldStatic) continue;
         if (n++) out += ",";

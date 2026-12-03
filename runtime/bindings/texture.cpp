@@ -29,10 +29,11 @@ const DescLayout& desc_layout() {
     done = true;
     Il2CppClass* k = managed::find_class("UnityEngine", "RenderTextureDescriptor");
     if (!k) return d;
+    const int obj_header = int(managed::object_header_size());
     auto off = [&](const char* name) {
         FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(k, name);
         // Value-type field offsets count the boxed object's header.
-        return f ? int(il2cpp::il2cpp_field_get_offset(f)) - int(2 * sizeof(void*)) : -1;
+        return f ? int(il2cpp::il2cpp_field_get_offset(f)) - obj_header : -1;
     };
     d.width = off("<width>k__BackingField");
     d.height = off("<height>k__BackingField");

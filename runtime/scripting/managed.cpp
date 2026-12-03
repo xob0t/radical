@@ -625,7 +625,19 @@ void store_ref(Il2CppObject* holder, void* slot, Il2CppObject* value) {
     il2cpp::il2cpp_gc_wbarrier_set_field(holder, static_cast<void**>(slot), value);
 }
 
+size_t object_header_size() {
+    static size_t header = 0;
+    if (!header) {
+        Il2CppClass* sys_obj = find_class("System", "Object");
+        int32_t sz = sys_obj ? il2cpp::il2cpp_class_instance_size(sys_obj) : 0;
+        header = sz > 0 ? size_t(sz) : 2 * sizeof(void*);
+    }
+    return header;
+}
+
 void* array_data(Il2CppArray* array) {
+    if (!array) return nullptr;
+    if (il2cpp::il2cpp_array_data_ptr) return il2cpp::il2cpp_array_data_ptr(array);
     static const uint32_t header = il2cpp::il2cpp_array_object_header_size();
     return reinterpret_cast<char*>(array) + header;
 }

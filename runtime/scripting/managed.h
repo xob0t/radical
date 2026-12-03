@@ -100,6 +100,7 @@ void set_wrapper_table_limit(uint32_t slots);
 // Writes a reference into a managed array or object with the GC write barrier.
 void store_ref(Il2CppObject* holder, void* slot, Il2CppObject* value);
 void* array_data(Il2CppArray* array);
+size_t object_header_size();
 
 // Invokes a method, capturing any managed exception. Each distinct exception is logged once
 // (message and managed stack); all are counted for the report. Returns false on exception.
