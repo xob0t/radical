@@ -252,9 +252,10 @@ class TrpUnitTests(unittest.TestCase):
 
     def test_trop_xml_escaping_and_vita_limits(self):
         trophies = [
-            {'id': 0, 'name': 'Rock & Roll <1> "A" \'B\'', 'detail': 'Beat boss <1> & survive "phase 2".'},
+            {'id': 0, 'ttype': 'G', 'name': 'Rock & Roll <1> "A" \'B\'', 'detail': 'Beat boss <1> & survive "phase 2".'},
         ]
-        raw = trp.build_trop_xml('Title Line 1\nLine 2\nLine 3', 'A & B < C > D', trophies)
+        cid = {'comm_id': 'DEMO00001_00'}
+        raw = trp.build_trop_xml('Title Line 1\nLine 2\nLine 3', 'A & B < C > D', trophies, **cid)
         text = raw.decode('utf-8')
         self.assertIn('&amp;', text)
         self.assertIn('&lt;', text)
@@ -264,31 +265,92 @@ class TrpUnitTests(unittest.TestCase):
         self.assertEqual(root.find('title-name').text, 'Title Line 1\nLine 2\nLine 3')
         self.assertEqual(root.find('title-detail').text, 'A & B < C > D')
         t0 = root.find('trophy')
-        self.assertEqual(t0.attrib['id'], '000')
+        self.assertEqual(t0.attrib, {'id': '000', 'hidden': 'no', 'ttype': 'G', 'pid': '-1'})
         self.assertEqual(t0.find('name').text, 'Rock & Roll <1> "A" \'B\'')
 
         # Title > 3 lines rejected.
         with self.assertRaises(trp.TrpError):
-            trp.build_trop_xml('L1\nL2\nL3\nL4', 'ok', trophies)
+            trp.build_trop_xml('L1\nL2\nL3\nL4', 'ok', trophies, **cid)
 
         # Title > 127 UTF-8 bytes rejected (multi-byte UTF-8 counts bytes, not chars).
         with self.assertRaises(trp.TrpError):
-            trp.build_trop_xml('あ' * 43, 'ok', trophies)  # 129 UTF-8 bytes
-        trp.build_trop_xml('あ' * 42, 'ok', trophies)  # 126 UTF-8 bytes -> ok
+            trp.build_trop_xml('あ' * 43, 'ok', trophies, **cid)  # 129 UTF-8 bytes
+        trp.build_trop_xml('あ' * 42, 'ok', trophies, **cid)  # 126 UTF-8 bytes -> ok
 
         # Trophy name with newline rejected (must be 1 line).
         with self.assertRaises(trp.TrpError):
-            trp.build_trop_xml('Title', 'ok', [{'id': 0, 'name': 'Line1\nLine2', 'detail': ''}])
+            trp.build_trop_xml('Title', 'ok', [{'id': 0, 'ttype': 'G', 'name': 'Line1\nLine2', 'detail': ''}], **cid)
 
         # Trophy name > 127 bytes rejected.
         with self.assertRaises(trp.TrpError):
-            trp.build_trop_xml('Title', 'ok', [{'id': 0, 'name': 'A' * 128, 'detail': ''}])
+            trp.build_trop_xml('Title', 'ok', [{'id': 0, 'ttype': 'G', 'name': 'A' * 128, 'detail': ''}], **cid)
 
         # Detail > 1023 bytes rejected.
         with self.assertRaises(trp.TrpError):
-            trp.build_trop_xml('Title', 'D' * 1024, trophies)
+            trp.build_trop_xml('Title', 'D' * 1024, trophies, **cid)
         with self.assertRaises(trp.TrpError):
-            trp.build_trop_xml('Title', 'ok', [{'id': 0, 'name': 'Ok', 'detail': 'D' * 1024}])
+            trp.build_trop_xml('Title', 'ok', [{'id': 0, 'ttype': 'G', 'name': 'Ok', 'detail': 'D' * 1024}], **cid)
+
+        # TROP.SFM needs the set's metadata and each trophy's grade now.
+        with self.assertRaises(TypeError):
+            trp.build_trop_xml('Title', 'ok', trophies)
+        with self.assertRaises(trp.TrpError):
+            trp.build_trop_xml('Title', 'ok', [{'id': 0, 'name': 'No grade', 'detail': ''}], **cid)
+        with self.assertRaises(trp.TrpError):
+            trp.build_trop_xml('Title', 'ok', trophies, comm_id='NPWR00001_00')
+
+    def test_every_sfm_has_signature_head_and_set_metadata(self):
+        # Real-console regression: a TROP.SFM opening with `<?xml ...?>` (no signature comment, no platform/npcommid)
+        # made the PS Vita's SceNpTrophySetupDialog fail with NP-8435-0 (0x805520F3), even with NoTrpDrm.
+        trophies = _large_trophies()
+        icon0 = _png_bytes((320, 176))
+        icons = [_png_bytes((240, 240)) for _ in trophies]
+        localized = {
+            lang: {
+                'title': title,
+                'detail': 'All',
+                'trophies': [{'id': t['id'], 'name': f'{prefix}{t["id"]}', 'detail': 'd'} for t in trophies],
+            }
+            for lang, title, prefix in (('01', 'Game', 'N'), ('08', 'Игра', 'Т'))
+        }
+        blob = trp.build_trp_pack('DEMO00001_00', 'Game', 'All', trophies, icon0, icons, localized=localized,
+                                  trophies_version='01.02', parental_level=3)
+        unpacked = trp.unpack_trp(blob)
+        conf = ET.fromstring(unpacked['TROPCONF.SFM'])
+        conf_attrs = {n.attrib['id']: n.attrib for n in conf.findall('trophy')}
+        for name in ('TROPCONF.SFM', 'TROP.SFM', 'TROP_01.SFM', 'TROP_08.SFM'):
+            raw = unpacked[name]
+            self.assertTrue(raw.startswith(trp.SIGNATURE_PLACEHOLDER.encode('ascii')), name)
+            self.assertNotIn(b'<?xml', raw, name)
+            root = ET.fromstring(raw)
+            self.assertEqual(root.tag, 'trophyconf', name)
+            self.assertEqual(root.attrib, {'version': '1.1', 'platform': 'psp2', 'policy': 'large'}, name)
+            self.assertEqual(root.find('npcommid').text, 'DEMO00001_00', name)
+            self.assertEqual(root.find('trophyset-version').text, '01.02', name)
+            pl = root.find('parental-level')
+            self.assertEqual((pl.text, pl.attrib), ('3', {'license-area': 'default'}), name)
+            nodes = root.findall('trophy')
+            self.assertEqual(len(nodes), len(trophies), name)
+            for node in nodes:
+                # TROP*.SFM trophies carry TROPCONF.SFM's id/hidden/ttype/pid (localized ones included).
+                self.assertEqual(node.attrib, conf_attrs[node.attrib['id']], name)
+        self.assertIsNone(conf.find('title-name'))
+        trop = ET.fromstring(unpacked['TROP_08.SFM'])
+        self.assertEqual(trop.find('title-name').text, 'Игра')
+        self.assertEqual(trop.find('trophy').find('name').text, 'Т0')
+
+    def test_pack_trp_canonical_entry_order(self):
+        names = ['TROP001.PNG', 'ICON0.PNG', 'TROP_08.SFM', 'EXTRA.BIN', 'TROP000.PNG', 'TROP.SFM', 'TROP_00.SFM',
+                 'TROPCONF.SFM']
+        blob = trp.pack_trp([(n, n.encode('ascii')) for n in names])
+        self.assertEqual(blob, trp.pack_trp([(n, n.encode('ascii')) for n in reversed(names)]))
+        count = struct.unpack_from(trp.TRP_HEADER_FMT, blob, 0)[3]
+        rows = [struct.unpack_from(trp.TRP_ENTRY_FMT, blob, 64 + i * 64) for i in range(count)]
+        order = [r[0].split(b'\x00', 1)[0].decode('ascii') for r in rows]
+        self.assertEqual(order, ['TROPCONF.SFM', 'TROP.SFM', 'TROP_00.SFM', 'TROP_08.SFM', 'ICON0.PNG',
+                                 'TROP000.PNG', 'TROP001.PNG', 'EXTRA.BIN'])
+        offsets = [r[1] for r in rows]
+        self.assertEqual(offsets, sorted(offsets))  # payloads laid out in table order
 
     def test_build_trp_pack_with_localized_and_png_validation(self):
         trophies = _small_trophies()

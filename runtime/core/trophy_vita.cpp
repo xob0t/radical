@@ -18,6 +18,7 @@
 
 #include "core/log.h"
 #include "core/native_thread.h"
+#include "core/platform.h"
 #include "core/vita_np_trophy_abi.h"
 
 namespace radical::trophy {
@@ -25,6 +26,13 @@ namespace radical::trophy {
 namespace {
 
 constexpr int32_t kMaxTrophies = 128;
+
+// How long the setup dialog may stay open before it is aborted. A good pack registers in 2-12 s on .139 (the first
+// time longest); a rejected one (or a console without NoTrpDrm) leaves a system error popup (e.g. NP-8435-0) up,
+// waiting for an OK that no unattended run presses.
+constexpr double kDefaultSetupTimeout = 15.0;
+// After sceNpTrophySetupDialogAbort(), how long to wait for FINISHED before giving the set up for this session.
+constexpr double kAbortGrace = 5.0;
 
 enum class State : uint8_t {
     Disabled = 0,
@@ -50,10 +58,37 @@ std::atomic<SceNpTrophyHandle> g_active_handle{abi::kInvalidHandle};
 SceNpTrophyContext g_ctx = abi::kInvalidContext;
 bool g_loaded_np = false;
 bool g_loaded_trophy = false;
-bool g_inited_np = false;
 bool g_inited_trophy = false;
 
+// Setup dialog watchdog (main thread only: init() and poll_setup()).
+double g_setup_started = 0.0;
+double g_setup_timeout = kDefaultSetupTimeout;
+double g_abort_sent = 0.0;
+bool g_setup_aborted = false;
+bool g_setup_abandoned = false;
+
 platform::NativeThread g_worker;
+
+// RADICAL_TROPHY_SETUP_TIMEOUT: seconds the setup dialog may stay open (0 waits forever).
+double setup_timeout_seconds() {
+    const char* env = std::getenv("RADICAL_TROPHY_SETUP_TIMEOUT");
+    if (!env || !*env) return kDefaultSetupTimeout;
+    char* end = nullptr;
+    const double v = std::strtod(env, &end);
+    if (end == env || *end != '\0' || !(v >= 0.0) || v > 86400.0) {
+        RWARN("trophy", "RADICAL_TROPHY_SETUP_TIMEOUT='%s' is not a number of seconds (0..86400); using %.0f s", env,
+              kDefaultSetupTimeout);
+        return kDefaultSetupTimeout;
+    }
+    return v;
+}
+
+void disable_after_setup() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_state = State::Disabled;
+    g_pending_queue.clear();
+    std::memset(g_queued_mask, 0, sizeof g_queued_mask);
+}
 
 bool mask_get(const uint32_t mask[4], int32_t id) {
     return (mask[id >> 5] & (uint32_t(1) << (id & 31))) != 0;
@@ -105,10 +140,6 @@ void cleanup_context_and_modules() {
     if (g_inited_trophy) {
         sceNpTrophyTerm();
         g_inited_trophy = false;
-    }
-    if (g_inited_np) {
-        sceNpTerm();
-        g_inited_np = false;
     }
     if (g_loaded_trophy) {
         sceSysmoduleUnloadModule(SCE_SYSMODULE_NP_TROPHY);
@@ -272,16 +303,11 @@ void init(const char* np_comm_id) {
         g_loaded_trophy = true;
     }
 
-    SceInt32 r = sceNpInit(nullptr, nullptr);
-    if (r >= 0) {
-        g_inited_np = true;
-    } else if (r != abi::kNpErrorAlreadyInitialized && r != abi::kNpManagerErrorAlreadyInitialized) {
-        RWARN("trophy", "sceNpInit failed: 0x%08X; trophies disabled", unsigned(r));
-        cleanup_context_and_modules();
-        return;
-    }
-
-    r = sceNpTrophyInit(nullptr);
+    // No sceNpInit: SceNpTrophy doesn't need the NP manager. On a real console (.139, 2026-12-03) an NP manager
+    // started with sceNpInit(nullptr, nullptr) and no network set up pinned one CPU core at 100% from about 25 s
+    // after start, and the game's frames stalled for seconds each (app 0 fps) until sceNpTerm. Same build, same
+    // installed set, only sceNpInit skipped: 900 smooth frames and the set still ready.
+    SceInt32 r = sceNpTrophyInit(nullptr);
     if (r >= 0) {
         g_inited_trophy = true;
     } else if (r != abi::kTrophyErrorAlreadyInitialized) {
@@ -334,9 +360,17 @@ void init(const char* np_comm_id) {
         g_pending_queue.clear();
         g_state = State::SetupRunning;
     }
+    g_setup_timeout = setup_timeout_seconds();
+    g_setup_started = platform::now();
+    g_abort_sent = 0.0;
+    g_setup_aborted = false;
+    g_setup_abandoned = false;
     g_stopping.store(false, std::memory_order_release);
     g_setup_running.store(true, std::memory_order_release);
-    RLOG("trophy", "setup dialog started for %s", np_comm_id);
+    if (g_setup_timeout > 0.0)
+        RLOG("trophy", "setup dialog started for %s (aborted if still open after %.0f s)", np_comm_id, g_setup_timeout);
+    else
+        RLOG("trophy", "setup dialog started for %s (no timeout)", np_comm_id);
 }
 
 bool is_setup_running() {
@@ -347,33 +381,64 @@ void poll_setup() {
     if (!g_setup_running.load(std::memory_order_acquire)) return;
 
     const SceCommonDialogStatus status = sceNpTrophySetupDialogGetStatus();
-    if (status != SCE_COMMON_DIALOG_STATUS_FINISHED) return;
+    if (status != SCE_COMMON_DIALOG_STATUS_FINISHED) {
+        // Watchdog: the system's dialog may sit on an error popup (e.g. NP-8435-0) waiting for an OK nobody presses.
+        const double now = platform::now();
+        const double open_for = now - g_setup_started;
+        if (status != SCE_COMMON_DIALOG_STATUS_RUNNING) {
+            // Neither running nor finished: nothing will ever finish it. Give it up now.
+            RWARN("trophy", "trophy setup dialog is in status %d (not running) after %.1f s; trophies disabled",
+                  int(status), open_for);
+            sceNpTrophySetupDialogTerm();
+            g_setup_running.store(false, std::memory_order_release);
+            disable_after_setup();
+            cleanup_context_and_modules();
+            return;
+        }
+        if (!g_setup_aborted && g_setup_timeout > 0.0 && open_for >= g_setup_timeout) {
+            const SceInt32 ar = sceNpTrophySetupDialogAbort();
+            g_setup_aborted = true;
+            g_abort_sent = now;
+            disable_after_setup();  // unlock() stops queueing right away; the dialog closes over the next frames
+            RWARN("trophy",
+                  "trophy setup dialog still open after %.1f s: the system is most likely showing an error popup (e.g. "
+                  "NP-8435-0 for a TROPHY.TRP it rejects, or a signature error without the NoTrpDrm taiHEN plugin "
+                  "under *main in ur0:tai/config.txt); aborting it (sceNpTrophySetupDialogAbort = 0x%08X), trophies "
+                  "disabled for this session (RADICAL_TROPHY_SETUP_TIMEOUT sets the wait, 0 waits forever)",
+                  open_for, unsigned(ar));
+        } else if (g_setup_aborted && !g_setup_abandoned && now - g_abort_sent >= kAbortGrace) {
+            // Still drawn: keep updating it so it can close, but say once that it ignored the abort.
+            g_setup_abandoned = true;
+            RWARN("trophy", "trophy setup dialog still running %.1f s after the abort; still updating it", kAbortGrace);
+        }
+        return;
+    }
 
     SceNpTrophySetupDialogResult res{};
     const SceInt32 gr = sceNpTrophySetupDialogGetResult(&res);
     sceNpTrophySetupDialogTerm();
     g_setup_running.store(false, std::memory_order_release);
+    const double open_for = platform::now() - g_setup_started;
 
-    if (gr < 0 || res.result != SCE_COMMON_DIALOG_RESULT_OK) {
+    if (g_setup_aborted || gr < 0 || res.result != SCE_COMMON_DIALOG_RESULT_OK) {
         const SceInt32 err = gr < 0 ? gr : res.result;
-        if (is_verify_error(err)) {
+        if (g_setup_aborted) {
+            RWARN("trophy", "trophy setup dialog closed %.1f s after the timeout's abort (getResult=0x%08X, "
+                  "result=0x%08X); trophies disabled", open_for - g_setup_timeout, unsigned(gr), unsigned(res.result));
+        } else if (is_verify_error(err)) {
             RWARN("trophy",
                   "trophy setup dialog failed: 0x%08X (signature/TRP verification failed; install the NoTrpDrm taiHEN "
                   "plugin under *main in ur0:tai/config.txt for homebrew trophies); trophies disabled",
                   unsigned(err));
         } else {
-            RWARN("trophy", "trophy setup dialog did not succeed (getResult=0x%08X, result=0x%08X); trophies disabled",
-                  unsigned(gr), unsigned(res.result));
+            RWARN("trophy", "trophy setup dialog did not succeed after %.1f s (getResult=0x%08X, result=0x%08X); "
+                  "trophies disabled", open_for, unsigned(gr), unsigned(res.result));
         }
-        {
-            std::lock_guard<std::mutex> lk(g_mu);
-            g_state = State::Disabled;
-            g_pending_queue.clear();
-            std::memset(g_queued_mask, 0, sizeof g_queued_mask);
-        }
+        disable_after_setup();
         cleanup_context_and_modules();
         return;
     }
+    RLOG("trophy", "setup dialog finished in %.1f s", open_for);
 
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -382,12 +447,7 @@ void poll_setup() {
 
     if (!g_worker.start("radical_trophy", worker_loop, 128 * 1024, platform::NativeThread::Priority::Low)) {
         RERROR("trophy", "failed to start native trophy worker thread; trophies disabled");
-        {
-            std::lock_guard<std::mutex> lk(g_mu);
-            g_state = State::Disabled;
-            g_pending_queue.clear();
-            std::memset(g_queued_mask, 0, sizeof g_queued_mask);
-        }
+        disable_after_setup();
         cleanup_context_and_modules();
         return;
     }
