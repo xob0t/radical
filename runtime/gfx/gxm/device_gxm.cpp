@@ -23,10 +23,13 @@
 //   complete from the start (the word starts at 1); real scenes are numbered from 2.
 // - Failure: a scene that can't be ended or a GPU that doesn't finish loses the device. It then
 //   draws nothing, and memory the GPU may still own is never reused.
+#include <psp2/apputil.h>
+#include <psp2/common_dialog.h>
 #include <psp2/display.h>
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/system_param.h>
 
 #include <algorithm>
 #include <atomic>
@@ -42,6 +45,7 @@
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/profile.h"
+#include "core/trophy.h"
 #include "gfx/device.h"
 #include "gfx/gxm/gxm.h"
 #include "gfx/gxm/gxm_memory.h"
@@ -484,6 +488,7 @@ private:
     void* display_data_[kDisplayBuffers] = {};
     SceGxmColorSurface display_surface_[kDisplayBuffers];
     SceGxmSyncObject* display_sync_[kDisplayBuffers] = {};
+    void* display_depth_data_ = nullptr;
     SceGxmDepthStencilSurface display_depth_{};
     int back_ = 0, front_ = 0;
     bool back_drawn_ = false;  // a scene drew into the back buffer since the last present
@@ -650,6 +655,7 @@ bool GxmDevice::init() {
         unsigned w = align_up(kDisplayWidth, SCE_GXM_TILE_SIZEX), h = align_up(kDisplayHeight, SCE_GXM_TILE_SIZEY);
         void* d = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size_t(4) * w * h);
         if (!d) return false;
+        display_depth_data_ = d;
         sceGxmDepthStencilSurfaceInit(&display_depth_, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
                                       w, d, nullptr);
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&display_depth_, 0.0f);  // reversed Z: far is 0
@@ -711,6 +717,25 @@ bool GxmDevice::init() {
 
     // The device can't clear without its clear programs, so it isn't up without them.
     if (!make_internal_programs()) return false;
+    // Configure SceCommonDialog once GXM is ready (required before SceNpTrophySetupDialogInit).
+    {
+        static bool common_dialog_configured = false;
+        if (!common_dialog_configured) {
+            SceAppUtilInitParam app_init{};
+            SceAppUtilBootParam app_boot{};
+            sceAppUtilInit(&app_init, &app_boot);  // harmless if already initialized
+            SceCommonDialogConfigParam cfg;
+            sceCommonDialogConfigParamInit(&cfg);
+            int lang = 0, enter_btn = 0;
+            if (sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_LANG, &lang) >= 0)
+                cfg.language = static_cast<SceSystemParamLang>(lang);
+            if (sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_ENTER_BUTTON, &enter_btn) >= 0)
+                cfg.enterButtonAssign = static_cast<SceSystemParamEnterButtonAssign>(enter_btn);
+            const int cr = sceCommonDialogSetConfigParam(&cfg);
+            if (cr < 0) RWARN("gxm", "sceCommonDialogSetConfigParam failed: 0x%08x", unsigned(cr));
+            common_dialog_configured = true;
+        }
+    }
     gxm::MemoryStats ms = stats();
     RLOG("gxm", "GXM ready: display 3 x %dx%d in CDRAM, %.1f MiB fixed; shader compiler %s", kDisplayWidth,
          kDisplayHeight, double(ms.fixed) / 1048576.0, gxm::compiler_available() ? "loaded" : "missing");
@@ -784,6 +809,7 @@ void GxmDevice::shutdown() {
     }
     fixed_blocks_.clear();
     fixed_bytes_ = 0;
+    display_depth_data_ = nullptr;
     if (gxm_up_) {
         sceGxmTerminate();
         gxm_up_ = false;
@@ -1847,6 +1873,20 @@ void GxmDevice::present(int vsync) {
         bind(c, d);
         viewport_ = vp;
         return;
+    }
+    // CommonDialog must update strictly outside a GXM scene and before queueing the display flip.
+    if (trophy::is_setup_running()) {
+        SceCommonDialogUpdateParam up{};
+        up.renderTarget.colorFormat = SCE_GXM_COLOR_FORMAT_A8B8G8R8;
+        up.renderTarget.surfaceType = SCE_GXM_COLOR_SURFACE_LINEAR;
+        up.renderTarget.width = kDisplayWidth;
+        up.renderTarget.height = kDisplayHeight;
+        up.renderTarget.strideInPixels = kDisplayStride;
+        up.renderTarget.colorSurfaceData = display_data_[back_];
+        up.renderTarget.depthSurfaceData = display_depth_data_;
+        up.displaySyncObject = display_sync_[back_];
+        sceCommonDialogUpdate(&up);
+        trophy::poll_setup();
     }
     sceGxmPadHeartbeat(&display_surface_[back_], display_sync_[back_]);
     DisplayData dd{display_data_[back_], vsync};

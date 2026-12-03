@@ -10,6 +10,7 @@
 #include "assets/asset_objects.h"
 #include "core/object.h"
 #include "core/platform.h"
+#include "core/trophy.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/texture_pack.h"
@@ -28,6 +29,21 @@ namespace {
 // UnityEngine.Application.platform.
 RADICAL_ICALL("Radical.Runtime::Target()", Il2CppString*, radical_runtime_target, ()) {
     return il2cpp::il2cpp_string_new(platform::target());
+}
+
+// static extern bool Radical.Trophy.Unlock(int trophyId)
+//
+// Requests unlocking a native platform trophy (0..127). Thread-safe and deduplicated; returns
+// true if accepted or already unlocked while active/pending, false if disabled or out of range.
+RADICAL_ICALL("Radical.Trophy::Unlock(System.Int32)", bool, radical_trophy_unlock, (int32_t id)) {
+    return trophy::unlock(id);
+}
+
+// static extern bool Radical.Trophy.Available()
+//
+// True iff native trophy support is initialized and active on PS Vita (or RADICAL_TROPHIES_TEST=1 on PC).
+RADICAL_ICALL("Radical.Trophy::Available()", bool, radical_trophy_available, ()) {
+    return trophy::available();
 }
 
 // static extern int Radical.TexturePack.Preload(string group, int priority)

@@ -1391,6 +1391,62 @@ def _load_livearea_module():
     return mod
 
 
+def _load_trp_module():
+    alias = "_radical_web_builder_trp"
+    mod = sys.modules.get(alias)
+    if mod is not None:
+        return mod
+    spec = importlib.util.spec_from_file_location(alias, REPO / "tools" / "web-builder" / "trp.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[alias] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def parse_vita_trophy_arg(value):
+    """Parses `--vita-trophy <comm_id>=<trp_path>` and validates both comm_id and TRP contents up front."""
+    if not isinstance(value, str) or "=" not in value:
+        raise Refused(f"--vita-trophy {value!r}: expected <comm_id>=<trp_path>")
+    comm_id, raw_path = value.split("=", 1)
+    comm_id = comm_id.strip()
+    raw_path = raw_path.strip()
+    if not comm_id or not raw_path:
+        raise Refused(f"--vita-trophy {value!r}: expected <comm_id>=<trp_path>")
+    trp_mod = _load_trp_module()
+    trp_path = Path(raw_path).resolve()
+    try:
+        trp_mod.validate_np_comm_id(comm_id)
+        trp_bytes = trp_mod._read_regular_file(trp_path, "--vita-trophy")
+        trp_mod.verify_trp_comm_id(trp_bytes, comm_id)
+    except trp_mod.TrpError as e:
+        raise Refused(f"--vita-trophy: {e}") from None
+    return comm_id, trp_path, hashlib.sha256(trp_bytes).hexdigest()
+
+
+def _effective_trophy_comm_id(package_dir: Path, title_id: str) -> str:
+    """Returns the trophy NP comm ID the Vita host will load from `radical-game.txt` (default `<title_id>_00`).
+
+    Matches hosts/vita/game_main.cpp's `read_config` semantics: splits on the first space/tab, trims `" \\t\\r\\n"`,
+    and lets the last `trophy_comm_id` line win (an empty value resets to the default `<title_id>_00`).
+    """
+    cfg = Path(package_dir) / "radical-game.txt"
+    comm_id = ""
+    if cfg.is_file():
+        for raw in cfg.read_text(encoding="utf-8").splitlines():
+            line = raw.strip(" \t\r\n")
+            if not line or line.startswith("#"):
+                continue
+            m = re.search(r"[ \t]", line)
+            if m is None:
+                key, val = line, ""
+            else:
+                key = line[:m.start()]
+                val = line[m.start():].strip(" \t\r\n")
+            if key == "trophy_comm_id":
+                comm_id = val
+    return comm_id if comm_id else f"{title_id}_00"
+
+
 def stage_vpk(p, a):
     if not p.vita:
         sys.exit(f"vpk: only for --arch {VITA_ARCH} (the PS Vita)")
@@ -1407,14 +1463,28 @@ def stage_vpk(p, a):
     )
     vita_livearea = getattr(a, "vita_livearea", None)
     livearea_mod = _load_livearea_module() if vita_livearea else None
+    trophy_spec = None
+    vita_trophy = getattr(a, "vita_trophy", None)
+    if vita_trophy is not None:
+        try:
+            trophy_spec = parse_vita_trophy_arg(vita_trophy)
+        except Refused as e:
+            sys.exit(f"vpk: {e}")
     # Settings and inputs are checked before the build runs, and vita.build stages downloads before replacing
     # files in p.vpk: a bad value, an invalid package, a lost lock, or a VPK checksum mismatch leaves the last
     # VPK and its record intact.
     fail_out = p.arch_dir / "vpk-failed"
     try:
         vita.settings(a.vita_heap_mb, a.vita_opt, gc)
-        vita.title_id(p.package)
+        pre_tid = vita.title_id(p.package)
         vita.package_files(p.package, backend=p.backend)
+        if trophy_spec is not None:
+            want_comm = _effective_trophy_comm_id(p.package, pre_tid)
+            if trophy_spec[0] != want_comm:
+                raise vita.Failed(
+                    f"--vita-trophy comm_id {trophy_spec[0]!r} does not match the package's effective host "
+                    f"trophy_comm_id {want_comm!r}"
+                )
         if p.dn2cpp_backend:
             vita.dn2cpp_files(p.dn2cpp)
         else:
@@ -1478,6 +1548,24 @@ def stage_vpk(p, a):
             if p.vpk.exists():
                 shutil.rmtree(inside_work(p.vpk))
             sys.exit(f"vpk: --vita-livearea: {e}")
+    if trophy_spec is not None:
+        comm_id, trp_path, expected_trp_sha = trophy_spec
+        want_comm = _effective_trophy_comm_id(p.package, cur_tid)
+        if comm_id != want_comm:
+            if p.vpk.exists():
+                shutil.rmtree(inside_work(p.vpk))
+            sys.exit(f"vpk: --vita-trophy comm_id {comm_id!r} does not match effective host trophy_comm_id {want_comm!r}")
+        trp_mod = _load_trp_module()
+        try:
+            cur_trp_bytes = trp_mod._read_regular_file(trp_path, "--vita-trophy")
+            if hashlib.sha256(cur_trp_bytes).hexdigest() != expected_trp_sha:
+                raise trp_mod.TrpError(f"{trp_path} changed during the build")
+            trp_mod.pack_vpk_trophy(p.vpk / "radical_vita_game.vpk", comm_id, trp_path)
+        except trp_mod.TrpError as e:
+            if p.vpk.exists():
+                shutil.rmtree(inside_work(p.vpk))
+            sys.exit(f"vpk: --vita-trophy injection failed: {e}")
+        vita_build["trophy"] = {"comm_id": comm_id, "trp_sha256": expected_trp_sha}
     write_record(p, a, "vpk", after, ["radical_vita_game.vpk"], extra={"vita_build": vita_build})
     log(f"vpk: {p.vpk / 'radical_vita_game.vpk'}")
 
@@ -1513,6 +1601,8 @@ def parser():
                          "pack's vita.gc_time_slice_ms, else 3)")
     ap.add_argument("--vita-livearea",
                     help="vpk: local LiveArea directory (flat or structured sce_sys/) to validate and inject into the VPK")
+    ap.add_argument("--vita-trophy", metavar="COMM_ID=TRP_PATH",
+                    help="vpk: inject a verified TROPHY.TRP locally at sce_sys/trophy/<COMM_ID>/TROPHY.TRP")
     return ap
 
 
@@ -1531,6 +1621,8 @@ def main(argv=None):
         sys.exit(f"the vpk stage is for --arch {VITA_ARCH}")
     if a.vita_livearea and a.arch != VITA_ARCH:
         sys.exit(f"--vita-livearea is for --arch {VITA_ARCH}")
+    if a.vita_trophy and a.arch != VITA_ARCH:
+        sys.exit(f"--vita-trophy is for --arch {VITA_ARCH}")
     if a.arch == VITA_ARCH and a.config != "Release":
         sys.exit(f"--arch {VITA_ARCH} builds Release only, with Vita gate 1's settings")
     if a.backend == "dn2cpp" and a.arch != VITA_ARCH:
