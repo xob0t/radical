@@ -74,6 +74,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -91,6 +92,7 @@ API = json.loads((REPO / "tools" / "api.json").read_text(encoding="utf-8"))  # w
 WORK = REPO / "work"  # --work replaces it
 CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 STAGES = ["recover", "repair", "link", "il2cpp", "package", "vpk"]
+AOT_BACKENDS = ("il2cpp", "dn2cpp")
 VITA_ARCH = "armv7"  # the PS Vita target
 # The repair engine's own sources, compiled with the driver. Its RepairsMain.cs is left out: the driver picks the rules
 # per assembly.
@@ -229,20 +231,26 @@ class Paths:
         self._tools = {}
         self.arch = a.arch
         self.config = a.config
+        self.backend = getattr(a, "backend", "il2cpp") or "il2cpp"
+        self.dn2cpp_backend = self.backend == "dn2cpp"
         self.vita = a.arch == VITA_ARCH
         self.root = WORK / "recovered"
         self.rewind_out = self.root / "rewind"
         self.il = self.root / "il"
         self.bin = self.root / "bin"
-        self.arch_dir = self.root / f"{a.arch}-{a.config.lower()}"
+        arch_suffix = "-dn2cpp" if self.dn2cpp_backend else ""
+        self.arch_dir = self.root / f"{a.arch}-{a.config.lower()}{arch_suffix}"
         self.linked = self.arch_dir / "linked"
         self.il2cpp_out = self.arch_dir / "il2cpp"
-        self.package = WORK / "recovered-build" / (a.arch if a.config == "Release" else f"{a.arch}-{a.config.lower()}")
+        pkg_name = f"{a.arch}{arch_suffix}" if a.config == "Release" else f"{a.arch}-{a.config.lower()}{arch_suffix}"
+        self.package = WORK / "recovered-build" / pkg_name
         self.vpk = self.package / "vpk"
         self.gate = self.root / "gate-work.txt"  # shared with recovered/il: resolved from PC errors, in the pack's list
         self.exe = self.bin / "RecoveredRepairs" / "RecoveredRepairs.exe"
         self.ildump = self.bin / "RecoveredRepairs" / "ILDump.exe"
         self.csc = CSC
+        self.dn2cpp_project = REPO / "tools" / "dn2cpp-radical" / "RadicalDn2Cpp.csproj"
+        self.dn2cpp_cli = self.dn2cpp_project.parent / "bin" / "Release" / "net11.0" / "dn2cpp.dll"
 
     def _tool(self, key):
         if key not in self._tools:
@@ -292,6 +300,47 @@ class Paths:
                 except packs.PackError as e:
                     sys.exit(f"bad game pack: {e}")
         return self._tools["game"]
+
+    @property
+    def dn2cpp(self):
+        if "dn2cpp" not in self._tools:
+            given = getattr(self.a, "dn2cpp", None) or os.environ.get("RADICAL_DN2CPP_ROOT")
+            if given:
+                self._tools["dn2cpp"] = Path(given).resolve()
+            else:
+                found = None
+                for base in (REPO, *REPO.parents):
+                    for cand in (base / "work" / "dn2cpp", base / "projects" / "radical" / "work" / "dn2cpp"):
+                        if (cand / "runtime" / "core" / "dn2cpp.h").is_file():
+                            found = cand.resolve()
+                            break
+                    if found:
+                        break
+                self._tools["dn2cpp"] = found
+        return self._tools["dn2cpp"]
+
+    @property
+    def dotnet(self):
+        if "dotnet" not in self._tools:
+            given = getattr(self.a, "dotnet", None) or os.environ.get("RADICAL_DOTNET")
+            if given:
+                self._tools["dotnet"] = Path(given).resolve()
+            else:
+                found = None
+                exe_name = "dotnet.exe" if os.name == "nt" else "dotnet"
+                for base in (REPO, *REPO.parents):
+                    for cand in (base / "work" / "dotnet11" / exe_name,
+                                 base / "projects" / "radical" / "work" / "dotnet11" / exe_name):
+                        if cand.is_file():
+                            found = cand.resolve()
+                            break
+                    if found:
+                        break
+                if found is None:
+                    w = shutil.which("dotnet")
+                    found = Path(w).resolve() if w else None
+                self._tools["dotnet"] = found
+        return self._tools["dotnet"]
 
     # Unity's files, inside toolchain.unity. bcl: what replacements compile against (in the repair stage, which every
     # arch shares); profile and link_bcl: what the link and il2cpp stages use for this arch.
@@ -374,12 +423,96 @@ TOOLCHAIN = {
 }
 # The armv7 target uses no Windows player.
 VITA_TOOLCHAIN = {"il2cpp": ("il2cpp", "unity_libraries"), "package": ()}
+DN2CPP_TOOLCHAIN = {
+    "link": ("engine_managed",),
+    "il2cpp": ("dn2cpp_transpiler", "engine_managed"),
+    "package": (),
+    "vpk": ("dn2cpp", "radical_sources"),
+}
 UNITY_STAGES = frozenset(("link", "il2cpp", "package", "vpk"))
-UNITY_TOOLCHAIN_KEYS = frozenset(("unitylinker", "unity_libraries", "linker_descriptors", "il2cpp", "player", "libil2cpp"))
+UNITY_TOOLCHAIN_KEYS = frozenset(("unitylinker", "unity_libraries", "linker_descriptors", "il2cpp", "player", "libil2cpp",
+                                  "engine_managed", "dn2cpp_transpiler", "dn2cpp"))
 
 
 def stage_toolchain(p, stage):
+    if p.dn2cpp_backend and stage in DN2CPP_TOOLCHAIN:
+        return DN2CPP_TOOLCHAIN[stage]
     return VITA_TOOLCHAIN.get(stage, TOOLCHAIN[stage]) if p.vita else TOOLCHAIN[stage]
+
+
+def _dn2cpp_target_major(project_path):
+    """Reads the target framework major version (e.g. 11 from <TargetFramework>net11.0</TargetFramework>)."""
+    try:
+        m = re.search(r"<TargetFramework>\s*net(\d+)\.", Path(project_path).read_text(encoding="utf-8"))
+        return int(m.group(1)) if m else None
+    except OSError:
+        return None
+
+
+def dotnet_framework_dir(dotnet_exe, target_major=None):
+    """Finds the Microsoft.NETCore.App shared framework directory containing System.Private.CoreLib.dll
+    that `dotnet_exe` loads under `--auto-ref`."""
+    if not dotnet_exe:
+        raise Refused("no .NET runtime executable (--dotnet or RADICAL_DOTNET)")
+    exe = Path(dotnet_exe)
+    if not exe.is_file():
+        raise Refused(f"no dotnet executable at {exe}")
+
+    def version_key(ver_str):
+        core_str, sep, pre_str = ver_str.partition("-")
+        core_nums = tuple(int(x) for x in re.findall(r"\d+", core_str))
+        is_stable = 0 if sep else 1
+        pre_parts = tuple(
+            (0, int(tok)) if tok.isdigit() else (1, tok)
+            for tok in re.split(r"[.-]", pre_str) if tok
+        ) if sep else ()
+        return (core_nums, is_stable, pre_parts)
+
+    candidates = []
+    shared = exe.resolve().parent / "shared" / "Microsoft.NETCore.App"
+    if shared.is_dir():
+        for entry in shared.iterdir():
+            if entry.is_dir() and (entry / "System.Private.CoreLib.dll").is_file():
+                candidates.append((entry.name, entry))
+    if not candidates:
+        try:
+            r = subprocess.run([str(exe), "--list-runtimes"], capture_output=True, text=True, timeout=30)
+            for line in r.stdout.splitlines():
+                m = re.match(r"Microsoft\.NETCore\.App\s+(\S+)\s+\[(.+)\]", line.strip())
+                if m:
+                    d = Path(m.group(2)) / m.group(1)
+                    if (d / "System.Private.CoreLib.dll").is_file():
+                        candidates.append((m.group(1), d))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not candidates:
+        raise Refused(f"no Microsoft.NETCore.App runtime with System.Private.CoreLib.dll found for {exe}")
+    if target_major is not None:
+        matching = [c for c in candidates if re.match(rf"^{target_major}\.", c[0])]
+        if matching:
+            candidates = matching
+    candidates.sort(key=lambda c: version_key(c[0]))
+    return candidates[-1][1]
+
+
+DN2CPP_BCL_EXACT = frozenset(("mscorlib", "netstandard", "System", "WindowsBase"))
+DN2CPP_BCL_PREFIXES = ("System.", "Microsoft.", "Mono.")
+
+
+def check_dn2cpp_closure_missing(listing_text):
+    """Validates `missing <name>` lines from `RecoveredRepairs closure` for the dn2cpp backend.
+    BCL assemblies resolved via `--auto-ref` are expected; any missing Unity or game dependency fails."""
+    unexpected = []
+    for raw in listing_text.splitlines():
+        line = raw.strip()
+        if not line.startswith("missing "):
+            continue
+        asm = line[len("missing "):].strip()
+        if asm in DN2CPP_BCL_EXACT or asm.startswith(DN2CPP_BCL_PREFIXES):
+            continue
+        unexpected.append(asm)
+    if unexpected:
+        raise Refused(f"link (dn2cpp): closure reported missing non-BCL dependencies: {', '.join(sorted(set(unexpected)))}")
 
 
 def toolchain(p, keys):
@@ -440,6 +573,34 @@ def toolchain(p, keys):
         elif k == "libil2cpp":
             import vita
             out[k] = vita.unity_digest(p.unity)  # by content: the same digest names its copy on the build host
+        elif k == "engine_managed":
+            if p.unity is None or not p.engine_managed.is_dir():
+                raise Refused(f"no Unity engine modules at {p.engine_managed if p.unity else '--unity'}")
+            out[k] = str(tree_digest(p.engine_managed, "UnityEngine*.dll"))
+        elif k == "dn2cpp_transpiler":
+            if not p.dn2cpp:
+                raise Refused("no dn2cpp checkout (--dn2cpp or work/dn2cpp)")
+            fw_dir = dotnet_framework_dir(p.dotnet, target_major=_dn2cpp_target_major(p.dn2cpp_project))
+            h = hashlib.sha256()
+            for label, folder, pat in (
+                ("radical_backend_cs", p.dn2cpp_project.parent, "*.cs"),
+                ("radical_backend_proj", p.dn2cpp_project.parent, "*.csproj"),
+                ("dn2cpp_src_cs", p.dn2cpp / "src" / "Dn2Cpp.Transpiler", "*.cs"),
+                ("dn2cpp_src_proj", p.dn2cpp / "src" / "Dn2Cpp.Transpiler", "*.csproj"),
+                ("dn2cpp_runtime_cs", p.dn2cpp / "src" / "Dn2Cpp.Runtime", "*.cs"),
+                ("dn2cpp_runtime_proj", p.dn2cpp / "src" / "Dn2Cpp.Runtime", "*.csproj"),
+                ("dotnet_framework_dlls", fw_dir, "*.dll"),
+            ):
+                if not folder.is_dir():
+                    raise Refused(f"dn2cpp_transpiler: missing {label} directory {folder}")
+                h.update(f"{label}\0{tree_digest(folder, pat)}\n".encode("utf-8"))
+            out[k] = h.hexdigest()
+        elif k == "dn2cpp":
+            import vita
+            try:
+                out[k] = vita.dn2cpp_digest(p.dn2cpp)
+            except vita.Failed as e:
+                raise Refused(str(e))
         elif k == "radical_sources":
             import vita
             out[k] = vita.content_digest(vita.source_files())
@@ -465,6 +626,8 @@ def write_record(p, a, stage, after, outs, toolchain_keys=None, extra=None):
         "toolchain": toolchain(p, stage_toolchain(p, stage) if toolchain_keys is None else toolchain_keys),
         "outputs": outputs(folder, outs),
     }
+    if p.dn2cpp_backend and stage in ("link", "il2cpp", "package", "vpk"):
+        rec["backend"] = "dn2cpp"
     rec.update(extra or {})
     inside_work(path).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
     return sha256(path)
@@ -570,6 +733,8 @@ def check_chain(p, a, stage):
                                   f"not {' '.join(want) or 'none'}; run from repair on with the same --recovered options")
                 if s in ("link", "il2cpp", "package", "vpk") and (rec.get("arch"), rec.get("config")) != (a.arch, a.config):
                     raise Refused(f"{s}: built for {rec.get('arch')} {rec.get('config')}")
+                if s in ("link", "il2cpp", "package", "vpk") and (rec.get("backend") or "il2cpp") != p.backend:
+                    raise Refused(f"{s}: built for backend {rec.get('backend') or 'il2cpp'!r}, not {p.backend!r}")
                 if s == "repair":
                     if rec.get("gate") != file_or_none(p.gate):
                         raise Refused(f"repair: built with another gate list than {p.gate}; run from repair on")
@@ -888,6 +1053,44 @@ def stage_link(p, a):
     invalidate(p, "link")
     p.arch_dir.mkdir(parents=True, exist_ok=True)
     names = p.pack.names()
+    if p.dn2cpp_backend:
+        # dn2cpp performs its own whole-program reachability tree-shaking and resolves BCL against .NET CoreLib
+        # via --auto-ref: no UnityLinker.exe is used. Compute the exact transitive closure of UnityEngine modules
+        # referenced by the repaired pack assemblies (via RecoveredRepairs closure) so unused engine modules
+        # aren't pulled into the VPK or icall thunk table.
+        exe = p.exe if p.exe.is_file() else build_repairs(p)
+        pool = fresh(p.arch_dir / "input")
+        seen = set()
+        for n in names:
+            shutil.copy2(p.il / f"{n}.dll", pool / f"{n}.dll")
+            seen.add(f"{n}.dll".lower())
+        for mod in sorted(p.engine_managed.glob("UnityEngine*.dll")):
+            if mod.name.lower() not in seen:
+                shutil.copy2(mod, pool / mod.name)
+                seen.add(mod.name.lower())
+        listing = p.arch_dir / "dn2cpp-closure.txt"
+        run([exe, "closure", pool, *names], out=listing)
+        listing_text = listing.read_text(encoding="utf-8")
+        try:
+            check_dn2cpp_closure_missing(listing_text)
+        except Refused as e:
+            sys.exit(f"{e}; see {listing}")
+        found = [l.strip() for l in listing_text.splitlines()
+                 if l.strip() and not l.startswith("missing ")]
+        if not all(n in found for n in names):
+            sys.exit(f"link (dn2cpp): closure missed pack assemblies; see {listing}")
+        linked = fresh(p.linked)
+        for asm_name in sorted(set(found)):
+            src_dll = pool / f"{asm_name}.dll"
+            if src_dll.is_file():
+                shutil.copy2(src_dll, linked / src_dll.name)
+        for n in names:
+            if sha256(linked / f"{n}.dll") != sha256(p.il / f"{n}.dll"):
+                sys.exit(f"link: {p.il / (n + '.dll')} changed while it was copied")
+        dlls = sorted(f.name for f in linked.glob("*.dll"))
+        write_record(p, a, "link", after, [f"linked/{d}" for d in dlls])
+        log(f"  {len(dlls)} assemblies in {linked} (dn2cpp: closure, no UnityLinker)")
+        return
     game = fresh(p.arch_dir / "input")
     for n in names:
         shutil.copy2(p.il / f"{n}.dll", game)
@@ -937,7 +1140,47 @@ def il2cpp_convert_vita(p, a, after):
     log(f"  {len(cpp)} C++ files, {sum((out / f).stat().st_size for f in cpp) / 2**20:.0f} MiB")
 
 
+def dn2cpp_convert_vita(p, a, after):
+    """armv7 + dn2cpp: transpiles linked assemblies to C++17 via Radical's clean-room MIT dn2cpp backend
+    (tools/dn2cpp-radical). Zero Unity il2cpp.exe and zero global-metadata.dat."""
+    if not p.dn2cpp:
+        sys.exit("il2cpp (dn2cpp): no dn2cpp checkout (set --dn2cpp or RADICAL_DN2CPP_ROOT, or clone to work/dn2cpp)")
+    if not p.dotnet:
+        sys.exit("il2cpp (dn2cpp): no .NET 11 dotnet executable (set --dotnet or RADICAL_DOTNET)")
+    out = inside_work(p.il2cpp_out)
+    out.mkdir(parents=True, exist_ok=True)
+    if (out / "cpp").exists():
+        shutil.rmtree(out / "cpp")
+    (out / "cpp").mkdir(parents=True)
+    clean_env = {k: v for k, v in os.environ.items()
+                 if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+    run([p.dotnet, "build", p.dn2cpp_project, "-c", "Release", f"-p:Dn2CppRoot={p.dn2cpp}"],
+        env=clean_env, out=p.arch_dir / "dn2cpp-build.log")
+    if not p.dn2cpp_cli.is_file():
+        sys.exit(f"dn2cpp build produced no {p.dn2cpp_cli}; see {p.arch_dir / 'dn2cpp-build.log'}")
+    root_name = p.pack.names()[0] + ".dll"
+    root_dll = p.linked / root_name
+    if not root_dll.is_file():
+        sys.exit(f"dn2cpp: missing root assembly {root_dll}")
+    refs = sorted(f for f in p.linked.glob("*.dll") if f.name.lower() != root_name.lower())
+    fw_dir = dotnet_framework_dir(p.dotnet, target_major=_dn2cpp_target_major(p.dn2cpp_project))
+    cmd = [p.dotnet, "--fx-version", fw_dir.name, p.dn2cpp_cli, root_dll, "-o", out / "cpp", "--auto-ref", "--no-ildiet"]
+    for ref in refs:
+        cmd += ["-r", ref]
+    run(cmd, cwd=out, env=clean_env, out=p.arch_dir / "dn2cpp.log")
+    check_chain(p, a, "il2cpp")
+    cpp = sorted(f.relative_to(out).as_posix() for f in (out / "cpp").rglob("*") if f.is_file())
+    if "cpp/generated.cpp" not in cpp:
+        sys.exit(f"dn2cpp wrote no cpp/generated.cpp; see {p.arch_dir / 'dn2cpp.log'}")
+    write_record(p, a, "il2cpp", after, cpp)
+    log(f"  {len(cpp)} C++ files, {sum((out / f).stat().st_size for f in cpp) / 2**20:.0f} MiB (dn2cpp)")
+
+
 def stage_il2cpp(p, a):
+    if p.dn2cpp_backend:
+        after = check_chain(p, a, "il2cpp")
+        invalidate(p, "il2cpp")
+        return dn2cpp_convert_vita(p, a, after)
     p.need("unity")
     after = check_chain(p, a, "il2cpp")
     if p.vita:
@@ -1035,7 +1278,14 @@ def stage_package_vita(p, a, after):
             shutil.rmtree(dst)
             sys.exit(f"package: {rel} changed while it was copied")
         copied[local] = want
-    if "il2cpp_data/Metadata/global-metadata.dat" not in copied:
+    if p.dn2cpp_backend:
+        if "cpp/generated.cpp" not in copied:
+            shutil.rmtree(dst)
+            sys.exit("package: the dn2cpp record lists no cpp/generated.cpp")
+        if any(k.startswith("il2cpp_data/") for k in copied):
+            shutil.rmtree(dst)
+            sys.exit("package: dn2cpp build must not package Unity il2cpp_data")
+    elif "il2cpp_data/Metadata/global-metadata.dat" not in copied:
         shutil.rmtree(dst)
         sys.exit("package: the il2cpp record lists no Data/Metadata/global-metadata.dat")
     with open(dst / "radical-game.txt", "w", encoding="utf-8", newline="\n") as f:
@@ -1050,7 +1300,6 @@ def stage_package_vita(p, a, after):
         "arch": a.arch,
         "config": a.config,
         "cpp": cpp_digest,
-        "global-metadata.dat": copied["il2cpp_data/Metadata/global-metadata.dat"],
         "vita": {"title_id": p.pack.vita.title_id, "title": p.pack.vita.title, "data": p.pack.vita.data,
                  "platform": p.pack.vita.platform, "texture_pack": p.pack.vita.texture_pack},
         "replaced": replaced(p, a),
@@ -1058,15 +1307,21 @@ def stage_package_vita(p, a, after):
         "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines()
         if (p.root / "gaps-summary.txt").is_file() else [],
     }
+    if p.dn2cpp_backend:
+        info["backend"] = "dn2cpp"
+        manifest_text = f"cpp {cpp_digest}\nbackend dn2cpp\n"
+    else:
+        info["global-metadata.dat"] = copied["il2cpp_data/Metadata/global-metadata.dat"]
+        manifest_text = f"cpp {cpp_digest}\nglobal-metadata.dat {info['global-metadata.dat']}\n"
     (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
-    (dst / "radical-manifest.txt").write_text(f"cpp {cpp_digest}\nglobal-metadata.dat {info['global-metadata.dat']}\n",
-                                              encoding="utf-8")
+    (dst / "radical-manifest.txt").write_text(manifest_text, encoding="utf-8")
     write_record(p, a, "package", after, sorted(copied) + ["radical-game.txt", "build-info.json", "radical-manifest.txt"])
     log(f"package: {dst}")
 
 
 def stage_package(p, a):
-    p.need("unity")
+    if not p.dn2cpp_backend:
+        p.need("unity")
     after = check_chain(p, a, "package")
     if p.vita:
         return stage_package_vita(p, a, after)
@@ -1122,11 +1377,14 @@ def stage_vpk(p, a):
     if not p.pack.vita:
         sys.exit("vpk: the pack has no vita section (title_id, title, data), which the armv7 target needs "
                  "(docs/game-pack.md)")
-    p.need("unity")
+    if not p.dn2cpp_backend:
+        p.need("unity")
     check_chain(p, a, "vpk")
     import vita
-    # The GC mode: the option, else the pack's (what the game shipped with), else vita.py's default.
-    gc = a.vita_gc_time_slice_ms if a.vita_gc_time_slice_ms is not None else p.pack.vita.gc_time_slice_ms
+    # The GC mode: the option, else the pack's (what the game shipped with), else vita.py's default (0 for dn2cpp).
+    gc = 0 if p.dn2cpp_backend else (
+        a.vita_gc_time_slice_ms if a.vita_gc_time_slice_ms is not None else p.pack.vita.gc_time_slice_ms
+    )
     # Settings and inputs are checked before the build runs, and vita.build stages downloads before replacing
     # files in p.vpk: a bad value, an invalid package, a lost lock, or a VPK checksum mismatch leaves the last
     # VPK and its record intact.
@@ -1134,19 +1392,23 @@ def stage_vpk(p, a):
     try:
         vita.settings(a.vita_heap_mb, a.vita_opt, gc)
         vita.title_id(p.package)
-        vita.package_files(p.package)
-        vita.unity_files(p.unity)
+        vita.package_files(p.package, backend=p.backend)
+        if p.dn2cpp_backend:
+            vita.dn2cpp_files(p.dn2cpp)
+        else:
+            vita.unity_files(p.unity)
         vita.validate_fail_dir(fail_out, p.vpk, p.package)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
     inside_work(fail_out)
     try:
-        used = vita.build(p.package, p.unity, inside_work(p.vpk), host=a.vita_host, jobs=a.vita_jobs,
-                          heap_mb=a.vita_heap_mb, opt=a.vita_opt, gc_time_slice_ms=gc,
-                          fail_out=fail_out)
+        used = vita.build(p.package, None if p.dn2cpp_backend else p.unity, inside_work(p.vpk),
+                          host=a.vita_host, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb, opt=a.vita_opt,
+                          gc_time_slice_ms=gc, fail_out=fail_out, backend=p.backend,
+                          dn2cpp=p.dn2cpp if p.dn2cpp_backend else None)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
-    # The record names what was built: the package, Radical sources and Unity files the build host actually had.
+    # The record names what was built: the package, Radical sources and runtime files the build host actually had.
     # Re-check the chain and package after the build so a package replaced during the lock wait is recorded under its
     # own provenance (if valid and unchanged since upload), and any edit after upload makes the stage refuse.
     try:
@@ -1156,14 +1418,15 @@ def stage_vpk(p, a):
             shutil.rmtree(inside_work(p.vpk))
         raise
     try:
-        _, cur_pkg = vita.package_files(p.package)
+        _, cur_pkg = vita.package_files(p.package, backend=p.backend)
         cur_tid = vita.title_id(p.package)
     except vita.Failed as e:
         if p.vpk.exists():
             shutil.rmtree(inside_work(p.vpk))
         sys.exit(f"vpk: package became invalid during the build ({e}); run the vpk stage again")
     mine = toolchain(p, stage_toolchain(p, "vpk"))
-    for k in ("radical_sources", "libil2cpp"):
+    check_keys = ("radical_sources", "dn2cpp") if p.dn2cpp_backend else ("radical_sources", "libil2cpp")
+    for k in check_keys:
         if used[k] != mine[k]:
             if p.vpk.exists():
                 shutil.rmtree(inside_work(p.vpk))
@@ -1194,6 +1457,10 @@ def parser():
     ap.add_argument("--arch", choices=["x64", "x86", VITA_ARCH], default="x64",
                     help=f"{VITA_ARCH} is the PS Vita (docs/vita-game.md)")
     ap.add_argument("--config", choices=["Release", "Master"], default="Release")
+    ap.add_argument("--backend", choices=AOT_BACKENDS, default="il2cpp",
+                    help="AOT backend: il2cpp (default) or dn2cpp (clean-room MIT IL-to-C++17 + bdwgc, armv7)")
+    ap.add_argument("--dn2cpp", help="dn2cpp checkout root for --backend dn2cpp (default: work/dn2cpp)")
+    ap.add_argument("--dotnet", help=".NET 11 dotnet executable for --backend dn2cpp (default: work/dotnet11/dotnet)")
     ap.add_argument("--game", help="the game install (default: the pack's game.install)")
     ap.add_argument("--recovered", action="append", default=[], metavar="ASSEMBLY",
                     help="build Rewind's repaired IL of this pack assembly instead of the pack's replacement (repeatable)")
@@ -1226,6 +1493,8 @@ def main(argv=None):
         sys.exit(f"the vpk stage is for --arch {VITA_ARCH}")
     if a.arch == VITA_ARCH and a.config != "Release":
         sys.exit(f"--arch {VITA_ARCH} builds Release only, with Vita gate 1's settings")
+    if a.backend == "dn2cpp" and a.arch != VITA_ARCH:
+        sys.exit(f"--backend dn2cpp in build.py is currently supported for --arch {VITA_ARCH} (PS Vita)")
     pack = None
     if a.pack:
         try:
