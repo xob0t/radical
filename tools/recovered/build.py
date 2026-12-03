@@ -578,8 +578,23 @@ def dotnet_framework_dir(dotnet_exe, target_major=None):
     return candidates[-1][1]
 
 
-DN2CPP_BCL_EXACT = frozenset(("mscorlib", "netstandard", "System", "WindowsBase"))
-DN2CPP_BCL_PREFIXES = ("System.", "Microsoft.", "Mono.")
+DN2CPP_BCL_EXACT = frozenset((
+    "mscorlib",
+    "netstandard",
+    "System",
+    "WindowsBase",
+    "Mono.Security",
+    "Mono.Posix",
+    "Mono.Btls.Interface",
+    "Mono.Simd",
+    "Mono.WebBrowser",
+))
+DN2CPP_BCL_PREFIXES = ("System.", "Microsoft.")
+
+
+def is_dn2cpp_bcl(asm_name):
+    """Whether `asm_name` (without .dll) is a BCL/runtime assembly resolved via dn2cpp `--auto-ref`."""
+    return asm_name in DN2CPP_BCL_EXACT or asm_name.startswith(DN2CPP_BCL_PREFIXES)
 
 
 def check_dn2cpp_closure_missing(listing_text):
@@ -591,7 +606,7 @@ def check_dn2cpp_closure_missing(listing_text):
         if not line.startswith("missing "):
             continue
         asm = line[len("missing "):].strip()
-        if asm in DN2CPP_BCL_EXACT or asm.startswith(DN2CPP_BCL_PREFIXES):
+        if is_dn2cpp_bcl(asm):
             continue
         unexpected.append(asm)
     if unexpected:
@@ -1267,8 +1282,7 @@ def stage_link(p, a):
             seen.add(f"{n}.dll".lower())
         if p.pack.is_mono:
             for mod in sorted((p.rewind_out / "assemblies").glob("*.dll")):
-                stem = mod.stem
-                if stem in DN2CPP_BCL_EXACT or stem.startswith(DN2CPP_BCL_PREFIXES):
+                if is_dn2cpp_bcl(mod.stem):
                     continue
                 if mod.name.lower() not in seen:
                     shutil.copy2(mod, pool / mod.name)
@@ -1400,18 +1414,24 @@ def dn2cpp_transpile(p, a):
     return cpp, preserve_entries
 
 
+def _compiler_version_line(exe):
+    try:
+        r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=15)
+        out = r.stdout or r.stderr
+        return out.splitlines()[0].strip() if out else ""
+    except OSError:
+        return ""
+
+
 def _pc_cxx_compiler():
-    """Returns (cc, cxx, identity) for the PC C/C++ toolchain, honoring explicit CXX/CC if set."""
+    """Returns (cc, cxx, identity) for the PC C/C++ toolchain, honoring explicit CC and CXX if set."""
     cxx_raw = os.environ.get("CXX") or "g++"
     cc_raw = os.environ.get("CC") or "gcc"
     cxx = shutil.which(cxx_raw) or cxx_raw
     cc = shutil.which(cc_raw) or cc_raw
-    try:
-        r = subprocess.run([cxx, "--version"], capture_output=True, text=True, timeout=15)
-        first = (r.stdout or r.stderr).splitlines()[0].strip() if (r.stdout or r.stderr) else ""
-    except OSError:
-        first = ""
-    return cc, cxx, f"{cxx}|{first}"
+    cc_ver = _compiler_version_line(cc)
+    cxx_ver = _compiler_version_line(cxx)
+    return cc, cxx, f"{cc}|{cc_ver};{cxx}|{cxx_ver}"
 
 
 def _pc_cxx_identity():

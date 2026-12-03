@@ -128,12 +128,12 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
             p = build.Paths(a, self.pack)
             asm_dir = p.rewind_out / "assemblies"
             asm_dir.mkdir(parents=True)
-            for fname in ("Game.dll", "Second.dll", "ThirdParty.dll", "UnityEngine.UI.dll",
-                          "mscorlib.dll", "System.Core.dll"):
+            for fname in ("Game.dll", "Second.dll", "ThirdParty.dll", "Mono.Cecil.dll", "UnityEngine.UI.dll",
+                          "mscorlib.dll", "System.Core.dll", "Mono.Security.dll"):
                 (asm_dir / fname).write_bytes(fname.encode())
             pinned = {f"Demo_Data/Managed/{fn}": sha(fn.encode())
-                      for fn in ("Game.dll", "Second.dll", "ThirdParty.dll", "UnityEngine.UI.dll",
-                                 "mscorlib.dll", "System.Core.dll")}
+                      for fn in ("Game.dll", "Second.dll", "ThirdParty.dll", "Mono.Cecil.dll", "UnityEngine.UI.dll",
+                                 "mscorlib.dll", "System.Core.dll", "Mono.Security.dll")}
             after = build.write_record(
                 p, a, "recover", None, [f"assemblies/{f.name}" for f in sorted(asm_dir.glob("*.dll"))],
                 extra={"game": {"build": "v1", "files": pinned}, "scripting": "mono"},
@@ -151,15 +151,24 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
             def fake_run(cmd, out=None, **kw):
                 pool_dir = Path(cmd[2])
                 seen_pool.extend(sorted(f.name for f in pool_dir.glob("*.dll")))
-                Path(out).write_text("Game\nSecond\nThirdParty\nUnityEngine.UI\nmissing mscorlib\n", encoding="utf-8")
+                Path(out).write_text("Game\nSecond\nThirdParty\nMono.Cecil\nUnityEngine.UI\nmissing mscorlib\nmissing Mono.Security\n", encoding="utf-8")
                 return 0
 
             with mock.patch.object(build, "run", fake_run):
                 build.stage_link(p, a)
-            # BCL DLLs (mscorlib, System.Core) must be excluded from pool; non-BCL Mono DLLs included.
-            self.assertEqual(seen_pool, ["Game.dll", "Second.dll", "ThirdParty.dll", "UnityEngine.UI.dll"])
+            # BCL DLLs (mscorlib, System.Core, Mono.Security) excluded; non-BCL Mono.* (Mono.Cecil) kept.
+            self.assertEqual(seen_pool, ["Game.dll", "Mono.Cecil.dll", "Second.dll", "ThirdParty.dll", "UnityEngine.UI.dll"])
+            # Missing Mono.Cecil must fail closure check (not swallowed as BCL).
+            with self.assertRaises(build.Refused):
+                build.check_dn2cpp_closure_missing("Game\nmissing Mono.Cecil\n")
+            # Changing CC changes _pc_cxx_identity() used in dn2cpp_runtime provenance.
+            with mock.patch.dict(os.environ, {"CC": "cc-alpha", "CXX": "cxx-same"}, clear=False):
+                id_a = build._pc_cxx_identity()
+            with mock.patch.dict(os.environ, {"CC": "cc-beta", "CXX": "cxx-same"}, clear=False):
+                id_b = build._pc_cxx_identity()
+            self.assertNotEqual(id_a, id_b)
             self.assertEqual(sorted(f.name for f in p.linked.glob("*.dll")),
-                             ["Game.dll", "Second.dll", "ThirdParty.dll", "UnityEngine.UI.dll"])
+                             ["Game.dll", "Mono.Cecil.dll", "Second.dll", "ThirdParty.dll", "UnityEngine.UI.dll"])
 
     def test_repeatable_preserve_list_provenance_keeps_duplicate_basenames(self):
         work = self.dir / "work-preserve"

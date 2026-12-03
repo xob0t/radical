@@ -618,9 +618,11 @@ void* __real__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(const char* moduleName, const
 
 void __wrap__Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE(
     const char* assemblyName, Dn2CppObject* resolver, Dn2CppPInvokeResolverInvoke invoke) {
+    // Serialize with both concurrent SetDllImportResolver calls and P/Invoke lookups so a second thread
+    // can never observe duplicate-registration before g_local_resolvers publishes the resolver.
+    std::lock_guard<std::mutex> lk(g_local_resolvers_mu);
     // Let dn2cpp validate arguments, check duplicates, and GC-root the resolver first.
     __real__Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE(assemblyName, resolver, invoke);
-    std::lock_guard<std::mutex> lk(g_local_resolvers_mu);
     g_local_resolvers[assemblyName] = HostPInvokeResolver{resolver, invoke};
 }
 
