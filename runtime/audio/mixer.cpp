@@ -62,8 +62,21 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
         }
         mixer_decodable_ = mixer_dec;
         channels_ = clip_->channels();
+        if (capacity_frames == 0 || capacity_frames > SIZE_MAX / size_t(channels_)) {
+            fail();
+            if (times) times->ok = false;
+            return Opening::Failed;
+        }
         capacity_ = capacity_frames;
-        ring_.resize(capacity_ * size_t(channels_));
+        try {
+            ring_.resize(capacity_ * size_t(channels_));
+        } catch (const std::bad_alloc&) {
+            decoder_.reset();
+            capacity_ = 0;
+            fail();
+            if (times) times->ok = false;
+            return Opening::Failed;
+        }
         position_ = decoder_->position();
         first_frame_.store(position_, std::memory_order_release);
     }
@@ -279,17 +292,55 @@ struct Mixer::Voice {
             }
         }
         const float* f = &chunk[chunk_pos++ * channels];
-        out[0] = f[0];
-        out[1] = channels >= 2 ? f[1] : f[0];
+        // ITU-R BS.775 downmix to stereo from SMPTE/WAVE channel order (FL, FR, C, LFE, RL, RR, SL, SR).
+        constexpr float kInvSqrt2 = 0.7071067811865475f;
+        switch (channels) {
+            case 1:
+                out[0] = f[0];
+                out[1] = f[0];
+                break;
+            case 2:
+                out[0] = f[0];
+                out[1] = f[1];
+                break;
+            case 3:  // FL, FR, C
+                out[0] = f[0] + kInvSqrt2 * f[2];
+                out[1] = f[1] + kInvSqrt2 * f[2];
+                break;
+            case 4:  // FL, FR, RL, RR
+                out[0] = f[0] + kInvSqrt2 * f[2];
+                out[1] = f[1] + kInvSqrt2 * f[3];
+                break;
+            case 5:  // FL, FR, C, RL, RR
+                out[0] = f[0] + kInvSqrt2 * (f[2] + f[3]);
+                out[1] = f[1] + kInvSqrt2 * (f[2] + f[4]);
+                break;
+            case 6:  // FL, FR, C, LFE, RL, RR (ITU-R BS.775 omits LFE)
+                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4]);
+                out[1] = f[1] + kInvSqrt2 * (f[2] + f[5]);
+                break;
+            case 7:  // FL, FR, C, LFE, RC, SL, SR (ITU-R BS.775 omits LFE)
+                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4] + f[5]);
+                out[1] = f[1] + kInvSqrt2 * (f[2] + f[4] + f[6]);
+                break;
+            case 8:  // FL, FR, C, LFE, RL, RR, SL, SR (ITU-R BS.775 omits LFE)
+                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4] + f[6]);
+                out[1] = f[1] + kInvSqrt2 * (f[2] + f[5] + f[7]);
+                break;
+            default:
+                out[0] = f[0];
+                out[1] = channels >= 2 ? f[1] : f[0];
+                break;
+        }
         return true;
     }
     size_t buffered() const {
         const int64_t have = int64_t(chunk_len - chunk_pos) + int64_t(stream->available()) - missing;
         return size_t(std::max<int64_t>(0, have));
     }
-    // Unity's virtualisation order within a priority: the loudest first. Muted counts as silent.
+    // Unity's virtualisation order within a priority: the loudest first. Muted or pitch-paused counts as silent.
     float audibility(float listener_max) const {
-        if (mute) return 0.0f;
+        if (mute || !std::isfinite(pitch) || pitch <= 0.0f) return 0.0f;
         const float p = std::isnan(pan) ? 0.0f : std::clamp(pan, -1.0f, 1.0f);
         const float vol = combine_voice_gain(volume, scale, listener_max);
         return vol * std::max(p > 0 ? 1.0f - p : 1.0f, p < 0 ? 1.0f + p : 1.0f);
@@ -541,20 +592,26 @@ size_t Mixer::capacity_for(const ClipAudio& clip) const {
     // Streamed voices target stream_buffer_ms (3 s in real-time runs) so storage stalls never drain the ring,
     // capped by the clip's own length (above the 0.5 s floor) so short clips don't over-allocate.
     if (clip.mixer_decodable()) return size_t(std::max(4096, config_.block * 4));
-    const size_t floor = size_t(std::max(clip.rate() / 2, config_.block * 8));
+    const int safe_rate = std::clamp(clip.rate(), 1, kMaxSampleRate);
+    const int64_t floor_frames = std::max<int64_t>(safe_rate / 2, int64_t(config_.block) * 8);
     const int buf_ms = std::max(500, config_.stream_buffer_ms);
-    const size_t target = size_t(std::max<int64_t>(int64_t(floor), int64_t(clip.rate()) * buf_ms / 1000));
-    if (clip.length() > 0 && uint64_t(clip.length()) < uint64_t(target))
-        return std::max(floor, size_t(clip.length()));
-    return target;
+    constexpr int64_t kMaxRingFrames = 16 * 1024 * 1024;
+    const int64_t target_frames = std::min<int64_t>(
+        kMaxRingFrames, std::max<int64_t>(floor_frames, int64_t(safe_rate) * buf_ms / 1000));
+    if (clip.length() > 0 && clip.length() < target_frames)
+        return size_t(std::max<int64_t>(floor_frames, clip.length()));
+    return size_t(target_frames);
 }
 
 void Mixer::collect() {
     for (uint32_t t = start_tail_.load(std::memory_order_relaxed), h = start_head_.load(std::memory_order_acquire); t != h;
          t++) {
         const StartDelay& d = start_ring_[t % kStartRing];
-        if (d.record > 0 && d.record <= start_records_.size())
-            start_records_[d.record - 1].delay_seconds = double(d.frames) / double(config_.rate);
+        if (d.record > 0 && d.record <= start_records_.size()) {
+            StartRecord& sr = start_records_[d.record - 1];
+            sr.delay_seconds = double(d.frames) / double(config_.rate);
+            if (d.codec != Codec::None) sr.clip_codec = d.codec;
+        }
         start_tail_.store(t + 1, std::memory_order_release);
     }
     Voice* dead = nullptr;
@@ -696,6 +753,8 @@ uint32_t Mixer::record_play(const std::shared_ptr<const ClipAudio>& clip, int64_
     }
     StartRecord r;
     r.clip = clip;
+    r.clip_name = clip->name();
+    r.clip_codec = clip->codec();
     r.due = due / double(config_.rate);
     r.first = first;
     r.oneshot = oneshot;
@@ -734,9 +793,13 @@ void Mixer::play(Source& s, When when, double value) {
         push(std::move(c));
         return;
     }
+    constexpr double kInt64Limit = 9223372036854775808.0;
     double at = -1;
-    if (when == When::AtDsp && value > 0) at = value * double(config_.rate);
-    else if (when == When::AfterSeconds && value > 0) at = double(dsp_frames()) + value * double(config_.rate);
+    if (std::isfinite(value)) {
+        if (when == When::AtDsp && value > 0) at = value * double(config_.rate);
+        else if (when == When::AfterSeconds && value > 0) at = double(dsp_frames()) + value * double(config_.rate);
+    }
+    if (!std::isfinite(at) || at >= kInt64Limit) at = -1;
     if (at > double(dsp_frames())) s.scheduled_start = at;
 
     auto* v = new Voice();
@@ -834,8 +897,10 @@ void Mixer::unpause(Source& s) {
 
 void Mixer::set_clip(Source& s, std::shared_ptr<const ClipAudio> clip) {
     if (clip == s.clip) return;
-    // A new clip stops what the source plays (its one-shots go on).
+    // A new clip stops what the source plays (its one-shots go on) and releases any completed stream
+    // so an idle source never pins a released runtime ClipAudio in memory.
     if (main_alive(s)) stop(s, false);
+    else s.stream.reset();
     s.clip = std::move(clip);
     s.start_frame = 0;
 }
@@ -895,11 +960,14 @@ int64_t Mixer::position(const Source& s) const {
 }
 
 void Mixer::set_scheduled_start(Source& s, double dsp_time) {
-    if (!main_alive(s) || s.scheduled_start < 0) return;  // Unity: only for a PlayScheduled sound not yet started
+    if (!main_alive(s) || s.scheduled_start < 0 || !std::isfinite(dsp_time)) return;  // Unity: only for a PlayScheduled sound not yet started
+    const double at = dsp_time <= 0.0 ? 0.0 : dsp_time * double(config_.rate);
+    constexpr double kInt64Limit = 9223372036854775808.0;
+    if (!std::isfinite(at) || at >= kInt64Limit) return;
     Command c(Command::ScheduleStart);
     c.src = s.shared;
     c.serial = s.serial;
-    c.at = dsp_time * double(config_.rate);
+    c.at = at;
     s.scheduled_start = c.at;
     if (s.record > 0 && s.record <= start_records_.size()) {  // its delay is from the new time (the mixer's due too)
         StartRecord& r = start_records_[s.record - 1];
@@ -910,11 +978,14 @@ void Mixer::set_scheduled_start(Source& s, double dsp_time) {
 }
 
 void Mixer::set_scheduled_end(Source& s, double dsp_time) {
-    if (!main_alive(s)) return;
+    if (!main_alive(s) || !std::isfinite(dsp_time)) return;
+    const double at = dsp_time <= 0.0 ? 0.0 : dsp_time * double(config_.rate);
+    constexpr double kInt64Limit = 9223372036854775808.0;
+    if (at >= kInt64Limit) return;
     Command c(Command::ScheduleEnd);
     c.src = s.shared;
     c.serial = s.serial;
-    c.at = dsp_time * double(config_.rate);
+    c.at = at;
     push(std::move(c));
 }
 
@@ -1164,8 +1235,10 @@ void Mixer::mix_block(float* out) {
             const Stream& st = *v->stream;
             if (!st.opened()) {
                 // Its stream isn't open yet (a first play, or a seek): the voice waits, silent, its cursor still.
-                // A clip that can't be read or decoded ends it.
-                if (st.drained()) finish_voice(*v);
+                // A clip that can't be read or decoded ends it; so does a scheduled end that falls in or before
+                // this block.
+                const bool expired = v->end_at <= now || (!paused_all_ && v->end_at < now + n);
+                if (st.drained() || expired) finish_voice(*v);
                 else waiting++;
                 continue;
             }
@@ -1175,7 +1248,20 @@ void Mixer::mix_block(float* out) {
             v->clip_rate = st.clip()->rate();
             v->length = st.clip()->length();
             v->first_frame = v->cur_index = st.first_frame();
-            if (!v->started && first_output(*v, now) >= now + n) continue;
+            if (!v->started) {
+                const int64_t k0 = first_output(*v, now);
+                if (v->end_at < now + n && v->end_at <= k0) {
+                    finish_voice(*v);
+                    continue;
+                }
+                if (k0 >= now + n) continue;
+            }
+        }
+        // Pitch <= 0 (or non-finite) pauses playback silently and must not consume a real-voice slot
+        // that an audible voice needs; still honor scheduled end times.
+        if (!std::isfinite(v->pitch) || v->pitch <= 0.0f) {
+            if (v->end_at <= now || (!paused_all_ && v->end_at < now + n)) finish_voice(*v);
+            continue;
         }
         order_[order_count_++] = v;
     }
@@ -1251,9 +1337,20 @@ double Mixer::start_time(const Voice& v, int64_t now) const {
 
 int64_t Mixer::first_output(const Voice& v, int64_t now) const {
     const double t = start_time(v, now);
-    const double ratio = double(std::max(0.0f, v.pitch)) * double(v.clip_rate) / double(config_.rate);
-    if (ratio <= 0) return std::max(now, int64_t(std::ceil(t)));
-    return std::max(now, int64_t(std::floor(t - 1.0 / ratio)) + 1);
+    constexpr double kInt64MaxD = 9223372036854774784.0;  // largest double strictly < 2^63
+    const float pitch = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 3.0f) : 0.0f;
+    const double ratio = double(pitch) * double(v.clip_rate) / double(config_.rate);
+    double candidate = 0.0;
+    if (ratio <= 0.0) {
+        candidate = std::ceil(t);
+    } else {
+        const double step_back = 1.0 / ratio;
+        if (!std::isfinite(step_back) || step_back >= t - double(now)) return now;
+        candidate = std::floor(t - step_back) + 1.0;
+    }
+    if (!std::isfinite(candidate) || candidate >= kInt64MaxD) return INT64_MAX;
+    if (candidate <= double(now)) return now;
+    return std::max(now, int64_t(candidate));
 }
 
 bool Mixer::Voice::advance(bool loop_now) {
@@ -1294,12 +1391,14 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     int e = n;
     bool ends_here = false;
     if (v.end_at < now + n) {
-        e = std::max(s, int(v.end_at - now));
+        const int64_t rel_end = std::clamp<int64_t>(v.end_at - now, int64_t(s), int64_t(n));
+        e = int(rel_end);
         ends_here = true;
     }
     Stream& st = *v.stream;
     const bool loop = st.loop.load();
-    const double ratio = double(std::max(0.0f, v.pitch)) * double(v.clip_rate) / double(config_.rate);
+    const float pitch = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 3.0f) : 0.0f;
+    const double ratio = double(pitch) * double(v.clip_rate) / double(config_.rate);
     const uint64_t step = uint64_t(std::llround(ratio * 4294967296.0));
     // Where the resampler starts: before the first frame (a silent one) at a fraction.
     double start_pos = 0;
@@ -1323,7 +1422,11 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     if (!v.started) {
         v.started = true;
         stats_.voices_started++;
-        const int64_t delay = std::max<int64_t>(0, int64_t(std::floor(double(k0) - v.due)));
+        constexpr double kInt64MaxD = 9223372036854774784.0;
+        const double raw_delay = std::floor(double(k0) - v.due);
+        const int64_t delay = !std::isfinite(raw_delay) || raw_delay <= 0.0
+                                  ? 0
+                                  : (raw_delay >= kInt64MaxD ? INT64_MAX : int64_t(raw_delay));
         frame_starts_.fetch_add(1, std::memory_order_relaxed);
         for (int64_t m = frame_delay_max_.load(std::memory_order_relaxed);
              delay > m && !frame_delay_max_.compare_exchange_weak(m, delay, std::memory_order_relaxed);) {
@@ -1334,7 +1437,7 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
             if (i < kMaxStartRecords) start_sounded_[i / 32].fetch_or(1u << (i % 32), std::memory_order_release);
             const uint32_t h = start_head_.load(std::memory_order_relaxed);
             if (h - start_tail_.load(std::memory_order_acquire) < kStartRing) {
-                start_ring_[h % kStartRing] = StartDelay{v.record, delay};
+                start_ring_[h % kStartRing] = StartDelay{v.record, delay, st.clip()->codec()};
                 start_head_.store(h + 1, std::memory_order_release);
             } else {
                 start_lost_.fetch_add(1, std::memory_order_relaxed);  // full: never waited for (start_delays_lost)
@@ -1355,6 +1458,15 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     }
     const float gl0 = v.gl, gr0 = v.gr;
     const bool ramp = gl0 != tl || gr0 != tr;
+
+    // Pitch <= 0 pauses playback progression and emits silence (reverse playback is not supported)
+    // rather than holding and repeating the last sample as DC; scheduled ends still apply.
+    if (ratio <= 0.0) {
+        v.gl = tl;
+        v.gr = tr;
+        if (ends_here) finish_voice(v);
+        return;
+    }
 
     if (!v.primed) {
         v.primed = true;

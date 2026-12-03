@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <new>
 
 #include "audio/worker_log.h"
 #include "core/log.h"
@@ -269,6 +270,188 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
     return true;
 }
 
+bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<Bytes>& sound_data, std::string* error,
+                                double& file_seconds, const Yield& between_reads, size_t prime_frames,
+                                bool* no_room) const {
+    if (!sound_data) {
+        if (error) *error = "no sound data";
+        return false;
+    }
+    if (!can_decode(parsed.codec)) {
+        if (error) *error = std::string("codec ") + codec_name(parsed.codec) + " is not decoded";
+        return false;
+    }
+    auto set_oom = [error]() noexcept {
+        if (!error) return;
+        try {
+            *error = "out of memory";
+        } catch (...) {
+            error->clear();
+        }
+    };
+    Fsb5Sound s;
+    try {
+        s = parsed;
+    } catch (const std::bad_alloc&) {
+        set_oom();
+        return false;
+    }
+    s.data_offset = 0;
+    s.data_size = sound_data->size();
+    const Codec original_codec = s.codec;
+
+    constexpr size_t kPiece = 256 * 1024;
+    auto read = [&](uint64_t offset, void* dst, size_t len) {
+        for (size_t done = 0; done < len;) {
+            if (done > 0 && between_reads) between_reads();
+            const size_t n = between_reads ? std::min(kPiece, len - done) : len - done;
+            const double t0 = now_seconds();
+            const bool ok = sound_data->read(offset + done, static_cast<uint8_t*>(dst) + done, n);
+            file_seconds += now_seconds() - t0;
+            if (!ok) return false;
+            done += n;
+        }
+        return true;
+    };
+
+    const bool streaming = load_type_ == LoadType::Streaming;
+    std::shared_ptr<Bytes> data;
+    std::shared_ptr<Bytes> raw_slice;
+    uint64_t kept = 0;
+    if (streaming) {
+        raw_slice = sound_data;
+        data = raw_slice;
+        const uint64_t read_ahead = g_read_ahead_bytes.load();
+        const uint64_t want_head = prime_frames > 0 ? std::min<uint64_t>(read_ahead, 32 * 1024) : read_ahead;
+        uint64_t keep = std::min<uint64_t>(s.data_size, want_head);
+        if (prime_frames > 0 && s.samples > 0) {
+            const int bpf = pcm_bytes_per_frame(s.codec, s.channels);
+            const uint64_t frames = uint64_t(std::min<int64_t>(s.samples, int64_t(prime_frames)));
+            const uint64_t need =
+                bpf > 0 ? frames * uint64_t(bpf)
+                        : uint64_t(std::ceil(double(frames) * (double(s.data_size) / double(s.samples)) * 1.25) + 4096.0);
+            keep = std::min<uint64_t>(keep, need);
+        }
+        bool fits = keep > 0 && g_read_ahead_used.fetch_add(int64_t(keep)) + int64_t(keep) <= g_read_ahead_budget.load();
+        if (fits && prime_frames > 0 && g_prime_used.fetch_add(int64_t(keep)) + int64_t(keep) > g_prime_budget.load()) {
+            g_prime_used.fetch_sub(int64_t(keep));
+            fits = false;
+        }
+        if (!fits && keep > 0) g_read_ahead_used.fetch_sub(int64_t(keep));
+        if (!fits && prime_frames > 0) {
+            if (keep > 0) {
+                const int bpf = pcm_bytes_per_frame(s.codec, s.channels);
+                const int64_t missed_frames = s.samples > 0 ? std::min<int64_t>(s.samples, int64_t(prime_frames)) : 0;
+                PrimeMissTable& t = prime_miss_table();
+                std::lock_guard<std::mutex> lock(t.mutex);
+                t.any_miss = true;
+                if (bpf > 0 && missed_frames > 0) {
+                    const int64_t miss_keep = std::min<int64_t>(int64_t(keep), missed_frames * int64_t(bpf));
+                    PrimeMissEntry& e = t.by_bpf[bpf];
+                    if (miss_keep < e.keep || (miss_keep == e.keep && missed_frames < e.frames)) {
+                        e.keep = miss_keep;
+                        e.frames = missed_frames;
+                    }
+                }
+            }
+            if (no_room) *no_room = true;
+            return false;
+        }
+        if (fits) {
+            struct BudgetGuard {
+                int64_t bytes = 0;
+                bool primed = false;
+                bool active = true;
+                ~BudgetGuard() {
+                    if (!active) return;
+                    g_read_ahead_used.fetch_sub(bytes);
+                    if (primed) g_prime_used.fetch_sub(bytes);
+                }
+            } budget_guard{int64_t(keep), prime_frames > 0, true};
+            try {
+                std::vector<uint8_t> head(static_cast<size_t>(keep));
+                if (!read(0, head.data(), head.size())) {
+                    if (error) *error = "cannot read the sound data";
+                    return false;
+                }
+                data = std::make_shared<HeadBytes>(raw_slice, std::move(head), prime_frames > 0);
+                budget_guard.active = false;
+            } catch (const std::bad_alloc&) {
+                set_oom();
+                return false;
+            }
+            kept = keep;
+        }
+    } else {
+        if (sound_data->in_memory()) {
+            data = sound_data;
+        } else {
+            constexpr uint64_t kMaxInMemorySoundBytes = 32u * 1024u * 1024u;
+            if (s.data_size > kMaxInMemorySoundBytes) {
+                if (error) *error = "non-streaming subsound exceeds in-memory size limit";
+                return false;
+            }
+            std::vector<uint8_t> bytes;
+            try {
+                bytes.resize(static_cast<size_t>(s.data_size));
+            } catch (const std::bad_alloc&) {
+                set_oom();
+                return false;
+            }
+            if (!bytes.empty() && !read(0, bytes.data(), bytes.size())) {
+                if (error) *error = "cannot read the sound data";
+                return false;
+            }
+            try {
+                data = std::make_shared<MemoryBytes>(std::move(bytes));
+            } catch (const std::bad_alloc&) {
+                set_oom();
+                return false;
+            }
+        }
+    }
+
+    if (load_type_ == LoadType::DecompressOnLoad && s.codec != Codec::PCM16) {
+        std::unique_ptr<Decoder> dec = make_decoder(s, std::move(data), error);
+        if (!dec) return false;
+        constexpr uint64_t kMaxDecompressedBytes = 64u * 1024u * 1024u;
+        const uint64_t total_samples = dec->length() > 0 ? uint64_t(dec->length()) * uint64_t(s.channels) : 0;
+        if (s.channels <= 0 || total_samples > kMaxDecompressedBytes / 2) {
+            if (error) *error = "decompressed audio clip exceeds memory limit";
+            return false;
+        }
+        std::vector<uint8_t> bytes;
+        std::vector<float> buf;
+        try {
+            bytes.resize(size_t(total_samples * 2));
+            buf.resize(4096 * size_t(s.channels));
+        } catch (const std::bad_alloc&) {
+            set_oom();
+            return false;
+        }
+        const size_t count = bytes.size() / 2;
+        size_t at = 0;
+        for (int64_t n; (n = dec->read(buf.data(), 4096)) > 0;) {
+            for (size_t i = 0; i < size_t(n) * size_t(s.channels) && at < count; i++, at++) {
+                const int16_t v = int16_t(std::lrint(std::clamp(buf[i], -1.0f, 1.0f) * 32767.0f));
+                std::memcpy(&bytes[2 * at], &v, 2);
+            }
+        }
+        dec.reset();
+        data = std::make_shared<MemoryBytes>(std::move(bytes));
+        s.codec = Codec::PCM16;
+        s.vorbis_seek.clear();
+    }
+    original_codec_ = original_codec;
+    sound_ = std::move(s);
+    in_memory_ = data->in_memory();
+    raw_slice_ = std::move(raw_slice);
+    head_bytes_.store(kept, std::memory_order_relaxed);
+    fully_cached_.store(in_memory_ || data->memory_prefix() >= data->size(), std::memory_order_relaxed);
+    data_ = std::move(data);
+    return true;
+}
+
 std::shared_ptr<ClipAudio> ClipAudio::load(const std::string& name, std::shared_ptr<Bytes> bank, LoadType load_type,
                                            std::string* error, double* file_seconds) {
     auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
@@ -276,6 +459,20 @@ std::shared_ptr<ClipAudio> ClipAudio::load(const std::string& name, std::shared_
     clip->load_type_ = load_type;
     double file_time = 0;
     const bool ok = clip->load_from(bank, error, file_time, nullptr, 0, nullptr);
+    if (file_seconds) *file_seconds += file_time;
+    if (!ok) return nullptr;
+    clip->state_.store(int(State::Ready), std::memory_order_release);
+    return clip;
+}
+
+std::shared_ptr<ClipAudio> ClipAudio::from_sound(const std::string& name, const Fsb5Sound& sound,
+                                                 std::shared_ptr<Bytes> sound_data, LoadType load_type,
+                                                 std::string* error, double* file_seconds) {
+    auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
+    clip->name_ = name;
+    clip->load_type_ = load_type;
+    double file_time = 0;
+    const bool ok = clip->load_sound_from(sound, sound_data, error, file_time, nullptr, 0, nullptr);
     if (file_seconds) *file_seconds += file_time;
     if (!ok) return nullptr;
     clip->state_.store(int(State::Ready), std::memory_order_release);
@@ -292,6 +489,18 @@ std::shared_ptr<ClipAudio> ClipAudio::deferred(const std::string& name, LoadType
     clip->declared_.rate = rate;
     clip->declared_.samples = std::max<int64_t>(0, samples);
     clip->open_bank_ = std::move(open_bank);
+    return clip;
+}
+
+std::shared_ptr<ClipAudio> ClipAudio::deferred_sound(const std::string& name, const Fsb5Sound& sound,
+                                                     LoadType load_type, BankOpener open_sound_data) {
+    auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
+    clip->name_ = name;
+    clip->load_type_ = load_type;
+    clip->pre_parsed_ = true;
+    clip->declared_ = sound;
+    clip->declared_.samples = std::max<int64_t>(0, sound.samples);
+    clip->open_bank_ = std::move(open_sound_data);
     return clip;
 }
 
@@ -326,8 +535,16 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
     double file_seconds = 0;
     std::string error = "no bank";
     bool no_room = false;
-    std::shared_ptr<Bytes> bank = open_bank_ ? open_bank_(&error, &file_seconds) : nullptr;
-    const bool ok = bank && load_from(bank, &error, file_seconds, between_reads, prime_frames, &no_room);
+    std::shared_ptr<Bytes> bank;
+    try {
+        bank = open_bank_ ? open_bank_(&error, &file_seconds) : nullptr;
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
+        bank.reset();
+    }
+    const bool ok = bank && (pre_parsed_
+                                 ? load_sound_from(declared_, bank, &error, file_seconds, between_reads, prime_frames, &no_room)
+                                 : load_from(bank, &error, file_seconds, between_reads, prime_frames, &no_room));
     if (times) {
         times->seconds = now_seconds() - t0;
         times->file_seconds = file_seconds;
@@ -348,7 +565,7 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
 
 std::shared_ptr<ClipAudio> ClipAudio::from_pcm16(const std::string& name, std::vector<int16_t> samples, int channels,
                                                  int rate) {
-    if (channels < 1 || channels > kMaxChannels || rate <= 0) return nullptr;
+    if (channels < 1 || channels > kMaxChannels || rate <= 0 || rate > kMaxSampleRate) return nullptr;
     auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
     clip->name_ = name;
     clip->original_codec_ = Codec::PCM16;

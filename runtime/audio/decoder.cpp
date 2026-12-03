@@ -89,9 +89,14 @@ bool SharedFile::read(uint64_t offset, void* dst, size_t len) {
         std::unique_lock<std::mutex> open_lock(open_mutex_);
         const int at = count_.load(std::memory_order_acquire);
         if (at < kMaxHandles) {
-            auto h = std::make_unique<Handle>();
-            h->file = reopen_();
-            if (h->file) {
+            std::unique_ptr<Handle> h;
+            try {
+                h = std::make_unique<Handle>();
+                h->file = reopen_();
+            } catch (const std::bad_alloc&) {
+                h.reset();
+            }
+            if (h && h->file) {
                 Handle* mine = h.get();
                 std::lock_guard<std::mutex> lock(mine->mutex);
                 handles_[at] = std::move(h);
@@ -275,8 +280,22 @@ public:
                 }
                 int take = int(std::min<int64_t>({int64_t(n), frames - done, length_ - position_}));
                 float* dst = out + done * channels_;
+                // Map Vorbis I channel order to standard SMPTE/WAVE order (FL, FR, C, LFE, RL, RR, SL, SR)
+                // so multichannel stereo downmixing handles PCM and Vorbis uniformly.
+                static constexpr int kVorbisToSmpte[9][8] = {
+                    {0},                          // 0 (unused)
+                    {0},                          // 1: M
+                    {0, 1},                       // 2: L, R
+                    {0, 2, 1},                    // 3: L, C, R -> L, R, C
+                    {0, 1, 2, 3},                 // 4: FL, FR, RL, RR
+                    {0, 2, 1, 3, 4},              // 5: FL, C, FR, RL, RR -> FL, FR, C, RL, RR
+                    {0, 2, 1, 5, 3, 4},           // 6: FL, C, FR, RL, RR, LFE -> FL, FR, C, LFE, RL, RR
+                    {0, 2, 1, 6, 5, 3, 4},        // 7: FL, C, FR, SL, SR, RC, LFE -> FL, FR, C, LFE, RC, SL, SR
+                    {0, 2, 1, 7, 5, 6, 3, 4},     // 8: FL, C, FR, SL, SR, RL, RR, LFE -> FL, FR, C, LFE, RL, RR, SL, SR
+                };
+                const int* ch_map = (channels_ >= 1 && channels_ <= 8) ? kVorbisToSmpte[channels_] : nullptr;
                 for (int c = 0; c < channels_; c++) {
-                    const float* src = pcm[c];
+                    const float* src = pcm[ch_map ? ch_map[c] : c];
                     for (int i = 0; i < take; i++) dst[i * channels_ + c] = src[i];
                 }
                 vorbis_synthesis_read(&vd_, take);
@@ -322,6 +341,7 @@ private:
         op.packetno = packetno_++;
         op.granulepos = -1;
         if (vorbis_synthesis(&vb_, &op) == 0) vorbis_synthesis_blockin(&vd_, &vb_);
+        else packet_errors_++;
         return true;
     }
 

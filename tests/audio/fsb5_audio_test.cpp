@@ -1,0 +1,970 @@
+// Unit tests for multi-subsound FSB5 parsing, bounded RIFF FEV/SND container discovery,
+// bank path sandboxing, ClipAudio subsound slicing, Vorbis sample-count clamping, and
+// Mixer pitch resampling + SetScheduledEndTime behavior.
+#include <vorbis/codec.h>
+#include <vorbis/vorbisenc.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "audio/bank_io.h"
+#include "audio/clip.h"
+#include "audio/decoder.h"
+#include "audio/fsb5.h"
+#include "audio/mixer.h"
+
+using namespace radical::audio;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool cond, const char* what) {
+    if (cond) return;
+    std::printf("FAIL: %s\n", what);
+    g_failures++;
+}
+
+void put16(std::vector<uint8_t>& b, uint16_t v) {
+    b.push_back(uint8_t(v));
+    b.push_back(uint8_t(v >> 8));
+}
+
+void put32(std::vector<uint8_t>& b, uint32_t v) {
+    for (int i = 0; i < 4; i++) b.push_back(uint8_t(v >> (8 * i)));
+}
+
+void put64(std::vector<uint8_t>& b, uint64_t v) {
+    for (int i = 0; i < 8; i++) b.push_back(uint8_t(v >> (8 * i)));
+}
+
+void put_tag(std::vector<uint8_t>& b, const char tag[4]) {
+    b.insert(b.end(), reinterpret_cast<const uint8_t*>(tag), reinterpret_cast<const uint8_t*>(tag) + 4);
+}
+
+struct ExtraChunkSpec {
+    uint32_t type = 0;
+    std::vector<uint8_t> body;
+};
+
+struct SoundSpec {
+    uint32_t rate_index = 9;  // 48000 Hz
+    uint32_t ch_index = 1;    // 2 channels
+    uint64_t samples = 1000;
+    std::vector<ExtraChunkSpec> chunks;
+    std::vector<uint8_t> payload;
+};
+
+std::vector<uint8_t> build_fsb5(Codec codec, const std::vector<SoundSpec>& sounds, uint32_t version = 1,
+                                uint32_t name_table_size = 0) {
+    std::vector<uint8_t> data;
+    std::vector<uint64_t> offsets;
+    for (const SoundSpec& s : sounds) {
+        while (data.size() % 32 != 0) data.push_back(0);
+        offsets.push_back(data.size());
+        data.insert(data.end(), s.payload.begin(), s.payload.end());
+    }
+    while (data.size() % 32 != 0) data.push_back(0);
+
+    std::vector<uint8_t> sh;
+    for (size_t i = 0; i < sounds.size(); i++) {
+        const SoundSpec& s = sounds[i];
+        const uint64_t packed = (s.chunks.empty() ? 0ull : 1ull) | (uint64_t(s.rate_index & 0xfu) << 1) |
+                                (uint64_t(s.ch_index & 3u) << 5) | (((offsets[i] / 32u) & 0x7ffffffull) << 7) |
+                                ((s.samples & 0x3fffffffull) << 34);
+        put64(sh, packed);
+        for (size_t ci = 0; ci < s.chunks.size(); ci++) {
+            const ExtraChunkSpec& c = s.chunks[ci];
+            const uint32_t more = (ci + 1 < s.chunks.size()) ? 1u : 0u;
+            const uint32_t hdr = more | ((uint32_t(c.body.size()) & 0xffffffu) << 1) | ((c.type & 0x7fu) << 25);
+            put32(sh, hdr);
+            sh.insert(sh.end(), c.body.begin(), c.body.end());
+        }
+    }
+
+    std::vector<uint8_t> bank;
+    put_tag(bank, "FSB5");
+    put32(bank, version);
+    put32(bank, uint32_t(sounds.size()));
+    put32(bank, uint32_t(sh.size()));
+    put32(bank, name_table_size);
+    put32(bank, uint32_t(data.size()));
+    put32(bank, uint32_t(codec));
+    bank.resize(version == 0 ? 0x40 : 0x3c, 0);
+    bank.insert(bank.end(), sh.begin(), sh.end());
+    bank.resize(bank.size() + name_table_size, 0);
+    bank.insert(bank.end(), data.begin(), data.end());
+    return bank;
+}
+
+std::vector<uint8_t> wrap_riff_fev(const std::vector<uint8_t>& fsb5, size_t list_payload_size, bool align_snd_32) {
+    std::vector<uint8_t> out;
+    put_tag(out, "RIFF");
+    put32(out, 0);  // patched at end
+    put_tag(out, "FEV ");
+
+    // FMT chunk (8 bytes)
+    put_tag(out, "FMT ");
+    put32(out, 8);
+    put32(out, 0x00000097u);
+    put32(out, 0);
+
+    // LIST chunk (potentially odd size to test RIFF 2-byte word padding)
+    put_tag(out, "LIST");
+    put32(out, uint32_t(list_payload_size));
+    out.resize(out.size() + list_payload_size, 0x55);
+    if (list_payload_size & 1u) out.push_back(0);  // RIFF pad byte
+
+    // SND chunk
+    put_tag(out, "SND ");
+    const size_t snd_size_pos = out.size();
+    put32(out, 0);  // patched below
+    const size_t snd_data_start = out.size();
+    if (align_snd_32) {
+        const size_t aligned = (snd_data_start + 31u) & ~size_t(31u);
+        out.resize(aligned, 0);
+    }
+    out.insert(out.end(), fsb5.begin(), fsb5.end());
+    const uint32_t snd_size = uint32_t(out.size() - snd_data_start);
+    for (int i = 0; i < 4; i++) out[snd_size_pos + i] = uint8_t(snd_size >> (8 * i));
+
+    const uint32_t riff_size = uint32_t(out.size() - 8);
+    for (int i = 0; i < 4; i++) out[4 + i] = uint8_t(riff_size >> (8 * i));
+    return out;
+}
+
+// Virtual file that tracks every read offset/length to prove bounded I/O never reads the whole bank.
+class TrackingBytes : public Bytes {
+public:
+    explicit TrackingBytes(std::vector<uint8_t> bytes) : bytes_(std::move(bytes)) {}
+    uint64_t size() const override { return bytes_.size(); }
+    bool in_memory() const override { return false; }
+    bool read(uint64_t offset, void* dst, size_t len) override {
+        if (offset > bytes_.size() || len > bytes_.size() - offset) return false;
+        std::memcpy(dst, bytes_.data() + offset, len);
+        read_calls++;
+        total_bytes_read += len;
+        max_single_read = std::max<uint64_t>(max_single_read, len);
+        if (len > 0) {
+            min_offset_read = std::min(min_offset_read, offset);
+            max_end_read = std::max(max_end_read, offset + len);
+        }
+        return true;
+    }
+    void reset_stats() {
+        read_calls = 0;
+        total_bytes_read = 0;
+        max_single_read = 0;
+        min_offset_read = UINT64_MAX;
+        max_end_read = 0;
+    }
+
+    uint64_t read_calls = 0;
+    uint64_t total_bytes_read = 0;
+    uint64_t max_single_read = 0;
+    uint64_t min_offset_read = UINT64_MAX;
+    uint64_t max_end_read = 0;
+
+private:
+    std::vector<uint8_t> bytes_;
+};
+
+// Encodes a sine wave as FSB5 Vorbis packets (u16 size + packet) and returns the setup header CRC.
+bool encode_fsb5_vorbis(int channels, int rate, int64_t encode_frames, float quality, std::vector<uint8_t>& out_data,
+                        uint32_t& crc_out) {
+    vorbis_info vi;
+    vorbis_comment vc;
+    vorbis_dsp_state vd;
+    vorbis_block vb;
+    vorbis_info_init(&vi);
+    if (vorbis_encode_init_vbr(&vi, channels, rate, quality) != 0) {
+        vorbis_info_clear(&vi);
+        return false;
+    }
+    vorbis_comment_init(&vc);
+    vorbis_analysis_init(&vd, &vi);
+    vorbis_block_init(&vd, &vb);
+
+    ogg_packet hdr, hdr_comm, hdr_code;
+    vorbis_analysis_headerout(&vd, &vc, &hdr, &hdr_comm, &hdr_code);
+    crc_out = crc32(hdr_code.packet, size_t(hdr_code.bytes));
+
+    out_data.clear();
+    auto drain = [&] {
+        while (vorbis_analysis_blockout(&vd, &vb) == 1) {
+            vorbis_analysis(&vb, nullptr);
+            vorbis_bitrate_addblock(&vb);
+            ogg_packet op;
+            while (vorbis_bitrate_flushpacket(&vd, &op)) {
+                put16(out_data, uint16_t(op.bytes));
+                out_data.insert(out_data.end(), op.packet, op.packet + op.bytes);
+            }
+        }
+    };
+
+    constexpr int kChunk = 1024;
+    for (int64_t pos = 0; pos < encode_frames;) {
+        const int n = int(std::min<int64_t>(kChunk, encode_frames - pos));
+        float** buf = vorbis_analysis_buffer(&vd, n);
+        for (int i = 0; i < n; i++) {
+            const float v = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * float(pos + i) / float(rate));
+            for (int c = 0; c < channels; c++) buf[c][i] = v;
+        }
+        vorbis_analysis_wrote(&vd, n);
+        drain();
+        pos += n;
+    }
+    vorbis_analysis_wrote(&vd, 0);
+    drain();
+    put16(out_data, 0);  // FSB5 Vorbis end-of-stream marker
+
+    vorbis_block_clear(&vb);
+    vorbis_dsp_clear(&vd);
+    vorbis_comment_clear(&vc);
+    vorbis_info_clear(&vi);
+    return true;
+}
+
+void test_fsb5_multi_subsound() {
+    SoundSpec s0;
+    s0.rate_index = 9;  // 48000
+    s0.ch_index = 1;    // 2ch
+    s0.samples = 12345;
+    s0.payload.assign(128, 0x11);
+    {
+        // Loop chunk (type 3): start=100, end_inclusive=999 -> loop_end=1000
+        ExtraChunkSpec loop_c{3, {}};
+        put32(loop_c.body, 100);
+        put32(loop_c.body, 999);
+        s0.chunks.push_back(loop_c);
+        // Unknown extra chunk (type 13, 12 bytes) should be skipped cleanly.
+        s0.chunks.push_back(ExtraChunkSpec{13, std::vector<uint8_t>(12, 0xaa)});
+        // Vorbis chunk (type 11): CRC + 2 seek entries (one valid at offset 16, one past data_size at 512)
+        ExtraChunkSpec vorb_c{11, {}};
+        put32(vorb_c.body, 0xc4c30a29u);
+        put32(vorb_c.body, 16);  // 2 entries * 8 bytes
+        put32(vorb_c.body, 0);
+        put32(vorb_c.body, 16);
+        put32(vorb_c.body, 4096);
+        put32(vorb_c.body, 512);  // >= data_size (128), should be trimmed
+        s0.chunks.push_back(vorb_c);
+    }
+
+    SoundSpec s1;
+    s1.rate_index = 8;  // 44100 (overridden below)
+    s1.ch_index = 0;    // 1ch (overridden below)
+    s1.samples = 54321;
+    s1.payload.assign(256, 0x22);
+    {
+        // Channel override (type 1) -> 4ch, rate override (type 2) -> 32000 Hz, unknown chunk (type 5)
+        s1.chunks.push_back(ExtraChunkSpec{1, {4}});
+        ExtraChunkSpec rate_c{2, {}};
+        put32(rate_c.body, 32000);
+        s1.chunks.push_back(rate_c);
+        s1.chunks.push_back(ExtraChunkSpec{5, {1, 2, 3, 4}});
+    }
+
+    SoundSpec s2;
+    s2.rate_index = 9;
+    s2.ch_index = 0;  // 1ch
+    s2.samples = 8000;
+    s2.payload.assign(96, 0x33);
+
+    const std::vector<uint8_t> bank = build_fsb5(Codec::Vorbis, {s0, s1, s2}, 1, 64);
+
+    // Partial header read returns needed byte count.
+    Fsb5Bank parsed;
+    std::string err;
+    size_t need = 0;
+    check(!parse_fsb5_all(bank.data(), kFsb5MinHeader, bank.size(), parsed, &err, &need),
+          "fsb5_all: 64-byte prefix requests full sample headers");
+    check(need > kFsb5MinHeader && need < bank.size(), "fsb5_all: need is strictly smaller than whole bank");
+
+    // Passing only the header prefix (`need` bytes) with full `bank.size()` succeeds.
+    check(parse_fsb5_all(bank.data(), need, bank.size(), parsed, &err), "fsb5_all: parses all 3 subsounds from header");
+    check(parsed.version == 1 && parsed.codec == Codec::Vorbis, "fsb5_all: header version and codec");
+    check(parsed.sounds.size() == 3, "fsb5_all: 3 subsounds parsed");
+    if (parsed.sounds.size() == 3) {
+        const Fsb5Sound& a = parsed.sounds[0];
+        check(a.channels == 2 && a.rate == 48000 && a.samples == 12345, "fsb5_all: subsound 0 format");
+        check(a.has_loop && a.loop_start == 100 && a.loop_end == 1000, "fsb5_all: subsound 0 loop chunk");
+        check(a.vorbis_crc == 0xc4c30a29u, "fsb5_all: subsound 0 vorbis crc");
+        check(a.vorbis_seek.size() == 1 && a.vorbis_seek[0].offset == 16, "fsb5_all: subsound 0 seek table trimmed");
+        check(a.data_offset == parsed.data_start && a.data_size == 128, "fsb5_all: subsound 0 data range");
+
+        const Fsb5Sound& b = parsed.sounds[1];
+        check(b.channels == 4 && b.rate == 32000 && b.samples == 54321 && !b.has_loop,
+              "fsb5_all: subsound 1 overrides and unknown chunk skip");
+        check(b.data_offset == parsed.data_start + 128 && b.data_size == 256, "fsb5_all: subsound 1 data range");
+
+        const Fsb5Sound& c = parsed.sounds[2];
+        check(c.channels == 1 && c.rate == 48000 && c.samples == 8000, "fsb5_all: subsound 2 format");
+        check(c.data_offset == parsed.data_start + 384 && c.data_size == 96, "fsb5_all: subsound 2 data range");
+    }
+
+    // Backwards-compatible parse_fsb5 still parses subsound 0 identically.
+    Fsb5Sound first;
+    check(parse_fsb5(bank.data(), need, bank.size(), first, &err), "parse_fsb5: subsound 0 backwards-compatible");
+    check(first.samples == 12345 && first.data_size == 128 && first.vorbis_crc == 0xc4c30a29u,
+          "parse_fsb5: subsound 0 matches parse_fsb5_all[0]");
+
+    // Version 0 multi-subsound bank (0x40 header base).
+    const std::vector<uint8_t> bank_v0 = build_fsb5(Codec::PCM16, {s1, s2}, 0, 0);
+    Fsb5Bank parsed_v0;
+    check(parse_fsb5_all(bank_v0.data(), bank_v0.size(), bank_v0.size(), parsed_v0, &err), "fsb5_all: version 0 bank");
+    check(parsed_v0.version == 0 && parsed_v0.sounds.size() == 2 && parsed_v0.sounds[1].samples == 8000,
+          "fsb5_all: version 0 subsounds");
+
+    // Malformed / truncated inputs must be rejected cleanly.
+    check(!parse_fsb5_all(bank.data(), 16, bank.size(), parsed, &err, &need) && need == kFsb5MinHeader,
+          "fsb5_all: short header rejected with kFsb5MinHeader need");
+    {
+        auto bad = bank;
+        bad[0] = 'X';
+        check(!parse_fsb5_all(bad.data(), bad.size(), bad.size(), parsed, &err), "fsb5_all: bad magic rejected");
+    }
+    {
+        auto bad = bank;
+        // sounds = 0
+        bad[8] = bad[9] = bad[10] = bad[11] = 0;
+        check(!parse_fsb5_all(bad.data(), bad.size(), bad.size(), parsed, &err), "fsb5_all: zero sounds rejected");
+    }
+    {
+        auto bad = bank;
+        // sample_headers = 0xfffffff0 (overflow check)
+        bad[0x0c] = 0xf0;
+        bad[0x0d] = 0xff;
+        bad[0x0e] = 0xff;
+        bad[0x0f] = 0xff;
+        size_t bad_need = 999;
+        check(!parse_fsb5_all(bad.data(), bad.size(), bad.size(), parsed, &err, &bad_need) && bad_need == 0,
+              "fsb5_all: overflowing sample_headers rejected without bogus need");
+    }
+    {
+        // Out-of-order subsound offsets (subsound 1 offset < subsound 0 offset)
+        auto bad = build_fsb5(Codec::PCM16, {s1, s2}, 1, 0);
+        // Set subsound 0 offset = 64 (bits 7..33 = 2), leaving subsound 1 offset = 256 -> swap: make s0=256, s1=0
+        const uint64_t sh0 = 0x3c;
+        uint64_t p0 = 0;
+        for (int i = 0; i < 8; i++) p0 |= uint64_t(bad[sh0 + i]) << (8 * i);
+        p0 = (p0 & ~(0x7ffffffull << 7)) | (8ull << 7);  // offset = 256
+        for (int i = 0; i < 8; i++) bad[sh0 + i] = uint8_t(p0 >> (8 * i));
+        // Find subsound 1 packed header offset: s1 has 3 chunks -> 8 + (4+1) + (4+4) + (4+4) = 29 bytes
+        const uint64_t sh1 = sh0 + 29;
+        uint64_t p1 = 0;
+        for (int i = 0; i < 8; i++) p1 |= uint64_t(bad[sh1 + i]) << (8 * i);
+        p1 &= ~(0x7ffffffull << 7);  // offset = 0 < 256
+        for (int i = 0; i < 8; i++) bad[sh1 + i] = uint8_t(p1 >> (8 * i));
+        check(!parse_fsb5_all(bad.data(), bad.size(), bad.size(), parsed, &err),
+              "fsb5_all: out-of-order subsound offsets rejected");
+    }
+    {
+        // Out-of-range sample rate override (extra chunk type 2 = 0x7fffffff) rejected to prevent 32-bit overflow.
+        SoundSpec bad_rate = s2;
+        ExtraChunkSpec rc{2, {}};
+        put32(rc.body, 0x7fffffffu);
+        bad_rate.chunks.push_back(rc);
+        auto bad = build_fsb5(Codec::PCM16, {bad_rate}, 1, 0);
+        check(!parse_fsb5_all(bad.data(), bad.size(), bad.size(), parsed, &err),
+              "fsb5_all: absurd sample rate override (0x7fffffff) rejected");
+        check(!parse_fsb5(bad.data(), bad.size(), bad.size(), first, &err),
+              "parse_fsb5: absurd sample rate override (0x7fffffff) rejected");
+        check(!ClipAudio::from_pcm16("bad_rate", std::vector<int16_t>(32, 0), 1, kMaxSampleRate + 1),
+              "from_pcm16: rejects sample rate above kMaxSampleRate");
+    }
+    {
+        // Excessive sound count (> kMaxFsb5Sounds) and excessive header metadata size (> kMaxFsb5HeaderBytes).
+        auto bad = bank;
+        const uint32_t huge_sounds = kMaxFsb5Sounds + 1;
+        for (int i = 0; i < 4; i++) bad[8 + i] = uint8_t(huge_sounds >> (8 * i));
+        size_t huge_need = 999;
+        check(!parse_fsb5_all(bad.data(), bad.size(), UINT64_MAX, parsed, &err, &huge_need) && huge_need == 0,
+              "fsb5_all: sound count > kMaxFsb5Sounds rejected cleanly");
+
+        auto bad_hdr = bank;
+        const uint32_t huge_shdr = uint32_t(kMaxFsb5HeaderBytes) + 1024;
+        for (int i = 0; i < 4; i++) bad_hdr[0x0c + i] = uint8_t(huge_shdr >> (8 * i));
+        huge_need = 999;
+        check(!parse_fsb5_all(bad_hdr.data(), bad_hdr.size(), UINT64_MAX, parsed, &err, &huge_need) && huge_need == 0,
+              "fsb5_all: sample_headers > kMaxFsb5HeaderBytes rejected cleanly");
+    }
+    {
+        // Extra chunk 0x0e (type 14): multichannel Vorbis intra-layers multiplies base channels.
+        SoundSpec layered;
+        layered.rate_index = 9;  // 48000
+        layered.ch_index = 0;    // base 1 channel
+        layered.samples = 1000;
+        layered.payload.assign(64, 0x44);
+        ExtraChunkSpec lc{14, {}};
+        put32(lc.body, 6);  // 1 * 6 = 6 channels (5.1)
+        layered.chunks.push_back(lc);
+        auto b_layer = build_fsb5(Codec::Vorbis, {layered}, 1, 0);
+        check(parse_fsb5_all(b_layer.data(), b_layer.size(), b_layer.size(), parsed, &err) &&
+                  parsed.sounds.size() == 1 && parsed.sounds[0].channels == 6,
+              "fsb5_all: chunk 0x0e multiplies base channels (1 * 6 = 6)");
+    }
+}
+
+void test_riff_bounded_io_and_vorbis_clamp() {
+    // Build a multi-MiB RIFF FEV bank with 3 subsounds:
+    //   #0: 2 MiB dummy payload (must NEVER be read when loading #1)
+    //   #1: real Vorbis stream encoded with 5000 frames, declared as 4500 frames (tests clamping!)
+    //   #2: 2 MiB dummy payload (must NEVER be read when loading #1)
+    std::vector<uint8_t> vorbis_payload;
+    uint32_t vorbis_crc = 0;
+    check(encode_fsb5_vorbis(2, 48000, 5000, 0.30f, vorbis_payload, vorbis_crc), "encode synthetic Vorbis stream");
+
+    SoundSpec s0;
+    s0.samples = 48000;
+    s0.payload.assign(2 * 1024 * 1024, 0);
+
+    SoundSpec s1;
+    s1.rate_index = 9;  // 48000
+    s1.ch_index = 1;    // 2ch
+    s1.samples = 4500;  // intentionally shorter than the 5000 encoded frames (tests exact clamp)
+    s1.payload = vorbis_payload;
+    {
+        ExtraChunkSpec vc{11, {}};
+        put32(vc.body, vorbis_crc);
+        s1.chunks.push_back(vc);
+    }
+
+    SoundSpec s2;
+    s2.samples = 48000;
+    s2.payload.assign(2 * 1024 * 1024, 0);
+
+    const std::vector<uint8_t> fsb = build_fsb5(Codec::Vorbis, {s0, s1, s2}, 1, 32);
+    // Odd LIST size (101 bytes) forces RIFF 2-byte word alignment AND non-32-aligned SND+8 -> tests align_up(SND+8, 32).
+    const std::vector<uint8_t> riff = wrap_riff_fev(fsb, 101, true);
+    auto tracked = std::make_shared<TrackingBytes>(riff);
+
+    Fsb5Bank bank;
+    Fsb5Location loc;
+    std::string err;
+    check(parse_fsb5_bank(*tracked, bank, &err, &loc), "riff: parse_fsb5_bank succeeds on 32-byte aligned SND");
+    check((loc.offset % 32u) == 0, "riff: located FSB5 offset is 32-byte aligned");
+    check(loc.size == fsb.size(), "riff: located FSB5 size matches embedded bank");
+    check(bank.sounds.size() == 3, "riff: parsed all 3 subsounds");
+    check(tracked->total_bytes_read < 4096 && tracked->max_single_read < 4096,
+          "riff: bounded header parse reads < 4 KiB of 4+ MiB container");
+
+    // Load subsound #1 through ClipAudio::from_sound (CompressedInMemory) and verify bounded payload read.
+    tracked->reset_stats();
+    const Fsb5Sound& sub1 = bank.sounds[1];
+    class OffsetBytes : public Bytes {
+    public:
+        OffsetBytes(std::shared_ptr<Bytes> base, uint64_t off, uint64_t sz)
+            : base_(std::move(base)), off_(off), sz_(sz) {}
+        uint64_t size() const override { return sz_; }
+        bool in_memory() const override { return false; }
+        bool read(uint64_t o, void* dst, size_t len) override {
+            if (o > sz_ || len > sz_ - o) return false;
+            return base_->read(off_ + o, dst, len);
+        }
+        std::shared_ptr<Bytes> base_;
+        uint64_t off_, sz_;
+    };
+
+    auto sub1_bytes = std::make_shared<OffsetBytes>(tracked, loc.offset + sub1.data_offset, sub1.data_size);
+    auto clip = ClipAudio::from_sound("test#1", sub1, sub1_bytes, LoadType::CompressedInMemory, &err);
+    check(clip != nullptr && clip->ready() && clip->in_memory(), "from_sound: CompressedInMemory loads subsound #1");
+    check(tracked->total_bytes_read == sub1.data_size,
+          "from_sound: reads ONLY subsound #1 payload bytes (never whole 4+ MiB bank)");
+    check(tracked->min_offset_read == loc.offset + sub1.data_offset &&
+              tracked->max_end_read == loc.offset + sub1.data_offset + sub1.data_size,
+          "from_sound: read window stays strictly within subsound #1 range");
+
+    // Decode all frames from subsound #1 and verify exact clamping to declared 4500 frames.
+    if (clip) {
+        auto dec = clip->open(0);
+        check(dec != nullptr && !dec->failed(), "from_sound: Vorbis decoder opens cleanly");
+        if (dec) {
+            std::vector<float> pcm(1024 * 2);
+            int64_t total = 0;
+            double energy = 0;
+            for (int64_t n; (n = dec->read(pcm.data(), 1024)) > 0;) {
+                for (int64_t i = 0; i < n * 2; i++) energy += double(pcm[size_t(i)]) * double(pcm[size_t(i)]);
+                total += n;
+            }
+            check(total == 4500, "vorbis decoder clamps output strictly to declared 4500 frames");
+            check(dec->packet_errors() == 0, "vorbis decoder reports 0 packet errors");
+            check(energy > 10.0, "vorbis decoder outputs non-silent sine audio");
+        }
+    }
+
+    // Streaming deferred_sound also stays strictly inside subsound #1's byte range.
+    tracked->reset_stats();
+    auto stream_clip = ClipAudio::deferred_sound(
+        "test#1-stream", sub1, LoadType::Streaming,
+        [sub1_bytes](std::string*, double*) -> std::shared_ptr<Bytes> { return sub1_bytes; });
+    check(stream_clip->state() == ClipAudio::State::Pending && tracked->total_bytes_read == 0,
+          "deferred_sound: zero disk I/O until read()");
+    check(stream_clip->read(), "deferred_sound: read() succeeds");
+    check(tracked->total_bytes_read <= sub1.data_size &&
+              tracked->min_offset_read >= loc.offset + sub1.data_offset &&
+              tracked->max_end_read <= loc.offset + sub1.data_offset + sub1.data_size,
+          "deferred_sound: read() only touches subsound #1 range");
+
+    // Unaligned SND+8 RIFF container and raw FSB5 also locate cleanly.
+    const std::vector<uint8_t> riff_unaligned = wrap_riff_fev(fsb, 100, false);
+    MemoryBytes mem_unaligned(riff_unaligned);
+    check(parse_fsb5_bank(mem_unaligned, bank, &err, &loc) && bank.sounds.size() == 3,
+          "riff: unaligned SND+8 FSB5 parses cleanly");
+
+    MemoryBytes mem_raw(fsb);
+    check(parse_fsb5_bank(mem_raw, bank, &err, &loc) && loc.offset == 0 && bank.sounds.size() == 3,
+          "raw .fsb: parses cleanly at offset 0");
+
+    // RIFF FEV without SND chunk (like Master.strings.bank) is rejected cleanly.
+    std::vector<uint8_t> no_snd;
+    put_tag(no_snd, "RIFF");
+    put32(no_snd, 24);
+    put_tag(no_snd, "FEV ");
+    put_tag(no_snd, "FMT ");
+    put32(no_snd, 8);
+    put32(no_snd, 1);
+    put32(no_snd, 0);
+    MemoryBytes mem_no_snd(no_snd);
+    check(!locate_fsb5(mem_no_snd, loc, &err), "riff: FEV bank without SND chunk rejected");
+
+    // Non-FEV RIFF (WAVE) is rejected cleanly.
+    auto bad_wave = no_snd;
+    std::memcpy(bad_wave.data() + 8, "WAVE", 4);
+    MemoryBytes mem_wave(bad_wave);
+    check(!locate_fsb5(mem_wave, loc, &err), "riff: non-FEV RIFF rejected");
+
+    // RIFF FEV with > kMaxRiffChunks empty chunks is rejected without stalling.
+    std::vector<uint8_t> many_chunks;
+    put_tag(many_chunks, "RIFF");
+    put32(many_chunks, 0);
+    put_tag(many_chunks, "FEV ");
+    for (uint32_t i = 0; i < kMaxRiffChunks + 10; i++) {
+        put_tag(many_chunks, "JUNK");
+        put32(many_chunks, 0);
+    }
+    const uint32_t mc_sz = uint32_t(many_chunks.size() - 8);
+    for (int i = 0; i < 4; i++) many_chunks[4 + i] = uint8_t(mc_sz >> (8 * i));
+    MemoryBytes mem_many(many_chunks);
+    check(!locate_fsb5(mem_many, loc, &err), "riff: > kMaxRiffChunks rejected cleanly");
+}
+
+void test_bank_path_sandboxing() {
+    std::vector<std::string> cands;
+    std::string err;
+    const std::string sa = "C:/Games/Test/Test_Data/StreamingAssets";
+    const std::string data = "C:/Games/Test/Test_Data";
+
+    check(resolve_bank_path("Master.bank", sa, data, cands, &err) && cands.size() == 2 &&
+              cands[0] == sa + "/Master.bank" && cands[1] == data + "/Master.bank",
+          "sandbox: relative path resolves to StreamingAssets then Data");
+    check(resolve_bank_path("Desktop\\Sub\\Master.bank", sa, data, cands, &err) &&
+              cands[0] == sa + "/Desktop/Sub/Master.bank",
+          "sandbox: relative backslashes normalized");
+    check(resolve_bank_path("C:\\Games\\Test\\Test_Data\\StreamingAssets\\Master.bank", sa, data, cands, &err) &&
+              cands.size() == 1,
+          "sandbox: absolute path inside StreamingAssets accepted");
+    check(resolve_bank_path("c:/games/test/test_data/StreamingAssets/Master.bank", sa, data, cands, &err) &&
+              cands.size() == 1,
+          "sandbox: case-insensitive Windows drive/path inside root accepted");
+
+    // Vita paths
+    const std::string vita_sa = "ux0:radical-data/game/Data/StreamingAssets";
+    const std::string vita_data = "ux0:radical-data/game/Data";
+    check(resolve_bank_path("ux0:radical-data/game/Data/StreamingAssets/Master.bank", vita_sa, vita_data, cands, &err),
+          "sandbox: Vita ux0: absolute path inside root accepted");
+    check(!resolve_bank_path("ux0:radical-data/other/Master.bank", vita_sa, vita_data, cands, &err),
+          "sandbox: Vita ux0: path outside root rejected");
+
+    // Attack / invalid paths
+    check(!resolve_bank_path("", sa, data, cands, &err), "sandbox: empty path rejected");
+    check(!resolve_bank_path("../secret.bank", sa, data, cands, &err), "sandbox: relative .. rejected");
+    check(!resolve_bank_path("sub/../../secret.bank", sa, data, cands, &err), "sandbox: nested .. rejected");
+    check(!resolve_bank_path("C:/Games/Test/Test_Data/StreamingAssets/../secret.bank", sa, data, cands, &err),
+          "sandbox: absolute .. rejected");
+    check(!resolve_bank_path("C:/Games/Test/Test_Data2/Master.bank", sa, data, cands, &err),
+          "sandbox: prefix-collision sibling dir outside Data rejected");
+    check(!resolve_bank_path("C:/Games/Test/Test_Data/StreamingAssets2/Master.bank", sa, "", cands, &err),
+          "sandbox: prefix-collision sibling dir outside StreamingAssets rejected");
+    check(!resolve_bank_path("C:/Windows/System32/cmd.exe", sa, data, cands, &err),
+          "sandbox: absolute outside root rejected");
+    check(!resolve_bank_path("\\\\server\\share\\Master.bank", sa, data, cands, &err), "sandbox: UNC path rejected");
+    check(!resolve_bank_path("\\\\?\\C:\\Games\\Test\\Test_Data\\StreamingAssets\\Master.bank", sa, data, cands, &err),
+          "sandbox: Win32 device path rejected");
+    check(!resolve_bank_path("C:Master.bank", sa, data, cands, &err), "sandbox: drive-relative path rejected");
+    check(!resolve_bank_path("Master.bank:ads", sa, data, cands, &err), "sandbox: NTFS ADS rejected");
+    check(!resolve_bank_path("StreamingAssets/", sa, data, cands, &err), "sandbox: trailing slash directory rejected");
+
+    // Real filesystem containment, StreamingAssets precedence, and symlink/junction escape rejection.
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path base = fs::temp_directory_path(ec) / ("radical_fsb5_sandbox_test_" + std::to_string(nonce));
+    fs::remove_all(base, ec);
+    const fs::path data_dir = base / "Game_Data";
+    const fs::path sa_dir = data_dir / "StreamingAssets";
+    const fs::path outside_dir = base / "Outside";
+    fs::create_directories(sa_dir, ec);
+    fs::create_directories(outside_dir, ec);
+    auto write_tag = [](const fs::path& p, const char* tag) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(tag, std::streamsize(std::strlen(tag)));
+    };
+    write_tag(sa_dir / "Same.bank", "SA_COPY!");
+    write_tag(data_dir / "Same.bank", "DATA_CP!");
+    write_tag(data_dir / "OnlyData.bank", "ONLYDATA");
+    write_tag(outside_dir / "Secret.bank", "SECRET!!");
+
+    const std::string sa_s = sa_dir.generic_string();
+    const std::string data_s = data_dir.generic_string();
+    SandboxedBankFile opened;
+    // Opening Data/Same.bank by absolute path works, and a subsequent relative "Same.bank" still
+    // resolves strictly to StreamingAssets/Same.bank first.
+    check(open_sandboxed_bank((data_dir / "Same.bank").generic_string(), sa_s, data_s, opened, &err),
+          "sandbox_open: absolute path inside Data accepted");
+    {
+        char buf[9] = {};
+        check(opened.file && opened.file->read(0, buf, 8) && std::memcmp(buf, "DATA_CP!", 8) == 0,
+              "sandbox_open: absolute Data/Same.bank reads Data copy");
+    }
+    check(open_sandboxed_bank("Same.bank", sa_s, data_s, opened, &err),
+          "sandbox_open: relative Same.bank opens");
+    {
+        char buf[9] = {};
+        check(opened.file && opened.file->read(0, buf, 8) && std::memcmp(buf, "SA_COPY!", 8) == 0,
+              "sandbox_open: relative lookup prefers StreamingAssets over Data");
+    }
+    check(open_sandboxed_bank("OnlyData.bank", sa_s, data_s, opened, &err),
+          "sandbox_open: relative fallback to Data works");
+    check(!open_sandboxed_bank((outside_dir / "Secret.bank").generic_string(), sa_s, data_s, opened, &err),
+          "sandbox_open: absolute outside path rejected");
+
+#ifdef _WIN32
+    // Create a Windows NTFS directory junction inside StreamingAssets pointing to Outside/.
+    // Junction creation does not require administrator privileges.
+    const fs::path link_dir = sa_dir / "EscapeJunction";
+    const std::string mklink_cmd =
+        "cmd /c mklink /J \"" + link_dir.string() + "\" \"" + outside_dir.string() + "\" >nul 2>&1";
+    if (std::system(mklink_cmd.c_str()) == 0) {
+        check(!open_sandboxed_bank("EscapeJunction/Secret.bank", sa_s, data_s, opened, &err),
+              "sandbox_open: Windows directory junction escaping root is rejected");
+        const std::string rmdir_cmd = "cmd /c rmdir \"" + link_dir.string() + "\" >nul 2>&1";
+        std::system(rmdir_cmd.c_str());
+    }
+#else
+    const fs::path link_dir = sa_dir / "EscapeLink";
+    fs::create_directory_symlink(outside_dir, link_dir, ec);
+    if (!ec) {
+        check(!open_sandboxed_bank("EscapeLink/Secret.bank", sa_s, data_s, opened, &err),
+              "sandbox_open: POSIX symlink escaping root is rejected");
+        fs::remove(link_dir, ec);
+    }
+#endif
+    fs::remove_all(base, ec);
+}
+
+void test_mixer_pitch_and_scheduled_end() {
+    constexpr int kRate = 48000;
+    constexpr int kBlock = 256;
+    // Create a mono linear ramp PCM16 clip of 4800 frames (0.1 s at 48 kHz): value = frame / 4800.
+    std::vector<int16_t> ramp(4800);
+    for (size_t i = 0; i < ramp.size(); i++) ramp[i] = int16_t(std::lrint((double(i) / 4800.0) * 30000.0));
+    auto clip = ClipAudio::from_pcm16("ramp", ramp, 1, kRate);
+    check(clip != nullptr, "mixer test: created synthetic ramp clip");
+
+    // 1. Pitch = 2.0 plays twice as fast (finishes in ~2400 output frames instead of 4800).
+    {
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source s;
+        s.pitch = 2.0f;
+        m.set_clip(s, clip);
+        m.play(s);
+
+        std::vector<float> out(4800 * 2, 0.0f);
+        m.render(out.data(), 4800);
+        m.collect();
+        check(!m.is_playing(s), "pitch 2.0: finished before 4800 frames");
+        // At output frame 1000 with pitch=2.0, we are at input frame ~2000 -> ~2000/4800 * (30000/32768) ~= 0.3815.
+        const float expected_1000 = float((2000.0 / 4800.0) * (30000.0 / 32768.0));
+        check(std::fabs(out[1000 * 2] - expected_1000) < 0.01f, "pitch 2.0: sample at frame 1000 matches 2x speed");
+        // After frame 2500 (past 2400 frames), output must be silent.
+        float tail_max = 0;
+        for (int i = 2500; i < 4800; i++) tail_max = std::max(tail_max, std::fabs(out[size_t(i) * 2]));
+        check(tail_max < 1e-6f, "pitch 2.0: silent after half duration (2400 frames)");
+    }
+
+    // 2. Pitch = 0.5 plays at half speed (still playing at 4800 frames, finishes by 10000 frames).
+    {
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source s;
+        s.pitch = 0.5f;
+        m.set_clip(s, clip);
+        m.play(s);
+
+        std::vector<float> out(4800 * 2, 0.0f);
+        m.render(out.data(), 4800);
+        m.collect();
+        check(m.is_playing(s), "pitch 0.5: still playing at 4800 frames");
+        const float expected_2000 = float((1000.0 / 4800.0) * (30000.0 / 32768.0));
+        check(std::fabs(out[2000 * 2] - expected_2000) < 0.01f, "pitch 0.5: sample at frame 2000 matches 0.5x speed");
+
+        // Live pitch update mid-playback to 2.0x accelerates completion.
+        s.pitch = 2.0f;
+        m.update_params(s);
+        std::vector<float> out2(2048 * 2, 0.0f);
+        m.render(out2.data(), 2048);
+        m.collect();
+        check(!m.is_playing(s), "live pitch update to 2.0x finishes remaining 2400 source frames in < 2048 output frames");
+    }
+
+    // 3. SetScheduledEndTime stops a looping source on the exact sample.
+    {
+        std::vector<int16_t> dc(4800, 16384);  // constant +0.5
+        auto dc_clip = ClipAudio::from_pcm16("dc", dc, 1, kRate);
+
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source s;
+        s.loop = true;
+        m.set_clip(s, dc_clip);
+        m.play(s);
+        // End at exact frame 1200 (0.025 s at 48 kHz).
+        m.set_scheduled_end(s, 1200.0 / double(kRate));
+
+        std::vector<float> out(2048 * 2, 0.0f);
+        m.render(out.data(), 2048);
+        m.collect();
+        check(!m.is_playing(s), "SetScheduledEndTime: looping voice stopped");
+        check(out[1199 * 2] > 0.4f, "SetScheduledEndTime: audible at frame 1199");
+        float after_max = 0;
+        for (int i = 1200; i < 2048; i++) after_max = std::max(after_max, std::fabs(out[size_t(i) * 2]));
+        check(after_max < 1e-6f, "SetScheduledEndTime: exact silence from frame 1200 onward");
+    }
+
+    // 4. PlayScheduled + SetScheduledEndTime window, plus end <= start and non-finite guards.
+    {
+        std::vector<int16_t> dc(4800, 16384);
+        auto dc_clip = ClipAudio::from_pcm16("dc2", dc, 1, kRate);
+
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source s;
+        m.set_clip(s, dc_clip);
+        m.play(s, Mixer::When::AtDsp, 512.0 / double(kRate));
+        m.set_scheduled_end(s, std::numeric_limits<double>::quiet_NaN());  // must be ignored
+        m.set_scheduled_end(s, 1024.0 / double(kRate));
+
+        std::vector<float> out(1536 * 2, 0.0f);
+        m.render(out.data(), 1536);
+        m.collect();
+        check(!m.is_playing(s), "scheduled window: voice ended after end time");
+        check(std::fabs(out[256 * 2]) < 1e-6f, "scheduled window: silent before start time");
+        check(out[768 * 2] > 0.4f, "scheduled window: audible between start and end");
+        check(std::fabs(out[1024 * 2]) < 1e-6f, "scheduled window: silent at end time");
+
+        // End scheduled before start: voice never sounds and ends cleanly.
+        Source s2;
+        m.set_clip(s2, dc_clip);
+        const double now = m.dsp_time();
+        m.play(s2, Mixer::When::AtDsp, now + 0.5);
+        m.set_scheduled_end(s2, now + 0.01);
+        std::vector<float> out2(1024 * 2, 0.0f);
+        m.render(out2.data(), 1024);
+        m.collect();
+        check(!m.is_playing(s2), "scheduled end before start: ends without waiting for start");
+        float peak = 0;
+        for (float v : out2) peak = std::max(peak, std::fabs(v));
+        check(peak < 1e-6f, "scheduled end before start: produces silence");
+    }
+
+    // 5. Pitch == 0 and negative pitch pause silently (no DC held sample), resume cleanly, and honor scheduled end.
+    {
+        std::vector<int16_t> dc(4800, 16384);  // constant +0.5
+        auto dc_clip = ClipAudio::from_pcm16("dc_pitch0", dc, 1, kRate);
+
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source s;
+        s.loop = true;
+        m.set_clip(s, dc_clip);
+        m.play(s);
+
+        std::vector<float> out(512 * 2, 0.0f);
+        m.render(out.data(), 512);
+        check(out[256 * 2] > 0.4f, "pitch pause: audible at pitch 1.0");
+
+        s.pitch = 0.0f;
+        m.update_params(s);
+        std::fill(out.begin(), out.end(), 0.0f);
+        m.render(out.data(), 512);
+        float peak0 = 0;
+        for (float v : out) peak0 = std::max(peak0, std::fabs(v));
+        check(peak0 < 1e-6f && m.is_playing(s), "pitch 0.0: emits silence without holding DC and keeps voice alive");
+
+        s.pitch = -1.0f;
+        m.update_params(s);
+        std::fill(out.begin(), out.end(), 0.0f);
+        m.render(out.data(), 512);
+        float peak_neg = 0;
+        for (float v : out) peak_neg = std::max(peak_neg, std::fabs(v));
+        check(peak_neg < 1e-6f && m.is_playing(s), "pitch < 0: emits silence without crashing");
+
+        s.pitch = 1.0f;
+        m.update_params(s);
+        std::fill(out.begin(), out.end(), 0.0f);
+        m.render(out.data(), 512);
+        check(out[256 * 2] > 0.4f, "pitch resume: audible again after returning to pitch 1.0");
+
+        // Scheduled end still fires while pitch is 0.
+        s.pitch = 0.0f;
+        m.update_params(s);
+        m.set_scheduled_end(s, m.dsp_time() + 128.0 / double(kRate));
+        m.render(out.data(), 512);
+        m.collect();
+        check(!m.is_playing(s), "pitch 0.0: honors SetScheduledEndTime");
+    }
+
+    // 6. Extreme schedule timestamps, tiny positive pitch, and deferred voice expiring while unopened.
+    {
+        std::vector<int16_t> dc(4800, 16384);
+        auto dc_clip = ClipAudio::from_pcm16("dc_extreme", dc, 1, kRate);
+
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source s;
+        s.pitch = 1e-35f;  // tiny positive pitch: 1.0 / ratio overflows int64_t if unguarded
+        m.set_clip(s, dc_clip);
+        m.play(s, Mixer::When::AtDsp, 0.01);
+        m.set_scheduled_start(s, 1e300);  // out-of-range double must be ignored cleanly
+        m.set_scheduled_end(s, 0.0);      // past end time must clamp safely in 64-bit
+        std::vector<float> out(512 * 2, 0.0f);
+        m.render(out.data(), 512);
+        m.collect();
+        check(!m.is_playing(s), "extreme timestamps & tiny pitch: cleanly ends without UB or overrun");
+
+        // Deferred voice waiting for an unopened stream expires on SetScheduledEndTime without waiting for I/O.
+        MixerConfig rt_cfg;
+        rt_cfg.rate = kRate;
+        rt_cfg.block = kBlock;
+        rt_cfg.frame_driven = false;
+        Mixer m_rt(rt_cfg);
+        // Deferred clip whose opener returns null? No, even a Pending clip before worker opens it:
+        // Wait: in frame_driven=false, render() doesn't open streams synchronously on mixer thread,
+        // and if open_bank fails or blocks, let's test an unopened stream expiring immediately!
+        // Create a deferred clip with a gate so its opener blocks until we release it.
+        std::atomic<bool> allow_open{false};
+        auto slow_clip = ClipAudio::deferred(
+            "slow", LoadType::Streaming, 1, kRate, 4800,
+            [&allow_open](std::string* e, double*) -> std::shared_ptr<Bytes> {
+                while (!allow_open.load()) std::this_thread::yield();
+                if (e) *e = "cancelled";
+                return nullptr;
+            });
+        Source s_def;
+        m_rt.set_clip(s_def, slow_clip);
+        m_rt.play(s_def);
+        m_rt.set_scheduled_end(s_def, 0.0);  // already expired at frame 0
+        std::vector<float> out_rt(512 * 2, 0.0f);
+        m_rt.render(out_rt.data(), 512);
+        m_rt.collect();
+        const bool expired_while_unopened = !m_rt.is_playing(s_def);
+        allow_open.store(true);
+        m_rt.stop_workers();
+        check(expired_while_unopened, "deferred voice: expires on SetScheduledEndTime while stream is still unopened");
+    }
+
+    // 7. Pitch-paused priority-0 voice must not steal the sole real-voice slot from an audible voice.
+    {
+        std::vector<int16_t> dc(4800, 16384);
+        auto dc_clip = ClipAudio::from_pcm16("dc_slot", dc, 1, kRate);
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.real_voices = 1;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+
+        Source paused_hi;
+        paused_hi.priority = 0;
+        paused_hi.pitch = 0.0f;
+        m.set_clip(paused_hi, dc_clip);
+        m.play(paused_hi);
+
+        Source audible_lo;
+        audible_lo.priority = 128;
+        audible_lo.pitch = 1.0f;
+        m.set_clip(audible_lo, dc_clip);
+        m.play(audible_lo);
+
+        std::vector<float> out(512 * 2, 0.0f);
+        m.render(out.data(), 512);
+        check(out[256 * 2] > 0.4f, "pitch-paused high-priority voice does not silence audible voice when real_voices=1");
+    }
+
+    // 8. Multichannel 5.1 (6-channel) clip with audio ONLY in the center channel downmixes audibly to stereo.
+    {
+        std::vector<int16_t> pcm51(2400 * 6, 0);
+        for (size_t i = 0; i < 2400; i++) pcm51[i * 6 + 2] = 16384;  // SMPTE channel 2 = Center (+0.5)
+        auto clip51 = ClipAudio::from_pcm16("center51", pcm51, 6, kRate);
+        check(clip51 != nullptr, "5.1 clip: created 6-channel PCM16 clip");
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source s;
+        m.set_clip(s, clip51);
+        m.play(s);
+        std::vector<float> out(512 * 2, 0.0f);
+        m.render(out.data(), 512);
+        check(out[256 * 2] > 0.3f && out[256 * 2 + 1] > 0.3f,
+              "5.1 downmix: center-only dialogue is audible in both stereo channels");
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_fsb5_multi_subsound();
+    test_riff_bounded_io_and_vorbis_clamp();
+    test_bank_path_sandboxing();
+    test_mixer_pitch_and_scheduled_end();
+    if (g_failures) {
+        std::printf("fsb5_audio_test: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("fsb5_audio_test: all checks passed\n");
+    return 0;
+}

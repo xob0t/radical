@@ -1,4 +1,5 @@
-// FSB5 sound banks, as Unity 5+ stores AudioClip data (one bank per clip, usually one sound).
+// FSB5 sound banks, as Unity 5+ (one bank per clip) and FMOD Studio .bank RIFF containers
+// (multi-subsound banks inside a top-level "SND " chunk) store audio data.
 //
 // The layout follows the format as vgmstream documents it (fsb5.c): a 0x3c-byte header
 // (0x40 in version 0), one 64-bit packed header per sound followed by optional extra chunks,
@@ -11,6 +12,8 @@
 #include <vector>
 
 namespace radical::audio {
+
+class Bytes;
 
 enum class Codec : uint32_t {
     None = 0,
@@ -37,6 +40,12 @@ const char* codec_name(Codec c);
 // The most channels a sound may have: banks with more are rejected (the mixer reads at most
 // this many per frame).
 constexpr int kMaxChannels = 8;
+// Sample rate and header metadata bounds: prevent malformed banks from overflowing stream buffer
+// calculations (especially on 32-bit Vita) or exhausting memory while reading sample headers.
+constexpr int kMaxSampleRate = 384000;
+constexpr uint32_t kMaxFsb5Sounds = 65536;
+constexpr size_t kMaxFsb5HeaderBytes = 16 * 1024 * 1024;
+constexpr uint32_t kMaxRiffChunks = 4096;
 
 struct VorbisSeekEntry {
     uint32_t sample;  // first sample the decoder outputs after restarting at `offset`
@@ -67,5 +76,47 @@ constexpr size_t kFsb5MinHeader = 0x40;
 // header part is enough); bank_size is the whole bank's size, for the data range check.
 bool parse_fsb5(const uint8_t* data, size_t size, uint64_t bank_size, Fsb5Sound& out, std::string* error,
                 size_t* need = nullptr);
+
+// Parsed header table of a multi-subsound FSB5 bank.
+struct Fsb5Bank {
+    uint32_t version = 0;
+    Codec codec = Codec::None;
+    uint64_t data_start = 0;  // offset of the sound data section from the start of the FSB5 bank
+    uint64_t data_size = 0;   // declared byte size of the sound data section
+    uint64_t total_size = 0;  // data_start + data_size
+    std::vector<Fsb5Sound> sounds;
+};
+
+// Parses all subsound headers (`num_samples` entries) of an FSB5 bank. `size` is how many bytes
+// of the bank `data` holds (the FSB5 header and sample_headers table are enough); `bank_size` is
+// the whole bank's size (0 if unknown), for range validation. On truncated header input, returns
+// false with `*need` set to the required prefix length.
+bool parse_fsb5_all(const uint8_t* data, size_t size, uint64_t bank_size, Fsb5Bank& out, std::string* error,
+                    size_t* need = nullptr);
+
+// Byte range of an FSB5 bank inside a file (either a raw .fsb at offset 0, or a RIFF "FEV "
+// container's top-level "SND " chunk).
+struct Fsb5Location {
+    uint64_t offset = 0;  // byte offset of the "FSB5" header inside the file
+    uint64_t size = 0;    // bounded byte size of the FSB5 bank within the container/file
+};
+
+// Locates an FSB5 bank inside a raw .fsb file ("FSB5" at offset 0) or a RIFF "FEV " container
+// ("SND " chunk, checking align_up(SND+8, 32) and SND+8). Reads only small chunk headers via
+// bounded random-access I/O, never loading the whole file.
+bool locate_fsb5(Bytes& file, Fsb5Location& out, std::string* error);
+
+// Reads only the container chunk headers and the FSB5 header + sample-header table from `file`
+// (never the audio payload) and parses all subsounds into `out`. Each sound's `data_offset` is
+// relative to the FSB5 bank start (add `loc_out->offset` for the offset within `file`).
+bool parse_fsb5_bank(Bytes& file, Fsb5Bank& out, std::string* error, Fsb5Location* loc_out = nullptr);
+
+// Sandboxes and resolves a bank path (relative or absolute) against the allowed game data roots
+// (`streaming_assets_dir` and `data_dir`). Rejects empty paths, control characters, "..", UNC
+// paths, alternate data streams, and absolute paths outside the allowed roots. For relative
+// paths, emits candidate paths under `streaming_assets_dir` first and then `data_dir`.
+bool resolve_bank_path(const std::string& raw_path, const std::string& streaming_assets_dir,
+                       const std::string& data_dir, std::vector<std::string>& candidates_out,
+                       std::string* error = nullptr);
 
 }  // namespace radical::audio

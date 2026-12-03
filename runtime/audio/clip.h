@@ -31,6 +31,11 @@ public:
     // time its reads of the bank took.
     static std::shared_ptr<ClipAudio> load(const std::string& name, std::shared_ptr<Bytes> bank, LoadType load_type,
                                            std::string* error, double* file_seconds = nullptr);
+    // Wraps a pre-parsed FSB5 subsound and its payload-only Bytes slice (offset 0..sound.data_size),
+    // without re-parsing or loading the rest of a multi-subsound bank.
+    static std::shared_ptr<ClipAudio> from_sound(const std::string& name, const Fsb5Sound& sound,
+                                                 std::shared_ptr<Bytes> sound_data, LoadType load_type,
+                                                 std::string* error, double* file_seconds = nullptr);
     // Wraps already-decoded interleaved PCM16 (tests, synthetic clips). Null for 0 or more than
     // kMaxChannels channels.
     static std::shared_ptr<ClipAudio> from_pcm16(const std::string& name, std::vector<int16_t> samples, int channels,
@@ -45,6 +50,10 @@ public:
     static std::shared_ptr<ClipAudio> deferred(const std::string& name, LoadType load_type, int channels, int rate,
                                                int64_t samples, BankOpener open_bank,
                                                Codec declared_codec = Codec::None);
+    // A deferred clip for a pre-parsed FSB5 subsound: `open_sound_data` opens only that subsound's
+    // compressed payload slice, so read() never re-parses the bank header or reads other subsounds.
+    static std::shared_ptr<ClipAudio> deferred_sound(const std::string& name, const Fsb5Sound& sound,
+                                                     LoadType load_type, BankOpener open_sound_data);
 
     enum class State : int { Pending, Ready, Failed };
     State state() const { return State(state_.load(std::memory_order_acquire)); }
@@ -93,7 +102,7 @@ public:
     int channels() const { return ready() ? sound_.channels : declared_.channels; }
     int rate() const { return ready() ? sound_.rate : declared_.rate; }
     int64_t length() const { return ready() ? sound_.samples : declared_.samples; }
-    Codec codec() const { return ready() ? original_codec_ : Codec::None; }
+    Codec codec() const { return ready() ? original_codec_ : declared_.codec; }
     LoadType load_type() const { return load_type_; }
     // True when playing never reads a file (non-streaming clips loaded into memory).
     bool in_memory() const { return ready() && in_memory_; }
@@ -140,10 +149,14 @@ private:
     // Fills sound_ and data_ from the bank; false and *error on failure.
     bool load_from(const std::shared_ptr<Bytes>& bank, std::string* error, double& file_seconds,
                    const Yield& between_reads, size_t prime_frames, bool* no_room) const;
+    // Fills sound_ and data_ from an already-parsed Fsb5Sound and its payload-only Bytes slice.
+    bool load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<Bytes>& sound_data, std::string* error,
+                         double& file_seconds, const Yield& between_reads, size_t prime_frames, bool* no_room) const;
 
     std::string name_;
     LoadType load_type_ = LoadType::Streaming;
-    Fsb5Sound declared_;  // channels, rate and samples of a deferred clip
+    bool pre_parsed_ = false;  // true for deferred_sound(): open_bank_ yields payload slice for declared_
+    Fsb5Sound declared_;       // declared format (deferred) or full parsed Fsb5Sound (deferred_sound)
     BankOpener open_bank_;
     // Written once, before state_ becomes Ready (release), and read only after (acquire);
     // streaming data_ may be swapped once by upgrade_read_ahead() under data_mutex_.

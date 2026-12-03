@@ -49,6 +49,7 @@ public:
     serialize::unity::StreamRef resource;  // the FSB5 bank in a .resource file
     // Sample frames, read from the FSB5 header on first use; -1 when unknown.
     int64_t samples();
+    void set_samples(int64_t n) { samples_ = n; }
 
 private:
     int64_t samples_ = -2;  // -2: not read yet
