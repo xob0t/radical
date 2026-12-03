@@ -4,7 +4,8 @@
                                       [--opt -O2] [--gc-time-slice-ms 3] [--host green] [-DNAME=value ...]
 
 The package is the folder tools/recovered/build.py's armv7 package stage writes (docs/vita-game.md): cpp/ (il2cpp.exe's
-C++), il2cpp_data/ (the metadata and the class libraries' resources) and radical-game.txt (the host's configuration).
+C++), il2cpp_data/ (the metadata and the class libraries' resources), radical-game.txt (the host's configuration) and,
+when the pack names them, cg/ (the game's Cg programs, docs/vita-shaders.md).
 build.py's vpk stage runs this; it can also be run on its own.
 
 What goes to the build host, under /opt/vita3k/radical (outside any repository), each only when its content changed:
@@ -62,6 +63,8 @@ UNITY_PARTS = ("libil2cpp", "external/bdwgc", "external/baselib", "external/xxHa
 DN2CPP_PARTS = ("runtime/core", "third_party/bdwgc-upstream")
 PACKAGE_PARTS = ("cpp", "il2cpp_data", "radical-game.txt")
 DN2CPP_PACKAGE_PARTS = ("cpp", "radical-game.txt")
+# Optional package parts: the game's Cg programs (cg/cg-programs.txt and its files; docs/vita-shaders.md), sent and
+# packed into the VPK as app0:cg/ when the package stage wrote them.
 # Only what CMake configures and compiles for a Vita game VPK (CMakeLists.txt -> hosts/vita/game.cmake ->
 # il2cpp-vita/il2cpp.cmake + runtime/*), so editing docs/, tools/, tests/ or hosts/pc/ does not invalidate the build.
 SOURCE_PATHS = ("CMakeLists.txt", "runtime", "hosts/vita", "il2cpp-vita")
@@ -468,7 +471,7 @@ def package_files(package, backend=None):
             raise Failed(f"{f} is gone; run the package stage again")
         if package not in r.parents or not stat.S_ISREG(os.lstat(f).st_mode):
             raise Failed(f"{f} is not a regular file inside {package}")
-        if rel == "radical-game.txt" or rel.split("/", 1)[0] in ("cpp", "il2cpp_data"):
+        if rel == "radical-game.txt" or rel.split("/", 1)[0] in ("cpp", "il2cpp_data", "cg"):
             fh_hash = hashlib.sha256()
             h.update(rel.encode("utf-8") + b"\0")
             with open(r, "rb") as fh:

@@ -1,0 +1,123 @@
+# Shaders on the PS Vita
+
+On PC, Radical runs a game's own DXBC. On the Vita no DXBC runs: every shader pass draws with a Cg program that the console's SceShaccCg compiles to GXP at run time, with a cache ([vita-engine.md](vita-engine.md), "Shaders: the route"). This page covers where those Cg programs come from.
+
+A program is found by the Unity shader's name and pass, plus keywords where needed. It comes from one of two places:
+- **Radical's built-in programs**, for Unity's built-in shaders (`runtime/render/builtin_cg.cpp`). Every game that uses those shaders gets these programs.
+- **The game's programs**, from the game's port. They are a manifest, `cg-programs.txt`, and the Cg files it names. The game pack names the manifest (`vita.cg_programs`, [game-pack.md](game-pack.md)), the package stage puts it in the VPK as `app0:cg/`, and the game host loads it before any shader loads. Radical holds no game's shaders: T2D's three are in its port (xob0t/t2d-radical, `recovered/cg`).
+
+A shader pass that has no program in either place draws nothing on the Vita and logs one warning. A DXBC-to-Cg translator for the long tail of a game's own shaders is not written yet ([plan.md](plan.md), "Shaders").
+
+## What is where
+
+| Path | What |
+|---|---|
+| `runtime/render/program_source.{h,cpp}` | The registry: `find_cg_program`, `find_cg_pair_program`, `load_cg_programs` and the manifest parser, `cg_defines`, `cg_program_digest`, and `make_program` (on the Vita, Cg to GXP) |
+| `runtime/render/shader.{h,cpp}` | `pair_programs`: the device programs and Cg digests a vertex and a fragment variant run together |
+| `runtime/render/builtin_cg.cpp` | The built-in programs |
+| `hosts/pc/main.cpp` | `--cg-programs <manifest>` (or `RADICAL_CG_PROGRAMS`): loads a port's programs on PC so that `--probe programs` and a texture pack's pass declarations get the digests GXM would run |
+| `hosts/vita/game_main.cpp` | `cg_programs` in `radical-game.txt` (`app0:cg/cg-programs.txt`; `RADICAL_CG_PROGRAMS` in `run.txt` wins) |
+| `hosts/vita/main.cpp` | The engine probes: `builtin-cg` compiles every built-in program, and the probes load `app0:cg/cg-programs.txt` when `tools/vita-engine/build.sh --cg <folder>` packed a port's programs into the VPK |
+| `tools/recovered/pack.py` | `vita.cg_programs` and `cg_program_files`: the manifest checked the way the engine reads it. `cg_digest`: the programs' fingerprint |
+| `tools/recovered/build.py` | The armv7 package stage copies the manifest to `cg/cg-programs.txt`, with its files beside it, writes `cg_programs app0:cg/cg-programs.txt`, and records the fingerprint; the vpk stage refuses a package whose fingerprint isn't the pack's files' now |
+| `tools/recovered/vita.py`, `hosts/vita/game.cmake` | Send `cg/` to the build host and pack it into the VPK |
+| `tools/web-builder/export_base.py` | Checks the package's fingerprint and the VPK's `cg/` against the pack's files, carries `cg/` into the web base, and names it in that base's `radical-game.txt` |
+| `tests/render/cg_programs_test.cpp` | The manifest's rules, how a program is chosen, the built-ins' shape, and the pinned sources |
+
+## How a program is chosen
+
+For a variant (shader, pass, the variant's keywords):
+1. The game's programs for that shader and pass whose keywords the variant all has. The one with the most keywords wins; if two tie, the first one listed wins.
+2. If the game has none, the built-in programs, by the same rule.
+
+A vertex and a fragment variant drawn together run one program's two stages: the one chosen for the keywords of both variants together. Unity strips a keyword from the variants of a stage that doesn't use it, so a fragment-only keyword (`FOAM` above) is in the fragment variant's keywords and not the vertex variant's; each stage's own choice would pair the `FOAM` program's fragment stage with the general program's vertex stage, which needn't pass the same interpolants. Each stage is still compiled with its own variant's keywords and constants. The log says when a pair runs a program other than a stage's own.
+
+So a port can replace a built-in program, or give one variant a program of its own, for example a cheaper one for a shader that is too slow on the Vita's GPU. Every program is compiled with the variant's keywords defined, plus `HAS_<name>` for each constant in the game's reflection data for that stage. Uniforms and samplers are bound by name to the game's reflection data. A uniform the data doesn't have reads 0, and a sampler it doesn't have reads white; each logs a warning. Vertex inputs are bound by semantic (`POSITION`, `NORMAL`, `COLOR`, `TEXCOORDn`) to the mesh's channels. A channel the mesh doesn't have reads 0, or white for a colour.
+
+Each program's digest (`cg_program_digest`) covers its source, defines, compile options and binding layout. Where the program came from is not part of it. A port that moves a program from Radical into its own manifest, byte for byte, keeps its digest. T2D's did, so its texture pack's pass declarations still match.
+
+The Cg files are not part of the game pack's digest, so editing one doesn't invalidate the recovered IL. The package stage records their fingerprint instead (SHA-256 over each file under `cg/` with its name, `pack.py` `cg_digest`). The vpk stage refuses a package whose fingerprint isn't that of the pack's manifest and files as they are now ("made with other Cg programs ...; run from package on"), and the web exporter refuses a VPK whose package fingerprint or `cg/` isn't. Edit a `.cg` file, then run from the package stage on.
+
+## The manifest
+
+`cg-programs.txt` is UTF-8 text. Lines that are empty or start with `#` are comments. CRLF is read as LF, in the manifest and in the Cg files, so a checkout that converts line ends gives the same programs and digests.
+
+```
+# comment
+radical-cg-programs 1
+program<TAB>Unlit/NormalShader<TAB>0<TAB>-<TAB>textured.vert.cg<TAB>normal.frag.cg
+program<TAB>Unlit/CRTShader<TAB>0<TAB>-<TAB>crt.vert.cg<TAB>crt.frag.cg
+program<TAB>Custom/Water<TAB>0<TAB>WAVES_ON FOAM<TAB>water.vert.cg<TAB>water-foam.frag.cg
+```
+
+- The first line that isn't a comment is `radical-cg-programs 1`.
+- Each program line has six tab-separated fields:
+  - `program`;
+  - the shader's ShaderLab name, as `Shader.Find` takes it: not empty, at most 256 bytes, no leading or trailing space;
+  - the pass, 0 to 255;
+  - the keywords, one space between names (letters, digits and `_`), each once; or `-` for every variant;
+  - the vertex file and the fragment file.
+- File names are relative to the manifest's folder: parts of letters, digits, `_`, `-` and `.`, separated by `/`, with no `.` or `..` part and no drive. A file may serve several programs.
+- A file is at most 256 KiB, has no NUL byte, and isn't empty. The manifest is at most 1 MiB and holds at most 4096 programs.
+- Two programs for the same shader, pass and set of keywords (in any order) are an error.
+
+Any error stops the load, and nothing changes. On the Vita, a manifest that the configuration names but that doesn't load stops the game host. The PC host exits with code 2. `tools/recovered/pack.py` checks the same rules when it loads the pack, so a bad manifest stops the build before the package stage.
+
+Writing a game's program:
+- Write standalone Cg with `main` as the entry point, and no `UnityCG.cginc`.
+- Name uniforms and samplers as the game's reflection data does. `radical.exe --probe programs` lists each variant's constants and textures in `programs.tsv`, together with the program chosen for it: `built-in`, `game`, or empty for none.
+- Declare matrices as `float4 name[4]`, one column each, and transform positions as Unity's FXC output does: `c0 * x + c1 * y + c2 * z + c3`.
+- Read an optional constant only under `#ifdef HAS_<name>`.
+- `psp2cgc`'s rules for HLSL-style code don't apply here, since the source is Cg to begin with. A vertex program writes `POSITION`, and interpolants are `TEXCOORDn` and `COLOR0`/`COLOR1`.
+
+## The built-in programs
+
+Where their semantics come from (`builtin_cg.cpp` says so for each):
+- Sprites, UI, particles, GUI text, Unlit, BlitCopy and Internal-Colored: written again from the behaviour of Unity's shader of the same name in Unity's built-in shader source (the "builtin_shaders" download, MIT). No line is copied.
+- The TextMeshPro SDF shaders: Radical's own, written from the documented behaviour of TMP's atlas (a signed distance field in alpha, 0.5 on the edge, `_GradientScale` texels per unit), its meshes and its material properties (what each face, outline, underlay and glow property does visually). The TMP package's shaders are under the Unity Companion License, not MIT; none of their code is used, and they were not consulted for these programs. The glow's falloff and how a sub-pixel outline fades are Radical's choices, so these programs may differ from Unity's pixels.
+
+The constant names were checked against Rubinite's (Unity 6000.3) reflection data with `--probe programs`.
+
+| Shader | What it does |
+|---|---|
+| `Sprites/Default` | Vertex colour times `_Color` and `_RendererColor`, position flipped by `_Flip`, `PIXELSNAP_ON`, `ETC1_EXTERNAL_ALPHA` (`_AlphaTex`, `_EnableExternalAlpha`); output premultiplied |
+| `Sprites/Mask` | The sprite's texture alpha discarded below `_Cutoff`, then `_Color` |
+| `UI/Default`, `UI/DefaultETC1` | Vertex colour times `_Color`, alpha rounded to 1/255 steps, texture plus `_TextureSampleAdd`, `_MainTex_ST`, `UNITY_UI_CLIP_RECT` (`_ClipRect` with `_UIMaskSoftnessX/Y`), `UNITY_UI_ALPHACLIP`; output premultiplied (the pass blends `One OneMinusSrcAlpha`). ETC1: alpha from `_AlphaTex` |
+| `TextMeshPro/Sprite` | As `UI/Default`, with straight alpha: its pass blends `SrcAlpha OneMinusSrcAlpha` |
+| `TextMeshPro/Mobile/Distance Field` | Screen pixels per distance unit per vertex (the pixel size through `_ScaleX/Y`, the glyph's scale, `_GradientScale`, `_Sharpness`, `_PerspectiveFilter`); the edge moved by `_FaceDilate` and `_WeightNormal/Bold` (`_ScaleRatioA`); `_FaceColor` times the vertex colour; `OUTLINE_ON` (`_OutlineColor`, `_OutlineWidth`, `_OutlineSoftness`); `UNDERLAY_ON`/`UNDERLAY_INNER` (`_UnderlayColor`, offset over `_TextureWidth/Height`, dilate, softness, `_ScaleRatioC`); clip rect with `_MaskSoftnessX/Y` and `_UIMaskSoftnessX/Y`; alpha clip; output premultiplied |
+| `TextMeshPro/Distance Field` | The same, with the outline always drawn, `_FaceTex` and `_OutlineTex` (through their `_ST`, scrolled by their UV speeds over `_Time`), and `GLOW_ON` (`_GlowColor`, `_GlowOffset`, `_GlowInner`, `_GlowOuter`, `_GlowPower`, `_ScaleRatioB`). `BEVEL_ON` draws without the bevel |
+| `... SSD` variants of both | The same, with the pixels per distance unit computed per pixel from screen-space derivatives: `_GradientScale * (1 + _Sharpness)` over `(abs(ddx(v)) + abs(ddy(v))) * _TextureHeight`, the atlas texels one pixel spans |
+| `Legacy Shaders/Particles/Alpha Blended`, `Additive`, `Alpha Blended Premultiply` (and their `Particles/` names) | `2 * colour * _TintColor * texture`, alpha clamped (Alpha Blended, Additive); `colour * texture * colour.a` (Premultiply) |
+| `Mobile/Particles/Additive`, `Alpha Blended` | Texture times vertex colour |
+| `GUI/Text Shader` | Vertex colour times `_Color`, alpha times the font texture's |
+| `Unlit/Texture`, `Unlit/Transparent`, `Unlit/Transparent Cutout`, `Unlit/Color` | The texture through `_MainTex_ST`; cutout below `_Cutoff`; `_Color` |
+| `Hidden/BlitCopy` | Texture times `_Color` when the program has it. Its source is pinned: T2D's texture pack declares its digest |
+| `Hidden/Internal-Colored` | Vertex colour times `_Color` |
+
+Blending, depth, cull and colour mask come from the pass's render state in the game's own shader data. A program writes the colour that state expects: premultiplied for `Sprites/Default`, `UI/Default` and the TMP SDF shaders, straight for `TextMeshPro/Sprite`.
+
+Not done:
+- fog (`multi_compile_fog`);
+- soft particles (`SOFTPARTICLES_ON` needs a depth texture);
+- instancing;
+- TMP's bevel lighting;
+- a linear colour space (Radical draws in gamma, so `_UIVertexColorAlwaysGammaSpace` changes nothing);
+- `Particles/Standard Unlit`, `TextMeshPro/Bitmap` and the other built-ins Rubinite's census lists but isn't drawn with yet.
+
+TMP's programs assume Unity 6's TMP meshes: `TEXCOORD0` is (u, v, 0, scale), negative scale for bold, and `TEXCOORD1` is the face texture's UV. Their vertex stage passes the same interpolants under every keyword, so any vertex variant pairs with any fragment variant.
+
+## Verifying
+
+- `ctest --test-dir build -R cg_programs` checks:
+  - the manifest's rules;
+  - how a program is chosen, and the one program a vertex and a fragment variant run together;
+  - that every built-in program has a `main` and balanced `#if` blocks;
+  - that no game's shader is built in;
+  - that the sources of `Hidden/BlitCopy` and `Hidden/Internal-Colored` are unchanged.
+- On the Vita, the engine probes' `builtin-cg` check compiles every built-in program with the console's compiler (Vita3K runs the real module), in both stages, under:
+  - no keywords;
+  - each keyword the program reads, alone;
+  - all of them together, with `UNDERLAY_ON` and `UNDERLAY_INNER` in separate sets;
+  - each of those with and without every `HAS_` constant the source reads.
+
+  Every result must pass the GXP check and register with the device: `bash tools/vita-engine/build.sh --cg <port>/recovered/cg && bash tools/vita-engine/emu.sh --data t2d`.

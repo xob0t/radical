@@ -56,7 +56,8 @@ class WebBuilderEngineTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _make_synthetic_pack_and_vpk(self, title_id='TEST00001', sfo_title_id=None, build_name='Build 1',
-                                     backend='il2cpp', include_il2cpp_data=None, vpk_backend_override=None):
+                                     backend='il2cpp', include_il2cpp_data=None, vpk_backend_override=None,
+                                     cg=False, cg_in_vpk=True):
         pack_dir = self.tmp / 'pack'
         pack_dir.mkdir(exist_ok=True)
         gp = {
@@ -76,6 +77,13 @@ class WebBuilderEngineTests(unittest.TestCase):
             },
             'assemblies': [{'name': 'Assembly-CSharp'}],
         }
+        if cg:
+            (pack_dir / 'cg').mkdir(exist_ok=True)
+            (pack_dir / 'cg' / 'cg-programs.txt').write_text(
+                'radical-cg-programs 1\nprogram\tGame/A\t0\t-\ta.vert.cg\ta.frag.cg\n', encoding='utf-8')
+            (pack_dir / 'cg' / 'a.vert.cg').write_bytes(b'void main() {}\n')
+            (pack_dir / 'cg' / 'a.frag.cg').write_bytes(b'float4 main() : COLOR { return 1; }\n')
+            gp['vita']['cg_programs'] = 'cg/cg-programs.txt'
         (pack_dir / 'game-pack.json').write_text(json.dumps(gp), encoding='utf-8')
         loaded = pack_mod.load(str(pack_dir))
 
@@ -105,6 +113,7 @@ class WebBuilderEngineTests(unittest.TestCase):
             'backend': backend,
             'pack': {'name': loaded.name, 'digest': loaded.digest},
             'outputs': {'build-info.json': _sha(bi_bytes)},
+            'cg_programs': pack_mod.cg_programs_digest(loaded.vita.cg_programs) if cg else None,
         }
         pkg_rec_bytes = json.dumps(pkg_rec).encode('utf-8')
         (pkg_dir / 'provenance.json').write_bytes(pkg_rec_bytes)
@@ -118,6 +127,9 @@ class WebBuilderEngineTests(unittest.TestCase):
             if want_il2cpp_data:
                 zf.writestr('il2cpp_data/Metadata/global-metadata.dat', b'META')
                 zf.writestr('il2cpp_data/Resources/mscorlib.dll-resources.dat', b'RES')
+            if cg and cg_in_vpk:
+                for n in ('cg-programs.txt', 'a.vert.cg', 'a.frag.cg'):
+                    zf.writestr(f'cg/{n}', (pack_dir / 'cg' / n).read_bytes())
         vpk_sha = _sha(vpk_path.read_bytes())
 
         vpk_rec = {
@@ -215,6 +227,54 @@ class WebBuilderEngineTests(unittest.TestCase):
                 pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',),
                 self.tmp / 'out2', require_current_radical=False,
             )
+
+    def test_export_web_base_carries_cg_programs(self):
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(cg=True)
+        out_base = self.tmp / 'out-cg' / 'base'
+        manifest = export_base.export_web_base(
+            pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',), out_base, require_current_radical=False,
+        )
+        cfg = (out_base / 'radical-game.txt').read_text(encoding='utf-8')
+        self.assertIn('cg_programs app0:/cg/cg-programs.txt\n', cfg)
+        paths = sorted(e['path'] for e in manifest['files'] if e['path'].startswith('cg/'))
+        self.assertEqual(paths, ['cg/a.frag.cg', 'cg/a.vert.cg', 'cg/cg-programs.txt'])
+        self.assertEqual((out_base / 'cg' / 'a.vert.cg').read_bytes(), b'void main() {}\n')
+
+    def test_export_web_base_refuses_vpk_without_cg(self):
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(cg=True, cg_in_vpk=False)
+        with self.assertRaises(export_base.ExportError) as ctx:
+            export_base.export_web_base(
+                pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',), self.tmp / 'out-nocg',
+                require_current_radical=False,
+            )
+        self.assertIn('cg/cg-programs.txt', str(ctx.exception))
+
+    def test_export_web_base_refuses_stale_cg(self):
+        """A .cg file edited after the package stage: the package's fingerprint and the VPK's cg/ are stale."""
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(cg=True)
+        (pack_dir / 'cg' / 'a.frag.cg').write_bytes(b'float4 main() : COLOR { return 0.5; }\n')
+        with self.assertRaises(export_base.ExportError) as ctx:
+            export_base.export_web_base(
+                pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',), self.tmp / 'out-stale',
+                require_current_radical=False,
+            )
+        self.assertIn('other Cg programs', str(ctx.exception))
+
+    def test_export_web_base_refuses_vpk_with_other_cg(self):
+        """The package's fingerprint is current, but the VPK's cg/ is another (a VPK not built from that package)."""
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(cg=True)
+        rec_path = vpk_path.parent / 'provenance.json'
+        with zipfile.ZipFile(vpk_path, 'a') as zf:
+            zf.writestr('cg/extra.cg', b'float4 main() : COLOR { return 0; }\n')
+        rec = json.loads(rec_path.read_text(encoding='utf-8'))
+        rec['outputs']['radical_vita_game.vpk'] = _sha(vpk_path.read_bytes())
+        rec_path.write_text(json.dumps(rec), encoding='utf-8')
+        with self.assertRaises(export_base.ExportError) as ctx:
+            export_base.export_web_base(
+                pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',), self.tmp / 'out-other',
+                require_current_radical=False,
+            )
+        self.assertIn("cg/ is not the pack's Cg programs", str(ctx.exception))
 
     def test_export_web_base_rejects_mismatched_sfo_title_id(self):
         pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(

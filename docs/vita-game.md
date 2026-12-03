@@ -11,7 +11,7 @@ Milestone 4 is T2D on the Vita. [vita-il2cpp.md](vita-il2cpp.md) showed that Uni
 | `tools/recovered/retime.py` | Gives each changed file of a tree sent to green the time of the sync, so Ninja rebuilds it |
 | `tools/recovered/vita_emu.sh` | Runs a game VPK on Vita3K on green under the shared instance lock and the title's lock, and fetches the results and the saves |
 | `tools/recovered/vita_result.py` | Whether a run passed: this run's log, `RESULT exit 0`, every frame |
-| `hosts/vita/game.cmake` | The VPK: the IL2CPP output, libil2cpp, Boehm, the platform layer and the engine |
+| `hosts/vita/game.cmake` | The VPK: the IL2CPP output, libil2cpp, Boehm, the platform layer and the engine, and the game's Cg programs as `app0:cg/` when the pack names them ([vita-shaders.md](vita-shaders.md)) |
 | `hosts/vita/game_main.cpp` | The game host: config, `il2cpp_init`, icall binding, the PC player loop |
 | `hosts/vita/il2cpp_static.cpp` | The IL2CPP API bound at link time, not looked up by name |
 | `runtime/scripting/stubs_arm.{S,cpp}` | ARM icall thunks that carry the icall's index |

@@ -1,0 +1,950 @@
+// Radical's Cg programs for Unity's built-in shaders, compiled to GXP at run time on the Vita (render/program_source.h,
+// docs/vita-shaders.md). A game's own shaders come from its port (load_cg_programs), never from here.
+//
+// Where each program's semantics come from:
+//
+// - Unity's built-in shader source (the "builtin_shaders" download, MIT): Sprites/Default and Sprites/Mask
+//   (DefaultResourcesExtra/Sprites-Default.shader, Sprites-Mask.shader, CGIncludes/UnitySprites.cginc), UI/Default and
+//   UI/DefaultETC1 (DefaultResourcesExtra/UI/UI-Default.shader, UI-DefaultETC1.shader), the Unlit shaders
+//   (DefaultResourcesExtra/Unlit/*.shader), the legacy and mobile particles (DefaultResourcesExtra/Particle Alpha
+//   Blend.shader, Particle Add.shader, Particle Premultiply Blend.shader, Mobile/Particle-Add.shader,
+//   Particle-AlphaBlend.shader), GUI/Text Shader (DefaultResources/Font.shader) and Hidden/Internal-Colored. They are
+//   written again from those programs' behaviour; no line is copied.
+// - TextMeshPro/Sprite: UI/Default's program above, under TMP's name, with the straight alpha its pass's blend wants.
+// - The TextMeshPro SDF shaders: Radical's own, written from the documented behaviour of TMP's atlas, mesh and
+//   material properties (see "TextMeshPro SDF" below). The TMP package's shader code is under the Unity Companion
+//   License, not MIT, and none of it is used.
+//
+// All are standalone Cg with no UnityCG.cginc, in these conventions:
+//
+// - Constants have the names of the game's reflection data, so the renderer's constant buffers reach them by name.
+//   Matrices are declared as four float4 columns (a constant buffer's column_major registers), and the object
+//   transform is written as Unity's FXC output computes it: c0 * x + c1 * y + c2 * z + c3 (render/dxbc_scan.h), so the
+//   batcher's CPU transform matches it.
+// - HAS_<name> is defined for each constant the game's program has. A program reads an optional one only then, and
+//   otherwise uses the property's default from the shader's Properties block.
+// - Keywords are defined as the variant has them (UNITY_UI_CLIP_RECT, UNITY_UI_ALPHACLIP, PIXELSNAP_ON,
+//   ETC1_EXTERNAL_ALPHA, OUTLINE_ON, UNDERLAY_ON, UNDERLAY_INNER, GLOW_ON).
+// - Radical renders in gamma space, so UI/Default's _UIVertexColorAlwaysGammaSpace changes nothing.
+// - Blending, depth and colour masks are the pass's render state, which the renderer applies from the game's own
+//   shader data; a program writes the colour that state expects (premultiplied for Sprites/Default, UI/Default, the
+//   TMP SDF shaders and Particles/Alpha Blended Premultiply; straight for TextMeshPro/Sprite and the others).
+//
+// Not done: fog (the legacy particle and unlit shaders' multi_compile_fog), soft particles (SOFTPARTICLES_ON: no depth
+// texture), instancing (INSTANCING_ON), TMP's BEVEL_ON (drawn without the bevel's lighting), and a linear colour space.
+#include "render/program_source.h"
+
+namespace radical::render {
+
+namespace {
+
+// --- shared pieces -------------------------------------------------------------------------------------------------
+
+// The object transform, as Unity's UnityObjectToClipPos compiles.
+const char* kObjectToClip = R"(
+uniform float4 unity_ObjectToWorld[4];
+uniform float4 unity_MatrixVP[4];
+float4 object_to_clip(float3 p) {
+    float4 w = unity_ObjectToWorld[0] * p.x;
+    w = unity_ObjectToWorld[1] * p.y + w;
+    w = unity_ObjectToWorld[2] * p.z + w;
+    w = w + unity_ObjectToWorld[3];
+    float4 c = unity_MatrixVP[0] * w.x;
+    c = unity_MatrixVP[1] * w.y + c;
+    c = unity_MatrixVP[2] * w.z + c;
+    c = unity_MatrixVP[3] * w.w + c;
+    return c;
+}
+)";
+
+// The size of a screen pixel in clip space over w, per axis, as UI/Default (UI-Default.shader) computes it:
+// w / abs(mul((float2x2)UNITY_MATRIX_P, _ScreenParams.xy)). Without the projection or the screen size (a program that
+// doesn't have them), the Vita's screen in an orthographic projection.
+const char* kPixelSize = R"(
+#ifdef HAS_glstate_matrix_projection
+uniform float4 glstate_matrix_projection[4];
+#endif
+#ifdef HAS__ScreenParams
+uniform float4 _ScreenParams;
+#endif
+float2 clip_pixel_size(float4 clip) {
+#if defined(HAS_glstate_matrix_projection) && defined(HAS__ScreenParams)
+    float2 s = glstate_matrix_projection[0].xy * _ScreenParams.x + glstate_matrix_projection[1].xy * _ScreenParams.y;
+    return clip.w / abs(s);
+#else
+    return clip.w * float2(1.0 / 480.0, 1.0 / 272.0);
+#endif
+}
+)";
+
+// --- Hidden/BlitCopy and the textured unlit shaders ----------------------------------------------------------------
+
+// The position through unity_ObjectToWorld and unity_MatrixVP, the UV passed on (transformed by _MainTex_ST when the
+// program has it). Hidden/BlitCopy's vertex program; its text is kept as it was when T2D's texture pack pinned its
+// digest (t2d-radical tools/atlas-repack/programs.py).
+const char* kTexturedVertex = R"(
+uniform float4 unity_ObjectToWorld[4];
+uniform float4 unity_MatrixVP[4];
+#ifdef HAS__MainTex_ST
+uniform float4 _MainTex_ST;
+#endif
+void main(float3 position : POSITION, float2 texcoord : TEXCOORD0,
+          out float4 o_position : POSITION, out float2 o_texcoord : TEXCOORD0) {
+    float4 w = unity_ObjectToWorld[0] * position.x;
+    w = unity_ObjectToWorld[1] * position.y + w;
+    w = unity_ObjectToWorld[2] * position.z + w;
+    w = w + unity_ObjectToWorld[3];
+    float4 c = unity_MatrixVP[0] * w.x;
+    c = unity_MatrixVP[1] * w.y + c;
+    c = unity_MatrixVP[2] * w.z + c;
+    c = unity_MatrixVP[3] * w.w + c;
+    o_position = c;
+#ifdef HAS__MainTex_ST
+    o_texcoord = texcoord * _MainTex_ST.xy + _MainTex_ST.zw;
+#else
+    o_texcoord = texcoord;
+#endif
+}
+)";
+
+// Hidden/BlitCopy: the texture times _Color when the program has it. Pinned like kTexturedVertex.
+const char* kBlitFragment = R"(
+uniform sampler2D _MainTex;
+#ifdef HAS__Color
+uniform float4 _Color;
+#endif
+float4 main(float2 texcoord : TEXCOORD0) : COLOR {
+#ifdef HAS__Color
+    return tex2D(_MainTex, texcoord) * _Color;
+#else
+    return tex2D(_MainTex, texcoord);
+#endif
+}
+)";
+
+// Unlit/Texture and Unlit/Transparent: the texture.
+const char* kUnlitTextureFragment = R"(
+uniform sampler2D _MainTex;
+float4 main(float2 texcoord : TEXCOORD0) : COLOR {
+    return tex2D(_MainTex, texcoord);
+}
+)";
+
+// Unlit/Transparent Cutout: the texture, discarded below _Cutoff.
+const char* kUnlitCutoutFragment = R"(
+uniform sampler2D _MainTex;
+#ifdef HAS__Cutoff
+uniform float _Cutoff;
+#else
+#define _Cutoff 0.5
+#endif
+float4 main(float2 texcoord : TEXCOORD0) : COLOR {
+    float4 c = tex2D(_MainTex, texcoord);
+    clip(c.a - _Cutoff);
+    return c;
+}
+)";
+
+// Unlit/Color: the position only, and _Color.
+const char* kPositionVertex = R"(
+uniform float4 unity_ObjectToWorld[4];
+uniform float4 unity_MatrixVP[4];
+void main(float3 position : POSITION, out float4 o_position : POSITION) {
+    float4 w = unity_ObjectToWorld[0] * position.x;
+    w = unity_ObjectToWorld[1] * position.y + w;
+    w = unity_ObjectToWorld[2] * position.z + w;
+    w = w + unity_ObjectToWorld[3];
+    float4 c = unity_MatrixVP[0] * w.x;
+    c = unity_MatrixVP[1] * w.y + c;
+    c = unity_MatrixVP[2] * w.z + c;
+    c = unity_MatrixVP[3] * w.w + c;
+    o_position = c;
+}
+)";
+
+const char* kUnlitColorFragment = R"(
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 1.0)
+#endif
+float4 main() : COLOR {
+    return _Color;
+}
+)";
+
+// --- Hidden/Internal-Colored ---------------------------------------------------------------------------------------
+
+// The vertex colour times _Color.
+const char* kColoredVertex = R"(
+uniform float4 unity_ObjectToWorld[4];
+uniform float4 unity_MatrixVP[4];
+#ifdef HAS__Color
+uniform float4 _Color;
+#endif
+void main(float3 position : POSITION, float4 color : COLOR,
+          out float4 o_position : POSITION, out float4 o_color : COLOR0) {
+    float4 w = unity_ObjectToWorld[0] * position.x;
+    w = unity_ObjectToWorld[1] * position.y + w;
+    w = unity_ObjectToWorld[2] * position.z + w;
+    w = w + unity_ObjectToWorld[3];
+    float4 c = unity_MatrixVP[0] * w.x;
+    c = unity_MatrixVP[1] * w.y + c;
+    c = unity_MatrixVP[2] * w.z + c;
+    c = unity_MatrixVP[3] * w.w + c;
+    o_position = c;
+#ifdef HAS__Color
+    o_color = color * _Color;
+#else
+    o_color = color;
+#endif
+}
+)";
+
+const char* kColoredFragment = R"(
+float4 main(float4 color : COLOR0) : COLOR {
+    return color;
+}
+)";
+
+// --- vertex colour and texture: GUI/Text Shader and the legacy particles ---------------------------------------------
+
+// The vertex colour times a tint (TINT: a uniform name or a constant), and the UV through _MainTex_ST.
+const char* kTintedVertexBody = R"(
+#ifdef HAS__MainTex_ST
+uniform float4 _MainTex_ST;
+#endif
+void main(float3 position : POSITION, float4 color : COLOR, float2 texcoord : TEXCOORD0,
+          out float4 o_position : POSITION, out float4 o_color : COLOR0, out float2 o_texcoord : TEXCOORD0) {
+    o_position = object_to_clip(position);
+    o_color = color * TINT;
+#ifdef HAS__MainTex_ST
+    o_texcoord = texcoord * _MainTex_ST.xy + _MainTex_ST.zw;
+#else
+    o_texcoord = texcoord;
+#endif
+}
+)";
+
+const char* kColorTint = R"(
+#ifdef HAS__Color
+uniform float4 _Color;
+#define TINT _Color
+#else
+#define TINT float4(1.0, 1.0, 1.0, 1.0)
+#endif
+)";
+
+const char* kParticleTint = R"(
+#ifdef HAS__TintColor
+uniform float4 _TintColor;
+#define TINT _TintColor
+#else
+#define TINT float4(0.5, 0.5, 0.5, 0.5)
+#endif
+)";
+
+const char* kNoTint = R"(
+#define TINT float4(1.0, 1.0, 1.0, 1.0)
+)";
+
+// GUI/Text Shader: the colour, with the font texture's alpha.
+const char* kGuiTextFragment = R"(
+uniform sampler2D _MainTex;
+float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    float4 c = color;
+    c.a *= tex2D(_MainTex, texcoord).a;
+    return c;
+}
+)";
+
+// Particles/Alpha Blended: twice the tinted colour times the texture, alpha clamped (Unity's fix for HDR targets).
+const char* kParticleAlphaFragment = R"(
+uniform sampler2D _MainTex;
+float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    float4 c = 2.0 * color * tex2D(_MainTex, texcoord);
+    c.a = saturate(c.a);
+    return c;
+}
+)";
+
+// Particles/Additive: the tint applies here, not in the vertex program.
+const char* kParticleAdditiveFragment = R"(
+uniform sampler2D _MainTex;
+#ifdef HAS__TintColor
+uniform float4 _TintColor;
+#else
+#define _TintColor float4(0.5, 0.5, 0.5, 0.5)
+#endif
+float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    float4 c = 2.0 * color * _TintColor * tex2D(_MainTex, texcoord);
+    c.a = saturate(c.a);
+    return c;
+}
+)";
+
+// Mobile/Particles/Additive and Alpha Blended (fixed function: "combine texture * primary"): texture times colour.
+const char* kTextureTimesColorFragment = R"(
+uniform sampler2D _MainTex;
+float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    return tex2D(_MainTex, texcoord) * color;
+}
+)";
+
+// Particles/Alpha Blended Premultiply: colour times texture, premultiplied by the vertex alpha.
+const char* kParticlePremultiplyFragment = R"(
+uniform sampler2D _MainTex;
+float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    return color * tex2D(_MainTex, texcoord) * color.a;
+}
+)";
+
+// --- Sprites/Default -----------------------------------------------------------------------------------------------
+
+// The vertex colour times _Color and _RendererColor, the position flipped by _Flip, snapped to pixels with
+// PIXELSNAP_ON. The UV is passed as it is (Sprites/Default has no _MainTex_ST).
+const char* kSpriteVertexBody = R"(
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 1.0)
+#endif
+#ifdef HAS__RendererColor
+uniform float4 _RendererColor;
+#else
+#define _RendererColor float4(1.0, 1.0, 1.0, 1.0)
+#endif
+#ifdef HAS__Flip
+uniform float2 _Flip;
+#else
+#define _Flip float2(1.0, 1.0)
+#endif
+#if defined(PIXELSNAP_ON) && defined(HAS__ScreenParams)
+uniform float4 _ScreenParams;
+#endif
+void main(float3 position : POSITION, float4 color : COLOR, float2 texcoord : TEXCOORD0,
+          out float4 o_position : POSITION, out float4 o_color : COLOR0, out float2 o_texcoord : TEXCOORD0) {
+    float4 c = object_to_clip(float3(position.xy * _Flip, position.z));
+#if defined(PIXELSNAP_ON) && defined(HAS__ScreenParams)
+    float2 half_size = _ScreenParams.xy * 0.5;
+    c.xy = round(c.xy / c.w * half_size) / half_size * c.w;
+#endif
+    o_position = c;
+    o_color = color * _Color * _RendererColor;
+    o_texcoord = texcoord;
+}
+)";
+
+// The texture (with ETC1_EXTERNAL_ALPHA, its alpha from _AlphaTex) times the colour, premultiplied.
+const char* kSpriteFragment = R"(
+uniform sampler2D _MainTex;
+#ifdef ETC1_EXTERNAL_ALPHA
+uniform sampler2D _AlphaTex;
+#ifdef HAS__EnableExternalAlpha
+uniform float _EnableExternalAlpha;
+#else
+#define _EnableExternalAlpha 0.0
+#endif
+#endif
+float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    float4 t = tex2D(_MainTex, texcoord);
+#ifdef ETC1_EXTERNAL_ALPHA
+    t.a = lerp(t.a, tex2D(_AlphaTex, texcoord).r, _EnableExternalAlpha);
+#endif
+    float4 c = t * color;
+    c.rgb *= c.a;
+    return c;
+}
+)";
+
+// Sprites/Mask: the sprite's texture discarded below _Cutoff, and _Color where it stays (the pass writes the stencil).
+const char* kSpriteMaskFragment = R"(
+uniform sampler2D _MainTex;
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 0.2)
+#endif
+#ifdef HAS__Cutoff
+uniform float _Cutoff;
+#else
+#define _Cutoff 0.0
+#endif
+#ifdef ETC1_EXTERNAL_ALPHA
+uniform sampler2D _AlphaTex;
+#ifdef HAS__EnableExternalAlpha
+uniform float _EnableExternalAlpha;
+#else
+#define _EnableExternalAlpha 0.0
+#endif
+#endif
+float4 main(float4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    float4 t = tex2D(_MainTex, texcoord);
+#ifdef ETC1_EXTERNAL_ALPHA
+    t.a = lerp(t.a, tex2D(_AlphaTex, texcoord).r, _EnableExternalAlpha);
+#endif
+    clip(t.a - _Cutoff);
+    return _Color;
+}
+)";
+
+// --- UI/Default ----------------------------------------------------------------------------------------------------
+
+// The vertex colour times _Color, the UV through _MainTex_ST, and for the clip rect the position's offset from the
+// rect's centre (times two) and the edge's softness in pixels.
+const char* kUiVertexBody = R"(
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 1.0)
+#endif
+#ifdef HAS__MainTex_ST
+uniform float4 _MainTex_ST;
+#endif
+#ifdef HAS__ClipRect
+uniform float4 _ClipRect;
+#else
+#define _ClipRect float4(-32767.0, -32767.0, 32767.0, 32767.0)
+#endif
+#ifdef HAS__UIMaskSoftnessX
+uniform float _UIMaskSoftnessX;
+#else
+#define _UIMaskSoftnessX 0.0
+#endif
+#ifdef HAS__UIMaskSoftnessY
+uniform float _UIMaskSoftnessY;
+#else
+#define _UIMaskSoftnessY 0.0
+#endif
+void main(float3 position : POSITION, float4 color : COLOR, float2 texcoord : TEXCOORD0,
+          out float4 o_position : POSITION, out float4 o_color : COLOR0, out float2 o_texcoord : TEXCOORD0,
+          out float4 o_mask : TEXCOORD1) {
+    float4 c = object_to_clip(position);
+    o_position = c;
+    float2 pixel = clip_pixel_size(c);
+    float4 rect = clamp(_ClipRect, -2e10, 2e10);
+    o_mask = float4(position.xy * 2.0 - rect.xy - rect.zw,
+                    0.25 / (0.25 * float2(_UIMaskSoftnessX, _UIMaskSoftnessY) + abs(pixel)));
+#ifdef HAS__MainTex_ST
+    o_texcoord = texcoord * _MainTex_ST.xy + _MainTex_ST.zw;
+#else
+    o_texcoord = texcoord;
+#endif
+    o_color = color * _Color;
+}
+)";
+
+// The colour (its alpha rounded to 1/255 steps, as Unity's) times the texture plus _TextureSampleAdd, cut by the clip
+// rect with UNITY_UI_CLIP_RECT, discarded when clear with UNITY_UI_ALPHACLIP, premultiplied (UI/Default's pass blends
+// One OneMinusSrcAlpha). With RADICAL_UI_ETC1 (UI/DefaultETC1) the texture's alpha is _AlphaTex's red; with
+// RADICAL_UI_STRAIGHT (TextMeshPro/Sprite, whose pass blends SrcAlpha OneMinusSrcAlpha) the colour stays straight.
+const char* kUiFragment = R"(
+uniform sampler2D _MainTex;
+#ifdef RADICAL_UI_ETC1
+uniform sampler2D _AlphaTex;
+#endif
+#ifdef HAS__TextureSampleAdd
+uniform float4 _TextureSampleAdd;
+#else
+#define _TextureSampleAdd float4(0.0, 0.0, 0.0, 0.0)
+#endif
+#ifdef HAS__ClipRect
+uniform float4 _ClipRect;
+#else
+#define _ClipRect float4(-32767.0, -32767.0, 32767.0, 32767.0)
+#endif
+float4 main(float4 color_in : COLOR0, float2 texcoord : TEXCOORD0, float4 mask : TEXCOORD1) : COLOR {
+    float4 color = color_in;
+    color.a = round(color.a * 255.0) * (1.0 / 255.0);
+#ifdef RADICAL_UI_ETC1
+    color *= float4(tex2D(_MainTex, texcoord).rgb, tex2D(_AlphaTex, texcoord).r) + _TextureSampleAdd;
+#else
+    color *= tex2D(_MainTex, texcoord) + _TextureSampleAdd;
+#endif
+#ifdef UNITY_UI_CLIP_RECT
+    float2 m = saturate((_ClipRect.zw - _ClipRect.xy - abs(mask.xy)) * mask.zw);
+    color.a *= m.x * m.y;
+#endif
+#ifdef UNITY_UI_ALPHACLIP
+    clip(color.a - 0.001);
+#endif
+#ifndef RADICAL_UI_STRAIGHT
+    color.rgb *= color.a;
+#endif
+    return color;
+}
+)";
+
+// --- TextMeshPro SDF -----------------------------------------------------------------------------------------------
+//
+// Radical's own SDF text programs, written from what the TMP shaders are documented to draw rather than from their
+// source (the TMP package's shaders are under the Unity Companion License, not MIT, and none of their code is used).
+// What they rely on:
+//
+// - The atlas (TMP's font asset documentation): a glyph's signed distance field in the alpha channel, 0.5 on the
+//   glyph's outline, rising inward and falling outward linearly. Alpha 0 to 1 spans _GradientScale texels (the
+//   padding the atlas was generated with, plus one), so one unit of alpha is _GradientScale texels: the "distance
+//   unit" below. A program turns it into screen pixels and ramps coverage over one pixel at each edge.
+// - The mesh (Unity 6's com.unity.ugui 2.0, the vertex data a TMP text component writes): TEXCOORD0 is (u, v, 0,
+//   glyph scale), the glyph scale negative for bold glyphs, and TEXCOORD1 the UV of the face and outline textures.
+// - The material properties, as the TMP manual's SDF shader pages describe them. Face: _FaceColor tints the glyph and
+//   the vertex colour tints it again; _FaceDilate (-1 to 1) moves the edge in or out by up to half the distance
+//   range. Outline: a band _OutlineWidth thick (0 to 1, of the distance range) straddling the edge, in _OutlineColor;
+//   _OutlineSoftness blurs the glyph's outer edge. Underlay: a copy of the glyph drawn under it, moved by
+//   _UnderlayOffsetX/Y, grown by _UnderlayDilate and blurred by _UnderlaySoftness (UNDERLAY_ON), or seen through the
+//   face where the moved copy is not (UNDERLAY_INNER). Glow (GLOW_ON): light added around a line _GlowOffset out from
+//   the edge, reaching _GlowInner inward and _GlowOuter outward, its falloff shaped by _GlowPower, its colour and
+//   strength _GlowColor. _ScaleRatioA, B and C are the factors TMP's material editor computes so that the face and
+//   outline (A), the glow (B) and the underlay (C) stay inside the atlas's padding; _WeightNormal and _WeightBold
+//   are the font's dilation for normal and bold glyphs, in quarters of _FaceDilate's unit; _Sharpness sharpens the
+//   edges (the ramp gets 1 + _Sharpness times steeper); _PerspectiveFilter softens text seen at a glancing angle.
+//
+// Every effect is composed in the fragment program, premultiplied (TMP's SDF passes blend One OneMinusSrcAlpha). The
+// vertex program passes the screen pixels per distance unit (the SSD variants work that out per pixel instead, from
+// screen-space derivatives) and the face's dilation. The shapes of the glow's falloff and of a sub-pixel outline's
+// fade are Radical's choice; no pixel of these programs has yet been compared with Unity's.
+
+// The properties the programs read: a uniform when the game's program has the constant, else the property's default
+// (the value a material that doesn't set it draws with).
+const char* kTmpProperties = R"(
+#ifdef HAS__FaceColor
+uniform float4 _FaceColor;
+#else
+#define _FaceColor float4(1.0, 1.0, 1.0, 1.0)
+#endif
+#ifdef HAS__FaceDilate
+uniform float _FaceDilate;
+#else
+#define _FaceDilate 0.0
+#endif
+#ifdef HAS__OutlineColor
+uniform float4 _OutlineColor;
+#else
+#define _OutlineColor float4(0.0, 0.0, 0.0, 1.0)
+#endif
+#ifdef HAS__OutlineWidth
+uniform float _OutlineWidth;
+#else
+#define _OutlineWidth 0.0
+#endif
+#ifdef HAS__OutlineSoftness
+uniform float _OutlineSoftness;
+#else
+#define _OutlineSoftness 0.0
+#endif
+#ifdef HAS__UnderlayColor
+uniform float4 _UnderlayColor;
+#else
+#define _UnderlayColor float4(0.0, 0.0, 0.0, 0.5)
+#endif
+#ifdef HAS__UnderlayOffsetX
+uniform float _UnderlayOffsetX;
+#else
+#define _UnderlayOffsetX 0.0
+#endif
+#ifdef HAS__UnderlayOffsetY
+uniform float _UnderlayOffsetY;
+#else
+#define _UnderlayOffsetY 0.0
+#endif
+#ifdef HAS__UnderlayDilate
+uniform float _UnderlayDilate;
+#else
+#define _UnderlayDilate 0.0
+#endif
+#ifdef HAS__UnderlaySoftness
+uniform float _UnderlaySoftness;
+#else
+#define _UnderlaySoftness 0.0
+#endif
+#ifdef HAS__GlowColor
+uniform float4 _GlowColor;
+#else
+#define _GlowColor float4(0.0, 1.0, 0.0, 0.5)
+#endif
+#ifdef HAS__GlowOffset
+uniform float _GlowOffset;
+#else
+#define _GlowOffset 0.0
+#endif
+#ifdef HAS__GlowInner
+uniform float _GlowInner;
+#else
+#define _GlowInner 0.05
+#endif
+#ifdef HAS__GlowOuter
+uniform float _GlowOuter;
+#else
+#define _GlowOuter 0.05
+#endif
+#ifdef HAS__GlowPower
+uniform float _GlowPower;
+#else
+#define _GlowPower 0.75
+#endif
+#ifdef HAS__WeightNormal
+uniform float _WeightNormal;
+#else
+#define _WeightNormal 0.0
+#endif
+#ifdef HAS__WeightBold
+uniform float _WeightBold;
+#else
+#define _WeightBold 0.5
+#endif
+#ifdef HAS__ScaleRatioA
+uniform float _ScaleRatioA;
+#else
+#define _ScaleRatioA 1.0
+#endif
+#ifdef HAS__ScaleRatioB
+uniform float _ScaleRatioB;
+#else
+#define _ScaleRatioB 1.0
+#endif
+#ifdef HAS__ScaleRatioC
+uniform float _ScaleRatioC;
+#else
+#define _ScaleRatioC 1.0
+#endif
+#ifdef HAS__TextureWidth
+uniform float _TextureWidth;
+#else
+#define _TextureWidth 512.0
+#endif
+#ifdef HAS__TextureHeight
+uniform float _TextureHeight;
+#else
+#define _TextureHeight 512.0
+#endif
+#ifdef HAS__GradientScale
+uniform float _GradientScale;
+#else
+#define _GradientScale 5.0
+#endif
+#ifdef HAS__ScaleX
+uniform float _ScaleX;
+#else
+#define _ScaleX 1.0
+#endif
+#ifdef HAS__ScaleY
+uniform float _ScaleY;
+#else
+#define _ScaleY 1.0
+#endif
+#ifdef HAS__PerspectiveFilter
+uniform float _PerspectiveFilter;
+#else
+#define _PerspectiveFilter 0.875
+#endif
+#ifdef HAS__Sharpness
+uniform float _Sharpness;
+#else
+#define _Sharpness 0.0
+#endif
+#ifdef HAS__VertexOffsetX
+uniform float _VertexOffsetX;
+#else
+#define _VertexOffsetX 0.0
+#endif
+#ifdef HAS__VertexOffsetY
+uniform float _VertexOffsetY;
+#else
+#define _VertexOffsetY 0.0
+#endif
+#ifdef HAS__ClipRect
+uniform float4 _ClipRect;
+#else
+#define _ClipRect float4(-32767.0, -32767.0, 32767.0, 32767.0)
+#endif
+#ifdef HAS__MaskSoftnessX
+uniform float _MaskSoftnessX;
+#else
+#define _MaskSoftnessX 0.0
+#endif
+#ifdef HAS__MaskSoftnessY
+uniform float _MaskSoftnessY;
+#else
+#define _MaskSoftnessY 0.0
+#endif
+#ifdef HAS__UIMaskSoftnessX
+uniform float _UIMaskSoftnessX;
+#else
+#define _UIMaskSoftnessX 0.0
+#endif
+#ifdef HAS__UIMaskSoftnessY
+uniform float _UIMaskSoftnessY;
+#else
+#define _UIMaskSoftnessY 0.0
+#endif
+#ifdef HAS__FaceUVSpeedX
+uniform float _FaceUVSpeedX;
+#else
+#define _FaceUVSpeedX 0.0
+#endif
+#ifdef HAS__FaceUVSpeedY
+uniform float _FaceUVSpeedY;
+#else
+#define _FaceUVSpeedY 0.0
+#endif
+#ifdef HAS__OutlineUVSpeedX
+uniform float _OutlineUVSpeedX;
+#else
+#define _OutlineUVSpeedX 0.0
+#endif
+#ifdef HAS__OutlineUVSpeedY
+uniform float _OutlineUVSpeedY;
+#else
+#define _OutlineUVSpeedY 0.0
+#endif
+#ifdef HAS__FaceTex_ST
+uniform float4 _FaceTex_ST;
+#else
+#define _FaceTex_ST float4(1.0, 1.0, 0.0, 0.0)
+#endif
+#ifdef HAS__OutlineTex_ST
+uniform float4 _OutlineTex_ST;
+#else
+#define _OutlineTex_ST float4(1.0, 1.0, 0.0, 0.0)
+#endif
+#ifdef HAS__Time
+uniform float4 _Time;
+#else
+#define _Time float4(0.0, 0.0, 0.0, 0.0)
+#endif
+)";
+
+// The vertex program of all four TMP SDF shaders. RADICAL_TMP_TEXTURED (TextMeshPro/Distance Field and its SSD
+// variant) adds the face and outline textures' UV.
+const char* kTmpVertexBody = R"(
+#ifdef HAS_unity_WorldToObject
+uniform float4 unity_WorldToObject[4];
+#endif
+#ifdef HAS__WorldSpaceCameraPos
+uniform float3 _WorldSpaceCameraPos;
+#endif
+
+// Screen pixels per distance unit at this vertex: the atlas texels per object unit (the glyph scale, the mesh's) over
+// the object units one screen pixel covers (clip_pixel_size, through _ScaleX/Y), times _GradientScale texels per unit
+// and the sharpness. Under a perspective projection it drops toward (1 - _PerspectiveFilter) of that as the text
+// turns edge-on to the camera, so the edges of slanted text soften instead of aliasing.
+float pixels_per_unit(float4 clip_pos, float3 vert, float3 normal, float glyph_scale) {
+    float2 pixel = clip_pixel_size(clip_pos) / float2(_ScaleX, _ScaleY);
+    float ppu = abs(glyph_scale) * _GradientScale * (1.0 + _Sharpness) / length(pixel);
+#if defined(HAS_glstate_matrix_projection) && defined(HAS_unity_WorldToObject) && defined(HAS__WorldSpaceCameraPos)
+    if (glstate_matrix_projection[3].w == 0.0) {
+        float3 world_normal = float3(dot(normal, unity_WorldToObject[0].xyz), dot(normal, unity_WorldToObject[1].xyz),
+                                     dot(normal, unity_WorldToObject[2].xyz));
+        float4 world = unity_ObjectToWorld[0] * vert.x + unity_ObjectToWorld[1] * vert.y +
+                       unity_ObjectToWorld[2] * vert.z + unity_ObjectToWorld[3];
+        float facing = abs(dot(normalize(world_normal), normalize(_WorldSpaceCameraPos - world.xyz)));
+        ppu *= lerp(1.0 - _PerspectiveFilter, 1.0, facing);
+    }
+#endif
+    return ppu;
+}
+
+// How far the face's edge moves outward, in distance units: _FaceDilate plus the font's weight for this glyph (bold
+// glyphs have a negative glyph scale), within the ratio that keeps it inside the padding. Dilation 1 is half the range.
+float face_dilation(float glyph_scale) {
+    float weight = glyph_scale < 0.0 ? _WeightBold : _WeightNormal;
+    return (_FaceDilate + weight * 0.25) * _ScaleRatioA * 0.5;
+}
+
+void main(float3 position : POSITION, float3 normal : NORMAL, float4 color : COLOR, float4 texcoord0 : TEXCOORD0
+#ifdef RADICAL_TMP_TEXTURED
+          , float2 texcoord1 : TEXCOORD1
+#endif
+          , out float4 o_position : POSITION, out float4 o_color : COLOR0, out float4 o_uv : TEXCOORD0,
+          out float2 o_sdf : TEXCOORD1, out float4 o_mask : TEXCOORD2
+#ifdef RADICAL_TMP_TEXTURED
+          , out float4 o_textures : TEXCOORD3
+#endif
+          ) {
+    float3 vert = float3(position.xy + float2(_VertexOffsetX, _VertexOffsetY), position.z);
+    float4 clip_pos = object_to_clip(vert);
+    o_position = clip_pos;
+    o_color = color;
+    // The underlay samples the atlas where the glyph would be without the offset: against it, by the offset in
+    // distance units (_GradientScale texels each) over the atlas's size in texels.
+    float2 underlay_shift = -float2(_UnderlayOffsetX / _TextureWidth, _UnderlayOffsetY / _TextureHeight) *
+                            (_ScaleRatioC * _GradientScale);
+    o_uv = float4(texcoord0.xy, texcoord0.xy + underlay_shift);
+#ifdef RADICAL_TMP_SSD
+    o_sdf = float2(0.0, face_dilation(texcoord0.w));
+#else
+    o_sdf = float2(pixels_per_unit(clip_pos, vert, normal, texcoord0.w), face_dilation(texcoord0.w));
+#endif
+    // The clip rect, as UI/Default's: the offset from the rect's centre (times two), and how sharply coverage falls
+    // off past the edge, one pixel plus the material's softness (TMP's own and the RectMask2D's added).
+    float4 rect = clamp(_ClipRect, -2e10, 2e10);
+    float2 softness = float2(_UIMaskSoftnessX + _MaskSoftnessX, _UIMaskSoftnessY + _MaskSoftnessY);
+    o_mask = float4(vert.xy * 2.0 - rect.xy - rect.zw, 0.25 / (0.25 * softness + abs(clip_pixel_size(clip_pos))));
+#ifdef RADICAL_TMP_TEXTURED
+    o_textures = float4(texcoord1 * _FaceTex_ST.xy + _FaceTex_ST.zw, texcoord1 * _OutlineTex_ST.xy + _OutlineTex_ST.zw);
+#endif
+}
+)";
+
+// The fragment program of all four. Without RADICAL_TMP_TEXTURED (the Mobile shaders) there are no face and outline
+// textures and no glow, and the outline is drawn only with OUTLINE_ON.
+const char* kTmpFragmentBody = R"(
+uniform sampler2D _MainTex;
+#ifdef RADICAL_TMP_TEXTURED
+uniform sampler2D _FaceTex;
+uniform sampler2D _OutlineTex;
+#endif
+
+// The share of a pixel inside an edge whose centre is `depth` screen pixels inside it: a ramp one pixel wide, and
+// `blur` pixels wider, centred on the edge.
+float coverage(float depth, float blur) {
+    return saturate(depth / (1.0 + blur) + 0.5);
+}
+
+#ifdef RADICAL_TMP_SSD
+// Screen pixels per distance unit from the screen-space derivatives of the atlas's V: the texels of the atlas one
+// screen pixel spans are |dV/dx| + |dV/dy| times _TextureHeight.
+float ssd_pixels_per_unit(float2 uv) {
+    float texels = (abs(ddx(uv.y)) + abs(ddy(uv.y))) * _TextureHeight;
+    return _GradientScale * (1.0 + _Sharpness) / max(texels, 1e-6);
+}
+#endif
+
+float4 main(float4 color : COLOR0, float4 uv : TEXCOORD0, float2 sdf : TEXCOORD1, float4 mask : TEXCOORD2
+#ifdef RADICAL_TMP_TEXTURED
+            , float4 textures : TEXCOORD3
+#endif
+            ) : COLOR {
+#ifdef RADICAL_TMP_SSD
+    float ppu = ssd_pixels_per_unit(uv.xy);
+#else
+    float ppu = sdf.x;
+#endif
+    // The face's edge as an atlas alpha, and this pixel's depth inside it in screen pixels.
+    float face_edge = 0.5 - sdf.y;
+    float depth = (tex2D(_MainTex, uv.xy).a - face_edge) * ppu;
+
+    // The layers' colours, premultiplied. The vertex colour tints the face; its alpha fades all of the text, last.
+    float4 face = _FaceColor;
+    face.rgb *= color.rgb;
+    float4 rim = _OutlineColor;
+#ifdef RADICAL_TMP_TEXTURED
+    face *= tex2D(_FaceTex, textures.xy + float2(_FaceUVSpeedX, _FaceUVSpeedY) * _Time.y);
+    rim *= tex2D(_OutlineTex, textures.zw + float2(_OutlineUVSpeedX, _OutlineUVSpeedY) * _Time.y);
+#endif
+    face.rgb *= face.a;
+    rim.rgb *= rim.a;
+
+    // Face and outline: the outline's band, in pixels, straddles the face's edge. A band under a pixel wide shows as
+    // much of its colour as it covers. The glyph's outer edge (the band's, or the face's without one) is blurred by
+    // the softness.
+#if defined(RADICAL_TMP_TEXTURED) || defined(OUTLINE_ON)
+    float band = _OutlineWidth * _ScaleRatioA * ppu;
+#else
+    float band = 0.0;
+#endif
+    float4 c = lerp(lerp(face, rim, saturate(band)), face, coverage(depth - band * 0.5, 0.0));
+    c *= coverage(depth + band * 0.5, _OutlineSoftness * _ScaleRatioA * ppu);
+
+#if defined(UNDERLAY_ON) || defined(UNDERLAY_INNER)
+    // The underlay: the moved copy's edge is the face's, grown by _UnderlayDilate; it goes under what is drawn so far.
+    float4 under = float4(_UnderlayColor.rgb * _UnderlayColor.a, _UnderlayColor.a);
+    float under_edge = face_edge - _UnderlayDilate * _ScaleRatioC * 0.5;
+    float under_depth = (tex2D(_MainTex, uv.zw).a - under_edge) * ppu;
+    float under_cover = coverage(under_depth, _UnderlaySoftness * _ScaleRatioC * ppu);
+#ifdef UNDERLAY_ON
+    c += under * under_cover * (1.0 - c.a);
+#else
+    c += under * (1.0 - under_cover) * coverage(depth, 0.0) * (1.0 - c.a);
+#endif
+#endif
+
+#if defined(RADICAL_TMP_TEXTURED) && defined(GLOW_ON)
+    // The glow: added light, strongest on its line and gone at _GlowInner inside it and _GlowOuter outside it (the
+    // outer reach and the offset within the ratio that keeps them inside the padding), with a falloff of
+    // 1 - t^_GlowPower over the reach. A reach under a pixel shows as much as it covers.
+    float glow_depth = depth + _GlowOffset * _ScaleRatioB * 0.5 * ppu;
+    float reach = (glow_depth > 0.0 ? _GlowInner : _GlowOuter * _ScaleRatioB) * 0.5 * ppu;
+    float t = saturate(abs(glow_depth) / max(reach, 1.0));
+    float glow = (1.0 - pow(max(t, 1e-4), _GlowPower)) * saturate(reach) * _GlowColor.a;
+    c.rgb += _GlowColor.rgb * glow;
+#endif
+
+#ifdef UNITY_UI_CLIP_RECT
+    float2 m = saturate((_ClipRect.zw - _ClipRect.xy - abs(mask.xy)) * mask.zw);
+    c *= m.x * m.y;
+#endif
+    c *= color.a;
+#ifdef UNITY_UI_ALPHACLIP
+    clip(c.a - 0.001);
+#endif
+    return c;
+}
+)";
+
+std::string cat(std::initializer_list<const char*> parts) {
+    std::string s;
+    for (const char* p : parts) s += p;
+    return s;
+}
+
+// The SSD variants (screen-space derivatives), and the textured TMP shaders (not the Mobile ones).
+const std::string kSsd = "\n#define RADICAL_TMP_SSD 1\n";
+const std::string kTextured = "\n#define RADICAL_TMP_TEXTURED 1\n";
+
+CgProgram builtin(const char* shader, std::string vertex, std::string fragment) {
+    CgProgram p;
+    p.shader = shader;
+    p.vertex = std::move(vertex);
+    p.fragment = std::move(fragment);
+    return p;
+}
+
+}  // namespace
+
+const std::vector<CgProgram>& builtin_cg_programs() {
+    static const std::vector<CgProgram> programs = [] {
+        std::vector<CgProgram> v;
+        v.push_back(builtin("Hidden/BlitCopy", kTexturedVertex, kBlitFragment));
+        v.push_back(builtin("Hidden/Internal-Colored", kColoredVertex, kColoredFragment));
+
+        const std::string sprite_vs = cat({kObjectToClip, kSpriteVertexBody});
+        v.push_back(builtin("Sprites/Default", sprite_vs, kSpriteFragment));
+        v.push_back(builtin("Sprites/Mask", sprite_vs, kSpriteMaskFragment));
+
+        const std::string ui_vs = cat({kObjectToClip, kPixelSize, kUiVertexBody});
+        v.push_back(builtin("UI/Default", ui_vs, kUiFragment));
+        v.push_back(builtin("UI/DefaultETC1", ui_vs, std::string("\n#define RADICAL_UI_ETC1 1\n") + kUiFragment));
+        // TMP's sprite shader (inline sprites in text) draws as UI/Default does, but its pass blends SrcAlpha
+        // OneMinusSrcAlpha (the game's shader data), so its colour is not premultiplied.
+        v.push_back(builtin("TextMeshPro/Sprite", ui_vs, std::string("\n#define RADICAL_UI_STRAIGHT 1\n") + kUiFragment));
+
+        const std::string tmp_vs = cat({kObjectToClip, kPixelSize, kTmpProperties, kTmpVertexBody});
+        const std::string tmp_fs = cat({kTmpProperties, kTmpFragmentBody});
+        v.push_back(builtin("TextMeshPro/Mobile/Distance Field", tmp_vs, tmp_fs));
+        v.push_back(builtin("TextMeshPro/Mobile/Distance Field SSD", kSsd + tmp_vs, kSsd + tmp_fs));
+        v.push_back(builtin("TextMeshPro/Distance Field", kTextured + tmp_vs, kTextured + tmp_fs));
+        v.push_back(builtin("TextMeshPro/Distance Field SSD", kSsd + (kTextured + tmp_vs), kSsd + (kTextured + tmp_fs)));
+
+        const std::string particle_tinted_vs = cat({kObjectToClip, kParticleTint, kTintedVertexBody});
+        const std::string untinted_vs = cat({kObjectToClip, kNoTint, kTintedVertexBody});
+        for (const char* prefix : {"Legacy Shaders/", ""}) {
+            const std::string p = prefix;
+            v.push_back(builtin((p + "Particles/Alpha Blended").c_str(), particle_tinted_vs, kParticleAlphaFragment));
+            v.push_back(builtin((p + "Particles/Additive").c_str(), untinted_vs, kParticleAdditiveFragment));
+            v.push_back(builtin((p + "Particles/Alpha Blended Premultiply").c_str(), untinted_vs, kParticlePremultiplyFragment));
+        }
+
+        v.push_back(builtin("Mobile/Particles/Additive", untinted_vs, kTextureTimesColorFragment));
+        v.push_back(builtin("Mobile/Particles/Alpha Blended", untinted_vs, kTextureTimesColorFragment));
+        v.push_back(builtin("GUI/Text Shader", cat({kObjectToClip, kColorTint, kTintedVertexBody}), kGuiTextFragment));
+        v.push_back(builtin("Unlit/Texture", kTexturedVertex, kUnlitTextureFragment));
+        v.push_back(builtin("Unlit/Transparent", kTexturedVertex, kUnlitTextureFragment));
+        v.push_back(builtin("Unlit/Transparent Cutout", kTexturedVertex, kUnlitCutoutFragment));
+        v.push_back(builtin("Unlit/Color", kPositionVertex, kUnlitColorFragment));
+        return v;
+    }();
+    return programs;
+}
+
+}  // namespace radical::render

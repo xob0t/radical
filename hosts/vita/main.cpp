@@ -3,9 +3,14 @@
 // No managed code runs here: the probes drive the engine's own C++ API, as the game's icalls
 // would. They read T2D's data with our loader from ux0 and check, in order:
 //
+//   builtin-cg  every one of Radical's built-in Cg programs (render/builtin_cg.cpp) compiled to GXP by
+//             SceShaccCg, both stages, under every keyword it reads (alone, and all together) with and
+//             without the HAS_ constants it reads, and checked as GXP (docs/vita-shaders.md)
 //   load      the asset database on the game's _Data folder (globalgamemanagers and its files)
 //   shaders   Unlit/NormalShader, ColorTransformShader, CRTShader and Hidden/BlitCopy, each pass
-//             compiled from its Cg port to GXP (SceShaccCg) and bound by the game's reflection
+//             compiled from its Cg program to GXP (SceShaccCg) and bound by the game's reflection. The
+//             game's programs come from its port: tools/vita-engine/build.sh --cg <folder> packs its
+//             cg-programs.txt and Cg files into the VPK as app0:cg/, which the probes load first
 //   texture-pack  texture substitution (render/texture_pack.h) on GXM: the synthetic cases
 //             (player/probe_texture_pack.cpp), among them A, B, A, B in one scene under a one-page
 //             budget; then, when tools/texture-pack/stage.sh staged a game's pack (and so asked for
@@ -30,6 +35,7 @@
 //
 // Output: ux0:data/radical-engine/log.txt and PNGs of read-back frames in the same folder.
 // Exits when done (the emulator's quit path, see the vita3k-debug skill, may crash after that).
+#include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
@@ -60,6 +66,7 @@
 #include "render/image.h"
 #include "render/material.h"
 #include "render/objects.h"
+#include "render/program_source.h"
 #include "render/renderer.h"
 
 using namespace radical;
@@ -87,6 +94,7 @@ namespace {
 
 const char* const kData = "ux0:radical-data/t2d/Data";
 const char* const kSchemas = "ux0:radical-data/typetrees";
+const char* const kCgPrograms = "app0:cg/cg-programs.txt";  // tools/vita-engine/build.sh --cg
 const std::string kOut = "ux0:data/radical-engine";
 const std::string kTexturePack = "ux0:radical-data/texture-pack";  // tools/texture-pack/stage.sh
 const std::string kTexturePackRequest = "ux0:radical-data/texture-pack.request";  // shared staged manifest request
@@ -442,6 +450,93 @@ void probe_shader_cache(gfx::Device* dev) {
     check(bad.empty(), "GXP cache: truncated and corrupt entries compiled again, bad GXP refused" + list);
 }
 
+// The names a Cg source tests with #ifdef, #ifndef and defined(): its keywords and its HAS_ constants. RADICAL_ names
+// are the source's own switches (builtin_cg.cpp), never a variant's.
+void cg_switches(const std::string& src, std::vector<std::string>& keywords, std::vector<std::string>& has) {
+    auto ident = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; };
+    for (const char* lead : {"#ifdef ", "#ifndef ", "defined("}) {
+        const size_t n = std::strlen(lead);
+        for (size_t at = src.find(lead); at != std::string::npos; at = src.find(lead, at + n)) {
+            size_t b = at + n, e = b;
+            while (e < src.size() && ident(src[e])) e++;
+            const std::string name = src.substr(b, e - b);
+            if (name.empty() || name.compare(0, 8, "RADICAL_") == 0) continue;
+            std::vector<std::string>& list = name.compare(0, 4, "HAS_") == 0 ? has : keywords;
+            if (std::find(list.begin(), list.end(), name) == list.end()) list.push_back(name);
+        }
+    }
+}
+
+// Every built-in Cg program, both stages, compiled by the console's compiler under: no keywords, each keyword alone,
+// and all of them (UNDERLAY_ON and UNDERLAY_INNER, which exclude each other in Unity, in two sets), each with none and
+// with all of the HAS_ constants it reads. Each result must pass the GXP check and register with the device.
+void probe_builtin_cg(gfx::Device* dev) {
+    int compiled = 0;
+    double seconds = 0;
+    std::vector<std::string> bad;
+    for (const CgProgram& p : builtin_cg_programs()) {
+        for (int stage = 0; stage < 2; stage++) {
+            const std::string& src = stage == 0 ? p.vertex : p.fragment;
+            const gfx::Stage st = stage == 0 ? gfx::Stage::Vertex : gfx::Stage::Fragment;
+            std::vector<std::string> keywords, has;
+            cg_switches(p.vertex + p.fragment, keywords, has);  // a keyword either stage reads is the variant's
+            std::vector<std::string> stage_kw, stage_has;
+            cg_switches(src, stage_kw, stage_has);
+            std::vector<std::vector<std::string>> sets = {{}};
+            for (const std::string& k : keywords) sets.push_back({k});
+            std::vector<std::string> all_on, all_inner;
+            for (const std::string& k : keywords) {
+                if (k != "UNDERLAY_INNER") all_on.push_back(k);
+                if (k != "UNDERLAY_ON") all_inner.push_back(k);
+            }
+            if (all_on.size() > 1) sets.push_back(all_on);
+            if (all_inner.size() > 1 && all_inner != all_on) sets.push_back(all_inner);
+            for (const std::vector<std::string>& set : sets)
+                for (int with_has = 0; with_has < 2; with_has++) {
+                    std::vector<std::string> defines = set;
+                    if (with_has) defines.insert(defines.end(), stage_has.begin(), stage_has.end());
+                    gfx::gxm::CompileResult r;
+                    std::string what = p.shader + (stage == 0 ? " vertex" : " fragment");
+                    for (const std::string& d : set) what += " " + d;
+                    what += with_has ? " (+HAS_)" : "";
+                    if (!gfx::gxm::compile(st, src, defines, r)) {
+                        bad.push_back(what + ": " + r.log);
+                        continue;
+                    }
+                    std::string why;
+                    if (!gfx::gxm::validate_gxp(r.gxp.data(), r.gxp.size(), &why)) {
+                        bad.push_back(what + ": bad GXP: " + why);
+                        continue;
+                    }
+                    if (!dev->create_program(st, r.gxp.data(), r.gxp.size())) {
+                        bad.push_back(what + ": the device refused it");
+                        continue;
+                    }
+                    compiled++;
+                    seconds += r.seconds;
+                    if (!r.log.empty()) RLOG("probe", "builtin-cg %s: compiler: %s", what.c_str(), r.log.c_str());
+                }
+        }
+    }
+    for (const std::string& b : bad) RERROR("probe", "builtin-cg %s", b.c_str());
+    check(bad.empty() && compiled > 0, "builtin-cg: " + std::to_string(compiled) + " programs of " +
+                                           std::to_string(builtin_cg_programs().size()) + " built-in shaders compiled (" +
+                                           std::to_string(int(seconds * 1000)) + " ms), " + std::to_string(bad.size()) +
+                                           " failed");
+}
+
+// The game's Cg programs, if the VPK carries them (tools/vita-engine/build.sh --cg).
+void load_game_cg() {
+    SceIoStat st;
+    if (sceIoGetstat(kCgPrograms, &st) < 0) {
+        RLOG("probe", "no %s: only the built-in Cg programs (the game's shaders draw nothing)", kCgPrograms);
+        return;
+    }
+    std::string why;
+    const bool loaded = load_cg_programs(kCgPrograms, why);
+    check(loaded, std::string("the game's Cg programs from ") + kCgPrograms + (why.empty() ? "" : ": " + why));
+}
+
 // A 32-bit line strip whose indices are 65536 and 65537: a horizontal line through the middle
 // of a 64x64 target. Cut to 16 bits they would be 0 and 1, a vertical line.
 void probe_line_strip32(gfx::Device* dev) {
@@ -720,6 +815,8 @@ int main() {
     log_memory("device");
     probe_shader_cache(dev);
     probe_line_strip32(dev);
+    probe_builtin_cg(dev);
+    load_game_cg();
 
     // --- load ---
     t0 = platform::now();

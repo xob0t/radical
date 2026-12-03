@@ -1,0 +1,268 @@
+// Unit tests of the Vita's Cg program registry (render/program_source.h, docs/vita-shaders.md): a port's manifest
+// parsed and refused as documented, the choice of program for a variant (the game's over the built-ins, the most
+// keywords), the built-ins' shape, and the sources whose digests ports have pinned.
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "core/sha256.h"
+#include "render/program_source.h"
+
+using namespace radical;
+using namespace radical::render;
+
+namespace {
+
+int g_failed = 0, g_passed = 0;
+
+void expect(bool ok, const std::string& what) {
+    if (ok) {
+        g_passed++;
+    } else {
+        g_failed++;
+        std::printf("FAILED: %s\n", what.c_str());
+    }
+}
+
+std::map<std::string, std::string> g_files;
+
+bool read_map(void*, const std::string& name, std::string& out) {
+    auto it = g_files.find(name);
+    if (it == g_files.end()) return false;
+    out = it->second;
+    return true;
+}
+
+bool parse(const std::string& text, std::vector<CgProgram>& out, std::string& error) {
+    return parse_cg_programs(text, read_map, nullptr, out, error);
+}
+
+std::string hex_sha256(const std::string& s) {
+    uint8_t d[32];
+    sha256(s.data(), s.size(), d);
+    static const char* digits = "0123456789abcdef";
+    std::string h;
+    for (uint8_t b : d) h += std::string(1, digits[b >> 4]) + digits[b & 15];
+    return h;
+}
+
+const std::string kHeader = "radical-cg-programs 1\n";
+
+}  // namespace
+
+int main() {
+    g_files = {{"a.vert.cg", "\nvoid main() {}\n"}, {"a.frag.cg", "float4 main() : COLOR { return 1; }\r\n"},
+               {"sub/b.frag.cg", "float4 main() : COLOR { return 0; }\n"}, {"empty.cg", " \n\t\n"},
+               {"nul.cg", std::string("x\0y", 3)}};
+
+    // --- parsing ---
+    std::vector<CgProgram> p;
+    std::string why;
+    expect(parse("# comment\n\n" + kHeader + "program\tGame/A\t0\t-\ta.vert.cg\ta.frag.cg\n"
+                 "program\tGame/A\t1\tK1 K2\ta.vert.cg\tsub/b.frag.cg\n", p, why) && p.size() == 2,
+           "a manifest with two programs parses: " + why);
+    if (p.size() == 2) {
+        expect(p[0].shader == "Game/A" && p[0].pass == 0 && p[0].keywords.empty() && p[0].game, "first program's fields");
+        expect(p[0].vertex == "\nvoid main() {}\n", "a file's bytes are the source, leading newline kept");
+        expect(p[0].fragment == "float4 main() : COLOR { return 1; }\n", "CRLF becomes LF");
+        expect(p[1].pass == 1 && p[1].keywords == std::vector<std::string>({"K1", "K2"}), "keywords and pass");
+    }
+    expect(parse("radical-cg-programs 1\r\nprogram\tX\t0\t-\ta.vert.cg\ta.frag.cg\r\n", p, why) && p.size() == 1,
+           "a CRLF manifest parses");
+    expect(parse(kHeader, p, why) && p.empty(), "a manifest with no programs parses");
+
+    struct Bad {
+        std::string text, what;
+    };
+    const std::vector<Bad> bad = {
+        {"", "no header"},
+        {"radical-cg-programs 2\n", "another format"},
+        {"program\tX\t0\t-\ta.vert.cg\ta.frag.cg\n", "a program before the header"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\n", "five fields"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\textra\n", "seven fields"},
+        {kHeader + "programs\tX\t0\t-\ta.vert.cg\ta.frag.cg\n", "not 'program'"},
+        {kHeader + "program\t\t0\t-\ta.vert.cg\ta.frag.cg\n", "an empty shader name"},
+        {kHeader + "program\t X\t0\t-\ta.vert.cg\ta.frag.cg\n", "a shader name with a leading space"},
+        {kHeader + "program\tX\t256\t-\ta.vert.cg\ta.frag.cg\n", "pass 256"},
+        {kHeader + "program\tX\t01\t-\ta.vert.cg\ta.frag.cg\n", "pass with a leading zero"},
+        {kHeader + "program\tX\t-1\t-\ta.vert.cg\ta.frag.cg\n", "a negative pass"},
+        {kHeader + "program\tX\t0\t\ta.vert.cg\ta.frag.cg\n", "an empty keyword list"},
+        {kHeader + "program\tX\t0\tA  B\ta.vert.cg\ta.frag.cg\n", "two spaces between keywords"},
+        {kHeader + "program\tX\t0\tA-B\ta.vert.cg\ta.frag.cg\n", "a keyword with '-'"},
+        {kHeader + "program\tX\t0\tA A\ta.vert.cg\ta.frag.cg\n", "a keyword twice"},
+        {kHeader + "program\tX\t0\t-\t../a.vert.cg\ta.frag.cg\n", "a file outside the folder"},
+        {kHeader + "program\tX\t0\t-\t/a.vert.cg\ta.frag.cg\n", "an absolute file"},
+        {kHeader + "program\tX\t0\t-\tux0:a.vert.cg\ta.frag.cg\n", "a device path"},
+        {kHeader + "program\tX\t0\t-\tsub\\b.frag.cg\ta.frag.cg\n", "a backslash"},
+        {kHeader + "program\tX\t0\t-\tmissing.cg\ta.frag.cg\n", "a missing file"},
+        {kHeader + "program\tX\t0\t-\tempty.cg\ta.frag.cg\n", "an empty file"},
+        {kHeader + "program\tX\t0\t-\tnul.cg\ta.frag.cg\n", "a file with a NUL"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\nprogram\tX\t0\t-\ta.vert.cg\tsub/b.frag.cg\n",
+         "two programs for one variant set"},
+        {kHeader + "program\tX\t0\tB A\ta.vert.cg\ta.frag.cg\nprogram\tX\t0\tA B\ta.vert.cg\ta.frag.cg\n",
+         "the same keywords in another order"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\x01\n", "a control character"},
+    };
+    for (const Bad& b : bad) {
+        why.clear();
+        expect(!parse(b.text, p, why) && !why.empty() && p.empty(), "refused: " + b.what);
+    }
+
+    // --- choosing a program ---
+    clear_game_cg_programs();
+    const CgProgram* blit = find_cg_program("Hidden/BlitCopy", 0, {});
+    expect(blit && !blit->game, "Hidden/BlitCopy is built in");
+    expect(!find_cg_program("Hidden/BlitCopy", 1, {}), "no program for a pass that has none");
+    expect(!find_cg_program("Unlit/NormalShader", 0, {}), "no game's program is built in (T2D's are its port's)");
+    expect(find_cg_program("UI/Default", 0, {"UNITY_UI_CLIP_RECT", "UNITY_UI_ALPHACLIP"}) != nullptr,
+           "a built-in program without keywords takes every variant");
+
+    g_files["blit.frag.cg"] = "float4 main() : COLOR { return 0.5; }\n";
+    std::vector<CgProgram> game;
+    expect(parse(kHeader + "program\tHidden/BlitCopy\t0\t-\ta.vert.cg\tblit.frag.cg\n"
+                 "program\tGame/S\t0\t-\ta.vert.cg\ta.frag.cg\n"
+                 "program\tGame/S\t0\tFAST\ta.vert.cg\tsub/b.frag.cg\n"
+                 "program\tGame/S\t0\tFAST HQ\ta.vert.cg\tblit.frag.cg\n", game, why),
+           "the game's manifest parses: " + why);
+    {
+        // load_cg_programs: the manifest and its files written to a folder of the working directory.
+        const std::string dir = "cg_programs_test";
+        std::FILE* f;
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::map<std::string, std::string> files = {
+            {"cg-programs.txt", kHeader + "program\tHidden/BlitCopy\t0\t-\ta.vert.cg\tblit.frag.cg\n"
+                                          "program\tGame/S\t0\t-\ta.vert.cg\ta.frag.cg\n"
+                                          "program\tGame/S\t0\tFAST\ta.vert.cg\tb.frag.cg\n"
+                                          "program\tGame/S\t0\tFAST HQ\ta.vert.cg\tblit.frag.cg\n"
+                                          "program\tGame/S\t0\tHQ WAVE\ta.vert.cg\tb.frag.cg\n"},
+            {"a.vert.cg", g_files["a.vert.cg"]},
+            {"a.frag.cg", g_files["a.frag.cg"]},
+            {"b.frag.cg", g_files["sub/b.frag.cg"]},
+            {"blit.frag.cg", g_files["blit.frag.cg"]}};
+        for (const auto& [name, bytes] : files) {
+            f = std::fopen((dir + "/" + name).c_str(), "wb");
+            if (f) {
+                std::fwrite(bytes.data(), 1, bytes.size(), f);
+                std::fclose(f);
+            }
+        }
+        why.clear();
+        expect(load_cg_programs(dir + "/cg-programs.txt", why) && game_cg_programs().size() == 5,
+               "load_cg_programs reads the manifest and its folder's files: " + why);
+        const CgProgram* g = find_cg_program("Hidden/BlitCopy", 0, {});
+        expect(g && g->game && g->fragment == g_files["blit.frag.cg"], "the game's program wins over the built-in one");
+        const CgProgram* s0 = find_cg_program("Game/S", 0, {});
+        const CgProgram* s1 = find_cg_program("Game/S", 0, {"FAST"});
+        const CgProgram* s2 = find_cg_program("Game/S", 0, {"OTHER", "HQ", "FAST"});
+        const CgProgram* s3 = find_cg_program("Game/S", 0, {"HQ"});
+        expect(s0 && s0->keywords.empty(), "no keywords: the program for any variant");
+        expect(s1 && s1->keywords == std::vector<std::string>({"FAST"}), "FAST: the FAST program");
+        expect(s2 && s2->keywords.size() == 2, "FAST HQ and another: the program with the most keywords it has");
+        expect(s3 && s3->keywords.empty(), "HQ alone: no keyword program fits, the general one");
+
+        // A pair whose fragment variant has a stage-specific keyword the vertex variant lacks: both stages run the
+        // program for their keywords together, not each its own (the FAST fragment with the general vertex).
+        const CgProgram* pair = find_cg_pair_program("Game/S", 0, {}, {"FAST"});
+        expect(pair && pair == s1, "vertex {} + fragment {FAST}: both run the FAST program");
+        expect(find_cg_pair_program("Game/S", 0, {"HQ"}, {"FAST"}) == s2, "vertex {HQ} + fragment {FAST}: FAST HQ");
+        expect(find_cg_pair_program("Game/S", 0, {}, {}) == s0, "no keywords: the general program");
+        // A vertex-only and a fragment-only keyword: each stage alone falls back to the general program, the two
+        // together have their own.
+        const CgProgram* hq_wave = find_cg_program("Game/S", 0, {"HQ", "WAVE"});
+        const CgProgram* wave = find_cg_program("Game/S", 0, {"WAVE"});
+        expect(hq_wave && hq_wave->keywords.size() == 2 && s3 == s0 && wave == s0, "HQ WAVE: only for both together");
+        expect(pick_cg_pair_program(s3, wave, "Game/S", 0, {"HQ"}, {"WAVE"}) == hq_wave,
+               "vertex {HQ} + fragment {WAVE}, both own the general program: both run HQ WAVE");
+        expect(pick_cg_pair_program(s1, s1, "Game/S", 0, {"FAST"}, {"FAST"}) == s1, "same keywords: their own program");
+        {
+            gfx::ProgramLayout none;
+            ProgramKey vkey{"Game/S", 0, gfx::Stage::Vertex, {}};
+            uint8_t own[32], paired[32];
+            cg_program_digest(vkey, none, own);
+            cg_program_digest(*pair, vkey, none, paired);
+            expect(std::memcmp(own, paired, 32) == 0, "same vertex source: the pair's vertex digest is the variant's");
+            ProgramKey fkey{"Game/S", 0, gfx::Stage::Fragment, {}};
+            cg_program_digest(fkey, none, own);
+            cg_program_digest(*pair, fkey, none, paired);
+            expect(std::memcmp(own, paired, 32) != 0, "another fragment source: another digest");
+        }
+
+        // A manifest that fails changes nothing.
+        std::FILE* bad_manifest = std::fopen((dir + "/bad.txt").c_str(), "wb");
+        if (bad_manifest) {
+            const std::string text = kHeader + "program\tGame/T\t0\t-\ta.vert.cg\tmissing.cg\n";
+            std::fwrite(text.data(), 1, text.size(), bad_manifest);
+            std::fclose(bad_manifest);
+        }
+        why.clear();
+        expect(!load_cg_programs(dir + "/bad.txt", why) && why.find("missing.cg") != std::string::npos &&
+                   game_cg_programs().size() == 5,
+               "a manifest that fails leaves the loaded programs: " + why);
+        expect(!load_cg_programs(dir + "/none.txt", why), "a missing manifest fails");
+        clear_game_cg_programs();
+        expect(!find_cg_program("Game/S", 0, {}) && find_cg_program("Hidden/BlitCopy", 0, {}) &&
+                   !find_cg_program("Hidden/BlitCopy", 0, {})->game,
+               "cleared: the built-ins again");
+    }
+
+    // --- the built-ins ---
+    std::set<std::string> names;
+    for (const CgProgram& b : builtin_cg_programs()) {
+        expect(names.insert(b.shader + "\t" + std::to_string(b.pass)).second, "one built-in per pass: " + b.shader);
+        expect(!b.game && b.keywords.empty(), b.shader + ": built in, for every variant");
+        for (const std::string* src : {&b.vertex, &b.fragment}) {
+            expect(src->find("main(") != std::string::npos, b.shader + ": a main()");
+            int depth = 0;
+            bool ok = true;
+            size_t at = 0;
+            while (at < src->size()) {
+                size_t end = src->find('\n', at);
+                std::string line = src->substr(at, end == std::string::npos ? std::string::npos : end - at);
+                if (line.rfind("#if", 0) == 0) depth++;
+                if (line.rfind("#endif", 0) == 0 && --depth < 0) ok = false;
+                at = end == std::string::npos ? src->size() : end + 1;
+            }
+            expect(ok && depth == 0, b.shader + ": #if and #endif balance");
+            expect(src->find('\r') == std::string::npos, b.shader + ": LF only");
+        }
+    }
+    for (const char* want : {"Hidden/BlitCopy", "Hidden/Internal-Colored", "Sprites/Default", "UI/Default",
+                             "TextMeshPro/Distance Field", "TextMeshPro/Mobile/Distance Field",
+                             "TextMeshPro/Distance Field SSD", "TextMeshPro/Mobile/Distance Field SSD",
+                             "Legacy Shaders/Particles/Alpha Blended", "Legacy Shaders/Particles/Additive",
+                             "Particles/Alpha Blended", "Particles/Additive"})
+        expect(names.count(std::string(want) + "\t0") == 1, std::string("built in: ") + want);
+    for (const char* game_shader : {"Unlit/NormalShader", "Unlit/ColorTransformShader", "Unlit/CRTShader"})
+        expect(names.count(std::string(game_shader) + "\t0") == 0, std::string("not built in: ") + game_shader);
+
+    // Sources a port pinned digests of (t2d-radical tools/atlas-repack/programs.py: Hidden/BlitCopy), and
+    // Internal-Colored, as they were before the registry: a change here changes every port's pinned digest.
+    const CgProgram* bc = find_cg_program("Hidden/BlitCopy", 0, {});
+    const CgProgram* ic = find_cg_program("Hidden/Internal-Colored", 0, {});
+    expect(bc && hex_sha256(bc->vertex) == "309ce50a56ef4771512568c6f3cfdc2f1aa8da5a1b98ed919a4f08ebfe3c4451",
+           "Hidden/BlitCopy's vertex source is unchanged");
+    expect(bc && hex_sha256(bc->fragment) == "397e7b3aed391806a49369e55a88fccedb2f59a2f1ee4bb1993fc69162efdb3f",
+           "Hidden/BlitCopy's fragment source is unchanged");
+    expect(ic && hex_sha256(ic->vertex) == "a45574344f9c7aafe99815f18e343ad4357f4f636486176c95cad919511ff869",
+           "Hidden/Internal-Colored's vertex source is unchanged");
+    expect(ic && hex_sha256(ic->fragment) == "8e3bcbe1c64273643a70af7baa2e9f69ebd3679f75ad70629c295c9d532ad274",
+           "Hidden/Internal-Colored's fragment source is unchanged");
+
+    // The digest: the program's source, not where it came from.
+    gfx::ProgramLayout layout;
+    ProgramKey key{"Hidden/BlitCopy", 0, gfx::Stage::Fragment, {}};
+    uint8_t a[32], b2[32];
+    expect(cg_program_digest(key, layout, a), "a digest for a built-in");
+    key.shader = "Unlit/Transparent";  // its fragment program is another
+    expect(cg_program_digest(key, layout, b2) && std::memcmp(a, b2, 32) != 0, "another source, another digest");
+    key.shader = "Nothing/Here";
+    expect(!cg_program_digest(key, layout, a), "no digest without a program");
+
+    std::printf("%d passed, %d failed\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}

@@ -67,7 +67,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/mesh.cpp
   runtime/render/probe.cpp
   runtime/render/program_source.cpp
-  runtime/render/vita_programs.cpp
+  runtime/render/builtin_cg.cpp
   runtime/render/properties.cpp
   runtime/render/renderer.cpp
   runtime/render/ring_space.cpp

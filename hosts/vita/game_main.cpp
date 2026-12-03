@@ -17,6 +17,10 @@
 //     schemas <dir>           the type-tree schemas (default ux0:radical-data/typetrees)
 //     texture_pack <file>     the game port's texture pack manifest (docs/texture-pack.md), from the pack's
 //                             vita.texture_pack, staged by the port next to the data; "none" for no pack
+//     cg_programs <file>      the game port's Cg programs (docs/vita-shaders.md): the manifest the package stage put in
+//                             the VPK from the pack's vita.cg_programs (app0:cg/cg-programs.txt), loaded before the
+//                             asset database opens; a manifest that doesn't load stops the run. Without it only
+//                             Radical's built-in programs draw.
 //     texture_pack_sha256 <hex>  the SHA-256 the manifest must have: the pack is that version or isn't opened. A port
 //                             that publishes versions gives the version's own folder in texture_pack and this.
 //     texture_budget <MiB>    the device memory the pack's pages may hold, 0 to 4095 (0: none may stay once nothing
@@ -35,7 +39,7 @@
 //     env NAME=VALUE          set before the engine starts: RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
 //                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables. RADICAL_TEXTURE_PACK,
 //                             RADICAL_TEXTURE_PACK_SHA256, RADICAL_TEXTURE_BUDGET, RADICAL_TEXTURE_RESERVE and
-//                             RADICAL_TEXTURE_PRELOAD, when set, win over the five keys. A build without write
+//                             RADICAL_TEXTURE_PRELOAD, when set, win over the five keys, and RADICAL_CG_PROGRAMS over cg_programs. A build without write
 //                             barriers (vita.gc_time_slice_ms 0) refuses GC_ENABLE_INCREMENTAL, which turns Boehm's
 //                             incremental mode on whatever its value: the run fails before the engine starts.
 //
@@ -84,6 +88,7 @@
 #include "player/report.h"
 #include "player/stats.h"
 #include "render/texture_budget.h"
+#include "render/program_source.h"
 #include "render/texture_pack.h"
 #include "scripting/gc.h"
 #include "scripting/gc_rules.h"
@@ -127,6 +132,7 @@ struct Config {
     std::string data;
     std::string schemas = "ux0:radical-data/typetrees";
     std::string platform;
+    std::string cg_programs;
     std::string texture_pack;
     std::string texture_pack_sha256;
     std::string texture_budget = "auto";
@@ -165,6 +171,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "data") c.data = value;
         else if (key == "schemas") c.schemas = value;
         else if (key == "platform") c.platform = value;
+        else if (key == "cg_programs") c.cg_programs = value;
         else if (key == "texture_pack") c.texture_pack = value;
         else if (key == "texture_pack_sha256") c.texture_pack_sha256 = value;
         else if (key == "texture_budget") c.texture_budget = value;
@@ -894,6 +901,21 @@ int run_game() {
     RLOG("host", "Application.platform %s (%d), the game pack's choice", g_config.platform.c_str(),
          player::state.platform);
     gfx::gxm::set_cache_dir(g_out + "/shader-cache");
+
+    // The game's Cg programs, before any shader loads (render/program_source.h).
+    {
+        std::string manifest = g_config.cg_programs;
+        if (const char* e = std::getenv("RADICAL_CG_PROGRAMS")) manifest = e;
+        if (!manifest.empty() && manifest != "none") {
+            std::string why;
+            if (!render::load_cg_programs(manifest, why)) {
+                RERROR("host", "the game's Cg programs: %s", why.c_str());
+                return 1;
+            }
+        } else {
+            RLOG("host", "no Cg programs of the game: only Radical's built-in programs draw");
+        }
+    }
 
     // The game data: settings now, scenes and assets once managed code is up.
     double t0 = platform::now();

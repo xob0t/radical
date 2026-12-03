@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "gfx/device.h"
+#include "render/program_source.h"
 #include "serialize/asset_db.h"
 
 namespace radical::render {
@@ -70,7 +71,34 @@ struct ProgramVariant {
     // computed on every target; has_cg is false for a shader pass with no Cg port.
     uint8_t cg_sha256[32] = {};
     bool has_cg = false;
+    // What its Cg program was chosen and compiled by: the shader, pass, stage and keyword names, the layout, and the
+    // registry's program for its own keywords (null: none). A pair whose stages' own programs differ runs another
+    // program for one stage (pair_programs); the programs and digests made for that are kept here, by Cg program.
+    ProgramKey key;
+    gfx::ProgramLayout layout;
+    const CgProgram* cg = nullptr;
+    struct CgAlternate {
+        std::shared_ptr<gfx::Program> program;
+        uint8_t cg_sha256[32] = {};
+        bool has_cg = false;
+    };
+    mutable std::map<const CgProgram*, CgAlternate> cg_alternates;
+    // On a vertex variant: the Cg program it runs with each fragment variant of the same pass (pair_programs).
+    mutable std::map<const ProgramVariant*, const CgProgram*> cg_pairs;
 };
+
+// The device programs, and the digests of the Cg programs GXM runs, of a vertex and a fragment variant of one pass
+// drawn together (vs_cg/ps_cg null: no Cg program). Vertex and fragment come from one Cg program, the registry's for
+// the keywords of both variants together: a stage-specific keyword (one only the fragment variants have, say) can
+// choose a program for one stage's keywords that the other's don't, and the two stages of different programs needn't
+// agree on what passes between them. When both stages' own programs are the same one, these are the variants' own.
+struct PairPrograms {
+    gfx::Program* vs = nullptr;
+    gfx::Program* ps = nullptr;
+    const uint8_t* vs_cg = nullptr;
+    const uint8_t* ps_cg = nullptr;
+};
+PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps);
 
 struct StageProgram {
     std::vector<ProgramVariant> variants;
