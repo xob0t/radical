@@ -46,7 +46,12 @@ POLICY_BUDGETS = {
     'small': (285, 315),
 }
 
+# Every SFM in a Vita trophy pack (TROPCONF.SFM, TROP.SFM, TROP_XX.SFM) starts with this comment: the firmware
+# reads the signature out of it before anything else (NoTrpDrm only skips checking it). A TROP.SFM that starts with
+# an `<?xml ...?>` declaration instead is rejected during setup with NP-8435-0 (0x805520F3) on a real console,
+# even with NoTrpDrm; Vita3K doesn't check. The 320 placeholder characters stand for the 160-byte signature in hex.
 SIGNATURE_PLACEHOLDER = '<!--Sce-Np-Trophy-Signature: ' + ('x' * 320) + '-->\n'
+SFM_PLATFORM = 'psp2'
 
 TITLE_MAX_BYTES = 127
 TITLE_MAX_LINES = 3
@@ -131,6 +136,48 @@ def validate_np_comm_id(comm_id: str) -> str:
     return comm_id
 
 
+def _validate_set_meta(comm_id, policy, trophies_version, parental_level):
+    validate_np_comm_id(comm_id)
+    if policy not in POLICY_BUDGETS:
+        raise TrpError(f'invalid policy {policy!r}: expected one of {sorted(POLICY_BUDGETS)}')
+    if not isinstance(trophies_version, str) or not TROPHIES_VERSION_RE.fullmatch(trophies_version):
+        raise TrpError(f'invalid trophies_version {trophies_version!r}: expected NN.NN (e.g. "01.00")')
+    if isinstance(parental_level, bool) or not isinstance(parental_level, int) or not (0 <= parental_level <= 11):
+        raise TrpError(f'invalid parental_level {parental_level!r}: expected integer 0..11')
+
+
+def _sfm_head(comm_id, policy, trophies_version, parental_level):
+    """The opening every SFM in the pack shares: signature comment, root element, and the set's metadata."""
+    return (
+        SIGNATURE_PLACEHOLDER
+        + f'<trophyconf version="1.1" platform="{SFM_PLATFORM}" policy="{policy}">\n'
+        + f'  <npcommid>{comm_id}</npcommid>\n'
+        + f'  <trophyset-version>{trophies_version}</trophyset-version>\n'
+        + f'  <parental-level license-area="default">{parental_level}</parental-level>\n'
+    )
+
+
+def _trophy_attrs(ordered):
+    """{id: (hidden, ttype, pid)} with the platinum/pid rules checked (TROPCONF.SFM and TROP*.SFM agree)."""
+    has_platinum = ordered[0].get('ttype') == 'P'
+    attrs = {}
+    for item in ordered:
+        tid = item['id']
+        ttype = item.get('ttype')
+        if tid == 0 and has_platinum:
+            pid = '-1'
+        else:
+            if ttype == 'P':
+                raise TrpError(f'trophy {tid:03d}: only trophy id 0 may have ttype="P"')
+            if ttype not in ('G', 'S', 'B'):
+                raise TrpError(f'trophy {tid:03d}: invalid ttype {ttype!r} (expected "G", "S", or "B")')
+            pid = '000' if has_platinum else '-1'
+        if 'pid' in item and str(item['pid']) != pid:
+            raise TrpError(f'trophy {tid:03d}: pid {item["pid"]!r} does not match expected {pid!r}')
+        attrs[tid] = (_normalize_hidden(item.get('hidden', False), tid), ttype, pid)
+    return attrs
+
+
 def build_tropconf_xml(
     comm_id,
     trophies,
@@ -141,13 +188,7 @@ def build_tropconf_xml(
     check_budget=True,
 ) -> bytes:
     """Builds TROPCONF.SFM bytes with the Sony signature comment placeholder and trophy schema."""
-    validate_np_comm_id(comm_id)
-    if policy not in POLICY_BUDGETS:
-        raise TrpError(f'invalid policy {policy!r}: expected one of {sorted(POLICY_BUDGETS)}')
-    if not isinstance(trophies_version, str) or not TROPHIES_VERSION_RE.fullmatch(trophies_version):
-        raise TrpError(f'invalid trophies_version {trophies_version!r}: expected NN.NN (e.g. "01.00")')
-    if isinstance(parental_level, bool) or not isinstance(parental_level, int) or not (0 <= parental_level <= 11):
-        raise TrpError(f'invalid parental_level {parental_level!r}: expected integer 0..11')
+    _validate_set_meta(comm_id, policy, trophies_version, parental_level)
 
     ordered = _order_and_validate_ids(trophies)
     has_platinum = ordered[0].get('ttype') == 'P'
@@ -186,33 +227,43 @@ def build_tropconf_xml(
             )
 
     xml = (
-        SIGNATURE_PLACEHOLDER
-        + f'<trophyconf version="1.1" policy="{policy}">\n'
-        + f'  <npcommid>{comm_id}</npcommid>\n'
-        + f'  <trophyset-version>{trophies_version}</trophyset-version>\n'
-        + f'  <parental-level>{parental_level}</parental-level>\n'
-        + '  <title-name></title-name>\n'
-        + '  <title-detail></title-detail>\n'
+        _sfm_head(comm_id, policy, trophies_version, parental_level)
         + '\n'.join(rows)
         + '\n</trophyconf>\n'
     )
     return xml.encode('utf-8')
 
 
-def build_trop_xml(title, detail, trophies) -> bytes:
-    """Builds TROP.SFM / TROP_XX.SFM UTF-8 XML bytes with Sony PS Vita length/line validation."""
+def build_trop_xml(
+    title,
+    detail,
+    trophies,
+    *,
+    comm_id,
+    policy='large',
+    trophies_version='01.00',
+    parental_level=0,
+) -> bytes:
+    """Builds TROP.SFM / TROP_XX.SFM UTF-8 bytes with Sony PS Vita length/line validation.
+
+    Same opening as TROPCONF.SFM (signature comment, `platform="psp2"`, npcommid, trophyset-version,
+    parental-level), then the title and each trophy's attributes, name, and detail. No `<?xml ...?>` declaration:
+    the firmware wants the signature comment first.
+    """
+    _validate_set_meta(comm_id, policy, trophies_version, parental_level)
     _check_text(title, 'title', max_bytes=TITLE_MAX_BYTES, max_lines=TITLE_MAX_LINES, allow_empty=False)
     _check_text(detail, 'detail', max_bytes=DETAIL_MAX_BYTES, allow_empty=True)
     ordered = _order_and_validate_ids(trophies)
+    attrs = _trophy_attrs(ordered)
 
     lines = [
-        '<?xml version="1.0" encoding="utf-8"?>',
-        '<trophyconf version="1.1">',
+        _sfm_head(comm_id, policy, trophies_version, parental_level).rstrip('\n'),
         f'  <title-name>{_xml_text(title)}</title-name>',
         f'  <title-detail>{_xml_text(detail)}</title-detail>',
     ]
     for item in ordered:
         tid = item['id']
+        hidden, ttype, pid = attrs[tid]
         name = _check_text(
             item.get('name'),
             f'trophy {tid:03d} name',
@@ -226,12 +277,30 @@ def build_trop_xml(title, detail, trophies) -> bytes:
             max_bytes=DETAIL_MAX_BYTES,
             allow_empty=True,
         )
-        lines.append(f'  <trophy id="{tid:03d}">')
+        lines.append(f'  <trophy id="{tid:03d}" hidden="{hidden}" ttype="{ttype}" pid="{pid}">')
         lines.append(f'    <name>{_xml_text(name)}</name>')
         lines.append(f'    <detail>{_xml_text(tdetail)}</detail>')
         lines.append('  </trophy>')
     lines.append('</trophyconf>')
     return ('\n'.join(lines) + '\n').encode('utf-8')
+
+
+_LOCALIZED_SFM_RE = re.compile(r'^TROP_[0-9]{2}\.SFM$')
+_TROPHY_PNG_RE = re.compile(r'^TROP[0-9]{3}\.PNG$')
+
+
+def _entry_rank(name):
+    if name == 'TROPCONF.SFM':
+        return (0, name)
+    if name == 'TROP.SFM':
+        return (1, name)
+    if _LOCALIZED_SFM_RE.fullmatch(name):
+        return (2, name)
+    if name == 'ICON0.PNG':
+        return (3, name)
+    if _TROPHY_PNG_RE.fullmatch(name):
+        return (4, name)
+    return (5, name)
 
 
 def pack_trp(entries: list[tuple[str, bytes]]) -> bytes:
@@ -254,8 +323,9 @@ def pack_trp(entries: list[tuple[str, bytes]]) -> bytes:
         seen.add(name)
         validated.append((name, bytes(raw)))
 
-    # Deterministic sorted order regardless of caller input ordering.
-    validated.sort(key=lambda pair: pair[0])
+    # Deterministic canonical order regardless of caller input ordering: the configuration first, as in the packs
+    # the firmware accepts (TROPCONF.SFM, TROP.SFM, TROP_XX.SFM, ICON0.PNG, TROPnnn.PNG, then anything else).
+    validated.sort(key=lambda pair: _entry_rank(pair[0]))
 
     entry_count = len(validated)
     cursor = TRP_HEADER_SIZE + entry_count * TRP_ENTRY_SIZE
@@ -412,7 +482,8 @@ def build_trp_pack(
         parental_level=parental_level,
         check_budget=check_budget,
     )
-    trop = build_trop_xml(title, detail, ordered)
+    meta = dict(comm_id=comm_id, policy=policy, trophies_version=trophies_version, parental_level=parental_level)
+    trop = build_trop_xml(title, detail, ordered, **meta)
 
     entries = [
         ('TROPCONF.SFM', tropconf),
@@ -453,7 +524,13 @@ def build_trp_pack(
                 raise TrpError(
                     f'localized[{lang_code!r}]: trophy count {len(loc_ordered)} != base count {len(ordered)}'
                 )
-            loc_xml = build_trop_xml(spec.get('title'), spec.get('detail', ''), loc_ordered)
+            # The localized file carries the base set's grades; only its text is translated.
+            loc_merged = [
+                {**{k: base[k] for k in ('ttype', 'hidden') if k in base}, **{k: v for k, v in loc.items()
+                                                                              if k not in ('ttype', 'hidden', 'pid')}}
+                for base, loc in zip(ordered, loc_ordered)
+            ]
+            loc_xml = build_trop_xml(spec.get('title'), spec.get('detail', ''), loc_merged, **meta)
             entries.append((f'TROP_{lang_code}.SFM', loc_xml))
 
     return pack_trp(entries)

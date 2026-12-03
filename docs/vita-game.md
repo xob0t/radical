@@ -367,6 +367,14 @@ Open:
 - **No compile gate for GCC errors**, and no `-Os` for cold generated code (docs/vita-il2cpp.md measured -34% `.text`).
 - **Caller addresses** in the icall report are absolute eboot addresses (Vita3K loads the module at 0x81000000), printed as `GameAssembly+`.
 
+## Trophies on a console
+
+`runtime/core/trophy_vita.cpp` registers the VPK's `sce_sys/trophy/<comm id>/TROPHY.TRP` (`tools/web-builder/trp.py`) with SceNpTrophy's setup dialog. A console needs the NoTrpDrm taiHEN plugin under `*main`; Vita3K needs nothing. What .139 showed (2026-12-03; t2d-radical `work/vita/console/20261203-16*-console`):
+
+- **Every SFM opens with the signature comment.** `TROPCONF.SFM`, `TROP.SFM` and each `TROP_XX.SFM` start with `<!--Sce-Np-Trophy-Signature: ...-->` and then `<trophyconf version="1.1" platform="psp2" policy="...">` with the set's `npcommid`, `trophyset-version` and `parental-level license-area="default"`; the `TROP*.SFM` trophies carry `TROPCONF.SFM`'s `hidden`/`ttype`/`pid`. The entries go `TROPCONF.SFM`, `TROP.SFM`, `TROP_XX.SFM`, `ICON0.PNG`, `TROPnnn.PNG`. A pack whose `TROP*.SFM` started with `<?xml ...?>` instead (and lacked that head) made the dialog show NP-8435-0 (0x805520F3) and wait for OK, with NoTrpDrm installed; the same pack with only those files changed registered (`ready: 33 trophies in set`). Vita3K accepted both.
+- **No `sceNpInit`.** SceNpTrophy doesn't need the NP manager. With `sceNpInit(nullptr, nullptr)` called, one core went to 100% about 25 s after start and the game's frames stalled for seconds each (app 0 fps) until `sceNpTerm`; the same build without it ran 900 frames at 16.5 ms with the set ready.
+- **The dialog has a timeout.** If it is still open after `RADICAL_TROPHY_SETUP_TIMEOUT` seconds (default 15; 0 waits), the host aborts it, logs a warning naming NP-8435-0 and NoTrpDrm, and runs without trophies. The first registration of T2D's 33-trophy set took 11.2 s on .139; later starts 4 s.
+
 ## Browser VPK builder base (`tools/web-builder`, API `web_builder: 1`)
 
 Game ports can package a self-contained PS Vita VPK in the browser using the generic building blocks under `tools/web-builder/`:

@@ -1,6 +1,6 @@
-// Clean-room PS Vita ABI declarations for SceNpTrophy, SceNpManager, and SceNpTrophySetupDialog
-// functions exported by VitaSDK's SceNpTrophy_stub_weak, SceNpManager_stub_weak, and
-// SceCommonDialog_stub libraries that are not shipped in VitaSDK's public headers.
+// Clean-room PS Vita ABI declarations for SceNpTrophy and SceNpTrophySetupDialog functions exported by
+// VitaSDK's SceNpTrophy_stub_weak and SceCommonDialog_stub libraries that are not shipped in VitaSDK's public
+// headers. (No SceNpManager: trophies don't need sceNpInit, and on a console it stalled the game; trophy_vita.cpp.)
 #pragma once
 
 #ifdef __vita__
@@ -32,10 +32,6 @@ typedef struct SceNpTrophySetupDialogResult {
     SceUInt8 reserved[128];
 } SceNpTrophySetupDialogResult;
 
-// SceNpManager (SceNpManager_stub_weak)
-int sceNpInit(const SceNpCommunicationConfig* config, SceNpOptParam* opt);
-void sceNpTerm(void);
-
 // SceNpTrophy (SceNpTrophy_stub_weak)
 SceInt32 sceNpTrophyInit(void* opt);
 SceInt32 sceNpTrophyTerm(void);
@@ -61,8 +57,6 @@ SceInt32 sceNpTrophySetupDialogTerm(void);
 
 // Public Sony NP / NP Trophy error codes (SCE_NP_*, SCE_NP_TROPHY_*).
 // SCE_COMMON_DIALOG_ERROR_NOT_CONFIGURED (0x80020407) is already provided by <psp2/common_dialog.h>.
-inline constexpr SceInt32 SCE_NP_ERROR_ALREADY_INITIALIZED = static_cast<SceInt32>(0x80550001u);
-inline constexpr SceInt32 SCE_NP_MANAGER_ERROR_ALREADY_INITIALIZED = static_cast<SceInt32>(0x80550501u);
 inline constexpr SceInt32 SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED = static_cast<SceInt32>(0x80551602u);
 inline constexpr SceInt32 SCE_NP_TROPHY_ERROR_COMM_SIGN_VERIFY_FAILED = static_cast<SceInt32>(0x8055160Cu);
 inline constexpr SceInt32 SCE_NP_TROPHY_ERROR_TROPHY_ALREADY_UNLOCKED = static_cast<SceInt32>(0x8055160Fu);
@@ -75,8 +69,6 @@ inline constexpr SceNpTrophyContext kInvalidContext = -1;
 inline constexpr SceNpTrophyHandle kInvalidHandle = -1;
 inline constexpr SceNpTrophyId kInvalidTrophyId = -1;
 
-inline constexpr SceInt32 kNpErrorAlreadyInitialized = SCE_NP_ERROR_ALREADY_INITIALIZED;
-inline constexpr SceInt32 kNpManagerErrorAlreadyInitialized = SCE_NP_MANAGER_ERROR_ALREADY_INITIALIZED;
 inline constexpr SceInt32 kTrophyErrorAlreadyInitialized = SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED;
 inline constexpr SceInt32 kTrophyErrorCommSignVerifyFailed = SCE_NP_TROPHY_ERROR_COMM_SIGN_VERIFY_FAILED;
 inline constexpr SceInt32 kTrophyErrorTrophyAlreadyUnlocked = SCE_NP_TROPHY_ERROR_TROPHY_ALREADY_UNLOCKED;
