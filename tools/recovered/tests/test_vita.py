@@ -2363,6 +2363,15 @@ class VitaDn2Cpp(unittest.TestCase):
         d3 = build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"]
         self.assertNotEqual(d2, d3)
 
+        # SemVer ordering: stable 11.0.0 must be selected over prerelease 11.0.0-rc.3.
+        stable_dir = dotnet_root / "shared" / "Microsoft.NETCore.App" / "11.0.0"
+        stable_dir.mkdir(parents=True)
+        (stable_dir / "System.Private.CoreLib.dll").write_bytes(b"CORELIB_STABLE")
+        selected = build_mod.dotnet_framework_dir(dotnet_exe, target_major=11)
+        self.assertEqual(selected.name, "11.0.0")
+        d4 = build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"]
+        self.assertNotEqual(d3, d4)
+
         # Closure missing check accepts BCL references and refuses missing Unity/game dependencies.
         build_mod.check_dn2cpp_closure_missing("Assembly-CSharp\nmissing mscorlib\nmissing System.Core\nmissing netstandard\n")
         with self.assertRaises(build_mod.Refused) as ctx:

@@ -459,9 +459,14 @@ def dotnet_framework_dir(dotnet_exe, target_major=None):
         raise Refused(f"no dotnet executable at {exe}")
 
     def version_key(ver_str):
-        nums = [int(x) for x in re.findall(r"\d+", ver_str)]
-        is_preview = "-" in ver_str
-        return (nums, 0 if is_preview else 1, ver_str)
+        core_str, sep, pre_str = ver_str.partition("-")
+        core_nums = tuple(int(x) for x in re.findall(r"\d+", core_str))
+        is_stable = 0 if sep else 1
+        pre_parts = tuple(
+            (0, int(tok)) if tok.isdigit() else (1, tok)
+            for tok in re.split(r"[.-]", pre_str) if tok
+        ) if sep else ()
+        return (core_nums, is_stable, pre_parts)
 
     candidates = []
     shared = exe.resolve().parent / "shared" / "Microsoft.NETCore.App"
@@ -1158,7 +1163,8 @@ def dn2cpp_convert_vita(p, a, after):
     if not root_dll.is_file():
         sys.exit(f"dn2cpp: missing root assembly {root_dll}")
     refs = sorted(f for f in p.linked.glob("*.dll") if f.name.lower() != root_name.lower())
-    cmd = [p.dotnet, p.dn2cpp_cli, root_dll, "-o", out / "cpp", "--auto-ref", "--no-ildiet"]
+    fw_dir = dotnet_framework_dir(p.dotnet, target_major=_dn2cpp_target_major(p.dn2cpp_project))
+    cmd = [p.dotnet, "--fx-version", fw_dir.name, p.dn2cpp_cli, root_dll, "-o", out / "cpp", "--auto-ref", "--no-ildiet"]
     for ref in refs:
         cmd += ["-r", ref]
     run(cmd, cwd=out, env=clean_env, out=p.arch_dir / "dn2cpp.log")
