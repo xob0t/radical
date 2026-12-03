@@ -233,6 +233,22 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
     if (!resolve_bank_path(raw_path, streaming_assets_dir, data_dir, candidates, error)) return false;
 
 #ifdef _WIN32
+    struct ScopedHandle {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        explicit ScopedHandle(HANDLE handle) : h(handle) {}
+        ~ScopedHandle() {
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+        ScopedHandle(const ScopedHandle&) = delete;
+        ScopedHandle& operator=(const ScopedHandle&) = delete;
+        HANDLE get() const { return h; }
+        HANDLE release() {
+            HANDLE out_h = h;
+            h = INVALID_HANDLE_VALUE;
+            return out_h;
+        }
+    };
+
     std::string canon_sa, canon_data;
     canonicalize_win32_dir(streaming_assets_dir, canon_sa);
     canonicalize_win32_dir(data_dir, canon_data);
@@ -241,9 +257,9 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
     for (const std::string& cand : candidates) {
         std::wstring wcand;
         if (!utf8_to_wide(cand, wcand)) return fail(error, "invalid UTF-8 in bank path");
-        HANDLE h = CreateFileW(wcand.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
+        ScopedHandle h(CreateFileW(wcand.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (h.get() == INVALID_HANDLE_VALUE) {
             const DWORD gle = GetLastError();
             if (gle == ERROR_FILE_NOT_FOUND || gle == ERROR_PATH_NOT_FOUND) continue;
             return fail(error, "cannot open bank file");
@@ -251,30 +267,24 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
         WinFileIdentity id{};
         std::string final_path;
         std::string verify_err;
-        if (!verify_win32_handle(h, canon_sa, canon_data, nullptr, id, final_path, &verify_err)) {
-            CloseHandle(h);
+        if (!verify_win32_handle(h.get(), canon_sa, canon_data, nullptr, id, final_path, &verify_err)) {
             if (error) *error = verify_err;
             return false;
         }
-        std::unique_ptr<ser::IFile> primary(new (std::nothrow) Win32HandleFile(h, id.size));
-        if (!primary) {
-            CloseHandle(h);
-            return fail(error, "out of memory");
-        }
+        std::unique_ptr<ser::IFile> primary(new (std::nothrow) Win32HandleFile(h.get(), id.size));
+        if (!primary) return fail(error, "out of memory");
+        h.release();
         auto reopen = [final_path, canon_sa, canon_data, id]() -> std::unique_ptr<ser::IFile> {
             std::wstring wpath;
             if (!utf8_to_wide(final_path, wpath)) return nullptr;
-            HANDLE h2 = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h2 == INVALID_HANDLE_VALUE) return nullptr;
+            ScopedHandle h2(CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (h2.get() == INVALID_HANDLE_VALUE) return nullptr;
             WinFileIdentity id2{};
             std::string fp2;
-            if (!verify_win32_handle(h2, canon_sa, canon_data, &id, id2, fp2, nullptr)) {
-                CloseHandle(h2);
-                return nullptr;
-            }
-            std::unique_ptr<ser::IFile> wrapped(new (std::nothrow) Win32HandleFile(h2, id2.size));
-            if (!wrapped) CloseHandle(h2);
+            if (!verify_win32_handle(h2.get(), canon_sa, canon_data, &id, id2, fp2, nullptr)) return nullptr;
+            std::unique_ptr<ser::IFile> wrapped(new (std::nothrow) Win32HandleFile(h2.get(), id2.size));
+            if (wrapped) h2.release();
             return wrapped;
         };
         out.file = std::make_shared<SharedFile>(std::move(primary), std::move(reopen));
@@ -285,56 +295,58 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
     return fail(error, "cannot open bank file");
 
 #elif !defined(__vita__)
+    struct ScopedFd {
+        int fd = -1;
+        explicit ScopedFd(int descriptor) : fd(descriptor) {}
+        ~ScopedFd() {
+            if (fd >= 0) ::close(fd);
+        }
+        ScopedFd(const ScopedFd&) = delete;
+        ScopedFd& operator=(const ScopedFd&) = delete;
+        int get() const { return fd; }
+        int release() {
+            int out_fd = fd;
+            fd = -1;
+            return out_fd;
+        }
+    };
+
     std::string canon_sa, canon_data;
     canonicalize_posix_dir(streaming_assets_dir, canon_sa);
     canonicalize_posix_dir(data_dir, canon_data);
     if (canon_sa.empty() && canon_data.empty()) return fail(error, "allowed bank directories do not exist");
 
     for (const std::string& cand : candidates) {
-        int fd = ::open(cand.c_str(), O_RDONLY | O_NONBLOCK);
-        if (fd < 0) {
+        ScopedFd fd(::open(cand.c_str(), O_RDONLY | O_NONBLOCK));
+        if (fd.get() < 0) {
             if (errno == ENOENT || errno == ENOTDIR) continue;
             return fail(error, "cannot open bank file");
         }
         struct stat st {};
-        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            ::close(fd);
-            return fail(error, "bank path is not a regular file");
-        }
+        if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) return fail(error, "bank path is not a regular file");
         char resolved[PATH_MAX];
-        if (!::realpath(cand.c_str(), resolved)) {
-            ::close(fd);
-            return fail(error, "cannot resolve canonical bank path");
-        }
+        if (!::realpath(cand.c_str(), resolved)) return fail(error, "cannot resolve canonical bank path");
         struct stat st_real {};
-        if (::stat(resolved, &st_real) != 0 || st_real.st_dev != st.st_dev || st_real.st_ino != st.st_ino) {
-            ::close(fd);
+        if (::stat(resolved, &st_real) != 0 || st_real.st_dev != st.st_dev || st_real.st_ino != st.st_ino)
             return fail(error, "bank path changed while opening");
-        }
         const std::string final_path(resolved);
-        if (!canonical_path_within_dir(final_path, canon_sa) && !canonical_path_within_dir(final_path, canon_data)) {
-            ::close(fd);
+        if (!canonical_path_within_dir(final_path, canon_sa) && !canonical_path_within_dir(final_path, canon_data))
             return fail(error, "bank path resolves outside allowed game data directories");
-        }
         const dev_t expect_dev = st.st_dev;
         const ino_t expect_ino = st.st_ino;
         const uint64_t expect_size = uint64_t(st.st_size);
-        std::unique_ptr<ser::IFile> primary(new (std::nothrow) PosixFdFile(fd, expect_size));
-        if (!primary) {
-            ::close(fd);
-            return fail(error, "out of memory");
-        }
+        std::unique_ptr<ser::IFile> primary(new (std::nothrow) PosixFdFile(fd.get(), expect_size));
+        if (!primary) return fail(error, "out of memory");
+        fd.release();
         auto reopen = [final_path, expect_dev, expect_ino, expect_size]() -> std::unique_ptr<ser::IFile> {
-            int fd2 = ::open(final_path.c_str(), O_RDONLY | O_NONBLOCK);
-            if (fd2 < 0) return nullptr;
+            ScopedFd fd2(::open(final_path.c_str(), O_RDONLY | O_NONBLOCK));
+            if (fd2.get() < 0) return nullptr;
             struct stat st2 {};
-            if (::fstat(fd2, &st2) != 0 || !S_ISREG(st2.st_mode) || st2.st_dev != expect_dev ||
-                st2.st_ino != expect_ino || uint64_t(st2.st_size) != expect_size) {
-                ::close(fd2);
+            if (::fstat(fd2.get(), &st2) != 0 || !S_ISREG(st2.st_mode) || st2.st_dev != expect_dev ||
+                st2.st_ino != expect_ino || uint64_t(st2.st_size) != expect_size)
                 return nullptr;
-            }
-            std::unique_ptr<ser::IFile> wrapped(new (std::nothrow) PosixFdFile(fd2, expect_size));
-            if (!wrapped) ::close(fd2);
+            std::unique_ptr<ser::IFile> wrapped(new (std::nothrow) PosixFdFile(fd2.get(), expect_size));
+            if (wrapped) fd2.release();
             return wrapped;
         };
         out.file = std::make_shared<SharedFile>(std::move(primary), std::move(reopen));
