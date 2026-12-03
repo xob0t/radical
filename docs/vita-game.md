@@ -366,3 +366,13 @@ Open:
 - **The report's progress probes** (`runtime/player/report.cpp`'s `read_probes`) name T2D's classes. They belong in the game's pack, but the PC host reads no pack at run time, so moving them needs a probe list both hosts can read. Not done here.
 - **No compile gate for GCC errors**, and no `-Os` for cold generated code (docs/vita-il2cpp.md measured -34% `.text`).
 - **Caller addresses** in the icall report are absolute eboot addresses (Vita3K loads the module at 0x81000000), printed as `GameAssembly+`.
+
+## Browser VPK builder base (`tools/web-builder`, API `web_builder: 1`)
+
+Game ports can package a self-contained PS Vita VPK in the browser using the generic building blocks under `tools/web-builder/`:
+- `export_base.py`: verifies the `vpk` stage's full provenance chain (`vpk/provenance.json` → `package/provenance.json` → `build-info.json`, VPK SHA-256, `pack.digest`, `game_build`, Radical `radical_sources` digest, and `sce_sys/param.sfo` `TITLE_ID`), extracts `eboot.bin`, `param.sfo`, and `il2cpp_data/`, copies the requested Unity type-tree schemas, generates a validated self-contained `app0:/` `radical-game.txt` (`data app0:/data`, `schemas app0:/typetrees`, optional `texture_pack app0:/<rel>`), and writes `base-manifest.json` (`{path, size, sha256}` per base file). Also provides `strict_inside_work()` and `stage_into_temp_and_swap()` so port stagers cannot overwrite `work/` or their own inputs.
+- `zip_stream.js`: streaming standard 32-bit `ZIP_STORED` writer for Chrome's `FileSystemWritableFileStream` (CRC-32 in Local File Headers, no data descriptors or Zip64, filename/limit checks before Blob reads).
+- `worker_helpers.js`: Pyodide Web Worker bootstrap, zero-copy `WORKERFS` per-role mounting, and RPC + Transferable dispatch.
+- `livearea.py`: standard PS Vita `style="a1"` `TEMPLATE_XML` and 8-bit indexed PNG helpers (`indexed_png`, `indexed_transparent_png`, `cover_crop`, `shadowed_logo`, `encode_png`).
+
+Self-contained `app0:/` paths work through the same read-only `sceIoOpen` / `sceIoPread` / `sceIoDopen` paths as `ux0:radical-data/` (`hosts/vita/game_main.cpp`, `runtime/serialize/io_vita.cpp`, `runtime/render/texture_pack_file.cpp`, and `il2cpp-vita/os/Vita/DevicePath.h`), while saves and shader/source caches stay under writable `ux0:data/`.
