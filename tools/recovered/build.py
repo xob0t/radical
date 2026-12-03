@@ -71,6 +71,7 @@ folder holding a no-op doskey.cmd; and NoDefaultCurrentDirectoryInExePath is dro
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.util
 import json
@@ -1518,6 +1519,8 @@ def dn2cpp_build_pc(p, a, after):
         "-fno-strict-overflow", "-fwrapv", "-ffp-contract=off", "-fno-strict-aliasing",
         "-DDN2CPP_USE_BOEHM_GC", "-DGC_NOT_DLL", "-DGC_THREADS",
         "-DRADICAL_DN2CPP_BUILD_DLL", "-DRADICAL_DN2CPP_WRAP_PINVOKE",
+        # generated.cpp can exceed COFF's 32k-section limit ("file too big").
+        "-Wa,-mbig-obj",
     ]
     gen_srcs = sorted(cpp_dir.glob("generated*.cpp"))
     srcs = [
@@ -1525,14 +1528,28 @@ def dn2cpp_build_pc(p, a, after):
         REPO / "runtime" / "dn2cpp" / "dn2cpp_nrbf.cpp",
         *gen_srcs,
     ]
-    objs = []
-    for src in srcs:
-        obj = obj_dir / (src.stem + ".o")
+    objs = [obj_dir / (src.stem + ".o") for src in srcs]
+
+    def compile_one(src, obj):
         run([cxx_exe, *common_flags, *inc_flags, "-c", src, "-o", obj],
             out=p.arch_dir / f"dn2cpp-cc-{src.stem}.log")
-        objs.append(obj)
+
+    # A large game splits into hundreds of TUs; compiling them one at a time
+    # takes hours. Half the cores keeps the user's PC responsive.
+    jobs = max(1, (os.cpu_count() or 2) // 2)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+    try:
+        futures = [pool.submit(compile_one, s, o) for s, o in zip(srcs, objs)]
+        for f in futures:
+            f.result()
+    finally:
+        pool.shutdown(cancel_futures=True)
 
     dll_out = build_dir / "GameAssembly.dll"
+    # Hundreds of object paths overflow Windows' 32 KiB command line; gcc reads
+    # them from a response file instead (forward slashes: `\` escapes there).
+    objs_rsp = p.arch_dir / "dn2cpp-link-objs.rsp"
+    objs_rsp.write_text("".join(f'"{Path(o).as_posix()}"\n' for o in objs), encoding="utf-8")
     run([
         cxx_exe, "-shared", "-static-libgcc", "-static-libstdc++",
         "-Wl,--wrap=_Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE",
@@ -1540,7 +1557,7 @@ def dn2cpp_build_pc(p, a, after):
         "-Wl,--wrap=_Z31dn2cpp_native_library_load_namePKciii",
         "-Wl,--wrap=_Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii",
         "-o", dll_out,
-        *objs,
+        f"@{objs_rsp}",
         rt_build / "libdn2cpp_runtime.a",
         rt_build / "libdn2cpp_gc.a",
         "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic",

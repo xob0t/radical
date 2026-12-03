@@ -733,11 +733,14 @@ internal sealed class RadicalBackend : IEmitBackend
         try
         {
             _ = emitter.RequireDefinedBodySymbol(m, "radical invoker probe");
-            _ = CppTypes.Of(m.Signature.ReturnType);
+            // A `const T*` mapping (CultureInfo, NumberFormatInfo) is a headerless
+            // intrinsic payload, not a Dn2CppObject: it can neither be boxed into
+            // nor read back from the invoker's object slots.
+            if (CppTypes.Of(m.Signature.ReturnType).StartsWith("const ", StringComparison.Ordinal)) return false;
             foreach (var p in m.Signature.ParameterTypes)
             {
                 if (p.Kind == TypeKind.ByRef || p.Kind == TypeKind.Pointer) return false;
-                _ = CppTypes.Of(p);
+                if (CppTypes.Of(p).StartsWith("const ", StringComparison.Ordinal)) return false;
             }
             return true;
         }
