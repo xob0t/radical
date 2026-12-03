@@ -444,22 +444,28 @@ class VitaPackage(Chain):
         self.assertEqual(build.record_file(self.p, "vpk")[0].read_bytes(), prev_rec)
 
     def test_game_cmake_short_title_stitle_flag(self):
-        if not shutil.which("cmake"):
-            self.skipTest("no cmake on PATH")
+        if not shutil.which("cmake") or not shutil.which("ninja"):
+            self.skipTest("no cmake or ninja on PATH")
         d = fresh("vita-short-title-cmake")
         game_cmake = (Path(__file__).resolve().parents[3] / "hosts" / "vita" / "game.cmake").as_posix()
-        # Stub vita.cmake and dn2cpp_vita.cmake to exercise hosts/vita/game.cmake's radical-game.txt parsing.
+        # Stub vita.cmake and fake vita-mksfoex / vita-pack-vpk (via python) to verify exact argv passed
+        # through Ninja VERBATIM without any legacy separate_arguments space-splitting.
         vitasdk = d / "vitasdk"
         (vitasdk / "share").mkdir(parents=True)
         (vitasdk / "share" / "vita.cmake").write_text(
-            "function(vita_create_self out target)\nendfunction()\n"
-            "function(vita_create_vpk target titleid eboot)\n"
-            "  cmake_parse_arguments(V \"\" \"VERSION;NAME\" \"\" ${ARGN})\n"
-            "  separate_arguments(_flags UNIX_COMMAND \"${VITA_MKSFOEX_FLAGS}\")\n"
-            "  string(JOIN \"|\" _joined ${_flags})\n"
-            "  message(STATUS \"VPK_NAME=${V_NAME}\")\n"
-            "  message(STATUS \"VPK_FLAGS=${_joined}\")\n"
+            "function(vita_create_self out target)\n"
+            "  add_custom_command(OUTPUT \"${CMAKE_CURRENT_BINARY_DIR}/${out}\" "
+            "COMMAND ${CMAKE_COMMAND} -E touch \"${CMAKE_CURRENT_BINARY_DIR}/${out}\")\n"
+            "  add_custom_target(${out}-self DEPENDS \"${CMAKE_CURRENT_BINARY_DIR}/${out}\")\n"
             "endfunction()\n",
+            encoding="utf-8",
+        )
+        capture_py = d / "capture_argv.py"
+        capture_py.write_text(
+            "import json, pathlib, sys\n"
+            "kind, out_json, *rest = sys.argv[1:]\n"
+            "pathlib.Path(out_json).write_text(json.dumps(rest), encoding='utf-8')\n"
+            "pathlib.Path(rest[-1]).write_bytes(b'FAKE')\n",
             encoding="utf-8",
         )
         fake_src = d / "src"
@@ -479,35 +485,70 @@ class VitaPackage(Chain):
         game_pkg = d / "pkg"
         (game_pkg / "cpp").mkdir(parents=True)
 
-        def run_case(name, cfg_text):
+        def run_case(name, cfg_text, build_sfo=True):
             (game_pkg / "radical-game.txt").write_text(cfg_text, encoding="utf-8")
+            bdir = d / f"b-{name}"
+            sfo_json = d / f"sfo-{name}.json"
+            vpk_json = d / f"vpk-{name}.json"
+            # Generate tiny .bat wrappers on Windows (or sh on POSIX) so VITA_MKSFOEX is a single executable path.
+            if os.name == "nt":
+                mksfo = d / f"mksfo-{name}.cmd"
+                mksfo.write_text(f'@"{sys.executable}" -I "{capture_py}" sfo "{sfo_json}" %*\r\n', encoding="utf-8")
+                packvpk = d / f"packvpk-{name}.cmd"
+                packvpk.write_text(f'@"{sys.executable}" -I "{capture_py}" vpk "{vpk_json}" %*\r\n', encoding="utf-8")
+            else:
+                mksfo = d / f"mksfo-{name}.sh"
+                mksfo.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{capture_py}" sfo "{sfo_json}" "$@"\n', encoding="utf-8")
+                mksfo.chmod(0o755)
+                packvpk = d / f"packvpk-{name}.sh"
+                packvpk.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{capture_py}" vpk "{vpk_json}" "$@"\n', encoding="utf-8")
+                packvpk.chmod(0o755)
             (fake_src / "CMakeLists.txt").write_text(
                 "cmake_minimum_required(VERSION 3.20)\n"
                 "project(stitle_test CXX)\n"
                 f'set(VITASDK "{vitasdk.as_posix()}")\n'
+                f'set(VITA_MKSFOEX "{mksfo.as_posix()}")\n'
+                f'set(VITA_PACK_VPK "{packvpk.as_posix()}")\n'
                 f'set(RADICAL_VITA_GAME "{game_pkg.as_posix()}")\n'
                 'set(RADICAL_AOT_BACKEND "dn2cpp")\n'
                 f'include("{game_cmake}")\n',
                 encoding="utf-8",
             )
-            return subprocess.run(
-                ["cmake", "-S", str(fake_src), "-B", str(d / f"b-{name}"), "-G", "Ninja",
-                 "-DRADICAL_AOT_BACKEND=dn2cpp"],
+            rc = subprocess.run(
+                ["cmake", "-S", str(fake_src), "-B", str(bdir), "-G", "Ninja", "-DRADICAL_AOT_BACKEND=dn2cpp"],
                 capture_output=True, text=True, timeout=60,
             )
+            if rc.returncode != 0 or not build_sfo:
+                return rc, None
+            rb = subprocess.run(
+                ["ninja", "-C", str(bdir), "radical_vita_game.vpk_param.sfo"],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+            return rc, json.loads(sfo_json.read_text(encoding="utf-8"))
 
-        r1 = run_case("with-stitle", "title_id DEMO00001\ntitle Full Game Title\nshort_title Short Name\n")
+        r1, argv1 = run_case("with-stitle", "title_id DEMO00001\ntitle Full Game Title\nshort_title Short Name\n")
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
-        self.assertIn("VPK_NAME=Full Game Title", r1.stdout)
-        self.assertIn("VPK_FLAGS=-d|ATTRIBUTE2=12|-s|STITLE=Short Name", r1.stdout)
+        self.assertEqual(argv1[:-1], [
+            "-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.00", "-s", "TITLE_ID=DEMO00001",
+            "-s", "STITLE=Short Name", "Full Game Title",
+        ])
 
-        r2 = run_case("without-stitle", "title_id DEMO00001\ntitle Full Game Title\n")
+        r2, argv2 = run_case("without-stitle", "title_id DEMO00001\ntitle Full Game Title\n")
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
-        self.assertIn("VPK_NAME=Full Game Title", r2.stdout)
-        self.assertIn("VPK_FLAGS=-d|ATTRIBUTE2=12", r2.stdout)
-        self.assertNotIn("STITLE=", r2.stdout)
+        self.assertEqual(argv2[:-1], [
+            "-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.00", "-s", "TITLE_ID=DEMO00001", "Full Game Title",
+        ])
 
-        r3 = run_case("too-long", f"title_id DEMO00001\ntitle Demo\nshort_title {'x' * 52}\n")
+        # CMake falsy-looking strings ("OFF", "0") must not be ignored for title or short_title.
+        r_falsy, argv_falsy = run_case("falsy-stitle", "title_id DEMO00001\ntitle 0\nshort_title OFF\n")
+        self.assertEqual(r_falsy.returncode, 0, r_falsy.stdout + r_falsy.stderr)
+        self.assertEqual(argv_falsy[:-1], [
+            "-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.00", "-s", "TITLE_ID=DEMO00001",
+            "-s", "STITLE=OFF", "0",
+        ])
+
+        r3, _ = run_case("too-long", f"title_id DEMO00001\ntitle Demo\nshort_title {'x' * 52}\n", build_sfo=False)
         self.assertNotEqual(r3.returncode, 0)
         self.assertIn("short_title", r3.stderr)
 
@@ -995,14 +1036,7 @@ class VitaBuild(unittest.TestCase):
                 vitasdk = d / "vitasdk"
                 (vitasdk / "share").mkdir(parents=True)
                 (vitasdk / "share" / "vita.cmake").write_text(
-                    "function(vita_create_self)\nendfunction()\n"
-                    "function(vita_create_vpk)\n"
-                    '  set(_args "${ARGN}")\n'
-                    '  list(FIND _args "NAME" _i)\n'
-                    "  math(EXPR _j \"${_i} + 1\")\n"
-                    "  list(GET _args ${_j} _vpk_name)\n"
-                    '  message(STATUS "VPK_NAME=[${_vpk_name}]")\n'
-                    "endfunction()\n",
+                    "function(vita_create_self)\nendfunction()\n",
                     encoding="utf-8",
                 )
                 (d / "il2cpp-vita").mkdir()
@@ -1027,7 +1061,8 @@ class VitaBuild(unittest.TestCase):
                     f'set(VITASDK "{vitasdk.as_posix()}")\n'
                     f'set(RADICAL_VITA_GAME "{pkg.as_posix()}")\n'
                     "add_library(radical_runtime INTERFACE)\n"
-                    f'include("{game_cmake}")\n',
+                    f'include("{game_cmake}")\n'
+                    'message(STATUS "VPK_NAME=[${_title}]")\n',
                     encoding="utf-8",
                 )
                 r = subprocess.run(

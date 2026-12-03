@@ -348,6 +348,50 @@ class WebBuilderEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'CRC'):
             livearea.inspect_png(bytes(bad_crc))
 
+        def make_chunk(ctype: bytes, payload: bytes) -> bytes:
+            import struct, zlib
+            return struct.pack('>I4s', len(payload), ctype) + payload + struct.pack('>I', zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+
+        import struct, zlib
+        ihdr = make_chunk(b'IHDR', struct.pack('>IIBBBBB', 128, 128, 8, 3, 0, 0, 0))
+        iend = make_chunk(b'IEND', b'')
+        valid_idat = make_chunk(b'IDAT', zlib.compress(b'\x00' * (128 * 129)))
+
+        # Empty PLTE + empty IDAT (CRC-valid) must be rejected.
+        empty_plte = livearea.PNG_SIGNATURE + ihdr + make_chunk(b'PLTE', b'') + make_chunk(b'IDAT', b'') + iend
+        with self.assertRaisesRegex(ValueError, 'PLTE'):
+            livearea.inspect_png(empty_plte)
+
+        # Valid PLTE + empty IDAT must be rejected.
+        empty_idat = livearea.PNG_SIGNATURE + ihdr + make_chunk(b'PLTE', b'\x00\x00\x00') + make_chunk(b'IDAT', b'') + iend
+        with self.assertRaisesRegex(ValueError, 'IDAT'):
+            livearea.inspect_png(empty_idat)
+
+        # PLTE after IDAT must be rejected.
+        late_plte = livearea.PNG_SIGNATURE + ihdr + valid_idat + make_chunk(b'PLTE', b'\x00\x00\x00') + iend
+        with self.assertRaisesRegex(ValueError, 'after IDAT'):
+            livearea.inspect_png(late_plte)
+
+        # Invalid scanline filter byte (>4) must be rejected.
+        bad_filter = livearea.PNG_SIGNATURE + ihdr + make_chunk(b'PLTE', b'\x00\x00\x00') + make_chunk(
+            b'IDAT', zlib.compress(b'\x09' + b'\x00' * (128 * 129 - 1))
+        ) + iend
+        with self.assertRaisesRegex(ValueError, 'filter'):
+            livearea.inspect_png(bad_filter)
+
+        # Duplicate ZIP entries in pack_vpk_livearea must be rejected cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            dup_vpk = td / 'dup.vpk'
+            with zipfile.ZipFile(dup_vpk, 'w') as zf:
+                zf.writestr('eboot.bin', b'first')
+                zf.writestr('eboot.bin', b'second')
+            la_dir = td / 'la'
+            la_dir.mkdir()
+            (la_dir / 'icon0.png').write_bytes(self._make_valid_livearea_blobs()['sce_sys/icon0.png'])
+            with self.assertRaisesRegex(ValueError, 'duplicate'):
+                livearea.pack_vpk_livearea(dup_vpk, la_dir)
+
     def test_validate_livearea_constraints(self):
         blobs = self._make_valid_livearea_blobs()
         self.assertEqual(livearea.validate_livearea(blobs), sorted(blobs.keys()))

@@ -179,11 +179,47 @@ def encode_png(image):
     return raw
 
 
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_PNG_VALID_DEPTHS = {
+    0: (1, 2, 4, 8, 16),
+    2: (8, 16),
+    3: (1, 2, 4, 8),
+    4: (8, 16),
+    6: (8, 16),
+}
+_ADAM7_PASSES = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
+_MAX_PNG_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+
+
+def _png_expected_scanlines(width: int, height: int, bit_depth: int, color_type: int, interlace: int):
+    """Returns a list of (num_rows, row_bytes_excluding_filter) for each pass."""
+    channels = _PNG_CHANNELS[color_type]
+    bits_per_pixel = channels * bit_depth
+    if interlace == 0:
+        return [(height, (width * bits_per_pixel + 7) // 8)]
+    passes = []
+    for x0, y0, dx, dy in _ADAM7_PASSES:
+        pw = (width - x0 + dx - 1) // dx if width > x0 else 0
+        ph = (height - y0 + dy - 1) // dy if height > y0 else 0
+        if pw > 0 and ph > 0:
+            passes.append((ph, (pw * bits_per_pixel + 7) // 8))
+    return passes
+
+
 def inspect_png(data: bytes) -> dict:
-    """Pure-Python PNG chunk parser: verifies signature, chunk framing/CRCs, IHDR metadata, and tRNS presence.
+    """Pure-Python PNG parser: verifies signature, chunk framing/CRCs/order, PLTE/tRNS constraints,
+    and bounded zlib IDAT decompression with valid scanline filter bytes.
 
     Returns {'width', 'height', 'bit_depth', 'color_type', 'interlace', 'has_trns'}.
-    Raises ValueError if `data` is not a valid PNG.
+    Raises ValueError if `data` is not a valid decodable PNG.
     """
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise ValueError('PNG data must be bytes')
@@ -195,7 +231,10 @@ def inspect_png(data: bytes) -> dict:
     width = height = bit_depth = color_type = interlace = None
     has_trns = False
     has_plte = False
-    has_idat = False
+    plte_entries = 0
+    saw_idat = False
+    idat_closed = False
+    idat_chunks = []
     saw_iend = False
 
     while offset < len(raw):
@@ -220,33 +259,108 @@ def inspect_png(data: bytes) -> dict:
             )
             if width <= 0 or height <= 0:
                 raise ValueError(f'PNG has invalid dimensions {width}x{height}')
+            if color_type not in _PNG_VALID_DEPTHS or bit_depth not in _PNG_VALID_DEPTHS[color_type]:
+                raise ValueError(f'PNG has invalid color_type={color_type} bit_depth={bit_depth}')
             if compression != 0 or filter_method != 0 or interlace not in (0, 1):
                 raise ValueError('PNG has unsupported IHDR fields')
         else:
             if chunk_type == b'IHDR':
                 raise ValueError('duplicate IHDR chunk in PNG')
-            if chunk_type == b'PLTE':
-                has_plte = True
-            elif chunk_type == b'tRNS':
-                has_trns = True
-            elif chunk_type == b'IDAT':
-                has_idat = True
-            elif chunk_type == b'IEND':
-                if length != 0:
-                    raise ValueError('non-empty IEND chunk in PNG')
-                saw_iend = True
-                offset = crc_end
-                break
+            if chunk_type == b'IDAT':
+                if idat_closed:
+                    raise ValueError('non-contiguous IDAT chunks in PNG')
+                saw_idat = True
+                idat_chunks.append(raw[data_start:data_end])
+            else:
+                if saw_idat:
+                    idat_closed = True
+                if chunk_type == b'PLTE':
+                    if has_plte:
+                        raise ValueError('duplicate PLTE chunk in PNG')
+                    if saw_idat:
+                        raise ValueError('PLTE chunk appears after IDAT in PNG')
+                    if has_trns:
+                        raise ValueError('PLTE chunk appears after tRNS in PNG')
+                    if length == 0 or length % 3 != 0 or length > 768:
+                        raise ValueError(f'invalid PLTE chunk length {length} in PNG')
+                    plte_entries = length // 3
+                    if color_type == 3 and plte_entries > (1 << bit_depth):
+                        raise ValueError(f'PLTE has {plte_entries} entries, exceeding 2^{bit_depth}')
+                    has_plte = True
+                elif chunk_type == b'tRNS':
+                    if has_trns:
+                        raise ValueError('duplicate tRNS chunk in PNG')
+                    if saw_idat:
+                        raise ValueError('tRNS chunk appears after IDAT in PNG')
+                    if color_type in (4, 6):
+                        raise ValueError(f'tRNS chunk is forbidden for color_type={color_type}')
+                    if color_type == 3:
+                        if not has_plte:
+                            raise ValueError('tRNS chunk appears before PLTE in indexed PNG')
+                        if length == 0 or length > plte_entries:
+                            raise ValueError(f'invalid tRNS chunk length {length} for {plte_entries}-entry PLTE')
+                    elif color_type == 0 and length != 2:
+                        raise ValueError(f'invalid tRNS chunk length {length} for grayscale PNG')
+                    elif color_type == 2 and length != 6:
+                        raise ValueError(f'invalid tRNS chunk length {length} for RGB PNG')
+                    has_trns = True
+                elif chunk_type == b'IEND':
+                    if length != 0:
+                        raise ValueError('non-empty IEND chunk in PNG')
+                    saw_iend = True
+                    offset = crc_end
+                    break
         offset = crc_end
 
     if not saw_iend:
         raise ValueError('PNG is missing IEND chunk')
     if offset != len(raw):
         raise ValueError('PNG has trailing bytes after IEND')
-    if not has_idat:
+    if not saw_idat:
         raise ValueError('PNG is missing IDAT chunk')
     if color_type == 3 and not has_plte:
         raise ValueError('indexed PNG is missing PLTE chunk')
+
+    passes = _png_expected_scanlines(width, height, bit_depth, color_type, interlace)
+    expected_bytes = sum(rows * (1 + row_bytes) for rows, row_bytes in passes)
+    if expected_bytes <= 0 or expected_bytes > _MAX_PNG_DECOMPRESSED_BYTES:
+        raise ValueError(f'PNG decompressed size {expected_bytes} exceeds validation limit')
+
+    decomp = zlib.decompressobj()
+    out_parts = []
+    out_len = 0
+    try:
+        for chunk in idat_chunks:
+            if not chunk:
+                continue
+            part = decomp.decompress(chunk, expected_bytes + 1 - out_len)
+            out_len += len(part)
+            if out_len > expected_bytes:
+                raise ValueError('PNG IDAT stream exceeds expected decompressed image size')
+            if part:
+                out_parts.append(part)
+            if decomp.unconsumed_tail:
+                raise ValueError('PNG IDAT stream exceeds expected decompressed image size')
+        tail = decomp.flush(expected_bytes + 1 - out_len)
+        out_len += len(tail)
+        if tail:
+            out_parts.append(tail)
+    except zlib.error as exc:
+        raise ValueError(f'corrupt PNG IDAT zlib stream: {exc}') from exc
+
+    if not decomp.eof or decomp.unused_data:
+        raise ValueError('incomplete or trailing data in PNG IDAT zlib stream')
+    if out_len != expected_bytes:
+        raise ValueError(f'PNG IDAT decoded {out_len} bytes, expected {expected_bytes}')
+
+    decoded = b''.join(out_parts)
+    pos = 0
+    for rows, row_bytes in passes:
+        stride = 1 + row_bytes
+        for _ in range(rows):
+            if decoded[pos] > 4:
+                raise ValueError(f'invalid PNG scanline filter type {decoded[pos]}')
+            pos += stride
 
     return {
         'width': width,
@@ -535,7 +649,11 @@ def pack_vpk_livearea(vpk_path: Path, livearea_dir: Path, out_vpk: Path | None =
     digests = {}
     try:
         with zipfile.ZipFile(src_vpk, 'r') as src_zf, zipfile.ZipFile(tmp_path, 'w') as dst_zf:
+            seen_names = set()
             for info in src_zf.infolist():
+                if info.filename in seen_names:
+                    raise ValueError(f'{src_vpk}: duplicate archive member {info.filename!r}')
+                seen_names.add(info.filename)
                 if _is_livearea_vpk_entry(info.filename):
                     continue
                 new_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
@@ -546,7 +664,7 @@ def pack_vpk_livearea(vpk_path: Path, livearea_dir: Path, out_vpk: Path | None =
                 new_info.external_attr = info.external_attr
                 new_info.internal_attr = info.internal_attr
                 new_info.flag_bits = info.flag_bits & ~0x08
-                data = b'' if info.is_dir() else src_zf.read(info.filename)
+                data = b'' if info.is_dir() else src_zf.read(info)
                 dst_zf.writestr(new_info, data, compress_type=info.compress_type)
 
             for rel_path in validated_paths:
