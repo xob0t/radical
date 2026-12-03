@@ -254,7 +254,12 @@ bool parse_fsb5(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Sound& ou
 
     uint64_t e = base;
     uint64_t offset = 0;
-    if (!parse_sound_record(d, e, header_end, Codec(mode), out, offset, error)) return false;
+    try {
+        if (!parse_sound_record(d, e, header_end, Codec(mode), out, offset, error)) return false;
+    } catch (const std::bad_alloc&) {
+        out = Fsb5Sound();
+        return fail(error, "out of memory parsing FSB5 sample headers");
+    }
 
     // Data range: up to the next sound's offset, or the end of the data section; all of it
     // inside the declared data section, and the data section inside the bank.
@@ -314,20 +319,20 @@ bool parse_fsb5_all(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Bank&
     try {
         out.sounds.resize(sounds);
         rel_offsets.assign(sounds, 0);
+        uint64_t e = base;
+        for (uint32_t i = 0; i < sounds; i++) {
+            if (!parse_sound_record(d, e, header_end, out.codec, out.sounds[i], rel_offsets[i], error)) {
+                out = Fsb5Bank();
+                return false;
+            }
+            if (rel_offsets[i] > data_size) {
+                out = Fsb5Bank();
+                return fail(error, "FSB5 sound data offset past the data");
+            }
+        }
     } catch (const std::bad_alloc&) {
         out = Fsb5Bank();
         return fail(error, "out of memory parsing FSB5 sample headers");
-    }
-    uint64_t e = base;
-    for (uint32_t i = 0; i < sounds; i++) {
-        if (!parse_sound_record(d, e, header_end, out.codec, out.sounds[i], rel_offsets[i], error)) {
-            out = Fsb5Bank();
-            return false;
-        }
-        if (rel_offsets[i] > data_size) {
-            out = Fsb5Bank();
-            return fail(error, "FSB5 sound data offset past the data");
-        }
     }
 
     for (uint32_t i = 0; i < sounds; i++) {
@@ -367,7 +372,9 @@ bool locate_fsb5(Bytes& file, Fsb5Location& out, std::string* error) {
     const uint64_t riff_end = std::min<uint64_t>(file_size, uint64_t(8) + uint64_t(riff_size));
 
     uint64_t pos = 12;
+    uint32_t chunks_seen = 0;
     while (pos <= riff_end && riff_end - pos >= 8) {
+        if (++chunks_seen > kMaxRiffChunks) return fail(error, "RIFF FEV container has too many chunks");
         uint8_t ch[8];
         if (!file.read(pos, ch, sizeof ch)) return fail(error, "cannot read RIFF chunk header");
         const uint32_t csz = le32(ch + 4);

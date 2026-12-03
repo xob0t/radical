@@ -101,6 +101,7 @@ struct CachedFsb5Bank {
 
 std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
 std::unordered_set<AudioClip*> g_owned_fsb5_clips;  // runtime clips owned by create_fsb5_clip(); main thread
+std::unordered_set<AudioSourceComponent*> g_sources;  // live AudioSourceComponents; main thread
 uint64_t g_clip_reads = 0;
 std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;  // under g_files_mutex: the loader opens them
 std::mutex g_files_mutex;
@@ -412,10 +413,12 @@ std::string bank_basename(const std::string& path) {
 
 AudioSourceComponent::AudioSourceComponent() : Behaviour(ClassID::AudioSource, DeferRegister{}) {
     register_object();
+    if (g_clip_tables_alive) g_sources.insert(this);
 }
 
 AudioSourceComponent::~AudioSourceComponent() {
     begin_destroy();
+    if (g_clip_tables_alive) g_sources.erase(this);
     if (g.mixer) g.mixer->stop(source, true);
 }
 
@@ -585,6 +588,13 @@ void clip_loaded(AudioClip* clip) {
 
 void clip_gone(AudioClip* clip) {
     if (!clip || !g_clip_tables_alive) return;
+    for (AudioSourceComponent* s : g_sources) {
+        if (s->clip == clip) {
+            s->clip = nullptr;
+            s->clip_resolved = true;
+            if (g.mixer) g.mixer->set_clip(s->source, nullptr);
+        }
+    }
     g_background_primes.erase(std::remove(g_background_primes.begin(), g_background_primes.end(), clip),
                               g_background_primes.end());
     g_prime_backlog.erase(std::remove(g_prime_backlog.begin(), g_prime_backlog.end(), clip), g_prime_backlog.end());

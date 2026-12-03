@@ -284,17 +284,55 @@ struct Mixer::Voice {
             }
         }
         const float* f = &chunk[chunk_pos++ * channels];
-        out[0] = f[0];
-        out[1] = channels >= 2 ? f[1] : f[0];
+        // ITU-R BS.775 downmix to stereo from SMPTE/WAVE channel order (FL, FR, C, LFE, RL, RR, SL, SR).
+        constexpr float kInvSqrt2 = 0.7071067811865475f;
+        switch (channels) {
+            case 1:
+                out[0] = f[0];
+                out[1] = f[0];
+                break;
+            case 2:
+                out[0] = f[0];
+                out[1] = f[1];
+                break;
+            case 3:  // FL, FR, C
+                out[0] = f[0] + kInvSqrt2 * f[2];
+                out[1] = f[1] + kInvSqrt2 * f[2];
+                break;
+            case 4:  // FL, FR, RL, RR
+                out[0] = f[0] + kInvSqrt2 * f[2];
+                out[1] = f[1] + kInvSqrt2 * f[3];
+                break;
+            case 5:  // FL, FR, C, RL, RR
+                out[0] = f[0] + kInvSqrt2 * (f[2] + f[3]);
+                out[1] = f[1] + kInvSqrt2 * (f[2] + f[4]);
+                break;
+            case 6:  // FL, FR, C, LFE, RL, RR
+                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4]) + 0.5f * f[3];
+                out[1] = f[1] + kInvSqrt2 * (f[2] + f[5]) + 0.5f * f[3];
+                break;
+            case 7:  // FL, FR, C, LFE, RC, SL, SR
+                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4] + f[5]) + 0.5f * f[3];
+                out[1] = f[1] + kInvSqrt2 * (f[2] + f[4] + f[6]) + 0.5f * f[3];
+                break;
+            case 8:  // FL, FR, C, LFE, RL, RR, SL, SR
+                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4] + f[6]) + 0.5f * f[3];
+                out[1] = f[1] + kInvSqrt2 * (f[2] + f[5] + f[7]) + 0.5f * f[3];
+                break;
+            default:
+                out[0] = f[0];
+                out[1] = channels >= 2 ? f[1] : f[0];
+                break;
+        }
         return true;
     }
     size_t buffered() const {
         const int64_t have = int64_t(chunk_len - chunk_pos) + int64_t(stream->available()) - missing;
         return size_t(std::max<int64_t>(0, have));
     }
-    // Unity's virtualisation order within a priority: the loudest first. Muted counts as silent.
+    // Unity's virtualisation order within a priority: the loudest first. Muted or pitch-paused counts as silent.
     float audibility(float listener_max) const {
-        if (mute) return 0.0f;
+        if (mute || !std::isfinite(pitch) || pitch <= 0.0f) return 0.0f;
         const float p = std::isnan(pan) ? 0.0f : std::clamp(pan, -1.0f, 1.0f);
         const float vol = combine_voice_gain(volume, scale, listener_max);
         return vol * std::max(p > 0 ? 1.0f - p : 1.0f, p < 0 ? 1.0f + p : 1.0f);
@@ -1203,6 +1241,12 @@ void Mixer::mix_block(float* out) {
                 }
                 if (k0 >= now + n) continue;
             }
+        }
+        // Pitch <= 0 (or non-finite) pauses playback silently and must not consume a real-voice slot
+        // that an audible voice needs; still honor scheduled end times.
+        if (!std::isfinite(v->pitch) || v->pitch <= 0.0f) {
+            if (v->end_at <= now || (!paused_all_ && v->end_at < now + n)) finish_voice(*v);
+            continue;
         }
         order_[order_count_++] = v;
     }

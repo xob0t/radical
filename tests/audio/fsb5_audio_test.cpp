@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -529,6 +530,20 @@ void test_riff_bounded_io_and_vorbis_clamp() {
     std::memcpy(bad_wave.data() + 8, "WAVE", 4);
     MemoryBytes mem_wave(bad_wave);
     check(!locate_fsb5(mem_wave, loc, &err), "riff: non-FEV RIFF rejected");
+
+    // RIFF FEV with > kMaxRiffChunks empty chunks is rejected without stalling.
+    std::vector<uint8_t> many_chunks;
+    put_tag(many_chunks, "RIFF");
+    put32(many_chunks, 0);
+    put_tag(many_chunks, "FEV ");
+    for (uint32_t i = 0; i < kMaxRiffChunks + 10; i++) {
+        put_tag(many_chunks, "JUNK");
+        put32(many_chunks, 0);
+    }
+    const uint32_t mc_sz = uint32_t(many_chunks.size() - 8);
+    for (int i = 0; i < 4; i++) many_chunks[4 + i] = uint8_t(mc_sz >> (8 * i));
+    MemoryBytes mem_many(many_chunks);
+    check(!locate_fsb5(mem_many, loc, &err), "riff: > kMaxRiffChunks rejected cleanly");
 }
 
 void test_bank_path_sandboxing() {
@@ -580,7 +595,8 @@ void test_bank_path_sandboxing() {
     // Real filesystem containment, StreamingAssets precedence, and symlink/junction escape rejection.
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path base = fs::temp_directory_path(ec) / "radical_fsb5_sandbox_test";
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path base = fs::temp_directory_path(ec) / ("radical_fsb5_sandbox_test_" + std::to_string(nonce));
     fs::remove_all(base, ec);
     const fs::path data_dir = base / "Game_Data";
     const fs::path sa_dir = data_dir / "StreamingAssets";
@@ -872,6 +888,54 @@ void test_mixer_pitch_and_scheduled_end() {
         allow_open.store(true);
         m_rt.stop_workers();
         check(expired_while_unopened, "deferred voice: expires on SetScheduledEndTime while stream is still unopened");
+    }
+
+    // 7. Pitch-paused priority-0 voice must not steal the sole real-voice slot from an audible voice.
+    {
+        std::vector<int16_t> dc(4800, 16384);
+        auto dc_clip = ClipAudio::from_pcm16("dc_slot", dc, 1, kRate);
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.real_voices = 1;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+
+        Source paused_hi;
+        paused_hi.priority = 0;
+        paused_hi.pitch = 0.0f;
+        m.set_clip(paused_hi, dc_clip);
+        m.play(paused_hi);
+
+        Source audible_lo;
+        audible_lo.priority = 128;
+        audible_lo.pitch = 1.0f;
+        m.set_clip(audible_lo, dc_clip);
+        m.play(audible_lo);
+
+        std::vector<float> out(512 * 2, 0.0f);
+        m.render(out.data(), 512);
+        check(out[256 * 2] > 0.4f, "pitch-paused high-priority voice does not silence audible voice when real_voices=1");
+    }
+
+    // 8. Multichannel 5.1 (6-channel) clip with audio ONLY in the center channel downmixes audibly to stereo.
+    {
+        std::vector<int16_t> pcm51(2400 * 6, 0);
+        for (size_t i = 0; i < 2400; i++) pcm51[i * 6 + 2] = 16384;  // SMPTE channel 2 = Center (+0.5)
+        auto clip51 = ClipAudio::from_pcm16("center51", pcm51, 6, kRate);
+        check(clip51 != nullptr, "5.1 clip: created 6-channel PCM16 clip");
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source s;
+        m.set_clip(s, clip51);
+        m.play(s);
+        std::vector<float> out(512 * 2, 0.0f);
+        m.render(out.data(), 512);
+        check(out[256 * 2] > 0.3f && out[256 * 2 + 1] > 0.3f,
+              "5.1 downmix: center-only dialogue is audible in both stereo channels");
     }
 }
 

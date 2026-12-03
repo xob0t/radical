@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <new>
 
 #include "audio/worker_log.h"
 #include "core/log.h"
@@ -357,7 +358,18 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
         if (sound_data->in_memory()) {
             data = sound_data;
         } else {
-            std::vector<uint8_t> bytes(static_cast<size_t>(s.data_size));
+            constexpr uint64_t kMaxInMemorySoundBytes = 32u * 1024u * 1024u;
+            if (s.data_size > kMaxInMemorySoundBytes) {
+                if (error) *error = "non-streaming subsound exceeds in-memory size limit";
+                return false;
+            }
+            std::vector<uint8_t> bytes;
+            try {
+                bytes.resize(static_cast<size_t>(s.data_size));
+            } catch (const std::bad_alloc&) {
+                if (error) *error = "out of memory loading audio subsound";
+                return false;
+            }
             if (!bytes.empty() && !read(0, bytes.data(), bytes.size())) {
                 if (error) *error = "cannot read the sound data";
                 return false;
@@ -369,9 +381,22 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
     if (load_type_ == LoadType::DecompressOnLoad && s.codec != Codec::PCM16) {
         std::unique_ptr<Decoder> dec = make_decoder(s, std::move(data), error);
         if (!dec) return false;
-        std::vector<uint8_t> bytes(size_t(dec->length()) * size_t(s.channels) * 2);
+        constexpr uint64_t kMaxDecompressedBytes = 64u * 1024u * 1024u;
+        const uint64_t total_samples = dec->length() > 0 ? uint64_t(dec->length()) * uint64_t(s.channels) : 0;
+        if (s.channels <= 0 || total_samples > kMaxDecompressedBytes / 2) {
+            if (error) *error = "decompressed audio clip exceeds memory limit";
+            return false;
+        }
+        std::vector<uint8_t> bytes;
+        std::vector<float> buf;
+        try {
+            bytes.resize(size_t(total_samples * 2));
+            buf.resize(4096 * size_t(s.channels));
+        } catch (const std::bad_alloc&) {
+            if (error) *error = "out of memory decompressing audio clip";
+            return false;
+        }
         const size_t count = bytes.size() / 2;
-        std::vector<float> buf(4096 * size_t(s.channels));
         size_t at = 0;
         for (int64_t n; (n = dec->read(buf.data(), 4096)) > 0;) {
             for (size_t i = 0; i < size_t(n) * size_t(s.channels) && at < count; i++, at++) {

@@ -3416,7 +3416,7 @@ void review_tests() {
         check(!ClipAudio::from_pcm16("x", std::vector<int16_t>(90), 9, 44100) &&
                   !ClipAudio::from_pcm16("x", std::vector<int16_t>(90), 0, 44100),
               "PCM clips with 0 or 9 channels are refused");
-        // Eight channels is the most: it loads and plays its first two channels.
+        // Eight channels is the most: it loads and downmixes all 8 channels (7.1 SMPTE) to stereo.
         BankSpec eight;
         eight.channels = 8;
         eight.channel_chunk = 8;
@@ -3430,8 +3430,13 @@ void review_tests() {
             src.clip = clip;
             rig.mixer.play(src);
             rig.run(1024);
-            check(rig.l(5) == s16(pcm[5 * 8]) && rig.r(5) == s16(pcm[5 * 8 + 1]),
-                  "and plays its first two channels as left and right");
+            constexpr float kInvSqrt2 = 0.7071067811865475f;
+            const float want_l = s16(pcm[5 * 8 + 0]) + kInvSqrt2 * (s16(pcm[5 * 8 + 2]) + s16(pcm[5 * 8 + 4]) + s16(pcm[5 * 8 + 6])) +
+                                 0.5f * s16(pcm[5 * 8 + 3]);
+            const float want_r = s16(pcm[5 * 8 + 1]) + kInvSqrt2 * (s16(pcm[5 * 8 + 2]) + s16(pcm[5 * 8 + 5]) + s16(pcm[5 * 8 + 7])) +
+                                 0.5f * s16(pcm[5 * 8 + 3]);
+            check(std::fabs(rig.l(5) - want_l) < 1e-5f && std::fabs(rig.r(5) - want_r) < 1e-5f,
+                  "and downmixes all 8 channels (7.1) to stereo");
         }
     }
 

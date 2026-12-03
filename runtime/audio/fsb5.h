@@ -45,6 +45,7 @@ constexpr int kMaxChannels = 8;
 constexpr int kMaxSampleRate = 384000;
 constexpr uint32_t kMaxFsb5Sounds = 65536;
 constexpr size_t kMaxFsb5HeaderBytes = 16 * 1024 * 1024;
+constexpr uint32_t kMaxRiffChunks = 4096;
 
 struct VorbisSeekEntry {
     uint32_t sample;  // first sample the decoder outputs after restarting at `offset`

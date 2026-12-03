@@ -43,9 +43,19 @@ std::string normalize_slashes(std::string s) {
     return s;
 }
 
-std::string to_lower_ascii(std::string s) {
-    for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-    return s;
+// Exact case-sensitive containment check on canonicalized paths (preserving NTFS per-directory
+// case sensitivity on Windows and literal backslashes in filenames on POSIX).
+bool canonical_path_within_dir(const std::string& path, const std::string& dir) {
+    if (dir.empty() || path.size() <= dir.size()) return false;
+    std::string norm_dir = dir;
+    while (norm_dir.size() > 1 && norm_dir.back() == '/') {
+        if (norm_dir.size() == 3 && norm_dir[1] == ':') break;  // keep "X:/"
+        norm_dir.pop_back();
+    }
+    if (path.size() <= norm_dir.size()) return false;
+    if (path.compare(0, norm_dir.size(), norm_dir) != 0) return false;
+    if (norm_dir.back() == '/') return true;
+    return path[norm_dir.size()] == '/';
 }
 
 #ifdef _WIN32
@@ -86,6 +96,9 @@ bool final_path_of_handle(HANDLE h, std::string& out_utf8) {
 
     if (!wide_to_utf8(buf, out_utf8)) return false;
     out_utf8 = normalize_slashes(std::move(out_utf8));
+    // Normalize DOS drive letter to uppercase; leave directory and file component casing exact
+    // as returned by GetFinalPathNameByHandleW so case-sensitive NTFS directories stay distinct.
+    out_utf8[0] = char(std::toupper(static_cast<unsigned char>(out_utf8[0])));
     return true;
 }
 
@@ -155,8 +168,7 @@ bool verify_win32_handle(HANDLE h, const std::string& canon_sa, const std::strin
     actual_id.size = (uint64_t(info.nFileSizeHigh) << 32) | uint64_t(info.nFileSizeLow);
 
     if (!final_path_of_handle(h, final_path)) return fail(error, "cannot resolve canonical bank path");
-    std::vector<std::string> check_cands;
-    if (!resolve_bank_path(final_path, canon_sa, canon_data, check_cands, nullptr))
+    if (!canonical_path_within_dir(final_path, canon_sa) && !canonical_path_within_dir(final_path, canon_data))
         return fail(error, "bank path resolves outside allowed game data directories");
 
     if (expected_id) {
@@ -260,7 +272,7 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
         };
         out.file = std::make_shared<SharedFile>(std::move(primary), std::move(reopen));
         out.canonical_path = final_path;
-        out.cache_key = to_lower_ascii(final_path);
+        out.cache_key = final_path;
         return true;
     }
     return fail(error, "cannot open bank file");
@@ -293,8 +305,7 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
             return fail(error, "bank path changed while opening");
         }
         const std::string final_path(resolved);
-        std::vector<std::string> check_cands;
-        if (!resolve_bank_path(final_path, canon_sa, canon_data, check_cands, nullptr)) {
+        if (!canonical_path_within_dir(final_path, canon_sa) && !canonical_path_within_dir(final_path, canon_data)) {
             ::close(fd);
             return fail(error, "bank path resolves outside allowed game data directories");
         }
