@@ -61,6 +61,8 @@ struct RadicalTypeDesc {
     int32_t type_enum;    // ECMA-335 Il2CppTypeEnum (0x01..0x1e)
     bool byref;
     const char* full_name;
+    const RadicalTypeDesc* element_type;  // non-null for SZArray (0x1d), MDArray (0x14), Pointer (0x0f)
+    uint8_t array_rank;                   // 1 for SZArray, rank for MDArray, 0 otherwise
 };
 
 constexpr size_t kRadicalInvalidFieldOffset = static_cast<size_t>(-1);
@@ -97,7 +99,8 @@ struct RadicalClassDesc {
     const char* image_name;      // e.g. "Assembly-CSharp.dll"
     const char* namespaze;
     const char* name;
-    const char* full_name;
+    const char* full_name;       // IL2CPP-style full name ('/' for nested)
+    const char* clr_full_name;   // CLR/MS-NRBF full name ('+' for nested, [[...]] for closed generics)
     const Dn2CppTypeInfo* parent_ti;
     const Dn2CppTypeInfo* declaring_ti;
     const Dn2CppTypeInfo* element_ti;
@@ -132,13 +135,21 @@ struct RadicalModuleRegistration {
     uint32_t assembly_count;
     void (*init_runtime)();          // runs dn2cpp InitCalls + module cctors
     void (*reset_thread_statics)();  // zeros generated scalar thread_local [ThreadStatic] slots on detach
+    int32_t (*stream_read)(Dn2CppObject* stream, Dn2CppArrayN* buf, int32_t offset, int32_t count);
+    void (*stream_write)(Dn2CppObject* stream, Dn2CppArrayN* buf, int32_t offset, int32_t count);
+    const Dn2CppTypeInfo* serialization_exception_ti;
 };
 
 // Called by generated epilogue inside il2cpp_init().
 extern "C" void dn2cpp_radical_register_module(const RadicalModuleRegistration* reg);
+extern "C" const RadicalModuleRegistration* dn2cpp_radical_get_module_reg();
 
 // Called by generated RadicalCallIntrinsics sites for UnityEngine.* / game InternalCalls.
 extern "C" void* dn2cpp_radical_resolve_icall(const char* name);
+
+// Clean-room MS-NRBF BinaryFormatter entry points (runtime/dn2cpp/dn2cpp_nrbf.cpp).
+extern "C" void dn2cpp_radical_bf_serialize(Dn2CppObject* stream, Dn2CppObject* graph);
+extern "C" Dn2CppObject* dn2cpp_radical_bf_deserialize(Dn2CppObject* stream);
 
 // Provided by generated epilogue (generated.cpp).
 extern "C" void dn2cpp_radical_bootstrap_generated();
