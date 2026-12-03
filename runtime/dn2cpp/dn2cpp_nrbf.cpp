@@ -566,8 +566,8 @@ struct NrbfMetaIndex {
 
     std::vector<SerialFieldInfo> collect_serial_fields(const RadicalClassDesc* cd) {
         std::vector<SerialFieldInfo> out;
+        std::vector<SerialFieldInfo> private_bases;
         if (!cd) return out;
-        std::unordered_set<std::string> seen_names;
         const RadicalClassDesc* cur = cd;
         int depth = 0;
         while (cur && depth < 64) {
@@ -586,21 +586,29 @@ struct NrbfMetaIndex {
                 SerialFieldInfo sf{};
                 sf.desc = f;
                 sf.owner = cur;
-                bool is_private_base = (cur != cd) && ((f->flags & kFieldAttrAccessMask) == kFieldAttrPrivate);
-                std::string fname = f->name ? f->name : "";
-                if (cur != cd && (is_private_base || seen_names.count(fname) != 0)) {
-                    std::string owner_name = cur->name ? cur->name : "";
-                    sf.wire_name = owner_name + "+" + fname;
-                } else {
-                    sf.wire_name = fname;
-                }
-                seen_names.insert(fname);
                 sf.field_ti = resolve_td_ti(f->type);
                 sf.prim = sf.field_ti ? prim_from_ti(sf.field_ti)
                                       : (f->type ? prim_from_type_enum(f->type->type_enum) : kPrimNone);
-                out.push_back(std::move(sf));
+                // Match .NET FormatterServices.GetSerializableMembers ordering:
+                // 1) derived type's own fields + non-private inherited fields (bare names, derived-to-base)
+                // 2) private inherited fields (prefixed with "BaseName+", derived-to-base)
+                // Matching this exact order preserves .NET Framework's index-matched fast path for
+                // shadowed public/protected/internal base fields.
+                bool is_private_base = (cur != cd) && ((f->flags & kFieldAttrAccessMask) == kFieldAttrPrivate);
+                std::string fname = f->name ? f->name : "";
+                if (is_private_base) {
+                    std::string owner_name = cur->name ? cur->name : "";
+                    sf.wire_name = owner_name + "+" + fname;
+                    private_bases.push_back(std::move(sf));
+                } else {
+                    sf.wire_name = fname;
+                    out.push_back(std::move(sf));
+                }
             }
             cur = cur->parent_ti ? find_by_ti(cur->parent_ti) : nullptr;
+        }
+        for (auto& pf : private_bases) {
+            out.push_back(std::move(pf));
         }
         return out;
     }
@@ -1298,6 +1306,9 @@ struct NrbfSerializer {
             const auto& sf = fields[i];
             const auto& tw = wire_types[i];
             // For inline (unboxed) structs, RadicalFieldDesc::offset includes sizeof(Dn2CppObject).
+            if (!is_boxed && cd->is_valuetype && sf.desc->offset < sizeof(Dn2CppObject)) {
+                throw_serialization_error("Invalid value-type field offset during NRBF serialization.");
+            }
             size_t rel_off = (!is_boxed && cd->is_valuetype) ? (sf.desc->offset - sizeof(Dn2CppObject)) : sf.desc->offset;
             const uint8_t* field_ptr = data_ptr + rel_off;
 
@@ -1758,8 +1769,11 @@ struct NrbfDeserializer {
     }
 
     static const RadicalFieldDesc* match_field(const RadicalClassDesc* cd, const std::string& wire_name,
+                                               const std::unordered_set<const RadicalFieldDesc*>& assigned,
                                                const RadicalClassDesc** out_owner) {
-        // Handle "BaseClassName+fieldName" disambiguated base-class member names.
+        // Handle "BaseClassName+fieldName" disambiguated base-class member names, and bind
+        // duplicate bare names (shadowed non-private base fields) in derived-to-base order by
+        // preferring the first unassigned matching field.
         size_t plus = wire_name.rfind('+');
         std::string wanted_owner;
         std::string wanted_field = wire_name;
@@ -1769,8 +1783,12 @@ struct NrbfDeserializer {
         }
         const RadicalClassDesc* cur = cd;
         int depth = 0;
-        const RadicalFieldDesc* fallback = nullptr;
-        const RadicalClassDesc* fallback_owner = nullptr;
+        const RadicalFieldDesc* exact_assigned = nullptr;
+        const RadicalClassDesc* exact_assigned_owner = nullptr;
+        const RadicalFieldDesc* fallback_unassigned = nullptr;
+        const RadicalClassDesc* fallback_unassigned_owner = nullptr;
+        const RadicalFieldDesc* fallback_assigned = nullptr;
+        const RadicalClassDesc* fallback_assigned_owner = nullptr;
         while (cur && depth < 64) {
             ++depth;
             if (cur->ti == &dn2cpp_object_type) break;
@@ -1779,24 +1797,51 @@ struct NrbfDeserializer {
                 if ((f->flags & (kFieldAttrStatic | kFieldAttrLiteral | kFieldAttrNotSerialized)) != 0) continue;
                 if (f->offset == kRadicalInvalidFieldOffset) continue;
                 if (f->name && wanted_field == f->name) {
+                    bool is_assigned = assigned.count(f) != 0;
                     if (wanted_owner.empty() || (cur->name && wanted_owner == cur->name)) {
-                        if (out_owner) *out_owner = cur;
-                        return f;
-                    }
-                    if (!fallback) {
-                        fallback = f;
-                        fallback_owner = cur;
+                        if (!is_assigned) {
+                            if (out_owner) *out_owner = cur;
+                            return f;
+                        }
+                        if (!exact_assigned) {
+                            exact_assigned = f;
+                            exact_assigned_owner = cur;
+                        }
+                    } else if (!is_assigned) {
+                        if (!fallback_unassigned) {
+                            fallback_unassigned = f;
+                            fallback_unassigned_owner = cur;
+                        }
+                    } else if (!fallback_assigned) {
+                        fallback_assigned = f;
+                        fallback_assigned_owner = cur;
                     }
                 }
             }
             cur = cur->parent_ti ? meta_index().find_by_ti(cur->parent_ti) : nullptr;
         }
-        if (out_owner) *out_owner = fallback_owner;
-        return fallback;
+        if (exact_assigned) {
+            if (out_owner) *out_owner = exact_assigned_owner;
+            return exact_assigned;
+        }
+        if (fallback_unassigned) {
+            if (out_owner) *out_owner = fallback_unassigned_owner;
+            return fallback_unassigned;
+        }
+        if (out_owner) *out_owner = fallback_assigned_owner;
+        return fallback_assigned;
     }
 
     static void store_unboxed_value(const Dn2CppTypeInfo* target_ti, uint8_t* dst, Dn2CppObject* box) {
-        if (!box || !target_ti) return;
+        if (!target_ti) {
+            throw_serialization_error("Missing target type metadata while unboxing NRBF value-type.");
+        }
+        if (!box) {
+            throw_serialization_error("Cannot unbox null into NRBF value-type slot.");
+        }
+        if (box->type != target_ti) {
+            throw_serialization_error("Type mismatch while unboxing NRBF value-type.");
+        }
         NrbfPrimitiveType p = prim_from_ti(target_ti);
         if (p == kPrimNone && (target_ti->flags & DN2CPP_TF_ENUM) != 0) {
             const Dn2CppTypeInfo* u = target_ti->enumUnderlying ? target_ti->enumUnderlying : &dn2cpp_int32_type;
@@ -1807,6 +1852,9 @@ struct NrbfDeserializer {
             NrbfSerializer::read_boxed_primitive(box, p, raw);
             std::memcpy(dst, raw, static_cast<size_t>(prim_storage_size(p)));
             return;
+        }
+        if ((target_ti->flags & DN2CPP_TF_VALUETYPE) == 0) {
+            throw_serialization_error("Target slot is not a value type.");
         }
         int32_t sz = packed_elem_size(target_ti);
         if (sz > 0) {
@@ -1874,9 +1922,10 @@ struct NrbfDeserializer {
         if (depth > kMaxRecursionDepth) {
             throw_serialization_error("NRBF object graph exceeds maximum recursion depth.");
         }
+        std::unordered_set<const RadicalFieldDesc*> assigned;
         for (const auto& m : meta.members) {
             const RadicalClassDesc* fowner = nullptr;
-            const RadicalFieldDesc* fd = cd ? match_field(cd, m.name, &fowner) : nullptr;
+            const RadicalFieldDesc* fd = cd ? match_field(cd, m.name, assigned, &fowner) : nullptr;
             if (!fd) {
                 // Version-tolerant: skip extra/unknown fields cleanly.
                 if (m.btype == kBinPrimitive) {
@@ -1886,7 +1935,11 @@ struct NrbfDeserializer {
                 }
                 continue;
             }
+            assigned.insert(fd);
 
+            if (!is_boxed && cd->is_valuetype && fd->offset < sizeof(Dn2CppObject)) {
+                throw_serialization_error("Invalid value-type field offset during NRBF deserialization.");
+            }
             size_t rel_off = (!is_boxed && cd->is_valuetype) ? (fd->offset - sizeof(Dn2CppObject)) : fd->offset;
             uint8_t* field_ptr = data_ptr + rel_off;
             const Dn2CppTypeInfo* field_ti = resolve_td_ti(fd->type);
@@ -1969,18 +2022,24 @@ struct NrbfDeserializer {
             }
 
             const RadicalClassDesc* cd = meta_ptr->resolved_cd;
-            if (!cd && target_ti) cd = meta_index().find_by_ti(target_ti);
+            if (!cd || !target_ti || cd->ti != target_ti || !cd->is_valuetype) {
+                throw_serialization_error("Type mismatch in NRBF inline value-type record.");
+            }
+            if (cd->cctor_ensure) {
+                cd->cctor_ensure();
+            }
 
-            if (cd && cd->is_enum) {
+            if (cd->is_enum) {
                 NrbfPrimitiveType up = enum_underlying_prim(cd);
                 uint8_t raw[16] = {};
                 bool got = false;
                 for (const auto& m : meta_ptr->members) {
                     if (m.btype == kBinPrimitive && m.name == "value__") {
-                        r.read_prim_raw(m.prim, raw);
-                        if (m.prim == up) {
-                            std::memcpy(dst, raw, static_cast<size_t>(prim_storage_size(up)));
+                        if (m.prim != up) {
+                            throw_serialization_error("Enum underlying type mismatch in NRBF stream.");
                         }
+                        r.read_prim_raw(m.prim, raw);
+                        std::memcpy(dst, raw, static_cast<size_t>(prim_storage_size(up)));
                         got = true;
                     } else if (m.btype == kBinPrimitive) {
                         r.skip_prim(m.prim);
@@ -1996,7 +2055,7 @@ struct NrbfDeserializer {
             }
 
             read_class_members_into(*meta_ptr, cd, dst, false, owner_root_idx, depth + 1);
-            if (oid > 0 && cd && cd->ti) {
+            if (oid > 0 && cd->ti) {
                 Dn2CppObject* box = dn2cpp_array_box_element(cd->ti, dst, packed_elem_size(cd->ti), false);
                 register_object(oid, box);
             }
@@ -2027,6 +2086,10 @@ struct NrbfDeserializer {
             return;
         }
         Dn2CppObject* obj = read_record_after_tag(rt, depth + 1, false);
+        if (obj && expected_ti && expected_ti != &dn2cpp_object_type &&
+            !dn2cpp_typeinfo_assignable(obj->type, expected_ti)) {
+            throw_serialization_error("Type mismatch while reading NRBF reference.");
+        }
         std::memcpy(dst, &obj, sizeof(obj));
         dn2cpp_gc_write_barrier(dst);
     }
@@ -2079,6 +2142,10 @@ struct NrbfDeserializer {
             return nullptr;
         }
 
+        // TypeAttributes.Interface (0x0020) | TypeAttributes.Abstract (0x0080)
+        if ((cd->il_flags & (0x0020u | 0x0080u)) != 0) {
+            throw_serialization_error_str("Cannot instantiate abstract or interface type '" + meta_ptr->class_name + "'.");
+        }
         if (cd->cctor_ensure) {
             cd->cctor_ensure();
         }
@@ -2088,6 +2155,9 @@ struct NrbfDeserializer {
             uint8_t raw[16] = {};
             for (const auto& m : meta_ptr->members) {
                 if (m.btype == kBinPrimitive && m.name == "value__") {
+                    if (m.prim != up) {
+                        throw_serialization_error("Enum underlying type mismatch in NRBF stream.");
+                    }
                     r.read_prim_raw(m.prim, raw);
                 } else if (m.btype == kBinPrimitive) {
                     r.skip_prim(m.prim);
@@ -2141,6 +2211,10 @@ struct NrbfDeserializer {
                 ++idx;
             } else {
                 Dn2CppObject* item = read_record_after_tag(rt, depth + 1, false);
+                if (item && elem_ti && elem_ti != &dn2cpp_object_type &&
+                    !dn2cpp_typeinfo_assignable(item->type, elem_ti)) {
+                    throw_serialization_error("Type mismatch while reading NRBF array element.");
+                }
                 elems[idx] = item;
                 dn2cpp_gc_write_barrier(&elems[idx]);
                 ++idx;
@@ -2235,11 +2309,32 @@ struct NrbfDeserializer {
                 int32_t idx = 0;
                 while (idx < total) {
                     uint8_t rt = r.read_u8();
-                    if (rt == kRecObjectNull) { ++idx; }
-                    else if (rt == kRecObjectNullMultiple256) { idx += r.read_u8(); }
-                    else if (rt == kRecObjectNullMultiple) { idx += r.read_i32(); }
-                    else if (rt == kRecMemberReference) { (void)r.read_i32(); ++idx; }
-                    else { (void)read_record_after_tag(rt, depth + 1, true); ++idx; }
+                    while (rt == kRecBinaryLibrary) {
+                        int32_t lib_id = r.read_i32();
+                        libraries[lib_id] = r.read_lps();
+                        rt = r.read_u8();
+                    }
+                    if (rt == kRecObjectNull) {
+                        ++idx;
+                    } else if (rt == kRecObjectNullMultiple256) {
+                        uint8_t cnt = r.read_u8();
+                        if (cnt == 0 || cnt > total - idx) {
+                            throw_serialization_error("ObjectNullMultiple256 exceeds unresolved array bounds.");
+                        }
+                        idx += cnt;
+                    } else if (rt == kRecObjectNullMultiple) {
+                        int32_t cnt = r.read_i32();
+                        if (cnt <= 0 || cnt > total - idx) {
+                            throw_serialization_error("ObjectNullMultiple exceeds unresolved array bounds.");
+                        }
+                        idx += cnt;
+                    } else if (rt == kRecMemberReference) {
+                        (void)r.read_i32();
+                        ++idx;
+                    } else {
+                        (void)read_record_after_tag(rt, depth + 1, true);
+                        ++idx;
+                    }
                 }
             }
             return nullptr;
@@ -2409,22 +2504,27 @@ struct NrbfDeserializer {
             if (!first_obj && obj) first_obj = obj;
         }
 
-        // Resolve all deferred references (forward refs and cyclic object graphs).
-        for (const auto& fix : fixups) {
-            auto it = id_to_root.find(fix.ref_id);
-            if (it == id_to_root.end()) {
-                throw_serialization_error("NRBF stream contains unresolved object reference.");
-            }
-            Dn2CppObject* target = roots.get(it->second);
-            if (fix.unbox_to_value) {
-                store_unboxed_value(fix.expected_ti, fix.slot_ptr, target);
-            } else {
-                if (target && fix.expected_ti && fix.expected_ti != &dn2cpp_object_type &&
-                    !dn2cpp_typeinfo_assignable(target->type, fix.expected_ti)) {
-                    throw_serialization_error("Type mismatch while resolving NRBF reference.");
+        // Resolve all deferred references in two passes: reference slots first so boxed structs
+        // with forward reference fields are populated before any unbox copy runs.
+        for (int pass = 0; pass < 2; ++pass) {
+            bool want_unbox = (pass == 1);
+            for (const auto& fix : fixups) {
+                if (fix.unbox_to_value != want_unbox) continue;
+                auto it = id_to_root.find(fix.ref_id);
+                if (it == id_to_root.end()) {
+                    throw_serialization_error("NRBF stream contains unresolved object reference.");
                 }
-                std::memcpy(fix.slot_ptr, &target, sizeof(target));
-                dn2cpp_gc_write_barrier(fix.slot_ptr);
+                Dn2CppObject* target = roots.get(it->second);
+                if (fix.unbox_to_value) {
+                    store_unboxed_value(fix.expected_ti, fix.slot_ptr, target);
+                } else {
+                    if (target && fix.expected_ti && fix.expected_ti != &dn2cpp_object_type &&
+                        !dn2cpp_typeinfo_assignable(target->type, fix.expected_ti)) {
+                        throw_serialization_error("Type mismatch while resolving NRBF reference.");
+                    }
+                    std::memcpy(fix.slot_ptr, &target, sizeof(target));
+                    dn2cpp_gc_write_barrier(fix.slot_ptr);
+                }
             }
         }
 

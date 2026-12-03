@@ -193,6 +193,10 @@ def main():
         "$bf = New-Object System.Runtime.Serialization.Formatters.Binary.BinaryFormatter; "
         f"$fs = [System.IO.File]::OpenRead('{bf_file}'); "
         "try { $obj = $bf.Deserialize($fs) } finally { $fs.Close() }; "
+        "$baseShadow = ([RadicalBridgeTest.BaseSaveRecord]$obj.derived).GetType().BaseType.GetField('shadowed').GetValue($obj.derived); "
+        "if ($obj.derived.shadowed -ne 'derived-shadow' -or $baseShadow -ne 'base-shadow') { "
+        "  throw \"NET4 shadowed mismatch: derived=$($obj.derived.shadowed) base=$baseShadow\" "
+        "}; "
         f"$fs2 = [System.IO.File]::Create('{net4_file}'); "
         "try { $bf.Serialize($fs2, $obj) } finally { $fs2.Close() };"
     )

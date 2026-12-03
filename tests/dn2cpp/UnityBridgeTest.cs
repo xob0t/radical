@@ -555,6 +555,88 @@ namespace RadicalBridgeTest
             catch (SerializationException) { caughtHugeArr = true; }
             if (!caughtHugeArr) return 408;
 
+            // 5. Type-safety regressions: mismatched inline struct record, mismatched ref into struct slot,
+            //    and mismatched inline ref record must all throw SerializationException without corrupting slots.
+            bool caughtBadStructInline = false;
+            try
+            {
+                // SerializedStreamHeader + BinaryLibrary(2, UnityBridgeTest) + ClassWithMembersAndTypes(1, FullSavePayload,
+                // member "pt" of type Class) whose inline value record claims to be SerializedStats (wrong class!)
+                using (var ms = new MemoryStream())
+                using (var bw = new BinaryWriter(ms, Encoding.UTF8))
+                {
+                    bw.Write((byte)0); bw.Write(1); bw.Write(-1); bw.Write(1); bw.Write(0);
+                    bw.Write((byte)12); bw.Write(2); bw.Write("UnityBridgeTest");
+                    bw.Write((byte)5); bw.Write(1); bw.Write("RadicalBridgeTest.FullSavePayload");
+                    bw.Write(1); bw.Write("pt");
+                    bw.Write((byte)4); bw.Write("RadicalBridgeTest.PointStruct"); bw.Write(2);
+                    bw.Write(2);
+                    // Inline class record for wrong type (SerializedStats instead of PointStruct)
+                    bw.Write((byte)5); bw.Write(-1); bw.Write("RadicalBridgeTest.SerializedStats");
+                    bw.Write(1); bw.Write("maxHp");
+                    bw.Write((byte)0); bw.Write((byte)8);
+                    bw.Write(2);
+                    bw.Write(999);
+                    bw.Write((byte)11);
+                    bw.Flush();
+                    ms.Position = 0;
+                    bf.Deserialize(ms);
+                }
+            }
+            catch (SerializationException) { caughtBadStructInline = true; }
+            if (!caughtBadStructInline) return 409;
+
+            bool caughtBadStructRef = false;
+            try
+            {
+                // MemberReference pointing to a SerializedStats object for value-type field "pt"
+                using (var ms = new MemoryStream())
+                using (var bw = new BinaryWriter(ms, Encoding.UTF8))
+                {
+                    bw.Write((byte)0); bw.Write(1); bw.Write(-1); bw.Write(1); bw.Write(0);
+                    bw.Write((byte)12); bw.Write(2); bw.Write("UnityBridgeTest");
+                    bw.Write((byte)5); bw.Write(1); bw.Write("RadicalBridgeTest.FullSavePayload");
+                    bw.Write(1); bw.Write("pt");
+                    bw.Write((byte)4); bw.Write("RadicalBridgeTest.PointStruct"); bw.Write(2);
+                    bw.Write(2);
+                    bw.Write((byte)9); bw.Write(3);
+                    bw.Write((byte)5); bw.Write(3); bw.Write("RadicalBridgeTest.SerializedStats");
+                    bw.Write(1); bw.Write("maxHp");
+                    bw.Write((byte)0); bw.Write((byte)8);
+                    bw.Write(2);
+                    bw.Write(123);
+                    bw.Write((byte)11);
+                    bw.Flush();
+                    ms.Position = 0;
+                    bf.Deserialize(ms);
+                }
+            }
+            catch (SerializationException) { caughtBadStructRef = true; }
+            if (!caughtBadStructRef) return 410;
+
+            bool caughtBadInlineRef = false;
+            try
+            {
+                // Inline BinaryObjectString stuffed into reference field "nested" (expects NestedEntry)
+                using (var ms = new MemoryStream())
+                using (var bw = new BinaryWriter(ms, Encoding.UTF8))
+                {
+                    bw.Write((byte)0); bw.Write(1); bw.Write(-1); bw.Write(1); bw.Write(0);
+                    bw.Write((byte)12); bw.Write(2); bw.Write("UnityBridgeTest");
+                    bw.Write((byte)5); bw.Write(1); bw.Write("RadicalBridgeTest.FullSavePayload");
+                    bw.Write(1); bw.Write("nested");
+                    bw.Write((byte)4); bw.Write("RadicalBridgeTest.FullSavePayload+NestedEntry"); bw.Write(2);
+                    bw.Write(2);
+                    bw.Write((byte)6); bw.Write(3); bw.Write("not-a-nested-entry");
+                    bw.Write((byte)11);
+                    bw.Flush();
+                    ms.Position = 0;
+                    bf.Deserialize(ms);
+                }
+            }
+            catch (SerializationException) { caughtBadInlineRef = true; }
+            if (!caughtBadInlineRef) return 411;
+
             return 0;
         }
 
@@ -579,6 +661,7 @@ namespace RadicalBridgeTest
             if (loaded.nested == null || loaded.nested.key != "level-1" || loaded.nested.count != 99) return 511;
             if (loaded.sharedA == null || !object.ReferenceEquals(loaded.sharedA, loaded.sharedB)) return 512;
             if (loaded.derived == null || loaded.derived.basePublic != 111 || loaded.derived.derivedVal != 222 || loaded.derived.GetBaseSecret() != 333) return 513;
+            if (loaded.derived.shadowed != "derived-shadow" || ((BaseSaveRecord)loaded.derived).shadowed != "base-shadow") return 521;
             if (loaded.arrInt == null || loaded.arrInt.Length != 4 || loaded.arrInt[1] != -20) return 514;
             if (loaded.arrStr == null || loaded.arrStr.Length != 6 || loaded.arrStr[4] != "b") return 515;
             if (loaded.jaggedInt == null || loaded.jaggedInt[0][1] != 2 || loaded.jaggedInt[1] != null || loaded.jaggedInt[2][2] != 5) return 516;
