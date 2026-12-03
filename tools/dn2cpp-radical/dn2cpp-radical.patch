@@ -1,5 +1,5 @@
 diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
-index e4dd0c8..0a602a0 100644
+index e4dd0c8..9d7d8a0 100644
 --- a/runtime/core/dn2cpp_gc.cpp
 +++ b/runtime/core/dn2cpp_gc.cpp
 @@ -22,8 +22,8 @@
@@ -13,7 +13,24 @@ index e4dd0c8..0a602a0 100644
  #endif
  #ifdef _WIN32
  // GetLastError() for dn2cpp_pinvoke_capture_last_error. NOMINMAX / WIN32_LEAN_AND_MEAN
-@@ -1331,8 +1331,10 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
+@@ -507,6 +507,16 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
+     if (selfRoots)
+         dn2cpp_gc_register_host_image_roots();
+ #endif
++#ifdef __vita__
++    // PS Vita NOSYS builds set GC_DONT_REGISTER_MAIN_STATIC_DATA=1 so bdwgc does
++    // not probe unmapped addresses; register the eboot's .data/.bss range explicitly
++    // so C# static fields and runtime root globals stay live across collections.
++    {
++        extern char __data_start[];
++        extern char _end[];
++        GC_add_roots(__data_start, _end);
++    }
++#endif
+ #ifdef __EMSCRIPTEN__
+     // bdwgc's EMSCRIPTEN arm reports an empty static-data root range
+     // (gcconfig.h: DATASTART == DATAEND), so no data-segment global — neither a
+@@ -1331,8 +1341,10 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
      // equivalent (note the reversed (size, alignment) argument order), paired
      // with _aligned_free/_aligned_realloc below rather than plain free/realloc
      // (mixing the two allocator families corrupts the heap on Windows).
@@ -25,7 +42,7 @@ index e4dd0c8..0a602a0 100644
  #elif defined(__ANDROID__)
      // Bionic's own aligned_alloc requires API 28+; posix_memalign is available
      // from a much lower API and is freed with plain free() just like
-@@ -1355,7 +1357,7 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
+@@ -1355,7 +1367,7 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
  // to a plain AlignedAlloc, matching realloc / .NET.
  void* dn2cpp_native_aligned_realloc(void* ptr, size_t byteCount, size_t alignment)
  {
@@ -34,7 +51,7 @@ index e4dd0c8..0a602a0 100644
      // _aligned_realloc does its own copy-and-free (and behaves like
      // _aligned_malloc when ptr is null), so no manual copy is needed here —
      // unlike the portable arm below, which has no such primitive to call.
-@@ -1393,7 +1395,7 @@ void* dn2cpp_native_aligned_realloc(void* ptr, size_t byteCount, size_t alignmen
+@@ -1393,7 +1405,7 @@ void* dn2cpp_native_aligned_realloc(void* ptr, size_t byteCount, size_t alignmen
  
  void dn2cpp_native_aligned_free(void* ptr)
  {
@@ -56,6 +73,117 @@ index 873abc8..236cc50 100644
  typedef unsigned __int128 dec_u128;
  #else
  // Real MSVC (cl.exe) has no 128-bit integer type, not even as an extension
+diff --git a/runtime/core/intrinsics/dn2cpp_system_io.cpp b/runtime/core/intrinsics/dn2cpp_system_io.cpp
+index 1680e56..1a6ceda 100644
+--- a/runtime/core/intrinsics/dn2cpp_system_io.cpp
++++ b/runtime/core/intrinsics/dn2cpp_system_io.cpp
+@@ -108,6 +108,26 @@ static inline bool dn2cpp_is_drive_letter(char16_t c)
+ }
+ #endif
+ 
++#if defined(__vita__)
++// PS Vita device paths ("ux0:data/...", "app0:/...", "ur0:...", "uma0:..."):
++// returns the length of "<device>:" (plus an optional following slash), or 0 if none.
++static int32_t dn2cpp_vita_device_prefix_len(const char16_t* s, int32_t len)
++{
++    if (!s || len < 2) return 0;
++    for (int32_t i = 0; i < len; ++i)
++    {
++        char16_t c = s[i];
++        if (c == u'/' || c == u'\\') return 0;
++        if (c == u':')
++        {
++            if (i == 0) return 0;
++            return (i + 1 < len && (s[i + 1] == u'/' || s[i + 1] == u'\\')) ? (i + 2) : (i + 1);
++        }
++    }
++    return 0;
++}
++#endif
++
+ int32_t dn2cpp_path_is_rooted(Dn2CppString* p)
+ {
+     if (p == nullptr || p->length == 0) return 0;
+@@ -115,6 +135,8 @@ int32_t dn2cpp_path_is_rooted(Dn2CppString* p)
+ #if defined(_WIN32)
+     // A drive qualifier ("C:") also roots a Windows path (PathInternal.IsPathRooted).
+     if (p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':') return 1;
++#elif defined(__vita__)
++    if (dn2cpp_vita_device_prefix_len(p->chars, p->length) > 0) return 1;
+ #endif
+     return 0;
+ }
+@@ -140,6 +162,9 @@ Dn2CppString* dn2cpp_path_get_directory_name(Dn2CppString* p)
+     // the drive-relative "C:foo" (no separator after the colon) roots at "C:".
+     if (rootLen == 0 && p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':')
+         rootLen = (p->length > 2 && dn2cpp_is_dir_sep(p->chars[2])) ? 3 : 2;
++#elif defined(__vita__)
++    if (rootLen == 0)
++        rootLen = dn2cpp_vita_device_prefix_len(p->chars, p->length);
+ #endif
+     int32_t end = p->length;
+     if (end <= rootLen) return nullptr;
+@@ -406,6 +431,52 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
+     dn2cpp_path_check_resolvable(p);
+     // Lexical normalization preserves managed code units; only the OS cwd is decoded.
+     std::u16string combined;
++#if defined(__vita__)
++    int32_t devLen = dn2cpp_vita_device_prefix_len(p->chars, p->length);
++    if (devLen > 0 || p->chars[0] == u'/' || p->chars[0] == u'\\')
++    {
++        combined.assign(p->chars, p->length);
++    }
++    else
++    {
++        Dn2CppString* cwd = dn2cpp_env_get_current_directory();
++        combined.assign(cwd->chars, cwd->length);
++        if (!combined.empty() && combined.back() != u'/' && combined.back() != u':')
++            combined += u'/';
++        combined.append(p->chars, p->length);
++    }
++    for (char16_t& ch : combined)
++        if (ch == u'\\') ch = u'/';
++    std::u16string prefix = u"/";
++    size_t startIdx = 0;
++    int32_t combDev = dn2cpp_vita_device_prefix_len(combined.data(), static_cast<int32_t>(combined.size()));
++    if (combDev > 0)
++    {
++        prefix = combined.substr(0, static_cast<size_t>(combDev));
++        startIdx = static_cast<size_t>(combDev);
++    }
++    bool endsSep = combined.size() > startIdx && combined.back() == u'/';
++    std::vector<std::u16string> stack;
++    for (size_t i = startIdx; i < combined.size();)
++    {
++        if (combined[i] == u'/') { i++; continue; }
++        size_t j = i;
++        while (j < combined.size() && combined[j] != u'/') j++;
++        std::u16string seg = combined.substr(i, j - i);
++        if (seg == u".") { /* skip */ }
++        else if (seg == u"..") { if (!stack.empty()) stack.pop_back(); }
++        else stack.push_back(seg);
++        i = j;
++    }
++    std::u16string out = prefix;
++    for (size_t k = 0; k < stack.size(); k++)
++    {
++        if (k) out += u'/';
++        out += stack[k];
++    }
++    if (endsSep && !stack.empty()) out += u'/';
++    return dn2cpp_string_from_chars(out.data(), dn2cpp_string_checked_length(static_cast<int64_t>(out.size())));
++#else
+     if (p->chars[0] == u'/')
+     {
+         combined.assign(p->chars, p->length);
+@@ -440,6 +511,7 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
+     }
+     if (endsSep && !stack.empty()) out += u'/';
+     return dn2cpp_string_from_chars(out.data(), dn2cpp_string_checked_length(static_cast<int64_t>(out.size())));
++#endif
+ }
+ #endif // _WIN32
+ 
 diff --git a/runtime/core/intrinsics/dn2cpp_system_math.cpp b/runtime/core/intrinsics/dn2cpp_system_math.cpp
 index 7aca11e..4fc1bcf 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_math.cpp
@@ -148,10 +276,10 @@ index 29c54f0..49df120 100644
          // The degraded stack-trace objects and the Parallel.For/ForEach result
          // struct referenced without their defining IL (a signature naming them
 diff --git a/src/Dn2Cpp.Transpiler/CppEmitter.cs b/src/Dn2Cpp.Transpiler/CppEmitter.cs
-index 2aab79c..b0418ec 100644
+index 2aab79c..414670a 100644
 --- a/src/Dn2Cpp.Transpiler/CppEmitter.cs
 +++ b/src/Dn2Cpp.Transpiler/CppEmitter.cs
-@@ -3564,6 +3564,21 @@ internal sealed partial class CppEmitter
+@@ -3564,6 +3564,30 @@ internal sealed partial class CppEmitter
      /// epilogue references type-infos only for types that are really there.</summary>
      internal bool IsEmitted(ClassInfo cls) => _emit.Contains(cls);
  
@@ -170,10 +298,19 @@ index 2aab79c..b0418ec 100644
 +        return HasEmittedStruct(cls) && !IsOpaque(carrier) && !carrier.IsDelegate;
 +    }
 +
++    /// <summary>Whether <paramref name="f"/> has emitted static storage in the generated header.</summary>
++    internal bool HasEmittedStaticField(FieldInfo f)
++    {
++        if (!f.IsStatic || f.IsLiteral) return false;
++        var cls = f.DeclaringClass;
++        if (_emit.Contains(cls) && !IsOpaque(cls) && !SkipsCanonicalMetadata(cls)) return true;
++        return _c.IntrinsicManagedStaticFields.Contains(f);
++    }
++
      /// <summary>The noted SZArray element types, keyed by the mangle that names
      /// their emitted <c>ti_arr_&lt;key&gt;</c> symbol — exposed so a backend
      /// epilogue can register the precise array type-infos of this compilation.</summary>
-@@ -5957,9 +5972,9 @@ internal sealed partial class CppEmitter
+@@ -5957,9 +5981,9 @@ internal sealed partial class CppEmitter
  
      // This pointer spelling is a value payload, not a managed object reference.
      private static bool IsRuntimeTypeHandleValue(TypeDesc type) =>
@@ -185,7 +322,7 @@ index 2aab79c..b0418ec 100644
  
      /// <summary>Emits (once per distinct C++ ABI shape) the signature-deduplicated
      /// invoker thunk for a reachable method and returns its name. The thunk
-@@ -9117,6 +9132,8 @@ internal sealed partial class CppEmitter
+@@ -9117,6 +9141,8 @@ internal sealed partial class CppEmitter
              return ise;
          // These runtime representations are sized only for the cache's gap walk;
          // ordinary explicit-layout support retains its existing field policy.

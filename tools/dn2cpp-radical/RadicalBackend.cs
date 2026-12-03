@@ -174,7 +174,7 @@ internal sealed class RadicalBackend : IEmitBackend
             };
         }
         if (t.Kind == TypeKind.Class && t.Class is not null)
-            return t.Class.IsValueType ? 0x11 : 0x12;
+            return (t.Class.IsValueType || t.Class.IsEnum) ? 0x11 : 0x12;
         return 0x12;
     }
 
@@ -408,7 +408,7 @@ internal sealed class RadicalBackend : IEmitBackend
                         }
                     }
 
-                    string offsetExpr = "0";
+                    string offsetExpr = "kRadicalInvalidFieldOffset";
                     string staticAddrExpr = "nullptr";
                     if (!f.IsStatic)
                     {
@@ -417,11 +417,28 @@ internal sealed class RadicalBackend : IEmitBackend
                             string baseOff = cls.IsValueType ? "sizeof(Dn2CppObject) + " : "";
                             offsetExpr = $"({baseOff}__builtin_offsetof({cls.CppStructName}, {f.CppName}))";
                         }
+                        else if (cls.FullName == "System.Exception")
+                        {
+                            offsetExpr = f.Name switch
+                            {
+                                "_message" => "__builtin_offsetof(Dn2CppExceptionObject, message)",
+                                "_innerException" => "__builtin_offsetof(Dn2CppExceptionObject, inner)",
+                                "_HResult" => "__builtin_offsetof(Dn2CppExceptionObject, hresult)",
+                                _ => "kRadicalInvalidFieldOffset",
+                            };
+                        }
+                        else if (cls.FullName == "System.AggregateException")
+                        {
+                            offsetExpr = f.Name switch
+                            {
+                                "m_innerExceptions" => "__builtin_offsetof(Dn2CppAggregateExceptionObject, innerExceptions)",
+                                _ => "kRadicalInvalidFieldOffset",
+                            };
+                        }
                     }
-                    else
+                    else if (!f.IsLiteral && emitter.HasEmittedStaticField(f))
                     {
-                        // Static fields with direct storage in generated C++ are left nullptr unless emitted.
-                        staticAddrExpr = "nullptr";
+                        staticAddrExpr = $"+[]() -> void* {{ return reinterpret_cast<void*>(&({f.CppStaticAccess})); }}";
                     }
 
                     fieldRows.Add(
@@ -519,9 +536,26 @@ internal sealed class RadicalBackend : IEmitBackend
                 string instSizeExpr = "static_cast<int32_t>(sizeof(Dn2CppObject))";
                 string valSizeExpr = "0";
                 string valAlignExpr = "4u";
-                if (cls.FullName == "System.Object")
+                string enumBaseExpr = "nullptr";
+                if (cls.IsEnum)
+                {
+                    var underTd = TypeDesc.MakePrimitive(cls.EnumUnderlying);
+                    string enumBaseVar = EmitTypeDesc(underTd);
+                    enumBaseExpr = "&" + enumBaseVar;
+                    string uCpp = StorageCppOfPrimitive(cls.EnumUnderlying);
+                    instSizeExpr = $"static_cast<int32_t>(sizeof(Dn2CppObject) + sizeof({uCpp}))";
+                    valSizeExpr = $"static_cast<int32_t>(sizeof({uCpp}))";
+                    valAlignExpr = $"static_cast<uint32_t>(alignof({uCpp}))";
+                }
+                else if (cls.FullName == "System.Object")
                 {
                     instSizeExpr = "static_cast<int32_t>(sizeof(Dn2CppObject))";
+                }
+                else if (TryStorageCppOfPrimitiveName(cls.FullName) is { } primCpp)
+                {
+                    instSizeExpr = $"static_cast<int32_t>(sizeof(Dn2CppObject) + sizeof({primCpp}))";
+                    valSizeExpr = $"static_cast<int32_t>(sizeof({primCpp}))";
+                    valAlignExpr = $"static_cast<uint32_t>(alignof({primCpp}))";
                 }
                 else if (emitter.HasEmittedStruct(cls))
                 {
@@ -537,13 +571,20 @@ internal sealed class RadicalBackend : IEmitBackend
                     }
                 }
 
+                uint ilFlags = 0u;
+                if (!cls.Handle.IsNil)
+                {
+                    ilFlags = (uint)cls.Module.Reader.GetTypeDefinition(cls.Handle).Attributes;
+                }
+                bool isGeneric = cls.GenericArity > 0;
+
                 string cvar = $"_rad_cls_{cid}";
                 sb.AppendLine($"static const RadicalClassDesc {cvar} = {{");
                 sb.AppendLine($"    {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(asmName)}, {RadicalCallIntrinsics.EscapeCppString(imgName)},");
                 sb.AppendLine($"    {RadicalCallIntrinsics.EscapeCppString(cls.Namespace ?? "")}, {RadicalCallIntrinsics.EscapeCppString(cls.Name)}, {RadicalCallIntrinsics.EscapeCppString(cls.FullName.Replace('+', '/'))},");
-                sb.AppendLine($"    {parentTiExpr}, {declTiExpr}, nullptr, &{byvalVar}, nullptr,");
-                sb.AppendLine($"    {instSizeExpr}, {valSizeExpr}, {valAlignExpr}, 0, 0u,");
-                sb.AppendLine($"    {(cls.IsValueType ? "true" : "false")}, {(cls.IsEnum ? "true" : "false")}, {(cls.IsAbstract ? "true" : "false")}, false, 0u,");
+                sb.AppendLine($"    {parentTiExpr}, {declTiExpr}, nullptr, &{byvalVar}, {enumBaseExpr},");
+                sb.AppendLine($"    {instSizeExpr}, {valSizeExpr}, {valAlignExpr}, 0, {ilFlags}u,");
+                sb.AppendLine($"    {((cls.IsValueType || cls.IsEnum) ? "true" : "false")}, {(cls.IsEnum ? "true" : "false")}, {(cls.IsAbstract ? "true" : "false")}, {(isGeneric ? "true" : "false")}, 0u,");
                 sb.AppendLine($"    {fieldsVar}, {fieldRows.Count}u, {methodsVar}, {methodRows.Count}u, {cctorExpr}");
                 sb.AppendLine("};");
                 classVars.Add("&" + cvar);
@@ -564,6 +605,44 @@ internal sealed class RadicalBackend : IEmitBackend
         sb.AppendLine("    dn2cpp_radical_register_module(&_rad_module_reg);");
         sb.AppendLine("}");
     }
+
+    private static string StorageCppOfPrimitive(PrimitiveTypeCode p) => p switch
+    {
+        PrimitiveTypeCode.Boolean => "uint8_t",
+        PrimitiveTypeCode.Char => "uint16_t",
+        PrimitiveTypeCode.SByte => "int8_t",
+        PrimitiveTypeCode.Byte => "uint8_t",
+        PrimitiveTypeCode.Int16 => "int16_t",
+        PrimitiveTypeCode.UInt16 => "uint16_t",
+        PrimitiveTypeCode.Int32 => "int32_t",
+        PrimitiveTypeCode.UInt32 => "uint32_t",
+        PrimitiveTypeCode.Int64 => "int64_t",
+        PrimitiveTypeCode.UInt64 => "uint64_t",
+        PrimitiveTypeCode.Single => "float",
+        PrimitiveTypeCode.Double => "double",
+        PrimitiveTypeCode.IntPtr => "intptr_t",
+        PrimitiveTypeCode.UIntPtr => "uintptr_t",
+        _ => "int32_t",
+    };
+
+    private static string? TryStorageCppOfPrimitiveName(string fullName) => fullName switch
+    {
+        "System.Boolean" => "uint8_t",
+        "System.Char" => "uint16_t",
+        "System.SByte" => "int8_t",
+        "System.Byte" => "uint8_t",
+        "System.Int16" => "int16_t",
+        "System.UInt16" => "uint16_t",
+        "System.Int32" => "int32_t",
+        "System.UInt32" => "uint32_t",
+        "System.Int64" => "int64_t",
+        "System.UInt64" => "uint64_t",
+        "System.Single" => "float",
+        "System.Double" => "double",
+        "System.IntPtr" => "intptr_t",
+        "System.UIntPtr" => "uintptr_t",
+        _ => null,
+    };
 
     private static void EmitTypedInvoker(StringBuilder sb, string invName, string sym, MethodInfo m)
     {

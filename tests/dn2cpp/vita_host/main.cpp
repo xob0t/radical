@@ -181,12 +181,14 @@ void* run_managed_test(void*) {
 
     logf("VITA_DN2CPP_OK ret=%d report=%s icalls=%d heap=%lld used=%lld exc=%s",
          ret_val, g_report, g_icall_hits, static_cast<long long>(heap_sz), static_cast<long long>(used_sz), exc_msg);
-    if (ret_val == 1195 && strcmp(g_report, "Awake:42") == 0 && g_icall_hits == 2 && strstr(exc_msg, "boom-from-managed")) {
+    bool passed = (ret_val == 1195 && strcmp(g_report, "Awake:42") == 0 && g_icall_hits == 2 &&
+                   strstr(exc_msg, "boom-from-managed") != nullptr);
+    if (passed) {
         logf("PASS");
     } else {
         logf("FAIL: unexpected result (want ret=1195 report=Awake:42)");
     }
-    return nullptr;
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(passed ? 1u : 0u));
 }
 
 }  // namespace
@@ -205,8 +207,10 @@ int main() {
         sceKernelExitProcess(1);
         return 1;
     }
-    pthread_join(th, nullptr);
+    void* thread_ret = nullptr;
+    pthread_join(th, &thread_ret);
+    int exit_code = (thread_ret != nullptr) ? 0 : 1;
     log_close();
-    sceKernelExitProcess(0);
-    return 0;
+    sceKernelExitProcess(exit_code);
+    return exit_code;
 }

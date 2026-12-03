@@ -208,8 +208,12 @@ int dn2cpp_pal_executable_path(char* buf, size_t size) {
     return 0;
 }
 
+extern void dn2cpp_throw_platform_not_supported(const char* message);
+
 void dn2cpp_pal_membarrier_processwide(void) {
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    // PS Vita SceKernel has no cross-core IPI / membarrier syscall to force other cores to execute a barrier.
+    // A local-only fence would silently violate dn2cpp's asymmetric-fence contract on multicore ARMv7.
+    dn2cpp_throw_platform_not_supported("Interlocked.MemoryBarrierProcessWide is not supported on PS Vita");
 }
 
 void dn2cpp_pal_localtime(int64_t unixSeconds, std::tm* out) {

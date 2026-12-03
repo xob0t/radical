@@ -3,6 +3,7 @@
 // runtime metadata, GC, and generated code to Radical's il2cpp_api.h surface.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -62,13 +63,15 @@ struct RadicalTypeDesc {
     const char* full_name;
 };
 
+constexpr size_t kRadicalInvalidFieldOffset = static_cast<size_t>(-1);
+
 struct RadicalFieldDesc {
     const char* name;
     const RadicalTypeDesc* type;
     const Dn2CppTypeInfo* parent_ti;
-    size_t offset;        // instance: byte offset (boxed offset for value types); static: 0
-    int32_t flags;        // ECMA-335 FieldAttributes
-    void* static_addr;    // non-null for static fields with storage
+    size_t offset;               // instance: byte offset (boxed offset for value types); kRadicalInvalidFieldOffset if unavailable/static
+    int32_t flags;               // ECMA-335 FieldAttributes
+    void* (*static_addr_fn)();   // non-null for static/thread-static fields with emitted storage
     const Dn2CppTypeInfo* const* custom_attrs;
     uint32_t custom_attr_count;
 };

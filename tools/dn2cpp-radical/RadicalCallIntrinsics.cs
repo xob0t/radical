@@ -126,14 +126,16 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
         string fnType = $"{retCpp}(*)({string.Join(", ", fnParams)})";
         string escapedName = EscapeCppString(icallName);
 
-        // Emit cached resolution + direct indirect call.
-        string callStmt = $"reinterpret_cast<{fnType}>(_rad_fn)({string.Join(", ", callArgs)})";
+        // Emit thread-safe cached resolution + direct indirect call.
+        string callStmt = $"reinterpret_cast<{fnType}>(_rad_p)({string.Join(", ", callArgs)})";
         if (!hasRet)
         {
             mc.Emit(
-                $"{{ static void* _rad_fn = nullptr; " +
-                $"if (!_rad_fn) {{ _rad_fn = dn2cpp_radical_resolve_icall({escapedName}); " +
-                $"if (!_rad_fn) dn2cpp_throw_missing_method({escapedName}); }} " +
+                $"{{ static std::atomic<void*> _rad_fn{{nullptr}}; " +
+                $"void* _rad_p = _rad_fn.load(std::memory_order_acquire); " +
+                $"if (!_rad_p) {{ _rad_p = dn2cpp_radical_resolve_icall({escapedName}); " +
+                $"if (!_rad_p) dn2cpp_throw_missing_method({escapedName}); " +
+                $"_rad_fn.store(_rad_p, std::memory_order_release); }} " +
                 $"{callStmt}; }}");
         }
         else
@@ -144,9 +146,11 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
                 : (dnCpp == retCpp ? callStmt
                     : (dnCpp.EndsWith("*", StringComparison.Ordinal) ? $"reinterpret_cast<{dnCpp}>({callStmt})" : $"static_cast<{dnCpp}>({callStmt})"));
             string lambda =
-                $"([&]() -> {dnCpp} {{ static void* _rad_fn = nullptr; " +
-                $"if (!_rad_fn) {{ _rad_fn = dn2cpp_radical_resolve_icall({escapedName}); " +
-                $"if (!_rad_fn) dn2cpp_throw_missing_method({escapedName}); }} " +
+                $"([&]() -> {dnCpp} {{ static std::atomic<void*> _rad_fn{{nullptr}}; " +
+                $"void* _rad_p = _rad_fn.load(std::memory_order_acquire); " +
+                $"if (!_rad_p) {{ _rad_p = dn2cpp_radical_resolve_icall({escapedName}); " +
+                $"if (!_rad_p) dn2cpp_throw_missing_method({escapedName}); " +
+                $"_rad_fn.store(_rad_p, std::memory_order_release); }} " +
                 $"return {retExpr}; }}())";
             mc.Push(CppTypes.KindOf(sig.ReturnType), dnCpp, lambda);
         }

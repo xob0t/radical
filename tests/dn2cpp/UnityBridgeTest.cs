@@ -29,12 +29,43 @@ namespace UnityEngine
 
 namespace RadicalBridgeTest
 {
+    public enum DamageKind : int
+    {
+        None = 0,
+        Fire = 1,
+        Plasma = 7,
+    }
+
+    public enum SmallFlag : byte
+    {
+        Off = 0,
+        On = 42,
+    }
+
+    [Serializable]
+    public class SerializedStats
+    {
+        public int maxHp;
+        public DamageKind kind;
+        public SmallFlag flag;
+    }
+
     public class GameBehaviour : UnityEngine.MonoBehaviour
     {
+        public static int StaticSeed = 777;
+        public static string StaticTag = "dn2cpp-static";
+        [ThreadStatic]
+        public static int ThreadCounter;
+        [ThreadStatic]
+        public static string ThreadLabel;
+
         [UnityEngine.SerializeField]
         public int hp;
 
         public string label;
+        public DamageKind damageKind;
+        public SmallFlag smallFlag;
+        public SerializedStats stats;
 
         private int _ticks;
 
@@ -42,6 +73,18 @@ namespace RadicalBridgeTest
         {
             _ticks = 10;
             UnityEngine.Debug.NativeReport("Awake:" + hp);
+        }
+
+        public int MultiBoxedSum(int a, int b, long c, int d, DamageKind k, SmallFlag f)
+        {
+            GC.Collect();
+            return a + b + (int)c + d + (int)k + (int)f;
+        }
+
+        public void SetThreadStatics(int counter, string lbl)
+        {
+            ThreadCounter = counter;
+            ThreadLabel = lbl;
         }
 
         public int FixedUpdateTick(int step)
