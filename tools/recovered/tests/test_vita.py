@@ -2323,6 +2323,52 @@ class VitaDn2Cpp(unittest.TestCase):
         self.assertIn("-DDN2CPP_ROOT=/w/dn2cpp-v2-eeeeeeeeeeeeeeee", cmd)
         self.assertNotIn("-DUNITY_IL2CPP", cmd)
 
+    def test_dn2cpp_transpiler_provenance_tracks_runtime_and_corelib(self):
+        import build as build_mod
+
+        dn = self.d / "dn2cpp-prov"
+        (dn / "src" / "Dn2Cpp.Transpiler").mkdir(parents=True)
+        (dn / "src" / "Dn2Cpp.Transpiler" / "Dn2Cpp.Transpiler.csproj").write_text("<Project/>\n", encoding="utf-8")
+        (dn / "src" / "Dn2Cpp.Transpiler" / "Main.cs").write_text("// t\n", encoding="utf-8")
+        (dn / "src" / "Dn2Cpp.Runtime").mkdir(parents=True)
+        (dn / "src" / "Dn2Cpp.Runtime" / "Dn2Cpp.Runtime.csproj").write_text("<Project/>\n", encoding="utf-8")
+        rt_cs = dn / "src" / "Dn2Cpp.Runtime" / "Helpers.cs"
+        rt_cs.write_text("// rt v1\n", encoding="utf-8")
+
+        proj_dir = self.d / "rad-proj"
+        proj_dir.mkdir(parents=True)
+        proj = proj_dir / "RadicalDn2Cpp.csproj"
+        proj.write_text("<Project><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>\n",
+                        encoding="utf-8")
+        (proj_dir / "Program.cs").write_text("// p\n", encoding="utf-8")
+
+        dotnet_root = self.d / "dotnet"
+        fw_dir = dotnet_root / "shared" / "Microsoft.NETCore.App" / "11.0.0-rc.3"
+        fw_dir.mkdir(parents=True)
+        dotnet_exe = dotnet_root / "dotnet.exe"
+        dotnet_exe.write_bytes(b"EXE")
+        corelib = fw_dir / "System.Private.CoreLib.dll"
+        corelib.write_bytes(b"CORELIB_V1")
+
+        fake_p = type("P", (), {"dn2cpp": dn, "dn2cpp_project": proj, "dotnet": dotnet_exe})()
+        d1 = build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"]
+
+        # Changing Dn2Cpp.Runtime invalidates the transpiler digest.
+        rt_cs.write_text("// rt v2\n", encoding="utf-8")
+        d2 = build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"]
+        self.assertNotEqual(d1, d2)
+
+        # Changing System.Private.CoreLib.dll invalidates the transpiler digest.
+        corelib.write_bytes(b"CORELIB_V2")
+        d3 = build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"]
+        self.assertNotEqual(d2, d3)
+
+        # Closure missing check accepts BCL references and refuses missing Unity/game dependencies.
+        build_mod.check_dn2cpp_closure_missing("Assembly-CSharp\nmissing mscorlib\nmissing System.Core\nmissing netstandard\n")
+        with self.assertRaises(build_mod.Refused) as ctx:
+            build_mod.check_dn2cpp_closure_missing("Assembly-CSharp\nmissing mscorlib\nmissing UnityEngine.AudioModule\n")
+        self.assertIn("UnityEngine.AudioModule", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

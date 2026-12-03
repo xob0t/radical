@@ -74,6 +74,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -439,6 +440,76 @@ def stage_toolchain(p, stage):
     return VITA_TOOLCHAIN.get(stage, TOOLCHAIN[stage]) if p.vita else TOOLCHAIN[stage]
 
 
+def _dn2cpp_target_major(project_path):
+    """Reads the target framework major version (e.g. 11 from <TargetFramework>net11.0</TargetFramework>)."""
+    try:
+        m = re.search(r"<TargetFramework>\s*net(\d+)\.", Path(project_path).read_text(encoding="utf-8"))
+        return int(m.group(1)) if m else None
+    except OSError:
+        return None
+
+
+def dotnet_framework_dir(dotnet_exe, target_major=None):
+    """Finds the Microsoft.NETCore.App shared framework directory containing System.Private.CoreLib.dll
+    that `dotnet_exe` loads under `--auto-ref`."""
+    if not dotnet_exe:
+        raise Refused("no .NET runtime executable (--dotnet or RADICAL_DOTNET)")
+    exe = Path(dotnet_exe)
+    if not exe.is_file():
+        raise Refused(f"no dotnet executable at {exe}")
+
+    def version_key(ver_str):
+        nums = [int(x) for x in re.findall(r"\d+", ver_str)]
+        is_preview = "-" in ver_str
+        return (nums, 0 if is_preview else 1, ver_str)
+
+    candidates = []
+    shared = exe.resolve().parent / "shared" / "Microsoft.NETCore.App"
+    if shared.is_dir():
+        for entry in shared.iterdir():
+            if entry.is_dir() and (entry / "System.Private.CoreLib.dll").is_file():
+                candidates.append((entry.name, entry))
+    if not candidates:
+        try:
+            r = subprocess.run([str(exe), "--list-runtimes"], capture_output=True, text=True, timeout=30)
+            for line in r.stdout.splitlines():
+                m = re.match(r"Microsoft\.NETCore\.App\s+(\S+)\s+\[(.+)\]", line.strip())
+                if m:
+                    d = Path(m.group(2)) / m.group(1)
+                    if (d / "System.Private.CoreLib.dll").is_file():
+                        candidates.append((m.group(1), d))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not candidates:
+        raise Refused(f"no Microsoft.NETCore.App runtime with System.Private.CoreLib.dll found for {exe}")
+    if target_major is not None:
+        matching = [c for c in candidates if re.match(rf"^{target_major}\.", c[0])]
+        if matching:
+            candidates = matching
+    candidates.sort(key=lambda c: version_key(c[0]))
+    return candidates[-1][1]
+
+
+DN2CPP_BCL_EXACT = frozenset(("mscorlib", "netstandard", "System", "WindowsBase"))
+DN2CPP_BCL_PREFIXES = ("System.", "Microsoft.", "Mono.")
+
+
+def check_dn2cpp_closure_missing(listing_text):
+    """Validates `missing <name>` lines from `RecoveredRepairs closure` for the dn2cpp backend.
+    BCL assemblies resolved via `--auto-ref` are expected; any missing Unity or game dependency fails."""
+    unexpected = []
+    for raw in listing_text.splitlines():
+        line = raw.strip()
+        if not line.startswith("missing "):
+            continue
+        asm = line[len("missing "):].strip()
+        if asm in DN2CPP_BCL_EXACT or asm.startswith(DN2CPP_BCL_PREFIXES):
+            continue
+        unexpected.append(asm)
+    if unexpected:
+        raise Refused(f"link (dn2cpp): closure reported missing non-BCL dependencies: {', '.join(sorted(set(unexpected)))}")
+
+
 def toolchain(p, keys):
     out = {}
     deploy_cache = None
@@ -504,13 +575,19 @@ def toolchain(p, keys):
         elif k == "dn2cpp_transpiler":
             if not p.dn2cpp:
                 raise Refused("no dn2cpp checkout (--dn2cpp or work/dn2cpp)")
+            fw_dir = dotnet_framework_dir(p.dotnet, target_major=_dn2cpp_target_major(p.dn2cpp_project))
             h = hashlib.sha256()
             for label, folder, pat in (
                 ("radical_backend_cs", p.dn2cpp_project.parent, "*.cs"),
                 ("radical_backend_proj", p.dn2cpp_project.parent, "*.csproj"),
                 ("dn2cpp_src_cs", p.dn2cpp / "src" / "Dn2Cpp.Transpiler", "*.cs"),
                 ("dn2cpp_src_proj", p.dn2cpp / "src" / "Dn2Cpp.Transpiler", "*.csproj"),
+                ("dn2cpp_runtime_cs", p.dn2cpp / "src" / "Dn2Cpp.Runtime", "*.cs"),
+                ("dn2cpp_runtime_proj", p.dn2cpp / "src" / "Dn2Cpp.Runtime", "*.csproj"),
+                ("dotnet_framework_dlls", fw_dir, "*.dll"),
             ):
+                if not folder.is_dir():
+                    raise Refused(f"dn2cpp_transpiler: missing {label} directory {folder}")
                 h.update(f"{label}\0{tree_digest(folder, pat)}\n".encode("utf-8"))
             out[k] = h.hexdigest()
         elif k == "dn2cpp":
@@ -988,7 +1065,12 @@ def stage_link(p, a):
                 seen.add(mod.name.lower())
         listing = p.arch_dir / "dn2cpp-closure.txt"
         run([exe, "closure", pool, *names], out=listing)
-        found = [l.strip() for l in listing.read_text(encoding="utf-8").splitlines()
+        listing_text = listing.read_text(encoding="utf-8")
+        try:
+            check_dn2cpp_closure_missing(listing_text)
+        except Refused as e:
+            sys.exit(f"{e}; see {listing}")
+        found = [l.strip() for l in listing_text.splitlines()
                  if l.strip() and not l.startswith("missing ")]
         if not all(n in found for n in names):
             sys.exit(f"link (dn2cpp): closure missed pack assemblies; see {listing}")
