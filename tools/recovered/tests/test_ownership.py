@@ -293,5 +293,121 @@ class BuildIdentityCheck(unittest.TestCase):
         self.assertIn("needs a game pack", r.stdout + r.stderr)
 
 
+class MonoBuildIdentityAndRecover(unittest.TestCase):
+    """Direct-Mono pack mode: SHA-256 build identity over game.builds[*].files and Rewind-free stage_recover."""
+
+    def make_mono_game(self, name, dlls=None, extra_files=None):
+        root = fresh(name) / "game"
+        managed = root / DATA / "Managed"
+        managed.mkdir(parents=True)
+        for fname, content in (dlls or {"Game.dll": b"game il", "Helper.dll": b"helper il", "mscorlib.dll": b"bcl"}).items():
+            (managed / fname).write_bytes(content)
+        for rel, content in (extra_files or {}).items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(content)
+        return root
+
+    def make_mono_pack(self, where, builds, assemblies=("Game",), binary=None):
+        where.mkdir(parents=True, exist_ok=True)
+        game_obj = {
+            "scripting": "mono",
+            "managed_dir": f"{DATA}/Managed",
+            "builds": builds,
+        }
+        if binary is not None:
+            game_obj["binary"] = binary
+        manifest = {
+            "format": 1,
+            "name": "mono-synthetic",
+            "game": game_obj,
+            "assemblies": [{"name": n} for n in assemblies],
+        }
+        (where / "game-pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return packs.load(where)
+
+    def test_mono_check_game_and_recover_without_rewind(self):
+        game = self.make_mono_game("mono-rec-ok",
+                                   dlls={"Game.dll": b"game v1", "Helper.dll": b"helper v1",
+                                         "UnityEngine.CoreModule.dll": b"ue", "Unpinned.dll": b"rogue"},
+                                   extra_files={"Game.exe": b"exe v1"})
+        pack = self.make_mono_pack(
+            fresh("mono-pack-ok"),
+            builds=[{
+                "name": "Mono Steam v1",
+                "binary": sha(b"exe v1"),
+                "files": {
+                    f"{DATA}/Managed/Game.dll": sha(b"game v1"),
+                    f"{DATA}/Managed/Helper.dll": sha(b"helper v1"),
+                    f"{DATA}/Managed/UnityEngine.CoreModule.dll": sha(b"ue"),
+                },
+            }],
+            assemblies=("Game", "Helper"),
+            binary="Game.exe",
+        )
+        checked = build.check_game(game, pack)
+        self.assertEqual(checked.build, "Mono Steam v1")
+        self.assertIsNone(checked.metadata)
+        self.assertEqual(checked.hashes["files"][f"{DATA}/Managed/Game.dll"], sha(b"game v1"))
+        self.assertEqual(checked.hashes["files"]["Game.exe"], sha(b"exe v1"))
+
+        work = fresh("mono-rec-work")
+        a = type("A", (), {"rewind_output": None, "game": str(game), "arch": "x64", "config": "Release",
+                           "backend": "dn2cpp", "recovered": []})()
+        with mock.patch.object(build, "WORK", work):
+            p = build.Paths(a, pack)
+            p.root.mkdir(parents=True, exist_ok=True)
+            build.stage_recover(p, a)
+            asm_dir = p.rewind_out / "assemblies"
+            # Unpinned.dll must NOT be staged into rewind/assemblies/.
+            self.assertEqual(sorted(f.name for f in asm_dir.glob("*.dll")),
+                             ["Game.dll", "Helper.dll", "UnityEngine.CoreModule.dll"])
+            self.assertEqual((asm_dir / "Game.dll").read_bytes(), b"game v1")
+            rec = json.loads((p.rewind_out / build.PROVENANCE).read_text(encoding="utf-8"))
+            self.assertEqual(rec["scripting"], "mono")
+            self.assertEqual(rec["toolchain"], {})
+            self.assertEqual(rec["game"]["build"], "Mono Steam v1")
+            # Provenance chain check for repair succeeds cleanly against this recover record.
+            build.check_recover_record(rec, pack)
+            build.check_outputs(rec, p.rewind_out, "recover", exact=(asm_dir, "*.dll"))
+
+    def test_mono_refuses_unknown_build_and_junction_escape(self):
+        game = self.make_mono_game("mono-rec-bad", dlls={"Game.dll": b"wrong bytes"})
+        pack = self.make_mono_pack(
+            fresh("mono-pack-bad"),
+            builds=[{"name": "v1", "files": {f"{DATA}/Managed/Game.dll": sha(b"expected bytes")}}],
+        )
+        with self.assertRaises(build.Refused) as e:
+            build.check_game(game, pack)
+        self.assertIn("not a build the pack lists", str(e.exception))
+
+        # Junction pointing outside install must be refused.
+        outside = fresh("mono-junction-outside")
+        (outside / "Game.dll").write_bytes(b"expected bytes")
+        game2 = fresh("mono-junction-game") / "game"
+        (game2 / DATA).mkdir(parents=True)
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(game2 / DATA / "Managed"))
+        with self.assertRaises(build.Refused) as e:
+            build.check_game(game2, pack)
+        self.assertIn("outside the install", str(e.exception))
+
+    def test_mono_refuses_rewind_output_flag(self):
+        game = self.make_mono_game("mono-no-rewind-out", dlls={"Game.dll": b"g"})
+        pack = self.make_mono_pack(
+            fresh("mono-pack-no-rw"),
+            builds=[{"name": "v1", "files": {f"{DATA}/Managed/Game.dll": sha(b"g")}}],
+        )
+        work = fresh("mono-no-rw-work")
+        a = type("A", (), {"rewind_output": str(work / "old"), "game": str(game), "arch": "x64", "config": "Release",
+                           "backend": "dn2cpp", "recovered": []})()
+        with mock.patch.object(build, "WORK", work):
+            p = build.Paths(a, pack)
+            p.root.mkdir(parents=True, exist_ok=True)
+            with self.assertRaises(SystemExit) as e:
+                build.stage_recover(p, a)
+            self.assertIn("--rewind-output", str(e.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

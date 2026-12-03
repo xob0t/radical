@@ -42,6 +42,7 @@ public:
     size_t discover();
     const std::vector<SerializedFile*>& files() const { return order_; }
     const std::string& data_dir() const { return data_dir_; }
+    IFileSystem& file_system() { return fs_; }
     SchemaSet& schemas() { return schemas_; }
 
     // The data-folder name an external path refers to ("Library/unity default resources" ->

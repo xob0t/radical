@@ -20,6 +20,7 @@ from pathlib import Path, PureWindowsPath
 
 MANIFEST = "game-pack.json"
 FORMAT = 1
+SCRIPTING_MODES = ("il2cpp", "mono")
 TOOLS = ("rewind", "signatures", "engine", "cecil", "unity")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -54,10 +55,12 @@ class PackError(Exception):
 
 
 class Replacement:
-    def __init__(self, sources, references, bound_by):
-        self.sources = sources        # [Path], C# files compiled into the assembly, in order
-        self.references = references  # [str], file names looked up in Unity's class libraries and engine modules
-        self.bound_by = bound_by      # [str], pack assemblies whose references into this one must bind (Bind.cs)
+    def __init__(self, sources, references, bound_by, unsafe=False, new_assembly=False):
+        self.sources = sources            # [Path], C# files compiled into the assembly, in order
+        self.references = references      # [str], file names looked up in Unity's class libraries and engine modules
+        self.bound_by = bound_by          # [str], pack assemblies whose references into this one must bind (Bind.cs)
+        self.unsafe = unsafe              # bool: pass -unsafe+ to csc when compiling the replacement
+        self.new_assembly = new_assembly  # bool: port-added assembly with no shipped copy in Managed/
 
 
 class Assembly:
@@ -91,16 +94,22 @@ class Pack:
         self.digest = None       # SHA-256 over the manifest and every file it lists, in order (content_digest)
         self.env = None          # the environment ${NAME} is taken from
         self.install_value = None  # game.install as written, or None; see install()
-        self.binary = None       # relative to the install
-        self.metadata = None     # relative to the install: <data>/il2cpp_data/Metadata/global-metadata.dat
-        self.data = None         # relative to the install: the Unity data folder holding the metadata
-        self.builds = {}         # {(sha256 of binary, sha256 of metadata): name}
+        self.scripting = "il2cpp"  # "il2cpp" (default) or "mono"
+        self.binary = None       # relative to the install (required for il2cpp, optional for mono)
+        self.metadata = None     # relative to the install: <data>/il2cpp_data/Metadata/global-metadata.dat (il2cpp)
+        self.managed_dir = None  # relative to the install: <data>/Managed (mono)
+        self.data = None         # relative to the install: the Unity data folder
+        self.builds = {}         # il2cpp: {(binary_sha, meta_sha): name}; mono: {tuple((rel, sha), ...): name}
         self.toolchain_values = {}  # {key in TOOLS: the value as written}; see tool()
         self.rules = []          # [Path], rule sources, in order
         self.pass_sources = []   # [Path], other C# sources compiled into the driver (passes and their helpers)
         self.gate = None         # Path or None
         self.assemblies = []     # [Assembly], in order; the link roots
         self.vita = None         # Vita or None: what the armv7 target's package and VPK need
+
+    @property
+    def is_mono(self):
+        return self.scripting == "mono"
 
     def assembly(self, name):
         return next((a for a in self.assemblies if a.name == name), None)
@@ -258,6 +267,14 @@ def _data_folder(metadata, where):
     return Path(*parts[:-3])
 
 
+def _mono_data_folder(managed_dir, where):
+    """The Unity data folder (<name>_Data) that holds the Managed assemblies at <data>/Managed."""
+    parts = managed_dir.parts
+    if len(parts) < 2 or parts[-1].lower() != "managed" or not parts[-2].lower().endswith("_data"):
+        raise PackError(f"{where}: {managed_dir} is not <name>_Data/Managed, where Unity's Mono players keep it")
+    return Path(*parts[:-1])
+
+
 def content_digest(pack):
     """SHA-256 over the manifest's bytes and, in order, each file it lists with what it is: the pack's identity for
     the build's provenance records (build.py). Moving the pack or its toolchain doesn't change it; editing a rule,
@@ -304,26 +321,78 @@ def load(path, env=None):
         raise PackError(f"pack.format: {data['format']!r}; this Radical reads format {FORMAT}, an integer")
     pack.name = _str(data, "name", "pack")
 
-    if isinstance(data["game"], dict) and "steam_api" in data["game"]:
+    if not isinstance(data["game"], dict):
+        raise PackError("game: expected an object")
+    if "steam_api" in data["game"]:
         raise PackError("game.steam_api: Radical is store-agnostic and does not check steam_api64.dll; remove "
                         "game.steam_api from game-pack.json (docs/game-pack.md)")
-    game = _take(data["game"], "game", ["binary", "metadata", "builds"], ["install"])
-    if "install" in game:
-        pack.install_value = _str(game, "install", "game")
-    pack.binary = _relative(_str(game, "binary", "game"), "game.binary")
-    pack.metadata = _relative(_str(game, "metadata", "game"), "game.metadata")
-    pack.data = _data_folder(pack.metadata, "game.metadata")
-    if not isinstance(game["builds"], list) or not game["builds"]:
-        raise PackError("game.builds: expected a non-empty list")
-    for i, b in enumerate(game["builds"]):
-        w = f"game.builds[{i}]"
-        _take(b, w, ["name", "binary", "metadata"])
-        key = (_str(b, "binary", w), _str(b, "metadata", w))
-        if not all(HEX64.fullmatch(h) for h in key):
-            raise PackError(f"{w}: binary and metadata must be SHA-256 in lower-case hex")
-        if key in pack.builds:
-            raise PackError(f"{w}: the same hashes as {pack.builds[key]}")
-        pack.builds[key] = _str(b, "name", w)
+    scripting = _str(data["game"], "scripting", "game") if "scripting" in data["game"] else "il2cpp"
+    if scripting not in SCRIPTING_MODES:
+        raise PackError(f"game.scripting: {scripting!r} is not one of {', '.join(SCRIPTING_MODES)}")
+    pack.scripting = scripting
+    if scripting == "mono":
+        game = _take(data["game"], "game", ["managed_dir", "builds"], ["install", "scripting", "binary"])
+        if "install" in game:
+            pack.install_value = _str(game, "install", "game")
+        if "binary" in game:
+            pack.binary = _relative(_str(game, "binary", "game"), "game.binary")
+        pack.managed_dir = _relative(_str(game, "managed_dir", "game"), "game.managed_dir")
+        pack.data = _mono_data_folder(pack.managed_dir, "game.managed_dir")
+        if not isinstance(game["builds"], list) or not game["builds"]:
+            raise PackError("game.builds: expected a non-empty list")
+        for i, b in enumerate(game["builds"]):
+            w = f"game.builds[{i}]"
+            _take(b, w, ["name"], ["files", "binary"])
+            file_hashes = {}
+            seen_lower = {}
+
+            def add_hash(rel_path, digest, loc):
+                if not isinstance(digest, str) or not HEX64.fullmatch(digest):
+                    raise PackError(f"{loc}: must be SHA-256 in lower-case hex")
+                rel_posix = rel_path.as_posix()
+                low = rel_posix.lower()
+                if low in seen_lower:
+                    raise PackError(f"{w}: {rel_posix} and {seen_lower[low]} name the same file")
+                seen_lower[low] = rel_posix
+                file_hashes[rel_posix] = digest
+
+            if "binary" in b:
+                if pack.binary is None:
+                    raise PackError(f"{w}.binary: game.binary must be set when a build hashes binary")
+                add_hash(pack.binary, b["binary"], f"{w}.binary")
+            if "files" in b:
+                files_obj = b["files"]
+                if not isinstance(files_obj, dict) or not files_obj:
+                    raise PackError(f"{w}.files: expected a non-empty object of relative path to SHA-256")
+                for rel_str, digest in files_obj.items():
+                    if not isinstance(rel_str, str) or not rel_str:
+                        raise PackError(f"{w}.files: expected non-empty relative path strings")
+                    rel_path = _relative(rel_str, f"{w}.files")
+                    add_hash(rel_path, digest, f"{w}.files[{rel_str!r}]")
+            if not file_hashes:
+                raise PackError(f"{w}: missing files")
+            key = tuple(sorted(file_hashes.items()))
+            if key in pack.builds:
+                raise PackError(f"{w}: the same hashes as {pack.builds[key]}")
+            pack.builds[key] = _str(b, "name", w)
+    else:
+        game = _take(data["game"], "game", ["binary", "metadata", "builds"], ["install", "scripting"])
+        if "install" in game:
+            pack.install_value = _str(game, "install", "game")
+        pack.binary = _relative(_str(game, "binary", "game"), "game.binary")
+        pack.metadata = _relative(_str(game, "metadata", "game"), "game.metadata")
+        pack.data = _data_folder(pack.metadata, "game.metadata")
+        if not isinstance(game["builds"], list) or not game["builds"]:
+            raise PackError("game.builds: expected a non-empty list")
+        for i, b in enumerate(game["builds"]):
+            w = f"game.builds[{i}]"
+            _take(b, w, ["name", "binary", "metadata"])
+            key = (_str(b, "binary", w), _str(b, "metadata", w))
+            if not all(HEX64.fullmatch(h) for h in key):
+                raise PackError(f"{w}: binary and metadata must be SHA-256 in lower-case hex")
+            if key in pack.builds:
+                raise PackError(f"{w}: the same hashes as {pack.builds[key]}")
+            pack.builds[key] = _str(b, "name", w)
 
     tc = data.get("toolchain", {})
     _take(tc, "toolchain", [], TOOLS)
@@ -362,7 +431,8 @@ def load(path, env=None):
         native = _names(_strs(a, "forbid_native", w), NATIVE, f"{w}.forbid_native", "a native module name prefix")
         repl = None
         if "replacement" in a:
-            r = _take(a["replacement"], f"{w}.replacement", ["sources", "references"], ["bound_by"])
+            r = _take(a["replacement"], f"{w}.replacement", ["sources", "references"],
+                      ["bound_by", "unsafe", "new_assembly"])
             sources = [f for g in _strs(r, "sources", f"{w}.replacement") for f in _glob(pack, g, env, f"{w}.replacement.sources")]
             refs = _names(_strs(r, "references", f"{w}.replacement"), REFERENCE, f"{w}.replacement.references",
                           "a .dll file name")
@@ -370,7 +440,13 @@ def load(path, env=None):
                 raise PackError(f"{w}.replacement: needs sources and references")
             bound = _names(_strs(r, "bound_by", f"{w}.replacement"), ASSEMBLY, f"{w}.replacement.bound_by",
                            "an assembly name")
-            repl = Replacement(sources, refs, bound)
+            unsafe = r.get("unsafe", False)
+            if type(unsafe) is not bool:
+                raise PackError(f"{w}.replacement.unsafe: expected a boolean")
+            new_asm = r.get("new_assembly", False)
+            if type(new_asm) is not bool:
+                raise PackError(f"{w}.replacement.new_assembly: expected a boolean")
+            repl = Replacement(sources, refs, bound, unsafe=unsafe, new_assembly=new_asm)
         pack.assemblies.append(Assembly(name, rules, passes, forbid, native, repl))
         if name.lower() in (f.lower() for f in forbid):
             raise PackError(f"{w}: {name} forbids itself")
@@ -385,6 +461,19 @@ def load(path, env=None):
                 other = pack.assembly(b)
                 if not other or other is a:
                     raise PackError(f"{a.name}.replacement.bound_by: {b} is not another assembly of the pack")
+    if pack.is_mono:
+        managed_prefix = pack.managed_dir.as_posix().lower() + "/"
+        required_managed = [a.name for a in pack.assemblies if not (a.replacement and a.replacement.new_assembly)]
+        for key, bname in pack.builds.items():
+            pinned_lower = {rel.lower() for rel, _ in key}
+            pinned_managed = [rel for rel, _ in key if rel.lower().startswith(managed_prefix) and rel.lower().endswith(".dll")
+                              and "/" not in rel[len(managed_prefix):]]
+            if not pinned_managed:
+                raise PackError(f"game.builds ({bname}): Mono builds must pin Managed/*.dll inputs in files")
+            missing_pins = [n for n in required_managed if (managed_prefix + n.lower() + ".dll") not in pinned_lower]
+            if missing_pins:
+                raise PackError(f"game.builds ({bname}): Mono build must pin every non-replaced pack assembly in files "
+                                f"(missing {', '.join(missing_pins)})")
     if "vita" in data:
         v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"],
                   ["short_title", "texture_pack", "gc_time_slice_ms"])
@@ -436,7 +525,10 @@ def main():
     print(f"{p.name}: {p.manifest}")
     print(f"  content sha256 {p.digest}")
     print(f"  game: {install or '(no default install)'}; {len(p.builds)} known build(s): {', '.join(p.builds.values())}")
-    print(f"  checked: {p.binary}, {p.metadata}")
+    if p.is_mono:
+        print(f"  scripting: mono; managed_dir: {p.managed_dir}" + (f"; binary: {p.binary}" if p.binary else ""))
+    else:
+        print(f"  checked: {p.binary}, {p.metadata}")
     print(f"  toolchain: {', '.join(sorted(p.toolchain_values)) or 'none'}")
     print(f"  {len(p.rules)} rule files, {len(p.pass_sources)} pass files, gate list: {p.gate or 'none'}")
     if p.vita:

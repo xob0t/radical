@@ -2,17 +2,18 @@
 //
 //   radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]
 //           [--schemas <dir>] [--hand-scene] [--probe <names>]
-//           [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>]
+//           [--game-assembly <dll> [--il2cpp-data <dir>]] [--plugins <dir>]
 //           [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]] [-- ...]
 //
-// --game-assembly runs that GameAssembly.dll instead of the game's own (<game>/GameAssembly.dll), with
-// the il2cpp_data folder it was built with (Metadata/global-metadata.dat, Resources/) from --il2cpp-data
-// instead of <game>/<name>_Data/il2cpp_data. The game data (scenes, assets, settings) is still the
-// game's. That is how a build of the game's code from recovered IL (tools/recovered/build.py) runs
-// against the user's own data. The DLL's own folder is searched first for its imports (baselib.dll).
+// --game-assembly runs that GameAssembly.dll instead of the game's own (<game>/GameAssembly.dll). For
+// IL2CPP builds it pairs with --il2cpp-data (Metadata/global-metadata.dat, Resources/) instead of
+// <game>/<name>_Data/il2cpp_data; for dn2cpp builds (radical-manifest.txt carries "backend dn2cpp") no
+// --il2cpp-data or global-metadata.dat is needed. The game data (scenes, assets, settings) is still the
+// game's. That is how a build of the game's code from recovered or Mono IL (tools/recovered/build.py)
+// runs against the user's own data. The DLL's own folder is searched first for its imports (baselib.dll).
 // --game-assembly needs the manifest tools/recovered/build.py writes next to the DLL
-// (radical-manifest.txt): the SHA-256 of the DLL and of the global-metadata.dat built with it. A DLL or
-// metadata that doesn't match it stops the run (exit 2).
+// (radical-manifest.txt): the SHA-256 of the DLL (and of global-metadata.dat for IL2CPP builds). A DLL
+// or metadata that doesn't match it stops the run (exit 2).
 // --plugins is the folder P/Invoke libraries are looked up in, instead of <game>/<name>_Data/Plugins/x86_64.
 // It must exist and hold every DLL the game's own Plugins/x86_64 holds (exit 2 otherwise), so a mistyped
 // folder can't send a library to the system search.
@@ -170,36 +171,77 @@ std::string sha256_file(const std::wstring& path) {
     return hex(digest, sizeof digest);
 }
 
-// radical-manifest.txt next to a --game-assembly DLL: "GameAssembly.dll <sha256>" and
-// "global-metadata.dat <sha256>" lines, written by tools/recovered/build.py's package stage.
-bool check_manifest(const std::wstring& dll, const std::wstring& metadata, std::string& why) {
+// radical-manifest.txt next to a --game-assembly DLL, written by tools/recovered/build.py's package stage.
+// IL2CPP builds record "GameAssembly.dll <sha256>" and "global-metadata.dat <sha256>" (backend defaults to "il2cpp").
+// dn2cpp builds record "backend dn2cpp" and "GameAssembly.dll <sha256>" (no global-metadata.dat required).
+struct GameAssemblyManifest {
+    std::string backend = "il2cpp";
+    std::string dll_sha256;
+    std::string metadata_sha256;
+};
+
+bool read_manifest(const std::wstring& dll, GameAssemblyManifest& out, std::string& why) {
     const std::wstring manifest = dll.substr(0, dll.find_last_of(L"\\/") + 1) + L"radical-manifest.txt";
     std::FILE* f = _wfopen(manifest.c_str(), L"rb");
     if (!f) {
         why = "no radical-manifest.txt next to it (the package stage of tools/recovered/build.py writes one)";
         return false;
     }
-    std::string want_dll, want_meta;
+    out = GameAssemblyManifest{};
     char line[512];
     while (std::fgets(line, sizeof line, f)) {
-        char name[128], hash[128];
-        if (std::sscanf(line, "%127s %127s", name, hash) != 2) continue;
-        if (std::strcmp(name, "GameAssembly.dll") == 0) want_dll = hash;
-        if (std::strcmp(name, "global-metadata.dat") == 0) want_meta = hash;
+        char name[128], value[128];
+        if (std::sscanf(line, "%127s %127s", name, value) != 2) continue;
+        if (std::strcmp(name, "backend") == 0) out.backend = value;
+        else if (std::strcmp(name, "GameAssembly.dll") == 0) out.dll_sha256 = value;
+        else if (std::strcmp(name, "global-metadata.dat") == 0) out.metadata_sha256 = value;
     }
     std::fclose(f);
-    if (want_dll.empty() || want_meta.empty()) {
+    if (out.backend != "il2cpp" && out.backend != "dn2cpp") {
+        why = "radical-manifest.txt names unknown backend '" + out.backend + "'";
+        return false;
+    }
+    if (out.dll_sha256.empty()) {
+        why = "radical-manifest.txt lacks a GameAssembly.dll hash";
+        return false;
+    }
+    if (out.backend == "il2cpp" && out.metadata_sha256.empty()) {
         why = "radical-manifest.txt lacks a GameAssembly.dll or global-metadata.dat hash";
         return false;
     }
-    if (sha256_file(dll) != want_dll) {
+    return true;
+}
+
+bool check_manifest(const std::wstring& dll, const std::wstring& il2cpp_data_dir, std::string& backend_out,
+                    std::string& why) {
+    GameAssemblyManifest m;
+    if (!read_manifest(dll, m, why)) return false;
+    if (sha256_file(dll) != m.dll_sha256) {
         why = "the DLL's SHA-256 is not the manifest's: it isn't the build the manifest describes";
         return false;
     }
-    if (sha256_file(metadata) != want_meta) {
+    if (m.backend == "dn2cpp") {
+        if (!il2cpp_data_dir.empty()) {
+            why = "--il2cpp-data is not used with a dn2cpp GameAssembly.dll";
+            return false;
+        }
+        backend_out = m.backend;
+        return true;
+    }
+    if (il2cpp_data_dir.empty()) {
+        why = "IL2CPP --game-assembly requires --il2cpp-data";
+        return false;
+    }
+    const std::wstring metadata = il2cpp_data_dir + L"\\Metadata\\global-metadata.dat";
+    if (!exists(metadata)) {
+        why = "no Metadata\\global-metadata.dat in --il2cpp-data " + narrow(il2cpp_data_dir);
+        return false;
+    }
+    if (sha256_file(metadata) != m.metadata_sha256) {
         why = "--il2cpp-data's global-metadata.dat is not the one built with this DLL (SHA-256 differs from the manifest)";
         return false;
     }
+    backend_out = m.backend;
     return true;
 }
 
@@ -500,7 +542,7 @@ void usage() {
     std::fprintf(stderr,
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
                  "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,audio,settings,prefs,fields,input,testcalls]\n"
-                 "               [--game-assembly <dll> --il2cpp-data <dir>] [--plugins <dir>]\n"
+                 "               [--game-assembly <dll> [--il2cpp-data <dir>]] [--plugins <dir>]\n"
                  "               [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]]\n"
                  "  --frames N          stop after N frames; default 0: run until the game quits or the window is closed\n"
                  "  --steam-appid <id>  optional: write steam_appid.txt (1..4294967295) in <work>/run for un-stubbed\n"
@@ -590,18 +632,16 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--texture-budget needs --texture-pack\n");
         return 2;
     }
-    // Code built from other IL needs the metadata built with it: the two go together.
-    if (game_assembly.empty() != il2cpp_data_dir.empty()) {
-        std::fprintf(stderr, "--game-assembly and --il2cpp-data go together\n");
-        return 2;
-    }
-    if (!il2cpp_data_dir.empty() && !exists(il2cpp_data_dir + L"\\Metadata\\global-metadata.dat")) {
-        std::fprintf(stderr, "no Metadata\\global-metadata.dat in --il2cpp-data %s\n", narrow(il2cpp_data_dir).c_str());
+    // Code built from other IL needs its manifest checked; IL2CPP builds require --il2cpp-data, while
+    // dn2cpp builds carry all metadata inside the DLL and take no --il2cpp-data.
+    std::string game_assembly_backend = "il2cpp";
+    if (game_assembly.empty() && !il2cpp_data_dir.empty()) {
+        std::fprintf(stderr, "--il2cpp-data requires --game-assembly\n");
         return 2;
     }
     if (!game_assembly.empty()) {
         std::string why;
-        if (!check_manifest(game_assembly, il2cpp_data_dir + L"\\Metadata\\global-metadata.dat", why)) {
+        if (!check_manifest(game_assembly, il2cpp_data_dir, game_assembly_backend, why)) {
             std::fprintf(stderr, "--game-assembly %s: %s\n", narrow(game_assembly).c_str(), why.c_str());
             return 2;
         }
@@ -752,10 +792,16 @@ int wmain(int argc, wchar_t** argv) {
     if (!il2cpp::load(resolve_export, nullptr)) return 1;
 
     const std::string data_u8 = narrow(data_dir);
-    const std::string il2cpp_data = il2cpp_data_dir.empty() ? data_u8 + "\\il2cpp_data" : narrow(il2cpp_data_dir);
-    RLOG("host", "GameAssembly %s; il2cpp_data %s", narrow(ga_path).c_str(), il2cpp_data.c_str());
-    il2cpp::il2cpp_set_data_dir(il2cpp_data.c_str());
-    il2cpp::il2cpp_set_config_dir((il2cpp_data + "\\etc").c_str());
+    if (game_assembly_backend == "dn2cpp") {
+        RLOG("host", "GameAssembly %s (backend dn2cpp)", narrow(ga_path).c_str());
+        il2cpp::il2cpp_set_data_dir(data_u8.c_str());
+        il2cpp::il2cpp_set_config_dir((data_u8 + "\\etc").c_str());
+    } else {
+        const std::string il2cpp_data = il2cpp_data_dir.empty() ? data_u8 + "\\il2cpp_data" : narrow(il2cpp_data_dir);
+        RLOG("host", "GameAssembly %s; il2cpp_data %s", narrow(ga_path).c_str(), il2cpp_data.c_str());
+        il2cpp::il2cpp_set_data_dir(il2cpp_data.c_str());
+        il2cpp::il2cpp_set_config_dir((il2cpp_data + "\\etc").c_str());
+    }
     const std::string exe_u8 = narrow(exe_path);
     const char* game_argv[] = {exe_u8.c_str()};
     il2cpp::il2cpp_set_commandline_arguments(1, game_argv, nullptr);
