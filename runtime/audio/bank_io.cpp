@@ -284,7 +284,7 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
     if (canon_sa.empty() && canon_data.empty()) return fail(error, "allowed bank directories do not exist");
 
     for (const std::string& cand : candidates) {
-        int fd = ::open(cand.c_str(), O_RDONLY);
+        int fd = ::open(cand.c_str(), O_RDONLY | O_NONBLOCK);
         if (fd < 0) {
             if (errno == ENOENT || errno == ENOTDIR) continue;
             return fail(error, "cannot open bank file");
@@ -314,7 +314,7 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
         const uint64_t expect_size = uint64_t(st.st_size);
         auto primary = std::make_unique<PosixFdFile>(fd, expect_size);
         auto reopen = [final_path, expect_dev, expect_ino, expect_size]() -> std::unique_ptr<ser::IFile> {
-            int fd2 = ::open(final_path.c_str(), O_RDONLY);
+            int fd2 = ::open(final_path.c_str(), O_RDONLY | O_NONBLOCK);
             if (fd2 < 0) return nullptr;
             struct stat st2 {};
             if (::fstat(fd2, &st2) != 0 || !S_ISREG(st2.st_mode) || st2.st_dev != expect_dev ||

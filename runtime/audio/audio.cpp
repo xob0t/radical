@@ -745,7 +745,10 @@ void log_starts(const Mixer& m) {
         RLOG("audio", "starts: partial figures: the first %zu plays recorded, %llu later not; %llu delays lost (the "
              "mixer's ring was full; those plays sounded)", recs.size(), (unsigned long long)m.starts_unrecorded(),
              (unsigned long long)m.start_delays_lost());
-    auto codec_of = [](const Mixer::StartRecord& r) { return r.clip->ready() ? r.clip->codec() : Codec::None; };
+    auto codec_of = [](const Mixer::StartRecord& r) {
+        if (auto c = r.clip.lock()) return c->ready() ? c->codec() : Codec::None;
+        return r.clip_codec;
+    };
     auto is_pcm = [](Codec c) {
         return c == Codec::PCM8 || c == Codec::PCM16 || c == Codec::PCM24 || c == Codec::PCM32 || c == Codec::PCMFloat;
     };
@@ -769,7 +772,7 @@ void log_starts(const Mixer& m) {
     }();
     if (!each) return;
     for (const Mixer::StartRecord& r : recs)
-        RLOG("audio", "start: '%s' %s%s%s at dspTime %.3f: %s; %s", r.clip->name().c_str(), r.first ? "first play" : "play",
+        RLOG("audio", "start: '%s' %s%s%s at dspTime %.3f: %s; %s", r.clip_name.c_str(), r.first ? "first play" : "play",
              r.oneshot ? " (one-shot)" : "", r.scheduled ? " (scheduled)" : "", r.due,
              r.delay_seconds >= 0 ? (std::to_string(int(std::lround(r.delay_seconds * 1000))) + " ms").c_str()
              : lost(r)            ? "sounded, delay lost"

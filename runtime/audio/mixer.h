@@ -339,7 +339,9 @@ public:
     // whose delay is still -1 sounded if start_sounded() says so: the mixer thread hands the delays back through a
     // ring it never waits on, and drops one when the ring is full (start_delays_lost() counts those).
     struct StartRecord {
-        std::shared_ptr<const ClipAudio> clip;
+        std::weak_ptr<const ClipAudio> clip;
+        std::string clip_name;
+        Codec clip_codec = Codec::None;
         double due = 0;               // the DSP time it was asked to start at: the clock at its Play, or its schedule
         bool first = false;           // the clip's first play
         bool oneshot = false;

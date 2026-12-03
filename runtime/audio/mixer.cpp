@@ -307,17 +307,17 @@ struct Mixer::Voice {
                 out[0] = f[0] + kInvSqrt2 * (f[2] + f[3]);
                 out[1] = f[1] + kInvSqrt2 * (f[2] + f[4]);
                 break;
-            case 6:  // FL, FR, C, LFE, RL, RR
-                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4]) + 0.5f * f[3];
-                out[1] = f[1] + kInvSqrt2 * (f[2] + f[5]) + 0.5f * f[3];
+            case 6:  // FL, FR, C, LFE, RL, RR (ITU-R BS.775 omits LFE)
+                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4]);
+                out[1] = f[1] + kInvSqrt2 * (f[2] + f[5]);
                 break;
-            case 7:  // FL, FR, C, LFE, RC, SL, SR
-                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4] + f[5]) + 0.5f * f[3];
-                out[1] = f[1] + kInvSqrt2 * (f[2] + f[4] + f[6]) + 0.5f * f[3];
+            case 7:  // FL, FR, C, LFE, RC, SL, SR (ITU-R BS.775 omits LFE)
+                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4] + f[5]);
+                out[1] = f[1] + kInvSqrt2 * (f[2] + f[4] + f[6]);
                 break;
-            case 8:  // FL, FR, C, LFE, RL, RR, SL, SR
-                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4] + f[6]) + 0.5f * f[3];
-                out[1] = f[1] + kInvSqrt2 * (f[2] + f[5] + f[7]) + 0.5f * f[3];
+            case 8:  // FL, FR, C, LFE, RL, RR, SL, SR (ITU-R BS.775 omits LFE)
+                out[0] = f[0] + kInvSqrt2 * (f[2] + f[4] + f[6]);
+                out[1] = f[1] + kInvSqrt2 * (f[2] + f[5] + f[7]);
                 break;
             default:
                 out[0] = f[0];
@@ -742,6 +742,8 @@ uint32_t Mixer::record_play(const std::shared_ptr<const ClipAudio>& clip, int64_
     }
     StartRecord r;
     r.clip = clip;
+    r.clip_name = clip->name();
+    r.clip_codec = clip->ready() ? clip->codec() : Codec::None;
     r.due = due / double(config_.rate);
     r.first = first;
     r.oneshot = oneshot;
@@ -884,8 +886,10 @@ void Mixer::unpause(Source& s) {
 
 void Mixer::set_clip(Source& s, std::shared_ptr<const ClipAudio> clip) {
     if (clip == s.clip) return;
-    // A new clip stops what the source plays (its one-shots go on).
+    // A new clip stops what the source plays (its one-shots go on) and releases any completed stream
+    // so an idle source never pins a released runtime ClipAudio in memory.
     if (main_alive(s)) stop(s, false);
+    else s.stream.reset();
     s.clip = std::move(clip);
     s.start_frame = 0;
 }

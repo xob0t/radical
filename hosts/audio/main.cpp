@@ -3431,12 +3431,12 @@ void review_tests() {
             rig.mixer.play(src);
             rig.run(1024);
             constexpr float kInvSqrt2 = 0.7071067811865475f;
-            const float want_l = s16(pcm[5 * 8 + 0]) + kInvSqrt2 * (s16(pcm[5 * 8 + 2]) + s16(pcm[5 * 8 + 4]) + s16(pcm[5 * 8 + 6])) +
-                                 0.5f * s16(pcm[5 * 8 + 3]);
-            const float want_r = s16(pcm[5 * 8 + 1]) + kInvSqrt2 * (s16(pcm[5 * 8 + 2]) + s16(pcm[5 * 8 + 5]) + s16(pcm[5 * 8 + 7])) +
-                                 0.5f * s16(pcm[5 * 8 + 3]);
+            const float want_l =
+                s16(pcm[5 * 8 + 0]) + kInvSqrt2 * (s16(pcm[5 * 8 + 2]) + s16(pcm[5 * 8 + 4]) + s16(pcm[5 * 8 + 6]));
+            const float want_r =
+                s16(pcm[5 * 8 + 1]) + kInvSqrt2 * (s16(pcm[5 * 8 + 2]) + s16(pcm[5 * 8 + 5]) + s16(pcm[5 * 8 + 7]));
             check(std::fabs(rig.l(5) - want_l) < 1e-5f && std::fabs(rig.r(5) - want_r) < 1e-5f,
-                  "and downmixes all 8 channels (7.1) to stereo");
+                  "and downmixes all 8 channels (7.1 BS.775) to stereo");
         }
     }
 

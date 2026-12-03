@@ -281,7 +281,13 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
         if (error) *error = std::string("codec ") + codec_name(parsed.codec) + " is not decoded";
         return false;
     }
-    Fsb5Sound s = parsed;
+    Fsb5Sound s;
+    try {
+        s = parsed;
+    } catch (const std::bad_alloc&) {
+        if (error) *error = "out of memory copying audio sound metadata";
+        return false;
+    }
     s.data_offset = 0;
     s.data_size = sound_data->size();
     const Codec original_codec = s.codec;
@@ -344,14 +350,29 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
             return false;
         }
         if (fits) {
-            std::vector<uint8_t> head(static_cast<size_t>(keep));
+            std::vector<uint8_t> head;
+            try {
+                head.resize(static_cast<size_t>(keep));
+            } catch (const std::bad_alloc&) {
+                g_read_ahead_used.fetch_sub(int64_t(keep));
+                if (prime_frames > 0) g_prime_used.fetch_sub(int64_t(keep));
+                if (error) *error = "out of memory allocating streaming read-ahead";
+                return false;
+            }
             if (!read(0, head.data(), head.size())) {
                 g_read_ahead_used.fetch_sub(int64_t(keep));
                 if (prime_frames > 0) g_prime_used.fetch_sub(int64_t(keep));
                 if (error) *error = "cannot read the sound data";
                 return false;
             }
-            data = std::make_shared<HeadBytes>(raw_slice, std::move(head), prime_frames > 0);
+            try {
+                data = std::make_shared<HeadBytes>(raw_slice, std::move(head), prime_frames > 0);
+            } catch (const std::bad_alloc&) {
+                g_read_ahead_used.fetch_sub(int64_t(keep));
+                if (prime_frames > 0) g_prime_used.fetch_sub(int64_t(keep));
+                if (error) *error = "out of memory wrapping streaming read-ahead";
+                return false;
+            }
             kept = keep;
         }
     } else {
