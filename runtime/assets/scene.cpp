@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <unordered_map>
 
 #include "assets/asset_objects.h"
@@ -60,7 +61,7 @@ Object* load_game_object(ser::ObjectHandle h) {
         }
         go->add_component(c);
     }
-    if (go->components.empty() || go->components[0]->class_id != ClassID::Transform)
+    if (go->components.empty() || !dynamic_cast<Transform*>(go->components[0]))
         RWARN("scene", "GameObject '%s': first component is not a Transform", go->name.c_str());
     return go;
 }
@@ -73,6 +74,27 @@ Object* load_transform(ser::ObjectHandle h) {
     t->local_position = {d->local_position.x, d->local_position.y, d->local_position.z};
     t->local_rotation = {d->local_rotation.x, d->local_rotation.y, d->local_rotation.z, d->local_rotation.w};
     t->local_scale = {d->local_scale.x, d->local_scale.y, d->local_scale.z};
+    adopt(h, t);
+    t->parent = dynamic_cast<Transform*>(load(h.file, d->father));
+    for (const u::PPtr& p : d->children)
+        if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
+    attach(h, d->game_object);
+    return t;
+}
+
+Object* load_rect_transform(ser::ObjectHandle h) {
+    const u::RectTransform* d = db().get<u::RectTransform>(h);
+    if (!d) return nullptr;
+    auto* t = new RectTransform();
+    t->managed_class = managed::classes.rect_transform ? managed::classes.rect_transform : managed::classes.transform;
+    t->local_position = {d->local_position.x, d->local_position.y, d->local_position.z};
+    t->local_rotation = {d->local_rotation.x, d->local_rotation.y, d->local_rotation.z, d->local_rotation.w};
+    t->local_scale = {d->local_scale.x, d->local_scale.y, d->local_scale.z};
+    t->anchor_min = {d->anchor_min.x, d->anchor_min.y};
+    t->anchor_max = {d->anchor_max.x, d->anchor_max.y};
+    t->anchored_position = {d->anchored_position.x, d->anchored_position.y};
+    t->size_delta = {d->size_delta.x, d->size_delta.y};
+    t->pivot = {d->pivot.x, d->pivot.y};
     adopt(h, t);
     t->parent = dynamic_cast<Transform*>(load(h.file, d->father));
     for (const u::PPtr& p : d->children)
@@ -113,6 +135,72 @@ Object* load_audio_listener(ser::ObjectHandle h) {
     return b;
 }
 
+Object* load_playable_director(ser::ObjectHandle h) {
+    const u::PlayableDirector* d = db().get<u::PlayableDirector>(h);
+    if (!d) return nullptr;
+    auto* pd = new PlayableDirector();
+    pd->managed_class = engine_class(320);
+    pd->enabled = d->enabled;
+    pd->initial_state = d->initial_state;
+    pd->wrap_mode = d->wrap_mode;
+    pd->update_mode = d->update_mode;
+    pd->initial_time = d->initial_time;
+    pd->time = d->initial_time;
+    adopt(h, pd);
+    pd->playable_asset = load(h.file, d->playable_asset);
+    for (const u::PlayableDirector::Binding& b : d->scene_bindings) {
+        Object* k = load(h.file, b.key);
+        Object* v = load(h.file, b.value);
+        if (k || v) pd->scene_bindings.push_back({k, v});
+    }
+    attach(h, d->game_object);
+    return pd;
+}
+
+struct AnimatorData {
+    u::PPtr game_object;
+    bool enabled = true;
+    u::PPtr avatar;
+    u::PPtr controller;
+    int32_t culling_mode = 0;
+    int32_t update_mode = 0;
+    bool apply_root_motion = false;
+};
+const ser::Field kAnimatorFields[] = {
+    {"m_GameObject", ser::FieldKind::Struct, static_cast<uint32_t>(offsetof(AnimatorData, game_object)),
+     &u::PPtr::kFields},
+    {"m_Enabled", ser::FieldKind::Bool, static_cast<uint32_t>(offsetof(AnimatorData, enabled)), nullptr, nullptr, true},
+    {"m_Avatar", ser::FieldKind::Struct, static_cast<uint32_t>(offsetof(AnimatorData, avatar)), &u::PPtr::kFields,
+     nullptr, true},
+    {"m_Controller", ser::FieldKind::Struct, static_cast<uint32_t>(offsetof(AnimatorData, controller)),
+     &u::PPtr::kFields, nullptr, true},
+    {"m_CullingMode", ser::FieldKind::I32, static_cast<uint32_t>(offsetof(AnimatorData, culling_mode)), nullptr,
+     nullptr, true},
+    {"m_UpdateMode", ser::FieldKind::I32, static_cast<uint32_t>(offsetof(AnimatorData, update_mode)), nullptr, nullptr,
+     true},
+    {"m_ApplyRootMotion", ser::FieldKind::Bool, static_cast<uint32_t>(offsetof(AnimatorData, apply_root_motion)),
+     nullptr, nullptr, true},
+};
+const ser::FieldTable kAnimatorTable = {"Animator", kAnimatorFields,
+                                        sizeof(kAnimatorFields) / sizeof(kAnimatorFields[0])};
+
+Object* load_animator(ser::ObjectHandle h) {
+    AnimatorData d;
+    if (!db().load_into(h, kAnimatorTable, &d)) return nullptr;
+    auto* a = new Animator();
+    a->managed_class = engine_class(95);
+    a->enabled = d.enabled;
+    a->culling_mode = d.culling_mode;
+    a->update_mode = d.update_mode;
+    a->apply_root_motion = d.apply_root_motion;
+    adopt(h, a);
+    a->avatar = load(h.file, d.avatar);
+    a->controller = dynamic_cast<RuntimeAnimatorController*>(load(h.file, d.controller));
+    a->ensure_initialized();
+    attach(h, d.game_object);
+    return a;
+}
+
 Object* load_mono_behaviour(ser::ObjectHandle h) {
     const u::MonoBehaviour* d = db().get<u::MonoBehaviour>(h);
     if (!d) return nullptr;
@@ -138,6 +226,7 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     auto* mb = new MonoBehaviour();
     mb->enabled = d->enabled;
     mb->name = d->name;
+    mb->execution_order = script->execution_order;
     adopt(h, mb);
     g_execution_order[mb] = script->execution_order;
 
@@ -158,14 +247,40 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     RLOG("fields", "%s: %zu of %zu bytes, %zu fields%s%s", what.c_str(), fr.consumed, d->raw.size(), fr.fields,
          fr.summary.empty() ? "" : ": ", fr.summary.c_str());
     g_field_results[mb] = fr;
+    if (!managed::is_subclass(klass, managed::classes.mono_behaviour)) {
+        // ScriptableObject asset loaded from data: Unity invokes OnEnable once deserialized.
+        const MethodInfo* on_enable = nullptr;
+        for (Il2CppClass* k = klass; k && !on_enable; k = il2cpp::il2cpp_class_get_parent(k)) {
+            void* iter = nullptr;
+            while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
+                if (il2cpp::il2cpp_method_get_param_count(m) == 0 && il2cpp::il2cpp_method_is_instance(m) &&
+                    std::strcmp(il2cpp::il2cpp_method_get_name(m), "OnEnable") == 0) {
+                    on_enable = m;
+                    break;
+                }
+            }
+        }
+        if (on_enable) {
+            std::string ew = cname + ".OnEnable";
+            std::string phase_before = icalls::current_phase();
+            icalls::set_phase(ew);
+            report::note_message_begin(ew);
+            bool ok = managed::invoke(on_enable, obj, nullptr, ew.c_str());
+            report::note_message(ew, ok);
+            icalls::set_phase(phase_before);
+        }
+    }
     attach(h, d->game_object);
     return mb;
 }
 
 const bool g_registered = (register_factory(ClassID::GameObject, load_game_object),
                            register_factory(ClassID::Transform, load_transform),
+                           register_factory(ClassID::RectTransform, load_rect_transform),
                            register_factory(ClassID::Camera, load_camera),
                            register_factory(ClassID::AudioListener, load_audio_listener),
+                           register_factory(ClassID::Animator, load_animator),
+                           register_factory(ClassID::PlayableDirector, load_playable_director),
                            register_factory(ClassID::MonoBehaviour, load_mono_behaviour), true);
 
 }  // namespace
@@ -203,7 +318,7 @@ bool load_scene(int index, LoadedScene& out) {
         RLOG("scene", "  '%s' id %d %s layer %d tag %s pos (%g, %g, %g)%s: %s", go->name.c_str(), go->instance_id,
              go->active ? "active" : "inactive", go->layer, go->tag.c_str(), t ? t->local_position.x : 0.0f,
              t ? t->local_position.y : 0.0f, t ? t->local_position.z : 0.0f,
-             t && t->parent ? (" parent '" + t->parent->game_object->name + "'").c_str() : "", comps.c_str());
+             t && t->parent && t->parent->game_object ? (" parent '" + t->parent->game_object->name + "'").c_str() : "", comps.c_str());
     }
     return true;
 }

@@ -199,3 +199,55 @@ RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_LogException_Injected(Syste
     std::string trace = managed::exception_stack_trace(exception);
     RERROR("Debug", "LogException [%s]: %s\n%s", icalls::current_phase().c_str(), message, trace.c_str());
 }
+
+// --- SystemInfo --------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceModel_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              system_info_get_device_model, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, "Radical PC");
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              system_info_get_device_name, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, "Radical");
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetOperatingSystem_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              system_info_get_os, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, "Windows");
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetOperatingSystemFamily()", int32_t, system_info_get_os_family, ()) {
+    return 2;  // OperatingSystemFamily.Windows
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceType()", int32_t, system_info_get_device_type, ()) {
+    return 3;  // DeviceType.Desktop
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetProcessorCount()", int32_t, system_info_get_processor_count, ()) {
+    return 4;
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetPhysicalMemoryMB()", int32_t, system_info_get_memory_mb, ()) {
+    return 4096;
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsMemorySize()", int32_t, system_info_get_gpu_memory_mb, ()) {
+    return 2048;
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              system_info_get_gpu_name, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, "Radical D3D11");
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceVendor_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              system_info_get_gpu_vendor, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, "Radical");
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceVersion_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              system_info_get_gpu_version, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, "Direct3D 11.0");
+}

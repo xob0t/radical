@@ -1,5 +1,6 @@
 #include "assets/assets.h"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -60,39 +61,77 @@ bool is_scene_file(const ser::SerializedFile* f) {
 }
 
 // Unity's managed class names for the native classes the data or the game can hold.
-const char* engine_class_name(int32_t id) {
+struct EngineClassSpec {
+    const char* ns;
+    const char* name;
+};
+
+EngineClassSpec engine_class_spec(int32_t id) {
     switch (id) {
-        case 1: return "GameObject";
-        case 2: return "Component";
-        case 4: return "Transform";
-        case 8: return "Behaviour";
-        case 20: return "Camera";
-        case 21: return "Material";
-        case 23: return "MeshRenderer";
-        case 25: return "Renderer";
-        case 27: return "Texture";
-        case 28: return "Texture2D";
-        case 33: return "MeshFilter";
-        case 43: return "Mesh";
-        case 47: return "QualitySettings";
-        case 48: return "Shader";
-        case 49: return "TextAsset";
-        case 72: return "ComputeShader";
-        case 74: return "AnimationClip";
-        case 81: return "AudioListener";
-        case 82: return "AudioSource";
-        case 83: return "AudioClip";
-        case 84: return "RenderTexture";
-        case 89: return "Cubemap";
-        case 104: return "RenderSettings";
-        case 114: return "MonoBehaviour";
-        case 115: return "MonoScript";
-        case 117: return "Texture3D";
-        case 128: return "Font";
-        case 157: return "LightmapSettings";
-        case 212: return "SpriteRenderer";
-        case 213: return "Sprite";
-        default: return nullptr;
+        case 1: return {"UnityEngine", "GameObject"};
+        case 2: return {"UnityEngine", "Component"};
+        case 4: return {"UnityEngine", "Transform"};
+        case 8: return {"UnityEngine", "Behaviour"};
+        case 20: return {"UnityEngine", "Camera"};
+        case 21: return {"UnityEngine", "Material"};
+        case 23: return {"UnityEngine", "MeshRenderer"};
+        case 25: return {"UnityEngine", "Renderer"};
+        case 27: return {"UnityEngine", "Texture"};
+        case 28: return {"UnityEngine", "Texture2D"};
+        case 33: return {"UnityEngine", "MeshFilter"};
+        case 43: return {"UnityEngine", "Mesh"};
+        case 47: return {"UnityEngine", "QualitySettings"};
+        case 48: return {"UnityEngine", "Shader"};
+        case 49: return {"UnityEngine", "TextAsset"};
+        case 50: return {"UnityEngine", "Rigidbody2D"};
+        case 53: return {"UnityEngine", "Collider2D"};
+        case 58: return {"UnityEngine", "CircleCollider2D"};
+        case 60: return {"UnityEngine", "PolygonCollider2D"};
+        case 61: return {"UnityEngine", "BoxCollider2D"};
+        case 62: return {"UnityEngine", "PhysicsMaterial2D"};
+        case 66: return {"UnityEngine", "CompositeCollider2D"};
+        case 68: return {"UnityEngine", "EdgeCollider2D"};
+        case 70: return {"UnityEngine", "CapsuleCollider2D"};
+        case 72: return {"UnityEngine", "ComputeShader"};
+        case 74: return {"UnityEngine", "AnimationClip"};
+        case 81: return {"UnityEngine", "AudioListener"};
+        case 82: return {"UnityEngine", "AudioSource"};
+        case 83: return {"UnityEngine", "AudioClip"};
+        case 84: return {"UnityEngine", "RenderTexture"};
+        case 89: return {"UnityEngine", "Cubemap"};
+        case 90: return {"UnityEngine", "Avatar"};
+        case 91: return {"UnityEngine", "RuntimeAnimatorController"};
+        case 95: return {"UnityEngine", "Animator"};
+        case 96: return {"UnityEngine", "TrailRenderer"};
+        case 104: return {"UnityEngine", "RenderSettings"};
+        case 108: return {"UnityEngine", "Light"};
+        case 114: return {"UnityEngine", "MonoBehaviour"};
+        case 115: return {"UnityEngine", "MonoScript"};
+        case 117: return {"UnityEngine", "Texture3D"};
+        case 120: return {"UnityEngine", "LineRenderer"};
+        case 128: return {"UnityEngine", "Font"};
+        case 157: return {"UnityEngine", "LightmapSettings"};
+        case 198: return {"UnityEngine", "ParticleSystem"};
+        case 199: return {"UnityEngine", "ParticleSystemRenderer"};
+        case 210: return {"UnityEngine.Rendering", "SortingGroup"};
+        case 212: return {"UnityEngine", "SpriteRenderer"};
+        case 213: return {"UnityEngine", "Sprite"};
+        case 221: return {"UnityEngine", "AnimatorOverrideController"};
+        case 222: return {"UnityEngine", "CanvasRenderer"};
+        case 223: return {"UnityEngine", "Canvas"};
+        case 224: return {"UnityEngine", "RectTransform"};
+        case 225: return {"UnityEngine", "CanvasGroup"};
+        case 241: return {"UnityEngine.Audio", "AudioMixer"};
+        case 243: return {"UnityEngine.Audio", "AudioMixerGroup"};
+        case 251: return {"UnityEngine", "PlatformEffector2D"};
+        case 320: return {"UnityEngine.Playables", "PlayableDirector"};
+        case 328: return {"UnityEngine.Video", "VideoPlayer"};
+        case 329: return {"UnityEngine.Video", "VideoClip"};
+        case 331: return {"UnityEngine", "SpriteMask"};
+        case 156049354: return {"UnityEngine", "Grid"};
+        case 483693784: return {"UnityEngine.Tilemaps", "TilemapRenderer"};
+        case 1839735485: return {"UnityEngine.Tilemaps", "Tilemap"};
+        default: return {nullptr, nullptr};
     }
 }
 
@@ -111,6 +150,7 @@ void finish(ser::ObjectHandle h, Object* o) {
         if (g_origin.count(o)) return;
         g_origin[o] = h;
     }
+    o->persistent_asset = !is_scene_file(h.file);
     g_loaded.push_back(o);
     g_next_persistent_id += 2;
     set_instance_id(o, g_next_persistent_id);
@@ -259,6 +299,24 @@ bool from_scene(const Object* o) {
     return h && is_scene_file(h.file);
 }
 
+void forget_object(const Object* o) {
+    if (!o) return;
+    ser::ObjectHandle h;
+    {
+        std::lock_guard<std::mutex> lock(g_origin_mutex);
+        auto it = g_origin.find(o);
+        if (it == g_origin.end()) return;
+        h = it->second;
+        g_origin.erase(it);
+    }
+    if (h) {
+        auto cit = g_cache.find(key_of(h));
+        if (cit != g_cache.end() && cit->second.object == o) g_cache.erase(cit);
+    }
+    auto lit = std::find(g_loaded.begin(), g_loaded.end(), o);
+    if (lit != g_loaded.end()) g_loaded.erase(lit);
+}
+
 const std::vector<Object*>& loaded() { return g_loaded; }
 
 Il2CppClass* engine_class(int32_t class_id) {
@@ -270,7 +328,7 @@ Il2CppClass* engine_class(int32_t class_id) {
         if (it != cache.end()) return it->second;
     }
     Il2CppClass* k = nullptr;
-    if (const char* name = engine_class_name(class_id)) k = managed::find_class("UnityEngine", name);
+    if (EngineClassSpec spec = engine_class_spec(class_id); spec.name) k = managed::find_class(spec.ns, spec.name);
     if (!k) k = managed::classes.object;
     {
         std::lock_guard<std::mutex> lock(cache_mutex);

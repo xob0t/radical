@@ -56,6 +56,40 @@ struct Transform {
     static const FieldTable kFields;
 };
 
+struct RectTransform {
+    static constexpr int32_t kClassId = 224;
+    PPtr game_object;
+    Quaternion local_rotation;
+    Vector3 local_position;
+    Vector3 local_scale{1, 1, 1};
+    std::vector<PPtr> children;
+    PPtr father;
+    Vector2 anchor_min{0.5f, 0.5f};
+    Vector2 anchor_max{0.5f, 0.5f};
+    Vector2 anchored_position{0, 0};
+    Vector2 size_delta{100, 100};
+    Vector2 pivot{0.5f, 0.5f};
+    static const FieldTable kFields;
+};
+
+struct PlayableDirector {
+    static constexpr int32_t kClassId = 320;
+    PPtr game_object;
+    bool enabled = true;
+    PPtr playable_asset;
+    int32_t initial_state = 1;
+    int32_t wrap_mode = 2;
+    int32_t update_mode = 1;
+    double initial_time = 0.0;
+    struct Binding {
+        PPtr key;
+        PPtr value;
+        static const FieldTable kFields;
+    };
+    std::vector<Binding> scene_bindings;
+    static const FieldTable kFields;
+};
+
 struct Camera {
     static constexpr int32_t kClassId = 20;
     PPtr game_object;

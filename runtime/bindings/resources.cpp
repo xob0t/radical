@@ -11,6 +11,7 @@
 
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
+#include "assets/settings.h"
 #include "core/log.h"
 #include "player/player.h"
 #include "render/texture_pack.h"
@@ -92,12 +93,13 @@ bool active_for_find(Object* o) {
 
 // Scene objects: what FindObjectsByType sees. Assets (objects from non-scene files) are not.
 bool is_scene_object(Object* o) {
-    if (o->class_id == ClassID::GameObject) return !assets::handle_of(o) || assets::from_scene(o);
+    if (o->persistent_asset) return false;
+    if (o->class_id == ClassID::GameObject) return true;
     if (auto* c = dynamic_cast<Component*>(o)) {
-        if (!o->is_component()) return !assets::handle_of(o);  // run-time placeholders of assets
-        return c->game_object && (!assets::handle_of(o) || assets::from_scene(o));
+        if (!o->is_component()) return true;
+        return c->game_object && !c->game_object->persistent_asset;
     }
-    return !assets::handle_of(o);
+    return true;
 }
 
 // --- AsyncOperation ----------------------------------------------------------------------------
@@ -141,6 +143,29 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAsyncInternal_Injected(Unit
     // finds the object cached.
     load_resource(managed::to_utf8(path), class_of(type));
     return reinterpret_cast<intptr_t>(new_op());
+}
+
+RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",
+              Il2CppArray*, resources_load_all, (ManagedSpanWrapper* path, Il2CppReflectionType* type)) {
+    std::vector<Object*> out;
+    Il2CppClass* want = class_of(type);
+    if (assets::is_open()) {
+        std::string p = normalize_resource_path(managed::to_utf8(path));
+        std::vector<serialize::ObjectHandle> found = assets::db().find_resources_prefix(p);
+        std::unordered_set<Object*> seen;
+        for (serialize::ObjectHandle h : found) {
+            Il2CppClass* k = assets::managed_class_of(h);
+            if (!want || managed::is_subclass(k, want)) {
+                if (Object* o = assets::load(h); o && seen.insert(o).second) out.push_back(o);
+            } else if (managed::is_subclass(want, managed::classes.component) &&
+                       h.info->class_id == int32_t(ClassID::GameObject)) {
+                if (Component* c = player::get_component(dynamic_cast<GameObject*>(assets::load(h)), want);
+                    c && seen.insert(c).second)
+                    out.push_back(c);
+            }
+        }
+    }
+    return object_array(out, managed::classes.object);
 }
 
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::FindObjectsOfTypeAll(System.Type)", Il2CppArray*,
@@ -291,3 +316,159 @@ RADICAL_ICALL("UnityEngine.AudioClip::get_length_Injected(System.IntPtr)", float
 
 // The other AudioClip properties (samples, channels, frequency, loadType, ambisonic) are in the
 // native AudioClip; this binary has no icalls for them.
+
+// --- SceneManager & Scene --------------------------------------------------------------------------
+
+namespace {
+
+struct LoadSceneParameters {
+    int32_t load_scene_mode;
+    int32_t local_physics_mode;
+};
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::GetNumScenesInBuildSettings()", int32_t,
+              scene_api_num_build_scenes, ()) {
+    return assets::is_open() ? int32_t(assets::settings().scenes.size()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::GetSceneByBuildIndex_Injected(System.Int32,UnityEngine.SceneManagement.Scene&)",
+              void, scene_api_get_by_build_index, (int32_t build_index, int32_t* ret)) {
+    *ret = player::scene_by_build_index(build_index);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::LoadSceneAsyncNameIndexInternal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,UnityEngine.SceneManagement.LoadSceneParameters&,System.Boolean)",
+              intptr_t, scene_api_load_scene_async,
+              (ManagedSpanWrapper* scene_name, int32_t scene_build_index, LoadSceneParameters* params,
+               bool must_complete_next_frame)) {
+    int32_t mode = params ? params->load_scene_mode : 0;
+    player::load_scene_runtime(managed::to_utf8(scene_name), scene_build_index, mode);
+    return reinterpret_cast<intptr_t>(new_op());
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::UnloadSceneNameIndexInternal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean,UnityEngine.SceneManagement.UnloadSceneOptions,System.Boolean&)",
+              intptr_t, scene_api_unload_scene_name_index,
+              (ManagedSpanWrapper* scene_name, int32_t scene_build_index, bool immediately, int32_t options,
+               bool* out_success)) {
+    bool ok = player::unload_scene_by_name_or_index(managed::to_utf8(scene_name), scene_build_index);
+    if (out_success) *out_success = ok;
+    return ok ? reinterpret_cast<intptr_t>(new_op()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::get_sceneCount()", int32_t, scene_manager_count, ()) {
+    return player::scene_count();
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::get_loadedSceneCount()", int32_t, scene_manager_loaded_count,
+              ()) {
+    return player::scene_count();
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::GetActiveScene_Injected(UnityEngine.SceneManagement.Scene&)",
+              void, scene_manager_get_active, (int32_t* ret)) {
+    *ret = player::active_scene_handle();
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::SetActiveScene_Injected(UnityEngine.SceneManagement.Scene&)",
+              bool, scene_manager_set_active, (int32_t* scene)) {
+    return scene && player::set_active_scene(*scene);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::CanSetAsActiveScene_Injected(UnityEngine.SceneManagement.Scene&)",
+              bool, scene_manager_can_set_active, (int32_t* scene)) {
+    return scene && *scene > 0 && player::find_scene(*scene) != nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::GetSceneByPath_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.SceneManagement.Scene&)",
+              void, scene_manager_get_by_path, (ManagedSpanWrapper* path, int32_t* ret)) {
+    *ret = player::scene_by_path(managed::to_utf8(path));
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::GetSceneByName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.SceneManagement.Scene&)",
+              void, scene_manager_get_by_name, (ManagedSpanWrapper* name, int32_t* ret)) {
+    *ret = player::scene_by_name(managed::to_utf8(name));
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::GetSceneAt_Injected(System.Int32,UnityEngine.SceneManagement.Scene&)",
+              void, scene_manager_get_at, (int32_t index, int32_t* ret)) {
+    *ret = player::scene_at(index);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::UnloadSceneInternal_Injected(UnityEngine.SceneManagement.Scene&,UnityEngine.SceneManagement.UnloadSceneOptions)",
+              bool, scene_manager_unload_internal, (int32_t* scene, int32_t options)) {
+    return scene && player::unload_scene_runtime(*scene);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::UnloadSceneAsyncInternal_Injected(UnityEngine.SceneManagement.Scene&,UnityEngine.SceneManagement.UnloadSceneOptions)",
+              intptr_t, scene_manager_unload_async_internal, (int32_t* scene, int32_t options)) {
+    bool ok = scene && player::unload_scene_runtime(*scene);
+    return ok ? reinterpret_cast<intptr_t>(new_op()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::MoveGameObjectToScene_Injected(System.IntPtr,UnityEngine.SceneManagement.Scene&)",
+              void, scene_manager_move_go, (intptr_t go, int32_t* scene)) {
+    if (scene) player::move_game_object_to_scene(object_cast<GameObject>(go), *scene);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::IsValidInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
+              bool, scene_is_valid, (int32_t* handle)) {
+    return handle && player::find_scene(*handle) != nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetPathInternal_Injected(UnityEngine.SceneManagement.SceneHandle&,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, scene_get_path, (int32_t* handle, ManagedSpanWrapper* ret)) {
+    const player::SceneRecord* s = handle ? player::find_scene(*handle) : nullptr;
+    managed::set_out_string(ret, s ? s->path : std::string());
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetNameInternal_Injected(UnityEngine.SceneManagement.SceneHandle&,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, scene_get_name, (int32_t* handle, ManagedSpanWrapper* ret)) {
+    const player::SceneRecord* s = handle ? player::find_scene(*handle) : nullptr;
+    managed::set_out_string(ret, s ? s->name : std::string());
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetIsLoadedInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
+              bool, scene_get_is_loaded, (int32_t* handle)) {
+    const player::SceneRecord* s = handle ? player::find_scene(*handle) : nullptr;
+    return s && s->loaded;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetLoadingStateInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
+              int32_t, scene_get_loading_state, (int32_t* handle)) {
+    const player::SceneRecord* s = handle ? player::find_scene(*handle) : nullptr;
+    return (s && s->loaded) ? 2 : 0;  // LoadingState.Loaded = 2
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetBuildIndexInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
+              int32_t, scene_get_build_index, (int32_t* handle)) {
+    const player::SceneRecord* s = handle ? player::find_scene(*handle) : nullptr;
+    return s ? s->build_index : -1;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetRootCountInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
+              int32_t, scene_get_root_count, (int32_t* handle)) {
+    return handle ? int32_t(player::scene_root_game_objects(*handle).size()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetRootGameObjectsInternal_Injected(UnityEngine.SceneManagement.SceneHandle&,System.Object)",
+              void, scene_get_root_game_objects, (int32_t* handle, Il2CppObject* result_list)) {
+    if (!handle || !result_list) return;
+    std::vector<GameObject*> roots = player::scene_root_game_objects(*handle);
+    Il2CppClass* list_class = il2cpp::il2cpp_object_get_class(result_list);
+    FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_items");
+    FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_size");
+    if (!items_f || !size_f) return;
+    std::vector<Il2CppObject*> wrappers;
+    wrappers.reserve(roots.size());
+    for (GameObject* go : roots)
+        if (Il2CppObject* w = managed::wrapper_of(go)) wrappers.push_back(w);
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(managed::classes.game_object, wrappers.size());
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
+    for (size_t i = 0; i < wrappers.size(); i++)
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], wrappers[i]);
+    auto* lb = reinterpret_cast<uint8_t*>(result_list);
+    managed::store_ref(result_list, lb + il2cpp::il2cpp_field_get_offset(items_f), reinterpret_cast<Il2CppObject*>(arr));
+    int32_t sz = int32_t(wrappers.size());
+    std::memcpy(lb + il2cpp::il2cpp_field_get_offset(size_f), &sz, sizeof sz);
+}

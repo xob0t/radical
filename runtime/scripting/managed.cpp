@@ -67,6 +67,7 @@ bool init() {
     classes.game_object = find_class("UnityEngine", "GameObject");
     classes.component = find_class("UnityEngine", "Component");
     classes.transform = find_class("UnityEngine", "Transform");
+    classes.rect_transform = find_class("UnityEngine", "RectTransform");
     classes.behaviour = find_class("UnityEngine", "Behaviour");
     classes.mono_behaviour = find_class("UnityEngine", "MonoBehaviour");
     classes.camera = find_class("UnityEngine", "Camera");

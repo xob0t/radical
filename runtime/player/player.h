@@ -89,6 +89,70 @@ void register_component_maker(const char* class_full_name, ComponentMaker make);
 
 // First component of `go` whose managed class is `klass` or derives from it.
 Component* get_component(GameObject* go, Il2CppClass* klass);
+Component* get_component_by_name(GameObject* go, const std::string& name);
+Component* get_component_in_children(GameObject* go, Il2CppClass* klass, bool include_inactive);
+Component* get_component_in_parent(GameObject* go, Il2CppClass* klass, bool include_inactive);
+void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool include_inactive, bool reverse,
+                    std::vector<Component*>& out);
+
+// GameObject.SetActive / Behaviour.enabled lifecycle transitions (Awake, OnEnable, OnDisable).
+void set_active(GameObject* go, bool active);
+void set_behaviour_enabled(Behaviour* b, bool enabled);
+
+// Object.Instantiate: deep-clones a GameObject/Component hierarchy (remapping internal references)
+// or a single ScriptableObject/Object, then runs Awake/OnEnable synchronously on active clones.
+Object* instantiate(Object* original, Transform* parent = nullptr, bool world_position_stays = false,
+                    const Vector3* pos = nullptr, const Quaternion* rot = nullptr);
+
+// Object.Destroy / Object.DestroyImmediate.
+void destroy(Object* obj, float delay = 0.0f);
+void destroy_immediate(Object* obj);
+
+// ScriptableObject.CreateInstance(type).
+Object* create_scriptable_object(Il2CppClass* klass);
+
+// PlayableDirector playback & evaluation (minimal time + ActivationTrack + stopped/played/paused).
+void director_play(PlayableDirector* pd);
+void director_stop(PlayableDirector* pd);
+void director_pause(PlayableDirector* pd);
+void director_resume(PlayableDirector* pd);
+void director_evaluate(PlayableDirector* pd);
+double director_duration(PlayableDirector* pd);
+
+// Multi-scene management & DontDestroyOnLoad.
+struct SceneRecord {
+    int32_t handle = 0;        // >0 for loaded scenes, -1 for DontDestroyOnLoad
+    int32_t build_index = -1;
+    std::string path;
+    std::string name;
+    bool loaded = true;
+};
+void dont_destroy_on_load(Object* obj);
+int32_t scene_count();
+int32_t active_scene_handle();
+bool set_active_scene(int32_t handle);
+const SceneRecord* find_scene(int32_t handle);
+int32_t scene_at(int32_t index);
+int32_t scene_by_name(const std::string& name);
+int32_t scene_by_path(const std::string& path);
+int32_t scene_by_build_index(int32_t build_index);
+int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index, int32_t load_mode);
+bool unload_scene_runtime(int32_t handle);
+bool unload_scene_by_name_or_index(const std::string& name_or_path, int32_t build_index);
+std::vector<GameObject*> scene_root_game_objects(int32_t handle);
+void move_game_object_to_scene(GameObject* go, int32_t handle);
+
+// Coroutines & Invoke.
+Il2CppObject* start_coroutine(MonoBehaviour* owner, Il2CppObject* enumerator, const std::string& method_name = {});
+Il2CppObject* start_coroutine_by_name(MonoBehaviour* owner, const std::string& method_name, Il2CppObject* arg);
+void stop_coroutine_ptr(MonoBehaviour* owner, intptr_t coroutine_ptr);
+void stop_coroutine_enumerator(MonoBehaviour* owner, Il2CppObject* enumerator);
+void stop_coroutine_name(MonoBehaviour* owner, const std::string& method_name);
+void stop_all_coroutines(MonoBehaviour* owner);
+void release_coroutine_ptr(intptr_t coroutine_ptr);
+void invoke_delayed(MonoBehaviour* owner, const std::string& method_name, float delay, float repeat_rate);
+void cancel_invoke(MonoBehaviour* owner, const std::string& method_name = {});
+bool is_invoking(MonoBehaviour* owner, const std::string& method_name = {});
 
 std::vector<Camera*> cameras();
 

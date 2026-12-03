@@ -19,11 +19,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 
 #include "serialize/serialized_file.h"
 
 struct Il2CppClass;
 struct Il2CppObject;
+
+namespace radical {
+class Object;
+}
 
 namespace radical::assets {
 
@@ -39,5 +44,10 @@ struct FieldReadResult {
 // object in log lines.
 FieldReadResult read_managed_fields(Il2CppObject* obj, Il2CppClass* klass, const uint8_t* data, size_t size,
                                     serialize::SerializedFile* file, const std::string& what);
+
+// Deep-copies Unity-serialized managed fields from `src` to `dst` (both instances of `klass`),
+// remapping any UnityEngine.Object reference whose native Object* appears in `remap`.
+void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* klass,
+                          const std::unordered_map<Object*, Object*>& remap);
 
 }  // namespace radical::assets

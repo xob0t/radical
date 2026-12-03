@@ -28,13 +28,19 @@ enum class ClassID : int32_t {
     Transform = 4,
     Behaviour = 8,
     Camera = 20,
-    MonoBehaviour = 114,
+    AnimationClip = 74,
     AudioListener = 81,
     AudioSource = 82,
+    AudioClip = 83,
+    AnimatorController = 91,
+    Animator = 95,
+    MonoBehaviour = 114,
+    MonoScript = 115,
+    AnimatorOverrideController = 221,
+    RectTransform = 224,
+    PlayableDirector = 320,
     // Assets (runtime/assets).
     TextAsset = 49,
-    AudioClip = 83,
-    MonoScript = 115,
     // Render objects (runtime/render).
     Material = 21,
     Texture = 27,
@@ -72,6 +78,9 @@ public:
     ClassID class_id;
     std::string name;
     uint32_t hide_flags = 0;
+    // True for assets loaded from non-scene serialized files (prefabs, ScriptableObjects, textures, ...).
+    // False for scene objects, runtime-created objects, and Instantiate clones.
+    bool persistent_asset = false;
     // Creation number (monotonic) and internal table indices (core/object.cpp).
     uint32_t creation = 0;
     uint32_t slot = 0;
@@ -109,7 +118,7 @@ protected:
     Component(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
 };
 
-class Transform final : public Component {
+class Transform : public Component {
 public:
     Transform() : Component(ClassID::Transform, DeferRegister{}) { register_object(); }
     ~Transform() override;
@@ -120,7 +129,28 @@ public:
     std::vector<Transform*> children;
 
     Vector3 position() const;  // world position (translation and parent scale/rotation)
+    void set_position(const Vector3& world_pos);
     Quaternion rotation() const;
+    void set_rotation(const Quaternion& world_rot);
+    Vector3 lossy_scale() const;
+    void set_parent(Transform* new_parent, bool world_position_stays = true);
+    bool is_child_of(const Transform* ancestor) const;
+
+protected:
+    Transform(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
+};
+
+class RectTransform final : public Transform {
+public:
+    RectTransform() : Transform(ClassID::RectTransform, DeferRegister{}) { register_object(); }
+    ~RectTransform() override { begin_destroy(); }
+    Vector2 anchor_min{0.5f, 0.5f};
+    Vector2 anchor_max{0.5f, 0.5f};
+    Vector2 anchored_position{0, 0};
+    Vector2 size_delta{100, 100};
+    Vector2 pivot{0.5f, 0.5f};
+
+    Rect rect() const;
 };
 
 class Behaviour : public Component {
@@ -153,9 +183,114 @@ class MonoBehaviour final : public Behaviour {
 public:
     MonoBehaviour() : Behaviour(ClassID::MonoBehaviour, DeferRegister{}) { register_object(); }
     ~MonoBehaviour() override { begin_destroy(); }
+    int32_t execution_order = 0;
     bool did_awake = false;
     bool did_start = false;
     bool start_pending = false;
+    bool enabled_active = false;  // true while OnEnable has been sent and OnDisable has not
+};
+
+class PlayableDirector final : public Behaviour {
+public:
+    PlayableDirector() : Behaviour(ClassID::PlayableDirector, DeferRegister{}) { register_object(); }
+    ~PlayableDirector() override { begin_destroy(); }
+    Object* playable_asset = nullptr;
+    int32_t initial_state = 1;  // 0 Paused, 1 Playing (playOnAwake)
+    int32_t wrap_mode = 2;      // 0 Hold, 1 Loop, 2 None
+    int32_t update_mode = 1;    // 0 DSPClock, 1 GameTime, 2 UnscaledGameTime, 3 Manual
+    double initial_time = 0.0;
+    double time = 0.0;
+    double duration = 0.0;
+    int32_t play_state = 0;     // 0 Paused, 1 Playing
+    bool started_initial = false;
+    bool tracks_parsed = false;
+
+    struct SceneBinding {
+        Object* key = nullptr;
+        Object* value = nullptr;
+    };
+    std::vector<SceneBinding> scene_bindings;
+
+    struct ActivationTrackState {
+        GameObject* target = nullptr;
+        int32_t post_playback_state = 2;  // 0 Active, 1 Inactive, 2 Revert, 3 LeaveAsIs
+        bool initial_active = false;
+        bool captured_initial = false;
+        struct Clip {
+            double start = 0.0;
+            double end = 0.0;
+        };
+        std::vector<Clip> clips;
+    };
+    std::vector<ActivationTrackState> activation_tracks;
+};
+
+class AnimationClip final : public Object {
+public:
+    AnimationClip() : Object(ClassID::AnimationClip, DeferRegister{}) { register_object(); }
+    ~AnimationClip() override { begin_destroy(); }
+    float length = 0.0f;
+    float sample_rate = 60.0f;
+    bool legacy = false;
+    bool loop_time = false;
+};
+
+class RuntimeAnimatorController final : public Object {
+public:
+    explicit RuntimeAnimatorController(ClassID id = ClassID::AnimatorController) : Object(id, DeferRegister{}) {
+        register_object();
+    }
+    ~RuntimeAnimatorController() override { begin_destroy(); }
+
+    struct State {
+        uint32_t name_hash = 0;
+        uint32_t path_hash = 0;
+        uint32_t full_path_hash = 0;
+        uint32_t tag_hash = 0;
+        float speed = 1.0f;
+        bool loop = false;
+        uint32_t clip_index = 0xffffffffu;
+    };
+    struct Layer {
+        uint32_t state_machine_index = 0;
+        uint32_t default_state_index = 0;
+        std::vector<State> states;
+    };
+    std::vector<Layer> layers;
+    std::vector<AnimationClip*> clips;
+
+    // For AnimatorOverrideController (ClassID 221):
+    RuntimeAnimatorController* base_controller = nullptr;
+    std::vector<std::pair<AnimationClip*, AnimationClip*>> overrides;
+
+    const std::vector<Layer>& effective_layers() const;
+    AnimationClip* resolve_clip(uint32_t clip_index) const;
+};
+
+class Animator final : public Behaviour {
+public:
+    Animator() : Behaviour(ClassID::Animator, DeferRegister{}) { register_object(); }
+    ~Animator() override { begin_destroy(); }
+    RuntimeAnimatorController* controller = nullptr;
+    Object* avatar = nullptr;
+    int32_t culling_mode = 0;
+    int32_t update_mode = 0;  // 0 Normal, 1 AnimatePhysics, 2 UnscaledTime
+    float speed = 1.0f;
+    bool apply_root_motion = false;
+
+    struct LayerState {
+        int32_t state_index = -1;
+        uint32_t state_hash = 0;
+        float normalized_time = 0.0f;
+    };
+    std::vector<LayerState> layer_states;
+
+    void ensure_initialized();
+    void play(int32_t state_hash, int32_t layer, float normalized_time);
+    void advance(float dt, float unscaled_dt);
+    bool has_state(int32_t layer, int32_t state_hash) const;
+    const RuntimeAnimatorController::State* current_state(int32_t layer, float* out_norm_time = nullptr);
+    AnimationClip* current_clip(int32_t layer);
 };
 
 // A native object of a class we do not model yet. Keeps identity so later icalls on it
@@ -177,6 +312,8 @@ public:
     bool active = true;
     int32_t layer = 0;
     std::string tag = "Untagged";
+    // Scene handle: >0 for a loaded build/runtime scene, -1 for DontDestroyOnLoad, 0 unassigned.
+    int32_t scene_handle = 0;
 
     Transform* transform() const;
     void add_component(Component* c);

@@ -51,6 +51,8 @@ void adopt(serialize::ObjectHandle h, Object* o);
 serialize::ObjectHandle handle_of(const Object* o);
 // True for objects loaded from a scene file (levelN), as opposed to assets.
 bool from_scene(const Object* o);
+// Removes a destroyed object from the asset/scene load cache so reloading its scene makes fresh objects.
+void forget_object(const Object* o);
 // Every persistent object loaded so far, in load order.
 const std::vector<Object*>& loaded();
 

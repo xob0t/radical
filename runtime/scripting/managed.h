@@ -33,6 +33,7 @@ struct Classes {
     Il2CppClass* game_object = nullptr;
     Il2CppClass* component = nullptr;
     Il2CppClass* transform = nullptr;
+    Il2CppClass* rect_transform = nullptr;
     Il2CppClass* behaviour = nullptr;
     Il2CppClass* mono_behaviour = nullptr;
     Il2CppClass* camera = nullptr;

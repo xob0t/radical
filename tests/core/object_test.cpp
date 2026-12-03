@@ -253,6 +253,81 @@ int main() {
         expect(object_from_ptr(pb) == nullptr, "object_from_ptr() invalidates cache after cross-thread destroy");
     }
 
+    // 9. RectTransform as GameObject's Transform and Transform::set_parent scene_handle propagation.
+    {
+        auto* parent_go = new GameObject();
+        parent_go->scene_handle = -1;  // DontDestroyOnLoad
+        auto* parent_rt = new RectTransform();
+        parent_rt->size_delta = {200.0f, 100.0f};
+        parent_rt->pivot = {0.5f, 0.5f};
+        parent_go->add_component(parent_rt);
+
+        auto* child_go = new GameObject();
+        child_go->scene_handle = 1;
+        auto* child_t = new Transform();
+        child_go->add_component(child_t);
+
+        auto* grand_go = new GameObject();
+        grand_go->scene_handle = 1;
+        auto* grand_t = new Transform();
+        grand_go->add_component(grand_t);
+        grand_t->set_parent(child_t, false);
+
+        expect(parent_go->transform() == parent_rt && parent_rt->is_component(),
+               "RectTransform serves as GameObject::transform() and is a Component");
+        const Rect r = parent_rt->rect();
+        expect(r.x == -100.0f && r.y == -50.0f && r.width == 200.0f && r.height == 100.0f,
+               "RectTransform::rect() computes bounds from size_delta and pivot");
+
+        child_t->set_parent(parent_rt, false);
+        expect(child_t->is_child_of(parent_rt) && grand_t->is_child_of(parent_rt),
+               "Transform::set_parent links hierarchy and is_child_of");
+        expect(child_go->scene_handle == -1 && grand_go->scene_handle == -1,
+               "Transform::set_parent propagates parent's scene_handle to the moved subtree");
+
+        delete grand_go;
+        delete child_go;
+        delete parent_go;
+    }
+
+    // 10. Animator state lookup, override clip resolution, and time advance.
+    {
+        auto* clip_orig = new AnimationClip();
+        clip_orig->length = 0.5f;
+        auto* clip_over = new AnimationClip();
+        clip_over->length = 2.0f;
+
+        auto* base_ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+        base_ctrl->clips.push_back(clip_orig);
+        RuntimeAnimatorController::Layer layer;
+        RuntimeAnimatorController::State st;
+        st.name_hash = 0x12345678u;
+        st.clip_index = 0;
+        st.speed = 1.0f;
+        layer.states.push_back(st);
+        base_ctrl->layers.push_back(layer);
+
+        auto* over_ctrl = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+        over_ctrl->base_controller = base_ctrl;
+        over_ctrl->overrides.push_back({clip_orig, clip_over});
+
+        auto* anim = new Animator();
+        anim->controller = over_ctrl;
+        anim->play(int32_t(0x12345678u), 0, 0.0f);
+        anim->advance(0.5f, 0.5f);
+        float nt = 0.0f;
+        const auto* cur_st = anim->current_state(0, &nt);
+        expect(anim->is_component() && cur_st != nullptr && anim->current_clip(0) == clip_over,
+               "Animator resolves current state and AnimatorOverrideController clip");
+        expect(nt > 0.24f && nt < 0.26f, "Animator::advance scales normalized_time by resolved clip length");
+
+        delete anim;
+        delete over_ctrl;
+        delete base_ctrl;
+        delete clip_over;
+        delete clip_orig;
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;

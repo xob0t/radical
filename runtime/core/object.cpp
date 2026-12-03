@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
@@ -132,12 +133,18 @@ const char* class_id_name(ClassID id) {
         case ClassID::Transform: return "Transform";
         case ClassID::Behaviour: return "Behaviour";
         case ClassID::Camera: return "Camera";
-        case ClassID::MonoBehaviour: return "MonoBehaviour";
+        case ClassID::AnimationClip: return "AnimationClip";
         case ClassID::AudioListener: return "AudioListener";
         case ClassID::AudioSource: return "AudioSource";
-        case ClassID::TextAsset: return "TextAsset";
         case ClassID::AudioClip: return "AudioClip";
+        case ClassID::AnimatorController: return "AnimatorController";
+        case ClassID::Animator: return "Animator";
+        case ClassID::MonoBehaviour: return "MonoBehaviour";
         case ClassID::MonoScript: return "MonoScript";
+        case ClassID::AnimatorOverrideController: return "AnimatorOverrideController";
+        case ClassID::RectTransform: return "RectTransform";
+        case ClassID::PlayableDirector: return "PlayableDirector";
+        case ClassID::TextAsset: return "TextAsset";
         case ClassID::Material: return "Material";
         case ClassID::Texture: return "Texture";
         case ClassID::Texture2D: return "Texture2D";
@@ -337,11 +344,17 @@ bool Object::is_component() const {
         case ClassID::MonoBehaviour:
         case ClassID::AudioListener:
         case ClassID::AudioSource:
+        case ClassID::Animator:
+        case ClassID::RectTransform:
+        case ClassID::PlayableDirector:
             return true;
         case ClassID::Placeholder:
             return static_cast<const Placeholder*>(this)->component;
         case ClassID::Object:
         case ClassID::GameObject:
+        case ClassID::AnimationClip:
+        case ClassID::AnimatorController:
+        case ClassID::AnimatorOverrideController:
         case ClassID::TextAsset:
         case ClassID::AudioClip:
         case ClassID::MonoScript:
@@ -412,10 +425,88 @@ Vector3 Transform::position() const {
     return p;
 }
 
+static Quaternion quat_conjugate(const Quaternion& q) { return {-q.x, -q.y, -q.z, q.w}; }
+
+void Transform::set_position(const Vector3& world_pos) {
+    if (!parent) {
+        local_position = world_pos;
+        return;
+    }
+    Vector3 p_pos = parent->position();
+    Quaternion p_rot = parent->rotation();
+    Vector3 p_scale = parent->lossy_scale();
+    Vector3 diff = {world_pos.x - p_pos.x, world_pos.y - p_pos.y, world_pos.z - p_pos.z};
+    Vector3 unrot = rotate(quat_conjugate(p_rot), diff);
+    local_position = {p_scale.x != 0 ? unrot.x / p_scale.x : 0.0f,
+                      p_scale.y != 0 ? unrot.y / p_scale.y : 0.0f,
+                      p_scale.z != 0 ? unrot.z / p_scale.z : 0.0f};
+}
+
 Quaternion Transform::rotation() const {
     Quaternion q = local_rotation;
     for (const Transform* t = parent; t; t = t->parent) q = t->local_rotation * q;
     return q;
+}
+
+void Transform::set_rotation(const Quaternion& world_rot) {
+    if (!parent) {
+        local_rotation = world_rot;
+        return;
+    }
+    local_rotation = quat_conjugate(parent->rotation()) * world_rot;
+}
+
+Vector3 Transform::lossy_scale() const {
+    Vector3 s = local_scale;
+    for (const Transform* t = parent; t; t = t->parent)
+        s = {s.x * t->local_scale.x, s.y * t->local_scale.y, s.z * t->local_scale.z};
+    return s;
+}
+
+void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
+    if (new_parent == this || parent == new_parent) return;
+    if (new_parent && new_parent->is_child_of(this)) return;  // prevent cycle
+    Vector3 world_pos = position();
+    Quaternion world_rot = rotation();
+    if (parent) {
+        auto& kids = parent->children;
+        kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
+    }
+    parent = new_parent;
+    if (parent) {
+        parent->children.push_back(this);
+        if (parent->game_object && parent->game_object->scene_handle != 0) {
+            const int32_t target_scene = parent->game_object->scene_handle;
+            auto propagate = [&](auto&& self, Transform* t) -> void {
+                if (!t) return;
+                if (t->game_object) t->game_object->scene_handle = target_scene;
+                for (Transform* ch : t->children) self(self, ch);
+            };
+            propagate(propagate, this);
+        }
+    }
+    if (world_position_stays) {
+        set_position(world_pos);
+        set_rotation(world_rot);
+    }
+}
+
+bool Transform::is_child_of(const Transform* ancestor) const {
+    if (!ancestor) return false;
+    for (const Transform* t = this; t; t = t->parent)
+        if (t == ancestor) return true;
+    return false;
+}
+
+Rect RectTransform::rect() const {
+    float width = size_delta.x;
+    float height = size_delta.y;
+    if (const auto* prt = dynamic_cast<const RectTransform*>(parent)) {
+        Rect pr = prt->rect();
+        width += (anchor_max.x - anchor_min.x) * pr.width;
+        height += (anchor_max.y - anchor_min.y) * pr.height;
+    }
+    return {-pivot.x * width, -pivot.y * height, width, height};
 }
 
 int32_t instance_id_offset() {
@@ -520,6 +611,136 @@ Object* object_from_ptr(intptr_t ptr) {
     if (!g_live.contains(o)) return nullptr;
     cache_live_object(o, g_destroy_epoch.load(std::memory_order_relaxed));
     return o;
+}
+
+const std::vector<RuntimeAnimatorController::Layer>& RuntimeAnimatorController::effective_layers() const {
+    if (base_controller && object_from_ptr(reinterpret_cast<intptr_t>(base_controller)))
+        return base_controller->effective_layers();
+    return layers;
+}
+
+AnimationClip* RuntimeAnimatorController::resolve_clip(uint32_t clip_index) const {
+    AnimationClip* clip = nullptr;
+    if (base_controller && object_from_ptr(reinterpret_cast<intptr_t>(base_controller))) {
+        clip = base_controller->resolve_clip(clip_index);
+    } else if (clip_index < clips.size()) {
+        clip = clips[clip_index];
+    }
+    if (clip) {
+        for (const auto& ov : overrides) {
+            if (ov.first == clip && ov.second) {
+                clip = ov.second;
+                break;
+            }
+        }
+    }
+    return (clip && object_from_ptr(reinterpret_cast<intptr_t>(clip))) ? clip : nullptr;
+}
+
+void Animator::ensure_initialized() {
+    if (!controller || !object_from_ptr(reinterpret_cast<intptr_t>(controller))) return;
+    const auto& ls = controller->effective_layers();
+    if (layer_states.size() < ls.size()) {
+        size_t old = layer_states.size();
+        layer_states.resize(ls.size());
+        for (size_t i = old; i < ls.size(); i++) {
+            if (!ls[i].states.empty()) {
+                uint32_t def = ls[i].default_state_index < ls[i].states.size() ? ls[i].default_state_index : 0;
+                layer_states[i].state_index = int32_t(def);
+                layer_states[i].state_hash = ls[i].states[def].name_hash;
+                layer_states[i].normalized_time = 0.0f;
+            }
+        }
+    }
+}
+
+bool Animator::has_state(int32_t layer, int32_t state_hash) const {
+    if (!controller || !object_from_ptr(reinterpret_cast<intptr_t>(controller))) return false;
+    const auto& ls = controller->effective_layers();
+    if (layer < 0 || size_t(layer) >= ls.size()) return false;
+    const uint32_t h = uint32_t(state_hash);
+    for (const auto& st : ls[size_t(layer)].states) {
+        if (st.name_hash == h || st.path_hash == h || st.full_path_hash == h) return true;
+    }
+    return false;
+}
+
+void Animator::play(int32_t state_hash, int32_t layer, float normalized_time) {
+    ensure_initialized();
+    if (!controller || !object_from_ptr(reinterpret_cast<intptr_t>(controller))) return;
+    const auto& ls = controller->effective_layers();
+    if (ls.empty()) return;
+    const uint32_t h = uint32_t(state_hash);
+    int32_t target_layer = layer;
+    int32_t found_state = -1;
+    auto search_layer = [&](int32_t li) -> int32_t {
+        if (li < 0 || size_t(li) >= ls.size()) return -1;
+        const auto& states = ls[size_t(li)].states;
+        for (size_t i = 0; i < states.size(); i++) {
+            if (states[i].name_hash == h || states[i].path_hash == h || states[i].full_path_hash == h)
+                return int32_t(i);
+        }
+        return -1;
+    };
+    if (target_layer < 0) {
+        for (size_t li = 0; li < ls.size(); li++) {
+            found_state = search_layer(int32_t(li));
+            if (found_state >= 0) {
+                target_layer = int32_t(li);
+                break;
+            }
+        }
+        if (target_layer < 0) target_layer = 0;
+    } else if (size_t(target_layer) < ls.size()) {
+        found_state = search_layer(target_layer);
+    }
+    if (target_layer < 0 || size_t(target_layer) >= layer_states.size()) return;
+    auto& st = layer_states[size_t(target_layer)];
+    const bool finite_nt = std::isfinite(normalized_time);
+    if (found_state >= 0) {
+        if (st.state_index != found_state || finite_nt) {
+            st.state_index = found_state;
+            st.state_hash = h;
+            st.normalized_time = finite_nt ? normalized_time : 0.0f;
+        }
+    } else if (h != 0) {
+        st.state_hash = h;
+        if (finite_nt) st.normalized_time = normalized_time;
+    }
+}
+
+void Animator::advance(float dt, float unscaled_dt) {
+    ensure_initialized();
+    if (!controller || !object_from_ptr(reinterpret_cast<intptr_t>(controller))) return;
+    const auto& ls = controller->effective_layers();
+    const float step = (update_mode == 2) ? unscaled_dt : dt;
+    if (step <= 0.0f || speed == 0.0f) return;
+    for (size_t li = 0; li < layer_states.size() && li < ls.size(); li++) {
+        auto& lst = layer_states[li];
+        if (lst.state_index < 0 || size_t(lst.state_index) >= ls[li].states.size()) continue;
+        const auto& st = ls[li].states[size_t(lst.state_index)];
+        AnimationClip* clip = controller->resolve_clip(st.clip_index);
+        const float len = (clip && clip->length > 0.0f) ? clip->length : 1.0f;
+        const float eff_speed = speed * (st.speed != 0.0f ? std::fabs(st.speed) : 1.0f);
+        lst.normalized_time += (step * eff_speed) / len;
+    }
+}
+
+const RuntimeAnimatorController::State* Animator::current_state(int32_t layer, float* out_norm_time) {
+    ensure_initialized();
+    if (!controller || !object_from_ptr(reinterpret_cast<intptr_t>(controller))) return nullptr;
+    const auto& ls = controller->effective_layers();
+    if (layer < 0 || size_t(layer) >= ls.size() || size_t(layer) >= layer_states.size()) return nullptr;
+    const auto& lst = layer_states[size_t(layer)];
+    if (out_norm_time) *out_norm_time = lst.normalized_time;
+    if (lst.state_index < 0 || size_t(lst.state_index) >= ls[size_t(layer)].states.size()) return nullptr;
+    return &ls[size_t(layer)].states[size_t(lst.state_index)];
+}
+
+AnimationClip* Animator::current_clip(int32_t layer) {
+    const auto* st = current_state(layer);
+    if (!st || !controller) return nullptr;
+    return controller->resolve_clip(st->clip_index);
 }
 
 }  // namespace radical
