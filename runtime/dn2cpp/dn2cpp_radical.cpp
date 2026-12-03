@@ -75,6 +75,14 @@ struct Il2CppClass {
     RadicalTypeDesc dyn_type_desc{};
 };
 
+namespace {
+
+Il2CppDomain g_domain{"RadicalDn2Cpp"};
+const RadicalModuleRegistration* g_reg = nullptr;
+bool g_initialized = false;
+
+}  // namespace
+
 struct Il2CppThread {
     bool attached = false;
     bool owns_gc_registration = false;
@@ -93,9 +101,16 @@ struct Il2CppThread {
     }
 
     void detach() {
-        if (owns_gc_registration) {
+        if (attached || owns_gc_registration) {
+            // Reset generated scalar thread_local [ThreadStatic] slots first so reattaching on the same
+            // OS thread observes default(T) rather than stale values from the previous attachment.
+            if (g_reg && g_reg->reset_thread_statics) {
+                g_reg->reset_thread_statics();
+            }
             dn2cpp_threadstatic_release();
             dn2cpp_sync_ctx_release();
+        }
+        if (owns_gc_registration) {
 #if defined(DN2CPP_USE_BOEHM_GC) && defined(GC_THREADS)
             if (GC_is_init_called() && GC_thread_is_registered()) {
                 GC_unregister_my_thread();
@@ -110,10 +125,6 @@ struct Il2CppThread {
 };
 
 namespace {
-
-Il2CppDomain g_domain{"RadicalDn2Cpp"};
-const RadicalModuleRegistration* g_reg = nullptr;
-bool g_initialized = false;
 
 std::vector<Il2CppAssembly*> g_assemblies;
 std::vector<Il2CppImage*> g_images;

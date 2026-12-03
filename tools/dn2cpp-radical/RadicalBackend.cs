@@ -64,6 +64,22 @@ internal sealed class RadicalBackend : IEmitBackend
     private static bool IsOpenGenericClass(ClassInfo cls)
         => cls.GenericArity > 0 && cls.Context.TypeArgs.Length == 0;
 
+    private static bool IsClosedGenericClass(ClassInfo cls)
+        => cls.Context.TypeArgs.Length > 0;
+
+    private static string MetadataNameOf(ClassInfo cls)
+    {
+        if (!cls.Handle.IsNil && cls.Context.TypeArgs.Length > 0)
+            return cls.Module.Reader.GetString(cls.Module.Reader.GetTypeDefinition(cls.Handle).Name);
+        return cls.Name;
+    }
+
+    private static bool IsClosedGenericList(ClassInfo cls)
+        => IsClosedGenericClass(cls)
+           && cls.Context.TypeArgs.Length == 1
+           && cls.Namespace == "System.Collections.Generic"
+           && MetadataNameOf(cls) == "List`1";
+
     private static bool IsOpenGenericMethod(MethodInfo m)
         => m.Signature.GenericParameterCount > 0 && m.Context.MethodArgs.Length == 0;
 
@@ -79,11 +95,18 @@ internal sealed class RadicalBackend : IEmitBackend
     public IEnumerable<ClassInfo> ExternallyAllocatedClasses(Compilation c)
     {
         _seededClasses.Clear();
+        var yielded = new HashSet<ClassInfo>();
+        var worklist = new Queue<ClassInfo>();
         foreach (var cls in c.Classes.ToList())
         {
             if (IsOpenGenericClass(cls) || cls.IsInterface) continue;
             string asmName = cls.Module.AssemblyName ?? "";
-            if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName)) continue;
+            if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName))
+            {
+                if (IsClosedGenericList(cls) && yielded.Add(cls))
+                    yield return cls;
+                continue;
+            }
 
             bool isUnityModule = asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase);
             bool isUnityCore = s_unityEngineCoreClasses.Contains(cls.FullName);
@@ -95,7 +118,38 @@ internal sealed class RadicalBackend : IEmitBackend
             if (isUnityCore || isGameScript)
             {
                 _seededClasses.Add(cls);
-                yield return cls;
+                if (yielded.Add(cls))
+                {
+                    worklist.Enqueue(cls);
+                    yield return cls;
+                }
+            }
+        }
+        // Transitively root serialized List<T> and [Serializable] field types referenced by game scripts
+        // so dn2cpp emits their struct layouts and TypeInfos even if C# never explicitly calls `new`.
+        while (worklist.Count > 0)
+        {
+            var cur = worklist.Dequeue();
+            foreach (var f in cur.Fields)
+            {
+                if (f.IsStatic || f.IsLiteral) continue;
+                var ft = f.Type;
+                if (ft.Kind == TypeKind.SZArray && ft.Element is not null) ft = ft.Element;
+                if (ft.Kind != TypeKind.Class || ft.Class is not { } fc || IsOpenGenericClass(fc) || fc.IsInterface)
+                    continue;
+                if (IsClosedGenericList(fc) && yielded.Add(fc))
+                {
+                    worklist.Enqueue(fc);
+                    yield return fc;
+                }
+                else if (!RadicalCallIntrinsics.IsCoreLibOrBcl(fc.Module.AssemblyName ?? "")
+                         && !fc.Handle.IsNil
+                         && ((uint)fc.Module.Reader.GetTypeDefinition(fc.Handle).Attributes & 0x2000u) != 0
+                         && !fc.IsAbstract && yielded.Add(fc))
+                {
+                    worklist.Enqueue(fc);
+                    yield return fc;
+                }
             }
         }
     }
@@ -106,7 +160,18 @@ internal sealed class RadicalBackend : IEmitBackend
         {
             if (IsOpenGenericClass(cls) || cls.IsInterface) continue;
             string asmName = cls.Module.AssemblyName ?? "";
-            if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName)) continue;
+            if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName))
+            {
+                if (IsClosedGenericList(cls))
+                {
+                    foreach (var m in cls.Methods.ToList())
+                    {
+                        if (!IsOpenGenericMethod(m) && m.Rva != 0 && m.Name == ".ctor" && m.Signature.ParameterTypes.Length == 0)
+                            yield return m;
+                    }
+                }
+                continue;
+            }
 
             bool isUnityModule = asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase);
             bool isMonoBehaviour = !isUnityModule && InheritsFrom(cls, "UnityEngine.MonoBehaviour");
@@ -174,7 +239,10 @@ internal sealed class RadicalBackend : IEmitBackend
             };
         }
         if (t.Kind == TypeKind.Class && t.Class is not null)
+        {
+            if (IsClosedGenericClass(t.Class)) return 0x15;  // IL2CPP_TYPE_GENERICINST
             return (t.Class.IsValueType || t.Class.IsEnum) ? 0x11 : 0x12;
+        }
         return 0x12;
     }
 
@@ -299,7 +367,8 @@ internal sealed class RadicalBackend : IEmitBackend
             string asmName = cls.Module.AssemblyName ?? "unknown";
             bool isCore = RadicalCallIntrinsics.IsCoreLibOrBcl(asmName);
             if (isCore && cls.FullName != "System.Object" && cls.FullName != "System.String"
-                && cls.FullName != "System.Exception" && cls.FullName != "System.ValueType")
+                && cls.FullName != "System.Exception" && cls.FullName != "System.ValueType"
+                && !IsClosedGenericList(cls))
                 continue;
 
             string tiExpr = "nullptr";
@@ -361,7 +430,8 @@ internal sealed class RadicalBackend : IEmitBackend
                 string byvalVar = $"_rad_td_cls_{cid}";
                 int clsEnum = cls.FullName == "System.String" ? 0x0e
                     : cls.FullName == "System.Object" ? 0x1c
-                    : cls.IsValueType ? 0x11 : 0x12;
+                    : IsClosedGenericClass(cls) ? 0x15
+                    : (cls.IsValueType || cls.IsEnum) ? 0x11 : 0x12;
                 sb.AppendLine($"static const RadicalTypeDesc {byvalVar} = {{ {tiExpr}, {clsEnum}, false, {RadicalCallIntrinsics.EscapeCppString(cls.FullName.Replace('+', '/'))} }};");
 
                 // Emit fields table (instance + static).
@@ -576,12 +646,14 @@ internal sealed class RadicalBackend : IEmitBackend
                 {
                     ilFlags = (uint)cls.Module.Reader.GetTypeDefinition(cls.Handle).Attributes;
                 }
-                bool isGeneric = cls.GenericArity > 0;
+                // In IL2CPP, il2cpp_class_is_generic is true only for open generic definitions, not closed instantiations.
+                bool isGeneric = IsOpenGenericClass(cls);
+                string managedName = MetadataNameOf(cls);
 
                 string cvar = $"_rad_cls_{cid}";
                 sb.AppendLine($"static const RadicalClassDesc {cvar} = {{");
                 sb.AppendLine($"    {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(asmName)}, {RadicalCallIntrinsics.EscapeCppString(imgName)},");
-                sb.AppendLine($"    {RadicalCallIntrinsics.EscapeCppString(cls.Namespace ?? "")}, {RadicalCallIntrinsics.EscapeCppString(cls.Name)}, {RadicalCallIntrinsics.EscapeCppString(cls.FullName.Replace('+', '/'))},");
+                sb.AppendLine($"    {RadicalCallIntrinsics.EscapeCppString(cls.Namespace ?? "")}, {RadicalCallIntrinsics.EscapeCppString(managedName)}, {RadicalCallIntrinsics.EscapeCppString(cls.FullName.Replace('+', '/'))},");
                 sb.AppendLine($"    {parentTiExpr}, {declTiExpr}, nullptr, &{byvalVar}, {enumBaseExpr},");
                 sb.AppendLine($"    {instSizeExpr}, {valSizeExpr}, {valAlignExpr}, 0, {ilFlags}u,");
                 sb.AppendLine($"    {((cls.IsValueType || cls.IsEnum) ? "true" : "false")}, {(cls.IsEnum ? "true" : "false")}, {(cls.IsAbstract ? "true" : "false")}, {(isGeneric ? "true" : "false")}, 0u,");
@@ -598,8 +670,28 @@ internal sealed class RadicalBackend : IEmitBackend
             asmIdx++;
         }
 
+        // Emit per-thread reset helper for scalar C++ thread_local [ThreadStatic] fields so
+        // il2cpp_thread_detach() clears them alongside GC-rooted thread-statics.
+        sb.AppendLine("static void dn2cpp_radical_reset_thread_statics()");
+        sb.AppendLine("{");
+        var resetSeen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var cls in emitter.Classes.ToList())
+        {
+            if (IsOpenGenericClass(cls) || !emitter.IsEmitted(cls)) continue;
+            foreach (var f in cls.Fields)
+            {
+                if (f.IsThreadStatic && !f.IsGcRootedThreadStatic && emitter.HasEmittedStaticField(f)
+                    && resetSeen.Add(f.CppStaticName))
+                {
+                    sb.AppendLine($"    {f.CppStaticName} = {{}};");
+                }
+            }
+        }
+        sb.AppendLine("}");
+        sb.AppendLine();
+
         sb.AppendLine($"static const RadicalAssemblyDesc* const _rad_all_asms[] = {{ {(asmVars.Count > 0 ? string.Join(", ", asmVars) : "nullptr")} }};");
-        sb.AppendLine($"static const RadicalModuleRegistration _rad_module_reg = {{ _rad_all_asms, {asmVars.Count}u, &dn2cpp_radical_init_runtime }};");
+        sb.AppendLine($"static const RadicalModuleRegistration _rad_module_reg = {{ _rad_all_asms, {asmVars.Count}u, &dn2cpp_radical_init_runtime, &dn2cpp_radical_reset_thread_statics }};");
         sb.AppendLine("extern \"C\" void dn2cpp_radical_bootstrap_generated()");
         sb.AppendLine("{");
         sb.AppendLine("    dn2cpp_radical_register_module(&_rad_module_reg);");

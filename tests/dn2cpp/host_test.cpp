@@ -183,6 +183,10 @@ int main(int argc, char** argv) {
     Il2CppClass* small_enum = find_class_any("RadicalBridgeTest", "SmallFlag");
     CHECK(dmg_enum != nullptr && small_enum != nullptr, "found DamageKind and SmallFlag enums");
     CHECK(il2cpp::il2cpp_class_is_enum(dmg_enum) && il2cpp::il2cpp_class_is_enum(small_enum), "enums report is_enum");
+    CHECK(il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(dmg_enum)) == 0x11,
+          "DamageKind byval_type reports IL2CPP_TYPE_VALUETYPE (0x11)");
+    CHECK(il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(small_enum)) == 0x11,
+          "SmallFlag byval_type reports IL2CPP_TYPE_VALUETYPE (0x11)");
     const Il2CppType* dmg_base = il2cpp::il2cpp_class_enum_basetype(dmg_enum);
     const Il2CppType* small_base = il2cpp::il2cpp_class_enum_basetype(small_enum);
     CHECK(dmg_base != nullptr && il2cpp::il2cpp_type_get_type(dmg_base) == 0x08, "DamageKind base is Int32 (0x08)");
@@ -202,6 +206,38 @@ int main(int argc, char** argv) {
     il2cpp::il2cpp_field_get_value(inst, dmg_f, &dmg_got);
     il2cpp::il2cpp_field_get_value(inst, small_f, &small_got);
     CHECK(dmg_got == 7 && small_got == 42, "enum field get/set round-trip");
+
+    // 8b. Serialized List<int> field metadata (managed_fields.cpp contract: GENERICINST, List`1, _items, _size, .ctor).
+    FieldInfo* scores_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "scores");
+    CHECK(scores_f != nullptr, "found GameBehaviour.scores (List<int>)");
+    const Il2CppType* scores_ty = il2cpp::il2cpp_field_get_type(scores_f);
+    CHECK(scores_ty != nullptr && il2cpp::il2cpp_type_get_type(scores_ty) == 0x15,
+          "List<int> field type reports IL2CPP_TYPE_GENERICINST (0x15)");
+    Il2CppClass* list_cls = il2cpp::il2cpp_class_from_type(scores_ty);
+    CHECK(list_cls != nullptr, "resolved List<int> Il2CppClass");
+    CHECK(il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(list_cls)) == 0x15,
+          "List<int> class byval_type reports IL2CPP_TYPE_GENERICINST (0x15)");
+    CHECK(std::strcmp(il2cpp::il2cpp_class_get_namespace(list_cls), "System.Collections.Generic") == 0,
+          "List<int> namespace is System.Collections.Generic");
+    CHECK(std::strcmp(il2cpp::il2cpp_class_get_name(list_cls), "List`1") == 0,
+          "List<int> managed name is List`1");
+    FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(list_cls, "_items");
+    FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_cls, "_size");
+    CHECK(items_f != nullptr && size_f != nullptr, "List<int> exposes _items and _size");
+    CHECK(il2cpp::il2cpp_field_get_offset(items_f) >= sizeof(void*) &&
+              il2cpp::il2cpp_field_get_offset(size_f) >= sizeof(void*),
+          "List<int> _items and _size offsets past object header");
+    Il2CppClass* items_arr_cls = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(items_f));
+    Il2CppClass* list_elem_cls = items_arr_cls ? il2cpp::il2cpp_class_get_element_class(items_arr_cls) : nullptr;
+    CHECK(list_elem_cls != nullptr &&
+              il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(list_elem_cls)) == 0x08,
+          "List<int>._items element class is System.Int32");
+    const MethodInfo* list_ctor = il2cpp::il2cpp_class_get_method_from_name(list_cls, ".ctor", 0);
+    CHECK(list_ctor != nullptr, "List<int> exposes 0-arg .ctor");
+    Il2CppObject* list_obj = il2cpp::il2cpp_object_new(list_cls);
+    CHECK(list_obj != nullptr, "il2cpp_object_new(List<int>)");
+    il2cpp::il2cpp_runtime_invoke(list_ctor, list_obj, nullptr, &exc);
+    CHECK(exc == nullptr, "List<int>..ctor() succeeded");
 
     // 9. Static fields and [ThreadStatic] fields via il2cpp_field_static_get_value.
     FieldInfo* seed_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticSeed");
@@ -252,6 +288,16 @@ int main(int argc, char** argv) {
                 thread_ok = false;
             }
             il2cpp::il2cpp_thread_detach(th);
+            // Reattach on the SAME OS thread: both scalar and GC-rooted [ThreadStatic] must be reset to default(T).
+            Il2CppThread* th2 = il2cpp::il2cpp_thread_attach(il2cpp::il2cpp_domain_get());
+            int32_t c_after_detach = -1;
+            Il2CppString* l_after_detach = l_out;
+            il2cpp::il2cpp_field_static_get_value(tc_f, &c_after_detach);
+            il2cpp::il2cpp_field_static_get_value(tl_f, &l_after_detach);
+            if (!th2 || c_after_detach != 0 || l_after_detach != nullptr) {
+                thread_ok = false;
+            }
+            il2cpp::il2cpp_thread_detach(th2);
         });
         worker.join();
     }

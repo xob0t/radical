@@ -66,6 +66,7 @@ namespace RadicalBridgeTest
         public DamageKind damageKind;
         public SmallFlag smallFlag;
         public SerializedStats stats;
+        public List<int> scores;
 
         private int _ticks;
 

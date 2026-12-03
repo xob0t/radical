@@ -130,7 +130,8 @@ struct RadicalAssemblyDesc {
 struct RadicalModuleRegistration {
     const RadicalAssemblyDesc* const* assemblies;
     uint32_t assembly_count;
-    void (*init_runtime)();      // runs dn2cpp InitCalls + module cctors
+    void (*init_runtime)();          // runs dn2cpp InitCalls + module cctors
+    void (*reset_thread_statics)();  // zeros generated scalar thread_local [ThreadStatic] slots on detach
 };
 
 // Called by generated epilogue inside il2cpp_init().
