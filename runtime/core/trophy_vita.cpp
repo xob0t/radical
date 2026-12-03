@@ -396,10 +396,17 @@ void poll_setup() {
             // Neither running nor finished: nothing will ever finish it. Give it up now.
             RWARN("trophy", "trophy setup dialog is in status %d (not running) after %.1f s; trophies disabled",
                   int(status), open_for);
-            sceNpTrophySetupDialogTerm();
-            g_setup_running.store(false, std::memory_order_release);
+            const SceInt32 tr = sceNpTrophySetupDialogTerm();
+            const SceCommonDialogStatus after = sceNpTrophySetupDialogGetStatus();
             disable_after_setup();
-            cleanup_context_and_modules();
+            if (tr >= 0 || after == SCE_COMMON_DIALOG_STATUS_NONE) {
+                g_setup_running.store(false, std::memory_order_release);
+                cleanup_context_and_modules();
+            } else {
+                RWARN("trophy",
+                      "trophy setup dialog Term failed (0x%08X, status=%d); deferring cleanup to shutdown",
+                      unsigned(tr), int(after));
+            }
             return;
         }
         if (!g_setup_aborted && g_setup_timeout > 0.0 && open_for >= g_setup_timeout) {
@@ -453,13 +460,20 @@ void poll_setup() {
 
     SceNpTrophySetupDialogResult res{};
     const SceInt32 gr = sceNpTrophySetupDialogGetResult(&res);
-    sceNpTrophySetupDialogTerm();
-    g_setup_running.store(false, std::memory_order_release);
+    const SceInt32 tr = sceNpTrophySetupDialogTerm();
+    const SceCommonDialogStatus after = sceNpTrophySetupDialogGetStatus();
+    const bool dialog_terminated = (tr >= 0 || after == SCE_COMMON_DIALOG_STATUS_NONE);
+    if (dialog_terminated) g_setup_running.store(false, std::memory_order_release);
     const double open_for = platform::now() - g_setup_started;
 
-    if (g_setup_aborted || gr < 0 || res.result != SCE_COMMON_DIALOG_RESULT_OK) {
+    if (!dialog_terminated || g_setup_aborted || gr < 0 || res.result != SCE_COMMON_DIALOG_RESULT_OK) {
         const SceInt32 err = gr < 0 ? gr : res.result;
-        if (g_setup_aborted) {
+        if (!dialog_terminated) {
+            RWARN("trophy",
+                  "trophy setup dialog Term failed after %.1f s (term=0x%08X, status=%d); "
+                  "trophies disabled, deferring cleanup",
+                  open_for, unsigned(tr), int(after));
+        } else if (g_setup_aborted) {
             RWARN("trophy", "trophy setup dialog closed %.1f s after the timeout's abort (getResult=0x%08X, "
                   "result=0x%08X); trophies disabled", open_for - g_setup_timeout, unsigned(gr), unsigned(res.result));
         } else if (is_verify_error(err)) {
@@ -472,7 +486,7 @@ void poll_setup() {
                   "trophies disabled", open_for, unsigned(gr), unsigned(res.result));
         }
         disable_after_setup();
-        cleanup_context_and_modules();
+        if (dialog_terminated) cleanup_context_and_modules();
         return;
     }
     RLOG("trophy", "setup dialog finished in %.1f s", open_for);
@@ -539,8 +553,8 @@ void shutdown() {
 
     g_worker.join();
 
-    bool dialog_still_running = false;
-    if (g_setup_running.exchange(false, std::memory_order_acq_rel)) {
+    bool dialog_still_active = false;
+    if (g_setup_running.load(std::memory_order_acquire)) {
         if (sceNpTrophySetupDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING) {
             const SceInt32 ar = sceNpTrophySetupDialogAbort();
             if (ar < 0) RWARN("trophy", "shutdown: sceNpTrophySetupDialogAbort returned 0x%08X", unsigned(ar));
@@ -552,16 +566,18 @@ void shutdown() {
         }
         const SceInt32 tr = sceNpTrophySetupDialogTerm();
         const SceCommonDialogStatus st = sceNpTrophySetupDialogGetStatus();
-        if (tr < 0 && st == SCE_COMMON_DIALOG_STATUS_RUNNING) {
+        if (tr >= 0 || st == SCE_COMMON_DIALOG_STATUS_NONE) {
+            g_setup_running.store(false, std::memory_order_release);
+        } else {
             RWARN("trophy",
-                  "shutdown: trophy setup dialog remained RUNNING after abort (term=0x%08X); "
-                  "skipping context destroy to avoid freeing a live dialog context",
-                  unsigned(tr));
-            dialog_still_running = true;
+                  "shutdown: trophy setup dialog did not terminate (term=0x%08X, status=%d); "
+                  "keeping context alive to avoid freeing a live dialog context",
+                  unsigned(tr), int(st));
+            dialog_still_active = true;
         }
     }
 
-    if (!dialog_still_running) cleanup_context_and_modules();
+    if (!dialog_still_active) cleanup_context_and_modules();
     {
         std::lock_guard<std::mutex> lk(g_mu);
         std::memset(g_unlocked_mask, 0, sizeof g_unlocked_mask);
