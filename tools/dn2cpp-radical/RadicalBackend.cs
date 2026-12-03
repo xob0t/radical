@@ -793,14 +793,22 @@ internal sealed class RadicalBackend : IEmitBackend
             catch { tiExpr = "nullptr"; }
             if (tiExpr == "nullptr")
             {
-                bool hasIcall = cls.Methods.Any(m => RadicalCallIntrinsics.IsRadicalInternalCall(cls, m));
+                bool isCoreUnity = IsCoreUnityEngineModule(asmName);
+                bool hasEmittedIcall = cls.Methods.Any(m =>
+                    RadicalCallIntrinsics.IsRadicalInternalCall(cls, m)
+                    && _callIntrinsics.EmittedIcalls.ContainsKey(RadicalCallIntrinsics.IcallFullName(m)));
                 bool hasRuntimeInit = cls.Methods.Any(HasRuntimeInitializeOnLoadMethod);
-                bool isUnityOrCore = asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase)
-                    || s_unityEngineCoreClasses.Contains(cls.FullName)
-                    || emitter.IsAppModuleClass(cls)
-                    || _rootAssemblies.Contains(asmName)
-                    || IsClassPreserved(cls);
-                if (!hasIcall && !hasRuntimeInit && !isUnityOrCore) continue;
+                bool isEngineInitCls = cls.FullName == "UnityEngine.ClassLibraryInitializer"
+                    || cls.FullName == "UnityEngine.UnitySynchronizationContext";
+                bool isUnityOrCore = isCoreUnity
+                    ? (s_unityEngineCoreClasses.Contains(cls.FullName) || hasEmittedIcall || hasRuntimeInit || isEngineInitCls)
+                    : (s_unityEngineCoreClasses.Contains(cls.FullName)
+                        || emitter.IsAppModuleClass(cls)
+                        || _rootAssemblies.Contains(asmName)
+                        || IsClassPreserved(cls)
+                        || hasEmittedIcall
+                        || hasRuntimeInit);
+                if (!isUnityOrCore) continue;
                 string stubName = $"_rad_stub_ti_{stubTiId++}";
                 sb.AppendLine($"static const Dn2CppTypeInfo {stubName} = {{ {RadicalCallIntrinsics.EscapeCppString(cls.FullName.Replace('+', '/'))} }};");
                 tiExpr = "&" + stubName;
@@ -955,10 +963,39 @@ internal sealed class RadicalBackend : IEmitBackend
                 // Emit methods table + typed invoker thunks.
                 var methodRows = new List<string>();
                 int mLocalIdx = 0;
+                bool clsIsCoreLib = RadicalCallIntrinsics.IsCoreLibOrBcl(asmName);
+                bool clsIsClosedList = clsIsCoreLib && IsClosedGenericList(cls);
+                bool clsIsCoreUnity = IsCoreUnityEngineModule(asmName);
                 if (coreIncludeMethods.Contains(cls))
                 foreach (var m in cls.Methods)
                 {
                     if (IsOpenGenericMethod(m)) continue;
+                    bool isIcall = RadicalCallIntrinsics.IsRadicalInternalCall(cls, m);
+                    if (clsIsClosedList)
+                    {
+                        if (!(m.Name == ".ctor" && !m.IsStatic && m.Signature.ParameterTypes.Length == 0))
+                            continue;
+                    }
+                    else if (clsIsCoreLib)
+                    {
+                        bool keepCore = (cls.FullName == "System.Exception" && m.Name == "get_StackTrace" && m.Signature.ParameterTypes.Length == 0)
+                            || (m.Name == ".ctor" && !m.IsStatic && m.Signature.ParameterTypes.Length == 0);
+                        if (!keepCore) continue;
+                    }
+                    else if (clsIsCoreUnity)
+                    {
+                        bool keepUnity = (isIcall && _callIntrinsics.EmittedIcalls.ContainsKey(RadicalCallIntrinsics.IcallFullName(m)))
+                            || (m.Name == ".ctor" && !m.IsStatic && m.Signature.ParameterTypes.Length == 0 && emitter.HasEmittedStruct(cls))
+                            || HasRuntimeInitializeOnLoadMethod(m)
+                            || (cls.FullName == "UnityEngine.ClassLibraryInitializer" && m.Name == "Init")
+                            || (cls.FullName == "UnityEngine.UnitySynchronizationContext" && m.Name == "InitializeSynchronizationContext");
+                        if (!keepUnity) continue;
+                    }
+                    else if (!isIcall && !CanEmitTypedInvoker(emitter, m))
+                    {
+                        // Skip non-icall methods with no emitted invokable body (never reachable via il2cpp_runtime_invoke).
+                        continue;
+                    }
                     string rtd = EmitTypeDesc(m.Signature.ReturnType);
                     string ptdVar = "nullptr";
                     string ptiVar = "nullptr";

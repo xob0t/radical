@@ -34,6 +34,7 @@ add_library(radical_runtime OBJECT
   runtime/scripting/icalls.cpp
   runtime/scripting/abi.cpp
   runtime/scripting/gc.cpp
+  runtime/player/bench.cpp
   runtime/player/player.cpp
   runtime/player/report.cpp
   runtime/player/test_calls.cpp
@@ -138,6 +139,11 @@ if(WIN32)
   target_compile_options(radical_frame_record_test PRIVATE -Wall -Wextra)
   target_link_options(radical_frame_record_test PRIVATE -static)
   add_test(NAME frame_record COMMAND radical_frame_record_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  add_executable(radical_bench_test tests/core/bench_test.cpp)
+  target_include_directories(radical_bench_test PRIVATE runtime)
+  target_compile_options(radical_bench_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_bench_test PRIVATE -static)
+  add_test(NAME bench COMMAND radical_bench_test)
   add_executable(radical_log_test tests/core/log_test.cpp runtime/core/log.cpp)
   target_include_directories(radical_log_test PRIVATE runtime)
   target_link_libraries(radical_log_test PRIVATE radical_native_thread)

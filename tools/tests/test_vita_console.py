@@ -1067,6 +1067,33 @@ class RunValidation(Quick):
         self.assertNotIn(run_path, c3.files)
         self.assertNotIn(inp_path, c3.files)
 
+    def test_run_game_bench_skips_staged_data_and_pack(self):
+        """run_game with RADICAL_BENCH_ENTRY=<non-empty> does not require staged game data or texture pack."""
+        vpk = self.dir / "game-bench.vpk"
+        make_vpk(vpk, "DEMO00001", [
+            "data ux0:radical-data/demo/Data",
+            "texture_pack ux0:radical-data/demo/pack/manifest.bin",
+        ])
+        c = FakeConsole()
+        c.size = lambda p: len(c.files[p]) if p in c.files else None
+        c.get = lambda p: c.files[p]
+        c.install = lambda p: "Installed"
+        seen = {}
+
+        def fake_launch(*args, **kwargs):
+            seen["run.txt"] = c.files.get("ux0:data/radical-game/DEMO00001/run.txt")
+            return (b"", 1.0, "ended")
+
+        args = self._game_args(vpk)
+        args.env = ["RADICAL_BENCH_ENTRY=RubCompat.RubBench::Run"]
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_launch), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run.run_game(c, args)
+        self.assertIsNotNone(seen["run.txt"])
+        text = seen["run.txt"].decode("utf-8")
+        self.assertIn("env RADICAL_BENCH_ENTRY=RubCompat.RubBench::Run\n", text)
+        self.assertNotIn("RADICAL_TEXTURE_PACK_SHA256", text)
+
 
 if __name__ == "__main__":
     unittest.main()
