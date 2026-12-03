@@ -291,7 +291,7 @@ namespace RadicalBridgeTest
             var ti = System.Globalization.CultureInfo.InvariantCulture.TextInfo;
             var parts = new List<string>();
             foreach (string w in new[] { "hello world", "O'NEILL", "USA today", "hELLO wORLD", "rock'n'roll", "123abc DEF", "a-b c_d", "don't STOP",
-                "𐐨", "a𐐨B" })
+                "𐐨", "a𐐨B", "hello😀world", "𠀀hello" })
             {
                 var sb = new StringBuilder();
                 foreach (char c in ti.ToTitleCase(w))

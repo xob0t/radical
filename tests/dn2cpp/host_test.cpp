@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
     il2cpp::il2cpp_runtime_invoke(glob_m, inst, nullptr, &exc);
     CHECK(exc == nullptr, "GlobalizationProbe threw no exception");
     CHECK(g_last_report == "Hello World|O'neill|USA Today|Hello World|Rock'n'roll|123Abc DEF|A-B C_D|Don't STOP|"
-          "<D801><DC00>|A<D801><DC28>b|nre|nre|nre|null|[]|de-DE|null",
+          "<D801><DC00>|A<D801><DC28>b|Hello<D83D><DE00>World|<D840><DC00>hello|nre|nre|nre|null|[]|de-DE|null",
           ("GlobalizationProbe matches .NET: " + g_last_report).c_str());
 
     // 9. Static fields and [ThreadStatic] fields via il2cpp_field_static_get_value.
