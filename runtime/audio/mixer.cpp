@@ -599,8 +599,11 @@ void Mixer::collect() {
     for (uint32_t t = start_tail_.load(std::memory_order_relaxed), h = start_head_.load(std::memory_order_acquire); t != h;
          t++) {
         const StartDelay& d = start_ring_[t % kStartRing];
-        if (d.record > 0 && d.record <= start_records_.size())
-            start_records_[d.record - 1].delay_seconds = double(d.frames) / double(config_.rate);
+        if (d.record > 0 && d.record <= start_records_.size()) {
+            StartRecord& sr = start_records_[d.record - 1];
+            sr.delay_seconds = double(d.frames) / double(config_.rate);
+            if (d.codec != Codec::None) sr.clip_codec = d.codec;
+        }
         start_tail_.store(t + 1, std::memory_order_release);
     }
     Voice* dead = nullptr;
@@ -743,7 +746,7 @@ uint32_t Mixer::record_play(const std::shared_ptr<const ClipAudio>& clip, int64_
     StartRecord r;
     r.clip = clip;
     r.clip_name = clip->name();
-    r.clip_codec = clip->ready() ? clip->codec() : Codec::None;
+    r.clip_codec = clip->codec();
     r.due = due / double(config_.rate);
     r.first = first;
     r.oneshot = oneshot;
@@ -1426,7 +1429,7 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
             if (i < kMaxStartRecords) start_sounded_[i / 32].fetch_or(1u << (i % 32), std::memory_order_release);
             const uint32_t h = start_head_.load(std::memory_order_relaxed);
             if (h - start_tail_.load(std::memory_order_acquire) < kStartRing) {
-                start_ring_[h % kStartRing] = StartDelay{v.record, delay};
+                start_ring_[h % kStartRing] = StartDelay{v.record, delay, st.clip()->codec()};
                 start_head_.store(h + 1, std::memory_order_release);
             } else {
                 start_lost_.fetch_add(1, std::memory_order_relaxed);  // full: never waited for (start_delays_lost)

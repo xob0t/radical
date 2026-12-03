@@ -89,9 +89,14 @@ bool SharedFile::read(uint64_t offset, void* dst, size_t len) {
         std::unique_lock<std::mutex> open_lock(open_mutex_);
         const int at = count_.load(std::memory_order_acquire);
         if (at < kMaxHandles) {
-            auto h = std::make_unique<Handle>();
-            h->file = reopen_();
-            if (h->file) {
+            std::unique_ptr<Handle> h;
+            try {
+                h = std::make_unique<Handle>();
+                h->file = reopen_();
+            } catch (const std::bad_alloc&) {
+                h.reset();
+            }
+            if (h && h->file) {
                 Handle* mine = h.get();
                 std::lock_guard<std::mutex> lock(mine->mutex);
                 handles_[at] = std::move(h);

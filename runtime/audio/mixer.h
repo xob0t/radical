@@ -507,6 +507,7 @@ private:
     struct StartDelay {
         uint32_t record;
         int64_t frames;
+        Codec codec;
     };
     StartDelay start_ring_[kStartRing];
     std::atomic<uint32_t> start_head_{0}, start_tail_{0};

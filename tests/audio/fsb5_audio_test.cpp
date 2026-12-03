@@ -401,6 +401,21 @@ void test_fsb5_multi_subsound() {
         check(!parse_fsb5_all(bad_hdr.data(), bad_hdr.size(), UINT64_MAX, parsed, &err, &huge_need) && huge_need == 0,
               "fsb5_all: sample_headers > kMaxFsb5HeaderBytes rejected cleanly");
     }
+    {
+        // Extra chunk 0x0e (type 14): multichannel Vorbis intra-layers multiplies base channels.
+        SoundSpec layered;
+        layered.rate_index = 9;  // 48000
+        layered.ch_index = 0;    // base 1 channel
+        layered.samples = 1000;
+        layered.payload.assign(64, 0x44);
+        ExtraChunkSpec lc{14, {}};
+        put32(lc.body, 6);  // 1 * 6 = 6 channels (5.1)
+        layered.chunks.push_back(lc);
+        auto b_layer = build_fsb5(Codec::Vorbis, {layered}, 1, 0);
+        check(parse_fsb5_all(b_layer.data(), b_layer.size(), b_layer.size(), parsed, &err) &&
+                  parsed.sounds.size() == 1 && parsed.sounds[0].channels == 6,
+              "fsb5_all: chunk 0x0e multiplies base channels (1 * 6 = 6)");
+    }
 }
 
 void test_riff_bounded_io_and_vorbis_clamp() {

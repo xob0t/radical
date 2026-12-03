@@ -37,6 +37,7 @@ bool parse_sound_record(const uint8_t* d, uint64_t& e, uint64_t header_end, Code
     out.codec = codec;
 
     // Extra chunks: 32-bit header (bit 0 more follow, bits 1..24 size, 25..31 type), then data.
+    uint32_t layers = 1;
     while (next) {
         if (e > header_end || header_end - e < 4) return fail(error, "FSB5 extra chunk past the sample headers");
         const uint32_t c = le32(d + e);
@@ -73,6 +74,13 @@ bool parse_sound_record(const uint8_t* d, uint64_t& e, uint64_t header_end, Code
                         out.vorbis_seek.push_back({le32(body + 8 + i), le32(body + 12 + i)});
                 }
                 break;
+            case 14:  // 0x0e: multichannel Vorbis intra-layers (total channels = base channels * layers)
+                if (csize >= 4) {
+                    layers = le32(body);
+                    if (layers == 0 || layers > uint32_t(kMaxChannels))
+                        return fail(error, "FSB5 sound has invalid channel layer count");
+                }
+                break;
             default: break;
         }
         e += 4 + uint64_t(csize);
@@ -80,7 +88,9 @@ bool parse_sound_record(const uint8_t* d, uint64_t& e, uint64_t header_end, Code
 
     if (out.channels <= 0 || out.rate <= 0) return fail(error, "FSB5 sound without channels or rate");
     if (out.rate > kMaxSampleRate) return fail(error, "FSB5 sound has out-of-range sample rate");
-    if (out.channels > kMaxChannels) return fail(error, "FSB5 sound has more than 8 channels");
+    if (uint64_t(out.channels) * uint64_t(layers) > uint64_t(kMaxChannels))
+        return fail(error, "FSB5 sound has more than 8 channels");
+    out.channels *= int(layers);
     if (out.samples < 0) return fail(error, "FSB5 sound with a negative length");
     return true;
 }

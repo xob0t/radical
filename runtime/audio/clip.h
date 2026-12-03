@@ -102,7 +102,7 @@ public:
     int channels() const { return ready() ? sound_.channels : declared_.channels; }
     int rate() const { return ready() ? sound_.rate : declared_.rate; }
     int64_t length() const { return ready() ? sound_.samples : declared_.samples; }
-    Codec codec() const { return ready() ? original_codec_ : Codec::None; }
+    Codec codec() const { return ready() ? original_codec_ : declared_.codec; }
     LoadType load_type() const { return load_type_; }
     // True when playing never reads a file (non-streaming clips loaded into memory).
     bool in_memory() const { return ready() && in_memory_; }
