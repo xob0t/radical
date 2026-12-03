@@ -617,11 +617,7 @@ void watch_resume() {
             std::memset(&ev, 0, sizeof ev);
             if (sceAppMgrReceiveSystemEvent(&ev) < 0) break;
             RLOG("host", "AppMgr system event 0x%08X", unsigned(ev.systemEvent));
-            if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_DEACTIVATE) {
-                trophy::set_suspended(true);
-            } else if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_ACTIVATE) {
-                trophy::set_suspended(false);
-            } else if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_RESUME) {
+            if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_RESUME) {
                 trophy::set_suspended(false);
                 apply_clocks("resumed: AppMgr event");
             }
