@@ -1,11 +1,13 @@
 #include "assets/assets.h"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 
 #include "assets/asset_objects.h"
+#include "assets/scene.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "scripting/managed.h"
@@ -34,12 +36,24 @@ struct Entry {
     bool loading = false;
 };
 std::map<Key, Entry> g_cache;
+struct SceneLoadState {
+    const ser::SerializedFile* file = nullptr;
+    std::unordered_map<int64_t, Entry> entries;
+    SceneLoadState* prev = nullptr;
+};
+SceneLoadState* g_scene_load = nullptr;
 std::mutex g_origin_mutex;
 std::unordered_map<const Object*, ser::ObjectHandle> g_origin;
 std::vector<Object*> g_loaded;
 int32_t g_next_persistent_id = 0;
 
 Key key_of(ser::ObjectHandle h) { return {h.file, h.info->path_id}; }
+
+SceneLoadState* active_scene_scope(const ser::SerializedFile* f) {
+    for (SceneLoadState* s = g_scene_load; s; s = s->prev)
+        if (s->file == f) return s;
+    return nullptr;
+}
 
 // The profile's counter for loads of a class (core/profile.h): "load <class>", self time less the
 // loads its factory makes of other objects.
@@ -60,39 +74,77 @@ bool is_scene_file(const ser::SerializedFile* f) {
 }
 
 // Unity's managed class names for the native classes the data or the game can hold.
-const char* engine_class_name(int32_t id) {
+struct EngineClassSpec {
+    const char* ns;
+    const char* name;
+};
+
+EngineClassSpec engine_class_spec(int32_t id) {
     switch (id) {
-        case 1: return "GameObject";
-        case 2: return "Component";
-        case 4: return "Transform";
-        case 8: return "Behaviour";
-        case 20: return "Camera";
-        case 21: return "Material";
-        case 23: return "MeshRenderer";
-        case 25: return "Renderer";
-        case 27: return "Texture";
-        case 28: return "Texture2D";
-        case 33: return "MeshFilter";
-        case 43: return "Mesh";
-        case 47: return "QualitySettings";
-        case 48: return "Shader";
-        case 49: return "TextAsset";
-        case 72: return "ComputeShader";
-        case 74: return "AnimationClip";
-        case 81: return "AudioListener";
-        case 82: return "AudioSource";
-        case 83: return "AudioClip";
-        case 84: return "RenderTexture";
-        case 89: return "Cubemap";
-        case 104: return "RenderSettings";
-        case 114: return "MonoBehaviour";
-        case 115: return "MonoScript";
-        case 117: return "Texture3D";
-        case 128: return "Font";
-        case 157: return "LightmapSettings";
-        case 212: return "SpriteRenderer";
-        case 213: return "Sprite";
-        default: return nullptr;
+        case 1: return {"UnityEngine", "GameObject"};
+        case 2: return {"UnityEngine", "Component"};
+        case 4: return {"UnityEngine", "Transform"};
+        case 8: return {"UnityEngine", "Behaviour"};
+        case 20: return {"UnityEngine", "Camera"};
+        case 21: return {"UnityEngine", "Material"};
+        case 23: return {"UnityEngine", "MeshRenderer"};
+        case 25: return {"UnityEngine", "Renderer"};
+        case 27: return {"UnityEngine", "Texture"};
+        case 28: return {"UnityEngine", "Texture2D"};
+        case 33: return {"UnityEngine", "MeshFilter"};
+        case 43: return {"UnityEngine", "Mesh"};
+        case 47: return {"UnityEngine", "QualitySettings"};
+        case 48: return {"UnityEngine", "Shader"};
+        case 49: return {"UnityEngine", "TextAsset"};
+        case 50: return {"UnityEngine", "Rigidbody2D"};
+        case 53: return {"UnityEngine", "Collider2D"};
+        case 58: return {"UnityEngine", "CircleCollider2D"};
+        case 60: return {"UnityEngine", "PolygonCollider2D"};
+        case 61: return {"UnityEngine", "BoxCollider2D"};
+        case 62: return {"UnityEngine", "PhysicsMaterial2D"};
+        case 66: return {"UnityEngine", "CompositeCollider2D"};
+        case 68: return {"UnityEngine", "EdgeCollider2D"};
+        case 70: return {"UnityEngine", "CapsuleCollider2D"};
+        case 72: return {"UnityEngine", "ComputeShader"};
+        case 74: return {"UnityEngine", "AnimationClip"};
+        case 81: return {"UnityEngine", "AudioListener"};
+        case 82: return {"UnityEngine", "AudioSource"};
+        case 83: return {"UnityEngine", "AudioClip"};
+        case 84: return {"UnityEngine", "RenderTexture"};
+        case 89: return {"UnityEngine", "Cubemap"};
+        case 90: return {"UnityEngine", "Avatar"};
+        case 91: return {"UnityEngine", "RuntimeAnimatorController"};
+        case 95: return {"UnityEngine", "Animator"};
+        case 96: return {"UnityEngine", "TrailRenderer"};
+        case 104: return {"UnityEngine", "RenderSettings"};
+        case 108: return {"UnityEngine", "Light"};
+        case 114: return {"UnityEngine", "MonoBehaviour"};
+        case 115: return {"UnityEngine", "MonoScript"};
+        case 117: return {"UnityEngine", "Texture3D"};
+        case 120: return {"UnityEngine", "LineRenderer"};
+        case 128: return {"UnityEngine", "Font"};
+        case 157: return {"UnityEngine", "LightmapSettings"};
+        case 198: return {"UnityEngine", "ParticleSystem"};
+        case 199: return {"UnityEngine", "ParticleSystemRenderer"};
+        case 210: return {"UnityEngine.Rendering", "SortingGroup"};
+        case 212: return {"UnityEngine", "SpriteRenderer"};
+        case 213: return {"UnityEngine", "Sprite"};
+        case 221: return {"UnityEngine", "AnimatorOverrideController"};
+        case 222: return {"UnityEngine", "CanvasRenderer"};
+        case 223: return {"UnityEngine", "Canvas"};
+        case 224: return {"UnityEngine", "RectTransform"};
+        case 225: return {"UnityEngine", "CanvasGroup"};
+        case 241: return {"UnityEngine.Audio", "AudioMixer"};
+        case 243: return {"UnityEngine.Audio", "AudioMixerGroup"};
+        case 251: return {"UnityEngine", "PlatformEffector2D"};
+        case 320: return {"UnityEngine.Playables", "PlayableDirector"};
+        case 328: return {"UnityEngine.Video", "VideoPlayer"};
+        case 329: return {"UnityEngine.Video", "VideoClip"};
+        case 331: return {"UnityEngine", "SpriteMask"};
+        case 156049354: return {"UnityEngine", "Grid"};
+        case 483693784: return {"UnityEngine.Tilemaps", "TilemapRenderer"};
+        case 1839735485: return {"UnityEngine.Tilemaps", "Tilemap"};
+        default: return {nullptr, nullptr};
     }
 }
 
@@ -111,6 +163,7 @@ void finish(ser::ObjectHandle h, Object* o) {
         if (g_origin.count(o)) return;
         g_origin[o] = h;
     }
+    o->persistent_asset = !is_scene_file(h.file);
     g_loaded.push_back(o);
     g_next_persistent_id += 2;
     set_instance_id(o, g_next_persistent_id);
@@ -178,8 +231,32 @@ ser::AssetDatabase& db() {
     return *g_db;
 }
 
+struct SceneLoadScope::Impl {
+    SceneLoadState state;
+};
+
+SceneLoadScope::SceneLoadScope(const ser::SerializedFile* scene_file) : impl_(new Impl()) {
+    impl_->state.file = scene_file;
+    impl_->state.prev = g_scene_load;
+    g_scene_load = &impl_->state;
+}
+
+SceneLoadScope::~SceneLoadScope() {
+    if (impl_) {
+        g_scene_load = impl_->state.prev;
+        delete impl_;
+    }
+}
+
 void adopt(ser::ObjectHandle h, Object* o) {
     if (!h || !o) return;
+    if (is_scene_file(h.file)) {
+        if (SceneLoadState* sc = active_scene_scope(h.file)) {
+            sc->entries[h.info->path_id].object = o;
+            finish(h, o);
+            return;
+        }
+    }
     Entry& e = g_cache[key_of(h)];
     e.object = o;
     finish(h, o);
@@ -194,17 +271,31 @@ Object* load(ser::ObjectHandle h) {
                (long long)h.info->path_id);
         return nullptr;
     }
+    SceneLoadState* sc = is_scene_file(h.file) ? active_scene_scope(h.file) : nullptr;
     Key k = key_of(h);
-    auto it = g_cache.find(k);
-    if (it != g_cache.end()) {
-        if (it->second.object) return it->second.object;
-        if (it->second.loading) {
-            RWARN("assets", "%s path id %lld (class %d) reached again while loading; factory should adopt() early",
-                  h.file->name().c_str(), (long long)h.info->path_id, h.info->class_id);
-            return nullptr;
+    if (sc) {
+        auto it = sc->entries.find(h.info->path_id);
+        if (it != sc->entries.end()) {
+            if (it->second.object) return it->second.object;
+            if (it->second.loading) {
+                RWARN("assets", "%s path id %lld (class %d) reached again while loading; factory should adopt() early",
+                      h.file->name().c_str(), (long long)h.info->path_id, h.info->class_id);
+                return nullptr;
+            }
         }
+        sc->entries[h.info->path_id].loading = true;
+    } else {
+        auto it = g_cache.find(k);
+        if (it != g_cache.end()) {
+            if (it->second.object) return it->second.object;
+            if (it->second.loading) {
+                RWARN("assets", "%s path id %lld (class %d) reached again while loading; factory should adopt() early",
+                      h.file->name().c_str(), (long long)h.info->path_id, h.info->class_id);
+                return nullptr;
+            }
+        }
+        g_cache[k].loading = true;
     }
-    g_cache[k].loading = true;
     Object* o = nullptr;
     auto f = registry().factories.find(h.info->class_id);
     if (f != registry().factories.end()) {
@@ -215,7 +306,7 @@ Object* load(ser::ObjectHandle h) {
                   (long long)h.info->path_id, h.info->class_id);
     }
     if (!o) o = make_placeholder(h);
-    Entry& e = g_cache[k];
+    Entry& e = sc ? sc->entries[h.info->path_id] : g_cache[k];
     e.loading = false;
     if (e.object && e.object != o) {
         RWARN("assets", "%s path id %lld: factory adopted one object and returned another", h.file->name().c_str(),
@@ -259,6 +350,57 @@ bool from_scene(const Object* o) {
     return h && is_scene_file(h.file);
 }
 
+void forget_object(const Object* o) {
+    if (!o) return;
+    ser::ObjectHandle h;
+    {
+        std::lock_guard<std::mutex> lock(g_origin_mutex);
+        auto it = g_origin.find(o);
+        if (it == g_origin.end()) return;
+        h = it->second;
+        g_origin.erase(it);
+    }
+    if (h) {
+        auto cit = g_cache.find(key_of(h));
+        if (cit != g_cache.end() && cit->second.object == o) g_cache.erase(cit);
+        for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
+            if (s->file == h.file) {
+                auto sit = s->entries.find(h.info->path_id);
+                if (sit != s->entries.end() && sit->second.object == o) s->entries.erase(sit);
+            }
+        }
+    }
+    auto lit = std::find(g_loaded.begin(), g_loaded.end(), o);
+    if (lit != g_loaded.end()) g_loaded.erase(lit);
+    forget_scene_metadata(o);
+}
+
+void replace_object(const Object* old_obj, Object* new_obj) {
+    if (!old_obj || !new_obj || old_obj == new_obj) return;
+    ser::ObjectHandle h;
+    {
+        std::lock_guard<std::mutex> lock(g_origin_mutex);
+        auto it = g_origin.find(old_obj);
+        if (it == g_origin.end()) return;
+        h = it->second;
+        g_origin.erase(it);
+        g_origin[new_obj] = h;
+    }
+    new_obj->persistent_asset = old_obj->persistent_asset;
+    if (h) {
+        auto cit = g_cache.find(key_of(h));
+        if (cit != g_cache.end() && cit->second.object == old_obj) cit->second.object = new_obj;
+        for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
+            if (s->file == h.file) {
+                auto sit = s->entries.find(h.info->path_id);
+                if (sit != s->entries.end() && sit->second.object == old_obj) sit->second.object = new_obj;
+            }
+        }
+    }
+    auto lit = std::find(g_loaded.begin(), g_loaded.end(), old_obj);
+    if (lit != g_loaded.end()) *lit = new_obj;
+}
+
 const std::vector<Object*>& loaded() { return g_loaded; }
 
 Il2CppClass* engine_class(int32_t class_id) {
@@ -270,7 +412,7 @@ Il2CppClass* engine_class(int32_t class_id) {
         if (it != cache.end()) return it->second;
     }
     Il2CppClass* k = nullptr;
-    if (const char* name = engine_class_name(class_id)) k = managed::find_class("UnityEngine", name);
+    if (EngineClassSpec spec = engine_class_spec(class_id); spec.name) k = managed::find_class(spec.ns, spec.name);
     if (!k) k = managed::classes.object;
     {
         std::lock_guard<std::mutex> lock(cache_mutex);

@@ -33,8 +33,10 @@ struct Classes {
     Il2CppClass* game_object = nullptr;
     Il2CppClass* component = nullptr;
     Il2CppClass* transform = nullptr;
+    Il2CppClass* rect_transform = nullptr;
     Il2CppClass* behaviour = nullptr;
     Il2CppClass* mono_behaviour = nullptr;
+    Il2CppClass* scriptable_object = nullptr;
     Il2CppClass* camera = nullptr;
     Il2CppClass* audio_listener = nullptr;
 };
@@ -78,6 +80,10 @@ void bind_wrapper(Object* native, Il2CppObject* wrapper);
 void release_wrapper(Object* native);
 // The wrapper bound to a native object, or null if none is.
 Il2CppObject* bound_wrapper(const Object* native);
+// Whether a native object has ever had a managed wrapper. A wrapper stays bound (a rebind replaces it, keeping the old
+// handles) until the object is destroyed, so for a live object this is "managed code may hold it". Lock-free; never
+// touches the GC.
+bool has_wrapper(const Object* native);
 // The managed wrapper of a native object, creating one (without running a constructor, as
 // Unity does for native objects) when there is none yet. Null for null.
 Il2CppObject* wrapper_of(Object* native);
@@ -106,6 +112,17 @@ size_t object_header_size();
 // (message and managed stack); all are counted for the report. Returns false on exception.
 bool invoke(const MethodInfo* method, void* obj, void** args, const char* what,
             Il2CppObject** result = nullptr);
+
+// Tracks nesting depth of managed callbacks on the current thread so graveyard flushes only run
+// at top-level safe points (never while a native call frame above a managed callback may still
+// hold raw Object* pointers).
+int dispatch_depth();
+struct DispatchScope {
+    DispatchScope();
+    ~DispatchScope();
+    DispatchScope(const DispatchScope&) = delete;
+    DispatchScope& operator=(const DispatchScope&) = delete;
+};
 
 struct ExceptionRecord {
     std::string text;      // il2cpp_format_exception

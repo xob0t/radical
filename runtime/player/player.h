@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "core/object.h"
@@ -83,12 +84,115 @@ GameObject* create_game_object(const std::string& name, Il2CppObject* managed = 
 Component* add_component(GameObject* go, Il2CppClass* klass);
 
 // Native components of engine classes modelled outside the player (AudioSource, ...), by the
-// managed class's full name: AddComponent makes them with `make` instead of a Placeholder.
+// managed class's full name: AddComponent makes them with `make` instead of a Placeholder, and
+// Instantiate clones them with `clone` (falling back to `make` when null).
 using ComponentMaker = Component* (*)();
-void register_component_maker(const char* class_full_name, ComponentMaker make);
+using ComponentCloner = Component* (*)(const Component* src);
+void register_component_maker(const char* class_full_name, ComponentMaker make, ComponentCloner clone = nullptr);
 
 // First component of `go` whose managed class is `klass` or derives from it.
 Component* get_component(GameObject* go, Il2CppClass* klass);
+Component* get_component_by_name(GameObject* go, const std::string& name);
+Component* get_component_in_children(GameObject* go, Il2CppClass* klass, bool include_inactive);
+Component* get_component_in_parent(GameObject* go, Il2CppClass* klass, bool include_inactive);
+void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool include_inactive, bool reverse,
+                    std::vector<Component*>& out);
+
+// GameObject.SetActive / Behaviour.enabled / Transform.SetParent lifecycle transitions (Awake, OnEnable, OnDisable).
+void set_active(GameObject* go, bool active);
+void set_behaviour_enabled(Behaviour* b, bool enabled);
+void set_parent(Transform* t, Transform* new_parent, bool world_position_stays);
+
+// Object.Instantiate: deep-clones a GameObject/Component hierarchy (remapping internal references)
+// or a single ScriptableObject/Object, then runs Awake/OnEnable synchronously on active clones.
+Object* instantiate(Object* original, Transform* parent = nullptr, bool world_position_stays = false,
+                    const Vector3* pos = nullptr, const Quaternion* rot = nullptr);
+
+// Object.Destroy / Object.DestroyImmediate.
+void destroy(Object* obj, float delay = 0.0f);
+void destroy_immediate(Object* obj);
+
+// ScriptableObject.CreateInstance(type).
+Object* create_scriptable_object(Il2CppClass* klass);
+
+// PlayableDirector playback & evaluation (minimal time + ActivationTrack + stopped/played/paused).
+void director_play(PlayableDirector* pd);
+void director_stop(PlayableDirector* pd);
+void director_pause(PlayableDirector* pd);
+void director_resume(PlayableDirector* pd);
+void director_evaluate(PlayableDirector* pd);
+double director_duration(PlayableDirector* pd);
+
+// Multi-scene management & DontDestroyOnLoad.
+struct SceneRecord {
+    int32_t handle = 0;        // >0 for loaded scenes, -1 for DontDestroyOnLoad
+    int32_t build_index = -1;
+    std::string path;
+    std::string name;
+    bool loaded = true;
+};
+void dont_destroy_on_load(Object* obj);
+int32_t scene_count();
+int32_t active_scene_handle();
+bool set_active_scene(int32_t handle);
+const SceneRecord* find_scene(int32_t handle);
+int32_t scene_at(int32_t index);
+int32_t scene_by_name(const std::string& name);
+int32_t scene_by_path(const std::string& path);
+int32_t scene_by_build_index(int32_t build_index);
+int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index, int32_t load_mode);
+intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_index, int32_t load_mode,
+                                bool must_complete_next_frame);
+// Unloads now (SceneManager.UnloadScene). A nested unload of a scene already unloading does nothing.
+bool unload_scene_runtime(int32_t handle);
+bool unload_scene_by_name_or_index(const std::string& name_or_path, int32_t build_index);
+int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t build_index);
+// SceneManager.UnloadSceneAsync: queued behind earlier scene operations. 0 when the scene isn't loaded.
+intptr_t queue_unload_scene_async(int32_t handle);
+std::vector<GameObject*> scene_root_game_objects(int32_t handle);
+// Of `doomed` (the unwrapped standalone objects of a scene being unloaded), the ones something outside `doomed` still
+// reaches through native references. Roots: every live object not in `doomed` (surviving GameObjects' components,
+// persistent and DontDestroyOnLoad objects, other scenes, wrapped objects kept by the unload), the global shader
+// properties and live MaterialPropertyBlocks. Edges, followed transitively: camera targets, animator controllers,
+// their base controllers, clips and overrides, avatars, director timelines and bindings, audio clips, material
+// shaders and textures. Doomed objects are never roots. Managed fields are not scanned: the unload keeps every object
+// managed code has seen.
+std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Object*>& doomed);
+// TEST-ONLY seams for tests/player/scene_lifetime_test.cpp:
+// - add_empty_scene_for_test registers a loaded scene whose file "made" `standalone` (reclaimed at its unload);
+// - load_empty_scene_for_test runs LoadScene's sequence (Single unload, Awake/OnEnable -> `on_awake`,
+//   activeSceneChanged, sceneLoaded) for a scene with no objects;
+// - the observers see activeSceneChanged as (previous, next) handle pairs, and sceneLoaded.
+int32_t add_empty_scene_for_test(const std::string& name, const std::vector<Object*>& standalone = {});
+int32_t load_empty_scene_for_test(const std::string& name, int32_t load_mode, void (*on_awake)(int32_t handle));
+using ActiveSceneChangedObserver = void (*)(int32_t prev_handle, int32_t next_handle);
+void set_active_scene_changed_observer_for_test(ActiveSceneChangedObserver observer);
+using SceneLoadedObserver = void (*)(int32_t handle);
+void set_scene_loaded_observer_for_test(SceneLoadedObserver observer);
+void move_game_object_to_scene(GameObject* go, int32_t handle);
+
+// AsyncOperation native handles (owned by the player; safe across GC finalizer calls).
+intptr_t create_completed_async_op();
+void async_op_set_managed(intptr_t op_id, Il2CppObject* self);
+void async_op_destroy(intptr_t op_id);
+bool async_op_is_done(intptr_t op_id);
+float async_op_progress(intptr_t op_id);
+int32_t async_op_get_priority(intptr_t op_id);
+void async_op_set_priority(intptr_t op_id, int32_t value);
+bool async_op_get_allow_activation(intptr_t op_id);
+void async_op_set_allow_activation(intptr_t op_id, bool value);
+
+// Coroutines & Invoke.
+Il2CppObject* start_coroutine(MonoBehaviour* owner, Il2CppObject* enumerator, const std::string& method_name = {});
+Il2CppObject* start_coroutine_by_name(MonoBehaviour* owner, const std::string& method_name, Il2CppObject* arg);
+void stop_coroutine_ptr(MonoBehaviour* owner, intptr_t coroutine_ptr);
+void stop_coroutine_enumerator(MonoBehaviour* owner, Il2CppObject* enumerator);
+void stop_coroutine_name(MonoBehaviour* owner, const std::string& method_name);
+void stop_all_coroutines(MonoBehaviour* owner);
+void release_coroutine_ptr(intptr_t coroutine_ptr);
+void invoke_delayed(MonoBehaviour* owner, const std::string& method_name, float delay, float repeat_rate);
+void cancel_invoke(MonoBehaviour* owner, const std::string& method_name = {});
+bool is_invoking(MonoBehaviour* owner, const std::string& method_name = {});
 
 std::vector<Camera*> cameras();
 

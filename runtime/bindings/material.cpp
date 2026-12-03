@@ -234,4 +234,22 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetVectorArrayImpl_Injected(Sy
 namespace radical::render {
 // For the renderer's DrawMesh binding: the block behind a managed m_Ptr, or null.
 MaterialPropertyBlock* property_block(intptr_t p) { return block(p); }
+
+void for_each_property_block_texture(void (*f)(Texture*, void*), void* ctx) {
+    std::lock_guard<std::mutex> lock(g_blocks_lock);
+    for (MaterialPropertyBlock* b : blocks())
+        for (const auto& [id, v] : b->props.all())
+            if (v.type == PropValue::Type::Texture && v.texture) f(v.texture, ctx);
+}
+
+MaterialPropertyBlock* create_property_block_for_test() {
+    return reinterpret_cast<MaterialPropertyBlock*>(mpb_create());
+}
+
+void destroy_property_block_for_test(MaterialPropertyBlock* b) { mpb_destroy(reinterpret_cast<intptr_t>(b)); }
+
+void forget_texture_in_property_blocks(const Texture* t) {
+    std::lock_guard<std::mutex> lock(g_blocks_lock);
+    for (MaterialPropertyBlock* b : blocks()) b->props.forget_texture(t);
+}
 }  // namespace radical::render

@@ -75,6 +75,43 @@ const Field kTransformFields[] = {
 };
 TABLE(Transform, "Transform", kTransformFields);
 
+const Field kRectTransformFields[] = {
+    RF_STRUCT(RectTransform, "m_GameObject", game_object, PPtr),
+    RF_STRUCT(RectTransform, "m_LocalRotation", local_rotation, Quaternion),
+    RF_STRUCT(RectTransform, "m_LocalPosition", local_position, Vector3),
+    RF_STRUCT(RectTransform, "m_LocalScale", local_scale, Vector3),
+    RF_ARRAY(RectTransform, "m_Children", children, kPPtrVec),
+    RF_STRUCT(RectTransform, "m_Father", father, PPtr),
+    RF_STRUCT(RectTransform, "m_AnchorMin", anchor_min, Vector2),
+    RF_STRUCT(RectTransform, "m_AnchorMax", anchor_max, Vector2),
+    RF_STRUCT(RectTransform, "m_AnchoredPosition", anchored_position, Vector2),
+    RF_STRUCT(RectTransform, "m_SizeDelta", size_delta, Vector2),
+    RF_STRUCT(RectTransform, "m_Pivot", pivot, Vector2),
+};
+TABLE(RectTransform, "RectTransform", kRectTransformFields);
+
+const Field kDirectorBindingFields[] = {
+    RF_STRUCT(PlayableDirector::Binding, "key", key, PPtr),
+    RF_STRUCT(PlayableDirector::Binding, "value", value, PPtr),
+};
+TABLE(PlayableDirector::Binding, "PlayableDirector binding", kDirectorBindingFields);
+namespace {
+const ArrayOps kDirectorBindingVec = {&PlayableDirector::Binding::kFields,
+                                      vec_resize<std::vector<PlayableDirector::Binding>>,
+                                      vec_at<std::vector<PlayableDirector::Binding>>};
+}
+const Field kPlayableDirectorFields[] = {
+    RF_STRUCT(PlayableDirector, "m_GameObject", game_object, PPtr),
+    RF(PlayableDirector, "m_Enabled", Bool, enabled),
+    RF_STRUCT(PlayableDirector, "m_PlayableAsset", playable_asset, PPtr),
+    RF_OPT(PlayableDirector, "m_InitialState", I32, initial_state),
+    RF_OPT(PlayableDirector, "m_WrapMode", I32, wrap_mode),
+    RF_OPT(PlayableDirector, "m_DirectorUpdateMode", I32, update_mode),
+    RF_OPT(PlayableDirector, "m_InitialTime", F64, initial_time),
+    RF_ARRAY(PlayableDirector, "m_SceneBindings", scene_bindings, kDirectorBindingVec),
+};
+TABLE(PlayableDirector, "PlayableDirector", kPlayableDirectorFields);
+
 const Field kCameraFields[] = {
     RF_STRUCT(Camera, "m_GameObject", game_object, PPtr),
     RF(Camera, "m_Enabled", Bool, enabled),
@@ -298,6 +335,8 @@ const char* bound_class_name(int32_t class_id) {
     switch (class_id) {
     case GameObject::kClassId: return "GameObject";
     case Transform::kClassId: return "Transform";
+    case RectTransform::kClassId: return "RectTransform";
+    case PlayableDirector::kClassId: return "PlayableDirector";
     case Camera::kClassId: return "Camera";
     case MonoBehaviour::kClassId: return "MonoBehaviour";
     case MonoScript::kClassId: return "MonoScript";

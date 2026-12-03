@@ -16,10 +16,16 @@ struct LoadedScene {
     std::string path;                       // "Assets/scene.unity"
     std::vector<GameObject*> game_objects;  // file order
     std::vector<MonoBehaviour*> scripts;    // file order, then stable by script execution order
+    // Objects serialized directly in the scene file other than GameObjects and their attached components (meshes,
+    // materials, settings objects, embedded ScriptableObjects) created by this load's SceneLoadScope.
+    std::vector<Object*> standalone_objects;
 };
 
 // Loads build scene `index`. False if it doesn't exist or doesn't parse.
 bool load_scene(int index, LoadedScene& out);
+
+// Erases cached scene metadata for a destroyed object (called by assets::forget_object).
+void forget_scene_metadata(const Object* o);
 
 // The script execution order of a MonoBehaviour loaded from data (0 otherwise).
 int32_t execution_order(const MonoBehaviour* mb);

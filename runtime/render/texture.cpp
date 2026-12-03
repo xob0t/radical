@@ -41,7 +41,13 @@ gfx::Sampler Texture::sampler() const {
 
 void forget_texture(Texture* t) {
     for (Object* o : objects_of_class_raw(ClassID::Material)) static_cast<Material*>(o)->props.forget_texture(t);
+    for (Object* o : objects_of_class_raw(ClassID::Camera)) {
+        auto* cam = static_cast<Camera*>(o);
+        if (cam->target_texture == t) cam->target_texture = nullptr;
+    }
     global_properties().forget_texture(t);
+    forget_texture_in_property_blocks(t);
+    forget_texture_in_renderer(t);
 }
 
 namespace {
@@ -60,10 +66,20 @@ int mip_levels(int w, int h) {
 
 // --- Texture2D ---------------------------------------------------------------------------
 
+void Texture2D::on_retire() {
+    if (pack_source >= 0) {
+        texture_pack::stand_in_gone(this);
+        pack_source = -1;
+    }
+    forget_texture(this);
+}
+
 Texture2D::~Texture2D() {
     begin_destroy();
-    if (pack_source >= 0) texture_pack::stand_in_gone(this);
-    forget_texture(this);
+    if (!retired_) {
+        if (pack_source >= 0) texture_pack::stand_in_gone(this);
+        forget_texture(this);
+    }
 }
 
 void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
@@ -195,10 +211,19 @@ gfx::Texture* Texture2D::gpu() {
 
 // --- RenderTexture -----------------------------------------------------------------------
 
-RenderTexture::~RenderTexture() {
-    begin_destroy();
+void RenderTexture::on_retire() {
+    forget_temporary(this);
     forget_texture(this);
     if (active_target() == this) set_active_target(nullptr);
+}
+
+RenderTexture::~RenderTexture() {
+    begin_destroy();
+    if (!retired_) {
+        forget_temporary(this);
+        forget_texture(this);
+        if (active_target() == this) set_active_target(nullptr);
+    }
 }
 
 bool RenderTexture::create() {
