@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <new>
 #include <vector>
 
 #include "audio/fsb5.h"
@@ -255,7 +256,11 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
             if (error) *error = verify_err;
             return false;
         }
-        auto primary = std::make_unique<Win32HandleFile>(h, id.size);
+        std::unique_ptr<ser::IFile> primary(new (std::nothrow) Win32HandleFile(h, id.size));
+        if (!primary) {
+            CloseHandle(h);
+            return fail(error, "out of memory");
+        }
         auto reopen = [final_path, canon_sa, canon_data, id]() -> std::unique_ptr<ser::IFile> {
             std::wstring wpath;
             if (!utf8_to_wide(final_path, wpath)) return nullptr;
@@ -268,7 +273,9 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
                 CloseHandle(h2);
                 return nullptr;
             }
-            return std::make_unique<Win32HandleFile>(h2, id2.size);
+            std::unique_ptr<ser::IFile> wrapped(new (std::nothrow) Win32HandleFile(h2, id2.size));
+            if (!wrapped) CloseHandle(h2);
+            return wrapped;
         };
         out.file = std::make_shared<SharedFile>(std::move(primary), std::move(reopen));
         out.canonical_path = final_path;
@@ -312,7 +319,11 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
         const dev_t expect_dev = st.st_dev;
         const ino_t expect_ino = st.st_ino;
         const uint64_t expect_size = uint64_t(st.st_size);
-        auto primary = std::make_unique<PosixFdFile>(fd, expect_size);
+        std::unique_ptr<ser::IFile> primary(new (std::nothrow) PosixFdFile(fd, expect_size));
+        if (!primary) {
+            ::close(fd);
+            return fail(error, "out of memory");
+        }
         auto reopen = [final_path, expect_dev, expect_ino, expect_size]() -> std::unique_ptr<ser::IFile> {
             int fd2 = ::open(final_path.c_str(), O_RDONLY | O_NONBLOCK);
             if (fd2 < 0) return nullptr;
@@ -322,7 +333,9 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
                 ::close(fd2);
                 return nullptr;
             }
-            return std::make_unique<PosixFdFile>(fd2, expect_size);
+            std::unique_ptr<ser::IFile> wrapped(new (std::nothrow) PosixFdFile(fd2, expect_size));
+            if (!wrapped) ::close(fd2);
+            return wrapped;
         };
         out.file = std::make_shared<SharedFile>(std::move(primary), std::move(reopen));
         out.canonical_path = final_path;

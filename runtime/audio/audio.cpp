@@ -644,11 +644,23 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
         std::shared_ptr<SharedFile> file = bank->file;
         audio = ClipAudio::deferred_sound(
             clip_name, s, load_type,
-            [file = std::move(file), payload_offset, payload_size](std::string*, double*) -> std::shared_ptr<Bytes> {
-                return std::make_shared<FileBytes>(file, payload_offset, payload_size);
+            [file = std::move(file), payload_offset, payload_size](std::string* err_out,
+                                                                   double*) -> std::shared_ptr<Bytes> {
+                try {
+                    return std::make_shared<FileBytes>(file, payload_offset, payload_size);
+                } catch (const std::bad_alloc&) {
+                    if (err_out) *err_out = "out of memory";
+                    return nullptr;
+                }
             });
     } else {
-        auto slice = std::make_shared<FileBytes>(bank->file, payload_offset, payload_size);
+        std::shared_ptr<FileBytes> slice;
+        try {
+            slice = std::make_shared<FileBytes>(bank->file, payload_offset, payload_size);
+        } catch (const std::bad_alloc&) {
+            RWARN("audio", "CreateFsb5Clip('%s', %d): out of memory", matched.c_str(), subsound_index);
+            return nullptr;
+        }
         audio = ClipAudio::from_sound(clip_name, s, std::move(slice), load_type, &err);
         if (!audio) {
             RWARN("audio", "CreateFsb5Clip('%s', %d): %s", matched.c_str(), subsound_index, err.c_str());

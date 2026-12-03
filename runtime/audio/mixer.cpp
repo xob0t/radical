@@ -68,7 +68,15 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
             return Opening::Failed;
         }
         capacity_ = capacity_frames;
-        ring_.resize(capacity_ * size_t(channels_));
+        try {
+            ring_.resize(capacity_ * size_t(channels_));
+        } catch (const std::bad_alloc&) {
+            decoder_.reset();
+            capacity_ = 0;
+            fail();
+            if (times) times->ok = false;
+            return Opening::Failed;
+        }
         position_ = decoder_->position();
         first_frame_.store(position_, std::memory_order_release);
     }

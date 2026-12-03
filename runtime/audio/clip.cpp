@@ -535,7 +535,13 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
     double file_seconds = 0;
     std::string error = "no bank";
     bool no_room = false;
-    std::shared_ptr<Bytes> bank = open_bank_ ? open_bank_(&error, &file_seconds) : nullptr;
+    std::shared_ptr<Bytes> bank;
+    try {
+        bank = open_bank_ ? open_bank_(&error, &file_seconds) : nullptr;
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
+        bank.reset();
+    }
     const bool ok = bank && (pre_parsed_
                                  ? load_sound_from(declared_, bank, &error, file_seconds, between_reads, prime_frames, &no_room)
                                  : load_from(bank, &error, file_seconds, between_reads, prime_frames, &no_room));
