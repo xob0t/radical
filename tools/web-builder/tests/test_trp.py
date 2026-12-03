@@ -549,6 +549,28 @@ class TrpUnitTests(unittest.TestCase):
                 self.assertIn('NPWR', str(ctx.exception))
                 mock_b.assert_not_called()
 
+            # Mismatched comm_id (valid TRP for OTHR00001_01, but package effective host comm_id is DEMO00001_00)
+            # must fail BEFORE vita.build is invoked.
+            other_trp = self.tmp / 'OTHER.TRP'
+            other_trp.write_bytes(trp.build_trp_pack('OTHR00001_01', 'Other', '', trophies, icon0, icons, policy='small'))
+            mismatch_a = build_mod.parser().parse_args([
+                '--pack', str(pack_dir), '--arch', 'armv7', '--unity', str(unity),
+                '--vita-trophy', f'OTHR00001_01={other_trp}', 'vpk',
+            ])
+            with mock.patch.object(vita_mod, 'build', side_effect=AssertionError('should not build')) as mock_b:
+                with self.assertRaises(SystemExit) as ctx:
+                    build_mod.stage_vpk(p, mismatch_a)
+                self.assertIn('effective host trophy_comm_id', str(ctx.exception))
+                mock_b.assert_not_called()
+
+            # Duplicate ZIP entries must be rejected cleanly by pack_vpk_trophy.
+            dup_vpk = self.tmp / 'dup.vpk'
+            with zipfile.ZipFile(dup_vpk, 'w') as zf:
+                zf.writestr('eboot.bin', b'first')
+                zf.writestr('eboot.bin', b'second')
+            with self.assertRaisesRegex(trp.TrpError, 'duplicate'):
+                trp.pack_vpk_trophy(dup_vpk, comm_id, trp_path)
+
             # Good --vita-trophy injects TROPHY.TRP and records it in provenance.json.
             with mock.patch.object(vita_mod, 'build', side_effect=fake_vita_build):
                 build_mod.stage_vpk(p, a)
@@ -562,6 +584,50 @@ class TrpUnitTests(unittest.TestCase):
             )
             with zipfile.ZipFile(vpk_file, 'r') as zf:
                 self.assertEqual(zf.read(f'sce_sys/trophy/{comm_id}/TROPHY.TRP'), trp_bytes)
+
+            # --vita-trophy on non-armv7 arch must be refused by main().
+            with self.assertRaises(SystemExit) as ctx:
+                build_mod.main(['--arch', 'x64', '--vita-trophy', f'{comm_id}={trp_path}', 'package'])
+            self.assertIn('--vita-trophy is for --arch armv7', str(ctx.exception))
+
+    def test_livearea_and_trophy_vpk_injection_compose(self):
+        import livearea
+
+        comm_id = 'DEMO00001_00'
+        trophies = _small_trophies()
+        icon0 = _png_bytes((320, 176), (10, 20, 30, 255))
+        icons = [_png_bytes((240, 240), (40 + i, 50, 60, 255)) for i in range(len(trophies))]
+        trp_bytes = trp.build_trp_pack(comm_id, 'Demo', 'Desc', trophies, icon0, icons, policy='small')
+        trp_path = self.tmp / 'TROPHY.TRP'
+        trp_path.write_bytes(trp_bytes)
+
+        la_dir = self.tmp / 'livearea'
+        la_dir.mkdir()
+        (la_dir / 'icon0.png').write_bytes(livearea.encode_png(livearea.indexed_png(Image.new('RGB', (128, 128), (1, 2, 3)))))
+        (la_dir / 'bg0.png').write_bytes(livearea.encode_png(livearea.indexed_png(Image.new('RGB', (840, 500), (4, 5, 6)))))
+        (la_dir / 'startup.png').write_bytes(livearea.encode_png(livearea.indexed_png(Image.new('RGB', (280, 158), (7, 8, 9)))))
+        (la_dir / 'pic0.png').write_bytes(livearea.encode_png(livearea.indexed_png(Image.new('RGB', (960, 544), (10, 11, 12)))))
+        (la_dir / 'template.xml').write_text(
+            '<livearea style="a1" format-ver="01.00"><livearea-background><image>bg0.png</image></livearea-background>'
+            '<gate><startup-image>startup.png</startup-image></gate></livearea>\n',
+            encoding='utf-8',
+        )
+
+        vpk = self.tmp / 'combo.vpk'
+        with zipfile.ZipFile(vpk, 'w') as zf:
+            zf.writestr('eboot.bin', b'EBOOT')
+            zf.writestr('sce_sys/param.sfo', b'SFO')
+
+        livearea.pack_vpk_livearea(vpk, la_dir)
+        trp.pack_vpk_trophy(vpk, comm_id, trp_path)
+        with zipfile.ZipFile(vpk, 'r') as zf:
+            names = set(zf.namelist())
+            self.assertIn('sce_sys/icon0.png', names)
+            self.assertIn('sce_sys/pic0.png', names)
+            self.assertIn('sce_sys/livearea/contents/bg0.png', names)
+            self.assertIn('sce_sys/livearea/contents/startup.png', names)
+            self.assertIn('sce_sys/livearea/contents/template.xml', names)
+            self.assertEqual(zf.read(f'sce_sys/trophy/{comm_id}/TROPHY.TRP'), trp_bytes)
 
 
 if __name__ == '__main__':

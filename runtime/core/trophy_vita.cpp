@@ -354,7 +354,7 @@ void poll_setup() {
     sceNpTrophySetupDialogTerm();
     g_setup_running.store(false, std::memory_order_release);
 
-    if (gr < 0 || res.result < 0) {
+    if (gr < 0 || res.result != SCE_COMMON_DIALOG_RESULT_OK) {
         const SceInt32 err = gr < 0 ? gr : res.result;
         if (is_verify_error(err)) {
             RWARN("trophy",
@@ -362,7 +362,7 @@ void poll_setup() {
                   "plugin under *main in ur0:tai/config.txt for homebrew trophies); trophies disabled",
                   unsigned(err));
         } else {
-            RWARN("trophy", "trophy setup dialog failed (getResult=0x%08X, result=0x%08X); trophies disabled",
+            RWARN("trophy", "trophy setup dialog did not succeed (getResult=0x%08X, result=0x%08X); trophies disabled",
                   unsigned(gr), unsigned(res.result));
         }
         {

@@ -515,10 +515,14 @@ def pack_vpk_trophy(vpk_path: Path, comm_id: str, trp_path: Path, out_vpk: Path 
     try:
         with zipfile.ZipFile(vpk_src, 'r') as zin:
             with zipfile.ZipFile(tmp_path, 'w') as zout:
+                seen_names: set[str] = set()
                 for info in zin.infolist():
+                    if info.filename in seen_names:
+                        raise TrpError(f'{vpk_src}: duplicate archive member {info.filename!r}')
+                    seen_names.add(info.filename)
                     if info.filename == member_name:
                         continue
-                    data = zin.read(info.filename)
+                    data = b'' if info.is_dir() else zin.read(info)
                     out_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
                     out_info.compress_type = info.compress_type
                     out_info.external_attr = info.external_attr

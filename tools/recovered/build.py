@@ -1421,6 +1421,22 @@ def parse_vita_trophy_arg(value):
     except trp_mod.TrpError as e:
         raise Refused(f"--vita-trophy: {e}") from None
     return comm_id, trp_path, hashlib.sha256(trp_bytes).hexdigest()
+
+
+def _effective_trophy_comm_id(package_dir: Path, title_id: str) -> str:
+    """Returns the trophy NP comm ID the Vita host will load from `radical-game.txt` (default `<title_id>_00`)."""
+    cfg = Path(package_dir) / "radical-game.txt"
+    if cfg.is_file():
+        for raw in cfg.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, _, val = line.partition(" ")
+            if key == "trophy_comm_id" and val.strip():
+                return val.strip()
+    return f"{title_id}_00"
+
+
 def stage_vpk(p, a):
     if not p.vita:
         sys.exit(f"vpk: only for --arch {VITA_ARCH} (the PS Vita)")
@@ -1450,8 +1466,15 @@ def stage_vpk(p, a):
     fail_out = p.arch_dir / "vpk-failed"
     try:
         vita.settings(a.vita_heap_mb, a.vita_opt, gc)
-        vita.title_id(p.package)
+        pre_tid = vita.title_id(p.package)
         vita.package_files(p.package, backend=p.backend)
+        if trophy_spec is not None:
+            want_comm = _effective_trophy_comm_id(p.package, pre_tid)
+            if trophy_spec[0] != want_comm:
+                raise vita.Failed(
+                    f"--vita-trophy comm_id {trophy_spec[0]!r} does not match the package's effective host "
+                    f"trophy_comm_id {want_comm!r}"
+                )
         if p.dn2cpp_backend:
             vita.dn2cpp_files(p.dn2cpp)
         else:
@@ -1517,6 +1540,11 @@ def stage_vpk(p, a):
             sys.exit(f"vpk: --vita-livearea: {e}")
     if trophy_spec is not None:
         comm_id, trp_path, expected_trp_sha = trophy_spec
+        want_comm = _effective_trophy_comm_id(p.package, cur_tid)
+        if comm_id != want_comm:
+            if p.vpk.exists():
+                shutil.rmtree(inside_work(p.vpk))
+            sys.exit(f"vpk: --vita-trophy comm_id {comm_id!r} does not match effective host trophy_comm_id {want_comm!r}")
         trp_mod = _load_trp_module()
         try:
             cur_trp_bytes = trp_mod._read_regular_file(trp_path, "--vita-trophy")
@@ -1583,6 +1611,8 @@ def main(argv=None):
         sys.exit(f"the vpk stage is for --arch {VITA_ARCH}")
     if a.vita_livearea and a.arch != VITA_ARCH:
         sys.exit(f"--vita-livearea is for --arch {VITA_ARCH}")
+    if a.vita_trophy and a.arch != VITA_ARCH:
+        sys.exit(f"--vita-trophy is for --arch {VITA_ARCH}")
     if a.arch == VITA_ARCH and a.config != "Release":
         sys.exit(f"--arch {VITA_ARCH} builds Release only, with Vita gate 1's settings")
     if a.backend == "dn2cpp" and a.arch != VITA_ARCH:
