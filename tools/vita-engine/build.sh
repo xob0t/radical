@@ -1,24 +1,30 @@
 #!/bin/bash
 # Builds Radical's engine for the PS Vita on green, in the open vitasdk Docker image (vitasdk/vitasdk, GCC 15.2).
 #
-#   bash tools/vita-engine/build.sh [--work work/vita-engine] [--jobs N] [--type Release|RelWithDebInfo] [-- cmake args]
+#   bash tools/vita-engine/build.sh [--work work/vita-engine] [--jobs N] [--type Release|RelWithDebInfo] [--cg <folder>]
+#                                   [-- cmake args]
 #
 # Copies the worktree's sources (git's tracked files and untracked ones that aren't ignored) to green under
 # /opt/vita3k/radical/engine (outside any repo), configures with vitasdk's toolchain file and builds with Ninja.
 # The whole remote sequence (stale container cleanup, source sync, Docker build, output download) runs inside one
 # flock over a single ssh session on green's /opt/vita3k/radical/locks/engine.lock.
 # The VPK, the unstripped ELF and the link map come back to <work>/out. Nothing from Sony's SDK is used.
+# --cg names a game port's Cg program folder (its cg-programs.txt and the files beside it; docs/vita-shaders.md): it is
+# sent with the sources and packed into the VPK as app0:cg/, which the probes load before the game's shaders. Without
+# it the probe VPK has Radical's built-in programs only.
 set -euo pipefail
 LAUNCH_DIR=$PWD
 WORK=
 JOBS=12
 TYPE=Release
 EXTRA=()
+CG=
 while [ $# -gt 0 ]; do
   case "$1" in
     --work) WORK="$2"; shift 2 ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --type) TYPE="$2"; shift 2 ;;
+    --cg) CG="$2"; shift 2 ;;
     --) shift; EXTRA=("$@"); break ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
@@ -34,6 +40,16 @@ else
     /*) ;;
     *) WORK="$LAUNCH_DIR/$WORK" ;;
   esac
+fi
+if [ -n "$CG" ]; then
+  CG=$(cygpath -u "$CG" 2>/dev/null || echo "$CG")
+  case "$CG" in
+    /*) ;;
+    *) CG="$LAUNCH_DIR/$CG" ;;
+  esac
+  [ -f "$CG/cg-programs.txt" ] || { echo "--cg $CG has no cg-programs.txt" >&2; exit 2; }
+  # The sources' tree gets the folder as .radical-cg (not a git path), and CMake packs it (hosts/vita/vita.cmake).
+  EXTRA=("-DRADICAL_VITA_CG_PROGRAMS=/w/src/.radical-cg" "${EXTRA[@]}")
 fi
 cd "$ROOT"
 
@@ -76,6 +92,13 @@ LIST=$(mktemp)
 OUT_TAR=$(mktemp)
 git ls-files -co --exclude-standard -z | grep -zv '^work/' > "$LIST" || true
 SUM=$(xargs -0 sha1sum < "$LIST" | sha1sum | cut -c1-40)
+CG_TAR=()
+if [ -n "$CG" ]; then
+  # Every regular file of the folder, named .radical-cg/<path>; its content goes into the sync's hash.
+  CG_SUM=$(cd "$CG" && find . -type f -print0 | sort -z | xargs -0 sha1sum | sha1sum | cut -c1-40)
+  SUM=$(printf "%s %s\n" "$SUM" "$CG_SUM" | sha1sum | cut -c1-40)
+  CG_TAR=(-C "$CG" --transform "s,^\./,.radical-cg/," .)
+fi
 
 sq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 QEXTRA=""
@@ -140,7 +163,7 @@ QREMOTE="'${REMOTE_SCRIPT//\'/\'\\\'\'}'"
 LOCK_DIR=$(dirname "$LOCK_PATH")
 SSH_IN_FLIGHT=1
 RC=0
-tar -czf - --null -T "$LIST" |
+tar -czf - --null -T "$LIST" ${CG_TAR[@]+"${CG_TAR[@]}"} |
   ssh "$HOST" "mkdir -p '$LOCK_DIR' && exec flock -E 75 -w $LOCK_WAIT '$LOCK_PATH' bash -c $QREMOTE _ '$REMOTE' '$SUM' '$LABEL' '$CNAME' '$TYPE' '$JOBS'$QEXTRA" > "$OUT_TAR" || RC=$?
 SSH_IN_FLIGHT=0
 rm -f -- "$LIST"

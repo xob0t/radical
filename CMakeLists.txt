@@ -196,6 +196,13 @@ if(WIN32)
   target_compile_options(radical_fsb5_audio_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
   target_link_options(radical_fsb5_audio_test PRIVATE -static)
   add_test(NAME fsb5_audio COMMAND radical_fsb5_audio_test)
+  add_executable(radical_cg_programs_test tests/render/cg_programs_test.cpp runtime/render/program_source.cpp
+                 runtime/render/builtin_cg.cpp runtime/core/sha256.cpp runtime/core/log.cpp)
+  target_include_directories(radical_cg_programs_test PRIVATE runtime)
+  target_link_libraries(radical_cg_programs_test PRIVATE radical_serialize radical_native_thread)
+  target_compile_options(radical_cg_programs_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_cg_programs_test PRIVATE -static)
+  add_test(NAME cg_programs COMMAND radical_cg_programs_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 elseif(VITA AND RADICAL_VITA_GAME)

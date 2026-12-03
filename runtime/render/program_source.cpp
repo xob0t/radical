@@ -1,9 +1,11 @@
 #include "render/program_source.h"
 
+#include <algorithm>
 #include <set>
 
 #include "core/log.h"
 #include "core/sha256.h"
+#include "serialize/io.h"
 
 #ifdef __vita__
 #include "gfx/gxm/gxm.h"
@@ -13,10 +15,221 @@ namespace radical::render {
 
 const char* const kCgCompileOptions = "entry=main fx=1 O3 fastmath=0 fastprecision=0 fastint=0 W1 locale=en";
 
-const CgPort* find_cg_port(const std::string& shader, int pass) {
-    for (const CgPort& p : cg_ports())
-        if (shader == p.shader && pass == p.pass) return &p;
-    return nullptr;
+namespace {
+
+std::vector<CgProgram>& game_programs() {
+    static std::vector<CgProgram> programs;
+    return programs;
+}
+
+// The best of `list` for a variant: every keyword of the program in the variant's, the most keywords, the first listed.
+const CgProgram* best_of(const std::vector<CgProgram>& list, const std::string& shader, int pass,
+                         const std::vector<std::string>& keywords) {
+    const CgProgram* best = nullptr;
+    for (const CgProgram& p : list) {
+        if (p.pass != pass || p.shader != shader) continue;
+        bool all = true;
+        for (const std::string& k : p.keywords)
+            if (std::find(keywords.begin(), keywords.end(), k) == keywords.end()) {
+                all = false;
+                break;
+            }
+        if (all && (!best || p.keywords.size() > best->keywords.size())) best = &p;
+    }
+    return best;
+}
+
+// --- the manifest (docs/vita-shaders.md, "The manifest") ---------------------------------------------------------
+
+constexpr size_t kMaxManifest = 1 << 20;   // bytes
+constexpr size_t kMaxSource = 256 << 10;   // bytes of one Cg file
+constexpr size_t kMaxPrograms = 4096;
+const char* const kManifestHeader = "radical-cg-programs 1";
+
+bool word_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// A file the manifest names: a relative path of '/'-separated parts, each letters, digits, '_', '-' and '.', and
+// neither "." nor "..".
+bool plain_name(const std::string& n) {
+    if (n.empty() || n.size() > 200) return false;
+    size_t start = 0;
+    while (true) {
+        size_t end = n.find('/', start);
+        std::string part = n.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (part.empty() || part == "." || part == "..") return false;
+        for (char c : part)
+            if (!word_char(c) && c != '-' && c != '.') return false;
+        if (end == std::string::npos) return true;
+        start = end + 1;
+    }
+}
+
+std::vector<std::string> split(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (true) {
+        size_t end = s.find(sep, start);
+        out.push_back(s.substr(start, end == std::string::npos ? std::string::npos : end - start));
+        if (end == std::string::npos) return out;
+        start = end + 1;
+    }
+}
+
+// CRLF to LF, so a checkout that converts line ends gives the same source (and digest) as one that doesn't.
+std::string normalized(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++)
+        if (!(s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n')) out += s[i];
+    return out;
+}
+
+bool read_file(const std::string& path, size_t limit, std::string& out) {
+    auto f = serialize::default_file_system().open(path);
+    if (!f || f->size() > limit) return false;
+    out.assign(size_t(f->size()), '\0');
+    return out.empty() || f->read(0, &out[0], out.size());
+}
+
+struct Folder {
+    std::string dir;  // with its trailing '/', or empty
+};
+
+bool read_in_folder(void* ctx, const std::string& name, std::string& out) {
+    return read_file(static_cast<Folder*>(ctx)->dir + name, kMaxSource, out);
+}
+
+}  // namespace
+
+const CgProgram* find_cg_program(const std::string& shader, int pass, const std::vector<std::string>& keywords) {
+    if (const CgProgram* p = best_of(game_programs(), shader, pass, keywords)) return p;
+    return best_of(builtin_cg_programs(), shader, pass, keywords);
+}
+
+const std::vector<CgProgram>& game_cg_programs() { return game_programs(); }
+
+void clear_game_cg_programs() { game_programs().clear(); }
+
+bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const std::string& name, std::string& out),
+                       void* ctx, std::vector<CgProgram>& result, std::string& error) {
+    result.clear();
+    std::vector<CgProgram> out;  // given to `result` only whole
+    const std::string text = normalized(text_in);
+    std::vector<std::string> lines = split(text, '\n');
+    bool header = false;
+    std::set<std::string> seen;
+    for (size_t i = 0; i < lines.size(); i++) {
+        const std::string& line = lines[i];
+        const std::string at = "line " + std::to_string(i + 1) + ": ";
+        if (line.empty() || line[0] == '#') continue;
+        for (char c : line)
+            if ((unsigned char)c < 0x20 && c != '\t') {
+                error = at + "a control character";
+                return false;
+            }
+        if (!header) {
+            if (line != kManifestHeader) {
+                error = at + "expected \"" + std::string(kManifestHeader) + "\"";
+                return false;
+            }
+            header = true;
+            continue;
+        }
+        std::vector<std::string> f = split(line, '\t');
+        if (f.size() != 6 || f[0] != "program") {
+            error = at + "expected program<TAB>shader<TAB>pass<TAB>keywords<TAB>vertex file<TAB>fragment file";
+            return false;
+        }
+        CgProgram p;
+        p.game = true;
+        p.shader = f[1];
+        if (p.shader.empty() || p.shader.size() > 256 || p.shader.front() == ' ' || p.shader.back() == ' ') {
+            error = at + "bad shader name '" + p.shader + "'";
+            return false;
+        }
+        if (f[2].empty() || f[2].size() > 3 || !std::all_of(f[2].begin(), f[2].end(), [](char c) { return c >= '0' && c <= '9'; }) ||
+            (f[2].size() > 1 && f[2][0] == '0') || std::stoi(f[2]) > 255) {
+            error = at + "pass '" + f[2] + "' is not a number from 0 to 255";
+            return false;
+        }
+        p.pass = std::stoi(f[2]);
+        if (f[3] != "-") {
+            for (const std::string& k : split(f[3], ' ')) {
+                if (k.empty() || k.size() > 128 || !std::all_of(k.begin(), k.end(), word_char)) {
+                    error = at + "bad keyword list '" + f[3] + "' (names separated by one space, or -)";
+                    return false;
+                }
+                if (std::find(p.keywords.begin(), p.keywords.end(), k) != p.keywords.end()) {
+                    error = at + "keyword " + k + " given twice";
+                    return false;
+                }
+                p.keywords.push_back(k);
+            }
+        }
+        std::vector<std::string> sorted = p.keywords;
+        std::sort(sorted.begin(), sorted.end());
+        std::string id = p.shader + '\t' + std::to_string(p.pass);
+        for (const std::string& k : sorted) id += '\t' + k;
+        if (!seen.insert(id).second) {
+            error = at + "a second program for " + p.shader + " pass " + f[2] + " with the same keywords";
+            return false;
+        }
+        for (int s = 0; s < 2; s++) {
+            const std::string& name = f[4 + s];
+            std::string& dst = s == 0 ? p.vertex : p.fragment;
+            if (!plain_name(name)) {
+                error = at + "'" + name + "' is not a plain relative file name";
+                return false;
+            }
+            std::string bytes;
+            if (!read(ctx, name, bytes)) {
+                error = at + name + " can't be read (or is over " + std::to_string(kMaxSource >> 10) + " KiB)";
+                return false;
+            }
+            if (bytes.find('\0') != std::string::npos) {
+                error = at + name + " holds a NUL byte";
+                return false;
+            }
+            dst = normalized(bytes);
+            if (dst.find_first_not_of(" \t\n") == std::string::npos) {
+                error = at + name + " is empty";
+                return false;
+            }
+        }
+        if (out.size() >= kMaxPrograms) {
+            error = "more than " + std::to_string(kMaxPrograms) + " programs";
+            return false;
+        }
+        out.push_back(std::move(p));
+    }
+    if (!header) {
+        error = "no \"" + std::string(kManifestHeader) + "\" line";
+        return false;
+    }
+    result = std::move(out);
+    return true;
+}
+
+bool load_cg_programs(const std::string& manifest, std::string& error) {
+    std::string text;
+    if (!read_file(manifest, kMaxManifest, text)) {
+        error = manifest + " can't be read (or is over 1 MiB)";
+        return false;
+    }
+    Folder folder;
+    size_t slash = manifest.find_last_of("/\\");
+    if (slash != std::string::npos) folder.dir = manifest.substr(0, slash + 1);
+    else if (size_t colon = manifest.find(':'); colon != std::string::npos) folder.dir = manifest.substr(0, colon + 1);
+    std::vector<CgProgram> programs;
+    if (!parse_cg_programs(text, read_in_folder, &folder, programs, error)) {
+        error = manifest + ": " + error;
+        return false;
+    }
+    game_programs() = std::move(programs);
+    RLOG("shader", "%zu Cg programs of the game from %s", game_programs().size(), manifest.c_str());
+    return true;
 }
 
 std::vector<std::string> cg_defines(const ProgramKey& key, const gfx::ProgramLayout& layout) {
@@ -32,8 +245,8 @@ std::vector<std::string> cg_defines(const ProgramKey& key, const gfx::ProgramLay
 }
 
 bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32]) {
-    const CgPort* port = find_cg_port(key.shader, key.pass);
-    if (!port) return false;
+    const CgProgram* program = find_cg_program(key);
+    if (!program) return false;
     const bool vertex = key.stage == gfx::Stage::Vertex;
     Sha256 h;
     // Each field ends with a NUL, and numbers are written as text, so no two inputs share bytes.
@@ -41,7 +254,7 @@ bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, 
     field("radical-cg-program-1");
     field(vertex ? "sce_vp_psp2" : "sce_fp_psp2");
     field(kCgCompileOptions);
-    field(vertex ? port->vertex : port->fragment);
+    field(vertex ? program->vertex : program->fragment);
     const std::vector<std::string> defines = cg_defines(key, layout);
     field(std::to_string(defines.size()));
     for (const std::string& d : defines) field(d);
@@ -72,28 +285,30 @@ std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& k
 std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& key, const uint8_t*, size_t,
                                            const gfx::ProgramLayout& layout) {
     if (!dev) return nullptr;
-    const CgPort* port = find_cg_port(key.shader, key.pass);
-    if (!port) {
+    const CgProgram* program = find_cg_program(key);
+    if (!program) {
         static std::set<std::string> warned;
         if (warned.insert(key.shader).second)
-            RWARN("shader", "%s: no Cg port of pass %d for the Vita: it draws nothing", key.shader.c_str(), key.pass);
+            RWARN("shader", "%s: no Cg program of pass %d for the Vita (built-in or the game's): it draws nothing",
+                  key.shader.c_str(), key.pass);
         return nullptr;
     }
     const std::vector<std::string> defines = cg_defines(key, layout);
     const bool vertex = key.stage == gfx::Stage::Vertex;
     std::string list;
     for (const std::string& d : defines) list += (list.empty() ? "" : " ") + d;
+    const char* origin = program->game ? "the game's" : "built-in";
     // A cached program the device rejects is compiled again, once.
     for (int attempt = 0; attempt < 2; attempt++) {
         gfx::gxm::CompileResult r;
-        if (!gfx::gxm::compile(key.stage, vertex ? port->vertex : port->fragment, defines, r, attempt > 0)) {
-            RERROR("shader", "%s pass %d %s program: Cg to GXP failed: %s", key.shader.c_str(), key.pass,
-                   vertex ? "vertex" : "fragment", r.log.c_str());
+        if (!gfx::gxm::compile(key.stage, vertex ? program->vertex : program->fragment, defines, r, attempt > 0)) {
+            RERROR("shader", "%s pass %d %s program (%s): Cg to GXP failed: %s", key.shader.c_str(), key.pass,
+                   vertex ? "vertex" : "fragment", origin, r.log.c_str());
             return nullptr;
         }
-        RLOG("shader", "%s pass %d %s program: %zu bytes of GXP, %s in %.1f ms (defines: %s)", key.shader.c_str(), key.pass,
-             vertex ? "vertex" : "fragment", r.gxp.size(), r.from_cache ? "from the cache" : "compiled", r.seconds * 1000,
-             list.empty() ? "none" : list.c_str());
+        RLOG("shader", "%s pass %d %s program (%s): %zu bytes of GXP, %s in %.1f ms (defines: %s)", key.shader.c_str(),
+             key.pass, vertex ? "vertex" : "fragment", origin, r.gxp.size(), r.from_cache ? "from the cache" : "compiled",
+             r.seconds * 1000, list.empty() ? "none" : list.c_str());
         if (!r.log.empty()) RLOG("shader", "compiler: %s", r.log.c_str());
         if (auto p = dev->create_program(key.stage, r.gxp.data(), r.gxp.size(), &layout)) return p;
         if (!r.from_cache) return nullptr;

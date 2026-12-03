@@ -4,6 +4,8 @@
 #   cpp/                         generated C++ (il2cpp.exe or tools/dn2cpp-radical)
 #   il2cpp_data/Metadata/...     global-metadata.dat + Resources/ (required for RADICAL_AOT_BACKEND=il2cpp only)
 #   radical-game.txt             the host's configuration: title ID, name, data folder (hosts/vita/game_main.cpp)
+#   cg/                          optional: the game's Cg programs (cg-programs.txt and its files, docs/vita-shaders.md),
+#                                packed as app0:cg/
 #
 # Select backend via -DRADICAL_AOT_BACKEND=il2cpp (default, needs UNITY_IL2CPP) or
 # -DRADICAL_AOT_BACKEND=dn2cpp (MIT clean-room, needs DN2CPP_ROOT, zero Unity sources).
@@ -145,6 +147,15 @@ if(EXISTS "${_G}/il2cpp_data")
   foreach(f ${_DATA_FILES})
     list(APPEND _VPK_PACK_ARGS -a "${_G}/il2cpp_data/${f}=il2cpp_data/${f}")
     list(APPEND _VPK_RESOURCES "${_G}/il2cpp_data/${f}")
+  endforeach()
+endif()
+
+if(EXISTS "${_G}/cg")
+  # Every file: the package stage wrote only the manifest and what it names, and vita.py sends nothing else.
+  file(GLOB_RECURSE _CG_FILES RELATIVE "${_G}/cg" "${_G}/cg/*")
+  foreach(f ${_CG_FILES})
+    list(APPEND _VPK_PACK_ARGS -a "${_G}/cg/${f}=cg/${f}")
+    list(APPEND _VPK_RESOURCES "${_G}/cg/${f}")
   endforeach()
 endif()
 

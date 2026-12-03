@@ -1652,7 +1652,8 @@ def vita_config(p):
             f"title_id {v.title_id}\ntitle {v.title}\n"
             + (f"short_title {v.short_title}\n" if v.short_title else "")
             + f"data {v.data}\nplatform {v.platform}\n"
-            + (f"texture_pack {v.texture_pack}\n" if v.texture_pack else ""))
+            + (f"texture_pack {v.texture_pack}\n" if v.texture_pack else "")
+            + (f"cg_programs app0:cg/{packs.CG_MANIFEST}\n" if v.cg_programs else ""))
 
 
 def stage_package_vita(p, a, after):
@@ -1687,6 +1688,20 @@ def stage_package_vita(p, a, after):
     elif "il2cpp_data/Metadata/global-metadata.dat" not in copied:
         shutil.rmtree(dst)
         sys.exit("package: the il2cpp record lists no Data/Metadata/global-metadata.dat")
+    # The game's Cg programs (docs/vita-shaders.md): the manifest as cg/cg-programs.txt and the files it names beside
+    # it, which the VPK carries as app0:cg/. Read once each: what is recorded is what was written.
+    if p.pack.vita.cg_programs:
+        try:
+            cg_files = packs.cg_program_files(p.pack.vita.cg_programs)
+        except packs.PackError as e:
+            shutil.rmtree(dst)
+            sys.exit(f"package: {e}")
+        for name, src in [(packs.CG_MANIFEST, p.pack.vita.cg_programs)] + cg_files:
+            local = f"cg/{name}"
+            data = Path(src).read_bytes()
+            (dst / local).parent.mkdir(parents=True, exist_ok=True)
+            (dst / local).write_bytes(data)
+            copied[local] = hashlib.sha256(data).hexdigest()
     with open(dst / "radical-game.txt", "w", encoding="utf-8", newline="\n") as f:
         f.write(vita_config(p))
     cpp_digest = hashlib.sha256("".join(f"{k}\0{v}\n" for k, v in sorted(copied.items()) if k.startswith("cpp/"))
@@ -1694,6 +1709,8 @@ def stage_package_vita(p, a, after):
     recover = json.loads(record_file(p, "recover")[0].read_text(encoding="utf-8"))
     vita_info = {"title_id": p.pack.vita.title_id, "title": p.pack.vita.title, "data": p.pack.vita.data,
                  "platform": p.pack.vita.platform, "texture_pack": p.pack.vita.texture_pack}
+    if p.pack.vita.cg_programs:
+        vita_info["cg_programs"] = sorted(k[len("cg/"):] for k in copied if k.startswith("cg/"))
     if p.pack.vita.short_title:
         vita_info["short_title"] = p.pack.vita.short_title
     info = {

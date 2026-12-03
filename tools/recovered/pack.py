@@ -46,6 +46,15 @@ VITA_DIR = re.compile(r"^(ux0|uma0|imc0|grw0|ur0):[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-
 # system's folders and the other devices' roots as missing (0x80010002; docs/vita-il2cpp.md, "What a safe eboot can
 # open"). It can open ux0:data too, but that is where saves and run settings go, and on Vita3K each instance has its own.
 VITA_ROOT = "ux0:radical-data/"
+# A game's Cg programs for the Vita (docs/vita-shaders.md, "The manifest"): the manifest's first line, and the limits
+# runtime/render/program_source.cpp holds it to.
+CG_HEADER = "radical-cg-programs 1"
+CG_MANIFEST = "cg-programs.txt"  # its name in the package and the VPK (app0:cg/cg-programs.txt)
+CG_NAME = re.compile(r"^[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*$")
+CG_KEYWORD = re.compile(r"^[A-Za-z0-9_]{1,128}$")
+CG_MAX_MANIFEST = 1 << 20
+CG_MAX_SOURCE = 256 << 10
+CG_MAX_PROGRAMS = 4096
 DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{d}{i}" for d in ("COM", "LPT") for i in range(10)}
 UNSAFE = set('<>:"/\\|?*') | {chr(c) for c in range(32)}
 
@@ -74,7 +83,8 @@ class Assembly:
 
 
 class Vita:
-    def __init__(self, title_id, title, data, platform, texture_pack=None, gc_time_slice_ms=None, short_title=None):
+    def __init__(self, title_id, title, data, platform, texture_pack=None, gc_time_slice_ms=None, short_title=None,
+                 cg_programs=None, cg_files=()):
         self.title_id = title_id        # the VPK's title ID, four capital letters and five digits
         self.title = title              # the VPK's name (param.sfo TITLE, and default STITLE)
         self.short_title = short_title  # optional param.sfo STITLE (home-screen bubble label), or None
@@ -84,6 +94,10 @@ class Vita:
         # The GC the game shipped with: Unity's incremental time slice in ms, 0 for none (its GC stops the world), or
         # None for the vpk stage's default (tools/recovered/vita.py)
         self.gc_time_slice_ms = gc_time_slice_ms
+        # The game's Cg programs (docs/vita-shaders.md): the manifest in the pack (a Path), or None, and the files it
+        # names as [(name, Path)], each name relative to the manifest's folder, in the manifest's order, once each
+        self.cg_programs = cg_programs
+        self.cg_files = list(cg_files)
 
 
 class Pack:
@@ -273,6 +287,71 @@ def _mono_data_folder(managed_dir, where):
     if len(parts) < 2 or parts[-1].lower() != "managed" or not parts[-2].lower().endswith("_data"):
         raise PackError(f"{where}: {managed_dir} is not <name>_Data/Managed, where Unity's Mono players keep it")
     return Path(*parts[:-1])
+
+
+def cg_program_files(manifest, where="vita.cg_programs"):
+    """The files a Cg program manifest names, as [(name, Path)], checked as the engine reads them
+    (runtime/render/program_source.cpp parse_cg_programs): the header line, program lines of six tab-separated fields
+    (program, shader, pass 0-255, keywords or -, vertex file, fragment file), one program per shader, pass and keyword
+    set, and every file a plain relative name inside the manifest's folder, a regular file there, not empty, without
+    NUL bytes and at most 256 KiB. PackError otherwise."""
+    manifest = Path(manifest)
+    if not manifest.is_file():
+        raise PackError(f"{where}: {manifest} is not a file")
+    data = manifest.read_bytes()
+    if len(data) > CG_MAX_MANIFEST:
+        raise PackError(f"{where}: {manifest} is over 1 MiB")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise PackError(f"{where}: {manifest} is not UTF-8") from None
+    folder = manifest.parent.resolve()
+    files, seen, header, programs = {}, set(), False, 0
+    for n, line in enumerate(text.replace("\r\n", "\n").split("\n"), 1):
+        at = f"{where}: {manifest.name} line {n}"
+        if not line or line.startswith("#"):
+            continue
+        if any(ord(c) < 32 and c != "\t" for c in line):
+            raise PackError(f"{at}: a control character")
+        if not header:
+            if line != CG_HEADER:
+                raise PackError(f"{at}: expected {CG_HEADER!r}")
+            header = True
+            continue
+        f = line.split("\t")
+        if len(f) != 6 or f[0] != "program":
+            raise PackError(f"{at}: expected program<TAB>shader<TAB>pass<TAB>keywords<TAB>vertex file<TAB>fragment file")
+        shader, pass_, kws = f[1], f[2], f[3]
+        if not shader or len(shader) > 256 or shader != shader.strip(" "):
+            raise PackError(f"{at}: bad shader name {shader!r}")
+        if not re.fullmatch(r"0|[1-9][0-9]{0,2}", pass_) or int(pass_) > 255:
+            raise PackError(f"{at}: pass {pass_!r} is not a number from 0 to 255")
+        keywords = [] if kws == "-" else kws.split(" ")
+        if not all(CG_KEYWORD.fullmatch(k) for k in keywords) or len(set(keywords)) != len(keywords):
+            raise PackError(f"{at}: bad keyword list {kws!r} (names separated by one space, each once, or -)")
+        key = (shader, int(pass_), tuple(sorted(keywords)))
+        if key in seen:
+            raise PackError(f"{at}: a second program for {shader} pass {pass_} with the same keywords")
+        seen.add(key)
+        for name in f[4:]:
+            if (not CG_NAME.fullmatch(name) or len(name) > 200 or any(x in (".", "..") for x in name.split("/"))
+                    or name == CG_MANIFEST):
+                raise PackError(f"{at}: {name!r} is not a plain relative file name (or is {CG_MANIFEST})")
+            if name in files:
+                continue
+            path = (folder / name).resolve()
+            if folder not in path.parents or not path.is_file():
+                raise PackError(f"{at}: {name} is not a file inside {folder}")
+            src = path.read_bytes()
+            if len(src) > CG_MAX_SOURCE or b"\0" in src or not src.strip(b" \t\r\n"):
+                raise PackError(f"{at}: {name} is empty, holds a NUL byte or is over 256 KiB")
+            files[name] = path
+        programs += 1
+        if programs > CG_MAX_PROGRAMS:
+            raise PackError(f"{where}: more than {CG_MAX_PROGRAMS} programs")
+    if not header:
+        raise PackError(f"{where}: {manifest.name} has no {CG_HEADER!r} line")
+    return list(files.items())
 
 
 def content_digest(pack):
@@ -476,7 +555,7 @@ def load(path, env=None):
                                 f"(missing {', '.join(missing_pins)})")
     if "vita" in data:
         v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"],
-                  ["short_title", "texture_pack", "gc_time_slice_ms"])
+                  ["short_title", "texture_pack", "gc_time_slice_ms", "cg_programs"])
         tid, title, where = _str(v, "title_id", "vita"), _str(v, "title", "vita"), _str(v, "data", "vita")
         plat = _str(v, "platform", "vita")
         if plat not in VITA_PLATFORMS:
@@ -507,7 +586,11 @@ def load(path, env=None):
         if gc is not None and (isinstance(gc, bool) or not isinstance(gc, int) or not 0 <= gc <= 100):
             raise PackError(f"vita.gc_time_slice_ms: {gc!r} is not a whole number of ms from 0 (the GC stops the world) "
                             "to 100")
-        pack.vita = Vita(tid, title, where, plat, tp, gc, short_title=short_title)
+        cg, cg_files = None, []
+        if "cg_programs" in v:
+            cg = _path(pack, _str(v, "cg_programs", "vita"), env, "vita.cg_programs")
+            cg_files = cg_program_files(cg)
+        pack.vita = Vita(tid, title, where, plat, tp, gc, short_title=short_title, cg_programs=cg, cg_files=cg_files)
     if any(a.passes for a in pack.assemblies) and not pack.pass_sources:
         raise PackError("an assembly names passes, but pass_sources lists no file")
     pack.digest = content_digest(pack)
@@ -536,6 +619,7 @@ def main():
               + (f" (short \"{p.vita.short_title}\")" if p.vita.short_title else "")
               + f", data {p.vita.data}, Application.platform {p.vita.platform}"
               + (f", texture pack {p.vita.texture_pack}" if p.vita.texture_pack else "")
+              + (f", {len(p.vita.cg_files)} Cg files from {p.vita.cg_programs}" if p.vita.cg_programs else "")
               + (f", GC time slice {p.vita.gc_time_slice_ms} ms" if p.vita.gc_time_slice_ms is not None else ""))
     for a in p.assemblies:
         extra = f"replaced by {len(a.replacement.sources)} files" if a.replacement else ""
