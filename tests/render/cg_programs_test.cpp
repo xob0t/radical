@@ -138,7 +138,8 @@ int main() {
             {"cg-programs.txt", kHeader + "program\tHidden/BlitCopy\t0\t-\ta.vert.cg\tblit.frag.cg\n"
                                           "program\tGame/S\t0\t-\ta.vert.cg\ta.frag.cg\n"
                                           "program\tGame/S\t0\tFAST\ta.vert.cg\tb.frag.cg\n"
-                                          "program\tGame/S\t0\tFAST HQ\ta.vert.cg\tblit.frag.cg\n"},
+                                          "program\tGame/S\t0\tFAST HQ\ta.vert.cg\tblit.frag.cg\n"
+                                          "program\tGame/S\t0\tHQ WAVE\ta.vert.cg\tb.frag.cg\n"},
             {"a.vert.cg", g_files["a.vert.cg"]},
             {"a.frag.cg", g_files["a.frag.cg"]},
             {"b.frag.cg", g_files["sub/b.frag.cg"]},
@@ -151,7 +152,7 @@ int main() {
             }
         }
         why.clear();
-        expect(load_cg_programs(dir + "/cg-programs.txt", why) && game_cg_programs().size() == 4,
+        expect(load_cg_programs(dir + "/cg-programs.txt", why) && game_cg_programs().size() == 5,
                "load_cg_programs reads the manifest and its folder's files: " + why);
         const CgProgram* g = find_cg_program("Hidden/BlitCopy", 0, {});
         expect(g && g->game && g->fragment == g_files["blit.frag.cg"], "the game's program wins over the built-in one");
@@ -170,6 +171,14 @@ int main() {
         expect(pair && pair == s1, "vertex {} + fragment {FAST}: both run the FAST program");
         expect(find_cg_pair_program("Game/S", 0, {"HQ"}, {"FAST"}) == s2, "vertex {HQ} + fragment {FAST}: FAST HQ");
         expect(find_cg_pair_program("Game/S", 0, {}, {}) == s0, "no keywords: the general program");
+        // A vertex-only and a fragment-only keyword: each stage alone falls back to the general program, the two
+        // together have their own.
+        const CgProgram* hq_wave = find_cg_program("Game/S", 0, {"HQ", "WAVE"});
+        const CgProgram* wave = find_cg_program("Game/S", 0, {"WAVE"});
+        expect(hq_wave && hq_wave->keywords.size() == 2 && s3 == s0 && wave == s0, "HQ WAVE: only for both together");
+        expect(pick_cg_pair_program(s3, wave, "Game/S", 0, {"HQ"}, {"WAVE"}) == hq_wave,
+               "vertex {HQ} + fragment {WAVE}, both own the general program: both run HQ WAVE");
+        expect(pick_cg_pair_program(s1, s1, "Game/S", 0, {"FAST"}, {"FAST"}) == s1, "same keywords: their own program");
         {
             gfx::ProgramLayout none;
             ProgramKey vkey{"Game/S", 0, gfx::Stage::Vertex, {}};
@@ -192,7 +201,7 @@ int main() {
         }
         why.clear();
         expect(!load_cg_programs(dir + "/bad.txt", why) && why.find("missing.cg") != std::string::npos &&
-                   game_cg_programs().size() == 4,
+                   game_cg_programs().size() == 5,
                "a manifest that fails leaves the loaded programs: " + why);
         expect(!load_cg_programs(dir + "/none.txt", why), "a missing manifest fails");
         clear_game_cg_programs();

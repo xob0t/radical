@@ -116,6 +116,13 @@ const CgProgram* find_cg_pair_program(const std::string& shader, int pass, const
     return find_cg_program(shader, pass, keywords);
 }
 
+const CgProgram* pick_cg_pair_program(const CgProgram* vertex_own, const CgProgram* fragment_own,
+                                      const std::string& shader, int pass, const std::vector<std::string>& vertex_keywords,
+                                      const std::vector<std::string>& fragment_keywords) {
+    if (vertex_own == fragment_own && vertex_keywords == fragment_keywords) return vertex_own;
+    return find_cg_pair_program(shader, pass, vertex_keywords, fragment_keywords);
+}
+
 const std::vector<CgProgram>& game_cg_programs() { return game_programs(); }
 
 void clear_game_cg_programs() { game_programs().clear(); }

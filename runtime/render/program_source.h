@@ -53,6 +53,12 @@ inline const CgProgram* find_cg_program(const ProgramKey& key) { return find_cg_
 // each stage's own program can be another, and two programs' stages needn't agree on what passes between them.
 const CgProgram* find_cg_pair_program(const std::string& shader, int pass, const std::vector<std::string>& vertex_keywords,
                                       const std::vector<std::string>& fragment_keywords);
+// The program a pair runs, given each stage's own: theirs when both stages have the same keywords (so the same
+// program), else find_cg_pair_program's. Same own programs don't settle it: a vertex-only and a fragment-only keyword
+// can each fall back to the general program while a program for both exists.
+const CgProgram* pick_cg_pair_program(const CgProgram* vertex_own, const CgProgram* fragment_own,
+                                      const std::string& shader, int pass, const std::vector<std::string>& vertex_keywords,
+                                      const std::vector<std::string>& fragment_keywords);
 
 // Radical's programs for Unity's built-in shaders (render/builtin_cg.cpp).
 const std::vector<CgProgram>& builtin_cg_programs();

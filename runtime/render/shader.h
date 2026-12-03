@@ -83,6 +83,8 @@ struct ProgramVariant {
         bool has_cg = false;
     };
     mutable std::map<const CgProgram*, CgAlternate> cg_alternates;
+    // On a vertex variant: the Cg program it runs with each fragment variant of the same pass (pair_programs).
+    mutable std::map<const ProgramVariant*, const CgProgram*> cg_pairs;
 };
 
 // The device programs, and the digests of the Cg programs GXM runs, of a vertex and a fragment variant of one pass

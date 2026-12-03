@@ -572,15 +572,19 @@ const ProgramVariant::CgAlternate& cg_alternate(const ProgramVariant& v, const C
 PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
     PairPrograms out;
     const CgProgram* program = vs.cg;
-    if (vs.cg != ps.cg) {
-        program = find_cg_pair_program(vs.key.shader, vs.key.pass, vs.key.keywords, ps.key.keywords);
-        static std::set<std::pair<const ProgramVariant*, const ProgramVariant*>> said;
-        if (said.insert({&vs, &ps}).second) {
+    if (vs.cg != ps.cg || vs.key.keywords != ps.key.keywords) {  // pick_cg_pair_program, cached per pair
+        auto cached = vs.cg_pairs.find(&ps);
+        const bool first = cached == vs.cg_pairs.end();
+        if (first)
+            cached = vs.cg_pairs.emplace(&ps, pick_cg_pair_program(vs.cg, ps.cg, vs.key.shader, vs.key.pass,
+                                                                    vs.key.keywords, ps.key.keywords)).first;
+        program = cached->second;
+        if (first && (program != vs.cg || program != ps.cg)) {
             std::string kw;
             for (const std::string& k : program ? program->keywords : std::vector<std::string>())
                 kw += (kw.empty() ? "" : " ") + k;
-            RLOG("shader", "%s pass %d: the vertex and fragment variants' own Cg programs differ; both stages run the "
-                 "one for their keywords together (%s)", vs.key.shader.c_str(), vs.key.pass,
+            RLOG("shader", "%s pass %d: the vertex and fragment variants' keywords differ; both stages run the Cg program "
+                 "for their keywords together (%s)", vs.key.shader.c_str(), vs.key.pass,
                  program ? (kw.empty() ? "for any keywords" : kw.c_str()) : "none");
         }
     }
