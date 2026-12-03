@@ -354,6 +354,24 @@ def cg_program_files(manifest, where="vita.cg_programs"):
     return list(files.items())
 
 
+def cg_digest(entries):
+    """The fingerprint of a game's Cg programs as a package and a VPK carry them under cg/: SHA-256 over each (name,
+    bytes), the manifest as cg-programs.txt, in name order. The package stage records it, and the vpk stage and the web
+    exporter compare it with the pack's files as they are now (cg_programs_digest), so editing or adding a Cg file
+    makes them refuse a package made before, without touching the pack's digest (and the recovered IL with it)."""
+    h = hashlib.sha256()
+    for name, data in sorted(entries):
+        h.update(f"{name}\0{len(data)}\0".encode("utf-8"))
+        h.update(data)
+    return h.hexdigest()
+
+
+def cg_programs_digest(manifest, where="vita.cg_programs"):
+    """cg_digest of the manifest at `manifest` and the files it names, as they are now (PackError if it's invalid)."""
+    files = cg_program_files(manifest, where)
+    return cg_digest([(CG_MANIFEST, Path(manifest).read_bytes())] + [(n, Path(f).read_bytes()) for n, f in files])
+
+
 def content_digest(pack):
     """SHA-256 over the manifest's bytes and, in order, each file it lists with what it is: the pack's identity for
     the build's provenance records (build.py). Moving the pack or its toolchain doesn't change it; editing a rule,

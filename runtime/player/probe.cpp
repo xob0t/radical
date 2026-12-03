@@ -1457,6 +1457,7 @@ void probe_programs() {
                     for (uint16_t k : vs.keywords)
                         if (k < sd.keyword_names.size()) kws.push_back(sd.keyword_names[k]);
                     const render::CgProgram* cg = render::find_cg_program(n, int(pi), kws);
+                    const render::PairPrograms pair = render::pair_programs(vs, ps);
                     std::vector<std::string> constants;
                     for (const render::ProgramVariant* v : {&vs, &ps})
                         for (const render::CBLayout& cb : v->cbs)
@@ -1470,7 +1471,7 @@ void probe_programs() {
                     // The Cg digests: the programs GXM runs instead (empty for a pass with no Cg program).
                     std::fprintf(out, "%s\t%zu\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", n.c_str(), pi, kw.c_str(),
                                  hex(vs.sha256, 32).c_str(), hex(ps.sha256, 32).c_str(),
-                                 vs.has_cg ? hex(vs.cg_sha256, 32).c_str() : "", ps.has_cg ? hex(ps.cg_sha256, 32).c_str() : "",
+                                 pair.vs_cg ? hex(pair.vs_cg, 32).c_str() : "", pair.ps_cg ? hex(pair.ps_cg, 32).c_str() : "",
                                  cg ? (cg->game ? "game" : "built-in") : "", cnames.c_str(), tnames.c_str());
                     lines++;
                 }

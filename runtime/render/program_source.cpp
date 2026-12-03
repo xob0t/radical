@@ -108,6 +108,14 @@ const CgProgram* find_cg_program(const std::string& shader, int pass, const std:
     return best_of(builtin_cg_programs(), shader, pass, keywords);
 }
 
+const CgProgram* find_cg_pair_program(const std::string& shader, int pass, const std::vector<std::string>& vertex_keywords,
+                                      const std::vector<std::string>& fragment_keywords) {
+    std::vector<std::string> keywords = vertex_keywords;
+    for (const std::string& k : fragment_keywords)
+        if (std::find(keywords.begin(), keywords.end(), k) == keywords.end()) keywords.push_back(k);
+    return find_cg_program(shader, pass, keywords);
+}
+
 const std::vector<CgProgram>& game_cg_programs() { return game_programs(); }
 
 void clear_game_cg_programs() { game_programs().clear(); }
@@ -244,9 +252,7 @@ std::vector<std::string> cg_defines(const ProgramKey& key, const gfx::ProgramLay
     return defines;
 }
 
-bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32]) {
-    const CgProgram* program = find_cg_program(key);
-    if (!program) return false;
+void cg_program_digest(const CgProgram& program, const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32]) {
     const bool vertex = key.stage == gfx::Stage::Vertex;
     Sha256 h;
     // Each field ends with a NUL, and numbers are written as text, so no two inputs share bytes.
@@ -254,7 +260,7 @@ bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, 
     field("radical-cg-program-1");
     field(vertex ? "sce_vp_psp2" : "sce_fp_psp2");
     field(kCgCompileOptions);
-    field(vertex ? program->vertex : program->fragment);
+    field(vertex ? program.vertex : program.fragment);
     const std::vector<std::string> defines = cg_defines(key, layout);
     field(std::to_string(defines.size()));
     for (const std::string& d : defines) field(d);
@@ -269,6 +275,12 @@ bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, 
         field(std::to_string(t.slot) + " " + std::to_string(t.sampler_slot));
     }
     h.finish(out);
+}
+
+bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32]) {
+    const CgProgram* program = find_cg_program(key);
+    if (!program) return false;
+    cg_program_digest(*program, key, layout, out);
     return true;
 }
 
@@ -276,11 +288,45 @@ bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, 
 
 std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& key, const uint8_t* dxbc, size_t dxbc_size,
                                            const gfx::ProgramLayout& layout) {
-    (void)key;
     return dev ? dev->create_program(key.stage, dxbc, dxbc_size, &layout) : nullptr;
 }
 
+std::unique_ptr<gfx::Program> make_cg_program(gfx::Device*, const CgProgram&, const ProgramKey&, const gfx::ProgramLayout&) {
+    return nullptr;
+}
+
 #else
+
+std::unique_ptr<gfx::Program> make_cg_program(gfx::Device* dev, const CgProgram& program, const ProgramKey& key,
+                                              const gfx::ProgramLayout& layout) {
+    if (!dev) return nullptr;
+    const std::vector<std::string> defines = cg_defines(key, layout);
+    const bool vertex = key.stage == gfx::Stage::Vertex;
+    std::string list;
+    for (const std::string& d : defines) list += (list.empty() ? "" : " ") + d;
+    std::string origin = program.game ? "the game's" : "built-in";
+    if (!program.keywords.empty()) {
+        origin += ", for";
+        for (const std::string& k : program.keywords) origin += " " + k;
+    }
+    // A cached program the device rejects is compiled again, once.
+    for (int attempt = 0; attempt < 2; attempt++) {
+        gfx::gxm::CompileResult r;
+        if (!gfx::gxm::compile(key.stage, vertex ? program.vertex : program.fragment, defines, r, attempt > 0)) {
+            RERROR("shader", "%s pass %d %s program (%s): Cg to GXP failed: %s", key.shader.c_str(), key.pass,
+                   vertex ? "vertex" : "fragment", origin.c_str(), r.log.c_str());
+            return nullptr;
+        }
+        RLOG("shader", "%s pass %d %s program (%s): %zu bytes of GXP, %s in %.1f ms (defines: %s)", key.shader.c_str(),
+             key.pass, vertex ? "vertex" : "fragment", origin.c_str(), r.gxp.size(),
+             r.from_cache ? "from the cache" : "compiled", r.seconds * 1000, list.empty() ? "none" : list.c_str());
+        if (!r.log.empty()) RLOG("shader", "compiler: %s", r.log.c_str());
+        if (auto p = dev->create_program(key.stage, r.gxp.data(), r.gxp.size(), &layout)) return p;
+        if (!r.from_cache) return nullptr;
+        RWARN("shader", "%s pass %d: the device rejected the cached program; compiling it again", key.shader.c_str(), key.pass);
+    }
+    return nullptr;
+}
 
 std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& key, const uint8_t*, size_t,
                                            const gfx::ProgramLayout& layout) {
@@ -293,28 +339,7 @@ std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& k
                   key.shader.c_str(), key.pass);
         return nullptr;
     }
-    const std::vector<std::string> defines = cg_defines(key, layout);
-    const bool vertex = key.stage == gfx::Stage::Vertex;
-    std::string list;
-    for (const std::string& d : defines) list += (list.empty() ? "" : " ") + d;
-    const char* origin = program->game ? "the game's" : "built-in";
-    // A cached program the device rejects is compiled again, once.
-    for (int attempt = 0; attempt < 2; attempt++) {
-        gfx::gxm::CompileResult r;
-        if (!gfx::gxm::compile(key.stage, vertex ? program->vertex : program->fragment, defines, r, attempt > 0)) {
-            RERROR("shader", "%s pass %d %s program (%s): Cg to GXP failed: %s", key.shader.c_str(), key.pass,
-                   vertex ? "vertex" : "fragment", origin, r.log.c_str());
-            return nullptr;
-        }
-        RLOG("shader", "%s pass %d %s program (%s): %zu bytes of GXP, %s in %.1f ms (defines: %s)", key.shader.c_str(),
-             key.pass, vertex ? "vertex" : "fragment", origin, r.gxp.size(), r.from_cache ? "from the cache" : "compiled",
-             r.seconds * 1000, list.empty() ? "none" : list.c_str());
-        if (!r.log.empty()) RLOG("shader", "compiler: %s", r.log.c_str());
-        if (auto p = dev->create_program(key.stage, r.gxp.data(), r.gxp.size(), &layout)) return p;
-        if (!r.from_cache) return nullptr;
-        RWARN("shader", "%s pass %d: the device rejected the cached program; compiling it again", key.shader.c_str(), key.pass);
-    }
-    return nullptr;
+    return make_cg_program(dev, *program, key, layout);
 }
 
 #endif

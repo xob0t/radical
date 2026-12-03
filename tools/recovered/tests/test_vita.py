@@ -200,6 +200,56 @@ class VitaPackage(Chain):
         with self.assertRaisesRegex(vita.Failed, "not the file the package stage wrote"):
             vita.package_files(pkg)
 
+    def test_cg_edit_refuses_the_package(self):
+        """A .cg file edited (or added to the manifest) after the package stage: the vpk stage's chain check refuses the
+        package, though the pack's digest (and the recovered IL) didn't change; the package stage again fixes it."""
+        pd = self.p.pack.dir
+        (pd / "cg").mkdir()
+        (pd / "cg" / "cg-programs.txt").write_text(
+            "radical-cg-programs 1\nprogram\tGame/A\t0\t-\ta.vert.cg\ta.frag.cg\n", encoding="utf-8")
+        (pd / "cg" / "a.vert.cg").write_bytes(b"void main() {}\n")
+        (pd / "cg" / "a.frag.cg").write_bytes(b"float4 main() : COLOR { return 1; }\n")
+        manifest = json.loads((pd / "game-pack.json").read_text(encoding="utf-8"))
+        manifest["vita"]["cg_programs"] = "cg/cg-programs.txt"
+        (pd / "game-pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.p = build.Paths(self.a, packs.load(pd))
+        self.chain()
+        build.stage_package(self.p, self.a)
+        rec = json.loads(build.record_file(self.p, "package")[0].read_text(encoding="utf-8"))
+        self.assertEqual(rec["cg_programs"], packs.cg_programs_digest(pd / "cg" / "cg-programs.txt"))
+        build.check_chain(self.p, self.a, "vpk")
+        digest = self.p.pack.digest
+        (pd / "cg" / "a.frag.cg").write_bytes(b"float4 main() : COLOR { return 0.5; }\n")
+        self.assertEqual(packs.load(pd).digest, digest)  # the recovered IL stays valid
+        with self.assertRaises(SystemExit) as e:
+            build.check_chain(self.p, self.a, "vpk")
+        self.assertIn("other Cg programs", str(e.exception))
+        build.stage_package(self.p, self.a)
+        build.check_chain(self.p, self.a, "vpk")
+        # A file added to the manifest.
+        (pd / "cg" / "b.frag.cg").write_bytes(b"float4 main() : COLOR { return 0; }\n")
+        with open(pd / "cg" / "cg-programs.txt", "a", encoding="utf-8") as f:
+            f.write("program\tGame/A\t0\tFOAM\ta.vert.cg\tb.frag.cg\n")
+        with self.assertRaises(SystemExit) as e:
+            build.check_chain(self.p, self.a, "vpk")
+        self.assertIn("other Cg programs", str(e.exception))
+
+    def test_cg_programs_added_to_the_pack_refuse_the_package(self):
+        """A package made with no Cg programs, then the pack names some: refused too."""
+        self.chain()
+        build.stage_package(self.p, self.a)
+        self.assertIsNone(json.loads(build.record_file(self.p, "package")[0].read_text(encoding="utf-8"))["cg_programs"])
+        build.check_chain(self.p, self.a, "vpk")
+        pd = self.p.pack.dir
+        (pd / "cg").mkdir()
+        (pd / "cg" / "cg-programs.txt").write_text(
+            "radical-cg-programs 1\nprogram\tGame/A\t0\t-\ta.vert.cg\ta.vert.cg\n", encoding="utf-8")
+        (pd / "cg" / "a.vert.cg").write_bytes(b"void main() {}\n")
+        self.p.pack.vita.cg_programs = (pd / "cg" / "cg-programs.txt").resolve()
+        with self.assertRaises(SystemExit) as e:
+            build.check_chain(self.p, self.a, "vpk")
+        self.assertIn("other Cg programs", str(e.exception))
+
     def test_unrecorded_file_refused(self):
         self.chain()
         build.stage_package(self.p, self.a)

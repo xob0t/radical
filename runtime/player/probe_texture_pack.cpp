@@ -199,10 +199,12 @@ std::vector<ProgramPair> program_pairs(const char* shader) {
     const std::vector<uint8_t> none(32, 0);
     for (const ProgramVariant& vs : pass.vs.variants)
         for (const ProgramVariant& ps : pass.ps.variants)
-            if (vs.keywords == ps.keywords)
+            if (vs.keywords == ps.keywords) {
+                const PairPrograms pair = pair_programs(vs, ps);
                 out.push_back({std::vector<uint8_t>(vs.sha256, vs.sha256 + 32), std::vector<uint8_t>(ps.sha256, ps.sha256 + 32),
-                               vs.has_cg ? std::vector<uint8_t>(vs.cg_sha256, vs.cg_sha256 + 32) : none,
-                               ps.has_cg ? std::vector<uint8_t>(ps.cg_sha256, ps.cg_sha256 + 32) : none});
+                               pair.vs_cg ? std::vector<uint8_t>(pair.vs_cg, pair.vs_cg + 32) : none,
+                               pair.ps_cg ? std::vector<uint8_t>(pair.ps_cg, pair.ps_cg + 32) : none});
+            }
     return out;
 }
 
@@ -213,7 +215,9 @@ bool drawable_here(const char* shader) {
     const ShaderPass& pass = sh->data->active()->passes[0];
     const ProgramVariant* vs = select_variant(*sh->data, pass.vs, {});
     const ProgramVariant* ps = select_variant(*sh->data, pass.ps, {});
-    return vs && ps && vs->program && ps->program;
+    if (!vs || !ps) return false;
+    const PairPrograms pair = pair_programs(*vs, *ps);
+    return pair.vs && pair.ps;
 }
 
 enum class PackKind { Good, Damaged, Undeclared, OtherCg };

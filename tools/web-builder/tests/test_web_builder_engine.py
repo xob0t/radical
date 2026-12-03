@@ -113,6 +113,7 @@ class WebBuilderEngineTests(unittest.TestCase):
             'backend': backend,
             'pack': {'name': loaded.name, 'digest': loaded.digest},
             'outputs': {'build-info.json': _sha(bi_bytes)},
+            'cg_programs': pack_mod.cg_programs_digest(loaded.vita.cg_programs) if cg else None,
         }
         pkg_rec_bytes = json.dumps(pkg_rec).encode('utf-8')
         (pkg_dir / 'provenance.json').write_bytes(pkg_rec_bytes)
@@ -247,6 +248,33 @@ class WebBuilderEngineTests(unittest.TestCase):
                 require_current_radical=False,
             )
         self.assertIn('cg/cg-programs.txt', str(ctx.exception))
+
+    def test_export_web_base_refuses_stale_cg(self):
+        """A .cg file edited after the package stage: the package's fingerprint and the VPK's cg/ are stale."""
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(cg=True)
+        (pack_dir / 'cg' / 'a.frag.cg').write_bytes(b'float4 main() : COLOR { return 0.5; }\n')
+        with self.assertRaises(export_base.ExportError) as ctx:
+            export_base.export_web_base(
+                pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',), self.tmp / 'out-stale',
+                require_current_radical=False,
+            )
+        self.assertIn('other Cg programs', str(ctx.exception))
+
+    def test_export_web_base_refuses_vpk_with_other_cg(self):
+        """The package's fingerprint is current, but the VPK's cg/ is another (a VPK not built from that package)."""
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(cg=True)
+        rec_path = vpk_path.parent / 'provenance.json'
+        with zipfile.ZipFile(vpk_path, 'a') as zf:
+            zf.writestr('cg/extra.cg', b'float4 main() : COLOR { return 0; }\n')
+        rec = json.loads(rec_path.read_text(encoding='utf-8'))
+        rec['outputs']['radical_vita_game.vpk'] = _sha(vpk_path.read_bytes())
+        rec_path.write_text(json.dumps(rec), encoding='utf-8')
+        with self.assertRaises(export_base.ExportError) as ctx:
+            export_base.export_web_base(
+                pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',), self.tmp / 'out-other',
+                require_current_radical=False,
+            )
+        self.assertIn("cg/ is not the pack's Cg programs", str(ctx.exception))
 
     def test_export_web_base_rejects_mismatched_sfo_title_id(self):
         pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(

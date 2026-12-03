@@ -48,6 +48,11 @@ struct CgProgram {
 // neither has one.
 const CgProgram* find_cg_program(const std::string& shader, int pass, const std::vector<std::string>& keywords);
 inline const CgProgram* find_cg_program(const ProgramKey& key) { return find_cg_program(key.shader, key.pass, key.keywords); }
+// The one program a vertex and a fragment variant drawn together both run: the program for the keywords of both. Each
+// stage's variant can lack keywords the other has (Unity strips a keyword from the stage that doesn't use it), so
+// each stage's own program can be another, and two programs' stages needn't agree on what passes between them.
+const CgProgram* find_cg_pair_program(const std::string& shader, int pass, const std::vector<std::string>& vertex_keywords,
+                                      const std::vector<std::string>& fragment_keywords);
 
 // Radical's programs for Unity's built-in shaders (render/builtin_cg.cpp).
 const std::vector<CgProgram>& builtin_cg_programs();
@@ -80,5 +85,12 @@ extern const char* const kCgCompileOptions;
 // game's) is not part of it. A texture pack's pass declaration names it for GXM (render/texture_pack_manifest.h). False
 // if the shader pass has no program.
 bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32]);
+// The same for a given program's stage `key.stage`, compiled with the defines of `key` and `layout`.
+void cg_program_digest(const CgProgram& program, const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32]);
+
+// Compiles a given program's stage `key.stage` for the device, with the defines of `key` and `layout` (the Vita; null
+// on a device that doesn't run Cg, or if it fails, which the log says).
+std::unique_ptr<gfx::Program> make_cg_program(gfx::Device* dev, const CgProgram& program, const ProgramKey& key,
+                                              const gfx::ProgramLayout& layout);
 
 }  // namespace radical::render

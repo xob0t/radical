@@ -320,6 +320,19 @@ def verify_vpk_provenance(vpk_path, game_pack, build_name, radical_root=REPO, re
     pkg_pack = pkg_rec.get('pack') or {}
     if pkg_pack.get('name') != game_pack.name or pkg_pack.get('digest') != game_pack.digest:
         raise ExportError(f'{pkg_rec_path}: pack mismatch with {game_pack.name!r}')
+    # The game's Cg programs aren't in the pack's digest: the package's fingerprint of them must be the pack's files'
+    # as they are now (pack.py cg_digest), and so must the VPK's cg/ (checked below).
+    want_cg = None
+    if game_pack.vita.cg_programs:
+        try:
+            want_cg = pack_mod.cg_programs_digest(game_pack.vita.cg_programs)
+        except pack_mod.PackError as exc:
+            raise ExportError(str(exc)) from None
+    if pkg_rec.get('cg_programs') != want_cg:
+        raise ExportError(
+            f'{pkg_rec_path}: made with other Cg programs than {game_pack.vita.cg_programs or "none"} '
+            '(a .cg file or the manifest changed since); run the package and vpk stages again'
+        )
 
     # Verify build-info.json recorded by the package stage
     bi_path = pkg_dir / 'build-info.json'
@@ -367,6 +380,10 @@ def verify_vpk_provenance(vpk_path, game_pack, build_name, radical_root=REPO, re
             if game_pack.vita.cg_programs and f'cg/{pack_mod.CG_MANIFEST}' not in names:
                 raise ExportError(f'{vpk}: the pack names Cg programs, but the VPK has no cg/{pack_mod.CG_MANIFEST}; '
                                   'run the package and vpk stages again')
+            vpk_cg = [(n[len('cg/'):], zf.read(n)) for n in sorted(names) if n.startswith('cg/') and not n.endswith('/')]
+            if (pack_mod.cg_digest(vpk_cg) if vpk_cg else None) != want_cg:
+                raise ExportError(f"{vpk}: its cg/ is not the pack's Cg programs as they are now; run the package and "
+                                  'vpk stages again')
             sfo_tid = read_sfo_title_id(zf.read('sce_sys/param.sfo'))
     except zipfile.BadZipFile as exc:
         raise ExportError(f'{vpk}: not a valid VPK zip ({exc})') from None

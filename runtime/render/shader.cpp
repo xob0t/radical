@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <set>
 #include <strings.h>
 
 #include "core/log.h"
@@ -406,8 +407,12 @@ void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, 
             for (uint16_t k : pv.keywords)
                 if (k < keyword_names.size()) key.keywords.push_back(keyword_names[k]);
             const gfx::ProgramLayout layout = layout_of(pv);
-            pv.has_cg = cg_program_digest(key, layout, pv.cg_sha256);
+            pv.cg = find_cg_program(key);
+            pv.has_cg = pv.cg != nullptr;
+            if (pv.cg) cg_program_digest(*pv.cg, key, layout, pv.cg_sha256);
             if (dev) pv.program = make_program(dev, key, dxbc, dxbc_size, layout);
+            pv.key = key;
+            pv.layout = layout;
             if (stage == gfx::Stage::Vertex && pv.program) {
                 static const int32_t o2w = property_id("unity_ObjectToWorld");
                 // The batcher's check reads the game's own program, whatever the device runs.
@@ -541,6 +546,58 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
          "program(s) transform the position only by unity_ObjectToWorld", data->name.c_str(), data->subshaders.size(),
          passes, variants, data->render_queue, data->ok ? "" : " (nothing drawable)", canonical, vertex);
     return data;
+}
+
+namespace {
+
+// A variant's stage of `program`, made once and kept with the variant.
+const ProgramVariant::CgAlternate& cg_alternate(const ProgramVariant& v, const CgProgram* program) {
+    auto it = v.cg_alternates.find(program);
+    if (it != v.cg_alternates.end()) return it->second;
+    ProgramVariant::CgAlternate a;
+    if (program) {
+        a.has_cg = true;
+        cg_program_digest(*program, v.key, v.layout, a.cg_sha256);
+#ifdef __vita__
+        a.program = make_cg_program(device(), *program, v.key, v.layout);
+#else
+        a.program = v.program;  // the device runs the game's DXBC; only the digest names the Cg program
+#endif
+    }
+    return v.cg_alternates.emplace(program, std::move(a)).first->second;
+}
+
+}  // namespace
+
+PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
+    PairPrograms out;
+    const CgProgram* program = vs.cg;
+    if (vs.cg != ps.cg) {
+        program = find_cg_pair_program(vs.key.shader, vs.key.pass, vs.key.keywords, ps.key.keywords);
+        static std::set<std::pair<const ProgramVariant*, const ProgramVariant*>> said;
+        if (said.insert({&vs, &ps}).second) {
+            std::string kw;
+            for (const std::string& k : program ? program->keywords : std::vector<std::string>())
+                kw += (kw.empty() ? "" : " ") + k;
+            RLOG("shader", "%s pass %d: the vertex and fragment variants' own Cg programs differ; both stages run the "
+                 "one for their keywords together (%s)", vs.key.shader.c_str(), vs.key.pass,
+                 program ? (kw.empty() ? "for any keywords" : kw.c_str()) : "none");
+        }
+    }
+    const ProgramVariant* stages[2] = {&vs, &ps};
+    for (int s = 0; s < 2; s++) {
+        const ProgramVariant& v = *stages[s];
+        gfx::Program* prog = v.program.get();
+        const uint8_t* digest = v.has_cg ? v.cg_sha256 : nullptr;
+        if (v.cg != program) {
+            const ProgramVariant::CgAlternate& a = cg_alternate(v, program);
+            prog = a.program.get();
+            digest = a.has_cg ? a.cg_sha256 : nullptr;
+        }
+        (s == 0 ? out.vs : out.ps) = prog;
+        (s == 0 ? out.vs_cg : out.ps_cg) = digest;
+    }
+    return out;
 }
 
 const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords) {

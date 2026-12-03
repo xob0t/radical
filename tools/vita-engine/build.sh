@@ -50,6 +50,10 @@ if [ -n "$CG" ]; then
   [ -f "$CG/cg-programs.txt" ] || { echo "--cg $CG has no cg-programs.txt" >&2; exit 2; }
   # The sources' tree gets the folder as .radical-cg (not a git path), and CMake packs it (hosts/vita/vita.cmake).
   EXTRA=("-DRADICAL_VITA_CG_PROGRAMS=/w/src/.radical-cg" "${EXTRA[@]}")
+else
+  # Set every time: the build folder's CMake cache keeps the last --cg build's value, whose .radical-cg the next
+  # source sync without --cg removes.
+  EXTRA=("-DRADICAL_VITA_CG_PROGRAMS=" "${EXTRA[@]}")
 fi
 cd "$ROOT"
 

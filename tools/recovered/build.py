@@ -878,6 +878,17 @@ def check_chain(p, a, stage):
                                     for asm in p.pack.assemblies if asm.name in want}
                         if rec.get("replacement_references") != cur_refs:
                             raise Refused("repair: built with other replacement references; run from repair on")
+                if s == "package" and p.vita and p.pack.vita:
+                    # The game's Cg programs aren't in the pack's digest, so a package made before a .cg file changed
+                    # would pass every check above: its record's fingerprint must be the pack's files' as they are now.
+                    try:
+                        want_cg = (packs.cg_programs_digest(p.pack.vita.cg_programs)
+                                   if p.pack.vita.cg_programs else None)
+                    except packs.PackError as e:
+                        raise Refused(f"package: {e}")
+                    if rec.get("cg_programs") != want_cg:
+                        raise Refused(f"package: made with other Cg programs than {p.pack.vita.cg_programs or 'none'} "
+                                      "(a file the manifest names, or the manifest, changed since); run from package on")
                 if s == "il2cpp" and p.dn2cpp_backend:
                     want_pl = []
                     for pl in getattr(a, "preserve_list", None) or ():
@@ -1689,7 +1700,9 @@ def stage_package_vita(p, a, after):
         shutil.rmtree(dst)
         sys.exit("package: the il2cpp record lists no Data/Metadata/global-metadata.dat")
     # The game's Cg programs (docs/vita-shaders.md): the manifest as cg/cg-programs.txt and the files it names beside
-    # it, which the VPK carries as app0:cg/. Read once each: what is recorded is what was written.
+    # it, which the VPK carries as app0:cg/. Read once each: what is recorded is what was written, and the record's
+    # fingerprint of them (packs.cg_digest) is what the vpk stage and the web exporter hold the pack's files to.
+    cg_entries = []
     if p.pack.vita.cg_programs:
         try:
             cg_files = packs.cg_program_files(p.pack.vita.cg_programs)
@@ -1702,6 +1715,7 @@ def stage_package_vita(p, a, after):
             (dst / local).parent.mkdir(parents=True, exist_ok=True)
             (dst / local).write_bytes(data)
             copied[local] = hashlib.sha256(data).hexdigest()
+            cg_entries.append((name, data))
     with open(dst / "radical-game.txt", "w", encoding="utf-8", newline="\n") as f:
         f.write(vita_config(p))
     cpp_digest = hashlib.sha256("".join(f"{k}\0{v}\n" for k, v in sorted(copied.items()) if k.startswith("cpp/"))
@@ -1734,7 +1748,8 @@ def stage_package_vita(p, a, after):
         manifest_text = f"cpp {cpp_digest}\nglobal-metadata.dat {info['global-metadata.dat']}\n"
     (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     (dst / "radical-manifest.txt").write_text(manifest_text, encoding="utf-8")
-    write_record(p, a, "package", after, sorted(copied) + ["radical-game.txt", "build-info.json", "radical-manifest.txt"])
+    write_record(p, a, "package", after, sorted(copied) + ["radical-game.txt", "build-info.json", "radical-manifest.txt"],
+                 extra={"cg_programs": packs.cg_digest(cg_entries) if cg_entries else None})
     log(f"package: {dst}")
 
 

@@ -164,6 +164,25 @@ int main() {
         expect(s2 && s2->keywords.size() == 2, "FAST HQ and another: the program with the most keywords it has");
         expect(s3 && s3->keywords.empty(), "HQ alone: no keyword program fits, the general one");
 
+        // A pair whose fragment variant has a stage-specific keyword the vertex variant lacks: both stages run the
+        // program for their keywords together, not each its own (the FAST fragment with the general vertex).
+        const CgProgram* pair = find_cg_pair_program("Game/S", 0, {}, {"FAST"});
+        expect(pair && pair == s1, "vertex {} + fragment {FAST}: both run the FAST program");
+        expect(find_cg_pair_program("Game/S", 0, {"HQ"}, {"FAST"}) == s2, "vertex {HQ} + fragment {FAST}: FAST HQ");
+        expect(find_cg_pair_program("Game/S", 0, {}, {}) == s0, "no keywords: the general program");
+        {
+            gfx::ProgramLayout none;
+            ProgramKey vkey{"Game/S", 0, gfx::Stage::Vertex, {}};
+            uint8_t own[32], paired[32];
+            cg_program_digest(vkey, none, own);
+            cg_program_digest(*pair, vkey, none, paired);
+            expect(std::memcmp(own, paired, 32) == 0, "same vertex source: the pair's vertex digest is the variant's");
+            ProgramKey fkey{"Game/S", 0, gfx::Stage::Fragment, {}};
+            cg_program_digest(fkey, none, own);
+            cg_program_digest(*pair, fkey, none, paired);
+            expect(std::memcmp(own, paired, 32) != 0, "another fragment source: another digest");
+        }
+
         // A manifest that fails changes nothing.
         std::FILE* bad_manifest = std::fopen((dir + "/bad.txt").c_str(), "wb");
         if (bad_manifest) {
