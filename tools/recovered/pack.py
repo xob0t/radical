@@ -71,11 +71,12 @@ class Assembly:
 
 
 class Vita:
-    def __init__(self, title_id, title, data, platform, texture_pack=None, gc_time_slice_ms=None):
-        self.title_id = title_id  # the VPK's title ID, four capital letters and five digits
-        self.title = title        # the VPK's name
-        self.data = data          # where the port stages the game's data folder on the Vita (ux0:...)
-        self.platform = platform  # Application.platform there: one of VITA_PLATFORMS
+    def __init__(self, title_id, title, data, platform, texture_pack=None, gc_time_slice_ms=None, short_title=None):
+        self.title_id = title_id        # the VPK's title ID, four capital letters and five digits
+        self.title = title              # the VPK's name (param.sfo TITLE, and default STITLE)
+        self.short_title = short_title  # optional param.sfo STITLE (home-screen bubble label), or None
+        self.data = data                # where the port stages the game's data folder on the Vita (ux0:...)
+        self.platform = platform        # Application.platform there: one of VITA_PLATFORMS
         self.texture_pack = texture_pack  # the texture pack's manifest on the Vita (ux0:.../manifest.bin), or None
         # The GC the game shipped with: Unity's incremental time slice in ms, 0 for none (its GC stops the world), or
         # None for the vpk stage's default (tools/recovered/vita.py)
@@ -385,7 +386,8 @@ def load(path, env=None):
                 if not other or other is a:
                     raise PackError(f"{a.name}.replacement.bound_by: {b} is not another assembly of the pack")
     if "vita" in data:
-        v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"], ["texture_pack", "gc_time_slice_ms"])
+        v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"],
+                  ["short_title", "texture_pack", "gc_time_slice_ms"])
         tid, title, where = _str(v, "title_id", "vita"), _str(v, "title", "vita"), _str(v, "data", "vita")
         plat = _str(v, "platform", "vita")
         if plat not in VITA_PLATFORMS:
@@ -394,6 +396,12 @@ def load(path, env=None):
             raise PackError(f"vita.title_id: {tid!r} is not four capital letters and five digits")
         if any(ord(c) < 32 or ord(c) == 0x7F or c == ";" for c in title) or len(title.encode("utf-8")) > VITA_TITLE_MAX_BYTES:
             raise PackError(f"vita.title: one line of at most {VITA_TITLE_MAX_BYTES} UTF-8 bytes, without ';' or control characters")
+        short_title = _str(v, "short_title", "vita") if "short_title" in v else None
+        if short_title is not None and (
+            any(ord(c) < 32 or ord(c) == 0x7F or c == ";" for c in short_title)
+            or len(short_title.encode("utf-8")) > VITA_TITLE_MAX_BYTES
+        ):
+            raise PackError(f"vita.short_title: one line of at most {VITA_TITLE_MAX_BYTES} UTF-8 bytes, without ';' or control characters")
         if not VITA_DIR.fullmatch(where) or ".." in where.split("/"):
             raise PackError(f"vita.data: {where!r} is not a folder on the Vita's storage (ux0:radical-data/<game>/Data)")
         if not where.startswith(VITA_ROOT):
@@ -410,7 +418,7 @@ def load(path, env=None):
         if gc is not None and (isinstance(gc, bool) or not isinstance(gc, int) or not 0 <= gc <= 100):
             raise PackError(f"vita.gc_time_slice_ms: {gc!r} is not a whole number of ms from 0 (the GC stops the world) "
                             "to 100")
-        pack.vita = Vita(tid, title, where, plat, tp, gc)
+        pack.vita = Vita(tid, title, where, plat, tp, gc, short_title=short_title)
     if any(a.passes for a in pack.assemblies) and not pack.pass_sources:
         raise PackError("an assembly names passes, but pass_sources lists no file")
     pack.digest = content_digest(pack)
@@ -432,7 +440,9 @@ def main():
     print(f"  toolchain: {', '.join(sorted(p.toolchain_values)) or 'none'}")
     print(f"  {len(p.rules)} rule files, {len(p.pass_sources)} pass files, gate list: {p.gate or 'none'}")
     if p.vita:
-        print(f"  vita: {p.vita.title_id} \"{p.vita.title}\", data {p.vita.data}, Application.platform {p.vita.platform}"
+        print(f"  vita: {p.vita.title_id} \"{p.vita.title}\""
+              + (f" (short \"{p.vita.short_title}\")" if p.vita.short_title else "")
+              + f", data {p.vita.data}, Application.platform {p.vita.platform}"
               + (f", texture pack {p.vita.texture_pack}" if p.vita.texture_pack else "")
               + (f", GC time slice {p.vita.gc_time_slice_ms} ms" if p.vita.gc_time_slice_ms is not None else ""))
     for a in p.assemblies:

@@ -72,6 +72,7 @@ folder holding a no-op doskey.cmd; and NoDefaultCurrentDirectoryInExePath is dro
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -80,6 +81,7 @@ import stat
 import subprocess
 import sys
 import time
+import zipfile
 from collections import namedtuple
 from pathlib import Path, PureWindowsPath
 
@@ -1252,7 +1254,9 @@ def vita_config(p):
     """radical-game.txt: the Vita host's configuration (hosts/vita/game_main.cpp), from the pack's vita section."""
     v = p.pack.vita
     return (f"# The game host's configuration (Radical's hosts/vita/game_main.cpp), from the {p.pack.name} pack.\n"
-            f"title_id {v.title_id}\ntitle {v.title}\ndata {v.data}\nplatform {v.platform}\n"
+            f"title_id {v.title_id}\ntitle {v.title}\n"
+            + (f"short_title {v.short_title}\n" if v.short_title else "")
+            + f"data {v.data}\nplatform {v.platform}\n"
             + (f"texture_pack {v.texture_pack}\n" if v.texture_pack else ""))
 
 
@@ -1293,6 +1297,10 @@ def stage_package_vita(p, a, after):
     cpp_digest = hashlib.sha256("".join(f"{k}\0{v}\n" for k, v in sorted(copied.items()) if k.startswith("cpp/"))
                                 .encode("utf-8")).hexdigest()
     recover = json.loads(record_file(p, "recover")[0].read_text(encoding="utf-8"))
+    vita_info = {"title_id": p.pack.vita.title_id, "title": p.pack.vita.title, "data": p.pack.vita.data,
+                 "platform": p.pack.vita.platform, "texture_pack": p.pack.vita.texture_pack}
+    if p.pack.vita.short_title:
+        vita_info["short_title"] = p.pack.vita.short_title
     info = {
         "pack": p.pack.name,
         "pack_digest": p.pack.digest,
@@ -1300,8 +1308,7 @@ def stage_package_vita(p, a, after):
         "arch": a.arch,
         "config": a.config,
         "cpp": cpp_digest,
-        "vita": {"title_id": p.pack.vita.title_id, "title": p.pack.vita.title, "data": p.pack.vita.data,
-                 "platform": p.pack.vita.platform, "texture_pack": p.pack.vita.texture_pack},
+        "vita": vita_info,
         "replaced": replaced(p, a),
         "provenance": {s: sha256(record_file(p, s)[0]) for s in STAGES[:STAGES.index("package")]},
         "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines()
@@ -1371,6 +1378,19 @@ def stage_package(p, a):
 
 # --- vpk ------------------------------------------------------------------------------------------
 
+def _load_livearea_module():
+    alias = "_radical_web_builder_livearea"
+    mod = sys.modules.get(alias)
+    if mod is not None:
+        return mod
+    path = REPO / "tools" / "web-builder" / "livearea.py"
+    spec = importlib.util.spec_from_file_location(alias, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[alias] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def stage_vpk(p, a):
     if not p.vita:
         sys.exit(f"vpk: only for --arch {VITA_ARCH} (the PS Vita)")
@@ -1385,6 +1405,8 @@ def stage_vpk(p, a):
     gc = 0 if p.dn2cpp_backend else (
         a.vita_gc_time_slice_ms if a.vita_gc_time_slice_ms is not None else p.pack.vita.gc_time_slice_ms
     )
+    vita_livearea = getattr(a, "vita_livearea", None)
+    livearea_mod = _load_livearea_module() if vita_livearea else None
     # Settings and inputs are checked before the build runs, and vita.build stages downloads before replacing
     # files in p.vpk: a bad value, an invalid package, a lost lock, or a VPK checksum mismatch leaves the last
     # VPK and its record intact.
@@ -1400,6 +1422,11 @@ def stage_vpk(p, a):
         vita.validate_fail_dir(fail_out, p.vpk, p.package)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
+    if vita_livearea:
+        try:
+            livearea_mod.validate_livearea(livearea_mod.collect_livearea_dir(Path(vita_livearea)))
+        except (ValueError, OSError) as e:
+            sys.exit(f"vpk: --vita-livearea: {e}")
     inside_work(fail_out)
     try:
         used = vita.build(p.package, None if p.dn2cpp_backend else p.unity, inside_work(p.vpk),
@@ -1439,10 +1466,19 @@ def stage_vpk(p, a):
         if p.vpk.exists():
             shutil.rmtree(inside_work(p.vpk))
         sys.exit(f"vpk: package title_id {cur_tid!r} does not match pack {p.pack.vita.title_id!r}")
-    write_record(p, a, "vpk", after, ["radical_vita_game.vpk"],
-                 extra={"vita_build": {"host": a.vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
-                                       "gc_time_slice_ms": used["gc_time_slice_ms"],
-                                       "package": used["package"], "title_id": used["title_id"]}})
+    vita_build = {"host": a.vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
+                  "gc_time_slice_ms": used["gc_time_slice_ms"],
+                  "package": used["package"], "title_id": used["title_id"]}
+    if vita_livearea:
+        try:
+            vita_build["livearea"] = livearea_mod.pack_vpk_livearea(
+                p.vpk / "radical_vita_game.vpk", Path(vita_livearea)
+            )
+        except (ValueError, OSError, zipfile.BadZipFile) as e:
+            if p.vpk.exists():
+                shutil.rmtree(inside_work(p.vpk))
+            sys.exit(f"vpk: --vita-livearea: {e}")
+    write_record(p, a, "vpk", after, ["radical_vita_game.vpk"], extra={"vita_build": vita_build})
     log(f"vpk: {p.vpk / 'radical_vita_game.vpk'}")
 
 
@@ -1475,6 +1511,8 @@ def parser():
     ap.add_argument("--vita-gc-time-slice-ms", type=int,
                     help="vpk: the incremental GC's time slice in ms, 0 for a GC that stops the world (default: the "
                          "pack's vita.gc_time_slice_ms, else 3)")
+    ap.add_argument("--vita-livearea",
+                    help="vpk: local LiveArea directory (flat or structured sce_sys/) to validate and inject into the VPK")
     return ap
 
 
@@ -1491,6 +1529,8 @@ def main(argv=None):
         sys.exit("the tools stage runs alone")
     if "vpk" in stages and a.arch != VITA_ARCH:
         sys.exit(f"the vpk stage is for --arch {VITA_ARCH}")
+    if a.vita_livearea and a.arch != VITA_ARCH:
+        sys.exit(f"--vita-livearea is for --arch {VITA_ARCH}")
     if a.arch == VITA_ARCH and a.config != "Release":
         sys.exit(f"--arch {VITA_ARCH} builds Release only, with Vita gate 1's settings")
     if a.backend == "dn2cpp" and a.arch != VITA_ARCH:

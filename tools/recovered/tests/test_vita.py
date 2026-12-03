@@ -356,6 +356,207 @@ class VitaPackage(Chain):
         self.assertTrue(record.is_file(), "vpk provenance record was deleted through vpk-failed link")
         self.assertEqual(record.read_bytes(), before)
 
+    def test_package_writes_short_title_when_set(self):
+        self.chain()
+        self.p.pack.vita.short_title = "Demo Bubble"
+        build.stage_package(self.p, self.a)
+        cfg = (self.p.package / "radical-game.txt").read_text(encoding="utf-8")
+        self.assertIn("title Demo\n", cfg)
+        self.assertIn("short_title Demo Bubble\n", cfg)
+        bi = json.loads((self.p.package / "build-info.json").read_text(encoding="utf-8"))
+        self.assertEqual(bi["vita"]["short_title"], "Demo Bubble")
+
+    def test_stage_vpk_injects_livearea_and_records_provenance(self):
+        from PIL import Image
+        sys.path.insert(0, str(TOOLS.parent / "web-builder"))
+        import livearea
+
+        self.chain()
+        build.stage_package(self.p, self.a)
+        for part in vita.UNITY_PARTS:
+            (self.unity / "il2cpp" / part).mkdir(parents=True, exist_ok=True)
+            (self.unity / "il2cpp" / part / "a.c").write_text("abc", encoding="utf-8")
+        (self.unity / "il2cpp" / "libil2cpp" / "il2cpp-api.h").write_text("x", encoding="utf-8")
+
+        la_dir = self.dir / "livearea"
+        la_dir.mkdir()
+        icon_bytes = livearea.encode_png(livearea.indexed_png(Image.new("RGB", (128, 128), (12, 34, 56))))
+        bg_bytes = livearea.encode_png(livearea.indexed_png(Image.new("RGB", (840, 500), (78, 90, 12))))
+        gate_rgba = Image.new("RGBA", (280, 158), (0, 0, 0, 0))
+        gate_rgba.paste((255, 255, 255, 255), (10, 10, 90, 70))
+        startup_bytes = livearea.encode_png(livearea.indexed_transparent_png(gate_rgba))
+        tpl_bytes = livearea.TEMPLATE_XML.encode("utf-8")
+        (la_dir / "icon0.png").write_bytes(icon_bytes)
+        (la_dir / "bg0.png").write_bytes(bg_bytes)
+        (la_dir / "startup.png").write_bytes(startup_bytes)
+        (la_dir / "template.xml").write_bytes(tpl_bytes)
+
+        _, pkg_dig, pkg_rec, tid = vita.package_snapshot(self.p.package)
+
+        def fake_build(pkg, u, out, **kw):
+            out = Path(out)
+            out.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(out / "radical_vita_game.vpk", "w") as zf:
+                zf.writestr("eboot.bin", b"EBOOT")
+                zf.writestr("sce_sys/param.sfo", b"\x00PSF")
+            return {"radical_sources": "y", "libil2cpp": "x", "package": pkg_dig, "package_record": pkg_rec,
+                    "title_id": tid, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3}
+
+        a = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
+                           "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
+                           "vita_opt": None, "vita_host": "green", "vita_jobs": 1,
+                           "vita_livearea": str(la_dir)})()
+        with mock.patch.object(vita, "build", side_effect=fake_build):
+            build.stage_vpk(self.p, a)
+
+        vpk_path = self.p.vpk / "radical_vita_game.vpk"
+        vpk_rec = json.loads(build.record_file(self.p, "vpk")[0].read_text(encoding="utf-8"))
+        # Provenance must hash the post-injection VPK bytes and record every injected LiveArea file digest.
+        self.assertEqual(vpk_rec["outputs"]["radical_vita_game.vpk"], build.sha256(vpk_path))
+        self.assertEqual(vpk_rec["vita_build"]["livearea"], {
+            "sce_sys/icon0.png": build.hashlib.sha256(icon_bytes).hexdigest(),
+            "sce_sys/livearea/contents/bg0.png": build.hashlib.sha256(bg_bytes).hexdigest(),
+            "sce_sys/livearea/contents/startup.png": build.hashlib.sha256(startup_bytes).hexdigest(),
+            "sce_sys/livearea/contents/template.xml": build.hashlib.sha256(tpl_bytes).hexdigest(),
+        })
+        with zipfile.ZipFile(vpk_path, "r") as zf:
+            self.assertEqual(zf.read("eboot.bin"), b"EBOOT")
+            self.assertEqual(zf.read("sce_sys/param.sfo"), b"\x00PSF")
+            self.assertEqual(zf.read("sce_sys/icon0.png"), icon_bytes)
+            self.assertEqual(zf.read("sce_sys/livearea/contents/bg0.png"), bg_bytes)
+
+        # Invalid --vita-livearea must fail BEFORE vita.build runs and leave the existing VPK intact.
+        bad_la = self.dir / "bad-livearea"
+        bad_la.mkdir()
+        (bad_la / "icon0.png").write_bytes(b"not a png")
+        prev_vpk = vpk_path.read_bytes()
+        prev_rec = build.record_file(self.p, "vpk")[0].read_bytes()
+        a_bad = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
+                               "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
+                               "vita_opt": None, "vita_host": "green", "vita_jobs": 1,
+                               "vita_livearea": str(bad_la)})()
+        with mock.patch.object(vita, "build", side_effect=AssertionError("must not build")) as built, \
+                self.assertRaises(SystemExit) as e:
+            build.stage_vpk(self.p, a_bad)
+        self.assertIn("--vita-livearea", str(e.exception))
+        built.assert_not_called()
+        self.assertEqual(vpk_path.read_bytes(), prev_vpk)
+        self.assertEqual(build.record_file(self.p, "vpk")[0].read_bytes(), prev_rec)
+
+    def test_game_cmake_short_title_stitle_flag(self):
+        if not shutil.which("cmake") or not shutil.which("ninja"):
+            self.skipTest("no cmake or ninja on PATH")
+        d = fresh("vita-short-title-cmake")
+        game_cmake = (Path(__file__).resolve().parents[3] / "hosts" / "vita" / "game.cmake").as_posix()
+        # Stub vita.cmake and fake vita-mksfoex / vita-pack-vpk (via python) to verify exact argv passed
+        # through Ninja VERBATIM without any legacy separate_arguments space-splitting.
+        vitasdk = d / "vitasdk"
+        (vitasdk / "share").mkdir(parents=True)
+        (vitasdk / "share" / "vita.cmake").write_text(
+            "function(vita_create_self out target)\n"
+            "  add_custom_command(OUTPUT \"${CMAKE_CURRENT_BINARY_DIR}/${out}\" "
+            "COMMAND ${CMAKE_COMMAND} -E touch \"${CMAKE_CURRENT_BINARY_DIR}/${out}\")\n"
+            "  add_custom_target(${out}-self DEPENDS \"${CMAKE_CURRENT_BINARY_DIR}/${out}\")\n"
+            "endfunction()\n",
+            encoding="utf-8",
+        )
+        capture_py = d / "capture_argv.py"
+        capture_py.write_text(
+            "import json, pathlib, sys\n"
+            "kind, out_json, *rest = sys.argv[1:]\n"
+            "pathlib.Path(out_json).write_text(json.dumps(rest), encoding='utf-8')\n"
+            "pathlib.Path(rest[-1]).write_bytes(b'FAKE')\n",
+            encoding="utf-8",
+        )
+        fake_src = d / "src"
+        (fake_src / "runtime" / "dn2cpp").mkdir(parents=True)
+        (fake_src / "hosts" / "vita").mkdir(parents=True)
+        (fake_src / "hosts" / "vita" / "game_main.cpp").write_text("int main(){return 0;}\n", encoding="utf-8")
+        (fake_src / "hosts" / "vita" / "il2cpp_static.cpp").write_text("void x(){}\n", encoding="utf-8")
+        (fake_src / "runtime" / "dn2cpp" / "dn2cpp_vita.cmake").write_text(
+            "function(radical_dn2cpp_generated name dir)\n"
+            "  add_library(${name} INTERFACE)\n"
+            "endfunction()\n"
+            "add_library(dn2cpp_vita_runtime INTERFACE)\n"
+            "add_library(dn2cpp_vita_gc INTERFACE)\n"
+            "add_library(radical_runtime INTERFACE)\n",
+            encoding="utf-8",
+        )
+        game_pkg = d / "pkg"
+        (game_pkg / "cpp").mkdir(parents=True)
+
+        def run_case(name, cfg_text, build_sfo=True):
+            (game_pkg / "radical-game.txt").write_text(cfg_text, encoding="utf-8")
+            bdir = d / f"b-{name}"
+            sfo_json = d / f"sfo-{name}.json"
+            vpk_json = d / f"vpk-{name}.json"
+            # Generate tiny .bat wrappers on Windows (or sh on POSIX) so VITA_MKSFOEX is a single executable path.
+            if os.name == "nt":
+                mksfo = d / f"mksfo-{name}.cmd"
+                mksfo.write_text(f'@"{sys.executable}" -I "{capture_py}" sfo "{sfo_json}" %*\r\n', encoding="utf-8")
+                packvpk = d / f"packvpk-{name}.cmd"
+                packvpk.write_text(f'@"{sys.executable}" -I "{capture_py}" vpk "{vpk_json}" %*\r\n', encoding="utf-8")
+            else:
+                mksfo = d / f"mksfo-{name}.sh"
+                mksfo.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{capture_py}" sfo "{sfo_json}" "$@"\n', encoding="utf-8")
+                mksfo.chmod(0o755)
+                packvpk = d / f"packvpk-{name}.sh"
+                packvpk.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{capture_py}" vpk "{vpk_json}" "$@"\n', encoding="utf-8")
+                packvpk.chmod(0o755)
+            (fake_src / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.20)\n"
+                "project(stitle_test CXX)\n"
+                f'set(VITASDK "{vitasdk.as_posix()}")\n'
+                f'set(VITA_MKSFOEX "{mksfo.as_posix()}")\n'
+                f'set(VITA_PACK_VPK "{packvpk.as_posix()}")\n'
+                f'set(RADICAL_VITA_GAME "{game_pkg.as_posix()}")\n'
+                'set(RADICAL_AOT_BACKEND "dn2cpp")\n'
+                f'include("{game_cmake}")\n',
+                encoding="utf-8",
+            )
+            rc = subprocess.run(
+                ["cmake", "-S", str(fake_src), "-B", str(bdir), "-G", "Ninja", "-DRADICAL_AOT_BACKEND=dn2cpp"],
+                capture_output=True, text=True, timeout=60,
+            )
+            if rc.returncode != 0 or not build_sfo:
+                return rc, None
+            rb = subprocess.run(
+                ["ninja", "-C", str(bdir), "radical_vita_game.vpk_param.sfo"],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+            return rc, json.loads(sfo_json.read_text(encoding="utf-8"))
+
+        r1, argv1 = run_case("with-stitle", "title_id DEMO00001\ntitle Full Game Title\nshort_title Short Name\n")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertEqual(argv1[:-1], [
+            "-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.00", "-s", "TITLE_ID=DEMO00001",
+            "-s", "STITLE=Short Name", "Full Game Title",
+        ])
+
+        r2, argv2 = run_case("without-stitle", "title_id DEMO00001\ntitle Full Game Title\n")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(argv2[:-1], [
+            "-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.00", "-s", "TITLE_ID=DEMO00001", "Full Game Title",
+        ])
+
+        # CMake falsy-looking strings ("OFF", "0") must not be ignored for title or short_title.
+        r_falsy, argv_falsy = run_case("falsy-stitle", "title_id DEMO00001\ntitle 0\nshort_title OFF\n")
+        self.assertEqual(r_falsy.returncode, 0, r_falsy.stdout + r_falsy.stderr)
+        self.assertEqual(argv_falsy[:-1], [
+            "-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.00", "-s", "TITLE_ID=DEMO00001",
+            "-s", "STITLE=OFF", "0",
+        ])
+
+        r3, _ = run_case("too-long", f"title_id DEMO00001\ntitle Demo\nshort_title {'x' * 52}\n", build_sfo=False)
+        self.assertNotEqual(r3.returncode, 0)
+        self.assertIn("short_title", r3.stderr)
+
+    def test_vita_livearea_refused_for_non_armv7(self):
+        with self.assertRaises(SystemExit) as e:
+            build.main(["--arch", "x64", "--vita-livearea", str(self.dir), "package"])
+        self.assertIn("--vita-livearea", str(e.exception))
+
 
 class VitaBuild(unittest.TestCase):
     def test_unity_digest_is_content(self):
@@ -835,14 +1036,7 @@ class VitaBuild(unittest.TestCase):
                 vitasdk = d / "vitasdk"
                 (vitasdk / "share").mkdir(parents=True)
                 (vitasdk / "share" / "vita.cmake").write_text(
-                    "function(vita_create_self)\nendfunction()\n"
-                    "function(vita_create_vpk)\n"
-                    '  set(_args "${ARGN}")\n'
-                    '  list(FIND _args "NAME" _i)\n'
-                    "  math(EXPR _j \"${_i} + 1\")\n"
-                    "  list(GET _args ${_j} _vpk_name)\n"
-                    '  message(STATUS "VPK_NAME=[${_vpk_name}]")\n'
-                    "endfunction()\n",
+                    "function(vita_create_self)\nendfunction()\n",
                     encoding="utf-8",
                 )
                 (d / "il2cpp-vita").mkdir()
@@ -867,7 +1061,8 @@ class VitaBuild(unittest.TestCase):
                     f'set(VITASDK "{vitasdk.as_posix()}")\n'
                     f'set(RADICAL_VITA_GAME "{pkg.as_posix()}")\n'
                     "add_library(radical_runtime INTERFACE)\n"
-                    f'include("{game_cmake}")\n',
+                    f'include("{game_cmake}")\n'
+                    'message(STATUS "VPK_NAME=[${_title}]")\n',
                     encoding="utf-8",
                 )
                 r = subprocess.run(

@@ -7,6 +7,7 @@
 //   app0:radical-game.txt     written into the VPK from the game's pack (docs/vita-game.md):
 //     title_id <ID>           the VPK's title ID; also names the output folder
 //     title <text>            the VPK's name
+//     short_title <text>      optional param.sfo STITLE (home-screen bubble label; used at VPK pack time)
 //     data <dir>              the game's Unity data folder (<name>_Data, without il2cpp_data and Plugins), staged by
 //                             the game's port from the user's own install, e.g. ux0:radical-data/<game>/Data
 //     platform <name>         what Application.platform answers, from the pack's vita.platform: WindowsPlayer,
@@ -119,6 +120,7 @@ namespace {
 struct Config {
     std::string title_id = "RDCL00020";
     std::string title;
+    std::string short_title;
     std::string data;
     std::string schemas = "ux0:radical-data/typetrees";
     std::string platform;
@@ -155,6 +157,7 @@ bool read_config(const char* path, Config& c) {
         std::string key = l.substr(0, sp), value = sp == std::string::npos ? std::string() : trim(l.substr(sp));
         if (key == "title_id") c.title_id = value;
         else if (key == "title") c.title = value;
+        else if (key == "short_title") c.short_title = value;
         else if (key == "data") c.data = value;
         else if (key == "schemas") c.schemas = value;
         else if (key == "platform") c.platform = value;

@@ -32,21 +32,33 @@ endforeach()
 # The VPK's title ID and name, from radical-game.txt.
 file(STRINGS "${_G}/radical-game.txt" _title_id REGEX "^title_id " ENCODING UTF-8)
 file(STRINGS "${_G}/radical-game.txt" _title REGEX "^title " ENCODING UTF-8)
+file(STRINGS "${_G}/radical-game.txt" _short_title REGEX "^short_title " ENCODING UTF-8)
 list(LENGTH _title _title_n)
 if(_title_n GREATER 1 OR "${_title}" MATCHES ";")
   message(FATAL_ERROR "radical-game.txt: title may not contain ';' or appear more than once")
 endif()
+list(LENGTH _short_title _short_title_n)
+if(_short_title_n GREATER 1 OR "${_short_title}" MATCHES ";")
+  message(FATAL_ERROR "radical-game.txt: short_title may not contain ';' or appear more than once")
+endif()
 string(REGEX REPLACE "^title_id +" "" _title_id "${_title_id}")
 string(REGEX REPLACE "^title +" "" _title "${_title}")
+string(REGEX REPLACE "^short_title +" "" _short_title "${_short_title}")
 if(NOT _title_id MATCHES "^[A-Z][A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9]$")
   message(FATAL_ERROR "radical-game.txt: title_id '${_title_id}' is not four capital letters and five digits")
 endif()
-if(NOT _title)
+if(_title STREQUAL "")
   set(_title "${_title_id}")
 endif()
 string(LENGTH "${_title}" _title_bytes)
 if(_title_bytes GREATER 51)
   message(FATAL_ERROR "radical-game.txt: title '${_title}' is ${_title_bytes} UTF-8 bytes; at most 51 fit in param.sfo STITLE")
+endif()
+if(NOT _short_title STREQUAL "")
+  string(LENGTH "${_short_title}" _short_title_bytes)
+  if(_short_title_bytes GREATER 51)
+    message(FATAL_ERROR "radical-game.txt: short_title '${_short_title}' is ${_short_title_bytes} UTF-8 bytes; at most 51 fit in param.sfo STITLE")
+  endif()
 endif()
 
 # Managed runtime, Boehm GC and platform layer. Their thread-creation wrap is the program's only one: every pthread
@@ -91,20 +103,61 @@ target_link_libraries(radical_vita_game PRIVATE
 # GC stops threads with the ForVM calls, which need it (docs/vita-il2cpp.md, "On a console"). A safe eboot still loads
 # ur0:data/libshacccg.suprx and reads and writes ux0:data and ux0:radical-data.
 vita_create_self(eboot.bin radical_vita_game)
-set(_VPK_FILES FILE ${_G}/radical-game.txt radical-game.txt)
-if(EXISTS ${_G}/il2cpp_data)
-  file(GLOB_RECURSE _DATA_FILES RELATIVE ${_G}/il2cpp_data ${_G}/il2cpp_data/*)
-  list(FILTER _DATA_FILES EXCLUDE REGEX "(^|/)\\.")
-  foreach(f ${_DATA_FILES})
-    list(APPEND _VPK_FILES FILE ${_G}/il2cpp_data/${f} il2cpp_data/${f})
-  endforeach()
+# Build param.sfo and the VPK directly with VERBATIM CMake lists instead of vita_create_vpk, because
+# VitaSDK's vita_create_vpk uses legacy separate_arguments(VITA_MKSFOEX_FLAGS) which splits spaces and
+# retains quotes in STITLE values.
+set(_VITA_MKSFOEX "${VITA_MKSFOEX}")
+if(_VITA_MKSFOEX STREQUAL "")
+  set(_VITA_MKSFOEX "${VITASDK}/bin/vita-mksfoex")
 endif()
+set(_VITA_PACK_VPK "${VITA_PACK_VPK}")
+if(_VITA_PACK_VPK STREQUAL "")
+  set(_VITA_PACK_VPK "${VITASDK}/bin/vita-pack-vpk")
+endif()
+
+set(_SFO_ARGS)
 if(RADICAL_VITA_EXTENDED_MEMORY)
   # More user main memory than the default 256 MiB (the 109 MiB expansion).
-  set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
+  list(APPEND _SFO_ARGS -d ATTRIBUTE2=12)
 endif()
-vita_create_vpk(radical_vita_game.vpk ${_title_id} eboot.bin
-  VERSION "01.00"
-  NAME "${_title}"
-  ${_VPK_FILES}
+list(APPEND _SFO_ARGS -s "APP_VER=01.00" -s "TITLE_ID=${_title_id}")
+if(NOT _short_title STREQUAL "")
+  # Override only param.sfo STITLE (home-screen bubble label) while keeping "${_title}" for TITLE.
+  list(APPEND _SFO_ARGS -s "STITLE=${_short_title}")
+endif()
+
+set(_EBOOT_PATH "${CMAKE_CURRENT_BINARY_DIR}/eboot.bin")
+set(_SFO_OUT "${CMAKE_CURRENT_BINARY_DIR}/radical_vita_game.vpk_param.sfo")
+set(_VPK_OUT "${CMAKE_CURRENT_BINARY_DIR}/radical_vita_game.vpk")
+add_custom_command(
+  OUTPUT "${_SFO_OUT}"
+  COMMAND "${_VITA_MKSFOEX}" ${_SFO_ARGS} "${_title}" "${_SFO_OUT}"
+  DEPENDS "${_EBOOT_PATH}"
+  COMMENT "Generating param.sfo for radical_vita_game.vpk"
+  VERBATIM
 )
+
+set(_VPK_PACK_ARGS -a "${_G}/radical-game.txt=radical-game.txt")
+set(_VPK_RESOURCES "${_G}/radical-game.txt")
+if(EXISTS "${_G}/il2cpp_data")
+  file(GLOB_RECURSE _DATA_FILES RELATIVE "${_G}/il2cpp_data" "${_G}/il2cpp_data/*")
+  list(FILTER _DATA_FILES EXCLUDE REGEX "(^|/)\\.")
+  foreach(f ${_DATA_FILES})
+    list(APPEND _VPK_PACK_ARGS -a "${_G}/il2cpp_data/${f}=il2cpp_data/${f}")
+    list(APPEND _VPK_RESOURCES "${_G}/il2cpp_data/${f}")
+  endforeach()
+endif()
+
+add_custom_command(
+  OUTPUT "${_VPK_OUT}"
+  COMMAND "${_VITA_PACK_VPK}" ${_VPK_PACK_ARGS} -s "${_SFO_OUT}" -b "${_EBOOT_PATH}" "${_VPK_OUT}"
+  DEPENDS "${_SFO_OUT}" "${_EBOOT_PATH}" ${_VPK_RESOURCES}
+  COMMENT "Building vpk radical_vita_game.vpk"
+  VERBATIM
+)
+add_custom_target(radical_vita_game.vpk-vpk ALL DEPENDS "${_VPK_OUT}")
+if(TARGET eboot.bin-self)
+  add_dependencies(radical_vita_game.vpk-vpk eboot.bin-self)
+elseif(TARGET eboot.bin)
+  add_dependencies(radical_vita_game.vpk-vpk eboot.bin)
+endif()
