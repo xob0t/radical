@@ -18,8 +18,9 @@ A standalone `.csproj` (`RadicalDn2Cpp.csproj`) targeting `Dn2Cpp.Transpiler` vi
   - Seeds externally allocated Unity engine classes (`UnityEngine.Object`, `GameObject`, `Component`, `Transform`, `Behaviour`, `MonoBehaviour`, `Camera`, etc.) and Unity lifecycle hooks (`Awake`, `Start`, `Update`, `FixedUpdate`, `LateUpdate`, `OnPreRender`, `OnRenderImage`, etc.).
   - Preserves field custom attributes (`[SerializeField]`, `[SerializeReference]`) and emits stub `Dn2CppTypeInfo` descriptors for static/uninstantiated `UnityEngine.*` classes (`QualitySettings`, `Time`, `SerializeField`, etc.).
   - Emits static metadata tables (`RadicalAssemblyDesc`, `RadicalClassDesc`, `RadicalFieldDesc` with exact `__builtin_offsetof`, `RadicalMethodDesc` with typed `il2cpp_runtime_invoke` invokers) and `dn2cpp_radical_bootstrap_generated()`.
-- **`dn2cpp-radical.patch`:** Minimal patch (`10 files, +238/-10 lines`) against `takuma-komatsu/dn2cpp` commit `3b0e312` adding:
-  - MinGW GCC Windows (`_aligned_malloc`) & PS Vita newlib (`memalign`) allocator guards in `dn2cpp_gc.cpp`.
+- **`dn2cpp-radical.patch`:** Minimal patch (`11 files, +320/-10 lines`) against `takuma-komatsu/dn2cpp` commit `3b0e312` adding:
+  - MinGW GCC Windows (`_aligned_malloc`) & PS Vita newlib (`memalign`) allocator guards, plus `#ifdef __vita__` `GC_add_roots(__data_start, _end)` root registration so C# static fields in `.bss` stay live across Boehm GC collections under `GC_DONT_REGISTER_MAIN_STATIC_DATA=1` in `dn2cpp_gc.cpp`.
+  - PS Vita device-prefix path handling (`ux0:`, `app0:`, `ur0:`, `uma0:`) in `dn2cpp_system_io.cpp`.
   - 32-bit ARM (`!__SIZEOF_INT128__`) fallbacks in `dn2cpp_system_decimal.cpp` and `dn2cpp_system_math.cpp`.
   - Mono-inlined BCL helpers recovered from IL2CPP games (`Array.IndexOfImpl<T>`, `Thread.CurrentCulture`, `Random.GenerateSeed`, `SpanHelpers.SequenceEqual`, `Number.FormatInt32`, `Exception.Init`, `CompareInfo.IndexOfOrdinal`, `OrdinalCaseSensitiveComparer`, `Decimal` fields, `String._firstChar`, `System.RuntimeFieldHandle`).
   - `CppEmitter.HasEmittedStruct` / `HasEmittedLayout` internal queries for `RadicalBackend`.
@@ -27,7 +28,9 @@ A standalone `.csproj` (`RadicalDn2Cpp.csproj`) targeting `Dn2Cpp.Transpiler` vi
 ### 3. Radical ↔ `dn2cpp` C ABI Bridge & PS Vita Layer (`runtime/dn2cpp/`)
 - **`dn2cpp_radical.h` & `dn2cpp_radical.cpp`:** Implements all functions in `RADICAL_IL2CPP_FUNCTIONS` (`runtime/scripting/il2cpp_api.h`) over `dn2cpp`'s runtime, reflection tables, and upstream MIT Boehm GC (`bdwgc 8.2.8`). Builds as either a Windows `GameAssembly.dll` (loaded directly by `radical.exe` via `il2cpp::load`) or a static library linked into PS Vita `eboot.bin`.
 - **`dn2cpp_pal_vita.cpp`:** Implements all 26 `dn2cpp_pal_*` functions declared in `dn2cpp/runtime/core/platform/dn2cpp_pal.h` (plus `PlatformNotSupportedException` mmap stubs) over `vitasdk` (`sceIo*`, `sceClibPrintf`, newlib).
+- **`dn2cpp_win32_vita_shim.cpp`:** Bridges the 22 Windows .NET 11 CoreLib P/Invokes (`CreateFileW`, `ReadFile`, `WriteFile`, `FlushFileBuffers`, `CloseHandle`, `DeleteFileW`, `GetFileInformationByHandleEx`, `SetFileInformationByHandle`, `NtQueryInformationFile`, `GetFullPathNameW`, `QueryPerformanceCounter`, etc.) to `vitasdk` `sceIo*` and `sceKernelGetProcessTimeWide()`, so a single C++ transpile emitted on a Windows host compiles and persists saves (`ux0:data/radical/...`) directly on PS Vita.
 - **`dn2cpp_vita_gc.c` & `dn2cpp_vita.cmake`:** Builds upstream MIT `bdwgc 8.2.8` paired with `il2cpp-vita/gc/vita_platform.inc` (`SCE_KERNEL_THREAD_ATTR_VM` stop-the-world + `sceKernelAllocMemBlock` arena), `dn2cpp_vita_runtime`, and `radical_dn2cpp_generated(<target> <dir>)` — completely free of Unity's `libil2cpp`.
+- **`hosts/vita/game.cmake` (`RADICAL_AOT_BACKEND=dn2cpp`) & `tools/dn2cpp-radical/build_vita_game.sh`:** Builds full extended-memory (`ATTRIBUTE2=12`) safe PS Vita game `.vpk` packages directly from `dn2cpp`-generated C++ with zero `libil2cpp` and zero `global-metadata.dat`. Optional IL2CPP bridge exports (`required == false`) are declared `__attribute__((weak))` in `hosts/vita/il2cpp_static.cpp` so both `il2cpp` and `dn2cpp` backends link cleanly.
 
 ## Setup (`dn2cpp` external checkout)
 
@@ -69,3 +72,13 @@ VITA_DN2CPP: m_CachedPtr=4 hp=8 sizeof(void*)=4
 VITA_DN2CPP_OK ret=1195 report=Awake:42 icalls=2 heap=65536 used=12288 exc=System.InvalidOperationException: boom-from-managed
 PASS
 ```
+
+### 4. Full Zero-Unity PS Vita Game VPK (Terminator 2D: NO FATE — 3,850 frames)
+Built with `tools/dn2cpp-radical/build_vita_game.sh` (`RADICAL_AOT_BACKEND=dn2cpp`, `vitasdk/vitasdk`, `-O2`, 0 errors) into an `11.15 MiB` safe extended-memory `.vpk` (`eboot.bin` = `11.87 MiB`, `.text` = `7.48 MiB`, `.rodata` = `16.16 MiB`, `.bss` = `4.40 MiB`) containing **zero Unity `libil2cpp` and zero `global-metadata.dat`**.
+
+- **Vita3K (`green`, `t2d-vita-level1.txt`, 3,850 frames):**
+  - `RESULT exit 0` in `67.1 s`; rendered Title Screen (`shot-850`), Level 1 Desert Town gameplay (`shot-3200`), and Pause Menu (`shot-3750`) cleanly at `960x544`.
+  - GC heap `14.3 MiB` (`10.1 MiB` used, 4 collections, 0 retries), C heap `52.9 MiB` (`135.5 MiB` user RAM free), `167,780` GXM draws (`35.1 MiB` CDRAM peak), `184` texture-pack pages (`0` evictions), `2,916,864` `sceAudioOut` frames (`0` underruns), save files persisted (`Terminator_SaveStats.dat`, `Terminator_SaveSettings.dat`).
+- **Physical PS Vita Console (`192.168.1.139`, `t2d-vita-level1.txt`, 3,850 frames):**
+  - `RESULT exit 0` in `70.7 s` (`app=60.0` FPS on every hardware telemetry sample; `work p50 16.50 / p90 16.55 / p99 17.00 ms` across frames 10–3849).
+  - GC heap `14.3 MiB` (`13.5 MiB` used, `14.7 MiB` total allocated, 4 collections total / 1 during frames 10–3849, 0 retries), C heap `56.5 MiB` peak used (`88.0 MiB` kernel user RAM free), GXM `34.8 MiB` peak CDRAM (`26.0 MiB` free) and `10.0 MiB` peak LPDDR across `165,299` draws (`15,408` scenes), `182` texture-pack page loads (`31.1 MiB` peak of `64.0 MiB` budget, `0` evictions), `2,818` audio mixer blocks (`125` voices, `0` underruns), saves persisted (`Terminator_SaveStats.dat`, `Terminator_SaveSettings.dat`).
