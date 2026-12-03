@@ -49,11 +49,11 @@ if(WIN32)
   # Win64-only: the icall thunks (x86-64 machine code and SEH-annotated asm).
   # trace.cpp reads the thunks' saved Win64 argument registers, so it is Win64-only too.
   target_sources(radical_runtime PRIVATE runtime/scripting/stubs_win64.cpp runtime/scripting/trace.cpp
-                 runtime/core/platform_win32.cpp)
+                 runtime/core/platform_win32.cpp runtime/core/trophy_win32.cpp)
 elseif(VITA)
   # 32-bit ARM icall thunks that carry the icall's index (no trace: trace.cpp reads Win64 registers).
-  target_sources(radical_runtime PRIVATE runtime/core/platform_vita.cpp runtime/scripting/stubs_arm.cpp
-                 runtime/scripting/stubs_arm.S)
+  target_sources(radical_runtime PRIVATE runtime/core/platform_vita.cpp runtime/core/trophy_vita.cpp
+                 runtime/scripting/stubs_arm.cpp runtime/scripting/stubs_arm.S)
 endif()
 target_include_directories(radical_runtime PUBLIC runtime)
 if(WIN32)
@@ -178,6 +178,12 @@ if(WIN32)
   target_compile_options(radical_gxm_memory_test PRIVATE -Wall -Wextra)
   target_link_options(radical_gxm_memory_test PRIVATE -static)
   add_test(NAME gxm_memory COMMAND radical_gxm_memory_test)
+  add_executable(radical_trophy_test tests/core/trophy_test.cpp runtime/core/trophy_win32.cpp runtime/core/log.cpp)
+  target_include_directories(radical_trophy_test PRIVATE runtime)
+  target_link_libraries(radical_trophy_test PRIVATE radical_native_thread)
+  target_compile_options(radical_trophy_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_trophy_test PRIVATE -static)
+  add_test(NAME trophy COMMAND radical_trophy_test)
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 elseif(VITA AND RADICAL_VITA_GAME)

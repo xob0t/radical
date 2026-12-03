@@ -8,6 +8,7 @@
 //     title_id <ID>           the VPK's title ID; also names the output folder
 //     title <text>            the VPK's name
 //     short_title <text>      optional param.sfo STITLE (home-screen bubble label; used at VPK pack time)
+//     trophy_comm_id <ID>     optional NP communication ID for SceNpTrophy (default: <title_id>_00 when title_id is 9 chars)
 //     data <dir>              the game's Unity data folder (<name>_Data, without il2cpp_data and Plugins), staged by
 //                             the game's port from the user's own install, e.g. ux0:radical-data/<game>/Data
 //     platform <name>         what Application.platform answers, from the pack's vita.platform: WindowsPlayer,
@@ -77,6 +78,7 @@
 #include "core/native_thread.h"
 #include "core/platform.h"
 #include "core/profile.h"
+#include "core/trophy.h"
 #include "gfx/gxm/gxm.h"
 #include "player/player.h"
 #include "player/report.h"
@@ -121,6 +123,7 @@ struct Config {
     std::string title_id = "RDCL00020";
     std::string title;
     std::string short_title;
+    std::string trophy_comm_id;
     std::string data;
     std::string schemas = "ux0:radical-data/typetrees";
     std::string platform;
@@ -158,6 +161,7 @@ bool read_config(const char* path, Config& c) {
         if (key == "title_id") c.title_id = value;
         else if (key == "title") c.title = value;
         else if (key == "short_title") c.short_title = value;
+        else if (key == "trophy_comm_id") c.trophy_comm_id = value;
         else if (key == "data") c.data = value;
         else if (key == "schemas") c.schemas = value;
         else if (key == "platform") c.platform = value;
@@ -584,6 +588,10 @@ std::atomic<bool> g_resume_stop{false};
 int on_power(int, int, int info, void*) {
     if (g_resume_stop.load(std::memory_order_acquire)) return 0;
     RLOG("host", "power notification 0x%08X", unsigned(info));
+    if (info & (SCE_POWER_CB_SYSTEM_SUSPEND | SCE_POWER_CB_APP_SUSPEND))
+        trophy::set_suspended(true);
+    if (info & (SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME | SCE_POWER_CB_APP_RESUME))
+        trophy::set_suspended(false);
     if (info & (SCE_POWER_CB_SYSTEM_RESUME | SCE_POWER_CB_AFTER_SYSTEM_RESUME)) apply_clocks("resumed: power callback");
     return 0;
 }
@@ -609,7 +617,14 @@ void watch_resume() {
             std::memset(&ev, 0, sizeof ev);
             if (sceAppMgrReceiveSystemEvent(&ev) < 0) break;
             RLOG("host", "AppMgr system event 0x%08X", unsigned(ev.systemEvent));
-            if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_RESUME) apply_clocks("resumed: AppMgr event");
+            if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_DEACTIVATE) {
+                trophy::set_suspended(true);
+            } else if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_ACTIVATE) {
+                trophy::set_suspended(false);
+            } else if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_RESUME) {
+                trophy::set_suspended(false);
+                apply_clocks("resumed: AppMgr event");
+            }
         }
     }
     if (r >= 0) scePowerUnregisterCallback(cb);
@@ -976,6 +991,13 @@ int run_game() {
     log_memory("texture pack");
     add_heap_columns();
 
+    // Native PS Vita trophies (SceNpTrophy + SceNpTrophySetupDialog): needs GXM and CommonDialog up first.
+    if (gfx::device()) {
+        std::string comm_id = g_config.trophy_comm_id;
+        if (comm_id.empty() && g_config.title_id.size() == 9) comm_id = g_config.title_id + "_00";
+        if (!comm_id.empty()) trophy::init(comm_id.c_str());
+    }
+
     {
         profile::Scope timed(profile::counter("host: engine init"));
         player::engine_managed_init();
@@ -990,6 +1012,7 @@ int run_game() {
     options.sandbox_dir = persistent;
     options.report_path = g_report_path;
     int rc = player::run(options);
+    trophy::shutdown();
     log_memory("end");
     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
     RLOG("gxm", "peak CDRAM %.1f MiB, peak LPDDR %.1f MiB; %zu vertex and %zu fragment program variants, %zu scenes, "
@@ -1067,6 +1090,7 @@ int main() {
     }
     pthread_join(thread, nullptr);
     stop_resume_watch();
+    trophy::shutdown();
     log_flush();
     if (g_rc == 0 && log_had_failure()) {
         RERROR("host", "the log file is incomplete: an earlier write to it failed (exit 1)");

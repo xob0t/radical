@@ -92,7 +92,7 @@ target_link_libraries(radical_vita_game PRIVATE
   radical_runtime
   -Wl,--start-group ${_AOT_LIBS} -Wl,--end-group
   SceGxm_stub SceDisplay_stub SceCtrl_stub SceTouch_stub SceAudio_stub SceShaccCg_stub SceSysmodule_stub
-  SceAppUtil_stub SceAppMgr_stub ScePower_stub
+  SceAppUtil_stub SceAppMgr_stub ScePower_stub SceCommonDialog_stub SceNpTrophy_stub_weak SceNpManager_stub_weak
   stdc++ m
   # The whole of pthread: libstdc++'s std::thread checks for its weak symbols at run time.
   -Wl,--whole-archive pthread -Wl,--no-whole-archive
