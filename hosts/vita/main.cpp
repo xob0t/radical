@@ -533,7 +533,8 @@ void load_game_cg() {
         return;
     }
     std::string why;
-    check(load_cg_programs(kCgPrograms, why), std::string("the game's Cg programs from ") + kCgPrograms + (why.empty() ? "" : ": " + why));
+    const bool loaded = load_cg_programs(kCgPrograms, why);
+    check(loaded, std::string("the game's Cg programs from ") + kCgPrograms + (why.empty() ? "" : ": " + why));
 }
 
 // A 32-bit line strip whose indices are 65536 and 65537: a horizontal line through the middle
