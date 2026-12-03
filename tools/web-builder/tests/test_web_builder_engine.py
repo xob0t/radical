@@ -243,6 +243,24 @@ class WebBuilderEngineTests(unittest.TestCase):
         self.assertFalse(any(p.startswith('il2cpp_data/') for p in paths))
         self.assertFalse((out_base / 'il2cpp_data').exists())
 
+    def test_export_web_base_replaces_existing_dir_without_stale_il2cpp_data(self):
+        pack_dir, _loaded, il2cpp_vpk, schemas_dir = self._make_synthetic_pack_and_vpk(backend='il2cpp')
+        out_base = self.tmp / 'out-shared' / 'base'
+        export_base.export_web_base(
+            pack_dir, il2cpp_vpk, 'Build 1', schemas_dir, ('6000.0.60f1',),
+            out_base, version='v-il2cpp', require_current_radical=False,
+        )
+        self.assertTrue((out_base / 'il2cpp_data' / 'Metadata' / 'global-metadata.dat').is_file())
+
+        pack_dir, _loaded, dn2cpp_vpk, schemas_dir = self._make_synthetic_pack_and_vpk(backend='dn2cpp')
+        manifest = export_base.export_web_base(
+            pack_dir, dn2cpp_vpk, 'Build 1', schemas_dir, ('6000.0.60f1',),
+            out_base, version='v-dn2cpp', require_current_radical=False,
+        )
+        self.assertEqual(manifest['aot_backend'], 'dn2cpp')
+        self.assertFalse((out_base / 'il2cpp_data').exists())
+        self.assertEqual((out_base / 'version.txt').read_text(encoding='utf-8').strip(), 'v-dn2cpp')
+
     def test_export_web_base_dn2cpp_rejects_il2cpp_data_and_backend_mismatch(self):
         pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(
             backend='dn2cpp', include_il2cpp_data=True

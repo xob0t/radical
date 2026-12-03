@@ -415,44 +415,46 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
             raise ExportError(f'invalid schema name {ver!r}')
         schema_blobs.append((f'typetrees/{name}', _read_regular_bytes(schemas_root / name)))
 
-    base = Path(out_base_dir)
-    base.mkdir(parents=True, exist_ok=True)
-    exported = []
-
-    def write_entry(rel_path, data):
-        dst = base / rel_path
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(data)
-        exported.append({'path': rel_path, 'size': len(data), 'sha256': _sha256_bytes(data)})
-
-    with zipfile.ZipFile(io.BytesIO(vpk_bytes), 'r') as zf:
-        write_entry('eboot.bin', zf.read('eboot.bin'))
-        write_entry('param.sfo', zf.read('sce_sys/param.sfo'))
-        for info in sorted(zf.infolist(), key=lambda x: x.filename):
-            if info.is_dir() or not info.filename.startswith('il2cpp_data/'):
-                continue
-            if '..' in info.filename.split('/') or not REL_PATH_RE.fullmatch(info.filename):
-                raise ExportError(f'{vpk_path}: unsafe member path {info.filename!r}')
-            write_entry(info.filename, zf.read(info.filename))
-
-    for rel_path, blob in schema_blobs:
-        write_entry(rel_path, blob)
-
-    write_entry('radical-game.txt', cfg_bytes)
-    write_entry('version.txt', (str(version).strip() + '\n').encode('utf-8'))
-
     api = _load_api()
-    manifest = {
-        'format': BASE_MANIFEST_FORMAT,
-        'api': {k: api[k] for k in ('pipeline', 'vita_target', 'texture_pack', 'web_builder') if k in api},
-        'aot_backend': prov['aot_backend'],
-        'layout': layout,
-        'title_id': game_pack.vita.title_id,
-        'title': game_pack.vita.title,
-        'platform': game_pack.vita.platform,
-        'build': build_name,
-        'provenance': prov,
-        'files': exported,
-    }
-    (base / 'base-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-    return manifest
+
+    def _populate(stage_dir):
+        exported = []
+
+        def write_entry(rel_path, data):
+            dst = stage_dir / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            exported.append({'path': rel_path, 'size': len(data), 'sha256': _sha256_bytes(data)})
+
+        with zipfile.ZipFile(io.BytesIO(vpk_bytes), 'r') as zf:
+            write_entry('eboot.bin', zf.read('eboot.bin'))
+            write_entry('param.sfo', zf.read('sce_sys/param.sfo'))
+            for info in sorted(zf.infolist(), key=lambda x: x.filename):
+                if info.is_dir() or not info.filename.startswith('il2cpp_data/'):
+                    continue
+                if '..' in info.filename.split('/') or not REL_PATH_RE.fullmatch(info.filename):
+                    raise ExportError(f'{vpk_path}: unsafe member path {info.filename!r}')
+                write_entry(info.filename, zf.read(info.filename))
+
+        for rel_path, blob in schema_blobs:
+            write_entry(rel_path, blob)
+
+        write_entry('radical-game.txt', cfg_bytes)
+        write_entry('version.txt', (str(version).strip() + '\n').encode('utf-8'))
+
+        manifest = {
+            'format': BASE_MANIFEST_FORMAT,
+            'api': {k: api[k] for k in ('pipeline', 'vita_target', 'texture_pack', 'web_builder') if k in api},
+            'aot_backend': prov['aot_backend'],
+            'layout': layout,
+            'title_id': game_pack.vita.title_id,
+            'title': game_pack.vita.title,
+            'platform': game_pack.vita.platform,
+            'build': build_name,
+            'provenance': prov,
+            'files': exported,
+        }
+        (stage_dir / 'base-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+        return manifest
+
+    return stage_into_temp_and_swap(Path(out_base_dir), _populate)
