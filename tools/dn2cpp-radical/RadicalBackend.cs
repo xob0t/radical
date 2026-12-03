@@ -123,43 +123,49 @@ internal sealed class RadicalBackend : IEmitBackend
             }
         }
         // Transitively root serialized List<T> and [Serializable] field types referenced by game scripts
-        // so dn2cpp emits their struct layouts and TypeInfos even if C# never explicitly calls `new`,
-        // without rooting unrelated CoreLib/BCL List<T> specializations (e.g. System.Net.Http internals).
+        // (including fields declared on abstract/concrete base classes) so dn2cpp emits their struct layouts,
+        // TypeInfos, and allocation/constructor roots even if C# never explicitly calls `new`, without rooting
+        // unrelated CoreLib/BCL List<T> specializations (e.g. System.Net.Http internals).
+        var scanned = new HashSet<ClassInfo>();
         while (worklist.Count > 0)
         {
             var cur = worklist.Dequeue();
-            foreach (var f in cur.Fields)
+            for (ClassInfo? walk = cur; walk is not null; walk = walk.BaseClass)
             {
-                if (f.IsStatic || f.IsLiteral) continue;
-                var ft = f.Type;
-                if (ft.Kind == TypeKind.SZArray && ft.Element is not null) ft = ft.Element;
-                if (ft.Kind != TypeKind.Class || ft.Class is not { } fc || IsOpenGenericClass(fc) || fc.IsInterface)
-                    continue;
-                if (IsClosedGenericList(fc))
+                if (IsOpenGenericClass(walk) || walk.IsInterface) break;
+                if (RadicalCallIntrinsics.IsCoreLibOrBcl(walk.Module.AssemblyName ?? "")) break;
+                if (!scanned.Add(walk)) break;
+                foreach (var f in walk.Fields)
                 {
-                    _seededListClasses.Add(fc);
-                    if (yielded.Add(fc))
-                        yield return fc;
-                    // If T in List<T> is a non-CoreLib [Serializable] class, root it too.
-                    var elem = fc.Context.TypeArgs[0];
-                    if (elem.Kind == TypeKind.Class && elem.Class is { } ec
-                        && !IsOpenGenericClass(ec) && !ec.IsInterface && !ec.IsAbstract
-                        && !RadicalCallIntrinsics.IsCoreLibOrBcl(ec.Module.AssemblyName ?? "")
-                        && !ec.Handle.IsNil
-                        && ((uint)ec.Module.Reader.GetTypeDefinition(ec.Handle).Attributes & 0x2000u) != 0
-                        && yielded.Add(ec))
+                    if (f.IsStatic || f.IsLiteral) continue;
+                    var ft = f.Type;
+                    if (ft.Kind == TypeKind.SZArray && ft.Element is not null) ft = ft.Element;
+                    if (ft.Kind != TypeKind.Class || ft.Class is not { } fc || IsOpenGenericClass(fc) || fc.IsInterface)
+                        continue;
+                    if (IsClosedGenericList(fc))
                     {
-                        worklist.Enqueue(ec);
-                        yield return ec;
+                        _seededListClasses.Add(fc);
+                        if (yielded.Add(fc))
+                            yield return fc;
+                        // If T in List<T> is a non-CoreLib [Serializable] class, scan/root it too.
+                        var elem = fc.Context.TypeArgs[0];
+                        if (elem.Kind == TypeKind.Class && elem.Class is { } ec
+                            && !IsOpenGenericClass(ec) && !ec.IsInterface
+                            && !RadicalCallIntrinsics.IsCoreLibOrBcl(ec.Module.AssemblyName ?? "")
+                            && !ec.Handle.IsNil
+                            && ((uint)ec.Module.Reader.GetTypeDefinition(ec.Handle).Attributes & 0x2000u) != 0)
+                        {
+                            if (!scanned.Contains(ec)) worklist.Enqueue(ec);
+                            if (!ec.IsAbstract && yielded.Add(ec)) yield return ec;
+                        }
                     }
-                }
-                else if (!RadicalCallIntrinsics.IsCoreLibOrBcl(fc.Module.AssemblyName ?? "")
-                         && !fc.Handle.IsNil
-                         && ((uint)fc.Module.Reader.GetTypeDefinition(fc.Handle).Attributes & 0x2000u) != 0
-                         && !fc.IsAbstract && yielded.Add(fc))
-                {
-                    worklist.Enqueue(fc);
-                    yield return fc;
+                    else if (!RadicalCallIntrinsics.IsCoreLibOrBcl(fc.Module.AssemblyName ?? "")
+                             && !fc.Handle.IsNil
+                             && ((uint)fc.Module.Reader.GetTypeDefinition(fc.Handle).Attributes & 0x2000u) != 0)
+                    {
+                        if (!scanned.Contains(fc)) worklist.Enqueue(fc);
+                        if (!fc.IsAbstract && yielded.Add(fc)) yield return fc;
+                    }
                 }
             }
         }
