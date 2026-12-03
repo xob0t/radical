@@ -112,6 +112,14 @@ void cache_live_object(Object* o, uint64_t epoch) {
 
 std::atomic<ObjectDestroyHook> g_destroy_hook{nullptr};
 
+// Graveyard: logically destroyed Objects wait here until a safe point (frame boundary or top-level
+// scene load/unload) so raw Object* pointers held across managed callbacks remain valid to check
+// `is_destroyed()` without use-after-free.
+std::mutex g_graveyard_mutex;
+std::vector<Object*> g_graveyard;
+std::atomic<size_t> g_graveyard_count{0};
+std::atomic<GraveyardFlushHook> g_graveyard_flush_hook{nullptr};
+
 int32_t slot_id(uint32_t s) { return -int32_t(s) - 1; }
 
 // Under g_objects_mutex.
@@ -370,8 +378,45 @@ bool Object::is_component() const {
     return false;
 }
 
-Component::~Component() {
-    begin_destroy();
+void retire_object(Object* o) {
+    if (!o || o->destroyed) return;
+    o->destroying = true;
+    o->destroyed = true;
+    o->begin_destroy();
+    o->on_retire();
+    o->retired_ = true;
+    {
+        std::lock_guard<std::mutex> lock(g_graveyard_mutex);
+        g_graveyard.push_back(o);
+        g_graveyard_count.store(g_graveyard.size(), std::memory_order_release);
+    }
+}
+
+void set_graveyard_flush_hook(GraveyardFlushHook hook) {
+    g_graveyard_flush_hook.store(hook, std::memory_order_release);
+}
+
+void flush_graveyard() {
+    if (g_graveyard_count.load(std::memory_order_acquire) == 0) return;
+    if (GraveyardFlushHook hook = g_graveyard_flush_hook.load(std::memory_order_acquire)) hook();
+    for (;;) {
+        std::vector<Object*> dead;
+        {
+            std::lock_guard<std::mutex> lock(g_graveyard_mutex);
+            if (g_graveyard.empty()) {
+                g_graveyard_count.store(0, std::memory_order_release);
+                break;
+            }
+            dead.swap(g_graveyard);
+            g_graveyard_count.store(0, std::memory_order_release);
+        }
+        for (Object* o : dead) delete o;
+    }
+}
+
+size_t graveyard_size() { return g_graveyard_count.load(std::memory_order_acquire); }
+
+void Component::unlink_component() {
     if (game_object) {
         auto& comps = game_object->components;
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
@@ -379,8 +424,14 @@ Component::~Component() {
     }
 }
 
-Transform::~Transform() {
+void Component::on_retire() { unlink_component(); }
+
+Component::~Component() {
     begin_destroy();
+    if (!retired_) unlink_component();
+}
+
+void Transform::unlink_transform() {
     if (parent) {
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
@@ -392,13 +443,79 @@ Transform::~Transform() {
     children.clear();
 }
 
-GameObject::~GameObject() {
+void Transform::on_retire() {
+    unlink_transform();
+    Component::on_retire();
+}
+
+Transform::~Transform() {
     begin_destroy();
+    if (!retired_) unlink_transform();
+}
+
+void GameObject::unlink_game_object() {
     // Unlink without deleting components: components may be owned independently (e.g. AssetDatabase cache).
     for (Component* c : components) {
         if (c && c->game_object == this) c->game_object = nullptr;
     }
     components.clear();
+}
+
+void GameObject::on_retire() { unlink_game_object(); }
+
+GameObject::~GameObject() {
+    begin_destroy();
+    if (!retired_) unlink_game_object();
+}
+
+Object* PlayableDirector::playable_asset() const {
+    return playable_asset_id ? find_object(playable_asset_id) : nullptr;
+}
+
+void PlayableDirector::set_playable_asset(Object* o) {
+    playable_asset_id = (o && !o->destroyed) ? o->instance_id : 0;
+}
+
+namespace {
+
+void detach_animation_clip(AnimationClip* clip) {
+    for (ClassID cid : {ClassID::AnimatorController, ClassID::AnimatorOverrideController}) {
+        for (Object* o : objects_of_class_raw(cid)) {
+            auto* ctrl = static_cast<RuntimeAnimatorController*>(o);
+            for (AnimationClip*& c : ctrl->clips)
+                if (c == clip) c = nullptr;
+            ctrl->overrides.erase(std::remove_if(ctrl->overrides.begin(), ctrl->overrides.end(),
+                                                 [clip](const auto& p) { return p.first == clip || p.second == clip; }),
+                                  ctrl->overrides.end());
+        }
+    }
+}
+
+void detach_animator_controller(RuntimeAnimatorController* ctrl) {
+    for (Object* o : objects_of_class_raw(ClassID::Animator)) {
+        auto* a = static_cast<Animator*>(o);
+        if (a->controller == ctrl) a->controller = nullptr;
+    }
+    for (Object* o : objects_of_class_raw(ClassID::AnimatorOverrideController)) {
+        auto* ov = static_cast<RuntimeAnimatorController*>(o);
+        if (ov->base_controller == ctrl) ov->base_controller = nullptr;
+    }
+}
+
+}  // namespace
+
+void AnimationClip::on_retire() { detach_animation_clip(this); }
+
+AnimationClip::~AnimationClip() {
+    begin_destroy();
+    if (!retired_) detach_animation_clip(this);
+}
+
+void RuntimeAnimatorController::on_retire() { detach_animator_controller(this); }
+
+RuntimeAnimatorController::~RuntimeAnimatorController() {
+    begin_destroy();
+    if (!retired_) detach_animator_controller(this);
 }
 
 Transform* GameObject::transform() const {
@@ -426,21 +543,49 @@ Vector3 Transform::position() const {
     return p;
 }
 
-static Quaternion quat_conjugate(const Quaternion& q) { return {-q.x, -q.y, -q.z, q.w}; }
+static Quaternion quat_normalize(const Quaternion& q) {
+    const float len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (len2 <= 0.0f) return {0.0f, 0.0f, 0.0f, 1.0f};
+    const float inv = 1.0f / std::sqrt(len2);
+    return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+static Quaternion quat_inverse(const Quaternion& q) {
+    const Quaternion n = quat_normalize(q);
+    return {-n.x, -n.y, -n.z, n.w};
+}
+
+// Applies the inverse of `a`'s local scale (zero axes map to zero, as Unity's inverse does).
+static Vector3 divide_scale(const Vector3& v, const Vector3& s) {
+    return {s.x != 0.0f ? v.x / s.x : 0.0f, s.y != 0.0f ? v.y / s.y : 0.0f, s.z != 0.0f ? v.z / s.z : 0.0f};
+}
+
+// World -> local of `t` for a direction (rotation and scale only). Root first, no allocation.
+static Vector3 inverse_transform_vector(const Transform* t, Vector3 v) {
+    if (!t) return v;
+    if (t->parent) v = inverse_transform_vector(t->parent, v);
+    return divide_scale(rotate(quat_inverse(t->local_rotation), v), t->local_scale);
+}
+
+// World -> local of `t` for a point. Root first, no allocation.
+static Vector3 inverse_transform_point(const Transform* t, Vector3 p) {
+    if (!t) return p;
+    if (t->parent) p = inverse_transform_point(t->parent, p);
+    p = {p.x - t->local_position.x, p.y - t->local_position.y, p.z - t->local_position.z};
+    return divide_scale(rotate(quat_inverse(t->local_rotation), p), t->local_scale);
+}
+
+Vector3 Transform::transform_vector(const Vector3& local_v) const {
+    Vector3 v = local_v;
+    for (const Transform* t = this; t; t = t->parent) {
+        v = {v.x * t->local_scale.x, v.y * t->local_scale.y, v.z * t->local_scale.z};
+        v = rotate(t->local_rotation, v);
+    }
+    return v;
+}
 
 void Transform::set_position(const Vector3& world_pos) {
-    if (!parent) {
-        local_position = world_pos;
-        return;
-    }
-    Vector3 p_pos = parent->position();
-    Quaternion p_rot = parent->rotation();
-    Vector3 p_scale = parent->lossy_scale();
-    Vector3 diff = {world_pos.x - p_pos.x, world_pos.y - p_pos.y, world_pos.z - p_pos.z};
-    Vector3 unrot = rotate(quat_conjugate(p_rot), diff);
-    local_position = {p_scale.x != 0 ? unrot.x / p_scale.x : 0.0f,
-                      p_scale.y != 0 ? unrot.y / p_scale.y : 0.0f,
-                      p_scale.z != 0 ? unrot.z / p_scale.z : 0.0f};
+    local_position = parent ? inverse_transform_point(parent, world_pos) : world_pos;
 }
 
 Quaternion Transform::rotation() const {
@@ -454,22 +599,31 @@ void Transform::set_rotation(const Quaternion& world_rot) {
         local_rotation = world_rot;
         return;
     }
-    local_rotation = quat_conjugate(parent->rotation()) * world_rot;
+    local_rotation = quat_inverse(parent->rotation()) * world_rot;
 }
 
 Vector3 Transform::lossy_scale() const {
-    Vector3 s = local_scale;
-    for (const Transform* t = parent; t; t = t->parent)
-        s = {s.x * t->local_scale.x, s.y * t->local_scale.y, s.z * t->local_scale.z};
-    return s;
+    if (!parent) return local_scale;
+    const Quaternion inv_rot = quat_inverse(rotation());
+    const Vector3 cx = rotate(inv_rot, transform_vector({1.0f, 0.0f, 0.0f}));
+    const Vector3 cy = rotate(inv_rot, transform_vector({0.0f, 1.0f, 0.0f}));
+    const Vector3 cz = rotate(inv_rot, transform_vector({0.0f, 0.0f, 1.0f}));
+    return {cx.x, cy.y, cz.z};
 }
 
 void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     if (new_parent == this || parent == new_parent) return;
     if (new_parent && new_parent->is_child_of(this)) return;  // prevent cycle
-    Vector3 world_pos = position();
-    Quaternion world_rot = rotation();
-    Vector3 world_scale = lossy_scale();
+    Vector3 world_pos{};
+    Quaternion world_rot{0.0f, 0.0f, 0.0f, 1.0f};
+    Vector3 world_x{}, world_y{}, world_z{};
+    if (world_position_stays) {
+        world_pos = position();
+        world_rot = rotation();
+        world_x = transform_vector({1.0f, 0.0f, 0.0f});
+        world_y = transform_vector({0.0f, 1.0f, 0.0f});
+        world_z = transform_vector({0.0f, 0.0f, 1.0f});
+    }
     if (parent) {
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
@@ -490,14 +644,12 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     if (world_position_stays) {
         set_position(world_pos);
         set_rotation(world_rot);
-        if (parent) {
-            Vector3 ps = parent->lossy_scale();
-            local_scale = {ps.x != 0.0f ? world_scale.x / ps.x : 0.0f,
-                           ps.y != 0.0f ? world_scale.y / ps.y : 0.0f,
-                           ps.z != 0.0f ? world_scale.z / ps.z : 0.0f};
-        } else {
-            local_scale = world_scale;
-        }
+        // Extract local scale along the new local axes from parent^-1 * childWorldRotScale, matching Unity.
+        const Quaternion inv_local_rot = quat_inverse(local_rotation);
+        const Vector3 lx = rotate(inv_local_rot, inverse_transform_vector(parent, world_x));
+        const Vector3 ly = rotate(inv_local_rot, inverse_transform_vector(parent, world_y));
+        const Vector3 lz = rotate(inv_local_rot, inverse_transform_vector(parent, world_z));
+        local_scale = {lx.x, ly.y, lz.z};
     }
 }
 
@@ -835,6 +987,13 @@ bool Animator::is_in_transition(int32_t layer) const {
     return layer_states[size_t(layer)].transition_duration > 0.0f;
 }
 
+float Animator::transition_progress(int32_t layer) const {
+    if (layer < 0 || size_t(layer) >= layer_states.size()) return 0.0f;
+    const auto& lst = layer_states[size_t(layer)];
+    if (lst.transition_duration <= 0.0f) return 0.0f;
+    return std::clamp(lst.transition_time / lst.transition_duration, 0.0f, 1.0f);
+}
+
 const RuntimeAnimatorController::State* Animator::current_state(int32_t layer, float* out_norm_time) {
     ensure_initialized();
     if (!controller || !object_from_ptr(reinterpret_cast<intptr_t>(controller))) return nullptr;
@@ -859,23 +1018,33 @@ const RuntimeAnimatorController::State* Animator::next_state(int32_t layer, floa
     return &ls[size_t(layer)].states[size_t(lst.next_state_index)];
 }
 
-AnimationClip* Animator::current_clip(int32_t layer) {
+AnimationClip* Animator::current_clip(int32_t layer, float* out_weight) {
     const auto* st = current_state(layer);
-    if (!st || !controller) return nullptr;
-    return controller->resolve_clip(st->clip_index);
+    if (!st || !controller) {
+        if (out_weight) *out_weight = 0.0f;
+        return nullptr;
+    }
+    AnimationClip* clip = controller->resolve_clip(st->clip_index);
+    if (out_weight) *out_weight = clip ? (is_in_transition(layer) ? (1.0f - transition_progress(layer)) : 1.0f) : 0.0f;
+    return clip;
 }
 
-AnimationClip* Animator::next_clip(int32_t layer) {
+AnimationClip* Animator::next_clip(int32_t layer, float* out_weight) {
     const auto* st = next_state(layer);
-    if (!st || !controller) return nullptr;
-    return controller->resolve_clip(st->clip_index);
+    if (!st || !controller) {
+        if (out_weight) *out_weight = 0.0f;
+        return nullptr;
+    }
+    AnimationClip* clip = controller->resolve_clip(st->clip_index);
+    if (out_weight) *out_weight = clip ? transition_progress(layer) : 0.0f;
+    return clip;
 }
 
 namespace {
 
 std::mutex g_native_types_mutex;
 std::unordered_set<NativeRectOffset*> g_rect_offsets;
-std::unordered_set<NativeAnimationCurve*> g_anim_curves;
+std::unordered_map<NativeAnimationCurve*, std::shared_ptr<NativeAnimationCurve>> g_anim_curves;
 
 }  // namespace
 
@@ -904,6 +1073,7 @@ void destroy_rect_offset(intptr_t ptr) {
 }
 
 float NativeAnimationCurve::evaluate(float time) const {
+    std::lock_guard<std::mutex> lock(mutex);
     if (keys.empty()) return 0.0f;
     if (keys.size() == 1) return keys[0].value;
     const float t0 = keys.front().time;
@@ -933,15 +1103,56 @@ float NativeAnimationCurve::evaluate(float time) const {
         time = wrap_time(time, post_wrap_mode);
     }
 
+    if (time <= t0) return keys.front().value;
+    if (time >= t1) return keys.back().value;
+
+    // Select [k0, k1] with k0.time <= time < k1.time so stepped segments switch at the exact next key time.
     size_t idx = 0;
-    while (idx + 1 < keys.size() && keys[idx + 1].time < time) idx++;
+    while (idx + 1 < keys.size() && keys[idx + 1].time <= time) idx++;
     if (idx + 1 >= keys.size()) return keys.back().value;
 
     const NativeKeyframe& k0 = keys[idx];
     const NativeKeyframe& k1 = keys[idx + 1];
+    if (time == k0.time) return k0.value;
     const float dt = k1.time - k0.time;
     if (dt <= 0.0f) return k0.value;
     if (std::isinf(k0.out_tangent) || std::isinf(k1.in_tangent)) return k0.value;
+
+    // WeightedMode: 0 None, 1 In, 2 Out, 3 Both.
+    const bool k0_weighted = (k0.weighted_mode == 2 || k0.weighted_mode == 3);
+    const bool k1_weighted = (k1.weighted_mode == 1 || k1.weighted_mode == 3);
+    if (k0_weighted || k1_weighted) {
+        constexpr double kDefaultWeight = 1.0 / 3.0;
+        const double w0 = k0_weighted ? std::clamp(double(k0.out_weight), 0.0, 1.0) : kDefaultWeight;
+        const double w1 = k1_weighted ? std::clamp(double(k1.in_weight), 0.0, 1.0) : kDefaultWeight;
+        const double x = std::clamp(double(time - k0.time) / double(dt), 0.0, 1.0);
+        // X(s) = 3*w0*(1-s)^2*s + 3*(1-w1)*(1-s)*s^2 + s^3 = a*s^3 + b*s^2 + c*s, monotonic on [0,1].
+        const double a = 3.0 * w0 + 3.0 * w1 - 2.0;
+        const double b = 3.0 * (1.0 - 2.0 * w0 - w1);
+        const double c = 3.0 * w0;
+        double lo = 0.0, hi = 1.0, s = x;
+        for (int iter = 0; iter < 32; iter++) {
+            const double f = ((a * s + b) * s + c) * s - x;
+            if (std::fabs(f) < 1e-9) break;
+            if (f < 0.0) lo = s;
+            else hi = s;
+            const double df = (3.0 * a * s + 2.0 * b) * s + c;
+            double next = (df > 1e-9) ? (s - f / df) : 0.5 * (lo + hi);
+            if (next <= lo || next >= hi) next = 0.5 * (lo + hi);
+            if (std::fabs(next - s) < 1e-9) {
+                s = next;
+                break;
+            }
+            s = next;
+        }
+        const double y0 = k0.value;
+        const double y1 = k1.value;
+        const double p1y = y0 + w0 * double(dt) * double(k0.out_tangent);
+        const double p2y = y1 - w1 * double(dt) * double(k1.in_tangent);
+        const double omt = 1.0 - s;
+        const double y = omt * omt * omt * y0 + 3.0 * omt * omt * s * p1y + 3.0 * omt * s * s * p2y + s * s * s * y1;
+        return float(y);
+    }
 
     const float u = (time - k0.time) / dt;
     const float u2 = u * u;
@@ -953,7 +1164,7 @@ float NativeAnimationCurve::evaluate(float time) const {
     return h00 * k0.value + h10 * dt * k0.out_tangent + h01 * k1.value + h11 * dt * k1.in_tangent;
 }
 
-int32_t NativeAnimationCurve::add_key(const NativeKeyframe& key) {
+int32_t NativeAnimationCurve::add_key_locked(const NativeKeyframe& key) {
     for (const auto& k : keys)
         if (k.time == key.time) return -1;
     auto it = std::upper_bound(keys.begin(), keys.end(), key.time,
@@ -963,9 +1174,14 @@ int32_t NativeAnimationCurve::add_key(const NativeKeyframe& key) {
     return idx;
 }
 
+int32_t NativeAnimationCurve::add_key(const NativeKeyframe& key) {
+    std::lock_guard<std::mutex> lock(mutex);
+    return add_key_locked(key);
+}
+
 NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys, size_t count, int32_t pre_wrap,
                                              int32_t post_wrap, int32_t rot_order) {
-    auto* curve = new NativeAnimationCurve();
+    auto curve = std::make_shared<NativeAnimationCurve>();
     if (keys && count > 0) {
         curve->keys.assign(keys, keys + count);
         std::stable_sort(curve->keys.begin(), curve->keys.end(),
@@ -974,9 +1190,18 @@ NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys, size_t 
     curve->pre_wrap_mode = pre_wrap;
     curve->post_wrap_mode = post_wrap;
     curve->rotation_order = rot_order;
+    NativeAnimationCurve* raw = curve.get();
     std::lock_guard<std::mutex> lock(g_native_types_mutex);
-    g_anim_curves.insert(curve);
-    return curve;
+    g_anim_curves.emplace(raw, std::move(curve));
+    return raw;
+}
+
+std::shared_ptr<NativeAnimationCurve> acquire_animation_curve(intptr_t ptr) {
+    if (!ptr) return nullptr;
+    auto* curve = reinterpret_cast<NativeAnimationCurve*>(ptr);
+    std::lock_guard<std::mutex> lock(g_native_types_mutex);
+    auto it = g_anim_curves.find(curve);
+    return it == g_anim_curves.end() ? nullptr : it->second;
 }
 
 NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr) {
@@ -989,11 +1214,15 @@ NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr) {
 void destroy_animation_curve(intptr_t ptr) {
     if (!ptr) return;
     auto* curve = reinterpret_cast<NativeAnimationCurve*>(ptr);
+    std::shared_ptr<NativeAnimationCurve> doomed;
     {
         std::lock_guard<std::mutex> lock(g_native_types_mutex);
-        if (!g_anim_curves.erase(curve)) return;
+        auto it = g_anim_curves.find(curve);
+        if (it == g_anim_curves.end()) return;
+        doomed = std::move(it->second);
+        g_anim_curves.erase(it);
     }
-    delete curve;
+    // Release outside g_native_types_mutex.
 }
 
 }  // namespace radical

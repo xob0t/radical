@@ -38,6 +38,7 @@ class Texture2D final : public Texture {
 public:
     Texture2D() : Texture(ClassID::Texture2D, DeferRegister{}) { register_object(); }
     ~Texture2D() override;
+    void on_retire() override;
     int32_t texture_format = 4;  // TextureFormat
     bool readable = true;
     // CPU copy, RGBA8 rows bottom first (Unity's row order) for run-time textures; the decoded
@@ -73,6 +74,7 @@ class RenderTexture final : public Texture {
 public:
     RenderTexture() : Texture(ClassID::RenderTexture, DeferRegister{}) { register_object(); }
     ~RenderTexture() override;
+    void on_retire() override;
     int32_t color_format = 8;   // GraphicsFormat, None for depth-only
     int32_t depth_format = 0;   // GraphicsFormat of the depth/stencil buffer, None for none
     int32_t stencil_format = 0;
@@ -146,6 +148,7 @@ class Mesh final : public Object {
 public:
     Mesh() : Object(ClassID::Mesh, DeferRegister{}) { register_object(); }
     ~Mesh() override;
+    void on_retire() override;
     static constexpr int kChannels = 14;  // VertexAttribute: Position, Normal, Tangent, Color,
                                           // TexCoord0..7, BlendWeight, BlendIndices
 
@@ -238,7 +241,8 @@ private:
 class Shader final : public Object {
 public:
     Shader() : Object(ClassID::Shader, DeferRegister{}) { register_object(); }
-    ~Shader() override { begin_destroy(); }
+    ~Shader() override;
+    void on_retire() override;
     std::shared_ptr<ShaderData> data;
     int maximum_lod = -1;
 };

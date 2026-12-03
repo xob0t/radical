@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "assets/managed_fields.h"
 #include "assets/scene.h"
@@ -150,7 +151,7 @@ bool active_and_enabled(MonoBehaviour* mb) {
 
 // Sends one message. Returns false if the script threw.
 bool send(MonoBehaviour* mb, const MethodInfo* method, const char* message, void** args = nullptr) {
-    if (!method) return true;
+    if (!method || !mb || mb->destroyed) return true;  // a destroyed script's wrapper is gone: never make a new one
     Il2CppObject* self = managed::wrapper_of(mb);
     if (!self) return true;
     std::string what = managed::class_full_name(mb->managed_class) + "." + message;
@@ -206,8 +207,10 @@ void send_disable(MonoBehaviour* mb) {
     send(mb, m.on_disable, "OnDisable");
 }
 
+// OnDestroy goes to each awoken script exactly once, even when a nested destroy reaches it again.
 void send_destroy(MonoBehaviour* mb) {
-    if (!mb || !mb->did_awake) return;
+    if (!mb || mb->destroyed || mb->on_destroy_sent || !mb->did_awake) return;
+    mb->on_destroy_sent = true;
     const Messages& m = messages_of(mb->managed_class);
     if (!m.on_destroy) return;
     struct PhaseGuard {
@@ -226,7 +229,11 @@ std::vector<PendingDestroy> g_pending_destroys;
 
 // --- AsyncOperation & deferred scene loading ---------------------------------------------
 
-enum class AsyncScenePhase { None, Queued, ReadyToActivate };
+// Unity's scene operations run one at a time in request order: a load held at 0.9 by
+// allowSceneActivation = false blocks every operation queued after it. SceneManager.LoadScene
+// (mustCompleteNextFrame) forces the operations before it, and itself, to finish on the next frame.
+// AsyncOperation.completed fires later in that frame, with the coroutines that run after Update.
+enum class SceneOpKind { None, Load, Unload };
 
 struct AsyncOpState {
     intptr_t id = 0;
@@ -235,10 +242,12 @@ struct AsyncOpState {
     int32_t priority = 0;
     bool allow_scene_activation = true;
     void* managed_handle = nullptr;  // weak GC handle; freed only on the player thread
-    AsyncScenePhase scene_phase = AsyncScenePhase::None;
+    SceneOpKind kind = SceneOpKind::None;
+    bool reached_head = false;        // has been the head of the queue for a frame (a load is at 0.9)
     std::string scene_name_or_path;
     int32_t scene_build_index = -1;
     int32_t scene_load_mode = 0;
+    int32_t scene_handle = 0;  // Unload: the scene
     bool must_complete_next_frame = false;
 };
 
@@ -246,7 +255,8 @@ std::mutex g_async_ops_mutex;
 intptr_t g_next_async_op_id = 1;
 std::unordered_map<intptr_t, std::shared_ptr<AsyncOpState>> g_async_ops;
 std::vector<void*> g_async_op_handles_to_free;
-std::vector<std::shared_ptr<AsyncOpState>> g_pending_scene_ops;
+std::vector<std::shared_ptr<AsyncOpState>> g_pending_scene_ops;   // request order
+std::vector<std::shared_ptr<AsyncOpState>> g_completed_scene_ops;  // completed, `completed` not sent yet
 
 void drain_async_op_handles() {
     std::vector<void*> to_free;
@@ -259,6 +269,7 @@ void drain_async_op_handles() {
 }
 
 void invoke_dn2cpp_action1(Il2CppObject* del, Il2CppObject* arg);
+FieldInfo* find_field_hier(Il2CppClass* klass, const char* name);
 template <class T>
 bool read_field_val(Il2CppObject* obj, const char* name, T* out);
 
@@ -275,12 +286,17 @@ void fire_async_op_completed(const std::shared_ptr<AsyncOpState>& op) {
     std::string saved = icalls::current_phase();
     icalls::set_phase("AsyncOperation.InvokeCompletionEvent");
     if (il2cpp::il2cpp_array_data_ptr) {
-        Il2CppObject* del = nullptr;
-        if (read_field_val(self, "m_completeCallback", &del) && del) {
-            try {
-                invoke_dn2cpp_action1(del, self);
-            } catch (...) {
-                RERROR("scene", "exception while invoking AsyncOperation.completed");
+        // dn2cpp: what AsyncOperation.InvokeCompletionEvent does: call m_completeCallback, then clear it.
+        if (FieldInfo* f = find_field_hier(k, "m_completeCallback")) {
+            auto* slot = reinterpret_cast<uint8_t*>(self) + il2cpp::il2cpp_field_get_offset(f);
+            Il2CppObject* del = *reinterpret_cast<Il2CppObject**>(slot);
+            if (del) {
+                try {
+                    invoke_dn2cpp_action1(del, self);
+                } catch (...) {
+                    RERROR("scene", "exception while invoking AsyncOperation.completed");
+                }
+                managed::store_ref(self, slot, nullptr);
             }
         }
     } else if (const MethodInfo* m = il2cpp::il2cpp_class_get_method_from_name(k, "InvokeCompletionEvent", 0)) {
@@ -289,47 +305,58 @@ void fire_async_op_completed(const std::shared_ptr<AsyncOpState>& op) {
     icalls::set_phase(saved);
 }
 
+// Sends AsyncOperation.completed for the scene operations finished this frame, in completion order.
+void fire_completed_scene_ops() {
+    if (g_completed_scene_ops.empty()) return;
+    std::vector<std::shared_ptr<AsyncOpState>> batch;
+    batch.swap(g_completed_scene_ops);
+    for (const std::shared_ptr<AsyncOpState>& op : batch) fire_async_op_completed(op);
+}
+
 void tick_async_scene_ops() {
     drain_async_op_handles();
     if (g_pending_scene_ops.empty()) return;
-    // Snapshot current pending ops so newly queued loads from Awake/sceneLoaded wait for the next frame.
-    std::vector<std::shared_ptr<AsyncOpState>> batch = g_pending_scene_ops;
-    for (const std::shared_ptr<AsyncOpState>& op : batch) {
-        bool should_activate = false;
+    // Only operations requested before this tick run now: ones queued by the Awake/sceneLoaded of a
+    // load below wait for the next frame. A mustCompleteNextFrame operation forces itself and every
+    // operation before it through, past allowSceneActivation.
+    const size_t requested = g_pending_scene_ops.size();
+    size_t forced = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+        for (size_t i = 0; i < requested; i++)
+            if (g_pending_scene_ops[i]->must_complete_next_frame) forced = i + 1;
+    }
+    for (size_t processed = 0; processed < requested && !g_pending_scene_ops.empty(); processed++) {
+        std::shared_ptr<AsyncOpState> op = g_pending_scene_ops.front();
+        const bool force = processed < forced;
+        SceneOpKind kind;
         std::string name_or_path;
-        int32_t build_index = -1;
-        int32_t load_mode = 0;
+        int32_t build_index, load_mode, handle;
         {
             std::lock_guard<std::mutex> lock(g_async_ops_mutex);
-            if (op->done || op->scene_phase == AsyncScenePhase::None) continue;
-            if (op->scene_phase == AsyncScenePhase::Queued) {
-                op->scene_phase = AsyncScenePhase::ReadyToActivate;
-                op->progress = 0.9f;
+            if (op->kind == SceneOpKind::Load && !force) {
+                if (!op->reached_head) {
+                    op->reached_head = true;
+                    op->progress = 0.9f;
+                }
+                if (!op->allow_scene_activation) break;  // held at 0.9: blocks every later operation
             }
-            if (op->scene_phase == AsyncScenePhase::ReadyToActivate && op->allow_scene_activation) {
-                should_activate = true;
-                name_or_path = op->scene_name_or_path;
-                build_index = op->scene_build_index;
-                load_mode = op->scene_load_mode;
-                op->scene_phase = AsyncScenePhase::None;
-            }
+            kind = op->kind;
+            name_or_path = op->scene_name_or_path;
+            build_index = op->scene_build_index;
+            load_mode = op->scene_load_mode;
+            handle = op->scene_handle;
         }
-        if (!should_activate) continue;
-        load_scene_runtime(name_or_path, build_index, load_mode);
+        g_pending_scene_ops.erase(g_pending_scene_ops.begin());
+        if (kind == SceneOpKind::Load) load_scene_runtime(name_or_path, build_index, load_mode);
+        else if (kind == SceneOpKind::Unload) unload_scene_runtime(handle);
         {
             std::lock_guard<std::mutex> lock(g_async_ops_mutex);
             op->progress = 1.0f;
             op->done = true;
         }
-        fire_async_op_completed(op);
+        g_completed_scene_ops.push_back(op);
     }
-    g_pending_scene_ops.erase(
-        std::remove_if(g_pending_scene_ops.begin(), g_pending_scene_ops.end(),
-                       [](const std::shared_ptr<AsyncOpState>& op) {
-                           std::lock_guard<std::mutex> lock(g_async_ops_mutex);
-                           return op->done || op->scene_phase == AsyncScenePhase::None;
-                       }),
-        g_pending_scene_ops.end());
 }
 
 // --- Scene tracking ----------------------------------------------------------------------
@@ -337,6 +364,30 @@ void tick_async_scene_ops() {
 std::vector<SceneRecord> g_scenes;
 int32_t g_active_scene_handle = 0;
 int32_t g_next_scene_handle = 0;
+// Scenes being unloaded: a nested unload of one of them (from OnDisable/OnDestroy) does nothing.
+std::unordered_set<int32_t> g_unloading_scenes;
+// Instance ids of the objects a scene's file made besides GameObjects and components (meshes,
+// materials, settings objects): the scene's unload reclaims them unless something outside still
+// references them.
+std::unordered_map<int32_t, std::vector<int32_t>> g_scene_standalone_ids;
+// Nesting of load_scene_runtime/unload_scene_runtime: the graveyard is freed when the outermost one
+// ends outside any managed callback.
+int g_scene_op_depth = 0;
+
+struct SceneOpScope {
+    SceneOpScope() { g_scene_op_depth++; }
+    ~SceneOpScope() {
+        if (--g_scene_op_depth == 0 && managed::dispatch_depth() == 0) flush_graveyard();
+    }
+};
+
+void record_scene_standalone(int32_t handle, const std::vector<Object*>& objects) {
+    if (objects.empty()) return;
+    std::vector<int32_t>& ids = g_scene_standalone_ids[handle];
+    ids.reserve(ids.size() + objects.size());
+    for (Object* o : objects)
+        if (o && !o->destroyed) ids.push_back(o->instance_id);
+}
 
 std::string to_lower_ascii(std::string s) {
     for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
@@ -370,8 +421,11 @@ int32_t resolve_build_index(const std::string& name_or_path, int32_t build_index
     return -1;
 }
 
+// dn2cpp delegates are called straight through their method pointer, so they count as managed
+// dispatch here (managed::DispatchScope) as managed::invoke does.
 void invoke_dn2cpp_scene_cb1(Il2CppObject* del, int32_t a) {
     if (!del) return;
+    managed::DispatchScope dispatch;
     size_t hdr = managed::object_header_size();
     auto* base = reinterpret_cast<uint8_t*>(del);
     void* target = *reinterpret_cast<void**>(base + hdr);
@@ -385,6 +439,7 @@ void invoke_dn2cpp_scene_cb1(Il2CppObject* del, int32_t a) {
 
 void invoke_dn2cpp_scene_cb2(Il2CppObject* del, int32_t a, int32_t b) {
     if (!del) return;
+    managed::DispatchScope dispatch;
     size_t hdr = managed::object_header_size();
     auto* base = reinterpret_cast<uint8_t*>(del);
     void* target = *reinterpret_cast<void**>(base + hdr);
@@ -886,6 +941,7 @@ std::vector<Il2CppObject*> read_list_refs(Il2CppObject* list_obj) {
 
 void invoke_dn2cpp_action1(Il2CppObject* del, Il2CppObject* arg) {
     if (!del) return;
+    managed::DispatchScope dispatch;
     size_t hdr = managed::object_header_size();
     auto* base = reinterpret_cast<uint8_t*>(del);
     void* target = *reinterpret_cast<void**>(base + hdr);
@@ -941,15 +997,14 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
         Object* track_native = object_from_ptr(managed::cached_ptr(track_obj));
         if (track_native) {
             for (const auto& b : pd->scene_bindings) {
-                if (b.key == track_native && b.value) {
-                    if (b.value->class_id == ClassID::GameObject) {
-                        act_state.target = static_cast<GameObject*>(b.value);
-                    } else if (auto* c = dynamic_cast<Component*>(b.value)) {
-                        act_state.target = c->game_object;
-                    }
-                    if (act_state.target) act_state.target_id = act_state.target->instance_id;
-                    break;
-                }
+                if (b.key_id != track_native->instance_id) continue;
+                // Bindings hold instance ids: a destroyed (or replaced) value no longer resolves.
+                Object* value = b.value_id ? find_object(b.value_id) : nullptr;
+                GameObject* target = nullptr;
+                if (value && value->class_id == ClassID::GameObject) target = static_cast<GameObject*>(value);
+                else if (auto* c = dynamic_cast<Component*>(value)) target = c->game_object;
+                if (target && !target->destroyed) act_state.target_id = target->instance_id;
+                break;
             }
         }
         int32_t post = 2;
@@ -963,10 +1018,10 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
         read_field_val(clip_obj, "m_Duration", &dur);
         double end = start + dur;
         if (!muted && end > max_end) max_end = end;
-        if (is_activation && !muted && act_state.target) act_state.clips.push_back({start, end});
+        if (is_activation && !muted && act_state.target_id) act_state.clips.push_back({start, end});
     }
 
-    if (is_activation && !muted && act_state.target) pd->activation_tracks.push_back(std::move(act_state));
+    if (is_activation && !muted && act_state.target_id) pd->activation_tracks.push_back(std::move(act_state));
 
     Il2CppObject* children_list = nullptr;
     read_field_val(track_obj, "m_Children", &children_list);
@@ -978,8 +1033,9 @@ void ensure_director_parsed(PlayableDirector* pd) {
     pd->tracks_parsed = true;
     pd->activation_tracks.clear();
     pd->duration = 0.0;
-    if (!pd->playable_asset) return;
-    Il2CppObject* asset = managed::wrapper_of(pd->playable_asset);
+    Object* playable_asset = pd->playable_asset();
+    if (!playable_asset) return;
+    Il2CppObject* asset = managed::wrapper_of(playable_asset);
     if (!asset) return;
 
     double max_end = 0.0;
@@ -993,7 +1049,7 @@ void ensure_director_parsed(PlayableDirector* pd) {
     read_field_val(asset, "m_FixedDuration", &fixed_dur);
     pd->duration = (dur_mode == 1 && fixed_dur > 0.0) ? fixed_dur : max_end;
     RLOG("director", "PlayableDirector on '%s': asset '%s', duration %.3fs, %zu activation tracks",
-         pd->game_object ? pd->game_object->name.c_str() : "?", pd->playable_asset->name.c_str(), pd->duration,
+         pd->game_object ? pd->game_object->name.c_str() : "?", playable_asset->name.c_str(), pd->duration,
          pd->activation_tracks.size());
 }
 
@@ -1340,8 +1396,25 @@ void register_component_maker(const char* class_full_name, ComponentMaker make, 
     component_makers()[class_full_name] = {make, clone};
 }
 
+namespace {
+
+// Director bindings name objects by instance id; an object replaced in place (Transform upgraded
+// to RectTransform) hands its bindings to its replacement.
+void remap_director_bindings(int32_t from_id, int32_t to_id) {
+    if (!from_id) return;
+    // Parsed activation tracks target the GameObject, which stays the same, so they need no re-parse.
+    for (PlayableDirector* pd : objects_of_class<PlayableDirector>(ClassID::PlayableDirector)) {
+        for (auto& b : pd->scene_bindings) {
+            if (b.key_id == from_id) b.key_id = to_id;
+            if (b.value_id == from_id) b.value_id = to_id;
+        }
+    }
+}
+
+}  // namespace
+
 Component* add_component(GameObject* go, Il2CppClass* klass) {
-    if (!go || !klass || !managed::is_subclass(klass, managed::classes.component)) return nullptr;
+    if (!go || go->destroyed || !klass || !managed::is_subclass(klass, managed::classes.component)) return nullptr;
     if (managed::is_subclass(klass, managed::classes.mono_behaviour)) {
         MonoBehaviour* mb = create_script(go, klass);
         awake_and_enable(mb);
@@ -1374,7 +1447,8 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             go->components[0] = rt;
             old->game_object = nullptr;
             assets::replace_object(old, rt);
-            delete old;
+            remap_director_bindings(old->instance_id, rt->instance_id);
+            retire_object(old);  // freed at the next safe point: callers may still hold `old`
         } else {
             rt->game_object = go;
             rt->name = go->name;
@@ -1611,7 +1685,11 @@ void set_behaviour_enabled(Behaviour* b, bool enabled) {
 
 Object* instantiate(Object* original, Transform* parent, bool world_position_stays, const Vector3* pos,
                     const Quaternion* rot) {
-    if (!original) return nullptr;
+    // Constructors and ISerializationCallbackReceiver run below and may destroy sources, clones or
+    // the parent. Their memory stays valid until the next safe point (core/object.h), so every
+    // pointer here is checked with `destroyed` after a callback rather than dereferenced blindly.
+    if (!original || original->destroyed) return nullptr;
+    if (parent && parent->destroyed) parent = nullptr;
     GameObject* root_go = nullptr;
     if (original->class_id == ClassID::GameObject) {
         root_go = static_cast<GameObject*>(original);
@@ -1633,11 +1711,12 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
             managed::bind_wrapper(dst_mb, dst_obj);
             if (const MethodInfo* ctor = il2cpp::il2cpp_class_get_method_from_name(klass, ".ctor", 0))
                 managed::invoke(ctor, dst_obj, nullptr, (managed::class_full_name(klass) + "..ctor").c_str());
-            if (Il2CppObject* src_obj = managed::bound_wrapper(src_mb)) {
+            if (Il2CppObject* src_obj = !src_mb->destroyed ? managed::bound_wrapper(src_mb) : nullptr;
+                src_obj && !dst_mb->destroyed) {
                 std::unordered_map<Object*, Object*> remap{{original, dst_mb}};
                 assets::clone_managed_fields(src_obj, dst_obj, klass, remap);
             }
-            return dst_mb;
+            return dst_mb->destroyed ? nullptr : dst_mb;
         }
         RWARN("objects", "Instantiate(%s '%s'): non-GameObject clone not implemented", class_id_name(original->class_id),
               original->name.c_str());
@@ -1664,8 +1743,10 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         dst_go->managed_class = src_go->managed_class.load(std::memory_order_acquire);
         clone_map[src_go] = dst_go;
 
-        for (Component* src_c : src_go->components) {
-            if (!src_c) continue;
+        // A copy: script constructors below may add or destroy components of the source.
+        const std::vector<Component*> src_components = src_go->components;
+        for (Component* src_c : src_components) {
+            if (!src_c || src_c->destroyed) continue;
             Component* dst_c = nullptr;
             Il2CppClass* klass = src_c->managed_class.load(std::memory_order_acquire);
             switch (src_c->class_id) {
@@ -1734,7 +1815,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     auto* spd = static_cast<PlayableDirector*>(src_c);
                     auto* dpd = new PlayableDirector();
                     dpd->enabled = spd->enabled;
-                    dpd->playable_asset = spd->playable_asset;
+                    dpd->playable_asset_id = spd->playable_asset_id;
                     dpd->initial_state = spd->initial_state;
                     dpd->wrap_mode = spd->wrap_mode;
                     dpd->update_mode = spd->update_mode;
@@ -1799,7 +1880,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
 
     // Pass 2: link internal Transform hierarchy and apply requested parent / pose on the root.
     for (GameObject* src_go : orig_gos) {
-        Transform* src_t = src_go->transform();
+        Transform* src_t = src_go->destroyed ? nullptr : src_go->transform();
         if (!src_t) continue;
         auto it_dt = clone_map.find(src_t);
         if (it_dt == clone_map.end()) continue;
@@ -1814,7 +1895,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     }
 
     auto* new_root_go = static_cast<GameObject*>(clone_map[root_go]);
-    if (Transform* new_root_t = new_root_go->transform()) {
+    if (parent && parent->destroyed) parent = nullptr;
+    if (Transform* new_root_t = new_root_go->destroyed ? nullptr : new_root_go->transform()) {
         if (parent) {
             if (pos && rot) {
                 new_root_t->parent = parent;
@@ -1831,21 +1913,28 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     }
 
     // Pass 3: deep-clone managed fields of all MonoBehaviours with internal PPtr remapping.
+    // OnBeforeSerialize of one source may destroy a later source or clone: those are skipped.
     for (const auto& [src_mb, dst_mb] : mb_pairs) {
+        if (src_mb->destroyed || dst_mb->destroyed) continue;
         Il2CppClass* klass = src_mb->managed_class.load(std::memory_order_acquire);
         Il2CppObject* src_obj = managed::bound_wrapper(src_mb);
         Il2CppObject* dst_obj = managed::bound_wrapper(dst_mb);
         if (klass && src_obj && dst_obj) assets::clone_managed_fields(src_obj, dst_obj, klass, clone_map);
     }
-    // Remap internal PlayableDirector bindings inside the cloned subtree.
+    // Remap internal PlayableDirector bindings (instance ids) inside the cloned subtree.
+    std::unordered_map<int32_t, int32_t> id_map;
     for (GameObject* src_go : orig_gos) {
         auto* dst_go = static_cast<GameObject*>(clone_map[src_go]);
+        if (dst_go->destroyed) continue;
         for (Component* c : dst_go->components) {
             if (c->class_id != ClassID::PlayableDirector) continue;
+            if (id_map.empty()) {
+                for (const auto& [from, to] : clone_map) id_map[from->instance_id] = to->instance_id;
+            }
             auto* dpd = static_cast<PlayableDirector*>(c);
             for (auto& b : dpd->scene_bindings) {
-                if (auto it = clone_map.find(b.key); it != clone_map.end()) b.key = it->second;
-                if (auto it = clone_map.find(b.value); it != clone_map.end()) b.value = it->second;
+                if (auto it = id_map.find(b.key_id); it != id_map.end()) b.key_id = it->second;
+                if (auto it = id_map.find(b.value_id); it != id_map.end()) b.value_id = it->second;
             }
         }
     }
@@ -1864,7 +1953,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
 
     auto it_ret = clone_map.find(original);
     Object* ret = it_ret != clone_map.end() ? it_ret->second : new_root_go;
-    const int32_t ret_id = ret ? ret->instance_id : 0;
+    const int32_t ret_id = ret && !ret->destroyed ? ret->instance_id : 0;
 
     for (int32_t id : wake_ids) {
         if (MonoBehaviour* mb = live_mono_behaviour(id)) awake_and_enable(mb);
@@ -1878,79 +1967,80 @@ void destroy(Object* obj, float delay) {
     g_pending_destroys.push_back({obj->instance_id, state.time + (delay > 0.0f ? double(delay) : 0.0)});
 }
 
+namespace {
+
+// Logical destruction: the object leaves the registry, its scene and its component list now and
+// its memory goes to the graveyard (core/object.h), freed at the next safe point.
+void retire(Object* o) {
+    if (!o || o->destroyed) return;
+    assets::forget_object(o);
+    retire_object(o);
+}
+
+// OnDisable then OnDestroy for one script, stopping its coroutines and invokes first. OnDestroy is
+// sent even when a nested destroy (from OnDisable) already took the script: send_destroy sends it once.
+void disable_and_destroy_script(MonoBehaviour* mb) {
+    if (!mb || mb->destroyed) return;
+    stop_all_coroutines(mb);
+    cancel_invoke(mb);
+    send_disable(mb);
+    send_destroy(mb);
+}
+
+}  // namespace
+
 void destroy_immediate(Object* obj) {
-    if (!obj || obj->persistent_asset || obj->destroying) return;
-    const int32_t obj_id = obj->instance_id;
-    if (!find_object(obj_id)) return;
+    if (!obj || obj->persistent_asset || obj->destroying || obj->destroyed) return;
     if (obj->class_id == ClassID::GameObject) {
         auto* root = static_cast<GameObject*>(obj);
         std::vector<GameObject*> tree;
         collect_hierarchy(root, tree);
         std::vector<int32_t> tree_ids;
-        std::vector<int32_t> mb_ids;
+        std::vector<MonoBehaviour*> scripts_in_tree;
         tree_ids.reserve(tree.size());
         // Mark the whole subtree destroying BEFORE any callback runs so re-entrant DestroyImmediate
-        // on self, parent, or siblings is a safe no-op and never invalidates iteration.
+        // on self, parent, or siblings is a safe no-op and never invalidates iteration. Scripts an
+        // outer destroy already marked (its OnDisable destroyed this GameObject) still get their
+        // OnDestroy here, once. Raw pointers stay valid: nothing is freed before a safe point.
         for (GameObject* g : tree) {
             if (!g || g->destroying) continue;
             g->destroying = true;
             tree_ids.push_back(g->instance_id);
             for (Component* c : g->components) {
-                if (!c || c->destroying) continue;
+                if (!c || c->destroyed) continue;
                 c->destroying = true;
-                if (c->class_id == ClassID::MonoBehaviour) mb_ids.push_back(c->instance_id);
+                if (c->class_id == ClassID::MonoBehaviour) scripts_in_tree.push_back(static_cast<MonoBehaviour*>(c));
             }
         }
-        // Send OnDisable then OnDestroy to all snapshotted scripts in the subtree.
-        for (int32_t id : mb_ids) {
-            if (MonoBehaviour* mb = live_mono_behaviour(id)) {
-                stop_all_coroutines(mb);
-                cancel_invoke(mb);
-                send_disable(mb);
-            }
+        for (MonoBehaviour* mb : scripts_in_tree) {
+            if (mb->destroyed) continue;
+            stop_all_coroutines(mb);
+            cancel_invoke(mb);
+            send_disable(mb);
         }
-        for (int32_t id : mb_ids) {
-            if (MonoBehaviour* mb = live_mono_behaviour(id)) send_destroy(mb);
-        }
-        // Delete components and GameObjects bottom-up.
+        for (MonoBehaviour* mb : scripts_in_tree) send_destroy(mb);
+        // Retire components and GameObjects bottom-up.
         for (auto it = tree_ids.rbegin(); it != tree_ids.rend(); ++it) {
             GameObject* g = live_game_object(*it);
             if (!g) continue;
-            std::vector<int32_t> comp_ids;
-            comp_ids.reserve(g->components.size());
-            for (Component* c : g->components)
-                if (c) comp_ids.push_back(c->instance_id);
-            for (int32_t cid : comp_ids) {
-                if (Object* c = find_object(cid)) {
-                    assets::forget_object(c);
-                    delete c;
-                }
+            std::vector<Component*> comps = g->components;
+            for (Component* c : comps) {
+                if (!c || c->destroyed) continue;
+                if (c->class_id == ClassID::MonoBehaviour) send_destroy(static_cast<MonoBehaviour*>(c));
+                retire(c);
             }
-            if (GameObject* g2 = live_game_object(*it)) {
-                assets::forget_object(g2);
-                delete g2;
-            }
+            retire(g);
         }
         return;
     }
     if (auto* c = dynamic_cast<Component*>(obj)) {
         c->destroying = true;
-        if (c->class_id == ClassID::MonoBehaviour) {
-            auto* mb = static_cast<MonoBehaviour*>(c);
-            stop_all_coroutines(mb);
-            cancel_invoke(mb);
-            send_disable(mb);
-            if (MonoBehaviour* mb2 = live_mono_behaviour(obj_id)) send_destroy(mb2);
-        }
-        if (Object* alive = find_object(obj_id)) {
-            assets::forget_object(alive);
-            delete alive;
-        }
+        if (c->class_id == ClassID::MonoBehaviour) disable_and_destroy_script(static_cast<MonoBehaviour*>(c));
+        retire(c);
         return;
     }
     obj->destroying = true;
-    assets::forget_object(obj);
-    delete obj;
+    retire(obj);
 }
 
 Object* create_scriptable_object(Il2CppClass* klass) {
@@ -1971,8 +2061,11 @@ Object* create_scriptable_object(Il2CppClass* klass) {
         managed::invoke(ctor, obj, nullptr, (managed::class_full_name(klass) + "..ctor").c_str());
     const Messages& m = messages_of(klass);
     if (MonoBehaviour* s1 = live_mono_behaviour(so_id); s1 && !s1->destroying && m.awake) send(s1, m.awake, "Awake");
-    if (MonoBehaviour* s2 = live_mono_behaviour(so_id); s2 && !s2->destroying && m.on_enable)
-        send(s2, m.on_enable, "OnEnable");
+    if (MonoBehaviour* s1 = live_mono_behaviour(so_id)) s1->did_awake = true;
+    if (MonoBehaviour* s2 = live_mono_behaviour(so_id); s2 && !s2->destroying) {
+        s2->enabled_active = true;
+        if (m.on_enable) send(s2, m.on_enable, "OnEnable");
+    }
     return find_object(so_id);
 }
 
@@ -1998,8 +2091,10 @@ void director_stop(PlayableDirector* pd) {
     pd->graph_active = false;
     pd->time = 0.0;
     if (was_active) {
-        for (size_t i = 0; i < pd->activation_tracks.size(); i++) {
-            auto& tr = pd->activation_tracks[i];
+        // A snapshot: SetActive callbacks may rebuild or clear the tracks (playableAsset = null, Evaluate).
+        const std::vector<PlayableDirector::ActivationTrackState> tracks = pd->activation_tracks;
+        for (auto& tr : pd->activation_tracks) tr.captured_initial = false;
+        for (const auto& tr : tracks) {
             GameObject* target = live_game_object(tr.target_id);
             if (!target || target->destroying) continue;
             if (tr.post_playback_state == 0) set_active(target, true);
@@ -2008,7 +2103,6 @@ void director_stop(PlayableDirector* pd) {
             // 3 == LeaveAsIs
             pd = live_director(pd_id);
             if (!pd || pd->destroying) return;
-            pd->activation_tracks[i].captured_initial = false;
         }
         send_director_event(pd, "SendOnPlayableDirectorStop", "stopped");
     }
@@ -2125,9 +2219,61 @@ void move_game_object_to_scene(GameObject* go, int32_t handle) {
     for (GameObject* g : tree) g->scene_handle = handle;
 }
 
+namespace {
+
+// Destroys the standalone objects scene `handle`'s file made, keeping the ones a surviving object
+// still references: native references (camera targets, clips, controllers, timelines) and, for
+// objects managed code has seen (a bound wrapper), the fields of every surviving script.
+void reclaim_scene_standalone(int32_t handle) {
+    auto it = g_scene_standalone_ids.find(handle);
+    if (it == g_scene_standalone_ids.end()) return;
+    std::vector<int32_t> ids = std::move(it->second);
+    g_scene_standalone_ids.erase(it);
+    std::vector<Object*> doomed;
+    bool any_wrapped = false;
+    for (int32_t id : ids) {
+        Object* o = find_object(id);
+        if (!o || o->destroyed || o->persistent_asset) continue;
+        doomed.push_back(o);
+        if (managed::bound_wrapper(o)) any_wrapped = true;
+    }
+    if (doomed.empty()) return;
+    std::unordered_set<Object*> referenced;
+    for (Camera* c : objects_of_class<Camera>(ClassID::Camera))
+        if (!c->destroying && c->target_texture) referenced.insert(c->target_texture);
+    for (Animator* a : objects_of_class<Animator>(ClassID::Animator))
+        if (!a->destroying && a->controller) referenced.insert(a->controller);
+    for (PlayableDirector* pd : objects_of_class<PlayableDirector>(ClassID::PlayableDirector))
+        if (!pd->destroying)
+            if (Object* asset = pd->playable_asset()) referenced.insert(asset);
+    for (audio::AudioSourceComponent* src : objects_of_class<audio::AudioSourceComponent>(ClassID::AudioSource))
+        if (!src->destroying && src->clip) referenced.insert(src->clip);
+    if (any_wrapped) {
+        for (MonoBehaviour* mb : objects_of_class<MonoBehaviour>(ClassID::MonoBehaviour)) {
+            if (mb->destroying || mb->persistent_asset) continue;
+            if (Il2CppObject* w = managed::bound_wrapper(mb)) assets::collect_managed_object_refs(w, referenced);
+        }
+    }
+    size_t kept = 0;
+    for (Object* o : doomed) {
+        if (referenced.count(o)) {
+            kept++;
+            continue;
+        }
+        destroy_immediate(o);
+    }
+    RLOG("scene", "UnloadScene(%d): reclaimed %zu objects of the scene file, kept %zu still referenced", handle,
+         doomed.size() - kept, kept);
+}
+
+}  // namespace
+
 bool unload_scene_runtime(int32_t handle) {
     auto it = std::find_if(g_scenes.begin(), g_scenes.end(), [&](const SceneRecord& s) { return s.handle == handle; });
     if (it == g_scenes.end()) return false;
+    // Re-entrant unload of the same scene (from its OnDisable/OnDestroy) is a no-op: one sceneUnloaded.
+    if (!g_unloading_scenes.insert(handle).second) return false;
+    SceneOpScope scope;
     std::string name = it->name;
     RLOG("scene", "UnloadScene(%d '%s')", handle, name.c_str());
     std::vector<GameObject*> roots = scene_root_game_objects(handle);
@@ -2141,11 +2287,12 @@ bool unload_scene_runtime(int32_t handle) {
     std::vector<GameObject*> remaining = objects_of_class<GameObject>(ClassID::GameObject);
     std::vector<int32_t> rem_ids;
     for (GameObject* go : remaining) {
-        if (!go->persistent_asset && go->scene_handle == handle) rem_ids.push_back(go->instance_id);
+        if (!go->persistent_asset && !go->destroying && go->scene_handle == handle) rem_ids.push_back(go->instance_id);
     }
     for (int32_t id : rem_ids) {
         if (GameObject* go = live_game_object(id); go && go->scene_handle == handle) destroy_immediate(go);
     }
+    reclaim_scene_standalone(handle);
     g_scenes.erase(std::remove_if(g_scenes.begin(), g_scenes.end(),
                                   [&](const SceneRecord& s) { return s.handle == handle; }),
                    g_scenes.end());
@@ -2155,10 +2302,16 @@ bool unload_scene_runtime(int32_t handle) {
         fire_active_scene_changed_event(handle, next);
     }
     fire_scene_unloaded_event(handle);
+    g_unloading_scenes.erase(handle);
     return true;
 }
 
 bool unload_scene_by_name_or_index(const std::string& name_or_path, int32_t build_index) {
+    const int32_t h = scene_handle_by_name_or_index(name_or_path, build_index);
+    return h ? unload_scene_runtime(h) : false;
+}
+
+int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t build_index) {
     int32_t h = 0;
     if (build_index >= 0) h = scene_by_build_index(build_index);
     if (!h && !name_or_path.empty()) {
@@ -2169,7 +2322,7 @@ bool unload_scene_by_name_or_index(const std::string& name_or_path, int32_t buil
             if (idx >= 0) h = scene_by_build_index(idx);
         }
     }
-    return h ? unload_scene_runtime(h) : false;
+    return h;
 }
 
 int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index, int32_t load_mode) {
@@ -2178,6 +2331,7 @@ int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index,
         RWARN("scene", "LoadScene('%s', %d): scene not found in BuildSettings", name_or_path.c_str(), build_index);
         return 0;
     }
+    SceneOpScope scope;
     int32_t prev_active = g_active_scene_handle;
     if (load_mode == 0) {
         // LoadSceneMode.Single: unload all currently loaded scenes (DontDestroyOnLoad objects have handle -1).
@@ -2198,6 +2352,7 @@ int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index,
     rec.loaded = true;
     g_scenes.push_back(rec);
     for (GameObject* go : loaded.game_objects) go->scene_handle = rec.handle;
+    record_scene_standalone(rec.handle, loaded.standalone_objects);
     if (load_mode == 0 || g_active_scene_handle == 0) g_active_scene_handle = rec.handle;
     RLOG("scene", "LoadScene(%d '%s', mode=%s) -> handle %d (%zu GameObjects, %zu scripts)", idx, rec.name.c_str(),
          load_mode == 0 ? "Single" : "Additive", rec.handle, loaded.game_objects.size(), loaded.scripts.size());
@@ -2231,11 +2386,29 @@ intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_i
     op->done = false;
     op->progress = 0.0f;
     op->allow_scene_activation = true;
-    op->scene_phase = AsyncScenePhase::Queued;
+    op->kind = SceneOpKind::Load;
     op->scene_name_or_path = name_or_path;
     op->scene_build_index = idx;
     op->scene_load_mode = load_mode;
     op->must_complete_next_frame = must_complete_next_frame;
+    {
+        std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+        op->id = g_next_async_op_id++;
+        g_async_ops[op->id] = op;
+    }
+    g_pending_scene_ops.push_back(op);
+    return op->id;
+}
+
+intptr_t queue_unload_scene_async(int32_t handle) {
+    if (handle <= 0 || !find_scene(handle)) return 0;
+    for (const std::shared_ptr<AsyncOpState>& op : g_pending_scene_ops)
+        if (op->kind == SceneOpKind::Unload && op->scene_handle == handle) return 0;  // already queued
+    auto op = std::make_shared<AsyncOpState>();
+    op->done = false;
+    op->progress = 0.0f;
+    op->kind = SceneOpKind::Unload;
+    op->scene_handle = handle;
     {
         std::lock_guard<std::mutex> lock(g_async_ops_mutex);
         op->id = g_next_async_op_id++;
@@ -2352,10 +2525,13 @@ Il2CppObject* start_coroutine_by_name(MonoBehaviour* owner, const std::string& m
     if (!m) return nullptr;
     void* args[1] = {arg};
     Il2CppObject* ret = nullptr;
+    const int32_t owner_id = owner->instance_id;
     if (!managed::invoke(m, self, il2cpp::il2cpp_method_get_param_count(m) ? args : nullptr,
                          (managed::class_full_name(k) + "." + method_name).c_str(), &ret))
         return nullptr;
-    if (!ret) return nullptr;
+    // Creating the enumerator ran managed code, which may have destroyed the owner.
+    owner = live_mono_behaviour(owner_id);
+    if (!ret || !owner) return nullptr;
     init_coro_classes();
     if (g_coro_cls.ienumerator && managed::is_subclass(il2cpp::il2cpp_object_get_class(ret), g_coro_cls.ienumerator))
         return start_coroutine(owner, ret, method_name);
@@ -2539,6 +2715,7 @@ int run(const Options& options) {
         g_scenes.push_back(rec);
         g_active_scene_handle = rec.handle;
         for (GameObject* go : scene.game_objects) go->scene_handle = rec.handle;
+        record_scene_standalone(rec.handle, scene.standalone_objects);
         scene_scripts = scene.scripts;
     }
     if (!options.probe.empty()) {
@@ -2618,6 +2795,7 @@ int run(const Options& options) {
             profile::Scope timed(updates);
             send_all(&Messages::update, "Update", where);
             tick_invokes(where);
+            fire_completed_scene_ops();  // AsyncOperation.completed, with the coroutines after Update
             tick_coroutines(WaitKind::NextFrame, where);
             update_directors(where);
             update_animators();
@@ -2633,6 +2811,9 @@ int run(const Options& options) {
             profile::Scope timed(audio_frame);
             audio::end_frame(state.unscaled_delta_time);
         }
+        // Safe point: rendering, the draw queue and every dispatch of the frame are done, so no
+        // native frame holds a pointer to an object destroyed this frame (core/object.h).
+        flush_graveyard();
         gc::frame_slice();  // the incremental GC's slice between frames, in the frame's work (scripting/gc.h)
         stats::trim();  // part of the frame's work: it may wait for the GPU
         stats::frame_end(frame, timing::frame_work_seconds());
@@ -2662,6 +2843,7 @@ int run(const Options& options) {
     if (last_frame > 0 && !(limited && last_frame + 1 == options.frames))
         probe_progress("frame " + std::to_string(last_frame) + " end");
     icalls::set_phase("shutdown");
+    flush_graveyard();
     save_player_prefs();
     audio::shutdown();
     stats::run_end();

@@ -142,8 +142,12 @@ int32_t scene_by_build_index(int32_t build_index);
 int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index, int32_t load_mode);
 intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_index, int32_t load_mode,
                                 bool must_complete_next_frame);
+// Unloads now (SceneManager.UnloadScene). A nested unload of a scene already unloading does nothing.
 bool unload_scene_runtime(int32_t handle);
 bool unload_scene_by_name_or_index(const std::string& name_or_path, int32_t build_index);
+int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t build_index);
+// SceneManager.UnloadSceneAsync: queued behind earlier scene operations. 0 when the scene isn't loaded.
+intptr_t queue_unload_scene_async(int32_t handle);
 std::vector<GameObject*> scene_root_game_objects(int32_t handle);
 void move_game_object_to_scene(GameObject* go, int32_t handle);
 

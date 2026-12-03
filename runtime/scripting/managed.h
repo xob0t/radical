@@ -109,6 +109,17 @@ size_t object_header_size();
 bool invoke(const MethodInfo* method, void* obj, void** args, const char* what,
             Il2CppObject** result = nullptr);
 
+// Tracks nesting depth of managed callbacks on the current thread so graveyard flushes only run
+// at top-level safe points (never while a native call frame above a managed callback may still
+// hold raw Object* pointers).
+int dispatch_depth();
+struct DispatchScope {
+    DispatchScope();
+    ~DispatchScope();
+    DispatchScope(const DispatchScope&) = delete;
+    DispatchScope& operator=(const DispatchScope&) = delete;
+};
+
 struct ExceptionRecord {
     std::string text;      // il2cpp_format_exception
     std::string trace;     // il2cpp_format_stack_trace

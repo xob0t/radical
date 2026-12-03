@@ -416,10 +416,18 @@ AudioSourceComponent::AudioSourceComponent() : Behaviour(ClassID::AudioSource, D
     if (g_clip_tables_alive) g_sources.insert(this);
 }
 
-AudioSourceComponent::~AudioSourceComponent() {
-    begin_destroy();
+void AudioSourceComponent::on_retire() {
     if (g_clip_tables_alive) g_sources.erase(this);
     if (g.mixer) g.mixer->stop(source, true);
+    Behaviour::on_retire();
+}
+
+AudioSourceComponent::~AudioSourceComponent() {
+    begin_destroy();
+    if (!retired_) {
+        if (g_clip_tables_alive) g_sources.erase(this);
+        if (g.mixer) g.mixer->stop(source, true);
+    }
 }
 
 bool started() { return g.mixer != nullptr; }
@@ -551,7 +559,13 @@ void set_source_clip(AudioSourceComponent* s, AudioClip* clip) {
 const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s) {
     if (!s->clip_resolved) {
         s->clip_resolved = true;
-        if (Mixer* m = mixer()) m->set_clip(s->source, clip_audio(s->clip));
+        if (Mixer* m = mixer()) {
+            // Preserve a cloned AudioSource's copied seek position across lazy clip attachment
+            // (set_source_clip already resets start_frame to 0 when a clip changes).
+            const int64_t saved_start = s->source.start_frame;
+            m->set_clip(s->source, clip_audio(s->clip));
+            if (saved_start > 0 && s->source.clip) m->set_position(s->source, saved_start);
+        }
     }
     return s->source.clip;
 }
@@ -691,7 +705,7 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
 void release_fsb5_clip(AudioClip* clip) {
     if (!clip || !g_clip_tables_alive) return;
     if (g_owned_fsb5_clips.erase(clip) == 0) return;
-    delete clip;
+    retire_object(clip);  // freed at the next safe point (core/object.h): a source may still hold it this frame
 }
 
 void clear_fsb5_bank_cache() {

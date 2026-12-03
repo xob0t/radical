@@ -469,14 +469,16 @@ private:
                     size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
                     intptr_t ptr = 0;
                     std::memcpy(&ptr, cb + ptr_off, sizeof ptr);
-                    NativeAnimationCurve* nc = animation_curve_from_ptr(ptr);
-                    if (nc) {
+                    if (std::shared_ptr<NativeAnimationCurve> held = acquire_animation_curve(ptr)) {
+                        NativeAnimationCurve* nc = held.get();
+                        std::lock_guard<std::mutex> lock(nc->mutex);
                         nc->keys = std::move(keys);
                         nc->pre_wrap_mode = pre_wrap;
                         nc->post_wrap_mode = post_wrap;
                         nc->rotation_order = rot_order;
                     } else {
-                        nc = create_animation_curve(keys.data(), keys.size(), pre_wrap, post_wrap, rot_order);
+                        NativeAnimationCurve* nc =
+                            create_animation_curve(keys.data(), keys.size(), pre_wrap, post_wrap, rot_order);
                         intptr_t np = reinterpret_cast<intptr_t>(nc);
                         std::memcpy(cb + ptr_off, &np, sizeof np);
                         if (FieldInfo* clean_f = find_field_hier(ti.klass, "m_RequiresNativeCleanup")) {
@@ -641,7 +643,8 @@ private:
                 if (ref) {
                     if (Object* nat = object_from_ptr(managed::cached_ptr(ref))) {
                         auto it = remap_.find(nat);
-                        if (it != remap_.end()) ref = managed::wrapper_of(it->second);
+                        if (it != remap_.end())
+                            ref = (it->second && !it->second->is_destroyed()) ? managed::wrapper_of(it->second) : nullptr;
                     }
                 }
                 managed::store_ref(dst_holder, dst_slot, ref);
@@ -748,11 +751,14 @@ private:
                     size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
                     intptr_t sp = 0;
                     std::memcpy(&sp, reinterpret_cast<const uint8_t*>(src_c) + ptr_off, sizeof sp);
-                    NativeAnimationCurve* sn = animation_curve_from_ptr(sp);
-                    NativeAnimationCurve* dn =
-                        sn ? create_animation_curve(sn->keys.data(), sn->keys.size(), sn->pre_wrap_mode,
-                                                    sn->post_wrap_mode, sn->rotation_order)
-                           : create_animation_curve();
+                    NativeAnimationCurve* dn = nullptr;
+                    if (auto sn = acquire_animation_curve(sp)) {
+                        std::lock_guard<std::mutex> lock(sn->mutex);
+                        dn = create_animation_curve(sn->keys.data(), sn->keys.size(), sn->pre_wrap_mode,
+                                                    sn->post_wrap_mode, sn->rotation_order);
+                    } else {
+                        dn = create_animation_curve();
+                    }
                     intptr_t dp = reinterpret_cast<intptr_t>(dn);
                     auto* db = reinterpret_cast<uint8_t*>(dst_c);
                     std::memcpy(db + ptr_off, &dp, sizeof dp);
@@ -799,9 +805,115 @@ void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* kla
     if (!src || !dst || !klass) return;
     init_globals();
     call_before_serialize(src, klass, "Instantiate");
+    // OnBeforeSerialize may have destroyed src or dst; skip cloning if either native object is gone.
+    if (managed::classes.object && managed::is_subclass(klass, managed::classes.object)) {
+        if (!object_from_ptr(managed::cached_ptr(src)) || !object_from_ptr(managed::cached_ptr(dst))) return;
+    }
     Cloner cloner(remap);
     cloner.clone_fields(klass, reinterpret_cast<uint8_t*>(src), reinterpret_cast<uint8_t*>(dst), dst, 0);
+    if (managed::classes.object && managed::is_subclass(klass, managed::classes.object)) {
+        if (!object_from_ptr(managed::cached_ptr(dst))) return;
+    }
     call_after_deserialize(dst, klass, "Instantiate");
+}
+
+namespace {
+
+struct RefScanner {
+    static constexpr int kMaxDepth = 16;
+    std::unordered_set<Il2CppObject*> visited;
+    std::unordered_set<Object*>& out;
+
+    explicit RefScanner(std::unordered_set<Object*>& o) : out(o) {}
+
+    void scan_object(Il2CppObject* obj, int depth) {
+        if (!obj || depth > kMaxDepth) return;
+        if (!visited.insert(obj).second) return;
+        Il2CppClass* klass = il2cpp::il2cpp_object_get_class(obj);
+        if (!klass) return;
+        if (managed::classes.object && managed::is_subclass(klass, managed::classes.object)) {
+            if (Object* nat = object_from_ptr(managed::cached_ptr(obj))) out.insert(nat);
+        }
+        const Il2CppType* kt = il2cpp::il2cpp_class_get_type(klass);
+        if (kt && il2cpp::il2cpp_type_get_type(kt) == IL2CPP_TYPE_SZARRAY) {
+            scan_array(reinterpret_cast<Il2CppArray*>(obj), il2cpp::il2cpp_class_get_element_class(klass), depth);
+            return;
+        }
+        scan_fields(klass, reinterpret_cast<const uint8_t*>(obj), depth);
+    }
+
+    void scan_array(Il2CppArray* arr, Il2CppClass* elem, int depth) {
+        if (!arr || !elem || depth > kMaxDepth) return;
+        const Il2CppType* et = il2cpp::il2cpp_class_get_type(elem);
+        if (!et) return;
+        const int tc = il2cpp::il2cpp_type_get_type(et);
+        if (tc >= IL2CPP_TYPE_BOOLEAN && tc <= IL2CPP_TYPE_R8) return;
+        if (tc == IL2CPP_TYPE_STRING || tc == IL2CPP_TYPE_I || tc == IL2CPP_TYPE_U || tc == IL2CPP_TYPE_PTR) return;
+        const uintptr_t len = il2cpp::il2cpp_array_length(arr);
+        if (len == 0) return;
+        const auto* data = static_cast<const uint8_t*>(managed::array_data(arr));
+        if (!data) return;
+        if (!il2cpp::il2cpp_class_is_valuetype(elem)) {
+            auto* const* slots = reinterpret_cast<Il2CppObject* const*>(data);
+            for (uintptr_t i = 0; i < len; i++)
+                if (slots[i]) scan_object(slots[i], depth + 1);
+            return;
+        }
+        if (il2cpp::il2cpp_class_is_enum(elem)) return;
+        const int stride = il2cpp::il2cpp_class_array_element_size(elem);
+        if (stride <= 0) return;
+        for (uintptr_t i = 0; i < len; i++)
+            scan_fields(elem, data + size_t(i) * size_t(stride) - g.object_header, depth + 1);
+    }
+
+    void scan_fields(Il2CppClass* klass, const uint8_t* base, int depth) {
+        if (!klass || depth > kMaxDepth) return;
+        for (Il2CppClass* k = klass; k; k = il2cpp::il2cpp_class_get_parent(k)) {
+            if (k == managed::classes.object || k == managed::classes.mono_behaviour ||
+                k == managed::classes.behaviour || k == managed::classes.component ||
+                k == managed::classes.scriptable_object)
+                break;
+            const char* ns = il2cpp::il2cpp_class_get_namespace(k);
+            const char* name = il2cpp::il2cpp_class_get_name(k);
+            if (ns && std::strcmp(ns, "System") == 0 && name &&
+                (std::strcmp(name, "Object") == 0 || std::strcmp(name, "ValueType") == 0 ||
+                 std::strcmp(name, "String") == 0 || std::strcmp(name, "Delegate") == 0 ||
+                 std::strcmp(name, "MulticastDelegate") == 0))
+                break;
+            void* iter = nullptr;
+            while (FieldInfo* f = il2cpp::il2cpp_class_get_fields(k, &iter)) {
+                if (il2cpp::il2cpp_field_get_flags(f) & kFieldStatic) continue;
+                const Il2CppType* ft = il2cpp::il2cpp_field_get_type(f);
+                if (!ft) continue;
+                const int tc = il2cpp::il2cpp_type_get_type(ft);
+                if ((tc >= IL2CPP_TYPE_BOOLEAN && tc <= IL2CPP_TYPE_R8) || tc == IL2CPP_TYPE_STRING ||
+                    tc == IL2CPP_TYPE_I || tc == IL2CPP_TYPE_U || tc == IL2CPP_TYPE_PTR)
+                    continue;
+                Il2CppClass* fk = il2cpp::il2cpp_class_from_type(ft);
+                if (!fk) continue;
+                const uint8_t* slot = base + il2cpp::il2cpp_field_get_offset(f);
+                if (tc == IL2CPP_TYPE_SZARRAY) {
+                    Il2CppArray* arr = *reinterpret_cast<Il2CppArray* const*>(slot);
+                    if (arr && visited.insert(reinterpret_cast<Il2CppObject*>(arr)).second)
+                        scan_array(arr, il2cpp::il2cpp_class_get_element_class(fk), depth + 1);
+                } else if (!il2cpp::il2cpp_class_is_valuetype(fk)) {
+                    Il2CppObject* ref = *reinterpret_cast<Il2CppObject* const*>(slot);
+                    if (ref) scan_object(ref, depth + 1);
+                } else if (!il2cpp::il2cpp_class_is_enum(fk)) {
+                    scan_fields(fk, slot - g.object_header, depth + 1);
+                }
+            }
+        }
+    }
+};
+
+}  // namespace
+
+void collect_managed_object_refs(Il2CppObject* obj, std::unordered_set<Object*>& out) {
+    if (!obj) return;
+    init_globals();
+    RefScanner scanner(out);
+    scanner.scan_object(obj, 0);
 }
 
 }  // namespace radical::assets

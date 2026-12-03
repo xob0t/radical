@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "assets/asset_objects.h"
+#include "assets/scene.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "scripting/managed.h"
@@ -371,6 +372,7 @@ void forget_object(const Object* o) {
     }
     auto lit = std::find(g_loaded.begin(), g_loaded.end(), o);
     if (lit != g_loaded.end()) g_loaded.erase(lit);
+    forget_scene_metadata(o);
 }
 
 void replace_object(const Object* old_obj, Object* new_obj) {

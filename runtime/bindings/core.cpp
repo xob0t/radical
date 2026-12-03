@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 
 #include "core/log.h"
 #include "core/object.h"
@@ -682,13 +684,13 @@ RADICAL_ICALL("UnityEngine.RectTransform::ForceUpdateRectTransforms_Injected(Sys
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::Internal_GetPlayableAsset_Injected(System.IntPtr)", intptr_t,
               director_get_playable_asset, (intptr_t self)) {
     auto* pd = object_cast<PlayableDirector>(self);
-    return managed::return_object(pd ? pd->playable_asset : nullptr);
+    return managed::return_object(pd ? pd->playable_asset() : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::SetPlayableAsset_Injected(System.IntPtr,System.IntPtr)", void,
               director_set_playable_asset, (intptr_t self, intptr_t asset)) {
     if (auto* pd = object_cast<PlayableDirector>(self)) {
-        pd->playable_asset = object_from_ptr(asset);
+        pd->set_playable_asset(object_from_ptr(asset));
         pd->tracks_parsed = false;
     }
 }
@@ -784,13 +786,14 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::SetPlayOnAwake_Injected(S
     if (auto* pd = object_cast<PlayableDirector>(self)) pd->initial_state = on ? 1 : 0;
 }
 
+// Bindings hold instance ids, so a destroyed key or value no longer resolves and never dangles.
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetGenericBinding_Injected(System.IntPtr,System.IntPtr)",
               intptr_t, director_get_generic_binding, (intptr_t self, intptr_t key)) {
     auto* pd = object_cast<PlayableDirector>(self);
     Object* k = object_from_ptr(key);
     if (!pd || !k) return 0;
     for (const auto& b : pd->scene_bindings)
-        if (b.key == k) return managed::return_object(b.value);
+        if (b.key_id == k->instance_id) return managed::return_object(b.value_id ? find_object(b.value_id) : nullptr);
     return 0;
 }
 
@@ -800,15 +803,15 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::Internal_SetGenericBindin
     Object* k = object_from_ptr(key);
     Object* v = object_from_ptr(value);
     if (!pd || !k) return;
+    const int32_t value_id = v ? v->instance_id : 0;
+    pd->tracks_parsed = false;
     for (auto& b : pd->scene_bindings) {
-        if (b.key == k) {
-            b.value = v;
-            pd->tracks_parsed = false;
+        if (b.key_id == k->instance_id) {
+            b.value_id = value_id;
             return;
         }
     }
-    pd->scene_bindings.push_back({k, v});
-    pd->tracks_parsed = false;
+    pd->scene_bindings.push_back({k->instance_id, value_id});
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::HasGenericBinding_Injected(System.IntPtr,System.IntPtr)", bool,
@@ -817,7 +820,7 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::HasGenericBinding_Injecte
     Object* k = object_from_ptr(key);
     if (!pd || !k) return false;
     for (const auto& b : pd->scene_bindings)
-        if (b.key == k && b.value) return true;
+        if (b.key_id == k->instance_id && b.value_id && find_object(b.value_id)) return true;
     return false;
 }
 
@@ -827,7 +830,8 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::ClearGenericBinding_Injec
     Object* k = object_from_ptr(key);
     if (!pd || !k) return;
     auto& bs = pd->scene_bindings;
-    bs.erase(std::remove_if(bs.begin(), bs.end(), [&](const auto& b) { return b.key == k; }), bs.end());
+    const int32_t key_id = k->instance_id;
+    bs.erase(std::remove_if(bs.begin(), bs.end(), [&](const auto& b) { return b.key_id == key_id; }), bs.end());
     pd->tracks_parsed = false;
 }
 
@@ -1010,18 +1014,47 @@ RADICAL_ICALL("UnityEngine.Animator::GetAnimatorStateInfo_Injected(System.IntPtr
     out->loop = st->loop ? 1 : 0;
 }
 
-RADICAL_ICALL("UnityEngine.Animator::GetCurrentAnimatorClipInfo_Injected(System.IntPtr,System.Int32)", Il2CppArray*,
-              animator_get_current_clip_info_array, (intptr_t self, int32_t layer)) {
+namespace {
+
+// The clip of the layer's current (or next) state and its blend weight: during a cross-fade the
+// current clip weighs 1 - progress and the next one progress, as Unity reports them.
+AnimationClip* layer_clip(intptr_t self, int32_t layer, bool current, float* weight) {
+    *weight = 0.0f;
+    auto* a = object_cast<Animator>(self);
+    if (!a) return nullptr;
+    return current ? a->current_clip(layer, weight) : a->next_clip(layer, weight);
+}
+
+Il2CppArray* clip_info_array(intptr_t self, int32_t layer, bool current) {
     Il2CppClass* elem = managed::find_class("UnityEngine", "AnimatorClipInfo");
     if (!elem) return nullptr;
-    auto* a = object_cast<Animator>(self);
-    AnimationClip* clip = a ? a->current_clip(layer) : nullptr;
+    float weight = 0.0f;
+    AnimationClip* clip = layer_clip(self, layer, current, &weight);
     Il2CppArray* arr = il2cpp::il2cpp_array_new(elem, clip ? 1 : 0);
     if (clip && arr) {
-        ManagedAnimatorClipInfo info{clip->instance_id, 1.0f};
+        ManagedAnimatorClipInfo info{clip->instance_id, weight};
         std::memcpy(managed::array_data(arr), &info, sizeof info);
     }
     return arr;
+}
+
+}  // namespace
+
+// The same names and shapes in 6000.0 and 6000.3 (Int32 layer, AnimatorClipInfo[] result).
+RADICAL_ICALL("UnityEngine.Animator::GetCurrentAnimatorClipInfo_Injected(System.IntPtr,System.Int32)", Il2CppArray*,
+              animator_get_current_clip_info_array, (intptr_t self, int32_t layer)) {
+    return clip_info_array(self, layer, true);
+}
+
+RADICAL_ICALL("UnityEngine.Animator::GetNextAnimatorClipInfo_Injected(System.IntPtr,System.Int32)", Il2CppArray*,
+              animator_get_next_clip_info_array, (intptr_t self, int32_t layer)) {
+    return clip_info_array(self, layer, false);
+}
+
+RADICAL_ICALL("UnityEngine.Animator::GetAnimatorClipInfoCount_Injected(System.IntPtr,System.Int32,System.Boolean)",
+              int32_t, animator_get_clip_info_count, (intptr_t self, int32_t layer, bool current)) {
+    float weight = 0.0f;
+    return layer_clip(self, layer, current, &weight) ? 1 : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Animator::GetAnimatorClipInfoInternal_Injected(System.IntPtr,System.Int32,System.Boolean,System.Object)",
@@ -1036,8 +1069,8 @@ RADICAL_ICALL("UnityEngine.Animator::GetAnimatorClipInfoInternal_Injected(System
     auto* lb = reinterpret_cast<uint8_t*>(clips_list);
     size_t items_off = il2cpp::il2cpp_field_get_offset(items_f);
     size_t size_off = il2cpp::il2cpp_field_get_offset(size_f);
-    auto* a = object_cast<Animator>(self);
-    AnimationClip* clip = a ? (is_current ? a->current_clip(layer) : a->next_clip(layer)) : nullptr;
+    float weight = 0.0f;
+    AnimationClip* clip = layer_clip(self, layer, is_current, &weight);
     int32_t new_size = clip ? 1 : 0;
     if (clip) {
         Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(lb + items_off);
@@ -1049,7 +1082,7 @@ RADICAL_ICALL("UnityEngine.Animator::GetAnimatorClipInfoInternal_Injected(System
             arr = il2cpp::il2cpp_array_new(elem, 1);
             managed::store_ref(clips_list, lb + items_off, reinterpret_cast<Il2CppObject*>(arr));
         }
-        ManagedAnimatorClipInfo info{clip->instance_id, 1.0f};
+        ManagedAnimatorClipInfo info{clip->instance_id, weight};
         std::memcpy(managed::array_data(arr), &info, sizeof info);
     }
     std::memcpy(lb + size_off, &new_size, sizeof new_size);
@@ -1193,37 +1226,56 @@ RADICAL_ICALL("UnityEngine.RectOffset::Remove_Injected(System.IntPtr,UnityEngine
 }
 
 // --- AnimationCurve ------------------------------------------------------------------------
+//
+// Unity marks these bindings thread-safe. Every icall holds the curve (acquire_animation_curve keeps
+// it alive past a concurrent Internal_Destroy) and its mutex while it reads or writes the keys, and
+// nothing outside the icall ever points into the key vector: `keys` hands managed code a copy it
+// owns (BlittableArrayWrapper.UpdateFlags.DataIsNativeOwnedMemory), which the 6000.0 and 6000.3
+// BlittableArrayWrapper.Unmarshal copy into the Keyframe[] and then give back through
+// BindingsAllocator.FreeNativeOwnedMemory.
 
 namespace {
 
-constexpr int32_t kBlittableNativePointer = 2;
+constexpr int32_t kBlittableNativeOwnedMemory = 3;
 constexpr int32_t kBlittableEmpty = 4;
+
+// BindingsAllocator.NativeOwnedMemory: what `data` points at for DataIsNativeOwnedMemory.
+struct NativeOwnedMemory {
+    void* data;
+};
 
 void anim_curve_get_keys_impl(intptr_t self, BlittableArrayWrapper* ret) {
     if (!ret) return;
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
-    if (!c || c->keys.empty()) {
-        ret->data = nullptr;
-        ret->size = 0;
-        ret->update_flags = kBlittableEmpty;
-        return;
-    }
-    ret->data = c->keys.data();
-    ret->size = int32_t(c->keys.size());
-    ret->update_flags = kBlittableNativePointer;
+    ret->data = nullptr;
+    ret->size = 0;
+    ret->update_flags = kBlittableEmpty;
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
+    if (!c) return;
+    std::lock_guard<std::mutex> lock(c->mutex);
+    if (c->keys.empty()) return;
+    // One block, freed whole by FreeNativeOwnedMemory: the header, then the keys it points at.
+    const size_t n = c->keys.size();
+    auto* block = static_cast<uint8_t*>(managed::bindings_malloc(sizeof(NativeOwnedMemory) + n * sizeof(NativeKeyframe)));
+    auto* keys = block + sizeof(NativeOwnedMemory);
+    std::memcpy(keys, c->keys.data(), n * sizeof(NativeKeyframe));
+    reinterpret_cast<NativeOwnedMemory*>(block)->data = keys;
+    ret->data = block;
+    ret->size = int32_t(n);
+    ret->update_flags = kBlittableNativeOwnedMemory;
 }
 
 void anim_curve_set_keys_impl(intptr_t self, ManagedSpanWrapper* span) {
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return;
-    if (!span || !span->begin || span->length <= 0) {
-        c->keys.clear();
-        return;
+    std::vector<NativeKeyframe> keys;
+    if (span && span->begin && span->length > 0) {
+        const auto* src = static_cast<const NativeKeyframe*>(span->begin);
+        keys.assign(src, src + span->length);
+        std::stable_sort(keys.begin(), keys.end(),
+                         [](const NativeKeyframe& a, const NativeKeyframe& b) { return a.time < b.time; });
     }
-    const auto* src = static_cast<const NativeKeyframe*>(span->begin);
-    c->keys.assign(src, src + span->length);
-    std::stable_sort(c->keys.begin(), c->keys.end(),
-                     [](const NativeKeyframe& a, const NativeKeyframe& b) { return a.time < b.time; });
+    std::lock_guard<std::mutex> lock(c->mutex);
+    c->keys = std::move(keys);
 }
 
 }  // namespace
@@ -1244,9 +1296,10 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_Destroy(System.IntPtr)", voi
 RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_Equals_Injected(System.IntPtr,System.IntPtr)", bool,
               anim_curve_equals, (intptr_t self, intptr_t other)) {
     if (self == other) return true;
-    NativeAnimationCurve* a = animation_curve_from_ptr(self);
-    NativeAnimationCurve* b = animation_curve_from_ptr(other);
+    std::shared_ptr<NativeAnimationCurve> a = acquire_animation_curve(self);
+    std::shared_ptr<NativeAnimationCurve> b = acquire_animation_curve(other);
     if (!a || !b) return false;
+    std::scoped_lock lock(a->mutex, b->mutex);
     if (a->pre_wrap_mode != b->pre_wrap_mode || a->post_wrap_mode != b->post_wrap_mode ||
         a->keys.size() != b->keys.size())
         return false;
@@ -1255,35 +1308,43 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_Equals_Injected(System.IntPt
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_CopyFrom_Injected(System.IntPtr,System.IntPtr)", void,
               anim_curve_copy_from, (intptr_t self, intptr_t other)) {
-    NativeAnimationCurve* dst = animation_curve_from_ptr(self);
-    NativeAnimationCurve* src = animation_curve_from_ptr(other);
+    std::shared_ptr<NativeAnimationCurve> dst = acquire_animation_curve(self);
+    std::shared_ptr<NativeAnimationCurve> src = acquire_animation_curve(other);
     if (!dst || !src || dst == src) return;
-    *dst = *src;
+    std::scoped_lock lock(dst->mutex, src->mutex);
+    dst->keys = src->keys;
+    dst->pre_wrap_mode = src->pre_wrap_mode;
+    dst->post_wrap_mode = src->post_wrap_mode;
+    dst->rotation_order = src->rotation_order;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate_Injected(System.IntPtr,System.Single)", float, anim_curve_evaluate,
               (intptr_t self, float time)) {
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
-    return c ? c->evaluate(time) : 0.0f;
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
+    return c ? c->evaluate(time) : 0.0f;  // evaluate() takes the curve's mutex
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_length_Injected(System.IntPtr)", int32_t, anim_curve_get_length,
               (intptr_t self)) {
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
-    return c ? int32_t(c->keys.size()) : 0;
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lock(c->mutex);
+    return int32_t(c->keys.size());
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::GetKey_Injected(System.IntPtr,System.Int32,UnityEngine.Keyframe&)", void,
               anim_curve_get_key, (intptr_t self, int32_t index, NativeKeyframe* ret)) {
     if (!ret) return;
     *ret = NativeKeyframe{};
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
-    if (c && index >= 0 && size_t(index) < c->keys.size()) *ret = c->keys[size_t(index)];
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
+    if (!c) return;
+    std::lock_guard<std::mutex> lock(c->mutex);
+    if (index >= 0 && size_t(index) < c->keys.size()) *ret = c->keys[size_t(index)];
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::AddKey_Injected(System.IntPtr,System.Single,System.Single)", int32_t,
               anim_curve_add_key_tv, (intptr_t self, float time, float value)) {
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return -1;
     NativeKeyframe k;
     k.time = time;
@@ -1293,27 +1354,34 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::AddKey_Injected(System.IntPtr,System.
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::AddKey_Internal_Injected(System.IntPtr,UnityEngine.Keyframe&)", int32_t,
               anim_curve_add_key_kf, (intptr_t self, const NativeKeyframe* key)) {
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     return (c && key) ? c->add_key(*key) : -1;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::MoveKey_Injected(System.IntPtr,System.Int32,UnityEngine.Keyframe&)", int32_t,
               anim_curve_move_key, (intptr_t self, int32_t index, const NativeKeyframe* key)) {
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
-    if (!c || !key || index < 0 || size_t(index) >= c->keys.size()) return -1;
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
+    if (!c || !key) return -1;
+    std::lock_guard<std::mutex> lock(c->mutex);
+    if (index < 0 || size_t(index) >= c->keys.size()) return -1;
     c->keys.erase(c->keys.begin() + index);
-    return c->add_key(*key);
+    return c->add_key_locked(*key);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::ClearKeys_Injected(System.IntPtr)", void, anim_curve_clear_keys,
               (intptr_t self)) {
-    if (NativeAnimationCurve* c = animation_curve_from_ptr(self)) c->keys.clear();
+    if (std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self)) {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        c->keys.clear();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::RemoveKey_Injected(System.IntPtr,System.Int32)", void,
               anim_curve_remove_key, (intptr_t self, int32_t index)) {
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
-    if (c && index >= 0 && size_t(index) < c->keys.size()) c->keys.erase(c->keys.begin() + index);
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
+    if (!c) return;
+    std::lock_guard<std::mutex> lock(c->mutex);
+    if (index >= 0 && size_t(index) < c->keys.size()) c->keys.erase(c->keys.begin() + index);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_keys_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)",
@@ -1333,8 +1401,9 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::GetKeysArray_Injected(System.IntPtr,U
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::GetKeysWithSpan_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, anim_curve_get_keys_span, (intptr_t self, ManagedSpanWrapper* dst)) {
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c || !dst || !dst->begin || dst->length <= 0) return;
+    std::lock_guard<std::mutex> lock(c->mutex);
     size_t n = std::min(c->keys.size(), size_t(dst->length));
     if (n > 0) std::memcpy(dst->begin, c->keys.data(), n * sizeof(NativeKeyframe));
 }
@@ -1351,8 +1420,9 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::SetKeys_Injected(System.IntPtr,UnityE
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::GetHashCode_Injected(System.IntPtr)", int32_t, anim_curve_hash,
               (intptr_t self)) {
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return 0;
+    std::lock_guard<std::mutex> lock(c->mutex);
     uint32_t h = 2166136261u;
     auto mix = [&](uint32_t v) {
         h ^= v;
@@ -1375,22 +1445,32 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::SmoothTangents_Injected(System.IntPtr
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_preWrapMode_Injected(System.IntPtr)", int32_t,
               anim_curve_get_pre_wrap, (intptr_t self)) {
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
-    return c ? c->pre_wrap_mode : 8;
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
+    if (!c) return 8;
+    std::lock_guard<std::mutex> lock(c->mutex);
+    return c->pre_wrap_mode;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::set_preWrapMode_Injected(System.IntPtr,UnityEngine.WrapMode)", void,
               anim_curve_set_pre_wrap, (intptr_t self, int32_t mode)) {
-    if (NativeAnimationCurve* c = animation_curve_from_ptr(self)) c->pre_wrap_mode = mode;
+    if (std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self)) {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        c->pre_wrap_mode = mode;
+    }
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_postWrapMode_Injected(System.IntPtr)", int32_t,
               anim_curve_get_post_wrap, (intptr_t self)) {
-    NativeAnimationCurve* c = animation_curve_from_ptr(self);
-    return c ? c->post_wrap_mode : 8;
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
+    if (!c) return 8;
+    std::lock_guard<std::mutex> lock(c->mutex);
+    return c->post_wrap_mode;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::set_postWrapMode_Injected(System.IntPtr,UnityEngine.WrapMode)", void,
               anim_curve_set_post_wrap, (intptr_t self, int32_t mode)) {
-    if (NativeAnimationCurve* c = animation_curve_from_ptr(self)) c->post_wrap_mode = mode;
+    if (std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self)) {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        c->post_wrap_mode = mode;
+    }
 }

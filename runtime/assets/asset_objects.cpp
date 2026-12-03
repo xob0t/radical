@@ -361,9 +361,11 @@ bool TextAsset::read_slice(uint64_t rel_offset, void* dst, size_t len) const {
     return true;
 }
 
+void AudioClip::on_retire() { audio::clip_gone(this); }
+
 AudioClip::~AudioClip() {
     begin_destroy();
-    audio::clip_gone(this);
+    if (!retired_) audio::clip_gone(this);
 }
 
 int64_t AudioClip::samples() {

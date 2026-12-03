@@ -666,7 +666,16 @@ std::string exception_stack_trace(Il2CppException* exc) {
     return trace;
 }
 
+namespace {
+thread_local int t_dispatch_depth = 0;
+}  // namespace
+
+int dispatch_depth() { return t_dispatch_depth; }
+DispatchScope::DispatchScope() { t_dispatch_depth++; }
+DispatchScope::~DispatchScope() { t_dispatch_depth--; }
+
 bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, Il2CppObject** result) {
+    DispatchScope scope;
     Il2CppException* exc = nullptr;
     Il2CppObject* r = il2cpp::il2cpp_runtime_invoke(method, obj, args, &exc);
     if (result) *result = r;

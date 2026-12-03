@@ -2,7 +2,8 @@
 // - all_objects() and objects_of_class_raw() do not leak g_active_snapshots on bad_alloc;
 // - Object::register_object() does not corrupt g_live_count or tables on bad_alloc;
 // - ObjectSnapshot is non-movable;
-// - two threads each holding an ObjectSnapshot and each destroying an Object do not AB-BA deadlock.
+// - two threads each holding an ObjectSnapshot and each destroying an Object do not AB-BA deadlock;
+// - the graveyard lifetime model, SetParent's scale under rotation and AnimationCurve evaluation.
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -456,6 +457,126 @@ int main() {
                    second->instance_id != first_id,
                "find_object() rejects destroyed instance_id even after slot reuse");
         delete second;
+    }
+
+    // 15. Graveyard lifetime: a retired object is logically gone at once (lookups fail, lists drop it,
+    //     holders keyed by id see nothing) but its memory stays readable until flush_graveyard().
+    {
+        flush_graveyard();
+        auto* go = new GameObject();
+        auto* t = new Transform();
+        go->add_component(t);
+        auto* child_go = new GameObject();
+        auto* child_t = new Transform();
+        child_go->add_component(child_t);
+        child_t->set_parent(t, false);
+        auto* pd = new PlayableDirector();
+        go->add_component(pd);
+        auto* asset = new Placeholder();
+        pd->set_playable_asset(asset);
+        expect(pd->playable_asset() == asset, "PlayableDirector resolves a live playable asset by id");
+
+        const int32_t child_id = child_go->instance_id;
+        const intptr_t child_ptr = reinterpret_cast<intptr_t>(child_go);
+        retire_object(child_t);
+        retire_object(child_go);
+        retire_object(asset);
+        expect(child_go->is_destroyed() && child_t->is_destroyed() && asset->is_destroyed(),
+               "retire_object() marks objects destroyed");
+        expect(find_object(child_id) == nullptr && object_from_ptr(child_ptr) == nullptr,
+               "a retired object no longer resolves by instance id or pointer");
+        expect(t->children.empty() && child_t->parent == nullptr && child_go->components.empty(),
+               "a retired Transform leaves its parent's children and its GameObject's components");
+        expect(pd->playable_asset() == nullptr, "a director's retired playable asset reads as absent");
+        expect(graveyard_size() == 3, "retired objects wait in the graveyard");
+        // Memory still valid: reading fields of the retired objects is defined until the flush.
+        expect(child_go->name.empty() && child_t->local_scale.x == 1.0f,
+               "retired objects stay readable before the flush");
+        retire_object(child_go);
+        expect(graveyard_size() == 3, "retiring an object twice is a no-op");
+        flush_graveyard();
+        expect(graveyard_size() == 0, "flush_graveyard() frees every retired object");
+
+        retire_object(pd);
+        expect(go->components.size() == 1 && go->components[0] == t, "a retired component leaves its GameObject");
+        flush_graveyard();
+        delete t;
+        delete go;
+    }
+
+    // 16. SetParent(parent, true) with rotation under a non-uniform parent: the new local scale is
+    //     measured along the new local axes of parent^-1 * childWorld, as Unity does.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        auto len = [](const Vector3& v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); };
+        auto* p = new Transform();
+        p->local_scale = {2.0f, 1.0f, 1.0f};
+        auto* c = new Transform();
+        const float h = std::sqrt(0.5f);
+        c->local_rotation = {0.0f, 0.0f, h, h};  // 90 degrees around Z
+        c->local_position = {1.0f, 2.0f, 3.0f};
+        c->set_parent(p, true);
+        const Vector3 bx = c->transform_vector({1.0f, 0.0f, 0.0f});
+        const Vector3 by = c->transform_vector({0.0f, 1.0f, 0.0f});
+        const Vector3 bz = c->transform_vector({0.0f, 0.0f, 1.0f});
+        expect(approx(len(bx), 1.0f) && approx(len(by), 1.0f) && approx(len(bz), 1.0f),
+               "SetParent(true): a 90-degree Z child under a (2,1,1) parent keeps world basis lengths (1,1,1)");
+        expect(approx(c->local_scale.x, 1.0f) && approx(c->local_scale.y, 0.5f) && approx(c->local_scale.z, 1.0f),
+               "SetParent(true): local scale (1,0.5,1) along the rotated local axes");
+        const Vector3 wp = c->position();
+        expect(approx(wp.x, 1.0f) && approx(wp.y, 2.0f) && approx(wp.z, 3.0f), "SetParent(true): world position kept");
+        const Quaternion wr = c->rotation();
+        expect(approx(std::fabs(wr.z), h) && approx(std::fabs(wr.w), h), "SetParent(true): world rotation kept");
+        delete c;
+        delete p;
+    }
+
+    // 17. AnimationCurve: stepped boundaries and weighted (Bezier) tangents, against hand-computed values.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        const float inf = INFINITY;
+        // Stepped: 0 on [0,1), 5 on [1,2), 10 at 2 (the next key's value at exactly its time).
+        NativeKeyframe st[3] = {};
+        st[0].time = 0.0f, st[0].value = 0.0f, st[0].out_tangent = inf;
+        st[1].time = 1.0f, st[1].value = 5.0f, st[1].in_tangent = inf, st[1].out_tangent = inf;
+        st[2].time = 2.0f, st[2].value = 10.0f, st[2].in_tangent = inf;
+        NativeAnimationCurve* stepped = create_animation_curve(st, 3);
+        expect(approx(stepped->evaluate(0.5f), 0.0f) && approx(stepped->evaluate(0.999f), 0.0f),
+               "stepped curve holds the previous key's value inside a segment");
+        expect(approx(stepped->evaluate(1.0f), 5.0f), "stepped curve takes the next key's value at its exact time");
+        expect(approx(stepped->evaluate(1.5f), 5.0f) && approx(stepped->evaluate(2.0f), 10.0f),
+               "stepped curve takes the final key's value at its exact time");
+        destroy_animation_curve(reinterpret_cast<intptr_t>(stepped));
+
+        // Weights 1/3 on both sides are Unity's unweighted Hermite: smoothstep for flat tangents.
+        NativeKeyframe wk[2] = {};
+        wk[0].time = 0.0f, wk[0].value = 0.0f, wk[0].weighted_mode = 2, wk[0].out_weight = 1.0f / 3.0f;
+        wk[1].time = 1.0f, wk[1].value = 1.0f, wk[1].weighted_mode = 1, wk[1].in_weight = 1.0f / 3.0f;
+        NativeAnimationCurve* third = create_animation_curve(wk, 2);
+        expect(approx(third->evaluate(0.25f), 0.15625f) && approx(third->evaluate(0.5f), 0.5f),
+               "weights of 1/3 evaluate as the unweighted Hermite segment");
+        destroy_animation_curve(reinterpret_cast<intptr_t>(third));
+
+        // outWeight 1, inWeight 0, flat tangents: x(s) = 1 - (1-s)^3, y(s) = 3s^2 - 2s^3.
+        //   s = 0.5 -> (0.875, 0.5); s = 0.2 -> (0.488, 0.104).
+        wk[0].out_weight = 1.0f;
+        wk[1].in_weight = 0.0f;
+        NativeAnimationCurve* skew = create_animation_curve(wk, 2);
+        expect(approx(skew->evaluate(0.875f), 0.5f) && approx(skew->evaluate(0.488f), 0.104f),
+               "weighted tangents evaluate as a cubic Bezier in time and value");
+        destroy_animation_curve(reinterpret_cast<intptr_t>(skew));
+
+        // Same weights, outTangent 2: P1.y = 0 + 1*1*2 = 2, so at s = 0.5:
+        //   y = 3(0.25)(0.5)(2) + 3(0.5)(0.25)(1) + 0.125 = 0.75 + 0.375 + 0.125 = 1.25 at x = 0.875.
+        wk[0].out_tangent = 2.0f;
+        NativeAnimationCurve* sloped = create_animation_curve(wk, 2);
+        expect(approx(sloped->evaluate(0.875f), 1.25f), "weighted tangent slope scales the Bezier control point");
+        // A held curve outlives Internal_Destroy until its holder lets go.
+        const intptr_t sloped_ptr = reinterpret_cast<intptr_t>(sloped);
+        std::shared_ptr<NativeAnimationCurve> held = acquire_animation_curve(sloped_ptr);
+        destroy_animation_curve(sloped_ptr);
+        expect(held && acquire_animation_curve(sloped_ptr) == nullptr && approx(held->evaluate(0.875f), 1.25f),
+               "acquire_animation_curve() keeps a destroyed curve alive for its holder");
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);

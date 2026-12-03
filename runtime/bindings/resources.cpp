@@ -311,9 +311,16 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::UnloadSceneN
               intptr_t, scene_api_unload_scene_name_index,
               (ManagedSpanWrapper* scene_name, int32_t scene_build_index, bool immediately, int32_t options,
                bool* out_success)) {
-    bool ok = player::unload_scene_by_name_or_index(managed::to_utf8(scene_name), scene_build_index);
-    if (out_success) *out_success = ok;
-    return ok ? player::create_completed_async_op() : 0;
+    // SceneManager.UnloadScene passes immediately = true; UnloadSceneAsync queues behind earlier operations.
+    const int32_t handle = player::scene_handle_by_name_or_index(managed::to_utf8(scene_name), scene_build_index);
+    if (immediately) {
+        bool ok = handle && player::unload_scene_runtime(handle);
+        if (out_success) *out_success = ok;
+        return ok ? player::create_completed_async_op() : 0;
+    }
+    intptr_t op = handle ? player::queue_unload_scene_async(handle) : 0;
+    if (out_success) *out_success = op != 0;
+    return op;
 }
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::get_sceneCount()", int32_t, scene_manager_count, ()) {
@@ -362,8 +369,7 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::UnloadSceneInternal_Inj
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::UnloadSceneAsyncInternal_Injected(UnityEngine.SceneManagement.Scene&,UnityEngine.SceneManagement.UnloadSceneOptions)",
               intptr_t, scene_manager_unload_async_internal, (int32_t* scene, int32_t options)) {
-    bool ok = scene && player::unload_scene_runtime(*scene);
-    return ok ? player::create_completed_async_op() : 0;
+    return scene ? player::queue_unload_scene_async(*scene) : 0;
 }
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::MoveGameObjectToScene_Injected(System.IntPtr,UnityEngine.SceneManagement.Scene&)",

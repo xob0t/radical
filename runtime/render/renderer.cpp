@@ -253,7 +253,8 @@ bool builtin_value(int32_t id, const DrawEnv& e, float out[16]) {
 
 Texture* texture_of(int32_t id, const Props& p) {
     const PropValue* v = lookup(id, p);
-    return v && v->type == PropValue::Type::Texture ? v->texture : nullptr;
+    Texture* t = v && v->type == PropValue::Type::Texture ? v->texture : nullptr;
+    return (t && !t->is_destroyed()) ? t : nullptr;
 }
 
 void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* buf, size_t size) {
@@ -284,7 +285,9 @@ void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* b
         const Derived& d = derived(cp.prop);
         if (d.kind != Derived::None) {
             const PropValue* base = lookup(d.base, p);
-            Texture* t = base && base->type == PropValue::Type::Texture ? base->texture : nullptr;
+            Texture* t = (base && base->type == PropValue::Type::Texture && base->texture && !base->texture->is_destroyed())
+                             ? base->texture
+                             : nullptr;
             if (d.kind == Derived::ST) {
                 if (base) std::memcpy(v, base->st, 16);
                 else v[0] = v[1] = 1;
@@ -1252,10 +1255,12 @@ gfx::Texture* default_texture(const std::string& name) {
 // --- cameras -------------------------------------------------------------------------------
 
 void camera_target_size(const Camera* c, int& w, int& h) {
-    if (auto* rt = dynamic_cast<RenderTexture*>(c ? c->target_texture : nullptr)) {
-        w = rt->width;
-        h = rt->height;
-        return;
+    if (c && !c->is_destroyed() && c->target_texture && !c->target_texture->is_destroyed()) {
+        if (auto* rt = dynamic_cast<RenderTexture*>(c->target_texture)) {
+            w = rt->width;
+            h = rt->height;
+            return;
+        }
     }
     w = player::state.screen_width;
     h = player::state.screen_height;
@@ -1298,12 +1303,21 @@ namespace {
 // included) when the camera draws, as Unity reads a material's textures then.
 std::vector<Item> resolve_queue(Camera* cam) {
     std::vector<Item> items;
+    if (!cam || cam->is_destroyed()) return items;
     for (Queued& q : g_queue) {
-        if (q.camera ? q.camera != cam : !((cam->culling_mask >> (q.layer & 31)) & 1u)) continue;
-        if ((!q.mesh && !q.quad_data) || !q.material || !q.material->shader || !q.material->shader->data) continue;
+        if (q.camera) {
+            if (q.camera->is_destroyed() || q.camera != cam) continue;
+        } else if (!((cam->culling_mask >> (q.layer & 31)) & 1u)) {
+            continue;
+        }
+        if (!q.material || q.material->is_destroyed() || !q.material->shader ||
+            q.material->shader->is_destroyed() || !q.material->shader->data)
+            continue;
+        if (!q.quad_data && (!q.mesh || q.mesh->is_destroyed())) continue;
         Item it;
         it.q = &q;
         if (q.quad_data) {
+            if (q.quad_stand_in && q.quad_stand_in->is_destroyed()) q.quad_stand_in = nullptr;
             it.stand_in = q.quad_stand_in;
             if (q.quad_page >= 0 || q.quad_independent) {
                 it.sub.prop = builtins().main_tex;
@@ -1484,11 +1498,13 @@ void end_of_camera(Camera* cam) {
 
 void render_camera_scene(Camera* cam) {
     gfx::Device* dev = device();
-    if (!cam || !dev) return;
+    if (!cam || cam->is_destroyed() || !dev) return;
     RenderTexture* saved = g_active;
     Camera* saved_cam = g_current;
     g_current = cam;
-    auto* target = dynamic_cast<RenderTexture*>(cam->target_texture);
+    auto* target = (cam->target_texture && !cam->target_texture->is_destroyed())
+                       ? dynamic_cast<RenderTexture*>(cam->target_texture)
+                       : nullptr;
     std::vector<Item> items = resolve_queue(cam);
     g_active = target;
     bind_device_target(target);
@@ -1504,6 +1520,7 @@ void render_camera_scene(Camera* cam) {
     items.clear();
     end_of_camera(cam);
     g_current = saved_cam;
+    if (saved && saved->is_destroyed()) saved = nullptr;
     g_active = saved;
     bind_device_target(saved);
 }
@@ -1512,19 +1529,37 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     gfx::Device* dev = device();
     if (dev && !dev->pump_events()) player::state.quit_requested = true;
     make_rings(dev);
-    std::vector<Camera*> cams = cameras;
+    std::vector<Camera*> cams;
+    cams.reserve(cameras.size());
+    for (Camera* c : cameras)
+        if (c && !c->is_destroyed()) cams.push_back(c);
     std::stable_sort(cams.begin(), cams.end(), [](Camera* a, Camera* b) {
-        bool ta = a->target_texture != nullptr, tb = b->target_texture != nullptr;
+        bool ta = a->target_texture != nullptr && !a->target_texture->is_destroyed();
+        bool tb = b->target_texture != nullptr && !b->target_texture->is_destroyed();
         if (ta != tb) return ta;
         return a->depth < b->depth;
     });
     probe_before_cameras(cams);
     RenderTexture* saved_active = g_active;
+    auto live_camera = [](Camera* c) {
+        return c && !c->is_destroyed() && c->enabled && c->game_object && !c->game_object->is_destroyed() &&
+               player::active_in_hierarchy(c->game_object);
+    };
+    auto live_target = [](Camera* c) -> RenderTexture* {
+        if (!c || c->is_destroyed() || !c->target_texture || c->target_texture->is_destroyed()) return nullptr;
+        return dynamic_cast<RenderTexture*>(c->target_texture);
+    };
     for (Camera* cam : cams) {
+        // Earlier cameras' callbacks (OnPreRender/OnPostRender/OnRenderImage) may have destroyed or disabled this camera.
+        if (!live_camera(cam)) continue;
         g_current = cam;
         if (hooks.pre_render) hooks.pre_render(cam);
+        if (!live_camera(cam)) {
+            g_current = nullptr;
+            continue;
+        }
         int effects = hooks.image_effect_count ? hooks.image_effect_count(cam) : 0;
-        auto* target = dynamic_cast<RenderTexture*>(cam->target_texture);
+        RenderTexture* target = live_target(cam);
         RenderTexture* scene = target;
         RenderTexture* src = nullptr;
         if (effects > 0) {
@@ -1552,24 +1587,45 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         items.clear();  // the page copies its draws held go before the queue does
         end_of_camera(cam);
         if (hooks.render_object) hooks.render_object(cam);
+        if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
+            if (src && !src->is_destroyed()) release_temporary(src);
+            g_current = nullptr;
+            continue;
+        }
         if (hooks.post_render) hooks.post_render(cam);
-        if (effects > 0) {
+        if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
+            if (src && !src->is_destroyed()) release_temporary(src);
+            g_current = nullptr;
+            continue;
+        }
+        if (effects > 0 && src && !src->is_destroyed()) {
+            target = live_target(cam);
             RenderTexture* in = src;
             for (int i = 0; i < effects; i++) {
-                RenderTexture* out = i + 1 < effects ? get_temporary(in->width, in->height, in->color_format, fmt::None, 1, 1, 0, 2, 1)
-                                                     : target;
+                if (!in || in->is_destroyed()) break;
+                RenderTexture* out = i + 1 < effects
+                                         ? get_temporary(in->width, in->height, in->color_format, fmt::None, 1, 1, 0, 2, 1)
+                                         : (target && !target->is_destroyed() ? target : nullptr);
                 g_active = in;
                 bind_device_target(in);
                 if (hooks.image_effect) hooks.image_effect(cam, i, in, out);
-                if (in != src) release_temporary(in);
-                in = out;
+                if (in != src && !in->is_destroyed()) release_temporary(in);
+                if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
+                    if (out && out != target && !out->is_destroyed()) release_temporary(out);
+                    in = nullptr;
+                    break;
+                }
+                target = live_target(cam);
+                in = (out && !out->is_destroyed()) ? out : nullptr;
             }
-            release_temporary(src);
+            if (src && !src->is_destroyed()) release_temporary(src);
         }
         g_current = nullptr;
     }
+    if (saved_active && saved_active->is_destroyed()) saved_active = nullptr;
     g_active = saved_active;
     bind_device_target(g_active);
+    cams.erase(std::remove_if(cams.begin(), cams.end(), [](Camera* c) { return !c || c->is_destroyed(); }), cams.end());
     probe_after_cameras(cams, hooks);
     if (dev) dev->present(player::present_interval());
     rings_end_frame(dev);
@@ -1577,6 +1633,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     // Items for no particular camera live for the frame.
     g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [](const Queued& q) { return q.camera == nullptr; }),
                   g_queue.end());
+    drop_destroyed_references();
     // Temporaries unused for a while give back their memory.
     for (RenderTexture* rt : g_temporaries)
         if (!rt->temporary_in_use && g_frame - rt->temporary_last_used > 15 && rt->created()) rt->release();
@@ -1596,7 +1653,7 @@ void set_active_target(RenderTexture* rt) {
 
 bool set_pass(Material* m, int pass) {
     g_pass = PassSnapshot();
-    if (!m || !m->shader || !m->shader->data) return false;
+    if (!m || m->is_destroyed() || !m->shader || m->shader->is_destroyed() || !m->shader->data) return false;
     const SubShader* sub = m->shader->data->active();
     if (!sub || pass < 0 || size_t(pass) >= sub->passes.size()) return false;
     g_pass.valid = true;
@@ -1609,7 +1666,7 @@ bool set_pass(Material* m, int pass) {
 
 void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model) {
     render_counters().draw_mesh_now++;
-    if (!g_pass.valid || !mesh || !device()) return;
+    if (!g_pass.valid || !mesh || mesh->is_destroyed() || !device()) return;
     const SubShader* sub = g_pass.shader->active();
     if (!sub) return;
     Props p{nullptr, &g_pass.props, g_pass.shader.get()};
@@ -1632,8 +1689,11 @@ void draw_mesh_now(Mesh* mesh, int submesh, const Matrix4& model) {
 }
 
 void blit(Texture* src, RenderTexture* dst, Material* mat, int pass) {
+    if (src && src->is_destroyed()) src = nullptr;
+    if (dst && dst->is_destroyed()) dst = nullptr;
     if (!mat) mat = blit_material();
-    if (!mat || !mat->shader || !mat->shader->data || !device()) return;
+    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data || !device())
+        return;
     // Graphics.Blit sets the material's main texture to the source.
     mat->props.set_texture(builtins().main_tex, src);
     MatrixState saved = g_gl;
@@ -1654,7 +1714,8 @@ void blit(Texture* src, RenderTexture* dst, Material* mat, int pass) {
 void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, int layer, Camera* cam,
                 const MaterialPropertyBlock* props) {
     render_counters().draw_mesh++;
-    if (!mesh || !mat) return;
+    if (!mesh || mesh->is_destroyed() || !mat || mat->is_destroyed()) return;
+    if (cam && cam->is_destroyed()) return;
     Queued q{};
     q.mesh = mesh;
     q.submesh = submesh;
@@ -1693,8 +1754,10 @@ struct QuadPackPlan {
 // and maps the quad's UV rect to its page and exact torus scale.
 QuadPackPlan resolve_quad_pack(const QuadPush& q, const PropertySheet& override_props, int pass_index) {
     QuadPackPlan plan;
-    if (!texture_pack::active() || !device() || !q.material || !q.material->shader || !q.material->shader->data) return plan;
-    if (!texture_pack::is_stand_in(q.texture)) return plan;
+    if (!texture_pack::active() || !device() || !q.material || q.material->is_destroyed() || !q.material->shader ||
+        q.material->shader->is_destroyed() || !q.material->shader->data)
+        return plan;
+    if (!q.texture || q.texture->is_destroyed() || !texture_pack::is_stand_in(q.texture)) return plan;
     auto* stand_in = static_cast<Texture2D*>(q.texture);
     const ShaderData& sd = *q.material->shader->data;
     const SubShader* sub = sd.active();
@@ -1764,7 +1827,7 @@ bool same_f4(const float a[4], const float b[4]) { return std::memcmp(a, b, 16) 
 }  // namespace
 
 void quad_batch_push(const QuadPush& q) {
-    if (!q.material) return;
+    if (!q.material || q.material->is_destroyed()) return;
     g_staged_quads.push_back(StagedQuad{q, g_queue_order});
 }
 
@@ -1788,7 +1851,9 @@ void quad_batch_flush(Camera* camera) {
 
     PropertySheet scratch_props;
     for (const StagedQuad& sq : g_staged_quads) {
-        const QuadPush& q = sq.q;
+        QuadPush q = sq.q;
+        if (!q.material || q.material->is_destroyed()) continue;
+        if (q.texture && q.texture->is_destroyed()) q.texture = nullptr;
         scratch_props.clear();
         fill_quad_props(q, scratch_props);
         const QuadPackPlan plan = resolve_quad_pack(q, scratch_props, -1);
@@ -1858,7 +1923,9 @@ void quad_batch_flush(Camera* camera) {
 }
 
 void quad_batch_draw_now(RenderTexture* target, float half_w, float half_h, const QuadPush& q) {
-    if (!target || !q.material || !q.material->shader || !q.material->shader->data || !device()) return;
+    if (!target || target->is_destroyed() || !q.material || q.material->is_destroyed() || !q.material->shader ||
+        q.material->shader->is_destroyed() || !q.material->shader->data || !device())
+        return;
     PropertySheet override_props;
     fill_quad_props(q, override_props);
     const QuadPackPlan plan = resolve_quad_pack(q, override_props, 0);
@@ -2053,6 +2120,44 @@ void release_temporary(RenderTexture* rt) {
 void forget_temporary(RenderTexture* rt) {
     if (!rt) return;
     g_temporaries.erase(std::remove(g_temporaries.begin(), g_temporaries.end(), rt), g_temporaries.end());
+}
+
+// Queued draws outlive the frame they were queued in (a camera's own items wait for that camera,
+// items queued after rendering wait for the next frame), so before the graveyard frees anything
+// (core/object.h) the queue lets go of destroyed cameras, meshes and materials.
+void drop_destroyed_references() {
+    g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(),
+                                 [](const Queued& q) {
+                                     return (q.camera && q.camera->is_destroyed()) || !q.material ||
+                                            q.material->is_destroyed() ||
+                                            (!q.quad_data && (!q.mesh || q.mesh->is_destroyed()));
+                                 }),
+                  g_queue.end());
+    for (Queued& q : g_queue)
+        if (q.quad_stand_in && q.quad_stand_in->is_destroyed()) q.quad_stand_in = nullptr;
+    g_staged_quads.erase(std::remove_if(g_staged_quads.begin(), g_staged_quads.end(),
+                                        [](const StagedQuad& sq) {
+                                            return !sq.q.material || sq.q.material->is_destroyed();
+                                        }),
+                         g_staged_quads.end());
+    for (StagedQuad& sq : g_staged_quads)
+        if (sq.q.texture && sq.q.texture->is_destroyed()) sq.q.texture = nullptr;
+}
+
+namespace {
+const bool g_flush_hooked = (set_graveyard_flush_hook(&drop_destroyed_references), true);
+}  // namespace
+
+void forget_texture_in_renderer(Texture* t) {
+    if (!t) return;
+    g_pass.props.forget_texture(t);
+    for (Queued& q : g_queue) {
+        if (q.has_props) q.props.forget_texture(t);
+        if (q.quad_stand_in == t) q.quad_stand_in = nullptr;
+    }
+    for (StagedQuad& sq : g_staged_quads) {
+        if (sq.q.texture == t) sq.q.texture = nullptr;
+    }
 }
 
 }  // namespace radical::render

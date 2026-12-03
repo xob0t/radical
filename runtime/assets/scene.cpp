@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
@@ -147,11 +148,11 @@ Object* load_playable_director(ser::ObjectHandle h) {
     pd->initial_time = d->initial_time;
     pd->time = d->initial_time;
     adopt(h, pd);
-    pd->playable_asset = load(h.file, d->playable_asset);
+    pd->set_playable_asset(load(h.file, d->playable_asset));
     for (const u::PlayableDirector::Binding& b : d->scene_bindings) {
         Object* k = load(h.file, b.key);
         Object* v = load(h.file, b.value);
-        if (k || v) pd->scene_bindings.push_back({k, v});
+        if (k || v) pd->scene_bindings.push_back({k ? k->instance_id : 0, v ? v->instance_id : 0});
     }
     attach(h, d->game_object);
     return pd;
@@ -299,9 +300,15 @@ bool load_scene(int index, LoadedScene& out) {
     // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
     // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
     SceneLoadScope load_scope(f);
+    std::unordered_set<Object*> seen_standalone;
     for (const ser::ObjectInfo& o : f->objects()) {
         Object* obj = load(ser::ObjectHandle{f, &o});
-        if (auto* go = dynamic_cast<GameObject*>(obj)) out.game_objects.push_back(go);
+        if (!obj) continue;
+        if (auto* go = dynamic_cast<GameObject*>(obj)) {
+            out.game_objects.push_back(go);
+        } else if (!obj->is_component() && !obj->persistent_asset && seen_standalone.insert(obj).second) {
+            out.standalone_objects.push_back(obj);
+        }
     }
     for (const ser::ObjectInfo& o : f->objects()) {
         if (o.class_id != u::MonoBehaviour::kClassId) continue;
@@ -334,6 +341,13 @@ const FieldReadResult* field_result(const Object* mb) {
 int32_t execution_order(const MonoBehaviour* mb) {
     auto it = g_execution_order.find(mb);
     return it == g_execution_order.end() ? 0 : it->second;
+}
+
+void forget_scene_metadata(const Object* o) {
+    if (!o) return;
+    g_field_results.erase(o);
+    if (o->class_id == ClassID::MonoBehaviour)
+        g_execution_order.erase(static_cast<const MonoBehaviour*>(o));
 }
 
 }  // namespace radical::assets
