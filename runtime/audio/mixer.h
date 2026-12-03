@@ -467,9 +467,11 @@ private:
     std::function<void()> mem_worker_open_hook_;
     std::atomic<bool> quit_{false};
     // Loader.
+    void upgrade_clip(const std::shared_ptr<const ClipAudio>& clip);
     std::mutex load_mutex_;
     std::condition_variable load_cv_;
     std::vector<std::shared_ptr<const ClipAudio>> load_queue_;
+    std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;
     struct Prime {
         int64_t length;  // the clip's declared length: the shortest first
         uint64_t order;  // then in the order queued

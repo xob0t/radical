@@ -3109,6 +3109,65 @@ void audio_review_fixes_tests() {
               "F5b: fully-cached Streaming SFX opens on MemWorker while streamer is stalled (opened=%d in %.1f ms, extra reads=%d)",
               int(short_opened_during_stall), short_open_ms, short_reads_after - short_reads_before);
     }
+
+    // F5c. A primed short Streaming SFX (4096-frame prime < full clip size) automatically upgrades to
+    //      fully_cached() + mixer_decodable() on its first play so subsequent plays open on MemWorker
+    //      with 0 disk reads.
+    // F5d. A 3 s stream ring is not considered low() when >= 0.5 s is buffered (even though < capacity/2).
+    {
+        BankSpec ps;
+        ps.samples = 10000;  // 40 KiB stereo PCM16 (> 16 KiB prime, <= 64 KiB read-ahead cap)
+        auto pbytes = std::make_shared<LoggedBytes>(make_bank(ps));
+        ClipAudio::set_read_ahead(64 * 1024, 8 << 20, 4 << 20);
+        auto pclip = ClipAudio::deferred(
+            "primed-upgrade-sfx", LoadType::Streaming, 2, 44100, ps.samples,
+            [pbytes](std::string*, double*) -> std::shared_ptr<Bytes> { return pbytes; }, Codec::PCM16);
+
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.block = 1024;
+        cfg.stream_buffer_ms = 3000;
+        Mixer mixer(cfg);
+        std::atomic<int> mem_opens{0};
+        mixer.set_open_hook([&](const OpenTimes& o) {
+            if (o.clip == pclip.get() && !o.clip_read && o.opener == OpenTimes::Opener::MemWorker) mem_opens++;
+        });
+        mixer.prime_clip(pclip);
+        wait_for([&] { return pclip->ready(); });
+        const bool primed_partial = pclip->primed() && !pclip->fully_cached() && pclip->needs_play_upgrade();
+        Source s;
+        s.clip = pclip;
+        mixer.play(s);
+        wait_for([&] { return pclip->fully_cached(); });
+        const bool upgraded = pclip->fully_cached() && pclip->mixer_decodable() && pclip->primed();
+        const size_t reads_before_second = pbytes->reads.size();
+        mixer.play(s);
+        wait_for([&] { return mem_opens.load() >= 1; });
+        const size_t reads_after_second = pbytes->reads.size();
+        mixer.stop(s);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+        check(primed_partial && upgraded && mem_opens.load() >= 1 && reads_after_second == reads_before_second,
+              "F5c: primed 40 KiB Streaming SFX upgrades on first play -> MemWorker on 2nd play with 0 extra reads "
+              "(partial=%d, upgraded=%d, mem_opens=%d, extra_reads=%llu)",
+              int(primed_partial), int(upgraded), mem_opens.load(),
+              (unsigned long long)(reads_after_second - reads_before_second));
+
+        // F5d: 3 s ring (132300 frames at 44100 Hz) with 1.0 s (44100 frames) buffered must NOT report low().
+        BankSpec ls;
+        ls.samples = 44100 * 4;
+        std::string err;
+        auto lclip = ClipAudio::load("long-3s-ring", std::make_shared<LoggedBytes>(make_bank(ls)), LoadType::Streaming, &err);
+        auto dec = lclip->open(0);
+        Stream st(lclip, std::move(dec), 44100 * 3, true);
+        st.fill(44100);  // 1.0 s buffered (< 1.5 s half-ring, >= 0.5 s low-water cap)
+        const bool not_low_at_1s = !st.low();
+        std::vector<float> drain(size_t(30000) * 2);
+        st.read(drain.data(), 30000);  // 14100 frames (~0.32 s) left (< 0.5 s)
+        const bool low_at_032s = st.low();
+        check(not_low_at_1s && low_at_032s,
+              "F5d: 3 s ring low() threshold capped at 0.5 s (not_low_at_1s=%d, low_at_032s=%d)",
+              int(not_low_at_1s), int(low_at_032s));
+    }
 }
 
 void review_tests() {
