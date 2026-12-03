@@ -895,11 +895,11 @@ int64_t Mixer::position(const Source& s) const {
 }
 
 void Mixer::set_scheduled_start(Source& s, double dsp_time) {
-    if (!main_alive(s) || s.scheduled_start < 0) return;  // Unity: only for a PlayScheduled sound not yet started
+    if (!main_alive(s) || s.scheduled_start < 0 || !std::isfinite(dsp_time)) return;  // Unity: only for a PlayScheduled sound not yet started
     Command c(Command::ScheduleStart);
     c.src = s.shared;
     c.serial = s.serial;
-    c.at = dsp_time * double(config_.rate);
+    c.at = std::max(0.0, dsp_time) * double(config_.rate);
     s.scheduled_start = c.at;
     if (s.record > 0 && s.record <= start_records_.size()) {  // its delay is from the new time (the mixer's due too)
         StartRecord& r = start_records_[s.record - 1];
@@ -910,11 +910,14 @@ void Mixer::set_scheduled_start(Source& s, double dsp_time) {
 }
 
 void Mixer::set_scheduled_end(Source& s, double dsp_time) {
-    if (!main_alive(s)) return;
+    if (!main_alive(s) || !std::isfinite(dsp_time)) return;
+    const double at = dsp_time <= 0.0 ? 0.0 : dsp_time * double(config_.rate);
+    constexpr double kInt64Limit = 9223372036854775808.0;
+    if (at >= kInt64Limit) return;
     Command c(Command::ScheduleEnd);
     c.src = s.shared;
     c.serial = s.serial;
-    c.at = dsp_time * double(config_.rate);
+    c.at = at;
     push(std::move(c));
 }
 
@@ -1175,7 +1178,14 @@ void Mixer::mix_block(float* out) {
             v->clip_rate = st.clip()->rate();
             v->length = st.clip()->length();
             v->first_frame = v->cur_index = st.first_frame();
-            if (!v->started && first_output(*v, now) >= now + n) continue;
+            if (!v->started) {
+                const int64_t k0 = first_output(*v, now);
+                if (v->end_at < now + n && v->end_at <= k0) {
+                    finish_voice(*v);
+                    continue;
+                }
+                if (k0 >= now + n) continue;
+            }
         }
         order_[order_count_++] = v;
     }
@@ -1251,7 +1261,8 @@ double Mixer::start_time(const Voice& v, int64_t now) const {
 
 int64_t Mixer::first_output(const Voice& v, int64_t now) const {
     const double t = start_time(v, now);
-    const double ratio = double(std::max(0.0f, v.pitch)) * double(v.clip_rate) / double(config_.rate);
+    const float pitch = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 100.0f) : 0.0f;
+    const double ratio = double(pitch) * double(v.clip_rate) / double(config_.rate);
     if (ratio <= 0) return std::max(now, int64_t(std::ceil(t)));
     return std::max(now, int64_t(std::floor(t - 1.0 / ratio)) + 1);
 }
@@ -1299,7 +1310,8 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     }
     Stream& st = *v.stream;
     const bool loop = st.loop.load();
-    const double ratio = double(std::max(0.0f, v.pitch)) * double(v.clip_rate) / double(config_.rate);
+    const float pitch = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 100.0f) : 0.0f;
+    const double ratio = double(pitch) * double(v.clip_rate) / double(config_.rate);
     const uint64_t step = uint64_t(std::llround(ratio * 4294967296.0));
     // Where the resampler starts: before the first frame (a silent one) at a fraction.
     double start_pos = 0;

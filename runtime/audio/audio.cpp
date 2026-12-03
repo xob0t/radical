@@ -91,10 +91,18 @@ struct Engine {
     }
 };
 
+struct CachedFsb5Bank {
+    std::shared_ptr<SharedFile> file;
+    Fsb5Location location;
+    Fsb5Bank bank;
+};
+
 std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
 uint64_t g_clip_reads = 0;
 std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;  // under g_files_mutex: the loader opens them
 std::mutex g_files_mutex;
+std::unordered_map<std::string, std::shared_ptr<const CachedFsb5Bank>> g_fsb5_banks;  // under g_fsb5_banks_mutex
+std::mutex g_fsb5_banks_mutex;
 std::atomic<int> g_frame_no{0};  // the frame, for the worker threads' trace lines
 std::mutex g_trace_mutex;
 std::vector<std::string> g_trace_lines;  // the worker threads' trace lines, logged by take_frame
@@ -365,6 +373,70 @@ std::shared_ptr<SharedFile> shared_file(const std::string& full) {
     return file;
 }
 
+// Reuses an already-opened SharedFile for `full`, or adopts `opened` so multi-candidate probing
+// never logs spurious errors for non-matching candidate directories.
+std::shared_ptr<SharedFile> adopt_shared_file(const std::string& full, std::unique_ptr<ser::IFile> opened) {
+    if (!opened) return nullptr;
+    auto file = std::make_shared<SharedFile>(std::move(opened), [full] { return ser::default_file_system().open(full); });
+    std::lock_guard<std::mutex> lock(g_files_mutex);
+    auto [it, added] = g_files.emplace(full, file);
+    if (!added && it->second) return it->second;
+    it->second = file;
+    return file;
+}
+
+std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::vector<std::string>& candidates,
+                                                            std::string& matched_path, std::string* error) {
+    // Fast path: already parsed and cached under one of the resolved candidates.
+    {
+        std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+        for (const std::string& cand : candidates) {
+            auto it = g_fsb5_banks.find(cand);
+            if (it != g_fsb5_banks.end()) {
+                matched_path = cand;
+                return it->second;
+            }
+        }
+    }
+
+    // Open the first existing candidate (without caching misses so fallback candidates work).
+    std::shared_ptr<SharedFile> file;
+    for (const std::string& cand : candidates) {
+        {
+            std::lock_guard<std::mutex> lock(g_files_mutex);
+            auto it = g_files.find(cand);
+            if (it != g_files.end() && it->second) {
+                file = it->second;
+                matched_path = cand;
+                break;
+            }
+        }
+        if (std::unique_ptr<ser::IFile> f = ser::default_file_system().open(cand)) {
+            file = adopt_shared_file(cand, std::move(f));
+            matched_path = cand;
+            break;
+        }
+    }
+    if (!file) {
+        if (error) *error = "cannot open bank file";
+        return nullptr;
+    }
+
+    auto cached = std::make_shared<CachedFsb5Bank>();
+    cached->file = file;
+    FileBytes whole(file, 0, file->size());
+    if (!parse_fsb5_bank(whole, cached->bank, error, &cached->location)) return nullptr;
+
+    std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+    auto [it, added] = g_fsb5_banks.emplace(matched_path, cached);
+    return it->second;
+}
+
+std::string bank_basename(const std::string& path) {
+    const size_t slash = path.find_last_of("/\\:");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
 }  // namespace
 
 AudioSourceComponent::AudioSourceComponent() : Behaviour(ClassID::AudioSource, DeferRegister{}) {
@@ -546,6 +618,83 @@ void clip_gone(AudioClip* clip) {
                               g_background_primes.end());
     g_prime_backlog.erase(std::remove(g_prime_backlog.begin(), g_prime_backlog.end(), clip), g_prime_backlog.end());
     g_clips.erase(clip);
+}
+
+AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index, bool stream) {
+    if (subsound_index < 0) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): negative subsound index", bank_path.c_str(), subsound_index);
+        return nullptr;
+    }
+    const std::string& streaming_dir = player::state.streaming_assets_path;
+    const std::string data_dir = !player::state.data_path.empty() ? player::state.data_path
+                                                                  : (assets::is_open() ? assets::db().data_dir() : "");
+    std::vector<std::string> candidates;
+    std::string err;
+    if (!resolve_bank_path(bank_path, streaming_dir, data_dir, candidates, &err)) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): %s", bank_path.c_str(), subsound_index, err.c_str());
+        return nullptr;
+    }
+
+    std::string matched;
+    std::shared_ptr<const CachedFsb5Bank> bank = open_fsb5_bank_cached(candidates, matched, &err);
+    if (!bank) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): %s", bank_path.c_str(), subsound_index, err.c_str());
+        return nullptr;
+    }
+    if (size_t(subsound_index) >= bank->bank.sounds.size()) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): subsound index out of range (bank has %zu)", matched.c_str(),
+              subsound_index, bank->bank.sounds.size());
+        return nullptr;
+    }
+
+    const Fsb5Sound& s = bank->bank.sounds[size_t(subsound_index)];
+    if (!can_decode(s.codec)) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): codec %s is not decoded", matched.c_str(), subsound_index,
+              codec_name(s.codec));
+        return nullptr;
+    }
+    const uint64_t payload_offset = bank->location.offset + s.data_offset;
+    const uint64_t payload_size = s.data_size;
+    if (payload_offset > bank->file->size() || payload_size > bank->file->size() - payload_offset) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): subsound data range out of bounds", matched.c_str(), subsound_index);
+        return nullptr;
+    }
+
+    const std::string clip_name = bank_basename(matched) + "#" + std::to_string(subsound_index);
+    const LoadType load_type = stream ? LoadType::Streaming : LoadType::CompressedInMemory;
+    std::shared_ptr<const ClipAudio> audio;
+    if (stream) {
+        std::shared_ptr<SharedFile> file = bank->file;
+        audio = ClipAudio::deferred_sound(
+            clip_name, s, load_type,
+            [file = std::move(file), payload_offset, payload_size](std::string*, double*) -> std::shared_ptr<Bytes> {
+                return std::make_shared<FileBytes>(file, payload_offset, payload_size);
+            });
+    } else {
+        auto slice = std::make_shared<FileBytes>(bank->file, payload_offset, payload_size);
+        audio = ClipAudio::from_sound(clip_name, s, std::move(slice), load_type, &err);
+        if (!audio) {
+            RWARN("audio", "CreateFsb5Clip('%s', %d): %s", matched.c_str(), subsound_index, err.c_str());
+            return nullptr;
+        }
+    }
+
+    auto* clip = new AudioClip();
+    clip->name = clip_name;
+    clip->load_type = int32_t(load_type);
+    clip->channels = s.channels;
+    clip->frequency = s.rate;
+    clip->length = s.rate > 0 ? float(double(s.samples) / double(s.rate)) : 0.0f;
+    clip->bits_per_sample = s.codec == Codec::PCM8    ? 8
+                            : s.codec == Codec::PCM16 ? 16
+                            : s.codec == Codec::PCM24 ? 24
+                            : (s.codec == Codec::PCM32 || s.codec == Codec::PCMFloat) ? 32
+                                                                                      : 0;
+    clip->compression_format = s.codec == Codec::Vorbis ? 1 : 0;
+    clip->preload_audio_data = false;
+    clip->load_in_background = false;
+    g_clips[clip] = std::move(audio);
+    return clip;
 }
 
 void end_frame(double dt) {

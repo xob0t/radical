@@ -322,6 +322,7 @@ private:
         op.packetno = packetno_++;
         op.granulepos = -1;
         if (vorbis_synthesis(&vb_, &op) == 0) vorbis_synthesis_blockin(&vd_, &vb_);
+        else packet_errors_++;
         return true;
     }
 

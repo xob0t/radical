@@ -113,6 +113,7 @@ public:
     int64_t length() const { return length_; }  // frames
     int64_t position() const { return position_; }
     bool failed() const { return failed_; }
+    uint64_t packet_errors() const { return packet_errors_; }
     // Seconds spent reading a file (data that isn't in memory) so far.
     double file_seconds() const { return file_seconds_; }
     // From memory only: reads stop where the data in memory ends, short of the file, and blocked() says so. Nothing
@@ -135,6 +136,7 @@ protected:
     int channels_ = 0, rate_ = 0;
     int64_t length_ = 0, position_ = 0;
     bool failed_ = false;
+    uint64_t packet_errors_ = 0;
     bool memory_only_ = false, blocked_ = false;
     double file_seconds_ = 0;
 };

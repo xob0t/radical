@@ -68,6 +68,12 @@ void clip_gone(AudioClip* clip);
 // preloadAudioData streaming clips waiting to be handed to the mixer's loader (the probe's check). Main thread.
 size_t primes_waiting();
 
+// Creates a runtime AudioClip backed by `subsound_index` of an FSB5 or RIFF FEV/SND `.bank` file at
+// `bank_path` (sandboxed to the game's StreamingAssets / data directories). Parses and caches only the
+// bank's FSB5 header table once per path; each clip reads or streams only its own subsound slice.
+// Main thread only. Returns null on invalid path, parse error, or out-of-range index.
+AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index, bool stream);
+
 // Frame-driven runs: mixes the frame's share of samples (unscaled delta time). Call once per
 // frame from the player loop; does nothing in real-time modes.
 void end_frame(double unscaled_delta_time);
