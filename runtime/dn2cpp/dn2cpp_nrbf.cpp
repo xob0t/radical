@@ -617,19 +617,22 @@ struct NrbfMetaIndex {
             }
         }
 
-        // 2) For each parent type in chain[1..], determine prefix (FullName+ if another parent in
-        //    chain[1..] shares the same simple Name, else Name+) and append all non-public fields
-        //    visible on that parent (matching parent.GetFields(Instance | NonPublic)).
-        std::unordered_map<std::string, int> parent_simple_counts;
+        // 2) Match FormatterServices.GetParentTypes: if ANY two parent types in chain[1..] share
+        //    the same simple Name, EVERY parent type in chain[1..] uses FullName+; otherwise Name+.
+        bool any_parent_name_collision = false;
+        std::unordered_set<std::string> seen_parent_names;
         for (size_t pi = 1; pi < chain.size(); ++pi) {
             std::string sname = chain[pi]->name ? chain[pi]->name : "";
-            parent_simple_counts[sname]++;
+            if (!seen_parent_names.insert(sname).second) {
+                any_parent_name_collision = true;
+                break;
+            }
         }
         for (size_t pi = 1; pi < chain.size(); ++pi) {
             const RadicalClassDesc* parent = chain[pi];
             std::string sname = parent->name ? parent->name : "";
             std::string prefix;
-            if (parent_simple_counts[sname] > 1) {
+            if (any_parent_name_collision) {
                 if (parent->clr_full_name && *parent->clr_full_name) {
                     prefix = parent->clr_full_name;
                 } else if (parent->full_name && *parent->full_name) {
@@ -1933,9 +1936,13 @@ struct NrbfDeserializer {
                                                const std::unordered_set<const RadicalFieldDesc*>& assigned,
                                                const RadicalClassDesc** out_owner) {
         // Handle "BaseClassName+fieldName" and "Namespace.BaseClassName+fieldName" disambiguated
-        // base-class member names, and bind duplicate bare names (shadowed non-private base fields)
-        // in derived-to-base order by matching only unassigned fields (so .NET Framework's redundant
-        // Pass-2 non-public ancestor entries skip already-populated fields instead of clobbering them).
+        // base-class member names while preserving strict owner identity:
+        // - Bare names (Pass 1) match own fields of cd or non-private inherited fields (first unassigned).
+        // - Qualified "Owner+field" (Pass 2) locates Owner in the hierarchy first:
+        //     * if Owner declares `field`, return it iff unassigned (otherwise return nullptr so
+        //       redundant Pass-2 entries NEVER leak into another ancestor's hidden private field);
+        //     * otherwise search Owner's ancestors for non-private fields named `field` (matching
+        //       Owner.GetFields(Instance | NonPublic)), returning the first match iff unassigned.
         size_t plus = wire_name.rfind('+');
         std::string wanted_owner;
         std::string wanted_field = wire_name;
@@ -1943,33 +1950,80 @@ struct NrbfDeserializer {
             wanted_owner = wire_name.substr(0, plus);
             wanted_field = wire_name.substr(plus + 1);
         }
-        const RadicalClassDesc* cur = cd;
-        int depth = 0;
-        const RadicalFieldDesc* fallback_unassigned = nullptr;
-        const RadicalClassDesc* fallback_unassigned_owner = nullptr;
-        while (cur && depth < 64) {
-            ++depth;
-            if (cur->ti == &dn2cpp_object_type) break;
-            for (uint32_t i = 0; i < cur->field_count; ++i) {
-                const RadicalFieldDesc* f = &cur->fields[i];
-                if ((f->flags & (kFieldAttrStatic | kFieldAttrLiteral | kFieldAttrNotSerialized)) != 0) continue;
-                if (f->offset == kRadicalInvalidFieldOffset) continue;
-                if (f->name && wanted_field == f->name) {
-                    if (assigned.count(f) != 0) continue;
-                    if (wanted_owner.empty() || owner_matches_prefix(cur, wanted_owner)) {
+
+        auto is_serializable_field = [](const RadicalFieldDesc* f) {
+            return (f->flags & (kFieldAttrStatic | kFieldAttrLiteral | kFieldAttrNotSerialized)) == 0 &&
+                   f->offset != kRadicalInvalidFieldOffset;
+        };
+
+        if (wanted_owner.empty()) {
+            const RadicalClassDesc* cur = cd;
+            int depth = 0;
+            while (cur && depth < 64) {
+                ++depth;
+                if (cur->ti == &dn2cpp_object_type) break;
+                for (uint32_t i = 0; i < cur->field_count; ++i) {
+                    const RadicalFieldDesc* f = &cur->fields[i];
+                    if (!is_serializable_field(f)) continue;
+                    if (cur != cd && (f->flags & kFieldAttrAccessMask) == kFieldAttrPrivate) continue;
+                    if (f->name && wanted_field == f->name && assigned.count(f) == 0) {
                         if (out_owner) *out_owner = cur;
                         return f;
                     }
-                    if (!fallback_unassigned) {
-                        fallback_unassigned = f;
-                        fallback_unassigned_owner = cur;
+                }
+                cur = cur->parent_ti ? meta_index().find_by_ti(cur->parent_ti) : nullptr;
+            }
+            if (out_owner) *out_owner = nullptr;
+            return nullptr;
+        }
+
+        const RadicalClassDesc* cur = cd;
+        int depth = 0;
+        while (cur && depth < 64) {
+            ++depth;
+            if (cur->ti == &dn2cpp_object_type) break;
+            if (owner_matches_prefix(cur, wanted_owner)) {
+                // 1) Check fields declared directly on Owner (including private).
+                for (uint32_t i = 0; i < cur->field_count; ++i) {
+                    const RadicalFieldDesc* f = &cur->fields[i];
+                    if (!is_serializable_field(f)) continue;
+                    if (f->name && wanted_field == f->name) {
+                        if (assigned.count(f) != 0) {
+                            if (out_owner) *out_owner = nullptr;
+                            return nullptr;
+                        }
+                        if (out_owner) *out_owner = cur;
+                        return f;
                     }
                 }
+                // 2) Check non-private fields inherited by Owner from its ancestors.
+                const RadicalClassDesc* anc = cur->parent_ti ? meta_index().find_by_ti(cur->parent_ti) : nullptr;
+                int adepth = depth;
+                while (anc && adepth < 64) {
+                    ++adepth;
+                    if (anc->ti == &dn2cpp_object_type) break;
+                    for (uint32_t i = 0; i < anc->field_count; ++i) {
+                        const RadicalFieldDesc* f = &anc->fields[i];
+                        if (!is_serializable_field(f)) continue;
+                        if ((f->flags & kFieldAttrAccessMask) == kFieldAttrPrivate) continue;
+                        if (f->name && wanted_field == f->name) {
+                            if (assigned.count(f) != 0) {
+                                if (out_owner) *out_owner = nullptr;
+                                return nullptr;
+                            }
+                            if (out_owner) *out_owner = anc;
+                            return f;
+                        }
+                    }
+                    anc = anc->parent_ti ? meta_index().find_by_ti(anc->parent_ti) : nullptr;
+                }
+                if (out_owner) *out_owner = nullptr;
+                return nullptr;
             }
             cur = cur->parent_ti ? meta_index().find_by_ti(cur->parent_ti) : nullptr;
         }
-        if (out_owner) *out_owner = fallback_unassigned_owner;
-        return fallback_unassigned;
+        if (out_owner) *out_owner = nullptr;
+        return nullptr;
     }
 
     static void store_unboxed_value(const Dn2CppTypeInfo* target_ti, uint8_t* dst, Dn2CppObject* box) {

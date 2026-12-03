@@ -31,17 +31,30 @@ namespace UnityEngine
     }
 }
 
+namespace RadicalBridgeTestRoot
+{
+    [Serializable]
+    public class UniqueRoot
+    {
+        private string _rootSecret;
+        public void SetRoot(string s) { _rootSecret = s; }
+        public string GetRootSecret() { return _rootSecret; }
+    }
+}
+
 namespace RadicalBridgeTestA
 {
     [Serializable]
-    public class DupBase
+    public class DupBase : RadicalBridgeTestRoot.UniqueRoot
     {
         private string _secret;
+        private int hiddenX;
         protected int protVal;
         internal int intVal;
 
-        public void SetA(string s, int p, int i) { _secret = s; protVal = p; intVal = i; }
+        public void SetA(string s, int hx, int p, int i) { _secret = s; hiddenX = hx; protVal = p; intVal = i; }
         public string GetASecret() { return _secret; }
+        public int GetAHiddenX() { return hiddenX; }
         public int GetAProt() { return protVal; }
         public int GetAInt() { return intVal; }
     }
@@ -53,10 +66,12 @@ namespace RadicalBridgeTestB
     public class DupBase : RadicalBridgeTestA.DupBase
     {
         private string _secret;
+        protected int hiddenX;
         protected int protValB;
 
-        public void SetB(string s, int p) { _secret = s; protValB = p; }
+        public void SetB(string s, int hx, int p) { _secret = s; hiddenX = hx; protValB = p; }
         public string GetBSecret() { return _secret; }
+        public int GetBHiddenX() { return hiddenX; }
         public int GetBProt() { return protValB; }
     }
 }
@@ -343,8 +358,9 @@ namespace RadicalBridgeTest
             derived.SetBaseSecret(333);
 
             var colliding = new CollidingLeaf { leafVal = 909 };
-            colliding.SetA("secret-A", 11, 22);
-            colliding.SetB("secret-B", 33);
+            colliding.SetRoot("root-secret");
+            colliding.SetA("secret-A", 101, 11, 22);
+            colliding.SetB("secret-B", 202, 33);
 
             var payload = new FullSavePayload
             {
@@ -725,10 +741,13 @@ namespace RadicalBridgeTest
             catch (SerializationException) { caughtDupId = true; }
             if (!caughtDupId) return 412;
 
-            // Verify colliding ancestor hierarchy & Nullable<T> on local round-trip too.
+            // Verify colliding ancestor hierarchy (including UniqueRoot FullName+ and B.protected hiding A.private) & Nullable<T>.
             if (loaded.colliding == null || loaded.colliding.leafVal != 909 ||
-                loaded.colliding.GetASecret() != "secret-A" || loaded.colliding.GetAProt() != 11 || loaded.colliding.GetAInt() != 22 ||
-                loaded.colliding.GetBSecret() != "secret-B" || loaded.colliding.GetBProt() != 33) return 413;
+                loaded.colliding.GetRootSecret() != "root-secret" ||
+                loaded.colliding.GetASecret() != "secret-A" || loaded.colliding.GetAHiddenX() != 101 ||
+                loaded.colliding.GetAProt() != 11 || loaded.colliding.GetAInt() != 22 ||
+                loaded.colliding.GetBSecret() != "secret-B" || loaded.colliding.GetBHiddenX() != 202 ||
+                loaded.colliding.GetBProt() != 33) return 413;
             if (loaded.nullInt.HasValue || !loaded.popInt.HasValue || loaded.popInt.Value != 4242) return 414;
             if (loaded.nullEnum.HasValue || !loaded.popEnum.HasValue || loaded.popEnum.Value != DamageKind.Plasma) return 415;
             if (loaded.nullStruct.HasValue || !loaded.popStruct.HasValue ||
@@ -761,8 +780,11 @@ namespace RadicalBridgeTest
             if (loaded.derived == null || loaded.derived.basePublic != 111 || loaded.derived.derivedVal != 222 || loaded.derived.GetBaseSecret() != 333) return 513;
             if (loaded.derived.shadowed != "derived-shadow" || ((BaseSaveRecord)loaded.derived).shadowed != "base-shadow") return 521;
             if (loaded.colliding == null || loaded.colliding.leafVal != 909 ||
-                loaded.colliding.GetASecret() != "secret-A" || loaded.colliding.GetAProt() != 11 || loaded.colliding.GetAInt() != 22 ||
-                loaded.colliding.GetBSecret() != "secret-B" || loaded.colliding.GetBProt() != 33) return 522;
+                loaded.colliding.GetRootSecret() != "root-secret" ||
+                loaded.colliding.GetASecret() != "secret-A" || loaded.colliding.GetAHiddenX() != 101 ||
+                loaded.colliding.GetAProt() != 11 || loaded.colliding.GetAInt() != 22 ||
+                loaded.colliding.GetBSecret() != "secret-B" || loaded.colliding.GetBHiddenX() != 202 ||
+                loaded.colliding.GetBProt() != 33) return 522;
             if (loaded.nullInt.HasValue || !loaded.popInt.HasValue || loaded.popInt.Value != 4242) return 523;
             if (loaded.nullEnum.HasValue || !loaded.popEnum.HasValue || loaded.popEnum.Value != DamageKind.Plasma) return 524;
             if (loaded.nullStruct.HasValue || !loaded.popStruct.HasValue ||
