@@ -42,7 +42,10 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
             "game": {
                 "scripting": "mono",
                 "managed_dir": "Demo_Data/Managed",
-                "builds": [{"name": "v1", "files": {"Demo_Data/Managed/Game.dll": sha(b"game")}}],
+                "builds": [{"name": "v1", "files": {
+                    "Demo_Data/Managed/Game.dll": sha(b"game"),
+                    "Demo_Data/Managed/Second.dll": sha(b"second"),
+                }}],
             },
             "assemblies": [{"name": "Game"}, {"name": "Second"}],
         }
@@ -73,8 +76,10 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
             (p.rewind_out / "assemblies" / "Second.dll").write_bytes(b"second")
             after = build.write_record(
                 p, a, "recover", None, ["assemblies/Game.dll", "assemblies/Second.dll"],
-                extra={"game": {"build": "v1", "files": {"Demo_Data/Managed/Game.dll": sha(b"game")}},
-                       "scripting": "mono"},
+                extra={"game": {"build": "v1", "files": {
+                    "Demo_Data/Managed/Game.dll": sha(b"game"),
+                    "Demo_Data/Managed/Second.dll": sha(b"second"),
+                }}, "scripting": "mono"},
             )
             p.il.mkdir(parents=True)
             (p.il / "Game.dll").write_bytes(b"game")
@@ -126,13 +131,14 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
             for fname in ("Game.dll", "Second.dll", "ThirdParty.dll", "UnityEngine.UI.dll",
                           "mscorlib.dll", "System.Core.dll"):
                 (asm_dir / fname).write_bytes(fname.encode())
+            pinned = {f"Demo_Data/Managed/{fn}": sha(fn.encode())
+                      for fn in ("Game.dll", "Second.dll", "ThirdParty.dll", "UnityEngine.UI.dll",
+                                 "mscorlib.dll", "System.Core.dll")}
             after = build.write_record(
                 p, a, "recover", None, [f"assemblies/{f.name}" for f in sorted(asm_dir.glob("*.dll"))],
-                extra={"game": {"build": "v1", "files": {"Demo_Data/Managed/Game.dll": sha(b"Game.dll")}},
-                       "scripting": "mono"},
+                extra={"game": {"build": "v1", "files": pinned}, "scripting": "mono"},
             )
-            # Update pack build hash to match "Game.dll"
-            p.pack.builds = {(("Demo_Data/Managed/Game.dll", sha(b"Game.dll")),): "v1"}
+            p.pack.builds = {tuple(sorted(pinned.items())): "v1"}
             p.il.mkdir(parents=True)
             (p.il / "Game.dll").write_bytes(b"Game.dll")
             (p.il / "Second.dll").write_bytes(b"Second.dll")
@@ -154,6 +160,47 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
             self.assertEqual(seen_pool, ["Game.dll", "Second.dll", "ThirdParty.dll", "UnityEngine.UI.dll"])
             self.assertEqual(sorted(f.name for f in p.linked.glob("*.dll")),
                              ["Game.dll", "Second.dll", "ThirdParty.dll", "UnityEngine.UI.dll"])
+
+    def test_repeatable_preserve_list_provenance_keeps_duplicate_basenames(self):
+        work = self.dir / "work-preserve"
+        d1 = self.dir / "pl_a"
+        d2 = self.dir / "pl_b"
+        d1.mkdir()
+        d2.mkdir()
+        p1 = d1 / "preserve.txt"
+        p2 = d2 / "preserve.txt"
+        p1.write_bytes(b"NS.A::Foo\n")
+        p2.write_bytes(b"NS.B::Bar\n")
+
+        fake_dn2cpp = self.dir / "fake-dn2cpp"
+        fake_dn2cpp.mkdir()
+        a = type("A", (), {
+            "arch": "x64", "config": "Release", "backend": "dn2cpp",
+            "recovered": [], "game": None, "unity": None,
+            "dn2cpp": str(fake_dn2cpp), "dotnet": "dotnet",
+            "preserve_list": [str(p1), str(p2)],
+        })()
+        with mock.patch.object(build, "WORK", work):
+            p = build.Paths(a, self.pack)
+            p.linked.mkdir(parents=True)
+            (p.linked / "Game.dll").write_bytes(b"game")
+            p.dn2cpp_cli.parent.mkdir(parents=True, exist_ok=True)
+            p.dn2cpp_cli.write_bytes(b"cli")
+
+            def fake_run(cmd, **kw):
+                if "build" in cmd:
+                    return 0
+                (p.il2cpp_out / "cpp").mkdir(parents=True, exist_ok=True)
+                (p.il2cpp_out / "cpp" / "generated.cpp").write_text("// gen\n", encoding="utf-8")
+                return 0
+
+            with mock.patch.object(build, "run", fake_run), \
+                 mock.patch.object(build, "dotnet_framework_dir", return_value=Path("11.0.0")):
+                _, entries = build.dn2cpp_transpile(p, a)
+            self.assertEqual(entries, [
+                {"path": p1.resolve().as_posix(), "sha256": sha(b"NS.A::Foo\n")},
+                {"path": p2.resolve().as_posix(), "sha256": sha(b"NS.B::Bar\n")},
+            ])
 
 
 class RadicalBackendRooting(unittest.TestCase):

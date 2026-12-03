@@ -336,11 +336,17 @@ class PackLoad(unittest.TestCase):
                         "name": "GOG v1",
                         "files": {
                             "Demo_Data/Managed/Assembly-CSharp.dll": "4" * 64,
+                            "Demo_Data/Managed/Helper.dll": "5" * 64,
                         },
                     },
                 ],
             },
-            "assemblies": [{"name": "Assembly-CSharp"}, {"name": "Helper"}],
+            "assemblies": [
+                {"name": "Assembly-CSharp"},
+                {"name": "Helper"},
+                {"name": "Compat", "replacement": {"sources": ["lib/*.cs"], "references": ["mscorlib.dll"],
+                                                   "unsafe": True, "new_assembly": True}},
+            ],
         }
         p = packs.load(self.write(data, "mono-ok"), self.env)
         self.assertEqual(p.scripting, "mono")
@@ -355,9 +361,14 @@ class PackLoad(unittest.TestCase):
             ("Demo_Data/Managed/Assembly-CSharp.dll", "2" * 64),
             ("Demo_Data/Managed/Helper.dll", "3" * 64),
         )
-        key2 = (("Demo_Data/Managed/Assembly-CSharp.dll", "4" * 64),)
+        key2 = (
+            ("Demo_Data/Managed/Assembly-CSharp.dll", "4" * 64),
+            ("Demo_Data/Managed/Helper.dll", "5" * 64),
+        )
         self.assertEqual(p.builds[key1], "Steam v1")
         self.assertEqual(p.builds[key2], "GOG v1")
+        self.assertTrue(p.assembly("Compat").replacement.unsafe)
+        self.assertTrue(p.assembly("Compat").replacement.new_assembly)
         # Explicit scripting: "il2cpp" stays identical to default.
         il = copy.deepcopy(FULL)
         il["game"]["scripting"] = "il2cpp"
@@ -400,6 +411,13 @@ class PackLoad(unittest.TestCase):
             "name the same file")
         check_bad(lambda d: d["game"]["builds"].append({"name": "dup", "files": {"Demo_Data/Managed/Game.dll": "a" * 64}}),
                   "same hashes")
+        # Mono build cannot qualify on binary alone without pinning Managed/*.dll pack assemblies.
+        check_bad(lambda d: (d["game"].update(binary="Demo.exe"),
+                             d["game"]["builds"][0].pop("files"),
+                             d["game"]["builds"][0].update(binary="b" * 64)),
+                  "must pin Managed/*.dll")
+        check_bad(lambda d: d["assemblies"].append({"name": "Unpinned"}),
+                  "must pin every non-replaced pack assembly")
 
 
 if __name__ == "__main__":

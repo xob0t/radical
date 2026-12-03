@@ -281,10 +281,11 @@ std::vector<uint8_t> make_tag_manager() {
     return b;
 }
 
-std::vector<uint8_t> make_player_settings(bool corrupt_late_string) {
+std::vector<uint8_t> make_player_settings(bool corrupt_late_string, const char* company = "StudioX",
+                                          const char* product = "GameY") {
     std::vector<uint8_t> b;
-    push_unity_str(b, "StudioX");
-    push_unity_str(b, "GameY");
+    push_unity_str(b, company);
+    push_unity_str(b, product);
     push_le32(b, 1920);
     push_le32(b, 1080);
     push_le32(b, 1);  // Linear
@@ -375,6 +376,22 @@ void run_unit_tests() {
         expect(s.default_screen_width == 1024 && s.default_screen_height == 768,
                "missing PS: default screen dimensions kept");
         expect(s.sorting_layers.size() == 3, "missing PS: sorting layers loaded");
+    }
+
+    // 4. Full PlayerSettings succeeds (ps_full == true) with empty companyName -> per-field app.info fallback.
+    {
+        MapFileSystem fs;
+        fs.add("schemas/6000.3.23f1.bin", schema_bytes);
+        fs.add("data/globalgamemanagers", build_ggm({
+            {129, make_player_settings(false, "", "GameY")},
+            {78, make_tag_manager()},
+        }));
+        fs.add_text("data/app.info", "AppInfoCo\nAppInfoProd\n");
+        AssetDatabase db(fs, "data", "schemas");
+        Settings s = read_settings(db);
+        expect(s.company_name == "AppInfoCo", "full+empty company: falls back to app.info");
+        expect(s.product_name == "GameY", "full+empty company: keeps non-empty PlayerSettings productName");
+        expect(s.fullscreen_mode == 3, "full+empty company: keeps full PlayerSettings fields");
     }
 }
 

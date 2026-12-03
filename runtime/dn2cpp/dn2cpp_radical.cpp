@@ -15,6 +15,17 @@
 #include <gc.h>
 #endif
 
+#if defined(RADICAL_DN2CPP_WRAP_PINVOKE) && defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <cwchar>
+#include <windows.h>
+#endif
+
 // Defined in dn2cpp_gc.cpp (dn2cpp_runtime_internal.h): releases per-thread
 // GC-rooted [ThreadStatic] storage and SynchronizationContext on detach/exit.
 extern void dn2cpp_threadstatic_release();
@@ -551,6 +562,83 @@ RADICAL_DN2CPP_EXPORT void il2cpp_set_commandline_arguments(int argc, const char
 }
 RADICAL_DN2CPP_EXPORT void il2cpp_set_find_plugin_callback(Il2CppSetFindPlugInCallback method) { g_plugin_cb = method; }
 RADICAL_DN2CPP_EXPORT void il2cpp_register_log_callback(Il2CppLogCallback method) { g_log_cb = method; }
+
+#ifdef RADICAL_DN2CPP_WRAP_PINVOKE
+namespace {
+
+// Resolves a P/Invoke module name through the host's il2cpp_set_find_plugin_callback (PC host's
+// Plugins/x86_64 and --plugins lookup). Returns an empty string if no callback is set or if the
+// callback did not map the name to a different path.
+std::string resolve_host_plugin(const char* module_name) {
+    if (!g_plugin_cb || !module_name || !*module_name || std::strcmp(module_name, "__Internal") == 0) return {};
+#ifdef _WIN32
+    std::vector<char16_t> u16 = utf8_to_utf16(module_name, std::strlen(module_name));
+    std::wstring wname(u16.size(), L'\0');
+    for (size_t i = 0; i < u16.size(); ++i) wname[i] = static_cast<wchar_t>(u16[i]);
+    const wchar_t* res = g_plugin_cb(wname.c_str());
+    if (!res || res == wname.c_str() || std::wcscmp(res, wname.c_str()) == 0) return {};
+    const size_t rlen = std::wcslen(res);
+    return utf16_to_utf8(reinterpret_cast<const char16_t*>(res), static_cast<int32_t>(rlen));
+#else
+    const char* res = g_plugin_cb(module_name);
+    if (!res || res == module_name || std::strcmp(res, module_name) == 0) return {};
+    return std::string(res);
+#endif
+}
+
+#ifdef _WIN32
+HMODULE load_plugin_altered_search(const std::string& utf8_path) {
+    std::vector<char16_t> u16 = utf8_to_utf16(utf8_path.c_str(), utf8_path.size());
+    std::wstring wpath(u16.size(), L'\0');
+    for (size_t i = 0; i < u16.size(); ++i) wpath[i] = static_cast<wchar_t>(u16[i]);
+    return ::LoadLibraryExW(wpath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+}
+#endif
+
+}  // namespace
+
+extern "C" {
+void* __real__Z31dn2cpp_native_library_load_namePKciii(const char* name, int32_t throwOnError,
+                                                       int32_t searchPathHasValue, int32_t searchPathValue);
+void* __real__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(const char* moduleName, const char* entryPoint,
+                                                   const char* assemblyName, int32_t searchPathHasValue,
+                                                   int32_t searchPathValue);
+
+void* __wrap__Z31dn2cpp_native_library_load_namePKciii(const char* name, int32_t throwOnError,
+                                                       int32_t searchPathHasValue, int32_t searchPathValue) {
+    const std::string mapped = resolve_host_plugin(name);
+    if (!mapped.empty()) {
+#ifdef _WIN32
+        if (searchPathHasValue == 0) {
+            if (HMODULE mod = load_plugin_altered_search(mapped)) return static_cast<void*>(mod);
+        }
+#endif
+        return __real__Z31dn2cpp_native_library_load_namePKciii(mapped.c_str(), throwOnError, searchPathHasValue,
+                                                                searchPathValue);
+    }
+    return __real__Z31dn2cpp_native_library_load_namePKciii(name, throwOnError, searchPathHasValue, searchPathValue);
+}
+
+void* __wrap__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(const char* moduleName, const char* entryPoint,
+                                                   const char* assemblyName, int32_t searchPathHasValue,
+                                                   int32_t searchPathValue) {
+    const std::string mapped = resolve_host_plugin(moduleName);
+    if (!mapped.empty()) {
+#ifdef _WIN32
+        if (searchPathHasValue == 0) {
+            if (HMODULE mod = load_plugin_altered_search(mapped)) {
+                if (void* sym = reinterpret_cast<void*>(::GetProcAddress(mod, entryPoint))) return sym;
+            }
+        }
+#endif
+        return __real__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(mapped.c_str(), entryPoint, assemblyName,
+                                                            searchPathHasValue, searchPathValue);
+    }
+    return __real__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(moduleName, entryPoint, assemblyName, searchPathHasValue,
+                                                        searchPathValue);
+}
+}  // extern "C"
+#endif  // RADICAL_DN2CPP_WRAP_PINVOKE
 
 RADICAL_DN2CPP_EXPORT void il2cpp_add_internal_call(const char* name, Il2CppMethodPointer method) {
     if (!name) return;

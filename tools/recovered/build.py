@@ -440,6 +440,9 @@ PROVENANCE_FORMAT = 1
 
 def replaced(p, a):
     """The pack assemblies this build takes from the pack's replacements: every one that has one, but --recovered."""
+    for x in p.pack.assemblies:
+        if x.replacement and x.replacement.new_assembly and x.name in a.recovered:
+            sys.exit(f"--recovered {x.name}: {x.name} is a pack-added new_assembly with no shipped copy")
     return sorted(x.name for x in p.pack.assemblies if x.replacement and x.name not in a.recovered)
 
 
@@ -692,6 +695,7 @@ def toolchain(p, keys):
             rad_dn_dir = REPO / "runtime" / "dn2cpp"
             h = hashlib.sha256()
             h.update(f"dn2cpp\0{dn_dig}\n".encode("utf-8"))
+            h.update(f"pc_cxx\0{_pc_cxx_identity()}\n".encode("utf-8"))
             for pat in ("*.h", "*.cpp"):
                 h.update(f"radical_dn2cpp_{pat}\0{tree_digest(rad_dn_dir, pat)}\n".encode("utf-8"))
             out[k] = h.hexdigest()
@@ -785,6 +789,22 @@ def check_recover_record(rec, pack, stage="recover"):
         files = g.get("files")
         if not isinstance(files, dict) or tuple(sorted(files.items())) not in pack.builds:
             raise Refused(f"{stage}: made from {files!r}, not a build the pack lists")
+        managed_prefix = pack.managed_dir.as_posix().lower() + "/"
+        pinned_dlls = {}
+        for rel, want in files.items():
+            low = rel.lower()
+            if low.startswith(managed_prefix) and low.endswith(".dll") and "/" not in rel[len(managed_prefix):]:
+                pinned_dlls[rel[len(managed_prefix):].lower()] = want
+        rec_outs = rec.get("outputs") or {}
+        for out_rel, out_sha in rec_outs.items():
+            parts = PureWindowsPath(out_rel).parts
+            if len(parts) != 2 or parts[0] != "assemblies" or not parts[1].lower().endswith(".dll"):
+                raise Refused(f"{stage}: unexpected Mono recover output {out_rel!r}")
+            want = pinned_dlls.get(parts[1].lower())
+            if want is None:
+                raise Refused(f"{stage}: staged Mono assembly {parts[1]} is not pinned in the selected build")
+            if out_sha != want:
+                raise Refused(f"{stage}: staged Mono assembly {parts[1]} hash does not match the selected build")
         return
     if (g.get("binary"), g.get("metadata")) not in pack.builds:
         raise Refused(f"{stage}: made from {g.get('binary')} / {g.get('metadata')}, not a build the pack lists")
@@ -918,20 +938,25 @@ def cached_recovery(src, game, pack):
 
 
 def _stage_recover_mono(p, a, checked, game):
-    """Direct-Mono recover stage: skips Rewind completely and copies Managed/*.dll directly from the verified
-    install into <work>/recovered/rewind/assemblies/ with full provenance."""
+    """Direct-Mono recover stage: skips Rewind completely and copies ONLY the SHA-256-pinned Managed/*.dll
+    files from the verified install into <work>/recovered/rewind/assemblies/, re-verifying every staged copy
+    against the approved build's hashes before recording provenance."""
     if a.rewind_output:
         sys.exit("--rewind-output is for il2cpp packs; mono packs read directly from game.managed_dir")
-    names = p.pack.names()
+    managed_prefix = p.pack.managed_dir.as_posix().lower() + "/"
+    pinned_managed = []
+    for rel, want in sorted(checked.hashes["files"].items()):
+        low = rel.lower()
+        if low.startswith(managed_prefix) and low.endswith(".dll") and "/" not in rel[len(managed_prefix):]:
+            pinned_managed.append((rel, rel[len(managed_prefix):], want))
+    if not pinned_managed:
+        sys.exit("refusing Mono recover: selected build pins no Managed/*.dll files")
     try:
         root = install_root(p.game)
         managed = install_dir(root, p.pack.managed_dir)
-        for n in names:
-            install_file(root, p.pack.managed_dir / f"{n}.dll")
-        entries = sorted((e for e in managed.iterdir() if e.name.lower().endswith(".dll")), key=lambda e: e.name.lower())
         verified_dlls = []
-        for entry in entries:
-            verified_dlls.append((entry.name, install_file(root, p.pack.managed_dir / entry.name)))
+        for rel, fname, want in pinned_managed:
+            verified_dlls.append((rel, fname, want, install_file(root, rel)))
     except Refused as e:
         sys.exit(f"refusing to read the game: {e}")
     invalidate(p, "recover")
@@ -939,26 +964,25 @@ def _stage_recover_mono(p, a, checked, game):
     dst = out / "assemblies"
     dst.mkdir()
     copied = []
-    for fname, src_file in verified_dlls:
+    for rel, fname, want, src_file in verified_dlls:
         shutil.copy2(src_file, dst / fname)
-        copied.append(fname)
-    # Re-verify every build-identity file after copy (and copied Managed files against their checked hashes).
-    managed_prefix = p.pack.managed_dir.as_posix().lower() + "/"
+        copied.append((fname, want))
+    # Re-verify every build-identity file in the install AND every staged Managed copy against its pinned SHA-256.
     try:
         for rel, want in checked.hashes["files"].items():
             cur_file = install_file(root, rel)
             if sha256(cur_file) != want:
                 raise Refused(f"{cur_file} changed while Mono assemblies were copied")
-            if rel.lower().startswith(managed_prefix):
-                sub = rel[len(managed_prefix):]
-                if "/" not in sub and (dst / sub).is_file() and sha256(dst / sub) != want:
-                    raise Refused(f"{dst / sub} changed while it was copied")
+        for fname, want in copied:
+            staged = dst / fname
+            if sha256(staged) != want:
+                raise Refused(f"{staged} does not match pinned hash after copy")
     except Refused as e:
         shutil.rmtree(out)
         sys.exit(f"refusing Mono copy: {e}")
-    write_record(p, a, "recover", None, [f"assemblies/{d}" for d in copied],
+    write_record(p, a, "recover", None, [f"assemblies/{fname}" for fname, _ in copied],
                  extra={"game": game, "scripting": "mono"})
-    log(f"recover: copied {len(copied)} Mono assemblies from {managed}")
+    log(f"recover: copied {len(copied)} verified Mono assemblies from {managed}")
 
 
 def stage_recover(p, a):
@@ -1109,19 +1133,31 @@ def stage_repair(p, a, reset_gate=True):
         shutil.copy2(f, il)
     report = []
     count = lambda path: [l.split("\t") for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    for asm in p.pack.assemblies:
+    # Build replacements first so passes on other assemblies can reference pack-added assemblies in p.il.
+    ordered_assemblies = [a_item for a_item in p.pack.assemblies if a_item.name in swap] + \
+                         [a_item for a_item in p.pack.assemblies if a_item.name not in swap]
+    for asm in ordered_assemblies:
         name = asm.name
         before = p.root / f"gaps-{name}-rewind.txt"
         after_gaps = p.root / f"gaps-{name}.txt"
-        run([exe, "gaps", src / f"{name}.dll", before], out=p.root / f"gaps-{name}-rewind.log")
         if name in swap:
+            src_dll = src / f"{name}.dll"
+            has_shipped = src_dll.is_file()
+            if has_shipped:
+                run([exe, "gaps", src_dll, before], out=p.root / f"gaps-{name}-rewind.log")
+            elif not asm.replacement.new_assembly:
+                sys.exit(f"{name}: missing recovered assembly {src_dll}")
             build_replacement(p, asm, il / f"{name}.dll")
             check_written(p, exe, asm, il / f"{name}.dll", p.root / f"check-{name}.log")
-            b = count(before)
-            line = f"{name}: Rewind {len(b)} gap methods, {sum(int(x[1]) for x in b)} markers; replaced (the pack's replacement)"
+            if has_shipped:
+                b = count(before)
+                line = f"{name}: Rewind {len(b)} gap methods, {sum(int(x[1]) for x in b)} markers; replaced (the pack's replacement)"
+            else:
+                line = f"{name}: added (the pack's new_assembly replacement)"
             report.append(line)
             log("  " + line)
             continue
+        run([exe, "gaps", src / f"{name}.dll", before], out=p.root / f"gaps-{name}-rewind.log")
         run([exe, "apply", name, src / f"{name}.dll", il / f"{name}.dll", p.gate, *p.pack.driver_args(asm)],
             out=p.root / f"repair-{name}.log")
         run([exe, "gaps", il / f"{name}.dll", after_gaps], out=p.root / f"gaps-{name}.log")
@@ -1194,8 +1230,9 @@ def build_replacement(p, asm, out):
     if not (p.pack and p.pack.is_mono):
         p.need("unity")
     refs = replacement_references(p, asm)
+    unsafe_flag = ["-unsafe+"] if asm.replacement.unsafe else []
     run([p.csc, "-nologo", "-nostdlib", "-noconfig", "-target:library", "-langversion:5", "-optimize+", "-debug:pdbonly",
-         "-warnaserror+", f"-out:{out}", *[f"-r:{r}" for r in refs], *asm.replacement.sources],
+         "-warnaserror+", *unsafe_flag, f"-out:{out}", *[f"-r:{r}" for r in refs], *asm.replacement.sources],
         out=p.root / f"{asm.name}-build.log")
 
 
@@ -1335,44 +1372,83 @@ def dn2cpp_transpile(p, a):
         cmd += ["-r", ref]
     for name in pack_names:
         cmd += ["--root-assembly", name]
-    preserve_hashes = {}
+    preserve_entries = []
     for pl in getattr(a, "preserve_list", None) or ():
         pl_path = Path(pl).resolve()
         if not pl_path.is_file():
             sys.exit(f"dn2cpp: --preserve-list file not found: {pl_path}")
         cmd += ["--preserve-list", pl_path]
-        preserve_hashes[pl_path.name] = sha256(pl_path)
+        preserve_entries.append({"path": pl_path.as_posix(), "sha256": sha256(pl_path)})
     run(cmd, cwd=out, env=clean_env, out=p.arch_dir / "dn2cpp.log")
+    for entry in preserve_entries:
+        pl_path = Path(entry["path"])
+        if not pl_path.is_file() or sha256(pl_path) != entry["sha256"]:
+            sys.exit(f"dn2cpp: --preserve-list {pl_path} changed while dn2cpp read it")
     cpp = sorted(f.relative_to(out).as_posix() for f in (out / "cpp").rglob("*") if f.is_file())
     if "cpp/generated.cpp" not in cpp:
         sys.exit(f"dn2cpp wrote no cpp/generated.cpp; see {p.arch_dir / 'dn2cpp.log'}")
     log(f"  {len(cpp)} C++ files, {sum((out / f).stat().st_size for f in cpp) / 2**20:.0f} MiB (dn2cpp)")
-    return cpp, preserve_hashes
+    return cpp, preserve_entries
+
+
+def _pc_cxx_identity():
+    """Returns a stable identifier string for the PC C++ toolchain (g++ path and version banner)."""
+    cxx = shutil.which("g++") or "g++"
+    try:
+        r = subprocess.run([cxx, "--version"], capture_output=True, text=True, timeout=15)
+        first = (r.stdout or r.stderr).splitlines()[0].strip() if (r.stdout or r.stderr) else ""
+    except OSError:
+        first = ""
+    return f"{cxx}|{first}"
 
 
 def dn2cpp_convert_vita(p, a, after):
     """armv7 + dn2cpp: transpiles linked assemblies to C++17; the vpk stage compiles them with vitasdk GCC."""
-    cpp, preserve_hashes = dn2cpp_transpile(p, a)
+    cpp, preserve_entries = dn2cpp_transpile(p, a)
     check_chain(p, a, "il2cpp")
-    extra = {"preserve_list": preserve_hashes} if preserve_hashes else None
+    extra = {"preserve_list": preserve_entries} if preserve_entries else None
     write_record(p, a, "il2cpp", after, cpp, extra=extra)
 
 
 def dn2cpp_build_pc(p, a, after):
     """x64 + dn2cpp: transpiles linked assemblies to C++17 and compiles + links them with MinGW GCC + upstream MIT
     bdwgc into <il2cpp_out>/build/GameAssembly.dll."""
-    cpp, preserve_hashes = dn2cpp_transpile(p, a)
+    cpp, preserve_entries = dn2cpp_transpile(p, a)
     out = inside_work(p.il2cpp_out)
     cpp_dir = out / "cpp"
     obj_dir = fresh(out / "obj")
     build_dir = fresh(out / "build")
 
-    # Build (or update) static dn2cpp_runtime + upstream bdwgc libraries under <work>/recovered/dn2cpp-rt-x64.
+    # Build (or rebuild when dn2cpp checkout or compiler changes) static dn2cpp_runtime + upstream bdwgc
+    # libraries under <work>/recovered/dn2cpp-rt-x64.
+    import vita
+    try:
+        dn_dig = vita.dn2cpp_digest(p.dn2cpp)
+    except vita.Failed as e:
+        sys.exit(f"il2cpp (dn2cpp): {e}")
     rt_build = inside_work(p.root / "dn2cpp-rt-x64")
+    stamp_path = rt_build / ".radical-rt-stamp.json"
+    want_stamp = {
+        "dn2cpp_root": str(p.dn2cpp.resolve()),
+        "dn2cpp_digest": dn_dig,
+        "cxx": _pc_cxx_identity(),
+    }
     clean_env = {k: v for k, v in os.environ.items()
                  if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
-    if not (rt_build / "CMakeCache.txt").is_file() or not (rt_build / "libdn2cpp_runtime.a").is_file() or not (rt_build / "libdn2cpp_gc.a").is_file():
-        rt_build.mkdir(parents=True, exist_ok=True)
+    have_stamp = None
+    if stamp_path.is_file():
+        try:
+            have_stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+        except ValueError:
+            have_stamp = None
+    need_configure = (
+        have_stamp != want_stamp
+        or not (rt_build / "CMakeCache.txt").is_file()
+        or not (rt_build / "libdn2cpp_runtime.a").is_file()
+        or not (rt_build / "libdn2cpp_gc.a").is_file()
+    )
+    if need_configure:
+        fresh(rt_build)
         run([
             "cmake", "-G", "Ninja",
             "-S", p.dn2cpp / "runtime",
@@ -1388,6 +1464,8 @@ def dn2cpp_build_pc(p, a, after):
         ], env=clean_env, out=p.arch_dir / "dn2cpp-rt-config.log")
     run(["cmake", "--build", rt_build, "--target", "dn2cpp_runtime", "dn2cpp_gc"],
         env=clean_env, out=p.arch_dir / "dn2cpp-rt-build.log")
+    if need_configure:
+        stamp_path.write_text(json.dumps(want_stamp, indent=2) + "\n", encoding="utf-8")
 
     inc_flags = [
         f"-I{REPO / 'runtime' / 'dn2cpp'}",
@@ -1398,7 +1476,8 @@ def dn2cpp_build_pc(p, a, after):
     common_flags = [
         "-std=gnu++17", "-O2", "-fexceptions", "-Wno-invalid-offsetof",
         "-fno-strict-overflow", "-fwrapv", "-ffp-contract=off", "-fno-strict-aliasing",
-        "-DDN2CPP_USE_BOEHM_GC", "-DGC_NOT_DLL", "-DGC_THREADS", "-DRADICAL_DN2CPP_BUILD_DLL",
+        "-DDN2CPP_USE_BOEHM_GC", "-DGC_NOT_DLL", "-DGC_THREADS",
+        "-DRADICAL_DN2CPP_BUILD_DLL", "-DRADICAL_DN2CPP_WRAP_PINVOKE",
     ]
     gen_srcs = sorted(cpp_dir.glob("generated*.cpp"))
     srcs = [
@@ -1416,14 +1495,17 @@ def dn2cpp_build_pc(p, a, after):
     dll_out = build_dir / "GameAssembly.dll"
     run([
         "g++", "-shared", "-static-libgcc", "-static-libstdc++", "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic",
+        "-Wl,--wrap=_Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii",
+        "-Wl,--wrap=_Z31dn2cpp_native_library_load_namePKciii",
         "-o", dll_out,
         *objs,
         rt_build / "libdn2cpp_runtime.a",
         rt_build / "libdn2cpp_gc.a",
-        "-lbcrypt", "-lws2_32", "-ladvapi32", "-luser32", "-lshell32", "-lole32", "-lntdll",
+        "-lbcrypt", "-lws2_32", "-liphlpapi", "-lsecur32", "-lsynchronization",
+        "-ladvapi32", "-luser32", "-lshell32", "-lole32", "-lntdll",
     ], out=p.arch_dir / "dn2cpp-link.log")
     check_chain(p, a, "il2cpp")
-    extra = {"preserve_list": preserve_hashes} if preserve_hashes else None
+    extra = {"preserve_list": preserve_entries} if preserve_entries else None
     write_record(p, a, "il2cpp", after, DN2CPP_PC_OUTPUTS, extra=extra)
     log(f"  built {dll_out} ({dll_out.stat().st_size / 2**20:.1f} MiB, dn2cpp x64)")
 

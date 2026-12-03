@@ -113,6 +113,7 @@ Settings read_settings(ser::AssetDatabase& d) {
 
     PlayerData pd;
     const bool ps_full = d.load_into(manager(d, u::PlayerSettings::kClassId), kPlayerTable, &pd);
+    bool any_partial = false;
     if (ps_full) {
         s.company_name = pd.company_name;
         s.product_name = pd.product_name;
@@ -124,7 +125,6 @@ Settings read_settings(ser::AssetDatabase& d) {
     } else {
         // PlayerSettings type trees can drift in minor Unity releases (e.g. 6000.3.23f1 vs 6000.3f1):
         // keep any fields that parsed cleanly before EOF/drift and fall back to <data_dir>/app.info.
-        bool any_partial = false;
         if (!pd.company_name.empty()) { s.company_name = pd.company_name; any_partial = true; }
         if (!pd.product_name.empty()) { s.product_name = pd.product_name; any_partial = true; }
         if (pd.default_screen_width > 0 && pd.default_screen_width <= 32768) {
@@ -144,16 +144,28 @@ Settings read_settings(ser::AssetDatabase& d) {
             s.fullscreen_mode = pd.fullscreen_mode;
             any_partial = true;
         }
+    }
+    // Apply <data_dir>/app.info fallback: on incomplete/drifted PlayerSettings reads app.info is
+    // authoritative for company/product; on full reads it still fills any missing/empty name.
+    bool used_app_info = false;
+    if (!ps_full || s.company_name.empty() || s.product_name.empty()) {
         std::string app_company, app_product;
-        const bool got_app_info = read_app_info(d, app_company, app_product);
-        if (got_app_info) {
-            if (!app_company.empty()) s.company_name = app_company;
-            if (!app_product.empty()) s.product_name = app_product;
+        if (read_app_info(d, app_company, app_product)) {
+            if ((!ps_full || s.company_name.empty()) && !app_company.empty()) {
+                s.company_name = app_company;
+                used_app_info = true;
+            }
+            if ((!ps_full || s.product_name.empty()) && !app_product.empty()) {
+                s.product_name = app_product;
+                used_app_info = true;
+            }
         }
-        if (any_partial || got_app_info) {
+    }
+    if (!ps_full) {
+        if (any_partial || used_app_info) {
             RWARN("settings", "PlayerSettings read incomplete; used %s",
-                  (any_partial && got_app_info) ? "partial PlayerSettings + app.info"
-                  : got_app_info ? "app.info fallback" : "partial PlayerSettings");
+                  (any_partial && used_app_info) ? "partial PlayerSettings + app.info"
+                  : used_app_info ? "app.info fallback" : "partial PlayerSettings");
         } else {
             RWARN("settings", "no PlayerSettings");
         }

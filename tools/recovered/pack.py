@@ -55,10 +55,12 @@ class PackError(Exception):
 
 
 class Replacement:
-    def __init__(self, sources, references, bound_by):
-        self.sources = sources        # [Path], C# files compiled into the assembly, in order
-        self.references = references  # [str], file names looked up in Unity's class libraries and engine modules
-        self.bound_by = bound_by      # [str], pack assemblies whose references into this one must bind (Bind.cs)
+    def __init__(self, sources, references, bound_by, unsafe=False, new_assembly=False):
+        self.sources = sources            # [Path], C# files compiled into the assembly, in order
+        self.references = references      # [str], file names looked up in Unity's class libraries and engine modules
+        self.bound_by = bound_by          # [str], pack assemblies whose references into this one must bind (Bind.cs)
+        self.unsafe = unsafe              # bool: pass -unsafe+ to csc when compiling the replacement
+        self.new_assembly = new_assembly  # bool: port-added assembly with no shipped copy in Managed/
 
 
 class Assembly:
@@ -429,7 +431,8 @@ def load(path, env=None):
         native = _names(_strs(a, "forbid_native", w), NATIVE, f"{w}.forbid_native", "a native module name prefix")
         repl = None
         if "replacement" in a:
-            r = _take(a["replacement"], f"{w}.replacement", ["sources", "references"], ["bound_by"])
+            r = _take(a["replacement"], f"{w}.replacement", ["sources", "references"],
+                      ["bound_by", "unsafe", "new_assembly"])
             sources = [f for g in _strs(r, "sources", f"{w}.replacement") for f in _glob(pack, g, env, f"{w}.replacement.sources")]
             refs = _names(_strs(r, "references", f"{w}.replacement"), REFERENCE, f"{w}.replacement.references",
                           "a .dll file name")
@@ -437,7 +440,13 @@ def load(path, env=None):
                 raise PackError(f"{w}.replacement: needs sources and references")
             bound = _names(_strs(r, "bound_by", f"{w}.replacement"), ASSEMBLY, f"{w}.replacement.bound_by",
                            "an assembly name")
-            repl = Replacement(sources, refs, bound)
+            unsafe = r.get("unsafe", False)
+            if type(unsafe) is not bool:
+                raise PackError(f"{w}.replacement.unsafe: expected a boolean")
+            new_asm = r.get("new_assembly", False)
+            if type(new_asm) is not bool:
+                raise PackError(f"{w}.replacement.new_assembly: expected a boolean")
+            repl = Replacement(sources, refs, bound, unsafe=unsafe, new_assembly=new_asm)
         pack.assemblies.append(Assembly(name, rules, passes, forbid, native, repl))
         if name.lower() in (f.lower() for f in forbid):
             raise PackError(f"{w}: {name} forbids itself")
@@ -452,6 +461,19 @@ def load(path, env=None):
                 other = pack.assembly(b)
                 if not other or other is a:
                     raise PackError(f"{a.name}.replacement.bound_by: {b} is not another assembly of the pack")
+    if pack.is_mono:
+        managed_prefix = pack.managed_dir.as_posix().lower() + "/"
+        required_managed = [a.name for a in pack.assemblies if not (a.replacement and a.replacement.new_assembly) and not a.replacement]
+        for key, bname in pack.builds.items():
+            pinned_lower = {rel.lower() for rel, _ in key}
+            pinned_managed = [rel for rel, _ in key if rel.lower().startswith(managed_prefix) and rel.lower().endswith(".dll")
+                              and "/" not in rel[len(managed_prefix):]]
+            if not pinned_managed:
+                raise PackError(f"game.builds ({bname}): Mono builds must pin Managed/*.dll inputs in files")
+            missing_pins = [n for n in required_managed if (managed_prefix + n.lower() + ".dll") not in pinned_lower]
+            if missing_pins:
+                raise PackError(f"game.builds ({bname}): Mono build must pin every non-replaced pack assembly in files "
+                                f"(missing {', '.join(missing_pins)})")
     if "vita" in data:
         v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"],
                   ["short_title", "texture_pack", "gc_time_slice_ms"])

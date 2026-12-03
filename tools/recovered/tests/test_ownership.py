@@ -328,7 +328,8 @@ class MonoBuildIdentityAndRecover(unittest.TestCase):
 
     def test_mono_check_game_and_recover_without_rewind(self):
         game = self.make_mono_game("mono-rec-ok",
-                                   dlls={"Game.dll": b"game v1", "Helper.dll": b"helper v1", "UnityEngine.CoreModule.dll": b"ue"},
+                                   dlls={"Game.dll": b"game v1", "Helper.dll": b"helper v1",
+                                         "UnityEngine.CoreModule.dll": b"ue", "Unpinned.dll": b"rogue"},
                                    extra_files={"Game.exe": b"exe v1"})
         pack = self.make_mono_pack(
             fresh("mono-pack-ok"),
@@ -338,6 +339,7 @@ class MonoBuildIdentityAndRecover(unittest.TestCase):
                 "files": {
                     f"{DATA}/Managed/Game.dll": sha(b"game v1"),
                     f"{DATA}/Managed/Helper.dll": sha(b"helper v1"),
+                    f"{DATA}/Managed/UnityEngine.CoreModule.dll": sha(b"ue"),
                 },
             }],
             assemblies=("Game", "Helper"),
@@ -357,6 +359,7 @@ class MonoBuildIdentityAndRecover(unittest.TestCase):
             p.root.mkdir(parents=True, exist_ok=True)
             build.stage_recover(p, a)
             asm_dir = p.rewind_out / "assemblies"
+            # Unpinned.dll must NOT be staged into rewind/assemblies/.
             self.assertEqual(sorted(f.name for f in asm_dir.glob("*.dll")),
                              ["Game.dll", "Helper.dll", "UnityEngine.CoreModule.dll"])
             self.assertEqual((asm_dir / "Game.dll").read_bytes(), b"game v1")
