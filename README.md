@@ -1,5 +1,3 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # Radical
 
 Radical is an open runtime for Unity games, for the PS Vita and for PC. It loads a game's shipped Unity data files directly, runs the game's own compiled code, and implements the engine itself: loading, rendering, audio, input, timing and saves. Today a Vita port of a PC Unity game means downgrading it to Unity 2018.2, the last version with a Vita module, and building it with Unity's closed Vita engine and Sony's SDK. Radical replaces that engine — and, via its `dn2cpp` AOT backend, Unity's IL2CPP runtime — with open code we can read and change.
