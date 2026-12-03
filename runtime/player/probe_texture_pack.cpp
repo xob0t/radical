@@ -183,7 +183,11 @@ void put(std::vector<uint8_t>& o, uint64_t v, int n) {
     for (int i = 0; i < n; i++) o.push_back(uint8_t(v >> (8 * i)));
 }
 
+// Removed first: Vita3K's open doesn't truncate an existing file, so "wb" over a longer file keeps
+// its tail (the cut-short container stayed its full size and opened, as hosts/vita/main.cpp's
+// write_bytes found for the GXP cache).
 bool write_file(const std::string& path, const std::vector<uint8_t>& data) {
+    std::remove(path.c_str());
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
     bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
@@ -2305,12 +2309,23 @@ void case_container(const std::string& root) {
     }
     // The container must be there, and of its size.
     std::vector<uint8_t> whole;
-    read_file(gone + "/pages.bin", whole);
+    if (!read_file(gone + "/pages.bin", whole) || whole.empty()) {
+        check(false, "container: the container to cut is read");
+        return;
+    }
     std::remove((gone + "/pages.bin").c_str());
     std::vector<uint8_t> cut(whole.begin(), whole.end() - 1), more = whole;
     more.push_back(0);
-    write_file(shorter + "/pages.bin", cut);
-    write_file(longer + "/pages.bin", more);
+    // The damaged containers must be the sizes written, or the checks below test the writer, not the pack.
+    std::vector<uint8_t> back_cut, back_more;
+    if (!write_file(shorter + "/pages.bin", cut) || !write_file(longer + "/pages.bin", more) ||
+        !read_file(shorter + "/pages.bin", back_cut) || !read_file(longer + "/pages.bin", back_more) ||
+        back_cut.size() != cut.size() || back_more.size() != more.size()) {
+        check(false, "container: the damaged containers are written a byte short (" + z(uint64_t(back_cut.size())) + " of " +
+                         z(uint64_t(cut.size())) + ") and a byte long (" + z(uint64_t(back_more.size())) + " of " +
+                         z(uint64_t(more.size())) + ")");
+        return;
+    }
     for (const auto& c : {std::make_pair(gone, "missing"), std::make_pair(shorter, "a byte short"), std::make_pair(longer, "a byte long")}) {
         const bool opened = tp::open(c.first + "/manifest.bin", tp::kNoBudget);
         check(!opened && !tp::active(), std::string("container: a container ") + c.second + " is a pack that doesn't open");
