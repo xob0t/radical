@@ -465,16 +465,19 @@ void poll_setup() {
                 if (ar >= 0) g_abort_accepted = true;
             }
             const SceInt32 tr = sceNpTrophySetupDialogTerm();
-            if (tr >= 0) {
+            const SceCommonDialogStatus after = sceNpTrophySetupDialogGetStatus();
+            if (tr >= 0 || after == SCE_COMMON_DIALOG_STATUS_NONE) {
                 RWARN("trophy", "trophy setup dialog terminated after %.1f s grace window; trophies disabled",
                       kAbortGrace);
                 g_setup_running.store(false, std::memory_order_release);
                 cleanup_context_and_modules();
             } else {
+                g_setup_term_pending = true;
+                g_term_last_try = now;
                 RWARN("trophy",
-                      "trophy setup dialog still running %.1f s after abort (accepted=%d, term=0x%08X); "
-                      "continuing CommonDialog updates so the dialog can close",
-                      kAbortGrace, g_abort_accepted ? 1 : 0, unsigned(tr));
+                      "trophy setup dialog still active %.1f s after abort (accepted=%d, term=0x%08X, status=%d); "
+                      "entering cleanup-only retries",
+                      kAbortGrace, g_abort_accepted ? 1 : 0, unsigned(tr), int(after));
             }
         }
         return;
