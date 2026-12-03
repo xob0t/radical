@@ -5,6 +5,7 @@
 #include "core/trophy.h"
 
 #include <psp2/io/stat.h>
+#include <psp2/kernel/threadmgr.h>
 #include <psp2/sysmodule.h>
 
 #include <atomic>
@@ -61,10 +62,14 @@ bool g_loaded_trophy = false;
 bool g_inited_trophy = false;
 
 // Setup dialog watchdog (main thread only: init() and poll_setup()).
+constexpr double kAbortRetryInterval = 1.0;
+constexpr double kShutdownAbortWait = 1.0;
 double g_setup_started = 0.0;
 double g_setup_timeout = kDefaultSetupTimeout;
-double g_abort_sent = 0.0;
+double g_abort_started = 0.0;
+double g_abort_last_try = 0.0;
 bool g_setup_aborted = false;
+bool g_abort_accepted = false;
 bool g_setup_abandoned = false;
 
 platform::NativeThread g_worker;
@@ -362,8 +367,10 @@ void init(const char* np_comm_id) {
     }
     g_setup_timeout = setup_timeout_seconds();
     g_setup_started = platform::now();
-    g_abort_sent = 0.0;
+    g_abort_started = 0.0;
+    g_abort_last_try = 0.0;
     g_setup_aborted = false;
+    g_abort_accepted = false;
     g_setup_abandoned = false;
     g_stopping.store(false, std::memory_order_release);
     g_setup_running.store(true, std::memory_order_release);
@@ -398,7 +405,9 @@ void poll_setup() {
         if (!g_setup_aborted && g_setup_timeout > 0.0 && open_for >= g_setup_timeout) {
             const SceInt32 ar = sceNpTrophySetupDialogAbort();
             g_setup_aborted = true;
-            g_abort_sent = now;
+            g_abort_accepted = (ar >= 0);
+            g_abort_started = now;
+            g_abort_last_try = now;
             disable_after_setup();  // unlock() stops queueing right away; the dialog closes over the next frames
             RWARN("trophy",
                   "trophy setup dialog still open after %.1f s: the system is most likely showing an error popup (e.g. "
@@ -406,10 +415,38 @@ void poll_setup() {
                   "under *main in ur0:tai/config.txt); aborting it (sceNpTrophySetupDialogAbort = 0x%08X), trophies "
                   "disabled for this session (RADICAL_TROPHY_SETUP_TIMEOUT sets the wait, 0 waits forever)",
                   open_for, unsigned(ar));
-        } else if (g_setup_aborted && !g_setup_abandoned && now - g_abort_sent >= kAbortGrace) {
-            // Still drawn: keep updating it so it can close, but say once that it ignored the abort.
+        } else if (g_setup_aborted && !g_abort_accepted && now - g_abort_started < kAbortGrace &&
+                   now - g_abort_last_try >= kAbortRetryInterval) {
+            // Previous Abort() returned an error: retry periodically while within the grace window.
+            g_abort_last_try = now;
+            const SceInt32 ar = sceNpTrophySetupDialogAbort();
+            if (ar >= 0) {
+                g_abort_accepted = true;
+                RWARN("trophy", "trophy setup dialog abort retry succeeded after %.1f s", now - g_abort_started);
+            } else {
+                RWARN("trophy", "trophy setup dialog abort retry failed (0x%08X)", unsigned(ar));
+            }
+        } else if (g_setup_aborted && !g_setup_abandoned && now - g_abort_started >= kAbortGrace) {
+            // Still RUNNING past grace period: attempt Term() only if it succeeds; otherwise keep
+            // pumping sceCommonDialogUpdate so the OS dialog does not freeze on screen, and record
+            // the abandonment so shutdown handles the stuck dialog safely.
             g_setup_abandoned = true;
-            RWARN("trophy", "trophy setup dialog still running %.1f s after the abort; still updating it", kAbortGrace);
+            if (!g_abort_accepted) {
+                const SceInt32 ar = sceNpTrophySetupDialogAbort();
+                if (ar >= 0) g_abort_accepted = true;
+            }
+            const SceInt32 tr = sceNpTrophySetupDialogTerm();
+            if (tr >= 0) {
+                RWARN("trophy", "trophy setup dialog terminated after %.1f s grace window; trophies disabled",
+                      kAbortGrace);
+                g_setup_running.store(false, std::memory_order_release);
+                cleanup_context_and_modules();
+            } else {
+                RWARN("trophy",
+                      "trophy setup dialog still running %.1f s after abort (accepted=%d, term=0x%08X); "
+                      "continuing CommonDialog updates so the dialog can close",
+                      kAbortGrace, g_abort_accepted ? 1 : 0, unsigned(tr));
+            }
         }
         return;
     }
@@ -502,13 +539,29 @@ void shutdown() {
 
     g_worker.join();
 
+    bool dialog_still_running = false;
     if (g_setup_running.exchange(false, std::memory_order_acq_rel)) {
-        if (sceNpTrophySetupDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING)
-            sceNpTrophySetupDialogAbort();
-        sceNpTrophySetupDialogTerm();
+        if (sceNpTrophySetupDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING) {
+            const SceInt32 ar = sceNpTrophySetupDialogAbort();
+            if (ar < 0) RWARN("trophy", "shutdown: sceNpTrophySetupDialogAbort returned 0x%08X", unsigned(ar));
+            const double deadline = platform::now() + kShutdownAbortWait;
+            while (sceNpTrophySetupDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING &&
+                   platform::now() < deadline) {
+                sceKernelDelayThread(16 * 1000);
+            }
+        }
+        const SceInt32 tr = sceNpTrophySetupDialogTerm();
+        const SceCommonDialogStatus st = sceNpTrophySetupDialogGetStatus();
+        if (tr < 0 && st == SCE_COMMON_DIALOG_STATUS_RUNNING) {
+            RWARN("trophy",
+                  "shutdown: trophy setup dialog remained RUNNING after abort (term=0x%08X); "
+                  "skipping context destroy to avoid freeing a live dialog context",
+                  unsigned(tr));
+            dialog_still_running = true;
+        }
     }
 
-    cleanup_context_and_modules();
+    if (!dialog_still_running) cleanup_context_and_modules();
     {
         std::lock_guard<std::mutex> lk(g_mu);
         std::memset(g_unlocked_mask, 0, sizeof g_unlocked_mask);
