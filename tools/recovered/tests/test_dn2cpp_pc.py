@@ -184,6 +184,7 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
             p = build.Paths(a, self.pack)
             p.linked.mkdir(parents=True)
             (p.linked / "Game.dll").write_bytes(b"game")
+            p.dn2cpp_cli = self.dir / "fake-cli" / "RadicalDn2Cpp.dll"
             p.dn2cpp_cli.parent.mkdir(parents=True, exist_ok=True)
             p.dn2cpp_cli.write_bytes(b"cli")
 

@@ -463,7 +463,7 @@ def load(path, env=None):
                     raise PackError(f"{a.name}.replacement.bound_by: {b} is not another assembly of the pack")
     if pack.is_mono:
         managed_prefix = pack.managed_dir.as_posix().lower() + "/"
-        required_managed = [a.name for a in pack.assemblies if not (a.replacement and a.replacement.new_assembly) and not a.replacement]
+        required_managed = [a.name for a in pack.assemblies if not (a.replacement and a.replacement.new_assembly)]
         for key, bname in pack.builds.items():
             pinned_lower = {rel.lower() for rel, _ in key}
             pinned_managed = [rel for rel, _ in key if rel.lower().startswith(managed_prefix) and rel.lower().endswith(".dll")

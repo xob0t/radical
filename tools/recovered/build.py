@@ -862,6 +862,15 @@ def check_chain(p, a, stage):
                                     for asm in p.pack.assemblies if asm.name in want}
                         if rec.get("replacement_references") != cur_refs:
                             raise Refused("repair: built with other replacement references; run from repair on")
+                if s == "il2cpp" and p.dn2cpp_backend:
+                    want_pl = []
+                    for pl in getattr(a, "preserve_list", None) or ():
+                        pl_path = Path(pl).resolve()
+                        if not pl_path.is_file():
+                            raise Refused(f"{s}: --preserve-list file not found: {pl_path}")
+                        want_pl.append({"path": pl_path.as_posix(), "sha256": sha256(pl_path)})
+                    if (rec.get("preserve_list") or []) != want_pl:
+                        raise Refused(f"{s}: built with different --preserve-list; run from il2cpp on")
                 check_outputs(rec, folder, s, exact=(p.linked, "*.dll") if s == "link" else None)
             rec_tc = rec.get("toolchain") or {}
             expected_tc = set(stage_toolchain(p, s))
@@ -1391,15 +1400,22 @@ def dn2cpp_transpile(p, a):
     return cpp, preserve_entries
 
 
-def _pc_cxx_identity():
-    """Returns a stable identifier string for the PC C++ toolchain (g++ path and version banner)."""
-    cxx = shutil.which("g++") or "g++"
+def _pc_cxx_compiler():
+    """Returns (cc, cxx, identity) for the PC C/C++ toolchain, honoring explicit CXX/CC if set."""
+    cxx_raw = os.environ.get("CXX") or "g++"
+    cc_raw = os.environ.get("CC") or "gcc"
+    cxx = shutil.which(cxx_raw) or cxx_raw
+    cc = shutil.which(cc_raw) or cc_raw
     try:
         r = subprocess.run([cxx, "--version"], capture_output=True, text=True, timeout=15)
         first = (r.stdout or r.stderr).splitlines()[0].strip() if (r.stdout or r.stderr) else ""
     except OSError:
         first = ""
-    return f"{cxx}|{first}"
+    return cc, cxx, f"{cxx}|{first}"
+
+
+def _pc_cxx_identity():
+    return _pc_cxx_compiler()[2]
 
 
 def dn2cpp_convert_vita(p, a, after):
@@ -1428,13 +1444,15 @@ def dn2cpp_build_pc(p, a, after):
         sys.exit(f"il2cpp (dn2cpp): {e}")
     rt_build = inside_work(p.root / "dn2cpp-rt-x64")
     stamp_path = rt_build / ".radical-rt-stamp.json"
+    cc_exe, cxx_exe, cxx_id = _pc_cxx_compiler()
     want_stamp = {
         "dn2cpp_root": str(p.dn2cpp.resolve()),
         "dn2cpp_digest": dn_dig,
-        "cxx": _pc_cxx_identity(),
+        "cc": cc_exe,
+        "cxx": cxx_id,
     }
     clean_env = {k: v for k, v in os.environ.items()
-                 if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+                 if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "cc", "cxx")}
     have_stamp = None
     if stamp_path.is_file():
         try:
@@ -1453,6 +1471,8 @@ def dn2cpp_build_pc(p, a, after):
             "cmake", "-G", "Ninja",
             "-S", p.dn2cpp / "runtime",
             "-B", rt_build,
+            f"-DCMAKE_C_COMPILER={cc_exe}",
+            f"-DCMAKE_CXX_COMPILER={cxx_exe}",
             "-DDN2CPP_GC_BACKEND=upstream",
             "-DDN2CPP_USE_CURL=OFF",
             "-DDN2CPP_USE_ZLIB=OFF",
@@ -1488,19 +1508,22 @@ def dn2cpp_build_pc(p, a, after):
     objs = []
     for src in srcs:
         obj = obj_dir / (src.stem + ".o")
-        run(["g++", *common_flags, *inc_flags, "-c", src, "-o", obj],
+        run([cxx_exe, *common_flags, *inc_flags, "-c", src, "-o", obj],
             out=p.arch_dir / f"dn2cpp-cc-{src.stem}.log")
         objs.append(obj)
 
     dll_out = build_dir / "GameAssembly.dll"
     run([
-        "g++", "-shared", "-static-libgcc", "-static-libstdc++", "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic",
+        cxx_exe, "-shared", "-static-libgcc", "-static-libstdc++",
+        "-Wl,--wrap=_Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE",
         "-Wl,--wrap=_Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii",
         "-Wl,--wrap=_Z31dn2cpp_native_library_load_namePKciii",
+        "-Wl,--wrap=_Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii",
         "-o", dll_out,
         *objs,
         rt_build / "libdn2cpp_runtime.a",
         rt_build / "libdn2cpp_gc.a",
+        "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic",
         "-lbcrypt", "-lws2_32", "-liphlpapi", "-lsecur32", "-lsynchronization",
         "-ladvapi32", "-luser32", "-lshell32", "-lole32", "-lntdll",
     ], out=p.arch_dir / "dn2cpp-link.log")

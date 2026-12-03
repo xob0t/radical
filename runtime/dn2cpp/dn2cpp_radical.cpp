@@ -566,6 +566,13 @@ RADICAL_DN2CPP_EXPORT void il2cpp_register_log_callback(Il2CppLogCallback method
 #ifdef RADICAL_DN2CPP_WRAP_PINVOKE
 namespace {
 
+struct HostPInvokeResolver {
+    Dn2CppObject* resolver = nullptr;  // GC-rooted by dn2cpp's own g_pinvoke_resolvers list
+    Dn2CppPInvokeResolverInvoke invoke = nullptr;
+};
+std::mutex g_local_resolvers_mu;
+std::unordered_map<std::string, HostPInvokeResolver> g_local_resolvers;
+
 // Resolves a P/Invoke module name through the host's il2cpp_set_find_plugin_callback (PC host's
 // Plugins/x86_64 and --plugins lookup). Returns an empty string if no callback is set or if the
 // callback did not map the name to a different path.
@@ -598,11 +605,24 @@ HMODULE load_plugin_altered_search(const std::string& utf8_path) {
 }  // namespace
 
 extern "C" {
+void __real__Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE(
+    const char* assemblyName, Dn2CppObject* resolver, Dn2CppPInvokeResolverInvoke invoke);
 void* __real__Z31dn2cpp_native_library_load_namePKciii(const char* name, int32_t throwOnError,
                                                        int32_t searchPathHasValue, int32_t searchPathValue);
+void* __real__Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii(Dn2CppString* name, int32_t throwOnError,
+                                                                      int32_t searchPathHasValue,
+                                                                      int32_t searchPathValue);
 void* __real__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(const char* moduleName, const char* entryPoint,
                                                    const char* assemblyName, int32_t searchPathHasValue,
                                                    int32_t searchPathValue);
+
+void __wrap__Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE(
+    const char* assemblyName, Dn2CppObject* resolver, Dn2CppPInvokeResolverInvoke invoke) {
+    // Let dn2cpp validate arguments, check duplicates, and GC-root the resolver first.
+    __real__Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE(assemblyName, resolver, invoke);
+    std::lock_guard<std::mutex> lk(g_local_resolvers_mu);
+    g_local_resolvers[assemblyName] = HostPInvokeResolver{resolver, invoke};
+}
 
 void* __wrap__Z31dn2cpp_native_library_load_namePKciii(const char* name, int32_t throwOnError,
                                                        int32_t searchPathHasValue, int32_t searchPathValue) {
@@ -619,23 +639,47 @@ void* __wrap__Z31dn2cpp_native_library_load_namePKciii(const char* name, int32_t
     return __real__Z31dn2cpp_native_library_load_namePKciii(name, throwOnError, searchPathHasValue, searchPathValue);
 }
 
+void* __wrap__Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii(Dn2CppString* name, int32_t throwOnError,
+                                                                      int32_t searchPathHasValue,
+                                                                      int32_t searchPathValue) {
+    if (!name) {
+        return __real__Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii(name, throwOnError, searchPathHasValue,
+                                                                              searchPathValue);
+    }
+    const std::string narrow = utf16_to_utf8(reinterpret_cast<const char16_t*>(name->chars), name->length);
+    return __wrap__Z31dn2cpp_native_library_load_namePKciii(narrow.c_str(), throwOnError, searchPathHasValue,
+                                                            searchPathValue);
+}
+
 void* __wrap__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(const char* moduleName, const char* entryPoint,
                                                    const char* assemblyName, int32_t searchPathHasValue,
                                                    int32_t searchPathValue) {
-    const std::string mapped = resolve_host_plugin(moduleName);
-    if (!mapped.empty()) {
-#ifdef _WIN32
-        if (searchPathHasValue == 0) {
-            if (HMODULE mod = load_plugin_altered_search(mapped)) {
-                if (void* sym = reinterpret_cast<void*>(::GetProcAddress(mod, entryPoint))) return sym;
-            }
-        }
-#endif
-        return __real__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(mapped.c_str(), entryPoint, assemblyName,
-                                                            searchPathHasValue, searchPathValue);
+    // 1. Honor any managed DllImportResolver registered for this assembly first, passing the
+    //    original declared moduleName (never the host-mapped plugin path).
+    HostPInvokeResolver local{};
+    if (assemblyName) {
+        std::lock_guard<std::mutex> lk(g_local_resolvers_mu);
+        auto it = g_local_resolvers.find(assemblyName);
+        if (it != g_local_resolvers.end()) local = it->second;
     }
-    return __real__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(moduleName, entryPoint, assemblyName, searchPathHasValue,
-                                                        searchPathValue);
+    void* handle = nullptr;
+    if (local.resolver && local.invoke && moduleName) {
+        Dn2CppString* managedName =
+            dn2cpp_string_from_utf8(moduleName, static_cast<int32_t>(std::strlen(moduleName)));
+        handle = reinterpret_cast<void*>(
+            local.invoke(local.resolver, managedName, assemblyName, searchPathHasValue, searchPathValue));
+    }
+    // 2. Fall back to host plugin lookup + dn2cpp's platform loader.
+    if (!handle) {
+        handle = __wrap__Z31dn2cpp_native_library_load_namePKciii(moduleName, 1, searchPathHasValue, searchPathValue);
+    }
+#ifdef _WIN32
+    void* symbol = reinterpret_cast<void*>(::GetProcAddress(static_cast<HMODULE>(handle), entryPoint));
+#else
+    void* symbol = ::dlsym(handle, entryPoint);
+#endif
+    if (!symbol) dn2cpp_throw_entry_point_not_found(entryPoint);
+    return symbol;
 }
 }  // extern "C"
 #endif  // RADICAL_DN2CPP_WRAP_PINVOKE
