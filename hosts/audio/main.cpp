@@ -3109,6 +3109,271 @@ void audio_review_fixes_tests() {
               "F5b: fully-cached Streaming SFX opens on MemWorker while streamer is stalled (opened=%d in %.1f ms, extra reads=%d)",
               int(short_opened_during_stall), short_open_ms, short_reads_after - short_reads_before);
     }
+
+    // F5c. A primed short Streaming SFX (4096-frame prime < full clip size) automatically upgrades to
+    //      fully_cached() + mixer_decodable() on its first play so subsequent plays open on MemWorker
+    //      with 0 disk reads.
+    // F5d. A 3 s stream ring is not considered low() when >= 0.5 s is buffered (even though < capacity/2).
+    {
+        BankSpec ps;
+        ps.samples = 10000;  // 40 KiB stereo PCM16 (> 16 KiB prime, <= 64 KiB read-ahead cap)
+        auto pbytes = std::make_shared<LoggedBytes>(make_bank(ps));
+        ClipAudio::set_read_ahead(64 * 1024, 8 << 20, 4 << 20);
+        auto pclip = ClipAudio::deferred(
+            "primed-upgrade-sfx", LoadType::Streaming, 2, 44100, ps.samples,
+            [pbytes](std::string*, double*) -> std::shared_ptr<Bytes> { return pbytes; }, Codec::PCM16);
+
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.block = 1024;
+        cfg.stream_buffer_ms = 3000;
+        Mixer mixer(cfg);
+        std::atomic<int> mem_opens{0};
+        mixer.set_open_hook([&](const OpenTimes& o) {
+            if (o.clip == pclip.get() && !o.clip_read && o.opener == OpenTimes::Opener::MemWorker) mem_opens++;
+        });
+        mixer.prime_clip(pclip);
+        wait_for([&] { return pclip->ready(); });
+        const bool primed_partial = pclip->primed() && !pclip->fully_cached() && pclip->needs_play_upgrade();
+        auto read_count = [&]() {
+            std::lock_guard<std::mutex> lock(pbytes->mutex);
+            return pbytes->reads.size();
+        };
+        Source s;
+        s.clip = pclip;
+        mixer.play(s);
+        std::vector<float> render_buf(1024 * 2);
+        wait_for([&] {
+            mixer.render(render_buf.data(), 1024);
+            return pclip->fully_cached();
+        });
+        const bool upgraded = pclip->fully_cached() && pclip->mixer_decodable() && pclip->primed();
+        // Wait for the first stream to finish or settle before measuring reads on the 2nd play.
+        mixer.stop(s);
+        for (int i = 0; i < 4; i++) mixer.render(render_buf.data(), 1024);
+        mixer.collect();
+        const size_t reads_before_second = read_count();
+        mixer.play(s);
+        wait_for([&] {
+            mixer.render(render_buf.data(), 1024);
+            return mem_opens.load() >= 1;
+        });
+        for (int i = 0; i < 12; i++) mixer.render(render_buf.data(), 1024);
+        const size_t reads_after_second = read_count();
+        mixer.stop(s);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+        check(primed_partial && upgraded && mem_opens.load() >= 1 && reads_after_second == reads_before_second,
+              "F5c: primed 40 KiB Streaming SFX upgrades on first play -> MemWorker on 2nd play with 0 extra reads "
+              "(partial=%d, upgraded=%d, mem_opens=%d, extra_reads=%llu)",
+              int(primed_partial), int(upgraded), mem_opens.load(),
+              (unsigned long long)(reads_after_second - reads_before_second));
+
+        // F5d: 3 s ring (132300 frames at 44100 Hz) with 1.0 s (44100 frames) buffered must NOT report low().
+        BankSpec ls;
+        ls.samples = 44100 * 4;
+        std::string err;
+        auto lclip = ClipAudio::load("long-3s-ring", std::make_shared<LoggedBytes>(make_bank(ls)), LoadType::Streaming, &err);
+        auto dec = lclip->open(0);
+        Stream st(lclip, std::move(dec), 44100 * 3, true);
+        st.fill(44100);  // 1.0 s buffered (< 1.5 s half-ring, >= 0.5 s low-water cap)
+        const bool not_low_at_1s = !st.low();
+        std::vector<float> drain(size_t(30000) * 2);
+        st.read(drain.data(), 30000);  // 14100 frames (~0.32 s) left (< 0.5 s)
+        const bool low_at_032s = st.low();
+        check(not_low_at_1s && low_at_032s,
+              "F5d: 3 s ring low() threshold capped at 0.5 s (not_low_at_1s=%d, low_at_032s=%d)",
+              int(not_low_at_1s), int(low_at_032s));
+    }
+
+    // F5e: Upgrading a primed clip while an existing stream is mid-fill and the mixer is rendering must NEVER
+    //      switch that existing stream's producer to the mixer thread (no audio-thread Bytes::read() and no race).
+    {
+        struct BarrierBytes : Bytes {
+            std::vector<uint8_t> data;
+            std::thread::id mixer_tid;
+            std::atomic<int> mixer_reads{0};
+            std::atomic<bool> block_tail{false};
+            std::atomic<bool> tail_blocked{false};
+            std::atomic<bool> release_tail{false};
+            uint64_t tail_threshold = 0;
+
+            explicit BarrierBytes(std::vector<uint8_t> d, std::thread::id mtid, uint64_t thresh)
+                : data(std::move(d)), mixer_tid(mtid), tail_threshold(thresh) {}
+            uint64_t size() const override { return data.size(); }
+            bool in_memory() const override { return false; }
+            bool read(uint64_t offset, void* dst, size_t n) override {
+                if (std::this_thread::get_id() == mixer_tid) mixer_reads.fetch_add(1, std::memory_order_relaxed);
+                if (block_tail.load(std::memory_order_acquire) && offset + n > tail_threshold) {
+                    tail_blocked.store(true, std::memory_order_release);
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (!release_tail.load(std::memory_order_acquire) &&
+                           std::chrono::steady_clock::now() < deadline) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                if (offset + n > data.size()) return false;
+                std::memcpy(dst, data.data() + offset, n);
+                return true;
+            }
+        };
+
+        BankSpec bs;
+        bs.samples = 16000;  // 64 KiB stereo PCM16 (> 16 KiB prime, <= 128 KiB cap)
+        std::vector<int16_t> pcm;
+        auto raw = make_bank(bs, &pcm);
+        auto bbytes = std::make_shared<BarrierBytes>(raw, std::this_thread::get_id(), 0x3c + 8 + 4096 * 4);
+        ClipAudio::set_read_ahead(128 * 1024, 8 << 20, 4 << 20);
+        auto bclip = ClipAudio::deferred(
+            "barrier-upgrade-sfx", LoadType::Streaming, 2, 44100, bs.samples,
+            [bbytes](std::string*, double*) -> std::shared_ptr<Bytes> { return bbytes; }, Codec::PCM16);
+
+        // Prime first (keeps only 4096 frames = 16 KiB in HeadBytes).
+        const bool primed_ok = bclip->read(nullptr, nullptr, 4096);
+        const bool partial = primed_ok && !bclip->fully_cached() && bclip->needs_play_upgrade();
+
+        // Arm the tail barrier for the streamer's fill of the old stream BEFORE starting playback.
+        // Note: mixer.play(s) also queues an async upgrade on loader_, so we check that the clip becomes
+        // fully_cached() while the old stream's streamer fill is parked inside the barrier loop, and verify
+        // that mixer.render() on this thread NEVER touches BarrierBytes.
+        bbytes->block_tail.store(true, std::memory_order_release);
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.block = 1024;
+        cfg.stream_buffer_ms = 500;
+        Mixer mixer(cfg);
+        Source s;
+        s.clip = bclip;
+        mixer.play(s);
+        // Wait until the streamer's fill of the old stream hits the tail read barrier.
+        wait_for([&] { return bbytes->tail_blocked.load(std::memory_order_acquire); });
+        // Unblock future tail reads (the streamer is already parked inside the barrier loop) so loader_'s
+        // async upgrade completes while the old stream is still stalled mid-fill.
+        bbytes->block_tail.store(false, std::memory_order_release);
+        wait_for([&] { return bclip->fully_cached(); });
+        const bool up_ok = bclip->fully_cached() && bclip->mixer_decodable();
+        // Reset mixer_reads right before calling mixer.render() on this thread.
+        bbytes->mixer_reads.store(0, std::memory_order_release);
+        // Render many blocks on the mixer thread while the old stream is still stalled in the streamer!
+        // If Stream::streamer_filled() flipped dynamically to false, mix_voice() would call st.fill() on the
+        // mixer thread, racing with streamer_main() and reading from BarrierBytes on mixer_tid.
+        std::vector<float> buf(1024 * 2);
+        for (int i = 0; i < 20; i++) mixer.render(buf.data(), 1024);
+        const bool old_still_streamer = s.stream && s.stream->streamer_filled();
+        const int mixer_reads_during_stall = bbytes->mixer_reads.load(std::memory_order_relaxed);
+        // Release the streamer barrier and finish rendering cleanly.
+        bbytes->release_tail.store(true, std::memory_order_release);
+        for (int i = 0; i < 20; i++) {
+            mixer.render(buf.data(), 1024);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const int mixer_reads_total = bbytes->mixer_reads.load(std::memory_order_relaxed);
+        // A new stream opened now must capture the upgraded snapshot (mixer_decodable -> !streamer_filled).
+        Source s2;
+        s2.clip = bclip;
+        mixer.play(s2);
+        wait_for([&] { return s2.stream && s2.stream->opened(); });
+        const bool new_is_mixer_decodable = s2.stream && !s2.stream->streamer_filled();
+        mixer.stop(s);
+        mixer.stop(s2);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+        check(partial && up_ok && old_still_streamer && mixer_reads_during_stall == 0 && mixer_reads_total == 0 &&
+                  new_is_mixer_decodable,
+              "F5e: upgrading clip during active streamer fill keeps old stream on streamer with 0 mixer-thread reads "
+              "(partial=%d, up=%d, old_streamer=%d, mixer_reads=%d/%d, new_mixer=%d)",
+              int(partial), int(up_ok), int(old_still_streamer), mixer_reads_during_stall, mixer_reads_total,
+              int(new_is_mixer_decodable));
+    }
+
+    // F5f: Failed upgrades (budget rejection + transient read failure) clear their claim so later plays retry,
+    //      and read-ahead accounting balances across old-decoder survival, rollback, and destruction.
+    {
+        struct FlakyBytes : Bytes {
+            std::vector<uint8_t> data;
+            std::atomic<bool> fail_tail{false};
+            uint64_t tail_threshold = 0;
+
+            FlakyBytes(std::vector<uint8_t> d, uint64_t thresh) : data(std::move(d)), tail_threshold(thresh) {}
+            uint64_t size() const override { return data.size(); }
+            bool in_memory() const override { return false; }
+            bool read(uint64_t offset, void* dst, size_t n) override {
+                if (fail_tail.load(std::memory_order_acquire) && offset + n > tail_threshold) return false;
+                if (offset + n > data.size()) return false;
+                std::memcpy(dst, data.data() + offset, n);
+                return true;
+            }
+        };
+
+        const uint64_t used_before = ClipAudio::read_ahead_used();
+        const uint64_t primed_before = ClipAudio::read_ahead_primed();
+        BankSpec fs;
+        fs.samples = 10000;  // 40 KiB stereo PCM16
+        auto fbytes = std::make_shared<FlakyBytes>(make_bank(fs), 0x3c + 8 + 4096 * 4);
+        // Tight budget: enough for 16 KiB prime, NOT enough for simultaneous 16 KiB + 40 KiB upgrade.
+        ClipAudio::set_read_ahead(64 * 1024, used_before + 32 * 1024, used_before + 32 * 1024);
+        auto fclip = ClipAudio::deferred(
+            "retry-upgrade-sfx", LoadType::Streaming, 2, 44100, fs.samples,
+            [fbytes](std::string*, double*) -> std::shared_ptr<Bytes> { return fbytes; }, Codec::PCM16);
+        const bool primed_ok = fclip->read(nullptr, nullptr, 4096);
+        const uint64_t primed_bytes = fclip->read_ahead_bytes();
+        const uint64_t used_after_prime = ClipAudio::read_ahead_used();
+        const uint64_t primed_after_prime = ClipAudio::read_ahead_primed();
+        // While budget is too tight, needs_play_upgrade() is false and direct upgrade_read_ahead() fails cleanly.
+        const bool no_room_before = !fclip->needs_play_upgrade();
+        const bool claim1 = fclip->claim_upgrade();
+        const bool fail_budget = !fclip->upgrade_read_ahead();
+        const uint64_t used_after_budget_fail = ClipAudio::read_ahead_used();
+
+        // Raise budget, but inject a transient read failure on the tail.
+        ClipAudio::set_read_ahead(64 * 1024, used_before + 512 * 1024, used_before + 256 * 1024);
+        const bool retryable_after_budget = fclip->needs_play_upgrade();
+        fbytes->fail_tail.store(true, std::memory_order_release);
+        const bool claim2 = fclip->claim_upgrade();
+        const bool fail_io = !fclip->upgrade_read_ahead();
+        const uint64_t used_after_io_fail = ClipAudio::read_ahead_used();
+        // Immediately after an I/O failure, backoff suppresses instant re-queuing; after 120 ms it becomes eligible again.
+        const bool backed_off = !fclip->needs_play_upgrade();
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        fbytes->fail_tail.store(false, std::memory_order_release);
+        const bool retryable_after_backoff = fclip->needs_play_upgrade();
+
+        // Hold an old decoder open across the upgrade swap to verify dual-reservation accounting and refund on close.
+        bool old_dec_mixer = true;
+        auto old_dec = fclip->open(0, &old_dec_mixer);
+        const bool claim3 = fclip->claim_upgrade();
+        const bool up_ok = fclip->upgrade_read_ahead();
+        const uint64_t upgraded_bytes = fclip->read_ahead_bytes();
+        const uint64_t used_while_old_lives = ClipAudio::read_ahead_used();
+        const uint64_t primed_while_old_lives = ClipAudio::read_ahead_primed();
+        old_dec.reset();  // old HeadBytes destructor refunds primed_bytes from both used and primed
+        const uint64_t used_after_old_dies = ClipAudio::read_ahead_used();
+        const uint64_t primed_after_old_dies = ClipAudio::read_ahead_primed();
+        bool new_dec_mixer = false;
+        auto new_dec = fclip->open(0, &new_dec_mixer);
+        new_dec.reset();
+        fclip.reset();  // upgraded HeadBytes destructor refunds upgraded_bytes
+        const uint64_t used_after_clip_dies = ClipAudio::read_ahead_used();
+        const uint64_t primed_after_clip_dies = ClipAudio::read_ahead_primed();
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+
+        check(primed_ok && primed_bytes == 16384 && no_room_before && claim1 && fail_budget &&
+                  used_after_budget_fail == used_after_prime && retryable_after_budget && claim2 && fail_io &&
+                  used_after_io_fail == used_after_prime && backed_off && retryable_after_backoff &&
+                  !old_dec_mixer && claim3 && up_ok && upgraded_bytes == 40000 && new_dec_mixer &&
+                  used_while_old_lives == used_before + primed_bytes + upgraded_bytes &&
+                  primed_while_old_lives == primed_after_prime &&
+                  used_after_old_dies == used_before + upgraded_bytes &&
+                  primed_after_old_dies == primed_before &&
+                  used_after_clip_dies == used_before && primed_after_clip_dies == primed_before,
+              "F5f: failed upgrade retries with backoff and read-ahead accounting balances "
+              "(primed=%d/%llu, budget=%d/%d/%d, io=%d/%d/%d/%d, up=%d, dec=%d/%d, acct=%llu/%llu/%llu/%llu)",
+              int(primed_ok), (unsigned long long)primed_bytes, int(no_room_before), int(fail_budget),
+              int(retryable_after_budget), int(fail_io), int(backed_off), int(retryable_after_backoff),
+              int(used_after_io_fail == used_after_prime), int(up_ok), int(old_dec_mixer), int(new_dec_mixer),
+              (unsigned long long)(used_while_old_lives - used_before),
+              (unsigned long long)(used_after_old_dies - used_before),
+              (unsigned long long)(used_after_clip_dies - used_before),
+              (unsigned long long)(primed_after_clip_dies - primed_before));
+    }
 }
 
 void review_tests() {

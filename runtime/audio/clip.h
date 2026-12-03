@@ -71,11 +71,23 @@ public:
     // For the mixer's loader: true the first time each is called (the clip is queued once for each).
     bool claim_load() const { return !load_claimed_.exchange(true); }
     bool claim_prime() const { return !prime_claimed_.exchange(true); }
+    // In-progress claim for full-cache upgrade; cleared on failure or shutdown so a later play can retry.
+    bool claim_upgrade() const { return !upgrade_claimed_.exchange(true, std::memory_order_acq_rel); }
+    void release_upgrade_claim() const { upgrade_claimed_.store(false, std::memory_order_release); }
     // Read ahead of any play (read with prime_frames).
     bool primed() const { return ready() && primed_; }
+    // True when a primed streaming clip's entire sound fits in the played read-ahead cap and remaining budget,
+    // so upgrading it on its first play promotes it to fully_cached() (and mixer_decodable() for PCM).
+    bool needs_play_upgrade() const;
+    // Upgrades a primed streaming clip to keep its entire sound in HeadBytes (within the read-ahead budget).
+    // Thread-safe with concurrent open() calls; returns true if promoted to fully_cached().
+    // Clears any upgrade claim on failure (and applies a short backoff after an I/O failure) so later plays retry.
+    bool upgrade_read_ahead(const Yield& between_reads = nullptr) const;
 
     // A decoder positioned at `frame`. Null on an error (logged once per clip), or before the data is read.
-    std::unique_ptr<Decoder> open(int64_t frame) const;
+    // When `mixer_decodable_out` is non-null, receives whether the exact byte snapshot bound to the returned
+    // decoder is fully resident PCM (safe to decode on the real-time mixer thread).
+    std::unique_ptr<Decoder> open(int64_t frame, bool* mixer_decodable_out = nullptr) const;
 
     const std::string& name() const { return name_; }
     int channels() const { return ready() ? sound_.channels : declared_.channels; }
@@ -84,10 +96,10 @@ public:
     Codec codec() const { return ready() ? original_codec_ : Codec::None; }
     LoadType load_type() const { return load_type_; }
     // True when playing never reads a file (non-streaming clips loaded into memory).
-    bool in_memory() const { return ready() && data_->in_memory(); }
+    bool in_memory() const { return ready() && in_memory_; }
     // True when every byte of the sound is already resident in memory (either in_memory(), or a
     // streaming clip whose entire sound data fits in its read-ahead HeadBytes). Never touches disk.
-    bool fully_cached() const { return ready() && (data_->in_memory() || data_->memory_prefix() >= data_->size()); }
+    bool fully_cached() const { return ready() && fully_cached_.load(std::memory_order_acquire); }
     // True when the real-time mixer thread can decode it itself without heap allocations or heavy codec
     // work: fully resident PCM (DecompressOnLoad decodes to PCM16 at load, and short streaming PCM clips
     // whose whole sound fits in HeadBytes read straight from view()). CompressedInMemory or cached Vorbis
@@ -100,7 +112,7 @@ public:
     // The sound's bytes when they are in memory, else null. They are the bank as read, not a copy of it.
     const uint8_t* memory_data() const { return in_memory() ? data_->data() : nullptr; }
     // Bytes of a streaming clip's start kept in memory (the read-ahead), 0 for none.
-    uint64_t read_ahead_bytes() const { return ready() ? head_bytes_ : 0; }
+    uint64_t read_ahead_bytes() const { return ready() ? head_bytes_.load(std::memory_order_acquire) : 0; }
     // Whether a stream of it from `frame` can decode its first `frames` frames from memory: the clip is read, and
     // in memory or that part is in its read-ahead (estimated from the sound's mean bytes a frame for codecs whose
     // frames aren't all one size).
@@ -133,15 +145,22 @@ private:
     LoadType load_type_ = LoadType::Streaming;
     Fsb5Sound declared_;  // channels, rate and samples of a deferred clip
     BankOpener open_bank_;
-    // Written once, before state_ becomes Ready (release), and read only after (acquire).
+    // Written once, before state_ becomes Ready (release), and read only after (acquire);
+    // streaming data_ may be swapped once by upgrade_read_ahead() under data_mutex_.
     mutable Fsb5Sound sound_;  // as played (PCM16 after decompress-on-load)
     mutable Codec original_codec_ = Codec::None;
-    mutable std::shared_ptr<Bytes> data_;  // the sound's data range only
-    mutable uint64_t head_bytes_ = 0;
+    mutable std::shared_ptr<Bytes> data_;       // the sound's data range only (may be HeadBytes)
+    mutable std::shared_ptr<Bytes> raw_slice_;  // underlying SliceBytes for streaming clips (upgrade_read_ahead)
+    mutable std::mutex data_mutex_;             // guards streaming data_ swap vs open()
+    mutable bool in_memory_ = false;
+    mutable std::atomic<uint64_t> head_bytes_{0};
+    mutable std::atomic<bool> fully_cached_{false};
     mutable std::atomic<int> state_{int(State::Pending)};
     mutable std::mutex read_mutex_;
     mutable std::atomic<bool> load_claimed_{false};
     mutable std::atomic<bool> prime_claimed_{false};
+    mutable std::atomic<bool> upgrade_claimed_{false};
+    mutable std::atomic<double> upgrade_retry_after_{0.0};
     mutable bool primed_ = false;  // written before state_ is Ready (release), read after (acquire)
     mutable std::atomic<bool> open_failed_logged_{false};
     mutable std::atomic<uint32_t> plays_{0};

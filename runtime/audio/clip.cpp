@@ -175,9 +175,12 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
     const Codec original_codec = s.codec;
 
     std::shared_ptr<Bytes> data;
+    std::shared_ptr<Bytes> raw_slice;
     const uint64_t bank_size = head.size();
+    uint64_t kept = 0;
     if (streaming) {
-        data = std::make_shared<SliceBytes>(bank, s.data_offset, s.data_size);
+        raw_slice = std::make_shared<SliceBytes>(bank, s.data_offset, s.data_size);
+        data = raw_slice;
         // The sound's part of what was read stays, if the budget has room for it.
         const uint64_t from = std::min<uint64_t>(s.data_offset, head.size());
         uint64_t keep = std::min<uint64_t>(head.size() - from, s.data_size);
@@ -221,10 +224,10 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
             return false;
         }
         if (fits) {
-            data = std::make_shared<HeadBytes>(data, std::vector<uint8_t>(head.begin() + ptrdiff_t(from),
-                                                                          head.begin() + ptrdiff_t(from + keep)),
+            data = std::make_shared<HeadBytes>(raw_slice, std::vector<uint8_t>(head.begin() + ptrdiff_t(from),
+                                                                               head.begin() + ptrdiff_t(from + keep)),
                                                prime_frames > 0);
-            head_bytes_ = keep;
+            kept = keep;
         }
     } else {
         // The bank read whole is the one copy kept: the sound is its range of it, not a copy.
@@ -258,6 +261,10 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
     }
     original_codec_ = original_codec;
     sound_ = s;
+    in_memory_ = data->in_memory();
+    raw_slice_ = std::move(raw_slice);
+    head_bytes_.store(kept, std::memory_order_relaxed);
+    fully_cached_.store(in_memory_ || data->memory_prefix() >= data->size(), std::memory_order_relaxed);
     data_ = std::move(data);
     return true;
 }
@@ -354,28 +361,116 @@ std::shared_ptr<ClipAudio> ClipAudio::from_pcm16(const std::string& name, std::v
     std::vector<uint8_t> bytes(samples.size() * 2);
     std::memcpy(bytes.data(), samples.data(), bytes.size());
     clip->data_ = std::make_shared<MemoryBytes>(std::move(bytes));
+    clip->in_memory_ = true;
+    clip->fully_cached_.store(true, std::memory_order_relaxed);
     clip->state_.store(int(State::Ready), std::memory_order_release);
     return clip;
 }
 
+bool ClipAudio::needs_play_upgrade() const {
+    if (!ready() || !primed_ || load_type_ != LoadType::Streaming) return false;
+    if (fully_cached_.load(std::memory_order_acquire) || upgrade_claimed_.load(std::memory_order_acquire))
+        return false;
+    const uint64_t size = sound_.data_size;
+    const uint64_t limit = g_read_ahead_bytes.load(std::memory_order_relaxed);
+    if (size == 0 || size > limit || head_bytes_.load(std::memory_order_relaxed) >= size) return false;
+    if (g_read_ahead_used.load(std::memory_order_relaxed) + int64_t(size) >
+        g_read_ahead_budget.load(std::memory_order_relaxed))
+        return false;
+    const double retry_at = upgrade_retry_after_.load(std::memory_order_acquire);
+    if (retry_at > 0.0 && now_seconds() < retry_at) return false;
+    return true;
+}
+
+bool ClipAudio::upgrade_read_ahead(const Yield& between_reads) const {
+    constexpr double kUpgradeRetryBackoffSeconds = 0.1;
+    std::lock_guard<std::mutex> rlock(read_mutex_);
+    struct ReleaseOnFailure {
+        const ClipAudio* self;
+        bool succeeded = false;
+        ~ReleaseOnFailure() {
+            if (!succeeded) self->release_upgrade_claim();
+        }
+    } guard{this, false};
+    if (!ready() || load_type_ != LoadType::Streaming || fully_cached_.load(std::memory_order_acquire)) {
+        guard.succeeded = fully_cached_.load(std::memory_order_acquire);
+        return false;
+    }
+    if (!raw_slice_) return false;
+    const uint64_t want = sound_.data_size;
+    const uint64_t limit = g_read_ahead_bytes.load(std::memory_order_relaxed);
+    if (want == 0 || want > limit || head_bytes_.load(std::memory_order_relaxed) >= want) return false;
+    // Reserve the full upgraded HeadBytes upfront: any active decoder opened before the swap still holds the
+    // old HeadBytes and refunds its primed bytes when that decoder finishes.
+    if (g_read_ahead_used.fetch_add(int64_t(want)) + int64_t(want) > g_read_ahead_budget.load()) {
+        g_read_ahead_used.fetch_sub(int64_t(want));
+        // No time backoff on budget rejection: needs_play_upgrade() checks headroom directly, so retries
+        // resume automatically once budget frees up without spinning while full.
+        return false;
+    }
+    std::shared_ptr<Bytes> cur;
+    {
+        std::lock_guard<std::mutex> dlock(data_mutex_);
+        cur = data_;
+    }
+    std::vector<uint8_t> buf(static_cast<size_t>(want));
+    constexpr size_t kPiece = 256 * 1024;
+    for (size_t done = 0; done < size_t(want);) {
+        if (done > 0 && between_reads) between_reads();
+        const size_t n = between_reads ? std::min(kPiece, size_t(want) - done) : size_t(want) - done;
+        if (!cur->read(done, buf.data() + done, n)) {
+            g_read_ahead_used.fetch_sub(int64_t(want));
+            upgrade_retry_after_.store(now_seconds() + kUpgradeRetryBackoffSeconds, std::memory_order_release);
+            return false;
+        }
+        done += n;
+    }
+    auto upgraded = std::make_shared<HeadBytes>(raw_slice_, std::move(buf), false);
+    std::shared_ptr<Bytes> old_data;
+    {
+        std::lock_guard<std::mutex> dlock(data_mutex_);
+        old_data = std::move(data_);
+        data_ = std::move(upgraded);
+        head_bytes_.store(want, std::memory_order_release);
+        fully_cached_.store(true, std::memory_order_release);
+    }
+    upgrade_retry_after_.store(0.0, std::memory_order_release);
+    guard.succeeded = true;
+    return true;
+}
+
 bool ClipAudio::start_cached(int64_t frame, size_t frames) const {
     if (!ready()) return false;
-    if (data_->in_memory()) return true;
-    if (head_bytes_ == 0 || sound_.samples <= 0) return false;
+    if (in_memory_ || fully_cached_.load(std::memory_order_acquire)) return true;
+    const uint64_t hb = head_bytes_.load(std::memory_order_acquire);
+    if (hb == 0 || sound_.samples <= 0) return false;
     const double end_frames = std::min(double(std::max<int64_t>(0, frame)) + double(frames), double(sound_.samples));
     const int bpf = pcm_bytes_per_frame(sound_.codec, sound_.channels);
     const double bytes = bpf > 0 ? std::min(end_frames * double(bpf), double(sound_.data_size))
                                  : end_frames * double(sound_.data_size) / double(sound_.samples);
-    return bytes <= double(head_bytes_);
+    return bytes <= double(hb);
 }
 
-std::unique_ptr<Decoder> ClipAudio::open(int64_t frame) const {
+std::unique_ptr<Decoder> ClipAudio::open(int64_t frame, bool* mixer_decodable_out) const {
+    if (mixer_decodable_out) *mixer_decodable_out = false;
     if (!ready()) return nullptr;  // not read yet, or the read failed (logged then)
+    std::shared_ptr<Bytes> data;
+    bool fully = false;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        data = data_;
+        fully = in_memory_ || fully_cached_.load(std::memory_order_acquire);
+    }
     std::string error;
-    std::unique_ptr<Decoder> d = make_decoder(sound_, data_, &error);
+    std::unique_ptr<Decoder> d = make_decoder(sound_, std::move(data), &error);
     if (d && frame > 0 && !d->seek(frame)) d.reset(), error = "seek failed";
     if (!d && !open_failed_logged_.exchange(true))
         AUDIO_LOG(Error, "clip '%s': cannot decode: %s", name_.c_str(), error.c_str());
+    if (d && mixer_decodable_out) {
+        const bool is_pcm = (sound_.codec == Codec::PCM8 || sound_.codec == Codec::PCM16 ||
+                             sound_.codec == Codec::PCM32 || sound_.codec == Codec::PCMFloat);
+        *mixer_decodable_out = fully && is_pcm;
+    }
     return d;
 }
 

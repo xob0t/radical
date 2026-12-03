@@ -292,7 +292,8 @@ struct Console {
             std::lock_guard<std::mutex> lock(m);
             stop_req = false;
         }
-        if (!thread.start("radical_console", [this] { run(); }, size_t(16) << 10)) return false;
+        if (!thread.start("radical_console", [this] { run(); }, size_t(16) << 10,
+                          platform::NativeThread::Priority::Low)) return false;
         started.store(true);
         return true;
     }
@@ -952,7 +953,8 @@ void log_open(const char* path) {
         s.writer.store(kNoThread);
         s.writer_exited.store(false);
         const bool started = !g_fail_writer_start.load() &&
-                             s.thread.start("radical_log", [&s] { writer_main(s); }, size_t(64) << 10);
+                             s.thread.start("radical_log", [&s] { writer_main(s); }, size_t(64) << 10,
+                                            platform::NativeThread::Priority::Low);
         if (!started) {
             s.async.store(false);
             s.writer_exited.store(true);
