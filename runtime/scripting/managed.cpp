@@ -495,7 +495,9 @@ Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klas
 }  // namespace
 
 void bind_wrapper(Object* native, Il2CppObject* wrapper) {
-    if (!native || !wrapper) return;
+    // A retired object's wrapper was released at retire_object(); binding a new one would leak its slot and leave
+    // m_CachedPtr dangling once the graveyard frees the object.
+    if (!native || !wrapper || native->is_destroyed()) return;
     Il2CppClass* klass = il2cpp::il2cpp_object_get_class(wrapper);
     if (classes.object && klass && !is_subclass(klass, classes.object)) {
         RERROR("managed", "refusing to bind non-UnityEngine.Object wrapper %s to %s %d",
@@ -521,7 +523,7 @@ Il2CppObject* bound_wrapper(const Object* native) {
 }
 
 Il2CppObject* wrapper_of(Object* native) {
-    if (!native) return nullptr;
+    if (!native || native->is_destroyed()) return nullptr;
     if (Il2CppObject* bound = bound_wrapper(native)) return bound;
     Il2CppClass* klass = native->managed_class.load(std::memory_order_acquire);
     if (!klass) {
@@ -538,7 +540,7 @@ Il2CppObject* wrapper_of(Object* native) {
 }
 
 intptr_t return_object(Object* native) {
-    if (!native) return 0;
+    if (!native || native->is_destroyed()) return 0;
     if (profile::main_thread_set() && !profile::on_main()) {
         static std::atomic<bool> warned_off_main{false};
         if (!warned_off_main.exchange(true, std::memory_order_relaxed))

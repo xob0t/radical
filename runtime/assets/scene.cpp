@@ -195,7 +195,7 @@ Object* load_animator(ser::ObjectHandle h) {
     a->update_mode = d.update_mode;
     a->apply_root_motion = d.apply_root_motion;
     adopt(h, a);
-    a->avatar = load(h.file, d.avatar);
+    a->set_avatar(load(h.file, d.avatar));
     a->controller = dynamic_cast<RuntimeAnimatorController*>(load(h.file, d.controller));
     a->ensure_initialized();
     attach(h, d.game_object);
@@ -306,7 +306,10 @@ bool load_scene(int index, LoadedScene& out) {
         if (!obj) continue;
         if (auto* go = dynamic_cast<GameObject*>(obj)) {
             out.game_objects.push_back(go);
-        } else if (!obj->is_component() && !obj->persistent_asset && seen_standalone.insert(obj).second) {
+        } else if (!obj->persistent_asset && !(obj->is_component() && static_cast<Component*>(obj)->game_object) &&
+                   seen_standalone.insert(obj).second) {
+            // Everything but GameObjects and attached components, including ScriptableObjects embedded in the scene
+            // (MonoBehaviours without a GameObject): the scene's unload reclaims them.
             out.standalone_objects.push_back(obj);
         }
     }

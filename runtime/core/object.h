@@ -299,7 +299,11 @@ public:
     Animator() : Behaviour(ClassID::Animator, DeferRegister{}) { register_object(); }
     ~Animator() override { begin_destroy(); }
     RuntimeAnimatorController* controller = nullptr;
-    Object* avatar = nullptr;
+    // Keyed by instance id, like PlayableDirector::playable_asset_id: an avatar retired or freed by the graveyard
+    // reads as null instead of dangling.
+    int32_t avatar_id = 0;
+    Object* avatar() const;
+    void set_avatar(Object* o);
     int32_t culling_mode = 0;
     int32_t update_mode = 0;  // 0 Normal, 1 AnimatePhysics, 2 UnscaledTime
     float speed = 1.0f;

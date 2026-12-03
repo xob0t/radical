@@ -16,8 +16,8 @@ struct LoadedScene {
     std::string path;                       // "Assets/scene.unity"
     std::vector<GameObject*> game_objects;  // file order
     std::vector<MonoBehaviour*> scripts;    // file order, then stable by script execution order
-    // Non-GameObject, non-Component objects serialized directly in the scene file (meshes, materials,
-    // settings objects, embedded ScriptableObjects) created by this load's SceneLoadScope.
+    // Objects serialized directly in the scene file other than GameObjects and their attached components (meshes,
+    // materials, settings objects, embedded ScriptableObjects) created by this load's SceneLoadScope.
     std::vector<Object*> standalone_objects;
 };
 

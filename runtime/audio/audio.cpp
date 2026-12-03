@@ -549,6 +549,10 @@ uint64_t clip_audio_reads() { return g_clip_reads; }
 void set_source_clip(AudioSourceComponent* s, AudioClip* clip) {
     if (!s || clip == s->clip) return;
     s->clip = clip;
+    // A new clip starts from its beginning. Reset here, not only in Mixer::set_clip: that returns early while the
+    // source has no clip data yet (a clone whose copied clip was never resolved), which would carry the old clip's
+    // copied seek position over to the new one.
+    s->source.start_frame = 0;
     Mixer* m = mixer();
     if (!m) return;
     // What the source played stops now, as Unity's does; the new clip's data waits for source_clip.

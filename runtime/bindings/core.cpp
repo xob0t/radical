@@ -946,7 +946,7 @@ RADICAL_ICALL("UnityEngine.Animator::get_velocity_Injected(System.IntPtr,UnityEn
 RADICAL_ICALL("UnityEngine.Animator::get_avatar_Injected(System.IntPtr)", intptr_t, animator_get_avatar,
               (intptr_t self)) {
     auto* a = object_cast<Animator>(self);
-    return managed::return_object(a ? a->avatar : nullptr);
+    return managed::return_object(a ? a->avatar() : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.Animator::get_runtimeAnimatorController_Injected(System.IntPtr)", intptr_t,
@@ -1095,10 +1095,17 @@ RADICAL_ICALL("UnityEngine.Animator::GetAnimatorClipInfoInternal_Injected(System
     }
 }
 
+// AnimatorClipInfo.clip. Unity 6000.3 passes the clip's EntityId by reference; 6000.0 passes the instance id by
+// value. (T2D's stripped 6000.0 UnityEngine.AnimationModule.dll has neither: it never reads AnimatorClipInfo.clip.)
 RADICAL_ICALL("UnityEngine.AnimatorClipInfo::InstanceIDToAnimationClipPPtr_Injected(UnityEngine.EntityId&)", intptr_t,
               animator_clip_info_to_clip, (int32_t* entity_id)) {
     if (!entity_id || *entity_id == 0) return 0;
     return managed::return_object(find_object(*entity_id));
+}
+
+RADICAL_ICALL("UnityEngine.AnimatorClipInfo::InstanceIDToAnimationClipPPtr_Injected(System.Int32)", intptr_t,
+              animator_clip_info_to_clip_6000_0, (int32_t instance_id)) {
+    return instance_id ? managed::return_object(find_object(instance_id)) : 0;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationClip::get_length_Injected(System.IntPtr)", float, animation_clip_get_length,

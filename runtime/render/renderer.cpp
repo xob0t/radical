@@ -1229,7 +1229,7 @@ gfx::Device* device() {
     return gfx::device();
 }
 
-Camera* current_camera() { return g_current; }
+Camera* current_camera() { return g_current && !g_current->is_destroyed() ? g_current : nullptr; }
 int frame_number() { return g_frame; }
 
 RenderCounters& render_counters() {

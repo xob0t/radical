@@ -476,6 +476,10 @@ void PlayableDirector::set_playable_asset(Object* o) {
     playable_asset_id = (o && !o->destroyed) ? o->instance_id : 0;
 }
 
+Object* Animator::avatar() const { return avatar_id ? find_object(avatar_id) : nullptr; }
+
+void Animator::set_avatar(Object* o) { avatar_id = (o && !o->destroyed) ? o->instance_id : 0; }
+
 namespace {
 
 void detach_animation_clip(AnimationClip* clip) {
