@@ -103,19 +103,33 @@ bool final_path_of_handle(HANDLE h, std::string& out_utf8) {
     return true;
 }
 
+struct ScopedHandle {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    explicit ScopedHandle(HANDLE handle) : h(handle) {}
+    ~ScopedHandle() {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    ScopedHandle(const ScopedHandle&) = delete;
+    ScopedHandle& operator=(const ScopedHandle&) = delete;
+    HANDLE get() const { return h; }
+    HANDLE release() {
+        HANDLE out_h = h;
+        h = INVALID_HANDLE_VALUE;
+        return out_h;
+    }
+};
+
 bool canonicalize_win32_dir(const std::string& dir, std::string& out_utf8) {
     out_utf8.clear();
     if (dir.empty()) return false;
     std::wstring wdir;
     if (!utf8_to_wide(dir, wdir)) return false;
-    HANDLE h = CreateFileW(wdir.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    ScopedHandle h(CreateFileW(wdir.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (h.get() == INVALID_HANDLE_VALUE) return false;
     BY_HANDLE_FILE_INFORMATION info{};
-    const bool ok = GetFileInformationByHandle(h, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-                    final_path_of_handle(h, out_utf8);
-    CloseHandle(h);
-    return ok;
+    return GetFileInformationByHandle(h.get(), &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+           final_path_of_handle(h.get(), out_utf8);
 }
 
 struct WinFileIdentity {
@@ -233,22 +247,6 @@ bool open_sandboxed_bank(const std::string& raw_path, const std::string& streami
     if (!resolve_bank_path(raw_path, streaming_assets_dir, data_dir, candidates, error)) return false;
 
 #ifdef _WIN32
-    struct ScopedHandle {
-        HANDLE h = INVALID_HANDLE_VALUE;
-        explicit ScopedHandle(HANDLE handle) : h(handle) {}
-        ~ScopedHandle() {
-            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-        }
-        ScopedHandle(const ScopedHandle&) = delete;
-        ScopedHandle& operator=(const ScopedHandle&) = delete;
-        HANDLE get() const { return h; }
-        HANDLE release() {
-            HANDLE out_h = h;
-            h = INVALID_HANDLE_VALUE;
-            return out_h;
-        }
-    };
-
     std::string canon_sa, canon_data;
     canonicalize_win32_dir(streaming_assets_dir, canon_sa);
     canonicalize_win32_dir(data_dir, canon_data);
