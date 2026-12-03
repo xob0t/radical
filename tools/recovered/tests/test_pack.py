@@ -236,8 +236,13 @@ class PackLoad(unittest.TestCase):
         data["vita"] = {"title_id": "DEMO00001", "title": "Demo (Radical)", "data": "ux0:radical-data/demo/Data",
                         "platform": "WindowsPlayer"}
         v = packs.load(self.write(data, "vita"), self.env).vita
-        self.assertEqual((v.title_id, v.title, v.data, v.platform, v.texture_pack),
-                         ("DEMO00001", "Demo (Radical)", "ux0:radical-data/demo/Data", "WindowsPlayer", None))
+        self.assertEqual((v.title_id, v.title, v.short_title, v.data, v.platform, v.texture_pack),
+                         ("DEMO00001", "Demo (Radical)", None, "ux0:radical-data/demo/Data", "WindowsPlayer", None))
+        data["vita"]["short_title"] = "Demo Short"
+        v = packs.load(self.write(data, "vita-short"), self.env).vita
+        self.assertEqual(v.short_title, "Demo Short")
+        data["vita"]["short_title"] = "s" * 51
+        self.assertEqual(packs.load(self.write(data, "vita-short-51"), self.env).vita.short_title, "s" * 51)
         data["vita"]["texture_pack"] = "ux0:radical-data/demo/texture-pack/manifest.bin"
         v = packs.load(self.write(data, "vita-pack"), self.env).vita
         self.assertEqual(v.texture_pack, "ux0:radical-data/demo/texture-pack/manifest.bin")
@@ -256,6 +261,13 @@ class PackLoad(unittest.TestCase):
                                ("title", "bad\x7fchar", "vita.title"),
                                ("title", "a" * 52, "vita.title"),
                                ("title", "\u3042" * 18, "vita.title"),  # 54 UTF-8 bytes > 51
+                               ("short_title", "", "vita.short_title"),
+                               ("short_title", 123, "vita.short_title"),
+                               ("short_title", "two\nlines", "vita.short_title"),
+                               ("short_title", "a;b", "vita.short_title"),
+                               ("short_title", "bad\x7fchar", "vita.short_title"),
+                               ("short_title", "s" * 52, "vita.short_title"),
+                               ("short_title", "\u3042" * 18, "vita.short_title"),  # 54 UTF-8 bytes > 51
                                ("data", "ux0:../x", "vita.data"),
                                ("data", "app0:Data", "vita.data"), ("data", "ux0:a/../b", "vita.data"),
                                ("data", "C:\\Data", "vita.data"), ("data", "ux0:radical data", "vita.data"),

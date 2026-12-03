@@ -291,17 +291,237 @@ class WebBuilderEngineTests(unittest.TestCase):
                 export_base.make_packaged_game_txt(loaded, layout='app0', texture_pack_rel=bad)
 
     def test_livearea_helpers(self):
-        img = Image.new('RGBA', (64, 32), (200, 40, 40, 255))
-        idx = livearea.indexed_png(img)
+        # 1-color solid icon0 (128x128) MUST still encode as 8-bit indexed (bd=8, ct=3, no tRNS).
+        solid_icon = Image.new('RGBA', (128, 128), (200, 40, 40, 255))
+        idx = livearea.indexed_png(solid_icon)
         self.assertEqual(idx.mode, 'P')
         raw = livearea.encode_png(idx)
         self.assertTrue(raw.startswith(b'\x89PNG\r\n\x1a\n'))
+        info = livearea.inspect_png(raw)
+        self.assertEqual(
+            (info['width'], info['height'], info['bit_depth'], info['color_type'], info['has_trns']),
+            (128, 128, 8, 3, False),
+        )
 
-        trans = Image.new('RGBA', (64, 32), (0, 0, 0, 0))
-        trans.paste(Image.new('RGBA', (20, 10), (255, 255, 255, 255)), (10, 10))
+        # 2-color transparent startup (280x158) MUST still encode as 8-bit indexed with tRNS.
+        trans = Image.new('RGBA', (280, 158), (0, 0, 0, 0))
+        trans.paste(Image.new('RGBA', (40, 20), (255, 255, 255, 255)), (10, 10))
         t_idx = livearea.indexed_transparent_png(trans)
         self.assertEqual(t_idx.mode, 'P')
         self.assertIn('transparency', t_idx.info)
+        t_raw = livearea.encode_png(t_idx)
+        t_info = livearea.inspect_png(t_raw)
+        self.assertEqual(
+            (t_info['width'], t_info['height'], t_info['bit_depth'], t_info['color_type'], t_info['has_trns']),
+            (280, 158, 8, 3, True),
+        )
+        # Round-trip pixel accuracy for sparse palette transparent startup image.
+        reloaded = Image.open(io.BytesIO(t_raw)).convert('RGBA')
+        self.assertEqual(reloaded.tobytes(), trans.tobytes())
+
+    def _make_valid_livearea_blobs(self):
+        icon = livearea.encode_png(livearea.indexed_png(Image.new('RGB', (128, 128), (10, 20, 30))))
+        pic = livearea.encode_png(livearea.indexed_png(Image.new('RGB', (960, 544), (40, 50, 60))))
+        bg = livearea.encode_png(livearea.indexed_png(Image.new('RGB', (840, 500), (70, 80, 90))))
+        gate_img = Image.new('RGBA', (280, 158), (0, 0, 0, 0))
+        gate_img.paste((255, 255, 255, 255), (20, 20, 100, 80))
+        startup = livearea.encode_png(livearea.indexed_transparent_png(gate_img))
+        return {
+            'sce_sys/icon0.png': icon,
+            'sce_sys/pic0.png': pic,
+            'sce_sys/livearea/contents/bg0.png': bg,
+            'sce_sys/livearea/contents/startup.png': startup,
+            'sce_sys/livearea/contents/template.xml': livearea.TEMPLATE_XML.encode('utf-8'),
+        }
+
+    def test_inspect_png_rejects_corrupt_inputs(self):
+        valid = livearea.encode_png(livearea.indexed_png(Image.new('RGB', (16, 16), (1, 2, 3))))
+        with self.assertRaises(ValueError):
+            livearea.inspect_png(b'not a png')
+        with self.assertRaises(ValueError):
+            livearea.inspect_png(valid[:20])
+        with self.assertRaises(ValueError):
+            livearea.inspect_png(valid + b'\x00')
+        # Flip a byte in IHDR payload to trigger CRC mismatch.
+        bad_crc = bytearray(valid)
+        bad_crc[20] ^= 0xFF
+        with self.assertRaisesRegex(ValueError, 'CRC'):
+            livearea.inspect_png(bytes(bad_crc))
+
+    def test_validate_livearea_constraints(self):
+        blobs = self._make_valid_livearea_blobs()
+        self.assertEqual(livearea.validate_livearea(blobs), sorted(blobs.keys()))
+        # Minimal valid LiveArea (icon0.png only).
+        self.assertEqual(
+            livearea.validate_livearea({'sce_sys/icon0.png': blobs['sce_sys/icon0.png']}),
+            ['sce_sys/icon0.png'],
+        )
+
+        # RGBA pic0.png rejected (color_type=6).
+        buf = io.BytesIO()
+        Image.new('RGBA', (960, 544), (1, 2, 3, 255)).save(buf, format='PNG')
+        bad = dict(blobs)
+        bad['sce_sys/pic0.png'] = buf.getvalue()
+        with self.assertRaisesRegex(ValueError, 'color_type'):
+            livearea.validate_livearea(bad)
+
+        # tRNS transparency on icon0.png rejected.
+        t_icon = Image.new('RGBA', (128, 128), (0, 0, 0, 0))
+        t_icon.paste((255, 0, 0, 255), (0, 0, 64, 64))
+        bad = dict(blobs)
+        bad['sce_sys/icon0.png'] = livearea.encode_png(livearea.indexed_transparent_png(t_icon))
+        with self.assertRaisesRegex(ValueError, 'tRNS'):
+            livearea.validate_livearea(bad)
+
+        # tRNS transparency on bg0.png rejected.
+        t_bg = Image.new('RGBA', (840, 500), (0, 0, 0, 0))
+        t_bg.paste((0, 255, 0, 255), (0, 0, 100, 100))
+        bad = dict(blobs)
+        bad['sce_sys/livearea/contents/bg0.png'] = livearea.encode_png(livearea.indexed_transparent_png(t_bg))
+        with self.assertRaisesRegex(ValueError, 'tRNS'):
+            livearea.validate_livearea(bad)
+
+        # Wrong dimensions rejected (icon0, pic0, bg0, startup).
+        bad = dict(blobs)
+        bad['sce_sys/icon0.png'] = livearea.encode_png(livearea.indexed_png(Image.new('RGB', (64, 64), (1, 2, 3))))
+        with self.assertRaisesRegex(ValueError, '128x128'):
+            livearea.validate_livearea(bad)
+
+        bad = dict(blobs)
+        bad['sce_sys/livearea/contents/startup.png'] = livearea.encode_png(
+            livearea.indexed_png(Image.new('RGB', (100, 100), (1, 2, 3)))
+        )
+        with self.assertRaisesRegex(ValueError, '280x158'):
+            livearea.validate_livearea(bad)
+
+        # bit_depth != 8 rejected (1-bit indexed PNG).
+        buf = io.BytesIO()
+        low_bd = Image.new('RGB', (128, 128), (10, 20, 30)).quantize(2, method=Image.Quantize.MEDIANCUT)
+        low_bd.save(buf, format='PNG', optimize=True)
+        self.assertNotEqual(livearea.inspect_png(buf.getvalue())['bit_depth'], 8)
+        bad = dict(blobs)
+        bad['sce_sys/icon0.png'] = buf.getvalue()
+        with self.assertRaisesRegex(ValueError, 'bit_depth'):
+            livearea.validate_livearea(bad)
+
+        # Missing template.xml target rejected.
+        bad = dict(blobs)
+        del bad['sce_sys/livearea/contents/startup.png']
+        with self.assertRaisesRegex(ValueError, 'missing file'):
+            livearea.validate_livearea(bad)
+
+        # Traversal / non-sce_sys / unexpected paths rejected.
+        for bad_path in ('../evil.png', '/sce_sys/icon0.png', 'eboot.bin', 'sce_sys/param.sfo',
+                         'sce_sys/livearea/contents/extra.png'):
+            bad = dict(blobs)
+            bad[bad_path] = blobs['sce_sys/icon0.png']
+            with self.subTest(bad_path=bad_path), self.assertRaises(ValueError):
+                livearea.validate_livearea(bad)
+
+    def test_collect_livearea_dir_layouts_and_refusals(self):
+        blobs = self._make_valid_livearea_blobs()
+
+        # Flat layout.
+        flat_dir = self.tmp / 'la-flat'
+        flat_dir.mkdir()
+        (flat_dir / 'icon0.png').write_bytes(blobs['sce_sys/icon0.png'])
+        (flat_dir / 'pic0.png').write_bytes(blobs['sce_sys/pic0.png'])
+        (flat_dir / 'bg0.png').write_bytes(blobs['sce_sys/livearea/contents/bg0.png'])
+        (flat_dir / 'startup.png').write_bytes(blobs['sce_sys/livearea/contents/startup.png'])
+        (flat_dir / 'template.xml').write_bytes(blobs['sce_sys/livearea/contents/template.xml'])
+        self.assertEqual(livearea.collect_livearea_dir(flat_dir), blobs)
+
+        # Structured sce_sys/... wrapper layout.
+        struct_dir = self.tmp / 'la-struct'
+        for rel, data in blobs.items():
+            dst = struct_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+        self.assertEqual(livearea.collect_livearea_dir(struct_dir), blobs)
+
+        # Structured sce_sys-rooted layout (icon0.png + livearea/contents/...).
+        rooted_dir = self.tmp / 'la-rooted'
+        for rel, data in blobs.items():
+            dst = rooted_dir / rel[len('sce_sys/'):]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+        self.assertEqual(livearea.collect_livearea_dir(rooted_dir), blobs)
+
+        # Unexpected file refused.
+        (flat_dir / 'README.txt').write_text('stray', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'unexpected'):
+            livearea.collect_livearea_dir(flat_dir)
+
+        # Symlink / Windows junction refused.
+        link_dir = self.tmp / 'la-link'
+        if sys.platform == 'win32':
+            r = subprocess.run(['cmd', '/c', 'mklink', '/J', str(link_dir), str(struct_dir)],
+                               capture_output=True, text=True, check=False)
+            if r.returncode == 0:
+                try:
+                    with self.assertRaisesRegex(ValueError, 'symlink|reparse'):
+                        livearea.collect_livearea_dir(link_dir)
+                finally:
+                    link_dir.rmdir()
+        else:
+            link_dir.symlink_to(struct_dir, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, 'symlink|reparse'):
+                livearea.collect_livearea_dir(link_dir)
+
+    def test_pack_vpk_livearea_and_export_web_base_roundtrip(self):
+        pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk()
+        # Add a stored entry + a stale LiveArea file to confirm preservation vs replacement.
+        with zipfile.ZipFile(vpk_path, 'a') as zf:
+            zi_stored = zipfile.ZipInfo('sce_sys/trophy/NPWR00001_00/TROPHY.TRP', date_time=(2025, 6, 1, 12, 0, 0))
+            zi_stored.compress_type = zipfile.ZIP_STORED
+            zf.writestr(zi_stored, b'TROPHYDATA', compress_type=zipfile.ZIP_STORED)
+            zf.writestr('sce_sys/livearea/contents/stale.png', b'STALE')
+
+        blobs = self._make_valid_livearea_blobs()
+        la_dir = self.tmp / 'la-inject'
+        la_dir.mkdir()
+        (la_dir / 'icon0.png').write_bytes(blobs['sce_sys/icon0.png'])
+        (la_dir / 'pic0.png').write_bytes(blobs['sce_sys/pic0.png'])
+        (la_dir / 'bg0.png').write_bytes(blobs['sce_sys/livearea/contents/bg0.png'])
+        (la_dir / 'startup.png').write_bytes(blobs['sce_sys/livearea/contents/startup.png'])
+        (la_dir / 'template.xml').write_bytes(blobs['sce_sys/livearea/contents/template.xml'])
+
+        digests = livearea.pack_vpk_livearea(vpk_path, la_dir)
+        self.assertEqual(digests, {k: _sha(v) for k, v in sorted(blobs.items())})
+
+        with zipfile.ZipFile(vpk_path, 'r') as zf:
+            names = set(zf.namelist())
+            self.assertNotIn('sce_sys/livearea/contents/stale.png', names)
+            self.assertEqual(zf.read('eboot.bin'), b'ELF-EBOOT')
+            self.assertEqual(zf.read('sce_sys/trophy/NPWR00001_00/TROPHY.TRP'), b'TROPHYDATA')
+            trp_info = zf.getinfo('sce_sys/trophy/NPWR00001_00/TROPHY.TRP')
+            self.assertEqual(trp_info.compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(trp_info.date_time, (2025, 6, 1, 12, 0, 0))
+            for rel, expected in blobs.items():
+                self.assertEqual(zf.read(rel), expected)
+                li = zf.getinfo(rel)
+                self.assertEqual(li.date_time, (1980, 1, 1, 0, 0, 0))
+                self.assertEqual(li.compress_type, zipfile.ZIP_DEFLATED)
+
+        # Update vpk/provenance.json (as build.py stage_vpk does right after pack_vpk_livearea) and confirm
+        # export_web_base verifies full provenance and emits ZERO LiveArea files into web/base/.
+        vpk_rec_path = vpk_path.parent / 'provenance.json'
+        vpk_rec = json.loads(vpk_rec_path.read_text(encoding='utf-8'))
+        vpk_rec['outputs']['radical_vita_game.vpk'] = _sha(vpk_path.read_bytes())
+        vpk_rec['vita_build']['livearea'] = digests
+        vpk_rec_path.write_text(json.dumps(vpk_rec), encoding='utf-8')
+
+        out_base = self.tmp / 'out-with-livearea' / 'base'
+        manifest = export_base.export_web_base(
+            pack_dir, vpk_path, 'Build 1', schemas_dir, ('6000.0.60f1',),
+            out_base, version='v-la', require_current_radical=False,
+        )
+        exported_paths = [entry['path'] for entry in manifest['files']]
+        self.assertIn('eboot.bin', exported_paths)
+        self.assertIn('param.sfo', exported_paths)
+        self.assertFalse(any('icon0' in p or 'pic0' in p or 'livearea' in p or p.endswith('.png') for p in exported_paths))
+        self.assertEqual(list(out_base.rglob('*.png')), [])
+        self.assertFalse((out_base / 'sce_sys').exists())
 
     def test_zip_stream_js_validation_and_limits(self):
         node = shutil.which('node')
