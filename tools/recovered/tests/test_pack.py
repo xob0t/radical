@@ -251,6 +251,55 @@ class PackLoad(unittest.TestCase):
             data["vita"]["gc_time_slice_ms"] = ms
             self.assertEqual(packs.load(self.write(data, f"vita-gc-{ms}"), self.env).vita.gc_time_slice_ms, ms)
 
+    def cg_folder(self, name, manifest, files=None):
+        d = self.write(FULL, name) / "cg"
+        d.mkdir(exist_ok=True)
+        (d / "cg-programs.txt").write_bytes(manifest.encode("utf-8"))
+        for n, data in (files if files is not None else {"a.vert.cg": b"\nvoid main() {}\n",
+                                                          "a.frag.cg": b"float4 main() : COLOR { return 1; }\r\n",
+                                                          "sub/b.frag.cg": b"float4 main() : COLOR { return 0; }\n"}).items():
+            (d / n).parent.mkdir(parents=True, exist_ok=True)
+            (d / n).write_bytes(data)
+        return d
+
+    def test_vita_cg_programs(self):
+        data = copy.deepcopy(FULL)
+        data["vita"] = {"title_id": "DEMO00001", "title": "Demo", "data": "ux0:radical-data/demo/Data",
+                        "platform": "WindowsPlayer", "cg_programs": "cg/cg-programs.txt"}
+        d = self.cg_folder("vita-cg", "# T\nradical-cg-programs 1\r\n"
+                           "program\tGame/A\t0\t-\ta.vert.cg\ta.frag.cg\n"
+                           "program\tGame/A\t1\tK1 K2\ta.vert.cg\tsub/b.frag.cg\n")
+        v = packs.load(self.write(data, "vita-cg"), self.env).vita
+        self.assertEqual(v.cg_programs, (d / "cg-programs.txt").resolve())
+        self.assertEqual([n for n, _ in v.cg_files], ["a.vert.cg", "a.frag.cg", "sub/b.frag.cg"])
+        self.assertIsNone(packs.load(self.write(FULL, "vita-cg-none"), self.env).vita)
+
+    def test_vita_cg_programs_refused(self):
+        h = "radical-cg-programs 1\n"
+        for manifest, text in (("", "has no 'radical-cg-programs 1' line"),
+                               ("radical-cg-programs 2\n", "expected 'radical-cg-programs 1'"),
+                               (h + "program\tX\t0\t-\ta.vert.cg\n", "expected program"),
+                               (h + "program\t\t0\t-\ta.vert.cg\ta.frag.cg\n", "bad shader name"),
+                               (h + "program\tX\t256\t-\ta.vert.cg\ta.frag.cg\n", "pass '256'"),
+                               (h + "program\tX\t01\t-\ta.vert.cg\ta.frag.cg\n", "pass '01'"),
+                               (h + "program\tX\t0\tA  B\ta.vert.cg\ta.frag.cg\n", "bad keyword list"),
+                               (h + "program\tX\t0\tA A\ta.vert.cg\ta.frag.cg\n", "bad keyword list"),
+                               (h + "program\tX\t0\t-\t../a.vert.cg\ta.frag.cg\n", "not a plain relative file name"),
+                               (h + "program\tX\t0\t-\tcg-programs.txt\ta.frag.cg\n", "not a plain relative"),
+                               (h + "program\tX\t0\t-\tmissing.cg\ta.frag.cg\n", "not a file inside"),
+                               (h + "program\tX\t0\t-\tempty.cg\ta.frag.cg\n", "is empty"),
+                               (h + "program\tX\t0\tB A\ta.vert.cg\ta.frag.cg\n"
+                                    "program\tX\t0\tA B\ta.vert.cg\ta.frag.cg\n", "a second program")):
+            with self.subTest(manifest=manifest):
+                self.cg_folder("p", manifest, {"a.vert.cg": b"void main() {}", "a.frag.cg": b"x",
+                                                         "empty.cg": b" \n"})
+                self.refused(lambda d: d.update(vita={"title_id": "DEMO00001", "title": "Demo",
+                                                      "data": "ux0:radical-data/demo/Data", "platform": "WindowsPlayer",
+                                                      "cg_programs": "cg/cg-programs.txt"}), text)
+        self.refused(lambda d: d.update(vita={"title_id": "DEMO00001", "title": "Demo",
+                                              "data": "ux0:radical-data/demo/Data", "platform": "WindowsPlayer",
+                                              "cg_programs": "nowhere/cg-programs.txt"}), "doesn't exist")
+
     def test_vita_refused(self):
         good = {"title_id": "DEMO00001", "title": "Demo", "data": "ux0:radical-data/demo/Data", "platform": "WindowsPlayer"}
         for key, bad, text in (("title_id", "demo00001", "title_id"), ("title_id", "DEMO0001", "title_id"),

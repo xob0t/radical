@@ -169,6 +169,87 @@ class VitaPackage(Chain):
         (pkg / "vpk" / "radical_vita_game.vpk").write_bytes(b"vpk")
         self.assertEqual(vita.package_files(pkg)[1], digest)
 
+    def test_cg_programs_are_packaged(self):
+        """The pack's Cg programs (docs/vita-shaders.md): the manifest as cg/cg-programs.txt and the files it names, in
+        the record, sent by vita.py, and named in radical-game.txt."""
+        pd = self.p.pack.dir
+        (pd / "shaders" / "sub").mkdir(parents=True)
+        (pd / "shaders" / "list.txt").write_text(
+            "radical-cg-programs 1\nprogram\tGame/A\t0\t-\ta.vert.cg\tsub/a.frag.cg\n", encoding="utf-8")
+        (pd / "shaders" / "a.vert.cg").write_bytes(b"void main() {}\n")
+        (pd / "shaders" / "sub" / "a.frag.cg").write_bytes(b"float4 main() : COLOR { return 1; }\n")
+        (pd / "shaders" / "unlisted.cg").write_bytes(b"not named by the manifest")
+        manifest = json.loads((pd / "game-pack.json").read_text(encoding="utf-8"))
+        manifest["vita"]["cg_programs"] = "shaders/list.txt"
+        (pd / "game-pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.p = build.Paths(self.a, packs.load(pd))
+        self.chain()
+        build.stage_package(self.p, self.a)
+        pkg = self.p.package
+        self.assertEqual((pkg / "cg" / "cg-programs.txt").read_bytes(), (pd / "shaders" / "list.txt").read_bytes())
+        self.assertEqual((pkg / "cg" / "sub" / "a.frag.cg").read_bytes(), b"float4 main() : COLOR { return 1; }\n")
+        self.assertFalse((pkg / "cg" / "unlisted.cg").exists())
+        cfg = (pkg / "radical-game.txt").read_text(encoding="utf-8")
+        self.assertIn("cg_programs app0:cg/cg-programs.txt\n", cfg)
+        info = json.loads((pkg / "build-info.json").read_text(encoding="utf-8"))
+        self.assertEqual(info["vita"]["cg_programs"], ["a.vert.cg", "cg-programs.txt", "sub/a.frag.cg"])
+        files, _ = vita.package_files(pkg)
+        self.assertEqual([n for _, n in files if n.startswith("cg/")],
+                         ["cg/a.vert.cg", "cg/cg-programs.txt", "cg/sub/a.frag.cg"])
+        (pkg / "cg" / "a.vert.cg").write_bytes(b"changed")
+        with self.assertRaisesRegex(vita.Failed, "not the file the package stage wrote"):
+            vita.package_files(pkg)
+
+    def test_cg_edit_refuses_the_package(self):
+        """A .cg file edited (or added to the manifest) after the package stage: the vpk stage's chain check refuses the
+        package, though the pack's digest (and the recovered IL) didn't change; the package stage again fixes it."""
+        pd = self.p.pack.dir
+        (pd / "cg").mkdir()
+        (pd / "cg" / "cg-programs.txt").write_text(
+            "radical-cg-programs 1\nprogram\tGame/A\t0\t-\ta.vert.cg\ta.frag.cg\n", encoding="utf-8")
+        (pd / "cg" / "a.vert.cg").write_bytes(b"void main() {}\n")
+        (pd / "cg" / "a.frag.cg").write_bytes(b"float4 main() : COLOR { return 1; }\n")
+        manifest = json.loads((pd / "game-pack.json").read_text(encoding="utf-8"))
+        manifest["vita"]["cg_programs"] = "cg/cg-programs.txt"
+        (pd / "game-pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.p = build.Paths(self.a, packs.load(pd))
+        self.chain()
+        build.stage_package(self.p, self.a)
+        rec = json.loads(build.record_file(self.p, "package")[0].read_text(encoding="utf-8"))
+        self.assertEqual(rec["cg_programs"], packs.cg_programs_digest(pd / "cg" / "cg-programs.txt"))
+        build.check_chain(self.p, self.a, "vpk")
+        digest = self.p.pack.digest
+        (pd / "cg" / "a.frag.cg").write_bytes(b"float4 main() : COLOR { return 0.5; }\n")
+        self.assertEqual(packs.load(pd).digest, digest)  # the recovered IL stays valid
+        with self.assertRaises(SystemExit) as e:
+            build.check_chain(self.p, self.a, "vpk")
+        self.assertIn("other Cg programs", str(e.exception))
+        build.stage_package(self.p, self.a)
+        build.check_chain(self.p, self.a, "vpk")
+        # A file added to the manifest.
+        (pd / "cg" / "b.frag.cg").write_bytes(b"float4 main() : COLOR { return 0; }\n")
+        with open(pd / "cg" / "cg-programs.txt", "a", encoding="utf-8") as f:
+            f.write("program\tGame/A\t0\tFOAM\ta.vert.cg\tb.frag.cg\n")
+        with self.assertRaises(SystemExit) as e:
+            build.check_chain(self.p, self.a, "vpk")
+        self.assertIn("other Cg programs", str(e.exception))
+
+    def test_cg_programs_added_to_the_pack_refuse_the_package(self):
+        """A package made with no Cg programs, then the pack names some: refused too."""
+        self.chain()
+        build.stage_package(self.p, self.a)
+        self.assertIsNone(json.loads(build.record_file(self.p, "package")[0].read_text(encoding="utf-8"))["cg_programs"])
+        build.check_chain(self.p, self.a, "vpk")
+        pd = self.p.pack.dir
+        (pd / "cg").mkdir()
+        (pd / "cg" / "cg-programs.txt").write_text(
+            "radical-cg-programs 1\nprogram\tGame/A\t0\t-\ta.vert.cg\ta.vert.cg\n", encoding="utf-8")
+        (pd / "cg" / "a.vert.cg").write_bytes(b"void main() {}\n")
+        self.p.pack.vita.cg_programs = (pd / "cg" / "cg-programs.txt").resolve()
+        with self.assertRaises(SystemExit) as e:
+            build.check_chain(self.p, self.a, "vpk")
+        self.assertIn("other Cg programs", str(e.exception))
+
     def test_unrecorded_file_refused(self):
         self.chain()
         build.stage_package(self.p, self.a)

@@ -185,6 +185,8 @@ def make_packaged_game_txt(game_pack, layout='app0', texture_pack_rel=None):
 
     `texture_pack_rel`, if given, must be a plain relative POSIX path inside the VPK (e.g.
     `"texture-pack-f8/manifest.bin"`), which becomes `texture_pack app0:/<texture_pack_rel>`.
+    A pack that names Cg programs (`vita.cg_programs`) gets `cg_programs app0:/cg/cg-programs.txt`: the VPK's own
+    copy, which the package stage put there (docs/vita-shaders.md).
     """
     if layout != 'app0':
         raise ExportError(f'unsupported packaged layout {layout!r} (expected "app0")')
@@ -214,6 +216,8 @@ def make_packaged_game_txt(game_pack, layout='app0', texture_pack_rel=None):
                 or '.' in texture_pack_rel.split('/')):
             raise ExportError(f'invalid texture_pack_rel {texture_pack_rel!r}')
         lines.append(f'texture_pack app0:/{texture_pack_rel}')
+    if getattr(v, 'cg_programs', None):
+        lines.append(f'cg_programs app0:/cg/{pack_mod.CG_MANIFEST}')
     lines.append('')
     return '\n'.join(lines).encode('utf-8')
 
@@ -316,6 +320,19 @@ def verify_vpk_provenance(vpk_path, game_pack, build_name, radical_root=REPO, re
     pkg_pack = pkg_rec.get('pack') or {}
     if pkg_pack.get('name') != game_pack.name or pkg_pack.get('digest') != game_pack.digest:
         raise ExportError(f'{pkg_rec_path}: pack mismatch with {game_pack.name!r}')
+    # The game's Cg programs aren't in the pack's digest: the package's fingerprint of them must be the pack's files'
+    # as they are now (pack.py cg_digest), and so must the VPK's cg/ (checked below).
+    want_cg = None
+    if game_pack.vita.cg_programs:
+        try:
+            want_cg = pack_mod.cg_programs_digest(game_pack.vita.cg_programs)
+        except pack_mod.PackError as exc:
+            raise ExportError(str(exc)) from None
+    if pkg_rec.get('cg_programs') != want_cg:
+        raise ExportError(
+            f'{pkg_rec_path}: made with other Cg programs than {game_pack.vita.cg_programs or "none"} '
+            '(a .cg file or the manifest changed since); run the package and vpk stages again'
+        )
 
     # Verify build-info.json recorded by the package stage
     bi_path = pkg_dir / 'build-info.json'
@@ -360,6 +377,13 @@ def verify_vpk_provenance(vpk_path, game_pack, build_name, radical_root=REPO, re
                     raise ExportError(f'{vpk}: missing required VPK member {req}')
             if aot_backend == 'dn2cpp' and any(n.startswith('il2cpp_data/') for n in names):
                 raise ExportError(f'{vpk}: dn2cpp VPK must not contain Unity il2cpp_data/ members')
+            if game_pack.vita.cg_programs and f'cg/{pack_mod.CG_MANIFEST}' not in names:
+                raise ExportError(f'{vpk}: the pack names Cg programs, but the VPK has no cg/{pack_mod.CG_MANIFEST}; '
+                                  'run the package and vpk stages again')
+            vpk_cg = [(n[len('cg/'):], zf.read(n)) for n in sorted(names) if n.startswith('cg/') and not n.endswith('/')]
+            if (pack_mod.cg_digest(vpk_cg) if vpk_cg else None) != want_cg:
+                raise ExportError(f"{vpk}: its cg/ is not the pack's Cg programs as they are now; run the package and "
+                                  'vpk stages again')
             sfo_tid = read_sfo_title_id(zf.read('sce_sys/param.sfo'))
     except zipfile.BadZipFile as exc:
         raise ExportError(f'{vpk}: not a valid VPK zip ({exc})') from None
@@ -394,6 +418,7 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
       eboot.bin
       param.sfo
       il2cpp_data/...
+      cg/... (the game's Cg programs, when the VPK has them)
       typetrees/<ver>.bin (for each ver in schema_versions)
       radical-game.txt (self-contained app0:/ config)
       version.txt
@@ -434,7 +459,7 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
             write_entry('eboot.bin', zf.read('eboot.bin'))
             write_entry('param.sfo', zf.read('sce_sys/param.sfo'))
             for info in sorted(zf.infolist(), key=lambda x: x.filename):
-                if info.is_dir() or not info.filename.startswith('il2cpp_data/'):
+                if info.is_dir() or not info.filename.startswith(('il2cpp_data/', 'cg/')):
                     continue
                 if '..' in info.filename.split('/') or not REL_PATH_RE.fullmatch(info.filename):
                     raise ExportError(f'{vpk_path}: unsafe member path {info.filename!r}')

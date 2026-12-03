@@ -1,9 +1,15 @@
 // Where a shader pass's device programs come from.
 //
-// On PC the game's own DXBC goes to the device. On the Vita there is no DXBC: each program is
-// a Cg port of the shader (render/vita_programs.cpp), compiled to GXP by the console's compiler
-// (gfx/gxm) and bound through the same reflection data the game ships, by name. A shader
-// without a port draws nothing on the Vita and says so once in the log.
+// On PC the game's own DXBC goes to the device. On the Vita there is no DXBC: each program is Cg, compiled to GXP by
+// the console's compiler (gfx/gxm) and bound through the same reflection data the game ships, by name. The Cg comes
+// from a registry (docs/vita-shaders.md) with two sources:
+//
+// - Radical's own programs for Unity's built-in shaders (render/builtin_cg.cpp): Sprites/Default, UI/Default, the
+//   TextMeshPro SDF shaders, the legacy particle shaders, Hidden/BlitCopy and Hidden/Internal-Colored;
+// - the game's programs, from its port: a manifest (cg-programs.txt) and the Cg files it names, loaded by the host
+//   before the game's shaders load (load_cg_programs). A game's program wins over a built-in one.
+//
+// A shader pass with no program draws nothing on the Vita and says so once in the log.
 #pragma once
 
 #include <memory>
@@ -24,33 +30,73 @@ struct ProgramKey {
 std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& key, const uint8_t* dxbc, size_t dxbc_size,
                                            const gfx::ProgramLayout& layout);
 
-// Vita: the Cg port of a shader pass, or null. Its source is compiled with each keyword of the
-// variant defined, and HAS_<name> defined for every constant the reflection data lists (so a
-// port can use a value only when the game's program has it). The table is built on every target,
-// so the PC can name the programs GXM runs (cg_program_digest).
-struct CgPort {
-    const char* shader;
-    int pass;
-    const char* vertex;
-    const char* fragment;
+// One Cg program pair for a shader pass. Its source is compiled with each keyword of the variant defined, and HAS_<name>
+// defined for every constant the reflection data lists (so a program can use a value only when the game's program has
+// it). It is for the variants of `shader`'s pass `pass` that have every keyword in `keywords` (none: every variant).
+// The registry is built on every target, so the PC can name the programs GXM runs (cg_program_digest).
+struct CgProgram {
+    std::string shader;
+    int pass = 0;
+    std::vector<std::string> keywords;
+    std::string vertex;    // Cg source of the vertex program
+    std::string fragment;  // and of the fragment program
+    bool game = false;     // from the game's port (load_cg_programs), not one of Radical's built-ins
 };
-const CgPort* find_cg_port(const std::string& shader, int pass);
-const std::vector<CgPort>& cg_ports();
 
-// The defines a variant's Cg port is compiled with: its keywords, then HAS_<name> for each
-// constant of the layout.
+// The program for a variant: of the game's programs for its shader and pass whose keywords the variant all has, the
+// one with the most keywords (the first listed of those); if the game has none, the same among the built-ins. Null if
+// neither has one.
+const CgProgram* find_cg_program(const std::string& shader, int pass, const std::vector<std::string>& keywords);
+inline const CgProgram* find_cg_program(const ProgramKey& key) { return find_cg_program(key.shader, key.pass, key.keywords); }
+// The one program a vertex and a fragment variant drawn together both run: the program for the keywords of both. Each
+// stage's variant can lack keywords the other has (Unity strips a keyword from the stage that doesn't use it), so
+// each stage's own program can be another, and two programs' stages needn't agree on what passes between them.
+const CgProgram* find_cg_pair_program(const std::string& shader, int pass, const std::vector<std::string>& vertex_keywords,
+                                      const std::vector<std::string>& fragment_keywords);
+// The program a pair runs, given each stage's own: theirs when both stages have the same keywords (so the same
+// program), else find_cg_pair_program's. Same own programs don't settle it: a vertex-only and a fragment-only keyword
+// can each fall back to the general program while a program for both exists.
+const CgProgram* pick_cg_pair_program(const CgProgram* vertex_own, const CgProgram* fragment_own,
+                                      const std::string& shader, int pass, const std::vector<std::string>& vertex_keywords,
+                                      const std::vector<std::string>& fragment_keywords);
+
+// Radical's programs for Unity's built-in shaders (render/builtin_cg.cpp).
+const std::vector<CgProgram>& builtin_cg_programs();
+// The game's programs, as the last load_cg_programs left them.
+const std::vector<CgProgram>& game_cg_programs();
+
+// Reads a game port's Cg programs: the manifest at `manifest` and the files it names, relative to its folder
+// (docs/vita-shaders.md, "The manifest"). All or nothing: on any error nothing changes and `error` says why. On
+// success they replace the game's programs. Call it before the game's shaders load: a program's digest and its GXP are
+// made when its shader loads.
+bool load_cg_programs(const std::string& manifest, std::string& error);
+// Parses a manifest's text. `read` gives a named file's bytes (false: it can't be read). Used by load_cg_programs and
+// by the tests.
+bool parse_cg_programs(const std::string& text, bool (*read)(void* ctx, const std::string& name, std::string& out),
+                       void* ctx, std::vector<CgProgram>& out, std::string& error);
+// Drops the game's programs (tests).
+void clear_game_cg_programs();
+
+// The defines a variant's Cg program is compiled with: its keywords, then HAS_<name> for each constant of the layout.
 std::vector<std::string> cg_defines(const ProgramKey& key, const gfx::ProgramLayout& layout);
 
-// The options SceShaccCg compiles every port with, as text (gfx/gxm/shader_compiler.cpp sets
-// exactly these and refuses to compile if its own text differs).
+// The options SceShaccCg compiles every program with, as text (gfx/gxm/shader_compiler.cpp sets exactly these and
+// refuses to compile if its own text differs).
 extern const char* const kCgCompileOptions;
 
-// The digest of the program GXM runs for a variant: SHA-256 of a schema tag, the stage and its
-// profile, the compile options, the port's source for the stage, the defines, and the binding
-// layout (every constant's name, slot, offset and size, every texture's name, slot and sampler
-// slot). It is what the console's compiler is given, so any change to the port, its defines or
-// the bindings the renderer fills changes it. A texture pack's pass declaration names it for GXM
-// (render/texture_pack_manifest.h). False if the shader pass has no port.
+// The digest of the program GXM runs for a variant: SHA-256 of a schema tag, the stage and its profile, the compile
+// options, the program's source for the stage, the defines, and the binding layout (every constant's name, slot, offset
+// and size, every texture's name, slot and sampler slot). It is what the console's compiler is given, so any change to
+// the program, its defines or the bindings the renderer fills changes it; where the program came from (built-in or the
+// game's) is not part of it. A texture pack's pass declaration names it for GXM (render/texture_pack_manifest.h). False
+// if the shader pass has no program.
 bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32]);
+// The same for a given program's stage `key.stage`, compiled with the defines of `key` and `layout`.
+void cg_program_digest(const CgProgram& program, const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32]);
+
+// Compiles a given program's stage `key.stage` for the device, with the defines of `key` and `layout` (the Vita; null
+// on a device that doesn't run Cg, or if it fails, which the log says).
+std::unique_ptr<gfx::Program> make_cg_program(gfx::Device* dev, const CgProgram& program, const ProgramKey& key,
+                                              const gfx::ProgramLayout& layout);
 
 }  // namespace radical::render

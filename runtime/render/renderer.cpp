@@ -379,6 +379,7 @@ struct PreparedPass {
     };
     const ProgramVariant* vs = nullptr;
     const ProgramVariant* ps = nullptr;
+    PairPrograms programs;  // the device programs the pair runs (render/shader.h)
     gfx::PipelineState state;
     std::vector<Constants> constants;
     std::vector<uint8_t> data;
@@ -387,6 +388,7 @@ struct PreparedPass {
 
     void clear() {
         vs = ps = nullptr;
+        programs = PairPrograms();
         constants.clear();
         data.clear();
         textures.clear();
@@ -462,7 +464,9 @@ bool prepare_pass(const ShaderData& sd, const ShaderPass& pass, const Props& pro
     if (pass.type != 0) return false;
     const ProgramVariant* vs = select_variant(sd, pass.vs, keywords);
     const ProgramVariant* ps = select_variant(sd, pass.ps, keywords);
-    if (!vs || !ps || !vs->program || !ps->program) return false;
+    if (!vs || !ps) return false;
+    out.programs = pair_programs(*vs, *ps);
+    if (!out.programs.vs || !out.programs.ps) return false;
     out.vs = vs;
     out.ps = ps;
     prepare_stage(gfx::Stage::Vertex, *vs, env, props, out);
@@ -486,8 +490,8 @@ void submit_pass(const PreparedPass& pp, gfx::DrawCall geometry) {
         for (const auto& s : pp.samplers)
             if (s.stage == stage) dev->set_sampler(stage, s.slot, s.sampler);
     }
-    geometry.vs = pp.vs->program.get();
-    geometry.ps = pp.ps->program.get();
+    geometry.vs = pp.programs.vs;
+    geometry.ps = pp.programs.ps;
     geometry.state = pp.state;
     dev->draw(geometry);
 }
@@ -593,7 +597,7 @@ bool programs_allow_cpu_transform(const ProgramVariant* vs, const ProgramVariant
     for (int32_t id : {b.world_to_object, b.matrix_mvp, b.matrix_mv, b.glstate_mvp, b.glstate_mv})
         ok = ok && !reads(vs, id) && !reads(ps, id);
     ok = ok && !reads(ps, b.object_to_world);
-    for (const gfx::ProgramInput& in : vs->program->inputs)
+    for (const gfx::ProgramInput& in : pair_programs(*vs, *ps).vs->inputs)
         if (in.semantic == gfx::Semantic::Normal || in.semantic == gfx::Semantic::Tangent) ok = false;
     cache.emplace(std::make_pair(vs, ps), ok);
     return ok;
@@ -1009,14 +1013,15 @@ const texture_pack::ManifestPass* declaration_for(const ProgramVariant* vs, cons
     if (it != cache.end()) return it->second;
     const texture_pack::ManifestPass* decl = texture_pack::declared_pass(vs->sha256, ps->sha256);
     if (!decl || !kDeviceRunsCg) return cache.emplace(key, decl).first->second;
-    if (vs->has_cg && ps->has_cg && std::memcmp(decl->gxm_vs_sha256, vs->cg_sha256, 32) == 0 &&
-        std::memcmp(decl->gxm_ps_sha256, ps->cg_sha256, 32) == 0)
+    const PairPrograms pair = pair_programs(*vs, *ps);
+    if (pair.vs_cg && pair.ps_cg && std::memcmp(decl->gxm_vs_sha256, pair.vs_cg, 32) == 0 &&
+        std::memcmp(decl->gxm_ps_sha256, pair.ps_cg, 32) == 0)
         return cache.emplace(key, decl).first->second;
     static std::map<std::pair<const void*, const void*>, bool> warned;
     if (warned.emplace(std::make_pair(vs, ps), true).second)
         RWARN("texture-pack", "a pass declared by its programs' SHA-256 runs Cg programs %s / %s here, not the ones declared "
-              "(%s / %s): its draws decode their source", vs->has_cg ? hex(vs->cg_sha256, 8).c_str() : "(no port)",
-              ps->has_cg ? hex(ps->cg_sha256, 8).c_str() : "(no port)", hex(decl->gxm_vs_sha256, 8).c_str(),
+              "(%s / %s): its draws decode their source", pair.vs_cg ? hex(pair.vs_cg, 8).c_str() : "(no port)",
+              pair.ps_cg ? hex(pair.ps_cg, 8).c_str() : "(no port)", hex(decl->gxm_vs_sha256, 8).c_str(),
               hex(decl->gxm_ps_sha256, 8).c_str());
     return cache.emplace(key, nullptr).first->second;
 }
@@ -1026,7 +1031,9 @@ bool drawable(const ShaderPass& pass, const ShaderData& sd, const std::vector<st
     if (pass.type != 0) return false;
     vs = select_variant(sd, pass.vs, kw);
     ps = select_variant(sd, pass.ps, kw);
-    return vs && ps && vs->program && ps->program;
+    if (!vs || !ps) return false;
+    const PairPrograms pair = pair_programs(*vs, *ps);
+    return pair.vs && pair.ps;
 }
 
 // Whether a kZeroIndependent declaration holds for this draw: a program of the pass reads the
@@ -1453,7 +1460,7 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
             release_item(it);
             continue;
         }
-        if (!programs_allow_batching(cand.vs->program.get(), cand.ps->program.get())) {
+        if (!programs_allow_batching(cand.programs.vs, cand.programs.ps)) {
             flush_batch(batch);
             draw_item(it);
             release_item(it);

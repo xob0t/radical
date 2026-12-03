@@ -18,8 +18,8 @@ Status (2026-11-30):
 | `runtime/gfx/gxm/device_gxm.cpp` | The sceGxm backend of `gfx::Device` |
 | `runtime/gfx/gxm/shader_compiler.cpp` | Cg to GXP at run time through SceShaccCg, with a cache |
 | `runtime/gfx/gxm/gxm.h` | What the backend adds: memory figures, GPU-wait time, RGBA4444 packing, the compiler |
-| `runtime/render/program_source.{h,cpp}` | Where a pass's device programs come from: the game's DXBC on PC, a Cg port on the Vita |
-| `runtime/render/vita_programs.cpp` | The Cg ports: T2D's three shaders, Hidden/BlitCopy and Hidden/Internal-Colored |
+| `runtime/render/program_source.{h,cpp}` | Where a pass's device programs come from: the game's DXBC on PC, a Cg program on the Vita, from the registry ([vita-shaders.md](vita-shaders.md)) |
+| `runtime/render/builtin_cg.cpp` | Radical's Cg programs for Unity's built-in shaders; a game's own come from its port |
 | `runtime/audio/output_vita.cpp` | sceAudioOut output, clamped to 16 bits. On an output error it reopens the port, and if that fails it mixes on the wall clock, so dspTime never stops |
 | `runtime/input/input_vita.cpp` | sceCtrl and sceTouch in Unity's PSP2 layout |
 | `runtime/scripting/stubs_arm.{S,cpp}` | ARM icall thunks that carry the icall's index ([vita-game.md](vita-game.md)), and a no-op icall trace (`trace.cpp` reads Win64 registers, so it is PC-only) |
@@ -30,7 +30,7 @@ Status (2026-11-30):
 ## Repeat it
 
 ```
-bash tools/vita-engine/build.sh             # VPK, ELF and map in work/vita-engine/out
+bash tools/vita-engine/build.sh --cg <t2d-radical>/recovered/cg   # VPK (with T2D's Cg programs as app0:cg/), ELF and map in work/vita-engine/out
 bash tools/vita-engine/emu.sh --data t2d    # results in work/vita-engine/emu/<run>/ (log.txt, PNGs, vita3k.log, shots)
 bash tools/vita-engine/emu.sh --keep-cache  # the same, reading GXP from the previous run's cache
 ```
@@ -126,9 +126,9 @@ The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$
 
 ## Shaders: the route and what it needs from the user
 
-The game ships only D3D11 DXBC, so every Vita program is a Cg port.
-- `runtime/render/vita_programs.cpp` holds them.
-- T2D's three shaders follow the T2D Vita port's hand-written Cg (MIT, credited in `THIRD_PARTY_NOTICES`). They are rewritten as standalone Cg, with uniform names from the game's reflection data.
+The game ships only D3D11 DXBC, so every Vita program is Cg. Where it comes from is in [vita-shaders.md](vita-shaders.md).
+- Radical's built-in programs (`runtime/render/builtin_cg.cpp`) cover Unity's built-in shaders. A game's own shaders come from its port, through the game pack's `vita.cg_programs`.
+- T2D's three shaders follow the T2D Vita port's hand-written Cg (MIT). They are standalone Cg, with uniform names from the game's reflection data. They now live in T2D's port (xob0t/t2d-radical, `recovered/cg`), and the probe VPK gets them from `tools/vita-engine/build.sh --cg <that folder>`.
 - Matrices are declared as four `float4` columns, which is how the constant buffer's column_major registers hold them. The object transform is written in the FXC form the batcher's DXBC check proves: `c0*x + c1*y + c2*z + c3`.
 - Each port is compiled with the variant's keywords defined, plus `HAS_<name>` for every constant the game's program has. Hidden/BlitCopy, for example, multiplies by `_Color` only when the game's BlitCopy has it, which Unity 6000.0.60f1's does.
 - The DXBC still decides batching: `canonical_object_transform` reads the game's program, and the port computes the same thing. A shader without a port draws nothing and logs one warning.

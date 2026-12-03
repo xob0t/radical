@@ -264,6 +264,15 @@ int main(int argc, char** argv) {
     CHECK(exc == nullptr && cnt_box != nullptr, "ICollection<long> dispatch on inherited List<long> succeeded");
     CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(cnt_box)) == 1, "ICollection<long>.Count == 1");
 
+    // 8b. Globalization: ToTitleCase (.NET's word walk) and DefaultThreadCurrentCulture.
+    const MethodInfo* glob_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "GlobalizationProbe", 0);
+    CHECK(glob_m != nullptr, "found GlobalizationProbe");
+    il2cpp::il2cpp_runtime_invoke(glob_m, inst, nullptr, &exc);
+    CHECK(exc == nullptr, "GlobalizationProbe threw no exception");
+    CHECK(g_last_report == "Hello World|O'neill|USA Today|Hello World|Rock'n'roll|123Abc DEF|A-B C_D|Don't STOP|"
+          "<D801><DC00>|A<D801><DC28>b|Hello<D83D><DE00>World|<D840><DC00>hello|nre|nre|nre|null|[]|de-DE|null",
+          ("GlobalizationProbe matches .NET: " + g_last_report).c_str());
+
     // 9. Static fields and [ThreadStatic] fields via il2cpp_field_static_get_value.
     FieldInfo* seed_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticSeed");
     FieldInfo* tag_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticTag");

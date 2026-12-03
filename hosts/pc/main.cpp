@@ -3,7 +3,8 @@
 //   radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]
 //           [--schemas <dir>] [--hand-scene] [--probe <names>]
 //           [--game-assembly <dll> [--il2cpp-data <dir>]] [--plugins <dir>]
-//           [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]] [-- ...]
+//           [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]] [--cg-programs <manifest>]
+//           [-- ...]
 //
 // --game-assembly runs that GameAssembly.dll instead of the game's own (<game>/GameAssembly.dll). For
 // IL2CPP builds it pairs with --il2cpp-data (Metadata/global-metadata.dat, Resources/) instead of
@@ -26,6 +27,11 @@
 // is the CPU memory, in MiB, the pack's worker may hold for pages it reads ahead (default 32; 0: no loading ahead;
 // render/texture_pack.h).
 //
+// --cg-programs loads a game port's Cg programs (runtime/render/program_source.h, docs/vita-shaders.md): the manifest
+// (cg-programs.txt) and the files it names. The PC draws with the game's DXBC either way; the programs give the digests
+// of what GXM would run (--probe programs, a texture pack's pass declarations). RADICAL_CG_PROGRAMS sets the same when
+// the option isn't given. A manifest that doesn't load stops the run (exit 2).
+//
 // Store APIs: Radical is store-agnostic and does not check or assume Steam or any other store.
 // When running an un-stubbed Steam binary on PC directly, --steam-appid <id> (non-zero uint32)
 // writes steam_appid.txt into <work>/run so the game's steam_api64.dll finds it without
@@ -35,6 +41,7 @@
 // (e.g. a Steam launch option "<path>/radical.exe" --game "<game dir>" -- %command%).
 //
 // Relative paths in --game, --work, --schemas, --dump-icalls, --game-assembly, --il2cpp-data, --plugins, --texture-pack,
+// --cg-programs (and RADICAL_CG_PROGRAMS),
 // RADICAL_ICALL_TRACE, RADICAL_INPUT_SCRIPT,
 // RADICAL_RENDER_PROBE_DIR, RADICAL_AUDIO=wav:<path> and RADICAL_TEST_CALLS are resolved against the directory
 // radical was launched from, before it changes directory.
@@ -73,6 +80,7 @@
 #include "core/profile.h"
 #include "core/sha256.h"
 #include "player/player.h"
+#include "render/program_source.h"
 #include "render/texture_budget.h"
 #include "render/texture_pack.h"
 #include "player/report.h"
@@ -544,7 +552,8 @@ void usage() {
                  "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,audio,settings,prefs,fields,input,testcalls]\n"
                  "               [--game-assembly <dll> [--il2cpp-data <dir>]] [--plugins <dir>]\n"
                  "               [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]]\n"
-                 "  --frames N          stop after N frames; default 0: run until the game quits or the window is closed\n"
+                 "               [--cg-programs <manifest>]\n"
+                 "  --frames N         stop after N frames; default 0: run until the game quits or the window is closed\n"
                  "  --steam-appid <id>  optional: write steam_appid.txt (1..4294967295) in <work>/run for un-stubbed\n"
                  "                      Steam binaries; when omitted, any existing steam_appid.txt is removed\n"
                  "exit codes: 0 normal end; 1 runtime error (no game data or scene, a failed probe, suspended with\n"
@@ -555,7 +564,7 @@ void usage() {
 
 int wmain(int argc, wchar_t** argv) {
     std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir,
-        pack_manifest;
+        pack_manifest, cg_manifest;
     uint32_t steam_appid = 0;
     int64_t pack_budget_mib = -1;  // -1: none given (no cap)
     int frames = 0;  // no limit
@@ -580,6 +589,7 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         else if (a == L"--texture-pack" && i + 1 < argc) pack_manifest = argv[++i];
+        else if (a == L"--cg-programs" && i + 1 < argc) cg_manifest = argv[++i];
         else if (a == L"--texture-budget" && i + 1 < argc) {
             if (!parse_mib(argv[++i], pack_budget_mib)) {
                 std::fprintf(stderr, "--texture-budget takes a size in MiB\n");
@@ -622,6 +632,9 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "no texture pack manifest %s\n", narrow(pack_manifest).c_str());
         return 2;
     }
+    if (cg_manifest.empty())
+        if (const wchar_t* e = _wgetenv(L"RADICAL_CG_PROGRAMS")) cg_manifest = e;
+    if (!cg_manifest.empty() && !resolve("--cg-programs", cg_manifest)) return 2;
     int64_t preload_mib = -1;
     if (const wchar_t* e = _wgetenv(L"RADICAL_TEXTURE_PRELOAD"); e && *e)
         if (!parse_mib(e, preload_mib)) {
@@ -704,6 +717,16 @@ int wmain(int argc, wchar_t** argv) {
             std::fprintf(stderr, "cannot remove stale %s: error %lu\n", narrow(appid_path).c_str(), err);
             log_close();
             return 1;
+        }
+    }
+    if (!cg_manifest.empty()) {
+        // Before anything loads a shader: a pass's Cg digest is made when its shader loads.
+        std::string why;
+        if (!render::load_cg_programs(narrow(cg_manifest), why)) {
+            RERROR("host", "--cg-programs: %s", why.c_str());
+            std::fprintf(stderr, "--cg-programs: %s\n", why.c_str());
+            log_close();
+            return 2;
         }
     }
     if (!pack_manifest.empty()) {

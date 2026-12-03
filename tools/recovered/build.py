@@ -71,6 +71,7 @@ folder holding a no-op doskey.cmd; and NoDefaultCurrentDirectoryInExePath is dro
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.util
 import json
@@ -877,6 +878,17 @@ def check_chain(p, a, stage):
                                     for asm in p.pack.assemblies if asm.name in want}
                         if rec.get("replacement_references") != cur_refs:
                             raise Refused("repair: built with other replacement references; run from repair on")
+                if s == "package" and p.vita and p.pack.vita:
+                    # The game's Cg programs aren't in the pack's digest, so a package made before a .cg file changed
+                    # would pass every check above: its record's fingerprint must be the pack's files' as they are now.
+                    try:
+                        want_cg = (packs.cg_programs_digest(p.pack.vita.cg_programs)
+                                   if p.pack.vita.cg_programs else None)
+                    except packs.PackError as e:
+                        raise Refused(f"package: {e}")
+                    if rec.get("cg_programs") != want_cg:
+                        raise Refused(f"package: made with other Cg programs than {p.pack.vita.cg_programs or 'none'} "
+                                      "(a file the manifest names, or the manifest, changed since); run from package on")
                 if s == "il2cpp" and p.dn2cpp_backend:
                     want_pl = []
                     for pl in getattr(a, "preserve_list", None) or ():
@@ -1518,6 +1530,8 @@ def dn2cpp_build_pc(p, a, after):
         "-fno-strict-overflow", "-fwrapv", "-ffp-contract=off", "-fno-strict-aliasing",
         "-DDN2CPP_USE_BOEHM_GC", "-DGC_NOT_DLL", "-DGC_THREADS",
         "-DRADICAL_DN2CPP_BUILD_DLL", "-DRADICAL_DN2CPP_WRAP_PINVOKE",
+        # generated.cpp can exceed COFF's 32k-section limit ("file too big").
+        "-Wa,-mbig-obj",
     ]
     gen_srcs = sorted(cpp_dir.glob("generated*.cpp"))
     srcs = [
@@ -1525,14 +1539,29 @@ def dn2cpp_build_pc(p, a, after):
         REPO / "runtime" / "dn2cpp" / "dn2cpp_nrbf.cpp",
         *gen_srcs,
     ]
-    objs = []
-    for src in srcs:
-        obj = obj_dir / (src.stem + ".o")
+    objs = [obj_dir / (src.stem + ".o") for src in srcs]
+
+    def compile_one(src, obj):
         run([cxx_exe, *common_flags, *inc_flags, "-c", src, "-o", obj],
             out=p.arch_dir / f"dn2cpp-cc-{src.stem}.log")
-        objs.append(obj)
+
+    # A large game splits into hundreds of TUs; compiling them one at a time
+    # takes hours. Half the cores keeps the user's PC responsive.
+    jobs = max(1, (os.cpu_count() or 2) // 2)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+    try:
+        futures = [pool.submit(compile_one, s, o) for s, o in zip(srcs, objs)]
+        # Completion order, so the first failure stops the queue at once.
+        for f in concurrent.futures.as_completed(futures):
+            f.result()
+    finally:
+        pool.shutdown(cancel_futures=True)
 
     dll_out = build_dir / "GameAssembly.dll"
+    # Hundreds of object paths overflow Windows' 32 KiB command line; gcc reads
+    # them from a response file instead (forward slashes: `\` escapes there).
+    objs_rsp = p.arch_dir / "dn2cpp-link-objs.rsp"
+    objs_rsp.write_text("".join(f'"{Path(o).as_posix()}"\n' for o in objs), encoding="utf-8")
     run([
         cxx_exe, "-shared", "-static-libgcc", "-static-libstdc++",
         "-Wl,--wrap=_Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFxS2_P12Dn2CppStringS0_iiE",
@@ -1540,7 +1569,7 @@ def dn2cpp_build_pc(p, a, after):
         "-Wl,--wrap=_Z31dn2cpp_native_library_load_namePKciii",
         "-Wl,--wrap=_Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii",
         "-o", dll_out,
-        *objs,
+        f"@{objs_rsp}",
         rt_build / "libdn2cpp_runtime.a",
         rt_build / "libdn2cpp_gc.a",
         "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic",
@@ -1634,7 +1663,8 @@ def vita_config(p):
             f"title_id {v.title_id}\ntitle {v.title}\n"
             + (f"short_title {v.short_title}\n" if v.short_title else "")
             + f"data {v.data}\nplatform {v.platform}\n"
-            + (f"texture_pack {v.texture_pack}\n" if v.texture_pack else ""))
+            + (f"texture_pack {v.texture_pack}\n" if v.texture_pack else "")
+            + (f"cg_programs app0:cg/{packs.CG_MANIFEST}\n" if v.cg_programs else ""))
 
 
 def stage_package_vita(p, a, after):
@@ -1669,6 +1699,23 @@ def stage_package_vita(p, a, after):
     elif "il2cpp_data/Metadata/global-metadata.dat" not in copied:
         shutil.rmtree(dst)
         sys.exit("package: the il2cpp record lists no Data/Metadata/global-metadata.dat")
+    # The game's Cg programs (docs/vita-shaders.md): the manifest as cg/cg-programs.txt and the files it names beside
+    # it, which the VPK carries as app0:cg/. Read once each: what is recorded is what was written, and the record's
+    # fingerprint of them (packs.cg_digest) is what the vpk stage and the web exporter hold the pack's files to.
+    cg_entries = []
+    if p.pack.vita.cg_programs:
+        try:
+            cg_files = packs.cg_program_files(p.pack.vita.cg_programs)
+        except packs.PackError as e:
+            shutil.rmtree(dst)
+            sys.exit(f"package: {e}")
+        for name, src in [(packs.CG_MANIFEST, p.pack.vita.cg_programs)] + cg_files:
+            local = f"cg/{name}"
+            data = Path(src).read_bytes()
+            (dst / local).parent.mkdir(parents=True, exist_ok=True)
+            (dst / local).write_bytes(data)
+            copied[local] = hashlib.sha256(data).hexdigest()
+            cg_entries.append((name, data))
     with open(dst / "radical-game.txt", "w", encoding="utf-8", newline="\n") as f:
         f.write(vita_config(p))
     cpp_digest = hashlib.sha256("".join(f"{k}\0{v}\n" for k, v in sorted(copied.items()) if k.startswith("cpp/"))
@@ -1676,6 +1723,8 @@ def stage_package_vita(p, a, after):
     recover = json.loads(record_file(p, "recover")[0].read_text(encoding="utf-8"))
     vita_info = {"title_id": p.pack.vita.title_id, "title": p.pack.vita.title, "data": p.pack.vita.data,
                  "platform": p.pack.vita.platform, "texture_pack": p.pack.vita.texture_pack}
+    if p.pack.vita.cg_programs:
+        vita_info["cg_programs"] = sorted(k[len("cg/"):] for k in copied if k.startswith("cg/"))
     if p.pack.vita.short_title:
         vita_info["short_title"] = p.pack.vita.short_title
     info = {
@@ -1699,7 +1748,8 @@ def stage_package_vita(p, a, after):
         manifest_text = f"cpp {cpp_digest}\nglobal-metadata.dat {info['global-metadata.dat']}\n"
     (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     (dst / "radical-manifest.txt").write_text(manifest_text, encoding="utf-8")
-    write_record(p, a, "package", after, sorted(copied) + ["radical-game.txt", "build-info.json", "radical-manifest.txt"])
+    write_record(p, a, "package", after, sorted(copied) + ["radical-game.txt", "build-info.json", "radical-manifest.txt"],
+                 extra={"cg_programs": packs.cg_digest(cg_entries) if cg_entries else None})
     log(f"package: {dst}")
 
 
