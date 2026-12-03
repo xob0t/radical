@@ -728,8 +728,8 @@ uniform float3 _WorldSpaceCameraPos;
 // the object units one screen pixel covers (clip_pixel_size, through _ScaleX/Y), times _GradientScale texels per unit
 // and the sharpness. Under a perspective projection it drops toward (1 - _PerspectiveFilter) of that as the text
 // turns edge-on to the camera, so the edges of slanted text soften instead of aliasing.
-float pixels_per_unit(float4 clip, float3 vert, float3 normal, float glyph_scale) {
-    float2 pixel = clip_pixel_size(clip) / float2(_ScaleX, _ScaleY);
+float pixels_per_unit(float4 clip_pos, float3 vert, float3 normal, float glyph_scale) {
+    float2 pixel = clip_pixel_size(clip_pos) / float2(_ScaleX, _ScaleY);
     float ppu = abs(glyph_scale) * _GradientScale * (1.0 + _Sharpness) / length(pixel);
 #if defined(HAS_glstate_matrix_projection) && defined(HAS_unity_WorldToObject) && defined(HAS__WorldSpaceCameraPos)
     if (glstate_matrix_projection[3].w == 0.0) {
@@ -762,8 +762,8 @@ void main(float3 position : POSITION, float3 normal : NORMAL, float4 color : COL
 #endif
           ) {
     float3 vert = float3(position.xy + float2(_VertexOffsetX, _VertexOffsetY), position.z);
-    float4 clip = object_to_clip(vert);
-    o_position = clip;
+    float4 clip_pos = object_to_clip(vert);
+    o_position = clip_pos;
     o_color = color;
     // The underlay samples the atlas where the glyph would be without the offset: against it, by the offset in
     // distance units (_GradientScale texels each) over the atlas's size in texels.
@@ -773,13 +773,13 @@ void main(float3 position : POSITION, float3 normal : NORMAL, float4 color : COL
 #ifdef RADICAL_TMP_SSD
     o_sdf = float2(0.0, face_dilation(texcoord0.w));
 #else
-    o_sdf = float2(pixels_per_unit(clip, vert, normal, texcoord0.w), face_dilation(texcoord0.w));
+    o_sdf = float2(pixels_per_unit(clip_pos, vert, normal, texcoord0.w), face_dilation(texcoord0.w));
 #endif
     // The clip rect, as UI/Default's: the offset from the rect's centre (times two), and how sharply coverage falls
     // off past the edge, one pixel plus the material's softness (TMP's own and the RectMask2D's added).
     float4 rect = clamp(_ClipRect, -2e10, 2e10);
     float2 softness = float2(_UIMaskSoftnessX + _MaskSoftnessX, _UIMaskSoftnessY + _MaskSoftnessY);
-    o_mask = float4(vert.xy * 2.0 - rect.xy - rect.zw, 0.25 / (0.25 * softness + abs(clip_pixel_size(clip))));
+    o_mask = float4(vert.xy * 2.0 - rect.xy - rect.zw, 0.25 / (0.25 * softness + abs(clip_pixel_size(clip_pos))));
 #ifdef RADICAL_TMP_TEXTURED
     o_textures = float4(texcoord1 * _FaceTex_ST.xy + _FaceTex_ST.zw, texcoord1 * _OutlineTex_ST.xy + _OutlineTex_ST.zw);
 #endif
