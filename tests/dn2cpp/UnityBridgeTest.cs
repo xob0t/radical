@@ -31,6 +31,36 @@ namespace UnityEngine
     }
 }
 
+namespace RadicalBridgeTestA
+{
+    [Serializable]
+    public class DupBase
+    {
+        private string _secret;
+        protected int protVal;
+        internal int intVal;
+
+        public void SetA(string s, int p, int i) { _secret = s; protVal = p; intVal = i; }
+        public string GetASecret() { return _secret; }
+        public int GetAProt() { return protVal; }
+        public int GetAInt() { return intVal; }
+    }
+}
+
+namespace RadicalBridgeTestB
+{
+    [Serializable]
+    public class DupBase : RadicalBridgeTestA.DupBase
+    {
+        private string _secret;
+        protected int protValB;
+
+        public void SetB(string s, int p) { _secret = s; protValB = p; }
+        public string GetBSecret() { return _secret; }
+        public int GetBProt() { return protValB; }
+    }
+}
+
 namespace RadicalBridgeTest
 {
     public enum DamageKind : int
@@ -89,6 +119,12 @@ namespace RadicalBridgeTest
     {
         public new string shadowed;
         public int derivedVal;
+    }
+
+    [Serializable]
+    public class CollidingLeaf : RadicalBridgeTestB.DupBase
+    {
+        public int leafVal;
     }
 
     [Serializable]
@@ -160,8 +196,17 @@ namespace RadicalBridgeTest
         public GraphNode sharedA;
         public GraphNode sharedB;
 
-        // Inherited fields (including private base + shadowed)
+        // Inherited fields (including private base + shadowed + colliding ancestor names)
         public DerivedSaveRecord derived;
+        public CollidingLeaf colliding;
+
+        // Nullable<T> fields (null and populated, primitive, enum, and struct)
+        public int? nullInt;
+        public int? popInt;
+        public DamageKind? nullEnum;
+        public DamageKind? popEnum;
+        public PointStruct? nullStruct;
+        public PointStruct? popStruct;
 
         // 1D, jagged, and 2D arrays
         public int[] arrInt;
@@ -297,6 +342,10 @@ namespace RadicalBridgeTest
             ((BaseSaveRecord)derived).shadowed = "base-shadow";
             derived.SetBaseSecret(333);
 
+            var colliding = new CollidingLeaf { leafVal = 909 };
+            colliding.SetA("secret-A", 11, 22);
+            colliding.SetB("secret-B", 33);
+
             var payload = new FullSavePayload
             {
                 fBoolT = true,
@@ -333,6 +382,14 @@ namespace RadicalBridgeTest
                 sharedA = sharedNode,
                 sharedB = sharedNode,
                 derived = derived,
+                colliding = colliding,
+
+                nullInt = null,
+                popInt = 4242,
+                nullEnum = null,
+                popEnum = DamageKind.Plasma,
+                nullStruct = null,
+                popStruct = new PointStruct { x = 55, y = 6.25f, tag = "nullable-pt", flag = SmallFlag.On },
 
                 arrInt = new int[] { 10, -20, 30, 40 },
                 arrBool = new bool[] { true, false, true },
@@ -637,6 +694,47 @@ namespace RadicalBridgeTest
             catch (SerializationException) { caughtBadInlineRef = true; }
             if (!caughtBadInlineRef) return 411;
 
+            bool caughtDupId = false;
+            try
+            {
+                // Nested class record reusing parent's object/metadata ID (1) must throw SerializationException.
+                using (var ms = new MemoryStream())
+                using (var bw = new BinaryWriter(ms, Encoding.UTF8))
+                {
+                    bw.Write((byte)0); bw.Write(1); bw.Write(-1); bw.Write(1); bw.Write(0);
+                    bw.Write((byte)12); bw.Write(2); bw.Write("UnityBridgeTest");
+                    bw.Write((byte)5); bw.Write(1); bw.Write("RadicalBridgeTest.FullSavePayload");
+                    bw.Write(2); bw.Write("nested"); bw.Write("fInt");
+                    bw.Write((byte)4); bw.Write((byte)0);
+                    bw.Write("RadicalBridgeTest.FullSavePayload+NestedEntry"); bw.Write(2);
+                    bw.Write((byte)8);
+                    bw.Write(2);
+                    // Nested record illegally reuses oid=1 while parent oid=1 is still being read!
+                    bw.Write((byte)5); bw.Write(1); bw.Write("RadicalBridgeTest.FullSavePayload+NestedEntry");
+                    bw.Write(1); bw.Write("count");
+                    bw.Write((byte)0); bw.Write((byte)8);
+                    bw.Write(2);
+                    bw.Write(7);
+                    bw.Write(99);
+                    bw.Write((byte)11);
+                    bw.Flush();
+                    ms.Position = 0;
+                    bf.Deserialize(ms);
+                }
+            }
+            catch (SerializationException) { caughtDupId = true; }
+            if (!caughtDupId) return 412;
+
+            // Verify colliding ancestor hierarchy & Nullable<T> on local round-trip too.
+            if (loaded.colliding == null || loaded.colliding.leafVal != 909 ||
+                loaded.colliding.GetASecret() != "secret-A" || loaded.colliding.GetAProt() != 11 || loaded.colliding.GetAInt() != 22 ||
+                loaded.colliding.GetBSecret() != "secret-B" || loaded.colliding.GetBProt() != 33) return 413;
+            if (loaded.nullInt.HasValue || !loaded.popInt.HasValue || loaded.popInt.Value != 4242) return 414;
+            if (loaded.nullEnum.HasValue || !loaded.popEnum.HasValue || loaded.popEnum.Value != DamageKind.Plasma) return 415;
+            if (loaded.nullStruct.HasValue || !loaded.popStruct.HasValue ||
+                loaded.popStruct.Value.x != 55 || loaded.popStruct.Value.y != 6.25f ||
+                loaded.popStruct.Value.tag != "nullable-pt" || loaded.popStruct.Value.flag != SmallFlag.On) return 416;
+
             return 0;
         }
 
@@ -662,6 +760,14 @@ namespace RadicalBridgeTest
             if (loaded.sharedA == null || !object.ReferenceEquals(loaded.sharedA, loaded.sharedB)) return 512;
             if (loaded.derived == null || loaded.derived.basePublic != 111 || loaded.derived.derivedVal != 222 || loaded.derived.GetBaseSecret() != 333) return 513;
             if (loaded.derived.shadowed != "derived-shadow" || ((BaseSaveRecord)loaded.derived).shadowed != "base-shadow") return 521;
+            if (loaded.colliding == null || loaded.colliding.leafVal != 909 ||
+                loaded.colliding.GetASecret() != "secret-A" || loaded.colliding.GetAProt() != 11 || loaded.colliding.GetAInt() != 22 ||
+                loaded.colliding.GetBSecret() != "secret-B" || loaded.colliding.GetBProt() != 33) return 522;
+            if (loaded.nullInt.HasValue || !loaded.popInt.HasValue || loaded.popInt.Value != 4242) return 523;
+            if (loaded.nullEnum.HasValue || !loaded.popEnum.HasValue || loaded.popEnum.Value != DamageKind.Plasma) return 524;
+            if (loaded.nullStruct.HasValue || !loaded.popStruct.HasValue ||
+                loaded.popStruct.Value.x != 55 || loaded.popStruct.Value.y != 6.25f ||
+                loaded.popStruct.Value.tag != "nullable-pt" || loaded.popStruct.Value.flag != SmallFlag.On) return 525;
             if (loaded.arrInt == null || loaded.arrInt.Length != 4 || loaded.arrInt[1] != -20) return 514;
             if (loaded.arrStr == null || loaded.arrStr.Length != 6 || loaded.arrStr[4] != "b") return 515;
             if (loaded.jaggedInt == null || loaded.jaggedInt[0][1] != 2 || loaded.jaggedInt[1] != null || loaded.jaggedInt[2][2] != 5) return 516;

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -96,6 +97,7 @@ constexpr int32_t kStreamChunkBytes = 16384;
 
 constexpr int32_t kFieldAttrAccessMask = 0x0007;
 constexpr int32_t kFieldAttrPrivate = 0x0001;
+constexpr int32_t kFieldAttrPublic = 0x0006;
 constexpr int32_t kFieldAttrStatic = 0x0010;
 constexpr int32_t kFieldAttrLiteral = 0x0040;
 constexpr int32_t kFieldAttrNotSerialized = 0x0080;
@@ -566,8 +568,26 @@ struct NrbfMetaIndex {
 
     std::vector<SerialFieldInfo> collect_serial_fields(const RadicalClassDesc* cd) {
         std::vector<SerialFieldInfo> out;
-        std::vector<SerialFieldInfo> private_bases;
         if (!cd) return out;
+
+        auto make_sf = [](const RadicalFieldDesc* f, const RadicalClassDesc* owner, std::string wire_name) {
+            SerialFieldInfo sf{};
+            sf.desc = f;
+            sf.owner = owner;
+            sf.wire_name = std::move(wire_name);
+            sf.field_ti = resolve_td_ti(f->type);
+            sf.prim = sf.field_ti ? prim_from_ti(sf.field_ti)
+                                  : (f->type ? prim_from_type_enum(f->type->type_enum) : kPrimNone);
+            return sf;
+        };
+
+        auto is_serializable_field = [](const RadicalFieldDesc* f) {
+            return (f->flags & (kFieldAttrStatic | kFieldAttrLiteral | kFieldAttrNotSerialized)) == 0 &&
+                   f->offset != kRadicalInvalidFieldOffset;
+        };
+
+        // Collect the full ancestor chain (derived-to-base, excluding System.Object/ValueType/Enum).
+        std::vector<const RadicalClassDesc*> chain;
         const RadicalClassDesc* cur = cd;
         int depth = 0;
         while (cur && depth < 64) {
@@ -579,36 +599,66 @@ struct NrbfMetaIndex {
                  std::strcmp(cur->full_name, "System.Enum") == 0)) {
                 break;
             }
-            for (uint32_t i = 0; i < cur->field_count; ++i) {
-                const RadicalFieldDesc* f = &cur->fields[i];
-                if ((f->flags & (kFieldAttrStatic | kFieldAttrLiteral | kFieldAttrNotSerialized)) != 0) continue;
-                if (f->offset == kRadicalInvalidFieldOffset) continue;
-                SerialFieldInfo sf{};
-                sf.desc = f;
-                sf.owner = cur;
-                sf.field_ti = resolve_td_ti(f->type);
-                sf.prim = sf.field_ti ? prim_from_ti(sf.field_ti)
-                                      : (f->type ? prim_from_type_enum(f->type->type_enum) : kPrimNone);
-                // Match .NET FormatterServices.GetSerializableMembers ordering:
-                // 1) derived type's own fields + non-private inherited fields (bare names, derived-to-base)
-                // 2) private inherited fields (prefixed with "BaseName+", derived-to-base)
-                // Matching this exact order preserves .NET Framework's index-matched fast path for
-                // shadowed public/protected/internal base fields.
-                bool is_private_base = (cur != cd) && ((f->flags & kFieldAttrAccessMask) == kFieldAttrPrivate);
-                std::string fname = f->name ? f->name : "";
-                if (is_private_base) {
-                    std::string owner_name = cur->name ? cur->name : "";
-                    sf.wire_name = owner_name + "+" + fname;
-                    private_bases.push_back(std::move(sf));
-                } else {
-                    sf.wire_name = fname;
-                    out.push_back(std::move(sf));
-                }
-            }
+            chain.push_back(cur);
             cur = cur->parent_ti ? find_by_ti(cur->parent_ti) : nullptr;
         }
-        for (auto& pf : private_bases) {
-            out.push_back(std::move(pf));
+        if (chain.empty()) return out;
+
+        // Match .NET Framework FormatterServices.InternalGetSerializableMembers:
+        // 1) Own fields of cd + all non-private inherited fields (bare names, derived-to-base).
+        for (size_t ci = 0; ci < chain.size(); ++ci) {
+            const RadicalClassDesc* c = chain[ci];
+            for (uint32_t i = 0; i < c->field_count; ++i) {
+                const RadicalFieldDesc* f = &c->fields[i];
+                if (!is_serializable_field(f)) continue;
+                bool is_private = ((f->flags & kFieldAttrAccessMask) == kFieldAttrPrivate);
+                if (ci > 0 && is_private) continue;
+                out.push_back(make_sf(f, c, f->name ? f->name : ""));
+            }
+        }
+
+        // 2) For each parent type in chain[1..], determine prefix (FullName+ if another parent in
+        //    chain[1..] shares the same simple Name, else Name+) and append all non-public fields
+        //    visible on that parent (matching parent.GetFields(Instance | NonPublic)).
+        std::unordered_map<std::string, int> parent_simple_counts;
+        for (size_t pi = 1; pi < chain.size(); ++pi) {
+            std::string sname = chain[pi]->name ? chain[pi]->name : "";
+            parent_simple_counts[sname]++;
+        }
+        for (size_t pi = 1; pi < chain.size(); ++pi) {
+            const RadicalClassDesc* parent = chain[pi];
+            std::string sname = parent->name ? parent->name : "";
+            std::string prefix;
+            if (parent_simple_counts[sname] > 1) {
+                if (parent->clr_full_name && *parent->clr_full_name) {
+                    prefix = parent->clr_full_name;
+                } else if (parent->full_name && *parent->full_name) {
+                    prefix = parent->full_name;
+                    for (char& ch : prefix) {
+                        if (ch == '/') ch = '+';
+                    }
+                } else {
+                    prefix = sname;
+                }
+            } else {
+                prefix = sname;
+            }
+            prefix.push_back('+');
+
+            // parent.GetFields(Instance | NonPublic): parent's own non-public fields plus
+            // non-private non-public fields from parent's ancestors.
+            for (size_t ai = pi; ai < chain.size(); ++ai) {
+                const RadicalClassDesc* anc = chain[ai];
+                for (uint32_t i = 0; i < anc->field_count; ++i) {
+                    const RadicalFieldDesc* f = &anc->fields[i];
+                    if (!is_serializable_field(f)) continue;
+                    int32_t acc = (f->flags & kFieldAttrAccessMask);
+                    if (acc == kFieldAttrPublic) continue;
+                    if (ai > pi && acc == kFieldAttrPrivate) continue;
+                    std::string fname = f->name ? f->name : "";
+                    out.push_back(make_sf(f, anc, prefix + fname));
+                }
+            }
         }
         return out;
     }
@@ -690,6 +740,46 @@ int32_t packed_elem_size(const Dn2CppTypeInfo* elem_ti) {
         if (cd->value_size > 0) return cd->value_size;
     }
     return elem_ti->instanceSize > 0 ? elem_ti->instanceSize : 0;
+}
+
+struct NullableLayout {
+    const RadicalClassDesc* cd = nullptr;
+    size_t has_value_off = 0;  // relative to unboxed struct start
+    size_t value_off = 0;      // relative to unboxed struct start
+    const Dn2CppTypeInfo* value_ti = nullptr;
+    NrbfPrimitiveType value_prim = kPrimNone;
+};
+
+bool get_nullable_layout(const Dn2CppTypeInfo* ti, NullableLayout* out) {
+    if (!ti || (ti->flags & DN2CPP_TF_VALUETYPE) == 0) return false;
+    const RadicalClassDesc* cd = meta_index().find_by_ti(ti);
+    if (!cd || !cd->is_valuetype) return false;
+    const char* cname = (cd->clr_full_name && *cd->clr_full_name) ? cd->clr_full_name : cd->full_name;
+    if (!cname || std::strncmp(cname, "System.Nullable`1[", 18) != 0) return false;
+    const RadicalFieldDesc* has_f = nullptr;
+    const RadicalFieldDesc* val_f = nullptr;
+    for (uint32_t i = 0; i < cd->field_count; ++i) {
+        const RadicalFieldDesc* f = &cd->fields[i];
+        if ((f->flags & (kFieldAttrStatic | kFieldAttrLiteral)) != 0) continue;
+        if (f->offset == kRadicalInvalidFieldOffset || !f->name) continue;
+        if (std::strcmp(f->name, "hasValue") == 0 || std::strcmp(f->name, "_hasValue") == 0) {
+            has_f = f;
+        } else if (std::strcmp(f->name, "value") == 0 || std::strcmp(f->name, "_value") == 0) {
+            val_f = f;
+        }
+    }
+    if (!has_f || !val_f) return false;
+    if (has_f->offset < sizeof(Dn2CppObject) || val_f->offset < sizeof(Dn2CppObject)) return false;
+    const Dn2CppTypeInfo* val_ti = resolve_td_ti(val_f->type);
+    if (!val_ti) return false;
+    if (out) {
+        out->cd = cd;
+        out->has_value_off = has_f->offset - sizeof(Dn2CppObject);
+        out->value_off = val_f->offset - sizeof(Dn2CppObject);
+        out->value_ti = val_ti;
+        out->value_prim = prim_from_ti(val_ti);
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,7 +1229,14 @@ struct NrbfSerializer {
                 ensure_library(tw.asm_name);
             }
             if (sf.field_ti && (sf.field_ti->flags & DN2CPP_TF_VALUETYPE) != 0 && sf.prim == kPrimNone) {
-                if (const RadicalClassDesc* fcd = meta_index().find_by_ti(sf.field_ti)) {
+                NullableLayout nl{};
+                if (get_nullable_layout(sf.field_ti, &nl)) {
+                    if (nl.value_prim == kPrimNone) {
+                        if (const RadicalClassDesc* vcd = meta_index().find_by_ti(nl.value_ti)) {
+                            pre_emit_libraries_for_class(vcd, visited, depth + 1);
+                        }
+                    }
+                } else if (const RadicalClassDesc* fcd = meta_index().find_by_ti(sf.field_ti)) {
                     pre_emit_libraries_for_class(fcd, visited, depth + 1);
                 }
             }
@@ -1323,12 +1420,17 @@ struct NrbfSerializer {
                 std::memcpy(&o, field_ptr, sizeof(o));
                 write_object_slot(o, depth + 1);
             } else if (sf.field_ti && (sf.field_ti->flags & DN2CPP_TF_VALUETYPE) != 0) {
-                const RadicalClassDesc* fcd = meta_index().find_by_ti(sf.field_ti);
-                if (!fcd) {
-                    throw_serialization_error_str(std::string("Missing metadata for value-type field '") + sf.wire_name + "'.");
+                NullableLayout nl{};
+                if (get_nullable_layout(sf.field_ti, &nl)) {
+                    write_nullable_inline(nl, field_ptr, depth + 1);
+                } else {
+                    const RadicalClassDesc* fcd = meta_index().find_by_ti(sf.field_ti);
+                    if (!fcd) {
+                        throw_serialization_error_str(std::string("Missing metadata for value-type field '") + sf.wire_name + "'.");
+                    }
+                    int32_t inline_oid = next_inline_id--;
+                    write_class_record(inline_oid, fcd, field_ptr, false, depth + 1);
                 }
-                int32_t inline_oid = next_inline_id--;
-                write_class_record(inline_oid, fcd, field_ptr, false, depth + 1);
             } else {
                 Dn2CppObject* o = nullptr;
                 std::memcpy(&o, field_ptr, sizeof(o));
@@ -1341,6 +1443,28 @@ struct NrbfSerializer {
                 }
             }
         }
+    }
+
+    void write_nullable_inline(const NullableLayout& nl, const uint8_t* slot_ptr, int depth) {
+        uint8_t has_val = 0;
+        std::memcpy(&has_val, slot_ptr + nl.has_value_off, 1);
+        if (!has_val) {
+            w.write_u8(kRecObjectNull);
+            return;
+        }
+        const uint8_t* val_ptr = slot_ptr + nl.value_off;
+        if (nl.value_prim != kPrimNone) {
+            w.write_u8(kRecMemberPrimitiveTyped);
+            w.write_u8(static_cast<uint8_t>(nl.value_prim));
+            w.write_prim_value(nl.value_prim, val_ptr);
+            return;
+        }
+        const RadicalClassDesc* vcd = meta_index().find_by_ti(nl.value_ti);
+        if (!vcd) {
+            throw_serialization_error("Missing metadata for Nullable<T> underlying value type.");
+        }
+        int32_t inline_oid = next_inline_id--;
+        write_class_record(inline_oid, vcd, val_ptr, false, depth);
     }
 
     void write_boxed_primitive_root(int32_t oid, Dn2CppObject* obj, NrbfPrimitiveType p) {
@@ -1489,14 +1613,20 @@ struct NrbfSerializer {
             write_additional_type_info(etw);
 
             if ((elem_ti->flags & DN2CPP_TF_VALUETYPE) != 0) {
-                if (!elem_cd) {
+                NullableLayout nl{};
+                bool is_nullable = get_nullable_layout(elem_ti, &nl);
+                if (!is_nullable && !elem_cd) {
                     throw_serialization_error("Missing metadata for value-type array element.");
                 }
                 int32_t stride = packed_elem_size(elem_ti);
                 for (int32_t i = 0; i < len; ++i) {
-                    int32_t inline_oid = next_inline_id--;
-                    write_class_record(inline_oid, elem_cd, data + static_cast<size_t>(i) * static_cast<size_t>(stride),
-                                       false, 1);
+                    const uint8_t* elem_ptr = data + static_cast<size_t>(i) * static_cast<size_t>(stride);
+                    if (is_nullable) {
+                        write_nullable_inline(nl, elem_ptr, 1);
+                    } else {
+                        int32_t inline_oid = next_inline_id--;
+                        write_class_record(inline_oid, elem_cd, elem_ptr, false, 1);
+                    }
                 }
             } else {
                 auto* elems = reinterpret_cast<Dn2CppObject* const*>(data);
@@ -1566,14 +1696,20 @@ struct NrbfSerializer {
                 w.write_prim_value(ep, data + static_cast<size_t>(i) * static_cast<size_t>(stride));
             }
         } else if ((elem_ti->flags & DN2CPP_TF_VALUETYPE) != 0) {
-            if (!elem_cd) {
+            NullableLayout nl{};
+            bool is_nullable = get_nullable_layout(elem_ti, &nl);
+            if (!is_nullable && !elem_cd) {
                 throw_serialization_error("Missing metadata for multi-dimensional value-type array element.");
             }
             int32_t stride = md->elemSize;
             for (int32_t i = 0; i < total; ++i) {
-                int32_t inline_oid = next_inline_id--;
-                write_class_record(inline_oid, elem_cd, data + static_cast<size_t>(i) * static_cast<size_t>(stride),
-                                   false, 1);
+                const uint8_t* elem_ptr = data + static_cast<size_t>(i) * static_cast<size_t>(stride);
+                if (is_nullable) {
+                    write_nullable_inline(nl, elem_ptr, 1);
+                } else {
+                    int32_t inline_oid = next_inline_id--;
+                    write_class_record(inline_oid, elem_cd, elem_ptr, false, 1);
+                }
             }
         } else if (elem_ti == &dn2cpp_string_type) {
             auto* elems = reinterpret_cast<Dn2CppString* const*>(data);
@@ -1700,18 +1836,30 @@ struct NrbfDeserializer {
     StreamReader r;
     int32_t root_id = 0;
     std::unordered_map<int32_t, std::string> libraries;
-    std::unordered_map<int32_t, NrbfClassMeta> class_metas;
+    std::unordered_map<int32_t, std::shared_ptr<NrbfClassMeta>> class_metas;
     std::unordered_map<int32_t, int32_t> id_to_root;
     std::vector<PendingFixup> fixups;
 
     explicit NrbfDeserializer(Dn2CppObject* stream) : r(stream, roots) {}
 
     void register_object(int32_t oid, Dn2CppObject* obj) {
+        if (oid != 0 && id_to_root.find(oid) != id_to_root.end()) {
+            throw_serialization_error("Duplicate NRBF object ID.");
+        }
         if (static_cast<int32_t>(id_to_root.size()) >= kMaxObjectCount) {
             throw_serialization_error("NRBF stream exceeds maximum object count.");
         }
         int32_t ridx = roots.add(obj);
         id_to_root[oid] = ridx;
+    }
+
+    std::shared_ptr<NrbfClassMeta> read_and_register_class_meta(bool has_lib_id, int32_t& out_oid) {
+        auto meta = std::make_shared<NrbfClassMeta>(read_class_meta(has_lib_id, out_oid));
+        if (out_oid != 0 && class_metas.find(out_oid) != class_metas.end()) {
+            throw_serialization_error("Duplicate NRBF class metadata ID.");
+        }
+        class_metas.emplace(out_oid, meta);
+        return meta;
     }
 
     std::string library_name_for(int32_t lib_id) const {
@@ -1768,12 +1916,26 @@ struct NrbfDeserializer {
         return meta;
     }
 
+    static bool owner_matches_prefix(const RadicalClassDesc* cur, const std::string& wanted_owner) {
+        if (!cur || wanted_owner.empty()) return true;
+        if (cur->clr_full_name && wanted_owner == cur->clr_full_name) return true;
+        if (cur->full_name) {
+            std::string fn = cur->full_name;
+            for (char& ch : fn) {
+                if (ch == '/') ch = '+';
+            }
+            if (wanted_owner == fn) return true;
+        }
+        return cur->name && wanted_owner == cur->name;
+    }
+
     static const RadicalFieldDesc* match_field(const RadicalClassDesc* cd, const std::string& wire_name,
                                                const std::unordered_set<const RadicalFieldDesc*>& assigned,
                                                const RadicalClassDesc** out_owner) {
-        // Handle "BaseClassName+fieldName" disambiguated base-class member names, and bind
-        // duplicate bare names (shadowed non-private base fields) in derived-to-base order by
-        // preferring the first unassigned matching field.
+        // Handle "BaseClassName+fieldName" and "Namespace.BaseClassName+fieldName" disambiguated
+        // base-class member names, and bind duplicate bare names (shadowed non-private base fields)
+        // in derived-to-base order by matching only unassigned fields (so .NET Framework's redundant
+        // Pass-2 non-public ancestor entries skip already-populated fields instead of clobbering them).
         size_t plus = wire_name.rfind('+');
         std::string wanted_owner;
         std::string wanted_field = wire_name;
@@ -1783,12 +1945,8 @@ struct NrbfDeserializer {
         }
         const RadicalClassDesc* cur = cd;
         int depth = 0;
-        const RadicalFieldDesc* exact_assigned = nullptr;
-        const RadicalClassDesc* exact_assigned_owner = nullptr;
         const RadicalFieldDesc* fallback_unassigned = nullptr;
         const RadicalClassDesc* fallback_unassigned_owner = nullptr;
-        const RadicalFieldDesc* fallback_assigned = nullptr;
-        const RadicalClassDesc* fallback_assigned_owner = nullptr;
         while (cur && depth < 64) {
             ++depth;
             if (cur->ti == &dn2cpp_object_type) break;
@@ -1797,44 +1955,50 @@ struct NrbfDeserializer {
                 if ((f->flags & (kFieldAttrStatic | kFieldAttrLiteral | kFieldAttrNotSerialized)) != 0) continue;
                 if (f->offset == kRadicalInvalidFieldOffset) continue;
                 if (f->name && wanted_field == f->name) {
-                    bool is_assigned = assigned.count(f) != 0;
-                    if (wanted_owner.empty() || (cur->name && wanted_owner == cur->name)) {
-                        if (!is_assigned) {
-                            if (out_owner) *out_owner = cur;
-                            return f;
-                        }
-                        if (!exact_assigned) {
-                            exact_assigned = f;
-                            exact_assigned_owner = cur;
-                        }
-                    } else if (!is_assigned) {
-                        if (!fallback_unassigned) {
-                            fallback_unassigned = f;
-                            fallback_unassigned_owner = cur;
-                        }
-                    } else if (!fallback_assigned) {
-                        fallback_assigned = f;
-                        fallback_assigned_owner = cur;
+                    if (assigned.count(f) != 0) continue;
+                    if (wanted_owner.empty() || owner_matches_prefix(cur, wanted_owner)) {
+                        if (out_owner) *out_owner = cur;
+                        return f;
+                    }
+                    if (!fallback_unassigned) {
+                        fallback_unassigned = f;
+                        fallback_unassigned_owner = cur;
                     }
                 }
             }
             cur = cur->parent_ti ? meta_index().find_by_ti(cur->parent_ti) : nullptr;
         }
-        if (exact_assigned) {
-            if (out_owner) *out_owner = exact_assigned_owner;
-            return exact_assigned;
-        }
-        if (fallback_unassigned) {
-            if (out_owner) *out_owner = fallback_unassigned_owner;
-            return fallback_unassigned;
-        }
-        if (out_owner) *out_owner = fallback_assigned_owner;
-        return fallback_assigned;
+        if (out_owner) *out_owner = fallback_unassigned_owner;
+        return fallback_unassigned;
     }
 
     static void store_unboxed_value(const Dn2CppTypeInfo* target_ti, uint8_t* dst, Dn2CppObject* box) {
         if (!target_ti) {
             throw_serialization_error("Missing target type metadata while unboxing NRBF value-type.");
+        }
+        NullableLayout nl{};
+        if (get_nullable_layout(target_ti, &nl)) {
+            if (!box) {
+                int32_t sz = packed_elem_size(target_ti);
+                if (sz > 0) std::memset(dst, 0, static_cast<size_t>(sz));
+                return;
+            }
+            if (box->type == target_ti) {
+                int32_t sz = packed_elem_size(target_ti);
+                if (sz > 0) {
+                    std::memcpy(dst, reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject),
+                                static_cast<size_t>(sz));
+                    dn2cpp_gc_write_barrier(dst);
+                }
+                return;
+            }
+            if (box->type == nl.value_ti) {
+                store_unboxed_value(nl.value_ti, dst + nl.value_off, box);
+                uint8_t one = 1u;
+                std::memcpy(dst + nl.has_value_off, &one, 1);
+                return;
+            }
+            throw_serialization_error("Type mismatch while unboxing into NRBF Nullable<T>.");
         }
         if (!box) {
             throw_serialization_error("Cannot unbox null into NRBF value-type slot.");
@@ -1986,6 +2150,11 @@ struct NrbfDeserializer {
             rt = r.read_u8();
         }
         if (rt == kRecObjectNull) {
+            NullableLayout nl{};
+            if (get_nullable_layout(target_ti, &nl)) {
+                int32_t sz = packed_elem_size(target_ti);
+                if (sz > 0) std::memset(dst, 0, static_cast<size_t>(sz));
+            }
             return;
         }
         if (rt == kRecMemberReference) {
@@ -2000,7 +2169,7 @@ struct NrbfDeserializer {
         }
         if (rt == kRecClassWithMembersAndTypes || rt == kRecSystemClassWithMembersAndTypes || rt == kRecClassWithId) {
             int32_t oid = 0;
-            const NrbfClassMeta* meta_ptr = nullptr;
+            std::shared_ptr<NrbfClassMeta> meta_sp;
             if (rt == kRecClassWithId) {
                 oid = r.read_i32();
                 int32_t meta_id = r.read_i32();
@@ -2008,21 +2177,26 @@ struct NrbfDeserializer {
                 if (it == class_metas.end()) {
                     throw_serialization_error("NRBF ClassWithId references unknown metadata id.");
                 }
-                meta_ptr = &it->second;
+                meta_sp = it->second;
             } else {
-                NrbfClassMeta meta = read_class_meta(rt == kRecClassWithMembersAndTypes, oid);
-                auto [it, _] = class_metas.insert_or_assign(oid, std::move(meta));
-                meta_ptr = &it->second;
+                meta_sp = read_and_register_class_meta(rt == kRecClassWithMembersAndTypes, oid);
             }
 
-            if (meta_ptr->primitive_wrapper != kPrimNone) {
-                Dn2CppObject* box = read_primitive_wrapper_object(oid, *meta_ptr, depth + 1);
+            if (meta_sp->primitive_wrapper != kPrimNone) {
+                Dn2CppObject* box = read_primitive_wrapper_object(oid, *meta_sp, depth + 1);
                 store_unboxed_value(target_ti, dst, box);
                 return;
             }
 
-            const RadicalClassDesc* cd = meta_ptr->resolved_cd;
-            if (!cd || !target_ti || cd->ti != target_ti || !cd->is_valuetype) {
+            NullableLayout nl{};
+            bool target_is_nullable = get_nullable_layout(target_ti, &nl);
+            const RadicalClassDesc* cd = meta_sp->resolved_cd;
+            uint8_t* write_dst = dst;
+            bool mark_nullable_has_value = false;
+            if (target_is_nullable && cd && cd->ti == nl.value_ti && cd->is_valuetype) {
+                write_dst = dst + nl.value_off;
+                mark_nullable_has_value = true;
+            } else if (!cd || !target_ti || cd->ti != target_ti || !cd->is_valuetype) {
                 throw_serialization_error("Type mismatch in NRBF inline value-type record.");
             }
             if (cd->cctor_ensure) {
@@ -2033,13 +2207,13 @@ struct NrbfDeserializer {
                 NrbfPrimitiveType up = enum_underlying_prim(cd);
                 uint8_t raw[16] = {};
                 bool got = false;
-                for (const auto& m : meta_ptr->members) {
+                for (const auto& m : meta_sp->members) {
                     if (m.btype == kBinPrimitive && m.name == "value__") {
                         if (m.prim != up) {
                             throw_serialization_error("Enum underlying type mismatch in NRBF stream.");
                         }
                         r.read_prim_raw(m.prim, raw);
-                        std::memcpy(dst, raw, static_cast<size_t>(prim_storage_size(up)));
+                        std::memcpy(write_dst, raw, static_cast<size_t>(prim_storage_size(up)));
                         got = true;
                     } else if (m.btype == kBinPrimitive) {
                         r.skip_prim(m.prim);
@@ -2047,16 +2221,24 @@ struct NrbfDeserializer {
                         skip_record_value(depth + 1);
                     }
                 }
+                if (mark_nullable_has_value) {
+                    uint8_t one = 1u;
+                    std::memcpy(dst + nl.has_value_off, &one, 1);
+                }
                 if (got && oid > 0) {
-                    Dn2CppObject* box = dn2cpp_array_box_element(cd->ti, dst, prim_storage_size(up), false);
+                    Dn2CppObject* box = dn2cpp_array_box_element(cd->ti, write_dst, prim_storage_size(up), false);
                     register_object(oid, box);
                 }
                 return;
             }
 
-            read_class_members_into(*meta_ptr, cd, dst, false, owner_root_idx, depth + 1);
+            read_class_members_into(*meta_sp, cd, write_dst, false, owner_root_idx, depth + 1);
+            if (mark_nullable_has_value) {
+                uint8_t one = 1u;
+                std::memcpy(dst + nl.has_value_off, &one, 1);
+            }
             if (oid > 0 && cd->ti) {
-                Dn2CppObject* box = dn2cpp_array_box_element(cd->ti, dst, packed_elem_size(cd->ti), false);
+                Dn2CppObject* box = dn2cpp_array_box_element(cd->ti, write_dst, packed_elem_size(cd->ti), false);
                 register_object(oid, box);
             }
             return;
@@ -2114,7 +2296,7 @@ struct NrbfDeserializer {
 
     Dn2CppObject* read_class_object(uint8_t rt, int depth, bool allow_unresolved) {
         int32_t oid = 0;
-        const NrbfClassMeta* meta_ptr = nullptr;
+        std::shared_ptr<NrbfClassMeta> meta_sp;
         if (rt == kRecClassWithId) {
             oid = r.read_i32();
             int32_t meta_id = r.read_i32();
@@ -2122,29 +2304,27 @@ struct NrbfDeserializer {
             if (it == class_metas.end()) {
                 throw_serialization_error("NRBF ClassWithId references unknown metadata id.");
             }
-            meta_ptr = &it->second;
+            meta_sp = it->second;
         } else {
-            NrbfClassMeta meta = read_class_meta(rt == kRecClassWithMembersAndTypes, oid);
-            auto [it, _] = class_metas.insert_or_assign(oid, std::move(meta));
-            meta_ptr = &it->second;
+            meta_sp = read_and_register_class_meta(rt == kRecClassWithMembersAndTypes, oid);
         }
 
-        if (meta_ptr->primitive_wrapper != kPrimNone) {
-            return read_primitive_wrapper_object(oid, *meta_ptr, depth);
+        if (meta_sp->primitive_wrapper != kPrimNone) {
+            return read_primitive_wrapper_object(oid, *meta_sp, depth);
         }
 
-        const RadicalClassDesc* cd = meta_ptr->resolved_cd;
+        const RadicalClassDesc* cd = meta_sp->resolved_cd;
         if (!cd) {
             if (!allow_unresolved) {
-                throw_serialization_error_str("Unable to resolve serialized type '" + meta_ptr->class_name + "'.");
+                throw_serialization_error_str("Unable to resolve serialized type '" + meta_sp->class_name + "'.");
             }
-            read_class_members_into(*meta_ptr, nullptr, nullptr, false, -1, depth + 1);
+            read_class_members_into(*meta_sp, nullptr, nullptr, false, -1, depth + 1);
             return nullptr;
         }
 
         // TypeAttributes.Interface (0x0020) | TypeAttributes.Abstract (0x0080)
         if ((cd->il_flags & (0x0020u | 0x0080u)) != 0) {
-            throw_serialization_error_str("Cannot instantiate abstract or interface type '" + meta_ptr->class_name + "'.");
+            throw_serialization_error_str("Cannot instantiate abstract or interface type '" + meta_sp->class_name + "'.");
         }
         if (cd->cctor_ensure) {
             cd->cctor_ensure();
@@ -2153,7 +2333,7 @@ struct NrbfDeserializer {
         if (cd->is_enum) {
             NrbfPrimitiveType up = enum_underlying_prim(cd);
             uint8_t raw[16] = {};
-            for (const auto& m : meta_ptr->members) {
+            for (const auto& m : meta_sp->members) {
                 if (m.btype == kBinPrimitive && m.name == "value__") {
                     if (m.prim != up) {
                         throw_serialization_error("Enum underlying type mismatch in NRBF stream.");
@@ -2176,7 +2356,7 @@ struct NrbfDeserializer {
         obj->type = cd->ti;
         register_object(oid, obj);
         int32_t owner_ridx = id_to_root[oid];
-        read_class_members_into(*meta_ptr, cd, reinterpret_cast<uint8_t*>(obj), true, owner_ridx, depth + 1);
+        read_class_members_into(*meta_sp, cd, reinterpret_cast<uint8_t*>(obj), true, owner_ridx, depth + 1);
         return obj;
     }
 
