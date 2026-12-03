@@ -150,18 +150,25 @@ int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t b
 // SceneManager.UnloadSceneAsync: queued behind earlier scene operations. 0 when the scene isn't loaded.
 intptr_t queue_unload_scene_async(int32_t handle);
 std::vector<GameObject*> scene_root_game_objects(int32_t handle);
-// Of `doomed` (the standalone objects of a scene being unloaded), the ones something outside `doomed` still reaches:
-// every live object not in `doomed` (surviving GameObjects' components, persistent and DontDestroyOnLoad objects,
-// other scenes), the global shader properties and, for objects managed code has seen, the fields of every live
-// script and ScriptableObject are the roots; native edges (camera targets, animator controllers, their base
-// controllers, clips and overrides, avatars, director timelines and bindings, audio clips, material shaders and
-// textures) and the fields of kept ScriptableObjects are followed transitively. Doomed objects are never roots.
+// Of `doomed` (the unwrapped standalone objects of a scene being unloaded), the ones something outside `doomed` still
+// reaches through native references. Roots: every live object not in `doomed` (surviving GameObjects' components,
+// persistent and DontDestroyOnLoad objects, other scenes, wrapped objects kept by the unload), the global shader
+// properties and live MaterialPropertyBlocks. Edges, followed transitively: camera targets, animator controllers,
+// their base controllers, clips and overrides, avatars, director timelines and bindings, audio clips, material
+// shaders and textures. Doomed objects are never roots. Managed fields are not scanned: the unload keeps every object
+// managed code has seen.
 std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Object*>& doomed);
-// TEST-ONLY seams for tests/player/scene_lifetime_test.cpp: registers an empty loaded scene and observes
-// activeSceneChanged as (previous, next) handle pairs.
-int32_t add_empty_scene_for_test(const std::string& name);
+// TEST-ONLY seams for tests/player/scene_lifetime_test.cpp:
+// - add_empty_scene_for_test registers a loaded scene whose file "made" `standalone` (reclaimed at its unload);
+// - load_empty_scene_for_test runs LoadScene's sequence (Single unload, Awake/OnEnable -> `on_awake`,
+//   activeSceneChanged, sceneLoaded) for a scene with no objects;
+// - the observers see activeSceneChanged as (previous, next) handle pairs, and sceneLoaded.
+int32_t add_empty_scene_for_test(const std::string& name, const std::vector<Object*>& standalone = {});
+int32_t load_empty_scene_for_test(const std::string& name, int32_t load_mode, void (*on_awake)(int32_t handle));
 using ActiveSceneChangedObserver = void (*)(int32_t prev_handle, int32_t next_handle);
 void set_active_scene_changed_observer_for_test(ActiveSceneChangedObserver observer);
+using SceneLoadedObserver = void (*)(int32_t handle);
+void set_scene_loaded_observer_for_test(SceneLoadedObserver observer);
 void move_game_object_to_scene(GameObject* go, int32_t handle);
 
 // AsyncOperation native handles (owned by the player; safe across GC finalizer calls).

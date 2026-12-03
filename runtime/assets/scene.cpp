@@ -300,23 +300,24 @@ bool load_scene(int index, LoadedScene& out) {
     // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
     // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
     SceneLoadScope load_scope(f);
+    for (const ser::ObjectInfo& o : f->objects()) {
+        Object* obj = load(ser::ObjectHandle{f, &o});
+        if (auto* go = dynamic_cast<GameObject*>(obj)) out.game_objects.push_back(go);
+    }
+    // Second pass, once every object is loaded and attached: a component that precedes its GameObject in the file
+    // (a Placeholder) only gets its game_object when that GameObject loads.
     std::unordered_set<Object*> seen_standalone;
     for (const ser::ObjectInfo& o : f->objects()) {
         Object* obj = load(ser::ObjectHandle{f, &o});
-        if (!obj) continue;
-        if (auto* go = dynamic_cast<GameObject*>(obj)) {
-            out.game_objects.push_back(go);
-        } else if (!obj->persistent_asset && !(obj->is_component() && static_cast<Component*>(obj)->game_object) &&
-                   seen_standalone.insert(obj).second) {
+        if (!obj || obj->persistent_asset || dynamic_cast<GameObject*>(obj)) continue;
+        if (obj->is_component() && static_cast<Component*>(obj)->game_object) {
+            if (o.class_id == u::MonoBehaviour::kClassId)
+                if (auto* mb = dynamic_cast<MonoBehaviour*>(obj)) out.scripts.push_back(mb);
+        } else if (seen_standalone.insert(obj).second) {
             // Everything but GameObjects and attached components, including ScriptableObjects embedded in the scene
-            // (MonoBehaviours without a GameObject): the scene's unload reclaims them.
+            // (MonoBehaviours without a GameObject): candidates for reclaiming at the scene's unload.
             out.standalone_objects.push_back(obj);
         }
-    }
-    for (const ser::ObjectInfo& o : f->objects()) {
-        if (o.class_id != u::MonoBehaviour::kClassId) continue;
-        if (auto* mb = dynamic_cast<MonoBehaviour*>(load(ser::ObjectHandle{f, &o})))
-            if (mb->game_object) out.scripts.push_back(mb);
     }
     std::stable_sort(out.scripts.begin(), out.scripts.end(),
                      [](const MonoBehaviour* a, const MonoBehaviour* b) { return a->execution_order < b->execution_order; });

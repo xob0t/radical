@@ -46,6 +46,7 @@ void forget_texture(Texture* t) {
         if (cam->target_texture == t) cam->target_texture = nullptr;
     }
     global_properties().forget_texture(t);
+    forget_texture_in_property_blocks(t);
     forget_texture_in_renderer(t);
 }
 

@@ -2,13 +2,18 @@
 // runtime loaded (managed::find_class finds nothing, so scene events reach only the test observer):
 // - managed::wrapper_of / return_object / bind_wrapper refuse retired (graveyard) objects;
 // - Animator::avatar is held by instance id and reads null once the avatar is retired;
-// - still_referenced_scene_objects() keeps what survivors reach, transitively (a director binding's material and
-//   its shader and texture, an animator's override controller, its base controller and clips, camera targets,
-//   global shader textures), and never treats a doomed object (an embedded ScriptableObject, a doomed material)
-//   as a root;
-// - activeSceneChanged fires once per real change, old -> new, never towards handle 0.
+// - still_referenced_scene_objects() keeps what survivors reach through native references, transitively (a director
+//   binding's material and its shader and texture, an animator's override controller, its base controller and clips,
+//   camera targets, global shader textures, MaterialPropertyBlock textures), and never treats a doomed object (an
+//   embedded ScriptableObject, a doomed material) as a root;
+// - scene unload reclaims only the scene file's objects that were never wrapped and aren't natively reachable, and
+//   never a component attached to a surviving GameObject;
+// - a destroyed texture is cleared from MaterialPropertyBlocks;
+// - activeSceneChanged fires once per real change, old -> new, never towards handle 0; a Single load reports it
+//   after Awake/OnEnable and before sceneLoaded; an additive load's SetActiveScene reports at once.
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -30,6 +35,19 @@ void expect(bool ok, const char* what) {
 std::vector<std::pair<int32_t, int32_t>> g_scene_events;
 
 void on_active_scene_changed(int32_t prev, int32_t next) { g_scene_events.push_back({prev, next}); }
+
+// The order of scene messages in a load: "awake:<h>", "active:<prev>-><next>", "loaded:<h>".
+std::vector<std::string> g_order;
+
+void order_active(int32_t prev, int32_t next) {
+    g_order.push_back("active:" + std::to_string(prev) + "->" + std::to_string(next));
+}
+void order_loaded(int32_t h) { g_order.push_back("loaded:" + std::to_string(h)); }
+void order_awake(int32_t h) { g_order.push_back("awake:" + std::to_string(h)); }
+void awake_sets_itself_active(int32_t h) {
+    order_awake(h);
+    radical::player::set_active_scene(h);
+}
 
 }  // namespace
 
@@ -89,8 +107,10 @@ int main() {
         auto* global_tex = new render::Texture2D();
         auto* embedded_so = new MonoBehaviour();  // a ScriptableObject embedded in the scene file: no GameObject
         auto* so_target = new render::Texture2D();
-        std::vector<Object*> doomed = {shader, tex,  mat,    lonely,     doomed_tex,  doomed_mat, rt,
-                                       clip,   base, override_clip, aoc, avatar, global_tex, embedded_so, so_target};
+        auto* block_tex = new render::Texture2D();
+        std::vector<Object*> doomed = {shader,     tex,         mat,       lonely,        doomed_tex, doomed_mat,
+                                       rt,         clip,        base,      override_clip, aoc,        avatar,
+                                       global_tex, embedded_so, so_target, block_tex};
 
         // Survivors.
         auto* pd = new PlayableDirector();
@@ -102,6 +122,8 @@ int main() {
         anim->set_avatar(avatar);
         const int32_t global_id = render::property_id("_SceneLifetimeTestGlobal");
         render::global_properties().set_texture(global_id, global_tex);
+        render::MaterialPropertyBlock* block = render::create_property_block_for_test();
+        block->props.set_texture(render::property_id("_MainTex"), block_tex);
 
         const std::unordered_set<Object*> kept = player::still_referenced_scene_objects(doomed);
         auto has = [&](Object* o) { return kept.count(o) != 0; };
@@ -112,11 +134,23 @@ int main() {
                "an animator keeps its override controller, the base controller and every clip");
         expect(has(avatar), "an animator keeps its avatar");
         expect(has(global_tex), "a global shader texture is kept");
+        expect(has(block_tex), "a MaterialPropertyBlock's texture is kept");
         expect(!has(lonely), "an unreferenced texture is reclaimed");
         expect(!has(doomed_mat) && !has(doomed_tex), "a doomed material is not a root for its texture");
         expect(!has(embedded_so) && !has(so_target), "an embedded ScriptableObject is reclaimed, and is not a root");
-        expect(kept.size() == 10, "nothing else is kept");
+        expect(kept.size() == 11, "nothing else is kept");
 
+        // A destroyed texture is cleared from the blocks that hold it.
+        auto* gone_tex = new render::Texture2D();
+        const int32_t gone_id = render::property_id("_SceneLifetimeTestGone");
+        block->props.set_texture(gone_id, gone_tex);
+        player::destroy_immediate(gone_tex);
+        bool cleared = false;
+        for (const auto& [id, v] : block->props.all())
+            if (id == gone_id) cleared = v.texture == nullptr;
+        expect(cleared, "a destroyed texture is cleared from a MaterialPropertyBlock");
+
+        render::destroy_property_block_for_test(block);
         render::global_properties().erase(global_id);
         delete pd;
         delete cam;
@@ -144,6 +178,70 @@ int main() {
         const int32_t c = player::add_empty_scene_for_test("C");
         expect(player::active_scene_handle() == c, "a new scene becomes active");
         player::set_active_scene_changed_observer_for_test(nullptr);
+    }
+
+    // 5. Scene unload reclaims only the scene file's never-wrapped, natively unreachable objects.
+    {
+        auto* lonely = new render::Texture2D();
+        auto* wrapped = new render::Texture2D();
+        // A wrapper exists (a fake handle: has_wrapper only reads the field; cleared before delete).
+        wrapped->wrapper_handle.store(reinterpret_cast<void*>(uintptr_t(0x10)));
+        auto* kept_by_cam = new render::RenderTexture();
+        auto* go = new GameObject();  // a GameObject that survives the unload (e.g. moved to another scene)
+        auto* attached = new Placeholder();
+        attached->component = true;
+        attached->game_object = go;
+        go->components.push_back(attached);
+        auto* cam = new Camera();
+        cam->target_texture = kept_by_cam;
+        const int32_t lonely_id = lonely->instance_id;
+        const int32_t s = player::add_empty_scene_for_test("Reclaim", {lonely, wrapped, kept_by_cam, attached});
+        expect(player::unload_scene_runtime(s), "unloading the scene succeeds");
+        expect(find_object(lonely_id) == nullptr, "an unwrapped, unreferenced texture is reclaimed");
+        expect(!wrapped->is_destroyed(), "a texture a script has seen (wrapped) is kept");
+        expect(!kept_by_cam->is_destroyed(), "a texture a surviving camera targets is kept");
+        expect(!attached->is_destroyed(), "a component attached to a surviving GameObject is kept");
+        wrapped->wrapper_handle.store(nullptr);
+        delete cam;
+        delete kept_by_cam;
+        delete wrapped;
+        delete attached;
+        delete go;
+        flush_graveyard();
+    }
+
+    // 6. activeSceneChanged around LoadScene.
+    {
+        player::set_active_scene_changed_observer_for_test(order_active);
+        player::set_scene_loaded_observer_for_test(order_loaded);
+        const int32_t old_active = player::active_scene_handle();
+        // Single: one old -> new, after Awake/OnEnable and before sceneLoaded; never old -> 0.
+        g_order.clear();
+        const int32_t s1 = player::load_empty_scene_for_test("Single", 0, order_awake);
+        const std::vector<std::string> want_single = {
+            "awake:" + std::to_string(s1), "active:" + std::to_string(old_active) + "->" + std::to_string(s1),
+            "loaded:" + std::to_string(s1)};
+        expect(g_order == want_single, "Single load: Awake, activeSceneChanged old -> new, sceneLoaded");
+        // Additive: no event unless the scene is made active; a SetActiveScene in Awake reports at once.
+        g_order.clear();
+        const int32_t s2 = player::load_empty_scene_for_test("Additive", 1, order_awake);
+        const std::vector<std::string> want_add = {"awake:" + std::to_string(s2), "loaded:" + std::to_string(s2)};
+        expect(g_order == want_add && player::active_scene_handle() == s1,
+               "Additive load: no activeSceneChanged, the active scene stays");
+        g_order.clear();
+        const int32_t s3 = player::load_empty_scene_for_test("AdditiveActive", 1, awake_sets_itself_active);
+        const std::vector<std::string> want_add_active = {
+            "awake:" + std::to_string(s3), "active:" + std::to_string(s1) + "->" + std::to_string(s3),
+            "loaded:" + std::to_string(s3)};
+        expect(g_order == want_add_active, "Additive load whose Awake calls SetActiveScene: one event, at once");
+        // Single over three scenes: one event, from the last reported scene.
+        g_order.clear();
+        const int32_t s4 = player::load_empty_scene_for_test("Single2", 0, nullptr);
+        const std::vector<std::string> want_single2 = {"active:" + std::to_string(s3) + "->" + std::to_string(s4),
+                                                       "loaded:" + std::to_string(s4)};
+        expect(g_order == want_single2, "Single load over three scenes: one activeSceneChanged");
+        player::set_active_scene_changed_observer_for_test(nullptr);
+        player::set_scene_loaded_observer_for_test(nullptr);
     }
 
     flush_graveyard();

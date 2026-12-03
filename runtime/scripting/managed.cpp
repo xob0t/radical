@@ -507,6 +507,11 @@ void bind_wrapper(Object* native, Il2CppObject* wrapper) {
     bind_impl(native, wrapper, klass, false);
 }
 
+bool has_wrapper(const Object* native) {
+    return native && (native->wrapper_slot.load(std::memory_order_acquire) != 0 ||
+                      native->wrapper_handle.load(std::memory_order_acquire) != nullptr);
+}
+
 Il2CppObject* bound_wrapper(const Object* native) {
     if (!native) return nullptr;
     if (const uint32_t slot = native->wrapper_slot.load(std::memory_order_acquire)) return read_slot(slot);

@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "serialize/serialized_file.h"
 
@@ -50,9 +49,5 @@ FieldReadResult read_managed_fields(Il2CppObject* obj, Il2CppClass* klass, const
 // remapping any UnityEngine.Object reference whose native Object* appears in `remap`.
 void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* klass,
                           const std::unordered_map<Object*, Object*>& remap);
-
-// Walks managed instance fields of `obj` (recursing through arrays, lists, structs, and plain managed objects)
-// and appends every live native UnityEngine.Object* reachable from it into `out`.
-void collect_managed_object_refs(Il2CppObject* obj, std::unordered_set<Object*>& out);
 
 }  // namespace radical::assets

@@ -80,6 +80,10 @@ void bind_wrapper(Object* native, Il2CppObject* wrapper);
 void release_wrapper(Object* native);
 // The wrapper bound to a native object, or null if none is.
 Il2CppObject* bound_wrapper(const Object* native);
+// Whether a native object has ever had a managed wrapper. A wrapper stays bound (a rebind replaces it, keeping the old
+// handles) until the object is destroyed, so for a live object this is "managed code may hold it". Lock-free; never
+// touches the GC.
+bool has_wrapper(const Object* native);
 // The managed wrapper of a native object, creating one (without running a constructor, as
 // Unity does for native objects) when there is none yet. Null for null.
 Il2CppObject* wrapper_of(Object* native);

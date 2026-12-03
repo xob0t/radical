@@ -263,6 +263,14 @@ public:
 struct MaterialPropertyBlock {
     PropertySheet props;
 };
+// Calls f(texture, ctx) for every texture a live MaterialPropertyBlock holds (bindings/material.cpp; the block
+// registry is locked meanwhile, so f must not create or destroy blocks).
+void for_each_property_block_texture(void (*f)(Texture*, void*), void* ctx);
+// Clears a texture being destroyed from every live MaterialPropertyBlock.
+void forget_texture_in_property_blocks(const Texture* t);
+// TEST-ONLY (tests/player/scene_lifetime_test.cpp): MaterialPropertyBlock.CreateImpl / DestroyImpl.
+MaterialPropertyBlock* create_property_block_for_test();
+void destroy_property_block_for_test(MaterialPropertyBlock* b);
 
 // Live native textures and materials, to clear references when one goes away.
 void forget_texture(Texture* t);

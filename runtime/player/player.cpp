@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -381,8 +382,10 @@ int32_t g_active_scene_handle = 0;
 // The active scene SceneManager.activeSceneChanged last reported (the boot scene counts as reported). Scene
 // operations change g_active_scene_handle freely and notify_active_scene_changed() reports the net change once.
 int32_t g_reported_active_scene = 0;
-// Nesting of scene loads: activeSceneChanged waits for the outermost load to finish (after its sceneLoaded), so a
-// Single load that empties the scene list first, or an Awake/sceneLoaded SetActiveScene, reports one old -> new.
+// Nesting of Single scene loads: activeSceneChanged waits until the outermost one has unloaded the old scenes and run
+// the new scene's Awake/OnEnable, so the intermediate old -> 0 is never reported; it then reports old -> new once,
+// before sceneLoaded (Unity's order: Awake/OnEnable, activeSceneChanged, sceneLoaded, Start). Additive loads don't
+// defer: a SetActiveScene in their Awake or sceneLoaded reports at once.
 int g_active_scene_defer = 0;
 int32_t g_next_scene_handle = 0;
 // Scenes being unloaded: a nested unload of one of them (from OnDisable/OnDestroy) does nothing.
@@ -423,8 +426,10 @@ void notify_active_scene_changed() {
 }
 
 struct DeferActiveSceneChanged {
-    bool held = true;
-    DeferActiveSceneChanged() { g_active_scene_defer++; }
+    bool held;
+    explicit DeferActiveSceneChanged(bool hold) : held(hold) {
+        if (held) g_active_scene_defer++;
+    }
     ~DeferActiveSceneChanged() { release(); }
     void release() {
         if (held) g_active_scene_defer--;
@@ -502,7 +507,10 @@ void invoke_dn2cpp_scene_cb2(Il2CppObject* del, int32_t a, int32_t b) {
     else reinterpret_cast<void (*)(int32_t, int32_t)>(method)(a, b);
 }
 
+SceneLoadedObserver g_scene_loaded_observer = nullptr;
+
 void fire_scene_loaded_event(int32_t scene_handle, int32_t load_mode) {
+    if (g_scene_loaded_observer) g_scene_loaded_observer(scene_handle);
     Il2CppClass* sm = managed::find_class("UnityEngine.SceneManagement", "SceneManager");
     if (!sm) return;
     if (il2cpp::il2cpp_array_data_ptr != nullptr) {
@@ -1271,7 +1279,18 @@ void render_cameras(const std::string& where) {
         }
     };
     hooks.render_object = [&](Camera* cam) {
-        if (!camera_gone(cam)) send_all(&Messages::on_render_object, "OnRenderObject", label(cam));
+        if (camera_gone(cam)) return;
+        const std::string phase = label(cam) + " OnRenderObject";
+        // Every script gets OnRenderObject (send_all's rules), until one of them destroys the camera.
+        for (int32_t id : script_ids()) {
+            if (camera_gone(cam)) return;
+            MonoBehaviour* mb = live_mono_behaviour(id);
+            if (!mb || !active_and_enabled(mb) || !mb->did_start) continue;
+            const MethodInfo* method = messages_of(mb->managed_class).on_render_object;
+            if (!method) continue;
+            icalls::set_phase(phase);
+            send(mb, method, "OnRenderObject");
+        }
     };
     hooks.post_render = [&](Camera* cam) {
         for (int32_t id : on_camera_ids(cam)) {
@@ -2351,9 +2370,6 @@ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Obj
     auto reach = [&](Object* target) {
         if (target && doomed_set.count(target) && kept.insert(target).second) work.push_back(target);
     };
-    bool any_wrapped = false;
-    for (Object* o : doomed)
-        if (managed::bound_wrapper(o)) any_wrapped = true;
     // Roots: every live object outside the dying set. Copied out of the snapshot (find_object runs below).
     std::vector<Object*> live;
     {
@@ -2365,32 +2381,26 @@ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Obj
     for (Object* o : live) for_each_native_ref(o, reach);
     for (const auto& [id, v] : render::global_properties().all())
         if (v.type == render::PropValue::Type::Texture) reach(v.texture);
-    // Managed code can only hold an object it has a wrapper for.
-    if (any_wrapped) {
-        std::unordered_set<Object*> refs;
-        for (Object* o : live)
-            if (o->class_id == ClassID::MonoBehaviour)
-                if (Il2CppObject* w = managed::bound_wrapper(o)) assets::collect_managed_object_refs(w, refs);
-        for (Object* r : refs) reach(r);
+    {
+        // MaterialPropertyBlocks aren't Objects; collected first, as the block registry is locked during the walk.
+        std::vector<Object*> block_textures;
+        render::for_each_property_block_texture(
+            [](render::Texture* t, void* ctx) { static_cast<std::vector<Object*>*>(ctx)->push_back(t); },
+            &block_textures);
+        for (Object* t : block_textures) reach(t);
     }
     while (!work.empty()) {
         Object* o = work.back();
         work.pop_back();
         for_each_native_ref(o, reach);
-        // A kept ScriptableObject embedded in the scene file keeps what its fields reference.
-        if (any_wrapped && o->class_id == ClassID::MonoBehaviour)
-            if (Il2CppObject* w = managed::bound_wrapper(o)) {
-                std::unordered_set<Object*> refs;
-                assets::collect_managed_object_refs(w, refs);
-                for (Object* r : refs) reach(r);
-            }
     }
     return kept;
 }
 
-int32_t add_empty_scene_for_test(const std::string& name) {
+int32_t add_empty_scene_for_test(const std::string& name, const std::vector<Object*>& standalone) {
     SceneRecord rec{++g_next_scene_handle, -1, name, name, true};
     g_scenes.push_back(rec);
+    record_scene_standalone(rec.handle, standalone);
     if (!scene_is_loaded(g_active_scene_handle)) {
         g_active_scene_handle = rec.handle;
         g_reported_active_scene = rec.handle;
@@ -2404,31 +2414,44 @@ void set_active_scene_changed_observer_for_test(ActiveSceneChangedObserver obser
 
 namespace {
 
-// Destroys the standalone objects scene `handle`'s file made (embedded ScriptableObjects included), keeping the
-// ones still_referenced_scene_objects() finds reachable from outside the scene.
+// Destroys the standalone objects scene `handle`'s file made (meshes, materials, textures, settings objects, ...) that
+// no script has ever seen and nothing outside the scene reaches through native references.
+//
+// Unity itself doesn't free a scene's assets when the scene unloads; Resources.UnloadUnusedAssets does, after a
+// managed-heap reachability pass. Radical has no UnloadUnusedAssets yet, so this reclaims only what is provably
+// unreachable without one: an object that has never had a managed wrapper can't be held by managed code, and
+// still_referenced_scene_objects() finds the native holders. Anything a script has touched (wrapped), embedded
+// ScriptableObjects included, is kept until an UnloadUnusedAssets implementation reclaims it. A component still
+// attached to a GameObject (one that survived the unload) is never reclaimed here.
 void reclaim_scene_standalone(int32_t handle) {
     auto it = g_scene_standalone_ids.find(handle);
     if (it == g_scene_standalone_ids.end()) return;
     std::vector<int32_t> ids = std::move(it->second);
     g_scene_standalone_ids.erase(it);
     std::vector<Object*> doomed;
+    size_t wrapped = 0;
     for (int32_t id : ids) {
         Object* o = find_object(id);
         if (!o || o->destroying || o->destroyed || o->persistent_asset) continue;
+        if (o->is_component() && static_cast<Component*>(o)->game_object) continue;
+        if (managed::has_wrapper(o)) {
+            wrapped++;
+            continue;
+        }
         doomed.push_back(o);
     }
-    if (doomed.empty()) return;
+    if (doomed.empty() && !wrapped) return;
     const std::unordered_set<Object*> referenced = still_referenced_scene_objects(doomed);
     std::vector<int32_t> to_destroy;
     to_destroy.reserve(doomed.size());
     for (Object* o : doomed)
         if (!referenced.count(o)) to_destroy.push_back(o->instance_id);
-    const size_t kept = doomed.size() - to_destroy.size();
-    // By id: an embedded ScriptableObject's OnDisable/OnDestroy may destroy another doomed object first.
+    // Unwrapped objects run no managed code when destroyed; by id all the same.
     for (int32_t id : to_destroy)
         if (Object* o = find_object(id)) destroy_immediate(o);
-    RLOG("scene", "UnloadScene(%d): reclaimed %zu objects of the scene file, kept %zu still referenced", handle,
-         doomed.size() - kept, kept);
+    RLOG("scene",
+         "UnloadScene(%d): reclaimed %zu objects of the scene file, kept %zu still referenced and %zu seen by scripts",
+         handle, to_destroy.size(), doomed.size() - to_destroy.size(), wrapped);
 }
 
 }  // namespace
@@ -2496,14 +2519,15 @@ int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t b
     return h;
 }
 
-int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index, int32_t load_mode) {
-    int32_t idx = resolve_build_index(name_or_path, build_index);
-    if (idx < 0) {
-        RWARN("scene", "LoadScene('%s', %d): scene not found in BuildSettings", name_or_path.c_str(), build_index);
-        return 0;
-    }
+namespace {
+
+// A scene load once its build index is known: the Single unload, the scene's objects (`fill`: assets::load_scene, or
+// an empty scene for tests), Awake/OnEnable (then `after_awake`, tests only), activeSceneChanged, sceneLoaded.
+int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t load_mode,
+                       const std::function<bool(assets::LoadedScene&)>& fill,
+                       const std::function<void(int32_t)>& after_awake) {
     SceneOpScope scope;
-    DeferActiveSceneChanged defer_active;
+    DeferActiveSceneChanged defer_active(load_mode == 0);
     if (load_mode == 0) {
         // LoadSceneMode.Single: unload all currently loaded scenes (DontDestroyOnLoad objects have handle -1).
         std::vector<int32_t> to_unload;
@@ -2511,7 +2535,7 @@ int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index,
         for (int32_t h : to_unload) unload_scene_runtime(h);
     }
     assets::LoadedScene loaded;
-    if (!assets::load_scene(idx, loaded)) {
+    if (!fill(loaded)) {
         RERROR("scene", "LoadScene(%d '%s'): assets::load_scene failed", idx, name_or_path.c_str());
         return 0;
     }
@@ -2533,11 +2557,40 @@ int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index,
     for (int32_t id : loaded_script_ids) {
         if (MonoBehaviour* mb = live_mono_behaviour(id)) awake_and_enable(mb);
     }
-    fire_scene_loaded_event(rec.handle, load_mode);
+    if (after_awake) after_awake(rec.handle);
+    // A Single load (or an additive load into an empty scene list) made this scene active: reported here, after
+    // Awake/OnEnable and before sceneLoaded.
     defer_active.release();
     notify_active_scene_changed();
+    fire_scene_loaded_event(rec.handle, load_mode);
     return rec.handle;
 }
+
+}  // namespace
+
+int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index, int32_t load_mode) {
+    int32_t idx = resolve_build_index(name_or_path, build_index);
+    if (idx < 0) {
+        RWARN("scene", "LoadScene('%s', %d): scene not found in BuildSettings", name_or_path.c_str(), build_index);
+        return 0;
+    }
+    return run_scene_load(
+        idx, name_or_path, load_mode, [&](assets::LoadedScene& loaded) { return assets::load_scene(idx, loaded); }, {});
+}
+
+int32_t load_empty_scene_for_test(const std::string& name, int32_t load_mode, void (*on_awake)(int32_t handle)) {
+    return run_scene_load(
+        -1, name, load_mode,
+        [&](assets::LoadedScene& loaded) {
+            loaded.path = name;
+            return true;
+        },
+        [&](int32_t handle) {
+            if (on_awake) on_awake(handle);
+        });
+}
+
+void set_scene_loaded_observer_for_test(SceneLoadedObserver observer) { g_scene_loaded_observer = observer; }
 
 intptr_t create_completed_async_op() {
     auto op = std::make_shared<AsyncOpState>();
