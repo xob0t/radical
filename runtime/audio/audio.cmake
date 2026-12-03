@@ -56,6 +56,7 @@ target_compile_options(radical_vorbis PRIVATE -w)
 # radical_serialize, it uses core/log.h and leaves log.cpp to whoever links it.
 add_library(radical_audio STATIC
   runtime/audio/fsb5.cpp
+  runtime/audio/bank_io.cpp
   runtime/audio/decoder.cpp
   runtime/audio/clip.cpp
   runtime/audio/mixer.cpp

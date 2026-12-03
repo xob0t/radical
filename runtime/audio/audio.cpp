@@ -10,10 +10,12 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
+#include "audio/bank_io.h"
 #include "audio/output.h"
 #include "audio/worker_log.h"
 #include "core/log.h"
@@ -98,6 +100,7 @@ struct CachedFsb5Bank {
 };
 
 std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
+std::unordered_set<AudioClip*> g_owned_fsb5_clips;  // runtime clips owned by create_fsb5_clip(); main thread
 uint64_t g_clip_reads = 0;
 std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;  // under g_files_mutex: the loader opens them
 std::mutex g_files_mutex;
@@ -373,62 +376,30 @@ std::shared_ptr<SharedFile> shared_file(const std::string& full) {
     return file;
 }
 
-// Reuses an already-opened SharedFile for `full`, or adopts `opened` so multi-candidate probing
-// never logs spurious errors for non-matching candidate directories.
-std::shared_ptr<SharedFile> adopt_shared_file(const std::string& full, std::unique_ptr<ser::IFile> opened) {
-    if (!opened) return nullptr;
-    auto file = std::make_shared<SharedFile>(std::move(opened), [full] { return ser::default_file_system().open(full); });
-    std::lock_guard<std::mutex> lock(g_files_mutex);
-    auto [it, added] = g_files.emplace(full, file);
-    if (!added && it->second) return it->second;
-    it->second = file;
-    return file;
-}
+std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& raw_path,
+                                                            const std::string& streaming_dir,
+                                                            const std::string& data_dir, std::string& matched_path,
+                                                            std::string* error) {
+    // Resolve and verify containment on the opened OS handle in strict precedence order
+    // (StreamingAssets before data_dir) so an earlier absolute-path hit in data_dir can never
+    // shadow a StreamingAssets bank and symlinks/junctions outside the roots are always blocked.
+    SandboxedBankFile opened;
+    if (!open_sandboxed_bank(raw_path, streaming_dir, data_dir, opened, error)) return nullptr;
+    matched_path = opened.canonical_path;
 
-std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::vector<std::string>& candidates,
-                                                            std::string& matched_path, std::string* error) {
-    // Fast path: already parsed and cached under one of the resolved candidates.
     {
         std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
-        for (const std::string& cand : candidates) {
-            auto it = g_fsb5_banks.find(cand);
-            if (it != g_fsb5_banks.end()) {
-                matched_path = cand;
-                return it->second;
-            }
-        }
-    }
-
-    // Open the first existing candidate (without caching misses so fallback candidates work).
-    std::shared_ptr<SharedFile> file;
-    for (const std::string& cand : candidates) {
-        {
-            std::lock_guard<std::mutex> lock(g_files_mutex);
-            auto it = g_files.find(cand);
-            if (it != g_files.end() && it->second) {
-                file = it->second;
-                matched_path = cand;
-                break;
-            }
-        }
-        if (std::unique_ptr<ser::IFile> f = ser::default_file_system().open(cand)) {
-            file = adopt_shared_file(cand, std::move(f));
-            matched_path = cand;
-            break;
-        }
-    }
-    if (!file) {
-        if (error) *error = "cannot open bank file";
-        return nullptr;
+        auto it = g_fsb5_banks.find(opened.cache_key);
+        if (it != g_fsb5_banks.end()) return it->second;
     }
 
     auto cached = std::make_shared<CachedFsb5Bank>();
-    cached->file = file;
-    FileBytes whole(file, 0, file->size());
+    cached->file = std::move(opened.file);
+    FileBytes whole(cached->file, 0, cached->file->size());
     if (!parse_fsb5_bank(whole, cached->bank, error, &cached->location)) return nullptr;
 
     std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
-    auto [it, added] = g_fsb5_banks.emplace(matched_path, cached);
+    auto [it, added] = g_fsb5_banks.emplace(opened.cache_key, std::move(cached));
     return it->second;
 }
 
@@ -617,6 +588,7 @@ void clip_gone(AudioClip* clip) {
     g_background_primes.erase(std::remove(g_background_primes.begin(), g_background_primes.end(), clip),
                               g_background_primes.end());
     g_prime_backlog.erase(std::remove(g_prime_backlog.begin(), g_prime_backlog.end(), clip), g_prime_backlog.end());
+    g_owned_fsb5_clips.erase(clip);
     g_clips.erase(clip);
 }
 
@@ -628,15 +600,10 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
     const std::string& streaming_dir = player::state.streaming_assets_path;
     const std::string data_dir = !player::state.data_path.empty() ? player::state.data_path
                                                                   : (assets::is_open() ? assets::db().data_dir() : "");
-    std::vector<std::string> candidates;
     std::string err;
-    if (!resolve_bank_path(bank_path, streaming_dir, data_dir, candidates, &err)) {
-        RWARN("audio", "CreateFsb5Clip('%s', %d): %s", bank_path.c_str(), subsound_index, err.c_str());
-        return nullptr;
-    }
-
     std::string matched;
-    std::shared_ptr<const CachedFsb5Bank> bank = open_fsb5_bank_cached(candidates, matched, &err);
+    std::shared_ptr<const CachedFsb5Bank> bank =
+        open_fsb5_bank_cached(bank_path, streaming_dir, data_dir, matched, &err);
     if (!bank) {
         RWARN("audio", "CreateFsb5Clip('%s', %d): %s", bank_path.c_str(), subsound_index, err.c_str());
         return nullptr;
@@ -693,8 +660,21 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
     clip->compression_format = s.codec == Codec::Vorbis ? 1 : 0;
     clip->preload_audio_data = false;
     clip->load_in_background = false;
+    clip->set_samples(s.samples);
+    g_owned_fsb5_clips.insert(clip);
     g_clips[clip] = std::move(audio);
     return clip;
+}
+
+void release_fsb5_clip(AudioClip* clip) {
+    if (!clip || !g_clip_tables_alive) return;
+    if (g_owned_fsb5_clips.erase(clip) == 0) return;
+    delete clip;
+}
+
+void clear_fsb5_bank_cache() {
+    std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+    g_fsb5_banks.clear();
 }
 
 void end_frame(double dt) {
@@ -790,37 +770,49 @@ void log_starts(const Mixer& m) {
 }  // namespace
 
 void shutdown() {
-    if (!g.mixer) return;
-    g.quit.store(true);
-    g.thread.join();
-    g.mixer->stop_workers();  // before the files, the clips and the trace they use go
-    if (g.output) g.output->close();
-    g.mixer->collect();
-    log_starts(*g.mixer);
-    const Mixer::PrimeStats ps = g.mixer->prime_stats();
-    if (ps.queued || !g_prime_backlog.empty())
-        RLOG("audio", "primes: %llu queued, %llu primed (their start kept), %llu left for their first play (no room for "
-             "their start; %llu of them read to know it), %llu read for a play first, %llu left; the loader's reads "
-             "%.0f ms, its waits before them %.0f ms; read-ahead %.2f MiB, of it primes %.2f MiB%s",
-             (unsigned long long)ps.queued, (unsigned long long)ps.primed, (unsigned long long)ps.no_room,
-             (unsigned long long)ps.no_room_reads, (unsigned long long)ps.played_first,
-             (unsigned long long)(ps.queued - ps.primed - ps.no_room - ps.played_first), ps.seconds * 1000,
-             ps.gave_way_seconds * 1000, double(ClipAudio::read_ahead_used()) / (1024.0 * 1024.0),
-             double(ClipAudio::read_ahead_primed()) / (1024.0 * 1024.0),
-             g_prime_backlog.empty() ? "" : (", " + std::to_string(g_prime_backlog.size()) + " never queued").c_str());
-    const Mixer::Stats& s = g.mixer->stats();
-    RLOG("audio", "mixer: %llu blocks (dspTime %.3f s), %llu voices started, %llu ended, peak %llu at once, "
-         "%llu underruns, %llu blocks over the real-voice limit, %llu stolen; longest start delay %.1f ms",
-         (unsigned long long)s.blocks.load(), g.mixer->dsp_time(), (unsigned long long)s.voices_started.load(),
-         (unsigned long long)s.voices_ended.load(), (unsigned long long)s.peak_voices.load(),
-         (unsigned long long)s.underruns.load(), (unsigned long long)s.virtual_blocks.load(),
-         (unsigned long long)s.stolen.load(), double(s.start_delay_max.load()) * 1000.0 / double(g.mixer->rate()));
-    uint64_t memory = 0, ahead = 0;
-    size_t loaded = 0;
-    for (auto& [clip, audio] : g_clips)
-        if (audio && audio->ready()) memory += audio->memory_bytes(), ahead += audio->read_ahead_bytes(), loaded++;
-    RLOG("audio", "clips: %zu with data, %.1f MiB of it in memory, %.1f MiB read ahead", loaded,
-         double(memory) / (1024.0 * 1024.0), double(ahead) / (1024.0 * 1024.0));
+    if (g.mixer) {
+        g.quit.store(true);
+        g.thread.join();
+        g.mixer->stop_workers();  // before the files, the clips and the trace they use go
+        if (g.output) g.output->close();
+        g.mixer->collect();
+        log_starts(*g.mixer);
+        const Mixer::PrimeStats ps = g.mixer->prime_stats();
+        if (ps.queued || !g_prime_backlog.empty())
+            RLOG("audio", "primes: %llu queued, %llu primed (their start kept), %llu left for their first play (no room for "
+                 "their start; %llu of them read to know it), %llu read for a play first, %llu left; the loader's reads "
+                 "%.0f ms, its waits before them %.0f ms; read-ahead %.2f MiB, of it primes %.2f MiB%s",
+                 (unsigned long long)ps.queued, (unsigned long long)ps.primed, (unsigned long long)ps.no_room,
+                 (unsigned long long)ps.no_room_reads, (unsigned long long)ps.played_first,
+                 (unsigned long long)(ps.queued - ps.primed - ps.no_room - ps.played_first), ps.seconds * 1000,
+                 ps.gave_way_seconds * 1000, double(ClipAudio::read_ahead_used()) / (1024.0 * 1024.0),
+                 double(ClipAudio::read_ahead_primed()) / (1024.0 * 1024.0),
+                 g_prime_backlog.empty() ? "" : (", " + std::to_string(g_prime_backlog.size()) + " never queued").c_str());
+        const Mixer::Stats& s = g.mixer->stats();
+        RLOG("audio", "mixer: %llu blocks (dspTime %.3f s), %llu voices started, %llu ended, peak %llu at once, "
+             "%llu underruns, %llu blocks over the real-voice limit, %llu stolen; longest start delay %.1f ms",
+             (unsigned long long)s.blocks.load(), g.mixer->dsp_time(), (unsigned long long)s.voices_started.load(),
+             (unsigned long long)s.voices_ended.load(), (unsigned long long)s.peak_voices.load(),
+             (unsigned long long)s.underruns.load(), (unsigned long long)s.virtual_blocks.load(),
+             (unsigned long long)s.stolen.load(), double(s.start_delay_max.load()) * 1000.0 / double(g.mixer->rate()));
+        uint64_t memory = 0, ahead = 0;
+        size_t loaded = 0;
+        for (auto& [clip, audio] : g_clips)
+            if (audio && audio->ready()) memory += audio->memory_bytes(), ahead += audio->read_ahead_bytes(), loaded++;
+        RLOG("audio", "clips: %zu with data, %.1f MiB of it in memory, %.1f MiB read ahead", loaded,
+             double(memory) / (1024.0 * 1024.0), double(ahead) / (1024.0 * 1024.0));
+    }
+    while (!g_owned_fsb5_clips.empty()) {
+        auto it = g_owned_fsb5_clips.begin();
+        AudioClip* c = *it;
+        g_owned_fsb5_clips.erase(it);
+        delete c;
+    }
+    clear_fsb5_bank_cache();
+    {
+        std::lock_guard<std::mutex> lock(g_files_mutex);
+        g_files.clear();
+    }
 }
 
 }  // namespace radical::audio

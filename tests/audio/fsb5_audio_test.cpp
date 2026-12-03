@@ -5,15 +5,21 @@
 #include <vorbis/vorbisenc.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "audio/bank_io.h"
 #include "audio/clip.h"
 #include "audio/decoder.h"
 #include "audio/fsb5.h"
@@ -364,6 +370,36 @@ void test_fsb5_multi_subsound() {
         check(!parse_fsb5_all(bad.data(), bad.size(), bad.size(), parsed, &err),
               "fsb5_all: out-of-order subsound offsets rejected");
     }
+    {
+        // Out-of-range sample rate override (extra chunk type 2 = 0x7fffffff) rejected to prevent 32-bit overflow.
+        SoundSpec bad_rate = s2;
+        ExtraChunkSpec rc{2, {}};
+        put32(rc.body, 0x7fffffffu);
+        bad_rate.chunks.push_back(rc);
+        auto bad = build_fsb5(Codec::PCM16, {bad_rate}, 1, 0);
+        check(!parse_fsb5_all(bad.data(), bad.size(), bad.size(), parsed, &err),
+              "fsb5_all: absurd sample rate override (0x7fffffff) rejected");
+        check(!parse_fsb5(bad.data(), bad.size(), bad.size(), first, &err),
+              "parse_fsb5: absurd sample rate override (0x7fffffff) rejected");
+        check(!ClipAudio::from_pcm16("bad_rate", std::vector<int16_t>(32, 0), 1, kMaxSampleRate + 1),
+              "from_pcm16: rejects sample rate above kMaxSampleRate");
+    }
+    {
+        // Excessive sound count (> kMaxFsb5Sounds) and excessive header metadata size (> kMaxFsb5HeaderBytes).
+        auto bad = bank;
+        const uint32_t huge_sounds = kMaxFsb5Sounds + 1;
+        for (int i = 0; i < 4; i++) bad[8 + i] = uint8_t(huge_sounds >> (8 * i));
+        size_t huge_need = 999;
+        check(!parse_fsb5_all(bad.data(), bad.size(), UINT64_MAX, parsed, &err, &huge_need) && huge_need == 0,
+              "fsb5_all: sound count > kMaxFsb5Sounds rejected cleanly");
+
+        auto bad_hdr = bank;
+        const uint32_t huge_shdr = uint32_t(kMaxFsb5HeaderBytes) + 1024;
+        for (int i = 0; i < 4; i++) bad_hdr[0x0c + i] = uint8_t(huge_shdr >> (8 * i));
+        huge_need = 999;
+        check(!parse_fsb5_all(bad_hdr.data(), bad_hdr.size(), UINT64_MAX, parsed, &err, &huge_need) && huge_need == 0,
+              "fsb5_all: sample_headers > kMaxFsb5HeaderBytes rejected cleanly");
+    }
 }
 
 void test_riff_bounded_io_and_vorbis_clamp() {
@@ -540,6 +576,72 @@ void test_bank_path_sandboxing() {
     check(!resolve_bank_path("C:Master.bank", sa, data, cands, &err), "sandbox: drive-relative path rejected");
     check(!resolve_bank_path("Master.bank:ads", sa, data, cands, &err), "sandbox: NTFS ADS rejected");
     check(!resolve_bank_path("StreamingAssets/", sa, data, cands, &err), "sandbox: trailing slash directory rejected");
+
+    // Real filesystem containment, StreamingAssets precedence, and symlink/junction escape rejection.
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path(ec) / "radical_fsb5_sandbox_test";
+    fs::remove_all(base, ec);
+    const fs::path data_dir = base / "Game_Data";
+    const fs::path sa_dir = data_dir / "StreamingAssets";
+    const fs::path outside_dir = base / "Outside";
+    fs::create_directories(sa_dir, ec);
+    fs::create_directories(outside_dir, ec);
+    auto write_tag = [](const fs::path& p, const char* tag) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(tag, std::streamsize(std::strlen(tag)));
+    };
+    write_tag(sa_dir / "Same.bank", "SA_COPY!");
+    write_tag(data_dir / "Same.bank", "DATA_CP!");
+    write_tag(data_dir / "OnlyData.bank", "ONLYDATA");
+    write_tag(outside_dir / "Secret.bank", "SECRET!!");
+
+    const std::string sa_s = sa_dir.generic_string();
+    const std::string data_s = data_dir.generic_string();
+    SandboxedBankFile opened;
+    // Opening Data/Same.bank by absolute path works, and a subsequent relative "Same.bank" still
+    // resolves strictly to StreamingAssets/Same.bank first.
+    check(open_sandboxed_bank((data_dir / "Same.bank").generic_string(), sa_s, data_s, opened, &err),
+          "sandbox_open: absolute path inside Data accepted");
+    {
+        char buf[9] = {};
+        check(opened.file && opened.file->read(0, buf, 8) && std::memcmp(buf, "DATA_CP!", 8) == 0,
+              "sandbox_open: absolute Data/Same.bank reads Data copy");
+    }
+    check(open_sandboxed_bank("Same.bank", sa_s, data_s, opened, &err),
+          "sandbox_open: relative Same.bank opens");
+    {
+        char buf[9] = {};
+        check(opened.file && opened.file->read(0, buf, 8) && std::memcmp(buf, "SA_COPY!", 8) == 0,
+              "sandbox_open: relative lookup prefers StreamingAssets over Data");
+    }
+    check(open_sandboxed_bank("OnlyData.bank", sa_s, data_s, opened, &err),
+          "sandbox_open: relative fallback to Data works");
+    check(!open_sandboxed_bank((outside_dir / "Secret.bank").generic_string(), sa_s, data_s, opened, &err),
+          "sandbox_open: absolute outside path rejected");
+
+#ifdef _WIN32
+    // Create a Windows NTFS directory junction inside StreamingAssets pointing to Outside/.
+    // Junction creation does not require administrator privileges.
+    const fs::path link_dir = sa_dir / "EscapeJunction";
+    const std::string mklink_cmd =
+        "cmd /c mklink /J \"" + link_dir.string() + "\" \"" + outside_dir.string() + "\" >nul 2>&1";
+    if (std::system(mklink_cmd.c_str()) == 0) {
+        check(!open_sandboxed_bank("EscapeJunction/Secret.bank", sa_s, data_s, opened, &err),
+              "sandbox_open: Windows directory junction escaping root is rejected");
+        const std::string rmdir_cmd = "cmd /c rmdir \"" + link_dir.string() + "\" >nul 2>&1";
+        std::system(rmdir_cmd.c_str());
+    }
+#else
+    const fs::path link_dir = sa_dir / "EscapeLink";
+    fs::create_directory_symlink(outside_dir, link_dir, ec);
+    if (!ec) {
+        check(!open_sandboxed_bank("EscapeLink/Secret.bank", sa_s, data_s, opened, &err),
+              "sandbox_open: POSIX symlink escaping root is rejected");
+        fs::remove(link_dir, ec);
+    }
+#endif
+    fs::remove_all(base, ec);
 }
 
 void test_mixer_pitch_and_scheduled_end() {
@@ -668,6 +770,108 @@ void test_mixer_pitch_and_scheduled_end() {
         float peak = 0;
         for (float v : out2) peak = std::max(peak, std::fabs(v));
         check(peak < 1e-6f, "scheduled end before start: produces silence");
+    }
+
+    // 5. Pitch == 0 and negative pitch pause silently (no DC held sample), resume cleanly, and honor scheduled end.
+    {
+        std::vector<int16_t> dc(4800, 16384);  // constant +0.5
+        auto dc_clip = ClipAudio::from_pcm16("dc_pitch0", dc, 1, kRate);
+
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source s;
+        s.loop = true;
+        m.set_clip(s, dc_clip);
+        m.play(s);
+
+        std::vector<float> out(512 * 2, 0.0f);
+        m.render(out.data(), 512);
+        check(out[256 * 2] > 0.4f, "pitch pause: audible at pitch 1.0");
+
+        s.pitch = 0.0f;
+        m.update_params(s);
+        std::fill(out.begin(), out.end(), 0.0f);
+        m.render(out.data(), 512);
+        float peak0 = 0;
+        for (float v : out) peak0 = std::max(peak0, std::fabs(v));
+        check(peak0 < 1e-6f && m.is_playing(s), "pitch 0.0: emits silence without holding DC and keeps voice alive");
+
+        s.pitch = -1.0f;
+        m.update_params(s);
+        std::fill(out.begin(), out.end(), 0.0f);
+        m.render(out.data(), 512);
+        float peak_neg = 0;
+        for (float v : out) peak_neg = std::max(peak_neg, std::fabs(v));
+        check(peak_neg < 1e-6f && m.is_playing(s), "pitch < 0: emits silence without crashing");
+
+        s.pitch = 1.0f;
+        m.update_params(s);
+        std::fill(out.begin(), out.end(), 0.0f);
+        m.render(out.data(), 512);
+        check(out[256 * 2] > 0.4f, "pitch resume: audible again after returning to pitch 1.0");
+
+        // Scheduled end still fires while pitch is 0.
+        s.pitch = 0.0f;
+        m.update_params(s);
+        m.set_scheduled_end(s, m.dsp_time() + 128.0 / double(kRate));
+        m.render(out.data(), 512);
+        m.collect();
+        check(!m.is_playing(s), "pitch 0.0: honors SetScheduledEndTime");
+    }
+
+    // 6. Extreme schedule timestamps, tiny positive pitch, and deferred voice expiring while unopened.
+    {
+        std::vector<int16_t> dc(4800, 16384);
+        auto dc_clip = ClipAudio::from_pcm16("dc_extreme", dc, 1, kRate);
+
+        MixerConfig cfg;
+        cfg.rate = kRate;
+        cfg.block = kBlock;
+        cfg.frame_driven = true;
+        Mixer m(cfg);
+        Source s;
+        s.pitch = 1e-35f;  // tiny positive pitch: 1.0 / ratio overflows int64_t if unguarded
+        m.set_clip(s, dc_clip);
+        m.play(s, Mixer::When::AtDsp, 0.01);
+        m.set_scheduled_start(s, 1e300);  // out-of-range double must be ignored cleanly
+        m.set_scheduled_end(s, 0.0);      // past end time must clamp safely in 64-bit
+        std::vector<float> out(512 * 2, 0.0f);
+        m.render(out.data(), 512);
+        m.collect();
+        check(!m.is_playing(s), "extreme timestamps & tiny pitch: cleanly ends without UB or overrun");
+
+        // Deferred voice waiting for an unopened stream expires on SetScheduledEndTime without waiting for I/O.
+        MixerConfig rt_cfg;
+        rt_cfg.rate = kRate;
+        rt_cfg.block = kBlock;
+        rt_cfg.frame_driven = false;
+        Mixer m_rt(rt_cfg);
+        // Deferred clip whose opener returns null? No, even a Pending clip before worker opens it:
+        // Wait: in frame_driven=false, render() doesn't open streams synchronously on mixer thread,
+        // and if open_bank fails or blocks, let's test an unopened stream expiring immediately!
+        // Create a deferred clip with a gate so its opener blocks until we release it.
+        std::atomic<bool> allow_open{false};
+        auto slow_clip = ClipAudio::deferred(
+            "slow", LoadType::Streaming, 1, kRate, 4800,
+            [&allow_open](std::string* e, double*) -> std::shared_ptr<Bytes> {
+                while (!allow_open.load()) std::this_thread::yield();
+                if (e) *e = "cancelled";
+                return nullptr;
+            });
+        Source s_def;
+        m_rt.set_clip(s_def, slow_clip);
+        m_rt.play(s_def);
+        m_rt.set_scheduled_end(s_def, 0.0);  // already expired at frame 0
+        std::vector<float> out_rt(512 * 2, 0.0f);
+        m_rt.render(out_rt.data(), 512);
+        m_rt.collect();
+        const bool expired_while_unopened = !m_rt.is_playing(s_def);
+        allow_open.store(true);
+        m_rt.stop_workers();
+        check(expired_while_unopened, "deferred voice: expires on SetScheduledEndTime while stream is still unopened");
     }
 }
 

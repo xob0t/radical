@@ -62,6 +62,11 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
         }
         mixer_decodable_ = mixer_dec;
         channels_ = clip_->channels();
+        if (capacity_frames == 0 || capacity_frames > SIZE_MAX / size_t(channels_)) {
+            fail();
+            if (times) times->ok = false;
+            return Opening::Failed;
+        }
         capacity_ = capacity_frames;
         ring_.resize(capacity_ * size_t(channels_));
         position_ = decoder_->position();
@@ -541,12 +546,15 @@ size_t Mixer::capacity_for(const ClipAudio& clip) const {
     // Streamed voices target stream_buffer_ms (3 s in real-time runs) so storage stalls never drain the ring,
     // capped by the clip's own length (above the 0.5 s floor) so short clips don't over-allocate.
     if (clip.mixer_decodable()) return size_t(std::max(4096, config_.block * 4));
-    const size_t floor = size_t(std::max(clip.rate() / 2, config_.block * 8));
+    const int safe_rate = std::clamp(clip.rate(), 1, kMaxSampleRate);
+    const int64_t floor_frames = std::max<int64_t>(safe_rate / 2, int64_t(config_.block) * 8);
     const int buf_ms = std::max(500, config_.stream_buffer_ms);
-    const size_t target = size_t(std::max<int64_t>(int64_t(floor), int64_t(clip.rate()) * buf_ms / 1000));
-    if (clip.length() > 0 && uint64_t(clip.length()) < uint64_t(target))
-        return std::max(floor, size_t(clip.length()));
-    return target;
+    constexpr int64_t kMaxRingFrames = 16 * 1024 * 1024;
+    const int64_t target_frames = std::min<int64_t>(
+        kMaxRingFrames, std::max<int64_t>(floor_frames, int64_t(safe_rate) * buf_ms / 1000));
+    if (clip.length() > 0 && clip.length() < target_frames)
+        return size_t(std::max<int64_t>(floor_frames, clip.length()));
+    return size_t(target_frames);
 }
 
 void Mixer::collect() {
@@ -734,9 +742,13 @@ void Mixer::play(Source& s, When when, double value) {
         push(std::move(c));
         return;
     }
+    constexpr double kInt64Limit = 9223372036854775808.0;
     double at = -1;
-    if (when == When::AtDsp && value > 0) at = value * double(config_.rate);
-    else if (when == When::AfterSeconds && value > 0) at = double(dsp_frames()) + value * double(config_.rate);
+    if (std::isfinite(value)) {
+        if (when == When::AtDsp && value > 0) at = value * double(config_.rate);
+        else if (when == When::AfterSeconds && value > 0) at = double(dsp_frames()) + value * double(config_.rate);
+    }
+    if (!std::isfinite(at) || at >= kInt64Limit) at = -1;
     if (at > double(dsp_frames())) s.scheduled_start = at;
 
     auto* v = new Voice();
@@ -896,10 +908,13 @@ int64_t Mixer::position(const Source& s) const {
 
 void Mixer::set_scheduled_start(Source& s, double dsp_time) {
     if (!main_alive(s) || s.scheduled_start < 0 || !std::isfinite(dsp_time)) return;  // Unity: only for a PlayScheduled sound not yet started
+    const double at = dsp_time <= 0.0 ? 0.0 : dsp_time * double(config_.rate);
+    constexpr double kInt64Limit = 9223372036854775808.0;
+    if (!std::isfinite(at) || at >= kInt64Limit) return;
     Command c(Command::ScheduleStart);
     c.src = s.shared;
     c.serial = s.serial;
-    c.at = std::max(0.0, dsp_time) * double(config_.rate);
+    c.at = at;
     s.scheduled_start = c.at;
     if (s.record > 0 && s.record <= start_records_.size()) {  // its delay is from the new time (the mixer's due too)
         StartRecord& r = start_records_[s.record - 1];
@@ -1167,8 +1182,10 @@ void Mixer::mix_block(float* out) {
             const Stream& st = *v->stream;
             if (!st.opened()) {
                 // Its stream isn't open yet (a first play, or a seek): the voice waits, silent, its cursor still.
-                // A clip that can't be read or decoded ends it.
-                if (st.drained()) finish_voice(*v);
+                // A clip that can't be read or decoded ends it; so does a scheduled end that falls in or before
+                // this block.
+                const bool expired = v->end_at <= now || (!paused_all_ && v->end_at < now + n);
+                if (st.drained() || expired) finish_voice(*v);
                 else waiting++;
                 continue;
             }
@@ -1261,10 +1278,20 @@ double Mixer::start_time(const Voice& v, int64_t now) const {
 
 int64_t Mixer::first_output(const Voice& v, int64_t now) const {
     const double t = start_time(v, now);
-    const float pitch = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 100.0f) : 0.0f;
+    constexpr double kInt64MaxD = 9223372036854774784.0;  // largest double strictly < 2^63
+    const float pitch = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 3.0f) : 0.0f;
     const double ratio = double(pitch) * double(v.clip_rate) / double(config_.rate);
-    if (ratio <= 0) return std::max(now, int64_t(std::ceil(t)));
-    return std::max(now, int64_t(std::floor(t - 1.0 / ratio)) + 1);
+    double candidate = 0.0;
+    if (ratio <= 0.0) {
+        candidate = std::ceil(t);
+    } else {
+        const double step_back = 1.0 / ratio;
+        if (!std::isfinite(step_back) || step_back >= t - double(now)) return now;
+        candidate = std::floor(t - step_back) + 1.0;
+    }
+    if (!std::isfinite(candidate) || candidate >= kInt64MaxD) return INT64_MAX;
+    if (candidate <= double(now)) return now;
+    return std::max(now, int64_t(candidate));
 }
 
 bool Mixer::Voice::advance(bool loop_now) {
@@ -1305,12 +1332,13 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     int e = n;
     bool ends_here = false;
     if (v.end_at < now + n) {
-        e = std::max(s, int(v.end_at - now));
+        const int64_t rel_end = std::clamp<int64_t>(v.end_at - now, int64_t(s), int64_t(n));
+        e = int(rel_end);
         ends_here = true;
     }
     Stream& st = *v.stream;
     const bool loop = st.loop.load();
-    const float pitch = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 100.0f) : 0.0f;
+    const float pitch = std::isfinite(v.pitch) ? std::clamp(v.pitch, 0.0f, 3.0f) : 0.0f;
     const double ratio = double(pitch) * double(v.clip_rate) / double(config_.rate);
     const uint64_t step = uint64_t(std::llround(ratio * 4294967296.0));
     // Where the resampler starts: before the first frame (a silent one) at a fraction.
@@ -1335,7 +1363,11 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     if (!v.started) {
         v.started = true;
         stats_.voices_started++;
-        const int64_t delay = std::max<int64_t>(0, int64_t(std::floor(double(k0) - v.due)));
+        constexpr double kInt64MaxD = 9223372036854774784.0;
+        const double raw_delay = std::floor(double(k0) - v.due);
+        const int64_t delay = !std::isfinite(raw_delay) || raw_delay <= 0.0
+                                  ? 0
+                                  : (raw_delay >= kInt64MaxD ? INT64_MAX : int64_t(raw_delay));
         frame_starts_.fetch_add(1, std::memory_order_relaxed);
         for (int64_t m = frame_delay_max_.load(std::memory_order_relaxed);
              delay > m && !frame_delay_max_.compare_exchange_weak(m, delay, std::memory_order_relaxed);) {
@@ -1367,6 +1399,15 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
     }
     const float gl0 = v.gl, gr0 = v.gr;
     const bool ramp = gl0 != tl || gr0 != tr;
+
+    // Pitch <= 0 pauses playback progression and emits silence (reverse playback is not supported)
+    // rather than holding and repeating the last sample as DC; scheduled ends still apply.
+    if (ratio <= 0.0) {
+        v.gl = tl;
+        v.gr = tr;
+        if (ends_here) finish_voice(v);
+        return;
+    }
 
     if (!v.primed) {
         v.primed = true;

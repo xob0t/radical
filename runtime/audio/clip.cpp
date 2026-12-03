@@ -501,7 +501,7 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
 
 std::shared_ptr<ClipAudio> ClipAudio::from_pcm16(const std::string& name, std::vector<int16_t> samples, int channels,
                                                  int rate) {
-    if (channels < 1 || channels > kMaxChannels || rate <= 0) return nullptr;
+    if (channels < 1 || channels > kMaxChannels || rate <= 0 || rate > kMaxSampleRate) return nullptr;
     auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
     clip->name_ = name;
     clip->original_codec_ = Codec::PCM16;

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <new>
 
 #include "audio/decoder.h"
 
@@ -49,7 +50,12 @@ bool parse_sound_record(const uint8_t* d, uint64_t& e, uint64_t header_end, Code
                 if (csize >= 1) out.channels = body[0];
                 break;
             case 2:  // sample rate
-                if (csize >= 4) out.rate = int(le32(body));
+                if (csize >= 4) {
+                    const uint32_t raw_rate = le32(body);
+                    if (raw_rate == 0 || raw_rate > uint32_t(kMaxSampleRate))
+                        return fail(error, "FSB5 sound has out-of-range sample rate");
+                    out.rate = int(raw_rate);
+                }
                 break;
             case 3:  // loop points, end inclusive
                 if (csize >= 8) {
@@ -73,6 +79,7 @@ bool parse_sound_record(const uint8_t* d, uint64_t& e, uint64_t header_end, Code
     }
 
     if (out.channels <= 0 || out.rate <= 0) return fail(error, "FSB5 sound without channels or rate");
+    if (out.rate > kMaxSampleRate) return fail(error, "FSB5 sound has out-of-range sample rate");
     if (out.channels > kMaxChannels) return fail(error, "FSB5 sound has more than 8 channels");
     if (out.samples < 0) return fail(error, "FSB5 sound with a negative length");
     return true;
@@ -233,9 +240,11 @@ bool parse_fsb5(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Sound& ou
     const uint32_t mode = le32(d + 0x18);
     const uint64_t base = version == 0 ? 0x40 : 0x3c;
     if (sounds == 0) return fail(error, "FSB5 bank without sounds");
+    if (sounds > kMaxFsb5Sounds) return fail(error, "FSB5 bank exceeds maximum sound count");
     // At least one whole sample record (its 8-byte packed header; extra chunks are checked as read).
     if (sample_headers < 8) return fail(error, "FSB5 sample headers too short for one sound");
     const uint64_t header_end = base + uint64_t(sample_headers);
+    if (header_end > kMaxFsb5HeaderBytes) return fail(error, "FSB5 sample headers exceed maximum metadata size");
     if (bank_size && header_end > bank_size) return fail(error, "FSB5 sample headers past the bank");
     if (header_end > size) {
         if (need && header_end <= SIZE_MAX) *need = size_t(header_end);
@@ -282,9 +291,11 @@ bool parse_fsb5_all(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Bank&
     const uint32_t mode = le32(d + 0x18);
     const uint64_t base = version == 0 ? 0x40 : 0x3c;
     if (sounds == 0) return fail(error, "FSB5 bank without sounds");
+    if (sounds > kMaxFsb5Sounds) return fail(error, "FSB5 bank exceeds maximum sound count");
     if (uint64_t(sample_headers) < uint64_t(sounds) * 8u)
         return fail(error, "FSB5 sample headers too short for declared sounds");
     const uint64_t header_end = base + uint64_t(sample_headers);
+    if (header_end > kMaxFsb5HeaderBytes) return fail(error, "FSB5 sample headers exceed maximum metadata size");
     if (bank_size && header_end > bank_size) return fail(error, "FSB5 sample headers past the bank");
     if (header_end > size) {
         if (need && header_end <= SIZE_MAX) *need = size_t(header_end);
@@ -299,9 +310,14 @@ bool parse_fsb5_all(const uint8_t* d, size_t size, uint64_t bank_size, Fsb5Bank&
     out.data_start = data_start;
     out.data_size = data_size;
     out.total_size = data_start + uint64_t(data_size);
-    out.sounds.resize(sounds);
-
-    std::vector<uint64_t> rel_offsets(sounds, 0);
+    std::vector<uint64_t> rel_offsets;
+    try {
+        out.sounds.resize(sounds);
+        rel_offsets.assign(sounds, 0);
+    } catch (const std::bad_alloc&) {
+        out = Fsb5Bank();
+        return fail(error, "out of memory parsing FSB5 sample headers");
+    }
     uint64_t e = base;
     for (uint32_t i = 0; i < sounds; i++) {
         if (!parse_sound_record(d, e, header_end, out.codec, out.sounds[i], rel_offsets[i], error)) {
@@ -398,9 +414,13 @@ bool parse_fsb5_bank(Bytes& file, Fsb5Bank& out, std::string* error, Fsb5Locatio
 
     size_t need = 0;
     if (!parse_fsb5_all(head.data(), head.size(), loc.size, out, error, &need)) {
-        if (need <= head.size() || need > loc.size) return false;
+        if (need <= head.size() || need > loc.size || need > kMaxFsb5HeaderBytes) return false;
         const size_t have = head.size();
-        head.resize(need);
+        try {
+            head.resize(need);
+        } catch (const std::bad_alloc&) {
+            return fail(error, "out of memory reading FSB5 sample headers");
+        }
         if (!file.read(loc.offset + have, head.data() + have, need - have))
             return fail(error, "cannot read FSB5 sample headers");
         if (!parse_fsb5_all(head.data(), head.size(), loc.size, out, error)) return false;

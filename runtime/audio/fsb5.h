@@ -40,6 +40,11 @@ const char* codec_name(Codec c);
 // The most channels a sound may have: banks with more are rejected (the mixer reads at most
 // this many per frame).
 constexpr int kMaxChannels = 8;
+// Sample rate and header metadata bounds: prevent malformed banks from overflowing stream buffer
+// calculations (especially on 32-bit Vita) or exhausting memory while reading sample headers.
+constexpr int kMaxSampleRate = 384000;
+constexpr uint32_t kMaxFsb5Sounds = 65536;
+constexpr size_t kMaxFsb5HeaderBytes = 16 * 1024 * 1024;
 
 struct VorbisSeekEntry {
     uint32_t sample;  // first sample the decoder outputs after restarting at `offset`

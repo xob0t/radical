@@ -136,7 +136,14 @@ RADICAL_ICALL("UnityEngine.AudioSource::SetPitch_Injected(System.IntPtr,System.S
     audio::MainCall timed;
     auto* s = source_of(self);
     if (!s || !std::isfinite(pitch)) return;
-    s->source.pitch = std::clamp(pitch, -100.0f, 100.0f);
+    s->source.pitch = std::clamp(pitch, -3.0f, 3.0f);
+    if (s->source.pitch < 0.0f) {
+        static bool warned_reverse = false;
+        if (!warned_reverse) {
+            RWARN("audio", "AudioSource.pitch < 0 (reverse playback) is not supported; treating as silent pause (logged once)");
+            warned_reverse = true;
+        }
+    }
     if (audio::Mixer* m = audio::mixer()) m->update_params(s->source);
 }
 
@@ -193,12 +200,38 @@ RADICAL_ICALL("UnityEngine.AudioSettings::get_dspTime()", double, audio_settings
     return m ? m->dsp_time() : 0.0;
 }
 
+// --- AudioClip metadata properties -----------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.AudioClip::get_samples_Injected(System.IntPtr)", int32_t, audio_clip_get_samples,
+              (intptr_t self)) {
+    audio::MainCall timed;
+    auto* c = object_cast<AudioClip>(self);
+    if (!c) return 0;
+    const int64_t n = c->samples();
+    if (n <= 0) return 0;
+    return n > INT32_MAX ? INT32_MAX : int32_t(n);
+}
+
+RADICAL_ICALL("UnityEngine.AudioClip::get_channels_Injected(System.IntPtr)", int32_t, audio_clip_get_channels,
+              (intptr_t self)) {
+    audio::MainCall timed;
+    auto* c = object_cast<AudioClip>(self);
+    return c ? c->channels : 0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioClip::get_frequency_Injected(System.IntPtr)", int32_t, audio_clip_get_frequency,
+              (intptr_t self)) {
+    audio::MainCall timed;
+    auto* c = object_cast<AudioClip>(self);
+    return c ? c->frequency : 0;
+}
+
 // static extern UnityEngine.AudioClip Radical.Audio.CreateFsb5Clip(string bankPath, int subsoundIndex, bool stream)
 //
 // Generic engine hook: creates a UnityEngine.AudioClip backed by one subsound of an FSB5 or RIFF
 // FEV/SND .bank file. Sandboxes `bankPath` to StreamingAssets / data directories, caches only the
-// bank's FSB5 header table once per path, and returns null on bad path, parse error, or out-of-range
-// subsound index.
+// bank's FSB5 header table once per canonical path, and returns null on bad path, parse error, or
+// out-of-range subsound index.
 RADICAL_ICALL("Radical.Audio::CreateFsb5Clip(System.String,System.Int32,System.Boolean)", Il2CppObject*,
               radical_audio_create_fsb5_clip, (Il2CppString* bank_path, int32_t subsound_index, bool stream)) {
     audio::MainCall timed;
@@ -207,10 +240,29 @@ RADICAL_ICALL("Radical.Audio::CreateFsb5Clip(System.String,System.Int32,System.B
     if (!clip) return nullptr;
     Il2CppObject* wrapper = assets::managed(clip);
     if (!wrapper) {
-        delete clip;
+        audio::release_fsb5_clip(clip);
         return nullptr;
     }
     return wrapper;
+}
+
+// static extern void Radical.Audio.ReleaseFsb5Clip(UnityEngine.AudioClip clip)
+// Releases a runtime AudioClip created by CreateFsb5Clip(), detaching its managed wrapper and
+// dropping its ClipAudio reference.
+RADICAL_ICALL("Radical.Audio::ReleaseFsb5Clip(UnityEngine.AudioClip)", void, radical_audio_release_fsb5_clip,
+              (Il2CppObject* clip_obj)) {
+    audio::MainCall timed;
+    if (!clip_obj) return;
+    intptr_t ptr = managed::cached_ptr(clip_obj);
+    auto* clip = object_cast<AudioClip>(ptr);
+    if (clip) audio::release_fsb5_clip(clip);
+}
+
+// static extern void Radical.Audio.ClearFsb5BankCache()
+// Clears cached FSB5 bank header tables and file handles.
+RADICAL_ICALL("Radical.Audio::ClearFsb5BankCache()", void, radical_audio_clear_fsb5_bank_cache, ()) {
+    audio::MainCall timed;
+    audio::clear_fsb5_bank_cache();
 }
 
 }  // namespace radical
