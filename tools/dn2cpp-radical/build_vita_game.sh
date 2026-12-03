@@ -87,8 +87,12 @@ cleanup() {
 trap cleanup EXIT
 
 verify_lock() {
+  if [ -z "$LOCK_PID" ] || ! kill -0 "$LOCK_PID" 2>/dev/null; then
+    echo "error: remote lock holder process exited; lost $LOCK_FILE" >&2
+    exit 1
+  fi
   local cur
-  cur=$(ssh "$HOST" "cat '$OWNER_FILE' 2>/dev/null || true")
+  cur=$(ssh "$HOST" "if flock -n '$LOCK_FILE' true 2>/dev/null; then echo UNLOCKED; else cat '$OWNER_FILE' 2>/dev/null || true; fi")
   if [ "$cur" != "$LOCK_TOKEN" ]; then
     echo "error: lost remote build lock $LOCK_FILE (expected $LOCK_TOKEN, got '$cur')" >&2
     exit 1
@@ -96,11 +100,7 @@ verify_lock() {
 }
 
 echo "acquiring remote build lock $LOCK_FILE on $HOST..."
-ssh "$HOST" "mkdir -p '$LOCK_DIR' && flock -x '$LOCK_FILE' bash -c '
-  printf \"%s\n\" \"$LOCK_TOKEN\" > \"$OWNER_FILE\"
-  echo ACQUIRED
-  read -r _
-'" < "$LOCK_IN" > "$LOCK_OUT" &
+ssh "$HOST" "mkdir -p '$LOCK_DIR' && flock -x '$LOCK_FILE' bash -c 'trap \"rm -f -- \\\"\\\$1\\\"\" EXIT; printf \"%s\n\" \"\$2\" > \"\$1\"; echo ACQUIRED; read -r _' _ '$OWNER_FILE' '$LOCK_TOKEN'" < "$LOCK_IN" > "$LOCK_OUT" &
 LOCK_PID=$!
 exec 3>"$LOCK_IN"
 read -r LOCK_STATUS < "$LOCK_OUT"
@@ -109,6 +109,7 @@ if [ "$LOCK_STATUS" != "ACQUIRED" ]; then
   exit 1
 fi
 
+verify_lock
 echo "building $TITLE_ID on $HOST (clean-room dn2cpp backend)"
 sync_radical_src "$BASE/src"
 sync_dir "$DN2CPP_U/runtime/core" "$BASE/dn2cpp/runtime/core"
