@@ -7,7 +7,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #ifdef __vita__
 #include <psp2/io/fcntl.h>
@@ -24,10 +28,29 @@ constexpr uint32_t kErrFileNotFound = 2;
 constexpr uint32_t kErrPathNotFound = 3;
 constexpr uint32_t kErrAccessDenied = 5;
 constexpr uint32_t kErrInvalidHandle = 6;
+constexpr uint32_t kErrWriteProtect = 19;
 constexpr uint32_t kErrNotSupported = 50;
 constexpr uint32_t kErrFileExists = 80;
 constexpr uint32_t kErrInvalidParam = 87;
+constexpr uint32_t kErrDiskFull = 112;
+constexpr uint32_t kErrNegativeSeek = 131;
+constexpr uint32_t kErrDirNotEmpty = 145;
 constexpr uint32_t kErrAlreadyExists = 183;
+
+std::mutex g_fd_table_mu;
+std::unordered_map<int, std::shared_ptr<std::mutex>> g_fd_mutexes;
+
+std::shared_ptr<std::mutex> get_fd_mutex(int fd) {
+    std::lock_guard<std::mutex> lk(g_fd_table_mu);
+    auto& m = g_fd_mutexes[fd];
+    if (!m) m = std::make_shared<std::mutex>();
+    return m;
+}
+
+void erase_fd_mutex(int fd) {
+    std::lock_guard<std::mutex> lk(g_fd_table_mu);
+    g_fd_mutexes.erase(fd);
+}
 
 void set_win_err(uint32_t err, int posix_err = 0) {
     g_last_error = err;
@@ -37,11 +60,22 @@ void set_win_err(uint32_t err, int posix_err = 0) {
 #ifdef __vita__
 uint32_t sce_err_to_win32(int rc) {
     uint32_t low = static_cast<uint32_t>(rc) & 0xFFFFu;
-    if (low == 2) return kErrFileNotFound;
-    if (low == 13) return kErrAccessDenied;
-    if (low == 17) return kErrAlreadyExists;
-    if (low == 22) return kErrInvalidParam;
-    return kErrAccessDenied;
+    switch (low) {
+        case 2:   return kErrFileNotFound;   // ENOENT
+        case 9:   return kErrInvalidHandle;  // EBADF
+        case 13:  return kErrAccessDenied;   // EACCES
+        case 17:  return kErrAlreadyExists;  // EEXIST
+        case 20:  return kErrPathNotFound;   // ENOTDIR
+        case 21:  return kErrAccessDenied;   // EISDIR
+        case 22:  return kErrInvalidParam;   // EINVAL
+        case 28:  return kErrDiskFull;       // ENOSPC
+        case 30:  return kErrWriteProtect;   // EROFS
+        case 39:
+        case 66:  return kErrDirNotEmpty;    // ENOTEMPTY
+        case 78:
+        case 88:  return kErrNotSupported;   // ENOSYS
+        default:  return kErrAccessDenied;
+    }
 }
 #endif
 
@@ -185,17 +219,76 @@ int32_t QueryUnbiasedInterruptTime(void* time_100ns) {
 }
 
 uint32_t GetFullPathNameW(void* file_name, uint32_t buffer_len, void* buffer, intptr_t file_part) {
-    (void)file_part;
     if (!file_name) {
         set_win_err(kErrInvalidParam, EINVAL);
         return 0;
     }
     const auto* src = static_cast<const uint16_t*>(file_name);
-    uint32_t len = 0;
-    while (src[len]) ++len;
+    if (src[0] == '\\' && src[1] == '\\' && src[2] == '?' && src[3] == '\\') src += 4;
+    std::u16string raw;
+    for (; *src; ++src) raw.push_back((*src == u'\\') ? u'/' : static_cast<char16_t>(*src));
+
+    // Determine root prefix: Vita device prefix (e.g. "ux0:/", "app0:/"), leading '/', or relative -> "app0:/".
+    std::u16string prefix;
+    size_t pos = 0;
+    size_t colon = raw.find(u':');
+    size_t first_slash = raw.find(u'/');
+    if (colon != std::u16string::npos && colon > 0 && (first_slash == std::u16string::npos || colon < first_slash)) {
+        prefix = raw.substr(0, colon + 1);
+        pos = colon + 1;
+        if (pos < raw.size() && raw[pos] == u'/') {
+            prefix.push_back(u'/');
+            ++pos;
+        }
+    } else if (!raw.empty() && raw[0] == u'/') {
+        prefix = u"/";
+        pos = 1;
+    } else {
+        prefix = u"app0:/";
+        pos = 0;
+    }
+
+    // Resolve '.' and '..' components.
+    std::vector<std::u16string> parts;
+    const bool trailing_slash = !raw.empty() && raw.back() == u'/';
+    while (pos < raw.size()) {
+        while (pos < raw.size() && raw[pos] == u'/') ++pos;
+        if (pos >= raw.size()) break;
+        size_t end = raw.find(u'/', pos);
+        if (end == std::u16string::npos) end = raw.size();
+        std::u16string seg = raw.substr(pos, end - pos);
+        if (seg == u".") {
+            // skip
+        } else if (seg == u"..") {
+            if (!parts.empty()) parts.pop_back();
+        } else {
+            parts.push_back(std::move(seg));
+        }
+        pos = end;
+    }
+
+    std::u16string norm = prefix;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) norm.push_back(u'/');
+        norm += parts[i];
+    }
+    if (trailing_slash && !parts.empty() && norm.back() != u'/') norm.push_back(u'/');
+
+    const uint32_t len = static_cast<uint32_t>(norm.size());
     if (buffer && buffer_len > len) {
         auto* dst = static_cast<uint16_t*>(buffer);
-        for (uint32_t i = 0; i <= len; ++i) dst[i] = (src[i] == '\\') ? '/' : src[i];
+        for (uint32_t i = 0; i < len; ++i) dst[i] = static_cast<uint16_t>(norm[i]);
+        dst[len] = 0;
+        if (file_part) {
+            auto** out_part = reinterpret_cast<uint16_t**>(file_part);
+            if (trailing_slash || parts.empty()) {
+                *out_part = nullptr;
+            } else {
+                size_t last_sep = norm.find_last_of(u"/:");
+                *out_part = (last_sep == std::u16string::npos) ? dst : (dst + last_sep + 1);
+            }
+        }
+        set_win_err(kErrSuccess, 0);
         return len;
     }
     return len + 1;
@@ -271,8 +364,17 @@ int32_t CloseHandle(intptr_t handle) {
         set_win_err(kErrInvalidHandle, EBADF);
         return 0;
     }
+    auto mu = get_fd_mutex(fd);
+    std::lock_guard<std::mutex> lk(*mu);
 #ifdef __vita__
-    sceIoClose(fd);
+    int rc = sceIoClose(fd);
+    erase_fd_mutex(fd);
+    if (rc < 0) {
+        set_win_err(sce_err_to_win32(rc), EIO);
+        return 0;
+    }
+#else
+    erase_fd_mutex(fd);
 #endif
     set_win_err(kErrSuccess, 0);
     return 1;
@@ -284,13 +386,25 @@ int32_t ReadFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_r
         set_win_err(kErrInvalidHandle, EBADF);
         return 0;
     }
+    if (num_bytes < 0 || (num_bytes > 0 && !buffer)) {
+        set_win_err(kErrInvalidParam, EINVAL);
+        return 0;
+    }
 #ifdef __vita__
+    auto mu = get_fd_mutex(fd);
+    std::lock_guard<std::mutex> lk(*mu);
+    int rc = 0;
     if (overlapped) {
         const auto* ov = static_cast<const WinOverlapped*>(overlapped);
         int64_t off = static_cast<int64_t>((static_cast<uint64_t>(ov->offset_high) << 32) | ov->offset);
-        sceIoLseek(fd, off, SCE_SEEK_SET);
+        if (off < 0) {
+            set_win_err(kErrNegativeSeek, EINVAL);
+            return 0;
+        }
+        rc = sceIoPread(fd, buffer, static_cast<SceSize>(num_bytes), static_cast<SceOff>(off));
+    } else {
+        rc = sceIoRead(fd, buffer, static_cast<SceSize>(num_bytes));
     }
-    int rc = sceIoRead(fd, buffer, static_cast<SceSize>(num_bytes));
     if (rc < 0) {
         set_win_err(sce_err_to_win32(rc), EIO);
         return 0;
@@ -313,13 +427,25 @@ int32_t WriteFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_
         set_win_err(kErrInvalidHandle, EBADF);
         return 0;
     }
+    if (num_bytes < 0 || (num_bytes > 0 && !buffer)) {
+        set_win_err(kErrInvalidParam, EINVAL);
+        return 0;
+    }
 #ifdef __vita__
+    auto mu = get_fd_mutex(fd);
+    std::lock_guard<std::mutex> lk(*mu);
+    int rc = 0;
     if (overlapped) {
         const auto* ov = static_cast<const WinOverlapped*>(overlapped);
         int64_t off = static_cast<int64_t>((static_cast<uint64_t>(ov->offset_high) << 32) | ov->offset);
-        sceIoLseek(fd, off, SCE_SEEK_SET);
+        if (off < 0) {
+            set_win_err(kErrNegativeSeek, EINVAL);
+            return 0;
+        }
+        rc = sceIoPwrite(fd, buffer, static_cast<SceSize>(num_bytes), static_cast<SceOff>(off));
+    } else {
+        rc = sceIoWrite(fd, buffer, static_cast<SceSize>(num_bytes));
     }
-    int rc = sceIoWrite(fd, buffer, static_cast<SceSize>(num_bytes));
     if (rc < 0) {
         set_win_err(sce_err_to_win32(rc), EIO);
         return 0;
@@ -342,8 +468,20 @@ int32_t FlushFileBuffers(intptr_t handle) {
         set_win_err(kErrInvalidHandle, EBADF);
         return 0;
     }
+#ifdef __vita__
+    auto mu = get_fd_mutex(fd);
+    std::lock_guard<std::mutex> lk(*mu);
+    int rc = sceIoSyncByFd(fd, 0);
+    if (rc < 0) {
+        set_win_err(sce_err_to_win32(rc), EIO);
+        return 0;
+    }
     set_win_err(kErrSuccess, 0);
     return 1;
+#else
+    set_win_err(kErrNotSupported, ENOSYS);
+    return 0;
+#endif
 }
 
 int32_t DeleteFileW(void* file_name) {
@@ -373,20 +511,34 @@ int32_t GetFileType(intptr_t handle) {
 
 int32_t GetFileInformationByHandleEx(intptr_t handle, int32_t info_class, void* info, uint32_t buf_size) {
     int fd = handle_to_fd(handle);
-    if (fd < 0 || !info) {
+    if (fd < 0) {
         set_win_err(kErrInvalidHandle, EBADF);
         return 0;
     }
+    if (!info) {
+        set_win_err(kErrInvalidParam, EINVAL);
+        return 0;
+    }
 #ifdef __vita__
-    if (info_class == 1 /* FileStandardInfo */ && buf_size >= sizeof(WinFileStandardInfo)) {
-        int64_t cur = sceIoLseek(fd, 0, SCE_SEEK_CUR);
-        int64_t end = sceIoLseek(fd, 0, SCE_SEEK_END);
-        if (cur >= 0) sceIoLseek(fd, cur, SCE_SEEK_SET);
+    if (info_class == 1 /* FileStandardInfo */) {
+        if (buf_size < sizeof(WinFileStandardInfo)) {
+            set_win_err(kErrInvalidParam, EINVAL);
+            return 0;
+        }
+        auto mu = get_fd_mutex(fd);
+        std::lock_guard<std::mutex> lk(*mu);
+        SceIoStat io_st{};
+        int rc = sceIoGetstatByFd(fd, &io_st);
+        if (rc < 0) {
+            set_win_err(sce_err_to_win32(rc), EIO);
+            return 0;
+        }
         auto* st = static_cast<WinFileStandardInfo*>(info);
         std::memset(st, 0, sizeof(*st));
-        st->allocation_size = (end > 0) ? end : 0;
-        st->end_of_file = (end > 0) ? end : 0;
+        st->allocation_size = (io_st.st_size > 0) ? io_st.st_size : 0;
+        st->end_of_file = (io_st.st_size > 0) ? io_st.st_size : 0;
         st->number_of_links = 1;
+        st->directory = SCE_S_ISDIR(io_st.st_mode) ? 1 : 0;
         set_win_err(kErrSuccess, 0);
         return 1;
     }
@@ -399,14 +551,42 @@ int32_t GetFileInformationByHandleEx(intptr_t handle, int32_t info_class, void* 
 
 int32_t SetFileInformationByHandle(intptr_t handle, int32_t info_class, void* info, uint32_t buf_size) {
     int fd = handle_to_fd(handle);
-    if (fd < 0 || !info) {
+    if (fd < 0) {
         set_win_err(kErrInvalidHandle, EBADF);
         return 0;
     }
+    if (!info) {
+        set_win_err(kErrInvalidParam, EINVAL);
+        return 0;
+    }
+#ifdef __vita__
+    if (info_class == 6 /* FileEndOfFileInfo */) {
+        if (buf_size < sizeof(int64_t)) {
+            set_win_err(kErrInvalidParam, EINVAL);
+            return 0;
+        }
+        int64_t new_len = *static_cast<const int64_t*>(info);
+        if (new_len < 0) {
+            set_win_err(kErrInvalidParam, EINVAL);
+            return 0;
+        }
+        auto mu = get_fd_mutex(fd);
+        std::lock_guard<std::mutex> lk(*mu);
+        SceIoStat io_st{};
+        io_st.st_size = static_cast<SceOff>(new_len);
+        int rc = sceIoChstatByFd(fd, &io_st, SCE_CST_SIZE);
+        if (rc < 0) {
+            set_win_err(sce_err_to_win32(rc), EIO);
+            return 0;
+        }
+        set_win_err(kErrSuccess, 0);
+        return 1;
+    }
+#endif
     (void)info_class;
     (void)buf_size;
-    set_win_err(kErrSuccess, 0);
-    return 1;
+    set_win_err(kErrNotSupported, ENOSYS);
+    return 0;
 }
 
 int32_t NtQueryInformationFile(intptr_t handle, void* io_status, void* file_info, uint32_t length,

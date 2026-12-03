@@ -67,6 +67,48 @@ sync_radical_src() {
   fi
 }
 
+LOCK_DIR="/opt/vita3k/radical/locks"
+LOCK_FILE="$LOCK_DIR/game-${TITLE_ID}-dn2cpp.lock"
+OWNER_FILE="$LOCK_DIR/game-${TITLE_ID}-dn2cpp.owner"
+LOCK_TOKEN="$(date +%s)-$$-$RANDOM"
+LOCK_TMP=$(mktemp -d)
+LOCK_IN="$LOCK_TMP/in"
+LOCK_OUT="$LOCK_TMP/out"
+mkfifo "$LOCK_IN" "$LOCK_OUT"
+LOCK_PID=""
+
+cleanup() {
+  if [ -n "$LOCK_PID" ]; then
+    exec 3>&- 2>/dev/null || true
+    wait "$LOCK_PID" 2>/dev/null || true
+  fi
+  rm -rf "$LOCK_TMP"
+}
+trap cleanup EXIT
+
+verify_lock() {
+  local cur
+  cur=$(ssh "$HOST" "cat '$OWNER_FILE' 2>/dev/null || true")
+  if [ "$cur" != "$LOCK_TOKEN" ]; then
+    echo "error: lost remote build lock $LOCK_FILE (expected $LOCK_TOKEN, got '$cur')" >&2
+    exit 1
+  fi
+}
+
+echo "acquiring remote build lock $LOCK_FILE on $HOST..."
+ssh "$HOST" "mkdir -p '$LOCK_DIR' && flock -x '$LOCK_FILE' bash -c '
+  printf \"%s\n\" \"$LOCK_TOKEN\" > \"$OWNER_FILE\"
+  echo ACQUIRED
+  read -r _
+'" < "$LOCK_IN" > "$LOCK_OUT" &
+LOCK_PID=$!
+exec 3>"$LOCK_IN"
+read -r LOCK_STATUS < "$LOCK_OUT"
+if [ "$LOCK_STATUS" != "ACQUIRED" ]; then
+  echo "error: failed to acquire remote build lock $LOCK_FILE" >&2
+  exit 1
+fi
+
 echo "building $TITLE_ID on $HOST (clean-room dn2cpp backend)"
 sync_radical_src "$BASE/src"
 sync_dir "$DN2CPP_U/runtime/core" "$BASE/dn2cpp/runtime/core"
@@ -74,28 +116,37 @@ sync_dir "$DN2CPP_U/third_party/bdwgc-upstream" "$BASE/dn2cpp/third_party/bdwgc-
 sync_dir "$CPP_U" "$BASE/pkg/cpp"
 scp -q "$CFG_U" "$HOST:$BASE/pkg/radical-game.txt"
 
-ssh "$HOST" "mkdir -p /opt/vita3k/radical/locks && flock /opt/vita3k/radical/locks/game-${TITLE_ID}-dn2cpp.lock bash -c '
-  set -e
+verify_lock
+ssh "$HOST" "set -e
   docker rm -f radical-dn2cpp-game-${TITLE_ID} >/dev/null 2>&1 || true
-  docker run --rm --name radical-dn2cpp-game-${TITLE_ID} -v $BASE:/w -w /w vitasdk/vitasdk bash -c \"
+  docker run --rm --name radical-dn2cpp-game-${TITLE_ID} -v $BASE:/w -w /w vitasdk/vitasdk bash -c '
     set -e
     cmake -S /w/src -B /w/build -G Ninja \
-      -DCMAKE_TOOLCHAIN_FILE=\\\$VITASDK/share/vita.toolchain.cmake \
+      -DCMAKE_TOOLCHAIN_FILE=\$VITASDK/share/vita.toolchain.cmake \
       -DCMAKE_BUILD_TYPE=Release \
       -DRADICAL_VITA_GAME=/w/pkg \
       -DRADICAL_AOT_BACKEND=dn2cpp \
       -DDN2CPP_ROOT=/w/dn2cpp \
       -DRADICAL_VITA_HEAP_MB=${HEAP_MB} \
       -DRADICAL_DN2CPP_OPT=${OPT} > /w/cmake.log 2>&1 || { tail -40 /w/cmake.log; exit 1; }
-    ninja -C /w/build -k 20 -j${JOBS} > /w/build.log 2>&1 || { grep -E \\\"error:|undefined reference|FAILED\\\" /w/build.log | head -100; exit 1; }
+    ninja -C /w/build -k 20 -j${JOBS} > /w/build.log 2>&1 || { grep -E \"error:|undefined reference|FAILED\" /w/build.log | head -100; exit 1; }
     arm-vita-eabi-size -A /w/build/radical_vita_game > /w/build/size.txt
+    sha256sum /w/build/radical_vita_game.vpk | awk \"{print \\\$1}\" > /w/build/radical_vita_game.vpk.sha256
     ls -la /w/build/radical_vita_game.vpk /w/build/eboot.bin
-  \"
-'"
+  '
+"
 
+verify_lock
+REMOTE_SHA=$(ssh "$HOST" "cat '$BASE/build/radical_vita_game.vpk.sha256'")
 mkdir -p "$OUT_U"
 scp -q "$HOST:$BASE/build/radical_vita_game.vpk" \
        "$HOST:$BASE/build/size.txt" \
        "$HOST:$BASE/build/radical_vita_game.map" \
        "$HOST:$BASE/build.log" "$OUT_U/"
-echo "VPK: $OUT_U/radical_vita_game.vpk"
+LOCAL_SHA=$(sha256sum "$OUT_U/radical_vita_game.vpk" | awk '{print $1}')
+if [ "$LOCAL_SHA" != "$REMOTE_SHA" ]; then
+  echo "error: downloaded VPK sha256 mismatch (remote=$REMOTE_SHA local=$LOCAL_SHA)" >&2
+  exit 1
+fi
+verify_lock
+echo "VPK: $OUT_U/radical_vita_game.vpk (sha256=$LOCAL_SHA)"
