@@ -5,6 +5,7 @@
 // - two threads each holding an ObjectSnapshot and each destroying an Object do not AB-BA deadlock.
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -326,6 +327,135 @@ int main() {
         delete base_ctrl;
         delete clip_over;
         delete clip_orig;
+    }
+
+    // 11. Transform::set_parent(..., world_position_stays=true) preserves position, rotation, and lossy scale.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        auto* p = new Transform();
+        p->local_position = {10.0f, -5.0f, 2.0f};
+        p->local_scale = {2.0f, 4.0f, 0.5f};
+
+        auto* c = new Transform();
+        c->local_position = {14.0f, 3.0f, 5.0f};
+        c->local_scale = {3.0f, 6.0f, 1.5f};
+
+        c->set_parent(p, true);
+        Vector3 wp = c->position();
+        Vector3 ws = c->lossy_scale();
+        expect(approx(wp.x, 14.0f) && approx(wp.y, 3.0f) && approx(wp.z, 5.0f),
+               "Transform::set_parent(parent, true) preserves world position");
+        expect(approx(ws.x, 3.0f) && approx(ws.y, 6.0f) && approx(ws.z, 1.5f),
+               "Transform::set_parent(parent, true) preserves lossy scale");
+        expect(approx(c->local_scale.x, 1.5f) && approx(c->local_scale.y, 1.5f) && approx(c->local_scale.z, 3.0f),
+               "Transform::set_parent(parent, true) computes local_scale relative to parent");
+
+        c->set_parent(nullptr, true);
+        wp = c->position();
+        ws = c->lossy_scale();
+        expect(approx(wp.x, 14.0f) && approx(wp.y, 3.0f) && approx(wp.z, 5.0f) &&
+                   approx(ws.x, 3.0f) && approx(ws.y, 6.0f) && approx(ws.z, 1.5f),
+               "Transform::set_parent(nullptr, true) preserves world position and lossy scale");
+
+        delete c;
+        delete p;
+    }
+
+    // 12. Animator::cross_fade_in_fixed_time honours fixedTimeOffset (seconds) and normalizedTransitionTime.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        auto* clip_a = new AnimationClip();
+        clip_a->length = 1.0f;
+        auto* clip_b = new AnimationClip();
+        clip_b->length = 4.0f;
+
+        auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+        ctrl->clips.push_back(clip_a);
+        ctrl->clips.push_back(clip_b);
+        RuntimeAnimatorController::Layer layer;
+        RuntimeAnimatorController::State s0;
+        s0.name_hash = 100u;
+        s0.clip_index = 0;
+        s0.speed = 1.0f;
+        RuntimeAnimatorController::State s1;
+        s1.name_hash = 200u;
+        s1.clip_index = 1;
+        s1.speed = 1.0f;
+        layer.states.push_back(s0);
+        layer.states.push_back(s1);
+        ctrl->layers.push_back(layer);
+
+        auto* anim = new Animator();
+        anim->controller = ctrl;
+        anim->play(100, 0, 0.0f);
+        // Crossfade over 1.0s starting at 50% transition progress, 1.0s into clip_b (length 4.0s -> 0.25 normalized).
+        anim->cross_fade_in_fixed_time(200, 1.0f, 0, 1.0f, 0.5f);
+        float next_nt = 0.0f;
+        const auto* ns = anim->next_state(0, &next_nt);
+        expect(anim->is_in_transition(0) && ns != nullptr && ns->name_hash == 200u && anim->next_clip(0) == clip_b,
+               "Animator::cross_fade_in_fixed_time enters transition to target state and clip");
+        expect(approx(next_nt, 0.25f),
+               "Animator::cross_fade_in_fixed_time converts fixedTimeOffset seconds into normalized time");
+        // Advance 0.4s: still in transition (0.5 + 0.4 = 0.9 < 1.0).
+        anim->advance(0.4f, 0.4f);
+        expect(anim->is_in_transition(0), "Animator remains in transition while transition_time < duration");
+        // Advance 0.2s: transition completes (0.9 + 0.2 = 1.1 >= 1.0); target state promoted with 0.25 + 0.6/4 = 0.40.
+        anim->advance(0.2f, 0.2f);
+        float cur_nt = 0.0f;
+        const auto* cs = anim->current_state(0, &cur_nt);
+        expect(!anim->is_in_transition(0) && cs != nullptr && cs->name_hash == 200u && approx(cur_nt, 0.40f),
+               "Animator promotes next state when fixed-time transition finishes");
+
+        // Zero duration switches immediately and applies fixedTimeOffset.
+        anim->cross_fade_in_fixed_time(100, 0.0f, 0, 0.3f, 0.0f);
+        cs = anim->current_state(0, &cur_nt);
+        expect(!anim->is_in_transition(0) && cs != nullptr && cs->name_hash == 100u && approx(cur_nt, 0.3f),
+               "Animator::cross_fade_in_fixed_time with zero duration switches immediately at fixedTimeOffset");
+
+        delete anim;
+        delete ctrl;
+        delete clip_b;
+        delete clip_a;
+    }
+
+    // 13. NativeRectOffset and NativeAnimationCurve storage, evaluation, and lifetime safety.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        NativeRectOffset* ro = create_rect_offset(30, 10, 5, 15);
+        intptr_t ro_ptr = reinterpret_cast<intptr_t>(ro);
+        NativeRectOffset* found_ro = rect_offset_from_ptr(ro_ptr);
+        expect(found_ro == ro && found_ro->left == 30 && found_ro->right == 10 && found_ro->top == 5 &&
+                   found_ro->bottom == 15,
+               "NativeRectOffset stores padding values and resolves by pointer");
+        destroy_rect_offset(ro_ptr);
+        expect(rect_offset_from_ptr(ro_ptr) == nullptr, "NativeRectOffset invalidates after destroy");
+
+        NativeKeyframe ks[2] = {};
+        ks[0].time = 0.0f;
+        ks[0].value = 0.0f;
+        ks[0].out_tangent = 2.0f;
+        ks[1].time = 1.0f;
+        ks[1].value = 2.0f;
+        ks[1].in_tangent = 2.0f;
+        NativeAnimationCurve* curve = create_animation_curve(ks, 2, 8, 2);
+        intptr_t c_ptr = reinterpret_cast<intptr_t>(curve);
+        expect(animation_curve_from_ptr(c_ptr) == curve && approx(curve->evaluate(0.5f), 1.0f) &&
+                   approx(curve->evaluate(-1.0f), 0.0f) && approx(curve->evaluate(1.25f), 0.5f),
+               "NativeAnimationCurve evaluates linear/Hermite segments and wrap modes");
+        destroy_animation_curve(c_ptr);
+        expect(animation_curve_from_ptr(c_ptr) == nullptr, "NativeAnimationCurve invalidates after destroy");
+    }
+
+    // 14. Destroyed instance_id is never resolved after slot reuse.
+    {
+        auto* first = new Placeholder();
+        const int32_t first_id = first->instance_id;
+        delete first;
+        auto* second = new Placeholder();
+        expect(find_object(first_id) == nullptr && find_object(second->instance_id) == second &&
+                   second->instance_id != first_id,
+               "find_object() rejects destroyed instance_id even after slot reuse");
+        delete second;
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);

@@ -102,32 +102,6 @@ bool is_scene_object(Object* o) {
     return true;
 }
 
-// --- AsyncOperation ----------------------------------------------------------------------------
-
-// The native side of an AsyncOperation. Every operation here completes when it is created.
-struct AsyncOp {
-    bool done = true;
-    float progress = 1.0f;
-    int32_t priority = 0;
-    bool allow_scene_activation = true;
-    void* managed_handle = nullptr;  // weak: the managed object owns us (InternalDestroy)
-};
-std::mutex g_ops_mutex;
-std::unordered_set<AsyncOp*> g_ops;
-
-AsyncOp* new_op() {
-    auto* op = new AsyncOp();
-    std::lock_guard<std::mutex> lock(g_ops_mutex);
-    g_ops.insert(op);
-    return op;
-}
-
-AsyncOp* op_from(intptr_t p) {
-    std::lock_guard<std::mutex> lock(g_ops_mutex);
-    auto* op = reinterpret_cast<AsyncOp*>(p);
-    return g_ops.count(op) ? op : nullptr;
-}
-
 }  // namespace
 
 // --- Resources -----------------------------------------------------------------------------------
@@ -142,7 +116,7 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAsyncInternal_Injected(Unit
     // Loads now; the managed ResourceRequest's asset getter calls Resources.Load, which then
     // finds the object cached.
     load_resource(managed::to_utf8(path), class_of(type));
-    return reinterpret_cast<intptr_t>(new_op());
+    return player::create_completed_async_op();
 }
 
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",
@@ -190,60 +164,46 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected(System.Int
 }
 
 RADICAL_ICALL("UnityEngine.Resources::UnloadUnusedAssets_Injected()", intptr_t, resources_unload_unused, ()) {
-    return reinterpret_cast<intptr_t>(new_op());
+    return player::create_completed_async_op();
 }
 
 // --- AsyncOperation ------------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.AsyncOperation::InternalSetManagedObject(System.IntPtr,UnityEngine.AsyncOperation)", void,
               async_set_managed, (intptr_t ptr, Il2CppObject* self)) {
-    if (AsyncOp* op = op_from(ptr)) {
-        if (op->managed_handle) il2cpp::il2cpp_gchandle_free(op->managed_handle);
-        op->managed_handle = self ? il2cpp::il2cpp_gchandle_new_weakref(self, false) : nullptr;
-    }
+    player::async_op_set_managed(ptr, self);
 }
 
 RADICAL_ICALL("UnityEngine.AsyncOperation::InternalDestroy(System.IntPtr)", void, async_destroy, (intptr_t ptr)) {
-    AsyncOp* op = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_ops_mutex);
-        op = reinterpret_cast<AsyncOp*>(ptr);
-        if (!g_ops.erase(op)) return;
-    }
-    if (op->managed_handle) il2cpp::il2cpp_gchandle_free(op->managed_handle);
-    delete op;
+    player::async_op_destroy(ptr);
 }
 
 RADICAL_ICALL("UnityEngine.AsyncOperation::get_isDone_Injected(System.IntPtr)", bool, async_is_done, (intptr_t ptr)) {
-    AsyncOp* op = op_from(ptr);
-    return op ? op->done : true;
+    return player::async_op_is_done(ptr);
 }
 
 RADICAL_ICALL("UnityEngine.AsyncOperation::get_progress_Injected(System.IntPtr)", float, async_progress, (intptr_t ptr)) {
-    AsyncOp* op = op_from(ptr);
-    return op ? op->progress : 1.0f;
+    return player::async_op_progress(ptr);
 }
 
 RADICAL_ICALL("UnityEngine.AsyncOperation::get_priority_Injected(System.IntPtr)", int32_t, async_get_priority,
               (intptr_t ptr)) {
-    AsyncOp* op = op_from(ptr);
-    return op ? op->priority : 0;
+    return player::async_op_get_priority(ptr);
 }
 
 RADICAL_ICALL("UnityEngine.AsyncOperation::set_priority_Injected(System.IntPtr,System.Int32)", void, async_set_priority,
               (intptr_t ptr, int32_t value)) {
-    if (AsyncOp* op = op_from(ptr)) op->priority = value;
+    player::async_op_set_priority(ptr, value);
 }
 
 RADICAL_ICALL("UnityEngine.AsyncOperation::get_allowSceneActivation_Injected(System.IntPtr)", bool,
               async_get_allow_activation, (intptr_t ptr)) {
-    AsyncOp* op = op_from(ptr);
-    return op ? op->allow_scene_activation : true;
+    return player::async_op_get_allow_activation(ptr);
 }
 
 RADICAL_ICALL("UnityEngine.AsyncOperation::set_allowSceneActivation_Injected(System.IntPtr,System.Boolean)", void,
               async_set_allow_activation, (intptr_t ptr, bool value)) {
-    if (AsyncOp* op = op_from(ptr)) op->allow_scene_activation = value;
+    player::async_op_set_allow_activation(ptr, value);
 }
 
 // --- Object lookup -----------------------------------------------------------------------------
@@ -343,8 +303,8 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::LoadSceneAsy
               (ManagedSpanWrapper* scene_name, int32_t scene_build_index, LoadSceneParameters* params,
                bool must_complete_next_frame)) {
     int32_t mode = params ? params->load_scene_mode : 0;
-    player::load_scene_runtime(managed::to_utf8(scene_name), scene_build_index, mode);
-    return reinterpret_cast<intptr_t>(new_op());
+    return player::queue_load_scene_async(managed::to_utf8(scene_name), scene_build_index, mode,
+                                          must_complete_next_frame);
 }
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::UnloadSceneNameIndexInternal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean,UnityEngine.SceneManagement.UnloadSceneOptions,System.Boolean&)",
@@ -353,7 +313,7 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::UnloadSceneN
                bool* out_success)) {
     bool ok = player::unload_scene_by_name_or_index(managed::to_utf8(scene_name), scene_build_index);
     if (out_success) *out_success = ok;
-    return ok ? reinterpret_cast<intptr_t>(new_op()) : 0;
+    return ok ? player::create_completed_async_op() : 0;
 }
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::get_sceneCount()", int32_t, scene_manager_count, ()) {
@@ -403,7 +363,7 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::UnloadSceneInternal_Inj
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::UnloadSceneAsyncInternal_Injected(UnityEngine.SceneManagement.Scene&,UnityEngine.SceneManagement.UnloadSceneOptions)",
               intptr_t, scene_manager_unload_async_internal, (int32_t* scene, int32_t options)) {
     bool ok = scene && player::unload_scene_runtime(*scene);
-    return ok ? reinterpret_cast<intptr_t>(new_op()) : 0;
+    return ok ? player::create_completed_async_op() : 0;
 }
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::MoveGameObjectToScene_Injected(System.IntPtr,UnityEngine.SceneManagement.Scene&)",
@@ -411,50 +371,40 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::MoveGameObjectToScene_I
     if (scene) player::move_game_object_to_scene(object_cast<GameObject>(go), *scene);
 }
 
-RADICAL_ICALL("UnityEngine.SceneManagement.Scene::IsValidInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
-              bool, scene_is_valid, (int32_t* handle)) {
-    return handle && player::find_scene(*handle) != nullptr;
-}
+namespace {
 
-RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetPathInternal_Injected(UnityEngine.SceneManagement.SceneHandle&,UnityEngine.Bindings.ManagedSpanWrapper&)",
-              void, scene_get_path, (int32_t* handle, ManagedSpanWrapper* ret)) {
-    const player::SceneRecord* s = handle ? player::find_scene(*handle) : nullptr;
+bool scene_is_valid_impl(int32_t handle) { return player::find_scene(handle) != nullptr; }
+
+void scene_get_path_impl(int32_t handle, ManagedSpanWrapper* ret) {
+    const player::SceneRecord* s = player::find_scene(handle);
     managed::set_out_string(ret, s ? s->path : std::string());
 }
 
-RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetNameInternal_Injected(UnityEngine.SceneManagement.SceneHandle&,UnityEngine.Bindings.ManagedSpanWrapper&)",
-              void, scene_get_name, (int32_t* handle, ManagedSpanWrapper* ret)) {
-    const player::SceneRecord* s = handle ? player::find_scene(*handle) : nullptr;
+void scene_get_name_impl(int32_t handle, ManagedSpanWrapper* ret) {
+    const player::SceneRecord* s = player::find_scene(handle);
     managed::set_out_string(ret, s ? s->name : std::string());
 }
 
-RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetIsLoadedInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
-              bool, scene_get_is_loaded, (int32_t* handle)) {
-    const player::SceneRecord* s = handle ? player::find_scene(*handle) : nullptr;
+bool scene_get_is_loaded_impl(int32_t handle) {
+    const player::SceneRecord* s = player::find_scene(handle);
     return s && s->loaded;
 }
 
-RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetLoadingStateInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
-              int32_t, scene_get_loading_state, (int32_t* handle)) {
-    const player::SceneRecord* s = handle ? player::find_scene(*handle) : nullptr;
+int32_t scene_get_loading_state_impl(int32_t handle) {
+    const player::SceneRecord* s = player::find_scene(handle);
     return (s && s->loaded) ? 2 : 0;  // LoadingState.Loaded = 2
 }
 
-RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetBuildIndexInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
-              int32_t, scene_get_build_index, (int32_t* handle)) {
-    const player::SceneRecord* s = handle ? player::find_scene(*handle) : nullptr;
+int32_t scene_get_build_index_impl(int32_t handle) {
+    const player::SceneRecord* s = player::find_scene(handle);
     return s ? s->build_index : -1;
 }
 
-RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetRootCountInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
-              int32_t, scene_get_root_count, (int32_t* handle)) {
-    return handle ? int32_t(player::scene_root_game_objects(*handle).size()) : 0;
-}
+int32_t scene_get_root_count_impl(int32_t handle) { return int32_t(player::scene_root_game_objects(handle).size()); }
 
-RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetRootGameObjectsInternal_Injected(UnityEngine.SceneManagement.SceneHandle&,System.Object)",
-              void, scene_get_root_game_objects, (int32_t* handle, Il2CppObject* result_list)) {
-    if (!handle || !result_list) return;
-    std::vector<GameObject*> roots = player::scene_root_game_objects(*handle);
+void scene_get_root_game_objects_impl(int32_t handle, Il2CppObject* result_list) {
+    if (!result_list) return;
+    std::vector<GameObject*> roots = player::scene_root_game_objects(handle);
     Il2CppClass* list_class = il2cpp::il2cpp_object_get_class(result_list);
     FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_items");
     FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_size");
@@ -471,4 +421,88 @@ RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetRootGameObjectsInternal_Inj
     managed::store_ref(result_list, lb + il2cpp::il2cpp_field_get_offset(items_f), reinterpret_cast<Il2CppObject*>(arr));
     int32_t sz = int32_t(wrappers.size());
     std::memcpy(lb + il2cpp::il2cpp_field_get_offset(size_f), &sz, sizeof sz);
+}
+
+}  // namespace
+
+// Unity 6000.3 Scene icalls (SceneHandle& by ref).
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::IsValidInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
+              bool, scene_is_valid, (int32_t* handle)) {
+    return handle && scene_is_valid_impl(*handle);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetPathInternal_Injected(UnityEngine.SceneManagement.SceneHandle&,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, scene_get_path, (int32_t* handle, ManagedSpanWrapper* ret)) {
+    scene_get_path_impl(handle ? *handle : 0, ret);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetNameInternal_Injected(UnityEngine.SceneManagement.SceneHandle&,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, scene_get_name, (int32_t* handle, ManagedSpanWrapper* ret)) {
+    scene_get_name_impl(handle ? *handle : 0, ret);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetIsLoadedInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
+              bool, scene_get_is_loaded, (int32_t* handle)) {
+    return handle && scene_get_is_loaded_impl(*handle);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetLoadingStateInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
+              int32_t, scene_get_loading_state, (int32_t* handle)) {
+    return handle ? scene_get_loading_state_impl(*handle) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetBuildIndexInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
+              int32_t, scene_get_build_index, (int32_t* handle)) {
+    return handle ? scene_get_build_index_impl(*handle) : -1;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetRootCountInternal_Injected(UnityEngine.SceneManagement.SceneHandle&)",
+              int32_t, scene_get_root_count, (int32_t* handle)) {
+    return handle ? scene_get_root_count_impl(*handle) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetRootGameObjectsInternal_Injected(UnityEngine.SceneManagement.SceneHandle&,System.Object)",
+              void, scene_get_root_game_objects, (int32_t* handle, Il2CppObject* result_list)) {
+    if (handle) scene_get_root_game_objects_impl(*handle, result_list);
+}
+
+// Unity 6000.0 Scene icalls (Int32 handle by value).
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::IsValidInternal(System.Int32)", bool, scene_is_valid_6000_0,
+              (int32_t handle)) {
+    return scene_is_valid_impl(handle);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetPathInternal_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, scene_get_path_6000_0, (int32_t handle, ManagedSpanWrapper* ret)) {
+    scene_get_path_impl(handle, ret);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetNameInternal_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, scene_get_name_6000_0, (int32_t handle, ManagedSpanWrapper* ret)) {
+    scene_get_name_impl(handle, ret);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetIsLoadedInternal(System.Int32)", bool, scene_get_is_loaded_6000_0,
+              (int32_t handle)) {
+    return scene_get_is_loaded_impl(handle);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetLoadingStateInternal(System.Int32)", int32_t,
+              scene_get_loading_state_6000_0, (int32_t handle)) {
+    return scene_get_loading_state_impl(handle);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetBuildIndexInternal(System.Int32)", int32_t,
+              scene_get_build_index_6000_0, (int32_t handle)) {
+    return scene_get_build_index_impl(handle);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetRootCountInternal(System.Int32)", int32_t,
+              scene_get_root_count_6000_0, (int32_t handle)) {
+    return scene_get_root_count_impl(handle);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetRootGameObjectsInternal(System.Int32,System.Object)", void,
+              scene_get_root_game_objects_6000_0, (int32_t handle, Il2CppObject* result_list)) {
+    scene_get_root_game_objects_impl(handle, result_list);
 }

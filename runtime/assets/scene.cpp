@@ -296,6 +296,9 @@ bool load_scene(int index, LoadedScene& out) {
         return false;
     }
     // Every object of the file, in file order: Unity creates the whole scene before any message.
+    // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
+    // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
+    SceneLoadScope load_scope(f);
     for (const ser::ObjectInfo& o : f->objects()) {
         Object* obj = load(ser::ObjectHandle{f, &o});
         if (auto* go = dynamic_cast<GameObject*>(obj)) out.game_objects.push_back(go);
@@ -306,7 +309,7 @@ bool load_scene(int index, LoadedScene& out) {
             if (mb->game_object) out.scripts.push_back(mb);
     }
     std::stable_sort(out.scripts.begin(), out.scripts.end(),
-                     [](const MonoBehaviour* a, const MonoBehaviour* b) { return execution_order(a) < execution_order(b); });
+                     [](const MonoBehaviour* a, const MonoBehaviour* b) { return a->execution_order < b->execution_order; });
     RLOG("scene", "%s (%s): %zu objects, %zu GameObjects, %zu scripts", out.file.c_str(), out.path.c_str(),
          f->objects().size(), out.game_objects.size(), out.scripts.size());
     for (GameObject* go : out.game_objects) {

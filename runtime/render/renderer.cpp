@@ -2050,4 +2050,9 @@ void release_temporary(RenderTexture* rt) {
     rt->temporary_last_used = g_frame;
 }
 
+void forget_temporary(RenderTexture* rt) {
+    if (!rt) return;
+    g_temporaries.erase(std::remove(g_temporaries.begin(), g_temporaries.end(), rt), g_temporaries.end());
+}
+
 }  // namespace radical::render

@@ -53,6 +53,23 @@ serialize::ObjectHandle handle_of(const Object* o);
 bool from_scene(const Object* o);
 // Removes a destroyed object from the asset/scene load cache so reloading its scene makes fresh objects.
 void forget_object(const Object* o);
+// Replaces a cached serialized object with a newly created replacement (e.g. Transform -> RectTransform upgrade).
+void replace_object(const Object* old_obj, Object* new_obj);
+
+// Scoped per-scene-load cache: while active for a scene file, load() and adopt() for objects in
+// that file resolve within this scope instead of the global persistent cache, so loading the same
+// scene multiple times (or reloading after DontDestroyOnLoad) always creates distinct copies.
+class SceneLoadScope {
+public:
+    explicit SceneLoadScope(const serialize::SerializedFile* scene_file);
+    ~SceneLoadScope();
+    SceneLoadScope(const SceneLoadScope&) = delete;
+    SceneLoadScope& operator=(const SceneLoadScope&) = delete;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
 // Every persistent object loaded so far, in load order.
 const std::vector<Object*>& loaded();
 

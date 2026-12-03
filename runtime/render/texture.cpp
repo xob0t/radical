@@ -41,6 +41,10 @@ gfx::Sampler Texture::sampler() const {
 
 void forget_texture(Texture* t) {
     for (Object* o : objects_of_class_raw(ClassID::Material)) static_cast<Material*>(o)->props.forget_texture(t);
+    for (Object* o : objects_of_class_raw(ClassID::Camera)) {
+        auto* cam = static_cast<Camera*>(o);
+        if (cam->target_texture == t) cam->target_texture = nullptr;
+    }
     global_properties().forget_texture(t);
 }
 
@@ -197,6 +201,7 @@ gfx::Texture* Texture2D::gpu() {
 
 RenderTexture::~RenderTexture() {
     begin_destroy();
+    forget_temporary(this);
     forget_texture(this);
     if (active_target() == this) set_active_target(nullptr);
 }

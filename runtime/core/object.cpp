@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "core/log.h"
@@ -468,6 +469,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     if (new_parent && new_parent->is_child_of(this)) return;  // prevent cycle
     Vector3 world_pos = position();
     Quaternion world_rot = rotation();
+    Vector3 world_scale = lossy_scale();
     if (parent) {
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
@@ -488,6 +490,14 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     if (world_position_stays) {
         set_position(world_pos);
         set_rotation(world_rot);
+        if (parent) {
+            Vector3 ps = parent->lossy_scale();
+            local_scale = {ps.x != 0.0f ? world_scale.x / ps.x : 0.0f,
+                           ps.y != 0.0f ? world_scale.y / ps.y : 0.0f,
+                           ps.z != 0.0f ? world_scale.z / ps.z : 0.0f};
+        } else {
+            local_scale = world_scale;
+        }
     }
 }
 
@@ -697,6 +707,11 @@ void Animator::play(int32_t state_hash, int32_t layer, float normalized_time) {
     if (target_layer < 0 || size_t(target_layer) >= layer_states.size()) return;
     auto& st = layer_states[size_t(target_layer)];
     const bool finite_nt = std::isfinite(normalized_time);
+    st.transition_duration = 0.0f;
+    st.transition_time = 0.0f;
+    st.next_state_index = -1;
+    st.next_state_hash = 0;
+    st.next_normalized_time = 0.0f;
     if (found_state >= 0) {
         if (st.state_index != found_state || finite_nt) {
             st.state_index = found_state;
@@ -709,6 +724,78 @@ void Animator::play(int32_t state_hash, int32_t layer, float normalized_time) {
     }
 }
 
+void Animator::cross_fade_in_fixed_time(int32_t state_hash, float fixed_transition_duration, int32_t layer,
+                                        float fixed_time_offset, float normalized_transition_time) {
+    ensure_initialized();
+    if (!controller || !object_from_ptr(reinterpret_cast<intptr_t>(controller))) return;
+    const auto& ls = controller->effective_layers();
+    if (ls.empty()) return;
+    const uint32_t h = uint32_t(state_hash);
+    int32_t target_layer = layer;
+    int32_t found_state = -1;
+    auto search_layer = [&](int32_t li) -> int32_t {
+        if (li < 0 || size_t(li) >= ls.size()) return -1;
+        const auto& states = ls[size_t(li)].states;
+        for (size_t i = 0; i < states.size(); i++) {
+            if (states[i].name_hash == h || states[i].path_hash == h || states[i].full_path_hash == h)
+                return int32_t(i);
+        }
+        return -1;
+    };
+    if (target_layer < 0) {
+        for (size_t li = 0; li < ls.size(); li++) {
+            found_state = search_layer(int32_t(li));
+            if (found_state >= 0) {
+                target_layer = int32_t(li);
+                break;
+            }
+        }
+        if (target_layer < 0) target_layer = 0;
+    } else if (size_t(target_layer) < ls.size()) {
+        found_state = search_layer(target_layer);
+    }
+    if (target_layer < 0 || size_t(target_layer) >= layer_states.size()) return;
+    auto& st = layer_states[size_t(target_layer)];
+
+    float norm_offset = 0.0f;
+    if (std::isfinite(fixed_time_offset) && fixed_time_offset != 0.0f) {
+        float clip_len = 1.0f;
+        if (found_state >= 0 && size_t(found_state) < ls[size_t(target_layer)].states.size()) {
+            const auto& dst = ls[size_t(target_layer)].states[size_t(found_state)];
+            if (AnimationClip* clip = controller->resolve_clip(dst.clip_index); clip && clip->length > 0.0f)
+                clip_len = clip->length;
+        }
+        norm_offset = fixed_time_offset / clip_len;
+    }
+
+    const float dur =
+        (std::isfinite(fixed_transition_duration) && fixed_transition_duration > 0.0f) ? fixed_transition_duration : 0.0f;
+    const float prog =
+        std::isfinite(normalized_transition_time) ? std::clamp(normalized_transition_time, 0.0f, 1.0f) : 0.0f;
+
+    if (dur > 0.0f && prog < 1.0f && found_state >= 0) {
+        st.next_state_index = found_state;
+        st.next_state_hash = h;
+        st.next_normalized_time = norm_offset;
+        st.transition_duration = dur;
+        st.transition_time = dur * prog;
+    } else {
+        st.transition_duration = 0.0f;
+        st.transition_time = 0.0f;
+        st.next_state_index = -1;
+        st.next_state_hash = 0;
+        st.next_normalized_time = 0.0f;
+        if (found_state >= 0) {
+            st.state_index = found_state;
+            st.state_hash = h;
+            st.normalized_time = norm_offset;
+        } else if (h != 0) {
+            st.state_hash = h;
+            st.normalized_time = norm_offset;
+        }
+    }
+}
+
 void Animator::advance(float dt, float unscaled_dt) {
     ensure_initialized();
     if (!controller || !object_from_ptr(reinterpret_cast<intptr_t>(controller))) return;
@@ -717,13 +804,35 @@ void Animator::advance(float dt, float unscaled_dt) {
     if (step <= 0.0f || speed == 0.0f) return;
     for (size_t li = 0; li < layer_states.size() && li < ls.size(); li++) {
         auto& lst = layer_states[li];
-        if (lst.state_index < 0 || size_t(lst.state_index) >= ls[li].states.size()) continue;
-        const auto& st = ls[li].states[size_t(lst.state_index)];
-        AnimationClip* clip = controller->resolve_clip(st.clip_index);
-        const float len = (clip && clip->length > 0.0f) ? clip->length : 1.0f;
-        const float eff_speed = speed * (st.speed != 0.0f ? std::fabs(st.speed) : 1.0f);
-        lst.normalized_time += (step * eff_speed) / len;
+        auto advance_state = [&](int32_t idx, float& norm_time) {
+            if (idx < 0 || size_t(idx) >= ls[li].states.size()) return;
+            const auto& st = ls[li].states[size_t(idx)];
+            AnimationClip* clip = controller->resolve_clip(st.clip_index);
+            const float len = (clip && clip->length > 0.0f) ? clip->length : 1.0f;
+            const float eff_speed = speed * (st.speed != 0.0f ? std::fabs(st.speed) : 1.0f);
+            norm_time += (step * eff_speed) / len;
+        };
+        advance_state(lst.state_index, lst.normalized_time);
+        if (lst.transition_duration > 0.0f) {
+            advance_state(lst.next_state_index, lst.next_normalized_time);
+            lst.transition_time += step * std::fabs(speed);
+            if (lst.transition_time >= lst.transition_duration) {
+                lst.state_index = lst.next_state_index;
+                lst.state_hash = lst.next_state_hash;
+                lst.normalized_time = lst.next_normalized_time;
+                lst.next_state_index = -1;
+                lst.next_state_hash = 0;
+                lst.next_normalized_time = 0.0f;
+                lst.transition_duration = 0.0f;
+                lst.transition_time = 0.0f;
+            }
+        }
     }
+}
+
+bool Animator::is_in_transition(int32_t layer) const {
+    if (layer < 0 || size_t(layer) >= layer_states.size()) return false;
+    return layer_states[size_t(layer)].transition_duration > 0.0f;
 }
 
 const RuntimeAnimatorController::State* Animator::current_state(int32_t layer, float* out_norm_time) {
@@ -737,10 +846,154 @@ const RuntimeAnimatorController::State* Animator::current_state(int32_t layer, f
     return &ls[size_t(layer)].states[size_t(lst.state_index)];
 }
 
+const RuntimeAnimatorController::State* Animator::next_state(int32_t layer, float* out_norm_time) {
+    ensure_initialized();
+    if (!controller || !object_from_ptr(reinterpret_cast<intptr_t>(controller))) return nullptr;
+    const auto& ls = controller->effective_layers();
+    if (layer < 0 || size_t(layer) >= ls.size() || size_t(layer) >= layer_states.size()) return nullptr;
+    const auto& lst = layer_states[size_t(layer)];
+    if (lst.transition_duration <= 0.0f || lst.next_state_index < 0 ||
+        size_t(lst.next_state_index) >= ls[size_t(layer)].states.size())
+        return nullptr;
+    if (out_norm_time) *out_norm_time = lst.next_normalized_time;
+    return &ls[size_t(layer)].states[size_t(lst.next_state_index)];
+}
+
 AnimationClip* Animator::current_clip(int32_t layer) {
     const auto* st = current_state(layer);
     if (!st || !controller) return nullptr;
     return controller->resolve_clip(st->clip_index);
+}
+
+AnimationClip* Animator::next_clip(int32_t layer) {
+    const auto* st = next_state(layer);
+    if (!st || !controller) return nullptr;
+    return controller->resolve_clip(st->clip_index);
+}
+
+namespace {
+
+std::mutex g_native_types_mutex;
+std::unordered_set<NativeRectOffset*> g_rect_offsets;
+std::unordered_set<NativeAnimationCurve*> g_anim_curves;
+
+}  // namespace
+
+NativeRectOffset* create_rect_offset(int32_t left, int32_t right, int32_t top, int32_t bottom) {
+    auto* ro = new NativeRectOffset{left, right, top, bottom};
+    std::lock_guard<std::mutex> lock(g_native_types_mutex);
+    g_rect_offsets.insert(ro);
+    return ro;
+}
+
+NativeRectOffset* rect_offset_from_ptr(intptr_t ptr) {
+    if (!ptr) return nullptr;
+    auto* ro = reinterpret_cast<NativeRectOffset*>(ptr);
+    std::lock_guard<std::mutex> lock(g_native_types_mutex);
+    return g_rect_offsets.count(ro) ? ro : nullptr;
+}
+
+void destroy_rect_offset(intptr_t ptr) {
+    if (!ptr) return;
+    auto* ro = reinterpret_cast<NativeRectOffset*>(ptr);
+    {
+        std::lock_guard<std::mutex> lock(g_native_types_mutex);
+        if (!g_rect_offsets.erase(ro)) return;
+    }
+    delete ro;
+}
+
+float NativeAnimationCurve::evaluate(float time) const {
+    if (keys.empty()) return 0.0f;
+    if (keys.size() == 1) return keys[0].value;
+    const float t0 = keys.front().time;
+    const float t1 = keys.back().time;
+    const float span = t1 - t0;
+    if (span <= 0.0f) return keys.front().value;
+
+    auto wrap_time = [&](float t, int32_t mode) -> float {
+        if (mode == 2) {  // WrapMode.Loop
+            float r = std::fmod(t - t0, span);
+            if (r < 0.0f) r += span;
+            return t0 + r;
+        }
+        if (mode == 4) {  // WrapMode.PingPong
+            float r = std::fmod(t - t0, 2.0f * span);
+            if (r < 0.0f) r += 2.0f * span;
+            return t0 + (r <= span ? r : 2.0f * span - r);
+        }
+        return t < t0 ? t0 : t1;
+    };
+
+    if (time < t0) {
+        if (pre_wrap_mode != 2 && pre_wrap_mode != 4) return keys.front().value;
+        time = wrap_time(time, pre_wrap_mode);
+    } else if (time > t1) {
+        if (post_wrap_mode != 2 && post_wrap_mode != 4) return keys.back().value;
+        time = wrap_time(time, post_wrap_mode);
+    }
+
+    size_t idx = 0;
+    while (idx + 1 < keys.size() && keys[idx + 1].time < time) idx++;
+    if (idx + 1 >= keys.size()) return keys.back().value;
+
+    const NativeKeyframe& k0 = keys[idx];
+    const NativeKeyframe& k1 = keys[idx + 1];
+    const float dt = k1.time - k0.time;
+    if (dt <= 0.0f) return k0.value;
+    if (std::isinf(k0.out_tangent) || std::isinf(k1.in_tangent)) return k0.value;
+
+    const float u = (time - k0.time) / dt;
+    const float u2 = u * u;
+    const float u3 = u2 * u;
+    const float h00 = 2.0f * u3 - 3.0f * u2 + 1.0f;
+    const float h10 = u3 - 2.0f * u2 + u;
+    const float h01 = -2.0f * u3 + 3.0f * u2;
+    const float h11 = u3 - u2;
+    return h00 * k0.value + h10 * dt * k0.out_tangent + h01 * k1.value + h11 * dt * k1.in_tangent;
+}
+
+int32_t NativeAnimationCurve::add_key(const NativeKeyframe& key) {
+    for (const auto& k : keys)
+        if (k.time == key.time) return -1;
+    auto it = std::upper_bound(keys.begin(), keys.end(), key.time,
+                               [](float t, const NativeKeyframe& k) { return t < k.time; });
+    int32_t idx = int32_t(it - keys.begin());
+    keys.insert(it, key);
+    return idx;
+}
+
+NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys, size_t count, int32_t pre_wrap,
+                                             int32_t post_wrap, int32_t rot_order) {
+    auto* curve = new NativeAnimationCurve();
+    if (keys && count > 0) {
+        curve->keys.assign(keys, keys + count);
+        std::stable_sort(curve->keys.begin(), curve->keys.end(),
+                         [](const NativeKeyframe& a, const NativeKeyframe& b) { return a.time < b.time; });
+    }
+    curve->pre_wrap_mode = pre_wrap;
+    curve->post_wrap_mode = post_wrap;
+    curve->rotation_order = rot_order;
+    std::lock_guard<std::mutex> lock(g_native_types_mutex);
+    g_anim_curves.insert(curve);
+    return curve;
+}
+
+NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr) {
+    if (!ptr) return nullptr;
+    auto* curve = reinterpret_cast<NativeAnimationCurve*>(ptr);
+    std::lock_guard<std::mutex> lock(g_native_types_mutex);
+    return g_anim_curves.count(curve) ? curve : nullptr;
+}
+
+void destroy_animation_curve(intptr_t ptr) {
+    if (!ptr) return;
+    auto* curve = reinterpret_cast<NativeAnimationCurve*>(ptr);
+    {
+        std::lock_guard<std::mutex> lock(g_native_types_mutex);
+        if (!g_anim_curves.erase(curve)) return;
+    }
+    delete curve;
 }
 
 }  // namespace radical

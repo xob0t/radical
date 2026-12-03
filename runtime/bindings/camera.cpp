@@ -14,10 +14,12 @@ using radical::render::Matrix4;
 namespace {
 
 std::vector<Camera*> enabled_cameras() {
-    // Camera.allCameras lists enabled cameras on active GameObjects.
+    // Camera.allCameras and Camera.main list enabled cameras on active-in-hierarchy GameObjects.
     std::vector<Camera*> out;
     for (Camera* c : player::cameras())
-        if (c->enabled && c->game_object && c->game_object->active) out.push_back(c);
+        if (c->enabled && c->game_object && !c->destroying && !c->game_object->destroying &&
+            player::active_in_hierarchy(c->game_object))
+            out.push_back(c);
     return out;
 }
 

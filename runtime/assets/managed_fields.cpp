@@ -65,6 +65,17 @@ void init_globals() {
     if (!g.serialize_field) RWARN("fields", "UnityEngine.SerializeField not in this build: only public fields are read");
 }
 
+void call_before_serialize(Il2CppObject* obj, Il2CppClass* klass, const std::string& what) {
+    if (!obj || !klass || !g.serialization_callback_receiver) return;
+    if (!managed::is_subclass(klass, g.serialization_callback_receiver)) return;
+    const MethodInfo* m = nullptr;
+    for (Il2CppClass* k = klass; k && !m; k = il2cpp::il2cpp_class_get_parent(k)) {
+        m = il2cpp::il2cpp_class_get_method_from_name(k, "UnityEngine.ISerializationCallbackReceiver.OnBeforeSerialize", 0);
+        if (!m) m = il2cpp::il2cpp_class_get_method_from_name(k, "OnBeforeSerialize", 0);
+    }
+    if (m) managed::invoke(m, obj, nullptr, (what + ".OnBeforeSerialize").c_str());
+}
+
 void call_after_deserialize(Il2CppObject* obj, Il2CppClass* klass, const std::string& what) {
     if (!obj || !klass || !g.serialization_callback_receiver) return;
     if (!managed::is_subclass(klass, g.serialization_callback_receiver)) return;
@@ -74,6 +85,19 @@ void call_after_deserialize(Il2CppObject* obj, Il2CppClass* klass, const std::st
         if (!m) m = il2cpp::il2cpp_class_get_method_from_name(k, "OnAfterDeserialize", 0);
     }
     if (m) managed::invoke(m, obj, nullptr, (what + ".OnAfterDeserialize").c_str());
+}
+
+FieldInfo* find_field_hier(Il2CppClass* klass, const char* name) {
+    for (Il2CppClass* k = klass; k; k = il2cpp::il2cpp_class_get_parent(k))
+        if (FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(k, name)) return f;
+    return nullptr;
+}
+
+int32_t serialized_infinity_to_wrap_mode(int32_t inf) {
+    // Serialized AnimationCurve m_PreInfinity / m_PostInfinity: 0 Loop, 1 PingPong, 2 ClampForever.
+    if (inf == 0) return 2;  // WrapMode.Loop
+    if (inf == 1) return 4;  // WrapMode.PingPong
+    return 8;                // WrapMode.ClampForever
 }
 
 bool is_system_class(Il2CppClass* k) {
@@ -391,6 +415,29 @@ private:
             case Kind::RectOffset: {
                 int32_t vals[4] = {};
                 if (!r_.bytes(vals, sizeof vals)) return fail(path, "ran past the end of RectOffset");
+                Il2CppObject* ro = *reinterpret_cast<Il2CppObject**>(slot);
+                if (!ro) ro = il2cpp::il2cpp_object_new(ti.klass);
+                if (!ro) return fail(path, "cannot create UnityEngine.RectOffset");
+                if (FieldInfo* ptr_f = find_field_hier(ti.klass, "m_Ptr")) {
+                    auto* rb = reinterpret_cast<uint8_t*>(ro);
+                    size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
+                    intptr_t ptr = 0;
+                    std::memcpy(&ptr, rb + ptr_off, sizeof ptr);
+                    NativeRectOffset* n = rect_offset_from_ptr(ptr);
+                    if (n) {
+                        n->left = vals[0];
+                        n->right = vals[1];
+                        n->top = vals[2];
+                        n->bottom = vals[3];
+                    } else {
+                        n = create_rect_offset(vals[0], vals[1], vals[2], vals[3]);
+                        intptr_t np = reinterpret_cast<intptr_t>(n);
+                        std::memcpy(rb + ptr_off, &np, sizeof np);
+                    }
+                    if (FieldInfo* src_f = find_field_hier(ti.klass, "m_SourceStyle"))
+                        managed::store_ref(ro, rb + il2cpp::il2cpp_field_get_offset(src_f), nullptr);
+                }
+                managed::store_ref(holder, slot, ro);
                 if (text) *text = "RectOffset{" + std::to_string(vals[0]) + "," + std::to_string(vals[1]) + "," +
                                   std::to_string(vals[2]) + "," + std::to_string(vals[3]) + "}";
                 return true;
@@ -401,12 +448,46 @@ private:
                     return fail(path, "bad AnimationCurve key count " + std::to_string(count));
                 // Unity 2018+ Keyframe: time, value, inSlope, outSlope (4 floats), weightedMode (int32),
                 // inWeight, outWeight (2 floats) = 28 bytes per keyframe.
-                const size_t key_bytes = size_t(count) * 28u;
+                const size_t key_bytes = size_t(count) * sizeof(NativeKeyframe);
                 if (r_.pos() + key_bytes + 12u > r_.size())
                     return fail(path, "ran past the end of AnimationCurve");
-                r_.skip(key_bytes + 12u);  // keys + m_PreInfinity + m_PostInfinity + m_RotationOrder
+                std::vector<NativeKeyframe> keys(static_cast<size_t>(count));
+                if (count > 0 && !r_.bytes(keys.data(), key_bytes))
+                    return fail(path, "ran past the end of AnimationCurve");
+                const int32_t pre_inf = r_.i32();
+                const int32_t post_inf = r_.i32();
+                const int32_t rot_order = r_.i32();
+                if (!r_.ok()) return fail(path, "ran past the end of AnimationCurve");
+                const int32_t pre_wrap = serialized_infinity_to_wrap_mode(pre_inf);
+                const int32_t post_wrap = serialized_infinity_to_wrap_mode(post_inf);
+
+                Il2CppObject* curve = *reinterpret_cast<Il2CppObject**>(slot);
+                if (!curve) curve = il2cpp::il2cpp_object_new(ti.klass);
+                if (!curve) return fail(path, "cannot create UnityEngine.AnimationCurve");
+                if (FieldInfo* ptr_f = find_field_hier(ti.klass, "m_Ptr")) {
+                    auto* cb = reinterpret_cast<uint8_t*>(curve);
+                    size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
+                    intptr_t ptr = 0;
+                    std::memcpy(&ptr, cb + ptr_off, sizeof ptr);
+                    NativeAnimationCurve* nc = animation_curve_from_ptr(ptr);
+                    if (nc) {
+                        nc->keys = std::move(keys);
+                        nc->pre_wrap_mode = pre_wrap;
+                        nc->post_wrap_mode = post_wrap;
+                        nc->rotation_order = rot_order;
+                    } else {
+                        nc = create_animation_curve(keys.data(), keys.size(), pre_wrap, post_wrap, rot_order);
+                        intptr_t np = reinterpret_cast<intptr_t>(nc);
+                        std::memcpy(cb + ptr_off, &np, sizeof np);
+                        if (FieldInfo* clean_f = find_field_hier(ti.klass, "m_RequiresNativeCleanup")) {
+                            uint8_t one = 1;
+                            std::memcpy(cb + il2cpp::il2cpp_field_get_offset(clean_f), &one, 1);
+                        }
+                    }
+                }
+                managed::store_ref(holder, slot, curve);
                 if (text) *text = "AnimationCurve[" + std::to_string(count) + "]";
-                return r_.ok() || fail(path, "ran past the end of AnimationCurve");
+                return true;
             }
             case Kind::Array:
             case Kind::List: {
@@ -579,6 +660,7 @@ private:
                     return;
                 }
                 Il2CppClass* ck = il2cpp::il2cpp_object_get_class(src_obj);
+                call_before_serialize(src_obj, ck, "Instantiate");
                 Il2CppObject* dst_obj = il2cpp::il2cpp_object_new(ck);
                 if (!dst_obj) return;
                 if (const MethodInfo* ctor = il2cpp::il2cpp_class_get_method_from_name(ck, ".ctor", 0))
@@ -633,8 +715,55 @@ private:
                 managed::store_ref(dst_holder, dst_slot, dst_list);
                 return;
             }
-            case Kind::RectOffset:
-            case Kind::AnimationCurve:
+            case Kind::RectOffset: {
+                Il2CppObject* src_ro = *reinterpret_cast<Il2CppObject**>(src_slot);
+                if (!src_ro) {
+                    managed::store_ref(dst_holder, dst_slot, nullptr);
+                    return;
+                }
+                Il2CppObject* dst_ro = il2cpp::il2cpp_object_new(ti.klass);
+                if (!dst_ro) return;
+                if (FieldInfo* ptr_f = find_field_hier(ti.klass, "m_Ptr")) {
+                    size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
+                    intptr_t sp = 0;
+                    std::memcpy(&sp, reinterpret_cast<const uint8_t*>(src_ro) + ptr_off, sizeof sp);
+                    NativeRectOffset* sn = rect_offset_from_ptr(sp);
+                    NativeRectOffset* dn =
+                        sn ? create_rect_offset(sn->left, sn->right, sn->top, sn->bottom) : create_rect_offset();
+                    intptr_t dp = reinterpret_cast<intptr_t>(dn);
+                    std::memcpy(reinterpret_cast<uint8_t*>(dst_ro) + ptr_off, &dp, sizeof dp);
+                }
+                managed::store_ref(dst_holder, dst_slot, dst_ro);
+                return;
+            }
+            case Kind::AnimationCurve: {
+                Il2CppObject* src_c = *reinterpret_cast<Il2CppObject**>(src_slot);
+                if (!src_c) {
+                    managed::store_ref(dst_holder, dst_slot, nullptr);
+                    return;
+                }
+                Il2CppObject* dst_c = il2cpp::il2cpp_object_new(ti.klass);
+                if (!dst_c) return;
+                if (FieldInfo* ptr_f = find_field_hier(ti.klass, "m_Ptr")) {
+                    size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
+                    intptr_t sp = 0;
+                    std::memcpy(&sp, reinterpret_cast<const uint8_t*>(src_c) + ptr_off, sizeof sp);
+                    NativeAnimationCurve* sn = animation_curve_from_ptr(sp);
+                    NativeAnimationCurve* dn =
+                        sn ? create_animation_curve(sn->keys.data(), sn->keys.size(), sn->pre_wrap_mode,
+                                                    sn->post_wrap_mode, sn->rotation_order)
+                           : create_animation_curve();
+                    intptr_t dp = reinterpret_cast<intptr_t>(dn);
+                    auto* db = reinterpret_cast<uint8_t*>(dst_c);
+                    std::memcpy(db + ptr_off, &dp, sizeof dp);
+                    if (FieldInfo* clean_f = find_field_hier(ti.klass, "m_RequiresNativeCleanup")) {
+                        uint8_t one = 1;
+                        std::memcpy(db + il2cpp::il2cpp_field_get_offset(clean_f), &one, 1);
+                    }
+                }
+                managed::store_ref(dst_holder, dst_slot, dst_c);
+                return;
+            }
             case Kind::Unsupported: {
                 if (ti.klass && !il2cpp::il2cpp_class_is_valuetype(ti.klass)) {
                     Il2CppObject* s = *reinterpret_cast<Il2CppObject**>(src_slot);
@@ -669,6 +798,7 @@ void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* kla
                           const std::unordered_map<Object*, Object*>& remap) {
     if (!src || !dst || !klass) return;
     init_globals();
+    call_before_serialize(src, klass, "Instantiate");
     Cloner cloner(remap);
     cloner.clone_fields(klass, reinterpret_cast<uint8_t*>(src), reinterpret_cast<uint8_t*>(dst), dst, 0);
     call_after_deserialize(dst, klass, "Instantiate");

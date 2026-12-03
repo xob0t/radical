@@ -70,6 +70,7 @@ bool init() {
     classes.rect_transform = find_class("UnityEngine", "RectTransform");
     classes.behaviour = find_class("UnityEngine", "Behaviour");
     classes.mono_behaviour = find_class("UnityEngine", "MonoBehaviour");
+    classes.scriptable_object = find_class("UnityEngine", "ScriptableObject");
     classes.camera = find_class("UnityEngine", "Camera");
     classes.audio_listener = find_class("UnityEngine", "AudioListener");
     if (!classes.object || !classes.game_object || !classes.component || !classes.transform ||
@@ -495,7 +496,13 @@ Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klas
 
 void bind_wrapper(Object* native, Il2CppObject* wrapper) {
     if (!native || !wrapper) return;
-    bind_impl(native, wrapper, il2cpp::il2cpp_object_get_class(wrapper), false);
+    Il2CppClass* klass = il2cpp::il2cpp_object_get_class(wrapper);
+    if (classes.object && klass && !is_subclass(klass, classes.object)) {
+        RERROR("managed", "refusing to bind non-UnityEngine.Object wrapper %s to %s %d",
+               class_full_name(klass).c_str(), class_id_name(native->class_id), native->instance_id);
+        return;
+    }
+    bind_impl(native, wrapper, klass, false);
 }
 
 Il2CppObject* bound_wrapper(const Object* native) {

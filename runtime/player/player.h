@@ -83,9 +83,11 @@ GameObject* create_game_object(const std::string& name, Il2CppObject* managed = 
 Component* add_component(GameObject* go, Il2CppClass* klass);
 
 // Native components of engine classes modelled outside the player (AudioSource, ...), by the
-// managed class's full name: AddComponent makes them with `make` instead of a Placeholder.
+// managed class's full name: AddComponent makes them with `make` instead of a Placeholder, and
+// Instantiate clones them with `clone` (falling back to `make` when null).
 using ComponentMaker = Component* (*)();
-void register_component_maker(const char* class_full_name, ComponentMaker make);
+using ComponentCloner = Component* (*)(const Component* src);
+void register_component_maker(const char* class_full_name, ComponentMaker make, ComponentCloner clone = nullptr);
 
 // First component of `go` whose managed class is `klass` or derives from it.
 Component* get_component(GameObject* go, Il2CppClass* klass);
@@ -95,9 +97,10 @@ Component* get_component_in_parent(GameObject* go, Il2CppClass* klass, bool incl
 void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool include_inactive, bool reverse,
                     std::vector<Component*>& out);
 
-// GameObject.SetActive / Behaviour.enabled lifecycle transitions (Awake, OnEnable, OnDisable).
+// GameObject.SetActive / Behaviour.enabled / Transform.SetParent lifecycle transitions (Awake, OnEnable, OnDisable).
 void set_active(GameObject* go, bool active);
 void set_behaviour_enabled(Behaviour* b, bool enabled);
+void set_parent(Transform* t, Transform* new_parent, bool world_position_stays);
 
 // Object.Instantiate: deep-clones a GameObject/Component hierarchy (remapping internal references)
 // or a single ScriptableObject/Object, then runs Awake/OnEnable synchronously on active clones.
@@ -137,10 +140,23 @@ int32_t scene_by_name(const std::string& name);
 int32_t scene_by_path(const std::string& path);
 int32_t scene_by_build_index(int32_t build_index);
 int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index, int32_t load_mode);
+intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_index, int32_t load_mode,
+                                bool must_complete_next_frame);
 bool unload_scene_runtime(int32_t handle);
 bool unload_scene_by_name_or_index(const std::string& name_or_path, int32_t build_index);
 std::vector<GameObject*> scene_root_game_objects(int32_t handle);
 void move_game_object_to_scene(GameObject* go, int32_t handle);
+
+// AsyncOperation native handles (owned by the player; safe across GC finalizer calls).
+intptr_t create_completed_async_op();
+void async_op_set_managed(intptr_t op_id, Il2CppObject* self);
+void async_op_destroy(intptr_t op_id);
+bool async_op_is_done(intptr_t op_id);
+float async_op_progress(intptr_t op_id);
+int32_t async_op_get_priority(intptr_t op_id);
+void async_op_set_priority(intptr_t op_id, int32_t value);
+bool async_op_get_allow_activation(intptr_t op_id);
+void async_op_set_allow_activation(intptr_t op_id, bool value);
 
 // Coroutines & Invoke.
 Il2CppObject* start_coroutine(MonoBehaviour* owner, Il2CppObject* enumerator, const std::string& method_name = {});

@@ -81,6 +81,8 @@ public:
     // True for assets loaded from non-scene serialized files (prefabs, ScriptableObjects, textures, ...).
     // False for scene objects, runtime-created objects, and Instantiate clones.
     bool persistent_asset = false;
+    // Set before OnDisable/OnDestroy callbacks in destroy_immediate to prevent re-entrant destruction.
+    bool destroying = false;
     // Creation number (monotonic) and internal table indices (core/object.cpp).
     uint32_t creation = 0;
     uint32_t slot = 0;
@@ -202,6 +204,7 @@ public:
     double time = 0.0;
     double duration = 0.0;
     int32_t play_state = 0;     // 0 Paused, 1 Playing
+    bool graph_active = false;  // true from Play() until Stop(), including while Paused
     bool started_initial = false;
     bool tracks_parsed = false;
 
@@ -213,6 +216,7 @@ public:
 
     struct ActivationTrackState {
         GameObject* target = nullptr;
+        int32_t target_id = 0;
         int32_t post_playback_state = 2;  // 0 Active, 1 Inactive, 2 Revert, 3 LeaveAsIs
         bool initial_active = false;
         bool captured_initial = false;
@@ -282,15 +286,25 @@ public:
         int32_t state_index = -1;
         uint32_t state_hash = 0;
         float normalized_time = 0.0f;
+        int32_t next_state_index = -1;
+        uint32_t next_state_hash = 0;
+        float next_normalized_time = 0.0f;
+        float transition_duration = 0.0f;
+        float transition_time = 0.0f;
     };
     std::vector<LayerState> layer_states;
 
     void ensure_initialized();
     void play(int32_t state_hash, int32_t layer, float normalized_time);
+    void cross_fade_in_fixed_time(int32_t state_hash, float fixed_transition_duration, int32_t layer,
+                                  float fixed_time_offset, float normalized_transition_time);
     void advance(float dt, float unscaled_dt);
     bool has_state(int32_t layer, int32_t state_hash) const;
+    bool is_in_transition(int32_t layer) const;
     const RuntimeAnimatorController::State* current_state(int32_t layer, float* out_norm_time = nullptr);
+    const RuntimeAnimatorController::State* next_state(int32_t layer, float* out_norm_time = nullptr);
     AnimationClip* current_clip(int32_t layer);
+    AnimationClip* next_clip(int32_t layer);
 };
 
 // A native object of a class we do not model yet. Keeps identity so later icalls on it
@@ -385,6 +399,43 @@ template <class T>
 T* object_cast(intptr_t ptr) {
     return dynamic_cast<T*>(object_from_ptr(ptr));
 }
+
+// Native backing for UnityEngine.RectOffset (referenced via managed m_Ptr).
+struct NativeRectOffset {
+    int32_t left = 0;
+    int32_t right = 0;
+    int32_t top = 0;
+    int32_t bottom = 0;
+};
+NativeRectOffset* create_rect_offset(int32_t left = 0, int32_t right = 0, int32_t top = 0, int32_t bottom = 0);
+NativeRectOffset* rect_offset_from_ptr(intptr_t ptr);
+void destroy_rect_offset(intptr_t ptr);
+
+// Native backing for UnityEngine.AnimationCurve (referenced via managed m_Ptr).
+struct NativeKeyframe {
+    float time = 0.0f;
+    float value = 0.0f;
+    float in_tangent = 0.0f;
+    float out_tangent = 0.0f;
+    int32_t weighted_mode = 0;
+    float in_weight = 0.0f;
+    float out_weight = 0.0f;
+};
+static_assert(sizeof(NativeKeyframe) == 28, "UnityEngine.Keyframe layout");
+
+struct NativeAnimationCurve {
+    std::vector<NativeKeyframe> keys;
+    int32_t pre_wrap_mode = 8;   // UnityEngine.WrapMode.ClampForever
+    int32_t post_wrap_mode = 8;  // UnityEngine.WrapMode.ClampForever
+    int32_t rotation_order = 4;
+
+    float evaluate(float time) const;
+    int32_t add_key(const NativeKeyframe& key);
+};
+NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys = nullptr, size_t count = 0,
+                                             int32_t pre_wrap = 8, int32_t post_wrap = 8, int32_t rot_order = 4);
+NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr);
+void destroy_animation_curve(intptr_t ptr);
 
 // TEST-ONLY (tests/core/object_test.cpp): suppresses the debug assert for destroying an Object while holding
 // an ObjectSnapshot so the AB-BA deadlock-avoidance test can run in Debug builds.
