@@ -89,7 +89,7 @@ def main():
 
     # 3. Build dn2cpp_runtime + upstream bdwgc static libraries
     rt_build = args.runtime_build.resolve() if args.runtime_build else (work / "rt-build")
-    if not (rt_build / "build.ninja").exists():
+    if not (rt_build / "CMakeCache.txt").exists():
         run([
             "cmake", "-G", "Ninja",
             "-S", args.dn2cpp.resolve() / "runtime",

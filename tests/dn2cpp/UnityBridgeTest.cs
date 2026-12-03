@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Formatters.Binary;
 using System.Text;
+using System.Globalization;
 
 namespace UnityEngine
 {
@@ -289,8 +290,19 @@ namespace RadicalBridgeTest
         {
             var ti = System.Globalization.CultureInfo.InvariantCulture.TextInfo;
             var parts = new List<string>();
-            foreach (string w in new[] { "hello world", "O'NEILL", "USA today", "hELLO wORLD", "rock'n'roll", "123abc DEF", "a-b c_d", "don't STOP" })
-                parts.Add(ti.ToTitleCase(w));
+            foreach (string w in new[] { "hello world", "O'NEILL", "USA today", "hELLO wORLD", "rock'n'roll", "123abc DEF", "a-b c_d", "don't STOP",
+                "𐐨", "a𐐨B" })
+            {
+                var sb = new StringBuilder();
+                foreach (char c in ti.ToTitleCase(w))
+                    sb.Append(c < 128 ? c.ToString() : "<" + ((int)c).ToString("X4") + ">");
+                parts.Add(sb.ToString());
+            }
+            TextInfo nullTi = null;
+            Exception nullEx = null;
+            try { nullTi.ToTitleCase("x"); parts.Add("no-throw"); } catch (NullReferenceException) { parts.Add("nre"); }
+            try { var _ = nullEx.TargetSite; parts.Add("no-throw"); } catch (NullReferenceException) { parts.Add("nre"); }
+            try { var _ = nullEx.HelpLink; parts.Add("no-throw"); } catch (NullReferenceException) { parts.Add("nre"); }
             var prev = System.Globalization.CultureInfo.CurrentCulture;
             parts.Add(System.Globalization.CultureInfo.DefaultThreadCurrentCulture == null ? "null" : "set");
             System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;

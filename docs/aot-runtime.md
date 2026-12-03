@@ -18,7 +18,7 @@ A standalone `.csproj` (`RadicalDn2Cpp.csproj`) targeting `Dn2Cpp.Transpiler` vi
   - Seeds externally allocated Unity engine classes (`UnityEngine.Object`, `GameObject`, `Component`, `Transform`, `Behaviour`, `MonoBehaviour`, `Camera`, etc.) and Unity lifecycle hooks (`Awake`, `Start`, `Update`, `FixedUpdate`, `LateUpdate`, `OnPreRender`, `OnRenderImage`, etc.).
   - Preserves field custom attributes (`[SerializeField]`, `[SerializeReference]`) and emits stub `Dn2CppTypeInfo` descriptors for static/uninstantiated `UnityEngine.*` classes (`QualitySettings`, `Time`, `SerializeField`, etc.).
   - Emits static metadata tables (`RadicalAssemblyDesc`, `RadicalClassDesc`, `RadicalFieldDesc` with exact `__builtin_offsetof`, `RadicalMethodDesc` with typed `il2cpp_runtime_invoke` invokers) and `dn2cpp_radical_bootstrap_generated()`.
-- **`dn2cpp-radical.patch`:** Minimal patch (`16 files, +494/-11 lines`) against `takuma-komatsu/dn2cpp` commit `3b0e312` adding:
+- **`dn2cpp-radical.patch`:** Minimal patch (`16 files, +568/-10 lines`) against `takuma-komatsu/dn2cpp` commit `3b0e312` adding:
   - MinGW GCC Windows (`_aligned_malloc`) & PS Vita newlib (`memalign`) allocator guards, plus `#ifdef __vita__` `GC_add_roots(__data_start, _end)` root registration so C# static fields in `.bss` stay live across Boehm GC collections under `GC_DONT_REGISTER_MAIN_STATIC_DATA=1` in `dn2cpp_gc.cpp`.
   - PS Vita device-prefix path handling (`ux0:`, `app0:`, `ur0:`, `uma0:`) in `dn2cpp_system_io.cpp`.
   - 32-bit ARM (`!__SIZEOF_INT128__`) fallbacks in `dn2cpp_system_decimal.cpp` and `dn2cpp_system_math.cpp`.
