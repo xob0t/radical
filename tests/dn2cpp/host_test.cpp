@@ -239,6 +239,31 @@ int main(int argc, char** argv) {
     il2cpp::il2cpp_runtime_invoke(list_ctor, list_obj, nullptr, &exc);
     CHECK(exc == nullptr, "List<int>..ctor() succeeded");
 
+    // 8c. Inherited List<long> declared on an abstract [Serializable] base class, accessed via ICollection<long>.
+    Il2CppClass* derived_cls = find_class_any("RadicalBridgeTest", "DerivedSerializedData");
+    CHECK(derived_cls != nullptr, "found DerivedSerializedData");
+    FieldInfo* inh_list_f = il2cpp::il2cpp_class_get_field_from_name(derived_cls, "inheritedValues");
+    CHECK(inh_list_f != nullptr, "found inherited List<long> field on abstract BaseSerializedData");
+    Il2CppClass* inh_list_cls = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(inh_list_f));
+    CHECK(inh_list_cls != nullptr && std::strcmp(il2cpp::il2cpp_class_get_name(inh_list_cls), "List`1") == 0,
+          "inherited List<long> class metadata preserved");
+    const MethodInfo* inh_list_ctor = il2cpp::il2cpp_class_get_method_from_name(inh_list_cls, ".ctor", 0);
+    CHECK(inh_list_ctor != nullptr, "inherited List<long> exposes 0-arg .ctor");
+    Il2CppObject* derived_obj = il2cpp::il2cpp_object_new(derived_cls);
+    Il2CppObject* inh_list_obj = il2cpp::il2cpp_object_new(inh_list_cls);
+    CHECK(derived_obj != nullptr && inh_list_obj != nullptr, "allocated DerivedSerializedData and List<long>");
+    il2cpp::il2cpp_runtime_invoke(inh_list_ctor, inh_list_obj, nullptr, &exc);
+    CHECK(exc == nullptr, "inherited List<long>..ctor() succeeded");
+    il2cpp::il2cpp_field_set_value(derived_obj, inh_list_f, inh_list_obj);
+    FieldInfo* derived_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "derivedData");
+    CHECK(derived_f != nullptr, "found GameBehaviour.derivedData");
+    il2cpp::il2cpp_field_set_value(inst, derived_f, derived_obj);
+    const MethodInfo* count_inh_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "CountInheritedViaInterface", 0);
+    CHECK(count_inh_m != nullptr, "found CountInheritedViaInterface");
+    Il2CppObject* cnt_box = il2cpp::il2cpp_runtime_invoke(count_inh_m, inst, nullptr, &exc);
+    CHECK(exc == nullptr && cnt_box != nullptr, "ICollection<long> dispatch on inherited List<long> succeeded");
+    CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(cnt_box)) == 1, "ICollection<long>.Count == 1");
+
     // 9. Static fields and [ThreadStatic] fields via il2cpp_field_static_get_value.
     FieldInfo* seed_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticSeed");
     FieldInfo* tag_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticTag");

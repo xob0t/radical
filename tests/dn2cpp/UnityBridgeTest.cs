@@ -43,6 +43,18 @@ namespace RadicalBridgeTest
     }
 
     [Serializable]
+    public abstract class BaseSerializedData
+    {
+        public List<long> inheritedValues;
+    }
+
+    [Serializable]
+    public sealed class DerivedSerializedData : BaseSerializedData
+    {
+        public int extra;
+    }
+
+    [Serializable]
     public class SerializedStats
     {
         public int maxHp;
@@ -67,6 +79,15 @@ namespace RadicalBridgeTest
         public SmallFlag smallFlag;
         public SerializedStats stats;
         public List<int> scores;
+        public DerivedSerializedData derivedData;
+
+        public int CountInheritedViaInterface()
+        {
+            if (derivedData == null || derivedData.inheritedValues == null) return -1;
+            ICollection<long> col = derivedData.inheritedValues;
+            col.Add(99L);
+            return col.Count;
+        }
 
         private int _ticks;
 
