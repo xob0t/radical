@@ -333,6 +333,48 @@ int main(int argc, char** argv) {
     CHECK(main_tc == 0, "main thread ThreadCounter remains 0");
     il2cpp::il2cpp_gc_collect(0);
 
+    // 12. Clean-room MS-NRBF BinaryFormatter round-trip (FileStream + MemoryStream + errors).
+    if (argc >= 3) {
+        const MethodInfo* bf_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "VerifyBinaryFormatter", 1);
+        CHECK(bf_m != nullptr, "found VerifyBinaryFormatter");
+        Il2CppString* path_str = il2cpp::il2cpp_string_new(argv[2]);
+        void* bf_args[1] = {path_str};
+        Il2CppException* bf_exc = nullptr;
+        Il2CppObject* bf_box = il2cpp::il2cpp_runtime_invoke(bf_m, inst, bf_args, &bf_exc);
+        if (bf_exc != nullptr) {
+            char bf_exc_buf[512] = {0};
+            il2cpp::il2cpp_format_exception(bf_exc, bf_exc_buf, sizeof(bf_exc_buf));
+            std::fprintf(stderr, "VerifyBinaryFormatter threw: %s\n", bf_exc_buf);
+        }
+        CHECK(bf_exc == nullptr && bf_box != nullptr, "VerifyBinaryFormatter threw no exception");
+        int32_t bf_rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(bf_box));
+        if (bf_rc != 0) {
+            std::fprintf(stderr, "VerifyBinaryFormatter failed at check code %d\n", bf_rc);
+        }
+        CHECK(bf_rc == 0, "VerifyBinaryFormatter returned 0");
+    }
+
+    // 13. Optional: deserialize an external MS-NRBF file (e.g. produced by stock .NET Framework).
+    if (argc >= 4) {
+        const MethodInfo* ext_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "VerifyReadExternalSave", 1);
+        CHECK(ext_m != nullptr, "found VerifyReadExternalSave");
+        Il2CppString* ext_path = il2cpp::il2cpp_string_new(argv[3]);
+        void* ext_args[1] = {ext_path};
+        Il2CppException* ext_exc = nullptr;
+        Il2CppObject* ext_box = il2cpp::il2cpp_runtime_invoke(ext_m, inst, ext_args, &ext_exc);
+        if (ext_exc != nullptr) {
+            char ext_exc_buf[512] = {0};
+            il2cpp::il2cpp_format_exception(ext_exc, ext_exc_buf, sizeof(ext_exc_buf));
+            std::fprintf(stderr, "VerifyReadExternalSave threw: %s\n", ext_exc_buf);
+        }
+        CHECK(ext_exc == nullptr && ext_box != nullptr, "VerifyReadExternalSave threw no exception");
+        int32_t ext_rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(ext_box));
+        if (ext_rc != 0) {
+            std::fprintf(stderr, "VerifyReadExternalSave failed at check code %d\n", ext_rc);
+        }
+        CHECK(ext_rc == 0, "VerifyReadExternalSave returned 0");
+    }
+
     std::printf("DN2CPP_RADICAL_HOST_TEST_OK ret=%d report=%s exc=%s\n", ret, g_last_report.c_str(), exc_buf);
     return 0;
 }

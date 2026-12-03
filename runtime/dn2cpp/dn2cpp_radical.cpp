@@ -505,6 +505,11 @@ extern "C" {
 
 RADICAL_DN2CPP_EXPORT void dn2cpp_radical_register_module(const RadicalModuleRegistration* reg) { g_reg = reg; }
 
+RADICAL_DN2CPP_EXPORT const RadicalModuleRegistration* dn2cpp_radical_get_module_reg() {
+    if (!g_reg) dn2cpp_radical_bootstrap_generated();
+    return g_reg;
+}
+
 RADICAL_DN2CPP_EXPORT void* dn2cpp_radical_resolve_icall(const char* name) {
     if (!name) return nullptr;
     std::lock_guard<std::mutex> lk(g_icall_mu);

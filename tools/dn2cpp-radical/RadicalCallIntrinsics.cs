@@ -88,8 +88,63 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
         return $"static_cast<{targetCpp}>({entry.Expr})";
     }
 
+    private static bool TryEmitBinaryFormatterCall(MethodCompiler mc, MethodInfo callee, bool isCallvirt)
+    {
+        if (callee.IsStatic)
+            return false;
+        if (callee.DeclaringClass.FullName != "System.Runtime.Serialization.Formatters.Binary.BinaryFormatter")
+            return false;
+
+        var ps = callee.Signature.ParameterTypes;
+        if (callee.Name == "Serialize" && (ps.Length == 2 || ps.Length == 3))
+        {
+            StackEntry? headers = ps.Length == 3 ? mc.Pop() : null;
+            StackEntry graph = mc.Pop();
+            StackEntry stream = mc.Pop();
+            StackEntry recv = mc.Pop();
+
+            var sb = new StringBuilder();
+            sb.Append("{ Dn2CppObject* _bf_self = reinterpret_cast<Dn2CppObject*>(").Append(recv.Expr).Append("); ");
+            sb.Append("Dn2CppObject* _bf_stream = reinterpret_cast<Dn2CppObject*>(").Append(stream.Expr).Append("); ");
+            sb.Append("Dn2CppObject* _bf_graph = reinterpret_cast<Dn2CppObject*>(").Append(graph.Expr).Append("); ");
+            if (headers is not null)
+                sb.Append("(void)(").Append(headers.Expr).Append("); ");
+            if (isCallvirt)
+                sb.Append("dn2cpp_null_check(_bf_self); ");
+            sb.Append("dn2cpp_radical_bf_serialize(_bf_stream, _bf_graph); }");
+            mc.Emit(sb.ToString());
+            return true;
+        }
+
+        if ((callee.Name == "Deserialize" || callee.Name == "UnsafeDeserialize")
+            && (ps.Length == 1 || ps.Length == 2)
+            && !callee.Signature.ReturnType.IsVoid)
+        {
+            StackEntry? handler = ps.Length == 2 ? mc.Pop() : null;
+            StackEntry stream = mc.Pop();
+            StackEntry recv = mc.Pop();
+
+            var sb = new StringBuilder();
+            sb.Append("([&]() -> Dn2CppObject* { ");
+            sb.Append("Dn2CppObject* _bf_self = reinterpret_cast<Dn2CppObject*>(").Append(recv.Expr).Append("); ");
+            sb.Append("Dn2CppObject* _bf_stream = reinterpret_cast<Dn2CppObject*>(").Append(stream.Expr).Append("); ");
+            if (handler is not null)
+                sb.Append("(void)(").Append(handler.Expr).Append("); ");
+            if (isCallvirt)
+                sb.Append("dn2cpp_null_check(_bf_self); ");
+            sb.Append("return dn2cpp_radical_bf_deserialize(_bf_stream); }())");
+            mc.Push(StackKind.Ref, "Dn2CppObject*", sb.ToString());
+            return true;
+        }
+
+        return false;
+    }
+
     public bool TryEmitCall(MethodCompiler mc, MethodInfo callee, bool isCallvirt)
     {
+        if (TryEmitBinaryFormatterCall(mc, callee, isCallvirt))
+            return true;
+
         if (!IsRadicalInternalCall(callee.DeclaringClass, callee))
             return false;
 

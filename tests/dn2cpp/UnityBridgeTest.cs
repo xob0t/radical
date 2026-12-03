@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Formatters.Binary;
+using System.Text;
 
 namespace UnityEngine
 {
@@ -40,6 +44,144 @@ namespace RadicalBridgeTest
     {
         Off = 0,
         On = 42,
+    }
+
+    public enum WideMask : long
+    {
+        Zero = 0,
+        Big = 0x123456789ABCDEFL,
+    }
+
+    [Serializable]
+    public struct PointStruct
+    {
+        public int x;
+        public float y;
+        public string tag;
+        public SmallFlag flag;
+    }
+
+    public class NotSerializableDummy
+    {
+        public int nope = 1;
+    }
+
+    [Serializable]
+    public class GraphNode
+    {
+        public string name;
+        public GraphNode next;
+    }
+
+    [Serializable]
+    public class BaseSaveRecord
+    {
+        public int basePublic;
+        private int _secretBase;
+        public string shadowed;
+
+        public void SetBaseSecret(int v) { _secretBase = v; }
+        public int GetBaseSecret() { return _secretBase; }
+    }
+
+    [Serializable]
+    public class DerivedSaveRecord : BaseSaveRecord
+    {
+        public new string shadowed;
+        public int derivedVal;
+    }
+
+    [Serializable]
+    public class VersionV1
+    {
+        public int version;
+        public string kept;
+        public int addedLater;
+    }
+
+    [Serializable]
+    public class VersionV2
+    {
+        public int version;
+        public string kept;
+        public int extraRemovedInt;
+        public string extraRemovedStr;
+        public SerializedStats extraRemovedObj;
+    }
+
+    [Serializable]
+    public class FullSavePayload
+    {
+        [Serializable]
+        public class NestedEntry
+        {
+            public string key;
+            public int count;
+        }
+
+        // All primitives
+        public bool fBoolT;
+        public bool fBoolF;
+        public byte fByte;
+        public sbyte fSByte;
+        public short fShort;
+        public ushort fUShort;
+        public int fInt;
+        public uint fUInt;
+        public long fLong;
+        public ulong fULong;
+        public float fFloat;
+        public double fDouble;
+        public char fCharAscii;
+        public DateTime fDateTime;
+        public TimeSpan fTimeSpan;
+        public decimal fDecimal;
+
+        // Strings
+        public string sAscii;
+        public string sUtf8;
+        public string sEmpty;
+        public string sNull;
+
+        // Enums & structs
+        public DamageKind eInt;
+        public SmallFlag eByte;
+        public WideMask eLong;
+        public PointStruct pt;
+        public NestedEntry nested;
+
+        // NonSerialized must be skipped
+        [NonSerialized]
+        public int transientInt;
+        [NonSerialized]
+        public string transientStr;
+
+        // Shared object references (identity preserved)
+        public GraphNode sharedA;
+        public GraphNode sharedB;
+
+        // Inherited fields (including private base + shadowed)
+        public DerivedSaveRecord derived;
+
+        // 1D, jagged, and 2D arrays
+        public int[] arrInt;
+        public bool[] arrBool;
+        public byte[] arrByte;
+        public string[] arrStr;
+        public object[] arrObj;
+        public PointStruct[] arrStruct;
+        public DamageKind[] arrEnum;
+        public int[][] jaggedInt;
+        public string[][] jaggedStr;
+        public int[,] rectInt;
+        public bool[,] rectBool;
+        public string[,] rectStr;
+
+        // Lists
+        public List<int> listInt;
+        public List<string> listStr;
+        public List<SerializedStats> listObj;
+        public List<int> listEmpty;
     }
 
     [Serializable]
@@ -141,6 +283,310 @@ namespace RadicalBridgeTest
         public void ThrowBoom()
         {
             throw new InvalidOperationException("boom-from-managed");
+        }
+
+        public int VerifyBinaryFormatter(string filePath)
+        {
+            var sharedNode = new GraphNode { name = "shared-node" };
+            var derived = new DerivedSaveRecord
+            {
+                basePublic = 111,
+                derivedVal = 222,
+                shadowed = "derived-shadow",
+            };
+            ((BaseSaveRecord)derived).shadowed = "base-shadow";
+            derived.SetBaseSecret(333);
+
+            var payload = new FullSavePayload
+            {
+                fBoolT = true,
+                fBoolF = false,
+                fByte = 250,
+                fSByte = -120,
+                fShort = -32000,
+                fUShort = 65000,
+                fInt = -123456789,
+                fUInt = 3456789012u,
+                fLong = -9000000000123456789L,
+                fULong = 18000000000123456789UL,
+                fFloat = 3.25f,
+                fDouble = 12345.6789,
+                fCharAscii = 'Z',
+                fDateTime = new DateTime(2026, 12, 3, 7, 30, 45, DateTimeKind.Utc),
+                fTimeSpan = TimeSpan.FromMinutes(95),
+                fDecimal = -123456.789m,
+
+                sAscii = "Terminator-Save",
+                sUtf8 = "\u041F\u0440\u0438\u0432\u0435\u0442 \u4E16\u754C \uD83D\uDE80",
+                sEmpty = "",
+                sNull = null,
+
+                eInt = DamageKind.Plasma,
+                eByte = SmallFlag.On,
+                eLong = WideMask.Big,
+                pt = new PointStruct { x = 10, y = -2.5f, tag = "pt-tag", flag = SmallFlag.On },
+                nested = new FullSavePayload.NestedEntry { key = "level-1", count = 99 },
+
+                transientInt = 99999,
+                transientStr = "must-not-save",
+
+                sharedA = sharedNode,
+                sharedB = sharedNode,
+                derived = derived,
+
+                arrInt = new int[] { 10, -20, 30, 40 },
+                arrBool = new bool[] { true, false, true },
+                arrByte = new byte[] { 0, 1, 127, 255 },
+                arrStr = new string[] { "a", null, null, null, "b", "a" },
+                arrObj = new object[]
+                {
+                    42,
+                    "boxed-str",
+                    null,
+                    DamageKind.Fire,
+                    SmallFlag.On,
+                    new PointStruct { x = 7, y = 8.5f, tag = "boxed-pt", flag = SmallFlag.Off },
+                    sharedNode,
+                    true,
+                },
+                arrStruct = new PointStruct[]
+                {
+                    new PointStruct { x = 1, y = 1.5f, tag = "s0", flag = SmallFlag.Off },
+                    new PointStruct { x = 2, y = 2.5f, tag = "s1", flag = SmallFlag.On },
+                },
+                arrEnum = new DamageKind[] { DamageKind.None, DamageKind.Fire, DamageKind.Plasma },
+                jaggedInt = new int[][] { new int[] { 1, 2 }, null, new int[] { 3, 4, 5 } },
+                jaggedStr = new string[][] { new string[] { "x", null }, new string[] { "y" } },
+                rectInt = new int[,] { { 1, 2, 3 }, { 4, 5, 6 } },
+                rectBool = new bool[,] { { true, false }, { false, true } },
+                rectStr = new string[,] { { "r00", null }, { "r10", "r11" } },
+
+                listInt = new List<int> { 5, 10, 15 },
+                listStr = new List<string> { "alpha", null, "omega" },
+                listObj = new List<SerializedStats>
+                {
+                    new SerializedStats { maxHp = 100, kind = DamageKind.Fire, flag = SmallFlag.On },
+                    new SerializedStats { maxHp = 200, kind = DamageKind.Plasma, flag = SmallFlag.Off },
+                },
+                listEmpty = new List<int>(),
+            };
+
+            var bf = new BinaryFormatter();
+
+            // 1. Round-trip via FileStream (also leaves the file on disk for tools/coverage/nrbf.py!)
+            using (var fs = new FileStream(filePath, FileMode.Create, FileAccess.Write))
+            {
+                bf.Serialize(fs, payload);
+            }
+
+            FullSavePayload loaded;
+            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read))
+            {
+                loaded = (FullSavePayload)bf.Deserialize(fs);
+            }
+
+            if (loaded == null) return 101;
+            if (!loaded.fBoolT || loaded.fBoolF) return 102;
+            if (loaded.fByte != 250 || loaded.fSByte != -120) return 103;
+            if (loaded.fShort != -32000 || loaded.fUShort != 65000) return 104;
+            if (loaded.fInt != -123456789 || loaded.fUInt != 3456789012u) return 105;
+            if (loaded.fLong != -9000000000123456789L || loaded.fULong != 18000000000123456789UL) return 106;
+            if (loaded.fFloat != 3.25f || loaded.fDouble != 12345.6789) return 107;
+            if (loaded.fCharAscii != 'Z') return 108;
+            if (loaded.fDateTime != payload.fDateTime || loaded.fDateTime.Kind != DateTimeKind.Utc) return 109;
+            if (loaded.fTimeSpan != TimeSpan.FromMinutes(95)) return 110;
+            if (loaded.fDecimal != -123456.789m) return 111;
+
+            if (loaded.sAscii != "Terminator-Save" || loaded.sUtf8 != "\u041F\u0440\u0438\u0432\u0435\u0442 \u4E16\u754C \uD83D\uDE80") return 112;
+            if (loaded.sEmpty != "" || loaded.sNull != null) return 113;
+
+            if (loaded.eInt != DamageKind.Plasma || loaded.eByte != SmallFlag.On || loaded.eLong != WideMask.Big) return 114;
+            if (loaded.pt.x != 10 || loaded.pt.y != -2.5f || loaded.pt.tag != "pt-tag" || loaded.pt.flag != SmallFlag.On) return 115;
+            if (loaded.nested == null || loaded.nested.key != "level-1" || loaded.nested.count != 99) return 116;
+
+            // [NonSerialized] must NOT survive
+            if (loaded.transientInt != 0 || loaded.transientStr != null) return 117;
+
+            // Shared object identity
+            if (loaded.sharedA == null || !object.ReferenceEquals(loaded.sharedA, loaded.sharedB)) return 118;
+            if (loaded.sharedA.name != "shared-node") return 119;
+
+            // Inherited + private base + shadowed fields
+            if (loaded.derived == null) return 120;
+            if (loaded.derived.basePublic != 111 || loaded.derived.derivedVal != 222) return 121;
+            if (loaded.derived.GetBaseSecret() != 333) return 122;
+            if (loaded.derived.shadowed != "derived-shadow" || ((BaseSaveRecord)loaded.derived).shadowed != "base-shadow") return 123;
+
+            // 1D arrays
+            if (loaded.arrInt == null || loaded.arrInt.Length != 4 || loaded.arrInt[1] != -20 || loaded.arrInt[3] != 40) return 124;
+            if (loaded.arrBool == null || loaded.arrBool.Length != 3 || !loaded.arrBool[0] || loaded.arrBool[1] || !loaded.arrBool[2]) return 125;
+            if (loaded.arrByte == null || loaded.arrByte.Length != 4 || loaded.arrByte[3] != 255) return 126;
+            if (loaded.arrStr == null || loaded.arrStr.Length != 6 || loaded.arrStr[0] != "a" || loaded.arrStr[2] != null || loaded.arrStr[4] != "b" || loaded.arrStr[5] != "a") return 127;
+            if (loaded.arrObj == null || loaded.arrObj.Length != 8) return 128;
+            if ((int)loaded.arrObj[0] != 42 || (string)loaded.arrObj[1] != "boxed-str" || loaded.arrObj[2] != null) return 129;
+            if ((DamageKind)loaded.arrObj[3] != DamageKind.Fire || (SmallFlag)loaded.arrObj[4] != SmallFlag.On) return 130;
+            var boxedPt = (PointStruct)loaded.arrObj[5];
+            if (boxedPt.x != 7 || boxedPt.y != 8.5f || boxedPt.tag != "boxed-pt" || boxedPt.flag != SmallFlag.Off) return 131;
+            if (!object.ReferenceEquals(loaded.arrObj[6], loaded.sharedA)) return 132;
+            if (!(bool)loaded.arrObj[7]) return 133;
+            if (loaded.arrStruct == null || loaded.arrStruct.Length != 2 || loaded.arrStruct[1].x != 2 || loaded.arrStruct[1].tag != "s1") return 134;
+            if (loaded.arrEnum == null || loaded.arrEnum.Length != 3 || loaded.arrEnum[2] != DamageKind.Plasma) return 135;
+
+            // Jagged arrays
+            if (loaded.jaggedInt == null || loaded.jaggedInt.Length != 3 || loaded.jaggedInt[0][1] != 2 || loaded.jaggedInt[1] != null || loaded.jaggedInt[2][2] != 5) return 136;
+            if (loaded.jaggedStr == null || loaded.jaggedStr.Length != 2 || loaded.jaggedStr[0][0] != "x" || loaded.jaggedStr[0][1] != null || loaded.jaggedStr[1][0] != "y") return 137;
+
+            // 2D rectangular arrays
+            if (loaded.rectInt == null || loaded.rectInt.GetLength(0) != 2 || loaded.rectInt.GetLength(1) != 3) return 138;
+            if (loaded.rectInt[0, 0] != 1 || loaded.rectInt[0, 2] != 3 || loaded.rectInt[1, 0] != 4 || loaded.rectInt[1, 2] != 6) return 139;
+            if (loaded.rectBool == null || !loaded.rectBool[0, 0] || loaded.rectBool[0, 1] || loaded.rectBool[1, 0] || !loaded.rectBool[1, 1]) return 140;
+            if (loaded.rectStr == null || loaded.rectStr[0, 0] != "r00" || loaded.rectStr[0, 1] != null || loaded.rectStr[1, 1] != "r11") return 141;
+
+            // Lists
+            if (loaded.listInt == null || loaded.listInt.Count != 3 || loaded.listInt[0] != 5 || loaded.listInt[2] != 15) return 142;
+            loaded.listInt.Add(20);
+            if (loaded.listInt.Count != 4 || loaded.listInt[3] != 20) return 143;
+            if (loaded.listStr == null || loaded.listStr.Count != 3 || loaded.listStr[0] != "alpha" || loaded.listStr[1] != null || loaded.listStr[2] != "omega") return 144;
+            if (loaded.listObj == null || loaded.listObj.Count != 2 || loaded.listObj[0].maxHp != 100 || loaded.listObj[1].kind != DamageKind.Plasma) return 145;
+            if (loaded.listEmpty == null || loaded.listEmpty.Count != 0) return 146;
+
+            // 2. Cyclic object graph via MemoryStream + UTF-8 non-ASCII char + back-to-back objects
+            var cyc1 = new GraphNode { name = "c1" };
+            var cyc2 = new GraphNode { name = "c2", next = cyc1 };
+            cyc1.next = cyc2;
+            using (var ms = new MemoryStream())
+            {
+                bf.Serialize(ms, cyc1);
+                bf.Serialize(ms, '\u03A9');
+                ms.Position = 0;
+                var d1 = (GraphNode)bf.Deserialize(ms);
+                var d2 = (char)bf.Deserialize(ms);
+                if (d1 == null || d1.name != "c1" || d1.next == null || d1.next.name != "c2") return 201;
+                if (!object.ReferenceEquals(d1.next.next, d1)) return 202;
+                if (d2 != '\u03A9') return 203;
+            }
+
+            // 3. Version-tolerant deserialization (extra fields skipped, missing fields default)
+            using (var ms = new MemoryStream())
+            {
+                var v2 = new VersionV2
+                {
+                    version = 2,
+                    kept = "survived",
+                    extraRemovedInt = 777,
+                    extraRemovedStr = "gone",
+                    extraRemovedObj = new SerializedStats { maxHp = 55, kind = DamageKind.Fire, flag = SmallFlag.On },
+                };
+                bf.Serialize(ms, v2);
+                byte[] bytes = ms.ToArray();
+                // Rewrite "VersionV2" -> "VersionV1" in place (same byte length!).
+                byte[] find = Encoding.UTF8.GetBytes("VersionV2");
+                byte[] repl = Encoding.UTF8.GetBytes("VersionV1");
+                int replaced = 0;
+                for (int i = 0; i <= bytes.Length - find.Length; ++i)
+                {
+                    bool match = true;
+                    for (int j = 0; j < find.Length; ++j)
+                    {
+                        if (bytes[i + j] != find[j]) { match = false; break; }
+                    }
+                    if (match)
+                    {
+                        for (int j = 0; j < repl.Length; ++j) bytes[i + j] = repl[j];
+                        replaced++;
+                    }
+                }
+                if (replaced == 0) return 301;
+                using (var ms2 = new MemoryStream(bytes))
+                {
+                    var v1 = (VersionV1)bf.Deserialize(ms2);
+                    if (v1 == null || v1.version != 2 || v1.kept != "survived" || v1.addedLater != 0) return 302;
+                }
+            }
+
+            // 4. Error handling: null args, non-serializable type, corrupt/truncated/huge-length streams
+            bool caughtNullStreamSer = false;
+            try { bf.Serialize(null, sharedNode); } catch (ArgumentNullException) { caughtNullStreamSer = true; }
+            if (!caughtNullStreamSer) return 401;
+
+            bool caughtNullGraph = false;
+            try { bf.Serialize(new MemoryStream(), null); } catch (ArgumentNullException) { caughtNullGraph = true; }
+            if (!caughtNullGraph) return 402;
+
+            bool caughtNullStreamDe = false;
+            try { bf.Deserialize(null); } catch (ArgumentNullException) { caughtNullStreamDe = true; }
+            if (!caughtNullStreamDe) return 403;
+
+            bool caughtNonSer = false;
+            try { bf.Serialize(new MemoryStream(), new NotSerializableDummy()); } catch (SerializationException) { caughtNonSer = true; }
+            if (!caughtNonSer) return 404;
+
+            bool caughtEmpty = false;
+            try { bf.Deserialize(new MemoryStream(new byte[0])); } catch (SerializationException) { caughtEmpty = true; }
+            if (!caughtEmpty) return 405;
+
+            bool caughtBadHdr = false;
+            try { bf.Deserialize(new MemoryStream(new byte[] { 0xFF, 0x01, 0x02, 0x03 })); } catch (SerializationException) { caughtBadHdr = true; }
+            if (!caughtBadHdr) return 406;
+
+            bool caughtTruncated = false;
+            try
+            {
+                byte[] full = File.ReadAllBytes(filePath);
+                byte[] half = new byte[full.Length / 2];
+                Array.Copy(full, half, half.Length);
+                bf.Deserialize(new MemoryStream(half));
+            }
+            catch (SerializationException) { caughtTruncated = true; }
+            if (!caughtTruncated) return 407;
+
+            bool caughtHugeArr = false;
+            try
+            {
+                // Valid SerializedStreamHeader + ArraySinglePrimitive with length = 0x7FFFFFFF
+                byte[] bad = new byte[]
+                {
+                    0, 1, 0, 0, 0, 255, 255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0,
+                    15, 1, 0, 0, 0, 255, 255, 255, 127, 8,
+                    11
+                };
+                bf.Deserialize(new MemoryStream(bad));
+            }
+            catch (SerializationException) { caughtHugeArr = true; }
+            if (!caughtHugeArr) return 408;
+
+            return 0;
+        }
+
+        public int VerifyReadExternalSave(string filePath)
+        {
+            var bf = new BinaryFormatter();
+            FullSavePayload loaded;
+            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read))
+            {
+                loaded = (FullSavePayload)bf.Deserialize(fs);
+            }
+            if (loaded == null) return 501;
+            if (!loaded.fBoolT || loaded.fBoolF) return 502;
+            if (loaded.fInt != -123456789 || loaded.fLong != -9000000000123456789L) return 503;
+            if (loaded.fDouble != 12345.6789 || loaded.fCharAscii != 'Z') return 504;
+            if (loaded.fDateTime != new DateTime(2026, 12, 3, 7, 30, 45, DateTimeKind.Utc)) return 505;
+            if (loaded.fTimeSpan != TimeSpan.FromMinutes(95)) return 506;
+            if (loaded.fDecimal != -123456.789m) return 507;
+            if (loaded.sAscii != "Terminator-Save" || loaded.sUtf8 != "\u041F\u0440\u0438\u0432\u0435\u0442 \u4E16\u754C \uD83D\uDE80") return 508;
+            if (loaded.eInt != DamageKind.Plasma || loaded.eByte != SmallFlag.On || loaded.eLong != WideMask.Big) return 509;
+            if (loaded.pt.x != 10 || loaded.pt.tag != "pt-tag" || loaded.pt.flag != SmallFlag.On) return 510;
+            if (loaded.nested == null || loaded.nested.key != "level-1" || loaded.nested.count != 99) return 511;
+            if (loaded.sharedA == null || !object.ReferenceEquals(loaded.sharedA, loaded.sharedB)) return 512;
+            if (loaded.derived == null || loaded.derived.basePublic != 111 || loaded.derived.derivedVal != 222 || loaded.derived.GetBaseSecret() != 333) return 513;
+            if (loaded.arrInt == null || loaded.arrInt.Length != 4 || loaded.arrInt[1] != -20) return 514;
+            if (loaded.arrStr == null || loaded.arrStr.Length != 6 || loaded.arrStr[4] != "b") return 515;
+            if (loaded.jaggedInt == null || loaded.jaggedInt[0][1] != 2 || loaded.jaggedInt[1] != null || loaded.jaggedInt[2][2] != 5) return 516;
+            if (loaded.rectInt == null || loaded.rectInt[1, 2] != 6 || loaded.rectBool == null || !loaded.rectBool[1, 1]) return 517;
+            if (loaded.listInt == null || loaded.listInt.Count != 3 || loaded.listInt[2] != 15) return 518;
+            if (loaded.listStr == null || loaded.listStr.Count != 3 || loaded.listStr[2] != "omega") return 519;
+            if (loaded.listObj == null || loaded.listObj.Count != 2 || loaded.listObj[1].kind != DamageKind.Plasma) return 520;
+            return 0;
         }
     }
 }
