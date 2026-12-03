@@ -283,6 +283,28 @@ namespace RadicalBridgeTest
         public List<int> scores;
         public DerivedSerializedData derivedData;
 
+        // TextInfo.ToTitleCase's word walk, and DefaultThreadCurrentCulture as a nullable
+        // default that never overrides an explicitly assigned CurrentCulture.
+        public string GlobalizationProbe()
+        {
+            var ti = System.Globalization.CultureInfo.InvariantCulture.TextInfo;
+            var parts = new List<string>();
+            foreach (string w in new[] { "hello world", "O'NEILL", "USA today", "hELLO wORLD", "rock'n'roll", "123abc DEF", "a-b c_d", "don't STOP" })
+                parts.Add(ti.ToTitleCase(w));
+            var prev = System.Globalization.CultureInfo.CurrentCulture;
+            parts.Add(System.Globalization.CultureInfo.DefaultThreadCurrentCulture == null ? "null" : "set");
+            System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+            System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("de-DE");
+            parts.Add("[" + System.Globalization.CultureInfo.CurrentCulture.Name + "]");
+            parts.Add(System.Globalization.CultureInfo.DefaultThreadCurrentCulture.Name);
+            System.Globalization.CultureInfo.DefaultThreadCurrentCulture = null;
+            parts.Add(System.Globalization.CultureInfo.DefaultThreadCurrentCulture == null ? "null" : "set");
+            System.Globalization.CultureInfo.CurrentCulture = prev;
+            string r = string.Join("|", parts);
+            UnityEngine.Debug.NativeReport(r);
+            return r;
+        }
+
         public int CountInheritedViaInterface()
         {
             if (derivedData == null || derivedData.inheritedValues == null) return -1;

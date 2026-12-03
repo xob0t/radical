@@ -87,9 +87,9 @@ def main():
     cli_dll = proj.parent / "bin" / "Release" / "net11.0" / "dn2cpp.dll"
     run([args.dotnet, cli_dll, test_dll, "--auto-ref", "--no-ildiet", "-o", gen_dir], env=clean_env)
 
-    # 3. Ensure dn2cpp_runtime + upstream bdwgc static libraries exist
+    # 3. Build dn2cpp_runtime + upstream bdwgc static libraries
     rt_build = args.runtime_build.resolve() if args.runtime_build else (work / "rt-build")
-    if not (rt_build / "libdn2cpp_runtime.a").exists():
+    if not (rt_build / "build.ninja").exists():
         run([
             "cmake", "-G", "Ninja",
             "-S", args.dn2cpp.resolve() / "runtime",
@@ -103,7 +103,8 @@ def main():
             "-DDN2CPP_PCH=OFF",
             "-DDN2CPP_MAX_STACK_FRAME=",
         ], env=clean_env)
-        run(["cmake", "--build", rt_build, "--target", "dn2cpp_runtime", "dn2cpp_gc"], env=clean_env)
+    # Always (incrementally) rebuild: a stale library would test old runtime sources.
+    run(["cmake", "--build", rt_build, "--target", "dn2cpp_runtime", "dn2cpp_gc"], env=clean_env)
 
     # 4. Compile generated C++17 + runtime/dn2cpp/dn2cpp_radical.cpp + dn2cpp_nrbf.cpp into GameAssembly.dll
     gen_srcs = sorted(gen_dir.glob("generated*.cpp"))

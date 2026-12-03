@@ -1540,7 +1540,8 @@ def dn2cpp_build_pc(p, a, after):
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
     try:
         futures = [pool.submit(compile_one, s, o) for s, o in zip(srcs, objs)]
-        for f in futures:
+        # Completion order, so the first failure stops the queue at once.
+        for f in concurrent.futures.as_completed(futures):
             f.result()
     finally:
         pool.shutdown(cancel_futures=True)

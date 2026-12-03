@@ -1,5 +1,5 @@
 diff --git a/runtime/core/dn2cpp_core.h b/runtime/core/dn2cpp_core.h
-index 66149bc..92569f8 100644
+index 66149bc..85cd428 100644
 --- a/runtime/core/dn2cpp_core.h
 +++ b/runtime/core/dn2cpp_core.h
 @@ -5501,6 +5501,7 @@ int32_t dn2cpp_str_indexofany(Dn2CppString* s, const char16_t* set, int32_t setL
@@ -10,6 +10,19 @@ index 66149bc..92569f8 100644
  Dn2CppString* dn2cpp_str_replace_char(Dn2CppString* s, char16_t oldc, char16_t newc);
  Dn2CppString* dn2cpp_str_replace_str(Dn2CppString* s, Dn2CppString* oldValue, Dn2CppString* newValue);
  // Replace(string, string, StringComparison): Ordinal (4) / OrdinalIgnoreCase
+@@ -8604,6 +8605,12 @@ void dn2cpp_culture_set_current(const Dn2CppNumberFormatInfo* c);
+ // setter, as .NET's OS-installed-language answer is.
+ const Dn2CppNumberFormatInfo* dn2cpp_culture_current_ui();
+ void dn2cpp_culture_set_current_ui(const Dn2CppNumberFormatInfo* c);
++// CultureInfo.DefaultThreadCurrent{,UI}Culture: nullable process-wide defaults that
++// the matching current slot falls back to only while it was never assigned.
++const Dn2CppNumberFormatInfo* dn2cpp_culture_default_thread();
++void dn2cpp_culture_set_default_thread(const Dn2CppNumberFormatInfo* c);
++const Dn2CppNumberFormatInfo* dn2cpp_culture_default_thread_ui();
++void dn2cpp_culture_set_default_thread_ui(const Dn2CppNumberFormatInfo* c);
+ const Dn2CppNumberFormatInfo* dn2cpp_culture_installed_ui();
+ Dn2CppString* dn2cpp_culture_name(const Dn2CppNumberFormatInfo* c);
+ Dn2CppString* dn2cpp_culture_sort_name(const Dn2CppNumberFormatInfo* c);
 diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
 index e4dd0c8..9d7d8a0 100644
 --- a/runtime/core/dn2cpp_gc.cpp
@@ -85,6 +98,40 @@ index 873abc8..236cc50 100644
  typedef unsigned __int128 dec_u128;
  #else
  // Real MSVC (cl.exe) has no 128-bit integer type, not even as an extension
+diff --git a/runtime/core/intrinsics/dn2cpp_system_globalization.cpp b/runtime/core/intrinsics/dn2cpp_system_globalization.cpp
+index 60f8c66..07191f4 100644
+--- a/runtime/core/intrinsics/dn2cpp_system_globalization.cpp
++++ b/runtime/core/intrinsics/dn2cpp_system_globalization.cpp
+@@ -1872,12 +1872,21 @@ static const Dn2CppNumberFormatInfo* dn2cpp_culture_host_default()
+     return g_hostCulture;
+ }
+ 
++static DN2CPP_GC_STATIC_ROOT const Dn2CppNumberFormatInfo* g_defaultThreadCulture = nullptr;
++static DN2CPP_GC_STATIC_ROOT const Dn2CppNumberFormatInfo* g_defaultThreadUICulture = nullptr;
++
+ const Dn2CppNumberFormatInfo* dn2cpp_culture_current()
+ {
+     const Dn2CppNumberFormatInfo* c = g_currentCulture;
++    if (c == nullptr) c = g_defaultThreadCulture;
+     return c != nullptr ? c : dn2cpp_culture_host_default();
+ }
+ 
++const Dn2CppNumberFormatInfo* dn2cpp_culture_default_thread() { return g_defaultThreadCulture; }
++void dn2cpp_culture_set_default_thread(const Dn2CppNumberFormatInfo* c) { g_defaultThreadCulture = c; }
++const Dn2CppNumberFormatInfo* dn2cpp_culture_default_thread_ui() { return g_defaultThreadUICulture; }
++void dn2cpp_culture_set_default_thread_ui(const Dn2CppNumberFormatInfo* c) { g_defaultThreadUICulture = c; }
++
+ void dn2cpp_culture_set_current(const Dn2CppNumberFormatInfo* c)
+ {
+     g_currentCulture = c != nullptr ? c : dn2cpp_nfi_invariant();
+@@ -1905,6 +1914,7 @@ static DN2CPP_GC_STATIC_ROOT const Dn2CppNumberFormatInfo* g_currentUICulture =
+ const Dn2CppNumberFormatInfo* dn2cpp_culture_current_ui()
+ {
+     const Dn2CppNumberFormatInfo* c = g_currentUICulture;
++    if (c == nullptr) c = g_defaultThreadUICulture;
+     return c != nullptr ? c : dn2cpp_culture_host_default();
+ }
+ 
 diff --git a/runtime/core/intrinsics/dn2cpp_system_io.cpp b/runtime/core/intrinsics/dn2cpp_system_io.cpp
 index 1680e56..1a6ceda 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_io.cpp
@@ -251,64 +298,86 @@ index 7aca11e..4fc1bcf 100644
  
  // ---- Math/MathF.Round(value, digits, mode) ----
 diff --git a/runtime/core/intrinsics/dn2cpp_system_string.cpp b/runtime/core/intrinsics/dn2cpp_system_string.cpp
-index 69698c1..d17e95c 100644
+index 69698c1..160510c 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_string.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_string.cpp
-@@ -790,6 +790,61 @@ Dn2CppString* dn2cpp_str_to_case(Dn2CppString* s, int32_t toUpper)
+@@ -790,6 +790,83 @@ Dn2CppString* dn2cpp_str_to_case(Dn2CppString* s, int32_t toUpper)
      return r;
  }
  
++// TextInfo.ToTitleCase over dn2cpp's invariant casing (TextInfo.ToUpper/ToLower
++// ignore their culture too). Mirrors .NET's word walk: a word starts at a letter,
++// which is title-cased; the rest of the word is lowercased only if it holds a
++// lowercase letter (so "USA" stays an acronym), and everything after an
++// apostrophe is lowercased ("O'NEILL" -> "O'neill").
++static char16_t dn2cpp_char_title_invariant(char16_t c)
++{
++    switch (c)
++    {
++    case 0x01C4: case 0x01C5: case 0x01C6: return 0x01C5;
++    case 0x01C7: case 0x01C8: case 0x01C9: return 0x01C8;
++    case 0x01CA: case 0x01CB: case 0x01CC: return 0x01CB;
++    case 0x01F1: case 0x01F2: case 0x01F3: return 0x01F2;
++    default: return dn2cpp_char_upper_invariant(c);
++    }
++}
++
 +Dn2CppString* dn2cpp_str_to_title_case(Dn2CppString* s)
 +{
 +    if (s == nullptr)
 +        dn2cpp_throw_argument_null_param("str");
-+    if (s->length == 0)
++    const int32_t n = s->length;
++    if (n == 0)
 +        return s;
 +    char16_t* buf;
-+    Dn2CppString* r = dn2cpp_string_alloc(&buf, s->length);
-+    const int32_t n = s->length;
-+    auto is_cased_letter = [](char16_t c) {
-+        int32_t cat = dn2cpp_char_unicode_category(c);
-+        return cat == 0 || cat == 1 || cat == 2;  // Lu, Ll, Lt
-+    };
-+    auto is_word_connector = [](char16_t c) {
-+        int32_t cat = dn2cpp_char_unicode_category(c);
-+        return (cat >= 0 && cat <= 5) || (cat >= 8 && cat <= 10) || c == u'\'' || c == u'\u2019';
++    Dn2CppString* r = dn2cpp_string_alloc(&buf, n);
++    // UnicodeCategory: Lu..Lo are 0..4; .NET's word-separator mask is 0x1FFCF800.
++    auto is_letter = [](int32_t cat) { return cat >= 0 && cat <= 4; };
++    auto is_separator = [](int32_t cat) { return ((0x1FFCF800u >> cat) & 1u) != 0; };
++    auto flush = [&](int32_t from, int32_t to, bool lower) {
++        for (int32_t j = from; j < to; j++)
++            buf[j] = lower ? dn2cpp_char_lower_invariant(s->chars[j]) : s->chars[j];
 +    };
 +    int32_t i = 0;
 +    while (i < n)
 +    {
-+        char16_t c = s->chars[i];
-+        if (!is_cased_letter(c))
++        int32_t cat = dn2cpp_char_unicode_category(s->chars[i]);
++        if (!is_letter(cat))
 +        {
-+            buf[i++] = c;
++            buf[i] = s->chars[i];
++            i++;
 +            continue;
 +        }
-+        int32_t start = i;
-+        bool all_upper = true;
-+        int32_t cased_count = 0;
-+        while (i < n && is_word_connector(s->chars[i]))
++        buf[i] = dn2cpp_char_title_invariant(s->chars[i]);
++        i++;
++        int32_t lowerStart = i;
++        bool hasLower = cat == 1;
++        while (i < n)
 +        {
-+            int32_t cat = dn2cpp_char_unicode_category(s->chars[i]);
-+            if (cat == 0 || cat == 1 || cat == 2)
++            char16_t c = s->chars[i];
++            int32_t ct = dn2cpp_char_unicode_category(c);
++            if (is_letter(ct))
 +            {
-+                cased_count++;
-+                if (cat != 0) all_upper = false;
++                if (ct == 1) hasLower = true;
++                i++;
 +            }
-+            i++;
++            else if (c == u'\'')
++            {
++                i++;
++                flush(lowerStart, i, hasLower);
++                lowerStart = i;
++                hasLower = true;
++            }
++            else if (!is_separator(ct))
++            {
++                i++;
++            }
++            else
++            {
++                break;
++            }
 +        }
-+        if (all_upper && cased_count > 1)
-+        {
-+            // .NET TextInfo.ToTitleCase preserves all-caps acronyms unchanged.
-+            for (int32_t j = start; j < i; j++)
-+                buf[j] = s->chars[j];
-+        }
-+        else
-+        {
-+            buf[start] = dn2cpp_char_upper_invariant(s->chars[start]);
-+            for (int32_t j = start + 1; j < i; j++)
-+                buf[j] = dn2cpp_char_lower_invariant(s->chars[j]);
-+        }
++        flush(lowerStart, i, hasLower);
 +    }
 +    return r;
 +}
@@ -460,7 +529,7 @@ index 59a080a..db695aa 100644
              // folded literal below must not skip.
              if (impl.DeclaringClass == c.Class)
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Numbers.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Numbers.cs
-index 09d1cc3..82dc994 100644
+index 09d1cc3..58e418e 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Numbers.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.EmitIntrinsic.Numbers.cs
 @@ -403,12 +403,19 @@ internal sealed partial class MethodCompiler
@@ -484,44 +553,36 @@ index 09d1cc3..82dc994 100644
              // System.Exception.GetType (and any derived exception's GetType, which
              // routes here via the Exception opaque base): the runtime Type from the
              // object header, identical to Object.GetType.
-@@ -876,24 +883,28 @@ internal sealed partial class MethodCompiler
-                 Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*", "dn2cpp_nfi_invariant_info()");
-                 Top = Top with { StaticType = sig.ReturnType };
-                 return true;
--            case ("System.Globalization.CultureInfo", "get_CurrentCulture"):
-+            case ("System.Globalization.CultureInfo", "get_CurrentCulture")
-+                or ("System.Globalization.CultureInfo", "get_DefaultThreadCurrentCulture"):
+@@ -880,6 +887,14 @@ internal sealed partial class MethodCompiler
                  Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*", "dn2cpp_culture_current()");
                  Top = Top with { StaticType = sig.ReturnType };
                  return true;
++            case ("System.Globalization.CultureInfo", "get_DefaultThreadCurrentCulture"):
++                Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*", "dn2cpp_culture_default_thread()");
++                Top = Top with { StaticType = sig.ReturnType };
++                return true;
 +            case ("System.Globalization.CultureInfo", "get_DefaultThreadCurrentUICulture"):
-+                Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*", "dn2cpp_culture_current_ui()");
++                Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*", "dn2cpp_culture_default_thread_ui()");
 +                Top = Top with { StaticType = sig.ReturnType };
 +                return true;
              case ("System.Globalization.NumberFormatInfo", "get_CurrentInfo"):
                  Push(StackKind.Ref, "const Dn2CppNumberFormatInfo*",
                      "dn2cpp_culture_number_format(dn2cpp_culture_current())");
-                 Top = Top with { StaticType = sig.ReturnType };
-                 return true;
--            // CultureInfo.CurrentCulture = value (static setter).
--            case ("System.Globalization.CultureInfo", "set_CurrentCulture"):
-+            // CultureInfo.CurrentCulture / DefaultThreadCurrentCulture = value (static setter).
-+            case ("System.Globalization.CultureInfo", "set_CurrentCulture")
-+                or ("System.Globalization.CultureInfo", "set_DefaultThreadCurrentCulture"):
-                 Emit($"dn2cpp_culture_set_current({Cast(Pop(), "const Dn2CppNumberFormatInfo*")});");
-                 return true;
--            // CultureInfo.CurrentUICulture = value (static setter). Its own slot — it must
--            // NOT route through dn2cpp_culture_set_current, because a UI-culture write may
--            // not perturb get_CurrentCulture (.NET lets the two differ, and every gate
--            // driver pins them separately; see dn2cpp_culture_current_ui's note).
--            case ("System.Globalization.CultureInfo", "set_CurrentUICulture"):
-+            // CultureInfo.CurrentUICulture / DefaultThreadCurrentUICulture = value (static setter).
-+            case ("System.Globalization.CultureInfo", "set_CurrentUICulture")
-+                or ("System.Globalization.CultureInfo", "set_DefaultThreadCurrentUICulture"):
+@@ -896,6 +911,13 @@ internal sealed partial class MethodCompiler
+             case ("System.Globalization.CultureInfo", "set_CurrentUICulture"):
                  Emit($"dn2cpp_culture_set_current_ui({Cast(Pop(), "const Dn2CppNumberFormatInfo*")});");
                  return true;
++            // The defaults only fill a current slot that was never assigned, and keep null.
++            case ("System.Globalization.CultureInfo", "set_DefaultThreadCurrentCulture"):
++                Emit($"dn2cpp_culture_set_default_thread({Cast(Pop(), "const Dn2CppNumberFormatInfo*")});");
++                return true;
++            case ("System.Globalization.CultureInfo", "set_DefaultThreadCurrentUICulture"):
++                Emit($"dn2cpp_culture_set_default_thread_ui({Cast(Pop(), "const Dn2CppNumberFormatInfo*")});");
++                return true;
              case ("System.Globalization.CultureInfo", "GetCultureInfo")
-@@ -1423,6 +1434,14 @@ internal sealed partial class MethodCompiler
+                     when sig.ParameterTypes is [{ IsString: true }]:
+             {
+@@ -1423,6 +1445,14 @@ internal sealed partial class MethodCompiler
                  Push(StackKind.Ref, "Dn2CppString*", $"dn2cpp_str_to_case({Cast(s, "Dn2CppString*")}, 1)");
                  return true;
              }
@@ -536,7 +597,7 @@ index 09d1cc3..82dc994 100644
              case ("System.Globalization.TextInfo", "ToLower")
                  or ("System.Globalization.TextInfo", "ToLowerInvariant")
                  or ("System.Globalization.TextInfo", "ToLowerAsciiInvariant")
-@@ -1949,6 +1968,23 @@ internal sealed partial class MethodCompiler
+@@ -1949,6 +1979,23 @@ internal sealed partial class MethodCompiler
                      $"((({DerefReceiver(SubWordCppType(declType))}) != 0 ? 1 : 0) == ({other}) ? 1 : 0)");
                  return true;
              }
@@ -729,7 +790,7 @@ index 646af68..1fbe0fa 100644
          // — every generic overload. The real bodies route through ArraySortHelper<T>.Default
          // (CreateInstanceForAnotherGenericParameter: a runtime type-loader operation with no
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
-index ff096f1..5766c67 100644
+index ff096f1..dfad8d9 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
 @@ -3287,6 +3287,27 @@ internal sealed partial class MethodCompiler : IEvalStack
@@ -774,13 +835,14 @@ index ff096f1..5766c67 100644
                  if (IsExceptionBaseField(cls))
                  {
                      var exVal = Pop();
-@@ -3703,6 +3731,9 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3703,6 +3731,10 @@ internal sealed partial class MethodCompiler : IEvalStack
                  // non-sub-word type, so other sizes are unchanged.
                  var szt = ResolveTypeToken(insn.Token);
                  TaintIfCanonAnyValue(szt, "sizeof");
 +                // A struct named only here (UnsafeUtility.SizeOf<AlignOfHelper<T>>)
 +                // is reached by no other edge, so its layout must be forced.
-+                NoteArraySizeofStruct(szt);
++                if (szt is { Kind: TypeKind.Class, Class: { IsValueType: true, IsEnum: false } })
++                    NoteArraySizeofStruct(szt);
                  string ct = CppTypes.StorageOf(szt);
                  Push(StackKind.I4, "int32_t", $"(int32_t)sizeof({ct})");
                  break;
