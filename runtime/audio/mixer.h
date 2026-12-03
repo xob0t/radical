@@ -117,8 +117,10 @@ public:
     // Which worker owns opening/filling this stream (immutable once constructed in open_stream()).
     enum class Owner : uint8_t { Streamer, MemWorker };
 
-    // A stream opened now, with its decoder.
+    // A stream opened now, with its decoder (and whether that decoder's byte snapshot is mixer-decodable).
     Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames, bool loop);
+    Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames, bool loop,
+           bool mixer_decodable);
     // A stream opened later by open(), at clip frame `frame` (owned by `owner` for its entire lifetime).
     Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop, Owner owner = Owner::Streamer);
     // Producer, on a stream made unopened whose clip is read: makes the decoder and a ring of
@@ -153,9 +155,10 @@ public:
     int channels() const { return channels_; }
     int64_t first_frame() const { return first_frame_.load(std::memory_order_acquire); }
     int64_t requested_frame() const { return requested_frame_; }
-    // Filled by the streamer thread: not opened yet, or not safe to decode on the mixer thread
-    // (file-backed clips, and compressed in-memory clips such as Vorbis).
-    bool streamer_filled() const { return !opened() || !clip_->mixer_decodable(); }
+    // Filled by a worker thread (streamer or mem_worker): not opened yet, or the byte snapshot bound to
+    // this stream's decoder is not safe to decode on the mixer thread (file-backed clips, compressed
+    // in-memory clips, or a stream opened before ClipAudio::upgrade_read_ahead() completed).
+    bool streamer_filled() const { return !opened() || !mixer_decodable_; }
     // The producer's time reading the file so far.
     double file_seconds() const { return decoder_ ? decoder_->file_seconds() : 0; }
 
@@ -182,6 +185,8 @@ private:
     std::unique_ptr<Decoder> decoder_;
     int channels_;
     const Owner owner_ = Owner::Streamer;
+    // Captured from the exact byte snapshot bound to decoder_ before state_ becomes kOpened (release).
+    bool mixer_decodable_ = false;
     int64_t requested_frame_ = 0;       // immutable after construction
     std::atomic<int64_t> first_frame_{0};
     std::atomic<int> state_{kUnopened};

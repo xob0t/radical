@@ -18,7 +18,15 @@ namespace radical::audio {
 
 Stream::Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames,
                bool loop_)
-    : clip_(std::move(clip)), decoder_(std::move(decoder)), channels_(clip_->channels()), capacity_(capacity_frames) {
+    : Stream(clip, std::move(decoder), capacity_frames, loop_, clip ? clip->mixer_decodable() : false) {}
+
+Stream::Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames,
+               bool loop_, bool mixer_decodable)
+    : clip_(std::move(clip)),
+      decoder_(std::move(decoder)),
+      channels_(clip_->channels()),
+      mixer_decodable_(mixer_decodable),
+      capacity_(capacity_frames) {
     ring_.resize(capacity_ * size_t(channels_));
     loop.store(loop_);
     position_ = decoder_->position();
@@ -45,12 +53,14 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
             return Opening::Failed;
         }
         const int64_t clamped = std::clamp<int64_t>(requested_frame_, 0, std::max<int64_t>(0, clip_->length() - 1));
-        decoder_ = clip_->open(clamped);
+        bool mixer_dec = false;
+        decoder_ = clip_->open(clamped, &mixer_dec);
         if (!decoder_) {
             fail();
             if (times) times->ok = false;
             return Opening::Failed;
         }
+        mixer_decodable_ = mixer_dec;
         channels_ = clip_->channels();
         capacity_ = capacity_frames;
         ring_.resize(capacity_ * size_t(channels_));
@@ -399,6 +409,11 @@ void Mixer::stop_workers() {
     loader_.join();
     streamer_.join();
     mem_worker_.join();
+    {
+        std::lock_guard<std::mutex> lock(load_mutex_);
+        for (const auto& clip : upgrade_queue_) clip->release_upgrade_claim();
+        upgrade_queue_.clear();
+    }
 }
 
 Mixer::~Mixer() {
@@ -643,10 +658,11 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
     if (!clip->read() || bad_channels()) return nullptr;
     frame = std::clamp<int64_t>(frame, 0, std::max<int64_t>(0, clip->length() - 1));
     const double t0 = now_seconds();
-    std::unique_ptr<Decoder> d = clip->open(frame);
+    bool mixer_dec = false;
+    std::unique_ptr<Decoder> d = clip->open(frame, &mixer_dec);
     if (!d) return nullptr;
     const size_t capacity = capacity_for(*clip);
-    auto s = std::make_shared<Stream>(clip, std::move(d), capacity, loop);
+    auto s = std::make_shared<Stream>(clip, std::move(d), capacity, loop, mixer_dec);
     const double t1 = now_seconds();
     // The first part now, as Unity's Play does, so the voice can start on its first block.
     const size_t first = s->fill(int64_t(std::min<size_t>(capacity, size_t(config_.block) * 4)));
