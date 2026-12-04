@@ -715,7 +715,9 @@ bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, 
     std::string stack = exception_stack_trace(exc);
     std::snprintf(trace, sizeof trace, "%s", stack.c_str());
     for (ExceptionRecord& e : g_exceptions) {
-        if (e.text == message && e.trace == trace) {
+        // Without a managed stack (dn2cpp records none) the message alone would merge every
+        // NullReferenceException of the run into the first one; the entry point tells them apart.
+        if (e.text == message && e.trace == trace && (trace[0] || e.first_where == what)) {
             e.count++;
             return false;
         }
