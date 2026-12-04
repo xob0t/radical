@@ -254,10 +254,7 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetAllPixels32_Injected(System.IntPtr,Unit
     if (!t || !t->readable || miplevel != 0 || !colors || !colors->begin || colors->length <= 0) return;
     if (t->width <= 0 || t->height <= 0) return;
     size_t want = size_t(t->width) * size_t(t->height) * 4;
-    if (t->pixels.size() != want || t->pixel_format != gfx::Format::RGBA8) {
-        t->pixels.assign(want, 0);
-        t->pixel_format = gfx::Format::RGBA8;
-    }
+    t->cpu_rgba8();
     t->pixels_have_mips = false;
     size_t copy_bytes = std::min(want, size_t(colors->length) * 4);
     std::memcpy(t->pixels.data(), colors->begin, copy_bytes);
@@ -269,11 +266,7 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetBlockOfPixels32_Injected(System.IntPtr,
               (intptr_t self, int32_t x, int32_t y, int32_t w, int32_t h, ManagedSpanWrapper* colors, int32_t miplevel)) {
     auto* t = object_cast<Texture2D>(self);
     if (!t || !t->readable || miplevel != 0 || !colors || !colors->begin || w <= 0 || h <= 0) return;
-    size_t want = size_t(t->width) * size_t(t->height) * 4;
-    if (t->pixels.size() != want || t->pixel_format != gfx::Format::RGBA8) {
-        t->pixels.assign(want, 0);
-        t->pixel_format = gfx::Format::RGBA8;
-    }
+    t->cpu_rgba8();
     t->pixels_have_mips = false;
     const auto* src = static_cast<const uint8_t*>(colors->begin);
     for (int32_t row = 0; row < h; row++) {
@@ -296,11 +289,7 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetPixelsImpl_Injected(System.IntPtr,Syste
                int32_t unused)) {
     auto* t = object_cast<Texture2D>(self);
     if (!t || !t->readable || miplevel != 0 || !colors || !colors->begin || w <= 0 || h <= 0) return;
-    size_t want = size_t(t->width) * size_t(t->height) * 4;
-    if (t->pixels.size() != want || t->pixel_format != gfx::Format::RGBA8) {
-        t->pixels.assign(want, 0);
-        t->pixel_format = gfx::Format::RGBA8;
-    }
+    t->cpu_rgba8();
     t->pixels_have_mips = false;
     const auto* src = static_cast<const Color*>(colors->begin);
     auto u8 = [](float f) -> uint8_t { return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
@@ -326,11 +315,7 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetPixelImpl_Injected(System.IntPtr,System
               void, texture2d_set_pixel, (intptr_t self, int32_t image, int32_t mip, int32_t x, int32_t y, const Color* c)) {
     auto* t = object_cast<Texture2D>(self);
     if (!t || !t->readable || mip != 0 || !c || x < 0 || y < 0 || x >= t->width || y >= t->height) return;
-    size_t want = size_t(t->width) * size_t(t->height) * 4;
-    if (t->pixels.size() != want || t->pixel_format != gfx::Format::RGBA8) {
-        t->pixels.assign(want, 0);
-        t->pixel_format = gfx::Format::RGBA8;
-    }
+    t->cpu_rgba8();
     auto u8 = [](float f) -> uint8_t { return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
     uint8_t* dst = &t->pixels[(size_t(y) * size_t(t->width) + size_t(x)) * 4];
     dst[0] = u8(c->r);

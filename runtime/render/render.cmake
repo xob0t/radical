@@ -71,6 +71,8 @@ target_sources(radical_runtime PRIVATE
   runtime/render/texture_pack_manifest.cpp
   runtime/render/texture_pack_file.cpp
   runtime/render/texture_pack_preload.cpp
+  runtime/render/texture_subst.cpp
+  runtime/render/texture_subst_manifest.cpp
   runtime/render/dxbc_scan.cpp
   runtime/render/crunch.cpp
   runtime/render/formats.cpp

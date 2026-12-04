@@ -17,7 +17,7 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
    - **Animator** (state machine graphs, transitions, parameters, blend trees, and animation events beyond initial clip/curve playback).
    - **ParticleSystem** (core 2D emission, simulation, and rendering).
    - **uGUI / TextMeshPro** completeness (layout, raycasting/navigation, TMP SDF edge cases, and GXM stencil support).
-   - **One clean whole-texture Vita substitution hook** for games with standard serialized `Texture2D` assets, avoiding per-game custom texture-pack loaders.
+   - **One clean whole-texture Vita substitution hook** for games with standard serialized `Texture2D` assets, avoiding per-game custom texture-pack loaders ([texture-subst.md](texture-subst.md)).
 2. **Rubinite end-to-end gameplay:** advance from TitleMenu through full PC gameplay, then verify a playable boss fight on real PS Vita hardware (frame time, memory, audio).
 3. **Third-game validation:** bring up a third smaller 2D game (such as Huntdown) on PC and Vita to prove engine generality without game-specific shortcuts.
 

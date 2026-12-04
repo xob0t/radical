@@ -4,6 +4,7 @@
 //           [--schemas <dir>] [--probe <names>]
 //           [--game-assembly <dll> [--il2cpp-data <dir>]] [--plugins <dir>]
 //           [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]] [--cg-programs <manifest>]
+//           [--texture-subst <manifest>|none]
 //           [-- ...]
 //
 // --game-assembly runs that GameAssembly.dll instead of the game's own (<game>/GameAssembly.dll). For
@@ -27,6 +28,12 @@
 // is the CPU memory, in MiB, the pack's worker may hold for pages it reads ahead (default 32; 0: no loading ahead;
 // render/texture_pack.h).
 //
+// --texture-subst reads a game port's texture substitution pack (runtime/render/texture_subst.h,
+// docs/texture-subst.md): device-ready texels for the game's serialized Texture2D assets, read instead of their own
+// data. Without it, the data folder's own pack (<name>_Data/radical-textures/manifest.bin) is used if it has one;
+// "none" turns that off. RADICAL_TEXTURE_SUBST sets the same when the option isn't given. A pack that doesn't open
+// stops the run (exit 2).
+//
 // --cg-programs loads a game port's Cg programs (runtime/render/program_source.h, docs/vita-shaders.md): the manifest
 // (cg-programs.txt) and the files it names. The PC draws with the game's DXBC either way; the programs give the digests
 // of what GXM would run (--probe programs, a texture pack's pass declarations). RADICAL_CG_PROGRAMS sets the same when
@@ -41,6 +48,7 @@
 // (e.g. a Steam launch option "<path>/radical.exe" --game "<game dir>" -- %command%).
 //
 // Relative paths in --game, --work, --schemas, --dump-icalls, --game-assembly, --il2cpp-data, --plugins, --texture-pack,
+// --texture-subst (and RADICAL_TEXTURE_SUBST),
 // --cg-programs (and RADICAL_CG_PROGRAMS),
 // RADICAL_ICALL_TRACE, RADICAL_INPUT_SCRIPT,
 // RADICAL_RENDER_PROBE_DIR, RADICAL_AUDIO=wav:<path>, RADICAL_TEST_CALLS and RADICAL_TEST_CALLS_ALLOW=@<path> are
@@ -83,6 +91,7 @@
 #include "render/program_source.h"
 #include "render/texture_budget.h"
 #include "render/texture_pack.h"
+#include "render/texture_subst.h"
 #include "player/report.h"
 #include "player/timing.h"
 #include "scripting/icalls.h"
@@ -552,7 +561,7 @@ void usage() {
                  "               [--schemas <dir>] [--probe all|scene,find,resources,audio,settings,prefs,fields,input,testcalls]\n"
                  "               [--game-assembly <dll> [--il2cpp-data <dir>]] [--plugins <dir>]\n"
                  "               [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]]\n"
-                 "               [--cg-programs <manifest>]\n"
+                 "               [--cg-programs <manifest>] [--texture-subst <manifest>|none]\n"
                  "  --frames N         stop after N frames; default 0: run until the game quits or the window is closed\n"
                  "  --steam-appid <id>  optional: write steam_appid.txt (1..4294967295) in <work>/run for un-stubbed\n"
                  "                      Steam binaries; when omitted, any existing steam_appid.txt is removed\n"
@@ -564,7 +573,7 @@ void usage() {
 
 int wmain(int argc, wchar_t** argv) {
     std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir,
-        pack_manifest, cg_manifest;
+        pack_manifest, cg_manifest, subst_manifest;
     uint32_t steam_appid = 0;
     int64_t pack_budget_mib = -1;  // -1: none given (no cap)
     int frames = 0;  // no limit
@@ -589,6 +598,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         else if (a == L"--texture-pack" && i + 1 < argc) pack_manifest = argv[++i];
         else if (a == L"--cg-programs" && i + 1 < argc) cg_manifest = argv[++i];
+        else if (a == L"--texture-subst" && i + 1 < argc) subst_manifest = argv[++i];
         else if (a == L"--texture-budget" && i + 1 < argc) {
             if (!parse_mib(argv[++i], pack_budget_mib)) {
                 std::fprintf(stderr, "--texture-budget takes a size in MiB\n");
@@ -634,6 +644,15 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (cg_manifest.empty())
         if (const wchar_t* e = _wgetenv(L"RADICAL_CG_PROGRAMS")) cg_manifest = e;
+    if (subst_manifest.empty())
+        if (const wchar_t* e = _wgetenv(L"RADICAL_TEXTURE_SUBST")) subst_manifest = e;
+    if (!subst_manifest.empty() && subst_manifest != L"none") {
+        if (!resolve("--texture-subst", subst_manifest)) return 2;
+        if (!exists(subst_manifest)) {
+            std::fprintf(stderr, "no texture substitution manifest %s\n", narrow(subst_manifest).c_str());
+            return 2;
+        }
+    }
     if (!cg_manifest.empty() && !resolve("--cg-programs", cg_manifest)) return 2;
     int64_t preload_mib = -1;
     if (const wchar_t* e = _wgetenv(L"RADICAL_TEXTURE_PRELOAD"); e && *e)
@@ -792,8 +811,16 @@ int wmain(int argc, wchar_t** argv) {
     // The game data: settings now, scenes and assets once managed code is up.
     if (bench) {
         RLOG("host", "bench mode (%s): skipping game data open", bench);
-    } else if (!assets::open(forward_slashes(narrow(data_dir)), forward_slashes(narrow(schema_dir)))) {
-        RERROR("host", "game data not readable: the player will stop before the first scene");
+    } else {
+        if (!assets::open(forward_slashes(narrow(data_dir)), forward_slashes(narrow(schema_dir))))
+            RERROR("host", "game data not readable: the player will stop before the first scene");
+        // Before any texture loads: a listed texture is read from the pack, never from its own data.
+        if (!render::texture_subst::open_for_data(forward_slashes(narrow(data_dir)),
+                                                  subst_manifest == L"none" ? "none" : narrow(subst_manifest))) {
+            std::fprintf(stderr, "the texture substitution pack can't be opened (radical.log has why)\n");
+            log_close();
+            return 2;
+        }
     }
     const assets::Settings& settings = assets::settings();
 
