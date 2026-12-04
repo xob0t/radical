@@ -1,39 +1,285 @@
-// Icalls of UnityEngine.Quaternion: the ones Unity 6 keeps native.
+// Icalls of UnityEngine's math types and UnityEngine.Random: the parts Unity 6 keeps native.
+// The math itself is in core/unity_math.h (unit tested); this file binds it.
 //
 // T2D's BitmapData.unityDraw builds every rotated sprite's matrix from Quaternion.AngleAxis around
 // Vector3.forward; a stub's zero quaternion made each of those sprites a zero-scale matrix, so
-// rotated sprites (aimed guns, projectiles, debris) were never seen.
+// rotated sprites (aimed guns, projectiles, debris) were never seen. Stubbed Random.Range made every
+// random choice of a game's AI the same (0 or min), and stubbed Quaternion.Inverse / LookRotation
+// gave Cinemachine's cameras zero rotations.
+#include <chrono>
 #include <cmath>
 
 #include "core/math.h"
+#include "core/unity_math.h"
+#include "player/timing.h"
+#include "render/matrix.h"
 #include "scripting/icalls.h"
 
 using namespace radical;
+namespace um = radical::unity_math;
+using render::Matrix4;
 
 namespace {
 
-constexpr float kDeg2Rad = 3.14159265358979323846f / 180.0f;
+constexpr float kDeg2Rad = um::kPi / 180.0f;
 
-Quaternion axis_angle(Vector3 axis, float radians) {
-    // Unity's AxisAngleToQuaternionSafe: an axis too short to normalise gives the identity.
-    float len = std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
-    if (len <= 1e-5f) return {0, 0, 0, 1};
-    float s = std::sin(radians * 0.5f) / len;
-    return {axis.x * s, axis.y * s, axis.z * s, std::cos(radians * 0.5f)};
+// --- UnityEngine.Random -------------------------------------------------------------------------
+// One generator for the process, as Unity's. Unity seeds it from the clock at start-up; a
+// deterministic run (RADICAL_FIXED_DT) uses a fixed seed so frame N is the same on every run.
+um::RandomState& rng() {
+    static um::RandomState st = [] {
+        int32_t seed = player::timing::deterministic()
+                           ? 0x5eed
+                           : int32_t(std::chrono::steady_clock::now().time_since_epoch().count());
+        return um::random_seeded(seed);
+    }();
+    return st;
 }
 
 }  // namespace
 
+// --- Quaternion -----------------------------------------------------------------------------------
+
 RADICAL_ICALL("UnityEngine.Quaternion::AngleAxis_Injected(System.Single,UnityEngine.Vector3&,UnityEngine.Quaternion&)", void,
               quaternion_angle_axis, (float angle, const Vector3* axis, Quaternion* ret)) {
-    *ret = axis_angle(*axis, angle * kDeg2Rad);
+    *ret = um::axis_angle(*axis, angle * kDeg2Rad);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Internal_AngleAxis_Injected(System.Single,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              void, quaternion_internal_angle_axis, (float angle, const Vector3* axis, Quaternion* ret)) {
+    *ret = um::axis_angle(*axis, angle * kDeg2Rad);
 }
 
 // Quaternion.Euler: Unity rotates around z, then x, then y, so q = qy * qx * qz.
 RADICAL_ICALL("UnityEngine.Quaternion::Internal_FromEulerRad_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)", void,
               quaternion_from_euler_rad, (const Vector3* euler, Quaternion* ret)) {
-    Quaternion qx = axis_angle({1, 0, 0}, euler->x);
-    Quaternion qy = axis_angle({0, 1, 0}, euler->y);
-    Quaternion qz = axis_angle({0, 0, 1}, euler->z);
-    *ret = qy * qx * qz;
+    *ret = um::from_euler_rad(*euler);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Internal_ToEulerRad_Injected(UnityEngine.Quaternion&,UnityEngine.Vector3&)", void,
+              quaternion_to_euler_rad, (const Quaternion* q, Vector3* ret)) {
+    *ret = um::to_euler_rad(*q);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Internal_Inverse_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&)", void,
+              quaternion_inverse, (const Quaternion* q, Quaternion* ret)) {
+    *ret = um::inverse(*q);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Internal_LookRotation_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              void, quaternion_look_rotation, (const Vector3* forward, const Vector3* up, Quaternion* ret)) {
+    *ret = um::look_rotation(*forward, *up);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Internal_FromToRotation_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              void, quaternion_from_to_rotation, (const Vector3* from, const Vector3* to, Quaternion* ret)) {
+    *ret = um::from_to(*from, *to);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Internal_Slerp_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&,System.Single,UnityEngine.Quaternion&)",
+              void, quaternion_slerp, (const Quaternion* a, const Quaternion* b, float t, Quaternion* ret)) {
+    *ret = um::slerp_unclamped(*a, *b, um::clamp01(t));
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Internal_SlerpUnclamped_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&,System.Single,UnityEngine.Quaternion&)",
+              void, quaternion_slerp_unclamped, (const Quaternion* a, const Quaternion* b, float t, Quaternion* ret)) {
+    *ret = um::slerp_unclamped(*a, *b, t);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Internal_Lerp_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&,System.Single,UnityEngine.Quaternion&)",
+              void, quaternion_lerp, (const Quaternion* a, const Quaternion* b, float t, Quaternion* ret)) {
+    *ret = um::lerp_unclamped(*a, *b, um::clamp01(t));
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Internal_LerpUnclamped_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&,System.Single,UnityEngine.Quaternion&)",
+              void, quaternion_lerp_unclamped, (const Quaternion* a, const Quaternion* b, float t, Quaternion* ret)) {
+    *ret = um::lerp_unclamped(*a, *b, t);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Internal_ToAxisAngleRad(UnityEngine.Quaternion&,UnityEngine.Vector3&,System.Single&)", void,
+              quaternion_to_axis_angle_rad, (const Quaternion* q, Vector3* axis, float* angle)) {
+    um::to_axis_angle(*q, axis, angle);
+}
+
+// --- Vector3 --------------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Vector3::Internal_Slerp_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&)",
+              void, vector3_slerp, (const Vector3* a, const Vector3* b, float t, Vector3* ret)) {
+    *ret = um::slerp(*a, *b, um::clamp01(t));
+}
+
+RADICAL_ICALL("UnityEngine.Vector3::Internal_SlerpUnclamped_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&)",
+              void, vector3_slerp_unclamped, (const Vector3* a, const Vector3* b, float t, Vector3* ret)) {
+    *ret = um::slerp(*a, *b, t);
+}
+
+RADICAL_ICALL("UnityEngine.Vector3::Internal_RotateTowards_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,System.Single,UnityEngine.Vector3&)",
+              void, vector3_rotate_towards,
+              (const Vector3* current, const Vector3* target, float max_radians, float max_magnitude, Vector3* ret)) {
+    *ret = um::rotate_towards(*current, *target, max_radians, max_magnitude);
+}
+
+// --- Matrix4x4 ------------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::Internal_Inverse_Injected(UnityEngine.Matrix4x4&,UnityEngine.Matrix4x4&)", void,
+              matrix_inverse, (const Matrix4* m, Matrix4* ret)) {
+    *ret = m->inverse();
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::Internal_Inverse3DAffine(UnityEngine.Matrix4x4&,UnityEngine.Matrix4x4&)", bool,
+              matrix_inverse_3d_affine, (const Matrix4* m, Matrix4* ret)) {
+    *ret = m->inverse();
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::Internal_Transpose_Injected(UnityEngine.Matrix4x4&,UnityEngine.Matrix4x4&)", void,
+              matrix_transpose, (const Matrix4* m, Matrix4* ret)) {
+    Matrix4 o;
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) o.at(r, c) = m->at(c, r);
+    *ret = o;
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::Internal_TRS_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&,UnityEngine.Vector3&,UnityEngine.Matrix4x4&)",
+              void, matrix_trs, (const Vector3* t, const Quaternion* q, const Vector3* s, Matrix4* ret)) {
+    *ret = Matrix4::trs(*t, *q, *s);
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::Internal_SetTRS(UnityEngine.Matrix4x4&,UnityEngine.Vector3&,UnityEngine.Quaternion&,UnityEngine.Vector3&)",
+              void, matrix_set_trs, (Matrix4* self, const Vector3* t, const Quaternion* q, const Vector3* s)) {
+    *self = Matrix4::trs(*t, *q, *s);
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::Ortho_Injected(System.Single,System.Single,System.Single,System.Single,System.Single,System.Single,UnityEngine.Matrix4x4&)",
+              void, matrix_ortho, (float l, float r, float b, float t, float n, float f, Matrix4* ret)) {
+    *ret = Matrix4::ortho(l, r, b, t, n, f);
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::Perspective_Injected(System.Single,System.Single,System.Single,System.Single,UnityEngine.Matrix4x4&)",
+              void, matrix_perspective, (float fov, float aspect, float n, float f, Matrix4* ret)) {
+    *ret = Matrix4::perspective(fov, aspect, n, f);
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::GetLossyScale_Injected(UnityEngine.Matrix4x4&,UnityEngine.Vector3&)", void,
+              matrix_lossy_scale, (const Matrix4* m, Vector3* ret)) {
+    auto col = [&](int c) { return Vector3{m->at(0, c), m->at(1, c), m->at(2, c)}; };
+    Vector3 x = col(0), y = col(1), z = col(2);
+    float sx = um::length(x), sy = um::length(y), sz = um::length(z);
+    // A mirrored matrix (negative determinant of the 3x3 part) reports a negative x scale.
+    if (um::dot(um::cross(x, y), z) < 0) sx = -sx;
+    *ret = {sx, sy, sz};
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::GetRotation_Injected(UnityEngine.Matrix4x4&,UnityEngine.Quaternion&)", void,
+              matrix_get_rotation, (const Matrix4* m, Quaternion* ret)) {
+    Vector3 z{m->at(0, 2), m->at(1, 2), m->at(2, 2)};
+    Vector3 y{m->at(0, 1), m->at(1, 1), m->at(2, 1)};
+    *ret = um::look_rotation(z, y);
+}
+
+// --- Mathf ----------------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Mathf::PerlinNoise(System.Single,System.Single)", float, mathf_perlin_noise, (float x, float y)) {
+    return um::perlin_noise(x, y);
+}
+
+RADICAL_ICALL("UnityEngine.Mathf::PerlinNoise1D(System.Single)", float, mathf_perlin_noise_1d, (float x)) {
+    return um::perlin_noise(x, 0);
+}
+
+RADICAL_ICALL("UnityEngine.Mathf::GammaToLinearSpace(System.Single)", float, mathf_gamma_to_linear, (float v)) {
+    return um::gamma_to_linear(v);
+}
+
+RADICAL_ICALL("UnityEngine.Mathf::LinearToGammaSpace(System.Single)", float, mathf_linear_to_gamma, (float v)) {
+    return um::linear_to_gamma(v);
+}
+
+RADICAL_ICALL("UnityEngine.Mathf::FloatToHalf(System.Single)", uint16_t, mathf_float_to_half, (float v)) {
+    return um::float_to_half(v);
+}
+
+RADICAL_ICALL("UnityEngine.Mathf::HalfToFloat(System.UInt16)", float, mathf_half_to_float, (uint16_t v)) {
+    return um::half_to_float(v);
+}
+
+// --- Random ---------------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Random::InitState(System.Int32)", void, random_init_state, (int32_t seed)) {
+    rng() = um::random_seeded(seed);
+}
+
+RADICAL_ICALL("UnityEngine.Random::get_seed()", int32_t, random_get_seed, ()) { return int32_t(rng().s[0]); }
+
+RADICAL_ICALL("UnityEngine.Random::set_seed(System.Int32)", void, random_set_seed, (int32_t seed)) {
+    rng() = um::random_seeded(seed);
+}
+
+RADICAL_ICALL("UnityEngine.Random::get_state_Injected(UnityEngine.Random/State&)", void, random_get_state,
+              (um::RandomState * ret)) {
+    *ret = rng();
+}
+
+RADICAL_ICALL("UnityEngine.Random::set_state_Injected(UnityEngine.Random/State&)", void, random_set_state,
+              (const um::RandomState* value)) {
+    rng() = *value;
+}
+
+RADICAL_ICALL("UnityEngine.Random::Range(System.Single,System.Single)", float, random_range, (float min, float max)) {
+    return um::random_range(rng(), min, max);
+}
+
+RADICAL_ICALL("UnityEngine.Random::RandomRangeInt(System.Int32,System.Int32)", int32_t, random_range_int,
+              (int32_t min, int32_t max)) {
+    return um::random_range_int(rng(), min, max);
+}
+
+RADICAL_ICALL("UnityEngine.Random::get_value()", float, random_get_value, ()) { return um::random_value(rng()); }
+
+RADICAL_ICALL("UnityEngine.Random::GetRandomUnitCircle(UnityEngine.Vector2&)", void, random_unit_circle, (Vector2 * ret)) {
+    // insideUnitCircle: uniform over the disc.
+    float a = um::random_range(rng(), 0, 2 * um::kPi);
+    float r = std::sqrt(um::random_value(rng()));
+    *ret = {r * std::cos(a), r * std::sin(a)};
+}
+
+RADICAL_ICALL("UnityEngine.Random::get_onUnitCircle_Injected(UnityEngine.Vector2&)", void, random_on_unit_circle,
+              (Vector2 * ret)) {
+    float a = um::random_range(rng(), 0, 2 * um::kPi);
+    *ret = {std::cos(a), std::sin(a)};
+}
+
+namespace {
+Vector3 on_unit_sphere() {
+    float z = um::random_range(rng(), -1, 1);
+    float a = um::random_range(rng(), 0, 2 * um::kPi);
+    float r = std::sqrt(std::fmax(0.0f, 1 - z * z));
+    return {r * std::cos(a), r * std::sin(a), z};
+}
+Quaternion uniform_rotation() {
+    // Shoemake's uniform random rotation.
+    float u1 = um::random_value(rng()), u2 = um::random_value(rng()), u3 = um::random_value(rng());
+    float a = std::sqrt(1 - u1), b = std::sqrt(u1);
+    return {a * std::sin(2 * um::kPi * u2), a * std::cos(2 * um::kPi * u2), b * std::sin(2 * um::kPi * u3),
+            b * std::cos(2 * um::kPi * u3)};
+}
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Random::get_onUnitSphere_Injected(UnityEngine.Vector3&)", void, random_on_unit_sphere,
+              (Vector3 * ret)) {
+    *ret = on_unit_sphere();
+}
+
+RADICAL_ICALL("UnityEngine.Random::get_insideUnitSphere_Injected(UnityEngine.Vector3&)", void, random_inside_unit_sphere,
+              (Vector3 * ret)) {
+    *ret = um::scale(on_unit_sphere(), std::cbrt(um::random_value(rng())));
+}
+
+RADICAL_ICALL("UnityEngine.Random::get_rotation_Injected(UnityEngine.Quaternion&)", void, random_rotation, (Quaternion * ret)) {
+    *ret = uniform_rotation();
+}
+
+RADICAL_ICALL("UnityEngine.Random::get_rotationUniform_Injected(UnityEngine.Quaternion&)", void, random_rotation_uniform,
+              (Quaternion * ret)) {
+    *ret = uniform_rotation();
 }
