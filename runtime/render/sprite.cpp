@@ -8,6 +8,7 @@
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "particles/particles.h"
 #include "player/player.h"
 #include "render/material.h"
 #include "render/renderer.h"
@@ -139,7 +140,8 @@ Color val_color(const ser::Value* v, const ser::TypeTree& tree, Color def = {1, 
             val_f32(v->field(tree, "b"), def.b), val_f32(v->field(tree, "a"), def.a)};
 }
 
-// Loads common Renderer fields from a walked serialized object.
+}  // namespace
+
 void load_renderer_fields(Renderer* r, ser::ObjectHandle h, const ser::Value& v, const ser::TypeTree& tree) {
     r->enabled = val_bool(v.field(tree, "m_Enabled"), true);
     r->shadow_casting_mode = int32_t(val_i64(v.field(tree, "m_CastShadows"), 1));
@@ -164,8 +166,6 @@ void load_renderer_fields(Renderer* r, ser::ObjectHandle h, const ser::Value& v,
     ser::unity::PPtr gop = val_pptr(v.field(tree, "m_GameObject"), tree);
     if (!gop.null()) assets::load(h.file, gop);
 }
-
-}  // namespace
 
 // --- Sprite ---------------------------------------------------------------------------------
 
@@ -663,11 +663,12 @@ void render_camera_scene_components(Camera* cam) {
     const auto& sprites = objects_of_class_raw(ClassID::SpriteRenderer);
     const auto& meshes = objects_of_class_raw(ClassID::MeshRenderer);
     const auto& canvases_all = objects_of_class_raw(ClassID::Canvas);
+    const auto& particle_renderers = objects_of_class_raw(ClassID::ParticleSystemRenderer);
     // O(1) early-out when a game uses none of these (keeps T2D completely unaffected).
-    if (sprites.empty() && meshes.empty() && canvases_all.empty()) return;
+    if (sprites.empty() && meshes.empty() && canvases_all.empty() && particle_renderers.empty()) return;
 
     struct Drawable {
-        enum Kind : uint8_t { SpriteR, MeshR, CanvasC } kind;
+        enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR } kind;
         Object* obj = nullptr;
         bool transparent = true;
         int32_t sorting_layer_order = 0;
@@ -741,6 +742,25 @@ void render_camera_scene_components(Camera* cam) {
         list.push_back(d);
     }
 
+    for (Object* o : particle_renderers) {
+        auto* pr = static_cast<particles::ParticleSystemRenderer*>(o);
+        if (!particles::renderer_visible(pr)) continue;
+        if (!((mask >> (pr->game_object->layer & 31)) & 1u)) continue;
+        Material* mat = pr->active_material(0);
+        int q = mat ? mat->queue() : 3000;
+        Drawable d;
+        d.kind = Drawable::ParticleR;
+        d.obj = pr;
+        d.transparent = q > 2500;
+        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(pr->sorting_layer_id));
+        d.sorting_order = pr->sorting_order;
+        d.queue = q;
+        // Sorting Fudge: lower values draw the system later (in front) among transparent renderers.
+        d.dist = distance_of(particles::renderer_sort_position(pr)) + pr->sorting_fudge;
+        d.tie = pr->creation;
+        list.push_back(d);
+    }
+
     std::vector<Canvas*> cam_canvases = canvases_for_camera(cam);
     for (Canvas* c : cam_canvases) {
         Vector3 wp{0, 0, 0};
@@ -778,6 +798,9 @@ void render_camera_scene_components(Camera* cam) {
             case Drawable::SpriteR: draw_sprite_renderer(static_cast<SpriteRenderer*>(d.obj)); break;
             case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj)); break;
             case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
+            case Drawable::ParticleR:
+                particles::draw_renderer(static_cast<particles::ParticleSystemRenderer*>(d.obj));
+                break;
         }
     }
 }
@@ -793,7 +816,8 @@ void forget_texture_in_sprites(const Texture* t) {
         for (auto& st : sp->secondary_textures)
             if (st.texture == t) st.texture = nullptr;
     }
-    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask}) {
+    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
+                        ClassID::ParticleSystemRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
             static_cast<Renderer*>(o)->property_block.forget_texture(t);
         }
@@ -803,7 +827,8 @@ void forget_texture_in_sprites(const Texture* t) {
 void forget_material_in_sprites(const Material* m) {
     if (!m) return;
     if (m == g_default_sprite_material) g_default_sprite_material = nullptr;
-    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask}) {
+    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
+                        ClassID::ParticleSystemRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
             auto* r = static_cast<Renderer*>(o);
             for (Material*& slot : r->shared_materials)
@@ -1078,6 +1103,8 @@ Object* load_sprite_mask(ser::ObjectHandle h) {
     return sm;
 }
 
+}  // namespace
+
 void copy_renderer_fields(const Renderer* src, Renderer* dst) {
     dst->enabled = src->enabled;
     dst->shared_materials = src->shared_materials;
@@ -1095,6 +1122,8 @@ void copy_renderer_fields(const Renderer* src, Renderer* dst) {
     dst->custom_bounds_center = src->custom_bounds_center;
     dst->custom_bounds_extents = src->custom_bounds_extents;
 }
+
+namespace {
 
 Component* make_sprite_renderer() {
     auto* sr = new SpriteRenderer();

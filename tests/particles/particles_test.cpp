@@ -1,0 +1,702 @@
+// ParticleSystem simulation against the engine with no managed runtime and no GPU: native GameObjects with a
+// ParticleSystem, stepped as the player's PreLateUpdate does.
+// - rate over time, bursts (with cycles), max particles, start delay, lifetimes and the end of a non-looping system;
+// - Stop (emitting only, or clearing), Clear, Pause, Emit, Simulate, prewarm, the time setter;
+// - MinMaxCurve and MinMaxGradient modes, curve evaluation;
+// - shapes: circle edge, sphere, hemisphere, box, edge, cone, rectangle, arc;
+// - gravity, velocity over lifetime, limit velocity, simulation space local and world, rate over distance;
+// - death sub-emitters; Play On Awake and deactivation; deterministic seeding (auto seed and a fixed seed);
+// - a stop action is dropped when the system plays again; world-space emission spreads along the emitter's path;
+//   birth sub-emitters emit over time along their particle; a death sub-emitter's bursts wait for their time; the
+//   start frame is a fraction of the sheet; inherited velocity over sub-stepped frames; gravity random per particle;
+//   update() looks only at systems on active GameObjects.
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+#include "core/object.h"
+#include "particles/internal.h"
+#include "particles/particles.h"
+#include "player/player.h"
+
+using namespace radical;
+using namespace radical::particles;
+
+namespace {
+
+int g_failures = 0;
+
+void expect(bool ok, const char* what) {
+    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) g_failures++;
+}
+
+void expect_count(const ParticleSystem* ps, int32_t want, const char* what) {
+    const bool ok = ps->particle_count() == want;
+    std::printf("%s: %s (%d, want %d)\n", ok ? "PASS" : "FAIL", what, ps->particle_count(), want);
+    if (!ok) g_failures++;
+}
+
+bool near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps; }
+
+GameObject* make_go(const char* name, Vector3 pos = {0, 0, 0}) {
+    GameObject* go = player::create_game_object(name);
+    go->transform()->local_position = pos;
+    go->scene_handle = 1;
+    return go;
+}
+
+// A system that doesn't play on its own, emitting nothing unless told: tests set what they need.
+ParticleSystem* make_system(const char* name, Vector3 pos = {0, 0, 0}) {
+    GameObject* go = make_go(name, pos);
+    auto* ps = new ParticleSystem();
+    go->add_component(ps);
+    SystemConfig& c = ps->edit();
+    c.main.play_on_awake = false;
+    c.main.start_speed = MinMaxCurve(0.0f);
+    c.emission.rate_over_time = MinMaxCurve(0.0f);
+    c.shape.enabled = false;
+    reconcile(ps);
+    return ps;
+}
+
+void run(ParticleSystem* ps, float seconds, float dt = 0.02f) {
+    int n = int(std::lround(seconds / dt));
+    for (int i = 0; i < n; i++) step(ps, dt);
+}
+
+Curve linear01() {
+    Curve c;
+    c.set_keys({{0, 0, 1, 1, 0, 0, 0}, {1, 1, 1, 1, 0, 0, 0}});
+    return c;
+}
+
+}  // namespace
+
+int main() {
+    reset_auto_seed();
+
+    // --- Curves and gradients ---------------------------------------------------------------------------------------
+    {
+        Curve c = linear01();
+        expect(near(c.eval(0.5f), 0.5f) && near(c.eval(0.25f), 0.25f), "a linear curve evaluates linearly");
+        expect(near(c.eval(-1), 0) && near(c.eval(2), 1), "a curve holds its end values outside its keys");
+        Curve ease;
+        ease.set_keys({{0, 0, 0, 0, 0, 0, 0}, {1, 1, 0, 0, 0, 0, 0}});
+        expect(near(ease.eval(0.5f), 0.5f) && ease.eval(0.25f) < 0.25f, "flat tangents ease in and out");
+        Curve step_curve;
+        step_curve.set_keys({{0, 2, 0, INFINITY, 0, 0, 0}, {1, 5, INFINITY, 0, 0, 0, 0}});
+        expect(near(step_curve.eval(0.9f), 2), "a stepped key holds its value");
+
+        MinMaxCurve k(3.0f);
+        expect(near(k.eval(0.7f, 0.3f), 3), "constant mode");
+        MinMaxCurve two;
+        two.mode = kTwoConstants;
+        two.min_scalar = 2;
+        two.scalar = 4;
+        expect(near(two.eval(0, 0), 2) && near(two.eval(0, 0.5f), 3), "random between two constants");
+        MinMaxCurve cur;
+        cur.mode = kCurve;
+        cur.scalar = 10;
+        cur.max_curve = linear01();
+        expect(near(cur.eval(0.5f, 0.9f), 5), "curve mode times its multiplier");
+        MinMaxCurve tc;
+        tc.mode = kTwoCurves;
+        tc.scalar = 1;
+        tc.max_curve = linear01();
+        tc.min_curve.set_keys({{0, 0, 0, 0, 0, 0, 0}, {1, 0, 0, 0, 0, 0, 0}});
+        expect(near(tc.eval(1, 0.5f), 0.5f), "random between two curves");
+
+        Gradient g;
+        g.colors[0] = {1, 0, 0, 1};
+        g.colors[1] = {0, 0, 1, 1};
+        g.alphas[0] = 1;
+        g.alphas[1] = 0;
+        Color mid = g.eval(0.5f);
+        expect(near(mid.r, 0.5f) && near(mid.b, 0.5f) && near(mid.a, 0.5f), "a gradient blends colour and alpha");
+        g.mode = 1;
+        expect(near(g.eval(0.5f).b, 1), "a fixed gradient takes the next key's colour");
+        MinMaxGradient mg;
+        mg.mode = kTwoColors;
+        mg.min_color = {0, 0, 0, 0};
+        mg.max_color = {1, 1, 1, 1};
+        expect(near(mg.eval(0, 0.25f).g, 0.25f), "random between two colours");
+    }
+
+    // --- Emission -------------------------------------------------------------------------------------------------
+    {
+        ParticleSystem* ps = make_system("rate");
+        ps->edit().emission.rate_over_time = MinMaxCurve(10.0f);
+        play(ps);
+        expect(ps->playing && ps->emitting, "Play starts the system");
+        run(ps, 1.0f);
+        expect_count(ps, 10, "rate over time: 10 per second for one second");
+        run(ps, 1.0f);
+        expect_count(ps, 20, "rate over time keeps emitting");
+    }
+    {
+        ParticleSystem* ps = make_system("bursts");
+        SystemConfig& c = ps->edit();
+        Burst b;
+        b.time = 0;
+        b.count = MinMaxCurve(30.0f);
+        b.cycles = 3;
+        b.interval = 0.5f;
+        c.emission.bursts.push_back(b);
+        c.main.duration = 5;
+        play(ps);
+        step(ps, 0.02f);
+        expect_count(ps, 30, "a burst at time 0 emits on the first step");
+        run(ps, 0.5f);
+        expect_count(ps, 60, "the burst's second cycle");
+        run(ps, 1.0f);
+        expect_count(ps, 90, "three cycles and no more");
+    }
+    {
+        ParticleSystem* ps = make_system("max");
+        SystemConfig& c = ps->edit();
+        c.emission.rate_over_time = MinMaxCurve(1000.0f);
+        c.main.max_particles = 50;
+        play(ps);
+        run(ps, 1.0f);
+        expect_count(ps, 50, "max particles caps the count");
+        expect(ps->particles.capacity() <= 50, "the pool never grows past max particles");
+    }
+    {
+        ParticleSystem* ps = make_system("delay");
+        SystemConfig& c = ps->edit();
+        c.emission.rate_over_time = MinMaxCurve(10.0f);
+        c.main.start_delay = MinMaxCurve(0.5f);
+        play(ps);
+        run(ps, 0.48f);
+        expect_count(ps, 0, "nothing before the start delay");
+        run(ps, 0.52f);
+        expect_count(ps, 5, "emission after the start delay");
+    }
+    {
+        // Non-looping, one burst of 5 with a 1 s lifetime: alive until the particles die, then stopped.
+        ParticleSystem* ps = make_system("lifetime");
+        SystemConfig& c = ps->edit();
+        c.main.looping = false;
+        c.main.duration = 0.5f;
+        c.main.start_lifetime = MinMaxCurve(1.0f);
+        Burst b;
+        b.count = MinMaxCurve(5.0f);
+        c.emission.bursts.push_back(b);
+        play(ps);
+        run(ps, 0.96f);
+        expect_count(ps, 5, "particles live their lifetime");
+        expect(!ps->emitting && ps->playing && is_alive(ps), "past its duration: not emitting, still alive");
+        run(ps, 0.1f);
+        expect_count(ps, 0, "particles die at the end of their lifetime");
+        expect(!ps->playing && !is_alive(ps), "a finished non-looping system stops");
+    }
+    {
+        ParticleSystem* ps = make_system("lifetime-range");
+        SystemConfig& c = ps->edit();
+        c.main.start_lifetime.mode = kTwoConstants;
+        c.main.start_lifetime.min_scalar = 1;
+        c.main.start_lifetime.scalar = 2;
+        play(ps);
+        emit(ps, 200);
+        bool in_range = true;
+        float lo = 9, hi = 0;
+        for (const Particle& p : ps->particles) {
+            in_range = in_range && p.start_lifetime >= 1 && p.start_lifetime <= 2;
+            lo = std::fmin(lo, p.start_lifetime);
+            hi = std::fmax(hi, p.start_lifetime);
+        }
+        expect(in_range && lo < 1.2f && hi > 1.8f, "start lifetime random between two constants spans the range");
+    }
+
+    // --- Playback ---------------------------------------------------------------------------------------------------
+    {
+        ParticleSystem* ps = make_system("stop");
+        ps->edit().emission.rate_over_time = MinMaxCurve(10.0f);
+        play(ps);
+        run(ps, 1.0f);
+        stop(ps, 1);
+        run(ps, 0.5f);
+        expect_count(ps, 10, "Stop(StopEmitting) keeps live particles and emits no more");
+        expect(!ps->emitting && is_alive(ps), "stopped emitting, still alive");
+        stop(ps, 0);
+        expect_count(ps, 0, "Stop(StopEmittingAndClear) clears");
+        expect(!ps->playing, "stopped");
+        play(ps);
+        run(ps, 0.5f);
+        expect_count(ps, 5, "Play again restarts");
+        pause(ps);
+        expect(ps->paused, "Pause");
+        play(ps);
+        expect(!ps->paused && ps->playing, "Play resumes a paused system");
+        clear(ps);
+        expect_count(ps, 0, "Clear");
+        emit(ps, 7);
+        expect_count(ps, 7, "Emit(7)");
+    }
+    {
+        ParticleSystem* ps = make_system("simulate");
+        ps->edit().emission.rate_over_time = MinMaxCurve(20.0f);
+        simulate(ps, 0.5f, true, false);
+        expect_count(ps, 10, "Simulate(0.5) from the start");
+        expect(ps->paused, "Simulate leaves the system paused");
+        simulate(ps, 0.5f, false, false);
+        expect_count(ps, 20, "Simulate continues without restart");
+    }
+    {
+        ParticleSystem* ps = make_system("prewarm");
+        SystemConfig& c = ps->edit();
+        c.emission.rate_over_time = MinMaxCurve(10.0f);
+        c.main.prewarm = true;
+        c.main.duration = 2;
+        c.main.start_lifetime = MinMaxCurve(1.0f);
+        play(ps);
+        expect(ps->particle_count() >= 9 && ps->particle_count() <= 11, "prewarm fills a looping system at Play");
+    }
+    {
+        ParticleSystem* ps = make_system("time");
+        SystemConfig& c = ps->edit();
+        Burst b;
+        b.time = 1;
+        b.count = MinMaxCurve(4.0f);
+        c.emission.bursts.push_back(b);
+        play(ps);
+        set_time(ps, 2);
+        run(ps, 0.1f);
+        expect_count(ps, 0, "a burst before the time set is skipped");
+    }
+
+    // --- Shapes ---------------------------------------------------------------------------------------------------
+    auto shaped = [](const char* name, int32_t type) {
+        ParticleSystem* ps = make_system(name);
+        SystemConfig& c = ps->edit();
+        c.shape.enabled = true;
+        c.shape.type = type;
+        c.shape.radius.value = 2;
+        c.shape.arc.value = 360;
+        c.main.start_speed = MinMaxCurve(1.0f);
+        play(ps);
+        emit(ps, 200);
+        return ps;
+    };
+    {
+        ParticleSystem* ps = make_system("circle-edge");
+        SystemConfig& c = ps->edit();
+        c.shape.enabled = true;
+        c.shape.type = kCircle;
+        c.shape.radius.value = 2;
+        c.shape.radius_thickness = 0;
+        c.main.start_speed = MinMaxCurve(1.0f);
+        play(ps);
+        emit(ps, 100);
+        bool ok = true;
+        for (const Particle& p : ps->particles)
+            ok = ok && near(std::hypot(p.position.x, p.position.y), 2, 1e-3f) && near(p.position.z, 0) &&
+                 near(std::hypot(p.velocity.x, p.velocity.y), 1, 1e-3f);
+        expect(ok, "circle with thickness 0: on the edge, moving outwards");
+    }
+    {
+        ParticleSystem* ps = shaped("sphere", kSphere);
+        bool ok = true;
+        float far = 0;
+        for (const Particle& p : ps->particles) {
+            const float r = std::sqrt(p.position.x * p.position.x + p.position.y * p.position.y +
+                                      p.position.z * p.position.z);
+            ok = ok && r <= 2.0001f;
+            far = std::fmax(far, r);
+        }
+        expect(ok && far > 1.8f, "sphere: inside its radius, filling it");
+    }
+    {
+        ParticleSystem* ps = shaped("hemisphere", kHemisphere);
+        bool ok = true;
+        for (const Particle& p : ps->particles) ok = ok && p.position.z >= -1e-5f;
+        expect(ok, "hemisphere: the +Z half");
+    }
+    {
+        ParticleSystem* ps = make_system("box");
+        SystemConfig& c = ps->edit();
+        c.shape.enabled = true;
+        c.shape.type = kBox;
+        c.shape.scale = {2, 4, 0};
+        play(ps);
+        emit(ps, 200);
+        bool ok = true;
+        for (const Particle& p : ps->particles)
+            ok = ok && std::fabs(p.position.x) <= 1.0001f && std::fabs(p.position.y) <= 2.0001f &&
+                 near(p.position.z, 0);
+        expect(ok, "box: inside its scale");
+    }
+    {
+        ParticleSystem* ps = shaped("edge", kSingleSidedEdge);
+        bool ok = true;
+        for (const Particle& p : ps->particles)
+            ok = ok && near(p.position.y, 0) && std::fabs(p.position.x) <= 2.0001f && near(p.velocity.y, 1);
+        expect(ok, "edge: along X within its radius, emitting along +Y");
+    }
+    {
+        ParticleSystem* ps = make_system("cone");
+        SystemConfig& c = ps->edit();
+        c.shape.enabled = true;
+        c.shape.type = kCone;
+        c.shape.angle = 0;
+        c.shape.radius.value = 0.0f;
+        c.main.start_speed = MinMaxCurve(3.0f);
+        play(ps);
+        emit(ps, 20);
+        bool ok = true;
+        for (const Particle& p : ps->particles) ok = ok && near(p.velocity.z, 3) && near(p.velocity.x, 0);
+        expect(ok, "cone with angle 0: straight along +Z");
+        // The shape's rotation turns the cone (2D games point it with -90 about X).
+        ps->edit().shape.rotation = {-90, 0, 0};
+        clear(ps);
+        emit(ps, 20);
+        ok = true;
+        for (const Particle& p : ps->particles) ok = ok && near(p.velocity.y, 3, 1e-2f);
+        expect(ok, "shape rotation -90 about X points the cone up +Y");
+    }
+    {
+        ParticleSystem* ps = make_system("arc");
+        SystemConfig& c = ps->edit();
+        c.shape.enabled = true;
+        c.shape.type = kCircle;
+        c.shape.radius.value = 1;
+        c.shape.radius_thickness = 0;
+        c.shape.arc.value = 90;
+        play(ps);
+        emit(ps, 100);
+        bool ok = true;
+        for (const Particle& p : ps->particles) ok = ok && p.position.x >= -1e-4f && p.position.y >= -1e-4f;
+        expect(ok, "a 90 degree arc stays in its quadrant");
+    }
+
+    // --- Motion ---------------------------------------------------------------------------------------------------
+    {
+        ParticleSystem* ps = make_system("gravity");
+        ps->edit().main.gravity_modifier = MinMaxCurve(1.0f);
+        play(ps);
+        emit(ps, 1);
+        run(ps, 1.0f);
+        const Particle& p = ps->particles[0];
+        expect(near(p.velocity.y, -9.81f, 0.01f) && near(p.position.y, -9.81f * 0.5f, 0.2f),
+               "gravity modifier 1: falls at 9.81");
+    }
+    {
+        ParticleSystem* ps = make_system("velocity");
+        SystemConfig& c = ps->edit();
+        c.velocity.enabled = true;
+        c.velocity.x = MinMaxCurve(2.0f);
+        play(ps);
+        emit(ps, 1);
+        run(ps, 1.0f);
+        expect(near(ps->particles[0].position.x, 2, 0.05f), "velocity over lifetime moves the particle");
+    }
+    {
+        ParticleSystem* ps = make_system("limit");
+        SystemConfig& c = ps->edit();
+        c.limit_velocity.enabled = true;
+        c.limit_velocity.magnitude = MinMaxCurve(1.0f);
+        c.limit_velocity.dampen = 1;
+        c.main.start_speed = MinMaxCurve(10.0f);
+        c.shape.enabled = true;
+        c.shape.type = kCone;
+        c.shape.angle = 0;
+        c.shape.radius.value = 0;
+        play(ps);
+        emit(ps, 1);
+        step(ps, 0.1f);
+        expect(near(ps->particles[0].velocity.z, 1, 1e-3f), "limit velocity with dampen 1 clamps the speed");
+    }
+    {
+        // Local space: particles follow the emitter; world space: they stay where they were born.
+        ParticleSystem* local = make_system("local", {0, 0, 0});
+        ParticleSystem* world = make_system("world", {0, 0, 0});
+        world->edit().main.simulation_space = 1;
+        play(local);
+        play(world);
+        emit(local, 1);
+        emit(world, 1);
+        local->game_object->transform()->local_position = {5, 0, 0};
+        world->game_object->transform()->local_position = {5, 0, 0};
+        step(local, 0.02f);
+        step(world, 0.02f);
+        expect(near(local->particles[0].position.x, 0), "local space: the particle keeps its local position");
+        expect(near(world->particles[0].position.x, 0), "world space: the particle keeps its world position");
+        emit(world, 1);
+        expect(near(world->particles[1].position.x, 5), "world space: a new particle starts at the emitter");
+    }
+    {
+        ParticleSystem* ps = make_system("distance", {0, 0, 0});
+        ps->edit().emission.rate_over_distance = MinMaxCurve(2.0f);
+        ps->edit().main.simulation_space = 1;
+        play(ps);
+        step(ps, 0.02f);
+        for (int i = 1; i <= 10; i++) {
+            ps->game_object->transform()->local_position = {float(i) * 0.5f, 0, 0};
+            step(ps, 0.02f);
+        }
+        expect_count(ps, 10, "rate over distance: 2 per unit over 5 units");
+    }
+
+    // --- Sub-emitters -----------------------------------------------------------------------------------------------
+    {
+        ParticleSystem* parent = make_system("parent");
+        ParticleSystem* child = make_system("child");
+        child->game_object->transform()->set_parent(parent->game_object->transform(), false);
+        Burst cb;
+        cb.count = MinMaxCurve(2.0f);
+        child->edit().emission.bursts.push_back(cb);
+        child->edit().emission.rate_over_time = MinMaxCurve(0.0f);
+        SystemConfig& c = parent->edit();
+        c.main.start_lifetime = MinMaxCurve(0.1f);
+        c.main.looping = false;
+        Burst pb;
+        pb.count = MinMaxCurve(3.0f);
+        c.emission.bursts.push_back(pb);
+        c.sub_emitters.enabled = true;
+        SubEmitter se;
+        se.system_id = child->instance_id;
+        se.type = 2;  // Death
+        c.sub_emitters.emitters.push_back(se);
+        child->reconciled = false;
+        reconcile(child);
+        expect(child->sub_emitter, "a system listed as its parent's sub-emitter is driven by it");
+        play(parent);
+        run(parent, 0.2f);
+        expect_count(child, 6, "death sub-emitter: 2 per dying parent particle");
+    }
+
+    // --- Play On Awake and activation -------------------------------------------------------------------------------
+    {
+        GameObject* go = make_go("awake");
+        go->active = false;
+        auto* ps = new ParticleSystem();
+        go->add_component(ps);
+        ps->edit().emission.rate_over_time = MinMaxCurve(10.0f);
+        reconcile(ps);
+        expect(!ps->playing, "inactive: Play On Awake waits");
+        player::set_active(go, true);
+        expect(ps->playing, "activation plays a Play On Awake system");
+        run(ps, 0.5f);
+        player::set_active(go, false);
+        expect(!ps->playing && ps->particle_count() == 0, "deactivation stops and clears");
+    }
+
+    // --- Determinism -----------------------------------------------------------------------------------------------
+    {
+        auto positions = [](uint32_t auto_seed, bool fixed, uint32_t seed) {
+            reset_auto_seed(auto_seed);
+            ParticleSystem* ps = make_system("det");
+            SystemConfig& c = ps->edit();
+            c.shape.enabled = true;
+            c.shape.type = kSphere;
+            c.main.start_speed.mode = kTwoConstants;
+            c.main.start_speed.min_scalar = 1;
+            c.main.start_speed.scalar = 5;
+            c.emission.rate_over_time = MinMaxCurve(50.0f);
+            c.main.auto_random_seed = !fixed;
+            c.main.random_seed = seed;
+            play(ps);
+            run(ps, 0.5f);
+            std::string s;
+            char buf[64];
+            for (const Particle& p : ps->particles) {
+                std::snprintf(buf, sizeof buf, "%.5f,%.5f,%.5f;", p.position.x, p.position.y, p.position.z);
+                s += buf;
+            }
+            return s;
+        };
+        expect(positions(7, false, 0) == positions(7, false, 0), "auto random seed: same run order, same particles");
+        expect(positions(7, false, 0) != positions(8, false, 0), "auto random seed: another seed, other particles");
+        expect(positions(1, true, 42) == positions(2, true, 42), "a fixed random seed ignores the auto seed");
+    }
+
+    // --- Review fixes ------------------------------------------------------------------------------------------------
+    {
+        // Stop (clear) then Play in one frame: the Disable stop action Stop queued must not run.
+        ParticleSystem* ps = make_system("stop-restart");
+        SystemConfig& c = ps->edit();
+        c.emission.rate_over_time = MinMaxCurve(10.0f);
+        c.main.stop_action = 1;  // Disable
+        play(ps);
+        update(0.02f, 0.02f, 0.03f);
+        stop(ps, 0);
+        play(ps);
+        update(0.02f, 0.02f, 0.03f);
+        expect(player::active_in_hierarchy(ps->game_object), "a stop action is dropped when the system plays again");
+        stop(ps, 0);
+        update(0.02f, 0.02f, 0.03f);
+        expect(!player::active_in_hierarchy(ps->game_object), "a stop action still runs for a stopped system");
+    }
+    {
+        ParticleSystem* ps = make_system("distance-spread");
+        ps->edit().main.simulation_space = 1;
+        ps->edit().emission.rate_over_distance = MinMaxCurve(1.0f);
+        play(ps);
+        step(ps, 0.02f);
+        ps->game_object->transform()->local_position = {10, 0, 0};
+        step(ps, 0.02f);
+        float lo = 1e9f, hi = -1e9f;
+        for (const Particle& p : ps->particles) {
+            lo = std::fmin(lo, p.position.x);
+            hi = std::fmax(hi, p.position.x);
+        }
+        expect(ps->particle_count() == 10 && hi - lo > 8,
+               "world space: one frame's particles spread along the emitter's path");
+    }
+    {
+        // A birth sub-emitter like the ones in the survey: rate 100/s, duration 5, looping, behind a moving particle.
+        ParticleSystem* parent = make_system("birth-parent");
+        ParticleSystem* child = make_system("birth-child");
+        child->game_object->transform()->set_parent(parent->game_object->transform(), false);
+        SystemConfig& cc = child->edit();
+        cc.main.simulation_space = 1;
+        cc.emission.rate_over_time = MinMaxCurve(100.0f);
+        cc.main.start_lifetime = MinMaxCurve(0.35f);
+        cc.main.duration = 5;
+        SystemConfig& c = parent->edit();
+        c.main.start_lifetime = MinMaxCurve(1.0f);
+        c.main.start_speed = MinMaxCurve(5.0f);
+        c.shape.enabled = true;
+        c.shape.type = kSingleSidedEdge;
+        c.shape.radius.value = 0;
+        Burst pb;
+        pb.count = MinMaxCurve(1.0f);
+        c.emission.bursts.push_back(pb);
+        c.sub_emitters.enabled = true;
+        SubEmitter se;
+        se.system_id = child->instance_id;
+        se.type = 0;  // Birth
+        c.sub_emitters.emitters.push_back(se);
+        child->reconciled = false;
+        reconcile(child);
+        play(parent);
+        step(parent, 0.02f);
+        step(parent, 0.02f);
+        expect(child->particle_count() >= 1 && child->particle_count() <= 5,
+               "birth sub-emitter: about rate x dt per step, not its whole duration at once");
+        for (int i = 0; i < 8; i++) step(parent, 0.02f);
+        float lo = 1e9f, hi = -1e9f;
+        for (const Particle& p : child->particles) {
+            lo = std::fmin(lo, p.position.y);
+            hi = std::fmax(hi, p.position.y);
+        }
+        expect(child->particle_count() >= 18 && child->particle_count() <= 22 && hi - lo > 0.6f,
+               "birth sub-emitter: 100/s for 0.2 s, laid along the parent's path");
+    }
+    {
+        ParticleSystem* parent = make_system("death-parent");
+        ParticleSystem* child = make_system("death-child");
+        child->game_object->transform()->set_parent(parent->game_object->transform(), false);
+        Burst late;
+        late.time = 0.5f;
+        late.count = MinMaxCurve(4.0f);
+        child->edit().emission.bursts.push_back(late);
+        child->edit().main.duration = 1;
+        SystemConfig& d = parent->edit();
+        d.main.start_lifetime = MinMaxCurve(0.03f);
+        Burst pb;
+        pb.count = MinMaxCurve(1.0f);
+        d.emission.bursts.push_back(pb);
+        d.sub_emitters.enabled = true;
+        SubEmitter se;
+        se.system_id = child->instance_id;
+        se.type = 2;  // Death
+        d.sub_emitters.emitters.push_back(se);
+        child->reconciled = false;
+        reconcile(child);
+        play(parent);
+        step(parent, 0.02f);
+        step(parent, 0.02f);
+        expect(child->particle_count() == 0 && child->sub_instances.size() == 1,
+               "death sub-emitter: a burst at 0.5 s doesn't fire at the death");
+        run(child, 0.6f);
+        expect_count(child, 4, "death sub-emitter: the burst fires 0.5 s after the death");
+        run(child, 0.6f);
+        expect(child->sub_instances.empty(), "death sub-emitter: done after its duration");
+    }
+    {
+        TextureSheetModule ts;
+        ts.enabled = true;
+        ts.tiles_x = ts.tiles_y = 3;
+        ts.frame_over_time = MinMaxCurve(0.0f);
+        ts.start_frame.mode = kTwoConstants;
+        ts.start_frame.min_scalar = 0;
+        ts.start_frame.scalar = 0.9999f;
+        int seen[9] = {};
+        Particle p{};
+        p.start_lifetime = p.lifetime = 1;
+        for (uint32_t i = 0; i < 400; i++) {
+            p.seed = i * 2654435761u;
+            seen[sheet_frame(ts, p, 0, 0, 9)]++;
+        }
+        int used = 0;
+        for (int n : seen) used += n > 0;
+        expect(used == 9, "a random start frame (a fraction of the sheet) reaches every tile");
+        ts.start_frame = MinMaxCurve(0.5f);
+        expect(sheet_frame(ts, p, 0, 0, 9) == 4, "start frame 0.5 of a 3x3 sheet is tile 4");
+    }
+    {
+        // 30 fps with a 0.03 s particle step: two sub-steps a frame share the frame's emitter velocity.
+        ParticleSystem* ps = make_system("inherit");
+        SystemConfig& c = ps->edit();
+        c.main.simulation_space = 1;
+        c.emission.rate_over_time = MinMaxCurve(300.0f);
+        c.inherit_velocity.enabled = true;
+        c.inherit_velocity.curve = MinMaxCurve(1.0f);
+        play(ps);
+        const float dt = 1.0f / 30.0f;
+        for (int i = 1; i <= 10; i++) {
+            ps->game_object->transform()->local_position = {float(i), 0, 0};
+            update(dt, dt, 0.03f);
+        }
+        float lo = 1e9f, hi = -1e9f;
+        for (const Particle& p : ps->particles) {
+            lo = std::fmin(lo, p.velocity.x);
+            hi = std::fmax(hi, p.velocity.x);
+        }
+        expect(std::fabs(lo - 30) < 1 && std::fabs(hi - 30) < 1, "inherited velocity over sub-stepped frames");
+        stop(ps, 0);
+    }
+    {
+        ParticleSystem* ps = make_system("gravity-random");
+        MinMaxCurve& g = ps->edit().main.gravity_modifier;
+        g.mode = kTwoConstants;
+        g.min_scalar = 0;
+        g.scalar = 2;
+        play(ps);
+        emit(ps, 50);
+        run(ps, 0.5f);
+        float lo = 1e9f, hi = -1e9f;
+        bool straight = true;
+        for (const Particle& p : ps->particles) {
+            lo = std::fmin(lo, p.velocity.y);
+            hi = std::fmax(hi, p.velocity.y);
+            // Constant acceleration from rest: position = velocity * t / 2 (plus half a step, Euler).
+            straight = straight && near(p.position.y, p.velocity.y * 0.26f, 0.15f);
+        }
+        expect(lo < -7 && hi > -3 && straight, "gravity random between two constants: per particle, fixed for life");
+    }
+    {
+        const size_t before = active_system_count();
+        for (int i = 0; i < 20; i++) {
+            GameObject* go = make_go("inactive");
+            go->active = false;
+            go->add_component(new ParticleSystem());
+        }
+        update(0.02f, 0.02f, 0.03f);
+        expect(active_system_count() == before, "systems on inactive GameObjects stay out of the update list");
+        GameObject* go = make_go("activated");
+        go->active = false;
+        auto* ps = new ParticleSystem();
+        go->add_component(ps);
+        update(0.02f, 0.02f, 0.03f);
+        player::set_active(go, true);
+        expect(active_system_count() == before + 1 && ps->playing, "activation adds a system to the update list");
+        player::set_active(go, false);
+        expect(active_system_count() == before, "deactivation removes it");
+    }
+
+    std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
+    return g_failures ? 1 : 0;
+}

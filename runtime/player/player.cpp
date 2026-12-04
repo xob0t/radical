@@ -23,6 +23,7 @@
 #include "core/platform.h"
 #include "gfx/device.h"
 #include "input/input.h"
+#include "particles/particles.h"
 #include "physics2d/physics2d.h"
 #include "player/player_loop.h"
 #include "player/report.h"
@@ -1830,6 +1831,9 @@ namespace {
 
 void dispatch_hierarchy_activity_change(const std::vector<int32_t>& tree_ids,
                                         const std::vector<std::pair<int32_t, bool>>& mb_was_active) {
+    // Particle systems play on activation (Play On Awake) and stop and clear on deactivation, before scripts'
+    // OnEnable and OnDisable see them.
+    particles::hierarchy_activity_changed(tree_ids);
     // Activation pass: scripts that transitioned inactive -> active, in execution order.
     std::vector<MonoBehaviour*> to_wake;
     for (const auto& [mb_id, wa] : mb_was_active) {
@@ -2199,15 +2203,19 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         Il2CppObject* dst_obj = managed::bound_wrapper(dst_mb);
         if (klass && src_obj && dst_obj) assets::clone_managed_fields(src_obj, dst_obj, klass, clone_map);
     }
-    // Remap internal PlayableDirector bindings (instance ids) inside the cloned subtree.
+    // Remap internal PlayableDirector bindings and ParticleSystem references (instance ids) inside the cloned subtree.
     std::unordered_map<int32_t, int32_t> id_map;
     for (GameObject* src_go : orig_gos) {
         auto* dst_go = static_cast<GameObject*>(clone_map[src_go]);
         if (dst_go->destroyed) continue;
         for (Component* c : dst_go->components) {
-            if (c->class_id != ClassID::PlayableDirector) continue;
+            if (c->class_id != ClassID::PlayableDirector && c->class_id != ClassID::ParticleSystem) continue;
             if (id_map.empty()) {
                 for (const auto& [from, to] : clone_map) id_map[from->instance_id] = to->instance_id;
+            }
+            if (c->class_id == ClassID::ParticleSystem) {
+                particles::remap_references(static_cast<particles::ParticleSystem*>(c), id_map);
+                continue;
             }
             auto* dpd = static_cast<PlayableDirector*>(c);
             for (auto& b : dpd->scene_bindings) {
@@ -3263,6 +3271,10 @@ int run(const Options& options) {
             update_directors(where);
             player_loop::run_to(player_loop::Native::DirectorUpdateAnimationBegin);
             update_animators();
+            player_loop::run_to(player_loop::Native::ParticleSystemBeginUpdateAll);
+            icalls::set_phase(where + " ParticleSystem");
+            particles::update(state.delta_time, state.unscaled_delta_time,
+                              assets::settings().maximum_particle_delta_time);
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourLateUpdate);
             send_all(&Messages::late_update, "LateUpdate", where);
         }
