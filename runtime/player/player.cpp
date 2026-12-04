@@ -1421,6 +1421,33 @@ bool active_in_hierarchy(const GameObject* go) {
     return go->active;
 }
 
+void send_hierarchy_message(GameObject* root, const char* message) {
+    if (!root || root->destroyed || root->destroying || root->persistent_asset || !active_in_hierarchy(root)) return;
+    std::vector<GameObject*> tree;
+    collect_hierarchy(root, tree);
+    std::vector<int32_t> ids;
+    for (GameObject* g : tree)
+        for (Component* c : g->components)
+            if (c && c->class_id == ClassID::MonoBehaviour) ids.push_back(c->instance_id);
+    static std::map<std::pair<Il2CppClass*, std::string>, const MethodInfo*> cache;
+    struct PhaseGuard {
+        std::string saved = icalls::current_phase();
+        ~PhaseGuard() { icalls::set_phase(saved); }
+    } guard;
+    for (int32_t id : ids) {
+        MonoBehaviour* mb = live_mono_behaviour(id);
+        if (!mb || !mb->did_awake || !active_and_enabled(mb)) continue;
+        Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+        if (!klass) continue;
+        auto key = std::make_pair(klass, std::string(message));
+        auto it = cache.find(key);
+        if (it == cache.end()) it = cache.emplace(key, find_message(klass, message, 0)).first;
+        if (!it->second) continue;
+        icalls::set_phase(managed::class_full_name(klass) + "." + message);
+        send(mb, it->second, message);
+    }
+}
+
 void apply_settings() {
     if (!assets::is_open()) return;
     const assets::Settings& s = assets::settings();
@@ -1871,6 +1898,9 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
 void set_behaviour_enabled(Behaviour* b, bool enabled) {
     if (!b || b->enabled == enabled) return;
     b->enabled = enabled;
+    // Selectables read their parent groups' enabled state (CanvasGroup.OnEnable/OnDisable notify them).
+    if (b->class_id == ClassID::CanvasGroup && b->game_object && !b->persistent_asset)
+        send_hierarchy_message(b->game_object, "OnCanvasGroupChanged");
     if (b->class_id != ClassID::MonoBehaviour || b->persistent_asset) return;
     auto* mb = static_cast<MonoBehaviour*>(b);
     if (!mb->game_object || mb->game_object->persistent_asset) return;
