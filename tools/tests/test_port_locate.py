@@ -243,6 +243,8 @@ class Checkouts(Base):
         second.mkdir()
         self.assertEqual(self.locator().game("GAME", [self.d / "first", second]), second)
         self.assertEqual(self.locator().game("GAME", self.d / "missing"), self.d / "missing")
+        with self.assertRaises(pl.LocateError):
+            self.locator().game("GAME", [])
 
 
 class Tools(Base):
@@ -257,6 +259,16 @@ class Tools(Base):
         radical.assert_called_once_with(needs=("pipeline", "run_harness", "vita_target"), exe=False)
         self.assertEqual(sys.path[:2], [str(root.resolve() / "tools" / "recovered"),
                                         str(root.resolve() / "tools" / "coverage")])
+
+    def test_port_helpers_checked_automatically(self):
+        make_radical(self.d / "projects" / "radical", api={**API, "port_helpers": 1})
+        loc = self.locator(api={**API, "port_helpers": 2})
+        with self.assertRaises(pl.LocateError) as e:
+            loc.radical(exe=False)
+        self.assertIn("port_helpers API 1; this repo is written for 2", str(e.exception))
+        with self.assertRaises(pl.LocateError) as e:
+            loc.radical_tools("recovered", exe=False)
+        self.assertIn("port_helpers API 1; this repo is written for 2", str(e.exception))
 
 
 class Bootstrap(unittest.TestCase):

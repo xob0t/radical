@@ -29,10 +29,10 @@ using Mono.Cecil.Cil;
 static class PlatformStubs
 {
     // Replaces the method's body with one that zeroes its out parameters and returns its result type's default.
-    // Returns null, or why it can't (a constructor, which must still call its base, or a by-ref return).
+    // Returns null, or why it can't (an instance constructor, which must still call its base, or a by-ref return).
     public static string Stub(MethodDefinition method)
     {
-        if (method.IsConstructor) return "it is a constructor";
+        if (method.IsConstructor && !method.IsStatic) return "it is a constructor";
         if (!method.HasBody) return "it has no body";
         TypeReference returns = method.ReturnType;
         if (returns.IsByReference) return "it returns by reference";
@@ -208,6 +208,10 @@ static class PlatformStubs
             case MetadataType.IntPtr: case MetadataType.UIntPtr:
                 o.Add(Instruction.Create(OpCodes.Ldc_I4_0));
                 o.Add(Instruction.Create(OpCodes.Conv_I));
+                return o;
+            case MetadataType.Pointer: case MetadataType.FunctionPointer:
+                o.Add(Instruction.Create(OpCodes.Ldc_I4_0));
+                o.Add(Instruction.Create(OpCodes.Conv_U));
                 return o;
         }
         if (type.IsValueType || type.IsGenericParameter)

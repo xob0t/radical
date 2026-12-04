@@ -232,7 +232,10 @@ class Locator:
                 raise LocateError(f"{root}: no {RADICAL_MARKER} there")
         else:
             root = self.radical_root()
-        api = check_api(root, needs, self.api)
+        checked = tuple(needs)
+        if "port_helpers" in self.api and "port_helpers" not in checked:
+            checked = (*checked, "port_helpers")
+        api = check_api(root, checked, self.api)
         status = ""
         if exe:
             ok, why = exe_status(root)
@@ -270,6 +273,8 @@ class Locator:
         if given:
             return Path(given).resolve()
         candidates = [Path(d) for d in (default if isinstance(default, (list, tuple)) else [default])]
+        if not candidates:
+            raise LocateError(f"no default path given for {var}")
         return next((c for c in candidates if c.is_dir()), candidates[0])
 
     def sources(self, repo_name=None):
