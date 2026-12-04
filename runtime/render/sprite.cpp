@@ -525,8 +525,9 @@ struct TileSegment {
 // Splits one axis of length `len` starting at `start` into the fixed borders and the tiled middle. `natural` is the
 // natural length of the sprite's middle section on this axis, `b0` and `b1` its borders (all in units), and
 // `outer0..outer1` / `inner0..inner1` the UV bounds of the whole sprite and of its middle.
-// Continuous mode repeats the middle at its natural size, centered on the middle region, and crops the end tiles;
-// Adaptive mode stretches whole tiles and adds one once the stretch passes `threshold`.
+// Continuous mode repeats the middle at its natural size with one tile centered on the middle region (so at the
+// natural size the middle shows its whole UV span between the borders) and crops the end tiles; Adaptive mode
+// stretches whole tiles and adds one once the stretch beyond a whole number of tiles reaches `threshold`.
 void tile_axis(float start, float len, float natural, float b0, float b1, float outer0, float inner0, float inner1,
                float outer1, bool adaptive, float threshold, std::vector<TileSegment>& out) {
     out.clear();
@@ -544,14 +545,16 @@ void tile_axis(float start, float len, float natural, float b0, float b1, float 
             out.push_back({lo, hi, inner0, inner1});
         } else if (adaptive) {
             const float ratio = mid / m;
-            int n = int(std::floor(ratio));
-            if (ratio - float(n) >= threshold) n++;
+            int n = int(std::floor(ratio + 1e-5f));
+            const float extra = ratio - float(n);  // stretch beyond whole tiles; none at an exact multiple
+            if (extra > 1e-5f && extra >= threshold) n++;
             n = std::max(1, n);
             const float step = mid / float(n);
             for (int i = 0; i < n; i++) out.push_back({lo + step * float(i), lo + step * float(i + 1), inner0, inner1});
         } else {
+            // A tile is centered on the middle region; the others repeat outward from it.
             const float center = (lo + hi) * 0.5f;
-            const float first = center - m * std::ceil((mid * 0.5f) / m);
+            const float first = center - m * 0.5f - m * std::ceil(std::max(0.0f, mid * 0.5f - m * 0.5f) / m - 1e-5f);
             for (float a = first; a < hi - 1e-6f; a += m) {
                 const float b = a + m;
                 const float c0 = std::max(a, lo), c1 = std::min(b, hi);
@@ -563,6 +566,8 @@ void tile_axis(float start, float len, float natural, float b0, float b1, float 
     }
     if (b1 > 0.0f) out.push_back({start + len - b1, start + len, inner1, outer1});
 }
+
+}  // namespace
 
 // SpriteRenderer draw mode Tiled: the borders stay at their size and the edges and center repeat.
 void build_tiled_mesh(const Sprite* sp, const Vector2& target_size, bool adaptive, float threshold,
@@ -601,6 +606,8 @@ void build_tiled_mesh(const Sprite* sp, const Vector2& target_size, bool adaptiv
         }
     }
 }
+
+namespace {
 
 void draw_sprite_renderer(const SpriteRenderer* sr) {
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return;

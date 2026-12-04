@@ -155,6 +155,11 @@ public:
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
 
+// The mesh of a sprite drawn in Tiled mode at `target_size` (local units, around the pivot): the borders keep their
+// size, the edges and middle repeat (Continuous) or stretch whole tiles (Adaptive, past `threshold`).
+void build_tiled_mesh(const Sprite* sp, const Vector2& target_size, bool adaptive, float threshold,
+                      std::vector<Vector3>& pos, std::vector<Vector2>& uv, std::vector<uint16_t>& idx);
+
 // Default sprite material (Sprites/Default).
 Material* default_sprite_material();
 
