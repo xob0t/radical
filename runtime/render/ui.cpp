@@ -661,9 +661,16 @@ void Canvas::update_rect_transform(bool notify_dimensions_change) {
         Vector3 cam_pos = ct ? ct->position() : Vector3{0, 0, 0};
         Quaternion cam_rot = ct ? ct->rotation() : Quaternion{0, 0, 0, 1};
         Vector3 fwd = rotate(cam_rot, Vector3{0, 0, 1});
-        rt->set_position({cam_pos.x + fwd.x * plane_distance, cam_pos.y + fwd.y * plane_distance,
-                          cam_pos.z + fwd.z * plane_distance});
-        rt->set_rotation(cam_rot);
+        // A camera inside the canvas's own hierarchy moves with the canvas: placing the canvas in front of it again
+        // every frame would push both away each frame (and a camera that follows a target under the canvas with
+        // damping, as Cinemachine does, into growing oscillation). The canvas stays where it is, sized for the camera.
+        bool camera_inside = false;
+        for (Transform* p = ct; p && !camera_inside; p = p->parent) camera_inside = p == rt;
+        if (!camera_inside) {
+            rt->set_position({cam_pos.x + fwd.x * plane_distance, cam_pos.y + fwd.y * plane_distance,
+                              cam_pos.z + fwd.z * plane_distance});
+            rt->set_rotation(cam_rot);
+        }
         Vector3 ps = rt->parent ? rt->parent->lossy_scale() : Vector3{1, 1, 1};
         rt->local_scale = {ps.x != 0.0f ? world_scale / ps.x : world_scale,
                            ps.y != 0.0f ? world_scale / ps.y : world_scale,
