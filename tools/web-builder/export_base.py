@@ -283,6 +283,13 @@ def verify_vpk_provenance(vpk_path, game_pack, build_name, radical_root=REPO, re
             f'{vpk_rec_path}: title_id {vb.get("title_id")!r} != pack {game_pack.vita.title_id!r}'
         )
 
+    dn_source = vb.get('dn2cpp_source')
+    if isinstance(dn_source, dict) and not dn_source.get('pinned', True):
+        raise ExportError(
+            f'{vpk_rec_path}: built with an unpinned dn2cpp checkout (RADICAL_DN2CPP_UNPINNED=1); '
+            'a published base must come from the pinned dn2cpp (docs/aot-runtime.md)'
+        )
+
     vpk_sources = (vpk_rec.get('toolchain') or {}).get('radical_sources')
     if not isinstance(vpk_sources, str) or len(vpk_sources) != 64:
         raise ExportError(f'{vpk_rec_path}: missing toolchain.radical_sources digest')
@@ -397,6 +404,7 @@ def verify_vpk_provenance(vpk_path, game_pack, build_name, radical_root=REPO, re
         'package_provenance_sha256': pkg_rec_sha,
         'recover_provenance_sha256': (build_info.get('provenance') or {}).get('recover'),
         'radical_sources': vpk_sources,
+        'dn2cpp_source': dn_source if isinstance(dn_source, dict) else None,
         'pack_name': game_pack.name,
         'pack_digest': game_pack.digest,
         'game_build': build_name,
