@@ -1,4 +1,4 @@
-# The console agent (agent.cpp): built by tools/vita-console/build.sh on green, in vitasdk/vitasdk. Safe, like every
+# The console agent (agent.cpp): built by tools/vita-console/build.sh on the Vita host, in vitasdk/vitasdk. Safe, like every
 # Radical eboot.
 cmake_minimum_required(VERSION 3.20)
 set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "")

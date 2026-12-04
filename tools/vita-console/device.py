@@ -1,17 +1,17 @@
 """A PS Vita console over vitacompanion (FTP on port 1337, commands on 1338) and Radical's console agent
 (tools/vita-console/agent, title RDCT00001): what a port's staging and run tools need on a console.
 
-Which console, and its lock (AGENTS.md, "Shared hardware"). The host is always given; there is no default. Radical's
-tools drive only the consoles in DEVICES, each bound to its own lock file: 192.168.1.139 with vita-port-kit's shared
-vita-device.lock, and 192.168.1.151 (the Mother Russia Bleeds port's console, for when .139 is busy) with that port's
-~/.t3/vita-device-151.lock. Any other address is refused. Before every
-connection a Console checks the lock receipt that Radical's `tools/vita-console/lock.py run vita-device` (LOCK_TOOL)
-gives the command it runs: RADICAL_LOCKS names vita-device, VITA_DEVICE_LOCK (or lock.py's default,
-~/.t3/vita-device.lock) is this host's lock file, that file's `pid` line is RADICAL_DEVICE_LOCK_PID, and that lock.py
-process is still alive. The receipt of a vita-port-kit port's lock.py (RUB_LOCKS and RUB_DEVICE_LOCK_PID, rubinite-vita's
-prefix) passes the same checks: both write the same lock file. A typo in the host, or a lock taken for another console,
-stops the tool before it connects. wrapper_env(host) is the environment to start lock.py with, so it takes the host's
-own lock file:
+Which console, and its lock. The host is always given; there is no default. Radical's tools drive only the consoles
+the local config lists (its `consoles`, docs/local-config.md; tools/local_config.py reads it), each bound to its own
+lock file, and refuse any other address, or every address when there is no local config. A console marked
+`only_while_held` is a fallback: it is used only while the other console's lock is held. Before every connection a
+Console checks the lock receipt that Radical's `tools/vita-console/lock.py run vita-device` (LOCK_TOOL) gives the
+command it runs: RADICAL_LOCKS names vita-device, VITA_DEVICE_LOCK (or lock.py's default, vita-port-kit's shared
+<LOCALAPPDATA>/vita-port-kit/vita-device.lock) is this host's lock file, that file's `pid` line is
+RADICAL_DEVICE_LOCK_PID, and that lock.py process is still alive. The receipt of a vita-port-kit port's lock.py
+(RUB_LOCKS and RUB_DEVICE_LOCK_PID) passes the same checks: both write the same lock file. A typo in the host, or a lock
+taken for another console, stops the tool before it connects. wrapper_env(host) is the environment to start lock.py
+with, so it takes the host's own lock file:
 
     python -I tools/vita-console/lock.py run vita-device "<you>: <purpose>" --wait 1800 -- <command...>
 
@@ -55,6 +55,7 @@ vitacompanion's `quit all` ends every app but the shell (whether it ends one sus
 import ctypes
 import ftplib
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -76,12 +77,9 @@ RUNS = f"{AGENT_DIR}/runs"        # a file per title a run launched and hasn't s
 JOURNAL = f"{AGENT_DIR}/publish"  # a file per publish that hasn't finished
 LOCK = "vita-device"              # lock.py's name for a console's lock
 LOCK_TOOL = HERE / "lock.py"      # Radical's lock (tools/vita-console/lock.py)
-# The receipts lock.py run gives its command: Radical's, and a vita-port-kit port's (rubinite-vita's RUB_ prefix).
+# The receipts lock.py run gives its command: Radical's, and a vita-port-kit port's (RUB_ prefix).
 RECEIPT_PREFIXES = ("RADICAL", "RUB")
-
-# The consoles Radical's tools may drive, and each one's lock file in vita-port-kit's home (AGENTS.md, "Shared hardware").
-# host -> (lock folder, lock file). .151's lock is the one the Mother Russia Bleeds port takes for it (its docs/build.md).
-DEVICES = {"192.168.1.139": ("kit", "vita-device.lock"), "192.168.1.151": ("t3", "vita-device-151.lock")}
+LOCAL_CONFIG = ROOT / "tools" / "local_config.py"  # the consoles and their locks (docs/local-config.md)
 DEFAULT_LOCK_FILE = "vita-device.lock"  # what lock.py takes when VITA_DEVICE_LOCK isn't set
 
 OWNER_FILE = ".radical-stager"     # in a version a stager wrote: {"owner", "digest"}
@@ -105,27 +103,139 @@ def lock_home():
     return (Path(local) if local else Path.home() / "AppData" / "Local") / "vita-port-kit"
 
 
-def t3_home():
-    """~/.t3, where the Mother Russia Bleeds port keeps .151's lock."""
-    return Path.home() / ".t3"
+_lc = None
+
+
+def _local_config():
+    global _lc
+    if _lc is None:
+        spec = importlib.util.spec_from_file_location("radical_local_config", LOCAL_CONFIG)
+        _lc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_lc)
+    return _lc
+
+
+def devices():
+    """The consoles this PC's tools may drive, from the local config's `consoles`: {host: (lock file, the console it
+    is a fallback for, or None)}. Failed when the table is malformed, or two consoles share a lock file."""
+    lc = _local_config()
+    try:
+        table = lc.get("consoles", {})
+        if not isinstance(table, dict):
+            raise Failed(f"consoles in the local config ({lc.path()}) must be an object (docs/local-config.md)")
+        out = {}
+        for host, entry in table.items():
+            lock = entry.get("lock") if isinstance(entry, dict) else None
+            if not lock:
+                raise Failed(f"consoles.{host} in the local config ({lc.path()}) names no lock file")
+            out[host] = (lc.expand(lock), entry.get("only_while_held"))
+    except lc.Missing as e:
+        raise Failed(str(e)) from None
+    seen = {}
+    for host, (lock, other) in out.items():
+        key = os.path.normcase(os.path.realpath(lock))
+        if key in seen:
+            raise Failed(f"consoles {seen[key]} and {host} share the lock file {lock} in the local config: each "
+                         "console needs its own")
+        seen[key] = host
+        if other is not None and (other == host or other not in out):
+            raise Failed(f"consoles.{host}.only_while_held names {other!r}, which isn't another console in the "
+                         "local config")
+    return out
+
+
+def _entry(host):
+    if not host:
+        raise Failed("no console host given (there is no default)")
+    table = devices()
+    if host not in table:
+        known = ", ".join(sorted(table)) or "none: there is no local config, or it lists no consoles"
+        raise Failed(f"refusing console {host!r}: Radical's tools drive only the consoles the local config lists "
+                     f"({known}; docs/local-config.md)")
+    return table[host]
 
 
 def lock_file(host):
     """The lock file of a console Radical's tools may drive, or Failed."""
-    if not host:
-        raise Failed("no console host given (there is no default)")
-    if host not in DEVICES:
-        raise Failed(f"refusing console {host!r}: Radical's tools drive only {', '.join(sorted(DEVICES))} "
-                     "(AGENTS.md, \"Shared hardware\")")
-    home, name = DEVICES[host]
-    return (lock_home() if home == "kit" else t3_home()) / name
+    return _entry(host)[0]
+
+
+def _holder(lock, alive=None):
+    """Who holds a lock file: None when it is free (no file, or the lock.py its pid line names has ended), the pid of
+    that live lock.py, or 0 for a lock with no pid line (`lock.py take`: held, by no process)."""
+    try:
+        text = lock.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = re.search(r"^pid (\d+) (\d+)\s*$", text, re.M)
+    if m is None:
+        return 0
+    return int(m[1]) if (alive or process_start)(int(m[1])) == int(m[2]) else None
+
+
+def ancestors():
+    """The pids of this process's parent, its parent, and so on (a Toolhelp snapshot; empty off Windows)."""
+    if os.name != "nt":
+        return set()
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32), ("th32ProcessID", ctypes.c_uint32),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", ctypes.c_uint32),
+                    ("cntThreads", ctypes.c_uint32), ("th32ParentProcessID", ctypes.c_uint32),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", ctypes.c_uint32),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(Entry)]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    snap = k.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        raise Failed(f"can't list processes (error {ctypes.get_last_error()}) to check the console's fallback rule")
+    parent = {}
+    try:
+        e = Entry()
+        e.dwSize = ctypes.sizeof(Entry)
+        ok = k.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            parent[e.th32ProcessID] = e.th32ParentProcessID
+            ok = k.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k.CloseHandle(snap)
+    out, pid = set(), os.getpid()
+    while pid in parent and len(out) < 256:
+        pid = parent[pid]
+        if not pid or pid in out:
+            break
+        out.add(pid)
+    return out
+
+
+def check_fallback(host, alive=None, mine=None):
+    """Admission to a console marked only_while_held: the other console's lock must be held, and by another run, not
+    by a lock.py this process runs under (mine: ancestors, for tests). Failed otherwise. Only wrapper_env and Console
+    check it, when a run starts: the other console's lock going free during the run doesn't stop the run, which still
+    quits its title and clears its marker under its own lock."""
+    other = _entry(host)[1]
+    if other is None:
+        return
+    holder = _holder(lock_file(other), alive)
+    if holder is None:
+        raise Failed(f"{host} is used only while {other}'s lock is held (the local config's only_while_held), and "
+                     f"{other} is free: use {other}")
+    if holder and holder in (ancestors() if mine is None else mine):
+        raise Failed(f"{host} is used only while another run holds {other}'s lock, and this run holds it "
+                     f"(lock.py, pid {holder}): use {other}")
 
 
 def wrapper_env(host, env=None):
     """The environment to start `lock.py run vita-device` (LOCK_TOOL) with for this host: VITA_DEVICE_LOCK names
     the host's own lock file, whatever the caller's environment said."""
+    lock = lock_file(host)
+    check_fallback(host)  # admission (a fallback console)
     out = dict(os.environ if env is None else env)
-    out["VITA_DEVICE_LOCK"] = str(lock_file(host))
+    out["VITA_DEVICE_LOCK"] = str(lock)
     return out
 
 
@@ -168,7 +278,7 @@ def require_lock(host, env=None, alive=None):
     prefix = next((p for p in RECEIPT_PREFIXES if LOCK in (env.get(f"{p}_LOCKS") or "").split(",")), None)
     if prefix is None:
         raise Failed(f"run this inside `python -I {LOCK_TOOL.relative_to(ROOT).as_posix()} run {LOCK} ...`, started "
-                     f"with VITA_DEVICE_LOCK={want} ({host}'s lock; AGENTS.md \"Shared hardware\")")
+                     f"with VITA_DEVICE_LOCK={want} ({host}'s lock; device.wrapper_env gives that environment)")
     held = env.get("VITA_DEVICE_LOCK") or str(lock_home() / DEFAULT_LOCK_FILE)
     if not _same(held, want):
         raise Failed(f"the console lock held here is {held}, not {want}: that lock doesn't cover {host}")
@@ -473,9 +583,10 @@ def prune(c, dest, keep, owner, record, current_tmp=None):
 
 
 class Console:
-    def __init__(self, host, agent_vpk=AGENT_VPK, env=None, alive=None):
+    def __init__(self, host, agent_vpk=AGENT_VPK, env=None, alive=None, mine=None):
         self._env, self._alive = env, alive
         self.lock = require_lock(host, env, alive)
+        check_fallback(host, alive, mine)  # admission only: every later step checks this console's own lock
         self.host = host
         self.agent_vpk = Path(agent_vpk)
         self._ftp = None

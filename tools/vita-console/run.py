@@ -6,10 +6,9 @@ tools/recovered/vita_emu.sh (a game) and tools/vita-engine/emu.sh (the engine pr
     python -I tools/vita-console/run.py --host <ip> probes --vpk <file> --out <dir> [--seconds S] [--keep-cache]
         [--texture-pack <console manifest path> --texture-pack-sha256 <hex>] [--no-install]
 
-The host is given, with no default, and must be a console Radical's tools drive (192.168.1.139, or 192.168.1.151 when .139 is busy), and the run must be
-inside that console's own lock (Radical's `tools/vita-console/lock.py run vita-device ...`, started with
-device.wrapper_env(host);
-tools/vita-console/device.py checks the receipt before every connection). Publishing staged data takes the same lock,
+The host is given, with no default, and must be a console the local config lists (docs/local-config.md), and the run
+must be inside that console's own lock (Radical's `tools/vita-console/lock.py run vita-device ...`, started with
+device.wrapper_env(host); tools/vita-console/device.py checks the receipt before every connection). Publishing staged data takes the same lock,
 so nothing a run reads changes under it. Before anything else a run settles what earlier runs and stagings left
 (device.settle_runs, device.reconcile). It writes a run marker for the title before it launches it, and removes it
 only once the title is seen quit, also when the run fails or its connection breaks; a marker left blocks publishing

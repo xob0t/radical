@@ -1,13 +1,16 @@
 #!/bin/bash
-# Builds Radical's engine for the PS Vita on green, in the open vitasdk Docker image (vitasdk/vitasdk, GCC 15.2).
+# Builds Radical's engine for the PS Vita on the Vita host, in the open vitasdk Docker image (vitasdk/vitasdk, GCC
+# 15.2).
 #
 #   bash tools/vita-engine/build.sh [--work work/vita-engine] [--jobs N] [--type Release|RelWithDebInfo] [--cg <folder>]
 #                                   [--data <ux0:radical-data/...>] [--full-cg] [-- cmake args]
 #
-# Copies the worktree's sources (git's tracked files and untracked ones that aren't ignored) to green under
-# /opt/vita3k/radical/engine (outside any repo), configures with vitasdk's toolchain file and builds with Ninja.
+# Copies the worktree's sources (git's tracked files and untracked ones that aren't ignored) to the Vita host under
+# <root>/radical/engine (outside any repo), configures with vitasdk's toolchain file and builds with Ninja.
 # The whole remote sequence (stale container cleanup, source sync, Docker build, output download) runs inside one
-# flock over a single ssh session on green's /opt/vita3k/radical/locks/engine.lock.
+# flock over a single ssh session on the Vita host's <root>/radical/locks/engine.lock. The host is RADICAL_BUILD_HOST,
+# else the local config's (docs/local-config.md: vita_host.ssh, or RADICAL_VITA_HOST); <root> is its vita_host.root
+# (or RADICAL_VITA_ROOT). Without them the build refuses before ssh.
 # The VPK, the unstripped ELF and the link map come back to <work>/out. Nothing from Sony's SDK is used.
 # --cg names a game port's Cg program folder (its cg-programs.txt and the files beside it; docs/vita-shaders.md): it is
 # sent with the sources and packed into the VPK as app0:cg/, which the probes load before the game's shaders. Without
@@ -70,9 +73,13 @@ fi
 EXTRA=("-DRADICAL_VITA_PROBE_DATA=$DATA" "-DRADICAL_VITA_PROBE_FULL_CG=$FULL_CG" "${EXTRA[@]}")
 cd "$ROOT"
 
-HOST="${RADICAL_BUILD_HOST:-green}"
-REMOTE="${RADICAL_BUILD_REMOTE:-/opt/vita3k/radical/engine}"
-LOCK_PATH="${RADICAL_BUILD_LOCK:-/opt/vita3k/radical/locks/engine.lock}"
+. "$ROOT/tools/vita_host.sh"
+HOST="${RADICAL_BUILD_HOST:-}"
+[ -n "$HOST" ] || HOST=$(vita_host_ssh) || exit 2
+VROOT=
+[ -n "${RADICAL_BUILD_REMOTE:-}" ] && [ -n "${RADICAL_BUILD_LOCK:-}" ] || VROOT=$(vita_host_root) || exit 2
+REMOTE="${RADICAL_BUILD_REMOTE:-$VROOT/radical/engine}"
+LOCK_PATH="${RADICAL_BUILD_LOCK:-$VROOT/radical/locks/engine.lock}"
 LOCK_WAIT="${RADICAL_BUILD_LOCK_WAIT:-3600}"
 LABEL="${RADICAL_BUILD_LABEL:-radical.engine-build=1}"
 [[ "$REMOTE" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$REMOTE" =~ (^|/)\.\.(/|$) ]] ||

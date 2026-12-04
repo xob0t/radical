@@ -1,10 +1,12 @@
 #!/bin/bash
 # Build a full Radical PS Vita game VPK using the clean-room MIT dn2cpp + upstream bdwgc 8.2.8
-# backend on green (vitasdk/vitasdk Docker image). Zero Unity libil2cpp / il2cpp.exe files used.
+# backend on the Vita host (vitasdk/vitasdk Docker image). Zero Unity libil2cpp / il2cpp.exe files used.
 #
 #   bash tools/dn2cpp-radical/build_vita_game.sh --dn2cpp <dn2cpp root> --cpp <generated C++ dir>
 #                                                --game-cfg <radical-game.txt> --out <out dir>
-#                                                [--heap-mb 192] [--opt -O2] [--jobs 12] [--host green]
+#                                                [--heap-mb 192] [--opt -O2] [--jobs 12] [--host <ssh host>]
+# The host is --host, else the local config's (docs/local-config.md: vita_host.ssh, or RADICAL_VITA_HOST); its folders are
+# under vita_host.root (or RADICAL_VITA_ROOT). Without them the build refuses before ssh.
 set -euo pipefail
 
 DN2CPP_ROOT=""
@@ -14,8 +16,7 @@ OUT_DIR=""
 HEAP_MB=192
 OPT="-O2"
 JOBS=12
-HOST="green"
-REMOTE="/opt/vita3k/radical/dn2cpp-game"
+HOST=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,6 +38,10 @@ done
 }
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+. "$ROOT/tools/vita_host.sh"
+[ -n "$HOST" ] || HOST=$(vita_host_ssh) || exit 2
+VROOT=$(vita_host_root) || exit 2
+REMOTE="$VROOT/radical/dn2cpp-game"
 DN2CPP_U=$(cygpath -u "$DN2CPP_ROOT" 2>/dev/null || echo "$DN2CPP_ROOT")
 CPP_U=$(cygpath -u "$CPP_DIR" 2>/dev/null || echo "$CPP_DIR")
 CFG_U=$(cygpath -u "$GAME_CFG" 2>/dev/null || echo "$GAME_CFG")
@@ -67,7 +72,7 @@ sync_radical_src() {
   fi
 }
 
-LOCK_DIR="/opt/vita3k/radical/locks"
+LOCK_DIR="$VROOT/radical/locks"
 LOCK_FILE="$LOCK_DIR/game-${TITLE_ID}-dn2cpp.lock"
 OWNER_FILE="$LOCK_DIR/game-${TITLE_ID}-dn2cpp.owner"
 LOCK_TOKEN="$(date +%s)-$$-$RANDOM"

@@ -11,7 +11,7 @@ Radical reads it.
 Library (a port's builder imports it, as T2D's imports tools/texture-pack/manifest.py):
 - encode(rgba, fmt): the stored bytes of one level, rgba an (h, w, 4) uint8 array, rows bottom first (Unity's order,
   which the engine uploads as it is). DXT1 and DXT5 are etcpak's encoders (MIT); DXT1A is DXT1 with one-bit alpha,
-  after rubinite-vita's tools/builder/bc1a.py (MIT, (c) 2026 xob0t; as of its commit ab4b882); RGBA 4444 is GXM's U4U4U4U4_ABGR.
+  after an earlier Vita port's bc1a.py (MIT, (c) 2026 xob0t); RGBA 4444 is GXM's U4U4U4U4_ABGR.
 - mip_chain(rgba, fmt, mips): every level, each made from the level before by a box filter on premultiplied alpha.
 - Writer: add() each texture's key, what its asset says (AssetInfo) and its stored bytes; write() lays them out in
   one container, back to back, and writes the manifest. Codec LZ4 when it saves (lz4's block format, no frame).
@@ -418,7 +418,7 @@ def _np():
 
 
 def bc1a_encode(rgba, encode_dxt1):
-    """DXT1 with one-bit alpha (rubinite-vita tools/builder/bc1a.py at ab4b882, MIT, (c) 2026 xob0t): blocks without a
+    """DXT1 with one-bit alpha (after an earlier Vita port's bc1a.py, MIT, (c) 2026 xob0t): blocks without a
     transparent texel are encode_dxt1's four-colour blocks; blocks with one are three-colour blocks (colour0 <=
     colour1), endpoints the darkest and brightest opaque texels, each opaque texel the nearest of the two and their
     midpoint, transparent ones (alpha < 128) index 3, which samples as transparent black."""

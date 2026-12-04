@@ -949,7 +949,7 @@ int run_game() {
     const double t_start = platform::now();
     RLOG("host", "radical_vita_game %s (%s), built " __DATE__ " " __TIME__ "; process age %.0f ms",
          g_config.title_id.c_str(), g_config.title.c_str(), platform::process_age_ms());
-    // A run that holds a published version (a port's run tool holds the version folder a staged link names, on green,
+    // A run that holds a published version (a port's run tool holds the version folder a staged link names, on the Vita host,
     // so a publish can't change it under the run) names that version's own folders, not the link.
     // A name that isn't a staged folder stops the run: falling back to the link would read what the hold protects.
     if (const char* e = std::getenv("RADICAL_DATA"); e && *e) {

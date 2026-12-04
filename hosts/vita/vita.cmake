@@ -1,7 +1,7 @@
 # The Vita host (radical_vita): the engine with the GXM backend, sceAudioOut and sceCtrl, and the
 # engine-only probes of hosts/vita/main.cpp, packed as a VPK. Built with the open vitasdk only:
 #   cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake
-# (tools/vita-engine/build.sh does this on green in the vitasdk/vitasdk image).
+# (tools/vita-engine/build.sh does this on the Vita host in the vitasdk/vitasdk image).
 # Included from the root CMakeLists.txt when the toolchain sets VITA.
 
 include("${VITASDK}/share/vita.cmake" REQUIRED)

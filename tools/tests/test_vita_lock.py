@@ -1,5 +1,5 @@
 """tools/vita-console/lock.py: Radical's lock for the shared Vita hardware, on lock files in a temp folder only (the
-real ~/.t3 locks are never taken: VITA_DEVICE_LOCK and RADICAL_VITA3K_LOCKS point every test elsewhere).
+real locks are never taken: VITA_DEVICE_LOCK and RADICAL_VITA3K_LOCKS point every test elsewhere).
 
     python -I -m unittest discover -s tools/tests
 
@@ -13,6 +13,7 @@ real ~/.t3 locks are never taken: VITA_DEVICE_LOCK and RADICAL_VITA3K_LOCKS poin
 """
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -50,16 +51,23 @@ class Lock(unittest.TestCase):
                               text=True, timeout=timeout)
 
     def test_default_files_are_the_shared_ones(self):
-        t3 = Path.home() / ".t3"
         kit = Path.home() / "AppData" / "Local" / "vita-port-kit"
         self.assertEqual(lock.path("vita-device", env={}), kit / "vita-device.lock")
         self.assertEqual(lock.path("vita-device", env={"LOCALAPPDATA": "D:/Local"}),
                          Path("D:/Local/vita-port-kit/vita-device.lock"))
         self.assertEqual(lock.path("vita-device", env={"VITA_PORT_KIT_HOME": "E:/kit"}),
                          Path("E:/kit/vita-device.lock"))
-        shared = t3 / "projects" / "rubinite-vita" / "work"
-        want = (shared if shared.parent.is_dir() else t3 / "vita3k-locks") / "vita3k-44.lock"
-        self.assertEqual(lock.path("vita3k-44", env={}), want)
+        config = self.d / "local.json"
+        cfg = {"RADICAL_LOCAL_CONFIG": str(config), "SHARED": "S:/shared"}
+        with self.assertRaises(lock.Refused):  # no local config: no folder for vita3k-<n>
+            lock.path("vita3k-44", env=cfg)
+        config.write_text('{"vita3k_locks": "%SHARED%/vita3k"}', encoding="utf-8")
+        self.assertEqual(lock.path("vita3k-44", env=cfg), Path("S:/shared/vita3k/vita3k-44.lock"))
+        self.assertEqual(lock.path("vita3k-44", env=dict(cfg, RADICAL_VITA3K_LOCKS="R:/locks")),
+                         Path("R:/locks/vita3k-44.lock"))
+        config.write_text("{}", encoding="utf-8")
+        with self.assertRaises(lock.Refused):
+            lock.path("vita3k-44", env=cfg)
         self.assertEqual(lock.path("vita-device", env={"VITA_DEVICE_LOCK": "X:/a.lock"}), Path("X:/a.lock"))
         for bad in ("vita-build", "vita3k-", "vita3k-4x", "../vita-device", ""):
             with self.subTest(bad=bad), self.assertRaises(lock.Refused):
@@ -68,6 +76,28 @@ class Lock(unittest.TestCase):
         self.assertEqual(lock.ENV_PREFIX, "RADICAL")
         self.assertIn(lock.ENV_PREFIX, device.RECEIPT_PREFIXES)
         self.assertEqual(device.LOCK_TOOL.resolve(), LOCK_PY.resolve())
+
+    def test_fallback_refused_inside_the_other_consoles_run(self):
+        """device.py's only_while_held on real processes: a run that holds the primary console's lock (its lock.py is
+        an ancestor) is refused the fallback console; the primary being held by that very run isn't "busy"."""
+        config = self.d / "local.json"
+        config.write_text(json.dumps({"consoles": {
+            "192.0.2.10": {"lock": self.env["VITA_DEVICE_LOCK"]},
+            "192.0.2.11": {"lock": str(self.d / "b.lock"), "only_while_held": "192.0.2.10"}}}), encoding="utf-8")
+        self.env["RADICAL_LOCAL_CONFIG"] = str(config)
+        code = ("import importlib.util, sys\n"
+                "s = importlib.util.spec_from_file_location('d', sys.argv[1])\n"
+                "d = importlib.util.module_from_spec(s)\n"
+                "s.loader.exec_module(d)\n"
+                "try:\n"
+                "    d.wrapper_env('192.0.2.11')\n"
+                "except d.Failed as e:\n"
+                "    print(e)\n"
+                "    sys.exit(3)\n")
+        r = self.lock_py("run", "vita-device", "alice: test", "--", sys.executable, "-I", "-c", code,
+                         str(TOOLS / "device.py"))
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("this run holds it", r.stdout)
 
     def test_take_release_wait_status(self):
         f = self.d / "vita3k" / "vita3k-7.lock"

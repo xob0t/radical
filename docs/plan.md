@@ -6,8 +6,8 @@ Radical is an open Unity-compatible runtime for the PS Vita, and for PC so most 
 
 Radical stays generic; all game-specific rules, compat replacements, shaders, input scripts, and packaging live in each game's port repo.
 
-1. **Terminator 2D: NO FATE (T2D)** — Unity 6000.0.60f1, IL2CPP (recovered IL). Draws through custom meshes, render textures, and immediate/batched quads (`xob0t/t2d-radical`). Its full 19-level run was on the retired IL2CPP track; with `dn2cpp`, Title through Level 1 and the pause menu are verified at 60 fps on the console (.139) and in Vita3K.
-2. **Rubinite** — Unity 6000.3, Mono (direct-Mono assemblies, no Rewind recovery). Uses standard Unity 2D scenes, uGUI, TextMeshPro, `SpriteRenderer`, `Animator`, `PlayableDirector`, `UniTask`, and third-party middleware stubbed/replaced in the port (`rubinite-radical/recovered/compat/`). The full game boots `level0` → `TitleMenu` on PC (on Vita3K in open PRs). On the console (.139), the `RubBench` benchmark entry has booted with packed relocations; it loads no scenes.
+1. **Terminator 2D: NO FATE (T2D)** — Unity 6000.0.60f1, IL2CPP (recovered IL). Draws through custom meshes, render textures, and immediate/batched quads (`xob0t/t2d-radical`). Its full 19-level run was on the retired IL2CPP track; with `dn2cpp`, Title through Level 1 and the pause menu are verified at 60 fps on the console and in Vita3K.
+2. **Rubinite** — Unity 6000.3, Mono (direct-Mono assemblies, no Rewind recovery). Uses standard Unity 2D scenes, uGUI, TextMeshPro, `SpriteRenderer`, `Animator`, `PlayableDirector`, `UniTask`, and third-party middleware stubbed/replaced in the port (`rubinite-radical/recovered/compat/`). The full game boots `level0` → `TitleMenu` on PC (on Vita3K in open PRs). On the console, the `RubBench` benchmark entry has booted with packed relocations; it loads no scenes.
 3. **A third smaller 2D game** (e.g., Huntdown, Unity 2019.4 Mono) — planned later to validate generality across older Unity versions and classic 2D gameplay.
 
 ## Current focus and next milestones
@@ -54,5 +54,5 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
 ## Status
 
 - **PC and Vita foundation (complete):** Serialized loader (Unity 6000.0 & 6000.3), D3D11 + `sceGxm` renderers, FSB5 PCM/Vorbis audio mixer, input/saves, `dn2cpp` clean-room AOT backend, ARMv7 relocation packer (`relpack`), Cg shader registry with Unity built-ins + TMP SDF, core scene/lifecycle/uGUI/`SpriteRenderer`/`PlayerLoop`/`RuntimeInitializeOnLoadMethod`.
-- **Measured so far:** T2D played all 19 levels on the retired IL2CPP track. With `dn2cpp` (zero Unity `libil2cpp`), Title through Level 1 and the pause menu run at 60 fps on the console (.139) and in Vita3K. Rubinite (direct-Mono, Unity 6000.3) boots `level0` → `TitleMenu` on PC (on Vita3K in open PRs); on the console only the `RubBench` benchmark entry has booted, loading no scenes.
+- **Measured so far:** T2D played all 19 levels on the retired IL2CPP track. With `dn2cpp` (zero Unity `libil2cpp`), Title through Level 1 and the pause menu run at 60 fps on the console and in Vita3K. Rubinite (direct-Mono, Unity 6000.3) boots `level0` → `TitleMenu` on PC (on Vita3K in open PRs); on the console only the `RubBench` benchmark entry has booted, loading no scenes.
 - **Active next:** Universal 2D pillars (Physics2D, Animator, ParticleSystem, uGUI/TMP + GXM stencil, clean whole-texture Vita substitution), Rubinite PC gameplay → Vita boss fight, then a third smaller 2D game.

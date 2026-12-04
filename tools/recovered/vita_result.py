@@ -1,7 +1,7 @@
 """Decides whether a Vita3K run of a game VPK passed, from what tools/recovered/vita_emu.sh fetched.
 
     python -I tools/recovered/vita_result.py --results <dir> --run-id <id> --instance N --shot-rc RC
-                                             --run-folder <green path> [--frames N] [--clear-saves]
+                                             --run-folder <Vita host path> [--frames N] [--clear-saves]
                                              [--fetch-error <msg>] [--save-error <msg>]
     python -I tools/recovered/vita_result.py --saves-product <radical.log>
 

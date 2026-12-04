@@ -1,5 +1,5 @@
-"""Radical's own lock for the Vita hardware every session on this PC shares: the PS Vita console (vita-device) and
-green's Vita3K instances (vita3k-<n>). Windows only, standard library only.
+"""Radical's own lock for the Vita hardware that several sessions on one PC share: the PS Vita console (vita-device)
+and the Vita host's Vita3K instances (vita3k-<n>). Windows only, standard library only.
 
     python -I tools/vita-console/lock.py run <name> "<holder: purpose>" [--wait SECONDS] -- <command...>
     python -I tools/vita-console/lock.py take <name> "<holder: purpose>" [--wait SECONDS]
@@ -7,14 +7,13 @@ green's Vita3K instances (vita3k-<n>). Windows only, standard library only.
     python -I tools/vita-console/lock.py wait <name> [--wait SECONDS]
     python -I tools/vita-console/lock.py status
 
-<name> is vita-device or vita3k-<n>. The lock files are the ones the other ports' lock.py takes (the vita-port-kit
-ports: rubinite-vita, the T2D port), with the same layout, so Radical and those sessions exclude each other:
+<name> is vita-device or vita3k-<n>. The lock files have the layout and format the vita-port-kit ports' lock.py
+uses, so Radical and those ports exclude each other:
 - vita-device: VITA_DEVICE_LOCK, else <kit_home>/vita-device.lock where <kit_home> is VITA_PORT_KIT_HOME or
-  %LOCALAPPDATA%\vita-port-kit (the shared vita-port-kit lock file for 192.168.1.139; tools/vita-console/device.py's
-  wrapper_env sets VITA_DEVICE_LOCK to the host's own file, AGENTS.md "Shared hardware").
-- vita3k-<n>: <dir>/vita3k-<n>.lock, where <dir> is RADICAL_VITA3K_LOCKS, else the folder the other sessions take them
-  in (~/.t3/projects/rubinite-vita/work, the folder of the first port that ran instances on green), else
-  ~/.t3/vita3k-locks when that port isn't checked out.
+  %LOCALAPPDATA%/vita-port-kit (vita-port-kit's shared console lock). tools/vita-console/device.py's wrapper_env sets
+  VITA_DEVICE_LOCK to the lock file the local config binds the console to (docs/local-config.md).
+- vita3k-<n>: <dir>/vita3k-<n>.lock, where <dir> is RADICAL_VITA3K_LOCKS, else the local config's vita3k_locks: the
+  folder every session running instances on the Vita host takes them in. With neither, vita3k-<n> is refused.
 
 The protocol (written for Radical from the lock files' format; no code is taken from the other ports' tools):
 - A lock file's first line is "<holder: purpose> HH:MM". A lock taken by `run` has a second line, "pid <pid> <start>":
@@ -37,6 +36,7 @@ The protocol (written for Radical from the lock files' format; no code is taken 
 
 import argparse
 import ctypes
+import importlib.util
 import math
 import os
 import re
@@ -62,10 +62,6 @@ class Refused(Exception):
 
 
 # ---- where the locks are ----
-def t3_home():
-    return Path.home() / ".t3"
-
-
 def kit_home(env=None):
     env = os.environ if env is None else env
     if env.get("VITA_PORT_KIT_HOME"):
@@ -75,11 +71,34 @@ def kit_home(env=None):
 
 
 def vita3k_dir(env=None):
+    """The folder of the vita3k-<n> locks: RADICAL_VITA3K_LOCKS, else the local config's vita3k_locks; Refused
+    when neither is set."""
     env = os.environ if env is None else env
     if env.get("RADICAL_VITA3K_LOCKS"):
         return Path(env["RADICAL_VITA3K_LOCKS"])
-    shared = t3_home() / "projects" / "rubinite-vita"
-    return shared / "work" if shared.is_dir() else t3_home() / "vita3k-locks"
+    lc = _local_config()
+    try:
+        folder = lc.get("vita3k_locks", env=env)
+        if not folder:
+            raise lc.Missing(f"vita3k_locks isn't set in the local config ({lc.path(env)}) and RADICAL_VITA3K_LOCKS "
+                             "isn't either: every session on the Vita host must take vita3k-<n> in the same folder "
+                             "(docs/local-config.md)")
+        return lc.expand(folder, env)
+    except lc.Missing as e:
+        raise Refused(str(e)) from None
+
+
+_lc = None
+
+
+def _local_config():
+    global _lc
+    if _lc is None:
+        spec = importlib.util.spec_from_file_location("radical_local_config",
+                                                      Path(__file__).resolve().parents[1] / "local_config.py")
+        _lc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_lc)
+    return _lc
 
 
 def path(name, env=None):
@@ -489,8 +508,13 @@ def run(name, holder, wait, command):
 
 
 def status():
-    names = [DEVICE] + sorted((p.stem for p in vita3k_dir().glob("vita3k-*.lock") if INSTANCE.fullmatch(p.stem)),
-                              key=lambda n: int(n.split("-")[1]))
+    try:
+        instances = sorted((p.stem for p in vita3k_dir().glob("vita3k-*.lock") if INSTANCE.fullmatch(p.stem)),
+                           key=lambda n: int(n.split("-")[1]))
+    except Refused as e:
+        instances = []
+        print(f"vita3k-<n>    not shown: {e}")
+    names = [DEVICE] + instances
     for name in names:
         note = " (stale: its lock.py has ended; the next take removes it)" if may_clear(name, text_of(name)) else ""
         waiting = waiters(name)

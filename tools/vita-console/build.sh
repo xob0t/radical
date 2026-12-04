@@ -1,12 +1,14 @@
 #!/bin/bash
-# Builds the console agent (agent/agent.cpp, title RDCT00001, safe) on green in the vitasdk Docker image.
+# Builds the console agent (agent/agent.cpp, title RDCT00001, safe) on the Vita host in the vitasdk Docker image.
 #
 #   bash tools/vita-console/build.sh [--out work/vita-console]
 #
-# Copies the agent and runtime/core/sha256.* to green under /opt/vita3k/radical/console-agent-<user> (outside any
+# Copies the agent and runtime/core/sha256.* to the Vita host under <root>/radical/console-agent-<user> (outside any
 # repo), builds there and streams the VPK back to <out>/radical_console_agent.vpk. The whole remote sequence (stale
 # container cleanup, source sync, Docker build, VPK download) runs inside one flock over a single ssh session on
-# green's /opt/vita3k/radical/locks/console-agent-<user>.lock.
+# the Vita host's <root>/radical/locks/console-agent-<user>.lock. The host is RADICAL_BUILD_HOST, else the local
+# config's (docs/local-config.md: vita_host.ssh, or RADICAL_VITA_HOST); <root> is its vita_host.root (or
+# RADICAL_VITA_ROOT). Without them the build refuses before ssh.
 set -euo pipefail
 LAUNCH_DIR=$PWD
 OUT=
@@ -29,9 +31,13 @@ fi
 cd "$ROOT"
 
 USER_TAG=$(whoami | tr -c 'A-Za-z0-9_\n' _)
-HOST="${RADICAL_BUILD_HOST:-green}"
-REMOTE="${RADICAL_BUILD_REMOTE:-/opt/vita3k/radical/console-agent-$USER_TAG}"
-LOCK_PATH="${RADICAL_BUILD_LOCK:-/opt/vita3k/radical/locks/console-agent-$USER_TAG.lock}"
+. "$ROOT/tools/vita_host.sh"
+HOST="${RADICAL_BUILD_HOST:-}"
+[ -n "$HOST" ] || HOST=$(vita_host_ssh) || exit 2
+VROOT=
+[ -n "${RADICAL_BUILD_REMOTE:-}" ] && [ -n "${RADICAL_BUILD_LOCK:-}" ] || VROOT=$(vita_host_root) || exit 2
+REMOTE="${RADICAL_BUILD_REMOTE:-$VROOT/radical/console-agent-$USER_TAG}"
+LOCK_PATH="${RADICAL_BUILD_LOCK:-$VROOT/radical/locks/console-agent-$USER_TAG.lock}"
 LOCK_WAIT="${RADICAL_BUILD_LOCK_WAIT:-1800}"
 LABEL="${RADICAL_BUILD_LABEL:-radical.console-agent-build=$USER_TAG}"
 [[ "$REMOTE" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$REMOTE" =~ (^|/)\.\.(/|$) ]] ||

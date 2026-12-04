@@ -38,7 +38,8 @@ Stages, in order (all of them but tools when none is named; vpk only for armv7):
     package   <work>/recovered-build/<arch>: GameAssembly.dll, baselib.dll (the player's), Data/il2cpp_data/
               {Metadata,Resources}, build-info.json and radical-manifest.txt (the SHA-256 of the DLL and of its
               metadata, which radical.exe checks).
-    vpk       armv7 only: the package compiled with vitasdk GCC on the build host (green), with the dn2cpp runtime,
+    vpk       armv7 only: the package compiled with vitasdk GCC on the build host (the Vita host: --vita-host, else
+              the local config, docs/local-config.md), with the dn2cpp runtime,
               upstream bdwgc on Radical's Vita platform layer (runtime/dn2cpp) and Radical's engine
               (hosts/vita/game.cmake), into <work>/recovered-build/armv7-dn2cpp/vpk/radical_vita_game.vpk
               (tools/recovered/vita.py).
@@ -1978,8 +1979,9 @@ def stage_vpk(p, a):
             sys.exit(f"vpk: --vita-livearea: {e}")
     inside_work(fail_out)
     try:
+        vita_host = vita.build_host(a.vita_host)  # --vita-host, else the local config (docs/local-config.md)
         used = vita.build(p.package, p.dn2cpp, inside_work(p.vpk),
-                          host=a.vita_host, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb, opt=a.vita_opt,
+                          host=vita_host, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb, opt=a.vita_opt,
                           gc_time_slice_ms=gc, fail_out=fail_out, backend=p.backend)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
@@ -2013,7 +2015,7 @@ def stage_vpk(p, a):
         if p.vpk.exists():
             shutil.rmtree(inside_work(p.vpk))
         sys.exit(f"vpk: package title_id {cur_tid!r} does not match pack {p.pack.vita.title_id!r}")
-    vita_build = {"host": a.vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
+    vita_build = {"host": vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
                   "gc_time_slice_ms": used["gc_time_slice_ms"],
                   "package": used["package"], "title_id": used["title_id"],
                   "dn2cpp_source": used["dn2cpp_source"]}
@@ -2077,7 +2079,8 @@ def parser():
                                             "instead of running Rewind")
     for k in packs.TOOLS:
         ap.add_argument(f"--{k}", help=f"instead of the pack's toolchain.{k}")
-    ap.add_argument("--vita-host", default="green", help="vpk: the build host (an ssh name) with Docker and vitasdk/vitasdk")
+    ap.add_argument("--vita-host", help="vpk: the build host (an ssh name) with Docker and vitasdk/vitasdk; default: "
+                    "the local config's vita_host.ssh (docs/local-config.md)")
     ap.add_argument("--vita-jobs", type=int, default=12, help="vpk: parallel compiles on the build host")
     ap.add_argument("--vita-heap-mb", type=int, help="vpk: the newlib heap in MiB (default: hosts/vita/game.cmake's)")
     ap.add_argument("--vita-opt", help="vpk: optimization flags for the dn2cpp runtime and the generated code (default -O2)")

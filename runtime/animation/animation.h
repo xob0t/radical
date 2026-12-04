@@ -132,7 +132,7 @@ bool has_root_motion(Animator* a);
 Vector3 delta_position(Animator* a);
 // Animator.velocity: the root motion of the last evaluation in world space, per second of real time (the delta over
 // deltaTime, times timeScale for Normal and AnimatePhysics Animators). Games that divide by Time.timeScale to get
-// game-time speed rely on this (measured by the rubinite-vita port's emulation).
+// game-time speed rely on this (measured in a Vita port's emulator runs).
 Vector3 velocity(Animator* a);
 
 // ---- extension points ----
