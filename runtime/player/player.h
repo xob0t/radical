@@ -198,8 +198,9 @@ std::vector<Camera*> cameras();
 // GameObject.activeInHierarchy.
 bool active_in_hierarchy(const GameObject* go);
 
-// Unity's hierarchy messages (OnCanvasGroupChanged, ...): the parameterless message to every active and enabled script
-// on `root` and on its active descendants, parents first. Scripts destroyed or disabled by an earlier one are skipped.
+// Unity's hierarchy messages (OnCanvasGroupChanged, OnTransformParentChanged): the parameterless message to every
+// awakened script on `root` and on its active descendants, parents first, enabled or not (as SendMessage). Scripts
+// destroyed or deactivated by an earlier one are skipped.
 void send_hierarchy_message(GameObject* root, const char* message);
 
 // Copies the project settings of the open game data (assets/settings.h) into `state`.

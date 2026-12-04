@@ -1436,7 +1436,10 @@ void send_hierarchy_message(GameObject* root, const char* message) {
     } guard;
     for (int32_t id : ids) {
         MonoBehaviour* mb = live_mono_behaviour(id);
-        if (!mb || !mb->did_awake || !active_and_enabled(mb)) continue;
+        // Like SendMessage: disabled scripts get it too, scripts on inactive objects don't.
+        if (!mb || mb->destroying || !mb->did_awake || !mb->game_object || mb->game_object->destroying ||
+            !active_in_hierarchy(mb->game_object))
+            continue;
         Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
         if (!klass) continue;
         auto key = std::make_pair(klass, std::string(message));
@@ -1893,6 +1896,8 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
     }
     t->set_parent(new_parent, world_position_stays);
     dispatch_hierarchy_activity_change(tree_ids, mb_was_active);
+    // uGUI's Selectable recomputes its CanvasGroups here, Graphic and LayoutGroup re-dirty themselves.
+    if (GameObject* moved = live_game_object(go->instance_id)) send_hierarchy_message(moved, "OnTransformParentChanged");
 }
 
 void set_behaviour_enabled(Behaviour* b, bool enabled) {

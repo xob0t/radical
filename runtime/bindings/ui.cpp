@@ -273,12 +273,16 @@ RADICAL_ICALL("UnityEngine.Canvas::UpdateCanvasRectTransform_Injected(System.Int
 namespace {
 // A property that changes tells the group's hierarchy (OnCanvasGroupChanged), as Unity's CanvasGroup does: Selectables
 // recompute whether their groups allow interaction.
+void notify_group_changed(CanvasGroup* cg) {
+    if (cg->enabled && cg->game_object && !cg->persistent_asset)
+        player::send_hierarchy_message(cg->game_object, "OnCanvasGroupChanged");
+}
+
 template <class T>
 void set_group_value(CanvasGroup* cg, T& field, T v) {
     if (field == v) return;
     field = v;
-    if (cg->enabled && cg->game_object && !cg->persistent_asset)
-        player::send_hierarchy_message(cg->game_object, "OnCanvasGroupChanged");
+    notify_group_changed(cg);
 }
 }  // namespace
 
@@ -290,7 +294,12 @@ RADICAL_ICALL("UnityEngine.CanvasGroup::get_alpha_Injected(System.IntPtr)", floa
 
 RADICAL_ICALL("UnityEngine.CanvasGroup::set_alpha_Injected(System.IntPtr,System.Single)", void, canvas_group_set_alpha,
               (intptr_t self, float v)) {
-    if (auto* cg = object_cast<CanvasGroup>(self)) set_group_value(cg, cg->alpha, v);
+    // Unity compares the raw value with the stored one, then stores it clamped to [0, 1] and notifies: a tween that
+    // overshoots to 1.1 every frame notifies every frame.
+    auto* cg = object_cast<CanvasGroup>(self);
+    if (!cg || cg->alpha == v) return;
+    cg->alpha = std::clamp(v, 0.0f, 1.0f);
+    notify_group_changed(cg);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasGroup::get_interactable_Injected(System.IntPtr)", bool, canvas_group_get_interactable,
