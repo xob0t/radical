@@ -374,14 +374,19 @@ class Paths:
             else:
                 # The nearest checkout that is the pinned base + patch (vita.dn2cpp_source); else the nearest one, which
                 # the stages that use it refuse with what to do. A T3 worktree's own work/dn2cpp is often unpatched.
+                # With RADICAL_DN2CPP_UNPINNED=1 (working on the patch) it's the nearest checkout, edits and all.
                 import vita
+                unpinned = os.environ.get("RADICAL_DN2CPP_UNPINNED") == "1"
                 found = None
                 fallback = None
                 for base in (REPO, *REPO.parents):
                     for cand in (base / "work" / "dn2cpp", base / "projects" / "radical" / "work" / "dn2cpp"):
                         if (cand / "runtime" / "core" / "dn2cpp.h").is_file():
+                            if unpinned:
+                                found = cand.resolve()
+                                break
                             try:
-                                if vita.dn2cpp_source(cand)["pinned"]:
+                                if vita.dn2cpp_source(cand, allow_unpinned=False)["pinned"]:
                                     found = cand.resolve()
                                     break
                             except vita.Failed:
@@ -1401,7 +1406,7 @@ def dn2cpp_transpile(p, a):
         sys.exit("il2cpp (dn2cpp): no .NET 11 dotnet executable (set --dotnet or RADICAL_DOTNET)")
     import vita
     try:
-        vita.dn2cpp_source(p.dn2cpp)  # the pinned base + patch, or RADICAL_DN2CPP_UNPINNED=1
+        p.dn2cpp_source = vita.dn2cpp_source(p.dn2cpp)  # the pinned base + patch, or RADICAL_DN2CPP_UNPINNED=1
     except vita.Failed as e:
         sys.exit(f"il2cpp (dn2cpp): {e}")
     out = inside_work(p.il2cpp_out)
@@ -1485,6 +1490,8 @@ def dn2cpp_convert_vita(p, a, after):
         extra["dn2cpp_trim_reflection"] = True
     if getattr(a, "dn2cpp_no_root_all", False):
         extra["dn2cpp_no_root_all"] = True
+    if getattr(p, "dn2cpp_source", None):
+        extra["dn2cpp_source"] = p.dn2cpp_source  # readable: {"pinned": false} marks a RADICAL_DN2CPP_UNPINNED build
     write_record(p, a, "il2cpp", after, cpp, extra=extra or None)
 
 
@@ -1614,6 +1621,8 @@ def dn2cpp_build_pc(p, a, after):
         extra["dn2cpp_trim_reflection"] = True
     if getattr(a, "dn2cpp_no_root_all", False):
         extra["dn2cpp_no_root_all"] = True
+    if getattr(p, "dn2cpp_source", None):
+        extra["dn2cpp_source"] = p.dn2cpp_source  # readable: {"pinned": false} marks a RADICAL_DN2CPP_UNPINNED build
     write_record(p, a, "il2cpp", after, DN2CPP_PC_OUTPUTS, extra=extra or None)
     log(f"  built {dll_out} ({dll_out.stat().st_size / 2**20:.1f} MiB, dn2cpp x64)")
 

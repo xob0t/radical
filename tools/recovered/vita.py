@@ -578,12 +578,14 @@ def _git_tree(git, index_dir, name, fill):
     return g("write-tree")
 
 
-def dn2cpp_source(dn2cpp_root, base=DN2CPP_BASE, patch=DN2CPP_PATCH):
+def dn2cpp_source(dn2cpp_root, base=DN2CPP_BASE, patch=DN2CPP_PATCH, allow_unpinned=None):
     """What the dn2cpp checkout is, checked: {"base", "patch", "tree", "pinned"}. A pinned checkout is commit `base`
     with exactly `patch` applied to its working tree (tracked and untracked files that git doesn't ignore), nothing
     more and nothing less; anything else is refused, unless RADICAL_DN2CPP_UNPINNED=1 (working on the patch itself),
     which is recorded. An unpatched checkout, or one with an older patch, would otherwise build: on ARMv7 it fails to
-    compile (no __int128) or builds an older runtime under a fingerprint nobody can reproduce."""
+    compile (no __int128) or builds an older runtime under a fingerprint nobody can reproduce. allow_unpinned=False
+    (a probe) refuses without honouring or logging RADICAL_DN2CPP_UNPINNED."""
+    unpinned = os.environ.get("RADICAL_DN2CPP_UNPINNED") == "1" if allow_unpinned is None else allow_unpinned
     if not dn2cpp_root:
         raise Failed("no dn2cpp checkout (--dn2cpp or work/dn2cpp)")
     root = Path(dn2cpp_root).resolve()
@@ -600,7 +602,7 @@ def dn2cpp_source(dn2cpp_root, base=DN2CPP_BASE, patch=DN2CPP_PATCH):
         top = None
     if top != root:
         # Not a checkout of its own: git -C would otherwise answer for the repository around it (Radical's own).
-        if os.environ.get("RADICAL_DN2CPP_UNPINNED") == "1":
+        if unpinned:
             log(f"dn2cpp: RADICAL_DN2CPP_UNPINNED=1: building {root} as it is (not a git checkout)")
             return {"base": None, "patch": patch_sha, "tree": None, "pinned": False}
         raise Failed(f"dn2cpp {root} isn't a git checkout (clone takuma-komatsu/dn2cpp there; docs/aot-runtime.md)")
@@ -634,11 +636,12 @@ def dn2cpp_source(dn2cpp_root, base=DN2CPP_BASE, patch=DN2CPP_PATCH):
             changed = git("diff", "--name-only", expected, actual).splitlines()
             shown = ", ".join(changed[:8]) + (f" and {len(changed) - 8} more" if len(changed) > 8 else "")
             detail = f"{len(changed)} file(s) differ from {base[:12]} + the patch: {shown}"
-    if os.environ.get("RADICAL_DN2CPP_UNPINNED") == "1":
+    if unpinned:
         log(f"dn2cpp: RADICAL_DN2CPP_UNPINNED=1: building {root} as it is ({detail})")
         return {"base": head, "patch": patch_sha, "tree": actual, "pinned": False}
     raise Failed(f"dn2cpp checkout {root} isn't {base[:12]} with {patch.name} applied: {detail}. Make it so: "
-                 f"git -C {root} checkout {base[:12]} && git -C {root} reset --hard && git -C {root} apply {patch} "
+                 f"git -C {root} reset --hard && git -C {root} checkout {base[:12]} && git -C {root} clean -fd && "
+                 f"git -C {root} apply {patch} "
                  f"(or set RADICAL_DN2CPP_UNPINNED=1 to build it as it is, recorded as unpinned)")
 
 
