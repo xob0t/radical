@@ -61,6 +61,10 @@ IMAGE = "vitasdk/vitasdk"
 AOT_BACKENDS = ("il2cpp", "dn2cpp")
 UNITY_PARTS = ("libil2cpp", "external/bdwgc", "external/baselib", "external/xxHash", "external/zlib", "external/google")
 DN2CPP_PARTS = ("runtime/core", "third_party/bdwgc-upstream")
+# The dn2cpp a build may use: takuma-komatsu/dn2cpp at this commit with Radical's patch applied (docs/aot-runtime.md,
+# "Setup"). dn2cpp_source refuses any other checkout.
+DN2CPP_BASE = "3b0e3120ad13f2494f74ad3c3caa4a84843e0312"
+DN2CPP_PATCH = REPO / "tools" / "dn2cpp-radical" / "dn2cpp-radical.patch"
 PACKAGE_PARTS = ("cpp", "il2cpp_data", "radical-game.txt")
 DN2CPP_PACKAGE_PARTS = ("cpp", "radical-game.txt")
 # Optional package parts: the game's Cg programs (cg/cg-programs.txt and its files; docs/vita-shaders.md), sent and
@@ -547,9 +551,112 @@ def dn2cpp_files(dn2cpp_root):
     return files_of(root, DN2CPP_PARTS)
 
 
+class _Git:
+    """git in one checkout, with an index of its own when asked (the checkout's own index is never written)."""
+
+    def __init__(self, root, index=None):
+        self.root, self.index = str(root), index
+
+    def __call__(self, *args, stdin=None):
+        env = dict(os.environ)
+        if self.index is not None:
+            env["GIT_INDEX_FILE"] = self.index
+        try:
+            r = subprocess.run(["git", "-C", self.root, *args], input=stdin, capture_output=True, env=env, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Failed(f"git {args[0]} in {self.root}: {e}")
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "replace").strip()
+            raise Failed(f"git {' '.join(args[:2])} in {self.root} failed (exit {r.returncode}): {err}")
+        return r.stdout.decode("utf-8", "replace").strip()
+
+
+def _git_tree(git, index_dir, name, fill):
+    """The tree id an index of its own holds after fill(git_with_that_index)."""
+    g = _Git(git.root, str(Path(index_dir) / name))
+    fill(g)
+    return g("write-tree")
+
+
+def dn2cpp_source(dn2cpp_root, base=DN2CPP_BASE, patch=DN2CPP_PATCH):
+    """What the dn2cpp checkout is, checked: {"base", "patch", "tree", "pinned"}. A pinned checkout is commit `base`
+    with exactly `patch` applied to its working tree (tracked and untracked files that git doesn't ignore), nothing
+    more and nothing less; anything else is refused, unless RADICAL_DN2CPP_UNPINNED=1 (working on the patch itself),
+    which is recorded. An unpatched checkout, or one with an older patch, would otherwise build: on ARMv7 it fails to
+    compile (no __int128) or builds an older runtime under a fingerprint nobody can reproduce."""
+    if not dn2cpp_root:
+        raise Failed("no dn2cpp checkout (--dn2cpp or work/dn2cpp)")
+    root = Path(dn2cpp_root).resolve()
+    patch = Path(patch)
+    try:
+        patch_bytes = patch.read_bytes()
+    except OSError as e:
+        raise Failed(f"can't read the dn2cpp patch {patch}: {e}")
+    patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+    git = _Git(root)
+    try:
+        top = Path(git("rev-parse", "--show-toplevel")).resolve()
+    except Failed:
+        top = None
+    if top != root:
+        # Not a checkout of its own: git -C would otherwise answer for the repository around it (Radical's own).
+        if os.environ.get("RADICAL_DN2CPP_UNPINNED") == "1":
+            log(f"dn2cpp: RADICAL_DN2CPP_UNPINNED=1: building {root} as it is (not a git checkout)")
+            return {"base": None, "patch": patch_sha, "tree": None, "pinned": False}
+        raise Failed(f"dn2cpp {root} isn't a git checkout (clone takuma-komatsu/dn2cpp there; docs/aot-runtime.md)")
+    head = git("rev-parse", "--verify", "HEAD^{commit}")
+    real_index = Path(git("rev-parse", "--path-format=absolute", "--git-path", "index"))
+    with tempfile.TemporaryDirectory(prefix="radical-dn2cpp-") as tmp:
+        def actual_fill(g):
+            # A copy of the checkout's index keeps git's stat cache, so only changed files are hashed again.
+            if real_index.is_file():
+                Path(g.index).write_bytes(real_index.read_bytes())
+            else:
+                g("read-tree", "HEAD")
+            g("add", "-A", ".")
+
+        def expected_fill(g):
+            g("read-tree", base)
+            g("apply", "--cached", "--whitespace=nowarn", "-", stdin=patch_bytes)
+
+        actual = _git_tree(git, tmp, "actual", actual_fill)
+        try:
+            expected = _git_tree(git, tmp, "expected", expected_fill)
+        except Failed as e:
+            expected, why = None, str(e)
+        if expected is not None and actual == expected and head.startswith(base):
+            return {"base": head, "patch": patch_sha, "tree": actual, "pinned": True}
+        if expected is None:
+            detail = f"the patch doesn't apply to {base} ({why})"
+        elif not head.startswith(base):
+            detail = f"HEAD is {head[:12]}, not {base[:12]}"
+        else:
+            changed = git("diff", "--name-only", expected, actual).splitlines()
+            shown = ", ".join(changed[:8]) + (f" and {len(changed) - 8} more" if len(changed) > 8 else "")
+            detail = f"{len(changed)} file(s) differ from {base[:12]} + the patch: {shown}"
+    if os.environ.get("RADICAL_DN2CPP_UNPINNED") == "1":
+        log(f"dn2cpp: RADICAL_DN2CPP_UNPINNED=1: building {root} as it is ({detail})")
+        return {"base": head, "patch": patch_sha, "tree": actual, "pinned": False}
+    raise Failed(f"dn2cpp checkout {root} isn't {base[:12]} with {patch.name} applied: {detail}. Make it so: "
+                 f"git -C {root} checkout {base[:12]} && git -C {root} reset --hard && git -C {root} apply {patch} "
+                 f"(or set RADICAL_DN2CPP_UNPINNED=1 to build it as it is, recorded as unpinned)")
+
+
+def dn2cpp_fingerprint(source, content):
+    """The dn2cpp a Vita build used: its source (base commit, patch, pinned or not) and the content_digest of the
+    runtime files sent to the build host. The vpk stage records it as toolchain.dn2cpp."""
+    h = hashlib.sha256()
+    for k, v in (("format", "dn2cpp-source-1"), ("base", source["base"]), ("patch", source["patch"]),
+                 ("tree", source["tree"]), ("pinned", "1" if source["pinned"] else "0"), ("files", content)):
+        h.update(f"{k}\0{v}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 def dn2cpp_digest(dn2cpp_root):
-    """content_digest of dn2cpp_files: it names the read-only copy on the build host, and the vpk stage records it."""
-    return content_digest(dn2cpp_files(dn2cpp_root))
+    """dn2cpp_fingerprint of the checkout: dn2cpp_source (refusing a checkout that isn't the pinned base + patch) and
+    the content_digest of dn2cpp_files, which names the read-only copy on the build host."""
+    source = dn2cpp_source(dn2cpp_root)
+    return dn2cpp_fingerprint(source, content_digest(dn2cpp_files(dn2cpp_root)))
 
 
 def retime_script():
@@ -926,7 +1033,7 @@ def _clear_fail_logs(raw_fail_dir, out, package):
 def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
           fail_out=None, backend="il2cpp", dn2cpp=None):
     """Builds the package into <out>/radical_vita_game.vpk. Returns what it was built from: radical_sources,
-    libil2cpp (for il2cpp) or dn2cpp (for dn2cpp), backend, package (content digest), package_record (provenance.json
+    libil2cpp (for il2cpp) or dn2cpp and dn2cpp_source (for dn2cpp: dn2cpp_fingerprint and what it was made of), backend, package (content digest), package_record (provenance.json
     SHA-256), title_id, heap_mb, opt and gc_time_slice_ms. Raises Failed."""
     if backend not in AOT_BACKENDS:
         raise Failed(f"unsupported AOT backend {backend!r} (expected one of {', '.join(AOT_BACKENDS)})")
@@ -950,6 +1057,7 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
     title_id(package)
     package_files(package, backend=backend)
     if backend == "dn2cpp":
+        dn2cpp_source(dn2cpp)
         dn2cpp_files(dn2cpp)
     else:
         unity_files(unity)
@@ -981,8 +1089,11 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
             u_digest = None
             d_digest = None
             if backend == "dn2cpp":
+                # Checked again in the lock: the tree sent is the pinned dn2cpp, and the record names its source.
+                dn_source = dn2cpp_source(dn2cpp)
                 dn_list = dn2cpp_files(dn2cpp)
-                _, d_digest, dn_remote = publish_dn2cpp(host, dn_list)
+                _, d_content, dn_remote = publish_dn2cpp(host, dn_list)
+                d_digest = dn2cpp_fingerprint(dn_source, d_content)
             else:
                 unity_list = unity_files(unity)
                 _, u_digest, unity_remote = publish_unity(host, unity_list)
@@ -1240,6 +1351,7 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
                "package_record": pkg_rec_digest, "title_id": tid, **eff}
         if backend == "dn2cpp":
             res["dn2cpp"] = d_digest
+            res["dn2cpp_source"] = {**dn_source, "files": d_content}
         else:
             res["libil2cpp"] = u_digest
         return res

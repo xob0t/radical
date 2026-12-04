@@ -23,6 +23,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -2560,6 +2561,96 @@ class VitaDn2Cpp(unittest.TestCase):
             vita.package_files(bad_pkg, backend="dn2cpp")
         self.assertIn("il2cpp_data", str(ctx.exception))
 
+    def _git(self, root, *args):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    def _make_pinned_repo(self):
+        """A git checkout standing in for dn2cpp: (root, base commit, patch file). The patch edits one file and adds
+        another, as Radical's does."""
+        root = self._make_dn2cpp_root()
+
+        def writable(func, path, _exc):  # git writes its objects read-only, which Windows won't delete
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+        self.addCleanup(shutil.rmtree, root, onexc=writable)
+        self._git(root, "init", "-q")
+        self._git(root, "config", "core.autocrlf", "false")
+        (root / ".gitignore").write_text("bin/\n", encoding="utf-8")
+        self._git(root, "add", "-A")
+        self._git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+        base = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True).stdout.strip()
+        (root / "runtime" / "core" / "dn2cpp.h").write_text("// runtime, patched\n", encoding="utf-8")
+        (root / "runtime" / "core" / "added.cpp").write_text("// added by the patch\n", encoding="utf-8")
+        self._git(root, "add", "-N", "runtime/core/added.cpp")
+        patch = self.d / "radical.patch"
+        patch.write_bytes(subprocess.run(["git", "-C", str(root), "diff"], check=True, capture_output=True).stdout)
+        self._git(root, "reset", "-q")
+        return root, base, patch
+
+    def test_dn2cpp_source_pins_base_and_patch(self):
+        root, base, patch = self._make_pinned_repo()
+        src = vita.dn2cpp_source(root, base=base, patch=patch)
+        self.assertTrue(src["pinned"])
+        self.assertEqual(src["base"], base)
+        self.assertEqual(src["patch"], vita.sha256(patch))
+        # Ignored build output doesn't count.
+        (root / "bin").mkdir()
+        (root / "bin" / "x.o").write_bytes(b"obj")
+        self.assertEqual(vita.dn2cpp_source(root, base=base, patch=patch), src)
+        # The checkout's own index is left alone: the untracked file the patch adds stays untracked.
+        st = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], check=True, capture_output=True,
+                            text=True).stdout
+        self.assertIn("?? runtime/core/added.cpp", st)
+
+    def test_dn2cpp_source_refuses_other_checkouts(self):
+        root, base, patch = self._make_pinned_repo()
+        env = {k: v for k, v in os.environ.items() if k != "RADICAL_DN2CPP_UNPINNED"}
+        # An edit the patch doesn't have (the checkout starts pinned).
+        h = root / "runtime" / "core" / "dn2cpp.h"
+        h.write_text("// runtime, patched, and edited\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(vita.Failed) as ctx:
+                vita.dn2cpp_source(root, base=base, patch=patch)
+            self.assertIn("runtime/core/dn2cpp.h", str(ctx.exception))
+            self.assertIn("RADICAL_DN2CPP_UNPINNED", str(ctx.exception))
+            # Unpatched: the base alone (what a fresh worktree's work/dn2cpp is).
+            self._git(root, "checkout", "-q", "--", ".")
+            (root / "runtime" / "core" / "added.cpp").unlink()
+            with self.assertRaises(vita.Failed) as ctx:
+                vita.dn2cpp_source(root, base=base, patch=patch)
+            self.assertIn("2 file(s) differ", str(ctx.exception))
+            # Another patch.
+            other = self.d / "other.patch"
+            other.write_bytes(patch.read_bytes().replace(b"patched", b"repatched"))
+            subprocess.run(["git", "-C", str(root), "apply", str(patch)], check=True)
+            with self.assertRaises(vita.Failed):
+                vita.dn2cpp_source(root, base=base, patch=other)
+            # Another base commit.
+            with self.assertRaises(vita.Failed) as ctx:
+                vita.dn2cpp_source(root, base="0" * 40, patch=patch)
+        # Unpinned on request, and recorded as such.
+        h.write_text("// work in progress on the patch\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {**env, "RADICAL_DN2CPP_UNPINNED": "1"}, clear=True):
+            src = vita.dn2cpp_source(root, base=base, patch=patch)
+        self.assertFalse(src["pinned"])
+
+    def test_vita_build_dn2cpp_refuses_unpinned_checkout_before_the_lock(self):
+        dn = self._make_dn2cpp_root()  # not a git checkout at all
+        pkg = self._make_dn2cpp_package()
+        locks = []
+
+        @contextlib.contextmanager
+        def fake_lock(host, name, wait=vita.LOCK_WAIT):
+            locks.append(name)
+            yield None
+
+        env = {k: v for k, v in os.environ.items() if k != "RADICAL_DN2CPP_UNPINNED"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(vita, "remote_lock", fake_lock):
+            with self.assertRaises(vita.Failed):
+                vita.build(pkg, None, self.d / "out", backend="dn2cpp", dn2cpp=dn)
+        self.assertEqual(locks, [])
+
     def test_vita_build_dn2cpp_passes_backend_and_skips_unity(self):
         dn = self._make_dn2cpp_root()
         pkg = self._make_dn2cpp_package()
@@ -2583,11 +2674,13 @@ class VitaDn2Cpp(unittest.TestCase):
             shutil.copy2(pkg / "radical-game.txt", dst)
             return subprocess.CompletedProcess(["scp"], 0, b"", b"")
 
+        source = {"base": "b" * 40, "patch": "c" * 64, "tree": "d" * 40, "pinned": True}
         with mock.patch.object(vita, "remote_lock", fake_lock), \
              mock.patch.object(vita, "ssh", lambda *a, **kw: ""), \
              mock.patch.object(vita, "ssh_run", fake_ssh_run), \
              mock.patch.object(vita, "scp", fake_scp), \
              mock.patch.object(vita, "verify_remote_lock", lambda *a, **kw: None), \
+             mock.patch.object(vita, "dn2cpp_source", lambda root: dict(source)), \
              mock.patch.object(vita, "publish_dn2cpp", lambda h, fl: (False, "e" * 64, "/opt/vita3k/radical/dn2cpp-v2-eeeeeeeeeeeeeeee")), \
              mock.patch.object(vita, "send", lambda *a, **kw: (False, "f" * 64)), \
              mock.patch.object(vita, "source_files", lambda: [(pkg / "radical-game.txt", "CMakeLists.txt")]):
@@ -2595,7 +2688,10 @@ class VitaDn2Cpp(unittest.TestCase):
 
         self.assertEqual(seen["locks"], ["game-DEMO00001-dn2cpp"])
         self.assertEqual(used["backend"], "dn2cpp")
-        self.assertEqual(used["dn2cpp"], "e" * 64)
+        # The record names the pinned source and the files the build host had, not the files alone.
+        self.assertEqual(used["dn2cpp"], vita.dn2cpp_fingerprint(source, "e" * 64))
+        self.assertNotEqual(used["dn2cpp"], vita.dn2cpp_fingerprint({**source, "pinned": False}, "e" * 64))
+        self.assertEqual(used["dn2cpp_source"], {**source, "files": "e" * 64})
         self.assertNotIn("libil2cpp", used)
         self.assertEqual(len(seen["docker"]), 1)
         cmd = seen["docker"][0]
@@ -2631,7 +2727,17 @@ class VitaDn2Cpp(unittest.TestCase):
         corelib.write_bytes(b"CORELIB_V1")
 
         fake_p = type("P", (), {"dn2cpp": dn, "dn2cpp_project": proj, "dotnet": dotnet_exe})()
+        source = {"base": "b" * 40, "patch": "c" * 64, "tree": "d" * 40, "pinned": True}
+        pin = mock.patch.object(vita, "dn2cpp_source", lambda root: dict(source))
+        pin.start()
+        self.addCleanup(pin.stop)
         d1 = build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"]
+
+        # Another dn2cpp source (another patch, or an unpinned checkout) invalidates the transpiler digest.
+        source["patch"] = "e" * 64
+        self.assertNotEqual(build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"], d1)
+        source["patch"] = "c" * 64
+        self.assertEqual(build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"], d1)
 
         # Changing Dn2Cpp.Runtime invalidates the transpiler digest.
         rt_cs.write_text("// rt v2\n", encoding="utf-8")

@@ -372,15 +372,20 @@ class Paths:
             if given:
                 self._tools["dn2cpp"] = Path(given).resolve()
             else:
+                # The nearest checkout that is the pinned base + patch (vita.dn2cpp_source); else the nearest one, which
+                # the stages that use it refuse with what to do. A T3 worktree's own work/dn2cpp is often unpatched.
+                import vita
                 found = None
                 fallback = None
                 for base in (REPO, *REPO.parents):
                     for cand in (base / "work" / "dn2cpp", base / "projects" / "radical" / "work" / "dn2cpp"):
                         if (cand / "runtime" / "core" / "dn2cpp.h").is_file():
-                            emitter = cand / "src" / "Dn2Cpp.Transpiler" / "CppEmitter.cs"
-                            if emitter.is_file() and "HasEmittedLayout" in emitter.read_text(encoding="utf-8", errors="ignore"):
-                                found = cand.resolve()
-                                break
+                            try:
+                                if vita.dn2cpp_source(cand)["pinned"]:
+                                    found = cand.resolve()
+                                    break
+                            except vita.Failed:
+                                pass
                             if fallback is None:
                                 fallback = cand.resolve()
                     if found:
@@ -679,8 +684,14 @@ def toolchain(p, keys):
         elif k == "dn2cpp_transpiler":
             if not p.dn2cpp:
                 raise Refused("no dn2cpp checkout (--dn2cpp or work/dn2cpp)")
+            import vita
+            try:
+                dn_source = vita.dn2cpp_source(p.dn2cpp)
+            except vita.Failed as e:
+                raise Refused(str(e))
             fw_dir = dotnet_framework_dir(p.dotnet, target_major=_dn2cpp_target_major(p.dn2cpp_project))
             h = hashlib.sha256()
+            h.update(f"dn2cpp_source\0{json.dumps(dn_source, sort_keys=True)}\n".encode("utf-8"))
             for label, folder, pat in (
                 ("radical_backend_cs", p.dn2cpp_project.parent, "*.cs"),
                 ("radical_backend_proj", p.dn2cpp_project.parent, "*.csproj"),
@@ -1388,6 +1399,11 @@ def dn2cpp_transpile(p, a):
         sys.exit("il2cpp (dn2cpp): no dn2cpp checkout (set --dn2cpp or RADICAL_DN2CPP_ROOT, or clone to work/dn2cpp)")
     if not p.dotnet:
         sys.exit("il2cpp (dn2cpp): no .NET 11 dotnet executable (set --dotnet or RADICAL_DOTNET)")
+    import vita
+    try:
+        vita.dn2cpp_source(p.dn2cpp)  # the pinned base + patch, or RADICAL_DN2CPP_UNPINNED=1
+    except vita.Failed as e:
+        sys.exit(f"il2cpp (dn2cpp): {e}")
     out = inside_work(p.il2cpp_out)
     out.mkdir(parents=True, exist_ok=True)
     if (out / "cpp").exists():
@@ -2025,6 +2041,8 @@ def stage_vpk(p, a):
     vita_build = {"host": a.vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
                   "gc_time_slice_ms": used["gc_time_slice_ms"],
                   "package": used["package"], "title_id": used["title_id"]}
+    if p.dn2cpp_backend:
+        vita_build["dn2cpp_source"] = used["dn2cpp_source"]
     if vita_livearea:
         try:
             vita_build["livearea"] = livearea_mod.pack_vpk_livearea(
