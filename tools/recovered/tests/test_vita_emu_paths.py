@@ -1,0 +1,96 @@
+"""vita_emu.sh refuses data and schemas folders outside ux0:radical-data before it reaches green: radical-game.txt's
+data, and RADICAL_DATA and RADICAL_SCHEMAS given with --env (which win over it in the guest). Only refusals are run:
+a path that passes would go on to ssh, so none is given here. ssh is also put out of reach: PATH starts with a folder
+whose ssh fails the test.
+
+    python -I -m unittest discover -s tools/recovered/tests -v
+"""
+
+import os
+import shutil
+import struct
+import subprocess
+import unittest
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOOLS = HERE.parent
+ROOT = TOOLS.parent.parent
+WORK = ROOT / "work" / "tests" / "recovered" / "vita_emu_paths"
+
+
+def param_sfo(title_id):
+    """A param.sfo with one TITLE_ID entry (utf8, fmt 0x0204), as vita_emu.sh reads it."""
+    key = b"TITLE_ID\0"
+    value = title_id.encode("ascii") + b"\0"
+    keys_off = 20 + 16
+    data_off = keys_off + ((len(key) + 3) & ~3)
+    head = b"\0PSF" + struct.pack("<IIII", 0x101, keys_off, data_off, 1)
+    entry = struct.pack("<HHIII", 0, 0x0204, len(value), 16, 0)
+    return head + entry + key.ljust(data_off - keys_off, b"\0") + value.ljust(16, b"\0")
+
+
+def find_bash():
+    if os.name != "nt":
+        return shutil.which("bash")
+    for p in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
+        if Path(p).is_file():
+            return p
+    return shutil.which("bash")
+
+
+@unittest.skipIf(find_bash() is None, "no bash")
+class VitaEmuPaths(unittest.TestCase):
+    def setUp(self):
+        shutil.rmtree(WORK, ignore_errors=True)
+        WORK.mkdir(parents=True)
+        self.fake_bin = WORK / "bin"
+        self.fake_bin.mkdir()
+        trap = self.fake_bin / "ssh"
+        trap.write_text("#!/bin/sh\necho 'ssh reached' >&2\nexit 99\n", newline="\n")
+        trap.chmod(0o755)
+
+    def vpk(self, data):
+        p = WORK / "game.vpk"
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("sce_sys/param.sfo", param_sfo("RADI00001"))
+            z.writestr("radical-game.txt", f"title_id RADI00001\ndata {data}\n")
+        return p
+
+    def run_emu(self, data, *envs):
+        args = [str(TOOLS / "vita_emu.sh"), "--inner", "--vpk", str(self.vpk(data)), "--out", str(WORK / "out")]
+        for e in envs:
+            args += ["--env", e]
+        bin_dir = self.fake_bin.as_posix()
+        if os.name == "nt":  # Git Bash's form of the folder
+            drive, rest = bin_dir.split(":", 1)
+            bin_dir = f"/{drive.lower()}{rest}"
+        # The trap goes first on the script's PATH, set inside bash (Git Bash rebuilds PATH from Windows' own).
+        r = subprocess.run([find_bash(), "-c", f'PATH="{bin_dir}:$PATH"; exec bash "$@"', "_", *args],
+                           capture_output=True, text=True, check=False, timeout=120)
+        self.assertNotIn("ssh reached", r.stderr)
+        return r
+
+    def test_data_outside_the_staging_root(self):
+        for bad in ("ux0:radical-data/../app/X", "ux0:data/game/Data", "ux0:radical-data/a/./b", "ux0:radical-data//a"):
+            r = self.run_emu(bad)
+            self.assertEqual(r.returncode, 1, (bad, r.stderr))
+            self.assertIn("is not a folder inside ux0:radical-data", r.stderr)
+
+    def test_radical_data_outside_the_staging_root(self):
+        for bad in ("ux0:radical-data/../app", "uma0:radical-data/game/Data", "ux0:radical-data/game/..",
+                    "ux0:radical-data/"):
+            r = self.run_emu("ux0:radical-data/game/Data", f"RADICAL_DATA={bad}")
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertIn("--env RADICAL_DATA", r.stderr)
+
+    def test_radical_schemas_outside_the_staging_root(self):
+        r = self.run_emu("ux0:radical-data/game/Data", "RADICAL_DATA=ux0:radical-data/game/Data.v-1",
+                         "RADICAL_SCHEMAS=ux0:radical-data/../typetrees")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("--env RADICAL_SCHEMAS", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

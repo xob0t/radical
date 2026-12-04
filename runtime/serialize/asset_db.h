@@ -88,6 +88,9 @@ public:
     bool read_stream(const unity::StreamRef& s, std::vector<uint8_t>& out);
     // Reads bytes inside a serialized file (e.g. Texture2D image data).
     bool read_blob(SerializedFile* f, const BlobRef& b, std::vector<uint8_t>& out);
+    // The same from `skip` bytes in: the rest only (false if skip is past the end).
+    bool read_stream(const unity::StreamRef& s, uint64_t skip, std::vector<uint8_t>& out);
+    bool read_blob(SerializedFile* f, const BlobRef& b, uint64_t skip, std::vector<uint8_t>& out);
 
     // The ResourceManager from globalgamemanagers.
     const unity::ResourceManager* resource_manager();

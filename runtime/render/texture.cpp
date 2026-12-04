@@ -210,26 +210,49 @@ void Texture2D::load_source() {
     serialize::AssetDatabase& db = assets::db();
     const serialize::unity::Texture2D* t = db.get<serialize::unity::Texture2D>(source);
     if (!t) return;
+    // A non-readable texture over the device's size limit is read from the first of its mips that fits: the larger
+    // ones are never uploaded, and nothing on the CPU reads them. A readable one keeps its whole chain (GetPixels).
+    const int mips = std::max(1, t->mip_count);
+    int skip = 0;
+    uint64_t skip_bytes = 0;
+    if (gfx::Device* dev = device(); dev && !readable) {
+        skip = std::min(fmt::fit_level(t->width, t->height, dev->max_texture_side()), mips - 1);
+        skip_bytes = skip ? fmt::mip_offset(t->texture_format, t->width, t->height, skip) : 0;
+        if (!skip_bytes) skip = 0;  // a chain that can't be entered part way (crunched) is read whole
+    }
     std::vector<uint8_t> raw;
     bool ok = false;
-    if (!t->stream_data.empty()) ok = db.read_stream(t->stream_data, raw);
-    else if (t->image_data.size) ok = db.read_blob(source.file, t->image_data, raw);
+    if (!t->stream_data.empty()) ok = db.read_stream(t->stream_data, skip_bytes, raw);
+    else if (t->image_data.size) ok = db.read_blob(source.file, t->image_data, skip_bytes, raw);
     if (!ok) {
         RWARN("texture", "%s: no pixel data", name.c_str());
         return;
     }
     gfx::Format f;
     std::vector<uint8_t> out;
-    if (!fmt::decode(t->texture_format, t->width, t->height, std::max(1, t->mip_count), raw.data(), raw.size(), f, out)) {
+    if (!fmt::decode(t->texture_format, std::max(1, t->width >> skip), std::max(1, t->height >> skip), mips - skip,
+                     std::move(raw), f, out)) {
         RWARN("texture", "%s: TextureFormat %d not decoded; drawn magenta", name.c_str(), t->texture_format);
         reinitialize(t->width, t->height, false, 0xffff00ffu);
         return;
     }
+    if (skip)
+        RLOG("texture", "%s: %dx%d is over the device's size limit; read from mip %d (%dx%d)", name.c_str(), t->width,
+             t->height, skip, std::max(1, t->width >> skip), std::max(1, t->height >> skip));
     pixels = std::move(out);
     pixel_format = f;
     pixels_have_mips = true;
-    pixels_level = 0;
+    pixels_level = skip;
     dirty = true;
+}
+
+void Texture2D::sampled_size(int& w, int& h) const {
+    // A texture pack's stand-in keeps the original's (texture_pack.h); anything else is uploaded from the first mip
+    // that fits the device (gpu()).
+    gfx::Device* dev = pack_source >= 0 ? nullptr : device();
+    const int level = dev ? fmt::fit_level(width, height, dev->max_texture_side()) : 0;
+    w = std::max(1, width >> level);
+    h = std::max(1, height >> level);
 }
 
 gfx::Texture* Texture2D::gpu() {
@@ -250,8 +273,7 @@ gfx::Texture* Texture2D::gpu() {
     // that aren't powers of two) is decoded to RGBA8 on the CPU, mip `level` only (the device draws mip 0 of these
     // anyway), downscaled on the way when the data has no mip that small.
     const int max_side = std::max(1, dev->max_texture_side());
-    int level = pixels_level;
-    while ((width >> level) > max_side || (height >> level) > max_side) level++;
+    const int level = std::max(pixels_level, fmt::fit_level(width, height, max_side));
     auto side = [](int s, int l) { return std::max(1, s >> l); };
     const uint8_t* src = pixels.data();  // mip `level` (or the first held one, when the data has no mip `level`)
     int src_level = pixels_level;

@@ -29,6 +29,13 @@ public:
     // The device texture to sample, made or updated on demand. Null if there is none.
     virtual gfx::Texture* gpu() = 0;
     gfx::Sampler sampler() const;
+    // The size shaders see (_TexelSize): the device texture's. width and height stay Unity's logical size, which
+    // Texture.width, sprite rects and UVs use; the two differ only for a Texture2D over the device's size limit,
+    // uploaded from a smaller mip (Texture2D::gpu()).
+    virtual void sampled_size(int& w, int& h) const {
+        w = width;
+        h = height;
+    }
 
 protected:
     Texture(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
@@ -47,7 +54,7 @@ public:
     gfx::Format pixel_format = gfx::Format::RGBA8;
     bool pixels_have_mips = false;  // loaded data: every mip; run-time pixels: mip 0 only
     // The mip `pixels` start at: 0, or for a non-readable texture over the device's size limit, the first mip that
-    // fits, decoded to RGBA8 on the CPU (gpu()).
+    // fits (load_source() reads from there; gpu() decodes a block format the device can't sample to RGBA8).
     int pixels_level = 0;
     bool dirty = true;
     // The frame (player::state.frame_count) in which the device texture last couldn't be made: it is
@@ -71,6 +78,7 @@ public:
     void set_loaded_image(int w, int h, std::vector<uint8_t> pixels);
     void apply(bool update_mips, bool make_non_readable);
     void load_source();
+    void sampled_size(int& w, int& h) const override;
 };
 
 class RenderTexture final : public Texture {

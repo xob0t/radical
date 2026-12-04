@@ -273,14 +273,12 @@ size_t src_mip_size(int32_t tf, int w, int h) {
 
 }  // namespace
 
-bool decode(int32_t tf, int width, int height, int mips, const uint8_t* data, size_t size, gfx::Format& out_format,
-            std::vector<uint8_t>& out) {
-    out.clear();
-    if (tf == 28 || tf == 29) {  // DXT1Crunched, DXT5Crunched
-        return crunch::decode(data, size, width, height, mips, out_format, out);
-    }
-    gfx::Format f;
-    bool expand = false;  // converted to RGBA8 pixel by pixel
+namespace {
+
+// The device format of a TextureFormat that decode() converts mip by mip, and whether each pixel is converted to
+// RGBA8 (`expand`) or the bytes are taken as they are. False for crunched and unknown formats.
+bool device_format(int32_t tf, gfx::Format& f, bool& expand) {
+    expand = false;
     switch (tf) {
         case tex::Alpha8: f = gfx::Format::A8; break;
         case tex::RGBA32: f = gfx::Format::RGBA8; break;
@@ -306,6 +304,58 @@ bool decode(int32_t tf, int width, int height, int mips, const uint8_t* data, si
         default:
             return false;
     }
+    return true;
+}
+
+}  // namespace
+
+int fit_level(int width, int height, int max_side) {
+    max_side = std::max(1, max_side);
+    int level = 0;
+    while ((width >> level) > max_side || (height >> level) > max_side) level++;
+    return level;
+}
+
+size_t mip_offset(int32_t tf, int width, int height, int first) {
+    gfx::Format f;
+    bool expand;
+    if (!device_format(tf, f, expand)) return 0;
+    size_t pos = 0;
+    for (int m = 0; m < first; m++) pos += src_mip_size(tf, std::max(1, width >> m), std::max(1, height >> m));
+    return pos;
+}
+
+bool decode(int32_t tf, int width, int height, int mips, std::vector<uint8_t>&& data, gfx::Format& out_format,
+            std::vector<uint8_t>& out) {
+    gfx::Format f;
+    bool expand;
+    if (!device_format(tf, f, expand) || expand) {
+        const std::vector<uint8_t> in = std::move(data);
+        return decode(tf, width, height, mips, in.data(), in.size(), out_format, out);
+    }
+    // Taken as stored: the whole mips the data holds, without a copy.
+    size_t pos = 0;
+    for (int m = 0; m < mips; m++) {
+        size_t n = src_mip_size(tf, std::max(1, width >> m), std::max(1, height >> m));
+        if (pos + n > data.size()) break;
+        pos += n;
+    }
+    out_format = f;
+    data.resize(pos);
+    out = std::move(data);
+    data.clear();
+    return !out.empty();
+}
+
+bool decode(int32_t tf, int width, int height, int mips, const uint8_t* data, size_t size, gfx::Format& out_format,
+            std::vector<uint8_t>& out) {
+    out.clear();
+    if (tf == 28 || tf == 29) {  // DXT1Crunched, DXT5Crunched
+        return crunch::decode(data, size, width, height, mips, out_format, out);
+    }
+    gfx::Format f;
+    bool expand = false;  // converted to RGBA8 pixel by pixel
+    if (!device_format(tf, f, expand)) return false;
     out_format = f;
     size_t pos = 0;
     for (int m = 0; m < mips; m++) {

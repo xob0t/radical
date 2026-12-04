@@ -116,10 +116,30 @@ EOF
 )
 DATA_DIR=${DATA_DIR%$'\r'}  # Windows Python ends its line with CR LF
 [[ "$TITLE" =~ ^[A-Z]{4}[0-9]{5}$ ]] || { echo "$VPK's param.sfo has no TITLE_ID of four capital letters and five digits" >&2; exit 1; }
-# Inside ux0:radical-data, as pack.py requires (a safe eboot can't open ux0:app; ux0:data is per instance here).
-[[ "$DATA_DIR" =~ ^ux0:radical-data/[A-Za-z0-9_./-]+$ ]] && [[ ! "$DATA_DIR" =~ (^|/)\.\.(/|$) ]] ||
+# Inside ux0:radical-data, as pack.py requires (a safe eboot can't open ux0:app; ux0:data is per instance here): no
+# '.' or '..' part and no empty one. The guest checks the same (hosts/vita/game_main.cpp, staged_folder).
+staged_folder() {
+  [[ "$1" =~ ^ux0:radical-data/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/?$ ]] && [[ ! "$1" =~ (^|/)\.\.?(/|$) ]]
+}
+staged_folder "$DATA_DIR" ||
   { echo "radical-game.txt's data '$DATA_DIR' is not a folder inside ux0:radical-data" >&2; exit 1; }
+# RADICAL_DATA and RADICAL_SCHEMAS (--env) win over radical-game.txt's data and schemas in the guest: a port's run
+# tool names the version folders it holds. They pass the same check, and the preflight on green looks at the folders
+# the game will read: RADICAL_DATA's must be a folder itself, not a link a publish can switch.
+DATA_HELD=0
+SCHEMAS_DIR=
+for e in "${ENVS[@]}"; do
+  case "$e" in
+    RADICAL_DATA=*) DATA_DIR=${e#RADICAL_DATA=}; DATA_HELD=1
+      staged_folder "$DATA_DIR" || { echo "--env RADICAL_DATA '$DATA_DIR' is not a folder inside ux0:radical-data" >&2; exit 2; } ;;
+    RADICAL_SCHEMAS=*) SCHEMAS_DIR=${e#RADICAL_SCHEMAS=}
+      staged_folder "$SCHEMAS_DIR" ||
+        { echo "--env RADICAL_SCHEMAS '$SCHEMAS_DIR' is not a folder inside ux0:radical-data" >&2; exit 2; } ;;
+  esac
+done
 DATA_HOST=/opt/vita3k/data/Vita3K/ux0/${DATA_DIR#ux0:}
+SCHEMAS_HOST=-
+[ -z "$SCHEMAS_DIR" ] || SCHEMAS_HOST=/opt/vita3k/data/Vita3K/ux0/${SCHEMAS_DIR#ux0:}
 
 # ---- From here on we hold client lock vita3k-$N; remote session holds instance + title locks ----
 RUN_HEX=$(python -I -c "import secrets; print(secrets.token_hex(6))" | tr -d '\r')
@@ -178,6 +198,8 @@ LOCK_WAIT=$8
 DATA_HOST=$9
 DATA_DIR=${10}
 BENCH_MODE=${11}
+DATA_HELD=${12}
+SCHEMAS_HOST=${13}
 NAME="vita3k-$N"
 APP="/opt/vita3k/data/Vita3K/ux0/app/$TITLE"
 OUT="/opt/vita3k/inst/$N/ux0-data/radical-game/$TITLE"
@@ -217,8 +239,26 @@ fi
 exec 9>"/opt/vita3k/radical/locks/app-$TITLE.lock"
 flock -w "$LOCK_WAIT" 9 || { echo "the title $TITLE stayed held on green (another run of it)" >&2; exit 75; }
 
-if [ "$BENCH_MODE" != "1" ] && [ ! -f "$DATA_HOST/globalgamemanagers" ]; then
-  echo "no game data at $DATA_DIR on green; stage it with the game port'\''s tool" >&2
+# The folders the game will read, after the host links: under the staging root, and a held RADICAL_DATA folder is not
+# itself a link.
+STAGE_ROOT=/opt/vita3k/data/Vita3K/ux0/radical-data
+under_stage_root() {
+  local r
+  r=$(realpath -e -- "$1" 2>/dev/null) || return 1
+  case "$r" in "$STAGE_ROOT"/*) return 0 ;; *) return 1 ;; esac
+}
+if [ "$BENCH_MODE" != "1" ]; then
+  if [ "$DATA_HELD" = "1" ] && [ -L "$DATA_HOST" ]; then
+    echo "RADICAL_DATA $DATA_DIR is a link on green; name the version folder the run holds" >&2
+    exit 77
+  fi
+  if ! under_stage_root "$DATA_HOST" || [ ! -f "$DATA_HOST/globalgamemanagers" ]; then
+    echo "no game data at $DATA_DIR on green (or it leads outside ux0:radical-data); stage it with the game port'\''s tool" >&2
+    exit 77
+  fi
+fi
+if [ "$SCHEMAS_HOST" != "-" ] && { ! under_stage_root "$SCHEMAS_HOST" || [ ! -d "$SCHEMAS_HOST" ]; }; then
+  echo "no schemas folder at $SCHEMAS_HOST on green (or it leads outside ux0:radical-data)" >&2
   exit 77
 fi
 
@@ -318,7 +358,7 @@ SHOT_RC=0
 SSH_IN_FLIGHT=1
 set +e
 tar -cf - -C "$STAGE_LOCAL" meta -C "$VPK_DIR" -- "$VPK_BASE" |
-  ssh green "bash -c $QREMOTE _ '$N' '$TITLE' '$SECS' '$SHOTS' '$KEEP_CACHE' '$OWNER_TAG' '$RUN_LABEL' '$LOCK_WAIT' '$DATA_HOST' '$DATA_DIR' '$BENCH_MODE'" > "$SHOT_FILE" 2>&1
+  ssh green "bash -c $QREMOTE _ '$N' '$TITLE' '$SECS' '$SHOTS' '$KEEP_CACHE' '$OWNER_TAG' '$RUN_LABEL' '$LOCK_WAIT' '$DATA_HOST' '$DATA_DIR' '$BENCH_MODE' '$DATA_HELD' '$SCHEMAS_HOST'" > "$SHOT_FILE" 2>&1
 PS=("${PIPESTATUS[@]}")
 set -e
 TAR_RC=${PS[0]}
