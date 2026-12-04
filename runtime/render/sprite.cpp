@@ -518,6 +518,98 @@ void build_sliced_mesh(const Sprite* sp, const Vector2& target_size, std::vector
     }
 }
 
+// One axis of a Tiled sprite: segments of [pos0, pos1] showing texture [uv0, uv1].
+struct TileSegment {
+    float p0, p1, t0, t1;
+};
+
+// Splits one axis of length `len` starting at `start` into the fixed borders and the tiled middle. `natural` is the
+// natural length of the sprite's middle section on this axis, `b0` and `b1` its borders (all in units), and
+// `outer0..outer1` / `inner0..inner1` the UV bounds of the whole sprite and of its middle.
+// Continuous mode repeats the middle at its natural size with one tile centered on the middle region (so at the
+// natural size the middle shows its whole UV span between the borders) and crops the end tiles; Adaptive mode
+// stretches whole tiles and adds one once the stretch beyond a whole number of tiles reaches `threshold`.
+void tile_axis(float start, float len, float natural, float b0, float b1, float outer0, float inner0, float inner1,
+               float outer1, bool adaptive, float threshold, std::vector<TileSegment>& out) {
+    out.clear();
+    if (len <= 0.0f) return;
+    if (b0 + b1 > len && b0 + b1 > 0.0f) {
+        const float k = len / (b0 + b1);
+        b0 *= k;
+        b1 *= k;
+    }
+    if (b0 > 0.0f) out.push_back({start, start + b0, outer0, inner0});
+    const float lo = start + b0, hi = start + len - b1, mid = hi - lo;
+    if (mid > 0.0f) {
+        const float m = natural;
+        if (m <= 1e-5f || mid / m > 4096.0f) {
+            out.push_back({lo, hi, inner0, inner1});
+        } else if (adaptive) {
+            const float ratio = mid / m;
+            int n = int(std::floor(ratio + 1e-5f));
+            const float extra = ratio - float(n);  // stretch beyond whole tiles; none at an exact multiple
+            if (extra > 1e-5f && extra >= threshold) n++;
+            n = std::max(1, n);
+            const float step = mid / float(n);
+            for (int i = 0; i < n; i++) out.push_back({lo + step * float(i), lo + step * float(i + 1), inner0, inner1});
+        } else {
+            // A tile is centered on the middle region; the others repeat outward from it.
+            const float center = (lo + hi) * 0.5f;
+            const float first = center - m * 0.5f - m * std::ceil(std::max(0.0f, mid * 0.5f - m * 0.5f) / m - 1e-5f);
+            for (float a = first; a < hi - 1e-6f; a += m) {
+                const float b = a + m;
+                const float c0 = std::max(a, lo), c1 = std::min(b, hi);
+                if (c1 <= c0) continue;
+                out.push_back({c0, c1, inner0 + (inner1 - inner0) * ((c0 - a) / m),
+                               inner0 + (inner1 - inner0) * ((c1 - a) / m)});
+            }
+        }
+    }
+    if (b1 > 0.0f) out.push_back({start + len - b1, start + len, inner1, outer1});
+}
+
+}  // namespace
+
+// SpriteRenderer draw mode Tiled: the borders stay at their size and the edges and center repeat.
+void build_tiled_mesh(const Sprite* sp, const Vector2& target_size, bool adaptive, float threshold,
+                      std::vector<Vector3>& pos, std::vector<Vector2>& uv, std::vector<uint16_t>& idx) {
+    pos.clear();
+    uv.clear();
+    idx.clear();
+    const float w = std::max(0.0f, target_size.x), h = std::max(0.0f, target_size.y);
+    if (w <= 0.0f || h <= 0.0f) return;
+    const float ppu = sp->pixels_per_unit > 0.0f ? sp->pixels_per_unit : 100.0f;
+    const Vector4 outer = sp->outer_uvs(), inner = sp->inner_uvs();
+    const float bl = sp->border.x / ppu, bb = sp->border.y / ppu, br = sp->border.z / ppu, bt = sp->border.w / ppu;
+    const float mid_w = sp->rect.width / ppu - bl - br, mid_h = sp->rect.height / ppu - bb - bt;
+    static std::vector<TileSegment> xs, ys;
+    tile_axis(-sp->pivot_norm.x * w, w, mid_w, bl, br, outer.x, inner.x, inner.z, outer.z, adaptive, threshold, xs);
+    tile_axis(-sp->pivot_norm.y * h, h, mid_h, bb, bt, outer.y, inner.y, inner.w, outer.w, adaptive, threshold, ys);
+    if (xs.empty() || ys.empty() || xs.size() * ys.size() * 4 > 0xffffu) {
+        build_sliced_mesh(sp, target_size, pos, uv, idx);  // too many tiles for 16-bit indices: stretch instead
+        return;
+    }
+    pos.reserve(xs.size() * ys.size() * 4);
+    uv.reserve(pos.capacity());
+    idx.reserve(xs.size() * ys.size() * 6);
+    for (const TileSegment& y : ys) {
+        for (const TileSegment& x : xs) {
+            const uint16_t b = uint16_t(pos.size());
+            pos.push_back({x.p0, y.p0, 0});
+            pos.push_back({x.p0, y.p1, 0});
+            pos.push_back({x.p1, y.p1, 0});
+            pos.push_back({x.p1, y.p0, 0});
+            uv.push_back({x.t0, y.t0});
+            uv.push_back({x.t0, y.t1});
+            uv.push_back({x.t1, y.t1});
+            uv.push_back({x.t1, y.t0});
+            for (uint16_t k : {0, 1, 2, 0, 2, 3}) idx.push_back(uint16_t(b + k));
+        }
+    }
+}
+
+namespace {
+
 void draw_sprite_renderer(const SpriteRenderer* sr) {
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return;
     if (!sr->sprite || sr->sprite->is_destroyed() || !sr->game_object) return;
@@ -540,7 +632,15 @@ void draw_sprite_renderer(const SpriteRenderer* sr) {
     size_t vcount = 0;
     size_t icount = 0;
 
-    if (sr->draw_mode != 0) {
+    if (sr->draw_mode == 2) {
+        build_tiled_mesh(sp, sr->size, sr->tile_mode == 1, sr->adaptive_mode_threshold, scratch_pos, scratch_uv,
+                         scratch_idx);
+        src_pos = scratch_pos.data();
+        src_uv = scratch_uv.data();
+        src_idx = scratch_idx.data();
+        vcount = scratch_pos.size();
+        icount = scratch_idx.size();
+    } else if (sr->draw_mode != 0) {
         build_sliced_mesh(sp, sr->size, scratch_pos, scratch_uv, scratch_idx);
         src_pos = scratch_pos.data();
         src_uv = scratch_uv.data();
