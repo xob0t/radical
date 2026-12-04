@@ -570,7 +570,9 @@ class BuildAndEmuScripts(unittest.TestCase):
             cwd=str(launch), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
         )
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertEqual(argv_log.read_text(encoding="utf-8").splitlines(), ["-DFOO=hello world", "-DBAR=a'b"])
+        # Without --cg, build.sh clears the cached Cg-programs path first; the caller's args follow intact.
+        self.assertEqual(argv_log.read_text(encoding="utf-8").splitlines(),
+                         ["-DRADICAL_VITA_CG_PROGRAMS=", "-DFOO=hello world", "-DBAR=a'b"])
 
         locks = d / "fake-rubinite"
         (locks / "tools" / "downgrade").mkdir(parents=True)
