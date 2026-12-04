@@ -264,6 +264,51 @@ int main(int argc, char** argv) {
     CHECK(exc == nullptr && cnt_box != nullptr, "ICollection<long> dispatch on inherited List<long> succeeded");
     CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(cnt_box)) == 1, "ICollection<long>.Count == 1");
 
+    // 8d. Primitive arrays and lists in a serialized class (managed_fields.cpp contract: an SZARRAY or
+    // List`1 whose element class is the built-in primitive, in CoreLib, not a by-name placeholder).
+    Il2CppClass* prim_cls = find_class_any("RadicalBridgeTest", "PrimitiveArrays");
+    CHECK(prim_cls != nullptr, "found RadicalBridgeTest.PrimitiveArrays");
+    struct PrimField { const char* field; bool list; int elem_type; const char* elem_name; };
+    const PrimField prim_fields[] = {
+        {"flags", false, 0x05, "Byte"},    {"ints", false, 0x08, "Int32"},     {"floats", false, 0x0c, "Single"},
+        {"bools", false, 0x02, "Boolean"}, {"intList", true, 0x08, "Int32"}, {"floatList", true, 0x0c, "Single"},
+        {"sbytes", false, 0x04, "SByte"},  {"chars", false, 0x03, "Char"},     {"shorts", false, 0x06, "Int16"},
+        {"ushorts", false, 0x07, "UInt16"}, {"uints", false, 0x09, "UInt32"},  {"longs", false, 0x0a, "Int64"},
+        {"ulongs", false, 0x0b, "UInt64"}, {"doubles", false, 0x0d, "Double"}, {"ushortList", true, 0x07, "UInt16"},
+        {"touch", false, 0x0e, "String"},
+    };
+    for (const PrimField& pf : prim_fields) {
+        std::string what = std::string("PrimitiveArrays.") + pf.field;
+        FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(prim_cls, pf.field);
+        CHECK(f != nullptr, ("found " + what).c_str());
+        const Il2CppType* fty = il2cpp::il2cpp_field_get_type(f);
+        Il2CppClass* fk = il2cpp::il2cpp_class_from_type(fty);
+        CHECK(fk != nullptr, (what + " resolves to a class").c_str());
+        Il2CppClass* arr = fk;
+        if (pf.list) {
+            CHECK(il2cpp::il2cpp_type_get_type(fty) == 0x15 &&
+                      std::strcmp(il2cpp::il2cpp_class_get_name(fk), "List`1") == 0,
+                  (what + " is a List`1 (GENERICINST)").c_str());
+            FieldInfo* items = il2cpp::il2cpp_class_get_field_from_name(fk, "_items");
+            CHECK(items != nullptr, (what + " exposes _items").c_str());
+            arr = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(items));
+        } else {
+            CHECK(il2cpp::il2cpp_type_get_type(fty) == 0x1d, (what + " type is SZARRAY (0x1d)").c_str());
+        }
+        CHECK(arr != nullptr && il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(arr)) == 0x1d,
+              (what + " array class is SZARRAY (0x1d)").c_str());
+        Il2CppClass* ek = il2cpp::il2cpp_class_get_element_class(arr);
+        CHECK(ek != nullptr, (what + " has an element class").c_str());
+        CHECK(il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(ek)) == pf.elem_type,
+              (what + " element class has the primitive's type enum").c_str());
+        CHECK(il2cpp::il2cpp_class_get_image(ek) != nullptr, (what + " element class belongs to an image").c_str());
+        CHECK(ek == find_class_any("System", pf.elem_name),
+              (what + " element class is the one il2cpp_class_from_name finds").c_str());
+        if (pf.elem_type != 0x0e) {
+            CHECK(il2cpp::il2cpp_class_is_valuetype(ek), (what + " element class is a value type").c_str());
+        }
+    }
+
     // 8b. Globalization: ToTitleCase (.NET's word walk) and DefaultThreadCurrentCulture.
     const MethodInfo* glob_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "GlobalizationProbe", 0);
     CHECK(glob_m != nullptr, "found GlobalizationProbe");
