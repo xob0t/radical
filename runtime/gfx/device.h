@@ -281,6 +281,10 @@ public:
     virtual size_t texture_memory(const Texture* t) { return t ? texture_memory_for(t->desc) : 0; }
     // The largest texture side create_texture accepts (D3D11: 16384; sceGxm: 4096).
     virtual int max_texture_side() const { return 16384; }
+    // Whether create_texture can make a texture of this description (format and size) and sample it. The renderer
+    // decodes block formats a device can't take to RGBA8 first (render/bc_decode.h). (sceGxm: no BC7 or RGBA32F, and
+    // block formats need power-of-two sides.)
+    virtual bool texture_supported(const TextureDesc&) const { return true; }
     // Whether `t` is bound to a texture slot now (for the probes).
     virtual bool texture_bound(const Texture*) { return false; }
     // A platform program blob (DXBC for D3D11, GXP for sceGxm) and the names behind its slots

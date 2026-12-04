@@ -6,6 +6,7 @@
 #include "assets/assets.h"
 #include "core/log.h"
 #include "player/player.h"
+#include "render/bc_decode.h"
 #include "render/formats.h"
 #include "render/image.h"
 #include "render/objects.h"
@@ -244,6 +245,21 @@ gfx::Texture* Texture2D::gpu() {
     d.width = width;
     d.height = height;
     d.format = pixel_format;
+    if (!dev->texture_supported(d) && bc::decodable(pixel_format)) {
+        // A block format or size the device can't sample (GXM: BC7, or sides that aren't powers of two): mip 0
+        // decoded to RGBA8 here, once. The device draws mip 0 of these anyway.
+        std::vector<uint8_t> rgba;
+        const size_t n = gfx::image_size(pixel_format, width, height);
+        if (pixels.size() >= n && bc::decode(pixel_format, width, height, pixels.data(), n, rgba)) {
+            RLOG("texture", "%s: %dx%d format %d decoded to RGBA8 on the CPU (the device can't sample it)", name.c_str(),
+                 width, height, int(pixel_format));
+            pixels = std::move(rgba);
+            pixel_format = gfx::Format::RGBA8;
+            pixels_have_mips = false;
+            mip_count = 1;
+            d.format = pixel_format;
+        }
+    }
     // Mips the data doesn't carry are generated, for uncompressed formats.
     int levels = mip_count;
     if (gfx::is_block(pixel_format) && !pixels_have_mips) levels = 1;

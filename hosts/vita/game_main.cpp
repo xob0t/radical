@@ -14,7 +14,10 @@
 //     platform <name>         what Application.platform answers, from the pack's vita.platform: WindowsPlayer,
 //                             LinuxPlayer, OSXPlayer or Android (the game's code branches on the player it shipped
 //                             for; the pack says which one its Vita build behaves as)
-//     schemas <dir>           the type-tree schemas (default ux0:radical-data/typetrees)
+//     schemas <dir>           the type-tree schemas. Default: a typetrees folder beside the data folder when there is
+//                             one (ux0:radical-data/<game>/typetrees for data ux0:radical-data/<game>/Data: a port
+//                             stages the schemas its game needs there, apart from other ports'), else
+//                             ux0:radical-data/typetrees
 //     texture_pack <file>     the game port's texture pack manifest (docs/texture-pack.md), from the pack's
 //                             vita.texture_pack, staged by the port next to the data; "none" for no pack
 //     cg_programs <file>      the game port's Cg programs (docs/vita-shaders.md): the manifest the package stage put in
@@ -73,6 +76,9 @@
 #include <cstring>
 #include <algorithm>
 #include <exception>
+#include <new>
+#include <typeinfo>
+#include <cxxabi.h>
 #include <string>
 #include <vector>
 
@@ -132,6 +138,7 @@ struct Config {
     std::string trophy_comm_id;
     std::string data;
     std::string schemas = "ux0:radical-data/typetrees";
+    bool schemas_given = false;  // a configuration file named them
     std::string platform;
     std::string cg_programs;
     std::string texture_pack;
@@ -170,7 +177,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "short_title") c.short_title = value;
         else if (key == "trophy_comm_id") c.trophy_comm_id = value;
         else if (key == "data") c.data = value;
-        else if (key == "schemas") c.schemas = value;
+        else if (key == "schemas") c.schemas = value, c.schemas_given = true;
         else if (key == "platform") c.platform = value;
         else if (key == "cg_programs") c.cg_programs = value;
         else if (key == "texture_pack") c.texture_pack = value;
@@ -842,8 +849,26 @@ void fatal(const char* why) {
 }
 
 void on_terminate() {
+    // Name what was thrown, when that is why: a C++ exception no one caught (the engine's own code; dn2cpp's managed
+    // exceptions aren't C++ ones).
+    if (std::type_info* t = abi::__cxa_current_exception_type()) RERROR("native", "uncaught C++ exception: %s", t->name());
     fatal("std::terminate");
     __real_abort();
+}
+
+// operator new found no memory: log where, with the C heap's state, while the failing call's stack is still there
+// (std::terminate's backtrace, after the throw, can't get past the unwinder). Once: the handler then goes, and the
+// failed new throws std::bad_alloc as before.
+void on_new_failed() {
+    std::set_new_handler(nullptr);
+    struct mallinfo mi = mallinfo();
+    char phase[256];
+    icalls::current_phase_copy(phase, sizeof phase);
+    RERROR("native", "operator new failed (C heap: %u bytes in use, %u free in the arena of %u) on thread 0x%08X [%s], "
+           "backtrace:", unsigned(mi.uordblks), unsigned(mi.fordblks), unsigned(mi.arena), unsigned(sceKernelGetThreadId()),
+           phase);
+    int n = 0;
+    _Unwind_Backtrace(print_frame, &n);
 }
 
 // The world may be stopped, and a stopped thread may hold the log's lock: the emergency route takes none.
@@ -864,6 +889,14 @@ int run_game() {
     const double t_start = platform::now();
     RLOG("host", "radical_vita_game %s (%s), built " __DATE__ " " __TIME__ "; process age %.0f ms",
          g_config.title_id.c_str(), g_config.title.c_str(), platform::process_age_ms());
+    if (!g_config.schemas_given) {
+        // A port's own schemas beside its data win over the shared folder (see the configuration above).
+        std::string data = g_config.data;
+        while (!data.empty() && data.back() == '/') data.pop_back();
+        const size_t slash = data.find_last_of('/');
+        const std::string beside = slash == std::string::npos ? std::string() : data.substr(0, slash) + "/typetrees";
+        if (!beside.empty() && dir_exists(beside)) g_config.schemas = beside;
+    }
     RLOG("host", "data %s; schemas %s; frames %d", g_config.data.c_str(), g_config.schemas.c_str(), g_config.frames);
     for (const std::string& e : g_config.env) RLOG("host", "env %s", e.c_str());
     {
@@ -1062,6 +1095,7 @@ void* managed_main(void*) {
     __stack_base__ = top;
     GC_set_abort_func(gc_abort);
     std::set_terminate(on_terminate);
+    std::set_new_handler(on_new_failed);
     g_rc = run_game();
     return nullptr;
 }

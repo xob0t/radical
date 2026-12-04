@@ -6,7 +6,7 @@ A program is found by the Unity shader's name and pass, plus keywords where need
 - **Radical's built-in programs**, for Unity's built-in shaders (`runtime/render/builtin_cg.cpp`). Every game that uses those shaders gets these programs.
 - **The game's programs**, from the game's port. They are a manifest, `cg-programs.txt`, and the Cg files it names. The game pack names the manifest (`vita.cg_programs`, [game-pack.md](game-pack.md)), the package stage puts it in the VPK as `app0:cg/`, and the game host loads it before any shader loads. Radical holds no game's shaders: T2D's three are in its port (xob0t/t2d-radical, `recovered/cg`).
 
-A shader pass that has no program in either place draws nothing on the Vita and logs one warning. A DXBC-to-Cg translator for the long tail of a game's own shaders is not written yet ([plan.md](plan.md), "Shaders").
+A shader pass that has no program in either place draws nothing on the Vita and logs one warning. The first draw of each vertex variant with no Cg program logs `drawn with no Cg program: <shader> pass <n> (keywords: ...)`, on PC as on the Vita (on PC the DXBC still draws it), so a PC run of a scene lists what a port's `cg-programs.txt` still needs for it. A DXBC-to-Cg translator for the long tail of a game's own shaders is not written yet ([plan.md](plan.md), "Shaders").
 
 ## What is where
 

@@ -103,6 +103,7 @@ The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$
   - RGBA8 and BGRA8, R8, RG8, R16F, RG16F, RGBA16F, R32F and RG32F, and RGBA4444, all linear, mip 0 only.
   - BC1, BC3, BC4 and BC5 as UBC1 to 5, swizzled. The swizzle needs power-of-two sides and is checked for square textures.
   - No GXM format: RGBA32F and BC7.
+  - A block format the device can't sample (`Device::texture_supported`: BC7, or BC1 to BC5 with sides that aren't powers of two) is decoded to RGBA8 on the CPU when it is first uploaded, mip 0 only (`render/bc_decode.h`, bcdec), and logged once per texture. That costs four times BC7's memory (eight times BC1's): Rubinite's TitleMenu decodes eight BC7 textures and two NPOT DXT5 ones this way, about 20 MiB in all.
   - Samplers set the filter and wrap per draw. A texture that isn't power-of-two clamps, since linear NPOT textures can't repeat.
 - **Buffers.**
   - Static buffers are written in place. The geometry pool fences its spans, as `BufferUsage` requires.
