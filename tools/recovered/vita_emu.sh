@@ -148,7 +148,11 @@ trap 'exit 129' HUP
 RUNCFG="# tools/recovered/vita_emu.sh, run $RUN_ID"$'\n'
 [ -n "$FRAMES" ] && RUNCFG+="frames $FRAMES"$'\n'
 [ -z "$CLEAR_SAVES" ] || RUNCFG+="clear_saves 1"$'\n'
-for e in "${ENVS[@]}"; do RUNCFG+="env $e"$'\n'; done
+BENCH_MODE=0
+for e in "${ENVS[@]}"; do
+  RUNCFG+="env $e"$'\n'
+  case "$e" in RADICAL_BENCH_ENTRY=?*) BENCH_MODE=1 ;; esac
+done
 [ -z "$INPUT" ] || RUNCFG+="env RADICAL_INPUT_SCRIPT=ux0:data/radical-game/$TITLE/input.txt"$'\n'
 RUNCFG+="env RADICAL_RUN_ID=$RUN_ID"$'\n'
 
@@ -173,6 +177,7 @@ RUN_LABEL=$7
 LOCK_WAIT=$8
 DATA_HOST=$9
 DATA_DIR=${10}
+BENCH_MODE=${11}
 NAME="vita3k-$N"
 APP="/opt/vita3k/data/Vita3K/ux0/app/$TITLE"
 OUT="/opt/vita3k/inst/$N/ux0-data/radical-game/$TITLE"
@@ -212,7 +217,7 @@ fi
 exec 9>"/opt/vita3k/radical/locks/app-$TITLE.lock"
 flock -w "$LOCK_WAIT" 9 || { echo "the title $TITLE stayed held on green (another run of it)" >&2; exit 75; }
 
-if [ ! -f "$DATA_HOST/globalgamemanagers" ]; then
+if [ "$BENCH_MODE" != "1" ] && [ ! -f "$DATA_HOST/globalgamemanagers" ]; then
   echo "no game data at $DATA_DIR on green; stage it with the game port'\''s tool" >&2
   exit 77
 fi
@@ -313,7 +318,7 @@ SHOT_RC=0
 SSH_IN_FLIGHT=1
 set +e
 tar -cf - -C "$STAGE_LOCAL" meta -C "$VPK_DIR" -- "$VPK_BASE" |
-  ssh green "bash -c $QREMOTE _ '$N' '$TITLE' '$SECS' '$SHOTS' '$KEEP_CACHE' '$OWNER_TAG' '$RUN_LABEL' '$LOCK_WAIT' '$DATA_HOST' '$DATA_DIR'" > "$SHOT_FILE" 2>&1
+  ssh green "bash -c $QREMOTE _ '$N' '$TITLE' '$SECS' '$SHOTS' '$KEEP_CACHE' '$OWNER_TAG' '$RUN_LABEL' '$LOCK_WAIT' '$DATA_HOST' '$DATA_DIR' '$BENCH_MODE'" > "$SHOT_FILE" 2>&1
 PS=("${PIPESTATUS[@]}")
 set -e
 TAR_RC=${PS[0]}

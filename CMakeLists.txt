@@ -34,6 +34,7 @@ add_library(radical_runtime OBJECT
   runtime/scripting/icalls.cpp
   runtime/scripting/abi.cpp
   runtime/scripting/gc.cpp
+  runtime/player/bench.cpp
   runtime/player/player.cpp
   runtime/player/player_loop.cpp
   runtime/player/runtime_init.cpp
@@ -140,6 +141,20 @@ if(WIN32)
   target_compile_options(radical_frame_record_test PRIVATE -Wall -Wextra)
   target_link_options(radical_frame_record_test PRIVATE -static)
   add_test(NAME frame_record COMMAND radical_frame_record_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  add_executable(radical_bench_test tests/core/bench_test.cpp)
+  target_include_directories(radical_bench_test PRIVATE runtime)
+  target_compile_options(radical_bench_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_bench_test PRIVATE -static)
+  add_test(NAME bench COMMAND radical_bench_test)
+  add_executable(radical_win32_shim_logic_test tests/core/win32_shim_logic_test.cpp)
+  target_include_directories(radical_win32_shim_logic_test PRIVATE runtime)
+  target_compile_options(radical_win32_shim_logic_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_win32_shim_logic_test PRIVATE -static)
+  add_test(NAME win32_shim_logic COMMAND radical_win32_shim_logic_test)
+  # The Vita shim itself, compiled on the host so its non-sceIo paths stay buildable.
+  add_library(radical_win32_shim_host_check OBJECT runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp)
+  target_include_directories(radical_win32_shim_host_check PRIVATE runtime/dn2cpp)
+  target_compile_options(radical_win32_shim_host_check PRIVATE -Wall -Wextra -Wno-unused-function)
   add_executable(radical_log_test tests/core/log_test.cpp runtime/core/log.cpp)
   target_include_directories(radical_log_test PRIVATE runtime)
   target_link_libraries(radical_log_test PRIVATE radical_native_thread)

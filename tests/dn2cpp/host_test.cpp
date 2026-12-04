@@ -273,6 +273,22 @@ int main(int argc, char** argv) {
           "<D801><DC00>|A<D801><DC28>b|Hello<D83D><DE00>World|<D840><DC00>hello|nre|nre|nre|null|[]|de-DE|null",
           ("GlobalizationProbe matches .NET: " + g_last_report).c_str());
 
+    // 8c. System.IO.Path over mixed '\' and '/' with "ux0:" and "C:" prefixes. The expected
+    // string is real .NET 11 on Windows running the same PathProbeWith cases.
+    const MethodInfo* path_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "PathProbe", 0);
+    CHECK(path_m != nullptr, "found PathProbe");
+    il2cpp::il2cpp_runtime_invoke(path_m, inst, nullptr, &exc);
+    CHECK(exc == nullptr, "PathProbe threw no exception");
+    CHECK(g_last_report ==
+              "slot0.sav|slot0.sav||ux0:save.dat|save.dat|ux0:data\\radical|rubbench-saves|a\\b|\\a|ux0:||||.sav||"
+              "slot0|c|ux0:x|ux0:data/radical\\slot0.sav|ux0:data\\x|\\b|a/b|a\\ux0:data/x|ux0:\\data|"
+              "ux0:data\\radical\\saves\\slot0.sav|T|T|F|F"
+              "#"
+              "slot0.sav|slot0.sav||save.dat|save.dat|C:data\\radical|rubbench-saves|a\\b|\\a|C:\\|C:|<null>||.sav||"
+              "slot0|c|x|C:data/radical\\slot0.sav|C:data\\x|\\b|a/b|C:data/x|C:\\data|"
+              "C:data\\radical\\saves\\slot0.sav|T|T|T|F",
+          ("PathProbe matches .NET: " + g_last_report).c_str());
+
     // 9. Static fields and [ThreadStatic] fields via il2cpp_field_static_get_value.
     FieldInfo* seed_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticSeed");
     FieldInfo* tag_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticTag");

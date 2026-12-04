@@ -317,6 +317,42 @@ namespace RadicalBridgeTest
             return r;
         }
 
+        // System.IO.Path's lexical members over '\' and '/' mixed, as the Windows CoreLib
+        // composes them (Directory.GetFiles returns "dir\file" on every target). The
+        // same cases run with a "ux0:" device prefix and a "C:" drive prefix, joined by
+        // '#'. On Windows "ux0:" is an ordinary name; on the Vita it roots like "C:".
+        public string PathProbe()
+        {
+            string r = PathProbeWith("ux0:") + "#" + PathProbeWith("C:");
+            UnityEngine.Debug.NativeReport(r);
+            return r;
+        }
+
+        static string PathOrNull(string s) { return s == null ? "<null>" : s; }
+
+        static string PathProbeWith(string dev)
+        {
+            var parts = new List<string>();
+            foreach (string p in new[] { "rubbench-saves\\slot0.sav", dev + "data/radical/rubbench-saves\\slot0.sav", "a/b\\", dev + "save.dat", "C:save.dat" })
+                parts.Add(PathOrNull(Path.GetFileName(p)));
+            foreach (string p in new[] { dev + "data/radical\\slot0.sav", "rubbench-saves\\slot0.sav", "a\\b/c", "/a\\b", dev + "/save.dat", dev + "data", dev })
+                parts.Add(PathOrNull(Path.GetDirectoryName(p)));
+            foreach (string p in new[] { dev + "data/radical.d\\slot0", "a.b\\c.sav", "a.b/c" })
+                parts.Add(PathOrNull(Path.GetExtension(p)));
+            foreach (string p in new[] { dev + "data\\slot0.sav", "a.b\\c", dev + "x.y" })
+                parts.Add(PathOrNull(Path.GetFileNameWithoutExtension(p)));
+            parts.Add(Path.Combine(dev + "data/radical", "slot0.sav"));
+            parts.Add(Path.Combine(dev + "data\\", "x"));
+            parts.Add(Path.Combine("a", "\\b"));
+            parts.Add(Path.Combine("a/", "b"));
+            parts.Add(Path.Combine("a", dev + "data/x"));
+            parts.Add(Path.Combine(dev, "data"));
+            parts.Add(Path.Combine(dev + "data", "radical\\saves", "slot0.sav"));
+            foreach (string p in new[] { "\\a", "/a", dev + "data", "a\\b" })
+                parts.Add(Path.IsPathRooted(p) ? "T" : "F");
+            return string.Join("|", parts);
+        }
+
         public int CountInheritedViaInterface()
         {
             if (derivedData == null || derivedData.inheritedValues == null) return -1;

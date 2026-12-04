@@ -1,6 +1,7 @@
 // RadicalCallIntrinsics: lowers non-CoreLib MethodImplAttributes.InternalCall
 // declarations (UnityEngine.*, Radical.QuadBatch, etc.) directly to cached
 // dn2cpp_radical_resolve_icall("FullType::Method") invocations.
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Text;
@@ -9,10 +10,13 @@ namespace Dn2Cpp.Radical;
 
 internal sealed class RadicalCallIntrinsics : ICallIntrinsics
 {
+    internal ConcurrentDictionary<string, byte> EmittedIcalls { get; } = new(StringComparer.Ordinal);
+
     internal static bool IsCoreLibOrBcl(string? assemblyName)
     {
         if (string.IsNullOrEmpty(assemblyName)) return false;
         return assemblyName.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.Equals("Dn2Cpp.Runtime", StringComparison.OrdinalIgnoreCase)
             || assemblyName.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
             || assemblyName.Equals("netstandard", StringComparison.OrdinalIgnoreCase)
             || assemblyName.Equals("System", StringComparison.OrdinalIgnoreCase)
@@ -157,6 +161,7 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
         StackEntry? recv = callee.IsStatic ? null : mc.Pop();
 
         string icallName = IcallFullName(callee);
+        EmittedIcalls.TryAdd(icallName, 0);
         string retCpp = IcallCppParamType(sig.ReturnType);
         bool hasRet = !sig.ReturnType.IsVoid;
 

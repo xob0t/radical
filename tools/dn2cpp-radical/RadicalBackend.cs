@@ -81,8 +81,27 @@ internal sealed class RadicalBackend : IEmitBackend
         "UnityEngine.SerializeReference",
     };
 
+    // UnityEngine classes the runtime looks up by name (assets::engine_class_name, managed::init,
+    // managed_fields, the render and player probes): never pruned from the class table.
+    private static readonly HashSet<string> s_engineLookupClasses = new(StringComparer.Ordinal)
+    {
+        "UnityEngine.Object", "UnityEngine.GameObject", "UnityEngine.Component", "UnityEngine.Transform",
+        "UnityEngine.Behaviour", "UnityEngine.MonoBehaviour", "UnityEngine.ScriptableObject",
+        "UnityEngine.Camera", "UnityEngine.Material", "UnityEngine.MeshRenderer", "UnityEngine.Renderer",
+        "UnityEngine.Texture", "UnityEngine.Texture2D", "UnityEngine.Texture3D", "UnityEngine.Cubemap",
+        "UnityEngine.MeshFilter", "UnityEngine.Mesh", "UnityEngine.QualitySettings", "UnityEngine.Shader",
+        "UnityEngine.TextAsset", "UnityEngine.ComputeShader", "UnityEngine.AnimationClip",
+        "UnityEngine.AudioListener", "UnityEngine.AudioSource", "UnityEngine.AudioClip",
+        "UnityEngine.RenderTexture", "UnityEngine.RenderTextureDescriptor", "UnityEngine.RenderSettings",
+        "UnityEngine.MonoScript", "UnityEngine.Font", "UnityEngine.LightmapSettings",
+        "UnityEngine.SpriteRenderer", "UnityEngine.Sprite", "UnityEngine.SerializeField",
+        "UnityEngine.SerializeReference", "UnityEngine.ImageConversion", "UnityEngine.GL",
+        "UnityEngine.Graphics", "UnityEngine.MaterialPropertyBlock",
+    };
+
     private readonly RadicalCallIntrinsics _callIntrinsics = new();
     private readonly bool _rootAllAppMethods;
+    private readonly bool _trimEngineMetadata;
     private readonly HashSet<string> _rootAssemblies = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<PreserveRule> _preserveRules = new();
     private readonly HashSet<string> _preserveGlobalMessages = new(StringComparer.Ordinal);
@@ -92,9 +111,11 @@ internal sealed class RadicalBackend : IEmitBackend
     public RadicalBackend(
         bool rootAllAppMethods = true,
         IEnumerable<string>? rootAssemblies = null,
-        IEnumerable<string>? preserveListPaths = null)
+        IEnumerable<string>? preserveListPaths = null,
+        bool trimEngineMetadata = false)
     {
         _rootAllAppMethods = rootAllAppMethods;
+        _trimEngineMetadata = trimEngineMetadata;
         if (rootAssemblies is not null)
         {
             foreach (string raw in rootAssemblies)
@@ -726,6 +747,58 @@ internal sealed class RadicalBackend : IEmitBackend
         return "System.Object";
     }
 
+    // Non-CoreLib classes reachable from serialized instance fields of the game's (non-engine-module)
+    // classes, transitively and with their base classes. The runtime reads serialized data through
+    // these: a field whose class is missing from the table has an unknown size.
+    private static HashSet<ClassInfo> SerializedFieldClosure(IReadOnlyList<ClassInfo> classes)
+    {
+        var result = new HashSet<ClassInfo>();
+        var scanned = new HashSet<ClassInfo>();
+        var queue = new Queue<ClassInfo>();
+        void Reference(TypeDesc td)
+        {
+            var u = UnwrapArrays(td);
+            if (u.Kind != TypeKind.Class || u.Class is not { } uc || IsOpenGenericClass(uc))
+                return;
+            foreach (var arg in uc.Context.TypeArgs)
+                Reference(arg);
+            for (ClassInfo? walk = uc; walk is not null; walk = walk.BaseClass)
+            {
+                if (IsOpenGenericClass(walk) || RadicalCallIntrinsics.IsCoreLibOrBcl(walk.Module.AssemblyName ?? ""))
+                    break;
+                if (!result.Add(walk))
+                    break;
+                queue.Enqueue(walk);
+            }
+        }
+        void ScanFields(ClassInfo cls)
+        {
+            if (!scanned.Add(cls) || cls.IsInterface)
+                return;
+            foreach (var f in cls.Fields)
+            {
+                if (f.IsStatic || f.IsLiteral || ((int)f.Attributes & 0x80 /* NotSerialized */) != 0)
+                    continue;
+                Reference(f.Type);
+            }
+        }
+        foreach (var cls in classes)
+        {
+            if (IsOpenGenericClass(cls)) continue;
+            string asmName = cls.Module.AssemblyName ?? "";
+            if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName) || IsCoreUnityEngineModule(asmName)) continue;
+            for (ClassInfo? walk = cls; walk is not null; walk = walk.BaseClass)
+            {
+                if (IsOpenGenericClass(walk) || RadicalCallIntrinsics.IsCoreLibOrBcl(walk.Module.AssemblyName ?? ""))
+                    break;
+                ScanFields(walk);
+            }
+        }
+        while (queue.Count > 0)
+            ScanFields(queue.Dequeue());
+        return result;
+    }
+
     private static bool CanEmitTypedInvoker(CppEmitter emitter, MethodInfo m)
     {
         if (m.Rva == 0 || IsOpenGenericMethod(m) || m.Emittable.RgctxParam) return false;
@@ -777,7 +850,9 @@ internal sealed class RadicalBackend : IEmitBackend
         var tiByDef = new Dictionary<(MetadataReader, TypeDefinitionHandle), string>();
         int stubTiId = 0;
         var coreIncludeMethods = new HashSet<ClassInfo>();
-        foreach (var cls in emitter.Classes.ToList())
+        var allClasses = emitter.Classes.ToList();
+        var fieldReferenced = SerializedFieldClosure(allClasses);
+        foreach (var cls in allClasses)
         {
             if (IsOpenGenericClass(cls)) continue;
             string asmName = cls.Module.AssemblyName ?? "unknown";
@@ -798,14 +873,30 @@ internal sealed class RadicalBackend : IEmitBackend
             catch { tiExpr = "nullptr"; }
             if (tiExpr == "nullptr")
             {
-                bool hasIcall = cls.Methods.Any(m => RadicalCallIntrinsics.IsRadicalInternalCall(cls, m));
-                bool hasRuntimeInit = cls.Methods.Any(HasRuntimeInitializeOnLoadMethod);
-                bool isUnityOrCore = asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase)
-                    || s_unityEngineCoreClasses.Contains(cls.FullName)
-                    || emitter.IsAppModuleClass(cls)
-                    || _rootAssemblies.Contains(asmName)
-                    || IsClassPreserved(cls);
-                if (!hasIcall && !hasRuntimeInit && !isUnityOrCore) continue;
+                bool keep = s_unityEngineCoreClasses.Contains(cls.FullName)
+                    || s_engineLookupClasses.Contains(cls.FullName)
+                    || fieldReferenced.Contains(cls)
+                    || cls.Methods.Any(HasRuntimeInitializeOnLoadMethod);
+                if (_trimEngineMetadata && IsCoreUnityEngineModule(asmName))
+                {
+                    // Only the engine classes something can reach: emitted icalls, engine init,
+                    // runtime lookups and serialized field types (above).
+                    keep = keep
+                        || cls.FullName == "UnityEngine.ClassLibraryInitializer"
+                        || cls.FullName == "UnityEngine.UnitySynchronizationContext"
+                        || cls.Methods.Any(m => RadicalCallIntrinsics.IsRadicalInternalCall(cls, m)
+                            && _callIntrinsics.EmittedIcalls.ContainsKey(RadicalCallIntrinsics.IcallFullName(m)));
+                }
+                else
+                {
+                    keep = keep
+                        || asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase)
+                        || emitter.IsAppModuleClass(cls)
+                        || _rootAssemblies.Contains(asmName)
+                        || IsClassPreserved(cls)
+                        || cls.Methods.Any(m => RadicalCallIntrinsics.IsRadicalInternalCall(cls, m));
+                }
+                if (!keep) continue;
                 string stubName = $"_rad_stub_ti_{stubTiId++}";
                 sb.AppendLine($"static const Dn2CppTypeInfo {stubName} = {{ {RadicalCallIntrinsics.EscapeCppString(cls.FullName.Replace('+', '/'))} }};");
                 tiExpr = "&" + stubName;
@@ -961,10 +1052,43 @@ internal sealed class RadicalBackend : IEmitBackend
                 // Emit methods table + typed invoker thunks.
                 var methodRows = new List<string>();
                 int mLocalIdx = 0;
+                // --trim-reflection also trims method tables to what the runtime calls by name.
+                // Without it every method stays listed: --probe, RADICAL_RENDER_PROBE and
+                // RADICAL_ICALL_TRACE look engine wrappers up by name.
+                bool trimMethods = _trimEngineMetadata;
+                bool clsIsCoreLib = trimMethods && RadicalCallIntrinsics.IsCoreLibOrBcl(asmName);
+                bool clsIsClosedList = clsIsCoreLib && IsClosedGenericList(cls);
+                bool clsIsCoreUnity = trimMethods && IsCoreUnityEngineModule(asmName);
                 if (coreIncludeMethods.Contains(cls))
                 foreach (var m in cls.Methods)
                 {
                     if (IsOpenGenericMethod(m)) continue;
+                    bool isIcall = RadicalCallIntrinsics.IsRadicalInternalCall(cls, m);
+                    if (clsIsClosedList)
+                    {
+                        if (!(m.Name == ".ctor" && !m.IsStatic && m.Signature.ParameterTypes.Length == 0))
+                            continue;
+                    }
+                    else if (clsIsCoreLib)
+                    {
+                        bool keepCore = (cls.FullName == "System.Exception" && m.Name == "get_StackTrace" && m.Signature.ParameterTypes.Length == 0)
+                            || (m.Name == ".ctor" && !m.IsStatic && m.Signature.ParameterTypes.Length == 0);
+                        if (!keepCore) continue;
+                    }
+                    else if (clsIsCoreUnity)
+                    {
+                        bool keepUnity = (isIcall && _callIntrinsics.EmittedIcalls.ContainsKey(RadicalCallIntrinsics.IcallFullName(m)))
+                            || (m.Name == ".ctor" && !m.IsStatic && m.Signature.ParameterTypes.Length == 0 && emitter.HasEmittedStruct(cls))
+                            || HasRuntimeInitializeOnLoadMethod(m)
+                            || (cls.FullName == "UnityEngine.ClassLibraryInitializer" && m.Name == "Init")
+                            || (cls.FullName == "UnityEngine.UnitySynchronizationContext" && m.Name == "InitializeSynchronizationContext");
+                        if (!keepUnity) continue;
+                    }
+                    else if (trimMethods && !isIcall && !CanEmitTypedInvoker(emitter, m))
+                    {
+                        // Skip non-icall methods with no emitted invokable body (never reachable via il2cpp_runtime_invoke).
+                        continue;
+                    }
                     string rtd = EmitTypeDesc(m.Signature.ReturnType);
                     string ptdVar = "nullptr";
                     string ptiVar = "nullptr";

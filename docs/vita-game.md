@@ -73,6 +73,7 @@ Other choices:
 - **One thread-creation wrap.** The GC's `__wrap_sceKernelCreateThread` (gc/vita_platform.inc) sets `SCE_KERNEL_THREAD_ATTR_VM` on every thread made through it, so the collector can stop it. A console gives that attribute only to a safe eboot, so the game's eboot is safe (`vita_create_self` without `UNSAFE`). A safe eboot still loads `ur0:data/libshacccg.suprx` and reads `ux0:radical-data` and `ux0:data` ([vita-il2cpp.md](vita-il2cpp.md), "On a console"). In the game build it also raises every stack to 256 KiB (`RADICAL_MIN_THREAD_STACK_KB`). The game build has no other wrap.
 - **The engine's own threads aren't VM threads.** The audio output, the mixer's streamer and loader, the texture pack's loader, and the log's writer and console threads (`radical_log`, `radical_console`) never run managed code, and the collector never stops them. They are `platform::NativeThread`s (`runtime/core/native_thread.h`): made with `__real_sceKernelCreateThread`, past the wrap, with ordinary attributes, 256 KiB of stack and their creator's priority, and with pthread cancellation off so pthread-embedded's mutexes and condition variables work on them. The collector's stop (suspend, context read, the per-core fence) only covers the threads registered with it, and these never are. Managed threads, and libil2cpp's and Boehm's, still go through the wrap.
 - **The newlib heap** is 192 MiB by default (`--vita-heap-mb`). It holds libil2cpp's allocations and the engine's (decoded images, meshes, audio clips). The GC heap and GXM's heaps are kernel memory blocks of their own.
+- **Packed relocations.** The eboot's relocation table is packed between `vita-elf-create` and `vita-make-fself` ("Packed relocations", below; `RADICAL_VITA_PACK_RELOCS`, default ON).
 - **Extended memory.** The SFO asks for the extended user memory mode (`ATTRIBUTE2=12`, the 109 MiB expansion; `RADICAL_VITA_EXTENDED_MEMORY`).
 - **Files in the VPK:** `eboot.bin`, `radical-game.txt`, and `il2cpp_data/` (`il2cpp_set_data_dir("app0:/il2cpp_data")`). The game's own data is not in the VPK. It is read from `ux0:` where the port staged it.
 
@@ -224,6 +225,45 @@ Homebrew has no writable executable memory by default, so the thunks aren't gene
 - **Counting from any thread.** Call counts are atomics, made before any thunk is registered, so a 64-bit count neither tears on 32-bit ARM nor loses calls. The thread whose count went from 0 records the first call: the managed stack is walked and the log line written outside the lock, and the record (order, phase, caller, stack) is written under it. The phase is read and set under the same lock, and the report reads copies taken under it (`called_in_order`).
 - Both entries carry EHABI unwind directives.
 - The icall trace (`trace.cpp`) reads Win64 registers, so it is not there on ARM.
+
+### Packed relocations (`tools/vita/relpack`)
+
+`vita-elf-create` writes each relocation as a 12-byte format-0 entry. A dn2cpp game has millions of them: Rubinite's `RUBI00001` had 4,624,568 entries, a 52.92 MiB table next to a 61.03 MiB `LOAD 0`, and the console refused to start it. Vita3K started it. psp2rela packs tables, but it is superlinear: 108 s for 248k entries, and it was stopped after 30 minutes on Rubinite. `hosts/vita/relpack.cmake` runs `vita-elf-create`, then `tools/vita/relpack/relpack.py` (linear; Python 3, the `vitasdk/vitasdk` image has it), then `vita-make-fself -c -s`. `RADICAL_VITA_PACK_RELOCS=OFF` is vitasdk's `vita_create_self` as before. `vita.py` sends `relpack.py` with the sources. The figures go to `radical_vita_game.relpack.json` in the build folder and a line in the build log.
+
+What it writes:
+- **Dropped: same-segment PC-relative relocations** (`THM_CALL`, `CALL`, `JUMP24`, `THM_JUMP24`, `PREL31`, `REL32`/`TARGET2` with the symbol in the site's segment). Segments move as a whole, so S − P doesn't change. One is dropped only if applying it at the link address leaves its word as the linker wrote it, under both loader models below. So it gives the same bytes at any address.
+- **Formats 6–9: absolute pointers** (`ABS32`, `TARGET1`) whose word holds the link-time address of what the entry names. The loader reads the addend from the word: the segment whose `[vaddr, vaddr + memsz)` holds it, and the offset into it. A run costs one head, then 4 bytes per 1 (format 6, any gap), 4 (7, gaps under 512 B), 7 (8, under 64 B) or 14 (9, under 16 B) pointers. Words that no segment holds, or that two models would read differently, keep an explicit entry. A pointer one past a segment's end is one of these.
+- **Format 3: a `MOVW`/`MOVT` pair** on one symbol, with the `MOVT` 1–31 bytes after it. Everything else is format 2 (8 bytes, offset relative to the entry before). A segment's first entry, and one more than 64 KiB (format 2) or 256 KiB (format 3) after the last, is a format 1 head (8 bytes, offset and addend under 4 MiB) or format 0 (12 bytes). Two entries on one word, or on overlapping words, stay format 0, in their order, at the end.
+
+**Two loader models.** The table is read by the console's module loader (psp2rela's reverse engineering, `src/module_relocation.c`) and by Vita3K (`vita3k/kernel/src/relocation.cpp`). The packer only writes what both read alike:
+- Format 3's addend is 32 bits on the console and 22 bits in Vita3K, so pairs with an addend of 4 MiB or more are two format 2 entries.
+- Format 0's second code has different fields in each, so it is never used.
+- In formats 6–9 the console takes the first segment that holds the word and fails the whole load (0x8002D019) if none does; Vita3K takes the last one, or keeps a stale segment. Only words exactly one segment holds are packed.
+
+psp2rela's own output for `RUBI00002` uses format 3 with addends past 22 bits (228 of them): under the Vita3K model 413 words of `LOAD 0` come out different.
+
+**The oracle**, `tools/vita/relpack/verify.py <original.velf> <packed.velf>`:
+1. The ELF header, the program headers and every loadable segment are the original's.
+2. Every relocation the packed table makes is one of the original's, under each model, with the addend of formats 6–9 read from memory. Every one it leaves out is a same-segment PC-relative one that doesn't change its word.
+3. Both tables, applied to the segments at the link address and at random 4 KiB-aligned bases (one layout with the segments' order swapped), under both models, give byte-identical segments.
+
+`--foreign` runs check 3 alone on another tool's output: psp2rela's for `RUBI00002` gives identical bytes under the console's model, so the decoder reads all ten formats as psp2rela writes them. `python -I -m unittest discover -s tools/vita/relpack/tests` covers synthetic tables (every format, the end-pointer and crowded cases, a changed word and a dropped entry that the oracle must fail) and the CMake chain with fake vitasdk tools.
+
+| velf (green, 2026-12-04) | Entries | Table | Packed | Formats 0/1/2/3/6/7/8/9 | Dropped PC-rel | From memory | Pack | Oracle |
+|---|---|---|---|---|---|---|---|---|
+| T2D il2cpp `TNFR00001` (`LOAD 0` 22.56 MiB) | 1,535,028 | 17.57 MiB | 1.94 MiB | 1 / 2 / 34,325 / 212,802 / 903 / 943 / 934 / 11,442 | 912,149 | 162,948 | 5.9 s | PASS |
+| T2D dn2cpp `TNFR00001-dn2cpp` (24.12 MiB) | 1,431,550 | 16.38 MiB | 2.85 MiB | 1 / 1 / 213,584 / 125,981 / 1,158 / 4,077 / 32,782 / 29,613 | 333,429 | 632,574 | 5.1 s | PASS |
+| Rubinite bench `RUBI00002` (5.48 MiB) | 273,390 | 3.13 MiB | 0.26 MiB | 0 / 3 / 2,038 / 24,588 / 890 / 2,019 / 5,300 / 5,871 | 105,862 | 116,312 | 0.8 s | PASS |
+| Rubinite `RUBI00001` (61.03 MiB) | 4,624,568 | 52.92 MiB | 4.43 MiB | 3 / 2 / 304,550 / 102,724 / 2,215 / 30,758 / 133,350 / 180,534 | 694,406 | 3,420,160 | 15.4 s | PASS (127 s) |
+
+`LOAD 0` and `LOAD 1` keep their sizes. Only the table shrinks. In `RUBI00001` most format 2 entries are the halves of `MOVW`/`MOVT` pairs into `.rodata` past 4 MiB (Vita3K's 22 bits).
+
+**Built and run with it** (2026-12-04; `RUBI00001` and `RUBI00002` from xob0t/radical#88's tree and its dn2cpp, `--vita-heap-mb 64`, GC stopping the world, `RADICAL_BENCH_ENTRY=RubCompat.RubBench::Run`):
+- **T2D il2cpp `TNFR00001`** (t2d-radical main, the whole armv7 pipeline). The table went from 17.69 to 1.97 MiB in 6.6 s, and the eboot from 16.04 to 11.09 MB. Vita3K, level 1 on `t2d-vita-level1.txt`: `RESULT exit 0` after 4,000 frames, the level drawn. On .139: `RESULT exit 0` after 2,400 frames.
+- **`RUBI00002`.** 3.13 MiB went to 0.26 MiB. Vita3K and .139: `RESULT exit 0`, `checks=PASS`.
+- **`RUBI00001`.** 52.95 MiB went to 4.44 MiB in 16.2 s; the eboot from 34.40 to 17.45 MB and the VPK from 31.9 to 16.5 MB. Vita3K: `RESULT exit 0`, `checks=PASS`. **On .139 it now starts**: `RESULT exit 0` 9.9 s after launch, `il2cpp_init` 444 ms, `checks=PASS`, lock 6.46×, singleton 5.05×. Unpacked, the console never started it: no `RESULT` in 180 s. That run didn't tell a table-size limit from a `LOAD 0` limit, and with the table packed the 61 MiB `LOAD 0` loads.
+- **Start-up A/B on .139.** One T2D VPK, the eboot alone differing (the same velf through `vita-make-fself`, packed or not), run interleaved, 600 frames each with an empty shader cache. Frame 0 came at 8.44 / 8.20 s packed and 10.12 / 8.27 s unpacked, and `il2cpp_init` took 1,056 / 1,046 ms packed and 1,062 / 1,141 ms unpacked. Packing costs no start-up time.
+- `vita-make-fself` is deterministic: the VPK's eboot is the packed velf's fself byte for byte.
 
 ## With a texture pack (on Vita3K)
 
