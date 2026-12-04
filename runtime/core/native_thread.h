@@ -73,7 +73,8 @@ private:
 
 // The process's threads, for reports of where the CPU went (PS Vita: kernel thread UIDs). NativeThread notes its
 // own; a host notes its main thread, and the GC's sceKernelCreateThread wrap notes every other one
-// (radical_note_thread, a weak C symbol there). Any thread; at most kMaxNotedThreads are kept. Elsewhere a no-op.
+// (radical_note_thread, a weak C symbol there). Any thread; at most kMaxNotedThreads are kept, and a
+// full table reuses the slots of threads that have ended. Elsewhere a no-op.
 constexpr size_t kMaxNotedThreads = 64;
 void note_thread(int uid);
 // One line: the noted threads that ran the most since the last call (or since they started), the CPU time of each,

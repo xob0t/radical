@@ -180,8 +180,22 @@ void note_thread(int uid) {
     const size_t n = std::min(g_noted_count.load(std::memory_order_acquire), kMaxNotedThreads);
     for (size_t i = 0; i < n; i++)
         if (g_noted[i].load(std::memory_order_relaxed) == uid) return;
-    const size_t at = g_noted_count.fetch_add(1, std::memory_order_acq_rel);
-    if (at < kMaxNotedThreads) g_noted[at].store(uid, std::memory_order_release);
+    if (g_noted_count.load(std::memory_order_acquire) < kMaxNotedThreads) {
+        const size_t at = g_noted_count.fetch_add(1, std::memory_order_acq_rel);
+        if (at < kMaxNotedThreads) {
+            g_noted[at].store(uid, std::memory_order_release);
+            return;
+        }
+    }
+    // Full: reuse the slot of a thread that has ended, so short-lived threads don't crowd out later ones.
+    for (size_t i = 0; i < kMaxNotedThreads; i++) {
+        int old = g_noted[i].load(std::memory_order_acquire);
+        if (old <= 0) continue;
+        SceKernelThreadInfo info{};
+        info.size = sizeof info;
+        if (sceKernelGetThreadInfo(old, &info) >= 0) continue;
+        if (g_noted[i].compare_exchange_strong(old, uid, std::memory_order_acq_rel)) return;
+    }
 #else
     (void)uid;
 #endif
