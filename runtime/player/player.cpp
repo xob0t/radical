@@ -1561,14 +1561,19 @@ std::vector<Il2CppClass*> required_components(Il2CppClass* klass) {
         if (result == managed::AttrLookup::unsupported) break;
         if (result == managed::AttrLookup::failed && !failed_at) failed_at = k;
     }
+    // A dn2cpp build (it exports il2cpp_array_data_ptr) without the filtered lookup predates it: its
+    // GetRequiredComponents has no invoker and answers null as if nothing were required. Fail, so it's
+    // logged and not cached, rather than trust that.
     if (result == managed::AttrLookup::unsupported && require &&
-        engine_required_components(klass, add) == managed::AttrLookup::failed)
+        (il2cpp::il2cpp_array_data_ptr || engine_required_components(klass, add) == managed::AttrLookup::failed))
         failed_at = klass;
     if (failed_at) {
         std::lock_guard<std::mutex> lock(mu);
         if (failed.insert(klass).second)
             RWARN("player", "can't read the [RequireComponent] attributes of %s; AddComponent<%s> adds only the ones"
-                  " it could read", managed::class_full_name(failed_at).c_str(), managed::class_full_name(klass).c_str());
+                  " it could read%s", managed::class_full_name(failed_at).c_str(), managed::class_full_name(klass).c_str(),
+                  il2cpp::il2cpp_array_data_ptr && !il2cpp::radical_custom_attrs_of_type
+                      ? " (this dn2cpp build predates radical_custom_attrs_of_type: rebuild it)" : "");
         return out;
     }
     std::lock_guard<std::mutex> lock(mu);
