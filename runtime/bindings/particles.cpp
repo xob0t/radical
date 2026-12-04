@@ -319,6 +319,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles_Injected(System.IntPtr,U
         p.start_lifetime = m.start_lifetime > 0 ? m.start_lifetime : std::max(m.lifetime, 1e-4f);
         p.start_color = m.start_color;
         p.seed = m.random_seed;
+        p.fresh = false;
         ps->particles.push_back(p);
     }
 }

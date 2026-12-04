@@ -35,7 +35,7 @@ enum : uint32_t { kSaltRow = 101, kSaltStartFrame, kSaltFrameCurve, kSaltFlipX, 
 // Reused across draws (submit_transient_draw copies them out synchronously): no allocation once warm.
 std::vector<uint16_t> g_indices;
 std::vector<uint32_t> g_order;
-std::vector<float> g_keys;
+std::vector<std::pair<float, uint32_t>> g_keys;  // (sort key, particle index): sorted in place, no temporary buffer
 std::vector<Vector3> g_pos;
 std::vector<Color> g_col;
 std::vector<Vector2> g_uv;
@@ -79,6 +79,27 @@ CameraBasis camera_basis(const Camera* cam) {
 }
 
 }  // namespace
+
+int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, float speed, int32_t frames) {
+    if (frames <= 1) return 0;
+    const uint32_t s = p.seed;
+    float fr = 0;
+    switch (ts.time_mode) {
+        case 1: fr = ts.frame_over_time.eval(speed_fraction(speed, ts.speed_range), rand01(s, kSaltFrameCurve)); break;
+        case 2: fr = std::fmod((p.start_lifetime - p.lifetime) * ts.fps / float(frames), 1.0f); break;
+        default: {
+            float tt = t * std::max(ts.cycles, 0.0f);
+            tt -= std::floor(tt);
+            if (t >= 1 && ts.cycles > 0) tt = 1;
+            fr = ts.frame_over_time.eval(tt, rand01(s, kSaltFrameCurve));
+            break;
+        }
+    }
+    int32_t frame = int32_t(std::floor(fr * float(frames)));
+    // Start frame is serialized as a fraction of the sheet, as frame over time is.
+    frame += int32_t(std::floor(ts.start_frame.eval(0, rand01(s, kSaltStartFrame)) * float(frames)));
+    return ((frame % frames) + frames) % frames;
+}
 
 ParticleSystem* system_of(const ParticleSystemRenderer* r) {
     if (!r || r->is_destroyed() || !r->game_object) return nullptr;
@@ -147,14 +168,18 @@ void draw_renderer(const ParticleSystemRenderer* r) {
         g_keys.resize(n);
         for (size_t i = 0; i < n; i++) {
             const Particle& p = ps->particles[i];
+            float key;
             switch (r->sort_mode) {
-                case 1: g_keys[i] = -length(f.to_world(p.position) - cam.pos); break;           // far first
-                case 2: g_keys[i] = p.start_lifetime - p.lifetime; break;                       // oldest last
-                case 3: g_keys[i] = p.lifetime - p.start_lifetime; break;                       // youngest last
-                default: g_keys[i] = -dot(f.to_world(p.position) - cam.pos, cam.forward); break; // depth: far first
+                case 1: key = -length(f.to_world(p.position) - cam.pos); break;            // far first
+                case 2: key = p.start_lifetime - p.lifetime; break;                        // oldest last
+                case 3: key = p.lifetime - p.start_lifetime; break;                        // youngest last
+                default: key = -dot(f.to_world(p.position) - cam.pos, cam.forward); break; // depth: far first
             }
+            g_keys[i] = {key, uint32_t(i)};
         }
-        std::stable_sort(g_order.begin(), g_order.end(), [](uint32_t a, uint32_t b) { return g_keys[a] < g_keys[b]; });
+        // The index breaks ties, so std::sort is stable here without std::stable_sort's buffer.
+        std::sort(g_keys.begin(), g_keys.end());
+        for (size_t i = 0; i < n; i++) g_order[i] = g_keys[i].second;
     }
 
     // Texture sheet.
@@ -239,26 +264,7 @@ void draw_renderer(const ParticleSystemRenderer* r) {
         float px = 0.5f, py = 0.5f;  // the quad's pivot (sprites)
         float aspect_x = 1, aspect_y = 1;
         if (sheet) {
-            float fr = 0;
-            switch (ts.time_mode) {
-                case 1: fr = ts.frame_over_time.eval(speed_fraction(speed, ts.speed_range), rand01(s, kSaltFrameCurve));
-                    break;
-                case 2: {
-                    const float age = p.start_lifetime - p.lifetime;
-                    fr = std::fmod(age * ts.fps / float(frames), 1.0f);
-                    break;
-                }
-                default: {
-                    float tt = t * std::max(ts.cycles, 0.0f);
-                    tt -= std::floor(tt);
-                    if (t >= 1 && ts.cycles > 0) tt = 1;
-                    fr = ts.frame_over_time.eval(tt, rand01(s, kSaltFrameCurve));
-                    break;
-                }
-            }
-            int32_t frame = int32_t(std::floor(fr * float(frames)));
-            frame += int32_t(ts.start_frame.eval(0, rand01(s, kSaltStartFrame)));
-            frame = ((frame % frames) + frames) % frames;
+            const int32_t frame = sheet_frame(ts, p, t, speed, frames);
             if (ts.mode == 1) {
                 if (const render::Sprite* sp = live_sprite(ts.sprite_ids[size_t(frame)])) {
                     const Vector4 uv = sp->outer_uvs();

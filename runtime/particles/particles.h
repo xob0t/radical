@@ -6,7 +6,10 @@
 //   GameObject draws it. The config is shared, copy-on-write, between a prefab's instances: a script setter
 //   (MainModule.duration, ...) gives the system its own copy first.
 // - Systems update once per frame at PreLateUpdate.ParticleSystemBeginUpdateAll (after Animators, before LateUpdate),
-//   in steps no longer than TimeManager's maximum particle timestep. Inactive GameObjects don't update.
+//   in steps no longer than TimeManager's maximum particle timestep. Only systems on active GameObjects are looked at
+//   (a list kept on activation changes; new systems wait in a pending list until the next update). A frame's sub-steps
+//   share the emitter's velocity over the whole frame; outside local space, new particles start where the emitter was
+//   at their birth within the step.
 // - Play On Awake plays a system when its GameObject becomes active (scene load, SetActive, Instantiate); deactivating
 //   it stops and clears it. Play, Stop, Pause, Clear, IsAlive and Simulate act on the system and, with children, on
 //   every ParticleSystem below it, as Unity's do.
@@ -26,7 +29,8 @@
 // direction), velocity over lifetime (linear, orbital, radial, speed modifier), limit velocity over lifetime, force
 // over lifetime, inherit velocity (initial), color over lifetime and by speed, size over lifetime and by speed,
 // rotation over lifetime and by speed, noise (a value-noise field, not Unity's exact one), texture sheet animation
-// (grid and sprites), sub-emitters (birth and death: a burst of the sub-system's emission at the particle).
+// (grid and sprites), sub-emitters (birth: the sub-system's rate and bursts over the parent particle's age, along its
+// path; death: the same schedule run from where it died, for one duration).
 // Not simulated (ignored): collision, triggers, external forces, lights, trails, custom data, lifetime by emitter
 // speed, ring buffer mode, mesh shapes, mesh render mode, custom vertex streams. See docs/plan.md.
 #pragma once
@@ -310,6 +314,17 @@ struct Particle {
     float start_lifetime;
     uint32_t start_color;       // RGBA8, r in the low byte
     uint32_t seed;              // the particle's randoms
+    bool fresh;                 // not yet updated: its birth sub-emitters start from age 0
+};
+
+// A death sub-emitter running at a fixed point: the sub-system's emission schedule (rate, bursts, duration) played
+// from where a parent particle died, in the sub-system's own steps.
+struct SubInstance {
+    Vector3 world_pos;
+    float time;                // seconds since the parent particle died
+    uint32_t seed;             // its randoms (rate phase, burst probabilities)
+    uint32_t color;            // inherited start colour (0xffffffff: none)
+    Vector3 size;              // inherited start size (x < 0: none)
 };
 
 // The xorshift128 generator Unity's Random uses.
@@ -347,6 +362,13 @@ public:
     bool was_active = false;     // activeInHierarchy the last time it was reconciled
     bool reconciled = false;     // seen at least once (Play On Awake handled)
     bool stop_pending = false;   // stopAction to run when the last particle dies
+    uint32_t generation = 0;     // bumped by every Play and (de)activation: a stop action queued before is stale
+    int32_t active_slot = -1;    // place in the active-systems list (simulate.cpp), -1 when not in it
+    bool pending = false;        // made but not yet reconciled (in the pending list)
+    std::vector<SubInstance> sub_instances;  // death sub-emitters running on this system (bounded)
+    // The emitter's world position at the end of the last frame (inherited velocity over whole frames).
+    Vector3 frame_last_pos{0, 0, 0};
+    bool has_frame_last_pos = false;
     // The emitter's world position at the last step (rate over distance, inherit velocity).
     Vector3 last_world_pos{0, 0, 0};
     bool has_last_pos = false;
