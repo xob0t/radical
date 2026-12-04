@@ -4,6 +4,7 @@
 
 #include "assets/settings.h"
 #include "core/object.h"
+#include "player/player.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -269,6 +270,22 @@ RADICAL_ICALL("UnityEngine.Canvas::UpdateCanvasRectTransform_Injected(System.Int
 
 // --- CanvasGroup ---------------------------------------------------------------------------
 
+namespace {
+// A property that changes tells the group's hierarchy (OnCanvasGroupChanged), as Unity's CanvasGroup does: Selectables
+// recompute whether their groups allow interaction.
+void notify_group_changed(CanvasGroup* cg) {
+    if (cg->enabled && cg->game_object && !cg->persistent_asset)
+        player::send_hierarchy_message(cg->game_object, "OnCanvasGroupChanged");
+}
+
+template <class T>
+void set_group_value(CanvasGroup* cg, T& field, T v) {
+    if (field == v) return;
+    field = v;
+    notify_group_changed(cg);
+}
+}  // namespace
+
 RADICAL_ICALL("UnityEngine.CanvasGroup::get_alpha_Injected(System.IntPtr)", float, canvas_group_get_alpha,
               (intptr_t self)) {
     auto* cg = object_cast<CanvasGroup>(self);
@@ -277,7 +294,12 @@ RADICAL_ICALL("UnityEngine.CanvasGroup::get_alpha_Injected(System.IntPtr)", floa
 
 RADICAL_ICALL("UnityEngine.CanvasGroup::set_alpha_Injected(System.IntPtr,System.Single)", void, canvas_group_set_alpha,
               (intptr_t self, float v)) {
-    if (auto* cg = object_cast<CanvasGroup>(self)) cg->alpha = v;
+    // Unity compares the raw value with the stored one, then stores it clamped to [0, 1] and notifies: a tween that
+    // overshoots to 1.1 every frame notifies every frame.
+    auto* cg = object_cast<CanvasGroup>(self);
+    if (!cg || cg->alpha == v) return;
+    cg->alpha = std::clamp(v, 0.0f, 1.0f);
+    notify_group_changed(cg);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasGroup::get_interactable_Injected(System.IntPtr)", bool, canvas_group_get_interactable,
@@ -288,7 +310,7 @@ RADICAL_ICALL("UnityEngine.CanvasGroup::get_interactable_Injected(System.IntPtr)
 
 RADICAL_ICALL("UnityEngine.CanvasGroup::set_interactable_Injected(System.IntPtr,System.Boolean)", void,
               canvas_group_set_interactable, (intptr_t self, bool v)) {
-    if (auto* cg = object_cast<CanvasGroup>(self)) cg->interactable = v;
+    if (auto* cg = object_cast<CanvasGroup>(self)) set_group_value(cg, cg->interactable, v);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasGroup::get_blocksRaycasts_Injected(System.IntPtr)", bool,
@@ -299,7 +321,7 @@ RADICAL_ICALL("UnityEngine.CanvasGroup::get_blocksRaycasts_Injected(System.IntPt
 
 RADICAL_ICALL("UnityEngine.CanvasGroup::set_blocksRaycasts_Injected(System.IntPtr,System.Boolean)", void,
               canvas_group_set_blocks_raycasts, (intptr_t self, bool v)) {
-    if (auto* cg = object_cast<CanvasGroup>(self)) cg->blocks_raycasts = v;
+    if (auto* cg = object_cast<CanvasGroup>(self)) set_group_value(cg, cg->blocks_raycasts, v);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasGroup::get_ignoreParentGroups_Injected(System.IntPtr)", bool,
@@ -310,7 +332,7 @@ RADICAL_ICALL("UnityEngine.CanvasGroup::get_ignoreParentGroups_Injected(System.I
 
 RADICAL_ICALL("UnityEngine.CanvasGroup::set_ignoreParentGroups_Injected(System.IntPtr,System.Boolean)", void,
               canvas_group_set_ignore_parent_groups, (intptr_t self, bool v)) {
-    if (auto* cg = object_cast<CanvasGroup>(self)) cg->ignore_parent_groups = v;
+    if (auto* cg = object_cast<CanvasGroup>(self)) set_group_value(cg, cg->ignore_parent_groups, v);
 }
 
 // --- CanvasRenderer ------------------------------------------------------------------------
