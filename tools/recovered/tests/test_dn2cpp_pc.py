@@ -9,6 +9,7 @@ Everything is written under work/tests/recovered.
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -259,6 +260,23 @@ namespace UnityEngine {
         static void InitializeSynchronizationContext() { Calls += 1; }
         static void ExecuteTasks() { Calls += 2; }
     }
+    public interface ICanvasRaycastFilter { bool IsRaycastLocationValid(int x); }
+    public sealed class CanvasGroup : Behaviour, ICanvasRaycastFilter {
+        public bool IsRaycastLocationValid(int x) { return x > 7; }
+    }
+}
+namespace UnityEngine.Events {
+    public abstract class BaseInvokableCall {}
+    public class InvokableCall<T1> : BaseInvokableCall {
+        public InvokableCall(UnityEngine.Object target, System.Reflection.MethodInfo theFunction) {}
+        public virtual void Invoke(T1 arg0) {}
+    }
+    public class CachedInvokableCall<T> : InvokableCall<T> {
+        readonly T m_Arg1;
+        public CachedInvokableCall(UnityEngine.Object target, System.Reflection.MethodInfo theFunction, T argument)
+            : base(target, theFunction) { m_Arg1 = argument; }
+        public override void Invoke(T arg0) { base.Invoke(m_Arg1); }
+    }
 }
 namespace UnityEngine.Playables {
     public class PlayableBehaviour {
@@ -339,6 +357,29 @@ namespace SecondGame {
         public int Ping(int x) { return x + 100; }
         public int UnpreservedDead(int x) { return x - 1; }
     }
+
+    // Persistent UnityEvent listener shapes: each UnityEngine.Object parameter type gets a
+    // CachedInvokableCall<T>; nothing else does.
+    public class ListenerArg : MonoBehaviour {}
+    public class StaticListenerArg : ScriptableObject {}
+    public class Outer { public class NestedListenerArg : MonoBehaviour {} }
+    public class GenericListenerArg<T> : MonoBehaviour {}
+    public class PlainListenerArg {}
+    public class Listener : MonoBehaviour {
+        public static UnityEngine.ICanvasRaycastFilter Filter;
+        public static bool Valid;
+        void Update() { Valid = Filter.IsRaycastLocationValid(9); }
+        public void OnArg(ListenerArg a) {}
+        static void OnStatic(StaticListenerArg a) {}
+        void OnNested(Outer.NestedListenerArg a) {}
+        void OnGeneric(GenericListenerArg<int> a) {}
+        void OnWidget(Shared.Widget a) {}
+        void OnPlain(PlainListenerArg a) {}
+        void OnList(System.Collections.Generic.List<PlainListenerArg> a) {}
+    }
+}
+namespace Shared {
+    public class Widget : UnityEngine.MonoBehaviour {}
 }
 """,
             encoding="utf-8",
@@ -352,7 +393,11 @@ namespace SecondGame {
 namespace MainGame {
     public class Entry : MonoBehaviour {
         void Awake() {}
+        void OnWidget(Shared.Widget a) {}  // this assembly's Shared.Widget, not SecondaryGame's
     }
+}
+namespace Shared {
+    public class Widget : UnityEngine.MonoBehaviour {}
 }
 """,
             encoding="utf-8",
@@ -422,6 +467,22 @@ namespace MainGame {
                 # Verify the method row has an actual invoker thunk (not nullptr, nullptr)
                 matched_lines = [ln for ln in gen_text.splitlines() if must_emit in ln and "_rad_inv_" in ln]
                 self.assertTrue(matched_lines, f"{must_emit} had no emitted body/invoker in generated C++")
+
+        # Engine objects' interface slots: CanvasGroup is never constructed in IL (the player makes it), yet
+        # ICanvasRaycastFilter dispatch reaches it.
+        self.assertRegex(gen_text, r"CanvasGroup_IsRaycastLocationValid_m[0-9]+", "CanvasGroup's interface body was not emitted")
+
+        # CachedInvokableCall<T> for every UnityEngine.Object listener parameter type, resolved by identity
+        # (two Shared.Widget types in two assemblies are two instantiations); none for other types.
+        calls = sorted(set(re.findall(r"CachedInvokableCall_(?!1_)[A-Za-z0-9_]+?(?=_f_m_Arg1)", gen_text)))
+        print("CachedInvokableCall instantiations:", calls)
+        for arg in ("UnityEngine_Object", "ListenerArg", "StaticListenerArg", "NestedListenerArg",
+                    "GenericListenerArg"):
+            with self.subTest(listener_arg=arg):
+                self.assertTrue(any(arg in c for c in calls), f"no CachedInvokableCall<{arg}>")
+        self.assertEqual(sum("Widget" in c for c in calls), 2, "Shared.Widget of each assembly")
+        self.assertFalse(any("PlainListenerArg" in c or "Collections" in c for c in calls),
+                         "a non-UnityEngine.Object parameter got a CachedInvokableCall")
 
         # Verify UnpreservedDead was NOT given an invoker when --no-root-all is active.
         dead_inv = [ln for ln in gen_text.splitlines() if '"UnpreservedDead"' in ln and "_rad_inv_" in ln]

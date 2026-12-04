@@ -55,6 +55,11 @@ Rect camera_pixel_rect(const Camera* c);
 Matrix4 camera_world_to_camera(const Camera* c);
 Matrix4 camera_projection(const Camera* c);  // GL-style
 Matrix4 camera_world_to_local_scaled(const Camera* c);
+// A screen point (pixels, origin bottom-left; z the distance from the camera) to world space.
+Vector3 camera_screen_to_world(const Camera* c, const Vector3& p);
+// Camera.ScreenPointToRay: from the near plane through the screen point, direction normalized.
+// Without a camera, from (x, y, 0) along +z.
+void camera_screen_point_to_ray(const Camera* c, float x, float y, Vector3& origin, Vector3& direction);
 Matrix4 transform_local_to_world(const Transform* t);
 Matrix4 transform_world_to_local(const Transform* t);
 

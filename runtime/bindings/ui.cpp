@@ -557,6 +557,15 @@ RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustPoint_Injected(Unity
     if (ret) *ret = point ? *point : Vector2{0, 0};
 }
 
+// RectTransformUtility.RectangleContainsScreenPoint (GraphicRaycaster's hit test). `offset` is
+// Graphic.raycastPadding (left, bottom, right, top), which shrinks the rect.
+RADICAL_ICALL("UnityEngine.RectTransformUtility::PointInRectangle_Injected(UnityEngine.Vector2&,System.IntPtr,System.IntPtr,UnityEngine.Vector4&)",
+              bool, rtu_point_in_rectangle, (const Vector2* sp, intptr_t rt_ptr, intptr_t cam_ptr, const Vector4* offset)) {
+    auto* rt = object_cast<RectTransform>(rt_ptr);
+    if (!rt || !sp) return false;
+    return rect_contains_screen_point(rt, *sp, object_cast<Camera>(cam_ptr), offset ? *offset : Vector4{0, 0, 0, 0});
+}
+
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetInheritedAlpha_Injected(System.IntPtr)", float, cr_get_inherited_alpha,
               (intptr_t self)) {
     auto* cr = object_cast<CanvasRenderer>(self);

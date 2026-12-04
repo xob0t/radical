@@ -2,6 +2,7 @@
 // (both Windows GameAssembly.dll and PS Vita static eboot.bin).
 using System.Reflection;
 using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
 using System.Text;
 
 namespace Dn2Cpp.Radical;
@@ -107,6 +108,7 @@ internal sealed class RadicalBackend : IEmitBackend
     private readonly HashSet<string> _preserveGlobalMessages = new(StringComparer.Ordinal);
     private readonly List<ClassInfo> _seededClasses = new();
     private readonly HashSet<ClassInfo> _seededListClasses = new();
+    private readonly List<ClassInfo> _seededInvokableCalls = new();
 
     public RadicalBackend(
         bool rootAllAppMethods = true,
@@ -294,6 +296,15 @@ internal sealed class RadicalBackend : IEmitBackend
         return false;
     }
 
+    private static bool HasAnyInterface(ClassInfo cls)
+    {
+        for (ClassInfo? cur = cls; cur is not null; cur = cur.BaseClass)
+        {
+            if (cur.Interfaces.Count > 0 || cur.ExternalInterfaceNames.Count > 0) return true;
+        }
+        return false;
+    }
+
     private static bool IsSerializationCallbackMethod(MethodInfo m)
         => m.Name == "OnBeforeSerialize"
            || m.Name == "OnAfterDeserialize"
@@ -371,10 +382,191 @@ internal sealed class RadicalBackend : IEmitBackend
         return false;
     }
 
+    // A persistent UnityEvent listener with an object argument runs through
+    // CachedInvokableCall<T>, T the argument's serialized type, which PersistentCall.GetObjectCall
+    // makes with MakeGenericType: no IL names the instantiation. The editor sets T to the parameter
+    // type of the listener, a one-parameter method (instance or static, any accessibility, as
+    // UnityEventBase.GetValidMethodInfo finds it) of the target's class, a UnityEngine.Object. So
+    // every UnityEngine.Object type such a method takes gets its instantiation: nested and closed
+    // generic types too, and UnityEngine.Object itself, the fallback for a type name that doesn't
+    // resolve. Nothing that can't be a UnityEngine.Object is instantiated.
+    private static IEnumerable<ClassInfo> PersistentObjectCallClasses(Compilation c)
+    {
+        var core = c.Modules.FirstOrDefault(m => m.AssemblyName == "UnityEngine.CoreModule");
+        if (core is null) yield break;
+        TypeDefinitionHandle template = default;
+        foreach (var h in core.GenericTemplates)
+        {
+            var td = core.Reader.GetTypeDefinition(h);
+            if (core.Reader.GetString(td.Namespace) == "UnityEngine.Events"
+                && core.Reader.GetString(td.Name) == "CachedInvokableCall`1")
+            {
+                template = h;
+                break;
+            }
+        }
+        if (template.IsNil) yield break;
+
+        // The methods' signatures are read raw and their types resolved by metadata identity: decoding
+        // them (EnsureMembers) would instantiate every generic they name, and root-all would then root
+        // those instantiations.
+        var scan = new ParameterScan(c);
+        var argTypes = new List<ClassInfo>();
+        var seen = new HashSet<ClassInfo>();
+        if (c.FindClassByFullName("UnityEngine.Object") is { } unityObject && seen.Add(unityObject))
+            argTypes.Add(unityObject);
+        foreach (var cls in c.Classes.ToList())
+        {
+            if (cls.Handle.IsNil || cls.IsInterface || cls.Context.TypeArgs.Length > 0) continue;
+            if (RadicalCallIntrinsics.IsCoreLibOrBcl(cls.Module.AssemblyName ?? "")) continue;
+            if (!InheritsFrom(cls, "UnityEngine.Object")) continue;
+            var reader = cls.Module.Reader;
+            foreach (var mh in reader.GetTypeDefinition(cls.Handle).GetMethods())
+            {
+                if (scan.UnityObjectParameter(cls.Module, reader.GetMethodDefinition(mh)) is { } arg && seen.Add(arg))
+                    argTypes.Add(arg);
+            }
+        }
+        foreach (var arg in argTypes)
+        {
+            var spec = c.Instantiate(core, template, new[] { TypeDesc.MakeClass(arg) });
+            c.EnsureCompleted(spec);
+            yield return spec;
+        }
+    }
+
+    // A signature type as metadata names it: a class, open template or primitive (Desc), or a generic
+    // instance (Template with Args). Null for anything else (arrays, pointers, type parameters).
+    private sealed record SigType(TypeDesc? Desc, TypeDesc? Template = null, SigType?[]? Args = null);
+
+    private sealed class ParameterScan : ISignatureTypeProvider<SigType?, object?>
+    {
+        private readonly Compilation _c;
+        private readonly Dictionary<MetadataReader, Module> _modules = new();
+        private readonly Dictionary<(Module, TypeDefinitionHandle), bool> _templateIsObject = new();
+
+        public ParameterScan(Compilation c)
+        {
+            _c = c;
+            foreach (var m in c.Modules)
+                _modules.TryAdd(m.Reader, m);
+        }
+
+        // The UnityEngine.Object class that a non-generic method's only parameter is, or null. A closed
+        // generic parameter type is instantiated here, and only when its definition derives from
+        // UnityEngine.Object.
+        public ClassInfo? UnityObjectParameter(Module module, MethodDefinition md)
+        {
+            var blob = module.Reader.GetBlobReader(md.Signature);
+            var header = blob.ReadSignatureHeader();
+            if (header.Kind != SignatureKind.Method || header.IsGeneric) return null;
+            blob.Reset();
+            var sig = new SignatureDecoder<SigType?, object?>(this, module.Reader, null).DecodeMethodSignature(ref blob);
+            if (sig.ParameterTypes.Length != 1 || sig.ParameterTypes[0] is not { } p) return null;
+            ClassInfo? cls = p.Template is { } t ? Instance(t, p.Args!)
+                : p.Desc is { Kind: TypeKind.Class } d ? d.Class : null;
+            if (cls is null || cls.IsInterface || cls.IsValueType) return null;
+            return InheritsFrom(cls, "UnityEngine.Object") ? cls : null;
+        }
+
+        private ClassInfo? Instance(TypeDesc template, SigType?[] args)
+        {
+            var module = template.TemplateModule!;
+            if (!TemplateIsObject(module, template.TemplateHandle)) return null;
+            var descs = new TypeDesc[args.Length];
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] is not { } a) return null;
+                // An argument that is itself a generic instance would be instantiated whatever it
+                // derives from: left out.
+                if (a.Template is not null) return null;
+                if (a.Desc is { Kind: TypeKind.Class or TypeKind.Primitive } d) descs[i] = d;
+                else return null;
+            }
+            var spec = _c.Instantiate(module, template.TemplateHandle, descs);
+            _c.EnsureCompleted(spec);  // its base chain, for the UnityEngine.Object test
+            return spec;
+        }
+
+        // Whether an open generic definition's base chain reaches UnityEngine.Object, read from
+        // metadata without instantiating anything.
+        private bool TemplateIsObject(Module module, TypeDefinitionHandle handle)
+        {
+            if (_templateIsObject.TryGetValue((module, handle), out bool known)) return known;
+            _templateIsObject[(module, handle)] = false;  // a cycle in broken metadata ends here
+            bool result = false;
+            var baseHandle = module.Reader.GetTypeDefinition(handle).BaseType;
+            if (!baseHandle.IsNil && BaseDefinition(module, baseHandle) is { } b)
+            {
+                result = b.Desc is { Kind: TypeKind.Class } d ? InheritsFrom(d.Class!, "UnityEngine.Object")
+                    : b.Template is { } t && TemplateIsObject(t.TemplateModule!, t.TemplateHandle);
+            }
+            _templateIsObject[(module, handle)] = result;
+            return result;
+        }
+
+        // A base type's definition: a class (Desc) or, for a generic base, its open template (Template).
+        private SigType? BaseDefinition(Module module, EntityHandle baseHandle)
+        {
+            switch (baseHandle.Kind)
+            {
+                case HandleKind.TypeDefinition:
+                    return Definition(module, (TypeDefinitionHandle)baseHandle);
+                case HandleKind.TypeReference:
+                    return _c.ResolveTypeRef(module, (TypeReferenceHandle)baseHandle) is { } r ? AsSigType(r) : null;
+                case HandleKind.TypeSpecification:
+                    var spec = module.Reader.GetTypeSpecification((TypeSpecificationHandle)baseHandle)
+                        .DecodeSignature(this, null);
+                    return spec?.Template is { } t ? new SigType(null, t) : spec;
+                default:
+                    return null;
+            }
+        }
+
+        private static SigType AsSigType(TypeDesc d) =>
+            d.Kind == TypeKind.Template ? new SigType(null, d) : new SigType(d);
+
+        private static SigType? Definition(Module module, TypeDefinitionHandle h)
+        {
+            if (module.ClassMap.TryGetValue(h, out var cls)) return new SigType(TypeDesc.MakeClass(cls));
+            if (module.GenericTemplates.Contains(h)) return new SigType(null, TypeDesc.MakeTemplate(module, h));
+            return null;
+        }
+
+        public SigType? GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind) =>
+            _modules.TryGetValue(reader, out var m) ? Definition(m, handle) : null;
+
+        public SigType? GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind) =>
+            _modules.TryGetValue(reader, out var m) && _c.ResolveTypeRef(m, handle) is { } r ? AsSigType(r) : null;
+
+        public SigType? GetGenericInstantiation(SigType? genericType, System.Collections.Immutable.ImmutableArray<SigType?> typeArguments) =>
+            genericType is { Template: { } t, Args: null } ? new SigType(null, t, typeArguments.ToArray()) : null;
+
+        public SigType? GetTypeFromSpecification(MetadataReader reader, object? genericContext, TypeSpecificationHandle handle, byte rawTypeKind) =>
+            reader.GetTypeSpecification(handle).DecodeSignature(this, genericContext);
+
+        public SigType? GetPrimitiveType(PrimitiveTypeCode typeCode) => new(TypeDesc.MakePrimitive(typeCode));
+        public SigType? GetModifiedType(SigType? modifier, SigType? unmodifiedType, bool isRequired) => unmodifiedType;
+        public SigType? GetSZArrayType(SigType? elementType) => null;
+        public SigType? GetArrayType(SigType? elementType, ArrayShape shape) => null;
+        public SigType? GetByReferenceType(SigType? elementType) => null;
+        public SigType? GetPointerType(SigType? elementType) => null;
+        public SigType? GetPinnedType(SigType? elementType) => null;
+        public SigType? GetGenericMethodParameter(object? genericContext, int index) => null;
+        public SigType? GetGenericTypeParameter(object? genericContext, int index) => null;
+        public SigType? GetFunctionPointerType(MethodSignature<SigType?> signature) => null;
+    }
+
     public IEnumerable<ClassInfo> ExternallyAllocatedClasses(Compilation c)
     {
         _seededClasses.Clear();
         _seededListClasses.Clear();
+        _seededInvokableCalls.Clear();
+        foreach (var call in PersistentObjectCallClasses(c))
+        {
+            _seededInvokableCalls.Add(call);
+            yield return call;
+        }
         var yielded = new HashSet<ClassInfo>();
         var worklist = new Queue<ClassInfo>();
         foreach (var cls in c.Classes.ToList())
@@ -403,7 +595,13 @@ internal sealed class RadicalBackend : IEmitBackend
                 || (!cls.IsAbstract && !cls.IsValueType && IsSerializableType(cls))
                 || (!cls.IsAbstract && !cls.IsValueType && isPreserved));
 
-            if (isUnityCore || isGameScript)
+            // Engine objects the player creates (a CanvasGroup from GetComponent) never run a
+            // newobj, yet managed code dispatches through their interfaces: Graphic.Raycast calls
+            // ICanvasRaycastFilter.IsRaycastLocationValid on every filter up the hierarchy.
+            bool isEngineObjectWithInterfaces = isCoreUnity && !cls.IsAbstract && !cls.IsValueType
+                && InheritsFrom(cls, "UnityEngine.Object") && HasAnyInterface(cls);
+
+            if (isUnityCore || isGameScript || isEngineObjectWithInterfaces)
             {
                 _seededClasses.Add(cls);
                 if (yielded.Add(cls))
@@ -502,6 +700,15 @@ internal sealed class RadicalBackend : IEmitBackend
 
     public IEnumerable<MethodInfo> AdditionalRootMethods(Compilation c)
     {
+        // PersistentCall.GetObjectCall finds the (Object, MethodInfo, T) constructor by reflection.
+        foreach (var call in _seededInvokableCalls)
+        {
+            foreach (var m in call.Methods.ToList())
+            {
+                if (!m.IsStatic && m.Rva != 0)
+                    yield return m;
+            }
+        }
         foreach (var cls in c.Classes.ToList())
         {
             if (IsOpenGenericClass(cls) || cls.IsInterface) continue;
