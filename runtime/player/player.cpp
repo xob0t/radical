@@ -22,7 +22,9 @@
 #include "core/platform.h"
 #include "gfx/device.h"
 #include "input/input.h"
+#include "player/player_loop.h"
 #include "player/report.h"
+#include "player/runtime_init.h"
 #include "player/screen.h"
 #include "player/stats.h"
 #include "player/test_calls.h"
@@ -2895,6 +2897,11 @@ void engine_managed_init() {
         icalls::set_phase("engine init " + what);
         managed::invoke(m, nullptr, nullptr, what.c_str());
     }
+    // [RuntimeInitializeOnLoadMethod]s up to the splash screen (player/runtime_init.h).
+    runtime_init::load(state.data_path);
+    runtime_init::run(runtime_init::SubsystemRegistration);
+    runtime_init::run(runtime_init::AfterAssembliesLoaded);
+    runtime_init::run(runtime_init::BeforeSplashScreen);
 }
 
 int run(const Options& options) {
@@ -2968,6 +2975,7 @@ int run(const Options& options) {
     for (MonoBehaviour* mb : scene_scripts) scene_script_ids.push_back(mb->instance_id);
     const int32_t initial_scene_handle = g_active_scene_handle;
     g_coro_frame = -1;
+    runtime_init::run(runtime_init::BeforeSceneLoad);  // the scene's objects exist; no Awake yet
     {
         profile::Scope timed(profile::counter("player: Awake and OnEnable"));
         for (int32_t id : scene_script_ids) {
@@ -2975,6 +2983,7 @@ int run(const Options& options) {
         }
     }
     if (initial_scene_handle > 0) fire_scene_loaded_event(initial_scene_handle, 0);
+    runtime_init::run(runtime_init::AfterSceneLoad);
     probe_progress("after scene Awake/OnEnable");
 
     double next_fixed_time = 0;  // the first fixed step runs at time 0, before the first Update
@@ -2988,13 +2997,18 @@ int run(const Options& options) {
         g_coro_frame = frame;
         icalls::trace_frame(frame);
         screen::begin_frame();
+        std::string where = "frame " + std::to_string(frame);
+        // The game's PlayerLoop systems run at their places between Radical's phases (player/player_loop.h).
+        player_loop::begin_frame(where);
+        player_loop::run_to(player_loop::Native::WaitForLastPresentationAndUpdateTime);
         timing::begin_frame(frame);
         stats::frame_begin(frame);
-        std::string where = "frame " + std::to_string(frame);
+        player_loop::run_to(player_loop::Native::UpdateInputManager);
         input::begin_frame(frame, state.unscaled_delta_time);
         test_calls::run_frame(frame);  // TEST-ONLY, off unless RADICAL_TEST_CALLS is set
         tick_async_scene_ops();
 
+        player_loop::run_to(player_loop::Native::ScriptRunDelayedStartupFrame);
         {
             static profile::Counter* const starts = profile::counter("player: Start");
             profile::Scope timed(starts);
@@ -3022,32 +3036,47 @@ int run(const Options& options) {
             state.fixed_time = next_fixed_time;
             next_fixed_time += state.fixed_delta_time;
             profile::Scope timed(fixed_updates);
+            player_loop::begin_fixed_step();
+            player_loop::run_to(player_loop::Native::ScriptRunBehaviourFixedUpdate);
             send_all(&Messages::fixed_update, "FixedUpdate", steps ? where + " step " + std::to_string(steps) : where);
+            player_loop::run_to(player_loop::Native::ScriptRunDelayedFixedFrameRate);
             tick_coroutines(WaitKind::FixedUpdate, where);
+            player_loop::end_fixed_step();
             steps++;
             state.fixed_steps++;
         }
         state.in_fixed_update = false;
+        player_loop::end_fixed_steps();
         {
             profile::Scope timed(updates);
+            player_loop::run_to(player_loop::Native::ScriptRunBehaviourUpdate);
             send_all(&Messages::update, "Update", where);
+            player_loop::run_to(player_loop::Native::ScriptRunDelayedDynamicFrameRate);
             tick_invokes(where);
             fire_completed_scene_ops();  // AsyncOperation.completed, with the coroutines after Update
             tick_coroutines(WaitKind::NextFrame, where);
+            player_loop::run_to(player_loop::Native::ScriptRunDelayedTasks);
+            player_loop::execute_synchronization_context_tasks();
+            player_loop::run_to(player_loop::Native::DirectorUpdate);
             update_directors(where);
+            player_loop::run_to(player_loop::Native::DirectorUpdateAnimationBegin);
             update_animators();
+            player_loop::run_to(player_loop::Native::ScriptRunBehaviourLateUpdate);
             send_all(&Messages::late_update, "LateUpdate", where);
         }
         flush_pending_destroys();
         {
             profile::Scope timed(rendering);
+            player_loop::run_to(player_loop::Native::FinishFrameRendering);
             render_cameras(where);
         }
+        player_loop::run_to(player_loop::Native::TriggerEndOfFrameCallbacks);
         tick_coroutines(WaitKind::EndOfFrame, where);
         {
             profile::Scope timed(audio_frame);
             audio::end_frame(state.unscaled_delta_time);
         }
+        player_loop::end_frame();
         // Safe point: rendering, the draw queue and every dispatch of the frame are done, so no
         // native frame holds a pointer to an object destroyed this frame (core/object.h).
         flush_graveyard();
@@ -3080,6 +3109,7 @@ int run(const Options& options) {
     if (last_frame > 0 && !(limited && last_frame + 1 == options.frames))
         probe_progress("frame " + std::to_string(last_frame) + " end");
     icalls::set_phase("shutdown");
+    player_loop::log_summary();
     flush_graveyard();
     save_player_prefs();
     audio::shutdown();

@@ -515,8 +515,10 @@ internal sealed class RadicalBackend : IEmitBackend
                 if (ShouldSkipMethodBody(cls, m)) continue;
 
                 bool isParamlessCtor = m.Name == ".ctor" && m.Signature.ParameterTypes.Length == 0;
+                // What the player calls in UnitySynchronizationContext: its installation at start-up, and the
+                // posted tasks every frame (Update.ScriptRunDelayedTasks, runtime/player/player_loop.h).
                 bool isEngineInit = cls.FullName == "UnityEngine.UnitySynchronizationContext"
-                    && m.Name == "InitializeSynchronizationContext";
+                    && (m.Name == "InitializeSynchronizationContext" || m.Name == "ExecuteTasks");
                 bool keep = isRootModule
                     || isEngineInit
                     || (isMonoBehaviour && (s_unityMessages.Contains(m.Name) || _preserveGlobalMessages.Contains(m.Name) || isParamlessCtor))

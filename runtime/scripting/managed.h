@@ -47,6 +47,8 @@ bool init();
 
 Il2CppClass* find_class(const char* ns, const char* name);
 Il2CppClass* find_class(const char* image, const char* ns, const char* name);
+// A loaded image by file name ("UnityEngine.CoreModule.dll"), or null.
+const Il2CppImage* find_image(const char* name);
 bool is_subclass(Il2CppClass* klass, Il2CppClass* base);  // klass == base counts
 
 // Cecil-style full names, as IL2CPP's generated code spells icall names:
@@ -132,6 +134,9 @@ struct ExceptionRecord {
     int count = 0;
 };
 const std::vector<ExceptionRecord>& exceptions();
+// Counts an exception that left managed code somewhere other than invoke() (dn2cpp code called straight through a
+// delegate's method pointer, where only a C++ catch sees it), with what is known of it.
+void record_exception(const char* what, const std::string& text);
 // Exception.StackTrace of a managed exception.
 std::string exception_stack_trace(Il2CppException* exc);
 
