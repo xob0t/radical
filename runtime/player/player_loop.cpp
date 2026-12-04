@@ -1,0 +1,643 @@
+#include "player/player_loop.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "core/log.h"
+#include "core/profile.h"
+#include "scripting/icalls.h"
+#include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
+
+namespace radical::player_loop {
+
+namespace {
+
+// Unity 6's default player loop for a standalone player: the top-level systems in order, each with its native
+// systems in order. A system whose type this version's UnityEngine.CoreModule lacks is still listed (with a null
+// type) so the tree keeps its shape in a stripped build, unless it is marked '?': those are newer than 6000.0
+// (InsightsUpdate, TilemapRendererEarlyUpdate, AccessibilityLateUpdate, RenderAs2DUpdate) and are listed only when
+// the type exists. Obsolete types (TimeUpdate.ProfilerStartFrame, Initialization.PlayerUpdateTime,
+// EarlyUpdate.ProfilerStartFrame, EarlyUpdate.TangoUpdate) are not in the default loop.
+constexpr const char* kTimeUpdate[] = {"WaitForLastPresentationAndUpdateTime"};
+constexpr const char* kInitialization[] = {"ProfilerStartFrame",  "UpdateCameraMotionVectors", "DirectorSampleTime",
+                                       "AsyncUploadTimeSlicedUpdate", "SynchronizeInputs", "SynchronizeState",
+                                       "XREarlyUpdate"};
+constexpr const char* kEarlyUpdate[] = {
+    "PollPlayerConnection",        "PollHtcsPlayerConnection",
+    "GpuTimestamp",                "AnalyticsCoreStatsUpdate",
+    "?InsightsUpdate",             "UnityWebRequestUpdate",
+    "ExecuteMainThreadJobs",       "ProcessMouseInWindow",
+    "ClearIntermediateRenderers",  "ClearLines",
+    "PresentBeforeUpdate",         "ResetFrameStatsAfterPresent",
+    "UpdateAsyncInstantiate",      "UpdateAsyncReadbackManager",
+    "UpdateStreamingManager",      "UpdateTextureStreamingManager",
+    "UpdatePreloading",            "UpdateContentLoading",
+    "RendererNotifyInvisible",     "PlayerCleanupCachedData",
+    "UpdateMainGameViewRect",      "UpdateCanvasRectTransform",
+    "XRUpdate",                    "UpdateInputManager",
+    "ProcessRemoteInput",          "ScriptRunDelayedStartupFrame",
+    "UpdateKinect",                "DeliverIosPlatformEvents",
+    "ARCoreUpdate",                "DispatchEventQueueEvents",
+    "Physics2DEarlyUpdate",        "PhysicsResetInterpolatedTransformPosition",
+    "SpriteAtlasManagerUpdate",    "?TilemapRendererEarlyUpdate",
+    "PerformanceAnalyticsUpdate",
+};
+constexpr const char* kFixedUpdate[] = {
+    "ClearLines",          "NewInputFixedUpdate",          "DirectorFixedSampleTime",
+    "AudioFixedUpdate",    "ScriptRunBehaviourFixedUpdate", "DirectorFixedUpdate",
+    "LegacyFixedAnimationUpdate", "XRFixedUpdate",          "PhysicsFixedUpdate",
+    "Physics2DFixedUpdate", "PhysicsClothFixedUpdate",      "DirectorFixedUpdatePostPhysics",
+    "ScriptRunDelayedFixedFrameRate",
+};
+constexpr const char* kPreUpdate[] = {
+    "PhysicsUpdate", "Physics2DUpdate", "PhysicsClothUpdate", "CheckTexFieldInput", "IMGUISendQueuedEvents",
+    "NewInputUpdate", "InputForUIUpdate", "SendMouseEvents", "AIUpdate", "WindUpdate", "UpdateVideo",
+};
+constexpr const char* kUpdate[] = {"ScriptRunBehaviourUpdate", "ScriptRunDelayedDynamicFrameRate", "ScriptRunDelayedTasks",
+                               "DirectorUpdate"};
+constexpr const char* kPreLateUpdate[] = {
+    "AIUpdatePostScript",       "DirectorUpdateAnimationBegin",  "LegacyAnimationUpdate",
+    "DirectorUpdateAnimationEnd", "DirectorDeferredEvaluate",    "AccessibilityUpdate",
+    "UIElementsUpdatePanels",   "EndGraphicsJobsAfterScriptUpdate", "ConstraintManagerUpdate",
+    "ParticleSystemBeginUpdateAll", "Physics2DLateUpdate",       "PhysicsLateUpdate",
+    "ScriptRunBehaviourLateUpdate",
+};
+constexpr const char* kPostLateUpdate[] = {
+    "PlayerSendFrameStarted",     "DirectorLateUpdate",        "ScriptRunDelayedDynamicFrameRate",
+    "PhysicsSkinnedClothBeginUpdate", "UpdateRectTransform",   "UpdateCanvasRectTransform",
+    "PlayerUpdateCanvases",       "?AccessibilityLateUpdate",  "UpdateAudio",
+    "VFXUpdate",                  "ParticleSystemEndUpdateAll", "EndGraphicsJobsAfterScriptLateUpdate",
+    "UpdateCustomRenderTextures", "XRPostLateUpdate",          "UpdateAllRenderers",
+    "UpdateLightProbeProxyVolumes", "EnlightenRuntimeUpdate",  "UpdateAllSkinnedMeshes",
+    "ProcessWebSendMessages",     "?RenderAs2DUpdate",         "SortingGroupsUpdate",
+    "UpdateVideoTextures",        "UpdateVideo",               "DirectorRenderImage",
+    "PlayerEmitCanvasGeometry",   "UIElementsRepaintPanels",   "PhysicsSkinnedClothFinishUpdate",
+    "FinishFrameRendering",       "BatchModeUpdate",           "UIElementsRenderBatchModeOffscreen",
+    "PlayerSendFrameComplete",    "UpdateCaptureScreenshot",   "PresentAfterDraw",
+    "ClearImmediateRenderers",    "PlayerSendFramePostPresent", "UpdateResolution",
+    "InputEndFrame",              "TriggerEndOfFrameCallbacks", "GUIClearEvents",
+    "ShaderHandleErrors",         "ResetInputAxis",            "ThreadedLoadingDebug",
+    "ProfilerSynchronizeStats",   "MemoryFrameMaintenance",    "ExecuteGameCenterCallbacks",
+    "XRPreEndFrame",              "ProfilerEndFrame",          "GraphicsWarmupPreloadedShaders",
+    "ObjectDispatcherPostLateUpdate",
+};
+
+struct Group {
+    const char* name;
+    const char* const* systems;
+    size_t count;
+};
+#define RADICAL_GROUP(n, a) {n, a, sizeof(a) / sizeof(a[0])}
+constexpr Group kGroups[] = {
+    RADICAL_GROUP("TimeUpdate", kTimeUpdate),       RADICAL_GROUP("Initialization", kInitialization),
+    RADICAL_GROUP("EarlyUpdate", kEarlyUpdate),     RADICAL_GROUP("FixedUpdate", kFixedUpdate),
+    RADICAL_GROUP("PreUpdate", kPreUpdate),         RADICAL_GROUP("Update", kUpdate),
+    RADICAL_GROUP("PreLateUpdate", kPreLateUpdate), RADICAL_GROUP("PostLateUpdate", kPostLateUpdate),
+};
+#undef RADICAL_GROUP
+
+// Every native system of the table gets a row; its updateFunction is the address of its slot here, an opaque native
+// pointer that tells Radical's systems apart from the game's once SetPlayerLoop hands the tree back.
+constexpr size_t kMaxRows = 256;
+constexpr size_t row_count() {
+    size_t n = 0;
+    for (const Group& g : kGroups) n += g.count;
+    return n;
+}
+static_assert(row_count() <= kMaxRows, "a slot per native system");
+uintptr_t g_native_slots[kMaxRows];
+uintptr_t g_fixed_loop_condition;  // FixedUpdate's loopConditionFunction (the per-step loop)
+
+const char* system_name(const char* s) { return *s == '?' ? s + 1 : s; }
+
+// Row of (group, system), -1 if not in the table.
+int row_of(const char* group, const char* system) {
+    int row = 0;
+    for (const Group& g : kGroups) {
+        for (size_t i = 0; i < g.count; i++, row++)
+            if (std::strcmp(g.name, group) == 0 && std::strcmp(system_name(g.systems[i]), system) == 0) return row;
+    }
+    return -1;
+}
+
+int row_of_slot(intptr_t fn) {
+    auto p = static_cast<uintptr_t>(fn);
+    auto base = reinterpret_cast<uintptr_t>(&g_native_slots[0]);
+    if (p < base || p >= base + sizeof(g_native_slots)) return -1;
+    return int((p - base) / sizeof(uintptr_t));
+}
+
+struct AnchorName {
+    const char* group;
+    const char* system;
+};
+const AnchorName kAnchors[] = {
+    {"TimeUpdate", "WaitForLastPresentationAndUpdateTime"},
+    {"EarlyUpdate", "UpdateInputManager"},
+    {"EarlyUpdate", "ScriptRunDelayedStartupFrame"},
+    {"FixedUpdate", nullptr},
+    {"FixedUpdate", "ScriptRunBehaviourFixedUpdate"},
+    {"FixedUpdate", "ScriptRunDelayedFixedFrameRate"},
+    {"Update", "ScriptRunBehaviourUpdate"},
+    {"Update", "ScriptRunDelayedDynamicFrameRate"},
+    {"Update", "ScriptRunDelayedTasks"},
+    {"Update", "DirectorUpdate"},
+    {"PreLateUpdate", "DirectorUpdateAnimationBegin"},
+    {"PreLateUpdate", "ScriptRunBehaviourLateUpdate"},
+    {"PostLateUpdate", "FinishFrameRendering"},
+    {"PostLateUpdate", "TriggerEndOfFrameCallbacks"},
+};
+static_assert(sizeof(kAnchors) / sizeof(kAnchors[0]) == size_t(Native::Count), "an anchor per Native");
+
+// --- The PlayerLoop types of UnityEngine.CoreModule ------------------------------------------------------------
+
+bool is_dn2cpp() { return il2cpp::il2cpp_array_data_ptr != nullptr; }
+
+std::map<std::string, Il2CppClass*> g_types;  // "Update" and "Update/ScriptRunBehaviourUpdate"
+bool g_types_indexed = false;
+
+// Finds the group types (UnityEngine.PlayerLoop.Update) and their nested system types, by declaring type. (dn2cpp
+// builds record declaring types since RadicalBackend reads them from metadata; older builds need a rebuild.)
+void index_types() {
+    if (g_types_indexed) return;
+    g_types_indexed = true;
+    const Il2CppImage* image = managed::find_image("UnityEngine.CoreModule.dll");
+    if (!image) return;
+    const size_t n = il2cpp::il2cpp_image_get_class_count(image);
+    for (size_t i = 0; i < n; i++) {
+        auto* k = const_cast<Il2CppClass*>(il2cpp::il2cpp_image_get_class(image, i));
+        if (!k) continue;
+        const char* name = il2cpp::il2cpp_class_get_name(k);
+        if (Il2CppClass* decl = il2cpp::il2cpp_class_get_declaring_type(k)) {
+            const char* dns = il2cpp::il2cpp_class_get_namespace(decl);
+            if (dns && std::strcmp(dns, "UnityEngine.PlayerLoop") == 0 && !il2cpp::il2cpp_class_get_declaring_type(decl))
+                g_types.emplace(std::string(il2cpp::il2cpp_class_get_name(decl)) + "/" + name, k);
+            continue;
+        }
+        const char* ns = il2cpp::il2cpp_class_get_namespace(k);
+        if (ns && std::strcmp(ns, "UnityEngine.PlayerLoop") == 0) g_types.emplace(name, k);
+    }
+    RLOG("playerloop", "UnityEngine.PlayerLoop: %zu types in UnityEngine.CoreModule", g_types.size());
+}
+
+Il2CppClass* type_class(const std::string& path) {
+    index_types();
+    auto it = g_types.find(path);
+    return it == g_types.end() ? nullptr : it->second;
+}
+
+Il2CppObject* type_object(Il2CppClass* k) {
+    return k ? il2cpp::il2cpp_type_get_object(il2cpp::il2cpp_class_get_type(k)) : nullptr;
+}
+
+// --- Trees -----------------------------------------------------------------------------------------------------
+
+// One system of a tree, in depth-first order (PlayerLoopSystemInternal).
+struct Node {
+    Il2CppGCHandle type = nullptr;      // strong handle of its System.Type, or null
+    Il2CppGCHandle delegate = nullptr;  // strong handle of its updateDelegate, or null
+    intptr_t update_function = 0;
+    intptr_t loop_condition = 0;
+    int32_t descendants = 0;  // numSubSystems: every system below it, not just its children
+    int row = -1;             // Radical's native system, or -1
+    std::string label;
+    // Set once with the tree, so a frame's calls neither allocate nor look anything up:
+    std::string what;                    // "PlayerLoop <label>": names the system in phases and exception records
+    const MethodInfo* invoke = nullptr;  // IL2CPP: its delegate's Invoke
+    uint64_t calls = 0;
+};
+
+// A system of the default tree, before it becomes a managed array.
+struct DefaultNode {
+    Il2CppClass* klass;
+    intptr_t update_function;
+    intptr_t loop_condition;
+    int32_t descendants;
+};
+
+std::vector<DefaultNode> default_tree() {
+    std::vector<DefaultNode> out;
+    out.push_back({nullptr, 0, 0, 0});  // the root
+    int row = 0;
+    for (const Group& g : kGroups) {
+        const size_t at = out.size();
+        out.push_back({type_class(g.name), 0,
+                       std::strcmp(g.name, "FixedUpdate") == 0 ? intptr_t(&g_fixed_loop_condition) : 0, 0});
+        for (size_t i = 0; i < g.count; i++, row++) {
+            const char* name = system_name(g.systems[i]);
+            Il2CppClass* k = type_class(std::string(g.name) + "/" + name);
+            if (!k && g.systems[i][0] == '?') continue;
+            out.push_back({k, intptr_t(&g_native_slots[row]), 0, 0});
+        }
+        out[at].descendants = int32_t(out.size() - at - 1);
+    }
+    out[0].descendants = int32_t(out.size() - 1);
+    return out;
+}
+
+// TEST-ONLY (set_tree_for_test): called instead of a managed system's delegate, which is then not a GC handle.
+void (*g_test_run)(size_t index) = nullptr;
+
+void free_tree(std::vector<Node>& tree) {
+    for (Node& n : tree) {
+        if (g_test_run) continue;
+        if (n.type) il2cpp::il2cpp_gchandle_free(n.type);
+        if (n.delegate) il2cpp::il2cpp_gchandle_free(n.delegate);
+    }
+    tree.clear();
+}
+
+// The tree the frame runs, and the one SetPlayerLoop set since (applied at the next frame's start).
+std::vector<Node> g_active;
+std::vector<Node> g_pending;
+bool g_has_pending = false;
+bool g_set = false;  // SetPlayerLoop has been called: g_active/g_pending, not the default, is current
+
+// The frame's walk over g_active.
+bool g_has_delegates = false;
+int g_anchor_pos[size_t(Native::Count)];
+size_t g_cursor = 0;
+std::string g_where;
+
+// UnityEngine.LowLevel.PlayerLoopSystemInternal's layout.
+struct Layout {
+    Il2CppClass* klass = nullptr;
+    size_t type = 0, delegate = 0, update_function = 0, loop_condition = 0, num_sub_systems = 0;
+    size_t stride = 0;
+    bool ok = false;
+};
+
+const Layout& layout() {
+    static Layout l;
+    static bool done = false;
+    if (done) return l;
+    done = true;
+    l.klass = managed::find_class("UnityEngine.CoreModule.dll", "UnityEngine.LowLevel", "PlayerLoopSystemInternal");
+    if (!l.klass) {
+        RWARN("playerloop", "UnityEngine.LowLevel.PlayerLoopSystemInternal not found");
+        return l;
+    }
+    const size_t header = managed::object_header_size();
+    auto off = [&](const char* name, size_t* out) {
+        FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(l.klass, name);
+        if (!f) return false;
+        *out = il2cpp::il2cpp_field_get_offset(f) - header;
+        return true;
+    };
+    l.ok = off("type", &l.type) && off("updateDelegate", &l.delegate) && off("updateFunction", &l.update_function) &&
+           off("loopConditionFunction", &l.loop_condition) && off("numSubSystems", &l.num_sub_systems);
+    l.stride = size_t(il2cpp::il2cpp_class_array_element_size(l.klass));
+    if (!l.ok || !l.stride) {
+        RWARN("playerloop", "PlayerLoopSystemInternal: unexpected layout");
+        l.ok = false;
+    }
+    return l;
+}
+
+std::string type_label(Il2CppObject* type) {
+    if (!type) return std::string();
+    Il2CppClass* k = il2cpp::il2cpp_class_from_system_type(reinterpret_cast<Il2CppReflectionType*>(type));
+    return k ? managed::class_full_name(k) : std::string("?");
+}
+
+struct ArrayEntry {
+    Il2CppObject* type;
+    Il2CppObject* delegate;
+    intptr_t update_function, loop_condition;
+    int32_t descendants;
+};
+
+Il2CppArray* make_array(const std::vector<ArrayEntry>& entries) {
+    const Layout& l = layout();
+    if (!l.ok) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(l.klass, entries.size());
+    if (!arr) return nullptr;
+    auto* data = static_cast<uint8_t*>(managed::array_data(arr));
+    auto* holder = reinterpret_cast<Il2CppObject*>(arr);
+    for (size_t i = 0; i < entries.size(); i++) {
+        uint8_t* e = data + i * l.stride;
+        managed::store_ref(holder, e + l.type, entries[i].type);
+        managed::store_ref(holder, e + l.delegate, entries[i].delegate);
+        std::memcpy(e + l.update_function, &entries[i].update_function, sizeof(intptr_t));
+        std::memcpy(e + l.loop_condition, &entries[i].loop_condition, sizeof(intptr_t));
+        std::memcpy(e + l.num_sub_systems, &entries[i].descendants, sizeof(int32_t));
+    }
+    return arr;
+}
+
+Il2CppArray* default_array() {
+    std::vector<DefaultNode> tree = default_tree();
+    std::vector<ArrayEntry> entries;
+    entries.reserve(tree.size());
+    for (const DefaultNode& n : tree)
+        entries.push_back({type_object(n.klass), nullptr, n.update_function, n.loop_condition, n.descendants});
+    return make_array(entries);
+}
+
+Il2CppArray* tree_array(const std::vector<Node>& tree) {
+    std::vector<ArrayEntry> entries;
+    entries.reserve(tree.size());
+    for (const Node& n : tree)
+        entries.push_back({n.type ? il2cpp::il2cpp_gchandle_get_target(n.type) : nullptr,
+                           n.delegate ? il2cpp::il2cpp_gchandle_get_target(n.delegate) : nullptr, n.update_function,
+                           n.loop_condition, n.descendants});
+    return make_array(entries);
+}
+
+// Labels a tree's systems: "UnityEngine.PlayerLoop.Update/ScriptRunBehaviourUpdate" for Radical's own, the type's
+// name (and its group's) for the game's.
+void label_tree(std::vector<Node>& tree) {
+    std::vector<size_t> parents;  // ancestors still open at i
+    for (size_t i = 0; i < tree.size(); i++) {
+        while (!parents.empty() && i > parents.back() + size_t(tree[parents.back()].descendants)) parents.pop_back();
+        Node& n = tree[i];
+        if (n.label.empty()) n.label = "(no type)";
+        if (parents.size() >= 2) n.label = tree[parents[1]].label + "/" + n.label;  // parents[0] is the root
+        n.what = "PlayerLoop " + n.label;
+        parents.push_back(i);
+    }
+}
+
+void log_tree_change(const std::vector<Node>& tree) {
+    size_t managed_systems = 0;
+    for (const Node& n : tree)
+        if (n.delegate) managed_systems++;
+    RLOG("playerloop", "SetPlayerLoop: %zu systems, %zu with an update delegate", tree.size(), managed_systems);
+    for (size_t i = 0; i < tree.size(); i++)
+        if (tree[i].delegate) RLOG("playerloop", "  [%zu] %s", i, tree[i].label.c_str());
+}
+
+void set_tree(Il2CppArray* arr) {
+    const Layout& l = layout();
+    if (!l.ok) return;
+    std::vector<Node> tree;
+    const uint32_t n = arr ? il2cpp::il2cpp_array_length(arr) : 0;
+    auto* data = static_cast<uint8_t*>(managed::array_data(arr));
+    tree.resize(n);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t* e = data + size_t(i) * l.stride;
+        Node& node = tree[i];
+        Il2CppObject* type = *reinterpret_cast<Il2CppObject* const*>(e + l.type);
+        Il2CppObject* del = *reinterpret_cast<Il2CppObject* const*>(e + l.delegate);
+        std::memcpy(&node.update_function, e + l.update_function, sizeof(intptr_t));
+        std::memcpy(&node.loop_condition, e + l.loop_condition, sizeof(intptr_t));
+        std::memcpy(&node.descendants, e + l.num_sub_systems, sizeof(int32_t));
+        // A malformed count would make the walk leave the array: keep every subtree inside it.
+        node.descendants = std::max<int32_t>(0, std::min<int32_t>(node.descendants, int32_t(n - i - 1)));
+        node.label = type_label(type);
+        if (type) node.type = il2cpp::il2cpp_gchandle_new(type, false);
+        if (del) node.delegate = il2cpp::il2cpp_gchandle_new(del, false);
+        if (del && !is_dn2cpp())
+            node.invoke = il2cpp::il2cpp_class_get_method_from_name(il2cpp::il2cpp_object_get_class(del), "Invoke", 0);
+        node.row = row_of_slot(node.update_function);
+    }
+    label_tree(tree);
+    log_tree_change(tree);
+    free_tree(g_pending);
+    g_pending = std::move(tree);
+    g_has_pending = true;
+    g_set = true;
+}
+
+// Where Radical's anchors are in g_active (-1: removed).
+void locate_anchors() {
+    int anchor_rows[size_t(Native::Count)];
+    for (size_t a = 0; a < size_t(Native::Count); a++)
+        anchor_rows[a] = kAnchors[a].system ? row_of(kAnchors[a].group, kAnchors[a].system) : -1;
+    for (int& p : g_anchor_pos) p = -1;
+    Il2CppClass* fixed_class = type_class("FixedUpdate");
+    for (size_t i = 0; i < g_active.size(); i++) {
+        const Node& n = g_active[i];
+        for (size_t a = 0; a < size_t(Native::Count); a++) {
+            if (g_anchor_pos[a] >= 0) continue;
+            if (anchor_rows[a] >= 0 && n.row == anchor_rows[a]) g_anchor_pos[a] = int(i);
+        }
+        const size_t fixed = size_t(Native::FixedUpdateGroup);
+        if (g_anchor_pos[fixed] < 0) {
+            bool is_fixed = n.loop_condition == intptr_t(&g_fixed_loop_condition);
+            if (!is_fixed && fixed_class && n.type) {
+                Il2CppObject* t = il2cpp::il2cpp_gchandle_get_target(n.type);
+                is_fixed = t && t == type_object(fixed_class);
+            }
+            if (is_fixed) g_anchor_pos[fixed] = int(i);
+        }
+    }
+}
+
+// --- Running the game's systems --------------------------------------------------------------------------------
+
+// dn2cpp: calls a delegate's invocation list the way dn2cpp's generated invokers do (prev first, then
+// method(target)). No catch here: as in .NET, an exception out of one handler skips the rest of the list.
+void call_dn2cpp_delegate(Il2CppObject* del, size_t header) {
+    auto* base = reinterpret_cast<uint8_t*>(del);
+    void* target = *reinterpret_cast<void**>(base + header);
+    void* method = *reinterpret_cast<void**>(base + header + sizeof(void*));
+    auto* prev = *reinterpret_cast<Il2CppObject**>(base + header + 2 * sizeof(void*));
+    if (prev) call_dn2cpp_delegate(prev, header);
+    if (method) reinterpret_cast<void (*)(void*)>(method)(target);
+}
+
+// The whole invocation list; false if an exception left it.
+bool call_dn2cpp_update_function(Il2CppObject* del, size_t header) {
+    try {
+        call_dn2cpp_delegate(del, header);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Calls a system's UpdateFunction (a void() delegate). IL2CPP: its Invoke, exceptions caught and counted by
+// managed::invoke. dn2cpp: through its method pointers, an exception counted here.
+void invoke_update_function(const Node& n, Il2CppObject* del) {
+    if (!is_dn2cpp()) {
+        if (n.invoke) managed::invoke(n.invoke, del, nullptr, n.what.c_str());
+        return;
+    }
+    managed::DispatchScope dispatch;
+    if (!call_dn2cpp_update_function(del, managed::object_header_size()))
+        managed::record_exception(n.what.c_str(), "managed exception out of a PlayerLoop system (dn2cpp; no details)");
+}
+
+// Sets the phase "<where> <what>" without allocating.
+void set_system_phase(const std::string& what) {
+    char buf[256];
+    size_t len = std::min(g_where.size(), sizeof buf - 1);
+    std::memcpy(buf, g_where.data(), len);
+    if (len < sizeof buf - 1) buf[len++] = ' ';
+    const size_t w = std::min(what.size(), sizeof buf - 1 - len);
+    std::memcpy(buf + len, what.data(), w);
+    icalls::set_phase(buf, len + w);
+}
+
+void run_range(size_t from, size_t to) {
+    to = std::min(to, g_active.size());
+    if (from >= to) return;
+    static profile::Counter* const counter = profile::counter("player: PlayerLoop systems");
+    profile::Scope timed(counter);
+    char saved[256];
+    bool phase_set = false;
+    for (size_t i = from; i < to; i++) {
+        Node& n = g_active[i];
+        if (!n.delegate) continue;
+        if (g_test_run) {
+            n.calls++;
+            g_test_run(i);
+            continue;
+        }
+        Il2CppObject* del = il2cpp::il2cpp_gchandle_get_target(n.delegate);
+        if (!del) continue;
+        if (!phase_set) {
+            icalls::current_phase_copy(saved, sizeof saved);
+            phase_set = true;
+        }
+        n.calls++;
+        set_system_phase(n.what);
+        invoke_update_function(n, del);
+    }
+    if (phase_set) icalls::set_phase(saved, std::strlen(saved));
+}
+
+size_t subtree_end(size_t i) { return i + 1 + size_t(g_active[i].descendants); }
+
+}  // namespace
+
+void begin_frame(const std::string& where) {
+    if (g_has_pending) {
+        free_tree(g_active);
+        g_active = std::move(g_pending);
+        g_pending.clear();
+        g_has_pending = false;
+        g_has_delegates = std::any_of(g_active.begin(), g_active.end(), [](const Node& n) { return n.delegate; });
+        locate_anchors();
+    }
+    g_cursor = 1;  // past the root
+    if (g_has_delegates) g_where = where;
+}
+
+void run_to(Native n) {
+    if (!g_has_delegates) return;
+    const int p = g_anchor_pos[size_t(n)];
+    if (p < 0 || size_t(p) < g_cursor) return;
+    run_range(g_cursor, size_t(p));
+    g_cursor = size_t(p) + 1;
+}
+
+void enter_fixed_update() {
+    if (!g_has_delegates) return;
+    const int g = g_anchor_pos[size_t(Native::FixedUpdateGroup)];
+    if (g < 0 || g_cursor > size_t(g)) return;
+    run_range(g_cursor, size_t(g));
+    g_cursor = size_t(g);
+}
+
+void begin_fixed_step() {
+    if (!g_has_delegates) return;
+    const int g = g_anchor_pos[size_t(Native::FixedUpdateGroup)];
+    if (g < 0) return;
+    if (g_cursor <= size_t(g)) run_range(g_cursor, size_t(g));
+    run_range(size_t(g), size_t(g) + 1);  // the group's own delegate, if it has one
+    g_cursor = size_t(g) + 1;
+}
+
+void end_fixed_step() {
+    if (!g_has_delegates) return;
+    const int g = g_anchor_pos[size_t(Native::FixedUpdateGroup)];
+    if (g < 0) return;
+    const size_t end = subtree_end(size_t(g));
+    if (g_cursor < end) run_range(g_cursor, end);
+    g_cursor = std::max(g_cursor, end);
+}
+
+void end_fixed_steps() {
+    if (!g_has_delegates) return;
+    const int g = g_anchor_pos[size_t(Native::FixedUpdateGroup)];
+    if (g < 0) return;
+    if (g_cursor <= size_t(g)) run_range(g_cursor, size_t(g));  // no step this frame: what comes before it only
+    g_cursor = std::max(g_cursor, subtree_end(size_t(g)));
+}
+
+void end_frame() {
+    if (!g_has_delegates) return;
+    run_range(g_cursor, g_active.size());
+    g_cursor = g_active.size();
+}
+
+void log_summary() {
+    if (!g_set) return;
+    size_t managed_systems = 0;
+    for (const Node& n : g_active)
+        if (n.delegate) managed_systems++;
+    RLOG("playerloop", "player loop at the end: %zu systems, %zu with an update delegate%s", g_active.size(),
+         managed_systems, g_has_pending ? " (a newer SetPlayerLoop not yet applied)" : "");
+    for (const Node& n : g_active)
+        if (n.delegate)
+            RLOG("playerloop", "  %s: ran %llu times", n.label.c_str(), static_cast<unsigned long long>(n.calls));
+}
+
+void execute_synchronization_context_tasks() {
+    static const MethodInfo* method = nullptr;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        if (Il2CppClass* k = managed::find_class("UnityEngine.CoreModule.dll", "UnityEngine", "UnitySynchronizationContext"))
+            method = il2cpp::il2cpp_class_get_method_from_name(k, "ExecuteTasks", 0);
+        if (!method) RLOG("playerloop", "UnitySynchronizationContext.ExecuteTasks not found: posted tasks won't run");
+    }
+    if (method) managed::invoke(method, nullptr, nullptr, "UnitySynchronizationContext.ExecuteTasks");
+}
+
+bool call_dn2cpp_delegate_for_test(void* del, size_t header) {
+    return call_dn2cpp_update_function(static_cast<Il2CppObject*>(del), header);
+}
+
+void set_tree_for_test(const std::vector<TestSystem>& tree, void (*on_run)(size_t index)) {
+    g_test_run = on_run;
+    std::vector<Node> nodes(tree.size());
+    for (size_t i = 0; i < tree.size(); i++) {
+        const TestSystem& t = tree[i];
+        Node& n = nodes[i];
+        n.descendants = t.descendants;
+        if (t.managed) n.delegate = reinterpret_cast<Il2CppGCHandle>(uintptr_t(1));
+        if (t.group && t.system) {
+            n.row = row_of(t.group, t.system);
+            if (n.row >= 0) n.update_function = intptr_t(&g_native_slots[n.row]);
+        }
+        if (t.fixed_group) n.loop_condition = intptr_t(&g_fixed_loop_condition);
+        n.label = t.system ? t.system : (t.group ? t.group : "test");
+        n.what = "PlayerLoop " + n.label;
+    }
+    free_tree(g_pending);
+    g_pending = std::move(nodes);
+    g_has_pending = true;
+    g_set = true;
+}
+
+}  // namespace radical::player_loop
+
+using namespace radical;
+
+// PlayerLoop.GetDefaultPlayerLoop: Unity's default tree for this version, with Radical's native systems.
+RADICAL_ICALL("UnityEngine.LowLevel.PlayerLoop::GetDefaultPlayerLoopInternal()", Il2CppArray*,
+              player_loop_get_default, ()) {
+    return player_loop::default_array();
+}
+
+// PlayerLoop.GetCurrentPlayerLoop: the last tree SetPlayerLoop set (even if it takes effect next frame), else the
+// default.
+RADICAL_ICALL("UnityEngine.LowLevel.PlayerLoop::GetCurrentPlayerLoopInternal()", Il2CppArray*,
+              player_loop_get_current, ()) {
+    using namespace player_loop;
+    if (!g_set) return default_array();
+    return tree_array(g_has_pending ? g_pending : g_active);
+}
+
+RADICAL_ICALL("UnityEngine.LowLevel.PlayerLoop::SetPlayerLoopInternal(UnityEngine.LowLevel.PlayerLoopSystemInternal[])",
+              void, player_loop_set, (Il2CppArray * loop)) {
+    player_loop::set_tree(loop);
+}

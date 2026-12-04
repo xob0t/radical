@@ -161,17 +161,38 @@ Il2CppClass* list_element(Il2CppClass* list) {
 
 TypeInfo classify(const Il2CppType* type, bool as_element);
 
+// BCL types Unity's serializer writes: the primitives, string and List<T>. A field of one of these
+// that reaches unresolved_type has lost its metadata (a placeholder class where the primitive should
+// be), not a type Unity leaves out.
+bool unity_serialized_bcl_type(const char* ns, const char* name) {
+    if (std::strcmp(ns, "System") == 0) {
+        static const char* names[] = {"Boolean", "Char",   "SByte",  "Byte",   "Int16",  "UInt16", "Int32",
+                                      "UInt32",  "Int64",  "UInt64", "Single", "Double", "String"};
+        for (const char* n : names)
+            if (std::strcmp(n, name) == 0) return true;
+        return false;
+    }
+    // List<T> is "List`1" with metadata, but dn2cpp names a metadata-less instantiation "List_<arg>".
+    return std::strcmp(ns, "System.Collections.Generic") == 0 &&
+           (std::strncmp(name, "List`1", 6) == 0 ||
+            (std::strncmp(name, "List_", 5) == 0 && std::strncmp(name, "List_Enumerator_", 16) != 0));
+}
+
 // A field type with no class metadata in this build (an AOT backend left it out). Unity may write
 // anything from zero bytes to a nested struct for it, so reading on would desync every later field:
-// stop instead. CoreLib/BCL types are the exception, since Unity serializes none of them beyond the
-// primitives, string and List<T> handled before this.
+// stop instead. The exception is a CoreLib/BCL type Unity never serializes (DateTime, Dictionary,
+// delegates ...): it isn't in the field plan at all. A primitive, string or List<T> is serialized,
+// so it stops the read like any other unresolved type.
 TypeInfo unresolved_type(Il2CppClass* k, TypeInfo ti) {
     Il2CppClass* outer = k;
     while (Il2CppClass* decl = il2cpp::il2cpp_class_get_declaring_type(outer)) outer = decl;
     const char* ns = il2cpp::il2cpp_class_get_namespace(outer);
-    if (ns && (std::strcmp(ns, "System") == 0 || std::strncmp(ns, "System.", 7) == 0 ||
-               std::strcmp(ns, "Microsoft") == 0 || std::strncmp(ns, "Microsoft.", 10) == 0 ||
-               std::strncmp(ns, "Internal", 8) == 0 || std::strncmp(ns, "Dn2Cpp", 6) == 0))
+    const char* n = il2cpp::il2cpp_class_get_name(k);
+    bool serialized = outer == k && ns && n && unity_serialized_bcl_type(ns, n);
+    if (!serialized && ns &&
+        (std::strcmp(ns, "System") == 0 || std::strncmp(ns, "System.", 7) == 0 ||
+         std::strcmp(ns, "Microsoft") == 0 || std::strncmp(ns, "Microsoft.", 10) == 0 ||
+         std::strncmp(ns, "Internal", 8) == 0 || std::strncmp(ns, "Dn2Cpp", 6) == 0))
         return ti;
     std::string name = managed::class_full_name(k);
     ti.kind = Kind::Unsupported;

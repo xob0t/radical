@@ -205,14 +205,16 @@ void set_game_module(uintptr_t base, uintptr_t size) {
     g_game_size = size;
 }
 
-void set_phase(const std::string& phase) {
+void set_phase(const std::string& phase) { set_phase(phase.data(), phase.size()); }
+
+void set_phase(const char* phase, size_t size) {
     std::lock_guard<std::mutex> lock(g_phase_write);
     const uint32_t next = (g_phase_active.load(std::memory_order_relaxed) + 1) % kPhaseSlots;
     PhaseSlot& slot = g_phase_slots[next];
     const uint32_t s = slot.seq.load(std::memory_order_relaxed);
     slot.seq.store(s + 1, std::memory_order_relaxed);  // odd: write in progress
     std::atomic_thread_fence(std::memory_order_release);
-    const size_t n = std::min(phase.size(), kPhaseBytes - 1);
+    const size_t n = std::min(size, kPhaseBytes - 1);
     for (size_t i = 0; i < n; i++) slot.text[i].store(phase[i], std::memory_order_relaxed);
     slot.text[n].store('\0', std::memory_order_relaxed);
     slot.seq.store(s + 2, std::memory_order_release);  // even: stable
