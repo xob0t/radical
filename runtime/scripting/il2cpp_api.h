@@ -22,7 +22,6 @@ struct Il2CppArray;
 struct Il2CppException;
 struct Il2CppThread;
 struct Il2CppReflectionType;
-struct Il2CppCustomAttrInfo;
 
 typedef void (*Il2CppMethodPointer)();
 typedef uint16_t Il2CppChar;
@@ -181,10 +180,9 @@ enum Il2CppTypeEnum : int {
     X(bool, il2cpp_class_is_abstract, (const Il2CppClass* klass), true)                              \
     X(Il2CppClass*, il2cpp_array_class_get, (Il2CppClass* element_class, uint32_t rank), true)       \
     X(Il2CppString*, il2cpp_string_new_len, (const char* str, uint32_t length), true)                \
-    /* runtime/scripting/managed: a class's own attributes (RequireComponent, for AddComponent) */   \
-    X(Il2CppCustomAttrInfo*, il2cpp_custom_attrs_from_class, (Il2CppClass* klass), false)            \
-    X(Il2CppArray*, il2cpp_custom_attrs_construct, (Il2CppCustomAttrInfo* info), false)              \
-    X(void, il2cpp_custom_attrs_free, (Il2CppCustomAttrInfo* info), false)                           \
+    /* optional backend hook (dn2cpp): the attributes of one type a class declares, constructing  */ \
+    /* only those; null when the lookup failed (runtime/scripting/managed, for RequireComponent)    */ \
+    X(Il2CppArray*, radical_custom_attrs_of_type, (Il2CppClass* klass, Il2CppClass* attr_class), false) \
     /* optional backend hook: per-array payload pointer for runtimes with multiple array layouts */  \
     X(void*, il2cpp_array_data_ptr, (Il2CppArray* array), false)
 

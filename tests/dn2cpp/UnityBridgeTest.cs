@@ -75,7 +75,20 @@ namespace UnityEngine
 
 namespace RadicalBridgeTest
 {
-    // AmplifyColorTriggerProxy's attributes: two RequireComponent rows on one class.
+    // An unrelated attribute that calls into the engine and then throws, like one whose constructor calls
+    // AddComponent or was stripped: reading TriggerProxy's RequireComponent rows must neither run nor fail on it.
+    [AttributeUsage(AttributeTargets.Class)]
+    public sealed class EngineCallingAttribute : Attribute
+    {
+        public EngineCallingAttribute()
+        {
+            UnityEngine.Debug.NativeReport("EngineCallingAttribute constructed");
+            throw new InvalidOperationException("EngineCallingAttribute");
+        }
+    }
+
+    // AmplifyColorTriggerProxy's attributes: two RequireComponent rows on one class, here among an unrelated one.
+    [EngineCalling]
     [UnityEngine.RequireComponent(typeof(UnityEngine.SphereCollider))]
     [UnityEngine.RequireComponent(typeof(UnityEngine.Rigidbody), typeof(UnityEngine.SphereCollider))]
     public class TriggerProxy : UnityEngine.MonoBehaviour

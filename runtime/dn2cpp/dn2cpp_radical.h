@@ -31,7 +31,6 @@ struct Il2CppArray;
 struct Il2CppException;
 struct Il2CppThread;
 struct Il2CppReflectionType;
-struct Il2CppCustomAttrInfo;
 
 typedef void (*Il2CppMethodPointer)();
 typedef uint16_t Il2CppChar;

@@ -1498,39 +1498,86 @@ void remap_director_bindings(int32_t from_id, int32_t to_id) {
     }
 }
 
-// The component classes a class names in [RequireComponent] on itself or a parent (the attribute is inherited), once
-// per class. Unity enforces them in AddComponent; saved scenes and prefabs already hold them.
-const std::vector<Il2CppClass*>& required_components(Il2CppClass* klass) {
+// libil2cpp's path to a class's [RequireComponent] types. Its attribute exports construct every attribute a class has,
+// running unrelated constructors, and the icall behind Type.GetCustomAttributes(Type) is registered only when the game
+// uses it. Unity's own AttributeHelperEngine.GetRequiredComponents(Type), which native AddComponent calls (so builds
+// keep it), asks for RequireComponent alone and walks the parents itself. It returns null when there are none.
+managed::AttrLookup engine_required_components(Il2CppClass* klass, const std::function<void(Il2CppClass*)>& add) {
+    static const MethodInfo* get_required = [] {
+        Il2CppClass* helper = managed::find_class("UnityEngine", "AttributeHelperEngine");
+        return helper ? il2cpp::il2cpp_class_get_method_from_name(helper, "GetRequiredComponents", 1) : nullptr;
+    }();
+    if (!get_required) return managed::AttrLookup::unsupported;
+    Il2CppObject* type = il2cpp::il2cpp_type_get_object(il2cpp::il2cpp_class_get_type(klass));
+    void* args[1] = {type};
+    Il2CppObject* result = nullptr;
+    if (!type || !managed::invoke(get_required, nullptr, args, "AttributeHelperEngine.GetRequiredComponents", &result))
+        return managed::AttrLookup::failed;
+    if (!result) return managed::AttrLookup::ok;
+    auto* types = reinterpret_cast<Il2CppArray*>(result);
+    auto** items = static_cast<Il2CppReflectionType**>(managed::array_data(types));
+    for (uint32_t i = 0, n = il2cpp::il2cpp_array_length(types); i < n; ++i)
+        if (items[i]) add(il2cpp::il2cpp_class_from_system_type(items[i]));
+    Il2CppArray* volatile keep = types;  // the array's only root until the loop is done
+    (void)keep;
+    return managed::AttrLookup::ok;
+}
+
+// The component classes a class names in [RequireComponent] on itself or a parent (the attribute is inherited). Unity
+// enforces them in AddComponent; saved scenes and prefabs already hold them. Reading them constructs RequireComponent
+// instances, so it runs with no lock held, and only a complete answer is cached: a failed lookup is logged once and
+// tried again on the next AddComponent of that class.
+std::vector<Il2CppClass*> required_components(Il2CppClass* klass) {
     static std::mutex mu;
     static std::unordered_map<Il2CppClass*, std::vector<Il2CppClass*>> cache;
-    std::lock_guard<std::mutex> lock(mu);
-    auto [it, fresh] = cache.try_emplace(klass);
-    if (!fresh) return it->second;
+    static std::unordered_set<Il2CppClass*> failed;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = cache.find(klass);
+        if (it != cache.end()) return it->second;
+    }
     static Il2CppClass* require = managed::find_class("UnityEngine", "RequireComponent");
     static FieldInfo* type_fields[3] = {
         require ? il2cpp::il2cpp_class_get_field_from_name(require, "m_Type0") : nullptr,
         require ? il2cpp::il2cpp_class_get_field_from_name(require, "m_Type1") : nullptr,
         require ? il2cpp::il2cpp_class_get_field_from_name(require, "m_Type2") : nullptr,
     };
-    if (!require) return it->second;
-    std::vector<Il2CppClass*>& out = it->second;
-    for (Il2CppClass* k = klass; k && k != managed::classes.component; k = il2cpp::il2cpp_class_get_parent(k)) {
-        managed::for_each_class_attribute(k, require, [&](Il2CppObject* attr) {
+    std::vector<Il2CppClass*> out;
+    auto add = [&](Il2CppClass* req) {
+        if (req && std::find(out.begin(), out.end(), req) == out.end()) out.push_back(req);
+    };
+    Il2CppClass* failed_at = nullptr;
+    // dn2cpp: the bridge's filtered lookup, one class at a time up to Component.
+    managed::AttrLookup result = managed::AttrLookup::ok;
+    for (Il2CppClass* k = klass; require && k && k != managed::classes.component; k = il2cpp::il2cpp_class_get_parent(k)) {
+        result = managed::for_each_class_attribute(k, require, [&](Il2CppObject* attr) {
             for (FieldInfo* f : type_fields) {
                 if (!f) continue;
                 Il2CppReflectionType* type = nullptr;
                 il2cpp::il2cpp_field_get_value(attr, f, &type);
-                Il2CppClass* req = type ? il2cpp::il2cpp_class_from_system_type(type) : nullptr;
-                if (req && std::find(out.begin(), out.end(), req) == out.end()) out.push_back(req);
+                if (type) add(il2cpp::il2cpp_class_from_system_type(type));
             }
         });
+        if (result == managed::AttrLookup::unsupported) break;
+        if (result == managed::AttrLookup::failed && !failed_at) failed_at = k;
     }
-    if (!out.empty()) {
+    if (result == managed::AttrLookup::unsupported && require &&
+        engine_required_components(klass, add) == managed::AttrLookup::failed)
+        failed_at = klass;
+    if (failed_at) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (failed.insert(klass).second)
+            RWARN("player", "can't read the [RequireComponent] attributes of %s; AddComponent<%s> adds only the ones"
+                  " it could read", managed::class_full_name(failed_at).c_str(), managed::class_full_name(klass).c_str());
+        return out;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    if (cache.try_emplace(klass, out).second && !out.empty()) {
         std::string names;
         for (Il2CppClass* r : out) names += (names.empty() ? "" : ", ") + managed::class_full_name(r);
         RLOG("player", "%s requires %s", managed::class_full_name(klass).c_str(), names.c_str());
     }
-    return it->second;
+    return out;
 }
 
 }  // namespace
@@ -1538,13 +1585,15 @@ const std::vector<Il2CppClass*>& required_components(Il2CppClass* klass) {
 Component* add_component(GameObject* go, Il2CppClass* klass) {
     if (!go || go->destroyed || !klass || !managed::is_subclass(klass, managed::classes.component)) return nullptr;
     // Like Unity, add each missing [RequireComponent] first, so Awake and Start find them. A requirement already being
-    // added further up this thread's stack is skipped, which ends a cycle of requirements.
-    static thread_local std::vector<Il2CppClass*> adding;
+    // added to the same GameObject further up this thread's stack is skipped, which ends a cycle of requirements; the
+    // same class added to another GameObject (from an Awake, say) still gets its own requirements.
+    static thread_local std::vector<std::pair<GameObject*, Il2CppClass*>> adding;
     const std::vector<Il2CppClass*> required = required_components(klass);
     if (!required.empty()) {
-        adding.push_back(klass);
+        adding.emplace_back(go, klass);
         for (Il2CppClass* req : required) {
-            if (req == klass || get_component(go, req) || std::find(adding.begin(), adding.end(), req) != adding.end())
+            if (req == klass || get_component(go, req) ||
+                std::find(adding.begin(), adding.end(), std::make_pair(go, req)) != adding.end())
                 continue;
             if (il2cpp::il2cpp_class_is_abstract(req) || !managed::is_subclass(req, managed::classes.component)) {
                 RLOG("player", "AddComponent<%s> on '%s': can't add the required %s", managed::class_full_name(klass).c_str(),

@@ -152,18 +152,15 @@ int main(int argc, char** argv) {
         Il2CppClass* rb_cls = find_class_any("UnityEngine", "Rigidbody");
         Il2CppClass* sphere_cls = find_class_any("UnityEngine", "SphereCollider");
         CHECK(proxy_cls && req_cls && rb_cls && sphere_cls, "found TriggerProxy, RequireComponent and its types");
-        CHECK(il2cpp::il2cpp_custom_attrs_from_class && il2cpp::il2cpp_custom_attrs_construct &&
-                  il2cpp::il2cpp_custom_attrs_free,
-              "custom attribute exports resolve");
+        CHECK(il2cpp::radical_custom_attrs_of_type != nullptr, "radical_custom_attrs_of_type resolves");
         FieldInfo* type_f[3] = {il2cpp::il2cpp_class_get_field_from_name(req_cls, "m_Type0"),
                                 il2cpp::il2cpp_class_get_field_from_name(req_cls, "m_Type1"),
                                 il2cpp::il2cpp_class_get_field_from_name(req_cls, "m_Type2")};
         CHECK(type_f[0] && type_f[1] && type_f[2], "found RequireComponent.m_Type0..2");
-        Il2CppCustomAttrInfo* info = il2cpp::il2cpp_custom_attrs_from_class(proxy_cls);
-        CHECK(info != nullptr, "TriggerProxy has custom attributes");
-        Il2CppArray* attrs = il2cpp::il2cpp_custom_attrs_construct(info);
-        il2cpp::il2cpp_custom_attrs_free(info);
-        CHECK(attrs != nullptr && il2cpp::il2cpp_array_length(attrs) == 2, "TriggerProxy: 2 constructed attributes");
+        g_last_report.clear();
+        Il2CppArray* attrs = il2cpp::radical_custom_attrs_of_type(proxy_cls, req_cls);
+        CHECK(attrs != nullptr && il2cpp::il2cpp_array_length(attrs) == 2, "TriggerProxy: 2 RequireComponent attributes");
+        CHECK(g_last_report.empty(), "the unrelated [EngineCalling] attribute was not constructed");
         auto** items = static_cast<Il2CppObject**>(il2cpp::il2cpp_array_data_ptr(attrs));
         int sphere = 0, rb = 0, null_types = 0;
         for (uint32_t i = 0; i < 2; ++i) {
@@ -178,9 +175,14 @@ int main(int argc, char** argv) {
             }
         }
         CHECK(sphere == 2 && rb == 1 && null_types == 3, "RequireComponent types: SphereCollider x2, Rigidbody x1");
-        Il2CppCustomAttrInfo* game_info = il2cpp::il2cpp_custom_attrs_from_class(game_cls);
-        Il2CppArray* game_attrs = game_info ? il2cpp::il2cpp_custom_attrs_construct(game_info) : nullptr;
-        CHECK(!game_attrs || il2cpp::il2cpp_array_length(game_attrs) == 0, "GameBehaviour declares no attributes");
+        Il2CppArray* game_attrs = il2cpp::radical_custom_attrs_of_type(game_cls, req_cls);
+        CHECK(game_attrs && il2cpp::il2cpp_array_length(game_attrs) == 0, "GameBehaviour declares no RequireComponent");
+        // Asked for [EngineCalling] itself, the bridge constructs it, which throws: a failed lookup, not "none".
+        Il2CppClass* engine_attr_cls = find_class_any("RadicalBridgeTest", "EngineCallingAttribute");
+        CHECK(engine_attr_cls != nullptr, "found EngineCallingAttribute");
+        Il2CppArray* thrown = il2cpp::radical_custom_attrs_of_type(proxy_cls, engine_attr_cls);
+        CHECK(thrown == nullptr && g_last_report == "EngineCallingAttribute constructed",
+              "a lookup whose attribute constructor throws returns null");
         std::printf("RequireComponent attributes OK\n");
     }
 
