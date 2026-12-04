@@ -1,39 +1,40 @@
 // radical_vita: Radical's engine on the PS Vita, with engine-only probes through the GXM backend.
 //
-// No managed code runs here: the probes drive the engine's own C++ API, as the game's icalls
-// would. They read T2D's data with our loader from ux0 and check, in order:
+// No managed code runs here: the probes drive the engine's own C++ API, as a game's icalls would. They
+// name no game. Without game data (the default) they check the device alone; a build can name a game's
+// staged _Data folder for the probes that need shaders and clips from it (RADICAL_VITA_PROBE_DATA, below).
+// In order:
 //
-//   builtin-cg  every one of Radical's built-in Cg programs (render/builtin_cg.cpp) compiled to GXP by
-//             SceShaccCg, both stages, under every keyword it reads (alone, and all together) with and
-//             without the HAS_ constants it reads, and checked as GXP (docs/vita-shaders.md)
-//   load      the asset database on the game's _Data folder (globalgamemanagers and its files)
-//   shaders   Unlit/NormalShader, ColorTransformShader, CRTShader and Hidden/BlitCopy, each pass
-//             compiled from its Cg program to GXP (SceShaccCg) and bound by the game's reflection. The
-//             game's programs come from its port: tools/vita-engine/build.sh --cg <folder> packs its
-//             cg-programs.txt and Cg files into the VPK as app0:cg/, which the probes load first
+//   device    review checks: the first scene's fence, damaged GXP cache entries, a 32-bit line strip
+//   builtin-cg  Radical's built-in Cg programs (render/builtin_cg.cpp) compiled to GXP by SceShaccCg and checked
+//             as GXP (docs/vita-shaders.md). By default a few representative programs, in both stages, without
+//             keywords, with and without their HAS_ constants. The full sweep (every program under every keyword
+//             set, some 280 compiles) runs only when the build asks for it (RADICAL_VITA_PROBE_FULL_CG, below):
+//             it keeps the console's compiler busy for minutes, long enough to wedge a real console
+//   input     the touch panel's phases and the simulated mouse, driven through the input module
+//
+// With RADICAL_VITA_PROBE_DATA, also:
+//
+//   load      the asset database on that _Data folder (globalgamemanagers and its files)
+//   shaders   Hidden/BlitCopy from the built-in resources, compiled from its Cg program to GXP and bound
+//             by its reflection. A port's Cg programs (tools/vita-engine/build.sh --cg <folder>, packed
+//             as app0:cg/) are loaded first
 //   texture-pack  texture substitution (render/texture_pack.h) on GXM: the synthetic cases
 //             (player/probe_texture_pack.cpp), among them A, B, A, B in one scene under a one-page
 //             budget; then, when tools/texture-pack/stage.sh staged a game's pack (and so asked for
 //             it: a missing or other pack fails), source 0 becomes a stand-in and every frame is
 //             drawn in tiles of a 1024x1024 target from its page and from the source (uploaded as
 //             RGBA 4444 when the pages are), in every variant, and compared (texture_pack_check.cpp)
-//   atlas     the TextAsset texturepack/texturepack0 decoded with Texture2D::load_image
-//   scene     a T2D-like frame: sprites of the atlas page as quad meshes queued with
-//             Graphics.DrawMesh semantics (batched) and ColorTransform fills, rendered by a
-//             camera into a 398x224 render texture, then blitted to the 960x544 screen by the
-//             main camera's image effect with NormalShader, as UnityMain.OnRenderImage does
-//   blitcopy  Graphics.Blit without a material into a second 398x224 target, compared texel
-//             for texel with the source
-//   crt       CRTShader over the screen
+//   atlas     a 1024x1024 page made here, uploaded as a Texture2D
+//   scene     sprites of the page as quad meshes queued with Graphics.DrawMesh semantics (batched),
+//             rendered by a camera into a 480x272 render texture, then blitted to the 960x544 screen
+//             by the main camera's image effect
+//   blitcopy  Graphics.Blit without a material into a second 480x272 target, compared texel for texel
 //   formats   RGBA4444 and a BC1 texture (swizzled) drawn and read back against expected texels
 //   frames    N frames of the scene, timed (CPU work, GPU waits), with memory per heap
-//   input     the pad and touch panel, read every frame (logged when they change); touch
-//             phases and the simulated mouse, driven through the input module
-//   device    review checks: the first scene's fence, damaged GXP cache entries, a 32-bit
-//             line strip, two read-backs of the presented frame in a row
 //   stencil   gfx::StencilState on GXM: UI.Mask's passes nested, a mid-scene stencil clear, wrap
 //             and invert, two-sided state, and a colour target with no depth target
-//   audio     a few of the game's clips through the mixer and sceAudioOut
+//   audio     a few of the data's clips through the mixer and sceAudioOut
 //
 // Output: ux0:data/radical-engine/log.txt and PNGs of read-back frames in the same folder.
 // Exits when done (the emulator's quit path, see the vita3k-debug skill, may crash after that).
@@ -92,9 +93,21 @@ SceUID __wrap_sceKernelCreateThread(const char* name, SceKernelThreadEntry entry
 }
 }
 
+// A game's _Data folder for the data probes, staged inside ux0:radical-data/ (where a safe eboot can read).
+// Set at build time: tools/vita-engine/build.sh --data <path> (hosts/vita/vita.cmake). Empty: device probes only.
+#ifndef RADICAL_VITA_PROBE_DATA
+#define RADICAL_VITA_PROBE_DATA ""
+#endif
+
 namespace {
 
-const char* const kData = "ux0:radical-data/t2d/Data";
+const char* const kData = RADICAL_VITA_PROBE_DATA;
+// Every built-in Cg program under every keyword set: tools/vita-engine/build.sh --full-cg. Off by default.
+#ifdef RADICAL_VITA_PROBE_FULL_CG
+constexpr bool kFullCgSweep = true;
+#else
+constexpr bool kFullCgSweep = false;
+#endif
 const char* const kSchemas = "ux0:radical-data/typetrees";
 const char* const kCgPrograms = "app0:cg/cg-programs.txt";  // tools/vita-engine/build.sh --cg
 const std::string kOut = "ux0:data/radical-engine";
@@ -103,6 +116,8 @@ const std::string kTexturePackRequest = "ux0:radical-data/texture-pack.request";
 const std::string kTexturePackPinnedRequest = kOut + "/texture-pack.request";     // per-run pinned snapshot (emu.sh)
 constexpr int kFrames = 600;
 constexpr int kSprites = 240;
+constexpr int kTargetW = 480, kTargetH = 272;  // the scene's render texture: half the screen
+constexpr int kAtlas = 1024;                    // the page made here
 constexpr double kHoldSeconds = 40;  // the run lasts at least this long (tools/vita-engine/emu.sh shots)
 
 int g_pass = 0, g_fail = 0;
@@ -154,7 +169,7 @@ bool save_png(const std::string& name, RenderTexture* rt, int w, int h, std::vec
 }
 
 Mesh* quad(float hw, float hh, float u0, float v0, float u1, float v1) {
-    // T2D's corner order: right-top, right-bottom, left-top, left-bottom; triangles 0 1 2, 2 1 3.
+    // Corners right-top, right-bottom, left-top, left-bottom; triangles 0 1 2, 2 1 3.
     auto* m = new Mesh();
     const float v[12] = {hw, hh, 0, hw, -hh, 0, -hw, hh, 0, -hw, -hh, 0};
     const float uv[8] = {u1, v1, u1, v0, u0, v1, u0, v0};
@@ -183,7 +198,7 @@ Camera* camera(const char* name, float depth, RenderTexture* target, int clear, 
     auto* cam = new Camera();
     cam->depth = depth;
     cam->orthographic = true;
-    cam->orthographic_size = 112;
+    cam->orthographic_size = kTargetH / 2.0f;
     cam->clear_flags = clear;
     cam->background = bg;
     cam->target_texture = target;
@@ -193,45 +208,32 @@ Camera* camera(const char* name, float depth, RenderTexture* target, int clear, 
 
 struct Scene {
     Texture2D* atlas = nullptr;
-    Material* normal = nullptr;
-    Material* ct = nullptr;
-    Material* crt = nullptr;
-    RenderTexture* cam_rt = nullptr;
+    Material* sprite = nullptr;  // Hidden/BlitCopy over the atlas
+    Material* blit = nullptr;    // Hidden/BlitCopy for the image effect
+    RenderTexture* target = nullptr;  // the render camera's target
     Camera* render_cam = nullptr;
     Camera* main_cam = nullptr;
     std::vector<Mesh*> sprites;
-    Mesh* fill = nullptr;
-    MaterialPropertyBlock atlas_block, red, green;
-    int crt_mode = 0;  // 0: NormalShader blit to the screen; 1: CRTShader; 2: CRTShader fast
+    MaterialPropertyBlock atlas_block;
 };
 
 void queue_scene(Scene& s, int frame) {
-    // Sprites on a grid that drifts, nearer ones later in the list, as T2D's depth-sorted layers.
+    // Sprites on a grid that drifts, nearer ones later in the list, as depth-sorted 2D layers.
     const int cols = 20;
+    const float half_w = kTargetW / 2.0f, half_h = kTargetH / 2.0f;
     for (int i = 0; i < kSprites; i++) {
         int c = i % cols, r = i / cols;
-        float x = -199 + 10 + float(c) * 20 + float((frame + i * 7) % 40) * 0.5f;
-        float y = 112 - 10 - float(r) * 18;
+        float x = -half_w + 12 + float(c) * 24 + float((frame + i * 7) % 40) * 0.5f;
+        float y = half_h - 12 - float(r) * 22;
         float z = 50 - float(i) * 0.1f;
-        queue_mesh(s.sprites[size_t(i) % s.sprites.size()], 0, at(x, y, z), s.normal, 0, s.render_cam, &s.atlas_block);
+        queue_mesh(s.sprites[size_t(i) % s.sprites.size()], 0, at(x, y, z), s.sprite, 0, s.render_cam, &s.atlas_block);
     }
-    // Two ColorTransform fills (fillRect): red called first but nearer, green second but farther.
-    queue_mesh(s.fill, 0, at(-60, -70, 2), s.ct, 0, s.render_cam, &s.red);
-    queue_mesh(s.fill, 0, at(-40, -80, 20), s.ct, 0, s.render_cam, &s.green);
 }
 
 CameraHooks hooks(Scene& s) {
     CameraHooks h;
     h.image_effect_count = [&s](Camera* c) { return c == s.main_cam ? 1 : 0; };
-    h.image_effect = [&s](Camera*, int, RenderTexture*, RenderTexture* dst) {
-        if (s.crt_mode == 0) {
-            blit(s.cam_rt, dst, s.normal, 0);
-        } else {
-            s.crt->keywords.clear();
-            if (s.crt_mode == 2) s.crt->keywords.push_back("T2D_CRT_FAST");
-            blit(s.cam_rt, dst, s.crt, 0);
-        }
-    };
+    h.image_effect = [&s](Camera*, int, RenderTexture*, RenderTexture* dst) { blit(s.target, dst, s.blit, 0); };
     return h;
 }
 
@@ -326,7 +328,7 @@ double percentile(std::vector<double> v, double q) {
 }
 
 void probe_audio() {
-    // A handful of the game's clips: the first PCM and Vorbis ones the data lists.
+    // A handful of the data's clips: the first ones it lists.
     serialize::AssetDatabase& db = assets::db();
     std::vector<AudioClip*> clips;
     for (serialize::SerializedFile* f : db.files())
@@ -347,7 +349,7 @@ void probe_audio() {
         RLOG("audio", "playing %s (%d Hz, %d channels, %.2f s)", clips[i]->name.c_str(), clips[i]->frequency,
              clips[i]->channels, clips[i]->length);
     }
-    check(played > 0, "played " + std::to_string(played) + " of the game's clips through the mixer");
+    check(played > 0, "played " + std::to_string(played) + " of the data's clips through the mixer");
 }
 
 // The device's very first scene: a target cleared in it and destroyed before it completes. Its
@@ -469,14 +471,24 @@ void cg_switches(const std::string& src, std::vector<std::string>& keywords, std
     }
 }
 
-// Every built-in Cg program, both stages, compiled by the console's compiler under: no keywords, each keyword alone,
-// and all of them (UNDERLAY_ON and UNDERLAY_INNER, which exclude each other in Unity, in two sets), each with none and
-// with all of the HAS_ constants it reads. Each result must pass the GXP check and register with the device.
+// The built-in programs the default check compiles: one of each kind (blit, sprite, UI, text).
+constexpr const char* kRepresentativeCg[] = {"Hidden/BlitCopy", "Sprites/Default", "UI/Default",
+                                             "TextMeshPro/Distance Field"};
+
+// Built-in Cg programs, both stages, compiled by the console's compiler. By default the representative few above, without
+// keywords, each with none and with all of the HAS_ constants it reads. With the full sweep (kFullCgSweep) every program
+// under: no keywords, each keyword alone, and all of them (UNDERLAY_ON and UNDERLAY_INNER, which exclude each other in
+// Unity, in two sets), each with and without its HAS_ constants. Each result must pass the GXP check and register with
+// the device.
 void probe_builtin_cg(gfx::Device* dev) {
-    int compiled = 0;
+    int compiled = 0, programs = 0;
     double seconds = 0;
     std::vector<std::string> bad;
     for (const CgProgram& p : builtin_cg_programs()) {
+        if (!kFullCgSweep &&
+            std::none_of(std::begin(kRepresentativeCg), std::end(kRepresentativeCg), [&](const char* n) { return p.shader == n; }))
+            continue;
+        programs++;
         for (int stage = 0; stage < 2; stage++) {
             const std::string& src = stage == 0 ? p.vertex : p.fragment;
             const gfx::Stage st = stage == 0 ? gfx::Stage::Vertex : gfx::Stage::Fragment;
@@ -485,14 +497,16 @@ void probe_builtin_cg(gfx::Device* dev) {
             std::vector<std::string> stage_kw, stage_has;
             cg_switches(src, stage_kw, stage_has);
             std::vector<std::vector<std::string>> sets = {{}};
-            for (const std::string& k : keywords) sets.push_back({k});
-            std::vector<std::string> all_on, all_inner;
-            for (const std::string& k : keywords) {
-                if (k != "UNDERLAY_INNER") all_on.push_back(k);
-                if (k != "UNDERLAY_ON") all_inner.push_back(k);
+            if (kFullCgSweep) {
+                for (const std::string& k : keywords) sets.push_back({k});
+                std::vector<std::string> all_on, all_inner;
+                for (const std::string& k : keywords) {
+                    if (k != "UNDERLAY_INNER") all_on.push_back(k);
+                    if (k != "UNDERLAY_ON") all_inner.push_back(k);
+                }
+                if (all_on.size() > 1) sets.push_back(all_on);
+                if (all_inner.size() > 1 && all_inner != all_on) sets.push_back(all_inner);
             }
-            if (all_on.size() > 1) sets.push_back(all_on);
-            if (all_inner.size() > 1 && all_inner != all_on) sets.push_back(all_inner);
             for (const std::vector<std::string>& set : sets)
                 for (int with_has = 0; with_has < 2; with_has++) {
                     std::vector<std::string> defines = set;
@@ -521,22 +535,23 @@ void probe_builtin_cg(gfx::Device* dev) {
         }
     }
     for (const std::string& b : bad) RERROR("probe", "builtin-cg %s", b.c_str());
-    check(bad.empty() && compiled > 0, "builtin-cg: " + std::to_string(compiled) + " programs of " +
-                                           std::to_string(builtin_cg_programs().size()) + " built-in shaders compiled (" +
-                                           std::to_string(int(seconds * 1000)) + " ms), " + std::to_string(bad.size()) +
-                                           " failed");
+    check(bad.empty() && compiled > 0, std::string("builtin-cg (") + (kFullCgSweep ? "full sweep" : "representative") +
+                                           "): " + std::to_string(compiled) + " programs of " + std::to_string(programs) +
+                                           " of the " + std::to_string(builtin_cg_programs().size()) +
+                                           " built-in shaders compiled (" + std::to_string(int(seconds * 1000)) + " ms), " +
+                                           std::to_string(bad.size()) + " failed");
 }
 
 // The game's Cg programs, if the VPK carries them (tools/vita-engine/build.sh --cg).
 void load_game_cg() {
     SceIoStat st;
     if (sceIoGetstat(kCgPrograms, &st) < 0) {
-        RLOG("probe", "no %s: only the built-in Cg programs (the game's shaders draw nothing)", kCgPrograms);
+        RLOG("probe", "no %s: only the built-in Cg programs (a game's own shaders draw nothing)", kCgPrograms);
         return;
     }
     std::string why;
     const bool loaded = load_cg_programs(kCgPrograms, why);
-    check(loaded, std::string("the game's Cg programs from ") + kCgPrograms + (why.empty() ? "" : ": " + why));
+    check(loaded, std::string("the port's Cg programs from ") + kCgPrograms + (why.empty() ? "" : ": " + why));
 }
 
 // A 32-bit line strip whose indices are 65536 and 65537: a horizontal line through the middle
@@ -1035,6 +1050,28 @@ void probe_texture_pack() {
     log_memory("texture-pack: after");
 }
 
+// The atlas page: kAtlas x kAtlas RGBA8, rows bottom first, cells of 128x128 each with its own hue, a gradient
+// and a grid, so every sprite and the RGBA4444 crop have distinct texels. Opaque, as the scene draws without blending.
+Texture2D* make_atlas() {
+    auto* t = new Texture2D();
+    t->width = t->height = kAtlas;
+    t->pixel_format = gfx::Format::RGBA8;
+    t->pixels.resize(size_t(kAtlas) * kAtlas * 4);
+    for (int y = 0; y < kAtlas; y++)
+        for (int x = 0; x < kAtlas; x++) {
+            uint8_t* p = &t->pixels[(size_t(y) * kAtlas + x) * 4];
+            const int cell = (y / 128) * 8 + x / 128, cx = x % 128, cy = y % 128;
+            const bool line = cx < 2 || cy < 2 || ((cx / 16 + cy / 16) & 1);
+            p[0] = uint8_t((cell * 37 + cx) & 0xff);
+            p[1] = uint8_t((cell * 91 + cy * 2) & 0xff);
+            p[2] = uint8_t(line ? 255 - cell * 3 : cell * 4);
+            p[3] = 255;
+        }
+    t->filter = 0;  // point-filtered, as 2D pages usually are
+    t->dirty = true;
+    return t;
+}
+
 // An exception nothing caught: say what it was before the abort.
 void on_terminate() {
     log_enter_emergency();  // no lock another thread may hold (core/log.h)
@@ -1081,8 +1118,23 @@ int main() {
     probe_stencil(dev);
     probe_builtin_cg(dev);
     load_game_cg();
+    input::init();
+    probe_touch();
+
+    if (!*kData) {
+        RLOG("host", "no game data named (tools/vita-engine/build.sh --data): device probes only");
+        log_memory("end");
+        RLOG("host", "done in %.1f s: %d passed, %d failed", platform::now() - t_start, g_pass, g_fail);
+        RLOG("host", "RESULT %s", g_fail == 0 ? "PASS" : "FAIL");
+        log_close();
+        sceKernelExitProcess(0);
+        return 0;
+    }
 
     // --- load ---
+    const std::string data = kData;
+    check(data.rfind("ux0:radical-data/", 0) == 0 && data.find("..") == std::string::npos,
+          "the data folder " + data + " is inside ux0:radical-data/");
     t0 = platform::now();
     bool opened = assets::open(kData, kSchemas);
     double load_ms = (platform::now() - t0) * 1000;
@@ -1090,90 +1142,57 @@ int main() {
     if (!opened) return 1;
     RLOG("host", "asset database opened in %.1f ms", load_ms);
     log_memory("assets open");
-    input::init();
-    probe_touch();
 
     // --- shaders ---
     Scene s;
     t0 = platform::now();
-    s.normal = material("Unlit/NormalShader");
-    s.ct = material("Unlit/ColorTransformShader");
-    s.crt = material("Unlit/CRTShader");
-    Material* blit_mat = material("Hidden/BlitCopy");
+    s.sprite = material("Hidden/BlitCopy");
+    s.blit = material("Hidden/BlitCopy");
     double shader_ms = (platform::now() - t0) * 1000;
-    check(s.normal && s.ct && s.crt && blit_mat, "the game's three shaders and Hidden/BlitCopy load");
-    if (!s.normal || !s.ct || !s.crt) return 1;
-    for (Material* m : {s.normal, s.ct, s.crt, blit_mat}) {
-        const SubShader* sub = m ? m->shader->data->active() : nullptr;
+    check(s.sprite && s.blit, "Hidden/BlitCopy loads from the built-in resources");
+    if (!s.sprite || !s.blit) return 1;
+    {
+        const SubShader* sub = s.sprite->shader->data->active();
         bool programs = sub && !sub->passes.empty() && !sub->passes[0].vs.empty() && sub->passes[0].vs.variants[0].program &&
                         !sub->passes[0].ps.empty() && sub->passes[0].ps.variants[0].program;
-        check(programs, std::string(m ? m->name : "?") + ": GXP programs for pass 0");
+        check(programs, "Hidden/BlitCopy: GXP programs for pass 0");
     }
     RLOG("host", "shaders and materials in %.1f ms", shader_ms);
-    // Before the atlas below: the check decodes source 0 too, and two 4096x4096 decodes in one run
-    // don't both find 128 MiB of contiguous C heap.
     probe_texture_pack();
 
     // --- atlas ---
-    serialize::AssetDatabase& db = assets::db();
-    const serialize::unity::TextAsset* page = nullptr;
     t0 = platform::now();
-    for (serialize::ObjectHandle h : db.find_resources("texturepack/texturepack0"))
-        if ((page = db.get<serialize::unity::TextAsset>(h))) break;
-    double read_ms = (platform::now() - t0) * 1000;
-    check(page != nullptr, "TextAsset texturepack/texturepack0 from the Resources container");
-    if (!page) return 1;
-    RLOG("host", "atlas page PNG: %zu bytes read in %.1f ms", page->bytes.size(), read_ms);
-    s.atlas = new Texture2D();
-    s.atlas->filter = 0;  // the game point-filters its pages
-    t0 = platform::now();
-    bool loaded = s.atlas->load_image(reinterpret_cast<const uint8_t*>(page->bytes.data()), page->bytes.size(), false);
-    double decode_ms = (platform::now() - t0) * 1000;
-    check(loaded, "Texture2D.LoadImage of the page: " + std::to_string(s.atlas->width) + "x" + std::to_string(s.atlas->height));
-    if (!loaded) return 1;
-    log_memory("atlas decoded");
+    s.atlas = make_atlas();
     // The page's bottom-left corner (rows bottom first), for the RGBA4444 probe.
     std::vector<uint8_t> crop(size_t(kCrop) * kCrop * 4);
     for (int y = 0; y < kCrop; y++)
         std::memcpy(&crop[size_t(y) * kCrop * 4], &s.atlas->pixels[size_t(y) * size_t(s.atlas->width) * 4], size_t(kCrop) * 4);
-    t0 = platform::now();
     bool uploaded = s.atlas->gpu() != nullptr;
     double upload_ms = (platform::now() - t0) * 1000;
-    s.atlas->apply(false, true);  // the CPU copy goes, as T2D's markNonReadable
-    check(uploaded, "atlas page on the GPU");
-    RLOG("host", "atlas page decoded in %.1f ms, uploaded in %.1f ms", decode_ms, upload_ms);
+    s.atlas->apply(false, true);  // the CPU copy goes, as markNonReadable
+    check(uploaded, "atlas page " + std::to_string(kAtlas) + "x" + std::to_string(kAtlas) + " on the GPU");
+    RLOG("host", "atlas page made and uploaded in %.1f ms", upload_ms);
     log_memory("atlas uploaded");
 
     // --- scene objects ---
-    const int32_t main_tex = property_id("_MainTex"), color = property_id("_Color"), coloff = property_id("_Coloff");
-    s.normal->props.set_texture(main_tex, s.atlas);
-    s.ct->props.set_texture(main_tex, s.atlas);
+    const int32_t main_tex = property_id("_MainTex");
+    s.sprite->props.set_texture(main_tex, s.atlas);
     s.atlas_block.props.set_texture(main_tex, s.atlas);
-    const float zero[4] = {0, 0, 0, 0}, red[4] = {1, 0.1f, 0.1f, 0.85f}, green[4] = {0.1f, 1, 0.2f, 0.85f};
-    s.red.props.set_vector(color, zero);
-    s.red.props.set_vector(coloff, red);
-    s.green.props.set_vector(color, zero);
-    s.green.props.set_vector(coloff, green);
-    // 64 sprite meshes, each a 512x512-pixel cell of the page (page v runs up), so each sprite
-    // shows a piece of the level art at about 1/28 scale.
+    // 64 sprite meshes, each a 128x128-pixel cell of the page (page v runs up).
     for (int i = 0; i < 64; i++) {
         int cx = i % 8, cy = i / 8;
-        float u0 = float(cx * 512) / 4096, u1 = float(cx * 512 + 512) / 4096;
-        float v1 = 1 - float(cy * 512) / 4096, v0 = 1 - float(cy * 512 + 512) / 4096;
-        s.sprites.push_back(quad(9, 9, u0, v0, u1, v1));
+        float u0 = float(cx * 128) / kAtlas, u1 = float(cx * 128 + 128) / kAtlas;
+        float v1 = 1 - float(cy * 128) / kAtlas, v0 = 1 - float(cy * 128 + 128) / kAtlas;
+        s.sprites.push_back(quad(10, 10, u0, v0, u1, v1));
     }
-    s.fill = quad(60, 30, 0, 0, 1, 1);
-    s.cam_rt = new RenderTexture();
-    s.cam_rt->name = "cam_rt";
-    s.cam_rt->width = 398;
-    s.cam_rt->height = 224;
-    s.cam_rt->filter = 0;
-    check(s.cam_rt->create(), "RenderTexture 398x224");
-    s.render_cam = camera("RenderCamera", -1, s.cam_rt, 2, {0.22f, 0.22f, 0.24f, 1});
+    s.target = new RenderTexture();
+    s.target->name = "probe target";
+    s.target->width = kTargetW;
+    s.target->height = kTargetH;
+    s.target->filter = 0;
+    check(s.target->create(), "RenderTexture " + std::to_string(kTargetW) + "x" + std::to_string(kTargetH));
+    s.render_cam = camera("Render Camera", -1, s.target, 2, {0.22f, 0.22f, 0.24f, 1});
     s.main_cam = camera("Main Camera", 0, nullptr, 2, {0, 0, 0, 1});
-    float out_size[4] = {960, 544, 0, 0};
-    s.crt->props.set_vector(property_id("_OutputSize"), out_size);
-    s.crt->props.set_texture(main_tex, s.cam_rt);
 
     // --- frame 0: the scene, read back ---
     const RenderCounters rc0 = render_counters();
@@ -1183,34 +1202,33 @@ int main() {
     RLOG("probe", "frame 0: %llu DrawMesh queued, %llu device draws, %llu batches merging %llu items",
          (unsigned long long)(rc1.draw_mesh - rc0.draw_mesh), (unsigned long long)(gfx::counters().draws - draws0),
          (unsigned long long)(rc1.batches - rc0.batches), (unsigned long long)(rc1.batched_draws - rc0.batched_draws));
-    check(rc1.batches > rc0.batches, "DrawMesh items batched");
+    // Whether draws may merge depends on the shader's vertex program (render/dxbc_scan.h): checked when it allows it.
+    bool may_batch = false;
+    if (const SubShader* sub = s.sprite->shader->data->active())
+        may_batch = !sub->passes.empty() && !sub->passes[0].vs.empty() && sub->passes[0].vs.variants[0].canonical_object_transform;
+    if (may_batch) check(rc1.batches > rc0.batches, "DrawMesh items batched");
+    else RLOG("probe", "frame 0: Hidden/BlitCopy's vertex program doesn't allow batching here; not checked");
     std::vector<uint8_t> cam_px;
-    save_png("frame0-cam_rt", s.cam_rt, 398, 224, &cam_px);
+    save_png("frame0-target", s.target, kTargetW, kTargetH, &cam_px);
     save_png("frame0-screen", nullptr, 960, 544);
     probe_double_readback();
 
     // --- BlitCopy into a second target, texel for texel ---
     {
         auto* copy = new RenderTexture();
-        copy->width = 398;
-        copy->height = 224;
+        copy->width = kTargetW;
+        copy->height = kTargetH;
         copy->filter = 0;
         copy->create();
-        blit(s.cam_rt, copy, nullptr, 0);
+        blit(s.target, copy, nullptr, 0);
         std::vector<uint8_t> px;
-        bool ok = save_png("blitcopy", copy, 398, 224, &px);
+        bool ok = save_png("blitcopy", copy, kTargetW, kTargetH, &px);
         size_t diff = 0;
         if (ok && px.size() == cam_px.size())
             for (size_t i = 0; i < px.size(); i++) diff += px[i] != cam_px[i];
         check(ok && px.size() == cam_px.size() && diff == 0,
-              "Graphics.Blit with Hidden/BlitCopy copies cam_rt exactly (" + std::to_string(diff) + " bytes differ)");
+              "Graphics.Blit with Hidden/BlitCopy copies the target exactly (" + std::to_string(diff) + " bytes differ)");
     }
-
-    // --- CRT over the screen ---
-    s.crt_mode = 1;
-    draw_frame(s, 1);
-    save_png("crt-screen", nullptr, 960, 544);
-    s.crt_mode = 0;
 
     // --- formats ---
     probe_rgba4444(s, crop);
@@ -1230,7 +1248,7 @@ int main() {
     gfx::gxm::take_gpu_wait_seconds();
     uint64_t draws_before = gfx::counters().draws, batches_before = render_counters().batches;
     uint32_t last_buttons = 0;
-    for (int f = 2; f < kFrames + 2; f++) {
+    for (int f = 1; f < kFrames + 1; f++) {
         double fs = platform::now();
         player::state.unscaled_delta_time = float(fs - last);
         input::begin_frame(f, player::state.unscaled_delta_time);
@@ -1250,15 +1268,15 @@ int main() {
     double draws_per_frame = double(gfx::counters().draws - draws_before) / kFrames;
     double batches_per_frame = double(render_counters().batches - batches_before) / kFrames;
     RLOG("frames",
-         "%d frames of %d sprites + 2 fills: CPU work p50 %.2f / p90 %.2f / p99 %.2f / max %.2f ms; waits for the "
+         "%d frames of %d sprites: CPU work p50 %.2f / p90 %.2f / p99 %.2f / max %.2f ms; waits for the "
          "GPU and display p50 %.2f ms; frame interval p50 %.2f / p99 %.2f ms (%.1f fps); %.1f device draws and %.1f "
          "batches per frame",
          kFrames, kSprites, percentile(work, 0.5), percentile(work, 0.9), percentile(work, 0.99), percentile(work, 1.0),
          percentile(waits, 0.5), percentile(total, 0.5), percentile(total, 0.99), 1000.0 / std::max(0.001, percentile(total, 0.5)),
          draws_per_frame, batches_per_frame);
     // Keep the scene on the display a while, for the emulator's screenshots.
-    for (int f = kFrames + 2; platform::now() - t_start < kHoldSeconds; f++) draw_frame(s, f);
-    save_png("final-cam_rt", s.cam_rt, 398, 224);
+    for (int f = kFrames + 1; platform::now() - t_start < kHoldSeconds; f++) draw_frame(s, f);
+    save_png("final-target", s.target, kTargetW, kTargetH);
     save_png("final-screen", nullptr, 960, 544);
     log_memory("end");
     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();

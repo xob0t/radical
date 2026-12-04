@@ -1,9 +1,10 @@
-// The IL2CPP API bound statically: on the Vita, either libil2cpp (il2cpp-vita) or dn2cpp (runtime/dn2cpp)
-// is linked into the eboot, so every function scripting/il2cpp_api.h lists is resolved at link time instead
+// The IL2CPP API bound statically: on the Vita, dn2cpp (runtime/dn2cpp) implements it and is linked into the
+// eboot, so every function scripting/il2cpp_api.h lists is resolved at link time instead
 // of from GameAssembly.dll by name, as on PC.
 //
-// Optional exports (required == false, such as il2cpp_array_data_ptr for dn2cpp) are declared weak so builds
-// against either backend link cleanly. This file includes no Unity header: Radical holds no copy of them.
+// Optional exports (required == false) are declared weak, so a function the runtime doesn't implement resolves to
+// null and the host checks for it, as it does for a GameAssembly.dll on PC. This file includes no Unity header:
+// Radical holds no copy of them.
 #include <cstring>
 
 #include "scripting/il2cpp_api.h"

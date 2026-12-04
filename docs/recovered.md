@@ -23,7 +23,7 @@ Store APIs (such as Steamworks) are each port's work: a pack whose game uses Ste
 
 | Stage | What it does |
 | --- | --- |
-| `tools` | Not part of a full run, which builds the driver as it needs it. Compiles the repair driver: the engine's files, the pack's rules, Radical's driver and shape passes, and the pack's passes, with the .NET Framework's csc (C# 5) against Mono.Cecil 0.10.0-beta6. With no pack (`--engine`, `--cecil`) the driver has no rules and no passes. |
+| `tools` | Not part of a full run, which builds the driver as it needs it. Compiles the repair driver: the engine's files, the pack's rules, Radical's driver and shape passes, and the pack's passes, with the .NET Framework's csc (C# 5) against Mono.Cecil 0.10.0-beta6. With no pack (`--cecil`, and `--engine` or else Radical's engine in `tools/recovered/engine`) the driver has no rules and no passes. |
 | `recover` | First the build identity check (above): if it fails, the stage stops before Rewind reads anything. Then Rewind on the two checked files (`rewind.exe decompile <binary> --metadata <metadata> -o <work>/recovered/rewind --no-source --signatures <library>`). With `--rewind-output <dir>` it imports an earlier recover stage's output instead (that stage's `<work>/recovered/rewind`), after the same build identity check on the install. The folder must hold that stage's provenance record, for this pack's name and the installed build, and each file in `assemblies/` must be one the record lists, by SHA-256, with no other DLL there. It may not be in the game install. Only the pack's assemblies and the assemblies they reference, transitively (`RecoveredRepairs closure`), are copied, each resolved inside the folder. A folder of DLLs with no record, such as a port's own Rewind cache, is refused: nothing says which build it came from. Rewind takes about 30 s, so a fresh recover stage is the way to make one. |
 | `repair` | For each pack assembly, the driver (`RecoveredRepairs.cs`) runs the engine on Rewind's IL as Rewind wrote it: the rules the assembly selects and the engine's family patterns, then the pack's passes, then the shape passes and the compile gate (below). It reads the written assembly back, and that assembly must name nothing the pack forbids (`RecoveredRepairs check`, the same check for a replacement). There is no retargeting: Radical keeps Unity 6's engine and class libraries. An assembly with a replacement is compiled from the pack's sources instead, and each assembly the pack lists must bind to it (`RecoveredRepairs bind`, `bind-<assembly>.log`). `--recovered <assembly>` repairs Rewind's IL of it instead. Output: `<work>/recovered/il`, plus the gap lists. |
 | `link` | UnityLinker on the pack's assemblies as root assemblies. A forbidden assembly is neither a root nor on the search path, so a reference left to it would stop the link. It links against the IL2CPP Windows player's own engine modules (`Variations/il2cpp/Managed`) and `unityaot-win32`, with `--rule-set=Minimal --core-action=link`. Rewind's own mscorlib and engine modules are not used. |
@@ -77,6 +77,7 @@ The shape passes (`tools/recovered/repairs`) name no game method. Each fixes one
 
 The checks:
 - `AssemblyRefs.cs`: where an assembly names another one, by the assembly a type reference is scoped to (game-pack.md, "Forbidden assemblies"). Adapted from xob0t/t2d-no-fate-vita's `Inventory.cs` (MIT), which matches by type-name prefix. `RecoveredRepairs refs <dll> <assembly> [<out.tsv>] [--native <prefix>]` prints the counts.
+- `PlatformStubs.cs`: not a check, but what a pack's platform pass calls to take a dropped library out: stub methods, replace calls into it with defaults, prune what names it, then drop its references once nothing does (game-pack.md, "Port helpers"). Taken from the platform passes of xob0t/t2d-radical and xob0t/rubinite-radical (MIT).
 - `Bind.cs`: whether one assembly's references into another all resolve, by name and full signature, with the same instance-or-static shape, accessible, and with a virtual for every override (game-pack.md, "replacement").
 
 ### The compile gate
@@ -112,7 +113,7 @@ How the gate decides:
   It reports the first divergence in each of these:
   - the icall trace, with context;
   - the draw commands (Graphics, GL, Mesh, Material, Texture, RenderTexture and Shader calls with their normalized arguments);
-  - Radical's progress lines (key managed state);
+  - Radical's progress lines (the active scene and the scenes loaded, at each checkpoint);
   - managed exceptions and stubs;
   - screenshots, byte for byte.
 
@@ -134,7 +135,7 @@ These need a 32-bit host or the Vita to test.
 
 ## For the Vita
 
-`build.py --arch armv7` is the Vita target: the same `repair` output, linked and converted for 32-bit ARM as Vita gate 1 is, compiled with vitasdk GCC against the libil2cpp port, and linked with Radical's engine into a VPK ([vita-game.md](vita-game.md)). The x64 artifacts above show up in its 32-bit layout.
+`build.py --arch armv7` is the Vita target: the same `repair` output, transpiled to C++17 by Radical's clean-room dn2cpp backend (the Vita's only AOT backend and its default; [aot-runtime.md](aot-runtime.md)), compiled with vitasdk GCC with the dn2cpp runtime and upstream bdwgc on Radical's GC platform layer ([vita-gc.md](vita-gc.md)), and linked with Radical's engine into a VPK ([vita-game.md](vita-game.md)). The libil2cpp Vita track is retired: `--arch armv7 --backend il2cpp` is refused. The x64 artifacts above show up in its 32-bit layout.
 
 ## Rewind issues to file
 

@@ -88,7 +88,7 @@ struct OpenOptions {
     // Optional writable directory for source-cache.bin (verified TextAsset -> source mappings, like shader-cache).
     std::string cache_dir;
 };
-// Opens a manifest; its pages are files in the same folder, which stays open (pinned) until the pack
+// Opens a manifest; its containers are in the same folder, which stays open (pinned) until the pack
 // closes (render/texture_pack_file.h, PackFolder). budget_bytes caps the device bytes the pages hold
 // (kNoBudget: no cap; 0: none may stay). False, with the reason logged, if the manifest isn't usable.
 // A pack already open is closed first. While it is open, the pack is gfx's reclaim handler
@@ -120,7 +120,7 @@ bool adopt_text_asset(Texture2D* t, const TextAsset* text, bool mark_non_readabl
 // TextAsset.bytes handed out a copy of `text`'s bytes at `data`: a hint for adopt, which then needn't
 // look for the TextAsset by comparing every same-size one's bytes (render/texture_pack.cpp,
 // find_text_asset). Called on the main thread. A hint's TextAsset is used only once its own bytes are
-// known to be the source's (its XXH3-128 from format 6, compared whole before); a wrong one (the array
+// known to be the source's (its size and XXH3-128); a wrong one (the array
 // changed since, or collected and its memory reused) costs the full search.
 void note_text_asset_bytes(const void* data, size_t size, const TextAsset* text);
 // Tests: the TextAssets adopt and the fallback look among (in place of the assets loaded), and each one's
@@ -217,10 +217,8 @@ struct FrameFigures {
     uint32_t preload_wasted = 0;     // prepared (or being prepared) and dropped undrawn
     uint32_t preload_cancelled = 0;  // queued and cancelled, or taken over by the main thread, before the worker read them
     double worker_seconds = 0;       // the worker's reading and checking, for the pages it finished in the frame
-    // Where the time went: opening a page's own file, checking its type and size and closing it (0
-    // for pages in a container, format 7), reading its stored bytes (the device's reads alone), their SHA-256, and making the texels (LZ4 decode, RGBA 4444 expansion); on the
-    // main thread (part of main_load_seconds) and on the worker (worker_seconds). worker_gated_seconds:
-    // the worker's reads held back while the main thread read (not in worker_seconds).
+    // Read, hash and decode time on each thread. Open columns stay zero for the frame stats output.
+    // The worker's time waiting at the gate is counted separately.
     double main_open_seconds = 0, main_read_seconds = 0, main_hash_seconds = 0, main_decode_seconds = 0;
     double worker_open_seconds = 0, worker_read_seconds = 0, worker_hash_seconds = 0, worker_decode_seconds = 0;
     double worker_gated_seconds = 0;
@@ -293,9 +291,6 @@ struct Snapshot {
     uint64_t main_yields = 0, main_dropped = 0, main_drains = 0;
     // Time spent making texels (LZ4 decode, RGBA 4444 expansion), on the main thread and the worker.
     double main_decode_seconds = 0, worker_decode_seconds = 0;
-    // Time spent opening pages' own files (none for pages in a container), on the main thread and the
-    // worker; the pieces of the worker's reads held back while the main thread read, and those reads.
-    double main_open_seconds = 0, worker_open_seconds = 0;
     uint64_t worker_gated = 0, main_io = 0;
     uint64_t main_io_waited = 0;  // of the main reads, ones that waited for a call the worker had in flight
     // LoadImages of bytes of a source's size, hashed to see whether they are that source (adopt).

@@ -440,7 +440,8 @@ class Provenance(unittest.TestCase):
 
     TC = {"rewind": "r", "signatures": "s", "engine": "e", "cecil": "c", "driver": "d", "csc": "k",
           "unitylinker": "u", "linker_descriptors": "ld", "il2cpp": "i", "unity_libraries": "l", "player": "p",
-          "libil2cpp": "x", "radical_sources": "y"}
+          "radical_sources": "y", "engine_managed": "em", "dn2cpp_transpiler": "dt", "dn2cpp": "dn",
+          "dn2cpp_runtime": "dr"}
 
     def setUp(self):
         import build
@@ -595,20 +596,21 @@ class Provenance(unittest.TestCase):
         self.refused("link", "Radical pipeline API 999")
 
     def test_vpk_switches_unity_refused(self):
-        """Finding 4: vpk checks upstream Unity keys (link/il2cpp) so switching --unity is refused."""
+        """Finding 4: vpk checks upstream Unity keys (link/il2cpp) so switching --unity is refused. The PS Vita builds
+        with dn2cpp: its Unity key is the engine modules it links against, and the transpiler is checked too."""
         self.a.arch = "armv7"
         self.p = self.build.Paths(self.a, self.pack)
+        self.assertEqual(self.p.backend, "dn2cpp")
         after = self.chain("il2cpp")
-        for rel in ("cpp/Game.cpp", "Data/Metadata/global-metadata.dat"):
+        for rel in ("cpp/Game.cpp", "cpp/generated.cpp"):
             (self.p.il2cpp_out / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.p.il2cpp_out / rel).write_bytes(rel.encode())
-        after = self.build.write_record(self.p, self.a, "il2cpp", after,
-                                        ["cpp/Game.cpp", "Data/Metadata/global-metadata.dat"])
+        after = self.build.write_record(self.p, self.a, "il2cpp", after, ["cpp/Game.cpp", "cpp/generated.cpp"])
         self.p.package.mkdir(parents=True, exist_ok=True)
         (self.p.package / "radical-game.txt").write_text("title_id DEMO00001\n", encoding="utf-8")
         self.build.write_record(self.p, self.a, "package", after, ["radical-game.txt"])
         self.build.check_chain(self.p, self.a, "vpk")
-        for key in ("unity_libraries", "unitylinker", "linker_descriptors", "il2cpp"):
+        for key in ("engine_managed", "dn2cpp_transpiler"):
             with self.subTest(key=key):
                 old = self.tc[key]
                 self.tc[key] = "unity-B"
@@ -791,10 +793,11 @@ class Provenance(unittest.TestCase):
         self.p.gate.parent.mkdir(parents=True, exist_ok=True)
         self.p.gate.write_text("Game\tNs.T::M()\n", encoding="utf-8")
         repair_rec = self.build.record_file(self.p, "repair")[0].read_bytes()
-        # Missing engine/cecil must exit cleanly (not TypeError) and leave outputs & gate untouched.
+        # Missing cecil must exit cleanly (not TypeError) and leave outputs & gate untouched. The engine is never
+        # missing: with none given, it is Radical's own (tools/recovered/engine).
         with self.assertRaises(SystemExit) as e:
             self.build.stage_repair(self.p, self.a)
-        self.assertIn("no engine, cecil", str(e.exception))
+        self.assertIn("no cecil: give --pack, or --cecil <path>", str(e.exception))
         self.assertEqual(self.build.record_file(self.p, "repair")[0].read_bytes(), repair_rec)
         self.assertTrue(self.p.gate.is_file())
         self.assertTrue((self.p.package / "GameAssembly.dll").is_file())
@@ -847,7 +850,7 @@ class Options(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", str(TOOLS / "build.py"), "--api-version"], capture_output=True,
                            text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), {"pipeline": 4, "run_harness": 2, "vita_target": 8})
+        self.assertEqual(json.loads(r.stdout), {"pipeline": 4, "run_harness": 2, "vita_target": 9})
 
     def test_vita_target_options(self):
         """The vpk stage is the armv7 target's only, and armv7 builds Release only; both are refused before a pack

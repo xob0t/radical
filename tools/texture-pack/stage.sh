@@ -10,8 +10,7 @@
 #   bash tools/texture-pack/stage.sh <manifest> [--all]
 #   bash tools/texture-pack/stage.sh --clear       # no pack requested: the probe runs its synthetic cases only
 #
-# By default only the manifest and the files the probe needs (manifest.py probe-pages): from format 7 every container,
-# since the engine opens them all with the pack; before, source 0's pages. --all copies every file.
+# Copies the manifest and every container. The --all option selects the same files.
 #
 # How it publishes safely:
 # - Local preflight validates the manifest and verifies every file against what the manifest declares (manifest.py's

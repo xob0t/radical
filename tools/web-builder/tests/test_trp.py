@@ -540,22 +540,23 @@ class TrpUnitTests(unittest.TestCase):
         (pack_dir / 'game-pack.json').write_text(json.dumps(manifest), encoding='utf-8')
         loaded = pack_mod.load(str(pack_dir))
 
-        unity = self.tmp / 'unity'
-        (unity / 'il2cpp' / 'libil2cpp').mkdir(parents=True)
-        (unity / 'il2cpp' / 'libil2cpp' / 'il2cpp-api.h').write_bytes(b'// h')
-        for part in ('external/bdwgc', 'external/baselib', 'external/xxHash', 'external/zlib', 'external/google'):
-            (unity / 'il2cpp' / part).mkdir(parents=True)
-            (unity / 'il2cpp' / part / 'stub.c').write_bytes(b'/* c */')
+        # The PS Vita builds with dn2cpp: a checkout vita.dn2cpp_files accepts.
+        dn = self.tmp / 'dn2cpp'
+        (dn / 'runtime' / 'core').mkdir(parents=True)
+        (dn / 'runtime' / 'core' / 'dn2cpp.h').write_bytes(b'// h')
+        (dn / 'third_party' / 'bdwgc-upstream' / 'extra').mkdir(parents=True)
+        (dn / 'third_party' / 'bdwgc-upstream' / 'extra' / 'gc.c').write_bytes(b'/* c */')
 
         tc = {
             'rewind': 'r', 'signatures': 's', 'engine': 'e', 'cecil': 'c', 'driver': 'd', 'csc': 'k',
             'unitylinker': 'u', 'linker_descriptors': 'ld', 'il2cpp': 'i', 'unity_libraries': 'l',
-            'player': 'p', 'libil2cpp': 'x', 'radical_sources': 'y',
+            'player': 'p', 'radical_sources': 'y', 'engine_managed': 'em', 'dn2cpp_transpiler': 'dt',
+            'dn2cpp': 'dn',
         }
         a = build_mod.parser().parse_args([
             '--pack', str(pack_dir),
             '--arch', 'armv7',
-            '--unity', str(unity),
+            '--dn2cpp', str(dn),
             '--vita-trophy', f'{comm_id}={trp_path}',
             'vpk',
         ])
@@ -575,7 +576,7 @@ class TrpUnitTests(unittest.TestCase):
             p.linked.mkdir(parents=True)
             (p.linked / 'Game.dll').write_bytes(b'linked')
             after = build_mod.write_record(p, a, 'link', after, ['linked/Game.dll'])
-            outs = ['cpp/Game.cpp', 'Data/Metadata/global-metadata.dat']
+            outs = ['cpp/Game.cpp', 'cpp/generated.cpp']
             for rel in outs:
                 (p.il2cpp_out / rel).parent.mkdir(parents=True, exist_ok=True)
                 (p.il2cpp_out / rel).write_bytes(rel.encode())
@@ -584,25 +585,26 @@ class TrpUnitTests(unittest.TestCase):
             _, pkg_digest = vita_mod.package_files(p.package)
             pkg_rec_sha = build_mod.sha256(p.package / 'provenance.json')
 
-            def fake_vita_build(package, unity_arg, out_dir, **kwargs):
+            def fake_vita_build(package, dn2cpp_arg, out_dir, **kwargs):
                 out_dir.mkdir(parents=True, exist_ok=True)
                 with zipfile.ZipFile(out_dir / 'radical_vita_game.vpk', 'w') as zf:
                     zf.writestr('eboot.bin', b'ELF')
                     zf.writestr('sce_sys/param.sfo', _make_sfo([('TITLE_ID', 'DEMO00001'), ('TITLE', 'Demo')]))
                 return {
                     'radical_sources': 'y',
-                    'libil2cpp': 'x',
+                    'dn2cpp': 'dn',
+                    'dn2cpp_source': {'pinned': True},
                     'package': pkg_digest,
                     'package_record': pkg_rec_sha,
                     'title_id': 'DEMO00001',
                     'heap_mb': 192,
                     'opt': '-O2',
-                    'gc_time_slice_ms': 3,
+                    'gc_time_slice_ms': 0,
                 }
 
             # Bad --vita-trophy must fail BEFORE vita.build is invoked.
             bad_a = build_mod.parser().parse_args([
-                '--pack', str(pack_dir), '--arch', 'armv7', '--unity', str(unity),
+                '--pack', str(pack_dir), '--arch', 'armv7', '--dn2cpp', str(dn),
                 '--vita-trophy', f'NPWR00001_00={trp_path}', 'vpk',
             ])
             with mock.patch.object(vita_mod, 'build', side_effect=AssertionError('should not build')) as mock_b:
@@ -616,7 +618,7 @@ class TrpUnitTests(unittest.TestCase):
             other_trp = self.tmp / 'OTHER.TRP'
             other_trp.write_bytes(trp.build_trp_pack('OTHR00001_01', 'Other', '', trophies, icon0, icons, policy='small'))
             mismatch_a = build_mod.parser().parse_args([
-                '--pack', str(pack_dir), '--arch', 'armv7', '--unity', str(unity),
+                '--pack', str(pack_dir), '--arch', 'armv7', '--dn2cpp', str(dn),
                 '--vita-trophy', f'OTHR00001_01={other_trp}', 'vpk',
             ])
             with mock.patch.object(vita_mod, 'build', side_effect=AssertionError('should not build')) as mock_b:

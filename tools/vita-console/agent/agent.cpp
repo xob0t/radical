@@ -20,7 +20,7 @@
 // prints it to the system log.
 //
 // The agent is built safe (vita_create_self without UNSAFE), like Radical's other eboots: what a safe app can open is
-// what Radical's apps open (docs/vita-il2cpp.md, "What a safe eboot can open"). It only reads, but for its own folder.
+// what Radical's apps open (docs/vita-gc.md, "What a safe eboot can open"). It only reads, but for its own folder.
 #include <psp2/appmgr.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/io/dirent.h>

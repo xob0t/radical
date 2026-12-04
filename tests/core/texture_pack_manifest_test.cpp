@@ -1,20 +1,6 @@
-// Unit tests of the texture pack manifest parser (render/texture_pack_manifest.h), its file access
-// (render/texture_pack_file.h) and SHA-256 (core/sha256.h): known digests, a well-formed manifest,
-// the damage the parser must refuse before it allocates for it (truncation, counts the file can't
-// hold or the caps refuse, an index too big, zero sizes, sides that aren't powers of two or over
-// the caps, bad names, frames outside their source or bigger than their page, pass declarations
-// that don't make sense, page groups that don't, trailing bytes, duplicate sources, format 2), format
-// 3 read as a pack with no groups, format 4 as pages with no codec, format 5's codecs (an unknown
-// codec, an uncompressed page of another stored size, an LZ4 size of 0 or past the bound, reserved
-// bytes that aren't 0), page files that aren't
-// regular files right in the pack's folder, the folder pinned while open, and a read whose buffer
-// can't be allocated. Format 6's sources with their XXH3-128 (two sources with one XXH3-128 refused,
-// format 5 still read without it), and XXH3-128 itself (core/xxh3.h) against known digests: xxHash's
-// own for no bytes, and the ones Python's `xxhash` package gives, which ports' packers write. Format
-// 7's containers: pages at offsets that tile each container exactly (gaps, overlaps, ranges past the
-// end, unknown containers, bad or repeated names refused), and containers opened once and read at
-// offsets: checked as page files are, held so they can't be moved or deleted, ranges past the end
-// refused, and reads in pieces with the gate asked before each.
+// Tests format 8 parsing and version rejection, shader and source records, groups and codecs.
+// The file tests cover pinned directories, container checks, positional reads and allocation failures.
+// The digest tests compare the engine's SHA-256 and XXH3-128 with known results.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -52,16 +38,15 @@ struct Frame {
 };
 
 struct PageRec {
-    std::string name;
     int w, h, fmt;
     uint32_t bytes, stored;
-    int codec, zero;
+    int codec;
     uint8_t tag;
-    int container = 0;    // format 7
-    int64_t offset = -1;  // format 7: after the container's last page, unless given
+    int container = 0;
+    int64_t offset = -1;  // after the container's last page, unless given
 };
 
-// A format 7 container: its name, and its size (-1: its pages' stored bytes).
+// A container: its name, and its size (-1: its pages' stored bytes).
 struct ContainerRec {
     std::string name;
     int64_t size = -1;
@@ -78,7 +63,7 @@ struct Builder {
     std::vector<PageRec> page_recs;
     std::vector<SourceRec> source_recs;
     std::vector<uint8_t> passes;
-    // Groups as records, written for the format asked for: format 8 has each group's flags.
+    // Groups as records.
     struct GroupRec {
         std::string name;
         std::vector<int> members;
@@ -86,7 +71,7 @@ struct Builder {
         uint32_t flags;
     };
     std::vector<GroupRec> groups;
-    // Format 7's containers; with none given, one called "pages.bin" holds every page.
+    // Containers; with none given, one called "pages.bin" holds every page.
     std::vector<ContainerRec> container_recs;
     uint32_t npages = 0, npasses = 0, nsources = 0, ngroups = 0;
     std::vector<ContainerRec> containers() const {
@@ -94,7 +79,7 @@ struct Builder {
         if (out.empty() && npages > 0) out.push_back(ContainerRec{"pages.bin", -1});
         return out;
     }
-    // Each page's offset in its container (format 7): as given, or after the last one.
+    // Each page's offset in its container: as given, or after the last one.
     std::vector<uint64_t> offsets() const {
         std::vector<uint64_t> at, end(containers().size() + 1, 0);
         for (const PageRec& r : page_recs) {
@@ -109,55 +94,35 @@ struct Builder {
         groups.push_back({name, members, count, flags});
         ngroups++;
     }
-    std::vector<uint8_t> group_bytes(uint32_t version) const {
+    std::vector<uint8_t> group_bytes() const {
         std::vector<uint8_t> o;
         for (const GroupRec& r : groups) {
             put(o, r.name.size(), 2);
             o.insert(o.end(), r.name.begin(), r.name.end());
-            if (version >= 8) put(o, r.flags, 4);
+            put(o, r.flags, 4);
             put(o, uint32_t(r.count < 0 ? int(r.members.size()) : r.count), 4);
             for (int p : r.members) put(o, uint32_t(p), 2);
         }
         return o;
     }
-    // stored < 0: `bytes` (uncompressed). Format 4 and older have no codec and no stored size.
-    void page(const std::string& name, int w, int h, int fmt, uint32_t bytes, int codec = kCodecNone, int64_t stored = -1,
-              int zero = 0) {
-        page_recs.push_back({name, w, h, fmt, bytes, stored < 0 ? bytes : uint32_t(stored), codec, zero, uint8_t(npages)});
+    // stored < 0 uses the uncompressed size.
+    void page(int w, int h, int fmt, uint32_t bytes, int codec = kCodecNone, int64_t stored = -1) {
+        page_recs.push_back({w, h, fmt, bytes, stored < 0 ? bytes : uint32_t(stored), codec, uint8_t(npages)});
         npages++;
     }
-    std::vector<uint8_t> pages(uint32_t version) const {
+    std::vector<uint8_t> pages() const {
         std::vector<uint8_t> o;
         const std::vector<uint64_t> at = offsets();
         for (size_t i = 0; i < page_recs.size(); i++) {
             const PageRec& r = page_recs[i];
-            if (version >= 7) {
-                put(o, r.w, 2);
-                put(o, r.h, 2);
-                put(o, r.fmt, 1);
-                put(o, r.codec, 1);
-                put(o, r.container, 2);
-                put(o, r.bytes, 4);
-                put(o, r.stored, 4);
-                put(o, at[i], 8);
-                uint8_t d[32] = {r.tag};
-                o.insert(o.end(), d, d + 32);
-                continue;
-            }
-            put(o, r.name.size(), 2);
-            o.insert(o.end(), r.name.begin(), r.name.end());
             put(o, r.w, 2);
             put(o, r.h, 2);
             put(o, r.fmt, 1);
-            if (version >= 5) {
-                put(o, r.codec, 1);
-                put(o, r.zero, 2);
-                put(o, r.bytes, 4);
-                put(o, r.stored, 4);
-            } else {
-                put(o, 0, 3);
-                put(o, r.bytes, 4);
-            }
+            put(o, r.codec, 1);
+            put(o, r.container, 2);
+            put(o, r.bytes, 4);
+            put(o, r.stored, 4);
+            put(o, at[i], 8);
             uint8_t d[32] = {r.tag};
             o.insert(o.end(), d, d + 32);
         }
@@ -178,21 +143,19 @@ struct Builder {
         passes.insert(passes.end(), prop.begin(), prop.end());
         npasses++;
     }
-    // tag: the SHA-256's first byte; xtag: the XXH3-128's (format 6 on), `tag` unless given.
+    // tag: the SHA-256's first byte; xtag: the XXH3-128's, `tag` unless given.
     void source(uint64_t size, uint8_t tag, int w, int h, const std::vector<Frame>& frames, int edge = kEdgeRepeat, int xtag = -1) {
         source_recs.push_back({size, tag, uint8_t(xtag < 0 ? tag : xtag), w, h, edge, frames});
         nsources++;
     }
-    std::vector<uint8_t> sources(uint32_t version) const {
+    std::vector<uint8_t> sources() const {
         std::vector<uint8_t> o;
         for (const SourceRec& r : source_recs) {
             put(o, r.size, 8);
             uint8_t d[32] = {r.tag};
             o.insert(o.end(), d, d + 32);
-            if (version >= 6) {
-                uint8_t x[16] = {r.xtag};
-                o.insert(o.end(), x, x + 16);
-            }
+            uint8_t x[16] = {r.xtag};
+            o.insert(o.end(), x, x + 16);
             put(o, r.w, 2);
             put(o, r.h, 2);
             put(o, r.edge, 1);
@@ -206,48 +169,44 @@ struct Builder {
         }
         return o;
     }
-    std::vector<uint8_t> bytes(uint32_t version = kManifestVersion) const {
+    std::vector<uint8_t> bytes() const {
         std::vector<uint8_t> o = {'R', 'D', 'T', 'X', 'P', 'A', 'C', 'K'};
-        put(o, version, 4);
+        put(o, kManifestVersion, 4);
         put(o, nsources, 4);
         put(o, npages, 4);
         put(o, npasses, 4);
         put(o, 0, 4);
-        if (version >= 4) put(o, ngroups, 4);
-        if (version >= 7) {
-            const std::vector<ContainerRec> cs = containers();
-            put(o, cs.size(), 4);
-            for (size_t c = 0; c < cs.size(); c++) {
-                uint64_t size = 0;
-                if (cs[c].size >= 0) {
-                    size = uint64_t(cs[c].size);
-                } else {
-                    const std::vector<uint64_t> at = offsets();
-                    for (size_t i = 0; i < page_recs.size(); i++)
-                        if (size_t(page_recs[i].container) == c) size = std::max(size, at[i] + page_recs[i].stored);
-                }
-                put(o, cs[c].name.size(), 2);
-                o.insert(o.end(), cs[c].name.begin(), cs[c].name.end());
-                put(o, size, 8);
+        put(o, ngroups, 4);
+        const std::vector<ContainerRec> cs = containers();
+        put(o, cs.size(), 4);
+        for (size_t c = 0; c < cs.size(); c++) {
+            uint64_t size = 0;
+            if (cs[c].size >= 0) {
+                size = uint64_t(cs[c].size);
+            } else {
+                const std::vector<uint64_t> at = offsets();
+                for (size_t i = 0; i < page_recs.size(); i++)
+                    if (size_t(page_recs[i].container) == c) size = std::max(size, at[i] + page_recs[i].stored);
             }
+            put(o, cs[c].name.size(), 2);
+            o.insert(o.end(), cs[c].name.begin(), cs[c].name.end());
+            put(o, size, 8);
         }
-        const std::vector<uint8_t> pg = pages(version);
+        const std::vector<uint8_t> pg = pages();
         o.insert(o.end(), pg.begin(), pg.end());
         o.insert(o.end(), passes.begin(), passes.end());
-        const std::vector<uint8_t> src = sources(version);
+        const std::vector<uint8_t> src = sources();
         o.insert(o.end(), src.begin(), src.end());
-        if (version >= 4) {
-            const std::vector<uint8_t> gr = group_bytes(version);
-            o.insert(o.end(), gr.begin(), gr.end());
-        }
+        const std::vector<uint8_t> gr = group_bytes();
+        o.insert(o.end(), gr.begin(), gr.end());
         return o;
     }
 };
 
 Builder good() {
     Builder b;
-    b.page("p000.bin", 32, 32, kRGBA8, 32 * 32 * 4);
-    b.page("p001.bin", 16, 8, kRGBA4444, 16 * 8 * 2);
+    b.page(32, 32, kRGBA8, 32 * 32 * 4);
+    b.page(16, 8, kRGBA4444, 16 * 8 * 2);
     b.pass(1, 2, kSamplesUV0, 0, "", 5, 6);
     b.pass(3, 4, kSamplesUV0 | kZeroIndependent, 15, "_Color");
     b.source(1234, 1, 64, 64, {{2, 3, 10, 7, 0, 1}, {40, 40, 8, 6, 1, 2}});
@@ -271,7 +230,7 @@ void refuses(const std::string& what, const std::vector<uint8_t>& d, const char*
 
 Builder one_page(int w = 32, int h = 32) {
     Builder b;
-    b.page("p.bin", w, h, kRGBA8, uint32_t(w * h * 4));
+    b.page(w, h, kRGBA8, uint32_t(w * h * 4));
     return b;
 }
 
@@ -293,23 +252,24 @@ void files() {
     CreateDirectoryA(base.c_str(), nullptr);
     CreateDirectoryA(dir.c_str(), nullptr);
     CreateDirectoryA(outside.c_str(), nullptr);
-    write(dir + "\\page.bin", "0123456789");
+    write(dir + "\\manifest.bin", "0123456789");
     write(outside + "\\secret.bin", "0123456789");
     CreateDirectoryA((dir + "\\folder.bin").c_str(), nullptr);
     std::vector<uint8_t> out;
     std::string why;
-    expect(read_contained_file(dir, "page.bin", 10, out, why) && out.size() == 10 && out[9] == '9', "reads a page in the pack's folder");
-    expect(!read_contained_file(dir, "page.bin", 11, out, why), "refuses a page of another size before reading it (" + why + ")");
-    expect(!read_contained_file(dir, "folder.bin", 10, out, why), "refuses a folder (" + why + ")");
-    expect(!read_contained_file(dir, "missing.bin", 10, out, why), "refuses a missing page (" + why + ")");
+    PackFolder manifest_folder;
+    expect(manifest_folder.open(dir, why), "opens the manifest folder");
+    expect(manifest_folder.read_manifest("manifest.bin", 9, out, why) == ReadResult::Invalid, "refuses an oversized manifest (" + why + ")");
+    expect(manifest_folder.read_manifest("folder.bin", 10, out, why) == ReadResult::Invalid, "refuses a folder (" + why + ")");
+    expect(manifest_folder.read_manifest("missing.bin", 10, out, why) == ReadResult::Invalid, "refuses a missing manifest (" + why + ")");
     for (const char* n : {"..\\outside\\secret.bin", "../outside/secret.bin", "..", ".", "a:b", "C:\\x"})
-        expect(!read_contained_file(dir, n, 10, out, why), std::string("refuses the name '") + n + "' (" + why + ")");
-    expect(!read_contained_file(dir, "NUL", 0, out, why), "refuses a device name (" + why + ")");
+        expect(manifest_folder.read_manifest(n, 10, out, why) == ReadResult::Invalid, std::string("refuses the name '") + n + "' (" + why + ")");
+    expect(manifest_folder.read_manifest("NUL", 0, out, why) == ReadResult::Invalid, "refuses a device name (" + why + ")");
     // A symbolic link out of the folder needs a privilege (or developer mode) to make; a junction
-    // to a folder doesn't, and must be refused as a page too.
+    // to a folder doesn't, and must be refused as a manifest too.
     const std::string link = dir + "\\link.bin";
     if (CreateSymbolicLinkA(link.c_str(), (outside + "\\secret.bin").c_str(), 0x2 /* allow unprivileged */)) {
-        expect(!read_contained_file(dir, "link.bin", 10, out, why), "refuses a symbolic link out of the folder (" + why + ")");
+        expect(manifest_folder.read_manifest("link.bin", 10, out, why) == ReadResult::Invalid, "refuses a symbolic link out of the folder (" + why + ")");
         DeleteFileA(link.c_str());
     } else {
         std::printf("SKIP a symbolic link: this account can't make one (error %lu)\n", GetLastError());
@@ -317,13 +277,14 @@ void files() {
     const std::string junction = dir + "\\junction.bin";
     std::string cmd = "cmd /c mklink /J \"" + junction + "\" \"" + outside + "\" >NUL 2>&1";
     if (std::system(cmd.c_str()) == 0) {
-        expect(!read_contained_file(dir, "junction.bin", 10, out, why), "refuses a junction out of the folder (" + why + ")");
+        expect(manifest_folder.read_manifest("junction.bin", 10, out, why) == ReadResult::Invalid, "refuses a junction out of the folder (" + why + ")");
         RemoveDirectoryA(junction.c_str());
     } else {
         std::printf("SKIP a junction: mklink /J failed\n");
     }
-    expect(read_whole_file(dir + "\\page.bin", 10, out, why) && out.size() == 10, "reads a whole manifest");
-    expect(!read_whole_file(dir + "\\page.bin", 9, out, why), "refuses a manifest over the limit (" + why + ")");
+    manifest_folder.close();
+    expect(read_whole_file(dir + "\\manifest.bin", 10, out, why) && out.size() == 10, "reads a whole manifest");
+    expect(!read_whole_file(dir + "\\manifest.bin", 9, out, why), "refuses a manifest over the limit (" + why + ")");
     {
         // The folder is pinned while open: it can't be moved, and its files are read through it.
         PackFolder f;
@@ -334,16 +295,16 @@ void files() {
         const bool could_move = MoveFileA(dir.c_str(), moved.c_str()) != 0;
         if (could_move) MoveFileA(moved.c_str(), dir.c_str());
         expect(!could_move, "the folder can't be moved while it is open");
-        expect(f.read("page.bin", 10, true, out, why) == ReadResult::Ok && out.size() == 10, "reads a page through the open folder");
-        expect(f.read("page.bin", 100, false, out, why) == ReadResult::Ok && out.size() == 10, "reads a file of at most n bytes");
-        const bool folder_refused = f.read("folder.bin", 10, true, out, why) == ReadResult::Invalid;
+        expect(f.read_manifest("manifest.bin", 10, out, why) == ReadResult::Ok && out.size() == 10, "reads the manifest through the open folder");
+        expect(f.read_manifest("manifest.bin", 100, out, why) == ReadResult::Ok && out.size() == 10, "reads a file of at most n bytes");
+        const bool folder_refused = f.read_manifest("folder.bin", 10, out, why) == ReadResult::Invalid;
         expect(folder_refused, "refuses a folder through it (" + why + ")");
         inject_read_alloc_failures(1);
-        const bool no_memory = f.read("page.bin", 10, true, out, why) == ReadResult::NoMemory && out.empty();
+        const bool no_memory = f.read_manifest("manifest.bin", 10, out, why) == ReadResult::NoMemory && out.empty();
         expect(no_memory, "a buffer that can't be allocated is NoMemory, not damage (" + why + ")");
-        expect(f.read("page.bin", 10, true, out, why) == ReadResult::Ok, "... and the next read works");
+        expect(f.read_manifest("manifest.bin", 10, out, why) == ReadResult::Ok, "... and the next read works");
         f.close();
-        expect(!f.is_open() && f.read("page.bin", 10, true, out, why) == ReadResult::Invalid, "a closed folder reads nothing");
+        expect(!f.is_open() && f.read_manifest("manifest.bin", 10, out, why) == ReadResult::Invalid, "a closed folder reads nothing");
     }
     {
         // Containers: opened once, checked on their handle, held, and read at offsets in pieces.
@@ -376,22 +337,9 @@ void files() {
         ReadTimes t;
         bool ok = f.read_at(c, 0, big.size(), out, why, &gate, &t) == ReadResult::Ok && out.size() == big.size() &&
                   std::memcmp(out.data(), big.data(), big.size()) == 0;
-        expect(ok && gate.calls == 3 && gate.inside == 0 && gate.nested == 0 && t.open == 0 && t.read > 0,
+        expect(ok && gate.calls == 3 && gate.inside == 0 && gate.nested == 0 && t.read > 0,
                "reads a whole container in 3 pieces of at most " + std::to_string(kReadChunk) +
                    " bytes, each one call through the gate, left before the next (" + std::to_string(gate.calls) + ")");
-        // A page's own file through the gate: its open (with the type and size check), each piece and
-        // its close are calls; the open and close are timed as `open`, the pieces alone as `read`.
-        gate = Counting();
-        t = ReadTimes();
-        ok = f.read("pages.bin", big.size(), true, out, why, &gate, &t) == ReadResult::Ok && out.size() == big.size();
-        expect(ok && gate.calls == 5 && gate.inside == 0 && gate.nested == 0 && t.open > 0 && t.read > 0,
-               "a page file: its open, 3 pieces and its close are 5 calls through the gate (" + std::to_string(gate.calls) + ")");
-        gate = Counting();
-        ok = f.read("pages.bin", 10, true, out, why, &gate, &t) == ReadResult::Invalid && gate.calls == 2 && gate.inside == 0;
-        expect(ok, "a page file of the wrong size: its open and close, nothing read, every call left (" + std::to_string(gate.calls) + ")");
-        gate = Counting();
-        expect(f.read("missing.bin", 10, true, out, why, &gate, &t) == ReadResult::Invalid && gate.calls == 1 && gate.inside == 0,
-               "a missing page file: one call, left");
         gate = Counting();
         ok = f.read_at(c, big.size() - 3, 4, out, why, &gate, &t) == ReadResult::Invalid && gate.calls == 0;
         expect(ok, "a range past a container's end: no call");
@@ -415,7 +363,7 @@ void files() {
         f.close();
         expect(f.containers() == 0 && DeleteFileA((dir + "\\pages.bin").c_str()) != 0, "closing the folder closes its containers");
     }
-    DeleteFileA((dir + "\\page.bin").c_str());
+    DeleteFileA((dir + "\\manifest.bin").c_str());
     RemoveDirectoryA((dir + "\\folder.bin").c_str());
     DeleteFileA((outside + "\\secret.bin").c_str());
     RemoveDirectoryA(dir.c_str());
@@ -475,7 +423,7 @@ int main() {
         Manifest m;
         std::string why;
         bool ok = parse_manifest(data.data(), data.size(), m, why);
-        expect(ok && m.pages.size() == 2 && m.sources.size() == 2 && m.pages[1].file.empty() && m.in_containers() &&
+        expect(ok && m.pages.size() == 2 && m.sources.size() == 2 &&
                    m.containers.size() == 1 && m.containers[0].file == "pages.bin" &&
                    m.containers[0].size == 32 * 32 * 4 + 16 * 8 * 2 && m.pages[0].container == 0 && m.pages[0].offset == 0 &&
                    m.pages[1].container == 0 && m.pages[1].offset == 32 * 32 * 4 &&
@@ -486,35 +434,20 @@ int main() {
                    m.passes.size() == 2 && m.passes[1].zero_property == "_Color" && m.passes[1].mask == 15 &&
                    m.passes[0].kind == kSamplesUV0 && m.index_cells == 1 + 2 && m.index_entries == 3 &&
                    m.passes[0].gxm_declared() && m.passes[0].gxm_vs_sha256[0] == 5 && m.passes[0].gxm_ps_sha256[0] == 6 &&
-                   !m.passes[1].gxm_declared() && m.version == 8 && m.sources_by_xxh3() && m.groups.size() == 2 && m.groups[0].name == "scenes:1,2" &&
-                   m.group_flags() && !m.groups[0].named() && m.groups[0].flags == 0 &&
+                   !m.passes[1].gxm_declared() && m.groups.size() == 2 && m.groups[0].name == "scenes:1,2" &&
+                   !m.groups[0].named() && m.groups[0].flags == 0 &&
                    m.groups[0].pages.size() == 2 && m.groups[0].pages[1] == 1 && m.groups[1].pages.size() == 1 &&
                    m.pages[0].codec == kCodecNone && m.pages[0].stored == m.pages[0].bytes && m.pages[1].stored == 16 * 8 * 2,
                "parses a well-formed manifest" + (ok ? std::string() : " (" + why + ")"));
     }
-    // Format 6: a file a page, no containers.
-    {
-        std::vector<uint8_t> data = good().bytes(6);
-        Manifest m;
-        std::string why;
-        bool ok = parse_manifest(data.data(), data.size(), m, why);
-        expect(ok && m.version == 6 && !m.in_containers() && m.containers.empty() && m.pages[1].file == "p001.bin" &&
-                   m.pages[1].container == -1 && page_location(m, 1) == "p001.bin" && m.sources_by_xxh3() && m.groups.size() == 2,
-               "parses format 6: a file a page" + (ok ? std::string() : " (" + why + ")"));
-        std::vector<uint8_t> v6 = good().bytes(6);
-        v6[8] = 7;
-        refuses("a format 6 manifest labelled format 7", v6);
-        std::vector<uint8_t> v7 = good().bytes(7);
-        v7[8] = 6;
-        refuses("a format 7 manifest labelled format 6", v7);
-    }
-    // Format 7's containers.
+    // Containers.
+    // Container layout.
     {
         std::string why;
         auto two_pages = [](int64_t size0 = -1, int64_t off1 = -1) {
             Builder b;
-            b.page("", 32, 32, kRGBA8, 32 * 32 * 4, kCodecLz4, 100);
-            b.page("", 16, 16, kRGBA4444, 16 * 16 * 2, kCodecLz4, 40);
+            b.page(32, 32, kRGBA8, 32 * 32 * 4, kCodecLz4, 100);
+            b.page(16, 16, kRGBA4444, 16 * 16 * 2, kCodecLz4, 40);
             b.page_recs[1].offset = off1;
             b.container_recs = {{"pages.bin", size0}};
             b.source(10, 1, 64, 64, {{0, 0, 8, 4, 0, 0}, {8, 0, 8, 4, 1, 0}});
@@ -583,64 +516,24 @@ int main() {
         nothing.source(10, 1, 64, 64, {});
         expect(parses(nothing.bytes(), why), "parses a pack of no pages and no containers");
     }
-    // Format 5: sources without their XXH3-128, identified by SHA-256.
+    // Both source digests must be unique.
     {
-        std::vector<uint8_t> data = good().bytes(5);
-        Manifest m;
-        std::string why;
-        bool ok = parse_manifest(data.data(), data.size(), m, why);
-        bool zero = true;
-        for (const ManifestSource& s : m.sources)
-            for (uint8_t b : s.xxh3) zero = zero && b == 0;
-        expect(ok && m.version == 5 && !m.sources_by_xxh3() && m.sources.size() == 2 && m.sources[0].sha256[0] == 1 &&
-                   m.sources[1].frames.size() == 1 && zero && m.groups.size() == 2,
-               "parses format 5: sources without an XXH3-128, identified by SHA-256" + (ok ? std::string() : " (" + why + ")"));
-        // The version decides the source record's layout.
-        std::vector<uint8_t> v5 = good().bytes(5);
-        v5[8] = 6;
-        refuses("a format 5 manifest labelled format 6", v5);
-        std::vector<uint8_t> v6 = good().bytes(6);
-        v6[8] = 5;
-        refuses("a format 6 manifest labelled format 5", v6);
-        // Two sources with one XXH3-128 (and other SHA-256s): LoadImage, which matches by XXH3-128 from
-        // format 6, couldn't tell them apart. Format 5 doesn't read the XXH3-128, so it doesn't care.
         Builder b = one_page();
         b.source(10, 1, 64, 64, {}, kEdgeRepeat, 7);
         b.source(11, 2, 64, 64, {}, kEdgeRepeat, 7);
-        refuses("two sources with one XXH3-128", b.bytes(6), "XXH3-128");
-        expect(parses(b.bytes(5), why), "parses the same two sources as format 5 (no XXH3-128 there)");
+        refuses("two sources with one XXH3-128", b.bytes(), "XXH3-128");
         Builder c = one_page();
         c.source(10, 1, 64, 64, {}, kEdgeRepeat, 7);
         c.source(11, 1, 64, 64, {}, kEdgeRepeat, 8);
-        refuses("two sources with one SHA-256 and other XXH3-128s", c.bytes(6), "SHA-256");
+        refuses("two sources with one SHA-256 and other XXH3-128s", c.bytes(), "SHA-256");
     }
-    // Format 3: the same records without groups, read as a pack with none.
-    {
-        std::vector<uint8_t> data = good().bytes(3);
-        Manifest m;
-        std::string why;
-        bool ok = parse_manifest(data.data(), data.size(), m, why);
-        expect(ok && m.version == 3 && m.groups.empty() && m.pages.size() == 2 && m.sources.size() == 2,
-               "parses format 3 as a pack with no groups" + (ok ? std::string() : " (" + why + ")"));
-        Builder b = good();
-        b.ngroups = 0;
-        b.groups.clear();
-        data = b.bytes(4);
-        ok = parse_manifest(data.data(), data.size(), m, why);
-        expect(ok && m.version == 4 && m.groups.empty(), "parses format 4 with no groups");
-        data = good().bytes(4);
-        ok = parse_manifest(data.data(), data.size(), m, why);
-        expect(ok && m.version == 4 && m.groups.size() == 2 && m.pages[0].codec == kCodecNone &&
-                   m.pages[0].stored == 32 * 32 * 4 && m.pages[1].stored == 16 * 8 * 2,
-               "parses format 4 as pages stored uncompressed" + (ok ? std::string() : " (" + why + ")"));
-    }
-    // Format 5's codecs.
+    // Page codecs.
     {
         const uint32_t texels = 32 * 32 * 4;
-        auto lz4_page = [&](int codec, int64_t stored, int zero = 0) {
+        auto lz4_page = [&](int codec, int64_t stored) {
             Builder b;
-            b.page("p.bin", 32, 32, kRGBA8, texels, codec, stored, zero);
-            b.page("q.bin", 16, 16, kRGBA4444, 16 * 16 * 2, kCodecLz4, 40);
+            b.page(32, 32, kRGBA8, texels, codec, stored);
+            b.page(16, 16, kRGBA4444, 16 * 16 * 2, kCodecLz4, 40);
             b.source(10, 1, 64, 64, {{0, 0, 8, 4, 0, 0}, {8, 0, 8, 4, 1, 0}});
             return b.bytes();
         };
@@ -648,7 +541,7 @@ int main() {
         Manifest m;
         std::string why;
         bool ok = parse_manifest(data.data(), data.size(), m, why);
-        expect(ok && m.version == kManifestVersion && m.pages[0].codec == kCodecLz4 && m.pages[0].stored == 100 && m.pages[0].bytes == texels &&
+        expect(ok && m.pages[0].codec == kCodecLz4 && m.pages[0].stored == 100 && m.pages[0].bytes == texels &&
                    m.pages[1].codec == kCodecLz4 && m.pages[1].stored == 40 && m.pages[1].format == kRGBA4444,
                "parses LZ4 pages: their stored and texel sizes" + (ok ? std::string() : " (" + why + ")"));
         data = lz4_page(kCodecLz4, int64_t(lz4_bound(texels)));
@@ -661,25 +554,6 @@ int main() {
         refuses("an unknown codec (255)", lz4_page(255, 100), "unknown codec");
         refuses("an uncompressed page stored smaller than its texels", lz4_page(kCodecNone, texels - 1), "uncompressed");
         refuses("an uncompressed page stored bigger than its texels", lz4_page(kCodecNone, texels + 1), "uncompressed");
-        // Format 6's reserved bytes are format 7's container index.
-        auto lz4_page6 = [&](int codec, int64_t stored, int zero) {
-            Builder b;
-            b.page("p.bin", 32, 32, kRGBA8, texels, codec, stored, zero);
-            b.source(10, 1, 64, 64, {{0, 0, 8, 4, 0, 0}});
-            return b.bytes(6);
-        };
-        refuses("a page whose reserved bytes aren't 0", lz4_page6(kCodecLz4, 100, 1), "reserved");
-        refuses("a page whose reserved bytes aren't 0 (high byte)", lz4_page6(kCodecNone, -1, 0x100), "reserved");
-        // A format 4 manifest's page record read as format 5 is damage, not a page: the version
-        // decides the layout.
-        Builder b = one_page();
-        b.source(10, 1, 64, 64, {});
-        std::vector<uint8_t> v4 = b.bytes(4);
-        v4[8] = 5;
-        refuses("a format 4 page record labelled format 5", v4);
-        std::vector<uint8_t> v5 = b.bytes(5);
-        v5[8] = 4;
-        refuses("a format 5 page record labelled format 4", v5);
     }
     // Groups.
     {
@@ -716,7 +590,7 @@ int main() {
         many[30] = 1;
         refuses("a group count over the cap", many, "more than");
     }
-    // Format 8: named groups (flags), their pages in any order, each once; names unique. Format 7 has no flags.
+    // Named groups keep their read order and require unique pages and names.
     {
         Builder b = good();
         b.group("app:Title", {1, 0}, -1, kGroupNamed);
@@ -727,17 +601,11 @@ int main() {
         expect(ok && m.groups.size() == 3 && m.groups[2].named() && m.groups[2].name == "app:Title" &&
                    m.groups[2].pages.size() == 2 && m.groups[2].pages[0] == 1 && m.groups[2].pages[1] == 0 && !m.groups[0].named(),
                "parses a named group whose pages are in its read order" + (ok ? std::string() : " (" + why + ")"));
-        data = good().bytes(7);
-        ok = parse_manifest(data.data(), data.size(), m, why);
-        expect(ok && m.version == 7 && !m.group_flags() && m.groups.size() == 2 && !m.groups[0].named() && !m.groups[1].named(),
-               "parses format 7, whose groups have no flags" + (ok ? std::string() : " (" + why + ")"));
-        Builder twice7 = good();
-        twice7.group("lang-JP", {0});
-        data = twice7.bytes(7);
-        expect(parse_manifest(data.data(), data.size(), m, why), "format 7 still takes two groups of one name");
-        refuses("two groups of one name (format 8)", twice7.bytes(), "the same name as group 1");
+        Builder twice = good();
+        twice.group("lang-JP", {0});
+        refuses("two groups of one name", twice.bytes(), "the same name as group 1");
         Builder dup2 = good();
-        dup2.page("p002.bin", 8, 8, kRGBA8, 8 * 8 * 4);
+        dup2.page(8, 8, kRGBA8, 8 * 8 * 4);
         dup2.group("app:Title", {1, 0, 1}, -1, kGroupNamed);
         refuses("a named group naming a page twice", dup2.bytes(), "twice");
         Builder flags = good();
@@ -746,9 +614,6 @@ int main() {
         Builder draw = good();
         draw.group("x", {1, 0}, -1, 0);
         refuses("a draw group whose pages aren't increasing (format 8)", draw.bytes(), "strictly increasing");
-        Builder named7 = good();
-        named7.group("app:Title", {1, 0});
-        refuses("format 7: a group whose pages aren't increasing", named7.bytes(7), "strictly increasing");
         Builder nopages = good();
         nopages.group("app:Title", {}, -1, kGroupNamed);
         refuses("an empty named group", nopages.bytes(), "no pages");
@@ -766,9 +631,14 @@ int main() {
         std::vector<uint8_t> extra = data;
         extra.push_back(0);
         refuses("a byte after the last record", extra);
-        refuses("format 1", good().bytes(1));
-        refuses("format 9", good().bytes(9), "version");
-        refuses("format 2 (passes without Cg digests, and the weaker kSamplesUV0)", good().bytes(2), "version");
+        for (uint8_t version : {0, 1, 2, 3, 4, 5, 6, 7, 9}) {
+            // The common prefix suffices to reject an unsupported version before parsing its layout.
+            std::vector<uint8_t> header(data.begin(), data.begin() + 12);
+            header[8] = version;
+            const std::string format = "format " + std::to_string(version);
+            const std::string error = "unsupported texture pack " + format + " (expected 8)";
+            refuses(format, header, error.c_str());
+        }
         std::vector<uint8_t> magic = data;
         magic[0] = 'X';
         refuses("another magic", magic);
@@ -793,13 +663,13 @@ int main() {
     }
     {
         Builder b;
-        b.page("p000.bin", 0, 32, kRGBA8, 0);
+        b.page(0, 32, kRGBA8, 0);
         b.source(10, 1, 64, 64, {});
         refuses("a page of width 0", b.bytes());
     }
     {
         Builder b;
-        b.page("p000.bin", 24, 32, kRGBA8, 24 * 32 * 4);
+        b.page(24, 32, kRGBA8, 24 * 32 * 4);
         b.source(10, 1, 64, 64, {});
         refuses("a page side that isn't a power of two", b.bytes(), "power of two");
     }
@@ -810,11 +680,11 @@ int main() {
     }
     {
         Builder b;
-        b.page("p.bin", 8192, 8192, kRGBA8, 8192u * 8192u * 4u);
+        b.page(8192, 8192, kRGBA8, 8192u * 8192u * 4u);
         b.source(10, 1, 8192, 8192, {});
         refuses("an 8192 x 8192 page: over the 4096 every backend can make, and 256 MiB to read", b.bytes(), "over the 4096");
         Builder c;
-        c.page("p.bin", kMaxPageSide, kMaxPageSide, kRGBA8, uint32_t(kMaxPageBytes));
+        c.page(kMaxPageSide, kMaxPageSide, kRGBA8, uint32_t(kMaxPageBytes));
         c.source(10, 1, kMaxPageSide, kMaxPageSide, {{0, 0, 16, 16, 0, 0}});
         std::string why;
         expect(parses(c.bytes(), why), "parses a 4096 x 4096 page" + (why.empty() ? "" : " (" + why + ")"));
@@ -826,21 +696,15 @@ int main() {
     }
     {
         Builder b;
-        b.page("p000.bin", 32, 32, kRGBA8, 32 * 32 * 2);
+        b.page(32, 32, kRGBA8, 32 * 32 * 2);
         b.source(10, 1, 64, 64, {});
         refuses("a page whose byte count isn't its size's", b.bytes());
     }
     {
         Builder b;
-        b.page("p000.bin", 32, 32, 3, 32 * 32 * 4);
+        b.page(32, 32, 3, 32 * 32 * 4);
         b.source(10, 1, 64, 64, {});
         refuses("an unknown texel format", b.bytes());
-    }
-    for (const char* name : {"../p.bin", "a/b.bin", ".hidden", "p\\q", "", "a:b"}) {
-        Builder b;
-        b.page(name, 4, 4, kRGBA8, 64);
-        b.source(10, 1, 64, 64, {});
-        refuses(std::string("the page file name '") + name + "' (format 6)", b.bytes(6));
     }
     {
         Builder b = one_page();
@@ -941,7 +805,7 @@ int main() {
     }
     {
         Builder b;
-        b.page("p.bin", 4096, 4096, kRGBA8, 4096u * 4096u * 4u);
+        b.page(4096, 4096, kRGBA8, 4096u * 4096u * 4u);
         std::vector<Frame> frames(2049, Frame{0, 0, 4096, 4096, 0, 0});
         b.source(10, 1, 16384, 16384, frames);  // each frame: 64 x 64 cells, 8.39 million in all
         refuses("an index of too many entries", b.bytes(), "entries");
