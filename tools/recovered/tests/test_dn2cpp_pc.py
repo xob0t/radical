@@ -204,7 +204,10 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
                 (p.il2cpp_out / "cpp" / "generated.cpp").write_text("// gen\n", encoding="utf-8")
                 return 0
 
+            import vita
+            pinned = {"base": "b" * 40, "patch": "c" * 64, "tree": "d" * 40, "pinned": True}
             with mock.patch.object(build, "run", fake_run), \
+                 mock.patch.object(vita, "dn2cpp_source", return_value=pinned), \
                  mock.patch.object(build, "dotnet_framework_dir", return_value=Path("11.0.0")):
                 _, entries = build.dn2cpp_transpile(p, a)
             self.assertEqual(entries, [
