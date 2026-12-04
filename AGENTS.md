@@ -8,6 +8,7 @@ The user works on this PC while agents run.
 - Run Radical with `RADICAL_WINDOW=hidden RADICAL_AUDIO=null` and always pass `--frames N`. Without `--frames`, the game runs until it quits, and a hidden window can't be closed.
 - To get screenshots, use `RADICAL_RENDER_SHOT=<frames>`, which reads back the back buffer. To get the audio, use `RADICAL_AUDIO=wav:<absolute path under work/>` (see `runtime/audio/audio.h`).
 - Use headless tools only. Never open a window that takes focus. If a step really needs a GUI, ask first.
+- Never run a game's shipped Steam binary (for T2D: `radical.exe --game <T2D>` without `--game-assembly`). Its Steam check relaunches the Steam client through `steam://run/<appid>`. Use the port's own build, where Steam is stubbed: T2D's recovered build (`--game-assembly <t2d>/work/recovered-build/x64/GameAssembly.dll --il2cpp-data <t2d>/work/recovered-build/x64/Data/il2cpp_data`) or Rubinite's dn2cpp `GameAssembly.dll`. That includes "fresh main" baselines.
 
 ## Where code goes
 
