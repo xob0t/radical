@@ -37,6 +37,7 @@ The user works on this PC while agents run.
 - The repo is the private `xob0t/radical`, and its default branch is `main`.
 - Work in your own git worktree, on a branch named `<area>/<short-topic>` (for example `input/keyboard-gamepad`).
 - When the work is verified, push the branch and open a PR against `main` with `gh pr create`. The description says what changed, how you verified it (commands and results), and what's left. The orchestrator reviews and merges.
+- If a PR changes what is drawn and you already have before/after screenshots from verifying it, attach them to the PR with `gh pr create --attach <file>` or `gh pr edit <n> --attach <file>` (alt text after `#`, e.g. `--attach "after.png#TitleMenu after"`). Never commit screenshots to the branch. Don't take screenshots only for the PR.
 - Keep each PR to one topic. If your work depends on another open PR, branch from it and say so in the description.
 
 ## Shared hardware
