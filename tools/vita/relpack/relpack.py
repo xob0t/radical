@@ -714,7 +714,8 @@ def main(argv=None):
     try:
         out = pack_velf(data, st)
     except RelpackError as e:
-        print(f"relpack: {a.input}: {e}", file=sys.stderr)
+        # "error:" so vita.py's build-log grep shows the reason, not just ninja's FAILED line.
+        print(f"relpack: error: {a.input}: {e}", file=sys.stderr)
         return 1
     tmp = a.output + ".tmp"
     with open(tmp, "wb") as fh:
