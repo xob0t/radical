@@ -46,6 +46,12 @@ git -C work/dn2cpp checkout 3b0e312
 git -C work/dn2cpp apply ../../tools/dn2cpp-radical/dn2cpp-radical.patch
 ```
 
+`build.py` finds the checkout through `--dn2cpp`, `RADICAL_DN2CPP_ROOT`, or the nearest `work/dn2cpp` that is pinned (below). `vita.py --dn2cpp` and ports' scripts such as Rubinite's `recovered/bench_vpk.py` take it explicitly or through `RADICAL_DN2CPP_ROOT`.
+
+**The pin.** A build uses only `3b0e312` with exactly this patch applied: `vita.dn2cpp_source` compares the checkout's git tree (tracked files and untracked ones git doesn't ignore, read through an index of its own) with `3b0e312` + the patch, and refuses any other checkout, naming the files that differ and the commands that fix it. The transpile (`il2cpp` stage, PC and Vita), the transpiler's provenance and the Vita `vpk` stage all check it. A clean `3b0e312` with no patch (what a fresh T3 worktree's `work/dn2cpp` is) doesn't compile for ARMv7: `__int128` in `dn2cpp_system_decimal.cpp` and `dn2cpp_system_math.cpp`, and `std::aligned_alloc` in `dn2cpp_gc.cpp`. Set `RADICAL_DN2CPP_UNPINNED=1` to build a checkout as it is, for example while working on the patch. The build is then recorded as unpinned.
+
+**The fingerprint.** The `vpk` stage records `toolchain.dn2cpp` as `vita.dn2cpp_fingerprint`, a SHA-256 over the base commit, the patch's SHA-256, the checkout's git tree, whether it was pinned, and the content digest of the runtime files sent to the build host. It also records those values in `vita_build.dn2cpp_source`. The build host's read-only copy is still named by the content digest (`/opt/vita3k/radical/dn2cpp-v2-<content[:16]>`). It is checked against that digest when it is published, and each build looks it up by its own checkout's digest. So a build can't use a tree on the build host other than the one it records, and every record names a source that can be rebuilt from `main`.
+
 ## Verified Results
 
 ### 1. PC Bridge Test (`tests/dn2cpp/test_dn2cpp_bridge.py`)
@@ -86,3 +92,9 @@ Built with `tools/dn2cpp-radical/build_vita_game.sh` (`RADICAL_AOT_BACKEND=dn2cp
 - **Physical PS Vita Console (`192.168.1.139`, `t2d-vita-level1.txt`, 3,850 frames):**
   - `RESULT exit 0` in `70.7 s` (`app=60.0` FPS on every hardware telemetry sample; `work p50 16.50 / p90 16.55 / p99 17.00 ms` across frames 10–3849).
   - GC heap `14.3 MiB` (`13.5 MiB` used, `14.7 MiB` total allocated, 4 collections total / 1 during frames 10–3849, 0 retries), C heap `56.5 MiB` peak used (`88.0 MiB` kernel user RAM free), GXM `34.8 MiB` peak CDRAM (`26.0 MiB` free) and `10.0 MiB` peak LPDDR across `165,299` draws (`15,408` scenes), `182` texture-pack page loads (`31.1 MiB` peak of `64.0 MiB` budget, `0` evictions), `2,818` audio mixer blocks (`125` voices, `0` underruns), saves persisted (`Terminator_SaveStats.dat`, `Terminator_SaveSettings.dat`).
+
+### 5. Reproduced from `main` (2026-12-04)
+A dn2cpp checkout made from `3b0e312` plus this patch (`vita.dn2cpp_source`: tree `f818e459`, patch SHA-256 `6c26dd64…`; the runtime files' content digest is `d1610c3e…`, `toolchain.dn2cpp` `b3546315…`), with #91 and #92 (relocation packer) in:
+- **T2D dn2cpp `TNFR00001`** (t2d-radical main, `scripts/vita/build.py --backend dn2cpp`): built on `green`, relpack 16.57 → 2.88 MiB. Vita3K (2,400 frames, `RADICAL_FIXED_DT=1`): `RESULT exit 0`, title menu drawn.
+- **Rubinite bench `RUBI00002`** (rubinite-radical main, `recovered/bench_vpk.py`): built, relpack 3.25 → 0.27 MiB. Vita3K: `RESULT exit 0`, `RUB_BENCH_DONE checks=PASS`.
+- The ARMv7 compile failures came from an **unpatched** `3b0e312` (a fresh worktree's `work/dn2cpp`, also published to `green` as `dn2cpp-v2-ad589bce…`): `__int128` in `dn2cpp_system_decimal.cpp` and `dn2cpp_system_math.cpp`, and `std::aligned_alloc` in `dn2cpp_gc.cpp`. The committed patch compiles cleanly. The pin (Setup, above) now refuses such a checkout.
