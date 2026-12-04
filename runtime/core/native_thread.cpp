@@ -55,7 +55,8 @@ bool NativeThread::start_body(const char* name, std::unique_ptr<Body> body, size
     const int current = sceKernelGetThreadCurrentPriority();
     int prio = current > 0 ? current : kDefaultPriority;
     if (current >= 64 && current <= 191) {
-        if (priority == Priority::High) prio = current - 8 < 64 ? 64 : current - 8;
+        if (priority == Priority::Realtime) prio = current - 16 < 64 ? 64 : current - 16;
+        else if (priority == Priority::High) prio = current - 8 < 64 ? 64 : current - 8;
         else if (priority == Priority::Low) prio = current + 8 > 191 ? 191 : current + 8;
     }
     const SceUID uid = __real_sceKernelCreateThread(name && *name ? name : "radical", entry, prio,
@@ -254,10 +255,10 @@ std::string thread_report(size_t top) {
         std::memcpy(name, t.name, sizeof t.name);
         name[sizeof t.name] = 0;
         // The reporting thread is marked. status: 1 running, 2 ready, 4 waiting (waitType, waitId), 8 suspended, 16 dormant, 32 dead.
-        std::snprintf(buf, sizeof buf, " %s%s %.1f ms (prio %d, cpu %d, status %u, wait %u/0x%x)", name,
+        std::snprintf(buf, sizeof buf, " %s%s %.1f ms (prio %d, cpu %d of mask 0x%x, status %u, wait %u/0x%x)", name,
                       rows[i].uid == self ? " (this one)" : "", rows[i].ran / 1000.0,
-                      int(t.currentPriority), int(t.lastExecutedCpuId), unsigned(t.status), unsigned(t.waitType),
-                      unsigned(t.waitId));
+                      int(t.currentPriority), int(t.lastExecutedCpuId), unsigned(t.currentCpuAffinityMask),
+                      unsigned(t.status), unsigned(t.waitType), unsigned(t.waitId));
         out += buf;
         if (i + 1 < rows.size() && i + 1 < top) out += ";";
     }

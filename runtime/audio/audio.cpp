@@ -208,10 +208,10 @@ void start() {
     cfg.stream_buffer_ms = g.frame_driven ? 500 : 3000;
     if (!g.frame_driven) ClipAudio::set_read_ahead(256 * 1024, 32 * 1024 * 1024, 8 * 1024 * 1024);
 
-    auto make = [kind, wav_path]() -> std::unique_ptr<Output> {
+    auto make = [kind, wav_path, block = cfg.block]() -> std::unique_ptr<Output> {
         if (kind == "wav") return make_wav_output(wav_path);
-        if (kind == "device") return make_device_output(false);
-        if (kind == "device-silent") return make_device_output(true);
+        if (kind == "device") return make_device_output(false, block);
+        if (kind == "device-silent") return make_device_output(true, block);
         return make_null_output();
     };
 
@@ -226,7 +226,8 @@ void start() {
         g.mixer = std::make_unique<Mixer>(cfg);
     } else {
         // The output opens on its own thread (COM stays off the main thread); the mixer's
-        // rate is the one the output ends up with.
+        // rate is the one the output ends up with. That thread is above the streamer and the in-memory decoder
+        // (Realtime against their High): a decode must never hold the device's feed off its core.
         std::promise<std::pair<int, std::string>> rate_promise;
         std::promise<Mixer*> mixer_promise;
         std::future<std::pair<int, std::string>> rate_future = rate_promise.get_future();
@@ -248,7 +249,7 @@ void start() {
             Mixer* m = mixer_future.get();
             if (m) out->run(*m, g.quit);
             out->close();
-        }, platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::High);
+        }, platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Realtime);
         if (!started) {
             RERROR("audio", "no thread for the %s output: no audio", kind.c_str());
             g.mode = "none";
@@ -536,6 +537,10 @@ FrameFigures take_frame() {
         int64_t delay = 0;
         g.mixer->take_starts(f.starts, delay);
         f.start_delay_max = double(delay) / double(g.mixer->rate());
+        const OutputFigures o2 = take_output_figures();
+        f.out_gaps = int(o2.gaps);
+        f.out_gap_seconds = o2.gap_seconds;
+        f.mix_max_seconds = o2.mix_max_seconds;
     }
     return f;
 }
@@ -838,6 +843,12 @@ void shutdown() {
              (unsigned long long)s.voices_ended.load(), (unsigned long long)s.peak_voices.load(),
              (unsigned long long)s.underruns.load(), (unsigned long long)s.virtual_blocks.load(),
              (unsigned long long)s.stolen.load(), double(s.start_delay_max.load()) * 1000.0 / double(g.mixer->rate()));
+        const OutputFigures o = output_totals();
+        if (!g.frame_driven)
+            RLOG("audio", "output: %llu grains, %llu after the device ran dry (%.1f ms of silence); longest mixer call %.2f ms, "
+                 "longest time between grains %.2f ms",
+                 (unsigned long long)o.grains, (unsigned long long)o.gaps, o.gap_seconds * 1000, o.mix_max_seconds * 1000,
+                 o.interval_max_seconds * 1000);
         uint64_t memory = 0, ahead = 0;
         size_t loaded = 0;
         for (auto& [clip, audio] : g_clips)

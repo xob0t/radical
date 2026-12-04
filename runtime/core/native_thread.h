@@ -93,7 +93,10 @@ public:
     NativeThread(const NativeThread&) = delete;
     NativeThread& operator=(const NativeThread&) = delete;
 
-    enum class Priority : uint8_t { Low, Normal, High };
+    // Relative to the creating thread's priority on the PS Vita (PC: ignored). Realtime is above High, for the one
+    // thread that feeds a device on its own clock (the audio output): nothing the engine's other threads do, a
+    // decoder's work included, may hold it off its core.
+    enum class Priority : uint8_t { Low, Normal, High, Realtime };
 
     // Starts `body` on a new thread. name: the kernel's name for it (Vita, at most 31 characters).
     // stack_bytes: its stack on the Vita (PC: the system's default). False if it couldn't be made.

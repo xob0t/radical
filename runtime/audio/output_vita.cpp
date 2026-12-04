@@ -1,10 +1,14 @@
 // The Vita's audio device: one sceAudioOut main port, 48 kHz stereo, 16-bit.
 //
 // sceAudioOutOutput blocks until the port can take the next grain, so the output's thread is
-// paced by the hardware, as WASAPI's event is on PC. The mixer's float output is clamped to
+// paced by the hardware, as WASAPI's event is on PC. The port holds one grain besides the one playing, so a grain
+// is all the slack the thread has. The grain is therefore the mixer's DSP block (AudioManager's; 1024 frames,
+// 21.3 ms, by default): each grain is one mix_block, and a block that is slow to mix, or a thread that runs late,
+// has a whole block's time before the device runs dry. The mixer's float output is clamped to
 // 16 bits: T2D's mix peaks at 1.1 to 2.3 times full scale (xob0t/t2d-radical: docs/coverage.md), and without the
 // clamp those samples would wrap around instead of clipping.
 #include <psp2/audioout.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 
 #include <algorithm>
@@ -20,36 +24,57 @@ namespace radical::audio {
 namespace {
 
 constexpr int kRate = 48000;
-constexpr int kGrain = 256;  // frames per output call: 5.3 ms
+constexpr int kMinGrain = 256, kMaxGrain = 4096;  // frames per output call; sceAudioOut wants multiples of 64
+
+int grain_for(int block) {
+    const int g = std::min(kMaxGrain, std::max(kMinGrain, block));
+    return g / 64 * 64;
+}
 
 class VitaOutput : public Output {
 public:
-    explicit VitaOutput(bool silent) : silent_(silent) {}
+    VitaOutput(bool silent, int block) : silent_(silent), grain_(grain_for(block)) {}
     ~VitaOutput() override { close(); }
 
     bool open(int& rate) override {
         if (!open_port()) return false;
         rate = kRate;
-        RLOG("audio", "sceAudioOut main port %d: %d Hz stereo, %d-frame grain (%.1f ms)%s", port_, kRate, kGrain,
-             kGrain * 1000.0 / kRate, silent_ ? ", silent" : "");
+        RLOG("audio", "sceAudioOut main port %d: %d Hz stereo, %d-frame grain (%.1f ms)%s", port_, kRate, grain_,
+             grain_ * 1000.0 / kRate, silent_ ? ", silent" : "");
         return true;
     }
 
     void run(Mixer& mixer, const std::atomic<bool>& quit) override {
-        std::vector<float> mix(size_t(kGrain) * 2);
-        std::vector<int16_t> out[2] = {std::vector<int16_t>(size_t(kGrain) * 2), std::vector<int16_t>(size_t(kGrain) * 2)};
+        const int grain = grain_;
+        std::vector<float> mix(size_t(grain) * 2);
+        std::vector<int16_t> out[2] = {std::vector<int16_t>(size_t(grain) * 2), std::vector<int16_t>(size_t(grain) * 2)};
         int which = 0;
+        // Gaps (output.h, note_gap): a grain handed over after the port's queue, as it stood when the last one was
+        // taken (sceAudioOutGetRestSample then), would have played out. The listener heard silence for that long.
+        // (The rest read again just before a grain says nothing: on a console it reads 0 for most grains that come
+        // in time.)
+        SceUInt64 last_return = 0, drained_at = 0;
         while (!quit.load(std::memory_order_relaxed)) {
-            mixer.render(mix.data(), kGrain);
+            const SceUInt64 t_mix = sceKernelGetProcessTimeWide();
+            mixer.render(mix.data(), grain);
+            note_mix(double(sceKernelGetProcessTimeWide() - t_mix) / 1e6);
             int16_t* o = out[which].data();
             if (silent_) {
-                std::fill(o, o + kGrain * 2, int16_t(0));
+                std::fill(o, o + grain * 2, int16_t(0));
             } else {
-                for (int i = 0; i < kGrain * 2; i++) {
+                for (int i = 0; i < grain * 2; i++) {
                     float v = mix[size_t(i)] * 32767.0f;
                     v = std::min(32767.0f, std::max(-32768.0f, v));
                     o[i] = int16_t(std::lrintf(v));
                     if (v >= 32767.0f || v <= -32768.0f) clipped_++;
+                }
+            }
+            if (last_return != 0) {
+                const SceUInt64 t = sceKernelGetProcessTimeWide();
+                note_grain(double(t - last_return) / 1e6);
+                if (t > drained_at) {
+                    gaps_++;
+                    note_gap(double(t - drained_at) / 1e6);
                 }
             }
             // Two buffers: the port may still read the one queued last.
@@ -64,6 +89,7 @@ public:
                     sceKernelDelayThread(20000);
                     reopened = open_port();
                 }
+                last_return = 0;
                 if (!reopened) {
                     RERROR_NOWAIT("audio", "sceAudioOut is gone: mixing on the wall clock (no sound) from now on");
                     make_null_output()->run(mixer, quit);
@@ -71,8 +97,11 @@ public:
                 }
                 continue;  // this grain is lost; the next one goes to the new port
             }
+            last_return = sceKernelGetProcessTimeWide();
+            const int rest = sceAudioOutGetRestSample(port_);
+            drained_at = last_return + SceUInt64(rest > 0 ? rest : 0) * 1000000u / kRate;
             which ^= 1;
-            frames_ += kGrain;
+            frames_ += uint64_t(grain);
         }
         if (port_ >= 0) sceAudioOutOutput(port_, nullptr);  // waits for what's queued
     }
@@ -80,8 +109,8 @@ public:
     void close() override {
         if (port_ < 0) return;
         sceAudioOutReleasePort(port_);
-        RLOG_NOWAIT("audio", "sceAudioOut: %llu frames played, %llu samples clamped to 16 bits", (unsigned long long)frames_,
-             (unsigned long long)clipped_);
+        RLOG_NOWAIT("audio", "sceAudioOut: %llu frames played, %llu samples clamped to 16 bits, %llu grains after the port ran dry",
+                    (unsigned long long)frames_, (unsigned long long)clipped_, (unsigned long long)gaps_);
         port_ = -1;
     }
 
@@ -89,7 +118,7 @@ public:
 
 private:
     bool open_port() {
-        port_ = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, kGrain, kRate, SCE_AUDIO_OUT_MODE_STEREO);
+        port_ = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, grain_, kRate, SCE_AUDIO_OUT_MODE_STEREO);
         if (port_ < 0) {
             RERROR_NOWAIT("audio", "sceAudioOutOpenPort failed: 0x%08x", unsigned(port_));
             port_ = -1;
@@ -101,12 +130,13 @@ private:
     }
 
     bool silent_;
+    int grain_;
     int port_ = -1;
-    uint64_t frames_ = 0, clipped_ = 0;
+    uint64_t frames_ = 0, clipped_ = 0, gaps_ = 0;
 };
 
 }  // namespace
 
-std::unique_ptr<Output> make_device_output(bool silent) { return std::make_unique<VitaOutput>(silent); }
+std::unique_ptr<Output> make_device_output(bool silent, int block) { return std::make_unique<VitaOutput>(silent, block); }
 
 }  // namespace radical::audio
