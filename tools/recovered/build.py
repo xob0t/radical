@@ -4,18 +4,19 @@ PS Vita VPK under Radical's engine (--arch armv7, docs/vita-game.md).
     python -I tools/recovered/build.py --pack <game pack> [--work <dir>] [--arch x64|x86|armv7]
                                        [--backend il2cpp|dn2cpp] [--config Release|Master]
                                        [--recovered <assembly>]... [stage ...]
-    python -I tools/recovered/build.py tools [--pack <game pack> | --engine <dir> --cecil <dll>]
+    python -I tools/recovered/build.py tools [--pack <game pack> | [--engine <dir>] --cecil <dll>]
     python -I tools/recovered/build.py --api-version
 
 The game pack (docs/game-pack.md) comes from the game's port. It names the game's assemblies, the repair rules, the
 pack's own passes, the compile-gate list, replacement assemblies, the toolchain (Rewind and its signature library, the
-repair engine, Mono.Cecil, Unity's extracted editor) and the builds of the game the rules were written for.
+repair engine, Mono.Cecil, Unity's extracted editor) and the builds of the game the rules were written for. A pack
+that names no repair engine gets Radical's own (tools/recovered/engine).
 
 Stages, in order (all of them but tools when none is named; vpk only for armv7):
 
     tools     Compiles the repair driver (RecoveredRepairs.exe, ILDump.exe) from the repair engine, the pack's rules and
               passes, and Radical's driver and shape passes. The repair stage does this itself. With no pack it needs
-              only the engine and Cecil (--engine, --cecil), and the driver then has no rules and no passes.
+              only Cecil (--cecil; --engine, else Radical's engine), and the driver then has no rules and no passes.
     recover   Rewind decompiles the game's binary and metadata into <work>/recovered/rewind. Before it reads the game,
               the install must pass the build identity check (check_game: binary and metadata match a build the pack
               lists, by SHA-256). Rewind is given exactly the two files the check hashed, not the folder.
@@ -102,9 +103,12 @@ VITA_ARCH = "armv7"  # the PS Vita target: dn2cpp only
 # The repair engine's own sources, compiled with the driver. Its RepairsMain.cs is left out: the driver picks the rules
 # per assembly.
 ENGINE_FILES = ("Engine", "Edit", "IL", "Support", "Expr", "KnownBits", "Patterns")
+# Radical's own copy of the engine (tools/recovered/engine/README.md): the engine when neither --engine nor the pack's
+# toolchain.engine names one.
+BUILTIN_ENGINE = HERE / "engine"
 # Radical's driver and shape passes (tools/recovered/repairs).
 DRIVER_FILES = ("RecoveredRepairs.cs", "StructBits.cs", "Typing.cs", "Delegates.cs", "ArrayStores.cs", "Gate.cs",
-                "AssemblyRefs.cs", "Bind.cs", "NoRules.cs")
+                "AssemblyRefs.cs", "PlatformStubs.cs", "Bind.cs", "NoRules.cs")
 
 
 def log(msg):
@@ -330,6 +334,8 @@ class Paths:
                     sys.exit(f"bad game pack: {e}")
             else:
                 self._tools[key] = None
+            if self._tools[key] is None and key == "engine":
+                self._tools[key] = BUILTIN_ENGINE
         return self._tools[key]
 
     def try_tool(self, key):
@@ -343,10 +349,13 @@ class Paths:
         if self.pack:
             try:
                 self._tools[key] = self.pack.tool(key)
-                return self._tools[key]
             except packs.PackError:
                 return None
-        return None
+        else:
+            self._tools[key] = None
+        if self._tools[key] is None and key == "engine":
+            self._tools[key] = BUILTIN_ENGINE
+        return self._tools[key]
 
     engine = property(lambda self: self._tool("engine"))
     cecil = property(lambda self: self._tool("cecil"))
