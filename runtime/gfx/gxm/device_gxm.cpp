@@ -89,12 +89,23 @@ struct Allocation {
 
 class VitaBlockBackend final : public gxm::BlockBackend {
 public:
-    VitaBlockBackend(SceKernelMemBlockType type, const char* name) : type_(type), name_(name) {}
+    VitaBlockBackend(SceKernelMemBlockType type, const char* name) : type_(type), name_(name) {
+        // TEST-ONLY: RADICAL_VITA_GXM_CDRAM_CAP_MIB=<n> lets the CDRAM heap's blocks hold n MiB of kernel memory at
+        // most; a block past it fails as a refused sceKernelAllocMemBlock does. Vita3K gives out more CDRAM than it
+        // reports free, so this is how a run there meets a console's limit (16 + 74 MiB for T2D's heap).
+        if (type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW)
+            if (const char* e = std::getenv("RADICAL_VITA_GXM_CDRAM_CAP_MIB"); e && std::atoi(e) > 0) cap_ = size_t(std::atoi(e)) << 20;
+    }
 
     // A kernel memory block, mapped for the GPU. On a console this takes tens of milliseconds (27-61 ms seen for 4 and
     // 16 MiB), so each is logged with its time.
     gxm::BlockHandle alloc_block(size_t size, bool own, bool quiet) override {
         const double t0 = platform::now();
+        if (cap_ && held_ + size > cap_) {
+            if (!quiet) RWARN("gxm", "%s: block of %zu KiB refused: past RADICAL_VITA_GXM_CDRAM_CAP_MIB (%zu KiB held)",
+                              name_, size >> 10, held_ >> 10);
+            return {};
+        }
         SceUID uid = sceKernelAllocMemBlock(own ? "radical_gxm_own" : "radical_gxm_heap", type_, SceSize(size), nullptr);
         if (uid < 0) {
             frame_blocks().seconds += platform::now() - t0;
@@ -117,10 +128,12 @@ public:
             sceKernelFreeMemBlock(uid);
             return {};
         }
+        held_ += size;
         return {int32_t(uid), static_cast<uint8_t*>(base)};
     }
 
     void free_block(gxm::BlockHandle h, size_t size, bool own) override {
+        held_ -= std::min(held_, size);
         const double t0 = platform::now();
         sceGxmUnmapMemory(h.base);
         const double t1 = platform::now();
@@ -139,6 +152,8 @@ public:
 private:
     SceKernelMemBlockType type_;
     const char* name_;
+    size_t cap_ = 0;   // RADICAL_VITA_GXM_CDRAM_CAP_MIB, 0 for none
+    size_t held_ = 0;  // the bytes of the blocks made and not yet freed
 };
 
 class Heap {

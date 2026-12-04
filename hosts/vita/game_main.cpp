@@ -58,7 +58,7 @@
 // Output, in ux0:data/radical-game/<ID>/: radical.log, icall-report.txt, frames.tsv (one row a frame: work time,
 // draws, the texture pack's residency, loads and evictions, and the Vita's heaps; player/stats.h), and the
 // screenshots RADICAL_RENDER_SHOT asks for. Saves (persistentDataPath, PlayerPrefs) go to ux0:data/radical/<product>,
-// as docs/plan.md says.
+// as docs/plan.md says; a run with RADICAL_TEST_CALLS saves to <out>/sandbox/<product>, the harness's sandbox.
 //
 // Managed code runs on its own pthread with a 4 MiB stack: the kernel's main thread stack is small and fixed, and
 // every thread must come from the sceKernelCreateThread wrap (runtime/dn2cpp/gc/vita_platform.inc), the program's
@@ -636,6 +636,112 @@ void set_clocks() {
     apply_clocks("start");
 }
 
+// --- The stall watchdog -------------------------------------------------------------------------
+// A console has no debugger, and a game thread that stops finishing frames (a loop, or a wait that never ends) leaves
+// nothing useful in radical.log: the log's writer may be held up behind it, and its last lines say what happened before,
+// not where the thread is. When no frame has begun for RADICAL_STALL_SECONDS (default 15; 0: off), the resume watch
+// suspends the game thread as the GC does (SCE_KERNEL_THREAD_ATTR_VM, runtime/dn2cpp/gc/vita_platform.inc), reads its
+// registers, copies the top of its stack, resumes it, and appends to <out>/stall.txt (written here, not through the
+// log): pc, lr, sp, r0-r12 and the stack's words that point into the eboot's code, as offsets from its text segment
+// (radical.log's "eboot text segment" line; the build's .map names the functions). Every 5 s, at most 8 times a stall.
+extern "C" {
+struct RadicalStallCpu {
+    SceSize size;
+    SceUInt32 cpsr;
+    SceUInt32 reg[16];
+    SceUInt32 tpidrurw, teehbr, sb, st;
+};
+struct RadicalStallVfp {
+    SceSize size;
+    SceUInt32 fpscr;
+    SceUInt32 reg[64];
+};
+int sceKernelSuspendThreadForVM(SceUID thid);
+int sceKernelResumeThreadForVM(SceUID thid);
+int sceKernelGetThreadContextForVM(SceUID thid, RadicalStallCpu* cpu, RadicalStallVfp* vfp);
+}
+
+std::atomic<int> g_stall_frame{-1};          // the frame begun last
+std::atomic<uint64_t> g_stall_frame_us{0};   // when (sceKernelGetProcessTimeWide)
+std::atomic<int> g_stall_thread{-1};          // the game thread, from its first frame
+uintptr_t g_text_base = 0, g_text_size = 0;  // the eboot's text segment
+double g_stall_seconds = 15;
+
+void note_frame_begun(int frame) {
+    if (g_stall_thread.load(std::memory_order_relaxed) < 0) g_stall_thread.store(sceKernelGetThreadId());
+    g_stall_frame_us.store(sceKernelGetProcessTimeWide(), std::memory_order_relaxed);
+    g_stall_frame.store(frame, std::memory_order_release);
+}
+
+// The resume watch's thread, every 500 ms. Nothing here allocates or takes a lock while the game thread is suspended
+// (it may hold the C heap's or the log's): the registers and the stack go into static buffers (the console refuses a
+// context read into the caller's stack), and the text is made after the resume.
+void check_stall() {
+    static int reported_frame = -1, reports = 0;
+    static uint64_t last_us = 0;
+    static RadicalStallCpu cpu;
+    static RadicalStallVfp vfp;
+    static uint32_t stack[2048];
+    static char text[8192];
+    const int frame = g_stall_frame.load(std::memory_order_acquire);
+    const SceUID thread = g_stall_thread.load(std::memory_order_relaxed);
+    if (g_stall_seconds <= 0 || frame < 0 || thread < 0) return;
+    const uint64_t now = sceKernelGetProcessTimeWide(), begun = g_stall_frame_us.load(std::memory_order_relaxed);
+    if (now - begun < uint64_t(g_stall_seconds * 1e6)) return;
+    if (frame != reported_frame) reported_frame = frame, reports = 0;
+    if (reports >= 8 || (reports > 0 && now - last_us < 5000000)) return;
+    reports++;
+    last_us = now;
+    std::memset(&cpu, 0, sizeof cpu);
+    cpu.size = sizeof cpu;
+    std::memset(&vfp, 0, sizeof vfp);
+    vfp.size = sizeof vfp;
+    size_t words = 0;
+    const int rs = sceKernelSuspendThreadForVM(thread);
+    int rc = rs;
+    if (rs >= 0) {
+        rc = sceKernelGetThreadContextForVM(thread, &cpu, &vfp);
+        const uintptr_t sp = cpu.reg[13], lo = std::min(cpu.sb, cpu.st), hi = std::max(cpu.sb, cpu.st);
+        if (rc >= 0 && lo && sp >= lo && sp < hi) {
+            words = std::min<size_t>((hi - sp) / 4, sizeof stack / 4);
+            std::memcpy(stack, reinterpret_cast<const void*>(sp), words * 4);
+        }
+        sceKernelResumeThreadForVM(thread);
+    }
+    const auto in_text = [](uint32_t a) { return a >= g_text_base && a < g_text_base + g_text_size; };
+    const auto off = [&](uint32_t a) { return in_text(a) ? unsigned(a - g_text_base) : 0u; };
+    int n = std::snprintf(text, sizeof text, "stall: frame %d begun %u ms ago (report %d), thread 0x%08X: ", frame,
+                          unsigned((now - begun) / 1000), reports, unsigned(thread));
+    if (rs < 0 || rc < 0) {
+        n += std::snprintf(text + n, sizeof text - n, "suspend 0x%08X, context 0x%08X\n", unsigned(rs), unsigned(rc));
+    } else {
+        const uint32_t pc = cpu.reg[15], lr = cpu.reg[14] & ~1u;
+        n += std::snprintf(text + n, sizeof text - n,
+                           "pc 0x%08X (text+0x%X) lr 0x%08X (text+0x%X) sp 0x%08X cpsr 0x%08X; r0-r12", unsigned(pc),
+                           off(pc), unsigned(lr), off(lr), unsigned(cpu.reg[13]), unsigned(cpu.cpsr));
+        for (int i = 0; i < 13 && n < int(sizeof text) - 16; i++)
+            n += std::snprintf(text + n, sizeof text - n, " %08X", unsigned(cpu.reg[i]));
+        n += std::snprintf(text + n, sizeof text - n, "; code addresses on the stack (text+, of %u words):",
+                           unsigned(words));
+        int shown = 0;
+        for (size_t i = 0; i < words && shown < 64 && n < int(sizeof text) - 24; i++)
+            if (in_text(stack[i] & ~1u)) {
+                n += std::snprintf(text + n, sizeof text - n, " [%u]0x%X", unsigned(i), off(stack[i] & ~1u));
+                shown++;
+            }
+        if (n < int(sizeof text) - 2) n += std::snprintf(text + n, sizeof text - n, "\n");
+    }
+    n = std::min(n, int(sizeof text) - 1);
+    const std::string path = g_out + "/stall.txt";
+    const SceUID fd = sceIoOpen(path.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    if (fd >= 0) {
+        sceIoWrite(fd, text, SceSize(n));
+        sceIoClose(fd);
+    }
+    sceClibPrintf("radical_vita_game: %s", text);
+    RWARN("host", "%.*s", n > 0 && text[n - 1] == '\n' ? n - 1 : n, text);
+}
+
 platform::NativeThread g_resume_thread;
 std::atomic<bool> g_resume_stop{false};
 
@@ -668,6 +774,7 @@ void watch_resume() {
         if (g_resume_stop.load(std::memory_order_acquire)) break;
         if (++ticks < 10) continue;
         ticks = 0;
+        check_stall();
         for (int i = 0; i < 4; i++) {
             SceAppMgrSystemEvent ev;
             std::memset(&ev, 0, sizeof ev);
@@ -684,6 +791,7 @@ void watch_resume() {
 }
 
 void start_resume_watch() {
+    if (const char* e = std::getenv("RADICAL_STALL_SECONDS"); e && *e) g_stall_seconds = std::atof(e);
     g_resume_stop.store(false, std::memory_order_release);
     if (!g_resume_thread.start("radical_resume", watch_resume, 64 * 1024))
         RWARN("host", "resume watch: thread start failed");
@@ -710,6 +818,7 @@ void add_heap_columns() {
     g_last_c_heap_used_mib = 0.0f;
     g_last_c_heap_taken_mib = 0.0f;
     player::stats::set_host_frame_begin([](int frame) {
+        note_frame_begun(frame);  // the stall watchdog's clock
         gfx::gxm::take_frame_figures();  // the GXM columns cover the frame's work, as work_ms does
         if (frame != 0) return;
         g_gc_row = take_gc_totals();
@@ -1022,6 +1131,8 @@ int run_game() {
                 const uintptr_t size = info.segments[0].memsz;
                 if (base && size && self_pc >= base && self_pc < base + size) {
                     icalls::set_game_module(base, size);
+                    g_text_base = base;
+                    g_text_size = size;
                     RLOG("host", "eboot text segment at 0x%08X, %u bytes", unsigned(base), unsigned(size));
                     break;
                 }
@@ -1030,6 +1141,18 @@ int run_game() {
     }
     profile::set_main_thread();
     set_clocks();
+    // TEST-ONLY: RADICAL_VITA_CDRAM_BALLAST_MIB=<n> takes n MiB of kernel CDRAM for the whole run before GXM starts, so
+    // Vita3K (90 MiB free for an app) runs with a console's 74 MiB: the texture budget and the kernel blocks the pages
+    // and render targets can get are then the console's.
+    if (const char* e = std::getenv("RADICAL_VITA_CDRAM_BALLAST_MIB"); e && *e) {
+        const int mib_asked = std::atoi(e);
+        if (mib_asked > 0) {
+            const SceUID uid = sceKernelAllocMemBlock("radical_test_cdram_ballast", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
+                                                      SceSize(mib_asked) << 20, nullptr);
+            if (uid < 0) RWARN("host", "RADICAL_VITA_CDRAM_BALLAST_MIB: %d MiB of CDRAM not taken (0x%08X)", mib_asked, unsigned(uid));
+            else RWARN("host", "TEST-ONLY: %d MiB of kernel CDRAM taken for the run (RADICAL_VITA_CDRAM_BALLAST_MIB)", mib_asked);
+        }
+    }
     log_memory("start");
     const char* bench = player::bench_entry();
     if (!bench && g_config.data.empty()) {
@@ -1128,7 +1251,11 @@ int run_game() {
     }
 
     // Unity's rule on the Vita, as docs/plan.md has it: ux0:data/radical/<product>.
-    const std::string base = "ux0:data/radical";
+    // A run with the TEST-ONLY call harness (RADICAL_TEST_CALLS, runtime/player/test_calls.h) saves into its own
+    // <out>/sandbox instead, the folder the harness requires, so its calls never touch the player's saves.
+    const char* test_calls = std::getenv("RADICAL_TEST_CALLS");
+    const bool sandboxed = test_calls && *test_calls;
+    const std::string base = sandboxed ? g_out + "/sandbox" : std::string("ux0:data/radical");
     const std::string product = safe_component(settings.product_name.empty() ? g_config.title_id : settings.product_name);
     const std::string persistent = base + "/" + product;
     platform::make_dir(base);
@@ -1196,9 +1323,10 @@ int run_game() {
         options.game_dir = "app0:";
         options.data_dir = g_config.data;
         options.work_dir = g_out;
-        options.sandbox_dir = persistent;
+        options.sandbox_dir = base;
         options.report_path = g_report_path;
         rc = player::run(options);
+        g_stall_frame.store(-1, std::memory_order_release);  // no more frames: shutting down is not a stall
     }
     trophy::shutdown();
     log_memory("end");

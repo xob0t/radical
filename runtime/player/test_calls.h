@@ -23,6 +23,9 @@
 // n is 0..2^30 in decimal. Args are int32 (12, -1) or bool (true, false), and must match the
 // allowlisted signature exactly. Calls run at the start of frame n, after input, before the
 // frame's scripts.
+//   frame <n> gc-collect
+// runs a full collection of the managed heap (il2cpp_gc_collect), as the GC would when the heap fills; no game method,
+// so no allowlist entry (a test that needs a collection at a given moment).
 //   frame <n> load-scene <build index>
 // loads a build scene through the engine's own loader (LoadSceneMode.Single), as SceneManager.LoadScene does; it
 // calls no game method, so it needs no allowlist entry (a scene a game's menus can't reach in a run, for tests). A bad line, a method that isn't allowlisted, or a sandbox outside --work stops

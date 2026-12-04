@@ -163,8 +163,8 @@ fi
 [ "$TP_LOCK" != "/" ] && [[ "$TP_LOCK" != */ ]] && [[ "$TP_LOCK" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$TP_LOCK" =~ (^|/)\.\.(/|$) ]] ||
   { echo "bad RADICAL_STAGE_LOCK: $TP_LOCK" >&2; exit 2; }
 for e in "${ENVS[@]}"; do
-  [[ "$e" =~ ^RADICAL_[A-Z0-9_]+=[A-Za-z0-9_.,:/=+-]*$ ]] ||
-    { echo "--env takes RADICAL_NAME=value (letters, digits and _.,:/=+- in the value), not $e" >&2; exit 2; }
+  [[ "$e" =~ ^RADICAL_[A-Z0-9_]+=[A-Za-z0-9_.,:/=+@-]*$ ]] ||
+    { echo "--env takes RADICAL_NAME=value (letters, digits and _.,:/=+@- in the value), not $e" >&2; exit 2; }
   case "$e" in RADICAL_RUN_ID=*|RADICAL_INPUT_SCRIPT=*)
     echo "--env ${e%%=*} is this script's (see --input)" >&2; exit 2 ;; esac
 done
