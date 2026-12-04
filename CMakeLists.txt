@@ -42,7 +42,6 @@ add_library(radical_runtime OBJECT
   runtime/player/test_calls.cpp
   runtime/player/stats.cpp
   runtime/player/frame_record.cpp
-  runtime/player/scene_level0.cpp
   runtime/bindings/core.cpp
   runtime/bindings/camera.cpp
   runtime/bindings/application.cpp
@@ -249,6 +248,13 @@ if(WIN32)
                          -fno-sanitize-recover=all)
   target_link_options(radical_crunch_fuzz_test PRIVATE -static)
   add_test(NAME crunch_fuzz COMMAND radical_crunch_fuzz_test)
+  # SystemInfo.GetGraphicsFormat(DefaultFormat) for the project's colour space, gamma and linear.
+  add_executable(radical_default_format_test tests/render/default_format_test.cpp runtime/render/formats.cpp
+                 runtime/render/crunch.cpp)
+  target_include_directories(radical_default_format_test PRIVATE runtime)
+  target_compile_options(radical_default_format_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_default_format_test PRIVATE -static)
+  add_test(NAME default_format COMMAND radical_default_format_test)
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 elseif(VITA AND RADICAL_VITA_GAME)

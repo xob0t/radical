@@ -15,16 +15,17 @@ Every run is hidden, silent and bounded (AGENTS.md): `RADICAL_WINDOW=hidden`, `R
 - `run_radical(exe, game, work, schemas, frames, env, game_assembly=None, il2cpp_data=None, steam_appid=None)`: one run with an explicit positive `--frames`, and stdout in `<work>/stdout.txt`. With `game_assembly` and `il2cpp_data` (together), it runs a recovered build (recovered.md). `steam_appid`, if given, is passed as `--steam-appid` for an un-stubbed Steam binary.
 - `EXE` and `SCHEMAS`: Radical's `build/radical.exe` and `work/typetrees`.
 
-A port's script puts Radical's `tools/coverage` on `sys.path` and imports `common`. Before that it checks `run_harness` in Radical's `tools/api.json` (game-pack.md, "Versions"); this page describes version 2.
+A port's script puts Radical's `tools/coverage` on `sys.path` and imports `common`. Before that it checks `run_harness` in Radical's `tools/api.json` (game-pack.md, "Versions"); this page describes version 3.
 
 ## What a run can be given
 
 | Variable | What it does | Where |
 | --- | --- | --- |
 | `RADICAL_INPUT_SCRIPT=<file>` | scripted keys, pads, mouse, touch, text, focus and close, by frame | `runtime/input/script.cpp` (format at the top) |
-| `RADICAL_RENDER_SHOT=<a,b,..>` with `RADICAL_RENDER_PROBE_DIR=<dir>` | back-buffer and camera-target PNGs at those frames | `runtime/render/probe.cpp` |
+| `RADICAL_RENDER_SHOT=<a,b,..>` with `RADICAL_RENDER_PROBE_DIR=<dir>` | back-buffer and camera-target PNGs at those frames: `shot-<frame>-backbuffer.png` and, per camera with a target texture, `shot-<frame>-rt-<camera GameObject>.png` | `runtime/render/probe.cpp` |
 | `RADICAL_ICALL_TRACE=<file>` | the icall trace (recovered.md, "Comparison tooling") | `runtime/scripting/trace.cpp` |
-| `RADICAL_TEST_CALLS=<file>` | TEST-ONLY: calls a fixed allowlist of the game's own static methods at given frames, after checking that the save paths resolve inside `<work>/sandbox` | `runtime/player/test_calls.h` |
+| `RADICAL_TEST_CALLS=<file>` | TEST-ONLY: calls the game's own static methods at given frames, after checking that the save paths resolve inside `<work>/sandbox` | `runtime/player/test_calls.h` |
+| `RADICAL_TEST_CALLS_ALLOW=<entries>` or `=@<file>` | the methods `RADICAL_TEST_CALLS` may call, each by its exact signature (`Namespace.Class.method(iib)`: `i` int32, `b` bool; entries split by `;`, `,` or white space). Unset or empty, every call is refused: the engine allows nothing by itself, the port names what its run needs | `runtime/player/test_calls.h` |
 
 Relative paths in these are resolved against the folder radical.exe is started from (AGENTS.md).
 

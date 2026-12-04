@@ -207,10 +207,10 @@ bool regular_size(Handle h, uint64_t& size, std::string& why) {
 }
 
 // The handle's type and size are checked, then its bytes read. Closes `h`. No gate.
-ReadResult read_handle(Handle h, bool exact, uint64_t bytes, std::vector<uint8_t>& out, std::string& why) {
+ReadResult read_handle(Handle h, uint64_t limit, std::vector<uint8_t>& out, std::string& why) {
     ReadResult r = ReadResult::Invalid;
     uint64_t size = 0;
-    if (regular_size(h, size, why) && size_ok(size, exact, bytes, why)) {
+    if (regular_size(h, size, why) && size_ok(size, false, limit, why)) {
         if (!make_room(out, size, why)) r = ReadResult::NoMemory;
         else if (read_range(h, 0, out, nullptr, nullptr, why)) r = ReadResult::Ok;
     }
@@ -401,10 +401,8 @@ bool open_in(int folder, const std::string& name, Handle& out, std::string& why)
 
 }  // namespace
 
-ReadResult PackFolder::read(const std::string& name, uint64_t bytes, bool exact, std::vector<uint8_t>& out, std::string& why,
-                            const ReadGate* gate, ReadTimes* times) const {
+ReadResult PackFolder::read_manifest(const std::string& name, size_t limit, std::vector<uint8_t>& out, std::string& why) const {
     out.clear();
-    if (times) *times = ReadTimes();
     if (!is_open()) {
         why = "the pack's folder isn't open";
         return ReadResult::Invalid;
@@ -413,39 +411,15 @@ ReadResult PackFolder::read(const std::string& name, uint64_t bytes, bool exact,
         why = "not a plain file name";
         return ReadResult::Invalid;
     }
-    // Opening the file and checking its type and size, one call through the gate; reading it, a call a
-    // piece; closing it, one more. times->open gets the first and the last (format 7 has neither),
-    // times->read the pieces alone (read_at's too), and the buffer's allocation is in neither.
     Handle h{};
-    bool opened = false, typed = false;
-    uint64_t size = 0;
-    {
-        GateCall call(gate, times);
-        const double t0 = now_seconds();
 #ifdef _WIN32
-        opened = open_in(handle_, name, true, h, why);
+    if (!open_in(handle_, name, true, h, why)) return ReadResult::Invalid;
 #elif defined(__vita__)
-        opened = open_in(path_, name, h, why);
+    if (!open_in(path_, name, h, why)) return ReadResult::Invalid;
 #else
-        opened = open_in(fd_, name, h, why);
+    if (!open_in(fd_, name, h, why)) return ReadResult::Invalid;
 #endif
-        typed = opened && regular_size(h, size, why) && size_ok(size, exact, bytes, why);
-        if (times) times->open += now_seconds() - t0;
-    }
-    if (!opened) return ReadResult::Invalid;
-    ReadResult r = ReadResult::Invalid;
-    if (typed) {
-        if (!make_room(out, size, why)) r = ReadResult::NoMemory;
-        else if (read_range(h, 0, out, gate, times, why)) r = ReadResult::Ok;
-    }
-    {
-        GateCall call(gate, times);
-        const double t0 = now_seconds();
-        close_handle(h);
-        if (times) times->open += now_seconds() - t0;
-    }
-    if (r != ReadResult::Ok) out.clear();
-    return r;
+    return read_handle(h, limit, out, why);
 }
 
 int PackFolder::open_container(const std::string& name, uint64_t size, std::string& why) {
@@ -520,29 +494,22 @@ bool read_whole_file(const std::string& path, size_t limit, std::vector<uint8_t>
         why = "can't be opened";
         return false;
     }
-    return read_handle(h, false, limit, out, why) == ReadResult::Ok;
+    return read_handle(h, limit, out, why) == ReadResult::Ok;
 #elif defined(__vita__)
     const SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
     if (fd < 0) {
         why = "can't be opened";
         return false;
     }
-    return read_handle(fd, false, limit, out, why) == ReadResult::Ok;
+    return read_handle(fd, limit, out, why) == ReadResult::Ok;
 #else
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
         why = "can't be opened (or a symbolic link)";
         return false;
     }
-    return read_handle(fd, false, limit, out, why) == ReadResult::Ok;
+    return read_handle(fd, limit, out, why) == ReadResult::Ok;
 #endif
-}
-
-bool read_contained_file(const std::string& dir, const std::string& name, uint64_t bytes, std::vector<uint8_t>& out,
-                         std::string& why) {
-    PackFolder f;
-    if (!f.open(dir, why)) return false;
-    return f.read(name, bytes, true, out, why) == ReadResult::Ok;
 }
 
 void inject_read_alloc_failures(int n) { g_injected_alloc_failures = n > 0 ? n : 0; }

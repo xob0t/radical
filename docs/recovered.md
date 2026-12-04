@@ -112,7 +112,7 @@ How the gate decides:
   It reports the first divergence in each of these:
   - the icall trace, with context;
   - the draw commands (Graphics, GL, Mesh, Material, Texture, RenderTexture and Shader calls with their normalized arguments);
-  - Radical's progress lines (key managed state);
+  - Radical's progress lines (the active scene and the scenes loaded, at each checkpoint);
   - managed exceptions and stubs;
   - screenshots, byte for byte.
 
