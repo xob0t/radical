@@ -201,17 +201,18 @@ def valid_data_path(path):
 
 def run_game(c, a):
     title, cfg = vpk_info(a.vpk)
+    bench_mode = any(e.startswith("RADICAL_BENCH_ENTRY=") and len(e) > len("RADICAL_BENCH_ENTRY=") for e in a.env)
     data_dir = cfg.get("data", "")
-    if not valid_data_path(data_dir):
+    if not bench_mode and not valid_data_path(data_dir):
         sys.exit(f"radical-game.txt's data {data_dir!r} is not a folder inside ux0:radical-data")
     if a.input and not Path(a.input).is_file():
         sys.exit(f"no input script: {a.input}")
     pack = cfg.get("texture_pack", "")
     own_pack = any(e.startswith(("RADICAL_TEXTURE_PACK=", "RADICAL_TEXTURE_PACK_SHA256=")) for e in a.env)
-    pin_pack = bool(pack and pack != "none" and not own_pack)
+    pin_pack = bool(not bench_mode and pack and pack != "none" and not own_pack)
     if pin_pack and not valid_data_path(pack):
         sys.exit(f"radical-game.txt's texture_pack {pack!r} is not a file inside ux0:radical-data")
-    if c.size(f"{data_dir}/globalgamemanagers") is None:
+    if not bench_mode and c.size(f"{data_dir}/globalgamemanagers") is None:
         sys.exit(f"no game data at {data_dir} on {c.host}: stage it with the game port's tool")
     pack_digest = None
     if pin_pack:

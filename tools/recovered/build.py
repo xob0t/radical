@@ -898,6 +898,10 @@ def check_chain(p, a, stage):
                         want_pl.append({"path": pl_path.as_posix(), "sha256": sha256(pl_path)})
                     if (rec.get("preserve_list") or []) != want_pl:
                         raise Refused(f"{s}: built with different --preserve-list; run from il2cpp on")
+                    if bool(rec.get("dn2cpp_trim_reflection", False)) != bool(getattr(a, "dn2cpp_trim_reflection", False)):
+                        raise Refused(f"{s}: built with different --dn2cpp-trim-reflection; run from il2cpp on")
+                    if bool(rec.get("dn2cpp_no_root_all", False)) != bool(getattr(a, "dn2cpp_no_root_all", False)):
+                        raise Refused(f"{s}: built with different --dn2cpp-no-root-all; run from il2cpp on")
                 check_outputs(rec, folder, s, exact=(p.linked, "*.dll") if s == "link" else None)
             rec_tc = rec.get("toolchain") or {}
             expected_tc = set(stage_toolchain(p, s))
@@ -1403,6 +1407,10 @@ def dn2cpp_transpile(p, a):
     refs = sorted(f for f in p.linked.glob("*.dll") if f.name.lower() != root_name.lower())
     fw_dir = dotnet_framework_dir(p.dotnet, target_major=_dn2cpp_target_major(p.dn2cpp_project))
     cmd = [p.dotnet, "--fx-version", fw_dir.name, p.dn2cpp_cli, root_dll, "-o", out / "cpp", "--auto-ref", "--no-ildiet"]
+    if getattr(a, "dn2cpp_trim_reflection", False):
+        cmd += ["--trim-reflection"]
+    if getattr(a, "dn2cpp_no_root_all", False):
+        cmd += ["--no-root-all"]
     for ref in refs:
         cmd += ["-r", ref]
     for name in pack_names:
@@ -1454,8 +1462,14 @@ def dn2cpp_convert_vita(p, a, after):
     """armv7 + dn2cpp: transpiles linked assemblies to C++17; the vpk stage compiles them with vitasdk GCC."""
     cpp, preserve_entries = dn2cpp_transpile(p, a)
     check_chain(p, a, "il2cpp")
-    extra = {"preserve_list": preserve_entries} if preserve_entries else None
-    write_record(p, a, "il2cpp", after, cpp, extra=extra)
+    extra = {}
+    if preserve_entries:
+        extra["preserve_list"] = preserve_entries
+    if getattr(a, "dn2cpp_trim_reflection", False):
+        extra["dn2cpp_trim_reflection"] = True
+    if getattr(a, "dn2cpp_no_root_all", False):
+        extra["dn2cpp_no_root_all"] = True
+    write_record(p, a, "il2cpp", after, cpp, extra=extra or None)
 
 
 def dn2cpp_build_pc(p, a, after):
@@ -1577,8 +1591,14 @@ def dn2cpp_build_pc(p, a, after):
         "-ladvapi32", "-luser32", "-lshell32", "-lole32", "-lntdll",
     ], out=p.arch_dir / "dn2cpp-link.log")
     check_chain(p, a, "il2cpp")
-    extra = {"preserve_list": preserve_entries} if preserve_entries else None
-    write_record(p, a, "il2cpp", after, DN2CPP_PC_OUTPUTS, extra=extra)
+    extra = {}
+    if preserve_entries:
+        extra["preserve_list"] = preserve_entries
+    if getattr(a, "dn2cpp_trim_reflection", False):
+        extra["dn2cpp_trim_reflection"] = True
+    if getattr(a, "dn2cpp_no_root_all", False):
+        extra["dn2cpp_no_root_all"] = True
+    write_record(p, a, "il2cpp", after, DN2CPP_PC_OUTPUTS, extra=extra or None)
     log(f"  built {dll_out} ({dll_out.stat().st_size / 2**20:.1f} MiB, dn2cpp x64)")
 
 
@@ -2053,6 +2073,10 @@ def parser():
     ap.add_argument("--dotnet", help=".NET 11 dotnet executable for --backend dn2cpp (default: work/dotnet11/dotnet)")
     ap.add_argument("--preserve-list", action="append", default=[], metavar="FILE",
                     help="dn2cpp: optional file listing reflection-targeted types/methods to root (repeatable)")
+    ap.add_argument("--dn2cpp-trim-reflection", action="store_true",
+                    help="dn2cpp: pass --trim-reflection to strip reflection tables on unreflected types")
+    ap.add_argument("--dn2cpp-no-root-all", action="store_true",
+                    help="dn2cpp: pass --no-root-all so only Unity lifecycle/serializable/preserve-list roots are kept")
     ap.add_argument("--game", help="the game install (default: the pack's game.install)")
     ap.add_argument("--recovered", action="append", default=[], metavar="ASSEMBLY",
                     help="build Rewind's repaired IL of this pack assembly instead of the pack's replacement (repeatable)")

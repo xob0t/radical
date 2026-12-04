@@ -1,7 +1,7 @@
 // Icall thunks for 32-bit ARM (the PS Vita), the counterpart of stubs_win64.cpp.
 //
 // The Vita gives homebrew no writable executable memory by default, so the thunks are not generated at run time:
-// stubs_arm.S holds two fixed tables of 8192 thunks each, and thunk i carries index i in r12 into a common entry.
+// stubs_arm.S holds two fixed tables of 16384 thunks each, and thunk i carries index i in r12 into a common entry.
 // So stubs count their calls and say which icall was reached, and implemented icalls are counted, as on Win64. An
 // icall index beyond the tables gets no thunk: bind_all checks thunk_capacity() first and binds nothing when the icalls
 // don't fit, rather than letting stubs share one that can't say which icall it is.
@@ -37,7 +37,7 @@ namespace radical::icalls {
 
 namespace {
 
-constexpr size_t kThunks = 8192;  // RADICAL_ARM_THUNKS in stubs_arm.S
+constexpr size_t kThunks = 16384;  // RADICAL_ARM_THUNKS in stubs_arm.S
 constexpr size_t kThunkBytes = 8;
 
 }  // namespace
