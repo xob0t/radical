@@ -5,8 +5,10 @@
 #   bash tools/dn2cpp-radical/build_vita_test.sh --dn2cpp <dn2cpp root> --gen <generated C++ dir>
 #                                                [--work work/vita-dn2cpp-test] [--jobs 12]
 #
-# Runs completely free of Unity's libil2cpp / il2cpp.exe. Output VPK lands at
-# <work>/out/radical_il2cpp_test.vpk so tools/vita-il2cpp/emu.sh --work <work> can run it in Vita3K.
+# Runs completely free of Unity's libil2cpp / il2cpp.exe. Output VPK lands at <work>/out/radical_il2cpp_test.vpk;
+# run it in Vita3K with Radical's one runner (its log is ux0:data/radical-il2cpp-test/log.txt):
+#   bash tools/recovered/vita_emu.sh --probes --results radical-il2cpp-test \
+#        --vpk <work>/out/radical_il2cpp_test.vpk --out <work>/emu
 set -euo pipefail
 
 DN2CPP_ROOT=""
@@ -47,8 +49,7 @@ sync_dir() {
 
 sync_dir "$DN2CPP_U/runtime/core" "$REMOTE/dn2cpp/runtime/core"
 sync_dir "$DN2CPP_U/third_party/bdwgc-upstream" "$REMOTE/dn2cpp/third_party/bdwgc-upstream"
-sync_dir "$ROOT/runtime/dn2cpp" "$REMOTE/src/runtime_dn2cpp"
-sync_dir "$ROOT/il2cpp-vita/gc" "$REMOTE/src/vita_gc"
+sync_dir "$ROOT/runtime/dn2cpp" "$REMOTE/src/runtime_dn2cpp"  # with its gc/ platform layer
 sync_dir "$ROOT/tests/dn2cpp/vita_host" "$REMOTE/src/vita_host"
 sync_dir "$GEN_U" "$REMOTE/gen"
 
@@ -58,7 +59,7 @@ ssh "$HOST" "docker run --rm --name radical-dn2cpp-vitasdk -v $REMOTE:/w -w /w v
   cmake -S /w/src/vita_host -B /w/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DDN2CPP_ROOT=/w/dn2cpp \
     -DDN2CPP_VITA_CMAKE=/w/src/runtime_dn2cpp/dn2cpp_vita.cmake \
-    -DVITA_GC_DIR=/w/src/vita_gc \
+    -DVITA_GC_DIR=/w/src/runtime_dn2cpp/gc \
     -DGENERATED=/w/gen > /w/cmake.log 2>&1 || { tail -40 /w/cmake.log; exit 1; }
   ninja -C /w/build -k 20 -j$JOBS > /w/build.log 2>&1 || { grep -E \"error:|undefined reference|FAILED\" /w/build.log | head -80; exit 1; }
   arm-vita-eabi-size -A /w/build/radical_il2cpp_test > /w/build/size.txt

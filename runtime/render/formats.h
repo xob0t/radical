@@ -54,6 +54,8 @@ bool supported(int32_t gf, int32_t usage);
 int32_t compatible(int32_t gf, int32_t usage);
 bool supports_texture_format(int32_t tf);  // SystemInfo.SupportsTextureFormatNative
 int32_t default_format(int32_t default_format, bool linear_color_space);  // SystemInfo.GetGraphicsFormat(DefaultFormat)
+// The same for the project's PlayerSettings colour space (assets::Settings::active_color_space: 0 Gamma, 1 Linear).
+int32_t default_format_for_color_space(int32_t default_format, int32_t active_color_space);
 
 // The device format for a colour/depth GraphicsFormat (render textures, run-time textures).
 // In gamma colour space textures sample without sRGB decoding, so sRGB formats map to UNorm.

@@ -43,7 +43,7 @@ VITA_PLATFORMS = ("WindowsPlayer", "LinuxPlayer", "OSXPlayer", "Android")
 VITA_DIR = re.compile(r"^(ux0|uma0|imc0|grw0|ur0):[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-][A-Za-z0-9_.\-]*)*$")
 # Where a pack's files go on the Vita: inside ux0:radical-data (docs/game-pack.md, "vita"). Radical's VPKs are safe,
 # since the kernel gives VM threads, which the GC needs, only to a safe eboot, and a safe eboot sees ux0:app, the
-# system's folders and the other devices' roots as missing (0x80010002; docs/vita-il2cpp.md, "What a safe eboot can
+# system's folders and the other devices' roots as missing (0x80010002; docs/vita-gc.md, "What a safe eboot can
 # open"). It can open ux0:data too, but that is where saves and run settings go, and on Vita3K each instance has its own.
 VITA_ROOT = "ux0:radical-data/"
 # A game's Cg programs for the Vita (docs/vita-shaders.md, "The manifest"): the manifest's first line, and the limits

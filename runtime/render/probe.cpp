@@ -1,37 +1,37 @@
-// Render probe: RADICAL_RENDER_PROBE=1 (optionally RADICAL_RENDER_PROBE_FRAME=n, default 0).
+// Render probe: RADICAL_RENDER_PROBE=1 (optionally RADICAL_RENDER_PROBE_FRAME=n, default 0, and
+// RADICAL_RENDER_PROBE_SHADER=<name>, default Hidden/BlitCopy, Radical's built-in copy shader).
 //
 // On that frame, after Start, it drives the game's own managed UnityEngine API through
-// il2cpp_runtime_invoke, so every icall runs as the game would reach it:
+// il2cpp_runtime_invoke, so every icall runs as the game would reach it. It names nothing of any
+// game: its texture is made here, and it draws into the cameras the frame renders anyway.
 //
-//   phase 1 (before the cameras render): Shader.Find("Unlit/NormalShader") and
-//     "Unlit/ColorTransformShader", new Material(shader), a Resources TextAsset PNG (an atlas
-//     page) into new Texture2D(2, 2, ARGB32, false) with ImageConversion.LoadImage, quad Meshes
-//     (vertices, uv, triangles as T2D builds them), a 128x128 RenderTexture drawn with
-//     RenderTexture.active + GL.Clear + GL.LoadPixelMatrix + SetPass + Graphics.DrawMeshNow,
-//     and Graphics.DrawMesh with UnityMain.m_RenderCamera (one with a MaterialPropertyBlock
-//     texture, two ColorTransform fills whose call order is the opposite of their z order).
-//     Then the frame renders as usual: RenderCamera into UnityMain.cam_rt (398x224), the game's
-//     OnRenderImage Blits it to the screen.
-//   phase 2 (after the cameras, before present): Unlit/CRTShader through
-//     Graphics.Blit(cam_rt, null, crt) at the window's size, and Graphics.Blit(cam_rt, copy)
-//     with no material (Unity's Hidden/BlitCopy from the built-in resources).
+//   phase 1 (before the cameras render): Shader.Find(<shader>), new Material(shader), a PNG made
+//     here into new Texture2D(2, 2, ARGB32, false) with ImageConversion.LoadImage, quad Meshes
+//     (vertices, uv, triangles), a 128x128 RenderTexture drawn with RenderTexture.active +
+//     GL.Clear + GL.LoadPixelMatrix + SetPass + Graphics.DrawMeshNow, and Graphics.DrawMesh with
+//     the frame's first camera (one with a MaterialPropertyBlock texture). Then the frame renders
+//     as usual.
+//   phase 2 (after the cameras, before present): Graphics.Blit(rt128, copy) with no material
+//     (Hidden/BlitCopy from the built-in resources), checked byte for byte against rt128, and
+//     Graphics.Blit(rt128, null, material) to the screen.
 //
-// PNGs go to work/render/ (the run directory's ../render, or RADICAL_RENDER_PROBE_DIR): probe1-backbuffer, probe1-cam_rt,
-// probe1-rt128, probe2-crt-backbuffer, probe2-blitcopy.
+// PNGs go to work/render/ (the run directory's ../render, or RADICAL_RENDER_PROBE_DIR): probe1-backbuffer,
+// probe1-target (the first camera's target, when it has one), probe1-rt128, probe2-blit-backbuffer, probe2-blitcopy.
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <string>
 #include <vector>
 
-#include "assets/assets.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/profile.h"
 #include "player/player.h"
 #include "player/report.h"
 #include "render/image.h"
+#include "render/objects.h"
 #include "render/renderer.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -46,10 +46,10 @@ bool g_running = false;
 int g_pass = 0, g_fail = 0;
 
 struct Probe {
-    Il2CppObject* cam_rt = nullptr;
-    Il2CppObject* render_camera = nullptr;
+    RenderTexture* target = nullptr;  // the first camera's target texture, if it has one
+    Il2CppObject* camera = nullptr;    // the first camera's managed wrapper
     Il2CppObject* rt128 = nullptr;
-    Il2CppObject* normal = nullptr;
+    Il2CppObject* material = nullptr;
     std::vector<Il2CppGCHandle> handles;  // GC handles keeping what we made alive
 } g;
 
@@ -122,8 +122,7 @@ Il2CppArray* new_array(const char* ns, const char* name, size_t n, size_t elem, 
     return a;
 }
 
-// A quad as T2D builds its meshes: corners right-top, right-bottom, left-top, left-bottom,
-// triangles 0 1 2 and 2 1 3.
+// A quad: corners right-top, right-bottom, left-top, left-bottom, triangles 0 1 2 and 2 1 3.
 Il2CppObject* make_quad(float hw, float hh) {
     Il2CppClass* mesh_k = cls("Mesh");
     Il2CppObject* mesh = construct(mesh_k, {}, {});
@@ -136,8 +135,6 @@ Il2CppObject* make_quad(float hw, float hh) {
     call(mesh_k, "set_triangles", {"System.Int32[]"}, mesh, {new_array("System", "Int32", 6, 4, tri)});
     return mesh;
 }
-
-Matrix4 trs(float x, float y, float z) { return Matrix4::trs({x, y, z}, {0, 0, 0, 1}, {1, 1, 1}); }
 
 int32_t prop(const char* name) {
     Il2CppObject* r = call(cls("Shader"), "PropertyToID", {"System.String"}, nullptr, {str(name)});
@@ -200,16 +197,6 @@ void draw_mesh(Il2CppObject* mesh, const Matrix4& m, Il2CppObject* mat, Il2CppOb
     managed::invoke(best, nullptr, args.data(), "Graphics.DrawMesh");
 }
 
-void set_vector(Il2CppClass* k, Il2CppObject* self, int32_t id, float x, float y, float z, float w) {
-    Vector4 v{x, y, z, w};
-    call(k, "SetVector", {"System.Int32", "UnityEngine.Vector4"}, self, {&id, &v});
-}
-
-void set_color(Il2CppClass* k, Il2CppObject* self, int32_t id, float r, float gg, float b, float a) {
-    Color c{r, gg, b, a};
-    call(k, "SetColor", {"System.Int32", "UnityEngine.Color"}, self, {&id, &c});
-}
-
 std::string out_dir() {
     // RADICAL_RENDER_PROBE_DIR, or <work>/render (the run directory is <work>/run).
     const char* env = std::getenv("RADICAL_RENDER_PROBE_DIR");
@@ -233,17 +220,32 @@ void save(const char* file, RenderTexture* rt, int w, int h) {
     note(ok, "wrote " + path + " (" + std::to_string(w) + "x" + std::to_string(h) + ")");
 }
 
-Il2CppObject* text_asset_bytes(const char* path) {
-    serialize::AssetDatabase& db = assets::db();
-    for (serialize::ObjectHandle h : db.find_resources(path)) {
-        const serialize::unity::TextAsset* t = db.get<serialize::unity::TextAsset>(h);
-        if (!t) continue;
-        return reinterpret_cast<Il2CppObject*>(new_array("System", "Byte", t->bytes.size(), 1, t->bytes.data()));
-    }
-    return nullptr;
+// A 16x16 PNG made here: a checkerboard of two colours with an opaque border, so the draws and
+// their orientation can be seen in the shots.
+Il2CppObject* probe_png_bytes() {
+    const int n = 16;
+    std::vector<uint8_t> rgba(size_t(n) * n * 4);
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++) {
+            uint8_t* p = &rgba[(size_t(y) * n + x) * 4];
+            const bool border = x == 0 || y == 0 || x == n - 1 || y == n - 1;
+            const bool check = ((x / 4) + (y / 4)) & 1;
+            p[0] = border ? 255 : check ? 230 : 40;
+            p[1] = border ? 255 : check ? 120 : 160;
+            p[2] = border ? 255 : check ? 30 : 220;
+            p[3] = 255;
+        }
+    std::vector<uint8_t> png;
+    if (!image::encode_png(rgba.data(), n, n, png)) return nullptr;
+    return reinterpret_cast<Il2CppObject*>(new_array("System", "Byte", png.size(), 1, png.data()));
 }
 
-void phase1() {
+const char* probe_shader_name() {
+    const char* e = std::getenv("RADICAL_RENDER_PROBE_SHADER");
+    return e && *e ? e : "Hidden/BlitCopy";
+}
+
+void phase1(const std::vector<Camera*>& cameras) {
     Il2CppClass* shader_k = cls("Shader");
     Il2CppClass* mat_k = cls("Material");
     Il2CppClass* tex2d_k = cls("Texture2D");
@@ -252,18 +254,17 @@ void phase1() {
     Il2CppClass* graphics_k = cls("Graphics");
     Il2CppClass* gl_k = cls("GL");
 
-    Il2CppObject* normal = call(shader_k, "Find", {"System.String"}, nullptr, {str("Unlit/NormalShader")});
-    note(normal && managed::cached_ptr(normal), "Shader.Find(\"Unlit/NormalShader\")");
-    Il2CppObject* ct = call(shader_k, "Find", {"System.String"}, nullptr, {str("Unlit/ColorTransformShader")});
-    note(ct && managed::cached_ptr(ct), "Shader.Find(\"Unlit/ColorTransformShader\")");
-    if (!normal || !ct) return;
-    Il2CppObject* mat = construct(mat_k, {"UnityEngine.Shader"}, {normal});
-    Il2CppObject* ct_mat = construct(mat_k, {"UnityEngine.Shader"}, {ct});
-    note(mat && ct_mat, "new Material(shader) for both");
-    g.normal = mat;
+    const char* shader_name = probe_shader_name();
+    Il2CppObject* shader = call(shader_k, "Find", {"System.String"}, nullptr, {str(shader_name)});
+    note(shader && managed::cached_ptr(shader), std::string("Shader.Find(\"") + shader_name + "\")");
+    if (!shader) return;
+    Il2CppObject* mat = construct(mat_k, {"UnityEngine.Shader"}, {shader});
+    note(mat != nullptr, "new Material(shader)");
+    if (!mat) return;
+    g.material = mat;
 
-    Il2CppObject* bytes = text_asset_bytes("texturepack/texturepack0");
-    note(bytes != nullptr, "TextAsset texturepack/texturepack0 from the Resources container");
+    Il2CppObject* bytes = probe_png_bytes();
+    note(bytes != nullptr, "a 16x16 PNG encoded for LoadImage");
     int32_t w2 = 2, h2 = 2, argb32 = 5;
     bool mip = false;
     Il2CppObject* tex = construct(tex2d_k, {"System.Int32", "System.Int32", "UnityEngine.TextureFormat", "System.Boolean"},
@@ -274,18 +275,17 @@ void phase1() {
                                {"UnityEngine.Texture2D", "System.Byte[]", "System.Boolean"}, nullptr, {tex, bytes, &non_readable});
         bool loaded = r && *static_cast<bool*>(il2cpp::il2cpp_object_unbox(r));
         auto* native = object_cast<Texture2D>(managed::cached_ptr(tex));
-        note(loaded && native, "ImageConversion.LoadImage -> " +
-                                   (native ? std::to_string(native->width) + "x" + std::to_string(native->height) : "?"));
+        note(loaded && native && native->width == 16 && native->height == 16,
+             "ImageConversion.LoadImage -> " +
+                 (native ? std::to_string(native->width) + "x" + std::to_string(native->height) : "?"));
         int32_t point = 0;
         call(tex2d_k, "set_filterMode", {"UnityEngine.FilterMode"}, tex, {&point});
     }
     call(mat_k, "set_mainTexture", {"UnityEngine.Texture"}, mat, {tex});
-    call(mat_k, "set_mainTexture", {"UnityEngine.Texture"}, ct_mat, {tex});
 
     Il2CppObject* quad200 = make_quad(100, 100);
     Il2CppObject* quad64 = make_quad(64, 64);
-    Il2CppObject* quad40 = make_quad(30, 30);
-    note(quad200 && quad64 && quad40, "new Mesh() with vertices, uv, triangles");
+    note(quad200 && quad64, "new Mesh() with vertices, uv, triangles");
 
     // Immediate drawing into a 128x128 render texture.
     int32_t s128 = 128, depth0 = 0, rtf_argb32 = 0, rw_default = 0;
@@ -305,59 +305,49 @@ void phase1() {
     call(graphics_k, "DrawMeshNow", {"UnityEngine.Mesh", "UnityEngine.Matrix4x4"}, nullptr, {quad64, &small});
     set_active(nullptr);
 
-    // The game's own 398x224 target and render camera.
-    Il2CppClass* um = managed::find_class("Assembly-CSharp.dll", "com.twissgreen.unity", "UnityMain");
-    managed::static_field(um, "cam_rt", &g.cam_rt);
-    managed::static_field(um, "m_RenderCamera", &g.render_camera);
-    note(g.cam_rt && g.render_camera, "UnityMain.cam_rt and m_RenderCamera exist after Start");
-    if (!g.cam_rt || !g.render_camera) return;
-    set_active(g.cam_rt);
-    gl_clear_color(0.22f, 0.22f, 0.24f, 1.0f);
-    set_active(nullptr);
-
+    // Queued draws into the frame's first camera, whatever the game set up.
+    Camera* first = cameras.empty() ? nullptr : cameras.front();
+    g.camera = first ? managed::wrapper_of(first) : nullptr;
+    g.target = first && first->target_texture && !first->target_texture->is_destroyed()
+                   ? dynamic_cast<RenderTexture*>(first->target_texture)
+                   : nullptr;
+    note(g.camera != nullptr, "the frame's first camera has a managed wrapper (" + std::to_string(cameras.size()) +
+                                  " camera(s) this frame)");
+    if (!g.camera) return;
     Il2CppObject* mpb = construct(mpb_k, {}, {});
     int32_t main_tex = prop("_MainTex");
     call(mpb_k, "SetTexture", {"System.Int32", "UnityEngine.Texture"}, mpb, {&main_tex, rt128});
-    // The atlas page on the left, the 128x128 target on the right (through the block).
-    draw_mesh(quad200, trs(-90, 0, 10), mat, g.render_camera, nullptr);
-    draw_mesh(quad64, trs(125, 40, 9), mat, g.render_camera, mpb);
-    // fillRect-style ColorTransform quads: red called first but nearer (z 2), green second but
-    // farther (z 20). Back-to-front sorting puts red on top.
-    int32_t color_id = prop("_Color"), coloff_id = prop("_Coloff");
-    Il2CppObject* red = construct(mpb_k, {}, {});
-    Il2CppObject* green = construct(mpb_k, {}, {});
-    set_color(mpb_k, red, color_id, 0, 0, 0, 0);
-    set_vector(mpb_k, red, coloff_id, 1, 0.1f, 0.1f, 0.85f);
-    set_color(mpb_k, green, color_id, 0, 0, 0, 0);
-    set_vector(mpb_k, green, coloff_id, 0.1f, 1, 0.2f, 0.85f);
-    draw_mesh(quad40, trs(110, -60, 2), ct_mat, g.render_camera, red);
-    draw_mesh(quad40, trs(140, -75, 20), ct_mat, g.render_camera, green);
-    // A tinted copy of the atlas through ColorTransformShader's multiply and offset.
-    Il2CppObject* tint = construct(mpb_k, {}, {});
-    set_color(mpb_k, tint, color_id, 1.0f, 0.55f, 0.25f, 1.0f);
-    set_vector(mpb_k, tint, coloff_id, 0.0f, 0.0f, 0.15f, 0.0f);
-    draw_mesh(quad64, trs(40, -60, 8), ct_mat, g.render_camera, tint);
+    // The PNG's texture on the left, the 128x128 target on the right (through the block), in front
+    // of the camera at its own position, sized to its view (laid out for an orthographic size of 112).
+    Vector3 at = first->game_object && first->game_object->transform() ? first->game_object->transform()->position()
+                                                                       : Vector3{0, 0, 0};
+    const float k = first->orthographic ? first->orthographic_size / 112.0f : 0.05f;
+    auto place = [&](float x, float y, float z) {
+        return Matrix4::trs({at.x + x * k, at.y + y * k, at.z + z}, {0, 0, 0, 1}, {k, k, 1});
+    };
+    draw_mesh(quad200, place(-90, 0, 10), mat, g.camera, nullptr);
+    draw_mesh(quad64, place(125, 40, 9), mat, g.camera, mpb);
 }
 
 void phase2(int win_w, int win_h) {
-    Il2CppClass* shader_k = cls("Shader");
-    Il2CppClass* mat_k = cls("Material");
     Il2CppClass* rt_k = cls("RenderTexture");
     Il2CppClass* graphics_k = cls("Graphics");
-    Il2CppObject* crt = call(shader_k, "Find", {"System.String"}, nullptr, {str("Unlit/CRTShader")});
-    note(crt && managed::cached_ptr(crt), "Shader.Find(\"Unlit/CRTShader\")");
-    if (!crt || !g.cam_rt) return;
-    Il2CppObject* crt_mat = construct(mat_k, {"UnityEngine.Shader"}, {crt});
-    set_vector(mat_k, crt_mat, prop("_OutputSize"), float(win_w), float(win_h), 0, 0);
-    call(graphics_k, "Blit", {"UnityEngine.Texture", "UnityEngine.RenderTexture", "UnityEngine.Material"}, nullptr,
-         {g.cam_rt, nullptr, crt_mat});
-    int32_t w = 398, h = 224, depth0 = 0, rtf_argb32 = 0, rw_default = 0;
+    if (!g.rt128) return;
+    auto* src = object_cast<RenderTexture>(managed::cached_ptr(g.rt128));
+    int32_t s128 = 128, depth0 = 0, rtf_argb32 = 0, rw_default = 0;
     Il2CppObject* copy = construct(rt_k, {"System.Int32", "System.Int32", "System.Int32", "UnityEngine.RenderTextureFormat",
                                           "UnityEngine.RenderTextureReadWrite"},
-                                   {&w, &h, &depth0, &rtf_argb32, &rw_default});
-    call(graphics_k, "Blit", {"UnityEngine.Texture", "UnityEngine.RenderTexture"}, nullptr, {g.cam_rt, copy});
-    save("probe2-crt-backbuffer.png", nullptr, win_w, win_h);
-    save("probe2-blitcopy.png", object_cast<RenderTexture>(managed::cached_ptr(copy)), 398, 224);
+                                   {&s128, &s128, &depth0, &rtf_argb32, &rw_default});
+    call(graphics_k, "Blit", {"UnityEngine.Texture", "UnityEngine.RenderTexture"}, nullptr, {g.rt128, copy});
+    auto* dst = copy ? object_cast<RenderTexture>(managed::cached_ptr(copy)) : nullptr;
+    std::vector<uint8_t> a, b;
+    note(src && dst && read_back(src, 0, 0, 128, 128, a) && read_back(dst, 0, 0, 128, 128, b) && a == b,
+         "Graphics.Blit(rt128, copy) with no material (Hidden/BlitCopy): the copy matches byte for byte");
+    save("probe2-blitcopy.png", dst, 128, 128);
+    if (g.material)
+        call(graphics_k, "Blit", {"UnityEngine.Texture", "UnityEngine.RenderTexture", "UnityEngine.Material"}, nullptr,
+             {g.rt128, nullptr, g.material});
+    save("probe2-blit-backbuffer.png", nullptr, win_w, win_h);
 }
 
 bool active_frame() {
@@ -377,14 +367,16 @@ void probe_before_cameras(const std::vector<Camera*>& cameras) {
     g_running = true;
     std::string phase = icalls::current_phase();
     icalls::set_phase("render probe phase 1");
-    phase1();
+    phase1(cameras);
     icalls::set_phase(phase);
     g_running = false;
 }
 
-// RADICAL_RENDER_SHOT=n,m,...: saves the back buffer (and UnityMain.cam_rt when the game has
-// one) after the cameras of those frames, as shot-<frame>-backbuffer.png / -cam_rt.png.
-void screenshots() {
+// RADICAL_RENDER_SHOT=n,m,...: saves the back buffer after the cameras of those frames, as
+// shot-<frame>-backbuffer.png, and each camera's target texture, as shot-<frame>-rt-<camera>.png
+// (the camera's GameObject name, with anything but letters, digits, '-' and '_' as '_'; a target
+// two cameras share is saved once, under the first one's name).
+void screenshots(const std::vector<Camera*>& cameras) {
     static std::vector<int> frames;
     static bool parsed = false;
     if (!parsed) {
@@ -404,14 +396,23 @@ void screenshots() {
     device()->backbuffer_size(bw, bh);
     std::string base = "shot-" + std::to_string(f);
     save((base + "-backbuffer.png").c_str(), nullptr, bw, bh);
-    Il2CppObject* cam_rt = nullptr;
-    Il2CppClass* um = managed::find_class("Assembly-CSharp.dll", "com.twissgreen.unity", "UnityMain");
-    if (um && managed::static_field(um, "cam_rt", &cam_rt) && cam_rt)
-        if (auto* rt = object_cast<RenderTexture>(managed::cached_ptr(cam_rt))) save((base + "-cam_rt.png").c_str(), rt, rt->width, rt->height);
+    std::vector<RenderTexture*> saved;
+    for (Camera* cam : cameras) {
+        auto* rt = cam && cam->target_texture && !cam->target_texture->is_destroyed()
+                       ? dynamic_cast<RenderTexture*>(cam->target_texture)
+                       : nullptr;
+        if (!rt || std::find(saved.begin(), saved.end(), rt) != saved.end()) continue;
+        saved.push_back(rt);
+        std::string name = cam->game_object ? cam->game_object->name : std::string();
+        if (name.empty()) name = "camera";
+        for (char& c : name)
+            if (!std::isalnum(uint8_t(c)) && c != '-' && c != '_') c = '_';
+        save((base + "-rt-" + name + ".png").c_str(), rt, rt->width, rt->height);
+    }
 }
 
 void probe_after_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks) {
-    screenshots();
+    screenshots(cameras);
     if (!active_frame()) return;
     g_running = true;
     std::string phase = icalls::current_phase();
@@ -419,7 +420,7 @@ void probe_after_cameras(const std::vector<Camera*>& cameras, const CameraHooks&
     int bw = 0, bh = 0;
     device()->backbuffer_size(bw, bh);
     save("probe1-backbuffer.png", nullptr, bw, bh);
-    if (g.cam_rt) save("probe1-cam_rt.png", object_cast<RenderTexture>(managed::cached_ptr(g.cam_rt)), 398, 224);
+    if (g.target) save("probe1-target.png", g.target, g.target->width, g.target->height);
     if (g.rt128) save("probe1-rt128.png", object_cast<RenderTexture>(managed::cached_ptr(g.rt128)), 128, 128);
     phase2(bw, bh);
     RLOG("render-probe", "%d passed, %d failed", g_pass, g_fail);

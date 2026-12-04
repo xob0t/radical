@@ -1,5 +1,6 @@
 """Unit tests for green host scripts: tools/texture-pack/stage.sh, tools/vita-console/build.sh,
-tools/vita-engine/{build,emu}.sh, and tools/vita-il2cpp/emu.sh.
+tools/vita-engine/build.sh, and Radical's one Vita3K runner, tools/recovered/vita_emu.sh, in its --probes mode
+through tools/vita-engine/emu.sh (its game mode is tested in tools/recovered/tests/test_vita.py).
 
     python -I -B -m unittest discover -s tools/tests -v
 
@@ -31,13 +32,25 @@ def _bash():
     return bash
 
 
+def _probe_vpk(path, title_id=b"RDCL00010"):
+    """A VPK the runner reads a title ID from: a zip with sce_sys/param.sfo (no radical-game.txt, as the probes')."""
+    import zipfile
+    key, val = b"TITLE_ID\0", title_id + b"\0"
+    sfo = (struct.pack("<4sIIII", b"\0PSF", 0x00000101, 36, 36 + len(key), 1)
+           + struct.pack("<HHIII", 0, 0x0204, len(val), len(val), 0) + key + val)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("sce_sys/param.sfo", sfo)
+        z.writestr("eboot.bin", b"EBOOT")
+
+
 def _make_pack(pack_dir, manifest_name="manifest.bin", page_bytes=b"\x00" * 16):
     pack_dir.mkdir(parents=True, exist_ok=True)
     page_sha = hashlib.sha256(page_bytes).digest()
     cname = b"c0.bin"
     manifest_bytes = (
         b"RDTXPACK"
-        + struct.pack("<IIIIIII", 7, 0, 1, 0, 0, 0, 1)
+        + struct.pack("<IIIIIII", 8, 0, 1, 0, 0, 0, 1)
         + struct.pack("<H", len(cname)) + cname + struct.pack("<Q", len(page_bytes))
         + struct.pack("<HHBBHIIQ", 4, 2, 1, 0, 0, len(page_bytes), len(page_bytes), 0) + page_sha
     )
@@ -438,7 +451,7 @@ class StageScript(unittest.TestCase):
 
 
 class BuildAndEmuScripts(unittest.TestCase):
-    """tools/vita-console/build.sh, tools/vita-engine/{build,emu}.sh, and tools/vita-il2cpp/emu.sh."""
+    """tools/vita-console/build.sh, tools/vita-engine/{build,emu}.sh (emu.sh: vita_emu.sh --probes)."""
 
     def test_console_build_resolves_relative_out_from_launch_dir_and_locks(self):
         bash = _bash()
@@ -574,40 +587,43 @@ class BuildAndEmuScripts(unittest.TestCase):
         self.assertEqual(argv_log.read_text(encoding="utf-8").splitlines(),
                          ["-DRADICAL_VITA_CG_PROGRAMS=", "-DFOO=hello world", "-DBAR=a'b"])
 
-        locks = d / "fake-rubinite"
-        (locks / "tools" / "downgrade").mkdir(parents=True)
-        (locks / "tools" / "downgrade" / "lock.py").write_text("# stub\n", encoding="utf-8")
-        (fake_bin / "uv").write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8", newline="\n")
+        # emu.sh hands a relative --work's VPK and results folder, resolved from the launch folder, to vita_emu.sh
+        # --probes, which takes the vita3k-<n> lock through Radical's own lock.py.
+        (fake_bin / "python").write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8", newline="\n")
         emu_wrapper = (
             'FAKE_BIN=$(cygpath -u "$1" 2>/dev/null || echo "$1")\n'
             'export PATH="$FAKE_BIN:$PATH"\n'
-            'export RUBINITE_VITA="$2"\n'
-            'bash "$3" --work rel-eng\n'
+            'bash "$2" --work rel-eng --data t2d\n'
         )
+        env = {k: v for k, v in os.environ.items() if k != "RUBINITE_VITA"}
         r = subprocess.run(
-            [bash, "-c", emu_wrapper, "_", str(fake_bin), str(locks), str(REPO / "tools" / "vita-engine" / "emu.sh")],
-            cwd=str(launch), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+            [bash, "-c", emu_wrapper, "_", str(fake_bin), str(REPO / "tools" / "vita-engine" / "emu.sh")],
+            cwd=str(launch), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
         )
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         lines = r.stdout.splitlines()
-        self.assertIn("--inner", lines)
-        work_indices = [i for i, tok in enumerate(lines) if tok == "--work"]
-        self.assertGreaterEqual(len(work_indices), 2)
-        resolved_work = lines[work_indices[-1] + 1]
-        self.assertTrue(resolved_work.startswith("/"), resolved_work)
-        self.assertTrue(resolved_work.endswith("/launch/rel-eng"), resolved_work)
+        self.assertTrue(lines[1].endswith("/tools/vita-console/lock.py"), lines[1])
+        self.assertEqual(lines[2:5], ["run", "vita3k-42", "radical: vita-engine probes"])
+        self.assertTrue(lines[lines.index("--inner") - 1].endswith("/tools/recovered/vita_emu.sh"), lines)
+        for flag in ("--probes", "--data"):
+            self.assertIn(flag, lines)
+        resolved_vpk = lines[len(lines) - 1 - lines[::-1].index("--vpk") + 1]
+        resolved_out = lines[len(lines) - 1 - lines[::-1].index("--out") + 1]
+        self.assertTrue(resolved_vpk.startswith("/"), resolved_vpk)
+        self.assertTrue(resolved_vpk.endswith("/launch/rel-eng/out/radical_vita.vpk"), resolved_vpk)
+        self.assertTrue(resolved_out.endswith("/launch/rel-eng/emu"), resolved_out)
 
     def test_engine_emu_locks_holds_cleanup_order_and_scp_errors(self):
-        """tools/vita-engine/emu.sh refuses --instance 0, acquires remote locks + texture-pack reader hold,
-        sweeps by label before & after wait $DPID, uses bounded EEXIST-only mkdir, and fails on scp errors."""
+        """tools/vita-engine/emu.sh (vita_emu.sh --probes) refuses --instance 0, acquires remote locks + texture-pack
+        reader hold, sweeps by label before & after wait $DPID, uses bounded EEXIST-only mkdir, and fails on scp
+        errors."""
         bash = _bash()
         if not bash:
             self.skipTest("no bash available")
         d = Path(tempfile.mkdtemp(prefix="radical-engine-emu-"))
         self.addCleanup(shutil.rmtree, d, True)
         work = d / "work"
-        (work / "out").mkdir(parents=True)
-        (work / "out" / "radical_vita.vpk").write_bytes(b"PK")
+        _probe_vpk(work / "out" / "radical_vita.vpk")
         fake_bin = d / "bin"
         fake_bin.mkdir()
         ssh_log = d / "ssh.log"
@@ -649,7 +665,10 @@ class BuildAndEmuScripts(unittest.TestCase):
         self.assertIn("flock -s 7", cmd)
         self.assertIn("7>&- 8>&- 9>&-", cmd)
         self.assertIn('TP_PIN="none"', cmd)
-        self.assertIn('printf "%s\\n" "$TP_PIN" > "$DATA/texture-pack.request"', cmd)
+        self.assertIn('printf "%s\\n" "$TP_PIN" > "$OUT/texture-pack.request"', cmd)
+        # The probes' title comes from the VPK's param.sfo, and their results from ux0:data/radical-engine.
+        self.assertIn("'RDCL00010'", cmd)
+        self.assertIn("'radical-engine'", cmd)
         self.assertIn("FileExistsError", cmd)
         self.assertNotIn("while ! mkdir", cmd)
         self.assertGreaterEqual(cmd.count('--filter "label=$RUN_LABEL"'), 3)
@@ -682,140 +701,6 @@ class BuildAndEmuScripts(unittest.TestCase):
         )
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("scp exit 1", r.stderr)
-
-    def test_il2cpp_emu_locks_labels_instance_zero_and_scp_errors(self):
-        """tools/vita-il2cpp/emu.sh matches the other emulator scripts: refuses instance 0, holds remote instance
-        and title locks in one ssh session, sweeps by label before & after wait $DPID, and fails on scp errors."""
-        bash = _bash()
-        if not bash:
-            self.skipTest("no bash available")
-        d = Path(tempfile.mkdtemp(prefix="radical-il2cpp-emu-"))
-        self.addCleanup(shutil.rmtree, d, True)
-        work = d / "work"
-        (work / "out").mkdir(parents=True)
-        (work / "out" / "radical_il2cpp_test.vpk").write_bytes(b"PK")
-        fake_bin = d / "bin"
-        fake_bin.mkdir()
-        ssh_log = d / "ssh.log"
-        ssh_count = d / "ssh.count"
-
-        # 1. --instance 0 refused before lock or ssh
-        r = subprocess.run(
-            [bash, str(REPO / "tools" / "vita-il2cpp" / "emu.sh"), "--work", str(work), "--instance", "0"],
-            cwd=str(REPO), capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("instance 0", r.stderr)
-
-        # 2. --inner shot mode holds remote instance + title locks, uses unique label, bounded mkdir, no ls -td
-        (fake_bin / "ssh").write_text(
-            "#!/bin/sh\n"
-            "shift\n"
-            f"printf '%s\\n' \"$*\" >> '{ssh_log.as_posix()}'\n"
-            f"echo 1 >> '{ssh_count.as_posix()}'\n"
-            "cat >/dev/null\n"
-            "exit 124\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        wrapper = (
-            'FAKE_BIN=$(cygpath -u "$1" 2>/dev/null || echo "$1")\n'
-            'export PATH="$FAKE_BIN:$PATH"\n'
-            'bash "$2" --inner --work "$3" --instance 40 --seconds 10\n'
-        )
-        r = subprocess.run(
-            [bash, "-c", wrapper, "_", str(fake_bin), str(REPO / "tools" / "vita-il2cpp" / "emu.sh"), str(work)],
-            cwd=str(REPO), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(r.returncode, 124, r.stderr + r.stdout)
-        self.assertEqual(len(ssh_count.read_text(encoding="utf-8").splitlines()), 1)
-        cmd = ssh_log.read_text(encoding="utf-8")
-        self.assertIn("vita3k-inst-$N.lock", cmd)
-        self.assertIn("app-$TITLE.lock", cmd)
-        self.assertIn('--label "$RUN_LABEL"', cmd)
-        self.assertIn("FileExistsError", cmd)
-        self.assertGreaterEqual(cmd.count('--filter "label=$RUN_LABEL"'), 3)
-        self.assertNotIn("docker rm -f $NAME", cmd)
-        self.assertNotIn('docker rm -f "$NAME"', cmd)
-        self.assertNotIn("ls -td /opt/vita3k/out", cmd)
-
-        # 3. scp failure in shot mode is NOT swallowed
-        (fake_bin / "ssh").write_text(
-            "#!/bin/sh\n"
-            "cat >/dev/null\n"
-            'echo "== /opt/vita3k/out/20261201-120000-i40"\n'
-            'echo "== LOG PRESENT"\n'
-            'echo "== DATA PRESENT"\n'
-            "exit 0\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        (fake_bin / "scp").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
-        r = subprocess.run(
-            [bash, "-c", wrapper, "_", str(fake_bin), str(REPO / "tools" / "vita-il2cpp" / "emu.sh"), str(work)],
-            cwd=str(REPO), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-        )
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("scp exit 1", r.stderr)
-
-        # 4. --gdb mode runs in single ssh session with safe argv quoting and --label
-        ssh_log.unlink()
-        ssh_count.unlink()
-        (fake_bin / "ssh").write_text(
-            "#!/bin/sh\n"
-            "shift\n"
-            f"printf '%s\\n' \"$*\" >> '{ssh_log.as_posix()}'\n"
-            f"echo 1 >> '{ssh_count.as_posix()}'\n"
-            "cat >/dev/null\n"
-            "echo gdb-ok\n"
-            "exit 0\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        gdb_wrapper = (
-            'FAKE_BIN=$(cygpath -u "$1" 2>/dev/null || echo "$1")\n'
-            'export PATH="$FAKE_BIN:$PATH"\n'
-            'bash "$2" --inner --work "$3" --instance 40 --gdb "break __wrap_abort" --gdb "print \'x\'"\n'
-        )
-        r = subprocess.run(
-            [bash, "-c", gdb_wrapper, "_", str(fake_bin), str(REPO / "tools" / "vita-il2cpp" / "emu.sh"), str(work)],
-            cwd=str(REPO), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertEqual(len(ssh_count.read_text(encoding="utf-8").splitlines()), 1)
-        gdb_cmd = ssh_log.read_text(encoding="utf-8")
-        self.assertIn("'break __wrap_abort'", gdb_cmd)
-        self.assertIn("'print '\\''x'\\'''", gdb_cmd)
-        self.assertIn('rm -f -- "/opt/vita3k/out/vnc-i$N.log"', gdb_cmd)
-
-        # 5. WORK_BASE containing a single quote (and space) is safely escaped with sq().
-        quoted_work = d / "work 'quoted'"
-        (quoted_work / "out").mkdir(parents=True)
-        (quoted_work / "out" / "radical_il2cpp_test.vpk").write_bytes(b"PK")
-        ssh_log.unlink()
-        r = subprocess.run(
-            [bash, "-c", gdb_wrapper, "_", str(fake_bin), str(REPO / "tools" / "vita-il2cpp" / "emu.sh"), str(quoted_work)],
-            cwd=str(REPO), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("'work '\\''quoted'\\'''", ssh_log.read_text(encoding="utf-8"))
-
-        # 6. In --gdb and --hostgdb, SHOT_RC is checked before TAR_RC (so a broken pipe tar exit 141 doesn't mask ssh error).
-        (fake_bin / "tar").write_text("#!/bin/sh\nexit 141\n", encoding="utf-8", newline="\n")
-        (fake_bin / "ssh").write_text("#!/bin/sh\nexit 42\n", encoding="utf-8", newline="\n")
-        for flag in ("--hostgdb", "--gdb 'break main'"):
-            with self.subTest(flag=flag):
-                rc_wrapper = (
-                    'FAKE_BIN=$(cygpath -u "$1" 2>/dev/null || echo "$1")\n'
-                    'export PATH="$FAKE_BIN:$PATH"\n'
-                    f'bash "$2" --inner --work "$3" --instance 40 {flag}\n'
-                )
-                r = subprocess.run(
-                    [bash, "-c", rc_wrapper, "_", str(fake_bin), str(REPO / "tools" / "vita-il2cpp" / "emu.sh"), str(work)],
-                    cwd=str(REPO), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(r.returncode, 42, r.stderr + r.stdout)
-
 
 if __name__ == "__main__":
     unittest.main()

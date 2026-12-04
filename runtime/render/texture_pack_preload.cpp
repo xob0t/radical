@@ -52,14 +52,10 @@ ReadResult read_page(const PackFolder& folder, const PreloadPage& pg, std::vecto
         why = "no memory for its " + std::to_string((unsigned long long)need) + " bytes of texels";
         return ReadResult::NoMemory;
     }
-    // A regular file right in the pack's folder, of the manifest's size, checked on the handle it is
-    // read from, or the page's range of its container (texture_pack_file.h). Uncompressed, it is read
-    // into the texels' buffer.
+    // Read the stored range into the texels' buffer when the page is uncompressed.
     std::vector<uint8_t>& file = pg.lz4 ? packed : texels;
     ReadTimes rt;
-    const ReadResult rr = pg.container >= 0 ? folder.read_at(pg.container, pg.offset, pg.stored, file, why, gate, &rt)
-                                            : folder.read(pg.file, pg.stored, true, file, why, gate, &rt);
-    times.open = rt.open;
+    const ReadResult rr = folder.read_at(pg.container, pg.offset, pg.stored, file, why, gate, &rt);
     times.read = rt.read;
     times.gated = rt.gated;
     if (rr != ReadResult::Ok) {
@@ -705,7 +701,6 @@ void Preloader::run() {
         c_.held -= extra;  // the compressed bytes are freed
         c_.worker_seconds += times.total();
         c_.worker_read_seconds += times.read;
-        c_.worker_open_seconds += times.open;
         c_.worker_hash_seconds += times.hash;
         c_.worker_decode_seconds += times.decode;
         working_ = -1;

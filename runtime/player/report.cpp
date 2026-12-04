@@ -25,39 +25,13 @@ std::string g_crash;
 std::vector<std::string> g_probes;
 std::vector<std::string> g_probe_lines;
 
-// Progress markers in the game's own statics. Class and field names only; read at run time.
-std::string read_probes() {
+// Where the run is: the active scene and how many scenes are loaded. Engine state only; a game's own markers
+// belong in its port.
+std::string read_progress() {
     std::string out;
-    auto ref_static = [&](const char* image, const char* ns, const char* k, const char* f, Il2CppObject** obj) {
-        Il2CppClass* klass = managed::find_class(image, ns, k);
-        *obj = nullptr;
-        return klass && managed::static_field(klass, f, obj);
-    };
-    Il2CppObject* app = nullptr;
-    if (ref_static("Assembly-CSharp.dll", "com.bitmapbureau.terminator", "Main", "app", &app))
-        out += std::string("Main.app=") + (app ? "set (Main.main ran)" : "null (Main.main not reached)");
-    else
-        out += "Main.app=?";
-    Il2CppObject* stage = nullptr;
-    if (ref_static("Assembly-CSharp.dll", "com.bitmapbureau.terminator", "Main", "stageRef", &stage))
-        out += std::string(", Main.stageRef=") + (stage ? "set" : "null");
-    Il2CppObject* steam = nullptr;
-    if (ref_static("Assembly-CSharp.dll", "com.twissgreen.unity", "SteamManager", "s_instance", &steam)) {
-        out += std::string(", SteamManager.s_instance=") + (steam ? "set" : "null");
-        bool init = false;
-        if (steam && managed::instance_field(steam, "m_bInitialized", &init))
-            out += std::string(", m_bInitialized=") + (init ? "true" : "false");
-    }
-    Il2CppClass* sm = managed::find_class("Assembly-CSharp.dll", "com.twissgreen.unity", "SteamManager");
-    bool ever = false;
-    if (sm && managed::static_field(sm, "s_EverInialized", &ever))
-        out += std::string(", SteamManager.s_EverInialized=") + (ever ? "true" : "false");
-    Il2CppObject* rc = nullptr;
-    if (ref_static("Assembly-CSharp.dll", "com.twissgreen.unity", "UnityMain", "m_RenderCamera", &rc))
-        out += std::string(", UnityMain.m_RenderCamera=") + (rc ? "set" : "null");
-    Il2CppObject* mc = nullptr;
-    if (ref_static("Assembly-CSharp.dll", "com.twissgreen.unity", "UnityMain", "m_MainCamera", &mc))
-        out += std::string(", UnityMain.m_MainCamera=") + (mc ? "set" : "null");
+    const player::SceneRecord* active = player::find_scene(player::active_scene_handle());
+    out += "active scene " + (active ? "'" + active->name + "'" : std::string("(none)"));
+    out += ", " + std::to_string(player::scene_count()) + " loaded";
     return out;
 }
 
@@ -91,7 +65,7 @@ void note_crash(const std::string& text) { g_crash = text; }
 void note_probe(const std::string& line) { g_probe_lines.push_back(line); }
 
 void probe(const std::string& when) {
-    std::string line = when + ": " + read_probes();
+    std::string line = when + ": " + read_progress();
     RLOG("progress", "%s", line.c_str());
     g_probes.push_back(line);
 }

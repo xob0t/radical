@@ -1,6 +1,6 @@
-// radical_vita_game: a Unity IL2CPP game's own code, built from its IL for 32-bit ARM, under Radical's engine on the
-// PS Vita. The counterpart of hosts/pc/main.cpp: libil2cpp is linked in (il2cpp-vita), the IL2CPP API is bound
-// statically (il2cpp_static.cpp), icalls go through the ARM thunks (runtime/scripting/stubs_arm.*), and the player
+// radical_vita_game: a Unity game's own code, built from its IL for 32-bit ARM, under Radical's engine on the
+// PS Vita. The counterpart of hosts/pc/main.cpp: the dn2cpp runtime is linked in (runtime/dn2cpp), the IL2CPP API it
+// implements is bound statically (il2cpp_static.cpp), icalls go through the ARM thunks (runtime/scripting/stubs_arm.*), and the player
 // loop is the PC one. Built by hosts/vita/game.cmake from a game package (tools/recovered/build.py --arch armv7).
 //
 // Configuration, as "key value" lines ('#' starts a comment):
@@ -53,9 +53,9 @@
 // screenshots RADICAL_RENDER_SHOT asks for. Saves (persistentDataPath, PlayerPrefs) go to ux0:data/radical/<product>,
 // as docs/plan.md says.
 //
-// Managed code runs on its own pthread with a 4 MiB stack, as in Vita gate 1 (il2cpp-vita/host/main.cpp): the
-// kernel's main thread stack is small and fixed, and every thread must come from the sceKernelCreateThread wrap
-// (il2cpp-vita/gc/vita_platform.inc), the program's only one, so the collector can stop it.
+// Managed code runs on its own pthread with a 4 MiB stack: the kernel's main thread stack is small and fixed, and
+// every thread must come from the sceKernelCreateThread wrap (runtime/dn2cpp/gc/vita_platform.inc), the program's
+// only one, so the collector can stop it.
 #include <malloc.h>
 #include <pthread.h>
 #include <psp2/io/dirent.h>
@@ -69,7 +69,7 @@
 #include <psp2/appmgr.h>
 #include <psp2/power.h>
 
-#include "../../il2cpp-vita/gc/vita_gc_profile.h"
+#include "../../runtime/dn2cpp/gc/vita_gc_profile.h"
 
 #include <atomic>
 #include <cctype>
@@ -112,7 +112,7 @@ using namespace radical;
 void* radical_il2cpp_static_resolve(const char* name, void*);
 
 extern "C" {
-// The C heap: libil2cpp's own allocations, and the engine's (decoded images, meshes, audio). The GC heap and GXM's
+// The C heap: the managed runtime's own allocations, and the engine's (decoded images, meshes, audio). The GC heap and GXM's
 // heaps are kernel memory blocks of their own. Set by hosts/vita/game.cmake (RADICAL_VITA_HEAP_MB).
 unsigned int _newlib_heap_size_user = RADICAL_VITA_HEAP_MB * 1024u * 1024u;
 // newlib's malloc figures that need no lock to read (mallocr.c): what it has taken from sbrk so far (`arena`), and its
@@ -276,8 +276,8 @@ void log_memory(const char* when) {
          mib(fm.size_cdram), mib(fm.size_phycont));
 }
 
-// GC collections, timed from Boehm's collection events. libil2cpp registers its own callback (BoehmGC.cpp), so ours
-// chains to it. What the events show depends on the GC's mode:
+// GC collections, timed from Boehm's collection events. The runtime registers its own callback (dn2cpp_gc.cpp), so
+// ours chains to it. What the events show depends on the GC's mode:
 // - A GC that stops the world (no write barriers) runs each collection whole, from GC_EVENT_START to GC_EVENT_END: the
 //   mark with the world stopped (GC_EVENT_PRE_STOP_WORLD to GC_EVENT_POST_START_WORLD, bdwgc's GC_stopped_mark), then
 //   the sweep's start with the other threads going, though one that allocates waits for the collector's lock.
@@ -300,7 +300,7 @@ void GC_set_on_collection_event(GcEventProc);
 void* GC_call_with_alloc_lock(GcFn, void*);
 size_t GC_get_total_bytes(void);
 int GC_is_incremental_mode(void);
-// il2cpp-vita/gc/vita_platform.inc: the stops that failed and were retried, and the time from each stop's start to its
+// runtime/dn2cpp/gc/vita_platform.inc: the stops that failed and were retried, and the time from each stop's start to its
 // last attempt (the failed attempts, which resume every thread, and the 1 ms waits between them).
 void radical_gc_retry_stats(unsigned long* retries, unsigned long long* us_total);
 }
@@ -425,10 +425,10 @@ GcTotals take_gc_totals() {
     return t;
 }
 
-// Whether the build has IL2CPP's write barriers (il2cpp-vita/il2cpp.cmake): without them, Boehm's incremental mode would
-// miss what the game changes during a mark and free objects still in use.
+// Whether the generated code has GC write barriers (hosts/vita/game.cmake; dn2cpp emits none): without them, Boehm's
+// incremental mode would miss what the game changes during a mark and free objects still in use.
 #ifndef RADICAL_GC_WRITE_BARRIERS
-#error "RADICAL_GC_WRITE_BARRIERS: hosts/vita/game.cmake passes il2cpp.cmake's RADICAL_IL2CPP_WRITE_BARRIERS"
+#error "RADICAL_GC_WRITE_BARRIERS: hosts/vita/game.cmake passes it"
 #endif
 constexpr bool kWriteBarriers = RADICAL_GC_WRITE_BARRIERS != 0;
 
@@ -445,7 +445,7 @@ bool check_gc_mode() {
     return true;
 }
 
-// RADICAL_GC_PROFILE=1 or 2: each stop of the world timed in its phases (il2cpp-vita/gc/vita_gc_profile.h), logged
+// RADICAL_GC_PROFILE=1 or 2: each stop of the world timed in its phases (runtime/dn2cpp/gc/vita_gc_profile.h), logged
 // at the end of the run.
 int g_gc_profile = 0;
 
@@ -1095,8 +1095,8 @@ int run_game() {
     }
     platform::make_dir(persistent);
     platform::make_dir(persistent + "/temp");
-    // Device paths ("ux0:..."), as Unity's Vita player gives them. The class libraries treat them as relative, and the
-    // platform layer's file calls give them back their device (il2cpp-vita/os/Vita/FilePaths.cpp).
+    // Device paths ("ux0:..."), as Unity's Vita player gives them; the runtime's PS Vita PAL opens them as they are
+    // (runtime/dn2cpp/dn2cpp_pal_vita.cpp).
     player::state.data_path = g_config.data;
     player::state.persistent_data_path = persistent;
     player::state.prefs_path = persistent + "/PlayerPrefs.txt";

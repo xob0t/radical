@@ -29,8 +29,20 @@ target_link_libraries(radical_vita PRIVATE
   -Wl,--whole-archive pthread -Wl,--no-whole-archive
 )
 target_compile_options(radical_vita PRIVATE -Wall -Wextra -Wno-unused-parameter)
+# What the probes may use beyond the device (main.cpp; tools/vita-engine/build.sh --data and --full-cg). Both off by
+# default: no game's data, and only a few built-in Cg programs (the full sweep keeps the console's compiler busy for
+# minutes, long enough to wedge a real console).
+set(RADICAL_VITA_PROBE_DATA "" CACHE STRING "a game's _Data folder inside ux0:radical-data/ for the data probes; empty: none")
+option(RADICAL_VITA_PROBE_FULL_CG "compile every built-in Cg program under every keyword set" OFF)
+string(FIND "${RADICAL_VITA_PROBE_DATA}" ".." _probe_data_dotdot)
+if(RADICAL_VITA_PROBE_DATA AND (NOT RADICAL_VITA_PROBE_DATA MATCHES "^ux0:radical-data/[A-Za-z0-9_./-]+$" OR
+                                NOT _probe_data_dotdot EQUAL -1))
+  message(FATAL_ERROR "RADICAL_VITA_PROBE_DATA=${RADICAL_VITA_PROBE_DATA} is not a folder inside ux0:radical-data/")
+endif()
+target_compile_definitions(radical_vita PRIVATE "RADICAL_VITA_PROBE_DATA=\"${RADICAL_VITA_PROBE_DATA}\""
+                           $<$<BOOL:${RADICAL_VITA_PROBE_FULL_CG}>:RADICAL_VITA_PROBE_FULL_CG=1>)
 # Every new thread gets at least 256 KiB of stack (see main.cpp); a link map for size reports.
-# __sce_headroom: room after the text segment for the SCE module data vita-elf-create appends (docs/vita-il2cpp.md);
+# __sce_headroom: room after the text segment for the SCE module data vita-elf-create appends;
 # without it the link fails at some code sizes ("segment 1 overlaps"), as the game VPK's does.
 target_link_options(radical_vita PRIVATE
   -Wl,--wrap=sceKernelCreateThread

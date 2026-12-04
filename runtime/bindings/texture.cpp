@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "assets/settings.h"
 #include "core/log.h"
 #include "render/formats.h"
 #include "render/objects.h"
@@ -512,7 +513,7 @@ RADICAL_ICALL("UnityEngine.SystemInfo::IsFormatSupported(UnityEngine.Experimenta
 
 RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsFormat(UnityEngine.Experimental.Rendering.DefaultFormat)", int32_t,
               system_info_default_format, (int32_t df)) {
-    return fmt::default_format(df, false);  // T2D and this player: gamma colour space
+    return fmt::default_format_for_color_space(df, assets::settings().active_color_space);
 }
 
 RADICAL_ICALL("UnityEngine.SystemInfo::SupportsTextureFormatNative(UnityEngine.TextureFormat)", bool,

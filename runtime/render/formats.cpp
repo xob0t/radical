@@ -233,6 +233,10 @@ int32_t default_format(int32_t df, bool linear) {
     return R8G8B8A8_UNorm;
 }
 
+int32_t default_format_for_color_space(int32_t df, int32_t active_color_space) {
+    return default_format(df, active_color_space == 1);
+}
+
 gfx::Format to_device(int32_t gf) {
     switch (gf) {
         case R8G8B8A8_SRGB: case R8G8B8A8_UNorm: return gfx::Format::RGBA8;

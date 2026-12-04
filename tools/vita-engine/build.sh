@@ -2,7 +2,7 @@
 # Builds Radical's engine for the PS Vita on green, in the open vitasdk Docker image (vitasdk/vitasdk, GCC 15.2).
 #
 #   bash tools/vita-engine/build.sh [--work work/vita-engine] [--jobs N] [--type Release|RelWithDebInfo] [--cg <folder>]
-#                                   [-- cmake args]
+#                                   [--data <ux0:radical-data/...>] [--full-cg] [-- cmake args]
 #
 # Copies the worktree's sources (git's tracked files and untracked ones that aren't ignored) to green under
 # /opt/vita3k/radical/engine (outside any repo), configures with vitasdk's toolchain file and builds with Ninja.
@@ -12,6 +12,9 @@
 # --cg names a game port's Cg program folder (its cg-programs.txt and the files beside it; docs/vita-shaders.md): it is
 # sent with the sources and packed into the VPK as app0:cg/, which the probes load before the game's shaders. Without
 # it the probe VPK has Radical's built-in programs only.
+# --data names a game's _Data folder staged inside ux0:radical-data/ for the probes that need shaders and clips from it
+# (hosts/vita/main.cpp); without it the probes check the device alone. --full-cg compiles every built-in Cg program
+# under every keyword set instead of a representative few: minutes of the console's compiler, so it is off by default.
 set -euo pipefail
 LAUNCH_DIR=$PWD
 WORK=
@@ -19,12 +22,16 @@ JOBS=12
 TYPE=Release
 EXTRA=()
 CG=
+DATA=
+FULL_CG=OFF
 while [ $# -gt 0 ]; do
   case "$1" in
     --work) WORK="$2"; shift 2 ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --type) TYPE="$2"; shift 2 ;;
     --cg) CG="$2"; shift 2 ;;
+    --data) DATA="$2"; shift 2 ;;
+    --full-cg) FULL_CG=ON; shift ;;
     --) shift; EXTRA=("$@"); break ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
@@ -55,6 +62,12 @@ else
   # source sync without --cg removes.
   EXTRA=("-DRADICAL_VITA_CG_PROGRAMS=" "${EXTRA[@]}")
 fi
+if [ -n "$DATA" ]; then
+  [[ "$DATA" =~ ^ux0:radical-data/[A-Za-z0-9_./-]+$ ]] && [[ ! "$DATA" =~ \.\. ]] ||
+    { echo "--data $DATA is not a folder inside ux0:radical-data/" >&2; exit 2; }
+fi
+# Set every time, as --cg: the build folder's CMake cache would keep the last build's values.
+EXTRA=("-DRADICAL_VITA_PROBE_DATA=$DATA" "-DRADICAL_VITA_PROBE_FULL_CG=$FULL_CG" "${EXTRA[@]}")
 cd "$ROOT"
 
 HOST="${RADICAL_BUILD_HOST:-green}"

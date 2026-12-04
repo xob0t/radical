@@ -188,16 +188,13 @@ std::vector<CheckResult> check_draws(int source_limit, int target, const std::st
         } else {
             bytes = reinterpret_cast<const uint8_t*>(text->bytes.data());
         }
-        // From format 6 the engine identifies a source by its XXH3-128, not its SHA-256: the bytes
-        // the SHA-256 found must have the manifest's XXH3-128 too, or the game would decode them.
-        if (man.sources_by_xxh3()) {
-            uint8_t x[16];
-            xxh3_128(bytes, nbytes, x);
-            if (std::memcmp(x, src.xxh3, 16) != 0) {
-                fail_all(k, "its bytes have the manifest's SHA-256 but XXH3-128 " + hex(x, 16) + ", not the manifest's " +
-                                hex(src.xxh3, 16));
-                continue;
-            }
+        // The source found by SHA-256 must also match the runtime's XXH3-128.
+        uint8_t x[16];
+        xxh3_128(bytes, nbytes, x);
+        if (std::memcmp(x, src.xxh3, 16) != 0) {
+            fail_all(k, "its bytes have the manifest's SHA-256 but XXH3-128 " + hex(x, 16) + ", not the manifest's " +
+                            hex(src.xxh3, 16));
+            continue;
         }
         std::unique_ptr<Texture2D> tex_a(new Texture2D()), tex_b(new Texture2D());
         tex_a->mip_count = tex_b->mip_count = 1;

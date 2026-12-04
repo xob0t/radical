@@ -1,6 +1,6 @@
-// Radical's xxHash beside another copy of xxhash.c (review of radical#37): libil2cpp builds one of its
-// own (il2cpp-vita/il2cpp.cmake), with XXH32, XXH64, XXH3_128bits and the rest as public names, and a
-// game's program links both. Radical's is built with XXH_NAMESPACE (runtime/render/render.cmake), so
+// Radical's xxHash beside another copy of xxhash.c (review of radical#37): a library linked into the same
+// program can build one of its own, with XXH32, XXH64, XXH3_128bits and the rest as public names (Unity's
+// libil2cpp did, when the Vita build linked it; zstd vendors one too). Radical's is built with XXH_NAMESPACE (runtime/render/render.cmake), so
 // its symbols are radical_XXH...: this program links every object of radical_xxhash and a plain
 // xxhash.c, and would fail to link with two definitions of each name otherwise. It then checks that
 // both give the same digests.

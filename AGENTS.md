@@ -13,8 +13,17 @@ The user works on this PC while agents run.
 
 - Radical is the generic engine. Each game's knowledge goes in that game's port repo: repair rules, gates, platform passes, library replacements, asset layouts, input scripts and packaging. T2D's port is `xob0t/t2d-radical`, checked out at `C:\Users\admin\.t3\projects\t2d-radical`.
 - When a game needs something new from the engine, add a generic hook here and the game's side in its port. That makes two PRs, and each one names the other.
-- The recovered-IL pipeline (`tools/recovered`) takes everything game-specific from the port's game pack (`docs/game-pack.md`).
+- The build pipeline (`tools/recovered`, supporting both recovered-IL and direct-Mono packs) takes everything game-specific from the port's game pack (`docs/game-pack.md`).
 - Steam and other store APIs: Radical is store-agnostic; Steam and other store APIs are each port's work (its platform pass stubs them so games run without the store on every target).
+
+## Architecture & Scope Discipline
+
+- **Port-level replacement first:** Before reimplementing third-party middleware or heavy legacy libraries in Radical (FMOD Studio, `BinaryFormatter`, `Newtonsoft.Json`, store APIs, `VideoPlayer`, Post-Processing), replace or stub them at the game-port level first (using `rubinite-radical/recovered/compat/` as the model).
+- **Frozen subsystems (bug-fix only until multi-game 2D gameplay is solid):** `runtime/dn2cpp/dn2cpp_nrbf.cpp` (`BinaryFormatter`), `Radical.QuadBatch`, T2D's `LoadImage` texture-pack engine, `tools/web-builder/`, `runtime/core/trophy_vita.cpp`, and LiveArea tooling. Do not expand these or add new pipeline hardening layers without a concrete failure.
+- **Strict bar on `Radical.*` custom icalls:** Prefer standard Unity APIs. Any new `Radical.*` hook must justify why standard Unity APIs or a port-level replacement cannot solve it (ideally needed by 2+ games).
+- **Zero game-specific leaks in `radical`:** No game class names, paths, save allowlists, shader names, or hardcoded color-space assumptions inside `runtime/` or `hosts/`.
+- **Hardware `.139` testing discipline:** Never run exhaustive shader-compilation sweeps on real console `.139`; run bulk shader compilation on PC / Vita3K and reserve `.139` for real game frame-time, memory, and audio checks.
+- **Single Vita AOT backend:** `dn2cpp` is the Vita's only AOT backend (`build.py --arch armv7` refuses `--backend il2cpp`). On PC, the `GameAssembly.dll` loader runs both a game's shipped Windows IL2CPP binary (the reference) and `dn2cpp`'s PC x64 builds.
 
 ## Content
 
@@ -32,7 +41,7 @@ The user works on this PC while agents run.
 ## Shared hardware
 
 Other sessions also use the PS Vitas and the Vita3K host `green`. Release every lock when you're done.
-- Radical uses the console at 192.168.1.139. Take its lock, `~/.t3/vita-device.lock`, through rubinite-vita's `tools/downgrade/lock.py` (see its `docs/console-queue.md`).
+- Radical uses the console at 192.168.1.139. Take its lock through Radical's own `python -I tools/vita-console/lock.py` ([docs/vita-console.md](docs/vita-console.md)). The lock file is vita-port-kit's shared `%LOCALAPPDATA%\vita-port-kit\vita-device.lock`, the one the other ports take: `VITA_DEVICE_LOCK` overrides the file and `VITA_PORT_KIT_HOME` the kit folder.
 - The console at 192.168.1.151 belongs to the Mother Russia Bleeds session. Don't touch it: an agent that drove it by mistake quit that session's game and hung the console.
 - Give every console helper an explicit host. Don't give it a default IP.
 - For `green`, see the `vita3k-debug` skill.

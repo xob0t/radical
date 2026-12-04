@@ -1,7 +1,7 @@
 // radical.exe: runs a Unity IL2CPP game's own GameAssembly.dll without Unity's player.
 //
 //   radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]
-//           [--schemas <dir>] [--hand-scene] [--probe <names>]
+//           [--schemas <dir>] [--probe <names>]
 //           [--game-assembly <dll> [--il2cpp-data <dir>]] [--plugins <dir>]
 //           [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]] [--cg-programs <manifest>]
 //           [-- ...]
@@ -43,15 +43,14 @@
 // Relative paths in --game, --work, --schemas, --dump-icalls, --game-assembly, --il2cpp-data, --plugins, --texture-pack,
 // --cg-programs (and RADICAL_CG_PROGRAMS),
 // RADICAL_ICALL_TRACE, RADICAL_INPUT_SCRIPT,
-// RADICAL_RENDER_PROBE_DIR, RADICAL_AUDIO=wav:<path> and RADICAL_TEST_CALLS are resolved against the directory
-// radical was launched from, before it changes directory.
+// RADICAL_RENDER_PROBE_DIR, RADICAL_AUDIO=wav:<path>, RADICAL_TEST_CALLS and RADICAL_TEST_CALLS_ALLOW=@<path> are
+// resolved against the directory radical was launched from, before it changes directory.
 //
 // Runs with the working directory set to <work>/run (default work/ next to build/), writes
 // radical.log and icall-report.txt there, and points Application.persistentDataPath at
 // <work>/sandbox/<company>/<product> (Unity's rule, inside the sandbox). The game data is read
 // with the type-tree schemas in --schemas (default <work>/typetrees, made by
-// tools/typetrees/gen_schema.py). --hand-scene builds level0 by hand instead of loading it, for
-// comparison; --probe runs test probes (runtime/player/probe.cpp) instead of the game.
+// tools/typetrees/gen_schema.py). --probe runs test probes (runtime/player/probe.cpp) instead of the game.
 //
 // --frames N stops after N frames; without it (or with 0) the game runs until it quits or its
 // window is closed. Exit codes: 0 the run ended normally; 1 a runtime error (no game data or
@@ -550,7 +549,7 @@ bool absolutize_env(const wchar_t* name, const wchar_t* prefix = L"") {
 void usage() {
     std::fprintf(stderr,
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
-                 "               [--schemas <dir>] [--hand-scene] [--probe all|scene,find,resources,audio,settings,prefs,fields,input,testcalls]\n"
+                 "               [--schemas <dir>] [--probe all|scene,find,resources,audio,settings,prefs,fields,input,testcalls]\n"
                  "               [--game-assembly <dll> [--il2cpp-data <dir>]] [--plugins <dir>]\n"
                  "               [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]]\n"
                  "               [--cg-programs <manifest>]\n"
@@ -569,7 +568,7 @@ int wmain(int argc, wchar_t** argv) {
     uint32_t steam_appid = 0;
     int64_t pack_budget_mib = -1;  // -1: none given (no cap)
     int frames = 0;  // no limit
-    bool ignore_quit = false, hand_scene = false;
+    bool ignore_quit = false;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
         if (a == L"--game" && i + 1 < argc) game_dir = argv[++i];
@@ -578,7 +577,6 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--work" && i + 1 < argc) work_dir = argv[++i];
         else if (a == L"--ignore-quit") ignore_quit = true;
         else if (a == L"--schemas" && i + 1 < argc) schema_dir = argv[++i];
-        else if (a == L"--hand-scene") hand_scene = true;
         else if (a == L"--probe" && i + 1 < argc) probe = argv[++i];
         else if (a == L"--game-assembly" && i + 1 < argc) game_assembly = argv[++i];
         else if (a == L"--il2cpp-data" && i + 1 < argc) il2cpp_data_dir = argv[++i];
@@ -678,6 +676,7 @@ int wmain(int argc, wchar_t** argv) {
     const std::wstring sandbox_dir = work_dir + L"\\sandbox";
     if (!absolutize_env(L"RADICAL_INPUT_SCRIPT") || !absolutize_env(L"RADICAL_RENDER_PROBE_DIR") ||
         !absolutize_env(L"RADICAL_AUDIO", L"wav:") || !absolutize_env(L"RADICAL_TEST_CALLS") ||
+        !absolutize_env(L"RADICAL_TEST_CALLS_ALLOW", L"@") ||
         !absolutize_env(L"RADICAL_ICALL_TRACE"))
         return 2;
     CreateDirectoryW(work_dir.c_str(), nullptr);
@@ -794,7 +793,7 @@ int wmain(int argc, wchar_t** argv) {
     if (bench) {
         RLOG("host", "bench mode (%s): skipping game data open", bench);
     } else if (!assets::open(forward_slashes(narrow(data_dir)), forward_slashes(narrow(schema_dir)))) {
-        RERROR("host", "game data not readable: running without it (the hand-built level0)");
+        RERROR("host", "game data not readable: the player will stop before the first scene");
     }
     const assets::Settings& settings = assets::settings();
 
@@ -881,7 +880,6 @@ int wmain(int argc, wchar_t** argv) {
         player::Options options;
         options.frames = frames;
         options.ignore_quit = ignore_quit;
-        options.hand_built_scene = hand_scene;
         options.probe = narrow(probe);
         options.game_dir = narrow(game_dir);
         options.data_dir = data_u8;

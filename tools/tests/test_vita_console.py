@@ -3,8 +3,8 @@
     python -I -m unittest discover -s tools/tests
 
 - The host is bound to its lock: only 192.168.1.139 is driven, 192.168.1.151 and any other address are refused before
-  a connection, and the lock receipt (RUB_LOCKS, VITA_DEVICE_LOCK, RUB_DEVICE_LOCK_PID, the lock file's pid line, a
-  live lock.py) must be this host's own.
+  a connection, and the lock receipt (RADICAL_LOCKS, VITA_DEVICE_LOCK, RADICAL_DEVICE_LOCK_PID, the lock file's pid line, a
+  live lock.py) must be this host's own. A vita-port-kit port's receipt (RUB_*) passes the same checks.
 - Publishing by two renames is journalled: a rename whose reply is lost, or a publish cut off between the renames, is
   finished or undone from what is on the console, by the publish itself or by the next reconcile.
 - Run markers and running apps block publishing until a quit is confirmed; pruning removes only the versions this
@@ -28,7 +28,6 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 TOOLS = Path(__file__).resolve().parents[1] / "vita-console"
-IL2CPP_TOOLS = Path(__file__).resolve().parents[1] / "vita-il2cpp"
 sys.path.insert(0, str(TOOLS))
 _spec = importlib.util.spec_from_file_location("device", TOOLS / "device.py")
 device = importlib.util.module_from_spec(_spec)
@@ -37,9 +36,6 @@ _spec.loader.exec_module(device)
 _spec = importlib.util.spec_from_file_location("radical_console_run", TOOLS / "run.py")
 run = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(run)
-_spec = importlib.util.spec_from_file_location("radical_il2cpp_console", IL2CPP_TOOLS / "console.py")
-il2cpp_console = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(il2cpp_console)
 
 HOST = "192.168.1.139"
 RECORD = ".radical-stage"
@@ -156,7 +152,8 @@ class HostAndLock(unittest.TestCase):
         self.addCleanup(p.stop)
         self.lock = self.home / "vita-device.lock"
         self.lock.write_text("radical: test 12:00\npid 4242 777\n", encoding="utf-8")
-        self.env = {"RUB_LOCKS": "vita-device", "RUB_DEVICE_LOCK_PID": "4242 777", "VITA_DEVICE_LOCK": str(self.lock)}
+        self.env = {"RADICAL_LOCKS": "vita-device", "RADICAL_DEVICE_LOCK_PID": "4242 777",
+                    "VITA_DEVICE_LOCK": str(self.lock)}
         self.alive = lambda pid: 777 if pid == 4242 else None
 
     def test_only_139(self):
@@ -178,6 +175,15 @@ class HostAndLock(unittest.TestCase):
         env = dict(self.env)
         del env["VITA_DEVICE_LOCK"]  # lock.py's default file is .139's
         self.assertEqual(device.require_lock(HOST, env, self.alive), self.lock)
+        # A vita-port-kit port's lock.py (rubinite-vita's RUB_ prefix) writes the same file and passes the same checks.
+        kit = {"RUB_LOCKS": "vita-device", "RUB_DEVICE_LOCK_PID": "4242 777", "VITA_DEVICE_LOCK": str(self.lock)}
+        self.assertEqual(device.require_lock(HOST, kit, self.alive), self.lock)
+        with self.assertRaises(device.Failed):
+            device.require_lock(HOST, dict(kit, RUB_DEVICE_LOCK_PID="4243 777"), self.alive)
+
+    def test_lock_tool_is_radicals_own(self):
+        self.assertEqual(device.LOCK_TOOL, TOOLS / "lock.py")
+        self.assertTrue(device.LOCK_TOOL.is_file())
 
     def test_close_after_a_timed_out_connection(self):
         """close() on a connection whose QUIT times out ends quietly, so the error that ended the step is the one shown
@@ -198,10 +204,10 @@ class HostAndLock(unittest.TestCase):
         other = self.home / "vita-device-151.lock"
         other.write_text("mrb: run 12:00\npid 4242 777\n", encoding="utf-8")
         cases = {
-            "no lock run": dict(self.env, RUB_LOCKS="vita-build"),
+            "no lock run": dict(self.env, RADICAL_LOCKS="vita3k-44"),
             ".151's lock": dict(self.env, VITA_DEVICE_LOCK=str(other)),
-            "no receipt": {k: v for k, v in self.env.items() if k != "RUB_DEVICE_LOCK_PID"},
-            "another run's": dict(self.env, RUB_DEVICE_LOCK_PID="4243 777"),
+            "no receipt": {k: v for k, v in self.env.items() if k != "RADICAL_DEVICE_LOCK_PID"},
+            "another run's": dict(self.env, RADICAL_DEVICE_LOCK_PID="4243 777"),
         }
         for what, env in cases.items():
             with self.subTest(what), self.assertRaises(device.Failed):
@@ -343,54 +349,6 @@ class HostAndLock(unittest.TestCase):
             out = c.agent(["df ux0:"], seconds=60, progress=lambda b: None)
         self.assertEqual(out[0], f"id {token}")
         self.assertEqual(seen, [f"{device.AGENT_DIR}/result.txt"])
-
-
-class Il2cppConsoleCli(unittest.TestCase):
-    """tools/vita-il2cpp/console.py is a thin CLI over device.Console: explicit --host, allowlist, live lock."""
-
-    def setUp(self):
-        self.home = Path(tempfile.mkdtemp(prefix="radical-cli-lock-"))
-        p = mock.patch.object(device, "lock_home", lambda: self.home)
-        p.start()
-        self.addCleanup(p.stop)
-        self.lock = self.home / "vita-device.lock"
-        self.lock.write_text("radical: test 12:00\npid 4242 777\n", encoding="utf-8")
-        self.env = {"RUB_LOCKS": "vita-device", "RUB_DEVICE_LOCK_PID": "4242 777", "VITA_DEVICE_LOCK": str(self.lock)}
-        self.alive = lambda pid: 777 if pid == 4242 else None
-
-    def test_requires_explicit_host_and_enforces_safety(self):
-        def no(*a, **k):
-            raise AssertionError("connected")
-        with mock.patch.object(socket, "create_connection", no), mock.patch.object(ftplib.FTP, "connect", no), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as e:
-                il2cpp_console.main(["cmd", "perf"], env=dict(self.env, RADICAL_VITA_HOST=HOST), alive=self.alive)
-            self.assertNotEqual(e.exception.code, 0)
-            for host in ("192.168.1.151", "10.0.0.5"):
-                self.assertEqual(il2cpp_console.main(["--host", host, "cmd", "perf"], env=self.env, alive=self.alive), 1)
-            bad_env = dict(self.env, RUB_LOCKS="vita-device")
-            del bad_env["RUB_DEVICE_LOCK_PID"]
-            self.assertEqual(il2cpp_console.main(["--host", HOST, "cmd", "perf"], env=bad_env, alive=self.alive), 1)
-            self.assertEqual(il2cpp_console.main(["--host", HOST, "check"], env=self.env, alive=self.alive), 0)
-
-    def test_ls_and_wait_delegate_to_console(self):
-        out_file = self.home / "log.txt"
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            with mock.patch.object(device.Console, "listing", return_value=None):
-                self.assertEqual(il2cpp_console.main(["--host", HOST, "ls", "ux0:radical-data"],
-                                                     env=self.env, alive=self.alive), 1)
-            with mock.patch.object(device.Console, "listing", return_value=[("vmprobe", True, 0)]):
-                self.assertEqual(il2cpp_console.main(["--host", HOST, "ls", "ux0:radical-data"],
-                                                     env=self.env, alive=self.alive), 0)
-            with mock.patch.object(device.Console, "wait_file", return_value=b"hello\nDONE\n"):
-                self.assertEqual(il2cpp_console.main(["--host", HOST, "wait", "ux0:data/x.txt", str(out_file), "DONE", "5"],
-                                                     env=self.env, alive=self.alive), 0)
-                self.assertEqual(out_file.read_bytes(), b"hello\nDONE\n")
-            with mock.patch.object(device.Console, "wait_file", return_value=None), \
-                    mock.patch.object(device.Console, "get_or_none", return_value=b"partial\n"):
-                self.assertEqual(il2cpp_console.main(["--host", HOST, "wait", "ux0:data/x.txt", str(out_file), "DONE", "5"],
-                                                     env=self.env, alive=self.alive), 2)
-                self.assertEqual(out_file.read_bytes(), b"partial\n")
 
 
 class Publish(Quick):
