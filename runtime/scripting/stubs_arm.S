@@ -68,7 +68,7 @@ radical_arm_counting_entry:
     .size radical_arm_counting_entry, . - radical_arm_counting_entry
 
 @ RADICAL_ARM_THUNKS thunks of each kind (stubs_arm.cpp checks the count against this).
-    .set RADICAL_ARM_THUNKS, 8192
+    .set RADICAL_ARM_THUNKS, 16384
 
     .p2align 3
     .globl radical_arm_stub_thunks

@@ -2,7 +2,9 @@
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "assets/assets.h"
@@ -159,6 +161,31 @@ Il2CppClass* list_element(Il2CppClass* list) {
 
 TypeInfo classify(const Il2CppType* type, bool as_element);
 
+// A field type with no class metadata in this build (an AOT backend left it out). Unity may write
+// anything from zero bytes to a nested struct for it, so reading on would desync every later field:
+// stop instead. CoreLib/BCL types are the exception, since Unity serializes none of them beyond the
+// primitives, string and List<T> handled before this.
+TypeInfo unresolved_type(Il2CppClass* k, TypeInfo ti) {
+    Il2CppClass* outer = k;
+    while (Il2CppClass* decl = il2cpp::il2cpp_class_get_declaring_type(outer)) outer = decl;
+    const char* ns = il2cpp::il2cpp_class_get_namespace(outer);
+    if (ns && (std::strcmp(ns, "System") == 0 || std::strncmp(ns, "System.", 7) == 0 ||
+               std::strcmp(ns, "Microsoft") == 0 || std::strncmp(ns, "Microsoft.", 10) == 0 ||
+               std::strncmp(ns, "Internal", 8) == 0 || std::strncmp(ns, "Dn2Cpp", 6) == 0))
+        return ti;
+    std::string name = managed::class_full_name(k);
+    ti.kind = Kind::Unsupported;
+    ti.why = name + " (no class metadata in this build: its serialized size is unknown)";
+    static std::mutex mu;
+    static std::unordered_set<std::string> logged;
+    std::lock_guard<std::mutex> lk(mu);
+    if (logged.insert(name).second)
+        RERROR("fields", "serialized field type %s has no class metadata in this build; objects with such a field "
+                         "stop reading there",
+               name.c_str());
+    return ti;
+}
+
 TypeInfo classify_class(Il2CppClass* k, bool as_element) {
     TypeInfo ti;
     ti.klass = k;
@@ -209,6 +236,7 @@ TypeInfo classify_class(Il2CppClass* k, bool as_element) {
         ti.elem = e;
         return ti;
     }
+    if (!il2cpp::il2cpp_class_get_image(k)) return unresolved_type(k, ti);
     if (!valuetype && managed::is_subclass(k, managed::classes.object)) {
         ti.kind = Kind::ObjectRef;
         return ti;

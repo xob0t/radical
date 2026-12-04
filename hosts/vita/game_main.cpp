@@ -84,6 +84,7 @@
 #include "core/profile.h"
 #include "core/trophy.h"
 #include "gfx/gxm/gxm.h"
+#include "player/bench.h"
 #include "player/player.h"
 #include "player/report.h"
 #include "player/stats.h"
@@ -888,7 +889,8 @@ int run_game() {
     profile::set_main_thread();
     set_clocks();
     log_memory("start");
-    if (g_config.data.empty()) {
+    const char* bench = player::bench_entry();
+    if (!bench && g_config.data.empty()) {
         RERROR("host", "app0:radical-game.txt names no data folder");
         return 1;
     }
@@ -919,16 +921,20 @@ int run_game() {
 
     // The game data: settings now, scenes and assets once managed code is up.
     double t0 = platform::now();
-    bool opened;
-    {
-        profile::Scope timed(profile::counter("host: asset database open"));
-        opened = assets::open(g_config.data, g_config.schemas);
+    if (bench) {
+        RLOG("host", "bench mode (%s): skipping game data and texture pack", bench);
+    } else {
+        bool opened;
+        {
+            profile::Scope timed(profile::counter("host: asset database open"));
+            opened = assets::open(g_config.data, g_config.schemas);
+        }
+        if (!opened) {
+            RERROR("host", "game data not readable at %s (stage it with the game port's tool)", g_config.data.c_str());
+            return 1;
+        }
+        RLOG("host", "asset database open in %.0f ms", (platform::now() - t0) * 1000);
     }
-    if (!opened) {
-        RERROR("host", "game data not readable at %s (stage it with the game port's tool)", g_config.data.c_str());
-        return 1;
-    }
-    RLOG("host", "asset database open in %.0f ms", (platform::now() - t0) * 1000);
     const assets::Settings& settings = assets::settings();
 
     if (!il2cpp::load(radical_il2cpp_static_resolve, nullptr)) return 1;
@@ -999,21 +1005,23 @@ int run_game() {
     player::state.screen_width = 960;
     player::state.screen_height = 544;
 
-    // The texture pack, before the first scene loads.
-    bool pack_ok;
-    {
-        profile::Scope timed(profile::counter("host: texture pack open"));
-        pack_ok = open_texture_pack();
-    }
-    if (!pack_ok) return 1;
-    log_memory("texture pack");
-    add_heap_columns();
+    if (!bench) {
+        // The texture pack, before the first scene loads.
+        bool pack_ok;
+        {
+            profile::Scope timed(profile::counter("host: texture pack open"));
+            pack_ok = open_texture_pack();
+        }
+        if (!pack_ok) return 1;
+        log_memory("texture pack");
+        add_heap_columns();
 
-    // Native PS Vita trophies (SceNpTrophy + SceNpTrophySetupDialog): needs GXM and CommonDialog up first.
-    if (gfx::device()) {
-        std::string comm_id = g_config.trophy_comm_id;
-        if (comm_id.empty() && g_config.title_id.size() == 9) comm_id = g_config.title_id + "_00";
-        if (!comm_id.empty()) trophy::init(comm_id.c_str());
+        // Native PS Vita trophies (SceNpTrophy + SceNpTrophySetupDialog): needs GXM and CommonDialog up first.
+        if (gfx::device()) {
+            std::string comm_id = g_config.trophy_comm_id;
+            if (comm_id.empty() && g_config.title_id.size() == 9) comm_id = g_config.title_id + "_00";
+            if (!comm_id.empty()) trophy::init(comm_id.c_str());
+        }
     }
 
     {
@@ -1022,14 +1030,19 @@ int run_game() {
     }
     log_memory("engine init");
 
-    player::Options options;
-    options.frames = g_config.frames;
-    options.game_dir = "app0:";
-    options.data_dir = g_config.data;
-    options.work_dir = g_out;
-    options.sandbox_dir = persistent;
-    options.report_path = g_report_path;
-    int rc = player::run(options);
+    int rc = 0;
+    if (bench) {
+        rc = player::run_bench(bench, g_report_path);
+    } else {
+        player::Options options;
+        options.frames = g_config.frames;
+        options.game_dir = "app0:";
+        options.data_dir = g_config.data;
+        options.work_dir = g_out;
+        options.sandbox_dir = persistent;
+        options.report_path = g_report_path;
+        rc = player::run(options);
+    }
     trophy::shutdown();
     log_memory("end");
     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();

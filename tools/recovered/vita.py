@@ -66,8 +66,9 @@ DN2CPP_PACKAGE_PARTS = ("cpp", "radical-game.txt")
 # Optional package parts: the game's Cg programs (cg/cg-programs.txt and its files; docs/vita-shaders.md), sent and
 # packed into the VPK as app0:cg/ when the package stage wrote them.
 # Only what CMake configures and compiles for a Vita game VPK (CMakeLists.txt -> hosts/vita/game.cmake ->
-# il2cpp-vita/il2cpp.cmake + runtime/*), so editing docs/, tools/, tests/ or hosts/pc/ does not invalidate the build.
-SOURCE_PATHS = ("CMakeLists.txt", "runtime", "hosts/vita", "il2cpp-vita")
+# il2cpp-vita/il2cpp.cmake + runtime/*, and the relocation packer the eboot goes through, hosts/vita/relpack.cmake), so
+# editing docs/, the rest of tools/, tests/ or hosts/pc/ does not invalidate the build.
+SOURCE_PATHS = ("CMakeLists.txt", "runtime", "hosts/vita", "il2cpp-vita", "tools/vita/relpack/relpack.py")
 PROVENANCE = "provenance.json"  # build.py's record of the package stage
 # Versioned marker written only after verifying the unpacked remote tree's content_digest. Older bare .sha256 markers
 # written before remote verification and unique temp dirs are ignored.

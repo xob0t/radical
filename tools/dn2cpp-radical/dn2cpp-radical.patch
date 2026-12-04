@@ -163,13 +163,38 @@ index 60f8c66..a5fb1cb 100644
  }
  
 diff --git a/runtime/core/intrinsics/dn2cpp_system_io.cpp b/runtime/core/intrinsics/dn2cpp_system_io.cpp
-index 1680e56..1a6ceda 100644
+index 1680e56..36c20cb 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_io.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_io.cpp
-@@ -108,6 +108,26 @@ static inline bool dn2cpp_is_drive_letter(char16_t c)
+@@ -80,7 +80,22 @@ constexpr size_t kDn2cppMaxPathBytes = 4096;
+ // directory-enumeration PAL, which both use '\'); on POSIX only '/' is a
+ // separator, unchanged. This is the natural completion of the Windows path
+ // PAL that dn2cpp_path_get_full_path (GetFullPathNameW, below) already began.
+-#if defined(_WIN32)
++//
++// The policy follows the CoreLib that was transpiled, not the C++ target. The PS
++// Vita runs a transpile of the Windows CoreLib (emitted on a Windows host), whose
++// own Path members, Path.DirectorySeparatorChar ('\') and directory enumeration
++// compose paths with '\'. Splitting only on '/' there made
++// Path.GetFileName("saves\\slot0.sav") return the whole string. So the Vita takes
++// the Windows policy too, with its device root ("ux0:", "app0:/") in the place of
++// a drive. Linux, macOS and wasm keep the POSIX policy: they run the Unix CoreLib,
++// where '\' is an ordinary file-name character.
++#if defined(_WIN32) || defined(__vita__)
++#define DN2CPP_WINDOWS_PATH_SYNTAX 1
++#else
++#define DN2CPP_WINDOWS_PATH_SYNTAX 0
++#endif
++
++#if DN2CPP_WINDOWS_PATH_SYNTAX
+ static constexpr char16_t kDn2CppDirSep = u'\\';
+ static inline bool dn2cpp_is_dir_sep(char16_t c) { return c == u'/' || c == u'\\'; }
+ static inline bool dn2cpp_is_dir_sep(char c) { return c == '/' || c == '\\'; }
+@@ -108,21 +123,66 @@ static inline bool dn2cpp_is_drive_letter(char16_t c)
  }
  #endif
  
+-int32_t dn2cpp_path_is_rooted(Dn2CppString* p)
 +#if defined(__vita__)
 +// PS Vita device paths ("ux0:data/...", "app0:/...", "ur0:...", "uma0:..."):
 +// returns the length of "<device>:" (plus an optional following slash), or 0 if none.
@@ -190,29 +215,96 @@ index 1680e56..1a6ceda 100644
 +}
 +#endif
 +
- int32_t dn2cpp_path_is_rooted(Dn2CppString* p)
++// The root span the lexical ops never split, a simplified
++// PathInternal.GetRootLength (no UNC or "\\?\" forms): a leading separator, a
++// Windows drive qualifier, or a Vita device. A drive qualifier extends the root
++// past the leading-separator case: "C:\" is root-only, "C:\foo"'s root is "C:\",
++// and the drive-relative "C:foo" (no separator after the colon) roots at "C:".
++// A Vita device roots the same way ("ux0:/", "ux0:").
++static int32_t dn2cpp_path_root_len(const Dn2CppString* p)
  {
-     if (p == nullptr || p->length == 0) return 0;
-@@ -115,6 +135,8 @@ int32_t dn2cpp_path_is_rooted(Dn2CppString* p)
+-    if (p == nullptr || p->length == 0) return 0;
++    if (p->length == 0) return 0;
+     if (dn2cpp_is_dir_sep(p->chars[0])) return 1;
  #if defined(_WIN32)
-     // A drive qualifier ("C:") also roots a Windows path (PathInternal.IsPathRooted).
-     if (p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':') return 1;
+-    // A drive qualifier ("C:") also roots a Windows path (PathInternal.IsPathRooted).
+-    if (p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':') return 1;
++    if (p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':')
++        return (p->length > 2 && dn2cpp_is_dir_sep(p->chars[2])) ? 3 : 2;
 +#elif defined(__vita__)
-+    if (dn2cpp_vita_device_prefix_len(p->chars, p->length) > 0) return 1;
++    return dn2cpp_vita_device_prefix_len(p->chars, p->length);
  #endif
      return 0;
  }
-@@ -140,6 +162,9 @@ Dn2CppString* dn2cpp_path_get_directory_name(Dn2CppString* p)
-     // the drive-relative "C:foo" (no separator after the colon) roots at "C:".
-     if (rootLen == 0 && p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':')
-         rootLen = (p->length > 2 && dn2cpp_is_dir_sep(p->chars[2])) ? 3 : 2;
-+#elif defined(__vita__)
-+    if (rootLen == 0)
-+        rootLen = dn2cpp_vita_device_prefix_len(p->chars, p->length);
- #endif
+ 
++// PathInternal.IsPathRooted: a leading separator, or a drive qualifier ("C:") on
++// Windows / a device ("ux0:") on the Vita.
++int32_t dn2cpp_path_is_rooted(Dn2CppString* p)
++{
++    if (p == nullptr) return 0;
++    return dn2cpp_path_root_len(p) > 0 ? 1 : 0;
++}
++
++// The file name starts after the last separator and never inside the root, as in
++// .NET's GetFileName: "C:foo" gives "foo" (and "ux0:foo" gives "foo" on the Vita).
++static int32_t dn2cpp_path_filename_start(const Dn2CppString* p)
++{
++    int32_t start = dn2cpp_path_last_sep(p) + 1; // 0 when no separator
++    int32_t root = dn2cpp_path_root_len(p);
++    return start > root ? start : root;
++}
++
+ Dn2CppString* dn2cpp_path_get_filename(Dn2CppString* p)
+ {
+     if (p == nullptr) return nullptr;
+-    int32_t start = dn2cpp_path_last_sep(p) + 1; // 0 when no separator
++    int32_t start = dn2cpp_path_filename_start(p);
+     return dn2cpp_string_from_chars(p->chars + start, p->length - start);
+ }
+ 
+@@ -131,27 +191,21 @@ Dn2CppString* dn2cpp_path_get_directory_name(Dn2CppString* p)
+     // Mirrors .NET GetDirectoryNameOffset: null for null/empty/root, else the
+     // span up to (excluding) the last separator, trailing separators trimmed.
+     if (p == nullptr || p->length == 0) return nullptr;
+-    int32_t rootLen = dn2cpp_is_dir_sep(p->chars[0]) ? 1 : 0;
+-#if defined(_WIN32)
+-    // A drive qualifier ("C:", "C:\") extends the root span past the simple
+-    // leading-separator case above (mirrors PathInternal.GetRootLength's
+-    // drive-rooted branch, same letter+':' check as dn2cpp_path_is_rooted):
+-    // "C:\" is root-only (-> null), "C:\foo"'s root is "C:\" (-> "C:\"), and
+-    // the drive-relative "C:foo" (no separator after the colon) roots at "C:".
+-    if (rootLen == 0 && p->length >= 2 && dn2cpp_is_drive_letter(p->chars[0]) && p->chars[1] == u':')
+-        rootLen = (p->length > 2 && dn2cpp_is_dir_sep(p->chars[2])) ? 3 : 2;
+-#endif
++    // A root-only path ("/", "C:\", "ux0:") has no directory name: null.
++    int32_t rootLen = dn2cpp_path_root_len(p);
      int32_t end = p->length;
      if (end <= rootLen) return nullptr;
-@@ -406,6 +431,52 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
+     while (end > rootLen && !dn2cpp_is_dir_sep(p->chars[end - 1])) end--;
+     while (end > rootLen && dn2cpp_is_dir_sep(p->chars[end - 1])) end--;
+-#if defined(_WIN32)
++#if DN2CPP_WINDOWS_PATH_SYNTAX
+     // Real .NET's GetDirectoryName runs the trimmed span through
+     // PathInternal.NormalizeDirectorySeparators before returning it, which
+     // substitutes the alternate separator ('/') for the primary one ('\') —
+     // verified against the real-.NET oracle (Path.GetDirectoryName("/a/b/c.txt")
+     // returns "\a\b", not "/a/b", in the console-io gate). POSIX has only one
+     // separator, so this is a no-op there and the plain slice below is exact.
++    // The Vita normalizes too, as its Windows CoreLib does; its OS layer
++    // (GetFullPath below, the Win32 P/Invoke shim) turns '\' back into '/'.
+     std::vector<char16_t> buf(p->chars, p->chars + end);
+     for (char16_t& c : buf)
+         if (c == u'/') c = kDn2CppDirSep;
+@@ -180,7 +234,7 @@ Dn2CppString* dn2cpp_path_get_extension(Dn2CppString* p)
+ Dn2CppString* dn2cpp_path_get_filename_without_extension(Dn2CppString* p)
+ {
+     if (p == nullptr) return nullptr;
+-    int32_t start = dn2cpp_path_last_sep(p) + 1;
++    int32_t start = dn2cpp_path_filename_start(p);
+     int32_t end = p->length;
+     for (int32_t i = p->length - 1; i >= start; i--)
+         if (p->chars[i] == u'.') { end = i; break; }
+@@ -406,6 +460,52 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
      dn2cpp_path_check_resolvable(p);
      // Lexical normalization preserves managed code units; only the OS cwd is decoded.
      std::u16string combined;
@@ -265,7 +357,7 @@ index 1680e56..1a6ceda 100644
      if (p->chars[0] == u'/')
      {
          combined.assign(p->chars, p->length);
-@@ -440,6 +511,7 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
+@@ -440,6 +540,7 @@ Dn2CppString* dn2cpp_path_get_full_path(Dn2CppString* p)
      }
      if (endsSep && !stack.empty()) out += u'/';
      return dn2cpp_string_from_chars(out.data(), dn2cpp_string_checked_length(static_cast<int64_t>(out.size())));

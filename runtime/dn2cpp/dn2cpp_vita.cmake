@@ -50,10 +50,11 @@ set(RADICAL_DN2CPP_INCLUDES
 )
 
 separate_arguments(_DN_OPT_LIST UNIX_COMMAND "${RADICAL_DN2CPP_OPT}")
-set(RADICAL_DN2CPP_FLAGS
-  ${_DN_OPT_LIST} -g -ffunction-sections -fdata-sections
+set(RADICAL_DN2CPP_COMMON_FLAGS
+  ${_DN_OPT_LIST} -ffunction-sections -fdata-sections
   -fno-strict-aliasing -fno-strict-overflow -fwrapv -ffp-contract=off -fexceptions
 )
+set(RADICAL_DN2CPP_FLAGS ${RADICAL_DN2CPP_COMMON_FLAGS} -g)
 
 # ---- Upstream MIT bdwgc 8.2.8 + Radical's PS Vita stop-the-world & memblock arena ----
 add_library(dn2cpp_vita_gc STATIC "${_RAD_DN}/dn2cpp_vita_gc.c")
@@ -93,7 +94,10 @@ function(radical_dn2cpp_generated target dir)
   add_library(${target} STATIC ${_gen_srcs})
   target_include_directories(${target} PRIVATE ${RADICAL_DN2CPP_INCLUDES} "${dir}")
   target_compile_definitions(${target} PRIVATE ${RADICAL_DN2CPP_DEFINES})
-  target_compile_options(${target} PRIVATE ${RADICAL_DN2CPP_FLAGS}
+  # Generated C++ is compiled without DWARF (-g0): on full-sized games (500+ TUs / 60k+ types),
+  # full DWARF inflates the ELF past 2 GiB and overflows vita-elf-create's ELF32 gelf_update_ehdr.
+  # Function symbols in .symtab and DWARF for the engine and dn2cpp runtime remain intact.
+  target_compile_options(${target} PRIVATE ${RADICAL_DN2CPP_COMMON_FLAGS} -g0
     -Wno-invalid-offsetof -Wno-unused-variable -Wno-unused-but-set-variable)
   set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
   if(EXISTS "${dir}/generated.h")
