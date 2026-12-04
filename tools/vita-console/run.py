@@ -6,7 +6,7 @@ tools/recovered/vita_emu.sh (a game) and tools/vita-engine/emu.sh (the engine pr
     python -I tools/vita-console/run.py --host <ip> probes --vpk <file> --out <dir> [--seconds S] [--keep-cache]
         [--texture-pack <console manifest path> --texture-pack-sha256 <hex>] [--no-install]
 
-The host is given, with no default, and must be a console Radical's tools drive (192.168.1.139), and the run must be
+The host is given, with no default, and must be a console Radical's tools drive (192.168.1.139, or 192.168.1.151 when .139 is busy), and the run must be
 inside that console's own lock (Radical's `tools/vita-console/lock.py run vita-device ...`, started with
 device.wrapper_env(host);
 tools/vita-console/device.py checks the receipt before every connection). Publishing staged data takes the same lock,
