@@ -304,6 +304,21 @@ std::vector<uint8_t> make_player_settings(bool corrupt_late_string, const char* 
 void run_unit_tests() {
     const std::vector<uint8_t> schema_bytes = build_schema();
 
+    // 0. Several schema folders (a port's own, then the shared one): each version is looked up exactly in every
+    // folder before any fallback, so a port folder holding only another version can't hide the shared exact one.
+    {
+        MapFileSystem fs;
+        fs.add("port/6000.0.51f1.bin", schema_bytes);
+        fs.add("shared/6000.3.23f1.bin", schema_bytes);
+        SchemaSet set(fs, "port;shared");
+        expect(set.get("6000.0.51f1") && set.exact("6000.0.51f1"), "schema folders: the port's exact version");
+        expect(set.get("6000.3.23f1") && set.exact("6000.3.23f1"),
+               "schema folders: the shared exact version after the port's other version loaded");
+        expect(set.get("2019.4.0f1") && !set.exact("2019.4.0f1"), "schema folders: a missing version falls back");
+        SchemaSet one(fs, "shared");
+        expect(one.get("6000.3.23f1") && one.exact("6000.3.23f1"), "schema folders: a single folder as before");
+    }
+
     // 1. Full PlayerSettings + TagManager m_SortingLayers.
     {
         MapFileSystem fs;

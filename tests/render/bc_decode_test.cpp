@@ -68,6 +68,30 @@ int main() {
         const bool ok = render::bc::decode(gfx::Format::BC7, 7, 7, blocks.data(), blocks.size(), out);
         check(ok && out.size() == 7 * 7 * 4 && all_texels(out, 255, 1, 1, 255), "BC7 mode 6, 7x7");
     }
+    // Downscaled on decode: a 16x8 BC1 image, left half red and right half blue (blocks 0-1 red, 2-3 blue in each
+    // block row), halved and quartered. Each output texel averages only its own colour, so the halves stay apart.
+    {
+        const uint8_t red[8] = {0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0}, blue[8] = {0x1F, 0x00, 0x1F, 0x00, 0, 0, 0, 0};
+        std::vector<uint8_t> blocks;
+        for (int by = 0; by < 2; by++)
+            for (int bx = 0; bx < 4; bx++) blocks.insert(blocks.end(), bx < 2 ? red : blue, (bx < 2 ? red : blue) + 8);
+        auto halves = [&](int w, int h) {
+            if (out.size() != size_t(w) * h * 4) return false;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    const uint8_t* p = &out[(size_t(y) * w + x) * 4];
+                    const bool left = x < w / 2;
+                    if (p[0] != (left ? 255 : 0) || p[1] != 0 || p[2] != (left ? 0 : 255) || p[3] != 255) return false;
+                }
+            return true;
+        };
+        bool ok = render::bc::decode(gfx::Format::BC1, 16, 8, blocks.data(), blocks.size(), out, 1);
+        check(ok && halves(8, 4), "BC1 16x8 downscaled by 2: 8x4, halves kept");
+        ok = render::bc::decode(gfx::Format::BC1, 16, 8, blocks.data(), blocks.size(), out, 2);
+        check(ok && halves(4, 2), "BC1 16x8 downscaled by 4: 4x2, halves kept");
+        ok = render::bc::decode(gfx::Format::BC1, 16, 8, blocks.data(), blocks.size(), out, 5);
+        check(ok && out.size() == 4 && out[0] == 128 && out[2] == 128, "BC1 16x8 downscaled past 1: 1x1, the average");
+    }
     const std::vector<uint8_t> texels(64, 0);
     check(!render::bc::decode(gfx::Format::RGBA8, 4, 4, texels.data(), texels.size(), out), "RGBA8 isn't a block format");
     std::printf("%d failed\n", g_fail);

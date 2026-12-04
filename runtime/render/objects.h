@@ -46,6 +46,9 @@ public:
     std::vector<uint8_t> pixels;
     gfx::Format pixel_format = gfx::Format::RGBA8;
     bool pixels_have_mips = false;  // loaded data: every mip; run-time pixels: mip 0 only
+    // The mip `pixels` start at: 0, or for a non-readable texture over the device's size limit, the first mip that
+    // fits, decoded to RGBA8 on the CPU (gpu()).
+    int pixels_level = 0;
     bool dirty = true;
     // The frame (player::state.frame_count) in which the device texture last couldn't be made: it is
     // tried again from the next frame, not at every use of this one.

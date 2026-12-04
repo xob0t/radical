@@ -609,10 +609,10 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
                  program ? (kw.empty() ? "for any keywords" : kw.c_str()) : "none");
         }
     }
-    if (!program && !vs.reported_no_cg) {
+    if (!program && vs.reported_no_cg.insert(&ps).second) {
         // What a game draws that no Cg program covers: on the Vita these draws are dropped, on PC the DXBC draws them.
-        // Logged once per vertex variant on every target, so a PC run lists what a port's cg-programs.txt still needs.
-        vs.reported_no_cg = true;
+        // Logged once per (vertex, fragment) variant pair on every target, so a PC run lists what a port's
+        // cg-programs.txt still needs, fragment-only keywords included.
         std::string kw;
         for (const std::string& k : vs.key.keywords) kw += (kw.empty() ? "" : " ") + k;
         for (const std::string& k : ps.key.keywords)

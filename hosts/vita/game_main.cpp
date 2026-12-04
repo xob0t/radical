@@ -833,14 +833,26 @@ _Unwind_Reason_Code print_frame(struct _Unwind_Context* context, void* arg) {
     return ++*n < 40 ? 0 : 5;
 }
 
-std::atomic<bool> g_in_fatal{false};
+// The same through the log's no-wait route, for the new-handler (no lock wait, no write-through wait).
+_Unwind_Reason_Code print_frame_nowait(struct _Unwind_Context* context, void* arg) {
+    int* n = static_cast<int*>(arg);
+    uint32_t pc = 0;
+    _Unwind_VRS_Get(context, 0, 15, 0, &pc);
+    RERROR_NOWAIT("native", "  #%02d 0x%08X", *n, unsigned(pc & ~1u));
+    return ++*n < 40 ? 0 : 5;
+}
 
-void fatal(const char* why) {
+std::atomic<bool> g_in_fatal{false};
+std::atomic<bool> g_new_failed{false};  // on_new_failed ran: the heap is full
+
+// `detail`, when given, is logged after the first line (once the log is in emergency mode).
+void fatal(const char* why, const char* detail = nullptr) {
     if (g_in_fatal.exchange(true)) return;
     log_enter_emergency();  // no lock another thread may hold (core/log.h)
     char phase[256];
     icalls::current_phase_copy(phase, sizeof phase);
     RERROR("native", "%s on thread 0x%08X [%s], backtrace:", why, unsigned(sceKernelGetThreadId()), phase);
+    if (detail) RERROR("native", "%s", detail);
     int n = 0;
     _Unwind_Backtrace(print_frame, &n);
     // Skip report::note_crash(), report::write() and log_close(): all take locks or allocate (or join a
@@ -850,25 +862,34 @@ void fatal(const char* why) {
 
 void on_terminate() {
     // Name what was thrown, when that is why: a C++ exception no one caught (the engine's own code; dn2cpp's managed
-    // exceptions aren't C++ ones).
-    if (std::type_info* t = abi::__cxa_current_exception_type()) RERROR("native", "uncaught C++ exception: %s", t->name());
-    fatal("std::terminate");
+    // exceptions aren't C++ ones). The mangled name only (no demangling, which allocates), logged by fatal() after it
+    // entered emergency mode, and not looked up at all after a failed operator new: that exception is the bad_alloc.
+    char detail[160] = "uncaught C++ exception: std::bad_alloc after the failed operator new above";
+    if (!g_new_failed.load()) {
+        const std::type_info* t = abi::__cxa_current_exception_type();
+        if (t) std::snprintf(detail, sizeof detail, "uncaught C++ exception: %s", t->name());
+        else detail[0] = 0;
+    }
+    fatal("std::terminate", detail[0] ? detail : nullptr);
     __real_abort();
 }
 
 // operator new found no memory: log where, with the C heap's state, while the failing call's stack is still there
 // (std::terminate's backtrace, after the throw, can't get past the unwinder). Once: the handler then goes, and the
-// failed new throws std::bad_alloc as before.
+// failed new throws std::bad_alloc as before. Nothing here allocates or waits: the lines go through the log's no-wait
+// route (stack buffers, dropped and counted if the queue is full), so a thread holding up the writer can't block it.
+// If the bad_alloc then ends the process, std::terminate's emergency drain writes them out.
 void on_new_failed() {
     std::set_new_handler(nullptr);
+    g_new_failed.store(true);
     struct mallinfo mi = mallinfo();
     char phase[256];
     icalls::current_phase_copy(phase, sizeof phase);
-    RERROR("native", "operator new failed (C heap: %u bytes in use, %u free in the arena of %u) on thread 0x%08X [%s], "
-           "backtrace:", unsigned(mi.uordblks), unsigned(mi.fordblks), unsigned(mi.arena), unsigned(sceKernelGetThreadId()),
-           phase);
+    RERROR_NOWAIT("native", "operator new failed (C heap: %u bytes in use, %u free in the arena of %u) on thread 0x%08X "
+                  "[%s], backtrace:", unsigned(mi.uordblks), unsigned(mi.fordblks), unsigned(mi.arena),
+                  unsigned(sceKernelGetThreadId()), phase);
     int n = 0;
-    _Unwind_Backtrace(print_frame, &n);
+    _Unwind_Backtrace(print_frame_nowait, &n);
 }
 
 // The world may be stopped, and a stopped thread may hold the log's lock: the emergency route takes none.
@@ -890,12 +911,13 @@ int run_game() {
     RLOG("host", "radical_vita_game %s (%s), built " __DATE__ " " __TIME__ "; process age %.0f ms",
          g_config.title_id.c_str(), g_config.title.c_str(), platform::process_age_ms());
     if (!g_config.schemas_given) {
-        // A port's own schemas beside its data win over the shared folder (see the configuration above).
+        // A port's own schemas beside its data are searched before the shared folder, version by version, and both
+        // before any fallback version (serialize::SchemaSet), so a stale port folder can't hide an exact shared one.
         std::string data = g_config.data;
         while (!data.empty() && data.back() == '/') data.pop_back();
         const size_t slash = data.find_last_of('/');
         const std::string beside = slash == std::string::npos ? std::string() : data.substr(0, slash) + "/typetrees";
-        if (!beside.empty() && dir_exists(beside)) g_config.schemas = beside;
+        if (!beside.empty() && dir_exists(beside)) g_config.schemas = beside + ";" + g_config.schemas;
     }
     RLOG("host", "data %s; schemas %s; frames %d", g_config.data.c_str(), g_config.schemas.c_str(), g_config.frames);
     for (const std::string& e : g_config.env) RLOG("host", "env %s", e.c_str());
