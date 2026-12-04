@@ -92,10 +92,10 @@ struct Stats {
     size_t reclaimed = 0;
     uint64_t outcomes[int(Outcome::Count)] = {};
     double load_seconds = 0, worst_load = 0, verify_seconds = 0, wait_seconds = 0;
-    // The main thread's reads (read_page): opening a page's own file, reading its stored bytes, their
+    // The main thread's reads (read_page): reading a page's stored bytes, their
     // SHA-256 (verify_seconds) and making the texels (LZ4 decode, RGBA 4444 expansion); the most its
     // buffers for one page held.
-    double open_seconds = 0, read_seconds = 0, decode_seconds = 0;
+    double read_seconds = 0, decode_seconds = 0;
     size_t main_buffers_peak = 0;
     uint64_t waits = 0;
     // Loading ahead: loads that read and checked the page on the main thread, and loads that
@@ -127,7 +127,7 @@ struct Stats {
 struct State {
     bool active = false;
     std::string dir, path;
-    std::unique_ptr<PackFolder> folder;  // the manifest's folder (and format 7's containers), open while the pack is
+    std::unique_ptr<PackFolder> folder;  // the manifest's folder (and its containers), open while the pack is
     std::vector<PreloadPage> reads;      // each page as read_page reads it (made at open)
     // Reads pages ahead through `folder` (declared after it, so it stops first).
     std::unique_ptr<Preloader> preloader;
@@ -427,17 +427,8 @@ Source* source_of(const Texture* t) {
     return k >= 0 && size_t(k) < g.sources.size() ? &g.sources[size_t(k)] : nullptr;
 }
 
-// What sources are identified by, with their size: XXH3-128 from format 6, SHA-256 before
-// (texture_pack_manifest.h; docs/texture-pack.md, "Identifying sources").
-const char* source_digest_name() { return g.manifest.sources_by_xxh3() ? "XXH3-128" : "SHA-256"; }
-
-void source_digest(const uint8_t* data, size_t size, uint8_t out[32]) {
-    if (g.manifest.sources_by_xxh3()) xxh3_128(data, size, out);
-    else sha256(data, size, out);
-}
-
-bool source_matches(const ManifestSource& m, const uint8_t digest[32]) {
-    return g.manifest.sources_by_xxh3() ? std::memcmp(digest, m.xxh3, 16) == 0 : std::memcmp(digest, m.sha256, 32) == 0;
+bool source_matches(const ManifestSource& m, const uint8_t digest[16]) {
+    return std::memcmp(digest, m.xxh3, 16) == 0;
 }
 
 // The arrays TextAsset.bytes handed out last (note_text_asset_bytes): where their bytes start, how
@@ -502,26 +493,16 @@ Reread reread_of(const TextAsset* text) {
 
 const uint8_t* text_bytes(const TextAsset* t) { return reinterpret_cast<const uint8_t*>(t->bytes.data()); }
 
-// Streams a TextAsset (lazy or in-memory) into the manifest's source digest (XXH3-128 from format 6, else SHA-256).
-bool stream_text_asset_digest(const TextAsset* t, uint8_t out[32]) {
+// Hashes a TextAsset (lazy or in-memory) with XXH3-128.
+bool stream_text_asset_digest(const TextAsset* t, uint8_t out[16]) {
     const size_t sz = t->byte_size();
     if (!t->is_lazy()) {
-        source_digest(text_bytes(t), sz, out);
+        xxh3_128(text_bytes(t), sz, out);
         return true;
     }
     uint8_t buf[65536];
-    if (g.manifest.sources_by_xxh3()) {
-        Xxh3_128 h;
-        if (!h.ok()) return false;
-        for (size_t off = 0; off < sz; off += sizeof buf) {
-            const size_t n = std::min(sizeof buf, sz - off);
-            if (!t->read_slice(off, buf, n)) return false;
-            h.update(buf, n);
-        }
-        h.finish(out);
-        return true;
-    }
-    Sha256 h;
+    Xxh3_128 h;
+    if (!h.ok()) return false;
     for (size_t off = 0; off < sz; off += sizeof buf) {
         const size_t n = std::min(sizeof buf, sz - off);
         if (!t->read_slice(off, buf, n)) return false;
@@ -680,25 +661,18 @@ void record_source_cache(const TextAsset* t, const uint8_t sample[16], int sourc
     save_source_cache();
 }
 
-// Whether a TextAsset holds source s's bytes, all of them. `data` (LoadImage's bytes) are s's by
-// digest, so a TextAsset equal to them is s. From format 6 its own XXH3-128 tells (one read of its
-// bytes, at memory speed); before, its bytes are compared with `data` (SHA-256 took seconds on a Vita).
-bool text_asset_is_source(const TextAsset* t, const Source& s, const uint8_t* data, size_t size) {
-    if (t->byte_size() != size || size != s.m->size) return false;
+// Whether a TextAsset has the source's encoded size and XXH3-128.
+bool text_asset_is_source(const TextAsset* t, const Source& s) {
+    if (t->byte_size() != s.m->size) return false;
     uint8_t sample[16] = {};
     const bool have_sample = t->is_lazy() && text_asset_sample_xxh3(t, sample);
     if (have_sample) {
         const int cached = lookup_source_cache(t, sample);
         if (cached >= 0 && &g.sources[size_t(cached)] == &s) return true;
     }
-    bool match = false;
-    if (!g.manifest.sources_by_xxh3()) {
-        match = text_asset_equals(t, data, size);
-    } else {
-        uint8_t digest[32];
-        if (!stream_text_asset_digest(t, digest)) return false;
-        match = std::memcmp(digest, s.m->xxh3, 16) == 0;
-    }
+    uint8_t digest[16];
+    if (!stream_text_asset_digest(t, digest)) return false;
+    const bool match = source_matches(*s.m, digest);
     if (match && have_sample) record_source_cache(t, sample, int(&s - g.sources.data()));
     return match;
 }
@@ -715,7 +689,7 @@ Reread find_text_asset(const Source& s, int k, const uint8_t* data, size_t size)
         const BytesHint& hint = g_hints[(g_next_hint + n - 1 - i) % n];
         if (hint.data != data || hint.size != size || !hint.text) continue;
         if (!text_asset_loaded(hint.text)) break;
-        if (!text_asset_is_source(hint.text, s, data, size)) {
+        if (!text_asset_is_source(hint.text, s)) {
             // The array was changed after TextAsset.bytes made it, or it is another array at the same
             // address: these bytes are another TextAsset's, or none's.
             g.stats.text_hints_wrong++;
@@ -745,7 +719,7 @@ Reread find_text_asset_by_digest(const Source& s) {
     Reread found;
     each_text_asset([&](const TextAsset* t) {
         if (t->byte_size() != s.m->size) return false;
-        uint8_t digest[32];
+        uint8_t digest[16];
         if (!stream_text_asset_digest(t, digest)) return false;
         if (!source_matches(*s.m, digest)) return false;
         found = reread_of(t);
@@ -802,7 +776,7 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
     const std::string dir = slash == std::string::npos ? "." : slash == 0 ? manifest_path.substr(0, 1) : manifest_path.substr(0, slash);
     const std::string name = slash == std::string::npos ? manifest_path : manifest_path.substr(slash + 1);
     auto folder = std::make_unique<PackFolder>();
-    if (!folder->open(dir, why) || folder->read(name, kMaxManifestBytes, false, data, why) != ReadResult::Ok) {
+    if (!folder->open(dir, why) || folder->read_manifest(name, kMaxManifestBytes, data, why) != ReadResult::Ok) {
         RERROR("texture-pack", "cannot read %s: %s", manifest_path.c_str(), why.c_str());
         return false;
     }
@@ -819,7 +793,7 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
         RERROR("texture-pack", "%s: %s", manifest_path.c_str(), why.c_str());
         return false;
     }
-    // Format 7: each container is opened once, here, and must be a regular file right in the folder
+    // Each container is opened once, here, and must be a regular file right in the folder
     // of the size the manifest gives. Every page is read at its offset on that handle from then on,
     // so a draw opens no file. A container that is missing or of another size is a pack that doesn't
     // open: every one of its pages would be unusable.
@@ -869,7 +843,6 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
     for (size_t i = 0; i < g.reads.size(); i++) {
         const ManifestPage& m = *g.pages[i].m;
         PreloadPage& r = g.reads[i];
-        r.file = m.container >= 0 ? g.manifest.containers[size_t(m.container)].file : m.file;
         r.container = m.container;
         r.offset = m.offset;
         r.bytes = m.bytes;
@@ -942,22 +915,18 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
          pages_rgba4444() ? "RGBA 4444" : "RGBA8", mib(double(stored)), lz4, g.manifest.passes.size(), budget_text.c_str(),
          g.fast_only ? ", pages in fast device memory only" : "", g.manifest_sha256.c_str());
     if (g.manifest.passes.empty()) RWARN("texture-pack", "the manifest declares no passes: every draw from a stand-in decodes its source");
-    if (g.manifest.in_containers())
-        RLOG("texture-pack", "format %u: pages in %zu container%s (%.1f MiB), opened once in %.1f ms and read at offsets",
-             g.manifest.version, g.manifest.containers.size(), g.manifest.containers.size() == 1 ? "" : "s", mib(double(stored)),
-             containers_ms);
-    else
-        RLOG("texture-pack", "format %u: a file a page", g.manifest.version);
+    RLOG("texture-pack", "format %u: pages in %zu container%s (%.1f MiB), opened once in %.1f ms and read at offsets",
+         kManifestVersion, g.manifest.containers.size(), g.manifest.containers.size() == 1 ? "" : "s", mib(double(stored)),
+         containers_ms);
     if (g.preloader)
         RLOG("texture-pack", "format %u, %zu page groups: a group's pages are read ahead on a worker at the first draw from "
-             "one of them, its buffers at most %s at once; it %s", g.manifest.version, g.groups.size(),
+             "one of them, its buffers at most %s at once; it %s", kManifestVersion, g.groups.size(),
              size_str(double(g.preload_cap)).c_str(),
              g.preload_yield ? "reads nothing while the main thread reads" : "reads while the main thread reads (RADICAL_TEXTURE_PACK_YIELD=0)");
     else
-        RLOG("texture-pack", "format %u, %zu page groups: no loading ahead (%s)", g.manifest.version, g.groups.size(),
+        RLOG("texture-pack", "format %u, %zu page groups: no loading ahead (%s)", kManifestVersion, g.groups.size(),
              g.groups.empty() ? "the manifest names no groups" : "turned off");
-    RLOG("texture-pack", "sources are identified at LoadImage by their size and %s%s", source_digest_name(),
-         g.manifest.sources_by_xxh3() ? (std::string(" (built for ") + xxh3_vector() + ")").c_str() : "");
+    RLOG("texture-pack", "sources are identified at LoadImage by their size and XXH3-128 (built for %s)", xxh3_vector());
     return true;
 }
 
@@ -1021,11 +990,11 @@ bool adopt(Texture2D* t, const uint8_t* data, size_t size, bool mark_non_readabl
     auto range = g.by_size.equal_range(uint64_t(size));
     if (range.first == range.second) return false;
     const double t0 = now_seconds();
-    uint8_t digest[32];
+    uint8_t digest[16];
     {
         static profile::Counter* const timed = profile::counter("texture pack: LoadImage source digest");
         profile::Scope scope(timed);
-        source_digest(data, size, digest);
+        xxh3_128(data, size, digest);
     }
     const double hash_ms = (now_seconds() - t0) * 1000;
     g.stats.source_hashes++;
@@ -1034,8 +1003,7 @@ bool adopt(Texture2D* t, const uint8_t* data, size_t size, bool mark_non_readabl
     for (auto it = range.first; it != range.second; ++it)
         if (source_matches(*g.sources[size_t(it->second)].m, digest)) k = it->second;
     if (k < 0) {
-        RLOG("texture-pack", "LoadImage: %zu bytes, the size of a source, but not its %s (%.1f ms): decoded as usual", size,
-             source_digest_name(), hash_ms);
+        RLOG("texture-pack", "LoadImage: %zu bytes, the size of a source, but not its XXH3-128 (%.1f ms): decoded as usual", size, hash_ms);
         return false;
     }
     Source& s = g.sources[size_t(k)];
@@ -1060,8 +1028,8 @@ bool adopt(Texture2D* t, const uint8_t* data, size_t size, bool mark_non_readabl
     t->pack_source = int32_t(k);
     if (!s.reread) s.reread = std::move(reread);
     if (std::find(g.stand_ins.begin(), g.stand_ins.end(), t) == g.stand_ins.end()) g.stand_ins.push_back(t);
-    RLOG("texture-pack", "LoadImage: source %d (%zu bytes, %dx%d, %d mips) is a stand-in served from pages (%s in %.1f ms)", k,
-         size, s.m->width, s.m->height, t->mip_count, source_digest_name(), hash_ms);
+    RLOG("texture-pack", "LoadImage: source %d (%zu bytes, %dx%d, %d mips) is a stand-in served from pages (XXH3-128 in %.1f ms)", k,
+         size, s.m->width, s.m->height, t->mip_count, hash_ms);
     return true;
 }
 
@@ -1076,7 +1044,7 @@ bool adopt_text_asset(Texture2D* t, const TextAsset* text, bool mark_non_readabl
     int k = have_sample ? lookup_source_cache(text, sample) : -1;
     bool from_cache = k >= 0;
     if (k < 0) {
-        uint8_t digest[32];
+        uint8_t digest[16];
         {
             static profile::Counter* const timed = profile::counter("texture pack: LoadImage(TextAsset) source digest");
             profile::Scope scope(timed);
@@ -1102,7 +1070,7 @@ bool adopt_text_asset(Texture2D* t, const TextAsset* text, bool mark_non_readabl
     if (std::find(g.stand_ins.begin(), g.stand_ins.end(), t) == g.stand_ins.end()) g.stand_ins.push_back(t);
     const double ms = (now_seconds() - t0) * 1000;
     RLOG("texture-pack", "LoadImage(TextAsset): source %d (%zu bytes, %dx%d, %d mips) is a stand-in (%s in %.1f ms)", k,
-         size, s.m->width, s.m->height, t->mip_count, from_cache ? "source cache" : source_digest_name(), ms);
+         size, s.m->width, s.m->height, t->mip_count, from_cache ? "source cache" : "XXH3-128", ms);
     return true;
 }
 
@@ -1113,9 +1081,9 @@ bool is_stand_in(const Texture* t) { return source_of(t) != nullptr; }
 // a loaded TextAsset with the source's digest, if there is one, takes its place now.
 bool source_bytes(Source& s, std::vector<uint8_t>& storage, const uint8_t*& data, size_t& size) {
     auto read = [&](const Reread& r) {
-        uint8_t digest[32];
+        uint8_t digest[16];
         if (!r || !r(storage, data, size) || size != s.m->size) return false;
-        source_digest(data, size, digest);
+        xxh3_128(data, size, digest);
         return source_matches(*s.m, digest);
     };
     if (read(s.reread)) return true;
@@ -1123,7 +1091,7 @@ bool source_bytes(Source& s, std::vector<uint8_t>& storage, const uint8_t*& data
     if (s.reread) {
         g.stats.reread_rejected++;
         RWARN("texture-pack", "source %d: what its reread gave isn't its bytes (or nothing): dropped; looking for a loaded "
-              "TextAsset with its %s", k, source_digest_name());
+              "TextAsset with its XXH3-128", k);
         s.reread = nullptr;
     }
     Reread found = find_text_asset_by_digest(s);
@@ -1835,7 +1803,6 @@ gfx::Texture* acquire(int i, Acquire* result) {
                 why = "no memory for its buffers";
             }
         }
-        g.stats.open_seconds += times.open;
         g.stats.read_seconds += times.read;
         g.stats.verify_seconds += times.hash;
         g.stats.decode_seconds += times.decode;
@@ -1872,7 +1839,7 @@ gfx::Texture* acquire(int i, Acquire* result) {
              taken == Preloader::Take::Prepared ? "prepared ahead"
              : taken == Preloader::Take::Waited ? "prepared ahead, waited for"
                                                 : "read here",
-             t.open * 1000, t.read * 1000, t.hash * 1000, t.decode * 1000, taken == Preloader::Take::Absent ? "" : " on the worker");
+             0.0, t.read * 1000, t.hash * 1000, t.decode * 1000, taken == Preloader::Take::Absent ? "" : " on the worker");
     }
     res = Acquire::Ok;
     return p.tex.get();
@@ -1986,7 +1953,6 @@ FrameFigures take_frame() {
     f.preload_hits = uint32_t(s.preload_hits - b.preload_hits);
     f.preload_waits = uint32_t(s.preload_waits - b.preload_waits);
     f.main_load_seconds = s.main_load_seconds - b.main_load_seconds;
-    f.main_open_seconds = s.open_seconds - b.open_seconds;
     f.main_read_seconds = s.read_seconds - b.read_seconds;
     f.main_hash_seconds = s.verify_seconds - b.verify_seconds;
     f.main_decode_seconds = s.decode_seconds - b.decode_seconds;
@@ -2000,7 +1966,6 @@ FrameFigures take_frame() {
         f.preload_cancelled = uint32_t(c.cancelled - pb.cancelled + c.taken_over - pb.taken_over);
         f.preload_wait_seconds = c.wait_seconds - pb.wait_seconds;
         f.worker_seconds = c.worker_seconds - pb.worker_seconds;
-        f.worker_open_seconds = c.worker_open_seconds - pb.worker_open_seconds;
         f.worker_read_seconds = c.worker_read_seconds - pb.worker_read_seconds;
         f.worker_gated_seconds = c.worker_gated_seconds - pb.worker_gated_seconds;
         f.worker_hash_seconds = c.worker_hash_seconds - pb.worker_hash_seconds;
@@ -2048,7 +2013,6 @@ Snapshot snapshot() {
     s.draw_promoted = g.stats.draw_promoted;
     s.main_buffers_peak = g.stats.main_buffers_peak;
     s.main_decode_seconds = g.stats.decode_seconds;
-    s.main_open_seconds = g.stats.open_seconds;
     s.source_hashes = g.stats.source_hashes;
     s.text_hints = g.stats.text_hints;
     s.text_scans = g.stats.text_scans;
@@ -2070,7 +2034,6 @@ Snapshot snapshot() {
         s.preload_reclaimed = c.reclaimed;
         s.pool_reuses = c.pool_reuses;
         s.worker_decode_seconds = c.worker_decode_seconds;
-        s.worker_open_seconds = c.worker_open_seconds;
         s.worker_gated = c.worker_gated;
         s.main_io = c.main_io;
         s.main_io_waited = c.main_io_waited;
@@ -2137,10 +2100,10 @@ void log_run_end() {
          "over budget, %llu failed allocations, %d pages unusable; %llu reclaims by other allocations (%llu pages, %s); "
          "draws: %llu to pages, %llu texture-independent, decoded "
          "for %llu in no frame, %llu by pass, %llu unsupported, %llu by a page that failed, %llu from a fallback (%llu made, "
-         "%llu without memory); %llu mesh copies; %d sources decoded; %llu LoadImages of a source's size identified by %s "
+         "%llu without memory); %llu mesh copies; %d sources decoded; %llu LoadImages of a source's size identified by XXH3-128 "
          "in %.0f ms, their TextAssets found %llu times by TextAsset.bytes' hint and %llu by comparing bytes (%llu hints "
          "wrong), already known %llu times; %llu rereads gave other bytes",
-         (unsigned long long)g.stats.loads, g.stats.load_seconds * 1000, g.stats.open_seconds * 1000, g.stats.read_seconds * 1000,
+         (unsigned long long)g.stats.loads, g.stats.load_seconds * 1000, 0.0, g.stats.read_seconds * 1000,
          g.stats.verify_seconds * 1000, g.stats.decode_seconds * 1000, size_str(double(g.stats.main_buffers_peak)).c_str(),
          g.stats.worst_load * 1000, (unsigned long long)g.stats.evictions, (unsigned long long)g.stats.waits,
          g.stats.wait_seconds * 1000, size_str(double(g.stats.peak)).c_str(),
@@ -2153,7 +2116,7 @@ void log_run_end() {
          (unsigned long long)o[int(Outcome::DecodedUnsupported)], (unsigned long long)o[int(Outcome::DecodedPage)],
          (unsigned long long)o[int(Outcome::FallbackNoMemory)], (unsigned long long)g.stats.fallbacks,
          (unsigned long long)g.stats.fallback_failures, (unsigned long long)g.stats.copies, decoded,
-         (unsigned long long)g.stats.source_hashes, source_digest_name(), g.stats.source_hash_ms,
+         (unsigned long long)g.stats.source_hashes, g.stats.source_hash_ms,
          (unsigned long long)g.stats.text_hints, (unsigned long long)g.stats.text_scans,
          (unsigned long long)g.stats.text_hints_wrong, (unsigned long long)g.stats.text_known,
          (unsigned long long)g.stats.reread_rejected);
@@ -2173,7 +2136,7 @@ void log_run_end() {
              (unsigned long long)g.stats.main_loads, g.stats.main_load_seconds * 1000, (unsigned long long)g.stats.preload_hits,
              (unsigned long long)g.stats.preload_waits, c.wait_seconds * 1000, (unsigned long long)g.stats.groups_scheduled,
              (unsigned long long)c.queued, (unsigned long long)c.prepared, c.worker_seconds * 1000,
-             c.worker_open_seconds * 1000, c.worker_read_seconds * 1000, c.worker_hash_seconds * 1000,
+             0.0, c.worker_read_seconds * 1000, c.worker_hash_seconds * 1000,
              c.worker_decode_seconds * 1000, (unsigned long long)c.worker_gated, c.worker_gated_seconds * 1000,
              (unsigned long long)c.failed, (unsigned long long)c.wasted, size_str(double(c.wasted_bytes)).c_str(),
              (unsigned long long)(c.cancelled + c.taken_over), (unsigned long long)c.reclaimed,

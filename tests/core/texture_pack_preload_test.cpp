@@ -11,13 +11,13 @@
 // out until their lease goes), with a pool of buffers; a draw that claims a page whose read was
 // cancelled gets that read's result; and queuing and handing out allocate nothing.
 //
-// And LZ4 pages (manifest format 5): blocks decoded within their buffers (input and output end at
+// And LZ4 pages: blocks decoded within their buffers (input and output end at
 // pages no access is allowed to, so a read or write past either faults), cut short, too long,
 // hand-made bad blocks and 20,000 randomly damaged ones; read_page refusing a damaged file by its
 // SHA-256 before decoding, a truncated one by its size, and blocks that decode to another size than
 // the manifest's; and the cap counting the compressed bytes until they are decoded.
 //
-// And containers (manifest format 7): pages read at their offsets in one file opened once, in
+// And containers: pages read at their offsets in one file opened once, in
 // another order than their indices, uncompressed and LZ4; a damaged byte refused by that page's
 // SHA-256 alone; a range past the end refused; the worker reading from the container; and the gate:
 // while the main thread reads (begin_main_io) the worker starts no piece of a read, and goes on
@@ -134,22 +134,34 @@ void adopt_hold_hook(bool before) {
 std::string g_dir;
 constexpr int kPages = 48;
 
-void write_page(const std::string& name, const std::vector<uint8_t>& b) {
+void write_container(const std::string& name, const std::vector<uint8_t>& b) {
     std::FILE* f = std::fopen((g_dir + "\\" + name).c_str(), "wb");
     std::fwrite(b.data(), 1, b.size(), f);
     std::fclose(f);
 }
 
-// The pack's pages as the preloader reads them: page i is p<i>.bin, n bytes.
-std::vector<PreloadPage> table(size_t n) {
-    std::vector<PreloadPage> t(kPages);
-    for (int i = 0; i < kPages; i++) {
-        t[size_t(i)].file = "p" + std::to_string(i) + ".bin";
-        t[size_t(i)].bytes = t[size_t(i)].stored = uint32_t(n);
-        std::vector<uint8_t> b = page_bytes(i, n);
-        sha256(b.data(), b.size(), t[size_t(i)].sha256);
+int open_test_container(PackFolder& folder, const std::string& name, const std::vector<uint8_t>& bytes) {
+    write_container(name, bytes);
+    std::string why;
+    const int c = folder.open_container(name, bytes.size(), why);
+    expect(c >= 0, "opens " + name + (c < 0 ? ": " + why : ""));
+    return c;
+}
+
+std::vector<PreloadPage> sized_pages(PackFolder& folder, const std::string& name, int first, const std::vector<size_t>& sizes) {
+    std::vector<uint8_t> box;
+    std::vector<PreloadPage> pages(sizes.size());
+    for (size_t i = 0; i < sizes.size(); i++) {
+        const std::vector<uint8_t> bytes = page_bytes(first + int(i), sizes[i]);
+        PreloadPage& pg = pages[i];
+        pg.offset = box.size();
+        pg.bytes = pg.stored = uint32_t(bytes.size());
+        sha256(bytes.data(), bytes.size(), pg.sha256);
+        box.insert(box.end(), bytes.begin(), bytes.end());
     }
-    return t;
+    const int c = open_test_container(folder, name, box);
+    for (auto& pg : pages) pg.container = c;
+    return pages;
 }
 
 // --- LZ4 pages ---------------------------------------------------------------------------------
@@ -205,7 +217,7 @@ bool guarded_decode(const std::vector<uint8_t>& in, size_t out_size, std::vector
     return ok;
 }
 
-void lz4_cases(const PackFolder& folder) {
+void lz4_cases(PackFolder& folder) {
     // Round trips, from 1 byte to 1 MiB, of noise and of padding.
     {
         bool all = true;
@@ -282,25 +294,23 @@ void lz4_cases(const PackFolder& folder) {
                                 " still decoded to exactly the page's size)");
     }
 
-    // read_page on LZ4 files: the same texels as the uncompressed page; damage refused.
-    const std::string dir = folder.path();
-    auto write = [&](const std::string& name, const std::vector<uint8_t>& b) { write_page(name, b); };
-    auto lz4_page = [&](const std::string& name, const std::vector<uint8_t>& file, uint32_t bytes) {
+    // read_page checks the stored range before decoding an LZ4 page.
+    auto lz4_page = [&](int container, const std::vector<uint8_t>& file, uint32_t bytes) {
         PreloadPage p;
-        p.file = name;
+        p.container = container;
         p.bytes = bytes;
         p.stored = uint32_t(file.size());
         p.lz4 = true;
         sha256(file.data(), file.size(), p.sha256);
         return p;
     };
-    write("z0.bin", block);
+    const int z0 = open_test_container(folder, "z0.bin", block);
     {
         std::vector<uint8_t> texels, packed;
         std::string why;
         PageTimes t;
         ReadResult rr;
-        PreloadPage p = lz4_page("z0.bin", block, uint32_t(raw.size()));
+        PreloadPage p = lz4_page(z0, block, uint32_t(raw.size()));
         rr = read_page(folder, p, texels, packed, why, t);
         expect(rr == ReadResult::Ok && texels == raw && packed.size() == block.size(),
                "read_page: an LZ4 page (" + std::to_string(block.size()) + " bytes for " + std::to_string(raw.size()) +
@@ -313,7 +323,6 @@ void lz4_cases(const PackFolder& folder) {
         expect(rr == ReadResult::Ok && texels == want,
                "read_page: an LZ4 RGBA 4444 page is decoded, then expanded");
         PreloadPage plain;
-        plain.file = "p0.bin";
         plain.bytes = plain.stored = 64 * 1024;
         const std::vector<uint8_t> p0 = page_bytes(0, 64 * 1024);
         sha256(p0.data(), p0.size(), plain.sha256);
@@ -323,29 +332,28 @@ void lz4_cases(const PackFolder& folder) {
 
         std::vector<uint8_t> flipped = block;
         flipped[flipped.size() / 2] ^= 0x10;
-        write("z1.bin", flipped);
         PreloadPage q = p;
-        q.file = "z1.bin";
+        q.container = open_test_container(folder, "z1.bin", flipped);
         rr = read_page(folder, q, texels, packed, why, t);
         expect(rr == ReadResult::Invalid && why.find("SHA-256") != std::string::npos &&
                    t.decode == 0,
-               "read_page: a damaged LZ4 file fails its SHA-256 before it is decoded (" + why + ")");
+               "read_page: a damaged LZ4 page fails its SHA-256 before it is decoded (" + why + ")");
         std::vector<uint8_t> cut(block.begin(), block.end() - 7);
-        write("z2.bin", cut);
-        q.file = "z2.bin";
+        const int z2 = open_test_container(folder, "z2.bin", cut);
+        q.container = z2;
         rr = read_page(folder, q, texels, packed, why, t);
         expect(rr == ReadResult::Invalid && t.hash == 0,
-               "read_page: a truncated LZ4 file is refused by its size before it is hashed (" + why + ")");
+               "read_page: an LZ4 range past the container is refused before it is hashed (" + why + ")");
         // Its digest declared, so only the decode can find it: the manifest's own sizes are wrong.
-        PreloadPage cut_page = lz4_page("z2.bin", cut, uint32_t(raw.size()));
+        PreloadPage cut_page = lz4_page(z2, cut, uint32_t(raw.size()));
         rr = read_page(folder, cut_page, texels, packed, why, t);
         expect(rr == ReadResult::Invalid,
                "read_page: a truncated block whose digest matches fails to decode (" + why + ")");
-        PreloadPage big = lz4_page("z0.bin", block, uint32_t(raw.size() + 2));
+        PreloadPage big = lz4_page(z0, block, uint32_t(raw.size() + 2));
         rr = read_page(folder, big, texels, packed, why, t);
         expect(rr == ReadResult::Invalid && why.find("decodes to") != std::string::npos,
                "read_page: a page declared bigger than its block decodes to is refused (" + why + ")");
-        PreloadPage small_page = lz4_page("z0.bin", block, uint32_t(raw.size() - 2));
+        PreloadPage small_page = lz4_page(z0, block, uint32_t(raw.size() - 2));
         rr = read_page(folder, small_page, texels, packed, why, t);
         expect(rr == ReadResult::Invalid,
                "read_page: a page declared smaller than its block decodes to is refused (" + why + ")");
@@ -354,22 +362,22 @@ void lz4_cases(const PackFolder& folder) {
         wrong_stored.stored = uint32_t(block.size() + 1);
         rr = read_page(folder, wrong_stored, texels, packed, why, t);
         expect(rr == ReadResult::Invalid,
-               "read_page: a stored size that isn't the file's is refused (" + why + ")");
+               "read_page: a stored size past the container is refused (" + why + ")");
         const std::vector<uint8_t> bad_block = {0x10, 'a', 0x05, 0x00, 0x50, 'b', 'c', 'd', 'e', 'f'};
-        write("z3.bin", bad_block);
-        rr = read_page(folder, lz4_page("z3.bin", bad_block, 10), texels, packed, why, t);
+        const int z3 = open_test_container(folder, "z3.bin", bad_block);
+        rr = read_page(folder, lz4_page(z3, bad_block, 10), texels, packed, why, t);
         expect(rr == ReadResult::Invalid,
                "read_page: a malformed block whose digest matches is refused (" + why + ")");
         inject_read_alloc_failures(1);
-        const ReadResult nm = read_page(folder, lz4_page("z0.bin", block, uint32_t(raw.size())), texels, packed, why, t);
+        const ReadResult nm = read_page(folder, lz4_page(z0, block, uint32_t(raw.size())), texels, packed, why, t);
         inject_read_alloc_failures(0);
         expect(nm == ReadResult::NoMemory, "read_page: no memory for the compressed bytes is NoMemory, not damage");
     }
     // The preloader with LZ4 pages: the cap counts the compressed bytes until they are decoded.
     {
         std::vector<PreloadPage> t(4);
-        t[0] = lz4_page("z0.bin", block, uint32_t(raw.size()));
-        t[1] = lz4_page("z0.bin", block, uint32_t(raw.size() + 2));  // decodes to another size
+        t[0] = lz4_page(z0, block, uint32_t(raw.size()));
+        t[1] = lz4_page(z0, block, uint32_t(raw.size() + 2));  // decodes to another size
         t[2] = t[0];
         t[2].sha256[0] ^= 1;
         t[3] = t[0];
@@ -411,13 +419,12 @@ void lz4_cases(const PackFolder& folder) {
     // compressed bytes was put back and the worker waited, with nothing to wake it but the pool's timeout).
     {
         const std::vector<uint8_t> raw2 = padded_bytes(5, 40000), block2 = lz4_compress(raw2);
-        write("z4.bin", block2);
+        const int z4 = open_test_container(folder, "z4.bin", block2);
         std::vector<PreloadPage> t(2);
-        t[0].file = "p0.bin";  // 64 KiB, uncompressed: its buffer goes to the pool
         t[0].bytes = t[0].stored = 64 * 1024;
         const std::vector<uint8_t> p0 = page_bytes(0, 64 * 1024);
         sha256(p0.data(), p0.size(), t[0].sha256);
-        t[1] = lz4_page("z4.bin", block2, uint32_t(raw2.size()));  // 40,000 bytes of texels: 64 KiB is within twice
+        t[1] = lz4_page(z4, block2, uint32_t(raw2.size()));  // 40,000 bytes of texels: 64 KiB is within twice
         Preloader pl(folder, t, 64 * 1024 + block2.size() - 1);
         pl.start();
         Prepared out;
@@ -439,7 +446,7 @@ void lz4_cases(const PackFolder& folder) {
     // One budget for both threads' reads: a main-thread read is charged to the cap and comes first.
     {
         const size_t kp = 16384;  // raw's size
-        std::vector<PreloadPage> t(4, lz4_page("z0.bin", block, uint32_t(raw.size())));
+        std::vector<PreloadPage> t(4, lz4_page(z0, block, uint32_t(raw.size())));
         const size_t one = kp + block.size();  // a read's charge while it is read
         Preloader pl(folder, t, 2 * kp + block.size());
         pl.start();
@@ -491,7 +498,6 @@ void lz4_cases(const PackFolder& folder) {
         expect(c.main_reads == 3 && c.main_held == 0 && c.peak_with_main == 4 * kp,
                "main read: three charged, none held after, the most held with the loader's the big one alone");
     }
-    for (int i = 0; i < 5; i++) DeleteFileA((dir + "\\z" + std::to_string(i) + ".bin").c_str());
 }
 #endif
 
@@ -516,12 +522,11 @@ void gate_race_cases() {
     // One page of three pieces, in a container.
     const size_t kBig = 3 * kReadChunk;
     const std::vector<uint8_t> big = page_bytes(7, kBig);
-    write_page("race.bin", big);
+    write_container("race.bin", big);
     PackFolder folder;
     std::string why;
     expect(folder.open(g_dir, why) && folder.open_container("race.bin", big.size(), why) == 0, "race: the container opens");
     std::vector<PreloadPage> t(1);
-    t[0].file = "race.bin";
     t[0].container = 0;
     t[0].bytes = t[0].stored = uint32_t(kBig);
     sha256(big.data(), big.size(), t[0].sha256);
@@ -603,7 +608,6 @@ void container_cases() {
     for (int i = 3; i >= 0; i--) {
         PreloadPage& pg = t[size_t(i)];
         const std::vector<uint8_t> b = page_bytes(i, kPage);
-        pg.file = "box.bin";
         pg.container = 0;
         pg.offset = box.size();
         pg.bytes = pg.stored = uint32_t(kPage);
@@ -612,7 +616,6 @@ void container_cases() {
     }
     const std::vector<uint8_t> raw = padded_bytes(4, kPage), block = lz4_compress(raw);
     PreloadPage& z = t[4];
-    z.file = "box.bin";
     z.container = 0;
     z.offset = box.size();
     z.bytes = uint32_t(raw.size());
@@ -620,10 +623,10 @@ void container_cases() {
     z.lz4 = true;
     sha256(block.data(), block.size(), z.sha256);
     box.insert(box.end(), block.begin(), block.end());
-    write_page("box.bin", box);
+    write_container("box.bin", box);
     std::vector<uint8_t> bad = box;
     bad[size_t(t[2].offset) + 100] ^= 1;  // page 2's bytes
-    write_page("box-bad.bin", bad);
+    write_container("box-bad.bin", bad);
 
     PackFolder folder;
     std::string why;
@@ -635,9 +638,8 @@ void container_cases() {
     PageTimes times;
     bool all = true;
     for (int i = 0; i < 4; i++)
-        all = all && read_page(folder, t[size_t(i)], texels, packed, why, times) == ReadResult::Ok && texels == page_bytes(i, kPage) &&
-              times.open == 0;
-    expect(all, "read_page: each page at its offset in the container, in another order than their indices, with no open");
+        all = all && read_page(folder, t[size_t(i)], texels, packed, why, times) == ReadResult::Ok && texels == page_bytes(i, kPage);
+    expect(all, "read_page: each page at its offset in the container, in another order than their indices");
     expect(read_page(folder, z, texels, packed, why, times) == ReadResult::Ok && texels == raw && times.decode > 0,
            "read_page: an LZ4 page in the container, decoded");
     std::vector<PreloadPage> damaged = t;
@@ -708,16 +710,16 @@ int main() {
     g_dir = std::string(tmp) + "radical-preload-test-" + std::to_string(GetCurrentProcessId());
     CreateDirectoryA(g_dir.c_str(), nullptr);
     constexpr size_t kPage = 64 * 1024;
-    for (int i = 0; i < kPages; i++) write_page("p" + std::to_string(i) + ".bin", page_bytes(i, kPage));
     PackFolder folder;
     std::string why;
     expect(folder.open(g_dir, why), "opens the folder");
+    const auto fixture = sized_pages(folder, "pages.bin", 0, std::vector<size_t>(kPages, kPage));
 
     {
-        std::vector<PreloadPage> t = table(kPage);
+        std::vector<PreloadPage> t = fixture;
         t[1].sha256[0] ^= 1;          // a page whose digest doesn't match
-        t[2].file = "missing.bin";    // a missing page
-        t[3].bytes = t[3].stored = uint32_t(kPage + 2);  // a page of another size
+        t[2].container = -1;        // a missing container
+        t[3].offset = (kPages - 1) * kPage + 1;  // past the end
         t[5].bytes = t[5].stored = uint32_t(9 * kPage);  // bigger than the cap
         Preloader pl(folder, t, 8 * kPage);
         expect(pl.start(), "starts the worker");
@@ -734,8 +736,8 @@ int main() {
 
         // Damage is never handed out; the main thread reads it itself and sees why.
         expect(pl.enqueue(1, 0), "queues a page whose digest doesn't match");
-        expect(pl.enqueue(2, 0), "queues a missing page");
-        expect(pl.enqueue(3, 0), "queues a page of another size");
+        expect(pl.enqueue(2, 0), "queues a page in a missing container");
+        expect(pl.enqueue(3, 0), "queues a range past the container");
         expect(eventually([&] { return pl.counters().failed == 3; }), "the worker's three reads fail");
         expect(pl.take(1, out) == Preloader::Take::Absent && pl.take(2, out) == Preloader::Take::Absent &&
                    pl.take(3, out) == Preloader::Take::Absent,
@@ -759,7 +761,7 @@ int main() {
         std::memcpy(inplace.data(), raw.data(), kPage);
         expand_rgba4444_in_place(inplace.data(), kPage / 2);
         expect(inplace == want2, "expanding in place gives the same texels");
-        std::vector<PreloadPage> t = table(kPage);
+        std::vector<PreloadPage> t = fixture;
         t[6].expand_rgba4444 = true;
         t[7].expand_rgba4444 = true;
         // The cap counts the expanded texels: 2 pages of 64 KiB files fit 4 x 64 KiB, not 4.
@@ -773,7 +775,7 @@ int main() {
         expect(taken(got) == want2, "... to the texels the main thread would make");
         expect(pl.counters().peak_held == 2 * kPage, "its one buffer, the texels' size, is what the cap counted (" +
                                                          std::to_string(pl.counters().peak_held) + " bytes)");
-        std::vector<PreloadPage> big = table(kPage);
+        std::vector<PreloadPage> big = fixture;
         big[8].expand_rgba4444 = true;
         Preloader small(folder, big, kPage + kPage / 2);
         small.start();
@@ -781,7 +783,7 @@ int main() {
     }
     // The main thread waits for a page being read, and takes a queued one off the queue.
     {
-        Preloader pl(folder, table(kPage), 8 * kPage);
+        Preloader pl(folder, fixture, 8 * kPage);
         pl.set_test_delay_ms(300);
         pl.start();
         pl.enqueue(7, 0);
@@ -798,7 +800,7 @@ int main() {
     }
     // A draw that claims a page being read gets its result even when budget pressure cancelled the read.
     {
-        Preloader pl(folder, table(kPage), 8 * kPage);
+        Preloader pl(folder, fixture, 8 * kPage);
         pl.set_test_delay_ms(300);
         pl.start();
         pl.enqueue(10, 0);
@@ -822,7 +824,7 @@ int main() {
     }
     // The cap: at most cap bytes held at once, pages handed out included until their lease goes.
     {
-        Preloader pl(folder, table(kPage), 2 * kPage);
+        Preloader pl(folder, fixture, 2 * kPage);
         pl.start();
         for (int i = 12; i < 15; i++) pl.enqueue(i, 0);
         expect(eventually([&] { return pl.counters().prepared == 2; }), "two pages fit the cap");
@@ -839,7 +841,7 @@ int main() {
     }
     // The pool: freed at budget pressure and after a while unused.
     {
-        Preloader pl(folder, table(kPage), 4 * kPage);
+        Preloader pl(folder, fixture, 4 * kPage);
         pl.start();
         pl.tick(10, 60, 30);
         pl.enqueue(15, 0);
@@ -865,7 +867,7 @@ int main() {
     }
     // A newer trigger's pages go first, and replace pages prepared for older triggers.
     {
-        Preloader pl(folder, table(kPage), 2 * kPage);
+        Preloader pl(folder, fixture, 2 * kPage);
         pl.start();
         pl.enqueue(27, 1);
         pl.enqueue(28, 1);
@@ -889,7 +891,7 @@ int main() {
     }
     // Budget pressure keeps the page being loaded.
     {
-        Preloader pl(folder, table(kPage), 8 * kPage);
+        Preloader pl(folder, fixture, 8 * kPage);
         pl.start();
         pl.enqueue(32, 0);
         pl.enqueue(33, 0);
@@ -900,7 +902,7 @@ int main() {
     }
     // Budget pressure cancels what is queued and drops what is prepared.
     {
-        Preloader pl(folder, table(kPage), 8 * kPage);
+        Preloader pl(folder, fixture, 8 * kPage);
         pl.start();
         pl.enqueue(34, 0);
         expect(eventually([&] { return pl.counters().prepared == 1; }), "one prepared");
@@ -918,7 +920,7 @@ int main() {
     }
     // Stale pages go at a frame boundary.
     {
-        Preloader pl(folder, table(kPage), 8 * kPage);
+        Preloader pl(folder, fixture, 8 * kPage);
         pl.start();
         pl.tick(100, 60, 1000);
         pl.enqueue(18, 0);
@@ -933,7 +935,7 @@ int main() {
     // throw outside any handler, and that was std::terminate). And a draw waiting for a page whose
     // buffer can't be allocated on the worker is woken with a miss, its reservation released.
     {
-        Preloader pl(folder, table(kPage), 8 * kPage);
+        Preloader pl(folder, fixture, 8 * kPage);
         pl.set_test_publish_hook(publish_hook);
         pl.start();
         g_fail_publish = true;
@@ -964,7 +966,7 @@ int main() {
     }
     // Queuing, the pending list and handing out allocate nothing on the main thread.
     {
-        Preloader pl(folder, table(kPage), 8 * kPage);
+        Preloader pl(folder, fixture, 8 * kPage);
         pl.start();
         std::vector<int> pending;
         pending.reserve(kPages + 1);
@@ -992,7 +994,7 @@ int main() {
     // urgent page made before a guess was dropped for the next page and the guess kept.
     {
         const uint64_t up = Preloader::kUpperBand;
-        Preloader pl(folder, table(kPage), 2 * kPage);
+        Preloader pl(folder, fixture, 2 * kPage);
         pl.start();
         pl.enqueue(38, up + 1);
         expect(eventually([&] { return pl.counters().prepared == 1; }), "bands: a page for now prepared first");
@@ -1011,7 +1013,7 @@ int main() {
     {
         // A main-thread read drops in the same order.
         const uint64_t up = Preloader::kUpperBand;
-        Preloader pl(folder, table(kPage), 2 * kPage);
+        Preloader pl(folder, fixture, 2 * kPage);
         pl.start();
         pl.enqueue(42, up + 1);
         expect(eventually([&] { return pl.counters().prepared == 1; }), "bands: main read: a page for now prepared");
@@ -1026,7 +1028,7 @@ int main() {
     // serial when being read or prepared; never taken from a newer trigger.
     {
         const uint64_t up = Preloader::kUpperBand;
-        Preloader pl(folder, table(kPage), 8 * kPage);
+        Preloader pl(folder, fixture, 8 * kPage);
         pl.start();
         pl.set_test_paused(true);
         uint64_t serial = 0;
@@ -1054,18 +1056,7 @@ int main() {
     // the second found no room, and none to make (its own trigger's page), until a draw took the first.
     {
         const size_t k16 = 16 * 1024, k32 = 32 * 1024;
-        write_page("h32.bin", page_bytes(60, k32));
-        write_page("h16a.bin", page_bytes(61, k16));
-        write_page("h16b.bin", page_bytes(62, k16));
-        std::vector<PreloadPage> t(3);
-        const char* names[3] = {"h32.bin", "h16a.bin", "h16b.bin"};
-        const size_t sizes[3] = {k32, k16, k16};
-        for (int i = 0; i < 3; i++) {
-            t[size_t(i)].file = names[i];
-            t[size_t(i)].bytes = t[size_t(i)].stored = uint32_t(sizes[i]);
-            const std::vector<uint8_t> b = page_bytes(60 + i, sizes[i]);
-            sha256(b.data(), b.size(), t[size_t(i)].sha256);
-        }
+        const auto t = sized_pages(folder, "headroom.bin", 60, {k32, k16, k16});
         Preloader pl(folder, t, k32);
         pl.start();
         Prepared out;
@@ -1085,23 +1076,13 @@ int main() {
                "32 KiB cap: in a buffer of its own size");
         out.reset();
         pl.stop();
-        for (const char* n : names) DeleteFileA((g_dir + "\\" + n).c_str());
     }
     // Finding 3: room_for must NOT free pooled buffers or drop older triggers' prepared pages when
     // enough room still cannot be made. Because room_for runs as the condition-variable wait
     // predicate, mutating before returning false destroyed valid pages on every wakeup.
     {
         const size_t k8 = 8 * 1024, k16 = 16 * 1024, k24 = 24 * 1024, k32 = 32 * 1024, kCap = 48 * 1024;
-        const char* names[4] = {"rf16.bin", "rf24.bin", "rf8.bin", "rf32.bin"};
-        const size_t sizes[4] = {k16, k24, k8, k32};
-        std::vector<PreloadPage> t(4);
-        for (int i = 0; i < 4; i++) {
-            const std::vector<uint8_t> b = page_bytes(70 + i, sizes[i]);
-            write_page(names[i], b);
-            t[size_t(i)].file = names[i];
-            t[size_t(i)].bytes = t[size_t(i)].stored = uint32_t(sizes[i]);
-            sha256(b.data(), b.size(), t[size_t(i)].sha256);
-        }
+        const auto t = sized_pages(folder, "room.bin", 70, {k16, k24, k8, k32});
         Preloader pl(folder, t, kCap);
         pl.start();
         // Page 0 (16 KiB, serial 1) prepared; Page 1 (24 KiB, serial 2) prepared;
@@ -1132,13 +1113,12 @@ int main() {
         expect(eventually([&] { return pl.counters().prepared == 4; }) && pl.pending(0),
                "room_for: once the 24 KiB buffer is free, 32 KiB fits by freeing the pool while keeping Page 0");
         pl.stop();
-        for (const char* n : names) DeleteFileA((g_dir + "\\" + n).c_str());
     }
     // Finding 4: Batch claims a whole group under one lock and notifies once at the end, so the
     // worker cannot wake between two pages of a group and evict a shared page whose serial hasn't
     // been raised yet.
     {
-        Preloader pl(folder, table(kPage), kPage);  // room for 1 page at a time
+        Preloader pl(folder, fixture, kPage);  // room for 1 page at a time
         pl.start();
         // Page 2 is already prepared under an older trigger (serial 1).
         pl.enqueue(2, 1);
@@ -1173,7 +1153,7 @@ int main() {
     {
         g_adopt_before_publish = false;
         g_adopt_resume_worker = false;
-        Preloader pl(folder, table(kPage), 2 * kPage);
+        Preloader pl(folder, fixture, 2 * kPage);
         pl.set_test_publish_hook(adopt_hold_hook);
         expect(pl.start() && pl.enqueue(0, 1), "adopt cancelled: worker starts reading page 0");
         expect(eventually([&] { return g_adopt_before_publish.load(); }),
@@ -1208,7 +1188,7 @@ int main() {
         constexpr int kPageB = 1, kPageD = 3;
         g_adopt_before_publish = false;
         g_adopt_resume_worker = false;
-        Preloader pl(folder, table(kPage), 4 * kPage);
+        Preloader pl(folder, fixture, 4 * kPage);
         pl.set_test_publish_hook(adopt_hold_hook);
         expect(pl.start() && pl.claim(kPageB, kSerialNow + 1, true) == Preloader::Enqueued::Queued,
                "cancelled working (G1->G2): drawing A schedules B for G1");
@@ -1292,7 +1272,7 @@ int main() {
 
         const size_t huge_cap = SIZE_MAX - kPage / 2;
         const size_t huge_main = SIZE_MAX - kPage / 4;  // kPage + huge_main wraps around SIZE_MAX!
-        Preloader pl(folder, table(kPage), huge_cap);
+        Preloader pl(folder, fixture, huge_cap);
         pl.start();
         pl.enqueue(0, 1);
         expect(eventually([&] { return pl.counters().prepared == 1; }), "overflow: page 0 prepared under huge cap");
@@ -1312,7 +1292,7 @@ int main() {
     }
     // Stopping with work queued and a page being read.
     {
-        auto pl = std::make_unique<Preloader>(folder, table(kPage), 8 * kPage);
+        auto pl = std::make_unique<Preloader>(folder, fixture, 8 * kPage);
         pl->set_test_delay_ms(100);
         pl->start();
         for (int i = 20; i < 25; i++) pl->enqueue(i, 0);
@@ -1324,13 +1304,13 @@ int main() {
                "stop cancels the queue, lets the read finish and joins (" + std::to_string(int(ms)) + " ms)");
         expect(!pl->enqueue(25, 0), "a stopped preloader queues nothing");
         pl.reset();
-        Preloader never(folder, table(kPage), kPage);
+        Preloader never(folder, fixture, kPage);
         expect(!never.enqueue(26, 0), "an unstarted preloader queues nothing");
     }
     // Stress: random enqueues, takes, cancels and ticks against the worker; every handed-out page
     // must be its own bytes, and the books must balance.
     {
-        Preloader pl(folder, table(kPage), 6 * kPage);
+        Preloader pl(folder, fixture, 6 * kPage);
         pl.start();
         std::mt19937 rng(5);
         int bad = 0, handed = 0;
@@ -1376,7 +1356,7 @@ int main() {
     // Stale Ready pages older than min_ready_frame are excluded from pending_pages headroom queries,
     // stay available to take() until displaced or ticked out, and refresh their ready frame when adopted.
     {
-        Preloader pl(folder, table(kPage), 4 * kPage);
+        Preloader pl(folder, fixture, 4 * kPage);
         pl.start();
         pl.tick(10, 3600, 300);
         expect(pl.claim(0, Preloader::kUpperBand + 1, true) == Preloader::Enqueued::Queued, "stale-headroom: page 0 queued");
@@ -1402,13 +1382,14 @@ int main() {
         out.reset();
         pl.stop();
     }
-    // LZ4 pages (manifest format 5): the decoder's bounds, read_page's checks, and the cap.
+    // LZ4 pages: the decoder's bounds, read_page's checks, and the cap.
     lz4_cases(folder);
-    // Containers (manifest format 7), and the gate.
+    // Container offsets, integrity and the I/O gate.
     container_cases();
     gate_race_cases();
     folder.close();
-    for (int i = 0; i < kPages; i++) DeleteFileA((g_dir + "\\p" + std::to_string(i) + ".bin").c_str());
+    for (const char* name : {"pages.bin", "headroom.bin", "room.bin", "z0.bin", "z1.bin", "z2.bin", "z3.bin", "z4.bin"})
+        DeleteFileA((g_dir + "\\" + name).c_str());
     RemoveDirectoryA(g_dir.c_str());
 #endif
     std::printf("%d passed, %d failed\n", g_passed, g_failed);

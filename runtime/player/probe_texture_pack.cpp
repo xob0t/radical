@@ -18,7 +18,7 @@
 //                with a wrap mode the border doesn't hold, decode instead;
 //   loads        a LoadImage that fails leaves the stand-in; a stand-in of a mipped texture keeps
 //                its mips and draws from its source;
-//   pages        a damaged page and a missing one: their draws fall back to the source;
+//   pages        two damaged page ranges: their draws fall back to the source;
 //   budget       pages over a one-page budget: only the pending draw's page is pinned, and the
 //                budget holds once the GPU is done;
 //   abab         two pages drawn A, B, A, B in one scene under a one-page budget: each page is
@@ -52,30 +52,20 @@
 //   zero         a budget of 0 is a cache of no capacity, not no budget: draws still go to pages,
 //                and no page stays once nothing pending needs it;
 //   digest       a pack opened with the manifest's SHA-256 opens; with another, it doesn't.
-// And LZ4 pages (manifest format 5):
-//   lz4          every frame of every source drawn from LZ4 pages, read on the main thread and
-//                prepared on the worker, identical; the same pack as format 4 (uncompressed) still
-//                draws; a damaged LZ4 file, one cut short, a block whose digest matches but decodes
-//                to fewer bytes than the page's, and a malformed block whose digest matches are each
-//                refused, on the worker and on the main thread, and their draws decode.
-// And pages in a container (manifest format 7; every other case's pack is format 7 too):
+//   lz4          LZ4 and uncompressed pages draw identically. A digest mismatch, a block that
+//                decodes short and a malformed block all trigger fallback on both read paths.
 //   container    every frame of every source drawn from an LZ4 pack in one container, on both
 //                threads, identical, with no file opened for a page; a flipped byte in source 0
 //                page 0's range of the container fails that page alone, on the worker and on the
 //                main thread, and its draws decode; a container that is missing, a byte short or a
 //                byte long is a pack that doesn't open; an open container can't be deleted (PC).
-// And which bytes are a source (manifest format 6: size and XXH3-128; 3 to 5: size and SHA-256):
-//   identity     each source's own bytes make its stand-in, which draws from its pages, in format 6
-//                and in format 5; bytes one longer or shorter than a source, and bytes of its size
-//                with one bit flipped (at the start, the middle and the end), make none, and aren't
-//                hashed unless they are of a source's size; a format 6 manifest whose XXH3-128 for a
-//                source is wrong makes no stand-in of it, even with the right SHA-256; a format 5
-//                manifest whose SHA-256 is wrong makes none either.
+//   identity     sources match by their encoded size and XXH3-128. A changed size or digest prevents
+//                a stand-in. SHA-256 is available for the full draw check.
 // And which TextAsset a stand-in's source is read again from (radical#37's review):
 //   hint         two sources A and B of one size whose bytes agree in their first and last 4 KiB and at
 //                256 points between. TextAsset.bytes gives A's array, and the game changes it to B's
 //                before LoadImage: the stand-in is B's, and its bytes are read again from B's TextAsset,
-//                not A's (in format 6, by XXH3-128, and in format 5, by comparing bytes). With B's
+//                after checking the hinted TextAsset by XXH3-128. With B's
 //                TextAsset not loaded, the bytes are decoded as usual, and a later LoadImage of B's own
 //                array makes a stand-in read from B's. A reread that gives other bytes is dropped: B's
 //                TextAsset, if loaded, takes its place, and if none is, a later LoadImage gives one.
@@ -229,31 +219,19 @@ enum class PackKind { Good, Damaged, Undeclared, OtherCg };
 enum class Lz4Damage {
     None,
     Flipped,    // a byte of the file flipped: its digest doesn't match
-    Truncated,  // the file cut by 7 bytes: its size doesn't match
     Short,      // the block of the texels less their last 4 bytes: it decodes to too few
     Malformed,  // the block cut by 7 bytes: it doesn't decode
 };
 
-// The sources, their pages and a manifest in `dir`. Damaged: source 0's page 0 gets a flipped byte
-// and its page 1 isn't written. Undeclared: no pass declarations. OtherCg: the declarations name the
-// game's programs, but Cg programs other than the ones GXM runs for them. groups: the manifest names
-// one page group per source ("src<k>": its three pages), so drawing from one of a source's pages
-// reads the other two ahead; without, it names none (and nothing is read ahead). version: the format
-// written (3 has no group count). overlapping (with groups): two groups per source that share its
-// page 1, "src<k>a" (pages 0 and 1) and "src<k>b" (pages 1 and 2).
-// codec: how the pages are stored (format 5 on); lz4_damage: what is wrong with an LZ4 pack's
-// source 0 page 0. id_damage: which of source 0's digests the manifest has wrong.
-// Format 7 puts every page in one container, pages.bin, last page first (so offsets aren't in the
-// pages' order). A missing page and a file cut short exist only with a file a page: Damaged and
-// Truncated packs are written as format 6 when format 7 is asked for (case_container has format 7's
-// own damage). named (format 8): one named group per source too, "scene:<k>", its pages last
-// first (2, 1, 0), which only preload_group reads ahead.
+// Writes the synthetic sources' pages in a single container, last page first. Damaged flips
+// a byte in each of source 0's first two pages. Undeclared omits pass declarations. OtherCg
+// changes the declared GXM program digest. Draw groups cover each source's pages or, with
+// overlapping enabled, cover 0 to 1 and 1 to 2. Named groups use reverse page order.
 enum class IdDamage { None, Sha256, Xxh3 };
-bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint32_t version = tp::kManifestVersion,
+bool write_pack(const std::string& dir, PackKind kind, bool groups = false,
                 bool overlapping = false, tp::Codec codec = tp::kCodecNone, Lz4Damage lz4_damage = Lz4Damage::None,
                 IdDamage id_damage = IdDamage::None, bool named = false) {
     RADICAL_MKDIR(dir.c_str());
-    if (version >= 7 && (kind == PackKind::Damaged || lz4_damage == Lz4Damage::Truncated)) version = 6;
     for (int s = 0; s < kSources; s++) {
         std::vector<uint8_t>& rgba = g_synth.rgba[s];
         rgba.assign(size_t(kS) * kS * 4, 0);
@@ -269,7 +247,7 @@ bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint
     }
     std::vector<uint8_t> pages, passes, sources;
     int npasses = 0;
-    // Format 7: each page's stored bytes, laid out in the container last page first.
+    // The container lays out the stored ranges in reverse order.
     std::vector<std::vector<uint8_t>> stored_of(size_t(kSources * kPagesPerSource));
     std::vector<std::vector<uint8_t>> record_of(size_t(kSources * kPagesPerSource));
     if (kind != PackKind::Undeclared) {
@@ -325,42 +303,20 @@ bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint
             }
             uint8_t digest[32];
             sha256(stored.data(), stored.size(), digest);
-            char name[32];
-            std::snprintf(name, sizeof name, "s%dp%d.bin", s, p);
-            std::vector<uint8_t> file = stored;
-            if (kind == PackKind::Damaged && first) file[100] ^= 0x40;
-            if (first && lz4_damage == Lz4Damage::Flipped) file[file.size() / 2] ^= 0x40;
-            if (first && lz4_damage == Lz4Damage::Truncated) file.resize(file.size() - 7);
-            if (version >= 7) {
-                // The record: everything but the offset, which comes once the layout is known.
-                std::vector<uint8_t>& rec = record_of[size_t(s * kPagesPerSource + p)];
-                put(rec, side, 2);
-                put(rec, side, 2);
-                put(rec, tp::kRGBA8, 1);
-                put(rec, codec, 1);
-                put(rec, 0, 2);  // container 0
-                put(rec, page.size(), 4);
-                put(rec, stored.size(), 4);
-                rec.insert(rec.end(), digest, digest + 32);
-                stored_of[size_t(s * kPagesPerSource + p)] = file;
-                continue;
-            }
-            if (!(kind == PackKind::Damaged && s == 0 && p == 1) && !write_file(dir + "/" + name, file)) return false;
-            put(pages, std::strlen(name), 2);
-            pages.insert(pages.end(), name, name + std::strlen(name));
-            put(pages, side, 2);
-            put(pages, side, 2);
-            if (version >= 5) {
-                put(pages, tp::kRGBA8, 1);
-                put(pages, codec, 1);
-                put(pages, 0, 2);
-                put(pages, page.size(), 4);
-                put(pages, stored.size(), 4);
-            } else {
-                put(pages, tp::kRGBA8, 4);
-                put(pages, page.size(), 4);
-            }
-            pages.insert(pages.end(), digest, digest + 32);
+            const size_t stored_size = stored.size();
+            if (kind == PackKind::Damaged && s == 0 && p < 2) stored[100] ^= 0x40;
+            if (first && lz4_damage == Lz4Damage::Flipped) stored[stored_size / 2] ^= 0x40;
+            // The record: everything but the offset, which comes once the layout is known.
+            std::vector<uint8_t>& rec = record_of[size_t(s * kPagesPerSource + p)];
+            put(rec, side, 2);
+            put(rec, side, 2);
+            put(rec, tp::kRGBA8, 1);
+            put(rec, codec, 1);
+            put(rec, 0, 2);  // container 0
+            put(rec, page.size(), 4);
+            put(rec, stored_size, 4);
+            rec.insert(rec.end(), digest, digest + 32);
+            stored_of[size_t(s * kPagesPerSource + p)] = std::move(stored);
         }
     for (int s = 0; s < kSources; s++) {
         put(sources, g_synth.png[s].size(), 8);
@@ -368,11 +324,9 @@ bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint
         sha256(g_synth.png[s].data(), g_synth.png[s].size(), digest);
         if (s == 0 && id_damage == IdDamage::Sha256) digest[31] ^= 1;
         sources.insert(sources.end(), digest, digest + 32);
-        if (version >= 6) {
-            xxh3_128(g_synth.png[s].data(), g_synth.png[s].size(), x);
-            if (s == 0 && id_damage == IdDamage::Xxh3) x[15] ^= 1;
-            sources.insert(sources.end(), x, x + 16);
-        }
+        xxh3_128(g_synth.png[s].data(), g_synth.png[s].size(), x);
+        if (s == 0 && id_damage == IdDamage::Xxh3) x[15] ^= 1;
+        sources.insert(sources.end(), x, x + 16);
         put(sources, kS, 2);
         put(sources, kS, 2);
         put(sources, tp::kEdgeRepeat, 4);
@@ -384,32 +338,29 @@ bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint
         }
     }
     std::vector<uint8_t> man = {'R', 'D', 'T', 'X', 'P', 'A', 'C', 'K'};
-    put(man, version, 4);
+    put(man, tp::kManifestVersion, 4);
     put(man, kSources, 4);
     put(man, kSources * kPagesPerSource, 4);
     put(man, npasses, 4);
     put(man, 0, 4);
-    if (named && version < 8) return false;
-    if (version >= 4) put(man, (groups ? kSources * (overlapping ? 2 : 1) : 0) + (named ? kSources : 0), 4);
-    if (version >= 7) {
-        std::vector<uint8_t> box;
-        std::vector<uint64_t> offset(stored_of.size());
-        for (size_t i = stored_of.size(); i-- > 0;) {
-            offset[i] = box.size();
-            box.insert(box.end(), stored_of[i].begin(), stored_of[i].end());
-        }
-        if (!write_file(dir + "/pages.bin", box)) return false;
-        put(man, 1, 4);  // one container
-        const std::string name = "pages.bin";
-        put(man, name.size(), 2);
-        man.insert(man.end(), name.begin(), name.end());
-        put(man, box.size(), 8);
-        for (size_t i = 0; i < record_of.size(); i++) {
-            const std::vector<uint8_t>& rec = record_of[i];
-            pages.insert(pages.end(), rec.begin(), rec.end() - 32);
-            put(pages, offset[i], 8);
-            pages.insert(pages.end(), rec.end() - 32, rec.end());
-        }
+    put(man, (groups ? kSources * (overlapping ? 2 : 1) : 0) + (named ? kSources : 0), 4);
+    std::vector<uint8_t> box;
+    std::vector<uint64_t> offset(stored_of.size());
+    for (size_t i = stored_of.size(); i-- > 0;) {
+        offset[i] = box.size();
+        box.insert(box.end(), stored_of[i].begin(), stored_of[i].end());
+    }
+    if (!write_file(dir + "/pages.bin", box)) return false;
+    put(man, 1, 4);  // one container
+    const std::string name = "pages.bin";
+    put(man, name.size(), 2);
+    man.insert(man.end(), name.begin(), name.end());
+    put(man, box.size(), 8);
+    for (size_t i = 0; i < record_of.size(); i++) {
+        const std::vector<uint8_t>& rec = record_of[i];
+        pages.insert(pages.end(), rec.begin(), rec.end() - 32);
+        put(pages, offset[i], 8);
+        pages.insert(pages.end(), rec.end() - 32, rec.end());
     }
     man.insert(man.end(), pages.begin(), pages.end());
     man.insert(man.end(), passes.begin(), passes.end());
@@ -423,12 +374,12 @@ bool write_pack(const std::string& dir, PackKind kind, bool groups = false, uint
             put(man, kPagesPerSource, 4);
             for (int p = kPagesPerSource; p-- > 0;) put(man, s * kPagesPerSource + p, 2);
         }
-    if (groups && version >= 4)
+    if (groups)
         for (int s = 0; s < kSources; s++) {
             auto group = [&](const std::string& name, int first, int count) {
                 put(man, name.size(), 2);
                 man.insert(man.end(), name.begin(), name.end());
-                if (version >= 8) put(man, 0, 4);  // flags: a draw group
+                put(man, 0, 4);  // flags: a draw group
                 put(man, count, 4);
                 for (int p = first; p < first + count; p++) put(man, s * kPagesPerSource + p, 2);
             };
@@ -878,13 +829,13 @@ void case_pages(const std::string& bad_dir) {
     Owned own;
     Texture2D *s = stand_in(own, 0, 0), *r = decoded(own, 0, 0);
     Mesh* q0 = frame_quad(own, 0, 3, 3);   // in the damaged page
-    Mesh* q2 = frame_quad(own, 2, 30, 30);  // in the missing page
+    Mesh* q2 = frame_quad(own, 2, 30, 30);  // in the second damaged page
     const uint64_t before = outcome(tp::Outcome::DecodedPage);
     expect_same("pages: a damaged page", draw_now({{q0, material(own, s)}}), draw_now({{q0, material(own, r)}}));
     check(outcome(tp::Outcome::DecodedPage) == before + 1 && !tp::is_stand_in(s) && tp::page_state(0).bad,
           "pages: ... was refused for good, and its draw fell back to the source mesh and texture");
     Texture2D* s2 = stand_in(own, 0, 0);
-    expect_same("pages: a missing page", draw_now({{q2, material(own, s2)}}), draw_now({{q2, material(own, r)}}));
+    expect_same("pages: another damaged page", draw_now({{q2, material(own, s2)}}), draw_now({{q2, material(own, r)}}));
     check(!tp::is_stand_in(s2) && tp::page_state(1).bad, "pages: ... fell back too");
     info("pages: a page the device has no memory for is retried, not marked unusable; a PC device can't be made to fail "
          "an allocation on purpose, so that path isn't drawn here");
@@ -1445,51 +1396,56 @@ void case_digest(const std::string& dir) {
                                          "), another is refused (" + (refused ? "yes" : "no") + ")");
 }
 
-// A format 5 manifest of one source and one page with these sides (the page file isn't written).
-bool write_cap_manifest(const std::string& path, int source_side, int page_side) {
+// A manifest with one source and one page for the parser's dimension checks.
+std::vector<uint8_t> cap_manifest(int source_side, int page_side) {
     std::vector<uint8_t> man = {'R', 'D', 'T', 'X', 'P', 'A', 'C', 'K'};
-    put(man, 5, 4);
+    put(man, tp::kManifestVersion, 4);
     put(man, 1, 4);
     put(man, 1, 4);
     put(man, 0, 4);
     put(man, 0, 4);
     put(man, 0, 4);  // groups
+    put(man, 1, 4);  // containers
+    const uint64_t bytes = uint64_t(page_side) * page_side * 4;
     const std::string name = "big.bin";
     put(man, name.size(), 2);
     man.insert(man.end(), name.begin(), name.end());
+    put(man, bytes, 8);
     put(man, uint32_t(page_side), 2);
     put(man, uint32_t(page_side), 2);
-    put(man, tp::kRGBA8, 4);  // format 5: the format, kCodecNone and two zeros
-    put(man, uint64_t(page_side) * uint64_t(page_side) * 4, 4);
-    put(man, uint64_t(page_side) * uint64_t(page_side) * 4, 4);  // stored
-    for (int i = 0; i < 32; i++) man.push_back(0);
+    put(man, tp::kRGBA8, 1);
+    put(man, tp::kCodecNone, 1);
+    put(man, 0, 2);  // container index
+    put(man, bytes, 4);
+    put(man, bytes, 4);  // stored
+    put(man, 0, 8);  // offset
+    man.insert(man.end(), 32, 0);  // page SHA-256
     put(man, 1, 8);
-    for (int i = 0; i < 32; i++) man.push_back(0);
+    man.insert(man.end(), 32 + 16, 0);  // source SHA-256 and XXH3-128
     put(man, uint32_t(source_side), 2);
     put(man, uint32_t(source_side), 2);
     put(man, tp::kEdgeNone, 4);
     put(man, 1, 4);
     for (int v : {0, 0, 1, 1, 0}) put(man, uint32_t(v), 2);
     put(man, 0, 2);
-    return write_file(path, man);
+    return man;
 }
 
 // Finding 6: pages no backend can make, and sources over the format's side, are refused when the
 // manifest is read, before any page is.
-void case_caps(const std::string& root, const std::string& dir) {
+void case_caps(const std::string& dir) {
     struct Cap {
         const char* what;
         int source, page;
     };
     const Cap caps[] = {{"an 8192x8192 page", 8192, 8192}, {"a 32768x32768 source", 32768, 16}};
     for (const Cap& c : caps) {
-        const std::string path = root + "/cap-" + std::to_string(c.source) + "-" + std::to_string(c.page) + ".bin";
-        if (!write_cap_manifest(path, c.source, c.page)) {
-            check(false, std::string("caps: ") + c.what + ": the manifest is written");
-            continue;
-        }
-        const bool opened = tp::open(path, tp::kNoBudget);
-        check(!opened, std::string("caps: a manifest with ") + c.what + " is refused");
+        const auto data = cap_manifest(c.source, c.page);
+        tp::Manifest manifest;
+        std::string why;
+        const bool parsed = tp::parse_manifest(data.data(), data.size(), manifest, why);
+        check(!parsed && why.find(c.page > tp::kMaxPageSide ? "over the 4096" : "over 16384") != std::string::npos,
+              std::string("caps: a manifest with ") + c.what + " is refused: " + why);
     }
     tp::close();
     if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
@@ -1555,7 +1511,7 @@ void case_binding(const std::string& root, const std::string& dir) {
 void case_pinned(const std::string& root) {
 #ifdef __vita__
     (void)root;
-    info("pinned: the Vita has no relative opens: pages are opened by path, and their type and size are checked on the fd");
+    info("pinned: the Vita has no relative opens: containers are opened by path and held open for page reads");
 #else
     auto rename_dir = [](const std::string& from, const std::string& to) { return std::rename(from.c_str(), to.c_str()) == 0; };
     std::string dir;
@@ -1588,9 +1544,9 @@ void case_pinned(const std::string& root) {
 // compared with the decoded source.
 void case_preload(const std::string& root) {
     auto z = [](uint64_t v) { return std::to_string(v); };
-    const std::string grouped = root + "/grouped", damaged = root + "/grouped-damaged", v3 = root + "/format3";
+    const std::string grouped = root + "/grouped", damaged = root + "/grouped-damaged", ungrouped = root + "/ungrouped";
     if (!write_pack(grouped, PackKind::Good, true) || !write_pack(damaged, PackKind::Damaged, true) ||
-        !write_pack(v3, PackKind::Good, false, 3)) {
+        !write_pack(ungrouped, PackKind::Good)) {
         check(false, "preload: the grouped packs are written");
         return;
     }
@@ -1633,14 +1589,14 @@ void case_preload(const std::string& root) {
     // Damage the worker finds is never used: the main thread reads the page itself and refuses it.
     if (tp::open(damaged + "/manifest.bin", tp::kNoBudget)) {
         Owned own;
-        draw_frame(own, 0, 4, "a draw from source 0's page 2 (its group's pages 0 and 1 are damaged and missing)");
+        draw_frame(own, 0, 4, "a draw from source 0's page 2 (its group's pages 0 and 1 are damaged)");
         tp::preload_settle(5);
         const tp::Snapshot a = tp::snapshot();
         draw_frame(own, 0, 0, "a draw from the damaged page");
         const tp::Snapshot b = tp::snapshot();
         check(a.preload_queued == 2 && a.preload_failed == 2 && b.preload_hits == 0 && tp::page_state(0).bad &&
                   b.outcomes[int(tp::Outcome::DecodedPage)] >= 1,
-              "preload: the worker's reads of the damaged and the missing page failed (" + z(a.preload_failed) + "), nothing it "
+              "preload: the worker's reads of both damaged pages failed (" + z(a.preload_failed) + "), nothing it "
               "read was used (" + z(b.preload_hits) + " hits), and the main thread refused the damaged page and decoded");
         tp::log_run_end();
     }
@@ -1681,22 +1637,22 @@ void case_preload(const std::string& root) {
             tp::log_run_end();
         }
     }
-    // Turned off, and a format 3 manifest (no groups): every page is read at its draw.
+    // Turned off, and a manifest with no groups: every page is read at its draw.
     {
         tp::OpenOptions off;
         off.preload_bytes = 0;
         for (int which = 0; which < 2; which++) {
-            const std::string path = (which == 0 ? grouped : v3) + "/manifest.bin";
+            const std::string path = (which == 0 ? grouped : ungrouped) + "/manifest.bin";
             if (!tp::open(path, tp::kNoBudget, which == 0 ? off : tp::OpenOptions())) {
-                check(false, "preload: " + std::string(which == 0 ? "the grouped pack" : "the format 3 pack") + " opens");
+                check(false, "preload: " + std::string(which == 0 ? "the grouped pack" : "the ungrouped pack") + " opens");
                 continue;
             }
             Owned own;
-            draw_frame(own, 0, 0, which == 0 ? "page 0, loading ahead off" : "page 0 from a format 3 pack");
-            draw_frame(own, 0, 2, which == 0 ? "page 1, loading ahead off" : "page 1 from a format 3 pack");
+            draw_frame(own, 0, 0, which == 0 ? "page 0, loading ahead off" : "page 0 from an ungrouped pack");
+            draw_frame(own, 0, 2, which == 0 ? "page 1, loading ahead off" : "page 1 from an ungrouped pack");
             const tp::Snapshot a = tp::snapshot();
             check(!tp::preloading() && a.preload_queued == 0 && a.main_loads == 2 && a.preload_hits == 0,
-                  std::string("preload: ") + (which == 0 ? "with preload_bytes 0" : "a format 3 manifest opens, and") +
+                  std::string("preload: ") + (which == 0 ? "with preload_bytes 0" : "without groups") +
                       " nothing is read ahead (" + z(a.main_loads) + " main-thread loads)");
             tp::log_run_end();
         }
@@ -1713,7 +1669,7 @@ void case_preload(const std::string& root) {
 
     // The fixes of loading ahead's review (radical#30). Each failed, or couldn't be made to happen, before.
     const std::string overlap = root + "/grouped-overlap";
-    if (!write_pack(overlap, PackKind::Good, true, tp::kManifestVersion, true)) {
+    if (!write_pack(overlap, PackKind::Good, true, true)) {
         check(false, "preload: the pack with overlapping groups is written");
         return;
     }
@@ -1834,7 +1790,7 @@ void case_preload(const std::string& root) {
     }
 }
 
-// LZ4 pages (manifest format 5): read on the main thread and prepared on the worker, the very
+// LZ4 pages: read on the main thread and prepared on the worker, the very
 // texels; damage refused on both, before or by the decode.
 // Groups the game's code names (texture_pack::preload_group, the icall Radical.TexturePack.Preload):
 // read ahead when named, never at a draw; queued in the group's order within the budget's headroom;
@@ -1845,9 +1801,9 @@ void case_preload(const std::string& root) {
 void case_named(const std::string& root) {
     auto z = [](uint64_t v) { return std::to_string(v); };
     const std::string dir = root + "/named", both = root + "/named-and-draw";
-    if (!write_pack(dir, PackKind::Good, false, tp::kManifestVersion, false, tp::kCodecNone, Lz4Damage::None, IdDamage::None,
+    if (!write_pack(dir, PackKind::Good, false, false, tp::kCodecNone, Lz4Damage::None, IdDamage::None,
                     true) ||
-        !write_pack(both, PackKind::Good, true, tp::kManifestVersion, false, tp::kCodecNone, Lz4Damage::None, IdDamage::None,
+        !write_pack(both, PackKind::Good, true, false, tp::kCodecNone, Lz4Damage::None, IdDamage::None,
                     true)) {
         check(false, "named: the packs are written");
         return;
@@ -1869,7 +1825,7 @@ void case_named(const std::string& root) {
     check(tp::preload_group("scene:0", tp::PreloadPriority::kNow) == -1, "named: with no pack open, naming a group is -1");
     if (tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
         Owned own;
-        check(tp::manifest().version == 8 && tp::preloading(), "named: a format 8 pack with named groups only reads ahead");
+        check(tp::preloading(), "named: a format 8 pack with named groups only reads ahead");
         // A draw from a named group's page reads nothing ahead.
         draw_frame(own, 1, 0, "source 1's page 0, in no draw group");
         tp::preload_settle(5);
@@ -2089,9 +2045,9 @@ void case_named(const std::string& root) {
 
 void case_lz4(const std::string& root) {
     auto z = [](uint64_t v) { return std::to_string(v); };
-    const std::string good = root + "/lz4", v4 = root + "/lz4-format4";
-    if (!write_pack(good, PackKind::Good, true, tp::kManifestVersion, false, tp::kCodecLz4) || !write_pack(v4, PackKind::Good, true, 4)) {
-        check(false, "lz4: the LZ4 pack and the format 4 pack are written");
+    const std::string good = root + "/lz4", plain = root + "/lz4-uncompressed";
+    if (!write_pack(good, PackKind::Good, true, false, tp::kCodecLz4) || !write_pack(plain, PackKind::Good, true)) {
+        check(false, "lz4: the compressed and uncompressed packs are written");
         return;
     }
     // Every frame of every source, one frame a draw (a trim between, as the player's frame end).
@@ -2153,12 +2109,13 @@ void case_lz4(const std::string& root) {
             check(false, "lz4: the LZ4 pack opens with a one-page cap");
         }
     }
-    if (tp::open(v4 + "/manifest.bin", tp::kNoBudget)) {
-        draw_all("the same pack as format 4", to_page, draws);
-        check(to_page == draws && tp::manifest().version == 4 && tp::snapshot().bad == 0,
-              "lz4: a format 4 pack (uncompressed, no codecs) still opens and draws from its pages (" + z(uint64_t(to_page)) +
-                  " of " + z(uint64_t(draws)) + ")");
+    if (tp::open(plain + "/manifest.bin", tp::kNoBudget)) {
+        draw_all("the same pack uncompressed", to_page, draws);
+        check(to_page == draws && tp::snapshot().bad == 0,
+              "lz4: the uncompressed pack draws from its pages (" + z(uint64_t(to_page)) + " of " + z(uint64_t(draws)) + ")");
         tp::log_run_end();
+    } else {
+        check(false, "lz4: the uncompressed pack opens");
     }
     // Damage in source 0's page 0. Each pack is drawn twice: once with the page read on the worker
     // (a draw from page 1 queues the group), once on the main thread (no loading ahead).
@@ -2168,12 +2125,11 @@ void case_lz4(const std::string& root) {
         const char* what;
     };
     const Bad bads[] = {{Lz4Damage::Flipped, "lz4-flipped", "a flipped byte in the LZ4 file"},
-                        {Lz4Damage::Truncated, "lz4-truncated", "the LZ4 file cut short"},
                         {Lz4Damage::Short, "lz4-short", "a block (its digest declared) of 4 bytes fewer than the page"},
                         {Lz4Damage::Malformed, "lz4-malformed", "a malformed block (its digest declared)"}};
     for (const Bad& b : bads) {
         const std::string dir = root + "/" + b.name;
-        if (!write_pack(dir, PackKind::Good, true, tp::kManifestVersion, false, tp::kCodecLz4, b.d)) {
+        if (!write_pack(dir, PackKind::Good, true, false, tp::kCodecLz4, b.d)) {
             check(false, std::string("lz4: the pack with ") + b.what + " is written");
             continue;
         }
@@ -2215,26 +2171,24 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out) {
     return tp::read_whole_file(path, size_t(64) << 20, out, why);
 }
 
-// Pages in one container (manifest format 7).
+// Pages in one container.
 void case_container(const std::string& root) {
     auto z = [](uint64_t v) { return std::to_string(v); };
-    const std::string good = root + "/container", f6 = root + "/container-format6", flipped = root + "/container-flipped",
+    const std::string good = root + "/container", flipped = root + "/container-flipped",
                       gone = root + "/container-missing", shorter = root + "/container-short", longer = root + "/container-long";
-    bool written = write_pack(good, PackKind::Good, true, 7, false, tp::kCodecLz4) &&
-                   write_pack(f6, PackKind::Good, true, 6, false, tp::kCodecLz4);
+    bool written = write_pack(good, PackKind::Good, true, false, tp::kCodecLz4);
     for (const std::string& d : {flipped, gone, shorter, longer})
-        written = written && write_pack(d, PackKind::Good, true, tp::kManifestVersion, false, tp::kCodecLz4);
+        written = written && write_pack(d, PackKind::Good, true, false, tp::kCodecLz4);
     if (!written) {
         check(false, "container: the packs are written");
         return;
     }
-    // Every frame of every source, read on both threads, from one container and from a file a page.
-    for (const std::string& dir : {good, f6}) {
-        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
-            check(false, "container: " + dir + " opens");
-            continue;
+    // Every frame of every source, read on both threads from one container.
+    {
+        if (!tp::open(good + "/manifest.bin", tp::kNoBudget)) {
+            check(false, "container: " + good + " opens");
+            return;
         }
-        const bool boxed = tp::manifest().in_containers();
         Owned own;
         int to_page = 0, draws = 0;
         for (int k = 0; k < kSources; k++)
@@ -2248,23 +2202,16 @@ void case_container(const std::string& root) {
                 const auto got = draw_now({{q, material(own, s)}});
                 to_page += redirected() == red + 1;
                 draws++;
-                expect_same(std::string("container: ") + (boxed ? "format 7" : "format 6") + ", source " + z(uint64_t(k)) +
+                expect_same("container: source " + z(uint64_t(k)) +
                                 " frame " + z(uint64_t(f)),
                             got, draw_now({{q, material(own, r)}}));
                 tp::trim();
                 tp::preload_settle(5);
             }
         const tp::Snapshot a = tp::snapshot();
-        if (boxed)
-            check(tp::manifest().version == 7 && to_page == draws && a.bad == 0 && a.main_loads >= 1 && a.preload_hits >= 1 &&
-                      a.main_open_seconds == 0 && a.worker_open_seconds == 0 && a.main_io == a.main_loads,
-                  "container: format 7, every draw went to its page (" + z(uint64_t(to_page)) + " of " + z(uint64_t(draws)) + "), " +
-                      z(a.main_loads) + " read on the main thread and " + z(a.preload_hits) + " on the worker, no file opened " +
-                      "for a page, the worker kept off the device for each main read (" + z(a.main_io) + ")");
-        else
-            check(tp::manifest().version == 6 && to_page == draws && a.bad == 0 && a.main_open_seconds + a.worker_open_seconds > 0,
-                  "container: format 6 still draws from a file a page (" + z(uint64_t(to_page)) + " of " + z(uint64_t(draws)) +
-                      "), its opens timed apart");
+        check(to_page == draws && a.bad == 0 && a.main_loads >= 1 && a.preload_hits >= 1 && a.main_io == a.main_loads,
+              "container: every draw went to its page (" + z(uint64_t(to_page)) + " of " + z(uint64_t(draws)) + "), " +
+                  z(a.main_loads) + " read on the main thread and " + z(a.preload_hits) + " on the worker");
         tp::log_run_end();
         tp::close();
     }
@@ -2344,15 +2291,13 @@ void case_container(const std::string& root) {
 #endif
 }
 
-// Which bytes are a source: format 6 by size and XXH3-128, formats 3 to 5 by size and SHA-256.
+// Source matching uses the encoded size and XXH3-128.
 void case_identity(const std::string& root) {
     auto z = [](uint64_t v) { return std::to_string(v); };
-    const std::string v6 = root + "/id-format6", v5 = root + "/id-format5", bad_x = root + "/id-wrong-xxh3",
-                      bad_s6 = root + "/id-wrong-sha256", bad_s5 = root + "/id-format5-wrong-sha256";
-    if (!write_pack(v6, PackKind::Good, false, 6) || !write_pack(v5, PackKind::Good, false, 5) ||
-        !write_pack(bad_x, PackKind::Good, false, 6, false, tp::kCodecNone, Lz4Damage::None, IdDamage::Xxh3) ||
-        !write_pack(bad_s6, PackKind::Good, false, 6, false, tp::kCodecNone, Lz4Damage::None, IdDamage::Sha256) ||
-        !write_pack(bad_s5, PackKind::Good, false, 5, false, tp::kCodecNone, Lz4Damage::None, IdDamage::Sha256)) {
+    const std::string good = root + "/identity", bad_x = root + "/id-wrong-xxh3", bad_sha = root + "/id-wrong-sha256";
+    if (!write_pack(good, PackKind::Good) ||
+        !write_pack(bad_x, PackKind::Good, false, false, tp::kCodecNone, Lz4Damage::None, IdDamage::Xxh3) ||
+        !write_pack(bad_sha, PackKind::Good, false, false, tp::kCodecNone, Lz4Damage::None, IdDamage::Sha256)) {
         check(false, "identity: the packs are written");
         return;
     }
@@ -2369,12 +2314,11 @@ void case_identity(const std::string& root) {
         source = ok ? t->pack_source : -1;
         return ok && tp::is_stand_in(t);
     };
-    for (const std::string& dir : {v6, v5}) {
-        const uint32_t version = dir == v6 ? 6 : 5;
-        const std::string at = "identity, format " + z(version) + ": ";
-        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget) || tp::manifest().version != version) {
+    {
+        const std::string at = "identity: ";
+        if (!tp::open(good + "/manifest.bin", tp::kNoBudget)) {
             check(false, at + "the pack opens");
-            continue;
+            return;
         }
         Owned own;
         for (int k = 0; k < kSources; k++) {
@@ -2414,19 +2358,15 @@ void case_identity(const std::string& root) {
     }
     struct Wrong {
         std::string dir;
-        uint32_t version;
         bool adopted;
         const char* what;
     };
     const Wrong wrongs[] = {
-        {bad_x, 6, false, "a format 6 manifest with source 0's XXH3-128 wrong (its SHA-256 right): its bytes make no stand-in"},
-        {bad_s6, 6, true,
-         "a format 6 manifest with source 0's SHA-256 wrong (its XXH3-128 right): its bytes make a stand-in (the engine matches "
-         "by XXH3-128; the full draw check checks the SHA-256 too)"},
-        {bad_s5, 5, false, "a format 5 manifest with source 0's SHA-256 wrong: its bytes make no stand-in"},
+        {bad_x, false, "source 0 with a wrong XXH3-128 makes no stand-in"},
+        {bad_sha, true, "source 0 with the correct XXH3-128 and a wrong SHA-256 makes a stand-in"},
     };
     for (const Wrong& w : wrongs) {
-        if (!tp::open(w.dir + "/manifest.bin", tp::kNoBudget) || tp::manifest().version != w.version) {
+        if (!tp::open(w.dir + "/manifest.bin", tp::kNoBudget)) {
             check(false, std::string("identity: ") + w.what + ": the pack opens");
             continue;
         }
@@ -2516,16 +2456,16 @@ void case_hint(const std::string& root) {
             return true;
         };
     };
-    for (uint32_t version : {6u, 5u}) {
-        const std::string at = "hint, format " + z(version) + ": ", dir = root + "/hint-format" + z(version);
+    auto run = [&] {
+        const std::string at = "hint: ", dir = root + "/hint-pair";
         g_png_override[0] = a;
         g_png_override[1] = b;
-        const bool written = write_pack(dir, PackKind::Good, false, version);
+        const bool written = write_pack(dir, PackKind::Good);
         g_png_override[0].clear();
         g_png_override[1].clear();
-        if (!written || !tp::open(dir + "/manifest.bin", tp::kNoBudget) || tp::manifest().version != version) {
+        if (!written || !tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
             check(false, at + "the pack of A and B opens");
-            continue;
+            return;
         }
         std::vector<uint8_t> ref;  // B (and A: one image) decoded as LoadImage decodes it
         {
@@ -2570,7 +2510,10 @@ void case_hint(const std::string& root) {
             check(direct && direct->pack_source == 1 && materializes(direct), at + "then B's own array materializes B's image");
         }
         tp::close();
-        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) continue;
+        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
+            check(false, at + "the pack of A and B reopens");
+            return;
+        }
         {
             Owned owned;
             own = &owned;
@@ -2586,7 +2529,10 @@ void case_hint(const std::string& root) {
                   at + "B's TextAsset loaded later: B's own array makes a stand-in by its hint, and it materializes B's image");
         }
         tp::close();
-        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) continue;
+        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
+            check(false, at + "the pack of A and B reopens");
+            return;
+        }
         {
             // A reread that gives other bytes (A's, for source B) is dropped when it is read.
             Owned owned;
@@ -2608,7 +2554,10 @@ void case_hint(const std::string& root) {
                        "B's image");
         }
         tp::close();
-        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) continue;
+        if (!tp::open(dir + "/manifest.bin", tp::kNoBudget)) {
+            check(false, at + "the pack of A and B reopens");
+            return;
+        }
         {
             Owned owned;
             own = &owned;
@@ -2619,14 +2568,15 @@ void case_hint(const std::string& root) {
             const bool ok = materializes(t);
             check(ok && tp::snapshot().reread_rejected == before.reread_rejected + 1 && reads[&ta_b] > 0,
                   at + "a stand-in of B whose reread gives A's bytes, B's TextAsset loaded: the reread is dropped for B's "
-                       "TextAsset (found by its " + std::string(version >= 6 ? "XXH3-128" : "SHA-256") + "), and B's image");
+                       "TextAsset found by its XXH3-128, and B's image");
             const tp::Snapshot mid = tp::snapshot();
             Texture2D* again = adopt(b, nullptr, nullptr);
             check(again && tp::snapshot().text_known == mid.text_known + 1 && materializes(again),
                   at + "B's bytes again: its TextAsset is known, not looked for");
         }
         tp::log_run_end();
-    }
+    };
+    run();
     tp::set_text_assets_for_tests({}, nullptr);
     tp::close();
     for (int k = 0; k < kSources; k++) g_synth.png[k] = saved[k];
@@ -2692,7 +2642,7 @@ void texture_pack_synthetic(const std::string& dir_in, const std::string& cases,
         tp::log_run_end();
     }
     if (want("caps")) {
-        case_caps(dir_in, dir);
+        case_caps(dir);
         tp::log_run_end();
     }
     if (want("binding")) case_binding(dir_in, dir);

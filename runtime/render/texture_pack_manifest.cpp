@@ -10,7 +10,7 @@ int texel_bytes(TexelFormat f) { return f == kRGBA4444 ? 2 : 4; }
 std::string page_location(const Manifest& m, size_t page) {
     if (page >= m.pages.size()) return "page " + std::to_string(page);
     const ManifestPage& p = m.pages[page];
-    if (p.container < 0 || size_t(p.container) >= m.containers.size()) return p.file;
+    if (size_t(p.container) >= m.containers.size()) return "page " + std::to_string(page);
     return m.containers[size_t(p.container)].file + "@" + std::to_string((unsigned long long)p.offset);
 }
 
@@ -107,73 +107,52 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
     Reader r{data, size};
     char magic[8];
     if (!r.take(magic, 8) || std::memcmp(magic, "RDTXPACK", 8) != 0) return fail(why, "not a texture pack manifest");
-    const uint32_t version = r.u32(), nsources = r.u32(), npages = r.u32(), npasses = r.u32(), flags = r.u32();
+    const uint32_t version = r.u32();
     if (r.bad) return fail(why, "truncated header");
-    if (version < kOldestManifestVersion || version > kManifestVersion)
-        return fail(why, "version " + std::to_string(version) + ", not " + std::to_string(kOldestManifestVersion) + " to " +
-                             std::to_string(kManifestVersion));
-    const uint32_t ngroups = version >= 4 ? r.u32() : 0;
-    const uint32_t ncontainers = version >= 7 ? r.u32() : 0;
+    if (version != kManifestVersion)
+        return fail(why, "unsupported texture pack format " + std::to_string(version) + " (expected " +
+                             std::to_string(kManifestVersion) + ")");
+    const uint32_t nsources = r.u32(), npages = r.u32(), npasses = r.u32(), flags = r.u32();
+    const uint32_t ngroups = r.u32(), ncontainers = r.u32();
     if (r.bad) return fail(why, "truncated header");
-    out.version = version;
     if (flags != 0) return fail(why, "unknown flags");
     if (ngroups > kMaxGroups) return fail(why, std::to_string(ngroups) + " groups: more than " + std::to_string(kMaxGroups));
     if (npages > kMaxPages) return fail(why, std::to_string(npages) + " pages: more than " + std::to_string(kMaxPages));
     if (nsources > kMaxSources) return fail(why, std::to_string(nsources) + " sources: more than " + std::to_string(kMaxSources));
     if (npasses > kMaxPasses) return fail(why, std::to_string(npasses) + " passes: more than " + std::to_string(kMaxPasses));
-    // Format 7's containers. The smallest record is 2 + 1 + 8 bytes.
-    if (version >= 7) {
-        if (ncontainers > kMaxContainers)
-            return fail(why, std::to_string(ncontainers) + " containers: more than " + std::to_string(kMaxContainers));
-        if (ncontainers == 0 && npages > 0) return fail(why, "pages and no container");
-        if (ncontainers > r.left() / 11) return fail(why, std::to_string(ncontainers) + " containers don't fit the file");
-        out.containers.resize(ncontainers);
-        for (uint32_t i = 0; i < ncontainers; i++) {
-            ManifestContainer& c = out.containers[i];
-            const std::string at = "container " + std::to_string(i);
-            if (!r.name(r.u16(), c.file)) return fail(why, at + ": bad name length");
-            if (!valid_name(c.file, true)) return fail(why, at + ": bad file name");
-            c.size = r.u64();
-            if (r.bad) return fail(why, "truncated container records");
-            if (c.size == 0) return fail(why, at + ": no bytes");
-            // Names are ASCII ([A-Za-z0-9_.-]), and the PC's and the Vita's file systems (NTFS opened
-            // case-insensitively, exFAT on ux0:) take "pages.bin" and "PAGES.BIN" for one file: names
-            // equal but for case are the same name.
-            for (uint32_t k = 0; k < i; k++)
-                if (same_name_folded(out.containers[k].file, c.file))
-                    return fail(why, at + ": the same name as container " + std::to_string(k) + " (letter case aside)");
-        }
+    // The smallest container record is 2 + 1 + 8 bytes.
+    if (ncontainers > kMaxContainers)
+        return fail(why, std::to_string(ncontainers) + " containers: more than " + std::to_string(kMaxContainers));
+    if (ncontainers == 0 && npages > 0) return fail(why, "pages and no container");
+    if (ncontainers > r.left() / 11) return fail(why, std::to_string(ncontainers) + " containers don't fit the file");
+    out.containers.resize(ncontainers);
+    for (uint32_t i = 0; i < ncontainers; i++) {
+        ManifestContainer& c = out.containers[i];
+        const std::string at = "container " + std::to_string(i);
+        if (!r.name(r.u16(), c.file)) return fail(why, at + ": bad name length");
+        if (!valid_name(c.file, true)) return fail(why, at + ": bad file name");
+        c.size = r.u64();
+        if (r.bad) return fail(why, "truncated container records");
+        if (c.size == 0) return fail(why, at + ": no bytes");
+        // Names are ASCII ([A-Za-z0-9_.-]), and the PC's and the Vita's file systems (NTFS opened
+        // case-insensitively, exFAT on ux0:) take "pages.bin" and "PAGES.BIN" for one file: names
+        // equal but for case are the same name.
+        for (uint32_t k = 0; k < i; k++)
+            if (same_name_folded(out.containers[k].file, c.file))
+                return fail(why, at + ": the same name as container " + std::to_string(k) + " (letter case aside)");
     }
-    // The smallest page record is 2 + 1 + 44 bytes (formats 5 and 6: 2 + 1 + 48; format 7: 56), the
-    // smallest pass 132 and the smallest source 52 (format 6 on: 68): counts beyond what the file can
-    // hold are damage, found before anything is allocated.
-    const size_t min_page = version >= 7 ? 56 : version >= 5 ? 51 : 47;
-    if (npages > r.left() / min_page) return fail(why, std::to_string(npages) + " pages don't fit the file");
+    if (npages > r.left() / 56) return fail(why, std::to_string(npages) + " pages don't fit the file");
     out.pages.resize(npages);
     for (uint32_t i = 0; i < npages; i++) {
         ManifestPage& pg = out.pages[i];
         const std::string at = "page " + std::to_string(i);
-        if (version < 7) {
-            if (!r.name(r.u16(), pg.file)) return fail(why, at + ": bad name length");
-            if (!valid_name(pg.file, true)) return fail(why, at + ": bad file name");
-        }
         pg.width = r.u16();
         pg.height = r.u16();
-        uint32_t fmt, codec = kCodecNone, zero = 0;
-        if (version >= 7) {
-            fmt = r.u8();
-            codec = r.u8();
-            pg.container = r.u16();
-        } else if (version >= 5) {
-            fmt = r.u8();
-            codec = r.u8();
-            zero = r.u16();
-        } else {
-            fmt = r.u32();  // the format byte and three zeros
-        }
+        const uint8_t fmt = r.u8(), codec = r.u8();
+        pg.container = r.u16();
         pg.bytes = r.u32();
-        pg.stored = version >= 5 ? r.u32() : pg.bytes;
-        if (version >= 7) pg.offset = r.u64();
+        pg.stored = r.u32();
+        pg.offset = r.u64();
         r.take(pg.sha256, 32);
         if (r.bad) return fail(why, "truncated page records");
         if (pg.width < 1 || pg.height < 1) return fail(why, at + ": bad size");
@@ -185,7 +164,6 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
         pg.format = TexelFormat(fmt);
         if (uint64_t(pg.width) * uint64_t(pg.height) * uint64_t(texel_bytes(pg.format)) != pg.bytes)
             return fail(why, at + ": byte count isn't width x height x texel size");
-        if (zero != 0) return fail(why, at + ": reserved bytes not 0");
         if (codec != kCodecNone && codec != kCodecLz4) return fail(why, at + ": unknown codec " + std::to_string(codec));
         pg.codec = Codec(codec);
         if (pg.codec == kCodecNone && pg.stored != pg.bytes)
@@ -193,15 +171,13 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
         if (pg.codec == kCodecLz4 && (pg.stored == 0 || pg.stored > lz4_bound(pg.bytes)))
             return fail(why, at + ": " + std::to_string(pg.stored) + " LZ4 bytes, not 1 to " + std::to_string(lz4_bound(pg.bytes)) +
                                  " for " + std::to_string(pg.bytes));
-        if (version >= 7) {
-            if (pg.container >= int(ncontainers)) return fail(why, at + ": no container " + std::to_string(pg.container));
-            const uint64_t size = out.containers[size_t(pg.container)].size;
-            if (pg.offset > size || pg.stored > size - pg.offset)
-                return fail(why, at + ": bytes " + std::to_string(pg.offset) + " + " + std::to_string(pg.stored) +
-                                     " are past its container's " + std::to_string(size));
-        }
+        if (pg.container >= int(ncontainers)) return fail(why, at + ": no container " + std::to_string(pg.container));
+        const uint64_t size = out.containers[size_t(pg.container)].size;
+        if (pg.offset > size || pg.stored > size - pg.offset)
+            return fail(why, at + ": bytes " + std::to_string(pg.offset) + " + " + std::to_string(pg.stored) +
+                                 " are past its container's " + std::to_string(size));
     }
-    if (version >= 7) {
+    {
         // Each container is exactly its pages: no two ranges overlap, and they add up to its size.
         std::vector<uint32_t> order(npages);
         for (uint32_t i = 0; i < npages; i++) order[i] = i;
@@ -249,15 +225,14 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
             if (std::memcmp(out.passes[k].vs_sha256, ps.vs_sha256, 32) == 0 && std::memcmp(out.passes[k].ps_sha256, ps.ps_sha256, 32) == 0)
                 return fail(why, at + ": the same programs as pass " + std::to_string(k));
     }
-    const size_t min_source = version >= 6 ? 68 : 52;
-    if (nsources > r.left() / min_source) return fail(why, std::to_string(nsources) + " sources don't fit the file");
+    if (nsources > r.left() / 68) return fail(why, std::to_string(nsources) + " sources don't fit the file");
     out.sources.resize(nsources);
     uint64_t frames_total = 0;
     for (uint32_t s = 0; s < nsources; s++) {
         ManifestSource& src = out.sources[s];
         src.size = r.u64();
         r.take(src.sha256, 32);
-        if (version >= 6) r.take(src.xxh3, 16);
+        r.take(src.xxh3, 16);
         src.width = r.u16();
         src.height = r.u16();
         const uint32_t edge = r.u32();  // the edge byte and three zeros
@@ -305,12 +280,10 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
             if (out.index_entries > kMaxIndexEntries) return fail(why, fat + ": the frame index would be too big (entries)");
         }
     }
-    // The smallest group record is 2 + 1 + 4 + 2 bytes (format 8: and 4 of flags).
-    const bool group_flags = version >= 8;
-    if (ngroups > r.left() / (group_flags ? 13 : 9)) return fail(why, std::to_string(ngroups) + " groups don't fit the file");
+    if (ngroups > r.left() / 13) return fail(why, std::to_string(ngroups) + " groups don't fit the file");
     out.groups.resize(ngroups);
     uint64_t group_entries = 0;
-    // Format 8: a named group's pages may come in any order (its read order), each once; `seen` marks
+    // A named group's pages may come in any order (its read order), each once; `seen` marks
     // the group's pages (by the group's index + 1), allocated once a named group is met.
     std::vector<uint32_t> seen;
     for (uint32_t i = 0; i < ngroups; i++) {
@@ -318,7 +291,7 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
         const std::string at = "group " + std::to_string(i);
         if (!r.name(r.u16(), gr.name)) return fail(why, at + ": bad name length");
         if (!valid_group_name(gr.name)) return fail(why, at + ": bad name");
-        gr.flags = group_flags ? r.u32() : 0;
+        gr.flags = r.u32();
         const uint32_t n = r.u32();
         if (r.bad) return fail(why, "truncated group records");
         if (gr.flags & ~uint32_t(kGroupNamed)) return fail(why, at + ": unknown flags");
@@ -343,8 +316,8 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
     }
     if (r.bad) return fail(why, "truncated");
     if (r.pos != size) return fail(why, std::to_string(size - r.pos) + " bytes after the last record");
-    // Format 8 names groups for the game's code to read ahead (texture_pack::preload_group): one name, one group.
-    if (group_flags && ngroups > 1) {
+    // Each preload request must name exactly one group.
+    if (ngroups > 1) {
         std::vector<uint32_t> by_name(ngroups);
         for (uint32_t i = 0; i < ngroups; i++) by_name[i] = i;
         std::sort(by_name.begin(), by_name.end(), [&](uint32_t a, uint32_t b) { return out.groups[a].name < out.groups[b].name; });
@@ -353,8 +326,7 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
                 return fail(why, "group " + std::to_string(std::max(by_name[i - 1], by_name[i])) + ": the same name as group " +
                                      std::to_string(std::min(by_name[i - 1], by_name[i])));
     }
-    // Two sources with one digest would make LoadImage's match ambiguous: refused for the SHA-256, and
-    // from format 6 for the XXH3-128 that LoadImage matches by.
+    // Reject duplicate source digests so runtime and tooling matches are unambiguous.
     std::vector<uint32_t> order(nsources);
     auto same_digest = [&](const uint8_t* (*digest)(const ManifestSource&), size_t n, const char* what) {
         auto at = [&](uint32_t s) { return digest(out.sources[s]); };
@@ -368,7 +340,7 @@ bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string
         return false;
     };
     if (same_digest([](const ManifestSource& s) -> const uint8_t* { return s.sha256; }, 32, "digest (SHA-256)")) return false;
-    if (version >= 6 && same_digest([](const ManifestSource& s) -> const uint8_t* { return s.xxh3; }, 16, "digest (XXH3-128)"))
+    if (same_digest([](const ManifestSource& s) -> const uint8_t* { return s.xxh3; }, 16, "digest (XXH3-128)"))
         return false;
     return true;
 }

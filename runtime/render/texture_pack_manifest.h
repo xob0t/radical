@@ -38,21 +38,8 @@
 // them out in the order they are read (by group, say), and the engine reads a page at its offset on
 // a handle opened once (texture_pack_file.h).
 //
-// Format 7 is format 8 without the group's flags (every group is a draw group), with every group's
-// pages strictly increasing, and with names that may repeat.
-//
-// Format 6 is format 7 with a file per page and no containers: its header has no container count, and
-// its page record is u16 name length (1..64), the name ([A-Za-z0-9_.-], not starting with '.': a file
-// next to the manifest), u16 width, u16 height, u8 texel format, u8 codec, u8[2] 0, u32 bytes, u32
-// stored (the file's size), u8[32] SHA-256 of the file. Format 5 is format 6 without the sources'
-// XXH3-128. Format 4 is format 5 with every page kCodecNone: its page record has u8[3] 0 after the
-// texel format and no `stored`. Format 3 is format 4 without the header's group count and without
-// groups; it is read as a pack with no groups. Formats 1 and 2 are refused.
-//
-// Which bytes are a source (texture_pack::adopt, at LoadImage): from format 6, bytes of the source's
-// size whose XXH3-128 is the source's; with 3 to 5, of its size and SHA-256. The SHA-256 stays in
-// formats 6 and 7 for tools and for the full draw check, which checks both against the game's data
-// (render/texture_pack_check.cpp). Why: docs/texture-pack.md, "Identifying sources".
+// Sources match by the size and XXH3-128 of their encoded bytes. Tools and the full draw check
+// also check the source SHA-256 against the game's data (texture_pack_check.cpp).
 //
 // Codecs: kCodecNone, the stored bytes are the texels; kCodecLz4, they are one LZ4 block (the
 // reference library's block format, no frame) that decodes to exactly `bytes` bytes. The SHA-256 is
@@ -63,7 +50,7 @@
 // pages of one set of scenes). The first draw from a page of a group has the engine read and check
 // the group's other pages ahead, on a background thread (texture_pack.h, preloading). A page may
 // be in several groups, or in none. Groups are hints: they change when a page's bytes are read,
-// never which bytes are drawn. A named group (kGroupNamed, format 8) is never read ahead at a draw:
+// never which bytes are drawn. A named group (kGroupNamed) is never read ahead at a draw:
 // only when the game's code names it (texture_pack::preload_group), such as a port's hook that
 // names the scene the game is about to cut to. Its pages are read in the group's order.
 //
@@ -88,7 +75,7 @@ namespace radical::render::texture_pack {
 
 enum TexelFormat : uint8_t { kRGBA4444 = 1, kRGBA8 = 2 };
 
-// How a page's file stores its texels.
+// How a page stores its texels.
 enum Codec : uint8_t {
     kCodecNone = 0,  // the texels as they are
     kCodecLz4 = 1,   // one LZ4 block
@@ -122,9 +109,8 @@ enum PassKind : uint8_t {
 };
 
 struct ManifestPage {
-    std::string file;    // formats 3 to 6: its own file; empty in format 7
-    int container = -1;  // format 7: the container that holds it (an index into Manifest::containers)
-    uint64_t offset = 0; // format 7: where its stored bytes start in the container
+    int container = 0;    // index into Manifest::containers
+    uint64_t offset = 0;  // where its stored bytes start in the container
     int width = 0, height = 0;
     TexelFormat format = kRGBA8;
     Codec codec = kCodecNone;
@@ -152,19 +138,19 @@ struct ManifestFrame {
 struct ManifestSource {
     uint64_t size = 0;
     uint8_t sha256[32] = {};
-    uint8_t xxh3[16] = {};  // format 6 on; all zero before
+    uint8_t xxh3[16] = {};
     int width = 0, height = 0;
     Edge edge = kEdgeNone;
     std::vector<ManifestFrame> frames;
 };
 
-// A file of a format 7 pack that holds pages' stored bytes.
+// A file that holds pages' stored bytes.
 struct ManifestContainer {
     std::string file;
     uint64_t size = 0;
 };
 
-// A group's flags (format 8).
+// A group's flags.
 enum GroupFlags : uint32_t {
     // Read ahead only when named (texture_pack::preload_group), never at a draw from one of its pages.
     kGroupNamed = 1,
@@ -172,19 +158,12 @@ enum GroupFlags : uint32_t {
 
 struct ManifestGroup {
     std::string name;
-    uint32_t flags = 0;           // GroupFlags; 0 before format 8
+    uint32_t flags = 0;           // GroupFlags
     std::vector<uint16_t> pages;  // each once, in read order; a draw group's strictly increasing
     bool named() const { return (flags & kGroupNamed) != 0; }
 };
 
 struct Manifest {
-    uint32_t version = 0;  // the format read: 3 (no groups), 4 (no codecs), 5 (no XXH3-128), 6 (a file a page), 7 or 8
-    // Sources are identified by size and XXH3-128 (format 6 on), not size and SHA-256.
-    bool sources_by_xxh3() const { return version >= 6; }
-    // Pages are ranges of containers (format 7), not files of their own.
-    bool in_containers() const { return version >= 7; }
-    // Groups have flags, and named groups (format 8).
-    bool group_flags() const { return version >= 8; }
     std::vector<ManifestContainer> containers;
     std::vector<ManifestPage> pages;
     std::vector<ManifestPass> passes;
@@ -196,10 +175,9 @@ struct Manifest {
 };
 
 constexpr uint32_t kManifestVersion = 8;
-constexpr uint32_t kOldestManifestVersion = 3;  // read as a pack with no groups
 constexpr int kMaxSide = 16384;     // sources
 constexpr int kMaxPageSide = 4096;  // pages: every backend can make them (sceGxm's limit)
-// The most bytes a page's file has (and its read takes): 4096 x 4096 RGBA8, 64 MiB.
+// The most bytes a page has (and its read takes): 4096 x 4096 RGBA8, 64 MiB.
 constexpr uint64_t kMaxPageBytes = uint64_t(kMaxPageSide) * kMaxPageSide * 4;
 // The most bytes an LZ4 block of `bytes` input bytes takes (LZ4_COMPRESSBOUND): a stored size past it
 // can't be a block the compressor wrote.
@@ -221,7 +199,7 @@ constexpr uint64_t kMaxIndexEntries = uint64_t(1) << 23;
 // them.
 bool parse_manifest(const uint8_t* data, size_t size, Manifest& out, std::string& why);
 int texel_bytes(TexelFormat f);
-// Where a page's bytes are, for messages: its file, or "<container>@<offset>".
+// Where a page's bytes are, for messages: "<container>@<offset>".
 std::string page_location(const Manifest& m, size_t page);
 inline bool is_pow2(int v) { return v > 0 && (v & (v - 1)) == 0; }
 
