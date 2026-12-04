@@ -212,6 +212,8 @@ if(WIN32)
   radical_add_test(serialize_read_cache
     SOURCES tests/serialize/read_cache_test.cpp runtime/core/log.cpp
     LIBS radical_serialize radical_native_thread)
+  # The loader's descriptor pool (runtime/serialize/fd_pool.h).
+  radical_add_test(fd_pool SOURCES tests/serialize/fd_pool_test.cpp)
   radical_add_test(settings
     SOURCES tests/serialize/settings_test.cpp runtime/assets/settings.cpp runtime/core/log.cpp
     LIBS radical_serialize radical_native_thread)
