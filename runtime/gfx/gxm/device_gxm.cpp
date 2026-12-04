@@ -1807,13 +1807,18 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
     stencil = stencil && has_stencil && (keep->stencil_live || s != 0);
     if (!clear_vp_ || !clear_fp_color_ || !clear_fp_depth_ || (!color && !depth && !stencil)) return;
     if (stencil && s != 0) keep_stencil();
-    // Depth and stencil clears cover the whole surface: a scene this begins needn't load what they replace.
+    // Depth and stencil clears cover the whole surface: a scene this begins needn't load what they replace. A scene
+    // that doesn't begin leaves the surface as it was, so its tracking is put back.
+    const SurfaceKeep before = keep ? *keep : SurfaceKeep{};
     if (keep && !in_scene_) {
         if (depth) keep->depth_live = keep->depth_lost = false;
         if (stencil) keep->stencil_live = keep->stencil_lost = false;
     }
     begin_scene();
-    if (!in_scene_) return;
+    if (!in_scene_) {
+        if (keep) *keep = before;
+        return;
+    }
     // Colour inside the viewport; depth and stencil over the whole target (D3D's ClearDepthStencilView).
     const bool has_depth = scene_depth_ || !scene_color_;
     const bool clear_depth = depth && has_depth;
@@ -1825,9 +1830,9 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
     replace.enabled = true;
     replace.ref = s;
     replace.front.pass = replace.back.pass = 2;  // Replace
-    auto draw_quad = [&](SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil) {
+    auto draw_quad = [&](SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil) -> bool {
         // Each stage's default uniform buffer is reserved and checked on its own; a failed
-        // reservation abandons this clear before anything is drawn.
+        // reservation abandons this clear before anything is drawn. True when the triangle was submitted.
         sceGxmSetVertexProgram(ctx_, clear_vp_);
         sceGxmSetFragmentProgram(ctx_, fp);
         sceGxmSetCullMode(ctx_, SCE_GXM_CULL_NONE);
@@ -1842,30 +1847,36 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
         int r = sceGxmReserveVertexDefaultUniformBuffer(ctx_, &vub);
         if (r < 0 || !vub) {
             RERROR("gxm", "clear: reserving the vertex uniforms failed: 0x%08x", unsigned(r));
-            return;
+            return false;
         }
         float d = z;
         sceGxmSetUniformDataF(vub, clear_depth_param_, 0, 1, &d);
         r = sceGxmReserveFragmentDefaultUniformBuffer(ctx_, &fub);
         if (r < 0 || !fub) {
             RERROR("gxm", "clear: reserving the fragment uniforms failed: 0x%08x", unsigned(r));
-            return;
+            return false;
         }
         sceGxmSetUniformDataF(fub, clear_color_param_, 0, 4, rgba);
         sceGxmSetVertexStream(ctx_, 0, clear_vertices_);
         r = sceGxmDraw(ctx_, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, linear_indices_, 3);
-        if (r < 0) RERROR("gxm", "clear: sceGxmDraw failed: 0x%08x", unsigned(r));
+        if (r < 0) {
+            RERROR("gxm", "clear: sceGxmDraw failed: 0x%08x", unsigned(r));
+            return false;
+        }
         if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_number_;
         if (scene_depth_ && (write_depth || write_stencil)) scene_depth_->last_use = scene_number_;
+        return true;
     };
+    // The depth and stencil tracking follows the clear only once its triangle is submitted.
+    bool depth_stencil_cleared = false;
     if (clear_depth || clear_stencil) {
         viewport_ = {0, 0, target_w_, target_h_};
         apply_viewport();
         if (color && saved.x == 0 && saved.y == 0 && saved.width == target_w_ && saved.height == target_h_) {
-            draw_quad(clear_fp_color_, clear_depth, clear_stencil);
+            depth_stencil_cleared = draw_quad(clear_fp_color_, clear_depth, clear_stencil);
             color = false;
         } else {
-            draw_quad(clear_fp_depth_, clear_depth, clear_stencil);
+            depth_stencil_cleared = draw_quad(clear_fp_depth_, clear_depth, clear_stencil);
         }
     }
     if (color) {
@@ -1873,11 +1884,11 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
         apply_viewport();
         draw_quad(clear_fp_color_, false, false);
     }
-    if (clear_depth && scene_keep_) {
+    if (depth_stencil_cleared && clear_depth && scene_keep_) {
         scene_keep_->depth_live = z != 0.0f;
         scene_keep_->depth_lost = false;
     }
-    if (clear_stencil) {
+    if (depth_stencil_cleared && clear_stencil && scene_keep_) {
         scene_keep_->stencil_live = s != 0;
         scene_keep_->stencil_lost = false;
     }
