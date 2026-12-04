@@ -221,20 +221,22 @@ const UIPropIds& ui_props() {
     return p;
 }
 
-void draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Matrix4& canvas_to_world,
+// Returns true if at least one submesh reached the device. A UI.Mask's pop pass (stencil decrement) must run only
+// when its push pass drew, or the stencil reference of every later masked draw is off by one.
+bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Matrix4& canvas_to_world,
                           float inherited_alpha, bool pop_pass) {
-    if (!cr || cr->is_destroyed() || cr->cull || cr->mesh_data.empty()) return;
+    if (!cr || cr->is_destroyed() || cr->cull || cr->mesh_data.empty()) return false;
     const auto& mats = pop_pass ? cr->pop_materials : cr->materials;
-    if (mats.empty()) return;
+    if (mats.empty()) return false;
 
     const float eff_a = cr->color.a * inherited_alpha;
-    if (!pop_pass && cr->cull_transparent_mesh && eff_a <= 0.0f) return;
+    if (!pop_pass && cr->cull_transparent_mesh && eff_a <= 0.0f) return false;
 
     const CanvasMesh::Channel* pos_ch = cr->mesh_data.find_channel(0);
-    if (!pos_ch || pos_ch->format != gfx::AttribFormat::Float32 || pos_ch->dim < 2) return;
+    if (!pos_ch || pos_ch->format != gfx::AttribFormat::Float32 || pos_ch->dim < 2) return false;
     const int32_t vc = cr->mesh_data.vertex_count;
     const size_t pos_elem = size_t(pos_ch->dim) * 4;
-    if (size_t(vc) * pos_elem > pos_ch->data.size()) return;
+    if (size_t(vc) * pos_elem > pos_ch->data.size()) return false;
 
     // Transform positions into root Canvas local space so _ClipRect and TMP scale match Unity.
     static std::vector<float> xform_pos;
@@ -276,21 +278,24 @@ void draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     }
 
     const UIPropIds& up = ui_props();
-    PropertySheet overrides;
+    // Scratch reused across draws (submit_transient_draw consumes it synchronously).
+    static PropertySheet overrides;
+    overrides.clear();
     Texture* bound_main = (cr->texture && !cr->texture->is_destroyed()) ? cr->texture : nullptr;
     if (bound_main) overrides.set_texture(up.main_tex, bound_main);
     if (cr->alpha_texture && !cr->alpha_texture->is_destroyed()) overrides.set_texture(up.alpha_tex, cr->alpha_texture);
     for (const auto& st : cr->secondary_textures)
         if (st.texture && !st.texture->is_destroyed()) overrides.set_texture(property_id(st.name), st.texture);
 
-    std::vector<std::string> extra_kw;
+    static const std::vector<std::string> kClipRectKeyword = {"UNITY_UI_CLIP_RECT"};
+    const std::vector<std::string>* extra_kw = nullptr;
     if (cr->has_rect_clipping) {
         const float rect4[4] = {cr->clip_rect.x, cr->clip_rect.y, cr->clip_rect.x + cr->clip_rect.width,
                                 cr->clip_rect.y + cr->clip_rect.height};
         overrides.set_vector(up.clip_rect, rect4);
         overrides.set_float(up.ui_soft_x, cr->clipping_softness.x);
         overrides.set_float(up.ui_soft_y, cr->clipping_softness.y);
-        extra_kw.push_back("UNITY_UI_CLIP_RECT");
+        extra_kw = &kClipRectKeyword;
     } else {
         const float huge[4] = {-32767.0f, -32767.0f, 32767.0f, 32767.0f};
         overrides.set_vector(up.clip_rect, huge);
@@ -298,6 +303,7 @@ void draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
         overrides.set_float(up.ui_soft_y, 0.0f);
     }
 
+    bool drew = false;
     for (size_t s = 0; s < cr->mesh_data.submeshes.size(); s++) {
         const CanvasMesh::SubMesh& sm = cr->mesh_data.submeshes[s];
         if (sm.index_count == 0 || sm.data.empty()) continue;
@@ -320,7 +326,7 @@ void draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
         TransientDraw d;
         d.material = mat;
         d.override_props = &overrides;
-        d.extra_keywords = extra_kw.empty() ? nullptr : &extra_kw;
+        d.extra_keywords = extra_kw;
         d.world = canvas_to_world;
         d.streams = streams;
         d.stream_count = sc;
@@ -334,8 +340,9 @@ void draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
             default: d.topology = gfx::Topology::Triangles; break;
         }
         d.camera_pass_only = false;  // UI/Default and TMP passes have no LightMode tag or use pass 0
-        submit_transient_draw(d);
+        drew |= submit_transient_draw(d);
     }
+    return drew;
 }
 
 void walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& canvas_to_world,
@@ -371,11 +378,12 @@ void walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& can
 
     Transform* t = go->transform();
     Matrix4 to_canvas = Matrix4::identity();
+    bool pushed = false;
     if (cr && t) {
         cr->relative_depth = depth_counter;
         cr->absolute_depth = depth_counter++;
         to_canvas = world_to_canvas * transform_local_to_world(t);
-        draw_canvas_renderer(cr, to_canvas, canvas_to_world, local_alpha, false);
+        pushed = draw_canvas_renderer(cr, to_canvas, canvas_to_world, local_alpha, false);
     }
 
     if (t) {
@@ -386,8 +394,9 @@ void walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& can
         }
     }
 
-    // Pop instruction (UnityEngine.UI.Mask clears stencil after drawing masked children).
-    if (cr && cr->has_pop_instruction && !cr->pop_materials.empty()) {
+    // Pop instruction (UnityEngine.UI.Mask clears stencil after drawing masked children), only if the push drew:
+    // a culled Mask graphic (cullTransparentMesh with alpha 0, a destroyed material) never incremented the stencil.
+    if (pushed && cr->has_pop_instruction && !cr->pop_materials.empty()) {
         draw_canvas_renderer(cr, to_canvas, canvas_to_world, local_alpha, true);
     }
 }
@@ -572,7 +581,10 @@ const bool g_ui_registered =
 
 // --- Canvas --------------------------------------------------------------------------------
 
-void Canvas::on_retire() { world_camera = nullptr; }
+void Canvas::on_retire() {
+    world_camera = nullptr;
+    Behaviour::on_retire();  // unlinks from game_object->components
+}
 
 Canvas::~Canvas() {
     begin_destroy();
@@ -672,7 +684,10 @@ void Canvas::update_rect_transform(bool notify_dimensions_change) {
 
 // --- CanvasRenderer ------------------------------------------------------------------------
 
-void CanvasRenderer::on_retire() { clear(); }
+void CanvasRenderer::on_retire() {
+    clear();
+    Component::on_retire();
+}
 
 CanvasRenderer::~CanvasRenderer() {
     begin_destroy();
@@ -740,24 +755,31 @@ float CanvasRenderer::inherited_alpha() const { return compute_inherited_alpha(g
 
 // --- Default UI materials ------------------------------------------------------------------
 
-Material* default_canvas_material() {
-    static Material* m = nullptr;
-    static bool tried = false;
-    if (!tried || (m && m->is_destroyed())) {
-        tried = true;
-        m = make_builtin_material("UI/Default", "Sprites/Default", "Default UI Material");
+namespace {
+// Created on first use. forget_material_in_ui() clears a default when it retires (scene unload or
+// UnloadUnusedAssets can retire it) so the next call makes a new one; `tried` stops retrying a missing shader.
+struct DefaultMaterial {
+    Material* m = nullptr;
+    bool tried = false;
+};
+DefaultMaterial g_default_ui;
+DefaultMaterial g_default_ui_etc1;
+
+Material* default_material(DefaultMaterial& d, const char* shader, const char* fallback, const char* name) {
+    if (!d.tried) {
+        d.tried = true;
+        d.m = make_builtin_material(shader, fallback, name);
     }
-    return m;
+    return d.m;
+}
+}  // namespace
+
+Material* default_canvas_material() {
+    return default_material(g_default_ui, "UI/Default", "Sprites/Default", "Default UI Material");
 }
 
 Material* default_canvas_etc1_material() {
-    static Material* m = nullptr;
-    static bool tried = false;
-    if (!tried || (m && m->is_destroyed())) {
-        tried = true;
-        m = make_builtin_material("UI/DefaultETC1", "UI/Default", "Default ETC1 UI Material");
-    }
-    return m;
+    return default_material(g_default_ui_etc1, "UI/DefaultETC1", "UI/Default", "Default ETC1 UI Material");
 }
 
 Material* default_canvas_text_material() { return default_canvas_material(); }
@@ -890,6 +912,8 @@ void forget_texture_in_ui(const Texture* t) {
 
 void forget_material_in_ui(const Material* m) {
     if (!m) return;
+    for (DefaultMaterial* d : {&g_default_ui, &g_default_ui_etc1})
+        if (d->m == m) *d = DefaultMaterial{};
     for (Object* o : objects_of_class_raw(ClassID::CanvasRenderer)) {
         auto* cr = static_cast<CanvasRenderer*>(o);
         for (Material*& slot : cr->materials)

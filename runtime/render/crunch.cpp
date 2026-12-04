@@ -4,6 +4,10 @@
 #include <array>
 #include <cstring>
 
+// Untrusted input: every offset, length, table index and size below is checked against the blob before use.
+// tests/render/crunch_fuzz_test.cpp builds this file with -fsanitize=undefined (trap) and _GLIBCXX_ASSERTIONS
+// and feeds it truncated, oversubscribed, huge-dimension and randomly mutated blobs.
+
 namespace radical::render::crunch {
 
 namespace {
@@ -13,6 +17,9 @@ uint32_t read_be24(const uint8_t* p) { return (uint32_t(p[0]) << 16) | (uint32_t
 uint32_t read_be32(const uint8_t* p) {
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
 }
+
+// Ceiling on the decoded size: a full 16384x16384 BC3 mip chain (the largest texture Unity imports) is ~341 MiB.
+constexpr uint64_t kMaxOutputBytes = 384ull << 20;
 
 struct PaletteDesc {
     uint32_t ofs = 0;
@@ -45,7 +52,12 @@ bool parse_header(const uint8_t* data, size_t size, Header& h) {
     h.levels = data[16];
     h.faces = data[17];
     h.format = data[18];
-    if (h.width == 0 || h.height == 0 || h.levels == 0 || h.faces == 0) return false;
+    // Unity only crunches 2D textures: one face.
+    if (h.width == 0 || h.height == 0 || h.levels == 0 || h.faces != 1) return false;
+    // A mip chain ends at 1x1: at most floor(log2(max(w, h))) + 1 <= 16 levels (and every shift by m < 16).
+    int max_levels = 1;
+    while ((uint32_t(std::max(h.width, h.height)) >> max_levels) != 0) max_levels++;
+    if (h.levels > max_levels) return false;
     if (size_t(70) + size_t(h.levels) * 4 > h.header_size) return false;
 
     auto read_pal = [&](size_t off) -> PaletteDesc {
@@ -67,18 +79,19 @@ struct HuffmanTable {
     static constexpr int kFastSize = 1 << kFastBits;
     static constexpr int kMaxBits = 16;
 
-    int32_t fast[kFastSize];  // low 16 bits: symbol, high 16 bits: code length (0 = slow path)
-    uint32_t max_code[kMaxBits + 2] = {};
-    int32_t val_ptr[kMaxBits + 2] = {};
+    std::array<int32_t, kFastSize> fast{};  // low 16 bits: symbol, high 16 bits: code length (0 = slow path)
+    std::array<uint32_t, kMaxBits + 2> max_code{};
+    std::array<int32_t, kMaxBits + 2> val_ptr{};
     std::vector<uint16_t> sorted_syms;
     bool valid = false;
 
     bool build(const std::vector<uint8_t>& lengths) {
-        std::memset(fast, 0, sizeof(fast));
-        std::memset(max_code, 0, sizeof(max_code));
-        std::memset(val_ptr, 0, sizeof(val_ptr));
+        fast.fill(0);
+        max_code.fill(0);
+        val_ptr.fill(0);
         sorted_syms.clear();
         valid = false;
+        if (lengths.size() > 0x10000u) return false;  // symbols are stored as uint16_t
 
         uint32_t count[kMaxBits + 1] = {};
         uint32_t total_syms = 0;
@@ -96,6 +109,9 @@ struct HuffmanTable {
         uint32_t code = 0;
         uint32_t idx = 0;
         for (int l = 1; l <= kMaxBits; l++) {
+            // Kraft's inequality: the codes of length l must fit in l bits. An over-subscribed table would
+            // index past `fast` and make `code` overflow. Incomplete tables are fine (unused codes fail to decode).
+            if (code + count[l] > (1u << l)) return false;
             next_code[l] = code;
             offsets[l] = idx;
             val_ptr[l] = int32_t(idx) - int32_t(code);
@@ -118,6 +134,7 @@ struct HuffmanTable {
                 int shift = kFastBits - l;
                 uint32_t base = c << shift;
                 uint32_t span = 1u << shift;
+                if (base + span > uint32_t(kFastSize)) return false;  // unreachable once Kraft holds
                 int32_t entry = int32_t((uint32_t(l) << 16) | uint32_t(s));
                 for (uint32_t k = 0; k < span; k++) fast[base + k] = entry;
             }
@@ -143,14 +160,15 @@ struct BitReader {
         }
     }
 
+    // Peeking past the end reads zeros (canonical Huffman over-peeks), but consuming past it is an error: it is
+    // what bounds the work a short blob can ask for (every block consumes at least one bit).
     uint32_t get_bits(int n) {
         if (n == 0) return 0;
         refill();
         if (bits < n) {
-            // Pad trailing zeros at end of stream (canonical Huffman may over-peek).
-            uint32_t v = bits > 0 ? uint32_t((buf & ((1ull << bits) - 1)) << (n - bits)) : 0u;
+            error = true;
             bits = 0;
-            return v;
+            return 0;
         }
         bits -= n;
         return uint32_t((buf >> bits) & ((1ull << n) - 1));
@@ -171,14 +189,20 @@ struct BitReader {
         int32_t e = t.fast[p];
         if (e != 0) {
             int len = int(uint32_t(e) >> 16);
-            bits = std::max(0, bits - len);
+            if (len > bits) {
+                error = true;
+                bits = 0;
+                return 0;
+            }
+            bits -= len;
             return uint16_t(e & 0xFFFF);
         }
         uint32_t code = peek_bits(HuffmanTable::kMaxBits);
         for (int l = HuffmanTable::kFastBits + 1; l <= HuffmanTable::kMaxBits; l++) {
             uint32_t c = code >> (HuffmanTable::kMaxBits - l);
             if (c < t.max_code[l]) {
-                bits = std::max(0, bits - l);
+                if (l > bits) break;
+                bits -= l;
                 int32_t idx = t.val_ptr[l] + int32_t(c);
                 if (idx >= 0 && size_t(idx) < t.sorted_syms.size()) return t.sorted_syms[size_t(idx)];
                 break;
@@ -197,13 +221,14 @@ struct BitReader {
         std::vector<uint8_t> cl_lens(21, 0);
         for (uint32_t i = 0; i < num_cl; i++) cl_lens[kOrder[i]] = uint8_t(get_bits(3));
         HuffmanTable cl_tbl;
-        if (!cl_tbl.build(cl_lens)) return false;
+        if (error || !cl_tbl.build(cl_lens)) return false;
 
         std::vector<uint8_t> sym_lens(total, 0);
         uint32_t i = 0;
         uint8_t prev = 0;
         while (i < total && !error) {
             uint16_t s = decode(cl_tbl);
+            if (error) return false;
             if (s <= 16) {
                 sym_lens[i++] = uint8_t(s);
                 if (s != 0) prev = uint8_t(s);
@@ -231,9 +256,14 @@ struct BitReader {
     }
 };
 
+// The palette's bytes lie inside the blob (24-bit fields, so the sum can't wrap).
+bool palette_in_range(const PaletteDesc& pd, size_t size) {
+    return pd.size != 0 && uint64_t(pd.ofs) + pd.size <= size;
+}
+
 bool unpack_color_endpoints(const uint8_t* data, size_t size, const PaletteDesc& pd, std::vector<uint32_t>& out) {
     if (pd.num == 0) return true;
-    if (pd.ofs + pd.size > size) return false;
+    if (!palette_in_range(pd, size)) return false;
     BitReader br(data + pd.ofs, pd.size);
     HuffmanTable dm0, dm1;
     if (!br.read_model(dm0) || !br.read_model(dm1)) return false;
@@ -255,7 +285,7 @@ bool unpack_color_endpoints(const uint8_t* data, size_t size, const PaletteDesc&
 
 bool unpack_color_selectors(const uint8_t* data, size_t size, const PaletteDesc& pd, std::vector<uint32_t>& out) {
     if (pd.num == 0) return true;
-    if (pd.ofs + pd.size > size) return false;
+    if (!palette_in_range(pd, size)) return false;
     BitReader br(data + pd.ofs, pd.size);
     HuffmanTable dm;
     if (!br.read_model(dm)) return false;
@@ -277,7 +307,7 @@ bool unpack_color_selectors(const uint8_t* data, size_t size, const PaletteDesc&
 
 bool unpack_alpha_endpoints(const uint8_t* data, size_t size, const PaletteDesc& pd, std::vector<uint16_t>& out) {
     if (pd.num == 0) return true;
-    if (pd.ofs + pd.size > size) return false;
+    if (!palette_in_range(pd, size)) return false;
     BitReader br(data + pd.ofs, pd.size);
     HuffmanTable dm;
     if (!br.read_model(dm)) return false;
@@ -293,7 +323,7 @@ bool unpack_alpha_endpoints(const uint8_t* data, size_t size, const PaletteDesc&
 
 bool unpack_alpha_selectors(const uint8_t* data, size_t size, const PaletteDesc& pd, std::vector<uint64_t>& out) {
     if (pd.num == 0) return true;
-    if (pd.ofs + pd.size > size) return false;
+    if (!palette_in_range(pd, size)) return false;
     BitReader br(data + pd.ofs, pd.size);
     HuffmanTable dm;
     if (!br.read_model(dm)) return false;
@@ -315,10 +345,14 @@ bool unpack_alpha_selectors(const uint8_t* data, size_t size, const PaletteDesc&
 
 }  // namespace
 
-bool decode(const uint8_t* data, size_t size, int max_mips, gfx::Format& out_format, std::vector<uint8_t>& out) {
+bool decode(const uint8_t* data, size_t size, int expect_width, int expect_height, int max_mips,
+            gfx::Format& out_format, std::vector<uint8_t>& out) {
     out.clear();
     Header h;
     if (!parse_header(data, size, h)) return false;
+    // The blob must describe the texture that holds it.
+    if (expect_width > 0 && expect_width != int(h.width)) return false;
+    if (expect_height > 0 && expect_height != int(h.height)) return false;
 
     bool has_color = false;
     bool has_alpha = false;
@@ -340,6 +374,24 @@ bool decode(const uint8_t* data, size_t size, int max_mips, gfx::Format& out_for
             return false;
     }
 
+    const int num_mips = std::min(int(h.levels), std::max(1, max_mips));
+    const uint64_t block_bytes = (has_color && has_alpha) ? 16 : 8;
+
+    // Size the output in 64-bit (a 65535x65535 BC3 chain wraps a 32-bit size_t) and check every level's byte
+    // range before decoding anything. Each block consumes at least one bit of its level (a selector code), so a
+    // level holding fewer bits than blocks is corrupt; that rule keeps a tiny blob from asking for gigabytes.
+    uint64_t total_out = 0;
+    for (int m = 0; m < num_mips; m++) {
+        const uint64_t bw = (std::max(1u, uint32_t(h.width) >> m) + 3) / 4;
+        const uint64_t bh = (std::max(1u, uint32_t(h.height) >> m) + 3) / 4;
+        const uint32_t lofs = h.level_ofs[size_t(m)];
+        const uint32_t lend = (m + 1 < int(h.levels)) ? h.level_ofs[size_t(m + 1)] : h.data_size;
+        if (lofs < h.header_size || lofs >= size || lend > size || lend <= lofs) return false;
+        if (bw * bh > uint64_t(lend - lofs) * 8) return false;
+        total_out += bw * bh * block_bytes;
+    }
+    if (total_out > kMaxOutputBytes || total_out > size_t(-1)) return false;
+
     std::vector<uint32_t> ce, cs;
     std::vector<uint16_t> ae;
     std::vector<uint64_t> as_;
@@ -354,7 +406,7 @@ bool decode(const uint8_t* data, size_t size, int max_mips, gfx::Format& out_for
         if (!unpack_alpha_selectors(data, size, h.as, as_)) return false;
     }
 
-    if (h.tables_ofs + h.tables_size > size) return false;
+    if (h.tables_size == 0 || uint64_t(h.tables_ofs) + h.tables_size > size) return false;
     BitReader tbr(data + h.tables_ofs, h.tables_size);
     HuffmanTable ref_dm, ce_dm, cs_dm, ae_dm, as_dm;
     if (!tbr.read_model(ref_dm)) return false;
@@ -365,16 +417,7 @@ bool decode(const uint8_t* data, size_t size, int max_mips, gfx::Format& out_for
         if (!tbr.read_model(ae_dm) || !tbr.read_model(as_dm)) return false;
     }
 
-    const int num_mips = std::min(int(h.levels), std::max(1, max_mips));
-    const size_t block_bytes = (has_color && has_alpha) ? 16 : 8;
-
-    size_t total_out = 0;
-    for (int m = 0; m < num_mips; m++) {
-        int mw = std::max(1, int(h.width) >> m);
-        int mh = std::max(1, int(h.height) >> m);
-        total_out += size_t((mw + 3) / 4) * size_t((mh + 3) / 4) * block_bytes;
-    }
-    out.resize(total_out);
+    out.resize(size_t(total_out));
 
     size_t dst_off = 0;
     std::vector<uint16_t> prev_ce, cur_ce, prev_ae, cur_ae;
@@ -382,13 +425,10 @@ bool decode(const uint8_t* data, size_t size, int max_mips, gfx::Format& out_for
 
     for (int m = 0; m < num_mips; m++) {
         uint32_t lofs = h.level_ofs[size_t(m)];
-        uint32_t lend = (m + 1 < int(h.levels)) ? h.level_ofs[size_t(m + 1)] : h.data_size;
-        if (lofs >= size || lend > size || lend < lofs) return false;
+        uint32_t lend = (m + 1 < int(h.levels)) ? h.level_ofs[size_t(m + 1)] : h.data_size;  // checked above
 
-        int mw = std::max(1, int(h.width) >> m);
-        int mh = std::max(1, int(h.height) >> m);
-        int bw = (mw + 3) / 4;
-        int bh = (mh + 3) / 4;
+        const int bw = int((std::max(1u, uint32_t(h.width) >> m) + 3) / 4);
+        const int bh = int((std::max(1u, uint32_t(h.height) >> m) + 3) / 4);
 
         BitReader br(data + lofs, lend - lofs);
         prev_ce.assign(size_t(bw), 0);
@@ -441,6 +481,7 @@ bool decode(const uint8_t* data, size_t size, int max_mips, gfx::Format& out_for
                 if (br.error) return false;
                 if (has_color && cs_i >= cs.size()) return false;
                 if (has_alpha && as_i >= as_.size()) return false;
+                if (dst_off + size_t(block_bytes) > out.size()) return false;
 
                 uint8_t* dst = out.data() + dst_off;
                 if (has_alpha) {
@@ -457,7 +498,7 @@ bool decode(const uint8_t* data, size_t size, int max_mips, gfx::Format& out_for
                     std::memcpy(dst, &cep, 4);
                     std::memcpy(dst + 4, &csel, 4);
                 }
-                dst_off += block_bytes;
+                dst_off += size_t(block_bytes);
             }
             if (has_color) std::swap(prev_ce, cur_ce);
             if (has_alpha) std::swap(prev_ae, cur_ae);

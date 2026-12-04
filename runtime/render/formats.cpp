@@ -277,7 +277,7 @@ bool decode(int32_t tf, int width, int height, int mips, const uint8_t* data, si
             std::vector<uint8_t>& out) {
     out.clear();
     if (tf == 28 || tf == 29) {  // DXT1Crunched, DXT5Crunched
-        return crunch::decode(data, size, mips, out_format, out);
+        return crunch::decode(data, size, width, height, mips, out_format, out);
     }
     gfx::Format f;
     bool expand = false;  // converted to RGBA8 pixel by pixel

@@ -3,7 +3,10 @@
 #include <cstring>
 #include <vector>
 
+#include <algorithm>
+
 #include "core/object.h"
+#include "player/player.h"
 #include "render/crunch.h"
 #include "render/formats.h"
 #include "render/material.h"
@@ -44,7 +47,7 @@ void test_alpha8_and_r8_formats() {
 
     out.clear();
     const uint8_t junk[16] = {0};
-    expect(!crunch::decode(junk, sizeof(junk), 1, fmt_out, out), "crunch::decode rejects truncated input");
+    expect(!crunch::decode(junk, sizeof(junk), 0, 0, 1, fmt_out, out), "crunch::decode rejects truncated input");
 }
 
 void test_rect_transform_local_position() {
@@ -187,6 +190,117 @@ void test_canvas_renderer_and_sprite_lifecycle() {
     flush_graveyard();
 }
 
+bool has_component(const radical::GameObject* go, const radical::Component* c) {
+    return std::find(go->components.begin(), go->components.end(), c) != go->components.end();
+}
+
+// Renderer-side components are attached the way assets/scene.cpp attaches a scene's components: the loader leaves
+// game_object unset and the GameObject's loader calls add_component in m_Component order. (A loader that set
+// game_object itself made add_component return early, so the renderer never entered go->components: GetComponent,
+// Instantiate and Destroy(go) all missed it.) Retiring one must unlink it from go->components (on_retire overrides
+// call Component::on_retire), or the list keeps a pointer the graveyard frees.
+void test_renderer_components_lifetime() {
+    using namespace radical;
+    using namespace radical::render;
+
+    auto make_go = [](const char* name) {
+        auto* go = new GameObject();
+        go->name = name;
+        go->add_component(new Transform());
+        return go;
+    };
+
+    // Every component class this PR adds, attached by its GameObject.
+    auto* go = make_go("SpriteObj");
+    auto* sr = new SpriteRenderer();
+    auto* mf = new MeshFilter();
+    auto* mr = new MeshRenderer();
+    auto* sm = new SpriteMask();
+    auto* cv = new Canvas();
+    auto* cg = new CanvasGroup();
+    auto* cr = new CanvasRenderer();
+    const std::vector<Component*> added = {sr, mf, mr, sm, cv, cg, cr};
+    for (Component* c : added) {
+        expect(c->game_object == nullptr, "a loaded component starts without a GameObject");
+        go->add_component(c);
+    }
+    bool all_attached = true;
+    for (Component* c : added) all_attached = all_attached && c->game_object == go && has_component(go, c);
+    expect(all_attached, "add_component attaches every renderer-side component");
+    expect(go->components.size() == 1 + added.size(), "GameObject lists the Transform and all 7 components");
+
+    // GetComponent<SpriteRenderer> walks go->components (player::get_component).
+    Component* found = nullptr;
+    for (Component* c : go->components)
+        if (c->class_id == ClassID::SpriteRenderer) found = c;
+    expect(found == sr, "the SpriteRenderer is found in go->components");
+
+    // Instantiate clones every listed component onto the clone (without a managed runtime the renderer-side ones
+    // clone as placeholders: the count is what shows they were listed).
+    auto* clone = dynamic_cast<GameObject*>(player::instantiate(go));
+    expect(clone != nullptr, "Instantiate(go) returns a GameObject");
+    if (clone) {
+        expect(clone->components.size() == go->components.size(), "Instantiate clones every component");
+        bool owned = true;
+        for (Component* c : clone->components) owned = owned && c && c->game_object == clone;
+        expect(owned, "every cloned component belongs to the clone");
+        player::destroy_immediate(clone);
+        expect(clone->is_destroyed(), "Destroy(clone) destroys the clone");
+    }
+
+    // Destroying one component unlinks it from its GameObject (each on_retire override reaches the base).
+    for (Component* c : added) {
+        player::destroy_immediate(c);
+        char what[96];
+        std::snprintf(what, sizeof(what), "Destroy(%s) removes it from go->components", class_id_name(c->class_id));
+        expect(c->is_destroyed() && !has_component(go, c) && c->game_object == nullptr, what);
+    }
+    expect(go->components.size() == 1, "only the Transform is left");
+    flush_graveyard();  // frees the components; go->components must hold no pointer to them
+    expect(go->components.size() == 1 && go->transform() != nullptr, "the GameObject survives the flush intact");
+
+    // Destroy(go) retires the GameObject and every component it lists.
+    auto* sr2 = new SpriteRenderer();
+    auto* mf2 = new MeshFilter();
+    go->add_component(sr2);
+    go->add_component(mf2);
+    player::destroy_immediate(go);
+    expect(go->is_destroyed() && sr2->is_destroyed() && mf2->is_destroyed(),
+           "Destroy(go) destroys its SpriteRenderer and MeshFilter");
+    flush_graveyard();
+
+    // Destroying a component through the graveyard path directly (retire_object) also unlinks it.
+    auto* go3 = make_go("Direct");
+    auto* sm3 = new SpriteMask();
+    go3->add_component(sm3);
+    retire_object(sm3);
+    expect(!has_component(go3, sm3), "retire_object(SpriteMask) unlinks it");
+    retire_object(go3);
+    flush_graveyard();
+}
+
+// Default materials and textures are recreated after they retire instead of dangling.
+void test_defaults_survive_retirement() {
+    using namespace radical;
+    using namespace radical::render;
+    Texture2D* white = white_texture();
+    expect(white && !white->is_destroyed(), "white_texture() exists");
+    retire_object(white);
+    flush_graveyard();
+    Texture2D* white2 = white_texture();
+    expect(white2 && !white2->is_destroyed(), "white_texture() is recreated after it retires");
+    Texture2D* black = black_texture();
+    retire_object(black);
+    flush_graveyard();
+    expect(black_texture() && !black_texture()->is_destroyed(), "black_texture() is recreated after it retires");
+    Material* sprite_mat = default_sprite_material();
+    expect(sprite_mat && !sprite_mat->is_destroyed(), "default_sprite_material() exists");
+    retire_object(sprite_mat);
+    flush_graveyard();
+    Material* sprite_mat2 = default_sprite_material();
+    expect(sprite_mat2 && !sprite_mat2->is_destroyed(), "default_sprite_material() is recreated after it retires");
+}
+
 }  // namespace
 
 int main() {
@@ -194,6 +308,8 @@ int main() {
     test_rect_transform_local_position();
     test_mesh_submesh_and_bounds();
     test_canvas_renderer_and_sprite_lifecycle();
+    test_renderer_components_lifetime();
+    test_defaults_survive_retirement();
     if (g_failures > 0) {
         std::fprintf(stderr, "%d test(s) failed\n", g_failures);
         return 1;

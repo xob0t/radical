@@ -159,8 +159,10 @@ void load_renderer_fields(Renderer* r, ser::ObjectHandle h, const ser::Value& v,
             }
         }
     }
+    // The GameObject attaches its components in m_Component order (assets/scene.cpp): loading it is enough.
+    // Setting game_object here would make GameObject::add_component skip the renderer.
     ser::unity::PPtr gop = val_pptr(v.field(tree, "m_GameObject"), tree);
-    r->game_object = dynamic_cast<GameObject*>(assets::load(h.file, gop));
+    if (!gop.null()) assets::load(h.file, gop);
 }
 
 }  // namespace
@@ -259,6 +261,7 @@ void Renderer::on_retire() {
     shared_materials.clear();
     instanced_materials.clear();
     property_block.clear();
+    Component::on_retire();  // unlinks from game_object->components
 }
 
 Renderer::~Renderer() { begin_destroy(); }
@@ -373,6 +376,7 @@ void SpriteRenderer::compute_local_bounds(Vector3& center, Vector3& extents) con
 void MeshFilter::on_retire() {
     shared_mesh = nullptr;
     instanced_mesh = nullptr;
+    Component::on_retire();
 }
 
 MeshFilter::~MeshFilter() { begin_destroy(); }
@@ -414,13 +418,21 @@ void SpriteMask::compute_local_bounds(Vector3& center, Vector3& extents) const {
 
 // --- default sprite material ----------------------------------------------------------------
 
+namespace {
+// Created on first use; forget_material_in_sprites() clears it when the material retires (scene unload or
+// UnloadUnusedAssets can retire it), so the next call makes a new one instead of returning a dangling pointer.
+Material* g_default_sprite_material = nullptr;
+}  // namespace
+
 Material* default_sprite_material() {
-    static Material* mat = nullptr;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
+    Material*& mat = g_default_sprite_material;
+    if (!mat) {
         Shader* s = find_shader("Sprites/Default");
-        if (!s) RWARN("sprite", "Sprites/Default shader not found");
+        static bool warned = false;
+        if (!s && !warned) {
+            warned = true;
+            RWARN("sprite", "Sprites/Default shader not found");
+        }
         mat = new Material();
         mat->name = "Sprites-Default";
         mat->managed_class = render_classes().material;
@@ -563,8 +575,10 @@ void draw_sprite_renderer(const SpriteRenderer* sr) {
 
     scratch_col.assign(vcount, sr->color);
 
-    PropertySheet overrides;
+    // Scratch reused across draws (submit_transient_draw consumes it synchronously); assignment keeps capacity.
+    static PropertySheet overrides;
     if (sr->has_property_block) overrides = sr->property_block;
+    else overrides.clear();
     if (!overrides.find(prop_main_tex())) {
         Texture* tex = (sp->texture && !sp->texture->is_destroyed()) ? static_cast<Texture*>(sp->texture)
                                                                      : static_cast<Texture*>(white_texture());
@@ -660,7 +674,7 @@ void render_camera_scene_components(Camera* cam) {
         int32_t sorting_order = 0;
         int32_t queue = 3000;
         float dist = 0.0f;
-        int32_t tie = 0;
+        uint32_t tie = 0;  // creation order (instance ids of runtime objects decrease)
     };
 
     Vector3 cam_pos{0, 0, 0}, fwd{0, 0, 1};
@@ -701,7 +715,7 @@ void render_camera_scene_components(Camera* cam) {
         d.sorting_order = sr->sorting_order;
         d.queue = q;
         d.dist = distance_of(wp);
-        d.tie = sr->instance_id;
+        d.tie = sr->creation;
         list.push_back(d);
     }
 
@@ -723,7 +737,7 @@ void render_camera_scene_components(Camera* cam) {
         d.sorting_order = mr->sorting_order;
         d.queue = q;
         d.dist = distance_of(wp);
-        d.tie = mr->instance_id;
+        d.tie = mr->creation;
         list.push_back(d);
     }
 
@@ -739,7 +753,7 @@ void render_camera_scene_components(Camera* cam) {
         d.sorting_order = c->effective_sorting_order();
         d.queue = 3000;
         d.dist = distance_of(wp);
-        d.tie = c->instance_id;
+        d.tie = c->creation;
         list.push_back(d);
     }
 
@@ -788,6 +802,7 @@ void forget_texture_in_sprites(const Texture* t) {
 
 void forget_material_in_sprites(const Material* m) {
     if (!m) return;
+    if (m == g_default_sprite_material) g_default_sprite_material = nullptr;
     for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask}) {
         for (Object* o : objects_of_class_raw(cid)) {
             auto* r = static_cast<Renderer*>(o);
@@ -865,8 +880,10 @@ Object* load_sprite(ser::ObjectHandle h) {
         // Decode tight sprite geometry from m_RD.m_VertexData + m_RD.m_IndexBuffer.
         const ser::Value* vd = rd->field(*tree, "m_VertexData");
         const ser::Value* ib = rd->field(*tree, "m_IndexBuffer");
-        uint32_t vcount = vd ? uint32_t(val_u64(vd->field(*tree, "m_VertexCount"), 0)) : 0;
-        if (vd && ib && vcount > 0 && ib->kind == ser::Value::Kind::Bytes && ib->s.size() >= 6) {
+        // Untrusted sizes: sprite indices are 16-bit, so more than 65536 vertices can't be addressed (and the
+        // stream arithmetic below stays far from wrapping a 32-bit size_t).
+        uint32_t vcount = vd ? uint32_t(std::min<uint64_t>(val_u64(vd->field(*tree, "m_VertexCount"), 0), 0x10001u)) : 0;
+        if (vd && ib && vcount > 0 && vcount <= 0x10000u && ib->kind == ser::Value::Kind::Bytes && ib->s.size() >= 6) {
             struct ChInfo {
                 uint8_t stream = 0, offset = 0, format = 0, dim = 0;
             } chs[16];
@@ -947,18 +964,33 @@ Object* load_sprite(ser::ObjectHandle h) {
                             sp->uvs[i] = {0.0f, 0.0f};
                         }
                     }
-                    // Read 16-bit indices (use submesh 0 if present).
-                    size_t first_byte = 0;
-                    size_t idx_count = ib->s.size() / 2;
+                    // Read 16-bit indices (submesh 0's range if it lies inside the buffer, else the whole buffer).
+                    // firstByte and indexCount are untrusted: validate them in 64-bit before using either.
+                    const uint64_t ib_bytes = ib->s.size();
+                    uint64_t first_byte = 0;
+                    uint64_t idx_count = ib_bytes / 2;
                     if (const ser::Value* subs = rd->field(*tree, "m_SubMeshes")) {
                         if (subs->kind == ser::Value::Kind::Array && !subs->items.empty()) {
-                            first_byte = size_t(val_u64(subs->items[0].field(*tree, "firstByte"), 0));
-                            size_t sc = size_t(val_u64(subs->items[0].field(*tree, "indexCount"), idx_count));
-                            if (first_byte + sc * 2 <= ib->s.size()) idx_count = sc;
+                            const uint64_t fb = val_u64(subs->items[0].field(*tree, "firstByte"), 0);
+                            const uint64_t sc = val_u64(subs->items[0].field(*tree, "indexCount"), idx_count);
+                            if (fb <= ib_bytes && sc <= (ib_bytes - fb) / 2) {
+                                first_byte = fb;
+                                idx_count = sc;
+                            }
                         }
                     }
-                    sp->indices.resize(idx_count);
-                    if (idx_count > 0) std::memcpy(sp->indices.data(), ib->s.data() + first_byte, idx_count * 2);
+                    sp->indices.resize(size_t(idx_count));
+                    if (idx_count > 0)
+                        std::memcpy(sp->indices.data(), ib->s.data() + size_t(first_byte), size_t(idx_count) * 2);
+                    // An index past the vertex data would read outside the vertex buffer on the GPU.
+                    for (uint16_t ix : sp->indices) {
+                        if (ix >= vcount) {
+                            sp->positions.clear();
+                            sp->uvs.clear();
+                            sp->indices.clear();
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1003,7 +1035,9 @@ Object* load_mesh_filter(ser::ObjectHandle h) {
     assets::adopt(h, mf);
 
     mf->shared_mesh = dynamic_cast<Mesh*>(assets::load(h.file, val_pptr(v.field(*tree, "m_Mesh"), *tree)));
-    mf->game_object = dynamic_cast<GameObject*>(assets::load(h.file, val_pptr(v.field(*tree, "m_GameObject"), *tree)));
+    // Attached by its GameObject (see load_renderer_fields).
+    ser::unity::PPtr gop = val_pptr(v.field(*tree, "m_GameObject"), *tree);
+    if (!gop.null()) assets::load(h.file, gop);
     return mf;
 }
 

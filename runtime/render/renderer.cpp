@@ -2277,15 +2277,27 @@ void get_render_matrices(Matrix4& view, Matrix4& proj, Matrix4& world) {
     world = g_gl.world;
 }
 
-void submit_transient_draw(const TransientDraw& draw) {
+// Material keywords plus a draw's extra keywords, in a scratch vector reused across draws (draw_pass consumes it
+// before the next draw: submission is synchronous and not re-entrant).
+const std::vector<std::string>* merge_keywords(const std::vector<std::string>& material_kws,
+                                               const std::vector<std::string>* extra) {
+    if (!extra || extra->empty()) return &material_kws;
+    static std::vector<std::string> merged;
+    merged.assign(material_kws.begin(), material_kws.end());
+    for (const std::string& kw : *extra)
+        if (std::find(merged.begin(), merged.end(), kw) == merged.end()) merged.push_back(kw);
+    return &merged;
+}
+
+bool submit_transient_draw(const TransientDraw& draw) {
     gfx::Device* dev = device();
     if (!dev || !draw.material || draw.material->is_destroyed() || !draw.material->shader ||
         draw.material->shader->is_destroyed() || !draw.material->shader->data)
-        return;
-    if (!draw.streams || draw.stream_count <= 0 || draw.index_count == 0) return;
+        return false;
+    if (!draw.streams || draw.stream_count <= 0 || draw.index_count == 0) return false;
     const ShaderData& sd = *draw.material->shader->data;
     const SubShader* sub = sd.active();
-    if (!sub) return;
+    if (!sub) return false;
 
     constexpr int kMaxStreams = 16;
     const int n = std::min(draw.stream_count, kMaxStreams);
@@ -2294,7 +2306,7 @@ void submit_transient_draw(const TransientDraw& draw) {
     uint32_t gpu_strides[kMaxStreams] = {};
     for (int i = 0; i < n; i++) {
         const TransientStream& ts = draw.streams[i];
-        if (!ts.data || ts.vertex_count == 0 || ts.stride == 0) return;
+        if (!ts.data || ts.vertex_count == 0 || ts.stride == 0) return false;
         gpu_strides[i] = (ts.stride + 3u) & ~3u;
         offsets[i] = vbytes;
         vbytes += (size_t(ts.vertex_count) * gpu_strides[i] + 15) & ~size_t(15);
@@ -2314,7 +2326,7 @@ void submit_transient_draw(const TransientDraw& draw) {
         }
     }
     size_t voff = ring_write(gfx::BufferKind::Vertex, vstage.data(), vstage.size());
-    if (voff == SIZE_MAX) return;
+    if (voff == SIZE_MAX) return false;
 
     gfx::VertexAttrib attribs[kMaxStreams];
     gfx::DrawCall call;
@@ -2332,27 +2344,20 @@ void submit_transient_draw(const TransientDraw& draw) {
     if (draw.indices) {
         size_t elem = draw.index32 ? 4 : 2;
         size_t ioff = ring_write(gfx::BufferKind::Index, draw.indices, size_t(draw.index_count) * elem);
-        if (ioff == SIZE_MAX) return;
+        if (ioff == SIZE_MAX) return false;
         call.index_buffer = g_ring[1].buf.get();
         call.index32 = draw.index32;
         call.first_index = uint32_t(ioff / elem);
     }
 
-    const std::vector<std::string>* kws = &draw.material->keywords;
-    std::vector<std::string> merged_kws;
-    if (draw.extra_keywords && !draw.extra_keywords->empty()) {
-        merged_kws = draw.material->keywords;
-        for (const std::string& kw : *draw.extra_keywords)
-            if (std::find(merged_kws.begin(), merged_kws.end(), kw) == merged_kws.end()) merged_kws.push_back(kw);
-        kws = &merged_kws;
-    }
-
+    const std::vector<std::string>* kws = merge_keywords(draw.material->keywords, draw.extra_keywords);
     Props props{draw.override_props, &draw.material->props, &sd, nullptr};
     DrawEnv env = make_env(draw.world);
     for (const ShaderPass& pass : sub->passes) {
         if (draw.camera_pass_only && !pass_drawn_by_camera(pass)) continue;
         draw_pass(sd, pass, props, *kws, env, call);
     }
+    return true;
 }
 
 void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
@@ -2366,15 +2371,7 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
     MeshCall mc;
     if (!mesh_geometry(mesh, submesh, mc)) return;
 
-    const std::vector<std::string>* kws = &material->keywords;
-    std::vector<std::string> merged_kws;
-    if (extra_keywords && !extra_keywords->empty()) {
-        merged_kws = material->keywords;
-        for (const std::string& kw : *extra_keywords)
-            if (std::find(merged_kws.begin(), merged_kws.end(), kw) == merged_kws.end()) merged_kws.push_back(kw);
-        kws = &merged_kws;
-    }
-
+    const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
     Props props{override_props, &material->props, &sd, nullptr};
     DrawEnv env = make_env(world);
     for (const ShaderPass& pass : sub->passes) {

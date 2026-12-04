@@ -101,7 +101,7 @@ protected:
 class SpriteRenderer final : public Renderer {
 public:
     SpriteRenderer() : Renderer(ClassID::SpriteRenderer, DeferRegister{}) { register_object(); }
-    ~SpriteRenderer() override = default;
+    ~SpriteRenderer() override { begin_destroy(); }
 
     Sprite* sprite = nullptr;
     Color color{1, 1, 1, 1};
@@ -131,7 +131,7 @@ public:
 class MeshRenderer final : public Renderer {
 public:
     MeshRenderer() : Renderer(ClassID::MeshRenderer, DeferRegister{}) { register_object(); }
-    ~MeshRenderer() override = default;
+    ~MeshRenderer() override { begin_destroy(); }
 
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
@@ -139,7 +139,7 @@ public:
 class SpriteMask final : public Renderer {
 public:
     SpriteMask() : Renderer(ClassID::SpriteMask, DeferRegister{}) { register_object(); }
-    ~SpriteMask() override = default;
+    ~SpriteMask() override { begin_destroy(); }
 
     Sprite* sprite = nullptr;
     float alpha_cutoff = 0.2f;

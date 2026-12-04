@@ -154,7 +154,8 @@ struct TransientDraw {
     bool camera_pass_only = true;  // true: filter by pass_drawn_by_camera
 };
 
-void submit_transient_draw(const TransientDraw& draw);
+// Returns true if the draw reached the device (a valid material, shader and geometry); false if it was skipped.
+bool submit_transient_draw(const TransientDraw& draw);
 void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
                       const PropertySheet* override_props, const std::vector<std::string>* extra_keywords = nullptr);
 

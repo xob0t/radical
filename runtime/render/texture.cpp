@@ -49,7 +49,16 @@ gfx::Sampler Texture::sampler() const {
     return s;
 }
 
+namespace {
+// white_texture()/black_texture(), created on first use; forget_texture() clears them when they retire (scene
+// unload or UnloadUnusedAssets), so the next call makes new ones instead of returning a dangling pointer.
+Texture2D* g_white_texture = nullptr;
+Texture2D* g_black_texture = nullptr;
+}  // namespace
+
 void forget_texture(Texture* t) {
+    if (t && t == g_white_texture) g_white_texture = nullptr;
+    if (t && t == g_black_texture) g_black_texture = nullptr;
     for (Object* o : objects_of_class_raw(ClassID::Material)) static_cast<Material*>(o)->props.forget_texture(t);
     for (Object* o : objects_of_class_raw(ClassID::Camera)) {
         auto* cam = static_cast<Camera*>(o);
@@ -80,7 +89,7 @@ void forget_camera_in_render(Camera* c) {
 }
 
 Texture2D* white_texture() {
-    static Texture2D* tex = nullptr;
+    Texture2D*& tex = g_white_texture;
     if (!tex) {
         tex = new Texture2D();
         tex->name = "UnityWhite";
@@ -93,7 +102,7 @@ Texture2D* white_texture() {
 }
 
 Texture2D* black_texture() {
-    static Texture2D* tex = nullptr;
+    Texture2D*& tex = g_black_texture;
     if (!tex) {
         tex = new Texture2D();
         tex->name = "UnityBlack";
