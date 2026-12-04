@@ -26,7 +26,9 @@ enum class Native {
     ScriptRunDelayedStartupFrame,          // EarlyUpdate: Start
     FixedUpdateGroup,                      // FixedUpdate (the top-level system, looped once per fixed step)
     ScriptRunBehaviourFixedUpdate,         // FixedUpdate: FixedUpdate messages
+    Physics2DFixedUpdate,                  // FixedUpdate: the 2D physics step and its messages
     ScriptRunDelayedFixedFrameRate,        // FixedUpdate: WaitForFixedUpdate coroutines
+    Physics2DUpdate,                       // PreUpdate: the 2D physics step when simulationMode is Update
     ScriptRunBehaviourUpdate,              // Update: Update messages
     ScriptRunDelayedDynamicFrameRate,      // Update: Invoke, yield-null coroutines
     ScriptRunDelayedTasks,                 // Update: UnitySynchronizationContext tasks

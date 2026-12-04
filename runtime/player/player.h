@@ -203,6 +203,13 @@ bool active_in_hierarchy(const GameObject* go);
 // destroyed or deactivated by an earlier one are skipped.
 void send_hierarchy_message(GameObject* root, const char* message);
 
+// A physics message (OnTriggerEnter2D, OnCollisionStay2D, ...) to every script on `go`, enabled or not, as Unity sends
+// them: the overload with one parameter gets `arg`, else the parameterless one is called. Nothing when `go` is
+// inactive or gone. has_physics_message: whether any script on `go` would receive it (so callers can skip building
+// the argument).
+void send_physics_message(GameObject* go, const char* message, Il2CppObject* arg);
+bool has_physics_message(const GameObject* go, const char* message);
+
 // Copies the project settings of the open game data (assets/settings.h) into `state`.
 void apply_settings();
 

@@ -1,0 +1,359 @@
+// Physics2D: Unity's 2D physics over Box2D v2.4 (MIT, fetched at a pinned commit; runtime/physics2d/physics2d.cmake).
+//
+// The model follows Unity's:
+// - One world, the default PhysicsScene2D (local physics scenes are not modelled: every scene's handle is it).
+//   Physics2DSettings (globalgamemanagers) gives gravity, iterations, the layer collision matrix and the query and
+//   callback switches; Physics2D's static properties change them at run time.
+// - A Rigidbody2D is a b2Body; its colliders (its GameObject's and its children's, up to the next Rigidbody2D) are
+//   fixtures on it. A collider with no Rigidbody2D above it gets a static body of its own at its Transform.
+// - Transforms and bodies are reconciled at sync points: before each simulation step, and before queries when
+//   Physics2D.autoSyncTransforms is on (Physics2D.SyncTransforms on demand). A Transform moved since the last sync
+//   teleports its body; a collider whose shape, scale or place on its body changed is rebuilt. After a step, moved
+//   bodies write their pose back to their Transforms.
+// - Colliders and bodies join or leave the world as they become active and enabled. Structural changes (SetActive,
+//   enabled, SetParent, new or destroyed components) mark the world dirty, so queries see them right away, as in
+//   Unity, while pose changes wait for a sync when autoSyncTransforms is off.
+// - Triggers never enter Box2D's contact solver: each step tests trigger overlaps itself, which gives Unity's
+//   rules (a kinematic body against a static trigger fires; Box2D would make no contact). Collisions come from
+//   Box2D's touching, enabled contacts, grouped per collider pair. Messages go out after the step: every Exit, then
+//   every Enter, then every Stay, triggers before collisions in each. A pair whose kind changed (a collider made a
+//   trigger) or whose collider was disabled in between is an Exit and a new Enter. Before each message both colliders
+//   are checked again: a message whose collider an earlier handler destroyed (or disabled, for Enter and Stay) is
+//   dropped. Collision Stay is not sent while both bodies sleep.
+// - A Rigidbody2D frozen on both X and Y (RigidbodyConstraints2D) is a kinematic body to Box2D: immovable to
+//   others, as Unity's solver treats it. MovePosition's step ignores gravity and damping.
+// - PlatformEffector2D's one-way and side rules run in Box2D's PreSolve; a one-way contact disabled on first touch
+//   stays disabled until the colliders part, so a body passes through from below.
+//
+// Every object the world points at is a live native object: Rigidbody2D and Collider2D leave the world in
+// on_retire() (core/object.h's graveyard), before anything can free them, and events name objects by instance id.
+#pragma once
+
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/object.h"
+
+class b2Body;
+class b2Fixture;
+
+namespace radical::physics2d {
+
+// x' = a*x + c*y + tx, y' = b*x + d*y + ty: a 2D affine transform (the XY part of a Transform's matrix).
+struct Affine {
+    float a = 1, b = 0, c = 0, d = 1, tx = 0, ty = 0;
+    Vector2 apply(Vector2 p) const { return {a * p.x + c * p.y + tx, b * p.x + d * p.y + ty}; }
+};
+
+// A body's pose: position and angle (radians).
+struct Pose {
+    float x = 0, y = 0, angle = 0;
+};
+
+// PhysicsMaterialCombine2D.
+enum Combine : int32_t { Average = 0, Mean = 1, Multiply = 2, Minimum = 3, Maximum = 4 };
+
+class PhysicsMaterial2D final : public Object {
+public:
+    PhysicsMaterial2D() : Object(ClassID::PhysicsMaterial2D, DeferRegister{}) { register_object(); }
+    ~PhysicsMaterial2D() override;
+    void on_retire() override;
+    float friction = 0.4f;
+    float bounciness = 0.0f;
+    int32_t friction_combine = Mean;
+    int32_t bounce_combine = Maximum;
+};
+
+class Rigidbody2D final : public Component {
+public:
+    Rigidbody2D();
+    ~Rigidbody2D() override;
+    void on_retire() override;
+
+    // Serialized (Rigidbody2D), Unity's defaults.
+    int32_t body_type = 0;  // RigidbodyType2D: 0 Dynamic, 1 Kinematic, 2 Static
+    bool simulated = true;
+    bool use_full_kinematic_contacts = false;
+    bool use_auto_mass = false;
+    float mass = 1.0f;
+    float linear_damping = 0.0f;
+    float angular_damping = 0.05f;
+    float gravity_scale = 1.0f;
+    int32_t material_id = 0;  // PhysicsMaterial2D by instance id
+    uint32_t include_layers = 0;
+    uint32_t exclude_layers = 0;
+    int32_t interpolation = 0;        // RigidbodyInterpolation2D: 0 None, 1 Interpolate, 2 Extrapolate (interpolated)
+    int32_t sleep_mode = 1;           // RigidbodySleepMode2D: 0 NeverSleep, 1 StartAwake, 2 StartAsleep
+    int32_t collision_detection = 0;  // CollisionDetectionMode2D: 0 Discrete, 1 Continuous (a Box2D bullet)
+    int32_t constraints = 0;          // RigidbodyConstraints2D: 1 FreezePositionX, 2 FreezePositionY, 4 FreezeRotation
+
+    // Run time.
+    b2Body* body = nullptr;
+    // Velocity and angular velocity (degrees per second) kept while there is no body, applied when one is made.
+    Vector2 velocity{0, 0};
+    float angular_velocity = 0;
+    // The Transform's pose at the last sync, or as the last step wrote it.
+    Pose synced;
+    bool has_synced = false;
+    // MovePosition / MoveRotation, applied by the next step.
+    bool move_position = false, move_rotation = false;
+    Vector2 move_target{0, 0};
+    float move_angle = 0;  // radians
+    // Interpolation: the body's poses before and after the last step.
+    Pose interp_from, interp_to;
+    bool interp_valid = false;
+    float inertia_override = -1;  // Rigidbody2D.inertia set by script (-1: from the shapes)
+    bool center_of_mass_set = false;
+    Vector2 center_of_mass{0, 0};
+    size_t registry_index = SIZE_MAX;
+};
+
+class Collider2D final : public Behaviour {
+public:
+    explicit Collider2D(ClassID shape);
+    ~Collider2D() override;
+    void on_retire() override;
+
+    // Collider2D's serialized fields.
+    float density = 1.0f;
+    int32_t material_id = 0;  // PhysicsMaterial2D by instance id
+    uint32_t include_layers = 0;
+    uint32_t exclude_layers = 0;
+    int32_t layer_override_priority = 0;
+    uint32_t force_send_layers = 0xffffffffu, force_receive_layers = 0xffffffffu;
+    uint32_t contact_capture_layers = 0xffffffffu, callback_layers = 0xffffffffu;
+    bool is_trigger = false;
+    bool used_by_effector = false;
+    int32_t composite_operation = 0;
+    int32_t composite_order = 0;
+    Vector2 offset{0, 0};
+    // Shapes, by class.
+    Vector2 size{1, 1};           // Box, Capsule
+    float edge_radius = 0;        // Box, Edge
+    float radius = 0.5f;          // Circle
+    int32_t direction = 0;        // Capsule: CapsuleDirection2D 0 Vertical, 1 Horizontal
+    std::vector<std::vector<Vector2>> paths;  // Polygon
+    std::vector<Vector2> points;              // Edge
+    bool use_adjacent_start = false, use_adjacent_end = false;
+    Vector2 adjacent_start{0, 0}, adjacent_end{0, 0};
+    bool auto_tiling = false;
+    bool use_delaunay_mesh = false;
+
+    // Run time.
+    b2Body* host = nullptr;          // the body its fixtures are on
+    bool own_body = false;           // host is a static body of its own (no Rigidbody2D)
+    int32_t attached_id = 0;         // its Rigidbody2D, by instance id (0: none)
+    std::vector<b2Fixture*> fixtures;
+    Affine built_relative;           // collider space to host body space when the fixtures were made
+    uint32_t built_version = 0;      // shape_version when the fixtures were made
+    uint32_t shape_version = 1;      // bumped by every shape or material change
+    // Bumped when the collider leaves the world or is enabled or disabled: a pair seen before and after such a change
+    // is a new contact (Exit, then Enter), even when no step saw it apart.
+    uint32_t epoch = 0;
+    int32_t built_layer = -1;
+    // The material in force (collider's, else the body's, else the project default), resolved at build.
+    float friction = 0.4f, bounciness = 0.0f;
+    int32_t friction_combine = Mean, bounce_combine = Maximum;
+    size_t registry_index = SIZE_MAX;
+
+    void changed() { shape_version++; }
+};
+
+class PlatformEffector2D final : public Behaviour {
+public:
+    PlatformEffector2D();
+    ~PlatformEffector2D() override;
+    void on_retire() override;
+    bool use_collider_mask = true;
+    uint32_t collider_mask = 0xffffffffu;
+    float rotational_offset = 0;  // degrees
+    bool use_one_way = true;
+    bool use_one_way_grouping = false;
+    float surface_arc = 180;  // degrees
+    bool use_side_friction = false;
+    bool use_side_bounce = false;
+    float side_arc = 1;  // degrees
+};
+
+bool is_collider(ClassID id);
+Rigidbody2D* rigidbody_of(const Collider2D* c);  // attached Rigidbody2D, null if none or gone
+PhysicsMaterial2D* material(int32_t id);
+
+// --- Settings ---------------------------------------------------------------------------------------------------
+
+struct Settings {
+    Vector2 gravity{0, -9.81f};
+    int32_t default_material_id = 0;
+    int32_t velocity_iterations = 8;
+    int32_t position_iterations = 3;
+    float bounce_threshold = 1.0f;
+    float max_linear_correction = 0.2f, max_angular_correction = 8.0f;
+    float max_translation_speed = 100.0f, max_rotation_speed = 360.0f;
+    float baumgarte_scale = 0.2f, baumgarte_toi_scale = 0.75f;
+    float time_to_sleep = 0.5f, linear_sleep_tolerance = 0.01f, angular_sleep_tolerance = 2.0f;
+    float default_contact_offset = 0.01f, contact_threshold = 0.0f;
+    int32_t simulation_mode = 0;  // SimulationMode2D: 0 FixedUpdate, 1 Update, 2 Script
+    uint32_t simulation_layers = 0xffffffffu;
+    int32_t max_sub_step_count = 4;
+    float min_sub_step_fps = 30;
+    bool use_sub_stepping = false, use_sub_step_contacts = false;
+    bool queries_hit_triggers = true;
+    bool queries_start_in_colliders = true;
+    bool callbacks_on_disable = true;
+    bool reuse_collision_callbacks = true;
+    bool auto_sync_transforms = false;
+    uint32_t layer_collision[32];  // bit j of [i]: layers i and j collide
+    Settings() {
+        for (uint32_t& m : layer_collision) m = 0xffffffffu;
+    }
+};
+// The project's Physics2DSettings, read from globalgamemanagers on first use (defaults without game data).
+Settings& settings();
+// Layer matrix and IgnoreCollision changes: existing contacts are filtered again at the next step.
+void layer_matrix_changed();
+void set_ignore_collision(Collider2D* a, Collider2D* b, bool ignore);
+bool ignore_collision(const Collider2D* a, const Collider2D* b);
+// Gravity and other settings that live in Box2D's world.
+void settings_changed();
+
+// --- Simulation -------------------------------------------------------------------------------------------------
+
+// The FixedUpdate step (Physics2DFixedUpdate), the per-frame step (Physics2DUpdate) when simulationMode is Update,
+// and Physics2D.Simulate (any mode; false if the world is stepping already). Each dispatches the step's messages.
+// fixed_update takes the step's start time (Time.fixedTime); frame_update the frame's time, at which interpolated
+// bodies (Rigidbody2D.interpolation) are placed between their last two step poses.
+void fixed_update(float dt, double fixed_time = 0);
+void frame_update(float dt, double time = 0);
+bool simulate(float dt, uint32_t layers = 0xffffffffu);
+// Physics2D.SyncTransforms: Transforms to bodies now.
+void sync_transforms();
+// Before a query or a read of physics state: structural changes always, poses too with autoSyncTransforms.
+void prepare_query();
+// Marks the world's set of bodies and colliders as changed: all of it, or the bodies and colliders under `root`
+// (SetActive, SetParent). New components mark themselves; only what changed is looked at again by the next sync.
+void mark_dirty();
+void mark_dirty(GameObject* root);
+// Behaviour.enabled changed (the player calls it for every Behaviour; only colliders matter).
+void behaviour_enabled_changed(Behaviour* b);
+// The physics world, made on first use; null before (no physics object yet).
+bool has_world();
+
+// A Rigidbody2D's pose as Box2D has it (its Transform's when it has no body).
+Pose body_pose(Rigidbody2D* rb);
+void set_body_position(Rigidbody2D* rb, Vector2 p);
+void set_body_angle(Rigidbody2D* rb, float radians);
+Vector2 body_velocity(Rigidbody2D* rb);
+void set_body_velocity(Rigidbody2D* rb, Vector2 v);
+float body_angular_velocity(Rigidbody2D* rb);  // degrees per second
+void set_body_angular_velocity(Rigidbody2D* rb, float deg);
+// Mass properties, flags and every serialized setting re-applied to its body (after a script changed one). With
+// `material`, its colliders also take up the body's new PhysicsMaterial2D (rebuilt at the next sync).
+void body_changed(Rigidbody2D* rb, bool material = false);
+// Collider changed (shape, trigger, material, offset): rebuilt at the next sync, or now when `now`.
+void collider_changed(Collider2D* c, bool now = true);
+
+// --- Events -----------------------------------------------------------------------------------------------------
+
+enum class EventKind : uint8_t { TriggerEnter, TriggerStay, TriggerExit, CollisionEnter, CollisionStay, CollisionExit };
+
+struct ContactPoint {
+    Vector2 point{0, 0};
+    Vector2 normal{0, 0};  // from collider B to collider A (A's view: "pushes A away from B")
+    float separation = 0;
+    float normal_impulse = 0, tangent_impulse = 0;
+};
+
+struct Event {
+    EventKind kind;
+    int32_t collider_a = 0, collider_b = 0;    // instance ids
+    int32_t body_a = 0, body_b = 0;            // their Rigidbody2Ds' instance ids (0: none)
+    Vector2 velocity_a{0, 0}, velocity_b{0, 0};
+    float friction = 0, bounciness = 0;
+    bool enabled = true;
+    bool presolve_velocity = false;            // velocity_a/b are the bodies' velocities before the solve
+    std::vector<ContactPoint> contacts;        // collisions
+};
+
+// The events of the last step, before dispatch (tests).
+const std::vector<Event>& last_events();
+// What dispatches events: player::send_physics_message by default; a test replaces it.
+using EventSink = void (*)(const Event& e);
+void set_event_sink(EventSink sink);
+// Default dispatch: each event to the scripts of both sides' GameObjects (and their Rigidbody2Ds' GameObjects),
+// Unity's message names, a Collider2D or Collision2D argument (bindings/physics2d.cpp sets it).
+void set_default_event_sink(EventSink sink);
+
+// Whether two colliders touch (a touching collision or an overlapping trigger at the last step).
+bool touching(const Collider2D* a, const Collider2D* b);
+// Every collider `c` touches at the last step, with whether it was a trigger pair.
+void touching_colliders(const Collider2D* c, std::vector<int32_t>& out);
+
+// --- Queries (query.cpp) ----------------------------------------------------------------------------------------
+
+// ContactFilter2D, Unity's layout (28 bytes).
+struct ContactFilter {
+    bool use_triggers = true;
+    bool use_layer_mask = false;
+    bool use_depth = false;
+    bool use_outside_depth = false;
+    bool use_normal_angle = false;
+    bool use_outside_normal_angle = false;
+    uint8_t pad_[2] = {0, 0};
+    int32_t layer_mask = -1;
+    float min_depth = -std::numeric_limits<float>::infinity(), max_depth = std::numeric_limits<float>::infinity();
+    float min_normal_angle = 0, max_normal_angle = 359.9999f;
+};
+static_assert(sizeof(ContactFilter) == 28, "UnityEngine.ContactFilter2D layout");
+
+struct Hit {
+    Collider2D* collider = nullptr;
+    Vector2 centroid{0, 0}, point{0, 0}, normal{0, 0};
+    float distance = 0, fraction = 0;
+};
+
+// Collider passes the filter (triggers, layer mask, depth); normals are filtered with filter_normal.
+bool filter_collider(const Collider2D* c, const ContactFilter& f);
+bool filter_normal(Vector2 n, const ContactFilter& f);
+
+std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f);
+// Shapes cast along dir: kind 0 circle (size.x radius), 1 box (size, angle degrees), 2 capsule (size, direction).
+std::vector<Hit> shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir,
+                            float distance, const ContactFilter& f);
+// A collider's (or a body's colliders') shapes cast from where they are; `ignore_siblings` skips the colliders on
+// the same body.
+std::vector<Hit> collider_cast(const std::vector<Collider2D*>& casters, Vector2 dir, float distance,
+                               const ContactFilter& f, bool ignore_siblings);
+// 3D ray against colliders at their Transform's z (Physics2D.GetRayIntersection).
+std::vector<Hit> ray_intersection(Vector3 origin, Vector3 dir, float distance, int32_t layer_mask);
+std::vector<Collider2D*> overlap_point(Vector2 p, const ContactFilter& f);
+std::vector<Collider2D*> overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int capsule_direction,
+                                       const ContactFilter& f);
+std::vector<Collider2D*> overlap_collider(const Collider2D* c, const ContactFilter& f);
+bool collider_overlap_point(const Collider2D* c, Vector2 p);
+// The collider's world AABB (false when it has no shapes in the world).
+bool collider_bounds(const Collider2D* c, Vector2& lo, Vector2& hi);
+// Closest point on the collider to p (p itself when inside).
+Vector2 closest_point(const Collider2D* c, Vector2 p);
+struct Distance {
+    Vector2 point_a{0, 0}, point_b{0, 0}, normal{0, 0};
+    float distance = 0;
+    bool valid = false;
+};
+Distance collider_distance(const Collider2D* a, const Collider2D* b);
+
+// --- Helpers for the bindings and the loader --------------------------------------------------------------------
+
+// The 2D affine of a Transform (its world matrix's XY part) and its pose (position, z-rotation).
+Affine world_affine(const Transform* t);
+Pose transform_pose(const Transform* t);
+
+// Native components for AddComponent and Instantiate (registered with player::register_component_maker).
+Component* clone_component(const Component* src);
+
+// TEST-ONLY: drops the world and every setting (tests/physics2d/physics2d_test.cpp).
+void reset_for_test();
+
+}  // namespace radical::physics2d
