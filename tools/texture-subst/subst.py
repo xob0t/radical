@@ -14,7 +14,9 @@ Library (a port's builder imports it, as T2D's imports tools/texture-pack/manife
   after an earlier Vita port's bc1a.py (MIT, (c) 2026 xob0t); RGBA 4444 is GXM's U4U4U4U4_ABGR.
 - mip_chain(rgba, fmt, mips): every level, each made from the level before by a box filter on premultiplied alpha.
 - Writer: add() each texture's key, what its asset says (AssetInfo) and its stored bytes; write() lays them out in
-  one container, back to back, and writes the manifest. Codec LZ4 when it saves (lz4's block format, no frame).
+  one container, back to back, and writes the manifest. A readable asset is refused unless add() is given
+  approved_readable=True: the port's word that the game never reads or writes its pixels on the CPU (the manifest's
+  APPROVED_READABLE flag; the engine then substitutes it and creates it not readable). Codec LZ4 when it saves (lz4's block format, no frame).
 - read_manifest(): the engine's parse, check for check, in its order.
 - verify_pack(manifest): every texture's stored bytes read from its container once, of the manifest's SHA-256, and
   an LZ4 one decoded to exactly its texels' bytes.
@@ -41,6 +43,8 @@ DXT1, DXT1A, DXT5, RGBA4444, RGBA8, A8, R8 = 1, 2, 3, 4, 5, 6, 7
 FORMAT_NAMES = {DXT1: 'DXT1', DXT1A: 'DXT1A', DXT5: 'DXT5', RGBA4444: 'RGBA4444', RGBA8: 'RGBA8', A8: 'A8', R8: 'R8'}
 CODEC_NONE, CODEC_LZ4 = 0, 1
 INLINE, STREAM = 0, 1
+# A texture's flags (texture_subst_manifest.h): the asset is readable and its port approved substituting it.
+APPROVED_READABLE = 1
 TF_ALPHA8, TF_R8 = 1, 63
 MAX_SIDE, MAX_LOGICAL_SIDE = 4096, 16384
 MAX_CONTAINERS, MAX_NAMES, MAX_TEXTURES = 256, 65535, 1 << 20
@@ -112,6 +116,7 @@ class AssetInfo:
     data_offset: int         # m_StreamData.offset (STREAM), 0 (INLINE)
     data_size: int           # m_StreamData.size (STREAM), the image data's size (INLINE)
     source_sha256: bytes = b'\0' * 32
+    readable: bool = False   # m_IsReadable (in the manifest: APPROVED_READABLE, which only an approved one gets)
 
 
 @dataclass
@@ -212,16 +217,18 @@ def read_manifest(data):
         fi, pid = r.u(4), struct.unpack('<q', r.take(8))[0]
         aname = r.s(0, MAX_NAME)
         w, h, tf, mipc, complete = r.u(4), r.u(4), struct.unpack('<i', r.take(4))[0], struct.unpack('<i', r.take(4))[0], r.u(4)
-        kind = r.u(1)
-        res = r.take(3)
+        kind, flags = r.u(1), r.u(1)
+        res = r.take(2)
         sf, doff, dsize = r.u(4), r.u(8), r.u(8)
         ssha = r.take(32)
         sfmt, codec, mips, res2 = r.u(1), r.u(1), r.u(1), r.u(1)
         sw, sh, cont, off, stored = r.u(2), r.u(2), r.u(4), r.u(8), r.u(8)
         sha = r.take(32)
         at = f'texture {i}'
-        if res != b'\0\0\0' or res2:
+        if res != b'\0\0' or res2:
             raise SubstError(f"{at}: reserved bytes aren't 0")
+        if flags & ~APPROVED_READABLE:
+            raise SubstError(f'{at}: unknown flags')
         if fi >= nn:
             raise SubstError(f'{at}: file index past the names')
         if prev is not None and (prev[0] > fi or (prev[0] == fi and prev[1] >= pid)):
@@ -259,7 +266,8 @@ def read_manifest(data):
         if off > csize or stored > csize - off:
             raise SubstError(f"{at}: range past its container's end")
         ranges[cont].append((off, stored))
-        info = AssetInfo(aname, w, h, tf, mipc, complete, kind, m.names[sf] if kind == STREAM else None, doff, dsize, ssha)
+        info = AssetInfo(aname, w, h, tf, mipc, complete, kind, m.names[sf] if kind == STREAM else None, doff, dsize, ssha,
+                         bool(flags & APPROVED_READABLE))
         m.textures.append(Record(m.names[fi], pid, info, sfmt, codec, mips, sw, sh, cont, off, stored, sha, texels))
     if r.left():
         raise SubstError('trailing bytes')
@@ -289,7 +297,10 @@ class Writer:
         self.build, self.lz4 = build, lz4
         self.items = []
 
-    def add(self, file, path_id, asset: AssetInfo, fmt, width, height, mips, texels: bytes):
+    def add(self, file, path_id, asset: AssetInfo, fmt, width, height, mips, texels: bytes, approved_readable=False):
+        if asset.readable != approved_readable:
+            raise SubstError(f"{asset.name}: readable, and not approved (the engine never substitutes one)" if asset.readable
+                             else f"{asset.name}: approved readable, but the asset isn't readable")
         if fmt not in FORMAT_NAMES:
             raise SubstError(f'unknown stored format {fmt}')
         check_stored(fmt, width, height, mips, asset.name)
@@ -354,7 +365,7 @@ class Writer:
             an = a.name.encode('utf-8', 'surrogateescape')  # whole: the engine compares the whole name
             out += struct.pack('<Iq', index[file], pid) + struct.pack('<H', len(an)) + an
             out += struct.pack('<IIiiI', a.width, a.height, a.texture_format, max(1, a.mip_count), a.complete_image_size)
-            out += struct.pack('<B3x', a.data_kind)
+            out += struct.pack('<BB2x', a.data_kind, APPROVED_READABLE if a.readable else 0)
             out += struct.pack('<IQQ', index[a.stream_path] if a.data_kind == STREAM else NONE, a.data_offset, a.data_size)
             out += a.source_sha256
             out += struct.pack('<BBBxHHIQQ', fmt, codec, mips, w, h, 0, off, size) + sha
@@ -585,7 +596,8 @@ def asset_info(tex, sha=None):
         mip_count=max(1, tex.m_MipCount), complete_image_size=tex.m_CompleteImageSize,
         data_kind=STREAM if streamed else INLINE, stream_path=sd.path if streamed else None,
         data_offset=sd.offset if streamed else 0,
-        data_size=sd.size if streamed else len(tex.image_data or b''), source_sha256=sha or b'\0' * 32)
+        data_size=sd.size if streamed else len(tex.image_data or b''), source_sha256=sha or b'\0' * 32,
+        readable=bool(tex.m_IsReadable))
 
 
 def inventory(data_dir):
@@ -679,7 +691,9 @@ def main(argv=None):
             by = {}
             for r in m.textures:
                 by[FORMAT_NAMES[r.fmt]] = by.get(FORMAT_NAMES[r.fmt], 0) + r.texel_bytes
-            print(f"build {m.build!r}: {len(m.textures)} textures, {stored / 2**20:.1f} MiB stored, "
+            approved = sum(1 for r in m.textures if r.asset.readable)
+            print(f"build {m.build!r}: {len(m.textures)} textures ({approved} approved readable), "
+                  f"{stored / 2**20:.1f} MiB stored, "
                   f"{texels / 2**20:.1f} MiB of texels ({', '.join(f'{k} {v / 2**20:.1f}' for k, v in sorted(by.items()))})")
     except (SubstError, OSError) as e:
         print(f'{path}: {e}', file=sys.stderr)

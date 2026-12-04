@@ -436,8 +436,8 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev) {
         dev->update_texture(tex.get(), m, pixels.data() + pos);
         pos += n;
     }
-    // Nothing on the CPU reads these texels: they aren't the asset's pixels, and a readable texture is never
-    // substituted.
+    // Nothing on the CPU reads these texels: they aren't the asset's pixels, and a substituted texture isn't readable
+    // (a readable asset is substituted only when its port approved it, and is then created not readable).
     std::vector<uint8_t>().swap(pixels);
     return tex.get();
 }
@@ -513,7 +513,9 @@ Object* load_texture2d(serialize::ObjectHandle h) {
     tex->mip_count = std::max(1, t->mip_count);
     tex->texture_format = t->texture_format;
     tex->graphics_format = fmt::from_texture_format(t->texture_format, false);
-    tex->readable = t->is_readable;
+    // A readable asset the port's substitution pack approved is created not readable: the port declares the game never
+    // reads its pixels, and its stored texels aren't them (texture_subst.h).
+    tex->readable = t->is_readable && !texture_subst::approved_readable(h.file->name(), h.info->path_id, *t);
     tex->filter = t->filter_mode;
     tex->aniso = t->aniso;
     tex->mip_bias = t->mip_bias;

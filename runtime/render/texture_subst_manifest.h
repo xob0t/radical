@@ -15,7 +15,8 @@
 //     u16 n, asset_name[n]              m_Name, whole (0..65535 bytes)
 //     u32 width  u32 height             m_Width, m_Height: the logical size, which stays the texture's
 //     i32 texture_format  i32 mip_count  u32 complete_image_size
-//     u8 data_kind (0 inline, 1 stream)  u8 reserved[3] (0)
+//     u8 data_kind (0 inline, 1 stream)  u8 flags  u8 reserved[2] (0)
+//                                       flags: kApprovedReadable, or 0
 //     u32 stream_file                   an index into names (stream), 0xFFFFFFFF (inline)
 //     u64 data_offset  u64 data_size    m_StreamData's offset and size (stream); 0 and the image data's size (inline)
 //     u8 source_sha256[32]              of the asset's own texel bytes (not all 0), checked against them when the
@@ -53,6 +54,10 @@ enum StoredFormat : uint8_t {
 };
 enum Codec : uint8_t { kCodecNone = 0, kCodecLz4 = 1 };
 enum DataKind : uint8_t { kInline = 0, kStream = 1 };
+// A texture's flags. kApprovedReadable: the asset is readable (m_IsReadable), and the port declares that the game never
+// reads or writes its pixels on the CPU. The engine substitutes it and loads it as not readable (texture_subst.h);
+// without the flag, a readable asset is never substituted. The only flag: any other bit is refused.
+enum Flags : uint8_t { kApprovedReadable = 1 };
 
 // Unity's TextureFormat values the checks name.
 constexpr int32_t kTextureFormatAlpha8 = 1, kTextureFormatR8 = 63;
@@ -77,6 +82,7 @@ struct Texture {
     int32_t texture_format = 0, mip_count = 1;
     uint32_t complete_image_size = 0;
     uint8_t data_kind = kStream;
+    uint8_t flags = 0;
     uint32_t stream_file = kNone;
     uint64_t data_offset = 0, data_size = 0;
     uint8_t source_sha256[32] = {};
@@ -104,9 +110,10 @@ constexpr uint32_t kMaxContainers = 256, kMaxNames = 65535, kMaxTextures = 1u <<
 constexpr uint32_t kMaxSide = 4096, kMaxLogicalSide = 16384;
 
 // Parses and checks a whole manifest. False, with the reason, for anything it refuses: any field out of its range or
-// table, reserved bytes or flags that aren't 0, textures out of order or repeated, a stored size or mip count the rules
-// above don't allow, a stored size that isn't its texels' (or LZ4's bound), and containers whose ranges overlap, leave
-// gaps or don't add up to their sizes. Counts are checked against the bytes left before anything is allocated.
+// table, reserved bytes or header flags that aren't 0, a texture's unknown flags, textures out of order or repeated, a
+// stored size or mip count the rules above don't allow, a stored size that isn't its texels' (or LZ4's bound), and
+// containers whose ranges overlap, leave gaps or don't add up to their sizes. Counts are checked against the bytes left
+// before anything is allocated.
 bool parse(const uint8_t* data, size_t size, Manifest& out, std::string& why);
 
 }  // namespace radical::render::texture_subst
