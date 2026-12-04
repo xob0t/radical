@@ -1,22 +1,22 @@
 """Builds a game package for the PS Vita into a VPK, on the build host (green) in the open vitasdk image.
 
-    python -I tools/recovered/vita.py --package <dir> --unity <Editor/Data> --out <dir> [--jobs N] [--heap-mb N]
-                                      [--opt -O2] [--gc-time-slice-ms 3] [--host green] [-DNAME=value ...]
+    python -I tools/recovered/vita.py --package <dir> --dn2cpp <dn2cpp checkout> --out <dir> [--jobs N] [--heap-mb N]
+                                      [--opt -O2] [--host green] [-DNAME=value ...]
 
-The package is the folder tools/recovered/build.py's armv7 package stage writes (docs/vita-game.md): cpp/ (il2cpp.exe's
-C++), il2cpp_data/ (the metadata and the class libraries' resources), radical-game.txt (the host's configuration) and,
-when the pack names them, cg/ (the game's Cg programs, docs/vita-shaders.md).
-build.py's vpk stage runs this; it can also be run on its own.
+The PS Vita's AOT backend is Radical's clean-room dn2cpp (runtime/dn2cpp, docs/aot-runtime.md) with upstream MIT bdwgc;
+no Unity file is used. The package is the folder tools/recovered/build.py's armv7 package stage writes
+(docs/vita-game.md): cpp/ (dn2cpp's C++), radical-game.txt (the host's configuration) and, when the pack names them,
+cg/ (the game's Cg programs, docs/vita-shaders.md). build.py's vpk stage runs this; it can also be run on its own.
 
 What goes to the build host, under /opt/vita3k/radical (outside any repository), each only when its content changed:
-- Radical's build sources (CMakeLists.txt, runtime/, hosts/vita/, il2cpp-vita/: tracked files and untracked ones that
-  aren't ignored), to game/<title>/src;
-- Unity's libil2cpp and the parts of external/ it needs, from the local Unity extraction, read-only, to
-  unity-il2cpp-<digest>. The digest is the SHA-256 of their names and contents, the value the vpk stage's provenance
-  records, so another Unity build or a changed file gets its own copy. A copy is unpacked into a folder of its own and
-  renamed into place in one step, so a build never sees half of one;
+- Radical's build sources (CMakeLists.txt, runtime/, hosts/vita/: tracked files and untracked ones that aren't
+  ignored), to game/<title>-dn2cpp/src;
+- dn2cpp's runtime/core and its upstream bdwgc, from the pinned checkout (dn2cpp_source), read-only, to
+  dn2cpp-v2-<digest>. The digest is the SHA-256 of their names and contents, so another checkout or a changed file
+  gets its own copy. A copy is unpacked into a folder of its own and renamed into place in one step, so a build never
+  sees half of one;
 - exactly the files the package's provenance record (the package stage's) lists, each checked by SHA-256, to
-  game/<title>/pkg. A package folder that holds any other file is refused.
+  game/<title>-dn2cpp/pkg. A package folder that holds any other file is refused.
 Each tree replaces the one before it whole, and each file in it that changed gets the time of the sync (retime.py), so
 Ninja rebuilds what it feeds.
 
@@ -26,9 +26,9 @@ second build waits for it. Each build's container has a name of its own, and a c
 lock left running is removed.
 
 It then configures Radical with vitasdk's toolchain and RADICAL_VITA_GAME (hosts/vita/game.cmake) from a fresh CMake
-cache, with every setting given (the heap, the optimization flags and the GC mode, defaults included), so nothing an
-earlier build set carries over. It builds with Ninja in the vitasdk/vitasdk image, and copies back the VPK, the link map, the section
-sizes and the build log to --out. The unstripped ELF stays on the build host, at game/<title>/build/radical_vita_game,
+cache, with every setting given (the heap and the optimization flags, defaults included), so nothing an earlier build
+set carries over. It builds with Ninja in the vitasdk/vitasdk image, and copies back the VPK, the link map, the section
+sizes and the build log to --out. The unstripped ELF stays on the build host, at game/<title>-dn2cpp/build/radical_vita_game,
 for gdb. Nothing from Sony's SDK is used.
 """
 
@@ -58,21 +58,21 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 REMOTE = "/opt/vita3k/radical"
 IMAGE = "vitasdk/vitasdk"
-AOT_BACKENDS = ("il2cpp", "dn2cpp")
-UNITY_PARTS = ("libil2cpp", "external/bdwgc", "external/baselib", "external/xxHash", "external/zlib", "external/google")
+# The PS Vita's one AOT backend. A package record names it ("backend"); one that doesn't is a package of the retired
+# libil2cpp track, which is refused.
+AOT_BACKENDS = ("dn2cpp",)
 DN2CPP_PARTS = ("runtime/core", "third_party/bdwgc-upstream")
 # The dn2cpp a build may use: takuma-komatsu/dn2cpp at this commit with Radical's patch applied (docs/aot-runtime.md,
 # "Setup"). dn2cpp_source refuses any other checkout.
 DN2CPP_BASE = "3b0e3120ad13f2494f74ad3c3caa4a84843e0312"
 DN2CPP_PATCH = REPO / "tools" / "dn2cpp-radical" / "dn2cpp-radical.patch"
-PACKAGE_PARTS = ("cpp", "il2cpp_data", "radical-game.txt")
-DN2CPP_PACKAGE_PARTS = ("cpp", "radical-game.txt")
+PACKAGE_PARTS = ("cpp", "radical-game.txt")
 # Optional package parts: the game's Cg programs (cg/cg-programs.txt and its files; docs/vita-shaders.md), sent and
 # packed into the VPK as app0:cg/ when the package stage wrote them.
 # Only what CMake configures and compiles for a Vita game VPK (CMakeLists.txt -> hosts/vita/game.cmake ->
-# il2cpp-vita/il2cpp.cmake + runtime/*, and the relocation packer the eboot goes through, hosts/vita/relpack.cmake), so
-# editing docs/, the rest of tools/, tests/ or hosts/pc/ does not invalidate the build.
-SOURCE_PATHS = ("CMakeLists.txt", "runtime", "hosts/vita", "il2cpp-vita", "tools/vita/relpack/relpack.py")
+# runtime/dn2cpp/dn2cpp_vita.cmake + runtime/*, and the relocation packer the eboot goes through,
+# hosts/vita/relpack.cmake), so editing docs/, the rest of tools/, tests/ or hosts/pc/ does not invalidate the build.
+SOURCE_PATHS = ("CMakeLists.txt", "runtime", "hosts/vita", "tools/vita/relpack/relpack.py")
 PROVENANCE = "provenance.json"  # build.py's record of the package stage
 # Versioned marker written only after verifying the unpacked remote tree's content_digest. Older bare .sha256 markers
 # written before remote verification and unique temp dirs are ignored.
@@ -98,14 +98,13 @@ VERIFY_TREE = (
     "    sys.exit(f'unpacked digest {got} != {want}')\n"
 )
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
-# The defaults of hosts/vita/game.cmake (RADICAL_VITA_HEAP_MB) and il2cpp-vita/il2cpp.cmake (RADICAL_OPT). Every build
-# passes its values, defaults too.
+# The defaults of hosts/vita/game.cmake (RADICAL_VITA_HEAP_MB) and runtime/dn2cpp/dn2cpp_vita.cmake
+# (RADICAL_DN2CPP_OPT). Every build passes its values, defaults too.
 DEFAULT_HEAP_MB = 192
 DEFAULT_OPT = "-O2"
-# The GC: Boehm's incremental mode with IL2CPP's write barriers and this time slice in ms, or 0 for collections that
-# stop the world for the whole mark (RADICAL_GC_INCREMENTAL, RADICAL_GC_TIME_SLICE_MS). 3 is Unity's default and what
-# the PC target builds with; a game pack's vita.gc_time_slice_ms says what the game shipped with (docs/game-pack.md).
-DEFAULT_GC_TIME_SLICE_MS = 3
+# The GC: dn2cpp emits no write barriers, so Boehm runs without its incremental mode and each collection stops the
+# world for its whole mark. 0 is the one time slice a build takes; it is recorded so a VPK's record says so.
+DEFAULT_GC_TIME_SLICE_MS = 0
 OPT = re.compile(r"-[A-Za-z0-9_=.,+-]+( -[A-Za-z0-9_=.,+-]+)*")
 CMAKE_DEF = re.compile(r"-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?=[A-Za-z0-9_=.,:/+-]*")
 LOCK_WAIT = 3600
@@ -399,20 +398,14 @@ def settings(heap_mb=None, opt=None, gc_time_slice_ms=None):
     if not OPT.fullmatch(opt):
         raise Failed(f"--opt {opt!r}: compiler options, each - and letters, digits or _=.,+-")
     gc = DEFAULT_GC_TIME_SLICE_MS if gc_time_slice_ms is None else gc_time_slice_ms
-    if isinstance(gc, bool) or not isinstance(gc, int) or not 0 <= gc <= 100:
-        raise Failed(f"--gc-time-slice-ms {gc!r}: a whole number of ms from 0 (no incremental GC) to 100")
+    if isinstance(gc, bool) or not isinstance(gc, int) or gc != 0:
+        raise Failed(f"--gc-time-slice-ms {gc!r}: dn2cpp emits no GC write barriers, so the GC stops the world for "
+                     "each mark: 0 is the only time slice")
     return {"heap_mb": heap, "opt": opt, "gc_time_slice_ms": gc}
 
 
-def gc_defs(eff):
-    """The GC's CMake settings, both always given."""
-    ms = eff["gc_time_slice_ms"]
-    return [f"-DRADICAL_GC_INCREMENTAL={'ON' if ms else 'OFF'}", f"-DRADICAL_GC_TIME_SLICE_MS={ms or 3}"]
-
-
 def gc_text(eff):
-    ms = eff["gc_time_slice_ms"]
-    return f"incremental GC, {ms} ms slices" if ms else "GC stops the world"
+    return "GC stops the world"
 
 
 def title_id(package):
@@ -446,9 +439,9 @@ def files_of(root, parts):
 
 def package_files(package, backend=None):
     """The package's files that go to the build host: exactly those its provenance record (the package stage's) lists
-    under PACKAGE_PARTS (or DN2CPP_PACKAGE_PARTS for backend='dn2cpp'), each a regular file inside the package with the
-    recorded SHA-256. Any other file in the package (but the record itself and the vpk stage's vpk/) is refused: it is
-    not the stage's output. Returns ([(path, name)], a digest of their names and hashes)."""
+    under PACKAGE_PARTS, each a regular file inside the package with the recorded SHA-256. The record must name the
+    dn2cpp backend (a record without one is the retired libil2cpp track's). Any other file in the package (but the
+    record itself and the vpk stage's vpk/) is refused: it is not the stage's output. Returns ([(path, name)], a digest of their names and hashes)."""
     package = Path(package).resolve()
     try:
         rec = json.loads((package / PROVENANCE).read_text(encoding="utf-8"))
@@ -458,16 +451,16 @@ def package_files(package, backend=None):
         raise Failed(f"{package / PROVENANCE} is not the package stage's record")
     rec_backend = rec.get("backend") or "il2cpp"
     if rec_backend not in AOT_BACKENDS:
-        raise Failed(f"{package / PROVENANCE}: unsupported AOT backend {rec_backend!r}")
+        raise Failed(f"{package / PROVENANCE}: package was built for backend {rec_backend!r}; the PS Vita builds with "
+                     "dn2cpp only (the libil2cpp track is retired): run build.py --arch armv7 from link on")
     if backend is not None and rec_backend != backend:
         raise Failed(f"{package / PROVENANCE}: package was built for backend {rec_backend!r}, not {backend!r}")
-    wanted_parts = DN2CPP_PACKAGE_PARTS if rec_backend == "dn2cpp" else PACKAGE_PARTS
     listed = rec["outputs"]
     out, h = [], hashlib.sha256()
     for rel in sorted(listed):
         if not isinstance(rel, str) or rel.startswith("/") or "\\" in rel or ":" in rel or ".." in rel.split("/"):
             raise Failed(f"{package / PROVENANCE}: bad output name {rel!r}")
-        if rec_backend == "dn2cpp" and rel.split("/", 1)[0] == "il2cpp_data":
+        if rel.split("/", 1)[0] == "il2cpp_data":
             raise Failed(f"{package / PROVENANCE}: dn2cpp package must not list Unity il2cpp_data ({rel!r})")
         f = package / rel
         try:
@@ -476,7 +469,7 @@ def package_files(package, backend=None):
             raise Failed(f"{f} is gone; run the package stage again")
         if package not in r.parents or not stat.S_ISREG(os.lstat(f).st_mode):
             raise Failed(f"{f} is not a regular file inside {package}")
-        if rel == "radical-game.txt" or rel.split("/", 1)[0] in ("cpp", "il2cpp_data", "cg"):
+        if rel == "radical-game.txt" or rel.split("/", 1)[0] in ("cpp", "cg"):
             fh_hash = hashlib.sha256()
             h.update(rel.encode("utf-8") + b"\0")
             with open(r, "rb") as fh:
@@ -490,7 +483,7 @@ def package_files(package, backend=None):
         elif sha256(r) != listed[rel]:
             raise Failed(f"{f} is not the file the package stage wrote; run it again")
     names = {rel for _, rel in out}
-    for part in wanted_parts:
+    for part in PACKAGE_PARTS:
         if part not in names and not any(n.startswith(part + "/") for n in names):
             raise Failed(f"{package}'s record lists no {part}: give the folder build.py's armv7 package stage wrote")
     for d, dirs, files in os.walk(package):
@@ -524,19 +517,6 @@ def content_digest(files):
                 h.update(chunk)
         h.update(b"\0")
     return h.hexdigest()
-
-
-def unity_files(unity):
-    """Unity's libil2cpp and the parts of external/ the build needs, from the extracted editor's Editor/Data."""
-    il2cpp_dir = Path(unity) / "il2cpp"
-    if not (il2cpp_dir / "libil2cpp" / "il2cpp-api.h").is_file():
-        raise Failed(f"no libil2cpp in {il2cpp_dir} (--unity is the extracted editor's Editor/Data)")
-    return files_of(il2cpp_dir, UNITY_PARTS)
-
-
-def unity_digest(unity):
-    """content_digest of unity_files: it names the copy on the build host, and the vpk stage records it."""
-    return content_digest(unity_files(unity))
 
 
 def dn2cpp_files(dn2cpp_root):
@@ -887,7 +867,7 @@ def send(host, files, remote_dir, digest=None, require_digest=False, lock=None):
 
 
 def _publish_readonly(host, files, prefix, remote_base=REMOTE, digest=None):
-    """Shared read-only toolchain tree on the build host (unity-il2cpp-v2-* or dn2cpp-v2-*): unpacked into a unique
+    """Shared read-only toolchain tree on the build host (dn2cpp-v2-*): unpacked into a unique
     temp folder, verified on the remote host before stamping DIGEST_MARKER, made read-only, and swapped atomically."""
     if digest is None:
         digest = content_digest(files)
@@ -914,11 +894,6 @@ def _publish_readonly(host, files, prefix, remote_base=REMOTE, digest=None):
     if have != actual_digest:
         raise Failed(f"{host}:{remote_dir} holds another copy ({DIGEST_MARKER} {have or 'missing'}); remove it")
     return True, actual_digest, remote_dir
-
-
-def publish_unity(host, files, remote_base=REMOTE, digest=None):
-    """Unity's files, shared by every title's il2cpp build and never changed once there."""
-    return _publish_readonly(host, files, "unity-il2cpp-v2", remote_base=remote_base, digest=digest)
 
 
 def publish_dn2cpp(host, files, remote_base=REMOTE, digest=None):
@@ -1033,13 +1008,14 @@ def _clear_fail_logs(raw_fail_dir, out, package):
             pass
 
 
-def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
-          fail_out=None, backend="il2cpp", dn2cpp=None):
-    """Builds the package into <out>/radical_vita_game.vpk. Returns what it was built from: radical_sources,
-    libil2cpp (for il2cpp) or dn2cpp and dn2cpp_source (for dn2cpp: dn2cpp_fingerprint and what it was made of), backend, package (content digest), package_record (provenance.json
-    SHA-256), title_id, heap_mb, opt and gc_time_slice_ms. Raises Failed."""
+def build(package, dn2cpp, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
+          fail_out=None, backend="dn2cpp"):
+    """Builds the package into <out>/radical_vita_game.vpk with the dn2cpp checkout `dn2cpp`. Returns what it was built
+    from: radical_sources, dn2cpp and dn2cpp_source (dn2cpp_fingerprint and what it was made of), backend, package
+    (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt and gc_time_slice_ms.
+    Raises Failed."""
     if backend not in AOT_BACKENDS:
-        raise Failed(f"unsupported AOT backend {backend!r} (expected one of {', '.join(AOT_BACKENDS)})")
+        raise Failed(f"unsupported AOT backend {backend!r}: the PS Vita builds with dn2cpp only")
     package = Path(package).resolve()
     out = Path(out).resolve()
     if fail_out is not None:
@@ -1048,24 +1024,21 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
         raw_fail_dir = package.parent / f"{out.name}-failed"
     else:
         raw_fail_dir = out.parent / f"{out.name}-failed"
-    eff = settings(heap_mb, opt, 0 if backend == "dn2cpp" else gc_time_slice_ms)
+    eff = settings(heap_mb, opt, gc_time_slice_ms)
     for d in extra:
         if not CMAKE_DEF.fullmatch(d):
             raise Failed(f"CMake option {d!r}: -DNAME=value only")
         if re.match(r"-DRADICAL_GC_(INCREMENTAL|TIME_SLICE_MS)[:=]", d):
-            raise Failed(f"CMake option {d!r}: the GC mode is --gc-time-slice-ms (the pack's vita.gc_time_slice_ms)")
+            raise Failed(f"CMake option {d!r}: dn2cpp's GC stops the world; there is no GC mode to set")
     # Fast-fail local validation before waiting for the remote lock; re-read inside the lock so edits or a replaced
     # package during the wait are caught and built under the right title and provenance. Failure-log cleanup runs
     # only after taking remote_lock so a waiting attempt cannot erase an in-flight attempt's logs.
     title_id(package)
     package_files(package, backend=backend)
-    if backend == "dn2cpp":
-        dn2cpp_source(dn2cpp)
-        dn2cpp_files(dn2cpp)
-    else:
-        unity_files(unity)
+    dn2cpp_source(dn2cpp)
+    dn2cpp_files(dn2cpp)
     fail_dir = validate_fail_dir(raw_fail_dir, out, package)
-    suffix = "-dn2cpp" if backend == "dn2cpp" else ""
+    suffix = "-dn2cpp"  # the build host's folders and locks of the dn2cpp builds, as before the libil2cpp track retired
     for _ in range(4):
         tid = title_id(package)
         slot = f"{tid}{suffix}"
@@ -1089,17 +1062,11 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
                       f"if [ -n \"$ids\" ]; then {lock_check}docker rm -f $ids >/dev/null; fi; "
                       f"{lock_check}rm -rf {shlex.quote(game)}/out-*",
                 timeout=SSH_ORPHAN_TIMEOUT)
-            u_digest = None
-            d_digest = None
-            if backend == "dn2cpp":
-                # Checked again in the lock: the tree sent is the pinned dn2cpp, and the record names its source.
-                dn_source = dn2cpp_source(dn2cpp)
-                dn_list = dn2cpp_files(dn2cpp)
-                _, d_content, dn_remote = publish_dn2cpp(host, dn_list)
-                d_digest = dn2cpp_fingerprint(dn_source, d_content)
-            else:
-                unity_list = unity_files(unity)
-                _, u_digest, unity_remote = publish_unity(host, unity_list)
+            # Checked again in the lock: the tree sent is the pinned dn2cpp, and the record names its source.
+            dn_source = dn2cpp_source(dn2cpp)
+            dn_list = dn2cpp_files(dn2cpp)
+            _, d_content, dn_remote = publish_dn2cpp(host, dn_list)
+            d_digest = dn2cpp_fingerprint(dn_source, d_content)
             if lock is not None:
                 lock.check_alive()
             src_files = source_files()
@@ -1124,14 +1091,9 @@ def build(package, unity, out, host="green", jobs=12, heap_mb=None, opt=None, ex
                 f"|| {{ echo 'remote pkg changed' >&2; exit {LOCK_LOST_RC}; }}; "
             )
 
-            if backend == "dn2cpp":
-                defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{slot}/pkg",
-                        "-DRADICAL_AOT_BACKEND=dn2cpp", f"-DDN2CPP_ROOT=/w/{Path(dn_remote).name}",
-                        f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}", f"-DRADICAL_DN2CPP_OPT={eff['opt']}"] + list(extra)
-            else:
-                defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{slot}/pkg",
-                        f"-DUNITY_IL2CPP=/w/{Path(unity_remote).name}", f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}",
-                        f"-DRADICAL_OPT={eff['opt']}"] + gc_defs(eff) + list(extra)
+            defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{slot}/pkg",
+                    "-DRADICAL_AOT_BACKEND=dn2cpp", f"-DDN2CPP_ROOT=/w/{Path(dn_remote).name}",
+                    f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}", f"-DRADICAL_DN2CPP_OPT={eff['opt']}"] + list(extra)
             cmake = " ".join(shlex.quote(d) for d in defs)
             stage_q = shlex.quote(f"/w/game/{slot}/{stage_rel}")
             bid_q = shlex.quote(build_id)
@@ -1350,38 +1312,28 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
         log(f"  {time.time() - t:.0f} s; fetched {', '.join(fetched) or 'nothing'} into {out}")
         if not (out / "radical_vita_game.vpk").is_file():
             raise Failed(f"no VPK came back from {host}")
-        res = {"radical_sources": src_digest, "backend": backend, "package": pkg_digest,
-               "package_record": pkg_rec_digest, "title_id": tid, **eff}
-        if backend == "dn2cpp":
-            res["dn2cpp"] = d_digest
-            res["dn2cpp_source"] = {**dn_source, "files": d_content}
-        else:
-            res["libil2cpp"] = u_digest
-        return res
+        return {"radical_sources": src_digest, "backend": backend, "package": pkg_digest,
+                "package_record": pkg_rec_digest, "title_id": tid, **eff,
+                "dn2cpp": d_digest, "dn2cpp_source": {**dn_source, "files": d_content}}
     raise Failed("package title_id kept changing while waiting for the lock")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False)
     ap.add_argument("--package", required=True)
-    ap.add_argument("--backend", choices=AOT_BACKENDS, default="il2cpp", help="AOT runtime backend (default il2cpp)")
-    ap.add_argument("--unity", help="the extracted Unity editor's Editor/Data (required for --backend il2cpp)")
-    ap.add_argument("--dn2cpp", help="dn2cpp checkout root (required for --backend dn2cpp)")
+    ap.add_argument("--backend", choices=AOT_BACKENDS, default="dn2cpp", help="AOT runtime backend (dn2cpp, the only one)")
+    ap.add_argument("--dn2cpp", required=True, help="dn2cpp checkout root (the pinned base + Radical's patch)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--host", default="green")
     ap.add_argument("--jobs", type=int, default=12)
     ap.add_argument("--heap-mb", type=int)
     ap.add_argument("--opt")
-    ap.add_argument("--gc-time-slice-ms", type=int, help="incremental GC time slice; 0: the GC stops the world (default 3)")
+    ap.add_argument("--gc-time-slice-ms", type=int, help="0 only: dn2cpp's GC stops the world for each mark")
     ap.add_argument("cmake", nargs="*", help="more -DNAME=value options for CMake")
     a = ap.parse_args()
-    if a.backend == "il2cpp" and not a.unity:
-        ap.error("--unity is required for --backend il2cpp")
-    if a.backend == "dn2cpp" and not a.dn2cpp:
-        ap.error("--dn2cpp is required for --backend dn2cpp")
     try:
-        build(a.package, a.unity, a.out, a.host, a.jobs, a.heap_mb, a.opt, a.cmake, a.gc_time_slice_ms,
-              backend=a.backend, dn2cpp=a.dn2cpp)
+        build(a.package, a.dn2cpp, a.out, a.host, a.jobs, a.heap_mb, a.opt, a.cmake, a.gc_time_slice_ms,
+              backend=a.backend)
     except Failed as e:
         sys.exit(str(e))
 

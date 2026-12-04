@@ -6,14 +6,14 @@
  * with SCE_KERNEL_THREAD_ATTR_VM (a thread without it gets 0x80020008), so every thread is created with it: the link
  * wraps sceKernelCreateThread (__wrap_sceKernelCreateThread below; pthread-embedded creates its threads through
  * it). On a console the kernel refuses that attribute (0x8002000E) to an eboot made UNSAFE, so every VPK that links
- * this layer is a safe one (docs/vita-il2cpp.md, "On a console"). The collecting thread holds the allocation lock. It suspends every other registered thread and takes a
+ * this layer is a safe one (docs/vita-gc.md, "On a console"). The collecting thread holds the allocation lock. It suspends every other registered thread and takes a
  * complete snapshot of each: core and VFP registers in one context read, with sp checked against the stack bounds
  * recorded when the thread registered. Then a release on every user core and an acquire on the collector's
  * (vita_core_fence.h), so the stores the threads made before they stopped are visible here whatever the kernel's
  * suspend path orders. GC_push_all_stacks scans each stack from the saved sp to its cold end plus the saved
  * registers, and GC_start_world resumes them. The saved registers are all of r0-r12, lr and d0-d31: a preempted
  * thread's are exact on a console, and a thread blocked in a kernel call gets filler (0x7ff8dead...) in the
- * caller-saved ones, which are dead across the call by the AAPCS, so scanning them is harmless (docs/vita-il2cpp.md,
+ * caller-saved ones, which are dead across the call by the AAPCS, so scanning them is harmless (docs/vita-gc.md,
  * "Every register the GC scans"). A collection never marks from a partial root set: if any
  * thread can't be suspended or read, every thread stopped so far is resumed and the stop is retried; if it keeps
  * failing, the collector aborts with the thread and the kernel's code.
@@ -98,7 +98,7 @@ void radical_gc_retry_stats(unsigned long *retries, unsigned long long *us_total
     *us_total = radical_stop_retry_us;
 }
 
-/* Diagnostic (docs/vita-il2cpp.md, "An intermittent Vita3K crash"): kernel TLS word 5 makes sceKernelLockLwMutex
+/* Diagnostic (docs/vita-gc.md, "Thread stacks"): kernel TLS word 5 makes sceKernelLockLwMutex
  * fail with CAN_NOT_WAIT, and newlib's heap lock then fails. Nothing of ours writes it, so every collection checks it
  * on each stopped thread and logs the first nonzero value with its neighbours. */
 static int radical_tls_reported;
@@ -121,8 +121,8 @@ static unsigned long long radical_world_us_total, radical_world_us_max;
 static SceUInt64 radical_world_t0;
 /* Tracks the collecting thread's SceUID while mutators are suspended (vita_world_stop.h).
  * Set after radical_stop_all() succeeds and cleared BEFORE radical_resume_all(), so only
- * the collecting thread itself (e.g. a GC profiler callback) takes the try_lock fallback
- * in os/Vita/FilePaths.cpp; native threads and resumed mutators wait on state.mu normally. */
+ * the collecting thread itself (e.g. a GC profiler callback) takes a try_lock fallback in
+ * the platform's file layer; native threads and resumed mutators wait on its lock normally. */
 #include "vita_world_stop.h"
 static RadicalWorldStop radical_world_stop = RADICAL_WORLD_STOP_INIT;
 
@@ -139,7 +139,7 @@ int radical_gc_world_stopped(void)
 SceUID __real_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, int initPriority, int stackSize,
                                     SceUInt attr, int cpuAffinityMask, const SceKernelThreadOptParam *option);
 
-/* The cross-core release and acquire after every stop (docs/vita-il2cpp.md, "Memory ordering across cores"). */
+/* The cross-core release and acquire after every stop (docs/vita-gc.md, "Memory ordering across cores"). */
 #define RADICAL_FENCE_CREATE_THREAD __real_sceKernelCreateThread
 #include "vita_core_fence.h"
 #define RADICAL_FENCE_TIMEOUT_US 2000000
@@ -148,7 +148,7 @@ static unsigned long long radical_fence_us_total, radical_fence_us_max;
 
 /* Every thread also gets at least 64 KB of stack: GC_clear_stack alone scrubs 8 KB below sp in any thread that
  * allocates, and pthread-embedded's default is 4 KB, which overflows into the next memory block. A program can ask
- * for more (il2cpp.cmake's RADICAL_MIN_THREAD_STACK_KB; Radical's engine threads need 256 KB). This is the program's
+ * for more (dn2cpp_vita.cmake's RADICAL_MIN_THREAD_STACK_KB; Radical's engine threads need 256 KB). This is the program's
  * only wrap of sceKernelCreateThread. */
 #ifndef RADICAL_MIN_THREAD_STACK
 #define RADICAL_MIN_THREAD_STACK (64 * 1024)
@@ -224,7 +224,7 @@ GC_INNER void GC_stop_init(void)
     }
 }
 
-/* libil2cpp registers every other thread through GC_register_my_thread (linked with --wrap): record its bounds. */
+/* The runtime registers every other thread through GC_register_my_thread (linked with --wrap): record its bounds. */
 int __real_GC_register_my_thread(const struct GC_stack_base *sb);
 
 int __wrap_GC_register_my_thread(const struct GC_stack_base *sb)
@@ -359,8 +359,8 @@ static GC_bool radical_stop_all(int *suspended)
 /* ---- The stop profile (vita_gc_profile.h), opt-in ----
  * GC_stopped_mark's phases have no hooks of their own, so the edges are where this layer is called anyway: our
  * GC_stop_world and GC_start_world; GC_push_other_roots (wrapped here), which GC_push_roots calls after the dirty
- * pages and the static roots and which pushes libil2cpp's registered roots; our GC_push_all_stacks, which that ends
- * with; and libil2cpp's mark-stack-empty proc (wrapped). Only a stop's edges are recorded: GC_push_roots also runs in
+ * pages and the static roots and which pushes the runtime's registered roots; our GC_push_all_stacks, which that ends
+ * with; and the runtime's mark-stack-empty proc (wrapped). Only a stop's edges are recorded: GC_push_roots also runs in
  * the steps between stops, with the world going, and those are left alone. */
 #include "vita_gc_profile.h"
 static int radical_prof_mode;
@@ -451,7 +451,7 @@ static struct GC_ms_entry *radical_prof_mark_stack_empty(struct GC_ms_entry *top
     return top;
 }
 
-/* At a stop's start: a new record, and the hooks put in place over libil2cpp's (which it sets before GC_init). */
+/* At a stop's start: a new record, and the hooks put in place over the runtime's (which it sets before GC_init). */
 static void radical_prof_begin(SceUInt64 t0)
 {
     RadicalGcStopProfile *r;

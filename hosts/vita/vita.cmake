@@ -42,7 +42,7 @@ endif()
 target_compile_definitions(radical_vita PRIVATE "RADICAL_VITA_PROBE_DATA=\"${RADICAL_VITA_PROBE_DATA}\""
                            $<$<BOOL:${RADICAL_VITA_PROBE_FULL_CG}>:RADICAL_VITA_PROBE_FULL_CG=1>)
 # Every new thread gets at least 256 KiB of stack (see main.cpp); a link map for size reports.
-# __sce_headroom: room after the text segment for the SCE module data vita-elf-create appends (docs/vita-il2cpp.md);
+# __sce_headroom: room after the text segment for the SCE module data vita-elf-create appends;
 # without it the link fails at some code sizes ("segment 1 overlaps"), as the game VPK's does.
 target_link_options(radical_vita PRIVATE
   -Wl,--wrap=sceKernelCreateThread

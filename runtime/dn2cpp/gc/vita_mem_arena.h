@@ -1,6 +1,6 @@
 /* Radical: page-rounded arena allocator for Boehm's PS Vita GET_MEM (vita_platform.inc).
  * Plain C with no Vita headers so the rounding, overflow checks, chunk carving and fallback can be
- * unit-tested on PC (tests/vita-il2cpp/device_path_test.cpp).
+ * unit-tested on PC (tests/dn2cpp/vita_gc_test.cpp).
  */
 #ifndef RADICAL_VITA_MEM_ARENA_H
 #define RADICAL_VITA_MEM_ARENA_H

@@ -1,7 +1,7 @@
 // The IL2CPP embedding API, as function pointers.
 //
-// On PC these come from the game's own GameAssembly.dll by name; on the Vita they will be
-// linked from our libil2cpp build. The types are opaque here on purpose: Radical holds no
+// On PC these come from the game's own GameAssembly.dll by name; on the Vita they are linked
+// from the dn2cpp runtime (runtime/dn2cpp, hosts/vita/il2cpp_static.cpp). The types are opaque here on purpose: Radical holds no
 // copy of Unity's libil2cpp headers. Object layouts we rely on are in managed.h, each with
 // the check that proves it at run time.
 #pragma once

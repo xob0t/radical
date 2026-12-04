@@ -65,7 +65,7 @@ target_compile_options(radical_runtime PRIVATE -Wall -Wextra -Wno-unused-paramet
 
 # Engine threads that never run managed code (core/native_thread.h): the audio library's and the
 # texture pack loader's. On the Vita they aren't VM threads, so every Vita link with this library
-# wraps sceKernelCreateThread (hosts/vita/vita.cmake, il2cpp-vita/il2cpp.cmake).
+# wraps sceKernelCreateThread (hosts/vita/vita.cmake, runtime/dn2cpp/dn2cpp_vita.cmake).
 add_library(radical_native_thread STATIC runtime/core/native_thread.cpp)
 target_include_directories(radical_native_thread PUBLIC runtime)
 target_compile_options(radical_native_thread PRIVATE -Wall -Wextra)
@@ -102,11 +102,12 @@ if(WIN32)
   target_compile_options(radical_gc_rules_test PRIVATE -Wall -Wextra)
   target_link_options(radical_gc_rules_test PRIVATE -static)
   add_test(NAME gc_rules COMMAND radical_gc_rules_test)
-  add_executable(radical_device_path_test tests/vita-il2cpp/device_path_test.cpp)
-  target_include_directories(radical_device_path_test PRIVATE il2cpp-vita/os/Vita)
-  target_compile_options(radical_device_path_test PRIVATE -Wall -Wextra)
-  target_link_options(radical_device_path_test PRIVATE -static)
-  add_test(NAME device_path COMMAND radical_device_path_test)
+  # The pure-C pieces of dn2cpp's PS Vita GC platform layer (runtime/dn2cpp/gc): stop-the-world flag and heap arena.
+  add_executable(radical_vita_gc_test tests/dn2cpp/vita_gc_test.cpp)
+  target_include_directories(radical_vita_gc_test PRIVATE runtime)
+  target_compile_options(radical_vita_gc_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_vita_gc_test PRIVATE -static)
+  add_test(NAME vita_gc COMMAND radical_vita_gc_test)
   add_executable(radical_texture_pack_manifest_test tests/core/texture_pack_manifest_test.cpp
                  runtime/render/texture_pack_manifest.cpp runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp)
   target_include_directories(radical_texture_pack_manifest_test PRIVATE runtime)
@@ -114,8 +115,9 @@ if(WIN32)
   target_compile_options(radical_texture_pack_manifest_test PRIVATE -Wall -Wextra)
   target_link_options(radical_texture_pack_manifest_test PRIVATE -static)
   add_test(NAME texture_pack_manifest COMMAND radical_texture_pack_manifest_test)
-  # Radical's xxHash (namespaced) and a plain xxhash.c, as libil2cpp builds one, in one program: every object
-  # of radical_xxhash is linked (--whole-archive), so a symbol both define would fail the link.
+  # Radical's xxHash (namespaced) and a plain xxhash.c, as another library linked into the same program (a game's
+  # GameAssembly.dll, a native plugin) builds one: every object of radical_xxhash is linked (--whole-archive), so a
+  # symbol both define would fail the link.
   add_executable(radical_xxhash_link_test tests/core/xxhash_link_test.cpp ${xxhash_SOURCE_DIR}/xxhash.c)
   target_include_directories(radical_xxhash_link_test PRIVATE runtime ${xxhash_SOURCE_DIR})
   target_link_libraries(radical_xxhash_link_test PRIVATE -Wl,--whole-archive radical_xxhash -Wl,--no-whole-archive)
@@ -256,7 +258,7 @@ if(WIN32)
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 elseif(VITA AND RADICAL_VITA_GAME)
-  # A game on the Vita: its IL2CPP output, libil2cpp and Boehm (il2cpp-vita), and the engine, in one VPK.
+  # A game on the Vita: its dn2cpp output, the dn2cpp runtime and Boehm (runtime/dn2cpp), and the engine, in one VPK.
   include(hosts/vita/game.cmake)
 elseif(VITA)
   # The Vita host (vitasdk's toolchain file sets VITA): engine probes through the GXM backend.

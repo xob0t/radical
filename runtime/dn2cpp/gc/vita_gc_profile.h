@@ -32,11 +32,11 @@ typedef struct RadicalGcStopProfile {
     unsigned fence_us;            /* the core fence (vita_core_fence.h) */
     unsigned dirty_us;            /* to the registered roots: the dirty bits read, the marked objects on dirty pages
                                      pushed, the static roots pushed */
-    unsigned roots_us;            /* libil2cpp's registered roots (each strong GC handle block, and the others) and its
+    unsigned roots_us;            /* the runtime's registered roots (each strong GC handle block, and the others) and its
                                      ephemeron list */
     unsigned stacks_us;           /* every thread's stack and saved registers */
     unsigned rest_us;             /* from the stacks to the world's start: the rest of the mark */
-    unsigned ephemeron_us;        /* of rest_us, libil2cpp's mark-stack-empty proc (ephemerons) */
+    unsigned ephemeron_us;        /* of rest_us, the runtime's mark-stack-empty proc (ephemerons) */
     unsigned resume_us;           /* resuming the threads */
     unsigned dirty_pages;         /* heap blocks rescanned for being dirty (GC_n_rescuing_pages) */
     unsigned static_root_bytes;   /* bdwgc's static roots (GC_add_roots) */

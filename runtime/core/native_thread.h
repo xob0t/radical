@@ -6,11 +6,11 @@
 //
 // PS Vita: a kernel thread made with sceKernelCreateThread directly, with ordinary attributes and
 // the stack asked for. A game build links the GC's wrap of sceKernelCreateThread
-// (il2cpp-vita/gc/vita_platform.inc), which adds SCE_KERNEL_THREAD_ATTR_VM to every thread made
+// (runtime/dn2cpp/gc/vita_platform.inc), which adds SCE_KERNEL_THREAD_ATTR_VM to every thread made
 // through it, so the collector can suspend the thread and read its registers. These threads don't
 // need that: they hold no managed references, are never registered with the collector, and it never
 // stops them. So they skip the wrap (__real_sceKernelCreateThread; every Vita link that has this
-// file wraps that call: hosts/vita/vita.cmake, il2cpp-vita/il2cpp.cmake) and keep working wherever
+// file wraps that call: hosts/vita/vita.cmake, runtime/dn2cpp/dn2cpp_vita.cmake) and keep working wherever
 // the kernel refuses or limits VM threads. They take their creator's priority (the game thread's,
 // as std::threads on pthreads did) and any core. Managed threads still go through pthreads and the wrap.
 //
