@@ -1,0 +1,877 @@
+// Icalls of Sprite, SortingLayer, Renderer, SpriteRenderer, MeshFilter, and SpriteMask.
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+#include "assets/settings.h"
+#include "core/log.h"
+#include "player/player.h"
+#include "render/objects.h"
+#include "render/renderer.h"
+#include "render/sprite.h"
+#include "scripting/icalls.h"
+#include "scripting/managed.h"
+
+namespace radical::render {
+MaterialPropertyBlock* property_block(intptr_t p);
+}
+
+using namespace radical;
+using namespace radical::render;
+using managed::BlittableArrayWrapper;
+using managed::ManagedSpanWrapper;
+
+namespace {
+
+struct Bounds {
+    Vector3 center;
+    Vector3 extents;
+};
+
+constexpr int32_t kBlittableNativeOwnedMemory = 3;
+constexpr int32_t kBlittableEmpty = 4;
+
+struct NativeOwnedMemory {
+    void* data;
+};
+
+void fill_blittable_array(BlittableArrayWrapper* ret, const void* src, size_t count, size_t elem_bytes) {
+    if (!ret) return;
+    ret->data = nullptr;
+    ret->size = 0;
+    ret->update_flags = kBlittableEmpty;
+    if (!src || count == 0 || elem_bytes == 0) return;
+    auto* block = static_cast<uint8_t*>(managed::bindings_malloc(sizeof(NativeOwnedMemory) + count * elem_bytes));
+    auto* payload = block + sizeof(NativeOwnedMemory);
+    std::memcpy(payload, src, count * elem_bytes);
+    reinterpret_cast<NativeOwnedMemory*>(block)->data = payload;
+    ret->data = block;
+    ret->size = int32_t(count);
+    ret->update_flags = kBlittableNativeOwnedMemory;
+}
+
+Il2CppClass* vector2_class() {
+    static Il2CppClass* k = managed::find_class("UnityEngine", "Vector2");
+    return k;
+}
+
+Il2CppClass* uint16_class() {
+    static Il2CppClass* k = managed::find_class("System", "UInt16");
+    return k;
+}
+
+Il2CppClass* material_class() {
+    static Il2CppClass* k = managed::find_class("UnityEngine", "Material");
+    return k;
+}
+
+int32_t prop_main_tex() { static int32_t id = property_id("_MainTex"); return id; }
+int32_t prop_alpha_tex() { static int32_t id = property_id("_AlphaTex"); return id; }
+
+}  // namespace
+
+// --- Sprite ---------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Sprite::GetPackingMode_Injected(System.IntPtr)", int32_t, sprite_get_packing_mode, (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    return s ? s->packing_mode() : 1;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::GetPackingRotation_Injected(System.IntPtr)", int32_t, sprite_get_packing_rotation,
+              (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    return s ? s->packing_rotation() : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::GetPacked_Injected(System.IntPtr)", int32_t, sprite_get_packed, (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    return (s && s->is_packed()) ? 1 : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::GetTextureRect_Injected(System.IntPtr,UnityEngine.Rect&)", void, sprite_get_texture_rect,
+              (intptr_t self, Rect* ret)) {
+    auto* s = object_cast<Sprite>(self);
+    if (!ret) return;
+    if (!s) { *ret = {0, 0, 0, 0}; return; }
+    *ret = (s->texture_rect.width > 0.0f && s->texture_rect.height > 0.0f) ? s->texture_rect : s->rect;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::GetTextureRectOffset_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              sprite_get_texture_rect_offset, (intptr_t self, Vector2* ret)) {
+    auto* s = object_cast<Sprite>(self);
+    if (ret) *ret = s ? s->texture_rect_offset : Vector2{0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::GetInnerUVs_Injected(System.IntPtr,UnityEngine.Vector4&)", void, sprite_get_inner_uvs,
+              (intptr_t self, Vector4* ret)) {
+    auto* s = object_cast<Sprite>(self);
+    if (ret) *ret = s ? s->inner_uvs() : Vector4{0, 0, 1, 1};
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::GetOuterUVs_Injected(System.IntPtr,UnityEngine.Vector4&)", void, sprite_get_outer_uvs,
+              (intptr_t self, Vector4* ret)) {
+    auto* s = object_cast<Sprite>(self);
+    if (ret) *ret = s ? s->outer_uvs() : Vector4{0, 0, 1, 1};
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::GetPadding_Injected(System.IntPtr,UnityEngine.Vector4&)", void, sprite_get_padding,
+              (intptr_t self, Vector4* ret)) {
+    auto* s = object_cast<Sprite>(self);
+    if (ret) *ret = s ? s->padding() : Vector4{0, 0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_bounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void, sprite_get_bounds,
+              (intptr_t self, Bounds* ret)) {
+    auto* s = object_cast<Sprite>(self);
+    if (ret) *ret = s ? Bounds{s->bounds_center, s->bounds_extents} : Bounds{{0, 0, 0}, {0, 0, 0}};
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_rect_Injected(System.IntPtr,UnityEngine.Rect&)", void, sprite_get_rect,
+              (intptr_t self, Rect* ret)) {
+    auto* s = object_cast<Sprite>(self);
+    if (ret) *ret = s ? s->rect : Rect{0, 0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_border_Injected(System.IntPtr,UnityEngine.Vector4&)", void, sprite_get_border,
+              (intptr_t self, Vector4* ret)) {
+    auto* s = object_cast<Sprite>(self);
+    if (ret) *ret = s ? s->border : Vector4{0, 0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_texture_Injected(System.IntPtr)", intptr_t, sprite_get_texture, (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    Texture2D* tex = (s && s->texture && !s->texture->is_destroyed()) ? s->texture : nullptr;
+    return managed::return_object(tex);
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_extrude_Injected(System.IntPtr)", uint32_t, sprite_get_extrude, (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    return s ? s->extrude : 0u;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_pixelsPerUnit_Injected(System.IntPtr)", float, sprite_get_ppu, (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    return s ? s->pixels_per_unit : 100.0f;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_spriteAtlasTextureScale_Injected(System.IntPtr)", float, sprite_get_atlas_scale,
+              (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    return s ? s->downscale_multiplier : 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_associatedAlphaSplitTexture_Injected(System.IntPtr)", intptr_t,
+              sprite_get_alpha_split_texture, (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    Texture2D* tex = (s && s->alpha_texture && !s->alpha_texture->is_destroyed()) ? s->alpha_texture : nullptr;
+    return managed::return_object(tex);
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_pivot_Injected(System.IntPtr,UnityEngine.Vector2&)", void, sprite_get_pivot,
+              (intptr_t self, Vector2* ret)) {
+    auto* s = object_cast<Sprite>(self);
+    if (ret) *ret = s ? s->pivot_pixels() : Vector2{0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::GetSecondaryTextureCount_Injected(System.IntPtr)", int32_t,
+              sprite_get_secondary_texture_count, (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    return s ? int32_t(s->secondary_textures.size()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::GetSecondaryTexture_Injected(System.IntPtr,System.Int32)", intptr_t,
+              sprite_get_secondary_texture, (intptr_t self, int32_t index)) {
+    auto* s = object_cast<Sprite>(self);
+    if (!s || index < 0 || size_t(index) >= s->secondary_textures.size()) return 0;
+    Texture2D* t = s->secondary_textures[size_t(index)].texture;
+    return managed::return_object((t && !t->is_destroyed()) ? t : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::GetSecondaryTextures_Injected(System.IntPtr,UnityEngine.SecondarySpriteTexture[])", int32_t,
+              sprite_get_secondary_textures, (intptr_t self, Il2CppArray* out)) {
+    auto* s = object_cast<Sprite>(self);
+    if (!s || !out || s->secondary_textures.empty()) return 0;
+    uint32_t cap = il2cpp::il2cpp_array_length(out);
+    uint32_t n = std::min<uint32_t>(cap, uint32_t(s->secondary_textures.size()));
+    struct SecondaryManaged {
+        Il2CppString* name;
+        Il2CppObject* texture;
+    };
+    auto* dst = static_cast<SecondaryManaged*>(managed::array_data(out));
+    for (uint32_t i = 0; i < n; i++) {
+        Il2CppString* ns = il2cpp::il2cpp_string_new(s->secondary_textures[i].name.c_str());
+        Texture2D* t = s->secondary_textures[i].texture;
+        Il2CppObject* tw = (t && !t->is_destroyed()) ? managed::wrapper_of(t) : nullptr;
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(out), &dst[i].name, reinterpret_cast<Il2CppObject*>(ns));
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(out), &dst[i].texture, tw);
+    }
+    return int32_t(n);
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_vertices_Injected(System.IntPtr)", Il2CppArray*, sprite_get_vertices, (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    size_t n = s ? s->positions.size() : 0;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(vector2_class(), n);
+    if (n > 0) {
+        auto* dst = static_cast<Vector2*>(managed::array_data(arr));
+        for (size_t i = 0; i < n; i++) dst[i] = {s->positions[i].x, s->positions[i].y};
+    }
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_triangles_Injected(System.IntPtr)", Il2CppArray*, sprite_get_triangles, (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    size_t n = s ? s->indices.size() : 0;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(uint16_class(), n);
+    if (n > 0) std::memcpy(managed::array_data(arr), s->indices.data(), n * sizeof(uint16_t));
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_uv_Injected(System.IntPtr)", Il2CppArray*, sprite_get_uv, (intptr_t self)) {
+    auto* s = object_cast<Sprite>(self);
+    size_t n = s ? s->uvs.size() : 0;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(vector2_class(), n);
+    if (n > 0) std::memcpy(managed::array_data(arr), s->uvs.data(), n * sizeof(Vector2));
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::CreateSprite_Injected(System.IntPtr,UnityEngine.Rect&,UnityEngine.Vector2&,System.Single,System.UInt32,UnityEngine.SpriteMeshType,UnityEngine.Vector4&,System.Boolean,UnityEngine.SecondarySpriteTexture[])",
+              intptr_t, sprite_create,
+              (intptr_t tex, const Rect* rect, const Vector2* pivot, float ppu, uint32_t extrude, int32_t mesh_type,
+               const Vector4* border, bool fallback_physics, Il2CppArray* secondary_tex)) {
+    auto* sp = new Sprite();
+    sp->managed_class = render_classes().sprite;
+    sp->texture = object_cast<Texture2D>(tex);
+    if (rect) {
+        sp->rect = *rect;
+        sp->texture_rect = *rect;
+    }
+    if (pivot) sp->pivot_norm = *pivot;
+    sp->pixels_per_unit = ppu > 0.0f ? ppu : 100.0f;
+    sp->extrude = extrude;
+    if (border) sp->border = *border;
+    sp->build_fallback_quad();
+    return managed::return_object(sp);
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::CreateSpriteWithoutTextureScripting_Injected(UnityEngine.Rect&,UnityEngine.Vector2&,System.Single,System.IntPtr)",
+              intptr_t, sprite_create_without_texture,
+              (const Rect* rect, const Vector2* pivot, float ppu, intptr_t tex)) {
+    auto* sp = new Sprite();
+    sp->managed_class = render_classes().sprite;
+    sp->texture = object_cast<Texture2D>(tex);
+    if (rect) {
+        sp->rect = *rect;
+        sp->texture_rect = *rect;
+    }
+    if (pivot) sp->pivot_norm = *pivot;
+    sp->pixels_per_unit = ppu > 0.0f ? ppu : 100.0f;
+    sp->build_fallback_quad();
+    return managed::return_object(sp);
+}
+
+// --- SortingLayer ---------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.SortingLayer::GetLayerValueFromID(System.Int32)", int32_t, sorting_layer_get_value_from_id,
+              (int32_t id)) {
+    return assets::sorting_layer_order(uint32_t(id));
+}
+
+RADICAL_ICALL("UnityEngine.SortingLayer::IsValid(System.Int32)", bool, sorting_layer_is_valid, (int32_t id)) {
+    if (id == 0) return true;
+    for (const assets::SortingLayer& sl : assets::settings().sorting_layers)
+        if (sl.unique_id == uint32_t(id)) return true;
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.SortingLayer::GetSortingLayerIDsInternal_Injected(UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, sorting_layer_get_ids, (BlittableArrayWrapper* ret)) {
+    const auto& layers = assets::settings().sorting_layers;
+    std::vector<int32_t> ids;
+    if (layers.empty()) {
+        ids.push_back(0);
+    } else {
+        ids.reserve(layers.size());
+        for (const assets::SortingLayer& sl : layers) ids.push_back(int32_t(sl.unique_id));
+    }
+    fill_blittable_array(ret, ids.data(), ids.size(), sizeof(int32_t));
+}
+
+RADICAL_ICALL("UnityEngine.SortingLayer::NameToID_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t,
+              sorting_layer_name_to_id, (ManagedSpanWrapper* name)) {
+    std::string n = managed::to_utf8(name);
+    for (const assets::SortingLayer& sl : assets::settings().sorting_layers)
+        if (sl.name == n) return int32_t(sl.unique_id);
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.SortingLayer::GetLayerValueFromName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t,
+              sorting_layer_get_value_from_name, (ManagedSpanWrapper* name)) {
+    std::string n = managed::to_utf8(name);
+    for (const assets::SortingLayer& sl : assets::settings().sorting_layers)
+        if (sl.name == n) return sl.order;
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.SortingLayer::IDToName_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              sorting_layer_id_to_name, (int32_t id, ManagedSpanWrapper* ret)) {
+    for (const assets::SortingLayer& sl : assets::settings().sorting_layers) {
+        if (sl.unique_id == uint32_t(id)) {
+            managed::set_out_string(ret, sl.name);
+            return;
+        }
+    }
+    managed::set_out_string(ret, id == 0 ? "Default" : "");
+}
+
+// --- Renderer -------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Renderer::get_enabled_Injected(System.IntPtr)", bool, renderer_get_enabled, (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return r && r->enabled;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_enabled_Injected(System.IntPtr,System.Boolean)", void, renderer_set_enabled,
+              (intptr_t self, bool v)) {
+    if (auto* r = object_cast<Renderer>(self)) r->enabled = v;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_isVisible_Injected(System.IntPtr)", bool, renderer_get_is_visible, (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return r && r->enabled && !r->force_rendering_off && r->game_object && player::active_in_hierarchy(r->game_object);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_forceRenderingOff_Injected(System.IntPtr)", bool, renderer_get_force_off,
+              (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return r && r->force_rendering_off;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_forceRenderingOff_Injected(System.IntPtr,System.Boolean)", void,
+              renderer_set_force_off, (intptr_t self, bool v)) {
+    if (auto* r = object_cast<Renderer>(self)) r->force_rendering_off = v;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_bounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void, renderer_get_bounds,
+              (intptr_t self, Bounds* ret)) {
+    auto* r = object_cast<Renderer>(self);
+    if (!ret) return;
+    if (!r) { *ret = {{0, 0, 0}, {0, 0, 0}}; return; }
+    r->compute_world_bounds(ret->center, ret->extents);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_bounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void, renderer_set_bounds,
+              (intptr_t self, const Bounds* b)) {
+    if (auto* r = object_cast<Renderer>(self); r && b) {
+        r->has_custom_bounds = true;
+        r->custom_bounds_center = b->center;
+        r->custom_bounds_extents = b->extents;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_localBounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void,
+              renderer_get_local_bounds, (intptr_t self, Bounds* ret)) {
+    auto* r = object_cast<Renderer>(self);
+    if (!ret) return;
+    if (!r) { *ret = {{0, 0, 0}, {0, 0, 0}}; return; }
+    r->compute_local_bounds(ret->center, ret->extents);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_localBounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void,
+              renderer_set_local_bounds, (intptr_t self, const Bounds* b)) {
+    if (auto* r = object_cast<Renderer>(self); r && b) {
+        r->has_custom_bounds = true;
+        r->custom_bounds_center = b->center;
+        r->custom_bounds_extents = b->extents;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::ResetBounds_Injected(System.IntPtr)", void, renderer_reset_bounds, (intptr_t self)) {
+    if (auto* r = object_cast<Renderer>(self)) r->has_custom_bounds = false;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::ResetLocalBounds_Injected(System.IntPtr)", void, renderer_reset_local_bounds,
+              (intptr_t self)) {
+    if (auto* r = object_cast<Renderer>(self)) r->has_custom_bounds = false;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::GetMaterial_Injected(System.IntPtr)", intptr_t, renderer_get_material, (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return managed::return_object(r ? r->get_or_clone_material(0) : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::GetSharedMaterial_Injected(System.IntPtr)", intptr_t, renderer_get_shared_material,
+              (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return managed::return_object(r ? r->shared_material(0) : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::SetMaterial_Injected(System.IntPtr,System.IntPtr)", void, renderer_set_material,
+              (intptr_t self, intptr_t mat)) {
+    if (auto* r = object_cast<Renderer>(self)) r->set_shared_material(0, object_cast<Material>(mat));
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::GetMaterialCount_Injected(System.IntPtr)", int32_t, renderer_get_material_count,
+              (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    if (!r) return 0;
+    return int32_t(std::max(r->shared_materials.size(), r->instanced_materials.size()));
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::GetMaterialArray_Injected(System.IntPtr)", Il2CppArray*, renderer_get_material_array,
+              (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    size_t n = r ? std::max(r->shared_materials.size(), r->instanced_materials.size()) : 0;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(material_class(), n);
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
+    for (size_t i = 0; i < n; i++) {
+        Material* m = r->get_or_clone_material(i);
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], managed::wrapper_of(m));
+    }
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::GetSharedMaterialArray_Injected(System.IntPtr)", Il2CppArray*,
+              renderer_get_shared_material_array, (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    size_t n = r ? r->shared_materials.size() : 0;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(material_class(), n);
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
+    for (size_t i = 0; i < n; i++) {
+        Material* m = r->shared_material(i);
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], managed::wrapper_of(m));
+    }
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::CopyMaterialArray_Injected(System.IntPtr,UnityEngine.Material[])", void,
+              renderer_copy_material_array, (intptr_t self, Il2CppArray* out)) {
+    auto* r = object_cast<Renderer>(self);
+    if (!r || !out) return;
+    size_t n = std::min<size_t>(il2cpp::il2cpp_array_length(out),
+                                std::max(r->shared_materials.size(), r->instanced_materials.size()));
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(out));
+    for (size_t i = 0; i < n; i++)
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(out), &slots[i], managed::wrapper_of(r->get_or_clone_material(i)));
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::CopySharedMaterialArray_Injected(System.IntPtr,UnityEngine.Material[])", void,
+              renderer_copy_shared_material_array, (intptr_t self, Il2CppArray* out)) {
+    auto* r = object_cast<Renderer>(self);
+    if (!r || !out) return;
+    size_t n = std::min<size_t>(il2cpp::il2cpp_array_length(out), r->shared_materials.size());
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(out));
+    for (size_t i = 0; i < n; i++)
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(out), &slots[i], managed::wrapper_of(r->shared_material(i)));
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::SetMaterialArray_Injected(System.IntPtr,UnityEngine.Material[],System.Int32)", void,
+              renderer_set_material_array, (intptr_t self, Il2CppArray* mats, int32_t length)) {
+    auto* r = object_cast<Renderer>(self);
+    if (!r) return;
+    std::vector<Material*> out;
+    if (mats && length > 0) {
+        uint32_t n = std::min<uint32_t>(uint32_t(length), il2cpp::il2cpp_array_length(mats));
+        auto** slots = static_cast<Il2CppObject**>(managed::array_data(mats));
+        out.reserve(n);
+        for (uint32_t i = 0; i < n; i++) out.push_back(object_cast<Material>(managed::cached_ptr(slots[i])));
+    }
+    r->set_shared_materials(out);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlock_Injected(System.IntPtr,System.IntPtr)", void,
+              renderer_set_property_block, (intptr_t self, intptr_t mpb_ptr)) {
+    auto* r = object_cast<Renderer>(self);
+    if (!r) return;
+    MaterialPropertyBlock* mpb = property_block(mpb_ptr);
+    if (!mpb) {
+        // SetPropertyBlock(null) clears user overrides while SpriteRenderer keeps its sprite's _MainTex at draw time.
+        r->property_block.clear();
+        r->has_property_block = false;
+        return;
+    }
+    r->property_block = mpb->props;
+    // If the user fetched a SpriteRenderer's block via GetPropertyBlock and passed it back unchanged for _MainTex,
+    // keep _MainTex dynamic so subsequent sr.sprite assignments stay in sync.
+    if (r->class_id == ClassID::SpriteRenderer) {
+        auto* sr = static_cast<SpriteRenderer*>(r);
+        if (sr->sprite && !sr->sprite->is_destroyed() && sr->sprite->texture) {
+            if (const PropValue* v = r->property_block.find(prop_main_tex())) {
+                if (v->type == PropValue::Type::Texture && v->texture == sr->sprite->texture) {
+                    r->property_block.erase(prop_main_tex());
+                }
+            }
+        }
+    }
+    r->has_property_block = !r->property_block.all().empty();
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlock_Injected(System.IntPtr,System.IntPtr)", void,
+              renderer_get_property_block, (intptr_t self, intptr_t mpb_ptr)) {
+    auto* r = object_cast<Renderer>(self);
+    MaterialPropertyBlock* mpb = property_block(mpb_ptr);
+    if (!r || !mpb) return;
+    mpb->props = r->has_property_block ? r->property_block : PropertySheet();
+    if (r->class_id == ClassID::SpriteRenderer) {
+        auto* sr = static_cast<SpriteRenderer*>(r);
+        if (sr->sprite && !sr->sprite->is_destroyed()) {
+            if (!mpb->props.find(prop_main_tex()) && sr->sprite->texture && !sr->sprite->texture->is_destroyed())
+                mpb->props.set_texture(prop_main_tex(), sr->sprite->texture);
+            if (!mpb->props.find(prop_alpha_tex()) && sr->sprite->alpha_texture && !sr->sprite->alpha_texture->is_destroyed())
+                mpb->props.set_texture(prop_alpha_tex(), sr->sprite->alpha_texture);
+            for (const Sprite::SecondaryTexture& st : sr->sprite->secondary_textures) {
+                if (st.name.empty() || !st.texture || st.texture->is_destroyed()) continue;
+                int32_t pid = property_id(st.name);
+                if (!mpb->props.find(pid)) mpb->props.set_texture(pid, st.texture);
+            }
+        }
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlockMaterialIndex_Injected(System.IntPtr,System.IntPtr,System.Int32)",
+              void, renderer_set_property_block_idx, (intptr_t self, intptr_t mpb_ptr, int32_t mat_index)) {
+    renderer_set_property_block(self, mpb_ptr);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::Internal_GetPropertyBlockMaterialIndex_Injected(System.IntPtr,System.IntPtr,System.Int32)",
+              void, renderer_get_property_block_idx, (intptr_t self, intptr_t mpb_ptr, int32_t mat_index)) {
+    renderer_get_property_block(self, mpb_ptr);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::HasPropertyBlock_Injected(System.IntPtr)", bool, renderer_has_property_block,
+              (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return r && r->has_property_block;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_sortingLayerID_Injected(System.IntPtr)", int32_t, renderer_get_sorting_layer_id,
+              (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return r ? r->sorting_layer_id : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_sortingLayerID_Injected(System.IntPtr,System.Int32)", void,
+              renderer_set_sorting_layer_id, (intptr_t self, int32_t v)) {
+    if (auto* r = object_cast<Renderer>(self)) r->sorting_layer_id = v;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, renderer_get_sorting_layer_name, (intptr_t self, ManagedSpanWrapper* ret)) {
+    auto* r = object_cast<Renderer>(self);
+    sorting_layer_id_to_name(r ? r->sorting_layer_id : 0, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, renderer_set_sorting_layer_name, (intptr_t self, ManagedSpanWrapper* name)) {
+    if (auto* r = object_cast<Renderer>(self)) r->sorting_layer_id = sorting_layer_name_to_id(name);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_sortingOrder_Injected(System.IntPtr)", int32_t, renderer_get_sorting_order,
+              (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return r ? r->sorting_order : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_sortingOrder_Injected(System.IntPtr,System.Int32)", void,
+              renderer_set_sorting_order, (intptr_t self, int32_t v)) {
+    if (auto* r = object_cast<Renderer>(self)) r->sorting_order = v;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_rendererPriority_Injected(System.IntPtr)", int32_t, renderer_get_priority,
+              (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return r ? r->renderer_priority : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_rendererPriority_Injected(System.IntPtr,System.Int32)", void, renderer_set_priority,
+              (intptr_t self, int32_t v)) {
+    if (auto* r = object_cast<Renderer>(self)) r->renderer_priority = v;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_renderingLayerMask_Injected(System.IntPtr)", uint32_t, renderer_get_layer_mask,
+              (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return r ? r->rendering_layer_mask : 1u;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_renderingLayerMask_Injected(System.IntPtr,System.UInt32)", void,
+              renderer_set_layer_mask, (intptr_t self, uint32_t v)) {
+    if (auto* r = object_cast<Renderer>(self)) r->rendering_layer_mask = v;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::Internal_GetSpriteMaskInteraction_Injected(System.IntPtr)", int32_t,
+              renderer_get_mask_interaction, (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return r ? r->mask_interaction : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::Internal_SetSpriteMaskInteraction_Injected(System.IntPtr,UnityEngine.SpriteMaskInteraction)",
+              void, renderer_set_mask_interaction, (intptr_t self, int32_t v)) {
+    if (auto* r = object_cast<Renderer>(self)) r->mask_interaction = v;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
+              renderer_get_l2w, (intptr_t self, Matrix4* ret)) {
+    auto* r = object_cast<Renderer>(self);
+    Transform* t = (r && r->game_object) ? r->game_object->transform() : nullptr;
+    if (ret) *ret = t ? transform_local_to_world(t) : Matrix4::identity();
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_worldToLocalMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
+              renderer_get_w2l, (intptr_t self, Matrix4* ret)) {
+    auto* r = object_cast<Renderer>(self);
+    Transform* t = (r && r->game_object) ? r->game_object->transform() : nullptr;
+    if (ret) *ret = t ? transform_world_to_local(t) : Matrix4::identity();
+}
+
+// --- SpriteRenderer -------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::get_sprite_Injected(System.IntPtr)", intptr_t, sprite_renderer_get_sprite,
+              (intptr_t self)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    Sprite* sp = (sr && sr->sprite && !sr->sprite->is_destroyed()) ? sr->sprite : nullptr;
+    return managed::return_object(sp);
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::set_sprite_Injected(System.IntPtr,System.IntPtr)", void, sprite_renderer_set_sprite,
+              (intptr_t self, intptr_t sp)) {
+    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->sprite = object_cast<Sprite>(sp);
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::get_color_Injected(System.IntPtr,UnityEngine.Color&)", void,
+              sprite_renderer_get_color, (intptr_t self, Color* ret)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    if (ret) *ret = sr ? sr->color : Color{1, 1, 1, 1};
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::set_color_Injected(System.IntPtr,UnityEngine.Color&)", void,
+              sprite_renderer_set_color, (intptr_t self, const Color* c)) {
+    if (auto* sr = object_cast<SpriteRenderer>(self); sr && c) sr->color = *c;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::get_flipX_Injected(System.IntPtr)", bool, sprite_renderer_get_flip_x,
+              (intptr_t self)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    return sr && sr->flip_x;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::set_flipX_Injected(System.IntPtr,System.Boolean)", void,
+              sprite_renderer_set_flip_x, (intptr_t self, bool v)) {
+    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->flip_x = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::get_flipY_Injected(System.IntPtr)", bool, sprite_renderer_get_flip_y,
+              (intptr_t self)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    return sr && sr->flip_y;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::set_flipY_Injected(System.IntPtr,System.Boolean)", void,
+              sprite_renderer_set_flip_y, (intptr_t self, bool v)) {
+    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->flip_y = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::get_drawMode_Injected(System.IntPtr)", int32_t, sprite_renderer_get_draw_mode,
+              (intptr_t self)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    return sr ? sr->draw_mode : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::set_drawMode_Injected(System.IntPtr,UnityEngine.SpriteDrawMode)", void,
+              sprite_renderer_set_draw_mode, (intptr_t self, int32_t v)) {
+    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->draw_mode = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::get_size_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              sprite_renderer_get_size, (intptr_t self, Vector2* ret)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    if (ret) *ret = sr ? sr->size : Vector2{1, 1};
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::set_size_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              sprite_renderer_set_size, (intptr_t self, const Vector2* v)) {
+    if (auto* sr = object_cast<SpriteRenderer>(self); sr && v) sr->size = *v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::get_tileMode_Injected(System.IntPtr)", int32_t, sprite_renderer_get_tile_mode,
+              (intptr_t self)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    return sr ? sr->tile_mode : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::set_tileMode_Injected(System.IntPtr,UnityEngine.SpriteTileMode)", void,
+              sprite_renderer_set_tile_mode, (intptr_t self, int32_t v)) {
+    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->tile_mode = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::get_adaptiveModeThreshold_Injected(System.IntPtr)", float,
+              sprite_renderer_get_adaptive_threshold, (intptr_t self)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    return sr ? sr->adaptive_mode_threshold : 0.5f;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::set_adaptiveModeThreshold_Injected(System.IntPtr,System.Single)", void,
+              sprite_renderer_set_adaptive_threshold, (intptr_t self, float v)) {
+    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->adaptive_mode_threshold = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::get_maskInteraction_Injected(System.IntPtr)", int32_t,
+              sprite_renderer_get_mask_interaction, (intptr_t self)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    return sr ? sr->mask_interaction : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::set_maskInteraction_Injected(System.IntPtr,UnityEngine.SpriteMaskInteraction)", void,
+              sprite_renderer_set_mask_interaction, (intptr_t self, int32_t v)) {
+    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->mask_interaction = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::get_spriteSortPoint_Injected(System.IntPtr)", int32_t,
+              sprite_renderer_get_sort_point, (intptr_t self)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    return sr ? sr->sprite_sort_point : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::set_spriteSortPoint_Injected(System.IntPtr,UnityEngine.SpriteSortPoint)", void,
+              sprite_renderer_set_sort_point, (intptr_t self, int32_t v)) {
+    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->sprite_sort_point = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::Internal_GetSpriteBounds_Injected(System.IntPtr,UnityEngine.SpriteDrawMode,UnityEngine.Bounds&)",
+              void, sprite_renderer_get_sprite_bounds, (intptr_t self, int32_t mode, Bounds* ret)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    if (!ret) return;
+    if (!sr) { *ret = {{0, 0, 0}, {0, 0, 0}}; return; }
+    int32_t saved = sr->draw_mode;
+    sr->draw_mode = mode;
+    sr->compute_local_bounds(ret->center, ret->extents);
+    sr->draw_mode = saved;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteRenderer::GetSecondaryTextureProperties_Injected(System.IntPtr,System.IntPtr)", void,
+              sprite_renderer_get_secondary_props, (intptr_t self, intptr_t mpb_ptr)) {
+    auto* sr = object_cast<SpriteRenderer>(self);
+    MaterialPropertyBlock* mpb = property_block(mpb_ptr);
+    if (!sr || !mpb || !sr->sprite || sr->sprite->is_destroyed()) return;
+    for (const Sprite::SecondaryTexture& st : sr->sprite->secondary_textures) {
+        if (st.name.empty() || !st.texture || st.texture->is_destroyed()) continue;
+        mpb->props.set_texture(property_id(st.name), st.texture);
+    }
+}
+
+// --- MeshFilter -----------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.MeshFilter::get_sharedMesh_Injected(System.IntPtr)", intptr_t, mesh_filter_get_shared_mesh,
+              (intptr_t self)) {
+    auto* mf = object_cast<MeshFilter>(self);
+    Mesh* m = (mf && mf->shared_mesh && !mf->shared_mesh->is_destroyed()) ? mf->shared_mesh : nullptr;
+    return managed::return_object(m);
+}
+
+RADICAL_ICALL("UnityEngine.MeshFilter::set_sharedMesh_Injected(System.IntPtr,System.IntPtr)", void,
+              mesh_filter_set_shared_mesh, (intptr_t self, intptr_t mesh)) {
+    if (auto* mf = object_cast<MeshFilter>(self)) {
+        mf->shared_mesh = object_cast<Mesh>(mesh);
+        mf->instanced_mesh = nullptr;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.MeshFilter::get_mesh_Injected(System.IntPtr)", intptr_t, mesh_filter_get_mesh, (intptr_t self)) {
+    auto* mf = object_cast<MeshFilter>(self);
+    return managed::return_object(mf ? mf->active_mesh() : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.MeshFilter::set_mesh_Injected(System.IntPtr,System.IntPtr)", void, mesh_filter_set_mesh,
+              (intptr_t self, intptr_t mesh)) {
+    if (auto* mf = object_cast<MeshFilter>(self)) {
+        mf->instanced_mesh = object_cast<Mesh>(mesh);
+        if (!mf->shared_mesh) mf->shared_mesh = mf->instanced_mesh;
+    }
+}
+
+// --- SpriteMask -----------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.SpriteMask::get_sprite_Injected(System.IntPtr)", intptr_t, sprite_mask_get_sprite, (intptr_t self)) {
+    auto* sm = object_cast<SpriteMask>(self);
+    Sprite* sp = (sm && sm->sprite && !sm->sprite->is_destroyed()) ? sm->sprite : nullptr;
+    return managed::return_object(sp);
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::set_sprite_Injected(System.IntPtr,System.IntPtr)", void, sprite_mask_set_sprite,
+              (intptr_t self, intptr_t sp)) {
+    if (auto* sm = object_cast<SpriteMask>(self)) sm->sprite = object_cast<Sprite>(sp);
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::get_alphaCutoff_Injected(System.IntPtr)", float, sprite_mask_get_alpha_cutoff,
+              (intptr_t self)) {
+    auto* sm = object_cast<SpriteMask>(self);
+    return sm ? sm->alpha_cutoff : 0.2f;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::set_alphaCutoff_Injected(System.IntPtr,System.Single)", void,
+              sprite_mask_set_alpha_cutoff, (intptr_t self, float v)) {
+    if (auto* sm = object_cast<SpriteMask>(self)) sm->alpha_cutoff = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::get_frontSortingLayerID_Injected(System.IntPtr)", int32_t, sprite_mask_get_front_layer,
+              (intptr_t self)) {
+    auto* sm = object_cast<SpriteMask>(self);
+    return sm ? sm->front_sorting_layer_id : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::set_frontSortingLayerID_Injected(System.IntPtr,System.Int32)", void,
+              sprite_mask_set_front_layer, (intptr_t self, int32_t v)) {
+    if (auto* sm = object_cast<SpriteMask>(self)) sm->front_sorting_layer_id = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::get_frontSortingOrder_Injected(System.IntPtr)", int32_t, sprite_mask_get_front_order,
+              (intptr_t self)) {
+    auto* sm = object_cast<SpriteMask>(self);
+    return sm ? sm->front_sorting_order : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::set_frontSortingOrder_Injected(System.IntPtr,System.Int32)", void,
+              sprite_mask_set_front_order, (intptr_t self, int32_t v)) {
+    if (auto* sm = object_cast<SpriteMask>(self)) sm->front_sorting_order = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::get_backSortingLayerID_Injected(System.IntPtr)", int32_t, sprite_mask_get_back_layer,
+              (intptr_t self)) {
+    auto* sm = object_cast<SpriteMask>(self);
+    return sm ? sm->back_sorting_layer_id : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::set_backSortingLayerID_Injected(System.IntPtr,System.Int32)", void,
+              sprite_mask_set_back_layer, (intptr_t self, int32_t v)) {
+    if (auto* sm = object_cast<SpriteMask>(self)) sm->back_sorting_layer_id = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::get_backSortingOrder_Injected(System.IntPtr)", int32_t, sprite_mask_get_back_order,
+              (intptr_t self)) {
+    auto* sm = object_cast<SpriteMask>(self);
+    return sm ? sm->back_sorting_order : 0;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::set_backSortingOrder_Injected(System.IntPtr,System.Int32)", void,
+              sprite_mask_set_back_order, (intptr_t self, int32_t v)) {
+    if (auto* sm = object_cast<SpriteMask>(self)) sm->back_sorting_order = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::get_isCustomRangeActive_Injected(System.IntPtr)", bool, sprite_mask_get_custom_range,
+              (intptr_t self)) {
+    auto* sm = object_cast<SpriteMask>(self);
+    return sm && sm->is_custom_range_active;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::set_isCustomRangeActive_Injected(System.IntPtr,System.Boolean)", void,
+              sprite_mask_set_custom_range, (intptr_t self, bool v)) {
+    if (auto* sm = object_cast<SpriteMask>(self)) sm->is_custom_range_active = v;
+}
+
+RADICAL_ICALL("UnityEngine.SpriteMask::GetSpriteBounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void,
+              sprite_mask_get_bounds, (intptr_t self, Bounds* ret)) {
+    auto* sm = object_cast<SpriteMask>(self);
+    if (!ret) return;
+    if (!sm) { *ret = {{0, 0, 0}, {0, 0, 0}}; return; }
+    sm->compute_local_bounds(ret->center, ret->extents);
+}

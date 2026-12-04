@@ -514,6 +514,27 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
             pass.state.zclip = state_value(st["zClip"]);
             pass.state.offset_factor = state_value(st["offsetFactor"]);
             pass.state.offset_units = state_value(st["offsetUnits"]);
+            auto read_stencil_op = [&](V so) -> StencilOpState {
+                StencilOpState out;
+                if (!so) return out;
+                out.pass = state_value(so["pass"]);
+                out.fail = state_value(so["fail"]);
+                out.zfail = state_value(so["zFail"]);
+                out.comp = state_value(so["comp"]);
+                return out;
+            };
+            pass.state.stencil_op = read_stencil_op(st["stencilOp"]);
+            pass.state.stencil_op_front = read_stencil_op(st["stencilOpFront"]);
+            pass.state.stencil_op_back = read_stencil_op(st["stencilOpBack"]);
+            if (st["stencilRef"]) pass.state.stencil_ref = state_value(st["stencilRef"]);
+            if (st["stencilReadMask"]) pass.state.stencil_read_mask = state_value(st["stencilReadMask"]);
+            if (st["stencilWriteMask"]) pass.state.stencil_write_mask = state_value(st["stencilWriteMask"]);
+            auto sv_active = [](const StateValue& sv) { return sv.prop >= 0 || sv.value != 0.0f; };
+            auto so_active = [&](const StencilOpState& so) {
+                return sv_active(so.comp) || sv_active(so.pass) || sv_active(so.fail) || sv_active(so.zfail);
+            };
+            pass.state.has_stencil = so_active(pass.state.stencil_op) || so_active(pass.state.stencil_op_front) ||
+                                     so_active(pass.state.stencil_op_back) || sv_active(pass.state.stencil_ref);
             std::map<int, std::string> names;
             V ni = p["m_NameIndices"];
             for (size_t k = 0; k < ni.size(); k++) names[int(ni.at(k)["second"].i())] = ni.at(k)["first"].s();
@@ -605,12 +626,14 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
 }
 
 const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords) {
+    const std::vector<std::string>& globals = global_keywords();
     const ProgramVariant* best = nullptr;
     for (const ProgramVariant& v : p.variants) {
         bool all = true;
         for (uint16_t k : v.keywords) {
             const std::string& name = k < s.keyword_names.size() ? s.keyword_names[k] : std::string();
-            if (std::find(keywords.begin(), keywords.end(), name) == keywords.end()) {
+            if (std::find(keywords.begin(), keywords.end(), name) == keywords.end() &&
+                std::find(globals.begin(), globals.end(), name) == globals.end()) {
                 all = false;
                 break;
             }

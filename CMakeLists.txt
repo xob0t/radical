@@ -225,6 +225,20 @@ if(WIN32)
   target_compile_options(radical_scene_lifetime_test PRIVATE -Wall -Wextra)
   target_link_options(radical_scene_lifetime_test PRIVATE -static)
   add_test(NAME scene_lifetime COMMAND radical_scene_lifetime_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  add_executable(radical_ugui_sprite_test tests/render/ugui_sprite_test.cpp)
+  target_link_libraries(radical_ugui_sprite_test PRIVATE radical_runtime)
+  target_compile_options(radical_ugui_sprite_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_ugui_sprite_test PRIVATE -static)
+  add_test(NAME ugui_sprite COMMAND radical_ugui_sprite_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Crunch decoder against untrusted input. MinGW ships no libasan/libubsan, so UBSan runs in trap mode and
+  # _GLIBCXX_ASSERTIONS bounds-checks std::vector/std::array; any out-of-range access or bad shift aborts the test.
+  add_executable(radical_crunch_fuzz_test tests/render/crunch_fuzz_test.cpp runtime/render/crunch.cpp)
+  target_include_directories(radical_crunch_fuzz_test PRIVATE runtime)
+  target_compile_definitions(radical_crunch_fuzz_test PRIVATE _GLIBCXX_ASSERTIONS)
+  target_compile_options(radical_crunch_fuzz_test PRIVATE -Wall -Wextra -fsanitize=undefined -fsanitize-trap=undefined
+                         -fno-sanitize-recover=all)
+  target_link_options(radical_crunch_fuzz_test PRIVATE -static)
+  add_test(NAME crunch_fuzz COMMAND radical_crunch_fuzz_test)
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 elseif(VITA AND RADICAL_VITA_GAME)

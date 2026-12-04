@@ -155,11 +155,20 @@ const char* class_id_name(ClassID id) {
         case ClassID::PlayableDirector: return "PlayableDirector";
         case ClassID::TextAsset: return "TextAsset";
         case ClassID::Material: return "Material";
+        case ClassID::MeshRenderer: return "MeshRenderer";
+        case ClassID::Renderer: return "Renderer";
         case ClassID::Texture: return "Texture";
         case ClassID::Texture2D: return "Texture2D";
+        case ClassID::MeshFilter: return "MeshFilter";
         case ClassID::Mesh: return "Mesh";
         case ClassID::Shader: return "Shader";
         case ClassID::RenderTexture: return "RenderTexture";
+        case ClassID::SpriteRenderer: return "SpriteRenderer";
+        case ClassID::Sprite: return "Sprite";
+        case ClassID::CanvasRenderer: return "CanvasRenderer";
+        case ClassID::Canvas: return "Canvas";
+        case ClassID::CanvasGroup: return "CanvasGroup";
+        case ClassID::SpriteMask: return "SpriteMask";
         case ClassID::Placeholder: return "Placeholder";
     }
     return "?";
@@ -356,6 +365,14 @@ bool Object::is_component() const {
         case ClassID::Animator:
         case ClassID::RectTransform:
         case ClassID::PlayableDirector:
+        case ClassID::Renderer:
+        case ClassID::MeshRenderer:
+        case ClassID::MeshFilter:
+        case ClassID::SpriteRenderer:
+        case ClassID::CanvasRenderer:
+        case ClassID::Canvas:
+        case ClassID::CanvasGroup:
+        case ClassID::SpriteMask:
             return true;
         case ClassID::Placeholder:
             return static_cast<const Placeholder*>(this)->component;
@@ -373,6 +390,7 @@ bool Object::is_component() const {
         case ClassID::Mesh:
         case ClassID::Shader:
         case ClassID::RenderTexture:
+        case ClassID::Sprite:
             return false;
     }
     return false;
@@ -538,11 +556,12 @@ void GameObject::add_component(Component* c) {
 }
 
 Vector3 Transform::position() const {
-    Vector3 p = local_position;
+    Vector3 p = effective_local_position();
     for (const Transform* t = parent; t; t = t->parent) {
         p = {p.x * t->local_scale.x, p.y * t->local_scale.y, p.z * t->local_scale.z};
         p = rotate(t->local_rotation, p);
-        p = {p.x + t->local_position.x, p.y + t->local_position.y, p.z + t->local_position.z};
+        Vector3 lp = t->effective_local_position();
+        p = {p.x + lp.x, p.y + lp.y, p.z + lp.z};
     }
     return p;
 }
@@ -572,11 +591,27 @@ static Vector3 inverse_transform_vector(const Transform* t, Vector3 v) {
 }
 
 // World -> local of `t` for a point. Root first, no allocation.
-static Vector3 inverse_transform_point(const Transform* t, Vector3 p) {
+static Vector3 inverse_transform_point_impl(const Transform* t, Vector3 p) {
     if (!t) return p;
-    if (t->parent) p = inverse_transform_point(t->parent, p);
-    p = {p.x - t->local_position.x, p.y - t->local_position.y, p.z - t->local_position.z};
+    if (t->parent) p = inverse_transform_point_impl(t->parent, p);
+    Vector3 lp = t->effective_local_position();
+    p = {p.x - lp.x, p.y - lp.y, p.z - lp.z};
     return divide_scale(rotate(quat_inverse(t->local_rotation), p), t->local_scale);
+}
+
+Vector3 Transform::transform_point(const Vector3& local_p) const {
+    Vector3 p = local_p;
+    for (const Transform* t = this; t; t = t->parent) {
+        p = {p.x * t->local_scale.x, p.y * t->local_scale.y, p.z * t->local_scale.z};
+        p = rotate(t->local_rotation, p);
+        Vector3 lp = t->effective_local_position();
+        p = {p.x + lp.x, p.y + lp.y, p.z + lp.z};
+    }
+    return p;
+}
+
+Vector3 Transform::inverse_transform_point(const Vector3& world_p) const {
+    return inverse_transform_point_impl(this, world_p);
 }
 
 Vector3 Transform::transform_vector(const Vector3& local_v) const {
@@ -588,8 +623,20 @@ Vector3 Transform::transform_vector(const Vector3& local_v) const {
     return v;
 }
 
+Vector3 Transform::inverse_transform_vector(const Vector3& world_v) const {
+    return ::radical::inverse_transform_vector(this, world_v);
+}
+
+Vector3 Transform::transform_direction(const Vector3& local_d) const {
+    return rotate(rotation(), local_d);
+}
+
+Vector3 Transform::inverse_transform_direction(const Vector3& world_d) const {
+    return rotate(quat_inverse(rotation()), world_d);
+}
+
 void Transform::set_position(const Vector3& world_pos) {
-    local_position = parent ? inverse_transform_point(parent, world_pos) : world_pos;
+    set_local_position(parent ? inverse_transform_point_impl(parent, world_pos) : world_pos);
 }
 
 Quaternion Transform::rotation() const {
@@ -650,9 +697,9 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         set_rotation(world_rot);
         // Extract local scale along the new local axes from parent^-1 * childWorldRotScale, matching Unity.
         const Quaternion inv_local_rot = quat_inverse(local_rotation);
-        const Vector3 lx = rotate(inv_local_rot, inverse_transform_vector(parent, world_x));
-        const Vector3 ly = rotate(inv_local_rot, inverse_transform_vector(parent, world_y));
-        const Vector3 lz = rotate(inv_local_rot, inverse_transform_vector(parent, world_z));
+        const Vector3 lx = rotate(inv_local_rot, parent ? parent->inverse_transform_vector(world_x) : world_x);
+        const Vector3 ly = rotate(inv_local_rot, parent ? parent->inverse_transform_vector(world_y) : world_y);
+        const Vector3 lz = rotate(inv_local_rot, parent ? parent->inverse_transform_vector(world_z) : world_z);
         local_scale = {lx.x, ly.y, lz.z};
     }
 }
@@ -673,6 +720,26 @@ Rect RectTransform::rect() const {
         height += (anchor_max.y - anchor_min.y) * pr.height;
     }
     return {-pivot.x * width, -pivot.y * height, width, height};
+}
+
+Vector2 RectTransform::anchor_pivot_in_parent() const {
+    if (const auto* prt = dynamic_cast<const RectTransform*>(parent)) {
+        Rect pr = prt->rect();
+        return {pr.x + (anchor_min.x * (1.0f - pivot.x) + anchor_max.x * pivot.x) * pr.width,
+                pr.y + (anchor_min.y * (1.0f - pivot.y) + anchor_max.y * pivot.y) * pr.height};
+    }
+    return {0.0f, 0.0f};
+}
+
+Vector3 RectTransform::effective_local_position() const {
+    Vector2 ap = anchor_pivot_in_parent();
+    return {ap.x + anchored_position.x, ap.y + anchored_position.y, local_position.z};
+}
+
+void RectTransform::set_local_position(const Vector3& lp) {
+    local_position = lp;
+    Vector2 ap = anchor_pivot_in_parent();
+    anchored_position = {lp.x - ap.x, lp.y - ap.y};
 }
 
 int32_t instance_id_offset() {

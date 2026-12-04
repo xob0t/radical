@@ -16,6 +16,7 @@
 #include "core/object.h"
 #include "core/profile.h"
 #include "player/player.h"
+#include "render/matrix.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -458,12 +459,12 @@ RADICAL_ICALL("UnityEngine.Transform::set_position_Injected(System.IntPtr,UnityE
 RADICAL_ICALL("UnityEngine.Transform::get_localPosition_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               transform_get_local_position, (intptr_t self, Vector3* ret)) {
     Transform* t = object_cast<Transform>(self);
-    *ret = t ? t->local_position : Vector3{0, 0, 0};
+    *ret = t ? t->effective_local_position() : Vector3{0, 0, 0};
 }
 
 RADICAL_ICALL("UnityEngine.Transform::set_localPosition_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               transform_set_local_position, (intptr_t self, Vector3* value)) {
-    if (Transform* t = object_cast<Transform>(self)) t->local_position = *value;
+    if (Transform* t = object_cast<Transform>(self)) t->set_local_position(*value);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_rotation_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
@@ -613,6 +614,108 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(Sys
     return managed::return_object(cur);
 }
 
+static render::Matrix4 compute_local_to_world(const Transform* t) {
+    if (!t) return render::Matrix4::identity();
+    const Transform* chain[64];
+    int n = 0;
+    for (const Transform* cur = t; cur && n < 64; cur = cur->parent) chain[n++] = cur;
+    render::Matrix4 m = render::Matrix4::identity();
+    for (int i = n - 1; i >= 0; i--) {
+        const Transform* c = chain[i];
+        m = m * render::Matrix4::trs(c->effective_local_position(), c->local_rotation, c->local_scale);
+    }
+    return m;
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
+              transform_get_l2w, (intptr_t self, render::Matrix4* ret)) {
+    Transform* t = object_cast<Transform>(self);
+    if (ret) *ret = compute_local_to_world(t);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_worldToLocalMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
+              transform_get_w2l, (intptr_t self, render::Matrix4* ret)) {
+    Transform* t = object_cast<Transform>(self);
+    if (ret) *ret = compute_local_to_world(t).inverse();
+}
+
+RADICAL_ICALL("UnityEngine.Transform::TransformPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
+              transform_transform_point, (intptr_t self, const Vector3* p, Vector3* ret)) {
+    Transform* t = object_cast<Transform>(self);
+    if (ret && p) *ret = t ? t->transform_point(*p) : *p;
+}
+
+RADICAL_ICALL("UnityEngine.Transform::InverseTransformPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_inverse_transform_point, (intptr_t self, const Vector3* p, Vector3* ret)) {
+    Transform* t = object_cast<Transform>(self);
+    if (ret && p) *ret = t ? t->inverse_transform_point(*p) : *p;
+}
+
+RADICAL_ICALL("UnityEngine.Transform::TransformDirection_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_transform_direction, (intptr_t self, const Vector3* d, Vector3* ret)) {
+    Transform* t = object_cast<Transform>(self);
+    if (ret && d) *ret = t ? t->transform_direction(*d) : *d;
+}
+
+RADICAL_ICALL("UnityEngine.Transform::InverseTransformDirection_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_inverse_transform_direction, (intptr_t self, const Vector3* d, Vector3* ret)) {
+    Transform* t = object_cast<Transform>(self);
+    if (ret && d) *ret = t ? t->inverse_transform_direction(*d) : *d;
+}
+
+RADICAL_ICALL("UnityEngine.Transform::TransformVector_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
+              transform_transform_vector, (intptr_t self, const Vector3* v, Vector3* ret)) {
+    Transform* t = object_cast<Transform>(self);
+    if (!ret || !v) return;
+    if (!t) { *ret = *v; return; }
+    Vector3 w0 = t->transform_point({0, 0, 0});
+    Vector3 w1 = t->transform_point(*v);
+    *ret = {w1.x - w0.x, w1.y - w0.y, w1.z - w0.z};
+}
+
+RADICAL_ICALL("UnityEngine.Transform::InverseTransformVector_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_inverse_transform_vector, (intptr_t self, const Vector3* v, Vector3* ret)) {
+    Transform* t = object_cast<Transform>(self);
+    if (ret && v) *ret = t ? t->inverse_transform_vector(*v) : *v;
+}
+
+RADICAL_ICALL("UnityEngine.Transform::SetPositionAndRotation_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              void, transform_set_pos_rot, (intptr_t self, const Vector3* p, const Quaternion* r)) {
+    if (Transform* t = object_cast<Transform>(self)) {
+        if (p) t->set_position(*p);
+        if (r) t->set_rotation(*r);
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Transform::GetPositionAndRotation_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              void, transform_get_pos_rot, (intptr_t self, Vector3* p, Quaternion* r)) {
+    Transform* t = object_cast<Transform>(self);
+    if (p) *p = t ? t->position() : Vector3{0, 0, 0};
+    if (r) *r = t ? t->rotation() : Quaternion{0, 0, 0, 1};
+}
+
+RADICAL_ICALL("UnityEngine.Transform::SetLocalPositionAndRotation_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              void, transform_set_local_pos_rot, (intptr_t self, const Vector3* p, const Quaternion* r)) {
+    if (Transform* t = object_cast<Transform>(self)) {
+        if (p) t->set_local_position(*p);
+        if (r) t->local_rotation = *r;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Transform::GetLocalPositionAndRotation_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              void, transform_get_local_pos_rot, (intptr_t self, Vector3* p, Quaternion* r)) {
+    Transform* t = object_cast<Transform>(self);
+    if (p) *p = t ? t->effective_local_position() : Vector3{0, 0, 0};
+    if (r) *r = t ? t->local_rotation : Quaternion{0, 0, 0, 1};
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_hasChanged_Injected(System.IntPtr)", bool, transform_get_has_changed, (intptr_t self)) {
+    return true;
+}
+
+RADICAL_ICALL("UnityEngine.Transform::set_hasChanged_Injected(System.IntPtr,System.Boolean)", void, transform_set_has_changed,
+              (intptr_t self, bool v)) {}
+
 // --- RectTransform -------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_rect_Injected(System.IntPtr,UnityEngine.Rect&)", void,
@@ -678,6 +781,14 @@ RADICAL_ICALL("UnityEngine.RectTransform::set_pivot_Injected(System.IntPtr,Unity
 
 RADICAL_ICALL("UnityEngine.RectTransform::ForceUpdateRectTransforms_Injected(System.IntPtr)", void,
               rect_transform_force_update, (intptr_t self)) {}
+
+RADICAL_ICALL("UnityEngine.RectTransform::get_sendChildDimensionsChange_Injected(System.IntPtr)", bool,
+              rect_transform_get_send_child_dim, (intptr_t self)) {
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.RectTransform::set_sendChildDimensionsChange_Injected(System.IntPtr,System.Boolean)", void,
+              rect_transform_set_send_child_dim, (intptr_t self, bool v)) {}
 
 // --- PlayableDirector ----------------------------------------------------------------------
 

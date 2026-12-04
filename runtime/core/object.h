@@ -45,11 +45,20 @@ enum class ClassID : int32_t {
     TextAsset = 49,
     // Render objects (runtime/render).
     Material = 21,
+    MeshRenderer = 23,
+    Renderer = 25,
     Texture = 27,
     Texture2D = 28,
+    MeshFilter = 33,
     Mesh = 43,
     Shader = 48,
     RenderTexture = 84,
+    SpriteRenderer = 212,
+    Sprite = 213,
+    CanvasRenderer = 222,
+    Canvas = 223,
+    CanvasGroup = 225,
+    SpriteMask = 331,
     // Native objects the spike creates without modelling (RenderTexture, AudioSource, ...).
     Placeholder = -1,
 };
@@ -147,10 +156,17 @@ public:
 
     Vector3 position() const;  // world position (translation and parent scale/rotation)
     void set_position(const Vector3& world_pos);
+    virtual Vector3 effective_local_position() const { return local_position; }
+    virtual void set_local_position(const Vector3& lp) { local_position = lp; }
     Quaternion rotation() const;
     void set_rotation(const Quaternion& world_rot);
     Vector3 lossy_scale() const;
+    Vector3 transform_point(const Vector3& local_p) const;
+    Vector3 inverse_transform_point(const Vector3& world_p) const;
     Vector3 transform_vector(const Vector3& local_v) const;  // linear (rotation + scale) into world space
+    Vector3 inverse_transform_vector(const Vector3& world_v) const;
+    Vector3 transform_direction(const Vector3& local_d) const;
+    Vector3 inverse_transform_direction(const Vector3& world_d) const;
     void set_parent(Transform* new_parent, bool world_position_stays = true);
     bool is_child_of(const Transform* ancestor) const;
 
@@ -168,8 +184,12 @@ public:
     Vector2 anchored_position{0, 0};
     Vector2 size_delta{100, 100};
     Vector2 pivot{0.5f, 0.5f};
+    bool send_child_dimensions_change = false;
 
     Rect rect() const;
+    Vector2 anchor_pivot_in_parent() const;
+    Vector3 effective_local_position() const override;
+    void set_local_position(const Vector3& lp) override;
 };
 
 class Behaviour : public Component {
@@ -187,6 +207,7 @@ public:
     Camera() : Behaviour(ClassID::Camera, DeferRegister{}) { register_object(); }
     ~Camera() override { begin_destroy(); }
     float depth = 0;
+    float field_of_view = 60.0f;
     float orthographic_size = 5;
     bool orthographic = true;
     float near_clip = 0.3f;
