@@ -1092,7 +1092,8 @@ bool D3D11Device::read_pixels(Texture* t, int x, int y, int width, int height, s
     src->GetDesc(&td);
     bool bgra = td.Format == DXGI_FORMAT_B8G8R8A8_UNORM || td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     bool rgba8 = td.Format == DXGI_FORMAT_R8G8B8A8_UNORM || td.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    if (!bgra && !rgba8) {
+    bool r8 = td.Format == DXGI_FORMAT_R8_UNORM;  // read as (r, 0, 0, 1), as Unity reads a single-channel target
+    if (!bgra && !rgba8 && !r8) {
         RWARN("d3d11", "read_pixels: format %d not readable", int(td.Format));
         return false;
     }
@@ -1116,6 +1117,14 @@ bool D3D11Device::read_pixels(Texture* t, int x, int y, int width, int height, s
         for (int row = 0; row < height; row++) {
             const uint8_t* s = static_cast<const uint8_t*>(m.pData) + size_t(row) * m.RowPitch;
             uint8_t* d = rgba.data() + size_t(row) * width * 4;
+            if (r8) {
+                for (int i = 0; i < width; i++) {
+                    d[i * 4] = s[i];
+                    d[i * 4 + 1] = d[i * 4 + 2] = 0;
+                    d[i * 4 + 3] = 255;
+                }
+                continue;
+            }
             std::memcpy(d, s, size_t(width) * 4);
             if (bgra)
                 for (int i = 0; i < width; i++) std::swap(d[i * 4], d[i * 4 + 2]);
