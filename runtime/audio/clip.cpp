@@ -19,6 +19,36 @@ std::atomic<int64_t> g_read_ahead_used{0};
 std::atomic<int64_t> g_prime_budget{4 * 1024 * 1024};
 std::atomic<int64_t> g_prime_used{0};  // of g_read_ahead_used, kept by primes
 
+// What a prime or a full-cache upgrade must leave free in the C heap (the probe the engine sets): both are
+// optional, and the streams' rings, the decoders and the game itself still need that heap. A prime reads at most
+// kPrimeHeapBytes (its bank's head and the start it keeps).
+constexpr int64_t kCHeapReserve = 16 * 1024 * 1024;
+constexpr uint64_t kPrimeHeapBytes = 64 * 1024;
+int64_t heap_unknown() { return -1; }
+std::atomic<int64_t (*)()> g_heap_free{&heap_unknown};
+std::atomic<int> g_fail_allocations{0};  // tests: the next n allocations of a prime or an upgrade throw
+std::atomic<bool> g_heap_short_logged{false};
+
+// Whether `bytes` more leave the C heap its reserve (always, where its free space isn't known).
+bool heap_allows(uint64_t bytes) {
+    const int64_t avail = g_heap_free.load()();
+    return avail < 0 || avail - int64_t(bytes) >= kCHeapReserve;
+}
+
+// Tests' allocation failures (ClipAudio::fail_allocations_for_tests).
+void maybe_fail_allocation() {
+    for (int n = g_fail_allocations.load(); n > 0;)
+        if (g_fail_allocations.compare_exchange_weak(n, n - 1)) throw std::bad_alloc();
+}
+
+// Once a run: a prime or an upgrade left out for the C heap's sake.
+void log_heap_short(const char* what, const std::string& clip) {
+    if (g_heap_short_logged.exchange(true)) return;
+    const int64_t avail = g_heap_free.load()();
+    AUDIO_LOG(Warn, "C heap short (%lld KiB free, %lld KiB kept in reserve): %s of clip '%s' left out; later ones are "
+              "left out without a line", (long long)(avail / 1024), (long long)(kCHeapReserve / 1024), what, clip.c_str());
+}
+
 // Bytes per frame for fixed-width PCM codecs whose prime `keep` is determined by (codec, channels, frames);
 // 0 for compressed / variable-bitrate codecs (e.g. Vorbis) or unknown codec (Codec::None).
 int pcm_bytes_per_frame(Codec c, int channels) {
@@ -129,6 +159,11 @@ void ClipAudio::set_read_ahead(size_t bytes, uint64_t budget, uint64_t prime_bud
     for (PrimeMissEntry& e : t.by_bpf) e = PrimeMissEntry{};
 }
 
+void ClipAudio::set_c_heap_probe(int64_t (*probe)()) {
+    g_heap_free.store(probe ? probe : &heap_unknown);
+}
+void ClipAudio::fail_allocations_for_tests(int n) { g_fail_allocations.store(n); }
+
 uint64_t ClipAudio::read_ahead_used() { return uint64_t(std::max<int64_t>(0, g_read_ahead_used.load())); }
 uint64_t ClipAudio::read_ahead_primed() { return uint64_t(std::max<int64_t>(0, g_prime_used.load())); }
 
@@ -225,9 +260,17 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
             return false;
         }
         if (fits) {
-            data = std::make_shared<HeadBytes>(raw_slice, std::vector<uint8_t>(head.begin() + ptrdiff_t(from),
-                                                                               head.begin() + ptrdiff_t(from + keep)),
-                                               prime_frames > 0);
+            try {
+                if (prime_frames > 0) maybe_fail_allocation();
+                data = std::make_shared<HeadBytes>(raw_slice, std::vector<uint8_t>(head.begin() + ptrdiff_t(from),
+                                                                                   head.begin() + ptrdiff_t(from + keep)),
+                                                   prime_frames > 0);
+            } catch (const std::bad_alloc&) {
+                // No HeadBytes holds the bytes counted for it: give them back (read() handles the failure).
+                g_read_ahead_used.fetch_sub(int64_t(keep));
+                if (prime_frames > 0) g_prime_used.fetch_sub(int64_t(keep));
+                throw;
+            }
             kept = keep;
         }
     } else {
@@ -281,7 +324,9 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
         if (error) *error = std::string("codec ") + codec_name(parsed.codec) + " is not decoded";
         return false;
     }
-    auto set_oom = [error]() noexcept {
+    // Out of memory: an error, but a prime stays unread instead (no_room: its first play reads it).
+    auto set_oom = [error, no_room, prime_frames]() noexcept {
+        if (prime_frames > 0 && no_room) *no_room = true;
         if (!error) return;
         try {
             *error = "out of memory";
@@ -369,6 +414,7 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
                 }
             } budget_guard{int64_t(keep), prime_frames > 0, true};
             try {
+                if (prime_frames > 0) maybe_fail_allocation();
                 std::vector<uint8_t> head(static_cast<size_t>(keep));
                 if (!read(0, head.data(), head.size())) {
                     if (error) *error = "cannot read the sound data";
@@ -530,6 +576,11 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
             if (times) times->no_room = true;
             return false;
         }
+        if (!heap_allows(kPrimeHeapBytes)) {
+            log_heap_short("the prime", name_);
+            if (times) times->no_room = true;
+            return false;
+        }
     }
     const double t0 = now_seconds();
     double file_seconds = 0;
@@ -542,9 +593,23 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
         error = "out of memory";
         bank.reset();
     }
-    const bool ok = bank && (pre_parsed_
-                                 ? load_sound_from(declared_, bank, &error, file_seconds, between_reads, prime_frames, &no_room)
-                                 : load_from(bank, &error, file_seconds, between_reads, prime_frames, &no_room));
+    bool ok = false;
+    try {
+        ok = bank && (pre_parsed_
+                          ? load_sound_from(declared_, bank, &error, file_seconds, between_reads, prime_frames, &no_room)
+                          : load_from(bank, &error, file_seconds, between_reads, prime_frames, &no_room));
+    } catch (const std::bad_alloc&) {
+        // A prime stays unread (its first play reads it); a play's read fails, as any other the clip can't make.
+        ok = false;
+        if (prime_frames > 0) {
+            no_room = true;
+            log_heap_short("the prime", name_);
+        } else {
+            error = "out of memory";
+        }
+    }
+    // load_sound_from catches its own allocation failures: a prime's leaves it unread (no_room) with this error.
+    if (no_room && prime_frames > 0 && error == "out of memory") log_heap_short("the prime", name_);
     if (times) {
         times->seconds = now_seconds() - t0;
         times->file_seconds = file_seconds;
@@ -625,24 +690,38 @@ bool ClipAudio::upgrade_read_ahead(const Yield& between_reads) const {
         // resume automatically once budget frees up without spinning while full.
         return false;
     }
+    // Short of C heap, or out of it: the clip goes on streaming, and the upgrade is tried again later.
+    constexpr double kHeapRetrySeconds = 1.0;
+    const auto give_up = [&](double retry_seconds) {
+        g_read_ahead_used.fetch_sub(int64_t(want));
+        upgrade_retry_after_.store(now_seconds() + retry_seconds, std::memory_order_release);
+        return false;
+    };
+    if (!heap_allows(want)) {
+        log_heap_short("the full-cache upgrade", name_);
+        return give_up(kHeapRetrySeconds);
+    }
     std::shared_ptr<Bytes> cur;
     {
         std::lock_guard<std::mutex> dlock(data_mutex_);
         cur = data_;
     }
-    std::vector<uint8_t> buf(static_cast<size_t>(want));
-    constexpr size_t kPiece = 256 * 1024;
-    for (size_t done = 0; done < size_t(want);) {
-        if (done > 0 && between_reads) between_reads();
-        const size_t n = between_reads ? std::min(kPiece, size_t(want) - done) : size_t(want) - done;
-        if (!cur->read(done, buf.data() + done, n)) {
-            g_read_ahead_used.fetch_sub(int64_t(want));
-            upgrade_retry_after_.store(now_seconds() + kUpgradeRetryBackoffSeconds, std::memory_order_release);
-            return false;
+    std::shared_ptr<HeadBytes> upgraded;
+    try {
+        maybe_fail_allocation();
+        std::vector<uint8_t> buf(static_cast<size_t>(want));
+        constexpr size_t kPiece = 256 * 1024;
+        for (size_t done = 0; done < size_t(want);) {
+            if (done > 0 && between_reads) between_reads();
+            const size_t n = between_reads ? std::min(kPiece, size_t(want) - done) : size_t(want) - done;
+            if (!cur->read(done, buf.data() + done, n)) return give_up(kUpgradeRetryBackoffSeconds);
+            done += n;
         }
-        done += n;
+        upgraded = std::make_shared<HeadBytes>(raw_slice_, std::move(buf), false);
+    } catch (const std::bad_alloc&) {
+        log_heap_short("the full-cache upgrade", name_);
+        return give_up(kHeapRetrySeconds);
     }
-    auto upgraded = std::make_shared<HeadBytes>(raw_slice_, std::move(buf), false);
     std::shared_ptr<Bytes> old_data;
     {
         std::lock_guard<std::mutex> dlock(data_mutex_);

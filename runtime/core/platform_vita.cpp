@@ -73,6 +73,22 @@ ProcessMemory process_memory() {
 
 std::string process_memory_error() { return std::string(); }
 
+}  // namespace radical::platform
+
+// newlib's: the C heap's size (a host sets it; weak, so a link without one keeps newlib's default and reads -1
+// here), and the figures malloc keeps without its lock (mallocr.c): `arena` is what it has taken so far.
+extern "C" unsigned int _newlib_heap_size_user __attribute__((weak));
+extern "C" struct mallinfo __malloc_current_mallinfo;
+
+namespace radical::platform {
+
+int64_t c_heap_free_bytes() {
+    if (&_newlib_heap_size_user == nullptr) return -1;
+    const int64_t size = int64_t(_newlib_heap_size_user);
+    const int64_t taken = int64_t(__malloc_current_mallinfo.arena);
+    return size > taken ? size - taken : 0;
+}
+
 bool make_dir(const std::string& path) {
     sceIoMkdir(path.c_str(), 0777);
     SceIoStat st;

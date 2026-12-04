@@ -133,6 +133,8 @@ std::string process_memory_error() {
     return buf;
 }
 
+int64_t c_heap_free_bytes() { return -1; }  // the C heap grows with the process: nothing to check
+
 bool make_dir(const std::string& path) { return detail::make_dir_utf8(path); }
 
 void display_modes(std::vector<DisplayMode>& modes, DisplayMode& current) {

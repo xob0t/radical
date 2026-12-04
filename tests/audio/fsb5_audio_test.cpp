@@ -954,6 +954,76 @@ void test_mixer_pitch_and_scheduled_end() {
     }
 }
 
+
+int64_t heap_none() { return 0; }
+int64_t heap_plenty() { return int64_t(1) << 40; }
+
+// Primes and full-cache upgrades are optional: short of C heap, or when an allocation for one fails, the clip is left
+// as it was (a prime: unread, Pending; an upgrade: streaming), with the read-ahead budget as before, and no throw.
+void test_prime_heap_reserve() {
+    ClipAudio::set_read_ahead(256 * 1024, 40u << 20, 16u << 20);
+    SoundSpec spec;
+    spec.rate_index = 9;  // 48000
+    spec.ch_index = 1;    // 2ch
+    spec.samples = 48000;
+    spec.payload.assign(48000 * 4, 0x10);  // PCM16 stereo: 192,000 bytes, under the 256 KiB read-ahead cap
+    auto bank = std::make_shared<const std::vector<uint8_t>>(build_fsb5(Codec::PCM16, {spec}));
+    auto clip = ClipAudio::deferred(
+        "heap-reserve", LoadType::Streaming, 2, 48000, 48000,
+        [bank](std::string*, double*) -> std::shared_ptr<Bytes> { return std::make_shared<MemoryBytes>(*bank); },
+        Codec::PCM16);
+    const uint64_t used0 = ClipAudio::read_ahead_used();
+
+    ClipAudio::set_c_heap_probe(&heap_none);
+    ClipAudio::ReadTimes t1;
+    check(!clip->read(&t1, nullptr, 4096) && t1.no_room && clip->state() == ClipAudio::State::Pending,
+          "heap reserve: a prime short of C heap leaves the clip unread (Pending)");
+    check(ClipAudio::read_ahead_used() == used0, "heap reserve: a prime left out keeps no read-ahead");
+
+    ClipAudio::set_c_heap_probe(&heap_plenty);
+    ClipAudio::fail_allocations_for_tests(1);
+    ClipAudio::ReadTimes t2;
+    bool threw = false;
+    bool primed = true;
+    try {
+        primed = clip->read(&t2, nullptr, 4096);
+    } catch (...) {
+        threw = true;
+    }
+    check(!threw && !primed && t2.no_room && clip->state() == ClipAudio::State::Pending,
+          "heap reserve: a prime whose allocation fails leaves the clip unread, without a throw");
+    check(ClipAudio::read_ahead_used() == used0, "heap reserve: a failed prime gives its read-ahead back");
+
+    ClipAudio::ReadTimes t3;
+    check(clip->read(&t3, nullptr, 4096) && clip->primed() && ClipAudio::read_ahead_used() == used0 + 4096 * 4,
+          "heap reserve: with room, the prime keeps its start");
+    check(clip->needs_play_upgrade() && !clip->fully_cached(), "heap reserve: the primed clip can be upgraded");
+    const uint64_t used1 = ClipAudio::read_ahead_used();
+
+    ClipAudio::set_c_heap_probe(&heap_none);
+    check(!clip->upgrade_read_ahead() && !clip->fully_cached() && ClipAudio::read_ahead_used() == used1,
+          "heap reserve: an upgrade short of C heap is left out and gives its reservation back");
+
+    ClipAudio::set_c_heap_probe(&heap_plenty);
+    ClipAudio::fail_allocations_for_tests(1);
+    threw = false;
+    bool upgraded = true;
+    try {
+        upgraded = clip->upgrade_read_ahead();
+    } catch (...) {
+        threw = true;
+    }
+    check(!threw && !upgraded && !clip->fully_cached() && ClipAudio::read_ahead_used() == used1,
+          "heap reserve: an upgrade whose allocation fails is left out, without a throw");
+    check(!clip->needs_play_upgrade(), "heap reserve: a failed upgrade waits before it is tried again");
+
+    check(clip->upgrade_read_ahead() && clip->fully_cached(), "heap reserve: with room, the upgrade goes ahead");
+    check(clip->start_cached(40000, 1024), "heap reserve: the upgraded clip's whole sound is in memory");
+
+    ClipAudio::fail_allocations_for_tests(0);
+    ClipAudio::set_c_heap_probe(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -961,6 +1031,7 @@ int main() {
     test_riff_bounded_io_and_vorbis_clamp();
     test_bank_path_sandboxing();
     test_mixer_pitch_and_scheduled_end();
+    test_prime_heap_reserve();
     if (g_failures) {
         std::printf("fsb5_audio_test: %d failure(s)\n", g_failures);
         return 1;

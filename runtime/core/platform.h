@@ -35,6 +35,11 @@ struct ProcessMemory {
 ProcessMemory process_memory();
 // What a failed read means, for one warning in the log (empty if nothing failed).
 std::string process_memory_error();
+// Bytes of the C heap that are sure to be free, for work that may be skipped when memory is short (the audio
+// engine's primes). PS Vita: newlib's heap block less what malloc has taken from it so far (its arena, read
+// without the malloc lock; free chunks inside the arena aren't counted, so this errs low). -1 where the C heap
+// has no fixed size (PC): nothing to check.
+int64_t c_heap_free_bytes();
 
 // Creates one directory (its parent must exist). False if it doesn't exist afterwards.
 bool make_dir(const std::string& path);
