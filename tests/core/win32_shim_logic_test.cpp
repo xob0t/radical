@@ -1,0 +1,362 @@
+// Host tests for the PS Vita Win32 shim's platform-independent logic (runtime/dn2cpp/win32_shim_logic.h):
+// wildcard matching, find-path splitting, NTSTATUS mapping, FILETIME conversion, directory-info packing,
+// and MoveFileEx / ReplaceFile over a fake sceIo-like filesystem.
+#include <cstdio>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "dn2cpp/win32_shim_logic.h"
+
+namespace ws = radical::win32shim;
+
+namespace {
+
+int failed = 0;
+
+void expect(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg.c_str());
+        failed++;
+    }
+}
+
+template <class A, class B>
+void expect_eq(const A& got, const B& want, const std::string& msg) {
+    if (!(got == want)) {
+        std::fprintf(stderr, "FAIL: %s: got %lld, want %lld\n", msg.c_str(), (long long)got, (long long)want);
+        failed++;
+    }
+}
+
+constexpr int kEnoent = int(0x80010002u);
+constexpr int kEexist = int(0x80010011u);
+constexpr int kEacces = int(0x8001000Du);
+
+// sceIo-like: case-insensitive names, rename fails when the target exists, each op can be failed.
+struct FakeFs {
+    struct Node {
+        bool dir;
+        std::string data;
+    };
+    std::map<std::string, Node> nodes;  // keyed by lower-case path
+    std::map<std::string, std::string> names;  // lower-case -> stored spelling
+    std::vector<std::string> fail_rename_from;  // rename from these paths fails with EACCES
+    std::vector<std::string> fail_remove;
+
+    static std::string key(const std::string& p) {
+        std::string k = p;
+        for (char& c : k) c = char(ws::ascii_lower((unsigned char)c));
+        return k;
+    }
+    void add_dir(const std::string& p) { nodes[key(p)] = {true, {}}, names[key(p)] = p; }
+    void add_file(const std::string& p, const std::string& d) { nodes[key(p)] = {false, d}, names[key(p)] = p; }
+    bool has(const std::string& p) const { return nodes.count(key(p)) != 0; }
+    std::string data(const std::string& p) const {
+        auto it = nodes.find(key(p));
+        return it == nodes.end() ? "<missing>" : it->second.data;
+    }
+    bool parent_ok(const std::string& p) {
+        std::string parent = ws::parent_dir(p);
+        if (parent.empty() || parent.back() == '/') return true;  // device roots always exist
+        auto it = nodes.find(key(parent));
+        return it != nodes.end() && it->second.dir;
+    }
+
+    int stat(const std::string& p, bool* is_dir) {
+        std::string parent = ws::parent_dir(p);
+        if (!parent.empty() && parent.back() == '/' && p == parent) {
+            *is_dir = true;
+            return 0;
+        }
+        auto it = nodes.find(key(p));
+        if (it == nodes.end()) return kEnoent;
+        *is_dir = it->second.dir;
+        return 0;
+    }
+    int remove(const std::string& p) {
+        for (auto& f : fail_remove)
+            if (key(f) == key(p)) return kEacces;
+        auto it = nodes.find(key(p));
+        if (it == nodes.end()) return kEnoent;
+        if (it->second.dir) return kEacces;
+        nodes.erase(it);
+        names.erase(key(p));
+        return 0;
+    }
+    int rename(const std::string& from, const std::string& to) {
+        for (auto& f : fail_rename_from)
+            if (key(f) == key(from)) return kEacces;
+        auto it = nodes.find(key(from));
+        if (it == nodes.end()) return kEnoent;
+        if (key(from) != key(to) && nodes.count(key(to))) return kEexist;
+        if (!parent_ok(to)) return kEnoent;
+        Node n = it->second;
+        nodes.erase(it);
+        names.erase(key(from));
+        nodes[key(to)] = n;
+        names[key(to)] = to;
+        return 0;
+    }
+    size_t count() const { return nodes.size(); }
+};
+
+void test_wildcards() {
+    struct C {
+        const char* pat;
+        const char* name;
+        bool want;
+    } cases[] = {
+        {"*", "save", true},         {"*", "save.dat", true},       {"*.*", "save", true},
+        {"*.*", "save.dat", true},   {"*.*", ".hidden", true},      {"*.dat", "SAVE.DAT", true},
+        {"*.dat", "save", false},    {"*.dat", "save.dat.bak", false}, {"save?.dat", "save1.dat", true},
+        {"save?.dat", "save.dat", false}, {"save.*", "save", true}, {"save.*", "save.dat", true},
+        {"save.*", "saves", false},  {"slot*", "Slot12.sav", true}, {"a*b*c", "axxbyyc", true},
+        {"a*b*c", "axxbyy", false},  {"exact", "EXACT", true},       {"exact", "exactly", false},
+    };
+    for (const C& c : cases)
+        expect(ws::wildcard_match_ci(c.pat, c.name) == c.want,
+               std::string("wildcard '") + c.pat + "' vs '" + c.name + "'");
+}
+
+void test_split_find_path() {
+    struct C {
+        const char* in;
+        const char* dir;
+        const char* pat;
+    } cases[] = {
+        {"ux0:data/rub/*.sav", "ux0:data/rub", "*.sav"},
+        {"ux0:data/rub/", "ux0:data/rub", "*"},
+        {"ux0:/save.dat", "ux0:/", "save.dat"},
+        {"ux0:*", "ux0:/", "*"},
+        {"/foo", "/", "foo"},
+        {"/", "/", "*"},
+        {"foo", "app0:/", "foo"},
+    };
+    for (const C& c : cases) {
+        std::string dir, pat;
+        ws::split_find_path(c.in, dir, pat);
+        expect(dir == c.dir && pat == c.pat,
+               std::string("split '") + c.in + "' -> ('" + dir + "', '" + pat + "')");
+    }
+    expect(ws::parent_dir("ux0:data/a/b.txt") == "ux0:data/a", "parent of ux0:data/a/b.txt");
+    expect(ws::parent_dir("ux0:data") == "ux0:/", "parent of ux0:data");
+    expect(ws::parent_dir("ux0:/data") == "ux0:/", "parent of ux0:/data");
+    expect(ws::parent_dir("ux0:data/a/") == "ux0:data", "parent of ux0:data/a/");
+}
+
+void test_status_mapping() {
+    expect_eq(ws::nt_status_to_dos_error(0), 0u, "SUCCESS");
+    expect_eq(ws::nt_status_to_dos_error(0xC0000034u), 2u, "OBJECT_NAME_NOT_FOUND");
+    expect_eq(ws::nt_status_to_dos_error(0xC000003Au), 3u, "OBJECT_PATH_NOT_FOUND");
+    expect_eq(ws::nt_status_to_dos_error(0x80000006u), 18u, "NO_MORE_FILES");
+    expect_eq(ws::nt_status_to_dos_error(0xC0000008u), 6u, "INVALID_HANDLE");
+    expect_eq(ws::nt_status_to_dos_error(0xC000000Du), 87u, "INVALID_PARAMETER");
+    expect_eq(ws::nt_status_to_dos_error(0xC00000BBu), 50u, "NOT_SUPPORTED");
+    expect_eq(ws::nt_status_to_dos_error(0xC0000002u), 120u, "NOT_IMPLEMENTED");
+    expect_eq(ws::nt_status_to_dos_error(0xC0000022u), 5u, "ACCESS_DENIED");
+    expect_eq(ws::nt_status_to_dos_error(0xC0000103u), 267u, "NOT_A_DIRECTORY");
+    expect_eq(ws::nt_status_to_dos_error(0x80000005u), 234u, "BUFFER_OVERFLOW");
+    expect_eq(ws::nt_status_to_dos_error(0xC0070020u), 32u, "NTWIN32 facility");
+    expect_eq(ws::sce_err_to_win32(kEnoent), 2u, "ENOENT");
+    expect_eq(ws::sce_err_to_win32(kEexist), 183u, "EEXIST");
+    expect_eq(ws::sce_err_to_win32(int(0x80010014u)), 3u, "ENOTDIR");
+}
+
+void test_filetime() {
+    expect_eq(ws::datetime_to_filetime({1970, 1, 1, 0, 0, 0, 0}), 116444736000000000LL, "1970-01-01");
+    expect_eq(ws::datetime_to_filetime({2000, 1, 1, 0, 0, 0, 0}), 125911584000000000LL, "2000-01-01");
+    expect_eq(ws::datetime_to_filetime({2026, 12, 4, 12, 34, 56, 789012}), 134408612967890120LL, "2026-12-04");
+    expect_eq(ws::datetime_to_filetime({2024, 2, 29, 23, 59, 59, 0}), 133537247990000000LL, "leap day");
+    expect_eq(ws::datetime_to_filetime({1601, 1, 1, 0, 0, 0, 0}), 0LL, "epoch");
+    expect_eq(ws::datetime_to_filetime({0, 0, 0, 0, 0, 0, 0}), 0LL, "unset");
+    expect_eq(ws::datetime_to_filetime({2020, 13, 1, 0, 0, 0, 0}), 0LL, "bad month");
+}
+
+void test_pack_dir_info() {
+    std::vector<ws::DirEntry> entries = {
+        {"a.sav", 10, false, 1, 2, 3},
+        {"longer_name.sav", 20, false, 4, 5, 6},
+        {"sub", 0, true, 7, 8, 9},
+    };
+    alignas(8) uint8_t buf[4096];
+    size_t cursor = 0;
+    uint32_t written = 0;
+    // Everything fits: three chained entries, `written` ends at the last name.
+    uint32_t st = ws::pack_full_dir_info(entries, cursor, buf, sizeof buf, false, &written);
+    expect_eq(st, ws::kStatusSuccess, "pack all: status");
+    expect_eq(cursor, size_t(3), "pack all: cursor");
+    auto* e0 = reinterpret_cast<ws::FileFullDirInfo*>(buf);
+    expect_eq(e0->next_entry_offset, 80u, "entry 0 next (68 + 10 bytes, aligned)");
+    auto* e1 = reinterpret_cast<ws::FileFullDirInfo*>(buf + 80);
+    expect_eq(e1->file_name_length, 30u, "entry 1 name bytes");
+    expect_eq(e1->last_write_time, 6LL, "entry 1 write time");
+    expect_eq(e1->next_entry_offset, 104u, "entry 1 next (68 + 30, aligned)");
+    auto* e2 = reinterpret_cast<ws::FileFullDirInfo*>(buf + 184);
+    expect_eq(e2->next_entry_offset, 0u, "last entry next");
+    expect_eq(e2->file_attributes, int32_t(ws::kFileAttrDirectory), "dir attribute");
+    expect_eq(written, 184u + 68u + 6u, "written ends at the last entry");
+    // Then no more files.
+    st = ws::pack_full_dir_info(entries, cursor, buf, sizeof buf, false, &written);
+    expect_eq(st, ws::kStatusNoMoreFiles, "exhausted");
+    expect_eq(written, 0u, "exhausted written");
+
+    // A buffer that holds exactly the first entry: one entry, never past `length`.
+    cursor = 0;
+    st = ws::pack_full_dir_info(entries, cursor, buf, 78, false, &written);
+    expect_eq(st, ws::kStatusSuccess, "tight: status");
+    expect_eq(cursor, size_t(1), "tight: one entry");
+    expect_eq(written, 78u, "tight: written within length");
+    // 79 bytes: the aligned offset of entry 1 (80) is past the end; must stop, not overrun.
+    cursor = 0;
+    st = ws::pack_full_dir_info(entries, cursor, buf, 79, false, &written);
+    expect_eq(cursor, size_t(1), "offset past length stops");
+    expect_eq(written, 78u, "offset past length written");
+
+    // The first entry doesn't fit: STATUS_BUFFER_OVERFLOW, nothing consumed.
+    cursor = 1;
+    st = ws::pack_full_dir_info(entries, cursor, buf, 72, false, &written);
+    expect_eq(st, ws::kStatusBufferOverflow, "overflow status");
+    expect_eq(cursor, size_t(1), "overflow cursor unchanged");
+
+    // ReturnSingleEntry.
+    cursor = 0;
+    st = ws::pack_full_dir_info(entries, cursor, buf, sizeof buf, true, &written);
+    expect_eq(cursor, size_t(1), "single entry");
+    expect_eq(e0->next_entry_offset, 0u, "single entry next");
+}
+
+void test_move() {
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/b", "old");
+        // Missing source: nothing touched.
+        expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/b", ws::kMoveFileReplaceExisting), 2u, "missing src");
+        expect(fs.data("ux0:data/b") == "old", "missing src keeps dst");
+        expect_eq(ws::move_file(fs, "ux0:nodir/a", "ux0:data/b", 0), 3u, "missing src dir");
+        // Same path: no-op success.
+        expect_eq(ws::move_file(fs, "ux0:data/b", "ux0:data/b", ws::kMoveFileReplaceExisting), 0u, "src == dst");
+        expect(fs.data("ux0:data/b") == "old", "src == dst keeps file");
+    }
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/a", "new");
+        fs.add_file("ux0:data/b", "old");
+        expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/b", 0), 183u, "no overwrite: ERROR_ALREADY_EXISTS");
+        expect(fs.data("ux0:data/a") == "new" && fs.data("ux0:data/b") == "old", "no overwrite keeps both");
+        expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/b", ws::kMoveFileReplaceExisting), 0u, "overwrite");
+        expect(!fs.has("ux0:data/a") && fs.data("ux0:data/b") == "new", "overwrite result");
+        expect_eq(fs.count(), size_t(2), "overwrite leaves no parking file");
+    }
+    {
+        // Rename into place fails: the original destination comes back.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/a", "new");
+        fs.add_file("ux0:data/b", "old");
+        fs.fail_rename_from.push_back("ux0:data/a");
+        expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/b", ws::kMoveFileReplaceExisting), 5u, "rename fails");
+        expect(fs.data("ux0:data/a") == "new" && fs.data("ux0:data/b") == "old", "rename failure rolls back");
+        expect_eq(fs.count(), size_t(3), "rename failure leaves no parking file");
+    }
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_dir("ux0:data/d");
+        fs.add_file("ux0:data/a", "new");
+        expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/d", ws::kMoveFileReplaceExisting), 5u, "dst is a dir");
+        expect(fs.data("ux0:data/a") == "new", "dst is a dir keeps src");
+        expect_eq(ws::move_file(fs, "ux0:data/a", "ux0:data/c", 0), 0u, "plain move");
+        expect_eq(ws::move_file(fs, "ux0:data/c", "ux0:none/c", 0), 3u, "move into a missing dir");
+        expect_eq(ws::move_file(fs, "ux0:data/d", "ux0:data/e", 0), 0u, "directory move");
+    }
+}
+
+void test_replace() {
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/repl", "new");
+        // Target missing: ERROR_FILE_NOT_FOUND, replacement untouched.
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", ""), 2u, "missing target");
+        expect(fs.data("ux0:data/repl") == "new", "missing target keeps replacement");
+        expect_eq(ws::replace_file(fs, "ux0:data/repl", "ux0:data/none", ""), 2u, "missing replacement");
+        expect(fs.data("ux0:data/repl") == "new", "missing replacement keeps target");
+    }
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        fs.add_file("ux0:data/repl", "new");
+        fs.add_file("ux0:data/save.bak", "older");
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", "ux0:data/save.bak"), 0u, "with backup");
+        expect(fs.data("ux0:data/save") == "new" && fs.data("ux0:data/save.bak") == "old" && !fs.has("ux0:data/repl"),
+               "with backup result");
+    }
+    {
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        fs.add_file("ux0:data/repl", "new");
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", ""), 0u, "no backup");
+        expect(fs.data("ux0:data/save") == "new" && !fs.has("ux0:data/repl"), "no backup result");
+        expect_eq(fs.count(), size_t(2), "no backup leaves no parking file");
+    }
+    {
+        // Moving the replacement fails: the target is restored under its own name.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        fs.add_file("ux0:data/repl", "new");
+        fs.fail_rename_from.push_back("ux0:data/repl");
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", "ux0:data/save.bak"),
+                  ws::kErrUnableToMoveReplacement, "move replacement fails");
+        expect(fs.data("ux0:data/save") == "old" && fs.data("ux0:data/repl") == "new", "rolled back");
+        expect(!fs.has("ux0:data/save.bak"), "rolled back from backup");
+    }
+    {
+        // The target can't be moved aside: both files untouched.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        fs.add_file("ux0:data/repl", "new");
+        fs.fail_rename_from.push_back("ux0:data/save");
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", ""), ws::kErrUnableToRemoveReplaced,
+                  "target stuck");
+        expect(fs.data("ux0:data/save") == "old" && fs.data("ux0:data/repl") == "new", "target stuck untouched");
+    }
+    {
+        // An old backup that can't be removed: nothing changes.
+        FakeFs fs;
+        fs.add_dir("ux0:data");
+        fs.add_file("ux0:data/save", "old");
+        fs.add_file("ux0:data/repl", "new");
+        fs.add_file("ux0:data/save.bak", "older");
+        fs.fail_remove.push_back("ux0:data/save.bak");
+        expect_eq(ws::replace_file(fs, "ux0:data/save", "ux0:data/repl", "ux0:data/save.bak"),
+                  ws::kErrUnableToRemoveReplaced, "backup stuck");
+        expect(fs.data("ux0:data/save") == "old" && fs.data("ux0:data/repl") == "new" &&
+                   fs.data("ux0:data/save.bak") == "older",
+               "backup stuck untouched");
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_wildcards();
+    test_split_find_path();
+    test_status_mapping();
+    test_filetime();
+    test_pack_dir_info();
+    test_move();
+    test_replace();
+    if (failed) {
+        std::fprintf(stderr, "%d check(s) failed\n", failed);
+        return 1;
+    }
+    std::printf("win32 shim logic: all checks passed\n");
+    return 0;
+}

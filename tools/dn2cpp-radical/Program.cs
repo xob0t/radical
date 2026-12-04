@@ -9,10 +9,12 @@ bool useILDiet = false;
 bool verbose = false;
 bool measure = false;
 bool rootAll = true;
+bool trimReflection = false;
 var references = new List<string>();
 var directPInvokes = new List<string>();
 var rootAssemblies = new List<string>();
 var preserveLists = new List<string>();
+var reflectionRoots = new List<string>();
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -25,6 +27,8 @@ for (int i = 0; i < args.Length; i++)
     else if (args[i] == "--verbose") verbose = true;
     else if (args[i] == "--measure") measure = true;
     else if (args[i] == "--no-root-all") rootAll = false;
+    else if (args[i] == "--trim-reflection") trimReflection = true;
+    else if (args[i] == "--reflection-root" && i + 1 < args.Length) reflectionRoots.Add(args[++i]);
     else if (args[i] == "--direct-pinvoke" && i + 1 < args.Length) directPInvokes.Add(args[++i]);
     else if (args[i] == "--root-assembly" && i + 1 < args.Length) rootAssemblies.Add(args[++i]);
     else if (args[i] == "--preserve-list" && i + 1 < args.Length) preserveLists.Add(args[++i]);
@@ -60,10 +64,13 @@ var options = new TranspileOptions
     DefaultRefDir = AppContext.BaseDirectory,
     UseILDiet = useILDiet,
     StrippingLevel = StrippingLevel.High,
+    TrimReflection = trimReflection,
+    ReflectionRoots = reflectionRoots,
     DirectPInvokes = directPInvokes,
     Measure = measure,
     Verbose = verbose,
-    Backend = new RadicalBackend(rootAllAppMethods: rootAll, rootAssemblies: rootAssemblies, preserveListPaths: preserveLists),
+    Backend = new RadicalBackend(rootAllAppMethods: rootAll, rootAssemblies: rootAssemblies, preserveListPaths: preserveLists,
+        trimEngineMetadata: trimReflection),
 };
 
 return TranspileDriver.Run(options);

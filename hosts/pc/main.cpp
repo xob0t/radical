@@ -79,6 +79,7 @@
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/sha256.h"
+#include "player/bench.h"
 #include "player/player.h"
 #include "render/program_source.h"
 #include "render/texture_budget.h"
@@ -602,7 +603,8 @@ int wmain(int argc, wchar_t** argv) {
             return 2;
         }
     }
-    if (game_dir.empty()) {
+    const char* bench = player::bench_entry();
+    if (game_dir.empty() && !(bench && !game_assembly.empty())) {
         usage();
         return 2;
     }
@@ -614,7 +616,7 @@ int wmain(int argc, wchar_t** argv) {
                      GetLastError());
         return false;
     };
-    if (!resolve("--game", game_dir)) return 2;
+    if (!game_dir.empty() && !resolve("--game", game_dir)) return 2;
     if (!dump_path.empty() && !resolve("--dump-icalls", dump_path)) return 2;
     if (!game_assembly.empty() && !resolve("--game-assembly", game_assembly)) return 2;
     if (!il2cpp_data_dir.empty() && !resolve("--il2cpp-data", il2cpp_data_dir)) return 2;
@@ -751,7 +753,7 @@ int wmain(int argc, wchar_t** argv) {
 
     // The game's executable is "<name>.exe" next to "<name>_Data".
     std::wstring data_dir, exe_path;
-    {
+    if (!game_dir.empty()) {
         WIN32_FIND_DATAW fd;
         HANDLE h = FindFirstFileW((game_dir + L"\\*_Data").c_str(), &fd);
         if (h != INVALID_HANDLE_VALUE) {
@@ -760,14 +762,17 @@ int wmain(int argc, wchar_t** argv) {
             exe_path = game_dir + L"\\" + name.substr(0, name.size() - 5) + L".exe";
             FindClose(h);
         }
-    }
-    if (data_dir.empty()) {
-        RERROR("host", "no *_Data folder in %s", narrow(game_dir).c_str());
-        return 1;
+        if (data_dir.empty()) {
+            RERROR("host", "no *_Data folder in %s", narrow(game_dir).c_str());
+            return 1;
+        }
+    } else {
+        data_dir = run_dir;
+        exe_path = game_assembly;
     }
     const std::wstring game_plugins = data_dir + L"\\Plugins\\x86_64";
     g_plugins_dir = plugins_dir.empty() ? game_plugins : plugins_dir;
-    if (!plugins_dir.empty()) {
+    if (!plugins_dir.empty() && !game_dir.empty()) {
         std::vector<std::wstring> missing;
         for (const std::wstring& dll : dlls_in(game_plugins))
             if (!exists(g_plugins_dir + L"\\" + dll)) missing.push_back(dll);
@@ -779,15 +784,18 @@ int wmain(int argc, wchar_t** argv) {
             return 2;
         }
     }
-    RLOG("host", "game %s", narrow(game_dir).c_str());
+    RLOG("host", "game %s", game_dir.empty() ? "(none - bench mode)" : narrow(game_dir).c_str());
     RLOG("host", "data %s", narrow(data_dir).c_str());
     RLOG("host", "work %s", narrow(work_dir).c_str());
     RLOG("host", "plugins %s", narrow(g_plugins_dir).c_str());
 
     profile::set_main_thread();
     // The game data: settings now, scenes and assets once managed code is up.
-    if (!assets::open(forward_slashes(narrow(data_dir)), forward_slashes(narrow(schema_dir))))
+    if (bench) {
+        RLOG("host", "bench mode (%s): skipping game data open", bench);
+    } else if (!assets::open(forward_slashes(narrow(data_dir)), forward_slashes(narrow(schema_dir)))) {
         RERROR("host", "game data not readable: running without it (the hand-built level0)");
+    }
     const assets::Settings& settings = assets::settings();
 
     const std::wstring ga_path = game_assembly.empty() ? game_dir + L"\\GameAssembly.dll" : game_assembly;
@@ -866,17 +874,22 @@ int wmain(int argc, wchar_t** argv) {
 
     player::engine_managed_init();
 
-    player::Options options;
-    options.frames = frames;
-    options.ignore_quit = ignore_quit;
-    options.hand_built_scene = hand_scene;
-    options.probe = narrow(probe);
-    options.game_dir = narrow(game_dir);
-    options.data_dir = data_u8;
-    options.work_dir = narrow(work_dir);
-    options.sandbox_dir = narrow(sandbox_dir);
-    options.report_path = g_report_path;
-    int rc = player::run(options);
+    int rc = 0;
+    if (bench) {
+        rc = player::run_bench(bench, g_report_path);
+    } else {
+        player::Options options;
+        options.frames = frames;
+        options.ignore_quit = ignore_quit;
+        options.hand_built_scene = hand_scene;
+        options.probe = narrow(probe);
+        options.game_dir = narrow(game_dir);
+        options.data_dir = data_u8;
+        options.work_dir = narrow(work_dir);
+        options.sandbox_dir = narrow(sandbox_dir);
+        options.report_path = g_report_path;
+        rc = player::run(options);
+    }
     icalls::trace_close();
     if (!log_close()) {
         RERROR("host", "the log file is incomplete: a write to it failed (exit 1)");

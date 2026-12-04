@@ -46,7 +46,7 @@ namespace {
 
 SceUID g_log_fd = -1;
 int g_icall_hits = 0;
-char g_report[128] = {};
+char g_report[1024] = {};
 
 void log_open() {
     sceIoMkdir("ux0:data", 0777);
@@ -183,6 +183,27 @@ void* run_managed_test(void*) {
          ret_val, g_report, g_icall_hits, static_cast<long long>(heap_sz), static_cast<long long>(used_sz), exc_msg);
     bool passed = (ret_val == 1195 && strcmp(g_report, "Awake:42") == 0 && g_icall_hits == 2 &&
                    strstr(exc_msg, "boom-from-managed") != nullptr);
+
+    // System.IO.Path over mixed '\' and '/' (the Windows CoreLib's separators). On the Vita a
+    // device ("ux0:") roots a path the way a drive ("C:") does on Windows, so both halves are
+    // real .NET 11 on Windows's "C:" results, the first with "C:" spelled "ux0:".
+    static const char kVitaPathProbe[] =
+        "slot0.sav|slot0.sav||save.dat|save.dat|ux0:data\\radical|rubbench-saves|a\\b|\\a|ux0:\\|ux0:|<null>||.sav||"
+        "slot0|c|x|ux0:data/radical\\slot0.sav|ux0:data\\x|\\b|a/b|ux0:data/x|ux0:\\data|"
+        "ux0:data\\radical\\saves\\slot0.sav|T|T|T|F"
+        "#"
+        "slot0.sav|slot0.sav||save.dat|save.dat|C:data\\radical|rubbench-saves|a\\b|\\a|C:\\|C:|<null>||.sav||"
+        "slot0|c|x|C:data/radical\\slot0.sav|C:data\\x|\\b|a/b|C:data/x|C:\\data|"
+        "C:data\\radical\\saves\\slot0.sav|T|T|T|F";
+    const void* path_m = il2cpp_class_get_method_from_name(beh_cls, "PathProbe", 0);
+    void* path_exc = nullptr;
+    g_report[0] = '\0';
+    if (path_m) il2cpp_runtime_invoke(path_m, inst, nullptr, &path_exc);
+    const bool path_ok = path_m && !path_exc && strcmp(g_report, kVitaPathProbe) == 0;
+    // Two lines: the report is longer than logf's buffer holds with a prefix.
+    logf("VITA_DN2CPP_PATH %s", path_ok ? "OK" : "FAIL");
+    logf("%s", g_report);
+    passed = passed && path_ok;
     if (passed) {
         logf("PASS");
     } else {

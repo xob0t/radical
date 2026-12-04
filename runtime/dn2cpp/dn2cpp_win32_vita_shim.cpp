@@ -3,6 +3,7 @@
 // QueryPerformanceCounter, etc.), backed directly by vitasdk sceIo and
 // sceKernelGetProcessTimeWide(). MIT License.
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,29 +14,22 @@
 #include <unordered_map>
 #include <vector>
 
+#include "win32_shim_logic.h"
+
 #ifdef __vita__
+#include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/rng.h>
 #endif
 
 namespace {
 
-thread_local uint32_t g_last_error = 0;
+namespace ws = radical::win32shim;
+using namespace radical::win32shim;
 
-constexpr uint32_t kErrSuccess = 0;
-constexpr uint32_t kErrFileNotFound = 2;
-constexpr uint32_t kErrPathNotFound = 3;
-constexpr uint32_t kErrAccessDenied = 5;
-constexpr uint32_t kErrInvalidHandle = 6;
-constexpr uint32_t kErrWriteProtect = 19;
-constexpr uint32_t kErrNotSupported = 50;
-constexpr uint32_t kErrFileExists = 80;
-constexpr uint32_t kErrInvalidParam = 87;
-constexpr uint32_t kErrDiskFull = 112;
-constexpr uint32_t kErrNegativeSeek = 131;
-constexpr uint32_t kErrDirNotEmpty = 145;
-constexpr uint32_t kErrAlreadyExists = 183;
+thread_local uint32_t g_last_error = 0;
 
 std::mutex g_fd_table_mu;
 std::unordered_map<int, std::shared_ptr<std::mutex>> g_fd_mutexes;
@@ -52,47 +46,32 @@ void erase_fd_mutex(int fd) {
     g_fd_mutexes.erase(fd);
 }
 
-void set_win_err(uint32_t err, int posix_err = 0) {
+// dn2cpp's dn2cpp_pinvoke_capture_last_error reads errno off Windows, and CoreLib compares the
+// captured value with Win32 codes, so errno carries the Win32 code too, as in SetLastError.
+void set_win_err(uint32_t err) {
     g_last_error = err;
-    errno = posix_err ? posix_err : static_cast<int>(err);
+    errno = static_cast<int>(err);
 }
 
-#ifdef __vita__
-uint32_t sce_err_to_win32(int rc) {
-    uint32_t low = static_cast<uint32_t>(rc) & 0xFFFFu;
-    switch (low) {
-        case 2:   return kErrFileNotFound;   // ENOENT
-        case 9:   return kErrInvalidHandle;  // EBADF
-        case 13:  return kErrAccessDenied;   // EACCES
-        case 17:  return kErrAlreadyExists;  // EEXIST
-        case 20:  return kErrPathNotFound;   // ENOTDIR
-        case 21:  return kErrAccessDenied;   // EISDIR
-        case 22:  return kErrInvalidParam;   // EINVAL
-        case 28:  return kErrDiskFull;       // ENOSPC
-        case 30:  return kErrWriteProtect;   // EROFS
-        case 39:
-        case 66:  return kErrDirNotEmpty;    // ENOTEMPTY
-        case 78:
-        case 88:  return kErrNotSupported;   // ENOSYS
-        default:  return kErrAccessDenied;
-    }
-}
-#endif
-
-// Convert a Windows UTF-16 path (possibly prefixed with "\\?\" or containing backslashes)
+// Convert a Windows UTF-16 path (possibly prefixed with "\\?\" or "\??\" or containing backslashes)
 // into a PS Vita UTF-8 path (preserving "ux0:", "app0:", etc.).
-std::string utf16_path_to_vita_utf8(const void* wpath) {
-    if (!wpath) return {};
-    const auto* p = static_cast<const uint16_t*>(wpath);
+std::string utf16_len_path_to_vita_utf8(const uint16_t* p, size_t count) {
+    if (!p || count == 0) return {};
+    // Strip Windows extended-length "\\?\" or NT "\??\" prefix if present.
+    if (count >= 4 && ((p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') ||
+                       (p[0] == '\\' && p[1] == '?' && p[2] == '?' && p[3] == '\\'))) {
+        p += 4;
+        count -= 4;
+    }
     std::string out;
-    // Strip Windows extended-length prefix "\\?\" if present.
-    if (p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') p += 4;
-    for (; *p; ++p) {
-        uint32_t cp = *p;
+    out.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t cp = p[i];
+        if (cp == 0) break;
         if (cp == '\\') cp = '/';
-        if (cp >= 0xD800 && cp <= 0xDBFF && p[1] >= 0xDC00 && p[1] <= 0xDFFF) {
-            cp = 0x10000u + (((cp - 0xD800u) << 10) | (p[1] - 0xDC00u));
-            ++p;
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < count && p[i + 1] >= 0xDC00 && p[i + 1] <= 0xDFFF) {
+            cp = 0x10000u + (((cp - 0xD800u) << 10) | (p[i + 1] - 0xDC00u));
+            ++i;
         }
         if (cp < 0x80) {
             out.push_back(static_cast<char>(cp));
@@ -125,6 +104,226 @@ std::string utf16_path_to_vita_utf8(const void* wpath) {
     return out;
 }
 
+std::string utf16_path_to_vita_utf8(const void* wpath) {
+    if (!wpath) return {};
+    const auto* p = static_cast<const uint16_t*>(wpath);
+    size_t n = 0;
+    while (p[n]) ++n;
+    return utf16_len_path_to_vita_utf8(p, n);
+}
+
+struct WinFileTime {
+    uint32_t low;
+    uint32_t high;
+};
+
+struct WinFileAttributeData {
+    int32_t file_attributes;
+    WinFileTime creation_time;
+    WinFileTime last_access_time;
+    WinFileTime last_write_time;
+    uint32_t file_size_high;
+    uint32_t file_size_low;
+};
+static_assert(sizeof(WinFileAttributeData) == 36, "WinFileAttributeData size mismatch");
+
+struct WinFindData {
+    uint32_t file_attributes;
+    WinFileTime creation_time;
+    WinFileTime last_access_time;
+    WinFileTime last_write_time;
+    uint32_t file_size_high;
+    uint32_t file_size_low;
+    uint32_t reserved0;
+    uint32_t reserved1;
+    uint16_t file_name[260];
+    uint16_t alternate_file_name[14];
+};
+static_assert(sizeof(WinFindData) == 592, "WinFindData size mismatch");
+
+struct WinUnicodeString {
+    uint16_t length;
+    uint16_t maximum_length;
+    intptr_t buffer;
+};
+static_assert(sizeof(WinUnicodeString) == 2 * sizeof(void*), "WinUnicodeString size mismatch");
+
+struct WinObjectAttributes {
+    uint32_t length;
+    intptr_t root_directory;
+    void* object_name;
+    uint32_t attributes;
+    void* security_descriptor;
+    void* security_quality_of_service;
+};
+static_assert(sizeof(WinObjectAttributes) == 6 * sizeof(void*), "WinObjectAttributes size mismatch");
+
+struct WinIoStatusBlock {
+    uintptr_t status;
+    intptr_t information;
+};
+static_assert(sizeof(WinIoStatusBlock) == 2 * sizeof(void*), "WinIoStatusBlock size mismatch");
+
+struct WinRtlOsVersionInfoEx {
+    uint32_t os_version_info_size;
+    uint32_t major_version;
+    uint32_t minor_version;
+    uint32_t build_number;
+    uint32_t platform_id;
+    uint16_t csd_version[128];
+};
+static_assert(sizeof(WinRtlOsVersionInfoEx) == 276, "WinRtlOsVersionInfoEx size mismatch");
+
+struct DirEnumHandle {
+    std::string path;
+    std::vector<DirEntry> entries;
+    size_t cursor = 0;
+    bool populated = false;
+};
+
+// Directory handles (CreateFileW with FILE_FLAG_BACKUP_SEMANTICS, NtCreateFile) live in their
+// own table; every fd-based API checks it first so a directory handle never reaches sceIo*.
+constexpr intptr_t kDirHandleBase = 0x7F000000;
+std::mutex g_dir_mu;
+std::unordered_map<intptr_t, std::shared_ptr<DirEnumHandle>> g_dir_handles;
+intptr_t g_next_dir_handle = 1;
+
+bool is_dir_handle(intptr_t h) {
+    std::lock_guard<std::mutex> lk(g_dir_mu);
+    return g_dir_handles.find(h) != g_dir_handles.end();
+}
+
+intptr_t alloc_dir_handle(std::string path) {
+    auto d = std::make_shared<DirEnumHandle>();
+    d->path = std::move(path);
+    std::lock_guard<std::mutex> lk(g_dir_mu);
+    intptr_t h = kDirHandleBase + (g_next_dir_handle++);
+    g_dir_handles[h] = std::move(d);
+    return h;
+}
+
+std::shared_ptr<DirEnumHandle> find_dir_handle(intptr_t h) {
+    std::lock_guard<std::mutex> lk(g_dir_mu);
+    auto it = g_dir_handles.find(h);
+    return (it != g_dir_handles.end()) ? it->second : nullptr;
+}
+
+bool close_dir_handle(intptr_t h) {
+    std::lock_guard<std::mutex> lk(g_dir_mu);
+    return g_dir_handles.erase(h) > 0;
+}
+
+#ifdef __vita__
+void fill_dir_entry_times(DirEntry& de, const SceIoStat& st) {
+    de.creation_time = sce_datetime_to_filetime(st.st_ctime);
+    de.access_time = sce_datetime_to_filetime(st.st_atime);
+    de.write_time = sce_datetime_to_filetime(st.st_mtime);
+}
+
+// The sceIo filesystem for ws::move_file / ws::replace_file.
+struct VitaFs {
+    int stat(const std::string& path, bool* is_dir) {
+        SceIoStat st{};
+        int rc = sceIoGetstat(path.c_str(), &st);
+        if (rc >= 0) *is_dir = SCE_S_ISDIR(st.st_mode) != 0;
+        return rc;
+    }
+    int remove(const std::string& path) { return sceIoRemove(path.c_str()); }
+    int rename(const std::string& from, const std::string& to) { return sceIoRename(from.c_str(), to.c_str()); }
+};
+#endif
+
+// Returns false (and a Win32 or NT error) when the directory can't be opened.
+bool populate_dir_entries(const std::string& path, std::vector<DirEntry>& out, int* sce_rc = nullptr) {
+    out.clear();
+#ifdef __vita__
+    SceUID dfd = sceIoDopen(path.c_str());
+    if (dfd < 0) {
+        if (sce_rc) *sce_rc = dfd;
+        return false;
+    }
+    SceIoDirent ent{};
+    while (true) {
+        std::memset(&ent, 0, sizeof(ent));
+        int r = sceIoDread(dfd, &ent);
+        if (r <= 0) break;
+        DirEntry de;
+        de.name = ent.d_name;
+        if (de.name == "." || de.name == "..") continue;
+        de.size = ent.d_stat.st_size > 0 ? static_cast<int64_t>(ent.d_stat.st_size) : 0;
+        de.is_dir = SCE_S_ISDIR(ent.d_stat.st_mode) != 0;
+        fill_dir_entry_times(de, ent.d_stat);
+        out.push_back(std::move(de));
+    }
+    sceIoDclose(dfd);
+    return true;
+#else
+    (void)path;
+    if (sce_rc) *sce_rc = 0x80010058;  // ENOSYS
+    return false;
+#endif
+}
+
+struct FindHandle {
+    std::vector<DirEntry> matches;
+    size_t cursor = 0;
+};
+
+std::mutex g_find_mu;
+std::unordered_map<intptr_t, std::shared_ptr<FindHandle>> g_find_handles;
+intptr_t g_next_find_handle = 1;
+
+void put_filetime(WinFileTime& dst, int64_t ft) {
+    dst.low = static_cast<uint32_t>(static_cast<uint64_t>(ft) & 0xFFFFFFFFu);
+    dst.high = static_cast<uint32_t>(static_cast<uint64_t>(ft) >> 32);
+}
+
+void fill_win_find_data(WinFindData* dst, const DirEntry& de) {
+    std::memset(dst, 0, sizeof(*dst));
+    dst->file_attributes = de.is_dir ? kFileAttrDirectory : kFileAttrNormal;
+    put_filetime(dst->creation_time, de.creation_time);
+    put_filetime(dst->last_access_time, de.access_time);
+    put_filetime(dst->last_write_time, de.write_time);
+    uint64_t sz = (!de.is_dir && de.size > 0) ? static_cast<uint64_t>(de.size) : 0ULL;
+    dst->file_size_low = static_cast<uint32_t>(sz & 0xFFFFFFFFu);
+    dst->file_size_high = static_cast<uint32_t>(sz >> 32);
+    std::u16string u16 = utf8_to_utf16(de.name);
+    size_t n = u16.size() < 259 ? u16.size() : 259;
+    for (size_t i = 0; i < n; ++i) dst->file_name[i] = static_cast<uint16_t>(u16[i]);
+    dst->file_name[n] = 0;
+}
+
+std::mutex g_rng_mu;
+uint64_t g_rng_state = 0x9E3779B97F4A7C15ULL;
+
+void fill_random_bytes(uint8_t* out, size_t len) {
+    if (!out || len == 0) return;
+#ifdef __vita__
+    size_t pos = 0;
+    bool hw_ok = true;
+    while (pos < len) {
+        size_t chunk = (len - pos > 64) ? 64 : (len - pos);
+        if (sceKernelGetRandomNumber(out + pos, static_cast<SceSize>(chunk)) < 0) {
+            hw_ok = false;
+            break;
+        }
+        pos += chunk;
+    }
+    if (hw_ok) return;
+#endif
+    std::lock_guard<std::mutex> lk(g_rng_mu);
+#ifdef __vita__
+    g_rng_state ^= static_cast<uint64_t>(sceKernelGetProcessTimeWide()) * 0xBF58476D1CE4E5B9ULL;
+#endif
+    if (g_rng_state == 0) g_rng_state = 0x9E3779B97F4A7C15ULL;
+    for (size_t i = 0; i < len; ++i) {
+        g_rng_state ^= g_rng_state << 13;
+        g_rng_state ^= g_rng_state >> 7;
+        g_rng_state ^= g_rng_state << 17;
+        out[i] = static_cast<uint8_t>(g_rng_state >> 24);
+    }
+}
+
 // Win32 OVERLAPPED layout (32-bit pointer width on PS Vita ARMv7).
 struct WinOverlapped {
     uintptr_t internal;
@@ -147,6 +346,26 @@ struct WinFileStandardInfo {
 inline intptr_t fd_to_handle(int fd) { return (fd < 0) ? static_cast<intptr_t>(-1) : static_cast<intptr_t>(fd + 1); }
 inline int handle_to_fd(intptr_t h) { return (h <= 0) ? -1 : static_cast<int>(h - 1); }
 
+// The fd behind a file handle, or -1 (and the Win32 error set) for an invalid or directory handle.
+int file_fd(intptr_t h) {
+    if (is_dir_handle(h)) {
+        set_win_err(kErrInvalidFunction);
+        return -1;
+    }
+    int fd = handle_to_fd(h);
+    if (fd < 0) set_win_err(kErrInvalidHandle);
+    return fd;
+}
+
+uint32_t finish_iosb(void* io_status_block, uint32_t status, intptr_t information) {
+    if (io_status_block) {
+        auto* iosb = static_cast<WinIoStatusBlock*>(io_status_block);
+        iosb->status = status;
+        iosb->information = information;
+    }
+    return status;
+}
+
 }  // namespace
 
 extern "C" {
@@ -164,15 +383,24 @@ int32_t SetThreadErrorMode(uint32_t new_mode, void* old_mode) {
     return 1;
 }
 
+intptr_t LocalAlloc(uint32_t flags, uintptr_t bytes) {
+    constexpr uint32_t kLmemZeroInit = 0x0040u;
+    size_t sz = bytes ? static_cast<size_t>(bytes) : 1u;
+    void* p = (flags & kLmemZeroInit) ? std::calloc(1, sz) : std::malloc(sz);
+    if (!p) {
+        set_win_err(kErrNotEnoughMemory);
+        return 0;
+    }
+    set_win_err(kErrSuccess);
+    return reinterpret_cast<intptr_t>(p);
+}
+
 intptr_t LocalFree(intptr_t mem) {
     std::free(reinterpret_cast<void*>(mem));
     return 0;
 }
 
-uint32_t RtlNtStatusToDosError(int32_t status) {
-    if (status == 0) return kErrSuccess;
-    return kErrAccessDenied;
-}
+uint32_t RtlNtStatusToDosError(int32_t status) { return nt_status_to_dos_error(static_cast<uint32_t>(status)); }
 
 int32_t FormatMessageW(int32_t flags, intptr_t source, uint32_t message_id, int32_t language_id, void* buffer,
                        int32_t size, intptr_t args) {
@@ -220,7 +448,7 @@ int32_t QueryUnbiasedInterruptTime(void* time_100ns) {
 
 uint32_t GetFullPathNameW(void* file_name, uint32_t buffer_len, void* buffer, intptr_t file_part) {
     if (!file_name) {
-        set_win_err(kErrInvalidParam, EINVAL);
+        set_win_err(kErrInvalidParam);
         return 0;
     }
     const auto* src = static_cast<const uint16_t*>(file_name);
@@ -288,7 +516,7 @@ uint32_t GetFullPathNameW(void* file_name, uint32_t buffer_len, void* buffer, in
                 *out_part = (last_sep == std::u16string::npos) ? dst : (dst + last_sep + 1);
             }
         }
-        set_win_err(kErrSuccess, 0);
+        set_win_err(kErrSuccess);
         return len;
     }
     return len + 1;
@@ -302,11 +530,10 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
                      int32_t creation_disp, int32_t flags_and_attrs, intptr_t template_file) {
     (void)share_mode;
     (void)sec_attrs;
-    (void)flags_and_attrs;
     (void)template_file;
     std::string path = utf16_path_to_vita_utf8(file_name);
     if (path.empty()) {
-        set_win_err(kErrPathNotFound, ENOENT);
+        set_win_err(kErrPathNotFound);
         return -1;
     }
 #ifdef __vita__
@@ -315,7 +542,22 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
     constexpr uint32_t kFileReadData = 0x0001u;
     constexpr uint32_t kFileWriteData = 0x0002u;
     constexpr uint32_t kFileAppendData = 0x0004u;
+    constexpr uint32_t kFileFlagBackupSemantics = 0x02000000u;
     const uint32_t acc = static_cast<uint32_t>(desired_access);
+
+    // A directory opens only with FILE_FLAG_BACKUP_SEMANTICS (FileSystemEnumerator's root handle);
+    // without it sceIoOpen fails on the directory, as CreateFileW does.
+    VitaFs fs;
+    bool is_dir = false;
+    if ((static_cast<uint32_t>(flags_and_attrs) & kFileFlagBackupSemantics) && fs.stat(path, &is_dir) >= 0 && is_dir) {
+        if (creation_disp == 1 /* CREATE_NEW */) {
+            set_win_err(kErrFileExists);
+            return -1;
+        }
+        set_win_err(kErrSuccess);
+        return alloc_dir_handle(std::move(path));
+    }
+
     const bool want_r = (acc & (kGenericRead | kFileReadData)) != 0;
     const bool want_w = (acc & (kGenericWrite | kFileWriteData | kFileAppendData)) != 0;
     int flags = 0;
@@ -345,23 +587,34 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
 
     int fd = sceIoOpen(path.c_str(), flags, 0777);
     if (fd < 0) {
-        set_win_err(sce_err_to_win32(fd), ENOENT);
+        uint32_t err = lookup_error(fs, path, fd);
+        if (err == kErrAlreadyExists) err = kErrFileExists;  // CREATE_NEW on an existing file
+        set_win_err(err);
         return -1;
     }
-    set_win_err(kErrSuccess, 0);
+    set_win_err(kErrSuccess);
     return fd_to_handle(fd);
 #else
     (void)desired_access;
     (void)creation_disp;
-    set_win_err(kErrNotSupported, ENOSYS);
+    (void)flags_and_attrs;
+    set_win_err(kErrNotSupported);
     return -1;
 #endif
 }
 
 int32_t CloseHandle(intptr_t handle) {
+    if (is_dir_handle(handle)) {
+        if (!close_dir_handle(handle)) {
+            set_win_err(kErrInvalidHandle);
+            return 0;
+        }
+        set_win_err(kErrSuccess);
+        return 1;
+    }
     int fd = handle_to_fd(handle);
     if (fd < 0) {
-        set_win_err(kErrInvalidHandle, EBADF);
+        set_win_err(kErrInvalidHandle);
         return 0;
     }
     auto mu = get_fd_mutex(fd);
@@ -370,24 +623,21 @@ int32_t CloseHandle(intptr_t handle) {
     int rc = sceIoClose(fd);
     erase_fd_mutex(fd);
     if (rc < 0) {
-        set_win_err(sce_err_to_win32(rc), EIO);
+        set_win_err(sce_err_to_win32(rc));
         return 0;
     }
 #else
     erase_fd_mutex(fd);
 #endif
-    set_win_err(kErrSuccess, 0);
+    set_win_err(kErrSuccess);
     return 1;
 }
 
 int32_t ReadFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_read, void* overlapped) {
-    int fd = handle_to_fd(handle);
-    if (fd < 0) {
-        set_win_err(kErrInvalidHandle, EBADF);
-        return 0;
-    }
+    int fd = file_fd(handle);
+    if (fd < 0) return 0;
     if (num_bytes < 0 || (num_bytes > 0 && !buffer)) {
-        set_win_err(kErrInvalidParam, EINVAL);
+        set_win_err(kErrInvalidParam);
         return 0;
     }
 #ifdef __vita__
@@ -398,7 +648,7 @@ int32_t ReadFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_r
         const auto* ov = static_cast<const WinOverlapped*>(overlapped);
         int64_t off = static_cast<int64_t>((static_cast<uint64_t>(ov->offset_high) << 32) | ov->offset);
         if (off < 0) {
-            set_win_err(kErrNegativeSeek, EINVAL);
+            set_win_err(kErrNegativeSeek);
             return 0;
         }
         rc = sceIoPread(fd, buffer, static_cast<SceSize>(num_bytes), static_cast<SceOff>(off));
@@ -406,29 +656,27 @@ int32_t ReadFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_r
         rc = sceIoRead(fd, buffer, static_cast<SceSize>(num_bytes));
     }
     if (rc < 0) {
-        set_win_err(sce_err_to_win32(rc), EIO);
+        set_win_err(sce_err_to_win32(rc));
         return 0;
     }
     if (bytes_read) *static_cast<int32_t*>(bytes_read) = rc;
-    set_win_err(kErrSuccess, 0);
+    set_win_err(kErrSuccess);
     return 1;
 #else
     (void)buffer;
     (void)num_bytes;
     (void)bytes_read;
     (void)overlapped;
+    set_win_err(kErrNotSupported);
     return 0;
 #endif
 }
 
 int32_t WriteFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_written, void* overlapped) {
-    int fd = handle_to_fd(handle);
-    if (fd < 0) {
-        set_win_err(kErrInvalidHandle, EBADF);
-        return 0;
-    }
+    int fd = file_fd(handle);
+    if (fd < 0) return 0;
     if (num_bytes < 0 || (num_bytes > 0 && !buffer)) {
-        set_win_err(kErrInvalidParam, EINVAL);
+        set_win_err(kErrInvalidParam);
         return 0;
     }
 #ifdef __vita__
@@ -439,7 +687,7 @@ int32_t WriteFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_
         const auto* ov = static_cast<const WinOverlapped*>(overlapped);
         int64_t off = static_cast<int64_t>((static_cast<uint64_t>(ov->offset_high) << 32) | ov->offset);
         if (off < 0) {
-            set_win_err(kErrNegativeSeek, EINVAL);
+            set_win_err(kErrNegativeSeek);
             return 0;
         }
         rc = sceIoPwrite(fd, buffer, static_cast<SceSize>(num_bytes), static_cast<SceOff>(off));
@@ -447,127 +695,139 @@ int32_t WriteFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_
         rc = sceIoWrite(fd, buffer, static_cast<SceSize>(num_bytes));
     }
     if (rc < 0) {
-        set_win_err(sce_err_to_win32(rc), EIO);
+        set_win_err(sce_err_to_win32(rc));
         return 0;
     }
     if (bytes_written) *static_cast<int32_t*>(bytes_written) = rc;
-    set_win_err(kErrSuccess, 0);
+    set_win_err(kErrSuccess);
     return 1;
 #else
     (void)buffer;
     (void)num_bytes;
     (void)bytes_written;
     (void)overlapped;
+    set_win_err(kErrNotSupported);
     return 0;
 #endif
 }
 
 int32_t FlushFileBuffers(intptr_t handle) {
-    int fd = handle_to_fd(handle);
-    if (fd < 0) {
-        set_win_err(kErrInvalidHandle, EBADF);
-        return 0;
-    }
+    int fd = file_fd(handle);
+    if (fd < 0) return 0;
 #ifdef __vita__
     auto mu = get_fd_mutex(fd);
     std::lock_guard<std::mutex> lk(*mu);
     int rc = sceIoSyncByFd(fd, 0);
     if (rc < 0) {
-        set_win_err(sce_err_to_win32(rc), EIO);
+        set_win_err(sce_err_to_win32(rc));
         return 0;
     }
-    set_win_err(kErrSuccess, 0);
+    set_win_err(kErrSuccess);
     return 1;
 #else
-    set_win_err(kErrNotSupported, ENOSYS);
+    set_win_err(kErrNotSupported);
     return 0;
 #endif
 }
 
 int32_t DeleteFileW(void* file_name) {
     std::string path = utf16_path_to_vita_utf8(file_name);
-#ifdef __vita__
-    int rc = sceIoRemove(path.c_str());
-    if (rc < 0) {
-        set_win_err(sce_err_to_win32(rc), ENOENT);
+    if (path.empty()) {
+        set_win_err(kErrPathNotFound);
         return 0;
     }
-    set_win_err(kErrSuccess, 0);
+#ifdef __vita__
+    VitaFs fs;
+    bool is_dir = false;
+    int rc = fs.stat(path, &is_dir);
+    if (rc >= 0 && is_dir) {
+        set_win_err(kErrAccessDenied);
+        return 0;
+    }
+    if (rc >= 0) rc = sceIoRemove(path.c_str());
+    if (rc < 0) {
+        set_win_err(lookup_error(fs, path, rc));
+        return 0;
+    }
+    set_win_err(kErrSuccess);
     return 1;
 #else
-    (void)path;
+    set_win_err(kErrNotSupported);
     return 0;
 #endif
 }
 
 int32_t GetFileType(intptr_t handle) {
-    if (handle_to_fd(handle) < 0) {
-        set_win_err(kErrInvalidHandle, EBADF);
+    // Win32 reports FILE_TYPE_DISK for directory handles too.
+    if (!is_dir_handle(handle) && handle_to_fd(handle) < 0) {
+        set_win_err(kErrInvalidHandle);
         return 0;
     }
-    set_win_err(kErrSuccess, 0);
+    set_win_err(kErrSuccess);
     return 1;  // FILE_TYPE_DISK
 }
 
 int32_t GetFileInformationByHandleEx(intptr_t handle, int32_t info_class, void* info, uint32_t buf_size) {
-    int fd = handle_to_fd(handle);
-    if (fd < 0) {
-        set_win_err(kErrInvalidHandle, EBADF);
-        return 0;
-    }
     if (!info) {
-        set_win_err(kErrInvalidParam, EINVAL);
+        set_win_err(kErrInvalidParam);
         return 0;
     }
-#ifdef __vita__
-    if (info_class == 1 /* FileStandardInfo */) {
-        if (buf_size < sizeof(WinFileStandardInfo)) {
-            set_win_err(kErrInvalidParam, EINVAL);
-            return 0;
-        }
-        auto mu = get_fd_mutex(fd);
-        std::lock_guard<std::mutex> lk(*mu);
-        SceIoStat io_st{};
-        int rc = sceIoGetstatByFd(fd, &io_st);
-        if (rc < 0) {
-            set_win_err(sce_err_to_win32(rc), EIO);
-            return 0;
-        }
-        auto* st = static_cast<WinFileStandardInfo*>(info);
+    if (info_class != 1 /* FileStandardInfo */) {
+        set_win_err(is_dir_handle(handle) || handle_to_fd(handle) >= 0 ? kErrNotSupported : kErrInvalidHandle);
+        return 0;
+    }
+    if (buf_size < sizeof(WinFileStandardInfo)) {
+        set_win_err(kErrInvalidParam);
+        return 0;
+    }
+    auto* st = static_cast<WinFileStandardInfo*>(info);
+    if (is_dir_handle(handle)) {
         std::memset(st, 0, sizeof(*st));
-        st->allocation_size = (io_st.st_size > 0) ? io_st.st_size : 0;
-        st->end_of_file = (io_st.st_size > 0) ? io_st.st_size : 0;
         st->number_of_links = 1;
-        st->directory = SCE_S_ISDIR(io_st.st_mode) ? 1 : 0;
-        set_win_err(kErrSuccess, 0);
+        st->directory = 1;
+        set_win_err(kErrSuccess);
         return 1;
     }
-#endif
-    (void)info_class;
-    (void)buf_size;
-    set_win_err(kErrNotSupported, ENOSYS);
+    int fd = file_fd(handle);
+    if (fd < 0) return 0;
+#ifdef __vita__
+    auto mu = get_fd_mutex(fd);
+    std::lock_guard<std::mutex> lk(*mu);
+    SceIoStat io_st{};
+    int rc = sceIoGetstatByFd(fd, &io_st);
+    if (rc < 0) {
+        set_win_err(sce_err_to_win32(rc));
+        return 0;
+    }
+    std::memset(st, 0, sizeof(*st));
+    st->allocation_size = (io_st.st_size > 0) ? io_st.st_size : 0;
+    st->end_of_file = (io_st.st_size > 0) ? io_st.st_size : 0;
+    st->number_of_links = 1;
+    st->directory = SCE_S_ISDIR(io_st.st_mode) ? 1 : 0;
+    set_win_err(kErrSuccess);
+    return 1;
+#else
+    set_win_err(kErrNotSupported);
     return 0;
+#endif
 }
 
 int32_t SetFileInformationByHandle(intptr_t handle, int32_t info_class, void* info, uint32_t buf_size) {
-    int fd = handle_to_fd(handle);
-    if (fd < 0) {
-        set_win_err(kErrInvalidHandle, EBADF);
-        return 0;
-    }
+    int fd = file_fd(handle);
+    if (fd < 0) return 0;
     if (!info) {
-        set_win_err(kErrInvalidParam, EINVAL);
+        set_win_err(kErrInvalidParam);
         return 0;
     }
 #ifdef __vita__
     if (info_class == 6 /* FileEndOfFileInfo */) {
         if (buf_size < sizeof(int64_t)) {
-            set_win_err(kErrInvalidParam, EINVAL);
+            set_win_err(kErrInvalidParam);
             return 0;
         }
         int64_t new_len = *static_cast<const int64_t*>(info);
         if (new_len < 0) {
-            set_win_err(kErrInvalidParam, EINVAL);
+            set_win_err(kErrInvalidParam);
             return 0;
         }
         auto mu = get_fd_mutex(fd);
@@ -576,28 +836,29 @@ int32_t SetFileInformationByHandle(intptr_t handle, int32_t info_class, void* in
         io_st.st_size = static_cast<SceOff>(new_len);
         int rc = sceIoChstatByFd(fd, &io_st, SCE_CST_SIZE);
         if (rc < 0) {
-            set_win_err(sce_err_to_win32(rc), EIO);
+            set_win_err(sce_err_to_win32(rc));
             return 0;
         }
-        set_win_err(kErrSuccess, 0);
+        set_win_err(kErrSuccess);
         return 1;
     }
 #endif
     (void)info_class;
     (void)buf_size;
-    set_win_err(kErrNotSupported, ENOSYS);
+    set_win_err(kErrNotSupported);
     return 0;
 }
 
 int32_t NtQueryInformationFile(intptr_t handle, void* io_status, void* file_info, uint32_t length,
                                uint32_t info_class) {
-    if (handle_to_fd(handle) < 0) return static_cast<int32_t>(0xC0000008);  // STATUS_INVALID_HANDLE
-    if (io_status) std::memset(io_status, 0, 2 * sizeof(uintptr_t));
+    if (!is_dir_handle(handle) && handle_to_fd(handle) < 0) return static_cast<int32_t>(kStatusInvalidHandle);
+    if (io_status) std::memset(io_status, 0, sizeof(WinIoStatusBlock));
     if (info_class == 16 /* FileModeInformation */ && file_info && length >= 4) {
         *static_cast<uint32_t*>(file_info) = 0x20u;  // FILE_SYNCHRONOUS_IO_NONALERT
-        return 0;
+        if (io_status) static_cast<WinIoStatusBlock*>(io_status)->information = 4;
+        return static_cast<int32_t>(kStatusSuccess);
     }
-    return static_cast<int32_t>(0xC0000002);  // STATUS_NOT_IMPLEMENTED
+    return static_cast<int32_t>(kStatusNotImplemented);
 }
 
 int32_t DeviceIoControl(intptr_t handle, uint32_t code, void* in_buf, uint32_t in_size, void* out_buf,
@@ -610,8 +871,410 @@ int32_t DeviceIoControl(intptr_t handle, uint32_t code, void* in_buf, uint32_t i
     (void)out_size;
     (void)bytes_returned;
     (void)overlapped;
-    set_win_err(kErrNotSupported, ENOSYS);
+    set_win_err(kErrNotSupported);
     return 0;
+}
+
+int32_t CreateDirectoryW(void* path_name, void* sec_attrs) {
+    (void)sec_attrs;
+    std::string path = utf16_path_to_vita_utf8(path_name);
+    if (path.empty()) {
+        set_win_err(kErrPathNotFound);
+        return 0;
+    }
+#ifdef __vita__
+    int rc = sceIoMkdir(path.c_str(), 0777);
+    if (rc < 0) {
+        VitaFs fs;
+        set_win_err(lookup_error(fs, path, rc));  // EEXIST -> ERROR_ALREADY_EXISTS, missing parent -> 3
+        return 0;
+    }
+    set_win_err(kErrSuccess);
+    return 1;
+#else
+    set_win_err(kErrNotSupported);
+    return 0;
+#endif
+}
+
+int32_t RemoveDirectoryW(void* path_name) {
+    std::string path = utf16_path_to_vita_utf8(path_name);
+    if (path.empty()) {
+        set_win_err(kErrPathNotFound);
+        return 0;
+    }
+#ifdef __vita__
+    VitaFs fs;
+    bool is_dir = false;
+    int rc = fs.stat(path, &is_dir);
+    if (rc >= 0 && !is_dir) {
+        set_win_err(kErrDirectory);
+        return 0;
+    }
+    if (rc >= 0) rc = sceIoRmdir(path.c_str());
+    if (rc < 0) {
+        set_win_err(lookup_error(fs, path, rc));
+        return 0;
+    }
+    set_win_err(kErrSuccess);
+    return 1;
+#else
+    set_win_err(kErrNotSupported);
+    return 0;
+#endif
+}
+
+int32_t DeleteVolumeMountPointW(void* mount_point) {
+    (void)mount_point;
+    set_win_err(kErrNotSupported);
+    return 0;
+}
+
+int32_t GetFileAttributesExW(void* file_name, uint32_t info_level, void* file_info) {
+    if (!file_name || !file_info || info_level != 0 /* GetFileExInfoStandard */) {
+        set_win_err(kErrInvalidParam);
+        return 0;
+    }
+    std::string path = utf16_path_to_vita_utf8(file_name);
+    if (path.empty()) {
+        set_win_err(kErrPathNotFound);
+        return 0;
+    }
+#ifdef __vita__
+    SceIoStat st{};
+    int rc = sceIoGetstat(path.c_str(), &st);
+    if (rc < 0) {
+        VitaFs fs;
+        set_win_err(lookup_error(fs, path, rc));
+        return 0;
+    }
+    auto* dst = static_cast<WinFileAttributeData*>(file_info);
+    std::memset(dst, 0, sizeof(*dst));
+    const bool is_dir = SCE_S_ISDIR(st.st_mode) != 0;
+    dst->file_attributes = static_cast<int32_t>(is_dir ? kFileAttrDirectory : kFileAttrNormal);
+    put_filetime(dst->creation_time, sce_datetime_to_filetime(st.st_ctime));
+    put_filetime(dst->last_access_time, sce_datetime_to_filetime(st.st_atime));
+    put_filetime(dst->last_write_time, sce_datetime_to_filetime(st.st_mtime));
+    uint64_t sz = (!is_dir && st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ULL;
+    dst->file_size_low = static_cast<uint32_t>(sz & 0xFFFFFFFFu);
+    dst->file_size_high = static_cast<uint32_t>(sz >> 32);
+    set_win_err(kErrSuccess);
+    return 1;
+#else
+    set_win_err(kErrNotSupported);
+    return 0;
+#endif
+}
+
+int32_t MoveFileExW(void* existing_name, void* new_name, uint32_t flags) {
+    std::string src = utf16_path_to_vita_utf8(existing_name);
+    std::string dst = utf16_path_to_vita_utf8(new_name);
+#ifdef __vita__
+    VitaFs fs;
+    uint32_t err = ws::move_file(fs, src, dst, flags);
+    set_win_err(err);
+    return err == kErrSuccess ? 1 : 0;
+#else
+    (void)flags;
+    set_win_err(src.empty() || dst.empty() ? kErrInvalidParam : kErrNotSupported);
+    return 0;
+#endif
+}
+
+int32_t ReplaceFileW(void* replaced_name, void* replacement_name, void* backup_name, int32_t flags, intptr_t exclude,
+                     intptr_t reserved) {
+    (void)flags;  // REPLACEFILE_IGNORE_MERGE_ERRORS: there is no metadata to merge
+    (void)exclude;
+    (void)reserved;
+    std::string target = utf16_path_to_vita_utf8(replaced_name);
+    std::string repl = utf16_path_to_vita_utf8(replacement_name);
+    std::string backup = utf16_path_to_vita_utf8(backup_name);
+#ifdef __vita__
+    VitaFs fs;
+    uint32_t err = ws::replace_file(fs, target, repl, backup);
+    set_win_err(err);
+    return err == kErrSuccess ? 1 : 0;
+#else
+    set_win_err(target.empty() || repl.empty() ? kErrInvalidParam : kErrNotSupported);
+    return 0;
+#endif
+}
+
+intptr_t FindFirstFileExW(void* file_name, uint32_t info_level, void* find_data, uint32_t search_op,
+                          intptr_t search_filter, int32_t additional_flags) {
+    (void)info_level;
+    (void)search_op;
+    (void)search_filter;
+    (void)additional_flags;
+    if (!file_name || !find_data) {
+        set_win_err(kErrInvalidParam);
+        return -1;
+    }
+    std::string full = utf16_path_to_vita_utf8(file_name);
+    if (full.empty()) {
+        set_win_err(kErrFileNotFound);
+        return -1;
+    }
+    std::string dir;
+    std::string pat;
+    split_find_path(full, dir, pat);
+    std::vector<DirEntry> all;
+    int rc = 0;
+    if (!populate_dir_entries(dir, all, &rc)) {
+        uint32_t err = sce_err_to_win32(rc);
+        set_win_err(err == kErrFileNotFound ? kErrPathNotFound : err);
+        return -1;
+    }
+    auto fh = std::make_shared<FindHandle>();
+    for (auto& de : all) {
+        if (wildcard_match_ci(pat.c_str(), de.name.c_str())) fh->matches.push_back(std::move(de));
+    }
+    if (fh->matches.empty()) {
+        set_win_err(kErrFileNotFound);
+        return -1;
+    }
+    fill_win_find_data(static_cast<WinFindData*>(find_data), fh->matches[0]);
+    fh->cursor = 1;
+    intptr_t handle;
+    {
+        std::lock_guard<std::mutex> lk(g_find_mu);
+        handle = g_next_find_handle++;
+        g_find_handles[handle] = std::move(fh);
+    }
+    set_win_err(kErrSuccess);
+    return handle;
+}
+
+int32_t FindNextFileW(intptr_t find_handle, void* find_data) {
+    if (!find_data) {
+        set_win_err(kErrInvalidParam);
+        return 0;
+    }
+    std::shared_ptr<FindHandle> fh;
+    {
+        std::lock_guard<std::mutex> lk(g_find_mu);
+        auto it = g_find_handles.find(find_handle);
+        if (it != g_find_handles.end()) fh = it->second;
+    }
+    if (!fh) {
+        set_win_err(kErrInvalidHandle);
+        return 0;
+    }
+    if (fh->cursor >= fh->matches.size()) {
+        set_win_err(kErrNoMoreFiles);
+        return 0;
+    }
+    fill_win_find_data(static_cast<WinFindData*>(find_data), fh->matches[fh->cursor++]);
+    set_win_err(kErrSuccess);
+    return 1;
+}
+
+int32_t FindClose(intptr_t find_handle) {
+    bool erased;
+    {
+        std::lock_guard<std::mutex> lk(g_find_mu);
+        erased = g_find_handles.erase(find_handle) != 0;
+    }
+    set_win_err(erased ? kErrSuccess : kErrInvalidHandle);
+    return erased ? 1 : 0;
+}
+
+// Opens directories only (FileSystemEnumerator's relative subdirectory handles).
+uint32_t NtCreateFile(void* file_handle, uint32_t desired_access, void* object_attributes, void* io_status_block,
+                      void* allocation_size, int32_t file_attributes, int32_t share_access, uint32_t create_disposition,
+                      uint32_t create_options, void* ea_buffer, uint32_t ea_length) {
+    (void)desired_access;
+    (void)allocation_size;
+    (void)file_attributes;
+    (void)share_access;
+    (void)ea_buffer;
+    (void)ea_length;
+    if (!file_handle || !object_attributes) return finish_iosb(io_status_block, kStatusInvalidParam, 0);
+    *static_cast<intptr_t*>(file_handle) = -1;
+    const auto* oa = static_cast<const WinObjectAttributes*>(object_attributes);
+    std::string path;
+    if (oa->object_name) {
+        const auto* us = static_cast<const WinUnicodeString*>(oa->object_name);
+        if (us->buffer && us->length > 0) {
+            path = utf16_len_path_to_vita_utf8(reinterpret_cast<const uint16_t*>(us->buffer), us->length / 2);
+        }
+    }
+    if (oa->root_directory) {
+        auto base = find_dir_handle(oa->root_directory);
+        if (!base) return finish_iosb(io_status_block, kStatusInvalidHandle, 0);
+        if (path.empty()) {
+            path = base->path;
+        } else {
+            std::string prefix = base->path;
+            if (!prefix.empty() && prefix.back() != '/' && prefix.back() != ':') prefix.push_back('/');
+            path = prefix + path;
+        }
+    }
+    if (path.empty()) return finish_iosb(io_status_block, kStatusObjectNameInvalid, 0);
+#ifdef __vita__
+    constexpr uint32_t kFileOpen = 1;
+    constexpr uint32_t kFileOpenIf = 3;
+    constexpr uint32_t kFileDirectoryFile = 0x00000001u;
+    constexpr uint32_t kFileOpened = 1;
+    SceIoStat st{};
+    int stat_rc = sceIoGetstat(path.c_str(), &st);
+    if (stat_rc < 0) {
+        if (sce_errno(stat_rc) != kSceEnoent) {
+            return finish_iosb(io_status_block, sce_err_to_win32(stat_rc) == kErrAccessDenied ? kStatusAccessDenied
+                                                                                               : kStatusInvalidParam,
+                               0);
+        }
+        VitaFs fs;
+        bool parent_dir_ok = false;
+        std::string parent = parent_dir(path);
+        bool parent_exists = !parent.empty() && fs.stat(parent, &parent_dir_ok) >= 0 && parent_dir_ok;
+        return finish_iosb(io_status_block, parent_exists ? kStatusObjectNameNotFound : kStatusObjectPathNotFound, 0);
+    }
+    if (!SCE_S_ISDIR(st.st_mode)) {
+        return finish_iosb(io_status_block,
+                           (create_options & kFileDirectoryFile) ? kStatusNotADirectory : kStatusNotSupported, 0);
+    }
+    if (create_disposition != kFileOpen && create_disposition != kFileOpenIf)
+        return finish_iosb(io_status_block, kStatusNotSupported, 0);
+    *static_cast<intptr_t*>(file_handle) = alloc_dir_handle(std::move(path));
+    return finish_iosb(io_status_block, kStatusSuccess, kFileOpened);
+#else
+    (void)create_disposition;
+    (void)create_options;
+    return finish_iosb(io_status_block, kStatusNotSupported, 0);
+#endif
+}
+
+int32_t NtQueryDirectoryFile(intptr_t file_handle, intptr_t event, intptr_t apc_routine, intptr_t apc_context,
+                             void* io_status_block, intptr_t file_info_buf, uint32_t length, uint32_t info_class,
+                             uint8_t return_single_entry, void* file_name, uint8_t restart_scan) {
+    (void)event;
+    (void)apc_routine;
+    (void)apc_context;
+    // The FileName filter is a hint: CoreLib re-checks every name, so all entries are returned.
+    (void)file_name;
+    constexpr uint32_t kFileFullDirectoryInformation = 2;
+    auto dh = find_dir_handle(file_handle);
+    if (!dh) return static_cast<int32_t>(finish_iosb(io_status_block, kStatusInvalidHandle, 0));
+    if (info_class != kFileFullDirectoryInformation || !file_info_buf)
+        return static_cast<int32_t>(finish_iosb(io_status_block, kStatusInvalidParam, 0));
+    if (restart_scan || !dh->populated) {
+        dh->cursor = 0;
+        int rc = 0;
+        if (!populate_dir_entries(dh->path, dh->entries, &rc)) {
+            dh->populated = false;
+            uint32_t err = sce_err_to_win32(rc);
+            uint32_t status = err == kErrFileNotFound   ? kStatusObjectNameNotFound
+                              : err == kErrPathNotFound ? kStatusObjectPathNotFound
+                                                        : kStatusAccessDenied;
+            return static_cast<int32_t>(finish_iosb(io_status_block, status, 0));
+        }
+        dh->populated = true;
+    }
+    uint32_t written = 0;
+    uint32_t status = pack_full_dir_info(dh->entries, dh->cursor, reinterpret_cast<uint8_t*>(file_info_buf), length,
+                                         return_single_entry != 0, &written);
+    return static_cast<int32_t>(finish_iosb(io_status_block, status, static_cast<intptr_t>(written)));
+}
+
+int32_t RtlGetVersion(void* os_ver_info) {
+    if (!os_ver_info) return static_cast<int32_t>(kStatusInvalidParam);
+    auto* v = static_cast<WinRtlOsVersionInfoEx*>(os_ver_info);
+    v->major_version = 10;
+    v->minor_version = 0;
+    v->build_number = 19041;
+    v->platform_id = 2;  // VER_PLATFORM_WIN32_NT
+    v->csd_version[0] = 0;
+    return static_cast<int32_t>(kStatusSuccess);
+}
+
+uint32_t BCryptGenRandom(intptr_t algorithm, void* buffer, int32_t count, int32_t flags) {
+    (void)algorithm;
+    (void)flags;
+    if (count < 0 || (count > 0 && !buffer)) return kStatusInvalidParam;
+    fill_random_bytes(static_cast<uint8_t*>(buffer), static_cast<size_t>(count));
+    return kStatusSuccess;
+}
+
+int32_t CoCreateGuid(void* guid) {
+    if (!guid) return static_cast<int32_t>(0x80070057u);  // E_INVALIDARG
+    auto* b = static_cast<uint8_t*>(guid);
+    fill_random_bytes(b, 16);
+    b[7] = static_cast<uint8_t>((b[7] & 0x0Fu) | 0x40u);  // version 4 (little-endian Data3 high nibble)
+    b[8] = static_cast<uint8_t>((b[8] & 0x3Fu) | 0x80u);  // RFC 4122 variant
+    return 0;  // S_OK
+}
+
+uint32_t BCryptOpenAlgorithmProvider(void* algorithm, void* alg_id, void* impl, int32_t flags) {
+    (void)alg_id;
+    (void)impl;
+    (void)flags;
+    if (algorithm) *static_cast<intptr_t*>(algorithm) = 0;
+    return kStatusNotSupported;
+}
+
+uint32_t BCryptCloseAlgorithmProvider(intptr_t algorithm, int32_t flags) {
+    (void)algorithm;
+    (void)flags;
+    return kStatusSuccess;
+}
+
+uint32_t BCryptSetProperty(intptr_t obj, void* prop, void* input, int32_t input_len, int32_t flags) {
+    (void)obj;
+    (void)prop;
+    (void)input;
+    (void)input_len;
+    (void)flags;
+    return kStatusNotSupported;
+}
+
+uint32_t BCryptImportKey(intptr_t algorithm, intptr_t import_key, void* blob_type, void* key_handle,
+                         intptr_t key_object, int32_t key_object_len, void* input, int32_t input_len, int32_t flags) {
+    (void)algorithm;
+    (void)import_key;
+    (void)blob_type;
+    (void)key_object;
+    (void)key_object_len;
+    (void)input;
+    (void)input_len;
+    (void)flags;
+    if (key_handle) *static_cast<intptr_t*>(key_handle) = 0;
+    return kStatusNotSupported;
+}
+
+uint32_t BCryptDestroyKey(intptr_t key) {
+    (void)key;
+    return kStatusSuccess;
+}
+
+uint32_t BCryptEncrypt(intptr_t key, void* input, int32_t input_len, intptr_t padding_info, void* iv, int32_t iv_len,
+                       void* output, int32_t output_len, void* result_len, int32_t flags) {
+    (void)key;
+    (void)input;
+    (void)input_len;
+    (void)padding_info;
+    (void)iv;
+    (void)iv_len;
+    (void)output;
+    (void)output_len;
+    (void)result_len;
+    (void)flags;
+    return kStatusNotSupported;
+}
+
+uint32_t BCryptDecrypt(intptr_t key, void* input, int32_t input_len, intptr_t padding_info, void* iv, int32_t iv_len,
+                       void* output, int32_t output_len, void* result_len, int32_t flags) {
+    (void)key;
+    (void)input;
+    (void)input_len;
+    (void)padding_info;
+    (void)iv;
+    (void)iv_len;
+    (void)output;
+    (void)output_len;
+    (void)result_len;
+    (void)flags;
+    return kStatusNotSupported;
 }
 
 }  // extern "C"
