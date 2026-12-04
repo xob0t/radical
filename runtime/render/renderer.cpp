@@ -16,7 +16,9 @@
 #include "render/geometry_pool.h"
 #include "render/material.h"
 #include "render/ring_space.h"
+#include "render/sprite.h"
 #include "render/texture_pack.h"
+#include "render/ui.h"
 #include "scripting/icalls.h"
 
 namespace radical::render {
@@ -347,6 +349,30 @@ gfx::PipelineState resolve_state(const PassState& s, const Props& p, bool into_t
     st.offset_factor = state_float(s.offset_factor, p);
     st.offset_units = state_float(s.offset_units, p);
     st.front_ccw = into_texture;
+    if (s.has_stencil) {
+        auto resolve_face = [&](const StencilOpState& face, const StencilOpState& base) -> gfx::StencilFace {
+            auto pick = [&](const StateValue& a, const StateValue& b) -> uint8_t {
+                const StateValue& chosen = (a.prop >= 0 || a.value != 0.0f) ? a : b;
+                return u8(chosen);
+            };
+            gfx::StencilFace f;
+            uint8_t comp = pick(face.comp, base.comp);
+            f.comp = comp == 0 ? 8 : comp;  // 0 = Disabled -> Always
+            f.pass = pick(face.pass, base.pass);
+            f.fail = pick(face.fail, base.fail);
+            f.zfail = pick(face.zfail, base.zfail);
+            return f;
+        };
+        st.stencil.ref = u8(s.stencil_ref);
+        st.stencil.read_mask = u8(s.stencil_read_mask);
+        st.stencil.write_mask = u8(s.stencil_write_mask);
+        st.stencil.front = resolve_face(s.stencil_op_front, s.stencil_op);
+        st.stencil.back = resolve_face(s.stencil_op_back, s.stencil_op);
+        auto face_active = [](const gfx::StencilFace& f) {
+            return f.comp != 8 || f.pass != 0 || f.fail != 0 || f.zfail != 0;
+        };
+        st.stencil.enabled = face_active(st.stencil.front) || face_active(st.stencil.back);
+    }
     return st;
 }
 
@@ -398,11 +424,17 @@ struct PreparedPass {
 
 bool same_state(const gfx::PipelineState& a, const gfx::PipelineState& b) {
     const gfx::BlendState &x = a.blend, &y = b.blend;
+    const gfx::StencilState &sx = a.stencil, &sy = b.stencil;
+    auto same_face = [](const gfx::StencilFace& u, const gfx::StencilFace& v) {
+        return u.comp == v.comp && u.pass == v.pass && u.fail == v.fail && u.zfail == v.zfail;
+    };
     return x.src == y.src && x.dst == y.dst && x.src_alpha == y.src_alpha && x.dst_alpha == y.dst_alpha && x.op == y.op &&
            x.op_alpha == y.op_alpha && x.write_mask == y.write_mask && a.ztest == b.ztest && a.zwrite == b.zwrite &&
            a.cull == b.cull && a.front_ccw == b.front_ccw && a.depth_clip == b.depth_clip &&
            std::memcmp(&a.offset_factor, &b.offset_factor, 4) == 0 && std::memcmp(&a.offset_units, &b.offset_units, 4) == 0 &&
-           a.scissor == b.scissor;
+           a.scissor == b.scissor && sx.enabled == sy.enabled &&
+           (!sx.enabled || (sx.ref == sy.ref && sx.read_mask == sy.read_mask && sx.write_mask == sy.write_mask &&
+                            same_face(sx.front, sy.front) && same_face(sx.back, sy.back)));
 }
 
 // True when both send exactly the same to the device.
@@ -1301,8 +1333,25 @@ Matrix4 camera_projection(const Camera* c) {
         float s = c->orthographic_size;
         return Matrix4::ortho(-s * aspect, s * aspect, -s, s, c->near_clip, c->far_clip);
     }
-    return Matrix4::perspective(60.0f, aspect, c->near_clip, c->far_clip);
+    float fov = c->field_of_view > 0.0f ? c->field_of_view : 60.0f;
+    return Matrix4::perspective(fov, aspect, c->near_clip, c->far_clip);
 }
+
+Matrix4 transform_local_to_world(const Transform* t) {
+    if (!t) return Matrix4::identity();
+    // Build chain from root down so parent non-uniform scale & rotation compose identically to Unity.
+    const Transform* chain[64];
+    int n = 0;
+    for (const Transform* cur = t; cur && n < 64; cur = cur->parent) chain[n++] = cur;
+    Matrix4 m = Matrix4::identity();
+    for (int i = n - 1; i >= 0; i--) {
+        const Transform* c = chain[i];
+        m = m * Matrix4::trs(c->effective_local_position(), c->local_rotation, c->local_scale);
+    }
+    return m;
+}
+
+Matrix4 transform_world_to_local(const Transform* t) { return transform_local_to_world(t).inverse(); }
 
 namespace {
 
@@ -1524,6 +1573,7 @@ void render_camera_scene(Camera* cam) {
     if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
     else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
     draw_items(cam, items);
+    render_camera_scene_components(cam);
     items.clear();
     end_of_camera(cam);
     g_current = saved_cam;
@@ -1536,6 +1586,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     gfx::Device* dev = device();
     if (dev && !dev->pump_events()) player::state.quit_requested = true;
     make_rings(dev);
+    prepare_canvases();
     std::vector<Camera*> cams;
     cams.reserve(cameras.size());
     for (Camera* c : cameras)
@@ -1556,7 +1607,23 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         if (!c || c->is_destroyed() || !c->target_texture || c->target_texture->is_destroyed()) return nullptr;
         return dynamic_cast<RenderTexture*>(c->target_texture);
     };
-    for (Camera* cam : cams) {
+    // If a later screen camera has image effects (OnRenderImage) without clearing color, earlier
+    // screen cameras accumulate into a shared temporary target so the effect receives their output.
+    auto screen_needs_accum_after = [&](size_t start_idx) -> bool {
+        if (!hooks.image_effect_count) return false;
+        for (size_t j = start_idx; j < cams.size(); j++) {
+            Camera* c = cams[j];
+            if (!live_camera(c) || live_target(c) != nullptr) continue;
+            int eff = hooks.image_effect_count(c);
+            bool clears_color = (c->clear_flags == 1 || c->clear_flags == 2);
+            if (eff > 0 && !clears_color) return true;
+            if (clears_color) return false;
+        }
+        return false;
+    };
+    RenderTexture* screen_accum = nullptr;
+    for (size_t ci = 0; ci < cams.size(); ci++) {
+        Camera* cam = cams[ci];
         // Earlier cameras' callbacks (OnPreRender/OnPostRender/OnRenderImage) may have destroyed or disabled this camera.
         if (!live_camera(cam)) continue;
         g_current = cam;
@@ -1569,17 +1636,45 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         RenderTexture* target = live_target(cam);
         RenderTexture* scene = target;
         RenderTexture* src = nullptr;
-        if (effects > 0) {
+        bool own_src = false;
+        const bool clears_color = (cam->clear_flags == 1 || cam->clear_flags == 2);
+        if (!target) {
+            if (effects > 0) {
+                if (!clears_color && screen_accum && !screen_accum->is_destroyed()) {
+                    src = screen_accum;
+                    screen_accum = nullptr;
+                    own_src = true;
+                } else {
+                    if (screen_accum && !screen_accum->is_destroyed()) release_temporary(screen_accum);
+                    screen_accum = nullptr;
+                    int w, h;
+                    camera_target_size(cam, w, h);
+                    src = get_temporary(w, h, fmt::R8G8B8A8_UNorm, fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                    own_src = true;
+                }
+                scene = src;
+            } else if (screen_accum && !screen_accum->is_destroyed()) {
+                scene = screen_accum;
+            } else if (screen_needs_accum_after(ci + 1)) {
+                int w, h;
+                camera_target_size(cam, w, h);
+                screen_accum = get_temporary(w, h, fmt::R8G8B8A8_UNorm, fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                scene = screen_accum;
+            }
+        } else if (effects > 0) {
             int w, h;
             camera_target_size(cam, w, h);
             src = get_temporary(w, h, fmt::R8G8B8A8_UNorm, fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+            own_src = true;
+            if (!clears_color) blit(target, src, nullptr, -1);
             scene = src;
         }
         std::vector<Item> items = resolve_queue(cam);
         g_active = scene;
         bind_device_target(scene);
         Rect pr = camera_pixel_rect(cam);
-        if (src) pr = {0, 0, float(src->width), float(src->height)};
+        if (src || (!target && scene == screen_accum && screen_accum))
+            pr = {0, 0, float(scene->width), float(scene->height)};
         set_pixel_viewport(pr);
         g_gl.view = camera_world_to_camera(cam);
         g_gl.proj = camera_projection(cam);
@@ -1590,48 +1685,59 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
             else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
             draw_items(cam, items);
+            render_camera_scene_components(cam);
         }
         items.clear();  // the page copies its draws held go before the queue does
         end_of_camera(cam);
         if (hooks.render_object) hooks.render_object(cam);
         if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
-            if (src && !src->is_destroyed()) release_temporary(src);
+            if (own_src && src && !src->is_destroyed()) release_temporary(src);
             g_current = nullptr;
             continue;
         }
         if (hooks.post_render) hooks.post_render(cam);
         if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
-            if (src && !src->is_destroyed()) release_temporary(src);
+            if (own_src && src && !src->is_destroyed()) release_temporary(src);
             g_current = nullptr;
             continue;
         }
         if (effects > 0 && src && !src->is_destroyed()) {
             target = live_target(cam);
+            RenderTexture* final_out = target && !target->is_destroyed() ? target : nullptr;
+            if (!final_out && screen_needs_accum_after(ci + 1)) {
+                screen_accum = get_temporary(src->width, src->height, fmt::R8G8B8A8_UNorm, fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                final_out = screen_accum;
+            }
             RenderTexture* in = src;
             for (int i = 0; i < effects; i++) {
                 if (!in || in->is_destroyed()) break;
                 RenderTexture* out = i + 1 < effects
                                          ? get_temporary(in->width, in->height, in->color_format, fmt::None, 1, 1, 0, 2, 1)
-                                         : (target && !target->is_destroyed() ? target : nullptr);
+                                         : final_out;
                 g_active = in;
                 bind_device_target(in);
                 if (hooks.image_effect) hooks.image_effect(cam, i, in, out);
                 if (in != src && !in->is_destroyed()) release_temporary(in);
                 if (cam->is_destroyed() || !cam->game_object || cam->game_object->is_destroyed()) {
-                    if (out && out != target && !out->is_destroyed()) release_temporary(out);
+                    if (out && out != final_out && !out->is_destroyed()) release_temporary(out);
                     in = nullptr;
                     break;
                 }
-                target = live_target(cam);
                 in = (out && !out->is_destroyed()) ? out : nullptr;
             }
-            if (src && !src->is_destroyed()) release_temporary(src);
+            if (own_src && src && !src->is_destroyed()) release_temporary(src);
         }
         g_current = nullptr;
+    }
+    if (screen_accum && !screen_accum->is_destroyed()) {
+        blit(screen_accum, nullptr, nullptr, -1);
+        release_temporary(screen_accum);
+        screen_accum = nullptr;
     }
     if (saved_active && saved_active->is_destroyed()) saved_active = nullptr;
     g_active = saved_active;
     bind_device_target(g_active);
+    if (dev) render_overlay_canvases();
     cams.erase(std::remove_if(cams.begin(), cams.end(), [](Camera* c) { return !c || c->is_destroyed(); }), cams.end());
     probe_after_cameras(cams, hooks);
     if (dev) dev->present(player::present_interval());
@@ -2149,11 +2255,130 @@ void drop_destroyed_references() {
                          g_staged_quads.end());
     for (StagedQuad& sq : g_staged_quads)
         if (sq.q.texture && sq.q.texture->is_destroyed()) sq.q.texture = nullptr;
+    for (Object* o : objects_of_class_raw(ClassID::Canvas)) {
+        auto* c = static_cast<Canvas*>(o);
+        if (c->world_camera && c->world_camera->is_destroyed()) c->world_camera = nullptr;
+    }
 }
 
 namespace {
 const bool g_flush_hooked = (set_graveyard_flush_hook(&drop_destroyed_references), true);
 }  // namespace
+
+void set_render_matrices(const Matrix4& view, const Matrix4& proj, const Matrix4& world) {
+    g_gl.view = view;
+    g_gl.proj = proj;
+    g_gl.world = world;
+}
+
+void get_render_matrices(Matrix4& view, Matrix4& proj, Matrix4& world) {
+    view = g_gl.view;
+    proj = g_gl.proj;
+    world = g_gl.world;
+}
+
+// Material keywords plus a draw's extra keywords, in a scratch vector reused across draws (draw_pass consumes it
+// before the next draw: submission is synchronous and not re-entrant).
+const std::vector<std::string>* merge_keywords(const std::vector<std::string>& material_kws,
+                                               const std::vector<std::string>* extra) {
+    if (!extra || extra->empty()) return &material_kws;
+    static std::vector<std::string> merged;
+    merged.assign(material_kws.begin(), material_kws.end());
+    for (const std::string& kw : *extra)
+        if (std::find(merged.begin(), merged.end(), kw) == merged.end()) merged.push_back(kw);
+    return &merged;
+}
+
+bool submit_transient_draw(const TransientDraw& draw) {
+    gfx::Device* dev = device();
+    if (!dev || !draw.material || draw.material->is_destroyed() || !draw.material->shader ||
+        draw.material->shader->is_destroyed() || !draw.material->shader->data)
+        return false;
+    if (!draw.streams || draw.stream_count <= 0 || draw.index_count == 0) return false;
+    const ShaderData& sd = *draw.material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return false;
+
+    constexpr int kMaxStreams = 16;
+    const int n = std::min(draw.stream_count, kMaxStreams);
+    size_t vbytes = 0;
+    size_t offsets[kMaxStreams] = {};
+    uint32_t gpu_strides[kMaxStreams] = {};
+    for (int i = 0; i < n; i++) {
+        const TransientStream& ts = draw.streams[i];
+        if (!ts.data || ts.vertex_count == 0 || ts.stride == 0) return false;
+        gpu_strides[i] = (ts.stride + 3u) & ~3u;
+        offsets[i] = vbytes;
+        vbytes += (size_t(ts.vertex_count) * gpu_strides[i] + 15) & ~size_t(15);
+    }
+
+    static std::vector<uint8_t> vstage;
+    vstage.assign(vbytes, 0);
+    for (int i = 0; i < n; i++) {
+        const TransientStream& ts = draw.streams[i];
+        uint8_t* dst = vstage.data() + offsets[i];
+        if (gpu_strides[i] == ts.stride) {
+            std::memcpy(dst, ts.data, size_t(ts.vertex_count) * ts.stride);
+        } else {
+            const auto* src = static_cast<const uint8_t*>(ts.data);
+            for (uint32_t v = 0; v < ts.vertex_count; v++)
+                std::memcpy(dst + size_t(v) * gpu_strides[i], src + size_t(v) * ts.stride, ts.stride);
+        }
+    }
+    size_t voff = ring_write(gfx::BufferKind::Vertex, vstage.data(), vstage.size());
+    if (voff == SIZE_MAX) return false;
+
+    gfx::VertexAttrib attribs[kMaxStreams];
+    gfx::DrawCall call;
+    for (int i = 0; i < n; i++) {
+        attribs[i] = draw.streams[i].attrib;
+        attribs[i].stream = uint8_t(i);
+        call.streams[i] = {g_ring[0].buf.get(), gpu_strides[i], uint32_t(voff + offsets[i])};
+    }
+    call.attribs = attribs;
+    call.attrib_count = n;
+    call.stream_count = n;
+    call.topology = draw.topology;
+    call.index_count = draw.index_count;
+
+    if (draw.indices) {
+        size_t elem = draw.index32 ? 4 : 2;
+        size_t ioff = ring_write(gfx::BufferKind::Index, draw.indices, size_t(draw.index_count) * elem);
+        if (ioff == SIZE_MAX) return false;
+        call.index_buffer = g_ring[1].buf.get();
+        call.index32 = draw.index32;
+        call.first_index = uint32_t(ioff / elem);
+    }
+
+    const std::vector<std::string>* kws = merge_keywords(draw.material->keywords, draw.extra_keywords);
+    Props props{draw.override_props, &draw.material->props, &sd, nullptr};
+    DrawEnv env = make_env(draw.world);
+    for (const ShaderPass& pass : sub->passes) {
+        if (draw.camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+        draw_pass(sd, pass, props, *kws, env, call);
+    }
+    return true;
+}
+
+void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
+                      const PropertySheet* override_props, const std::vector<std::string>* extra_keywords) {
+    if (!device() || !mesh || mesh->is_destroyed() || !material || material->is_destroyed() || !material->shader ||
+        material->shader->is_destroyed() || !material->shader->data)
+        return;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return;
+    MeshCall mc;
+    if (!mesh_geometry(mesh, submesh, mc)) return;
+
+    const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
+    Props props{override_props, &material->props, &sd, nullptr};
+    DrawEnv env = make_env(world);
+    for (const ShaderPass& pass : sub->passes) {
+        if (!pass_drawn_by_camera(pass)) continue;
+        draw_pass(sd, pass, props, *kws, env, mc.call);
+    }
+}
 
 void forget_texture_in_renderer(Texture* t) {
     if (!t) return;

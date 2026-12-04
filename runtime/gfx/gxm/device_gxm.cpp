@@ -236,6 +236,7 @@ bool texture_format(Format f, SceGxmTextureFormat& out) {
         case Format::RGBA8: case Format::RGBA8_SRGB: out = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR; return true;
         case Format::BGRA8: case Format::BGRA8_SRGB: out = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ARGB; return true;
         case Format::R8: out = SCE_GXM_TEXTURE_FORMAT_U8_111R; return true;
+        case Format::A8: out = SCE_GXM_TEXTURE_FORMAT_U8_R000; return true;
         case Format::RG8: out = SCE_GXM_TEXTURE_FORMAT_U8U8_00GR; return true;
         case Format::R16F: out = SCE_GXM_TEXTURE_FORMAT_F16_111R; return true;
         case Format::RG16F: out = SCE_GXM_TEXTURE_FORMAT_F16F16_00GR; return true;

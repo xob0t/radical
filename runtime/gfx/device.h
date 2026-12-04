@@ -32,6 +32,7 @@ enum class Format : uint8_t {
     BGRA8,
     BGRA8_SRGB,
     R8,
+    A8,          // single-channel alpha, sampled as (0, 0, 0, a)
     RG8,
     R16F,
     RG16F,
@@ -187,6 +188,23 @@ struct BlendState {
     bool enabled() const { return !(src == 1 && dst == 0 && src_alpha == 1 && dst_alpha == 0 && op == 0 && op_alpha == 0); }
 };
 
+struct StencilFace {
+    // CompareFunction: 8 Always; StencilOp: 0 Keep, 1 Zero, 2 Replace, 3 IncrSat, 4 DecrSat, 5 Invert, 6 IncrWrap, 7 DecrWrap.
+    uint8_t comp = 8;
+    uint8_t pass = 0;
+    uint8_t fail = 0;
+    uint8_t zfail = 0;
+};
+
+struct StencilState {
+    bool enabled = false;
+    uint8_t ref = 0;
+    uint8_t read_mask = 255;
+    uint8_t write_mask = 255;
+    StencilFace front;
+    StencilFace back;
+};
+
 struct PipelineState {
     BlendState blend;
     // CompareFunction: 0 Disabled, 1 Never, 2 Less, 3 Equal, 4 LessEqual, 5 Greater, 6 NotEqual,
@@ -198,6 +216,7 @@ struct PipelineState {
     bool depth_clip = true;
     float offset_factor = 0, offset_units = 0;
     bool scissor = false;
+    StencilState stencil;
 };
 
 struct Viewport {

@@ -111,9 +111,16 @@ struct StateValue {
     int32_t prop = -1;
 };
 
+struct StencilOpState {
+    StateValue comp{0}, pass{0}, fail{0}, zfail{0};
+};
+
 struct PassState {
     StateValue src{1}, dst{0}, src_alpha{1}, dst_alpha{0}, op{0}, op_alpha{0}, col_mask{15};
     StateValue ztest{4}, zwrite{1}, cull{2}, zclip{1}, offset_factor{0}, offset_units{0};
+    bool has_stencil = false;
+    StateValue stencil_ref{0}, stencil_read_mask{255}, stencil_write_mask{255};
+    StencilOpState stencil_op, stencil_op_front, stencil_op_back;
 };
 
 struct ShaderPass {

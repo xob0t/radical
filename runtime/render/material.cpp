@@ -24,7 +24,12 @@ Shader::~Shader() {
     if (!retired_) detach_shader(this);
 }
 
-Material::~Material() { begin_destroy(); }
+void Material::on_retire() { forget_material(this); }
+
+Material::~Material() {
+    begin_destroy();
+    if (!retired_) forget_material(this);
+}
 
 void Material::apply_shader_defaults() {
     if (!shader || !shader->data) return;

@@ -38,6 +38,7 @@ DXGI_FORMAT dxgi_format(Format f) {
         case Format::BGRA8: return DXGI_FORMAT_B8G8R8A8_UNORM;
         case Format::BGRA8_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
         case Format::R8: return DXGI_FORMAT_R8_UNORM;
+        case Format::A8: return DXGI_FORMAT_A8_UNORM;
         case Format::RG8: return DXGI_FORMAT_R8G8_UNORM;
         case Format::R16F: return DXGI_FORMAT_R16_FLOAT;
         case Format::RG16F: return DXGI_FORMAT_R16G16_FLOAT;
@@ -153,6 +154,19 @@ D3D11_COMPARISON_FUNC compare_func(uint8_t f) {
         case 7: return D3D11_COMPARISON_GREATER_EQUAL;
     }
     return D3D11_COMPARISON_ALWAYS;
+}
+
+D3D11_STENCIL_OP stencil_op(uint8_t op) {
+    switch (op) {
+        case 1: return D3D11_STENCIL_OP_ZERO;
+        case 2: return D3D11_STENCIL_OP_REPLACE;
+        case 3: return D3D11_STENCIL_OP_INCR_SAT;
+        case 4: return D3D11_STENCIL_OP_DECR_SAT;
+        case 5: return D3D11_STENCIL_OP_INVERT;
+        case 6: return D3D11_STENCIL_OP_INCR;
+        case 7: return D3D11_STENCIL_OP_DECR;
+    }
+    return D3D11_STENCIL_OP_KEEP;
 }
 
 D3D11_TEXTURE_ADDRESS_MODE address(Wrap w) {
@@ -324,7 +338,7 @@ private:
 
     std::unordered_map<uint64_t, ID3D11BlendState*> blend_states_;
     std::unordered_map<uint64_t, ID3D11RasterizerState*> raster_states_;
-    std::unordered_map<uint32_t, ID3D11DepthStencilState*> depth_states_;
+    std::unordered_map<uint64_t, ID3D11DepthStencilState*> depth_states_;
     std::map<std::pair<const void*, std::string>, ID3D11InputLayout*> layouts_;
     std::map<uint32_t, ID3D11SamplerState*> samplers_;
     struct CB {
@@ -515,9 +529,10 @@ std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, co
         td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
     } else {
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        // Mipped colour textures can render, so GenerateMips works on them.
-        if (desc.render_target || (!block && td.MipLevels > 1)) td.BindFlags |= D3D11_BIND_RENDER_TARGET;
-        if (!block && td.MipLevels > 1) td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        // Mipped colour textures can render, so GenerateMips works on them (A8_UNORM is SRV-only on some adapters).
+        const bool can_rt = !block && desc.format != Format::A8;
+        if (desc.render_target || (can_rt && td.MipLevels > 1)) td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+        if (can_rt && td.MipLevels > 1) td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
     }
     HRESULT hr = dev_->CreateTexture2D(&td, nullptr, &t->tex);
     while (hr == E_OUTOFMEMORY && reclaim_memory(texture_memory_for(desc))) hr = dev_->CreateTexture2D(&td, nullptr, &t->tex);
@@ -805,6 +820,9 @@ void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t 
 
 void D3D11Device::set_texture(Stage stage, int slot, Texture* t) {
     if (slot < 0 || slot >= 16) return;
+    // Commit any pending render-target switch before binding an SRV so a previous target
+    // is unbound from OM before being bound for sampling (otherwise D3D11 nulls the SRV).
+    if (targets_dirty_) bind_targets();
     ID3D11ShaderResourceView* srv = t ? static_cast<D3DTexture*>(t)->srv : nullptr;
     if (stage == Stage::Vertex) ctx_->VSSetShaderResources(UINT(slot), 1, &srv);
     else ctx_->PSSetShaderResources(UINT(slot), 1, &srv);
@@ -882,14 +900,33 @@ ID3D11RasterizerState* D3D11Device::raster_state(const PipelineState& st) {
 }
 
 ID3D11DepthStencilState* D3D11Device::depth_state(const PipelineState& st) {
-    uint32_t key = uint32_t(st.ztest) | uint32_t(st.zwrite) << 8;
+    uint64_t key = uint64_t(st.ztest) | (uint64_t(st.zwrite) << 8) | (uint64_t(st.stencil.enabled) << 9);
+    if (st.stencil.enabled) {
+        key |= (uint64_t(st.stencil.read_mask) << 10) | (uint64_t(st.stencil.write_mask) << 18);
+        key |= (uint64_t(st.stencil.front.comp & 15) << 26) | (uint64_t(st.stencil.front.pass & 7) << 30) |
+               (uint64_t(st.stencil.front.fail & 7) << 33) | (uint64_t(st.stencil.front.zfail & 7) << 36);
+        key |= (uint64_t(st.stencil.back.comp & 15) << 39) | (uint64_t(st.stencil.back.pass & 7) << 43) |
+               (uint64_t(st.stencil.back.fail & 7) << 46) | (uint64_t(st.stencil.back.zfail & 7) << 49);
+    }
     ID3D11DepthStencilState*& s = depth_states_[key];
     if (!s) {
         D3D11_DEPTH_STENCIL_DESC dd = {};
         dd.DepthEnable = st.ztest != 0 && !(st.ztest == 8 && !st.zwrite);
         dd.DepthWriteMask = st.zwrite ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
         dd.DepthFunc = compare_func(st.ztest);
-        dd.StencilEnable = FALSE;
+        dd.StencilEnable = st.stencil.enabled ? TRUE : FALSE;
+        if (st.stencil.enabled) {
+            dd.StencilReadMask = st.stencil.read_mask;
+            dd.StencilWriteMask = st.stencil.write_mask;
+            dd.FrontFace.StencilFunc = compare_func(st.stencil.front.comp);
+            dd.FrontFace.StencilPassOp = stencil_op(st.stencil.front.pass);
+            dd.FrontFace.StencilFailOp = stencil_op(st.stencil.front.fail);
+            dd.FrontFace.StencilDepthFailOp = stencil_op(st.stencil.front.zfail);
+            dd.BackFace.StencilFunc = compare_func(st.stencil.back.comp);
+            dd.BackFace.StencilPassOp = stencil_op(st.stencil.back.pass);
+            dd.BackFace.StencilFailOp = stencil_op(st.stencil.back.fail);
+            dd.BackFace.StencilDepthFailOp = stencil_op(st.stencil.back.zfail);
+        }
         dev_->CreateDepthStencilState(&dd, &s);
     }
     return s;
@@ -967,7 +1004,7 @@ void D3D11Device::draw(const DrawCall& c) {
     ctx_->PSSetShader(ps ? ps->ps : nullptr, nullptr, 0);
     const float factor[4] = {0, 0, 0, 0};
     ctx_->OMSetBlendState(blend_state(c.state.blend), factor, 0xffffffffu);
-    ctx_->OMSetDepthStencilState(depth_state(c.state), 0);
+    ctx_->OMSetDepthStencilState(depth_state(c.state), c.state.stencil.enabled ? c.state.stencil.ref : 0u);
     ctx_->RSSetState(raster_state(c.state));
     if (c.index_buffer) {
         ctx_->IASetIndexBuffer(static_cast<D3DBuffer*>(c.index_buffer)->buf,

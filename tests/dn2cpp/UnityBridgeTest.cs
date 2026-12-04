@@ -8,6 +8,38 @@ using System.Runtime.Serialization.Formatters.Binary;
 using System.Text;
 using System.Globalization;
 
+namespace RadicalBridgeTest
+{
+    // Shaped like I2.Loc.TermData: primitive arrays and lists between strings. The primitives have no
+    // class descriptors of their own, so the bridge has to give these arrays the built-in primitive
+    // classes as elements, or managed_fields skips them and misreads every field after them. It is
+    // the first type in this file, so the bridge meets "System.Byte[]" & co. before any plain
+    // System.Byte (an enum base, a method parameter) has registered the primitive under its name.
+    [Serializable]
+    public class PrimitiveArrays
+    {
+        public string term;
+        public System.DayOfWeek day;
+        public System.IO.SearchOption searchOption;
+        public byte[] flags;
+        public int[] ints;
+        public float[] floats;
+        public bool[] bools;
+        public List<int> intList;
+        public List<float> floatList;
+        public sbyte[] sbytes;
+        public char[] chars;
+        public short[] shorts;
+        public ushort[] ushorts;
+        public uint[] uints;
+        public long[] longs;
+        public ulong[] ulongs;
+        public double[] doubles;
+        public List<ushort> ushortList;
+        public string[] touch;
+    }
+}
+
 namespace UnityEngine
 {
     [AttributeUsage(AttributeTargets.Field)]
@@ -299,6 +331,7 @@ namespace RadicalBridgeTest
         public SerializedStats stats;
         public List<int> scores;
         public DerivedSerializedData derivedData;
+        public PrimitiveArrays primitiveArrays;
 
         // TextInfo.ToTitleCase's word walk, and DefaultThreadCurrentCulture as a nullable
         // default that never overrides an explicitly assigned CurrentCulture.

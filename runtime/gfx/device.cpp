@@ -9,7 +9,7 @@ Counters& counters() {
 
 size_t format_bytes(Format f) {
     switch (f) {
-        case Format::R8: return 1;
+        case Format::R8: case Format::A8: return 1;
         case Format::RG8: case Format::R16F: case Format::D16: case Format::RGBA4: return 2;
         case Format::RGBA8: case Format::RGBA8_SRGB: case Format::BGRA8: case Format::BGRA8_SRGB:
         case Format::RG16F: case Format::R32F: case Format::D24S8: case Format::D32F: return 4;

@@ -83,3 +83,21 @@ RADICAL_ICALL("UnityEngine.Cursor::get_lockState()", int32_t, cursor_get_lock_st
 RADICAL_ICALL("UnityEngine.Cursor::set_lockState(UnityEngine.CursorLockMode)", void, cursor_set_lock_state, (int32_t mode)) {
     screen::set_cursor_lock_state(mode);
 }
+
+// --- Display -----------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Display::GetRenderingExtImpl(System.IntPtr,System.Int32&,System.Int32&)", void,
+              display_get_rendering_ext, (intptr_t native_display, int32_t* w, int32_t* h)) {
+    if (w) *w = state.screen_width;
+    if (h) *h = state.screen_height;
+}
+
+RADICAL_ICALL("UnityEngine.Display::GetSystemExtImpl(System.IntPtr,System.Int32&,System.Int32&)", void,
+              display_get_system_ext, (intptr_t native_display, int32_t* w, int32_t* h)) {
+    if (w) *w = state.screen_width;
+    if (h) *h = state.screen_height;
+}
+
+RADICAL_ICALL("UnityEngineInternal.DisplayInternal::PrimaryDisplayIndex()", int32_t, display_primary_index, ()) {
+    return 0;
+}

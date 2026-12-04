@@ -116,10 +116,131 @@ RADICAL_ICALL("UnityEngine.Camera::get_clearFlags_Injected(System.IntPtr)", int3
     return c ? c->clear_flags : 0;
 }
 
+RADICAL_ICALL("UnityEngine.Camera::set_clearFlags_Injected(System.IntPtr,UnityEngine.CameraClearFlags)", void,
+              camera_set_clear_flags, (intptr_t self, int32_t v)) {
+    if (Camera* c = object_cast<Camera>(self)) c->clear_flags = v;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_backgroundColor_Injected(System.IntPtr,UnityEngine.Color&)", void,
+              camera_get_bg_color, (intptr_t self, Color* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    if (ret) *ret = c ? c->background : Color{0, 0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_backgroundColor_Injected(System.IntPtr,UnityEngine.Color&)", void,
+              camera_set_bg_color, (intptr_t self, const Color* v)) {
+    if (Camera* c = object_cast<Camera>(self); c && v) c->background = *v;
+}
+
 RADICAL_ICALL("UnityEngine.Camera::get_cullingMask_Injected(System.IntPtr)", int32_t, camera_get_culling_mask,
               (intptr_t self)) {
     Camera* c = object_cast<Camera>(self);
     return c ? int32_t(c->culling_mask) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_cullingMask_Injected(System.IntPtr,System.Int32)", void, camera_set_culling_mask,
+              (intptr_t self, int32_t v)) {
+    if (Camera* c = object_cast<Camera>(self)) c->culling_mask = uint32_t(v);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_orthographic_Injected(System.IntPtr)", bool, camera_get_orthographic, (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c && c->orthographic;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_orthographic_Injected(System.IntPtr,System.Boolean)", void, camera_set_orthographic,
+              (intptr_t self, bool v)) {
+    if (Camera* c = object_cast<Camera>(self)) c->orthographic = v;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_fieldOfView_Injected(System.IntPtr)", float, camera_get_fov, (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? c->field_of_view : 60.0f;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_fieldOfView_Injected(System.IntPtr,System.Single)", void, camera_set_fov,
+              (intptr_t self, float v)) {
+    if (Camera* c = object_cast<Camera>(self)) c->field_of_view = v;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_aspect_Injected(System.IntPtr)", float, camera_get_aspect, (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    Rect pr = c ? render::camera_pixel_rect(c) : Rect{0, 0, 1, 1};
+    return pr.height > 0 ? pr.width / pr.height : 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_usePhysicalProperties_Injected(System.IntPtr)", bool, camera_get_physical, (intptr_t self)) {
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_lensShift_Injected(System.IntPtr,UnityEngine.Vector2&)", void, camera_get_lens_shift,
+              (intptr_t self, Vector2* ret)) {
+    if (ret) *ret = {0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_sensorSize_Injected(System.IntPtr,UnityEngine.Vector2&)", void, camera_get_sensor_size,
+              (intptr_t self, Vector2* ret)) {
+    if (ret) *ret = {36, 24};
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_gateFit_Injected(System.IntPtr)", int32_t, camera_get_gate_fit, (intptr_t self)) {
+    return 2;  // Horizontal
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_focusDistance_Injected(System.IntPtr)", float, camera_get_focus_distance, (intptr_t self)) {
+    return 10.0f;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_cameraToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
+              camera_get_c2w, (intptr_t self, Matrix4* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    if (ret) *ret = c ? render::camera_world_to_camera(c).inverse() : Matrix4::identity();
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_worldToCameraMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
+              camera_get_w2c, (intptr_t self, Matrix4* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    if (ret) *ret = c ? render::camera_world_to_camera(c) : Matrix4::identity();
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_projectionMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
+              camera_get_proj, (intptr_t self, Matrix4* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    if (ret) *ret = c ? render::camera_projection(c) : Matrix4::identity();
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_scaledPixelWidth_Injected(System.IntPtr)", int32_t, camera_get_scaled_pw, (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? int32_t(std::lround(render::camera_pixel_rect(c).width)) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_scaledPixelHeight_Injected(System.IntPtr)", int32_t, camera_get_scaled_ph, (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? int32_t(std::lround(render::camera_pixel_rect(c).height)) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_activeTexture_Injected(System.IntPtr)", intptr_t, camera_get_active_tex, (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return managed::return_object(c ? c->target_texture : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_allowHDR_Injected(System.IntPtr)", bool, camera_get_allow_hdr, (intptr_t self)) {
+    return false;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ScreenPointToRay_Injected(System.IntPtr,UnityEngine.Vector2&,MonoOrStereoscopicEye,UnityEngine.Ray&)",
+              void, camera_screen_point_to_ray_6000_3, (intptr_t self, const Vector2* pos, int32_t eye, Ray* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    if (!c) {
+        *ret = {{pos->x, pos->y, 0}, {0, 0, 1}};
+        return;
+    }
+    Vector3 a = screen_to_world(c, {pos->x, pos->y, c->near_clip});
+    Vector3 b = screen_to_world(c, {pos->x, pos->y, c->near_clip + 1});
+    Vector3 d{b.x - a.x, b.y - a.y, b.z - a.z};
+    float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    if (len > 0) d = {d.x / len, d.y / len, d.z / len};
+    *ret = {a, d};
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_rect_Injected(System.IntPtr,UnityEngine.Rect&)", void, camera_get_rect,

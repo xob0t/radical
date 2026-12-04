@@ -50,5 +50,9 @@ private:
 };
 
 PropertySheet& global_properties();
+const std::vector<std::string>& global_keywords();
+void enable_global_keyword(const std::string& kw);
+void disable_global_keyword(const std::string& kw);
+bool is_global_keyword_enabled(const std::string& kw);
 
 }  // namespace radical::render

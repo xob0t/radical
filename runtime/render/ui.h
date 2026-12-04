@@ -1,0 +1,153 @@
+// uGUI native objects and rendering: Canvas, CanvasGroup, CanvasRenderer.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "core/object.h"
+#include "render/matrix.h"
+#include "render/objects.h"
+
+namespace radical::render {
+
+class Canvas final : public Behaviour {
+public:
+    Canvas() : Behaviour(ClassID::Canvas, DeferRegister{}) { register_object(); }
+    ~Canvas() override;
+    void on_retire() override;
+
+    int32_t render_mode = 0;  // 0 ScreenSpaceOverlay, 1 ScreenSpaceCamera, 2 WorldSpace
+    Camera* world_camera = nullptr;
+    float plane_distance = 100.0f;
+    bool pixel_perfect = false;
+    bool receives_events = true;
+    bool override_sorting = false;
+    bool override_pixel_perfect = false;
+    float normalized_sorting_grid_size = 0.0f;
+    bool vertex_color_always_gamma_space = false;
+    int32_t additional_shader_channels = 0;
+    int32_t update_rect_transform_for_standalone = 0;
+    int32_t sorting_layer_id = 0;
+    int32_t sorting_order = 0;
+    int32_t target_display = 0;
+    float scale_factor = 1.0f;
+    float reference_pixels_per_unit = 100.0f;
+    int32_t render_order = 0;
+
+    // Tracks last driven RectTransform dimensions so changes trigger OnRectTransformDimensionsChange.
+    float last_driven_w = -1.0f;
+    float last_driven_h = -1.0f;
+
+    Camera* live_world_camera() const;
+    Canvas* root_canvas() const;
+    bool is_root_canvas() const { return root_canvas() == this; }
+    Rect pixel_rect() const;
+    Vector2 rendering_display_size() const;
+    int32_t effective_sorting_layer_id() const;
+    int32_t effective_sorting_order() const;
+    void update_rect_transform(bool notify_dimensions_change = true);
+};
+
+class CanvasGroup final : public Behaviour {
+public:
+    CanvasGroup() : Behaviour(ClassID::CanvasGroup, DeferRegister{}) { register_object(); }
+    ~CanvasGroup() override { begin_destroy(); }
+
+    float alpha = 1.0f;
+    bool interactable = true;
+    bool blocks_raycasts = true;
+    bool ignore_parent_groups = false;
+};
+
+// Snapshot of a Mesh copied at CanvasRenderer.SetMesh time (UnityEngine.UI.Graphic reuses one
+// shared static worker Mesh across every Image/Text, so CanvasRenderer must own a copy).
+struct CanvasMesh {
+    struct Channel {
+        int ch = 0;
+        gfx::AttribFormat format = gfx::AttribFormat::Float32;
+        uint8_t dim = 0;
+        std::vector<uint8_t> data;
+    };
+    struct SubMesh {
+        int topology = 0;
+        bool index32 = false;
+        int32_t base_vertex = 0;
+        uint32_t index_count = 0;
+        std::vector<uint8_t> data;
+    };
+    int32_t vertex_count = 0;
+    std::vector<Channel> channels;
+    std::vector<SubMesh> submeshes;
+
+    void clear() {
+        vertex_count = 0;
+        channels.clear();
+        submeshes.clear();
+    }
+    bool empty() const { return vertex_count <= 0 || submeshes.empty(); }
+    const Channel* find_channel(int ch) const {
+        for (const Channel& c : channels)
+            if (c.ch == ch) return &c;
+        return nullptr;
+    }
+};
+
+class CanvasRenderer final : public Component {
+public:
+    CanvasRenderer() : Component(ClassID::CanvasRenderer, DeferRegister{}) { register_object(); }
+    ~CanvasRenderer() override;
+    void on_retire() override;
+
+    bool cull_transparent_mesh = true;
+    bool cull = false;
+    bool has_pop_instruction = false;
+    bool has_rect_clipping = false;
+    bool has_moved = false;
+    Color color{1, 1, 1, 1};
+    Rect clip_rect{0, 0, 0, 0};
+    Vector2 clipping_softness{0, 0};
+    int32_t absolute_depth = -1;
+    int32_t relative_depth = -1;
+
+    Mesh* source_mesh = nullptr;  // last Mesh passed to SetMesh (for GetMesh)
+    CanvasMesh mesh_data;
+    std::vector<Material*> materials;
+    std::vector<Material*> pop_materials;
+    Texture* texture = nullptr;
+    Texture* alpha_texture = nullptr;
+    struct SecondaryTexture {
+        std::string name;
+        Texture* texture = nullptr;
+    };
+    std::vector<SecondaryTexture> secondary_textures;
+
+    void set_mesh(Mesh* m);
+    void clear();
+    float inherited_alpha() const;
+};
+
+// Default UI materials (cached, backed by UI/Default and UI/DefaultETC1).
+Material* default_canvas_material();
+Material* default_canvas_etc1_material();
+Material* default_canvas_text_material();
+
+// Per-frame canvas lifecycle & rendering (called by render_frame in renderer.cpp).
+// Returns immediately when no live Canvas exists.
+void prepare_canvases();
+// Draws a single Canvas subtree (used by camera scene sorting for ScreenSpaceCamera/WorldSpace
+// canvases, and by render_overlay_canvases for ScreenSpaceOverlay canvases).
+void draw_canvas_tree(Canvas* canvas, bool is_overlay, uint32_t camera_culling_mask);
+// Collects active ScreenSpaceCamera / WorldSpace canvases (including overrideSorting sub-canvases)
+// that should draw in `cam`.
+std::vector<Canvas*> canvases_for_camera(Camera* cam);
+// Renders all active ScreenSpaceOverlay canvases onto the back buffer after cameras finish.
+void render_overlay_canvases();
+
+// Reference cleanup hooks called when a Texture, Material, Mesh, or Camera is retired.
+void forget_texture_in_ui(const Texture* t);
+void forget_material_in_ui(const Material* m);
+void forget_mesh_in_ui(const Mesh* m);
+void forget_camera_in_ui(const Camera* c);
+
+}  // namespace radical::render
