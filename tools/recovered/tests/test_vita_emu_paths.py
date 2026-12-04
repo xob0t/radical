@@ -1,5 +1,6 @@
 """vita_emu.sh refuses data and schemas folders outside ux0:radical-data before it reaches green: radical-game.txt's
-data, and RADICAL_DATA and RADICAL_SCHEMAS given with --env (which win over it in the guest). Only refusals are run:
+data, RADICAL_DATA and RADICAL_SCHEMAS given with --env (which win over it in the guest), and a --stage-request that
+isn't a file there, lacks its --stage-lock, or comes with RADICAL_DATA. Only refusals are run:
 a path that passes would go on to ssh, so none is given here. ssh is also put out of reach: PATH starts with a folder
 whose ssh fails the test.
 
@@ -58,10 +59,11 @@ class VitaEmuPaths(unittest.TestCase):
             z.writestr("radical-game.txt", f"title_id RADI00001\ndata {data}\n")
         return p
 
-    def run_emu(self, data, *envs):
+    def run_emu(self, data, *envs, _extra=()):
         args = [str(TOOLS / "vita_emu.sh"), "--inner", "--vpk", str(self.vpk(data)), "--out", str(WORK / "out")]
         for e in envs:
             args += ["--env", e]
+        args += list(_extra)
         bin_dir = self.fake_bin.as_posix()
         if os.name == "nt":  # Git Bash's form of the folder
             drive, rest = bin_dir.split(":", 1)
@@ -90,6 +92,23 @@ class VitaEmuPaths(unittest.TestCase):
                          "RADICAL_SCHEMAS=ux0:radical-data/../typetrees")
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("--env RADICAL_SCHEMAS", r.stderr)
+
+    def test_stage_request_checks(self):
+        cases = [
+            (("--stage-request", "ux0:radical-data/game/stage.request"), "go together"),
+            (("--stage-lock", "stage-game"), "go together"),
+            (("--stage-request", "ux0:radical-data/../stage.request", "--stage-lock", "stage-game"),
+             "is not a file inside ux0:radical-data"),
+            (("--stage-request", "ux0:radical-data/game/", "--stage-lock", "stage-game"),
+             "is not a file inside ux0:radical-data"),
+            (("--stage-request", "ux0:radical-data/game/stage.request", "--stage-lock", "../x"), "--stage-lock takes"),
+            (("--stage-request", "ux0:radical-data/game/stage.request", "--stage-lock", "stage-game",
+              "--env", "RADICAL_DATA=ux0:radical-data/game/Data.v-1"), "give no --env RADICAL_DATA"),
+        ]
+        for extra, message in cases:
+            r = self.run_emu("ux0:radical-data/game/Data", _extra=extra)
+            self.assertEqual(r.returncode, 2, (extra, r.stderr))
+            self.assertIn(message, r.stderr, extra)
 
 
 if __name__ == "__main__":
