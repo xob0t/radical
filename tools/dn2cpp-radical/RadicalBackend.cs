@@ -223,7 +223,7 @@ internal sealed class RadicalBackend : IEmitBackend
     private bool IsClassPreserved(ClassInfo cls)
     {
         if (_preserveRules.Count == 0) return false;
-        string clsName = cls.FullName.Replace('+', '/');
+        string clsName = Il2CppNameOf(cls);
         string asmName = cls.Module.AssemblyName ?? "";
         foreach (var r in _preserveRules)
         {
@@ -238,7 +238,7 @@ internal sealed class RadicalBackend : IEmitBackend
     private bool IsMethodPreserved(ClassInfo cls, MethodInfo m)
     {
         if (_preserveRules.Count == 0) return false;
-        string clsName = cls.FullName.Replace('+', '/');
+        string clsName = Il2CppNameOf(cls);
         string asmName = cls.Module.AssemblyName ?? "";
         string? fullSig = null;
         foreach (var r in _preserveRules)
@@ -536,8 +536,10 @@ internal sealed class RadicalBackend : IEmitBackend
                 if (ShouldSkipMethodBody(cls, m)) continue;
 
                 bool isParamlessCtor = m.Name == ".ctor" && m.Signature.ParameterTypes.Length == 0;
+                // What the player calls in UnitySynchronizationContext: its installation at start-up, and the
+                // posted tasks every frame (Update.ScriptRunDelayedTasks, runtime/player/player_loop.h).
                 bool isEngineInit = cls.FullName == "UnityEngine.UnitySynchronizationContext"
-                    && m.Name == "InitializeSynchronizationContext";
+                    && (m.Name == "InitializeSynchronizationContext" || m.Name == "ExecuteTasks");
                 bool keep = isRootModule
                     || isEngineInit
                     || (isMonoBehaviour && (s_unityMessages.Contains(m.Name) || _preserveGlobalMessages.Contains(m.Name) || isParamlessCtor))
@@ -646,6 +648,21 @@ internal sealed class RadicalBackend : IEmitBackend
         return "nullptr";
     }
 
+    /// <summary>The IL2CPP name managed::class_full_name builds by walking declaring types: Ns.Outer/Inner.
+    /// dn2cpp keeps a nested type's FullName bare (simple name, no namespace), so the enclosing chain comes
+    /// from the TypeDef rows. Icall names and every class/type-desc name use this spelling.</summary>
+    internal static string Il2CppNameOf(ClassInfo cls)
+    {
+        string name = cls.FullName.Replace('+', '/');
+        // A closed generic's FullName already folds its enclosing chain and type arguments in
+        // (Outer_Inner_Int32): prefixing the declaring type would double it.
+        if (cls.Handle.IsNil || IsClosedGenericClass(cls)) return name;
+        var reader = cls.Module.Reader;
+        var decl = reader.GetTypeDefinition(cls.Handle).GetDeclaringType();
+        if (decl.IsNil) return name;
+        return ClrDefNameOf(reader, decl).Replace('+', '/') + "/" + name;
+    }
+
     private static string ClrDefNameOf(MetadataReader reader, TypeDefinitionHandle handle)
     {
         var td = reader.GetTypeDefinition(handle);
@@ -716,7 +733,7 @@ internal sealed class RadicalBackend : IEmitBackend
         if (t.Kind == TypeKind.Pointer && t.Element is not null) return FullNameOf(t.Element) + "*";
         if (t.Kind == TypeKind.SZArray && t.Element is not null) return FullNameOf(t.Element) + "[]";
         if (t.Kind == TypeKind.MDArray && t.Element is not null) return FullNameOf(t.Element) + "[" + new string(',', Math.Max(0, t.Rank - 1)) + "]";
-        if (t.Kind == TypeKind.Class && t.Class is not null) return t.Class.FullName.Replace('+', '/');
+        if (t.Kind == TypeKind.Class && t.Class is not null) return Il2CppNameOf(t.Class);
         if (t.Kind == TypeKind.External && t.ExternalName is not null) return t.ExternalName.Replace('+', '/');
         if (t.Kind == TypeKind.Primitive)
         {
@@ -843,6 +860,9 @@ internal sealed class RadicalBackend : IEmitBackend
         var byAssembly = new Dictionary<string, List<ClassInfo>>(StringComparer.Ordinal);
         var tiByClass = new Dictionary<ClassInfo, string>();
         var tiByFullName = new Dictionary<string, string>(StringComparer.Ordinal);
+        // A nested type's FullName is bare (empty namespace, simple name), so its declaring type comes from the
+        // metadata row: (module reader, TypeDef) -> the declaring class's TypeInfo, for non-generic and open definitions.
+        var tiByDef = new Dictionary<(MetadataReader, TypeDefinitionHandle), string>();
         int stubTiId = 0;
         var coreIncludeMethods = new HashSet<ClassInfo>();
         var allClasses = emitter.Classes.ToList();
@@ -893,12 +913,44 @@ internal sealed class RadicalBackend : IEmitBackend
                 }
                 if (!keep) continue;
                 string stubName = $"_rad_stub_ti_{stubTiId++}";
-                sb.AppendLine($"static const Dn2CppTypeInfo {stubName} = {{ {RadicalCallIntrinsics.EscapeCppString(cls.FullName.Replace('+', '/'))} }};");
+                sb.AppendLine($"static const Dn2CppTypeInfo {stubName} = {{ {RadicalCallIntrinsics.EscapeCppString(Il2CppNameOf(cls))} }};");
                 tiExpr = "&" + stubName;
             }
 
+            AddClass(cls, asmName, tiExpr);
+        }
+
+        // The runtime names a nested class by walking declaring_ti (Ns.Outer/Inner): icall names, the
+        // full_name lookups and RuntimeInitializeOnLoads.json's Outer/Inner all depend on it. So every
+        // enclosing type of a kept nested class stays in the table, as a stub (no methods) when the
+        // filter above dropped it. A generic enclosing type has no single row and ends the walk.
+        foreach (var cls in tiByClass.Keys.ToList())
+        {
+            if (cls.Handle.IsNil) continue;
+            var reader = cls.Module.Reader;
+            for (var decl = reader.GetTypeDefinition(cls.Handle).GetDeclaringType(); !decl.IsNil;
+                 decl = reader.GetTypeDefinition(decl).GetDeclaringType())
+            {
+                if (tiByDef.ContainsKey((reader, decl))) continue;
+                if (!cls.Module.ClassMap.TryGetValue(decl, out var outer) || IsOpenGenericClass(outer)) break;
+                string tiExpr = "nullptr";
+                try { tiExpr = emitter.TypeInfoRef(outer, "radical class table"); }
+                catch { tiExpr = "nullptr"; }
+                if (tiExpr == "nullptr")
+                {
+                    string stubName = $"_rad_stub_ti_{stubTiId++}";
+                    sb.AppendLine($"static const Dn2CppTypeInfo {stubName} = {{ {RadicalCallIntrinsics.EscapeCppString(Il2CppNameOf(outer))} }};");
+                    tiExpr = "&" + stubName;
+                }
+                AddClass(outer, outer.Module.AssemblyName ?? "unknown", tiExpr);
+            }
+        }
+
+        void AddClass(ClassInfo cls, string asmName, string tiExpr)
+        {
             tiByClass[cls] = tiExpr;
             tiByFullName.TryAdd(cls.FullName, tiExpr);
+            if (!cls.Handle.IsNil && !IsClosedGenericClass(cls)) tiByDef.TryAdd((cls.Module.Reader, cls.Handle), tiExpr);
             if (!byAssembly.TryGetValue(asmName, out var list))
             {
                 list = new List<ClassInfo>();
@@ -950,7 +1002,7 @@ internal sealed class RadicalBackend : IEmitBackend
                     : cls.FullName == "System.Object" ? 0x1c
                     : IsClosedGenericClass(cls) ? 0x15
                     : (cls.IsValueType || cls.IsEnum) ? 0x11 : 0x12;
-                sb.AppendLine($"static const RadicalTypeDesc {byvalVar} = {{ {tiExpr}, {clsEnum}, false, {RadicalCallIntrinsics.EscapeCppString(cls.FullName.Replace('+', '/'))}, nullptr, 0u }};");
+                sb.AppendLine($"static const RadicalTypeDesc {byvalVar} = {{ {tiExpr}, {clsEnum}, false, {RadicalCallIntrinsics.EscapeCppString(Il2CppNameOf(cls))}, nullptr, 0u }};");
 
                 // Emit fields table (instance + static).
                 var fieldRows = new List<string>();
@@ -1075,7 +1127,8 @@ internal sealed class RadicalBackend : IEmitBackend
                             || (m.Name == ".ctor" && !m.IsStatic && m.Signature.ParameterTypes.Length == 0 && emitter.HasEmittedStruct(cls))
                             || HasRuntimeInitializeOnLoadMethod(m)
                             || (cls.FullName == "UnityEngine.ClassLibraryInitializer" && m.Name == "Init")
-                            || (cls.FullName == "UnityEngine.UnitySynchronizationContext" && m.Name == "InitializeSynchronizationContext");
+                            || (cls.FullName == "UnityEngine.UnitySynchronizationContext"
+                                && (m.Name == "InitializeSynchronizationContext" || m.Name == "ExecuteTasks"));
                         if (!keepUnity) continue;
                     }
                     else if (trimMethods && !isIcall && !CanEmitTypedInvoker(emitter, m))
@@ -1145,10 +1198,15 @@ internal sealed class RadicalBackend : IEmitBackend
                     parentTiExpr = "&dn2cpp_object_type";
                 }
 
+                // il2cpp_class_get_declaring_type: what finds nested classes (RuntimeInitializeOnLoads.json's
+                // Outer/Inner, the PlayerLoop system types) and names them Outer/Inner.
                 string declTiExpr = "nullptr";
-                int plusIdx = cls.FullName.LastIndexOf('+');
-                if (plusIdx > 0 && tiByFullName.TryGetValue(cls.FullName[..plusIdx], out string? dti))
-                    declTiExpr = dti;
+                if (!cls.Handle.IsNil)
+                {
+                    var declHandle = cls.Module.Reader.GetTypeDefinition(cls.Handle).GetDeclaringType();
+                    if (!declHandle.IsNil && tiByDef.TryGetValue((cls.Module.Reader, declHandle), out string? dti))
+                        declTiExpr = dti;
+                }
 
                 string cctorExpr = "nullptr";
                 var cctorMethod = cls.Methods.FirstOrDefault(x => x.Name == ".cctor");
@@ -1206,7 +1264,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 string cvar = $"_rad_cls_{cid}";
                 sb.AppendLine($"static const RadicalClassDesc {cvar} = {{");
                 sb.AppendLine($"    {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(asmName)}, {RadicalCallIntrinsics.EscapeCppString(imgName)},");
-                sb.AppendLine($"    {RadicalCallIntrinsics.EscapeCppString(cls.Namespace ?? "")}, {RadicalCallIntrinsics.EscapeCppString(managedName)}, {RadicalCallIntrinsics.EscapeCppString(cls.FullName.Replace('+', '/'))}, {RadicalCallIntrinsics.EscapeCppString(clrFullName)},");
+                sb.AppendLine($"    {RadicalCallIntrinsics.EscapeCppString(cls.Namespace ?? "")}, {RadicalCallIntrinsics.EscapeCppString(managedName)}, {RadicalCallIntrinsics.EscapeCppString(Il2CppNameOf(cls))}, {RadicalCallIntrinsics.EscapeCppString(clrFullName)},");
                 sb.AppendLine($"    {parentTiExpr}, {declTiExpr}, nullptr, &{byvalVar}, {enumBaseExpr},");
                 sb.AppendLine($"    {instSizeExpr}, {valSizeExpr}, {valAlignExpr}, 0, {ilFlags}u,");
                 sb.AppendLine($"    {((cls.IsValueType || cls.IsEnum) ? "true" : "false")}, {(cls.IsEnum ? "true" : "false")}, {(cls.IsAbstract ? "true" : "false")}, {(isGeneric ? "true" : "false")}, 0u,");

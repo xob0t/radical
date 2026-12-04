@@ -30,6 +30,30 @@ void native_report_icall(Il2CppString* s) {
     for (int32_t i = 0; i < len; ++i) g_last_report.push_back(static_cast<char>(chars[i] & 0x7F));
 }
 
+int32_t nested_scale_icall(int32_t v, int32_t mode) { return v * 10 + mode; }
+
+// managed::class_full_name / type_full_name: Ns.Outer/Inner, through il2cpp_class_get_declaring_type.
+std::string class_full_name(Il2CppClass* klass) {
+    std::string name = il2cpp::il2cpp_class_get_name(klass);
+    Il2CppClass* outer = klass;
+    while (Il2CppClass* decl = il2cpp::il2cpp_class_get_declaring_type(outer)) {
+        name = std::string(il2cpp::il2cpp_class_get_name(decl)) + "/" + name;
+        outer = decl;
+    }
+    const char* ns = il2cpp::il2cpp_class_get_namespace(outer);
+    return ns && *ns ? std::string(ns) + "." + name : name;
+}
+
+// managed::method_full_name, the name Radical binds every engine icall under.
+std::string method_full_name(const MethodInfo* m) {
+    std::string s = class_full_name(il2cpp::il2cpp_method_get_class(m)) + "::" + il2cpp::il2cpp_method_get_name(m) + "(";
+    for (uint32_t i = 0; i < il2cpp::il2cpp_method_get_param_count(m); i++) {
+        if (i) s += ",";
+        s += class_full_name(il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(m, i)));
+    }
+    return s + ")";
+}
+
 void* resolve_export(const char* name, void* ctx) {
     return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(ctx), name));
 }
@@ -75,6 +99,29 @@ int main(int argc, char** argv) {
 
     // 3. Boot runtime.
     CHECK(il2cpp::il2cpp_init("RadicalDn2CppHostTest") == 1, "il2cpp_init succeeded");
+
+    // 3b. A nested type's icall, bound the way icalls::bind does: under the full name built from the
+    // metadata (declaring types, parameter types), with no short-name fallback registered.
+    Il2CppClass* ps_cls = find_class_any("UnityEngine", "ParticleSystem");
+    CHECK(ps_cls != nullptr, "found UnityEngine.ParticleSystem");
+    Il2CppClass* main_cls = nullptr;
+    {
+        const Il2CppImage* img = il2cpp::il2cpp_class_get_image(ps_cls);
+        for (size_t i = 0, n = il2cpp::il2cpp_image_get_class_count(img); i < n && !main_cls; i++) {
+            auto* c = const_cast<Il2CppClass*>(il2cpp::il2cpp_image_get_class(img, i));
+            if (il2cpp::il2cpp_class_get_declaring_type(c) == ps_cls &&
+                std::strcmp(il2cpp::il2cpp_class_get_name(c), "MainModule") == 0)
+                main_cls = c;
+        }
+    }
+    CHECK(main_cls != nullptr, "ParticleSystem/MainModule's declaring type is ParticleSystem");
+    CHECK(class_full_name(main_cls) == "UnityEngine.ParticleSystem/MainModule", "nested class full name");
+    const MethodInfo* scale_m = il2cpp::il2cpp_class_get_method_from_name(main_cls, "NestedScale", 2);
+    CHECK(scale_m != nullptr, "found MainModule.NestedScale(int, Mode)");
+    const std::string scale_name = method_full_name(scale_m);
+    CHECK(scale_name == "UnityEngine.ParticleSystem/MainModule::NestedScale(System.Int32,UnityEngine.ParticleSystem/Mode)",
+          "nested icall full name");
+    il2cpp::il2cpp_add_internal_call(scale_name.c_str(), reinterpret_cast<Il2CppMethodPointer>(&nested_scale_icall));
 
     // 4. Discover classes & verify inheritance and m_CachedPtr + [SerializeField].
     Il2CppClass* obj_cls = find_class_any("UnityEngine", "Object");
@@ -125,6 +172,19 @@ int main(int argc, char** argv) {
     // Expected: icallSum(42+3+1000=1045) + linqSum((1+3+5)*3=27) + finallyHit(100) + _ticks(11 after _ticks++) = 1183
     CHECK(ret == 1183, "FixedUpdateTick(3) == 1183");
     CHECK(g_native_add_calls == 1, "NativeAdd icall invoked once");
+
+    const MethodInfo* nested_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "NestedIcall", 1);
+    CHECK(nested_m != nullptr, "found GameBehaviour.NestedIcall");
+    int32_t nested_v = 7;
+    void* nested_args[1] = {&nested_v};
+    Il2CppObject* nested_box = il2cpp::il2cpp_runtime_invoke(nested_m, inst, nested_args, &exc);
+    if (exc) {
+        char nested_buf[512] = {0};
+        il2cpp::il2cpp_format_exception(exc, nested_buf, sizeof(nested_buf));
+        std::fprintf(stderr, "NestedIcall threw: %s\n", nested_buf);
+    }
+    CHECK(exc == nullptr && nested_box != nullptr, "NestedIcall resolved the nested-type icall");
+    CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(nested_box)) == 71, "NestedScale(7, Mode.On) == 71");
 
     // 6. Exception propagation through il2cpp_runtime_invoke & System.Exception._message layout.
     il2cpp::il2cpp_runtime_invoke(boom_m, inst, nullptr, &exc);
@@ -263,6 +323,61 @@ int main(int argc, char** argv) {
     Il2CppObject* cnt_box = il2cpp::il2cpp_runtime_invoke(count_inh_m, inst, nullptr, &exc);
     CHECK(exc == nullptr && cnt_box != nullptr, "ICollection<long> dispatch on inherited List<long> succeeded");
     CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(cnt_box)) == 1, "ICollection<long>.Count == 1");
+
+    // 8d. Primitive arrays and lists in a serialized class (managed_fields.cpp contract: an SZARRAY or
+    // List`1 whose element class is the built-in primitive, in CoreLib, not a by-name placeholder).
+    Il2CppClass* prim_cls = find_class_any("RadicalBridgeTest", "PrimitiveArrays");
+    CHECK(prim_cls != nullptr, "found RadicalBridgeTest.PrimitiveArrays");
+    struct PrimField { const char* field; bool list; int elem_type; const char* elem_name; };
+    const PrimField prim_fields[] = {
+        {"flags", false, 0x05, "Byte"},    {"ints", false, 0x08, "Int32"},     {"floats", false, 0x0c, "Single"},
+        {"bools", false, 0x02, "Boolean"}, {"intList", true, 0x08, "Int32"}, {"floatList", true, 0x0c, "Single"},
+        {"sbytes", false, 0x04, "SByte"},  {"chars", false, 0x03, "Char"},     {"shorts", false, 0x06, "Int16"},
+        {"ushorts", false, 0x07, "UInt16"}, {"uints", false, 0x09, "UInt32"},  {"longs", false, 0x0a, "Int64"},
+        {"ulongs", false, 0x0b, "UInt64"}, {"doubles", false, 0x0d, "Double"}, {"ushortList", true, 0x07, "UInt16"},
+        {"touch", false, 0x0e, "String"},
+    };
+    for (const PrimField& pf : prim_fields) {
+        std::string what = std::string("PrimitiveArrays.") + pf.field;
+        FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(prim_cls, pf.field);
+        CHECK(f != nullptr, ("found " + what).c_str());
+        const Il2CppType* fty = il2cpp::il2cpp_field_get_type(f);
+        Il2CppClass* fk = il2cpp::il2cpp_class_from_type(fty);
+        CHECK(fk != nullptr, (what + " resolves to a class").c_str());
+        Il2CppClass* arr = fk;
+        if (pf.list) {
+            CHECK(il2cpp::il2cpp_type_get_type(fty) == 0x15 &&
+                      std::strcmp(il2cpp::il2cpp_class_get_name(fk), "List`1") == 0,
+                  (what + " is a List`1 (GENERICINST)").c_str());
+            FieldInfo* items = il2cpp::il2cpp_class_get_field_from_name(fk, "_items");
+            CHECK(items != nullptr, (what + " exposes _items").c_str());
+            arr = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(items));
+        } else {
+            CHECK(il2cpp::il2cpp_type_get_type(fty) == 0x1d, (what + " type is SZARRAY (0x1d)").c_str());
+        }
+        CHECK(arr != nullptr && il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(arr)) == 0x1d,
+              (what + " array class is SZARRAY (0x1d)").c_str());
+        Il2CppClass* ek = il2cpp::il2cpp_class_get_element_class(arr);
+        CHECK(ek != nullptr, (what + " has an element class").c_str());
+        CHECK(il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(ek)) == pf.elem_type,
+              (what + " element class has the primitive's type enum").c_str());
+        CHECK(il2cpp::il2cpp_class_get_image(ek) != nullptr, (what + " element class belongs to an image").c_str());
+        CHECK(ek == find_class_any("System", pf.elem_name),
+              (what + " element class is the one il2cpp_class_from_name finds").c_str());
+        if (pf.elem_type != 0x0e) {
+            CHECK(il2cpp::il2cpp_class_is_valuetype(ek), (what + " element class is a value type").c_str());
+        }
+    }
+
+    // A CoreLib enum Unity serializes resolves to a real enum class (a placeholder would be skipped).
+    for (const char* ef : {"day", "searchOption"}) {
+        std::string what = std::string("PrimitiveArrays.") + ef;
+        FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(prim_cls, ef);
+        CHECK(f != nullptr, ("found " + what).c_str());
+        Il2CppClass* fk = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(f));
+        CHECK(fk != nullptr && il2cpp::il2cpp_class_is_enum(fk) && il2cpp::il2cpp_class_get_image(fk) != nullptr,
+              (what + " resolves to a real enum class").c_str());
+    }
 
     // 8b. Globalization: ToTitleCase (.NET's word walk) and DefaultThreadCurrentCulture.
     const MethodInfo* glob_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "GlobalizationProbe", 0);

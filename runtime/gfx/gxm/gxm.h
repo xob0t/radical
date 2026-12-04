@@ -29,6 +29,8 @@ struct MemoryStats {
     size_t vertex_programs = 0, fragment_programs = 0;  // patched variants made
     size_t scenes = 0;          // scenes ended since start
     size_t draws = 0;
+    size_t stencil_state_calls = 0;  // draws and clears that set stencil state (0 for a game without stencil)
+    size_t stencil_kept_scenes = 0;  // scenes that stored depth and stencil for a later scene
 };
 MemoryStats memory_stats();
 // For the probes: from now on CDRAM allocations fail once `free_bytes` more are in use (0: no

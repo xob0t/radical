@@ -167,6 +167,14 @@ struct RenderTargetKey {
     bool operator<(const RenderTargetKey& o) const { return w != o.w ? w < o.w : h < o.h; }
 };
 
+// What a depth surface's stencil needs to outlive its scenes. D3D11 keeps depth and stencil across target switches;
+// GXM keeps them on chip and starts each scene from the background values unless the surface is force-loaded. A
+// surface no stencil draw has used keeps GXM's defaults (no load, no store), so games without stencil pay nothing.
+struct StencilKeep {
+    bool used = false;  // a stencil draw or a non-zero stencil clear ran on it: its scenes store depth and stencil
+    bool live = false;  // its stencil may hold values other than 0 (the background): its next scene loads it
+};
+
 class GxmTexture : public Texture {
 public:
     ~GxmTexture() override;
@@ -179,6 +187,7 @@ public:
     SceGxmDepthStencilSurface depth{};
     bool is_color_target = false, is_depth_target = false;
     bool has_stencil = false;  // depth targets: the surface has 8 stencil bits (S8D24)
+    StencilKeep stencil_keep;  // depth targets with stencil
     uint64_t last_use = 0;  // the scene number of the last draw that read or wrote it
 };
 
@@ -527,7 +536,15 @@ private:
     bool in_scene_ = false;
     GxmTexture* scene_color_ = nullptr;
     GxmTexture* scene_depth_ = nullptr;
-    bool scene_stencil_ = false;  // the scene's depth surface has stencil bits
+    // The scene's depth surface's stencil record; null when the scene has no stencil bits.
+    StencilKeep* scene_keep_ = nullptr;
+    bool scene_stores_ = false;  // the scene stores its depth and stencil at its end
+    StencilKeep display_keep_;  // the back buffer's S8D24 surface
+    // The stencil record of the bound targets' depth surface, and that surface (null: no stencil).
+    StencilKeep* bound_keep(SceGxmDepthStencilSurface** surface = nullptr);
+    // Before a draw or clear that writes stencil on the bound targets: their surface's scenes store from now on.
+    void keep_stencil();
+    size_t stencil_state_calls_ = 0, stencil_kept_scenes_ = 0;
     // The context may hold stencil state other than "always pass, keep" or two-sided mode: draws without stencil set
     // it back first. While no draw uses stencil it stays false, and those draws make no stencil calls at all.
     bool stencil_dirty_ = false;
@@ -1574,6 +1591,15 @@ void GxmDevice::begin_scene(bool readback_sync) {
         sync = readback_sync ? nullptr : display_sync_[back_];
     }
     if (!rt) return;
+    // A surface a stencil draw has used stores its depth and stencil at the scene's end, and loads them at the start
+    // while its stencil may hold anything but 0. Other surfaces keep GXM's defaults and are never touched here.
+    SceGxmDepthStencilSurface* keep_surface = nullptr;
+    StencilKeep* keep = bound_keep(&keep_surface);
+    if (keep && keep->used) {
+        sceGxmDepthStencilSurfaceSetForceStoreMode(keep_surface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+        sceGxmDepthStencilSurfaceSetForceLoadMode(keep_surface, keep->live ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED
+                                                                           : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+    }
     int r = sceGxmBeginScene(ctx_, 0, rt, nullptr, nullptr, sync, cs, ds);
     if (r < 0) {
         RERROR("gxm", "sceGxmBeginScene failed: 0x%08x", unsigned(r));
@@ -1582,8 +1608,10 @@ void GxmDevice::begin_scene(bool readback_sync) {
     in_scene_ = true;
     scene_color_ = color_;
     scene_depth_ = depth_;
-    // The back buffer's depth is S8D24; a colour target without a depth target has no stencil.
-    scene_stencil_ = depth_ ? depth_->has_stencil : !color_;
+    scene_keep_ = keep;
+    scene_stores_ = keep && keep->used;
+    if (scene_stores_) stencil_kept_scenes_++;
+    if (keep && !keep->used) keep->live = false;  // not loaded: the scene starts from the background, 0
     if (!color_ && !depth_ && !readback_sync) back_drawn_ = true;
     if (scene_color_) scene_color_->last_use = scene_number_;
     if (scene_depth_) scene_depth_->last_use = scene_number_;
@@ -1599,7 +1627,10 @@ bool GxmDevice::end_scene() {
     in_scene_ = false;
     scene_color_ = nullptr;
     scene_depth_ = nullptr;
-    scene_stencil_ = false;
+    // A scene that didn't store leaves nothing for the next one to load.
+    if (scene_keep_ && !scene_stores_) scene_keep_->live = false;
+    scene_keep_ = nullptr;
+    scene_stores_ = false;
     if (r < 0) {
         // Its notification may never come: its fence stays pending for good (ended_scenes_
         // doesn't reach it), so nothing its draws read is reused, and the device stops.
@@ -1659,6 +1690,24 @@ void GxmDevice::set_scissor(const Viewport& v) {
     apply_viewport();
 }
 
+StencilKeep* GxmDevice::bound_keep(SceGxmDepthStencilSurface** surface) {
+    // The back buffer's depth is S8D24; a colour target without a depth target has no stencil.
+    SceGxmDepthStencilSurface* ds = depth_ ? (depth_->has_stencil ? &depth_->depth : nullptr)
+                                           : (!color_ ? &display_depth_ : nullptr);
+    if (surface) *surface = ds;
+    return !ds ? nullptr : depth_ ? &depth_->stencil_keep : &display_keep_;
+}
+
+// GXM reads a surface's store mode at sceGxmBeginScene, so a scene already running at the surface's first stencil
+// use would drop its stencil at the next split. That scene ends here and the draw starts one that stores. Nothing has
+// written the surface's stencil yet, so none of it is lost; its depth so far is, once per surface.
+void GxmDevice::keep_stencil() {
+    StencilKeep* k = bound_keep();
+    if (!k || k->used) return;
+    k->used = true;
+    if (in_scene_) end_scene();
+}
+
 // Whether GXM's two-sided "front" state applies to clockwise primitives in window space (y down), the winding
 // sceGxmSetCullMode names. D3D's front faces are clockwise there unless front_ccw (the cull mapping in draw()). The
 // stencil probe (hosts/vita/main.cpp) checks which face each state reaches.
@@ -1666,8 +1715,9 @@ constexpr bool kGxmFrontIsClockwise = false;
 
 void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFunc zfunc, bool zwrite, int bias_factor,
                             int bias_units, SceGxmPolygonMode mode) {
-    if (!s || !s->enabled || !scene_stencil_) {
+    if (!s || !s->enabled || !scene_keep_) {
         if (!stencil_dirty_) return;
+        stencil_state_calls_++;
         sceGxmSetTwoSidedEnable(ctx_, SCE_GXM_TWO_SIDED_DISABLED);
         sceGxmSetFrontStencilFunc(ctx_, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
                                   SCE_GXM_STENCIL_OP_KEEP, 0xff, 0xff);
@@ -1678,6 +1728,8 @@ void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFu
     // Unity's Stencil block gives both faces the same state unless it names Front/Back ops; then two-sided, with
     // D3D's front face (the winding front_ccw says) on whichever GXM state reaches that winding.
     const bool two_sided = !same_stencil_face(s->front, s->back);
+    stencil_state_calls_++;
+    if (s->write_mask) scene_keep_->live = true;
     const bool d3d_front_clockwise = !front_ccw;
     const bool swap = two_sided && d3d_front_clockwise != kGxmFrontIsClockwise;
     const StencilFace& f = swap ? s->back : s->front;
@@ -1702,13 +1754,18 @@ void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFu
 }
 
 void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) {
+    // A stencil clear runs only when it changes something: the stencil may hold values other than 0, or the clear
+    // value isn't 0. Cameras ask for stencil 0 on every clear; with no stencil user that costs nothing.
+    StencilKeep* keep = stencil ? bound_keep() : nullptr;
+    stencil = keep && (keep->live || s != 0);
     if (!clear_vp_ || !clear_fp_color_ || !clear_fp_depth_ || (!color && !depth && !stencil)) return;
+    if (stencil && s != 0) keep_stencil();
     begin_scene();
     if (!in_scene_) return;
     // Colour inside the viewport; depth and stencil over the whole target (D3D's ClearDepthStencilView).
     const bool has_depth = scene_depth_ || !scene_color_;
     const bool clear_depth = depth && has_depth;
-    const bool clear_stencil = stencil && scene_stencil_;
+    const bool clear_stencil = stencil && scene_keep_;
     Viewport saved = viewport_;
     bool saved_scissor = scissor_on_;
     scissor_on_ = false;
@@ -1764,6 +1821,7 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
         apply_viewport();
         draw_quad(clear_fp_color_, false, false);
     }
+    if (clear_stencil) scene_keep_->live = s != 0;
     viewport_ = saved;
     scissor_on_ = saved_scissor;
     apply_viewport();
@@ -1829,6 +1887,7 @@ void GxmDevice::draw(const DrawCall& c) {
     }
     const SceGxmIndexFormat ifmt = index32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
 
+    if (c.state.stencil.enabled) keep_stencil();
     begin_scene();
     if (!in_scene_) return;
     bool missing = false;
@@ -2098,6 +2157,8 @@ gxm::MemoryStats GxmDevice::stats() const {
     s.fragment_programs = fragment_programs_.size();
     s.scenes = scenes_;
     s.draws = draws_;
+    s.stencil_state_calls = stencil_state_calls_;
+    s.stencil_kept_scenes = stencil_kept_scenes_;
     return s;
 }
 

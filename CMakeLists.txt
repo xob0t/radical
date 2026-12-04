@@ -36,6 +36,8 @@ add_library(radical_runtime OBJECT
   runtime/scripting/gc.cpp
   runtime/player/bench.cpp
   runtime/player/player.cpp
+  runtime/player/player_loop.cpp
+  runtime/player/runtime_init.cpp
   runtime/player/report.cpp
   runtime/player/test_calls.cpp
   runtime/player/stats.cpp
@@ -225,6 +227,12 @@ if(WIN32)
   target_compile_options(radical_scene_lifetime_test PRIVATE -Wall -Wextra)
   target_link_options(radical_scene_lifetime_test PRIVATE -static)
   add_test(NAME scene_lifetime COMMAND radical_scene_lifetime_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # The PlayerLoop walk (the game's systems between Radical's phases) and RuntimeInitializeOnLoads.json's order.
+  add_executable(radical_player_loop_test tests/player/player_loop_test.cpp)
+  target_link_libraries(radical_player_loop_test PRIVATE radical_runtime)
+  target_compile_options(radical_player_loop_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_player_loop_test PRIVATE -static)
+  add_test(NAME player_loop COMMAND radical_player_loop_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   add_executable(radical_ugui_sprite_test tests/render/ugui_sprite_test.cpp)
   target_link_libraries(radical_ugui_sprite_test PRIVATE radical_runtime)
   target_compile_options(radical_ugui_sprite_test PRIVATE -Wall -Wextra)

@@ -368,7 +368,17 @@ Il2CppType* type_from_desc(const RadicalTypeDesc* td) {
     std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
     auto it = g_td_to_type.find(td);
     if (it != g_td_to_type.end()) return it->second;
+    // Arrays and pointers have no type info of their own, only a name, and building the element
+    // class from the name loses what the element descriptor knows (System.Byte's type info, say).
+    // Resolve the element descriptor first, so its real class owns its name before the by-name
+    // lookup could leave a placeholder there, and take the element class from it.
+    Il2CppType* et = !td->ti && td->element_type ? type_from_desc(td->element_type) : nullptr;
     Il2CppClass* klass = td->ti ? class_from_ti(td->ti) : class_from_full_name(td->full_name ? td->full_name : "");
+    if (et && klass) {
+        Il2CppClass* ek = et->klass;
+        Il2CppClass* cur = klass->element_class;
+        if (ek && cur != ek && (!cur || (!cur->ti && !cur->desc))) klass->element_class = ek;
+    }
     auto* t = new Il2CppType{td, klass};
     g_owned_types.push_back(t);
     g_td_to_type[td] = t;
@@ -400,41 +410,11 @@ void build_tables() {
         }
     }
 
-    // Pass 2: wire parents, declaring types, fields, and methods.
-    for (Il2CppImage* img : g_images) {
-        for (Il2CppClass* k : img->classes) {
-            const RadicalClassDesc* cd = k->desc;
-            k->parent = cd->parent_ti ? class_from_ti(cd->parent_ti) : nullptr;
-            k->declaring_type = cd->declaring_ti ? class_from_ti(cd->declaring_ti) : nullptr;
-            k->element_class = cd->element_ti ? class_from_ti(cd->element_ti) : nullptr;
-            k->byval_arg = type_from_desc(cd->byval_type);
-            if (k->byval_arg && !k->byval_arg->klass) k->byval_arg->klass = k;
-            k->enum_basetype = type_from_desc(cd->enum_basetype);
-
-            k->fields.resize(cd->field_count);
-            for (uint32_t fi = 0; fi < cd->field_count; ++fi) {
-                const RadicalFieldDesc* fd = &cd->fields[fi];
-                k->fields[fi].desc = fd;
-                k->fields[fi].parent = k;
-                k->fields[fi].type = type_from_desc(fd->type);
-            }
-
-            k->methods.resize(cd->method_count);
-            for (uint32_t mi = 0; mi < cd->method_count; ++mi) {
-                const RadicalMethodDesc* md = &cd->methods[mi];
-                k->methods[mi].desc = md;
-                k->methods[mi].klass = k;
-                k->methods[mi].return_type = type_from_desc(md->return_type);
-                k->methods[mi].param_types.resize(md->param_count);
-                for (uint32_t pi = 0; pi < md->param_count; ++pi) {
-                    k->methods[mi].param_types[pi] = type_from_desc(md->param_types[pi]);
-                }
-            }
-        }
-    }
-
-    // Pass 3: ensure all built-in System.* primitive types are discoverable via il2cpp_class_from_name
-    // (e.g. managed::find_class("System", "Byte") for TextAsset.bytes / il2cpp_array_new).
+    // Pass 2: register the built-in System.* types (primitives, string, object) under their names, so
+    // il2cpp_class_from_name finds them (managed::find_class("System", "Byte") for TextAsset.bytes /
+    // il2cpp_array_new). This runs before Pass 3 wires field and method types: an array type such as
+    // "System.Byte[]" builds its element class by name, and if "System.Byte" isn't registered yet it
+    // gets a placeholder class (no image, not a primitive) that keeps the name for good.
     Il2CppImage* corlib = nullptr;
     for (Il2CppImage* img : g_images) {
         if (img->desc && img->desc->assembly_name &&
@@ -461,6 +441,40 @@ void build_tables() {
             if (bk && !bk->image) {
                 bk->image = corlib;
                 corlib->classes.push_back(bk);
+            }
+        }
+    }
+
+    // Pass 3: wire parents, declaring types, fields, and methods.
+    for (Il2CppImage* img : g_images) {
+        for (Il2CppClass* k : img->classes) {
+            const RadicalClassDesc* cd = k->desc;
+            if (!cd) continue;  // a built-in from Pass 2: class_from_ti already wired it
+            k->parent = cd->parent_ti ? class_from_ti(cd->parent_ti) : nullptr;
+            k->declaring_type = cd->declaring_ti ? class_from_ti(cd->declaring_ti) : nullptr;
+            k->element_class = cd->element_ti ? class_from_ti(cd->element_ti) : nullptr;
+            k->byval_arg = type_from_desc(cd->byval_type);
+            if (k->byval_arg && !k->byval_arg->klass) k->byval_arg->klass = k;
+            k->enum_basetype = type_from_desc(cd->enum_basetype);
+
+            k->fields.resize(cd->field_count);
+            for (uint32_t fi = 0; fi < cd->field_count; ++fi) {
+                const RadicalFieldDesc* fd = &cd->fields[fi];
+                k->fields[fi].desc = fd;
+                k->fields[fi].parent = k;
+                k->fields[fi].type = type_from_desc(fd->type);
+            }
+
+            k->methods.resize(cd->method_count);
+            for (uint32_t mi = 0; mi < cd->method_count; ++mi) {
+                const RadicalMethodDesc* md = &cd->methods[mi];
+                k->methods[mi].desc = md;
+                k->methods[mi].klass = k;
+                k->methods[mi].return_type = type_from_desc(md->return_type);
+                k->methods[mi].param_types.resize(md->param_count);
+                for (uint32_t pi = 0; pi < md->param_count; ++pi) {
+                    k->methods[mi].param_types[pi] = type_from_desc(md->param_types[pi]);
+                }
             }
         }
     }
