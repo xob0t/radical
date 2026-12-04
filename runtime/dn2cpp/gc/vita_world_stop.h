@@ -1,11 +1,11 @@
 /* Radical: thread-owned GC stop-the-world state for the PS Vita (gc/vita_platform.inc).
  * Pure C header with no Vita dependencies so it can be unit-tested on PC
- * (tests/vita-il2cpp/device_path_test.cpp).
+ * (tests/dn2cpp/vita_gc_test.cpp).
  *
  * Stores the collecting thread's SceUID while the world is stopped and -1 when idle.
  * Set after radical_stop_all() succeeds and cleared BEFORE radical_resume_all(), so
  * native threads (log, preload, audio) and resumed mutators never bypass locks in
- * os/Vita/FilePaths.cpp — only the collecting thread itself (e.g. a GC profiler callback)
+ * the platform's file layer — only the collecting thread itself (e.g. a GC profiler callback)
  * takes the try_lock fallback. */
 #ifndef RADICAL_VITA_WORLD_STOP_H
 #define RADICAL_VITA_WORLD_STOP_H

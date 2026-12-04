@@ -134,7 +134,7 @@ These need a 32-bit host or the Vita to test.
 
 ## For the Vita
 
-`build.py --arch armv7` is the Vita target: the same `repair` output, linked and converted for 32-bit ARM as Vita gate 1 is, compiled with vitasdk GCC against the libil2cpp port, and linked with Radical's engine into a VPK ([vita-game.md](vita-game.md)). The x64 artifacts above show up in its 32-bit layout.
+`build.py --arch armv7` is the Vita target: the same `repair` output, transpiled to C++17 by Radical's clean-room dn2cpp backend (the Vita's only AOT backend and its default; [aot-runtime.md](aot-runtime.md)), compiled with vitasdk GCC with the dn2cpp runtime and upstream bdwgc on Radical's GC platform layer ([vita-gc.md](vita-gc.md)), and linked with Radical's engine into a VPK ([vita-game.md](vita-game.md)). The libil2cpp Vita track is retired: `--arch armv7 --backend il2cpp` is refused. The x64 artifacts above show up in its 32-bit layout.
 
 ## Rewind issues to file
 

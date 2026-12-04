@@ -4,11 +4,15 @@
 Which console, and its lock (AGENTS.md, "Shared hardware"). The host is always given; there is no default. Radical's
 tools drive only the consoles in DEVICES, each bound to its own lock file: 192.168.1.139 with ~/.t3/vita-device.lock.
 192.168.1.151 belongs to another session and is refused outright, and so is any other address. Before every
-connection a Console checks the lock receipt rubinite-vita's `lock.py run vita-device` gives the command it runs:
-RUB_LOCKS names vita-device, VITA_DEVICE_LOCK (or lock.py's default, ~/.t3/vita-device.lock) is this host's lock file,
-that file's `pid` line is RUB_DEVICE_LOCK_PID, and that lock.py process is still alive. A typo in the host, or a lock
-taken for another console, stops the tool before it connects. wrapper_env(host) is the environment to start lock.py
-with, so it takes the host's own lock file.
+connection a Console checks the lock receipt that Radical's `tools/vita-console/lock.py run vita-device` (LOCK_TOOL)
+gives the command it runs: RADICAL_LOCKS names vita-device, VITA_DEVICE_LOCK (or lock.py's default,
+~/.t3/vita-device.lock) is this host's lock file, that file's `pid` line is RADICAL_DEVICE_LOCK_PID, and that lock.py
+process is still alive. The receipt of a vita-port-kit port's lock.py (RUB_LOCKS and RUB_DEVICE_LOCK_PID, rubinite-vita's
+prefix) passes the same checks: both write the same lock file. A typo in the host, or a lock taken for another console,
+stops the tool before it connects. wrapper_env(host) is the environment to start lock.py with, so it takes the host's
+own lock file:
+
+    python -I tools/vita-console/lock.py run vita-device "<you>: <purpose>" --wait 1800 -- <command...>
 
     python -I tools/vita-console/device.py --host <ip> df [ux0:]
     python -I tools/vita-console/device.py --host <ip> hash <console folder>     # the agent's SHA-256 of every file
@@ -69,7 +73,10 @@ AGENT_TITLE = "RDCT00001"
 AGENT_DIR = "ux0:data/radical-console"
 RUNS = f"{AGENT_DIR}/runs"        # a file per title a run launched and hasn't seen quit
 JOURNAL = f"{AGENT_DIR}/publish"  # a file per publish that hasn't finished
-LOCK = "vita-device"              # rubinite-vita lock.py's name for a console's lock
+LOCK = "vita-device"              # lock.py's name for a console's lock
+LOCK_TOOL = HERE / "lock.py"      # Radical's lock (tools/vita-console/lock.py)
+# The receipts lock.py run gives its command: Radical's, and a vita-port-kit port's (rubinite-vita's RUB_ prefix).
+RECEIPT_PREFIXES = ("RADICAL", "RUB")
 
 # The consoles Radical's tools may drive, and each one's lock file in ~/.t3 (AGENTS.md, "Shared hardware").
 DEVICES = {"192.168.1.139": "vita-device.lock"}
@@ -107,7 +114,7 @@ def lock_file(host):
 
 
 def wrapper_env(host, env=None):
-    """The environment to start rubinite-vita's `lock.py run vita-device` with for this host: VITA_DEVICE_LOCK names
+    """The environment to start `lock.py run vita-device` (LOCK_TOOL) with for this host: VITA_DEVICE_LOCK names
     the host's own lock file, whatever the caller's environment said."""
     out = dict(os.environ if env is None else env)
     out["VITA_DEVICE_LOCK"] = str(lock_file(host))
@@ -121,7 +128,7 @@ def _same(a, b):
 def process_start(pid):
     """A live process's start time (a Windows FILETIME, as lock.py records it), or None when it has ended."""
     if os.name != "nt":
-        raise Failed("the console's lock (rubinite-vita's lock.py) is Windows-only; so is checking its receipt")
+        raise Failed("the console's lock (tools/vita-console/lock.py) is Windows-only; so is checking its receipt")
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.OpenProcess.restype = ctypes.c_void_p
     k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
@@ -145,19 +152,21 @@ def process_start(pid):
 
 def require_lock(host, env=None, alive=None):
     """Checks that this process runs inside `lock.py run vita-device` holding this host's own lock, and that the lock
-    is live: the lock file's pid line is this run's receipt (RUB_DEVICE_LOCK_PID) and that lock.py is still running.
-    Returns the lock file; Failed otherwise. alive: process_start, for tests."""
+    is live: the lock file's pid line is this run's receipt (RADICAL_DEVICE_LOCK_PID, or RUB_DEVICE_LOCK_PID under a
+    vita-port-kit port's lock.py) and that lock.py is still running. Returns the lock file; Failed otherwise.
+    alive: process_start, for tests."""
     env = os.environ if env is None else env
     want = lock_file(host)
-    if LOCK not in (env.get("RUB_LOCKS") or "").split(","):
-        raise Failed(f"run this inside rubinite-vita's `uv run tools/downgrade/lock.py run {LOCK} ...`, started with "
-                     f"VITA_DEVICE_LOCK={want} ({host}'s lock; AGENTS.md \"Shared hardware\")")
+    prefix = next((p for p in RECEIPT_PREFIXES if LOCK in (env.get(f"{p}_LOCKS") or "").split(",")), None)
+    if prefix is None:
+        raise Failed(f"run this inside `python -I {LOCK_TOOL.relative_to(ROOT).as_posix()} run {LOCK} ...`, started "
+                     f"with VITA_DEVICE_LOCK={want} ({host}'s lock; AGENTS.md \"Shared hardware\")")
     held = env.get("VITA_DEVICE_LOCK") or str(lock_home() / DEFAULT_LOCK_FILE)
     if not _same(held, want):
         raise Failed(f"the console lock held here is {held}, not {want}: that lock doesn't cover {host}")
-    receipt = (env.get("RUB_DEVICE_LOCK_PID") or "").split()
+    receipt = (env.get(f"{prefix}_DEVICE_LOCK_PID") or "").split()
     if len(receipt) != 2 or not all(x.isdigit() for x in receipt):
-        raise Failed("no lock receipt (RUB_DEVICE_LOCK_PID): run this inside rubinite-vita's `lock.py run vita-device`")
+        raise Failed(f"no lock receipt ({prefix}_DEVICE_LOCK_PID): run this inside `lock.py run {LOCK}`")
     try:
         text = want.read_text(encoding="utf-8", errors="replace")
     except OSError:

@@ -1,10 +1,11 @@
 # Clean-room MIT dn2cpp + upstream Boehm GC (8.2.8) built with vitasdk GCC against
-# Radical's PS Vita PAL (dn2cpp_pal_vita.cpp) and il2cpp-vita's Boehm platform layer
-# (vita_platform.inc). Zero Unity libil2cpp sources are used.
+# Radical's PS Vita PAL (dn2cpp_pal_vita.cpp) and Radical's Boehm platform layer for the Vita
+# (gc/vita_platform.inc). Zero Unity libil2cpp sources are used. The PS Vita's only AOT backend.
 #
 # Needs:
 #   DN2CPP_ROOT       dn2cpp checkout (runtime/core and third_party/bdwgc-upstream)
-#   VITA_GC_DIR       il2cpp-vita/gc directory (vita_platform.inc, shim/sys/mman.h, etc.)
+#   VITA_GC_DIR       optional: the GC platform layer's directory (default: gc/ beside this file:
+#                     vita_platform.inc, shim/sys/mman.h, etc.)
 #
 # Defines:
 #   dn2cpp_vita_gc, dn2cpp_vita_runtime     static libraries
@@ -12,7 +13,7 @@
 #   radical_dn2cpp_generated(<target> <dir>)
 
 set(DN2CPP_ROOT "" CACHE PATH "dn2cpp repository root (runtime/core and third_party/bdwgc-upstream)")
-set(VITA_GC_DIR "" CACHE PATH "Radical il2cpp-vita/gc directory")
+set(VITA_GC_DIR "" CACHE PATH "Radical's PS Vita GC platform layer (default: runtime/dn2cpp/gc)")
 set(RADICAL_DN2CPP_OPT "-O2" CACHE STRING "optimization flags for dn2cpp runtime and generated code")
 set(RADICAL_MIN_THREAD_STACK_KB "64" CACHE STRING "smallest thread stack allowed by sceKernelCreateThread wrap, in KiB")
 
@@ -20,7 +21,7 @@ if(NOT DN2CPP_ROOT)
   message(FATAL_ERROR "DN2CPP_ROOT is not set")
 endif()
 if(NOT VITA_GC_DIR)
-  get_filename_component(_default_gc "${CMAKE_CURRENT_LIST_DIR}/../../il2cpp-vita/gc" ABSOLUTE)
+  get_filename_component(_default_gc "${CMAKE_CURRENT_LIST_DIR}/gc" ABSOLUTE)
   set(VITA_GC_DIR "${_default_gc}")
 endif()
 

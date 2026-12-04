@@ -1,4 +1,4 @@
-/* Radical: a release on every user core, then an acquire on the calling one (docs/vita-il2cpp.md, "Memory ordering
+/* Radical: a release on every user core, then an acquire on the calling one (docs/vita-gc.md, "Memory ordering
  * across cores").
  *
  * The collector reads a stopped thread's stack and the heap from its own core. A store the thread made just before
@@ -14,7 +14,7 @@
  * ARMv7 guarantees; the DMB is cumulative, so a store core c only observed from a thread that ran there earlier is
  * covered too). A thread that ran on the caller's own core is covered by the caller's barrier.
  *
- * Header-only, so the probe that measures it (tools/vita-il2cpp/vmprobe) runs the same code as the collector. The
+ * Header-only, so the probe that measured it (vmprobe, docs/vita-gc.md) ran the same code as the collector. The
  * includer may define RADICAL_FENCE_CREATE_THREAD (the GC: its unwrapped sceKernelCreateThread; the helpers need no
  * VM attribute, they are never suspended).
  */

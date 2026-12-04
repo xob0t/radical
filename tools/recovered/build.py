@@ -2,7 +2,8 @@
 PS Vita VPK under Radical's engine (--arch armv7, docs/vita-game.md).
 
     python -I tools/recovered/build.py --pack <game pack> [--work <dir>] [--arch x64|x86|armv7]
-                                       [--config Release|Master] [--recovered <assembly>]... [stage ...]
+                                       [--backend il2cpp|dn2cpp] [--config Release|Master]
+                                       [--recovered <assembly>]... [stage ...]
     python -I tools/recovered/build.py tools [--pack <game pack> | --engine <dir> --cecil <dll>]
     python -I tools/recovered/build.py --api-version
 
@@ -36,16 +37,17 @@ Stages, in order (all of them but tools when none is named; vpk only for armv7):
     package   <work>/recovered-build/<arch>: GameAssembly.dll, baselib.dll (the player's), Data/il2cpp_data/
               {Metadata,Resources}, build-info.json and radical-manifest.txt (the SHA-256 of the DLL and of its
               metadata, which radical.exe checks).
-    vpk       armv7 only: the package compiled with vitasdk GCC on the build host (green), with Unity's libil2cpp and
-              Boehm on our platform layer (il2cpp-vita) and Radical's engine (hosts/vita/game.cmake), into
-              <work>/recovered-build/armv7/vpk/radical_vita_game.vpk (tools/recovered/vita.py).
+    vpk       armv7 only: the package compiled with vitasdk GCC on the build host (green), with the dn2cpp runtime,
+              upstream bdwgc on Radical's Vita platform layer (runtime/dn2cpp) and Radical's engine
+              (hosts/vita/game.cmake), into <work>/recovered-build/armv7-dn2cpp/vpk/radical_vita_game.vpk
+              (tools/recovered/vita.py).
 
-The armv7 target is the PS Vita. It links and converts as Vita gate 1 does (docs/vita-il2cpp.md): UnityLinker and
-il2cpp.exe for Android ARMv7, the one 32-bit ARM target of this IL2CPP, against the unityaot-linux class libraries
-(their POSIX PAL is what libil2cpp's Vita layer implements), with the IL2CPP Windows player's engine modules as on PC
-(the icalls Radical implements are theirs). il2cpp.exe only converts; the vpk stage compiles the C++. Its package
-holds cpp/, il2cpp_data/{Metadata,Resources} and radical-game.txt, the host's configuration from the pack's vita
-section (title ID, name, and where the port stages the game's data on the Vita).
+--backend picks the AOT compiler: il2cpp (Unity's il2cpp.exe, the default on PC, whose GameAssembly.dll is the
+reference radical.exe runs) or dn2cpp (Radical's clean-room MIT IL-to-C++17 backend with upstream bdwgc,
+docs/aot-runtime.md). The armv7 target is the PS Vita, and it builds with dn2cpp only (the default there; the
+libil2cpp Vita track is retired): link is the closure of the pack's assemblies (no UnityLinker), il2cpp transpiles
+them with dn2cpp, and the vpk stage compiles the C++. Its package holds cpp/ and radical-game.txt, the host's
+configuration from the pack's vita section (title ID, name, and where the port stages the game's data on the Vita).
 
 Each stage from recover on writes a provenance record beside its output (PROVENANCE): the pack's name and content
 digest, the digest of the record before it, the replacements, the toolchain files that made it and the SHA-256 of each
@@ -95,8 +97,8 @@ API = json.loads((REPO / "tools" / "api.json").read_text(encoding="utf-8"))  # w
 WORK = REPO / "work"  # --work replaces it
 CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 STAGES = ["recover", "repair", "link", "il2cpp", "package", "vpk"]
-AOT_BACKENDS = ("il2cpp", "dn2cpp")
-VITA_ARCH = "armv7"  # the PS Vita target
+AOT_BACKENDS = ("il2cpp", "dn2cpp")  # il2cpp: PC only; dn2cpp: PC and the PS Vita
+VITA_ARCH = "armv7"  # the PS Vita target: dn2cpp only
 # The repair engine's own sources, compiled with the driver. Its RepairsMain.cs is left out: the driver picks the rules
 # per assembly.
 ENGINE_FILES = ("Engine", "Edit", "IL", "Support", "Expr", "KnownBits", "Patterns")
@@ -295,7 +297,7 @@ class Paths:
         self._tools = {}
         self.arch = a.arch
         self.config = a.config
-        self.backend = getattr(a, "backend", "il2cpp") or "il2cpp"
+        self.backend = getattr(a, "backend", None) or default_backend(a.arch)
         self.dn2cpp_backend = self.backend == "dn2cpp"
         self.vita = a.arch == VITA_ARCH
         self.root = WORK / "recovered"
@@ -422,11 +424,11 @@ class Paths:
         return self._tools["dotnet"]
 
     # Unity's files, inside toolchain.unity. bcl: what replacements compile against (in the repair stage, which every
-    # arch shares); profile and link_bcl: what the link and il2cpp stages use for this arch.
+    # arch shares); profile and link_bcl: what the PC link and il2cpp stages use (the Vita builds with dn2cpp).
     bcl = property(lambda self: self.unity / "MonoBleedingEdge/lib/mono/unityaot-win32")
-    profile = property(lambda self: "unityaot-linux" if self.vita else "unityaot-win32")
+    profile = "unityaot-win32"
     link_bcl = property(lambda self: self.unity / "MonoBleedingEdge/lib/mono" / self.profile)
-    platform = property(lambda self: ("Android", "ARMv7") if self.vita else ("WindowsDesktop", self.arch))
+    platform = property(lambda self: ("WindowsDesktop", self.arch))
     engine_managed = property(lambda self: self.unity / "PlaybackEngines/windowsstandalonesupport/Variations/il2cpp/Managed")
     variation = property(lambda self: self.unity / "PlaybackEngines/windowsstandalonesupport/Variations" /
                          ("win64_player_nondevelopment_il2cpp" if self.arch == "x64" else "win32_player_nondevelopment_il2cpp"))
@@ -501,10 +503,8 @@ TOOLCHAIN = {
     "link": ("unitylinker", "unity_libraries", "linker_descriptors"),
     "il2cpp": ("il2cpp", "unity_libraries", "player"),
     "package": ("player",),
-    "vpk": ("libil2cpp", "radical_sources"),
 }
-# The armv7 target uses no Windows player.
-VITA_TOOLCHAIN = {"il2cpp": ("il2cpp", "unity_libraries"), "package": ()}
+# dn2cpp on the PS Vita (armv7), its only backend there.
 DN2CPP_TOOLCHAIN = {
     "link": ("engine_managed",),
     "il2cpp": ("dn2cpp_transpiler", "engine_managed"),
@@ -517,8 +517,13 @@ DN2CPP_PC_TOOLCHAIN = {
     "package": (),
 }
 UNITY_STAGES = frozenset(("link", "il2cpp", "package", "vpk"))
-UNITY_TOOLCHAIN_KEYS = frozenset(("unitylinker", "unity_libraries", "linker_descriptors", "il2cpp", "player", "libil2cpp",
+UNITY_TOOLCHAIN_KEYS = frozenset(("unitylinker", "unity_libraries", "linker_descriptors", "il2cpp", "player",
                                   "engine_managed", "dn2cpp_transpiler", "dn2cpp_runtime", "dn2cpp"))
+
+
+def default_backend(arch):
+    """The AOT backend a build uses when --backend isn't given: dn2cpp on the PS Vita (its only one), il2cpp on PC."""
+    return "dn2cpp" if arch == VITA_ARCH else "il2cpp"
 
 
 def stage_toolchain(p, stage):
@@ -531,7 +536,7 @@ def stage_toolchain(p, stage):
             if p.pack and p.pack.is_mono and p.try_tool("unity") is None:
                 keys = tuple(k for k in keys if k != "engine_managed")
             return keys
-    return VITA_TOOLCHAIN.get(stage, TOOLCHAIN[stage]) if p.vita else TOOLCHAIN[stage]
+    return TOOLCHAIN[stage]
 
 
 def _dn2cpp_target_major(project_path):
@@ -679,9 +684,6 @@ def toolchain(p, keys):
             out[k] = ":".join(str(tree_digest(d, "*.dll")) for d in (p.link_bcl, p.engine_managed))
         elif k == "player":
             out[k] = str(tree_digest(p.variation))
-        elif k == "libil2cpp":
-            import vita
-            out[k] = vita.unity_digest(p.unity)  # by content: the same digest names its copy on the build host
         elif k == "engine_managed":
             if p.unity is None or not p.engine_managed.is_dir():
                 raise Refused(f"no Unity engine modules at {p.engine_managed if p.unity else '--unity'}")
@@ -1374,29 +1376,6 @@ IL2CPP_OUTPUTS = ("build/GameAssembly.dll", "Data/Metadata/global-metadata.dat")
 DN2CPP_PC_OUTPUTS = ("build/GameAssembly.dll",)
 
 
-def il2cpp_convert_vita(p, a, after):
-    """armv7: il2cpp.exe converts only, with Vita gate 1's settings (tools/vita-il2cpp/convert.py): Android ARMv7,
-    unityaot-linux, Release, null and array bounds checks. The vpk stage compiles the C++ with vitasdk GCC."""
-    out = inside_work(p.il2cpp_out)
-    out.mkdir(parents=True, exist_ok=True)
-    for sub in ("cpp", "Data"):
-        if (out / sub).exists():
-            shutil.rmtree(out / sub)
-    platform, arch = p.platform
-    cmd = [p.deploy / "il2cpp.exe", "--convert-to-cpp", f"--directory={p.linked}", f"--generatedcppdir={out / 'cpp'}",
-           f"--data-folder={out / 'Data'}", f"--cachedirectory={out / 'cache'}", f"--platform={platform}",
-           f"--architecture={arch}", "--configuration=Release", "--emit-null-checks", "--enable-array-bounds-check",
-           f"--dotnetprofile={p.profile}"]
-    run(cmd, cwd=out, out=p.arch_dir / "il2cpp.log")
-    check_chain(p, a, "il2cpp")  # linked/ must still be what the link stage wrote
-    cpp = sorted(f.relative_to(out).as_posix() for f in (out / "cpp").rglob("*") if f.is_file())
-    data = sorted(f.relative_to(out).as_posix() for f in (out / "Data").rglob("*") if f.is_file())
-    if "Data/Metadata/global-metadata.dat" not in data:
-        sys.exit(f"il2cpp wrote no Data/Metadata/global-metadata.dat; see {p.arch_dir / 'il2cpp.log'}")
-    write_record(p, a, "il2cpp", after, cpp + data)
-    log(f"  {len(cpp)} C++ files, {sum((out / f).stat().st_size for f in cpp) / 2**20:.0f} MiB")
-
-
 def dn2cpp_transpile(p, a):
     """Transpiles linked assemblies to C++17 via Radical's clean-room MIT dn2cpp backend
     (tools/dn2cpp-radical) into <il2cpp_out>/cpp. Zero Unity il2cpp.exe and zero global-metadata.dat."""
@@ -1636,9 +1615,6 @@ def stage_il2cpp(p, a):
         return dn2cpp_build_pc(p, a, after)
     p.need("unity")
     after = check_chain(p, a, "il2cpp")
-    if p.vita:
-        invalidate(p, "il2cpp")
-        return il2cpp_convert_vita(p, a, after)
     invalidate(p, "il2cpp")
     out = inside_work(p.il2cpp_out)
     out.mkdir(parents=True, exist_ok=True)
@@ -1718,32 +1694,22 @@ def stage_package_vita(p, a, after):
                  "(docs/game-pack.md)")
     il2cpp_rec = json.loads(record_file(p, "il2cpp")[0].read_text(encoding="utf-8"))
     dst = fresh(p.package)
-    # Exactly the files the il2cpp stage recorded, each checked after the copy: a file that appeared in its folder
-    # afterwards (cpp/extra.cpp) is not the stage's output, so it is neither packaged nor compiled.
+    # Exactly the files the il2cpp stage (dn2cpp's transpile) recorded, each checked after the copy: a file that
+    # appeared in its folder afterwards (cpp/extra.cpp) is not the stage's output, so it is neither packaged nor compiled.
     copied = {}
     for rel, want in sorted(il2cpp_rec["outputs"].items()):
-        if rel.startswith("cpp/"):
-            local = rel
-        elif rel.startswith(("Data/Metadata/", "Data/Resources/")):
-            local = "il2cpp_data/" + rel[len("Data/"):]
-        else:
+        if not rel.startswith("cpp/"):
             continue
+        local = rel
         (dst / local).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p.il2cpp_out / rel, dst / local)
         if sha256(dst / local) != want:
             shutil.rmtree(dst)
             sys.exit(f"package: {rel} changed while it was copied")
         copied[local] = want
-    if p.dn2cpp_backend:
-        if "cpp/generated.cpp" not in copied:
-            shutil.rmtree(dst)
-            sys.exit("package: the dn2cpp record lists no cpp/generated.cpp")
-        if any(k.startswith("il2cpp_data/") for k in copied):
-            shutil.rmtree(dst)
-            sys.exit("package: dn2cpp build must not package Unity il2cpp_data")
-    elif "il2cpp_data/Metadata/global-metadata.dat" not in copied:
+    if "cpp/generated.cpp" not in copied:
         shutil.rmtree(dst)
-        sys.exit("package: the il2cpp record lists no Data/Metadata/global-metadata.dat")
+        sys.exit("package: the dn2cpp record lists no cpp/generated.cpp")
     # The game's Cg programs (docs/vita-shaders.md): the manifest as cg/cg-programs.txt and the files it names beside
     # it, which the VPK carries as app0:cg/. Read once each: what is recorded is what was written, and the record's
     # fingerprint of them (packs.cg_digest) is what the vpk stage and the web exporter hold the pack's files to.
@@ -1785,12 +1751,8 @@ def stage_package_vita(p, a, after):
         "gaps": (p.root / "gaps-summary.txt").read_text(encoding="utf-8").splitlines()
         if (p.root / "gaps-summary.txt").is_file() else [],
     }
-    if p.dn2cpp_backend:
-        info["backend"] = "dn2cpp"
-        manifest_text = f"cpp {cpp_digest}\nbackend dn2cpp\n"
-    else:
-        info["global-metadata.dat"] = copied["il2cpp_data/Metadata/global-metadata.dat"]
-        manifest_text = f"cpp {cpp_digest}\nglobal-metadata.dat {info['global-metadata.dat']}\n"
+    info["backend"] = "dn2cpp"
+    manifest_text = f"cpp {cpp_digest}\nbackend dn2cpp\n"
     (dst / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     (dst / "radical-manifest.txt").write_text(manifest_text, encoding="utf-8")
     write_record(p, a, "package", after, sorted(copied) + ["radical-game.txt", "build-info.json", "radical-manifest.txt"],
@@ -1964,14 +1926,14 @@ def stage_vpk(p, a):
     if not p.pack.vita:
         sys.exit("vpk: the pack has no vita section (title_id, title, data), which the armv7 target needs "
                  "(docs/game-pack.md)")
-    if not p.dn2cpp_backend:
-        p.need("unity")
     check_chain(p, a, "vpk")
     import vita
-    # The GC mode: the option, else the pack's (what the game shipped with), else vita.py's default (0 for dn2cpp).
-    gc = 0 if p.dn2cpp_backend else (
-        a.vita_gc_time_slice_ms if a.vita_gc_time_slice_ms is not None else p.pack.vita.gc_time_slice_ms
-    )
+    # The GC mode: dn2cpp emits no write barriers, so its GC stops the world for each mark (vita.settings takes 0 only).
+    # The pack's vita.gc_time_slice_ms (what the game shipped with) doesn't apply to it.
+    if a.vita_gc_time_slice_ms not in (None, 0):
+        sys.exit(f"vpk: --vita-gc-time-slice-ms {a.vita_gc_time_slice_ms}: dn2cpp's GC stops the world; 0 is the only "
+                 "time slice")
+    gc = 0
     vita_livearea = getattr(a, "vita_livearea", None)
     livearea_mod = _load_livearea_module() if vita_livearea else None
     trophy_spec = None
@@ -1996,10 +1958,7 @@ def stage_vpk(p, a):
                     f"--vita-trophy comm_id {trophy_spec[0]!r} does not match the package's effective host "
                     f"trophy_comm_id {want_comm!r}"
                 )
-        if p.dn2cpp_backend:
-            vita.dn2cpp_files(p.dn2cpp)
-        else:
-            vita.unity_files(p.unity)
+        vita.dn2cpp_files(p.dn2cpp)
         vita.validate_fail_dir(fail_out, p.vpk, p.package)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
@@ -2010,10 +1969,9 @@ def stage_vpk(p, a):
             sys.exit(f"vpk: --vita-livearea: {e}")
     inside_work(fail_out)
     try:
-        used = vita.build(p.package, None if p.dn2cpp_backend else p.unity, inside_work(p.vpk),
+        used = vita.build(p.package, p.dn2cpp, inside_work(p.vpk),
                           host=a.vita_host, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb, opt=a.vita_opt,
-                          gc_time_slice_ms=gc, fail_out=fail_out, backend=p.backend,
-                          dn2cpp=p.dn2cpp if p.dn2cpp_backend else None)
+                          gc_time_slice_ms=gc, fail_out=fail_out, backend=p.backend)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
     # The record names what was built: the package, Radical sources and runtime files the build host actually had.
@@ -2033,8 +1991,7 @@ def stage_vpk(p, a):
             shutil.rmtree(inside_work(p.vpk))
         sys.exit(f"vpk: package became invalid during the build ({e}); run the vpk stage again")
     mine = toolchain(p, stage_toolchain(p, "vpk"))
-    check_keys = ("radical_sources", "dn2cpp") if p.dn2cpp_backend else ("radical_sources", "libil2cpp")
-    for k in check_keys:
+    for k in ("radical_sources", "dn2cpp"):
         if used[k] != mine[k]:
             if p.vpk.exists():
                 shutil.rmtree(inside_work(p.vpk))
@@ -2049,9 +2006,8 @@ def stage_vpk(p, a):
         sys.exit(f"vpk: package title_id {cur_tid!r} does not match pack {p.pack.vita.title_id!r}")
     vita_build = {"host": a.vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
                   "gc_time_slice_ms": used["gc_time_slice_ms"],
-                  "package": used["package"], "title_id": used["title_id"]}
-    if p.dn2cpp_backend:
-        vita_build["dn2cpp_source"] = used["dn2cpp_source"]
+                  "package": used["package"], "title_id": used["title_id"],
+                  "dn2cpp_source": used["dn2cpp_source"]}
     if vita_livearea:
         try:
             vita_build["livearea"] = livearea_mod.pack_vpk_livearea(
@@ -2094,8 +2050,9 @@ def parser():
     ap.add_argument("--arch", choices=["x64", "x86", VITA_ARCH], default="x64",
                     help=f"{VITA_ARCH} is the PS Vita (docs/vita-game.md)")
     ap.add_argument("--config", choices=["Release", "Master"], default="Release")
-    ap.add_argument("--backend", choices=AOT_BACKENDS, default="il2cpp",
-                    help="AOT backend: il2cpp (default) or dn2cpp (clean-room MIT IL-to-C++17 + bdwgc, x64 and armv7)")
+    ap.add_argument("--backend", choices=AOT_BACKENDS, default=None,
+                    help="AOT backend: il2cpp (Unity's il2cpp.exe; PC only, the default there) or dn2cpp (clean-room "
+                         f"MIT IL-to-C++17 + bdwgc; x64, and {VITA_ARCH}'s only backend and default)")
     ap.add_argument("--dn2cpp", help="dn2cpp checkout root for --backend dn2cpp (default: work/dn2cpp)")
     ap.add_argument("--dotnet", help=".NET 11 dotnet executable for --backend dn2cpp (default: work/dotnet11/dotnet)")
     ap.add_argument("--preserve-list", action="append", default=[], metavar="FILE",
@@ -2114,10 +2071,10 @@ def parser():
     ap.add_argument("--vita-host", default="green", help="vpk: the build host (an ssh name) with Docker and vitasdk/vitasdk")
     ap.add_argument("--vita-jobs", type=int, default=12, help="vpk: parallel compiles on the build host")
     ap.add_argument("--vita-heap-mb", type=int, help="vpk: the newlib heap in MiB (default: hosts/vita/game.cmake's)")
-    ap.add_argument("--vita-opt", help="vpk: optimization flags for Unity's code and the generated code (default -O2)")
+    ap.add_argument("--vita-opt", help="vpk: optimization flags for the dn2cpp runtime and the generated code (default -O2)")
     ap.add_argument("--vita-gc-time-slice-ms", type=int,
-                    help="vpk: the incremental GC's time slice in ms, 0 for a GC that stops the world (default: the "
-                         "pack's vita.gc_time_slice_ms, else 3)")
+                    help="vpk: 0 only (dn2cpp's GC stops the world for each mark; the pack's vita.gc_time_slice_ms "
+                         "doesn't apply)")
     ap.add_argument("--vita-livearea",
                     help="vpk: local LiveArea directory (flat or structured sce_sys/) to validate and inject into the VPK")
     ap.add_argument("--vita-trophy", metavar="COMM_ID=TRP_PATH",
@@ -2143,7 +2100,10 @@ def main(argv=None):
     if a.vita_trophy and a.arch != VITA_ARCH:
         sys.exit(f"--vita-trophy is for --arch {VITA_ARCH}")
     if a.arch == VITA_ARCH and a.config != "Release":
-        sys.exit(f"--arch {VITA_ARCH} builds Release only, with Vita gate 1's settings")
+        sys.exit(f"--arch {VITA_ARCH} builds Release only")
+    a.backend = a.backend or default_backend(a.arch)
+    if a.arch == VITA_ARCH and a.backend != "dn2cpp":
+        sys.exit(f"--arch {VITA_ARCH} builds with --backend dn2cpp only: the libil2cpp PS Vita track is retired")
     if a.backend == "dn2cpp" and a.arch not in ("x64", VITA_ARCH):
         sys.exit(f"--backend dn2cpp in build.py is currently supported for --arch x64 and --arch {VITA_ARCH}")
     pack = None

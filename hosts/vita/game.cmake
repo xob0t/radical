@@ -1,31 +1,26 @@
-# radical_vita_game: a game's AOT C++ output (either il2cpp.exe + Unity's libil2cpp, or Radical's clean-room
-# dn2cpp + upstream MIT bdwgc) and Radical's engine, in one safe PS Vita VPK.
+# radical_vita_game: a game's AOT C++ output (Radical's clean-room dn2cpp + upstream MIT bdwgc, runtime/dn2cpp) and
+# Radical's engine, in one safe PS Vita VPK. dn2cpp is the Vita's only AOT backend: it needs DN2CPP_ROOT and no Unity
+# sources.
 # Included from the root CMakeLists.txt when RADICAL_VITA_GAME names a game package:
-#   cpp/                         generated C++ (il2cpp.exe or tools/dn2cpp-radical)
-#   il2cpp_data/Metadata/...     global-metadata.dat + Resources/ (required for RADICAL_AOT_BACKEND=il2cpp only)
+#   cpp/                         generated C++ (tools/dn2cpp-radical)
 #   radical-game.txt             the host's configuration: title ID, name, data folder (hosts/vita/game_main.cpp)
 #   cg/                          optional: the game's Cg programs (cg-programs.txt and its files, docs/vita-shaders.md),
 #                                packed as app0:cg/
-#
-# Select backend via -DRADICAL_AOT_BACKEND=il2cpp (default, needs UNITY_IL2CPP) or
-# -DRADICAL_AOT_BACKEND=dn2cpp (MIT clean-room, needs DN2CPP_ROOT, zero Unity sources).
 
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
-set(RADICAL_AOT_BACKEND "il2cpp" CACHE STRING "AOT runtime backend: il2cpp | dn2cpp")
+# RADICAL_AOT_BACKEND names the backend for scripts that still pass it; dn2cpp is the only one.
+set(RADICAL_AOT_BACKEND "dn2cpp" CACHE STRING "AOT runtime backend (dn2cpp only)")
 set(RADICAL_VITA_HEAP_MB "192" CACHE STRING "newlib heap of the game VPK, MiB (runtime and engine malloc)")
 option(RADICAL_VITA_EXTENDED_MEMORY "ask for the extended user memory mode in the SFO (ATTRIBUTE2=12)" ON)
 
-if(NOT RADICAL_AOT_BACKEND STREQUAL "il2cpp" AND NOT RADICAL_AOT_BACKEND STREQUAL "dn2cpp")
-  message(FATAL_ERROR "RADICAL_AOT_BACKEND=${RADICAL_AOT_BACKEND}: expected il2cpp or dn2cpp")
+if(NOT RADICAL_AOT_BACKEND STREQUAL "dn2cpp")
+  message(FATAL_ERROR "RADICAL_AOT_BACKEND=${RADICAL_AOT_BACKEND}: the PS Vita builds with dn2cpp only "
+                      "(the libil2cpp track is retired)")
 endif()
 
 set(_G ${RADICAL_VITA_GAME})
-set(_REQ_FILES cpp radical-game.txt)
-if(RADICAL_AOT_BACKEND STREQUAL "il2cpp")
-  list(APPEND _REQ_FILES il2cpp_data/Metadata/global-metadata.dat)
-endif()
-foreach(f ${_REQ_FILES})
+foreach(f cpp radical-game.txt)
   if(NOT EXISTS ${_G}/${f})
     message(FATAL_ERROR "RADICAL_VITA_GAME=${_G} has no ${f}")
   endif()
@@ -68,21 +63,12 @@ endif()
 # streamer, the texture pack's loader) never run managed code and skip it (runtime/core/native_thread.h): ordinary
 # attributes, 256 KiB of stack.
 set(RADICAL_MIN_THREAD_STACK_KB 256)
-if(RADICAL_AOT_BACKEND STREQUAL "dn2cpp")
-  include(${CMAKE_SOURCE_DIR}/runtime/dn2cpp/dn2cpp_vita.cmake)
-  radical_dn2cpp_generated(radical_game_code ${_G}/cpp)
-  set(_AOT_LIBS radical_game_code dn2cpp_vita_runtime dn2cpp_vita_gc)
-  set(_AOT_LINK_OPTIONS ${RADICAL_DN2CPP_LINK_OPTIONS})
-  set(_AOT_SYSTEM_LIBS ${RADICAL_DN2CPP_SYSTEM_LIBS})
-  set(_AOT_WRITE_BARRIERS 0)
-else()
-  include(${CMAKE_SOURCE_DIR}/il2cpp-vita/il2cpp.cmake)
-  radical_il2cpp_generated(radical_game_code ${_G}/cpp)
-  set(_AOT_LIBS radical_game_code il2cpp_vm il2cpp_vita_os vita_gc)
-  set(_AOT_LINK_OPTIONS ${RADICAL_IL2CPP_LINK_OPTIONS})
-  set(_AOT_SYSTEM_LIBS ${RADICAL_IL2CPP_SYSTEM_LIBS})
-  set(_AOT_WRITE_BARRIERS ${RADICAL_IL2CPP_WRITE_BARRIERS})
-endif()
+include(${CMAKE_SOURCE_DIR}/runtime/dn2cpp/dn2cpp_vita.cmake)
+radical_dn2cpp_generated(radical_game_code ${_G}/cpp)
+set(_AOT_LIBS radical_game_code dn2cpp_vita_runtime dn2cpp_vita_gc)
+set(_AOT_LINK_OPTIONS ${RADICAL_DN2CPP_LINK_OPTIONS})
+set(_AOT_SYSTEM_LIBS ${RADICAL_DN2CPP_SYSTEM_LIBS})
+set(_AOT_WRITE_BARRIERS 0)  # dn2cpp emits no GC write barriers: the GC stops the world for each mark
 
 add_executable(radical_vita_game hosts/vita/game_main.cpp hosts/vita/il2cpp_static.cpp)
 target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB}
@@ -102,7 +88,7 @@ target_link_libraries(radical_vita_game PRIVATE
 )
 
 # Safe, not UNSAFE: on a console the kernel refuses SCE_KERNEL_THREAD_ATTR_VM to an UNSAFE eboot (0x8002000E), and the
-# GC stops threads with the ForVM calls, which need it (docs/vita-il2cpp.md, "On a console"). A safe eboot still loads
+# GC stops threads with the ForVM calls, which need it (measured on the console, 2026-11-30). A safe eboot still loads
 # ur0:data/libshacccg.suprx and reads and writes ux0:data and ux0:radical-data.
 # RADICAL_VITA_PACK_RELOCS packs the relocation table between vita-elf-create and vita-make-fself
 # (hosts/vita/relpack.cmake, docs/vita-game.md "Packed relocations"): a dn2cpp eboot has millions of pointers, and a
@@ -150,14 +136,6 @@ add_custom_command(
 
 set(_VPK_PACK_ARGS -a "${_G}/radical-game.txt=radical-game.txt")
 set(_VPK_RESOURCES "${_G}/radical-game.txt")
-if(EXISTS "${_G}/il2cpp_data")
-  file(GLOB_RECURSE _DATA_FILES RELATIVE "${_G}/il2cpp_data" "${_G}/il2cpp_data/*")
-  list(FILTER _DATA_FILES EXCLUDE REGEX "(^|/)\\.")
-  foreach(f ${_DATA_FILES})
-    list(APPEND _VPK_PACK_ARGS -a "${_G}/il2cpp_data/${f}=il2cpp_data/${f}")
-    list(APPEND _VPK_RESOURCES "${_G}/il2cpp_data/${f}")
-  endforeach()
-endif()
 
 if(EXISTS "${_G}/cg")
   # Every file: the package stage wrote only the manifest and what it names, and vita.py sends nothing else.
