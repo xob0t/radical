@@ -70,7 +70,7 @@ var options = new TranspileOptions
     Measure = measure,
     Verbose = verbose,
     Backend = new RadicalBackend(rootAllAppMethods: rootAll, rootAssemblies: rootAssemblies, preserveListPaths: preserveLists,
-        trimEngineMetadata: trimReflection),
+        trimEngineMetadata: trimReflection, invokerUnitDir: outDir),
 };
 
 return TranspileDriver.Run(options);
