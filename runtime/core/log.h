@@ -17,7 +17,8 @@
 //   log_close, under RADICAL_LOG_SYNC=1) are written at once on the caller's thread.
 // - A full queue: the caller waits for room. No line is dropped; log_close reports how often a
 //   caller waited and for how long. The *_NOWAIT macros never wait: their line is dropped (and
-//   counted) instead. The audio thread's device-loss lines use them.
+//   counted) instead. The audio thread's device-loss lines use them. With no writer (RADICAL_LOG_SYNC=1)
+//   they are written at once, without allocating or taking a lock.
 // - The file first, the console after: the console is fed by a thread of its own from a buffer of
 //   its own, and a console that doesn't keep up (an unread stderr pipe) loses console lines, never
 //   file lines, and holds nothing up.
@@ -77,8 +78,10 @@ bool logf(LogLevel level, const char* tag, const char* fmt, ...)
     __attribute__((format(gnu_printf, 3, 4)))
 #endif
     ;
-// The same, but never waits: not for room in the queue, not for the line to be written, not for
-// synchronous file/stderr I/O (in RADICAL_LOG_SYNC=1 or without an async writer, drops and counts).
+// The same, but never waits: not for room in the queue, not for the line to be written, not for a
+// lock or stderr. In RADICAL_LOG_SYNC=1, or without an async writer, the line is written at once to
+// the file (and the Vita's console) by the emergency route's write: no allocation, no C library lock,
+// no stderr pipe on the PC; the device's own write is the one wait.
 // In async mode, briefly spins on queue-lock contention before dropping so brief contention does not
 // drop lines when room is available.
 bool logf_nowait(LogLevel level, const char* tag, const char* fmt, ...)
