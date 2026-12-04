@@ -78,6 +78,7 @@ include(runtime/assets/assets.cmake OPTIONAL)   # loaded scenes and assets, Reso
 include(runtime/render/render.cmake OPTIONAL)   # window, gfx device, render objects, drawing
 include(runtime/input/input.cmake OPTIONAL)     # input, frame pacing, screen and window behaviour
 include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outputs, audio icalls
+include(runtime/animation/animation.cmake OPTIONAL)  # the Animator: clips, state machines, events
 
 if(WIN32)
   # The PC host: runs the game's own GameAssembly.dll.
@@ -239,6 +240,12 @@ if(WIN32)
   target_compile_options(radical_ugui_sprite_test PRIVATE -Wall -Wextra)
   target_link_options(radical_ugui_sprite_test PRIVATE -static)
   add_test(NAME ugui_sprite COMMAND radical_ugui_sprite_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # The Animator's state machines, clip evaluation, events and root motion, headless (no managed runtime).
+  add_executable(radical_animator_test tests/animation/animator_test.cpp)
+  target_link_libraries(radical_animator_test PRIVATE radical_runtime)
+  target_compile_options(radical_animator_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_animator_test PRIVATE -static)
+  add_test(NAME animator COMMAND radical_animator_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # Crunch decoder against untrusted input. MinGW ships no libasan/libubsan, so UBSan runs in trap mode and
   # _GLIBCXX_ASSERTIONS bounds-checks std::vector/std::array; any out-of-range access or bad shift aborts the test.
   add_executable(radical_crunch_fuzz_test tests/render/crunch_fuzz_test.cpp runtime/render/crunch.cpp)

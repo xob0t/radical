@@ -16,6 +16,7 @@
 #include <type_traits>
 
 #include "assets/asset_objects.h"
+#include "animation/data.h"
 #include "core/object.h"
 #include "core/profile.h"
 
@@ -292,41 +293,26 @@ int main() {
         delete parent_go;
     }
 
-    // 10. Animator state lookup, override clip resolution, and time advance.
+    // 10. AnimatorOverrideController clip resolution (the state machines are tests/animation/animator_test.cpp's).
     {
         auto* clip_orig = new AnimationClip();
-        clip_orig->length = 0.5f;
         auto* clip_over = new AnimationClip();
-        clip_over->length = 2.0f;
-
         auto* base_ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+        base_ctrl->data = std::make_shared<anim::ControllerData>();
         base_ctrl->clips.push_back(clip_orig);
-        RuntimeAnimatorController::Layer layer;
-        RuntimeAnimatorController::State st;
-        st.name_hash = 0x12345678u;
-        st.clip_index = 0;
-        st.speed = 1.0f;
-        layer.states.push_back(st);
-        base_ctrl->layers.push_back(layer);
-
         auto* over_ctrl = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
         over_ctrl->base_controller = base_ctrl;
         over_ctrl->overrides.push_back({clip_orig, clip_over});
-
-        auto* anim = new Animator();
-        anim->controller = over_ctrl;
-        anim->play(int32_t(0x12345678u), 0, 0.0f);
-        anim->advance(0.5f, 0.5f);
-        float nt = 0.0f;
-        const auto* cur_st = anim->current_state(0, &nt);
-        expect(anim->is_component() && cur_st != nullptr && anim->current_clip(0) == clip_over,
-               "Animator resolves current state and AnimatorOverrideController clip");
-        expect(nt > 0.24f && nt < 0.26f, "Animator::advance scales normalized_time by resolved clip length");
-
-        delete anim;
-        delete over_ctrl;
-        delete base_ctrl;
+        expect(over_ctrl->effective_data() == base_ctrl->data.get() && base_ctrl->resolve_clip(0) == clip_orig &&
+                   over_ctrl->resolve_clip(0) == clip_over && over_ctrl->resolve_clip(1) == nullptr,
+               "AnimatorOverrideController plays its base's state machines with its clips");
         delete clip_over;
+        expect(over_ctrl->overrides.empty() && over_ctrl->resolve_clip(0) == clip_orig,
+               "a destroyed override clip leaves the original");
+        delete base_ctrl;
+        expect(over_ctrl->base_controller == nullptr && over_ctrl->effective_data() == nullptr,
+               "a destroyed base controller leaves the override controller empty");
+        delete over_ctrl;
         delete clip_orig;
     }
 
@@ -360,63 +346,6 @@ int main() {
 
         delete c;
         delete p;
-    }
-
-    // 12. Animator::cross_fade_in_fixed_time honours fixedTimeOffset (seconds) and normalizedTransitionTime.
-    {
-        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
-        auto* clip_a = new AnimationClip();
-        clip_a->length = 1.0f;
-        auto* clip_b = new AnimationClip();
-        clip_b->length = 4.0f;
-
-        auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
-        ctrl->clips.push_back(clip_a);
-        ctrl->clips.push_back(clip_b);
-        RuntimeAnimatorController::Layer layer;
-        RuntimeAnimatorController::State s0;
-        s0.name_hash = 100u;
-        s0.clip_index = 0;
-        s0.speed = 1.0f;
-        RuntimeAnimatorController::State s1;
-        s1.name_hash = 200u;
-        s1.clip_index = 1;
-        s1.speed = 1.0f;
-        layer.states.push_back(s0);
-        layer.states.push_back(s1);
-        ctrl->layers.push_back(layer);
-
-        auto* anim = new Animator();
-        anim->controller = ctrl;
-        anim->play(100, 0, 0.0f);
-        // Crossfade over 1.0s starting at 50% transition progress, 1.0s into clip_b (length 4.0s -> 0.25 normalized).
-        anim->cross_fade_in_fixed_time(200, 1.0f, 0, 1.0f, 0.5f);
-        float next_nt = 0.0f;
-        const auto* ns = anim->next_state(0, &next_nt);
-        expect(anim->is_in_transition(0) && ns != nullptr && ns->name_hash == 200u && anim->next_clip(0) == clip_b,
-               "Animator::cross_fade_in_fixed_time enters transition to target state and clip");
-        expect(approx(next_nt, 0.25f),
-               "Animator::cross_fade_in_fixed_time converts fixedTimeOffset seconds into normalized time");
-        // Advance 0.4s: still in transition (0.5 + 0.4 = 0.9 < 1.0).
-        anim->advance(0.4f, 0.4f);
-        expect(anim->is_in_transition(0), "Animator remains in transition while transition_time < duration");
-        // Advance 0.2s: transition completes (0.9 + 0.2 = 1.1 >= 1.0); target state promoted with 0.25 + 0.6/4 = 0.40.
-        anim->advance(0.2f, 0.2f);
-        float cur_nt = 0.0f;
-        const auto* cs = anim->current_state(0, &cur_nt);
-        expect(!anim->is_in_transition(0) && cs != nullptr && cs->name_hash == 200u && approx(cur_nt, 0.40f),
-               "Animator promotes next state when fixed-time transition finishes");
-
-        // Zero duration switches immediately and applies fixedTimeOffset.
-        anim->cross_fade_in_fixed_time(100, 0.0f, 0, 0.3f, 0.0f);
-        cs = anim->current_state(0, &cur_nt);
-        expect(!anim->is_in_transition(0) && cs != nullptr && cs->name_hash == 100u && approx(cur_nt, 0.3f),
-               "Animator::cross_fade_in_fixed_time with zero duration switches immediately at fixedTimeOffset");
-
-        delete anim;
-        delete ctrl;
-        delete clip_b;
-        delete clip_a;
     }
 
     // 13. NativeRectOffset and NativeAnimationCurve storage, evaluation, and lifetime safety.

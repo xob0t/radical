@@ -1,0 +1,144 @@
+// Unity's Animator: state machines, parameters, clip evaluation applied to the scene, animation events and root
+// motion. The data comes from animation/load.cpp (animation/data.h); the managed API is bindings/animation.cpp.
+//
+// Each frame the player calls update() at PreLateUpdate.DirectorUpdateAnimationBegin (after Update and the
+// directors, before LateUpdate) for Normal and UnscaledTime Animators, and update_fixed() in each FixedUpdate step
+// (after the FixedUpdate messages) for AnimatePhysics ones. An Animator:
+//   1. advances its state machines: state times, transitions (conditions on parameters, exit time, fixed or
+//      normalized duration, offset, interruption sources, Any State), triggers consumed by the transition they fire;
+//   2. weighs the motions of each layer (the current and next states of a transition, blend trees: 1D, 2D simple
+//      directional, freeform by inverse distance, direct);
+//   3. samples their clips and writes the blended values to what the clip's bindings name: Transform position,
+//      rotation (quaternion and Euler) and scale, GameObject active, Behaviour and Renderer enabled, SpriteRenderer
+//      sprite (pptrCurveMapping) and color and size, material properties (through the renderer's
+//      MaterialPropertyBlock), CanvasGroup and RectTransform fields, MonoBehaviour fields (float, int, bool, enum,
+//      their struct members, object references) and whatever another module registers (register_float_property);
+//      properties of the controller's clips that no playing state animates get their default (the value at bind
+//      time) when the state writes defaults;
+//   4. turns a root position curve into root motion when apply_root_motion is set or a script has OnAnimatorMove;
+//   5. fires the AnimationEvents its clips crossed (SendMessage semantics, once per crossing, loops included).
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "core/math.h"
+#include "core/object.h"
+
+namespace radical::anim {
+
+struct Event;
+
+// ---- the player loop ----
+
+// Normal and UnscaledTime Animators, for the frame. `time_scale` scales root motion velocity (see velocity()).
+void update(float delta_time, float unscaled_delta_time, float time_scale);
+// AnimatePhysics Animators, for one fixed step.
+void update_fixed(float fixed_delta_time, float time_scale);
+// Animator.Update(deltaTime): one step of one Animator now, whatever its update mode.
+void update_one(Animator* a, float delta_time);
+
+// ---- state control ----
+
+// Animator.Play / PlayInFixedTime: `time` is normalized (or seconds when fixed_time), -inf keeps the current time
+// when the state is already playing. layer -1: the first layer that has the state.
+void play(Animator* a, int32_t state_hash, int32_t layer, float time, bool fixed_time);
+// Animator.CrossFade / CrossFadeInFixedTime.
+void cross_fade(Animator* a, int32_t state_hash, float duration, int32_t layer, float offset, float transition_time,
+                bool fixed_time);
+bool has_state(Animator* a, int32_t layer, int32_t state_hash);
+bool is_in_transition(Animator* a, int32_t layer);
+// Back to the default states and parameters, unbound (Rebind, ResetControllerState, a disable without
+// keepAnimatorStateOnDisable).
+void reset(Animator* a);
+// Animator.WriteDefaultValues: every bound property back to its value at bind time.
+void write_defaults(Animator* a);
+// Animator.Rebind: the scene is bound again (and the state reset) at the next evaluation.
+void rebind(Animator* a);
+
+// UnityEngine.AnimatorStateInfo, as managed code reads it.
+struct StateInfo {
+    int32_t short_name_hash;
+    int32_t path_hash;
+    int32_t full_path_hash;
+    float normalized_time;
+    float length;
+    float speed;
+    float speed_multiplier;
+    int32_t tag_hash;
+    int32_t loop;
+};
+static_assert(sizeof(StateInfo) == 36, "UnityEngine.AnimatorStateInfo layout");
+// The layer's current (next = false) or next state; zeroed and false when there is none.
+bool state_info(Animator* a, int32_t layer, bool next, StateInfo* out);
+
+// UnityEngine.AnimatorTransitionInfo.
+struct TransitionInfo {
+    int32_t full_path_hash;
+    int32_t user_name_hash;
+    int32_t name_hash;
+    uint8_t has_fixed_duration;
+    uint8_t pad0[3];
+    float duration;
+    float normalized_time;
+    uint8_t any_state;
+    uint8_t pad1[3];
+    int32_t transition_type;
+};
+static_assert(sizeof(TransitionInfo) == 32, "UnityEngine.AnimatorTransitionInfo layout");
+bool transition_info(Animator* a, int32_t layer, TransitionInfo* out);
+
+struct ClipWeight {
+    AnimationClip* clip;
+    float weight;
+};
+// The clips of the layer's current or next state and their weights (AnimatorClipInfo).
+void clip_weights(Animator* a, int32_t layer, bool next, std::vector<ClipWeight>& out);
+
+int32_t layer_count(Animator* a);
+float layer_weight(Animator* a, int32_t layer);
+void set_layer_weight(Animator* a, int32_t layer, float weight);
+int32_t layer_index(Animator* a, const std::string& name);
+std::string layer_name(Animator* a, int32_t layer);
+// m_TOS: a hash's name in the controller ("" if unknown).
+std::string resolve_hash(Animator* a, int32_t hash);
+
+// ---- parameters (by Animator.StringToHash) ----
+
+bool set_float(Animator* a, int32_t hash, float v);
+bool set_int(Animator* a, int32_t hash, int32_t v);
+bool set_bool(Animator* a, int32_t hash, bool v);
+bool set_trigger(Animator* a, int32_t hash, bool v);  // SetTrigger (true) / ResetTrigger (false)
+float get_float(Animator* a, int32_t hash);
+int32_t get_int(Animator* a, int32_t hash);
+bool get_bool(Animator* a, int32_t hash);  // bools and triggers
+// SetFloat(name, value, dampTime, deltaTime): eases towards the value.
+void set_float_damp(Animator* a, int32_t hash, float v, float damp_time, float delta_time);
+// Animator.parameters: count, and each one's name hash, type and defaults.
+int32_t parameter_count(Animator* a);
+bool parameter_at(Animator* a, int32_t index, uint32_t* hash, uint32_t* type, float* f, int32_t* i, bool* b);
+
+// ---- root motion ----
+
+bool has_root_motion(Animator* a);
+Vector3 delta_position(Animator* a);
+// Animator.velocity: the root motion of the last evaluation in world space, per second of real time (the delta over
+// deltaTime, times timeScale for Normal and AnimatePhysics Animators). Games that divide by Time.timeScale to get
+// game-time speed rely on this (measured by the rubinite-vita port's emulation).
+Vector3 velocity(Animator* a);
+
+// ---- extension points ----
+
+// A float property an Animator can drive on a component class it doesn't model itself, by Unity class id and the
+// binding's attribute name ("m_Size.x"). Another module (Physics2D's collider shapes, ...) registers its own.
+using FloatGetter = float (*)(Component* c);
+using FloatSetter = void (*)(Component* c, float v);
+void register_float_property(int32_t class_id, const char* attribute, FloatGetter get, FloatSetter set);
+
+// TEST-ONLY: sees every animation event as it fires (before it is sent to the scripts), with the receiving
+// GameObject. Runs even when no managed runtime is loaded.
+using EventObserver = void (*)(GameObject* go, const Event& e);
+void set_event_observer_for_test(EventObserver observer);
+
+}  // namespace radical::anim
