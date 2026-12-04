@@ -178,6 +178,7 @@ public:
     SceGxmColorSurface color{};
     SceGxmDepthStencilSurface depth{};
     bool is_color_target = false, is_depth_target = false;
+    bool has_stencil = false;  // depth targets: the surface has 8 stencil bits (S8D24)
     uint64_t last_use = 0;  // the scene number of the last draw that read or wrote it
 };
 
@@ -307,6 +308,20 @@ SceGxmDepthFunc depth_func(uint8_t f) {
         case 7: return SCE_GXM_DEPTH_FUNC_GREATER_EQUAL;
         default: return SCE_GXM_DEPTH_FUNC_ALWAYS;  // 0 Disabled, 8 Always
     }
+}
+
+// Unity's CompareFunction (1 Never .. 8 Always, 0 Disabled: always) is GXM's stencil function order.
+SceGxmStencilFunc stencil_func(uint8_t f) {
+    if (f < 1 || f > 8) return SCE_GXM_STENCIL_FUNC_ALWAYS;
+    return SceGxmStencilFunc(uint32_t(f - 1) << 25);
+}
+
+// Unity's StencilOp (0 Keep, 1 Zero, 2 Replace, 3 IncrSat, 4 DecrSat, 5 Invert, 6 IncrWrap, 7 DecrWrap) has GXM's
+// values: SCE_GXM_STENCIL_OP_INCR and _DECR saturate, _INCR_WRAP and _DECR_WRAP wrap.
+SceGxmStencilOp stencil_op(uint8_t op) { return op <= 7 ? SceGxmStencilOp(op) : SCE_GXM_STENCIL_OP_KEEP; }
+
+bool same_stencil_face(const StencilFace& a, const StencilFace& b) {
+    return a.comp == b.comp && a.pass == b.pass && a.fail == b.fail && a.zfail == b.zfail;
 }
 
 SceGxmTextureAddrMode addr_mode(Wrap w) {
@@ -453,6 +468,11 @@ private:
     bool end_scene();
     bool finish();  // ends the scene and waits for the GPU; false if it didn't finish
     void apply_viewport();
+    // The stencil state of the next draws (gfx::StencilState; null: off). Off, or on a scene whose depth surface has
+    // no stencil, the test passes and nothing is written, as D3D11 does with no stencil target. The faces are set
+    // two-sided only when they differ. zfunc, zwrite, the bias and mode are the front's, for the back face then.
+    void set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFunc zfunc, bool zwrite, int bias_factor,
+                     int bias_units, SceGxmPolygonMode mode);
     uint8_t* transient(size_t size);
     SceGxmVertexProgram* vertex_program(GxmProgram* vs, const DrawCall& c, bool index32, bool& missing, int (&stream_of)[17]);
     SceGxmFragmentProgram* fragment_program(GxmProgram* ps, const GxmProgram* vs, const BlendState& b);
@@ -501,6 +521,10 @@ private:
     bool in_scene_ = false;
     GxmTexture* scene_color_ = nullptr;
     GxmTexture* scene_depth_ = nullptr;
+    bool scene_stencil_ = false;  // the scene's depth surface has stencil bits
+    // The context may hold stencil state other than "always pass, keep" or two-sided mode: draws without stencil set
+    // it back first. While no draw uses stencil it stays false, and those draws make no stencil calls at all.
+    bool stencil_dirty_ = false;
     int target_w_ = kDisplayWidth, target_h_ = kDisplayHeight;
     Viewport viewport_{0, 0, kDisplayWidth, kDisplayHeight};
     Viewport scissor_{0, 0, kDisplayWidth, kDisplayHeight};
@@ -1083,6 +1107,7 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         sceGxmDepthStencilSurfaceInit(&t->depth, f, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, aw, t->mem.ptr, nullptr);
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&t->depth, 0.0f);
         t->is_depth_target = true;
+        t->has_stencil = f == SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24;
         return t;
     }
     SceGxmTextureFormat tf;
@@ -1551,6 +1576,8 @@ void GxmDevice::begin_scene(bool readback_sync) {
     in_scene_ = true;
     scene_color_ = color_;
     scene_depth_ = depth_;
+    // The back buffer's depth is S8D24; a colour target without a depth target has no stencil.
+    scene_stencil_ = depth_ ? depth_->has_stencil : !color_;
     if (!color_ && !depth_ && !readback_sync) back_drawn_ = true;
     if (scene_color_) scene_color_->last_use = scene_number_;
     if (scene_depth_) scene_depth_->last_use = scene_number_;
@@ -1566,6 +1593,7 @@ bool GxmDevice::end_scene() {
     in_scene_ = false;
     scene_color_ = nullptr;
     scene_depth_ = nullptr;
+    scene_stencil_ = false;
     if (r < 0) {
         // Its notification may never come: its fence stays pending for good (ended_scenes_
         // doesn't reach it), so nothing its draws read is reused, and the device stops.
@@ -1625,15 +1653,64 @@ void GxmDevice::set_scissor(const Viewport& v) {
     apply_viewport();
 }
 
-void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool, uint8_t) {
-    if (!clear_vp_ || !clear_fp_color_ || !clear_fp_depth_ || (!color && !depth)) return;
+// Whether GXM's two-sided "front" state applies to clockwise primitives in window space (y down), the winding
+// sceGxmSetCullMode names. D3D's front faces are clockwise there unless front_ccw (the cull mapping in draw()). The
+// stencil probe (hosts/vita/main.cpp) checks which face each state reaches.
+constexpr bool kGxmFrontIsClockwise = false;
+
+void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFunc zfunc, bool zwrite, int bias_factor,
+                            int bias_units, SceGxmPolygonMode mode) {
+    if (!s || !s->enabled || !scene_stencil_) {
+        if (!stencil_dirty_) return;
+        sceGxmSetTwoSidedEnable(ctx_, SCE_GXM_TWO_SIDED_DISABLED);
+        sceGxmSetFrontStencilFunc(ctx_, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                                  SCE_GXM_STENCIL_OP_KEEP, 0xff, 0xff);
+        sceGxmSetFrontStencilRef(ctx_, 0);
+        stencil_dirty_ = false;
+        return;
+    }
+    // Unity's Stencil block gives both faces the same state unless it names Front/Back ops; then two-sided, with
+    // D3D's front face (the winding front_ccw says) on whichever GXM state reaches that winding.
+    const bool two_sided = !same_stencil_face(s->front, s->back);
+    const bool d3d_front_clockwise = !front_ccw;
+    const bool swap = two_sided && d3d_front_clockwise != kGxmFrontIsClockwise;
+    const StencilFace& f = swap ? s->back : s->front;
+    const StencilFace& b = swap ? s->front : s->back;
+    sceGxmSetFrontStencilFunc(ctx_, stencil_func(f.comp), stencil_op(f.fail), stencil_op(f.zfail), stencil_op(f.pass),
+                              s->read_mask, s->write_mask);
+    sceGxmSetFrontStencilRef(ctx_, s->ref);
+    if (two_sided) {
+        sceGxmSetTwoSidedEnable(ctx_, SCE_GXM_TWO_SIDED_ENABLED);
+        sceGxmSetBackStencilFunc(ctx_, stencil_func(b.comp), stencil_op(b.fail), stencil_op(b.zfail), stencil_op(b.pass),
+                                 s->read_mask, s->write_mask);
+        sceGxmSetBackStencilRef(ctx_, s->ref);
+        // Two-sided mode reads every per-face state from the back set for back faces.
+        sceGxmSetBackDepthFunc(ctx_, zfunc);
+        sceGxmSetBackDepthWriteEnable(ctx_, zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+        sceGxmSetBackDepthBias(ctx_, bias_factor, bias_units);
+        sceGxmSetBackPolygonMode(ctx_, mode);
+    } else {
+        sceGxmSetTwoSidedEnable(ctx_, SCE_GXM_TWO_SIDED_DISABLED);
+    }
+    stencil_dirty_ = true;
+}
+
+void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) {
+    if (!clear_vp_ || !clear_fp_color_ || !clear_fp_depth_ || (!color && !depth && !stencil)) return;
     begin_scene();
     if (!in_scene_) return;
-    // Colour inside the viewport; depth over the whole target (D3D's ClearDepthStencilView).
+    // Colour inside the viewport; depth and stencil over the whole target (D3D's ClearDepthStencilView).
+    const bool has_depth = scene_depth_ || !scene_color_;
+    const bool clear_depth = depth && has_depth;
+    const bool clear_stencil = stencil && scene_stencil_;
     Viewport saved = viewport_;
     bool saved_scissor = scissor_on_;
     scissor_on_ = false;
-    auto draw_quad = [&](SceGxmFragmentProgram* fp, bool write_depth) {
+    StencilState replace;  // the stencil clear: every pixel the quad covers gets s
+    replace.enabled = true;
+    replace.ref = s;
+    replace.front.pass = replace.back.pass = 2;  // Replace
+    auto draw_quad = [&](SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil) {
         // Each stage's default uniform buffer is reserved and checked on its own; a failed
         // reservation abandons this clear before anything is drawn.
         sceGxmSetVertexProgram(ctx_, clear_vp_);
@@ -1643,6 +1720,8 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
         sceGxmSetFrontDepthFunc(ctx_, SCE_GXM_DEPTH_FUNC_ALWAYS);
         sceGxmSetFrontDepthWriteEnable(ctx_, write_depth ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
         sceGxmSetFrontDepthBias(ctx_, 0, 0);
+        set_stencil(write_stencil ? &replace : nullptr, false, SCE_GXM_DEPTH_FUNC_ALWAYS, write_depth, 0, 0,
+                    SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
         void* vub = nullptr;
         void* fub = nullptr;
         int r = sceGxmReserveVertexDefaultUniformBuffer(ctx_, &vub);
@@ -1662,22 +1741,22 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
         r = sceGxmDraw(ctx_, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, linear_indices_, 3);
         if (r < 0) RERROR("gxm", "clear: sceGxmDraw failed: 0x%08x", unsigned(r));
         if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_number_;
-        if (scene_depth_ && write_depth) scene_depth_->last_use = scene_number_;
+        if (scene_depth_ && (write_depth || write_stencil)) scene_depth_->last_use = scene_number_;
     };
-    if (depth && (scene_depth_ || !scene_color_)) {
+    if (clear_depth || clear_stencil) {
         viewport_ = {0, 0, target_w_, target_h_};
         apply_viewport();
         if (color && saved.x == 0 && saved.y == 0 && saved.width == target_w_ && saved.height == target_h_) {
-            draw_quad(clear_fp_color_, true);
+            draw_quad(clear_fp_color_, clear_depth, clear_stencil);
             color = false;
         } else {
-            draw_quad(clear_fp_depth_, true);
+            draw_quad(clear_fp_depth_, clear_depth, clear_stencil);
         }
     }
     if (color) {
         viewport_ = saved;
         apply_viewport();
-        draw_quad(clear_fp_color_, false);
+        draw_quad(clear_fp_color_, false, false);
     }
     viewport_ = saved;
     scissor_on_ = saved_scissor;
@@ -1763,8 +1842,10 @@ void GxmDevice::draw(const DrawCall& c) {
     else if (st.cull == 1) cull = st.front_ccw ? SCE_GXM_CULL_CCW : SCE_GXM_CULL_CW;
     sceGxmSetCullMode(ctx_, cull);
     const bool has_depth = scene_depth_ || !scene_color_;
-    sceGxmSetFrontDepthFunc(ctx_, has_depth && st.ztest != 0 ? depth_func(st.ztest) : SCE_GXM_DEPTH_FUNC_ALWAYS);
-    sceGxmSetFrontDepthWriteEnable(ctx_, has_depth && st.zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+    const SceGxmDepthFunc zfunc = has_depth && st.ztest != 0 ? depth_func(st.ztest) : SCE_GXM_DEPTH_FUNC_ALWAYS;
+    const bool zwrite = has_depth && st.zwrite;
+    sceGxmSetFrontDepthFunc(ctx_, zfunc);
+    sceGxmSetFrontDepthWriteEnable(ctx_, zwrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
     sceGxmSetFrontDepthBias(ctx_, int(st.offset_factor), int(st.offset_units));
     if (st.scissor != scissor_on_) {
         scissor_on_ = st.scissor;
@@ -1780,6 +1861,7 @@ void GxmDevice::draw(const DrawCall& c) {
         mode = SCE_GXM_POLYGON_MODE_POINT;
     }
     sceGxmSetFrontPolygonMode(ctx_, mode);
+    set_stencil(&st.stencil, st.front_ccw, zfunc, zwrite, int(st.offset_factor), int(st.offset_units), mode);
 
     // Constants: each GXP uniform from its slot's bytes.
     for (int s = 0; s < 2; s++) {

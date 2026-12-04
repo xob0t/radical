@@ -31,6 +31,8 @@
 //             phases and the simulated mouse, driven through the input module
 //   device    review checks: the first scene's fence, damaged GXP cache entries, a 32-bit
 //             line strip, two read-backs of the presented frame in a row
+//   stencil   gfx::StencilState on GXM: UI.Mask's passes nested, a mid-scene stencil clear, wrap
+//             and invert, two-sided state, and a colour target with no depth target
 //   audio     a few of the game's clips through the mixer and sceAudioOut
 //
 // Output: ux0:data/radical-engine/log.txt and PNGs of read-back frames in the same folder.
@@ -601,6 +603,164 @@ void probe_line_strip32(gfx::Device* dev) {
                                                  " pixels lit across the middle, " + std::to_string(down) + " down it");
 }
 
+// Stencil (gfx::StencilState) on a 64x64 colour target with a D24S8 depth target, read back after each step, each
+// quadrant checked at its centre: UnityEngine.UI.Mask's push, child and pop passes nested two deep (Replace under
+// Always and under Equal with read and write masks, Zero), a stencil-only clear in the middle of the scene, IncrWrap
+// and Invert, two-sided state (which GXM state reaches D3D's front face), and a colour target with no depth target,
+// where stencil state changes nothing (D3D11 with no stencil view).
+void probe_stencil(gfx::Device* dev) {
+    const char* vs_src =
+        "void main(float2 position : POSITION, float4 color : COLOR, out float4 o : POSITION, out float4 c : COLOR) {\n"
+        "    o = float4(position, 0.5, 1.0);\n    c = color;\n}\n";
+    const char* fs_src = "float4 main(float4 c : COLOR) : COLOR { return c; }\n";
+    gfx::gxm::CompileResult v, f;
+    if (!gfx::gxm::compile(gfx::Stage::Vertex, vs_src, {}, v) || !gfx::gxm::compile(gfx::Stage::Fragment, fs_src, {}, f)) {
+        check(false, "stencil probe: programs don't compile: " + v.log + f.log);
+        return;
+    }
+    auto vs = dev->create_program(gfx::Stage::Vertex, v.gxp.data(), v.gxp.size());
+    auto ps = dev->create_program(gfx::Stage::Fragment, f.gxp.data(), f.gxp.size());
+    gfx::TextureDesc cd;
+    cd.width = cd.height = 64;
+    cd.render_target = true;
+    gfx::TextureDesc dd = cd;
+    dd.format = gfx::Format::D24S8;
+    auto rt = dev->create_texture(cd);
+    auto ds = dev->create_texture(dd);
+    auto bare = dev->create_texture(cd);  // a colour target with no depth target
+    if (!vs || !ps || !rt || !ds || !bare) {
+        check(false, "stencil probe: no programs or targets");
+        return;
+    }
+    struct Vertex {
+        float x, y;
+        uint8_t r, g, b, a;
+    };
+    std::vector<std::unique_ptr<gfx::Buffer>> keep;  // every draw's vertices live until the probe's end
+    // Triangles in clip space (y up), all of one colour, under `st`.
+    auto draw = [&](const std::vector<float>& xy, const uint8_t* rgba, const gfx::PipelineState& st) {
+        std::vector<Vertex> vx;
+        for (size_t i = 0; i + 1 < xy.size(); i += 2) vx.push_back({xy[i], xy[i + 1], rgba[0], rgba[1], rgba[2], rgba[3]});
+        keep.push_back(dev->create_buffer(gfx::BufferKind::Vertex, vx.size() * sizeof(Vertex), vx.data(),
+                                          gfx::BufferUsage::Static));
+        gfx::DrawCall c;
+        c.vs = vs.get();
+        c.ps = ps.get();
+        c.state = st;
+        gfx::VertexAttrib a[2];
+        a[0].semantic = gfx::Semantic::Position;
+        a[0].format = gfx::AttribFormat::Float32;
+        a[0].dim = 2;
+        a[1].semantic = gfx::Semantic::Color;
+        a[1].format = gfx::AttribFormat::UNorm8;
+        a[1].dim = 4;
+        a[1].offset = 8;
+        c.attribs = a;
+        c.attrib_count = 2;
+        c.streams[0] = {keep.back().get(), uint32_t(sizeof(Vertex)), 0};
+        c.stream_count = 1;
+        c.index_count = uint32_t(vx.size());
+        dev->draw(c);
+    };
+    auto draw_quad = [&](float x0, float y0, float x1, float y1, const uint8_t* rgba, const gfx::PipelineState& st) {
+        draw({x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1}, rgba, st);
+    };
+    // The pass state: no depth test, no cull, colour written unless `color` is false, and the stencil given.
+    auto state = [](uint8_t comp, uint8_t pass, uint8_t ref, uint8_t read, uint8_t write, bool color = true) {
+        gfx::PipelineState st;
+        st.ztest = 0;
+        st.zwrite = false;
+        st.cull = 0;
+        st.blend.write_mask = color ? 15 : 0;
+        st.stencil.enabled = true;
+        st.stencil.ref = ref;
+        st.stencil.read_mask = read;
+        st.stencil.write_mask = write;
+        st.stencil.front.comp = st.stencil.back.comp = comp;
+        st.stencil.front.pass = st.stencil.back.pass = pass;
+        return st;
+    };
+    enum : uint8_t { Never = 1, Equal = 3, NotEqual = 6, Always = 8 };
+    enum : uint8_t { Keep = 0, Zero = 1, Replace = 2, Invert = 5, IncrWrap = 6 };
+    const uint8_t red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 255}, blue[4] = {0, 0, 255, 255},
+                  white[4] = {255, 255, 255, 255}, black[4] = {0, 0, 0, 255}, yellow[4] = {255, 255, 0, 255},
+                  cyan[4] = {0, 255, 255, 255}, magenta[4] = {255, 0, 255, 255}, grey[4] = {128, 128, 128, 255};
+    std::vector<std::string> bad;
+    // Each quadrant's centre: top-left, top-right, bottom-left, bottom-right (rows top first).
+    auto expect = [&](gfx::Texture* t, const char* step, std::initializer_list<const uint8_t*> want) {
+        std::vector<uint8_t> px;
+        if (!dev->read_pixels(t, 0, 0, 64, 64, px)) {
+            bad.push_back(std::string(step) + ": no read-back");
+            return;
+        }
+        const int at[4][2] = {{16, 16}, {48, 16}, {16, 48}, {48, 48}};
+        const char* names[4] = {"top-left", "top-right", "bottom-left", "bottom-right"};
+        int i = 0;
+        for (const uint8_t* w : want) {
+            const uint8_t* p = &px[(size_t(at[i][1]) * 64 + at[i][0]) * 4];
+            bool same = true;
+            for (int k = 0; k < 3; k++) same = same && std::abs(int(p[k]) - int(w[k])) <= 2;
+            if (!same) {
+                char b[192];
+                std::snprintf(b, sizeof b, "%s: %s is %d,%d,%d, not %d,%d,%d", step, names[i], p[0], p[1], p[2], w[0],
+                              w[1], w[2]);
+                bad.push_back(b);
+            }
+            i++;
+        }
+    };
+    const float clear_black[4] = {0, 0, 0, 1};
+
+    // UI.Mask nested two deep, the passes as UnityEngine.UI.MaskUtilities and StencilMaterial make them.
+    dev->set_render_target(rt.get(), ds.get());
+    dev->clear(true, clear_black, true, 0, true, 0);
+    draw_quad(-1, -1, 0, 1, white, state(Always, Replace, 1, 255, 255, false));  // push 1: the left half
+    draw_quad(-1, -1, 1, 1, red, state(Equal, Keep, 1, 1, 0));                    // a child of 1
+    draw_quad(-1, 0, 1, 1, white, state(Equal, Replace, 3, 1, 3, false));         // push 2: the top half, inside 1
+    draw_quad(-1, -1, 1, 1, green, state(Equal, Keep, 3, 3, 0));                  // a child of 2
+    draw_quad(-1, 0, 1, 1, white, state(Equal, Replace, 1, 1, 3, false));         // pop 2
+    draw_quad(-1, -1, 0, 1, white, state(Always, Zero, 1, 255, 255, false));      // pop 1
+    draw_quad(-1, -1, 1, 1, white, state(NotEqual, Keep, 0, 255, 0));             // anything not popped: white
+    expect(rt.get(), "UI.Mask push/child/pop", {green, black, red, black});
+
+    // A stencil-only clear in the middle of a scene, then IncrWrap and Invert.
+    dev->set_render_target(rt.get(), ds.get());
+    dev->clear(true, clear_black, false, 0, false, 0);
+    dev->clear(false, clear_black, false, 0, true, 5);
+    draw_quad(0, -1, 1, 1, white, state(Always, IncrWrap, 0, 255, 255, false));  // the right half: 6
+    draw_quad(-1, -1, 1, 0, white, state(Always, Invert, 0, 255, 255, false));   // the bottom half: 250, 249
+    draw_quad(-1, -1, 1, 1, grey, state(Equal, Keep, 5, 255, 0));
+    draw_quad(-1, -1, 1, 1, cyan, state(Equal, Keep, 6, 255, 0));
+    draw_quad(-1, -1, 1, 1, yellow, state(Equal, Keep, 250, 255, 0));
+    draw_quad(-1, -1, 1, 1, magenta, state(Equal, Keep, 249, 255, 0));
+    expect(rt.get(), "stencil clear to 5, IncrWrap, Invert", {grey, cyan, yellow, magenta});
+
+    // Two-sided: the left triangle is clockwise on the target (y down), D3D's front face with front_ccw false; the
+    // right one is counter-clockwise. Front faces Replace (7), back faces Zero; stencil starts at 1.
+    dev->set_render_target(rt.get(), ds.get());
+    dev->clear(true, clear_black, true, 0, true, 1);
+    gfx::PipelineState two = state(Always, Replace, 7, 255, 255, false);
+    two.stencil.back.pass = Zero;
+    draw({-0.9f, 0.9f, -0.1f, 0.9f, -0.9f, -0.9f}, white, two);  // clockwise on the target
+    draw({0.1f, 0.9f, 0.1f, -0.9f, 0.9f, 0.9f}, white, two);     // counter-clockwise
+    draw_quad(-1, -1, 1, 1, red, state(Equal, Keep, 7, 255, 0));
+    draw_quad(-1, -1, 1, 1, green, state(Equal, Keep, 0, 255, 0));
+    // (16,16) is inside the left triangle, (48,16) inside the right one; the bottom centres are outside both.
+    expect(rt.get(), "two-sided (front Replace 7, back Zero)", {red, green, black, black});
+
+    // No depth target: stencil state changes nothing, as with no D3D11 stencil view.
+    dev->set_render_target(bare.get(), nullptr);
+    dev->clear(true, clear_black, true, 0, true, 0);
+    draw_quad(-1, -1, 1, 1, blue, state(Never, Replace, 1, 255, 255));
+    expect(bare.get(), "a colour target with no depth target ignores stencil", {blue, blue, blue, blue});
+
+    dev->set_render_target(nullptr, nullptr);
+    std::string list;
+    for (const std::string& b : bad) list += "; " + b;
+    check(bad.empty(), "stencil: UI.Mask nesting, mid-scene stencil clear, wrap and invert, two-sided, no depth target" +
+                           list);
+}
+
 // Two read-backs of the presented frame with no draw between see the same image.
 void probe_double_readback() {
     std::vector<uint8_t> a, b;
@@ -815,6 +975,7 @@ int main() {
     log_memory("device");
     probe_shader_cache(dev);
     probe_line_strip32(dev);
+    probe_stencil(dev);
     probe_builtin_cg(dev);
     load_game_cg();
 

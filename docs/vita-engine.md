@@ -79,7 +79,7 @@ The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$
   - Depth is not: GXM keeps it on chip, and its background value is 0, the far plane of Unity's reversed Z. The renderer clears depth at each camera anyway.
   - Render targets are linear A8B8G8R8 surfaces with a 32-pixel stride alignment. The same memory is a strided linear texture.
   - One `SceGxmRenderTarget` is made per size.
-- **Clear.** GXM has no clear command, so `clear` draws a triangle with an internal program: the colour inside the viewport, depth over the whole target, as D3D's ClearDepthStencilView does. The device doesn't come up without its clear programs. A clear whose uniform buffer can't be reserved draws nothing.
+- **Clear.** GXM has no clear command, so `clear` draws a triangle with an internal program: the colour inside the viewport, depth and stencil over the whole target, as D3D's ClearDepthStencilView does. The stencil clear is the triangle with stencil Always/Replace and the clear value as the reference. The device doesn't come up without its clear programs. A clear whose uniform buffer can't be reserved draws nothing.
 - **Programs.**
   - GXP blobs are registered with the shader patcher.
   - Vertex programs are patched per vertex layout: attribute formats, offsets, streams and strides. Fragment programs are patched per blend state. Both are cached; the probe scene needs 5 and 4.
@@ -97,7 +97,8 @@ The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$
   - depth test and write;
   - cull, with the winding flipped while drawing into a texture, as the renderer asks;
   - depth bias;
-  - scissor, through the region clip.
+  - scissor, through the region clip;
+  - stencil (`PipelineState::stencil`): the test, the fail, depth-fail and pass operations, the reference, and the read and write masks. Unity's CompareFunction and StencilOp values are GXM's order, so they map one to one (GXM's `INCR`/`DECR` saturate, `INCR_WRAP`/`DECR_WRAP` wrap). The faces are set two-sided only when the pass gives them different state; D3D's front face (the winding `front_ccw` names) then goes on the GXM state that reaches that winding, which the stencil probe checks. Stencil needs a depth surface with stencil bits: the back buffer's and D24S8 (and D32FS8, drawn as S8D24) depth targets. On a colour target with no depth target, or a D16 or D32F one, stencil state changes nothing, as D3D11 does with no stencil view. A draw without stencil makes no stencil call until a draw with stencil has run; it then sets the default back once (`stencil_dirty_`), so a game that never uses stencil (T2D) pays nothing. Like depth, stencil stays on chip: each scene starts at 0, and a scene split (a target change or a read-back) loses it.
 - **Textures.**
   - RGBA8 and BGRA8, R8, RG8, R16F, RG16F, RGBA16F, R32F and RG32F, and RGBA4444, all linear, mip 0 only.
   - BC1, BC3, BC4 and BC5 as UBC1 to 5, swizzled. The swizzle needs power-of-two sides and is checked for square textures.
@@ -118,7 +119,6 @@ The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$
 - **Not done yet:**
   - mip chains: linear mip layout, and GXM has no `GenerateMips`;
   - MSAA;
-  - stencil state;
   - depth that survives scene splits (force-store);
   - cube and 3D textures;
   - instancing;
@@ -179,6 +179,7 @@ The T2D port's `T2D_CRT_FAST` CRT variant is in the Cg too. The game's own CRTSh
   - A 32-bit line strip with indices 65536 and 65537 draws its horizontal line (58 pixels), not the vertical one that indices 0 and 1 would.
   - Two read-backs of the presented frame in a row agree (0 pixels differ).
   - Multi-touch phases and the simulated mouse, driven through the input module, because headless Vita3K has no touch input.
+- **Stencil** (2026-12-04, run `work/vita-engine/emu/20261204-032314-i42`, 458 passed, 0 failed): on a 64x64 target with a D24S8 depth target, UI.Mask's push, child and pop passes nested two deep as `MaskUtilities`/`StencilMaterial` make them (Replace under Always and under Equal with read and write masks, then Zero), a stencil-only clear in the middle of a scene, IncrWrap and Invert, two-sided state (front Replace, back Zero, on a clockwise and a counter-clockwise triangle), and a colour target with no depth target, where a Never test still draws. Each quadrant's centre is read back and compared.
 
 The images of the last runs, and what each showed, are in the game's port (T2D: t2d-radical `docs/vita-engine.md`). Each step writes a PNG (`frame0-screen.png`, `frame0-cam_rt.png`, `crt-screen.png`, `formats-bc1.png`), and Vita3K's own screenshots (`shot1/2.png`) show the display.
 
@@ -212,7 +213,7 @@ A game that keeps big decoded atlases can't fit them in the Vita's memory as the
 1. **A full console run** of this VPK, with the game's data staged on the console (2.3 GB for T2D), for the game's shader compile and cached load times. A run without data passed everything before the asset database.
 2. **The managed side**: done in [vita-game.md](vita-game.md). libil2cpp is linked, `il2cpp_api` is bound statically, the ARM icall thunks carry the icall's index, and a game build has one thread-creation wrap.
 3. **Texture substitution's next steps** ([texture-pack.md](texture-pack.md), "What's left"): loading a group's pages before the group's own first draw. A group's other pages are read ahead since loading ahead (texture-pack.md, "Loading ahead"). The Vita game host opens a port's texture pack with a budget from free CDRAM ([vita-game.md](vita-game.md), "The texture pack").
-4. **GXM features T2D doesn't need yet:** mip chains, stencil, MSAA, depth kept across scene splits, BC7 decode, non-square swizzle check, instancing.
+4. **GXM features T2D doesn't need yet:** mip chains, MSAA, depth and stencil kept across scene splits, BC7 decode, non-square swizzle check, instancing.
 5. **Batch rings.** The renderer's batch rings are 4 + 1 MiB; T2D writes at most 28 KiB a frame into them. Sizing them per platform would save about 4.5 MiB of LPDDR.
 6. **Audio peaks.** The audio output clamps. A limiter would keep T2D's 2x peaks from clipping audibly.
 7. **Input presses** on Vita3K's VNC mode (`vita3k key`), and on a console.
