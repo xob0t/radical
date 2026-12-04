@@ -79,6 +79,7 @@ include(runtime/render/render.cmake OPTIONAL)   # window, gfx device, render obj
 include(runtime/input/input.cmake OPTIONAL)     # input, frame pacing, screen and window behaviour
 include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outputs, audio icalls
 include(runtime/animation/animation.cmake OPTIONAL)  # the Animator: clips, state machines, events
+include(runtime/physics2d/physics2d.cmake OPTIONAL)  # Physics2D over Box2D, its icalls
 
 if(WIN32)
   # The PC host: runs the game's own GameAssembly.dll.
@@ -278,6 +279,17 @@ if(WIN32)
   target_compile_options(radical_default_format_test PRIVATE -Wall -Wextra)
   target_link_options(radical_default_format_test PRIVATE -static)
   add_test(NAME default_format COMMAND radical_default_format_test)
+  # Physics2D: polygon decomposition alone, then the world against the whole engine with no managed runtime loaded.
+  add_executable(radical_physics2d_geometry_test tests/physics2d/geometry_test.cpp runtime/physics2d/geometry.cpp)
+  target_include_directories(radical_physics2d_geometry_test PRIVATE runtime)
+  target_compile_options(radical_physics2d_geometry_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_physics2d_geometry_test PRIVATE -static)
+  add_test(NAME physics2d_geometry COMMAND radical_physics2d_geometry_test)
+  add_executable(radical_physics2d_test tests/physics2d/physics2d_test.cpp)
+  target_link_libraries(radical_physics2d_test PRIVATE radical_runtime)
+  target_compile_options(radical_physics2d_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_physics2d_test PRIVATE -static)
+  add_test(NAME physics2d COMMAND radical_physics2d_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 elseif(VITA AND RADICAL_VITA_GAME)

@@ -23,6 +23,7 @@
 #include "core/platform.h"
 #include "gfx/device.h"
 #include "input/input.h"
+#include "physics2d/physics2d.h"
 #include "player/player_loop.h"
 #include "player/report.h"
 #include "player/runtime_init.h"
@@ -1405,6 +1406,59 @@ bool active_in_hierarchy(const GameObject* go) {
     return go->active;
 }
 
+namespace {
+struct PhysicsMessage {
+    const MethodInfo* method = nullptr;
+    bool with_arg = false;
+};
+// A physics message's overload on a class: one parameter first, else none (cached).
+const PhysicsMessage& physics_message(Il2CppClass* klass, const char* message) {
+    static std::map<std::pair<Il2CppClass*, std::string>, PhysicsMessage> cache;
+    auto key = std::make_pair(klass, std::string(message));
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        PhysicsMessage f;
+        if ((f.method = find_message(klass, message, 1))) f.with_arg = true;
+        else f.method = find_message(klass, message, 0);
+        it = cache.emplace(key, f).first;
+    }
+    return it->second;
+}
+}  // namespace
+
+bool has_physics_message(const GameObject* go, const char* message) {
+    if (!go || go->destroyed || go->destroying || go->persistent_asset || !active_in_hierarchy(go)) return false;
+    for (Component* c : go->components) {
+        if (!c || c->class_id != ClassID::MonoBehaviour || c->destroying) continue;
+        if (Il2CppClass* klass = c->managed_class.load(std::memory_order_acquire))
+            if (physics_message(klass, message).method) return true;
+    }
+    return false;
+}
+
+void send_physics_message(GameObject* go, const char* message, Il2CppObject* arg) {
+    if (!go || go->destroyed || go->destroying || go->persistent_asset || !active_in_hierarchy(go)) return;
+    std::vector<int32_t> ids;
+    for (Component* c : go->components)
+        if (c && c->class_id == ClassID::MonoBehaviour) ids.push_back(c->instance_id);
+    for (int32_t id : ids) {
+        MonoBehaviour* mb = live_mono_behaviour(id);
+        if (!mb || mb->destroying || !mb->did_awake || !mb->game_object || !active_in_hierarchy(mb->game_object))
+            continue;
+        Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+        if (!klass) continue;
+        const PhysicsMessage& m = physics_message(klass, message);
+        if (!m.method) continue;
+        struct PhaseGuard {
+            std::string saved = icalls::current_phase();
+            ~PhaseGuard() { icalls::set_phase(saved); }
+        } guard;
+        icalls::set_phase(managed::class_full_name(klass) + "." + message);
+        void* args[1] = {arg};
+        send(mb, m.method, message, m.with_arg ? args : nullptr);
+    }
+}
+
 void send_hierarchy_message(GameObject* root, const char* message) {
     if (!root || root->destroyed || root->destroying || root->persistent_asset || !active_in_hierarchy(root)) return;
     std::vector<GameObject*> tree;
@@ -1836,6 +1890,7 @@ void dispatch_hierarchy_activity_change(const std::vector<int32_t>& tree_ids,
 
 void set_active(GameObject* go, bool active) {
     if (!go || go->active == active || go->destroying) return;
+    physics2d::mark_dirty(go);
     if (go->persistent_asset) {
         go->active = active;
         return;
@@ -1861,6 +1916,7 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
     if (!t || new_parent == t || t->parent == new_parent) return;
     if (new_parent && new_parent->is_child_of(t)) return;
     GameObject* go = t->game_object;
+    physics2d::mark_dirty(go);
     if (!go || go->persistent_asset || go->destroying) {
         t->set_parent(new_parent, world_position_stays);
         return;
@@ -1887,6 +1943,7 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
 void set_behaviour_enabled(Behaviour* b, bool enabled) {
     if (!b || b->enabled == enabled) return;
     b->enabled = enabled;
+    physics2d::behaviour_enabled_changed(b);
     // Selectables read their parent groups' enabled state (CanvasGroup.OnEnable/OnDisable notify them).
     if (b->class_id == ClassID::CanvasGroup && b->game_object && !b->persistent_asset)
         send_hierarchy_message(b->game_object, "OnCanvasGroupChanged");
@@ -3179,6 +3236,9 @@ int run(const Options& options) {
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourFixedUpdate);
             send_all(&Messages::fixed_update, "FixedUpdate", steps ? where + " step " + std::to_string(steps) : where);
             anim::update_fixed(state.fixed_delta_time, state.time_scale);  // FixedUpdate.DirectorFixedUpdate
+            player_loop::run_to(player_loop::Native::Physics2DFixedUpdate);
+            icalls::set_phase(where + " Physics2D");
+            physics2d::fixed_update(state.fixed_delta_time, state.fixed_time);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedFixedFrameRate);
             tick_coroutines(WaitKind::FixedUpdate, where);
             player_loop::end_fixed_step();
@@ -3189,6 +3249,8 @@ int run(const Options& options) {
         player_loop::end_fixed_steps();
         {
             profile::Scope timed(updates);
+            player_loop::run_to(player_loop::Native::Physics2DUpdate);
+            physics2d::frame_update(state.delta_time, state.time);
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourUpdate);
             send_all(&Messages::update, "Update", where);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedDynamicFrameRate);

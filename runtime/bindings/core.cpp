@@ -117,6 +117,23 @@ RADICAL_ICALL("UnityEngine.Bindings.BindingsAllocator::FreeNativeOwnedMemory(Sys
 
 // --- Object ------------------------------------------------------------------------------
 
+// Object.FindObjectFromInstanceID: how RaycastHit2D.collider, Collision2D.collider and ContactPoint2D turn the
+// EntityIds native code wrote into objects (6000.3 passes the EntityId by reference). Null for destroyed objects.
+RADICAL_ICALL("UnityEngine.Object::FindObjectFromInstanceID_Injected(UnityEngine.EntityId&)", intptr_t,
+              object_find_from_instance_id, (int32_t* id)) {
+    return id && *id ? managed::return_object(find_object(*id)) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Object::FindObjectFromInstanceIDThreadSafe_Injected(UnityEngine.EntityId&)", Il2CppObject*,
+              object_find_from_instance_id_thread_safe, (int32_t* id)) {
+    return id && *id ? managed::wrapper_of(find_object(*id)) : nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.Object::DoesObjectWithInstanceIDExist_Injected(UnityEngine.EntityId&)", bool,
+              object_instance_id_exists, (int32_t* id)) {
+    return id && *id && find_object(*id) != nullptr;
+}
+
 RADICAL_ICALL("UnityEngine.Object::GetOffsetOfInstanceIDInCPlusPlusObject()", int32_t, object_instance_id_offset, ()) {
     return instance_id_offset();
 }

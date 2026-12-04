@@ -59,6 +59,16 @@ enum class ClassID : int32_t {
     Canvas = 223,
     CanvasGroup = 225,
     SpriteMask = 331,
+    // Physics2D (runtime/physics2d).
+    Rigidbody2D = 50,
+    CircleCollider2D = 58,
+    PolygonCollider2D = 60,
+    BoxCollider2D = 61,
+    PhysicsMaterial2D = 62,
+    CompositeCollider2D = 66,
+    EdgeCollider2D = 68,
+    CapsuleCollider2D = 70,
+    PlatformEffector2D = 251,
     // Native objects the spike creates without modelling (RenderTexture, AudioSource, ...).
     Placeholder = -1,
 };

@@ -169,6 +169,15 @@ const char* class_id_name(ClassID id) {
         case ClassID::Canvas: return "Canvas";
         case ClassID::CanvasGroup: return "CanvasGroup";
         case ClassID::SpriteMask: return "SpriteMask";
+        case ClassID::Rigidbody2D: return "Rigidbody2D";
+        case ClassID::CircleCollider2D: return "CircleCollider2D";
+        case ClassID::PolygonCollider2D: return "PolygonCollider2D";
+        case ClassID::BoxCollider2D: return "BoxCollider2D";
+        case ClassID::PhysicsMaterial2D: return "PhysicsMaterial2D";
+        case ClassID::CompositeCollider2D: return "CompositeCollider2D";
+        case ClassID::EdgeCollider2D: return "EdgeCollider2D";
+        case ClassID::CapsuleCollider2D: return "CapsuleCollider2D";
+        case ClassID::PlatformEffector2D: return "PlatformEffector2D";
         case ClassID::Placeholder: return "Placeholder";
     }
     return "?";
@@ -373,6 +382,14 @@ bool Object::is_component() const {
         case ClassID::Canvas:
         case ClassID::CanvasGroup:
         case ClassID::SpriteMask:
+        case ClassID::Rigidbody2D:
+        case ClassID::CircleCollider2D:
+        case ClassID::PolygonCollider2D:
+        case ClassID::BoxCollider2D:
+        case ClassID::CompositeCollider2D:
+        case ClassID::EdgeCollider2D:
+        case ClassID::CapsuleCollider2D:
+        case ClassID::PlatformEffector2D:
             return true;
         case ClassID::Placeholder:
             return static_cast<const Placeholder*>(this)->component;
@@ -391,6 +408,7 @@ bool Object::is_component() const {
         case ClassID::Shader:
         case ClassID::RenderTexture:
         case ClassID::Sprite:
+        case ClassID::PhysicsMaterial2D:
             return false;
     }
     return false;
