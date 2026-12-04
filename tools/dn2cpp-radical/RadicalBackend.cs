@@ -772,6 +772,9 @@ internal sealed class RadicalBackend : IEmitBackend
         var byAssembly = new Dictionary<string, List<ClassInfo>>(StringComparer.Ordinal);
         var tiByClass = new Dictionary<ClassInfo, string>();
         var tiByFullName = new Dictionary<string, string>(StringComparer.Ordinal);
+        // A nested type's FullName is bare (empty namespace, simple name), so its declaring type comes from the
+        // metadata row: (module reader, TypeDef) -> the declaring class's TypeInfo, for non-generic and open definitions.
+        var tiByDef = new Dictionary<(MetadataReader, TypeDefinitionHandle), string>();
         int stubTiId = 0;
         var coreIncludeMethods = new HashSet<ClassInfo>();
         foreach (var cls in emitter.Classes.ToList())
@@ -810,6 +813,7 @@ internal sealed class RadicalBackend : IEmitBackend
 
             tiByClass[cls] = tiExpr;
             tiByFullName.TryAdd(cls.FullName, tiExpr);
+            if (!cls.Handle.IsNil && !IsClosedGenericClass(cls)) tiByDef.TryAdd((cls.Module.Reader, cls.Handle), tiExpr);
             if (!byAssembly.TryGetValue(asmName, out var list))
             {
                 list = new List<ClassInfo>();
@@ -1023,10 +1027,15 @@ internal sealed class RadicalBackend : IEmitBackend
                     parentTiExpr = "&dn2cpp_object_type";
                 }
 
+                // il2cpp_class_get_declaring_type: what finds nested classes (RuntimeInitializeOnLoads.json's
+                // Outer/Inner, the PlayerLoop system types) and names them Outer/Inner.
                 string declTiExpr = "nullptr";
-                int plusIdx = cls.FullName.LastIndexOf('+');
-                if (plusIdx > 0 && tiByFullName.TryGetValue(cls.FullName[..plusIdx], out string? dti))
-                    declTiExpr = dti;
+                if (!cls.Handle.IsNil)
+                {
+                    var declHandle = cls.Module.Reader.GetTypeDefinition(cls.Handle).GetDeclaringType();
+                    if (!declHandle.IsNil && tiByDef.TryGetValue((cls.Module.Reader, declHandle), out string? dti))
+                        declTiExpr = dti;
+                }
 
                 string cctorExpr = "nullptr";
                 var cctorMethod = cls.Methods.FirstOrDefault(x => x.Name == ".cctor");

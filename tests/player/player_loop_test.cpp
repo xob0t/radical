@@ -4,6 +4,8 @@
 // - the FixedUpdate subtree runs once per fixed step, and is skipped (what precedes it still runs) with no step;
 // - a native system the game removed doesn't stop the walk: its systems run at the next point reached;
 // - a tree set mid-frame takes effect at the next frame's start;
+// - the systems after EarlyUpdate's last native one run before the fixed-step state, with or without a step;
+// - dn2cpp: an exception out of one handler of a multicast UpdateFunction skips the rest of its list, as in .NET;
 // - RuntimeInitializeOnLoads.json: load types 4, 2, 3, 1, 0; Unity's classes before the game's in each; unknown keys
 //   and malformed files.
 #include <cstdio>
@@ -74,6 +76,8 @@ void frame(int steps) {
     mark("input");
     pl::run_to(Native::ScriptRunDelayedStartupFrame);
     mark("start");
+    pl::enter_fixed_update();
+    mark("fixedstate");  // Time reads fixed-step values from here until the steps end
     for (int s = 0; s < steps; s++) {
         pl::begin_fixed_step();
         pl::run_to(Native::ScriptRunBehaviourFixedUpdate);
@@ -147,18 +151,20 @@ int main() {
     frame(2);
     expect_eq(g_trace,
               "uTimeFirst [time] uTimeLast [input] [start] "
-              "uEarlyLast uFixedFirst [fixed] uFixedMid uFixedNested [fixedcoro] uFixedLast "
+              "uEarlyLast [fixedstate] uFixedFirst [fixed] uFixedMid uFixedNested [fixedcoro] uFixedLast "
               "uFixedFirst [fixed] uFixedMid uFixedNested [fixedcoro] uFixedLast "
               "uPre uUpdateFirst [update] [coro] uAfterCoro uBeforeParticles [late] uPostFirst [render] "
               "uPostLast uTopLevelLast [end] ",
-              "systems run at their places; the FixedUpdate subtree once per step");
+              "systems run at their places; the FixedUpdate subtree once per step; EarlyUpdate's last before the "
+              "fixed-step state");
 
     // 2. No fixed step: the subtree is skipped, what comes before it still runs.
     g_trace.clear();
     frame(0);
     expect_eq(g_trace,
               "uTimeFirst [time] uTimeLast [input] [start] "
-              "uEarlyLast uPre uUpdateFirst [update] [coro] uAfterCoro uBeforeParticles [late] uPostFirst [render] "
+              "uEarlyLast [fixedstate] uPre uUpdateFirst [update] [coro] uAfterCoro uBeforeParticles [late] "
+              "uPostFirst [render] "
               "uPostLast uTopLevelLast [end] ",
               "no fixed step: the FixedUpdate subtree is skipped");
 
@@ -184,13 +190,43 @@ int main() {
         frame(1);
         expect_eq(g_trace,
                   "uTimeFirst [time] uTimeLast [input] [start] "
-                  "uEarlyLast uFixedFirst [fixed] uFixedMid uFixedNested [fixedcoro] uFixedLast "
+                  "uEarlyLast [fixedstate] uFixedFirst [fixed] uFixedMid uFixedNested [fixedcoro] uFixedLast "
                   "[update] uPre uUpdateFirst [coro] uAfterCoro uBeforeParticles [late] uPostFirst [render] "
                   "uPostLast uTopLevelLast [end] ",
                   "a removed native system: its neighbours run at the next point reached");
     }
 
-    // 4. RuntimeInitializeOnLoads.json order.
+    // 4. A multicast UpdateFunction on dn2cpp (fake delegates: header, target, method, prev): the list runs oldest
+    //    first, and an exception out of one handler skips the handlers after it.
+    {
+        struct FakeDelegate {
+            void* header[2];
+            void* target;
+            void* method;
+            void* prev;
+        };
+        static std::string calls;
+        void (*first)(void*) = [](void*) { calls += "a "; };
+        void (*throws)(void*) = [](void*) {
+            calls += "b ";
+            throw 1;
+        };
+        void (*last)(void*) = [](void*) { calls += "c "; };
+        FakeDelegate a{{}, nullptr, reinterpret_cast<void*>(first), nullptr};
+        FakeDelegate b{{}, nullptr, reinterpret_cast<void*>(throws), &a};
+        FakeDelegate c{{}, nullptr, reinterpret_cast<void*>(last), &b};
+        calls.clear();
+        const bool ok = pl::call_dn2cpp_delegate_for_test(&c, sizeof(FakeDelegate::header));
+        expect(!ok, "dn2cpp multicast: the exception is reported");
+        expect_eq(calls, "a b ", "dn2cpp multicast: an exception skips the rest of the invocation list");
+        FakeDelegate b2{{}, nullptr, reinterpret_cast<void*>(first), &a};
+        FakeDelegate c2{{}, nullptr, reinterpret_cast<void*>(last), &b2};
+        calls.clear();
+        expect(pl::call_dn2cpp_delegate_for_test(&c2, sizeof(FakeDelegate::header)) && calls == "a a c ",
+               "dn2cpp multicast: every handler runs, oldest first");
+    }
+
+    // 5. RuntimeInitializeOnLoads.json order.
     {
         const std::string json = R"({"root":[
             {"assemblyName":"Game","nameSpace":"","className":"A","methodName":"After","loadTypes":0,"isUnityClass":false},

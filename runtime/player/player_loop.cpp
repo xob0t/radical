@@ -161,49 +161,26 @@ bool is_dn2cpp() { return il2cpp::il2cpp_array_data_ptr != nullptr; }
 std::map<std::string, Il2CppClass*> g_types;  // "Update" and "Update/ScriptRunBehaviourUpdate"
 bool g_types_indexed = false;
 
-bool in_group_table(const std::string& group, const char* name) {
-    for (const Group& g : kGroups) {
-        if (group != g.name) continue;
-        for (size_t i = 0; i < g.count; i++)
-            if (std::strcmp(system_name(g.systems[i]), name) == 0) return true;
-    }
-    return false;
-}
-
-// Finds the group types (UnityEngine.PlayerLoop.Update) and their nested system types. IL2CPP names a nested type's
-// declaring type. dn2cpp's class table doesn't (a nested type has an empty namespace and no declaring type), but it
-// lists a type's nested types right after it, so a nested system belongs to the group listed last before it.
+// Finds the group types (UnityEngine.PlayerLoop.Update) and their nested system types, by declaring type. (dn2cpp
+// builds record declaring types since RadicalBackend reads them from metadata; older builds need a rebuild.)
 void index_types() {
     if (g_types_indexed) return;
     g_types_indexed = true;
     const Il2CppImage* image = managed::find_image("UnityEngine.CoreModule.dll");
     if (!image) return;
-    const bool dn2cpp = is_dn2cpp();
-    std::string group;
     const size_t n = il2cpp::il2cpp_image_get_class_count(image);
     for (size_t i = 0; i < n; i++) {
         auto* k = const_cast<Il2CppClass*>(il2cpp::il2cpp_image_get_class(image, i));
         if (!k) continue;
         const char* name = il2cpp::il2cpp_class_get_name(k);
-        const char* ns = il2cpp::il2cpp_class_get_namespace(k);
         if (Il2CppClass* decl = il2cpp::il2cpp_class_get_declaring_type(k)) {
             const char* dns = il2cpp::il2cpp_class_get_namespace(decl);
             if (dns && std::strcmp(dns, "UnityEngine.PlayerLoop") == 0 && !il2cpp::il2cpp_class_get_declaring_type(decl))
                 g_types.emplace(std::string(il2cpp::il2cpp_class_get_name(decl)) + "/" + name, k);
             continue;
         }
-        if (ns && std::strcmp(ns, "UnityEngine.PlayerLoop") == 0) {
-            g_types.emplace(name, k);
-            group = name;
-            continue;
-        }
-        if (dn2cpp && (!ns || !*ns) && !group.empty()) {
-            // Obsolete systems (not in the table) are nested too; a global-namespace class after the last group
-            // only counts if its name is one of the group's systems.
-            if (in_group_table(group, name)) g_types.emplace(group + "/" + name, k);
-            continue;
-        }
-        group.clear();
+        const char* ns = il2cpp::il2cpp_class_get_namespace(k);
+        if (ns && std::strcmp(ns, "UnityEngine.PlayerLoop") == 0) g_types.emplace(name, k);
     }
     RLOG("playerloop", "UnityEngine.PlayerLoop: %zu types in UnityEngine.CoreModule", g_types.size());
 }
@@ -229,6 +206,9 @@ struct Node {
     int32_t descendants = 0;  // numSubSystems: every system below it, not just its children
     int row = -1;             // Radical's native system, or -1
     std::string label;
+    // Set once with the tree, so a frame's calls neither allocate nor look anything up:
+    std::string what;                    // "PlayerLoop <label>": names the system in phases and exception records
+    const MethodInfo* invoke = nullptr;  // IL2CPP: its delegate's Invoke
     uint64_t calls = 0;
 };
 
@@ -378,6 +358,7 @@ void label_tree(std::vector<Node>& tree) {
         Node& n = tree[i];
         if (n.label.empty()) n.label = "(no type)";
         if (parents.size() >= 2) n.label = tree[parents[1]].label + "/" + n.label;  // parents[0] is the root
+        n.what = "PlayerLoop " + n.label;
         parents.push_back(i);
     }
 }
@@ -411,6 +392,8 @@ void set_tree(Il2CppArray* arr) {
         node.label = type_label(type);
         if (type) node.type = il2cpp::il2cpp_gchandle_new(type, false);
         if (del) node.delegate = il2cpp::il2cpp_gchandle_new(del, false);
+        if (del && !is_dn2cpp())
+            node.invoke = il2cpp::il2cpp_class_get_method_from_name(il2cpp::il2cpp_object_get_class(del), "Invoke", 0);
         node.row = row_of_slot(node.update_function);
     }
     label_tree(tree);
@@ -448,31 +431,48 @@ void locate_anchors() {
 
 // --- Running the game's systems --------------------------------------------------------------------------------
 
-// Calls an UpdateFunction (a void() delegate). IL2CPP: its Invoke, exceptions caught and counted by managed::invoke.
-// dn2cpp: through its method pointer, as dn2cpp's generated delegate invokers do (prev first, then method(target)).
-void invoke_update_function(Il2CppObject* del, const std::string& what) {
-    if (!del) return;
+// dn2cpp: calls a delegate's invocation list the way dn2cpp's generated invokers do (prev first, then
+// method(target)). No catch here: as in .NET, an exception out of one handler skips the rest of the list.
+void call_dn2cpp_delegate(Il2CppObject* del, size_t header) {
+    auto* base = reinterpret_cast<uint8_t*>(del);
+    void* target = *reinterpret_cast<void**>(base + header);
+    void* method = *reinterpret_cast<void**>(base + header + sizeof(void*));
+    auto* prev = *reinterpret_cast<Il2CppObject**>(base + header + 2 * sizeof(void*));
+    if (prev) call_dn2cpp_delegate(prev, header);
+    if (method) reinterpret_cast<void (*)(void*)>(method)(target);
+}
+
+// The whole invocation list; false if an exception left it.
+bool call_dn2cpp_update_function(Il2CppObject* del, size_t header) {
+    try {
+        call_dn2cpp_delegate(del, header);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Calls a system's UpdateFunction (a void() delegate). IL2CPP: its Invoke, exceptions caught and counted by
+// managed::invoke. dn2cpp: through its method pointers, an exception counted here.
+void invoke_update_function(const Node& n, Il2CppObject* del) {
     if (!is_dn2cpp()) {
-        static std::map<Il2CppClass*, const MethodInfo*> invokes;
-        Il2CppClass* k = il2cpp::il2cpp_object_get_class(del);
-        auto it = invokes.find(k);
-        if (it == invokes.end()) it = invokes.emplace(k, il2cpp::il2cpp_class_get_method_from_name(k, "Invoke", 0)).first;
-        if (it->second) managed::invoke(it->second, del, nullptr, what.c_str());
+        if (n.invoke) managed::invoke(n.invoke, del, nullptr, n.what.c_str());
         return;
     }
     managed::DispatchScope dispatch;
-    const size_t hdr = managed::object_header_size();
-    auto* base = reinterpret_cast<uint8_t*>(del);
-    void* target = *reinterpret_cast<void**>(base + hdr);
-    void* method = *reinterpret_cast<void**>(base + hdr + sizeof(void*));
-    auto* prev = *reinterpret_cast<Il2CppObject**>(base + hdr + 2 * sizeof(void*));
-    if (prev) invoke_update_function(prev, what);
-    if (!method) return;
-    try {
-        reinterpret_cast<void (*)(void*)>(method)(target);
-    } catch (...) {
-        managed::record_exception(what.c_str(), "managed exception out of a PlayerLoop system (dn2cpp; no details)");
-    }
+    if (!call_dn2cpp_update_function(del, managed::object_header_size()))
+        managed::record_exception(n.what.c_str(), "managed exception out of a PlayerLoop system (dn2cpp; no details)");
+}
+
+// Sets the phase "<where> <what>" without allocating.
+void set_system_phase(const std::string& what) {
+    char buf[256];
+    size_t len = std::min(g_where.size(), sizeof buf - 1);
+    std::memcpy(buf, g_where.data(), len);
+    if (len < sizeof buf - 1) buf[len++] = ' ';
+    const size_t w = std::min(what.size(), sizeof buf - 1 - len);
+    std::memcpy(buf + len, what.data(), w);
+    icalls::set_phase(buf, len + w);
 }
 
 void run_range(size_t from, size_t to) {
@@ -480,7 +480,7 @@ void run_range(size_t from, size_t to) {
     if (from >= to) return;
     static profile::Counter* const counter = profile::counter("player: PlayerLoop systems");
     profile::Scope timed(counter);
-    std::string saved;
+    char saved[256];
     bool phase_set = false;
     for (size_t i = from; i < to; i++) {
         Node& n = g_active[i];
@@ -493,15 +493,14 @@ void run_range(size_t from, size_t to) {
         Il2CppObject* del = il2cpp::il2cpp_gchandle_get_target(n.delegate);
         if (!del) continue;
         if (!phase_set) {
-            saved = icalls::current_phase();
+            icalls::current_phase_copy(saved, sizeof saved);
             phase_set = true;
         }
         n.calls++;
-        std::string what = "PlayerLoop " + n.label;
-        icalls::set_phase(g_where + " " + what);
-        invoke_update_function(del, what);
+        set_system_phase(n.what);
+        invoke_update_function(n, del);
     }
-    if (phase_set) icalls::set_phase(saved);
+    if (phase_set) icalls::set_phase(saved, std::strlen(saved));
 }
 
 size_t subtree_end(size_t i) { return i + 1 + size_t(g_active[i].descendants); }
@@ -527,6 +526,14 @@ void run_to(Native n) {
     if (p < 0 || size_t(p) < g_cursor) return;
     run_range(g_cursor, size_t(p));
     g_cursor = size_t(p) + 1;
+}
+
+void enter_fixed_update() {
+    if (!g_has_delegates) return;
+    const int g = g_anchor_pos[size_t(Native::FixedUpdateGroup)];
+    if (g < 0 || g_cursor > size_t(g)) return;
+    run_range(g_cursor, size_t(g));
+    g_cursor = size_t(g);
 }
 
 void begin_fixed_step() {
@@ -585,6 +592,10 @@ void execute_synchronization_context_tasks() {
     if (method) managed::invoke(method, nullptr, nullptr, "UnitySynchronizationContext.ExecuteTasks");
 }
 
+bool call_dn2cpp_delegate_for_test(void* del, size_t header) {
+    return call_dn2cpp_update_function(static_cast<Il2CppObject*>(del), header);
+}
+
 void set_tree_for_test(const std::vector<TestSystem>& tree, void (*on_run)(size_t index)) {
     g_test_run = on_run;
     std::vector<Node> nodes(tree.size());
@@ -599,6 +610,7 @@ void set_tree_for_test(const std::vector<TestSystem>& tree, void (*on_run)(size_
         }
         if (t.fixed_group) n.loop_condition = intptr_t(&g_fixed_loop_condition);
         n.label = t.system ? t.system : (t.group ? t.group : "test");
+        n.what = "PlayerLoop " + n.label;
     }
     free_tree(g_pending);
     g_pending = std::move(nodes);

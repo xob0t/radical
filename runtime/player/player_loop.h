@@ -42,8 +42,11 @@ enum class Native {
 void begin_frame(const std::string& where);
 // Runs the managed systems up to (not including) native system `n`; nothing if `n` was already passed or removed.
 void run_to(Native n);
-// FixedUpdate: each fixed step runs the FixedUpdate subtree's managed systems (begin_fixed_step, run_to inside it,
-// end_fixed_step); after the frame's steps, end_fixed_steps() moves past the subtree (skipping it with no step).
+// FixedUpdate: enter_fixed_update() runs the managed systems before the FixedUpdate group (the rest of EarlyUpdate,
+// say) while Time still reads the frame's values, so call it before entering the fixed-step state. Each fixed step
+// then runs the FixedUpdate subtree's managed systems (begin_fixed_step, run_to inside it, end_fixed_step); after the
+// frame's steps, end_fixed_steps() moves past the subtree (skipping it with no step).
+void enter_fixed_update();
 void begin_fixed_step();
 void end_fixed_step();
 void end_fixed_steps();
@@ -67,5 +70,8 @@ struct TestSystem {
     bool fixed_group = false;
 };
 void set_tree_for_test(const std::vector<TestSystem>& tree, void (*on_run)(size_t index));
+// TEST-ONLY: calls a dn2cpp delegate's invocation list (a fake object: `header` bytes, then target, method and prev)
+// as a PlayerLoop system's is called. False if an exception left it.
+bool call_dn2cpp_delegate_for_test(void* del, size_t header);
 
 }  // namespace radical::player_loop
