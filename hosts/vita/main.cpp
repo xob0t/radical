@@ -37,7 +37,7 @@
 //   audio     a few of the data's clips through the mixer and sceAudioOut
 //
 // Output: ux0:data/radical-engine/log.txt and PNGs of read-back frames in the same folder.
-// Exits when done (the emulator's quit path, see the vita3k-debug skill, may crash after that).
+// Exits when done (Vita3K's quit path may crash after that).
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>

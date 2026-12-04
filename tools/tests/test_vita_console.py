@@ -162,6 +162,9 @@ class HostAndLock(unittest.TestCase):
                                          "RADICAL_TEST_LOCKS": str(self.other)})
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(device, "ancestors", lambda: set())  # the fake lock.py pids are nobody's parent
+        p.start()
+        self.addCleanup(p.stop)
         self.lock = self.home / "vita-device.lock"
         self.lock.write_text("radical: test 12:00\npid 4242 777\n", encoding="utf-8")
         self.env = {"RADICAL_LOCKS": "vita-device", "RADICAL_DEVICE_LOCK_PID": "4242 777",
@@ -207,22 +210,77 @@ class HostAndLock(unittest.TestCase):
             env = device.wrapper_env(FALLBACK, {"VITA_DEVICE_LOCK": str(self.lock)})
         self.assertEqual(env["VITA_DEVICE_LOCK"], str(self.other / "console-b.lock"))
 
-    def test_fallback_only_while_the_other_is_held(self):
+    def fallback_run(self):
+        """A run on FALLBACK, inside its own lock (lock.py pid 4243), while HOST's lock is held (pid 4242)."""
         lock_b = self.other / "console-b.lock"
         lock_b.write_text("radical: test 12:00\npid 4243 778\n", encoding="utf-8")
         env = dict(self.env, VITA_DEVICE_LOCK=str(lock_b), RADICAL_DEVICE_LOCK_PID="4243 778")
-        alive = lambda pid: {4242: 777, 4243: 778}.get(pid)
-        self.assertEqual(device.require_lock(FALLBACK, env, alive), lock_b)
+        return lock_b, env, (lambda pid: {4242: 777, 4243: 778}.get(pid))
+
+    def test_fallback_only_while_the_other_is_held(self):
+        lock_b, env, alive = self.fallback_run()
+        self.assertEqual(device.Console(FALLBACK, env=env, alive=alive, mine=set()).lock, lock_b)
         with self.assertRaises(device.Failed) as e:  # HOST's lock.py has ended: HOST is free, so use it
-            device.require_lock(FALLBACK, env, lambda pid: 778 if pid == 4243 else None)
+            device.Console(FALLBACK, env=env, alive=lambda pid: 778 if pid == 4243 else None, mine=set())
         self.assertIn("only while", str(e.exception))
         self.lock.unlink()
         with self.assertRaises(device.Failed):
-            device.require_lock(FALLBACK, env, alive)
+            device.Console(FALLBACK, env=env, alive=alive, mine=set())
         with self.assertRaises(device.Failed):
             device.wrapper_env(FALLBACK, {})
         self.lock.write_text("user: playing 12:00\n", encoding="utf-8")  # a `take` (no pid line) is held
-        self.assertEqual(device.require_lock(FALLBACK, env, alive), lock_b)
+        self.assertEqual(device.Console(FALLBACK, env=env, alive=alive, mine=set()).lock, lock_b)
+
+    def test_fallback_refused_to_the_run_holding_the_other_lock(self):
+        """Holding HOST's lock and starting a FALLBACK run under it (or wrapping one inside it) isn't "HOST is busy"."""
+        lock_b, env, alive = self.fallback_run()
+        with self.assertRaises(device.Failed) as e:
+            device.Console(FALLBACK, env=env, alive=alive, mine={4242, 1})  # HOST's lock.py is an ancestor
+        self.assertIn("this run holds it", str(e.exception))
+        with mock.patch.object(device, "process_start", alive), mock.patch.object(device, "ancestors", lambda: {4242}):
+            with self.assertRaises(device.Failed):
+                device.wrapper_env(FALLBACK, {})
+        with mock.patch.object(device, "process_start", alive), mock.patch.object(device, "ancestors", lambda: {99}):
+            self.assertEqual(device.wrapper_env(FALLBACK, {})["VITA_DEVICE_LOCK"], str(lock_b))
+
+    def test_fallback_run_ends_cleanly_after_the_other_lock_goes(self):
+        """Admission only: once a FALLBACK run has started, HOST's lock going free (its run ended) doesn't stop the
+        run's commands, so its end quits the title and removes its marker under FALLBACK's own lock."""
+        lock_b, env, alive = self.fallback_run()
+        c = device.Console(FALLBACK, env=env, alive=alive, mine=set())
+        self.lock.unlink()  # HOST's run ended mid-way
+        sent, removed = [], []
+
+        class Sock:
+            def __init__(self, *a, **k):
+                self.out = [b""]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def sendall(self, data):
+                sent.append(data.decode().strip())
+
+            def settimeout(self, t):
+                pass
+
+            def recv(self, n):
+                return b""
+
+        ftp = mock.Mock()
+        ftp.delete.side_effect = lambda path: removed.append(path)
+        with mock.patch.object(socket, "create_connection", Sock), mock.patch.object(ftplib, "FTP", lambda: ftp), \
+                mock.patch.object(device, "app_status", lambda con: "none"), \
+                mock.patch.object(device.time, "sleep", lambda t: None):
+            self.assertTrue(device.end_run(c, "TEST00001"))
+        self.assertIn("quit all", sent)
+        self.assertEqual(removed, [f"{device.RUNS}/TEST00001"])
+        lock_b.unlink()  # FALLBACK's own lock is what every step checks
+        with self.assertRaises(device.Failed):
+            c.cmd("perf")
 
     def test_fallback_needs_its_own_lock(self):
         lock_b = self.other / "console-b.lock"

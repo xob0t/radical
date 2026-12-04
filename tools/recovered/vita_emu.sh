@@ -53,7 +53,7 @@
 # ux0:), config/config.yml (the template of each instance's config), fw/, apps/, inst/<n>/ (each instance's
 # config and ux0 data), radical/locks/ and out/ (the runs).
 #
-# Shared emulator rules (the vita3k-debug skill):
+# Shared emulator rules (every session running instances on the Vita host follows them):
 # - --instance must be >= 1 (instance 0 uses the shared default config and container name 'vita3k').
 # - The client holds the vita3k-<n> lock (tools/vita-console/lock.py, the same lock file the other sessions on the
 #   Vita host take) through the fetch, and a single ssh session on the Vita host holds both the remote instance lock

@@ -48,6 +48,8 @@ def load(env=None):
         text = p.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return {}
+    except OSError as e:  # a folder, a file that can't be read
+        raise Missing(f"the local config {p} can't be read ({e.strerror or e}); it must be a JSON file ({DOC})") from None
     try:
         data = json.loads(text)
     except ValueError as e:

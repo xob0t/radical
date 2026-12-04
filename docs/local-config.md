@@ -12,7 +12,8 @@ share it:
 prints a value. A missing file is an empty configuration: a tool that needs a value refuses and names the key.
 
 Notes for agents that belong to one PC (which console to use when, who else uses the hardware) go in
-`AGENTS.local.md` at the root of a checkout. It is gitignored; `CLAUDE.md` includes it when it is there.
+`AGENTS.local.md` at the root of the main checkout, the parent of `git rev-parse --path-format=absolute
+--git-common-dir` (worktrees share it). It is gitignored; `CLAUDE.md` includes it when it is in the checkout itself.
 
 ## Schema
 

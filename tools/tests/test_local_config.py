@@ -61,6 +61,10 @@ class LocalConfig(unittest.TestCase):
             self.file.write_text(text, encoding="utf-8")
             with self.subTest(text=text), self.assertRaises(lc.Missing):
                 lc.load(self.env)
+        folder = dict(self.env, RADICAL_LOCAL_CONFIG=str(self.d))  # a folder, not a file
+        with self.assertRaises(lc.Missing) as e:
+            lc.load(folder)
+        self.assertIn("can't be read", str(e.exception))
 
     def test_expand(self):
         self.assertEqual(lc.expand("%KIT%/a.lock", self.env), Path("K:/kit/a.lock"))

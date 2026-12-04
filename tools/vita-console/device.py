@@ -133,7 +133,7 @@ def devices():
         raise Failed(str(e)) from None
     seen = {}
     for host, (lock, other) in out.items():
-        key = os.path.normcase(os.path.abspath(lock))
+        key = os.path.normcase(os.path.realpath(lock))
         if key in seen:
             raise Failed(f"consoles {seen[key]} and {host} share the lock file {lock} in the local config: each "
                          "console needs its own")
@@ -160,29 +160,80 @@ def lock_file(host):
     return _entry(host)[0]
 
 
-def _held(lock, alive=None):
-    """Whether a lock file is held: it is there, and the lock.py its pid line names (if it has one) is alive."""
+def _holder(lock, alive=None):
+    """Who holds a lock file: None when it is free (no file, or the lock.py its pid line names has ended), the pid of
+    that live lock.py, or 0 for a lock with no pid line (`lock.py take`: held, by no process)."""
     try:
         text = lock.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return False
+        return None
     m = re.search(r"^pid (\d+) (\d+)\s*$", text, re.M)
-    return m is None or (alive or process_start)(int(m[1])) == int(m[2])
+    if m is None:
+        return 0
+    return int(m[1]) if (alive or process_start)(int(m[1])) == int(m[2]) else None
 
 
-def check_fallback(host, alive=None):
-    """A console marked only_while_held may be used only while that other console's lock is held; Failed otherwise."""
+def ancestors():
+    """The pids of this process's parent, its parent, and so on (a Toolhelp snapshot; empty off Windows)."""
+    if os.name != "nt":
+        return set()
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32), ("th32ProcessID", ctypes.c_uint32),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", ctypes.c_uint32),
+                    ("cntThreads", ctypes.c_uint32), ("th32ParentProcessID", ctypes.c_uint32),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", ctypes.c_uint32),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(Entry)]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    snap = k.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        raise Failed(f"can't list processes (error {ctypes.get_last_error()}) to check the console's fallback rule")
+    parent = {}
+    try:
+        e = Entry()
+        e.dwSize = ctypes.sizeof(Entry)
+        ok = k.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            parent[e.th32ProcessID] = e.th32ParentProcessID
+            ok = k.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k.CloseHandle(snap)
+    out, pid = set(), os.getpid()
+    while pid in parent and len(out) < 256:
+        pid = parent[pid]
+        if not pid or pid in out:
+            break
+        out.add(pid)
+    return out
+
+
+def check_fallback(host, alive=None, mine=None):
+    """Admission to a console marked only_while_held: the other console's lock must be held, and by another run, not
+    by a lock.py this process runs under (mine: ancestors, for tests). Failed otherwise. Only wrapper_env and Console
+    check it, when a run starts: the other console's lock going free during the run doesn't stop the run, which still
+    quits its title and clears its marker under its own lock."""
     other = _entry(host)[1]
-    if other is not None and not _held(lock_file(other), alive):
+    if other is None:
+        return
+    holder = _holder(lock_file(other), alive)
+    if holder is None:
         raise Failed(f"{host} is used only while {other}'s lock is held (the local config's only_while_held), and "
                      f"{other} is free: use {other}")
+    if holder and holder in (ancestors() if mine is None else mine):
+        raise Failed(f"{host} is used only while another run holds {other}'s lock, and this run holds it "
+                     f"(lock.py, pid {holder}): use {other}")
 
 
 def wrapper_env(host, env=None):
     """The environment to start `lock.py run vita-device` (LOCK_TOOL) with for this host: VITA_DEVICE_LOCK names
     the host's own lock file, whatever the caller's environment said."""
     lock = lock_file(host)
-    check_fallback(host)
+    check_fallback(host)  # admission (a fallback console)
     out = dict(os.environ if env is None else env)
     out["VITA_DEVICE_LOCK"] = str(lock)
     return out
@@ -224,7 +275,6 @@ def require_lock(host, env=None, alive=None):
     alive: process_start, for tests."""
     env = os.environ if env is None else env
     want = lock_file(host)
-    check_fallback(host, alive)
     prefix = next((p for p in RECEIPT_PREFIXES if LOCK in (env.get(f"{p}_LOCKS") or "").split(",")), None)
     if prefix is None:
         raise Failed(f"run this inside `python -I {LOCK_TOOL.relative_to(ROOT).as_posix()} run {LOCK} ...`, started "
@@ -533,9 +583,10 @@ def prune(c, dest, keep, owner, record, current_tmp=None):
 
 
 class Console:
-    def __init__(self, host, agent_vpk=AGENT_VPK, env=None, alive=None):
+    def __init__(self, host, agent_vpk=AGENT_VPK, env=None, alive=None, mine=None):
         self._env, self._alive = env, alive
         self.lock = require_lock(host, env, alive)
+        check_fallback(host, alive, mine)  # admission only: every later step checks this console's own lock
         self.host = host
         self.agent_vpk = Path(agent_vpk)
         self._ftp = None

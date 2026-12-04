@@ -41,7 +41,7 @@ The user works on this PC while agents run.
 
 ## Shared hardware
 
-The consoles and the Vita build/Vita3K host may be shared with other sessions. Which console addresses the tools may drive, the lock file each one is bound to, and the Vita host come from the local config, outside the repo ([docs/local-config.md](docs/local-config.md)). Notes that belong to one PC go in `AGENTS.local.md` (gitignored; `CLAUDE.md` includes it when it is there). Release every lock when you're done.
+The consoles and the Vita build/Vita3K host may be shared with other sessions. Which console addresses the tools may drive, the lock file each one is bound to, and the Vita host come from the local config, outside the repo ([docs/local-config.md](docs/local-config.md)). Notes that belong to one PC go in `AGENTS.local.md` (gitignored) in the main checkout: the parent of `git rev-parse --path-format=absolute --git-common-dir`, which a worktree shares. Read it before touching consoles, the Vita host or locks; `CLAUDE.md` includes it only when it is in the checkout you work in. Release every lock when you're done.
 - Take a console's lock through Radical's own `python -I tools/vita-console/lock.py`, started with `device.wrapper_env(host)` so it takes that console's own lock file ([docs/vita-console.md](docs/vita-console.md)). Never drive one console while holding another's lock.
 - Give every console helper an explicit host. Don't give it a default address, and don't write addresses, host names or local paths into tracked files.
 

@@ -13,6 +13,7 @@ real locks are never taken: VITA_DEVICE_LOCK and RADICAL_VITA3K_LOCKS point ever
 """
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -75,6 +76,28 @@ class Lock(unittest.TestCase):
         self.assertEqual(lock.ENV_PREFIX, "RADICAL")
         self.assertIn(lock.ENV_PREFIX, device.RECEIPT_PREFIXES)
         self.assertEqual(device.LOCK_TOOL.resolve(), LOCK_PY.resolve())
+
+    def test_fallback_refused_inside_the_other_consoles_run(self):
+        """device.py's only_while_held on real processes: a run that holds the primary console's lock (its lock.py is
+        an ancestor) is refused the fallback console; the primary being held by that very run isn't "busy"."""
+        config = self.d / "local.json"
+        config.write_text(json.dumps({"consoles": {
+            "192.0.2.10": {"lock": self.env["VITA_DEVICE_LOCK"]},
+            "192.0.2.11": {"lock": str(self.d / "b.lock"), "only_while_held": "192.0.2.10"}}}), encoding="utf-8")
+        self.env["RADICAL_LOCAL_CONFIG"] = str(config)
+        code = ("import importlib.util, sys\n"
+                "s = importlib.util.spec_from_file_location('d', sys.argv[1])\n"
+                "d = importlib.util.module_from_spec(s)\n"
+                "s.loader.exec_module(d)\n"
+                "try:\n"
+                "    d.wrapper_env('192.0.2.11')\n"
+                "except d.Failed as e:\n"
+                "    print(e)\n"
+                "    sys.exit(3)\n")
+        r = self.lock_py("run", "vita-device", "alice: test", "--", sys.executable, "-I", "-c", code,
+                         str(TOOLS / "device.py"))
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("this run holds it", r.stdout)
 
     def test_take_release_wait_status(self):
         f = self.d / "vita3k" / "vita3k-7.lock"
