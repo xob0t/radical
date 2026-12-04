@@ -47,7 +47,7 @@
 // queued for a play, no stream that plays is below half, and no read the frame waits for is in
 // progress or ended in the last kPrimeQuietMs (core/foreground_io.h: a scene's first frames read
 // pages in bursts), with kPrimeGapMs between two primes so other reads get the disk. It waits on its
-// condition variable, so a play queued meanwhile wakes it and is read at once; and it never starts a
+// wake-up (load_wake_), so a play queued meanwhile wakes it and is read at once; and it never starts a
 // prime while one of those conditions holds, however long it lasts.
 // The queue is the shortest clips first (by their declared length): sound effects, whose delay to
 // the first sample is heard, before music. A prime keeps the clip's header and, of its start, what a
@@ -69,7 +69,6 @@
 #include <atomic>
 #include <climits>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -316,6 +315,8 @@ public:
     PrimeStats prime_stats();
     static constexpr int kPrimeGapMs = 4;
     static constexpr int kPrimeQuietMs = 50;
+    // The streamer and the in-memory worker look again at least this often with nothing to do.
+    static constexpr int kWorkerIdleMs = 4;
 
     // Called after each stream is opened and each clip read by the loader, on the thread that did it
     // (tracing). Set before any play.
@@ -456,13 +457,13 @@ private:
     std::atomic<int> frame_starts_{0};
     std::atomic<int64_t> frame_delay_max_{0};
     // Streamer (file-backed streams) and dedicated in-memory decode worker (never waits on disk I/O).
-    std::mutex streams_mutex_;  // guards streams_, streamer_epoch_, and mem_epoch_
-    std::condition_variable streamer_cv_;
-    uint64_t streamer_epoch_ = 0;  // bumped under streams_mutex_ whenever file-stream work arrives
+    std::mutex streams_mutex_;  // guards streams_
+    // Notified whenever work for the streamer (file-backed streams) or the in-memory worker arrives; each sleeps on
+    // its own between passes (at most kWorkerIdleMs), never on a condition variable (platform::WakeSignal).
+    platform::WakeSignal streamer_wake_;
     platform::NativeThread streamer_;  // never runs managed code: not a GC thread on the Vita
     std::mutex mem_start_mutex_;
-    std::condition_variable mem_cv_;
-    uint64_t mem_epoch_ = 0;  // bumped under streams_mutex_ whenever in-memory stream work arrives
+    platform::WakeSignal mem_wake_;
     platform::NativeThread mem_worker_;
     std::atomic<bool> mem_running_{false};
     bool mem_start_warned_ = false;  // guarded by mem_start_mutex_
@@ -476,7 +477,7 @@ private:
     // Loader.
     void upgrade_clip(const std::shared_ptr<const ClipAudio>& clip);
     std::mutex load_mutex_;
-    std::condition_variable load_cv_;
+    platform::WakeSignal load_wake_;  // notified whenever a queue below gets a clip, and at the end
     std::vector<std::shared_ptr<const ClipAudio>> load_queue_;
     std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;
     struct Prime {

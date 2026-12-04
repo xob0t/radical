@@ -1869,7 +1869,7 @@ void audio_review_fixes_tests() {
         }
         ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
     }
-    // 3a. Loader-to-streamer handoff uses an epoch predicate so notifications during a pass aren't lost.
+    // 3a. Loader-to-streamer handoff: a wake-up during a pass is kept (platform::WakeSignal), so none is lost.
     {
         BankSpec spec;
         spec.samples = 10000;

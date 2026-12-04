@@ -13,6 +13,7 @@
 
 #include "audio/audio.h"
 #include "core/log.h"
+#include "core/native_thread.h"
 #include "core/object.h"
 #include "core/platform.h"
 #include "core/profile.h"
@@ -35,8 +36,13 @@ std::vector<float> g_all;     // work ms of every frame after kSkipFrames
 int g_window_first = -1;
 int64_t g_last_gc_used = -1;
 int g_slow_logged = 0;
+int g_thread_lines = 0;
 constexpr float kSlowMs = 50.0f;  // frames slower than this get their own line
 constexpr int kSlowLines = 200;   // at most this many
+// Frames slower than this also say which threads had the CPU (platform::thread_report; the PS Vita only), at most
+// kThreadLines times: a stalled main thread is often one that a busy thread of higher priority keeps off its core.
+constexpr float kThreadMs = 250.0f;
+constexpr int kThreadLines = 60;
 constexpr int kStartupFrames[] = {0, 100};  // frames whose end gets a "start-up" line
 
 // The per-frame record (frames.tsv, player/frame_record.h): kColumns values a frame, then the host's.
@@ -324,6 +330,13 @@ void frame_end(int frame, double work_seconds) {
                  mib(double(gc_used)), gc_used < g_last_gc_used ? " (a collection ran)" : "");
         else
             RLOG("stats", "slow frame %d: %.1f ms; GC used unavailable", frame, ms);
+    }
+    if (ms >= kThreadMs && frame > 0 && g_thread_lines < kThreadLines) {
+        const std::string threads = platform::thread_report();
+        if (!threads.empty()) {
+            g_thread_lines++;
+            RLOG("stats", "slow frame %d: %s", frame, threads.c_str());
+        }
     }
     g_last_gc_used = gc_used;
     profile::frame_end(frame, ms);

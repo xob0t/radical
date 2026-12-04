@@ -14,7 +14,8 @@
 // the kernel refuses or limits VM threads. They take their creator's priority (the game thread's,
 // as std::threads on pthreads did) and any core. Managed threads still go through pthreads and the wrap.
 //
-// The body may use std::mutex and std::condition_variable (pthread-embedded's). It starts with
+// The body may use std::mutex and std::condition_variable (pthread-embedded's), but a worker that sleeps
+// between passes with a timeout uses WakeSignal (below), not a condition variable's wait_for. It starts with
 // cancellation turned off for its implicit pthread handle, so pthread-embedded's waits don't look for
 // the per-thread data only its own pthread_create sets up. Calling pthread_setcancelstate allocates
 // an implicit pte_thread_t and its cancellation mutex's kernel semaphore, which vitasdk's
@@ -25,15 +26,61 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <type_traits>
 #include <utility>
 
 #ifndef __vita__
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #endif
 
 namespace radical::platform {
+
+// A worker's wake-up: notify() from any thread; wait() or wait_for() returns once notified, or after the timeout. A
+// notify made while nobody waits is kept (once: several count as one), so a worker that looks for work, finds none
+// and then waits can't miss what was queued in between.
+//
+// PS Vita: a kernel semaphore (count 0 or 1), so a wait is one sceKernelWaitSema whose timeout the kernel keeps. A
+// std::condition_variable::wait_for goes through libstdc++'s clock conversion and pthread-embedded's emulated
+// condition variable; on a console an audio worker's 4 ms waits there each took their 4 ms with the thread running
+// the whole time, and at a priority above the game thread's that kept the game off its core (0.2 to 6 s frames).
+class WakeSignal {
+public:
+    WakeSignal();
+    ~WakeSignal();
+    WakeSignal(const WakeSignal&) = delete;
+    WakeSignal& operator=(const WakeSignal&) = delete;
+
+    void notify();
+    // Until notified. True if notified (false only if the signal couldn't be made).
+    bool wait();
+    // Until notified or `seconds` passed (a value <= 0 only takes a pending notify). True if notified.
+    bool wait_for(double seconds);
+
+private:
+#ifdef __vita__
+    int sema_ = -1;
+#else
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool set_ = false;
+#endif
+};
+
+// The process's threads, for reports of where the CPU went (PS Vita: kernel thread UIDs). NativeThread notes its
+// own; a host notes its main thread, and the GC's sceKernelCreateThread wrap notes every other one
+// (radical_note_thread, a weak C symbol there). Any thread; at most kMaxNotedThreads are kept, and a
+// full table reuses the slots of threads that have ended. Elsewhere a no-op.
+constexpr size_t kMaxNotedThreads = 64;
+void note_thread(int uid);
+// One line: the noted threads that ran the most since the last call (or since they started), the CPU time of each,
+// its priority, the core it last ran on and what it waits for; and the wall time since the last call. Empty on
+// platforms without per-thread CPU time. Call it from one thread only.
+std::string thread_report(size_t top = 6);
 
 class NativeThread {
 public:
