@@ -575,7 +575,10 @@ RADICAL_DN2CPP_EXPORT void il2cpp_set_commandline_arguments(int argc, const char
     (void)basedir;
 }
 RADICAL_DN2CPP_EXPORT void il2cpp_set_find_plugin_callback(Il2CppSetFindPlugInCallback method) { g_plugin_cb = method; }
-RADICAL_DN2CPP_EXPORT void il2cpp_register_log_callback(Il2CppLogCallback method) { g_log_cb = method; }
+RADICAL_DN2CPP_EXPORT void il2cpp_register_log_callback(Il2CppLogCallback method) {
+    g_log_cb = method;
+    dn2cpp_set_diag_sink(method);
+}
 
 #ifdef RADICAL_DN2CPP_WRAP_PINVOKE
 namespace {
