@@ -1,27 +1,44 @@
 # Game packs
 
-Radical's recovered-IL pipeline (`tools/recovered/build.py`, see [recovered.md](recovered.md)) knows nothing about any one game. A game's port gives it a **game pack**: a folder with a manifest, `game-pack.json`, and the files the manifest names. The pack says which assemblies to build, which repair rules and passes to run on them, which methods the compile gate may stub, which assemblies to replace with the port's own code, what the written IL must not name, which builds of the game the rules were written for, and where the toolchain is.
+Radical's build pipeline (`tools/recovered/build.py`, see [recovered.md](recovered.md) and [aot-runtime.md](aot-runtime.md)) knows nothing about any one game. A game's port gives it a **game pack**: a folder with a manifest, `game-pack.json`, and the files the manifest names. The pack says whether the game ships as IL2CPP or Mono, which builds are approved, which assemblies to build, which repair rules and passes to run on them, which methods the compile gate may stub, which assemblies to replace or add from the port's own code, what the written IL must not name, and where the toolchain is.
 
 ```
 python -I tools/recovered/pack.py <pack folder>                 # loads and checks it, prints a summary
-python -I tools/recovered/build.py --pack <pack folder> [--work <dir>] [stage ...]
+python -I tools/recovered/build.py --pack <pack folder> [--work <dir>] [--backend dn2cpp] [stage ...]
 ```
 
 A port usually wraps `build.py` in a script of its own that finds Radical (`tools/port_locate.py`, "Port helpers" below), sets the environment variables its manifest uses, and passes `--pack` and its own `--work`. `build.py` takes no abbreviated options (`--pa` is an error, not `--pack`), so a wrapper that fixes those two only has to refuse `--pack`, `--work` and their `=` forms.
 
+## Scripting modes and tested Unity versions
+
+A game pack supports two scripting modes via `game.scripting`:
+
+- **`"il2cpp"` (default — recovered-IL path):** For games that ship only an IL2CPP binary (`GameAssembly.dll` + `global-metadata.dat`). `recover` verifies the binary and metadata hashes and runs Rewind to recover IL; `repair` runs recovery rules, port passes, shape passes, replacements, and forbidden-assembly checks; downstream stages link and AOT-compile with `--backend dn2cpp` (the PS Vita's only backend and its default, also supported on PC) or, on PC only, `--backend il2cpp` (Unity's `il2cpp.exe`, PC's default).
+- **`"mono"` (direct-Mono path):** For games that ship managed assemblies directly under `<Game>_Data/Managed/`. `recover` skips Rewind completely and copies only the SHA-256-pinned `Managed/*.dll` files from the verified install into `<work>/recovered/rewind/assemblies/`, re-verifying every copied DLL before recording provenance. `repair` still runs port passes, forbidden-assembly checks, and port replacement/compat assemblies (`replacement`, including `new_assembly: true` for port-added compat shims), and downstream stages transpile directly with `--backend dn2cpp` without needing Unity's editor extraction (`toolchain.unity` is optional).
+
+Tested Unity versions:
+- **Unity 6000.0** (`6000.0.60f1`, plus `6000.0.51f1` built-in resources) — IL2CPP recovered-IL path (`dn2cpp` on PC and PS Vita; Unity's `il2cpp` on PC).
+- **Unity 6000.3** (`6000.3.*`) — direct-Mono path (`dn2cpp` x64 on PC and ARMv7 on PS Vita, including `app.info` fallback for `PlayerSettings`, `TagManager` sorting layers, and multi-assembly rooting).
+
 ## Versions
 
-`tools/api.json` holds the numbers a port checks before it uses Radical's tools: `pipeline` (this format, `pack.py` and `build.py`'s stages and options), `run_harness` (`tools/coverage/common.py` and `nrbf.py`, [run-harness.md](run-harness.md); 2 adds `steam_appid` to `common.run_radical`) and `vita_target` (the `vita` section below, `build.py --arch armv7`, `tools/recovered/vita.py` and `vita_emu.sh`, [vita-game.md](vita-game.md)). Each goes up by one when a change can break a port that uses it. `build.py --api-version` prints them. This is pipeline 4: Radical is store-agnostic (`pack.py` drops `Pack.steam_api`, `build.py`'s `check_game` checks build identity by binary and metadata SHA-256 alone and returns `Checked(build, binary, metadata, hashes)`, and `radical.exe --check-steam-api` is removed; pipeline 2/3 packs without `game.steam_api` still load, and legacy `game.steam_api` fails with a clear error). (3: `pack.py` reads the `vita` section, on every arch, with its `gc_time_slice_ms`; 2: stages keep provenance records.) It is vita_target 9: dn2cpp is the armv7 target's only AOT backend and its default (`build.py --arch armv7` refuses `--backend il2cpp`; the package is `cpp/` and `radical-game.txt`; the GC stops the world, so `gc_time_slice_ms` doesn't apply on the Vita), and `vita_emu.sh` takes its lock through Radical's `tools/vita-console/lock.py` (8: adds the `vita` section's `cg_programs`, the game's Cg programs for the Vita, and takes T2D's shaders out of Radical's built-in programs [vita-shaders.md](vita-shaders.md); 7: trophies and LiveArea; 6: adds the `Radical.Runtime.Target()` icall returning `"pc"` or `"vita"` (5: the `vita` section may name `gc_time_slice_ms`, the GC the vpk stage builds; 4: the `vita` section's `data` and `texture_pack` must be inside `ux0:radical-data/`, where a safe eboot can open them; 3: the section may name a `texture_pack`, which the game host opens; 2: the section needs `platform`, and `vita_emu.sh` fails a run that didn't end with exit 0). It is port_helpers 1: `tools/port_locate.py`, Radical's own repair engine (`tools/recovered/engine`) for a pack whose `toolchain` names none, and `PlatformStubs` for a pack's passes ("Port helpers" below). A port that leaves `toolchain.engine` out, loads `port_locate.py` or calls `PlatformStubs` checks `port_helpers`.
+`tools/api.json` holds the numbers a port checks before it uses Radical's tools: `pipeline` (this format, `pack.py` and `build.py`'s stages and options), `run_harness` (`tools/coverage/common.py` and `nrbf.py`, [run-harness.md](run-harness.md)), `vita_target` (the `vita` section below, `build.py --arch armv7`, `tools/recovered/vita.py` and `vita_emu.sh`, [vita-game.md](vita-game.md)), `texture_pack` ([texture-pack.md](texture-pack.md)), `web_builder` (`tools/web-builder/`) and `port_helpers` ("Port helpers" below). Each goes up by one when a change can break a port that uses it. `build.py --api-version` prints them.
+
+- `pipeline` 4: Radical is store-agnostic (`pack.py` drops `Pack.steam_api`, `build.py`'s `check_game` checks build identity by file SHA-256 alone and returns `Checked(build, binary, metadata, hashes)`, and `radical.exe --check-steam-api` is removed; pipeline 2/3 packs without `game.steam_api` still load, and legacy `game.steam_api` fails with a clear error). 3: `pack.py` reads the `vita` section, on every arch, with its `gc_time_slice_ms`; 2: stages keep provenance records. Direct-Mono (`game.scripting: "mono"`, `game.managed_dir`, `replacement.unsafe`, `replacement.new_assembly`) is additive within format 1.
+- `run_harness` 3: `RADICAL_TEST_CALLS` refuses every call unless `RADICAL_TEST_CALLS_ALLOW` names it, and camera-target screenshots are named `shot-<frame>-rt-<camera>.png`; 2 adds `steam_appid` to `common.run_radical`.
+- `vita_target` 9: dn2cpp is the armv7 target's only AOT backend and its default (`build.py --arch armv7` refuses `--backend il2cpp`; the package is `cpp/` and `radical-game.txt`; the GC stops the world, so `gc_time_slice_ms` doesn't apply on the Vita), and `vita_emu.sh` takes its lock through Radical's `tools/vita-console/lock.py`. 8 adds `vita.cg_programs` and takes T2D's shaders out of Radical's built-in programs ([vita-shaders.md](vita-shaders.md)); 7 adds trophies and LiveArea; 6 adds `Radical.Runtime.Target()`; 5 adds `vita.gc_time_slice_ms`; 4 requires `vita.data` and `vita.texture_pack` inside `ux0:radical-data/`; 3 adds `vita.texture_pack`; 2 requires `vita.platform`, and `vita_emu.sh` fails a run that didn't end with exit 0.
+- `texture_pack` 8: page containers, source XXH3-128, and draw and named groups ([texture-pack.md](texture-pack.md)).
+- `port_helpers` 1: `tools/port_locate.py`, Radical's own repair engine (`tools/recovered/engine`) for a pack whose `toolchain` names none, and `PlatformStubs` for a pack's passes. A port that leaves `toolchain.engine` out, loads `port_locate.py` or calls `PlatformStubs` checks `port_helpers`.
 
 ## What a pack is trusted with
 
 The pack is the port's, and the user who runs it controls it. Radical can't know every game's builds, so it takes the pack's word for which builds the rules were written for (`game.builds`), and for the rules, passes and replacements it runs.
 
 Radical does guarantee these, whatever the pack or the command line says:
-- The binary and metadata must hash to a build the pack lists before Rewind reads them, and Rewind reads only those two files.
+- **Build identity before reading:** For `"il2cpp"`, the binary and metadata must hash to a build the pack lists before Rewind reads them, and Rewind reads only those two files. For `"mono"`, every pinned file in the matching `game.builds` entry (which must include every non-`new_assembly` pack assembly under `game.managed_dir`) must hash before `recover` copies only those pinned `Managed/*.dll` files, and every copied file is re-hashed before provenance is recorded.
 - Every game file the pipeline reads is a regular file inside the resolved install, after links and junctions are followed. Paths in the pack are relative, unanchored and free of `..`, devices and streams.
-- Nothing skips the build identity check: no pack key, no option, no environment variable. `--rewind-output` imports only an earlier checked recovery, and runs the check again first.
-- A stage reads only its predecessors' outputs as their provenance records describe them (docs/recovered.md, "Pipeline").
+- Nothing skips the build identity check: no pack key, no option, no environment variable. `--rewind-output` (for `"il2cpp"` packs only) imports only an earlier checked recovery, and runs the check again first.
+- A stage reads only its predecessors' outputs as their provenance records describe them ([recovered.md](recovered.md), "Pipeline").
 
 ## The manifest
 
@@ -32,13 +49,13 @@ Paths:
 - `${NAME}` anywhere in a path is the environment variable `NAME`, and an unset variable is an error. In `game.install` and `toolchain`, a variable is read only when its value is used. A tool given on the command line, or one no stage that runs needs, needs none of its variables;
 - in a file list, the last part of a path may be a pattern (`rules/*.cs`), and its matches are taken in sorted order. A pattern that matches nothing is an error;
 - an anchored path that isn't absolute (`\foo`, `C:foo`) is an error;
-- paths inside the game install (`game.binary`, `game.metadata`) are relative to the install, with no drive, root, `..`, stream or device name, and may not leave it.
+- paths inside the game install (`game.binary`, `game.metadata`, `game.managed_dir`, `game.builds[].files`) are relative to the install, with no drive, root, `..`, stream or device name, and may not leave it.
 
 | Key | Required | What it is |
 | --- | --- | --- |
 | `format` | yes | the integer `1` |
 | `name` | yes | the pack's name, recorded in `build-info.json` |
-| `game` | yes | the game install; see below |
+| `game` | yes | the game install and build identity; see below |
 | `assemblies` | yes | the game assemblies, in order; see below |
 | `toolchain` | no | where the tools are; see below |
 | `rules` | no | C# files of repair rules, in order |
@@ -48,32 +65,48 @@ Paths:
 
 ### `game`
 
+Common keys:
+
 | Key | Required | What it is |
 | --- | --- | --- |
+| `scripting` | no | `"il2cpp"` (default) or `"mono"` |
 | `install` | no | the usual install folder, the default for `--game`; a relative one is relative to the pack folder |
+
+When `scripting` is `"il2cpp"` (default):
+
+| Key | Required | What it is |
+| --- | --- | --- |
 | `binary` | yes | the IL2CPP binary, e.g. `GameAssembly.dll` |
 | `metadata` | yes | its `global-metadata.dat`, at `<Game>_Data/il2cpp_data/Metadata/global-metadata.dat` |
-| `builds` | yes | the builds the rules were written for: `{"name", "binary", "metadata"}`, the last two the SHA-256 of `binary` and `metadata` in lower-case hex |
+| `builds` | yes | approved builds: `{"name", "binary", "metadata"}`, the last two the SHA-256 of `binary` and `metadata` in lower-case hex |
 
-These drive the build identity check. Before Rewind reads anything, `binary` and `metadata` must hash to one of `builds`, and Rewind is given exactly those two files. A pack can list builds from any store (Steam, GOG, etc.); Radical checks no store DLLs. `metadata` must sit at `<Game>_Data/il2cpp_data/Metadata/global-metadata.dat` so the data folder (`pack.data`) is known. Legacy `game.steam_api` keys fail with a clear error. The build identity check cannot be switched off, and a pack can't loosen it.
+When `scripting` is `"mono"`:
+
+| Key | Required | What it is |
+| --- | --- | --- |
+| `managed_dir` | yes | the game's managed assembly folder, at `<Game>_Data/Managed` |
+| `binary` | no | optional game executable/binary inside the install if a build entry pins `"binary"` |
+| `builds` | yes | approved builds: `{"name", "files": {"<relpath>": "<sha256>", ...}}` (with optional `"binary": "<sha256>"` when `game.binary` is set). `files` must pin `Managed/*.dll` inputs including every pack assembly that is not `new_assembly: true`. |
+
+These drive the build identity check. A pack can list builds from any store (Steam, GOG, itch.io, etc.); Radical checks no store DLLs. Legacy `game.steam_api` keys fail with a clear error. The build identity check cannot be switched off, and a pack can't loosen it.
 
 ### `toolchain`
 
-All optional. Each can be given on `build.py`'s command line instead, which wins (`--rewind`, `--signatures`, `--engine`, `--cecil`, `--unity`). With no `engine` on the command line or in the pack, `build.py` uses Radical's own copy of the engine, `tools/recovered/engine` ([its README](../tools/recovered/engine/README.md)).
+All optional. Each can be given on `build.py`'s command line instead, which wins (`--rewind`, `--signatures`, `--engine`, `--cecil`, `--unity`). With no `engine` on the command line or in the pack, `build.py` uses Radical's own copy of the engine, `tools/recovered/engine` ([its README](../tools/recovered/engine/README.md)). Direct-Mono packs building with `--backend dn2cpp` need neither `rewind`, `signatures` nor `unity`. `dn2cpp` itself is found by `--dn2cpp`, `RADICAL_DN2CPP_ROOT` or `work/dn2cpp` ([aot-runtime.md](aot-runtime.md)).
 
 | Key | What it is | Needed by |
 | --- | --- | --- |
-| `rewind` | `rewind.exe` | recover |
-| `signatures` | Rewind's signature library for the game's Unity version | recover |
+| `rewind` | `rewind.exe` | recover (`il2cpp` packs) |
+| `signatures` | Rewind's signature library for the game's Unity version | recover (`il2cpp` packs) |
 | `engine` | the repair engine's folder: `Engine.cs`, `Edit.cs`, `IL.cs`, `Support.cs`, `Expr.cs`, `KnownBits.cs`, `Patterns.cs`. Leave it out for Radical's `tools/recovered/engine`; name one when the pack's rules were written against another copy | tools, repair |
 | `cecil` | `Mono.Cecil.dll` 0.10.0-beta6, which the engine is written against | tools, repair |
-| `unity` | the extracted Unity editor's `Editor/Data` for the game's Unity version: UnityLinker, il2cpp, the class libraries and the Windows player | repair (replacements), link, il2cpp, package |
+| `unity` | the extracted Unity editor's `Editor/Data` for the game's Unity version: UnityLinker, il2cpp, the class libraries, the engine's managed modules and the Windows player | `il2cpp` packs: repair (replacements), link and il2cpp with either backend, package with `--backend il2cpp`. `mono` packs: optional (with it, dn2cpp's link and il2cpp stages also take the engine's managed modules from it) |
 
 The rules are written against one engine, and their hashes against one Rewind and signature library. So the pack names all of them, or takes Radical's engine by naming none. The repair stage's provenance record holds the engine's files by content, so a switch to an engine with other contents runs the later stages again.
 
 ### `assemblies`
 
-Each entry is one game assembly. All of them are UnityLinker's roots, and each one is repaired or replaced.
+Each entry is one game assembly (or port-added compat assembly). All of them are AOT/linker roots, and each one is repaired, passed through, or replaced.
 
 | Key | Required | What it is |
 | --- | --- | --- |
@@ -89,10 +122,14 @@ Each entry is one game assembly. All of them are UnityLinker's roots, and each o
 | Key | Required | What it is |
 | --- | --- | --- |
 | `sources` | yes | the C# files |
-| `references` | yes | `.dll` file names, with no folder, unique ignoring case, each looked up where UnityLinker looks: Unity's unityaot-win32 class libraries, their `Facades`, then the Windows IL2CPP player's engine modules |
+| `references` | yes | `.dll` file names, with no folder, unique ignoring case, resolved against the game's `Managed/` (for `mono` packs) or Unity's class libraries and engine modules |
 | `bound_by` | no | other pack assemblies whose references into this one must all bind to the replacement |
+| `unsafe` | no | boolean (default `false`): pass `-unsafe+` to `csc` when compiling the replacement |
+| `new_assembly` | no | boolean (default `false`): marks a port-added assembly with no shipped copy in `Managed/` (useful for direct-Mono compat/shim assemblies) |
 
 The replacement is compiled with the .NET Framework's csc (`-langversion:5 -optimize+ -warnaserror+`, no standard library) as an assembly of the entry's name. The other assemblies reference it by name, as they referenced the shipped one. After the repair stage, `RecoveredRepairs bind` checks each `bound_by` assembly against it. Every type and member it references must resolve by name and full signature, with the same instance-or-static shape, accessible, and every override must have a virtual to override. Any unresolved reference stops the build. `build.py --recovered <name>` builds Rewind's repaired IL of that assembly instead, with its `rules`.
+
+Port-level replacements are the preferred first step for third-party middleware and heavy legacy libraries (FMOD Studio, `BinaryFormatter`, `Newtonsoft.Json`, store APIs, `VideoPlayer`, Post-Processing) before adding implementations to Radical (see `AGENTS.md`, "Architecture & Scope Discipline").
 
 ### Rules
 
@@ -106,7 +143,7 @@ A pass is a static class in `pass_sources` with
 public static int Run(ModuleDefinition module, List<string> log, List<string> errors)
 ```
 
-It returns its site count, adds a line to `log` for each change, and adds to `errors` for each failure. The driver runs an assembly's passes in order, after the engine (so the rules' hashes see Rewind's IL) and before Radical's shape passes. Any error fails the run, and nothing is written. Passes are compiled with the engine and the driver, so they may use the engine's `Repairs` namespace (`Engine.Name`, `StackCheck`), Radical's `AssemblyRefs` (`Names`, `AllTypes`, `Find`) and Radical's `PlatformStubs` ("Port helpers" below).
+It returns its site count, adds a line to `log` for each change, and adds to `errors` for each failure. The driver runs an assembly's passes in order, after the engine (so the rules' hashes see the input IL) and before Radical's shape passes. Any error fails the run, and nothing is written. Passes are compiled with the engine and the driver, so they may use the engine's `Repairs` namespace (`Engine.Name`, `StackCheck`), Radical's `AssemblyRefs` (`Names`, `AllTypes`, `Find`) and Radical's `PlatformStubs` ("Port helpers" below).
 
 Use a pass for a change made by data, such as a platform pass that stubs a store's API in the game's code. Use a rule for one method's recovery bug.
 
@@ -116,11 +153,11 @@ Every assembly the repair stage writes, repaired or built from a replacement, go
 
 ### `gate`
 
-The compile gate's list: one `assembly <tab> method` line per method, by full managed name (`Namespace.Type::name(ParamTypes)`, as the gap lists spell it), with `#` comments. If IL2CPP's C++ for a method doesn't compile, the il2cpp stage resolves the error to exactly one method. It gates that method (a body that throws `NotSupportedException`) only if this list names it. Otherwise the build stops and prints the line to add. A pack with no gate list gates nothing.
+The compile gate's list: one `assembly <tab> method` line per method, by full managed name (`Namespace.Type::name(ParamTypes)`, as the gap lists spell it), with `#` comments. Used by the PC `--backend il2cpp` MSVC compile gate: if IL2CPP's C++ for a method doesn't compile, the stage resolves the error to exactly one method and gates it (throwing `NotSupportedException`) only if this list names it. A pack with no gate list gates nothing.
 
 ### `vita`
 
-Needed only for `--arch armv7`, the PS Vita ([vita-game.md](vita-game.md)). Its package stage writes these into the VPK's `radical-game.txt`, which the game host reads.
+Needed only for `--arch armv7`, the PS Vita ([vita-game.md](vita-game.md)). `dn2cpp` is the Vita's only AOT backend: `--arch armv7` builds with it by default and refuses `--backend il2cpp` (`vita_target` 9). The package stage writes these into the VPK's `radical-game.txt`, which the game host reads.
 
 | Key | Required | What it is |
 | --- | --- | --- |
@@ -137,16 +174,16 @@ Every key is matched whole: a value with a trailing newline or anything else aro
 
 ## Engine hooks
 
-Some things only the game's code knows in time, such as which scene it is about to show. Radical offers icalls for those in the `Radical` namespace (`runtime/bindings/radical.cpp`). A port declares the ones it uses in the game's own code, as extern methods marked `[MethodImpl(MethodImplOptions.InternalCall)]` in a class of that namespace, and calls them from code its passes add. Radical's binder looks each class up by name in every image after `il2cpp_init` and binds its methods there (`icalls.cpp`, `kRadicalNamespace`); IL2CPP resolves them by their full names at their first call, as it does Unity's. A game whose code declares none of them is unaffected. A port that calls one should catch the `MissingMethodException` an older Radical gives, and needs the API version that added it.
+Some things only the game's code knows in time, such as target-specific behaviour. Radical exposes a small set of icalls in the `Radical` namespace (`runtime/bindings/radical.cpp`). A port declares the ones it uses as extern methods marked `[MethodImpl(MethodImplOptions.InternalCall)]` in that namespace. Radical's binder looks each class up by name in every image after runtime init and binds its methods there (`icalls.cpp`, `kRadicalNamespace`). A game whose code declares none of them is unaffected. A port that calls one should catch `MissingMethodException` for older Radical builds and check `tools/api.json`.
+
+**Scope discipline (`AGENTS.md`):** Prefer standard Unity APIs over new `Radical.*` icalls. Any new `Radical.*` hook must justify why standard Unity APIs or a port-level replacement cannot solve it (ideally needed by 2+ games). `Radical.QuadBatch` and `Radical.TexturePack.LoadImage` are frozen (bug-fix only).
 
 | Icall | Since | What it does |
 | --- | --- | --- |
-| `static string Radical.Runtime.Target()` | `vita_target` 6 | Returns `"pc"` on the PC host and `"vita"` on the PS Vita host. Lets shared game-pack IL (recovered once and linked per target) make host-specific choices at run time without changing `UnityEngine.Application.platform`. |
-| `static int Radical.TexturePack.Preload(string group, int priority)` | `texture_pack` 8 | Names a texture pack group the game is about to draw (a named group, format 8): its pages are read ahead on the loader thread, for now (0) or for later (any other value). Any thread may call it: it only keeps the request, and the main thread applies it at its next draw from the pack or the frame's end. Returns 1 when the request is kept, 0 if nothing will be read ahead, -1 if no pack is open or it has no such group. Never waits. [texture-pack.md](texture-pack.md), "Groups the game names". |
-| `static bool Radical.TexturePack.LoadImage(Texture2D tex, TextAsset asset, bool markNonReadable)` | `texture_pack` 8 | Adopts `tex` as a texture-pack stand-in directly from `asset` without reading `asset.bytes` into managed memory, identifying `asset` from the verified `source-cache.bin` or by streaming its digest once. Returns `true` if `tex` was adopted; `false` if no pack is open or `asset` is not a pack source (caller falls back to `ImageConversion.LoadImage(tex, asset.bytes, markNonReadable)`). |
-| `static void Radical.QuadBatch.Push(Texture tex, Material mat, float[] coords, int colorPropId, int vecPropId)` | `texture_pack` 8 | Queues a textured 2D quad (4 corners in `coords[0..7]`, `z` in `[8]`, UVs in `[9..16]`, optional color/vector property in `[17..24]`) for `Radical.QuadBatch.Flush(Camera)`, redirecting stand-in textures through the open texture pack and merging consecutive runs sharing material, page, and properties. |
-| `static void Radical.QuadBatch.DrawNow(RenderTexture target, Texture tex, Material mat, float[] coords, int colorPropId, int vecPropId)` | `texture_pack` 8 | Draws a single textured quad immediately into `target` using pixel ortho `[-coords[25], coords[25]] x [-coords[26], coords[26]]` without mutating `mat`. |
-| `static void Radical.QuadBatch.Flush(Camera camera)` / `Discard()` | `texture_pack` 8 | Submits all queued quads as merged runs into `camera`'s draw queue (sorted by `z` alongside `Graphics.DrawMesh`), or discards queued quads on error. |
+| `static string Radical.Runtime.Target()` | `vita_target` 6 | Returns `"pc"` on the PC host and `"vita"` on the PS Vita host. Lets shared game-pack IL make host-specific choices at run time without changing `UnityEngine.Application.platform`. |
+| `static int Radical.TexturePack.Preload(string group, int priority)` | `texture_pack` 8 | Names a texture pack group the game is about to draw (format 8): its pages are read ahead on the loader thread, for now (0) or for later (non-zero). Thread-safe, non-blocking. Returns 1 when queued, 0 if nothing to read ahead, -1 if no pack is open or group missing ([texture-pack.md](texture-pack.md)). |
+| `static bool Radical.TexturePack.LoadImage(Texture2D tex, TextAsset asset, bool markNonReadable)` | `texture_pack` 8 (frozen) | Adopts `tex` as a texture-pack stand-in directly from `asset` without reading `asset.bytes` into managed memory. Returns `false` if no pack is open or `asset` is not a pack source. |
+| `static void Radical.QuadBatch.Push(...)` / `DrawNow(...)` / `Flush(Camera)` / `Discard()` | `texture_pack` 8 (frozen) | Queues and flushes textured 2D quads through the open texture pack, merging consecutive runs sharing material, page, and properties. |
 
 ## Port helpers
 
@@ -180,10 +217,12 @@ and uses `radical(needs=("pipeline",), exe=True, root=None)` (the root, after th
 
 ## An example
 
+IL2CPP recovered-IL pack:
+
 ```json
 {
   "format": 1,
-  "name": "example",
+  "name": "example-il2cpp",
   "game": {
     "install": "C:\\Games\\Example",
     "binary": "GameAssembly.dll",
@@ -211,17 +250,46 @@ and uses `radical(needs=("pipeline",), exe=True, root=None)` (the root, after th
 
 The example takes Radical's repair engine: its `toolchain` names none.
 
+Direct-Mono pack (`game` and port-added compat assembly excerpt):
+
+```json
+{
+  "format": 1,
+  "name": "example-mono",
+  "game": {
+    "scripting": "mono",
+    "install": "C:\\Games\\ExampleMono",
+    "managed_dir": "ExampleMono_Data/Managed",
+    "builds": [
+      {
+        "name": "PC Mono build 1",
+        "files": {
+          "ExampleMono_Data/Managed/Assembly-CSharp.dll": "<sha-256>",
+          "ExampleMono_Data/Managed/UnityEngine.CoreModule.dll": "<sha-256>"
+        }
+      }
+    ]
+  },
+  "assemblies": [
+    {"name": "Assembly-CSharp", "forbid": ["com.rlabrecque.steamworks.net"], "forbid_native": ["steam_api"]},
+    {"name": "PortCompat",
+     "replacement": {"sources": ["compat/*.cs"], "references": ["mscorlib.dll", "UnityEngine.CoreModule.dll"],
+                     "new_assembly": true}}
+  ]
+}
+```
+
 ## Where things go
 
-Everything `build.py` writes goes under `--work` (default: Radical's `work/`). A port passes its own `work/`, so its recovered build stays with it:
+Everything `build.py` writes goes under `--work` (default: Radical's `work/`). A port passes its own `work/`, so its build stays with it:
 
 | Path under `--work` | What |
 | --- | --- |
-| `recovered/rewind` | Rewind's output, or the copy from `--rewind-output`, with `provenance.json` |
+| `recovered/rewind` | Rewind's output (for `il2cpp` packs) or verified `Managed/*.dll` copies (for `mono` packs), with `provenance.json` |
 | `recovered/bin/RecoveredRepairs` | the driver and ILDump built with the pack, plus `toolchain.json` |
-| `recovered/il` | the repaired and replaced assemblies, with `provenance.json` |
+| `recovered/il` | the repaired, passed, and replaced assemblies, with `provenance.json` |
 | `recovered/repair-<assembly>.log`, `check-<assembly>.log`, `gaps-*.txt`, `bind-<assembly>.log` | what each step did |
-| `recovered/<arch>-<config>` | UnityLinker's and il2cpp's output, with `link-provenance.json` and `il2cpp/provenance.json` |
-| `recovered-build/<arch>` | the package `radical.exe --game-assembly` runs |
+| `recovered/<arch>[-dn2cpp]-<config>` | linked and transpiled/converted outputs, with provenance records |
+| `recovered-build/<arch>[-dn2cpp]` | the package `radical.exe --game-assembly` or Vita `vpk` stage consumes |
 
 `build.py tools` with no pack (`--cecil`, and `--engine` or else Radical's engine) builds a driver with no rules and no passes. Radical's own tests use it (`tools/recovered/tests`).
