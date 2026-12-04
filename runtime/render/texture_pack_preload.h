@@ -1,7 +1,6 @@
 // Reading a texture pack's pages ahead of their first draw (render/texture_pack.h, "loading ahead";
-// docs/texture-pack.md). One background thread reads each queued page through the pack's folder (its
-// own file, or its range of a container), checks its SHA-256 against the manifest and makes the
-// texels the device uploads (an LZ4 page decoded; on PC, RGBA 4444 expanded to RGBA8 in the same
+// docs/texture-pack.md). One background thread reads each queued page at its offset in a container,
+// checks its SHA-256 against the manifest and makes the texels the device uploads (an LZ4 page decoded; on PC, RGBA 4444 expanded to RGBA8 in the same
 // buffer), so the main thread only makes the device texture and copies them in. read_page, which
 // does that, is the main thread's read too. No engine state: the residency side (texture_pack.cpp)
 // decides what to queue and when to cancel, and the unit test
@@ -9,11 +8,11 @@
 //
 // The device. Both threads read the same card, and on a PS Vita a read the main thread needs now
 // waited behind read-ahead's. So while the main thread reads (begin_main_io to end_main_io) the worker
-// starts no call to the device (a piece of a read, or a page file's open or close): it waits at its
+// starts no call to the device (a piece of a read): it waits at its
 // ReadGate (texture_pack_file.h). A call it had started is marked in flight under the lock
 // begin_main_io takes, from before the gate lets it through until it returns, so begin_main_io
 // sees it even if the worker was preempted between the gate and the device, and waits for it: the
-// main read waits for at most that one call (a piece of kReadChunk bytes, an open or a close).
+// main read waits for at most that one call (a piece of up to kReadChunk bytes).
 //
 // Order. Each queued page carries the serial of the trigger that queued it (a group's first draw, or a
 // group the game's code names); a newer trigger is likelier to be what the game draws next. Its pages
@@ -81,11 +80,10 @@ inline bool fits_budget(uint64_t cap, uint64_t a, uint64_t b, uint64_t c) {
 
 // A page as it is read (by the preloader, and by read_page on the main thread).
 struct PreloadPage {
-    std::string file;     // its own file (formats 3 to 6), or for messages its container's name
-    int container = -1;   // format 7: the PackFolder container that holds it, at `offset`
+    int container = 0;    // the PackFolder container that holds it
     uint64_t offset = 0;
     uint32_t bytes = 0;   // the texels in the page's format, as the manifest gives it
-    uint32_t stored = 0;  // the stored bytes (its file's size), as the manifest gives it (`bytes` uncompressed)
+    uint32_t stored = 0;  // the stored bytes, as the manifest gives it (`bytes` uncompressed)
     bool lz4 = false;     // they are one LZ4 block that decodes to `bytes` bytes
     uint8_t sha256[32] = {};  // of the stored bytes
     // Expand RGBA 4444 to RGBA8 (each nibble n to n * 17), for a device that has no 4444 format.
@@ -96,13 +94,11 @@ struct PreloadPage {
     size_t packed_bytes() const { return lz4 ? size_t(stored) : 0; }
 };
 
-// Where a page read's time went: opening its file, checking its type and size and closing it (0 for
-// a page in a container, which is open already), reading its stored bytes (the device's reads alone), their SHA-256, and making the texels (decoding
-// LZ4, expanding RGBA 4444). Apart from those, the time its read waited at the gate (the worker, for
-// the main thread's reads).
+// Time spent reading, hashing and making texels (LZ4 decode and RGBA 4444 expansion).
+// Gated time counts how long the worker waited for the main thread's reads.
 struct PageTimes {
-    double open = 0, read = 0, hash = 0, decode = 0, gated = 0;
-    double total() const { return open + read + hash + decode; }
+    double read = 0, hash = 0, decode = 0, gated = 0;
+    double total() const { return read + hash + decode; }
 };
 
 // Decodes one LZ4 block of `in_size` bytes into `out`, which has `out_size` bytes. True only if the
@@ -112,13 +108,11 @@ struct PageTimes {
 bool lz4_decode_exact(const uint8_t* in, size_t in_size, uint8_t* out, size_t out_size);
 
 // Reads a page from the pack's folder and makes its texels in `texels` (resized to
-// pg.texel_bytes(); its capacity, if already that big, is used as it is): its own file must be a
-// regular file right in the folder of exactly `stored` bytes, checked on the handle it is read from,
-// or (format 7) its `stored` bytes at `offset` in its container, which was checked when it was
-// opened; its bytes must match the SHA-256, checked before anything decodes them; an LZ4 block must
+// pg.texel_bytes()). Reads `stored` bytes at `offset` in the container that the loader
+// opened. Its bytes must match the SHA-256, checked before anything decodes them; an LZ4 block must
 // decode to exactly `bytes` bytes. `packed` takes an LZ4 page's compressed bytes (left holding them:
 // the caller frees it). Invalid, with the reason, for every kind of damage; NoMemory if a buffer
-// can't be allocated. `times` gets the open, read, hash and decode time. `gate`: asked before each
+// can't be allocated. `times` gets the read, hash and decode time. `gate`: asked before each
 // piece of the read (the worker's, texture_pack_file.h).
 ReadResult read_page(const PackFolder& folder, const PreloadPage& pg, std::vector<uint8_t>& texels,
                      std::vector<uint8_t>& packed, std::string& why, PageTimes& times, const ReadGate* gate = nullptr);
@@ -245,7 +239,7 @@ public:
 
     // The main thread reads page bytes from the device now (around its read_page, after
     // begin_main_read): the worker starts no call to the device until end_main_io(). Waits for the
-    // one call the worker has in flight, if any (a piece of a read, an open or a close), so when it
+    // one call the worker has in flight, if any (a piece of a read), so when it
     // returns the device is the main thread's. The worker takes no lock the main thread holds during
     // its call, so this can't deadlock. With yielding off it never waits.
     void begin_main_io();
@@ -293,7 +287,6 @@ public:
         uint64_t main_dropped = 0;       // prepared pages dropped for them (counted as wasted too)
         uint64_t main_drains = 0;        // reads in progress waited for
         double main_drain_seconds = 0;   // and the main thread's time waiting
-        double worker_open_seconds = 0;  // of worker_seconds: opening pages' own files
         uint64_t worker_gated = 0;       // pieces of the worker's reads held back while the main thread read
         double worker_gated_seconds = 0; // and the time they waited (not in worker_seconds)
         uint64_t main_io = 0;            // main-thread reads (begin_main_io)

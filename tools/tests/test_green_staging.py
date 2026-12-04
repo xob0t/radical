@@ -37,7 +37,7 @@ def _make_pack(pack_dir, manifest_name="manifest.bin", page_bytes=b"\x00" * 16):
     cname = b"c0.bin"
     manifest_bytes = (
         b"RDTXPACK"
-        + struct.pack("<IIIIIII", 7, 0, 1, 0, 0, 0, 1)
+        + struct.pack("<IIIIIII", 8, 0, 1, 0, 0, 0, 1)
         + struct.pack("<H", len(cname)) + cname + struct.pack("<Q", len(page_bytes))
         + struct.pack("<HHBBHIIQ", 4, 2, 1, 0, 0, len(page_bytes), len(page_bytes), 0) + page_sha
     )
