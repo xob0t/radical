@@ -155,6 +155,9 @@ public:
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
 
+// Copies the fields every Renderer has (AddComponent and Instantiate copies).
+void copy_renderer_fields(const Renderer* src, Renderer* dst);
+
 // Default sprite material (Sprites/Default).
 Material* default_sprite_material();
 

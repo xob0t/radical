@@ -59,6 +59,9 @@ enum class ClassID : int32_t {
     Canvas = 223,
     CanvasGroup = 225,
     SpriteMask = 331,
+    Grid = 156049354,
+    TilemapRenderer = 483693784,
+    Tilemap = 1839735485,
     // Physics2D (runtime/physics2d).
     Rigidbody2D = 50,
     CircleCollider2D = 58,
