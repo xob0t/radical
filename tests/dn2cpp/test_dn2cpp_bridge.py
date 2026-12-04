@@ -89,12 +89,19 @@ def main():
 
     # 3. Build dn2cpp_runtime + upstream bdwgc static libraries
     rt_build = args.runtime_build.resolve() if args.runtime_build else (work / "rt-build")
-    if not (rt_build / "CMakeCache.txt").exists():
+    # bdwgc from Radical's translation unit around it (the patch's DN2CPP_GC_SOURCE), as tools/recovered/build.py
+    # builds it: the bridge links its missed-barrier check. Given on every run, so an older cache picks it up.
+    gc_source = (ROOT / "runtime" / "dn2cpp" / "dn2cpp_gc_pc.c").as_posix()
+    if (rt_build / "CMakeCache.txt").exists():
+        run(["cmake", "-S", args.dn2cpp.resolve() / "runtime", "-B", rt_build, f"-DDN2CPP_GC_SOURCE={gc_source}"],
+            env=clean_env)
+    else:
         run([
             "cmake", "-G", "Ninja",
             "-S", args.dn2cpp.resolve() / "runtime",
             "-B", rt_build,
             "-DDN2CPP_GC_BACKEND=upstream",
+            f"-DDN2CPP_GC_SOURCE={gc_source}",
             "-DDN2CPP_USE_CURL=OFF",
             "-DDN2CPP_USE_ZLIB=OFF",
             "-DDN2CPP_USE_BROTLI=OFF",

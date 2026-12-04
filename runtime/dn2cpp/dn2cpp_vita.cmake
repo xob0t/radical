@@ -6,6 +6,7 @@
 #   DN2CPP_ROOT       dn2cpp checkout (runtime/core and third_party/bdwgc-upstream)
 #   VITA_GC_DIR       optional: the GC platform layer's directory (default: gc/ beside this file:
 #                     vita_platform.inc, shim/sys/mman.h, etc.)
+#   RADICAL_DN2CPP_GC_MODE_DEFINES  optional: the GC's mode for the bridge (dn2cpp_radical.cpp: RADICAL_DN2CPP_GC_*)
 #
 # Defines:
 #   dn2cpp_vita_gc, dn2cpp_vita_runtime     static libraries
@@ -63,8 +64,11 @@ target_include_directories(dn2cpp_vita_gc PRIVATE
   "${VITA_GC_DIR}" "${VITA_GC_DIR}/shim" "${_DN_GC}/include" "${_DN_GC}"
 )
 math(EXPR _MIN_STACK "${RADICAL_MIN_THREAD_STACK_KB} * 1024")
+# MANUAL_VDB: incremental mode takes its dirty bits from dn2cpp's write barriers (GC_end_stubborn_change), as dn2cpp's
+# own upstream build does; the Vita has no page protection to take them from.
 target_compile_definitions(dn2cpp_vita_gc PRIVATE
   ${RADICAL_DN2CPP_DEFINES}
+  MANUAL_VDB=1
   RADICAL_MIN_THREAD_STACK=${_MIN_STACK}
 )
 target_compile_options(dn2cpp_vita_gc PRIVATE ${RADICAL_DN2CPP_FLAGS} -w)
@@ -84,6 +88,7 @@ add_library(dn2cpp_vita_runtime STATIC
 )
 target_include_directories(dn2cpp_vita_runtime PUBLIC ${RADICAL_DN2CPP_INCLUDES})
 target_compile_definitions(dn2cpp_vita_runtime PUBLIC ${RADICAL_DN2CPP_DEFINES})
+target_compile_definitions(dn2cpp_vita_runtime PRIVATE ${RADICAL_DN2CPP_GC_MODE_DEFINES})
 target_compile_options(dn2cpp_vita_runtime PRIVATE ${RADICAL_DN2CPP_FLAGS} -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-function)
 set_target_properties(dn2cpp_vita_runtime PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS ON)
 

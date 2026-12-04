@@ -320,6 +320,7 @@ void GC_set_on_collection_event(GcEventProc);
 void* GC_call_with_alloc_lock(GcFn, void*);
 size_t GC_get_total_bytes(void);
 int GC_is_incremental_mode(void);
+unsigned long GC_get_time_limit(void);
 // runtime/dn2cpp/gc/vita_platform.inc: the stops that failed and were retried, and the time from each stop's start to its
 // last attempt (the failed attempts, which resume every thread, and the 1 ms waits between them).
 void radical_gc_retry_stats(unsigned long* retries, unsigned long long* us_total);
@@ -445,13 +446,6 @@ GcTotals take_gc_totals() {
     return t;
 }
 
-// Whether the generated code has GC write barriers (hosts/vita/game.cmake; dn2cpp emits none): without them, Boehm's
-// incremental mode would miss what the game changes during a mark and free objects still in use.
-#ifndef RADICAL_GC_WRITE_BARRIERS
-#error "RADICAL_GC_WRITE_BARRIERS: hosts/vita/game.cmake passes it"
-#endif
-constexpr bool kWriteBarriers = RADICAL_GC_WRITE_BARRIERS != 0;
-
 // TEST-ONLY controls (the call harness, CDRAM ballast and cap) work only in a VPK built with them
 // (tools/recovered/build.py --vita-test-controls, hosts/vita/game.cmake RADICAL_VITA_TEST_CONTROLS). A release VPK
 // drops them from run.txt and says so: a run.txt a test left behind can't redirect a player's saves or take GPU memory.
@@ -481,17 +475,12 @@ void verify_roots() {
          static_cast<void*>(&__stop_dn2cpp_roots));
 }
 
-// After il2cpp_init: the GC's mode must be one the build can run. Returns false for incremental mode without barriers.
-bool check_gc_mode() {
-    const bool incremental = GC_is_incremental_mode() != 0;
-    RLOG("gc", "build: %s; GC: %s", kWriteBarriers ? "write barriers" : "no write barriers",
-         incremental ? "incremental (a collection marks in steps)"
-                     : "a collection stops the world for its whole mark");
-    if (incremental && !kWriteBarriers) {
-        RERROR("gc", "the GC is incremental, but this build has no write barriers: it would free objects still in use");
-        return false;
-    }
-    return true;
+// After il2cpp_init: the GC's mode, as the runtime chose it (hosts/vita/game.cmake; DN2CPP_GC_INCREMENTAL overrides).
+void log_gc_mode() {
+    if (GC_is_incremental_mode())
+        RLOG("gc", "GC: incremental (a collection marks in steps), time slice %ld ms", (long)GC_get_time_limit());
+    else
+        RLOG("gc", "GC: a collection stops the world for its whole mark");
 }
 
 // RADICAL_GC_PROFILE=1 or 2: each stop of the world timed in its phases (runtime/dn2cpp/gc/vita_gc_profile.h), logged
@@ -1290,7 +1279,7 @@ int run_game() {
         return 1;
     }
     RLOG("host", "il2cpp_init done in %.0f ms", (platform::now() - t0) * 1000);
-    if (!check_gc_mode()) return 1;
+    log_gc_mode();
     verify_roots();
     time_gc();
     start_resume_watch();
@@ -1429,15 +1418,10 @@ int main() {
     read_config((g_out + "/run.txt").c_str(), g_config);
     // The engine's variables (render shots, fixed time step, input scripts) come from run.txt; there is no shell.
     setenv("RADICAL_RENDER_PROBE_DIR", g_out.c_str(), 1);
-    // Before the GC starts: what this build's GC can't run is refused (scripting/gc_rules.h, env_allowed).
-    std::vector<std::string> refused, ignored;
+    std::vector<std::string> ignored;
     for (const std::string& e : g_config.env) {
         if (!kTestControls && is_test_control(e)) {
             ignored.push_back(e);
-            continue;
-        }
-        if (!gc::env_allowed(e, kWriteBarriers)) {
-            refused.push_back(e);
             continue;
         }
         size_t eq = e.find('=');
@@ -1448,16 +1432,6 @@ int main() {
     for (const std::string& e : ignored)
         RWARN("host", "env %s ignored: a TEST-ONLY control, and this VPK was built without test controls "
               "(tools/recovered/build.py --vita-test-controls)", e.c_str());
-    if (!refused.empty()) {
-        for (const std::string& e : refused)
-            RERROR("host", "env %s refused: this build has no write barriers (the pack's vita.gc_time_slice_ms 0), and "
-                   "Boehm would turn incremental mode on, whatever the value, and free objects still in use",
-                   e.c_str());
-        RLOG("host", "RESULT exit 1");
-        log_close();
-        sceKernelExitProcess(1);
-        return 1;
-    }
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);

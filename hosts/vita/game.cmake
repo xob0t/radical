@@ -66,16 +66,29 @@ endif()
 # streamer, the texture pack's loader) never run managed code and skip it (runtime/core/native_thread.h): ordinary
 # attributes, 256 KiB of stack.
 set(RADICAL_MIN_THREAD_STACK_KB 256)
+# The GC's mode (tools/recovered/vita.py passes both, from the pack's vita.gc_time_slice_ms): Boehm's incremental mode
+# with this time slice, its dirty bits from dn2cpp's write barriers (every reference store into the heap calls
+# dn2cpp_gc_write_barrier), or OFF for collections that stop the world for their whole mark.
+option(RADICAL_GC_INCREMENTAL "Boehm's incremental mode over dn2cpp's write barriers" ON)
+set(RADICAL_GC_TIME_SLICE_MS "3" CACHE STRING "the incremental GC's time slice in ms")
+if(NOT RADICAL_GC_TIME_SLICE_MS MATCHES "^[1-9][0-9]?$|^100$")
+  message(FATAL_ERROR "RADICAL_GC_TIME_SLICE_MS=${RADICAL_GC_TIME_SLICE_MS}: a whole number of ms from 1 to 100")
+endif()
+if(RADICAL_GC_INCREMENTAL)
+  set(_GC_INCREMENTAL 1)
+else()
+  set(_GC_INCREMENTAL 0)
+endif()
+set(RADICAL_DN2CPP_GC_MODE_DEFINES RADICAL_DN2CPP_GC_INCREMENTAL=${_GC_INCREMENTAL}
+  RADICAL_DN2CPP_GC_TIME_SLICE_MS=${RADICAL_GC_TIME_SLICE_MS})
+
 include(${CMAKE_SOURCE_DIR}/runtime/dn2cpp/dn2cpp_vita.cmake)
 radical_dn2cpp_generated(radical_game_code ${_G}/cpp)
 set(_AOT_LIBS radical_game_code dn2cpp_vita_runtime dn2cpp_vita_gc)
 set(_AOT_LINK_OPTIONS ${RADICAL_DN2CPP_LINK_OPTIONS})
 set(_AOT_SYSTEM_LIBS ${RADICAL_DN2CPP_SYSTEM_LIBS})
-set(_AOT_WRITE_BARRIERS 0)  # dn2cpp emits no GC write barriers: the GC stops the world for each mark
-
 add_executable(radical_vita_game hosts/vita/game_main.cpp hosts/vita/il2cpp_static.cpp)
-target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB}
-  RADICAL_GC_WRITE_BARRIERS=${_AOT_WRITE_BARRIERS})
+target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB})
 if(RADICAL_VITA_TEST_CONTROLS)
   target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_TEST_CONTROLS=1)
 endif()

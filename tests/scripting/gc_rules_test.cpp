@@ -1,6 +1,4 @@
 // Unit tests of the GC rules (scripting/gc_rules.h), from radical#36's review:
-// - a build without write barriers refuses GC_ENABLE_INCREMENTAL, whatever its value ("0" too: Boehm only asks whether
-//   it is set), and takes everything else;
 // - the frame slice stops at once while the GC is disabled (Boehm then says a collection is in progress but does no
 //   work), doesn't count that as a busy slice, and otherwise steps until no collection is in progress or the budget
 //   is spent;
@@ -51,17 +49,6 @@ struct Fake {
 }  // namespace
 
 int main() {
-    // 1. The environment a build may take.
-    for (const char* v : {"GC_ENABLE_INCREMENTAL=0", "GC_ENABLE_INCREMENTAL=1", "GC_ENABLE_INCREMENTAL=",
-                          "GC_ENABLE_INCREMENTAL"}) {
-        expect(!env_allowed(v, false), std::string("no barriers: refuses ") + v);
-        expect(env_allowed(v, true), std::string("barriers: takes ") + v);
-    }
-    for (const char* v : {"GC_DISABLE_INCREMENTAL=1", "RADICAL_GC_FRAME_SLICE=0", "GC_ENABLE_INCREMENTALX=1",
-                          "RADICAL_RENDER_SHOT=10", "GC_INITIAL_HEAP_SIZE=8M"}) {
-        expect(env_allowed(v, false), std::string("no barriers: takes ") + v);
-    }
-
     // 4. The frame slice.
     {
         Fake f;
