@@ -10,6 +10,7 @@
 #include <psp2/io/stat.h>
 
 #include "core/log.h"
+#include "core/profile.h"
 #include "serialize/fd_pool.h"
 #include "serialize/io.h"
 
@@ -25,7 +26,12 @@ constexpr int kNotFound = int(0x80010002);  // SCE_ERROR_ERRNO_ENOENT
 FdPool& pool() {
     static FdPool p(
         kMaxOpen,
-        [](const std::string& path) { return int(sceIoOpen(path.c_str(), SCE_O_RDONLY, 0)); },
+        [](const std::string& path) {
+            // RADICAL_PROFILE: how often, and how long, a file closed for another's descriptor is opened again.
+            static profile::Counter* const reopen = profile::counter("io: reopen");
+            profile::Scope timed(profile::enabled() ? reopen : nullptr);
+            return int(sceIoOpen(path.c_str(), SCE_O_RDONLY, 0));
+        },
         [](int fd) { sceIoClose(SceUID(fd)); });
     return p;
 }
@@ -43,6 +49,8 @@ public:
                    slot_->path.c_str(), unsigned(fd), pool().open_count(), pool().cap());
             return false;
         }
+        static profile::Counter* const reads = profile::counter("io: read");
+        profile::Scope timed(profile::enabled() ? reads : nullptr);
         bool ok = true;
         auto* p = static_cast<uint8_t*>(dst);
         while (len) {
