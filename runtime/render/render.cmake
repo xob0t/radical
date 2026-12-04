@@ -88,6 +88,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/ring_space.cpp
   runtime/render/shader.cpp
   runtime/render/sprite.cpp
+  runtime/render/tilemap.cpp
   runtime/render/texture.cpp
   runtime/render/ui.cpp
   runtime/bindings/graphics.cpp
@@ -96,6 +97,7 @@ target_sources(radical_runtime PRIVATE
   runtime/bindings/material.cpp
   runtime/bindings/shader.cpp
   runtime/bindings/sprite.cpp
+  runtime/bindings/tilemap.cpp
   runtime/bindings/ui.cpp
   runtime/bindings/gl.cpp
   runtime/bindings/radical.cpp

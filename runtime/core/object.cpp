@@ -169,6 +169,9 @@ const char* class_id_name(ClassID id) {
         case ClassID::Canvas: return "Canvas";
         case ClassID::CanvasGroup: return "CanvasGroup";
         case ClassID::SpriteMask: return "SpriteMask";
+        case ClassID::Grid: return "Grid";
+        case ClassID::TilemapRenderer: return "TilemapRenderer";
+        case ClassID::Tilemap: return "Tilemap";
         case ClassID::Rigidbody2D: return "Rigidbody2D";
         case ClassID::CircleCollider2D: return "CircleCollider2D";
         case ClassID::PolygonCollider2D: return "PolygonCollider2D";
@@ -394,6 +397,9 @@ bool Object::is_component() const {
         case ClassID::PlatformEffector2D:
         case ClassID::ParticleSystem:
         case ClassID::ParticleSystemRenderer:
+        case ClassID::Grid:
+        case ClassID::Tilemap:
+        case ClassID::TilemapRenderer:
             return true;
         case ClassID::Placeholder:
             return static_cast<const Placeholder*>(this)->component;

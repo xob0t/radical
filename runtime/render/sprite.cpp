@@ -12,6 +12,7 @@
 #include "player/player.h"
 #include "render/material.h"
 #include "render/renderer.h"
+#include "render/tilemap.h"
 #include "render/ui.h"
 
 namespace radical::render {
@@ -664,12 +665,15 @@ void render_camera_scene_components(Camera* cam) {
     const auto& meshes = objects_of_class_raw(ClassID::MeshRenderer);
     const auto& canvases_all = objects_of_class_raw(ClassID::Canvas);
     const auto& particle_renderers = objects_of_class_raw(ClassID::ParticleSystemRenderer);
+    const auto& tilemaps = objects_of_class_raw(ClassID::TilemapRenderer);
     // O(1) early-out when a game uses none of these (keeps T2D completely unaffected).
-    if (sprites.empty() && meshes.empty() && canvases_all.empty() && particle_renderers.empty()) return;
+    if (sprites.empty() && meshes.empty() && canvases_all.empty() && particle_renderers.empty() && tilemaps.empty())
+        return;
 
     struct Drawable {
-        enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR } kind;
+        enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR, TilemapR } kind;
         Object* obj = nullptr;
+        uint32_t sub = 0;  // TilemapR: the tile (Individual mode), or Tilemap::kNone for the whole renderer
         bool transparent = true;
         int32_t sorting_layer_order = 0;
         int32_t sorting_order = 0;
@@ -689,7 +693,20 @@ void render_camera_scene_components(Camera* cam) {
                                  : std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
     };
 
-    std::vector<Drawable> list;
+    // The list is kept between calls (no allocation per camera once it has grown); a nested call gets its own.
+    static std::vector<Drawable> shared_list;
+    static bool shared_busy = false;
+    std::vector<Drawable> own_list;
+    const bool use_shared = !shared_busy;
+    std::vector<Drawable>& list = use_shared ? shared_list : own_list;
+    struct Release {
+        bool active;
+        ~Release() {
+            if (active) shared_busy = false;
+        }
+    } release{use_shared};
+    shared_busy = true;
+    list.clear();
     const uint32_t mask = cam->culling_mask;
 
     for (Object* o : sprites) {
@@ -777,6 +794,25 @@ void render_camera_scene_components(Camera* cam) {
         list.push_back(d);
     }
 
+    if (!tilemaps.empty()) {
+        static std::vector<TilemapItem> items;
+        items.clear();
+        collect_tilemap_items(cam, items);
+        for (const TilemapItem& it : items) {
+            Drawable d;
+            d.kind = Drawable::TilemapR;
+            d.obj = it.renderer;
+            d.sub = it.tile;
+            d.transparent = it.queue > 2500;
+            d.sorting_layer_order = assets::sorting_layer_order(uint32_t(it.renderer->sorting_layer_id));
+            d.sorting_order = it.renderer->sorting_order;
+            d.queue = it.queue;
+            d.dist = distance_of(it.world_pos);
+            d.tie = it.renderer->creation;
+            list.push_back(d);
+        }
+    }
+
     if (list.empty()) return;
 
     std::stable_sort(list.begin(), list.end(), [](const Drawable& a, const Drawable& b) {
@@ -793,7 +829,9 @@ void render_camera_scene_components(Camera* cam) {
         return a.tie < b.tie;
     });
 
-    for (const Drawable& d : list) {
+    static std::vector<uint32_t> run_tiles;
+    for (size_t i = 0; i < list.size(); i++) {
+        const Drawable& d = list[i];
         switch (d.kind) {
             case Drawable::SpriteR: draw_sprite_renderer(static_cast<SpriteRenderer*>(d.obj)); break;
             case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj)); break;
@@ -801,6 +839,21 @@ void render_camera_scene_components(Camera* cam) {
             case Drawable::ParticleR:
                 particles::draw_renderer(static_cast<particles::ParticleSystemRenderer*>(d.obj));
                 break;
+            case Drawable::TilemapR: {
+                auto* r = static_cast<TilemapRenderer*>(d.obj);
+                if (d.sub == Tilemap::kNone) {
+                    draw_tilemap(cam, r, nullptr, 0);
+                    break;
+                }
+                // Individual mode: the tiles of one renderer that sort next to each other draw together.
+                run_tiles.clear();
+                run_tiles.push_back(d.sub);
+                while (i + 1 < list.size() && list[i + 1].kind == Drawable::TilemapR && list[i + 1].obj == d.obj &&
+                       list[i + 1].sub != Tilemap::kNone)
+                    run_tiles.push_back(list[++i].sub);
+                draw_tilemap(cam, r, run_tiles.data(), run_tiles.size());
+                break;
+            }
         }
     }
 }
@@ -817,18 +870,19 @@ void forget_texture_in_sprites(const Texture* t) {
             if (st.texture == t) st.texture = nullptr;
     }
     for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
-                        ClassID::ParticleSystemRenderer}) {
+                        ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
             static_cast<Renderer*>(o)->property_block.forget_texture(t);
         }
     }
+    if (!objects_of_class_raw(ClassID::TilemapRenderer).empty()) invalidate_tilemap_geometry();
 }
 
 void forget_material_in_sprites(const Material* m) {
     if (!m) return;
     if (m == g_default_sprite_material) g_default_sprite_material = nullptr;
     for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
-                        ClassID::ParticleSystemRenderer}) {
+                        ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
             auto* r = static_cast<Renderer*>(o);
             for (Material*& slot : r->shared_materials)
@@ -858,6 +912,7 @@ void forget_sprite_in_renderers(const Sprite* s) {
         auto* sm = static_cast<SpriteMask*>(o);
         if (sm->sprite == s) sm->sprite = nullptr;
     }
+    forget_sprite_in_tilemaps(s);
 }
 
 // --- serialized factories & component makers ------------------------------------------------

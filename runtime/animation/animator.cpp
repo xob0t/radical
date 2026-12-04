@@ -194,6 +194,7 @@ bool is_renderer(const Object* o) {
         case ClassID::SpriteRenderer:
         case ClassID::MeshRenderer:
         case ClassID::SpriteMask:
+        case ClassID::TilemapRenderer:
             return true;
         default:
             return false;
@@ -203,7 +204,8 @@ bool is_renderer(const Object* o) {
 bool class_matches(int32_t have, int32_t want) {
     if (have == want) return true;
     if (want == 4) return have == 224;  // a RectTransform is a Transform
-    if (want == 25) return have == 212 || have == 23 || have == 331 || have == 199 || have == 96 || have == 120;
+    if (want == 25) return have == 212 || have == 23 || have == 331 || have == 199 || have == 96 || have == 120 ||
+                            have == 483693784;  // TilemapRenderer
     return false;
 }
 
