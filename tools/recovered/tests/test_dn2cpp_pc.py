@@ -220,7 +220,8 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
 class RadicalBackendRooting(unittest.TestCase):
     """End-to-end transpiler test for RadicalBackend multi-assembly rooting, Unity messages,
     UnityEngine.UI MonoBehaviours, ISerializationCallbackReceiver, StateMachineBehaviour,
-    PlayableBehaviour/PlayableAsset, [RuntimeInitializeOnLoadMethod], and --preserve-list."""
+    PlayableBehaviour/PlayableAsset, [RuntimeInitializeOnLoadMethod], --preserve-list, and the reflection
+    metadata --trim-reflection keeps."""
 
     def _find_dn2cpp_and_dotnet(self):
         a = type("A", (), {"arch": "x64", "config": "Release", "backend": "dn2cpp", "dn2cpp": None, "dotnet": None})()
@@ -497,7 +498,7 @@ namespace Shared {
             "-r", str(ue_core_dll),
             "-r", str(ue_ui_dll),
             "-r", str(second_dll),
-            "--auto-ref", "--no-ildiet",
+            "--auto-ref", "--no-ildiet", "--trim-reflection",
             "--root-assembly", "SecondaryGame",
             "-o", str(out_dir2),
         ]
@@ -506,6 +507,18 @@ namespace Shared {
         gen_text2 = "\n".join(f.read_text(encoding="utf-8", errors="ignore") for f in sorted(out_dir2.glob("generated*.cpp")))
         dead_inv2 = [ln for ln in gen_text2.splitlines() if '"UnpreservedDead"' in ln and "_rad_inv_" in ln]
         self.assertTrue(dead_inv2, "UnpreservedDead should be rooted when --root-assembly SecondaryGame is passed")
+
+        # --trim-reflection: SecondaryGame isn't the first root assembly, so dn2cpp's own rule keeps none of its
+        # classes; UnityEngine.Object's (a UnityEvent's persistent calls find their methods by reflection) keep
+        # their members, others don't.
+        def stripped(cpp_name):
+            rows = [ln for ln in gen_text2.splitlines() if ln.startswith(f"const Dn2CppTypeInfo ti_{cpp_name} = ")]
+            self.assertEqual(len(rows), 1, f"no type info for {cpp_name}")
+            return "DN2CPP_TF_METADATA_STRIPPED" in rows[0]
+        for kept in ("SecondGame_Listener", "SecondGame_ListenerArg", "UnityEngine_MonoBehaviour"):
+            with self.subTest(kept=kept):
+                self.assertFalse(stripped(kept), f"{kept} lost its reflection metadata under --trim-reflection")
+        self.assertTrue(stripped("SecondGame_PlainListenerArg"), "a plain class kept its reflection metadata")
 
 
 if __name__ == "__main__":

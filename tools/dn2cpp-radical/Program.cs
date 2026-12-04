@@ -66,6 +66,10 @@ var options = new TranspileOptions
     StrippingLevel = StrippingLevel.High,
     TrimReflection = trimReflection,
     ReflectionRoots = reflectionRoots,
+    // A UnityEvent's persistent calls, set up in the game's data, find their methods by reflection
+    // (UnityEventBase.GetValidMethodInfo) on scripts whose types no IL may name, and only the first root assembly
+    // keeps all its reflection. Under --trim-reflection every UnityEngine.Object class keeps its members.
+    ReflectionRootBases = trimReflection ? new[] { "UnityEngine.Object" } : null,
     DirectPInvokes = directPInvokes,
     Measure = measure,
     Verbose = verbose,

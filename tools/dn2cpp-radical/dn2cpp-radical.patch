@@ -2176,6 +2176,57 @@ index 2af3e1c..9d99db2 100644
          if (fld is null)
              throw new NotSupportedException(
                  $"field '{name}' not found on {cls.FullName} "
+diff --git a/src/Dn2Cpp.Transpiler/Compilation.cs b/src/Dn2Cpp.Transpiler/Compilation.cs
+index fc88de2..c16922a 100644
+--- a/src/Dn2Cpp.Transpiler/Compilation.cs
++++ b/src/Dn2Cpp.Transpiler/Compilation.cs
+@@ -550,6 +550,7 @@ internal sealed partial class Compilation
+         _cliCutMethods = (options.CutMethods ?? Array.Empty<string>()).Select(ParseCutSpec).ToHashSet();
+         _trimReflection = options.TrimReflection;
+         _reflectionRoots = new HashSet<string>(options.ReflectionRoots ?? Array.Empty<string>(), StringComparer.Ordinal);
++        _reflectionRootBases = new HashSet<string>(options.ReflectionRootBases ?? Array.Empty<string>(), StringComparer.Ordinal);
+         CompressMetadata = options.CompressMetadata;
+         ConfigureReflectionMetadata(options.ReflectionMetadataFormats);
+         _projectRoots = options.ProjectRoots;
+@@ -1235,6 +1236,11 @@ internal sealed partial class Compilation
+     /// <see cref="ReflectionRootMatching"/> for what a root matches.</summary>
+     private readonly HashSet<string> _reflectionRoots;
+ 
++    /// <summary>Under <c>--trim-reflection</c>, every class deriving from one of these keeps its
++    /// reflection metadata: a host that looks members up by name on objects it creates
++    /// (no IL names their types) roots the whole family at once.</summary>
++    private readonly HashSet<string> _reflectionRootBases;
++
+     /// <summary>The classes that keep their reflection member metadata, or null when
+     /// trimming is off — in which case <see cref="KeepsReflectionMetadata"/> answers true
+     /// for everything and the emitted C++ is byte-identical to a build without the
+@@ -1308,6 +1314,8 @@ internal sealed partial class Compilation
+             }
+             if (_explicitReflectionKeep.Contains(cls))
+                 keep.Add(cls);
++            if (_reflectionRootBases.Count > 0 && DerivesFromReflectionRootBase(cls))
++                keep.Add(cls);
+         }
+         // A virtual binding names its selected declaration, which can belong to
+         // a receiver override or derived-interface default absent from the IL.
+@@ -1362,6 +1370,17 @@ internal sealed partial class Compilation
+         _reflectionKeep = keep;
+     }
+ 
++    /// <summary>Whether a base class of <paramref name="cls"/> is named by
++    /// <see cref="TranspileOptions.ReflectionRootBases"/>. The base chain is shape, so this
++    /// reads no signature.</summary>
++    private bool DerivesFromReflectionRootBase(ClassInfo cls)
++    {
++        for (var b = cls.BaseClass; b is not null; b = b.BaseClass)
++            if (_reflectionRootBases.Contains(b.FullName))
++                return true;
++        return false;
++    }
++
+     /// <summary>The <c>--reflection-root</c> that names <paramref name="cls"/>, or null.
+     /// Matched on the exact <see cref="ClassInfo.FullName"/>, or on the arity-stripped
+     /// generic-definition name (<see cref="GenericDefFullName"/> —
 diff --git a/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs b/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
 index 29c54f0..49df120 100644
 --- a/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
@@ -2619,3 +2670,19 @@ index ff096f1..dfad8d9 100644
                  string ct = CppTypes.StorageOf(szt);
                  Push(StackKind.I4, "int32_t", $"(int32_t)sizeof({ct})");
                  break;
+diff --git a/src/Dn2Cpp.Transpiler/TranspileOptions.cs b/src/Dn2Cpp.Transpiler/TranspileOptions.cs
+index 7df0180..f80e34c 100644
+--- a/src/Dn2Cpp.Transpiler/TranspileOptions.cs
++++ b/src/Dn2Cpp.Transpiler/TranspileOptions.cs
+@@ -127,6 +127,11 @@ public sealed record TranspileOptions
+     /// matching no loaded type is a hard error.</summary>
+     public IReadOnlyList<string>? ReflectionRoots { get; init; }
+ 
++    /// <summary>Classes whose every subclass keeps its reflection metadata under
++    /// <c>--trim-reflection</c>, matched by full name along the base chain. Unlike a
++    /// <see cref="ReflectionRoots"/> entry, a base no loaded class derives from is no error.</summary>
++    public IReadOnlyList<string>? ReflectionRootBases { get; init; }
++
+     /// <summary>Enable automatic packed metadata storage. When false,
+     /// every record uses native storage regardless of per-type format selectors.</summary>
+     public bool CompressMetadata { get; init; } = true;
