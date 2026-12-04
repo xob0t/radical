@@ -145,6 +145,45 @@ int main(int argc, char** argv) {
     CHECK(il2cpp::il2cpp_field_has_attribute(hp_f, sf_cls), "hp has [SerializeField]");
     CHECK(!il2cpp::il2cpp_field_has_attribute(label_f, sf_cls), "label does not have [SerializeField]");
 
+    // 4b. A class's [RequireComponent] attributes, constructed as player::add_component reads them.
+    {
+        Il2CppClass* proxy_cls = find_class_any("RadicalBridgeTest", "TriggerProxy");
+        Il2CppClass* req_cls = find_class_any("UnityEngine", "RequireComponent");
+        Il2CppClass* rb_cls = find_class_any("UnityEngine", "Rigidbody");
+        Il2CppClass* sphere_cls = find_class_any("UnityEngine", "SphereCollider");
+        CHECK(proxy_cls && req_cls && rb_cls && sphere_cls, "found TriggerProxy, RequireComponent and its types");
+        CHECK(il2cpp::il2cpp_custom_attrs_from_class && il2cpp::il2cpp_custom_attrs_construct &&
+                  il2cpp::il2cpp_custom_attrs_free,
+              "custom attribute exports resolve");
+        FieldInfo* type_f[3] = {il2cpp::il2cpp_class_get_field_from_name(req_cls, "m_Type0"),
+                                il2cpp::il2cpp_class_get_field_from_name(req_cls, "m_Type1"),
+                                il2cpp::il2cpp_class_get_field_from_name(req_cls, "m_Type2")};
+        CHECK(type_f[0] && type_f[1] && type_f[2], "found RequireComponent.m_Type0..2");
+        Il2CppCustomAttrInfo* info = il2cpp::il2cpp_custom_attrs_from_class(proxy_cls);
+        CHECK(info != nullptr, "TriggerProxy has custom attributes");
+        Il2CppArray* attrs = il2cpp::il2cpp_custom_attrs_construct(info);
+        il2cpp::il2cpp_custom_attrs_free(info);
+        CHECK(attrs != nullptr && il2cpp::il2cpp_array_length(attrs) == 2, "TriggerProxy: 2 constructed attributes");
+        auto** items = static_cast<Il2CppObject**>(il2cpp::il2cpp_array_data_ptr(attrs));
+        int sphere = 0, rb = 0, null_types = 0;
+        for (uint32_t i = 0; i < 2; ++i) {
+            CHECK(items[i] && il2cpp::il2cpp_object_get_class(items[i]) == req_cls, "attribute is a RequireComponent");
+            for (FieldInfo* f : type_f) {
+                Il2CppReflectionType* t = nullptr;
+                il2cpp::il2cpp_field_get_value(items[i], f, &t);
+                Il2CppClass* k = t ? il2cpp::il2cpp_class_from_system_type(t) : nullptr;
+                if (!t) null_types++;
+                else if (k == sphere_cls) sphere++;
+                else if (k == rb_cls) rb++;
+            }
+        }
+        CHECK(sphere == 2 && rb == 1 && null_types == 3, "RequireComponent types: SphereCollider x2, Rigidbody x1");
+        Il2CppCustomAttrInfo* game_info = il2cpp::il2cpp_custom_attrs_from_class(game_cls);
+        Il2CppArray* game_attrs = game_info ? il2cpp::il2cpp_custom_attrs_construct(game_info) : nullptr;
+        CHECK(!game_attrs || il2cpp::il2cpp_array_length(game_attrs) == 0, "GameBehaviour declares no attributes");
+        std::printf("RequireComponent attributes OK\n");
+    }
+
     // 5. Allocate managed wrapper, set hp via field API, call Awake() and FixedUpdateTick(3).
     Il2CppObject* inst = il2cpp::il2cpp_object_new(game_cls);
     CHECK(inst != nullptr, "il2cpp_object_new(GameBehaviour)");

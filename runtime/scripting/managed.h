@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,11 @@ Il2CppClass* find_class(const char* image, const char* ns, const char* name);
 // A loaded image by file name ("UnityEngine.CoreModule.dll"), or null.
 const Il2CppImage* find_image(const char* name);
 bool is_subclass(Il2CppClass* klass, Il2CppClass* base);  // klass == base counts
+// Calls `visit` with a fresh instance of each attribute declared on `klass` itself (not its parents) that is
+// `attr_class` or derives from it. Visits nothing when the backend can't construct custom attributes. An instance is
+// kept alive only for its visit.
+void for_each_class_attribute(Il2CppClass* klass, Il2CppClass* attr_class,
+                              const std::function<void(Il2CppObject*)>& visit);
 
 // Cecil-style full names, as IL2CPP's generated code spells icall names:
 // nested types joined by '/', byref '&', pointer '*', arrays '[]'.
