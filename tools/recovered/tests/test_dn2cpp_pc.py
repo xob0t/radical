@@ -508,5 +508,84 @@ namespace Shared {
         self.assertTrue(dead_inv2, "UnpreservedDead should be rooted when --root-assembly SecondaryGame is passed")
 
 
+    def test_serialized_field_constructors(self):
+        """The parameterless constructor of a [Serializable] class Unity's deserializer creates (reached only
+        through a field Unity serializes) gets an invoker, also under --trim-reflection and for a closed generic
+        over reference types (which runs its shared owner's body); a field Unity doesn't serialize ([NonSerialized],
+        private without [SerializeField], readonly) roots nothing."""
+        if not CSC.is_file():
+            self.skipTest("csc.exe not available")
+        dn2cpp_root, dotnet_exe, proj, cli_dll = self._find_dn2cpp_and_dotnet()
+        if not dn2cpp_root or not dotnet_exe:
+            self.skipTest("dn2cpp checkout or .NET 11 dotnet not available")
+
+        d = fresh("radical-backend-serialized-ctors")
+        ue_core_cs = d / "UnityEngine.CoreModule.cs"
+        ue_core_cs.write_text(
+            """using System;
+namespace UnityEngine {
+    public class Object {}
+    public class Component : Object {}
+    public class Behaviour : Component {}
+    public class MonoBehaviour : Behaviour {}
+    [AttributeUsage(AttributeTargets.Field)]
+    public sealed class SerializeField : Attribute {}
+}
+""",
+            encoding="utf-8",
+        )
+        ue_core_dll = csc(d / "UnityEngine.CoreModule.dll", ue_core_cs)
+        game_cs = d / "Game.cs"
+        game_cs.write_text(
+            """using System;
+using UnityEngine;
+namespace Game {
+    public class Node {}
+    // Only Unity's deserializer creates these: no IL calls their constructors.
+    [Serializable] public class Box<T> { public int made; public Box() { made = 7; } }
+    public class Holder : MonoBehaviour {
+        public Box<Node> shared;             // closed over a reference type: runs Box<__Canon>'s body
+        public Box<int> byValue;             // serialized: public
+        [SerializeField] Box<short> kept;    // serialized: [SerializeField]
+        [NonSerialized] public Box<long> skippedNonSerialized;
+        Box<byte> skippedPrivate;            // private, no [SerializeField]
+        public readonly Box<double> skippedReadonly = null;
+        public int Touch() { return (kept == null ? 0 : 1) + (skippedPrivate == null ? 0 : 2); }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        game_dll = csc(d / "Game.dll", game_cs, f"-r:{ue_core_dll}")
+
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+        r_build = subprocess.run(
+            [str(dotnet_exe), "build", str(proj), "-c", "Release", f"-p:Dn2CppRoot={dn2cpp_root}"],
+            env=clean_env, capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(r_build.returncode, 0, r_build.stdout + r_build.stderr)
+        fw_dir = build.dotnet_framework_dir(dotnet_exe, target_major=build._dn2cpp_target_major(proj))
+
+        for trim in (False, True):
+            with self.subTest(trim_reflection=trim):
+                out_dir = d / ("cpp-trim" if trim else "cpp")
+                out_dir.mkdir()
+                cmd = [
+                    str(dotnet_exe), "--fx-version", fw_dir.name, str(cli_dll), str(game_dll),
+                    "-r", str(ue_core_dll), "--auto-ref", "--no-ildiet", "--no-root-all", "-o", str(out_dir),
+                ] + (["--trim-reflection"] if trim else [])
+                r_run = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, timeout=180)
+                self.assertEqual(r_run.returncode, 0, r_run.stdout + r_run.stderr)
+                gen = "\n".join(f.read_text(encoding="utf-8", errors="ignore")
+                                 for f in sorted(out_dir.glob("generated*.cpp")))
+                # Each Box<T> instantiation's constructor row, and whether it points at a body (an invoker).
+                for arg, want in (("Game_Node", True), ("Int32", True), ("Int16", True),
+                                  ("Int64", False), ("Byte", False), ("Double", False)):
+                    rows = [ln for ln in gen.splitlines() if f'{{ ".ctor", &ti_Game_Box_{arg},' in ln]
+                    invokable = any("_rad_inv_" in ln for ln in rows)
+                    self.assertEqual(invokable, want, f"Box<{arg}>..ctor row has an invoker: {invokable}")
+
+
 if __name__ == "__main__":
     unittest.main()
