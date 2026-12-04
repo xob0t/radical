@@ -28,8 +28,9 @@ struct Options {
 };
 
 // What Unity's player runs in managed code after il2cpp_init and before the first scene
-// (ClassLibraryInitializer.Init, UnitySynchronizationContext). Every host calls it once, after
-// icalls::bind_all and with the State paths set.
+// (ClassLibraryInitializer.Init, UnitySynchronizationContext, the [RuntimeInitializeOnLoadMethod]s up to
+// BeforeSplashScreen), after applying the player settings (the project settings, screen, input and clock) so
+// that code sees them. Every host calls it once, after icalls::bind_all and with the State paths set.
 void engine_managed_init();
 
 // Engine state the bindings read and write.

@@ -57,6 +57,13 @@ Il2CppClass* find_class(const char* image, const char* ns, const char* name) {
     return nullptr;
 }
 
+const Il2CppImage* find_image(const char* name) {
+    collect_images();
+    for (const Image& img : g_images)
+        if (img.name == name) return img.image;
+    return nullptr;
+}
+
 bool is_subclass(Il2CppClass* klass, Il2CppClass* base) {
     if (!klass || !base) return false;
     return klass == base || il2cpp::il2cpp_class_is_subclass_of(klass, base, true);
@@ -729,6 +736,22 @@ bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, 
 }
 
 const std::vector<ExceptionRecord>& exceptions() { return g_exceptions; }
+
+void record_exception(const char* what, const std::string& text) {
+    for (ExceptionRecord& e : g_exceptions) {
+        if (e.text == text && e.first_where == what) {
+            e.count++;
+            return;
+        }
+    }
+    ExceptionRecord rec;
+    rec.text = text;
+    rec.first_where = what;
+    rec.first_phase = icalls::current_phase();
+    rec.count = 1;
+    g_exceptions.push_back(rec);
+    RERROR("managed", "exception in %s [%s]: %s", what, rec.first_phase.c_str(), text.c_str());
+}
 
 bool static_field(Il2CppClass* klass, const char* field, void* out) {
     if (!klass) return false;

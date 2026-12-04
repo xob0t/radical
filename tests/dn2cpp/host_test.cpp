@@ -30,6 +30,30 @@ void native_report_icall(Il2CppString* s) {
     for (int32_t i = 0; i < len; ++i) g_last_report.push_back(static_cast<char>(chars[i] & 0x7F));
 }
 
+int32_t nested_scale_icall(int32_t v, int32_t mode) { return v * 10 + mode; }
+
+// managed::class_full_name / type_full_name: Ns.Outer/Inner, through il2cpp_class_get_declaring_type.
+std::string class_full_name(Il2CppClass* klass) {
+    std::string name = il2cpp::il2cpp_class_get_name(klass);
+    Il2CppClass* outer = klass;
+    while (Il2CppClass* decl = il2cpp::il2cpp_class_get_declaring_type(outer)) {
+        name = std::string(il2cpp::il2cpp_class_get_name(decl)) + "/" + name;
+        outer = decl;
+    }
+    const char* ns = il2cpp::il2cpp_class_get_namespace(outer);
+    return ns && *ns ? std::string(ns) + "." + name : name;
+}
+
+// managed::method_full_name, the name Radical binds every engine icall under.
+std::string method_full_name(const MethodInfo* m) {
+    std::string s = class_full_name(il2cpp::il2cpp_method_get_class(m)) + "::" + il2cpp::il2cpp_method_get_name(m) + "(";
+    for (uint32_t i = 0; i < il2cpp::il2cpp_method_get_param_count(m); i++) {
+        if (i) s += ",";
+        s += class_full_name(il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(m, i)));
+    }
+    return s + ")";
+}
+
 void* resolve_export(const char* name, void* ctx) {
     return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(ctx), name));
 }
@@ -75,6 +99,29 @@ int main(int argc, char** argv) {
 
     // 3. Boot runtime.
     CHECK(il2cpp::il2cpp_init("RadicalDn2CppHostTest") == 1, "il2cpp_init succeeded");
+
+    // 3b. A nested type's icall, bound the way icalls::bind does: under the full name built from the
+    // metadata (declaring types, parameter types), with no short-name fallback registered.
+    Il2CppClass* ps_cls = find_class_any("UnityEngine", "ParticleSystem");
+    CHECK(ps_cls != nullptr, "found UnityEngine.ParticleSystem");
+    Il2CppClass* main_cls = nullptr;
+    {
+        const Il2CppImage* img = il2cpp::il2cpp_class_get_image(ps_cls);
+        for (size_t i = 0, n = il2cpp::il2cpp_image_get_class_count(img); i < n && !main_cls; i++) {
+            auto* c = const_cast<Il2CppClass*>(il2cpp::il2cpp_image_get_class(img, i));
+            if (il2cpp::il2cpp_class_get_declaring_type(c) == ps_cls &&
+                std::strcmp(il2cpp::il2cpp_class_get_name(c), "MainModule") == 0)
+                main_cls = c;
+        }
+    }
+    CHECK(main_cls != nullptr, "ParticleSystem/MainModule's declaring type is ParticleSystem");
+    CHECK(class_full_name(main_cls) == "UnityEngine.ParticleSystem/MainModule", "nested class full name");
+    const MethodInfo* scale_m = il2cpp::il2cpp_class_get_method_from_name(main_cls, "NestedScale", 2);
+    CHECK(scale_m != nullptr, "found MainModule.NestedScale(int, Mode)");
+    const std::string scale_name = method_full_name(scale_m);
+    CHECK(scale_name == "UnityEngine.ParticleSystem/MainModule::NestedScale(System.Int32,UnityEngine.ParticleSystem/Mode)",
+          "nested icall full name");
+    il2cpp::il2cpp_add_internal_call(scale_name.c_str(), reinterpret_cast<Il2CppMethodPointer>(&nested_scale_icall));
 
     // 4. Discover classes & verify inheritance and m_CachedPtr + [SerializeField].
     Il2CppClass* obj_cls = find_class_any("UnityEngine", "Object");
@@ -125,6 +172,19 @@ int main(int argc, char** argv) {
     // Expected: icallSum(42+3+1000=1045) + linqSum((1+3+5)*3=27) + finallyHit(100) + _ticks(11 after _ticks++) = 1183
     CHECK(ret == 1183, "FixedUpdateTick(3) == 1183");
     CHECK(g_native_add_calls == 1, "NativeAdd icall invoked once");
+
+    const MethodInfo* nested_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "NestedIcall", 1);
+    CHECK(nested_m != nullptr, "found GameBehaviour.NestedIcall");
+    int32_t nested_v = 7;
+    void* nested_args[1] = {&nested_v};
+    Il2CppObject* nested_box = il2cpp::il2cpp_runtime_invoke(nested_m, inst, nested_args, &exc);
+    if (exc) {
+        char nested_buf[512] = {0};
+        il2cpp::il2cpp_format_exception(exc, nested_buf, sizeof(nested_buf));
+        std::fprintf(stderr, "NestedIcall threw: %s\n", nested_buf);
+    }
+    CHECK(exc == nullptr && nested_box != nullptr, "NestedIcall resolved the nested-type icall");
+    CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(nested_box)) == 71, "NestedScale(7, Mode.On) == 71");
 
     // 6. Exception propagation through il2cpp_runtime_invoke & System.Exception._message layout.
     il2cpp::il2cpp_runtime_invoke(boom_m, inst, nullptr, &exc);

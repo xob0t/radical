@@ -62,6 +62,22 @@ namespace UnityEngine
         [MethodImpl(MethodImplOptions.InternalCall)]
         public static extern void NativeReport(string message);
     }
+
+    // Engine icalls on nested types: Radical registers them as Ns.Outer/Inner::Method(params), with
+    // nested parameter types spelled the same way.
+    public sealed class ParticleSystem : Component
+    {
+        public enum Mode { Off, On }
+
+        public static class MainModule
+        {
+            [MethodImpl(MethodImplOptions.InternalCall)]
+            public static extern int NestedScale(int v, Mode mode);
+
+            [MethodImpl(MethodImplOptions.InternalCall)]
+            public static extern int NestedScale(int v);
+        }
+    }
 }
 
 namespace RadicalBridgeTestRoot
@@ -412,6 +428,11 @@ namespace RadicalBridgeTest
         {
             ThreadCounter = counter;
             ThreadLabel = lbl;
+        }
+
+        public int NestedIcall(int v)
+        {
+            return UnityEngine.ParticleSystem.MainModule.NestedScale(v, UnityEngine.ParticleSystem.Mode.On);
         }
 
         public int FixedUpdateTick(int step)

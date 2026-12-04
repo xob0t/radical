@@ -38,7 +38,7 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
     {
         // Cecil/IL2CPP format matching Radical's managed::method_full_name:
         // Nested types joined by '/', full parameter list in parens.
-        string clsName = m.DeclaringClass.FullName.Replace('+', '/');
+        string clsName = RadicalBackend.Il2CppNameOf(m.DeclaringClass);
         var ps = m.Signature.ParameterTypes;
         if (ps.Length == 0) return clsName + "::" + m.Name + "()";
         var sb = new StringBuilder();

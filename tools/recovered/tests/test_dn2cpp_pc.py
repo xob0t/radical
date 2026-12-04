@@ -254,6 +254,11 @@ namespace UnityEngine {
     }
     [AttributeUsage(AttributeTargets.Method)]
     public sealed class RuntimeInitializeOnLoadMethodAttribute : Attribute {}
+    public sealed class UnitySynchronizationContext {
+        static int Calls;
+        static void InitializeSynchronizationContext() { Calls += 1; }
+        static void ExecuteTasks() { Calls += 2; }
+    }
 }
 namespace UnityEngine.Playables {
     public class PlayableBehaviour {
@@ -409,6 +414,8 @@ namespace MainGame {
             '"CreatePlayable"',
             '"InitBeforeScene"',
             '"Ping"',
+            '"InitializeSynchronizationContext"',
+            '"ExecuteTasks"',
         ):
             with self.subTest(method=must_emit):
                 self.assertIn(must_emit, gen_text)
