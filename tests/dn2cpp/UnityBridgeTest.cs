@@ -54,6 +54,52 @@ namespace UnityEngine
     public class Behaviour : Component { }
     public class MonoBehaviour : Behaviour { }
 
+    // Unity's own shape: AddComponent reads the Type fields of the attributes a class declares.
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
+    public sealed class RequireComponent : Attribute
+    {
+        public Type m_Type0;
+        public Type m_Type1;
+        public Type m_Type2;
+        public RequireComponent(Type requiredComponent) { m_Type0 = requiredComponent; }
+        public RequireComponent(Type requiredComponent, Type requiredComponent2)
+        {
+            m_Type0 = requiredComponent;
+            m_Type1 = requiredComponent2;
+        }
+    }
+
+    public class Rigidbody : Component { }
+    public class SphereCollider : Component { }
+}
+
+namespace RadicalBridgeTest
+{
+    // An unrelated attribute that calls into the engine and then throws, like one whose constructor calls
+    // AddComponent or was stripped: reading TriggerProxy's RequireComponent rows must neither run nor fail on it.
+    [AttributeUsage(AttributeTargets.Class)]
+    public sealed class EngineCallingAttribute : Attribute
+    {
+        public EngineCallingAttribute()
+        {
+            UnityEngine.Debug.NativeReport("EngineCallingAttribute constructed");
+            throw new InvalidOperationException("EngineCallingAttribute");
+        }
+    }
+
+    // AmplifyColorTriggerProxy's attributes: two RequireComponent rows on one class, here among an unrelated one.
+    [EngineCalling]
+    [UnityEngine.RequireComponent(typeof(UnityEngine.SphereCollider))]
+    [UnityEngine.RequireComponent(typeof(UnityEngine.Rigidbody), typeof(UnityEngine.SphereCollider))]
+    public class TriggerProxy : UnityEngine.MonoBehaviour
+    {
+        public static Type Probe() { return typeof(TriggerProxy); }
+    }
+}
+
+namespace UnityEngine
+{
+
     public static class Debug
     {
         [MethodImpl(MethodImplOptions.InternalCall)]

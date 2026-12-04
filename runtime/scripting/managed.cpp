@@ -69,6 +69,21 @@ bool is_subclass(Il2CppClass* klass, Il2CppClass* base) {
     return klass == base || il2cpp::il2cpp_class_is_subclass_of(klass, base, true);
 }
 
+AttrLookup for_each_class_attribute(Il2CppClass* klass, Il2CppClass* attr_class,
+                                    const std::function<void(Il2CppObject*)>& visit) {
+    if (!il2cpp::radical_custom_attrs_of_type) return AttrLookup::unsupported;
+    if (!klass || !attr_class) return AttrLookup::failed;
+    Il2CppArray* attrs = il2cpp::radical_custom_attrs_of_type(klass, attr_class);
+    if (!attrs) return AttrLookup::failed;
+    auto** items = static_cast<Il2CppObject**>(array_data(attrs));
+    for (uint32_t i = 0, n = il2cpp::il2cpp_array_length(attrs); i < n; ++i)
+        if (items[i] && is_subclass(il2cpp::il2cpp_object_get_class(items[i]), attr_class)) visit(items[i]);
+    // `attrs` is the instances' only root: keep it on the stack until every visit has returned.
+    Il2CppArray* volatile keep = attrs;
+    (void)keep;
+    return AttrLookup::ok;
+}
+
 bool init() {
     classes.object = find_class("UnityEngine", "Object");
     classes.game_object = find_class("UnityEngine", "GameObject");

@@ -30,7 +30,10 @@ struct MemoryStats {
     size_t scenes = 0;          // scenes ended since start
     size_t draws = 0;
     size_t stencil_state_calls = 0;  // draws and clears that set stencil state (0 for a game without stencil)
-    size_t stencil_kept_scenes = 0;  // scenes that stored depth and stencil for a later scene
+    size_t kept_scenes = 0;     // scenes that stored depth and stencil for a later scene (SurfaceKeep)
+    size_t loaded_scenes = 0;   // of those, scenes that loaded them first
+    size_t dropped_scenes = 0;  // scenes that ended without storing depth or stencil that differed from the background
+    size_t lost_tests = 0;      // draws that tested depth or stencil such a scene dropped (0: nothing visible lost)
 };
 MemoryStats memory_stats();
 // For the probes: from now on CDRAM allocations fail once `free_bytes` more are in use (0: no
