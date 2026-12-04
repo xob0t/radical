@@ -59,7 +59,7 @@ class VitaEmuPaths(unittest.TestCase):
             z.writestr("radical-game.txt", f"title_id RADI00001\ndata {data}\n")
         return p
 
-    def run_emu(self, data, *envs, _extra=()):
+    def run_emu(self, data, *envs, _extra=(), _allow_ssh=False):
         args = [str(TOOLS / "vita_emu.sh"), "--inner", "--vpk", str(self.vpk(data)), "--out", str(WORK / "out")]
         for e in envs:
             args += ["--env", e]
@@ -71,7 +71,8 @@ class VitaEmuPaths(unittest.TestCase):
         # The trap goes first on the script's PATH, set inside bash (Git Bash rebuilds PATH from Windows' own).
         r = subprocess.run([find_bash(), "-c", f'PATH="{bin_dir}:$PATH"; exec bash "$@"', "_", *args],
                            capture_output=True, text=True, check=False, timeout=120)
-        self.assertNotIn("ssh reached", r.stderr)
+        if not _allow_ssh:
+            self.assertNotIn("ssh reached", r.stderr)
         return r
 
     def test_data_outside_the_staging_root(self):
@@ -109,6 +110,28 @@ class VitaEmuPaths(unittest.TestCase):
             r = self.run_emu("ux0:radical-data/game/Data", _extra=extra)
             self.assertEqual(r.returncode, 2, (extra, r.stderr))
             self.assertIn(message, r.stderr, extra)
+
+    def test_a_trailing_slash_is_dropped_before_green_checks_the_folder(self):
+        # `dir/` would hide a link from green's `-L` check (RADICAL_DATA naming the switchable Data link): the folder
+        # reaches green, and run.txt, without it. Here ssh records what it was given and refuses, as green's preflight
+        # does (exit 77), so the run stops there.
+        record = WORK / "ssh.args"
+        (self.fake_bin / "ssh").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{record.as_posix()}'\ncat > '{record.as_posix()}.stdin'\nexit 77\n",
+            newline="\n")
+        r = self.run_emu("ux0:radical-data/game/Data/", "RADICAL_DATA=ux0:radical-data/game/Data/",
+                         "RADICAL_SCHEMAS=ux0:radical-data/game/typetrees/", _allow_ssh=True)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        args = record.read_text()
+        self.assertIn("'/opt/vita3k/data/Vita3K/ux0/radical-data/game/Data' 'ux0:radical-data/game/Data'", args)
+        self.assertIn("'/opt/vita3k/data/Vita3K/ux0/radical-data/game/typetrees'", args)
+        self.assertNotIn("Data/'", args)
+        import io
+        import tarfile
+        with tarfile.open(fileobj=io.BytesIO((WORK / "ssh.args.stdin").read_bytes())) as t:
+            runcfg = t.extractfile("meta/run.txt").read().decode()
+        self.assertIn("env RADICAL_DATA=ux0:radical-data/game/Data\n", runcfg)
+        self.assertIn("env RADICAL_SCHEMAS=ux0:radical-data/game/typetrees\n", runcfg)
 
 
 if __name__ == "__main__":

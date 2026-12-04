@@ -141,17 +141,21 @@ staged_folder() {
 staged_folder "$DATA_DIR" ||
   { echo "radical-game.txt's data '$DATA_DIR' is not a folder inside ux0:radical-data" >&2; exit 1; }
 # RADICAL_DATA and RADICAL_SCHEMAS (--env) win over radical-game.txt's data and schemas in the guest: a port's run
-# tool names the version folders it holds. They pass the same check, and the preflight on green looks at the folders
-# the game will read: RADICAL_DATA's must be a folder itself, not a link a publish can switch.
+# tool names the version folders it holds. They pass the same check, lose a trailing slash (here and in run.txt), and
+# the preflight on green looks at the folders the game will read: RADICAL_DATA's must be the folder itself, reached
+# through no link a publish can switch.
 DATA_HELD=0
 SCHEMAS_DIR=
-for e in "${ENVS[@]}"; do
+for i in "${!ENVS[@]}"; do
+  e=${ENVS[$i]}
   case "$e" in
     RADICAL_DATA=*) DATA_DIR=${e#RADICAL_DATA=}; DATA_HELD=1
-      staged_folder "$DATA_DIR" || { echo "--env RADICAL_DATA '$DATA_DIR' is not a folder inside ux0:radical-data" >&2; exit 2; } ;;
+      staged_folder "$DATA_DIR" || { echo "--env RADICAL_DATA '$DATA_DIR' is not a folder inside ux0:radical-data" >&2; exit 2; }
+      DATA_DIR=${DATA_DIR%/}; ENVS[$i]=RADICAL_DATA=$DATA_DIR ;;
     RADICAL_SCHEMAS=*) SCHEMAS_DIR=${e#RADICAL_SCHEMAS=}
       staged_folder "$SCHEMAS_DIR" ||
-        { echo "--env RADICAL_SCHEMAS '$SCHEMAS_DIR' is not a folder inside ux0:radical-data" >&2; exit 2; } ;;
+        { echo "--env RADICAL_SCHEMAS '$SCHEMAS_DIR' is not a folder inside ux0:radical-data" >&2; exit 2; }
+      SCHEMAS_DIR=${SCHEMAS_DIR%/}; ENVS[$i]=RADICAL_SCHEMAS=$SCHEMAS_DIR ;;
   esac
 done
 STAGE_REQ_HOST=-
@@ -162,6 +166,7 @@ if [ -n "$STAGE_REQ" ]; then
     { echo "--stage-request names the data and schemas folders; give no --env RADICAL_DATA or RADICAL_SCHEMAS" >&2; exit 2; }
   STAGE_REQ_HOST=/opt/vita3k/data/Vita3K/ux0/${STAGE_REQ#ux0:}
 fi
+DATA_DIR=${DATA_DIR%/}
 DATA_HOST=/opt/vita3k/data/Vita3K/ux0/${DATA_DIR#ux0:}
 SCHEMAS_HOST=-
 [ -z "$SCHEMAS_DIR" ] || SCHEMAS_HOST=/opt/vita3k/data/Vita3K/ux0/${SCHEMAS_DIR#ux0:}
@@ -273,7 +278,14 @@ under_stage_root() {
   case "$r" in "$STAGE_ROOT"/*) return 0 ;; *) return 1 ;; esac
 }
 # A port'\''s stage request: resolved once under its staging lock; each folder it names is held (a shared flock on
-# <folder>.hold) by this session until the container ends, and by the container itself (CHOLDS).
+# <folder>.hold) by this session until the container ends, and by the container itself (CHOLDS). A hold counts only
+# once its flock is taken on the <folder>.hold still in place and the folder is still there: a version pruned (or its
+# hold file replaced) before the flock stops the run, here and in the container, and so does any lock error.
+held_version() {
+  local h=$1 fd=$2
+  [ -d "$h" ] && [ ! -L "$h" ] && under_stage_root "$h" && [ -f "$h.hold" ] && [ ! -L "$h.hold" ] &&
+    [ "/proc/self/fd/$fd" -ef "$h.hold" ]
+}
 CHOLDS=""
 REQ_DATA=""
 REQ_SCHEMAS=""
@@ -306,10 +318,17 @@ if [ "$STAGE_REQ_HOST" != "-" ]; then
       echo "stage request $STAGE_REQ_HOST: $v is not a version folder on green" >&2
       exit 77
     fi
-    exec {hfd}>>"$h.hold"
-    flock -s "$hfd"
+    if ! exec {hfd}>>"$h.hold" || ! flock -s "$hfd"; then
+      echo "stage request $STAGE_REQ_HOST: could not hold $v ($h.hold)" >&2
+      exit 77
+    fi
+    if ! held_version "$h" "$hfd"; then
+      echo "stage request $STAGE_REQ_HOST: $v went away before it was held" >&2
+      exit 77
+    fi
     # The same file in the container: green /opt/vita3k/data is mounted at /root/.local/share/Vita3K.
-    CHOLDS+="exec $n>>/root/.local/share/Vita3K/Vita3K/ux0/${v#ux0:}.hold; flock -s $n; "
+    ch=/root/.local/share/Vita3K/Vita3K/ux0/${v#ux0:}
+    CHOLDS+="{ exec $n>>$ch.hold && flock -s $n && [ -d $ch ] && [ ! -L $ch ] && [ /proc/self/fd/$n -ef $ch.hold ]; } || { echo \"the container could not hold $v\" >&2; exit 77; }; "
     n=$((n + 1))
   done
   flock -u 6
@@ -324,8 +343,9 @@ fi
 # The folders the game will read, after the host links: under the staging root, and a held RADICAL_DATA folder is not
 # itself a link.
 if [ "$BENCH_MODE" != "1" ]; then
-  if [ "$DATA_HELD" = "1" ] && [ -L "$DATA_HOST" ]; then
-    echo "RADICAL_DATA $DATA_DIR is a link on green; name the version folder the run holds" >&2
+  DATA_HOST=${DATA_HOST%/}
+  if [ "$DATA_HELD" = "1" ] && [ "$(realpath -e -- "$DATA_HOST" 2>/dev/null)" != "$DATA_HOST" ]; then
+    echo "RADICAL_DATA $DATA_DIR is a link on green, or is reached through one; name the version folder the run holds" >&2
     exit 77
   fi
   if ! under_stage_root "$DATA_HOST" || [ ! -f "$DATA_HOST/globalgamemanagers" ]; then
