@@ -17,7 +17,9 @@
 //     schemas <dir>           the type-tree schemas. Default: a typetrees folder beside the data folder when there is
 //                             one (ux0:radical-data/<game>/typetrees for data ux0:radical-data/<game>/Data: a port
 //                             stages the schemas its game needs there, apart from other ports'), else
-//                             ux0:radical-data/typetrees
+//                             ux0:radical-data/typetrees. Several folders separated by ';' are searched in order.
+//                             RADICAL_DATA and RADICAL_SCHEMAS, when set, win over data and schemas (a run that
+//                             holds a published version names that version's folders)
 //     texture_pack <file>     the game port's texture pack manifest (docs/texture-pack.md), from the pack's
 //                             vita.texture_pack, staged by the port next to the data; "none" for no pack
 //     cg_programs <file>      the game port's Cg programs (docs/vita-shaders.md): the manifest the package stage put in
@@ -910,6 +912,13 @@ int run_game() {
     const double t_start = platform::now();
     RLOG("host", "radical_vita_game %s (%s), built " __DATE__ " " __TIME__ "; process age %.0f ms",
          g_config.title_id.c_str(), g_config.title.c_str(), platform::process_age_ms());
+    // A run that holds a published version (a port's run tool holds the version folder a staged link names, on green,
+    // so a publish can't change it under the run) names that version's own folders, not the link.
+    if (const char* e = std::getenv("RADICAL_DATA"); e && *e) g_config.data = e;
+    if (const char* e = std::getenv("RADICAL_SCHEMAS"); e && *e) {
+        g_config.schemas = e;
+        g_config.schemas_given = true;
+    }
     if (!g_config.schemas_given) {
         // A port's own schemas beside its data are searched before the shared folder, version by version, and both
         // before any fallback version (serialize::SchemaSet), so a stale port folder can't hide an exact shared one.
