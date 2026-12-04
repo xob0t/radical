@@ -368,13 +368,14 @@ Il2CppType* type_from_desc(const RadicalTypeDesc* td) {
     std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
     auto it = g_td_to_type.find(td);
     if (it != g_td_to_type.end()) return it->second;
-    Il2CppClass* klass = td->ti ? class_from_ti(td->ti) : class_from_full_name(td->full_name ? td->full_name : "");
     // Arrays and pointers have no type info of their own, only a name, and building the element
     // class from the name loses what the element descriptor knows (System.Byte's type info, say).
-    // Take the element class from the element descriptor instead.
-    if (!td->ti && td->element_type && klass) {
-        Il2CppType* et = type_from_desc(td->element_type);
-        Il2CppClass* ek = et ? et->klass : nullptr;
+    // Resolve the element descriptor first, so its real class owns its name before the by-name
+    // lookup could leave a placeholder there, and take the element class from it.
+    Il2CppType* et = !td->ti && td->element_type ? type_from_desc(td->element_type) : nullptr;
+    Il2CppClass* klass = td->ti ? class_from_ti(td->ti) : class_from_full_name(td->full_name ? td->full_name : "");
+    if (et && klass) {
+        Il2CppClass* ek = et->klass;
         Il2CppClass* cur = klass->element_class;
         if (ek && cur != ek && (!cur || (!cur->ti && !cur->desc))) klass->element_class = ek;
     }

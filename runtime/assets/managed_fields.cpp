@@ -172,7 +172,10 @@ bool unity_serialized_bcl_type(const char* ns, const char* name) {
             if (std::strcmp(n, name) == 0) return true;
         return false;
     }
-    return std::strcmp(ns, "System.Collections.Generic") == 0 && std::strncmp(name, "List`1", 6) == 0;
+    // List<T> is "List`1" with metadata, but dn2cpp names a metadata-less instantiation "List_<arg>".
+    return std::strcmp(ns, "System.Collections.Generic") == 0 &&
+           (std::strncmp(name, "List`1", 6) == 0 ||
+            (std::strncmp(name, "List_", 5) == 0 && std::strncmp(name, "List_Enumerator_", 16) != 0));
 }
 
 // A field type with no class metadata in this build (an AOT backend left it out). Unity may write

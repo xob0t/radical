@@ -309,6 +309,16 @@ int main(int argc, char** argv) {
         }
     }
 
+    // A CoreLib enum Unity serializes resolves to a real enum class (a placeholder would be skipped).
+    for (const char* ef : {"day", "searchOption"}) {
+        std::string what = std::string("PrimitiveArrays.") + ef;
+        FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(prim_cls, ef);
+        CHECK(f != nullptr, ("found " + what).c_str());
+        Il2CppClass* fk = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(f));
+        CHECK(fk != nullptr && il2cpp::il2cpp_class_is_enum(fk) && il2cpp::il2cpp_class_get_image(fk) != nullptr,
+              (what + " resolves to a real enum class").c_str());
+    }
+
     // 8b. Globalization: ToTitleCase (.NET's word walk) and DefaultThreadCurrentCulture.
     const MethodInfo* glob_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "GlobalizationProbe", 0);
     CHECK(glob_m != nullptr, "found GlobalizationProbe");

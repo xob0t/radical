@@ -19,6 +19,8 @@ namespace RadicalBridgeTest
     public class PrimitiveArrays
     {
         public string term;
+        public System.DayOfWeek day;
+        public System.IO.SearchOption searchOption;
         public byte[] flags;
         public int[] ints;
         public float[] floats;
