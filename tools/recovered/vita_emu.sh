@@ -308,7 +308,8 @@ if [ "$STAGE_REQ_HOST" != "-" ]; then
     fi
     exec {hfd}>>"$h.hold"
     flock -s "$hfd"
-    CHOLDS+="exec $n>>/root/.local/share/Vita3K/ux0/${v#ux0:}.hold; flock -s $n; "
+    # The same file in the container: green /opt/vita3k/data is mounted at /root/.local/share/Vita3K.
+    CHOLDS+="exec $n>>/root/.local/share/Vita3K/Vita3K/ux0/${v#ux0:}.hold; flock -s $n; "
     n=$((n + 1))
   done
   flock -u 6
