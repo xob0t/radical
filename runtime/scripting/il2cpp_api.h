@@ -180,6 +180,9 @@ enum Il2CppTypeEnum : int {
     X(bool, il2cpp_class_is_abstract, (const Il2CppClass* klass), true)                              \
     X(Il2CppClass*, il2cpp_array_class_get, (Il2CppClass* element_class, uint32_t rank), true)       \
     X(Il2CppString*, il2cpp_string_new_len, (const char* str, uint32_t length), true)                \
+    /* optional backend hook (dn2cpp): the attributes of one type a class declares, constructing  */ \
+    /* only those; null when the lookup failed (runtime/scripting/managed, for RequireComponent)    */ \
+    X(Il2CppArray*, radical_custom_attrs_of_type, (Il2CppClass* klass, Il2CppClass* attr_class), false) \
     /* optional backend hook: per-array payload pointer for runtimes with multiple array layouts */  \
     X(void*, il2cpp_array_data_ptr, (Il2CppArray* array), false)
 

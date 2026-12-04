@@ -1263,6 +1263,22 @@ RADICAL_DN2CPP_EXPORT int32_t il2cpp_gc_collect_a_little() {
 RADICAL_DN2CPP_EXPORT int64_t il2cpp_gc_get_max_time_slice_ns() { return g_max_time_slice_ns; }
 RADICAL_DN2CPP_EXPORT bool il2cpp_gc_is_disabled() { return false; }
 
+// The attributes `klass` itself declares (not inherited) that are `attr_class` or derive from it, over dn2cpp's
+// reflection rows (Dn2CppTypeReflection::customAttrs). dn2cpp checks and constructs only the matching rows, so an
+// unrelated attribute neither runs its constructor nor, when its constructor was stripped, fails the lookup. Null
+// when the lookup throws; an empty array when nothing matches.
+RADICAL_DN2CPP_EXPORT Il2CppArray* radical_custom_attrs_of_type(Il2CppClass* klass, Il2CppClass* attr_class) {
+    if (!klass || !klass->ti || !attr_class || !attr_class->ti) return nullptr;
+    g_tls_thread.ensure_registered();
+    try {
+        auto* type = reinterpret_cast<Dn2CppObject*>(dn2cpp_get_type_from_handle(klass->ti));
+        return reinterpret_cast<Il2CppArray*>(
+            dn2cpp_get_custom_attributes(type, dn2cpp_get_type_from_handle(attr_class->ti), 0));
+    } catch (Dn2CppException&) {
+        return nullptr;
+    }
+}
+
 RADICAL_DN2CPP_EXPORT bool il2cpp_field_has_attribute(FieldInfo* field, Il2CppClass* attr_class) {
     if (!field || !field->desc || !attr_class || !attr_class->ti) return false;
     for (uint32_t i = 0; i < field->desc->custom_attr_count; ++i) {
