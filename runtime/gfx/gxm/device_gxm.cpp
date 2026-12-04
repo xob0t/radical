@@ -444,6 +444,12 @@ public:
     size_t texture_memory_for(const TextureDesc& d) override;
     static constexpr int kMaxSide = 4096;  // SCE_GXM_MAX_TEXTURE_DIMENSION
     int max_texture_side() const override { return kMaxSide; }
+    bool texture_supported(const TextureDesc& d) const override {
+        SceGxmTextureFormat tf;
+        if (is_depth(d.format)) return d.render_target;
+        if (!texture_format(d.format, tf)) return false;
+        return !is_block(d.format) || d.render_target || (is_pow2(std::max(1, d.width)) && is_pow2(std::max(1, d.height)));
+    }
     size_t texture_memory(const Texture* t) override;
     bool texture_bound(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;

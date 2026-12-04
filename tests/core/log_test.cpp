@@ -668,7 +668,8 @@ int main() {
                "emergency_drain does not call CV notify while another thread is held inside a CV notify");
     }
 
-    // RADICAL_LOG_SYNC=1: logf_nowait() never blocks on direct_out() (drops and counts instead).
+    // RADICAL_LOG_SYNC=1: logf_nowait() writes its line to the file at once (the emergency route's write, not
+    // direct_out), so an out-of-memory backtrace logged with RERROR_NOWAIT isn't lost; nothing is dropped.
     {
 #ifdef _WIN32
         _putenv_s("RADICAL_LOG_SYNC", "1");
@@ -676,13 +677,15 @@ int main() {
         setenv("RADICAL_LOG_SYNC", "1", 1);
 #endif
         radical::log_open(path.c_str());
-        const bool ok_info = RLOG_NOWAIT("audio", "dropped in sync mode");
-        const bool ok_err = RERROR_NOWAIT("audio", "error dropped in sync mode");
-        const unsigned long long dropped = radical::log_dropped_for_test();
+        const unsigned long long dropped_before = radical::log_dropped_for_test();
+        const bool ok_info = RLOG_NOWAIT("audio", "written in sync mode");
+        const bool ok_err = RERROR_NOWAIT("native", "operator new failed in sync mode");
+        const bool in_file_at_once = contains(lines_of(path), "E native   operator new failed in sync mode");
+        const unsigned long long dropped = radical::log_dropped_for_test() - dropped_before;
         radical::log_close();
         const std::vector<std::string> lines = lines_of(path);
-        expect(!ok_info && !ok_err && dropped == 2 && !contains(lines, "dropped in sync mode"),
-               "RADICAL_LOG_SYNC=1: logf_nowait drops and counts without blocking on direct_out");
+        expect(ok_info && ok_err && dropped == 0 && in_file_at_once && contains(lines, "I audio    written in sync mode"),
+               "RADICAL_LOG_SYNC=1: logf_nowait writes its line to the file at once instead of dropping it");
 #ifdef _WIN32
         _putenv_s("RADICAL_LOG_SYNC", "");
 #else

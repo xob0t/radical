@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,9 @@ struct ProgramVariant {
     mutable std::map<const CgProgram*, CgAlternate> cg_alternates;
     // On a vertex variant: the Cg program it runs with each fragment variant of the same pass (pair_programs).
     mutable std::map<const ProgramVariant*, const CgProgram*> cg_pairs;
+    // On a vertex variant: the fragment variants it was drawn with that no Cg program covers, each logged once
+    // (pair_programs): per pair, so a second fragment variant with the same vertex variant is reported too.
+    mutable std::set<const ProgramVariant*> reported_no_cg;
 };
 
 // The device programs, and the digests of the Cg programs GXM runs, of a vertex and a fragment variant of one pass

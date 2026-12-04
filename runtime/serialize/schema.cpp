@@ -121,22 +121,41 @@ const TypeTree* Schema::tree(int32_t class_id) const {
     return slot.get();
 }
 
+SchemaSet::SchemaSet(IFileSystem& fs, std::string dirs) : fs_(fs), dir_(std::move(dirs)) {
+    size_t start = 0;
+    while (start <= dir_.size()) {
+        size_t end = dir_.find(';', start);
+        if (end == std::string::npos) end = dir_.size();
+        if (end > start) dirs_.push_back(dir_.substr(start, end - start));
+        start = end + 1;
+    }
+    if (dirs_.empty()) dirs_.push_back(dir_);
+}
+
 const Schema* SchemaSet::get(const std::string& unity_version) {
     auto r = resolved_.find(unity_version);
     if (r != resolved_.end()) return r->second;
 
-    std::unique_ptr<Schema> s(new Schema());
     std::string error;
     const Schema* result = nullptr;
-    if (s->load(fs_, join_path(dir_, unity_version + ".bin"), &error)) {
-        result = s.get();
-        if (!first_) first_ = result;
-        loaded_[unity_version] = std::move(s);
-    } else if (first_) {
+    for (const std::string& dir : dirs_) {
+        std::unique_ptr<Schema> s(new Schema());
+        std::string e;
+        if (s->load(fs_, join_path(dir, unity_version + ".bin"), &e)) {
+            if (dirs_.size() > 1) RLOG("serialize", "schema for Unity %s from %s", unity_version.c_str(), dir.c_str());
+            result = s.get();
+            if (!first_) first_ = result;
+            loaded_[unity_version] = std::move(s);
+            break;
+        }
+        if (!error.empty()) error += "; ";
+        error += e;
+    }
+    if (!result && first_) {
         RWARN("serialize", "no schema for Unity %s (%s); using %s", unity_version.c_str(), error.c_str(),
               first_->unity_version().c_str());
         result = first_;
-    } else {
+    } else if (!result) {
         RWARN("serialize", "no schema for Unity %s in %s (%s)", unity_version.c_str(), dir_.c_str(), error.c_str());
     }
     resolved_[unity_version] = result;

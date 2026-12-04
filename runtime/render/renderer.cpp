@@ -294,7 +294,10 @@ void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* b
                 if (base) std::memcpy(v, base->st, 16);
                 else v[0] = v[1] = 1;
             } else if (d.kind == Derived::TexelSize) {
-                float w = t ? float(t->width) : 4, h = t ? float(t->height) : 4;
+                // The device texture's size: smaller than the logical one for a texture over the device's limit.
+                int iw = 4, ih = 4;
+                if (t) t->sampled_size(iw, ih);
+                float w = float(iw), h = float(ih);
                 v[0] = 1 / w;
                 v[1] = 1 / h;
                 v[2] = w;

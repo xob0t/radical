@@ -51,8 +51,20 @@ target_compile_definitions(radical_xxhash PRIVATE XXH_NAMESPACE=radical_)
 target_include_directories(radical_xxhash PUBLIC ${CMAKE_SOURCE_DIR}/runtime)
 target_link_libraries(radical_runtime PUBLIC radical_xxhash)
 
+# bcdec (MIT or the Unlicense, single header): decodes BC1-BC7 blocks on the CPU for a device that can't sample a
+# texture's block format or size (render/bc_decode.h; GXM has no BC7, and its block formats need power-of-two sides).
+# Pinned by commit, not vendored.
+FetchContent_Declare(bcdec
+  GIT_REPOSITORY https://github.com/iOrange/bcdec.git
+  GIT_TAG 80859ed3b7afb1c527a2a99d70c61457bea72d0c
+)
+FetchContent_MakeAvailable(bcdec)  # header-only
+set_source_files_properties(runtime/render/bc_decode.cpp PROPERTIES INCLUDE_DIRECTORIES "${bcdec_SOURCE_DIR}"
+  COMPILE_OPTIONS "-Wno-unused-function")  # the decoders not called (BC2, BC6H)
+
 target_sources(radical_runtime PRIVATE
   runtime/gfx/device.cpp
+  runtime/render/bc_decode.cpp
   runtime/render/texture_budget.cpp
   runtime/render/texture_pack.cpp
   runtime/render/texture_pack_check.cpp
