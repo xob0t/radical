@@ -1,8 +1,16 @@
 // Engine threads outside the garbage collector (native_thread.h).
 #include "core/native_thread.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
 #ifdef __vita__
 #include <pthread.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 
 // The kernel's own call, past the link's wrap (native_thread.h). Every Vita link with this file has
@@ -54,6 +62,7 @@ bool NativeThread::start_body(const char* name, std::unique_ptr<Body> body, size
                                                     SceSize(stack_bytes), 0, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT,
                                                     nullptr);
     if (uid < 0) return false;
+    note_thread(uid);
     Body* raw = body.release();  // the thread deletes it, and may be done before the start call returns
     if (sceKernelStartThread(uid, sizeof raw, &raw) < 0) {
         delete raw;
@@ -98,4 +107,158 @@ bool NativeThread::joinable() const { return thread_.joinable(); }
 
 #endif
 
+#ifdef __vita__
+
+WakeSignal::WakeSignal() : sema_(sceKernelCreateSema("radical_wake", 0, 0, 1, nullptr)) {}
+
+WakeSignal::~WakeSignal() {
+    if (sema_ >= 0) sceKernelDeleteSema(sema_);
+}
+
+void WakeSignal::notify() {
+    if (sema_ >= 0) sceKernelSignalSema(sema_, 1);  // already signalled: the kernel refuses a second count, as meant
+}
+
+bool WakeSignal::wait() {
+    if (sema_ < 0) {
+        sceKernelDelayThread(1000);  // no semaphore: poll, never spin
+        return false;
+    }
+    return sceKernelWaitSema(sema_, 1, nullptr) >= 0;
+}
+
+bool WakeSignal::wait_for(double seconds) {
+    if (sema_ < 0) {
+        if (seconds > 0) sceKernelDelayThread(SceUInt(std::min(seconds, 1.0) * 1e6));
+        return false;
+    }
+    if (!(seconds > 0)) return sceKernelPollSema(sema_, 1) >= 0;
+    SceUInt timeout = SceUInt(std::min(seconds, 3600.0) * 1e6);
+    if (timeout == 0) timeout = 1;
+    return sceKernelWaitSema(sema_, 1, &timeout) >= 0;
+}
+
+#else
+
+WakeSignal::WakeSignal() = default;
+WakeSignal::~WakeSignal() = default;
+
+void WakeSignal::notify() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        set_ = true;
+    }
+    cv_.notify_one();
+}
+
+bool WakeSignal::wait() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [this] { return set_; });
+    set_ = false;
+    return true;
+}
+
+bool WakeSignal::wait_for(double seconds) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (seconds > 0)
+        cv_.wait_for(lock, std::chrono::duration<double>(std::min(seconds, 3600.0)), [this] { return set_; });
+    const bool was = set_;
+    set_ = false;
+    return was;
+}
+
+#endif
+
+namespace {
+std::atomic<int> g_noted[kMaxNotedThreads];
+std::atomic<size_t> g_noted_count{0};
+}  // namespace
+
+void note_thread(int uid) {
+#ifdef __vita__
+    if (uid <= 0) return;
+    const size_t n = std::min(g_noted_count.load(std::memory_order_acquire), kMaxNotedThreads);
+    for (size_t i = 0; i < n; i++)
+        if (g_noted[i].load(std::memory_order_relaxed) == uid) return;
+    const size_t at = g_noted_count.fetch_add(1, std::memory_order_acq_rel);
+    if (at < kMaxNotedThreads) g_noted[at].store(uid, std::memory_order_release);
+#else
+    (void)uid;
+#endif
+}
+
+#ifdef __vita__
+
+std::string thread_report(size_t top) {
+    struct Seen {
+        int uid;
+        uint64_t clocks;
+    };
+    struct Row {
+        int uid;
+        uint64_t ran;
+        SceKernelThreadInfo info;
+    };
+    static std::vector<Seen> last;  // the caller's thread only
+    static uint64_t last_wall = 0;
+    const uint64_t wall = sceKernelGetProcessTimeWide();
+    const size_t n = std::min(g_noted_count.load(std::memory_order_acquire), kMaxNotedThreads);
+    std::vector<Row> rows;
+    std::vector<Seen> now;
+    rows.reserve(n);
+    now.reserve(n);
+    uint64_t total = 0;
+    for (size_t i = 0; i < n; i++) {
+        const int uid = g_noted[i].load(std::memory_order_acquire);
+        if (uid <= 0) continue;  // a slot taken whose store isn't seen yet
+        Row r{};
+        r.uid = uid;
+        r.info.size = sizeof r.info;
+        if (sceKernelGetThreadInfo(uid, &r.info) < 0) continue;  // ended
+        const uint64_t clocks = uint64_t(r.info.runClocks);  // microseconds
+        uint64_t before = 0;
+        for (const Seen& s : last)
+            if (s.uid == uid) before = s.clocks;
+        r.ran = clocks >= before ? clocks - before : clocks;
+        total += r.ran;
+        now.push_back({uid, clocks});
+        rows.push_back(r);
+    }
+    const uint64_t span = last_wall ? wall - last_wall : wall;
+    last = std::move(now);
+    last_wall = wall;
+    if (rows.empty()) return std::string();
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.ran > b.ran; });
+    const SceUID self = sceKernelGetThreadId();
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "CPU by thread over %.1f ms wall (%.1f ms in %u threads):", span / 1000.0,
+                  total / 1000.0, unsigned(rows.size()));
+    std::string out = buf;
+    for (size_t i = 0; i < rows.size() && i < top; i++) {
+        const SceKernelThreadInfo& t = rows[i].info;
+        char name[sizeof t.name + 1];
+        std::memcpy(name, t.name, sizeof t.name);
+        name[sizeof t.name] = 0;
+        // The reporting thread is marked. status: 1 running, 2 ready, 4 waiting (waitType, waitId), 8 suspended, 16 dormant, 32 dead.
+        std::snprintf(buf, sizeof buf, " %s%s %.1f ms (prio %d, cpu %d, status %u, wait %u/0x%x)", name,
+                      rows[i].uid == self ? " (this one)" : "", rows[i].ran / 1000.0,
+                      int(t.currentPriority), int(t.lastExecutedCpuId), unsigned(t.status), unsigned(t.waitType),
+                      unsigned(t.waitId));
+        out += buf;
+        if (i + 1 < rows.size() && i + 1 < top) out += ";";
+    }
+    return out;
+}
+
+#else
+
+std::string thread_report(size_t) { return std::string(); }
+
+#endif
+
 }  // namespace radical::platform
+
+#ifdef __vita__
+// The GC's sceKernelCreateThread wrap (C) notes every thread it makes through this.
+extern "C" void radical_note_thread(int uid) { radical::platform::note_thread(uid); }
+#endif

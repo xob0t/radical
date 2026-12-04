@@ -446,17 +446,10 @@ void Mixer::stop_workers() {
         std::lock_guard<std::mutex> lock(mem_start_mutex_);
         quit_.store(true);
     }
-    {
-        std::lock_guard<std::mutex> lock(load_mutex_);  // so the loader can't miss the wake-up
-    }
-    {
-        std::lock_guard<std::mutex> lock(streams_mutex_);  // nor the streamer or in-memory worker
-        streamer_epoch_++;
-        mem_epoch_++;
-    }
-    load_cv_.notify_all();
-    streamer_cv_.notify_all();
-    mem_cv_.notify_all();
+    // A notify made before a worker waits is kept, so none can miss this one.
+    load_wake_.notify();
+    streamer_wake_.notify();
+    mem_wake_.notify();
     loader_.join();
     streamer_.join();
     mem_worker_.join();
@@ -554,7 +547,7 @@ void Mixer::load_clip(const std::shared_ptr<const ClipAudio>& clip) {
         std::lock_guard<std::mutex> lock(load_mutex_);
         load_queue_.push_back(clip);
     }
-    load_cv_.notify_one();
+    load_wake_.notify();
 }
 
 void Mixer::upgrade_clip(const std::shared_ptr<const ClipAudio>& clip) {
@@ -564,7 +557,7 @@ void Mixer::upgrade_clip(const std::shared_ptr<const ClipAudio>& clip) {
         std::lock_guard<std::mutex> lock(load_mutex_);
         upgrade_queue_.push_back(clip);
     }
-    load_cv_.notify_one();
+    load_wake_.notify();
 }
 
 bool Mixer::prime_clip(const std::shared_ptr<const ClipAudio>& clip) {
@@ -578,7 +571,7 @@ bool Mixer::prime_clip(const std::shared_ptr<const ClipAudio>& clip) {
         });
         prime_stats_.queued++;
     }
-    load_cv_.notify_one();
+    load_wake_.notify();
     return true;
 }
 
@@ -693,17 +686,12 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
             streams_.push_back(s);
-            if (owner == Stream::Owner::MemWorker) {
-                mem_epoch_++;
-            } else {
-                // Set cached_pending_ after inserting s under streams_mutex_ so streamer_main cannot consume
-                // the flag and scan streams_ before s is visible.
-                if (clip->start_cached(frame, prefill())) cached_pending_.store(true);
-                streamer_epoch_++;
-            }
+            // Set cached_pending_ after inserting s under streams_mutex_ so streamer_main cannot consume the flag
+            // and scan streams_ before s is visible.
+            if (owner == Stream::Owner::Streamer && clip->start_cached(frame, prefill())) cached_pending_.store(true);
         }
-        if (owner == Stream::Owner::MemWorker) mem_cv_.notify_one();
-        else streamer_cv_.notify_one();
+        if (owner == Stream::Owner::MemWorker) mem_wake_.notify();
+        else streamer_wake_.notify();
         // Start urgent first-play loads and short primed-SFX full-cache upgrades immediately on loader_
         // rather than waiting for streamer_ to finish an in-progress fill().
         if (loader_running_) {
@@ -1552,10 +1540,8 @@ void Mixer::mem_worker_main() {
     while (!quit_.load()) {
         opening.clear();
         fills.clear();
-        uint64_t pass_epoch = 0;
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
-            pass_epoch = mem_epoch_;
             for (const auto& s : streams_) {
                 if (s.use_count() <= 1 || s->released.load()) continue;
                 if (s->owner() != Stream::Owner::MemWorker) continue;
@@ -1597,11 +1583,8 @@ void Mixer::mem_worker_main() {
             w.second->note_worker(Stream::Owner::MemWorker);
             done += w.second->fill(8192);
         }
-        if (done == 0) {
-            std::unique_lock<std::mutex> lock(streams_mutex_);
-            mem_cv_.wait_for(lock, std::chrono::milliseconds(4),
-                             [&] { return quit_.load() || mem_epoch_ != pass_epoch; });
-        }
+        // Work queued since the scan above was notified, and the notify is kept: the wait then returns at once.
+        if (done == 0 && !quit_.load()) mem_wake_.wait_for(kWorkerIdleMs * 1e-3);
     }
 }
 
@@ -1652,11 +1635,9 @@ void Mixer::streamer_main() {
         opening.clear();
         cached_pending_.store(false);
         size_t done = open_cached();
-        uint64_t pass_epoch = 0;
         run_scan_hook(false);
         {
             std::lock_guard<std::mutex> lock(streams_mutex_);
-            pass_epoch = streamer_epoch_;
             for (const auto& s : streams_) {
                 // Released (the mixer is done with it) or no longer referenced: collect() frees it.
                 if (s.use_count() <= 1 || s->released.load()) continue;
@@ -1723,11 +1704,7 @@ void Mixer::streamer_main() {
                 break;
             }
         }
-        if (done == 0) {
-            std::unique_lock<std::mutex> lock(streams_mutex_);
-            streamer_cv_.wait_for(lock, std::chrono::milliseconds(4),
-                                  [&] { return quit_.load() || streamer_epoch_ != pass_epoch; });
-        }
+        if (done == 0 && !quit_.load()) streamer_wake_.wait_for(kWorkerIdleMs * 1e-3);
     }
 }
 
@@ -1755,9 +1732,25 @@ void Mixer::loader_main() {
         bool upgrade = false;
         {
             std::unique_lock<std::mutex> lock(load_mutex_);
-            load_cv_.wait(lock, [this] {
-                return quit_.load() || !load_queue_.empty() || !upgrade_queue_.empty() || !prime_queue_.empty();
-            });
+            // Waits on load_wake_ outside the lock; whatever a queue got meanwhile was notified and wakes it.
+            const auto wait_for_wake = [&](double seconds) {
+                lock.unlock();
+                if (seconds < 0) load_wake_.wait();
+                else load_wake_.wait_for(seconds);
+                lock.lock();
+            };
+            // Until something urgent is queued or `seconds` passed: true if it was.
+            const auto wait_urgent = [&](double seconds) {
+                const double end = now_seconds() + seconds;
+                while (!urgent()) {
+                    const double left = end - now_seconds();
+                    if (left <= 0) return false;
+                    wait_for_wake(left);
+                }
+                return true;
+            };
+            while (!quit_.load() && load_queue_.empty() && upgrade_queue_.empty() && prime_queue_.empty())
+                wait_for_wake(-1);
             if (quit_.load()) return;
             if (!load_queue_.empty()) {
                 clip = std::move(load_queue_.front());
@@ -1768,11 +1761,11 @@ void Mixer::loader_main() {
                 upgrade = true;
             } else {
                 // A prime, once nothing more urgent waits: the gap since the last read, then for as long as the loader
-                // has something to give way to. Its waits are on load_cv_, so a play queued meanwhile wakes it and is
+                // has something to give way to. Its waits are on load_wake_, so a play queued meanwhile wakes it and is
                 // read first; and a prime never starts while there is something to give way to, however long.
                 const double t0 = now_seconds();
-                bool woken = load_cv_.wait_for(lock, std::chrono::milliseconds(kPrimeGapMs), urgent);
-                while (!woken && busy()) woken = load_cv_.wait_for(lock, std::chrono::milliseconds(2), urgent);
+                bool woken = wait_urgent(kPrimeGapMs * 1e-3);
+                while (!woken && busy()) woken = wait_urgent(2e-3);
                 prime_stats_.gave_way_seconds += now_seconds() - t0;
                 if (quit_.load()) return;
                 if (woken || prime_queue_.empty()) continue;
@@ -1837,11 +1830,9 @@ void Mixer::loader_main() {
                     wake_streamer = true;
                 }
             }
-            if (wake_mem) mem_epoch_++;
-            if (wake_streamer) streamer_epoch_++;
         }
-        if (wake_mem) mem_cv_.notify_one();
-        if (wake_streamer) streamer_cv_.notify_one();  // its streams can open now
+        if (wake_mem) mem_wake_.notify();
+        if (wake_streamer) streamer_wake_.notify();  // its streams can open now
     }
 }
 

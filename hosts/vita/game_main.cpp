@@ -1186,6 +1186,7 @@ void __wrap_abort(void) {
 }
 
 int main() {
+    platform::note_thread(sceKernelGetThreadId());
     if (!read_config("app0:radical-game.txt", g_config))
         sceClibPrintf("radical_vita_game: no app0:radical-game.txt\n");
     platform::make_dir("ux0:data");

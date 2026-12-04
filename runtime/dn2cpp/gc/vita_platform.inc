@@ -157,6 +157,9 @@ static unsigned long long radical_fence_us_total, radical_fence_us_max;
 #error "RADICAL_MIN_THREAD_STACK must be at least 64 KB"
 #endif
 
+/* core/native_thread.cpp: the threads a slow frame's report looks at (weak: a link without it notes nothing). */
+void radical_note_thread(int uid) __attribute__((weak));
+
 SceUID __wrap_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, int initPriority, int stackSize,
                                     SceUInt attr, int cpuAffinityMask, const SceKernelThreadOptParam *option)
 {
@@ -169,6 +172,8 @@ SceUID __wrap_sceKernelCreateThread(const char *name, SceKernelThreadEntry entry
         sceClibPrintf("vita_platform: the kernel refuses SCE_KERNEL_THREAD_ATTR_VM (0x8002000E) for thread '%s'. An "
                       "eboot made UNSAFE can't have VM threads; build it safe (vita_create_self without UNSAFE).\n",
                       name ? name : "");
+    if (uid >= 0 && radical_note_thread)
+        radical_note_thread(uid);
     return uid;
 }
 

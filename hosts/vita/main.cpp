@@ -58,6 +58,7 @@
 #include "assets/assets.h"
 #include "audio/audio.h"
 #include "core/log.h"
+#include "core/native_thread.h"
 #include "core/sha256.h"
 #include "core/platform.h"
 #include "gfx/gxm/gxm.h"
@@ -89,7 +90,9 @@ SceUID __real_sceKernelCreateThread(const char* name, SceKernelThreadEntry entry
 SceUID __wrap_sceKernelCreateThread(const char* name, SceKernelThreadEntry entry, int priority, SceSize stack,
                                     SceUInt attr, int affinity, const SceKernelThreadOptParam* option) {
     if (stack < 256 * 1024) stack = 256 * 1024;
-    return __real_sceKernelCreateThread(name, entry, priority, stack, attr, affinity, option);
+    const SceUID uid = __real_sceKernelCreateThread(name, entry, priority, stack, attr, affinity, option);
+    if (uid >= 0) platform::note_thread(uid);
+    return uid;
 }
 }
 
@@ -1091,6 +1094,7 @@ void on_terminate() {
 }  // namespace
 
 int main() {
+    platform::note_thread(sceKernelGetThreadId());
     std::set_terminate(on_terminate);
     platform::make_dir("ux0:data");
     platform::make_dir(kOut);
