@@ -104,7 +104,16 @@ target_link_libraries(radical_vita_game PRIVATE
 # Safe, not UNSAFE: on a console the kernel refuses SCE_KERNEL_THREAD_ATTR_VM to an UNSAFE eboot (0x8002000E), and the
 # GC stops threads with the ForVM calls, which need it (docs/vita-il2cpp.md, "On a console"). A safe eboot still loads
 # ur0:data/libshacccg.suprx and reads and writes ux0:data and ux0:radical-data.
-vita_create_self(eboot.bin radical_vita_game)
+# RADICAL_VITA_PACK_RELOCS packs the relocation table between vita-elf-create and vita-make-fself
+# (hosts/vita/relpack.cmake, docs/vita-game.md "Packed relocations"): a dn2cpp eboot has millions of pointers, and a
+# console refuses a table of tens of MiB. OFF is vitasdk's vita_create_self as before.
+option(RADICAL_VITA_PACK_RELOCS "pack the eboot's relocation table (tools/vita/relpack)" ON)
+if(RADICAL_VITA_PACK_RELOCS)
+  include(${CMAKE_CURRENT_LIST_DIR}/relpack.cmake)
+  radical_vita_packed_self(eboot.bin radical_vita_game)
+else()
+  vita_create_self(eboot.bin radical_vita_game)
+endif()
 # Build param.sfo and the VPK directly with VERBATIM CMake lists instead of vita_create_vpk, because
 # VitaSDK's vita_create_vpk uses legacy separate_arguments(VITA_MKSFOEX_FLAGS) which splits spaces and
 # retains quotes in STITLE values.
