@@ -154,6 +154,15 @@ struct AnimatorRuntime {
     Vector3 velocity{0, 0, 0};
 };
 
+// What a PlayableDirector's AnimationTracks drive on an Animator: the bindings of their clips (an AnimatorRuntime
+// without a controller) and the pose the director set for this frame.
+struct TimelineRuntime {
+    AnimatorRuntime rt;
+    int32_t director_id = 0;
+    std::vector<std::vector<TimelineSample>> layers;
+    bool pending = false;
+};
+
 namespace {
 
 // ---- registered properties --------------------------------------------------------------------------------
@@ -2036,6 +2045,162 @@ void note_inactive(Animator* a) {
     else rt->bound = false;
 }
 
+// ---- Timeline: AnimationTracks driving an Animator ----
+
+// The pose a director set for this frame, over what the Animator's controller wrote: each layer's clips blended by
+// their weights, over the layers before it (the first over the defaults, so gaps and partial weights reach them).
+// Lifetime as in evaluate(): writes may run scripts that destroy the Animator or drop its timeline.
+void apply_timeline(Animator* a) {
+    const std::shared_ptr<TimelineRuntime> hold = a->timeline;
+    TimelineRuntime* tl = hold.get();
+    if (!tl || tl->rt.evaluating) return;
+    tl->pending = false;
+    AnimatorRuntime& rt = tl->rt;
+    EvaluatingScope scope(&rt);
+    const int32_t id = a->instance_id;
+    auto still_ours = [&]() { return find_object(id) == a && a->timeline.get() == tl; };
+    Transform* root = a->game_object ? a->game_object->transform() : nullptr;
+    if (!root) return;
+    if (!rt.bound) {
+        rt.bound = true;
+        rt.root_motion = false;
+        collect_paths(root, "", rt.paths, 0);
+    }
+
+    const uint32_t out_stamp = ++rt.stamp;
+    std::vector<float> values;
+    for (const std::vector<TimelineSample>& layer : tl->layers) {
+        const uint32_t layer_stamp = ++rt.stamp;
+        std::vector<int32_t> touched;
+        for (const TimelineSample& smp : layer) {
+            auto* clip = dynamic_cast<AnimationClip*>(find_object(smp.clip_id));
+            if (!clip || clip->destroying || !clip->data || smp.weight <= 0.0f) continue;
+            auto cs = rt.clip_slots.find(clip->instance_id);
+            if (cs == rt.clip_slots.end()) {
+                std::vector<int32_t> per;
+                per.reserve(clip->data->bindings.size());
+                for (const Binding& b : clip->data->bindings) per.push_back(bind_one(a, rt, *clip->data, b));
+                static const bool trace = std::getenv("RADICAL_ANIM_TRACE") != nullptr;
+                if (trace) {
+                    size_t bound = 0;
+                    for (int32_t si : per) bound += si >= 0;
+                    RLOG("anim", "timeline bound '%s' clip '%s': %zu of %zu bindings, %zu properties", a->name.c_str(),
+                         clip->name.c_str(), bound, per.size(), rt.slots.size());
+                }
+                cs = rt.clip_slots.emplace(clip->instance_id, std::move(per)).first;
+            }
+            const ClipData& d = *clip->data;
+            if (d.bindings.empty()) continue;
+            values.resize(d.curve_count());
+            d.sample(smp.time, values.data());
+            for (size_t bi = 0; bi < d.bindings.size() && bi < cs->second.size(); bi++) {
+                const int32_t si = cs->second[bi];
+                if (si < 0) continue;
+                Slot& s = rt.slots[size_t(si)];
+                if (s.kind == Kind::Root) continue;
+                const Binding& b = d.bindings[bi];
+                float v[4] = {0, 0, 0, 0};
+                int32_t obj = 0;
+                if (b.is_pptr) {
+                    Object* o = d.resolve_pptr(int32_t(std::lround(values[b.first_curve])));
+                    obj = o ? o->instance_id : 0;
+                } else if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
+                    const Quaternion q = euler_to_quat(values[b.first_curve], values[b.first_curve + 1],
+                                                       values[b.first_curve + 2]);
+                    v[0] = q.x, v[1] = q.y, v[2] = q.z, v[3] = q.w;
+                } else {
+                    for (int k = 0; k < b.curves && k < 4; k++) v[k] = values[b.first_curve + uint32_t(k)];
+                    if (s.kind == Kind::Rotation) normalize_quat(v);
+                }
+                if (s.layer_stamp != layer_stamp) touched.push_back(si);
+                accumulate(s, layer_stamp, v, nullptr, smp.weight, b.is_pptr, obj, 0);
+            }
+        }
+        for (int32_t si : touched) {
+            Slot& s = rt.slots[size_t(si)];
+            float base[4];
+            int32_t base_obj;
+            if (s.out_stamp == out_stamp) {
+                std::memcpy(base, s.out, sizeof base);
+                base_obj = s.out_obj;
+            } else {
+                std::memcpy(base, s.def, sizeof base);
+                base_obj = s.def_obj;
+            }
+            const float w = std::min(1.0f, s.w);
+            float res[4];
+            int32_t res_obj = base_obj;
+            if (s.discrete) {
+                std::memcpy(res, base, sizeof res);
+                if (w >= 0.5f) {
+                    std::memcpy(res, s.acc, sizeof res);
+                    res_obj = s.obj;
+                }
+            } else {
+                float lv[4];
+                for (int i = 0; i < 4; i++) lv[i] = s.w > 0 ? s.acc[i] / s.w : base[i];
+                if (s.kind == Kind::Rotation) {
+                    normalize_quat(lv);
+                    const float dot = base[0] * lv[0] + base[1] * lv[1] + base[2] * lv[2] + base[3] * lv[3];
+                    const float sign = dot < 0 ? -1.0f : 1.0f;
+                    for (int i = 0; i < 4; i++) res[i] = base[i] * (1 - w) + sign * lv[i] * w;
+                    normalize_quat(res);
+                } else {
+                    for (int i = 0; i < 4; i++) res[i] = base[i] + (lv[i] - base[i]) * w;
+                }
+            }
+            std::memcpy(s.out, res, sizeof res);
+            s.out_obj = res_obj;
+            s.out_stamp = out_stamp;
+        }
+    }
+
+    // The scene: every property the tracks' clips bind, the default where no clip animates it now.
+    std::vector<int32_t> applied_scripts;
+    for (size_t si = 0; si < rt.slots.size(); si++) {
+        Slot& s = rt.slots[si];
+        if (s.kind == Kind::Root) continue;
+        Object* o = slot_target(s);
+        if (!o) continue;
+        const bool animated = s.out_stamp == out_stamp;
+        float v[4];
+        std::memcpy(v, animated ? s.out : s.def, sizeof v);
+        const int32_t obj = animated ? s.out_obj : s.def_obj;
+        const Kind kind = s.kind;
+        const int32_t target = s.target;
+        const bool changed = write_slot(s, o, v, obj);
+        if (changed && (kind == Kind::ManagedValue || kind == Kind::ManagedObject)) applied_scripts.push_back(target);
+        if (!still_ours()) return;
+    }
+    std::sort(applied_scripts.begin(), applied_scripts.end());
+    applied_scripts.erase(std::unique(applied_scripts.begin(), applied_scripts.end()), applied_scripts.end());
+    for (int32_t sid : applied_scripts) {
+        Object* o = find_object(sid);
+        Il2CppObject* w = o ? managed::bound_wrapper(o) : nullptr;
+        const MethodInfo* m = w ? cached_method(o->managed_class.load(), "OnDidApplyAnimationProperties") : nullptr;
+        if (m) managed::invoke(m, w, nullptr, "OnDidApplyAnimationProperties");
+        if (!still_ours()) return;
+    }
+}
+
+// Every Animator a director gave a pose this frame, in creation order, once the controllers have run.
+void apply_timelines() {
+    std::vector<Animator*> anims = objects_of_class<Animator>(ClassID::Animator);
+    std::sort(anims.begin(), anims.end(), [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
+    std::vector<int32_t> ids;
+    for (Animator* a : anims)
+        if (a->timeline && a->timeline->pending) ids.push_back(a->instance_id);
+    for (int32_t id : ids) {
+        auto* a = dynamic_cast<Animator*>(find_object(id));
+        if (!a || a->destroying || !a->timeline) continue;
+        if (!animator_runs(a)) {
+            a->timeline->pending = false;
+            continue;
+        }
+        apply_timeline(a);
+    }
+}
+
 void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     static profile::Counter* const counter = profile::counter("anim: animators");
     profile::Scope timed(counter);
@@ -2069,6 +2234,7 @@ void Animator_ensure_initialized(Animator* a) { runtime(a); }
 
 void update(float delta_time, float unscaled_delta_time, float time_scale) {
     update_mode(0, delta_time, unscaled_delta_time, time_scale);
+    apply_timelines();
 }
 
 void update_fixed(float fixed_delta_time, float time_scale) { update_mode(1, fixed_delta_time, fixed_delta_time, time_scale); }
@@ -2221,6 +2387,34 @@ void write_defaults(Animator* a) {
         if (s.kind == Kind::Root) continue;
         if (Object* o = slot_target(s)) write_slot(s, o, s.def, s.def_obj);
         if (find_object(id) != a || a->runtime.get() != rt) return;
+    }
+}
+
+void set_timeline_pose(Animator* a, int32_t director_id, std::vector<std::vector<TimelineSample>> layers) {
+    if (!a || a->destroying) return;
+    if (!a->timeline || a->timeline->director_id != director_id) {
+        // Another director's tracks had it: what they animated goes back to its defaults first.
+        if (a->timeline) release_timeline(a, a->timeline->director_id);
+        if (find_object(a->instance_id) != a || a->destroying) return;
+        a->timeline = std::make_shared<TimelineRuntime>();
+        a->timeline->director_id = director_id;
+    }
+    a->timeline->layers = std::move(layers);
+    a->timeline->pending = true;
+}
+
+void release_timeline(Animator* a, int32_t director_id) {
+    if (!a || !a->timeline || a->timeline->director_id != director_id) return;
+    const std::shared_ptr<TimelineRuntime> hold = std::move(a->timeline);
+    a->timeline.reset();
+    const AnimatorRuntime& rt = hold->rt;
+    if (!rt.bound || a->destroying) return;
+    const int32_t id = a->instance_id;
+    for (size_t i = 0; i < rt.slots.size(); i++) {
+        const Slot& s = rt.slots[i];
+        if (s.kind == Kind::Root) continue;
+        if (Object* o = slot_target(s)) write_slot(s, o, s.def, s.def_obj);
+        if (find_object(id) != a) return;
     }
 }
 

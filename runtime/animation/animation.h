@@ -135,6 +135,23 @@ Vector3 delta_position(Animator* a);
 // game-time speed rely on this (measured in a Vita port's emulator runs).
 Vector3 velocity(Animator* a);
 
+// ---- Timeline ----
+
+// A clip an AnimationTrack plays this frame: the AnimationClip (instance id), its clip-local time in seconds and its
+// weight in the track's mix (ease and blend).
+struct TimelineSample {
+    int32_t clip_id = 0;
+    float time = 0;
+    float weight = 1;
+};
+// What a PlayableDirector's AnimationTrack gives the Animator it is bound to this frame: layers[0] the track's
+// clips, then each override track's, each layer over the ones before it. The pose is applied in the frame's animation
+// update, after the Animator's own controller (Timeline's output takes precedence over it). Every property the
+// tracks' clips have animated and no clip animates now (a gap) goes back to its value from before the tracks bound.
+void set_timeline_pose(Animator* a, int32_t director_id, std::vector<std::vector<TimelineSample>> layers);
+// The director let go of the Animator (it stopped): what its tracks animated goes back to its value from before.
+void release_timeline(Animator* a, int32_t director_id);
+
 // ---- extension points ----
 
 // A float property an Animator can drive on a component class it doesn't model itself, by Unity class id and the

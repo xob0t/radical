@@ -285,12 +285,30 @@ public:
         std::vector<Clip> clips;
     };
     std::vector<ActivationTrackState> activation_tracks;
+
+    // An AnimationTrack (TimelineClips of AnimationPlayableAssets, or its recorded infinite clip) and its override
+    // tracks, driving the Animator it is bound to.
+    struct AnimationClipState {
+        double start = 0.0, end = 0.0;  // timeline seconds
+        double clip_in = 0.0, time_scale = 1.0;
+        int32_t pre_mode = 0, post_mode = 0;  // TimelineClip.ClipExtrapolation: 0 None, 1 Hold, 2 Loop, 3 PingPong, 4 Continue
+        double pre_time = 0.0, post_time = 0.0;
+        double mix_in = 0.0, mix_out = 0.0;  // blend (or ease) durations
+        int32_t clip_id = 0;                 // the AnimationClip
+        int32_t loop = 0;                    // AnimationPlayableAsset.LoopMode: 0 UseSourceAsset, 1 On, 2 Off
+    };
+    struct AnimationTrackState {
+        int32_t animator_id = 0;
+        std::vector<std::vector<AnimationClipState>> layers;  // [0] the track, then its override tracks in order
+    };
+    std::vector<AnimationTrackState> animation_tracks;
 };
 
 namespace anim {
 struct ClipData;
 struct ControllerData;
 struct AnimatorRuntime;
+struct TimelineRuntime;
 }  // namespace anim
 
 class AnimationClip final : public Object {
@@ -354,6 +372,8 @@ public:
     // The playing state: parameters, layer states, bindings to the scene (animation/animator.cpp). Made on first
     // use and dropped when the controller changes or is destroyed.
     std::shared_ptr<anim::AnimatorRuntime> runtime;
+    // What a PlayableDirector's AnimationTracks drive on this Animator (animation/animator.cpp), while one does.
+    std::shared_ptr<anim::TimelineRuntime> timeline;
 
     // Makes the runtime for the controller if it has none (the layers' default states, the default parameters).
     void ensure_initialized();

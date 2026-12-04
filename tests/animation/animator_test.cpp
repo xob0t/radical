@@ -10,7 +10,9 @@
 // - transition interruption: Any State under interruption source None, ordered "Current State then Next State";
 // - a trigger two layers test fires in both; Entry's conditional transitions at start-up;
 // - a non-looping state's exit time is reached once; events at a destination's start and in a blend's last step;
-// - lifetime: a write that replaces the controller mid-update (as OnEnable may) and a nested Update.
+// - lifetime: a write that replaces the controller mid-update (as OnEnable may) and a nested Update;
+// - Timeline: a director's pose on an Animator without a controller (weights, gaps back to the default, override
+//   layers, release), and over a controller's output.
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -792,6 +794,70 @@ int main() {
             expect(g_event_counts["OnDstEarly"] == 1, "dt 0.3: the destination plays from the exit time too");
         }
         x->enabled = false;  // its events stay out of the next case's counts
+    }
+
+    // Timeline: AnimationTrack poses (set_timeline_pose), applied in the animation update.
+    {
+        GameObject* troot = make_go("troot", nullptr);
+        GameObject* tbody = make_go("body", troot->transform());
+        auto* tsr = new render::SpriteRenderer();
+        tbody->add_component(tsr);
+        auto fade_data = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b;
+            b.path = h("body");
+            b.attribute = h("m_Color.a");
+            b.type_id = 212;
+            b.first_curve = 0;
+            fade_data->bindings.push_back(b);
+            add_streamed_curve(*fade_data, {{0.0f, 0.0f}, {1.0f, 1.0f}}, true);
+        }
+        AnimationClip* fade = make_clip("Fade", 1.0f, false, fade_data);
+        auto* ta = new Animator();
+        troot->add_component(ta);
+        const int32_t director = 4242;
+        using Layers = std::vector<std::vector<anim::TimelineSample>>;
+        anim::set_timeline_pose(ta, director, Layers{{{fade->instance_id, 0.25f, 1.0f}}});
+        step(1, 0.1f);
+        expect(near(tsr->color.a, 0.25f), "timeline: the clip's value at its local time, with no controller");
+        anim::set_timeline_pose(ta, director, Layers{{{fade->instance_id, 0.5f, 0.5f}}});
+        step(1, 0.1f);
+        expect(near(tsr->color.a, 0.75f), "timeline: a clip at weight 0.5 blends with the default (1)");
+        anim::set_timeline_pose(ta, director, Layers{{}});
+        step(1, 0.1f);
+        expect(near(tsr->color.a, 1.0f), "timeline: in a gap the property goes back to its default");
+        anim::set_timeline_pose(ta, director,
+                                Layers{{{fade->instance_id, 0.25f, 1.0f}}, {{fade->instance_id, 0.75f, 0.5f}}});
+        step(1, 0.1f);
+        expect(near(tsr->color.a, 0.5f), "timeline: an override layer at weight 0.5 over the track (0.25 -> 0.75)");
+        step(1, 0.1f);
+        expect(near(tsr->color.a, 0.5f), "timeline: the pose stays while the director gives no new one (paused)");
+        anim::release_timeline(ta, director + 1);
+        expect(ta->timeline != nullptr, "timeline: another director's release leaves the pose alone");
+        anim::release_timeline(ta, director);
+        expect(near(tsr->color.a, 1.0f) && ta->timeline == nullptr, "timeline: release writes the defaults back");
+
+        // Over a controller: the timeline's value wins for what it animates.
+        auto* tctrl = make_ctrl({run}, {}, {[] {
+                                    anim::StateMachine sm;
+                                    sm.states = {state("Run", 0)};
+                                    return sm;
+                                }()},
+                                {anim::Layer{}});
+        ta->controller = tctrl;
+        ta->ensure_initialized();
+        step(1, 0.1f);
+        expect(near(tsr->color.a, 0.5f), "timeline: the controller alone drives the property (Run holds 0.5)");
+        anim::set_timeline_pose(ta, director, Layers{{{fade->instance_id, 0.1f, 1.0f}}});
+        step(1, 0.1f);
+        expect(near(tsr->color.a, 0.1f), "timeline: its pose is applied after the controller's");
+        anim::release_timeline(ta, director);
+        delete ta;
+        delete tctrl;
+        delete fade;
+        delete tsr;
+        delete tbody;
+        delete troot;
     }
 
     delete a2;
