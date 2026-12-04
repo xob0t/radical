@@ -184,7 +184,10 @@ enum Il2CppTypeEnum : int {
     /* only those; null when the lookup failed (runtime/scripting/managed, for RequireComponent)    */ \
     X(Il2CppArray*, radical_custom_attrs_of_type, (Il2CppClass* klass, Il2CppClass* attr_class), false) \
     /* optional backend hook: per-array payload pointer for runtimes with multiple array layouts */  \
-    X(void*, il2cpp_array_data_ptr, (Il2CppArray* array), false)
+    X(void*, il2cpp_array_data_ptr, (Il2CppArray* array), false)                                     \
+    /* optional backend hook (dn2cpp): where the runtime's own diagnostic lines go (level 0 info, */ \
+    /* 1 warning), such as a failed array type check; a shipped libil2cpp has none                */ \
+    X(void, radical_set_diag_sink, (void (*sink)(int32_t level, const char* line)), false)
 
 namespace il2cpp {
 

@@ -1,5 +1,5 @@
 diff --git a/runtime/core/dn2cpp_core.h b/runtime/core/dn2cpp_core.h
-index 66149bc..d7cccd4 100644
+index 66149bc..0591e5a 100644
 --- a/runtime/core/dn2cpp_core.h
 +++ b/runtime/core/dn2cpp_core.h
 @@ -5438,6 +5438,8 @@ int32_t dn2cpp_char_get_string_char(Dn2CppString* s, int32_t index, const char*
@@ -19,7 +19,7 @@ index 66149bc..d7cccd4 100644
  Dn2CppString* dn2cpp_str_replace_char(Dn2CppString* s, char16_t oldc, char16_t newc);
  Dn2CppString* dn2cpp_str_replace_str(Dn2CppString* s, Dn2CppString* oldValue, Dn2CppString* newValue);
  // Replace(string, string, StringComparison): Ordinal (4) / OrdinalIgnoreCase
-@@ -7346,6 +7349,14 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
+@@ -7346,6 +7349,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
      return arr->data[index];
  }
  
@@ -28,13 +28,14 @@ index 66149bc..d7cccd4 100644
 +// `site` starting with 'c' (Array.Copy) reads `value` as the destination array.
 +[[gnu::cold]] void dn2cpp_array_mismatch_report(const char* site, const Dn2CppObject* arr,
 +    const Dn2CppTypeInfo* want, const Dn2CppObject* value);
-+// The host's line sink for runtime diagnostics; stderr when unset.
-+DN2CPP_RT_EXPORT void dn2cpp_set_diag_sink(void (*sink)(const char*));
++// The host's line sink for runtime diagnostics (level 0 info, 1 warning);
++// stderr when unset.
++DN2CPP_RT_EXPORT void dn2cpp_set_diag_sink(void (*sink)(int32_t level, const char* line));
 +
  // Writable SZ byrefs require exact element identity. Each entry sequences bounds
  // in CLR order; bounds opt-outs retain this contract and readonly. permits covariance.
  inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
-@@ -7354,14 +7365,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
+@@ -7354,14 +7366,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -55,7 +56,7 @@ index 66149bc..d7cccd4 100644
  }
  
  // Bounds-check opt-outs still enforce the array's actual reference element type.
-@@ -7771,7 +7788,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
+@@ -7771,7 +7789,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -66,7 +67,7 @@ index 66149bc..d7cccd4 100644
      return arr;
  }
  
-@@ -8604,6 +8624,12 @@ void dn2cpp_culture_set_current(const Dn2CppNumberFormatInfo* c);
+@@ -8604,6 +8625,12 @@ void dn2cpp_culture_set_current(const Dn2CppNumberFormatInfo* c);
  // setter, as .NET's OS-installed-language answer is.
  const Dn2CppNumberFormatInfo* dn2cpp_culture_current_ui();
  void dn2cpp_culture_set_current_ui(const Dn2CppNumberFormatInfo* c);
@@ -80,7 +81,7 @@ index 66149bc..d7cccd4 100644
  Dn2CppString* dn2cpp_culture_name(const Dn2CppNumberFormatInfo* c);
  Dn2CppString* dn2cpp_culture_sort_name(const Dn2CppNumberFormatInfo* c);
 diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
-index e4dd0c8..2b2c35f 100644
+index e4dd0c8..be67325 100644
 --- a/runtime/core/dn2cpp_gc.cpp
 +++ b/runtime/core/dn2cpp_gc.cpp
 @@ -22,8 +22,8 @@
@@ -197,73 +198,128 @@ index e4dd0c8..2b2c35f 100644
      _aligned_free(ptr); // _aligned_free(nullptr) is a no-op too
  #else
      // macOS/Linux release aligned_alloc memory with plain free; free(nullptr) is
-@@ -3060,3 +3121,151 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
+@@ -3060,3 +3121,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
          dn2cpp_gchandle_throw_not_initialized(); // measured: real .NET rejects 0
      return Dn2CppGCHandle{reinterpret_cast<Dn2CppGCHandleCell*>(v)};
  }
-+
 +// ── Array type-mismatch report (Radical) ────────────────────────────────────
 +// A failed reference-element store or Array.Copy pair names its type-infos and
 +// where each pointer lives before the exception is raised, through the host's
-+// sink (dn2cpp_set_diag_sink; stderr without one). A header that points nowhere
-+// a type-info can live is a heap or relocation fault, not a managed type error.
-+
++// sink (dn2cpp_set_diag_sink; stderr without one). A header that points outside
++// the module image is a heap or relocation fault, not a managed type error.
++//
++// The reporter runs on a path that may hold stale objects, so it reads type
++// metadata only inside the loaded module image, where every emitted type-info
++// lives, and bounds each read by the image's end; anything else is printed as a
++// raw address. It touches no thread-local storage (the Vita's emutls allocates
++// on a thread's first access).
 +namespace
 +{
-+std::atomic<void (*)(const char*)> g_diag_sink{ nullptr };
++std::atomic<void (*)(int32_t, const char*)> g_diag_sink{ nullptr };
 +std::atomic<uint32_t> g_array_mismatch_reports{ 0 };
++
++struct Dn2CppDiagRange
++{
++    uintptr_t lo, hi;
++};
++
++// The module image's ranges: on the Vita the text and data segments, on Windows
++// the PE image; none elsewhere (metadata is then never read).
++struct Dn2CppDiagImage
++{
++    Dn2CppDiagRange r[2]{};
++    int n = 0;
++};
++
++const Dn2CppDiagImage& dn2cpp_diag_image()
++{
++    static const Dn2CppDiagImage image = [] {
++        Dn2CppDiagImage img;
++#if defined(__vita__)
++        uintptr_t lo, hi;
++        if (dn2cpp_vita_segment_of(&dn2cpp_object_type, &lo, &hi))
++            img.r[img.n++] = { lo, hi };
++        if (dn2cpp_vita_segment_of(__data_start, &lo, &hi))
++            img.r[img.n++] = { lo, hi };
++#elif defined(_WIN32)
++        HMODULE m = nullptr;
++        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                reinterpret_cast<LPCWSTR>(&dn2cpp_object_type), &m) && m != nullptr)
++        {
++            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
++            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const char*>(m) + dos->e_lfanew);
++            uintptr_t lo = reinterpret_cast<uintptr_t>(m);
++            img.r[img.n++] = { lo, lo + nt->OptionalHeader.SizeOfImage };
++        }
++#endif
++        return img;
++    }();
++    return image;
++}
++
++// Bytes readable at `p` inside the module image (0 outside it).
++size_t dn2cpp_diag_room(const void* p)
++{
++    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
++    const Dn2CppDiagImage& img = dn2cpp_diag_image();
++    for (int i = 0; i < img.n; i++)
++        if (a >= img.r[i].lo && a < img.r[i].hi)
++            return static_cast<size_t>(img.r[i].hi - a);
++    return 0;
++}
 +
 +const char* dn2cpp_diag_region(const void* p)
 +{
 +    if (p == nullptr)
 +        return "null";
-+#if defined(__vita__)
-+    // The eboot's text/rodata and data segments, looked up once.
-+    static uintptr_t textLo, textHi, dataLo, dataHi;
-+    static const bool known = [] {
-+        return dn2cpp_vita_segment_of(reinterpret_cast<const void*>(&dn2cpp_object_type), &textLo, &textHi)
-+            && dn2cpp_vita_segment_of(__data_start, &dataLo, &dataHi);
-+    }();
-+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-+    if (known && ((a >= textLo && a < textHi) || (a >= dataLo && a < dataHi)))
++    if (dn2cpp_diag_room(p) != 0)
 +        return "module";
-+#endif
 +#ifdef DN2CPP_USE_BOEHM_GC
-+    if (GC_is_heap_ptr(p))
++    if (GC_base(const_cast<void*>(p)) != nullptr)
 +        return "gc";
 +#endif
-+#if defined(__vita__)
 +    return "other";
-+#else
-+    return "?";
-+#endif
 +}
 +
-+// Only a pointer into the module or the GC heap is read on the Vita; elsewhere
-+// the module range is unknown and the pointer is trusted.
-+bool dn2cpp_diag_readable(const void* p)
++// The type-info at `ti` if the whole record lies in the module image, else null.
++const Dn2CppTypeInfo* dn2cpp_diag_ti(const Dn2CppTypeInfo* ti)
 +{
-+    const char* r = dn2cpp_diag_region(p);
-+    return r[0] == 'm' || r[0] == 'g' || r[0] == '?';
++    return ti != nullptr && dn2cpp_diag_room(ti) >= sizeof(Dn2CppTypeInfo) ? ti : nullptr;
++}
++
++// A name in the module image, its length bounded by the image's end.
++int dn2cpp_diag_name_len(const char* s)
++{
++    size_t room = s != nullptr ? dn2cpp_diag_room(s) : 0;
++    size_t n = 0;
++    while (n < room && n < 96 && s[n] != '\0')
++        n++;
++    return static_cast<int>(n);
 +}
 +
 +void dn2cpp_diag_type(char* out, size_t cap, const char* label, const Dn2CppTypeInfo* ti)
 +{
-+    const char* region = dn2cpp_diag_region(ti);
 +    const char* name = "";
-+    const char* def = "";
-+    if (ti != nullptr && dn2cpp_diag_readable(ti))
++    int nameLen = 0;
++    bool closed = false;
++    if (const Dn2CppTypeInfo* t = dn2cpp_diag_ti(ti))
 +    {
-+        if (ti->name != nullptr && dn2cpp_diag_readable(ti->name))
-+            name = ti->name;
-+        else if (ti->genericDef != nullptr && dn2cpp_diag_readable(ti->genericDef)
-+            && ti->genericDef->name != nullptr && dn2cpp_diag_readable(ti->genericDef->name))
-+            def = ti->genericDef->name;
++        name = t->name;
++        nameLen = dn2cpp_diag_name_len(name);
++        if (nameLen == 0)
++            if (const Dn2CppTypeInfo* d = dn2cpp_diag_ti(t->genericDef))
++            {
++                name = d->name;
++                nameLen = dn2cpp_diag_name_len(name);
++                closed = nameLen != 0;
++            }
 +    }
-+    std::snprintf(out, cap, "%s %p (%s) '%.96s%s%.80s'", label, static_cast<const void*>(ti), region, name,
-+        def[0] != '\0' ? "<closed>" : "", def);
++    std::snprintf(out, cap, "%s %p (%s) '%.*s%s'", label, static_cast<const void*>(ti), dn2cpp_diag_region(ti),
++        nameLen, nameLen != 0 ? name : "", closed ? "<closed>" : "");
 +}
 +
++// `o` is the object the failed check just read the header of, so its header is
++// readable; what the header points at is read only through dn2cpp_diag_ti.
 +void dn2cpp_diag_object(char* out, size_t cap, const char* label, const Dn2CppObject* o)
 +{
 +    char ty[256];
@@ -271,29 +327,38 @@ index e4dd0c8..2b2c35f 100644
 +    const void* base = nullptr;
 +    size_t size = 0;
 +#ifdef DN2CPP_USE_BOEHM_GC
-+    if (o != nullptr && GC_is_heap_ptr(o))
++    if (o != nullptr)
 +    {
 +        base = GC_base(const_cast<Dn2CppObject*>(o));
 +        if (base != nullptr)
 +            size = GC_size(const_cast<void*>(base));
 +    }
 +#endif
-+    if (o != nullptr && dn2cpp_diag_readable(o))
++    if (o != nullptr)
 +    {
 +        const Dn2CppTypeInfo* t = o->type;
 +        dn2cpp_diag_type(ty, sizeof ty, "type", t);
-+        if (t != nullptr && dn2cpp_diag_readable(t) && (t->flags & DN2CPP_TF_ARRAY) != 0)
++        const Dn2CppTypeInfo* mt = dn2cpp_diag_ti(t);
++        if (mt != nullptr && (mt->flags & DN2CPP_TF_ARRAY) != 0)
 +        {
 +            size_t n = std::strlen(ty);
-+            dn2cpp_diag_type(ty + n, sizeof ty - n, " elem", t->elementType);
++            dn2cpp_diag_type(ty + n, sizeof ty - n, " elem", mt->elementType);
 +        }
 +    }
 +    std::snprintf(out, cap, "%s %p (%s, base %p, size %u) %s", label, static_cast<const void*>(o),
 +        dn2cpp_diag_region(o), base, static_cast<unsigned>(size), ty);
 +}
++
++void dn2cpp_diag_emit(int32_t level, const char* line)
++{
++    if (auto* sink = g_diag_sink.load(std::memory_order_acquire))
++        sink(level, line);
++    else
++        std::fprintf(stderr, "%s\n", line);
++}
 +}
 +
-+void dn2cpp_set_diag_sink(void (*sink)(const char*))
++void dn2cpp_set_diag_sink(void (*sink)(int32_t level, const char* line))
 +{
 +    g_diag_sink.store(sink, std::memory_order_release);
 +}
@@ -305,10 +370,7 @@ index e4dd0c8..2b2c35f 100644
 +    va_start(ap, fmt);
 +    std::vsnprintf(line, sizeof line, fmt, ap);
 +    va_end(ap);
-+    if (auto* sink = g_diag_sink.load(std::memory_order_acquire))
-+        sink(line);
-+    else
-+        std::fprintf(stderr, "%s\n", line);
++    dn2cpp_diag_emit(0, line);
 +}
 +
 +void dn2cpp_array_mismatch_report(const char* site, const Dn2CppObject* arr, const Dn2CppTypeInfo* want,
@@ -321,33 +383,16 @@ index e4dd0c8..2b2c35f 100644
 +        return;
 +    char a[384], v[384], w[200];
 +    dn2cpp_diag_object(a, sizeof a, "array", arr);
-+    dn2cpp_diag_object(v, sizeof v, site[0] == 'c' ? "dest" : "value", value);
++    v[0] = '\0';
++    if (value != nullptr)
++        dn2cpp_diag_object(v, sizeof v, site[0] == 'c' ? "; dest" : "; value", value);
 +    w[0] = '\0';
 +    if (want != nullptr)
 +        dn2cpp_diag_type(w, sizeof w, "; want", want);
-+    char frames[512];
-+    frames[0] = '\0';
-+    if (const Dn2CppShadowStack* st = dn2cpp_shadow_tls; st != nullptr && st->depth > 0)
-+    {
-+        size_t len = 0;
-+        int32_t top = st->depth < st->cap ? st->depth : st->cap;
-+        for (int32_t i = top - 1; i >= 0 && i >= top - 8 && len + 2 < sizeof frames; i--)
-+        {
-+            int k = std::snprintf(frames + len, sizeof frames - len, "%s%s", len == 0 ? "; at " : " < ",
-+                st->frames[i] != nullptr ? st->frames[i] : "?");
-+            if (k < 0 || static_cast<size_t>(k) >= sizeof frames - len)
-+                break;
-+            len += static_cast<size_t>(k);
-+        }
-+    }
-+    char line[1600];
-+    std::snprintf(line, sizeof line,
-+        "dn2cpp: array type mismatch #%u in %s: %s; %s%s; gc_no %d; object type %p%s", n + 1, site, a, v, w,
-+        dn2cpp_gc_collection_count(), static_cast<const void*>(&dn2cpp_object_type), frames);
-+    if (auto* sink = g_diag_sink.load(std::memory_order_acquire))
-+        sink(line);
-+    else
-+        std::fprintf(stderr, "%s\n", line);
++    char line[1200];
++    std::snprintf(line, sizeof line, "dn2cpp: array type mismatch #%u in %s: %s%s%s; gc_no %d", n + 1, site, a, v,
++        w, dn2cpp_gc_collection_count());
++    dn2cpp_diag_emit(1, line);
 +}
 diff --git a/runtime/core/intrinsics/dn2cpp_system_decimal.cpp b/runtime/core/intrinsics/dn2cpp_system_decimal.cpp
 index 873abc8..236cc50 100644
