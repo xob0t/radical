@@ -654,7 +654,9 @@ internal sealed class RadicalBackend : IEmitBackend
     internal static string Il2CppNameOf(ClassInfo cls)
     {
         string name = cls.FullName.Replace('+', '/');
-        if (cls.Handle.IsNil) return name;
+        // A closed generic's FullName already folds its enclosing chain and type arguments in
+        // (Outer_Inner_Int32): prefixing the declaring type would double it.
+        if (cls.Handle.IsNil || IsClosedGenericClass(cls)) return name;
         var reader = cls.Module.Reader;
         var decl = reader.GetTypeDefinition(cls.Handle).GetDeclaringType();
         if (decl.IsNil) return name;
@@ -1125,7 +1127,8 @@ internal sealed class RadicalBackend : IEmitBackend
                             || (m.Name == ".ctor" && !m.IsStatic && m.Signature.ParameterTypes.Length == 0 && emitter.HasEmittedStruct(cls))
                             || HasRuntimeInitializeOnLoadMethod(m)
                             || (cls.FullName == "UnityEngine.ClassLibraryInitializer" && m.Name == "Init")
-                            || (cls.FullName == "UnityEngine.UnitySynchronizationContext" && m.Name == "InitializeSynchronizationContext");
+                            || (cls.FullName == "UnityEngine.UnitySynchronizationContext"
+                                && (m.Name == "InitializeSynchronizationContext" || m.Name == "ExecuteTasks"));
                         if (!keepUnity) continue;
                     }
                     else if (trimMethods && !isIcall && !CanEmitTypedInvoker(emitter, m))
