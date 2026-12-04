@@ -748,6 +748,36 @@ void probe_stencil(gfx::Device* dev) {
     // (16,16) is inside the left triangle, (48,16) inside the right one; the bottom centres are outside both.
     expect(rt.get(), "two-sided (front Replace 7, back Zero)", {red, green, black, black});
 
+    // A depth target no stencil draw has used yet: a camera's clear (stencil 0) and plain draws make no stencil call.
+    // Then its first mask starts mid-scene, and its stencil survives a switch to another target and back, as D3D11
+    // keeps it (GXM stores and reloads the surface from the first stencil use on).
+    auto ds2 = dev->create_texture(dd);
+    gfx::PipelineState plain = state(Always, Keep, 0, 255, 0);
+    plain.stencil.enabled = false;
+    if (!ds2) {
+        bad.push_back("target switch: no second depth target");
+    } else {
+        dev->set_render_target(rt.get(), ds2.get());
+        draw_quad(-1, -1, 1, 1, black, plain);  // sets back what the steps above left
+        const size_t calls = gfx::gxm::memory_stats().stencil_state_calls;
+        dev->clear(true, clear_black, true, 0, true, 0);
+        draw_quad(-1, -1, 1, 1, blue, plain);
+        const size_t plain_calls = gfx::gxm::memory_stats().stencil_state_calls - calls;
+        if (plain_calls) bad.push_back("clear and plain draws on an unused surface: " + std::to_string(plain_calls) +
+                                       " stencil state calls");
+        draw_quad(-1, -1, 0, 1, white, state(Always, Replace, 1, 255, 255, false));  // push: the left half
+        dev->set_render_target(bare.get(), nullptr);
+        dev->clear(true, clear_black, false, 0, false, 0);
+        draw_quad(-1, -1, 1, 1, white, plain);
+        dev->set_render_target(rt.get(), ds2.get());
+        draw_quad(-1, -1, 1, 1, red, state(Equal, Keep, 1, 255, 0));
+        draw_quad(-1, -1, 1, 1, green, state(Equal, Keep, 0, 255, 0));
+        expect(rt.get(), "stencil kept across a target switch", {red, green, red, green});
+        // A read-back splits the scene too; the stencil is still there after it.
+        draw_quad(-1, -1, 1, 1, yellow, state(Equal, Keep, 1, 255, 0));
+        expect(rt.get(), "stencil kept across a read-back", {yellow, green, yellow, green});
+    }
+
     // No depth target: stencil state changes nothing, as with no D3D11 stencil view.
     dev->set_render_target(bare.get(), nullptr);
     dev->clear(true, clear_black, true, 0, true, 0);
@@ -757,8 +787,8 @@ void probe_stencil(gfx::Device* dev) {
     dev->set_render_target(nullptr, nullptr);
     std::string list;
     for (const std::string& b : bad) list += "; " + b;
-    check(bad.empty(), "stencil: UI.Mask nesting, mid-scene stencil clear, wrap and invert, two-sided, no depth target" +
-                           list);
+    check(bad.empty(), "stencil: UI.Mask nesting, mid-scene stencil clear, wrap and invert, two-sided, kept across a "
+                       "target switch and a read-back, no calls without a stencil user, no depth target" + list);
 }
 
 // Two read-backs of the presented frame with no draw between see the same image.
@@ -1159,8 +1189,9 @@ int main() {
     save_png("final-screen", nullptr, 960, 544);
     log_memory("end");
     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
-    RLOG("gxm", "%zu vertex and %zu fragment program variants, %zu scenes, %zu draws", g.vertex_programs,
-         g.fragment_programs, g.scenes, g.draws);
+    RLOG("gxm", "%zu vertex and %zu fragment program variants, %zu scenes, %zu draws; %zu stencil state calls, %zu "
+         "scenes keeping stencil", g.vertex_programs, g.fragment_programs, g.scenes, g.draws, g.stencil_state_calls,
+         g.stencil_kept_scenes);
     audio::shutdown();
     RLOG("host", "done in %.1f s: %d passed, %d failed", platform::now() - t_start, g_pass, g_fail);
     RLOG("host", "RESULT %s", g_fail == 0 ? "PASS" : "FAIL");
