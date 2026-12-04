@@ -30,3 +30,4 @@ typedef struct GC_ms_entry* (*GC_mark_stack_empty_proc)(struct GC_ms_entry*, str
 static GC_mark_stack_empty_proc GC_on_mark_stack_empty = 0;
 
 #include "vita_platform.inc"
+#include "roots_verify.inc"
