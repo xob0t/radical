@@ -510,6 +510,8 @@ class TrpUnitTests(unittest.TestCase):
         disk_files = [p.relative_to(out_base).as_posix() for p in out_base.rglob('*') if p.is_file()]
         self.assertFalse(any('trophy' in p.lower() or p.lower().endswith('.trp') for p in disk_files))
 
+    # The build host comes from the environment, so the test never depends on a machine's local config.
+    @mock.patch.dict('os.environ', {'RADICAL_VITA_HOST': 'test-vita-host'})
     def test_build_py_stage_vpk_vita_trophy_hook(self):
         trophies = _small_trophies()
         icon0 = _png_bytes((320, 176))
