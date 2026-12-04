@@ -17,7 +17,7 @@ Radical's C++ engine (`core`, `serialize`, `assets`, `render`, `audio`, `input`,
 | `runtime/input/input_vita.cpp` | `sceCtrl` and `sceTouch` in Unity's PSP2 layout, plus mouse simulation |
 | `runtime/scripting/stubs_arm.{S,cpp}` | ARM icall thunks carrying the icall's index ([vita-game.md](vita-game.md)), and a no-op icall trace (`trace.cpp` is Win64-only) |
 | `hosts/vita/main.cpp`, `vita.cmake` | The standalone engine probe host and its VPK (title `RDCL00010`, safe eboot) |
-| `tools/vita-engine/build.sh` | Builds the probe VPK on `green` in `vitasdk/vitasdk` |
+| `tools/vita-engine/build.sh` | Builds the probe VPK on the Vita host ([docs/local-config.md](local-config.md)) in `vitasdk/vitasdk` |
 | `tools/vita-engine/emu.sh` | Runs the probe VPK on Vita3K: a thin wrapper over `tools/recovered/vita_emu.sh --probes`, Radical's one Vita3K runner (locks, results) |
 
 ## Repeat it
@@ -28,7 +28,7 @@ bash tools/vita-engine/emu.sh --data <name>                  # results in work/v
 bash tools/vita-engine/emu.sh --keep-cache                   # the same, reading GXP from the previous run's cache
 ```
 
-The probes can run against staged game `_Data` in `ux0:radical-data/<name>/Data` with type-tree schemas in `ux0:radical-data/typetrees` (on `green`: `/opt/vita3k/data/Vita3K/ux0/radical-data/`, staged by each game's port after its build identity check). `emu.sh --data <name>` verifies the staged folder is present.
+The probes can run against staged game `_Data` in `ux0:radical-data/<name>/Data` with type-tree schemas in `ux0:radical-data/typetrees` (on the Vita host: `<root>/data/Vita3K/ux0/radical-data/`, staged by each game's port after its build identity check). `emu.sh --data <name>` verifies the staged folder is present.
 
 The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake`. The toolchain file sets `VITA`, and the root `CMakeLists.txt` selects the Vita sources and `hosts/vita/vita.cmake`. `FetchContent` fetches stb, Wuffs, libogg, and libvorbis just as on PC.
 
@@ -87,7 +87,7 @@ Shipped PC games carry D3D11 DXBC, so every PS Vita pass runs Cg compiled at run
   - `sceKernelLoadStartModule` loads `ur0:data/libshacccg.suprx` and binds via `SceShaccCg_stub`. No Sony SDK is involved at build time, and no GXP blobs are committed or shipped.
   - Compiled GXP blobs are cached in `ux0:data/radical-engine/shader-cache/` (or per-game under `ux0:data/radical-game/<title>/`) keyed by cache schema, compile options, profile, source, and defines, with a compiler identity header and FNV-1a checksum.
   - Every cached GXP passes `gxm::validate_gxp` (verifying header size and every internal table offset against the blob length, because Vita3K's `sceGxmProgramCheck` only checks the magic). Corrupt or rejected entries are deleted and recompiled once.
-- **Console requirement & testing discipline:** A real console needs `ur0:data/libshacccg.suprx` (the standard `vitaGL` prerequisite); `green` already has it for Vita3K. Never run exhaustive shader-compilation sweeps on real console `.139` — run bulk shader compilation checks on PC / Vita3K and reserve `.139` for real game frame-time, memory, and audio checks (`AGENTS.md`).
+- **Console requirement & testing discipline:** A real console needs `ur0:data/libshacccg.suprx` (the standard `vitaGL` prerequisite); the Vita host's Vita3K already has it. Never run exhaustive shader-compilation sweeps on a real console — run bulk shader compilation checks on PC / Vita3K and reserve the console for real game frame-time, memory, and audio checks (`AGENTS.md`).
 
 ## Engine probes and measurements
 

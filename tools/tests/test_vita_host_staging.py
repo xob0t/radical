@@ -1,11 +1,13 @@
-"""Unit tests for green host scripts: tools/texture-pack/stage.sh, tools/vita-console/build.sh,
+"""Unit tests for the Vita host scripts: tools/texture-pack/stage.sh, tools/vita-console/build.sh,
 tools/vita-engine/build.sh, and Radical's one Vita3K runner, tools/recovered/vita_emu.sh, in its --probes mode
 through tools/vita-engine/emu.sh (its game mode is tested in tools/recovered/tests/test_vita.py).
 
     python -I -B -m unittest discover -s tools/tests -v
 
 Runs locally with mocked ssh/scp/flock/docker (no network, no Vita3K, no console). Live fault-injection tests
-with real kernel flock and renameat2(RENAME_EXCHANGE) are run separately in scratch folders on green.
+with real kernel flock and renameat2(RENAME_EXCHANGE) are run separately in scratch folders on the Vita host.
+The Vita host is a placeholder (RADICAL_VITA_HOST, RADICAL_VITA_ROOT, EMU_IMG; docs/local-config.md), and no test
+reads the local config; without them every script refuses before ssh.
 """
 
 import hashlib
@@ -20,9 +22,22 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 REPO = Path(__file__).resolve().parents[2]
+VITA_HOST, VITA_ROOT = "vita-host.example", "/srv/vita-test"
+NO_CONFIG = str(Path(tempfile.gettempdir()) / "radical-test-no-local-config.json")
+_VITA_HOST_ENV = mock.patch.dict(os.environ, {"RADICAL_VITA_HOST": VITA_HOST, "RADICAL_VITA_ROOT": VITA_ROOT,
+                                              "EMU_IMG": "vita3k-test", "RADICAL_LOCAL_CONFIG": NO_CONFIG})
+
+
+def setUpModule():
+    _VITA_HOST_ENV.start()
+
+
+def tearDownModule():
+    _VITA_HOST_ENV.stop()
 
 
 def _bash():
@@ -216,16 +231,16 @@ class StageScript(unittest.TestCase):
         wrapper = (
             'FAKE_BIN=$(cygpath -u "$1" 2>/dev/null || echo "$1")\n'
             'export PATH="$FAKE_BIN:$PATH"\n'
-            'export RADICAL_STAGE_ROOT="/opt/vita3k/data/Vita3K/ux0/radical-data///"\n'
+            'export RADICAL_STAGE_ROOT="/srv/vita-test/data/Vita3K/ux0/radical-data///"\n'
             'bash tools/texture-pack/stage.sh --clear\n'
         )
         r = subprocess.run([bash, "-c", wrapper, "_", str(fake_bin)],
                            cwd=str(REPO), capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         logged = ssh_log.read_text(encoding="utf-8")
-        self.assertIn("/opt/vita3k/radical/locks/stage-texture-pack.lock", logged)
-        self.assertIn("'/opt/vita3k/data/Vita3K/ux0/radical-data'", logged)
-        self.assertNotIn("radical-data/", logged.split("'/opt/vita3k/data/Vita3K/ux0/radical-data'")[0][-20:])
+        self.assertIn("/srv/vita-test/radical/locks/stage-texture-pack.lock", logged)
+        self.assertIn("'/srv/vita-test/data/Vita3K/ux0/radical-data'", logged)
+        self.assertNotIn("radical-data/", logged.split("'/srv/vita-test/data/Vita3K/ux0/radical-data'")[0][-20:])
 
     def test_publish_request_commit_holds_migration_reconcile_and_clear(self):
         bash, d, ssh_log, remote_root, fake_bin, py_posix = self._setup_stage_harness()
@@ -450,6 +465,40 @@ class StageScript(unittest.TestCase):
         self.assertIn("if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):", stage_src)
 
 
+class NoLocalConfig(unittest.TestCase):
+    """Without the local config (and no RADICAL_VITA_HOST or RADICAL_VITA_ROOT), every script that reaches the Vita
+    host refuses before ssh, naming the missing key."""
+
+    def test_refused_before_ssh(self):
+        bash = _bash()
+        if not bash:
+            self.skipTest("no bash available")
+        d = Path(tempfile.mkdtemp(prefix="radical-no-config-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        fake_bin = d / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "ssh").write_text("#!/bin/sh\necho 'ssh reached' >&2\nexit 99\n", encoding="utf-8", newline="\n")
+        (fake_bin / "scp").write_text("#!/bin/sh\necho 'scp reached' >&2\nexit 99\n", encoding="utf-8", newline="\n")
+        _probe_vpk(d / "work" / "out" / "radical_vita.vpk")
+        env = {k: v for k, v in os.environ.items() if k not in ("RADICAL_VITA_HOST", "RADICAL_VITA_ROOT", "EMU_IMG")}
+        env["RADICAL_LOCAL_CONFIG"] = NO_CONFIG
+        wrapper = ('FAKE_BIN=$(cygpath -u "$1" 2>/dev/null || echo "$1")\n'
+                   'export PATH="$FAKE_BIN:$PATH"\n'
+                   'shift\n'
+                   'bash "$@"\n')
+        for script, args in (("tools/texture-pack/stage.sh", ["--clear"]),
+                             ("tools/vita-console/build.sh", ["--out", str(d / "agent")]),
+                             ("tools/vita-engine/build.sh", ["--work", str(d / "work")]),
+                             ("tools/vita-engine/emu.sh", ["--inner", "--work", str(d / "work"), "--instance", "42"])):
+            with self.subTest(script=script):
+                r = subprocess.run([bash, "-c", wrapper, "_", str(fake_bin), str(REPO / script), *args],
+                                   cwd=str(REPO), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   check=False)
+                self.assertEqual(r.returncode, 2, r.stderr + r.stdout)
+                self.assertIn("vita_host.ssh isn't set in the local config", r.stderr)
+                self.assertNotIn("reached", r.stderr)
+
+
 class BuildAndEmuScripts(unittest.TestCase):
     """tools/vita-console/build.sh, tools/vita-engine/{build,emu}.sh (emu.sh: vita_emu.sh --probes)."""
 
@@ -596,7 +645,7 @@ class BuildAndEmuScripts(unittest.TestCase):
             'export PATH="$FAKE_BIN:$PATH"\n'
             'bash "$2" --work rel-eng --data t2d\n'
         )
-        env = {k: v for k, v in os.environ.items() if k != "RUBINITE_VITA"}
+        env = dict(os.environ)
         r = subprocess.run(
             [bash, "-c", emu_wrapper, "_", str(fake_bin), str(REPO / "tools" / "vita-engine" / "emu.sh")],
             cwd=str(launch), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
@@ -674,7 +723,7 @@ class BuildAndEmuScripts(unittest.TestCase):
         self.assertNotIn("while ! mkdir", cmd)
         self.assertGreaterEqual(cmd.count('--filter "label=$RUN_LABEL"'), 3)
         self.assertNotIn('docker rm -f "$NAME"', cmd)
-        self.assertNotIn("ls -td /opt/vita3k/out", cmd)
+        self.assertNotIn("ls -td /srv/vita-test/out", cmd)
 
         # 2b. RADICAL_STAGE_LOCK="/" is rejected before ssh.
         r = subprocess.run(
@@ -688,7 +737,7 @@ class BuildAndEmuScripts(unittest.TestCase):
         (fake_bin / "ssh").write_text(
             "#!/bin/sh\n"
             "cat >/dev/null\n"
-            'echo "== /opt/vita3k/out/20261201-120000-i42"\n'
+            'echo "== /srv/vita-test/out/20261201-120000-i42"\n'
             'echo "== LOG PRESENT"\n'
             'echo "== DATA PRESENT"\n'
             "exit 0\n",

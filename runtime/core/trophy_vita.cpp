@@ -28,7 +28,7 @@ namespace {
 
 constexpr int32_t kMaxTrophies = 128;
 
-// How long the setup dialog may stay open before it is aborted. A good pack registers in 2-12 s on .139 (the first
+// How long the setup dialog may stay open before it is aborted. A good pack registers in 2-12 s on a console (the first
 // time longest); a rejected one (or a console without NoTrpDrm) leaves a system error popup (e.g. NP-8435-0) up,
 // waiting for an OK that no unattended run presses.
 constexpr double kDefaultSetupTimeout = 15.0;
@@ -310,7 +310,7 @@ void init(const char* np_comm_id) {
         g_loaded_trophy = true;
     }
 
-    // No sceNpInit: SceNpTrophy doesn't need the NP manager. On a real console (.139, 2026-12-03) an NP manager
+    // No sceNpInit: SceNpTrophy doesn't need the NP manager. On a real console (2026-12-03) an NP manager
     // started with sceNpInit(nullptr, nullptr) and no network set up pinned one CPU core at 100% from about 25 s
     // after start, and the game's frames stalled for seconds each (app 0 fps) until sceNpTerm. Same build, same
     // installed set, only sceNpInit skipped: 900 smooth frames and the set still ready.

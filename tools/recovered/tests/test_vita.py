@@ -27,6 +27,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 import zipfile
 from pathlib import Path
@@ -41,6 +42,20 @@ import pack as packs  # noqa: E402
 import vita  # noqa: E402
 import vita_result  # noqa: E402
 from helpers import CSC, csc, fresh  # noqa: E402
+
+# The Vita host is a placeholder (docs/local-config.md): ssh and scp are faked, and no test reads the local config.
+VITA_HOST, VITA_ROOT = "vita-host.example", "/srv/vita-test"
+_VITA_HOST_ENV = mock.patch.dict(os.environ, {
+    "RADICAL_VITA_HOST": VITA_HOST, "RADICAL_VITA_ROOT": VITA_ROOT, "EMU_IMG": "vita3k-test",
+    "RADICAL_LOCAL_CONFIG": str(Path(tempfile.gettempdir()) / "radical-test-no-local-config.json")})
+
+
+def setUpModule():
+    _VITA_HOST_ENV.start()
+
+
+def tearDownModule():
+    _VITA_HOST_ENV.stop()
 
 TC = {"rewind": "r", "signatures": "s", "engine": "e", "cecil": "c", "driver": "d", "csc": "k",
       "unitylinker": "u", "linker_descriptors": "ld", "il2cpp": "i", "unity_libraries": "l", "player": "p",
@@ -291,7 +306,7 @@ class VitaPackage(Chain):
 
         for gc, heap, opt in ((101, None, None), (-1, None, None), (None, 8, None), (None, None, "O2")):
             a = type("A", (), dict(vars(self.a), vita_gc_time_slice_ms=gc, vita_heap_mb=heap, vita_opt=opt,
-                                   vita_host="green", vita_jobs=1))()
+                                   vita_host="vita-host.example", vita_jobs=1))()
             with self.subTest(gc=gc, heap=heap, opt=opt),                     mock.patch.object(build, "check_chain", return_value=after),                     mock.patch.object(vita, "build", side_effect=real_checks) as built,                     self.assertRaises(SystemExit) as e:
                 build.stage_vpk(self.p, a)
             self.assertIn("vpk: --", str(e.exception))
@@ -313,7 +328,7 @@ class VitaPackage(Chain):
         (self.p.package / "cpp" / "extra.cpp").write_text("int stray;\n", encoding="utf-8")
         a = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
                            "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
-                           "vita_opt": None, "vita_host": "green", "vita_jobs": 1})()
+                           "vita_opt": None, "vita_host": "vita-host.example", "vita_jobs": 1})()
         with mock.patch.object(vita, "build", side_effect=AssertionError("must not build")) as built, \
                 self.assertRaises(SystemExit) as e:
             build.stage_vpk(self.p, a)
@@ -334,7 +349,7 @@ class VitaPackage(Chain):
         before = record.read_bytes()
         a = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
                            "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
-                           "vita_opt": None, "vita_host": "green", "vita_jobs": 1})()
+                           "vita_opt": None, "vita_host": "vita-host.example", "vita_jobs": 1})()
         with mock.patch.object(vita, "build", side_effect=vita.Failed("remote lock ownership lost")), \
                 self.assertRaises(SystemExit) as e:
             build.stage_vpk(self.p, a)
@@ -349,7 +364,7 @@ class VitaPackage(Chain):
         build.stage_package(self.p, self.a)
         a = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
                            "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
-                           "vita_opt": None, "vita_host": "green", "vita_jobs": 1})()
+                           "vita_opt": None, "vita_host": "vita-host.example", "vita_jobs": 1})()
         pkg_rec_a = build.sha256(build.record_file(self.p, "package")[0])
         _, pkg_dig_a = vita.package_files(self.p.package)
 
@@ -424,7 +439,7 @@ class VitaPackage(Chain):
 
         a = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
                            "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
-                           "vita_opt": None, "vita_host": "green", "vita_jobs": 1})()
+                           "vita_opt": None, "vita_host": "vita-host.example", "vita_jobs": 1})()
         with mock.patch.object(vita, "remote_lock", side_effect=AssertionError("must not take lock")), \
                 self.assertRaises(SystemExit) as e:
             build.stage_vpk(self.p, a)
@@ -478,7 +493,7 @@ class VitaPackage(Chain):
 
         a = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
                            "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
-                           "vita_opt": None, "vita_host": "green", "vita_jobs": 1,
+                           "vita_opt": None, "vita_host": "vita-host.example", "vita_jobs": 1,
                            "vita_livearea": str(la_dir)})()
         with mock.patch.object(vita, "build", side_effect=fake_build):
             build.stage_vpk(self.p, a)
@@ -507,7 +522,7 @@ class VitaPackage(Chain):
         prev_rec = build.record_file(self.p, "vpk")[0].read_bytes()
         a_bad = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
                                "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
-                               "vita_opt": None, "vita_host": "green", "vita_jobs": 1,
+                               "vita_opt": None, "vita_host": "vita-host.example", "vita_jobs": 1,
                                "vita_livearea": str(bad_la)})()
         with mock.patch.object(vita, "build", side_effect=AssertionError("must not build")) as built, \
                 self.assertRaises(SystemExit) as e:
@@ -633,6 +648,42 @@ class VitaPackage(Chain):
         self.assertIn("--vita-livearea", str(e.exception))
 
 
+class VitaHostConfig(unittest.TestCase):
+    """The build host and its folder come from the local config (docs/local-config.md) or RADICAL_VITA_HOST and
+    RADICAL_VITA_ROOT; without them a build refuses before ssh."""
+
+    def test_refused_without_a_local_config(self):
+        missing = Path(tempfile.gettempdir()) / "radical-test-no-local-config.json"
+        env = {k: v for k, v in os.environ.items() if k not in ("RADICAL_VITA_HOST", "RADICAL_VITA_ROOT")}
+        env["RADICAL_LOCAL_CONFIG"] = str(missing)
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(vita, "ssh", side_effect=AssertionError("ssh reached")), \
+                mock.patch.object(vita, "ssh_cmd", side_effect=AssertionError("ssh reached")):
+            with self.assertRaises(vita.Failed) as e:
+                vita.build_host()
+            self.assertIn("vita_host.ssh isn't set in the local config", str(e.exception))
+            with self.assertRaises(vita.Failed) as e:
+                vita.remote_base()
+            self.assertIn("vita_host.root isn't set in the local config", str(e.exception))
+            with self.assertRaises(vita.Failed) as e:
+                vita.build("no-package", "no-dn2cpp", "no-out")
+            self.assertIn("vita_host.ssh isn't set", str(e.exception))
+            self.assertEqual(vita.build_host("given-host"), "given-host")
+
+    def test_from_the_local_config(self):
+        d = Path(tempfile.mkdtemp(prefix="radical-local-config-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        cfg = d / "local.json"
+        cfg.write_text(json.dumps({"vita_host": {"ssh": "builder.example", "root": "/srv/elsewhere/"}}), encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k not in ("RADICAL_VITA_HOST", "RADICAL_VITA_ROOT")}
+        env["RADICAL_LOCAL_CONFIG"] = str(cfg)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(vita.build_host(), "builder.example")
+            self.assertEqual(vita.remote_base(), "/srv/elsewhere/radical")
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg), "RADICAL_VITA_ROOT": "/srv/override"}):
+            self.assertEqual(vita.remote_base(), "/srv/override/radical")
+
+
 class VitaBuild(unittest.TestCase):
     def setUp(self):
         # Every build reads a pinned dn2cpp checkout and publishes it; these tests are about everything around that.
@@ -640,7 +691,7 @@ class VitaBuild(unittest.TestCase):
         self.dn_patches = [mock.patch.object(vita, "dn2cpp_source", lambda root, **kw: dict(DN_SOURCE)),
                            mock.patch.object(vita, "dn2cpp_files", lambda root: []),
                            mock.patch.object(vita, "publish_dn2cpp",
-                                             return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16))]
+                                             return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16))]
         for m in self.dn_patches:
             m.start()
             self.addCleanup(m.stop)
@@ -674,7 +725,7 @@ class VitaBuild(unittest.TestCase):
         dn = fake_dn2cpp_root(d)
         a = type("A", (), {"arch": "armv7", "config": "Release", "recovered": [], "game": None, "dn2cpp": str(dn),
                            "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
-                           "vita_opt": None, "vita_host": "green", "vita_jobs": 1})()
+                           "vita_opt": None, "vita_host": "vita-host.example", "vita_jobs": 1})()
         digests = iter(["dn-after"])
 
         with mock.patch.object(build, "WORK", d / "work"):
@@ -731,11 +782,11 @@ class VitaBuild(unittest.TestCase):
             sent_stdin.append(stdin)
             return ""
 
-        fake_lock = vita._Lock("/opt/vita3k/radical/locks/game-DEMO00001.owner", "tok123", None)
+        fake_lock = vita._Lock("/srv/vita-test/radical/locks/game-DEMO00001.owner", "tok123", None)
         with mock.patch.object(vita, "ssh", side_effect=fake_ssh):
-            uploaded, digest = vita.send("green", files, "/opt/vita3k/radical/game/DEMO00001/src", lock=fake_lock)
+            uploaded, digest = vita.send("vita-host.example", files, "/srv/vita-test/radical/game/DEMO00001/src", lock=fake_lock)
             # Second upload must pick a distinct unique temp dir (never a shared .new dir).
-            vita.send("green", files, "/opt/vita3k/radical/game/DEMO00001/src", lock=fake_lock)
+            vita.send("vita-host.example", files, "/srv/vita-test/radical/game/DEMO00001/src", lock=fake_lock)
         self.assertTrue(uploaded)
         with tarfile.open(fileobj=io.BytesIO(sent_stdin[0]), mode="r:gz") as tf:
             archived = tf.extractfile("a.txt").read()
@@ -780,7 +831,7 @@ class VitaBuild(unittest.TestCase):
             return ""
 
         with mock.patch.object(vita, "ssh", side_effect=fake_ssh):
-            published, dig, rdir = self.real_publish_dn2cpp("green", files)
+            published, dig, rdir = self.real_publish_dn2cpp("vita-host.example", files)
         self.assertTrue(published)
         self.assertEqual(dig, want)
         self.assertIn("dn2cpp-v2-", rdir)
@@ -836,7 +887,7 @@ class VitaBuild(unittest.TestCase):
             if name == "game-AAAA00001-dn2cpp" and not swapped[0]:
                 swapped[0] = True
                 write_pkg("BBBB00002", "int b;\n")
-            yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", f"tok-{name}", None)
+            yield vita._Lock(f"/srv/vita-test/radical/locks/{name}.owner", f"tok-{name}", None)
 
         out = d / "out"
 
@@ -858,7 +909,7 @@ class VitaBuild(unittest.TestCase):
         with mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", side_effect=lambda h, fl, rd, *a, **k: (sent_targets.append(rd), (False, vita.content_digest(fl)))[1]), \
                 mock.patch.object(vita, "_run_remote", side_effect=fake_run):
             used = vita.build(pkg, dn, out)
@@ -913,7 +964,7 @@ class VitaBuild(unittest.TestCase):
 
                 @contextlib.contextmanager
                 def fake_lock(host, name, **kw):
-                    yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-build-1", FakeProc())
+                    yield vita._Lock(f"/srv/vita-test/radical/locks/{name}.owner", "tok-build-1", FakeProc())
 
                 def fake_ssh(host, cmd, stdin=None, **kw):
                     if ".owner" in cmd and cmd.startswith("cat "):
@@ -935,7 +986,7 @@ class VitaBuild(unittest.TestCase):
                 with mock.patch.object(vita, "remote_lock", fake_lock), \
                         mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                         mock.patch.object(vita, "source_files", return_value=[]), \
-                        mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                        mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                         mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                         mock.patch.object(vita, "_run_remote", side_effect=fake_run), \
                         self.assertRaises(vita.Failed):
@@ -958,15 +1009,15 @@ class VitaBuild(unittest.TestCase):
             def poll(self):
                 return 255
 
-        dead_lock = vita._Lock("/opt/vita3k/radical/locks/game-DEMO00001.owner", "tok-dead", DeadProc())
+        dead_lock = vita._Lock("/srv/vita-test/radical/locks/game-DEMO00001.owner", "tok-dead", DeadProc())
         with mock.patch.object(vita, "ssh", return_value=digest + "\n"), \
                 self.assertRaisesRegex(vita.Failed, "ssh session ended"):
-            vita.send("green", files, "/opt/vita3k/radical/game/DEMO00001/src", lock=dead_lock)
+            vita.send("vita-host.example", files, "/srv/vita-test/radical/game/DEMO00001/src", lock=dead_lock)
 
         seen_cat_cmds = []
-        live_lock = vita._Lock("/opt/vita3k/radical/locks/game-DEMO00001.owner", "tok-live", None)
+        live_lock = vita._Lock("/srv/vita-test/radical/locks/game-DEMO00001.owner", "tok-live", None)
         with mock.patch.object(vita, "ssh", side_effect=lambda h, cmd, **kw: (seen_cat_cmds.append(cmd), digest + "\n")[1]):
-            uploaded, got = vita.send("green", files, "/opt/vita3k/radical/game/DEMO00001/src", lock=live_lock)
+            uploaded, got = vita.send("vita-host.example", files, "/srv/vita-test/radical/game/DEMO00001/src", lock=live_lock)
         self.assertFalse(uploaded)
         self.assertEqual(got, digest)
         self.assertEqual(len(seen_cat_cmds), 1)
@@ -979,7 +1030,7 @@ class VitaBuild(unittest.TestCase):
 
         @contextlib.contextmanager
         def fake_lock(host, name, **kw):
-            yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-step", None)
+            yield vita._Lock(f"/srv/vita-test/radical/locks/{name}.owner", "tok-step", None)
 
         def fake_ssh(host, cmd, **kw):
             ssh_cmds.append(cmd)
@@ -999,7 +1050,7 @@ class VitaBuild(unittest.TestCase):
                 mock.patch.object(vita, "source_files", return_value=[]), \
                 mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", side_effect=fake_run), \
                 self.assertRaises(vita.Failed):
@@ -1007,7 +1058,7 @@ class VitaBuild(unittest.TestCase):
 
         orphan_cmd = next(c for c in ssh_cmds if "docker ps -aq" in c)
         self.assertLess(orphan_cmd.index("tok-step"), orphan_cmd.index("docker ps -aq"))
-        self.assertIn("rm -rf /opt/vita3k/radical/game/DEMO00001-dn2cpp/out-*", orphan_cmd)
+        self.assertIn("rm -rf /srv/vita-test/radical/game/DEMO00001-dn2cpp/out-*", orphan_cmd)
         self.assertEqual(len(docker_cmds), 1)
         self.assertLess(docker_cmds[0].index("tok-step"), docker_cmds[0].index("rm -f build/CMakeCache.txt"))
         self.assertIn("/w/locks/game-DEMO00001-dn2cpp.owner", docker_cmds[0])
@@ -1059,7 +1110,7 @@ class VitaBuild(unittest.TestCase):
                 mock.patch.object(vita, "source_files", return_value=[(src_file, "src.cpp")]), \
                 mock.patch.object(vita, "remote_lock", lock_that_edits), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
-                mock.patch.object(vita, "publish_dn2cpp", side_effect=lambda h, fl: (events.append("publish-dn2cpp"), (False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16))[1]), \
+                mock.patch.object(vita, "publish_dn2cpp", side_effect=lambda h, fl: (events.append("publish-dn2cpp"), (False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16))[1]), \
                 mock.patch.object(vita, "send", side_effect=lambda h, fl, rd, *a, **k: (events.append(f"send:{Path(rd).name}"), (False, vita.content_digest(fl)))[1]), \
                 mock.patch.object(vita, "_run_remote", side_effect=fake_run):
             with self.assertRaises(KeyboardInterrupt):
@@ -1252,7 +1303,7 @@ class VitaBuild(unittest.TestCase):
 
         @contextlib.contextmanager
         def fake_lock(host, name, **kw):
-            yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-stale", None)
+            yield vita._Lock(f"/srv/vita-test/radical/locks/{name}.owner", "tok-stale", None)
 
         def fake_ssh(host, cmd, **kw):
             if ".owner" in cmd and "cat " in cmd:
@@ -1263,7 +1314,7 @@ class VitaBuild(unittest.TestCase):
         with mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", return_value=type("R", (), {"returncode": 1, "stdout": b""})()), \
                 self.assertRaises(vita.Failed) as e:
@@ -1289,7 +1340,7 @@ class VitaBuild(unittest.TestCase):
         with mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", side_effect=fake_run_cmake), \
                 self.assertRaises(vita.Failed) as e2:
@@ -1319,7 +1370,7 @@ class VitaBuild(unittest.TestCase):
             return ""
 
         with mock.patch.object(vita, "ssh", side_effect=fake_ssh_send):
-            vita.send("green", [(big, "big.bin")], "/opt/vita3k/radical/game/DEMO00001/src")
+            vita.send("vita-host.example", [(big, "big.bin")], "/srv/vita-test/radical/game/DEMO00001/src")
         self.assertEqual(upload_timeouts, [vita.transfer_timeout(1024 * 1024)])
 
         # 2. publish_dn2cpp() passes scaled transfer timeout for upload.
@@ -1333,7 +1384,7 @@ class VitaBuild(unittest.TestCase):
             return d_want if dn_timeouts else ""
 
         with mock.patch.object(vita, "ssh", side_effect=fake_ssh_dn2cpp):
-            self.real_publish_dn2cpp("green", [(big, "big.bin")])
+            self.real_publish_dn2cpp("vita-host.example", [(big, "big.bin")])
         self.assertEqual(dn_timeouts, [vita.transfer_timeout(1024 * 1024)])
 
         # 3. build() uses 300 s for orphan sweep, remote timeout -k 30 7200 + bounded docker rm -f + local 7320 s,
@@ -1356,7 +1407,7 @@ class VitaBuild(unittest.TestCase):
 
         @contextlib.contextmanager
         def fake_lock(host, name, **kw):
-            yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-dl", None)
+            yield vita._Lock(f"/srv/vita-test/radical/locks/{name}.owner", "tok-dl", None)
 
         def fake_ssh_build(host, cmd, timeout=None, **kw):
             if "docker ps -aq" in cmd:
@@ -1381,7 +1432,7 @@ class VitaBuild(unittest.TestCase):
         with mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh_build), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", side_effect=fake_run_build):
             vita.build(pkg, dn, d / "out")
@@ -1403,7 +1454,7 @@ class VitaBuild(unittest.TestCase):
         with mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh_build), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", side_effect=fake_run_timeout), \
                 self.assertRaisesRegex(vita.Failed, "build exceeded the 2 h limit"):
@@ -1472,7 +1523,7 @@ class VitaBuild(unittest.TestCase):
 
         @contextlib.contextmanager
         def fake_lock(host, name, **kw):
-            yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-safe", None)
+            yield vita._Lock(f"/srv/vita-test/radical/locks/{name}.owner", "tok-safe", None)
 
         def fake_ssh(host, cmd, **kw):
             return "tok-safe\n" if ".owner" in cmd and "cat " in cmd else ""
@@ -1480,7 +1531,7 @@ class VitaBuild(unittest.TestCase):
         with mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", return_value=type("R", (), {"returncode": 1, "stdout": b""})()), \
                 self.assertRaises(vita.Failed):
@@ -1499,7 +1550,7 @@ class VitaBuild(unittest.TestCase):
         with mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", side_effect=AssertionError("must not run build")), \
                 self.assertRaisesRegex(vita.Failed, "symlink|junction"):
@@ -1528,7 +1579,7 @@ class VitaBuild(unittest.TestCase):
         @contextlib.contextmanager
         def observing_lock(host, name, **kw):
             observed["before_yield"] = (fail_dir / "build.log").is_file()
-            yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-order", None)
+            yield vita._Lock(f"/srv/vita-test/radical/locks/{name}.owner", "tok-order", None)
 
         def fake_ssh(host, cmd, **kw):
             if "docker ps -aq" in cmd:
@@ -1538,7 +1589,7 @@ class VitaBuild(unittest.TestCase):
         with mock.patch.object(vita, "remote_lock", observing_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", return_value=type("R", (), {"returncode": 1, "stdout": b""})()), \
                 self.assertRaises(vita.Failed):
@@ -1557,7 +1608,7 @@ class VitaBuild(unittest.TestCase):
 
         @contextlib.contextmanager
         def fake_lock(host, name, **kw):
-            yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-scp", None)
+            yield vita._Lock(f"/srv/vita-test/radical/locks/{name}.owner", "tok-scp", None)
 
         def fake_ssh(host, cmd, **kw):
             return "tok-scp\n" if ".owner" in cmd and "cat " in cmd else ""
@@ -1571,13 +1622,13 @@ class VitaBuild(unittest.TestCase):
                 return type("R", (), {"returncode": 0, "stdout": line.encode("utf-8"), "stderr": b""})()
             if cmd[0] == "scp":
                 return type("R", (), {"returncode": 1, "stdout": b"",
-                                      "stderr": b"scp: /opt/vita3k/radical/game/DEMO00001/out-tok-scp/radical_vita_game.vpk: Permission denied\n"})()
+                                      "stderr": b"scp: /srv/vita-test/radical/game/DEMO00001/out-tok-scp/radical_vita_game.vpk: Permission denied\n"})()
             return type("R", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
 
         with mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", side_effect=run_vpk_scp_fail), \
                 self.assertRaises(vita.Failed) as e1:
@@ -1596,13 +1647,13 @@ class VitaBuild(unittest.TestCase):
                 )
                 return type("R", (), {"returncode": 2, "stdout": out_s.encode("utf-8"), "stderr": b""})()
             if cmd[0] == "scp":
-                raise vita.Failed("scp green:/opt/.../build.log: timed out after 120 s")
+                raise vita.Failed("scp vita-host.example:/srv/vita-test/.../build.log: timed out after 120 s")
             return type("R", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
 
         with mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", side_effect=run_fail_log_timeout), \
                 self.assertRaises(vita.Failed) as e2:
@@ -1623,13 +1674,13 @@ class VitaBuild(unittest.TestCase):
                 return type("R", (), {"returncode": 1, "stdout": out_s.encode("utf-8"), "stderr": b""})()
             if cmd[0] == "scp":
                 return type("R", (), {"returncode": 1, "stdout": b"",
-                                      "stderr": b"ssh: connect to host green: Connection reset by peer\n"})()
+                                      "stderr": b"ssh: connect to host vita-host.example: Connection reset by peer\n"})()
             return type("R", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
 
         with mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", side_effect=run_fail_log_scp_err), \
                 self.assertRaises(vita.Failed) as e3:
@@ -1649,7 +1700,7 @@ class VitaBuild(unittest.TestCase):
 
         @contextlib.contextmanager
         def fake_lock(host, name, **kw):
-            yield vita._Lock(f"/opt/vita3k/radical/locks/{name}.owner", "tok-tmo", None)
+            yield vita._Lock(f"/srv/vita-test/radical/locks/{name}.owner", "tok-tmo", None)
 
         def fake_ssh(host, cmd, **kw):
             return "tok-tmo\n" if ".owner" in cmd and "cat " in cmd else ""
@@ -1666,7 +1717,7 @@ class VitaBuild(unittest.TestCase):
                 with mock.patch.object(vita, "remote_lock", fake_lock), \
                         mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                         mock.patch.object(vita, "source_files", return_value=[]), \
-                        mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                        mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                         mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                         mock.patch.object(vita, "_run_remote", side_effect=run_tmo), \
                         self.assertRaisesRegex(vita.Failed, "build exceeded the 2 h limit"):
@@ -1681,7 +1732,7 @@ class VitaBuild(unittest.TestCase):
         with mock.patch.object(vita, "remote_lock", fake_lock), \
                 mock.patch.object(vita, "ssh", side_effect=fake_ssh), \
                 mock.patch.object(vita, "source_files", return_value=[]), \
-                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/opt/vita3k/radical/dn2cpp-v2-" + "u" * 16)), \
+                mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", side_effect=run_oom), \
                 self.assertRaises(vita.Failed) as e_oom:
@@ -1913,9 +1964,9 @@ class VitaSshHang(unittest.TestCase):
     def test_ssh_and_scp_do_not_hang_on_open_stdin(self):
         """A fake ssh/scp that waits on open stdin finishes immediately even when the caller's stdin stays open."""
         for label, snippet in (
-            ("ssh", f'import sys; sys.path.insert(0, {str(TOOLS)!r}); import vita; print(vita.ssh("green", "cat /x").strip())'),
-            ("ssh_run", f'import sys; sys.path.insert(0, {str(TOOLS)!r}); import vita; r = vita.ssh_run("green", "docker run x", capture="stdout"); print(r.stdout.decode().strip())'),
-            ("scp", f'import sys; sys.path.insert(0, {str(TOOLS)!r}); import vita; r = vita.scp("green", "/x", "dst"); print(r.stdout.decode().strip())'),
+            ("ssh", f'import sys; sys.path.insert(0, {str(TOOLS)!r}); import vita; print(vita.ssh("vita-host.example", "cat /x").strip())'),
+            ("ssh_run", f'import sys; sys.path.insert(0, {str(TOOLS)!r}); import vita; r = vita.ssh_run("vita-host.example", "docker run x", capture="stdout"); print(r.stdout.decode().strip())'),
+            ("scp", f'import sys; sys.path.insert(0, {str(TOOLS)!r}); import vita; r = vita.scp("vita-host.example", "/x", "dst"); print(r.stdout.decode().strip())'),
         ):
             with self.subTest(call=label):
                 p = subprocess.Popen(
@@ -1946,8 +1997,8 @@ class VitaSshHang(unittest.TestCase):
         """A fake ssh/scp that sleeps past the timeout returns near the timeout, kills the process, and raises Failed."""
         import time
         for label, call in (
-            ("ssh", lambda: vita.ssh("green", "sleep 30", timeout=0.5)),
-            ("scp", lambda: vita.scp("green", "/x", str(self.dir / "dst"), timeout=0.5)),
+            ("ssh", lambda: vita.ssh("vita-host.example", "sleep 30", timeout=0.5)),
+            ("scp", lambda: vita.scp("vita-host.example", "/x", str(self.dir / "dst"), timeout=0.5)),
         ):
             with self.subTest(call=label):
                 pid_file = self.dir / f"sleep-{label}.pid"
@@ -1972,8 +2023,8 @@ class VitaSshHang(unittest.TestCase):
         timeout and kills the whole process tree."""
         import time
         for label, call in (
-            ("scp", lambda: vita.scp("green", "/x", str(self.dir / "dst-tree"), timeout=0.5)),
-            ("ssh", lambda: vita.ssh("green", "sleep 30", timeout=0.5)),
+            ("scp", lambda: vita.scp("vita-host.example", "/x", str(self.dir / "dst-tree"), timeout=0.5)),
+            ("ssh", lambda: vita.ssh("vita-host.example", "sleep 30", timeout=0.5)),
         ):
             with self.subTest(call=label):
                 pid_file = self.dir / f"tree-parent-{label}.pid"
@@ -2002,9 +2053,9 @@ class VitaSshHang(unittest.TestCase):
         import hashlib
         import tarfile
         with mock.patch.dict(os.environ, self._env("record_args"), clear=True):
-            args_no_stdin = vita.ssh("green", "echo hi").splitlines()
-            args_with_stdin = vita.ssh("green", "cat", stdin=b"hello").splitlines()
-            scp_args = vita.scp("green", "/remote/a", str(self.dir / "a")).stdout.decode("utf-8").splitlines()
+            args_no_stdin = vita.ssh("vita-host.example", "echo hi").splitlines()
+            args_with_stdin = vita.ssh("vita-host.example", "cat", stdin=b"hello").splitlines()
+            scp_args = vita.scp("vita-host.example", "/remote/a", str(self.dir / "a")).stdout.decode("utf-8").splitlines()
         for opt_pair in (("-o", "BatchMode=yes"), ("-o", "ConnectTimeout=20"),
                          ("-o", "ServerAliveInterval=15"), ("-o", "ServerAliveCountMax=3")):
             for argv in (args_no_stdin, args_with_stdin, scp_args):
@@ -2013,11 +2064,11 @@ class VitaSshHang(unittest.TestCase):
         self.assertIn("-n", args_no_stdin)
         self.assertNotIn("-n", args_with_stdin)
         self.assertNotIn("-n", scp_args)
-        self.assertEqual(args_no_stdin[-2:], ["green", "echo hi"])
+        self.assertEqual(args_no_stdin[-2:], ["vita-host.example", "echo hi"])
         self.assertEqual(scp_args[0], "-q")
         # Text stdin piping works end-to-end.
         with mock.patch.dict(os.environ, self._env("echo_stdin"), clear=True):
-            self.assertEqual(vita.ssh("green", "cat", stdin=b"payload-123"), "payload-123")
+            self.assertEqual(vita.ssh("vita-host.example", "cat", stdin=b"payload-123"), "payload-123")
         # Real binary gzip'd tar piped through vita.send() arrives byte-for-byte intact.
         src_dir = self.dir / "tar-src"
         src_dir.mkdir(exist_ok=True)
@@ -2026,17 +2077,17 @@ class VitaSshHang(unittest.TestCase):
         files = [(src_dir / "data.bin", "data.bin")]
         tar_bytes, want_digest, _ = vita.tar_and_digest(files)
         with mock.patch.dict(os.environ, self._env("stdin_sha256"), clear=True):
-            got_sha = vita.ssh("green", "sha256sum", stdin=tar_bytes).strip()
+            got_sha = vita.ssh("vita-host.example", "sha256sum", stdin=tar_bytes).strip()
         self.assertEqual(got_sha, hashlib.sha256(tar_bytes).hexdigest())
         received_tar = self.dir / "received.tar.gz"
         with mock.patch.dict(os.environ, self._env("save_tar_stdin", tar_out=received_tar), clear=True):
-            uploaded, got_digest = vita.send("green", files, "/opt/vita3k/radical/game/DEMO00001/src")
+            uploaded, got_digest = vita.send("vita-host.example", files, "/srv/vita-test/radical/game/DEMO00001/src")
         self.assertTrue(uploaded)
         self.assertEqual(got_digest, want_digest)
         with tarfile.open(received_tar, "r:gz") as tf:
             self.assertEqual(tf.extractfile("data.bin").read(), payload)
         # remote_lock uses SSH_OPTS without -n and keeps stdin=PIPE.
-        lock_cmd = vita.ssh_cmd("green", "flock ...", has_stdin=True)
+        lock_cmd = vita.ssh_cmd("vita-host.example", "flock ...", has_stdin=True)
         self.assertEqual(lock_cmd[0], "ssh")
         for opt_pair in (("-o", "BatchMode=yes"), ("-o", "ConnectTimeout=20"),
                          ("-o", "ServerAliveInterval=15"), ("-o", "ServerAliveCountMax=3")):
@@ -2089,7 +2140,7 @@ class VitaSshHang(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch.object(vita, "_kill_tree", side_effect=kill_after_parent_exits), \
                     self.assertRaisesRegex(vita.Failed, "timed out after 0.5 s"):
-                vita.scp("green", "/x", str(self.dir / "dst-orphan"), timeout=0.5)
+                vita.scp("vita-host.example", "/x", str(self.dir / "dst-orphan"), timeout=0.5)
             self.assertTrue(child_pid_file.is_file(), "descendant process was never spawned")
             child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
             self.assertTrue(seen["parent_dead_before_kill"], "parent did not exit before cleanup")
@@ -2116,7 +2167,7 @@ class VitaSshHang(unittest.TestCase):
         with mock.patch.dict(os.environ, self._env("spawn_stderr_holder", pid_file, child_pid_file), clear=True), \
                 mock.patch.object(vita._WinJob, "create", return_value=None), \
                 self.assertRaisesRegex(vita.Failed, "timed out after 0.5 s"):
-            vita.scp("green", "/x", str(self.dir / "dst-fallback"), timeout=0.5)
+            vita.scp("vita-host.example", "/x", str(self.dir / "dst-fallback"), timeout=0.5)
         self.assertTrue(child_pid_file.is_file())
         for role, pf in (("parent", pid_file), ("child", child_pid_file)):
             pid = int(pf.read_text(encoding="utf-8").strip())
@@ -2130,7 +2181,7 @@ class VitaSshHang(unittest.TestCase):
 class VitaResult(unittest.TestCase):
     def setUp(self):
         self.d = fresh("vita-result")
-        self.run = "/opt/vita3k/out/20261130-120000-i44"
+        self.run = "/srv/vita-test/out/20261130-120000-i44"
 
     def write(self, log, report=None):
         (self.d / "radical.log").write_text(log, encoding="utf-8")
@@ -2215,7 +2266,7 @@ class VitaResult(unittest.TestCase):
         vpk = self.d / "dummy.vpk"
         vpk.write_bytes(b"PK")
         out = self.d / "out"
-        env = {k: v for k, v in os.environ.items() if k != "RUBINITE_VITA"}
+        env = dict(os.environ)
         wrapper = (
             'FAKE_BIN=$(cygpath -u "$1" 2>/dev/null || echo "$1")\n'
             'export PATH="$FAKE_BIN:$PATH"\n'
@@ -2276,7 +2327,7 @@ class VitaResult(unittest.TestCase):
         runcfg_log = case_dir / "run.txt"
         staged_dir = case_dir / "staged_tar"
         staged_dir.mkdir()
-        run_folder = "/opt/vita3k/out/20261201-120000-i44"
+        run_folder = "/srv/vita-test/out/20261201-120000-i44"
         product_log_file = case_dir / "product_line.txt"
         product_log_file.write_text(product_line, encoding="utf-8", newline="\n")
         (fake_bin / "ssh").write_text(
@@ -2358,7 +2409,7 @@ class VitaResult(unittest.TestCase):
         runcfg = runcfg_log.read_text(encoding="utf-8")
         self.assertIn("clear_saves 1\n", runcfg)
         ssh_cmds = ssh_log.read_text(encoding="utf-8")
-        self.assertNotRegex(ssh_cmds, r"rm -rf /opt/vita3k/inst/44/ux0-data/radical(?![-A-Za-z0-9_])")
+        self.assertNotRegex(ssh_cmds, r"rm -rf /srv/vita-test/inst/44/ux0-data/radical(?![-A-Za-z0-9_])")
         self.assertIn("vita3k-inst-$N.lock", ssh_cmds)
         self.assertIn("app-$TITLE.lock", ssh_cmds)
         self.assertIn('--label "$RUN_LABEL"', ssh_cmds)
@@ -2446,7 +2497,7 @@ class VitaResult(unittest.TestCase):
         self.write("I host     env RADICAL_RUN_ID=R1\nI host     RESULT exit 0\n", "Frames completed: 599\n")
         self.assertIn("exited 3", self.verdict(rc=3))
         self.assertIn("no results folder", self.verdict(folder=""))
-        self.assertIn("not a folder of instance 44", self.verdict(folder="/opt/vita3k/out/20261130-120000-i45"))
+        self.assertIn("not a folder of instance 44", self.verdict(folder="/srv/vita-test/out/20261130-120000-i45"))
         self.assertIn("not this run's", self.verdict(run_id="R2"))
         self.assertIn("599 frames completed, not 600", self.verdict(frames=600))
         self.write("I host     env RADICAL_RUN_ID=R1\nI host     RESULT exit 1\n")
@@ -2631,7 +2682,7 @@ class VitaDn2Cpp(unittest.TestCase):
         @contextlib.contextmanager
         def fake_lock(host, name, wait=vita.LOCK_WAIT):
             seen["locks"].append(name)
-            yield vita._Lock(f"{vita.REMOTE}/locks/{name}.owner", "tok123", None)
+            yield vita._Lock(f"{vita.remote_base()}/locks/{name}.owner", "tok123", None)
 
         def fake_ssh_run(host, cmd, stdin=None, capture=True, timeout=vita.SSH_SHORT_TIMEOUT):
             if "docker run" in cmd:
@@ -2652,7 +2703,7 @@ class VitaDn2Cpp(unittest.TestCase):
              mock.patch.object(vita, "scp", fake_scp), \
              mock.patch.object(vita, "verify_remote_lock", lambda *a, **kw: None), \
              mock.patch.object(vita, "dn2cpp_source", lambda root: dict(source)), \
-             mock.patch.object(vita, "publish_dn2cpp", lambda h, fl: (False, "e" * 64, "/opt/vita3k/radical/dn2cpp-v2-eeeeeeeeeeeeeeee")), \
+             mock.patch.object(vita, "publish_dn2cpp", lambda h, fl: (False, "e" * 64, "/srv/vita-test/radical/dn2cpp-v2-eeeeeeeeeeeeeeee")), \
              mock.patch.object(vita, "send", lambda *a, **kw: (False, "f" * 64)), \
              mock.patch.object(vita, "source_files", lambda: [(pkg / "radical-game.txt", "CMakeLists.txt")]):
             used = vita.build(pkg, dn, out)

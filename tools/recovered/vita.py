@@ -1,14 +1,17 @@
-"""Builds a game package for the PS Vita into a VPK, on the build host (green) in the open vitasdk image.
+"""Builds a game package for the PS Vita into a VPK, on the build host (the Vita host) in the open vitasdk image.
 
     python -I tools/recovered/vita.py --package <dir> --dn2cpp <dn2cpp checkout> --out <dir> [--jobs N] [--heap-mb N]
-                                      [--opt -O2] [--host green] [-DNAME=value ...]
+                                      [--opt -O2] [--host <ssh host>] [-DNAME=value ...]
 
 The PS Vita's AOT backend is Radical's clean-room dn2cpp (runtime/dn2cpp, docs/aot-runtime.md) with upstream MIT bdwgc;
 no Unity file is used. The package is the folder tools/recovered/build.py's armv7 package stage writes
 (docs/vita-game.md): cpp/ (dn2cpp's C++), radical-game.txt (the host's configuration) and, when the pack names them,
 cg/ (the game's Cg programs, docs/vita-shaders.md). build.py's vpk stage runs this; it can also be run on its own.
 
-What goes to the build host, under /opt/vita3k/radical (outside any repository), each only when its content changed:
+The build host is --host, else the local config's vita_host.ssh; <root> is its vita_host.root (docs/local-config.md;
+RADICAL_VITA_HOST and RADICAL_VITA_ROOT override them). Without them a build refuses before it reaches ssh.
+
+What goes to the build host, under <root>/radical (outside any repository), each only when its content changed:
 - Radical's build sources (CMakeLists.txt, runtime/, hosts/vita/: tracked files and untracked ones that aren't
   ignored), to game/<title>-dn2cpp/src;
 - dn2cpp's runtime/core and its upstream bdwgc, from the pinned checkout (dn2cpp_source), read-only, to
@@ -21,7 +24,7 @@ Each tree replaces the one before it whole, and each file in it that changed get
 Ninja rebuilds what it feeds.
 
 Two builds of one title would share those folders and the build folder, so a build holds the title's lock on the
-build host (flock on /opt/vita3k/radical/locks/game-<title>.lock) from the first copy to the last download, and a
+build host (flock on <root>/radical/locks/game-<title>.lock) from the first copy to the last download, and a
 second build waits for it. Each build's container has a name of its own, and a container an earlier holder of the
 lock left running is removed.
 
@@ -35,6 +38,7 @@ for gdb. Nothing from Sony's SDK is used.
 import argparse
 import ctypes
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -56,8 +60,10 @@ if os.name == "nt":
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-REMOTE = "/opt/vita3k/radical"
 IMAGE = "vitasdk/vitasdk"
+_spec = importlib.util.spec_from_file_location("radical_local_config", REPO / "tools" / "local_config.py")
+local_config = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(local_config)
 # The PS Vita's one AOT backend. A package record names it ("backend"); one that doesn't is a package of the retired
 # libil2cpp track, which is refused.
 AOT_BACKENDS = ("dn2cpp",)
@@ -139,6 +145,26 @@ ARTIFACTS = (
 
 class Failed(Exception):
     pass
+
+
+def remote_base(env=None):
+    """<root>/radical on the build host: the local config's vita_host.root, or RADICAL_VITA_ROOT
+    (docs/local-config.md). Raises Failed when neither is set."""
+    try:
+        return local_config.vita_root(env) + "/radical"
+    except local_config.Missing as e:
+        raise Failed(str(e)) from None
+
+
+def build_host(host=None, env=None):
+    """The build host's ssh destination: host when given, else RADICAL_VITA_HOST or the local config's vita_host.ssh.
+    Raises Failed when none is set."""
+    if host:
+        return host
+    try:
+        return local_config.vita_ssh(env)
+    except local_config.Missing as e:
+        raise Failed(str(e)) from None
 
 
 def log(msg):
@@ -756,12 +782,13 @@ def _remote_build_wrapper(inner_cmd, name, build_id, remote_timeout=SSH_BUILD_RE
 
 @contextmanager
 def remote_lock(host, name, wait=LOCK_WAIT):
-    """Holds flock on <REMOTE>/locks/<name>.lock on the build host while the block runs. A remote process holds it
+    """Holds flock on <root>/radical/locks/<name>.lock on the build host while the block runs. A remote process holds it
     while this ssh session's input stays open, so the lock goes when this process ends, however it ends. Writes a
     unique owner token atomically to <name>.owner under the lock (and removes it on exit while still holding the
     lock) so stale uploads, builds, or downloads from a dropped session cannot act on or return another build's state."""
-    path = f"{REMOTE}/locks/{name}.lock"
-    owner_path = f"{REMOTE}/locks/{name}.owner"
+    base = remote_base()
+    path = f"{base}/locks/{name}.lock"
+    owner_path = f"{base}/locks/{name}.owner"
     token = secrets.token_hex(12)
     helper = (
         'tok="$1"; own="$2"; tmp="$own.tmp.$$"; '
@@ -770,7 +797,7 @@ def remote_lock(host, name, wait=LOCK_WAIT):
         'trap \'cleanup; trap - EXIT; exit 1\' HUP INT TERM; '
         'printf "%s\\n" "$tok" > "$tmp" && mv -f "$tmp" "$own" && echo LOCKED && cat >/dev/null'
     )
-    command = (f"mkdir -p {REMOTE}/locks && exec flock -w {int(wait)} {shlex.quote(path)} "
+    command = (f"mkdir -p {shlex.quote(base)}/locks && exec flock -w {int(wait)} {shlex.quote(path)} "
                f"sh -c {shlex.quote(helper)} _ {shlex.quote(token)} {shlex.quote(owner_path)}")
     log(f"taking {host}:{path}")
     t = time.time()
@@ -866,18 +893,20 @@ def send(host, files, remote_dir, digest=None, require_digest=False, lock=None):
     return True, actual_digest
 
 
-def _publish_readonly(host, files, prefix, remote_base=REMOTE, digest=None):
+def _publish_readonly(host, files, prefix, base=None, digest=None):
     """Shared read-only toolchain tree on the build host (dn2cpp-v2-*): unpacked into a unique
     temp folder, verified on the remote host before stamping DIGEST_MARKER, made read-only, and swapped atomically."""
+    if base is None:
+        base = remote_base()
     if digest is None:
         digest = content_digest(files)
     mq = shlex.quote(DIGEST_MARKER)
-    remote_dir = f"{remote_base}/{prefix}-{digest[:16]}"
+    remote_dir = f"{base}/{prefix}-{digest[:16]}"
     q = shlex.quote(remote_dir)
     if ssh(host, f"cat {q}/{mq} 2>/dev/null || true").strip() == digest:
         return False, digest, remote_dir
     data, actual_digest, size = tar_and_digest(files)
-    remote_dir = f"{remote_base}/{prefix}-{actual_digest[:16]}"
+    remote_dir = f"{base}/{prefix}-{actual_digest[:16]}"
     q = shlex.quote(remote_dir)
     if ssh(host, f"cat {q}/{mq} 2>/dev/null || true").strip() == actual_digest:
         return False, actual_digest, remote_dir
@@ -896,9 +925,9 @@ def _publish_readonly(host, files, prefix, remote_base=REMOTE, digest=None):
     return True, actual_digest, remote_dir
 
 
-def publish_dn2cpp(host, files, remote_base=REMOTE, digest=None):
+def publish_dn2cpp(host, files, base=None, digest=None):
     """dn2cpp + upstream bdwgc sources, shared by every title's dn2cpp build and never changed once there."""
-    return _publish_readonly(host, files, "dn2cpp-v2", remote_base=remote_base, digest=digest)
+    return _publish_readonly(host, files, "dn2cpp-v2", base=base, digest=digest)
 
 
 def _is_link_or_junction(path):
@@ -1008,14 +1037,16 @@ def _clear_fail_logs(raw_fail_dir, out, package):
             pass
 
 
-def build(package, dn2cpp, out, host="green", jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
+def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
           fail_out=None, backend="dn2cpp"):
     """Builds the package into <out>/radical_vita_game.vpk with the dn2cpp checkout `dn2cpp`. Returns what it was built
     from: radical_sources, dn2cpp and dn2cpp_source (dn2cpp_fingerprint and what it was made of), backend, package
     (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt and gc_time_slice_ms.
-    Raises Failed."""
+    host is the build host's ssh destination (build_host: the local config's when None). Raises Failed."""
     if backend not in AOT_BACKENDS:
         raise Failed(f"unsupported AOT backend {backend!r}: the PS Vita builds with dn2cpp only")
+    host = build_host(host)
+    base = remote_base()
     package = Path(package).resolve()
     out = Path(out).resolve()
     if fail_out is not None:
@@ -1042,7 +1073,7 @@ def build(package, dn2cpp, out, host="green", jobs=12, heap_mb=None, opt=None, e
     for _ in range(4):
         tid = title_id(package)
         slot = f"{tid}{suffix}"
-        game = f"{REMOTE}/game/{slot}"
+        game = f"{base}/game/{slot}"
         label = f"radical.game-build={slot}"
         name = f"radical-game-build-{slot.lower()}-{secrets.token_hex(4)}"
         with remote_lock(host, f"game-{slot}") as lock:
@@ -1078,8 +1109,8 @@ def build(package, dn2cpp, out, host="green", jobs=12, heap_mb=None, opt=None, e
             stage_remote = f"{game}/{stage_rel}"
             container_owner = None
             if lock is not None:
-                if lock.owner_path.startswith(REMOTE + "/"):
-                    container_owner = "/w/" + lock.owner_path[len(REMOTE) + 1:]
+                if lock.owner_path.startswith(base + "/"):
+                    container_owner = "/w/" + lock.owner_path[len(base) + 1:]
                 else:
                     container_owner = lock.owner_path
             c_lock_check = lock_check_sh(lock, container_owner)
@@ -1171,7 +1202,7 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
             try:
                 docker_inner = (
                     f"docker run --rm --name {shlex.quote(name)} --label {shlex.quote(label)} "
-                    f"-v {REMOTE}:/w {IMAGE} bash -c {shlex.quote(script)}"
+                    f"-v {shlex.quote(base)}:/w {IMAGE} bash -c {shlex.quote(script)}"
                 )
                 docker_cmd = _remote_build_wrapper(docker_inner, name, build_id)
                 r = ssh_run(host, docker_cmd, capture="stdout", timeout=SSH_BUILD_TIMEOUT)
@@ -1324,7 +1355,7 @@ def main():
     ap.add_argument("--backend", choices=AOT_BACKENDS, default="dn2cpp", help="AOT runtime backend (dn2cpp, the only one)")
     ap.add_argument("--dn2cpp", required=True, help="dn2cpp checkout root (the pinned base + Radical's patch)")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--host", default="green")
+    ap.add_argument("--host", help="the build host (an ssh destination); default: the local config's vita_host.ssh")
     ap.add_argument("--jobs", type=int, default=12)
     ap.add_argument("--heap-mb", type=int)
     ap.add_argument("--opt")

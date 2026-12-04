@@ -2,9 +2,11 @@
 
     python -I -m unittest discover -s tools/tests
 
-- The host is bound to its lock: 192.168.1.139 (vita-port-kit's vita-device.lock) and 192.168.1.151 (~/.t3's
-  vita-device-151.lock) are driven, any other address is refused before a connection, and the lock receipt (RADICAL_LOCKS, VITA_DEVICE_LOCK, RADICAL_DEVICE_LOCK_PID, the lock file's pid line, a
-  live lock.py) must be this host's own. A vita-port-kit port's receipt (RUB_*) passes the same checks.
+- The host is bound to its lock by the local config (a temp one here): the consoles it lists are driven, each under
+  its own lock file, a fallback console only while the other one's lock is held, and any other address (every
+  address, with no config) is refused before a connection. The lock receipt (RADICAL_LOCKS, VITA_DEVICE_LOCK,
+  RADICAL_DEVICE_LOCK_PID, the lock file's pid line, a live lock.py) must be this host's own. A vita-port-kit port's
+  receipt (RUB_*) passes the same checks.
 - Publishing by two renames is journalled: a rename whose reply is lost, or a publish cut off between the renames, is
   finished or undone from what is on the console, by the publish itself or by the next reconcile.
 - Run markers and running apps block publishing until a quit is confirmed; pruning removes only the versions this
@@ -17,6 +19,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import socket
 import struct
 import sys
@@ -37,7 +40,8 @@ _spec = importlib.util.spec_from_file_location("radical_console_run", TOOLS / "r
 run = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(run)
 
-HOST = "192.168.1.139"
+HOST = "192.0.2.10"      # TEST-NET-1: the local config of HostAndLock lists it
+FALLBACK = "192.0.2.11"  # listed too, used only while HOST's lock is held
 RECORD = ".radical-stage"
 OWNER = "test stager"
 
@@ -150,8 +154,12 @@ class HostAndLock(unittest.TestCase):
         p = mock.patch.object(device, "lock_home", lambda: self.home)
         p.start()
         self.addCleanup(p.stop)
-        self.t3 = Path(tempfile.mkdtemp(prefix="radical-t3-"))
-        p = mock.patch.object(device, "t3_home", lambda: self.t3)
+        self.other = Path(tempfile.mkdtemp(prefix="radical-lock-other-"))
+        self.config = self.home / "local.json"
+        self.write_config({HOST: {"lock": str(self.home / "vita-device.lock")},
+                           FALLBACK: {"lock": "%RADICAL_TEST_LOCKS%/console-b.lock", "only_while_held": HOST}})
+        p = mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(self.config),
+                                         "RADICAL_TEST_LOCKS": str(self.other)})
         p.start()
         self.addCleanup(p.stop)
         self.lock = self.home / "vita-device.lock"
@@ -160,38 +168,80 @@ class HostAndLock(unittest.TestCase):
                     "VITA_DEVICE_LOCK": str(self.lock)}
         self.alive = lambda pid: 777 if pid == 4242 else None
 
+    def write_config(self, consoles):
+        self.config.write_text(json.dumps({"consoles": consoles}), encoding="utf-8")
+
     def test_known_consoles(self):
         self.assertEqual(device.lock_file(HOST), self.lock)
-        self.assertEqual(device.lock_file("192.168.1.151"), self.t3 / "vita-device-151.lock")
-        for host, why in (("192.168.1.13", "drive only"), ("192.168.1.15", "drive only"),
-                          ("192.168.1.1390", "drive only"), ("", "no console host"), (None, "no console host")):
-            with self.assertRaises(device.Failed) as e:
+        self.assertEqual(device.lock_file(FALLBACK), self.other / "console-b.lock")
+        for host, why in (("192.0.2.1", "drive only"), ("192.0.2.100", "drive only"), (HOST + "0", "drive only"),
+                          ("", "no console host"), (None, "no console host")):
+            with self.subTest(host=host), self.assertRaises(device.Failed) as e:
                 device.lock_file(host)
             self.assertIn(why, str(e.exception))
 
-    def test_wrapper_env_names_the_hosts_lock(self):
-        env = device.wrapper_env(HOST, {"VITA_DEVICE_LOCK": str(self.home / "vita-device-151.lock"), "X": "1"})
-        self.assertEqual((env["VITA_DEVICE_LOCK"], env["X"]), (str(self.lock), "1"))
-        env = device.wrapper_env("192.168.1.151", {"VITA_DEVICE_LOCK": str(self.lock)})
-        self.assertEqual(env["VITA_DEVICE_LOCK"], str(self.t3 / "vita-device-151.lock"))
+    def test_no_local_config_refuses_every_host(self):
+        self.config.unlink()
+        for host in (HOST, FALLBACK):
+            with self.subTest(host=host), self.assertRaises(device.Failed) as e:
+                device.lock_file(host)
+            self.assertIn("no local config", str(e.exception))
+            with self.assertRaises(device.Failed):
+                device.wrapper_env(host, {})
+            with self.assertRaises(device.Failed):
+                device.Console(host, env=self.env, alive=self.alive)
 
-    def test_151_needs_its_own_lock(self):
-        lock151 = self.t3 / "vita-device-151.lock"
-        lock151.write_text("radical: test 12:00\npid 4242 777\n", encoding="utf-8")
-        env = dict(self.env, VITA_DEVICE_LOCK=str(lock151))
-        self.assertEqual(device.require_lock("192.168.1.151", env, self.alive), lock151)
-        with self.assertRaises(device.Failed):  # holding .139's lock doesn't cover .151
-            device.require_lock("192.168.1.151", self.env, self.alive)
+    def test_bad_tables_refused(self):
+        for consoles in ({HOST: {"lock": str(self.lock)}, FALLBACK: {"lock": str(self.lock)}},  # a shared lock
+                         {HOST: {}},                                                          # no lock
+                         {HOST: {"lock": str(self.lock), "only_while_held": HOST}},          # its own fallback
+                         {HOST: {"lock": str(self.lock), "only_while_held": "192.0.2.99"}}):  # an unlisted one
+            self.write_config(consoles)
+            with self.subTest(consoles=consoles), self.assertRaises(device.Failed):
+                device.lock_file(HOST)
+
+    def test_wrapper_env_names_the_hosts_lock(self):
+        env = device.wrapper_env(HOST, {"VITA_DEVICE_LOCK": str(self.other / "console-b.lock"), "X": "1"})
+        self.assertEqual((env["VITA_DEVICE_LOCK"], env["X"]), (str(self.lock), "1"))
+        with mock.patch.object(device, "process_start", self.alive):  # HOST's lock is held (setUp)
+            env = device.wrapper_env(FALLBACK, {"VITA_DEVICE_LOCK": str(self.lock)})
+        self.assertEqual(env["VITA_DEVICE_LOCK"], str(self.other / "console-b.lock"))
+
+    def test_fallback_only_while_the_other_is_held(self):
+        lock_b = self.other / "console-b.lock"
+        lock_b.write_text("radical: test 12:00\npid 4243 778\n", encoding="utf-8")
+        env = dict(self.env, VITA_DEVICE_LOCK=str(lock_b), RADICAL_DEVICE_LOCK_PID="4243 778")
+        alive = lambda pid: {4242: 777, 4243: 778}.get(pid)
+        self.assertEqual(device.require_lock(FALLBACK, env, alive), lock_b)
+        with self.assertRaises(device.Failed) as e:  # HOST's lock.py has ended: HOST is free, so use it
+            device.require_lock(FALLBACK, env, lambda pid: 778 if pid == 4243 else None)
+        self.assertIn("only while", str(e.exception))
+        self.lock.unlink()
+        with self.assertRaises(device.Failed):
+            device.require_lock(FALLBACK, env, alive)
+        with self.assertRaises(device.Failed):
+            device.wrapper_env(FALLBACK, {})
+        self.lock.write_text("user: playing 12:00\n", encoding="utf-8")  # a `take` (no pid line) is held
+        self.assertEqual(device.require_lock(FALLBACK, env, alive), lock_b)
+
+    def test_fallback_needs_its_own_lock(self):
+        lock_b = self.other / "console-b.lock"
+        lock_b.write_text("radical: test 12:00\npid 4242 777\n", encoding="utf-8")
+        env = dict(self.env, VITA_DEVICE_LOCK=str(lock_b))
+        self.lock.write_text("someone: else 12:00\n", encoding="utf-8")  # HOST is held by another run
+        self.assertEqual(device.require_lock(FALLBACK, env, self.alive), lock_b)
+        with self.assertRaises(device.Failed):  # holding HOST's lock doesn't cover FALLBACK
+            device.require_lock(FALLBACK, self.env, self.alive)
         no_file = {k: v for k, v in self.env.items() if k != "VITA_DEVICE_LOCK"}
-        with self.assertRaises(device.Failed):  # lock.py's default file is .139's
-            device.require_lock("192.168.1.151", no_file, self.alive)
+        with self.assertRaises(device.Failed):  # lock.py's default file is HOST's
+            device.require_lock(FALLBACK, no_file, self.alive)
 
     def test_live_receipt_accepted(self):
         self.assertEqual(device.require_lock(HOST, self.env, self.alive), self.lock)
         env = dict(self.env)
-        del env["VITA_DEVICE_LOCK"]  # lock.py's default file is .139's
+        del env["VITA_DEVICE_LOCK"]  # lock.py's default file is HOST's
         self.assertEqual(device.require_lock(HOST, env, self.alive), self.lock)
-        # A vita-port-kit port's lock.py (rubinite-vita's RUB_ prefix) writes the same file and passes the same checks.
+        # A vita-port-kit port's lock.py (the RUB_ prefix) writes the same file and passes the same checks.
         kit = {"RUB_LOCKS": "vita-device", "RUB_DEVICE_LOCK_PID": "4242 777", "VITA_DEVICE_LOCK": str(self.lock)}
         self.assertEqual(device.require_lock(HOST, kit, self.alive), self.lock)
         with self.assertRaises(device.Failed):
@@ -217,11 +267,11 @@ class HostAndLock(unittest.TestCase):
         self.assertIsNone(c._ftp)
 
     def test_bad_receipts_refused(self):
-        other = self.home / "vita-device-151.lock"
-        other.write_text("mrb: run 12:00\npid 4242 777\n", encoding="utf-8")
+        other = self.other / "console-b.lock"
+        other.write_text("other: run 12:00\npid 4242 777\n", encoding="utf-8")
         cases = {
             "no lock run": dict(self.env, RADICAL_LOCKS="vita3k-44"),
-            ".151's lock": dict(self.env, VITA_DEVICE_LOCK=str(other)),
+            "the other console's lock": dict(self.env, VITA_DEVICE_LOCK=str(other)),
             "no receipt": {k: v for k, v in self.env.items() if k != "RADICAL_DEVICE_LOCK_PID"},
             "another run's": dict(self.env, RADICAL_DEVICE_LOCK_PID="4243 777"),
         }
@@ -238,7 +288,7 @@ class HostAndLock(unittest.TestCase):
         def no(*a, **k):
             raise AssertionError("connected")
         with mock.patch.object(socket, "create_connection", no), mock.patch.object(ftplib.FTP, "connect", no):
-            for host in ("192.168.1.13", "10.0.0.5"):
+            for host in ("192.0.2.1", "198.51.100.5"):
                 with self.assertRaises(device.Failed):
                     device.Console(host, env=self.env, alive=self.alive)
             c = device.Console(HOST, env=self.env, alive=self.alive)

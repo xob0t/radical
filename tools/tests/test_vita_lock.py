@@ -1,5 +1,5 @@
 """tools/vita-console/lock.py: Radical's lock for the shared Vita hardware, on lock files in a temp folder only (the
-real ~/.t3 locks are never taken: VITA_DEVICE_LOCK and RADICAL_VITA3K_LOCKS point every test elsewhere).
+real locks are never taken: VITA_DEVICE_LOCK and RADICAL_VITA3K_LOCKS point every test elsewhere).
 
     python -I -m unittest discover -s tools/tests
 
@@ -50,16 +50,23 @@ class Lock(unittest.TestCase):
                               text=True, timeout=timeout)
 
     def test_default_files_are_the_shared_ones(self):
-        t3 = Path.home() / ".t3"
         kit = Path.home() / "AppData" / "Local" / "vita-port-kit"
         self.assertEqual(lock.path("vita-device", env={}), kit / "vita-device.lock")
         self.assertEqual(lock.path("vita-device", env={"LOCALAPPDATA": "D:/Local"}),
                          Path("D:/Local/vita-port-kit/vita-device.lock"))
         self.assertEqual(lock.path("vita-device", env={"VITA_PORT_KIT_HOME": "E:/kit"}),
                          Path("E:/kit/vita-device.lock"))
-        shared = t3 / "projects" / "rubinite-vita" / "work"
-        want = (shared if shared.parent.is_dir() else t3 / "vita3k-locks") / "vita3k-44.lock"
-        self.assertEqual(lock.path("vita3k-44", env={}), want)
+        config = self.d / "local.json"
+        cfg = {"RADICAL_LOCAL_CONFIG": str(config), "SHARED": "S:/shared"}
+        with self.assertRaises(lock.Refused):  # no local config: no folder for vita3k-<n>
+            lock.path("vita3k-44", env=cfg)
+        config.write_text('{"vita3k_locks": "%SHARED%/vita3k"}', encoding="utf-8")
+        self.assertEqual(lock.path("vita3k-44", env=cfg), Path("S:/shared/vita3k/vita3k-44.lock"))
+        self.assertEqual(lock.path("vita3k-44", env=dict(cfg, RADICAL_VITA3K_LOCKS="R:/locks")),
+                         Path("R:/locks/vita3k-44.lock"))
+        config.write_text("{}", encoding="utf-8")
+        with self.assertRaises(lock.Refused):
+            lock.path("vita3k-44", env=cfg)
         self.assertEqual(lock.path("vita-device", env={"VITA_DEVICE_LOCK": "X:/a.lock"}), Path("X:/a.lock"))
         for bad in ("vita-build", "vita3k-", "vita3k-4x", "../vita-device", ""):
             with self.subTest(bad=bad), self.assertRaises(lock.Refused):

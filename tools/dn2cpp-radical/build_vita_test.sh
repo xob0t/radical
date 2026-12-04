@@ -1,6 +1,8 @@
 #!/bin/bash
 # Cross-compile Radical's clean-room dn2cpp + upstream bdwgc runtime and the UnityBridgeTest
-# harness into a safe PS Vita VPK on green (vitasdk/vitasdk Docker image).
+# harness into a safe PS Vita VPK on the Vita host (vitasdk/vitasdk Docker image).
+# The host is the local config's (docs/local-config.md: vita_host.ssh, or RADICAL_VITA_HOST); its folders are
+# under vita_host.root (or RADICAL_VITA_ROOT). Without them the build refuses before ssh.
 #
 #   bash tools/dn2cpp-radical/build_vita_test.sh --dn2cpp <dn2cpp root> --gen <generated C++ dir>
 #                                                [--work work/vita-dn2cpp-test] [--jobs 12]
@@ -15,8 +17,6 @@ DN2CPP_ROOT=""
 GEN_DIR=""
 WORK="work/vita-dn2cpp-test"
 JOBS=12
-REMOTE="/opt/vita3k/radical/dn2cpp-vita"
-HOST="green"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -33,6 +33,10 @@ done
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
+. "$ROOT/tools/vita_host.sh"
+HOST=$(vita_host_ssh) || exit 2
+VROOT=$(vita_host_root) || exit 2
+REMOTE="$VROOT/radical/dn2cpp-vita"
 
 DN2CPP_U=$(cygpath -u "$DN2CPP_ROOT" 2>/dev/null || echo "$DN2CPP_ROOT")
 GEN_U=$(cygpath -u "$GEN_DIR" 2>/dev/null || echo "$GEN_DIR")

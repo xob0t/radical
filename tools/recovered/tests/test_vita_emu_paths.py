@@ -1,8 +1,9 @@
-"""vita_emu.sh refuses data and schemas folders outside ux0:radical-data before it reaches green: radical-game.txt's
+"""vita_emu.sh refuses data and schemas folders outside ux0:radical-data before it reaches the Vita host: radical-game.txt's
 data, RADICAL_DATA and RADICAL_SCHEMAS given with --env (which win over it in the guest), and a --stage-request that
 isn't a file there, lacks its --stage-lock, or comes with RADICAL_DATA. Only refusals are run:
 a path that passes would go on to ssh, so none is given here. ssh is also put out of reach: PATH starts with a folder
-whose ssh fails the test.
+whose ssh fails the test. The Vita host is a placeholder (RADICAL_VITA_HOST, RADICAL_VITA_ROOT, EMU_IMG), with no
+local config (RADICAL_LOCAL_CONFIG names a missing file); without them the run refuses before ssh.
 
     python -I -m unittest discover -s tools/recovered/tests -v
 """
@@ -11,6 +12,7 @@ import os
 import shutil
 import struct
 import subprocess
+import tempfile
 import unittest
 import zipfile
 from pathlib import Path
@@ -19,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
 ROOT = TOOLS.parent.parent
 WORK = ROOT / "work" / "tests" / "recovered" / "vita_emu_paths"
+VITA_HOST, VITA_ROOT = "vita-host.example", "/srv/vita-test"
 
 
 def param_sfo(title_id):
@@ -59,7 +62,7 @@ class VitaEmuPaths(unittest.TestCase):
             z.writestr("radical-game.txt", f"title_id RADI00001\ndata {data}\n")
         return p
 
-    def run_emu(self, data, *envs, _extra=(), _allow_ssh=False):
+    def run_emu(self, data, *envs, _extra=(), _allow_ssh=False, _host=True):
         args = [str(TOOLS / "vita_emu.sh"), "--inner", "--vpk", str(self.vpk(data)), "--out", str(WORK / "out")]
         for e in envs:
             args += ["--env", e]
@@ -69,11 +72,22 @@ class VitaEmuPaths(unittest.TestCase):
             drive, rest = bin_dir.split(":", 1)
             bin_dir = f"/{drive.lower()}{rest}"
         # The trap goes first on the script's PATH, set inside bash (Git Bash rebuilds PATH from Windows' own).
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("RADICAL_VITA_HOST", "RADICAL_VITA_ROOT", "EMU_IMG", "RADICAL_STAGE_ROOT")}
+        env["RADICAL_LOCAL_CONFIG"] = str(Path(tempfile.gettempdir()) / "radical-test-no-local-config.json")
+        if _host:
+            env.update(RADICAL_VITA_HOST=VITA_HOST, RADICAL_VITA_ROOT=VITA_ROOT, EMU_IMG="vita3k-test")
         r = subprocess.run([find_bash(), "-c", f'PATH="{bin_dir}:$PATH"; exec bash "$@"', "_", *args],
-                           capture_output=True, text=True, check=False, timeout=120)
+                           capture_output=True, text=True, check=False, timeout=120, env=env)
         if not _allow_ssh:
             self.assertNotIn("ssh reached", r.stderr)
         return r
+
+    def test_no_vita_host_configured(self):
+        # No local config and no RADICAL_VITA_HOST: refused before ssh, naming the key.
+        r = self.run_emu("ux0:radical-data/game/Data", _host=False)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("vita_host.ssh isn't set in the local config", r.stderr)
 
     def test_data_outside_the_staging_root(self):
         for bad in ("ux0:radical-data/../app/X", "ux0:data/game/Data", "ux0:radical-data/a/./b", "ux0:radical-data//a"):
@@ -111,9 +125,10 @@ class VitaEmuPaths(unittest.TestCase):
             self.assertEqual(r.returncode, 2, (extra, r.stderr))
             self.assertIn(message, r.stderr, extra)
 
-    def test_a_trailing_slash_is_dropped_before_green_checks_the_folder(self):
-        # `dir/` would hide a link from green's `-L` check (RADICAL_DATA naming the switchable Data link): the folder
-        # reaches green, and run.txt, without it. Here ssh records what it was given and refuses, as green's preflight
+    def test_a_trailing_slash_is_dropped_before_the_vita_host_checks_the_folder(self):
+        # `dir/` would hide a link from the Vita host's `-L` check (RADICAL_DATA naming the switchable Data link): the
+        # folder reaches the host, and run.txt, without it. Here ssh records what it was given and refuses, as the
+        # host's preflight
         # does (exit 77), so the run stops there.
         record = WORK / "ssh.args"
         (self.fake_bin / "ssh").write_text(
@@ -123,8 +138,10 @@ class VitaEmuPaths(unittest.TestCase):
                          "RADICAL_SCHEMAS=ux0:radical-data/game/typetrees/", _allow_ssh=True)
         self.assertEqual(r.returncode, 1, r.stderr)
         args = record.read_text()
-        self.assertIn("'/opt/vita3k/data/Vita3K/ux0/radical-data/game/Data' 'ux0:radical-data/game/Data'", args)
-        self.assertIn("'/opt/vita3k/data/Vita3K/ux0/radical-data/game/typetrees'", args)
+        self.assertEqual(args.splitlines()[0], VITA_HOST)
+        self.assertIn(f"'{VITA_ROOT}/data/Vita3K/ux0/radical-data/game/Data' 'ux0:radical-data/game/Data'", args)
+        self.assertIn(f"'{VITA_ROOT}/data/Vita3K/ux0/radical-data/game/typetrees'", args)
+        self.assertTrue(args.rstrip().endswith(f"'{VITA_ROOT}'"), args[-200:])
         self.assertNotIn("Data/'", args)
         import io
         import tarfile

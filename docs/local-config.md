@@ -1,0 +1,78 @@
+# Local configuration
+
+Which consoles a PC drives, the lock file each one is bound to, and the ssh host that builds Vita VPKs and runs
+Vita3K are facts about one PC and its network, not about Radical. They stay out of this repository and its game
+ports. Radical's tools and the ports' tools read them from one JSON file, outside every checkout, so all worktrees
+share it:
+
+- `RADICAL_LOCAL_CONFIG`, if set;
+- else `%LOCALAPPDATA%\radical\local.json` on Windows, `${XDG_CONFIG_HOME:-~/.config}/radical/local.json` elsewhere.
+
+`python -I tools/local_config.py path` prints where it is looked for; `python -I tools/local_config.py get <key>`
+prints a value. A missing file is an empty configuration: a tool that needs a value refuses and names the key.
+
+Notes for agents that belong to one PC (which console to use when, who else uses the hardware) go in
+`AGENTS.local.md` at the root of a checkout. It is gitignored; `CLAUDE.md` includes it when it is there.
+
+## Schema
+
+```json
+{
+  "consoles": {
+    "<console address>": {
+      "lock": "<the console's lock file>",
+      "only_while_held": "<another console address in this table>"
+    }
+  },
+  "vita3k_locks": "<folder of the vita3k-<n>.lock files>",
+  "vita_host": {
+    "ssh": "<ssh destination>",
+    "root": "<absolute folder on that host>",
+    "vita3k_image": "<docker image of headless Vita3K>"
+  }
+}
+```
+
+- **`consoles`**: the PS Vita consoles the console tools (`tools/vita-console/device.py`, `run.py`) may drive. Each
+  one is bound to its own `lock` file; `device.wrapper_env(host)` starts `lock.py run vita-device` with
+  `VITA_DEVICE_LOCK` set to it, and `device.Console(host)` refuses a lock receipt for any other file. An address
+  that isn't listed is refused before any connection, and so is every address when the file is missing. Two
+  consoles must not share a lock file. `only_while_held` (optional) makes a console a fallback: it may be used only
+  while the named console's lock is held by another run. The vita-port-kit ports' shared console lock is
+  `%LOCALAPPDATA%\vita-port-kit\vita-device.lock` (`VITA_PORT_KIT_HOME` moves the kit folder).
+- **`vita3k_locks`**: the folder of the `vita3k-<n>.lock` files `lock.py` takes for Vita3K instance `<n>`. Every
+  session that runs instances on the same host must use the same folder. `RADICAL_VITA3K_LOCKS` overrides it.
+- **`vita_host`**: the Linux host, reached over ssh, with Docker and the `vitasdk/vitasdk` image, that builds Vita
+  VPKs (`tools/recovered/vita.py`, `tools/vita-engine/build.sh`, `tools/vita-console/build.sh`,
+  `tools/dn2cpp-radical/*.sh`) and runs them headless in Vita3K (`tools/recovered/vita_emu.sh`).
+  - `ssh` (`RADICAL_VITA_HOST` overrides it; `--host`, `--vita-host`, `RADICAL_BUILD_HOST` and
+    `RADICAL_STAGE_HOST` too, for the tools that take them): the destination given to `ssh` and `scp`.
+  - `root` (`RADICAL_VITA_ROOT` overrides it): the host's working folder, an absolute POSIX path outside any
+    repository. Under it:
+    - `data/`: Vita3K's data folder, mounted into each container (`data/Vita3K/ux0` is the emulated `ux0:`, and
+      `data/Vita3K/ux0/radical-data` the staging root of the game ports and `tools/texture-pack/stage.sh`);
+    - `config/config.yml`: the Vita3K configuration each instance's own copy starts from;
+    - `fw/`: the firmware, mounted read-only;
+    - `apps/`: VPKs on their way in; `inst/<n>/`: instance `<n>`'s configuration and `ux0:data`;
+    - `out/`: the runs' outputs, one folder per run;
+    - `radical/`: the builds (`engine`, `console-agent-<user>`, `game/<title>-dn2cpp`, `dn2cpp-v2-<digest>`, ...) and
+      `radical/locks/`, the flocks the tools take there.
+  - `vita3k_image` (`EMU_IMG` overrides it): the Docker image of headless Vita3K that `vita_emu.sh` runs. Its app
+    folder must be writable (the class libraries' `File.Delete` needs writable files).
+- Shell tools read these through `tools/vita_host.sh` (`vita_host_ssh`, `vita_host_root`), Python ones through
+  `tools/local_config.py` (`vita_ssh()`, `vita_root()`).
+
+Paths in the file may use `%VAR%`, `$VAR`, `${VAR}` and a leading `~`.
+
+## Example
+
+```json
+{
+  "consoles": {
+    "192.0.2.10": {"lock": "%LOCALAPPDATA%/vita-port-kit/vita-device.lock"},
+    "192.0.2.11": {"lock": "~/vita-locks/console-b.lock", "only_while_held": "192.0.2.10"}
+  },
+  "vita3k_locks": "~/vita-locks",
+  "vita_host": {"ssh": "vita-builder", "root": "/srv/vita", "vita3k_image": "vita3k-headless"}
+}
+```

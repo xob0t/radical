@@ -1,7 +1,7 @@
 #!/bin/bash
-# Copies a texture pack (a manifest and its pages, written by a game port's build step) to green's emulated ux0, at
-# ux0:radical-data/texture-pack on every Vita3K instance (/opt/vita3k/data/Vita3K/ux0/radical-data/texture-pack on
-# green, outside any repository), for the engine probe's texture-pack check (hosts/vita/main.cpp,
+# Copies a texture pack (a manifest and its pages, written by a game port's build step) to the Vita host's emulated
+# ux0, at ux0:radical-data/texture-pack on every Vita3K instance (<root>/data/Vita3K/ux0/radical-data/texture-pack
+# on the Vita host, outside any repository), for the engine probe's texture-pack check (hosts/vita/main.cpp,
 # tools/vita-engine/emu.sh). It writes `<sha256> ux0:radical-data/<versioned-dir>/manifest.bin` to
 # ux0:radical-data/texture-pack.request as the single atomic commit point: the probe reads that immutable version
 # directory directly, and fails if it isn't there or is another. The `texture-pack` symlink is updated afterwards as a
@@ -11,6 +11,9 @@
 #   bash tools/texture-pack/stage.sh --clear       # no pack requested: the probe runs its synthetic cases only
 #
 # Copies the manifest and every container. The --all option selects the same files.
+#
+# The host is RADICAL_STAGE_HOST, else the local config's (docs/local-config.md: vita_host.ssh, or RADICAL_VITA_HOST);
+# <root> is its vita_host.root (or RADICAL_VITA_ROOT). Without them the staging refuses before ssh.
 #
 # How it publishes safely:
 # - Local preflight validates the manifest and verifies every file against what the manifest declares (manifest.py's
@@ -49,8 +52,11 @@ if [ -n "$CLEAR" ]; then
   fi
 fi
 
-HOST="${RADICAL_STAGE_HOST:-green}"
-DEFAULT_ROOT="/opt/vita3k/data/Vita3K/ux0/radical-data"
+. "$(cd "$(dirname "$0")/../.." && pwd)/tools/vita_host.sh"
+HOST="${RADICAL_STAGE_HOST:-}"
+[ -n "$HOST" ] || HOST=$(vita_host_ssh) || exit 2
+VROOT=$(vita_host_root) || exit 2
+DEFAULT_ROOT="$VROOT/data/Vita3K/ux0/radical-data"
 ROOT="${RADICAL_STAGE_ROOT:-$DEFAULT_ROOT}"
 while [ "$ROOT" != "/" ] && [ "${ROOT%/}" != "$ROOT" ]; do
   ROOT="${ROOT%/}"
@@ -62,7 +68,7 @@ KEEP="${RADICAL_STAGE_KEEP:-2}"
 if [ -n "${RADICAL_STAGE_LOCK:-}" ]; then
   LOCK_PATH="$RADICAL_STAGE_LOCK"
 elif [ "$ROOT" = "$DEFAULT_ROOT" ]; then
-  LOCK_PATH="/opt/vita3k/radical/locks/stage-texture-pack.lock"
+  LOCK_PATH="$VROOT/radical/locks/stage-texture-pack.lock"
 else
   LOCK_PATH="$ROOT/.texture-pack.lock"
 fi

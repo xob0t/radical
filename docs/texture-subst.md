@@ -39,6 +39,6 @@ The asset fields above catch another build's asset, but not one whose pixels cha
 - `<manifest> summary`, `verify` (every stored range read, its SHA-256 checked, LZ4 decoded to the exact size; prints each file's SHA-256), `sha256`;
 - `inventory <Game_Data> [--json out.json]`.
 
-As a library, a port's builder uses `Writer`, `asset_info`, `encode` and `mip_chain` (DXT1/DXT5 by etcpak, DXT1 with one-bit alpha after rubinite-vita's `bc1a.py`, RGBA 4444, A8, R8), `read_manifest`, `verify_pack`, `inventory`, `skippable_streams` and `REQUIRED_NAME`. What each texture becomes (size, format, mips) is the port's decision. Rubinite's rules are in `xob0t/rubinite-radical`, `tools/textures/`.
+As a library, a port's builder uses `Writer`, `asset_info`, `encode` and `mip_chain` (DXT1/DXT5 by etcpak, DXT1 with one-bit alpha, RGBA 4444, A8, R8), `read_manifest`, `verify_pack`, `inventory`, `skippable_streams` and `REQUIRED_NAME`. What each texture becomes (size, format, mips) is the port's decision. Rubinite's rules are in `xob0t/rubinite-radical`, `tools/textures/`.
 
 The `texture_subst` entry in `tools/api.json` is the format and the tool's interface (1).

@@ -1,15 +1,15 @@
 # Radical on a PS Vita console
 
-The tools that put a port's staged data on a real console and run Radical's VPKs there: the console's counterparts of green's staging and `tools/recovered/vita_emu.sh` / `tools/vita-engine/emu.sh`. They talk to vitacompanion (FTP on port 1337, commands on 1338) and to a small app of ours, the console agent. Everything is generic: a port stages its own data with its own tool (T2D: t2d-radical `scripts/vita/stage_data.py --console <host>`).
+The tools that put a port's staged data on a real console and run Radical's VPKs there: the console's counterparts of the Vita host's staging and `tools/recovered/vita_emu.sh` / `tools/vita-engine/emu.sh`. They talk to vitacompanion (FTP on port 1337, commands on 1338) and to a small app of ours, the console agent. Everything is generic: a port stages its own data with its own tool (T2D: t2d-radical `scripts/vita/stage_data.py --console <host>`).
 
-Shared hardware (AGENTS.md): every step runs inside the console's own lock, Radical's `tools/vita-console/lock.py run vita-device ...`. It takes the same lock files, in the same format, as the vita-port-kit ports' `lock.py` (rubinite-vita and the other ports on this PC), so a Radical run and theirs exclude each other: `vita-device` is `VITA_DEVICE_LOCK`, else `%LOCALAPPDATA%\vita-port-kit\vita-device.lock` (`VITA_PORT_KIT_HOME` overrides the kit folder); `vita3k-<n>` (green's Vita3K instance n, which `tools/recovered/vita_emu.sh` takes) is in the folder those sessions use. Its header has the protocol. The tools take the host as an argument with no default, and drive only the consoles in `device.DEVICES`, each bound to its lock file: 192.168.1.139 with `%LOCALAPPDATA%\vita-port-kit\vita-device.lock`, and 192.168.1.151 (the Mother Russia Bleeds port's console, used only when .139 is busy) with `%USERPROFILE%\.t3\vita-device-151.lock`, the lock that port takes. For .151, start lock.py with `VITA_DEVICE_LOCK` set to that file (`device.wrapper_env(host)` does it). Any other address is refused before anything connects.
+Shared hardware (AGENTS.md): every step runs inside the console's own lock, Radical's `tools/vita-console/lock.py run vita-device ...`. It takes the same lock files, in the same format, as the vita-port-kit ports' `lock.py`, so a Radical run and theirs exclude each other: `vita-device` is `VITA_DEVICE_LOCK`, else vita-port-kit's shared `%LOCALAPPDATA%\vita-port-kit\vita-device.lock` (`VITA_PORT_KIT_HOME` overrides the kit folder); `vita3k-<n>` (the Vita host's Vita3K instance n, which `tools/recovered/vita_emu.sh` takes) is in the local config's `vita3k_locks` folder. Its header has the protocol. The tools take the host as an argument with no default, and drive only the consoles the local config lists ([local-config.md](local-config.md), `consoles`), each bound to its own lock file; a console marked `only_while_held` is used only while the other console's lock is held. Start lock.py with `VITA_DEVICE_LOCK` set to the host's file (`device.wrapper_env(host)` does it). Any other address, or any address with no local config, is refused before anything connects.
 
 Before every connection (FTP, the command server, the installer), `device.Console` checks the lock receipt `lock.py run` gives its command:
 - `RADICAL_LOCKS` names `vita-device`;
-- `VITA_DEVICE_LOCK` (or lock.py's default, `%LOCALAPPDATA%\vita-port-kit\vita-device.lock`) is this host's lock file;
+- `VITA_DEVICE_LOCK` (or lock.py's default, vita-port-kit's shared lock file) is this host's lock file;
 - that file's `pid` line is `RADICAL_DEVICE_LOCK_PID`, and that lock.py process is still running.
 
-A vita-port-kit port's `lock.py run` gives the same receipt under its own prefix (rubinite-vita's `RUB_LOCKS`, `RUB_DEVICE_LOCK_PID`), which passes the same checks.
+A vita-port-kit port's `lock.py run` gives the same receipt under its own prefix (`RUB_LOCKS`, `RUB_DEVICE_LOCK_PID`), which passes the same checks.
 
 Start lock.py with `VITA_DEVICE_LOCK` set to the host's file (`device.wrapper_env(host)` makes that environment; a port's wrapper uses it), so a lock taken for another console can't cover this one.
 
@@ -19,10 +19,10 @@ Start lock.py with `VITA_DEVICE_LOCK` set to the host's file (`device.wrapper_en
 |---|---|
 | `tools/vita-console/lock.py` | The lock for the shared hardware (`vita-device`, `vita3k-<n>`): `run`, `take`, `release`, `wait`, `status`. Windows only, standard library only. |
 | `tools/vita-console/agent/agent.cpp` | The console agent (title RDCT00001, a safe eboot): reads `ux0:data/radical-console/request.txt`, answers in `result.txt` and exits. `df <device>`: size and free space. `hash <folder>`: every file under it, its size and SHA-256 (`runtime/core/sha256.cpp`). |
-| `tools/vita-console/build.sh` | Builds the agent on green in `vitasdk/vitasdk`; the VPK goes to `work/vita-console/`. |
+| `tools/vita-console/build.sh` | Builds the agent on the Vita host in `vitasdk/vitasdk`; the VPK goes to `work/vita-console/`. |
 | `tools/vita-console/device.py` | The console from Python: the host's lock check, FTP (get, put, size, listings, renames, removing trees), vitacompanion's commands and installer, and the agent (`df`, `hash`). It installs the agent when the one on the console isn't this build's. It also holds run markers, the publish journal and pruning (below). Ports load it by path. |
 | `tools/vita-console/run.py` | Runs a game VPK (`game`) or the engine probes (`probes`) on the console and fetches what they wrote. |
-| `tools/tests/test_vita_console.py` | device.py and run.py on a fake console: the host binding and lock receipt, the publish journal, run markers, pruning, listing names, saves. |
+| `tools/tests/test_vita_console.py` | device.py and run.py on a fake console: the host binding from the local config and the lock receipt, the publish journal, run markers, pruning, listing names, saves. |
 | `tools/tests/test_vita_lock.py` | lock.py on lock files in a temp folder: take, release, wait, run's receipt, stale and personal holds, the queue. |
 
 ## Repeat it
@@ -30,14 +30,14 @@ Start lock.py with `VITA_DEVICE_LOCK` set to the host's file (`device.wrapper_en
 ```
 bash tools/vita-console/build.sh                    # the agent, once
 bash tools/vita-engine/build.sh                     # the probe VPK
-export VITA_DEVICE_LOCK="$LOCALAPPDATA/vita-port-kit/vita-device.lock"  # .139's lock (device.wrapper_env sets this)
+export VITA_DEVICE_LOCK="<the console's lock file from the local config>"  # device.wrapper_env(host) sets this
 python -I tools/vita-console/lock.py run vita-device "<you>: df" --wait 1800 -- \
-    python -I tools/vita-console/device.py --host 192.168.1.139 df ux0:
+    python -I tools/vita-console/device.py --host <console> df ux0:
 python -I tools/vita-console/lock.py run vita-device "<you>: probes" --wait 1800 -- \
-    python -I tools/vita-console/run.py --host 192.168.1.139 probes --vpk work/vita-engine/out/radical_vita.vpk \
+    python -I tools/vita-console/run.py --host <console> probes --vpk work/vita-engine/out/radical_vita.vpk \
         --out work/vita-console/probes [--keep-cache] [--texture-pack <manifest on the console> --texture-pack-sha256 <hex>]
 python -I tools/vita-console/lock.py run vita-device "<you>: game" --wait 1800 -- \
-    python -I tools/vita-console/run.py --host 192.168.1.139 game --vpk <game vpk> --out <dir> \
+    python -I tools/vita-console/run.py --host <console> game --vpk <game vpk> --out <dir> \
         --frames 2400 --seconds 900 --env RADICAL_FIXED_DT=1 --env RADICAL_RENDER_SHOT=1200,2399 [--input <script>] [--keep-cache] [--clear-saves]
 ```
 
@@ -62,9 +62,9 @@ The agent checks every write: a short write is continued, and a failed one is re
 
 - **Free space.** FTPVita has no command for it (`AVBL` and `SITE` aren't implemented). A safe app can't use `sceIoDevctl(0x3001)` on `ux0:`, but `sceAppMgrGetDevInfo` answers; the agent tries both and says which.
 - **No links.** A port publishes a version by renaming folders, inside the lock, which every run takes too.
-- **Speeds on .139 (2026-11-30).** FTP uploads at about 2.1 MiB/s, with 64 KiB or 1 MiB blocks alike. The agent hashes at about 4.9 MiB/s (a 64 MiB file in 13.2 s), so hashing a whole staged version on the console takes about half as long as sending it.
+- **Speeds on a console (2026-11-30).** FTP uploads at about 2.1 MiB/s, with 64 KiB or 1 MiB blocks alike. The agent hashes at about 4.9 MiB/s (a 64 MiB file in 13.2 s), so hashing a whole staged version on the console takes about half as long as sending it.
 
-## First runs (2026-11-30, .139)
+## First runs (2026-11-30)
 
 A game's data, schemas and texture pack staged with these tools (t2d-radical `scripts/vita/stage_data.py --console`: 1.2 GiB, every file hashed on the console), then the engine probes and a game. The game's figures are in its port (T2D: t2d-radical `docs/vita.md`, "On a PS Vita console").
 - **Engine probes, first launch** (`work/vita-console/probes/20261130-155908-console`): 145 checks passed, 17 failed, all in the texture pack's draw check (below). The game's shaders compiled in 1.86 s (7 programs; CRTShader's fragment program 832 ms). The asset database opened in 318 ms, the GXM device came up in 1.17 s, and 600 frames ran at 59.9 fps with CPU work p50 6.48 ms (the probe host leaves the clocks at the system's 333 MHz).

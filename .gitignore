@@ -23,3 +23,5 @@ __pycache__/
 # .NET build output (tools/dn2cpp-radical)
 tools/dn2cpp-radical/bin/
 tools/dn2cpp-radical/obj/
+# Notes for agents about one PC (docs/local-config.md)
+AGENTS.local.md

@@ -9,7 +9,7 @@ A port keeps a small scripts/locate.py that finds Radical's checkout, loads this
 
     REPO = Path(__file__).resolve().parents[1]
     WORK = REPO / "work"
-    API = {"pipeline": 4, "run_harness": 3, "vita_target": 9, "port_helpers": 1}
+    API = {"pipeline": 4, "run_harness": 3, "vita_target": 10, "port_helpers": 1}
 
     def _radical_root():
         given = os.environ.get("RADICAL_ROOT") or os.environ.get("RADICAL")
@@ -45,8 +45,8 @@ Radical's tool folders (coverage, audio, ...) from shadowing installed packages.
 
 What Locator does:
 - Radical (xob0t/radical): RADICAL_ROOT, or else a checkout named `radical` found by going up from the port's repo and
-  trying <folder>/radical and <folder>/projects/radical, so a worktree under <home>/.t3/worktrees/<port>/<name> or
-  <projects>/<port>/.claude/worktrees/<name> finds <home>/.t3/projects/radical. RADICAL is a deprecated alias of
+  trying <folder>/radical and <folder>/projects/radical, so a worktree under <base>/worktrees/<port>/<name> or
+  <projects>/<port>/.claude/worktrees/<name> finds <base>/projects/radical. RADICAL is a deprecated alias of
   RADICAL_ROOT: taken with a warning when RADICAL_ROOT isn't set, and an error when both name different checkouts.
 - Each other checkout the port names (Checkout): its variable, its deprecated aliases (the same rules), or else a
   folder of its name found the same way. A required one that can't be found is an error; an optional one is None.

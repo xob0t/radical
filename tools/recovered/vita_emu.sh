@@ -1,5 +1,5 @@
 #!/bin/bash
-# Radical's one Vita3K runner: runs a VPK headless in Vita3K on green and fetches what it wrote. Two kinds of VPK:
+# Radical's one Vita3K runner: runs a VPK headless in Vita3K on the Vita host and fetches what it wrote. Two kinds of VPK:
 #
 #   bash tools/recovered/vita_emu.sh --vpk <file> --out <dir> [--instance 44] [--seconds 120] [--frames N]
 #                                    [--env NAME=VALUE]... [--input <script>] [--clear-saves] [--keep-cache]
@@ -21,10 +21,10 @@
 # <out>/<run>/saves/<product>/.
 # RADICAL_DATA and RADICAL_SCHEMAS (--env) name the version folders a port's run tool holds; they win over
 # radical-game.txt's data and schemas in the guest, pass the same checks (a trailing slash is dropped), and RADICAL_DATA
-# must be its own real path on green: no link a publish can switch, in any spelling.
-# --stage-request names a port's stage request on green, the one commit point of its staged versions: lines
+# must be its own real path on the Vita host: no link a publish can switch, in any spelling.
+# --stage-request names a port's stage request on the Vita host, the one commit point of its staged versions: lines
 # `data <ux0:radical-data/... folder>` and optionally `schemas <folder>` (# comments allowed). A port's stager writes it
-# atomically under /opt/vita3k/radical/locks/<--stage-lock>.lock once every folder it names is in place. The remote
+# atomically under <root>/radical/locks/<--stage-lock>.lock once every folder it names is in place. The remote
 # session takes that lock, reads the request once, takes a shared flock on each named folder's <folder>.hold, checks
 # that the flock is on the .hold still in place and that the folder is still there (any failure stops the run), and
 # lets the lock go; the session keeps the holds until the container ends, and the container takes and checks the same
@@ -44,19 +44,26 @@
 # tools/texture-pack/stage.sh's publishes, pruning or --clear can't delete the version in use), and snapshots the held
 # request (or "none") into the instance's own ux0:data/radical-engine/texture-pack.request, which the guest reads.
 # RADICAL_STAGE_ROOT and RADICAL_STAGE_LOCK move the staging root and its lock (tests). MEMMAP and EMU_IMG pick
-# Vita3K's memory mapping (default double-buffer) and image (default vita3k-headless-rw) in both modes.
+# Vita3K's memory mapping (default double-buffer) and image (default: the local config's vita_host.vita3k_image) in
+# both modes.
+#
+# The Vita host (an ssh destination) and its working folder <root> come from the local config (docs/local-config.md:
+# vita_host.ssh and vita_host.root; RADICAL_VITA_HOST and RADICAL_VITA_ROOT override them). Without them the run
+# refuses before anything reaches ssh. Under <root>: data/ (Vita3K's data folder, data/Vita3K/ux0 the emulated
+# ux0:), config/config.yml (the template of each instance's config), fw/, apps/, inst/<n>/ (each instance's
+# config and ux0 data), radical/locks/ and out/ (the runs).
 #
 # Shared emulator rules (the vita3k-debug skill):
 # - --instance must be >= 1 (instance 0 uses the shared default config and container name 'vita3k').
-# - The client holds the vita3k-<n> lock (tools/vita-console/lock.py, the same lock file the other sessions on green
-#   take) through the fetch, and a single ssh session on green holds both the remote instance lock
-#   (/opt/vita3k/radical/locks/vita3k-inst-<n>.lock) and the remote title lock (/opt/vita3k/radical/locks/app-<ID>.lock)
+# - The client holds the vita3k-<n> lock (tools/vita-console/lock.py, the same lock file the other sessions on the
+#   Vita host take) through the fetch, and a single ssh session on the Vita host holds both the remote instance lock
+#   (<root>/radical/locks/vita3k-inst-<n>.lock) and the remote title lock (<root>/radical/locks/app-<ID>.lock)
 #   across foreign-owner checks, VPK upload/install, container run, and label-based cleanup. These remote locks
 #   coordinate Radical's own tools; foreign sessions are checked via `docker ps -a` and owner.txt.
-# - Result fetch safety: fetching from /opt/vita3k/out/<YYYYMMDD-HHMMSS>-i<n> after the remote locks release is safe
+# - Result fetch safety: fetching from <root>/out/<YYYYMMDD-HHMMSS>-i<n> after the remote locks release is safe
 #   because each run creates a unique directory (mkdir retrying only on EEXIST), populates it before exiting, and later
 #   runs never overwrite or remove it (while the client still holds vita3k-<n>). scp errors are never swallowed.
-# - vita3k-headless-rw is the default image, since the class libraries' File.Delete needs writable files.
+# - The image needs a writable app folder, since the class libraries' File.Delete needs writable files.
 set -euo pipefail
 N=
 SECS=
@@ -78,19 +85,10 @@ ROOT=$(cd "$HERE/../.." && pwd)
 LOCK_PY="$ROOT/tools/vita-console/lock.py"
 LOCK_WAIT="${RADICAL_EMU_LOCK_WAIT:-1800}"
 MEMMAP="${MEMMAP:-double-buffer}"
-EMU_IMG="${EMU_IMG:-vita3k-headless-rw}"
-DEFAULT_TP_ROOT="/opt/vita3k/data/Vita3K/ux0/radical-data"
-TP_ROOT="${RADICAL_STAGE_ROOT:-$DEFAULT_TP_ROOT}"
-while [ "$TP_ROOT" != "/" ] && [ "${TP_ROOT%/}" != "$TP_ROOT" ]; do
-  TP_ROOT="${TP_ROOT%/}"
-done
-if [ -n "${RADICAL_STAGE_LOCK:-}" ]; then
-  TP_LOCK="$RADICAL_STAGE_LOCK"
-elif [ "$TP_ROOT" = "$DEFAULT_TP_ROOT" ]; then
-  TP_LOCK="/opt/vita3k/radical/locks/stage-texture-pack.lock"
-else
-  TP_LOCK="$TP_ROOT/.texture-pack.lock"
-fi
+EMU_IMG="${EMU_IMG:-}"
+. "$ROOT/tools/vita_host.sh"  # vita_host_ssh, vita_host_root, local_config
+# Git Bash must not turn the staging paths (of the Vita host) into Windows ones on their way through lock.py.
+export MSYS2_ENV_CONV_EXCL="$MSYS2_ENV_CONV_EXCL;RADICAL_STAGE_ROOT;RADICAL_STAGE_LOCK"
 ARGV=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -141,6 +139,23 @@ fi
   { echo "--stage-request and --stage-lock go together" >&2; exit 2; }
 [ -z "$STAGE_LOCK" ] || [[ "$STAGE_LOCK" =~ ^stage-[A-Za-z0-9_.-]+$ ]] ||
   { echo "--stage-lock takes a lock name stage-<letters, digits, _.->, not $STAGE_LOCK" >&2; exit 2; }
+# The Vita host, its working folder and the Vita3K image: the local config (docs/local-config.md), unless
+# RADICAL_VITA_HOST, RADICAL_VITA_ROOT or EMU_IMG say otherwise. local_config.py names what is missing.
+VHOST=$(vita_host_ssh) || exit 2
+VROOT=$(vita_host_root) || exit 2
+[ -n "$EMU_IMG" ] || EMU_IMG=$(local_config vita_host.vita3k_image) || exit 2
+DEFAULT_TP_ROOT="$VROOT/data/Vita3K/ux0/radical-data"
+TP_ROOT="${RADICAL_STAGE_ROOT:-$DEFAULT_TP_ROOT}"
+while [ "$TP_ROOT" != "/" ] && [ "${TP_ROOT%/}" != "$TP_ROOT" ]; do
+  TP_ROOT="${TP_ROOT%/}"
+done
+if [ -n "${RADICAL_STAGE_LOCK:-}" ]; then
+  TP_LOCK="$RADICAL_STAGE_LOCK"
+elif [ "$TP_ROOT" = "$DEFAULT_TP_ROOT" ]; then
+  TP_LOCK="$VROOT/radical/locks/stage-texture-pack.lock"
+else
+  TP_LOCK="$TP_ROOT/.texture-pack.lock"
+fi
 [[ "$MEMMAP" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "bad MEMMAP: $MEMMAP" >&2; exit 2; }
 [[ "$EMU_IMG" =~ ^[A-Za-z0-9_.:/-]+$ ]] || { echo "bad EMU_IMG: $EMU_IMG" >&2; exit 2; }
 [ "$TP_ROOT" != "/" ] && [[ "$TP_ROOT" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$TP_ROOT" =~ (^|/)\.\.(/|$) ]] ||
@@ -159,11 +174,9 @@ mkdir -p "$OUTDIR"
 OUTDIR=$(cd "$OUTDIR" && pwd)
 
 # The inner run gets the VPK, the input and the output folder as absolute paths (given last, so they win over the
-# relative ones in ARGV). Git Bash must not turn the green-side staging paths into Windows ones on their way through
-# lock.py.
+# relative ones in ARGV). MSYS2_ENV_CONV_EXCL (above) keeps the Vita host's paths as they are through lock.py.
 if [ -z "${INNER:-}" ]; then
   [ -f "$LOCK_PY" ] || { echo "no $LOCK_PY" >&2; exit 1; }
-  export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}RADICAL_STAGE_ROOT;RADICAL_STAGE_LOCK"
   MORE=()
   [ -z "$INPUT" ] || MORE=(--input "$INPUT")
   LOCK_PY_W=$(cygpath -m "$LOCK_PY" 2>/dev/null || echo "$LOCK_PY")
@@ -214,7 +227,7 @@ if [ -n "$PROBES" ]; then
   DATA_HOST=
   if [ -n "$DATA_NAME" ]; then
     DATA_DIR="ux0:radical-data/$DATA_NAME/Data"
-    DATA_HOST=/opt/vita3k/data/Vita3K/ux0/radical-data/$DATA_NAME/Data
+    DATA_HOST=$VROOT/data/Vita3K/ux0/radical-data/$DATA_NAME/Data
   fi
 else
   OUT_REL="radical-game/$TITLE"
@@ -222,7 +235,7 @@ else
     { echo "radical-game.txt's data '$DATA_DIR' is not a folder inside ux0:radical-data" >&2; exit 1; }
   # RADICAL_DATA and RADICAL_SCHEMAS (--env) win over radical-game.txt's data and schemas in the guest: a port's run
   # tool names the version folders it holds. They pass the same check, lose a trailing slash (here and in run.txt),
-  # and the preflight on green looks at the folders the game will read.
+  # and the preflight on the Vita host looks at the folders the game will read.
   for i in "${!ENVS[@]}"; do
     e=${ENVS[$i]}
     case "$e" in
@@ -241,11 +254,11 @@ else
       { echo "--stage-request '$STAGE_REQ' is not a file inside ux0:radical-data" >&2; exit 2; }
     [ "$DATA_HELD" = 0 ] && [ -z "$SCHEMAS_DIR" ] ||
       { echo "--stage-request names the data and schemas folders; give no --env RADICAL_DATA or RADICAL_SCHEMAS" >&2; exit 2; }
-    STAGE_REQ_HOST=/opt/vita3k/data/Vita3K/ux0/${STAGE_REQ#ux0:}
+    STAGE_REQ_HOST=$VROOT/data/Vita3K/ux0/${STAGE_REQ#ux0:}
   fi
   DATA_DIR=${DATA_DIR%/}
-  DATA_HOST=/opt/vita3k/data/Vita3K/ux0/${DATA_DIR#ux0:}
-  [ -z "$SCHEMAS_DIR" ] || SCHEMAS_HOST=/opt/vita3k/data/Vita3K/ux0/${SCHEMAS_DIR#ux0:}
+  DATA_HOST=$VROOT/data/Vita3K/ux0/${DATA_DIR#ux0:}
+  [ -z "$SCHEMAS_DIR" ] || SCHEMAS_HOST=$VROOT/data/Vita3K/ux0/${SCHEMAS_DIR#ux0:}
   for e in "${ENVS[@]}"; do
     case "$e" in RADICAL_BENCH_ENTRY=?*) DATA_HOST= ;; esac  # a microbenchmark reads no game data
   done
@@ -267,7 +280,7 @@ cleanup() {
   [ -z "$SAVES_TMP" ] || rm -rf -- "$SAVES_TMP"
   [ -z "$SHOT_FILE" ] || rm -f -- "$SHOT_FILE"
   if [ "$SSH_IN_FLIGHT" = 1 ]; then
-    ssh green "docker ps -aq --filter 'label=$RUN_LABEL' | xargs -r docker rm -f >/dev/null 2>&1; true" || true
+    ssh "$VHOST" "docker ps -aq --filter 'label=$RUN_LABEL' | xargs -r docker rm -f >/dev/null 2>&1; true" || true
   fi
 }
 trap cleanup EXIT
@@ -316,9 +329,10 @@ DATA_HELD=${17}
 SCHEMAS_HOST=${18}
 STAGE_REQ_HOST=${19}
 STAGE_LOCK=${20}
+VROOT=${21}
 NAME="vita3k-$N"
-APP="/opt/vita3k/data/Vita3K/ux0/app/$TITLE"
-OUT="/opt/vita3k/inst/$N/ux0-data/$OUT_REL"
+APP="$VROOT/data/Vita3K/ux0/app/$TITLE"
+OUT="$VROOT/inst/$N/ux0-data/$OUT_REL"
 RSTAGE=""
 DPID=""
 cleanup_remote() {
@@ -339,24 +353,24 @@ trap "exit 130" INT
 trap "exit 143" TERM
 trap "exit 129" HUP
 
-mkdir -p /opt/vita3k/radical/locks
-exec 8>"/opt/vita3k/radical/locks/vita3k-inst-$N.lock"
-flock -w "$LOCK_WAIT" 8 || { echo "instance $N stayed held on green (another run on this instance)" >&2; exit 74; }
+mkdir -p "$VROOT/radical/locks"
+exec 8>"$VROOT/radical/locks/vita3k-inst-$N.lock"
+flock -w "$LOCK_WAIT" 8 || { echo "instance $N stayed held on the Vita host (another run on this instance)" >&2; exit 74; }
 
 if docker ps -a --format "{{.Names}}" | grep -qx "$NAME"; then
   echo "instance $N has an existing container that isn'\''t ours to stop; pick another --instance" >&2
   exit 76
 fi
-if [ -f "/opt/vita3k/inst/$N/owner.txt" ] && ! grep -Fq "$OWNER_TAG" "/opt/vita3k/inst/$N/owner.txt" && \
-   [ $(( $(date +%s) - $(stat -c %Y "/opt/vita3k/inst/$N/owner.txt") )) -lt 1200 ]; then
+if [ -f "$VROOT/inst/$N/owner.txt" ] && ! grep -Fq "$OWNER_TAG" "$VROOT/inst/$N/owner.txt" && \
+   [ $(( $(date +%s) - $(stat -c %Y "$VROOT/inst/$N/owner.txt") )) -lt 1200 ]; then
   echo "instance $N belongs to another session (owner.txt under 20 minutes old); pick another --instance" >&2
   exit 76
 fi
 
-exec 9>"/opt/vita3k/radical/locks/app-$TITLE.lock"
-flock -w "$LOCK_WAIT" 9 || { echo "the title $TITLE stayed held on green (another run of it)" >&2; exit 75; }
+exec 9>"$VROOT/radical/locks/app-$TITLE.lock"
+flock -w "$LOCK_WAIT" 9 || { echo "the title $TITLE stayed held on the Vita host (another run of it)" >&2; exit 75; }
 
-STAGE_ROOT=/opt/vita3k/data/Vita3K/ux0/radical-data
+STAGE_ROOT=$VROOT/data/Vita3K/ux0/radical-data
 under_stage_root() {
   local r
   r=$(realpath -e -- "$1" 2>/dev/null) || return 1
@@ -377,10 +391,10 @@ CHOLDS=""
 REQ_DATA=""
 REQ_SCHEMAS=""
 if [ "$STAGE_REQ_HOST" != "-" ]; then
-  exec 6>"/opt/vita3k/radical/locks/$STAGE_LOCK.lock"
-  flock -w "$LOCK_WAIT" 6 || { echo "the staging lock $STAGE_LOCK stayed held on green" >&2; exit 75; }
+  exec 6>"$VROOT/radical/locks/$STAGE_LOCK.lock"
+  flock -w "$LOCK_WAIT" 6 || { echo "the staging lock $STAGE_LOCK stayed held on the Vita host" >&2; exit 75; }
   if [ ! -f "$STAGE_REQ_HOST" ] || [ -L "$STAGE_REQ_HOST" ]; then
-    echo "no stage request at $STAGE_REQ_HOST on green; stage the data with the game port'\''s tool" >&2
+    echo "no stage request at $STAGE_REQ_HOST on the Vita host; stage the data with the game port'\''s tool" >&2
     exit 77
   fi
   while IFS= read -r line || [ -n "$line" ]; do
@@ -399,9 +413,9 @@ if [ "$STAGE_REQ_HOST" != "-" ]; then
       echo "stage request $STAGE_REQ_HOST: $v is not a folder inside ux0:radical-data" >&2
       exit 77
     fi
-    h=/opt/vita3k/data/Vita3K/ux0/${v#ux0:}
+    h=$VROOT/data/Vita3K/ux0/${v#ux0:}
     if [ ! -d "$h" ] || [ -L "$h" ] || ! under_stage_root "$h"; then
-      echo "stage request $STAGE_REQ_HOST: $v is not a version folder on green" >&2
+      echo "stage request $STAGE_REQ_HOST: $v is not a version folder on the Vita host" >&2
       exit 77
     fi
     if ! exec {hfd}>>"$h.hold" || ! flock -s "$hfd"; then
@@ -412,7 +426,7 @@ if [ "$STAGE_REQ_HOST" != "-" ]; then
       echo "stage request $STAGE_REQ_HOST: $v went away before it was held" >&2
       exit 77
     fi
-    # The same file in the container: green /opt/vita3k/data is mounted at /root/.local/share/Vita3K.
+    # The same file in the container: $VROOT/data on the host is mounted at /root/.local/share/Vita3K.
     ch=/root/.local/share/Vita3K/Vita3K/ux0/${v#ux0:}
     CHOLDS+="{ exec $n>>$ch.hold && flock -s $n && [ -d $ch ] && [ ! -L $ch ] && [ /proc/self/fd/$n -ef $ch.hold ]; } || { echo \"the container could not hold $v\" >&2; exit 77; }; "
     n=$((n + 1))
@@ -420,9 +434,9 @@ if [ "$STAGE_REQ_HOST" != "-" ]; then
   flock -u 6
   exec 6>&-
   DATA_DIR=$REQ_DATA
-  DATA_HOST=/opt/vita3k/data/Vita3K/ux0/${REQ_DATA#ux0:}
+  DATA_HOST=$VROOT/data/Vita3K/ux0/${REQ_DATA#ux0:}
   DATA_HELD=1
-  [ -z "$REQ_SCHEMAS" ] || SCHEMAS_HOST=/opt/vita3k/data/Vita3K/ux0/${REQ_SCHEMAS#ux0:}
+  [ -z "$REQ_SCHEMAS" ] || SCHEMAS_HOST=$VROOT/data/Vita3K/ux0/${REQ_SCHEMAS#ux0:}
   echo "held stage request: data $REQ_DATA${REQ_SCHEMAS:+; schemas $REQ_SCHEMAS}" >&2
 fi
 
@@ -431,16 +445,16 @@ fi
 if [ "$CHECK_DATA" = 1 ]; then
   DATA_HOST=${DATA_HOST%/}
   if [ "$DATA_HELD" = "1" ] && [ "$(realpath -e -- "$DATA_HOST" 2>/dev/null)" != "$DATA_HOST" ]; then
-    echo "RADICAL_DATA $DATA_DIR is a link on green, or is reached through one; name the version folder the run holds" >&2
+    echo "RADICAL_DATA $DATA_DIR is a link on the Vita host, or is reached through one; name the version folder the run holds" >&2
     exit 77
   fi
   if { [ "$PROBES" != 1 ] && ! under_stage_root "$DATA_HOST"; } || [ ! -f "$DATA_HOST/globalgamemanagers" ]; then
-    echo "no game data at $DATA_DIR on green (or it leads outside ux0:radical-data); stage it with the game port'\''s tool" >&2
+    echo "no game data at $DATA_DIR on the Vita host (or it leads outside ux0:radical-data); stage it with the game port'\''s tool" >&2
     exit 77
   fi
 fi
 if [ "$SCHEMAS_HOST" != "-" ] && { ! under_stage_root "$SCHEMAS_HOST" || [ ! -d "$SCHEMAS_HOST" ]; }; then
-  echo "no schemas folder at $SCHEMAS_HOST on green (or it leads outside ux0:radical-data)" >&2
+  echo "no schemas folder at $SCHEMAS_HOST on the Vita host (or it leads outside ux0:radical-data)" >&2
   exit 77
 fi
 
@@ -451,7 +465,7 @@ TP_PIN="none"
 if [ "$PROBES" = 1 ]; then
   mkdir -p -- "$(dirname "$TP_LOCK")"
   exec 6>"$TP_LOCK"
-  flock -w "$LOCK_WAIT" 6 || { echo "texture-pack staging lock stayed held on green" >&2; exit 75; }
+  flock -w "$LOCK_WAIT" 6 || { echo "texture-pack staging lock stayed held on the Vita host" >&2; exit 75; }
   TP_REQ="$TP_ROOT/texture-pack.request"
   TP_VER=""
   if [ -f "$TP_REQ" ] && [ ! -L "$TP_REQ" ]; then
@@ -490,11 +504,11 @@ if [ "$PROBES" = 1 ]; then
   exec 6>&-
 fi
 
-mkdir -p /opt/vita3k/apps
-RSTAGE=$(mktemp -d "/opt/vita3k/apps/.radical-$TITLE.XXXXXX")
+mkdir -p "$VROOT/apps"
+RSTAGE=$(mktemp -d "$VROOT/apps/.radical-$TITLE.XXXXXX")
 tar -C "$RSTAGE" -xf -
 VPK_BASE=$(cat "$RSTAGE/meta/vpk.name")
-mkdir -p "/opt/vita3k/inst/$N" && printf "%s\n%s (%s)\n" "$(date)" "$OWNER_TAG" "$TITLE" > "/opt/vita3k/inst/$N/owner.txt"
+mkdir -p "$VROOT/inst/$N" && printf "%s\n%s (%s)\n" "$(date)" "$OWNER_TAG" "$TITLE" > "$VROOT/inst/$N/owner.txt"
 rm -rf -- "$APP.new" && mkdir -p -- "$APP.new"
 (cd "$APP.new" && python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(\".\")" "$RSTAGE/$VPK_BASE")
 rm -rf -- "$APP.old"
@@ -508,10 +522,10 @@ mkdir -p -- "$OUT"
 # Read-back (RADICAL_RENDER_SHOT, the probes'\'' PNGs) needs Vita3K to copy rendered surfaces back to guest memory, as
 # the console'\''s GPU writes them (surface sync with double-buffer memory mapping), and draws must not be skipped
 # while their pipelines compile (no asynchronous compilation), or the first frames'\'' read-backs are empty.
-I="/opt/vita3k/inst/$N"
+I="$VROOT/inst/$N"
 CFG="$I/config/config.yml"
 mkdir -p "$I/ux0-data" "$I/ux0-user" "$I/config"
-[ -f "$CFG" ] || cp /opt/vita3k/config/config.yml "$CFG"
+[ -f "$CFG" ] || cp "$VROOT/config/config.yml" "$CFG"
 sed -i "s/^gdbstub: .*/gdbstub: false/; s/^disable-surface-sync: .*/disable-surface-sync: false/; s/^memory-mapping: .*/memory-mapping: $MEMMAP/; s/^async-pipeline-compilation: .*/async-pipeline-compilation: false/" "$CFG"
 if [ -n "$KEEP_CACHE" ]; then
   find "$OUT" -mindepth 1 -maxdepth 1 ! -name shader-cache ! -name source-cache.bin -exec rm -rf {} +
@@ -535,10 +549,10 @@ fi
 rm -rf -- "$RSTAGE"
 RSTAGE=""
 
-RUN_DIR=$(python3 - "$N" << "PYEOF"
+RUN_DIR=$(python3 - "$N" "$VROOT/out" << "PYEOF"
 import os, sys, time
 n = sys.argv[1]
-base = "/opt/vita3k/out"
+base = sys.argv[2]
 os.makedirs(base, exist_ok=True)
 last = ""
 for i in range(10):
@@ -561,7 +575,7 @@ RUN_NAME=$(basename "$RUN_DIR")
 
 VFS=/root/.local/share/Vita3K/Vita3K
 EXTRA_MOUNTS=()
-DEFAULT_TP_ROOT="/opt/vita3k/data/Vita3K/ux0/radical-data"
+DEFAULT_TP_ROOT="$VROOT/data/Vita3K/ux0/radical-data"
 if [ "$PROBES" = 1 ] && [ "$TP_ROOT" != "$DEFAULT_TP_ROOT" ]; then
   DATA_NAME=""
   [ "$DATA_DIR" = "-" ] || { DATA_NAME=${DATA_DIR#ux0:radical-data/}; DATA_NAME=${DATA_NAME%/Data}; }
@@ -586,14 +600,14 @@ if [ "$PROBES" = 1 ] && [ "$TP_ROOT" != "$DEFAULT_TP_ROOT" ]; then
 fi
 INNER_CMD="${CHOLDS}Xvfb :99 -screen 0 960x544x24 -nolisten tcp >/dev/null 2>&1 & for i in \$(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep .1; done; ./Vita3K --frontend sdl -r $TITLE > /out/$RUN_NAME/vita3k.log 2>&1 & P=\$!; for i in \$(seq $SHOTS); do sleep \$(( $SECS / $SHOTS )); kill -0 \$P 2>/dev/null || break; import -window root /out/$RUN_NAME/shot\$i.png; done; ps -o pcpu=,rss= -p \$P > /out/$RUN_NAME/cpu-rss.txt 2>/dev/null || true; kill \$P 2>/dev/null || true; wait \$P; echo exit=\$? >> /out/$RUN_NAME/vita3k.log; cp -r $VFS/ux0/data /out/$RUN_NAME/ux0-data 2>/dev/null || true; rm -rf /out/$RUN_NAME/ux0-data/shader_cache"
 timeout $((SECS + 120)) docker run --rm --name "$NAME" --label "$RUN_LABEL" \
-  -v /opt/vita3k/data:/root/.local/share/Vita3K \
+  -v "$VROOT/data:/root/.local/share/Vita3K" \
   ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} \
   -v "$I/config:/root/.config/Vita3K" \
   -v "$I/ux0-data:$VFS/ux0/data" \
   -v "$I/ux0-user:$VFS/ux0/user" \
-  -v /opt/vita3k/apps:/apps \
-  -v /opt/vita3k/out:/out \
-  -v /opt/vita3k/fw:/fw:ro \
+  -v "$VROOT/apps:/apps" \
+  -v "$VROOT/out:/out" \
+  -v "$VROOT/fw:/fw:ro" \
   --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
   "$EMU_IMG" bash -c "$INNER_CMD" </dev/null 7>&- 8>&- 9>&- &
 DPID=$!
@@ -623,7 +637,7 @@ SHOT_RC=0
 SSH_IN_FLIGHT=1
 set +e
 tar -cf - -C "$STAGE_LOCAL" meta -C "$VPK_DIR" -- "$VPK_BASE" |
-  ssh green "bash -c $QREMOTE _ '$N' '$TITLE' '$SECS' '$SHOTS' '$KEEP_CACHE' '$OWNER_TAG' '$RUN_LABEL' '$LOCK_WAIT' '$DATA_HOST' '$DATA_DIR' '${PROBES:-0}' '$OUT_REL' '$MEMMAP' '$EMU_IMG' '$TP_ROOT' '$TP_LOCK' '$DATA_HELD' '$SCHEMAS_HOST' '$STAGE_REQ_HOST' '$STAGE_LOCK'" > "$SHOT_FILE" 2>&1
+  ssh "$VHOST" "bash -c $QREMOTE _ '$N' '$TITLE' '$SECS' '$SHOTS' '$KEEP_CACHE' '$OWNER_TAG' '$RUN_LABEL' '$LOCK_WAIT' '$DATA_HOST' '$DATA_DIR' '${PROBES:-0}' '$OUT_REL' '$MEMMAP' '$EMU_IMG' '$TP_ROOT' '$TP_LOCK' '$DATA_HELD' '$SCHEMAS_HOST' '$STAGE_REQ_HOST' '$STAGE_LOCK' '$VROOT'" > "$SHOT_FILE" 2>&1
 PS=("${PIPESTATUS[@]}")
 set -e
 TAR_RC=${PS[0]}
@@ -647,13 +661,13 @@ case "$SHOT_RC" in
 esac
 printf '%s\n' "$SHOT" | tr -d '\r' || true
 # Only this invocation's own results: the folder named by "== <folder>", never an older one.
-RUNOUT=$(printf '%s\n' "$SHOT" | tr -d '\r' | sed -n 's/^== \(\/opt\/vita3k\/out\/.*\)/\1/p' | tail -1)
+RUNOUT=$(printf '%s\n' "$SHOT" | tr -d '\r' | sed -n 's/^== \(\/.*\)/\1/p' | tail -1)
 DEST="$OUTDIR/no-results-$RUN_ID"
 RESULT_PY=$(cygpath -w "$HERE/vita_result.py" 2>/dev/null || echo "$HERE/vita_result.py")
 SAVE_FETCH_ERR=
 FETCH_ERR=
 GOT=
-if [[ "${RUNOUT:-}" =~ ^/opt/vita3k/out/[0-9]{8}-[0-9]{6}-i$N$ ]]; then
+if [[ "${RUNOUT:-}" == "$VROOT/out/"* ]] && [[ "${RUNOUT#"$VROOT/out/"}" =~ ^[0-9]{8}-[0-9]{6}-i$N$ ]]; then
   GOT=1
   DEST="$OUTDIR/$(basename "$RUNOUT")"
   mkdir -p "$DEST"
@@ -661,7 +675,7 @@ if [[ "${RUNOUT:-}" =~ ^/opt/vita3k/out/[0-9]{8}-[0-9]{6}-i$N$ ]]; then
   HAS_DATA=$(printf '%s\n' "$SHOT" | tr -d '\r' | sed -n 's/^== DATA //p' | tail -1)
   if [ "${HAS_LOG:-PRESENT}" = "PRESENT" ]; then
     RC=0
-    scp -q "green:$RUNOUT/vita3k.log" "$DEST/" || RC=$?
+    scp -q "$VHOST:$RUNOUT/vita3k.log" "$DEST/" || RC=$?
     if [ "$RC" -ne 0 ]; then
       FETCH_ERR="fetching vita3k.log failed (scp exit $RC)"
       echo "ERROR: $FETCH_ERR" >&2
@@ -670,7 +684,7 @@ if [[ "${RUNOUT:-}" =~ ^/opt/vita3k/out/[0-9]{8}-[0-9]{6}-i$N$ ]]; then
   while IFS= read -r sname; do
     [[ "$sname" =~ ^shot[0-9]+\.png$ ]] || continue
     RC=0
-    scp -q "green:$RUNOUT/$sname" "$DEST/" || RC=$?
+    scp -q "$VHOST:$RUNOUT/$sname" "$DEST/" || RC=$?
     if [ "$RC" -ne 0 ]; then
       FETCH_ERR="${FETCH_ERR:+$FETCH_ERR; }fetching $sname failed (scp exit $RC)"
       echo "ERROR: fetching $sname failed (scp exit $RC)" >&2
@@ -678,7 +692,7 @@ if [[ "${RUNOUT:-}" =~ ^/opt/vita3k/out/[0-9]{8}-[0-9]{6}-i$N$ ]]; then
   done < <(printf '%s\n' "$SHOT" | tr -d '\r' | sed -n 's/^== SHOT //p')
   if [ "${HAS_DATA:-PRESENT}" = "PRESENT" ]; then
     RC=0
-    scp -q -r "green:$RUNOUT/ux0-data/$OUT_REL/." "$DEST/" || RC=$?
+    scp -q -r "$VHOST:$RUNOUT/ux0-data/$OUT_REL/." "$DEST/" || RC=$?
     if [ "$RC" -ne 0 ]; then
       FETCH_ERR="${FETCH_ERR:+$FETCH_ERR; }fetching ux0:data/$OUT_REL failed (scp exit $RC)"
       echo "ERROR: fetching ux0:data/$OUT_REL failed (scp exit $RC)" >&2
@@ -695,19 +709,19 @@ if [[ "${RUNOUT:-}" =~ ^/opt/vita3k/out/[0-9]{8}-[0-9]{6}-i$N$ ]]; then
     if [ -n "$SAVE_PRODUCT" ]; then
       QRUNOUT="'${RUNOUT//\'/\'\\\'\'}'"
       SAVE_STATE_RC=0
-      SAVE_STATE=$(printf '%s' "$SAVE_PRODUCT" | ssh green "sh -c 'p=\$(cat); if [ -d \"\$1/ux0-data/radical/\$p\" ]; then echo PRESENT; else echo ABSENT; fi' _ $QRUNOUT") || SAVE_STATE_RC=$?
+      SAVE_STATE=$(printf '%s' "$SAVE_PRODUCT" | ssh "$VHOST" "sh -c 'p=\$(cat); if [ -d \"\$1/ux0-data/radical/\$p\" ]; then echo PRESENT; else echo ABSENT; fi' _ $QRUNOUT") || SAVE_STATE_RC=$?
       SAVE_STATE=${SAVE_STATE%$'\r'}
       if [ "$SAVE_STATE_RC" -ne 0 ] || { [ "$SAVE_STATE" != PRESENT ] && [ "$SAVE_STATE" != ABSENT ]; }; then
-        SAVE_FETCH_ERR="checking saves for '$SAVE_PRODUCT' on green failed (ssh exit $SAVE_STATE_RC)"
+        SAVE_FETCH_ERR="checking saves for '$SAVE_PRODUCT' on the Vita host failed (ssh exit $SAVE_STATE_RC)"
         echo "ERROR: $SAVE_FETCH_ERR" >&2
       elif [ "$SAVE_STATE" = PRESENT ]; then
         SAVES_TMP=$(mktemp -d "$DEST/.saves.tmp.XXXXXX")
         TAR_SAVE_RC=0
-        printf '%s' "$SAVE_PRODUCT" | ssh green "sh -c 'p=\$(cat); tar -C \"\$1/ux0-data/radical\" -cf - -- \"\$p\"' _ $QRUNOUT" | tar -C "$SAVES_TMP" -xf - || TAR_SAVE_RC=$?
+        printf '%s' "$SAVE_PRODUCT" | ssh "$VHOST" "sh -c 'p=\$(cat); tar -C \"\$1/ux0-data/radical\" -cf - -- \"\$p\"' _ $QRUNOUT" | tar -C "$SAVES_TMP" -xf - || TAR_SAVE_RC=$?
         if [ "$TAR_SAVE_RC" -ne 0 ]; then
           rm -rf -- "$SAVES_TMP"
           SAVES_TMP=
-          SAVE_FETCH_ERR="transferring saves for '$SAVE_PRODUCT' from green failed (exit $TAR_SAVE_RC)"
+          SAVE_FETCH_ERR="transferring saves for '$SAVE_PRODUCT' from the Vita host failed (exit $TAR_SAVE_RC)"
           echo "ERROR: $SAVE_FETCH_ERR" >&2
         else
           rm -rf -- "$DEST/saves"
@@ -736,7 +750,7 @@ if [ -n "$PROBES" ]; then
     exit "$TAR_RC"
   fi
   if [ -n "$FETCH_ERR" ]; then
-    echo "fetching run outputs from green failed: $FETCH_ERR" >&2
+    echo "fetching run outputs from the Vita host failed: $FETCH_ERR" >&2
     exit 1
   fi
   exit 0

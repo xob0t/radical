@@ -12,7 +12,7 @@ The user works on this PC while agents run.
 
 ## Where code goes
 
-- Radical is the generic engine. Each game's knowledge goes in that game's port repo: repair rules, gates, platform passes, library replacements, asset layouts, input scripts and packaging. T2D's port is `xob0t/t2d-radical`, checked out at `C:\Users\admin\.t3\projects\t2d-radical`.
+- Radical is the generic engine. Each game's knowledge goes in that game's port repo: repair rules, gates, platform passes, library replacements, asset layouts, input scripts and packaging. T2D's port is `xob0t/t2d-radical`; its tools find this checkout as `tools/port_locate.py` describes.
 - When a game needs something new from the engine, add a generic hook here and the game's side in its port. That makes two PRs, and each one names the other.
 - The build pipeline (`tools/recovered`, supporting both recovered-IL and direct-Mono packs) takes everything game-specific from the port's game pack (`docs/game-pack.md`).
 - Steam and other store APIs: Radical is store-agnostic; Steam and other store APIs are each port's work (its platform pass stubs them so games run without the store on every target).
@@ -23,7 +23,7 @@ The user works on this PC while agents run.
 - **Frozen subsystems (bug-fix only until multi-game 2D gameplay is solid):** `runtime/dn2cpp/dn2cpp_nrbf.cpp` (`BinaryFormatter`), `Radical.QuadBatch`, T2D's `LoadImage` texture-pack engine, `tools/web-builder/`, `runtime/core/trophy_vita.cpp`, and LiveArea tooling. Do not expand these or add new pipeline hardening layers without a concrete failure.
 - **Strict bar on `Radical.*` custom icalls:** Prefer standard Unity APIs. Any new `Radical.*` hook must justify why standard Unity APIs or a port-level replacement cannot solve it (ideally needed by 2+ games).
 - **Zero game-specific leaks in `radical`:** No game class names, paths, save allowlists, shader names, or hardcoded color-space assumptions inside `runtime/` or `hosts/`.
-- **Hardware `.139` testing discipline:** Never run exhaustive shader-compilation sweeps on real console `.139`; run bulk shader compilation on PC / Vita3K and reserve `.139` for real game frame-time, memory, and audio checks.
+- **Real-console testing discipline:** Never run exhaustive shader-compilation sweeps on a real console; run bulk shader compilation on PC / Vita3K and reserve the console for real game frame-time, memory, and audio checks.
 - **Single Vita AOT backend:** `dn2cpp` is the Vita's only AOT backend (`build.py --arch armv7` refuses `--backend il2cpp`). On PC, the `GameAssembly.dll` loader runs both a game's shipped Windows IL2CPP binary (the reference) and `dn2cpp`'s PC x64 builds.
 
 ## Content
@@ -41,13 +41,11 @@ The user works on this PC while agents run.
 
 ## Shared hardware
 
-Other sessions also use the PS Vitas and the Vita3K host `green`. Release every lock when you're done.
-- Radical uses the console at 192.168.1.139. Take its lock through Radical's own `python -I tools/vita-console/lock.py` ([docs/vita-console.md](docs/vita-console.md)). The lock file is vita-port-kit's shared `%LOCALAPPDATA%\vita-port-kit\vita-device.lock`, the one the other ports take: `VITA_DEVICE_LOCK` overrides the file and `VITA_PORT_KIT_HOME` the kit folder.
-- The console at 192.168.1.151 is the Mother Russia Bleeds port's. Use it only when .139's lock is held by someone else, and only under .151's own lock, `%USERPROFILE%\.t3\vita-device-151.lock` (the one that port takes): start `lock.py` with `VITA_DEVICE_LOCK` set to that file, which `device.wrapper_env("192.168.1.151")` does. Never drive .151 while holding only .139's lock: an agent that did that once quit that session's game and hung the console. Check free space on its `ux0:` before staging, since its card holds that port's data too.
-- Give every console helper an explicit host. Don't give it a default IP.
-- For `green`, see the `vita3k-debug` skill.
+The consoles and the Vita build/Vita3K host may be shared with other sessions. Which console addresses the tools may drive, the lock file each one is bound to, and the Vita host come from the local config, outside the repo ([docs/local-config.md](docs/local-config.md)). Notes that belong to one PC go in `AGENTS.local.md` (gitignored; `CLAUDE.md` includes it when it is there). Release every lock when you're done.
+- Take a console's lock through Radical's own `python -I tools/vita-console/lock.py`, started with `device.wrapper_env(host)` so it takes that console's own lock file ([docs/vita-console.md](docs/vita-console.md)). Never drive one console while holding another's lock.
+- Give every console helper an explicit host. Don't give it a default address, and don't write addresses, host names or local paths into tracked files.
 
-While a `vpk` stage is building on `green`, leave Radical's sources alone. An edit makes the build fail with "radical_sources changed".
+While a `vpk` stage is building on the Vita host, leave Radical's sources alone. An edit makes the build fail with "radical_sources changed".
 
 ## Build and run
 
