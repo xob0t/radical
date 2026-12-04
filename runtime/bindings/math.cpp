@@ -1,11 +1,13 @@
 // Icalls of UnityEngine's math types and UnityEngine.Random: the parts Unity 6 keeps native.
 // The math itself is in core/unity_math.h (unit tested); this file binds it.
 //
-// T2D's BitmapData.unityDraw builds every rotated sprite's matrix from Quaternion.AngleAxis around
-// Vector3.forward; a stub's zero quaternion made each of those sprites a zero-scale matrix, so
-// rotated sprites (aimed guns, projectiles, debris) were never seen. Stubbed Random.Range made every
-// random choice of a game's AI the same (0 or min), and stubbed Quaternion.Inverse / LookRotation
-// gave Cinemachine's cameras zero rotations.
+// Stubs here break games quietly: a zero quaternion from AngleAxis turns a sprite drawn through a
+// rotation matrix into a zero-scale one that is never seen, a stubbed Random.Range makes every random
+// choice the same (0 or min), and stubbed Quaternion.Inverse / LookRotation give Cinemachine's cameras
+// zero rotations.
+//
+// Unity 6000.3 renamed most of these to Internal_*; 6000.0 games still call the older names, so both
+// are bound to the same functions.
 #include <chrono>
 #include <cmath>
 
@@ -71,6 +73,47 @@ RADICAL_ICALL("UnityEngine.Quaternion::Internal_LookRotation_Injected(UnityEngin
     *ret = um::look_rotation(*forward, *up);
 }
 
+// Unity 6000.0's names of the Quaternion icalls 6000.3 calls Internal_*.
+RADICAL_ICALL("UnityEngine.Quaternion::LookRotation_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              void, quaternion_look_rotation_6000_0, (const Vector3* forward, const Vector3* up, Quaternion* ret)) {
+    *ret = um::look_rotation(*forward, *up);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Inverse_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&)", void,
+              quaternion_inverse_6000_0, (const Quaternion* q, Quaternion* ret)) {
+    *ret = um::inverse(*q);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::FromToRotation_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              void, quaternion_from_to_rotation_6000_0, (const Vector3* from, const Vector3* to, Quaternion* ret)) {
+    *ret = um::from_to(*from, *to);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Slerp_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&,System.Single,UnityEngine.Quaternion&)",
+              void, quaternion_slerp_6000_0, (const Quaternion* a, const Quaternion* b, float t, Quaternion* ret)) {
+    *ret = um::slerp_unclamped(*a, *b, um::clamp01(t));
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::SlerpUnclamped_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&,System.Single,UnityEngine.Quaternion&)",
+              void, quaternion_slerp_unclamped_6000_0, (const Quaternion* a, const Quaternion* b, float t, Quaternion* ret)) {
+    *ret = um::slerp_unclamped(*a, *b, t);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Lerp_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&,System.Single,UnityEngine.Quaternion&)",
+              void, quaternion_lerp_6000_0, (const Quaternion* a, const Quaternion* b, float t, Quaternion* ret)) {
+    *ret = um::lerp_unclamped(*a, *b, um::clamp01(t));
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::LerpUnclamped_Injected(UnityEngine.Quaternion&,UnityEngine.Quaternion&,System.Single,UnityEngine.Quaternion&)",
+              void, quaternion_lerp_unclamped_6000_0, (const Quaternion* a, const Quaternion* b, float t, Quaternion* ret)) {
+    *ret = um::lerp_unclamped(*a, *b, t);
+}
+
+RADICAL_ICALL("UnityEngine.Quaternion::Internal_ToAxisAngleRad_Injected(UnityEngine.Quaternion&,UnityEngine.Vector3&,System.Single&)",
+              void, quaternion_to_axis_angle_rad_6000_0, (const Quaternion* q, Vector3* axis, float* angle)) {
+    um::to_axis_angle(*q, axis, angle);
+}
+
 RADICAL_ICALL("UnityEngine.Quaternion::Internal_FromToRotation_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
               void, quaternion_from_to_rotation, (const Vector3* from, const Vector3* to, Quaternion* ret)) {
     *ret = um::from_to(*from, *to);
@@ -119,17 +162,64 @@ RADICAL_ICALL("UnityEngine.Vector3::Internal_RotateTowards_Injected(UnityEngine.
     *ret = um::rotate_towards(*current, *target, max_radians, max_magnitude);
 }
 
+// Unity 6000.0's names.
+RADICAL_ICALL("UnityEngine.Vector3::Slerp_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&)",
+              void, vector3_slerp_6000_0, (const Vector3* a, const Vector3* b, float t, Vector3* ret)) {
+    *ret = um::slerp(*a, *b, um::clamp01(t));
+}
+
+RADICAL_ICALL("UnityEngine.Vector3::SlerpUnclamped_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&)",
+              void, vector3_slerp_unclamped_6000_0, (const Vector3* a, const Vector3* b, float t, Vector3* ret)) {
+    *ret = um::slerp(*a, *b, t);
+}
+
+RADICAL_ICALL("UnityEngine.Vector3::RotateTowards_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,System.Single,UnityEngine.Vector3&)",
+              void, vector3_rotate_towards_6000_0,
+              (const Vector3* current, const Vector3* target, float max_radians, float max_magnitude, Vector3* ret)) {
+    *ret = um::rotate_towards(*current, *target, max_radians, max_magnitude);
+}
+
 // --- Matrix4x4 ------------------------------------------------------------------------------------
 
+// A singular matrix inverts to the zero matrix, as in Unity (Matrix4::inverse gives the identity).
 RADICAL_ICALL("UnityEngine.Matrix4x4::Internal_Inverse_Injected(UnityEngine.Matrix4x4&,UnityEngine.Matrix4x4&)", void,
               matrix_inverse, (const Matrix4* m, Matrix4* ret)) {
-    *ret = m->inverse();
+    Matrix4 o;
+    um::matrix_inverse(m->m, o.m);
+    *ret = o;
 }
 
 RADICAL_ICALL("UnityEngine.Matrix4x4::Internal_Inverse3DAffine(UnityEngine.Matrix4x4&,UnityEngine.Matrix4x4&)", bool,
               matrix_inverse_3d_affine, (const Matrix4* m, Matrix4* ret)) {
-    *ret = m->inverse();
-    return true;
+    Matrix4 o;
+    bool ok = um::matrix_inverse_3d_affine(m->m, o.m);
+    *ret = o;
+    return ok;
+}
+
+// Unity 6000.0's names.
+RADICAL_ICALL("UnityEngine.Matrix4x4::Inverse_Injected(UnityEngine.Matrix4x4&,UnityEngine.Matrix4x4&)", void,
+              matrix_inverse_6000_0, (const Matrix4* m, Matrix4* ret)) {
+    Matrix4 o;
+    um::matrix_inverse(m->m, o.m);
+    *ret = o;
+}
+
+RADICAL_ICALL("UnityEngine.Matrix4x4::Inverse3DAffine_Injected(UnityEngine.Matrix4x4&,UnityEngine.Matrix4x4&)", bool,
+              matrix_inverse_3d_affine_6000_0, (const Matrix4* m, Matrix4* ret)) {
+    Matrix4 o;
+    bool ok = um::matrix_inverse_3d_affine(m->m, o.m);
+    *ret = o;
+    return ok;
+}
+
+// Matrix4x4::TRS_Injected (6000.0) is bound in bindings/graphics.cpp.
+RADICAL_ICALL("UnityEngine.Matrix4x4::Transpose_Injected(UnityEngine.Matrix4x4&,UnityEngine.Matrix4x4&)", void,
+              matrix_transpose_6000_0, (const Matrix4* m, Matrix4* ret)) {
+    Matrix4 o;
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) o.at(r, c) = m->at(c, r);
+    *ret = o;
 }
 
 RADICAL_ICALL("UnityEngine.Matrix4x4::Internal_Transpose_Injected(UnityEngine.Matrix4x4&,UnityEngine.Matrix4x4&)", void,
@@ -256,13 +346,6 @@ Vector3 on_unit_sphere() {
     float r = std::sqrt(std::fmax(0.0f, 1 - z * z));
     return {r * std::cos(a), r * std::sin(a), z};
 }
-Quaternion uniform_rotation() {
-    // Shoemake's uniform random rotation.
-    float u1 = um::random_value(rng()), u2 = um::random_value(rng()), u3 = um::random_value(rng());
-    float a = std::sqrt(1 - u1), b = std::sqrt(u1);
-    return {a * std::sin(2 * um::kPi * u2), a * std::cos(2 * um::kPi * u2), b * std::sin(2 * um::kPi * u3),
-            b * std::cos(2 * um::kPi * u3)};
-}
 }  // namespace
 
 RADICAL_ICALL("UnityEngine.Random::get_onUnitSphere_Injected(UnityEngine.Vector3&)", void, random_on_unit_sphere,
@@ -276,10 +359,10 @@ RADICAL_ICALL("UnityEngine.Random::get_insideUnitSphere_Injected(UnityEngine.Vec
 }
 
 RADICAL_ICALL("UnityEngine.Random::get_rotation_Injected(UnityEngine.Quaternion&)", void, random_rotation, (Quaternion * ret)) {
-    *ret = uniform_rotation();
+    *ret = um::random_rotation(rng());
 }
 
 RADICAL_ICALL("UnityEngine.Random::get_rotationUniform_Injected(UnityEngine.Quaternion&)", void, random_rotation_uniform,
               (Quaternion * ret)) {
-    *ret = uniform_rotation();
+    *ret = um::random_rotation_uniform(rng());
 }

@@ -60,16 +60,19 @@ inline Vector3 to_euler_rad(const Quaternion& qin) {
     Quaternion q = qnormalize(qin);
     // Rows of the rotation matrix that the decomposition needs.
     float m12 = 2 * (q.y * q.z - q.w * q.x);  // -sin(x)
+    float m10 = 2 * (q.x * q.y + q.w * q.z);  // cos(x) sin(z)
+    float m11 = 1 - 2 * (q.x * q.x + q.z * q.z);  // cos(x) cos(z)
     float sx = -m12;
     if (sx > 1) sx = 1;
     if (sx < -1) sx = -1;
-    float x = std::asin(sx);
     float y, z;
-    if (std::fabs(sx) < 0.9999f) {
+    // cos(x) from the row it scales, not from asin's input: near x = 90 degrees that keeps y and z exact
+    // until cos(x) itself is lost in rounding.
+    float cx = std::sqrt(m10 * m10 + m11 * m11);
+    float x = std::atan2(sx, cx);
+    if (cx > 1e-6f) {
         float m02 = 2 * (q.x * q.z + q.w * q.y);
         float m22 = 1 - 2 * (q.x * q.x + q.y * q.y);
-        float m10 = 2 * (q.x * q.y + q.w * q.z);
-        float m11 = 1 - 2 * (q.x * q.x + q.z * q.z);
         y = std::atan2(m02, m22);
         z = std::atan2(m10, m11);
     } else {
@@ -111,7 +114,7 @@ inline Quaternion from_to(const Vector3& from, const Vector3& to) {
     if (lf < 1e-6f || lt < 1e-6f) return {0, 0, 0, 1};
     Vector3 f = scale(from, 1 / lf), t = scale(to, 1 / lt);
     float d = dot(f, t);
-    if (d >= 1 - 1e-6f) return {0, 0, 0, 1};
+    // (cross, 1 + d) halves the angle exactly however small it is; only opposite vectors need an axis.
     if (d <= -1 + 1e-6f) {
         // Opposite: half a turn around any axis perpendicular to `from`.
         Vector3 axis = cross({1, 0, 0}, f);
@@ -173,7 +176,12 @@ inline Vector3 slerp(const Vector3& a, const Vector3& b, float t) {
     float len = la + (lb - la) * t;
     Vector3 na = scale(a, 1 / la), nb = scale(b, 1 / lb);
     float d = dot(na, nb);
-    if (d > 1 - 1e-6f) return scale(na, len);
+    if (d > 1 - 1e-6f) {
+        // Nearly parallel: the directions lerped (the arc is a straight line at this scale), ending at b's.
+        Vector3 n = add(na, scale(sub(nb, na), t));
+        float ln = length(n);
+        return scale(ln > 1e-6f ? scale(n, 1 / ln) : na, len);
+    }
     Vector3 axis;
     if (d < -1 + 1e-6f) {
         axis = cross({1, 0, 0}, na);
@@ -186,7 +194,8 @@ inline Vector3 slerp(const Vector3& a, const Vector3& b, float t) {
 }
 
 // Vector3.RotateTowards: turn `current` toward `target` by at most maxRadians, and change its
-// length by at most maxMagnitude.
+// length by at most maxMagnitude. A negative maxRadians turns away from the target, and stops at
+// the opposite direction.
 inline Vector3 rotate_towards(const Vector3& current, const Vector3& target, float max_radians, float max_magnitude) {
     float lc = length(current), lt = length(target);
     if (lc > 1e-6f && lt > 1e-6f) {
@@ -194,13 +203,15 @@ inline Vector3 rotate_towards(const Vector3& current, const Vector3& target, flo
         float d = dot(nc, nt);
         float angle = std::acos(d < -1 ? -1 : (d > 1 ? 1 : d));
         float len = lc + std::fmax(-max_magnitude, std::fmin(max_magnitude, lt - lc));
-        if (angle <= max_radians) return scale(nt, len);
+        if (max_radians >= 0 && angle <= max_radians) return scale(nt, len);
+        // Away from the target: at most as far as its opposite.
+        float turn = max_radians >= 0 ? max_radians : std::fmax(max_radians, angle - kPi);
         Vector3 axis = cross(nc, nt);
         if (length(axis) < 1e-6f) {
             axis = cross({1, 0, 0}, nc);
             if (length(axis) < 1e-6f) axis = cross({0, 1, 0}, nc);
         }
-        return scale(rotate(axis_angle(axis, max_radians), nc), len);
+        return scale(rotate(axis_angle(axis, turn), nc), len);
     }
     // A zero vector: move toward the target by magnitude only.
     Vector3 diff = sub(target, current);
@@ -237,11 +248,25 @@ struct RandomState {
 };
 RandomState random_seeded(int32_t seed);
 uint32_t random_next(RandomState& st);
+// How Unity turns one Xorshift word into floats (matched against values captured from Unity):
+// t = (word & 0x7fffff) / 8388607; Random.value is t, Random.Range(min, max) is t * min + (1 - t) * max.
+float random_word_to_value(uint32_t word);
+float random_word_to_range(uint32_t word, float min, float max);
 // A float in [0, 1], both ends included (Random.value).
 float random_value(RandomState& st);
 // Random.Range(float, float): in [min, max], both ends included, either order.
 float random_range(RandomState& st, float min, float max);
+// Random.rotation: four draws in [-1, 1], normalized (the identity when they nearly cancel). Not uniform;
+// Random.rotationUniform is.
+Quaternion random_rotation(RandomState& st);
+Quaternion random_rotation_uniform(RandomState& st);
 // Random.Range(int, int): in [min, max) (or (max, min] when min > max); min when they are equal.
 int32_t random_range_int(RandomState& st, int32_t min, int32_t max);
+
+// Matrix4x4.inverse of a column-major 4x4: a singular matrix gives the zero matrix, as in Unity.
+void matrix_inverse(const float in[16], float out[16]);
+// Matrix4x4.Inverse3DAffine: the inverse of an affine matrix (the bottom row 0 0 0 1). False for a
+// singular 3x3 part, and then `out` is a copy of `in`.
+bool matrix_inverse_3d_affine(const float in[16], float out[16]);
 
 }  // namespace radical::unity_math

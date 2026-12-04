@@ -150,9 +150,80 @@ void random() {
     expect(um::random_range_int(st, 7, 7) == 7, "Range(7, 7) = 7");
 }
 
+// Values captured from Unity's own UnityEngine.Random (seed 1234; published capture of Unity's
+// Xorshift128: gist.github.com/macklinb/a00be6b616cbf20fa95e4227575fe50b).
+void random_matches_unity() {
+    um::RandomState st = um::random_seeded(1234);
+    expect(um::random_range_int(st, 0, 2147483647) == 1315917191, "seed 1234: Range(0, int.MaxValue) = 1315917191");
+    expect(um::random_range_int(st, 0, 2147483647) == 1348720129, "seed 1234: second Range(0, int.MaxValue) = 1348720129");
+    st = um::random_seeded(1234);
+    uint32_t words[30];
+    for (uint32_t& w : words) w = um::random_next(st);
+    expect(words[20] == 3593715923u && words[25] == 3760331560u && words[28] == 745993129u,
+           "seed 1234: the captured words at draws 21, 26 and 29");
+    expect(near(um::random_word_to_value(3593715923u), 0.4043221f, 1e-6f), "value for word 3593715923 = 0.4043221");
+    expect(near(um::random_word_to_range(745993129u, 0, 100), 7.068896f, 1e-5f), "Range(0, 100) for word 745993129 = 7.068896");
+    expect(near(um::random_word_to_range(3760331560u, 0, 100), 73.35463f, 1e-4f), "Range(0, 100) for word 3760331560 = 73.35463");
+
+    um::RandomState r1 = um::random_seeded(7), r2 = um::random_seeded(7);
+    Quaternion q = um::random_rotation(r1);
+    for (int i = 0; i < 4; i++) um::random_next(r2);
+    expect(um::random_next(r1) == um::random_next(r2), "Random.rotation takes four draws");
+    expect(near(um::qdot(q, q), 1.0f), "Random.rotation is a unit quaternion");
+}
+
+void matrices() {
+    float singular[16] = {1, 2, 3, 0, 2, 4, 6, 0, 0, 0, 1, 0, 0, 0, 0, 1};  // two parallel columns
+    float out[16];
+    um::matrix_inverse(singular, out);
+    bool zero = true;
+    for (float f : out) zero = zero && f == 0;
+    expect(zero, "Matrix4x4.inverse of a singular matrix is the zero matrix");
+    expect(!um::matrix_inverse_3d_affine(singular, out), "Inverse3DAffine of a singular matrix is false");
+    bool copied = true;
+    for (int i = 0; i < 16; i++) copied = copied && out[i] == singular[i];
+    expect(copied, "Inverse3DAffine of a singular matrix copies the input");
+
+    // An affine matrix: scale 2 on x, then translate (1, 2, 3); column-major.
+    float m[16] = {2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1};
+    float inv[16], inv4[16];
+    expect(um::matrix_inverse_3d_affine(m, inv), "Inverse3DAffine of an invertible affine matrix is true");
+    um::matrix_inverse(m, inv4);
+    bool same = true;
+    for (int i = 0; i < 16; i++) same = same && near(inv[i], inv4[i]);
+    expect(same, "Inverse3DAffine agrees with the full inverse");
+}
+
+void edge_cases() {
+    // Close to gimbal lock, but not in it: the angles come back.
+    Quaternion q = um::from_euler_rad({89.2f * D, 40 * D, 90 * D});
+    Vector3 e = um::to_euler_rad(q);
+    Vector3 deg{e.x / D, e.y / D, e.z / D};
+    expect(near(deg, {89.2f, 40, 90}, 0.01f), "Euler(89.2, 40, 90) round trips, got " + str(deg));
+
+    // FromToRotation keeps a 0.05 degree turn.
+    Vector3 b = rotate(um::axis_angle({0, 0, 1}, 0.05f * D), {1, 0, 0});
+    Quaternion ft = um::from_to({1, 0, 0}, b);
+    float angle = 2 * std::asin(std::sqrt(ft.x * ft.x + ft.y * ft.y + ft.z * ft.z)) / D;  // acos(w) loses it in float
+    expect(near(angle, 0.05f, 0.005f), "FromToRotation of 0.05 degrees is not the identity");
+
+    // Vector3.Slerp at t = 1 ends at b, even for nearly parallel inputs.
+    Vector3 nb = rotate(um::axis_angle({0, 1, 0}, 0.02f * D), {0, 0, 2});
+    expect(near(um::slerp({0, 0, 1}, nb, 1), nb, 1e-5f), "Slerp(a, b, 1) = b for nearly parallel a, b");
+
+    // RotateTowards with a negative angle turns away from the target, and stops at its opposite.
+    Vector3 away = um::rotate_towards({1, 0, 0}, {0, 1, 0}, -30 * D, 0);
+    expect(near(away, {std::cos(30 * D), -std::sin(30 * D), 0}), "RotateTowards(-30 degrees) turns away: " + str(away));
+    Vector3 far = um::rotate_towards({1, 0, 0}, {0, 1, 0}, -1000 * D, 0);
+    expect(near(far, {0, -1, 0}), "RotateTowards with a large negative angle stops at the opposite: " + str(far));
+}
+
 }  // namespace
 
 int main() {
+    random_matches_unity();
+    matrices();
+    edge_cases();
     euler_round_trips();
     inverse_and_look();
     interpolation();
