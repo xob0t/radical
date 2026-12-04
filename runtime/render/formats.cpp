@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "render/crunch.h"
+
 namespace radical::render::fmt {
 
 int32_t from_render_texture_format(int32_t rtf, bool srgb) {
@@ -274,9 +276,13 @@ size_t src_mip_size(int32_t tf, int w, int h) {
 bool decode(int32_t tf, int width, int height, int mips, const uint8_t* data, size_t size, gfx::Format& out_format,
             std::vector<uint8_t>& out) {
     out.clear();
+    if (tf == 28 || tf == 29) {  // DXT1Crunched, DXT5Crunched
+        return crunch::decode(data, size, mips, out_format, out);
+    }
     gfx::Format f;
     bool expand = false;  // converted to RGBA8 pixel by pixel
     switch (tf) {
+        case tex::Alpha8: f = gfx::Format::A8; break;
         case tex::RGBA32: f = gfx::Format::RGBA8; break;
         case tex::BGRA32: f = gfx::Format::BGRA8; break;
         case tex::R8: f = gfx::Format::R8; break;
@@ -292,7 +298,7 @@ bool decode(int32_t tf, int width, int height, int mips, const uint8_t* data, si
         case tex::BC4: f = gfx::Format::BC4; break;
         case tex::BC5: f = gfx::Format::BC5; break;
         case tex::BC7: f = gfx::Format::BC7; break;
-        case tex::ARGB32: case tex::RGB24: case tex::Alpha8: case tex::RGB565: case tex::ARGB4444: case tex::RGBA4444:
+        case tex::ARGB32: case tex::RGB24: case tex::RGB565: case tex::ARGB4444: case tex::RGBA4444:
         case tex::R16:
             f = gfx::Format::RGBA8;
             expand = true;

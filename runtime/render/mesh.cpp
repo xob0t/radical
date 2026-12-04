@@ -398,11 +398,17 @@ uint64_t g_mesh_revisions = 0;
 
 uint64_t Mesh::next_revision() { return ++g_mesh_revisions; }
 
-void Mesh::on_retire() { texture_pack::forget_mesh(this); }
+void Mesh::on_retire() {
+    texture_pack::forget_mesh(this);
+    forget_mesh(this);
+}
 
 Mesh::~Mesh() {
     begin_destroy();
-    if (!retired_) texture_pack::forget_mesh(this);
+    if (!retired_) {
+        texture_pack::forget_mesh(this);
+        forget_mesh(this);
+    }
     MeshBlob* all[kChannels];
     gather(all);
     for (MeshBlob* b : all) unref(b);
@@ -493,6 +499,7 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
         if (ch == 0) {
             if (!recalc) freeze_submesh_bounds();
             vertex_count_ = count;
+            if (submesh_count_ == 0) set_submesh_count(1);
         } else if (count != vertex_count_) {
             static int logged = 0;
             if (logged++ < 8)
@@ -548,6 +555,7 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
             }
             vertex_count_ = count;
         }
+        if (submesh_count_ == 0) set_submesh_count(1);
     } else if (count != vertex_count_) {
         static int logged = 0;
         if (logged++ < 8)
@@ -695,7 +703,7 @@ void Mesh::recalculate_bounds() {
         hi = {std::max(hi.x, c.x + e.x), std::max(hi.y, c.y + e.y), std::max(hi.z, c.z + e.z)};
     }
     if (!any) {
-        center = extents = {0, 0, 0};
+        bounds_of(pos, vertex_count_, nullptr, 0, center, extents);
         return;
     }
     center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};

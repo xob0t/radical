@@ -1,0 +1,1155 @@
+#include "render/sprite.h"
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstring>
+
+#include "assets/assets.h"
+#include "assets/settings.h"
+#include "core/log.h"
+#include "player/player.h"
+#include "render/material.h"
+#include "render/renderer.h"
+#include "render/ui.h"
+
+namespace radical::render {
+
+namespace {
+
+int32_t prop_main_tex() { static int32_t id = property_id("_MainTex"); return id; }
+int32_t prop_alpha_tex() { static int32_t id = property_id("_AlphaTex"); return id; }
+int32_t prop_enable_ext_alpha() { static int32_t id = property_id("_EnableExternalAlpha"); return id; }
+int32_t prop_renderer_color() { static int32_t id = property_id("_RendererColor"); return id; }
+int32_t prop_flip() { static int32_t id = property_id("_Flip"); return id; }
+
+float half_to_float(uint16_t h) {
+    uint32_t sign = uint32_t(h >> 15) << 31, exp = (h >> 10) & 31, man = h & 1023, bits;
+    if (exp == 0) {
+        if (!man) bits = sign;
+        else {
+            exp = 113;
+            while (!(man & 1024)) { man <<= 1; exp--; }
+            bits = sign | (exp << 23) | ((man & 1023) << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (man << 13);
+    } else {
+        bits = sign | ((exp + 112) << 23) | (man << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+size_t vertex_format_bytes(uint8_t fmt) {
+    switch (fmt) {
+        case 0: return 4;  // Float32
+        case 1: return 2;  // Float16
+        case 2: case 3: case 6: case 7: return 1;
+        case 4: case 5: case 8: case 9: return 2;
+        case 10: case 11: return 4;
+        default: return 4;
+    }
+}
+
+float read_vcomp(uint8_t fmt, const uint8_t* p) {
+    switch (fmt) {
+        case 0: { float v; std::memcpy(&v, p, 4); return v; }
+        case 1: { uint16_t v; std::memcpy(&v, p, 2); return half_to_float(v); }
+        case 2: return float(p[0]) / 255.0f;
+        case 3: return std::max(float(int8_t(p[0])) / 127.0f, -1.0f);
+        case 4: { uint16_t v; std::memcpy(&v, p, 2); return float(v) / 65535.0f; }
+        case 5: { int16_t v; std::memcpy(&v, p, 2); return std::max(float(v) / 32767.0f, -1.0f); }
+        default: return 0.0f;
+    }
+}
+
+namespace ser = serialize;
+
+int64_t val_i64(const ser::Value* v, int64_t def = 0) {
+    if (!v) return def;
+    if (v->kind == ser::Value::Kind::Int) return v->i;
+    if (v->kind == ser::Value::Kind::UInt) return int64_t(v->u);
+    if (v->kind == ser::Value::Kind::Bool) return v->b ? 1 : 0;
+    if (v->kind == ser::Value::Kind::Float) return int64_t(v->f);
+    return def;
+}
+
+uint64_t val_u64(const ser::Value* v, uint64_t def = 0) {
+    if (!v) return def;
+    if (v->kind == ser::Value::Kind::UInt) return v->u;
+    if (v->kind == ser::Value::Kind::Int) return uint64_t(v->i);
+    if (v->kind == ser::Value::Kind::Bool) return v->b ? 1u : 0u;
+    return def;
+}
+
+float val_f32(const ser::Value* v, float def = 0.0f) {
+    if (!v) return def;
+    if (v->kind == ser::Value::Kind::Float) return float(v->f);
+    if (v->kind == ser::Value::Kind::Int) return float(v->i);
+    if (v->kind == ser::Value::Kind::UInt) return float(v->u);
+    return def;
+}
+
+bool val_bool(const ser::Value* v, bool def = false) {
+    if (!v) return def;
+    if (v->kind == ser::Value::Kind::Bool) return v->b;
+    if (v->kind == ser::Value::Kind::Int) return v->i != 0;
+    if (v->kind == ser::Value::Kind::UInt) return v->u != 0;
+    return def;
+}
+
+std::string val_str(const ser::Value* v) {
+    return (v && v->kind == ser::Value::Kind::String) ? v->s : std::string();
+}
+
+ser::unity::PPtr val_pptr(const ser::Value* v, const ser::TypeTree& tree) {
+    ser::unity::PPtr p;
+    if (!v) return p;
+    p.file_id = int32_t(val_i64(v->field(tree, "m_FileID"), 0));
+    p.path_id = val_i64(v->field(tree, "m_PathID"), 0);
+    return p;
+}
+
+Rect val_rect(const ser::Value* v, const ser::TypeTree& tree) {
+    Rect r{0, 0, 0, 0};
+    if (!v) return r;
+    r.x = val_f32(v->field(tree, "x"));
+    r.y = val_f32(v->field(tree, "y"));
+    r.width = val_f32(v->field(tree, "width"));
+    r.height = val_f32(v->field(tree, "height"));
+    return r;
+}
+
+Vector2 val_vec2(const ser::Value* v, const ser::TypeTree& tree, Vector2 def = {0, 0}) {
+    if (!v) return def;
+    return {val_f32(v->field(tree, "x"), def.x), val_f32(v->field(tree, "y"), def.y)};
+}
+
+Vector4 val_vec4(const ser::Value* v, const ser::TypeTree& tree, Vector4 def = {0, 0, 0, 0}) {
+    if (!v) return def;
+    return {val_f32(v->field(tree, "x"), def.x), val_f32(v->field(tree, "y"), def.y),
+            val_f32(v->field(tree, "z"), def.z), val_f32(v->field(tree, "w"), def.w)};
+}
+
+Color val_color(const ser::Value* v, const ser::TypeTree& tree, Color def = {1, 1, 1, 1}) {
+    if (!v) return def;
+    return {val_f32(v->field(tree, "r"), def.r), val_f32(v->field(tree, "g"), def.g),
+            val_f32(v->field(tree, "b"), def.b), val_f32(v->field(tree, "a"), def.a)};
+}
+
+// Loads common Renderer fields from a walked serialized object.
+void load_renderer_fields(Renderer* r, ser::ObjectHandle h, const ser::Value& v, const ser::TypeTree& tree) {
+    r->enabled = val_bool(v.field(tree, "m_Enabled"), true);
+    r->shadow_casting_mode = int32_t(val_i64(v.field(tree, "m_CastShadows"), 1));
+    r->receive_shadows = val_bool(v.field(tree, "m_ReceiveShadows"), true);
+    r->rendering_layer_mask = uint32_t(val_u64(v.field(tree, "m_RenderingLayerMask"), 1));
+    r->renderer_priority = int32_t(val_i64(v.field(tree, "m_RendererPriority"), 0));
+    r->sorting_layer_id = int32_t(val_i64(v.field(tree, "m_SortingLayerID"), 0));
+    r->sorting_order = int32_t(val_i64(v.field(tree, "m_SortingOrder"), 0));
+    r->mask_interaction = int32_t(val_i64(v.field(tree, "m_MaskInteraction"), 0));
+
+    if (const ser::Value* mats = v.field(tree, "m_Materials")) {
+        if (mats->kind == ser::Value::Kind::Array) {
+            r->shared_materials.reserve(mats->items.size());
+            for (const ser::Value& item : mats->items) {
+                ser::unity::PPtr mp = val_pptr(&item, tree);
+                r->shared_materials.push_back(dynamic_cast<Material*>(assets::load(h.file, mp)));
+            }
+        }
+    }
+    ser::unity::PPtr gop = val_pptr(v.field(tree, "m_GameObject"), tree);
+    r->game_object = dynamic_cast<GameObject*>(assets::load(h.file, gop));
+}
+
+}  // namespace
+
+// --- Sprite ---------------------------------------------------------------------------------
+
+void Sprite::on_retire() { forget_sprite_in_renderers(this); }
+
+Sprite::~Sprite() {
+    begin_destroy();
+    if (!retired_) forget_sprite_in_renderers(this);
+}
+
+Vector4 Sprite::outer_uvs() const {
+    float tw = (texture && !texture->is_destroyed() && texture->width > 0) ? float(texture->width) : 0.0f;
+    float th = (texture && !texture->is_destroyed() && texture->height > 0) ? float(texture->height) : 0.0f;
+    if (tw <= 0.0f || th <= 0.0f) return {0, 0, 1, 1};
+    const Rect& r = (texture_rect.width > 0.0f && texture_rect.height > 0.0f) ? texture_rect : rect;
+    return {r.x / tw, r.y / th, (r.x + r.width) / tw, (r.y + r.height) / th};
+}
+
+Vector4 Sprite::padding() const {
+    if (texture_rect.width <= 0.0f || texture_rect.height <= 0.0f) return {0, 0, 0, 0};
+    float left = std::max(0.0f, texture_rect_offset.x);
+    float bottom = std::max(0.0f, texture_rect_offset.y);
+    float right = std::max(0.0f, rect.width - texture_rect_offset.x - texture_rect.width);
+    float top = std::max(0.0f, rect.height - texture_rect_offset.y - texture_rect.height);
+    return {left, bottom, right, top};
+}
+
+Vector4 Sprite::inner_uvs() const {
+    float tw = (texture && !texture->is_destroyed() && texture->width > 0) ? float(texture->width) : 0.0f;
+    float th = (texture && !texture->is_destroyed() && texture->height > 0) ? float(texture->height) : 0.0f;
+    if (tw <= 0.0f || th <= 0.0f) return {0, 0, 1, 1};
+    const Rect& r = (texture_rect.width > 0.0f && texture_rect.height > 0.0f) ? texture_rect : rect;
+    Vector4 pad = padding();
+    float bl = std::max(0.0f, border.x - pad.x);
+    float bb = std::max(0.0f, border.y - pad.y);
+    float br = std::max(0.0f, border.z - pad.z);
+    float bt = std::max(0.0f, border.w - pad.w);
+    return {(r.x + bl) / tw, (r.y + bb) / th, (r.x + r.width - br) / tw, (r.y + r.height - bt) / th};
+}
+
+void Sprite::build_fallback_quad() {
+    positions.clear();
+    uvs.clear();
+    indices.clear();
+    float ppu = pixels_per_unit > 0.0f ? pixels_per_unit : 100.0f;
+    float w = rect.width / ppu;
+    float h = rect.height / ppu;
+    if (w <= 0.0f || h <= 0.0f) {
+        bounds_center = bounds_extents = {0, 0, 0};
+        return;
+    }
+    float x0 = -pivot_norm.x * w;
+    float y0 = -pivot_norm.y * h;
+    float x1 = x0 + w;
+    float y1 = y0 + h;
+    Vector4 uv = outer_uvs();
+    positions = {
+        {x0, y0, 0},
+        {x0, y1, 0},
+        {x1, y1, 0},
+        {x1, y0, 0},
+    };
+    uvs = {
+        {uv.x, uv.y},
+        {uv.x, uv.w},
+        {uv.z, uv.w},
+        {uv.z, uv.y},
+    };
+    indices = {0, 1, 2, 0, 2, 3};
+    recompute_bounds();
+}
+
+void Sprite::recompute_bounds() {
+    if (positions.empty()) {
+        float ppu = pixels_per_unit > 0.0f ? pixels_per_unit : 100.0f;
+        float w = rect.width / ppu, h = rect.height / ppu;
+        bounds_center = {(0.5f - pivot_norm.x) * w, (0.5f - pivot_norm.y) * h, 0.0f};
+        bounds_extents = {w * 0.5f, h * 0.5f, 0.1f};
+        return;
+    }
+    Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const Vector3& p : positions) {
+        lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
+        hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
+    }
+    bounds_center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    bounds_extents = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, std::max((hi.z - lo.z) * 0.5f, 0.1f)};
+}
+
+// --- Renderer -------------------------------------------------------------------------------
+
+void Renderer::on_retire() {
+    shared_materials.clear();
+    instanced_materials.clear();
+    property_block.clear();
+}
+
+Renderer::~Renderer() { begin_destroy(); }
+
+Material* Renderer::active_material(size_t index) const {
+    if (index < instanced_materials.size() && instanced_materials[index] && !instanced_materials[index]->is_destroyed())
+        return instanced_materials[index];
+    if (index < shared_materials.size() && shared_materials[index] && !shared_materials[index]->is_destroyed())
+        return shared_materials[index];
+    return nullptr;
+}
+
+Material* Renderer::shared_material(size_t index) const {
+    if (index < shared_materials.size() && shared_materials[index] && !shared_materials[index]->is_destroyed())
+        return shared_materials[index];
+    return nullptr;
+}
+
+Material* Renderer::get_or_clone_material(size_t index) {
+    if (index < instanced_materials.size() && instanced_materials[index] && !instanced_materials[index]->is_destroyed())
+        return instanced_materials[index];
+    Material* src = shared_material(index);
+    if (!src) return nullptr;
+    auto* clone = new Material();
+    clone->name = src->name + " (Instance)";
+    clone->managed_class = render_classes().material;
+    clone->shader = src->shader;
+    clone->props = src->props;
+    clone->keywords = src->keywords;
+    clone->render_queue = src->render_queue;
+    if (instanced_materials.size() <= index) instanced_materials.resize(index + 1, nullptr);
+    instanced_materials[index] = clone;
+    return clone;
+}
+
+void Renderer::set_shared_material(size_t index, Material* m) {
+    if (shared_materials.size() <= index) shared_materials.resize(index + 1, nullptr);
+    shared_materials[index] = m;
+    if (index < instanced_materials.size()) instanced_materials[index] = nullptr;
+}
+
+void Renderer::set_material(size_t index, Material* m) {
+    if (instanced_materials.size() <= index) instanced_materials.resize(index + 1, nullptr);
+    instanced_materials[index] = m;
+    if (shared_materials.size() <= index) shared_materials.resize(index + 1, nullptr);
+    if (!shared_materials[index]) shared_materials[index] = m;
+}
+
+void Renderer::set_shared_materials(const std::vector<Material*>& mats) {
+    shared_materials = mats;
+    instanced_materials.clear();
+}
+
+void Renderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
+    if (has_custom_bounds) {
+        center = custom_bounds_center;
+        extents = custom_bounds_extents;
+        return;
+    }
+    center = extents = {0, 0, 0};
+}
+
+void Renderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
+    Vector3 lc, le;
+    compute_local_bounds(lc, le);
+    Transform* t = game_object ? game_object->transform() : nullptr;
+    if (!t) {
+        center = lc;
+        extents = le;
+        return;
+    }
+    Matrix4 m = transform_local_to_world(t);
+    Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (int sx = -1; sx <= 1; sx += 2) {
+        for (int sy = -1; sy <= 1; sy += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                Vector3 wp = m.point({lc.x + sx * le.x, lc.y + sy * le.y, lc.z + sz * le.z});
+                lo.x = std::min(lo.x, wp.x); lo.y = std::min(lo.y, wp.y); lo.z = std::min(lo.z, wp.z);
+                hi.x = std::max(hi.x, wp.x); hi.y = std::max(hi.y, wp.y); hi.z = std::max(hi.z, wp.z);
+            }
+        }
+    }
+    center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    extents = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
+}
+
+// --- SpriteRenderer / MeshFilter / MeshRenderer / SpriteMask --------------------------------
+
+void SpriteRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
+    if (has_custom_bounds) {
+        center = custom_bounds_center;
+        extents = custom_bounds_extents;
+        return;
+    }
+    if (!sprite || sprite->is_destroyed()) {
+        center = extents = {0, 0, 0};
+        return;
+    }
+    if (draw_mode != 0) {
+        float w = std::max(0.0f, size.x);
+        float h = std::max(0.0f, size.y);
+        center = {(0.5f - sprite->pivot_norm.x) * w, (0.5f - sprite->pivot_norm.y) * h, 0.0f};
+        extents = {w * 0.5f, h * 0.5f, 0.1f};
+    } else {
+        center = sprite->bounds_center;
+        extents = sprite->bounds_extents;
+    }
+    if (flip_x) center.x = -center.x;
+    if (flip_y) center.y = -center.y;
+}
+
+void MeshFilter::on_retire() {
+    shared_mesh = nullptr;
+    instanced_mesh = nullptr;
+}
+
+MeshFilter::~MeshFilter() { begin_destroy(); }
+
+Mesh* MeshFilter::active_mesh() const {
+    if (instanced_mesh && !instanced_mesh->is_destroyed()) return instanced_mesh;
+    if (shared_mesh && !shared_mesh->is_destroyed()) return shared_mesh;
+    return nullptr;
+}
+
+void MeshRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
+    if (has_custom_bounds) {
+        center = custom_bounds_center;
+        extents = custom_bounds_extents;
+        return;
+    }
+    if (game_object) {
+        for (Component* c : game_object->components) {
+            if (c && !c->is_destroyed() && c->class_id == ClassID::MeshFilter) {
+                if (Mesh* m = static_cast<MeshFilter*>(c)->active_mesh()) {
+                    center = m->center;
+                    extents = m->extents;
+                    return;
+                }
+            }
+        }
+    }
+    center = extents = {0, 0, 0};
+}
+
+void SpriteMask::compute_local_bounds(Vector3& center, Vector3& extents) const {
+    if (sprite && !sprite->is_destroyed()) {
+        center = sprite->bounds_center;
+        extents = sprite->bounds_extents;
+    } else {
+        center = extents = {0, 0, 0};
+    }
+}
+
+// --- default sprite material ----------------------------------------------------------------
+
+Material* default_sprite_material() {
+    static Material* mat = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        Shader* s = find_shader("Sprites/Default");
+        if (!s) RWARN("sprite", "Sprites/Default shader not found");
+        mat = new Material();
+        mat->name = "Sprites-Default";
+        mat->managed_class = render_classes().material;
+        mat->shader = s;
+        mat->hide_flags = 61;
+        mat->apply_shader_defaults();
+    }
+    return mat;
+}
+
+// --- SpriteRenderer drawing -----------------------------------------------------------------
+
+namespace {
+
+void build_sliced_mesh(const Sprite* sp, const Vector2& target_size, std::vector<Vector3>& pos,
+                       std::vector<Vector2>& uv, std::vector<uint16_t>& idx) {
+    pos.clear();
+    uv.clear();
+    idx.clear();
+    float w = std::max(0.0f, target_size.x);
+    float h = std::max(0.0f, target_size.y);
+    if (w <= 0.0f || h <= 0.0f) return;
+
+    float ppu = sp->pixels_per_unit > 0.0f ? sp->pixels_per_unit : 100.0f;
+    float x0 = -sp->pivot_norm.x * w;
+    float y0 = -sp->pivot_norm.y * h;
+    float x3 = x0 + w;
+    float y3 = y0 + h;
+
+    Vector4 outer = sp->outer_uvs();
+    Vector4 inner = sp->inner_uvs();
+
+    float bl = sp->border.x / ppu;
+    float bb = sp->border.y / ppu;
+    float br = sp->border.z / ppu;
+    float bt = sp->border.w / ppu;
+
+    if (bl <= 0.0f && bb <= 0.0f && br <= 0.0f && bt <= 0.0f) {
+        pos = {{x0, y0, 0}, {x0, y3, 0}, {x3, y3, 0}, {x3, y0, 0}};
+        uv = {{outer.x, outer.y}, {outer.x, outer.w}, {outer.z, outer.w}, {outer.z, outer.y}};
+        idx = {0, 1, 2, 0, 2, 3};
+        return;
+    }
+
+    float horiz = bl + br;
+    if (horiz > w && horiz > 0.0f) {
+        float s = w / horiz;
+        bl *= s;
+        br *= s;
+    }
+    float vert = bb + bt;
+    if (vert > h && vert > 0.0f) {
+        float s = h / vert;
+        bb *= s;
+        bt *= s;
+    }
+
+    float xs[4] = {x0, x0 + bl, x3 - br, x3};
+    float ys[4] = {y0, y0 + bb, y3 - bt, y3};
+    float us[4] = {outer.x, inner.x, inner.z, outer.z};
+    float vs[4] = {outer.y, inner.y, inner.w, outer.w};
+
+    pos.reserve(16);
+    uv.reserve(16);
+    for (int iy = 0; iy < 4; iy++) {
+        for (int ix = 0; ix < 4; ix++) {
+            pos.push_back({xs[ix], ys[iy], 0.0f});
+            uv.push_back({us[ix], vs[iy]});
+        }
+    }
+    idx.reserve(54);
+    for (int iy = 0; iy < 3; iy++) {
+        for (int ix = 0; ix < 3; ix++) {
+            if (xs[ix + 1] <= xs[ix] || ys[iy + 1] <= ys[iy]) continue;
+            uint16_t v00 = uint16_t(iy * 4 + ix);
+            uint16_t v10 = uint16_t(v00 + 1);
+            uint16_t v01 = uint16_t(v00 + 4);
+            uint16_t v11 = uint16_t(v01 + 1);
+            idx.push_back(v00); idx.push_back(v01); idx.push_back(v11);
+            idx.push_back(v00); idx.push_back(v11); idx.push_back(v10);
+        }
+    }
+}
+
+void draw_sprite_renderer(const SpriteRenderer* sr) {
+    if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return;
+    if (!sr->sprite || sr->sprite->is_destroyed() || !sr->game_object) return;
+    Transform* t = sr->game_object->transform();
+    if (!t) return;
+
+    Material* mat = sr->active_material(0);
+    if (!mat) mat = default_sprite_material();
+    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return;
+
+    const Sprite* sp = sr->sprite;
+    static std::vector<Vector3> scratch_pos;
+    static std::vector<Vector2> scratch_uv;
+    static std::vector<uint16_t> scratch_idx;
+    static std::vector<Color> scratch_col;
+
+    const Vector3* src_pos = nullptr;
+    const Vector2* src_uv = nullptr;
+    const uint16_t* src_idx = nullptr;
+    size_t vcount = 0;
+    size_t icount = 0;
+
+    if (sr->draw_mode != 0) {
+        build_sliced_mesh(sp, sr->size, scratch_pos, scratch_uv, scratch_idx);
+        src_pos = scratch_pos.data();
+        src_uv = scratch_uv.data();
+        src_idx = scratch_idx.data();
+        vcount = scratch_pos.size();
+        icount = scratch_idx.size();
+    } else {
+        if (sp->positions.empty() || sp->indices.empty()) return;
+        src_pos = sp->positions.data();
+        src_uv = sp->uvs.data();
+        src_idx = sp->indices.data();
+        vcount = sp->positions.size();
+        icount = sp->indices.size();
+    }
+    if (vcount == 0 || icount == 0) return;
+
+    // Apply flipX / flipY on CPU so both Sprites/Default and custom shaders honor flip consistently.
+    const bool fx = sr->flip_x;
+    const bool fy = sr->flip_y;
+    if (fx || fy) {
+        if (src_pos != scratch_pos.data()) scratch_pos.assign(src_pos, src_pos + vcount);
+        for (Vector3& p : scratch_pos) {
+            if (fx) p.x = -p.x;
+            if (fy) p.y = -p.y;
+        }
+        src_pos = scratch_pos.data();
+        if (fx != fy) {
+            if (src_idx != scratch_idx.data()) scratch_idx.assign(src_idx, src_idx + icount);
+            for (size_t i = 0; i + 2 < icount; i += 3) std::swap(scratch_idx[i + 1], scratch_idx[i + 2]);
+            src_idx = scratch_idx.data();
+        }
+    }
+
+    scratch_col.assign(vcount, sr->color);
+
+    PropertySheet overrides;
+    if (sr->has_property_block) overrides = sr->property_block;
+    if (!overrides.find(prop_main_tex())) {
+        Texture* tex = (sp->texture && !sp->texture->is_destroyed()) ? static_cast<Texture*>(sp->texture)
+                                                                     : static_cast<Texture*>(white_texture());
+        overrides.set_texture(prop_main_tex(), tex);
+    }
+    if (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) {
+        if (!overrides.find(prop_alpha_tex())) overrides.set_texture(prop_alpha_tex(), sp->alpha_texture);
+        if (!overrides.find(prop_enable_ext_alpha())) overrides.set_float(prop_enable_ext_alpha(), 1.0f);
+    } else {
+        if (!overrides.find(prop_enable_ext_alpha())) overrides.set_float(prop_enable_ext_alpha(), 0.0f);
+    }
+    for (const Sprite::SecondaryTexture& st : sp->secondary_textures) {
+        if (st.name.empty() || !st.texture || st.texture->is_destroyed()) continue;
+        int32_t pid = property_id(st.name);
+        if (!overrides.find(pid)) overrides.set_texture(pid, st.texture);
+    }
+    if (!overrides.find(prop_renderer_color())) {
+        const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        overrides.set_vector(prop_renderer_color(), one);
+    }
+    if (!overrides.find(prop_flip())) {
+        const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        overrides.set_vector(prop_flip(), one);
+    }
+
+    TransientStream streams[3];
+    streams[0].attrib = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
+    streams[0].data = src_pos;
+    streams[0].stride = sizeof(Vector3);
+    streams[0].vertex_count = uint32_t(vcount);
+
+    streams[1].attrib = {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 1, 0};
+    streams[1].data = src_uv;
+    streams[1].stride = sizeof(Vector2);
+    streams[1].vertex_count = uint32_t(vcount);
+
+    streams[2].attrib = {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 2, 0};
+    streams[2].data = scratch_col.data();
+    streams[2].stride = sizeof(Color);
+    streams[2].vertex_count = uint32_t(vcount);
+
+    TransientDraw draw;
+    draw.material = mat;
+    draw.override_props = &overrides;
+    draw.world = transform_local_to_world(t);
+    draw.streams = streams;
+    draw.stream_count = 3;
+    draw.indices = src_idx;
+    draw.index_count = uint32_t(icount);
+    draw.index32 = false;
+    draw.topology = gfx::Topology::Triangles;
+    draw.camera_pass_only = true;
+    submit_transient_draw(draw);
+}
+
+void draw_mesh_renderer(const MeshRenderer* mr) {
+    if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
+    Transform* t = mr->game_object->transform();
+    if (!t) return;
+    Mesh* mesh = nullptr;
+    for (Component* c : mr->game_object->components) {
+        if (c && !c->is_destroyed() && c->class_id == ClassID::MeshFilter) {
+            mesh = static_cast<MeshFilter*>(c)->active_mesh();
+            break;
+        }
+    }
+    if (!mesh || mesh->submesh_count() <= 0) return;
+    Matrix4 world = transform_local_to_world(t);
+    const PropertySheet* mpb = mr->has_property_block ? &mr->property_block : nullptr;
+    for (int s = 0; s < mesh->submesh_count(); s++) {
+        Material* mat = mr->active_material(size_t(s));
+        if (!mat && !mr->shared_materials.empty()) mat = mr->active_material(0);
+        if (!mat) continue;
+        submit_mesh_draw(mesh, s, world, mat, mpb);
+    }
+}
+
+}  // namespace
+
+void render_camera_scene_components(Camera* cam) {
+    if (!cam || cam->is_destroyed()) return;
+    const auto& sprites = objects_of_class_raw(ClassID::SpriteRenderer);
+    const auto& meshes = objects_of_class_raw(ClassID::MeshRenderer);
+    const auto& canvases_all = objects_of_class_raw(ClassID::Canvas);
+    // O(1) early-out when a game uses none of these (keeps T2D completely unaffected).
+    if (sprites.empty() && meshes.empty() && canvases_all.empty()) return;
+
+    struct Drawable {
+        enum Kind : uint8_t { SpriteR, MeshR, CanvasC } kind;
+        Object* obj = nullptr;
+        bool transparent = true;
+        int32_t sorting_layer_order = 0;
+        int32_t sorting_order = 0;
+        int32_t queue = 3000;
+        float dist = 0.0f;
+        int32_t tie = 0;
+    };
+
+    Vector3 cam_pos{0, 0, 0}, fwd{0, 0, 1};
+    if (Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr) {
+        cam_pos = ct->position();
+        fwd = rotate(ct->rotation(), Vector3{0, 0, 1});
+    }
+    auto distance_of = [&](const Vector3& wp) -> float {
+        Vector3 d{wp.x - cam_pos.x, wp.y - cam_pos.y, wp.z - cam_pos.z};
+        return cam->orthographic ? (d.x * fwd.x + d.y * fwd.y + d.z * fwd.z)
+                                 : std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    };
+
+    std::vector<Drawable> list;
+    const uint32_t mask = cam->culling_mask;
+
+    for (Object* o : sprites) {
+        auto* sr = static_cast<SpriteRenderer*>(o);
+        if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) continue;
+        if (!sr->sprite || sr->sprite->is_destroyed() || !sr->game_object || sr->game_object->is_destroyed()) continue;
+        if (!player::active_in_hierarchy(sr->game_object)) continue;
+        if (!((mask >> (sr->game_object->layer & 31)) & 1u)) continue;
+        Material* mat = sr->active_material(0);
+        if (!mat) mat = default_sprite_material();
+        int q = mat ? mat->queue() : 3000;
+        Vector3 wp{0, 0, 0};
+        if (sr->sprite_sort_point == 0) {
+            Vector3 e;
+            sr->compute_world_bounds(wp, e);
+        } else if (Transform* t = sr->game_object->transform()) {
+            wp = t->position();
+        }
+        Drawable d;
+        d.kind = Drawable::SpriteR;
+        d.obj = sr;
+        d.transparent = q > 2500;
+        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(sr->sorting_layer_id));
+        d.sorting_order = sr->sorting_order;
+        d.queue = q;
+        d.dist = distance_of(wp);
+        d.tie = sr->instance_id;
+        list.push_back(d);
+    }
+
+    for (Object* o : meshes) {
+        auto* mr = static_cast<MeshRenderer*>(o);
+        if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off) continue;
+        if (!mr->game_object || mr->game_object->is_destroyed()) continue;
+        if (!player::active_in_hierarchy(mr->game_object)) continue;
+        if (!((mask >> (mr->game_object->layer & 31)) & 1u)) continue;
+        Material* mat = mr->active_material(0);
+        int q = mat ? mat->queue() : 2000;
+        Vector3 wp{0, 0, 0}, e;
+        mr->compute_world_bounds(wp, e);
+        Drawable d;
+        d.kind = Drawable::MeshR;
+        d.obj = mr;
+        d.transparent = q > 2500;
+        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(mr->sorting_layer_id));
+        d.sorting_order = mr->sorting_order;
+        d.queue = q;
+        d.dist = distance_of(wp);
+        d.tie = mr->instance_id;
+        list.push_back(d);
+    }
+
+    std::vector<Canvas*> cam_canvases = canvases_for_camera(cam);
+    for (Canvas* c : cam_canvases) {
+        Vector3 wp{0, 0, 0};
+        if (c->game_object && c->game_object->transform()) wp = c->game_object->transform()->position();
+        Drawable d;
+        d.kind = Drawable::CanvasC;
+        d.obj = c;
+        d.transparent = true;
+        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(c->effective_sorting_layer_id()));
+        d.sorting_order = c->effective_sorting_order();
+        d.queue = 3000;
+        d.dist = distance_of(wp);
+        d.tie = c->instance_id;
+        list.push_back(d);
+    }
+
+    if (list.empty()) return;
+
+    std::stable_sort(list.begin(), list.end(), [](const Drawable& a, const Drawable& b) {
+        if (a.transparent != b.transparent) return !a.transparent;
+        if (!a.transparent) {
+            if (a.queue != b.queue) return a.queue < b.queue;
+            if (a.dist != b.dist) return a.dist < b.dist;
+            return a.tie < b.tie;
+        }
+        if (a.sorting_layer_order != b.sorting_layer_order) return a.sorting_layer_order < b.sorting_layer_order;
+        if (a.sorting_order != b.sorting_order) return a.sorting_order < b.sorting_order;
+        if (a.queue != b.queue) return a.queue < b.queue;
+        if (a.dist != b.dist) return a.dist > b.dist;
+        return a.tie < b.tie;
+    });
+
+    for (const Drawable& d : list) {
+        switch (d.kind) {
+            case Drawable::SpriteR: draw_sprite_renderer(static_cast<SpriteRenderer*>(d.obj)); break;
+            case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj)); break;
+            case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
+        }
+    }
+}
+
+// --- reference cleanup ----------------------------------------------------------------------
+
+void forget_texture_in_sprites(const Texture* t) {
+    if (!t) return;
+    for (Object* o : objects_of_class_raw(ClassID::Sprite)) {
+        auto* sp = static_cast<Sprite*>(o);
+        if (sp->texture == t) sp->texture = nullptr;
+        if (sp->alpha_texture == t) sp->alpha_texture = nullptr;
+        for (auto& st : sp->secondary_textures)
+            if (st.texture == t) st.texture = nullptr;
+    }
+    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask}) {
+        for (Object* o : objects_of_class_raw(cid)) {
+            static_cast<Renderer*>(o)->property_block.forget_texture(t);
+        }
+    }
+}
+
+void forget_material_in_sprites(const Material* m) {
+    if (!m) return;
+    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask}) {
+        for (Object* o : objects_of_class_raw(cid)) {
+            auto* r = static_cast<Renderer*>(o);
+            for (Material*& slot : r->shared_materials)
+                if (slot == m) slot = nullptr;
+            for (Material*& slot : r->instanced_materials)
+                if (slot == m) slot = nullptr;
+        }
+    }
+}
+
+void forget_mesh_in_sprites(const Mesh* m) {
+    if (!m) return;
+    for (Object* o : objects_of_class_raw(ClassID::MeshFilter)) {
+        auto* mf = static_cast<MeshFilter*>(o);
+        if (mf->shared_mesh == m) mf->shared_mesh = nullptr;
+        if (mf->instanced_mesh == m) mf->instanced_mesh = nullptr;
+    }
+}
+
+void forget_sprite_in_renderers(const Sprite* s) {
+    if (!s) return;
+    for (Object* o : objects_of_class_raw(ClassID::SpriteRenderer)) {
+        auto* sr = static_cast<SpriteRenderer*>(o);
+        if (sr->sprite == s) sr->sprite = nullptr;
+    }
+    for (Object* o : objects_of_class_raw(ClassID::SpriteMask)) {
+        auto* sm = static_cast<SpriteMask*>(o);
+        if (sm->sprite == s) sm->sprite = nullptr;
+    }
+}
+
+// --- serialized factories & component makers ------------------------------------------------
+
+namespace {
+
+Object* load_sprite(ser::ObjectHandle h) {
+    ser::Value v;
+    if (!assets::db().walk(h, v).ok) return nullptr;
+    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
+    if (!tree) return nullptr;
+
+    auto* sp = new Sprite();
+    sp->managed_class = render_classes().sprite;
+    assets::adopt(h, sp);
+
+    sp->name = val_str(v.field(*tree, "m_Name"));
+    sp->rect = val_rect(v.field(*tree, "m_Rect"), *tree);
+    sp->offset = val_vec2(v.field(*tree, "m_Offset"), *tree);
+    sp->border = val_vec4(v.field(*tree, "m_Border"), *tree);
+    sp->pixels_per_unit = val_f32(v.field(*tree, "m_PixelsToUnits"), 100.0f);
+    sp->pivot_norm = val_vec2(v.field(*tree, "m_Pivot"), *tree, {0.5f, 0.5f});
+    sp->extrude = uint32_t(val_u64(v.field(*tree, "m_Extrude"), 0));
+    sp->is_polygon = val_bool(v.field(*tree, "m_IsPolygon"), false);
+
+    if (const ser::Value* rd = v.field(*tree, "m_RD")) {
+        sp->texture = dynamic_cast<Texture2D*>(assets::load(h.file, val_pptr(rd->field(*tree, "texture"), *tree)));
+        sp->alpha_texture = dynamic_cast<Texture2D*>(assets::load(h.file, val_pptr(rd->field(*tree, "alphaTexture"), *tree)));
+        if (const ser::Value* secs = rd->field(*tree, "secondaryTextures")) {
+            if (secs->kind == ser::Value::Kind::Array) {
+                for (const ser::Value& item : secs->items) {
+                    Sprite::SecondaryTexture st;
+                    st.name = val_str(item.field(*tree, "name"));
+                    st.texture = dynamic_cast<Texture2D*>(assets::load(h.file, val_pptr(item.field(*tree, "texture"), *tree)));
+                    if (!st.name.empty() && st.texture) sp->secondary_textures.push_back(std::move(st));
+                }
+            }
+        }
+        sp->texture_rect = val_rect(rd->field(*tree, "textureRect"), *tree);
+        sp->texture_rect_offset = val_vec2(rd->field(*tree, "textureRectOffset"), *tree);
+        sp->settings_raw = uint32_t(val_u64(rd->field(*tree, "settingsRaw"), 0));
+        sp->uv_transform = val_vec4(rd->field(*tree, "uvTransform"), *tree);
+        sp->downscale_multiplier = val_f32(rd->field(*tree, "downscaleMultiplier"), 1.0f);
+
+        // Decode tight sprite geometry from m_RD.m_VertexData + m_RD.m_IndexBuffer.
+        const ser::Value* vd = rd->field(*tree, "m_VertexData");
+        const ser::Value* ib = rd->field(*tree, "m_IndexBuffer");
+        uint32_t vcount = vd ? uint32_t(val_u64(vd->field(*tree, "m_VertexCount"), 0)) : 0;
+        if (vd && ib && vcount > 0 && ib->kind == ser::Value::Kind::Bytes && ib->s.size() >= 6) {
+            struct ChInfo {
+                uint8_t stream = 0, offset = 0, format = 0, dim = 0;
+            } chs[16];
+            int nch = 0;
+            if (const ser::Value* carr = vd->field(*tree, "m_Channels")) {
+                if (carr->kind == ser::Value::Kind::Array) {
+                    nch = int(std::min<size_t>(carr->items.size(), 16));
+                    for (int i = 0; i < nch; i++) {
+                        const ser::Value& ci = carr->items[size_t(i)];
+                        chs[i].stream = uint8_t(val_u64(ci.field(*tree, "stream"), 0));
+                        chs[i].offset = uint8_t(val_u64(ci.field(*tree, "offset"), 0));
+                        chs[i].format = uint8_t(val_u64(ci.field(*tree, "format"), 0));
+                        chs[i].dim = uint8_t(val_u64(ci.field(*tree, "dimension"), 0) & 0x0Fu);
+                    }
+                }
+            }
+            const ser::Value* vdata = vd->field(*tree, "m_DataSize");
+            if (vdata && vdata->kind == ser::Value::Kind::Bytes && !vdata->s.empty() && nch > 0 && chs[0].dim >= 2) {
+                uint32_t stream_stride[4] = {0, 0, 0, 0};
+                for (int i = 0; i < nch; i++) {
+                    if (chs[i].dim == 0 || chs[i].stream >= 4) continue;
+                    uint32_t end = uint32_t(chs[i].offset) + uint32_t(vertex_format_bytes(chs[i].format)) * chs[i].dim;
+                    if (end > stream_stride[chs[i].stream]) stream_stride[chs[i].stream] = end;
+                }
+                size_t stream_off[4] = {0, 0, 0, 0};
+                size_t cur = 0;
+                for (int s = 0; s < 4; s++) {
+                    stream_off[s] = cur;
+                    if (stream_stride[s] > 0) {
+                        cur += size_t(vcount) * stream_stride[s];
+                        cur = (cur + 15) & ~size_t(15);  // Unity 16-byte stream alignment
+                    }
+                }
+                const uint8_t* bytes = reinterpret_cast<const uint8_t*>(vdata->s.data());
+                const size_t total = vdata->s.size();
+                const ChInfo& cpos = chs[0];
+                const bool has_uv_ch = (nch > 4 && chs[4].dim >= 2 && chs[4].stream < 4 &&
+                                        stream_off[chs[4].stream] + size_t(vcount) * stream_stride[chs[4].stream] <= total);
+                if (cpos.stream < 4 && stream_off[cpos.stream] + size_t(vcount) * stream_stride[cpos.stream] <= total) {
+                    sp->positions.resize(vcount);
+                    sp->uvs.resize(vcount);
+                    const size_t p_cs = vertex_format_bytes(cpos.format);
+                    const size_t uv_cs = has_uv_ch ? vertex_format_bytes(chs[4].format) : 0;
+                    const float tw = (sp->texture && sp->texture->width > 0) ? float(sp->texture->width) : 1.0f;
+                    const float th = (sp->texture && sp->texture->height > 0) ? float(sp->texture->height) : 1.0f;
+                    bool uv_stream_populated = false;
+                    if (has_uv_ch) {
+                        for (uint32_t i = 0; i < vcount; i++) {
+                            const uint8_t* up = bytes + stream_off[chs[4].stream] + size_t(i) * stream_stride[chs[4].stream] + chs[4].offset;
+                            float u = read_vcomp(chs[4].format, up);
+                            float v_coord = read_vcomp(chs[4].format, up + uv_cs);
+                            if (u != 0.0f || v_coord != 0.0f) {
+                                uv_stream_populated = true;
+                                break;
+                            }
+                        }
+                    }
+                    const bool has_uv_transform = (sp->uv_transform.x != 0.0f || sp->uv_transform.z != 0.0f);
+                    const uint32_t pack_rot = (sp->settings_raw >> 2) & 0xFu;
+                    for (uint32_t i = 0; i < vcount; i++) {
+                        const uint8_t* pp = bytes + stream_off[cpos.stream] + size_t(i) * stream_stride[cpos.stream] + cpos.offset;
+                        float px = read_vcomp(cpos.format, pp);
+                        float py = read_vcomp(cpos.format, pp + p_cs);
+                        float pz = cpos.dim >= 3 ? read_vcomp(cpos.format, pp + p_cs * 2) : 0.0f;
+                        sp->positions[i] = {px, py, pz};
+                        if (uv_stream_populated) {
+                            const uint8_t* up = bytes + stream_off[chs[4].stream] + size_t(i) * stream_stride[chs[4].stream] + chs[4].offset;
+                            sp->uvs[i] = {read_vcomp(chs[4].format, up), read_vcomp(chs[4].format, up + uv_cs)};
+                        } else if (has_uv_transform) {
+                            float ux = px, uy = py;
+                            if (pack_rot == 1) ux = -px;
+                            else if (pack_rot == 2) uy = -py;
+                            else if (pack_rot == 3) { ux = -px; uy = -py; }
+                            else if (pack_rot == 4) { ux = py; uy = -px; }
+                            sp->uvs[i] = {(ux * sp->uv_transform.x + sp->uv_transform.y) / tw,
+                                          (uy * sp->uv_transform.z + sp->uv_transform.w) / th};
+                        } else {
+                            sp->uvs[i] = {0.0f, 0.0f};
+                        }
+                    }
+                    // Read 16-bit indices (use submesh 0 if present).
+                    size_t first_byte = 0;
+                    size_t idx_count = ib->s.size() / 2;
+                    if (const ser::Value* subs = rd->field(*tree, "m_SubMeshes")) {
+                        if (subs->kind == ser::Value::Kind::Array && !subs->items.empty()) {
+                            first_byte = size_t(val_u64(subs->items[0].field(*tree, "firstByte"), 0));
+                            size_t sc = size_t(val_u64(subs->items[0].field(*tree, "indexCount"), idx_count));
+                            if (first_byte + sc * 2 <= ib->s.size()) idx_count = sc;
+                        }
+                    }
+                    sp->indices.resize(idx_count);
+                    if (idx_count > 0) std::memcpy(sp->indices.data(), ib->s.data() + first_byte, idx_count * 2);
+                }
+            }
+        }
+    }
+
+    if (sp->positions.empty() || sp->indices.empty()) sp->build_fallback_quad();
+    else sp->recompute_bounds();
+    return sp;
+}
+
+Object* load_sprite_renderer(ser::ObjectHandle h) {
+    ser::Value v;
+    if (!assets::db().walk(h, v).ok) return nullptr;
+    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
+    if (!tree) return nullptr;
+
+    auto* sr = new SpriteRenderer();
+    sr->managed_class = render_classes().sprite_renderer;
+    assets::adopt(h, sr);
+
+    load_renderer_fields(sr, h, v, *tree);
+    sr->sprite = dynamic_cast<Sprite*>(assets::load(h.file, val_pptr(v.field(*tree, "m_Sprite"), *tree)));
+    sr->color = val_color(v.field(*tree, "m_Color"), *tree);
+    sr->flip_x = val_bool(v.field(*tree, "m_FlipX"), false);
+    sr->flip_y = val_bool(v.field(*tree, "m_FlipY"), false);
+    sr->draw_mode = int32_t(val_i64(v.field(*tree, "m_DrawMode"), 0));
+    sr->size = val_vec2(v.field(*tree, "m_Size"), *tree, {1, 1});
+    sr->adaptive_mode_threshold = val_f32(v.field(*tree, "m_AdaptiveModeThreshold"), 0.5f);
+    sr->tile_mode = int32_t(val_i64(v.field(*tree, "m_SpriteTileMode"), 0));
+    sr->sprite_sort_point = int32_t(val_i64(v.field(*tree, "m_SpriteSortPoint"), 0));
+    return sr;
+}
+
+Object* load_mesh_filter(ser::ObjectHandle h) {
+    ser::Value v;
+    if (!assets::db().walk(h, v).ok) return nullptr;
+    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
+    if (!tree) return nullptr;
+
+    auto* mf = new MeshFilter();
+    mf->managed_class = render_classes().mesh_filter;
+    assets::adopt(h, mf);
+
+    mf->shared_mesh = dynamic_cast<Mesh*>(assets::load(h.file, val_pptr(v.field(*tree, "m_Mesh"), *tree)));
+    mf->game_object = dynamic_cast<GameObject*>(assets::load(h.file, val_pptr(v.field(*tree, "m_GameObject"), *tree)));
+    return mf;
+}
+
+Object* load_mesh_renderer(ser::ObjectHandle h) {
+    ser::Value v;
+    if (!assets::db().walk(h, v).ok) return nullptr;
+    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
+    if (!tree) return nullptr;
+
+    auto* mr = new MeshRenderer();
+    mr->managed_class = render_classes().mesh_renderer;
+    assets::adopt(h, mr);
+
+    load_renderer_fields(mr, h, v, *tree);
+    return mr;
+}
+
+Object* load_sprite_mask(ser::ObjectHandle h) {
+    ser::Value v;
+    if (!assets::db().walk(h, v).ok) return nullptr;
+    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
+    if (!tree) return nullptr;
+
+    auto* sm = new SpriteMask();
+    sm->managed_class = render_classes().sprite_mask;
+    assets::adopt(h, sm);
+
+    load_renderer_fields(sm, h, v, *tree);
+    sm->sprite = dynamic_cast<Sprite*>(assets::load(h.file, val_pptr(v.field(*tree, "m_Sprite"), *tree)));
+    sm->alpha_cutoff = val_f32(v.field(*tree, "m_MaskAlphaCutoff"), 0.2f);
+    sm->front_sorting_layer_id = int32_t(val_i64(v.field(*tree, "m_FrontSortingLayerID"), 0));
+    sm->front_sorting_order = int32_t(val_i64(v.field(*tree, "m_FrontSortingOrder"), 0));
+    sm->back_sorting_layer_id = int32_t(val_i64(v.field(*tree, "m_BackSortingLayerID"), 0));
+    sm->back_sorting_order = int32_t(val_i64(v.field(*tree, "m_BackSortingOrder"), 0));
+    sm->is_custom_range_active = val_bool(v.field(*tree, "m_IsCustomRangeActive"), false);
+    sm->sprite_sort_point = int32_t(val_i64(v.field(*tree, "m_SpriteSortPoint"), 0));
+    sm->mask_source = int32_t(val_i64(v.field(*tree, "m_MaskSource"), 0));
+    return sm;
+}
+
+void copy_renderer_fields(const Renderer* src, Renderer* dst) {
+    dst->enabled = src->enabled;
+    dst->shared_materials = src->shared_materials;
+    dst->has_property_block = src->has_property_block;
+    dst->property_block = src->property_block;
+    dst->sorting_layer_id = src->sorting_layer_id;
+    dst->sorting_order = src->sorting_order;
+    dst->renderer_priority = src->renderer_priority;
+    dst->rendering_layer_mask = src->rendering_layer_mask;
+    dst->mask_interaction = src->mask_interaction;
+    dst->force_rendering_off = src->force_rendering_off;
+    dst->shadow_casting_mode = src->shadow_casting_mode;
+    dst->receive_shadows = src->receive_shadows;
+    dst->has_custom_bounds = src->has_custom_bounds;
+    dst->custom_bounds_center = src->custom_bounds_center;
+    dst->custom_bounds_extents = src->custom_bounds_extents;
+}
+
+Component* make_sprite_renderer() {
+    auto* sr = new SpriteRenderer();
+    sr->managed_class = render_classes().sprite_renderer;
+    if (Material* def = default_sprite_material()) sr->shared_materials.push_back(def);
+    return sr;
+}
+
+Component* clone_sprite_renderer(const Component* src_c) {
+    auto* src = static_cast<const SpriteRenderer*>(src_c);
+    auto* dst = new SpriteRenderer();
+    dst->managed_class = render_classes().sprite_renderer;
+    copy_renderer_fields(src, dst);
+    dst->sprite = src->sprite;
+    dst->color = src->color;
+    dst->flip_x = src->flip_x;
+    dst->flip_y = src->flip_y;
+    dst->draw_mode = src->draw_mode;
+    dst->size = src->size;
+    dst->adaptive_mode_threshold = src->adaptive_mode_threshold;
+    dst->tile_mode = src->tile_mode;
+    dst->sprite_sort_point = src->sprite_sort_point;
+    return dst;
+}
+
+Component* make_mesh_filter() {
+    auto* mf = new MeshFilter();
+    mf->managed_class = render_classes().mesh_filter;
+    return mf;
+}
+
+Component* clone_mesh_filter(const Component* src_c) {
+    auto* src = static_cast<const MeshFilter*>(src_c);
+    auto* dst = new MeshFilter();
+    dst->managed_class = render_classes().mesh_filter;
+    dst->shared_mesh = src->shared_mesh;
+    return dst;
+}
+
+Component* make_mesh_renderer() {
+    auto* mr = new MeshRenderer();
+    mr->managed_class = render_classes().mesh_renderer;
+    return mr;
+}
+
+Component* clone_mesh_renderer(const Component* src_c) {
+    auto* src = static_cast<const MeshRenderer*>(src_c);
+    auto* dst = new MeshRenderer();
+    dst->managed_class = render_classes().mesh_renderer;
+    copy_renderer_fields(src, dst);
+    return dst;
+}
+
+Component* make_sprite_mask() {
+    auto* sm = new SpriteMask();
+    sm->managed_class = render_classes().sprite_mask;
+    return sm;
+}
+
+Component* clone_sprite_mask(const Component* src_c) {
+    auto* src = static_cast<const SpriteMask*>(src_c);
+    auto* dst = new SpriteMask();
+    dst->managed_class = render_classes().sprite_mask;
+    copy_renderer_fields(src, dst);
+    dst->sprite = src->sprite;
+    dst->alpha_cutoff = src->alpha_cutoff;
+    dst->front_sorting_layer_id = src->front_sorting_layer_id;
+    dst->front_sorting_order = src->front_sorting_order;
+    dst->back_sorting_layer_id = src->back_sorting_layer_id;
+    dst->back_sorting_order = src->back_sorting_order;
+    dst->is_custom_range_active = src->is_custom_range_active;
+    dst->sprite_sort_point = src->sprite_sort_point;
+    dst->mask_source = src->mask_source;
+    return dst;
+}
+
+const bool g_registered = []() {
+    assets::register_factory(ClassID::Sprite, load_sprite);
+    assets::register_factory(ClassID::SpriteRenderer, load_sprite_renderer);
+    assets::register_factory(ClassID::MeshFilter, load_mesh_filter);
+    assets::register_factory(ClassID::MeshRenderer, load_mesh_renderer);
+    assets::register_factory(ClassID::SpriteMask, load_sprite_mask);
+    player::register_component_maker("UnityEngine.SpriteRenderer", make_sprite_renderer, clone_sprite_renderer);
+    player::register_component_maker("UnityEngine.MeshFilter", make_mesh_filter, clone_mesh_filter);
+    player::register_component_maker("UnityEngine.MeshRenderer", make_mesh_renderer, clone_mesh_renderer);
+    player::register_component_maker("UnityEngine.SpriteMask", make_sprite_mask, clone_sprite_mask);
+    return true;
+}();
+
+}  // namespace
+
+}  // namespace radical::render

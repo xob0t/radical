@@ -115,6 +115,7 @@ Object* load_camera(ser::ObjectHandle h) {
     c->rect = {d->viewport_rect.x, d->viewport_rect.y, d->viewport_rect.width, d->viewport_rect.height};
     c->near_clip = d->near_clip;
     c->far_clip = d->far_clip;
+    c->field_of_view = d->field_of_view > 0.0f ? d->field_of_view : 60.0f;
     c->orthographic = d->orthographic;
     c->orthographic_size = d->orthographic_size;
     c->depth = d->depth;

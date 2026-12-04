@@ -55,6 +55,8 @@ Rect camera_pixel_rect(const Camera* c);
 Matrix4 camera_world_to_camera(const Camera* c);
 Matrix4 camera_projection(const Camera* c);  // GL-style
 Matrix4 camera_world_to_local_scaled(const Camera* c);
+Matrix4 transform_local_to_world(const Transform* t);
+Matrix4 transform_world_to_local(const Transform* t);
 
 // --- immediate drawing -------------------------------------------------------------------
 
@@ -127,6 +129,38 @@ void drop_destroyed_references();
 // Batching: whether a pass's programs may be batched at all (they read no SV_VertexID,
 // SV_InstanceID, SV_PrimitiveID or other generated per-vertex or per-primitive value).
 bool programs_allow_batching(const gfx::Program* vs, const gfx::Program* ps);
+
+// --- transient draws (uGUI CanvasRenderer, SpriteRenderer, MeshRenderer) -----------------
+// Draws a transient vertex/index buffer through the shared ring buffers and the renderer's
+// pass/state/constant pipeline, using the current view/projection and target state.
+struct TransientStream {
+    gfx::VertexAttrib attrib;
+    const void* data = nullptr;
+    uint32_t stride = 0;  // bytes per vertex in `data` (copied padded to 4-byte GPU stride)
+    uint32_t vertex_count = 0;
+};
+
+struct TransientDraw {
+    Material* material = nullptr;
+    const PropertySheet* override_props = nullptr;
+    const std::vector<std::string>* extra_keywords = nullptr;
+    Matrix4 world = Matrix4::identity();
+    const TransientStream* streams = nullptr;
+    int stream_count = 0;
+    const void* indices = nullptr;
+    uint32_t index_count = 0;
+    bool index32 = false;
+    gfx::Topology topology = gfx::Topology::Triangles;
+    bool camera_pass_only = true;  // true: filter by pass_drawn_by_camera
+};
+
+void submit_transient_draw(const TransientDraw& draw);
+void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
+                      const PropertySheet* override_props, const std::vector<std::string>* extra_keywords = nullptr);
+
+// Sets GL view/proj/world matrices directly (used by Screen Space Overlay canvases).
+void set_render_matrices(const Matrix4& view, const Matrix4& proj, const Matrix4& world);
+void get_render_matrices(Matrix4& view, Matrix4& proj, Matrix4& world);
 
 // Render-probe test mode (RADICAL_RENDER_PROBE, render/probe.cpp): runs inside the frame.
 void probe_before_cameras(const std::vector<Camera*>& cameras);

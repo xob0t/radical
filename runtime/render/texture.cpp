@@ -10,7 +10,9 @@
 #include "render/image.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/sprite.h"
 #include "render/texture_pack.h"
+#include "render/ui.h"
 #include "scripting/managed.h"
 
 namespace radical::render {
@@ -25,6 +27,14 @@ const RenderClasses& render_classes() {
         c.mesh = managed::find_class("UnityEngine", "Mesh");
         c.shader = managed::find_class("UnityEngine", "Shader");
         c.material = managed::find_class("UnityEngine", "Material");
+        c.sprite = managed::find_class("UnityEngine", "Sprite");
+        c.sprite_renderer = managed::find_class("UnityEngine", "SpriteRenderer");
+        c.mesh_renderer = managed::find_class("UnityEngine", "MeshRenderer");
+        c.mesh_filter = managed::find_class("UnityEngine", "MeshFilter");
+        c.canvas = managed::find_class("UnityEngine", "Canvas");
+        c.canvas_renderer = managed::find_class("UnityEngine", "CanvasRenderer");
+        c.canvas_group = managed::find_class("UnityEngine", "CanvasGroup");
+        c.sprite_mask = managed::find_class("UnityEngine", "SpriteMask");
     }
     return c;
 }
@@ -48,6 +58,51 @@ void forget_texture(Texture* t) {
     global_properties().forget_texture(t);
     forget_texture_in_property_blocks(t);
     forget_texture_in_renderer(t);
+    forget_texture_in_ui(t);
+    forget_texture_in_sprites(t);
+}
+
+void forget_material(Material* m) {
+    if (!m) return;
+    forget_material_in_ui(m);
+    forget_material_in_sprites(m);
+}
+
+void forget_mesh(Mesh* m) {
+    if (!m) return;
+    forget_mesh_in_ui(m);
+    forget_mesh_in_sprites(m);
+}
+
+void forget_camera_in_render(Camera* c) {
+    if (!c) return;
+    forget_camera_in_ui(c);
+}
+
+Texture2D* white_texture() {
+    static Texture2D* tex = nullptr;
+    if (!tex) {
+        tex = new Texture2D();
+        tex->name = "UnityWhite";
+        tex->managed_class = render_classes().texture2d;
+        tex->hide_flags = 61;
+        tex->reinitialize(4, 4, false, 0xffffffffu);
+        tex->readable = false;
+    }
+    return tex;
+}
+
+Texture2D* black_texture() {
+    static Texture2D* tex = nullptr;
+    if (!tex) {
+        tex = new Texture2D();
+        tex->name = "UnityBlack";
+        tex->managed_class = render_classes().texture2d;
+        tex->hide_flags = 61;
+        tex->reinitialize(4, 4, false, 0xff000000u);
+        tex->readable = false;
+    }
+    return tex;
 }
 
 namespace {

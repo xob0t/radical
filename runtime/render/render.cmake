@@ -60,6 +60,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/texture_pack_file.cpp
   runtime/render/texture_pack_preload.cpp
   runtime/render/dxbc_scan.cpp
+  runtime/render/crunch.cpp
   runtime/render/formats.cpp
   runtime/render/geometry_pool.cpp
   runtime/render/image.cpp
@@ -72,12 +73,16 @@ target_sources(radical_runtime PRIVATE
   runtime/render/renderer.cpp
   runtime/render/ring_space.cpp
   runtime/render/shader.cpp
+  runtime/render/sprite.cpp
   runtime/render/texture.cpp
+  runtime/render/ui.cpp
   runtime/bindings/graphics.cpp
   runtime/bindings/texture.cpp
   runtime/bindings/mesh.cpp
   runtime/bindings/material.cpp
   runtime/bindings/shader.cpp
+  runtime/bindings/sprite.cpp
+  runtime/bindings/ui.cpp
   runtime/bindings/gl.cpp
   runtime/bindings/radical.cpp
 )
