@@ -98,6 +98,20 @@ bool overlaps(const b2Shape* a, const b2Transform& xa, b2Fixture* f) {
     return false;
 }
 
+// Overlap results in Unity's order: increasing Transform z (the single-result queries return the first), then by
+// instance id.
+std::vector<Collider2D*> by_depth(std::vector<Collider2D*> v) {
+    std::vector<std::pair<float, Collider2D*>> keyed;
+    keyed.reserve(v.size());
+    for (Collider2D* c : v) keyed.push_back({detail::depth_of(c), c});
+    std::sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first < b.first;
+        return a.second->instance_id < b.second->instance_id;
+    });
+    for (size_t i = 0; i < v.size(); i++) v[i] = keyed[i].second;
+    return v;
+}
+
 std::vector<Hit> sorted(std::unordered_map<Collider2D*, Hit>& best) {
     std::vector<Hit> out;
     out.reserve(best.size());
@@ -350,7 +364,7 @@ std::vector<Collider2D*> overlap_point(Vector2 p, const ContactFilter& f) {
         seen.insert(c);
         out.push_back(c);
     });
-    return out;
+    return by_depth(std::move(out));
 }
 
 std::vector<Collider2D*> overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int capsule_direction,
@@ -374,7 +388,7 @@ std::vector<Collider2D*> overlap_shape(int kind, Vector2 center, Vector2 size, f
             });
         }
     }
-    return out;
+    return by_depth(std::move(out));
 }
 
 std::vector<Collider2D*> overlap_collider(const Collider2D* self, const ContactFilter& f) {
@@ -394,7 +408,7 @@ std::vector<Collider2D*> overlap_collider(const Collider2D* self, const ContactF
             });
         }
     }
-    return out;
+    return by_depth(std::move(out));
 }
 
 bool collider_overlap_point(const Collider2D* c, Vector2 p) {
@@ -487,7 +501,8 @@ Distance collider_distance(const Collider2D* a, const Collider2D* b) {
                     d.point_a = from_b2(o.pointA);
                     d.point_b = from_b2(o.pointB);
                     d.distance = o.distance;
-                    b2Vec2 n = o.pointB - o.pointA;
+                    // ColliderDistance2D.normal points from pointB to pointA.
+                    b2Vec2 n = o.pointA - o.pointB;
                     if (n.Normalize() > 0) d.normal = from_b2(n);
                 }
             }

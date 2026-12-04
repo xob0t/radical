@@ -15,8 +15,13 @@
 //   Unity, while pose changes wait for a sync when autoSyncTransforms is off.
 // - Triggers never enter Box2D's contact solver: each step tests trigger overlaps itself, which gives Unity's
 //   rules (a kinematic body against a static trigger fires; Box2D would make no contact). Collisions come from
-//   Box2D's touching, enabled contacts, grouped per collider pair. Enter/Stay/Exit messages go out after the step
-//   (scripting side: dispatch_events()), triggers first, each kind in Enter, Stay, Exit order.
+//   Box2D's touching, enabled contacts, grouped per collider pair. Messages go out after the step: every Exit, then
+//   every Enter, then every Stay, triggers before collisions in each. A pair whose kind changed (a collider made a
+//   trigger) or whose collider was disabled in between is an Exit and a new Enter. Before each message both colliders
+//   are checked again: a message whose collider an earlier handler destroyed (or disabled, for Enter and Stay) is
+//   dropped. Collision Stay is not sent while both bodies sleep.
+// - A Rigidbody2D frozen on both X and Y (RigidbodyConstraints2D) is a kinematic body to Box2D: immovable to
+//   others, as Unity's solver treats it. MovePosition's step ignores gravity and damping.
 // - PlatformEffector2D's one-way and side rules run in Box2D's PreSolve; a one-way contact disabled on first touch
 //   stays disabled until the colliders part, so a body passes through from below.
 //
@@ -145,6 +150,9 @@ public:
     Affine built_relative;           // collider space to host body space when the fixtures were made
     uint32_t built_version = 0;      // shape_version when the fixtures were made
     uint32_t shape_version = 1;      // bumped by every shape or material change
+    // Bumped when the collider leaves the world or is enabled or disabled: a pair seen before and after such a change
+    // is a new contact (Exit, then Enter), even when no step saw it apart.
+    uint32_t epoch = 0;
     int32_t built_layer = -1;
     // The material in force (collider's, else the body's, else the project default), resolved at build.
     float friction = 0.4f, bounciness = 0.0f;
@@ -224,8 +232,12 @@ bool simulate(float dt, uint32_t layers = 0xffffffffu);
 void sync_transforms();
 // Before a query or a read of physics state: structural changes always, poses too with autoSyncTransforms.
 void prepare_query();
-// Marks the world's set of bodies and colliders as changed (SetActive, enabled, SetParent, a new component).
+// Marks the world's set of bodies and colliders as changed: all of it, or the bodies and colliders under `root`
+// (SetActive, SetParent). New components mark themselves; only what changed is looked at again by the next sync.
 void mark_dirty();
+void mark_dirty(GameObject* root);
+// Behaviour.enabled changed (the player calls it for every Behaviour; only colliders matter).
+void behaviour_enabled_changed(Behaviour* b);
 // The physics world, made on first use; null before (no physics object yet).
 bool has_world();
 
@@ -261,6 +273,7 @@ struct Event {
     Vector2 velocity_a{0, 0}, velocity_b{0, 0};
     float friction = 0, bounciness = 0;
     bool enabled = true;
+    bool presolve_velocity = false;            // velocity_a/b are the bodies' velocities before the solve
     std::vector<ContactPoint> contacts;        // collisions
 };
 

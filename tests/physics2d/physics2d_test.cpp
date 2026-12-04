@@ -6,12 +6,20 @@
 // - the layer collision matrix stops a box falling through the ground only when the layers collide;
 // - a one-way PlatformEffector2D lets a body rise through from below and then holds it from above;
 // - MovePosition reaches its target in one step; overlaps, shape casts, polygon colliders, destroyed and disabled
-//   colliders.
+//   colliders;
+// - MovePosition ignores gravity and damping; a body without colliders has its mass; a body frozen on X and Y is
+//   immovable; a child body keeps its pose under a moving parent body;
+// - a solid made a trigger and a collider disabled and enabled between steps give Exit then Enter; no Exit with
+//   callbacksOnDisable off; a handler destroying a collider drops the later Enter about it;
+// - Collision2D's relative velocity is the impact's; no collision Stay while asleep;
+// - layerOverridePriority settles conflicting include/exclude; simulationLayers hold bodies still;
+// - overlaps by increasing z, the distance normal from B to A, a capsule's mass, SetActive leaving queries at once.
 #include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
 
+#include "box2d/box2d.h"
 #include "core/object.h"
 #include "physics2d/physics2d.h"
 #include "player/player.h"
@@ -342,6 +350,256 @@ int main() {
                "without the body the collider stays, static");
         destroy(child);
         destroy(parent);
+    }
+
+    // 8. MovePosition ignores gravity and damping for its step; a body with no colliders has Rigidbody2D.mass.
+    {
+        begin();
+        GameObject* m = make_go("mover", {0, 0, 0});
+        add_box(m, {1, 1});
+        Rigidbody2D* rb = add_body(m);
+        rb->linear_damping = 10;
+        body_changed(rb);
+        steps(1);
+        const Vector3 start = m->transform()->position();
+        rb->move_position = true;
+        rb->move_target = {start.x + 1, start.y};
+        steps(1);
+        const Vector3 p = m->transform()->position();
+        expect(std::fabs(p.x - (start.x + 1)) < 1e-4f && std::fabs(p.y - start.y) < 1e-4f,
+               ("MovePosition lands on its target under gravity and damping (" + std::to_string(p.x) + ", " +
+                std::to_string(p.y) + ")").c_str());
+        destroy(m);
+
+        GameObject* bare = make_go("bare", {0, 3, 0});
+        Rigidbody2D* brb = add_body(bare);
+        brb->mass = 2;
+        steps(1);
+        expect(brb->body && std::fabs(brb->body->GetMass() - 2) < 1e-5f, "a body without colliders has its mass");
+        expect(bare->transform()->position().y < 3, "and falls");
+        destroy(bare);
+    }
+
+    // 9. Frozen on X and Y: immovable to what hits it. Nested bodies: a child body keeps its own pose.
+    {
+        begin();
+        settings().gravity = {0, 0};
+        GameObject* wall = make_go("wall", {0, 0, 0});
+        add_box(wall, {1, 1});
+        Rigidbody2D* anchor = add_body(wall);
+        anchor->constraints = 7;
+        body_changed(anchor);
+        GameObject* shot = make_go("shot", {-1.2f, 0, 0});
+        add_box(shot, {1, 1});
+        Rigidbody2D* srb = add_body(shot);
+        srb->constraints = 4;
+        body_changed(srb);
+        steps(1);
+        set_body_velocity(srb, {8, 0});
+        steps(10);
+        expect(wall->transform()->position().x == 0, "a body frozen on X and Y isn't pushed");
+        expect(body_velocity(srb).x < 0.5f && shot->transform()->position().x < -0.98f, "and stops what hits it");
+        destroy(shot);
+        destroy(wall);
+
+        GameObject* parent = make_go("parent", {0, 0, 0});
+        Rigidbody2D* mover = add_body(parent, 1);
+        GameObject* rider = make_go("rider", {0, 3, 0});
+        Rigidbody2D* own = add_body(rider, 1);
+        player::set_parent(rider->transform(), parent->transform(), true);
+        steps(1);
+        set_body_velocity(mover, {1, 0});
+        steps(1);
+        expect(std::fabs(parent->transform()->position().x - 0.02f) < 1e-5f, "the parent body moved");
+        expect(std::fabs(rider->transform()->position().x) < 1e-5f && std::fabs(body_pose(own).x) < 1e-5f,
+               "the child body's Transform stays where its body is");
+        destroy(rider);
+        destroy(parent);
+    }
+
+    // 10. Pair changes between steps: solid to trigger, disabled and enabled again, a body that stops simulating.
+    {
+        begin();
+        settings().gravity = {0, 0};
+        GameObject* src = make_go("source", {0, 0, 0});
+        Collider2D* sc = add_box(src, {4, 4});
+        GameObject* dyn = make_go("dynamic", {0, 0, 0});
+        Collider2D* dc = add_box(dyn, {1, 1});
+        add_body(dyn);
+        steps(1);
+        expect(count(EventKind::CollisionEnter, sc->instance_id, dc->instance_id) == 1, "overlapping solids collide");
+        g_seen.clear();
+        sc->is_trigger = true;
+        collider_changed(sc, true);
+        steps(1);
+        int exit_at = -1, enter_at = -1;
+        for (size_t i = 0; i < g_seen.size(); i++) {
+            if (g_seen[i].kind == EventKind::CollisionExit) exit_at = int(i);
+            if (g_seen[i].kind == EventKind::TriggerEnter) enter_at = int(i);
+        }
+        expect(exit_at >= 0 && enter_at > exit_at, "made a trigger: CollisionExit, then TriggerEnter");
+        destroy(dyn);
+        destroy(src);
+
+        GameObject* zone = make_go("zone", {0, 0, 0});
+        Collider2D* trig = add_box(zone, {4, 4}, true);
+        GameObject* visitor = make_go("visitor", {0, 0, 0});
+        Collider2D* vc = add_box(visitor, {1, 1});
+        Rigidbody2D* vrb = add_body(visitor, 1);
+        steps(1);
+        g_seen.clear();
+        player::set_behaviour_enabled(trig, false);
+        prepare_query();
+        player::set_behaviour_enabled(trig, true);
+        prepare_query();
+        steps(1);
+        expect(count(EventKind::TriggerExit, trig->instance_id, vc->instance_id) == 1 &&
+                   count(EventKind::TriggerEnter, trig->instance_id, vc->instance_id) == 1 &&
+                   count(EventKind::TriggerStay, trig->instance_id, vc->instance_id) == 0,
+               "disabled and enabled between steps: Exit, then Enter");
+        g_seen.clear();
+        settings().callbacks_on_disable = false;
+        vrb->simulated = false;
+        body_changed(vrb);
+        expect(!touching(trig, vc), "a body that stops simulating isn't touching");
+        steps(1);
+        expect(count(EventKind::TriggerExit, trig->instance_id, vc->instance_id) == 0, "no Exit with callbacksOnDisable off");
+        destroy(visitor);
+        destroy(zone);
+    }
+
+    // 11. A handler that destroys a collider: the later Enter about it in the same batch is dropped.
+    {
+        begin();
+        settings().gravity = {0, 0};
+        GameObject* body = make_go("body", {0, 0, 0});
+        add_box(body, {1, 1});
+        add_body(body, 1);
+        GameObject* s1 = make_go("sensor1", {0, 0, 0});
+        static Collider2D* t1;
+        static Collider2D* t2;
+        static int enters;
+        t1 = add_box(s1, {4, 4}, true);
+        GameObject* s2 = make_go("sensor2", {0, 0, 0});
+        t2 = add_box(s2, {4, 4}, true);
+        enters = 0;
+        set_event_sink([](const Event& e) {
+            if (e.kind != EventKind::TriggerEnter) return;
+            if (enters++ == 0) {  // the first handler destroys the other sensor
+                const bool about_t1 = e.collider_a == t1->instance_id || e.collider_b == t1->instance_id;
+                retire_object(about_t1 ? t2 : t1);
+            }
+        });
+        steps(1);
+        set_event_sink(sink);
+        expect(enters == 1, "the Enter of a sensor a handler destroyed isn't delivered");
+        flush_graveyard();
+        destroy(s1);
+        destroy(s2);
+        destroy(body);
+    }
+
+    // 12. Collision2D.relativeVelocity is the impact's; no collision Stay while both bodies sleep.
+    {
+        begin();
+        GameObject* floor = make_go("floor", {0, -0.5f, 0});
+        Collider2D* fc = add_box(floor, {6, 1});
+        GameObject* falling = make_go("falling", {0, 0.7f, 0});
+        Collider2D* fall_c = add_box(falling, {1, 1});
+        Rigidbody2D* frb = add_body(falling);
+        steps(1);
+        set_body_velocity(frb, {0, -8});
+        g_seen.clear();
+        float impact = 0;
+        for (int i = 0; i < 3 && impact == 0; i++) {
+            steps(1);
+            for (const Event& e : g_seen)
+                if (e.kind == EventKind::CollisionEnter) impact = std::fabs(e.velocity_a.y - e.velocity_b.y);
+        }
+        expect(impact > 7, ("the Enter's relative velocity is the impact speed (" + std::to_string(impact) + ")").c_str());
+        steps(60);
+        frb->body->SetAwake(false);
+        g_seen.clear();
+        steps(1);
+        expect(count(EventKind::CollisionStay, fc->instance_id, fall_c->instance_id) == 0, "no Stay while asleep");
+        destroy(falling);
+        destroy(floor);
+    }
+
+    // 13. Layer overrides and their priority; Physics2D.simulationLayers.
+    {
+        begin();
+        GameObject* ground = make_go("ground", {0, 0, 0}, 9);
+        Collider2D* gc = add_box(ground, {20, 1});
+        GameObject* box = make_go("box", {0, 2, 0}, 8);
+        Collider2D* bc = add_box(box, {1, 1});
+        add_body(box);
+        bc->exclude_layers = 1u << 9;  // the box excludes the ground...
+        gc->include_layers = 1u << 8;  // ...the ground includes the box
+        bc->layer_override_priority = 1;
+        gc->layer_override_priority = 0;
+        steps(60);
+        expect(box->transform()->position().y < -1, "the higher priority's exclude wins: the box falls through");
+        destroy(box);
+        GameObject* box2 = make_go("box2", {0, 2, 0}, 8);
+        Collider2D* bc2 = add_box(box2, {1, 1});
+        add_body(box2);
+        bc2->exclude_layers = 1u << 9;
+        bc2->layer_override_priority = 0;
+        gc->layer_override_priority = 1;
+        steps(120);
+        expect(std::fabs(box2->transform()->position().y - 1) < 0.05f, "the higher priority's include wins: it lands");
+        destroy(box2);
+        destroy(ground);
+
+        settings().gravity = {0, 0};
+        GameObject* m = make_go("masked", {0, 0, 0}, 3);
+        add_box(m, {1, 1});
+        Rigidbody2D* mrb = add_body(m);
+        steps(1);
+        set_body_velocity(mrb, {1, 0});
+        simulate(0.02f, 0);
+        expect(m->transform()->position().x == 0, "a body outside the simulated layers doesn't move");
+        simulate(0.02f, 1u << 3);
+        expect(std::fabs(m->transform()->position().x - 0.02f) < 1e-5f, "inside them it does");
+        destroy(m);
+    }
+
+    // 14. Overlaps by increasing z; distance normal from B to A; capsule mass; SetActive leaves queries at once.
+    {
+        begin();
+        GameObject* high = make_go("high", {0, 0, 2});
+        add_box(high, {1, 1});
+        GameObject* low = make_go("low", {0, 0, -2});
+        Collider2D* lc = add_box(low, {1, 1});
+        GameObject* right = make_go("right", {3, 0, -2});
+        Collider2D* rc = add_box(right, {1, 1});
+        ContactFilter all;
+        std::vector<Collider2D*> hits = overlap_shape(0, {0, 0}, {0.5f, 0.5f}, 0, 0, all);
+        expect(hits.size() == 2 && hits[0] == lc, "overlaps start with the lowest z");
+        const Distance d = collider_distance(lc, rc);
+        expect(d.valid && d.normal.x < -0.99f && std::fabs(d.distance - 2) < 0.05f, "ColliderDistance2D normal points from B to A");
+        player::set_active(low, false);
+        hits = overlap_shape(0, {0, 0}, {0.5f, 0.5f}, 0, 0, all);
+        expect(hits.size() == 1 && hits[0] != lc, "SetActive(false) leaves queries at once");
+        player::set_active(low, true);
+        expect(overlap_shape(0, {0, 0}, {0.5f, 0.5f}, 0, 0, all).size() == 2, "and comes back");
+        destroy(right);
+        destroy(low);
+        destroy(high);
+
+        GameObject* cap = make_go("capsule", {0, 0, 0});
+        Rigidbody2D* crb = add_body(cap);
+        crb->use_auto_mass = true;
+        auto* capsule = new Collider2D(ClassID::CapsuleCollider2D);
+        capsule->size = {1, 2};
+        cap->add_component(capsule);
+        mark_dirty();
+        steps(1);
+        const float expected = 1.0f + 3.14159265f * 0.25f;
+        expect(crb->body && std::fabs(crb->body->GetMass() - expected) < 0.01f,
+               ("capsule auto mass is its area (" + std::to_string(crb->body ? crb->body->GetMass() : 0) + ")").c_str());
+        destroy(cap);
     }
 
     if (g_failures) {
