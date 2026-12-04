@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -13,6 +14,7 @@
 
 #include "assets/asset_objects.h"
 #include "animation/animation.h"
+#include "animation/timeline.h"
 #include "assets/assets.h"
 #include "assets/managed_fields.h"
 #include "assets/scene.h"
@@ -1042,12 +1044,195 @@ void send_director_event(PlayableDirector* pd, const char* method_name, const ch
     icalls::set_phase(saved);
 }
 
+bool track_is(Il2CppObject* track_obj, const char* name) {
+    const char* tname = track_obj ? il2cpp::il2cpp_class_get_name(il2cpp::il2cpp_object_get_class(track_obj)) : nullptr;
+    return tname && std::strcmp(tname, name) == 0;
+}
+
+// What a track is bound to in the director's scene bindings (null when unbound or destroyed).
+Object* track_binding(const PlayableDirector* pd, Il2CppObject* track_obj) {
+    Object* track_native = object_from_ptr(managed::cached_ptr(track_obj));
+    if (!track_native) return nullptr;
+    for (const auto& b : pd->scene_bindings) {
+        if (b.key_id != track_native->instance_id) continue;
+        // Bindings hold instance ids: a destroyed (or replaced) value no longer resolves.
+        Object* value = b.value_id ? find_object(b.value_id) : nullptr;
+        return value && !value->destroying ? value : nullptr;
+    }
+    return nullptr;
+}
+
+int32_t native_id(Il2CppObject* obj) {
+    Object* o = obj ? object_from_ptr(managed::cached_ptr(obj)) : nullptr;
+    return o ? o->instance_id : 0;
+}
+
+// An AnimationTrack's clips (AnimationPlayableAssets) or, with none, its recorded infinite clip: one layer.
+std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppObject* track_obj, double& max_end) {
+    std::vector<PlayableDirector::AnimationClipState> out;
+    Il2CppObject* clips_list = nullptr;
+    read_field_val(track_obj, "m_Clips", &clips_list);
+    for (Il2CppObject* clip_obj : read_list_refs(clips_list)) {
+        PlayableDirector::AnimationClipState c;
+        double dur = 0.0, ease_in = 0.0, ease_out = 0.0, blend_in = 0.0, blend_out = 0.0;
+        read_field_val(clip_obj, "m_Start", &c.start);
+        read_field_val(clip_obj, "m_Duration", &dur);
+        read_field_val(clip_obj, "m_ClipIn", &c.clip_in);
+        read_field_val(clip_obj, "m_TimeScale", &c.time_scale);
+        read_field_val(clip_obj, "m_PreExtrapolationMode", &c.pre_mode);
+        read_field_val(clip_obj, "m_PostExtrapolationMode", &c.post_mode);
+        read_field_val(clip_obj, "m_PreExtrapolationTime", &c.pre_time);
+        read_field_val(clip_obj, "m_PostExtrapolationTime", &c.post_time);
+        read_field_val(clip_obj, "m_EaseInDuration", &ease_in);
+        read_field_val(clip_obj, "m_EaseOutDuration", &ease_out);
+        read_field_val(clip_obj, "m_BlendInDuration", &blend_in);
+        read_field_val(clip_obj, "m_BlendOutDuration", &blend_out);
+        // TimelineClip.mixInDuration: the blend with the clip before when there is one, else the ease.
+        c.mix_in = blend_in > 0.0 ? blend_in : ease_in;
+        c.mix_out = blend_out > 0.0 ? blend_out : ease_out;
+        // TimelineClip.mixInCurve / mixOutCurve: the authored curve when it has two keys or more.
+        auto authored = [&](const char* field) -> std::shared_ptr<NativeAnimationCurve> {
+            Il2CppObject* curve = nullptr;
+            intptr_t ptr = 0;
+            if (!read_field_val(clip_obj, field, &curve) || !curve || !read_field_val(curve, "m_Ptr", &ptr) || !ptr)
+                return nullptr;
+            std::shared_ptr<NativeAnimationCurve> native = acquire_animation_curve(ptr);
+            if (!native) return nullptr;
+            std::lock_guard<std::mutex> lock(native->mutex);
+            return native->keys.size() >= 2 ? native : nullptr;
+        };
+        c.mix_in_curve = authored("m_MixInCurve");
+        c.mix_out_curve = authored("m_MixOutCurve");
+        c.end = c.start + dur;
+        if (c.end > max_end) max_end = c.end;
+        Il2CppObject* asset = nullptr;
+        read_field_val(clip_obj, "m_Asset", &asset);
+        if (!asset || !track_is(asset, "AnimationPlayableAsset")) continue;
+        Il2CppObject* anim_clip = nullptr;
+        read_field_val(asset, "m_Clip", &anim_clip);
+        read_field_val(asset, "m_Loop", &c.loop);
+        c.clip_id = native_id(anim_clip);
+        if (c.clip_id && dur > 0.0) out.push_back(c);
+    }
+    if (out.empty()) {
+        Il2CppObject* infinite = nullptr;
+        read_field_val(track_obj, "m_InfiniteClip", &infinite);
+        auto* clip = dynamic_cast<AnimationClip*>(object_from_ptr(managed::cached_ptr(infinite)));
+        if (clip && clip->length > 0.0f) {
+            // Unity's InfiniteRuntimeClip: the recorded clip plays at timeline time (less the offset) over the
+            // whole timeline, held at its ends by the clip's own sampling.
+            PlayableDirector::AnimationClipState c;
+            read_field_val(track_obj, "m_InfiniteClipTimeOffset", &c.start);
+            c.end = c.start + double(clip->length);
+            c.infinite = true;
+            c.pre_time = c.post_time = std::numeric_limits<double>::infinity();
+            c.clip_id = clip->instance_id;
+            c.loop = 2;
+            if (c.end > max_end) max_end = c.end;
+            out.push_back(c);
+        }
+    }
+    std::stable_sort(out.begin(), out.end(), [](const PlayableDirector::AnimationClipState& a,
+                                                const PlayableDirector::AnimationClipState& b) {
+        return a.reach() < b.reach();
+    });
+    return out;
+}
+
+// An AnimationTrack bound to an Animator (or a GameObject with one): its layer, then its override tracks'.
+void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double& max_end) {
+    PlayableDirector::AnimationTrackState st;
+    Object* bound = track_binding(pd, track_obj);
+    Animator* animator = dynamic_cast<Animator*>(bound);
+    if (auto* go = dynamic_cast<GameObject*>(bound))
+        for (Component* c : go->components)
+            if (c && c->class_id == ClassID::Animator && !c->destroying) {
+                animator = static_cast<Animator*>(c);
+                break;
+            }
+    st.layers.push_back(parse_animation_layer(track_obj, max_end));
+    std::vector<Il2CppObject*> pending;
+    Il2CppObject* children_list = nullptr;
+    read_field_val(track_obj, "m_Children", &children_list);
+    pending = read_list_refs(children_list);
+    for (size_t i = 0; i < pending.size(); i++) {
+        Il2CppObject* child = pending[i];
+        uint8_t muted = 0;
+        read_field_val(child, "m_Muted", &muted);
+        if (muted || !track_is(child, "AnimationTrack")) continue;
+        st.layers.push_back(parse_animation_layer(child, max_end));
+    }
+    if (animator && !animator->destroying) {
+        st.animator_id = animator->instance_id;
+        pd->animation_tracks.push_back(std::move(st));
+    }
+}
+
+// The pose of each Animator the director's AnimationTracks drive at time t: every track bound to it, in track
+// order, each over the ones before it where it animates something (a track in a gap gives nothing). `sync`
+// (PlayableDirector.Evaluate): applied now, so the script that called it sees the result.
+void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
+    const int32_t pd_id = pd->instance_id;
+    const bool at_end = pd->duration > 0.0 && t >= pd->duration;
+    std::vector<std::pair<int32_t, std::vector<std::vector<anim::TimelineSample>>>> poses;
+    for (const auto& tr : pd->animation_tracks) {
+        auto it = std::find_if(poses.begin(), poses.end(), [&](const auto& p) { return p.first == tr.animator_id; });
+        if (it == poses.end()) it = poses.insert(poses.end(), {tr.animator_id, {}});
+        for (const auto& layer : tr.layers) {
+            std::vector<anim::TimelineSample> samples;
+            for (const auto& c : layer) {
+                if (c.reach() > t) break;  // sorted by reach(): no later clip contributes yet
+                double local = 0.0;
+                float w = 1.0f;
+                if (!anim::timeline_clip_at(c, t, at_end, local, w) || w <= 0.0f) continue;
+                auto* clip = dynamic_cast<AnimationClip*>(find_object(c.clip_id));
+                if (!clip || clip->length <= 0.0f) continue;
+                const double len = clip->length;
+                // AnimationPlayableAsset.loop: the clip's own Loop Time unless the asset says otherwise.
+                const bool loops = c.loop == 1 || (c.loop == 0 && clip->loop_time);
+                if (loops) {
+                    local = std::fmod(local, len);
+                    if (local < 0) local += len;
+                } else {
+                    local = std::clamp(local, 0.0, len);
+                }
+                samples.push_back({c.clip_id, float(local), w});
+            }
+            it->second.push_back(std::move(samples));
+        }
+    }
+    for (auto& [animator_id, layers] : poses) {
+        auto* a = dynamic_cast<Animator*>(find_object(animator_id));
+        if (!a || a->destroying) continue;
+        anim::set_timeline_pose(a, pd_id, std::move(layers));
+        if (sync) anim::apply_timeline_now(a);
+        // Applying (and replacing another director's pose) writes to the scene, which may run scripts.
+        if (!live_director(pd_id)) return;
+    }
+}
+
+// The director let go of what its AnimationTracks drove (stopped, re-parsed or rebound): those Animators get
+// their values from before back.
+void release_animation_tracks(PlayableDirector* pd) {
+    const int32_t pd_id = pd->instance_id;
+    std::vector<int32_t> animators;
+    for (const auto& tr : pd->animation_tracks) animators.push_back(tr.animator_id);
+    for (int32_t aid : animators) {
+        anim::release_timeline(dynamic_cast<Animator*>(find_object(aid)), pd_id);
+        if (!live_director(pd_id)) return;
+    }
+}
+
 void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double& max_end) {
     if (!track_obj) return;
     uint8_t muted = 0;
     read_field_val(track_obj, "m_Muted", &muted);
     Il2CppClass* tk = il2cpp::il2cpp_object_get_class(track_obj);
     const char* tname = il2cpp::il2cpp_class_get_name(tk);
+    if (tname && std::strcmp(tname, "AnimationTrack") == 0) {
+        if (!muted) parse_animation_track(pd, track_obj, max_end);
+        return;
+    }
     bool is_activation = tname && std::strcmp(tname, "ActivationTrack") == 0;
 
     Il2CppObject* clips_list = nullptr;
@@ -1093,7 +1278,12 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
 void ensure_director_parsed(PlayableDirector* pd) {
     if (!pd || pd->tracks_parsed) return;
     pd->tracks_parsed = true;
+    // A new asset or new bindings: what the old tracks posed goes back first.
+    const int32_t pd_id = pd->instance_id;
+    release_animation_tracks(pd);
+    if (live_director(pd_id) != pd) return;
     pd->activation_tracks.clear();
+    pd->animation_tracks.clear();
     pd->duration = 0.0;
     Object* playable_asset = pd->playable_asset();
     if (!playable_asset) return;
@@ -1110,12 +1300,12 @@ void ensure_director_parsed(PlayableDirector* pd) {
     read_field_val(asset, "m_DurationMode", &dur_mode);
     read_field_val(asset, "m_FixedDuration", &fixed_dur);
     pd->duration = (dur_mode == 1 && fixed_dur > 0.0) ? fixed_dur : max_end;
-    RLOG("director", "PlayableDirector on '%s': asset '%s', duration %.3fs, %zu activation tracks",
+    RLOG("director", "PlayableDirector on '%s': asset '%s', duration %.3fs, %zu activation tracks, %zu animation tracks",
          pd->game_object ? pd->game_object->name.c_str() : "?", playable_asset->name.c_str(), pd->duration,
-         pd->activation_tracks.size());
+         pd->activation_tracks.size(), pd->animation_tracks.size());
 }
 
-void evaluate_director_interval(PlayableDirector* pd, double prev_time, double cur_time) {
+void evaluate_director_interval(PlayableDirector* pd, double prev_time, double cur_time, bool sync = false) {
     if (!pd || pd->destroying) return;
     const int32_t pd_id = pd->instance_id;
     ensure_director_parsed(pd);
@@ -1143,6 +1333,7 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
         pd = live_director(pd_id);
         if (!pd || pd->destroying) return;
     }
+    evaluate_animation_tracks(pd, cur_time, sync);
 }
 
 // Normal and UnscaledTime Animators (animation/animation.h); AnimatePhysics ones step in FixedUpdate.
@@ -1171,7 +1362,8 @@ void update_directors(const std::string& where) {
             if (pd->initial_state == 1) director_play(pd);
         }
         pd = live_director(id);
-        if (!pd || pd->destroying || pd->play_state != 1) continue;
+        // DirectorUpdateMode.Manual: only the game's Evaluate() moves it; the pass leaves its pose alone.
+        if (!pd || pd->destroying || pd->play_state != 1 || pd->update_mode == 3) continue;
         ensure_director_parsed(pd);
         double dt = 0.0;
         if (pd->update_mode == 0 || pd->update_mode == 1) dt = double(state.delta_time);
@@ -2390,6 +2582,10 @@ void director_stop(PlayableDirector* pd) {
             pd = live_director(pd_id);
             if (!pd || pd->destroying) return;
         }
+        // The graph is gone: what its AnimationTracks animated goes back to the values from before.
+        release_animation_tracks(pd);
+        pd = live_director(pd_id);
+        if (!pd || pd->destroying) return;
         send_director_event(pd, "SendOnPlayableDirectorStop", "stopped");
     }
 }
@@ -2411,7 +2607,7 @@ void director_resume(PlayableDirector* pd) {
 
 void director_evaluate(PlayableDirector* pd) {
     if (!pd) return;
-    evaluate_director_interval(pd, -1.0, pd->time);
+    evaluate_director_interval(pd, -1.0, pd->time, true);
 }
 
 double director_duration(PlayableDirector* pd) {
