@@ -67,8 +67,10 @@ bool init() {
     classes.game_object = find_class("UnityEngine", "GameObject");
     classes.component = find_class("UnityEngine", "Component");
     classes.transform = find_class("UnityEngine", "Transform");
+    classes.rect_transform = find_class("UnityEngine", "RectTransform");
     classes.behaviour = find_class("UnityEngine", "Behaviour");
     classes.mono_behaviour = find_class("UnityEngine", "MonoBehaviour");
+    classes.scriptable_object = find_class("UnityEngine", "ScriptableObject");
     classes.camera = find_class("UnityEngine", "Camera");
     classes.audio_listener = find_class("UnityEngine", "AudioListener");
     if (!classes.object || !classes.game_object || !classes.component || !classes.transform ||
@@ -493,8 +495,21 @@ Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klas
 }  // namespace
 
 void bind_wrapper(Object* native, Il2CppObject* wrapper) {
-    if (!native || !wrapper) return;
-    bind_impl(native, wrapper, il2cpp::il2cpp_object_get_class(wrapper), false);
+    // A retired object's wrapper was released at retire_object(); binding a new one would leak its slot and leave
+    // m_CachedPtr dangling once the graveyard frees the object.
+    if (!native || !wrapper || native->is_destroyed()) return;
+    Il2CppClass* klass = il2cpp::il2cpp_object_get_class(wrapper);
+    if (classes.object && klass && !is_subclass(klass, classes.object)) {
+        RERROR("managed", "refusing to bind non-UnityEngine.Object wrapper %s to %s %d",
+               class_full_name(klass).c_str(), class_id_name(native->class_id), native->instance_id);
+        return;
+    }
+    bind_impl(native, wrapper, klass, false);
+}
+
+bool has_wrapper(const Object* native) {
+    return native && (native->wrapper_slot.load(std::memory_order_acquire) != 0 ||
+                      native->wrapper_handle.load(std::memory_order_acquire) != nullptr);
 }
 
 Il2CppObject* bound_wrapper(const Object* native) {
@@ -513,7 +528,7 @@ Il2CppObject* bound_wrapper(const Object* native) {
 }
 
 Il2CppObject* wrapper_of(Object* native) {
-    if (!native) return nullptr;
+    if (!native || native->is_destroyed()) return nullptr;
     if (Il2CppObject* bound = bound_wrapper(native)) return bound;
     Il2CppClass* klass = native->managed_class.load(std::memory_order_acquire);
     if (!klass) {
@@ -530,7 +545,7 @@ Il2CppObject* wrapper_of(Object* native) {
 }
 
 intptr_t return_object(Object* native) {
-    if (!native) return 0;
+    if (!native || native->is_destroyed()) return 0;
     if (profile::main_thread_set() && !profile::on_main()) {
         static std::atomic<bool> warned_off_main{false};
         if (!warned_off_main.exchange(true, std::memory_order_relaxed))
@@ -658,7 +673,16 @@ std::string exception_stack_trace(Il2CppException* exc) {
     return trace;
 }
 
+namespace {
+thread_local int t_dispatch_depth = 0;
+}  // namespace
+
+int dispatch_depth() { return t_dispatch_depth; }
+DispatchScope::DispatchScope() { t_dispatch_depth++; }
+DispatchScope::~DispatchScope() { t_dispatch_depth--; }
+
 bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, Il2CppObject** result) {
+    DispatchScope scope;
     Il2CppException* exc = nullptr;
     Il2CppObject* r = il2cpp::il2cpp_runtime_invoke(method, obj, args, &exc);
     if (result) *result = r;

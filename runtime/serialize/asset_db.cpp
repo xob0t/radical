@@ -201,4 +201,28 @@ std::vector<ObjectHandle> AssetDatabase::find_resources(const std::string& path)
     return out;
 }
 
+std::vector<ObjectHandle> AssetDatabase::find_resources_prefix(const std::string& path) {
+    if (!resource_index_built_) {
+        resource_index_built_ = true;
+        if (const unity::ResourceManager* rm = resource_manager()) {
+            SerializedFile* ggm = file("globalgamemanagers");
+            for (const unity::ResourceManager::Entry& e : rm->container)
+                resource_index_[to_lower(e.path)].push_back({ggm, e.object});
+        }
+    }
+    std::string prefix = to_lower(path);
+    while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+    std::vector<ObjectHandle> out;
+    for (const auto& [k, entries] : resource_index_) {
+        bool match = prefix.empty() || k == prefix ||
+                     (k.size() > prefix.size() && k.compare(0, prefix.size(), prefix) == 0 && k[prefix.size()] == '/');
+        if (!match) continue;
+        for (const auto& fp : entries) {
+            ObjectHandle h = resolve(fp.first, fp.second);
+            if (h) out.push_back(h);
+        }
+    }
+    return out;
+}
+
 }  // namespace radical::serialize

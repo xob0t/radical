@@ -119,6 +119,10 @@ bool read_back(RenderTexture* rt, int x, int y, int w, int h, std::vector<uint8_
 RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_format, int msaa, int mips,
                              uint32_t flags, int dimension, int volume_depth);
 void release_temporary(RenderTexture* rt);
+void forget_temporary(RenderTexture* rt);
+void forget_texture_in_renderer(Texture* t);
+// Drops queued draws that name a destroyed camera, mesh or material (run before every graveyard flush).
+void drop_destroyed_references();
 
 // Batching: whether a pass's programs may be batched at all (they read no SV_VertexID,
 // SV_InstanceID, SV_PrimitiveID or other generated per-vertex or per-primitive value).

@@ -398,9 +398,11 @@ uint64_t g_mesh_revisions = 0;
 
 uint64_t Mesh::next_revision() { return ++g_mesh_revisions; }
 
+void Mesh::on_retire() { texture_pack::forget_mesh(this); }
+
 Mesh::~Mesh() {
     begin_destroy();
-    texture_pack::forget_mesh(this);
+    if (!retired_) texture_pack::forget_mesh(this);
     MeshBlob* all[kChannels];
     gather(all);
     for (MeshBlob* b : all) unref(b);

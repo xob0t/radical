@@ -10,6 +10,20 @@
 
 namespace radical::render {
 
+static void detach_shader(Shader* s) {
+    for (Object* o : objects_of_class_raw(ClassID::Material)) {
+        auto* m = static_cast<Material*>(o);
+        if (m->shader == s) m->shader = nullptr;
+    }
+}
+
+void Shader::on_retire() { detach_shader(this); }
+
+Shader::~Shader() {
+    begin_destroy();
+    if (!retired_) detach_shader(this);
+}
+
 Material::~Material() { begin_destroy(); }
 
 void Material::apply_shader_defaults() {

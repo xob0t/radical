@@ -218,6 +218,13 @@ if(WIN32)
   target_compile_options(radical_cg_programs_test PRIVATE -Wall -Wextra)
   target_link_options(radical_cg_programs_test PRIVATE -static)
   add_test(NAME cg_programs COMMAND radical_cg_programs_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
+  # against the whole engine with no managed runtime loaded.
+  add_executable(radical_scene_lifetime_test tests/player/scene_lifetime_test.cpp)
+  target_link_libraries(radical_scene_lifetime_test PRIVATE radical_runtime)
+  target_compile_options(radical_scene_lifetime_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_scene_lifetime_test PRIVATE -static)
+  add_test(NAME scene_lifetime COMMAND radical_scene_lifetime_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 elseif(VITA AND RADICAL_VITA_GAME)

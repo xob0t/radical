@@ -20,7 +20,27 @@ using audio::AudioSourceComponent;
 AudioSourceComponent* source_of(intptr_t self) { return object_cast<AudioSourceComponent>(self); }
 
 Component* make_audio_source() { return new AudioSourceComponent(); }
-const bool g_registered = (player::register_component_maker("UnityEngine.AudioSource", make_audio_source), true);
+
+Component* clone_audio_source(const Component* src_c) {
+    auto* dst = new AudioSourceComponent();
+    if (auto* src = dynamic_cast<const AudioSourceComponent*>(src_c)) {
+        dst->enabled = src->enabled;
+        dst->source.volume = src->source.volume;
+        dst->source.pitch = src->source.pitch;
+        dst->source.pan = src->source.pan;
+        dst->source.mute = src->source.mute;
+        dst->source.loop = src->source.loop;
+        dst->source.ignore_listener_pause = src->source.ignore_listener_pause;
+        dst->source.priority = src->source.priority;
+        dst->source.start_frame = src->source.start_frame;
+        dst->clip = src->clip;
+        dst->clip_resolved = (src->clip == nullptr);
+    }
+    return dst;
+}
+
+const bool g_registered =
+    (player::register_component_maker("UnityEngine.AudioSource", make_audio_source, clone_audio_source), true);
 
 // Play events go to the log: the first 32, or all with RADICAL_AUDIO_LOG=1.
 void note_play(const char* what, AudioSourceComponent* s, const AudioClip* clip, double arg) {

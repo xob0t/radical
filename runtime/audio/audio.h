@@ -33,6 +33,7 @@ class AudioSourceComponent final : public Behaviour {
 public:
     AudioSourceComponent();
     ~AudioSourceComponent() override;
+    void on_retire() override;
     Source source;
     AudioClip* clip = nullptr;
     // Whether source.clip is `clip`'s data yet: set_source_clip leaves it to the source's first use.

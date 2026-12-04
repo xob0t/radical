@@ -38,6 +38,7 @@ class Texture2D final : public Texture {
 public:
     Texture2D() : Texture(ClassID::Texture2D, DeferRegister{}) { register_object(); }
     ~Texture2D() override;
+    void on_retire() override;
     int32_t texture_format = 4;  // TextureFormat
     bool readable = true;
     // CPU copy, RGBA8 rows bottom first (Unity's row order) for run-time textures; the decoded
@@ -73,6 +74,7 @@ class RenderTexture final : public Texture {
 public:
     RenderTexture() : Texture(ClassID::RenderTexture, DeferRegister{}) { register_object(); }
     ~RenderTexture() override;
+    void on_retire() override;
     int32_t color_format = 8;   // GraphicsFormat, None for depth-only
     int32_t depth_format = 0;   // GraphicsFormat of the depth/stencil buffer, None for none
     int32_t stencil_format = 0;
@@ -146,6 +148,7 @@ class Mesh final : public Object {
 public:
     Mesh() : Object(ClassID::Mesh, DeferRegister{}) { register_object(); }
     ~Mesh() override;
+    void on_retire() override;
     static constexpr int kChannels = 14;  // VertexAttribute: Position, Normal, Tangent, Color,
                                           // TexCoord0..7, BlendWeight, BlendIndices
 
@@ -238,7 +241,8 @@ private:
 class Shader final : public Object {
 public:
     Shader() : Object(ClassID::Shader, DeferRegister{}) { register_object(); }
-    ~Shader() override { begin_destroy(); }
+    ~Shader() override;
+    void on_retire() override;
     std::shared_ptr<ShaderData> data;
     int maximum_lod = -1;
 };
@@ -259,6 +263,14 @@ public:
 struct MaterialPropertyBlock {
     PropertySheet props;
 };
+// Calls f(texture, ctx) for every texture a live MaterialPropertyBlock holds (bindings/material.cpp; the block
+// registry is locked meanwhile, so f must not create or destroy blocks).
+void for_each_property_block_texture(void (*f)(Texture*, void*), void* ctx);
+// Clears a texture being destroyed from every live MaterialPropertyBlock.
+void forget_texture_in_property_blocks(const Texture* t);
+// TEST-ONLY (tests/player/scene_lifetime_test.cpp): MaterialPropertyBlock.CreateImpl / DestroyImpl.
+MaterialPropertyBlock* create_property_block_for_test();
+void destroy_property_block_for_test(MaterialPropertyBlock* b);
 
 // Live native textures and materials, to clear references when one goes away.
 void forget_texture(Texture* t);

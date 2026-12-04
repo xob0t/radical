@@ -7,6 +7,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -28,13 +30,19 @@ enum class ClassID : int32_t {
     Transform = 4,
     Behaviour = 8,
     Camera = 20,
-    MonoBehaviour = 114,
+    AnimationClip = 74,
     AudioListener = 81,
     AudioSource = 82,
+    AudioClip = 83,
+    AnimatorController = 91,
+    Animator = 95,
+    MonoBehaviour = 114,
+    MonoScript = 115,
+    AnimatorOverrideController = 221,
+    RectTransform = 224,
+    PlayableDirector = 320,
     // Assets (runtime/assets).
     TextAsset = 49,
-    AudioClip = 83,
-    MonoScript = 115,
     // Render objects (runtime/render).
     Material = 21,
     Texture = 27,
@@ -72,6 +80,16 @@ public:
     ClassID class_id;
     std::string name;
     uint32_t hide_flags = 0;
+    // True for assets loaded from non-scene serialized files (prefabs, ScriptableObjects, textures, ...).
+    // False for scene objects, runtime-created objects, and Instantiate clones.
+    bool persistent_asset = false;
+    // Set before OnDisable/OnDestroy callbacks in destroy_immediate to prevent re-entrant destruction.
+    bool destroying = false;
+    // Set when logically destroyed and moved to the graveyard (waiting for a safe point to free native memory).
+    // Managed wrappers immediately see `== null`, registry lookups fail, and holders must treat it as absent.
+    // O(1) read; safe on any raw Object* held across a managed callback within the same frame.
+    bool destroyed = false;
+    bool is_destroyed() const { return destroyed; }
     // Creation number (monotonic) and internal table indices (core/object.cpp).
     uint32_t creation = 0;
     uint32_t slot = 0;
@@ -87,14 +105,19 @@ public:
     std::atomic<void*> wrapper_handle{nullptr};
 
     bool is_component() const;
+    // Called once by retire_object() after begin_destroy() to unlink scene/component/engine references while
+    // keeping the C++ object alive in the graveyard until flush_graveyard().
+    virtual void on_retire() {}
 
 protected:
     struct DeferRegister {};
     Object(ClassID class_id, DeferRegister);
     void register_object();
     void begin_destroy();
+    bool retired_ = false;
 
 private:
+    friend void retire_object(Object* o);
     std::atomic<bool> registered_{false};
     bool deferred_register_ = false;
 };
@@ -103,16 +126,19 @@ class Component : public Object {
 public:
     explicit Component(ClassID id) : Object(id, DeferRegister{}) { register_object(); }
     ~Component() override;
+    void on_retire() override;
     GameObject* game_object = nullptr;
 
 protected:
     Component(ClassID id, DeferRegister) : Object(id, DeferRegister{}) {}
+    void unlink_component();
 };
 
-class Transform final : public Component {
+class Transform : public Component {
 public:
     Transform() : Component(ClassID::Transform, DeferRegister{}) { register_object(); }
     ~Transform() override;
+    void on_retire() override;
     Vector3 local_position{0, 0, 0};
     Quaternion local_rotation{0, 0, 0, 1};
     Vector3 local_scale{1, 1, 1};
@@ -120,7 +146,30 @@ public:
     std::vector<Transform*> children;
 
     Vector3 position() const;  // world position (translation and parent scale/rotation)
+    void set_position(const Vector3& world_pos);
     Quaternion rotation() const;
+    void set_rotation(const Quaternion& world_rot);
+    Vector3 lossy_scale() const;
+    Vector3 transform_vector(const Vector3& local_v) const;  // linear (rotation + scale) into world space
+    void set_parent(Transform* new_parent, bool world_position_stays = true);
+    bool is_child_of(const Transform* ancestor) const;
+
+protected:
+    Transform(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
+    void unlink_transform();
+};
+
+class RectTransform final : public Transform {
+public:
+    RectTransform() : Transform(ClassID::RectTransform, DeferRegister{}) { register_object(); }
+    ~RectTransform() override { begin_destroy(); }
+    Vector2 anchor_min{0.5f, 0.5f};
+    Vector2 anchor_max{0.5f, 0.5f};
+    Vector2 anchored_position{0, 0};
+    Vector2 size_delta{100, 100};
+    Vector2 pivot{0.5f, 0.5f};
+
+    Rect rect() const;
 };
 
 class Behaviour : public Component {
@@ -153,9 +202,137 @@ class MonoBehaviour final : public Behaviour {
 public:
     MonoBehaviour() : Behaviour(ClassID::MonoBehaviour, DeferRegister{}) { register_object(); }
     ~MonoBehaviour() override { begin_destroy(); }
+    int32_t execution_order = 0;
     bool did_awake = false;
     bool did_start = false;
     bool start_pending = false;
+    bool enabled_active = false;   // true while OnEnable has been sent and OnDisable has not
+    bool on_destroy_sent = false;  // true once OnDestroy has been dispatched (guarantees at most once)
+};
+
+class PlayableDirector final : public Behaviour {
+public:
+    PlayableDirector() : Behaviour(ClassID::PlayableDirector, DeferRegister{}) { register_object(); }
+    ~PlayableDirector() override { begin_destroy(); }
+    int32_t playable_asset_id = 0;
+    int32_t initial_state = 1;  // 0 Paused, 1 Playing (playOnAwake)
+    int32_t wrap_mode = 2;      // 0 Hold, 1 Loop, 2 None
+    int32_t update_mode = 1;    // 0 DSPClock, 1 GameTime, 2 UnscaledGameTime, 3 Manual
+    double initial_time = 0.0;
+    double time = 0.0;
+    double duration = 0.0;
+    int32_t play_state = 0;     // 0 Paused, 1 Playing
+    bool graph_active = false;  // true from Play() until Stop(), including while Paused
+    bool started_initial = false;
+    bool tracks_parsed = false;
+
+    Object* playable_asset() const;
+    void set_playable_asset(Object* o);
+
+    // Keyed by instance_id so bindings never dangle across graveyard flushes or Transform->RectTransform upgrades.
+    struct SceneBinding {
+        int32_t key_id = 0;
+        int32_t value_id = 0;
+    };
+    std::vector<SceneBinding> scene_bindings;
+
+    struct ActivationTrackState {
+        int32_t target_id = 0;
+        int32_t post_playback_state = 2;  // 0 Active, 1 Inactive, 2 Revert, 3 LeaveAsIs
+        bool initial_active = false;
+        bool captured_initial = false;
+        struct Clip {
+            double start = 0.0;
+            double end = 0.0;
+        };
+        std::vector<Clip> clips;
+    };
+    std::vector<ActivationTrackState> activation_tracks;
+};
+
+class AnimationClip final : public Object {
+public:
+    AnimationClip() : Object(ClassID::AnimationClip, DeferRegister{}) { register_object(); }
+    ~AnimationClip() override;
+    void on_retire() override;
+    float length = 0.0f;
+    float sample_rate = 60.0f;
+    bool legacy = false;
+    bool loop_time = false;
+};
+
+class RuntimeAnimatorController final : public Object {
+public:
+    explicit RuntimeAnimatorController(ClassID id = ClassID::AnimatorController) : Object(id, DeferRegister{}) {
+        register_object();
+    }
+    ~RuntimeAnimatorController() override;
+    void on_retire() override;
+
+    struct State {
+        uint32_t name_hash = 0;
+        uint32_t path_hash = 0;
+        uint32_t full_path_hash = 0;
+        uint32_t tag_hash = 0;
+        float speed = 1.0f;
+        bool loop = false;
+        uint32_t clip_index = 0xffffffffu;
+    };
+    struct Layer {
+        uint32_t state_machine_index = 0;
+        uint32_t default_state_index = 0;
+        std::vector<State> states;
+    };
+    std::vector<Layer> layers;
+    std::vector<AnimationClip*> clips;
+
+    // For AnimatorOverrideController (ClassID 221):
+    RuntimeAnimatorController* base_controller = nullptr;
+    std::vector<std::pair<AnimationClip*, AnimationClip*>> overrides;
+
+    const std::vector<Layer>& effective_layers() const;
+    AnimationClip* resolve_clip(uint32_t clip_index) const;
+};
+
+class Animator final : public Behaviour {
+public:
+    Animator() : Behaviour(ClassID::Animator, DeferRegister{}) { register_object(); }
+    ~Animator() override { begin_destroy(); }
+    RuntimeAnimatorController* controller = nullptr;
+    // Keyed by instance id, like PlayableDirector::playable_asset_id: an avatar retired or freed by the graveyard
+    // reads as null instead of dangling.
+    int32_t avatar_id = 0;
+    Object* avatar() const;
+    void set_avatar(Object* o);
+    int32_t culling_mode = 0;
+    int32_t update_mode = 0;  // 0 Normal, 1 AnimatePhysics, 2 UnscaledTime
+    float speed = 1.0f;
+    bool apply_root_motion = false;
+
+    struct LayerState {
+        int32_t state_index = -1;
+        uint32_t state_hash = 0;
+        float normalized_time = 0.0f;
+        int32_t next_state_index = -1;
+        uint32_t next_state_hash = 0;
+        float next_normalized_time = 0.0f;
+        float transition_duration = 0.0f;
+        float transition_time = 0.0f;
+    };
+    std::vector<LayerState> layer_states;
+
+    void ensure_initialized();
+    void play(int32_t state_hash, int32_t layer, float normalized_time);
+    void cross_fade_in_fixed_time(int32_t state_hash, float fixed_transition_duration, int32_t layer,
+                                  float fixed_time_offset, float normalized_transition_time);
+    void advance(float dt, float unscaled_dt);
+    bool has_state(int32_t layer, int32_t state_hash) const;
+    bool is_in_transition(int32_t layer) const;
+    float transition_progress(int32_t layer) const;
+    const RuntimeAnimatorController::State* current_state(int32_t layer, float* out_norm_time = nullptr);
+    const RuntimeAnimatorController::State* next_state(int32_t layer, float* out_norm_time = nullptr);
+    AnimationClip* current_clip(int32_t layer, float* out_weight = nullptr);
+    AnimationClip* next_clip(int32_t layer, float* out_weight = nullptr);
 };
 
 // A native object of a class we do not model yet. Keeps identity so later icalls on it
@@ -173,14 +350,38 @@ class GameObject final : public Object {
 public:
     GameObject() : Object(ClassID::GameObject, DeferRegister{}) { register_object(); }
     ~GameObject() override;
+    void on_retire() override;
     std::vector<Component*> components;  // components[0] is the Transform
     bool active = true;
     int32_t layer = 0;
     std::string tag = "Untagged";
+    // Scene handle: >0 for a loaded build/runtime scene, -1 for DontDestroyOnLoad, 0 unassigned.
+    int32_t scene_handle = 0;
 
     Transform* transform() const;
     void add_component(Component* c);
+
+private:
+    void unlink_game_object();
 };
+
+// Lifetime invariant (graveyard):
+// Destroy/DestroyImmediate and component upgrades (Transform -> RectTransform) never `delete` a native Object
+// inline while any native call frame might still hold a raw Object* across a managed callback. Instead,
+// retire_object() marks the object destroyed, unregisters it (managed `== null`, find_object/object_from_ptr
+// return null), unlinks it from scene/component/engine lists via on_retire(), and queues its memory in the
+// graveyard. Native memory is freed only at safe points via flush_graveyard():
+//   1. Frame boundary after rendering, draw-queue resolution, end-of-frame coroutines, and all dispatch.
+//   2. End of a top-level scene load or unload that is not nested inside a managed callback.
+//   3. Player shutdown.
+// Every holder keeping a raw Object* across callbacks must treat `obj->is_destroyed()` as absent.
+void retire_object(Object* o);
+void flush_graveyard();
+size_t graveyard_size();
+// Runs at the start of every flush that frees something, for holders that keep raw pointers across
+// frames (the renderer's draw queue) to let go of destroyed objects first. One hook.
+using GraveyardFlushHook = void (*)();
+void set_graveyard_flush_hook(GraveyardFlushHook hook);
 
 // Offset of Object::instance_id inside every native object.
 int32_t instance_id_offset();
@@ -248,6 +449,51 @@ template <class T>
 T* object_cast(intptr_t ptr) {
     return dynamic_cast<T*>(object_from_ptr(ptr));
 }
+
+// Native backing for UnityEngine.RectOffset (referenced via managed m_Ptr).
+struct NativeRectOffset {
+    int32_t left = 0;
+    int32_t right = 0;
+    int32_t top = 0;
+    int32_t bottom = 0;
+};
+NativeRectOffset* create_rect_offset(int32_t left = 0, int32_t right = 0, int32_t top = 0, int32_t bottom = 0);
+NativeRectOffset* rect_offset_from_ptr(intptr_t ptr);
+void destroy_rect_offset(intptr_t ptr);
+
+// Native backing for UnityEngine.AnimationCurve (referenced via managed m_Ptr).
+struct NativeKeyframe {
+    float time = 0.0f;
+    float value = 0.0f;
+    float in_tangent = 0.0f;
+    float out_tangent = 0.0f;
+    int32_t weighted_mode = 0;
+    float in_weight = 0.0f;
+    float out_weight = 0.0f;
+};
+static_assert(sizeof(NativeKeyframe) == 28, "UnityEngine.Keyframe layout");
+
+struct NativeAnimationCurve {
+    // Unity marks AnimationCurve bindings thread-safe; guard all reads/writes with `mutex`.
+    mutable std::mutex mutex;
+    std::vector<NativeKeyframe> keys;
+    int32_t pre_wrap_mode = 8;   // UnityEngine.WrapMode.ClampForever
+    int32_t post_wrap_mode = 8;  // UnityEngine.WrapMode.ClampForever
+    int32_t rotation_order = 4;
+
+    NativeAnimationCurve() = default;
+    NativeAnimationCurve(const NativeAnimationCurve&) = delete;
+    NativeAnimationCurve& operator=(const NativeAnimationCurve&) = delete;
+
+    float evaluate(float time) const;
+    int32_t add_key(const NativeKeyframe& key);
+    int32_t add_key_locked(const NativeKeyframe& key);
+};
+NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys = nullptr, size_t count = 0,
+                                             int32_t pre_wrap = 8, int32_t post_wrap = 8, int32_t rot_order = 4);
+std::shared_ptr<NativeAnimationCurve> acquire_animation_curve(intptr_t ptr);
+NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr);
+void destroy_animation_curve(intptr_t ptr);
 
 // TEST-ONLY (tests/core/object_test.cpp): suppresses the debug assert for destroying an Object while holding
 // an ObjectSnapshot so the AB-BA deadlock-avoidance test can run in Debug builds.

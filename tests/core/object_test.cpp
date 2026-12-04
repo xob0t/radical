@@ -2,9 +2,11 @@
 // - all_objects() and objects_of_class_raw() do not leak g_active_snapshots on bad_alloc;
 // - Object::register_object() does not corrupt g_live_count or tables on bad_alloc;
 // - ObjectSnapshot is non-movable;
-// - two threads each holding an ObjectSnapshot and each destroying an Object do not AB-BA deadlock.
+// - two threads each holding an ObjectSnapshot and each destroying an Object do not AB-BA deadlock;
+// - the graveyard lifetime model, SetParent's scale under rotation and AnimationCurve evaluation.
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -251,6 +253,330 @@ int main() {
         std::thread killer([b] { delete b; });
         killer.join();
         expect(object_from_ptr(pb) == nullptr, "object_from_ptr() invalidates cache after cross-thread destroy");
+    }
+
+    // 9. RectTransform as GameObject's Transform and Transform::set_parent scene_handle propagation.
+    {
+        auto* parent_go = new GameObject();
+        parent_go->scene_handle = -1;  // DontDestroyOnLoad
+        auto* parent_rt = new RectTransform();
+        parent_rt->size_delta = {200.0f, 100.0f};
+        parent_rt->pivot = {0.5f, 0.5f};
+        parent_go->add_component(parent_rt);
+
+        auto* child_go = new GameObject();
+        child_go->scene_handle = 1;
+        auto* child_t = new Transform();
+        child_go->add_component(child_t);
+
+        auto* grand_go = new GameObject();
+        grand_go->scene_handle = 1;
+        auto* grand_t = new Transform();
+        grand_go->add_component(grand_t);
+        grand_t->set_parent(child_t, false);
+
+        expect(parent_go->transform() == parent_rt && parent_rt->is_component(),
+               "RectTransform serves as GameObject::transform() and is a Component");
+        const Rect r = parent_rt->rect();
+        expect(r.x == -100.0f && r.y == -50.0f && r.width == 200.0f && r.height == 100.0f,
+               "RectTransform::rect() computes bounds from size_delta and pivot");
+
+        child_t->set_parent(parent_rt, false);
+        expect(child_t->is_child_of(parent_rt) && grand_t->is_child_of(parent_rt),
+               "Transform::set_parent links hierarchy and is_child_of");
+        expect(child_go->scene_handle == -1 && grand_go->scene_handle == -1,
+               "Transform::set_parent propagates parent's scene_handle to the moved subtree");
+
+        delete grand_go;
+        delete child_go;
+        delete parent_go;
+    }
+
+    // 10. Animator state lookup, override clip resolution, and time advance.
+    {
+        auto* clip_orig = new AnimationClip();
+        clip_orig->length = 0.5f;
+        auto* clip_over = new AnimationClip();
+        clip_over->length = 2.0f;
+
+        auto* base_ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+        base_ctrl->clips.push_back(clip_orig);
+        RuntimeAnimatorController::Layer layer;
+        RuntimeAnimatorController::State st;
+        st.name_hash = 0x12345678u;
+        st.clip_index = 0;
+        st.speed = 1.0f;
+        layer.states.push_back(st);
+        base_ctrl->layers.push_back(layer);
+
+        auto* over_ctrl = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+        over_ctrl->base_controller = base_ctrl;
+        over_ctrl->overrides.push_back({clip_orig, clip_over});
+
+        auto* anim = new Animator();
+        anim->controller = over_ctrl;
+        anim->play(int32_t(0x12345678u), 0, 0.0f);
+        anim->advance(0.5f, 0.5f);
+        float nt = 0.0f;
+        const auto* cur_st = anim->current_state(0, &nt);
+        expect(anim->is_component() && cur_st != nullptr && anim->current_clip(0) == clip_over,
+               "Animator resolves current state and AnimatorOverrideController clip");
+        expect(nt > 0.24f && nt < 0.26f, "Animator::advance scales normalized_time by resolved clip length");
+
+        delete anim;
+        delete over_ctrl;
+        delete base_ctrl;
+        delete clip_over;
+        delete clip_orig;
+    }
+
+    // 11. Transform::set_parent(..., world_position_stays=true) preserves position, rotation, and lossy scale.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        auto* p = new Transform();
+        p->local_position = {10.0f, -5.0f, 2.0f};
+        p->local_scale = {2.0f, 4.0f, 0.5f};
+
+        auto* c = new Transform();
+        c->local_position = {14.0f, 3.0f, 5.0f};
+        c->local_scale = {3.0f, 6.0f, 1.5f};
+
+        c->set_parent(p, true);
+        Vector3 wp = c->position();
+        Vector3 ws = c->lossy_scale();
+        expect(approx(wp.x, 14.0f) && approx(wp.y, 3.0f) && approx(wp.z, 5.0f),
+               "Transform::set_parent(parent, true) preserves world position");
+        expect(approx(ws.x, 3.0f) && approx(ws.y, 6.0f) && approx(ws.z, 1.5f),
+               "Transform::set_parent(parent, true) preserves lossy scale");
+        expect(approx(c->local_scale.x, 1.5f) && approx(c->local_scale.y, 1.5f) && approx(c->local_scale.z, 3.0f),
+               "Transform::set_parent(parent, true) computes local_scale relative to parent");
+
+        c->set_parent(nullptr, true);
+        wp = c->position();
+        ws = c->lossy_scale();
+        expect(approx(wp.x, 14.0f) && approx(wp.y, 3.0f) && approx(wp.z, 5.0f) &&
+                   approx(ws.x, 3.0f) && approx(ws.y, 6.0f) && approx(ws.z, 1.5f),
+               "Transform::set_parent(nullptr, true) preserves world position and lossy scale");
+
+        delete c;
+        delete p;
+    }
+
+    // 12. Animator::cross_fade_in_fixed_time honours fixedTimeOffset (seconds) and normalizedTransitionTime.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        auto* clip_a = new AnimationClip();
+        clip_a->length = 1.0f;
+        auto* clip_b = new AnimationClip();
+        clip_b->length = 4.0f;
+
+        auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+        ctrl->clips.push_back(clip_a);
+        ctrl->clips.push_back(clip_b);
+        RuntimeAnimatorController::Layer layer;
+        RuntimeAnimatorController::State s0;
+        s0.name_hash = 100u;
+        s0.clip_index = 0;
+        s0.speed = 1.0f;
+        RuntimeAnimatorController::State s1;
+        s1.name_hash = 200u;
+        s1.clip_index = 1;
+        s1.speed = 1.0f;
+        layer.states.push_back(s0);
+        layer.states.push_back(s1);
+        ctrl->layers.push_back(layer);
+
+        auto* anim = new Animator();
+        anim->controller = ctrl;
+        anim->play(100, 0, 0.0f);
+        // Crossfade over 1.0s starting at 50% transition progress, 1.0s into clip_b (length 4.0s -> 0.25 normalized).
+        anim->cross_fade_in_fixed_time(200, 1.0f, 0, 1.0f, 0.5f);
+        float next_nt = 0.0f;
+        const auto* ns = anim->next_state(0, &next_nt);
+        expect(anim->is_in_transition(0) && ns != nullptr && ns->name_hash == 200u && anim->next_clip(0) == clip_b,
+               "Animator::cross_fade_in_fixed_time enters transition to target state and clip");
+        expect(approx(next_nt, 0.25f),
+               "Animator::cross_fade_in_fixed_time converts fixedTimeOffset seconds into normalized time");
+        // Advance 0.4s: still in transition (0.5 + 0.4 = 0.9 < 1.0).
+        anim->advance(0.4f, 0.4f);
+        expect(anim->is_in_transition(0), "Animator remains in transition while transition_time < duration");
+        // Advance 0.2s: transition completes (0.9 + 0.2 = 1.1 >= 1.0); target state promoted with 0.25 + 0.6/4 = 0.40.
+        anim->advance(0.2f, 0.2f);
+        float cur_nt = 0.0f;
+        const auto* cs = anim->current_state(0, &cur_nt);
+        expect(!anim->is_in_transition(0) && cs != nullptr && cs->name_hash == 200u && approx(cur_nt, 0.40f),
+               "Animator promotes next state when fixed-time transition finishes");
+
+        // Zero duration switches immediately and applies fixedTimeOffset.
+        anim->cross_fade_in_fixed_time(100, 0.0f, 0, 0.3f, 0.0f);
+        cs = anim->current_state(0, &cur_nt);
+        expect(!anim->is_in_transition(0) && cs != nullptr && cs->name_hash == 100u && approx(cur_nt, 0.3f),
+               "Animator::cross_fade_in_fixed_time with zero duration switches immediately at fixedTimeOffset");
+
+        delete anim;
+        delete ctrl;
+        delete clip_b;
+        delete clip_a;
+    }
+
+    // 13. NativeRectOffset and NativeAnimationCurve storage, evaluation, and lifetime safety.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        NativeRectOffset* ro = create_rect_offset(30, 10, 5, 15);
+        intptr_t ro_ptr = reinterpret_cast<intptr_t>(ro);
+        NativeRectOffset* found_ro = rect_offset_from_ptr(ro_ptr);
+        expect(found_ro == ro && found_ro->left == 30 && found_ro->right == 10 && found_ro->top == 5 &&
+                   found_ro->bottom == 15,
+               "NativeRectOffset stores padding values and resolves by pointer");
+        destroy_rect_offset(ro_ptr);
+        expect(rect_offset_from_ptr(ro_ptr) == nullptr, "NativeRectOffset invalidates after destroy");
+
+        NativeKeyframe ks[2] = {};
+        ks[0].time = 0.0f;
+        ks[0].value = 0.0f;
+        ks[0].out_tangent = 2.0f;
+        ks[1].time = 1.0f;
+        ks[1].value = 2.0f;
+        ks[1].in_tangent = 2.0f;
+        NativeAnimationCurve* curve = create_animation_curve(ks, 2, 8, 2);
+        intptr_t c_ptr = reinterpret_cast<intptr_t>(curve);
+        expect(animation_curve_from_ptr(c_ptr) == curve && approx(curve->evaluate(0.5f), 1.0f) &&
+                   approx(curve->evaluate(-1.0f), 0.0f) && approx(curve->evaluate(1.25f), 0.5f),
+               "NativeAnimationCurve evaluates linear/Hermite segments and wrap modes");
+        destroy_animation_curve(c_ptr);
+        expect(animation_curve_from_ptr(c_ptr) == nullptr, "NativeAnimationCurve invalidates after destroy");
+    }
+
+    // 14. Destroyed instance_id is never resolved after slot reuse.
+    {
+        auto* first = new Placeholder();
+        const int32_t first_id = first->instance_id;
+        delete first;
+        auto* second = new Placeholder();
+        expect(find_object(first_id) == nullptr && find_object(second->instance_id) == second &&
+                   second->instance_id != first_id,
+               "find_object() rejects destroyed instance_id even after slot reuse");
+        delete second;
+    }
+
+    // 15. Graveyard lifetime: a retired object is logically gone at once (lookups fail, lists drop it,
+    //     holders keyed by id see nothing) but its memory stays readable until flush_graveyard().
+    {
+        flush_graveyard();
+        auto* go = new GameObject();
+        auto* t = new Transform();
+        go->add_component(t);
+        auto* child_go = new GameObject();
+        auto* child_t = new Transform();
+        child_go->add_component(child_t);
+        child_t->set_parent(t, false);
+        auto* pd = new PlayableDirector();
+        go->add_component(pd);
+        auto* asset = new Placeholder();
+        pd->set_playable_asset(asset);
+        expect(pd->playable_asset() == asset, "PlayableDirector resolves a live playable asset by id");
+
+        const int32_t child_id = child_go->instance_id;
+        const intptr_t child_ptr = reinterpret_cast<intptr_t>(child_go);
+        retire_object(child_t);
+        retire_object(child_go);
+        retire_object(asset);
+        expect(child_go->is_destroyed() && child_t->is_destroyed() && asset->is_destroyed(),
+               "retire_object() marks objects destroyed");
+        expect(find_object(child_id) == nullptr && object_from_ptr(child_ptr) == nullptr,
+               "a retired object no longer resolves by instance id or pointer");
+        expect(t->children.empty() && child_t->parent == nullptr && child_go->components.empty(),
+               "a retired Transform leaves its parent's children and its GameObject's components");
+        expect(pd->playable_asset() == nullptr, "a director's retired playable asset reads as absent");
+        expect(graveyard_size() == 3, "retired objects wait in the graveyard");
+        // Memory still valid: reading fields of the retired objects is defined until the flush.
+        expect(child_go->name.empty() && child_t->local_scale.x == 1.0f,
+               "retired objects stay readable before the flush");
+        retire_object(child_go);
+        expect(graveyard_size() == 3, "retiring an object twice is a no-op");
+        flush_graveyard();
+        expect(graveyard_size() == 0, "flush_graveyard() frees every retired object");
+
+        retire_object(pd);
+        expect(go->components.size() == 1 && go->components[0] == t, "a retired component leaves its GameObject");
+        flush_graveyard();
+        delete t;
+        delete go;
+    }
+
+    // 16. SetParent(parent, true) with rotation under a non-uniform parent: the new local scale is
+    //     measured along the new local axes of parent^-1 * childWorld, as Unity does.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        auto len = [](const Vector3& v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); };
+        auto* p = new Transform();
+        p->local_scale = {2.0f, 1.0f, 1.0f};
+        auto* c = new Transform();
+        const float h = std::sqrt(0.5f);
+        c->local_rotation = {0.0f, 0.0f, h, h};  // 90 degrees around Z
+        c->local_position = {1.0f, 2.0f, 3.0f};
+        c->set_parent(p, true);
+        const Vector3 bx = c->transform_vector({1.0f, 0.0f, 0.0f});
+        const Vector3 by = c->transform_vector({0.0f, 1.0f, 0.0f});
+        const Vector3 bz = c->transform_vector({0.0f, 0.0f, 1.0f});
+        expect(approx(len(bx), 1.0f) && approx(len(by), 1.0f) && approx(len(bz), 1.0f),
+               "SetParent(true): a 90-degree Z child under a (2,1,1) parent keeps world basis lengths (1,1,1)");
+        expect(approx(c->local_scale.x, 1.0f) && approx(c->local_scale.y, 0.5f) && approx(c->local_scale.z, 1.0f),
+               "SetParent(true): local scale (1,0.5,1) along the rotated local axes");
+        const Vector3 wp = c->position();
+        expect(approx(wp.x, 1.0f) && approx(wp.y, 2.0f) && approx(wp.z, 3.0f), "SetParent(true): world position kept");
+        const Quaternion wr = c->rotation();
+        expect(approx(std::fabs(wr.z), h) && approx(std::fabs(wr.w), h), "SetParent(true): world rotation kept");
+        delete c;
+        delete p;
+    }
+
+    // 17. AnimationCurve: stepped boundaries and weighted (Bezier) tangents, against hand-computed values.
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        const float inf = INFINITY;
+        // Stepped: 0 on [0,1), 5 on [1,2), 10 at 2 (the next key's value at exactly its time).
+        NativeKeyframe st[3] = {};
+        st[0].time = 0.0f, st[0].value = 0.0f, st[0].out_tangent = inf;
+        st[1].time = 1.0f, st[1].value = 5.0f, st[1].in_tangent = inf, st[1].out_tangent = inf;
+        st[2].time = 2.0f, st[2].value = 10.0f, st[2].in_tangent = inf;
+        NativeAnimationCurve* stepped = create_animation_curve(st, 3);
+        expect(approx(stepped->evaluate(0.5f), 0.0f) && approx(stepped->evaluate(0.999f), 0.0f),
+               "stepped curve holds the previous key's value inside a segment");
+        expect(approx(stepped->evaluate(1.0f), 5.0f), "stepped curve takes the next key's value at its exact time");
+        expect(approx(stepped->evaluate(1.5f), 5.0f) && approx(stepped->evaluate(2.0f), 10.0f),
+               "stepped curve takes the final key's value at its exact time");
+        destroy_animation_curve(reinterpret_cast<intptr_t>(stepped));
+
+        // Weights 1/3 on both sides are Unity's unweighted Hermite: smoothstep for flat tangents.
+        NativeKeyframe wk[2] = {};
+        wk[0].time = 0.0f, wk[0].value = 0.0f, wk[0].weighted_mode = 2, wk[0].out_weight = 1.0f / 3.0f;
+        wk[1].time = 1.0f, wk[1].value = 1.0f, wk[1].weighted_mode = 1, wk[1].in_weight = 1.0f / 3.0f;
+        NativeAnimationCurve* third = create_animation_curve(wk, 2);
+        expect(approx(third->evaluate(0.25f), 0.15625f) && approx(third->evaluate(0.5f), 0.5f),
+               "weights of 1/3 evaluate as the unweighted Hermite segment");
+        destroy_animation_curve(reinterpret_cast<intptr_t>(third));
+
+        // outWeight 1, inWeight 0, flat tangents: x(s) = 1 - (1-s)^3, y(s) = 3s^2 - 2s^3.
+        //   s = 0.5 -> (0.875, 0.5); s = 0.2 -> (0.488, 0.104).
+        wk[0].out_weight = 1.0f;
+        wk[1].in_weight = 0.0f;
+        NativeAnimationCurve* skew = create_animation_curve(wk, 2);
+        expect(approx(skew->evaluate(0.875f), 0.5f) && approx(skew->evaluate(0.488f), 0.104f),
+               "weighted tangents evaluate as a cubic Bezier in time and value");
+        destroy_animation_curve(reinterpret_cast<intptr_t>(skew));
+
+        // Same weights, outTangent 2: P1.y = 0 + 1*1*2 = 2, so at s = 0.5:
+        //   y = 3(0.25)(0.5)(2) + 3(0.5)(0.25)(1) + 0.125 = 0.75 + 0.375 + 0.125 = 1.25 at x = 0.875.
+        wk[0].out_tangent = 2.0f;
+        NativeAnimationCurve* sloped = create_animation_curve(wk, 2);
+        expect(approx(sloped->evaluate(0.875f), 1.25f), "weighted tangent slope scales the Bezier control point");
+        // A held curve outlives Internal_Destroy until its holder lets go.
+        const intptr_t sloped_ptr = reinterpret_cast<intptr_t>(sloped);
+        std::shared_ptr<NativeAnimationCurve> held = acquire_animation_curve(sloped_ptr);
+        destroy_animation_curve(sloped_ptr);
+        expect(held && acquire_animation_curve(sloped_ptr) == nullptr && approx(held->evaluate(0.875f), 1.25f),
+               "acquire_animation_curve() keeps a destroyed curve alive for its holder");
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);

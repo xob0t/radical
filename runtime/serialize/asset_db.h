@@ -94,6 +94,9 @@ public:
     // Resources.Load(path): every container entry whose path matches (case-insensitive).
     // Unity keeps several objects per path when their types differ (e.g. a Texture2D and its Sprite).
     std::vector<ObjectHandle> find_resources(const std::string& path);
+    // Resources.LoadAll(path): every container entry whose path equals `path` or starts with `path + "/"`
+    // (or all entries when `path` is empty).
+    std::vector<ObjectHandle> find_resources_prefix(const std::string& path);
 
 private:
     struct Cached {
