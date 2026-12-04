@@ -3,7 +3,7 @@
 #
 #   bash tools/recovered/vita_emu.sh --vpk <file> --out <dir> [--instance 44] [--seconds 120] [--frames N]
 #                                    [--env NAME=VALUE]... [--input <script>] [--clear-saves] [--keep-cache]
-#                                    [--shots 3]
+#                                    [--shots 3] [--stage-request <ux0 file> --stage-lock <name>]
 #   bash tools/recovered/vita_emu.sh --probes --vpk <file> --out <dir> [--instance 42] [--seconds 90] [--keep-cache]
 #                                    [--data NAME] [--results NAME] [--shots 3]
 #
@@ -19,6 +19,18 @@
 # run.txt so the host empties only this game's save folder before starting, and checks for its `saves cleared:` log
 # line. --keep-cache keeps the previous run's GXP shader cache. Results: <out>/<run>/, this game's saves in
 # <out>/<run>/saves/<product>/.
+# RADICAL_DATA and RADICAL_SCHEMAS (--env) name the version folders a port's run tool holds; they win over
+# radical-game.txt's data and schemas in the guest, pass the same checks (a trailing slash is dropped), and RADICAL_DATA
+# must be its own real path on green: no link a publish can switch, in any spelling.
+# --stage-request names a port's stage request on green, the one commit point of its staged versions: lines
+# `data <ux0:radical-data/... folder>` and optionally `schemas <folder>` (# comments allowed). A port's stager writes it
+# atomically under /opt/vita3k/radical/locks/<--stage-lock>.lock once every folder it names is in place. The remote
+# session takes that lock, reads the request once, takes a shared flock on each named folder's <folder>.hold, checks
+# that the flock is on the .hold still in place and that the folder is still there (any failure stops the run), and
+# lets the lock go; the session keeps the holds until the container ends, and the container takes and checks the same
+# holds before Vita3K starts, so the emulator holds its data itself, however the session ends. The guest gets the held
+# folders as RADICAL_DATA and RADICAL_SCHEMAS (in run.txt). A stager deletes a version only after an exclusive
+# non-blocking flock on its .hold.
 # The run passes (exit 0) only when this invocation's results came back and the guest's radical.log is this run's
 # (it names the run ID this script put in run.txt) and ends with "RESULT exit 0". With --frames, the icall report must
 # also say that many frames completed. Otherwise it exits 1 and says why (tools/recovered/vita_result.py decides).
@@ -58,6 +70,8 @@ CLEAR_SAVES=
 PROBES=
 DATA_NAME=
 RESULTS=
+STAGE_REQ=
+STAGE_LOCK=
 ENVS=()
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
@@ -93,6 +107,8 @@ while [ $# -gt 0 ]; do
     --probes) PROBES=1; shift ;;
     --data) DATA_NAME="$2"; shift 2 ;;
     --results) RESULTS="$2"; shift 2 ;;
+    --stage-request) STAGE_REQ="$2"; shift 2 ;;
+    --stage-lock) STAGE_LOCK="$2"; shift 2 ;;
     --inner) INNER=1; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
@@ -101,8 +117,8 @@ if [ -n "$PROBES" ]; then
   N=${N:-42}; SECS=${SECS:-90}
   OWNER_TAG='radical vita-engine probes'
   HOLDER='radical: vita-engine probes'
-  [ -z "$FRAMES$INPUT$CLEAR_SAVES" ] && [ ${#ENVS[@]} -eq 0 ] ||
-    { echo "--frames, --env, --input and --clear-saves are for a game VPK, not --probes" >&2; exit 2; }
+  [ -z "$FRAMES$INPUT$CLEAR_SAVES$STAGE_REQ$STAGE_LOCK" ] && [ ${#ENVS[@]} -eq 0 ] ||
+    { echo "--frames, --env, --input, --clear-saves and --stage-request are for a game VPK, not --probes" >&2; exit 2; }
   [ -z "$DATA_NAME" ] || [[ "$DATA_NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--data takes a plain name" >&2; exit 2; }
   [ -z "$RESULTS" ] || [[ "$RESULTS" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--results takes a plain name" >&2; exit 2; }
 else
@@ -121,6 +137,10 @@ fi
   { echo "--seconds and --shots take positive numbers" >&2; exit 2; }
 [ -z "$FRAMES" ] || [[ "$FRAMES" =~ ^[0-9]+$ ]] || { echo "--frames takes a non-negative number" >&2; exit 2; }
 [[ "$LOCK_WAIT" =~ ^[0-9]+$ ]] || { echo "bad RADICAL_EMU_LOCK_WAIT: $LOCK_WAIT" >&2; exit 2; }
+{ [ -z "$STAGE_REQ" ] && [ -z "$STAGE_LOCK" ]; } || { [ -n "$STAGE_REQ" ] && [ -n "$STAGE_LOCK" ]; } ||
+  { echo "--stage-request and --stage-lock go together" >&2; exit 2; }
+[ -z "$STAGE_LOCK" ] || [[ "$STAGE_LOCK" =~ ^stage-[A-Za-z0-9_.-]+$ ]] ||
+  { echo "--stage-lock takes a lock name stage-<letters, digits, _.->, not $STAGE_LOCK" >&2; exit 2; }
 [[ "$MEMMAP" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "bad MEMMAP: $MEMMAP" >&2; exit 2; }
 [[ "$EMU_IMG" =~ ^[A-Za-z0-9_.:/-]+$ ]] || { echo "bad EMU_IMG: $EMU_IMG" >&2; exit 2; }
 [ "$TP_ROOT" != "/" ] && [[ "$TP_ROOT" =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ ! "$TP_ROOT" =~ (^|/)\.\.(/|$) ]] ||
@@ -179,6 +199,15 @@ EOF
 )
 DATA_DIR=${DATA_DIR%$'\r'}  # Windows Python ends its line with CR LF
 [[ "$TITLE" =~ ^[A-Z]{4}[0-9]{5}$ ]] || { echo "$VPK's param.sfo has no TITLE_ID of four capital letters and five digits" >&2; exit 1; }
+# Inside ux0:radical-data, as pack.py requires (a safe eboot can't open ux0:app; ux0:data is per instance here): no
+# '.' or '..' part and no empty one. The guest checks the same (hosts/vita/game_main.cpp, staged_folder).
+staged_folder() {
+  [[ "$1" =~ ^ux0:radical-data/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/?$ ]] && [[ ! "$1" =~ (^|/)\.\.?(/|$) ]]
+}
+DATA_HELD=0
+SCHEMAS_DIR=
+SCHEMAS_HOST=-
+STAGE_REQ_HOST=-
 if [ -n "$PROBES" ]; then
   OUT_REL=${RESULTS:-radical-engine}
   DATA_DIR=-
@@ -189,10 +218,34 @@ if [ -n "$PROBES" ]; then
   fi
 else
   OUT_REL="radical-game/$TITLE"
-  # Inside ux0:radical-data, as pack.py requires (a safe eboot can't open ux0:app; ux0:data is per instance here).
-  [[ "$DATA_DIR" =~ ^ux0:radical-data/[A-Za-z0-9_./-]+$ ]] && [[ ! "$DATA_DIR" =~ (^|/)\.\.(/|$) ]] ||
+  staged_folder "$DATA_DIR" ||
     { echo "radical-game.txt's data '$DATA_DIR' is not a folder inside ux0:radical-data" >&2; exit 1; }
+  # RADICAL_DATA and RADICAL_SCHEMAS (--env) win over radical-game.txt's data and schemas in the guest: a port's run
+  # tool names the version folders it holds. They pass the same check, lose a trailing slash (here and in run.txt),
+  # and the preflight on green looks at the folders the game will read.
+  for i in "${!ENVS[@]}"; do
+    e=${ENVS[$i]}
+    case "$e" in
+      RADICAL_DATA=*) DATA_DIR=${e#RADICAL_DATA=}; DATA_HELD=1
+        staged_folder "$DATA_DIR" ||
+          { echo "--env RADICAL_DATA '$DATA_DIR' is not a folder inside ux0:radical-data" >&2; exit 2; }
+        DATA_DIR=${DATA_DIR%/}; ENVS[$i]=RADICAL_DATA=$DATA_DIR ;;
+      RADICAL_SCHEMAS=*) SCHEMAS_DIR=${e#RADICAL_SCHEMAS=}
+        staged_folder "$SCHEMAS_DIR" ||
+          { echo "--env RADICAL_SCHEMAS '$SCHEMAS_DIR' is not a folder inside ux0:radical-data" >&2; exit 2; }
+        SCHEMAS_DIR=${SCHEMAS_DIR%/}; ENVS[$i]=RADICAL_SCHEMAS=$SCHEMAS_DIR ;;
+    esac
+  done
+  if [ -n "$STAGE_REQ" ]; then
+    staged_folder "$STAGE_REQ" && [[ "$STAGE_REQ" != */ ]] ||
+      { echo "--stage-request '$STAGE_REQ' is not a file inside ux0:radical-data" >&2; exit 2; }
+    [ "$DATA_HELD" = 0 ] && [ -z "$SCHEMAS_DIR" ] ||
+      { echo "--stage-request names the data and schemas folders; give no --env RADICAL_DATA or RADICAL_SCHEMAS" >&2; exit 2; }
+    STAGE_REQ_HOST=/opt/vita3k/data/Vita3K/ux0/${STAGE_REQ#ux0:}
+  fi
+  DATA_DIR=${DATA_DIR%/}
   DATA_HOST=/opt/vita3k/data/Vita3K/ux0/${DATA_DIR#ux0:}
+  [ -z "$SCHEMAS_DIR" ] || SCHEMAS_HOST=/opt/vita3k/data/Vita3K/ux0/${SCHEMAS_DIR#ux0:}
   for e in "${ENVS[@]}"; do
     case "$e" in RADICAL_BENCH_ENTRY=?*) DATA_HOST= ;; esac  # a microbenchmark reads no game data
   done
@@ -259,6 +312,10 @@ MEMMAP=${13}
 EMU_IMG=${14}
 TP_ROOT=${15}
 TP_LOCK=${16}
+DATA_HELD=${17}
+SCHEMAS_HOST=${18}
+STAGE_REQ_HOST=${19}
+STAGE_LOCK=${20}
 NAME="vita3k-$N"
 APP="/opt/vita3k/data/Vita3K/ux0/app/$TITLE"
 OUT="/opt/vita3k/inst/$N/ux0-data/$OUT_REL"
@@ -299,8 +356,91 @@ fi
 exec 9>"/opt/vita3k/radical/locks/app-$TITLE.lock"
 flock -w "$LOCK_WAIT" 9 || { echo "the title $TITLE stayed held on green (another run of it)" >&2; exit 75; }
 
-if [ -n "$DATA_HOST" ] && [ ! -f "$DATA_HOST/globalgamemanagers" ]; then
-  echo "no game data at $DATA_DIR on green; stage it with the game port'\''s tool" >&2
+STAGE_ROOT=/opt/vita3k/data/Vita3K/ux0/radical-data
+under_stage_root() {
+  local r
+  r=$(realpath -e -- "$1" 2>/dev/null) || return 1
+  case "$r" in "$STAGE_ROOT"/*) return 0 ;; *) return 1 ;; esac
+}
+# A port'\''s stage request: resolved once under its staging lock; each folder it names is held (a shared flock on
+# <folder>.hold) by this session until the container ends, and by the container itself (CHOLDS). A hold counts only
+# once its flock is taken on the <folder>.hold still in place and the folder is still there: a version pruned (or its
+# hold file replaced) before the flock stops the run, here and in the container, and so does any lock error.
+held_version() {
+  local h=$1 fd=$2
+  [ -d "$h" ] && [ ! -L "$h" ] && under_stage_root "$h" && [ -f "$h.hold" ] && [ ! -L "$h.hold" ] &&
+    [ "/proc/self/fd/$fd" -ef "$h.hold" ]
+}
+CHECK_DATA=0
+[ -z "$DATA_HOST" ] || CHECK_DATA=1  # a microbenchmark, or a probe run without --data, reads no game data
+CHOLDS=""
+REQ_DATA=""
+REQ_SCHEMAS=""
+if [ "$STAGE_REQ_HOST" != "-" ]; then
+  exec 6>"/opt/vita3k/radical/locks/$STAGE_LOCK.lock"
+  flock -w "$LOCK_WAIT" 6 || { echo "the staging lock $STAGE_LOCK stayed held on green" >&2; exit 75; }
+  if [ ! -f "$STAGE_REQ_HOST" ] || [ -L "$STAGE_REQ_HOST" ]; then
+    echo "no stage request at $STAGE_REQ_HOST on green; stage the data with the game port'\''s tool" >&2
+    exit 77
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf %s "$line" | tr -d "\r")
+    case "$line" in ""|"#"*) continue ;; esac
+    case "$line" in
+      "data "*) REQ_DATA=${line#data } ;;
+      "schemas "*) REQ_SCHEMAS=${line#schemas } ;;
+      *) echo "stage request $STAGE_REQ_HOST: unknown line: $line" >&2; exit 77 ;;
+    esac
+  done < "$STAGE_REQ_HOST"
+  [ -n "$REQ_DATA" ] || { echo "stage request $STAGE_REQ_HOST names no data folder" >&2; exit 77; }
+  n=3
+  for v in $REQ_DATA $REQ_SCHEMAS; do
+    if ! [[ "$v" =~ ^ux0:radical-data/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$ ]] || [[ "$v" =~ (^|/)\.\.?(/|$) ]]; then
+      echo "stage request $STAGE_REQ_HOST: $v is not a folder inside ux0:radical-data" >&2
+      exit 77
+    fi
+    h=/opt/vita3k/data/Vita3K/ux0/${v#ux0:}
+    if [ ! -d "$h" ] || [ -L "$h" ] || ! under_stage_root "$h"; then
+      echo "stage request $STAGE_REQ_HOST: $v is not a version folder on green" >&2
+      exit 77
+    fi
+    if ! exec {hfd}>>"$h.hold" || ! flock -s "$hfd"; then
+      echo "stage request $STAGE_REQ_HOST: could not hold $v ($h.hold)" >&2
+      exit 77
+    fi
+    if ! held_version "$h" "$hfd"; then
+      echo "stage request $STAGE_REQ_HOST: $v went away before it was held" >&2
+      exit 77
+    fi
+    # The same file in the container: green /opt/vita3k/data is mounted at /root/.local/share/Vita3K.
+    ch=/root/.local/share/Vita3K/Vita3K/ux0/${v#ux0:}
+    CHOLDS+="{ exec $n>>$ch.hold && flock -s $n && [ -d $ch ] && [ ! -L $ch ] && [ /proc/self/fd/$n -ef $ch.hold ]; } || { echo \"the container could not hold $v\" >&2; exit 77; }; "
+    n=$((n + 1))
+  done
+  flock -u 6
+  exec 6>&-
+  DATA_DIR=$REQ_DATA
+  DATA_HOST=/opt/vita3k/data/Vita3K/ux0/${REQ_DATA#ux0:}
+  DATA_HELD=1
+  [ -z "$REQ_SCHEMAS" ] || SCHEMAS_HOST=/opt/vita3k/data/Vita3K/ux0/${REQ_SCHEMAS#ux0:}
+  echo "held stage request: data $REQ_DATA${REQ_SCHEMAS:+; schemas $REQ_SCHEMAS}" >&2
+fi
+
+# The folders the game will read, after the host links: a game'\''s are under the staging root, and a held RADICAL_DATA
+# folder is its own real path (no link a publish can switch).
+if [ "$CHECK_DATA" = 1 ]; then
+  DATA_HOST=${DATA_HOST%/}
+  if [ "$DATA_HELD" = "1" ] && [ "$(realpath -e -- "$DATA_HOST" 2>/dev/null)" != "$DATA_HOST" ]; then
+    echo "RADICAL_DATA $DATA_DIR is a link on green, or is reached through one; name the version folder the run holds" >&2
+    exit 77
+  fi
+  if { [ "$PROBES" != 1 ] && ! under_stage_root "$DATA_HOST"; } || [ ! -f "$DATA_HOST/globalgamemanagers" ]; then
+    echo "no game data at $DATA_DIR on green (or it leads outside ux0:radical-data); stage it with the game port'\''s tool" >&2
+    exit 77
+  fi
+fi
+if [ "$SCHEMAS_HOST" != "-" ] && { ! under_stage_root "$SCHEMAS_HOST" || [ ! -d "$SCHEMAS_HOST" ]; }; then
+  echo "no schemas folder at $SCHEMAS_HOST on green (or it leads outside ux0:radical-data)" >&2
   exit 77
 fi
 
@@ -381,6 +521,10 @@ fi
 if [ -f "$RSTAGE/meta/run.txt" ]; then
   cp -- "$RSTAGE/meta/run.txt" "$OUT/run.txt"
 fi
+if [ -n "$REQ_DATA" ]; then
+  printf "env RADICAL_DATA=%s\n" "$REQ_DATA" >> "$OUT/run.txt"
+  [ -z "$REQ_SCHEMAS" ] || printf "env RADICAL_SCHEMAS=%s\n" "$REQ_SCHEMAS" >> "$OUT/run.txt"
+fi
 if [ -f "$RSTAGE/meta/input.txt" ]; then
   cp -- "$RSTAGE/meta/input.txt" "$OUT/input.txt"
 fi
@@ -440,7 +584,7 @@ if [ "$PROBES" = 1 ] && [ "$TP_ROOT" != "$DEFAULT_TP_ROOT" ]; then
     fi
   fi
 fi
-INNER_CMD="Xvfb :99 -screen 0 960x544x24 -nolisten tcp >/dev/null 2>&1 & for i in \$(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep .1; done; ./Vita3K --frontend sdl -r $TITLE > /out/$RUN_NAME/vita3k.log 2>&1 & P=\$!; for i in \$(seq $SHOTS); do sleep \$(( $SECS / $SHOTS )); kill -0 \$P 2>/dev/null || break; import -window root /out/$RUN_NAME/shot\$i.png; done; ps -o pcpu=,rss= -p \$P > /out/$RUN_NAME/cpu-rss.txt 2>/dev/null || true; kill \$P 2>/dev/null || true; wait \$P; echo exit=\$? >> /out/$RUN_NAME/vita3k.log; cp -r $VFS/ux0/data /out/$RUN_NAME/ux0-data 2>/dev/null || true; rm -rf /out/$RUN_NAME/ux0-data/shader_cache"
+INNER_CMD="${CHOLDS}Xvfb :99 -screen 0 960x544x24 -nolisten tcp >/dev/null 2>&1 & for i in \$(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep .1; done; ./Vita3K --frontend sdl -r $TITLE > /out/$RUN_NAME/vita3k.log 2>&1 & P=\$!; for i in \$(seq $SHOTS); do sleep \$(( $SECS / $SHOTS )); kill -0 \$P 2>/dev/null || break; import -window root /out/$RUN_NAME/shot\$i.png; done; ps -o pcpu=,rss= -p \$P > /out/$RUN_NAME/cpu-rss.txt 2>/dev/null || true; kill \$P 2>/dev/null || true; wait \$P; echo exit=\$? >> /out/$RUN_NAME/vita3k.log; cp -r $VFS/ux0/data /out/$RUN_NAME/ux0-data 2>/dev/null || true; rm -rf /out/$RUN_NAME/ux0-data/shader_cache"
 timeout $((SECS + 120)) docker run --rm --name "$NAME" --label "$RUN_LABEL" \
   -v /opt/vita3k/data:/root/.local/share/Vita3K \
   ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} \
@@ -479,7 +623,7 @@ SHOT_RC=0
 SSH_IN_FLIGHT=1
 set +e
 tar -cf - -C "$STAGE_LOCAL" meta -C "$VPK_DIR" -- "$VPK_BASE" |
-  ssh green "bash -c $QREMOTE _ '$N' '$TITLE' '$SECS' '$SHOTS' '$KEEP_CACHE' '$OWNER_TAG' '$RUN_LABEL' '$LOCK_WAIT' '$DATA_HOST' '$DATA_DIR' '${PROBES:-0}' '$OUT_REL' '$MEMMAP' '$EMU_IMG' '$TP_ROOT' '$TP_LOCK'" > "$SHOT_FILE" 2>&1
+  ssh green "bash -c $QREMOTE _ '$N' '$TITLE' '$SECS' '$SHOTS' '$KEEP_CACHE' '$OWNER_TAG' '$RUN_LABEL' '$LOCK_WAIT' '$DATA_HOST' '$DATA_DIR' '${PROBES:-0}' '$OUT_REL' '$MEMMAP' '$EMU_IMG' '$TP_ROOT' '$TP_LOCK' '$DATA_HELD' '$SCHEMAS_HOST' '$STAGE_REQ_HOST' '$STAGE_LOCK'" > "$SHOT_FILE" 2>&1
 PS=("${PIPESTATUS[@]}")
 set -e
 TAR_RC=${PS[0]}

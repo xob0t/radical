@@ -65,5 +65,14 @@ gfx::Format to_device(int32_t gf);
 // Returns false for formats we can't decode (then out is empty).
 bool decode(int32_t texture_format, int width, int height, int mips, const uint8_t* data, size_t size,
             gfx::Format& out_format, std::vector<uint8_t>& out);
+// The same for data the caller gives up. Formats the device takes as stored (block formats, RGBA32, ...) move `data`
+// into `out`, trimmed to the whole mips it holds, so a large chain isn't held twice.
+bool decode(int32_t texture_format, int width, int height, int mips, std::vector<uint8_t>&& data,
+            gfx::Format& out_format, std::vector<uint8_t>& out);
+// The bytes of mips 0 .. first-1 in a TextureFormat's serialized chain: where mip `first` starts. 0 for a format
+// whose chain can't be entered part way (crunched) or that decode() doesn't know.
+size_t mip_offset(int32_t texture_format, int width, int height, int first);
+// The first mip of a width x height texture whose sides both fit max_side.
+int fit_level(int width, int height, int max_side);
 
 }  // namespace radical::render::fmt

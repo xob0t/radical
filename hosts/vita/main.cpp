@@ -32,6 +32,8 @@
 //   blitcopy  Graphics.Blit without a material into a second 480x272 target, compared texel for texel
 //   formats   RGBA4444 and a BC1 texture (swizzled) drawn and read back against expected texels
 //   frames    N frames of the scene, timed (CPU work, GPU waits), with memory per heap
+//   stencil   gfx::StencilState on GXM: UI.Mask's passes nested, a mid-scene stencil clear, wrap
+//             and invert, two-sided state, and a colour target with no depth target
 //   audio     a few of the data's clips through the mixer and sceAudioOut
 //
 // Output: ux0:data/radical-engine/log.txt and PNGs of read-back frames in the same folder.
@@ -616,6 +618,267 @@ void probe_line_strip32(gfx::Device* dev) {
                                                  " pixels lit across the middle, " + std::to_string(down) + " down it");
 }
 
+// Stencil (gfx::StencilState) on a 64x64 colour target with a D24S8 depth target, read back after each step, each
+// quadrant checked at its centre: UnityEngine.UI.Mask's push, child and pop passes nested two deep (Replace under
+// Always and under Equal with read and write masks, Zero), a stencil-only clear in the middle of the scene, IncrWrap
+// and Invert, two-sided state (which GXM state reaches D3D's front face), and a colour target with no depth target,
+// where stencil state changes nothing (D3D11 with no stencil view).
+void probe_stencil(gfx::Device* dev) {
+    const char* vs_src =
+        "void main(float3 position : POSITION, float4 color : COLOR, out float4 o : POSITION, out float4 c : COLOR) {\n"
+        "    o = float4(position, 1.0);\n    c = color;\n}\n";
+    const char* fs_src = "float4 main(float4 c : COLOR) : COLOR { return c; }\n";
+    gfx::gxm::CompileResult v, f;
+    if (!gfx::gxm::compile(gfx::Stage::Vertex, vs_src, {}, v) || !gfx::gxm::compile(gfx::Stage::Fragment, fs_src, {}, f)) {
+        check(false, "stencil probe: programs don't compile: " + v.log + f.log);
+        return;
+    }
+    auto vs = dev->create_program(gfx::Stage::Vertex, v.gxp.data(), v.gxp.size());
+    auto ps = dev->create_program(gfx::Stage::Fragment, f.gxp.data(), f.gxp.size());
+    gfx::TextureDesc cd;
+    cd.width = cd.height = 64;
+    cd.render_target = true;
+    gfx::TextureDesc dd = cd;
+    dd.format = gfx::Format::D24S8;
+    auto rt = dev->create_texture(cd);
+    auto ds = dev->create_texture(dd);
+    auto bare = dev->create_texture(cd);  // a colour target with no depth target
+    if (!vs || !ps || !rt || !ds || !bare) {
+        check(false, "stencil probe: no programs or targets");
+        return;
+    }
+    struct Vertex {
+        float x, y, z;
+        uint8_t r, g, b, a;
+    };
+    std::vector<std::unique_ptr<gfx::Buffer>> keep;  // every draw's vertices live until the probe's end
+    // Triangles in clip space (y up) at depth z, all of one colour, under `st`.
+    auto draw = [&](const std::vector<float>& xy, const uint8_t* rgba, const gfx::PipelineState& st, float z = 0.5f) {
+        std::vector<Vertex> vx;
+        for (size_t i = 0; i + 1 < xy.size(); i += 2)
+            vx.push_back({xy[i], xy[i + 1], z, rgba[0], rgba[1], rgba[2], rgba[3]});
+        keep.push_back(dev->create_buffer(gfx::BufferKind::Vertex, vx.size() * sizeof(Vertex), vx.data(),
+                                          gfx::BufferUsage::Static));
+        gfx::DrawCall c;
+        c.vs = vs.get();
+        c.ps = ps.get();
+        c.state = st;
+        gfx::VertexAttrib a[2];
+        a[0].semantic = gfx::Semantic::Position;
+        a[0].format = gfx::AttribFormat::Float32;
+        a[0].dim = 3;
+        a[1].semantic = gfx::Semantic::Color;
+        a[1].format = gfx::AttribFormat::UNorm8;
+        a[1].dim = 4;
+        a[1].offset = 12;
+        c.attribs = a;
+        c.attrib_count = 2;
+        c.streams[0] = {keep.back().get(), uint32_t(sizeof(Vertex)), 0};
+        c.stream_count = 1;
+        c.index_count = uint32_t(vx.size());
+        dev->draw(c);
+    };
+    auto draw_quad = [&](float x0, float y0, float x1, float y1, const uint8_t* rgba, const gfx::PipelineState& st,
+                         float z = 0.5f) {
+        draw({x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1}, rgba, st, z);
+    };
+    // The pass state: no depth test, no cull, colour written unless `color` is false, and the stencil given.
+    auto state = [](uint8_t comp, uint8_t pass, uint8_t ref, uint8_t read, uint8_t write, bool color = true) {
+        gfx::PipelineState st;
+        st.ztest = 0;
+        st.zwrite = false;
+        st.cull = 0;
+        st.blend.write_mask = color ? 15 : 0;
+        st.stencil.enabled = true;
+        st.stencil.ref = ref;
+        st.stencil.read_mask = read;
+        st.stencil.write_mask = write;
+        st.stencil.front.comp = st.stencil.back.comp = comp;
+        st.stencil.front.pass = st.stencil.back.pass = pass;
+        return st;
+    };
+    enum : uint8_t { Never = 1, Equal = 3, NotEqual = 6, Always = 8 };
+    enum : uint8_t { Keep = 0, Zero = 1, Replace = 2, Invert = 5, IncrWrap = 6 };
+    const uint8_t red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 255}, blue[4] = {0, 0, 255, 255},
+                  white[4] = {255, 255, 255, 255}, black[4] = {0, 0, 0, 255}, yellow[4] = {255, 255, 0, 255},
+                  cyan[4] = {0, 255, 255, 255}, magenta[4] = {255, 0, 255, 255}, grey[4] = {128, 128, 128, 255};
+    std::vector<std::string> bad;
+    // Each quadrant's centre: top-left, top-right, bottom-left, bottom-right (rows top first).
+    auto expect = [&](gfx::Texture* t, const char* step, std::initializer_list<const uint8_t*> want) {
+        std::vector<uint8_t> px;
+        if (!dev->read_pixels(t, 0, 0, 64, 64, px)) {
+            bad.push_back(std::string(step) + ": no read-back");
+            return;
+        }
+        const int at[4][2] = {{16, 16}, {48, 16}, {16, 48}, {48, 48}};
+        const char* names[4] = {"top-left", "top-right", "bottom-left", "bottom-right"};
+        int i = 0;
+        for (const uint8_t* w : want) {
+            const uint8_t* p = &px[(size_t(at[i][1]) * 64 + at[i][0]) * 4];
+            bool same = true;
+            for (int k = 0; k < 3; k++) same = same && std::abs(int(p[k]) - int(w[k])) <= 2;
+            if (!same) {
+                char b[192];
+                std::snprintf(b, sizeof b, "%s: %s is %d,%d,%d, not %d,%d,%d", step, names[i], p[0], p[1], p[2], w[0],
+                              w[1], w[2]);
+                bad.push_back(b);
+            }
+            i++;
+        }
+    };
+    const float clear_black[4] = {0, 0, 0, 1};
+
+    // UI.Mask nested two deep, the passes as UnityEngine.UI.MaskUtilities and StencilMaterial make them.
+    dev->set_render_target(rt.get(), ds.get());
+    dev->clear(true, clear_black, true, 0, true, 0);
+    draw_quad(-1, -1, 0, 1, white, state(Always, Replace, 1, 255, 255, false));  // push 1: the left half
+    draw_quad(-1, -1, 1, 1, red, state(Equal, Keep, 1, 1, 0));                    // a child of 1
+    draw_quad(-1, 0, 1, 1, white, state(Equal, Replace, 3, 1, 3, false));         // push 2: the top half, inside 1
+    draw_quad(-1, -1, 1, 1, green, state(Equal, Keep, 3, 3, 0));                  // a child of 2
+    draw_quad(-1, 0, 1, 1, white, state(Equal, Replace, 1, 1, 3, false));         // pop 2
+    draw_quad(-1, -1, 0, 1, white, state(Always, Zero, 1, 255, 255, false));      // pop 1
+    draw_quad(-1, -1, 1, 1, white, state(NotEqual, Keep, 0, 255, 0));             // anything not popped: white
+    expect(rt.get(), "UI.Mask push/child/pop", {green, black, red, black});
+
+    // A stencil-only clear in the middle of a scene, then IncrWrap and Invert.
+    dev->set_render_target(rt.get(), ds.get());
+    dev->clear(true, clear_black, false, 0, false, 0);
+    dev->clear(false, clear_black, false, 0, true, 5);
+    draw_quad(0, -1, 1, 1, white, state(Always, IncrWrap, 0, 255, 255, false));  // the right half: 6
+    draw_quad(-1, -1, 1, 0, white, state(Always, Invert, 0, 255, 255, false));   // the bottom half: 250, 249
+    draw_quad(-1, -1, 1, 1, grey, state(Equal, Keep, 5, 255, 0));
+    draw_quad(-1, -1, 1, 1, cyan, state(Equal, Keep, 6, 255, 0));
+    draw_quad(-1, -1, 1, 1, yellow, state(Equal, Keep, 250, 255, 0));
+    draw_quad(-1, -1, 1, 1, magenta, state(Equal, Keep, 249, 255, 0));
+    expect(rt.get(), "stencil clear to 5, IncrWrap, Invert", {grey, cyan, yellow, magenta});
+
+    // Two-sided: the left triangle is clockwise on the target (y down), D3D's front face with front_ccw false; the
+    // right one is counter-clockwise. Front faces Replace (7), back faces Zero; stencil starts at 1.
+    dev->set_render_target(rt.get(), ds.get());
+    dev->clear(true, clear_black, true, 0, true, 1);
+    gfx::PipelineState two = state(Always, Replace, 7, 255, 255, false);
+    two.stencil.back.pass = Zero;
+    draw({-0.9f, 0.9f, -0.1f, 0.9f, -0.9f, -0.9f}, white, two);  // clockwise on the target
+    draw({0.1f, 0.9f, 0.1f, -0.9f, 0.9f, 0.9f}, white, two);     // counter-clockwise
+    draw_quad(-1, -1, 1, 1, red, state(Equal, Keep, 7, 255, 0));
+    draw_quad(-1, -1, 1, 1, green, state(Equal, Keep, 0, 255, 0));
+    // (16,16) is inside the left triangle, (48,16) inside the right one; the bottom centres are outside both.
+    expect(rt.get(), "two-sided (front Replace 7, back Zero)", {red, green, black, black});
+
+    // A depth target no stencil draw has used yet: a camera's clear (stencil 0) and plain draws make no stencil call.
+    // Then its first mask starts mid-scene, and its stencil survives a switch to another target and back, as D3D11
+    // keeps it (GXM stores and reloads the surface from the first stencil use on).
+    auto ds2 = dev->create_texture(dd);
+    gfx::PipelineState plain = state(Always, Keep, 0, 255, 0);
+    plain.stencil.enabled = false;
+    if (!ds2) {
+        bad.push_back("target switch: no second depth target");
+    } else {
+        dev->set_render_target(rt.get(), ds2.get());
+        draw_quad(-1, -1, 1, 1, black, plain);  // sets back what the steps above left
+        const size_t calls = gfx::gxm::memory_stats().stencil_state_calls;
+        dev->clear(true, clear_black, true, 0, true, 0);
+        draw_quad(-1, -1, 1, 1, blue, plain);
+        const size_t plain_calls = gfx::gxm::memory_stats().stencil_state_calls - calls;
+        if (plain_calls) bad.push_back("clear and plain draws on an unused surface: " + std::to_string(plain_calls) +
+                                       " stencil state calls");
+        draw_quad(-1, -1, 0, 1, white, state(Always, Replace, 1, 255, 255, false));  // push: the left half
+        dev->set_render_target(bare.get(), nullptr);
+        dev->clear(true, clear_black, false, 0, false, 0);
+        draw_quad(-1, -1, 1, 1, white, plain);
+        dev->set_render_target(rt.get(), ds2.get());
+        draw_quad(-1, -1, 1, 1, red, state(Equal, Keep, 1, 255, 0));
+        draw_quad(-1, -1, 1, 1, green, state(Equal, Keep, 0, 255, 0));
+        expect(rt.get(), "stencil kept across a target switch", {red, green, red, green});
+        // A read-back splits the scene too; the stencil is still there after it.
+        draw_quad(-1, -1, 1, 1, yellow, state(Equal, Keep, 1, 255, 0));
+        expect(rt.get(), "stencil kept across a read-back", {yellow, green, yellow, green});
+    }
+
+    // Depth under a mask, on a third depth target no stencil draw has used: an opaque quad writes depth over the left
+    // half (z 0.5; reversed Z, so the background 0 is far), then the target's first mask (stencil 1 everywhere, no
+    // depth test) begins in that scene, then a farther quad (z 0.25, GreaterEqual, stencil Equal 1) must fail the
+    // depth test on the left and draw on the right. Before the fix the mask ended the scene and dropped the depth.
+    // Then the same after a target switch: the first time, the scene that held the depth and the new stencil wasn't
+    // storing, so the draw testing them is counted (lost_tests) and the surface keeps both from then on; the second
+    // time it must draw as D3D11 does.
+    auto ds3 = dev->create_texture(dd);
+    if (!ds3) {
+        bad.push_back("depth under a mask: no third depth target");
+    } else {
+        gfx::PipelineState opaque = plain;
+        opaque.ztest = 8;  // Always
+        opaque.zwrite = true;
+        gfx::PipelineState mask = state(Always, Replace, 1, 255, 255, false);
+        gfx::PipelineState behind = state(Equal, Keep, 1, 255, 0);
+        behind.ztest = 7;  // GreaterEqual: Unity's LEqual with reversed Z
+        auto round = [&](const char* step, const char* split_step, const uint8_t* after) {
+            dev->set_render_target(rt.get(), ds3.get());
+            dev->clear(true, clear_black, true, 0, true, 0);
+            draw_quad(-1, -1, 0, 1, blue, opaque, 0.5f);
+            draw_quad(-1, -1, 1, 1, white, mask);
+            draw_quad(-1, -1, 1, 1, red, behind, 0.25f);
+            expect(rt.get(), step, {blue, red, blue, red});
+            dev->set_render_target(bare.get(), nullptr);
+            draw_quad(-1, -1, 1, 1, white, plain);
+            dev->set_render_target(rt.get(), ds3.get());
+            draw_quad(-1, -1, 1, 1, green, behind, 0.25f);
+            expect(rt.get(), split_step, {blue, after, blue, after});
+        };
+        const size_t lost = gfx::gxm::memory_stats().lost_tests;
+        // The first time the split drops depth and stencil: nothing passes stencil Equal 1, the right stays red.
+        round("depth test under a new mask", "first split after a new mask (dropped, counted)", red);
+        const size_t lost_first = gfx::gxm::memory_stats().lost_tests - lost;
+        if (lost_first != 1)
+            bad.push_back("first split after a new mask: " + std::to_string(lost_first) + " lost tests counted, not 1");
+        round("depth test under a mask, kept surface", "depth and stencil kept across a target switch", green);
+        if (gfx::gxm::memory_stats().lost_tests - lost != lost_first) bad.push_back("a kept surface still lost a test");
+    }
+
+    // Depth alone, on a D16 target (no stencil bits) whose scenes split between a depth write and a depth test: the
+    // first time the test is counted and the surface keeps depth from then on; the second time it fails as it must.
+    gfx::TextureDesc d16 = cd;
+    d16.format = gfx::Format::D16;
+    auto ds4 = dev->create_texture(d16);
+    if (!ds4) {
+        bad.push_back("depth across a split: no D16 target");
+    } else {
+        gfx::PipelineState opaque = plain;
+        opaque.ztest = 8;
+        opaque.zwrite = true;
+        gfx::PipelineState behind = plain;
+        behind.ztest = 7;
+        behind.zwrite = false;
+        const size_t lost = gfx::gxm::memory_stats().lost_tests;
+        for (int i = 0; i < 2; i++) {
+            dev->set_render_target(rt.get(), ds4.get());
+            dev->clear(true, clear_black, true, 0, false, 0);
+            draw_quad(-1, -1, 0, 1, blue, opaque, 0.5f);
+            dev->set_render_target(bare.get(), nullptr);
+            draw_quad(-1, -1, 1, 1, white, plain);
+            dev->set_render_target(rt.get(), ds4.get());
+            draw_quad(-1, -1, 1, 1, red, behind, 0.25f);
+            if (i == 1) expect(rt.get(), "depth kept across a target switch (D16)", {blue, red, blue, red});
+            else dev->set_render_target(nullptr, nullptr);
+        }
+        const size_t counted = gfx::gxm::memory_stats().lost_tests - lost;
+        if (counted != 1) bad.push_back("depth across a split (D16): " + std::to_string(counted) + " lost tests, not 1");
+    }
+
+    // No depth target: stencil state changes nothing, as with no D3D11 stencil view.
+    dev->set_render_target(bare.get(), nullptr);
+    dev->clear(true, clear_black, true, 0, true, 0);
+    draw_quad(-1, -1, 1, 1, blue, state(Never, Replace, 1, 255, 255));
+    expect(bare.get(), "a colour target with no depth target ignores stencil", {blue, blue, blue, blue});
+
+    dev->set_render_target(nullptr, nullptr);
+    std::string list;
+    for (const std::string& b : bad) list += "; " + b;
+    check(bad.empty(), "stencil: UI.Mask nesting, mid-scene stencil clear, wrap and invert, two-sided, kept across a "
+                       "target switch and a read-back, no calls without a stencil user, depth under a new mask, depth "
+                       "and stencil kept after a counted split, no depth target" + list);
+}
+
 // Two read-backs of the presented frame with no draw between see the same image.
 void probe_double_readback() {
     std::vector<uint8_t> a, b;
@@ -852,6 +1115,7 @@ int main() {
     log_memory("device");
     probe_shader_cache(dev);
     probe_line_strip32(dev);
+    probe_stencil(dev);
     probe_builtin_cg(dev);
     load_game_cg();
     input::init();
@@ -1016,8 +1280,10 @@ int main() {
     save_png("final-screen", nullptr, 960, 544);
     log_memory("end");
     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
-    RLOG("gxm", "%zu vertex and %zu fragment program variants, %zu scenes, %zu draws", g.vertex_programs,
-         g.fragment_programs, g.scenes, g.draws);
+    RLOG("gxm", "%zu vertex and %zu fragment program variants, %zu scenes, %zu draws; %zu stencil state calls, %zu "
+         "scenes keeping depth and stencil (%zu loading), %zu dropping it, %zu draws testing what was dropped",
+         g.vertex_programs, g.fragment_programs, g.scenes, g.draws, g.stencil_state_calls, g.kept_scenes,
+         g.loaded_scenes, g.dropped_scenes, g.lost_tests);
     audio::shutdown();
     RLOG("host", "done in %.1f s: %d passed, %d failed", platform::now() - t_start, g_pass, g_fail);
     RLOG("host", "RESULT %s", g_fail == 0 ? "PASS" : "FAIL");

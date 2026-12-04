@@ -160,18 +160,24 @@ IFile* AssetDatabase::stream_file(const std::string& path) {
     return raw;
 }
 
-bool AssetDatabase::read_stream(const unity::StreamRef& s, std::vector<uint8_t>& out) {
+bool AssetDatabase::read_stream(const unity::StreamRef& s, std::vector<uint8_t>& out) { return read_stream(s, 0, out); }
+
+bool AssetDatabase::read_stream(const unity::StreamRef& s, uint64_t skip, std::vector<uint8_t>& out) {
     out.clear();
-    if (s.empty()) return false;
+    if (s.empty() || skip >= s.size) return false;
     IFile* f = stream_file(s.path);
-    if (!f || s.size > SIZE_MAX) return false;
-    out.resize(static_cast<size_t>(s.size));
-    return f->read(s.offset, out.data(), out.size());
+    if (!f || s.size - skip > SIZE_MAX) return false;
+    out.resize(static_cast<size_t>(s.size - skip));
+    return f->read(s.offset + skip, out.data(), out.size());
 }
 
-bool AssetDatabase::read_blob(SerializedFile* f, const BlobRef& b, std::vector<uint8_t>& out) {
-    out.resize(b.size);
-    return f && f->read_range(b.file_offset, out.data(), b.size);
+bool AssetDatabase::read_blob(SerializedFile* f, const BlobRef& b, std::vector<uint8_t>& out) { return read_blob(f, b, 0, out); }
+
+bool AssetDatabase::read_blob(SerializedFile* f, const BlobRef& b, uint64_t skip, std::vector<uint8_t>& out) {
+    out.clear();
+    if (skip > b.size) return false;
+    out.resize(size_t(b.size - skip));
+    return f && f->read_range(b.file_offset + skip, out.data(), out.size());
 }
 
 const unity::ResourceManager* AssetDatabase::resource_manager() {

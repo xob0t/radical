@@ -56,19 +56,22 @@ private:
     mutable std::vector<std::unique_ptr<TypeTree>> trees_;  // parallel to classes_
 };
 
-// The schemas a database knows, by Unity version. Loads <dir>/<version>.bin on first request.
+// The schemas a database knows, by Unity version. Loads <dir>/<version>.bin on first request. `dirs` may name several
+// folders separated by ';', searched in order for an exact version before any fallback: a port's own folder first,
+// then a shared one, so a stale port folder can't hide an exact shared schema.
 class SchemaSet {
 public:
-    SchemaSet(IFileSystem& fs, std::string dir) : fs_(fs), dir_(std::move(dir)) {}
-    // The schema for an exact version. When that file is missing, falls back to the first schema
-    // loaded (logging once), since a near version is better than no layout at all.
+    SchemaSet(IFileSystem& fs, std::string dirs);
+    // The schema for an exact version, from the first folder that has it. When no folder has it, falls back to the
+    // first schema loaded (logging once), since a near version is better than no layout at all.
     const Schema* get(const std::string& unity_version);
     // True when the last get() for this version found an exact match.
     bool exact(const std::string& unity_version) const;
 
 private:
     IFileSystem& fs_;
-    std::string dir_;
+    std::string dir_;                // as given, for messages
+    std::vector<std::string> dirs_;  // dir_ split at ';'
     std::unordered_map<std::string, std::unique_ptr<Schema>> loaded_;
     std::unordered_map<std::string, const Schema*> resolved_;
     const Schema* first_ = nullptr;

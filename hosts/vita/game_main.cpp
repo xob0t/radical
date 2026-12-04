@@ -14,7 +14,12 @@
 //     platform <name>         what Application.platform answers, from the pack's vita.platform: WindowsPlayer,
 //                             LinuxPlayer, OSXPlayer or Android (the game's code branches on the player it shipped
 //                             for; the pack says which one its Vita build behaves as)
-//     schemas <dir>           the type-tree schemas (default ux0:radical-data/typetrees)
+//     schemas <dir>           the type-tree schemas. Default: a typetrees folder beside the data folder when there is
+//                             one (ux0:radical-data/<game>/typetrees for data ux0:radical-data/<game>/Data: a port
+//                             stages the schemas its game needs there, apart from other ports'), else
+//                             ux0:radical-data/typetrees. Several folders separated by ';' are searched in order.
+//                             RADICAL_DATA and RADICAL_SCHEMAS, when set, win over data and schemas (a run that
+//                             holds a published version names that version's folders)
 //     texture_pack <file>     the game port's texture pack manifest (docs/texture-pack.md), from the pack's
 //                             vita.texture_pack, staged by the port next to the data; "none" for no pack
 //     cg_programs <file>      the game port's Cg programs (docs/vita-shaders.md): the manifest the package stage put in
@@ -67,12 +72,16 @@
 #include "../../runtime/dn2cpp/gc/vita_gc_profile.h"
 
 #include <atomic>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <exception>
+#include <new>
+#include <typeinfo>
+#include <cxxabi.h>
 #include <string>
 #include <vector>
 
@@ -106,6 +115,10 @@ extern "C" {
 // The C heap: the managed runtime's own allocations, and the engine's (decoded images, meshes, audio). The GC heap and GXM's
 // heaps are kernel memory blocks of their own. Set by hosts/vita/game.cmake (RADICAL_VITA_HEAP_MB).
 unsigned int _newlib_heap_size_user = RADICAL_VITA_HEAP_MB * 1024u * 1024u;
+// newlib's malloc figures that need no lock to read (mallocr.c): what it has taken from sbrk so far (`arena`), and its
+// peak. mallinfo() takes the malloc lock and walks the heap; the out-of-memory handler reads these instead.
+extern "C" struct mallinfo __malloc_current_mallinfo;
+extern "C" unsigned long __malloc_max_total_mem;
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 extern char* GC_stackbottom;  // bdwgc: the cold end of the thread that initializes the GC
@@ -132,6 +145,7 @@ struct Config {
     std::string trophy_comm_id;
     std::string data;
     std::string schemas = "ux0:radical-data/typetrees";
+    bool schemas_given = false;  // a configuration file named them
     std::string platform;
     std::string cg_programs;
     std::string texture_pack;
@@ -170,7 +184,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "short_title") c.short_title = value;
         else if (key == "trophy_comm_id") c.trophy_comm_id = value;
         else if (key == "data") c.data = value;
-        else if (key == "schemas") c.schemas = value;
+        else if (key == "schemas") c.schemas = value, c.schemas_given = true;
         else if (key == "platform") c.platform = value;
         else if (key == "cg_programs") c.cg_programs = value;
         else if (key == "texture_pack") c.texture_pack = value;
@@ -826,14 +840,26 @@ _Unwind_Reason_Code print_frame(struct _Unwind_Context* context, void* arg) {
     return ++*n < 40 ? 0 : 5;
 }
 
-std::atomic<bool> g_in_fatal{false};
+// The same through the log's no-wait route, for the new-handler (no lock wait, no write-through wait).
+_Unwind_Reason_Code print_frame_nowait(struct _Unwind_Context* context, void* arg) {
+    int* n = static_cast<int*>(arg);
+    uint32_t pc = 0;
+    _Unwind_VRS_Get(context, 0, 15, 0, &pc);
+    RERROR_NOWAIT("native", "  #%02d 0x%08X", *n, unsigned(pc & ~1u));
+    return ++*n < 40 ? 0 : 5;
+}
 
-void fatal(const char* why) {
+std::atomic<bool> g_in_fatal{false};
+std::atomic<bool> g_new_failed{false};  // on_new_failed ran: the heap is full
+
+// `detail`, when given, is logged after the first line (once the log is in emergency mode).
+void fatal(const char* why, const char* detail = nullptr) {
     if (g_in_fatal.exchange(true)) return;
     log_enter_emergency();  // no lock another thread may hold (core/log.h)
     char phase[256];
     icalls::current_phase_copy(phase, sizeof phase);
     RERROR("native", "%s on thread 0x%08X [%s], backtrace:", why, unsigned(sceKernelGetThreadId()), phase);
+    if (detail) RERROR("native", "%s", detail);
     int n = 0;
     _Unwind_Backtrace(print_frame, &n);
     // Skip report::note_crash(), report::write() and log_close(): all take locks or allocate (or join a
@@ -842,8 +868,39 @@ void fatal(const char* why) {
 }
 
 void on_terminate() {
-    fatal("std::terminate");
+    // Name what was thrown, when that is why: a C++ exception no one caught (the engine's own code; dn2cpp's managed
+    // exceptions aren't C++ ones). The mangled name only (no demangling, which allocates), logged by fatal() after it
+    // entered emergency mode, and not looked up at all after a failed operator new: that exception is the bad_alloc.
+    char detail[160] = "uncaught C++ exception: std::bad_alloc after the failed operator new above";
+    if (!g_new_failed.load()) {
+        const std::type_info* t = abi::__cxa_current_exception_type();
+        if (t) std::snprintf(detail, sizeof detail, "uncaught C++ exception: %s", t->name());
+        else detail[0] = 0;
+    }
+    fatal("std::terminate", detail[0] ? detail : nullptr);
     __real_abort();
+}
+
+// operator new found no memory: log where while the failing call's stack is still there (std::terminate's backtrace,
+// after the throw, can't get past the unwinder), then the C heap's state. Once: the handler then goes, and the failed
+// new throws std::bad_alloc as before. Nothing here allocates, waits or locks: the lines go through the log's no-wait
+// route (stack buffers, dropped and counted if the queue is full), so a thread holding up the writer can't block it.
+// The heap figures are the ones newlib keeps without its malloc lock (mallinfo() takes it, and another thread may
+// hold it, stopped by the GC), and the last periodic sample's use. If the bad_alloc then ends the process,
+// std::terminate's emergency drain writes the lines out.
+void on_new_failed() {
+    std::set_new_handler(nullptr);
+    g_new_failed.store(true);
+    char phase[256];
+    icalls::current_phase_copy(phase, sizeof phase);
+    RERROR_NOWAIT("native", "operator new failed on thread 0x%08X [%s], backtrace:", unsigned(sceKernelGetThreadId()),
+                  phase);
+    int n = 0;
+    _Unwind_Backtrace(print_frame_nowait, &n);
+    // Integers only: newlib's floating-point formatting allocates.
+    RERROR_NOWAIT("native", "C heap: %u bytes taken of %u (peak %lu); %u KiB in use at the last sample (taken every %u "
+                  "frames)", unsigned(__malloc_current_mallinfo.arena), _newlib_heap_size_user, __malloc_max_total_mem,
+                  unsigned(g_last_c_heap_used_mib * 1024.0f), unsigned(kMallinfoPeriod));
 }
 
 // The world may be stopped, and a stopped thread may hold the log's lock: the emergency route takes none.
@@ -860,10 +917,61 @@ void* stack_top_of_current_thread() {
     return static_cast<char*>(info.stack) + info.stackSize;
 }
 
+// A folder a run names in RADICAL_DATA or RADICAL_SCHEMAS: inside ux0:radical-data, its parts letters, digits and
+// _.- with no '.' or '..' part and no empty one (a trailing '/' aside). tools/recovered/vita_emu.sh checks the same.
+bool staged_folder(const std::string& p) {
+    static const std::string kRoot = "ux0:radical-data/";
+    if (p.compare(0, kRoot.size(), kRoot) != 0 || p.size() == kRoot.size()) return false;
+    size_t i = kRoot.size();
+    while (i < p.size()) {
+        size_t j = p.find('/', i);
+        if (j == std::string::npos) j = p.size();
+        const std::string part = p.substr(i, j - i);
+        if (part.empty() || part == "." || part == "..") return false;
+        for (char c : part)
+            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '.' && c != '-') return false;
+        i = j + 1;
+    }
+    return true;
+}
+
 int run_game() {
     const double t_start = platform::now();
     RLOG("host", "radical_vita_game %s (%s), built " __DATE__ " " __TIME__ "; process age %.0f ms",
          g_config.title_id.c_str(), g_config.title.c_str(), platform::process_age_ms());
+    // A run that holds a published version (a port's run tool holds the version folder a staged link names, on green,
+    // so a publish can't change it under the run) names that version's own folders, not the link.
+    // A name that isn't a staged folder stops the run: falling back to the link would read what the hold protects.
+    if (const char* e = std::getenv("RADICAL_DATA"); e && *e) {
+        if (!staged_folder(e)) {
+            RERROR("host", "RADICAL_DATA %s is not a folder inside ux0:radical-data", e);
+            return 1;
+        }
+        g_config.data = e;
+    }
+    if (const char* e = std::getenv("RADICAL_SCHEMAS"); e && *e) {
+        const std::string list = e;
+        for (size_t i = 0; i <= list.size();) {
+            size_t j = list.find(';', i);
+            if (j == std::string::npos) j = list.size();
+            if (!staged_folder(list.substr(i, j - i))) {
+                RERROR("host", "RADICAL_SCHEMAS %s names a folder that isn't inside ux0:radical-data", e);
+                return 1;
+            }
+            i = j + 1;
+        }
+        g_config.schemas = list;
+        g_config.schemas_given = true;
+    }
+    if (!g_config.schemas_given) {
+        // A port's own schemas beside its data are searched before the shared folder, version by version, and both
+        // before any fallback version (serialize::SchemaSet), so a stale port folder can't hide an exact shared one.
+        std::string data = g_config.data;
+        while (!data.empty() && data.back() == '/') data.pop_back();
+        const size_t slash = data.find_last_of('/');
+        const std::string beside = slash == std::string::npos ? std::string() : data.substr(0, slash) + "/typetrees";
+        if (!beside.empty() && dir_exists(beside)) g_config.schemas = beside + ";" + g_config.schemas;
+    }
     RLOG("host", "data %s; schemas %s; frames %d", g_config.data.c_str(), g_config.schemas.c_str(), g_config.frames);
     for (const std::string& e : g_config.env) RLOG("host", "env %s", e.c_str());
     {
@@ -1047,7 +1155,10 @@ int run_game() {
     log_memory("end");
     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
     RLOG("gxm", "peak CDRAM %.1f MiB, peak LPDDR %.1f MiB; %zu vertex and %zu fragment program variants, %zu scenes, "
-         "%zu draws", mib(g.cdram.peak), mib(g.lpddr.peak), g.vertex_programs, g.fragment_programs, g.scenes, g.draws);
+         "%zu draws; %zu stencil state calls, %zu scenes keeping depth and stencil (%zu loading), %zu dropping it, "
+         "%zu draws testing what was dropped", mib(g.cdram.peak), mib(g.lpddr.peak), g.vertex_programs,
+         g.fragment_programs, g.scenes, g.draws, g.stencil_state_calls, g.kept_scenes, g.loaded_scenes,
+         g.dropped_scenes, g.lost_tests);
     struct mallinfo mi = mallinfo();
     log_gc();
     log_gc_profile();
@@ -1062,6 +1173,7 @@ void* managed_main(void*) {
     __stack_base__ = top;
     GC_set_abort_func(gc_abort);
     std::set_terminate(on_terminate);
+    std::set_new_handler(on_new_failed);
     g_rc = run_game();
     return nullptr;
 }

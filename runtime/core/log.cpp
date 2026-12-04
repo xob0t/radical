@@ -741,10 +741,14 @@ bool submit(LogLevel level, char* line, size_t n, bool result, bool may_wait) {
     if (!s.async.load(std::memory_order_acquire)) {
         lock.unlock();
         if (!may_wait) {
-            // Synchronous mode (RADICAL_LOG_SYNC=1 or no writer): direct_out would do blocking file I/O
-            // and fwrite to stderr, so drop and count instead.
-            s.dropped.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            // Synchronous mode (RADICAL_LOG_SYNC=1 or no writer): the line goes straight to the file (and on the
+            // Vita to the console) through the emergency route's write, which allocates nothing, takes no C library
+            // lock and never writes to a stderr pipe. Not through direct_out: its io mutex may be held, and its
+            // stderr fwrite can block. A direct write in progress is given a short spin to finish, so lines aren't
+            // interleaved; if it doesn't, the line is written anyway (whole, in one write when the device takes it).
+            std::unique_lock<std::mutex> io(s.io, std::defer_lock);
+            for (int i = 0; i < QLock::kNoWaitSpinAttempts && !io.try_lock(); i++) cpu_relax();
+            return raw_out(s, line, n);
         }
         std::lock_guard<std::mutex> io(s.io);
         return direct_out(s, line, n);
