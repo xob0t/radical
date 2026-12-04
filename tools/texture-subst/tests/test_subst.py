@@ -4,6 +4,7 @@ encoders, verification of a damaged pack, and which stream files a pack lets a s
     python -I -B -m unittest discover -s tools/texture-subst/tests
 """
 
+import dataclasses
 import struct
 import sys
 import tempfile
@@ -19,7 +20,7 @@ import subst  # noqa: E402
 
 def asset(name='t', w=100, h=60, tf=4, kind=subst.STREAM, path='sharedassets0.assets.resS', off=0, size=24000):
     return subst.AssetInfo(name, w, h, tf, 1, size, kind, path if kind == subst.STREAM else None,
-                           off if kind == subst.STREAM else 0, size)
+                           off if kind == subst.STREAM else 0, size, b'\x01' * 32)
 
 
 def rgba(w, h, seed=0, binary=False):
@@ -82,6 +83,19 @@ class WriterTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, self.assertRaises(subst.SubstError):
             w.write(d)  # A8 for an RGBA32 asset: the reader refuses what was written
 
+    def test_long_names_are_whole(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = subst.Writer('b', lz4=False)
+            w.add('f', 1, asset('n' * 339), subst.RGBA8, 4, 4, 1, b'\0' * 64)
+            self.assertEqual(subst.read_manifest(w.write(d).read_bytes()).textures[0].asset.name, 'n' * 339)
+
+    def test_small_blocks_and_missing_source_hash_refused(self):
+        w = subst.Writer('b')
+        with self.assertRaises(subst.SubstError):
+            w.add('f', 1, asset(), subst.DXT1, 2, 2, 1, b'\0' * 8)  # D3D11 makes BC only of whole blocks
+        with self.assertRaises(subst.SubstError):
+            w.add('f', 1, dataclasses.replace(asset(), source_sha256=bytes(32)), subst.RGBA8, 4, 4, 1, b'\0' * 64)
+
     def test_reader_refuses(self):
         with tempfile.TemporaryDirectory() as d:
             data = self.pack(d).read_bytes()
@@ -138,7 +152,12 @@ class StreamsTest(unittest.TestCase):
             {'file': 'sharedassets1.assets', 'path_id': 9, 'class': 'AudioClip', 'path': 'sharedassets1.assets.resS', 'offset': 5, 'size': 5},
             {'file': 'sharedassets2.assets', 'path_id': 1, 'class': 'Texture2D', 'path': 'sharedassets2.assets.resS', 'offset': 0, 'size': 5},
         ]}
-        self.assertEqual(subst.skippable_streams(m, inv), ['sharedassets0.assets.resS'])
+        self.assertEqual(subst.skippable_streams(m, inv), ['sharedassets0.assets.ress'])
+        # An AudioClip naming the file in other letter case: the engine opens the same file for it.
+        inv['streams'].append({'file': 'level1', 'path_id': 4, 'class': 'AudioClip', 'path': 'SharedAssets0.assets.resS',
+                               'offset': 30, 'size': 2})
+        self.assertEqual(subst.skippable_streams(m, inv), [])
+        inv['streams'].pop()
         inv['streams'][1]['size'] = 11  # the asset's range differs from what the pack was made from
         self.assertEqual(subst.skippable_streams(m, inv), [])
 

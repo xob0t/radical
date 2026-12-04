@@ -1,0 +1,206 @@
+// Texture substitution against the engine (render/texture_subst.h), headless: a pack written to a scratch folder, opened
+// as the hosts open it, and textures loaded from it. Covers the data binding (radical-textures.required), the check
+// of an asset's own texels on data the pack isn't bound to, full-length names, readable assets refused, the stored size
+// before the texels are read, and CPU writes that end a pending lazy load.
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "core/sha256.h"
+#include "render/objects.h"
+#include "render/texture_subst.h"
+#include "render/texture_subst_manifest.h"
+#include "serialize/asset_db.h"
+
+namespace fs = std::filesystem;
+using namespace radical;
+using namespace radical::render;
+
+namespace {
+
+int g_failed = 0;
+
+void expect(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        g_failed++;
+    }
+}
+
+struct W {
+    std::vector<uint8_t> b;
+    void le(uint64_t v, int n) {
+        for (int i = 0; i < n; i++) b.push_back(uint8_t(v >> (8 * i)));
+    }
+    void str(const std::string& s) {
+        le(s.size(), 2);
+        b.insert(b.end(), s.begin(), s.end());
+    }
+    void raw(const uint8_t* p, size_t n) { b.insert(b.end(), p, p + n); }
+};
+
+const std::string kLongName(339, 'n');  // longer than the 255 bytes an earlier writer cut names to
+const std::vector<uint8_t> kOwn = {1, 2, 3, 4, 5, 6, 7, 8};  // the asset's own texels, as the pack was made from them
+
+// Two RGBA8 textures of sharedassets0.assets streamed from sharedassets0.assets.resS: path ID 1 ("a", 4x2 stored as
+// 2x2) and 2 (a 339-byte name, 4x2 stored as 4x2). Returns the manifest's SHA-256.
+std::string write_pack(const fs::path& dir) {
+    fs::create_directories(dir);
+    std::vector<uint8_t> container(2 * 2 * 4 + 4 * 2 * 4, 0x40);
+    uint8_t own[32];
+    sha256(kOwn.data(), kOwn.size(), own);
+    struct T {
+        int64_t id;
+        std::string name;
+        uint16_t sw, sh;
+        uint64_t off, size;
+    };
+    const T ts[] = {{1, "a", 2, 2, 0, 16}, {2, kLongName, 4, 2, 16, 32}};
+    W w;
+    w.raw(reinterpret_cast<const uint8_t*>("RTXS"), 4);
+    w.le(1, 4);
+    w.le(0, 4);
+    w.str("test build");
+    w.le(1, 4);
+    w.le(2, 4);
+    w.le(2, 4);
+    w.str("textures.bin");
+    w.le(container.size(), 8);
+    w.str("sharedassets0.assets");
+    w.str("sharedassets0.assets.resS");
+    for (const T& t : ts) {
+        w.le(0, 4);
+        w.le(uint64_t(t.id), 8);
+        w.str(t.name);
+        w.le(4, 4);
+        w.le(2, 4);
+        w.le(4, 4);  // RGBA32
+        w.le(1, 4);
+        w.le(32, 4);
+        w.le(texture_subst::kStream, 1);
+        w.le(0, 3);
+        w.le(1, 4);
+        w.le(uint64_t(t.id) * 100, 8);
+        w.le(kOwn.size(), 8);
+        w.raw(own, 32);
+        w.le(texture_subst::kRGBA8, 1);
+        w.le(texture_subst::kCodecNone, 1);
+        w.le(1, 1);
+        w.le(0, 1);
+        w.le(t.sw, 2);
+        w.le(t.sh, 2);
+        w.le(0, 4);
+        w.le(t.off, 8);
+        w.le(t.size, 8);
+        uint8_t d[32];
+        sha256(container.data() + t.off, size_t(t.size), d);
+        w.raw(d, 32);
+    }
+    std::ofstream(dir / "textures.bin", std::ios::binary).write(reinterpret_cast<const char*>(container.data()),
+                                                                std::streamsize(container.size()));
+    std::ofstream(dir / "manifest.bin", std::ios::binary).write(reinterpret_cast<const char*>(w.b.data()),
+                                                                std::streamsize(w.b.size()));
+    uint8_t d[32];
+    sha256(w.b.data(), w.b.size(), d);
+    return hex(d, 32);
+}
+
+serialize::unity::Texture2D asset(int64_t id, const std::string& name) {
+    serialize::unity::Texture2D a;
+    a.name = name;
+    a.width = 4;
+    a.height = 2;
+    a.texture_format = 4;
+    a.mip_count = 1;
+    a.complete_image_size = 32;
+    a.is_readable = false;
+    a.stream_data.path = "sharedassets0.assets.resS";
+    a.stream_data.offset = uint64_t(id) * 100;
+    a.stream_data.size = kOwn.size();
+    return a;
+}
+
+texture_subst::Load load(int64_t id, const serialize::unity::Texture2D& a, std::vector<uint8_t> own, int* reads = nullptr,
+                         int* stored_w = nullptr) {
+    auto* tex = new Texture2D();
+    tex->readable = a.is_readable;
+    const texture_subst::Load r = texture_subst::load(*tex, "SharedAssets0.assets", id, a, [&](std::vector<uint8_t>& out) {
+        if (reads) (*reads)++;
+        out = own;
+        return !own.empty();
+    });
+    if (stored_w) *stored_w = tex->stored_width;
+    return r;
+}
+
+void write_text(const fs::path& p, const std::string& s) { std::ofstream(p, std::ios::binary) << s; }
+
+}  // namespace
+
+int main() {
+    const fs::path root = fs::temp_directory_path() / ("radical-texture-subst-test-" + std::to_string(std::rand()));
+    fs::remove_all(root);
+    const fs::path data = root / "Game_Data";
+    fs::create_directories(data);
+    using texture_subst::Load;
+
+    // No pack, no marker: nothing to open.
+    expect(texture_subst::open_for_data(data.generic_string(), ""), "a data folder without a pack opens none");
+    int w = 0, h = 0;
+    expect(!texture_subst::stored_size("sharedassets0.assets", 1, w, h), "no pack, no stored size");
+
+    // The data folder's own pack, not bound to the data (a full install): own texels are checked.
+    const std::string digest = write_pack(data / "radical-textures");
+    expect(texture_subst::open_for_data(data.generic_string(), ""), "the data folder's own pack opens");
+    expect(texture_subst::stored_size("sharedassets0.assets", 1, w, h) && w == 2 && h == 2,
+           "the stored size is known before the texels are read (first draw's _TexelSize)");
+    int reads = 0, sw = 0;
+    expect(load(1, asset(1, "a"), kOwn, &reads, &sw) == Load::Loaded && reads == 1 && sw == 2,
+           "unbound: the asset's own texels are checked, and match");
+    expect(load(1, asset(1, "a"), {9, 9, 9}) == Load::Failed,
+           "unbound: an asset whose texels changed (same name, size, format and range) is refused");
+    expect(load(1, asset(1, "a"), {}) == Load::Failed, "unbound: own texels that can't be read are refused");
+    expect(load(2, asset(2, kLongName), kOwn) == Load::Loaded, "a 339-byte name is stored and matched whole");
+    expect(load(2, asset(2, kLongName.substr(0, 255)), kOwn) == Load::Failed, "a name cut to 255 bytes doesn't match");
+    auto readable = asset(1, "a");
+    readable.is_readable = true;
+    expect(load(1, readable, kOwn) == Load::Failed, "a readable asset is never substituted");
+    expect(load(3, asset(3, "c"), kOwn) == Load::NotListed, "an asset the pack doesn't list");
+
+    // Bound: the stager's marker names this manifest. Own texels aren't read (the stager left them out).
+    write_text(data / texture_subst::kRequiredName, digest + "\n");
+    expect(texture_subst::open_for_data(data.generic_string(), ""), "the required pack opens");
+    reads = 0;
+    expect(load(1, asset(1, "a"), {}, &reads) == Load::Loaded && reads == 0, "bound: own texels aren't needed");
+    expect(!texture_subst::open_for_data(data.generic_string(), "none"), "required data refuses no pack");
+    write_text(data / texture_subst::kRequiredName, std::string(64, 'a'));
+    expect(!texture_subst::open_for_data(data.generic_string(), ""), "a pack that isn't the required one is refused");
+    expect(!texture_subst::stored_size("sharedassets0.assets", 1, w, h), "and nothing is substituted");
+    write_text(data / texture_subst::kRequiredName, "not a digest");
+    expect(!texture_subst::open_for_data(data.generic_string(), ""), "a marker that isn't a SHA-256 is refused");
+    write_text(data / texture_subst::kRequiredName, digest);
+    fs::remove(data / "radical-textures" / "manifest.bin");
+    expect(!texture_subst::open_for_data(data.generic_string(), ""), "required data whose pack is missing fails");
+    texture_subst::close();
+
+    // A CPU write ends a pending lazy load, so the asset's data can't overwrite it later.
+    {
+        auto* t = new Texture2D();
+        t->source = serialize::ObjectHandle{reinterpret_cast<serialize::SerializedFile*>(&w),
+                                            reinterpret_cast<const serialize::ObjectInfo*>(&h)};
+        t->set_loaded_image(1, 1, {1, 2, 3, 4});
+        expect(t->source_loaded, "LoadImage ends a pending load of the asset");
+        t->source_loaded = false;
+        t->reinitialize(2, 2, false, 0);
+        expect(t->source_loaded, "Reinitialize ends a pending load of the asset");
+        t->source = {};
+    }
+
+    fs::remove_all(root);
+    if (g_failed) return 1;
+    std::printf("texture_subst: all passed\n");
+    return 0;
+}

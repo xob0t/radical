@@ -308,6 +308,10 @@ public:
     void resize(int width, int height) override;
     bool pump_events() override;
     bool read_pixels(Texture* t, int x, int y, int width, int height, std::vector<uint8_t>& rgba) override;
+    // D3D11 makes a block-compressed texture only of whole 4x4 blocks at its top level.
+    bool texture_supported(const TextureDesc& d) const override {
+        return !is_block(d.format) || d.render_target || (d.width % 4 == 0 && d.height % 4 == 0);
+    }
     void copy_texture(Texture* src, Texture* dst) override;
 
     bool closed = false;

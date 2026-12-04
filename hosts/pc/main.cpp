@@ -31,8 +31,8 @@
 // --texture-subst reads a game port's texture substitution pack (runtime/render/texture_subst.h,
 // docs/texture-subst.md): device-ready texels for the game's serialized Texture2D assets, read instead of their own
 // data. Without it, the data folder's own pack (<name>_Data/radical-textures/manifest.bin) is used if it has one;
-// "none" turns that off. RADICAL_TEXTURE_SUBST sets the same when the option isn't given. A pack that doesn't open
-// stops the run (exit 2).
+// "none" turns that off. RADICAL_TEXTURE_SUBST sets the same when the option isn't given. A pack that doesn't open, or
+// that isn't the one the data's radical-textures.required names, stops the run (exit 2).
 //
 // --cg-programs loads a game port's Cg programs (runtime/render/program_source.h, docs/vita-shaders.md): the manifest
 // (cg-programs.txt) and the files it names. The PC draws with the game's DXBC either way; the programs give the digests

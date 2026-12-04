@@ -12,16 +12,18 @@
 //   textures, strictly increasing by (file, path_id):
 //     u32 file  i64 path_id             the key (file: an index into names)
 //     -- what the asset says, checked against it before anything is read --
-//     u16 n, asset_name[n]              m_Name (0..255 bytes)
+//     u16 n, asset_name[n]              m_Name, whole (0..65535 bytes)
 //     u32 width  u32 height             m_Width, m_Height: the logical size, which stays the texture's
 //     i32 texture_format  i32 mip_count  u32 complete_image_size
 //     u8 data_kind (0 inline, 1 stream)  u8 reserved[3] (0)
 //     u32 stream_file                   an index into names (stream), 0xFFFFFFFF (inline)
 //     u64 data_offset  u64 data_size    m_StreamData's offset and size (stream); 0 and the image data's size (inline)
-//     u8 source_sha256[32]              of the asset's own texel bytes (tools: the engine never reads them)
+//     u8 source_sha256[32]              of the asset's own texel bytes (not all 0), checked against them when the
+//                                       data isn't bound to the pack (texture_subst.h)
 //     -- what is stored --
 //     u8 format  u8 codec  u8 mips  u8 reserved (0)
-//     u16 width  u16 height             1 to 4096; powers of two for the block formats (DXT), and one mip when either
+//     u16 width  u16 height             1 to 4096; powers of two of at least 4 for the block formats (DXT, whose top
+//                                       level is whole blocks), and one mip when either
 //                                       side isn't one
 //     u32 container  u64 offset  u64 stored_size
 //     u8 sha256[32]                     of the stored bytes

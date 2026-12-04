@@ -30,7 +30,8 @@
 //                             for the game's serialized textures, read instead of their own data. Default: the data
 //                             folder's own, <data>/radical-textures/manifest.bin, when the port staged one there (then
 //                             it is part of the data's verified version); "none" for none. A pack that doesn't open
-//                             stops the run: a data folder staged without its textures' bytes can't draw without it.
+//                             stops the run, as does data whose radical-textures.required names another pack (or
+//                             "none"): a data folder staged without its textures' bytes can't draw without its pack.
 //                             RADICAL_TEXTURE_SUBST wins over it.
 //     texture_pack_sha256 <hex>  the SHA-256 the manifest must have: the pack is that version or isn't opened. A port
 //                             that publishes versions gives the version's own folder in texture_pack and this.

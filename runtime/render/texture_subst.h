@@ -1,13 +1,16 @@
 // Texture substitution (docs/texture-subst.md): a game port's pack of device-ready texels for the game's serialized
 // Texture2D assets. A listed texture is read from the pack instead of its .resS range or inline image data, so a staged
-// copy of the data needs none of those bytes. The stored size, format and mips are the port's; the logical size
-// (Texture.width and height, sprite rects, UVs) stays the asset's, and shaders see the stored size in _TexelSize
-// (Texture2D::sampled_size).
+// copy of the data needs none of the stream files only listed textures read. The stored size, format and mips are the
+// port's; the logical size (Texture.width and height, sprite rects, UVs) stays the asset's, and shaders see the stored
+// size in _TexelSize (Texture2D::sampled_size).
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 
-#include "serialize/asset_db.h"
+#include "serialize/classes.h"
 
 namespace radical::render {
 class Texture2D;
@@ -15,24 +18,40 @@ class Texture2D;
 
 namespace radical::render::texture_subst {
 
+// A stager that leaves the game's bytes out writes this file in the data folder: the SHA-256 (hex) of the manifest it
+// staged with them. The data then can't run without that pack.
+constexpr const char* kRequiredName = "radical-textures.required";
+
 // Opens the pack: `explicit_path` (an option or RADICAL_TEXTURE_SUBST) if given ("none": no pack), else the data
 // folder's own <data>/radical-textures/manifest.bin if it has one. The manifest is checked whole and its containers
-// (regular files beside it, of the manifest's sizes) are held open until the end of the run. False, with the reason
-// logged, only when a pack that was asked for, or that the data folder has, doesn't open: data staged without its
-// textures' bytes can't run without it.
+// (regular files beside it, of the manifest's sizes) are held open until close().
+// With <data>/radical-textures.required the pack is bound to the data: it must open and be that manifest, and "none"
+// is refused. Without it, each listed texture's own texels are checked against the manifest's SHA-256 of them before
+// the pack stands in for them (load()).
+// False, with the reason logged, when a pack that was asked for, or that the data folder has or requires, doesn't open
+// or isn't the one required.
 bool open_for_data(const std::string& data_dir, const std::string& explicit_path);
+void close();
+
+// The stored size of the texture (asset file, path ID) the pack lists, for _TexelSize before its texels are read.
+bool stored_size(const std::string& file, int64_t path_id, int& width, int& height);
 
 enum class Load {
     NotListed,  // no pack, or the pack doesn't list it: read the asset's own data
     Loaded,     // the texture holds the stored texels
-    Failed,     // listed, but the asset isn't the one the pack was made from, or its bytes failed their checks
+    Failed,     // listed, but refused: readable, not the asset the pack was made from, or bytes that fail their checks
 };
 
-// For Texture2D::load_source: the stored texels of the asset `h` (a Texture2D, already read as `asset`) into `tex`:
-// its pixels, format, mips and stored size. The asset must be the one the pack was made from (name, size, format, mips,
-// and its stream range or inline size; an inline one may have none of its image bytes, which a stager cut out). The
-// stored bytes' SHA-256 is checked and LZ4 decodes to exactly the texels' bytes. Failed leaves `tex` as it was.
-Load load(Texture2D& tex, serialize::ObjectHandle h, const serialize::unity::Texture2D& asset);
+// Reads the asset's own texel bytes (its stream range or inline image data); false if it can't.
+using SourceReader = std::function<bool(std::vector<uint8_t>&)>;
+
+// For Texture2D::load_source: the stored texels of the asset (file, path_id), already read as `asset`, into `tex`: its
+// pixels, format, mips and stored size. The asset must be the one the pack was made from (name, size, format, mips,
+// and its stream range or inline size) and not readable (its pixels are the game's to read and write). With data that
+// isn't bound to the pack, read_source's bytes must have the manifest's SHA-256 of the asset's texels. The stored
+// bytes' SHA-256 is checked and LZ4 decodes to exactly the texels' bytes. Failed leaves `tex` as it was.
+Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset,
+          const SourceReader& read_source);
 
 // The run's figures, logged at the end of the run (player/stats.cpp).
 void log_run_end();

@@ -152,6 +152,7 @@ void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
     if (pack_source >= 0) texture_pack::stand_in_gone(this);
     pack_source = -1;
     stored_width = stored_height = stored_mips = 0;
+    source_loaded = true;  // the asset's own contents are gone: a pending lazy load mustn't bring them back
     width = std::max(1, w);
     height = std::max(1, h);
     mip_count = mips ? mip_levels(width, height) : 1;
@@ -187,6 +188,7 @@ void Texture2D::set_loaded_image(int w, int h, std::vector<uint8_t> rgba) {
     pixels_have_mips = false;
     pixels_level = 0;
     stored_width = stored_height = stored_mips = 0;
+    source_loaded = true;  // as reinitialize()
     texture_format = fmt::tex::RGBA32;
     graphics_format = fmt::R8G8B8A8_UNorm;
     tex.reset();
@@ -213,9 +215,15 @@ void Texture2D::load_source() {
     serialize::AssetDatabase& db = assets::db();
     const serialize::unity::Texture2D* t = db.get<serialize::unity::Texture2D>(source);
     if (!t) return;
-    // A port's substitution pack lists it: its stored texels, and none of the asset's own bytes are read
-    // (render/texture_subst.h). One it lists but can't serve falls through to the asset's own data.
-    if (texture_subst::load(*this, source, *t) == texture_subst::Load::Loaded) return;
+    // A port's substitution pack lists it: its stored texels (render/texture_subst.h). One it lists but can't serve
+    // falls through to the asset's own data. The reader is for the check of its own texels, on data the pack isn't
+    // bound to.
+    auto own = [&](std::vector<uint8_t>& out) {
+        return !t->stream_data.empty() ? db.read_stream(t->stream_data, out)
+                                       : t->image_data.size && db.read_blob(source.file, t->image_data, out);
+    };
+    if (texture_subst::load(*this, source.file->name(), source.info->path_id, *t, own) == texture_subst::Load::Loaded)
+        return;
     // A non-readable texture over the device's size limit is read from the first of its mips that fits: the larger
     // ones are never uploaded, and nothing on the CPU reads them. A readable one keeps its whole chain (GetPixels).
     const int mips = std::max(1, t->mip_count);
@@ -263,12 +271,16 @@ bool Texture2D::cpu_rgba8() {
 }
 
 void Texture2D::sampled_size(int& w, int& h) const {
-    // Substituted texels: their stored size (texture_subst.h).
+    // Substituted texels: their stored size (texture_subst.h), from the pack's manifest before they are read, so the
+    // first draw's _TexelSize is right too.
     if (stored_width > 0) {
         w = stored_width;
         h = stored_height;
         return;
     }
+    if (source && !source_loaded && !readable &&
+        texture_subst::stored_size(source.file->name(), source.info->path_id, w, h))
+        return;
     // A texture pack's stand-in keeps the original's (texture_pack.h); anything else is uploaded from the first mip
     // that fits the device (gpu()).
     gfx::Device* dev = pack_source >= 0 ? nullptr : device();
@@ -389,6 +401,21 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev) {
     d.height = side(stored_height, level);
     d.format = pixel_format;
     d.mips = std::max(1, stored_mips - level);
+    if (!dev->texture_supported(d) && bc::decodable(d.format)) {
+        // A block size the device can't take (D3D11: sides that aren't multiples of 4): decoded to RGBA8 once.
+        std::vector<uint8_t> rgba, level_rgba;
+        for (int m = 0; m < d.mips; m++) {
+            const size_t n = gfx::image_size(d.format, side(d.width, m), side(d.height, m));
+            if (pos + n > pixels.size() || !bc::decode(d.format, side(d.width, m), side(d.height, m), pixels.data() + pos, n,
+                                                       level_rgba))
+                break;
+            rgba.insert(rgba.end(), level_rgba.begin(), level_rgba.end());
+            pos += n;
+        }
+        pixels = std::move(rgba);
+        pixel_format = d.format = gfx::Format::RGBA8;
+        pos = 0;
+    }
     if (!dev->texture_supported(d)) {
         RERROR("texture", "%s: stored %dx%d format %d isn't a texture the device takes", name.c_str(), d.width, d.height,
                int(d.format));
@@ -409,8 +436,8 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev) {
         dev->update_texture(tex.get(), m, pixels.data() + pos);
         pos += n;
     }
-    // Nothing on the CPU reads these texels (they aren't the asset's pixels), readable or not: a later SetPixels
-    // starts a logical-size copy (cpu_rgba8).
+    // Nothing on the CPU reads these texels: they aren't the asset's pixels, and a readable texture is never
+    // substituted.
     std::vector<uint8_t>().swap(pixels);
     return tex.get();
 }

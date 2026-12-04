@@ -2,6 +2,7 @@
 #include "render/texture_subst.h"
 
 #include <algorithm>
+#include <cctype>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -25,10 +26,12 @@ struct State {
     Manifest manifest;
     texture_pack::PackFolder folder;
     std::vector<int> containers;  // PackFolder indices, by manifest container
+    std::string digest;           // the manifest's SHA-256, hex
+    bool bound = false;           // the data folder requires this very pack (kRequiredName)
     // The run's figures.
-    uint64_t loaded = 0, failed = 0, not_listed = 0, stale = 0;
+    uint64_t loaded = 0, failed = 0, not_listed = 0, stale = 0, checked = 0;
     uint64_t stored_bytes = 0, texel_bytes = 0;
-    double read_ms = 0, hash_ms = 0, decode_ms = 0;
+    double read_ms = 0, hash_ms = 0, decode_ms = 0, check_ms = 0;
 };
 std::unique_ptr<State> g;
 
@@ -43,6 +46,13 @@ void split(const std::string& path, std::string& dir, std::string& name) {
         dir = s == 0 ? path.substr(0, 1) : path.substr(0, s);
         name = path.substr(s + 1);
     }
+}
+
+bool exists(const std::string& path) {
+    // Only whether there is one: the file is then read through its checks.
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (fp) std::fclose(fp);
+    return fp != nullptr;
 }
 
 gfx::Format device_format(uint8_t f) {
@@ -73,7 +83,7 @@ std::string mismatch(const Texture& t, const std::string& stream_name, const ser
         if (a.stream_data.offset != t.data_offset || a.stream_data.size != t.data_size)
             return "stream range " + std::to_string((unsigned long long)a.stream_data.offset) + "+" +
                    std::to_string((unsigned long long)a.stream_data.size);
-    } else if (a.image_data.size != t.data_size && a.image_data.size != 0) {  // 0: a stager cut the bytes out
+    } else if (a.image_data.size != t.data_size) {
         return "image data of " + std::to_string(a.image_data.size) + " bytes";
     }
     return {};
@@ -96,6 +106,7 @@ bool open(const std::string& manifest_path) {
     uint8_t digest[32];
     sha256(bytes.data(), bytes.size(), digest);
     const std::string digest_hex = hex(digest, 32);
+    s->digest = digest_hex;
     if (!parse(bytes.data(), bytes.size(), s->manifest, why)) {
         RERROR("texture-subst", "%s: %s", manifest_path.c_str(), why.c_str());
         return false;
@@ -123,32 +134,95 @@ bool open(const std::string& manifest_path) {
 
 bool open_for_data(const std::string& data_dir, const std::string& explicit_path) {
     g.reset();
-    if (explicit_path == "none") return true;
-    if (!explicit_path.empty()) return open(explicit_path);
-    if (data_dir.empty()) return true;
-    const std::string def = data_dir + (data_dir.back() == '/' ? "" : "/") + "radical-textures/manifest.bin";
-    // Only whether there is one: open() reads it through its folder, with every check.
-    FILE* fp = std::fopen(def.c_str(), "rb");
-    if (!fp) return true;
-    std::fclose(fp);
-    RLOG("texture-subst", "the data folder carries a texture substitution pack: %s", def.c_str());
-    return open(def);
+    const std::string dir = data_dir.empty() ? std::string() : data_dir + (data_dir.back() == '/' ? "" : "/");
+    // The pack the data requires, if a stager left bytes out (kRequiredName): 64 hex digits.
+    std::string required;
+    if (!dir.empty() && exists(dir + kRequiredName)) {
+        std::vector<uint8_t> b;
+        std::string why;
+        if (!texture_pack::read_whole_file(dir + kRequiredName, 256, b, why)) {
+            RERROR("texture-subst", "%s%s can't be read (%s)", dir.c_str(), kRequiredName, why.c_str());
+            return false;
+        }
+        for (uint8_t c : b)
+            if (!std::isspace(c)) required.push_back(char(std::tolower(c)));
+        if (required.size() != 64 || required.find_first_not_of("0123456789abcdef") != std::string::npos) {
+            RERROR("texture-subst", "%s%s doesn't hold a SHA-256", dir.c_str(), kRequiredName);
+            return false;
+        }
+    }
+    if (explicit_path == "none") {
+        if (required.empty()) return true;
+        RERROR("texture-subst", "the data was staged without the bytes its texture substitution pack stands in for: "
+               "it can't run with none");
+        return false;
+    }
+    std::string path = explicit_path;
+    if (path.empty()) {
+        if (dir.empty()) return true;
+        path = dir + "radical-textures/manifest.bin";
+        if (required.empty() && !exists(path)) return true;
+        RLOG("texture-subst", "the data folder carries a texture substitution pack: %s", path.c_str());
+    }
+    if (!open(path)) return false;
+    if (!required.empty()) {
+        if (g->digest != required) {
+            RERROR("texture-subst", "%s is manifest %s; the data requires %s", path.c_str(), g->digest.c_str(),
+                   required.c_str());
+            g.reset();
+            return false;
+        }
+        g->bound = true;
+    }
+    return true;
 }
 
-Load load(Texture2D& tex, serialize::ObjectHandle h, const serialize::unity::Texture2D& asset) {
-    if (!g || !h) return Load::NotListed;
-    const long i = g->manifest.find(h.file->name(), h.info->path_id);
+void close() { g.reset(); }
+
+bool stored_size(const std::string& file, int64_t path_id, int& width, int& height) {
+    const long i = g ? g->manifest.find(file, path_id) : -1;
+    if (i < 0) return false;
+    width = g->manifest.textures[size_t(i)].stored_width;
+    height = g->manifest.textures[size_t(i)].stored_height;
+    return true;
+}
+
+Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset,
+          const SourceReader& read_source) {
+    if (!g) return Load::NotListed;
+    const long i = g->manifest.find(file, path_id);
     if (i < 0) {
         g->not_listed++;
         return Load::NotListed;
     }
     const Texture& t = g->manifest.textures[size_t(i)];
     const std::string stream_name = t.stream_file < g->manifest.names.size() ? g->manifest.names[t.stream_file] : "";
-    const std::string differs = mismatch(t, stream_name, asset);
+    if (asset.is_readable) {
+        // The game may read or write its pixels, which stored texels aren't.
+        RERROR("texture-subst", "%s (%s %lld): readable; its own data is read", asset.name.c_str(), file.c_str(),
+               (long long)path_id);
+        g->failed++;
+        return Load::Failed;
+    }
+    std::string differs = mismatch(t, stream_name, asset);
+    if (differs.empty() && !g->bound) {
+        // Data the pack isn't bound to (a full install): the asset's own texels must be the ones it was made from.
+        const double c0 = platform::now();
+        std::vector<uint8_t> own;
+        uint8_t d[32];
+        if (!read_source || !read_source(own)) {
+            differs = "its own texels can't be read to check";
+        } else {
+            sha256(own.data(), own.size(), d);
+            if (std::memcmp(d, t.source_sha256, 32) != 0) differs = "its texels' SHA-256 " + hex(d, 32);
+        }
+        g->checked++;
+        g->check_ms += (platform::now() - c0) * 1000;
+    }
     if (!differs.empty()) {
         // Another build's asset at this key: the pack's texels would be another picture.
         RERROR("texture-subst", "%s (%s %lld): the asset isn't the one the pack was made from (%s); its own data is "
-               "read", asset.name.c_str(), h.file->name().c_str(), (long long)h.info->path_id, differs.c_str());
+               "read", asset.name.c_str(), file.c_str(), (long long)path_id, differs.c_str());
         g->stale++;
         g->failed++;
         return Load::Failed;
@@ -225,9 +299,11 @@ Load load(Texture2D& tex, serialize::ObjectHandle h, const serialize::unity::Tex
 void log_run_end() {
     if (!g) return;
     RLOG("texture-subst", "run: %llu textures from the pack (%.1f MiB read, %.1f MiB of texels; %.0f ms reading, %.0f ms "
-         "SHA-256, %.0f ms decoding), %llu failed (%llu not the pack's asset), %llu loads of textures it doesn't list",
-         (unsigned long long)g->loaded, g->stored_bytes / 1048576.0, g->texel_bytes / 1048576.0, g->read_ms, g->hash_ms,
-         g->decode_ms, (unsigned long long)g->failed, (unsigned long long)g->stale, (unsigned long long)g->not_listed);
+         "SHA-256, %.0f ms decoding), %llu failed (%llu not the pack's asset), %llu loads of textures it doesn't list; "
+         "%s, %llu own texels checked in %.0f ms", (unsigned long long)g->loaded, g->stored_bytes / 1048576.0,
+         g->texel_bytes / 1048576.0, g->read_ms, g->hash_ms, g->decode_ms, (unsigned long long)g->failed,
+         (unsigned long long)g->stale, (unsigned long long)g->not_listed, g->bound ? "bound to the data" : "not bound",
+         (unsigned long long)g->checked, g->check_ms);
 }
 
 }  // namespace radical::render::texture_subst

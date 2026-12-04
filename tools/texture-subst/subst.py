@@ -20,7 +20,7 @@ Library (a port's builder imports it, as T2D's imports tools/texture-pack/manife
   an LZ4 one decoded to exactly its texels' bytes.
 - inventory(data_dir): every streamed or inline texel range and every other object's streamed range in the game's
   data (UnityPy), and skippable_streams(manifest, inventory): the stream files every reference to which is a texture
-  the pack lists with that very range, so a stager can leave them out.
+  the pack lists with that very range, so a stager can leave them out (writing REQUIRED_NAME in the data).
 """
 
 import argparse
@@ -45,6 +45,10 @@ TF_ALPHA8, TF_R8 = 1, 63
 MAX_SIDE, MAX_LOGICAL_SIDE = 4096, 16384
 MAX_CONTAINERS, MAX_NAMES, MAX_TEXTURES = 256, 65535, 1 << 20
 DEFAULT_FOLDER = 'radical-textures'  # <Game_Data>/radical-textures/manifest.bin: the engine's default (texture_subst.h)
+# <Game_Data>/radical-textures.required: written by a stager that leaves the game's bytes out, holding the manifest's
+# SHA-256 (hex). The engine then refuses to run that data without that very pack (texture_subst::kRequiredName).
+REQUIRED_NAME = 'radical-textures.required'
+MAX_NAME = 65535
 CONTAINER = 'textures.bin'
 
 
@@ -77,13 +81,15 @@ BLOCK = (DXT1, DXT1A, DXT5)
 
 
 def check_stored(fmt, w, h, mips, at):
-    """The engine's rules for a stored size: sides 1 to 4096, powers of two for the block formats, and one mip when a
-    side isn't a power of two."""
+    """The engine's rules for a stored size: sides 1 to 4096, powers of two of at least 4 for the block formats (D3D11
+    makes them only of whole blocks), and one mip when a side isn't a power of two."""
     if not (0 < w <= MAX_SIDE and 0 < h <= MAX_SIDE):
         raise SubstError(f'{at}: stored sides must be 1 to 4096')
     pot = is_pow2(w) and is_pow2(h)
     if fmt in BLOCK and not pot:
         raise SubstError(f"{at}: a block format's sides must be powers of two")
+    if fmt in BLOCK and (w < 4 or h < 4):
+        raise SubstError(f"{at}: a block format's sides must be at least 4")
     if not 1 <= mips <= max_mips(w, h):
         raise SubstError(f'{at}: more mips than the stored size has')
     if not pot and mips != 1:
@@ -204,7 +210,7 @@ def read_manifest(data):
     prev = None
     for i in range(nt):
         fi, pid = r.u(4), struct.unpack('<q', r.take(8))[0]
-        aname = r.s(0, 255)
+        aname = r.s(0, MAX_NAME)
         w, h, tf, mipc, complete = r.u(4), r.u(4), struct.unpack('<i', r.take(4))[0], struct.unpack('<i', r.take(4))[0], r.u(4)
         kind = r.u(1)
         res = r.take(3)
@@ -236,6 +242,8 @@ def read_manifest(data):
         if (sfmt == A8 and tf != TF_ALPHA8) or (sfmt == R8 and tf != TF_R8):
             raise SubstError(f'{at}: A8/R8 for an asset of another format')
         check_stored(sfmt, sw, sh, mips, at)
+        if ssha == bytes(32):
+            raise SubstError(f"{at}: no SHA-256 of the asset's texels")
         texels = chain_bytes(sfmt, sw, sh, mips)
         if codec == CODEC_NONE:
             if stored != texels:
@@ -285,6 +293,10 @@ class Writer:
         if fmt not in FORMAT_NAMES:
             raise SubstError(f'unknown stored format {fmt}')
         check_stored(fmt, width, height, mips, asset.name)
+        if len(asset.name.encode('utf-8', 'surrogateescape')) > MAX_NAME:
+            raise SubstError(f'{asset.name[:40]}...: a name over {MAX_NAME} bytes')
+        if len(asset.source_sha256) != 32 or asset.source_sha256 == bytes(32):
+            raise SubstError(f"{asset.name}: no SHA-256 of the asset's own texels (the engine checks them)")
         if len(texels) != chain_bytes(fmt, width, height, mips):
             raise SubstError(f"{asset.name}: {len(texels)} bytes, not {fmt}'s {chain_bytes(fmt, width, height, mips)}")
         codec, stored = CODEC_NONE, bytes(texels)
@@ -339,7 +351,7 @@ class Writer:
             e = n.encode()
             out += struct.pack('<H', len(e)) + e
         for file, pid, a, fmt, codec, mips, w, h, off, size, sha in records:
-            an = a.name.encode('utf-8', 'surrogateescape')[:255]
+            an = a.name.encode('utf-8', 'surrogateescape')  # whole: the engine compares the whole name
             out += struct.pack('<Iq', index[file], pid) + struct.pack('<H', len(an)) + an
             out += struct.pack('<IIiiI', a.width, a.height, a.texture_format, max(1, a.mip_count), a.complete_image_size)
             out += struct.pack('<B3x', a.data_kind)
@@ -609,24 +621,32 @@ def inventory(data_dir):
 
 
 def skippable_streams(m: Manifest, inv):
-    """Stream files (their names in the data folder) whose every reference is a Texture2D the pack lists with that very
-    stream path and range: the engine never opens them, so a stager may leave them out."""
+    """Stream files (their names in the data folder, lower case) whose every reference is a Texture2D the pack lists
+    with that very stream path and range: the engine never opens them, so a stager may leave them out. References are
+    grouped by file name without case, as the engine opens them: an AudioClip naming a file in other letter case still
+    keeps it."""
     listed = {(r.file.lower(), r.path_id): r for r in m.textures}
     refs = {}
     for s in inv['streams']:
-        refs.setdefault(s['path'], []).append(s)
+        refs.setdefault(stream_key(s['path']), []).append(s)
     out = []
-    for path, lst in sorted(refs.items()):
+    for key, lst in sorted(refs.items()):
         ok = True
         for s in lst:
             r = listed.get((s['file'].lower(), s['path_id']))
-            if s['class'] != 'Texture2D' or r is None or r.asset.data_kind != STREAM or r.asset.stream_path != path \
+            if s['class'] != 'Texture2D' or r is None or r.asset.data_kind != STREAM \
+                    or r.asset.stream_path != s['path'] \
                     or r.asset.data_offset != s['offset'] or r.asset.data_size != s['size']:
                 ok = False
                 break
         if ok:
-            out.append(path)
+            out.append(key)
     return out
+
+
+def stream_key(path):
+    """A stream path as the engine finds its file: the file name, letter case ignored."""
+    return path.replace('\\', '/').rsplit('/', 1)[-1].lower()
 
 
 # ---- command line ----

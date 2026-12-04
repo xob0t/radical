@@ -163,7 +163,7 @@ bool parse(const uint8_t* data, size_t size, Manifest& m, std::string& why) {
         const std::string at = "texture " + std::to_string(i);
         t.file = r.u32();
         t.path_id = int64_t(r.u64());
-        if (!r.str(t.asset_name, 0, 255)) return fail(why, at + ": bad name");
+        if (!r.str(t.asset_name, 0, 65535)) return fail(why, at + ": bad name");
         t.width = r.u32();
         t.height = r.u32();
         t.texture_format = int32_t(r.u32());
@@ -213,6 +213,10 @@ bool parse(const uint8_t* data, size_t size, Manifest& m, std::string& why) {
             return fail(why, key + ": stored sides must be 1 to 4096");
         const bool pot = pow2(t.stored_width) && pow2(t.stored_height);
         if (is_block(t.format) && !pot) return fail(why, key + ": a block format's sides must be powers of two");
+        if (is_block(t.format) && (t.stored_width < 4 || t.stored_height < 4))
+            return fail(why, key + ": a block format's sides must be at least 4");
+        static const uint8_t kZero[32] = {};
+        if (std::memcmp(t.source_sha256, kZero, 32) == 0) return fail(why, key + ": no SHA-256 of the asset's texels");
         uint32_t max_mips = 1;
         for (uint32_t s = std::max<uint32_t>(t.stored_width, t.stored_height); s > 1; s >>= 1) max_mips++;
         if (t.mips < 1 || t.mips > max_mips) return fail(why, key + ": more mips than the stored size has");

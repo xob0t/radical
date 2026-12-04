@@ -49,6 +49,7 @@ struct Tex {
     uint16_t sw = 128, sh = 64;
     uint32_t container = 0;
     uint64_t coff = 0, csize = 0;  // csize 0: the texels' bytes
+    uint8_t source_sha = 1;        // the first byte of the asset texels' SHA-256 (0: all 0, not given)
 };
 
 struct Spec {
@@ -101,8 +102,9 @@ std::vector<uint8_t> build(Spec s) {
         w.le(t.stream, 4);
         w.le(t.off, 8);
         w.le(t.size, 8);
+        uint8_t src[32] = {t.source_sha};
+        w.raw(src, 32);
         uint8_t z[32] = {1};
-        w.raw(z, 32);
         w.le(t.fmt, 1);
         w.le(t.codec, 1);
         w.le(t.mips, 1);
@@ -228,6 +230,17 @@ int main() {
         s.containers = {{"t.bin", n - 1}};
     }, "past");
     refused("a data name with ..", [](Spec& s) { s.names[1] = "../x.resS"; });
+    refused("a DXT side under 4", [](Spec& s) { s.tex[0].sw = 2; }, "at least 4");
+    refused("no SHA-256 of the asset's texels", [](Spec& s) { s.tex[0].source_sha = 0; }, "SHA-256");
+    {
+        Spec s = good();
+        s.tex[0].name = std::string(339, 'x');
+        auto bytes = build(s);
+        Manifest m;
+        std::string why;
+        check(parse(bytes.data(), bytes.size(), m, why) && m.textures[0].asset_name.size() == 339,
+              "a 339-byte name is read whole (" + why + ")");
+    }
     {
         Spec s = good();
         auto bytes = build(s);
