@@ -26,6 +26,13 @@
 //                             the VPK from the pack's vita.cg_programs (app0:cg/cg-programs.txt), loaded before the
 //                             asset database opens; a manifest that doesn't load stops the run. Without it only
 //                             Radical's built-in programs draw.
+//     texture_subst <file>    the game port's texture substitution pack (docs/texture-subst.md): device-ready texels
+//                             for the game's serialized textures, read instead of their own data. Default: the data
+//                             folder's own, <data>/radical-textures/manifest.bin, when the port staged one there (then
+//                             it is part of the data's verified version); "none" for none. A pack that doesn't open
+//                             stops the run, as does data whose radical-textures.required names another pack (or
+//                             "none"): a data folder staged without its textures' bytes can't draw without its pack.
+//                             RADICAL_TEXTURE_SUBST wins over it.
 //     texture_pack_sha256 <hex>  the SHA-256 the manifest must have: the pack is that version or isn't opened. A port
 //                             that publishes versions gives the version's own folder in texture_pack and this.
 //     texture_budget <MiB>    the device memory the pack's pages may hold, 0 to 4095 (0: none may stay once nothing
@@ -100,6 +107,7 @@
 #include "render/texture_budget.h"
 #include "render/program_source.h"
 #include "render/texture_pack.h"
+#include "render/texture_subst.h"
 #include "scripting/gc.h"
 #include "scripting/gc_rules.h"
 #include "scripting/icalls.h"
@@ -150,6 +158,7 @@ struct Config {
     std::string cg_programs;
     std::string texture_pack;
     std::string texture_pack_sha256;
+    std::string texture_subst;
     std::string texture_budget = "auto";
     std::string texture_reserve;  // "": the default (texture_budget::kDefaultReserveMiB)
     std::string texture_preload;  // "": the default (texture_pack::kDefaultPreloadBytes)
@@ -189,6 +198,7 @@ bool read_config(const char* path, Config& c) {
         else if (key == "cg_programs") c.cg_programs = value;
         else if (key == "texture_pack") c.texture_pack = value;
         else if (key == "texture_pack_sha256") c.texture_pack_sha256 = value;
+        else if (key == "texture_subst") c.texture_subst = value;
         else if (key == "texture_budget") c.texture_budget = value;
         else if (key == "texture_reserve") c.texture_reserve = value;
         else if (key == "texture_preload") c.texture_preload = value;
@@ -1042,6 +1052,20 @@ int run_game() {
             return 1;
         }
         RLOG("host", "asset database open in %.0f ms", (platform::now() - t0) * 1000);
+        // Before any texture loads: a listed texture is read from the pack, never from its own data.
+        std::string subst = g_config.texture_subst;
+        if (const char* e = std::getenv("RADICAL_TEXTURE_SUBST")) subst = e;
+        bool subst_ok;
+        {
+            profile::Scope timed(profile::counter("host: texture substitution pack open"));
+            subst_ok = render::texture_subst::open_for_data(g_config.data, subst);
+        }
+        if (!subst_ok) {
+            RERROR("host", "the texture substitution pack can't be opened (stage the data with the game port's tool, or "
+                   "set texture_subst none with data that has its textures' bytes)");
+            return 1;
+        }
+        log_memory("texture substitution pack");
     }
     const assets::Settings& settings = assets::settings();
 

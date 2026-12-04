@@ -67,8 +67,16 @@ public:
     // A texture pack's stand-in (render/texture_pack.h): the source's index, or -1. It has no
     // pixels; equivalent draws go to its pages, and anything else decodes the source.
     int32_t pack_source = -1;
+    // Texels from a texture substitution pack (render/texture_subst.h): the stored size and mips `pixels` hold, in
+    // pixel_format, uploaded as they are. 0: none (the asset's own data, or run-time pixels). width and height stay
+    // the asset's logical size.
+    int stored_width = 0, stored_height = 0, stored_mips = 0;
 
     gfx::Texture* gpu() override;
+    // Makes `pixels` a logical-size RGBA8 copy for a CPU write (SetPixels and the like), dropping stored texels.
+    // True if it had to make a new one (its texels zero).
+    bool cpu_rgba8();
+    gfx::Texture* upload_stored(gfx::Device* dev);
     // Resizes the CPU copy to w x h RGBA8 (mips as asked), filled with `fill`.
     void reinitialize(int w, int h, bool mips, uint32_t fill_rgba);
     // Decodes PNG or JPEG bytes into the texture. False if they don't decode.

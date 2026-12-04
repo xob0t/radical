@@ -1,0 +1,691 @@
+"""Texture substitution packs (runtime/render/texture_subst_manifest.h, docs/texture-subst.md): the format's writer,
+its reader with the engine's checks, a verifier, the texel encoders, and the inventory of a game's streamed data a
+port's builder and stager need. A game port decides what each texture becomes (its rules); this module writes it so
+Radical reads it.
+
+    python -I -B tools/texture-subst/subst.py <manifest> summary
+    python -I -B tools/texture-subst/subst.py <manifest> verify
+    python -I -B tools/texture-subst/subst.py <manifest> sha256
+    python -I -B tools/texture-subst/subst.py inventory <Game_Data> [--json out.json]
+
+Library (a port's builder imports it, as T2D's imports tools/texture-pack/manifest.py):
+- encode(rgba, fmt): the stored bytes of one level, rgba an (h, w, 4) uint8 array, rows bottom first (Unity's order,
+  which the engine uploads as it is). DXT1 and DXT5 are etcpak's encoders (MIT); DXT1A is DXT1 with one-bit alpha,
+  after rubinite-vita's tools/builder/bc1a.py (MIT, (c) 2026 xob0t; as of its commit ab4b882); RGBA 4444 is GXM's U4U4U4U4_ABGR.
+- mip_chain(rgba, fmt, mips): every level, each made from the level before by a box filter on premultiplied alpha.
+- Writer: add() each texture's key, what its asset says (AssetInfo) and its stored bytes; write() lays them out in
+  one container, back to back, and writes the manifest. Codec LZ4 when it saves (lz4's block format, no frame).
+- read_manifest(): the engine's parse, check for check, in its order.
+- verify_pack(manifest): every texture's stored bytes read from its container once, of the manifest's SHA-256, and
+  an LZ4 one decoded to exactly its texels' bytes.
+- inventory(data_dir): every streamed or inline texel range and every other object's streamed range in the game's
+  data (UnityPy), and skippable_streams(manifest, inventory): the stream files every reference to which is a texture
+  the pack lists with that very range, so a stager can leave them out (writing REQUIRED_NAME in the data).
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import struct
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+MAGIC = b'RTXS'
+FORMAT = 1
+NONE = 0xFFFFFFFF
+DXT1, DXT1A, DXT5, RGBA4444, RGBA8, A8, R8 = 1, 2, 3, 4, 5, 6, 7
+FORMAT_NAMES = {DXT1: 'DXT1', DXT1A: 'DXT1A', DXT5: 'DXT5', RGBA4444: 'RGBA4444', RGBA8: 'RGBA8', A8: 'A8', R8: 'R8'}
+CODEC_NONE, CODEC_LZ4 = 0, 1
+INLINE, STREAM = 0, 1
+TF_ALPHA8, TF_R8 = 1, 63
+MAX_SIDE, MAX_LOGICAL_SIDE = 4096, 16384
+MAX_CONTAINERS, MAX_NAMES, MAX_TEXTURES = 256, 65535, 1 << 20
+DEFAULT_FOLDER = 'radical-textures'  # <Game_Data>/radical-textures/manifest.bin: the engine's default (texture_subst.h)
+# <Game_Data>/radical-textures.required: written by a stager that leaves the game's bytes out, holding the manifest's
+# SHA-256 (hex). The engine then refuses to run that data without that very pack (texture_subst::kRequiredName).
+REQUIRED_NAME = 'radical-textures.required'
+MAX_NAME = 65535
+CONTAINER = 'textures.bin'
+
+
+class SubstError(Exception):
+    pass
+
+
+def level_bytes(fmt, w, h):
+    w, h = max(1, w), max(1, h)
+    if fmt in (DXT1, DXT1A):
+        return ((w + 3) // 4) * ((h + 3) // 4) * 8
+    if fmt == DXT5:
+        return ((w + 3) // 4) * ((h + 3) // 4) * 16
+    return w * h * {RGBA4444: 2, RGBA8: 4, A8: 1, R8: 1}[fmt]
+
+
+def chain_bytes(fmt, w, h, mips):
+    return sum(level_bytes(fmt, max(1, w >> m), max(1, h >> m)) for m in range(mips))
+
+
+def is_pow2(v):
+    return v > 0 and v & (v - 1) == 0
+
+
+def max_mips(w, h):
+    return max(w, h).bit_length()
+
+
+BLOCK = (DXT1, DXT1A, DXT5)
+
+
+def check_stored(fmt, w, h, mips, at):
+    """The engine's rules for a stored size: sides 1 to 4096, powers of two of at least 4 for the block formats (D3D11
+    makes them only of whole blocks), and one mip when a side isn't a power of two."""
+    if not (0 < w <= MAX_SIDE and 0 < h <= MAX_SIDE):
+        raise SubstError(f'{at}: stored sides must be 1 to 4096')
+    pot = is_pow2(w) and is_pow2(h)
+    if fmt in BLOCK and not pot:
+        raise SubstError(f"{at}: a block format's sides must be powers of two")
+    if fmt in BLOCK and (w < 4 or h < 4):
+        raise SubstError(f"{at}: a block format's sides must be at least 4")
+    if not 1 <= mips <= max_mips(w, h):
+        raise SubstError(f'{at}: more mips than the stored size has')
+    if not pot and mips != 1:
+        raise SubstError(f"{at}: sides that aren't powers of two take one mip")
+
+
+# ---- what the asset says, and the records ----
+
+@dataclass
+class AssetInfo:
+    """A Texture2D asset's fields, as the engine reads them (render/texture_subst.cpp mismatch())."""
+    name: str
+    width: int
+    height: int
+    texture_format: int
+    mip_count: int
+    complete_image_size: int
+    data_kind: int           # INLINE or STREAM
+    stream_path: str | None  # m_StreamData.path (STREAM)
+    data_offset: int         # m_StreamData.offset (STREAM), 0 (INLINE)
+    data_size: int           # m_StreamData.size (STREAM), the image data's size (INLINE)
+    source_sha256: bytes = b'\0' * 32
+
+
+@dataclass
+class Record:
+    file: str
+    path_id: int
+    asset: AssetInfo
+    fmt: int
+    codec: int
+    mips: int
+    width: int
+    height: int
+    container: int
+    offset: int
+    stored_size: int
+    sha256: bytes
+    texel_bytes: int = 0
+
+
+@dataclass
+class Manifest:
+    build: str
+    containers: list = field(default_factory=list)  # [(name, size)]
+    names: list = field(default_factory=list)
+    textures: list = field(default_factory=list)  # [Record], by (file index, path_id)
+
+    def find(self, file, path_id):
+        low = file.lower()
+        for r in self.textures:
+            if r.file.lower() == low and r.path_id == path_id:
+                return r
+        return None
+
+
+def _plain(name):
+    return bool(name) and name not in ('.', '..') and not any(c in name for c in '/\\:') and all(ord(c) >= 0x20 for c in name)
+
+
+def _data_name(name):
+    return bool(name) and all(_plain(p) for p in name.split('/'))
+
+
+# ---- the reader: the engine's parse, check for check ----
+
+class _Reader:
+    def __init__(self, b):
+        self.b, self.pos = b, 0
+
+    def left(self):
+        return len(self.b) - self.pos
+
+    def take(self, n):
+        if n > self.left():
+            raise SubstError('truncated')
+        v = self.b[self.pos:self.pos + n]
+        self.pos += n
+        return v
+
+    def u(self, n):
+        return int.from_bytes(self.take(n), 'little')
+
+    def s(self, lo, hi):
+        n = self.u(2)
+        if n < lo or n > hi or n > self.left():
+            raise SubstError('bad string')
+        return self.take(n).decode('utf-8', 'surrogateescape')
+
+
+def read_manifest(data):
+    r = _Reader(bytes(data))
+    if r.take(4) != MAGIC:
+        raise SubstError('not a texture substitution manifest')
+    fmt = r.u(4)
+    if fmt != FORMAT:
+        raise SubstError(f'format {fmt} (this tool reads 1)')
+    if r.u(4) != 0:
+        raise SubstError('unknown flags')
+    m = Manifest(build=r.s(1, 128))
+    nc, nn, nt = r.u(4), r.u(4), r.u(4)
+    if not 1 <= nc <= MAX_CONTAINERS or not 1 <= nn <= MAX_NAMES or nt > MAX_TEXTURES:
+        raise SubstError('counts out of range')
+    if nc * 10 + nn * 3 + nt * 150 > r.left():
+        raise SubstError("counts past the file's end")
+    for _ in range(nc):
+        name = r.s(1, 255)
+        size = r.u(8)
+        if not _plain(name) or size == 0 or any(c.lower() == name.lower() for c, _ in m.containers):
+            raise SubstError(f'container {name!r}: bad, empty or repeated')
+        m.containers.append((name, size))
+    for _ in range(nn):
+        name = r.s(1, 255)
+        if not _data_name(name):
+            raise SubstError(f'name {name!r}: bad')
+        m.names.append(name)
+    ranges = [[] for _ in range(nc)]
+    prev = None
+    for i in range(nt):
+        fi, pid = r.u(4), struct.unpack('<q', r.take(8))[0]
+        aname = r.s(0, MAX_NAME)
+        w, h, tf, mipc, complete = r.u(4), r.u(4), struct.unpack('<i', r.take(4))[0], struct.unpack('<i', r.take(4))[0], r.u(4)
+        kind = r.u(1)
+        res = r.take(3)
+        sf, doff, dsize = r.u(4), r.u(8), r.u(8)
+        ssha = r.take(32)
+        sfmt, codec, mips, res2 = r.u(1), r.u(1), r.u(1), r.u(1)
+        sw, sh, cont, off, stored = r.u(2), r.u(2), r.u(4), r.u(8), r.u(8)
+        sha = r.take(32)
+        at = f'texture {i}'
+        if res != b'\0\0\0' or res2:
+            raise SubstError(f"{at}: reserved bytes aren't 0")
+        if fi >= nn:
+            raise SubstError(f'{at}: file index past the names')
+        if prev is not None and (prev[0] > fi or (prev[0] == fi and prev[1] >= pid)):
+            raise SubstError(f'{at}: out of order or repeated')
+        prev = (fi, pid)
+        if not (0 < w <= MAX_LOGICAL_SIDE and 0 < h <= MAX_LOGICAL_SIDE) or not 1 <= mipc <= 15:
+            raise SubstError(f'{at}: logical size or mip count out of range')
+        if kind == STREAM:
+            if sf >= nn or dsize == 0:
+                raise SubstError(f'{at}: bad stream')
+        elif kind == INLINE:
+            if sf != NONE or doff:
+                raise SubstError(f'{at}: inline data with a stream')
+        else:
+            raise SubstError(f'{at}: unknown data kind')
+        if sfmt not in FORMAT_NAMES:
+            raise SubstError(f'{at}: unknown stored format')
+        if (sfmt == A8 and tf != TF_ALPHA8) or (sfmt == R8 and tf != TF_R8):
+            raise SubstError(f'{at}: A8/R8 for an asset of another format')
+        check_stored(sfmt, sw, sh, mips, at)
+        if ssha == bytes(32):
+            raise SubstError(f"{at}: no SHA-256 of the asset's texels")
+        texels = chain_bytes(sfmt, sw, sh, mips)
+        if codec == CODEC_NONE:
+            if stored != texels:
+                raise SubstError(f"{at}: stored size isn't its texels' bytes")
+        elif codec == CODEC_LZ4:
+            if stored == 0 or stored > texels + texels // 255 + 16:
+                raise SubstError(f'{at}: LZ4 block size out of range')
+        else:
+            raise SubstError(f'{at}: unknown codec')
+        if cont >= nc:
+            raise SubstError(f'{at}: container index past the containers')
+        csize = m.containers[cont][1]
+        if off > csize or stored > csize - off:
+            raise SubstError(f"{at}: range past its container's end")
+        ranges[cont].append((off, stored))
+        info = AssetInfo(aname, w, h, tf, mipc, complete, kind, m.names[sf] if kind == STREAM else None, doff, dsize, ssha)
+        m.textures.append(Record(m.names[fi], pid, info, sfmt, codec, mips, sw, sh, cont, off, stored, sha, texels))
+    if r.left():
+        raise SubstError('trailing bytes')
+    for c, v in enumerate(ranges):
+        if not v:
+            raise SubstError(f'container {m.containers[c][0]}: no texture is in it')
+        end = 0
+        for off, size in sorted(v):
+            if off < end:
+                raise SubstError(f'container {m.containers[c][0]}: two ranges overlap')
+            if off > end:
+                raise SubstError(f'container {m.containers[c][0]}: a gap no texture covers')
+            end = off + size
+        if end != m.containers[c][1]:
+            raise SubstError(f"container {m.containers[c][0]}: its ranges don't add up to its size")
+    return m
+
+
+# ---- the writer ----
+
+class Writer:
+    """Collects textures, then write(folder) writes <folder>/manifest.bin and its container."""
+
+    def __init__(self, build, lz4=True):
+        if not 1 <= len(build.encode()) <= 128:
+            raise SubstError('the build name must be 1 to 128 bytes')
+        self.build, self.lz4 = build, lz4
+        self.items = []
+
+    def add(self, file, path_id, asset: AssetInfo, fmt, width, height, mips, texels: bytes):
+        if fmt not in FORMAT_NAMES:
+            raise SubstError(f'unknown stored format {fmt}')
+        check_stored(fmt, width, height, mips, asset.name)
+        if len(asset.name.encode('utf-8', 'surrogateescape')) > MAX_NAME:
+            raise SubstError(f'{asset.name[:40]}...: a name over {MAX_NAME} bytes')
+        if len(asset.source_sha256) != 32 or asset.source_sha256 == bytes(32):
+            raise SubstError(f"{asset.name}: no SHA-256 of the asset's own texels (the engine checks them)")
+        if len(texels) != chain_bytes(fmt, width, height, mips):
+            raise SubstError(f"{asset.name}: {len(texels)} bytes, not {fmt}'s {chain_bytes(fmt, width, height, mips)}")
+        codec, stored = CODEC_NONE, bytes(texels)
+        if self.lz4:
+            import lz4.block
+
+            block = lz4.block.compress(texels, mode='high_compression', compression=9, store_size=False)
+            if len(block) < len(texels):
+                codec, stored = CODEC_LZ4, block
+        self.items.append((file, path_id, asset, fmt, codec, mips, width, height, stored, len(texels)))
+
+    def write(self, folder, manifest_name='manifest.bin'):
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        names = []
+        index = {}
+
+        def name_index(n):
+            if not _data_name(n):
+                raise SubstError(f'name {n!r}: not a data-relative name')
+            if n not in index:
+                index[n] = len(names)
+                names.append(n)
+            return index[n]
+
+        for it in self.items:
+            name_index(it[0])
+        for it in self.items:
+            if it[2].data_kind == STREAM:
+                name_index(it[2].stream_path)
+        items = sorted(self.items, key=lambda it: (index[it[0]], it[1]))
+        for a, b in zip(items, items[1:]):
+            if (a[0], a[1]) == (b[0], b[1]):
+                raise SubstError(f'{a[0]} {a[1]} added twice')
+        if not items:
+            raise SubstError('no textures')
+        tmp = folder / (CONTAINER + '.tmp')
+        records, offset = [], 0
+        with open(tmp, 'wb') as f:
+            for file, pid, asset, fmt, codec, mips, w, h, stored, texels in items:
+                f.write(stored)
+                records.append((file, pid, asset, fmt, codec, mips, w, h, offset, len(stored), hashlib.sha256(stored).digest()))
+                offset += len(stored)
+        out = bytearray()
+        out += MAGIC + struct.pack('<II', FORMAT, 0)
+        b = self.build.encode()
+        out += struct.pack('<H', len(b)) + b
+        out += struct.pack('<III', 1, len(names), len(records))
+        c = CONTAINER.encode()
+        out += struct.pack('<H', len(c)) + c + struct.pack('<Q', offset)
+        for n in names:
+            e = n.encode()
+            out += struct.pack('<H', len(e)) + e
+        for file, pid, a, fmt, codec, mips, w, h, off, size, sha in records:
+            an = a.name.encode('utf-8', 'surrogateescape')  # whole: the engine compares the whole name
+            out += struct.pack('<Iq', index[file], pid) + struct.pack('<H', len(an)) + an
+            out += struct.pack('<IIiiI', a.width, a.height, a.texture_format, max(1, a.mip_count), a.complete_image_size)
+            out += struct.pack('<B3x', a.data_kind)
+            out += struct.pack('<IQQ', index[a.stream_path] if a.data_kind == STREAM else NONE, a.data_offset, a.data_size)
+            out += a.source_sha256
+            out += struct.pack('<BBBxHHIQQ', fmt, codec, mips, w, h, 0, off, size) + sha
+        read_manifest(out)  # what it wrote is what the engine reads
+        os.replace(tmp, folder / CONTAINER)
+        mtmp = folder / (manifest_name + '.tmp')
+        mtmp.write_bytes(out)
+        os.replace(mtmp, folder / manifest_name)
+        return folder / manifest_name
+
+
+# ---- verification ----
+
+def verify_pack(manifest_path):
+    """Checks every texture as the engine does before it uploads one. Returns (manifest, {file name: SHA-256 hex}) of
+    the pack's files; raises SubstError on the first that fails."""
+    manifest_path = Path(manifest_path)
+    data = manifest_path.read_bytes()
+    m = read_manifest(data)
+    folder = manifest_path.parent
+    digests = {manifest_path.name: hashlib.sha256(data).hexdigest()}
+    try:
+        import lz4.block
+    except ImportError:  # pragma: no cover
+        lz4 = None
+    by_container = {}
+    for r in m.textures:
+        by_container.setdefault(r.container, []).append(r)
+    for c, (name, size) in enumerate(m.containers):
+        p = folder / name
+        st = os.lstat(p)
+        import stat as _stat
+
+        if not _stat.S_ISREG(st.st_mode) or st.st_size != size:
+            raise SubstError(f'{name}: not a regular file of {size} bytes')
+        h = hashlib.sha256()
+        with open(p, 'rb') as f:
+            for r in sorted(by_container.get(c, []), key=lambda r: r.offset):
+                f.seek(r.offset)
+                b = f.read(r.stored_size)
+                h.update(b)
+                if len(b) != r.stored_size or hashlib.sha256(b).digest() != r.sha256:
+                    raise SubstError(f'{r.file} {r.path_id} ({r.asset.name}): stored bytes fail their SHA-256')
+                if r.codec == CODEC_LZ4 and lz4 is not None:
+                    try:
+                        out = lz4.block.decompress(b, uncompressed_size=r.texel_bytes)
+                    except Exception as e:  # noqa: BLE001
+                        raise SubstError(f'{r.asset.name}: LZ4 block does not decode ({e})')
+                    if len(out) != r.texel_bytes:
+                        raise SubstError(f'{r.asset.name}: LZ4 block decodes to {len(out)} bytes, not {r.texel_bytes}')
+        digests[name] = h.hexdigest()
+    return m, digests
+
+
+# ---- texels ----
+
+def _np():
+    import numpy as np
+
+    return np
+
+
+def bc1a_encode(rgba, encode_dxt1):
+    """DXT1 with one-bit alpha (rubinite-vita tools/builder/bc1a.py at ab4b882, MIT, (c) 2026 xob0t): blocks without a
+    transparent texel are encode_dxt1's four-colour blocks; blocks with one are three-colour blocks (colour0 <=
+    colour1), endpoints the darkest and brightest opaque texels, each opaque texel the nearest of the two and their
+    midpoint, transparent ones (alpha < 128) index 3, which samples as transparent black."""
+    np = _np()
+    h, w = rgba.shape[:2]
+    four = np.frombuffer(encode_dxt1(rgba), dtype='<u4').reshape(h // 4, w // 4, 2).copy()
+    blocks = rgba.reshape(h // 4, 4, w // 4, 4, 4).transpose(0, 2, 1, 3, 4).reshape(h // 4, w // 4, 16, 4)
+    transparent = blocks[..., 3] < 128
+    mixed = transparent.any(axis=2)
+    if not mixed.any():
+        return four.tobytes()
+    sel, clear = blocks[mixed], transparent[mixed]
+    rgb = sel[..., :3].astype(np.int32)
+    lum = rgb @ np.array([77, 150, 29])
+    big = np.iinfo(np.int64).max
+    lo = np.take_along_axis(rgb, np.where(clear, big, lum).argmin(axis=1)[:, None, None], axis=1)[:, 0]
+    hi = np.take_along_axis(rgb, np.where(clear, -1, lum).argmax(axis=1)[:, None, None], axis=1)[:, 0]
+
+    def to565(c):
+        c = c.astype(np.int32)
+        return (((c[..., 0] * 31 + 127) // 255) << 11) | (((c[..., 1] * 63 + 127) // 255) << 5) | ((c[..., 2] * 31 + 127) // 255)
+
+    def from565(c):
+        c = c.astype(np.int32)
+        r, g, b = (c >> 11) & 31, (c >> 5) & 63, c & 31
+        return np.stack([(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)], axis=-1)
+
+    cl, ch = to565(lo), to565(hi)
+    c0, c1 = np.minimum(cl, ch), np.maximum(cl, ch)
+    p0, p1 = from565(c0), from565(c1)
+    palette = np.stack([p0, p1, (p0 + p1) // 2], axis=1)
+    dist = ((rgb[:, :, None, :] - palette[:, None, :, :]) ** 2).sum(axis=3)
+    index = np.where(clear, 3, dist.argmin(axis=2)).astype(np.uint32)
+    bits = (index << (2 * np.arange(16, dtype=np.uint32))).sum(axis=1).astype(np.uint32)
+    four[mixed] = np.stack([c0.astype(np.uint32) | (c1.astype(np.uint32) << 16), bits], axis=1)
+    return four.tobytes()
+
+
+def bc1_decode(data, w, h):
+    """RGBA (h, w, 4) of BC1 blocks (three-colour blocks' index 3 transparent black), for checks."""
+    np = _np()
+    bw, bh = (w + 3) // 4, (h + 3) // 4
+    raw = np.frombuffer(data, dtype='<u4').reshape(bh, bw, 2)
+    c0, c1 = raw[..., 0] & 0xFFFF, raw[..., 0] >> 16
+
+    def from565(c):
+        c = c.astype(np.int32)
+        r, g, b = (c >> 11) & 31, (c >> 5) & 63, c & 31
+        return np.stack([(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)], axis=-1)
+
+    e0, e1 = from565(c0), from565(c1)
+    four = c0 > c1
+    p2 = np.where(four[..., None], (2 * e0 + e1) // 3, (e0 + e1) // 2)
+    p3 = np.where(four[..., None], (e0 + 2 * e1) // 3, 0)
+    palette = np.stack([e0, e1, p2, p3], axis=2)
+    alpha = np.stack([np.full(four.shape, 255)] * 3 + [np.where(four, 255, 0)], axis=2)
+    index = (raw[..., 1][..., None] >> (2 * np.arange(16, dtype=np.uint32))) & 3
+    rgb = np.take_along_axis(palette, index[..., None].astype(np.int64), axis=2)
+    a = np.take_along_axis(alpha, index.astype(np.int64), axis=2)
+    out = np.concatenate([rgb, a[..., None]], axis=3).astype(np.uint8)
+    return out.reshape(bh, bw, 4, 4, 4).transpose(0, 2, 1, 3, 4).reshape(bh * 4, bw * 4, 4)[:h, :w]
+
+
+def _pad4(rgba):
+    np = _np()
+    h, w = rgba.shape[:2]
+    if h % 4 == 0 and w % 4 == 0:
+        return np.ascontiguousarray(rgba)
+    out = np.zeros(((h + 3) // 4 * 4, (w + 3) // 4 * 4, 4), np.uint8)
+    out[:h, :w] = rgba
+    out[h:, :w] = rgba[h - 1:h, :, :] if h else 0
+    out[:, w:] = out[:, w - 1:w, :]
+    return out
+
+
+def encode(rgba, fmt):
+    """The stored bytes of one level: rgba (h, w, 4) uint8, rows bottom first."""
+    np = _np()
+    rgba = np.ascontiguousarray(rgba, dtype=np.uint8)
+    h, w = rgba.shape[:2]
+    if fmt in (DXT1, DXT1A, DXT5):
+        import etcpak
+
+        p = _pad4(rgba)
+        ph, pw = p.shape[:2]
+        if fmt == DXT5:
+            return etcpak.compress_bc3(p.tobytes(), pw, ph)
+        dxt1 = lambda a: etcpak.compress_bc1(np.ascontiguousarray(a).tobytes(), a.shape[1], a.shape[0])  # noqa: E731
+        if fmt == DXT1:
+            q = p.copy()
+            q[..., 3] = 255
+            return dxt1(q)
+        return bc1a_encode(p, dxt1)
+    if fmt == RGBA8:
+        return rgba.tobytes()
+    if fmt == RGBA4444:
+        q = ((rgba.astype(np.uint16) * 15 + 127) // 255).astype(np.uint16)
+        v = q[..., 0] | (q[..., 1] << 4) | (q[..., 2] << 8) | (q[..., 3] << 12)
+        return v.astype('<u2').tobytes()
+    if fmt == A8:
+        return np.ascontiguousarray(rgba[..., 3]).tobytes()
+    if fmt == R8:
+        return np.ascontiguousarray(rgba[..., 0]).tobytes()
+    raise SubstError(f'unknown stored format {fmt}')
+
+
+def downsample(rgba):
+    """Half the size (at least 1), box filtered on premultiplied alpha so see-through texels don't darken the edges."""
+    np = _np()
+    h, w = rgba.shape[:2]
+    nh, nw = max(1, h // 2), max(1, w // 2)
+    a = rgba.astype(np.float32)
+    a[..., :3] *= a[..., 3:4] / 255.0
+    a = a[: nh * (h // nh), : nw * (w // nw)].reshape(nh, h // nh, nw, w // nw, 4).mean(axis=(1, 3))
+    alpha = a[..., 3:4]
+    rgb = np.where(alpha > 0, a[..., :3] * 255.0 / np.maximum(alpha, 1e-6), 0)
+    return np.clip(np.concatenate([rgb, alpha], axis=2) + 0.5, 0, 255).astype(np.uint8)
+
+
+def mip_chain(rgba, fmt, mips):
+    """The stored bytes of `mips` levels from rgba down."""
+    out, level = [], rgba
+    for m in range(mips):
+        if m:
+            level = downsample(level)
+        out.append(encode(level, fmt))
+    return b''.join(out)
+
+
+# ---- the game's streamed data ----
+
+STREAMING_CLASSES = ('Texture2D', 'AudioClip', 'VideoClip', 'Mesh', 'Texture2DArray', 'Texture3D', 'Cubemap', 'Font')
+
+
+def serialized_files(data_dir):
+    data_dir = Path(data_dir)
+    skip = ('.resS', '.resource', '.dll', '.json', '.txt', '.config', '.info', '.bank', '.mp4', '.bytes')
+    out = []
+    for p in sorted(data_dir.iterdir()):
+        if p.is_file() and not p.name.endswith(skip) and (p.name.startswith(('level', 'sharedassets', 'resources.assets'))
+                                                          or p.name in ('globalgamemanagers', 'globalgamemanagers.assets')):
+            out.append(p.name)
+    return out
+
+
+def _find_streams(x):
+    if isinstance(x, dict):
+        for k, v in x.items():
+            if k in ('m_StreamData', 'm_Resource', 'm_ExternalResources') and isinstance(v, dict):
+                yield v
+            else:
+                yield from _find_streams(v)
+    elif isinstance(x, list):
+        for v in x:
+            yield from _find_streams(v)
+
+
+def asset_info(tex, sha=None):
+    """AssetInfo of a UnityPy Texture2D."""
+    sd = tex.m_StreamData
+    streamed = bool(sd and sd.size and sd.path)
+    return AssetInfo(
+        name=tex.m_Name, width=tex.m_Width, height=tex.m_Height, texture_format=int(tex.m_TextureFormat),
+        mip_count=max(1, tex.m_MipCount), complete_image_size=tex.m_CompleteImageSize,
+        data_kind=STREAM if streamed else INLINE, stream_path=sd.path if streamed else None,
+        data_offset=sd.offset if streamed else 0,
+        data_size=sd.size if streamed else len(tex.image_data or b''), source_sha256=sha or b'\0' * 32)
+
+
+def inventory(data_dir):
+    """{'textures': [{file, path_id, info: AssetInfo fields}], 'streams': [{file, path_id, class, path, offset, size}]}:
+    every Texture2D and every streamed range of the classes that stream (UnityPy)."""
+    import UnityPy
+
+    data_dir = Path(data_dir)
+    textures, streams = [], []
+    for name in serialized_files(data_dir):
+        env = UnityPy.load(str(data_dir / name))
+        for obj in env.objects:
+            if obj.assets_file.name != name or obj.type.name not in STREAMING_CLASSES:
+                continue
+            if obj.type.name == 'Texture2D':
+                t = obj.read()
+                info = asset_info(t)
+                textures.append({'file': name, 'path_id': obj.path_id, 'info': info.__dict__ | {'source_sha256': None}})
+                if info.data_kind == STREAM:
+                    streams.append({'file': name, 'path_id': obj.path_id, 'class': 'Texture2D', 'path': info.stream_path,
+                                    'offset': info.data_offset, 'size': info.data_size})
+                continue
+            try:
+                d = obj.parse_as_dict()
+            except Exception as e:  # noqa: BLE001
+                raise SubstError(f'{name} {obj.path_id} ({obj.type.name}): unreadable ({e}); its streams are unknown')
+            for sd in _find_streams(d):
+                p, off, size = sd.get('path') or sd.get('m_Source'), sd.get('offset', sd.get('m_Offset', 0)), sd.get('size', sd.get('m_Size', 0))
+                if p and size:
+                    streams.append({'file': name, 'path_id': obj.path_id, 'class': obj.type.name, 'path': p,
+                                    'offset': int(off), 'size': int(size)})
+    return {'textures': textures, 'streams': streams}
+
+
+def skippable_streams(m: Manifest, inv):
+    """Stream files (their names in the data folder, lower case) whose every reference is a Texture2D the pack lists
+    with that very stream path and range: the engine never opens them, so a stager may leave them out. References are
+    grouped by file name without case, as the engine opens them: an AudioClip naming a file in other letter case still
+    keeps it."""
+    listed = {(r.file.lower(), r.path_id): r for r in m.textures}
+    refs = {}
+    for s in inv['streams']:
+        refs.setdefault(stream_key(s['path']), []).append(s)
+    out = []
+    for key, lst in sorted(refs.items()):
+        ok = True
+        for s in lst:
+            r = listed.get((s['file'].lower(), s['path_id']))
+            if s['class'] != 'Texture2D' or r is None or r.asset.data_kind != STREAM \
+                    or r.asset.stream_path != s['path'] \
+                    or r.asset.data_offset != s['offset'] or r.asset.data_size != s['size']:
+                ok = False
+                break
+        if ok:
+            out.append(key)
+    return out
+
+
+def stream_key(path):
+    """A stream path as the engine finds its file: the file name, letter case ignored."""
+    return path.replace('\\', '/').rsplit('/', 1)[-1].lower()
+
+
+# ---- command line ----
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('target')
+    ap.add_argument('command', nargs='?', default='summary')
+    ap.add_argument('--json')
+    a = ap.parse_args(argv)
+    if a.target == 'inventory':
+        inv = inventory(a.command)
+        if a.json:
+            Path(a.json).write_text(json.dumps(inv))
+        print(f"{len(inv['textures'])} textures, {len(inv['streams'])} streamed ranges")
+        return 0
+    path = Path(a.target)
+    try:
+        if a.command == 'sha256':
+            print(hashlib.sha256(path.read_bytes()).hexdigest())
+        elif a.command == 'verify':
+            m, digests = verify_pack(path)
+            print(f'{len(m.textures)} textures verified')
+            for n, d in sorted(digests.items()):
+                print(f'{d}  {n}')
+        else:
+            m = read_manifest(path.read_bytes())
+            stored = sum(s for _, s in m.containers)
+            texels = sum(r.texel_bytes for r in m.textures)
+            by = {}
+            for r in m.textures:
+                by[FORMAT_NAMES[r.fmt]] = by.get(FORMAT_NAMES[r.fmt], 0) + r.texel_bytes
+            print(f"build {m.build!r}: {len(m.textures)} textures, {stored / 2**20:.1f} MiB stored, "
+                  f"{texels / 2**20:.1f} MiB of texels ({', '.join(f'{k} {v / 2**20:.1f}' for k, v in sorted(by.items()))})")
+    except (SubstError, OSError) as e:
+        print(f'{path}: {e}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

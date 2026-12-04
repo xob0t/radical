@@ -22,6 +22,7 @@
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/texture_pack.h"
+#include "render/texture_subst.h"
 #include "scripting/il2cpp_api.h"
 
 namespace radical::player::stats {
@@ -410,6 +411,7 @@ void run_end() {
     }
     log_memory("end of run");
     render::texture_pack::log_run_end();
+    render::texture_subst::log_run_end();
     end_record();
 }
 
