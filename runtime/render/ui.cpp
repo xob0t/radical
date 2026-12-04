@@ -899,6 +899,31 @@ void render_overlay_canvases() {
 
 // --- Reference cleanup ---------------------------------------------------------------------
 
+bool rect_contains_screen_point(const RectTransform* rt, const Vector2& sp, const Camera* cam, const Vector4& padding) {
+    if (!rt) return false;
+    Vector3 origin, dir;
+    if (cam) {
+        camera_screen_point_to_ray(cam, sp.x, sp.y, origin, dir);
+    } else {
+        origin = {sp.x, sp.y, -100.0f};
+        dir = {0, 0, 1};
+    }
+    const Matrix4 to_local = transform_world_to_local(rt);
+    const Vector3 o = to_local.point(origin);
+    const Vector3 tip = to_local.point({origin.x + dir.x, origin.y + dir.y, origin.z + dir.z});
+    const Vector3 d{tip.x - o.x, tip.y - o.y, tip.z - o.z};
+    if (std::fabs(d.z) < 1e-6f) return false;
+    const float t = -o.z / d.z;
+    if (t < 0.0f) return false;
+    const float x = o.x + d.x * t, y = o.y + d.y * t;
+    Rect r = rt->rect();
+    r.x += padding.x;
+    r.y += padding.y;
+    r.width -= padding.x + padding.z;
+    r.height -= padding.y + padding.w;
+    return x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+}
+
 void forget_texture_in_ui(const Texture* t) {
     if (!t) return;
     for (Object* o : objects_of_class_raw(ClassID::CanvasRenderer)) {

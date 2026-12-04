@@ -98,6 +98,15 @@ RADICAL_ICALL("UnityEngine.Display::GetSystemExtImpl(System.IntPtr,System.Int32&
     if (h) *h = state.screen_height;
 }
 
+// Display.RelativeMouseAt: Radical has one display, which is Unity's "not supported" case: the
+// result is Vector3.zero, and uGUI (MultipleDisplayUtilities) then uses the pointer position as is.
+RADICAL_ICALL("UnityEngine.Display::RelativeMouseAtImpl(System.Int32,System.Int32,System.Int32&,System.Int32&)", int32_t,
+              display_relative_mouse_at, (int32_t x, int32_t y, int32_t* rx, int32_t* ry)) {
+    if (rx) *rx = 0;
+    if (ry) *ry = 0;
+    return 0;
+}
+
 RADICAL_ICALL("UnityEngineInternal.DisplayInternal::PrimaryDisplayIndex()", int32_t, display_primary_index, ()) {
     return 0;
 }

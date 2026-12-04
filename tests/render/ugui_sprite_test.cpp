@@ -91,6 +91,54 @@ void test_rect_transform_local_position() {
     flush_graveyard();
 }
 
+// RectTransformUtility.RectangleContainsScreenPoint where the drawn quad isn't the rect's own world
+// rotation: a rect turned 45 degrees about Y under a parent scaled (2, 1, 1). Seen along +z (an overlay
+// canvas, no camera), its 100-unit width covers 500 +- 2 * 50 * cos 45 (about 70.7) on screen.
+void test_rect_contains_screen_point_tilted_under_scale() {
+    using namespace radical;
+    auto* parent_go = new GameObject();
+    Transform* parent = parent_go->transform();
+    if (!parent) {
+        parent = new Transform();
+        parent_go->add_component(parent);
+    }
+    parent->local_position = {500.0f, 300.0f, 0.0f};
+    parent->local_scale = {2.0f, 1.0f, 1.0f};
+
+    auto* child_go = new GameObject();
+    auto* child = new RectTransform();
+    child_go->add_component(child);
+    child->set_parent(parent, false);
+    child->anchor_min = child->anchor_max = {0.5f, 0.5f};
+    child->pivot = {0.5f, 0.5f};
+    child->anchored_position = {0.0f, 0.0f};
+    child->size_delta = {100.0f, 100.0f};
+    const float s = std::sin(3.14159265f / 8.0f), c = std::cos(3.14159265f / 8.0f);
+    child->local_rotation = {0.0f, s, 0.0f, c};  // 45 degrees about Y
+
+    const Vector4 none{0, 0, 0, 0};
+    // 60 px right of centre is local x = 60 / (2 cos 45) = 42.4: inside. (A plane from the world
+    // rotation alone puts it at 63.6, outside.)
+    expect(render::rect_contains_screen_point(child, {560.0f, 300.0f}, nullptr, none),
+           "tilted rect under non-uniform scale: a visible pixel hits");
+    expect(render::rect_contains_screen_point(child, {440.0f, 300.0f}, nullptr, none),
+           "tilted rect under non-uniform scale: the mirrored pixel hits");
+    expect(!render::rect_contains_screen_point(child, {575.0f, 300.0f}, nullptr, none),
+           "tilted rect under non-uniform scale: past the edge (local x 53) misses");
+    expect(!render::rect_contains_screen_point(child, {560.0f, 300.0f}, nullptr, {0.0f, 0.0f, 10.0f, 0.0f}),
+           "raycastPadding's right inset (10) shrinks the rect past local x 42.4");
+
+    // Turned 90 degrees about Y, the rect is edge-on to a +z ray: parallel, no hit.
+    const float h = std::sqrt(0.5f);
+    child->local_rotation = {0.0f, h, 0.0f, h};
+    expect(!render::rect_contains_screen_point(child, {500.0f, 300.0f}, nullptr, none),
+           "a ray parallel to the rect's plane misses");
+
+    retire_object(child_go);
+    retire_object(parent_go);
+    flush_graveyard();
+}
+
 void test_mesh_submesh_and_bounds() {
     using namespace radical::render;
     auto* m = new Mesh();
@@ -306,6 +354,7 @@ void test_defaults_survive_retirement() {
 int main() {
     test_alpha8_and_r8_formats();
     test_rect_transform_local_position();
+    test_rect_contains_screen_point_tilted_under_scale();
     test_mesh_submesh_and_bounds();
     test_canvas_renderer_and_sprite_lifecycle();
     test_renderer_components_lifetime();

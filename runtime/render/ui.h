@@ -144,6 +144,14 @@ std::vector<Canvas*> canvases_for_camera(Camera* cam);
 // Renders all active ScreenSpaceOverlay canvases onto the back buffer after cameras finish.
 void render_overlay_canvases();
 
+// RectTransformUtility.RectangleContainsScreenPoint: whether the screen point's ray (the camera's,
+// or from (x, y, -100) along +z without one) meets the rect where it is drawn. The ray goes into
+// the rect's local space through the inverse of its whole local-to-world matrix (parents' scale
+// included) and meets the plane z = 0 there, in front of its origin; a ray parallel to the plane
+// misses. `padding` (left, bottom, right, top; Graphic.raycastPadding) shrinks the rect.
+bool rect_contains_screen_point(const RectTransform* rt, const Vector2& screen_point, const Camera* cam,
+                                const Vector4& padding);
+
 // Reference cleanup hooks called when a Texture, Material, Mesh, or Camera is retired.
 void forget_texture_in_ui(const Texture* t);
 void forget_material_in_ui(const Material* m);
