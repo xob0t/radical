@@ -9,7 +9,8 @@ green's Vita3K instances (vita3k-<n>). Windows only, standard library only.
 
 <name> is vita-device or vita3k-<n>. The lock files are the ones the other ports' lock.py takes (the vita-port-kit
 ports: rubinite-vita, the T2D port), with the same layout, so Radical and those sessions exclude each other:
-- vita-device: VITA_DEVICE_LOCK, else ~/.t3/vita-device.lock (192.168.1.139's file; tools/vita-console/device.py's
+- vita-device: VITA_DEVICE_LOCK, else <kit_home>/vita-device.lock where <kit_home> is VITA_PORT_KIT_HOME or
+  %LOCALAPPDATA%\vita-port-kit (the shared vita-port-kit lock file for 192.168.1.139; tools/vita-console/device.py's
   wrapper_env sets VITA_DEVICE_LOCK to the host's own file, AGENTS.md "Shared hardware").
 - vita3k-<n>: <dir>/vita3k-<n>.lock, where <dir> is RADICAL_VITA3K_LOCKS, else the folder the other sessions take them
   in (~/.t3/projects/rubinite-vita/work, the folder of the first port that ran instances on green), else
@@ -65,6 +66,14 @@ def t3_home():
     return Path.home() / ".t3"
 
 
+def kit_home(env=None):
+    env = os.environ if env is None else env
+    if env.get("VITA_PORT_KIT_HOME"):
+        return Path(env["VITA_PORT_KIT_HOME"])
+    local = env.get("LOCALAPPDATA")
+    return (Path(local) if local else Path.home() / "AppData" / "Local") / "vita-port-kit"
+
+
 def vita3k_dir(env=None):
     env = os.environ if env is None else env
     if env.get("RADICAL_VITA3K_LOCKS"):
@@ -76,7 +85,7 @@ def vita3k_dir(env=None):
 def path(name, env=None):
     env = os.environ if env is None else env
     if name == DEVICE:
-        return Path(env.get("VITA_DEVICE_LOCK") or t3_home() / "vita-device.lock")
+        return Path(env.get("VITA_DEVICE_LOCK") or kit_home(env) / "vita-device.lock")
     if INSTANCE.fullmatch(name or ""):
         return vita3k_dir(env) / f"{name}.lock"
     raise Refused(f"unknown lock {name!r}: {DEVICE} or vita3k-<n>")

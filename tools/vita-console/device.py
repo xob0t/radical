@@ -78,7 +78,7 @@ LOCK_TOOL = HERE / "lock.py"      # Radical's lock (tools/vita-console/lock.py)
 # The receipts lock.py run gives its command: Radical's, and a vita-port-kit port's (rubinite-vita's RUB_ prefix).
 RECEIPT_PREFIXES = ("RADICAL", "RUB")
 
-# The consoles Radical's tools may drive, and each one's lock file in ~/.t3 (AGENTS.md, "Shared hardware").
+# The consoles Radical's tools may drive, and each one's lock file in vita-port-kit's home (AGENTS.md, "Shared hardware").
 DEVICES = {"192.168.1.139": "vita-device.lock"}
 REFUSED = {"192.168.1.151": "it is the Mother Russia Bleeds session's console (AGENTS.md, \"Shared hardware\")"}
 DEFAULT_LOCK_FILE = "vita-device.lock"  # what lock.py takes when VITA_DEVICE_LOCK isn't set
@@ -98,7 +98,10 @@ class Failed(Exception):
 
 # ---- which console, and its lock ----
 def lock_home():
-    return Path.home() / ".t3"
+    if os.environ.get("VITA_PORT_KIT_HOME"):
+        return Path(os.environ["VITA_PORT_KIT_HOME"])
+    local = os.environ.get("LOCALAPPDATA")
+    return (Path(local) if local else Path.home() / "AppData" / "Local") / "vita-port-kit"
 
 
 def lock_file(host):

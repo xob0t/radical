@@ -3,7 +3,8 @@ real ~/.t3 locks are never taken: VITA_DEVICE_LOCK and RADICAL_VITA3K_LOCKS poin
 
     python -I -m unittest discover -s tools/tests
 
-- The default files are the ones the other sessions take: ~/.t3/vita-device.lock and the shared vita3k-<n> folder.
+- The default files are the ones the other sessions take: %LOCALAPPDATA%\vita-port-kit\vita-device.lock (matching
+  vita-port-kit) and the shared vita3k-<n> folder.
 - take / release / wait / status, holder checks, exit 75 when the lock stays held.
 - run: the receipt its command gets (RADICAL_LOCKS, RADICAL_DEVICE_LOCK_PID, the lock file's pid line), which
   tools/vita-console/device.py checks; the lock is released however the command ends, with the command's code.
@@ -50,7 +51,12 @@ class Lock(unittest.TestCase):
 
     def test_default_files_are_the_shared_ones(self):
         t3 = Path.home() / ".t3"
-        self.assertEqual(lock.path("vita-device", env={}), t3 / "vita-device.lock")
+        kit = Path.home() / "AppData" / "Local" / "vita-port-kit"
+        self.assertEqual(lock.path("vita-device", env={}), kit / "vita-device.lock")
+        self.assertEqual(lock.path("vita-device", env={"LOCALAPPDATA": "D:/Local"}),
+                         Path("D:/Local/vita-port-kit/vita-device.lock"))
+        self.assertEqual(lock.path("vita-device", env={"VITA_PORT_KIT_HOME": "E:/kit"}),
+                         Path("E:/kit/vita-device.lock"))
         shared = t3 / "projects" / "rubinite-vita" / "work"
         want = (shared if shared.parent.is_dir() else t3 / "vita3k-locks") / "vita3k-44.lock"
         self.assertEqual(lock.path("vita3k-44", env={}), want)

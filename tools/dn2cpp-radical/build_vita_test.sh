@@ -59,6 +59,7 @@ ssh "$HOST" "docker run --rm --name radical-dn2cpp-vitasdk -v $REMOTE:/w -w /w v
   cmake -S /w/src/vita_host -B /w/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DDN2CPP_ROOT=/w/dn2cpp \
     -DDN2CPP_VITA_CMAKE=/w/src/runtime_dn2cpp/dn2cpp_vita.cmake \
+    -DVITA_GC_DIR=/w/src/runtime_dn2cpp/gc \
     -DGENERATED=/w/gen > /w/cmake.log 2>&1 || { tail -40 /w/cmake.log; exit 1; }
   ninja -C /w/build -k 20 -j$JOBS > /w/build.log 2>&1 || { grep -E \"error:|undefined reference|FAILED\" /w/build.log | head -80; exit 1; }
   arm-vita-eabi-size -A /w/build/radical_il2cpp_test > /w/build/size.txt

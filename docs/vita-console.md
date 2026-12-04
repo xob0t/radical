@@ -2,11 +2,11 @@
 
 The tools that put a port's staged data on a real console and run Radical's VPKs there: the console's counterparts of green's staging and `tools/recovered/vita_emu.sh` / `tools/vita-engine/emu.sh`. They talk to vitacompanion (FTP on port 1337, commands on 1338) and to a small app of ours, the console agent. Everything is generic: a port stages its own data with its own tool (T2D: t2d-radical `scripts/vita/stage_data.py --console <host>`).
 
-Shared hardware (AGENTS.md): every step runs inside the console's own lock, Radical's `tools/vita-console/lock.py run vita-device ...`. It takes the same lock files, in the same format, as the vita-port-kit ports' `lock.py` (rubinite-vita and the other ports on this PC), so a Radical run and theirs exclude each other: `vita-device` is `VITA_DEVICE_LOCK`, else `~/.t3/vita-device.lock`; `vita3k-<n>` (green's Vita3K instance n, which `tools/recovered/vita_emu.sh` takes) is in the folder those sessions use. Its header has the protocol. The tools take the host as an argument with no default, and drive only the consoles in `device.DEVICES`, each bound to its lock file: 192.168.1.139 with `~/.t3/vita-device.lock`. 192.168.1.151 is refused outright, and so is any other address, before anything connects.
+Shared hardware (AGENTS.md): every step runs inside the console's own lock, Radical's `tools/vita-console/lock.py run vita-device ...`. It takes the same lock files, in the same format, as the vita-port-kit ports' `lock.py` (rubinite-vita and the other ports on this PC), so a Radical run and theirs exclude each other: `vita-device` is `VITA_DEVICE_LOCK`, else `%LOCALAPPDATA%\vita-port-kit\vita-device.lock` (`VITA_PORT_KIT_HOME` overrides the kit folder); `vita3k-<n>` (green's Vita3K instance n, which `tools/recovered/vita_emu.sh` takes) is in the folder those sessions use. Its header has the protocol. The tools take the host as an argument with no default, and drive only the consoles in `device.DEVICES`, each bound to its lock file: 192.168.1.139 with `%LOCALAPPDATA%\vita-port-kit\vita-device.lock`. 192.168.1.151 is refused outright, and so is any other address, before anything connects.
 
 Before every connection (FTP, the command server, the installer), `device.Console` checks the lock receipt `lock.py run` gives its command:
 - `RADICAL_LOCKS` names `vita-device`;
-- `VITA_DEVICE_LOCK` (or lock.py's default, `~/.t3/vita-device.lock`) is this host's lock file;
+- `VITA_DEVICE_LOCK` (or lock.py's default, `%LOCALAPPDATA%\vita-port-kit\vita-device.lock`) is this host's lock file;
 - that file's `pid` line is `RADICAL_DEVICE_LOCK_PID`, and that lock.py process is still running.
 
 A vita-port-kit port's `lock.py run` gives the same receipt under its own prefix (rubinite-vita's `RUB_LOCKS`, `RUB_DEVICE_LOCK_PID`), which passes the same checks.
@@ -30,7 +30,7 @@ Start lock.py with `VITA_DEVICE_LOCK` set to the host's file (`device.wrapper_en
 ```
 bash tools/vita-console/build.sh                    # the agent, once
 bash tools/vita-engine/build.sh                     # the probe VPK
-export VITA_DEVICE_LOCK=~/.t3/vita-device.lock      # .139's lock (device.wrapper_env does this for a wrapper)
+export VITA_DEVICE_LOCK="$LOCALAPPDATA/vita-port-kit/vita-device.lock"  # .139's lock (device.wrapper_env sets this)
 python -I tools/vita-console/lock.py run vita-device "<you>: df" --wait 1800 -- \
     python -I tools/vita-console/device.py --host 192.168.1.139 df ux0:
 python -I tools/vita-console/lock.py run vita-device "<you>: probes" --wait 1800 -- \

@@ -146,7 +146,8 @@ if [ -z "${INNER:-}" ]; then
   export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}RADICAL_STAGE_ROOT;RADICAL_STAGE_LOCK"
   MORE=()
   [ -z "$INPUT" ] || MORE=(--input "$INPUT")
-  exec python -I "$LOCK_PY" run vita3k-$N "$HOLDER" --wait "$LOCK_WAIT" -- \
+  LOCK_PY_W=$(cygpath -m "$LOCK_PY" 2>/dev/null || echo "$LOCK_PY")
+  exec python -I "$LOCK_PY_W" run vita3k-$N "$HOLDER" --wait "$LOCK_WAIT" -- \
     bash "$HERE/vita_emu.sh" --inner "${ARGV[@]}" --vpk "$VPK" --out "$OUTDIR" "${MORE[@]}"
 fi
 
