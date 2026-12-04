@@ -557,12 +557,7 @@ RADICAL_ICALL("UnityEngine.Animator::set_runtimeAnimatorController_Injected(Syst
               animator_set_controller, (intptr_t self, intptr_t ctrl)) {
     Animator* a = animator(self);
     if (!a) return;
-    auto* c = object_cast<RuntimeAnimatorController>(ctrl);
-    if (c == a->controller) return;
-    anim::write_defaults(a);
-    a->controller = c;
-    a->runtime.reset();
-    a->ensure_initialized();
+    anim::set_controller(a, object_cast<RuntimeAnimatorController>(ctrl));
 }
 
 // --- AnimationClip ------------------------------------------------------------------------------

@@ -5,10 +5,16 @@
 // - a sprite swap through pptrCurveMapping follows the clip's time, looping;
 // - an AnimationEvent fires exactly once per crossing, across loop wraps and large steps;
 // - a 1D blend tree weighs its clips by the parameter;
-// - a root position curve becomes motion (deltaPosition, velocity) when applyRootMotion is set.
+// - a root position curve becomes motion (deltaPosition, velocity) when applyRootMotion is set;
+// - a layer at weight 0 changes nothing; an override controller on the playing controller keeps the state;
+// - transition interruption: Any State under interruption source None, ordered "Current State then Next State";
+// - a trigger two layers test fires in both; Entry's conditional transitions at start-up;
+// - a non-looping state's exit time is reached once; events at a destination's start and in a blend's last step;
+// - lifetime: a write that replaces the controller mid-update (as OnEnable may) and a nested Update.
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,9 +39,11 @@ bool near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps;
 
 int g_events = 0;
 std::string g_last_event;
+std::map<std::string, int> g_event_counts;
 void on_event(GameObject*, const anim::Event& e) {
     g_events++;
     g_last_event = e.function;
+    g_event_counts[e.function]++;
 }
 
 uint32_t h(const char* s) { return anim::crc32(std::string(s)); }
@@ -91,6 +99,84 @@ GameObject* make_go(const char* name, Transform* parent) {
 
 void step(int frames, float dt) {
     for (int i = 0; i < frames; i++) anim::update(dt, dt, 1.0f);
+}
+
+// A clip that drives nothing, with events (time in seconds, function).
+AnimationClip* event_clip(const char* name, float length, bool loop,
+                          const std::vector<std::pair<float, const char*>>& events) {
+    auto d = std::make_shared<anim::ClipData>();
+    for (const auto& ev : events) {
+        anim::Event e;
+        e.time = ev.first;
+        e.function = ev.second;
+        e.message_options = 1;
+        d->events.push_back(e);
+    }
+    return make_clip(name, length, loop, d);
+}
+
+anim::Parameter param(const char* name, uint32_t type) {
+    anim::Parameter p;
+    p.hash = h(name);
+    p.type = type;
+    return p;
+}
+
+anim::Condition when(const char* name) { return {anim::kIf, h(name), 0, 0}; }
+
+anim::Transition go_to(uint32_t dest, std::vector<anim::Condition> conds, float duration = 0) {
+    anim::Transition t;
+    t.destination = dest;
+    t.conditions = std::move(conds);
+    t.duration = duration;
+    t.fixed_duration = true;
+    return t;
+}
+
+RuntimeAnimatorController* make_ctrl(std::vector<AnimationClip*> clips, std::vector<anim::Parameter> params,
+                                     std::vector<anim::StateMachine> machines, std::vector<anim::Layer> layers) {
+    auto* c = new RuntimeAnimatorController(ClassID::AnimatorController);
+    c->clips = std::move(clips);
+    auto d = std::make_shared<anim::ControllerData>();
+    d->parameters = std::move(params);
+    d->state_machines = std::move(machines);
+    d->layers = std::move(layers);
+    c->data = std::move(d);
+    return c;
+}
+
+Animator* make_animator(const char* name, RuntimeAnimatorController* c) {
+    GameObject* go = make_go(name, nullptr);
+    auto* a = new Animator();
+    go->add_component(a);
+    a->controller = c;
+    a->ensure_initialized();
+    return a;
+}
+
+uint32_t current_state(Animator* a, int32_t layer = 0) {
+    anim::StateInfo info;
+    return anim::state_info(a, layer, false, &info) ? uint32_t(info.short_name_hash) : 0;
+}
+
+uint32_t next_state(Animator* a, int32_t layer = 0) {
+    anim::StateInfo info;
+    return anim::state_info(a, layer, true, &info) ? uint32_t(info.short_name_hash) : 0;
+}
+
+// A registered float property whose setter plays a script's part: OnEnable replacing the Animator's controller (and
+// with it its runtime) or calling Animator.Update in the middle of the Animator's own writes.
+float g_probe = 0;
+int g_mischief = 0;  // 1: replace the controller; 2: a nested Update, then replace the controller
+Animator* g_victim = nullptr;
+RuntimeAnimatorController* g_other = nullptr;
+float probe_get(Component*) { return g_probe; }
+void probe_set(Component*, float v) {
+    g_probe = v;
+    const int m = g_mischief;
+    g_mischief = 0;
+    if (m == 2) anim::update_one(g_victim, 0.1f);
+    if (m) anim::set_controller(g_victim, g_other);
 }
 
 }  // namespace
@@ -338,6 +424,247 @@ int main() {
     anim::set_layer_weight(a2, 1, 1.0f);
     step(1, 0.1f);
     expect(near(sr2->color.a, 0.5f), "SetLayerWeight(1) gives the override layer the whole say");
+
+    // 7. A layer at weight 0 changes nothing, even where the base layer (without write defaults) animates nothing.
+    {
+        GameObject* r = make_go("root7", nullptr);
+        GameObject* b = make_go("body", r->transform());
+        auto* srz = new render::SpriteRenderer();
+        b->add_component(srz);
+        anim::State hold = state("Hold", 0);
+        hold.write_defaults = false;
+        anim::StateMachine sm0, sm1;
+        sm0.states = {hold};
+        sm1.states = {state("Run", 1)};
+        anim::Layer base, over;
+        over.state_machine = 1;
+        over.default_weight = 0.0f;
+        AnimationClip* plain7 = event_clip("Plain7", 1.0f, true, {});
+        auto* c = make_ctrl({plain7, run}, {}, {sm0, sm1}, {base, over});
+        auto* az = new Animator();
+        r->add_component(az);
+        az->controller = c;
+        step(1, 0.1f);
+        srz->color.a = 0.3f;  // a script's value
+        step(2, 0.1f);
+        expect(near(srz->color.a, 0.3f), "a layer at weight 0 doesn't write the default over the scene's value");
+    }
+
+    // 8. An override controller built on the playing controller keeps the state.
+    {
+        anim::play(a, int32_t(h("Run")), 0, 0.0f, false);
+        step(1, 0.1f);
+        auto* aoc = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+        aoc->base_controller = ctrl;
+        anim::set_controller(a, aoc);
+        anim::StateInfo si;
+        expect(a->controller == aoc && anim::state_info(a, 0, false, &si) && uint32_t(si.short_name_hash) == h("Run") &&
+                   near(si.normalized_time, 0.2f),
+               "swapping to an override controller on the same controller keeps the state and its time");
+        anim::set_controller(a, ctrl);
+        expect(current_state(a) == h("Run"), "and swapping back keeps it too");
+    }
+
+    AnimationClip* plain = event_clip("Plain", 1.0f, true, {});
+
+    // 9. Interruption: an Any State transition interrupts a transition whose interruption source is None.
+    {
+        anim::StateMachine sm;
+        sm.states = {state("A", 0), state("B", 0), state("C", 0)};
+        sm.states[0].transitions = {go_to(1, {when("ToB")}, 1.0f)};
+        anim::Transition any = go_to(2, {when("ToC")});
+        any.can_transition_to_self = false;
+        sm.any_state = {any};
+        auto* c = make_ctrl({plain}, {param("ToB", anim::kParamBool), param("ToC", anim::kParamBool)}, {sm},
+                            {anim::Layer{}});
+        Animator* x = make_animator("any", c);
+        step(1, 0.1f);
+        anim::set_bool(x, int32_t(h("ToB")), true);
+        step(1, 0.1f);
+        expect(anim::is_in_transition(x, 0) && next_state(x) == h("B"), "A -> B starts (interruption source None)");
+        anim::set_bool(x, int32_t(h("ToC")), true);
+        step(1, 0.1f);
+        expect(current_state(x) == h("C") && !anim::is_in_transition(x, 0),
+               "an Any State transition interrupts it all the same");
+    }
+
+    // 10. Ordered interruption, "Current State then Next State": the search ends at the active transition, so the
+    //     source's later transitions and the next state's are not considered; earlier ones are.
+    for (int ordered = 1; ordered >= 0; ordered--) {
+        anim::StateMachine sm;
+        sm.states = {state("A", 0), state("B", 0), state("C", 0), state("D", 0), state("E", 0)};
+        anim::Transition active = go_to(1, {when("ToB")}, 1.0f);
+        active.interruption = anim::kInterruptSourceThenDestination;
+        active.ordered_interruption = ordered != 0;
+        sm.states[0].transitions = {go_to(2, {when("X")}), active, go_to(3, {when("Y")})};
+        sm.states[1].transitions = {go_to(4, {when("Y")})};
+        auto* c = make_ctrl({plain},
+                            {param("X", anim::kParamBool), param("ToB", anim::kParamBool), param("Y", anim::kParamBool)},
+                            {sm}, {anim::Layer{}});
+        Animator* x = make_animator(ordered ? "ordered" : "unordered", c);
+        step(1, 0.1f);
+        anim::set_bool(x, int32_t(h("ToB")), true);
+        step(1, 0.1f);
+        anim::set_bool(x, int32_t(h("Y")), true);
+        step(1, 0.1f);
+        if (ordered) {
+            expect(anim::is_in_transition(x, 0) && current_state(x) == h("A") && next_state(x) == h("B"),
+                   "ordered: transitions after the active one (the source's and the next state's) don't interrupt");
+            anim::set_bool(x, int32_t(h("X")), true);
+            step(1, 0.1f);
+            expect(current_state(x) == h("C"), "ordered: a transition before the active one interrupts");
+        } else {
+            expect(current_state(x) == h("D"), "unordered: the source's later transition interrupts first");
+        }
+    }
+
+    // 11. A trigger two layers test fires in both, then is consumed.
+    {
+        anim::StateMachine sm;
+        sm.states = {state("A", 0), state("B", 0)};
+        sm.states[0].transitions = {go_to(1, {when("T")})};
+        anim::Layer l0, l1;
+        l1.state_machine = 1;
+        auto* c = make_ctrl({plain}, {param("T", anim::kParamTrigger)}, {sm, sm}, {l0, l1});
+        Animator* x = make_animator("triggers", c);
+        step(1, 0.1f);
+        anim::set_trigger(x, int32_t(h("T")), true);
+        step(1, 0.1f);
+        expect(current_state(x, 0) == h("B") && current_state(x, 1) == h("B"), "a shared trigger fires in both layers");
+        expect(!anim::get_bool(x, int32_t(h("T"))), "and is consumed after both");
+    }
+
+    // 12. Entry: start-up takes Entry's conditional transitions, with the parameters set before the first update.
+    {
+        anim::StateMachine sm;
+        sm.states = {state("A", 0), state("B", 0)};
+        sm.default_state = 0;
+        anim::Selector entry;
+        entry.is_entry = true;
+        entry.full_path_hash = h("Base Layer");
+        anim::SelectorTransition to_b, to_a;
+        to_b.destination = 1;
+        to_b.conditions = {when("StartB")};
+        to_a.destination = 0;
+        entry.transitions = {to_b, to_a};
+        sm.selectors = {entry};
+        anim::Layer l;
+        l.name_hash = h("Base Layer");
+        auto* c = make_ctrl({plain}, {param("StartB", anim::kParamBool)}, {sm}, {l});
+        Animator* x = make_animator("entryB", c);
+        Animator* y = make_animator("entryA", c);
+        expect(current_state(x) == h("A"), "before the first update the entry state follows the default parameters");
+        anim::set_bool(x, int32_t(h("StartB")), true);
+        step(1, 0.1f);
+        expect(current_state(x) == h("B"), "Entry's conditional transition picks the start state");
+        expect(current_state(y) == h("A"), "without the condition Entry's default transition does");
+    }
+
+    // 13. A non-looping state's exit time is reached once: not again at the next "loop" (0.75 -> 1.75).
+    {
+        AnimationClip* once = event_clip("Once", 1.0f, false, {});
+        anim::StateMachine sm;
+        sm.states = {state("R", 0), state("S", 0)};
+        anim::Transition t = go_to(1, {when("Go")});
+        t.has_exit_time = true;
+        t.exit_time = 0.75f;
+        sm.states[0].transitions = {t};
+        auto* c = make_ctrl({once}, {param("Go", anim::kParamBool)}, {sm}, {anim::Layer{}});
+        Animator* late = make_animator("exit-late", c);
+        Animator* ready = make_animator("exit-ready", c);
+        anim::set_bool(ready, int32_t(h("Go")), true);
+        step(4, 0.25f);  // past 0.75 with Go false for `late`
+        expect(current_state(ready) == h("S"), "the exit time with its condition true fires at 0.75");
+        anim::set_bool(late, int32_t(h("Go")), true);
+        step(4, 0.25f);  // over 1.75
+        expect(current_state(late) == h("R"), "a non-looping state's exit time isn't retried at 1.75");
+    }
+
+    // 14. Events at the edges of a transition.
+    {
+        AnimationClip* src = event_clip("Src", 1.0f, true, {{0.7f, "OnLate"}});
+        AnimationClip* hit = event_clip("Hit", 1.0f, false, {{0.0f, "OnHitStart"}});
+        AnimationClip* mid = event_clip("Mid", 1.0f, false, {{0.5f, "OnMid"}});
+        anim::StateMachine sm;
+        sm.states = {state("A", 0), state("B", 1), state("C", 2), state("D", 0)};
+        anim::Transition to_c = go_to(2, {when("GoC")}, 0.25f);
+        to_c.offset = 0.5f;
+        sm.states[0].transitions = {go_to(1, {when("GoB")}, 0.25f), to_c, go_to(3, {when("GoD")}, 0.25f)};
+        auto* c = make_ctrl({src, hit, mid},
+                            {param("GoB", anim::kParamBool), param("GoC", anim::kParamBool), param("GoD", anim::kParamBool)},
+                            {sm}, {anim::Layer{}});
+        Animator* xb = make_animator("events-b", c);
+        Animator* xc = make_animator("events-c", c);
+        Animator* xd = make_animator("events-d", c);
+        step(3, 0.125f);  // 0.375
+        anim::set_bool(xb, int32_t(h("GoB")), true);
+        anim::set_bool(xc, int32_t(h("GoC")), true);
+        anim::set_bool(xd, int32_t(h("GoD")), true);
+        step(1, 0.125f);  // 0.5: the transitions start, their destinations at weight 0
+        expect(g_event_counts["OnHitStart"] == 1, "the destination's event at time 0 fires as the transition starts");
+        expect(g_event_counts["OnMid"] == 1, "the destination's event at its start offset fires");
+        step(1, 0.125f);  // 0.625, progress 0.5
+        expect(g_event_counts["OnLate"] == 0, "no source event before its time");
+        step(1, 0.125f);  // 0.75, progress 1: the blend's last step crosses 0.7, then A is left
+        expect(!anim::is_in_transition(xd, 0) && current_state(xd) == h("D"), "the transition completes");
+        expect(g_event_counts["OnLate"] == 3, "source events crossed in the last blend step fire (once per Animator)");
+        step(2, 0.125f);
+        expect(g_event_counts["OnHitStart"] == 1 && g_event_counts["OnMid"] == 1 && g_event_counts["OnLate"] == 3,
+               "and none fires twice");
+    }
+
+    // 15. Lifetime: scripts run by the Animator's own writes replace its controller (and runtime) mid-update.
+    anim::register_float_property(212, "m_Probe", probe_get, probe_set);
+    {
+        auto probe_data = std::make_shared<anim::ClipData>();
+        anim::Binding b;
+        b.path = h("body");
+        b.attribute = h("m_Probe");
+        b.type_id = 212;
+        probe_data->bindings.push_back(b);
+        probe_data->constants = {5.0f};
+        AnimationClip* probe = make_clip("Probe", 1.0f, true, probe_data);
+        anim::StateMachine sm;
+        sm.states = {state("P", 0)};
+        auto* c = make_ctrl({probe}, {}, {sm}, {anim::Layer{}});
+        anim::StateMachine sm2;
+        sm2.states = {state("Q", 0)};
+        g_other = make_ctrl({plain}, {}, {sm2}, {anim::Layer{}});
+
+        // On disable, with writeDefaultValuesOnDisable: the default's write swaps the controller.
+        GameObject* r = make_go("life", nullptr);
+        GameObject* body3 = make_go("body", r->transform());
+        body3->add_component(new render::SpriteRenderer());
+        auto* x = new Animator();
+        r->add_component(x);
+        x->controller = c;
+        x->write_defaults_on_disable = true;
+        step(1, 0.1f);
+        expect(near(g_probe, 5.0f), "the probe is animated");
+        g_victim = x;
+        g_mischief = 1;
+        x->enabled = false;
+        step(1, 0.1f);
+        expect(near(g_probe, 0.0f) && x->controller == g_other && x->runtime && current_state(x) == h("Q"),
+               "a controller swapped by the disable's writes keeps its new runtime");
+
+        // During the update: the write runs a nested Update of the same Animator, then swaps its controller.
+        g_probe = 0;
+        GameObject* r2 = make_go("life2", nullptr);
+        GameObject* body4 = make_go("body", r2->transform());
+        body4->add_component(new render::SpriteRenderer());
+        auto* y = new Animator();
+        r2->add_component(y);
+        y->controller = c;
+        g_victim = y;
+        g_mischief = 2;
+        step(1, 0.1f);
+        // The swap wrote the old controller's defaults back (the probe's 0) before the new controller took over.
+        expect(near(g_probe, 0.0f) && y->controller == g_other && current_state(y) == h("Q"),
+               "a nested Update is ignored and a mid-update controller swap ends the step cleanly");
+        step(2, 0.1f);
+        expect(current_state(y) == h("Q"), "the Animator runs on with its new controller");
+    }
 
     delete a2;
     delete layered;

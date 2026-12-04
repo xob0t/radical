@@ -43,10 +43,13 @@ struct MachineRuntime {
     bool fixed = false;
     int32_t interruption = kInterruptNone;
     bool ordered = true;
-    int32_t source_index = -1;  // the transition's index among the source state's (-1: Any State or a cross-fade)
+    int32_t source_index = -1;  // the active transition's index in Any State's or the source state's list (-1: a cross-fade)
     bool any_state = false;
     uint32_t full_path = 0, name = 0, user_name = 0;
-    bool started = false;  // the default state has been entered
+    bool started = false;        // a state has been entered
+    bool entry_pending = false;  // the first step goes through Entry again, with the parameters scripts set by then
+    // States this step left (a transition completed or was interrupted): their last step's events still fire.
+    std::vector<Playing> dropped;
 };
 
 enum class Kind : uint8_t {
@@ -85,9 +88,11 @@ struct Slot {
     uint32_t index = 0;  // MaterialRef
     float def[4] = {0, 0, 0, 0};
     int32_t def_obj = 0;
+    Il2CppClass* field_class = nullptr;  // ManagedObject: the field's declared class
     // A layer's accumulation (reset per layer) and the composed result of the frame.
     float acc[4] = {0, 0, 0, 0};
     float w = 0;
+    float w_state[2] = {0, 0};  // the part of w from the layer's current (0) and next (1) state
     int32_t obj = 0;
     float obj_w = -1;
     uint32_t layer_stamp = 0;
@@ -105,6 +110,8 @@ struct Contribution {
     bool loop;
     float length;
     float cycle_offset;
+    uint8_t state;     // 0 the current state, 1 the next, 2 a state left this step
+    bool events_only;  // weight 0 (a transition's first step, a state left this step): events, no pose
 };
 
 }  // namespace radical::anim
@@ -119,8 +126,10 @@ struct AnimatorRuntime {
     std::vector<float> fval;
     std::vector<int32_t> ival;
     std::vector<uint8_t> bval;
+    std::vector<int32_t> fired_triggers;  // consumed once every layer has been stepped
 
     bool bound = false;
+    bool evaluating = false;  // evaluate() is running: scripts it calls can't start another on the same runtime
     bool root_motion = false;  // the root position curve moves the Animator instead of being written
     bool has_on_animator_move = false;
     bool was_active = false;
@@ -245,13 +254,19 @@ bool conditions_hold(const AnimatorRuntime& rt, const std::vector<Condition>& cs
     return true;
 }
 
-// A transition consumes the triggers its conditions test.
+// A transition consumes the triggers its conditions test. The reset waits until every layer has been stepped
+// (flush_triggers), so a trigger that several layers test fires in each of them.
 void consume_triggers(AnimatorRuntime& rt, const std::vector<Condition>& cs) {
     for (const Condition& c : cs) {
         if (c.mode != kIf) continue;
         const int32_t i = rt.data->parameter_index(c.param);
-        if (i >= 0 && rt.data->parameters[size_t(i)].type == kParamTrigger) rt.bval[size_t(i)] = 0;
+        if (i >= 0 && rt.data->parameters[size_t(i)].type == kParamTrigger) rt.fired_triggers.push_back(i);
     }
+}
+
+void flush_triggers(AnimatorRuntime& rt) {
+    for (int32_t i : rt.fired_triggers) rt.bval[size_t(i)] = 0;
+    rt.fired_triggers.clear();
 }
 
 // ---- states and motions ----
@@ -453,58 +468,106 @@ float state_speed(const AnimatorRuntime& rt, const State& st) {
 
 // ---- the state machine ----
 
-int32_t resolve_destination(const AnimatorRuntime& rt, const StateMachine& sm, uint32_t dest, float nt, int depth) {
+// Where a destination leads: a state, or through a selector (an Entry or Exit node) to one. A selector takes its
+// first transition whose conditions hold, the unconditional (default) ones last. Triggers the taken transitions test
+// are consumed when `consume` is set.
+int32_t resolve_destination(AnimatorRuntime& rt, const StateMachine& sm, uint32_t dest, float nt, int depth,
+                            bool consume) {
     if (dest < kSelectorBase) return dest < sm.states.size() ? int32_t(dest) : -1;
     if (depth > 8) return -1;
     const uint32_t sel = dest - kSelectorBase;
     if (sel >= sm.selectors.size()) return -1;
-    for (const SelectorTransition& t : sm.selectors[sel].transitions)
-        if (conditions_hold(rt, t.conditions, nt)) return resolve_destination(rt, sm, t.destination, nt, depth + 1);
+    const std::vector<SelectorTransition>& ts = sm.selectors[sel].transitions;
+    for (int pass = 0; pass < 2; pass++) {
+        for (const SelectorTransition& t : ts) {
+            if (t.conditions.empty() != (pass == 1) || !conditions_hold(rt, t.conditions, nt)) continue;
+            const int32_t d = resolve_destination(rt, sm, t.destination, nt, depth + 1, consume);
+            if (d < 0) continue;
+            if (consume) consume_triggers(rt, t.conditions);
+            return d;
+        }
+    }
     return -1;
 }
 
-int32_t default_state(const AnimatorRuntime& rt, const StateMachine& sm) {
+int32_t default_state(const StateMachine& sm) {
     if (sm.default_state < sm.states.size()) return int32_t(sm.default_state);
     return sm.states.empty() ? -1 : 0;
 }
 
-// Whether the exit time `e` was reached between prev and cur: once at e when e >= 1, at every loop's k + e below.
-bool exit_time_crossed(float e, float prev, float cur, bool inclusive) {
+// The state a layer's machine starts in: through its Entry node (the entry selector whose path is the layer's name),
+// whose conditional transitions come before the default one; the stored default state when it has none.
+int32_t entry_state(AnimatorRuntime& rt, uint32_t machine, bool consume) {
+    if (machine >= rt.data->state_machines.size()) return -1;
+    const StateMachine& sm = rt.data->state_machines[machine];
+    for (const Layer& layer : rt.data->layers) {
+        if (layer.state_machine != machine) continue;
+        for (size_t i = 0; i < sm.selectors.size(); i++) {
+            if (!sm.selectors[i].is_entry || sm.selectors[i].full_path_hash != layer.name_hash) continue;
+            const int32_t d = resolve_destination(rt, sm, kSelectorBase + uint32_t(i), 0.0f, 0, consume);
+            if (d >= 0) return d;
+        }
+    }
+    return default_state(sm);
+}
+
+// Whether the exit time `e` was reached between prev and cur. A looping state reaches an exit time below 1 at every
+// loop (k + e); otherwise (an exit time of 1 or more, or a state that doesn't loop) it is reached once, at e.
+bool exit_time_crossed(float e, float prev, float cur, bool inclusive, bool looping) {
     if (cur < prev) std::swap(prev, cur);
-    if (e >= 1.0f) return inclusive ? (prev <= e && e <= cur) : (prev < e && e <= cur);
+    if (e >= 1.0f || !looping) return inclusive ? (prev <= e && e <= cur) : (prev < e && e <= cur);
     const float k = std::floor(cur - e);
     if (k < 0) return false;
     const float at = k + e;
     return inclusive ? at >= prev : at > prev;
 }
 
+bool state_loops(const Animator* a, const AnimatorRuntime& rt, const StateMachine& sm, uint32_t motion_set,
+                 int32_t state) {
+    const State* st = state_at(sm, state);
+    if (!st) return false;
+    bool loop = false;
+    state_length(a, rt, *st, motion_set, &loop);
+    return loop || st->loop;
+}
+
+// Whether transition t may fire now from `from` (avoid_state: a destination it may not take unless it can
+// transition to itself; -1 none).
+bool transition_fires(AnimatorRuntime& rt, const StateMachine& sm, const Transition& t, const Playing& from,
+                      bool looping, int32_t avoid_state) {
+    if (!t.has_exit_time && t.conditions.empty()) return false;  // Unity ignores such a transition
+    if (t.has_exit_time && !exit_time_crossed(t.exit_time, from.prev, from.time, from.fresh, looping)) return false;
+    if (!conditions_hold(rt, t.conditions, from.time)) return false;
+    if (avoid_state >= 0 && !t.can_transition_to_self &&
+        resolve_destination(rt, sm, t.destination, from.time, 0, false) == avoid_state)
+        return false;
+    return true;
+}
+
 // The first transition of `list` that may fire now (-1 none).
-int32_t pick_transition(const AnimatorRuntime& rt, const StateMachine& sm, const std::vector<Transition>& list,
-                        const Playing& from, int32_t limit, int32_t avoid_state) {
-    const size_t n = limit >= 0 ? std::min(size_t(limit), list.size()) : list.size();
-    for (size_t i = 0; i < n; i++) {
-        const Transition& t = list[i];
-        if (!t.has_exit_time && t.conditions.empty()) continue;  // Unity ignores such a transition
-        if (t.has_exit_time && !exit_time_crossed(t.exit_time, from.prev, from.time, from.fresh)) continue;
-        if (!conditions_hold(rt, t.conditions, from.time)) continue;
-        if (avoid_state >= 0 && !t.can_transition_to_self) {
-            const int32_t d = resolve_destination(rt, sm, t.destination, from.time, 0);
-            if (d == avoid_state) continue;
-        }
-        return int32_t(i);
-    }
+int32_t pick_transition(AnimatorRuntime& rt, const StateMachine& sm, const std::vector<Transition>& list,
+                        const Playing& from, bool looping, int32_t avoid_state) {
+    for (size_t i = 0; i < list.size(); i++)
+        if (transition_fires(rt, sm, list[i], from, looping, avoid_state)) return int32_t(i);
     return -1;
+}
+
+// A state the machine stops playing in this step: what its last step crossed still fires its events.
+void drop(MachineRuntime& m, const Playing& p) {
+    if (p.state >= 0) m.dropped.push_back(p);
 }
 
 void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const StateMachine& sm,
                       const Transition& t, bool any_state, int32_t index) {
-    const int32_t dest = resolve_destination(rt, sm, t.destination, m.cur.time, 0);
+    const int32_t dest = resolve_destination(rt, sm, t.destination, m.cur.time, 0, true);
     consume_triggers(rt, t.conditions);
     if (dest < 0) {
         if (a->log_warnings) RLOG("anim", "%s: a transition goes nowhere (destination %u)", a->name.c_str(), t.destination);
         return;
     }
+    if (m.in_transition) drop(m, m.next);  // the interrupted transition's destination
     if (t.duration <= 0.0f) {
+        drop(m, m.cur);
         m.cur = {dest, t.offset, t.offset, true};
         m.in_transition = false;
         m.next = Playing{};
@@ -518,7 +581,7 @@ void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const
     m.fixed = t.fixed_duration;
     m.interruption = t.interruption;
     m.ordered = t.ordered_interruption;
-    m.source_index = any_state ? -1 : index;
+    m.source_index = index;
     m.any_state = any_state;
     m.full_path = t.full_path_hash;
     m.name = t.name_hash;
@@ -544,10 +607,14 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt) {
     if (!smp || !mp) return;
     const StateMachine& sm = *smp;
     MachineRuntime& m = *mp;
+    m.dropped.clear();
     const uint32_t motion_set = rt.data->layers[size_t(layer)].motion_set;
-    if (!m.started) {
+    if (!m.started || m.entry_pending) {
+        // The first step enters through Entry, whose conditions see the parameters scripts have set by now.
+        const int32_t s = entry_state(rt, rt.data->layers[size_t(layer)].state_machine, true);
+        if (!m.started || s != m.cur.state) m.cur = {s, 0, 0, true};
         m.started = true;
-        m.cur = {default_state(rt, sm), 0, 0, true};
+        m.entry_pending = false;
     }
     if (m.cur.state < 0) return;
 
@@ -561,53 +628,65 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt) {
             m.progress += m.duration > 0 ? std::fabs(m.cur.time - m.cur.prev) / m.duration : 1.0f;
         }
     }
+    const bool cur_loops = state_loops(a, rt, sm, motion_set, m.cur.state);
 
     if (!m.in_transition) {
         const State* st = state_at(sm, m.cur.state);
-        int32_t i = pick_transition(rt, sm, sm.any_state, m.cur, -1, m.cur.state);
+        int32_t i = pick_transition(rt, sm, sm.any_state, m.cur, cur_loops, m.cur.state);
         if (i >= 0) {
             begin_transition(a, rt, m, sm, sm.any_state[size_t(i)], true, i);
-        } else if (st && (i = pick_transition(rt, sm, st->transitions, m.cur, -1, -1)) >= 0) {
+        } else if (st && (i = pick_transition(rt, sm, st->transitions, m.cur, cur_loops, -1)) >= 0) {
             begin_transition(a, rt, m, sm, st->transitions[size_t(i)], false, i);
         }
         return;
     }
 
-    // Interruptions: Any State, then the source's and the destination's transitions as the active one allows.
-    if (m.interruption != kInterruptNone) {
-        int32_t i = pick_transition(rt, sm, sm.any_state, m.cur, -1, m.next.state);
-        if (i >= 0) {
-            begin_transition(a, rt, m, sm, sm.any_state[size_t(i)], true, i);
-            return;
-        }
-        auto try_source = [&]() {
-            const State* src = state_at(sm, m.cur.state);
-            if (!src) return false;
-            const int32_t limit = (m.ordered && m.source_index >= 0) ? m.source_index : -1;
-            const int32_t k = pick_transition(rt, sm, src->transitions, m.cur, limit, -1);
-            if (k < 0 || k == m.source_index) return false;
-            begin_transition(a, rt, m, sm, src->transitions[size_t(k)], false, k);
-            return true;
-        };
-        auto try_destination = [&]() {
-            const State* dst = state_at(sm, m.next.state);
-            if (!dst) return false;
-            const int32_t k = pick_transition(rt, sm, dst->transitions, m.next, -1, -1);
-            if (k < 0) return false;
-            m.cur = m.next;
-            m.in_transition = false;
-            begin_transition(a, rt, m, sm, dst->transitions[size_t(k)], false, k);
-            return true;
-        };
-        switch (m.interruption) {
-            case kInterruptSource: if (try_source()) return; break;
-            case kInterruptDestination: if (try_destination()) return; break;
-            case kInterruptSourceThenDestination: if (try_source() || try_destination()) return; break;
-            case kInterruptDestinationThenSource: if (try_destination() || try_source()) return; break;
-            default: break;
+    // Interruptions (Manual: Transition interruption). The candidates are queued and parsed in order: Any State's
+    // always first, then the current and/or the next state's as the active transition's interruption source says.
+    // Parsing ends at the first one that fires or, with ordered interruption, on reaching the active transition.
+    // Only an Any State transition can interrupt itself.
+    enum Source : uint8_t { kAny, kCurrent, kNext };
+    Source queue[3];
+    int nq = 0;
+    queue[nq++] = kAny;
+    switch (m.interruption) {
+        case kInterruptSource: queue[nq++] = kCurrent; break;
+        case kInterruptDestination: queue[nq++] = kNext; break;
+        case kInterruptSourceThenDestination: queue[nq++] = kCurrent, queue[nq++] = kNext; break;
+        case kInterruptDestinationThenSource: queue[nq++] = kNext, queue[nq++] = kCurrent; break;
+        default: break;
+    }
+    const bool next_loops = state_loops(a, rt, sm, motion_set, m.next.state);
+    bool parsed = false;
+    for (int qi = 0; qi < nq && !parsed; qi++) {
+        const Source src = queue[qi];
+        const State* owner = src == kAny ? nullptr : state_at(sm, src == kCurrent ? m.cur.state : m.next.state);
+        if (src != kAny && !owner) continue;
+        const std::vector<Transition>& list = src == kAny ? sm.any_state : owner->transitions;
+        const Playing& from = src == kNext ? m.next : m.cur;
+        const bool looping = src == kNext ? next_loops : cur_loops;
+        for (size_t i = 0; i < list.size(); i++) {
+            const bool active = src != kNext && int32_t(i) == m.source_index && (src == kAny) == m.any_state;
+            if (!(active && src == kCurrent) &&
+                transition_fires(rt, sm, list[i], from, looping, src == kAny ? m.next.state : -1)) {
+                if (src == kNext) {
+                    // The next state's own transition: the blend is over, the next state becomes the source.
+                    drop(m, m.cur);
+                    m.cur = m.next;
+                    m.next = Playing{};
+                    m.in_transition = false;
+                }
+                begin_transition(a, rt, m, sm, list[i], src == kAny, int32_t(i));
+                return;
+            }
+            if (active && m.ordered) {
+                parsed = true;
+                break;
+            }
         }
     }
     if (m.progress >= 1.0f) {
+        drop(m, m.cur);
         m.cur = m.next;
         m.next = Playing{};
         m.in_transition = false;
@@ -639,6 +718,7 @@ struct FieldRef {
     uint32_t offset;
     VType type;
     bool object_ref;
+    Il2CppClass* klass;  // an object reference's declared class
 };
 
 bool vtype_of(int t, VType* out) {
@@ -675,20 +755,21 @@ void add_fields(Il2CppClass* k, uint32_t base, const std::string& prefix, int de
             const int t = il2cpp::il2cpp_type_get_type(type);
             VType vt;
             if (vtype_of(t, &vt)) {
-                out.emplace(crc32(name), FieldRef{off, vt, false});
+                out.emplace(crc32(name), FieldRef{off, vt, false, nullptr});
             } else if (t == IL2CPP_TYPE_VALUETYPE) {
                 Il2CppClass* fk = il2cpp::il2cpp_class_from_type(type);
                 if (!fk) continue;
                 if (il2cpp::il2cpp_class_is_enum(fk)) {
                     const Il2CppType* bt = il2cpp::il2cpp_class_enum_basetype(fk);
-                    if (bt && vtype_of(il2cpp::il2cpp_type_get_type(bt), &vt)) out.emplace(crc32(name), FieldRef{off, vt, false});
+                    if (bt && vtype_of(il2cpp::il2cpp_type_get_type(bt), &vt))
+                        out.emplace(crc32(name), FieldRef{off, vt, false, nullptr});
                 } else {
                     add_fields(fk, off, name + ".", depth + 1, out);
                 }
             } else if (t == IL2CPP_TYPE_CLASS && depth == 0) {
                 Il2CppClass* fk = il2cpp::il2cpp_class_from_type(type);
                 if (fk && managed::classes.object && managed::is_subclass(fk, managed::classes.object))
-                    out.emplace(crc32(name), FieldRef{off, VType::F32, true});
+                    out.emplace(crc32(name), FieldRef{off, VType::F32, true, fk});
             }
         }
     }
@@ -816,6 +897,19 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
     }
 }
 
+// Whether `ref` may be stored in a ManagedObject slot's field: its class derives from (or implements) the field's
+// declared class. A curve naming another kind of object is skipped, and logged once per pair of classes.
+bool assignable(const Slot& s, Il2CppObject* ref, const Object* target) {
+    Il2CppClass* have = il2cpp::il2cpp_object_get_class(ref);
+    if (!s.field_class || managed::is_subclass(have, s.field_class)) return true;
+    static std::unordered_set<uint64_t> logged;
+    const uint64_t key = (uint64_t(reinterpret_cast<uintptr_t>(have)) << 20) ^ reinterpret_cast<uintptr_t>(s.field_class);
+    if (logged.insert(key).second)
+        RWARN("anim", "'%s': an object curve gives a %s to a field of type %s; not written", target->name.c_str(),
+              have ? il2cpp::il2cpp_class_get_name(have) : "?", il2cpp::il2cpp_class_get_name(s.field_class));
+    return false;
+}
+
 bool same(const float* a, const float* b, int n) {
     for (int i = 0; i < n; i++)
         if (a[i] != b[i]) return false;
@@ -922,7 +1016,9 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj) {
             Il2CppObject* w = managed::bound_wrapper(o);
             if (!w) return false;
             Object* n = obj ? find_object(obj) : nullptr;
-            managed::store_ref(w, reinterpret_cast<uint8_t*>(w) + s.offset, n ? managed::wrapper_of(n) : nullptr);
+            Il2CppObject* ref = n ? managed::wrapper_of(n) : nullptr;
+            if (ref && !assignable(s, ref, o)) return false;
+            managed::store_ref(w, reinterpret_cast<uint8_t*>(w) + s.offset, ref);
             return true;
         }
         case Kind::Root: return false;
@@ -1050,6 +1146,7 @@ int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, const B
                 }
                 s.kind = Kind::ManagedObject;
                 s.offset = it->second.offset;
+                s.field_class = it->second.klass;
             } else {
                 log_unbound(b, "an object curve on this component");
                 return -1;
@@ -1146,12 +1243,14 @@ void init_runtime(Animator* a) {
         rt->ival[i] = d.parameters[i].default_int;
         rt->bval[i] = d.parameters[i].default_bool;
     }
-    // The default states are entered at once, so state queries see them before the first update.
+    // The entry states are entered at once, with the default parameters, so state queries see them before the
+    // first update; that update goes through Entry again with the parameters scripts have set by then.
     for (size_t l = 0; l < d.layers.size(); l++) {
         const uint32_t m = d.layers[l].state_machine;
         if (m >= d.state_machines.size() || rt->machines[m].started) continue;
         rt->machines[m].started = true;
-        rt->machines[m].cur = {default_state(*rt, d.state_machines[m]), 0, 0, true};
+        rt->machines[m].entry_pending = true;
+        rt->machines[m].cur = {entry_state(*rt, m, false), 0, 0, true};
     }
     a->runtime = std::move(rt);
 }
@@ -1178,39 +1277,56 @@ AnimatorRuntime* runtime(Animator* a) {
 
 struct LayerMotions {
     std::vector<Contribution> list;
-    bool write_defaults = true;
+    // The weights of the layer's current (0) and next (1) states, and whether each writes defaults.
+    float state_weight[2] = {1, 0};
+    bool state_wd[2] = {true, true};
+    // The part of the layer's weight whose state writes defaults: what properties no state of the layer animates
+    // get of their default.
+    float wd_weight = 1;
 };
 
 void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out) {
     out.list.clear();
+    out.state_weight[0] = 1, out.state_weight[1] = 0;
+    out.state_wd[0] = out.state_wd[1] = true;
+    out.wd_weight = 1;
     const StateMachine* sm = machine_of(rt, layer);
     const MachineRuntime* m = machine_rt(rt, layer);
     if (!sm || !m) return;
     const uint32_t motion_set = rt.data->layers[size_t(layer)].motion_set;
     std::vector<Leaf> leaves;
-    auto add = [&](const Playing& p, float sw) {
+    // A state's clips. Weight 0 (a transition's first step, a state left this step) still fires their events.
+    auto add = [&](const Playing& p, float sw, uint8_t which) {
         const State* st = state_at(*sm, p.state);
-        if (!st || sw <= 0.0f) return;
+        if (!st) return;
         state_leaves(rt, *st, motion_set, leaves);
         float offset = st->cycle_offset;
         if (st->cycle_offset_param != 0xffffffffu && st->cycle_offset_param != 0)
             offset = param_float(rt, st->cycle_offset_param);
+        const bool events_only = sw <= 0.0f;
         for (const Leaf& l : leaves) {
             AnimationClip* c = a->controller->resolve_clip(l.clip_index);
             if (!c || !c->data || l.weight <= 0.0f) continue;
-            out.list.push_back({c, c->data, sw * l.weight, p.prev, p.time, p.fresh, c->loop_time,
-                                c->length, offset + l.cycle_offset});
+            if (events_only && c->data->events.empty()) continue;
+            out.list.push_back({c, c->data, events_only ? 0.0f : sw * l.weight, p.prev, p.time, p.fresh, c->loop_time,
+                                c->length, offset + l.cycle_offset, which, events_only});
         }
     };
+    for (const Playing& p : m->dropped) add(p, 0.0f, 2);
     const State* cur = state_at(*sm, m->cur.state);
-    out.write_defaults = cur ? cur->write_defaults : true;
+    out.state_wd[0] = cur ? cur->write_defaults : true;
     if (m->in_transition) {
+        const State* next = state_at(*sm, m->next.state);
+        out.state_wd[1] = next ? next->write_defaults : true;
         const float p = std::clamp(m->progress, 0.0f, 1.0f);
-        add(m->cur, 1.0f - p);
-        add(m->next, p);
+        out.state_weight[0] = 1.0f - p;
+        out.state_weight[1] = p;
+        add(m->cur, 1.0f - p, 0);
+        add(m->next, p, 1);
     } else {
-        add(m->cur, 1.0f);
+        add(m->cur, 1.0f, 0);
     }
+    out.wd_weight = (out.state_wd[0] ? out.state_weight[0] : 0.0f) + (out.state_wd[1] ? out.state_weight[1] : 0.0f);
 }
 
 // The clip-local time of normalized time nt.
@@ -1268,14 +1384,16 @@ void collect_events(const Animator* a, const Contribution& c, std::vector<Pendin
     }
 }
 
-void accumulate(Slot& s, uint32_t stamp, const float* v, float w, bool discrete_obj, int32_t obj) {
+void accumulate(Slot& s, uint32_t stamp, const float* v, float w, bool discrete_obj, int32_t obj, uint8_t state) {
     if (s.layer_stamp != stamp) {
         s.layer_stamp = stamp;
         s.acc[0] = s.acc[1] = s.acc[2] = s.acc[3] = 0;
         s.w = 0;
+        s.w_state[0] = s.w_state[1] = 0;
         s.obj = 0;
         s.obj_w = -1;
     }
+    if (state < 2) s.w_state[state] += w;
     if (discrete_obj || s.discrete) {
         if (w > s.obj_w) {
             s.obj_w = w;
@@ -1336,13 +1454,55 @@ bool animator_visible(const AnimatorRuntime& rt) {
 
 void send_event(GameObject* go, const ClipData& d, const Event& e, const AnimationClip* clip);
 
+// What a property is when no state drives it: its default for the part `wd` (0..1) of the weight whose states write
+// defaults, the value it has in the scene now for the rest (a state without write defaults leaves it as it is).
+void rest_value(const Slot& s, float wd, float v[4], int32_t* obj) {
+    if (wd >= 1.0f) {
+        std::memcpy(v, s.def, sizeof s.def);
+        *obj = s.def_obj;
+        return;
+    }
+    Object* o = slot_target(s);
+    if (o) {
+        read_slot(s, o, v, obj);
+    } else {
+        std::memcpy(v, s.def, sizeof s.def);
+        *obj = s.def_obj;
+    }
+    if (wd <= 0.0f) return;
+    if (s.discrete) {
+        if (wd >= 0.5f) {
+            std::memcpy(v, s.def, sizeof s.def);
+            *obj = s.def_obj;
+        }
+        return;
+    }
+    for (int i = 0; i < 4; i++) v[i] += (s.def[i] - v[i]) * wd;
+    if (s.kind == Kind::Rotation) normalize_quat(v);
+}
+
+// Marks a runtime as evaluating for the scope: scripts evaluate() calls can't start another evaluation of it.
+struct EvaluatingScope {
+    AnimatorRuntime* rt;
+    explicit EvaluatingScope(AnimatorRuntime* r) : rt(r) { rt->evaluating = true; }
+    ~EvaluatingScope() { rt->evaluating = false; }
+};
+
 // One step of one Animator: the state machines, then the scene. `dt` is already the Animator's own time step.
+//
+// Lifetime: scripts run from here (OnEnable and OnDisable through the writes, OnDidApplyAnimationProperties,
+// OnAnimatorMove, events) may destroy the Animator, replace its controller or runtime, or call into it again.
+// `hold` keeps the runtime alive for the whole step, slots are walked by index, and after every managed call the
+// step goes on only while the Animator is alive (find_object: a destroyed one is retired, its memory kept until the
+// frame's flush, core/object.h) and still has this runtime. A nested Update() of the same runtime is ignored.
 void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
     if (!runtime(a)) return;
-    // Held for the whole step: scripts run below (OnEnable, OnAnimatorMove, events) may replace a->runtime.
     const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
     AnimatorRuntime* rt = hold.get();
+    if (rt->evaluating) return;
+    EvaluatingScope scope(rt);
     const int32_t id = a->instance_id;
+    auto still_ours = [&]() { return find_object(id) == a && a->runtime.get() == rt; };
     const float step = dt * a->speed;
     if (!rt->bound) bind(a, *rt);
 
@@ -1360,6 +1520,8 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
         stepped[m] = 1;
         step_machine(a, *rt, int32_t(l), step);
     }
+    // Every layer has seen this step's triggers: those a transition took are reset now.
+    flush_triggers(*rt);
 
     // Motions of every layer, blended into the slots.
     // Stamps mark which pass last touched a slot: one for the frame's result, one per layer pass, never reused.
@@ -1368,14 +1530,17 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
     std::vector<float> values;
     std::vector<PendingEvent> events;
     Vector3 root_delta{0, 0, 0};
-    bool wd_any = false;
+    float base_wd = 1;  // the base layer's write-defaults weight
     for (size_t l = 0; l < nlayers; l++) {
         const float lw = rt->layer_weights[l];
         gather(a, *rt, int32_t(l), motions);
-        wd_any = wd_any || (l == 0 && motions.write_defaults);
+        if (l == 0) base_wd = motions.wd_weight;
+        const bool composes = l == 0 || lw > 0.0f;  // a layer at weight 0 changes nothing
         const uint32_t layer_stamp = ++rt->stamp;
         std::vector<int32_t> touched;
         for (const Contribution& c : motions.list) {
+            if (a->fire_events && composes) collect_events(a, c, events);
+            if (c.events_only || !composes) continue;
             auto cs = rt->clip_slots.find(c.clip->instance_id);
             if (cs == rt->clip_slots.end()) {
                 // A clip not seen at bind time (an override set later): bind it now.
@@ -1384,7 +1549,6 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
                 cs = rt->clip_slots.emplace(c.clip->instance_id, std::move(per)).first;
             }
             const ClipData& d = *c.data;
-            if (a->fire_events && lw > 0.0f) collect_events(a, c, events);
             if (d.bindings.empty()) continue;
             values.resize(d.curve_count());
             const float t = clip_time(c, c.nt);
@@ -1395,14 +1559,12 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
                 Slot& s = rt->slots[size_t(si)];
                 const Binding& b = d.bindings[bi];
                 if (s.kind == Kind::Root) {
-                    if (l == 0 || lw > 0.0f) {
-                        const Vector3 p0 = root_at(c, b.first_curve, c.prev_nt);
-                        const Vector3 p1 = root_at(c, b.first_curve, c.nt);
-                        const float w = c.weight * (l == 0 ? 1.0f : lw);
-                        root_delta.x += (p1.x - p0.x) * w;
-                        root_delta.y += (p1.y - p0.y) * w;
-                        root_delta.z += (p1.z - p0.z) * w;
-                    }
+                    const Vector3 p0 = root_at(c, b.first_curve, c.prev_nt);
+                    const Vector3 p1 = root_at(c, b.first_curve, c.nt);
+                    const float w = c.weight * (l == 0 ? 1.0f : lw);
+                    root_delta.x += (p1.x - p0.x) * w;
+                    root_delta.y += (p1.y - p0.y) * w;
+                    root_delta.z += (p1.z - p0.z) * w;
                     continue;
                 }
                 float v[4] = {0, 0, 0, 0};
@@ -1419,36 +1581,52 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
                     if (s.kind == Kind::Rotation) normalize_quat(v);
                 }
                 if (s.layer_stamp != layer_stamp) touched.push_back(si);
-                accumulate(s, layer_stamp, v, c.weight, b.is_pptr, obj);
+                accumulate(s, layer_stamp, v, c.weight, b.is_pptr, obj, c.state);
             }
         }
         // This layer's values over the layers below.
         for (int32_t si : touched) {
             Slot& s = rt->slots[size_t(si)];
+            // The weight the layer's states leave to the default: what each state that writes defaults doesn't
+            // animate of this property. A state that doesn't write defaults leaves its part to the others.
+            float wd_rest = 0;
+            for (int k = 0; k < 2; k++)
+                if (motions.state_wd[k]) wd_rest += std::max(0.0f, motions.state_weight[k] - s.w_state[k]);
             float lv[4];
             int32_t lobj = s.obj;
             if (s.discrete) {
                 std::memcpy(lv, s.acc, sizeof lv);
-                if (motions.write_defaults && s.w < 0.5f) {
+                if (wd_rest > s.w) {
                     std::memcpy(lv, s.def, sizeof lv);
                     lobj = s.def_obj;
                 }
-            } else if (motions.write_defaults && s.w < 1.0f) {
-                const float rest = 1.0f - s.w;
+            } else {
+                const float total = s.w + wd_rest;
                 if (s.kind == Kind::Rotation) {
                     const float dot = s.acc[0] * s.def[0] + s.acc[1] * s.def[1] + s.acc[2] * s.def[2] + s.acc[3] * s.def[3];
                     const float sign = dot < 0 ? -1.0f : 1.0f;
-                    for (int i = 0; i < 4; i++) lv[i] = s.acc[i] + sign * rest * s.def[i];
+                    for (int i = 0; i < 4; i++) lv[i] = s.acc[i] + sign * wd_rest * s.def[i];
                 } else {
-                    for (int i = 0; i < 4; i++) lv[i] = s.acc[i] + rest * s.def[i];
+                    for (int i = 0; i < 4; i++) lv[i] = s.acc[i] + wd_rest * s.def[i];
                 }
-            } else {
-                for (int i = 0; i < 4; i++) lv[i] = s.w > 0 ? s.acc[i] / s.w : s.def[i];
+                if (total > 0)
+                    for (float& x : lv) x /= total;
+                else
+                    std::memcpy(lv, s.def, sizeof lv);
             }
             if (s.kind == Kind::Rotation) normalize_quat(lv);
             const bool below = s.out_stamp == out_stamp;
-            const float* base = below ? s.out : s.def;
-            const int32_t base_obj = below ? s.out_obj : s.def_obj;
+            float base[4];
+            int32_t base_obj;
+            if (below) {
+                std::memcpy(base, s.out, sizeof base);
+                base_obj = s.out_obj;
+            } else if (l > 0) {
+                rest_value(s, base_wd, base, &base_obj);  // what the base layer leaves there
+            } else {
+                std::memcpy(base, s.def, sizeof base);
+                base_obj = s.def_obj;
+            }
             float res[4];
             int32_t res_obj = lobj;
             if (l == 0 || (lw >= 1.0f && rt->data->layers[l].blending == kLayerOverride)) {
@@ -1485,21 +1663,30 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
         }
     }
 
-    // The scene.
+    // The scene. Properties no layer animated get what the base layer's states leave them (rest_value).
     if (write) {
         std::vector<int32_t> applied_scripts;
-        for (Slot& s : rt->slots) {
+        for (size_t si = 0; si < rt->slots.size(); si++) {
+            const Slot& s = rt->slots[si];
             if (s.kind == Kind::Root) continue;
             const bool animated = s.out_stamp == out_stamp;
-            if (!animated && !wd_any) continue;
+            if (!animated && base_wd <= 0.0f) continue;
             Object* o = slot_target(s);
             if (!o) continue;
-            const bool changed = animated ? write_slot(s, o, s.out, s.out_obj) : write_slot(s, o, s.def, s.def_obj);
-            if (changed && (s.kind == Kind::ManagedValue || s.kind == Kind::ManagedObject))
-                applied_scripts.push_back(s.target);
+            float v[4];
+            int32_t obj;
+            if (animated) {
+                std::memcpy(v, s.out, sizeof v);
+                obj = s.out_obj;
+            } else {
+                rest_value(s, base_wd, v, &obj);
+            }
+            const Kind kind = s.kind;
+            const int32_t target = s.target;
+            const bool changed = write_slot(s, o, v, obj);
+            if (changed && (kind == Kind::ManagedValue || kind == Kind::ManagedObject)) applied_scripts.push_back(target);
             // A write may run scripts (OnEnable, OnDisable): the Animator may be gone.
-            if (!find_object(id)) return;
-            if (a->runtime.get() != rt) return;
+            if (!still_ours()) return;
         }
         // Scripts whose fields were animated hear OnDidApplyAnimationProperties (uGUI's Graphic redraws).
         std::sort(applied_scripts.begin(), applied_scripts.end());
@@ -1509,8 +1696,8 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
             Il2CppObject* w = o ? managed::bound_wrapper(o) : nullptr;
             const MethodInfo* m = w ? cached_method(o->managed_class.load(), "OnDidApplyAnimationProperties") : nullptr;
             if (m) managed::invoke(m, w, nullptr, "OnDidApplyAnimationProperties");
+            if (!still_ours()) return;
         }
-        if (!find_object(id) || a->runtime.get() != rt) return;
     }
 
     // OnAnimatorMove, or the motion applied to the Transform.
@@ -1525,8 +1712,8 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
                 const MethodInfo* m = cached_method(mb->managed_class.load(), "OnAnimatorMove");
                 Il2CppObject* w = m ? managed::bound_wrapper(mb) : nullptr;
                 if (w) managed::invoke(m, w, nullptr, "OnAnimatorMove");
+                if (!still_ours()) return;
             }
-            if (!find_object(id) || a->runtime.get() != rt) return;
         } else if (a->apply_root_motion) {
             if (Transform* t = a->game_object->transform()) {
                 const Vector3 p = t->position();
@@ -1538,9 +1725,10 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
     for (MachineRuntime& m : rt->machines) {
         m.cur.fresh = false;
         m.next.fresh = false;
+        m.dropped.clear();
     }
 
-    // Animation events, after the pose is written.
+    // Animation events, after the pose is written. Each receiver is looked up again: a handler may destroy the next.
     for (const PendingEvent& pe : events) {
         auto* go = dynamic_cast<GameObject*>(find_object(pe.go_id));
         if (!go || go->destroying) break;
@@ -1680,10 +1868,17 @@ bool animator_runs(const Animator* a) {
 // An Animator that stopped running since the last frame loses its state unless keepAnimatorStateOnDisable is set
 // (Unity drops its playables in OnDisable), and writes its defaults first when writeDefaultValuesOnDisable is.
 void note_inactive(Animator* a) {
-    AnimatorRuntime* rt = a->runtime.get();
+    const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
+    AnimatorRuntime* rt = hold.get();
     if (!rt || !rt->was_active) return;
     rt->was_active = false;
-    if (a->write_defaults_on_disable) write_defaults(a);
+    if (a->write_defaults_on_disable) {
+        const int32_t id = a->instance_id;
+        write_defaults(a);
+        // The writes may run OnEnable/OnDisable, which may destroy the Animator or give it another controller (and
+        // runtime): then this one is no longer the Animator's to drop or keep.
+        if (find_object(id) != a || a->runtime.get() != rt) return;
+    }
     if (!a->keep_state_on_disable) a->runtime.reset();
     else rt->bound = false;
 }
@@ -1783,6 +1978,7 @@ void play(Animator* a, int32_t state_hash, int32_t layer, float time, bool fixed
     const StateMachine* sm = machine_of(*rt, l);
     if (!m || !sm) return;
     m->started = true;
+    m->entry_pending = false;
     const bool keep = !std::isfinite(time) && m->cur.state == s && !m->in_transition;
     float nt = 0;
     if (std::isfinite(time)) {
@@ -1811,6 +2007,7 @@ void cross_fade(Animator* a, int32_t state_hash, float duration, int32_t layer, 
     const StateMachine* sm = machine_of(*rt, l);
     if (!m || !sm) return;
     m->started = true;
+    m->entry_pending = false;
     const uint32_t ms = rt->data->layers[size_t(l)].motion_set;
     float nt = std::isfinite(offset) ? offset : 0.0f;
     if (fixed_time && nt != 0)
@@ -1860,19 +2057,44 @@ void reset(Animator* a) {
 }
 
 void write_defaults(Animator* a) {
-    AnimatorRuntime* rt = a ? a->runtime.get() : nullptr;
+    if (!a) return;
+    // Held across the writes, which may run scripts that replace the runtime (see evaluate()).
+    const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
+    AnimatorRuntime* rt = hold.get();
     if (!rt || !rt->bound) return;
-    for (const Slot& s : rt->slots) {
+    const int32_t id = a->instance_id;
+    for (size_t i = 0; i < rt->slots.size(); i++) {
+        const Slot& s = rt->slots[i];
         if (s.kind == Kind::Root) continue;
         if (Object* o = slot_target(s)) write_slot(s, o, s.def, s.def_obj);
-        if (a->runtime.get() != rt) return;
+        if (find_object(id) != a || a->runtime.get() != rt) return;
     }
 }
 
 void rebind(Animator* a) {
     if (!a) return;
+    const int32_t id = a->instance_id;
     write_defaults(a);
-    reset(a);
+    if (find_object(id) == a) reset(a);
+}
+
+void set_controller(Animator* a, RuntimeAnimatorController* c) {
+    if (!a || c == a->controller) return;
+    const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
+    AnimatorRuntime* rt = hold.get();
+    if (rt && c && object_from_ptr(reinterpret_cast<intptr_t>(c)) && rt->data && data_of(c) == rt->data) {
+        // The same state machines (an AnimatorOverrideController on this controller, or back): the state and the
+        // parameters carry over, as in Unity. The new controller's clips bind as they first play.
+        a->controller = c;
+        rt->controller_id = c->instance_id;
+        return;
+    }
+    const int32_t id = a->instance_id;
+    write_defaults(a);
+    if (find_object(id) != a) return;
+    a->controller = c;
+    a->runtime.reset();
+    a->ensure_initialized();
 }
 
 bool state_info(Animator* a, int32_t layer, bool next, StateInfo* out) {

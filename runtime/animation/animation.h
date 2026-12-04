@@ -4,8 +4,9 @@
 // Each frame the player calls update() at PreLateUpdate.DirectorUpdateAnimationBegin (after Update and the
 // directors, before LateUpdate) for Normal and UnscaledTime Animators, and update_fixed() in each FixedUpdate step
 // (after the FixedUpdate messages) for AnimatePhysics ones. An Animator:
-//   1. advances its state machines: state times, transitions (conditions on parameters, exit time, fixed or
-//      normalized duration, offset, interruption sources, Any State), triggers consumed by the transition they fire;
+//   1. advances its state machines: Entry's transitions at start-up, state times, transitions (conditions on
+//      parameters, exit time, fixed or normalized duration, offset, Any State, interruption as Unity queues it),
+//      triggers consumed by the transitions they fire once every layer has seen them;
 //   2. weighs the motions of each layer (the current and next states of a transition, blend trees: 1D, 2D simple
 //      directional, freeform by inverse distance, direct);
 //   3. samples their clips and writes the blended values to what the clip's bindings name: Transform position,
@@ -14,9 +15,11 @@
 //      MaterialPropertyBlock), CanvasGroup and RectTransform fields, MonoBehaviour fields (float, int, bool, enum,
 //      their struct members, object references) and whatever another module registers (register_float_property);
 //      properties of the controller's clips that no playing state animates get their default (the value at bind
-//      time) when the state writes defaults;
+//      time) for the part of the weight whose state writes defaults (each state of a blend its own setting), and
+//      keep their scene value for the rest; a layer at weight 0 changes nothing;
 //   4. turns a root position curve into root motion when apply_root_motion is set or a script has OnAnimatorMove;
-//   5. fires the AnimationEvents its clips crossed (SendMessage semantics, once per crossing, loops included).
+//   5. fires the AnimationEvents its clips crossed (SendMessage semantics, once per crossing, loops included), also
+//      those of a destination at weight 0 as its transition starts and of a source in the step the blend ends.
 #pragma once
 
 #include <cstdint>
@@ -56,6 +59,9 @@ void reset(Animator* a);
 void write_defaults(Animator* a);
 // Animator.Rebind: the scene is bound again (and the state reset) at the next evaluation.
 void rebind(Animator* a);
+// Animator.runtimeAnimatorController = c. A controller with the same state machines (an AnimatorOverrideController
+// built on the current one, or back) keeps the state and parameters; another one writes the defaults and starts over.
+void set_controller(Animator* a, RuntimeAnimatorController* c);
 
 // UnityEngine.AnimatorStateInfo, as managed code reads it.
 struct StateInfo {
