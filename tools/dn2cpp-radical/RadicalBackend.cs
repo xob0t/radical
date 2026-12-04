@@ -108,6 +108,10 @@ internal sealed class RadicalBackend : IEmitBackend
     private readonly HashSet<string> _preserveGlobalMessages = new(StringComparer.Ordinal);
     private readonly List<ClassInfo> _seededClasses = new();
     private readonly HashSet<ClassInfo> _seededListClasses = new();
+    // [Serializable] classes reached through serialized fields (closed generics such as UnityEvent<A, B>
+    // included). Unity's deserializer constructs them with their parameterless constructor, which no IL
+    // may call (only the engine news a UnityEvent<Node, Node>), so AdditionalRootMethods roots it.
+    private readonly HashSet<ClassInfo> _serializedFieldClasses = new();
     private readonly List<ClassInfo> _seededInvokableCalls = new();
 
     public RadicalBackend(
@@ -561,6 +565,7 @@ internal sealed class RadicalBackend : IEmitBackend
     {
         _seededClasses.Clear();
         _seededListClasses.Clear();
+        _serializedFieldClasses.Clear();
         _seededInvokableCalls.Clear();
         foreach (var call in PersistentObjectCallClasses(c))
         {
@@ -617,7 +622,9 @@ internal sealed class RadicalBackend : IEmitBackend
         // unrelated CoreLib/BCL List<T> specializations (e.g. System.Net.Http internals).
         var scanned = new HashSet<ClassInfo>();
         var extraYield = new Queue<ClassInfo>();
-        void EnqueueTypeArg(TypeDesc td)
+        // `serialized`: the field holding this type is one Unity serializes, so the deserializer constructs
+        // the type's instances itself.
+        void EnqueueTypeArg(TypeDesc td, bool serialized)
         {
             var u = UnwrapArrays(td);
             if (u.Kind != TypeKind.Class || u.Class is not { } uc || IsOpenGenericClass(uc) || uc.IsInterface)
@@ -627,10 +634,11 @@ internal sealed class RadicalBackend : IEmitBackend
                 _seededListClasses.Add(uc);
                 if (yielded.Add(uc))
                     extraYield.Enqueue(uc);
-                EnqueueTypeArg(uc.Context.TypeArgs[0]);
+                EnqueueTypeArg(uc.Context.TypeArgs[0], serialized);
             }
             else if (!RadicalCallIntrinsics.IsCoreLibOrBcl(uc.Module.AssemblyName ?? "") && IsSerializableType(uc))
             {
+                if (serialized && !uc.IsAbstract && !uc.IsValueType) _serializedFieldClasses.Add(uc);
                 if (!scanned.Contains(uc)) worklist.Enqueue(uc);
                 if (!uc.IsAbstract && !uc.IsValueType && yielded.Add(uc))
                     extraYield.Enqueue(uc);
@@ -638,7 +646,7 @@ internal sealed class RadicalBackend : IEmitBackend
             else if (IsExtraSerializableCoreType(uc) && uc.Context.TypeArgs.Length > 0)
             {
                 foreach (var arg in uc.Context.TypeArgs)
-                    EnqueueTypeArg(arg);
+                    EnqueueTypeArg(arg, serialized);
             }
         }
         while (worklist.Count > 0 || extraYield.Count > 0)
@@ -655,7 +663,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 foreach (var f in walk.Fields)
                 {
                     if (f.IsStatic || f.IsLiteral) continue;
-                    EnqueueTypeArg(f.Type);
+                    EnqueueTypeArg(f.Type, IsUnitySerializedField(f));
                 }
             }
         }
@@ -758,9 +766,14 @@ internal sealed class RadicalBackend : IEmitBackend
                     || (!isCoreUnity && HasRuntimeInitializeOnLoadMethod(m))
                     || (isPreservedCls && isParamlessCtor)
                     || IsMethodPreserved(cls, m)
-                    || (isUnityCore && isParamlessCtor);
+                    || (isUnityCore && isParamlessCtor)
+                    || (isParamlessCtor && _serializedFieldClasses.Contains(cls));
                 if (keep)
                     yield return m;
+                // A shared closed generic's constructor runs its owner's body: root that one too.
+                if (isParamlessCtor && _serializedFieldClasses.Contains(cls) && SharedOwnerMethod(cls, m) is { } owned
+                    && owned.Rva != 0)
+                    yield return owned;
             }
         }
     }
@@ -1019,6 +1032,47 @@ internal sealed class RadicalBackend : IEmitBackend
         while (queue.Count > 0)
             ScanFields(queue.Dequeue());
         return result;
+    }
+
+    /// <summary>Whether Unity's serializer writes the field: an instance field that is public or carries
+    /// [SerializeField] / [SerializeReference], and is neither [NonSerialized] nor readonly.</summary>
+    internal static bool IsUnitySerializedField(FieldInfo f)
+    {
+        var attrs = f.Attributes;
+        if (f.IsStatic || f.IsLiteral || (attrs & FieldAttributes.NotSerialized) != 0 || (attrs & FieldAttributes.InitOnly) != 0)
+            return false;
+        if ((attrs & FieldAttributes.FieldAccessMask) == FieldAttributes.Public)
+            return true;
+        if (f.Handle.IsNil)
+            return false;
+        var reader = f.DeclaringClass.Module.Reader;
+        foreach (var cah in reader.GetFieldDefinition(f.Handle).GetCustomAttributes())
+        {
+            string? name = ResolveCustomAttrTypeName(reader, reader.GetCustomAttribute(cah));
+            if (name is "UnityEngine.SerializeField" or "UnityEngine.SerializeReference")
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Whether the method row of <paramref name="m"/> gets an invoker: its own body, or (a closed
+    /// generic over reference types) its shared owner's.</summary>
+    private static bool HasInvokableBody(CppEmitter emitter, ClassInfo cls, MethodInfo m) =>
+        CanEmitTypedInvoker(emitter, m)
+        || (SharedOwnerMethod(cls, m) is { } owned && CanEmitTypedInvoker(emitter, owned));
+
+    /// <summary>The method of <paramref name="cls"/>'s shared owner that stands for <paramref name="m"/>: the
+    /// same template member, at the same position in the owner's method list.</summary>
+    private static MethodInfo? SharedOwnerMethod(ClassInfo cls, MethodInfo m)
+    {
+        if (cls.SharedOwner is not { } owner || m.IsStatic) return null;
+        var mine = cls.Methods;
+        var theirs = owner.Methods;
+        int i = mine.IndexOf(m);
+        if (i < 0 || i >= theirs.Count) return null;
+        var o = theirs[i];
+        if (o.Name != m.Name || o.Signature.ParameterTypes.Length != m.Signature.ParameterTypes.Length) return null;
+        return o;
     }
 
     private static bool CanEmitTypedInvoker(CppEmitter emitter, MethodInfo m)
@@ -1338,9 +1392,11 @@ internal sealed class RadicalBackend : IEmitBackend
                                 && (m.Name == "InitializeSynchronizationContext" || m.Name == "ExecuteTasks"));
                         if (!keepUnity) continue;
                     }
-                    else if (trimMethods && !isIcall && !CanEmitTypedInvoker(emitter, m))
+                    else if (trimMethods && !isIcall && !HasInvokableBody(emitter, cls, m))
                     {
                         // Skip non-icall methods with no emitted invokable body (never reachable via il2cpp_runtime_invoke).
+                        // A closed generic's constructor running its shared owner's body stays: the deserializer
+                        // calls it by name.
                         continue;
                     }
                     string rtd = EmitTypeDesc(m.Signature.ReturnType);
@@ -1364,11 +1420,19 @@ internal sealed class RadicalBackend : IEmitBackend
 
                     string fnPtrExpr = "nullptr";
                     string invPtrExpr = "nullptr";
-                    if (CanEmitTypedInvoker(emitter, m))
+                    // A closed generic over reference types runs its shared owner's body
+                    // (UnityEvent<Node, Node> runs UnityEvent<__Canon, __Canon>'s): when the
+                    // closed method has none of its own, the row takes the owner's, as long as
+                    // that body needs no runtime generic context.
+                    MethodInfo bodyOf = m;
+                    if (!CanEmitTypedInvoker(emitter, m) && SharedOwnerMethod(cls, m) is { } owned
+                        && CanEmitTypedInvoker(emitter, owned))
+                        bodyOf = owned;
+                    if (CanEmitTypedInvoker(emitter, bodyOf))
                     {
-                        string sym = emitter.RequireDefinedBodySymbol(m, "radical method table");
+                        string sym = emitter.RequireDefinedBodySymbol(bodyOf, "radical method table");
                         string invName = $"_rad_inv_{invId++}";
-                        EmitTypedInvoker(sb, invName, sym, m);
+                        EmitTypedInvoker(sb, invName, sym, bodyOf);
                         fnPtrExpr = $"reinterpret_cast<void*>(&{sym})";
                         invPtrExpr = $"reinterpret_cast<void*>(&{invName})";
                     }
