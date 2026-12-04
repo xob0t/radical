@@ -8,6 +8,18 @@ namespace il2cpp {
 RADICAL_IL2CPP_FUNCTIONS(RADICAL_DEFINE_FN)
 #undef RADICAL_DEFINE_FN
 
+namespace {
+
+// The runtime's own diagnostic lines (dn2cpp: the GC's roots, failed array type checks).
+void runtime_diag(int32_t level, const char* line) {
+    if (level > 0)
+        RWARN("il2cpp", "%s", line ? line : "");
+    else
+        RLOG("il2cpp", "%s", line ? line : "");
+}
+
+}  // namespace
+
 bool load(void* (*resolve)(const char* name, void* ctx), void* ctx) {
     bool ok = true;
 #define RADICAL_LOAD_FN(ret, name, params, required)                         \
@@ -22,6 +34,7 @@ bool load(void* (*resolve)(const char* name, void* ctx), void* ctx) {
     }
     RADICAL_IL2CPP_FUNCTIONS(RADICAL_LOAD_FN)
 #undef RADICAL_LOAD_FN
+    if (radical_set_diag_sink) radical_set_diag_sink(runtime_diag);
     return ok;
 }
 
