@@ -596,7 +596,8 @@ class VitaPackage(Chain):
                 encoding="utf-8",
             )
             rc = subprocess.run(
-                ["cmake", "-S", str(fake_src), "-B", str(bdir), "-G", "Ninja", "-DRADICAL_AOT_BACKEND=dn2cpp"],
+                ["cmake", "-S", str(fake_src), "-B", str(bdir), "-G", "Ninja", "-DRADICAL_AOT_BACKEND=dn2cpp",
+                 "-DRADICAL_VITA_PACK_RELOCS=OFF"],  # the stub vita_create_self, not the packed chain
                 capture_output=True, text=True, timeout=60,
             )
             if rc.returncode != 0 or not build_sfo:
@@ -1165,6 +1166,9 @@ class VitaBuild(unittest.TestCase):
         self.assertTrue(any(n.startswith("runtime/") for n in names))
         self.assertTrue(any(n.startswith("hosts/vita/") for n in names))
         self.assertTrue(any(n.startswith("il2cpp-vita/") for n in names))
+        # The one file of tools/ the build runs: the relocation packer (hosts/vita/relpack.cmake).
+        self.assertIn("tools/vita/relpack/relpack.py", names)
+        names = [n for n in names if n != "tools/vita/relpack/relpack.py"]
         for forbidden in ("docs/", "tools/", "tests/", "hosts/pc/"):
             self.assertFalse(any(n.startswith(forbidden) for n in names), forbidden)
 
