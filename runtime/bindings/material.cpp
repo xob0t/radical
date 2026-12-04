@@ -1,4 +1,5 @@
 // Icalls of Material and MaterialPropertyBlock.
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
@@ -6,6 +7,7 @@
 #include "core/log.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -187,6 +189,148 @@ RADICAL_ICALL("UnityEngine.Material::SetShaderKeywords_Injected(System.IntPtr,Sy
         if (slots[i]) m->keywords.push_back(managed::to_utf8(slots[i]));
 }
 
+RADICAL_ICALL("UnityEngine.Material::EnableKeyword_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              material_enable_keyword, (intptr_t self, ManagedSpanWrapper* kw)) {
+    auto* m = object_cast<Material>(self);
+    if (!m) return;
+    std::string k = managed::to_utf8(kw);
+    if (k.empty()) return;
+    if (std::find(m->keywords.begin(), m->keywords.end(), k) == m->keywords.end()) m->keywords.push_back(std::move(k));
+}
+
+RADICAL_ICALL("UnityEngine.Material::DisableKeyword_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              material_disable_keyword, (intptr_t self, ManagedSpanWrapper* kw)) {
+    auto* m = object_cast<Material>(self);
+    if (!m) return;
+    std::string k = managed::to_utf8(kw);
+    m->keywords.erase(std::remove(m->keywords.begin(), m->keywords.end(), k), m->keywords.end());
+}
+
+RADICAL_ICALL("UnityEngine.Material::IsKeywordEnabled_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", bool,
+              material_is_keyword_enabled, (intptr_t self, ManagedSpanWrapper* kw)) {
+    auto* m = object_cast<Material>(self);
+    if (!m) return false;
+    std::string k = managed::to_utf8(kw);
+    return std::find(m->keywords.begin(), m->keywords.end(), k) != m->keywords.end();
+}
+
+RADICAL_ICALL("UnityEngine.Material::SetIntImpl_Injected(System.IntPtr,System.Int32,System.Int32)", void, material_set_int,
+              (intptr_t self, int32_t name, int32_t v)) {
+    if (auto* m = object_cast<Material>(self)) m->props.set_float(name, float(v));
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetIntImpl_Injected(System.IntPtr,System.Int32)", int32_t, material_get_int,
+              (intptr_t self, int32_t name)) {
+    auto* m = object_cast<Material>(self);
+    const PropValue* v = m ? m->props.find(name) : nullptr;
+    return v ? int32_t(v->v[0]) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)", void,
+              material_get_color, (intptr_t self, int32_t name, Color* ret)) {
+    if (!ret) return;
+    auto* m = object_cast<Material>(self);
+    const PropValue* v = m ? m->props.find(name) : nullptr;
+    if (v) std::memcpy(&ret->r, v->v, 16);
+    else *ret = {0, 0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.Material::SetMatrixImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Matrix4x4&)", void,
+              material_set_matrix, (intptr_t self, int32_t name, const Matrix4* mat)) {
+    if (auto* m = object_cast<Material>(self); m && mat) m->props.set_matrix(name, mat->m);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetMatrixImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Matrix4x4&)", void,
+              material_get_matrix, (intptr_t self, int32_t name, Matrix4* ret)) {
+    if (!ret) return;
+    auto* m = object_cast<Material>(self);
+    const PropValue* v = m ? m->props.find(name) : nullptr;
+    if (v) std::memcpy(ret->m, v->v, 64);
+    else *ret = Matrix4::identity();
+}
+
+RADICAL_ICALL("UnityEngine.Material::HasIntImpl_Injected(System.IntPtr,System.Int32)", bool, material_has_int,
+              (intptr_t self, int32_t name)) {
+    auto* m = object_cast<Material>(self);
+    const ShaderProperty* p = m && m->shader && m->shader->data ? m->shader->data->property(name) : nullptr;
+    return p && (p->type == 2 || p->type == 3 || p->type == 5);
+}
+
+RADICAL_ICALL("UnityEngine.Material::HasTextureImpl_Injected(System.IntPtr,System.Int32)", bool, material_has_texture,
+              (intptr_t self, int32_t name)) {
+    auto* m = object_cast<Material>(self);
+    const ShaderProperty* p = m && m->shader && m->shader->data ? m->shader->data->property(name) : nullptr;
+    return p && p->type == 4;
+}
+
+RADICAL_ICALL("UnityEngine.Material::HasVectorImpl_Injected(System.IntPtr,System.Int32)", bool, material_has_vector,
+              (intptr_t self, int32_t name)) {
+    auto* m = object_cast<Material>(self);
+    const ShaderProperty* p = m && m->shader && m->shader->data ? m->shader->data->property(name) : nullptr;
+    return p && (p->type == 0 || p->type == 1);
+}
+
+RADICAL_ICALL("UnityEngine.Material::HasMatrixImpl_Injected(System.IntPtr,System.Int32)", bool, material_has_matrix,
+              (intptr_t self, int32_t name)) {
+    auto* m = object_cast<Material>(self);
+    const PropValue* v = m ? m->props.find(name) : nullptr;
+    return v && v->type == PropValue::Type::Matrix;
+}
+
+RADICAL_ICALL("UnityEngine.Material::get_renderQueue_Injected(System.IntPtr)", int32_t, material_get_render_queue,
+              (intptr_t self)) {
+    auto* m = object_cast<Material>(self);
+    return m ? m->queue() : 2000;
+}
+
+RADICAL_ICALL("UnityEngine.Material::set_renderQueue_Injected(System.IntPtr,System.Int32)", void, material_set_render_queue,
+              (intptr_t self, int32_t q)) {
+    if (auto* m = object_cast<Material>(self)) m->render_queue = q;
+}
+
+RADICAL_ICALL("UnityEngine.Material::get_rawRenderQueue_Injected(System.IntPtr)", int32_t, material_get_raw_render_queue,
+              (intptr_t self)) {
+    auto* m = object_cast<Material>(self);
+    return m ? m->render_queue : -1;
+}
+
+RADICAL_ICALL("UnityEngine.Material::get_passCount_Injected(System.IntPtr)", int32_t, material_get_pass_count, (intptr_t self)) {
+    auto* m = object_cast<Material>(self);
+    const SubShader* sub = (m && m->shader && m->shader->data) ? m->shader->data->active() : nullptr;
+    return sub ? int32_t(sub->passes.size()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetTextureScaleAndOffsetImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Vector4&)",
+              void, material_get_tex_st, (intptr_t self, int32_t name, Vector4* ret)) {
+    if (!ret) return;
+    auto* m = object_cast<Material>(self);
+    const PropValue* v = m ? m->props.find(name) : nullptr;
+    if (v) std::memcpy(&ret->x, v->st, 16);
+    else *ret = {1, 1, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.Material::SetTextureOffsetImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Vector2&)", void,
+              material_set_tex_offset, (intptr_t self, int32_t name, const Vector2* off)) {
+    if (auto* m = object_cast<Material>(self); m && off) {
+        PropValue* v = m->props.find(name);
+        float st[4] = {v ? v->st[0] : 1.0f, v ? v->st[1] : 1.0f, off->x, off->y};
+        m->props.set_texture_st(name, st);
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Material::SetTextureScaleImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Vector2&)", void,
+              material_set_tex_scale, (intptr_t self, int32_t name, const Vector2* sc)) {
+    if (auto* m = object_cast<Material>(self); m && sc) {
+        PropValue* v = m->props.find(name);
+        float st[4] = {sc->x, sc->y, v ? v->st[2] : 0.0f, v ? v->st[3] : 0.0f};
+        m->props.set_texture_st(name, st);
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetDefaultMaterial_Injected()", intptr_t, material_get_default, ()) {
+    return managed::return_object(default_sprite_material());
+}
+
 // --- MaterialPropertyBlock ------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::CreateImpl()", intptr_t, mpb_create, ()) {
@@ -229,6 +373,113 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetVectorArrayImpl_Injected(Sy
     if (!b || !values || !values->begin) return;
     int32_t n = std::min(count, values->length);
     b->props.set_array(name, static_cast<const float*>(values->begin), size_t(n < 0 ? 0 : n) * 4);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetIntImpl_Injected(System.IntPtr,System.Int32,System.Int32)", void,
+              mpb_set_int, (intptr_t p, int32_t name, int32_t v)) {
+    if (MaterialPropertyBlock* b = block(p)) b->props.set_float(name, float(v));
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetFloatImpl_Injected(System.IntPtr,System.Int32,System.Single)", void,
+              mpb_set_float, (intptr_t p, int32_t name, float v)) {
+    if (MaterialPropertyBlock* b = block(p)) b->props.set_float(name, v);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetMatrixImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Matrix4x4&)",
+              void, mpb_set_matrix, (intptr_t p, int32_t name, const Matrix4* m)) {
+    if (MaterialPropertyBlock* b = block(p); b && m) b->props.set_matrix(name, m->m);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetIntImpl_Injected(System.IntPtr,System.Int32)", int32_t, mpb_get_int,
+              (intptr_t p, int32_t name)) {
+    MaterialPropertyBlock* b = block(p);
+    const PropValue* v = b ? b->props.find(name) : nullptr;
+    return v ? int32_t(v->v[0]) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetFloatImpl_Injected(System.IntPtr,System.Int32)", float, mpb_get_float,
+              (intptr_t p, int32_t name)) {
+    MaterialPropertyBlock* b = block(p);
+    const PropValue* v = b ? b->props.find(name) : nullptr;
+    return v ? v->v[0] : 0.0f;
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetVectorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Vector4&)",
+              void, mpb_get_vector, (intptr_t p, int32_t name, Vector4* ret)) {
+    if (!ret) return;
+    MaterialPropertyBlock* b = block(p);
+    const PropValue* v = b ? b->props.find(name) : nullptr;
+    if (v) std::memcpy(&ret->x, v->v, 16);
+    else *ret = {0, 0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)", void,
+              mpb_get_color, (intptr_t p, int32_t name, Color* ret)) {
+    if (!ret) return;
+    MaterialPropertyBlock* b = block(p);
+    const PropValue* v = b ? b->props.find(name) : nullptr;
+    if (v) std::memcpy(&ret->r, v->v, 16);
+    else *ret = {0, 0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetMatrixImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Matrix4x4&)",
+              void, mpb_get_matrix, (intptr_t p, int32_t name, Matrix4* ret)) {
+    if (!ret) return;
+    MaterialPropertyBlock* b = block(p);
+    const PropValue* v = b ? b->props.find(name) : nullptr;
+    if (v) std::memcpy(ret->m, v->v, 64);
+    else *ret = Matrix4::identity();
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetTextureImpl_Injected(System.IntPtr,System.Int32)", intptr_t,
+              mpb_get_texture, (intptr_t p, int32_t name)) {
+    MaterialPropertyBlock* b = block(p);
+    const PropValue* v = b ? b->props.find(name) : nullptr;
+    return managed::return_object(v && v->type == PropValue::Type::Texture ? v->texture : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasPropertyImpl_Injected(System.IntPtr,System.Int32)", bool,
+              mpb_has_property, (intptr_t p, int32_t name)) {
+    MaterialPropertyBlock* b = block(p);
+    return b && b->props.find(name) != nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasFloatImpl_Injected(System.IntPtr,System.Int32)", bool, mpb_has_float,
+              (intptr_t p, int32_t name)) {
+    MaterialPropertyBlock* b = block(p);
+    const PropValue* v = b ? b->props.find(name) : nullptr;
+    return v && (v->type == PropValue::Type::Float || v->type == PropValue::Type::Int);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasIntImpl_Injected(System.IntPtr,System.Int32)", bool, mpb_has_int,
+              (intptr_t p, int32_t name)) {
+    return mpb_has_float(p, name);
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasTextureImpl_Injected(System.IntPtr,System.Int32)", bool, mpb_has_texture,
+              (intptr_t p, int32_t name)) {
+    MaterialPropertyBlock* b = block(p);
+    const PropValue* v = b ? b->props.find(name) : nullptr;
+    return v && v->type == PropValue::Type::Texture;
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasVectorImpl_Injected(System.IntPtr,System.Int32)", bool, mpb_has_vector,
+              (intptr_t p, int32_t name)) {
+    MaterialPropertyBlock* b = block(p);
+    const PropValue* v = b ? b->props.find(name) : nullptr;
+    return v && v->type == PropValue::Type::Vector;
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasMatrixImpl_Injected(System.IntPtr,System.Int32)", bool, mpb_has_matrix,
+              (intptr_t p, int32_t name)) {
+    MaterialPropertyBlock* b = block(p);
+    const PropValue* v = b ? b->props.find(name) : nullptr;
+    return v && v->type == PropValue::Type::Matrix;
+}
+
+RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::get_isEmpty_Injected(System.IntPtr)", bool, mpb_is_empty, (intptr_t p)) {
+    MaterialPropertyBlock* b = block(p);
+    return !b || b->props.empty();
 }
 
 namespace radical::render {

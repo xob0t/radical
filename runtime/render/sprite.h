@@ -1,0 +1,170 @@
+// Sprite, Renderer, SpriteRenderer, MeshFilter, MeshRenderer, SpriteMask: native objects,
+// serialized loaders, scene-component camera rendering, and SortingLayer helpers.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "core/object.h"
+#include "render/objects.h"
+
+namespace radical::render {
+
+class Sprite final : public Object {
+public:
+    Sprite() : Object(ClassID::Sprite, DeferRegister{}) { register_object(); }
+    ~Sprite() override;
+    void on_retire() override;
+
+    struct SecondaryTexture {
+        std::string name;
+        Texture2D* texture = nullptr;
+    };
+
+    Texture2D* texture = nullptr;
+    Texture2D* alpha_texture = nullptr;
+    std::vector<SecondaryTexture> secondary_textures;
+
+    Rect rect{0, 0, 0, 0};            // pixels in texture space
+    Vector2 offset{0, 0};             // pixels
+    Vector4 border{0, 0, 0, 0};       // left, bottom, right, top in pixels
+    float pixels_per_unit = 100.0f;
+    Vector2 pivot_norm{0.5f, 0.5f};   // normalized [0, 1] as serialized
+    uint32_t extrude = 0;
+    bool is_polygon = false;
+
+    Rect texture_rect{0, 0, 0, 0};
+    Vector2 texture_rect_offset{0, 0};
+    Vector4 uv_transform{0, 0, 0, 0};
+    uint32_t settings_raw = 0;
+    float downscale_multiplier = 1.0f;
+
+    // Tight sprite mesh (local units relative to pivot) decoded from m_RD.
+    std::vector<Vector3> positions;
+    std::vector<Vector2> uvs;
+    std::vector<uint16_t> indices;
+    Vector3 bounds_center{0, 0, 0};
+    Vector3 bounds_extents{0, 0, 0};
+
+    Vector2 pivot_pixels() const { return {pivot_norm.x * rect.width, pivot_norm.y * rect.height}; }
+    bool is_packed() const { return (settings_raw & 1u) != 0; }
+    int32_t packing_mode() const { return int32_t((settings_raw >> 1) & 1u); }
+    int32_t packing_rotation() const { return int32_t((settings_raw >> 2) & 15u); }
+
+    Vector4 outer_uvs() const;
+    Vector4 inner_uvs() const;
+    Vector4 padding() const;
+    void build_fallback_quad();
+    void recompute_bounds();
+};
+
+class Renderer : public Component {
+public:
+    ~Renderer() override;
+    void on_retire() override;
+
+    bool enabled = true;
+    std::vector<Material*> shared_materials;
+    std::vector<Material*> instanced_materials;
+
+    bool has_property_block = false;
+    PropertySheet property_block;
+
+    int32_t sorting_layer_id = 0;
+    int32_t sorting_order = 0;
+    int32_t renderer_priority = 0;
+    uint32_t rendering_layer_mask = 1;
+    int32_t mask_interaction = 0;  // 0 None, 1 VisibleInsideMask, 2 VisibleOutsideMask
+    bool force_rendering_off = false;
+    int32_t shadow_casting_mode = 1;
+    bool receive_shadows = true;
+
+    bool has_custom_bounds = false;
+    Vector3 custom_bounds_center{0, 0, 0};
+    Vector3 custom_bounds_extents{0, 0, 0};
+
+    Material* active_material(size_t index = 0) const;
+    Material* shared_material(size_t index = 0) const;
+    Material* get_or_clone_material(size_t index = 0);
+    void set_shared_material(size_t index, Material* m);
+    void set_material(size_t index, Material* m);
+    void set_shared_materials(const std::vector<Material*>& mats);
+
+    virtual void compute_local_bounds(Vector3& center, Vector3& extents) const;
+    void compute_world_bounds(Vector3& center, Vector3& extents) const;
+
+protected:
+    Renderer(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
+};
+
+class SpriteRenderer final : public Renderer {
+public:
+    SpriteRenderer() : Renderer(ClassID::SpriteRenderer, DeferRegister{}) { register_object(); }
+    ~SpriteRenderer() override { begin_destroy(); }
+
+    Sprite* sprite = nullptr;
+    Color color{1, 1, 1, 1};
+    bool flip_x = false;
+    bool flip_y = false;
+    int32_t draw_mode = 0;  // 0 Simple, 1 Sliced, 2 Tiled
+    Vector2 size{1, 1};
+    float adaptive_mode_threshold = 0.5f;
+    int32_t tile_mode = 0;          // 0 Continuous, 1 Adaptive
+    int32_t sprite_sort_point = 0;  // 0 Center, 1 Pivot
+
+    void compute_local_bounds(Vector3& center, Vector3& extents) const override;
+};
+
+class MeshFilter final : public Component {
+public:
+    MeshFilter() : Component(ClassID::MeshFilter, DeferRegister{}) { register_object(); }
+    ~MeshFilter() override;
+    void on_retire() override;
+
+    Mesh* shared_mesh = nullptr;
+    Mesh* instanced_mesh = nullptr;
+
+    Mesh* active_mesh() const;
+};
+
+class MeshRenderer final : public Renderer {
+public:
+    MeshRenderer() : Renderer(ClassID::MeshRenderer, DeferRegister{}) { register_object(); }
+    ~MeshRenderer() override { begin_destroy(); }
+
+    void compute_local_bounds(Vector3& center, Vector3& extents) const override;
+};
+
+class SpriteMask final : public Renderer {
+public:
+    SpriteMask() : Renderer(ClassID::SpriteMask, DeferRegister{}) { register_object(); }
+    ~SpriteMask() override { begin_destroy(); }
+
+    Sprite* sprite = nullptr;
+    float alpha_cutoff = 0.2f;
+    int32_t front_sorting_layer_id = 0;
+    int32_t front_sorting_order = 0;
+    int32_t back_sorting_layer_id = 0;
+    int32_t back_sorting_order = 0;
+    bool is_custom_range_active = false;
+    int32_t sprite_sort_point = 0;
+    int32_t mask_source = 0;
+
+    void compute_local_bounds(Vector3& center, Vector3& extents) const override;
+};
+
+// Default sprite material (Sprites/Default).
+Material* default_sprite_material();
+
+// Renders all active SpriteRenderers, MeshRenderers, and ScreenSpaceCamera/WorldSpace Canvases
+// visible to `cam` in Unity sorting order (sorting layer -> sorting order -> render queue -> depth).
+void render_camera_scene_components(Camera* cam);
+
+// Reference cleanup hooks called when a Texture, Material, Mesh, or Sprite is retired.
+void forget_texture_in_sprites(const Texture* t);
+void forget_material_in_sprites(const Material* m);
+void forget_mesh_in_sprites(const Mesh* m);
+void forget_sprite_in_renderers(const Sprite* s);
+
+}  // namespace radical::render

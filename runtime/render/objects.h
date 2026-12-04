@@ -251,6 +251,7 @@ class Material final : public Object {
 public:
     Material() : Object(ClassID::Material, DeferRegister{}) { register_object(); }
     ~Material() override;
+    void on_retire() override;
     Shader* shader = nullptr;
     PropertySheet props;
     std::vector<std::string> keywords;
@@ -282,7 +283,24 @@ struct RenderClasses {
     Il2CppClass* mesh = nullptr;
     Il2CppClass* shader = nullptr;
     Il2CppClass* material = nullptr;
+    Il2CppClass* sprite = nullptr;
+    Il2CppClass* sprite_renderer = nullptr;
+    Il2CppClass* mesh_renderer = nullptr;
+    Il2CppClass* mesh_filter = nullptr;
+    Il2CppClass* canvas = nullptr;
+    Il2CppClass* canvas_renderer = nullptr;
+    Il2CppClass* canvas_group = nullptr;
+    Il2CppClass* sprite_mask = nullptr;
 };
 const RenderClasses& render_classes();
+
+// Built-in default Texture2D assets (UnityEngine.Texture2D.whiteTexture / blackTexture).
+Texture2D* white_texture();
+Texture2D* black_texture();
+
+// Clears references to a destroyed Material/Mesh/Camera across UI and sprite renderers.
+void forget_material(Material* m);
+void forget_mesh(Mesh* m);
+void forget_camera_in_render(Camera* c);
 
 }  // namespace radical::render

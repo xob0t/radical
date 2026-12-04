@@ -1,5 +1,6 @@
 #include "render/properties.h"
 
+#include <algorithm>
 #include <cstring>
 #include <unordered_map>
 
@@ -118,6 +119,31 @@ void PropertySheet::forget_texture(const Texture* t) {
 PropertySheet& global_properties() {
     static PropertySheet g;
     return g;
+}
+
+namespace {
+std::vector<std::string>& mutable_global_keywords() {
+    static std::vector<std::string> kws;
+    return kws;
+}
+}  // namespace
+
+const std::vector<std::string>& global_keywords() { return mutable_global_keywords(); }
+
+void enable_global_keyword(const std::string& kw) {
+    if (kw.empty()) return;
+    auto& kws = mutable_global_keywords();
+    if (std::find(kws.begin(), kws.end(), kw) == kws.end()) kws.push_back(kw);
+}
+
+void disable_global_keyword(const std::string& kw) {
+    auto& kws = mutable_global_keywords();
+    kws.erase(std::remove(kws.begin(), kws.end(), kw), kws.end());
+}
+
+bool is_global_keyword_enabled(const std::string& kw) {
+    const auto& kws = mutable_global_keywords();
+    return std::find(kws.begin(), kws.end(), kw) != kws.end();
 }
 
 }  // namespace radical::render
