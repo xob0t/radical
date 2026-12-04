@@ -2,8 +2,9 @@
 (tools/vita-console/agent, title RDCT00001): what a port's staging and run tools need on a console.
 
 Which console, and its lock (AGENTS.md, "Shared hardware"). The host is always given; there is no default. Radical's
-tools drive only the consoles in DEVICES, each bound to its own lock file: 192.168.1.139 with ~/.t3/vita-device.lock.
-192.168.1.151 belongs to another session and is refused outright, and so is any other address. Before every
+tools drive only the consoles in DEVICES, each bound to its own lock file: 192.168.1.139 with vita-port-kit's shared
+vita-device.lock, and 192.168.1.151 (the Mother Russia Bleeds port's console, for when .139 is busy) with that port's
+~/.t3/vita-device-151.lock. Any other address is refused. Before every
 connection a Console checks the lock receipt that Radical's `tools/vita-console/lock.py run vita-device` (LOCK_TOOL)
 gives the command it runs: RADICAL_LOCKS names vita-device, VITA_DEVICE_LOCK (or lock.py's default,
 ~/.t3/vita-device.lock) is this host's lock file, that file's `pid` line is RADICAL_DEVICE_LOCK_PID, and that lock.py
@@ -79,8 +80,8 @@ LOCK_TOOL = HERE / "lock.py"      # Radical's lock (tools/vita-console/lock.py)
 RECEIPT_PREFIXES = ("RADICAL", "RUB")
 
 # The consoles Radical's tools may drive, and each one's lock file in vita-port-kit's home (AGENTS.md, "Shared hardware").
-DEVICES = {"192.168.1.139": "vita-device.lock"}
-REFUSED = {"192.168.1.151": "it is the Mother Russia Bleeds session's console (AGENTS.md, \"Shared hardware\")"}
+# host -> (lock folder, lock file). .151's lock is the one the Mother Russia Bleeds port takes for it (its docs/build.md).
+DEVICES = {"192.168.1.139": ("kit", "vita-device.lock"), "192.168.1.151": ("t3", "vita-device-151.lock")}
 DEFAULT_LOCK_FILE = "vita-device.lock"  # what lock.py takes when VITA_DEVICE_LOCK isn't set
 
 OWNER_FILE = ".radical-stager"     # in a version a stager wrote: {"owner", "digest"}
@@ -104,16 +105,20 @@ def lock_home():
     return (Path(local) if local else Path.home() / "AppData" / "Local") / "vita-port-kit"
 
 
+def t3_home():
+    """~/.t3, where the Mother Russia Bleeds port keeps .151's lock."""
+    return Path.home() / ".t3"
+
+
 def lock_file(host):
     """The lock file of a console Radical's tools may drive, or Failed."""
     if not host:
         raise Failed("no console host given (there is no default)")
-    if host in REFUSED:
-        raise Failed(f"refusing console {host}: {REFUSED[host]}")
     if host not in DEVICES:
         raise Failed(f"refusing console {host!r}: Radical's tools drive only {', '.join(sorted(DEVICES))} "
                      "(AGENTS.md, \"Shared hardware\")")
-    return lock_home() / DEVICES[host]
+    home, name = DEVICES[host]
+    return (lock_home() if home == "kit" else t3_home()) / name
 
 
 def wrapper_env(host, env=None):

@@ -43,7 +43,7 @@ The user works on this PC while agents run.
 
 Other sessions also use the PS Vitas and the Vita3K host `green`. Release every lock when you're done.
 - Radical uses the console at 192.168.1.139. Take its lock through Radical's own `python -I tools/vita-console/lock.py` ([docs/vita-console.md](docs/vita-console.md)). The lock file is vita-port-kit's shared `%LOCALAPPDATA%\vita-port-kit\vita-device.lock`, the one the other ports take: `VITA_DEVICE_LOCK` overrides the file and `VITA_PORT_KIT_HOME` the kit folder.
-- The console at 192.168.1.151 belongs to the Mother Russia Bleeds session. Don't touch it: an agent that drove it by mistake quit that session's game and hung the console.
+- The console at 192.168.1.151 is the Mother Russia Bleeds port's. Use it only when .139's lock is held by someone else, and only under .151's own lock, `%USERPROFILE%\.t3\vita-device-151.lock` (the one that port takes): start `lock.py` with `VITA_DEVICE_LOCK` set to that file, which `device.wrapper_env("192.168.1.151")` does. Never drive .151 while holding only .139's lock: an agent that did that once quit that session's game and hung the console. Check free space on its `ux0:` before staging, since its card holds that port's data too.
 - Give every console helper an explicit host. Don't give it a default IP.
 - For `green`, see the `vita3k-debug` skill.
 

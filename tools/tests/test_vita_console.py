@@ -2,8 +2,8 @@
 
     python -I -m unittest discover -s tools/tests
 
-- The host is bound to its lock: only 192.168.1.139 is driven, 192.168.1.151 and any other address are refused before
-  a connection, and the lock receipt (RADICAL_LOCKS, VITA_DEVICE_LOCK, RADICAL_DEVICE_LOCK_PID, the lock file's pid line, a
+- The host is bound to its lock: 192.168.1.139 (vita-port-kit's vita-device.lock) and 192.168.1.151 (~/.t3's
+  vita-device-151.lock) are driven, any other address is refused before a connection, and the lock receipt (RADICAL_LOCKS, VITA_DEVICE_LOCK, RADICAL_DEVICE_LOCK_PID, the lock file's pid line, a
   live lock.py) must be this host's own. A vita-port-kit port's receipt (RUB_*) passes the same checks.
 - Publishing by two renames is journalled: a rename whose reply is lost, or a publish cut off between the renames, is
   finished or undone from what is on the console, by the publish itself or by the next reconcile.
@@ -150,15 +150,20 @@ class HostAndLock(unittest.TestCase):
         p = mock.patch.object(device, "lock_home", lambda: self.home)
         p.start()
         self.addCleanup(p.stop)
+        self.t3 = Path(tempfile.mkdtemp(prefix="radical-t3-"))
+        p = mock.patch.object(device, "t3_home", lambda: self.t3)
+        p.start()
+        self.addCleanup(p.stop)
         self.lock = self.home / "vita-device.lock"
         self.lock.write_text("radical: test 12:00\npid 4242 777\n", encoding="utf-8")
         self.env = {"RADICAL_LOCKS": "vita-device", "RADICAL_DEVICE_LOCK_PID": "4242 777",
                     "VITA_DEVICE_LOCK": str(self.lock)}
         self.alive = lambda pid: 777 if pid == 4242 else None
 
-    def test_only_139(self):
+    def test_known_consoles(self):
         self.assertEqual(device.lock_file(HOST), self.lock)
-        for host, why in (("192.168.1.151", "Mother Russia Bleeds"), ("192.168.1.13", "drive only"),
+        self.assertEqual(device.lock_file("192.168.1.151"), self.t3 / "vita-device-151.lock")
+        for host, why in (("192.168.1.13", "drive only"), ("192.168.1.15", "drive only"),
                           ("192.168.1.1390", "drive only"), ("", "no console host"), (None, "no console host")):
             with self.assertRaises(device.Failed) as e:
                 device.lock_file(host)
@@ -167,8 +172,19 @@ class HostAndLock(unittest.TestCase):
     def test_wrapper_env_names_the_hosts_lock(self):
         env = device.wrapper_env(HOST, {"VITA_DEVICE_LOCK": str(self.home / "vita-device-151.lock"), "X": "1"})
         self.assertEqual((env["VITA_DEVICE_LOCK"], env["X"]), (str(self.lock), "1"))
-        with self.assertRaises(device.Failed):
-            device.wrapper_env("192.168.1.151")
+        env = device.wrapper_env("192.168.1.151", {"VITA_DEVICE_LOCK": str(self.lock)})
+        self.assertEqual(env["VITA_DEVICE_LOCK"], str(self.t3 / "vita-device-151.lock"))
+
+    def test_151_needs_its_own_lock(self):
+        lock151 = self.t3 / "vita-device-151.lock"
+        lock151.write_text("radical: test 12:00\npid 4242 777\n", encoding="utf-8")
+        env = dict(self.env, VITA_DEVICE_LOCK=str(lock151))
+        self.assertEqual(device.require_lock("192.168.1.151", env, self.alive), lock151)
+        with self.assertRaises(device.Failed):  # holding .139's lock doesn't cover .151
+            device.require_lock("192.168.1.151", self.env, self.alive)
+        no_file = {k: v for k, v in self.env.items() if k != "VITA_DEVICE_LOCK"}
+        with self.assertRaises(device.Failed):  # lock.py's default file is .139's
+            device.require_lock("192.168.1.151", no_file, self.alive)
 
     def test_live_receipt_accepted(self):
         self.assertEqual(device.require_lock(HOST, self.env, self.alive), self.lock)
@@ -222,7 +238,7 @@ class HostAndLock(unittest.TestCase):
         def no(*a, **k):
             raise AssertionError("connected")
         with mock.patch.object(socket, "create_connection", no), mock.patch.object(ftplib.FTP, "connect", no):
-            for host in ("192.168.1.151", "10.0.0.5"):
+            for host in ("192.168.1.13", "10.0.0.5"):
                 with self.assertRaises(device.Failed):
                     device.Console(host, env=self.env, alive=self.alive)
             c = device.Console(HOST, env=self.env, alive=self.alive)
