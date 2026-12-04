@@ -1,15 +1,18 @@
-// TEST-ONLY harness: an allowlist of the game's own static methods at given frames; see test_calls.h.
+// TEST-ONLY harness: an opt-in allowlist of the game's own static methods at given frames; see test_calls.h.
 #include "player/test_calls.h"
 
 #ifdef _WIN32
 #include <windows.h>
 #endif
 
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <cwctype>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -23,18 +26,9 @@ namespace radical::player::test_calls {
 
 namespace {
 
-// The only methods the harness will call: what the coverage save needs. `args` lists the
-// parameter types in order: 'i' System.Int32, 'b' System.Boolean.
-struct Allowed {
-    const char* klass;  // Namespace.Class
-    const char* method;
-    const char* args;
-};
-constexpr Allowed kAllowed[] = {
-    {"com.bitmapbureau.terminator.savedata.SaveStats", "setHighestRankThisLevel", "iiib"},
-    {"com.bitmapbureau.terminator.savedata.SaveStats", "setCheatsUnlocked", "bb"},
-    {"com.bitmapbureau.terminator.savedata.SaveStats", "saveStats", ""},
-};
+// The only methods the harness will call: RADICAL_TEST_CALLS_ALLOW's entries (set_allowlist). Empty
+// until set, so a run that names no allowlist calls nothing.
+std::vector<Allowed> g_allowed;
 
 struct Arg {
     char kind = 'i';
@@ -233,14 +227,52 @@ std::string sandbox_problem(const std::string& work_dir, const std::string& sand
     return std::string();
 }
 
+std::string parse_allowlist(const std::string& text, std::vector<Allowed>& out) {
+    out.clear();
+    size_t i = 0;
+    while (i < text.size()) {
+        const char c = text[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == ';') {
+            i++;
+            continue;
+        }
+        if (c == '#') {  // a comment, to the end of the line
+            while (i < text.size() && text[i] != '\n') i++;
+            continue;
+        }
+        size_t end = i;  // the entry runs to the next separator
+        while (end < text.size() && !std::strchr(" \t\r\n,;#", text[end])) end++;
+        const std::string entry = text.substr(i, end - i);
+        i = end;
+        const std::string bad = "entry '" + entry + "': expected Namespace.Class.method(<kinds>)";
+        const size_t open = entry.find('(');
+        if (open == std::string::npos || entry.back() != ')' || entry.find(')') != entry.size() - 1) return bad;
+        const std::string name = entry.substr(0, open), kinds = entry.substr(open + 1, entry.size() - open - 2);
+        const size_t dot = name.rfind('.');
+        // A namespace, a class and a method: at least two dots, no empty part.
+        if (dot == std::string::npos || dot == 0 || dot + 1 == name.size() || name.find("..") != std::string::npos ||
+            name.front() == '.' || name.rfind('.', dot - 1) == std::string::npos)
+            return bad;
+        for (char ch : name)
+            if (!std::isalnum(uint8_t(ch)) && ch != '_' && ch != '.' && ch != '`') return bad;
+        for (char k : kinds)
+            if (k != 'i' && k != 'b') return "entry '" + entry + "': parameter kinds are 'i' (int32) or 'b' (bool)";
+        out.push_back({name.substr(0, dot), name.substr(dot + 1), kinds});
+    }
+    return std::string();
+}
+
+void set_allowlist(std::vector<Allowed> allowed) { g_allowed = std::move(allowed); }
+
 std::string allowlist_problem(const std::string& klass, const std::string& method, const std::string& arg_kinds) {
+    if (g_allowed.empty()) return klass + "." + method + " is not allowed: RADICAL_TEST_CALLS_ALLOW names no methods";
     bool name_known = false;
-    for (const Allowed& a : kAllowed) {
+    for (const Allowed& a : g_allowed) {
         if (klass != a.klass || method != a.method) continue;
         name_known = true;
         if (arg_kinds == a.args) return std::string();
     }
-    if (!name_known) return klass + "." + method + " is not on the harness's allowlist";
+    if (!name_known) return klass + "." + method + " is not on the harness's allowlist (RADICAL_TEST_CALLS_ALLOW)";
     return klass + "." + method + ": the arguments don't match its allowlisted signature";
 }
 
@@ -259,6 +291,32 @@ void init(const std::string& work_dir, const std::string& sandbox_dir) {
     }
     RLOG("test-calls", "sandbox check passed: persistentDataPath %s, PlayerPrefs %s and temporaryCachePath %s are inside %s",
          state.persistent_data_path.c_str(), state.prefs_path.c_str(), state.temporary_cache_path.c_str(), sandbox_dir.c_str());
+
+    // The allowlist: RADICAL_TEST_CALLS_ALLOW, inline or "@<file>". Unset or empty allows nothing.
+    std::string allow_text;
+    if (const char* allow = std::getenv("RADICAL_TEST_CALLS_ALLOW"); allow && *allow) {
+        if (allow[0] == '@') {
+            std::ifstream af(allow + 1, std::ios::binary);
+            if (!af) {
+                RERROR("test-calls", "RADICAL_TEST_CALLS_ALLOW: cannot open %s; not running", allow + 1);
+                g_failed = true;
+                return;
+            }
+            allow_text.assign(std::istreambuf_iterator<char>(af), std::istreambuf_iterator<char>());
+        } else {
+            allow_text = allow;
+        }
+    }
+    std::vector<Allowed> allowed;
+    if (std::string why = parse_allowlist(allow_text, allowed); !why.empty()) {
+        RERROR("test-calls", "RADICAL_TEST_CALLS_ALLOW: %s; not running", why.c_str());
+        g_failed = true;
+        return;
+    }
+    if (allowed.empty()) RWARN("test-calls", "RADICAL_TEST_CALLS_ALLOW is unset or empty: every call is refused");
+    for (const Allowed& a : allowed)
+        RWARN("test-calls", "TEST-ONLY allowlist: %s.%s(%s)", a.klass.c_str(), a.method.c_str(), a.args.c_str());
+    set_allowlist(std::move(allowed));
 
     std::ifstream in(path, std::ios::binary);
     if (!in) {
