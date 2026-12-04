@@ -80,6 +80,7 @@ include(runtime/input/input.cmake OPTIONAL)     # input, frame pacing, screen an
 include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outputs, audio icalls
 include(runtime/animation/animation.cmake OPTIONAL)  # the Animator: clips, state machines, events
 include(runtime/physics2d/physics2d.cmake OPTIONAL)  # Physics2D over Box2D, its icalls
+include(runtime/particles/particles.cmake OPTIONAL)  # ParticleSystem: simulation, drawing, icalls
 
 if(WIN32)
   # The PC host: runs the game's own GameAssembly.dll.
@@ -302,6 +303,11 @@ if(WIN32)
   target_compile_options(radical_physics2d_test PRIVATE -Wall -Wextra)
   target_link_options(radical_physics2d_test PRIVATE -static)
   add_test(NAME physics2d COMMAND radical_physics2d_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  add_executable(radical_particles_test tests/particles/particles_test.cpp)
+  target_link_libraries(radical_particles_test PRIVATE radical_runtime)
+  target_compile_options(radical_particles_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_particles_test PRIVATE -static)
+  add_test(NAME particles COMMAND radical_particles_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 elseif(VITA AND RADICAL_VITA_GAME)

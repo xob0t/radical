@@ -34,6 +34,7 @@ enum class Native {
     ScriptRunDelayedTasks,                 // Update: UnitySynchronizationContext tasks
     DirectorUpdate,                        // Update: PlayableDirectors
     DirectorUpdateAnimationBegin,          // PreLateUpdate: Animators
+    ParticleSystemBeginUpdateAll,          // PreLateUpdate: particle systems
     ScriptRunBehaviourLateUpdate,          // PreLateUpdate: LateUpdate messages
     FinishFrameRendering,                  // PostLateUpdate: cameras render
     TriggerEndOfFrameCallbacks,            // PostLateUpdate: WaitForEndOfFrame coroutines

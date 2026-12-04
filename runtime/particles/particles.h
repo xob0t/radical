@@ -1,0 +1,434 @@
+// ParticleSystem: Unity's Shuriken particle system, simulated on the CPU, drawn through the transient-draw path the
+// SpriteRenderer uses (render/renderer.h), one draw per system.
+//
+// The model follows Unity's:
+// - A ParticleSystem holds its modules (SystemConfig) and its playback state; a ParticleSystemRenderer on the same
+//   GameObject draws it. The config is shared, copy-on-write, between a prefab's instances: a script setter
+//   (MainModule.duration, ...) gives the system its own copy first.
+// - Systems update once per frame at PreLateUpdate.ParticleSystemBeginUpdateAll (after Animators, before LateUpdate),
+//   in steps no longer than TimeManager's maximum particle timestep. Inactive GameObjects don't update.
+// - Play On Awake plays a system when its GameObject becomes active (scene load, SetActive, Instantiate); deactivating
+//   it stops and clears it. Play, Stop, Pause, Clear, IsAlive and Simulate act on the system and, with children, on
+//   every ParticleSystem below it, as Unity's do.
+// - Every random value comes from the system's xorshift128 generator, seeded at Play from main.randomSeed or, with
+//   useAutoRandomSeed, from one process-wide generator with a fixed seed: runs that call Play in the same order (a
+//   fixed RADICAL_FIXED_DT run) emit the same particles. A particle's over-lifetime randoms (random between two curves)
+//   come from its own seed, so they stay fixed for its life.
+// - Particles live in a per-system pool that grows (doubling) up to main.maxParticles and is never shrunk: no heap
+//   allocation per particle. Dead particles are swap-removed, as Unity's are.
+//
+// What is simulated: the main module (duration, looping, prewarm, start delay, start lifetime/speed/size/rotation/
+// color in all MinMaxCurve and MinMaxGradient modes, flip rotation, gravity modifier, simulation space local/world/
+// custom, simulation speed, scaling mode, unscaled time, max particles, play on awake, stop action), emission (rate
+// over time and distance, bursts with cycles and probability), shape (sphere, hemisphere, cone, cone volume, box,
+// box shell and edge, circle, circle edge, single-sided edge, donut, rectangle; sprite shapes as their sprite's
+// rectangle; arc and radius modes; shape transform; random direction, spherical direction, random position, align to
+// direction), velocity over lifetime (linear, orbital, radial, speed modifier), limit velocity over lifetime, force
+// over lifetime, inherit velocity (initial), color over lifetime and by speed, size over lifetime and by speed,
+// rotation over lifetime and by speed, noise (a value-noise field, not Unity's exact one), texture sheet animation
+// (grid and sprites), sub-emitters (birth and death: a burst of the sub-system's emission at the particle).
+// Not simulated (ignored): collision, triggers, external forces, lights, trails, custom data, lifetime by emitter
+// speed, ring buffer mode, mesh shapes, mesh render mode, custom vertex streams. See docs/plan.md.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+#include "core/math.h"
+#include "core/object.h"
+#include "render/sprite.h"
+
+namespace radical::particles {
+
+// --- Curves and gradients ---------------------------------------------------------------------------------------
+
+// An AnimationCurve over normalized time, turned into cubic segments when loaded (Hermite keys; weighted tangents are
+// read as plain ones). Before the first key and after the last it holds the end values, as particle curves do.
+struct Curve {
+    struct Seg {
+        float t0 = 0, inv_dt = 0;
+        float c0 = 0, c1 = 0, c2 = 0, c3 = 0;  // value = c0 + u*(c1 + u*(c2 + u*c3)), u = (t - t0) * inv_dt
+    };
+    std::vector<NativeKeyframe> keys;  // as loaded or set (for AnimationCurve getters)
+    std::vector<Seg> segs;
+    float first_time = 0, last_time = 0, first_value = 0, last_value = 0;
+
+    void set_keys(std::vector<NativeKeyframe> k);
+    bool empty() const { return keys.empty(); }
+    float eval(float t) const;
+    float max_value() const;
+};
+
+// ParticleSystemCurveMode.
+enum CurveMode : uint8_t { kConstant = 0, kCurve = 1, kTwoCurves = 2, kTwoConstants = 3 };
+
+// ParticleSystem.MinMaxCurve: `scalar` is the constant (the larger one with two) and the curve multiplier.
+struct MinMaxCurve {
+    uint8_t mode = kConstant;
+    float scalar = 0, min_scalar = 0;
+    Curve max_curve, min_curve;
+
+    MinMaxCurve() = default;
+    explicit MinMaxCurve(float v) : scalar(v), min_scalar(v) {}
+    // t: normalized time; r: the particle's (or emission's) random in [0, 1).
+    float eval(float t, float r) const {
+        switch (mode) {
+            case kConstant: return scalar;
+            case kCurve: return max_curve.eval(t) * scalar;
+            case kTwoCurves: {
+                float a = min_curve.eval(t), b = max_curve.eval(t);
+                return (a + (b - a) * r) * scalar;
+            }
+            default: return min_scalar + (scalar - min_scalar) * r;
+        }
+    }
+    // Whether the value changes with time (a curve), so a per-step value has to be evaluated per particle.
+    bool varies() const { return mode == kCurve || mode == kTwoCurves; }
+    float max_value() const;
+};
+
+// Gradient: up to 8 colour and 8 alpha keys; mode 0 Blend, 1 Fixed, 2 PerceptualBlend (blended as Blend).
+struct Gradient {
+    Color colors[8] = {};
+    float color_times[8] = {};
+    float alphas[8] = {};
+    float alpha_times[8] = {};
+    uint8_t color_count = 2, alpha_count = 2;
+    uint8_t mode = 0;
+    Gradient();
+    Color eval(float t) const;
+};
+
+// ParticleSystemGradientMode.
+enum GradientMode : uint8_t { kColor = 0, kGradient = 1, kTwoColors = 2, kTwoGradients = 3, kRandomColor = 4 };
+
+struct MinMaxGradient {
+    uint8_t mode = kColor;
+    Color min_color{1, 1, 1, 1}, max_color{1, 1, 1, 1};
+    Gradient min_gradient, max_gradient;
+    Color eval(float t, float r) const;
+};
+
+// --- Modules ----------------------------------------------------------------------------------------------------
+
+struct Burst {
+    float time = 0;
+    MinMaxCurve count{30.0f};
+    int32_t cycles = 1;  // 0: forever
+    float interval = 0.01f;
+    float probability = 1;
+};
+
+// ParticleSystemShapeType.
+enum ShapeType : int32_t {
+    kSphere = 0, kSphereShell = 1, kHemisphere = 2, kHemisphereShell = 3, kCone = 4, kBox = 5, kMesh = 6,
+    kConeShell = 7, kConeVolume = 8, kConeVolumeShell = 9, kCircle = 10, kCircleEdge = 11, kSingleSidedEdge = 12,
+    kMeshRenderer = 13, kSkinnedMeshRenderer = 14, kBoxShell = 15, kBoxEdge = 16, kDonut = 17, kRectangle = 18,
+    kSprite = 19, kSpriteRenderer = 20,
+};
+
+// A shape's arc or radius distribution (ParticleSystemShapeMultiModeValue: 0 Random, 1 Loop, 2 PingPong,
+// 3 BurstSpread).
+struct MultiModeValue {
+    float value = 0;
+    int32_t mode = 0;
+    float spread = 0;
+    MinMaxCurve speed{1.0f};
+};
+
+struct MainModule {
+    float duration = 5;
+    bool looping = true, prewarm = false, play_on_awake = true, auto_random_seed = true, use_unscaled_time = false;
+    bool size3d = false, rotation3d = false;
+    MinMaxCurve start_delay{0.0f}, start_lifetime{5.0f}, start_speed{5.0f};
+    MinMaxCurve start_size{1.0f}, start_size_y{1.0f}, start_size_z{1.0f};
+    MinMaxCurve start_rotation_x{0.0f}, start_rotation_y{0.0f}, start_rotation{0.0f};  // radians
+    float flip_rotation = 0;
+    MinMaxGradient start_color;
+    MinMaxCurve gravity_modifier{0.0f};
+    int32_t max_particles = 1000;
+    int32_t simulation_space = 0;  // ParticleSystemSimulationSpace: 0 Local, 1 World, 2 Custom
+    int32_t custom_space_id = 0;   // its Transform, by instance id
+    int32_t scaling_mode = 1;      // ParticleSystemScalingMode: 0 Hierarchy, 1 Local, 2 Shape
+    float simulation_speed = 1;
+    int32_t stop_action = 0;       // ParticleSystemStopAction: 0 None, 1 Disable, 2 Destroy, 3 Callback
+    int32_t emitter_velocity_mode = 1;  // 0 Transform, 1 Rigidbody, 2 Custom (Rigidbody reads as Transform)
+    Vector3 custom_emitter_velocity{0, 0, 0};
+    int32_t culling_mode = 0;
+    uint32_t random_seed = 0;
+};
+
+struct EmissionModule {
+    bool enabled = true;
+    MinMaxCurve rate_over_time{10.0f}, rate_over_distance{0.0f};
+    std::vector<Burst> bursts;
+};
+
+struct ShapeModule {
+    bool enabled = true;
+    int32_t type = kCone;
+    float angle = 25, length = 5;
+    Vector3 box_thickness{0, 0, 0};
+    float radius_thickness = 1, donut_radius = 0.2f;
+    Vector3 position{0, 0, 0}, rotation{0, 0, 0}, scale{1, 1, 1};  // rotation in degrees
+    MultiModeValue radius, arc;
+    float random_direction = 0, spherical_direction = 0, random_position = 0;
+    bool align_to_direction = false;
+    int32_t sprite_id = 0, sprite_renderer_id = 0;  // Sprite / SpriteRenderer shapes, by instance id
+    int32_t texture_id = 0;
+};
+
+struct VelocityModule {
+    bool enabled = false, world_space = false;
+    MinMaxCurve x, y, z, orbital_x, orbital_y, orbital_z, offset_x, offset_y, offset_z, radial;
+    MinMaxCurve speed_modifier{1.0f};
+};
+
+struct LimitVelocityModule {
+    bool enabled = false, separate_axes = false, world_space = false;
+    MinMaxCurve x{1.0f}, y{1.0f}, z{1.0f}, magnitude{1.0f}, drag;
+    float dampen = 0;
+    bool multiply_drag_by_size = true, multiply_drag_by_velocity = true;
+};
+
+struct ForceModule {
+    bool enabled = false, world_space = false, randomize_per_frame = false;
+    MinMaxCurve x, y, z;
+};
+
+struct InheritVelocityModule {
+    bool enabled = false;
+    int32_t mode = 0;  // 0 Initial, 1 Current (read as Initial)
+    MinMaxCurve curve;
+};
+
+struct ColorModule {
+    bool enabled = false;
+    MinMaxGradient gradient;
+};
+
+struct ColorBySpeedModule {
+    bool enabled = false;
+    MinMaxGradient gradient;
+    Vector2 range{0, 1};
+};
+
+struct SizeModule {
+    bool enabled = false, separate_axes = false;
+    MinMaxCurve x{1.0f}, y{1.0f}, z{1.0f};
+};
+
+struct SizeBySpeedModule {
+    bool enabled = false, separate_axes = false;
+    MinMaxCurve x{1.0f}, y{1.0f}, z{1.0f};
+    Vector2 range{0, 1};
+};
+
+struct RotationModule {
+    bool enabled = false, separate_axes = false;
+    MinMaxCurve x, y, z;  // radians per second; z is the billboard's
+};
+
+struct RotationBySpeedModule {
+    bool enabled = false, separate_axes = false;
+    MinMaxCurve x, y, z;
+    Vector2 range{0, 1};
+};
+
+struct NoiseModule {
+    bool enabled = false, separate_axes = false, damping = true;
+    MinMaxCurve strength{1.0f}, strength_y{1.0f}, strength_z{1.0f};
+    float frequency = 0.5f;
+    int32_t octaves = 1;
+    float octave_multiplier = 0.5f, octave_scale = 2;
+    MinMaxCurve scroll_speed;
+    MinMaxCurve position_amount{1.0f}, rotation_amount, size_amount;
+};
+
+struct TextureSheetModule {
+    bool enabled = false;
+    int32_t mode = 0;       // ParticleSystemAnimationMode: 0 Grid, 1 Sprites
+    int32_t time_mode = 0;  // 0 Lifetime, 1 Speed, 2 FPS
+    float fps = 30;
+    MinMaxCurve frame_over_time, start_frame;
+    Vector2 speed_range{0, 1};
+    int32_t tiles_x = 1, tiles_y = 1;
+    int32_t animation_type = 0;  // 0 WholeSheet, 1 SingleRow
+    int32_t row_mode = 1;        // 0 Custom, 1 Random, 2 MeshIndex
+    int32_t row_index = 0;
+    float cycles = 1;
+    float flip_u = 0, flip_v = 0;
+    std::vector<int32_t> sprite_ids;  // Sprites mode, by instance id
+};
+
+struct SubEmitter {
+    int32_t system_id = 0;  // ParticleSystem by instance id
+    int32_t type = 0;       // ParticleSystemSubEmitterType: 0 Birth, 1 Collision, 2 Death, 3 Trigger, 4 Manual
+    int32_t properties = 0; // ParticleSystemSubEmitterProperties: 1 color, 2 size, 4 rotation, 8 lifetime, 16 duration
+    float probability = 1;
+};
+
+struct SubEmittersModule {
+    bool enabled = false;
+    std::vector<SubEmitter> emitters;
+};
+
+// Everything serialized on a ParticleSystem; shared between a prefab's instances until written.
+struct SystemConfig {
+    MainModule main;
+    EmissionModule emission;
+    ShapeModule shape;
+    VelocityModule velocity;
+    LimitVelocityModule limit_velocity;
+    ForceModule force;
+    InheritVelocityModule inherit_velocity;
+    ColorModule color;
+    ColorBySpeedModule color_by_speed;
+    SizeModule size;
+    SizeBySpeedModule size_by_speed;
+    RotationModule rotation;
+    RotationBySpeedModule rotation_by_speed;
+    NoiseModule noise;
+    TextureSheetModule texture_sheet;
+    SubEmittersModule sub_emitters;
+    bool trails_enabled = false;  // read for TrailModule.enabled; trails are not drawn
+};
+
+// --- Particles and systems --------------------------------------------------------------------------------------
+
+// One particle, in the system's simulation space (the emitter's local space, the world, or the custom Transform's).
+struct Particle {
+    Vector3 position;
+    Vector3 velocity;           // start velocity plus gravity, forces and drag so far
+    Vector3 animated_velocity;  // velocity over lifetime and noise, this step
+    Vector3 start_size;
+    float rotation;             // radians (z)
+    float angular_velocity;     // radians per second (z), from start
+    float lifetime;             // remaining seconds
+    float start_lifetime;
+    uint32_t start_color;       // RGBA8, r in the low byte
+    uint32_t seed;              // the particle's randoms
+};
+
+// The xorshift128 generator Unity's Random uses.
+struct Rand {
+    uint32_t x = 123456789u, y = 362436069u, z = 521288629u, w = 88675123u;
+    void seed(uint32_t s);
+    uint32_t next();
+    float value() { return float(next() >> 8) * (1.0f / 16777216.0f); }  // [0, 1)
+};
+
+class ParticleSystem final : public Component {
+public:
+    ParticleSystem();
+    ~ParticleSystem() override;
+    void on_retire() override;
+
+    std::shared_ptr<SystemConfig> config;
+    const SystemConfig& cfg() const { return *config; }
+    // The config to write: the system's own copy (copied first while it is shared).
+    SystemConfig& edit();
+
+    // Playback (ParticleSystem.isPlaying / isEmitting / isPaused / isStopped).
+    bool playing = false;   // playing or paused: time runs (unless paused) and particles move
+    bool emitting = false;  // the emitter is still in its cycle (playing, not stopped)
+    bool paused = false;
+    float time = 0;         // seconds into the current cycle
+    float total_time = 0;   // seconds since Play
+    float delay_left = 0;   // start delay still to wait
+    float delay_random = 0;
+    double rate_accum = 0, distance_accum = 0;
+    std::vector<int32_t> burst_cycles_done;  // per burst, cycles emitted in this loop
+    Rand rng;
+    uint32_t emitted_total = 0;  // particles emitted since Play (arc Loop/PingPong modes)
+    bool sub_emitter = false;    // driven by a parent's sub-emitters module: emits nothing on its own
+    bool was_active = false;     // activeInHierarchy the last time it was reconciled
+    bool reconciled = false;     // seen at least once (Play On Awake handled)
+    bool stop_pending = false;   // stopAction to run when the last particle dies
+    // The emitter's world position at the last step (rate over distance, inherit velocity).
+    Vector3 last_world_pos{0, 0, 0};
+    bool has_last_pos = false;
+    Vector3 emitter_velocity{0, 0, 0};
+
+    std::vector<Particle> particles;  // live particles; capacity grows to max particles
+
+    int32_t particle_count() const { return int32_t(particles.size()); }
+};
+
+class ParticleSystemRenderer final : public render::Renderer {
+public:
+    ParticleSystemRenderer() : render::Renderer(ClassID::ParticleSystemRenderer, DeferRegister{}) { register_object(); }
+    ~ParticleSystemRenderer() override { begin_destroy(); }
+
+    int32_t render_mode = 0;       // ParticleSystemRenderMode: 0 Billboard, 1 Stretch, 2 HorizontalBillboard,
+                                   // 3 VerticalBillboard, 4 Mesh (not drawn), 5 None
+    int32_t sort_mode = 0;         // ParticleSystemSortMode: 0 None, 1 Distance, 2 OldestInFront, 3 YoungestInFront,
+                                   // 4 Depth
+    int32_t render_alignment = 0;  // ParticleSystemRenderSpace: 0 View, 1 World, 2 Local, 3 Facing, 4 Velocity
+    float min_particle_size = 0, max_particle_size = 0.5f;
+    float camera_velocity_scale = 0, velocity_scale = 0, length_scale = 2;
+    float sorting_fudge = 0, normal_direction = 1, shadow_bias = 0;
+    Vector3 pivot{0, 0, 0}, flip{0, 0, 0};
+    bool allow_roll = true, freeform_stretching = false, rotate_with_stretch_direction = true;
+    bool enable_gpu_instancing = true, apply_active_color_space = true;
+    int32_t mesh_id = 0;
+
+    void compute_local_bounds(Vector3& center, Vector3& extents) const override;
+};
+
+// --- Playback API -----------------------------------------------------------------------------------------------
+
+// The systems ParticleSystem's withChildren methods act on: `ps` and every ParticleSystem in its children, parents
+// first (only `ps` when !with_children).
+std::vector<ParticleSystem*> hierarchy(ParticleSystem* ps, bool with_children);
+
+// Play On Awake and deactivation: called when the GameObject's activeInHierarchy may have changed (SetActive,
+// SetParent) and before any script call on a system, so a script sees what Unity's Awake-time play left.
+void reconcile(ParticleSystem* ps);
+// SetActive / SetParent changed activeInHierarchy for the GameObjects of `tree_ids` (player.cpp).
+void hierarchy_activity_changed(const std::vector<int32_t>& tree_ids);
+
+void play(ParticleSystem* ps);
+// ParticleSystemStopBehavior: 0 StopEmittingAndClear, 1 StopEmitting.
+void stop(ParticleSystem* ps, int32_t behavior);
+void pause(ParticleSystem* ps);
+void clear(ParticleSystem* ps);
+bool is_alive(const ParticleSystem* ps);
+// Emits `count` particles now, as the emission module would (shape, start values).
+void emit(ParticleSystem* ps, int32_t count);
+// ParticleSystem.Simulate: advance by t seconds (from the start when restart), then pause.
+void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step);
+// ParticleSystem.time setter.
+void set_time(ParticleSystem* ps, float t);
+
+// --- Per frame ----------------------------------------------------------------------------------------------------
+
+// PreLateUpdate.ParticleSystemBeginUpdateAll: every active system advances by its delta time (scaled or unscaled,
+// times simulationSpeed) in steps of at most max_step seconds; stop actions run afterwards.
+void update(float delta_time, float unscaled_delta_time, float max_step);
+// Advances one system by dt seconds (one step, no stop actions): tests, prewarm and Simulate.
+void step(ParticleSystem* ps, float dt);
+
+// The process-wide generator that seeds useAutoRandomSeed systems at Play (tests reset it).
+void reset_auto_seed(uint32_t seed = 0x5eed1234u);
+
+// --- Drawing (render.cpp) ---------------------------------------------------------------------------------------
+
+// The ParticleSystem a renderer draws (same GameObject), or null.
+ParticleSystem* system_of(const ParticleSystemRenderer* r);
+// Whether a renderer draws anything for this camera (enabled, active, has particles, a material).
+bool renderer_visible(const ParticleSystemRenderer* r);
+// Where the renderer sorts among scene renderers (its system's world position).
+Vector3 renderer_sort_position(const ParticleSystemRenderer* r);
+// Draws a renderer's particles for the current camera (render::current_camera()).
+void draw_renderer(const ParticleSystemRenderer* r);
+
+// Components for AddComponent and Instantiate.
+Component* clone_component(const Component* src);
+// Instantiate: references into the cloned hierarchy (sub-emitters, custom simulation space, shape sprite renderer)
+// moved from the original's objects to their clones (instance id -> instance id).
+void remap_references(ParticleSystem* ps, const std::unordered_map<int32_t, int32_t>& ids);
+
+}  // namespace radical::particles

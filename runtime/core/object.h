@@ -69,6 +69,9 @@ enum class ClassID : int32_t {
     EdgeCollider2D = 68,
     CapsuleCollider2D = 70,
     PlatformEffector2D = 251,
+    // ParticleSystem (runtime/particles).
+    ParticleSystem = 198,
+    ParticleSystemRenderer = 199,
     // Native objects the spike creates without modelling (RenderTexture, AudioSource, ...).
     Placeholder = -1,
 };
