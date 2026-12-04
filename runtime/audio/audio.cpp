@@ -205,10 +205,14 @@ void start() {
     // Real-time runs buffer 3 s per long streamed voice (music/ambience) and keep up to 256 KiB of each
     // played streaming clip (40 MiB total, 16 MiB of it for primes) so short/medium SFX sit completely in RAM on
     // MemWorker / mixer thread and long streams ride smoothly through storage stalls on PS Vita ux0:. A prime keeps
-    // a stream's first part, 16 KiB for 16-bit stereo PCM: 16 MiB primes about 1,000 such clips. (8 MiB stopped
-    // at 513 of T2D's, and its later sounds' first plays waited for the card in busy scenes, up to 192 ms.)
+    // a stream's first part, 16 KiB for 16-bit stereo PCM, so 16 MiB primes about 1,000 such clips; a clip left
+    // unprimed is read from the card at its first play, which starts late. Primes and upgrades also leave the C heap
+    // a reserve (ClipAudio::set_read_ahead's notes), so a title with little heap to spare primes fewer.
     cfg.stream_buffer_ms = g.frame_driven ? 500 : 3000;
-    if (!g.frame_driven) ClipAudio::set_read_ahead(256 * 1024, 40 * 1024 * 1024, 16 * 1024 * 1024);
+    if (!g.frame_driven) {
+        ClipAudio::set_read_ahead(256 * 1024, 40 * 1024 * 1024, 16 * 1024 * 1024);
+        ClipAudio::set_c_heap_probe(&platform::c_heap_free_bytes);
+    }
 
     auto make = [kind, wav_path, block = cfg.block]() -> std::unique_ptr<Output> {
         if (kind == "wav") return make_wav_output(wav_path);
