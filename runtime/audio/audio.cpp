@@ -203,10 +203,12 @@ void start() {
     cfg.virtual_voices = std::max(cfg.real_voices, am.virtual_voices > 0 ? am.virtual_voices : 512);
     cfg.frame_driven = g.frame_driven;
     // Real-time runs buffer 3 s per long streamed voice (music/ambience) and keep up to 256 KiB of each
-    // played streaming clip (32 MiB total, 8 MiB for primes) so short/medium SFX sit completely in RAM on
-    // MemWorker / mixer thread and long streams ride smoothly through storage stalls on PS Vita ux0:.
+    // played streaming clip (40 MiB total, 16 MiB of it for primes) so short/medium SFX sit completely in RAM on
+    // MemWorker / mixer thread and long streams ride smoothly through storage stalls on PS Vita ux0:. A prime keeps
+    // a stream's first part, 16 KiB for 16-bit stereo PCM: 16 MiB primes about 1,000 such clips. (8 MiB stopped
+    // at 513 of T2D's, and its later sounds' first plays waited for the card in busy scenes, up to 192 ms.)
     cfg.stream_buffer_ms = g.frame_driven ? 500 : 3000;
-    if (!g.frame_driven) ClipAudio::set_read_ahead(256 * 1024, 32 * 1024 * 1024, 8 * 1024 * 1024);
+    if (!g.frame_driven) ClipAudio::set_read_ahead(256 * 1024, 40 * 1024 * 1024, 16 * 1024 * 1024);
 
     auto make = [kind, wav_path, block = cfg.block]() -> std::unique_ptr<Output> {
         if (kind == "wav") return make_wav_output(wav_path);
