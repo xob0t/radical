@@ -42,7 +42,7 @@ constexpr float kSlowMs = 50.0f;  // frames slower than this get their own line
 constexpr int kSlowLines = 200;   // at most this many
 // Frames slower than this also say which threads had the CPU (platform::thread_report; the PS Vita only), at most
 // kThreadLines times: a stalled main thread is often one that a busy thread of higher priority keeps off its core.
-constexpr float kThreadMs = 250.0f;
+constexpr float kThreadMs = 80.0f;
 constexpr int kThreadLines = 60;
 constexpr int kStartupFrames[] = {0, 100};  // frames whose end gets a "start-up" line
 
@@ -57,7 +57,8 @@ const char* const kColumns[] = {"frame", "work_ms", "trim_ms", "draw_mesh", "dev
                                 "tp_worker_open_ms", "tp_worker_gated_ms", "tp_hints", "tp_preload_promoted", "au_plays", "au_clip_reads", "au_opens",
                                 "au_main_ms", "au_start_ms", "au_read_ms", "au_open_ms", "au_file_ms",
                                 "au_worker_reads", "au_worker_opens", "au_worker_ms", "au_starts", "au_start_delay_ms",
-                                "au_waiting", "au_primes", "host_ms"};
+                                "au_waiting", "au_primes", "au_out_gaps", "au_out_gap_ms", "au_mix_max_ms",
+                                "host_ms"};
 constexpr size_t kBaseColumns = sizeof kColumns / sizeof kColumns[0];
 std::string g_frames_path;
 std::vector<std::string> g_host_names;
@@ -375,7 +376,9 @@ void frame_end(int frame, double work_seconds) {
                              float(au.start_seconds * 1000), float(au.read_seconds * 1000),
                              float(au.open_seconds * 1000), float(au.file_seconds * 1000), float(au.worker_reads),
                              float(au.worker_opens), float(au.worker_seconds * 1000), float(au.starts),
-                             float(au.start_delay_max * 1000), float(au.waiting), float(au.primes), 0.0f};
+                             float(au.start_delay_max * 1000), float(au.waiting), float(au.primes),
+                             float(au.out_gaps), float(au.out_gap_seconds * 1000), float(au.mix_max_seconds * 1000),
+                             0.0f};
         static_assert(sizeof row / sizeof row[0] == kBaseColumns, "a value for every column");
         record(row, kBaseColumns);
         g_trim_seconds = 0;
@@ -409,6 +412,9 @@ void run_end() {
         RLOG("stats", "run (frames %d on, %zu frames): work p50 %.2f p90 %.2f p99 %.2f max %.2f ms", kSkipFrames,
              w.size(), p50, p90, p99, mx);
     }
+    // Where the CPU went over the run, by thread (the PS Vita only): with each one's priority and cores.
+    const std::string threads = platform::thread_report(16);
+    if (!threads.empty()) RLOG("stats", "run: %s", threads.c_str());
     log_memory("end of run");
     render::texture_pack::log_run_end();
     render::texture_subst::log_run_end();

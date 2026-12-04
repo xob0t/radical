@@ -109,6 +109,9 @@ struct FrameFigures {
                                  // time for PlayScheduled and PlayDelayed) to the voice's first output sample
     int waiting = 0;           // voices at the frame's end that were played and wait for their data
     int primes = 0;            // clips primed on the loader thread (preloadAudioData; Mixer::prime_clip)
+    int out_gaps = 0;          // grains the output handed over after the device ran dry (output.h, OutputFigures)
+    double out_gap_seconds = 0;  // the silence they made
+    double mix_max_seconds = 0;  // the output thread's longest mixer call
 };
 FrameFigures take_frame();
 

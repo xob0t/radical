@@ -54,7 +54,8 @@
 //                                       and queued pages they moved up (their new pages are in
 //                                       tp_preload_queued)
 //   au_plays, au_clip_reads, au_opens, au_main_ms, au_start_ms, au_read_ms, au_open_ms, au_file_ms,
-//   au_worker_reads, au_worker_opens, au_worker_ms, au_starts, au_start_delay_ms, au_waiting, au_primes
+//   au_worker_reads, au_worker_opens, au_worker_ms, au_starts, au_start_delay_ms, au_waiting, au_primes,
+//   au_out_gaps, au_out_gap_ms, au_mix_max_ms
 //                                       audio (audio/audio.h, take_frame): the frame's play calls; the
 //                                       clips read and the voices' streams opened on the main thread;
 //                                       the main thread's time in audio icalls, of it the engine's start,
@@ -63,7 +64,10 @@
 //                                       thread and its time on them; voices that started sounding and
 //                                       the longest delay among them from their Play (or scheduled time)
 //                                       to their first sample; voices waiting for their data at the end;
-//                                       clips primed on the loader thread (preloadAudioData)
+//                                       clips primed on the loader thread (preloadAudioData); grains the
+//                                       output handed over after the device ran dry and the silence that
+//                                       made (audio/output.h: the PS Vita's output), and its longest
+//                                       mixer call
 //   host_ms                             the time taken by the host's columns, after the frame's
 //                                       work and not in work_ms (the Vita's include kernel queries)
 //   then the host's own columns (set_host_columns; the Vita's heaps).

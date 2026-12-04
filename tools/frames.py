@@ -151,6 +151,10 @@ def summarize(rows, first, last):
             'au_waiting_max': max((r.get('au_waiting', 0) for r in sel), default=0),
             'au_primes_col': 'au_primes' in sel[0],
             'au_primes': sum(r.get('au_primes', 0) for r in sel),
+            'au_out_col': 'au_out_gaps' in sel[0],
+            'au_out_gaps': sum(r.get('au_out_gaps', 0) for r in sel),
+            'au_out_gap_ms': sum(r.get('au_out_gap_ms', 0) for r in sel),
+            'au_mix_max_ms': max((r.get('au_mix_max_ms', 0) for r in sel), default=0),
         })
     base = {'frame', 'work_ms', 'trim_ms', 'draw_mesh', 'device_draws', 'gc_collections', 'gc_ms', 'gc_pause_ms',
             'gc_stops', 'gc_stop_max_ms', 'gc_slice_ms', 'gc_alloc_kib'}
@@ -225,6 +229,9 @@ def main(argv=None):
                    f"{s['au_start_delay_max']:.1f} ms; at most {s['au_waiting_max']:.0f} waiting for data")
             if s['au_primes_col']:
                 gc += f"; {s['au_primes']:.0f} primed"
+            if s['au_out_col']:
+                gc += (f"; the output ran dry {s['au_out_gaps']:.0f} times ({s['au_out_gap_ms']:.1f} ms of silence), "
+                       f"its longest mix {s['au_mix_max_ms']:.2f} ms")
         if a.markdown:
             cells = ''
             if s['preload']:

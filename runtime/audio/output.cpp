@@ -13,6 +13,37 @@ namespace radical::audio {
 
 namespace {
 
+// The output figures, in microseconds: a window (take_output_figures) and the run's totals.
+struct Figures {
+    std::atomic<uint64_t> grains{0}, gaps{0}, gap_us{0}, mix_max_us{0}, interval_max_us{0};
+};
+Figures g_window, g_total;
+
+uint64_t to_us(double seconds) { return seconds > 0 ? uint64_t(seconds * 1e6 + 0.5) : 0; }
+
+void raise_max(std::atomic<uint64_t>& m, uint64_t v) {
+    uint64_t cur = m.load(std::memory_order_relaxed);
+    while (v > cur && !m.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+    }
+}
+
+OutputFigures figures_of(uint64_t grains, uint64_t gaps, uint64_t gap_us, uint64_t mix_max_us, uint64_t interval_max_us) {
+    OutputFigures f;
+    f.grains = grains;
+    f.gaps = gaps;
+    f.gap_seconds = double(gap_us) / 1e6;
+    f.mix_max_seconds = double(mix_max_us) / 1e6;
+    f.interval_max_seconds = double(interval_max_us) / 1e6;
+    return f;
+}
+
+// Times a mixer call (note_mix).
+void timed_render(Mixer& mixer, float* out, int frames) {
+    const auto t0 = std::chrono::steady_clock::now();
+    mixer.render(out, frames);
+    note_mix(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
 // Mixes on the wall clock: keeps one block ahead of real time, like a device would ask.
 template <class Sink>
 void run_paced(Mixer& mixer, const std::atomic<bool>& quit, Sink&& sink) {
@@ -25,7 +56,7 @@ void run_paced(Mixer& mixer, const std::atomic<bool>& quit, Sink&& sink) {
         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         const int64_t due = int64_t(elapsed * rate) + block;
         while (rendered < due && !quit.load()) {
-            mixer.render(buf.data(), block);
+            timed_render(mixer, buf.data(), block);
             sink(buf.data(), block);
             rendered += block;
         }
@@ -34,6 +65,38 @@ void run_paced(Mixer& mixer, const std::atomic<bool>& quit, Sink&& sink) {
 }
 
 }  // namespace
+
+void note_mix(double seconds) {
+    const uint64_t us = to_us(seconds);
+    raise_max(g_window.mix_max_us, us);
+    raise_max(g_total.mix_max_us, us);
+}
+
+void note_grain(double interval_seconds) {
+    const uint64_t us = to_us(interval_seconds);
+    g_window.grains.fetch_add(1, std::memory_order_relaxed);
+    g_total.grains.fetch_add(1, std::memory_order_relaxed);
+    raise_max(g_window.interval_max_us, us);
+    raise_max(g_total.interval_max_us, us);
+}
+
+void note_gap(double seconds) {
+    const uint64_t us = to_us(seconds);
+    g_window.gaps.fetch_add(1, std::memory_order_relaxed);
+    g_total.gaps.fetch_add(1, std::memory_order_relaxed);
+    g_window.gap_us.fetch_add(us, std::memory_order_relaxed);
+    g_total.gap_us.fetch_add(us, std::memory_order_relaxed);
+}
+
+OutputFigures take_output_figures() {
+    return figures_of(g_window.grains.exchange(0), g_window.gaps.exchange(0), g_window.gap_us.exchange(0),
+                      g_window.mix_max_us.exchange(0), g_window.interval_max_us.exchange(0));
+}
+
+OutputFigures output_totals() {
+    return figures_of(g_total.grains.load(), g_total.gaps.load(), g_total.gap_us.load(), g_total.mix_max_us.load(),
+                      g_total.interval_max_us.load());
+}
 
 bool run_device_loop(Mixer& mixer, const std::atomic<bool>& quit, DevicePort& port) {
     std::vector<float> mix;
@@ -62,7 +125,7 @@ bool run_device_loop(Mixer& mixer, const std::atomic<bool>& quit, DevicePort& po
         }
         retries = 0;
         mix.resize(size_t(frames) * 2);
-        mixer.render(mix.data(), int(frames));
+        timed_render(mixer, mix.data(), int(frames));
         port.convert(mix.data(), buffer, frames);
         if (port.end(frames) == DevicePort::Status::Lost) return fall_back(port.last_error());
     }
@@ -178,7 +241,7 @@ std::unique_ptr<Output> make_null_output() { return std::make_unique<NullOutput>
 std::unique_ptr<Output> make_wav_output(const std::string& path) { return std::make_unique<WavOutput>(path); }
 
 #if !defined(_WIN32) && !defined(__vita__)
-std::unique_ptr<Output> make_device_output(bool) { return nullptr; }
+std::unique_ptr<Output> make_device_output(bool, int) { return nullptr; }
 #endif
 
 }  // namespace radical::audio

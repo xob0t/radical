@@ -195,6 +195,6 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Output> make_device_output(bool silent) { return std::make_unique<WasapiOutput>(silent); }
+std::unique_ptr<Output> make_device_output(bool silent, int) { return std::make_unique<WasapiOutput>(silent); }
 
 }  // namespace radical::audio
