@@ -22,7 +22,10 @@
 //   frame <n> call <Namespace.Class> <method> [args...]
 // n is 0..2^30 in decimal. Args are int32 (12, -1) or bool (true, false), and must match the
 // allowlisted signature exactly. Calls run at the start of frame n, after input, before the
-// frame's scripts. A bad line, a method that isn't allowlisted, or a sandbox outside --work stops
+// frame's scripts.
+//   frame <n> load-scene <build index>
+// loads a build scene through the engine's own loader (LoadSceneMode.Single), as SceneManager.LoadScene does; it
+// calls no game method, so it needs no allowlist entry (a scene a game's menus can't reach in a run, for tests). A bad line, a method that isn't allowlisted, or a sandbox outside --work stops
 // the run before the first frame (exit 2).
 #pragma once
 
