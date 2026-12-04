@@ -793,10 +793,11 @@ class Provenance(unittest.TestCase):
         self.p.gate.parent.mkdir(parents=True, exist_ok=True)
         self.p.gate.write_text("Game\tNs.T::M()\n", encoding="utf-8")
         repair_rec = self.build.record_file(self.p, "repair")[0].read_bytes()
-        # Missing engine/cecil must exit cleanly (not TypeError) and leave outputs & gate untouched.
+        # Missing cecil must exit cleanly (not TypeError) and leave outputs & gate untouched. The engine is never
+        # missing: with none given, it is Radical's own (tools/recovered/engine).
         with self.assertRaises(SystemExit) as e:
             self.build.stage_repair(self.p, self.a)
-        self.assertIn("no engine, cecil", str(e.exception))
+        self.assertIn("no cecil: give --pack, or --cecil <path>", str(e.exception))
         self.assertEqual(self.build.record_file(self.p, "repair")[0].read_bytes(), repair_rec)
         self.assertTrue(self.p.gate.is_file())
         self.assertTrue((self.p.package / "GameAssembly.dll").is_file())
