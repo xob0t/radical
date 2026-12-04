@@ -3051,19 +3051,12 @@ int run(const Options& options) {
     // Scene load: every object is created first, then Awake and OnEnable per script.
     icalls::set_phase("scene load");
     std::vector<MonoBehaviour*> scene_scripts;
-    if (options.hand_built_scene || !assets::is_open()) {
-        if (!options.hand_built_scene) RWARN("player", "no game data open: using the hand-built level0");
-        std::vector<GameObject*> scene = build_level0_by_hand();
-        SceneRecord rec{++g_next_scene_handle, 0, "level0", "level0", true};
-        g_scenes.push_back(rec);
-        g_active_scene_handle = rec.handle;
-        g_reported_active_scene = rec.handle;
-        for (GameObject* go : scene) {
-            go->scene_handle = rec.handle;
-            for (Component* c : go->components)
-                if (c->class_id == ClassID::MonoBehaviour) scene_scripts.push_back(static_cast<MonoBehaviour*>(c));
-        }
-    } else {
+    if (!assets::is_open()) {
+        RERROR("player", "no game data open: cannot load the first scene");
+        report::write(options.report_path);
+        return 1;
+    }
+    {
         assets::LoadedScene scene;
         bool loaded;
         {

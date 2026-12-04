@@ -114,10 +114,10 @@ TMP's programs assume Unity 6's TMP meshes: `TEXCOORD0` is (u, v, 0, scale), neg
   - that every built-in program has a `main` and balanced `#if` blocks;
   - that no game's shader is built in;
   - that the sources of `Hidden/BlitCopy` and `Hidden/Internal-Colored` are unchanged.
-- On the Vita, the engine probes' `builtin-cg` check compiles every built-in program with the console's compiler (Vita3K runs the real module), in both stages, under:
+- On the Vita, the engine probes' `builtin-cg` check compiles built-in programs with the console's compiler (Vita3K runs the real module), in both stages. By default it compiles a representative few (`Hidden/BlitCopy`, `Sprites/Default`, `UI/Default`, `TextMeshPro/Distance Field`) without keywords, with and without their `HAS_` constants. The full sweep, `tools/vita-engine/build.sh --full-cg`, compiles every built-in program under:
   - no keywords;
   - each keyword the program reads, alone;
   - all of them together, with `UNDERLAY_ON` and `UNDERLAY_INNER` in separate sets;
   - each of those with and without every `HAS_` constant the source reads.
 
-  Every result must pass the GXP check and register with the device: `bash tools/vita-engine/build.sh --cg <port>/recovered/cg && bash tools/vita-engine/emu.sh --data t2d`.
+  That is some 280 compiles, minutes of the console's compiler, so it is opt-in: run it in Vita3K, not on a shared console. Every result must pass the GXP check and register with the device: `bash tools/vita-engine/build.sh --full-cg --cg <port>/recovered/cg && bash tools/vita-engine/emu.sh`. The probes that draw need a game's staged data, named at build time: `build.sh --data ux0:radical-data/<name>/Data`, then `emu.sh --data <name>`.

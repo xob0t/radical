@@ -1,6 +1,6 @@
 // Test probes: engine APIs called through the game's own managed UnityEngine wrappers with
 // il2cpp_runtime_invoke, so our icalls run exactly as the game would reach them, without
-// needing the game to get past its Steam check.
+// running the game's own start-up. The checks hold for any game: no class, scene or asset names.
 //
 //   radical --game <dir> --probe all            (or a comma-separated list of the names below)
 //
@@ -11,14 +11,14 @@
 //              its first Play (or AudioSource.time) does, once; a header that can't be read is read
 //              once, and the clip plays nothing (the AudioSource icalls, called directly)
 //   find       Object.FindObjectsByType for Camera, Transform, Behaviour, MonoBehaviour,
-//              GameObject; Resources.FindObjectsOfTypeAll when the build has it
-//   scene      level0 as managed code sees it: names, camera properties, transforms, the
-//              UnityMain instance and its deserialized field
+//              GameObject, checked against each other; Resources.FindObjectsOfTypeAll when the build has it
+//   scene      the first scene as managed code sees it: each camera and script against its native
+//              object and GameObject
 //   settings   Time, QualitySettings and Application values from globalgamemanagers
 //   prefs      PlayerPrefs set, Save, reload from the file, get, HasKey, type mismatch
 //   fields     every MonoBehaviour in the data loaded, its managed fields read
 //   batching   when draws may merge: the DXBC transform check on synthetic programs (accepted
-//              and refused shapes), T2D's own and FXC-compiled ones, and the system values
+//              and refused shapes), FXC-compiled ones, and the system values
 //              (SV_VertexID, SV_InstanceID, SV_PrimitiveID) that forbid batching
 //   png        LoadImage's PNG decoding against stb_image byte for byte, on synthetic PNGs of
 //              every kind (palette, gray 1-16 bit, gray+alpha, RGB, RGBA, tRNS, Adam7)
@@ -482,77 +482,74 @@ void probe_audio() {
     audio::mixer()->collect();
 }
 
+// FindObjectsByType's results against each other and the native objects: no game-specific counts.
 void probe_find() {
     std::vector<Il2CppObject*> cams = find_objects(managed::classes.camera, 0, 1);
     std::string names;
-    for (Il2CppObject* c : cams) names += (names.empty() ? "" : ", ") + name_of(c);
-    check(cams.size() == 3, "FindObjectsByType(Camera): %zu: %s", cams.size(), names.c_str());
-    check(find_objects(managed::classes.transform, 0, 0).size() == 3, "FindObjectsByType(Transform): 3");
-    check(find_objects(managed::classes.game_object, 0, 0).size() == 3, "FindObjectsByType(GameObject): 3");
+    bool cams_ok = true;
+    for (Il2CppObject* c : cams) {
+        names += (names.empty() ? "" : ", ") + name_of(c);
+        cams_ok = cams_ok && object_cast<Camera>(managed::cached_ptr(c));
+    }
+    check(cams_ok, "FindObjectsByType(Camera): %zu, each a native Camera: %s", cams.size(), names.c_str());
+    const size_t transforms = find_objects(managed::classes.transform, 0, 0).size();
+    const size_t game_objects = find_objects(managed::classes.game_object, 0, 0).size();
+    check(transforms == game_objects, "FindObjectsByType: one Transform per active GameObject (%zu, %zu)", transforms,
+          game_objects);
     std::vector<Il2CppObject*> scripts = find_objects(managed::classes.mono_behaviour, 0, 0);
-    check(scripts.size() == 1 && class_name(scripts[0]) == "com.twissgreen.unity.UnityMain",
-          "FindObjectsByType(MonoBehaviour): %zu (%s)", scripts.size(), scripts.empty() ? "" : class_name(scripts[0]).c_str());
-    size_t behaviours = find_objects(managed::classes.behaviour, 0, 0).size();
-    check(behaviours == 5, "FindObjectsByType(Behaviour): %zu (3 cameras, AudioListener, UnityMain)", behaviours);
+    bool scripts_ok = true;
+    for (Il2CppObject* mb : scripts)
+        scripts_ok = scripts_ok && object_cast<MonoBehaviour>(managed::cached_ptr(mb)) && class_name(mb) != "null";
+    check(scripts_ok, "FindObjectsByType(MonoBehaviour): %zu, each a native MonoBehaviour with its class", scripts.size());
+    const size_t behaviours = find_objects(managed::classes.behaviour, 0, 0).size();
+    check(behaviours >= scripts.size() + cams.size(), "FindObjectsByType(Behaviour): %zu, at least the %zu cameras and %zu scripts",
+          behaviours, cams.size(), scripts.size());
     check(find_objects(engine("TextAsset"), 1, 0).empty(), "FindObjectsByType(TextAsset): no assets");
 
     const MethodInfo* all = method(engine("Resources"), "FindObjectsOfTypeAll", {"System.Type"});
     if (all) {
         void* args[1] = {type_object(managed::classes.camera)};
         size_t n = array_items(call(all, nullptr, args, "Resources.FindObjectsOfTypeAll(Camera)")).size();
-        check(n == 3, "Resources.FindObjectsOfTypeAll(Camera): %zu", n);
+        check(n >= cams.size(), "Resources.FindObjectsOfTypeAll(Camera): %zu, at least the %zu active ones", n, cams.size());
     } else {
         info("Resources.FindObjectsOfTypeAll: stripped from this build (no managed method, no icall)");
     }
 }
 
+// The first scene as managed code sees it, against the native objects: each camera's depth and
+// GameObject, each script's GameObject and component list.
 void probe_scene() {
-    struct Want {
-        const char* name;
-        float depth, size;
-        int clear;
-        uint32_t mask;
-        float z;
-    };
-    const Want want[] = {{"RenderCamera", -1, 112, 4, 0xffffffffu, -1},
-                         {"Black Background", -2, 5, 2, 0, 0},
-                         {"Main Camera", 0, 112, 2, 0xffffffffu, -1}};
     std::vector<Il2CppObject*> cams = find_objects(managed::classes.camera, 0, 1);
-    for (const Want& w : want) {
-        Il2CppObject* cam = nullptr;
-        for (Il2CppObject* c : cams)
-            if (name_of(c) == w.name) cam = c;
-        if (!cam) {
-            check(false, "camera '%s' found", w.name);
-            continue;
-        }
-        float depth = unbox<float>(get(cam, "get_depth"));
-        Il2CppObject* tr = get(cam, "get_transform");
-        Vector3 pos{};
-        if (const MethodInfo* gp = method(managed::classes.transform, "get_position", {}))
-            pos = unbox<Vector3>(call(gp, tr, nullptr, "Transform.position"));
+    for (Il2CppObject* cam : cams) {
         auto* native = object_cast<Camera>(managed::cached_ptr(cam));
-        check(depth == w.depth && native && native->orthographic_size == w.size && native->clear_flags == w.clear &&
-                  native->culling_mask == w.mask && pos.z == w.z,
-              "camera '%s': depth %g, ortho size %g, clear %d, mask 0x%x, z %g", w.name, depth,
-              native ? native->orthographic_size : -1.0f, native ? native->clear_flags : -1, native ? native->culling_mask : 0u,
-              pos.z);
+        const std::string name = name_of(cam);
+        float depth = unbox<float>(get(cam, "get_depth"));
+        Il2CppObject* go = get(cam, "get_gameObject");
+        auto* go_native = object_cast<GameObject>(managed::cached_ptr(go));
+        check(native && depth == native->depth && go_native && native->game_object == go_native,
+              "camera '%s': depth %g, on its own GameObject", name.c_str(), depth);
+        if (native)
+            info("camera '%s': ortho size %g, clear %d, mask 0x%x", name.c_str(), native->orthographic_size,
+                 native->clear_flags, native->culling_mask);
     }
-    std::vector<Il2CppObject*> scripts = find_objects(managed::classes.mono_behaviour, 0, 0);
-    if (!scripts.empty()) {
-        Il2CppObject* um = scripts[0];
-        Il2CppObject* go = get(um, "get_gameObject");
-        check(name_of(go) == "Main Camera", "UnityMain is on '%s'", name_of(go).c_str());
-        auto* goNative = object_cast<GameObject>(managed::cached_ptr(go));
-        check(goNative && goNative->tag == "MainCamera", "'Main Camera' tag: %s", goNative ? goNative->tag.c_str() : "?");
-        check(goNative && goNative->components.size() == 4, "'Main Camera' has 4 components (Transform, Camera, AudioListener, UnityMain)");
+    for (Il2CppObject* mb : find_objects(managed::classes.mono_behaviour, 0, 0)) {
+        auto* native = object_cast<MonoBehaviour>(managed::cached_ptr(mb));
+        Il2CppObject* go = get(mb, "get_gameObject");
+        auto* go_native = object_cast<GameObject>(managed::cached_ptr(go));
+        bool listed = false;
+        if (go_native)
+            for (Component* c : go_native->components) listed |= c == native;
+        check(native && go_native && listed && !go_native->components.empty() &&
+                  go_native->components[0] == go_native->transform(),
+              "%s on '%s' (tag %s): listed among its %zu components, Transform first", class_name(mb).c_str(),
+              name_of(go).c_str(), go_native ? go_native->tag.c_str() : "?", go_native ? go_native->components.size() : 0);
     }
 }
 
 void probe_settings() {
     const assets::Settings& s = assets::settings();
     float fdt = unbox<float>(call(method(engine("Time"), "get_fixedDeltaTime", {}), nullptr, nullptr, "Time.fixedDeltaTime"));
-    check(std::fabs(fdt - float(s.fixed_delta_time)) < 1e-9f && std::fabs(fdt - 1.0f / 60) < 1e-6f,
+    check(std::fabs(fdt - float(s.fixed_delta_time)) < 1e-9f && fdt > 0,
           "Time.fixedDeltaTime = %.9g (TimeManager RationalTime: %.4f Hz)", fdt, 1.0 / fdt);
     float ts = unbox<float>(call(method(engine("Time"), "get_timeScale", {}), nullptr, nullptr, "Time.timeScale"));
     check(ts == s.time_scale, "Time.timeScale = %g", ts);
@@ -729,7 +726,7 @@ static void probe_input() {
 }
 
 
-// The native Mesh against Unity's semantics, directly (T2D's metadata keeps only the Mesh
+// The native Mesh against Unity's semantics, directly (a stripped game's metadata may keep only the Mesh
 // icalls it uses, so the getters can't be reached through managed code here).
 void probe_mesh() {
     using render::Mesh;
@@ -1070,7 +1067,7 @@ void probe_batching() {
         transform(a);
         a.op(kMul, {Asm::dst(0, 1), Asm::src(0, 0, Asm::swz(1, 1, 1, 1)), Asm::cb(0, 5)});
         a.op(kMov, {Asm::dst(2, 0), Asm::src(0, 1)});
-        check(scan(a), "dxbc: T2D's shape (mul, mad, mad, add into r0, then the view-projection) accepted");
+        check(scan(a), "dxbc: the canonical shape (mul, mad, mad, add into r0, then the view-projection) accepted");
     }
     {
         Asm a;
@@ -1104,15 +1101,6 @@ void probe_batching() {
         transform(a);
         a.op(kMov, {Asm::dst(2, 1), Asm::cb(0, 3)});
         check(!scan(a), "dxbc: the matrix's translation read elsewhere: refused");
-    }
-    // T2D's own programs, as loaded.
-    for (const char* name : {"Unlit/NormalShader", "Unlit/ColorTransformShader"}) {
-        render::Shader* s = render::find_shader(name);
-        bool ok = s && s->data && s->data->active();
-        if (ok)
-            for (const auto& pass : s->data->active()->passes)
-                for (const auto& v : pass.vs.variants) ok = ok && v.canonical_object_transform;
-        check(ok, "dxbc: %s's vertex programs accepted", name);
     }
 #ifdef _WIN32
     gfx::Device* dev = gfx::existing_device() ? gfx::existing_device() : gfx::device();
@@ -1343,15 +1331,32 @@ void probe_png() {
 // The TEST-ONLY call harness's guards (test_calls.h): its allowlist and its sandbox check.
 void probe_testcalls() {
     using namespace test_calls;
-    const std::string ss = "com.bitmapbureau.terminator.savedata.SaveStats";
-    check(allowlist_problem(ss, "saveStats", "").empty(), "allowlist: SaveStats.saveStats() allowed");
-    check(allowlist_problem(ss, "setHighestRankThisLevel", "iiib").empty(),
-          "allowlist: SaveStats.setHighestRankThisLevel(int, int, int, bool) allowed");
-    check(allowlist_problem(ss, "setCheatsUnlocked", "bb").empty(), "allowlist: SaveStats.setCheatsUnlocked(bool, bool) allowed");
-    check(!allowlist_problem(ss, "setHighestRankThisLevel", "iii").empty(), "allowlist: a different signature refused");
-    check(!allowlist_problem(ss, "initStats", "").empty(), "allowlist: SaveStats.initStats refused");
+    // The allowlist is opt-in: nothing is allowed until one is set, then exactly what it names.
+    set_allowlist({});
+    check(!allowlist_problem("Probe.Save.Data", "save", "").empty(), "allowlist: empty by default, every call refused");
+    std::vector<Allowed> allowed;
+    check(parse_allowlist("Probe.Save.Data.setRank(iiib); Probe.Save.Data.setFlag(bb),\n# comment\nProbe.Save.Data.save()",
+                          allowed)
+                  .empty() &&
+              allowed.size() == 3,
+          "allowlist: three entries parsed (';', ',' and newlines, a comment)");
+    check(!parse_allowlist("Probe.Save.Data.save", allowed).empty(), "allowlist: an entry without its signature refused");
+    check(!parse_allowlist("Data.save()", allowed).empty(), "allowlist: an entry without a namespace refused");
+    check(!parse_allowlist("Probe.Save.Data.save(s)", allowed).empty(), "allowlist: an unknown parameter kind refused");
+    check(!parse_allowlist("Probe.Save.Data.save(i", allowed).empty(), "allowlist: an unclosed signature refused");
+    check(parse_allowlist("Probe.Save.Data.setRank(iiib); Probe.Save.Data.setFlag(bb); Probe.Save.Data.save()", allowed)
+              .empty(),
+          "allowlist: parsed again");
+    set_allowlist(allowed);
+    const std::string ss = "Probe.Save.Data";
+    check(allowlist_problem(ss, "save", "").empty(), "allowlist: Data.save() allowed");
+    check(allowlist_problem(ss, "setRank", "iiib").empty(), "allowlist: Data.setRank(int, int, int, bool) allowed");
+    check(allowlist_problem(ss, "setFlag", "bb").empty(), "allowlist: Data.setFlag(bool, bool) allowed");
+    check(!allowlist_problem(ss, "setRank", "iii").empty(), "allowlist: a different signature refused");
+    check(!allowlist_problem(ss, "init", "").empty(), "allowlist: Data.init refused");
     check(!allowlist_problem("UnityEngine.Application", "Quit", "").empty(), "allowlist: Application.Quit refused");
     check(!allowlist_problem("System.IO.Directory", "Delete", "").empty(), "allowlist: System.IO.Directory.Delete refused");
+    set_allowlist({});
     const std::string w = "C:/radical-probe/work", sb = w + "/sandbox", prefs = sb + "/PlayerPrefs/Co/Product.txt";
     check(sandbox_problem(w, sb, sb + "/Co/Product", prefs, sb + "/temp").empty(), "sandbox: paths inside <work>/sandbox accepted");
     check(!sandbox_problem(w, sb, "C:/Users/someone/AppData/LocalLow/Co/Product", prefs, sb + "/temp").empty(),

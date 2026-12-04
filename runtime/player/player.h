@@ -16,8 +16,6 @@ struct Options {
     // Unity quits at the end of the frame in which Application.Quit was called. With this set
     // the spike keeps running instead, to see what the frame loop would call next.
     bool ignore_quit = false;
-    // Build level0 by hand (scene_level0.cpp) instead of loading it from the data, for comparison.
-    bool hand_built_scene = false;
     // Test mode: run the named probes (probe.cpp) after the scene is created, instead of the game.
     std::string probe;
     std::string game_dir;        // the folder with GameAssembly.dll
@@ -214,12 +212,9 @@ void reload_player_prefs();
 // The swap interval for presents (timing.h): vSyncCount, or 0 when the frame loop paces itself.
 int present_interval();
 
-// Runs the spike: the hand-built level0, Awake/OnEnable/Start, then `frames` frames.
+// Runs the game: the first scene from the data, Awake/OnEnable/Start, then `frames` frames. Without open game
+// data it fails (exit 1) before any script runs.
 int run(const Options& options);
-
-// Hand-built level0 (scene_level0.cpp). Stands in for the serialized-file loader: returns the
-// scene's GameObjects with their components, scripts created but not yet awoken.
-std::vector<GameObject*> build_level0_by_hand();
 
 // Creates the native MonoBehaviour and its constructed managed wrapper. No messages.
 MonoBehaviour* create_script(GameObject* go, Il2CppClass* script_class);
