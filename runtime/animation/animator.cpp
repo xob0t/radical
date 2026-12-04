@@ -93,6 +93,16 @@ struct Slot {
     float acc[4] = {0, 0, 0, 0};
     float w = 0;
     float w_state[2] = {0, 0};  // the part of w from the layer's current (0) and next (1) state
+    float ref_acc[4] = {0, 0, 0, 0};  // additive layers: the clips' reference poses (their first frames), weighted
+    // What the scene holds under this Animator's layers where its base layer leaves a property alone (a state
+    // without write defaults): captured from the scene only when something else changed it since this Animator's
+    // last write (`wrote`), so upper layers never compose over their own previous result.
+    float hold[4] = {0, 0, 0, 0};
+    int32_t hold_obj = 0;
+    bool hold_valid = false;
+    float wrote[4] = {0, 0, 0, 0};
+    int32_t wrote_obj = 0;
+    bool has_wrote = false;
     int32_t obj = 0;
     float obj_w = -1;
     uint32_t layer_stamp = 0;
@@ -531,6 +541,13 @@ bool state_loops(const Animator* a, const AnimatorRuntime& rt, const StateMachin
     return loop || st->loop;
 }
 
+// Where in [prev, cur] a looping or not state reached the exit time e (exit_time_crossed() said it did).
+float exit_time_point(float e, float prev, float cur, bool looping) {
+    if (cur < prev) std::swap(prev, cur);
+    if (e >= 1.0f || !looping) return e;
+    return std::floor(cur - e) + e;
+}
+
 // Whether transition t may fire now from `from` (avoid_state: a destination it may not take unless it can
 // transition to itself; -1 none).
 bool transition_fires(AnimatorRuntime& rt, const StateMachine& sm, const Transition& t, const Playing& from,
@@ -557,8 +574,21 @@ void drop(MachineRuntime& m, const Playing& p) {
     if (p.state >= 0) m.dropped.push_back(p);
 }
 
+void advance_playing(const Animator* a, const AnimatorRuntime& rt, const StateMachine& sm, uint32_t motion_set,
+                     Playing& p, float dt);
+
+// The source state's step, cut at the fraction `f` (0..1) of it: what it played before the machine left it.
+Playing cut_step(const Playing& p, float f) {
+    Playing c = p;
+    c.time = p.prev + (p.time - p.prev) * std::clamp(f, 0.0f, 1.0f);
+    return c;
+}
+
+// Starts transition t from m.cur, whose step of `dt` seconds just ended. An exit-time transition starts where the
+// step crossed its exit time, not at the step's end: the rest of the step already counts towards the blend (and
+// plays the destination), so the blend spans exactly the source's [exit time, exit time + duration].
 void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const StateMachine& sm,
-                      const Transition& t, bool any_state, int32_t index) {
+                      const Transition& t, bool any_state, int32_t index, uint32_t motion_set, float dt) {
     const int32_t dest = resolve_destination(rt, sm, t.destination, m.cur.time, 0, true);
     consume_triggers(rt, t.conditions);
     if (dest < 0) {
@@ -566,17 +596,48 @@ void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const
         return;
     }
     if (m.in_transition) drop(m, m.next);  // the interrupted transition's destination
+    // The part of the step after the exit time (0: the transition starts at the step's end).
+    float rest = 0;
+    const float span = m.cur.time - m.cur.prev;
+    if (t.has_exit_time && span > 0) {
+        const float at = exit_time_point(t.exit_time, m.cur.prev, m.cur.time,
+                                         state_loops(a, rt, sm, motion_set, m.cur.state));
+        rest = std::clamp((m.cur.time - at) / span, 0.0f, 1.0f);
+    }
+    Playing next{dest, t.offset, t.offset, true};
+    if (rest > 0) {
+        advance_playing(a, rt, sm, motion_set, next, dt * rest);
+        next.prev = t.offset;  // fresh: its events from the offset on fire
+    }
     if (t.duration <= 0.0f) {
-        drop(m, m.cur);
-        m.cur = {dest, t.offset, t.offset, true};
+        drop(m, cut_step(m.cur, 1.0f - rest));
+        m.cur = next;
         m.in_transition = false;
         m.next = Playing{};
         return;
     }
-    m.next = {dest, t.offset, t.offset, true};
+    float elapsed = 0, progress = 0;
+    if (rest > 0) {
+        if (t.fixed_duration) {
+            elapsed = std::fabs(dt) * rest;
+            progress = elapsed / t.duration;
+        } else {
+            progress = std::fabs(span) * rest / t.duration;
+        }
+    }
+    if (progress >= 1.0f) {
+        // The whole blend fits in the rest of the step: the source played until it ended.
+        drop(m, cut_step(m.cur, (1.0f - rest) + rest / progress));
+        m.cur = next;
+        m.in_transition = false;
+        m.next = Playing{};
+        m.progress = 0;
+        return;
+    }
+    m.next = next;
     m.in_transition = true;
-    m.progress = 0;
-    m.elapsed = 0;
+    m.progress = progress;
+    m.elapsed = elapsed;
     m.duration = t.duration;
     m.fixed = t.fixed_duration;
     m.interruption = t.interruption;
@@ -619,6 +680,7 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt) {
     if (m.cur.state < 0) return;
 
     advance_playing(a, rt, sm, motion_set, m.cur, dt);
+    const float progress_before = m.progress;
     if (m.in_transition) {
         advance_playing(a, rt, sm, motion_set, m.next, dt);
         if (m.fixed) {
@@ -634,9 +696,9 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt) {
         const State* st = state_at(sm, m.cur.state);
         int32_t i = pick_transition(rt, sm, sm.any_state, m.cur, cur_loops, m.cur.state);
         if (i >= 0) {
-            begin_transition(a, rt, m, sm, sm.any_state[size_t(i)], true, i);
+            begin_transition(a, rt, m, sm, sm.any_state[size_t(i)], true, i, motion_set, dt);
         } else if (st && (i = pick_transition(rt, sm, st->transitions, m.cur, cur_loops, -1)) >= 0) {
-            begin_transition(a, rt, m, sm, st->transitions[size_t(i)], false, i);
+            begin_transition(a, rt, m, sm, st->transitions[size_t(i)], false, i, motion_set, dt);
         }
         return;
     }
@@ -676,7 +738,7 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt) {
                     m.next = Playing{};
                     m.in_transition = false;
                 }
-                begin_transition(a, rt, m, sm, list[i], src == kAny, int32_t(i));
+                begin_transition(a, rt, m, sm, list[i], src == kAny, int32_t(i), motion_set, dt);
                 return;
             }
             if (active && m.ordered) {
@@ -686,7 +748,9 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt) {
         }
     }
     if (m.progress >= 1.0f) {
-        drop(m, m.cur);
+        // The source's events count up to where the blend ended in this step, not to the step's end.
+        const float inc = m.progress - progress_before;
+        drop(m, cut_step(m.cur, inc > 0 ? (1.0f - progress_before) / inc : 1.0f));
         m.cur = m.next;
         m.next = Playing{};
         m.in_transition = false;
@@ -1384,10 +1448,24 @@ void collect_events(const Animator* a, const Contribution& c, std::vector<Pendin
     }
 }
 
-void accumulate(Slot& s, uint32_t stamp, const float* v, float w, bool discrete_obj, int32_t obj, uint8_t state) {
+// Adds w * v into acc (a quaternion on the hemisphere of what acc holds so far, when `some` is set).
+void add_weighted(const Slot& s, float* acc, bool some, const float* v, float w) {
+    if (s.kind == Kind::Rotation && some) {
+        const float dot = acc[0] * v[0] + acc[1] * v[1] + acc[2] * v[2] + acc[3] * v[3];
+        const float sign = dot < 0 ? -1.0f : 1.0f;
+        for (int i = 0; i < 4; i++) acc[i] += sign * w * v[i];
+    } else {
+        for (int i = 0; i < s.width; i++) acc[i] += w * v[i];
+    }
+}
+
+// `ref`: the clip's reference pose for an additive layer (null otherwise).
+void accumulate(Slot& s, uint32_t stamp, const float* v, const float* ref, float w, bool discrete_obj, int32_t obj,
+                uint8_t state) {
     if (s.layer_stamp != stamp) {
         s.layer_stamp = stamp;
         s.acc[0] = s.acc[1] = s.acc[2] = s.acc[3] = 0;
+        s.ref_acc[0] = s.ref_acc[1] = s.ref_acc[2] = s.ref_acc[3] = 0;
         s.w = 0;
         s.w_state[0] = s.w_state[1] = 0;
         s.obj = 0;
@@ -1403,13 +1481,8 @@ void accumulate(Slot& s, uint32_t stamp, const float* v, float w, bool discrete_
         s.w += w;
         return;
     }
-    if (s.kind == Kind::Rotation && s.w > 0) {
-        const float dot = s.acc[0] * v[0] + s.acc[1] * v[1] + s.acc[2] * v[2] + s.acc[3] * v[3];
-        const float sign = dot < 0 ? -1.0f : 1.0f;
-        for (int i = 0; i < 4; i++) s.acc[i] += sign * w * v[i];
-    } else {
-        for (int i = 0; i < s.width; i++) s.acc[i] += w * v[i];
-    }
+    add_weighted(s, s.acc, s.w > 0, v, w);
+    if (ref) add_weighted(s, s.ref_acc, s.w > 0, ref, w);
     s.w += w;
 }
 
@@ -1454,17 +1527,57 @@ bool animator_visible(const AnimatorRuntime& rt) {
 
 void send_event(GameObject* go, const ClipData& d, const Event& e, const AnimationClip* clip);
 
+// Whether the scene's value of a slot is still the one this Animator last wrote there (as the scene stores it: a
+// bool as on/off, an integer field rounded).
+bool scene_is_ours(const Slot& s, const float* cur, int32_t cur_obj) {
+    if (!s.has_wrote) return false;
+    switch (s.kind) {
+        case Kind::Active:
+        case Kind::BehaviourEnabled:
+        case Kind::RendererEnabled: return (cur[0] > 0.5f) == (s.wrote[0] > 0.5f);
+        case Kind::Sprite:
+        case Kind::MaterialRef:
+        case Kind::ManagedObject: return cur_obj == s.wrote_obj;
+        case Kind::ManagedValue:
+            if (s.vtype == VType::Bool) return (cur[0] > 0.5f) == (s.wrote[0] > 0.5f);
+            if (s.vtype != VType::F32 && s.vtype != VType::F64) return std::lround(cur[0]) == std::lround(s.wrote[0]);
+            break;
+        default: break;
+    }
+    for (int i = 0; i < s.width; i++)
+        if (std::fabs(cur[i] - s.wrote[i]) > 1e-5f * std::max(1.0f, std::fabs(s.wrote[i]))) return false;
+    return true;
+}
+
+// The value under this Animator's upper layers is known (the base layer's result, or the default it writes).
+void set_hold(Slot& s, const float* v, int32_t obj) {
+    std::memcpy(s.hold, v, sizeof s.hold);
+    s.hold_obj = obj;
+    s.hold_valid = true;
+}
+
 // What a property is when no state drives it: its default for the part `wd` (0..1) of the weight whose states write
-// defaults, the value it has in the scene now for the rest (a state without write defaults leaves it as it is).
-void rest_value(const Slot& s, float wd, float v[4], int32_t* obj) {
+// defaults, the value it holds apart from this Animator for the rest (a state without write defaults leaves it
+// alone). That held value is the scene's, except where the scene still shows this Animator's own last write:
+// then it is the value held before (Slot::hold), never the Animator's previous result.
+void rest_value(Slot& s, float wd, float v[4], int32_t* obj) {
     if (wd >= 1.0f) {
         std::memcpy(v, s.def, sizeof s.def);
         *obj = s.def_obj;
+        set_hold(s, s.def, s.def_obj);
         return;
     }
-    Object* o = slot_target(s);
-    if (o) {
-        read_slot(s, o, v, obj);
+    if (Object* o = slot_target(s)) {
+        float cur[4];
+        int32_t cur_obj;
+        read_slot(s, o, cur, &cur_obj);
+        if (!s.hold_valid || !scene_is_ours(s, cur, cur_obj)) {
+            std::memcpy(s.hold, cur, sizeof s.hold);
+            s.hold_obj = cur_obj;
+            s.hold_valid = true;
+        }
+        std::memcpy(v, s.hold, sizeof s.hold);
+        *obj = s.hold_obj;
     } else {
         std::memcpy(v, s.def, sizeof s.def);
         *obj = s.def_obj;
@@ -1527,7 +1640,7 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
     // Stamps mark which pass last touched a slot: one for the frame's result, one per layer pass, never reused.
     const uint32_t out_stamp = ++rt->stamp;
     LayerMotions motions;
-    std::vector<float> values;
+    std::vector<float> values, ref_values;
     std::vector<PendingEvent> events;
     Vector3 root_delta{0, 0, 0};
     float base_wd = 1;  // the base layer's write-defaults weight
@@ -1553,6 +1666,13 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
             values.resize(d.curve_count());
             const float t = clip_time(c, c.nt);
             d.sample(t, values.data());
+            // An additive layer adds each clip's difference from its reference pose, its first frame (Unity's default
+            // additive reference pose).
+            const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
+            if (additive) {
+                ref_values.resize(d.curve_count());
+                d.sample(0.0f, ref_values.data());
+            }
             for (size_t bi = 0; bi < d.bindings.size() && bi < cs->second.size(); bi++) {
                 const int32_t si = cs->second[bi];
                 if (si < 0) continue;
@@ -1567,21 +1687,28 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
                     root_delta.z += (p1.z - p0.z) * w;
                     continue;
                 }
-                float v[4] = {0, 0, 0, 0};
+                float v[4] = {0, 0, 0, 0}, ref[4] = {0, 0, 0, 0};
                 int32_t obj = 0;
+                auto value_of = [&](const std::vector<float>& vals, float* out) {
+                    if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
+                        const Quaternion q = euler_to_quat(vals[b.first_curve], vals[b.first_curve + 1],
+                                                           vals[b.first_curve + 2]);
+                        out[0] = q.x, out[1] = q.y, out[2] = q.z, out[3] = q.w;
+                    } else {
+                        for (int k = 0; k < b.curves && k < 4; k++) out[k] = vals[b.first_curve + uint32_t(k)];
+                        if (s.kind == Kind::Rotation) normalize_quat(out);
+                    }
+                };
                 if (b.is_pptr) {
                     Object* o = d.resolve_pptr(int32_t(std::lround(values[b.first_curve])));
                     obj = o ? o->instance_id : 0;
-                } else if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
-                    const Quaternion q = euler_to_quat(values[b.first_curve], values[b.first_curve + 1],
-                                                       values[b.first_curve + 2]);
-                    v[0] = q.x, v[1] = q.y, v[2] = q.z, v[3] = q.w;
                 } else {
-                    for (int k = 0; k < b.curves && k < 4; k++) v[k] = values[b.first_curve + uint32_t(k)];
-                    if (s.kind == Kind::Rotation) normalize_quat(v);
+                    value_of(values, v);
+                    if (additive) value_of(ref_values, ref);
                 }
                 if (s.layer_stamp != layer_stamp) touched.push_back(si);
-                accumulate(s, layer_stamp, v, c.weight, b.is_pptr, obj, c.state);
+                accumulate(s, layer_stamp, v, additive && !b.is_pptr ? ref : nullptr, c.weight, b.is_pptr, obj,
+                           c.state);
             }
         }
         // This layer's values over the layers below.
@@ -1592,7 +1719,24 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
             float wd_rest = 0;
             for (int k = 0; k < 2; k++)
                 if (motions.state_wd[k]) wd_rest += std::max(0.0f, motions.state_weight[k] - s.w_state[k]);
-            float lv[4];
+            // The layer's value from an accumulation: the weighted values, plus the default for wd_rest.
+            auto layer_value = [&](const float* acc, float* out) {
+                const float total = s.w + wd_rest;
+                if (s.kind == Kind::Rotation) {
+                    const float dot = acc[0] * s.def[0] + acc[1] * s.def[1] + acc[2] * s.def[2] + acc[3] * s.def[3];
+                    const float sign = dot < 0 ? -1.0f : 1.0f;
+                    for (int i = 0; i < 4; i++) out[i] = acc[i] + sign * wd_rest * s.def[i];
+                } else {
+                    for (int i = 0; i < 4; i++) out[i] = acc[i] + wd_rest * s.def[i];
+                }
+                if (total > 0)
+                    for (int i = 0; i < 4; i++) out[i] /= total;
+                else
+                    std::memcpy(out, s.def, sizeof s.def);
+                if (s.kind == Kind::Rotation) normalize_quat(out);
+            };
+            const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
+            float lv[4], ref[4];
             int32_t lobj = s.obj;
             if (s.discrete) {
                 std::memcpy(lv, s.acc, sizeof lv);
@@ -1600,21 +1744,11 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
                     std::memcpy(lv, s.def, sizeof lv);
                     lobj = s.def_obj;
                 }
+                std::memcpy(ref, lv, sizeof ref);
             } else {
-                const float total = s.w + wd_rest;
-                if (s.kind == Kind::Rotation) {
-                    const float dot = s.acc[0] * s.def[0] + s.acc[1] * s.def[1] + s.acc[2] * s.def[2] + s.acc[3] * s.def[3];
-                    const float sign = dot < 0 ? -1.0f : 1.0f;
-                    for (int i = 0; i < 4; i++) lv[i] = s.acc[i] + sign * wd_rest * s.def[i];
-                } else {
-                    for (int i = 0; i < 4; i++) lv[i] = s.acc[i] + wd_rest * s.def[i];
-                }
-                if (total > 0)
-                    for (float& x : lv) x /= total;
-                else
-                    std::memcpy(lv, s.def, sizeof lv);
+                layer_value(s.acc, lv);
+                if (additive) layer_value(s.ref_acc, ref);
             }
-            if (s.kind == Kind::Rotation) normalize_quat(lv);
             const bool below = s.out_stamp == out_stamp;
             float base[4];
             int32_t base_obj;
@@ -1627,13 +1761,27 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
                 std::memcpy(base, s.def, sizeof base);
                 base_obj = s.def_obj;
             }
+            if (l == 0) set_hold(s, lv, lobj);
             float res[4];
             int32_t res_obj = lobj;
             if (l == 0 || (lw >= 1.0f && rt->data->layers[l].blending == kLayerOverride)) {
                 std::memcpy(res, lv, sizeof res);
-            } else if (rt->data->layers[l].blending == kLayerAdditive) {
-                for (int i = 0; i < 4; i++) res[i] = base[i] + (lv[i] - s.def[i]) * lw;
-                if (s.discrete) res_obj = lw >= 0.5f ? lobj : base_obj;
+            } else if (additive) {
+                if (s.discrete) {
+                    std::memcpy(res, base, sizeof res);
+                    res_obj = lw >= 0.5f ? lobj : base_obj;
+                } else if (s.kind == Kind::Rotation) {
+                    // base * (inverse(reference) * value), the difference scaled by the weight from identity.
+                    const Quaternion r{-ref[0], -ref[1], -ref[2], ref[3]};
+                    const Quaternion q = r * Quaternion{lv[0], lv[1], lv[2], lv[3]};
+                    float dq[4] = {q.x * lw, q.y * lw, q.z * lw, (q.w < 0 ? -1.0f : 1.0f) * (1 - lw) + q.w * lw};
+                    normalize_quat(dq);
+                    const Quaternion o = Quaternion{base[0], base[1], base[2], base[3]} * Quaternion{dq[0], dq[1], dq[2], dq[3]};
+                    res[0] = o.x, res[1] = o.y, res[2] = o.z, res[3] = o.w;
+                    normalize_quat(res);
+                } else {
+                    for (int i = 0; i < 4; i++) res[i] = base[i] + (lv[i] - ref[i]) * lw;
+                }
             } else {
                 if (s.kind == Kind::Rotation) {
                     const float dot = base[0] * lv[0] + base[1] * lv[1] + base[2] * lv[2] + base[3] * lv[3];
@@ -1667,7 +1815,7 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
     if (write) {
         std::vector<int32_t> applied_scripts;
         for (size_t si = 0; si < rt->slots.size(); si++) {
-            const Slot& s = rt->slots[si];
+            Slot& s = rt->slots[si];
             if (s.kind == Kind::Root) continue;
             const bool animated = s.out_stamp == out_stamp;
             if (!animated && base_wd <= 0.0f) continue;
@@ -1681,6 +1829,9 @@ void evaluate(Animator* a, float dt, float time_scale, bool unscaled) {
             } else {
                 rest_value(s, base_wd, v, &obj);
             }
+            std::memcpy(s.wrote, v, sizeof s.wrote);
+            s.wrote_obj = obj;
+            s.has_wrote = true;
             const Kind kind = s.kind;
             const int32_t target = s.target;
             const bool changed = write_slot(s, o, v, obj);

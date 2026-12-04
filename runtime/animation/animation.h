@@ -16,7 +16,8 @@
 //      their struct members, object references) and whatever another module registers (register_float_property);
 //      properties of the controller's clips that no playing state animates get their default (the value at bind
 //      time) for the part of the weight whose state writes defaults (each state of a blend its own setting), and
-//      keep their scene value for the rest; a layer at weight 0 changes nothing;
+//      keep what they hold apart from the Animator for the rest (never its own previous result); a layer at
+//      weight 0 changes nothing; an additive layer adds its clips' difference from their first frame;
 //   4. turns a root position curve into root motion when apply_root_motion is set or a script has OnAnimatorMove;
 //   5. fires the AnimationEvents its clips crossed (SendMessage semantics, once per crossing, loops included), also
 //      those of a destination at weight 0 as its transition starts and of a source in the step the blend ends.

@@ -666,6 +666,134 @@ int main() {
         expect(current_state(y) == h("Q"), "the Animator runs on with its new controller");
     }
 
+    // 16. Layers over a base state without write defaults that leaves the property alone: the layers compose over
+    //     what the scene holds apart from the Animator, the same every frame (no feedback from their own result).
+    {
+        auto alpha_clip = [&](const char* name, std::vector<std::pair<float, float>> keys) {
+            auto d = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = h("body");
+            b.attribute = h("m_Color.a");
+            b.type_id = 212;
+            d->bindings.push_back(b);
+            add_streamed_curve(*d, keys, true);
+            return make_clip(name, 1.0f, true, d);
+        };
+        AnimationClip* half = alpha_clip("Half", {{0.0f, 0.5f}});
+        AnimationClip* fade = alpha_clip("Fade", {{0.0f, 0.5f}, {1.0f, 0.0f}});  // 0.5 at its first frame, then less
+        // layers: {blending, weight, clip}; base: Hold (no write defaults) or A (writes defaults) -> B (doesn't).
+        auto rig = [&](const char* name, int32_t blending, float weight, uint32_t clip, bool blend_base,
+                       render::SpriteRenderer** out) {
+            anim::State hold = state("Hold", 0);
+            hold.write_defaults = false;
+            anim::StateMachine sm0, sm1;
+            sm0.states = {hold};
+            if (blend_base) {
+                anim::State wd_on = state("A", 0), wd_off = state("B", 0);
+                wd_off.write_defaults = false;
+                wd_on.transitions = {go_to(1, {when("Go")}, 1.0f)};
+                sm0.states = {wd_on, wd_off};
+            }
+            sm1.states = {state("L", clip)};
+            anim::Layer base, over;
+            over.state_machine = 1;
+            over.default_weight = weight;
+            over.blending = blending;
+            auto* c = make_ctrl({plain, half, fade}, {param("Go", anim::kParamBool)}, {sm0, sm1}, {base, over});
+            GameObject* r = make_go(name, nullptr);
+            GameObject* b = make_go("body", r->transform());
+            *out = new render::SpriteRenderer();
+            b->add_component(*out);
+            auto* x = new Animator();
+            r->add_component(x);
+            x->controller = c;
+            x->ensure_initialized();
+            return x;
+        };
+        render::SpriteRenderer *s_over, *s_add, *s_fade, *s_blend;
+        rig("over", anim::kLayerOverride, 0.5f, 1, false, &s_over);
+        rig("add", anim::kLayerAdditive, 1.0f, 1, false, &s_add);
+        rig("add-fade", anim::kLayerAdditive, 1.0f, 2, false, &s_fade);
+        Animator* xb = rig("blend-base", anim::kLayerOverride, 0.5f, 1, true, &s_blend);
+        std::string seq_over, seq_add, seq_fade, seq_blend;
+        bool over_ok = true, add_ok = true, fade_ok = true, blend_ok = true;
+        for (int i = 1; i <= 6; i++) {
+            if (i == 2) anim::set_bool(xb, int32_t(h("Go")), true);  // A -> B over 1 s from the second frame
+            step(1, 0.1f);
+            char buf[64];
+            std::snprintf(buf, sizeof buf, " %.4f", s_over->color.a);
+            seq_over += buf;
+            std::snprintf(buf, sizeof buf, " %.4f", s_add->color.a);
+            seq_add += buf;
+            std::snprintf(buf, sizeof buf, " %.4f", s_fade->color.a);
+            seq_fade += buf;
+            std::snprintf(buf, sizeof buf, " %.4f", s_blend->color.a);
+            seq_blend += buf;
+            over_ok = over_ok && near(s_over->color.a, 0.75f);
+            add_ok = add_ok && near(s_add->color.a, 1.0f);
+            fade_ok = fade_ok && near(s_fade->color.a, 1.0f - 0.05f * float(i), 2e-3f);
+            blend_ok = blend_ok && near(s_blend->color.a, 0.75f);
+        }
+        std::printf("  alpha per 0.1 s: override w0.5:%s; additive w1 (constant 0.5):%s; additive w1 (0.5 -> 0 over "
+                    "1 s):%s; override w0.5 over a WD -> no-WD blend:%s\n",
+                    seq_over.c_str(), seq_add.c_str(), seq_fade.c_str(), seq_blend.c_str());
+        expect(over_ok, "an override layer at 0.5 over a base without write defaults holds at 0.75");
+        expect(add_ok, "an additive layer of a constant clip adds nothing (its first frame is the reference)");
+        expect(fade_ok, "an additive layer adds the clip's difference from its first frame, without feedback");
+        expect(blend_ok, "a base blend from write defaults to none keeps the layer's result stable");
+        s_add->color.a = 0.4f;  // a script's value
+        step(1, 0.1f);
+        expect(near(s_add->color.a, 0.4f) && near(s_over->color.a, 0.75f),
+               "a value a script sets is what the layers then compose over");
+    }
+
+    // 17. An exit-time transition starts at its exit time, not at the end of the step that crossed it: with steps
+    //     of 0.3 s, A (1 s, exit time 0.5, fixed 0.25 s blend) blends over 0.5 .. 0.75, so A's events at 0.7 fire
+    //     and those at 0.76 and 0.8 don't.
+    for (int k = 0; k < 2; k++) {
+        const float dt = k == 0 ? 0.3f : 1.0f / 60.0f;
+        g_event_counts.clear();
+        AnimationClip* src = event_clip("Src17", 1.0f, false,
+                                        {{0.7f, "OnInBlend"}, {0.76f, "OnJustAfter"}, {0.8f, "OnAfterBlend"}});
+        AnimationClip* dst = event_clip("Dst17", 1.0f, true, {{0.05f, "OnDstEarly"}});
+        anim::StateMachine sm;
+        sm.states = {state("A", 0), state("B", 1)};
+        anim::Transition t;
+        t.destination = 1;
+        t.has_exit_time = true;
+        t.exit_time = 0.5f;
+        t.duration = 0.25f;
+        t.fixed_duration = true;
+        sm.states[0].transitions = {t};
+        Animator* x = make_animator(k == 0 ? "overshoot" : "overshoot-60", make_ctrl({src, dst}, {}, {sm}, {anim::Layer{}}));
+        bool was = false;
+        float began = -1, ended = -1, prog = -1, time = 0;
+        for (int i = 0; i < 200 && ended < 0; i++) {
+            step(1, dt);
+            time += dt;
+            const bool in = anim::is_in_transition(x, 0);
+            if (in && !was) {
+                began = time;
+                anim::TransitionInfo ti;
+                if (anim::transition_info(x, 0, &ti)) prog = ti.normalized_time;
+            }
+            if (!in && was) ended = time;
+            was = in;
+        }
+        std::printf("  dt %.4f: blend seen from %.4f to %.4f, progress at its first step %.3f; events 0.7=%d 0.76=%d "
+                    "0.8=%d dst 0.05=%d\n",
+                    dt, began, ended, prog, g_event_counts["OnInBlend"], g_event_counts["OnJustAfter"],
+                    g_event_counts["OnAfterBlend"], g_event_counts["OnDstEarly"]);
+        expect(g_event_counts["OnInBlend"] == 1 && g_event_counts["OnJustAfter"] == 0 && g_event_counts["OnAfterBlend"] == 0,
+               k == 0 ? "dt 0.3: source events fire only up to where the blend ended (0.75)"
+                      : "dt 1/60: source events fire only up to where the blend ended (0.75)");
+        if (k == 0) {
+            expect(near(prog, 0.4f, 1e-3f), "dt 0.3: the step's 0.1 s after the exit time already counts in the blend");
+            expect(g_event_counts["OnDstEarly"] == 1, "dt 0.3: the destination plays from the exit time too");
+        }
+        x->enabled = false;  // its events stay out of the next case's counts
+    }
+
     delete a2;
     delete layered;
     delete body2;
