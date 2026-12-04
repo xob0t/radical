@@ -254,12 +254,12 @@ if(WIN32)
   target_compile_options(radical_ugui_sprite_test PRIVATE -Wall -Wextra)
   target_link_options(radical_ugui_sprite_test PRIVATE -static)
   add_test(NAME ugui_sprite COMMAND radical_ugui_sprite_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Texture substitution against the engine: binding to the data, own-texel checks, names, readable assets.
   add_executable(radical_sprite_tiled_test tests/render/sprite_tiled_test.cpp)
   target_link_libraries(radical_sprite_tiled_test PRIVATE radical_runtime)
   target_compile_options(radical_sprite_tiled_test PRIVATE -Wall -Wextra)
   target_link_options(radical_sprite_tiled_test PRIVATE -static)
   add_test(NAME sprite_tiled COMMAND radical_sprite_tiled_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  # Texture substitution against the engine: binding to the data, own-texel checks, names, readable assets.
   add_executable(radical_texture_subst_test tests/render/texture_subst_test.cpp)
   target_link_libraries(radical_texture_subst_test PRIVATE radical_runtime)
   target_compile_options(radical_texture_subst_test PRIVATE -Wall -Wextra)
