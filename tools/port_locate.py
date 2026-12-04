@@ -9,7 +9,7 @@ A port keeps a small scripts/locate.py that finds Radical's checkout, loads this
 
     REPO = Path(__file__).resolve().parents[1]
     WORK = REPO / "work"
-    API = {"pipeline": 4, "run_harness": 2, "vita_target": 9, "port_helpers": 1}
+    API = {"pipeline": 4, "run_harness": 3, "vita_target": 9, "port_helpers": 1}
 
     def _radical_root():
         given = os.environ.get("RADICAL_ROOT") or os.environ.get("RADICAL")
