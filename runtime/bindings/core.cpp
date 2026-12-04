@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 
+#include "assets/settings.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/profile.h"
@@ -327,6 +328,29 @@ RADICAL_ICALL("UnityEngine.GameObject::get_activeSelf_Injected(System.IntPtr)", 
 RADICAL_ICALL("UnityEngine.GameObject::get_activeInHierarchy_Injected(System.IntPtr)", bool,
               game_object_get_active_in_hierarchy, (intptr_t self)) {
     return player::active_in_hierarchy(object_cast<GameObject>(self));
+}
+
+// The obsolete GameObject.active: Unity answers it with activeInHierarchy.
+RADICAL_ICALL("UnityEngine.GameObject::get_active_Injected(System.IntPtr)", bool, game_object_get_active, (intptr_t self)) {
+    return player::active_in_hierarchy(object_cast<GameObject>(self));
+}
+
+// --- LayerMask: the TagManager's 32 layer names ------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.LayerMask::NameToLayer_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t,
+              layer_mask_name_to_layer, (ManagedSpanWrapper * name)) {
+    std::string n = managed::to_utf8(name);
+    if (n.empty()) return -1;
+    const std::vector<std::string>& layers = assets::settings().layers;
+    for (size_t i = 0; i < layers.size() && i < 32; i++)
+        if (layers[i] == n) return int32_t(i);
+    return -1;
+}
+
+RADICAL_ICALL("UnityEngine.LayerMask::LayerToName_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              layer_mask_layer_to_name, (int32_t layer, ManagedSpanWrapper* ret)) {
+    const std::vector<std::string>& layers = assets::settings().layers;
+    managed::set_out_string(ret, layer >= 0 && size_t(layer) < layers.size() ? layers[size_t(layer)] : std::string());
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::get_layer_Injected(System.IntPtr)", int32_t, game_object_get_layer, (intptr_t self)) {
