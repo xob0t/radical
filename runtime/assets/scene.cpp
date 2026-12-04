@@ -167,6 +167,8 @@ struct AnimatorData {
     int32_t culling_mode = 0;
     int32_t update_mode = 0;
     bool apply_root_motion = false;
+    bool keep_state_on_disable = false;
+    bool write_defaults_on_disable = false;
 };
 const ser::Field kAnimatorFields[] = {
     {"m_GameObject", ser::FieldKind::Struct, static_cast<uint32_t>(offsetof(AnimatorData, game_object)),
@@ -182,6 +184,10 @@ const ser::Field kAnimatorFields[] = {
      true},
     {"m_ApplyRootMotion", ser::FieldKind::Bool, static_cast<uint32_t>(offsetof(AnimatorData, apply_root_motion)),
      nullptr, nullptr, true},
+    {"m_KeepAnimatorStateOnDisable", ser::FieldKind::Bool,
+     static_cast<uint32_t>(offsetof(AnimatorData, keep_state_on_disable)), nullptr, nullptr, true},
+    {"m_WriteDefaultValuesOnDisable", ser::FieldKind::Bool,
+     static_cast<uint32_t>(offsetof(AnimatorData, write_defaults_on_disable)), nullptr, nullptr, true},
 };
 const ser::FieldTable kAnimatorTable = {"Animator", kAnimatorFields,
                                         sizeof(kAnimatorFields) / sizeof(kAnimatorFields[0])};
@@ -195,6 +201,8 @@ Object* load_animator(ser::ObjectHandle h) {
     a->culling_mode = d.culling_mode;
     a->update_mode = d.update_mode;
     a->apply_root_motion = d.apply_root_motion;
+    a->keep_state_on_disable = d.keep_state_on_disable;
+    a->write_defaults_on_disable = d.write_defaults_on_disable;
     adopt(h, a);
     a->set_avatar(load(h.file, d.avatar));
     a->controller = dynamic_cast<RuntimeAnimatorController*>(load(h.file, d.controller));

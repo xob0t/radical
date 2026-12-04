@@ -271,6 +271,12 @@ public:
     std::vector<ActivationTrackState> activation_tracks;
 };
 
+namespace anim {
+struct ClipData;
+struct ControllerData;
+struct AnimatorRuntime;
+}  // namespace anim
+
 class AnimationClip final : public Object {
 public:
     AnimationClip() : Object(ClassID::AnimationClip, DeferRegister{}) { register_object(); }
@@ -280,6 +286,8 @@ public:
     float sample_rate = 60.0f;
     bool legacy = false;
     bool loop_time = false;
+    // Curves, bindings and events (animation/data.h); null for a clip with none. Shared and immutable once loaded.
+    std::shared_ptr<const anim::ClipData> data;
 };
 
 class RuntimeAnimatorController final : public Object {
@@ -290,29 +298,22 @@ public:
     ~RuntimeAnimatorController() override;
     void on_retire() override;
 
-    struct State {
-        uint32_t name_hash = 0;
-        uint32_t path_hash = 0;
-        uint32_t full_path_hash = 0;
-        uint32_t tag_hash = 0;
-        float speed = 1.0f;
-        bool loop = false;
-        uint32_t clip_index = 0xffffffffu;
-    };
-    struct Layer {
-        uint32_t state_machine_index = 0;
-        uint32_t default_state_index = 0;
-        std::vector<State> states;
-    };
-    std::vector<Layer> layers;
+    // Layers, state machines and parameters (animation/data.h); null for an override controller.
+    std::shared_ptr<const anim::ControllerData> data;
     std::vector<AnimationClip*> clips;
 
     // For AnimatorOverrideController (ClassID 221):
     RuntimeAnimatorController* base_controller = nullptr;
     std::vector<std::pair<AnimationClip*, AnimationClip*>> overrides;
 
-    const std::vector<Layer>& effective_layers() const;
+    // The state machines this controller plays: its own, or its base controller's (override controllers). Null when
+    // there are none.
+    const anim::ControllerData* effective_data() const;
+    // The clip a state's blend tree leaf plays: m_AnimationClips[clip_index] of the controller that owns the state
+    // machine, through every override on the way. Null when absent or destroyed.
     AnimationClip* resolve_clip(uint32_t clip_index) const;
+    // Every clip the controller can play, overrides applied (AnimatorController.animationClips).
+    std::vector<AnimationClip*> all_clips() const;
 };
 
 class Animator final : public Behaviour {
@@ -325,35 +326,21 @@ public:
     int32_t avatar_id = 0;
     Object* avatar() const;
     void set_avatar(Object* o);
-    int32_t culling_mode = 0;
-    int32_t update_mode = 0;  // 0 Normal, 1 AnimatePhysics, 2 UnscaledTime
+    int32_t culling_mode = 0;  // AnimatorCullingMode: 0 AlwaysAnimate, 1 CullUpdateTransforms, 2 CullCompletely
+    int32_t update_mode = 0;   // AnimatorUpdateMode: 0 Normal, 1 Fixed (AnimatePhysics), 2 UnscaledTime
     float speed = 1.0f;
     bool apply_root_motion = false;
+    bool keep_state_on_disable = false;
+    bool write_defaults_on_disable = false;
+    bool fire_events = true;
+    bool log_warnings = true;
 
-    struct LayerState {
-        int32_t state_index = -1;
-        uint32_t state_hash = 0;
-        float normalized_time = 0.0f;
-        int32_t next_state_index = -1;
-        uint32_t next_state_hash = 0;
-        float next_normalized_time = 0.0f;
-        float transition_duration = 0.0f;
-        float transition_time = 0.0f;
-    };
-    std::vector<LayerState> layer_states;
+    // The playing state: parameters, layer states, bindings to the scene (animation/animator.cpp). Made on first
+    // use and dropped when the controller changes or is destroyed.
+    std::shared_ptr<anim::AnimatorRuntime> runtime;
 
+    // Makes the runtime for the controller if it has none (the layers' default states, the default parameters).
     void ensure_initialized();
-    void play(int32_t state_hash, int32_t layer, float normalized_time);
-    void cross_fade_in_fixed_time(int32_t state_hash, float fixed_transition_duration, int32_t layer,
-                                  float fixed_time_offset, float normalized_transition_time);
-    void advance(float dt, float unscaled_dt);
-    bool has_state(int32_t layer, int32_t state_hash) const;
-    bool is_in_transition(int32_t layer) const;
-    float transition_progress(int32_t layer) const;
-    const RuntimeAnimatorController::State* current_state(int32_t layer, float* out_norm_time = nullptr);
-    const RuntimeAnimatorController::State* next_state(int32_t layer, float* out_norm_time = nullptr);
-    AnimationClip* current_clip(int32_t layer, float* out_weight = nullptr);
-    AnimationClip* next_clip(int32_t layer, float* out_weight = nullptr);
 };
 
 // A native object of a class we do not model yet. Keeps identity so later icalls on it

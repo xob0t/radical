@@ -12,6 +12,7 @@
 #include <unordered_set>
 
 #include "assets/asset_objects.h"
+#include "animation/animation.h"
 #include "assets/assets.h"
 #include "assets/managed_fields.h"
 #include "assets/scene.h"
@@ -117,11 +118,6 @@ GameObject* live_game_object(int32_t id) {
 PlayableDirector* live_director(int32_t id) {
     Object* o = find_object(id);
     return (o && o->class_id == ClassID::PlayableDirector) ? static_cast<PlayableDirector*>(o) : nullptr;
-}
-
-Animator* live_animator(int32_t id) {
-    Object* o = find_object(id);
-    return (o && o->class_id == ClassID::Animator) ? static_cast<Animator*>(o) : nullptr;
 }
 
 std::vector<MonoBehaviour*> scripts() {
@@ -1147,20 +1143,8 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
     }
 }
 
-void update_animators() {
-    std::vector<Animator*> anims = objects_of_class<Animator>(ClassID::Animator);
-    std::vector<int32_t> ids;
-    ids.reserve(anims.size());
-    for (Animator* a : anims) ids.push_back(a->instance_id);
-    for (int32_t id : ids) {
-        Animator* a = live_animator(id);
-        if (!a || a->destroying || a->persistent_asset || !a->enabled || !a->game_object ||
-            a->game_object->persistent_asset || a->game_object->destroying)
-            continue;
-        if (!active_in_hierarchy(a->game_object)) continue;
-        a->advance(state.delta_time, state.unscaled_delta_time);
-    }
-}
+// Normal and UnscaledTime Animators (animation/animation.h); AnimatePhysics ones step in FixedUpdate.
+void update_animators() { anim::update(state.delta_time, state.unscaled_delta_time, state.time_scale); }
 
 void update_directors(const std::string& where) {
     std::vector<PlayableDirector*> dirs = objects_of_class<PlayableDirector>(ClassID::PlayableDirector);
@@ -2040,6 +2024,10 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     da->update_mode = sa->update_mode;
                     da->speed = sa->speed;
                     da->apply_root_motion = sa->apply_root_motion;
+                    da->keep_state_on_disable = sa->keep_state_on_disable;
+                    da->write_defaults_on_disable = sa->write_defaults_on_disable;
+                    da->fire_events = sa->fire_events;
+                    da->log_warnings = sa->log_warnings;
                     da->ensure_initialized();
                     dst_c = da;
                     break;
@@ -3190,6 +3178,7 @@ int run(const Options& options) {
             player_loop::begin_fixed_step();
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourFixedUpdate);
             send_all(&Messages::fixed_update, "FixedUpdate", steps ? where + " step " + std::to_string(steps) : where);
+            anim::update_fixed(state.fixed_delta_time, state.time_scale);  // FixedUpdate.DirectorFixedUpdate
             player_loop::run_to(player_loop::Native::ScriptRunDelayedFixedFrameRate);
             tick_coroutines(WaitKind::FixedUpdate, where);
             player_loop::end_fixed_step();

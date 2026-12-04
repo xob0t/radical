@@ -1,0 +1,250 @@
+// What an AnimationClip and an AnimatorController hold once loaded: Unity's runtime ("muscle clip" and "controller
+// constant") layouts, flattened for evaluation. The serialized layouts (6000.0 and 6000.3 are the same here) are in
+// work/typetrees; animation/load.cpp reads them.
+#pragma once
+
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "core/math.h"
+
+namespace radical {
+class Object;
+namespace serialize {
+class SerializedFile;
+}
+}  // namespace radical
+
+namespace radical::anim {
+
+// Unity's property hashes: CRC-32 (zlib's) of the UTF-8 name. Animator.StringToHash, the binding paths
+// ("Child/Grandchild") and attributes ("m_Color.a") all use it.
+uint32_t crc32(const char* s, size_t n);
+inline uint32_t crc32(const std::string& s) { return crc32(s.data(), s.size()); }
+
+// ---- AnimationClip -------------------------------------------------------------------------------------------
+
+// GenericBinding.customType, as Unity 6 numbers it (BindingCustomType).
+enum CustomType : uint8_t {
+    kCustomNone = 0,
+    kCustomTransform = 4,
+    kCustomAnimatorMuscle = 8,
+    kCustomBlendShape = 20,
+    kCustomRenderer = 21,
+    kCustomRendererMaterial = 22,
+    kCustomSpriteRenderer = 23,
+    kCustomMonoBehaviour = 24,
+    kCustomLight = 25,
+    kCustomRendererShadows = 26,
+    kCustomParticleSystem = 27,
+    kCustomRectTransform = 28,
+};
+
+// Transform attributes of a GenericBinding with typeID 4.
+enum TransformAttr : uint32_t { kTransformPosition = 1, kTransformRotation = 2, kTransformScale = 3, kTransformEuler = 4 };
+
+struct Binding {
+    uint32_t path = 0;       // crc32 of the path from the Animator's GameObject ("" = 0)
+    uint32_t attribute = 0;  // crc32 of the property, a TransformAttr, or a custom encoding
+    int32_t type_id = 0;     // Unity class id of the target component (1 = the GameObject itself)
+    uint8_t custom_type = 0;
+    bool is_pptr = false;
+    bool is_int = false;
+    uint8_t curves = 1;      // curves it takes: 3 for position/scale/euler, 4 for a quaternion
+    uint32_t first_curve = 0;
+    int32_t script_file_id = 0;  // MonoBehaviour bindings: the script (PPtr<MonoScript>)
+    int64_t script_path_id = 0;
+};
+
+// One piece of a streamed curve: from `time` on (until the curve's next key) the value is
+// ((a * dt + b) * dt + c) * dt + d with dt = t - time. The first key of each curve is at -FLT_MAX.
+struct Segment {
+    float time, a, b, c, d;
+};
+
+struct Event {
+    float time = 0;
+    std::string function;
+    std::string string_param;
+    int32_t object_file_id = 0;
+    int64_t object_path_id = 0;
+    float float_param = 0;
+    int32_t int_param = 0;
+    int32_t message_options = 0;  // SendMessageOptions: 0 RequireReceiver, 1 DontRequireReceiver
+};
+
+struct ClipData {
+    float start = 0, stop = 0;  // the muscle clip's time range (seconds)
+    bool loop_time = false;
+    // Curve index space: [streamed continuous][streamed discrete][dense][constant], in binding order.
+    uint32_t streamed_count = 0;  // continuous + discrete
+    std::vector<uint32_t> seg_begin;  // per streamed curve, into segs; seg_begin[streamed_count] = segs.size()
+    std::vector<Segment> segs;
+    uint32_t dense_count = 0;
+    int32_t dense_frames = 0;
+    float dense_rate = 0, dense_begin = 0;
+    std::vector<float> dense;  // dense_frames x dense_count samples
+    std::vector<float> constants;
+    std::vector<Binding> bindings;
+    std::vector<Event> events;
+    bool has_root_curve = false;  // a position curve on the Animator's own Transform (generic root motion)
+    int32_t root_binding = -1;
+
+    // pptrCurveMapping: PPtr curve values are indices into it. Resolved on first use (instance ids, 0 = none).
+    serialize::SerializedFile* file = nullptr;
+    struct PPtrRef {
+        int32_t file_id = 0;
+        int64_t path_id = 0;
+    };
+    std::vector<PPtrRef> pptrs;
+    mutable std::mutex resolve_mutex;
+    mutable std::vector<int32_t> pptr_ids;       // instance ids once resolved (0: names nothing)
+    mutable std::vector<uint8_t> pptr_resolved;  // whether pptr_ids[i] has been looked up
+
+    uint32_t curve_count() const { return streamed_count + dense_count + uint32_t(constants.size()); }
+    // Values of every curve at clip-local time t (seconds from `start`), into out[curve_count()].
+    void sample(float t, float* out) const;
+    // One curve's value at time t.
+    float sample_curve(uint32_t curve, float t) const;
+    // The object pptrCurveMapping[index] names (loaded on first use), or null.
+    Object* resolve_pptr(int32_t index) const;
+    // An object a PPtr of the clip's file names (event object parameters, binding scripts), or null.
+    Object* resolve(int32_t file_id, int64_t path_id) const;
+};
+
+// ---- AnimatorController ------------------------------------------------------------------------------------
+
+// AnimatorControllerParameterType.
+enum ParamType : uint32_t { kParamFloat = 1, kParamInt = 3, kParamBool = 4, kParamTrigger = 9 };
+
+struct Parameter {
+    uint32_t hash = 0;
+    uint32_t type = kParamFloat;
+    float default_float = 0;
+    int32_t default_int = 0;
+    bool default_bool = false;
+};
+
+// AnimatorConditionMode.
+enum ConditionMode : uint32_t { kIf = 1, kIfNot = 2, kGreater = 3, kLess = 4, kExitTime = 5, kEquals = 6, kNotEqual = 7 };
+
+struct Condition {
+    uint32_t mode = kIf;
+    uint32_t param = 0;  // parameter hash
+    float threshold = 0;
+    float exit_time = 0;
+};
+
+// TransitionInterruptionSource.
+enum Interruption : int32_t { kInterruptNone = 0, kInterruptSource = 1, kInterruptDestination = 2,
+                              kInterruptSourceThenDestination = 3, kInterruptDestinationThenSource = 4 };
+
+constexpr uint32_t kSelectorBase = 30000;  // destinations at or above it are selectors (sub-state machine entry/exit)
+
+struct Transition {
+    std::vector<Condition> conditions;
+    uint32_t destination = 0;
+    uint32_t full_path_hash = 0;
+    uint32_t name_hash = 0;  // m_ID
+    uint32_t user_name_hash = 0;  // m_UserID
+    float duration = 0;
+    float offset = 0;
+    float exit_time = 0;
+    bool has_exit_time = false;
+    bool fixed_duration = false;
+    bool ordered_interruption = true;
+    bool can_transition_to_self = true;
+    int32_t interruption = kInterruptNone;
+};
+
+struct SelectorTransition {
+    uint32_t destination = 0;
+    std::vector<Condition> conditions;
+};
+
+struct Selector {
+    std::vector<SelectorTransition> transitions;
+    uint32_t full_path_hash = 0;
+    bool is_entry = false;
+};
+
+// BlendTreeType.
+enum BlendType : uint32_t { kBlend1D = 0, kBlendSimpleDirectional2D = 1, kBlendFreeformDirectional2D = 2,
+                            kBlendFreeformCartesian2D = 3, kBlendDirect = 4 };
+
+struct BlendNode {
+    uint32_t type = kBlend1D;
+    uint32_t param_x = 0xffffffffu, param_y = 0xffffffffu;  // parameter hashes
+    std::vector<uint32_t> children;  // node indices; empty for a leaf
+    std::vector<float> thresholds;   // 1D
+    std::vector<Vector2> positions;  // 2D
+    std::vector<uint32_t> direct_params;  // Direct: a weight parameter per child
+    uint32_t clip_index = 0xffffffffu;    // leaf: index into the controller's clips (m_AnimationClips)
+    float duration = 0;
+    float cycle_offset = 0;
+};
+
+struct BlendTree {
+    std::vector<BlendNode> nodes;  // node 0 is the root
+};
+
+struct State {
+    uint32_t name_hash = 0, path_hash = 0, full_path_hash = 0, tag_hash = 0;
+    uint32_t speed_param = 0xffffffffu, time_param = 0xffffffffu, cycle_offset_param = 0xffffffffu;
+    float speed = 1;
+    float cycle_offset = 0;
+    bool loop = false;
+    bool write_defaults = true;
+    std::vector<int32_t> blend_tree_index;  // per motion set (layer m_StateMachineSynchronizedLayerIndex)
+    std::vector<BlendTree> blend_trees;
+    std::vector<Transition> transitions;
+
+    // The motion of a motion set, or null.
+    const BlendTree* tree(uint32_t motion_set) const {
+        if (motion_set >= blend_tree_index.size()) return nullptr;
+        int32_t i = blend_tree_index[motion_set];
+        return i >= 0 && size_t(i) < blend_trees.size() ? &blend_trees[size_t(i)] : nullptr;
+    }
+};
+
+struct StateMachine {
+    std::vector<State> states;
+    std::vector<Transition> any_state;
+    std::vector<Selector> selectors;
+    uint32_t default_state = 0;
+};
+
+// AnimatorLayerBlendingMode.
+enum LayerBlending : int32_t { kLayerOverride = 0, kLayerAdditive = 1 };
+
+struct Layer {
+    uint32_t state_machine = 0;
+    uint32_t motion_set = 0;  // m_StateMachineSynchronizedLayerIndex: which motion of each state this layer plays
+    uint32_t name_hash = 0;   // m_Binding
+    int32_t blending = kLayerOverride;
+    float default_weight = 1;
+    bool synced_affects_timing = false;
+};
+
+struct ControllerData {
+    std::vector<Layer> layers;
+    std::vector<StateMachine> state_machines;
+    std::vector<Parameter> parameters;
+    std::unordered_map<uint32_t, std::string> names;  // m_TOS: hash -> name (state paths, layers, parameters)
+
+    const Parameter* parameter(uint32_t hash) const {
+        for (const Parameter& p : parameters)
+            if (p.hash == hash) return &p;
+        return nullptr;
+    }
+    int32_t parameter_index(uint32_t hash) const {
+        for (size_t i = 0; i < parameters.size(); i++)
+            if (parameters[i].hash == hash) return int32_t(i);
+        return -1;
+    }
+};
+
+}  // namespace radical::anim

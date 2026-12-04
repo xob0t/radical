@@ -1,0 +1,733 @@
+// Loads AnimationClip (74), AnimatorController (91) and AnimatorOverrideController (221) from serialized files.
+//
+// A player's clip keeps only Unity's runtime form ("muscle clip"): the editor curves (m_FloatCurves, m_PPtrCurves,
+// ...) are empty, and every curve lives in m_MuscleClip.m_Clip as streamed (Hermite segments), dense (sampled) and
+// constant data, in that order, bound to the scene by m_ClipBindingConstant.genericBindings. The streamed data is a
+// list of frames: float time, int32 key count, then per key int32 curve index and four floats (the cubic's a, b, c
+// and the value d), the first frame at -FLT_MAX and the last at +inf with no keys. Discrete curves (PPtr and int
+// curves) follow the continuous ones in the streamed data (discreteCurveCount, 2022.1+).
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+
+#include "animation/data.h"
+#include "assets/assets.h"
+#include "core/log.h"
+#include "core/object.h"
+#include "serialize/serialized_file.h"
+
+namespace radical::anim {
+
+uint32_t crc32(const char* s, size_t n) {
+    static uint32_t table[256];
+    static const bool built = [] {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
+            table[i] = c;
+        }
+        return true;
+    }();
+    (void)built;
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < n; i++) crc = table[(crc ^ uint8_t(s[i])) & 0xff] ^ (crc >> 8);
+    return crc ^ 0xffffffffu;
+}
+
+namespace {
+
+namespace ser = serialize;
+namespace u = serialize::unity;
+
+#define OFF(T, m) static_cast<uint32_t>(offsetof(T, m))
+
+// ---- element tables for vectors of scalars ----
+
+const ser::Field kF32Elem[] = {{"", ser::FieldKind::F32, 0}};
+const ser::FieldTable kF32Table = {"float", kF32Elem, 1};
+const ser::ArrayOps kF32Vec = {&kF32Table, ser::vec_resize<std::vector<float>>, ser::vec_at<std::vector<float>>};
+
+const ser::Field kU32Elem[] = {{"", ser::FieldKind::U32, 0}};
+const ser::FieldTable kU32Table = {"uint", kU32Elem, 1};
+const ser::ArrayOps kU32Vec = {&kU32Table, ser::vec_resize<std::vector<uint32_t>>, ser::vec_at<std::vector<uint32_t>>};
+
+const ser::Field kI32Elem[] = {{"", ser::FieldKind::I32, 0}};
+const ser::FieldTable kI32Table = {"int", kI32Elem, 1};
+const ser::ArrayOps kI32Vec = {&kI32Table, ser::vec_resize<std::vector<int32_t>>, ser::vec_at<std::vector<int32_t>>};
+
+const ser::Field kU8Elem[] = {{"", ser::FieldKind::U8, 0}};
+const ser::FieldTable kU8Table = {"bool", kU8Elem, 1};
+const ser::ArrayOps kU8Vec = {&kU8Table, ser::vec_resize<std::vector<uint8_t>>, ser::vec_at<std::vector<uint8_t>>};
+
+const ser::Field kV2Elem[] = {{"x", ser::FieldKind::F32, OFF(Vector2, x)}, {"y", ser::FieldKind::F32, OFF(Vector2, y)}};
+const ser::FieldTable kV2Table = {"Vector2f", kV2Elem, 2};
+const ser::ArrayOps kV2Vec = {&kV2Table, ser::vec_resize<std::vector<Vector2>>, ser::vec_at<std::vector<Vector2>>};
+
+const ser::Field kPPtrElem[] = {{"", ser::FieldKind::Struct, 0, &u::PPtr::kFields}};
+const ser::FieldTable kPPtrTable = {"PPtr", kPPtrElem, 1};
+const ser::ArrayOps kPPtrVec = {&kPPtrTable, ser::vec_resize<std::vector<u::PPtr>>, ser::vec_at<std::vector<u::PPtr>>};
+
+// ---- AnimationClip ----
+
+struct BindingData {
+    uint32_t path = 0, attribute = 0;
+    u::PPtr script;
+    int32_t type_id = 0;
+    uint8_t custom_type = 0, is_pptr = 0, is_int = 0;
+};
+const ser::Field kBindingFields[] = {
+    {"path", ser::FieldKind::U32, OFF(BindingData, path)},
+    {"attribute", ser::FieldKind::U32, OFF(BindingData, attribute)},
+    {"script", ser::FieldKind::Struct, OFF(BindingData, script), &u::PPtr::kFields},
+    {"typeID", ser::FieldKind::I32, OFF(BindingData, type_id)},
+    {"customType", ser::FieldKind::U8, OFF(BindingData, custom_type)},
+    {"isPPtrCurve", ser::FieldKind::U8, OFF(BindingData, is_pptr)},
+    {"isIntCurve", ser::FieldKind::U8, OFF(BindingData, is_int), nullptr, nullptr, true},
+};
+const ser::FieldTable kBindingTable = {"GenericBinding", kBindingFields, sizeof kBindingFields / sizeof kBindingFields[0]};
+const ser::ArrayOps kBindingVec = {&kBindingTable, ser::vec_resize<std::vector<BindingData>>,
+                                   ser::vec_at<std::vector<BindingData>>};
+
+struct EventData {
+    float time = 0;
+    std::string function, data;
+    u::PPtr object;
+    float float_param = 0;
+    int32_t int_param = 0, message_options = 0;
+};
+const ser::Field kEventFields[] = {
+    {"time", ser::FieldKind::F32, OFF(EventData, time)},
+    {"functionName", ser::FieldKind::String, OFF(EventData, function)},
+    {"data", ser::FieldKind::String, OFF(EventData, data)},
+    {"objectReferenceParameter", ser::FieldKind::Struct, OFF(EventData, object), &u::PPtr::kFields},
+    {"floatParameter", ser::FieldKind::F32, OFF(EventData, float_param)},
+    {"intParameter", ser::FieldKind::I32, OFF(EventData, int_param)},
+    {"messageOptions", ser::FieldKind::I32, OFF(EventData, message_options)},
+};
+const ser::FieldTable kEventTable = {"AnimationEvent", kEventFields, sizeof kEventFields / sizeof kEventFields[0]};
+const ser::ArrayOps kEventVec = {&kEventTable, ser::vec_resize<std::vector<EventData>>,
+                                 ser::vec_at<std::vector<EventData>>};
+
+struct ClipRaw {
+    std::string name;
+    bool legacy = false;
+    float sample_rate = 60.0f;
+    float start_time = 0, stop_time = 0;
+    bool loop_time = false;
+    std::vector<uint32_t> streamed;
+    uint32_t streamed_curves = 0;
+    uint32_t discrete_curves = 0;
+    int32_t dense_frames = 0;
+    uint32_t dense_curves = 0;
+    float dense_rate = 0, dense_begin = 0;
+    std::vector<float> dense;
+    std::vector<float> constants;
+    std::vector<BindingData> bindings;
+    std::vector<u::PPtr> pptrs;
+    std::vector<EventData> events;
+};
+#define CLIP "m_MuscleClip.m_Clip.data."
+const ser::Field kClipFields[] = {
+    {"m_Name", ser::FieldKind::String, OFF(ClipRaw, name)},
+    {"m_Legacy", ser::FieldKind::Bool, OFF(ClipRaw, legacy), nullptr, nullptr, true},
+    {"m_SampleRate", ser::FieldKind::F32, OFF(ClipRaw, sample_rate), nullptr, nullptr, true},
+    {"m_MuscleClip.m_StartTime", ser::FieldKind::F32, OFF(ClipRaw, start_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, OFF(ClipRaw, stop_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, OFF(ClipRaw, loop_time), nullptr, nullptr, true},
+    {CLIP "m_StreamedClip.data", ser::FieldKind::Array, OFF(ClipRaw, streamed), nullptr, &kU32Vec, true},
+    {CLIP "m_StreamedClip.curveCount", ser::FieldKind::U32, OFF(ClipRaw, streamed_curves), nullptr, nullptr, true},
+    {CLIP "m_StreamedClip.discreteCurveCount", ser::FieldKind::U32, OFF(ClipRaw, discrete_curves), nullptr, nullptr,
+     true},
+    {CLIP "m_DenseClip.m_FrameCount", ser::FieldKind::I32, OFF(ClipRaw, dense_frames), nullptr, nullptr, true},
+    {CLIP "m_DenseClip.m_CurveCount", ser::FieldKind::U32, OFF(ClipRaw, dense_curves), nullptr, nullptr, true},
+    {CLIP "m_DenseClip.m_SampleRate", ser::FieldKind::F32, OFF(ClipRaw, dense_rate), nullptr, nullptr, true},
+    {CLIP "m_DenseClip.m_BeginTime", ser::FieldKind::F32, OFF(ClipRaw, dense_begin), nullptr, nullptr, true},
+    {CLIP "m_DenseClip.m_SampleArray", ser::FieldKind::Array, OFF(ClipRaw, dense), nullptr, &kF32Vec, true},
+    {CLIP "m_ConstantClip.data", ser::FieldKind::Array, OFF(ClipRaw, constants), nullptr, &kF32Vec, true},
+    {"m_ClipBindingConstant.genericBindings", ser::FieldKind::Array, OFF(ClipRaw, bindings), nullptr, &kBindingVec,
+     true},
+    {"m_ClipBindingConstant.pptrCurveMapping", ser::FieldKind::Array, OFF(ClipRaw, pptrs), nullptr, &kPPtrVec, true},
+    {"m_Events", ser::FieldKind::Array, OFF(ClipRaw, events), nullptr, &kEventVec, true},
+};
+#undef CLIP
+const ser::FieldTable kClipTable = {"AnimationClip", kClipFields, sizeof kClipFields / sizeof kClipFields[0]};
+
+uint8_t curves_of(const BindingData& b) {
+    if (b.type_id == 4 && b.custom_type != kCustomRectTransform) {
+        if (b.attribute == kTransformPosition || b.attribute == kTransformScale || b.attribute == kTransformEuler)
+            return 3;
+        if (b.attribute == kTransformRotation) return 4;
+    }
+    return 1;
+}
+
+float as_float(uint32_t bits) {
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+// Streamed frames -> per-curve segment lists. False (and a log line) on data that doesn't parse.
+bool decode_streamed(const std::vector<uint32_t>& w, uint32_t curves, ClipData& d, const std::string& name) {
+    std::vector<std::vector<Segment>> per(curves);
+    size_t p = 0;
+    while (p + 2 <= w.size()) {
+        const float time = as_float(w[p]);
+        const int32_t keys = int32_t(w[p + 1]);
+        p += 2;
+        if (keys < 0 || p + size_t(keys) * 5 > w.size()) {
+            RWARN("anim", "clip %s: streamed data cut short at word %zu", name.c_str(), p);
+            return false;
+        }
+        for (int32_t k = 0; k < keys; k++, p += 5) {
+            const uint32_t idx = w[p];
+            if (idx >= curves) continue;
+            per[idx].push_back({time, as_float(w[p + 1]), as_float(w[p + 2]), as_float(w[p + 3]), as_float(w[p + 4])});
+        }
+    }
+    d.seg_begin.resize(curves + 1);
+    size_t total = 0;
+    for (auto& v : per) total += v.size();
+    d.segs.reserve(total);
+    for (uint32_t c = 0; c < curves; c++) {
+        d.seg_begin[c] = uint32_t(d.segs.size());
+        d.segs.insert(d.segs.end(), per[c].begin(), per[c].end());
+    }
+    d.seg_begin[curves] = uint32_t(d.segs.size());
+    return true;
+}
+
+Object* load_animation_clip(ser::ObjectHandle h) {
+    ClipRaw r;
+    if (!assets::db().load_into(h, kClipTable, &r)) return nullptr;
+    auto* c = new AnimationClip();
+    c->name = r.name;
+    c->legacy = r.legacy;
+    c->sample_rate = r.sample_rate > 0.0f ? r.sample_rate : 60.0f;
+    c->length = std::max(0.0f, r.stop_time - r.start_time);
+    c->loop_time = r.loop_time;
+
+    auto d = std::make_shared<ClipData>();
+    d->start = r.start_time;
+    d->stop = r.stop_time;
+    d->loop_time = r.loop_time;
+    d->streamed_count = r.streamed_curves + r.discrete_curves;
+    bool ok = decode_streamed(r.streamed, d->streamed_count, *d, r.name);
+    d->dense_count = r.dense_curves;
+    d->dense_frames = r.dense_frames;
+    d->dense_rate = r.dense_rate;
+    d->dense_begin = r.dense_begin;
+    d->dense = std::move(r.dense);
+    if (d->dense_frames < 0 || d->dense.size() < size_t(d->dense_frames) * d->dense_count) {
+        RWARN("anim", "clip %s: dense data has %zu samples for %d frames of %u curves", r.name.c_str(),
+              d->dense.size(), d->dense_frames, d->dense_count);
+        d->dense_frames = d->dense_count ? int32_t(d->dense.size() / d->dense_count) : 0;
+    }
+    d->constants = std::move(r.constants);
+
+    uint32_t next = 0;
+    d->bindings.reserve(r.bindings.size());
+    for (const BindingData& b : r.bindings) {
+        Binding x;
+        x.path = b.path;
+        x.attribute = b.attribute;
+        x.type_id = b.type_id;
+        x.custom_type = b.custom_type;
+        x.is_pptr = b.is_pptr != 0;
+        x.is_int = b.is_int != 0;
+        x.curves = curves_of(b);
+        x.first_curve = next;
+        x.script_file_id = b.script.file_id;
+        x.script_path_id = b.script.path_id;
+        next += x.curves;
+        if (x.type_id == 4 && x.path == 0 && x.attribute == kTransformPosition && x.custom_type != kCustomRectTransform) {
+            d->has_root_curve = true;
+            d->root_binding = int32_t(d->bindings.size());
+        }
+        d->bindings.push_back(x);
+    }
+    if (next != d->curve_count()) {
+        RWARN("anim", "clip %s: bindings take %u curves, the clip has %u (streamed %u, dense %u, constant %zu); not played",
+              r.name.c_str(), next, d->curve_count(), d->streamed_count, d->dense_count, d->constants.size());
+        ok = false;
+    }
+    d->file = h.file;
+    d->pptrs.reserve(r.pptrs.size());
+    for (const u::PPtr& p : r.pptrs) d->pptrs.push_back({p.file_id, p.path_id});
+    d->pptr_ids.assign(d->pptrs.size(), 0);
+    d->pptr_resolved.assign(d->pptrs.size(), 0);
+    d->events.reserve(r.events.size());
+    for (EventData& e : r.events) {
+        Event ev;
+        ev.time = e.time;
+        ev.function = std::move(e.function);
+        ev.string_param = std::move(e.data);
+        ev.object_file_id = e.object.file_id;
+        ev.object_path_id = e.object.path_id;
+        ev.float_param = e.float_param;
+        ev.int_param = e.int_param;
+        ev.message_options = e.message_options;
+        d->events.push_back(std::move(ev));
+    }
+    std::stable_sort(d->events.begin(), d->events.end(), [](const Event& a, const Event& b) { return a.time < b.time; });
+    if (!ok) {
+        d->bindings.clear();
+        d->has_root_curve = false;
+        d->root_binding = -1;
+    }
+    c->data = std::move(d);
+    return c;
+}
+
+// ---- AnimatorController ----
+
+struct ConditionData {
+    uint32_t mode = 0, event = 0;
+    float threshold = 0, exit_time = 0;
+};
+const ser::Field kConditionFields[] = {
+    {"data.m_ConditionMode", ser::FieldKind::U32, OFF(ConditionData, mode)},
+    {"data.m_EventID", ser::FieldKind::U32, OFF(ConditionData, event)},
+    {"data.m_EventThreshold", ser::FieldKind::F32, OFF(ConditionData, threshold)},
+    {"data.m_ExitTime", ser::FieldKind::F32, OFF(ConditionData, exit_time), nullptr, nullptr, true},
+};
+const ser::FieldTable kConditionTable = {"ConditionConstant", kConditionFields, 4};
+const ser::ArrayOps kConditionVec = {&kConditionTable, ser::vec_resize<std::vector<ConditionData>>,
+                                     ser::vec_at<std::vector<ConditionData>>};
+
+struct TransitionData {
+    std::vector<ConditionData> conditions;
+    uint32_t destination = 0, full_path = 0, id = 0, user_id = 0;
+    float duration = 0, offset = 0, exit_time = 0;
+    bool has_exit_time = false, fixed_duration = false;
+    int32_t interruption = 0;
+    bool ordered = true, to_self = true;
+};
+const ser::Field kTransitionFields[] = {
+    {"data.m_ConditionConstantArray", ser::FieldKind::Array, OFF(TransitionData, conditions), nullptr, &kConditionVec,
+     true},
+    {"data.m_DestinationState", ser::FieldKind::U32, OFF(TransitionData, destination)},
+    {"data.m_FullPathID", ser::FieldKind::U32, OFF(TransitionData, full_path), nullptr, nullptr, true},
+    {"data.m_ID", ser::FieldKind::U32, OFF(TransitionData, id), nullptr, nullptr, true},
+    {"data.m_UserID", ser::FieldKind::U32, OFF(TransitionData, user_id), nullptr, nullptr, true},
+    {"data.m_TransitionDuration", ser::FieldKind::F32, OFF(TransitionData, duration)},
+    {"data.m_TransitionOffset", ser::FieldKind::F32, OFF(TransitionData, offset)},
+    {"data.m_ExitTime", ser::FieldKind::F32, OFF(TransitionData, exit_time), nullptr, nullptr, true},
+    {"data.m_HasExitTime", ser::FieldKind::Bool, OFF(TransitionData, has_exit_time), nullptr, nullptr, true},
+    {"data.m_HasFixedDuration", ser::FieldKind::Bool, OFF(TransitionData, fixed_duration), nullptr, nullptr, true},
+    {"data.m_InterruptionSource", ser::FieldKind::I32, OFF(TransitionData, interruption), nullptr, nullptr, true},
+    {"data.m_OrderedInterruption", ser::FieldKind::Bool, OFF(TransitionData, ordered), nullptr, nullptr, true},
+    {"data.m_CanTransitionToSelf", ser::FieldKind::Bool, OFF(TransitionData, to_self), nullptr, nullptr, true},
+};
+const ser::FieldTable kTransitionTable = {"TransitionConstant", kTransitionFields,
+                                          sizeof kTransitionFields / sizeof kTransitionFields[0]};
+const ser::ArrayOps kTransitionVec = {&kTransitionTable, ser::vec_resize<std::vector<TransitionData>>,
+                                      ser::vec_at<std::vector<TransitionData>>};
+
+struct BlendNodeData {
+    uint32_t type = 0, event_x = 0xffffffffu, event_y = 0xffffffffu;
+    std::vector<uint32_t> children;
+    std::vector<float> thresholds;
+    std::vector<Vector2> positions;
+    std::vector<uint32_t> direct;
+    uint32_t clip_id = 0xffffffffu;
+    float duration = 0, cycle_offset = 0;
+};
+const ser::Field kBlendNodeFields[] = {
+    {"data.m_BlendType", ser::FieldKind::U32, OFF(BlendNodeData, type), nullptr, nullptr, true},
+    {"data.m_BlendEventID", ser::FieldKind::U32, OFF(BlendNodeData, event_x), nullptr, nullptr, true},
+    {"data.m_BlendEventYID", ser::FieldKind::U32, OFF(BlendNodeData, event_y), nullptr, nullptr, true},
+    {"data.m_ChildIndices", ser::FieldKind::Array, OFF(BlendNodeData, children), nullptr, &kU32Vec, true},
+    {"data.m_Blend1dData.data.m_ChildThresholdArray", ser::FieldKind::Array, OFF(BlendNodeData, thresholds), nullptr,
+     &kF32Vec, true},
+    {"data.m_Blend2dData.data.m_ChildPositionArray", ser::FieldKind::Array, OFF(BlendNodeData, positions), nullptr,
+     &kV2Vec, true},
+    {"data.m_BlendDirectData.data.m_ChildBlendEventIDArray", ser::FieldKind::Array, OFF(BlendNodeData, direct),
+     nullptr, &kU32Vec, true},
+    {"data.m_ClipID", ser::FieldKind::U32, OFF(BlendNodeData, clip_id), nullptr, nullptr, true},
+    {"data.m_Duration", ser::FieldKind::F32, OFF(BlendNodeData, duration), nullptr, nullptr, true},
+    {"data.m_CycleOffset", ser::FieldKind::F32, OFF(BlendNodeData, cycle_offset), nullptr, nullptr, true},
+};
+const ser::FieldTable kBlendNodeTable = {"BlendTreeNodeConstant", kBlendNodeFields,
+                                         sizeof kBlendNodeFields / sizeof kBlendNodeFields[0]};
+const ser::ArrayOps kBlendNodeVec = {&kBlendNodeTable, ser::vec_resize<std::vector<BlendNodeData>>,
+                                     ser::vec_at<std::vector<BlendNodeData>>};
+
+struct BlendTreeData {
+    std::vector<BlendNodeData> nodes;
+};
+const ser::Field kBlendTreeFields[] = {
+    {"data.m_NodeArray", ser::FieldKind::Array, OFF(BlendTreeData, nodes), nullptr, &kBlendNodeVec, true},
+};
+const ser::FieldTable kBlendTreeTable = {"BlendTreeConstant", kBlendTreeFields, 1};
+const ser::ArrayOps kBlendTreeVec = {&kBlendTreeTable, ser::vec_resize<std::vector<BlendTreeData>>,
+                                     ser::vec_at<std::vector<BlendTreeData>>};
+
+struct StateData {
+    std::vector<TransitionData> transitions;
+    std::vector<int32_t> tree_index;
+    std::vector<BlendTreeData> trees;
+    uint32_t name = 0, path = 0, full_path = 0, tag = 0;
+    uint32_t speed_param = 0xffffffffu, cycle_param = 0xffffffffu, time_param = 0xffffffffu;
+    float speed = 1, cycle_offset = 0;
+    bool write_defaults = true, loop = false;
+};
+const ser::Field kStateFields[] = {
+    {"data.m_TransitionConstantArray", ser::FieldKind::Array, OFF(StateData, transitions), nullptr, &kTransitionVec,
+     true},
+    {"data.m_BlendTreeConstantIndexArray", ser::FieldKind::Array, OFF(StateData, tree_index), nullptr, &kI32Vec, true},
+    {"data.m_BlendTreeConstantArray", ser::FieldKind::Array, OFF(StateData, trees), nullptr, &kBlendTreeVec, true},
+    {"data.m_NameID", ser::FieldKind::U32, OFF(StateData, name), nullptr, nullptr, true},
+    {"data.m_PathID", ser::FieldKind::U32, OFF(StateData, path), nullptr, nullptr, true},
+    {"data.m_FullPathID", ser::FieldKind::U32, OFF(StateData, full_path), nullptr, nullptr, true},
+    {"data.m_TagID", ser::FieldKind::U32, OFF(StateData, tag), nullptr, nullptr, true},
+    {"data.m_SpeedParamID", ser::FieldKind::U32, OFF(StateData, speed_param), nullptr, nullptr, true},
+    {"data.m_CycleOffsetParamID", ser::FieldKind::U32, OFF(StateData, cycle_param), nullptr, nullptr, true},
+    {"data.m_TimeParamID", ser::FieldKind::U32, OFF(StateData, time_param), nullptr, nullptr, true},
+    {"data.m_Speed", ser::FieldKind::F32, OFF(StateData, speed), nullptr, nullptr, true},
+    {"data.m_CycleOffset", ser::FieldKind::F32, OFF(StateData, cycle_offset), nullptr, nullptr, true},
+    {"data.m_WriteDefaultValues", ser::FieldKind::Bool, OFF(StateData, write_defaults), nullptr, nullptr, true},
+    {"data.m_Loop", ser::FieldKind::Bool, OFF(StateData, loop), nullptr, nullptr, true},
+};
+const ser::FieldTable kStateTable = {"StateConstant", kStateFields, sizeof kStateFields / sizeof kStateFields[0]};
+const ser::ArrayOps kStateVec = {&kStateTable, ser::vec_resize<std::vector<StateData>>,
+                                 ser::vec_at<std::vector<StateData>>};
+
+struct SelTransitionData {
+    uint32_t destination = 0;
+    std::vector<ConditionData> conditions;
+};
+const ser::Field kSelTransitionFields[] = {
+    {"data.m_Destination", ser::FieldKind::U32, OFF(SelTransitionData, destination)},
+    {"data.m_ConditionConstantArray", ser::FieldKind::Array, OFF(SelTransitionData, conditions), nullptr,
+     &kConditionVec, true},
+};
+const ser::FieldTable kSelTransitionTable = {"SelectorTransitionConstant", kSelTransitionFields, 2};
+const ser::ArrayOps kSelTransitionVec = {&kSelTransitionTable, ser::vec_resize<std::vector<SelTransitionData>>,
+                                         ser::vec_at<std::vector<SelTransitionData>>};
+
+struct SelectorData {
+    std::vector<SelTransitionData> transitions;
+    uint32_t full_path = 0;
+    bool is_entry = false;
+};
+const ser::Field kSelectorFields[] = {
+    {"data.m_TransitionConstantArray", ser::FieldKind::Array, OFF(SelectorData, transitions), nullptr,
+     &kSelTransitionVec, true},
+    {"data.m_FullPathID", ser::FieldKind::U32, OFF(SelectorData, full_path), nullptr, nullptr, true},
+    {"data.m_IsEntry", ser::FieldKind::Bool, OFF(SelectorData, is_entry), nullptr, nullptr, true},
+};
+const ser::FieldTable kSelectorTable = {"SelectorStateConstant", kSelectorFields, 3};
+const ser::ArrayOps kSelectorVec = {&kSelectorTable, ser::vec_resize<std::vector<SelectorData>>,
+                                    ser::vec_at<std::vector<SelectorData>>};
+
+struct StateMachineData {
+    std::vector<StateData> states;
+    std::vector<TransitionData> any;
+    std::vector<SelectorData> selectors;
+    uint32_t default_state = 0;
+};
+const ser::Field kStateMachineFields[] = {
+    {"data.m_StateConstantArray", ser::FieldKind::Array, OFF(StateMachineData, states), nullptr, &kStateVec, true},
+    {"data.m_AnyStateTransitionConstantArray", ser::FieldKind::Array, OFF(StateMachineData, any), nullptr,
+     &kTransitionVec, true},
+    {"data.m_SelectorStateConstantArray", ser::FieldKind::Array, OFF(StateMachineData, selectors), nullptr,
+     &kSelectorVec, true},
+    {"data.m_DefaultState", ser::FieldKind::U32, OFF(StateMachineData, default_state), nullptr, nullptr, true},
+};
+const ser::FieldTable kStateMachineTable = {"StateMachineConstant", kStateMachineFields, 4};
+const ser::ArrayOps kStateMachineVec = {&kStateMachineTable, ser::vec_resize<std::vector<StateMachineData>>,
+                                        ser::vec_at<std::vector<StateMachineData>>};
+
+struct LayerData {
+    uint32_t state_machine = 0, motion_set = 0, binding = 0;
+    int32_t blending = 0;
+    float weight = 1;
+    bool synced_timing = false;
+};
+const ser::Field kLayerFields[] = {
+    {"data.m_StateMachineIndex", ser::FieldKind::U32, OFF(LayerData, state_machine)},
+    {"data.m_StateMachineSynchronizedLayerIndex", ser::FieldKind::U32, OFF(LayerData, motion_set), nullptr, nullptr,
+     true},
+    {"data.m_Binding", ser::FieldKind::U32, OFF(LayerData, binding), nullptr, nullptr, true},
+    {"data.(int&)m_LayerBlendingMode|data.m_LayerBlendingMode", ser::FieldKind::I32, OFF(LayerData, blending), nullptr,
+     nullptr, true},
+    {"data.m_DefaultWeight", ser::FieldKind::F32, OFF(LayerData, weight), nullptr, nullptr, true},
+    {"data.m_SyncedLayerAffectsTiming", ser::FieldKind::Bool, OFF(LayerData, synced_timing), nullptr, nullptr, true},
+};
+const ser::FieldTable kLayerTable = {"LayerConstant", kLayerFields, sizeof kLayerFields / sizeof kLayerFields[0]};
+const ser::ArrayOps kLayerVec = {&kLayerTable, ser::vec_resize<std::vector<LayerData>>,
+                                 ser::vec_at<std::vector<LayerData>>};
+
+struct ValueData {
+    uint32_t id = 0, type = 0, index = 0;
+};
+const ser::Field kValueFields[] = {
+    {"m_ID", ser::FieldKind::U32, OFF(ValueData, id)},
+    {"m_Type", ser::FieldKind::U32, OFF(ValueData, type)},
+    {"m_Index", ser::FieldKind::U32, OFF(ValueData, index)},
+};
+const ser::FieldTable kValueTable = {"ValueConstant", kValueFields, 3};
+const ser::ArrayOps kValueVec = {&kValueTable, ser::vec_resize<std::vector<ValueData>>,
+                                 ser::vec_at<std::vector<ValueData>>};
+
+struct TosData {
+    uint32_t first = 0;
+    std::string second;
+};
+const ser::Field kTosFields[] = {
+    {"first", ser::FieldKind::U32, OFF(TosData, first)},
+    {"second", ser::FieldKind::String, OFF(TosData, second)},
+};
+const ser::FieldTable kTosTable = {"pair", kTosFields, 2};
+const ser::ArrayOps kTosVec = {&kTosTable, ser::vec_resize<std::vector<TosData>>, ser::vec_at<std::vector<TosData>>};
+
+struct ControllerRaw {
+    std::string name;
+    std::vector<LayerData> layers;
+    std::vector<StateMachineData> machines;
+    std::vector<ValueData> values;
+    std::vector<float> float_values;
+    std::vector<int32_t> int_values;
+    std::vector<uint8_t> bool_values;
+    std::vector<TosData> tos;
+    std::vector<u::PPtr> clips;
+};
+const ser::Field kControllerFields[] = {
+    {"m_Name", ser::FieldKind::String, OFF(ControllerRaw, name)},
+    {"m_Controller.m_LayerArray", ser::FieldKind::Array, OFF(ControllerRaw, layers), nullptr, &kLayerVec, true},
+    {"m_Controller.m_StateMachineArray", ser::FieldKind::Array, OFF(ControllerRaw, machines), nullptr,
+     &kStateMachineVec, true},
+    {"m_Controller.m_Values.data.m_ValueArray", ser::FieldKind::Array, OFF(ControllerRaw, values), nullptr, &kValueVec,
+     true},
+    {"m_Controller.m_DefaultValues.data.m_FloatValues", ser::FieldKind::Array, OFF(ControllerRaw, float_values),
+     nullptr, &kF32Vec, true},
+    {"m_Controller.m_DefaultValues.data.m_IntValues", ser::FieldKind::Array, OFF(ControllerRaw, int_values), nullptr,
+     &kI32Vec, true},
+    {"m_Controller.m_DefaultValues.data.m_BoolValues", ser::FieldKind::Array, OFF(ControllerRaw, bool_values), nullptr,
+     &kU8Vec, true},
+    {"m_TOS", ser::FieldKind::Array, OFF(ControllerRaw, tos), nullptr, &kTosVec, true},
+    {"m_AnimationClips", ser::FieldKind::Array, OFF(ControllerRaw, clips), nullptr, &kPPtrVec, true},
+};
+const ser::FieldTable kControllerTable = {"AnimatorController", kControllerFields,
+                                          sizeof kControllerFields / sizeof kControllerFields[0]};
+
+std::vector<Condition> conditions_of(const std::vector<ConditionData>& v) {
+    std::vector<Condition> out;
+    out.reserve(v.size());
+    for (const ConditionData& c : v) out.push_back({c.mode, c.event, c.threshold, c.exit_time});
+    return out;
+}
+
+Transition transition_of(const TransitionData& t) {
+    Transition x;
+    x.conditions = conditions_of(t.conditions);
+    x.destination = t.destination;
+    x.full_path_hash = t.full_path;
+    x.name_hash = t.id;
+    x.user_name_hash = t.user_id;
+    x.duration = t.duration;
+    x.offset = t.offset;
+    x.exit_time = t.exit_time;
+    x.has_exit_time = t.has_exit_time;
+    x.fixed_duration = t.fixed_duration;
+    x.interruption = t.interruption;
+    x.ordered_interruption = t.ordered;
+    x.can_transition_to_self = t.to_self;
+    return x;
+}
+
+Object* load_animator_controller(ser::ObjectHandle h) {
+    ControllerRaw r;
+    if (!assets::db().load_into(h, kControllerTable, &r)) return nullptr;
+    auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+    ctrl->name = r.name;
+    assets::adopt(h, ctrl);
+    ctrl->clips.reserve(r.clips.size());
+    for (const u::PPtr& p : r.clips) ctrl->clips.push_back(dynamic_cast<AnimationClip*>(assets::load(h.file, p)));
+
+    auto d = std::make_shared<ControllerData>();
+    for (TosData& t : r.tos) d->names.emplace(t.first, std::move(t.second));
+    for (const ValueData& v : r.values) {
+        Parameter p;
+        p.hash = v.id;
+        p.type = v.type;
+        if (v.type == kParamFloat && v.index < r.float_values.size()) p.default_float = r.float_values[v.index];
+        if (v.type == kParamInt && v.index < r.int_values.size()) p.default_int = r.int_values[v.index];
+        if ((v.type == kParamBool || v.type == kParamTrigger) && v.index < r.bool_values.size())
+            p.default_bool = r.bool_values[v.index] != 0;
+        d->parameters.push_back(p);
+    }
+    for (const LayerData& l : r.layers) {
+        Layer x;
+        x.state_machine = l.state_machine;
+        x.motion_set = l.motion_set;
+        x.name_hash = l.binding;
+        x.blending = l.blending;
+        x.default_weight = d->layers.empty() ? 1.0f : l.weight;  // the base layer always weighs 1
+        x.synced_affects_timing = l.synced_timing;
+        d->layers.push_back(x);
+    }
+    for (const StateMachineData& m : r.machines) {
+        StateMachine sm;
+        sm.default_state = m.default_state;
+        for (const StateData& s : m.states) {
+            State st;
+            st.name_hash = s.name;
+            st.path_hash = s.path;
+            st.full_path_hash = s.full_path;
+            st.tag_hash = s.tag;
+            st.speed_param = s.speed_param;
+            st.time_param = s.time_param;
+            st.cycle_offset_param = s.cycle_param;
+            st.speed = s.speed;
+            st.cycle_offset = s.cycle_offset;
+            st.loop = s.loop;
+            st.write_defaults = s.write_defaults;
+            st.blend_tree_index = s.tree_index;
+            for (const BlendTreeData& t : s.trees) {
+                BlendTree bt;
+                for (const BlendNodeData& n : t.nodes) {
+                    BlendNode bn;
+                    bn.type = n.type;
+                    bn.param_x = n.event_x;
+                    bn.param_y = n.event_y;
+                    bn.children = n.children;
+                    bn.thresholds = n.thresholds;
+                    bn.positions = n.positions;
+                    bn.direct_params = n.direct;
+                    bn.clip_index = n.clip_id;
+                    bn.duration = n.duration;
+                    bn.cycle_offset = n.cycle_offset;
+                    bt.nodes.push_back(std::move(bn));
+                }
+                st.blend_trees.push_back(std::move(bt));
+            }
+            for (const TransitionData& t : s.transitions) st.transitions.push_back(transition_of(t));
+            sm.states.push_back(std::move(st));
+        }
+        for (const TransitionData& t : m.any) sm.any_state.push_back(transition_of(t));
+        for (const SelectorData& s : m.selectors) {
+            Selector sel;
+            sel.full_path_hash = s.full_path;
+            sel.is_entry = s.is_entry;
+            for (const SelTransitionData& t : s.transitions)
+                sel.transitions.push_back({t.destination, conditions_of(t.conditions)});
+            sm.selectors.push_back(std::move(sel));
+        }
+        d->state_machines.push_back(std::move(sm));
+    }
+    ctrl->data = std::move(d);
+    return ctrl;
+}
+
+struct OverrideData {
+    u::PPtr original, replacement;
+};
+const ser::Field kOverrideFields[] = {
+    {"m_OriginalClip", ser::FieldKind::Struct, OFF(OverrideData, original), &u::PPtr::kFields},
+    {"m_OverrideClip", ser::FieldKind::Struct, OFF(OverrideData, replacement), &u::PPtr::kFields},
+};
+const ser::FieldTable kOverrideTable = {"AnimationClipOverride", kOverrideFields, 2};
+const ser::ArrayOps kOverrideVec = {&kOverrideTable, ser::vec_resize<std::vector<OverrideData>>,
+                                    ser::vec_at<std::vector<OverrideData>>};
+
+struct OverrideControllerRaw {
+    std::string name;
+    u::PPtr controller;
+    std::vector<OverrideData> clips;
+};
+const ser::Field kOverrideControllerFields[] = {
+    {"m_Name", ser::FieldKind::String, OFF(OverrideControllerRaw, name)},
+    {"m_Controller", ser::FieldKind::Struct, OFF(OverrideControllerRaw, controller), &u::PPtr::kFields, nullptr, true},
+    {"m_Clips", ser::FieldKind::Array, OFF(OverrideControllerRaw, clips), nullptr, &kOverrideVec, true},
+};
+const ser::FieldTable kOverrideControllerTable = {"AnimatorOverrideController", kOverrideControllerFields, 3};
+
+Object* load_animator_override_controller(ser::ObjectHandle h) {
+    OverrideControllerRaw r;
+    if (!assets::db().load_into(h, kOverrideControllerTable, &r)) return nullptr;
+    auto* ctrl = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+    ctrl->name = std::move(r.name);
+    assets::adopt(h, ctrl);
+    ctrl->base_controller = dynamic_cast<RuntimeAnimatorController*>(assets::load(h.file, r.controller));
+    ctrl->overrides.reserve(r.clips.size());
+    for (const OverrideData& ov : r.clips) {
+        auto* orig = dynamic_cast<AnimationClip*>(assets::load(h.file, ov.original));
+        auto* repl = dynamic_cast<AnimationClip*>(assets::load(h.file, ov.replacement));
+        if (orig && repl) ctrl->overrides.push_back({orig, repl});
+    }
+    return ctrl;
+}
+
+const bool g_registered =
+    (assets::register_factory(ClassID::AnimationClip, load_animation_clip),
+     assets::register_factory(ClassID::AnimatorController, load_animator_controller),
+     assets::register_factory(ClassID::AnimatorOverrideController, load_animator_override_controller), true);
+
+}  // namespace
+
+Object* ClipData::resolve(int32_t file_id, int64_t path_id) const {
+    if (!file || path_id == 0) return nullptr;
+    u::PPtr p;
+    p.file_id = file_id;
+    p.path_id = path_id;
+    return assets::load(file, p);
+}
+
+Object* ClipData::resolve_pptr(int32_t index) const {
+    if (index < 0 || size_t(index) >= pptrs.size()) return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(resolve_mutex);
+        if (pptr_resolved[size_t(index)]) {
+            const int32_t id = pptr_ids[size_t(index)];
+            return id ? find_object(id) : nullptr;
+        }
+    }
+    Object* o = resolve(pptrs[size_t(index)].file_id, pptrs[size_t(index)].path_id);
+    std::lock_guard<std::mutex> lock(resolve_mutex);
+    pptr_resolved[size_t(index)] = 1;
+    pptr_ids[size_t(index)] = o ? o->instance_id : 0;
+    return o;
+}
+
+float ClipData::sample_curve(uint32_t curve, float t) const {
+    if (curve < streamed_count) {
+        const uint32_t b = seg_begin[curve], e = seg_begin[curve + 1];
+        if (b == e) return 0.0f;
+        // The last segment that starts at or before t (the first one starts at -FLT_MAX).
+        uint32_t lo = b, hi = e;
+        while (hi - lo > 1) {
+            const uint32_t mid = (lo + hi) / 2;
+            if (segs[mid].time <= t) lo = mid;
+            else hi = mid;
+        }
+        const Segment& s = segs[lo];
+        if (!std::isfinite(s.time) || s.time < -1e30f) return s.d;
+        const float dt = t - s.time;
+        return ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
+    }
+    curve -= streamed_count;
+    if (curve < dense_count) {
+        if (dense_frames <= 0) return 0.0f;
+        float f = (t - dense_begin) * dense_rate;
+        if (!(f > 0.0f)) f = 0.0f;
+        const float last = float(dense_frames - 1);
+        if (f > last) f = last;
+        const int32_t i0 = int32_t(f);
+        const int32_t i1 = std::min(i0 + 1, dense_frames - 1);
+        const float w = f - float(i0);
+        const float v0 = dense[size_t(i0) * dense_count + curve], v1 = dense[size_t(i1) * dense_count + curve];
+        return v0 + (v1 - v0) * w;
+    }
+    curve -= dense_count;
+    return curve < constants.size() ? constants[curve] : 0.0f;
+}
+
+void ClipData::sample(float t, float* out) const {
+    const uint32_t n = curve_count();
+    for (uint32_t i = 0; i < n; i++) out[i] = sample_curve(i, t);
+}
+
+}  // namespace radical::anim
