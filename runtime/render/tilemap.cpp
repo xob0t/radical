@@ -68,12 +68,21 @@ Vector3 grid_inverse_swizzle(int32_t swizzle, const Vector3& v) {
     }
 }
 
+bool GridGeometry::operator==(const GridGeometry& o) const {
+    return cell_size.x == o.cell_size.x && cell_size.y == o.cell_size.y && cell_size.z == o.cell_size.z &&
+           cell_gap.x == o.cell_gap.x && cell_gap.y == o.cell_gap.y && cell_gap.z == o.cell_gap.z && layout == o.layout &&
+           swizzle == o.swizzle;
+}
+
+// The layouts work in the unswizzled frame and the result is swizzled, as Unity does: a Flat Top hexagon grid is the
+// Point Top layout with the YXZ swizzle (cell (3, 4) lands 4 rows across and 3 up, and its cell size is given
+// transposed). Point Top hexagons: odd rows (by the row's parity, negative rows included) shift half a cell right
+// and rows are 3/4 of a cell apart; a hexagon cell's position is its center.
 Vector3 GridGeometry::cell_to_local_interpolated(const Vector3& c) const {
     const Vector3 s{cell_size.x + cell_gap.x, cell_size.y + cell_gap.y, cell_size.z + cell_gap.z};
     Vector3 l{0, 0, 0};
     switch (CellLayout(layout)) {
         case CellLayout::Hexagon: {
-            // Point-top hexagons: odd rows shift half a cell right; rows are 3/4 of a cell apart.
             const int32_t row = int32_t(std::floor(c.y + 0.5f));
             l = {(c.x + ((row & 1) ? 0.5f : 0.0f)) * s.x, c.y * s.y * 0.75f, c.z * s.z};
             break;
@@ -113,9 +122,29 @@ Vector3 GridGeometry::local_to_cell_interpolated(const Vector3& local) const {
 
 Vector3Int GridGeometry::local_to_cell(const Vector3& local) const {
     const Vector3 c = local_to_cell_interpolated(local);
-    if (layout == int32_t(CellLayout::Hexagon))  // nearest cell center
-        return {int32_t(std::floor(c.x + 0.5f)), int32_t(std::floor(c.y + 0.5f)), int32_t(std::floor(c.z + 0.5f))};
-    return {int32_t(std::floor(c.x)), int32_t(std::floor(c.y)), int32_t(std::floor(c.z))};
+    if (layout != int32_t(CellLayout::Hexagon))
+        return {int32_t(std::floor(c.x)), int32_t(std::floor(c.y)), int32_t(std::floor(c.z))};
+    // Hexagons: the cell whose center is nearest, measured in the unswizzled layout frame. The rows above and below
+    // and the neighbors in each row cover every point the rounded guess can miss along the zigzag edges.
+    const Vector3 l = grid_inverse_swizzle(swizzle, local);
+    GridGeometry flat = *this;
+    flat.swizzle = 0;
+    const int32_t gx = int32_t(std::floor(c.x + 0.5f)), gy = int32_t(std::floor(c.y + 0.5f));
+    const int32_t gz = int32_t(std::floor(c.z + 0.5f));
+    Vector3Int best{gx, gy, gz};
+    float best_d = 1e30f;
+    for (int32_t dy = -1; dy <= 1; dy++) {
+        for (int32_t dx = -1; dx <= 1; dx++) {
+            const Vector3Int cand{gx + dx, gy + dy, gz};
+            const Vector3 p = flat.cell_to_local_interpolated({float(cand.x), float(cand.y), float(cand.z)});
+            const float d = (p.x - l.x) * (p.x - l.x) + (p.y - l.y) * (p.y - l.y);
+            if (d < best_d) {
+                best_d = d;
+                best = cand;
+            }
+        }
+    }
+    return best;
 }
 
 // --- Tilemap ------------------------------------------------------------------------------------------------------
@@ -136,6 +165,24 @@ Tilemap::Tile* Tilemap::find(const Vector3Int& p) {
     return it == index.end() ? nullptr : &tiles[it->second];
 }
 
+void Tilemap::touch_cell(const Vector3Int& p) {
+    version++;
+    if (all_dirty) return;
+    // A burst of edits bigger than a rebuild is worth: rebuild everything instead.
+    if (dirty.size() >= 4096) {
+        all_dirty = true;
+        dirty.clear();
+        return;
+    }
+    dirty.push_back(p);
+}
+
+void Tilemap::touch_all() {
+    version++;
+    all_dirty = true;
+    dirty.clear();
+}
+
 Tilemap::Tile& Tilemap::cell(const Vector3Int& p) {
     auto it = index.find(key(p));
     if (it != index.end()) return tiles[it->second];
@@ -146,7 +193,7 @@ Tilemap::Tile& Tilemap::cell(const Vector3Int& p) {
     t.color = add_color({1, 1, 1, 1});
     index.emplace(key(p), uint32_t(tiles.size()));
     tiles.push_back(t);
-    touch();
+    touch_cell(p);
     return tiles.back();
 }
 
@@ -160,13 +207,37 @@ void Tilemap::remove(const Vector3Int& p) {
         index[key(tiles[i].pos)] = i;
     }
     tiles.pop_back();
-    touch();
+    touch_cell(p);
+}
+
+void Tilemap::set_cell(const Vector3Int& p, Object* asset, const CellData& d) {
+    Tile& t = cell(p);
+    t.asset = add_asset(asset);
+    t.sprite = add_sprite(d.sprite);
+    t.color = add_color(d.color);
+    t.matrix = add_matrix(d.matrix);
+    t.flags = d.flags;
+    t.anim_time_shift = 0;
+    t.anim = kNone;
+    if (d.animated && !d.anim.sprites.empty()) {
+        for (size_t i = 0; i < anims.size() && t.anim == kNone; i++) {
+            const Anim& a = anims[i];
+            if (a.sprites == d.anim.sprites && a.speed == d.anim.speed && a.time_offset == d.anim.time_offset &&
+                a.flags == d.anim.flags)
+                t.anim = uint32_t(i);
+        }
+        if (t.anim == kNone) {
+            anims.push_back(d.anim);
+            t.anim = uint32_t(anims.size() - 1);
+        }
+    }
+    touch_cell(p);
 }
 
 void Tilemap::clear() {
     tiles.clear();
     index.clear();
-    touch();
+    touch_all();
 }
 
 uint32_t Tilemap::add_matrix(const Matrix4& m) {
@@ -191,6 +262,20 @@ uint32_t Tilemap::add_sprite(Sprite* s) {
     return uint32_t(sprites.size() - 1);
 }
 
+uint32_t Tilemap::add_asset(Object* asset) {
+    if (!asset) return kNone;
+    for (size_t i = 0; i < assets.size(); i++)
+        if (assets[i] == asset->instance_id) return uint32_t(i);
+    assets.push_back(asset->instance_id);
+    return uint32_t(assets.size() - 1);
+}
+
+Object* Tilemap::asset_of(const Tile& t) const {
+    if (t.asset >= assets.size() || assets[t.asset] == 0) return nullptr;
+    Object* o = find_object(assets[t.asset]);
+    return o && !o->is_destroyed() ? o : nullptr;
+}
+
 Grid* Tilemap::layout_grid() const {
     Transform* t = game_object ? game_object->transform() : nullptr;
     for (; t; t = t->parent) {
@@ -212,9 +297,44 @@ GridGeometry Tilemap::geometry() const {
     return g;
 }
 
+namespace {
+
+Vector3 add(const Vector3& a, const Vector3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+
+Vector3 cell_center(const GridGeometry& g, const Vector3& anchor_local, const Vector3Int& p) {
+    return add(g.cell_to_local_interpolated({float(p.x), float(p.y), float(p.z)}), anchor_local);
+}
+
+}  // namespace
+
 Vector3 Tilemap::cell_center_local(const Vector3Int& p) const {
-    return geometry().cell_to_local_interpolated(
-        {float(p.x) + tile_anchor.x, float(p.y) + tile_anchor.y, float(p.z) + tile_anchor.z});
+    const GridGeometry g = geometry();
+    return cell_center(g, g.cell_to_local_interpolated(tile_anchor), p);
+}
+
+double Tilemap::animation_time(const Tile& t) const {
+    if (t.anim >= anims.size()) return 0;
+    const Anim& a = anims[t.anim];
+    const player::State& st = player::state;
+    // A paused animation holds the time it was set to (from its start time and SetAnimationTime).
+    const double now = (a.flags & 2u) ? 0.0 : ((a.flags & 8u) ? st.unscaled_time : st.time);
+    return now + double(a.time_offset) + double(t.anim_time_shift);
+}
+
+void Tilemap::set_animation_time(Tile& t, double seconds) {
+    if (t.anim >= anims.size()) return;
+    t.anim_time_shift = 0;
+    t.anim_time_shift = float(seconds - animation_time(t));
+    touch_cell(t.pos);
+}
+
+void Tilemap::set_animation_frame(Tile& t, int32_t frame) {
+    if (t.anim >= anims.size()) return;
+    const Anim& a = anims[t.anim];
+    const double fps = double(a.speed) * double(animation_frame_rate);
+    if (fps <= 0.0) return;
+    // A hair into the frame, so the floor in current_frame lands on it.
+    set_animation_time(t, (double(std::max(0, frame)) + 1e-3) / fps);
 }
 
 int32_t Tilemap::current_frame(const Tile& t) const {
@@ -222,13 +342,9 @@ int32_t Tilemap::current_frame(const Tile& t) const {
     const Anim& a = anims[t.anim];
     const int32_t n = int32_t(a.sprites.size());
     if (n <= 0) return -1;
-    if (t.anim_frame_override >= 0) return t.anim_frame_override % n;
-    if (a.flags & 2u) return 0;  // PauseAnimation
-    const player::State& st = player::state;
-    const double now = (a.flags & 8u) ? st.unscaled_time : st.time;
     const double fps = double(a.speed) * double(animation_frame_rate);
     if (fps <= 0.0) return 0;
-    const int64_t f = int64_t(std::floor((now + double(a.time_offset)) * fps));
+    const int64_t f = int64_t(std::floor(animation_time(t) * fps));
     if (a.flags & 1u) return int32_t(std::clamp<int64_t>(f, 0, n - 1));  // LoopOnce
     const int64_t m = f % n;
     return int32_t(m < 0 ? m + n : m);
@@ -243,16 +359,17 @@ Sprite* Tilemap::current_sprite(const Tile& t) const {
 bool Tilemap::local_bounds(Vector3& center, Vector3& extents) const {
     bool any = false;
     Vector3 lo{0, 0, 0}, hi{0, 0, 0};
+    const GridGeometry g = geometry();
+    const Vector3 anchor = g.cell_to_local_interpolated(tile_anchor);
     for (const Tile& t : tiles) {
         Sprite* sp = current_sprite(t);
         if (!sp || sp->is_destroyed()) continue;
-        const Vector3 c = cell_center_local(t.pos);
+        const Vector3 c = cell_center(g, anchor, t.pos);
         const Matrix4 m = orientation_matrix * (t.matrix < matrices.size() ? matrices[t.matrix] : Matrix4::identity());
         for (int i = 0; i < 4; i++) {
             const Vector3 corner{sp->bounds_center.x + ((i & 1) ? 1 : -1) * sp->bounds_extents.x,
                                  sp->bounds_center.y + ((i & 2) ? 1 : -1) * sp->bounds_extents.y, 0};
-            Vector3 p = m.point(corner);
-            p = {p.x + c.x, p.y + c.y, p.z + c.z};
+            const Vector3 p = add(m.point(corner), c);
             if (!any) {
                 lo = hi = p;
                 any = true;
@@ -282,6 +399,15 @@ void Tilemap::compress_bounds() {
     size = {hi.x - lo.x + 1, hi.y - lo.y + 1, hi.z - lo.z + 1};
 }
 
+void Tilemap::resize_bounds() {
+    std::vector<Vector3Int> outside;
+    for (const Tile& t : tiles)
+        if (t.pos.x < origin.x || t.pos.y < origin.y || t.pos.z < origin.z || t.pos.x >= origin.x + size.x ||
+            t.pos.y >= origin.y + size.y || t.pos.z >= origin.z + size.z)
+            outside.push_back(t.pos);
+    for (const Vector3Int& p : outside) remove(p);
+}
+
 // --- TilemapRenderer cache ----------------------------------------------------------------------------------------
 
 struct TilemapRenderer::Cache {
@@ -294,25 +420,40 @@ struct TilemapRenderer::Cache {
     };
     struct Chunk {
         Vector3Int key;
-        std::vector<uint32_t> tiles;          // tile indices, in draw order
-        std::vector<uint32_t> anim_tiles;     // positions in `tiles` of animated tiles
-        std::vector<int32_t> anim_frames;     // the frames the geometry was built with
+        std::vector<Vector3Int> cells;   // in draw order once `sorted`
+        bool sorted = true;
+        bool dirty = true;               // the geometry is missing or stale
+        std::vector<uint32_t> anim_cells;  // positions in `cells` of animated cells (set by a build)
+        std::vector<int32_t> anim_frames;  // the frames the geometry was built with
         std::vector<Vector3> pos;
         std::vector<Vector2> uv;
         std::vector<Color> col;
         std::vector<uint16_t> idx;
         std::vector<Run> runs;
-        Vector3 lo{0, 0, 0}, hi{0, 0, 0};
         bool built = false;
         bool empty = true;
+        Vector3 lo{0, 0, 0}, hi{0, 0, 0};  // the built geometry's bounds (local)
+        int last_used = -1;                // the frame it was last in view
     };
     const Tilemap* tilemap = nullptr;
     uint64_t version = 0;
+    // What the geometry was built with: any change rebuilds everything.
+    GridGeometry geometry;
+    Vector3 anchor{0, 0, 0};
+    Matrix4 orientation = Matrix4::identity();
+    Color color{1, 1, 1, 1};
     Vector3Int chunk_size;
     int32_t sort_order = -1;
-    std::vector<Chunk> chunks;  // in draw order
-    int refreshed_frame = -1;   // refresh_cache ran this frame
-    Vector3 lo{0, 0, 0}, hi{0, 0, 0};  // all chunks
+    float margin = 0;  // the farthest a sprite reaches from its cell center, for bounds before building
+    size_t margin_tables = 0;  // the sprite, animation and matrix table sizes `margin` was computed from
+    std::unordered_map<uint64_t, uint32_t> by_key;  // chunk key -> chunks index
+    std::vector<Chunk> chunks;
+    std::vector<uint32_t> order;  // chunks in draw order
+    bool order_dirty = false;
+    int evicted_frame = -1000;
+    size_t built_count = 0;
+    uint64_t builds = 0;  // chunk geometry builds, all time (tests and stats)
+    std::vector<uint32_t> visible;  // the last prepare_view's chunks in view, in draw order
 };
 
 TilemapRenderer::~TilemapRenderer() {
@@ -343,6 +484,8 @@ void TilemapRenderer::compute_local_bounds(Vector3& center, Vector3& extents) co
 
 namespace {
 
+using Cache = TilemapRenderer::Cache;
+
 // Orders cells as the renderer's SortOrder draws them: the named corner first (z, then rows, then columns).
 bool cell_before(int32_t sort_order, const Vector3Int& a, const Vector3Int& b) {
     if (a.z != b.z) return a.z < b.z;
@@ -353,19 +496,53 @@ bool cell_before(int32_t sort_order, const Vector3Int& a, const Vector3Int& b) {
     return false;
 }
 
+bool draws(const Tilemap::Tile& t) { return t.sprite != Tilemap::kNone || t.anim != Tilemap::kNone; }
+
+Vector3Int chunk_key(const Vector3Int& p, const Vector3Int& cs) {
+    return {floor_div(p.x, cs.x), floor_div(p.y, cs.y), floor_div(p.z, cs.z)};
+}
+
+float sprite_reach(const Sprite* sp) {
+    if (!sp || sp->is_destroyed()) return 0;
+    return std::sqrt((std::fabs(sp->bounds_center.x) + sp->bounds_extents.x) *
+                         (std::fabs(sp->bounds_center.x) + sp->bounds_extents.x) +
+                     (std::fabs(sp->bounds_center.y) + sp->bounds_extents.y) *
+                         (std::fabs(sp->bounds_center.y) + sp->bounds_extents.y));
+}
+
+// The farthest any sprite of the tilemap can reach from its cell center, through the largest scale of the tile
+// matrices and the orientation: bounds of chunks not built yet are their cell centers grown by this.
+float tilemap_margin(const Tilemap& tm) {
+    float reach = 0;
+    for (const Sprite* sp : tm.sprites) reach = std::max(reach, sprite_reach(sp));
+    for (const Tilemap::Anim& a : tm.anims)
+        for (const Sprite* sp : a.sprites) reach = std::max(reach, sprite_reach(sp));
+    auto max_scale = [](const Matrix4& m) {
+        float s = 0;
+        for (int c = 0; c < 3; c++)
+            s = std::max(s, std::sqrt(m.at(0, c) * m.at(0, c) + m.at(1, c) * m.at(1, c) + m.at(2, c) * m.at(2, c)));
+        return s;
+    };
+    float scale = 1, shift = 0;  // the largest scale and translation of the tile matrices
+    for (const Matrix4& m : tm.matrices) {
+        scale = std::max(scale, max_scale(m));
+        shift = std::max(shift, std::sqrt(m.at(0, 3) * m.at(0, 3) + m.at(1, 3) * m.at(1, 3) + m.at(2, 3) * m.at(2, 3)));
+    }
+    return (reach * scale + shift) * std::max(1.0f, max_scale(tm.orientation_matrix)) + 1e-3f;
+}
+
 // Appends a tile's sprite geometry (in the tilemap's local space) and extends the last run or starts one.
-void append_tile(const Tilemap& tm, const Tilemap::Tile& t, Sprite* sp, std::vector<Vector3>& pos,
-                 std::vector<Vector2>& uv, std::vector<Color>& col, std::vector<uint16_t>& idx,
-                 std::vector<TilemapRenderer::Cache::Run>& runs, Vector3& lo, Vector3& hi, bool& empty) {
+void append_tile(const Tilemap& tm, const Vector3& center, const Tilemap::Tile& t, Sprite* sp,
+                 std::vector<Vector3>& pos, std::vector<Vector2>& uv, std::vector<Color>& col,
+                 std::vector<uint16_t>& idx, std::vector<Cache::Run>& runs, Vector3& lo, Vector3& hi, bool& empty) {
     if (!sp || sp->is_destroyed() || sp->positions.empty() || sp->indices.empty()) return;
     const size_t vn = sp->positions.size();
-    using Run = TilemapRenderer::Cache::Run;
     Texture2D* tex = (sp->texture && !sp->texture->is_destroyed()) ? sp->texture : nullptr;
     Texture2D* alpha = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
     // A run's indices are 16-bit, relative to its first vertex.
     if (runs.empty() || runs.back().texture != tex || runs.back().alpha != alpha ||
         (!sp->secondary_textures.empty() && runs.back().sprite != sp) || runs.back().vertex_count + vn > 0xffffu) {
-        Run r;
+        Cache::Run r;
         r.texture = tex;
         r.alpha = alpha;
         r.sprite = sp;
@@ -373,15 +550,13 @@ void append_tile(const Tilemap& tm, const Tilemap::Tile& t, Sprite* sp, std::vec
         r.first_index = uint32_t(idx.size());
         runs.push_back(r);
     }
-    Run& run = runs.back();
+    Cache::Run& run = runs.back();
     const uint32_t base = run.vertex_count;
-    const Vector3 c = tm.cell_center_local(t.pos);
     const Matrix4 m =
         tm.orientation_matrix * (t.matrix < tm.matrices.size() ? tm.matrices[t.matrix] : Matrix4::identity());
     const Color color = mul(t.color < tm.colors.size() ? tm.colors[t.color] : Color{1, 1, 1, 1}, tm.color);
     for (size_t i = 0; i < vn; i++) {
-        Vector3 p = m.point(sp->positions[i]);
-        p = {p.x + c.x, p.y + c.y, p.z + c.z};
+        const Vector3 p = add(m.point(sp->positions[i]), center);
         pos.push_back(p);
         uv.push_back(i < sp->uvs.size() ? sp->uvs[i] : Vector2{0, 0});
         col.push_back(color);
@@ -398,87 +573,167 @@ void append_tile(const Tilemap& tm, const Tilemap::Tile& t, Sprite* sp, std::vec
     run.index_count += uint32_t(sp->indices.size());
 }
 
-void build_chunk(const Tilemap& tm, TilemapRenderer::Cache::Chunk& ch) {
+void free_geometry(Cache& c, Cache::Chunk& ch) {
+    if (ch.built) c.built_count--;
+    ch.built = false;
+    ch.dirty = true;
+    std::vector<Vector3>().swap(ch.pos);
+    std::vector<Vector2>().swap(ch.uv);
+    std::vector<Color>().swap(ch.col);
+    std::vector<uint16_t>().swap(ch.idx);
+    std::vector<Cache::Run>().swap(ch.runs);
+}
+
+void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
     ch.pos.clear();
     ch.uv.clear();
     ch.col.clear();
     ch.idx.clear();
     ch.runs.clear();
     ch.empty = true;
+    ch.anim_cells.clear();
     ch.anim_frames.clear();
-    for (uint32_t ti : ch.tiles) {
-        const Tilemap::Tile& t = tm.tiles[ti];
-        append_tile(tm, t, tm.current_sprite(t), ch.pos, ch.uv, ch.col, ch.idx, ch.runs, ch.lo, ch.hi, ch.empty);
+    for (uint32_t k = 0; k < ch.cells.size(); k++) {
+        const Tilemap::Tile* t = tm.find(ch.cells[k]);
+        if (!t) continue;
+        append_tile(tm, cell_center(c.geometry, c.anchor, t->pos), *t, tm.current_sprite(*t), ch.pos, ch.uv, ch.col,
+                    ch.idx, ch.runs, ch.lo, ch.hi, ch.empty);
+        if (t->anim != Tilemap::kNone) {
+            ch.anim_cells.push_back(k);
+            ch.anim_frames.push_back(tm.current_frame(*t));
+        }
     }
-    for (uint32_t k : ch.anim_tiles) ch.anim_frames.push_back(tm.current_frame(tm.tiles[ch.tiles[k]]));
+    if (!ch.built) c.built_count++;
     ch.built = true;
+    ch.dirty = false;
+    c.builds++;
 }
 
-// Rebuilds the chunk list when the tilemap or the chunking changed; refreshes animated chunks.
-void refresh_cache(TilemapRenderer* r, const Tilemap& tm) {
-    if (!r->cache) r->cache = new TilemapRenderer::Cache();
-    auto& c = *r->cache;
-    const bool same_frame = c.refreshed_frame == frame_number() && c.tilemap == &tm && c.version == tm.version;
-    if (same_frame) return;
-    c.refreshed_frame = frame_number();
+// Whether a built chunk's animated tiles show other frames than the geometry has.
+bool frames_changed(const Tilemap& tm, const Cache::Chunk& ch) {
+    for (size_t k = 0; k < ch.anim_cells.size(); k++) {
+        const Tilemap::Tile* t = tm.find(ch.cells[ch.anim_cells[k]]);
+        if (!t || tm.current_frame(*t) != ch.anim_frames[k]) return true;
+    }
+    return false;
+}
+
+Cache::Chunk& chunk_for(Cache& c, const Vector3Int& key) {
+    auto [it, inserted] = c.by_key.emplace(Tilemap::key(key), uint32_t(c.chunks.size()));
+    if (inserted) {
+        c.chunks.emplace_back();
+        c.chunks.back().key = key;
+        c.order.push_back(it->second);
+        c.order_dirty = true;
+    }
+    return c.chunks[it->second];
+}
+
+// Brings the chunk lists up to date with the tilemap: everything when what the geometry depends on changed, else
+// only the chunks of the cells edited since the last look. Once a frame.
+void refresh_structure(TilemapRenderer* r, Tilemap& tm, int frame) {
+    if (!r->cache) r->cache = new Cache();
+    Cache& c = *r->cache;
+    const GridGeometry g = tm.geometry();
+    const Vector3 anchor = g.cell_to_local_interpolated(tm.tile_anchor);
     const Vector3Int cs{std::max(1, r->chunk_size.x), std::max(1, r->chunk_size.y), std::max(1, r->chunk_size.z)};
-    if (c.tilemap != &tm || c.version != tm.version || c.sort_order != r->sort_order || c.chunk_size.x != cs.x ||
-        c.chunk_size.y != cs.y || c.chunk_size.z != cs.z) {
-        c.tilemap = &tm;
-        c.version = tm.version;
-        c.sort_order = r->sort_order;
-        c.chunk_size = cs;
+    const bool same_inputs = c.tilemap == &tm && c.geometry == g && c.anchor.x == anchor.x && c.anchor.y == anchor.y &&
+                             c.anchor.z == anchor.z && same_matrix(c.orientation, tm.orientation_matrix) &&
+                             c.color.r == tm.color.r && c.color.g == tm.color.g && c.color.b == tm.color.b &&
+                             c.color.a == tm.color.a && c.chunk_size.x == cs.x && c.chunk_size.y == cs.y &&
+                             c.chunk_size.z == cs.z && c.sort_order == r->sort_order;
+    if (same_inputs && c.version == tm.version) return;
+    if (!same_inputs || tm.all_dirty) {
+        for (Cache::Chunk& ch : c.chunks) free_geometry(c, ch);
         c.chunks.clear();
-        std::unordered_map<uint64_t, size_t> by_key;
-        for (uint32_t i = 0; i < tm.tiles.size(); i++) {
-            const Tilemap::Tile& t = tm.tiles[i];
-            if (t.sprite == Tilemap::kNone && t.anim == Tilemap::kNone) continue;
-            const Vector3Int k{floor_div(t.pos.x, cs.x), floor_div(t.pos.y, cs.y), floor_div(t.pos.z, cs.z)};
-            auto [it, inserted] = by_key.emplace(Tilemap::key(k), c.chunks.size());
-            if (inserted) {
-                c.chunks.emplace_back();
-                c.chunks.back().key = k;
+        c.order.clear();
+        c.by_key.clear();
+        c.built_count = 0;
+        c.tilemap = &tm;
+        c.geometry = g;
+        c.anchor = anchor;
+        c.orientation = tm.orientation_matrix;
+        c.color = tm.color;
+        c.chunk_size = cs;
+        c.sort_order = r->sort_order;
+        for (const Tilemap::Tile& t : tm.tiles) {
+            if (!draws(t)) continue;
+            Cache::Chunk& ch = chunk_for(c, chunk_key(t.pos, cs));
+            ch.cells.push_back(t.pos);
+            ch.sorted = false;
+        }
+        c.margin = tilemap_margin(tm);
+        c.margin_tables = tm.sprites.size() + tm.anims.size() + tm.matrices.size();
+        tm.all_dirty = false;
+        tm.dirty.clear();
+    } else if (c.version != tm.version) {
+        for (const Vector3Int& p : tm.dirty) {
+            const Tilemap::Tile* t = tm.find(p);
+            const bool want = t && draws(*t);
+            auto it = c.by_key.find(Tilemap::key(chunk_key(p, cs)));
+            if (!want && it == c.by_key.end()) continue;
+            Cache::Chunk& ch = chunk_for(c, chunk_key(p, cs));
+            auto at = std::find_if(ch.cells.begin(), ch.cells.end(),
+                                   [&](const Vector3Int& q) { return q.x == p.x && q.y == p.y && q.z == p.z; });
+            if (want && at == ch.cells.end()) {
+                ch.cells.push_back(p);
+                ch.sorted = false;
+            } else if (!want && at != ch.cells.end()) {
+                ch.cells.erase(at);
             }
-            c.chunks[it->second].tiles.push_back(i);
+            ch.dirty = true;
         }
-        const int32_t so = r->sort_order;
-        std::sort(c.chunks.begin(), c.chunks.end(),
-                  [so](const auto& a, const auto& b) { return cell_before(so, a.key, b.key); });
-        for (auto& ch : c.chunks) {
-            std::sort(ch.tiles.begin(), ch.tiles.end(),
-                      [&](uint32_t a, uint32_t b) { return cell_before(so, tm.tiles[a].pos, tm.tiles[b].pos); });
-            for (uint32_t k = 0; k < ch.tiles.size(); k++)
-                if (tm.tiles[ch.tiles[k]].anim != Tilemap::kNone) ch.anim_tiles.push_back(k);
-        }
+        tm.dirty.clear();
+    }
+    const size_t tables = tm.sprites.size() + tm.anims.size() + tm.matrices.size();
+    if (tables != c.margin_tables) {  // edits may have brought new sprites or matrices
+        c.margin = std::max(c.margin, tilemap_margin(tm));
+        c.margin_tables = tables;
+    }
+    c.version = tm.version;
+    const int32_t so = c.sort_order;
+    for (Cache::Chunk& ch : c.chunks) {
+        if (ch.sorted) continue;
+        std::sort(ch.cells.begin(), ch.cells.end(), [so](const Vector3Int& a, const Vector3Int& b) {
+            return cell_before(so, a, b);
+        });
+        ch.sorted = true;
+    }
+    if (c.order_dirty) {
+        std::sort(c.order.begin(), c.order.end(),
+                  [&](uint32_t a, uint32_t b) { return cell_before(so, c.chunks[a].key, c.chunks[b].key); });
+        c.order_dirty = false;
+    }
+}
+
+// A chunk's local bounds: its geometry's, or (not built, or stale) its cell centers grown by the sprites' reach.
+bool chunk_bounds(const Cache& c, const Cache::Chunk& ch, Vector3& lo, Vector3& hi) {
+    if (ch.cells.empty()) return false;
+    if (ch.built && !ch.dirty) {
+        if (ch.empty) return false;
+        lo = ch.lo;
+        hi = ch.hi;
+        return true;
     }
     bool any = false;
-    for (auto& ch : c.chunks) {
-        if (!ch.built) {
-            build_chunk(tm, ch);
-        } else {
-            for (size_t k = 0; k < ch.anim_tiles.size(); k++) {
-                if (tm.current_frame(tm.tiles[ch.tiles[ch.anim_tiles[k]]]) != ch.anim_frames[k]) {
-                    build_chunk(tm, ch);
-                    break;
-                }
-            }
-        }
-        if (ch.empty) continue;
+    for (const Vector3Int& p : ch.cells) {
+        const Vector3 q = cell_center(c.geometry, c.anchor, p);
         if (!any) {
-            c.lo = ch.lo;
-            c.hi = ch.hi;
+            lo = hi = q;
             any = true;
         } else {
-            c.lo = {std::min(c.lo.x, ch.lo.x), std::min(c.lo.y, ch.lo.y), std::min(c.lo.z, ch.lo.z)};
-            c.hi = {std::max(c.hi.x, ch.hi.x), std::max(c.hi.y, ch.hi.y), std::max(c.hi.z, ch.hi.z)};
+            lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
+            hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
         }
     }
-    if (!any) c.lo = c.hi = {0, 0, 0};
+    lo = {lo.x - c.margin, lo.y - c.margin, lo.z - c.margin};
+    hi = {hi.x + c.margin, hi.y + c.margin, hi.z + c.margin};
+    return true;
 }
 
-// Whether a local-space box is inside the camera's view (clip space), conservatively.
+// Whether a local-space box is inside the view (clip space), conservatively.
 bool box_visible(const Matrix4& local_to_clip, const Vector3& lo, const Vector3& hi) {
-    float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+    float mn[2] = {1e30f, 1e30f}, mx[2] = {-1e30f, -1e30f};
     for (int i = 0; i < 8; i++) {
         const float p[4] = {(i & 1) ? hi.x : lo.x, (i & 2) ? hi.y : lo.y, (i & 4) ? hi.z : lo.z, 1.0f};
         float o[4];
@@ -495,6 +750,24 @@ bool box_visible(const Matrix4& local_to_clip, const Vector3& lo, const Vector3&
     return !(mx[0] < -1.0f || mn[0] > 1.0f || mx[1] < -1.0f || mn[1] > 1.0f);
 }
 
+// Gives back the geometry of chunks out of view for more than maxFrameAge frames, least recently used first, while
+// more than maxChunkCount chunks are built. Once a frame.
+void evict(TilemapRenderer* r, int frame) {
+    Cache& c = *r->cache;
+    if (c.evicted_frame == frame) return;
+    c.evicted_frame = frame;
+    const size_t cap = size_t(std::max(0, r->max_chunk_count));
+    if (c.built_count <= cap) return;
+    std::vector<uint32_t> old;
+    for (uint32_t i = 0; i < c.chunks.size(); i++)
+        if (c.chunks[i].built && frame - c.chunks[i].last_used > std::max(0, r->max_frame_age)) old.push_back(i);
+    std::sort(old.begin(), old.end(), [&](uint32_t a, uint32_t b) { return c.chunks[a].last_used < c.chunks[b].last_used; });
+    for (uint32_t i : old) {
+        if (c.built_count <= cap) break;
+        free_geometry(c, c.chunks[i]);
+    }
+}
+
 Material* tilemap_material(const TilemapRenderer* r) {
     Material* mat = r->active_material(0);
     if (!mat) mat = default_sprite_material();
@@ -504,7 +777,7 @@ Material* tilemap_material(const TilemapRenderer* r) {
 }
 
 void submit_run(const TilemapRenderer* r, Material* mat, const Matrix4& world, const Vector3* pos, const Vector2* uv,
-                const Color* col, const uint16_t* idx, const TilemapRenderer::Cache::Run& run) {
+                const Color* col, const uint16_t* idx, const Cache::Run& run) {
     if (run.index_count == 0 || run.vertex_count == 0) return;
     static PropertySheet overrides;
     if (r->has_property_block) overrides = r->property_block;
@@ -564,7 +837,53 @@ bool renderer_drawable(const TilemapRenderer* r, uint32_t mask) {
     return player::active_in_hierarchy(r->game_object);
 }
 
+Matrix4 renderer_world(const TilemapRenderer* r) {
+    Transform* t = r->game_object ? r->game_object->transform() : nullptr;
+    return t ? transform_local_to_world(t) : Matrix4::identity();
+}
+
+Matrix4 local_to_clip_for(Camera* cam, const Matrix4& world) {
+    return camera_projection(cam) * camera_world_to_camera(cam) * world;
+}
+
 }  // namespace
+
+size_t tilemap_prepare_view(TilemapRenderer* r, const Matrix4& local_to_clip, int frame, bool build) {
+    Tilemap* tm = r ? r->tilemap() : nullptr;
+    if (!tm) return 0;
+    refresh_structure(r, *tm, frame);
+    evict(r, frame);
+    Cache& c = *r->cache;
+    c.visible.clear();
+    for (uint32_t i : c.order) {
+        Cache::Chunk& ch = c.chunks[i];
+        Vector3 lo, hi;
+        if (!chunk_bounds(c, ch, lo, hi) || !box_visible(local_to_clip, lo, hi)) continue;
+        // Only chunks in view are (re)built, and an animated chunk only while it's in view.
+        if (build && (!ch.built || ch.dirty || frames_changed(*tm, ch))) build_chunk(c, *tm, ch);
+        if (build && ch.empty) continue;
+        ch.last_used = frame;
+        c.visible.push_back(i);
+    }
+    return c.visible.size();
+}
+
+TilemapCacheStats tilemap_cache_stats(const TilemapRenderer* r) {
+    TilemapCacheStats s;
+    if (!r || !r->cache) return s;
+    s.chunks = r->cache->chunks.size();
+    s.built = r->cache->built_count;
+    s.builds = r->cache->builds;
+    s.visible = r->cache->visible.size();
+    return s;
+}
+
+void tilemap_visible_cells(const TilemapRenderer* r, std::vector<Vector3Int>& out) {
+    out.clear();
+    if (!r || !r->cache) return;
+    for (uint32_t ci : r->cache->visible)
+        out.insert(out.end(), r->cache->chunks[ci].cells.begin(), r->cache->chunks[ci].cells.end());
+}
 
 void collect_tilemap_items(Camera* cam, std::vector<TilemapItem>& out) {
     const auto& renderers = objects_of_class_raw(ClassID::TilemapRenderer);
@@ -577,28 +896,46 @@ void collect_tilemap_items(Camera* cam, std::vector<TilemapItem>& out) {
         Material* mat = r->active_material(0);
         if (!mat) mat = default_sprite_material();
         const int32_t q = mat ? mat->queue() : 3000;
-        Transform* t = r->game_object->transform();
-        if (r->mode == 1) {  // Individual
-            for (uint32_t i = 0; i < tm->tiles.size(); i++) {
-                const Tilemap::Tile& tile = tm->tiles[i];
-                if (tile.sprite == Tilemap::kNone && tile.anim == Tilemap::kNone) continue;
-                const Vector3 c = tm->cell_center_local(tile.pos);
-                TilemapItem it;
-                it.renderer = r;
-                it.tile = i;
-                it.world_pos = t ? t->transform_point(c) : c;
-                it.queue = q;
-                out.push_back(it);
+        const Matrix4 world = renderer_world(r);
+        // Culled here: only renderers (and, Individual mode, tiles) with chunks in view become items.
+        if (tilemap_prepare_view(r, local_to_clip_for(cam, world), frame_number(), false) == 0) continue;
+        const Cache& c = *r->cache;
+        if (r->mode == 1) {
+            // Individual: the tiles of the chunks in view, emitted in sort order; the 2D sort is stable, so tiles at
+            // the same depth keep it.
+            static std::vector<Vector3Int> cells;
+            tilemap_visible_cells(r, cells);
+            out.reserve(out.size() + cells.size());
+            for (const Vector3Int& p : cells) {
+                auto it = tm->index.find(Tilemap::key(p));
+                if (it == tm->index.end()) continue;
+                TilemapItem item;
+                item.renderer = r;
+                item.tile = it->second;
+                item.world_pos = world.point(cell_center(c.geometry, c.anchor, p));
+                item.queue = q;
+                out.push_back(item);
             }
         } else {
-            refresh_cache(r, *tm);
-            const Vector3 c{(r->cache->lo.x + r->cache->hi.x) * 0.5f, (r->cache->lo.y + r->cache->hi.y) * 0.5f,
-                            (r->cache->lo.z + r->cache->hi.z) * 0.5f};
-            TilemapItem it;
-            it.renderer = r;
-            it.world_pos = t ? t->transform_point(c) : c;
-            it.queue = q;
-            out.push_back(it);
+            Vector3 lo{0, 0, 0}, hi{0, 0, 0};
+            bool any = false;
+            for (uint32_t ci : c.visible) {
+                Vector3 a, b;
+                if (!chunk_bounds(c, c.chunks[ci], a, b)) continue;
+                if (!any) {
+                    lo = a;
+                    hi = b;
+                    any = true;
+                } else {
+                    lo = {std::min(lo.x, a.x), std::min(lo.y, a.y), std::min(lo.z, a.z)};
+                    hi = {std::max(hi.x, b.x), std::max(hi.y, b.y), std::max(hi.z, b.z)};
+                }
+            }
+            TilemapItem item;
+            item.renderer = r;
+            item.world_pos = world.point({(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f});
+            item.queue = q;
+            out.push_back(item);
         }
     }
 }
@@ -609,15 +946,14 @@ void draw_tilemap(Camera* cam, TilemapRenderer* r, const uint32_t* tiles, size_t
     if (!tm) return;
     Material* mat = tilemap_material(r);
     if (!mat) return;
-    Transform* t = r->game_object ? r->game_object->transform() : nullptr;
-    const Matrix4 world = t ? transform_local_to_world(t) : Matrix4::identity();
+    const Matrix4 world = renderer_world(r);
 
     if (tiles) {  // Individual mode: build the given tiles now (they are adjacent in the sorted list)
         static std::vector<Vector3> pos;
         static std::vector<Vector2> uv;
         static std::vector<Color> col;
         static std::vector<uint16_t> idx;
-        static std::vector<TilemapRenderer::Cache::Run> runs;
+        static std::vector<Cache::Run> runs;
         pos.clear();
         uv.clear();
         col.clear();
@@ -625,22 +961,23 @@ void draw_tilemap(Camera* cam, TilemapRenderer* r, const uint32_t* tiles, size_t
         runs.clear();
         Vector3 lo, hi;
         bool empty = true;
+        const GridGeometry g = tm->geometry();
+        const Vector3 anchor = g.cell_to_local_interpolated(tm->tile_anchor);
         for (size_t i = 0; i < tile_count; i++) {
             if (tiles[i] >= tm->tiles.size()) continue;
             const Tilemap::Tile& tile = tm->tiles[tiles[i]];
-            append_tile(*tm, tile, tm->current_sprite(tile), pos, uv, col, idx, runs, lo, hi, empty);
+            append_tile(*tm, cell_center(g, anchor, tile.pos), tile, tm->current_sprite(tile), pos, uv, col, idx, runs,
+                        lo, hi, empty);
         }
         for (const auto& run : runs) submit_run(r, mat, world, pos.data(), uv.data(), col.data(), idx.data(), run);
         return;
     }
 
-    refresh_cache(r, *tm);
-    const bool cull = cam && !cam->is_destroyed();
-    const Matrix4 local_to_clip =
-        cull ? camera_projection(cam) * camera_world_to_camera(cam) * world : Matrix4::identity();
-    for (const auto& ch : r->cache->chunks) {
-        if (ch.empty) continue;
-        if (cull && !box_visible(local_to_clip, ch.lo, ch.hi)) continue;
+    const Matrix4 local_to_clip = cam && !cam->is_destroyed() ? local_to_clip_for(cam, world) : Matrix4::identity();
+    tilemap_prepare_view(r, local_to_clip, frame_number(), true);
+    const Cache& c = *r->cache;
+    for (uint32_t i : c.visible) {
+        const Cache::Chunk& ch = c.chunks[i];
         for (const auto& run : ch.runs)
             submit_run(r, mat, world, ch.pos.data(), ch.uv.data(), ch.col.data(), ch.idx.data(), run);
     }
@@ -650,8 +987,9 @@ void invalidate_tilemap_geometry() {
     for (Object* o : objects_of_class_raw(ClassID::TilemapRenderer)) {
         auto* r = static_cast<TilemapRenderer*>(o);
         if (r->cache) {
+            for (Cache::Chunk& ch : r->cache->chunks) free_geometry(*r->cache, ch);
             r->cache->version = 0;
-            r->cache->chunks.clear();
+            r->cache->tilemap = nullptr;  // the next look rebuilds the chunk lists too
         }
     }
 }
@@ -666,7 +1004,7 @@ void forget_sprite_in_tilemaps(const Sprite* s) {
         for (auto& a : tm->anims)
             for (Sprite*& sp : a.sprites)
                 if (sp == s) sp = nullptr, hit = true;
-        if (hit) tm->touch();
+        if (hit) tm->touch_all();
     }
     // Chunk runs keep the sprite (for its secondary textures) and its textures: drop them all.
     invalidate_tilemap_geometry();
@@ -862,8 +1200,14 @@ Object* load_tilemap(ser::ObjectHandle h) {
     };
     tm->sprites.reserve(d.sprites.size());
     for (const PPtrRef& r : d.sprites) tm->sprites.push_back(dynamic_cast<Sprite*>(load_ref(r)));
-    for (const PPtrRef& r : d.assets) tm->assets.push_back(load_ref(r));
-    for (const PPtrRef& r : d.objects) tm->objects_to_instantiate.push_back(load_ref(r));
+    for (const PPtrRef& r : d.assets) {
+        Object* o = load_ref(r);
+        tm->assets.push_back(o ? o->instance_id : 0);
+    }
+    for (const PPtrRef& r : d.objects) {
+        Object* o = load_ref(r);
+        tm->objects_to_instantiate.push_back(o ? o->instance_id : 0);
+    }
     for (const MatrixRef& r : d.matrices) tm->matrices.push_back(r.m);
     for (const ColorRef& r : d.colors) tm->colors.push_back({r.c.r, r.c.g, r.c.b, r.c.a});
     if (tm->matrices.empty()) tm->matrices.push_back(Matrix4::identity());

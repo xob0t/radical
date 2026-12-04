@@ -2,12 +2,15 @@
 // RuleTile, AnimatedTile or any other TileBase produced in the editor are stored resolved: sprite, color, matrix,
 // flags and animation frames per cell) and drawn through the same transient sprite path as SpriteRenderer.
 //
-// Drawing: a TilemapRenderer in Chunk mode is one item of its camera's sorted 2D list (sorting layer, order,
-// distance), whose tiles are grouped into chunks of chunkSize cells. Each chunk's vertices are built once in the
-// tilemap's local space, in the renderer's sort order, and split into runs of one texture; they are rebuilt
-// only when the tilemap changes or one of the chunk's animated tiles shows another frame. Chunks outside an
-// orthographic camera's view are skipped. In Individual mode every tile is its own sorted item, as a
-// SpriteRenderer would be, and consecutive tiles of one renderer are drawn together.
+// Drawing: the renderer groups the cells into chunks of chunkSize cells. A chunk outside the camera's view is
+// skipped before anything is built. A visible chunk's vertices are built in the tilemap's local space, in the
+// renderer's sort order, split into runs of one texture, and kept until one of its cells changes (each edit marks
+// only its own chunk) or, for a chunk drawn on screen, one of its animated tiles shows another frame. Chunks not
+// drawn for maxFrameAge frames give their geometry back once more than maxChunkCount are built. A grid, anchor,
+// orientation, color, chunk size or sort order change rebuilds everything. In Chunk mode the renderer is one item
+// of its camera's sorted 2D list (sorting layer, order, distance); in Individual mode every visible tile is its own
+// item, as a SpriteRenderer would be, emitted in sort order so tiles at the same depth keep it, and consecutive
+// tiles of one renderer are drawn together.
 #pragma once
 
 #include <cstdint>
@@ -45,6 +48,7 @@ struct GridGeometry {
     int32_t layout = 0;
     int32_t swizzle = 0;
 
+    bool operator==(const GridGeometry& o) const;
     Vector3 cell_to_local_interpolated(const Vector3& cell) const;
     Vector3 local_to_cell_interpolated(const Vector3& local) const;
     Vector3Int local_to_cell(const Vector3& local) const;
@@ -63,11 +67,11 @@ public:
         uint32_t sprite = 0;  // into sprites; kNone for no sprite
         uint32_t matrix = 0;
         uint32_t color = 0;
-        uint32_t asset = kNone;
+        uint32_t asset = kNone;  // into assets
         uint32_t object_to_instantiate = kNone;
         uint32_t flags = 0;
         uint32_t anim = kNone;  // into anims
-        int32_t anim_frame_override = -1;  // SetAnimationFrame
+        float anim_time_shift = 0;  // seconds SetAnimationTime/SetAnimationFrame moved this cell's animation clock
     };
     struct Anim {
         std::vector<Sprite*> sprites;
@@ -82,8 +86,10 @@ public:
     std::vector<Sprite*> sprites;
     std::vector<Matrix4> matrices;
     std::vector<Color> colors;
-    std::vector<Object*> assets;
-    std::vector<Object*> objects_to_instantiate;
+    // Tile assets and objects to instantiate by instance id: a runtime TileBase can be destroyed while cells
+    // still name it, and then resolves to null.
+    std::vector<int32_t> assets;
+    std::vector<int32_t> objects_to_instantiate;
     std::vector<Anim> anims;
 
     float animation_frame_rate = 1;
@@ -94,8 +100,21 @@ public:
     int32_t orientation = 0;
     Matrix4 orientation_matrix = Matrix4::identity();
 
-    // Bumped by every change that alters what the tilemap draws (renderers rebuild their chunks).
+    // Bumped by every change that alters what the tilemap draws. The cells changed since the renderer last looked
+    // are in `dirty` (it rebuilds their chunks only); `all_dirty` asks for everything.
     uint64_t version = 1;
+    std::vector<Vector3Int> dirty;
+    bool all_dirty = true;
+
+    // What a tile asset resolves a cell to (TileBase.GetTileData and GetTileAnimationData).
+    struct CellData {
+        Sprite* sprite = nullptr;
+        Color color{1, 1, 1, 1};
+        Matrix4 matrix = Matrix4::identity();
+        uint32_t flags = 0;          // TileFlags
+        bool animated = false;
+        Anim anim;
+    };
 
     static uint64_t key(const Vector3Int& p);
     const Tile* find(const Vector3Int& p) const;
@@ -103,19 +122,34 @@ public:
     // Adds the cell if missing (no sprite, identity matrix, white).
     Tile& cell(const Vector3Int& p);
     void remove(const Vector3Int& p);
+    // Gives a cell a new tile asset and everything it shows, replacing what the cell showed before (sprite,
+    // animation and its clock, color, matrix and flags).
+    void set_cell(const Vector3Int& p, Object* asset, const CellData& d);
     void clear();
-    void touch() { version++; }
+    void touch_cell(const Vector3Int& p);
+    void touch_all();
+    // The tile asset of a cell, or null (none, or destroyed since).
+    Object* asset_of(const Tile& t) const;
+    uint32_t add_asset(Object* asset);
     uint32_t add_matrix(const Matrix4& m);
     uint32_t add_color(const Color& c);
     uint32_t add_sprite(Sprite* s);
 
     GridGeometry geometry() const;
     Grid* layout_grid() const;
-    // The cell's center in the tilemap's local space (CellToLocalInterpolated(cell + tileAnchor)).
+    // The cell's center in the tilemap's local space, as Tilemap.GetCellCenterLocal:
+    // CellToLocalInterpolated(cell) + CellToLocalInterpolated(tileAnchor).
     Vector3 cell_center_local(const Vector3Int& p) const;
     // The sprite a cell shows now (its animation frame at the current time, else its sprite).
     Sprite* current_sprite(const Tile& t) const;
     int32_t current_frame(const Tile& t) const;
+    // A cell's animation clock in seconds (GetAnimationTime), and setting it (SetAnimationTime; SetAnimationFrame
+    // sets it to the start of that frame). Playback continues from there.
+    double animation_time(const Tile& t) const;
+    void set_animation_time(Tile& t, double seconds);
+    void set_animation_frame(Tile& t, int32_t frame);
+    // Drops the cells outside origin/size (ResizeBounds).
+    void resize_bounds();
     // Bounds of the drawn sprites in local space (Tilemap.localBounds); false when it draws nothing.
     bool local_bounds(Vector3& center, Vector3& extents) const;
     // Recomputes origin and size from the cells (CompressBounds).
@@ -147,10 +181,25 @@ public:
 // The tilemap items one camera draws, for its sorted 2D list (render_camera_scene_components).
 struct TilemapItem {
     TilemapRenderer* renderer = nullptr;
-    uint32_t tile = Tilemap::kNone;  // Individual mode: the tile; kNone: the whole renderer (Chunk mode)
+    uint32_t tile = Tilemap::kNone;  // Individual mode: the tile (index, valid for this pass); kNone: Chunk mode
     Vector3 world_pos{0, 0, 0};      // for the distance sort
     int32_t queue = 3000;
 };
+// Brings a renderer's chunks up to date for one view (`local_to_clip` maps the tilemap's local space to clip space)
+// at `frame`: applies the tilemap's edits, gives back long-unused geometry, finds the chunks in view and, with
+// `build`, (re)builds those that need it. Returns how many chunks are in view.
+size_t tilemap_prepare_view(TilemapRenderer* r, const Matrix4& local_to_clip, int frame, bool build);
+struct TilemapCacheStats {
+    size_t chunks = 0;    // chunks with cells
+    size_t built = 0;     // chunks holding geometry
+    size_t visible = 0;   // chunks in view at the last prepare
+    uint64_t builds = 0;  // chunk geometry builds, all time
+};
+TilemapCacheStats tilemap_cache_stats(const TilemapRenderer* r);
+// The cells of the chunks in view at the last prepare, in draw order (chunks, then cells, by the sort order).
+void tilemap_visible_cells(const TilemapRenderer* r, std::vector<Vector3Int>& out);
+
+// Chunk-mode renderers and, for Individual mode, the tiles of the chunks in view, appended in draw order.
 void collect_tilemap_items(Camera* cam, std::vector<TilemapItem>& out);
 // Draws one Chunk-mode renderer, or (Individual mode) the given tiles of one renderer, for `cam`.
 void draw_tilemap(Camera* cam, TilemapRenderer* r, const uint32_t* tiles, size_t tile_count);

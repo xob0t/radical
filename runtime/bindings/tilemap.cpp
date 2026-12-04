@@ -1,11 +1,16 @@
 // Icalls of GridLayout, Grid, Tilemap and TilemapRenderer (render/tilemap.h).
 //
 // Cell geometry, the tilemap's own state and per-cell sprite, color, matrix, flags and animation are native.
-// SetTile with a TileBase (which Unity resolves by calling the tile's GetTileData) only records the asset for now:
-// the tiles a scene holds are already resolved in its data.
+// SetTile and RefreshTile resolve a cell from its TileBase as Unity's native side does, through the managed hooks
+// TileBase.GetTileDataNoRef and GetTileAnimationDataRef with the tilemap's ITilemap (any TileBase: Tile,
+// AnimatedTile, rule tiles, the game's own). Cells a scene holds are already resolved in its data.
 #include <cmath>
+#include <cstring>
+#include <utility>
+#include <vector>
 
 #include "core/log.h"
+#include "scripting/il2cpp_api.h"
 #include "render/renderer.h"
 #include "render/tilemap.h"
 #include "scripting/icalls.h"
@@ -50,6 +55,136 @@ Vector3 layout_cell_center(int32_t layout) {
 }
 
 Tilemap* tilemap(intptr_t self) { return object_cast<Tilemap>(self); }
+
+// --- resolving a cell from its tile asset ---------------------------------------------------------------------------
+
+namespace il = ::il2cpp;
+
+constexpr int kTypeI4 = 0x08, kTypeValueType = 0x11, kTypeClass = 0x12;
+
+Object* native_of(Il2CppObject* o) { return o ? object_from_ptr(managed::cached_ptr(o)) : nullptr; }
+
+// A TileData field holding an object: a reference (older Unity), an instance id, or an EntityId wrapping one.
+Object* object_field(Il2CppObject* boxed, FieldInfo* f) {
+    if (!f) return nullptr;
+    const int type = il::il2cpp_type_get_type(il::il2cpp_field_get_type(f));
+    if (type == kTypeClass) {
+        Il2CppObject* o = nullptr;
+        il::il2cpp_field_get_value(boxed, f, &o);
+        return native_of(o);
+    }
+    if (type == kTypeI4 || type == kTypeValueType) {
+        uint8_t raw[16] = {};
+        il::il2cpp_field_get_value(boxed, f, raw);
+        int32_t id = 0;
+        std::memcpy(&id, raw, sizeof id);
+        return id ? find_object(id) : nullptr;
+    }
+    return nullptr;
+}
+
+template <class T>
+void value_field(Il2CppObject* boxed, FieldInfo* f, T& out) {
+    if (f) il::il2cpp_field_get_value(boxed, f, &out);
+}
+
+// Runs the tile's GetTileData and GetTileAnimationData for one cell through the hooks Unity's native side calls.
+// False when this build has no way to: the hooks missing, the call threw, or (an AOT build that emitted no
+// reflection invoker for them) the call returned nothing.
+bool resolve_from_asset(Tilemap* tm, const Vector3Int& p, Object* asset, Tilemap::CellData& out) {
+    static Il2CppClass* tile_base = managed::find_class("UnityEngine.Tilemaps", "TileBase");
+    static Il2CppClass* itilemap = managed::find_class("UnityEngine.Tilemaps", "ITilemap");
+    static Il2CppClass* tile_data = managed::find_class("UnityEngine.Tilemaps", "TileData");
+    if (!tile_base || !itilemap || !tile_data) return false;
+    // The ITilemap the tile is given: newer Unity keeps one per tilemap (CreateInstanceFromTilemap); Unity 6000.3
+    // and earlier point a plain instance (its parameterless constructor does nothing) at the tilemap
+    // (SetTilemapInstance).
+    static const MethodInfo* create_for = il::il2cpp_class_get_method_from_name(itilemap, "CreateInstanceFromTilemap", 1);
+    static const MethodInfo* set_tilemap = il::il2cpp_class_get_method_from_name(itilemap, "SetTilemapInstance", 1);
+    static const MethodInfo* get_data = il::il2cpp_class_get_method_from_name(tile_base, "GetTileDataNoRef", 2);
+    static const MethodInfo* get_anim = il::il2cpp_class_get_method_from_name(tile_base, "GetTileAnimationDataRef", 7);
+    static const MethodInfo* get_anim_struct = il::il2cpp_class_get_method_from_name(tile_base, "GetTileAnimationDataNoRef", 2);
+    static Il2CppClass* anim_data = managed::find_class("UnityEngine.Tilemaps", "TileAnimationData");
+    if (!get_data || !(create_for || set_tilemap)) return false;
+    Il2CppObject* tm_obj = managed::wrapper_of(tm);
+    Il2CppObject* tile_obj = managed::wrapper_of(asset);
+    if (!tm_obj || !tile_obj) return false;
+    Il2CppObject* itm = nullptr;
+    void* tm_args[1] = {tm_obj};
+    if (create_for) {
+        if (!managed::invoke(create_for, nullptr, tm_args, "ITilemap.CreateInstanceFromTilemap", &itm) || !itm)
+            return false;
+    } else {
+        itm = il::il2cpp_object_new(itilemap);
+        if (!itm) return false;
+        if (!managed::invoke(set_tilemap, itm, tm_args, "ITilemap.SetTilemapInstance")) return false;
+    }
+    Vector3Int pos = p;
+    Il2CppObject* boxed = nullptr;
+    void* data_args[2] = {&pos, itm};
+    if (!managed::invoke(get_data, tile_obj, data_args, "TileBase.GetTileData", &boxed) || !boxed) return false;
+    static FieldInfo* f_sprite = il::il2cpp_class_get_field_from_name(tile_data, "m_Sprite");
+    static FieldInfo* f_color = il::il2cpp_class_get_field_from_name(tile_data, "m_Color");
+    static FieldInfo* f_matrix = il::il2cpp_class_get_field_from_name(tile_data, "m_Transform");
+    static FieldInfo* f_flags = il::il2cpp_class_get_field_from_name(tile_data, "m_Flags");
+    out = Tilemap::CellData{};
+    out.sprite = dynamic_cast<Sprite*>(object_field(boxed, f_sprite));
+    value_field(boxed, f_color, out.color);
+    value_field(boxed, f_matrix, out.matrix);
+    int32_t flags = 0;
+    value_field(boxed, f_flags, flags);
+    out.flags = uint32_t(flags);
+    // The animation: GetTileAnimationDataRef (newer Unity) or GetTileAnimationDataNoRef, which returns the struct
+    // (Unity 6000.3; no frames means no animation).
+    Il2CppArray* sprites = nullptr;
+    float speed = 1, start = 0;
+    int32_t anim_flags = 0;
+    bool has = false;
+    if (get_anim) {
+        void* anim_args[7] = {&pos, itm, &sprites, &speed, &start, &anim_flags, &has};
+        if (!managed::invoke(get_anim, tile_obj, anim_args, "TileBase.GetTileAnimationData")) has = false;
+    } else if (get_anim_struct && anim_data) {
+        Il2CppObject* anim = nullptr;
+        void* anim_args[2] = {&pos, itm};
+        if (managed::invoke(get_anim_struct, tile_obj, anim_args, "TileBase.GetTileAnimationData", &anim) && anim) {
+            static FieldInfo* f_sprites = il::il2cpp_class_get_field_from_name(anim_data, "m_AnimatedSprites");
+            static FieldInfo* f_speed = il::il2cpp_class_get_field_from_name(anim_data, "m_AnimationSpeed");
+            static FieldInfo* f_start = il::il2cpp_class_get_field_from_name(anim_data, "m_AnimationStartTime");
+            static FieldInfo* f_aflags = il::il2cpp_class_get_field_from_name(anim_data, "m_Flags");
+            value_field(anim, f_sprites, sprites);
+            value_field(anim, f_speed, speed);
+            value_field(anim, f_start, start);
+            value_field(anim, f_aflags, anim_flags);
+            has = sprites != nullptr;
+        }
+    }
+    if (has && sprites) {
+        const uint32_t n = il::il2cpp_array_length(sprites);
+        auto** items = static_cast<Il2CppObject**>(managed::array_data(sprites));
+        for (uint32_t i = 0; i < n; i++) out.anim.sprites.push_back(dynamic_cast<Sprite*>(native_of(items[i])));
+        out.anim.speed = speed;
+        out.anim.time_offset = start;
+        out.anim.flags = uint32_t(anim_flags);
+        out.animated = !out.anim.sprites.empty();
+    }
+    return true;
+}
+
+// SetTile/RefreshTile: the cell shows what its asset says; without a way to ask, it shows nothing (logged once).
+void apply_asset(Tilemap* tm, const Vector3Int& p, Object* asset) {
+    Tilemap::CellData d;
+    if (!resolve_from_asset(tm, p, asset, d)) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            RWARN("tilemap", "SetTile/RefreshTile: TileBase.GetTileData can't be called in this build (an AOT build "
+                             "must keep TileBase.GetTileDataNoRef, GetTileAnimationDataNoRef or Ref, and "
+                             "ITilemap.SetTilemapInstance invokable); the cell shows nothing");
+        }
+        d = Tilemap::CellData{};
+    }
+    tm->set_cell(p, asset, d);
+}
 
 }  // namespace
 
@@ -289,7 +424,7 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::set_color_Injected(System.IntPtr,Un
     Tilemap* tm = tilemap(self);
     if (!tm || !v) return;
     tm->color = *v;
-    tm->touch();
+    tm->touch_all();
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::get_origin_Injected(System.IntPtr,UnityEngine.Vector3Int&)", void,
@@ -325,7 +460,15 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::set_tileAnchor_Injected(System.IntP
     Tilemap* tm = tilemap(self);
     if (!tm || !v) return;
     tm->tile_anchor = *v;
-    tm->touch();
+    tm->touch_all();
+}
+
+RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::get_tileAnchorRatio_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              tilemap_get_tile_anchor_ratio, (intptr_t self, Vector3* ret)) {
+    // Radical keeps the anchor as the fraction of a cell it is in the data, which is what GetCellCenterLocal
+    // feeds through CellToLocalInterpolated.
+    Tilemap* tm = tilemap(self);
+    if (ret) *ret = tm ? tm->tile_anchor : Vector3{0.5f, 0.5f, 0};
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::get_orientation_Injected(System.IntPtr)", int32_t, tilemap_get_orientation,
@@ -346,15 +489,14 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::set_orientationMatrix_Injected(Syst
     if (!tm || !v) return;
     tm->orientation_matrix = *v;
     tm->orientation = 6;  // Custom
-    tm->touch();
+    tm->touch_all();
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetTileAsset_Injected(System.IntPtr,UnityEngine.Vector3Int&)", intptr_t,
               tilemap_get_tile_asset, (intptr_t self, const Vector3Int* pos)) {
     Tilemap* tm = tilemap(self);
     const Tilemap::Tile* t = (tm && pos) ? tm->find(*pos) : nullptr;
-    Object* a = (t && t->asset < tm->assets.size()) ? tm->assets[t->asset] : nullptr;
-    return managed::return_object(a && !a->is_destroyed() ? a : nullptr);
+    return managed::return_object(t ? tm->asset_of(*t) : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::SetTileAsset_Injected(System.IntPtr,UnityEngine.Vector3Int&,System.IntPtr)",
@@ -366,27 +508,27 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::SetTileAsset_Injected(System.IntPtr
         tm->remove(*pos);
         return;
     }
-    static bool warned = false;
-    if (!warned) {
-        warned = true;
-        RLOG("tilemap", "SetTile with a TileBase records the asset only (its GetTileData isn't run yet)");
-    }
-    Tilemap::Tile& t = tm->cell(*pos);
-    uint32_t i = 0;
-    while (i < tm->assets.size() && tm->assets[i] != asset) i++;
-    if (i == tm->assets.size()) tm->assets.push_back(asset);
-    t.asset = i;
-    tm->touch();
+    apply_asset(tm, *pos, asset);
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::RefreshTile_Injected(System.IntPtr,UnityEngine.Vector3Int&)", void,
-              tilemap_refresh_tile, (intptr_t self, const Vector3Int*)) {
-    if (Tilemap* tm = tilemap(self)) tm->touch();
+              tilemap_refresh_tile, (intptr_t self, const Vector3Int* pos)) {
+    Tilemap* tm = tilemap(self);
+    const Tilemap::Tile* t = (tm && pos) ? tm->find(*pos) : nullptr;
+    if (!t) return;
+    if (Object* asset = tm->asset_of(*t)) apply_asset(tm, *pos, asset);
+    else tm->touch_cell(*pos);
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::RefreshAllTiles_Injected(System.IntPtr)", void, tilemap_refresh_all_tiles,
               (intptr_t self)) {
-    if (Tilemap* tm = tilemap(self)) tm->touch();
+    Tilemap* tm = tilemap(self);
+    if (!tm) return;
+    std::vector<std::pair<Vector3Int, Object*>> cells;
+    for (const Tilemap::Tile& t : tm->tiles)
+        if (Object* asset = tm->asset_of(t)) cells.push_back({t.pos, asset});
+    for (const auto& c : cells) apply_asset(tm, c.first, c.second);
+    tm->touch_all();
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::ClearAllTiles_Injected(System.IntPtr)", void, tilemap_clear_all_tiles,
@@ -401,17 +543,8 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::CompressTilemapBounds_Injected(Syst
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::ResizeBounds_Injected(System.IntPtr)", void, tilemap_resize_bounds,
               (intptr_t self)) {
-    Tilemap* tm = tilemap(self);
-    if (!tm || tm->tiles.empty()) return;
-    // Grows origin/size to hold every cell (Unity's ResizeBounds never shrinks).
-    Vector3Int lo = tm->origin;
-    Vector3Int hi{tm->origin.x + tm->size.x - 1, tm->origin.y + tm->size.y - 1, tm->origin.z + tm->size.z - 1};
-    for (const Tilemap::Tile& t : tm->tiles) {
-        lo = {std::min(lo.x, t.pos.x), std::min(lo.y, t.pos.y), std::min(lo.z, t.pos.z)};
-        hi = {std::max(hi.x, t.pos.x), std::max(hi.y, t.pos.y), std::max(hi.z, t.pos.z)};
-    }
-    tm->origin = lo;
-    tm->size = {hi.x - lo.x + 1, hi.y - lo.y + 1, hi.z - lo.z + 1};
+    // The bounds become the origin and size the caller set; cells outside them go.
+    if (Tilemap* tm = tilemap(self)) tm->resize_bounds();
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetSprite_Injected(System.IntPtr,UnityEngine.Vector3Int&)", intptr_t,
@@ -435,7 +568,7 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::SetTransformMatrix_Injected(System.
     Tilemap::Tile* t = (tm && pos && m) ? tm->find(*pos) : nullptr;
     if (!t || (t->flags & 2u)) return;  // LockTransform
     t->matrix = tm->add_matrix(*m);
-    tm->touch();
+    tm->touch_cell(*pos);
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetColor_Injected(System.IntPtr,UnityEngine.Vector3Int&,UnityEngine.Color&)",
@@ -451,7 +584,7 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::SetColor_Injected(System.IntPtr,Uni
     Tilemap::Tile* t = (tm && pos && c) ? tm->find(*pos) : nullptr;
     if (!t || (t->flags & 1u)) return;  // LockColor
     t->color = tm->add_color(*c);
-    tm->touch();
+    tm->touch_cell(*pos);
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetTileFlags_Injected(System.IntPtr,UnityEngine.Vector3Int&)", int32_t,
@@ -497,7 +630,20 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetAnimationFrame_Injected(System.I
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::SetAnimationFrame_Injected(System.IntPtr,UnityEngine.Vector3Int&,System.Int32)",
               void, tilemap_set_animation_frame, (intptr_t self, const Vector3Int* pos, int32_t frame)) {
     Tilemap* tm = tilemap(self);
-    if (Tilemap::Tile* t = (tm && pos) ? tm->find(*pos) : nullptr) t->anim_frame_override = std::max(0, frame);
+    if (Tilemap::Tile* t = (tm && pos) ? tm->find(*pos) : nullptr) tm->set_animation_frame(*t, frame);
+}
+
+RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetAnimationTime_Injected(System.IntPtr,UnityEngine.Vector3Int&)", float,
+              tilemap_get_animation_time, (intptr_t self, const Vector3Int* pos)) {
+    Tilemap* tm = tilemap(self);
+    const Tilemap::Tile* t = (tm && pos) ? tm->find(*pos) : nullptr;
+    return t ? float(tm->animation_time(*t)) : 0.0f;
+}
+
+RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::SetAnimationTime_Injected(System.IntPtr,UnityEngine.Vector3Int&,System.Single)",
+              void, tilemap_set_animation_time, (intptr_t self, const Vector3Int* pos, float seconds)) {
+    Tilemap* tm = tilemap(self);
+    if (Tilemap::Tile* t = (tm && pos) ? tm->find(*pos) : nullptr) tm->set_animation_time(*t, seconds);
 }
 
 RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetTileAnimationFlags_Injected(System.IntPtr,UnityEngine.Vector3Int&)",
@@ -514,7 +660,7 @@ RADICAL_ICALL("UnityEngine.Tilemaps.Tilemap::GetUsedTilesCount_Injected(System.I
     std::vector<bool> used(tm->assets.size(), false);
     int32_t n = 0;
     for (const Tilemap::Tile& t : tm->tiles)
-        if (t.asset < used.size() && !used[t.asset] && tm->assets[t.asset]) used[t.asset] = true, n++;
+        if (t.asset < used.size() && !used[t.asset] && tm->asset_of(t)) used[t.asset] = true, n++;
     return n;
 }
 

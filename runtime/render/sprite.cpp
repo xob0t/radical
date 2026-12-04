@@ -693,7 +693,20 @@ void render_camera_scene_components(Camera* cam) {
                                  : std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
     };
 
-    std::vector<Drawable> list;
+    // The list is kept between calls (no allocation per camera once it has grown); a nested call gets its own.
+    static std::vector<Drawable> shared_list;
+    static bool shared_busy = false;
+    std::vector<Drawable> own_list;
+    const bool use_shared = !shared_busy;
+    std::vector<Drawable>& list = use_shared ? shared_list : own_list;
+    struct Release {
+        bool active;
+        ~Release() {
+            if (active) shared_busy = false;
+        }
+    } release{use_shared};
+    shared_busy = true;
+    list.clear();
     const uint32_t mask = cam->culling_mask;
 
     for (Object* o : sprites) {
