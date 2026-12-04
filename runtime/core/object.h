@@ -247,6 +247,8 @@ public:
     bool on_destroy_sent = false;  // true once OnDestroy has been dispatched (guarantees at most once)
 };
 
+struct NativeAnimationCurve;
+
 class PlayableDirector final : public Behaviour {
 public:
     PlayableDirector() : Behaviour(ClassID::PlayableDirector, DeferRegister{}) { register_object(); }
@@ -294,12 +296,18 @@ public:
         int32_t pre_mode = 0, post_mode = 0;  // TimelineClip.ClipExtrapolation: 0 None, 1 Hold, 2 Loop, 3 PingPong, 4 Continue
         double pre_time = 0.0, post_time = 0.0;
         double mix_in = 0.0, mix_out = 0.0;  // blend (or ease) durations
+        // The clip's authored mix curves (TimelineClip.mixInCurve / mixOutCurve); null: Timeline's defaults.
+        std::shared_ptr<NativeAnimationCurve> mix_in_curve, mix_out_curve;
         int32_t clip_id = 0;                 // the AnimationClip
         int32_t loop = 0;                    // AnimationPlayableAsset.LoopMode: 0 UseSourceAsset, 1 On, 2 Off
+        // A track's recorded infinite clip: plays at timeline time (less `start`) for the whole timeline.
+        bool infinite = false;
+        double reach() const { return start - pre_time; }  // the earliest time it contributes
     };
     struct AnimationTrackState {
         int32_t animator_id = 0;
-        std::vector<std::vector<AnimationClipState>> layers;  // [0] the track, then its override tracks in order
+        // [0] the track, then its override tracks in order; each layer's clips by reach().
+        std::vector<std::vector<AnimationClipState>> layers;
     };
     std::vector<AnimationTrackState> animation_tracks;
 };

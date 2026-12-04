@@ -12,7 +12,9 @@
 // - a non-looping state's exit time is reached once; events at a destination's start and in a blend's last step;
 // - lifetime: a write that replaces the controller mid-update (as OnEnable may) and a nested Update;
 // - Timeline: a director's pose on an Animator without a controller (weights, gaps back to the default, override
-//   layers, release), and over a controller's output.
+//   layers, release), over a controller (which doesn't run meanwhile: no state change, no events), applied at once
+//   (Evaluate), a track in a gap leaving the tracks before it, a destroyed director's pose released;
+// - Timeline clip timing: extrapolation and its weights, the held last frame, infinite clips, authored mix curves.
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -23,6 +25,7 @@
 
 #include "animation/animation.h"
 #include "animation/data.h"
+#include "animation/timeline.h"
 #include "core/object.h"
 #include "render/sprite.h"
 
@@ -815,7 +818,9 @@ int main() {
         AnimationClip* fade = make_clip("Fade", 1.0f, false, fade_data);
         auto* ta = new Animator();
         troot->add_component(ta);
-        const int32_t director = 4242;
+        // A live director: the update releases the pose of one that is gone.
+        auto* tdir = new PlayableDirector();
+        const int32_t director = tdir->instance_id;
         using Layers = std::vector<std::vector<anim::TimelineSample>>;
         anim::set_timeline_pose(ta, director, Layers{{{fade->instance_id, 0.25f, 1.0f}}});
         step(1, 0.1f);
@@ -837,10 +842,22 @@ int main() {
         anim::release_timeline(ta, director);
         expect(near(tsr->color.a, 1.0f) && ta->timeline == nullptr, "timeline: release writes the defaults back");
 
-        // Over a controller: the timeline's value wins for what it animates.
-        auto* tctrl = make_ctrl({run}, {}, {[] {
+        // A track in a gap (an empty layer) leaves what the tracks before it give.
+        anim::set_timeline_pose(ta, director, Layers{{{fade->instance_id, 0.25f, 1.0f}}, {}});
+        step(1, 0.1f);
+        expect(near(tsr->color.a, 0.25f), "timeline: a later track in a gap leaves the earlier track's value");
+
+        // PlayableDirector.Evaluate: the pose is there at once, before any update.
+        anim::set_timeline_pose(ta, director, Layers{{{fade->instance_id, 0.6f, 1.0f}}});
+        anim::apply_timeline_now(ta);
+        expect(near(tsr->color.a, 0.6f), "timeline: apply_timeline_now applies the pose without an update");
+        anim::release_timeline(ta, director);
+
+        // Over a controller: the timeline's value wins, and the controller doesn't run meanwhile.
+        AnimationClip* tick = event_clip("Tick", 0.2f, true, {{0.1f, "OnTick"}});
+        auto* tctrl = make_ctrl({run, tick}, {}, {[] {
                                     anim::StateMachine sm;
-                                    sm.states = {state("Run", 0)};
+                                    sm.states = {state("Run", 0), state("Tick", 1)};
                                     return sm;
                                 }()},
                                 {anim::Layer{}});
@@ -848,16 +865,91 @@ int main() {
         ta->ensure_initialized();
         step(1, 0.1f);
         expect(near(tsr->color.a, 0.5f), "timeline: the controller alone drives the property (Run holds 0.5)");
+        anim::play(ta, int32_t(h("Tick")), 0, 0.0f, false);
         anim::set_timeline_pose(ta, director, Layers{{{fade->instance_id, 0.1f, 1.0f}}});
-        step(1, 0.1f);
-        expect(near(tsr->color.a, 0.1f), "timeline: its pose is applied after the controller's");
+        const int ticks = g_event_counts["OnTick"];
+        anim::StateInfo before{};
+        anim::state_info(ta, 0, false, &before);
+        step(5, 0.1f);
+        anim::StateInfo during{};
+        anim::state_info(ta, 0, false, &during);
+        expect(near(tsr->color.a, 0.1f), "timeline: its pose replaces the controller's");
+        expect(g_event_counts["OnTick"] == ticks, "timeline: the controller fires no events under a director");
+        expect(near(during.normalized_time, before.normalized_time), "timeline: the controller's state doesn't advance");
         anim::release_timeline(ta, director);
+        step(3, 0.1f);
+        expect(g_event_counts["OnTick"] > ticks, "timeline: after release the controller runs again");
+
+        // A destroyed director lets go at the next update: the property goes back to its value from before.
+        auto* pd = new PlayableDirector();
+        const int32_t pd_id = pd->instance_id;
+        ta->controller = nullptr;
+        ta->ensure_initialized();
+        tsr->color.a = 1.0f;
+        anim::set_timeline_pose(ta, pd_id, Layers{{{fade->instance_id, 0.3f, 1.0f}}});
+        step(1, 0.1f);
+        expect(near(tsr->color.a, 0.3f) && ta->timeline != nullptr, "timeline: a live director's pose");
+        delete pd;
+        step(1, 0.1f);
+        expect(near(tsr->color.a, 1.0f) && ta->timeline == nullptr, "timeline: a destroyed director's pose is released");
         delete ta;
+        delete tdir;
         delete tctrl;
+        delete tick;
         delete fade;
         delete tsr;
         delete tbody;
         delete troot;
+    }
+
+    // Timeline clip timing (anim::timeline_clip_at).
+    {
+        PlayableDirector::AnimationClipState c;
+        c.start = 1.0;
+        c.end = 3.0;
+        c.pre_mode = 1;  // Hold
+        c.post_mode = 0; // None
+        c.pre_time = 1.0;
+        double local = 0;
+        float w = 0;
+        expect(anim::timeline_clip_at(c, 2.0, false, local, w) && near(float(local), 1.0f) && near(w, 1.0f),
+               "clip timing: inside the clip, local time from its start");
+        expect(anim::timeline_clip_at(c, 0.5, false, local, w) && near(float(local), 0.0f),
+               "clip timing: Hold before the start gives the first frame");
+        expect(!anim::timeline_clip_at(c, 3.0, false, local, w), "clip timing: no post-extrapolation after the end");
+        expect(anim::timeline_clip_at(c, 3.0, true, local, w) && near(float(local), 2.0f),
+               "clip timing: the director held at the end still shows the clip's last frame");
+        c.mix_in = 0.5;
+        expect(anim::timeline_clip_at(c, 0.5, false, local, w) && near(w, 0.0f),
+               "clip timing: pre-extrapolation weighs as the mix-in curve at the start (0)");
+        expect(anim::timeline_clip_at(c, 1.25, false, local, w) && near(w, 0.5f),
+               "clip timing: halfway through the default ease-in is 0.5");
+        c.post_mode = 1;
+        c.post_time = 5.0;
+        c.mix_out = 0.5;
+        expect(anim::timeline_clip_at(c, 4.0, false, local, w) && near(w, 0.0f) && near(float(local), 2.0f),
+               "clip timing: post-extrapolation holds the end, weighed as the mix-out curve at the end (0)");
+        // An authored, linear mix-in curve.
+        NativeKeyframe keys[2] = {};
+        keys[0].time = 0;
+        keys[0].value = 0;
+        keys[0].out_tangent = 1;
+        keys[1].time = 1;
+        keys[1].value = 1;
+        keys[1].in_tangent = 1;
+        NativeAnimationCurve* raw = create_animation_curve(keys, 2);
+        c.mix_in_curve = acquire_animation_curve(reinterpret_cast<intptr_t>(raw));
+        expect(c.mix_in_curve && anim::timeline_clip_at(c, 1.125, false, local, w) && near(w, 0.25f, 1e-2f),
+               "clip timing: an authored mix-in curve is used (linear: 0.25 a quarter in)");
+        c.mix_in_curve.reset();
+        destroy_animation_curve(reinterpret_cast<intptr_t>(raw));
+
+        PlayableDirector::AnimationClipState inf;
+        inf.infinite = true;
+        inf.start = 0.5;
+        inf.end = 2.5;
+        expect(anim::timeline_clip_at(inf, 10.0, false, local, w) && near(float(local), 9.5f) && near(w, 1.0f),
+               "clip timing: an infinite clip runs at timeline time past its length");
     }
 
     delete a2;

@@ -2047,6 +2047,12 @@ void note_inactive(Animator* a) {
 
 // ---- Timeline: AnimationTracks driving an Animator ----
 
+// The Animators a director holds (Animator::timeline set), so the update visits only those.
+std::vector<int32_t>& timeline_animators() {
+    static std::vector<int32_t> ids;
+    return ids;
+}
+
 // The pose a director set for this frame, over what the Animator's controller wrote: each layer's clips blended by
 // their weights, over the layers before it (the first over the defaults, so gaps and partial weights reach them).
 // Lifetime as in evaluate(): writes may run scripts that destroy the Animator or drop its timeline.
@@ -2183,13 +2189,38 @@ void apply_timeline(Animator* a) {
     }
 }
 
-// Every Animator a director gave a pose this frame, in creation order, once the controllers have run.
+bool director_alive(int32_t id) {
+    Object* o = find_object(id);
+    return o && !o->destroying && o->class_id == ClassID::PlayableDirector;
+}
+
+// The Animators directors hold, once the controllers have run: a destroyed director's go back to their values from
+// before; the others get the pose set for this frame, in creation order.
 void apply_timelines() {
-    std::vector<Animator*> anims = objects_of_class<Animator>(ClassID::Animator);
+    std::vector<int32_t>& reg = timeline_animators();
+    if (reg.empty()) return;
+    std::vector<Animator*> anims;
+    std::vector<std::pair<Animator*, int32_t>> orphaned;
+    for (size_t i = 0; i < reg.size();) {
+        auto* a = dynamic_cast<Animator*>(find_object(reg[i]));
+        if (!a || a->destroying || !a->timeline) {
+            reg[i] = reg.back();
+            reg.pop_back();
+            continue;
+        }
+        if (!director_alive(a->timeline->director_id)) orphaned.push_back({a, a->timeline->director_id});
+        else if (a->timeline->pending) anims.push_back(a);
+        i++;
+    }
+    std::vector<int32_t> orphan_ids;
+    for (const auto& [a, director] : orphaned) orphan_ids.push_back(a->instance_id);
+    for (size_t i = 0; i < orphan_ids.size(); i++) {
+        auto* a = dynamic_cast<Animator*>(find_object(orphan_ids[i]));
+        if (a && a->timeline) release_timeline(a, a->timeline->director_id);
+    }
     std::sort(anims.begin(), anims.end(), [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
     std::vector<int32_t> ids;
-    for (Animator* a : anims)
-        if (a->timeline && a->timeline->pending) ids.push_back(a->instance_id);
+    for (Animator* a : anims) ids.push_back(a->instance_id);
     for (int32_t id : ids) {
         auto* a = dynamic_cast<Animator*>(find_object(id));
         if (!a || a->destroying || !a->timeline) continue;
@@ -2221,6 +2252,8 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
         AnimatorRuntime* rt = runtime(a);
         if (!rt) continue;
         rt->was_active = true;
+        // A director holds it: Timeline's output replaces the controller, which keeps its state meanwhile.
+        if (a->timeline) continue;
         const bool unscaled = a->update_mode == 2;
         evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled);
     }
@@ -2241,6 +2274,7 @@ void update_fixed(float fixed_delta_time, float time_scale) { update_mode(1, fix
 
 void update_one(Animator* a, float delta_time) {
     if (!a || !a->game_object || !player::active_in_hierarchy(a->game_object)) return;
+    if (a->timeline) return;  // a director holds it (see update_mode)
     if (AnimatorRuntime* rt = runtime(a)) {
         rt->was_active = true;
         evaluate(a, delta_time, 1.0f, true);
@@ -2398,15 +2432,25 @@ void set_timeline_pose(Animator* a, int32_t director_id, std::vector<std::vector
         if (find_object(a->instance_id) != a || a->destroying) return;
         a->timeline = std::make_shared<TimelineRuntime>();
         a->timeline->director_id = director_id;
+        std::vector<int32_t>& reg = timeline_animators();
+        if (std::find(reg.begin(), reg.end(), a->instance_id) == reg.end()) reg.push_back(a->instance_id);
     }
     a->timeline->layers = std::move(layers);
     a->timeline->pending = true;
+}
+
+void apply_timeline_now(Animator* a) {
+    if (!a || a->destroying || !a->timeline || !a->timeline->pending) return;
+    if (!animator_runs(a)) return;  // applied when it runs again, as in the update
+    apply_timeline(a);
 }
 
 void release_timeline(Animator* a, int32_t director_id) {
     if (!a || !a->timeline || a->timeline->director_id != director_id) return;
     const std::shared_ptr<TimelineRuntime> hold = std::move(a->timeline);
     a->timeline.reset();
+    std::vector<int32_t>& reg = timeline_animators();
+    reg.erase(std::remove(reg.begin(), reg.end(), a->instance_id), reg.end());
     const AnimatorRuntime& rt = hold->rt;
     if (!rt.bound || a->destroying) return;
     const int32_t id = a->instance_id;
