@@ -46,6 +46,7 @@ add_library(radical_runtime OBJECT
   runtime/bindings/camera.cpp
   runtime/bindings/application.cpp
   runtime/bindings/math.cpp
+  runtime/core/unity_math.cpp
 )
 if(WIN32)
   # Win64-only: the icall thunks (x86-64 machine code and SEH-annotated asm).
@@ -145,6 +146,11 @@ if(WIN32)
   target_compile_options(radical_texture_budget_test PRIVATE -Wall -Wextra)
   target_link_options(radical_texture_budget_test PRIVATE -static)
   add_test(NAME texture_budget COMMAND radical_texture_budget_test)
+  add_executable(radical_unity_math_test tests/core/unity_math_test.cpp runtime/core/unity_math.cpp)
+  target_include_directories(radical_unity_math_test PRIVATE runtime)
+  target_compile_options(radical_unity_math_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_unity_math_test PRIVATE -static)
+  add_test(NAME unity_math COMMAND radical_unity_math_test)
   add_executable(radical_frame_record_test tests/core/frame_record_test.cpp runtime/player/frame_record.cpp)
   target_include_directories(radical_frame_record_test PRIVATE runtime)
   target_link_libraries(radical_frame_record_test PRIVATE radical_native_thread)
