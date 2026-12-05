@@ -198,6 +198,11 @@ public:
     void set_indices(int submesh, int topology, const uint32_t* idx, int count, bool calc_bounds, int base_vertex);
     // GetIndices, as given to set_indices (quads stay quads); false if not readable.
     bool get_indices(int submesh, bool apply_base_vertex, std::vector<uint32_t>& out) const;
+    // For the engine's own CPU users (the batcher, texture pack copies): the data whatever `readable` says, while the
+    // CPU copies exist. A serialized mesh that isn't readable keeps them; UploadMeshData(true) drops them.
+    bool has_cpu_data() const;
+    bool read_channel(int ch, gfx::AttribFormat format, int dim, std::vector<uint8_t>& out) const;
+    bool read_indices(int submesh, bool apply_base_vertex, std::vector<uint32_t>& out) const;
     const MeshBlob* indices(int submesh) const;  // null for an empty submesh
     int topology(int submesh) const;
     int32_t base_vertex(int submesh) const;

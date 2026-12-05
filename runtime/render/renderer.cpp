@@ -34,6 +34,7 @@ struct MatrixState {
 };
 
 MatrixState g_gl;
+Rect g_pixel_viewport{0, 0, 0, 0};  // the last set_pixel_viewport
 std::vector<MatrixState> g_gl_stack;
 RenderTexture* g_active = nullptr;
 Camera* g_current = nullptr;
@@ -557,7 +558,7 @@ bool mesh_geometry(Mesh* mesh, int submesh, MeshCall& mc) {
 //   - the pass sends the device exactly the same programs, pipeline state, constants, textures
 //     and samplers for each, apart from the object matrix (compared byte for byte, prepared
 //     with an identity matrix);
-//   - the meshes are readable, small (kMaxItemVertices), triangle or quad lists, with the same
+//   - the meshes have CPU data (readable or not), small (kMaxItemVertices), triangle or quad lists, with the same
 //     channels in the same formats;
 //   - and either every matrix is bit-identical (the batch draws with it, vertices untouched), or
 //     the vertices are moved to world space on the CPU and drawn with an identity matrix. That
@@ -649,7 +650,7 @@ bool cpu_exact_positions(const MeshBlob* pos) {
 
 // The submesh as the batcher reads it: triangles or quads from CPU data, small enough.
 bool batchable_mesh(const Mesh* mesh, int submesh, uint32_t& vertices, uint32_t& indices) {
-    if (!mesh || !mesh->readable || mesh->vertex_count() <= 0 || !mesh->has_channel(0)) return false;
+    if (!mesh || !mesh->has_cpu_data() || mesh->vertex_count() <= 0 || !mesh->has_channel(0)) return false;
     const MeshBlob* ib = mesh->indices(submesh);
     int topo = mesh->topology(submesh);
     if (!ib || (topo != 0 && topo != 2)) return false;
@@ -918,6 +919,7 @@ void bind_device_target(RenderTexture* rt) {
 void set_pixel_viewport(const Rect& r) {
     gfx::Device* dev = device();
     if (!dev) return;
+    g_pixel_viewport = r;
     gfx::Viewport v;
     v.x = int(std::lround(r.x));
     v.width = int(std::lround(r.width));
@@ -1616,8 +1618,12 @@ void end_of_camera(Camera* cam) {
 void render_camera_scene(Camera* cam) {
     gfx::Device* dev = device();
     if (!cam || cam->is_destroyed() || !dev) return;
+    // Camera.Render may come from a script mid-frame (OnPostRender, OnRenderObject): what it changes is put back,
+    // the active target, the current camera, the viewport and the GL matrices, for the GL / DrawMeshNow draws after it.
     RenderTexture* saved = g_active;
     Camera* saved_cam = g_current;
+    const Rect saved_viewport = g_pixel_viewport;
+    const MatrixState saved_gl = g_gl;
     g_current = cam;
     auto* target = (cam->target_texture && !cam->target_texture->is_destroyed())
                        ? dynamic_cast<RenderTexture*>(cam->target_texture)
@@ -1641,7 +1647,11 @@ void render_camera_scene(Camera* cam) {
     if (saved && saved->is_destroyed()) saved = nullptr;
     g_active = saved;
     bind_device_target(saved);
+    set_pixel_viewport(saved_viewport);
+    g_gl = saved_gl;
 }
+
+Rect pixel_viewport() { return g_pixel_viewport; }
 
 void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
     gfx::Device* dev = device();

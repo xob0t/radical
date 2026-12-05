@@ -1001,7 +1001,26 @@ void probe_mesh() {
         };
         const uint32_t red = 0xff0000ffu, green = 0xff00ff00u;
         if (render_cam && read_pixels && writable && rt->create()) {
+            // From a script mid-frame (OnPostRender): the active target, its viewport (the whole 8x8 target, not the
+            // camera's 4x4) and the GL matrices come back.
+            auto other = std::make_unique<render::RenderTexture>();
+            other->width = other->height = 8;
+            render::RenderTexture* was_active = render::active_target();
+            render::Matrix4 v0, p0, w0;
+            render::get_render_matrices(v0, p0, w0);
+            const render::Matrix4 view = render::Matrix4::trs({1, 2, 3}, Quaternion{0, 0, 0, 1}, {1, 1, 1});
+            const render::Matrix4 proj = render::Matrix4::ortho(0, 8, 0, 8, -1, 100);
+            render::set_active_target(other.get());
+            render::set_render_matrices(view, proj, render::Matrix4::identity());
             render_cam(reinterpret_cast<intptr_t>(cam.get()));
+            render::Matrix4 v1, p1, w1;
+            render::get_render_matrices(v1, p1, w1);
+            const Rect vp = render::pixel_viewport();
+            check(render::active_target() == other.get() && vp.x == 0 && vp.y == 0 && vp.width == 8 && vp.height == 8 &&
+                      std::memcmp(v1.m, view.m, sizeof view.m) == 0 && std::memcmp(p1.m, proj.m, sizeof proj.m) == 0,
+                  "Camera.Render: the active target, viewport and GL matrices are as they were");
+            render::set_render_matrices(v0, p0, w0);
+            render::set_active_target(was_active);
             render::RenderTexture* was = render::active_target();
             render::set_active_target(rt.get());
             const Rect inside{1, 1, 2, 2};

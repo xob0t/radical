@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "gfx/device.h"
@@ -115,6 +116,11 @@ int main() {
                "decode: 32-bit indices that fit are kept small; lines topology");
         std::vector<uint32_t> ix;
         expect(!m->readable && !m->get_indices(0, false, ix), "decode: a mesh that isn't readable refuses read-back");
+        // The engine's own CPU users (batcher, texture pack copies) still read it: the CPU copies are there.
+        std::vector<uint8_t> out;
+        expect(m->has_cpu_data() && m->read_indices(0, false, ix) && ix == std::vector<uint32_t>({0, 4, 4, 2}) &&
+                   m->read_channel(0, gfx::AttribFormat::Float32, 3, out) && floats(out).size() == 15 && floats(out)[12] == 4,
+               "decode: a mesh that isn't readable keeps its CPU data for the engine");
     }
 
     // 4. Refused: no position, indices past the buffer.
@@ -128,6 +134,17 @@ int main() {
         t.submeshes = {{0, 6, 0, 0}};
         auto* n = new Mesh();
         expect(!decode_serialized_mesh(t, n, nullptr) && n->vertex_count() == 0, "decode: indices past the buffer are refused");
+        // A topology that isn't a MeshTopology (an index blob's kind is Indices + topology: 255 would wrap).
+        for (int topo : {1, 6, 255, -1}) {
+            SerializedMesh u = five_vertices();
+            const uint16_t idx[3] = {0, 1, 2};
+            u.index_buffer.assign(reinterpret_cast<const uint8_t*>(idx), reinterpret_cast<const uint8_t*>(idx) + sizeof idx);
+            u.submeshes = {{0, 3, topo, 0}};
+            auto* k = new Mesh();
+            std::string why;
+            expect(!decode_serialized_mesh(u, k, &why) && k->vertex_count() == 0 && !why.empty(),
+                   ("decode: submesh topology " + std::to_string(topo) + " is refused").c_str());
+        }
     }
 
     // 5. A new or cleared mesh has one empty submesh (Unity's): SetTriangles(empty, 0) after an empty SetVertices.
