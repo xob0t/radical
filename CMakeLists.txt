@@ -305,6 +305,12 @@ if(WIN32)
   target_compile_options(radical_timing_test PRIVATE -Wall -Wextra)
   target_link_options(radical_timing_test PRIVATE -static)
   add_test(NAME timing COMMAND radical_timing_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Real-time pacing for a hidden window: no vblank wait in the present, the loop holds the rate.
+  add_executable(radical_hidden_pacing_test tests/player/hidden_pacing_test.cpp)
+  target_link_libraries(radical_hidden_pacing_test PRIVATE radical_runtime)
+  target_compile_options(radical_hidden_pacing_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_hidden_pacing_test PRIVATE -static)
+  add_test(NAME hidden_pacing COMMAND radical_hidden_pacing_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # The PlayerLoop walk (the game's systems between Radical's phases) and RuntimeInitializeOnLoads.json's order.
   add_executable(radical_player_loop_test tests/player/player_loop_test.cpp)
   target_link_libraries(radical_player_loop_test PRIVATE radical_runtime)

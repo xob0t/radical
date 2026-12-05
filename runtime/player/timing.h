@@ -32,7 +32,8 @@ double frame_work_seconds();
 void resume();
 bool deterministic();
 double realtime_since_startup();
-// The swap interval for the present: vSyncCount, or 0 when the loop paces itself.
+// The swap interval for the present: vSyncCount, or 0 when the loop paces itself (deterministic time, or a window
+// that is never shown).
 int present_interval();
 
 }  // namespace radical::player::timing
