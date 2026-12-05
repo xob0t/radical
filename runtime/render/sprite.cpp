@@ -1,4 +1,5 @@
 #include "render/sprite.h"
+#include "render/line.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -1089,6 +1090,53 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss) {
 
 }  // namespace
 
+namespace {
+
+// A LineRenderer's strip (render/line.h), in world space, with its material and property block.
+void draw_line_renderer(const LineRenderer* lr, const Vector3& cam_forward) {
+    static LineGeometry geo;
+    if (!build_line_geometry(lr, cam_forward, geo) || geo.indices.empty()) return;
+    Material* mat = lr->active_material(0);
+    if (!mat) mat = default_sprite_material();
+    if (!mat) return;
+    static PropertySheet overrides;
+    if (lr->has_property_block) overrides = lr->property_block;
+    else overrides.clear();
+    if (!overrides.find(prop_main_tex())) overrides.set_texture(prop_main_tex(), static_cast<Texture*>(white_texture()));
+    if (!overrides.find(prop_renderer_color())) {
+        const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        overrides.set_vector(prop_renderer_color(), one);
+    }
+    const uint32_t vcount = uint32_t(geo.positions.size());
+    TransientStream streams[3];
+    streams[0].attrib = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
+    streams[0].data = geo.positions.data();
+    streams[0].stride = sizeof(Vector3);
+    streams[0].vertex_count = vcount;
+    streams[1].attrib = {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 1, 0};
+    streams[1].data = geo.uv.data();
+    streams[1].stride = sizeof(Vector2);
+    streams[1].vertex_count = vcount;
+    streams[2].attrib = {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 2, 0};
+    streams[2].data = geo.colors.data();
+    streams[2].stride = sizeof(Color);
+    streams[2].vertex_count = vcount;
+    TransientDraw draw;
+    draw.material = mat;
+    draw.override_props = &overrides;
+    draw.world = Matrix4::identity();
+    draw.streams = streams;
+    draw.stream_count = 3;
+    draw.indices = geo.indices.data();
+    draw.index_count = uint32_t(geo.indices.size());
+    draw.index32 = false;
+    draw.topology = gfx::Topology::Triangles;
+    draw.camera_pass_only = true;
+    with_mask_test(lr, [&] { submit_transient_draw(draw); });
+}
+
+}  // namespace
+
 void SpriteShapeRenderer::set_mesh_data_count(int vertex_count, int index_count, uint32_t channel_mask) {
     const size_t vc = size_t(std::max(0, vertex_count)), ic = size_t(std::max(0, index_count));
     indices.resize(ic);
@@ -1137,13 +1185,14 @@ void render_camera_scene_components(Camera* cam) {
     const auto& particle_renderers = objects_of_class_raw(ClassID::ParticleSystemRenderer);
     const auto& tilemaps = objects_of_class_raw(ClassID::TilemapRenderer);
     const auto& shapes = objects_of_class_raw(ClassID::SpriteShapeRenderer);
+    const auto& lines = objects_of_class_raw(ClassID::LineRenderer);
     // O(1) early-out when a game uses none of these (keeps T2D completely unaffected).
     if (sprites.empty() && meshes.empty() && canvases_all.empty() && particle_renderers.empty() && tilemaps.empty() &&
-        shapes.empty())
+        shapes.empty() && lines.empty())
         return;
 
     struct Drawable {
-        enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR, TilemapR, ShapeR } kind;
+        enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR, TilemapR, ShapeR, LineR } kind;
         Object* obj = nullptr;
         uint32_t sub = 0;  // TilemapR: the tile (Individual mode), or Tilemap::kNone for the whole renderer
         bool transparent = true;
@@ -1257,6 +1306,28 @@ void render_camera_scene_components(Camera* cam) {
         list.push_back(d);
     }
 
+    for (Object* o : lines) {
+        auto* lr = static_cast<LineRenderer*>(o);
+        if (!lr || lr->is_destroyed() || !lr->enabled || lr->force_rendering_off || lr->positions.size() < 2) continue;
+        if (!lr->game_object || lr->game_object->is_destroyed()) continue;
+        if (lr->game_object->persistent_asset || !((mask >> (lr->game_object->layer & 31)) & 1u)) continue;
+        if (!player::active_in_hierarchy(lr->game_object)) continue;
+        Material* mat = lr->active_material(0);
+        int q = mat ? mat->queue() : 3000;
+        Vector3 wp{0, 0, 0}, e;
+        lr->compute_world_bounds(wp, e);
+        Drawable d;
+        d.kind = Drawable::LineR;
+        d.obj = lr;
+        d.transparent = q > 2500;
+        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(lr->sorting_layer_id));
+        d.sorting_order = lr->sorting_order;
+        d.queue = q;
+        d.dist = distance_of(wp);
+        d.tie = lr->creation;
+        list.push_back(d);
+    }
+
     for (Object* o : particle_renderers) {
         auto* pr = static_cast<particles::ParticleSystemRenderer*>(o);
         if (!pr || pr->is_destroyed() || !pr->game_object || pr->game_object->is_destroyed()) continue;
@@ -1351,6 +1422,7 @@ void render_camera_scene_components(Camera* cam) {
             case Drawable::SpriteR: draw_sprite_renderer(static_cast<SpriteRenderer*>(d.obj)); break;
             case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj)); break;
             case Drawable::ShapeR: draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj)); break;
+            case Drawable::LineR: draw_line_renderer(static_cast<LineRenderer*>(d.obj), fwd); break;
             case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
             case Drawable::ParticleR: {
                 auto* pr = static_cast<particles::ParticleSystemRenderer*>(d.obj);
@@ -1424,7 +1496,8 @@ void forget_texture_in_sprites(const Texture* t) {
             if (st.texture == t) st.texture = nullptr;
     }
     for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
-                        ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer}) {
+                        ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer,
+                        ClassID::LineRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
             static_cast<Renderer*>(o)->property_block.forget_texture(t);
         }
@@ -1440,7 +1513,8 @@ void forget_material_in_sprites(const Material* m) {
     if (!m) return;
     if (m == g_default_sprite_material) g_default_sprite_material = nullptr;
     for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
-                        ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer}) {
+                        ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer,
+                        ClassID::LineRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
             auto* r = static_cast<Renderer*>(o);
             for (Material*& slot : r->shared_materials)

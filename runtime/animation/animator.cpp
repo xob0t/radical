@@ -214,6 +214,7 @@ bool is_renderer(const Object* o) {
         case ClassID::SpriteMask:
         case ClassID::TilemapRenderer:
         case ClassID::SpriteShapeRenderer:
+        case ClassID::LineRenderer:
             return true;
         default:
             return false;
