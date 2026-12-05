@@ -229,8 +229,10 @@ const render::Sprite* build_quads(const ParticleSystemRenderer* r, const Particl
             sx *= mx;
             sy *= size_speed.separate_axes ? size_speed.y.eval(fr, rand01(s, kSaltSizeSpeedY)) : mx;
         }
+        // The emitter's scale (Hierarchy or Local scaling) stretches the quad on each axis, 3D start size or not: a
+        // system on a transform scaled (3.8, 1.7) draws its round sprite as a flat ellipse.
         sx *= std::fabs(size_scale.x);
-        sy *= std::fabs(c.main.size3d ? size_scale.y : size_scale.x);
+        sy *= std::fabs(size_scale.y);
         if (!(sx > 0) && !(sy > 0)) continue;
         const Vector3 wp = f.to_world(p.position);
         if (r->max_particle_size > 0 || r->min_particle_size > 0) {
