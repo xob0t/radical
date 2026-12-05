@@ -539,6 +539,8 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
     }
     V kws = pf["m_KeywordNames"];
     for (size_t i = 0; i < kws.size(); i++) data->keyword_names.push_back(kws.at(i).s());
+    V kwflags = pf["m_KeywordFlags"];
+    for (size_t i = 0; i < kwflags.size(); i++) data->keyword_flags.push_back(uint8_t(kwflags.at(i).i()));
 
     int platform_index = -1;
     V platforms = root["platforms"];
@@ -717,14 +719,33 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
 // material lists. Among variants as close as each other, the one whose keywords that aren't enabled come earliest
 // among the shader's keywords (a set's first, its default), then the first in the data.
 const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords) {
+    // The cache: one choice per set of material keywords, cleared when the global keywords change.
+    std::string key;
+    for (const std::string& k : keywords) {
+        key += k;
+        key += '\n';
+    }
+    VariantCache* cache = p.cache.get();
+    const uint64_t generation = global_keywords_generation();
+    if (cache) {
+        std::lock_guard<std::mutex> hold(cache->lock);
+        if (cache->generation != generation) {
+            cache->chosen.clear();
+            cache->generation = generation;
+        }
+        auto it = cache->chosen.find(key);
+        if (it != cache->chosen.end()) return it->second >= 0 ? &p.variants[size_t(it->second)] : nullptr;
+    }
     const std::vector<std::string>& globals = global_keywords();
     // Which of the shader's keywords are enabled, worked out once per call (variants are scored many times over).
     thread_local std::vector<uint8_t> enabled;
     enabled.assign(s.keyword_names.size(), 0);
     for (size_t k = 0; k < s.keyword_names.size(); k++) {
         const std::string& name = s.keyword_names[k];
+        // A local keyword is enabled by the material alone; a global one by either.
+        const bool local = k < s.keyword_flags.size() && (s.keyword_flags[k] & 1);
         enabled[k] = std::find(keywords.begin(), keywords.end(), name) != keywords.end() ||
-                     std::find(globals.begin(), globals.end(), name) != globals.end();
+                     (!local && std::find(globals.begin(), globals.end(), name) != globals.end());
     }
     const ProgramVariant* best = nullptr;
     size_t best_on = 0, best_off = 0, best_rank = 0;
@@ -744,6 +765,10 @@ const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p,
             best_off = off;
             best_rank = rank;
         }
+    }
+    if (cache) {
+        std::lock_guard<std::mutex> hold(cache->lock);
+        if (cache->generation == generation) cache->chosen[key] = best ? int(best - p.variants.data()) : -1;
     }
     return best;
 }

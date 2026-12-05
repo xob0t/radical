@@ -130,15 +130,26 @@ std::vector<std::string>& mutable_global_keywords() {
 
 const std::vector<std::string>& global_keywords() { return mutable_global_keywords(); }
 
+namespace {
+uint64_t g_global_keywords_generation = 1;
+}  // namespace
+
+uint64_t global_keywords_generation() { return g_global_keywords_generation; }
+
 void enable_global_keyword(const std::string& kw) {
     if (kw.empty()) return;
     auto& kws = mutable_global_keywords();
-    if (std::find(kws.begin(), kws.end(), kw) == kws.end()) kws.push_back(kw);
+    if (std::find(kws.begin(), kws.end(), kw) == kws.end()) {
+        kws.push_back(kw);
+        g_global_keywords_generation++;
+    }
 }
 
 void disable_global_keyword(const std::string& kw) {
     auto& kws = mutable_global_keywords();
+    const size_t before = kws.size();
     kws.erase(std::remove(kws.begin(), kws.end(), kw), kws.end());
+    if (kws.size() != before) g_global_keywords_generation++;
 }
 
 bool is_global_keyword_enabled(const std::string& kw) {

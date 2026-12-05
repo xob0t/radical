@@ -54,5 +54,7 @@ const std::vector<std::string>& global_keywords();
 void enable_global_keyword(const std::string& kw);
 void disable_global_keyword(const std::string& kw);
 bool is_global_keyword_enabled(const std::string& kw);
+// Bumped whenever the global keywords change: caches of what they select compare it.
+uint64_t global_keywords_generation();
 
 }  // namespace radical::render
