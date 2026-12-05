@@ -2059,13 +2059,16 @@ Component* get_component_by_name(GameObject* go, const std::string& name) {
 
 namespace {
 
+// GetComponent(s)InChildren without includeInactive: the GameObject it is called on is always searched, and below it
+// the search goes into every GameObject that is active itself (activeSelf), whatever the GameObjects above it are, the
+// one it is called on included, as Unity does: a script may fill a child's sprites while the subtree is off
+// (Rubinite's TreeRootLine sets its parts' SpriteRenderers before it turns the line and its parts back on).
 void collect_components_children(GameObject* go, Il2CppClass* klass, bool include_inactive, bool is_root,
                                  std::vector<Component*>& out) {
     if (!go) return;
     if (!is_root && !include_inactive && !go->active) return;
     for (Component* c : go->components)
         if (c->managed_class && managed::is_subclass(c->managed_class, klass)) out.push_back(c);
-    if (!include_inactive && !active_in_hierarchy(go)) return;
     if (Transform* t = go->transform()) {
         for (Transform* ch : t->children)
             if (ch && ch->game_object)
@@ -2078,7 +2081,6 @@ Component* find_component_children(GameObject* go, Il2CppClass* klass, bool incl
     if (!is_root && !include_inactive && !go->active) return nullptr;
     for (Component* c : go->components)
         if (c->managed_class && managed::is_subclass(c->managed_class, klass)) return c;
-    if (!include_inactive && !active_in_hierarchy(go)) return nullptr;
     if (Transform* t = go->transform()) {
         for (Transform* ch : t->children)
             if (ch && ch->game_object)
