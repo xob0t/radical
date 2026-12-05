@@ -2,16 +2,20 @@
 // AnimationTrack pose animation/animator.cpp applies), headless with no managed runtime: the tracks stand for a parsed
 // TimelineAsset (tracks_parsed), an ActivationTrack's target and an AnimationTrack's Animator are plain scene objects.
 // director_test.cpp covers the graph handle and the time step; this covers what the tracks do to the scene:
-// - Play -> Stop -> Play again: the second Play starts from initialTime and drives the tracks again (activation on,
-//   the pose back), after the Stop ran the post-playback and released the pose;
-// - RebuildGraph while playing: the old graph's post-playback runs and the pose is released, time and playback stay,
-//   and the next evaluation drives the tracks again;
+// - Play -> Stop -> Play again: a Stop while an activation clip is on runs its post-playback (Revert) and releases
+//   the Animator's binding; the second Play starts from initialTime and drives the tracks again;
+// - RebuildGraph while playing: the old graph's post-playback runs and its binding is released, time and playback
+//   stay, and the next evaluation drives the tracks again;
 // - a scene unloading under a playing director: the graph goes, a target in another scene gets its post-playback,
-//   an Animator in another scene gets its values back (a target in the unloading scene is skipped: it is going);
+//   an Animator in another scene is released (a target in the unloading scene is skipped: it is going);
 // - wrap modes at the end: Hold keeps the last frame (activation on, the pose at the clip's end), None evaluates the
-//   end once then stops (post-playback, pose released), Loop starts over (activation and pose from the start);
+//   end once then stops (post-playback, binding released), Loop starts over (activation and pose from the start);
 // - AnimationTrack root curves (main): a clip's root position curve sets the bound Transform's position as recorded,
-//   also on an Animator with applyRootMotion (no root motion under a director), and the release puts it back.
+//   also on an Animator with applyRootMotion (no root motion under a director).
+// Where a released Animator's Transform ends up is not asserted: Radical writes the values from before the director
+// back, but an Animator without a controller may keep its last pose in Unity. TODO: assert it once a Unity-recorded
+// reference exists (a Unity 6000.x player's Transform of a controller-less Animator bound to an AnimationTrack, the
+// frame after PlayableDirector.Stop, RebuildGraph, None's end and the director's scene unloading).
 //   Track and clip offsets (position/rotation), removeStartOffset and override-track offsets come with radical#151:
 //   see the TODO(#151) block at the end of main().
 #include <cfloat>
@@ -99,6 +103,9 @@ Animator* actor(const char* name, int32_t scene = 0, bool root_motion = false) {
 
 float x_of(Animator* a) { return a->game_object->transform()->local_position.x; }
 
+// The director let go of the Animator (no pose of its own any more); see the TODO at the top for its Transform.
+bool released(Animator* a) { return !a->timeline; }
+
 // A director whose clips end at `duration` (a BasedOnClips TimelineAsset, so it ends one tick before them, as Unity's
 // does: timeline_asset_duration): an ActivationTrack clip over [on_from, on_to) on `target` with its post-playback
 // state (0 Active, 1 Inactive, 2 Revert, 3 LeaveAsIs), and an AnimationTrack playing `clip` over [0, duration) on
@@ -149,13 +156,15 @@ int main() {
         player::director_play(pd);
         animate();
         expect(prop->active && near(x_of(a), 0.5), "Play: from initialTime, activation on and the pose at 0.5");
-        player::director_advance(pd, 0.5);
+        player::director_advance(pd, 0.25);
         animate();
-        expect(near(pd->time, 1.0) && !prop->active && near(x_of(a), 1.0), "advance: clip over, pose at 1.0");
+        expect(near(pd->time, 0.75) && prop->active && near(x_of(a), 0.75) && !released(a),
+               "advance: the clip still on, the pose at 0.75");
         player::director_stop(pd);
         animate();
-        expect(pd->play_state == 0 && near(pd->time, 0.0) && !prop->active && near(x_of(a), 5.0),
-               "Stop: time 0, Revert's target as before Play, the actor back at rest");
+        expect(pd->play_state == 0 && near(pd->time, 0.0), "Stop: stopped at time 0");
+        expect(!prop->active, "Stop while the clip is on: Revert puts the target back as it was before Play (inactive)");
+        expect(released(a), "Stop: the graph releases its Animator binding");
         player::director_play(pd);
         animate();
         expect(pd->play_state == 1 && near(pd->time, 0.5) && prop->active && near(x_of(a), 0.5),
@@ -176,14 +185,15 @@ int main() {
         const bool before = prop->active && near(x_of(a), 0.75);
         player::director_rebuild_graph(pd);
         animate();
-        expect(before && !prop->active && near(x_of(a), 5.0),
-               "RebuildGraph: the old graph's post-playback runs (Inactive) and its pose is released");
+        expect(before && !prop->active && released(a),
+               "RebuildGraph: the old graph's post-playback runs (Inactive) and its Animator binding is released");
         expect(pd->play_state == 1 && near(pd->time, 0.75), "RebuildGraph: time and playback stay");
         // The rebuilt graph re-reads the asset; here the same tracks stand for it.
         pd->tracks_parsed = true;
         player::director_advance(pd, 0.25);
         animate();
-        expect(prop->active && near(x_of(a), 1.0), "after RebuildGraph the next evaluation drives the tracks again");
+        expect(prop->active && near(x_of(a), 1.0) && !released(a),
+               "after RebuildGraph the next evaluation drives the tracks again");
         player::director_stop(pd);
     }
 
@@ -211,7 +221,7 @@ int main() {
         animate();
         expect(playing && !find_object(pd_id) && !player::director_of_graph(g), "the director and its graph are gone");
         expect(!outside->active, "a target in another scene gets its post-playback (Inactive)");
-        expect(near(x_of(a), 5.0) && !a->timeline, "an Animator in another scene gets its values back");
+        expect(released(a), "an Animator in another scene is released");
         player::unload_scene_runtime(keep);
     }
 
@@ -236,8 +246,8 @@ int main() {
         } else if (wrap == 2) {
             player::director_advance(pd, 1.0);
             animate();
-            expect(mid && pd->play_state == 0 && !last->active && near(x_of(a), 5.0),
-                   "None: past the end it stops: post-playback (Inactive), the pose released");
+            expect(mid && pd->play_state == 0 && !last->active && released(a),
+                   "None: past the end it stops: post-playback (Inactive), the Animator binding released");
         } else {
             player::director_advance(pd, 0.5);  // 2.25 -> 0.25
             animate();
@@ -265,7 +275,7 @@ int main() {
         expect(near(x_of(motion), 1.5), "the pose holds while the director gives no new one");
         player::director_stop(pd);
         animate();
-        expect(near(x_of(plain), 5.0) && near(x_of(motion), 5.0), "Stop puts both back at rest");
+        expect(released(plain) && released(motion), "Stop releases both bindings");
 
         // TODO(#151): AnimationTrack root offsets. When radical#151 lands, add here, through the parser's composition
         // (anim::timeline_root_offset) and the same director/actor helpers:

@@ -1,6 +1,9 @@
 // Contract tests of the hierarchy messages uGUI depends on (player/player.cpp's send_hierarchy_message, set_parent and
 // set_behaviour_enabled; bindings/ui.cpp's CanvasGroup setters; render/ui.cpp's OnRectTransformDimensionsChange),
-// headless with no managed runtime: test observers see which behaviours each message goes to.
+// headless. A fake IL2CPP runtime (the il2cpp_* entry points the delivery path uses) stands for the game's: the test's
+// scripts have managed classes whose methods the engine finds by name, and every message is checked where it arrives,
+// at il2cpp_runtime_invoke on the script's wrapper, through the engine's own lookup, send(), wrapper_of() and
+// managed::invoke(). The test-only observers (tests/common/test_seams.h) also see recipients before the lookup.
 // - OnTransformParentChanged: Transform.SetParent sends it to the moved object's scripts and its active descendants'
 //   (parents first), not to the old or new parent's; a SetParent to the parent it already has sends nothing;
 // - OnCanvasGroupChanged: a CanvasGroup property that changes (alpha, interactable, blocksRaycasts,
@@ -10,9 +13,13 @@
 // - who gets a hierarchy message: awakened scripts on active objects, enabled or not; not a script before Awake, not
 //   one on an inactive child; nothing at all when the root is inactive;
 // - OnRectTransformDimensionsChange on a reparent that changes a stretched RectTransform's size, alongside
-//   OnTransformParentChanged (rect_dimensions_test.cpp covers the resize rules themselves).
+//   OnTransformParentChanged (rect_dimensions_test.cpp covers the resize rules themselves);
+// - managed delivery: a message reaches a method a script's class inherits, and a class without the method gets no
+//   call (though the script is a recipient).
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -22,6 +29,8 @@
 #include "player/player.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
+#include "scripting/il2cpp_api.h"
+#include "test_seams.h"
 
 namespace {
 
@@ -34,20 +43,100 @@ void expect(bool ok, const char* what) {
     if (!ok) g_failures++;
 }
 
-std::vector<std::pair<int32_t, std::string>> g_messages;
+// ---- a fake IL2CPP runtime: classes with parameterless instance methods, objects, and invoke ----
+
+struct FakeClass;
+struct FakeMethod {
+    const char* name;
+    FakeClass* owner;
+};
+struct FakeClass {
+    const char* name;
+    FakeClass* parent;
+    std::vector<FakeMethod> methods;
+};
+
+FakeClass g_panel{"Panel", nullptr, {{"OnTransformParentChanged", nullptr}, {"OnCanvasGroupChanged", nullptr},
+                                     {"OnRectTransformDimensionsChange", nullptr}}};
+FakeClass g_derived{"DerivedPanel", &g_panel, {}};  // inherits Panel's methods
+FakeClass g_plain{"Plain", nullptr, {}};            // has none
+
+FakeClass* fake(Il2CppClass* k) { return reinterpret_cast<FakeClass*>(k); }
+Il2CppClass* real(FakeClass* k) { return reinterpret_cast<Il2CppClass*>(k); }
+
+// What reached managed code: (the script whose wrapper was invoked, method name, the class declaring the method).
+struct Invoked {
+    int32_t script_id;
+    std::string method;
+    FakeClass* owner;
+};
+std::vector<Invoked> g_invoked;
+
+void install_fake_runtime() {
+    for (FakeClass* k : {&g_panel, &g_derived, &g_plain})
+        for (FakeMethod& m : k->methods) m.owner = k;
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) -> const char* { return fake(k)->name; };
+    il2cpp::il2cpp_class_get_namespace = [](Il2CppClass*) -> const char* { return "Game"; };
+    il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+    il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) -> Il2CppClass* { return real(fake(k)->parent); };
+    il2cpp::il2cpp_class_get_methods = [](Il2CppClass* k, void** iter) -> const MethodInfo* {
+        const uintptr_t i = reinterpret_cast<uintptr_t>(*iter);
+        if (i >= fake(k)->methods.size()) return nullptr;
+        *iter = reinterpret_cast<void*>(i + 1);
+        return reinterpret_cast<const MethodInfo*>(&fake(k)->methods[i]);
+    };
+    il2cpp::il2cpp_method_get_param_count = [](const MethodInfo*) -> uint32_t { return 0; };
+    il2cpp::il2cpp_method_is_instance = [](const MethodInfo*) -> bool { return true; };
+    il2cpp::il2cpp_method_get_name = [](const MethodInfo* m) -> const char* {
+        return reinterpret_cast<const FakeMethod*>(m)->name;
+    };
+    il2cpp::il2cpp_method_get_class = [](const MethodInfo* m) -> Il2CppClass* {
+        return real(reinterpret_cast<const FakeMethod*>(m)->owner);
+    };
+    // A wrapper is a zeroed block; the engine keeps its native object at m_CachedPtr (offset 0 without a runtime).
+    il2cpp::il2cpp_object_new = [](const Il2CppClass*) -> Il2CppObject* {
+        return static_cast<Il2CppObject*>(std::calloc(1, 64));
+    };
+    il2cpp::il2cpp_gc_alloc_fixed = [](size_t size) -> void* { return std::calloc(1, size); };
+    il2cpp::il2cpp_gc_wbarrier_set_field = [](Il2CppObject*, void** target, void* value) { *target = value; };
+    il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* obj, void**, Il2CppException** exc) -> Il2CppObject* {
+        if (exc) *exc = nullptr;
+        auto* native = *reinterpret_cast<Object**>(obj);
+        const auto* fm = reinterpret_cast<const FakeMethod*>(m);
+        g_invoked.push_back({native ? native->instance_id : 0, fm->name, fm->owner});
+        return nullptr;
+    };
+}
+
+// ---- what the test sees ----
+
+std::vector<std::pair<int32_t, std::string>> g_messages;  // recipients, from the test-only observer
 std::vector<int32_t> g_dimensions;
 
 void on_message(int32_t id, const char* message) { g_messages.push_back({id, message}); }
 void on_dimensions(int32_t id) { g_dimensions.push_back(id); }
 
+void reset() {
+    g_messages.clear();
+    g_dimensions.clear();
+    g_invoked.clear();
+}
+
+// How many times managed code got `message` on `mb`'s wrapper.
 int count(const MonoBehaviour* mb, const char* message) {
     int n = 0;
-    for (const auto& m : g_messages) n += m.first == mb->instance_id && m.second == message;
+    for (const auto& m : g_invoked) n += m.script_id == mb->instance_id && m.method == message;
     return n;
 }
 int count_all(const char* message) {
     int n = 0;
-    for (const auto& m : g_messages) n += m.second == message;
+    for (const auto& m : g_invoked) n += m.method == message;
+    return n;
+}
+// How many times the engine picked `mb` as a recipient of `message` (before the managed lookup).
+int recipient(const MonoBehaviour* mb, const char* message) {
+    int n = 0;
+    for (const auto& m : g_messages) n += m.first == mb->instance_id && m.second == message;
     return n;
 }
 
@@ -64,8 +153,8 @@ struct Node {
     MonoBehaviour* mb;
 };
 
-// A GameObject (RectTransform when `rect`) with an awakened script, under `parent`.
-Node node(const char* name, Transform* parent, bool rect = false) {
+// A GameObject (RectTransform when `rect`) with an awakened script of class `klass`, under `parent`.
+Node node(const char* name, Transform* parent, bool rect = false, FakeClass* klass = &g_panel) {
     Node n;
     n.go = new GameObject();
     n.go->name = name;
@@ -73,6 +162,7 @@ Node node(const char* name, Transform* parent, bool rect = false) {
     n.go->add_component(n.t);
     n.mb = new MonoBehaviour();
     n.mb->did_awake = true;
+    n.mb->managed_class.store(real(klass));
     n.go->add_component(n.mb);
     if (parent) n.t->set_parent(parent, false);
     return n;
@@ -81,7 +171,8 @@ Node node(const char* name, Transform* parent, bool rect = false) {
 }  // namespace
 
 int main() {
-    player::set_hierarchy_message_observer_for_test(on_message);
+    install_fake_runtime();
+    test_seams::set_hierarchy_message_observer(on_message);
     render::set_dimensions_change_observer_for_test(on_dimensions);
     using SetParent = void (*)(intptr_t, intptr_t, bool);
     using SetFloat = void (*)(intptr_t, float);
@@ -104,7 +195,7 @@ int main() {
         Node moved = node("moved", old_parent.t);
         Node child = node("child", moved.t);
         Node grandchild = node("grandchild", child.t);
-        g_messages.clear();
+        reset();
         set_parent(ptr(moved.t), ptr(new_parent.t), true);
         expect(count(moved.mb, "OnTransformParentChanged") == 1 && count(child.mb, "OnTransformParentChanged") == 1 &&
                    count(grandchild.mb, "OnTransformParentChanged") == 1,
@@ -112,12 +203,12 @@ int main() {
         expect(count(old_parent.mb, "OnTransformParentChanged") == 0 &&
                    count(new_parent.mb, "OnTransformParentChanged") == 0,
                "SetParent: neither the old nor the new parent gets it");
-        expect(g_messages.size() == 3 && g_messages[0].first == moved.mb->instance_id &&
-                   g_messages[1].first == child.mb->instance_id && g_messages[2].first == grandchild.mb->instance_id,
+        expect(g_invoked.size() == 3 && g_invoked[0].script_id == moved.mb->instance_id &&
+                   g_invoked[1].script_id == child.mb->instance_id && g_invoked[2].script_id == grandchild.mb->instance_id,
                "SetParent: parents first");
-        g_messages.clear();
+        reset();
         set_parent(ptr(moved.t), ptr(new_parent.t), true);
-        expect(g_messages.empty(), "SetParent to the parent it already has sends nothing");
+        expect(g_invoked.empty() && g_messages.empty(), "SetParent to the parent it already has sends nothing");
         set_parent(ptr(moved.t), 0, true);
         expect(count(moved.mb, "OnTransformParentChanged") == 1, "SetParent(null) sends it too");
     }
@@ -133,7 +224,7 @@ int main() {
         inactive.go->active = false;
         Node under_inactive = node("under-inactive", inactive.t);
         Node target = node("target", nullptr);
-        g_messages.clear();
+        reset();
         set_parent(ptr(root.t), ptr(target.t), true);
         expect(count(root.mb, "OnTransformParentChanged") == 1 && count(disabled.mb, "OnTransformParentChanged") == 1,
                "an awakened script gets it, enabled or not");
@@ -142,9 +233,9 @@ int main() {
                    count(under_inactive.mb, "OnTransformParentChanged") == 0,
                "scripts on an inactive child and under it don't");
         root.go->active = false;
-        g_messages.clear();
+        reset();
         set_parent(ptr(root.t), 0, true);
-        expect(g_messages.empty(), "nothing goes out when the moved root is inactive");
+        expect(g_invoked.empty() && g_messages.empty(), "nothing goes out when the moved root is inactive");
     }
 
     // 3. OnCanvasGroupChanged.
@@ -157,10 +248,10 @@ int main() {
         auto changed = [&]() {
             const int n = count(root.mb, "OnCanvasGroupChanged");
             const bool both = n == count(child.mb, "OnCanvasGroupChanged");
-            g_messages.clear();
+            reset();
             return both ? n : -1;
         };
-        g_messages.clear();
+        reset();
         set_alpha(g, 0.5f);
         expect(changed() == 1 && get_alpha(g) == 0.5f, "alpha changed: the group and its children get it once");
         set_alpha(g, 0.5f);
@@ -189,7 +280,7 @@ int main() {
         set_alpha(g, 0.9f);
         expect(count(root.mb, "OnCanvasGroupChanged") == 1 && count(child.mb, "OnCanvasGroupChanged") == 0,
                "an inactive child doesn't get it");
-        g_messages.clear();
+        reset();
     }
 
     // 4. A reparent that resizes a stretched RectTransform: both messages.
@@ -203,17 +294,33 @@ int main() {
         prt->anchor_min = {0, 0};
         prt->anchor_max = {1, 1};
         prt->size_delta = {0, 0};
-        g_messages.clear();
+        reset();
         g_dimensions.clear();
         set_parent(ptr(panel.t), ptr(big.t), false);
-        const bool resized = std::count(g_dimensions.begin(), g_dimensions.end(), panel.mb->instance_id) == 1;
+        const bool resized = std::count(g_dimensions.begin(), g_dimensions.end(), panel.mb->instance_id) == 1 &&
+                             count(panel.mb, "OnRectTransformDimensionsChange") == 1;
         expect(resized && count(panel.mb, "OnTransformParentChanged") == 1,
                "reparenting a stretched RectTransform under a bigger parent: OnRectTransformDimensionsChange and "
                "OnTransformParentChanged");
     }
 
+    // 5. Managed delivery: an inherited method, and a class without one.
+    {
+        Node root = node("root", nullptr, false, &g_derived);
+        Node plain = node("plain", root.t, false, &g_plain);
+        Node target = node("target", nullptr);
+        reset();
+        set_parent(ptr(root.t), ptr(target.t), true);
+        expect(count(root.mb, "OnTransformParentChanged") == 1 && g_invoked.size() == 1 &&
+                   g_invoked[0].owner == &g_panel,
+               "a script whose class inherits the method gets it through the base class's method");
+        expect(recipient(plain.mb, "OnTransformParentChanged") == 1 && count(plain.mb, "OnTransformParentChanged") == 0,
+               "a class without the method is a recipient but gets no call");
+        reset();
+    }
+
     expect(count_all("OnCanvasGroupChanged") == 0, "no stray OnCanvasGroupChanged");
-    player::set_hierarchy_message_observer_for_test(nullptr);
+    test_seams::set_hierarchy_message_observer(nullptr);
     render::set_dimensions_change_observer_for_test(nullptr);
     flush_graveyard();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);

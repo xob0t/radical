@@ -1,8 +1,8 @@
 // Contract tests of how unsupported paths log, read back from the log file: a run that calls one every frame must not
 // write a line every frame. Headless, with no managed runtime:
-// - an icall Radical doesn't implement (a logging stub, scripting/icalls.cpp): its first call logs a "STUB" line (and
-//   the report records it); thousands of calls over many frames add at most one line per call site, never one per
-//   call; each stub is logged on its own;
+// - an icall Radical doesn't implement (a logging stub, scripting/icalls.cpp): its first call logs one "STUB" line,
+//   naming that first call's site, and the report records it; that is the policy, one line per icall: calls from
+//   other sites, over hundreds of frames, add none (the report counts them all); each stub gets its own line;
 // - unsupported features with a logged-once fallback: Resources.UnloadAsset (assets stay loaded), Input.GetTouch past
 //   the touch count, and a Tilemap.SetTile whose tile's GetTileData can't be called (no managed runtime here, as in a
 //   dn2cpp build without the hooks' invokers; tests/dn2cpp/native_invokers_test.py) log one line each.
@@ -17,6 +17,7 @@
 #include "core/object.h"
 #include "render/tilemap.h"
 #include "scripting/icalls.h"
+#include "test_seams.h"
 
 namespace {
 
@@ -60,7 +61,7 @@ int main() {
     {
         const std::string missing = "UnityEngine.Fake::Missing()";
         const std::string other = "UnityEngine.Fake::Other(System.Int32)";
-        icalls::set_stubs_for_test({missing, other});
+        test_seams::set_stub_icalls({missing, other});
         const uint64_t site_a = 0x1000, site_b = 0x2000;  // two call sites (return addresses)
         for (int frame = 0; frame < kFrames; frame++) {
             icalls::set_phase("frame " + std::to_string(frame) + " Update");
@@ -71,9 +72,9 @@ int main() {
         }
         const int missing_lines = lines_with("STUB " + missing);
         char msg[200];
-        std::snprintf(msg, sizeof msg, "a stub called %d times from 2 call sites over %d frames logs 1 or 2 lines (%d)",
+        std::snprintf(msg, sizeof msg, "a stub called %d times from 2 call sites over %d frames logs one line (%d)",
                       kFrames * 2 + kFrames / 2, kFrames, missing_lines);
-        expect(missing_lines >= 1 && missing_lines <= 2, msg);
+        expect(missing_lines == 1, msg);
         expect(lines_with("STUB " + other) == 1, "another stub gets its own line, once");
         uint64_t calls = 0;
         int first_order = -1;
@@ -81,7 +82,7 @@ int main() {
             if (ic.name == missing) calls = ic.calls, first_order = ic.first_order;
         expect(calls == uint64_t(kFrames * 2 + kFrames / 2) && first_order == 0,
                "the report still counts every call, and the first call's order");
-        icalls::set_stubs_for_test({});
+        test_seams::set_stub_icalls({});
     }
 
     // 2. Unsupported features that fall back and say so once.

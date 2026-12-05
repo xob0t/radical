@@ -398,6 +398,11 @@ if(WIN32)
     target_link_options(radical_${t}_test PRIVATE -static)
     add_test(NAME ${t} COMMAND radical_${t}_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   endforeach()
+  # The test-only seams (tests/common/test_seams.h): linked into these tests, never into radical.
+  foreach(t ugui_messages log_once)
+    target_sources(radical_${t}_test PRIVATE tests/common/test_seams.cpp)
+    target_include_directories(radical_${t}_test PRIVATE tests/common)
+  endforeach()
   # Transpiles a synthetic fixture with tools/dn2cpp-radical (trim on and off, with and without a preserve list) and
   # reads the method tables; skipped (77) without csc, the dn2cpp checkout or .NET 11.
   find_program(RADICAL_TEST_PYTHON NAMES python3 python)
