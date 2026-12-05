@@ -1246,8 +1246,9 @@ RADICAL_DN2CPP_EXPORT void il2cpp_gchandle_free(Il2CppGCHandle handle) {
 
 RADICAL_DN2CPP_EXPORT void il2cpp_gc_wbarrier_set_field(Il2CppObject* obj, void** targetAddress, void* object) {
     (void)obj;
-    *targetAddress = object;
+    // Dirtied before the store (dn2cpp_gc_write_barrier): `object` is still in its argument until then.
     dn2cpp_gc_write_barrier(targetAddress);
+    *targetAddress = object;
 }
 
 RADICAL_DN2CPP_EXPORT int il2cpp_class_get_flags(const Il2CppClass* klass) {
@@ -1280,10 +1281,12 @@ RADICAL_DN2CPP_EXPORT void il2cpp_field_set_value(Il2CppObject* obj, FieldInfo* 
     Il2CppClass* fk = field->type ? field->type->klass : nullptr;
     if (fk && il2cpp_class_is_valuetype(fk)) {
         int32_t sz = il2cpp_class_value_size(fk, nullptr);
+        // The struct may hold references (the type info doesn't say): dirtied before the copy, as any store.
+        if (sz > 0) dn2cpp_gc_write_barrier(dst);
         if (sz > 0) std::memcpy(dst, value, static_cast<size_t>(sz));
     } else {
-        *reinterpret_cast<void**>(dst) = value;
         dn2cpp_gc_write_barrier(dst);
+        *reinterpret_cast<void**>(dst) = value;
     }
 }
 
@@ -1390,7 +1393,11 @@ RADICAL_DN2CPP_EXPORT bool il2cpp_gc_is_incremental() {
 
 RADICAL_DN2CPP_EXPORT int32_t il2cpp_gc_collect_a_little() {
 #ifdef DN2CPP_USE_BOEHM_GC
-    return GC_collect_a_little();
+    // One call marks a little, or runs a whole stop of the world (a collection's start or end): it can take longer
+    // than the frame slice that called it. A call that finished a collection hands its finalizable objects on now.
+    const int in_progress = GC_collect_a_little();
+    if (!in_progress) dn2cpp_gc_publish_pending_finalizers();
+    return in_progress;
 #else
     return 0;
 #endif

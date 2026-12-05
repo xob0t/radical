@@ -17,7 +17,7 @@ are about the kernel, the console and bdwgc, and hold for dn2cpp's build as they
 | `runtime/dn2cpp/gc/shim/sys/mman.h` | An empty `sys/mman.h` for bdwgc's include (the Vita has no mmap) |
 | `tests/dn2cpp/vita_gc_test.cpp` | PC unit tests of the arena and the stop flag (`ctest`: `vita_gc`) |
 
-dn2cpp calls a write barrier (`GC_end_stubborn_change`) after every reference store into the heap, so Boehm runs in
+dn2cpp calls a write barrier (`GC_end_stubborn_change`) before every reference store into the heap, so Boehm runs in
 its incremental mode with a manual VDB: each stop of the world rescans the roots, the stacks and the marked objects on
 the pages the barriers dirtied, not the whole heap ([vita-game.md](vita-game.md), "The GC"). A pack's `vita.gc_time_slice_ms` of 0 builds the GC that
 stops the world for each collection's whole mark.

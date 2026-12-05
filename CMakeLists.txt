@@ -113,6 +113,19 @@ if(WIN32)
   target_compile_options(radical_vita_gc_test PRIVATE -Wall -Wextra)
   target_link_options(radical_vita_gc_test PRIVATE -static)
   add_test(NAME vita_gc COMMAND radical_vita_gc_test)
+  # The missed-barrier check (runtime/dn2cpp/gc/barrier_verify.inc) on upstream bdwgc, built as PC dn2cpp builds
+  # build it (runtime/dn2cpp/dn2cpp_gc_pc.c). Needs a dn2cpp checkout for bdwgc (work/dn2cpp by default).
+  set(RADICAL_TEST_DN2CPP_ROOT "${CMAKE_SOURCE_DIR}/work/dn2cpp" CACHE PATH "dn2cpp checkout for the GC tests")
+  if(EXISTS "${RADICAL_TEST_DN2CPP_ROOT}/third_party/bdwgc-upstream/extra/gc.c")
+    set(_bdwgc "${RADICAL_TEST_DN2CPP_ROOT}/third_party/bdwgc-upstream")
+    add_executable(radical_gc_verify_test tests/dn2cpp/gc_verify_test.c runtime/dn2cpp/dn2cpp_gc_pc.c)
+    target_include_directories(radical_gc_verify_test PRIVATE runtime/dn2cpp "${_bdwgc}" "${_bdwgc}/include")
+    target_compile_definitions(radical_gc_verify_test PRIVATE GC_THREADS GC_BUILTIN_ATOMIC NO_EXECUTE_PERMISSION
+      MANUAL_VDB GC_NOT_DLL)
+    target_compile_options(radical_gc_verify_test PRIVATE -O1)
+    target_link_options(radical_gc_verify_test PRIVATE -static)
+    add_test(NAME gc_verify COMMAND radical_gc_verify_test)
+  endif()
   add_executable(radical_texture_pack_manifest_test tests/core/texture_pack_manifest_test.cpp
                  runtime/render/texture_pack_manifest.cpp runtime/render/texture_pack_file.cpp runtime/core/sha256.cpp)
   target_include_directories(radical_texture_pack_manifest_test PRIVATE runtime)

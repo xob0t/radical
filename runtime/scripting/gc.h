@@ -13,6 +13,10 @@
 //
 // RADICAL_GC_FRAME_SLICE=<ms> sets the slice (0 turns it off); unset, it is the build's time slice
 // (il2cpp_gc_get_max_time_slice_ns: 3 ms in Unity's default and in Radical's builds).
+//
+// The slice is checked between calls, so it can be overrun by one call: a call marks a little (Boehm's GC_RATE steps),
+// or runs a whole stop of the world, a collection's start or its end (a few ms on the Vita with dn2cpp's small roots),
+// and nothing inside Boehm can cut one short.
 #pragma once
 
 namespace radical::gc {

@@ -28,6 +28,8 @@
 #include <stdio.h>
 
 #define RV_MAX_SITES 256
+/* A pointer as the collector won't take it for one (an involution: it also reveals). */
+#define RV_HIDE(p) (~(word)(p))
 #define RV_MAX_SHADOWS 4096
 
 typedef struct {
@@ -37,11 +39,14 @@ typedef struct {
     unsigned long first_check;
     size_t object_bytes;
     int reported;
-    const word* example;    /* the first object seen, its words then, and the slot's old and new values */
+    /* The first object seen, its words then, the slot's old and new values, and the words of the object the new
+     * value names: all hidden (RV_HIDE), since this table is in scanned static data, and a plain copy of the new
+     * value would keep alive the very object whose barrier was missed. */
+    word example;
     word example_words[4];
     word old_value, new_value;
-    const void* new_type;   /* the first word of the object the new value names */
-    word new_words[4];      /* and its words, its size */
+    const void* new_type;   /* the first word of the object the new value names (a type: static) */
+    word new_words[4];
     size_t new_bytes;
 } rv_site;
 
@@ -60,6 +65,8 @@ static GC_on_collection_event_proc rv_chained;
 static void (*rv_report)(const char* line);
 static const char* (*rv_describe)(const void* type);
 static unsigned long rv_checks, rv_checks_this, rv_missed, rv_missed_this, rv_pages, rv_dirty_pages, rv_changed_words, rv_dropped;
+/* Of the changed words: references into the heap, and of those, ones in an unmarked object (not a miss). */
+static unsigned long rv_changed_refs, rv_unmarked_refs;
 static int rv_out_of_memory;
 
 /* The self-test's object: a word holding a type of its own, then a slot written without a barrier. */
@@ -114,19 +121,19 @@ static void rv_note(const void* obj, size_t offset, word old_value, word new_val
     rv_sites[rv_n_sites].first_check = rv_checks;
     rv_sites[rv_n_sites].object_bytes = GC_size(obj);
     rv_sites[rv_n_sites].reported = 0;
-    rv_sites[rv_n_sites].example = (const word*)obj;
+    rv_sites[rv_n_sites].example = RV_HIDE(obj);
     {
         size_t w, n = GC_size(obj) / sizeof(word);
-        for (w = 0; w < 4; w++) rv_sites[rv_n_sites].example_words[w] = w < n ? ((const word*)obj)[w] : 0;
+        for (w = 0; w < 4; w++) rv_sites[rv_n_sites].example_words[w] = RV_HIDE(w < n ? ((const word*)obj)[w] : 0);
     }
-    rv_sites[rv_n_sites].old_value = old_value;
-    rv_sites[rv_n_sites].new_value = new_value;
+    rv_sites[rv_n_sites].old_value = RV_HIDE(old_value);
+    rv_sites[rv_n_sites].new_value = RV_HIDE(new_value);
     {
         void* target = GC_base((void*)new_value);
         size_t w, n = target ? GC_size(target) / sizeof(word) : 0;
         rv_sites[rv_n_sites].new_type = target ? *(const void* const*)target : NULL;
         rv_sites[rv_n_sites].new_bytes = n * sizeof(word);
-        for (w = 0; w < 4; w++) rv_sites[rv_n_sites].new_words[w] = w < n ? ((const word*)target)[w] : 0;
+        for (w = 0; w < 4; w++) rv_sites[rv_n_sites].new_words[w] = RV_HIDE(w < n ? ((const word*)target)[w] : 0);
     }
     rv_n_sites++;
 }
@@ -143,7 +150,11 @@ static void rv_compare(word* from, word* to, const word* old)
         if (now == 0 || GC_base((void*)now) == NULL) continue;       /* not a reference into the heap */
         obj = GC_base(p);
         if (obj == NULL || (ptr_t)p == (ptr_t)obj) continue;         /* a free block; an object's first word */
-        if (!GC_is_marked(obj)) continue;                           /* unmarked: scanned whole once reached */
+        rv_changed_refs++;
+        if (!GC_is_marked(obj)) {                                   /* unmarked: scanned whole once reached */
+            rv_unmarked_refs++;
+            continue;
+        }
         if (HDR(GC_base((void*)now))->hb_obj_kind == UNCOLLECTABLE) continue; /* never freed, so never lost */
         rv_note(obj, (size_t)((ptr_t)p - (ptr_t)obj), ~*old, now);
     }
@@ -227,23 +238,26 @@ static void rv_report_collection(void)
 {
     unsigned i;
     rv_say("collection %lu: %lu check(s) (%lu so far), %lu missed barrier(s) (%lu so far, %u site(s)); %lu "
-           "pointer-holding pages compared, %lu dirty; %lu changed words%s%s",
+           "pointer-holding pages compared, %lu dirty; %lu changed words, %lu of them references (%lu in unmarked "
+           "objects)%s%s",
            (unsigned long)GC_gc_no, rv_checks_this, rv_checks, rv_missed_this, rv_missed, rv_n_sites, rv_pages,
-           rv_dirty_pages, rv_changed_words, rv_dropped ? "; the site table is full" : "",
+           rv_dirty_pages, rv_changed_words, rv_changed_refs, rv_unmarked_refs, rv_dropped ? "; the site table is full" : "",
            rv_out_of_memory ? "; NO MEMORY for some heap sections' copies: they are not checked" : "");
     rv_checks_this = rv_missed_this = rv_pages = rv_dirty_pages = rv_changed_words = 0;
+    rv_changed_refs = rv_unmarked_refs = 0;
     rv_out_of_memory = 0;
     for (i = 0; i < rv_n_sites; i++) {
         if (rv_sites[i].reported) continue;
         rv_sites[i].reported = 1;
         rv_say("MISSED BARRIER: %s (type %p), offset %lu, object %lu bytes (check %lu); e.g. object %p [%p %p %p %p], "
                "the slot %p -> %p, a %s of %lu bytes [%p %p %p %p]", rv_name(rv_sites[i].type), rv_sites[i].type, (unsigned long)rv_sites[i].offset,
-               (unsigned long)rv_sites[i].object_bytes, rv_sites[i].first_check, (const void*)rv_sites[i].example,
-               (void*)rv_sites[i].example_words[0], (void*)rv_sites[i].example_words[1],
-               (void*)rv_sites[i].example_words[2], (void*)rv_sites[i].example_words[3],
-               (void*)rv_sites[i].old_value, (void*)rv_sites[i].new_value, rv_name(rv_sites[i].new_type),
-               (unsigned long)rv_sites[i].new_bytes, (void*)rv_sites[i].new_words[0], (void*)rv_sites[i].new_words[1],
-               (void*)rv_sites[i].new_words[2], (void*)rv_sites[i].new_words[3]);
+               (unsigned long)rv_sites[i].object_bytes, rv_sites[i].first_check, (void*)RV_HIDE(rv_sites[i].example),
+               (void*)RV_HIDE(rv_sites[i].example_words[0]), (void*)RV_HIDE(rv_sites[i].example_words[1]),
+               (void*)RV_HIDE(rv_sites[i].example_words[2]), (void*)RV_HIDE(rv_sites[i].example_words[3]),
+               (void*)RV_HIDE(rv_sites[i].old_value), (void*)RV_HIDE(rv_sites[i].new_value), rv_name(rv_sites[i].new_type),
+               (unsigned long)rv_sites[i].new_bytes, (void*)RV_HIDE(rv_sites[i].new_words[0]),
+               (void*)RV_HIDE(rv_sites[i].new_words[1]), (void*)RV_HIDE(rv_sites[i].new_words[2]),
+               (void*)RV_HIDE(rv_sites[i].new_words[3]));
     }
 }
 
@@ -276,7 +290,8 @@ GC_API int GC_CALL radical_gc_verify_barriers_start(void (*report)(const char* l
 {
     word* obj;
     if (!GC_is_incremental_mode()) return 0;
-    obj = (word*)GC_MALLOC_UNCOLLECTABLE(4 * sizeof(word));  /* always marked */
+    /* Always marked; of a size nothing else allocates, so no other store dirties its page and hides the test. */
+    obj = (word*)GC_MALLOC_UNCOLLECTABLE(23 * sizeof(word));
     /* Collectable (a store of an uncollectable one needs no barrier); this TU's data, a root, keeps them. */
     rv_selftest_targets[0] = GC_MALLOC(16);
     rv_selftest_targets[1] = GC_MALLOC(16);

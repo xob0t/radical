@@ -1,0 +1,119 @@
+/* The missed-barrier check (runtime/dn2cpp/gc/barrier_verify.inc) against real bdwgc, built as PC dn2cpp builds build
+ * it (runtime/dn2cpp/dn2cpp_gc_pc.c: upstream bdwgc, manual VDB, incremental):
+ * - references stored into a marked object without a barrier are reported at the next mark's start;
+ * - the reports don't keep the objects they name alive: those stores' referents are collected by the same partial
+ *   collection, as they would be with no check running (each site record holds its values hidden);
+ * - stored with the barrier first (GC_end_stubborn_change, then the store), they are neither reported nor lost;
+ * - the check's own self-test is found.
+ * Counts, not single objects: the allocator's last result or two can stay reachable from its own state. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <gc.h>
+
+int radical_gc_verify_barriers_start(void (*report)(const char* line), const char* (*describe)(const void* type));
+
+enum { kSlots = 64 };
+
+static int g_failed, g_passed;
+static int g_missed_lines, g_selftest_found;
+
+static void expect(int ok, const char* what)
+{
+    if (ok) {
+        g_passed++;
+    } else {
+        g_failed++;
+        printf("FAILED: %s\n", what);
+    }
+}
+
+static void report(const char* line)
+{
+    if (getenv("GC_VERIFY_TEST_VERBOSE")) printf("  %s\n", line);
+    if (strstr(line, "MISSED BARRIER")) g_missed_lines++;
+    if (strstr(line, "self-test: the check found")) g_selftest_found = 1;
+}
+
+/* The holders. */
+static void** g_missed;
+static void** g_barriered;
+/* Hidden weak references (bdwgc clears one when its object is collected). */
+static GC_hidden_pointer g_weak_missed[kSlots], g_weak_barriered[kSlots];
+
+/* Allocates an object per slot, keeps only a hidden weak reference to it and stores it into holder[slot], with or
+ * without the barrier first; nothing else holds them once this returns. */
+static __attribute__((noinline)) void publish(void** holder, int barrier_first, GC_hidden_pointer* weak)
+{
+    int i;
+    for (i = 0; i < kSlots; i++) {
+        void* v = GC_MALLOC(32);
+        weak[i] = GC_HIDE_POINTER(v);
+        GC_general_register_disappearing_link((void**)&weak[i], v);
+        if (barrier_first) GC_end_stubborn_change(holder);
+        holder[i] = v;
+    }
+}
+
+/* Clears the stack below the caller, so no stale copy of a published pointer survives there. */
+static __attribute__((noinline)) void scrub(void)
+{
+    volatile char junk[64 * 1024];
+    memset((void*)junk, 0, sizeof junk);
+}
+
+/* One whole incremental (partial) collection. */
+static void incremental_cycle(void)
+{
+    GC_start_incremental_collection();
+    while (GC_collect_a_little()) {}
+}
+
+static int collected(const GC_hidden_pointer* weak)
+{
+    int i, n = 0;
+    for (i = 0; i < kSlots; i++) n += weak[i] == 0;
+    return n;
+}
+
+int main(void)
+{
+    int reported;
+    GC_INIT();
+    GC_enable_incremental();
+    expect(GC_is_incremental_mode(), "the collector is incremental (manual VDB)");
+    expect(radical_gc_verify_barriers_start(report, NULL), "the check starts");
+
+    /* The holders are uncollectable (always marked, rescanned only when dirty, like any marked object), so no block
+     * of bdwgc's own tables (the disappearing links' hash table, which dirties its pages as it changes) shares their
+     * pages; and of very different sizes, so they don't share one with each other. */
+    g_missed = (void**)GC_MALLOC_UNCOLLECTABLE(kSlots * sizeof(void*));
+    g_barriered = (void**)GC_MALLOC_UNCOLLECTABLE(4 * kSlots * sizeof(void*));
+    GC_gcollect();  /* the holders are marked, and every dirty bit read */
+    incremental_cycle();
+
+    /* Stores without their barrier. */
+    publish(g_missed, 0, g_weak_missed);
+    scrub();
+    incremental_cycle();
+    printf("without barriers: %d site(s) reported, %d of %d referents collected\n", g_missed_lines,
+           collected(g_weak_missed), (int)kSlots);
+    expect(g_missed_lines >= kSlots - 2, "each store without a barrier is reported");
+    expect(collected(g_weak_missed) >= kSlots - 2, "their referents are collected: the reports keep none alive");
+
+    /* The same stores with the barrier first. */
+    reported = g_missed_lines;
+    publish(g_barriered, 1, g_weak_barriered);
+    scrub();
+    incremental_cycle();
+    incremental_cycle();
+    printf("with barriers first: %d more site(s) reported, %d of %d referents collected\n",
+           g_missed_lines - reported, collected(g_weak_barriered), (int)kSlots);
+    expect(g_missed_lines == reported, "stores with their barrier first aren't reported");
+    expect(collected(g_weak_barriered) == 0, "and their referents stay");
+
+    expect(g_selftest_found, "the check's self-test was found");
+    printf("%d passed, %d failed\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}

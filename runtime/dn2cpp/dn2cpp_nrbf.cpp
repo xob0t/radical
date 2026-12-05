@@ -134,16 +134,16 @@ struct GcRootPool {
             Dn2CppType* obj_ty = dn2cpp_get_type_from_handle(&dn2cpp_object_type);
             auto* next = reinterpret_cast<Dn2CppArrayRef*>(dn2cpp_array_create_instance(obj_ty, &new_cap, 1));
             if (arr && count > 0) {
+                dn2cpp_gc_write_barrier(next);  // before the stores (dn2cpp_gc_write_barrier)
                 for (int32_t i = 0; i < count; ++i) {
                     next->data[i] = arr->data[i];
                 }
-                dn2cpp_gc_write_barrier(next);
             }
             arr = next;
         }
         int32_t idx = count++;
-        arr->data[idx] = obj;
         dn2cpp_gc_write_barrier(&arr->data[idx]);
+        arr->data[idx] = obj;
         return idx;
     }
 
@@ -2040,9 +2040,9 @@ struct NrbfDeserializer {
             if (box->type == target_ti) {
                 int32_t sz = packed_elem_size(target_ti);
                 if (sz > 0) {
+                    dn2cpp_gc_write_barrier(dst);
                     std::memcpy(dst, reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject),
                                 static_cast<size_t>(sz));
-                    dn2cpp_gc_write_barrier(dst);
                 }
                 return;
             }
@@ -2076,8 +2076,8 @@ struct NrbfDeserializer {
         }
         int32_t sz = packed_elem_size(target_ti);
         if (sz > 0) {
-            std::memcpy(dst, reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject), static_cast<size_t>(sz));
             dn2cpp_gc_write_barrier(dst);
+            std::memcpy(dst, reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject), static_cast<size_t>(sz));
         }
     }
 
@@ -2172,8 +2172,8 @@ struct NrbfDeserializer {
                 } else if (field_ti == &dn2cpp_object_type) {
                     Dn2CppObject* box = dn2cpp_array_box_element(ti_from_prim(m.prim), raw, prim_storage_size(m.prim),
                                                                  false);
-                    std::memcpy(field_ptr, &box, sizeof(box));
                     dn2cpp_gc_write_barrier(field_ptr);
+                    std::memcpy(field_ptr, &box, sizeof(box));
                 } else if (field_ti && (field_ti->flags & DN2CPP_TF_ENUM) != 0) {
                     const RadicalClassDesc* ecd = meta_index().find_by_ti(field_ti);
                     if (ecd && enum_underlying_prim(ecd) == m.prim) {
@@ -2326,8 +2326,8 @@ struct NrbfDeserializer {
             !dn2cpp_typeinfo_assignable(obj->type, expected_ti)) {
             throw_serialization_error("Type mismatch while reading NRBF reference.");
         }
-        std::memcpy(dst, &obj, sizeof(obj));
         dn2cpp_gc_write_barrier(dst);
+        std::memcpy(dst, &obj, sizeof(obj));
     }
 
     void skip_record_value(int depth) {
@@ -2449,8 +2449,8 @@ struct NrbfDeserializer {
                     !dn2cpp_typeinfo_assignable(item->type, elem_ti)) {
                     throw_serialization_error("Type mismatch while reading NRBF array element.");
                 }
-                elems[idx] = item;
                 dn2cpp_gc_write_barrier(&elems[idx]);
+                elems[idx] = item;
                 ++idx;
             }
         }
@@ -2756,8 +2756,8 @@ struct NrbfDeserializer {
                         !dn2cpp_typeinfo_assignable(target->type, fix.expected_ti)) {
                         throw_serialization_error("Type mismatch while resolving NRBF reference.");
                     }
-                    std::memcpy(fix.slot_ptr, &target, sizeof(target));
                     dn2cpp_gc_write_barrier(fix.slot_ptr);
+                    std::memcpy(fix.slot_ptr, &target, sizeof(target));
                 }
             }
         }

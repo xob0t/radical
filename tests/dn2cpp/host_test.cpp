@@ -556,6 +556,72 @@ int main(int argc, char** argv) {
         CHECK(ext_rc == 0, "VerifyReadExternalSave returned 0");
     }
 
+    // 14. The GC (incremental on dn2cpp builds): a struct holding references stored through il2cpp_field_set_value,
+    // the runtime's reference-moving helpers under collections (test_dn2cpp_bridge.py runs this with the
+    // missed-barrier check on), and finalizers run after an incremental slice finishes a collection, with no
+    // allocation to dispatch them.
+    {
+        CHECK(il2cpp::il2cpp_gc_is_incremental && il2cpp::il2cpp_gc_is_incremental(), "the GC is incremental");
+        FieldInfo* pair_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "pairField");
+        CHECK(pair_f != nullptr, "found GameBehaviour.pairField");
+        struct { Il2CppString* a; Il2CppString* b; } pair = {il2cpp::il2cpp_string_new("pair-a"),
+                                                              il2cpp::il2cpp_string_new("pair-b")};
+        il2cpp::il2cpp_field_set_value(inst, pair_f, &pair);
+        pair = {nullptr, nullptr};
+
+        const MethodInfo* stress_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "GcStressRound", 1);
+        CHECK(stress_m != nullptr, "found GcStressRound");
+        Il2CppException* stress_exc = nullptr;
+        for (int32_t round = 0; round < 40; round++) {
+            void* stress_args[1] = {&round};
+            Il2CppObject* stress_box = il2cpp::il2cpp_runtime_invoke(stress_m, inst, stress_args, &stress_exc);
+            if (stress_exc != nullptr) {
+                char buf[512] = {0};
+                il2cpp::il2cpp_format_exception(stress_exc, buf, sizeof(buf));
+                std::fprintf(stderr, "GcStressRound %d threw: %s\n", round, buf);
+            }
+            CHECK(stress_exc == nullptr && stress_box != nullptr, "GcStressRound threw no exception");
+            int32_t stress_rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(stress_box));
+            if (stress_rc != 0) std::fprintf(stderr, "GcStressRound %d failed at check %d\n", round, stress_rc);
+            CHECK(stress_rc == 0, "GcStressRound returned 0");
+            // Whole incremental collections between rounds: this round's arrays end up marked.
+            for (int cycle = 0; cycle < 2; cycle++) {
+                il2cpp::il2cpp_gc_start_incremental_collection();
+                for (int step = 0; step < 100000 && il2cpp::il2cpp_gc_collect_a_little() != 0; step++) {}
+            }
+        }
+
+        il2cpp::il2cpp_field_get_value(inst, pair_f, &pair);
+        auto ascii = [](Il2CppString* str) {
+            std::string out;
+            if (!str) return out;
+            const Il2CppChar* c = il2cpp::il2cpp_string_chars(str);
+            for (int32_t k = 0, n = il2cpp::il2cpp_string_length(str); k < n; ++k) out.push_back(char(c[k] & 0x7F));
+            return out;
+        };
+        CHECK(ascii(pair.a) == "pair-a" && ascii(pair.b) == "pair-b", "pairField's references survived the collections");
+
+        const MethodInfo* fin_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "MakeFinalizables", 1);
+        FieldInfo* fin_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "FinalizedCount");
+        CHECK(fin_m != nullptr && fin_f != nullptr, "found MakeFinalizables and FinalizedCount");
+        int32_t made = 200;
+        void* fin_args[1] = {&made};
+        il2cpp::il2cpp_runtime_invoke(fin_m, nullptr, fin_args, &stress_exc);
+        CHECK(stress_exc == nullptr, "MakeFinalizables threw no exception");
+        int32_t finalized = 0;
+        // Whole incremental collections, through the slices alone; then wait without allocating anything.
+        for (int cycle = 0; cycle < 3; cycle++) {
+            il2cpp::il2cpp_gc_start_incremental_collection();
+            for (int step = 0; step < 100000 && il2cpp::il2cpp_gc_collect_a_little() != 0; step++) {}
+        }
+        for (int wait = 0; wait < 200 && finalized < made / 2; wait++) {
+            Sleep(10);
+            il2cpp::il2cpp_field_static_get_value(fin_f, &finalized);
+        }
+        std::printf("finalizers run after incremental slices: %d of %d\n", finalized, made);
+        CHECK(finalized >= made / 2, "finalizers ran after the slices, with no allocation to dispatch them");
+    }
+
     std::printf("DN2CPP_RADICAL_HOST_TEST_OK ret=%d report=%s exc=%s\n", ret, g_last_report.c_str(), exc_buf);
     return 0;
 }

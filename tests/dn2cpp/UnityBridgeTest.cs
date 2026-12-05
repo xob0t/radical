@@ -359,8 +359,94 @@ namespace RadicalBridgeTest
         public SmallFlag flag;
     }
 
+    // The GC checks (host_test.cpp, step 14): a struct with references the host stores into a field through
+    // il2cpp_field_set_value, and objects whose finalizers count themselves.
+    public struct RefPair
+    {
+        public string a;
+        public object b;
+    }
+
+    public class Finalizable
+    {
+        ~Finalizable() { System.Threading.Interlocked.Increment(ref GameBehaviour.FinalizedCount); }
+    }
+
     public class GameBehaviour : UnityEngine.MonoBehaviour
     {
+        public static int FinalizedCount;
+        public RefPair pairField;
+        public object exchanged;
+
+        // Garbage with finalizers, unreachable once this returns.
+        public static void MakeFinalizables(int n)
+        {
+            for (int i = 0; i < n; i++) new Finalizable();
+        }
+
+        // The runtime's reference-moving helpers under collections (run with RADICAL_GC_VERIFY_BARRIERS=1, the
+        // missed-barrier check): sorts of reference and struct arrays with comparers, reverses, the key/value sort,
+        // Interlocked on references, with allocation between them. One round a call: the host runs incremental
+        // collections between rounds, so last round's arrays are marked, with clean pages, when this round moves
+        // their references, and a move without its barrier shows. Returns 0, or the check that failed.
+        private List<object> stressKeep;  // the host makes this object without its constructor
+        private string[] stressStrs;
+        private RefPair[] stressPairs;
+
+        public int GcStressRound(int r)
+        {
+            if (stressKeep == null) stressKeep = new List<object>();
+            var keep = stressKeep;
+            if (stressStrs != null)
+            {
+                Array.Sort(stressStrs, (x, y) => (r & 1) == 0 ? string.CompareOrdinal(x, y) : string.CompareOrdinal(y, x));
+                Array.Reverse(stressStrs);
+                Array.Sort(stressPairs, (x, y) => (r & 1) == 0 ? string.CompareOrdinal(y.a, x.a) : string.CompareOrdinal(x.a, y.a));
+                Array.Reverse(stressPairs);
+                for (int i = 0; i < stressPairs.Length; i++) if (!(stressPairs[i].b is int[])) return 7;
+            }
+            var strs = new string[2000];  // larger than a page: blocks of its own
+            for (int i = 0; i < strs.Length; i++) strs[i] = "s" + ((i * 7919 + r) % 1000).ToString("D4");
+            Array.Sort(strs, (x, y) => string.CompareOrdinal(y, x));
+            for (int i = 1; i < strs.Length; i++) if (string.CompareOrdinal(strs[i - 1], strs[i]) < 0) return 1;
+            Array.Reverse(strs);
+            for (int i = 1; i < strs.Length; i++) if (string.CompareOrdinal(strs[i - 1], strs[i]) > 0) return 2;
+
+            var pairs = new RefPair[1200];
+            for (int i = 0; i < pairs.Length; i++)
+                pairs[i] = new RefPair { a = "p" + ((i * 31 + r) % 997).ToString("D3"), b = new int[] { i } };
+            Array.Sort(pairs, (x, y) => string.CompareOrdinal(x.a, y.a));
+            for (int i = 1; i < pairs.Length; i++)
+                if (string.CompareOrdinal(pairs[i - 1].a, pairs[i].a) > 0 || !(pairs[i].b is int[])) return 3;
+            Array.Reverse(pairs);
+            if (pairs[0].a == null || !(pairs[pairs.Length - 1].b is int[])) return 4;
+
+            var keys = new string[120];
+            var items = new object[120];
+            for (int i = 0; i < keys.Length; i++)
+            {
+                keys[i] = "k" + ((i * 13 + r) % 500).ToString("D3");
+                items[i] = keys[i] + "!";
+            }
+            Array.Sort(keys, items, StringComparer.Ordinal);
+            for (int i = 0; i < keys.Length; i++) if ((string)items[i] != keys[i] + "!") return 5;
+
+            var list = new List<string>(strs);
+            list.Sort((x, y) => string.CompareOrdinal(x, y));
+            System.Threading.Interlocked.Exchange(ref exchanged, new string('x', r % 7 + 1));
+            System.Threading.Interlocked.CompareExchange(ref exchanged, list, exchanged);
+            if (!(exchanged is List<string>)) return 6;
+
+            keep.Add(strs);
+            keep.Add(pairs);
+            stressStrs = strs;
+            stressPairs = pairs;
+            if (keep.Count > 40) keep.RemoveRange(0, 20);
+            for (int i = 0; i < 300; i++) keep.Add(new byte[64]);
+            keep.RemoveRange(keep.Count - 300, 300);
+            return 0;
+        }
+
         public static int StaticSeed = 777;
         public static string StaticTag = "dn2cpp-static";
         [ThreadStatic]
