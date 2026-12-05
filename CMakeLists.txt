@@ -359,6 +359,12 @@ if(WIN32)
   target_compile_options(radical_camera_lens_test PRIVATE -Wall -Wextra)
   target_link_options(radical_camera_lens_test PRIVATE -static)
   add_test(NAME camera_lens COMMAND radical_camera_lens_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # AudioSource icalls: timeSamples and the 3D settings (bindings/audio.cpp).
+  add_executable(radical_audio_source_icalls_test tests/audio/audio_source_icalls_test.cpp)
+  target_link_libraries(radical_audio_source_icalls_test PRIVATE radical_runtime)
+  target_compile_options(radical_audio_source_icalls_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_audio_source_icalls_test PRIVATE -static)
+  add_test(NAME audio_source_icalls COMMAND radical_audio_source_icalls_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # localToWorldMatrix counts every ancestor of a deep chain (render/renderer.h transform_local_to_world).
   add_executable(radical_deep_transform_test tests/render/deep_transform_test.cpp)
   target_link_libraries(radical_deep_transform_test PRIVATE radical_runtime)
