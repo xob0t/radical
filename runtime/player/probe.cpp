@@ -745,7 +745,8 @@ void probe_mesh() {
     };
 
     auto* a = new Mesh();
-    check(a->vertex_count() == 0 && a->submesh_count() == 0 && !a->has_channel(0), "mesh: a new mesh is empty");
+    check(a->vertex_count() == 0 && a->submesh_count() == 1 && !a->indices(0) && !a->has_channel(0),
+          "mesh: a new mesh is empty (one empty submesh, as Unity's)");
     a->set_channel(0, AttribFormat::Float32, 3, bytes(pos), 4, true);
     a->set_channel(4, AttribFormat::Float32, 2, bytes(uv), 4);
     a->set_indices(-1, 0, tri, 6, true, 0);
@@ -839,8 +840,8 @@ void probe_mesh() {
     // Clear.
     b->clear(true);
     check(b->vertex_count() == 0 && b->has_channel(0) && b->channel(0)->dim == 3 && b->has_channel(4) &&
-              b->submesh_count() == 0 && b->extents.x == 0,
-          "mesh: Clear(true) keeps the vertex layout, no vertices or submeshes");
+              b->submesh_count() == 1 && !b->indices(0) && b->extents.x == 0,
+          "mesh: Clear(true) keeps the vertex layout, no vertices, one empty submesh");
     b->set_channel(0, AttribFormat::Float32, 3, bytes(pos), 4, true);
     check(b->get_channel(4, AttribFormat::Float32, 2, out) && out.size() == 32 && floats(out)[0] == 0,
           "mesh: after Clear(true), new vertices bring zeroed uv");

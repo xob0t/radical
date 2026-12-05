@@ -9,9 +9,11 @@
 #include "assets/assets.h"
 #include "core/log.h"
 #include "render/geometry_pool.h"
+#include "render/mesh_decode.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/texture_pack.h"
+#include "serialize/value.h"
 
 namespace radical::render {
 
@@ -811,7 +813,10 @@ void Mesh::clear(bool keep_layout) {
     }
     scatter(all);
     vertex_count_ = 0;
+    // One empty submesh, as Unity leaves it: VertexHelper.FillMesh's SetTriangles(indices, 0) after an empty
+    // SetVertices is then no "submesh index out of bounds" error.
     set_submesh_count(0);
+    set_submesh_count(1);
     if (extra_) {
         extra_->submesh_bounds.clear();
         extra_->submesh_bounds.shrink_to_fit();
@@ -925,13 +930,100 @@ HeapBytes Mesh::native_bytes() const {
 
 namespace {
 
-// Meshes in the data: name only for now (T2D builds its meshes at run time).
+// Meshes in the data (Unity 2019+ layout; render/mesh_decode.h). Compressed meshes (m_MeshCompression) aren't
+// decoded and load without geometry, with a warning.
+const serialize::Value* field(const serialize::TypeTree& t, const serialize::Value* v, const char* name) {
+    return v && v->kind == serialize::Value::Kind::Object ? v->field(t, name) : nullptr;
+}
+
+int64_t int_of(const serialize::Value* v, int64_t def = 0) {
+    if (!v) return def;
+    switch (v->kind) {
+        case serialize::Value::Kind::Int: return v->i;
+        case serialize::Value::Kind::UInt: return int64_t(v->u);
+        case serialize::Value::Kind::Bool: return v->b;
+        case serialize::Value::Kind::Float: return int64_t(v->f);
+        default: return def;
+    }
+}
+
+float float_of(const serialize::Value* v) {
+    if (!v) return 0.0f;
+    if (v->kind == serialize::Value::Kind::Float) return float(v->f);
+    return float(int_of(v));
+}
+
+// A byte array, whether the walker read it as bytes or as an array of numbers.
+void bytes_of(const serialize::Value* v, std::vector<uint8_t>& out) {
+    out.clear();
+    if (!v) return;
+    if (v->kind == serialize::Value::Kind::Bytes || v->kind == serialize::Value::Kind::String) {
+        out.assign(v->s.begin(), v->s.end());
+    } else if (v->kind == serialize::Value::Kind::Array) {
+        out.reserve(v->items.size());
+        for (const serialize::Value& e : v->items) out.push_back(uint8_t(int_of(&e)));
+    } else if (v->kind == serialize::Value::Kind::Object && !v->items.empty()) {
+        bytes_of(&v->items.back(), out);  // an Array wrapper object
+    }
+}
+
+Vector3 vector_of(const serialize::TypeTree& t, const serialize::Value* v) {
+    return {float_of(field(t, v, "x")), float_of(field(t, v, "y")), float_of(field(t, v, "z"))};
+}
+
+bool read_serialized_mesh(serialize::ObjectHandle h, const std::string& name, SerializedMesh& s) {
+    serialize::Value root;
+    serialize::WalkResult wr = assets::db().walk(h, root);
+    if (!wr.ok) {
+        RWARN("mesh", "mesh asset '%s': %s", name.c_str(), wr.error.c_str());
+        return false;
+    }
+    const serialize::TypeTree& t = *h.file->layout(*h.info).tree;
+    if (int64_t c = int_of(field(t, &root, "m_MeshCompression")); c != 0) {
+        RWARN("mesh", "mesh asset '%s' is compressed (m_MeshCompression %lld): loaded without geometry", name.c_str(),
+              (long long)c);
+        return false;
+    }
+    const serialize::Value* vd = field(t, &root, "m_VertexData");
+    s.vertex_count = int(int_of(field(t, vd, "m_VertexCount")));
+    if (const serialize::Value* chs = field(t, vd, "m_Channels"); chs && chs->kind == serialize::Value::Kind::Array)
+        for (const serialize::Value& c : chs->items)
+            s.channels.push_back({uint8_t(int_of(field(t, &c, "stream"))), uint8_t(int_of(field(t, &c, "offset"))),
+                                  uint8_t(int_of(field(t, &c, "format"))), uint8_t(int_of(field(t, &c, "dimension")))});
+    bytes_of(field(t, vd, "m_DataSize"), s.vertex_data);
+    const serialize::Value* sd = field(t, &root, "m_StreamData");
+    if (const serialize::Value* path = field(t, sd, "path"); path && !path->s.empty()) {
+        serialize::unity::StreamRef ref;
+        ref.path = path->s;
+        ref.offset = uint64_t(int_of(field(t, sd, "offset")));
+        ref.size = uint64_t(int_of(field(t, sd, "size")));
+        if (!ref.empty() && !assets::db().read_stream(ref, s.vertex_data)) {
+            RWARN("mesh", "mesh asset '%s': its streamed vertex data (%s) can't be read", name.c_str(), ref.path.c_str());
+            return false;
+        }
+    }
+    s.index_format = int(int_of(field(t, &root, "m_IndexFormat")));
+    bytes_of(field(t, &root, "m_IndexBuffer"), s.index_buffer);
+    if (const serialize::Value* subs = field(t, &root, "m_SubMeshes"); subs && subs->kind == serialize::Value::Kind::Array)
+        for (const serialize::Value& sm : subs->items)
+            s.submeshes.push_back({uint32_t(int_of(field(t, &sm, "firstByte"))), uint32_t(int_of(field(t, &sm, "indexCount"))),
+                                   int(int_of(field(t, &sm, "topology"))), int32_t(int_of(field(t, &sm, "baseVertex")))});
+    const serialize::Value* aabb = field(t, &root, "m_LocalAABB");
+    s.center = vector_of(t, field(t, aabb, "m_Center"));
+    s.extents = vector_of(t, field(t, aabb, "m_Extent"));
+    s.readable = int_of(field(t, &root, "m_IsReadable"), 1) != 0;
+    return true;
+}
+
 Object* load_mesh(serialize::ObjectHandle h) {
     auto* m = new Mesh();
     m->name = assets::db().object_name(h);
     m->set_source(h);
     m->managed_class = render_classes().mesh;
-    RWARN("mesh", "mesh asset '%s' loaded without geometry (serialized meshes are not decoded yet)", m->name.c_str());
+    SerializedMesh s;
+    std::string why;
+    if (read_serialized_mesh(h, m->name, s) && !decode_serialized_mesh(s, m, &why))
+        RWARN("mesh", "mesh asset '%s' loaded without geometry: %s", m->name.c_str(), why.c_str());
     return m;
 }
 
