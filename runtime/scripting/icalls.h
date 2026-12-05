@@ -39,6 +39,10 @@ struct Registration {
 // TEST-ONLY: the implementation registered under an icall's full name, or null; for unit tests that call an icall
 // without a managed runtime.
 void* registered_for_test(const char* name);
+// TEST-ONLY: replaces the bound icalls with logging stubs of these names (Kind::Stubbed, no MethodInfo), as bind_all
+// would bind icalls Radical doesn't implement; radical_stub_called(index, ...) then runs the stub path. Index i is
+// names[i].
+void set_stubs_for_test(const std::vector<std::string>& names);
 
 // An implementation timed: the same parameters and result, so the same calling convention.
 template <auto F> struct Timed;

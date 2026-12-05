@@ -1648,6 +1648,10 @@ void send_physics_message(GameObject* go, const char* message, Il2CppObject* arg
     }
 }
 
+HierarchyMessageObserver g_hierarchy_observer = nullptr;
+
+void set_hierarchy_message_observer_for_test(HierarchyMessageObserver observer) { g_hierarchy_observer = observer; }
+
 void send_hierarchy_message(GameObject* root, const char* message) {
     if (!root || root->destroyed || root->destroying || root->persistent_asset || !active_in_hierarchy(root)) return;
     std::vector<GameObject*> tree;
@@ -1667,6 +1671,7 @@ void send_hierarchy_message(GameObject* root, const char* message) {
         if (!mb || mb->destroying || !mb->did_awake || !mb->game_object || mb->game_object->destroying ||
             !active_in_hierarchy(mb->game_object))
             continue;
+        if (g_hierarchy_observer) g_hierarchy_observer(id, message);
         Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
         if (!klass) continue;
         auto key = std::make_pair(klass, std::string(message));

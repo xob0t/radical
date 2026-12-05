@@ -206,6 +206,22 @@ void* registered_for_test(const char* name) {
     return nullptr;
 }
 
+void set_stubs_for_test(const std::vector<std::string>& names) {
+    g_icalls.clear();
+    for (const std::string& n : names) {
+        Icall ic;
+        ic.name = n;
+        ic.image = "UnityEngine.CoreModule.dll";
+        ic.kind = Kind::Stubbed;
+        g_icalls.push_back(ic);
+    }
+    g_targets.assign(g_icalls.size(), nullptr);
+    g_method_infos.assign(g_icalls.size(), nullptr);
+    g_calls.reset(new std::atomic<uint64_t>[g_icalls.size()]);
+    for (size_t i = 0; i < g_icalls.size(); i++) g_calls[i].store(0, std::memory_order_relaxed);
+    g_next_order = 0;
+}
+
 void set_game_module(uintptr_t base, uintptr_t size) {
     g_game_base = base;
     g_game_size = size;

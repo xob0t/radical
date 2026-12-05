@@ -385,6 +385,29 @@ if(WIN32)
   target_compile_options(radical_particles_test PRIVATE -Wall -Wextra)
   target_link_options(radical_particles_test PRIVATE -static)
   add_test(NAME particles COMMAND radical_particles_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Unity behaviour contracts that games' parity work depends on (each one broke silently once): the tracks of a
+  # playing director, uGUI's hierarchy messages, unsupported paths logging once, and the invokers dn2cpp emits for
+  # the methods Unity's native side calls. `ctest -L contract` runs just these.
+  set(radical_contract_tests timeline_contract ugui_messages log_once)
+  add_executable(radical_timeline_contract_test tests/player/timeline_contract_test.cpp)
+  add_executable(radical_ugui_messages_test tests/render/ugui_messages_test.cpp)
+  add_executable(radical_log_once_test tests/core/log_once_test.cpp)
+  foreach(t IN LISTS radical_contract_tests)
+    target_link_libraries(radical_${t}_test PRIVATE radical_runtime)
+    target_compile_options(radical_${t}_test PRIVATE -Wall -Wextra)
+    target_link_options(radical_${t}_test PRIVATE -static)
+    add_test(NAME ${t} COMMAND radical_${t}_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  endforeach()
+  # Transpiles a synthetic fixture with tools/dn2cpp-radical (trim on and off, with and without a preserve list) and
+  # reads the method tables; skipped (77) without csc, the dn2cpp checkout or .NET 11.
+  find_program(RADICAL_TEST_PYTHON NAMES python3 python)
+  if(RADICAL_TEST_PYTHON)
+    add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
+             --work ${CMAKE_BINARY_DIR}/native-invokers)
+    set_tests_properties(native_invokers PROPERTIES SKIP_RETURN_CODE 77)
+    list(APPEND radical_contract_tests native_invokers)
+  endif()
+  set_tests_properties(${radical_contract_tests} PROPERTIES LABELS contract)
   # No test or helper shows a window: every PC executable except the engine (radical) sets RADICAL_WINDOW=hidden
   # before main, overriding the caller's environment, and ctest passes it too.
   get_property(radical_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

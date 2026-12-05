@@ -231,6 +231,10 @@ bool active_in_hierarchy(const GameObject* go);
 // awakened script on `root` and on its active descendants, parents first, enabled or not (as SendMessage). Scripts
 // destroyed or deactivated by an earlier one are skipped.
 void send_hierarchy_message(GameObject* root, const char* message);
+// TEST-ONLY: called with each script's instance id and the message as send_hierarchy_message delivers it (before the
+// managed method lookup, so also for scripts without a managed class, as in tests); null turns it off.
+using HierarchyMessageObserver = void (*)(int32_t behaviour_id, const char* message);
+void set_hierarchy_message_observer_for_test(HierarchyMessageObserver observer);
 
 // A physics message (OnTriggerEnter2D, OnCollisionStay2D, ...) to every script on `go`, enabled or not, as Unity sends
 // them: the overload with one parameter gets `arg`, else the parameterless one is called. Nothing when `go` is
