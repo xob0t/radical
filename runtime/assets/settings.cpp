@@ -219,6 +219,17 @@ Settings read_settings(ser::AssetDatabase& d) {
     return s;
 }
 
+int32_t name_to_layer(const Settings& s, const std::string& name) {
+    if (name.empty()) return -1;
+    for (size_t i = 0; i < s.layers.size() && i < 32; i++)
+        if (s.layers[i] == name) return int32_t(i);
+    return -1;
+}
+
+std::string layer_to_name(const Settings& s, int32_t layer) {
+    return layer >= 0 && layer < 32 && size_t(layer) < s.layers.size() ? s.layers[size_t(layer)] : std::string();
+}
+
 const Settings& settings() {
     if (g_tried || !is_open()) return g_settings;
     g_tried = true;

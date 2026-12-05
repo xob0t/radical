@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 
+#include "assets/settings.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/profile.h"
@@ -327,6 +328,28 @@ RADICAL_ICALL("UnityEngine.GameObject::get_activeSelf_Injected(System.IntPtr)", 
 RADICAL_ICALL("UnityEngine.GameObject::get_activeInHierarchy_Injected(System.IntPtr)", bool,
               game_object_get_active_in_hierarchy, (intptr_t self)) {
     return player::active_in_hierarchy(object_cast<GameObject>(self));
+}
+
+// The obsolete GameObject.active: Unity 6.3 answers it with activeInHierarchy, and sets it as SetActive.
+RADICAL_ICALL("UnityEngine.GameObject::get_active_Injected(System.IntPtr)", bool, game_object_get_active, (intptr_t self)) {
+    return player::active_in_hierarchy(object_cast<GameObject>(self));
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::set_active_Injected(System.IntPtr,System.Boolean)", void, game_object_set_active_obsolete,
+              (intptr_t self, bool value)) {
+    player::set_active(object_cast<GameObject>(self), value);
+}
+
+// --- LayerMask: the TagManager's 32 layer names ------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.LayerMask::NameToLayer_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t,
+              layer_mask_name_to_layer, (ManagedSpanWrapper * name)) {
+    return assets::name_to_layer(assets::settings(), managed::to_utf8(name));
+}
+
+RADICAL_ICALL("UnityEngine.LayerMask::LayerToName_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              layer_mask_layer_to_name, (int32_t layer, ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, assets::layer_to_name(assets::settings(), layer));
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::get_layer_Injected(System.IntPtr)", int32_t, game_object_get_layer, (intptr_t self)) {

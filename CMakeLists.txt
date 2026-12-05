@@ -262,6 +262,12 @@ if(WIN32)
   target_compile_options(radical_scene_lifetime_test PRIVATE -Wall -Wextra)
   target_link_options(radical_scene_lifetime_test PRIVATE -static)
   add_test(NAME scene_lifetime COMMAND radical_scene_lifetime_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # LayerMask.NameToLayer / LayerToName and the obsolete GameObject.active.
+  add_executable(radical_layers_active_test tests/core/layers_active_test.cpp)
+  target_link_libraries(radical_layers_active_test PRIVATE radical_runtime)
+  target_compile_options(radical_layers_active_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_layers_active_test PRIVATE -static)
+  add_test(NAME layers_active COMMAND radical_layers_active_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # A PlayableDirector's PlayableGraph handle and root speed, against the whole engine with no managed runtime loaded.
   add_executable(radical_director_test tests/player/director_test.cpp)
   target_link_libraries(radical_director_test PRIVATE radical_runtime)
