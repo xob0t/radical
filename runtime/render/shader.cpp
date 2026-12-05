@@ -711,22 +711,40 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
     return out;
 }
 
+// The variant for the enabled keywords (the material's and the global ones), as Unity picks it: the one with the most
+// enabled keywords, then the fewest keywords that aren't enabled. A variant often has a keyword nothing enables: the
+// first of a multi_compile set ("multi_compile DUMMY PIXELSNAP_ON"), which stands for "none of the set" and which no
+// material lists. Among variants as close as each other, the one whose keywords that aren't enabled come earliest
+// among the shader's keywords (a set's first, its default), then the first in the data.
 const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords) {
     const std::vector<std::string>& globals = global_keywords();
+    // Which of the shader's keywords are enabled, worked out once per call (variants are scored many times over).
+    thread_local std::vector<uint8_t> enabled;
+    enabled.assign(s.keyword_names.size(), 0);
+    for (size_t k = 0; k < s.keyword_names.size(); k++) {
+        const std::string& name = s.keyword_names[k];
+        enabled[k] = std::find(keywords.begin(), keywords.end(), name) != keywords.end() ||
+                     std::find(globals.begin(), globals.end(), name) != globals.end();
+    }
     const ProgramVariant* best = nullptr;
+    size_t best_on = 0, best_off = 0, best_rank = 0;
     for (const ProgramVariant& v : p.variants) {
-        bool all = true;
+        size_t on = 0, off = 0, rank = 0;
         for (uint16_t k : v.keywords) {
-            const std::string& name = k < s.keyword_names.size() ? s.keyword_names[k] : std::string();
-            if (std::find(keywords.begin(), keywords.end(), name) == keywords.end() &&
-                std::find(globals.begin(), globals.end(), name) == globals.end()) {
-                all = false;
-                break;
+            if (k < enabled.size() && enabled[k]) {
+                on++;
+            } else {
+                off++;
+                rank += k;
             }
         }
-        if (all && (!best || v.keywords.size() > best->keywords.size())) best = &v;
+        if (!best || on > best_on || (on == best_on && (off < best_off || (off == best_off && rank < best_rank)))) {
+            best = &v;
+            best_on = on;
+            best_off = off;
+            best_rank = rank;
+        }
     }
-    if (!best && !p.variants.empty()) best = &p.variants[0];
     return best;
 }
 

@@ -330,6 +330,12 @@ if(WIN32)
   target_compile_options(radical_camera_hdr_test PRIVATE -Wall -Wextra)
   target_link_options(radical_camera_hdr_test PRIVATE -static)
   add_test(NAME camera_hdr COMMAND radical_camera_hdr_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Shader variant selection: exact matches, and a multi_compile set's default keyword no material enables.
+  add_executable(radical_variant_select_test tests/render/variant_select_test.cpp)
+  target_link_libraries(radical_variant_select_test PRIVATE radical_runtime)
+  target_compile_options(radical_variant_select_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_variant_select_test PRIVATE -static)
+  add_test(NAME variant_select COMMAND radical_variant_select_test)
   # GrabPass's device side: the back buffer and a render target copied mid-frame (hidden window).
   add_executable(radical_grab_test tests/render/grab_test.cpp)
   target_link_libraries(radical_grab_test PRIVATE radical_runtime)
