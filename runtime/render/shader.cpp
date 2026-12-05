@@ -16,6 +16,12 @@
 
 namespace radical::render {
 
+void normalize_vector_param(CBParam& cp) {
+    if (cp.matrix) return;
+    cp.rows = std::max(cp.rows, cp.columns);
+    cp.columns = 1;
+}
+
 namespace {
 
 using serialize::TypeTree;
@@ -203,6 +209,7 @@ void read_params(const uint8_t* p, size_t n, ProgramVariant& v) {
             cp.array_size = r.i32();
             cp.offset = r.i32();
             cp.prop = property_id(cp.name);
+            normalize_vector_param(cp);
             cb.params.push_back(cp);
         }
         int32_t structs = r.i32();
@@ -222,6 +229,7 @@ void read_params(const uint8_t* p, size_t n, ProgramVariant& v) {
                 cp.array_size = r.i32();
                 cp.offset = r.i32();
                 cp.prop = property_id(cp.name);
+                normalize_vector_param(cp);
                 cb.params.push_back(cp);
             }
         }

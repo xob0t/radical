@@ -33,6 +33,11 @@ struct CBParam {
     int array_size = 0;  // 0: not an array
 };
 
+// A vector parameter's width in `rows`: Unity writes a vector as rows = n, columns = 1 in some programs and as
+// rows = 1, columns = n in others (a fragment program's float4 colours, for one), and everything that sends
+// constants reads `rows`. Matrices are left alone. Applied as programs load.
+void normalize_vector_param(CBParam& cp);
+
 struct CBLayout {
     int32_t prop = -1;
     std::string name;
