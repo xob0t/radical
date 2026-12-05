@@ -1070,8 +1070,43 @@ int32_t native_id(Il2CppObject* obj) {
 }
 
 // An AnimationTrack's clips (AnimationPlayableAssets) or, with none, its recorded infinite clip: one layer.
-std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppObject* track_obj, double& max_end) {
+// Timeline's AppliedOffsetMode for an AnimationTrack driving `animator`: whether its clips' root transform curves go
+// through the track's and clips' position/rotation offsets (TransformOffset, TransformOffsetLegacy). TrackOffset 0
+// ApplyTransformOffsets applies them; 2 Auto applies them unless the Animator has a controller (SceneOffsetLegacy);
+// 1 ApplySceneOffsets (relative to the scene pose at play) isn't modelled and leaves the curves as they are.
+bool track_applies_offsets(Il2CppObject* track_obj, const Animator* animator) {
+    int32_t mode = 0;
+    read_field_val(track_obj, "m_TrackOffset", &mode);
+    if (mode == 0) return true;
+    if (mode == 2) return !(animator && animator->controller);
+    return false;
+}
+
+Quaternion euler_quat(const Vector3& e) {
+    const float k = 3.14159265358979f / 360.0f;  // half angle, radians
+    const float cx = std::cos(e.x * k), sx = std::sin(e.x * k), cy = std::cos(e.y * k), sy = std::sin(e.y * k);
+    const float cz = std::cos(e.z * k), sz = std::sin(e.z * k);
+    // Unity's order: Z, then X, then Y (q = qy * qx * qz).
+    const Quaternion qx{sx, 0, 0, cx}, qy{0, sy, 0, cy}, qz{0, 0, sz, cz};
+    return qy * qx * qz;
+}
+
+std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppObject* track_obj, double& max_end,
+                                                                        bool offsets) {
     std::vector<PlayableDirector::AnimationClipState> out;
+    // The track's own offset (an AnimationOffsetPlayable over its mixer in TransformOffset mode).
+    Vector3 track_pos{0, 0, 0};
+    Quaternion track_rot{0, 0, 0, 1};
+    if (offsets) {
+        read_field_val(track_obj, "m_Position", &track_pos);
+        read_field_val(track_obj, "m_Rotation", &track_rot);
+    }
+    auto compose = [&](PlayableDirector::AnimationClipState& c, const Vector3& pos, const Quaternion& rot) {
+        c.root_offset = offsets;
+        const Vector3 r = rotate(track_rot, pos);
+        c.offset_pos = {track_pos.x + r.x, track_pos.y + r.y, track_pos.z + r.z};
+        c.offset_rot = track_rot * rot;
+    };
     Il2CppObject* clips_list = nullptr;
     read_field_val(track_obj, "m_Clips", &clips_list);
     for (Il2CppObject* clip_obj : read_list_refs(clips_list)) {
@@ -1113,6 +1148,16 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
         Il2CppObject* anim_clip = nullptr;
         read_field_val(asset, "m_Clip", &anim_clip);
         read_field_val(asset, "m_Loop", &c.loop);
+        if (offsets) {
+            Vector3 pos{0, 0, 0};
+            Quaternion rot{0, 0, 0, 1};
+            uint8_t remove_start = 1;
+            read_field_val(asset, "m_Position", &pos);
+            read_field_val(asset, "m_Rotation", &rot);
+            read_field_val(asset, "m_RemoveStartOffset", &remove_start);
+            compose(c, pos, rot);
+            c.remove_start = remove_start != 0;
+        }
         c.clip_id = native_id(anim_clip);
         if (c.clip_id && dur > 0.0) out.push_back(c);
     }
@@ -1130,6 +1175,12 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
             c.pre_time = c.post_time = std::numeric_limits<double>::infinity();
             c.clip_id = clip->instance_id;
             c.loop = 2;
+            if (offsets) {  // the recorded clip's offsets, without removing its start (AnimationTrack's infinite playable)
+                Vector3 pos{0, 0, 0}, euler{0, 0, 0};
+                read_field_val(track_obj, "m_InfiniteClipOffsetPosition", &pos);
+                read_field_val(track_obj, "m_InfiniteClipOffsetEulerAngles", &euler);
+                compose(c, pos, euler_quat(euler));
+            }
             if (c.end > max_end) max_end = c.end;
             out.push_back(c);
         }
@@ -1152,7 +1203,7 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
                 animator = static_cast<Animator*>(c);
                 break;
             }
-    st.layers.push_back(parse_animation_layer(track_obj, max_end));
+    st.layers.push_back(parse_animation_layer(track_obj, max_end, track_applies_offsets(track_obj, animator)));
     std::vector<Il2CppObject*> pending;
     Il2CppObject* children_list = nullptr;
     read_field_val(track_obj, "m_Children", &children_list);
@@ -1162,7 +1213,7 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
         uint8_t muted = 0;
         read_field_val(child, "m_Muted", &muted);
         if (muted || !track_is(child, "AnimationTrack")) continue;
-        st.layers.push_back(parse_animation_layer(child, max_end));
+        st.layers.push_back(parse_animation_layer(child, max_end, track_applies_offsets(child, animator)));
     }
     if (animator && !animator->destroying) {
         st.animator_id = animator->instance_id;
@@ -1198,7 +1249,12 @@ void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
                 } else {
                     local = std::clamp(local, 0.0, len);
                 }
-                samples.push_back({c.clip_id, float(local), w});
+                anim::TimelineSample smp{c.clip_id, float(local), w};
+                smp.root_offset = c.root_offset;
+                smp.remove_start = c.remove_start;
+                smp.offset_pos = c.offset_pos;
+                smp.offset_rot = c.offset_rot;
+                samples.push_back(smp);
             }
             it->second.push_back(std::move(samples));
         }

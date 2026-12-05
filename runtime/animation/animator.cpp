@@ -2099,6 +2099,45 @@ void apply_timeline(Animator* a) {
             if (d.bindings.empty()) continue;
             values.resize(d.curve_count());
             d.sample(smp.time, values.data());
+            // Timeline's root transform offsets: the root's own position and rotation curves (path "").
+            int pos_bi = -1, rot_bi = -1;
+            Vector3 root_pos{0, 0, 0};
+            Quaternion root_rot{0, 0, 0, 1};
+            if (smp.root_offset) {
+                auto root_pose = [&](const std::vector<float>& vals, Vector3& p, Quaternion& q) {
+                    for (size_t bi = 0; bi < d.bindings.size(); bi++) {
+                        const Binding& b = d.bindings[bi];
+                        if (b.type_id != 4 || b.path != 0 || b.is_pptr) continue;
+                        const float* c = &vals[b.first_curve];
+                        if (b.attribute == kTransformPosition) {
+                            p = {c[0], c[1], c[2]};
+                            pos_bi = int(bi);
+                        } else if (b.attribute == kTransformRotation) {
+                            q = {c[0], c[1], c[2], c[3]};
+                            rot_bi = int(bi);
+                        } else if (b.attribute == kTransformEuler) {
+                            q = euler_to_quat(c[0], c[1], c[2]);
+                            rot_bi = int(bi);
+                        }
+                    }
+                };
+                root_pose(values, root_pos, root_rot);
+                if (pos_bi >= 0 || rot_bi >= 0) {
+                    if (smp.remove_start) {  // relative to the clip's first frame
+                        std::vector<float> first(d.curve_count());
+                        d.sample(0.0f, first.data());  // clip-local, as the timeline samples it
+                        Vector3 p0{0, 0, 0};
+                        Quaternion q0{0, 0, 0, 1};
+                        root_pose(first, p0, q0);
+                        const Quaternion inv0{-q0.x, -q0.y, -q0.z, q0.w};
+                        root_pos = rotate(inv0, {root_pos.x - p0.x, root_pos.y - p0.y, root_pos.z - p0.z});
+                        root_rot = inv0 * root_rot;
+                    }
+                    const Vector3 r = rotate(smp.offset_rot, root_pos);
+                    root_pos = {smp.offset_pos.x + r.x, smp.offset_pos.y + r.y, smp.offset_pos.z + r.z};
+                    root_rot = smp.offset_rot * root_rot;
+                }
+            }
             for (size_t bi = 0; bi < d.bindings.size() && bi < cs->second.size(); bi++) {
                 const int32_t si = cs->second[bi];
                 if (si < 0) continue;
@@ -2107,7 +2146,12 @@ void apply_timeline(Animator* a) {
                 const Binding& b = d.bindings[bi];
                 float v[4] = {0, 0, 0, 0};
                 int32_t obj = 0;
-                if (b.is_pptr) {
+                if (int(bi) == pos_bi && s.kind == Kind::Position) {
+                    v[0] = root_pos.x, v[1] = root_pos.y, v[2] = root_pos.z;
+                } else if (int(bi) == rot_bi && s.kind == Kind::Rotation) {
+                    v[0] = root_rot.x, v[1] = root_rot.y, v[2] = root_rot.z, v[3] = root_rot.w;
+                    normalize_quat(v);
+                } else if (b.is_pptr) {
                     Object* o = d.resolve_pptr(int32_t(std::lround(values[b.first_curve])));
                     obj = o ? o->instance_id : 0;
                 } else if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {

@@ -143,6 +143,14 @@ struct TimelineSample {
     int32_t clip_id = 0;
     float time = 0;
     float weight = 1;
+    // Timeline's root transform offsets (AnimationOffsetPlayable) on a track that applies transform offsets: the
+    // root's animated local position and rotation become offset_pos + offset_rot * value, after (remove_start) the
+    // clip's first-frame root pose is taken out. Only the root's own Transform curves (path "") are affected, so a
+    // clip without them is unchanged.
+    bool root_offset = false;
+    bool remove_start = false;
+    Vector3 offset_pos{0, 0, 0};
+    Quaternion offset_rot{0, 0, 0, 1};
 };
 // What a PlayableDirector's AnimationTracks give the Animator they are bound to this frame: each track's clips, then
 // its override tracks', track after track; each layer goes over the ones before it where it animates something.

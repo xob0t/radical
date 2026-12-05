@@ -800,6 +800,53 @@ int main() {
         x->enabled = false;  // its events stay out of the next case's counts
     }
 
+    // Timeline root transform offsets (AnimationOffsetPlayable): a recorded camera path animates its root's position;
+    // the track's offset moves it (an infinite clip: no start removal), and a clip with removeStartOffset plays
+    // relative to its first frame, rotated by its offset rotation.
+    {
+        GameObject* cam = make_go("cam", nullptr);
+        auto path_data = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b;
+            b.path = 0;
+            b.attribute = anim::kTransformPosition;
+            b.type_id = 4;
+            b.curves = 3;
+            b.first_curve = 0;
+            path_data->bindings.push_back(b);
+            add_streamed_curve(*path_data, {{0.0f, 1.0f}, {1.0f, 1.0f}}, true);    // x
+            add_streamed_curve(*path_data, {{0.0f, 7.0f}, {1.0f, 12.0f}}, true);   // y
+            add_streamed_curve(*path_data, {{0.0f, 0.0f}}, false);                 // z
+        }
+        AnimationClip* path = make_clip("Path", 1.0f, false, path_data);
+        auto* ca = new Animator();
+        cam->add_component(ca);
+        auto* cdir = new PlayableDirector();
+        using Layers = std::vector<std::vector<anim::TimelineSample>>;
+        anim::TimelineSample s{path->instance_id, 1.0f, 1.0f};
+        anim::set_timeline_pose(ca, cdir->instance_id, Layers{{s}});
+        step(1, 0.1f);
+        Vector3 p = cam->transform()->local_position;
+        expect(near(p.x, 1) && near(p.y, 12) && near(p.z, 0), "timeline: without offsets the root takes the curve's value");
+        s.root_offset = true;
+        s.offset_pos = {0, -7.11f, -8};
+        anim::set_timeline_pose(ca, cdir->instance_id, Layers{{s}});
+        step(1, 0.1f);
+        p = cam->transform()->local_position;
+        expect(near(p.x, 1) && near(p.y, 12 - 7.11f) && near(p.z, -8), "timeline: the track's offset moves the root");
+        s.remove_start = true;
+        s.offset_pos = {0, -5, 0};
+        s.offset_rot = {0, 0, 0.70710678f, 0.70710678f};  // 90 degrees about z
+        anim::set_timeline_pose(ca, cdir->instance_id, Layers{{s}});
+        step(1, 0.1f);
+        p = cam->transform()->local_position;
+        // Relative to the first frame (1, 7, 0): (0, 5, 0), turned 90 degrees about z: (-5, 0, 0), then offset.
+        expect(near(p.x, -5, 1e-3f) && near(p.y, -5, 1e-3f) && near(p.z, 0, 1e-3f),
+               "timeline: removeStartOffset plays from the first frame, turned by the offset rotation");
+        anim::release_timeline(ca, cdir->instance_id);
+        retire_object(cdir);
+    }
+
     // Timeline: AnimationTrack poses (set_timeline_pose), applied in the animation update.
     {
         GameObject* troot = make_go("troot", nullptr);

@@ -312,6 +312,11 @@ public:
         std::shared_ptr<NativeAnimationCurve> mix_in_curve, mix_out_curve;
         int32_t clip_id = 0;                 // the AnimationClip
         int32_t loop = 0;                    // AnimationPlayableAsset.LoopMode: 0 UseSourceAsset, 1 On, 2 Off
+        // Root transform offsets (the track's composed with the clip's, see anim::TimelineSample), when the track
+        // applies transform offsets; remove_start: AnimationPlayableAsset.removeStartOffset.
+        bool root_offset = false, remove_start = false;
+        Vector3 offset_pos{0, 0, 0};
+        Quaternion offset_rot{0, 0, 0, 1};
         // A track's recorded infinite clip: plays at timeline time (less `start`) for the whole timeline.
         bool infinite = false;
         double reach() const { return start - pre_time; }  // the earliest time it contributes
