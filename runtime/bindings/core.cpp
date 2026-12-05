@@ -15,6 +15,7 @@
 #include "assets/settings.h"
 #include "core/log.h"
 #include "core/object.h"
+#include "core/unity_math.h"
 #include "core/profile.h"
 #include "player/player.h"
 #include "render/matrix.h"
@@ -574,6 +575,18 @@ RADICAL_ICALL("UnityEngine.Transform::get_rotation_Injected(System.IntPtr,UnityE
 RADICAL_ICALL("UnityEngine.Transform::set_rotation_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
               transform_set_rotation, (intptr_t self, Quaternion* value)) {
     if (Transform* t = object_cast<Transform>(self)) t->set_rotation(*value);
+}
+
+// Transform.LookAt(worldPosition, worldUp): forward toward the point, up as close to worldUp as it can be (up parallel
+// to the direction: the shortest turn from z to it, as Quaternion.LookRotation does). A point at the transform's own
+// position leaves the rotation as it was, as Unity's does.
+RADICAL_ICALL("UnityEngine.Transform::Internal_LookAt_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_look_at, (intptr_t self, const Vector3* world_position, const Vector3* world_up)) {
+    Transform* t = object_cast<Transform>(self);
+    if (!t || !world_position || !world_up) return;
+    const Vector3 forward = unity_math::sub(*world_position, t->position());
+    if (unity_math::length(forward) <= 1e-5f) return;
+    t->set_rotation(unity_math::look_rotation(forward, *world_up));
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_localRotation_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,

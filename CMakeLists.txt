@@ -359,6 +359,12 @@ if(WIN32)
   target_compile_options(radical_deep_transform_test PRIVATE -Wall -Wextra)
   target_link_options(radical_deep_transform_test PRIVATE -static)
   add_test(NAME deep_transform COMMAND radical_deep_transform_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Transform.LookAt (bindings/core.cpp).
+  add_executable(radical_transform_look_at_test tests/core/transform_look_at_test.cpp)
+  target_link_libraries(radical_transform_look_at_test PRIVATE radical_runtime)
+  target_compile_options(radical_transform_look_at_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_transform_look_at_test PRIVATE -static)
+  add_test(NAME transform_look_at COMMAND radical_transform_look_at_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # LineRenderer's strip and icalls (render/line.h).
   add_executable(radical_line_test tests/render/line_test.cpp)
   target_link_libraries(radical_line_test PRIVATE radical_runtime)
