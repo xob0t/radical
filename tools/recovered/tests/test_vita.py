@@ -1229,8 +1229,13 @@ class VitaBuild(unittest.TestCase):
         self.assertRegex(r.stdout, r"GC_DIR=.*/runtime/dn2cpp/gc\n")
 
     def test_settings_explicit(self):
-        self.assertEqual(vita.settings(), {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 0})
-        self.assertEqual(vita.settings(160, "-Os", 0), {"heap_mb": 160, "opt": "-Os", "gc_time_slice_ms": 0})
+        self.assertEqual(vita.settings(), {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 0, "test_controls": False})
+        self.assertEqual(vita.settings(160, "-Os", 0),
+                         {"heap_mb": 160, "opt": "-Os", "gc_time_slice_ms": 0, "test_controls": False})
+        self.assertTrue(vita.settings(test_controls=True)["test_controls"])
+        for bad in (1, "yes", None):
+            with self.subTest(test_controls=bad), self.assertRaises(vita.Failed):
+                vita.settings(test_controls=bad)
         for heap, opt, gc in ((8, None, None), (None, "-O2; rm -rf /", None), (None, "O2", None),
                               (None, "-O2 $(x)", None), (None, None, -1), (None, None, 3), (None, None, 101),
                               (None, None, "3"), (None, None, True)):
@@ -1263,6 +1268,17 @@ class VitaBuild(unittest.TestCase):
             self.assertIn("-DDN2CPP_ROOT=/w/dn2cpp-v2-" + "u" * 16, docker)
             self.assertNotIn("-DRADICAL_GC_", docker)
             self.assertNotIn("UNITY_IL2CPP", docker)
+            # Test controls: OFF unless asked for, and always given, so a cached ON can't carry over.
+            self.assertIn("-DRADICAL_VITA_TEST_CONTROLS=OFF", docker)
+            commands.clear()
+            with self.assertRaises(vita.Failed):
+                vita.build(pkg, "dn2cpp", pkg.parent / "out", test_controls=True)
+            docker_on = next(c for c in commands if "docker run" in c)
+            self.assertIn("-DRADICAL_VITA_TEST_CONTROLS=ON", docker_on)
+            self.assertNotIn("-DRADICAL_VITA_TEST_CONTROLS=OFF", docker_on)
+            commands.clear()
+            with self.assertRaisesRegex(vita.Failed, "test_controls"):
+                vita.build(pkg, "dn2cpp", pkg.parent / "out", extra=["-DRADICAL_VITA_TEST_CONTROLS=ON"])
             commands.clear()
             # dn2cpp emits no write barriers: there is no incremental GC to ask for.
             with self.assertRaisesRegex(vita.Failed, "--gc-time-slice-ms"):

@@ -13,6 +13,9 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 set(RADICAL_AOT_BACKEND "dn2cpp" CACHE STRING "AOT runtime backend (dn2cpp only)")
 set(RADICAL_VITA_HEAP_MB "192" CACHE STRING "newlib heap of the game VPK, MiB (runtime and engine malloc)")
 option(RADICAL_VITA_EXTENDED_MEMORY "ask for the extended user memory mode in the SFO (ATTRIBUTE2=12)" ON)
+# TEST-ONLY controls in run.txt (the call harness, CDRAM ballast and cap; hosts/vita/game_main.cpp): OFF for every VPK a
+# player gets, ON only through tools/recovered/build.py --vita-test-controls.
+option(RADICAL_VITA_TEST_CONTROLS "honour run.txt's TEST-ONLY controls (test builds only)" OFF)
 
 if(NOT RADICAL_AOT_BACKEND STREQUAL "dn2cpp")
   message(FATAL_ERROR "RADICAL_AOT_BACKEND=${RADICAL_AOT_BACKEND}: the PS Vita builds with dn2cpp only "
@@ -73,6 +76,9 @@ set(_AOT_WRITE_BARRIERS 0)  # dn2cpp emits no GC write barriers: the GC stops th
 add_executable(radical_vita_game hosts/vita/game_main.cpp hosts/vita/il2cpp_static.cpp)
 target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB}
   RADICAL_GC_WRITE_BARRIERS=${_AOT_WRITE_BARRIERS})
+if(RADICAL_VITA_TEST_CONTROLS)
+  target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_TEST_CONTROLS=1)
+endif()
 target_compile_options(radical_vita_game PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_options(radical_vita_game PRIVATE ${_AOT_LINK_OPTIONS} -Wl,--wrap=abort
   -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita_game.map)

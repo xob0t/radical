@@ -419,7 +419,7 @@ def main(argv=None):
         s.add_argument("--no-install", action="store_true")
     a = ap.parse_args(argv)
     for e in getattr(a, "env", []):
-        if not re.fullmatch(r"RADICAL_[A-Z0-9_]+=[A-Za-z0-9_.,:/=+-]*", e) or e.startswith(("RADICAL_RUN_ID=",
+        if not re.fullmatch(r"RADICAL_[A-Z0-9_]+=[A-Za-z0-9_.,:/=+@-]*", e) or e.startswith(("RADICAL_RUN_ID=",
                                                                                             "RADICAL_INPUT_SCRIPT=")):
             sys.exit(f"--env takes RADICAL_NAME=value, and not RADICAL_RUN_ID or RADICAL_INPUT_SCRIPT: {e}")
     try:

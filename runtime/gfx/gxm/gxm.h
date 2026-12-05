@@ -39,6 +39,10 @@ MemoryStats memory_stats();
 // For the probes: from now on CDRAM allocations fail once `free_bytes` more are in use (0: no
 // limit). Textures then reclaim (gfx::reclaim_memory) and go to LPDDR as when CDRAM is full.
 void limit_cdram_for_tests(size_t free_bytes);
+// TEST-ONLY, before the device starts: the CDRAM heap's kernel blocks may hold `bytes` at most, 0 for no cap; a block
+// past it fails as a refused sceKernelAllocMemBlock does. Vita3K hands out more CDRAM than it reports free, so this is
+// how a run there meets a console's limit. Only a host built with test controls sets it (hosts/vita/game_main.cpp).
+void cap_cdram_blocks_for_tests(size_t bytes);
 
 // What new device memory could still be had now. Textures take CDRAM first: what the CDRAM heap's
 // shared blocks have free, then the kernel's free CDRAM in new blocks (an allocation of half a

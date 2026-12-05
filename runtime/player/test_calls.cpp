@@ -124,6 +124,11 @@ const MethodInfo* find_exact(Il2CppClass* k, const std::string& name, const std:
 }
 
 void run(const Call& c) {
+    if (c.klass.empty() && c.method == "gc-collect") {
+        RWARN("test-calls", "TEST-ONLY collection (RADICAL_TEST_CALLS): %s", c.source.c_str());
+        il2cpp::il2cpp_gc_collect(1);
+        return;
+    }
     if (c.klass.empty() && c.method == "load-scene") {
         RWARN("test-calls", "TEST-ONLY scene load (RADICAL_TEST_CALLS): %s", c.source.c_str());
         player::load_scene_runtime(std::string(), c.args[0].i, 0);
@@ -356,6 +361,15 @@ void init(const std::string& work_dir, const std::string& sandbox_dir) {
             c.method = "load-scene";
             c.args.push_back({'i', int32_t(index), 0});
             c.source = "load-scene " + tok[3] + " at frame " + tok[1];
+            g_calls.emplace(int(frame), c);
+            continue;
+        }
+        if (tok.size() == 3 && tok[0] == "frame" && tok[2] == "gc-collect" && parse_int(tok[1], 0, 1L << 30, frame)) {
+            // A full collection by the engine, not a game method: no allowlist.
+            Call c;
+            c.line = line_no;
+            c.method = "gc-collect";
+            c.source = "gc-collect at frame " + tok[1];
             g_calls.emplace(int(frame), c);
             continue;
         }

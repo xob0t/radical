@@ -85,6 +85,30 @@ void radical_gc_inject_context_faults(int n)
     radical_fault_context_reads = n;
 }
 
+/* For the host's stall watchdog (hosts/vita/game_main.cpp): the allocation lock, only if it is free. GC_stop_world runs
+ * under it, so while it is held here no collection is stopping the world, or can start to: a thread the watchdog
+ * suspends and resumes is never one the collector stopped. Never waits. 1 if taken; radical_gc_unhold gives it back.
+ * Any thread, registered with the GC or not. */
+int radical_gc_try_hold(void)
+{
+#if defined(USE_SPIN_LOCK)
+    return AO_test_and_set_acquire(&GC_allocate_lock) == AO_TS_CLEAR;
+#elif defined(USE_PTHREAD_LOCKS)
+    return pthread_mutex_trylock(&GC_allocate_ml) == 0;
+#else
+#   error "vita_platform: the stall watchdog needs bdwgc's spin or pthread allocation lock"
+#endif
+}
+
+void radical_gc_unhold(void)
+{
+#if defined(USE_SPIN_LOCK)
+    AO_CLEAR(&GC_allocate_lock);
+#else
+    pthread_mutex_unlock(&GC_allocate_ml);
+#endif
+}
+
 unsigned long radical_gc_stop_retries(void)
 {
     return radical_stop_retries;

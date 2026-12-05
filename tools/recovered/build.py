@@ -2121,7 +2121,7 @@ def stage_vpk(p, a):
     # VPK and its record intact.
     fail_out = p.arch_dir / "vpk-failed"
     try:
-        vita.settings(a.vita_heap_mb, a.vita_opt, gc)
+        vita.settings(a.vita_heap_mb, a.vita_opt, gc, bool(getattr(a, "vita_test_controls", False)))
         pre_tid = vita.title_id(p.package)
         vita.package_files(p.package, backend=p.backend)
         if trophy_spec is not None:
@@ -2145,7 +2145,8 @@ def stage_vpk(p, a):
         vita_host = vita.build_host(a.vita_host)  # --vita-host, else the local config (docs/local-config.md)
         used = vita.build(p.package, p.dn2cpp, inside_work(p.vpk),
                           host=vita_host, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb, opt=a.vita_opt,
-                          gc_time_slice_ms=gc, fail_out=fail_out, backend=p.backend)
+                          gc_time_slice_ms=gc, fail_out=fail_out, backend=p.backend,
+                          test_controls=bool(getattr(a, "vita_test_controls", False)))
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
     # The record names what was built: the package, Radical sources and runtime files the build host actually had.
@@ -2179,7 +2180,7 @@ def stage_vpk(p, a):
             shutil.rmtree(inside_work(p.vpk))
         sys.exit(f"vpk: package title_id {cur_tid!r} does not match pack {p.pack.vita.title_id!r}")
     vita_build = {"host": vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
-                  "gc_time_slice_ms": used["gc_time_slice_ms"],
+                  "gc_time_slice_ms": used["gc_time_slice_ms"], "test_controls": bool(used.get("test_controls")),
                   "package": used["package"], "title_id": used["title_id"],
                   "dn2cpp_source": used["dn2cpp_source"]}
     if vita_livearea:
@@ -2253,6 +2254,9 @@ def parser():
     ap.add_argument("--vita-gc-time-slice-ms", type=int,
                     help="vpk: 0 only (dn2cpp's GC stops the world for each mark; the pack's vita.gc_time_slice_ms "
                          "doesn't apply)")
+    ap.add_argument("--vita-test-controls", action="store_true",
+                    help="vpk: a test build, whose host honours run.txt's TEST-ONLY controls (the call harness, CDRAM "
+                         "ballast and cap; docs/vita-game.md). Never for a VPK a player gets")
     ap.add_argument("--vita-livearea",
                     help="vpk: local LiveArea directory (flat or structured sce_sys/) to validate and inject into the VPK")
     ap.add_argument("--vita-trophy", metavar="COMM_ID=TRP_PATH",
