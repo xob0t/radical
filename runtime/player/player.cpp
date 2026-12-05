@@ -2944,8 +2944,12 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     for (GameObject* go : loaded.game_objects) go->scene_handle = rec.handle;
     record_scene_standalone(rec.handle, loaded.standalone_objects);
     if (load_mode == 0 || !scene_is_loaded(g_active_scene_handle)) g_active_scene_handle = rec.handle;
-    RLOG("scene", "LoadScene(%d '%s', mode=%s) -> handle %d (%zu GameObjects, %zu scripts)", idx, rec.name.c_str(),
-         load_mode == 0 ? "Single" : "Additive", rec.handle, loaded.game_objects.size(), loaded.scripts.size());
+    // The frame it loads in, for tools that line runs up by scene loads: other lines can go hundreds of frames
+    // without naming one. The first scene loads before frame 0.
+    const std::string at = g_coro_frame >= 0 ? " [frame " + std::to_string(g_coro_frame) + "]" : " [before frame 0]";
+    RLOG("scene", "LoadScene(%d '%s', mode=%s) -> handle %d (%zu GameObjects, %zu scripts)%s", idx, rec.name.c_str(),
+         load_mode == 0 ? "Single" : "Additive", rec.handle, loaded.game_objects.size(), loaded.scripts.size(),
+         at.c_str());
     std::vector<int32_t> loaded_script_ids;
     loaded_script_ids.reserve(loaded.scripts.size());
     for (MonoBehaviour* mb : loaded.scripts) loaded_script_ids.push_back(mb->instance_id);
