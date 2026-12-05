@@ -1,9 +1,11 @@
-// LineRenderer icalls (render/line.h): the positions, widths, colours and the line's settings. The width curve and
-// colour gradient as AnimationCurve / Gradient objects (Get*Copy, Set*) and BakeMesh / Simplify stay stubs; startWidth,
-// endWidth, startColor and endColor read and write the curve's and gradient's ends.
+// LineRenderer and TrailRenderer icalls (render/line.h): the positions (a trail's points), widths, colours and the
+// shared settings. The width curve as an AnimationCurve (GetWidthCurveCopy, SetWidthCurve) copies keys both ways; the
+// colour gradient as a Gradient object (GetColorGradientCopy, SetColorGradient), BakeMesh and Simplify stay stubs.
+// startWidth, endWidth, startColor and endColor read and write the curve's and gradient's ends.
 #include <algorithm>
 #include <cstring>
 
+#include "player/player.h"
 #include "render/line.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -16,9 +18,10 @@ using managed::ManagedSpanWrapper;
 namespace {
 
 LineRenderer* line(intptr_t self) { return object_cast<LineRenderer>(self); }
+TrailRenderer* trail(intptr_t self) { return object_cast<TrailRenderer>(self); }
 
 // The width curve's first or last key, made if the curve is empty (a constant 1 over the line).
-NativeKeyframe& width_end(LineRenderer* r, bool end) {
+NativeKeyframe& width_end(LineParameters* r, bool end) {
     if (r->width_curve.empty()) {
         NativeKeyframe k0{}, k1{};
         k0.time = 0;
@@ -38,7 +41,7 @@ NativeKeyframe& width_end(LineRenderer* r, bool end) {
     return end ? r->width_curve.keys.back() : r->width_curve.keys.front();
 }
 
-void set_width_end(LineRenderer* r, bool end, float v) {
+void set_width_end(LineParameters* r, bool end, float v) {
     NativeKeyframe& k = width_end(r, end);
     k.value = r->width_multiplier != 0 ? v / r->width_multiplier : v;
     if (r->width_multiplier == 0) r->width_multiplier = 1;
@@ -46,17 +49,63 @@ void set_width_end(LineRenderer* r, bool end, float v) {
     r->width_curve.set_keys(keys);
 }
 
-Color color_end(const LineRenderer* r, bool end) {
+Color color_end(const LineParameters* r, bool end) {
     const particles::Gradient& g = r->color_gradient;
     const int ci = end ? g.color_count - 1 : 0, ai = end ? g.alpha_count - 1 : 0;
     return {g.colors[ci].r, g.colors[ci].g, g.colors[ci].b, g.alphas[ai]};
 }
 
-void set_color_end(LineRenderer* r, bool end, const Color& c) {
+void set_color_end(LineParameters* r, bool end, const Color& c) {
     particles::Gradient& g = r->color_gradient;
     const int ci = end ? g.color_count - 1 : 0, ai = end ? g.alpha_count - 1 : 0;
     g.colors[ci] = {c.r, c.g, c.b, 1};
     g.alphas[ai] = c.a;
+}
+
+intptr_t width_curve_copy(const LineParameters* r) {
+    if (!r) return reinterpret_cast<intptr_t>(create_animation_curve());
+    return reinterpret_cast<intptr_t>(create_animation_curve(r->width_curve.keys.data(), r->width_curve.keys.size()));
+}
+
+void set_width_curve(LineParameters* r, intptr_t curve) {
+    if (!r) return;
+    std::vector<NativeKeyframe> keys;
+    if (std::shared_ptr<NativeAnimationCurve> nc = acquire_animation_curve(curve)) {
+        std::lock_guard<std::mutex> lock(nc->mutex);
+        keys = nc->keys;
+    }
+    r->width_curve.set_keys(keys);
+}
+
+// A trail's positions, oldest first; `visible` leaves out points older than its time (not yet dropped this frame).
+size_t copy_trail_positions(TrailRenderer* r, Vector3* out, size_t cap, bool visible) {
+    if (!r || !out) return 0;
+    const float now = float(player::state.time);
+    size_t n = 0;
+    for (const TrailRenderer::Point& pt : r->points) {
+        if (n >= cap) break;
+        if (visible && now - pt.time > r->time) continue;
+        out[n++] = pt.position;
+    }
+    return n;
+}
+
+void set_trail_positions(TrailRenderer* r, const Vector3* src, size_t n) {
+    if (!r) return;
+    const float now = float(player::state.time);
+    r->points.resize(n, TrailRenderer::Point{{0, 0, 0}, now});
+    for (size_t i = 0; i < n; i++) r->points[i].position = src[i];
+    if (n) r->had_points = true;
+}
+
+void add_trail_positions(TrailRenderer* r, const Vector3* src, size_t n) {
+    if (!r) return;
+    const float now = float(player::state.time);
+    for (size_t i = 0; i < n; i++) r->points.push_back({src[i], now});
+    if (n) {
+        r->last_point_time = now;
+        r->had_points = true;
+    }
 }
 
 }  // namespace
@@ -122,90 +171,180 @@ RADICAL_ICALL("UnityEngine.LineRenderer::SetPositionsWithNativeContainer_Injecte
     std::memcpy(r->positions.data(), reinterpret_cast<const void*>(data), n * sizeof(Vector3));
 }
 
-RADICAL_ICALL("UnityEngine.LineRenderer::get_widthMultiplier_Injected(System.IntPtr)", float, line_get_width_multiplier,
-              (intptr_t self)) {
-    LineRenderer* r = line(self);
-    return r ? r->width_multiplier : 1;
-}
-
-RADICAL_ICALL("UnityEngine.LineRenderer::set_widthMultiplier_Injected(System.IntPtr,System.Single)", void,
-              line_set_width_multiplier, (intptr_t self, float v)) {
-    if (LineRenderer* r = line(self)) r->width_multiplier = v;
-}
-
-RADICAL_ICALL("UnityEngine.LineRenderer::get_startWidth_Injected(System.IntPtr)", float, line_get_start_width,
-              (intptr_t self)) {
-    LineRenderer* r = line(self);
-    return r ? r->width_at(0) : 0;
-}
-
-RADICAL_ICALL("UnityEngine.LineRenderer::set_startWidth_Injected(System.IntPtr,System.Single)", void, line_set_start_width,
-              (intptr_t self, float v)) {
-    if (LineRenderer* r = line(self)) set_width_end(r, false, v);
-}
-
-RADICAL_ICALL("UnityEngine.LineRenderer::get_endWidth_Injected(System.IntPtr)", float, line_get_end_width, (intptr_t self)) {
-    LineRenderer* r = line(self);
-    return r ? r->width_at(1) : 0;
-}
-
-RADICAL_ICALL("UnityEngine.LineRenderer::set_endWidth_Injected(System.IntPtr,System.Single)", void, line_set_end_width,
-              (intptr_t self, float v)) {
-    if (LineRenderer* r = line(self)) set_width_end(r, true, v);
-}
-
-RADICAL_ICALL("UnityEngine.LineRenderer::get_startColor_Injected(System.IntPtr,UnityEngine.Color&)", void,
-              line_get_start_color, (intptr_t self, Color* out)) {
-    LineRenderer* r = line(self);
-    if (out) *out = r ? color_end(r, false) : Color{1, 1, 1, 1};
-}
-
-RADICAL_ICALL("UnityEngine.LineRenderer::set_startColor_Injected(System.IntPtr,UnityEngine.Color&)", void,
-              line_set_start_color, (intptr_t self, const Color* c)) {
-    if (LineRenderer* r = line(self); r && c) set_color_end(r, false, *c);
-}
-
-RADICAL_ICALL("UnityEngine.LineRenderer::get_endColor_Injected(System.IntPtr,UnityEngine.Color&)", void, line_get_end_color,
-              (intptr_t self, Color* out)) {
-    LineRenderer* r = line(self);
-    if (out) *out = r ? color_end(r, true) : Color{1, 1, 1, 1};
-}
-
-RADICAL_ICALL("UnityEngine.LineRenderer::set_endColor_Injected(System.IntPtr,UnityEngine.Color&)", void, line_set_end_color,
-              (intptr_t self, const Color* c)) {
-    if (LineRenderer* r = line(self); r && c) set_color_end(r, true, *c);
-}
-
-#define LINE_FIELD(name, type, member, setter_type, getter, setter)                                                   \
-    RADICAL_ICALL("UnityEngine.LineRenderer::get_" name "_Injected(System.IntPtr)", type, getter, (intptr_t self)) {  \
-        LineRenderer* r = line(self);                                                                              \
-        return r ? type(r->member) : type{};                                                                       \
+#define LINE_PARAMETER_ICALLS(CLS, GET, P)                                                                          \
+    RADICAL_ICALL("UnityEngine." #CLS "::get_widthMultiplier_Injected(System.IntPtr)", float, P##_get_width_multiplier, \
+                  (intptr_t self)) {                                                                                \
+        CLS* r = GET(self);                                                                                         \
+        return r ? r->width_multiplier : 1;                                                                         \
     }                                                                                                               \
-    RADICAL_ICALL("UnityEngine.LineRenderer::set_" name "_Injected(System.IntPtr," setter_type ")", void, setter,     \
-                  (intptr_t self, type v)) {                                                                        \
-        if (LineRenderer* r = line(self)) r->member = v;                                                            \
+    RADICAL_ICALL("UnityEngine." #CLS "::set_widthMultiplier_Injected(System.IntPtr,System.Single)", void,           \
+                  P##_set_width_multiplier, (intptr_t self, float v)) {                                             \
+        if (CLS* r = GET(self)) r->width_multiplier = v;                                                            \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::get_startWidth_Injected(System.IntPtr)", float, P##_get_start_width,        \
+                  (intptr_t self)) {                                                                                \
+        CLS* r = GET(self);                                                                                         \
+        return r ? r->width_at(0) : 0;                                                                              \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::set_startWidth_Injected(System.IntPtr,System.Single)", void,                \
+                  P##_set_start_width, (intptr_t self, float v)) {                                                  \
+        if (CLS* r = GET(self)) set_width_end(r, false, v);                                                         \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::get_endWidth_Injected(System.IntPtr)", float, P##_get_end_width,            \
+                  (intptr_t self)) {                                                                                \
+        CLS* r = GET(self);                                                                                         \
+        return r ? r->width_at(1) : 0;                                                                              \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::set_endWidth_Injected(System.IntPtr,System.Single)", void, P##_set_end_width, \
+                  (intptr_t self, float v)) {                                                                       \
+        if (CLS* r = GET(self)) set_width_end(r, true, v);                                                          \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::get_startColor_Injected(System.IntPtr,UnityEngine.Color&)", void,           \
+                  P##_get_start_color, (intptr_t self, Color* out)) {                                               \
+        CLS* r = GET(self);                                                                                         \
+        if (out) *out = r ? color_end(r, false) : Color{1, 1, 1, 1};                                                \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::set_startColor_Injected(System.IntPtr,UnityEngine.Color&)", void,           \
+                  P##_set_start_color, (intptr_t self, const Color* c)) {                                           \
+        if (CLS* r = GET(self); r && c) set_color_end(r, false, *c);                                                \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::get_endColor_Injected(System.IntPtr,UnityEngine.Color&)", void,             \
+                  P##_get_end_color, (intptr_t self, Color* out)) {                                                 \
+        CLS* r = GET(self);                                                                                         \
+        if (out) *out = r ? color_end(r, true) : Color{1, 1, 1, 1};                                                 \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::set_endColor_Injected(System.IntPtr,UnityEngine.Color&)", void,             \
+                  P##_set_end_color, (intptr_t self, const Color* c)) {                                             \
+        if (CLS* r = GET(self); r && c) set_color_end(r, true, *c);                                                 \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::GetWidthCurveCopy_Injected(System.IntPtr)", intptr_t, P##_get_width_curve,  \
+                  (intptr_t self)) {                                                                                \
+        return width_curve_copy(GET(self));                                                                         \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::SetWidthCurve_Injected(System.IntPtr,System.IntPtr)", void,                 \
+                  P##_set_width_curve, (intptr_t self, intptr_t curve)) {                                           \
+        set_width_curve(GET(self), curve);                                                                          \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::get_textureScale_Injected(System.IntPtr,UnityEngine.Vector2&)", void,       \
+                  P##_get_texture_scale, (intptr_t self, Vector2* out)) {                                           \
+        CLS* r = GET(self);                                                                                         \
+        if (out) *out = r ? r->texture_scale : Vector2{1, 1};                                                       \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::set_textureScale_Injected(System.IntPtr,UnityEngine.Vector2&)", void,       \
+                  P##_set_texture_scale, (intptr_t self, const Vector2* v)) {                                       \
+        if (CLS* r = GET(self); r && v) r->texture_scale = *v;                                                      \
     }
 
-LINE_FIELD("useWorldSpace", bool, use_world_space, "System.Boolean", line_get_world_space, line_set_world_space)
-LINE_FIELD("loop", bool, loop, "System.Boolean", line_get_loop, line_set_loop)
-LINE_FIELD("alignment", int32_t, alignment, "UnityEngine.LineAlignment", line_get_alignment, line_set_alignment)
-LINE_FIELD("textureMode", int32_t, texture_mode, "UnityEngine.LineTextureMode", line_get_texture_mode, line_set_texture_mode)
-LINE_FIELD("numCornerVertices", int32_t, corner_vertices, "System.Int32", line_get_corner_vertices, line_set_corner_vertices)
-LINE_FIELD("numCapVertices", int32_t, cap_vertices, "System.Int32", line_get_cap_vertices, line_set_cap_vertices)
-LINE_FIELD("shadowBias", float, shadow_bias, "System.Single", line_get_shadow_bias, line_set_shadow_bias)
-LINE_FIELD("generateLightingData", bool, generate_lighting_data, "System.Boolean", line_get_lighting, line_set_lighting)
-LINE_FIELD("applyActiveColorSpace", bool, apply_active_color_space, "System.Boolean", line_get_color_space,
-           line_set_color_space)
-LINE_FIELD("maskInteraction", int32_t, mask_interaction, "UnityEngine.SpriteMaskInteraction", line_get_mask_interaction,
-           line_set_mask_interaction)
+#define LINE_FIELD(CLS, GET, name, type, member, setter_type, P)                                                     \
+    RADICAL_ICALL("UnityEngine." #CLS "::get_" name "_Injected(System.IntPtr)", type, P##_get_##member,              \
+                  (intptr_t self)) {                                                                                \
+        CLS* r = GET(self);                                                                                         \
+        return r ? type(r->member) : type{};                                                                        \
+    }                                                                                                               \
+    RADICAL_ICALL("UnityEngine." #CLS "::set_" name "_Injected(System.IntPtr," setter_type ")", void,                \
+                  P##_set_##member, (intptr_t self, type v)) {                                                      \
+        if (CLS* r = GET(self)) r->member = v;                                                                      \
+    }
 
-RADICAL_ICALL("UnityEngine.LineRenderer::get_textureScale_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
-              line_get_texture_scale, (intptr_t self, Vector2* out)) {
-    LineRenderer* r = line(self);
-    if (out) *out = r ? r->texture_scale : Vector2{1, 1};
+#define LINE_PARAMETER_FIELDS(CLS, GET, P)                                                                           \
+    LINE_FIELD(CLS, GET, "alignment", int32_t, alignment, "UnityEngine.LineAlignment", P)                            \
+    LINE_FIELD(CLS, GET, "textureMode", int32_t, texture_mode, "UnityEngine.LineTextureMode", P)                     \
+    LINE_FIELD(CLS, GET, "numCornerVertices", int32_t, corner_vertices, "System.Int32", P)                           \
+    LINE_FIELD(CLS, GET, "numCapVertices", int32_t, cap_vertices, "System.Int32", P)                                 \
+    LINE_FIELD(CLS, GET, "shadowBias", float, shadow_bias, "System.Single", P)                                       \
+    LINE_FIELD(CLS, GET, "generateLightingData", bool, generate_lighting_data, "System.Boolean", P)                  \
+    LINE_FIELD(CLS, GET, "applyActiveColorSpace", bool, apply_active_color_space, "System.Boolean", P)               \
+    LINE_FIELD(CLS, GET, "maskInteraction", int32_t, mask_interaction, "UnityEngine.SpriteMaskInteraction", P)
+
+LINE_PARAMETER_ICALLS(LineRenderer, line, line)
+LINE_PARAMETER_FIELDS(LineRenderer, line, line)
+LINE_FIELD(LineRenderer, line, "useWorldSpace", bool, use_world_space, "System.Boolean", line)
+LINE_FIELD(LineRenderer, line, "loop", bool, loop, "System.Boolean", line)
+
+LINE_PARAMETER_ICALLS(TrailRenderer, trail, trail)
+LINE_PARAMETER_FIELDS(TrailRenderer, trail, trail)
+LINE_FIELD(TrailRenderer, trail, "time", float, time, "System.Single", trail)
+LINE_FIELD(TrailRenderer, trail, "minVertexDistance", float, min_vertex_distance, "System.Single", trail)
+LINE_FIELD(TrailRenderer, trail, "autodestruct", bool, autodestruct, "System.Boolean", trail)
+LINE_FIELD(TrailRenderer, trail, "emitting", bool, emitting, "System.Boolean", trail)
+
+// --- TrailRenderer's points ----------------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.TrailRenderer::get_positionCount_Injected(System.IntPtr)", int32_t, trail_get_position_count,
+              (intptr_t self)) {
+    TrailRenderer* r = trail(self);
+    return r ? int32_t(r->points.size()) : 0;
 }
 
-RADICAL_ICALL("UnityEngine.LineRenderer::set_textureScale_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
-              line_set_texture_scale, (intptr_t self, const Vector2* v)) {
-    if (LineRenderer* r = line(self); r && v) r->texture_scale = *v;
+RADICAL_ICALL("UnityEngine.TrailRenderer::GetPosition_Injected(System.IntPtr,System.Int32,UnityEngine.Vector3&)", void,
+              trail_get_position, (intptr_t self, int32_t i, Vector3* out)) {
+    TrailRenderer* r = trail(self);
+    if (!out) return;
+    *out = r && i >= 0 && size_t(i) < r->points.size() ? r->points[size_t(i)].position : Vector3{0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.TrailRenderer::SetPosition_Injected(System.IntPtr,System.Int32,UnityEngine.Vector3&)", void,
+              trail_set_position, (intptr_t self, int32_t i, const Vector3* p)) {
+    TrailRenderer* r = trail(self);
+    if (r && p && i >= 0 && size_t(i) < r->points.size()) r->points[size_t(i)].position = *p;
+}
+
+RADICAL_ICALL("UnityEngine.TrailRenderer::GetPositions_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              int32_t, trail_get_positions, (intptr_t self, BlittableArrayWrapper* w)) {
+    if (!w || !w->data || w->size <= 0) return 0;
+    return int32_t(copy_trail_positions(trail(self), static_cast<Vector3*>(w->data), size_t(w->size), false));
+}
+
+RADICAL_ICALL(
+    "UnityEngine.TrailRenderer::GetVisiblePositions_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)",
+    int32_t, trail_get_visible_positions, (intptr_t self, BlittableArrayWrapper* w)) {
+    if (!w || !w->data || w->size <= 0) return 0;
+    return int32_t(copy_trail_positions(trail(self), static_cast<Vector3*>(w->data), size_t(w->size), true));
+}
+
+RADICAL_ICALL("UnityEngine.TrailRenderer::GetPositionsWithNativeContainer_Injected(System.IntPtr,System.IntPtr,System.Int32)",
+              int32_t, trail_get_positions_native, (intptr_t self, intptr_t data, int32_t count)) {
+    if (!data || count <= 0) return 0;
+    return int32_t(copy_trail_positions(trail(self), reinterpret_cast<Vector3*>(data), size_t(count), false));
+}
+
+RADICAL_ICALL(
+    "UnityEngine.TrailRenderer::GetVisiblePositionsWithNativeContainer_Injected(System.IntPtr,System.IntPtr,System.Int32)",
+    int32_t, trail_get_visible_positions_native, (intptr_t self, intptr_t data, int32_t count)) {
+    if (!data || count <= 0) return 0;
+    return int32_t(copy_trail_positions(trail(self), reinterpret_cast<Vector3*>(data), size_t(count), true));
+}
+
+// SetPositions replaces the trail's points (new ones made now); AddPosition(s) adds points at its end, made now.
+RADICAL_ICALL("UnityEngine.TrailRenderer::SetPositions_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, trail_set_positions, (intptr_t self, ManagedSpanWrapper* span)) {
+    if (!span || !span->begin || span->length < 0) return;
+    set_trail_positions(trail(self), static_cast<const Vector3*>(span->begin), size_t(span->length));
+}
+
+RADICAL_ICALL("UnityEngine.TrailRenderer::SetPositionsWithNativeContainer_Injected(System.IntPtr,System.IntPtr,System.Int32)",
+              void, trail_set_positions_native, (intptr_t self, intptr_t data, int32_t count)) {
+    if (!data || count < 0) return;
+    set_trail_positions(trail(self), reinterpret_cast<const Vector3*>(data), size_t(count));
+}
+
+RADICAL_ICALL("UnityEngine.TrailRenderer::AddPosition_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              trail_add_position, (intptr_t self, const Vector3* p)) {
+    if (p) add_trail_positions(trail(self), p, 1);
+}
+
+RADICAL_ICALL("UnityEngine.TrailRenderer::AddPositions_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, trail_add_positions, (intptr_t self, ManagedSpanWrapper* span)) {
+    if (!span || !span->begin || span->length <= 0) return;
+    add_trail_positions(trail(self), static_cast<const Vector3*>(span->begin), size_t(span->length));
+}
+
+RADICAL_ICALL("UnityEngine.TrailRenderer::AddPositionsWithNativeContainer_Injected(System.IntPtr,System.IntPtr,System.Int32)",
+              void, trail_add_positions_native, (intptr_t self, intptr_t data, int32_t count)) {
+    if (!data || count <= 0) return;
+    add_trail_positions(trail(self), reinterpret_cast<const Vector3*>(data), size_t(count));
+}
+
+RADICAL_ICALL("UnityEngine.TrailRenderer::Clear_Injected(System.IntPtr)", void, trail_clear, (intptr_t self)) {
+    if (TrailRenderer* r = trail(self)) r->points.clear();
 }

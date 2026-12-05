@@ -85,16 +85,34 @@ struct Reader {
             g.alpha_times[i] = float(num(at(v, name), 0)) / 65535.0f;
         }
     }
+    void parameters(const ser::Value* prm, LineParameters& lp) const {
+        if (!prm) return;
+        lp.width_multiplier = f32(prm, "widthMultiplier", 1);
+        curve(at(prm, "widthCurve"), lp.width_curve);
+        gradient(at(prm, "colorGradient"), lp.color_gradient);
+        lp.corner_vertices = i32(prm, "numCornerVertices", 0);
+        lp.cap_vertices = i32(prm, "numCapVertices", 0);
+        lp.alignment = i32(prm, "alignment", 0);
+        lp.texture_mode = i32(prm, "textureMode", 0);
+        if (const ser::Value* ts = at(prm, "textureScale")) lp.texture_scale = {f32(ts, "x", 1), f32(ts, "y", 1)};
+        lp.shadow_bias = f32(prm, "shadowBias", 0.5f);
+        lp.generate_lighting_data = flag(prm, "generateLightingData", false);
+    }
 };
+
+bool walk(ser::ObjectHandle h, const char* what, ser::Value& v, const ser::TypeTree*& tree) {
+    if (ser::WalkResult wr = assets::db().walk(h, v); !wr.ok) {
+        RWARN("line", "%s (path id %lld) not loaded: %s", what, (long long)h.info->path_id, wr.error.c_str());
+        return false;
+    }
+    tree = h.file->layout(*h.info).tree;
+    return tree != nullptr;
+}
 
 Object* load_line_renderer(ser::ObjectHandle h) {
     ser::Value v;
-    if (ser::WalkResult wr = assets::db().walk(h, v); !wr.ok) {
-        RWARN("line", "LineRenderer (path id %lld) not loaded: %s", (long long)h.info->path_id, wr.error.c_str());
-        return nullptr;
-    }
-    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
-    if (!tree) return nullptr;
+    const ser::TypeTree* tree = nullptr;
+    if (!walk(h, "LineRenderer", v, tree)) return nullptr;
     auto* lr = new LineRenderer();
     lr->managed_class = assets::engine_class(int32_t(ClassID::LineRenderer));
     assets::adopt(h, lr);
@@ -102,84 +120,180 @@ Object* load_line_renderer(ser::ObjectHandle h) {
     Reader r{*tree};
     if (const ser::Value* pos = r.at(&v, "m_Positions"); pos && pos->kind == ser::Value::Kind::Array)
         for (const ser::Value& p : pos->items) lr->positions.push_back({r.f32(&p, "x", 0), r.f32(&p, "y", 0), r.f32(&p, "z", 0)});
-    if (const ser::Value* prm = r.at(&v, "m_Parameters")) {
-        lr->width_multiplier = r.f32(prm, "widthMultiplier", 1);
-        r.curve(r.at(prm, "widthCurve"), lr->width_curve);
-        r.gradient(r.at(prm, "colorGradient"), lr->color_gradient);
-        lr->corner_vertices = r.i32(prm, "numCornerVertices", 0);
-        lr->cap_vertices = r.i32(prm, "numCapVertices", 0);
-        lr->alignment = r.i32(prm, "alignment", 0);
-        lr->texture_mode = r.i32(prm, "textureMode", 0);
-        if (const ser::Value* ts = r.at(prm, "textureScale")) lr->texture_scale = {r.f32(ts, "x", 1), r.f32(ts, "y", 1)};
-        lr->shadow_bias = r.f32(prm, "shadowBias", 0.5f);
-        lr->generate_lighting_data = r.flag(prm, "generateLightingData", false);
-    }
+    r.parameters(r.at(&v, "m_Parameters"), *lr);
     lr->use_world_space = r.flag(&v, "m_UseWorldSpace", true);
     lr->loop = r.flag(&v, "m_Loop", false);
     lr->apply_active_color_space = r.flag(&v, "m_ApplyActiveColorSpace", true);
     return lr;
 }
 
-void copy_line_fields(const LineRenderer* src, LineRenderer* dst) {
-    copy_renderer_fields(src, dst);
-    dst->positions = src->positions;
-    dst->width_multiplier = src->width_multiplier;
-    dst->width_curve = src->width_curve;
-    dst->color_gradient = src->color_gradient;
-    dst->corner_vertices = src->corner_vertices;
-    dst->cap_vertices = src->cap_vertices;
-    dst->alignment = src->alignment;
-    dst->texture_mode = src->texture_mode;
-    dst->texture_scale = src->texture_scale;
-    dst->shadow_bias = src->shadow_bias;
-    dst->generate_lighting_data = src->generate_lighting_data;
-    dst->use_world_space = src->use_world_space;
-    dst->loop = src->loop;
-    dst->apply_active_color_space = src->apply_active_color_space;
+Object* load_trail_renderer(ser::ObjectHandle h) {
+    ser::Value v;
+    const ser::TypeTree* tree = nullptr;
+    if (!walk(h, "TrailRenderer", v, tree)) return nullptr;
+    auto* tr = new TrailRenderer();
+    tr->managed_class = assets::engine_class(int32_t(ClassID::TrailRenderer));
+    assets::adopt(h, tr);
+    load_renderer_fields(tr, h, v, *tree);
+    Reader r{*tree};
+    r.parameters(r.at(&v, "m_Parameters"), *tr);
+    tr->time = r.f32(&v, "m_Time", 5);
+    tr->min_vertex_distance = r.f32(&v, "m_MinVertexDistance", 0.1f);
+    tr->autodestruct = r.flag(&v, "m_Autodestruct", false);
+    tr->emitting = r.flag(&v, "m_Emitting", true);
+    tr->apply_active_color_space = r.flag(&v, "m_ApplyActiveColorSpace", true);
+    return tr;
 }
 
-LineRenderer* new_line_renderer() {
-    auto* lr = new LineRenderer();
-    lr->managed_class = assets::engine_class(int32_t(ClassID::LineRenderer));
-    return lr;
-}
-
-// AddComponent<LineRenderer>(): Unity's new line, two points from the origin along z, 1 wide, white.
-Component* make_line_renderer() {
-    LineRenderer* lr = new_line_renderer();
-    lr->positions = {{0, 0, 0}, {0, 0, 1}};
+// Unity's new line or trail parameters: 1 wide, white.
+void default_parameters(LineParameters& lp) {
     NativeKeyframe k{};
     k.time = 0;
     k.value = 1;
     k.in_weight = k.out_weight = 1.0f / 3;
-    lr->width_curve.set_keys({k});
+    lp.width_curve.set_keys({k});
+}
+
+template <class T>
+T* new_renderer(ClassID id) {
+    auto* r = new T();
+    r->managed_class = assets::engine_class(int32_t(id));
+    return r;
+}
+
+// AddComponent<LineRenderer>(): two points from the origin along z.
+Component* make_line_renderer() {
+    auto* lr = new_renderer<LineRenderer>(ClassID::LineRenderer);
+    lr->positions = {{0, 0, 0}, {0, 0, 1}};
+    default_parameters(*lr);
     return lr;
 }
 
-Component* clone_line_renderer(const Component* src) {
-    LineRenderer* dst = new_line_renderer();
-    copy_line_fields(static_cast<const LineRenderer*>(src), dst);
+Component* clone_line_renderer(const Component* src_c) {
+    auto* src = static_cast<const LineRenderer*>(src_c);
+    auto* dst = new_renderer<LineRenderer>(ClassID::LineRenderer);
+    copy_renderer_fields(src, dst);
+    static_cast<LineParameters&>(*dst) = *src;
+    dst->positions = src->positions;
+    dst->use_world_space = src->use_world_space;
+    dst->loop = src->loop;
+    dst->apply_active_color_space = src->apply_active_color_space;
+    return dst;
+}
+
+Component* make_trail_renderer() {
+    auto* tr = new_renderer<TrailRenderer>(ClassID::TrailRenderer);
+    default_parameters(*tr);
+    return tr;
+}
+
+// A copy starts without points (Unity's Instantiate doesn't carry a trail's history).
+Component* clone_trail_renderer(const Component* src_c) {
+    auto* src = static_cast<const TrailRenderer*>(src_c);
+    auto* dst = new_renderer<TrailRenderer>(ClassID::TrailRenderer);
+    copy_renderer_fields(src, dst);
+    static_cast<LineParameters&>(*dst) = *src;
+    dst->time = src->time;
+    dst->min_vertex_distance = src->min_vertex_distance;
+    dst->autodestruct = src->autodestruct;
+    dst->emitting = src->emitting;
+    dst->apply_active_color_space = src->apply_active_color_space;
     return dst;
 }
 
 const bool g_registered = [] {
     assets::register_factory(ClassID::LineRenderer, load_line_renderer);
+    assets::register_factory(ClassID::TrailRenderer, load_trail_renderer);
     player::register_component_maker("UnityEngine.LineRenderer", make_line_renderer, clone_line_renderer);
+    player::register_component_maker("UnityEngine.TrailRenderer", make_trail_renderer, clone_trail_renderer);
     return true;
 }();
 
+// World-space points' bounds in the transform's space (the frame a Renderer's bounds are in), padded.
+template <class Points>
+void local_bounds_of(const Component* r, const Points& pts, bool world, float pad, Vector3& center, Vector3& extents) {
+    Matrix4 to_local = Matrix4::identity();
+    if (world)
+        if (Transform* t = r->game_object ? r->game_object->transform() : nullptr) to_local = transform_local_to_world(t).inverse();
+    Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const Vector3& w : pts) {
+        const Vector3 p = world ? to_local.point(w) : w;
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
+    center = {(lo.x + hi.x) / 2, (lo.y + hi.y) / 2, (lo.z + hi.z) / 2};
+    extents = {(hi.x - lo.x) / 2 + pad, (hi.y - lo.y) / 2 + pad, (hi.z - lo.z) / 2 + pad};
+}
+
+Vector3 plane_normal(const LineParameters& p, const Matrix4& to_world, const Vector3& cam_forward) {
+    Vector3 n = p.alignment == 1 ? normalized(Vector3{to_world.at(0, 2), to_world.at(1, 2), to_world.at(2, 2)})
+                                 : normalized(cam_forward);
+    return length(n) == 0 ? Vector3{0, 0, 1} : n;
+}
+
 }  // namespace
 
-float LineRenderer::width_at(float t) const {
-    // An empty width curve is 0 wide, as Unity's.
+float LineParameters::width_at(float t) const {
     return width_multiplier * (width_curve.empty() ? 0.0f : width_curve.eval(t));
 }
 
-float LineRenderer::max_half_width() const {
+float LineParameters::max_half_width() const {
     float m = 0;
     for (const NativeKeyframe& k : width_curve.keys) m = std::max(m, std::fabs(k.value));
     return std::fabs(width_multiplier) * m * 0.5f;
 }
+
+bool build_strip(const std::vector<Vector3>& pts, const std::vector<float>& t, const std::vector<float>& dist, bool loop,
+                 const LineParameters& p, const Vector3& normal, LineGeometry& out) {
+    out.positions.clear();
+    out.uv.clear();
+    out.colors.clear();
+    out.indices.clear();
+    const size_t n = pts.size();
+    if (n < 2 || n * 2 > 65535 || t.size() < n || dist.size() < n) return false;
+    out.positions.reserve(2 * n);
+    out.uv.reserve(2 * n);
+    out.colors.reserve(2 * n);
+    for (size_t i = 0; i < n; i++) {
+        // The segments either side of the point (a loop's ends join each other).
+        Vector3 in, outd;
+        if (i > 0) in = normalized(sub(pts[i], pts[i - 1]));
+        else if (loop) in = normalized(sub(pts[n - 1], pts[n - 2]));
+        if (i + 1 < n) outd = normalized(sub(pts[i + 1], pts[i]));
+        else if (loop) outd = normalized(sub(pts[1], pts[0]));
+        if (length(in) == 0) in = outd;
+        if (length(outd) == 0) outd = in;
+        // The joint's side, and the miter that keeps both segments' width across it (a 90-degree corner is sqrt(2)
+        // wide; capped at 4 for sharp ones).
+        const Vector3 seg_side = normalized(cross(in, normal));
+        Vector3 side = normalized(cross(normalized(add(in, outd)), normal));
+        if (length(side) == 0) side = seg_side;
+        const float cosang = seg_side.x * side.x + seg_side.y * side.y + seg_side.z * side.z;
+        const float miter = 1.0f / std::max(cosang, 0.25f);
+        const float half = p.width_at(t[i]) * 0.5f * miter;
+        float u;
+        switch (p.texture_mode) {
+            case 1: u = dist[i] * p.texture_scale.x; break;                // Tile: world units
+            case 2: u = float(i) / float(n - 1) * p.texture_scale.x; break;  // DistributePerSegment
+            case 3: u = float(i) * p.texture_scale.x; break;                 // RepeatPerSegment
+            default: u = t[i] * p.texture_scale.x; break;                    // Stretch, Static
+        }
+        const Color c = p.color_gradient.eval(t[i]);
+        out.positions.push_back(sub(pts[i], mul(side, half)));
+        out.positions.push_back(add(pts[i], mul(side, half)));
+        out.uv.push_back({u, 0});
+        out.uv.push_back({u, p.texture_scale.y});
+        out.colors.push_back(c);
+        out.colors.push_back(c);
+    }
+    for (size_t i = 0; i + 1 < n; i++) {
+        const uint16_t a = uint16_t(2 * i), b = uint16_t(a + 1), c = uint16_t(a + 2), d = uint16_t(a + 3);
+        out.indices.insert(out.indices.end(), {a, d, b, a, c, d});
+    }
+    return true;
+}
+
+// --- LineRenderer ---------------------------------------------------------------------------------------------------
 
 bool LineRenderer::looped() const { return loop && positions.size() >= 3; }
 
@@ -193,19 +307,7 @@ void LineRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const
         center = extents = {0, 0, 0};
         return;
     }
-    // World-space positions go back into the transform's space, the frame the Renderer's bounds are in.
-    Matrix4 to_local = Matrix4::identity();
-    if (use_world_space)
-        if (Transform* t = game_object ? game_object->transform() : nullptr) to_local = transform_local_to_world(t).inverse();
-    Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    for (const Vector3& w : positions) {
-        const Vector3 p = use_world_space ? to_local.point(w) : w;
-        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
-        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
-    }
-    const float pad = max_half_width();
-    center = {(lo.x + hi.x) / 2, (lo.y + hi.y) / 2, (lo.z + hi.z) / 2};
-    extents = {(hi.x - lo.x) / 2 + pad, (hi.y - lo.y) / 2 + pad, (hi.z - lo.z) / 2 + pad};
+    local_bounds_of(this, positions, use_world_space, max_half_width(), center, extents);
 }
 
 Vector3 line_world_center(const LineRenderer* r) {
@@ -227,66 +329,103 @@ bool build_line_geometry(const LineRenderer* r, const Vector3& cam_forward, Line
     out.colors.clear();
     out.indices.clear();
     if (!r || r->positions.size() < 2 || !r->game_object) return false;
-    Transform* t = r->game_object->transform();
-    if (!t) return false;
-    // The points in world space (scratch kept between calls: this runs every frame per line).
-    const Matrix4 to_world = transform_local_to_world(t);
+    Transform* tr = r->game_object->transform();
+    if (!tr) return false;
+    // Scratch kept between calls: this runs every frame per line.
+    const Matrix4 to_world = transform_local_to_world(tr);
     static std::vector<Vector3> pts;
-    static std::vector<float> dist;
+    static std::vector<float> dist, t;
     pts.clear();
     for (const Vector3& p : r->positions) pts.push_back(r->use_world_space ? p : to_world.point(p));
     const bool loop = r->looped();
     if (loop) pts.push_back(pts.front());
     const size_t n = pts.size();
-    if (n * 2 > 65535) return false;
     dist.assign(n, 0);
     for (size_t i = 1; i < n; i++) dist[i] = dist[i - 1] + length(sub(pts[i], pts[i - 1]));
     const float total = dist[n - 1];
-    // The plane the strip lies in: facing the camera (View), or the transform's XY plane (TransformZ).
-    Vector3 normal = r->alignment == 1 ? normalized(Vector3{to_world.at(0, 2), to_world.at(1, 2), to_world.at(2, 2)})
-                                       : normalized(cam_forward);
-    if (length(normal) == 0) normal = {0, 0, 1};
-    out.positions.reserve(2 * n);
-    out.uv.reserve(2 * n);
-    out.colors.reserve(2 * n);
-    for (size_t i = 0; i < n; i++) {
-        // The segments either side of the point (a loop's ends join each other).
-        Vector3 in, outd;
-        if (i > 0) in = normalized(sub(pts[i], pts[i - 1]));
-        else if (loop) in = normalized(sub(pts[n - 1], pts[n - 2]));
-        if (i + 1 < n) outd = normalized(sub(pts[i + 1], pts[i]));
-        else if (loop) outd = normalized(sub(pts[1], pts[0]));
-        if (length(in) == 0) in = outd;
-        if (length(outd) == 0) outd = in;
-        // The joint's side, and the miter that keeps both segments' width across it (a 90-degree corner is
-        // sqrt(2) wide; capped at 4 for sharp ones).
-        const Vector3 seg_side = normalized(cross(in, normal));
-        const Vector3 side = normalized(cross(normalized(add(in, outd)), normal));
-        const float cosang = seg_side.x * side.x + seg_side.y * side.y + seg_side.z * side.z;
-        const float miter = 1.0f / std::max(cosang, 0.25f);
-        const float tn = total > 0 ? dist[i] / total : float(i) / float(n - 1);
-        const float half = r->width_at(tn) * 0.5f * miter;
-        float u;
-        switch (r->texture_mode) {
-            case 1: u = dist[i] * r->texture_scale.x; break;                // Tile: world units
-            case 2: u = float(i) / float(n - 1) * r->texture_scale.x; break;  // DistributePerSegment
-            case 3: u = float(i) * r->texture_scale.x; break;                 // RepeatPerSegment
-            default: u = tn * r->texture_scale.x; break;                      // Stretch, Static
+    t.resize(n);
+    for (size_t i = 0; i < n; i++) t[i] = total > 0 ? dist[i] / total : float(i) / float(n - 1);
+    return build_strip(pts, t, dist, loop, *r, plane_normal(*r, to_world, cam_forward), out);
+}
+
+// --- TrailRenderer --------------------------------------------------------------------------------------------------
+
+bool TrailRenderer::update() {
+    if (updated_frame == player::state.frame_count) return true;
+    updated_frame = player::state.frame_count;
+    Transform* tr = game_object ? game_object->transform() : nullptr;
+    if (!tr) return true;
+    const float now = float(player::state.time);
+    points.erase(std::remove_if(points.begin(), points.end(), [&](const Point& p) { return now - p.time > time; }),
+                 points.end());
+    if (emitting) {
+        const Vector3 head = tr->position();
+        if (points.empty() || length(sub(head, points.back().position)) >= min_vertex_distance) {
+            points.push_back({head, now});
+            last_point_time = now;
+            had_points = true;
         }
-        const Color c = r->color_gradient.eval(tn);
-        out.positions.push_back(sub(pts[i], mul(side, half)));
-        out.positions.push_back(add(pts[i], mul(side, half)));
-        out.uv.push_back({u, 0});
-        out.uv.push_back({u, r->texture_scale.y});
-        out.colors.push_back(c);
-        out.colors.push_back(c);
     }
-    for (size_t i = 0; i + 1 < n; i++) {
-        const uint16_t a = uint16_t(2 * i), b = uint16_t(a + 1), c = uint16_t(a + 2), d = uint16_t(a + 3);
-        // Clockwise as the camera sees them (Unity's front faces), for materials that cull back faces.
-        out.indices.insert(out.indices.end(), {a, d, b, a, c, d});
+    if (autodestruct && had_points && points.empty() && now - last_point_time > time) {
+        player::destroy(game_object);
+        return false;
     }
     return true;
+}
+
+void TrailRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
+    if (has_custom_bounds) {
+        center = custom_bounds_center;
+        extents = custom_bounds_extents;
+        return;
+    }
+    if (points.empty()) {
+        center = extents = {0, 0, 0};
+        return;
+    }
+    std::vector<Vector3> pts;
+    pts.reserve(points.size());
+    for (const Point& p : points) pts.push_back(p.position);
+    local_bounds_of(this, pts, true, max_half_width(), center, extents);
+}
+
+void update_trails() {
+    for (Object* o : objects_of_class_raw(ClassID::TrailRenderer)) {
+        auto* tr = static_cast<TrailRenderer*>(o);
+        if (!tr || tr->is_destroyed() || !tr->enabled || !tr->game_object || tr->game_object->is_destroyed()) continue;
+        if (tr->game_object->persistent_asset || !player::active_in_hierarchy(tr->game_object)) continue;
+        tr->update();
+    }
+}
+
+bool build_trail_geometry(TrailRenderer* r, const Vector3& cam_forward, LineGeometry& out) {
+    out.positions.clear();
+    out.uv.clear();
+    out.colors.clear();
+    out.indices.clear();
+    if (!r || !r->game_object || !r->update()) return false;
+    Transform* tr = r->game_object->transform();
+    if (!tr || r->points.empty() || r->time <= 0) return false;
+    const float now = float(player::state.time);
+    // From the head (the transform, now) through the points, newest first.
+    static std::vector<Vector3> pts;
+    static std::vector<float> dist, t;
+    pts.clear();
+    t.clear();
+    const Vector3 head = tr->position();
+    pts.push_back(head);
+    t.push_back(0);
+    for (size_t i = r->points.size(); i-- > 0;) {
+        const TrailRenderer::Point& p = r->points[i];
+        if (length(sub(p.position, pts.back())) < 1e-6f) continue;
+        pts.push_back(p.position);
+        t.push_back(std::clamp((now - p.time) / r->time, 0.0f, 1.0f));
+    }
+    const size_t n = pts.size();
+    if (n < 2) return false;
+    dist.assign(n, 0);
+    for (size_t i = 1; i < n; i++) dist[i] = dist[i - 1] + length(sub(pts[i], pts[i - 1]));
+    return build_strip(pts, t, dist, false, *r, plane_normal(*r, transform_local_to_world(tr), cam_forward), out);
 }
 
 }  // namespace radical::render

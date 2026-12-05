@@ -36,6 +36,7 @@
 #include "player/stats.h"
 #include "player/test_calls.h"
 #include "player/timing.h"
+#include "render/line.h"
 #include "render/renderer.h"
 #include "render/ui.h"
 #include "scripting/gc.h"
@@ -3740,6 +3741,7 @@ int run(const Options& options) {
                               assets::settings().maximum_particle_delta_time);
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourLateUpdate);
             send_all(&Messages::late_update, "LateUpdate", where);
+            render::update_trails();
         }
         flush_pending_destroys();
         {
