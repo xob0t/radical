@@ -1401,7 +1401,13 @@ Matrix4 camera_projection(const Camera* c) {
         return Matrix4::ortho(-s * aspect, s * aspect, -s, s, c->near_clip, c->far_clip);
     }
     float fov = c->field_of_view > 0.0f ? c->field_of_view : 60.0f;
-    return Matrix4::perspective(fov, aspect, c->near_clip, c->far_clip);
+    Matrix4 p = Matrix4::perspective(fov, aspect, c->near_clip, c->far_clip);
+    // A physical camera's lens shift, in sensor sizes: the view moves by twice it in clip space (Unity's).
+    if (c->use_physical_properties && (c->lens_shift.x != 0 || c->lens_shift.y != 0)) {
+        p.at(0, 2) += 2 * c->lens_shift.x;
+        p.at(1, 2) += 2 * c->lens_shift.y;
+    }
+    return p;
 }
 
 // A screen point (pixels, origin bottom-left; z the distance from the camera) to world space.

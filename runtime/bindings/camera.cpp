@@ -84,6 +84,17 @@ RADICAL_ICALL("UnityEngine.Camera::get_farClipPlane_Injected(System.IntPtr)", fl
     return c ? c->far_clip : 0;
 }
 
+// The clip planes, which Cinemachine sets from its lens every frame.
+RADICAL_ICALL("UnityEngine.Camera::set_nearClipPlane_Injected(System.IntPtr,System.Single)", void, camera_set_near,
+              (intptr_t self, float v)) {
+    if (Camera* c = object_cast<Camera>(self)) c->near_clip = v;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_farClipPlane_Injected(System.IntPtr,System.Single)", void, camera_set_far,
+              (intptr_t self, float v)) {
+    if (Camera* c = object_cast<Camera>(self)) c->far_clip = v;
+}
+
 RADICAL_ICALL("UnityEngine.Camera::get_clearFlags_Injected(System.IntPtr)", int32_t, camera_get_clear_flags,
               (intptr_t self)) {
     Camera* c = object_cast<Camera>(self);
@@ -150,13 +161,27 @@ RADICAL_ICALL("UnityEngine.Camera::ResetAspect_Injected(System.IntPtr)", void, c
     if (Camera* c = object_cast<Camera>(self)) c->aspect = 0;
 }
 
+// Physical camera properties: kept; the lens shift moves a physical perspective camera's projection
+// (render::camera_projection). Sensor size and gate fit stay Unity's defaults.
 RADICAL_ICALL("UnityEngine.Camera::get_usePhysicalProperties_Injected(System.IntPtr)", bool, camera_get_physical, (intptr_t self)) {
-    return false;
+    Camera* c = object_cast<Camera>(self);
+    return c && c->use_physical_properties;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_usePhysicalProperties_Injected(System.IntPtr,System.Boolean)", void, camera_set_physical,
+              (intptr_t self, bool v)) {
+    if (Camera* c = object_cast<Camera>(self)) c->use_physical_properties = v;
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_lensShift_Injected(System.IntPtr,UnityEngine.Vector2&)", void, camera_get_lens_shift,
               (intptr_t self, Vector2* ret)) {
-    if (ret) *ret = {0, 0};
+    Camera* c = object_cast<Camera>(self);
+    if (ret) *ret = c ? c->lens_shift : Vector2{0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_lensShift_Injected(System.IntPtr,UnityEngine.Vector2&)", void, camera_set_lens_shift,
+              (intptr_t self, const Vector2* v)) {
+    if (Camera* c = object_cast<Camera>(self); c && v) c->lens_shift = *v;
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_sensorSize_Injected(System.IntPtr,UnityEngine.Vector2&)", void, camera_get_sensor_size,

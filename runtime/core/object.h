@@ -237,6 +237,8 @@ public:
     Rect rect{0, 0, 1, 1};
     Object* target_texture = nullptr;
     float aspect = 0;  // Camera.aspect a script set; 0 = implicit (the pixel rect's), as after ResetAspect
+    bool use_physical_properties = false;
+    Vector2 lens_shift{0, 0};  // a physical perspective camera's, in sensor sizes
 };
 
 class MonoBehaviour final : public Behaviour {
