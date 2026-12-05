@@ -156,18 +156,22 @@ public:
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
 
-// SpriteMask stencil rules (render_camera_scene_components): masks with the same sorting range share a stencil bit
-// (the top four bits; more ranges share the last); a renderer with a mask interaction tests the bits of the ranges
-// that hold its sorting key (back < key <= front).
+// SpriteMask stencil rules (render_camera_scene_components): the stencil's top four bits are SpriteMask's
+// (kSpriteMaskBits; uGUI's Mask keeps the low four). Masks with the same sorting range in the same SortingGroup
+// share a bit; a range past the fourth gets none (its masks aren't drawn), so no renderer ever tests a mask
+// outside its range. A renderer with a mask interaction tests the bits of the ranges of its own SortingGroup (0:
+// none) that hold its sorting key (back < key <= front).
+constexpr uint8_t kSpriteMaskBits = 0xf0;
 struct SpriteMaskRange {
     int64_t back = INT64_MIN, front = INT64_MAX;  // sorting keys: (layer order << 32) + order; no custom range: all
+    int32_t group = 0;                            // the nearest SortingGroup's instance id, 0 for none
     uint8_t bit = 0;
 };
-// The bit of the range (back, front], adding it to `ranges` if it is new.
-uint8_t sprite_mask_range_bit(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front);
-// The stencil test for `interaction` (1 VisibleInsideMask, 2 VisibleOutsideMask) at `key`: false when the renderer
-// can't show (inside, and no range holds it); `out` left disabled when it shows without a test.
-bool sprite_mask_stencil(int32_t interaction, int64_t key, const std::vector<SpriteMaskRange>& ranges,
+// The bit of the range (back, front] in `group`, adding it to `ranges` if it is new; 0 when the four bits are taken.
+uint8_t sprite_mask_range_bit(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front, int32_t group);
+// The stencil test for `interaction` (1 VisibleInsideMask, 2 VisibleOutsideMask) at `key` in `group`: false when the
+// renderer can't show (inside, and no range holds it); `out` left disabled when it shows without a test.
+bool sprite_mask_stencil(int32_t interaction, int64_t key, int32_t group, const std::vector<SpriteMaskRange>& ranges,
                          gfx::StencilState* out);
 
 // Copies the fields every Renderer has (AddComponent and Instantiate copies).
