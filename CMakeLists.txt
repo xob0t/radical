@@ -324,6 +324,12 @@ if(WIN32)
   target_compile_options(radical_rt_format_test PRIVATE -Wall -Wextra)
   target_link_options(radical_rt_format_test PRIVATE -static)
   add_test(NAME rt_format COMMAND radical_rt_format_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Camera.allowHDR and the half-float target an HDR camera with image effects draws into (hidden window).
+  add_executable(radical_camera_hdr_test tests/render/camera_hdr_test.cpp)
+  target_link_libraries(radical_camera_hdr_test PRIVATE radical_runtime)
+  target_compile_options(radical_camera_hdr_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_camera_hdr_test PRIVATE -static)
+  add_test(NAME camera_hdr COMMAND radical_camera_hdr_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # GrabPass's device side: the back buffer and a render target copied mid-frame (hidden window).
   add_executable(radical_grab_test tests/render/grab_test.cpp)
   target_link_libraries(radical_grab_test PRIVATE radical_runtime)

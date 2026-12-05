@@ -39,6 +39,9 @@ void render_camera_scene(Camera* cam);
 
 Camera* current_camera();
 int frame_number();
+// The colour format (GraphicsFormat) a camera with image effects draws its scene into: R16G16B16A16_SFloat for an
+// HDR camera (Camera.allowHDR) where the device has HDR targets, else R8G8B8A8_UNorm.
+int32_t camera_effect_format(const Camera* cam);
 
 // What scripts asked the renderer to draw, for the stats log.
 struct RenderCounters {

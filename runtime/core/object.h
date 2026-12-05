@@ -237,6 +237,9 @@ public:
     Rect rect{0, 0, 1, 1};
     Object* target_texture = nullptr;
     float aspect = 0;  // Camera.aspect a script set; 0 = implicit (the pixel rect's), as after ResetAspect
+    // Camera.allowHDR: with image effects, the camera draws into a half-float target where the device has them
+    // (render::camera_effect_format).
+    bool allow_hdr = true;
 };
 
 class MonoBehaviour final : public Behaviour {
