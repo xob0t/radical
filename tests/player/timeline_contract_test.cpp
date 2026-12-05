@@ -9,19 +9,21 @@
 // - a scene unloading under a playing director: the graph goes, a target in another scene gets its post-playback,
 //   an Animator in another scene is released (a target in the unloading scene is skipped: it is going);
 // - wrap modes at the end: Hold keeps the last frame (activation on, the pose at the clip's end), None evaluates the
-//   end once then stops (post-playback, binding released), Loop starts over (activation and pose from the start);
+//   end once, shows its pose and stops (post-playback, binding released), Loop starts over (activation and pose from
+//   the start);
 // - AnimationTrack root curves (main): a clip's root position curve sets the bound Transform's position as recorded,
-//   also on an Animator with applyRootMotion (no root motion under a director).
-// Where a released Animator's Transform ends up is not asserted: Radical writes the values from before the director
-// back, but an Animator without a controller may keep its last pose in Unity. TODO: assert it once a Unity-recorded
-// reference exists (a Unity 6000.x player's Transform of a controller-less Animator bound to an AnimationTrack, the
-// frame after PlayableDirector.Stop, RebuildGraph, None's end and the director's scene unloading).
+//   also on an Animator with applyRootMotion (no root motion under a director);
+// - where a released Animator's Transform ends up: AnimationTracks don't revert, so an Animator without a controller
+//   keeps the last pose after Stop, RebuildGraph, None's end and the director's scene unloading; one with a controller
+//   keeps it until its controller next runs, which writes back what only the tracks animated (Unity's Timeline team on
+//   the forums: "Timeline interrupts the state machine, but returns to it when the timeline completes").
 //   Track and clip offsets (position/rotation), removeStartOffset and override-track offsets come with radical#151:
 //   see the TODO(#151) block at the end of main().
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "animation/animation.h"
@@ -103,8 +105,37 @@ Animator* actor(const char* name, int32_t scene = 0, bool root_motion = false) {
 
 float x_of(Animator* a) { return a->game_object->transform()->local_position.x; }
 
-// The director let go of the Animator (no pose of its own any more); see the TODO at the top for its Transform.
+// The director let go of the Animator (no pose of its own any more).
 bool released(Animator* a) { return !a->timeline; }
+
+// A controller with one state whose clip drives nothing, so whatever it writes after a release is its defaults.
+RuntimeAnimatorController* idle_controller() {
+    auto d = std::make_shared<anim::ClipData>();
+    d->start = 0;
+    d->stop = 1.0f;
+    auto* idle = new AnimationClip();
+    idle->name = "Idle";
+    idle->length = 1.0f;
+    idle->data = std::move(d);
+    anim::State s;
+    s.name_hash = anim::crc32(std::string("Idle"));
+    s.full_path_hash = anim::crc32(std::string("Base Layer.Idle"));
+    s.blend_tree_index = {0};
+    anim::BlendTree t;
+    anim::BlendNode leaf;
+    leaf.clip_index = 0;
+    t.nodes.push_back(leaf);
+    s.blend_trees.push_back(t);
+    anim::StateMachine sm;
+    sm.states = {s};
+    auto* c = new RuntimeAnimatorController(ClassID::AnimatorController);
+    c->clips = {idle};
+    auto cd = std::make_shared<anim::ControllerData>();
+    cd->state_machines = {sm};
+    cd->layers = {anim::Layer{}};
+    c->data = std::move(cd);
+    return c;
+}
 
 // A director whose clips end at `duration` (a BasedOnClips TimelineAsset, so it ends one tick before them, as Unity's
 // does: timeline_asset_duration): an ActivationTrack clip over [on_from, on_to) on `target` with its post-playback
@@ -165,6 +196,7 @@ int main() {
         expect(pd->play_state == 0 && near(pd->time, 0.0), "Stop: stopped at time 0");
         expect(!prop->active, "Stop while the clip is on: Revert puts the target back as it was before Play (inactive)");
         expect(released(a), "Stop: the graph releases its Animator binding");
+        expect(near(x_of(a), 0.75), "Stop: an Animator without a controller keeps the last pose (no revert)");
         player::director_play(pd);
         animate();
         expect(pd->play_state == 1 && near(pd->time, 0.5) && prop->active && near(x_of(a), 0.5),
@@ -187,6 +219,7 @@ int main() {
         animate();
         expect(before && !prop->active && released(a),
                "RebuildGraph: the old graph's post-playback runs (Inactive) and its Animator binding is released");
+        expect(near(x_of(a), 0.75), "RebuildGraph: the released Animator keeps the last pose");
         expect(pd->play_state == 1 && near(pd->time, 0.75), "RebuildGraph: time and playback stay");
         // The rebuilt graph re-reads the asset; here the same tracks stand for it.
         pd->tracks_parsed = true;
@@ -222,6 +255,7 @@ int main() {
         expect(playing && !find_object(pd_id) && !player::director_of_graph(g), "the director and its graph are gone");
         expect(!outside->active, "a target in another scene gets its post-playback (Inactive)");
         expect(released(a), "an Animator in another scene is released");
+        expect(near(x_of(a), 0.5), "the released Animator in another scene keeps the last pose");
         player::unload_scene_runtime(keep);
     }
 
@@ -248,6 +282,7 @@ int main() {
             animate();
             expect(mid && pd->play_state == 0 && !last->active && released(a),
                    "None: past the end it stops: post-playback (Inactive), the Animator binding released");
+            expect(near(x_of(a), 2.0), "None: the end's pose is shown before the stop and stays (whatever the step)");
         } else {
             player::director_advance(pd, 0.5);  // 2.25 -> 0.25
             animate();
@@ -284,6 +319,27 @@ int main() {
         // - removeStartOffset plays the path relative to its first frame, under a 90-degree track rotation;
         // - an override track takes its parent's offset mode and transform and keeps its own clip offsets;
         // - a position-only clip turns the rest rotation; a rotation-only clip still gets the translation.
+    }
+
+    // 6. An Animator with a controller: the last pose until the controller next runs, then its defaults.
+    {
+        GameObject* owner = make_go("cutscene");
+        Animator* a = actor("controlled");
+        a->controller = idle_controller();
+        a->runtime.reset();
+        a->ensure_initialized();
+        PlayableDirector* pd = director(2.0, owner, nullptr, 0, 0, 0, a, walk);
+        player::director_play(pd);
+        player::director_advance(pd, 1.0);
+        animate();
+        const bool posed = near(x_of(a), 1.0);
+        player::director_stop(pd);
+        expect(posed && released(a) && near(x_of(a), 1.0),
+               "controller: right after Stop the last pose stays (a stopped handler or OnDisable reads it)");
+        animate();
+        expect(near(x_of(a), 5.0), "controller: its next update writes back what only the track animated");
+        animate();
+        expect(near(x_of(a), 5.0), "controller: and keeps it");
     }
 
     flush_graveyard();

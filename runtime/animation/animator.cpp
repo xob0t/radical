@@ -2289,8 +2289,8 @@ bool director_alive(int32_t id) {
     return o && !o->destroying && o->class_id == ClassID::PlayableDirector;
 }
 
-// The Animators directors hold, once the controllers have run: a destroyed director's go back to their values from
-// before; the others get the pose set for this frame, in creation order.
+// The Animators directors hold, once the controllers have run: a destroyed director's Animators are let go
+// (release_timeline); the others get the pose set for this frame, in creation order.
 void apply_timelines() {
     std::vector<int32_t>& reg = timeline_animators();
     if (reg.empty()) return;
@@ -2345,6 +2345,19 @@ std::shared_ptr<const std::vector<Animator*>> animators_by_creation() {
     return list;
 }
 
+// The controller's first run after a director let go of its Animator (release_timeline): what only the tracks
+// animated goes back to its value from before they bound, then the controller writes its own output.
+void write_released_defaults(Animator* a) {
+    const std::shared_ptr<TimelineRuntime> hold = std::move(a->released_timeline);
+    if (!hold || !hold->rt.bound) return;
+    const int32_t id = a->instance_id;
+    for (const Slot& s : hold->rt.slots) {
+        if (s.kind == Kind::Root) continue;
+        if (Object* o = slot_target(s)) write_slot(s, o, s.def, s.def_obj);
+        if (find_object(id) != a) return;
+    }
+}
+
 void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     static profile::Counter* const counter = profile::counter("anim: animators");
     profile::Scope timed(counter);
@@ -2362,6 +2375,10 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
         rt->was_active = true;
         // A director holds it: Timeline's output replaces the controller, which keeps its state meanwhile.
         if (a->timeline) continue;
+        if (a->released_timeline) {
+            write_released_defaults(a);
+            if (a->destroyed || a->destroying || !a->runtime) continue;
+        }
         const bool unscaled = a->update_mode == 2;
         evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled);
     }
@@ -2535,9 +2552,11 @@ void write_defaults(Animator* a) {
 void set_timeline_pose(Animator* a, int32_t director_id, std::vector<std::vector<TimelineSample>> layers) {
     if (!a || a->destroying) return;
     if (!a->timeline || a->timeline->director_id != director_id) {
-        // Another director's tracks had it: what they animated goes back to its defaults first.
+        // Another director's tracks had it: they let go first.
         if (a->timeline) release_timeline(a, a->timeline->director_id);
         if (find_object(a->instance_id) != a || a->destroying) return;
+        // A new graph takes the Animator before its controller ran: nothing goes back in between.
+        a->released_timeline.reset();
         a->timeline = std::make_shared<TimelineRuntime>();
         a->timeline->director_id = director_id;
         std::vector<int32_t>& reg = timeline_animators();
@@ -2547,6 +2566,8 @@ void set_timeline_pose(Animator* a, int32_t director_id, std::vector<std::vector
     a->timeline->pending = true;
 }
 
+int32_t timeline_director(const Animator* a) { return a && a->timeline ? a->timeline->director_id : 0; }
+
 void apply_timeline_now(Animator* a) {
     if (!a || a->destroying || !a->timeline || !a->timeline->pending) return;
     if (!animator_runs(a)) return;  // applied when it runs again, as in the update
@@ -2555,19 +2576,17 @@ void apply_timeline_now(Animator* a) {
 
 void release_timeline(Animator* a, int32_t director_id) {
     if (!a || !a->timeline || a->timeline->director_id != director_id) return;
-    const std::shared_ptr<TimelineRuntime> hold = std::move(a->timeline);
+    // Unity's AnimationTracks don't revert. Without a controller nothing writes what they animated once the output is
+    // gone, so it keeps the last pose. With one, the state machine takes over again and always writes its whole
+    // binding, so what only the tracks animated goes back to its default at the controller's next update (Unity's
+    // Timeline team: "Timeline interrupts the state machine, but returns to it when the timeline completes"; "the
+    // animator controller always writes something, even if write defaults is off"). Until then the last pose stays,
+    // so a stopped handler or an OnDisable in the same frame reads it.
+    std::shared_ptr<TimelineRuntime> hold = std::move(a->timeline);
     a->timeline.reset();
     std::vector<int32_t>& reg = timeline_animators();
     reg.erase(std::remove(reg.begin(), reg.end(), a->instance_id), reg.end());
-    const AnimatorRuntime& rt = hold->rt;
-    if (!rt.bound || a->destroying) return;
-    const int32_t id = a->instance_id;
-    for (size_t i = 0; i < rt.slots.size(); i++) {
-        const Slot& s = rt.slots[i];
-        if (s.kind == Kind::Root) continue;
-        if (Object* o = slot_target(s)) write_slot(s, o, s.def, s.def_obj);
-        if (find_object(id) != a) return;
-    }
+    if (a->controller && hold && hold->rt.bound && !a->destroying) a->released_timeline = std::move(hold);
 }
 
 void rebind(Animator* a) {
