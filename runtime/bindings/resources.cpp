@@ -41,6 +41,41 @@ Il2CppClass* class_of_object(Object* o) {
     return k;
 }
 
+// The class ids that can have objects whose managed class is k or derives from it. An object's managed class is
+// its class id's engine class or derives from it, so a class id whose engine class neither derives from k nor is a
+// base of it has none; scripts (MonoBehaviour: behaviours and ScriptableObjects) and placeholders (their own
+// serialized class) can be anything. Saves looking at every live object.
+std::vector<ClassID> class_ids_for_type(Il2CppClass* k) {
+    std::vector<ClassID> ids;
+    if (!k) return ids;
+    for (ClassID id : live_class_ids()) {
+        if (id != ClassID::MonoBehaviour && id != ClassID::Placeholder) {
+            Il2CppClass* e = assets::engine_class(int32_t(id));
+            if (!managed::is_subclass(e, k) && !managed::is_subclass(k, e)) continue;
+        }
+        ids.push_back(id);
+    }
+    return ids;
+}
+
+// The objects in snap (objects_of_classes(class_ids_for_type(k))) whose managed class is k or derives from it, in
+// all_objects()' order (by slot).
+std::vector<Object*> objects_of_type(const ObjectSnapshot& snap, Il2CppClass* k) {
+    std::vector<Object*> out;
+    Il2CppClass* last = nullptr;
+    bool last_matches = false;
+    for (Object* o : snap) {
+        Il2CppClass* c = class_of_object(o);
+        if (c != last) {
+            last = c;
+            last_matches = managed::is_subclass(c, k);
+        }
+        if (last_matches) out.push_back(o);
+    }
+    std::sort(out.begin(), out.end(), [](const Object* a, const Object* b) { return a->slot < b->slot; });
+    return out;
+}
+
 std::string normalize_resource_path(std::string p) {
     for (char& c : p)
         if (c == '\\') c = '/';
@@ -145,11 +180,8 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll_Injected(UnityEngine.Bi
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::FindObjectsOfTypeAll(System.Type)", Il2CppArray*,
               resources_find_objects_of_type_all, (Il2CppReflectionType* type)) {
     Il2CppClass* k = class_of(type);
-    const ObjectSnapshot snap = all_objects();
-    std::vector<Object*> out;
-    for (Object* o : snap)
-        if (managed::is_subclass(class_of_object(o), k)) out.push_back(o);
-    return object_array(out, k);
+    const ObjectSnapshot snap = objects_of_classes(class_ids_for_type(k));
+    return object_array(objects_of_type(snap, k), k);
 }
 
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected(System.IntPtr)", void, resources_unload_asset,
@@ -213,13 +245,11 @@ RADICAL_ICALL("UnityEngine.Object::FindObjectsByType(System.Type,UnityEngine.Fin
               (Il2CppReflectionType* type, int32_t find_inactive, int32_t sort_mode)) {
     // FindObjectsInactive: 0 Exclude, 1 Include. FindObjectsSortMode: 0 None, 1 InstanceID.
     Il2CppClass* k = class_of(type);
-    const ObjectSnapshot snap = all_objects();
-    std::vector<Object*> out;
-    for (Object* o : snap) {
-        if (!managed::is_subclass(class_of_object(o), k) || !is_scene_object(o)) continue;
-        if (find_inactive == 0 && !active_for_find(o)) continue;
-        out.push_back(o);
-    }
+    const ObjectSnapshot snap = objects_of_classes(class_ids_for_type(k));
+    std::vector<Object*> out = objects_of_type(snap, k);
+    out.erase(std::remove_if(out.begin(), out.end(),
+                             [&](Object* o) { return !is_scene_object(o) || (find_inactive == 0 && !active_for_find(o)); }),
+              out.end());
     if (sort_mode == 1)
         std::stable_sort(out.begin(), out.end(), [](Object* a, Object* b) { return a->instance_id < b->instance_id; });
     return object_array(out, k);

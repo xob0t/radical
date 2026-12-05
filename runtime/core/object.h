@@ -481,6 +481,7 @@ public:
 private:
     friend ObjectSnapshot all_objects();
     friend ObjectSnapshot objects_of_class_raw(ClassID id);
+    friend ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
     ObjectSnapshot(std::vector<Object*>&& objects, bool active) noexcept;
     std::vector<Object*> objects_;
     std::thread::id owner_{};
@@ -492,6 +493,10 @@ ObjectSnapshot all_objects();
 size_t live_object_count();
 // Scoped snapshot of live objects whose class_id is id (protects object lifetime while held).
 ObjectSnapshot objects_of_class_raw(ClassID id);
+// The class ids that have live objects.
+std::vector<ClassID> live_class_ids();
+// Scoped snapshot of the live objects of these class ids, class by class (protects object lifetime while held).
+ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
 // A number that changes whenever an object of class id is registered or unregistered (made, destroyed or
 // retired), so a cache built from objects_of_class_raw(id) can tell it is stale without taking a snapshot.
 uint64_t class_generation(ClassID id);

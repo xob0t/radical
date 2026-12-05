@@ -842,6 +842,32 @@ ObjectSnapshot objects_of_class_raw(ClassID id) {
     return ObjectSnapshot(std::move(out), true);
 }
 
+std::vector<ClassID> live_class_ids() {
+    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    std::vector<ClassID> ids;
+    for (auto& [id, objects] : g_classes)
+        if (!objects.empty()) ids.push_back(ClassID(id));
+    return ids;
+}
+
+ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids) {
+    std::vector<Object*> out;
+    {
+        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        size_t n = 0;
+        for (ClassID id : ids)
+            if (auto it = g_classes.find(int32_t(id)); it != g_classes.end()) n += it->second.size();
+        out.reserve(n);
+        for (ClassID id : ids)
+            if (auto it = g_classes.find(int32_t(id)); it != g_classes.end())
+                out.insert(out.end(), it->second.begin(), it->second.end());
+        // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
+        g_active_snapshots++;
+        t_snapshot_depth++;
+    }
+    return ObjectSnapshot(std::move(out), true);
+}
+
 HeapBytes object_table_bytes() {
     std::lock_guard<std::mutex> lock(g_objects_mutex);
     HeapBytes h;
