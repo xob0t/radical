@@ -728,6 +728,18 @@ int main() {
         bake_mesh(r, nullptr, 0, mesh);
         v = positions();
         expect(v.size() == 4 && near(v[0].x, -1) && near(v[2].x, 1), "BakeMesh with Default: the transform's local space");
+        // Hierarchy scaling on a transform scaled (3, 1.5): the quad stretches on each axis without 3D start size.
+        ps->edit().main.scaling_mode = 0;
+        reconcile(ps);
+        ps->game_object->transform()->local_scale = {3, 1.5f, 1};
+        const float max_size = r->max_particle_size;
+        r->max_particle_size = 0;  // no viewport cap
+        bake_mesh(r, nullptr, 3, mesh);
+        v = positions();
+        expect(v.size() == 4 && near(v[2].x - v[0].x, 6) && near(v[2].y - v[0].y, 3),
+               "a billboard on a non-uniformly scaled emitter: the transform's x and y scale its width and height");
+        ps->game_object->transform()->local_scale = {1, 1, 1};
+        r->max_particle_size = max_size;
         r->render_mode = 5;
         bake_mesh(r, nullptr, 3, mesh);
         expect(mesh->vertex_count() == 0, "BakeMesh with render mode None: an empty mesh");
