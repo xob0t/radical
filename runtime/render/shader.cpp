@@ -564,6 +564,7 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
             ShaderPass pass;
             pass.type = int(p["m_Type"].i());
             pass.use_name = p["m_UseName"].s();
+            if (pass.type == 2) pass.grab_name = p["m_TextureName"].s();
             V st = p["m_State"];
             pass.name = st["m_Name"].s();
             pass.tags = read_tags(st["m_Tags"]);

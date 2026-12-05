@@ -313,6 +313,8 @@ public:
         return !is_block(d.format) || d.render_target || (d.width % 4 == 0 && d.height % 4 == 0);
     }
     void copy_texture(Texture* src, Texture* dst) override;
+    bool copy_backbuffer(Texture* dst) override;
+    bool grabs() const override { return true; }
 
     bool closed = false;
     HWND hwnd = nullptr;
@@ -1140,6 +1142,17 @@ void D3D11Device::copy_texture(Texture* src, Texture* dst) {
     auto* d = static_cast<D3DTexture*>(dst);
     if (!s || !d || !s->tex || !d->tex) return;
     ctx_->CopySubresourceRegion(d->tex, 0, 0, 0, 0, s->tex, 0, nullptr);
+}
+
+bool D3D11Device::copy_backbuffer(Texture* dst) {
+    auto* d = static_cast<D3DTexture*>(dst);
+    if (!d || !d->tex || !bb_tex_) return false;
+    D3D11_TEXTURE2D_DESC bd, dd;
+    bb_tex_->GetDesc(&bd);
+    d->tex->GetDesc(&dd);
+    if (bd.Width != dd.Width || bd.Height != dd.Height || bd.Format != dd.Format) return false;
+    ctx_->CopySubresourceRegion(d->tex, 0, 0, 0, 0, bb_tex_, 0, nullptr);
+    return true;
 }
 
 }  // namespace

@@ -39,6 +39,7 @@ RenderTexture* g_active = nullptr;
 Camera* g_current = nullptr;
 int g_frame = 0;
 bool g_target_is_texture = false;
+RenderTexture* g_target_rt = nullptr;  // the device's colour target now; null: the back buffer
 int g_target_w = 0, g_target_h = 0;
 
 struct PassSnapshot {
@@ -520,10 +521,69 @@ void submit_pass(const PreparedPass& pp, gfx::DrawCall geometry) {
     dev->draw(geometry);
 }
 
+// GrabPass: copies the target as drawn so far into a texture and sets it as the global the shader's later passes
+// sample (`pass.grab_name`, else _GrabTexture). Unnamed grabs copy for every object; a named one copies once per frame
+// and target, for the first object that uses it, as Unity does. Where the device can't copy mid-frame (sceGxm) the
+// texture stays as it was.
+void grab(const ShaderPass& pass) {
+    gfx::Device* dev = device();
+    if (!dev || !dev->grabs()) return;
+    struct Grab {
+        RenderTexture* rt = nullptr;  // the run's, never destroyed
+        int frame = -1;
+        const RenderTexture* target = nullptr;
+    };
+    static std::unordered_map<int32_t, Grab> grabs;
+    static const int32_t unnamed = property_id("_GrabTexture");
+    const bool named = !pass.grab_name.empty();
+    const int32_t id = named ? property_id(pass.grab_name) : unnamed;
+    Grab& g = grabs[id];
+    if (named && g.rt && g.frame == g_frame && g.target == g_target_rt) {
+        global_properties().set_texture(id, g.rt);
+        return;
+    }
+    gfx::Texture* src = nullptr;
+    int w = 0, h = 0;
+    int32_t format = 8;  // R8G8B8A8_UNorm, the back buffer's
+    if (g_target_rt) {
+        src = g_target_rt->color.get();
+        if (!src) return;  // a depth-only target
+        w = src->desc.width;
+        h = src->desc.height;
+        format = g_target_rt->color_format;
+    } else {
+        dev->backbuffer_size(w, h);
+    }
+    if (w <= 0 || h <= 0) return;
+    if (!g.rt) {
+        g.rt = new RenderTexture();
+        g.rt->name = named ? pass.grab_name : "_GrabTexture";
+        g.rt->managed_class = render_classes().render_texture;
+    }
+    g.rt->width = w;
+    g.rt->height = h;
+    g.rt->color_format = format;
+    g.rt->depth_format = 0;
+    g.rt->srgb = fmt::is_srgb(format);
+    if (!g.rt->create() || !g.rt->color) return;
+    if (src) dev->copy_texture(src, g.rt->color.get());
+    else if (!dev->copy_backbuffer(g.rt->color.get())) return;
+    if (g.frame < 0)
+        RLOG("render", "GrabPass: first grab into %s (%dx%d, %s)", g.rt->name.c_str(), w, h,
+             g_target_rt ? g_target_rt->name.c_str() : "the back buffer");
+    g.frame = g_frame;
+    g.target = g_target_rt;
+    global_properties().set_texture(id, g.rt);
+}
+
 // Draws geometry with one pass. `geometry` has the vertex/index part of the call filled.
 void draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
                const DrawEnv& env, gfx::DrawCall geometry) {
     static PreparedPass pp;
+    if (pass.type == 2) {
+        grab(pass);
+        return;
+    }
     if (!device() || !prepare_pass(sd, pass, props, keywords, env, pp)) return;
     submit_pass(pp, geometry);
 }
@@ -907,9 +967,11 @@ void bind_device_target(RenderTexture* rt) {
         if (!rt->created()) rt->create();
         dev->set_render_target(rt->color.get(), rt->depth.get());
         g_target_is_texture = true;
+        g_target_rt = rt;
     } else {
         dev->set_render_target(nullptr, nullptr);
         g_target_is_texture = false;
+        g_target_rt = nullptr;
     }
     dev->target_size(g_target_w, g_target_h);
 }
