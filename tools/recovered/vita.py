@@ -108,9 +108,10 @@ TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 # (RADICAL_DN2CPP_OPT). Every build passes its values, defaults too.
 DEFAULT_HEAP_MB = 192
 DEFAULT_OPT = "-O2"
-# The GC: dn2cpp emits no write barriers, so Boehm runs without its incremental mode and each collection stops the
-# world for its whole mark. 0 is the one time slice a build takes; it is recorded so a VPK's record says so.
-DEFAULT_GC_TIME_SLICE_MS = 0
+# The GC: Boehm's incremental mode over dn2cpp's write barriers, with this time slice in ms, or 0 for collections that
+# stop the world for the whole mark (RADICAL_GC_INCREMENTAL, RADICAL_GC_TIME_SLICE_MS). 3 is Unity's default; a game
+# pack's vita.gc_time_slice_ms says what the game shipped with (docs/game-pack.md).
+DEFAULT_GC_TIME_SLICE_MS = 3
 OPT = re.compile(r"-[A-Za-z0-9_=.,+-]+( -[A-Za-z0-9_=.,+-]+)*")
 CMAKE_DEF = re.compile(r"-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?=[A-Za-z0-9_=.,:/+-]*")
 LOCK_WAIT = 3600
@@ -425,16 +426,23 @@ def settings(heap_mb=None, opt=None, gc_time_slice_ms=None, test_controls=False)
     if not OPT.fullmatch(opt):
         raise Failed(f"--opt {opt!r}: compiler options, each - and letters, digits or _=.,+-")
     gc = DEFAULT_GC_TIME_SLICE_MS if gc_time_slice_ms is None else gc_time_slice_ms
-    if isinstance(gc, bool) or not isinstance(gc, int) or gc != 0:
-        raise Failed(f"--gc-time-slice-ms {gc!r}: dn2cpp emits no GC write barriers, so the GC stops the world for "
-                     "each mark: 0 is the only time slice")
+    if isinstance(gc, bool) or not isinstance(gc, int) or not 0 <= gc <= 100:
+        raise Failed(f"--gc-time-slice-ms {gc!r}: a whole number of ms from 0 (no incremental GC) to 100")
     if not isinstance(test_controls, bool):
         raise Failed(f"test_controls {test_controls!r}: True or False")
     return {"heap_mb": heap, "opt": opt, "gc_time_slice_ms": gc, "test_controls": test_controls}
 
 
+def gc_defs(eff):
+    """The GC's CMake settings, both always given."""
+    ms = eff["gc_time_slice_ms"]
+    return [f"-DRADICAL_GC_INCREMENTAL={'ON' if ms else 'OFF'}", f"-DRADICAL_GC_TIME_SLICE_MS={ms or 3}"]
+
+
 def gc_text(eff):
-    return "GC stops the world" + (", TEST CONTROLS ON" if eff.get("test_controls") else "")
+    ms = eff["gc_time_slice_ms"]
+    return (f"incremental GC, {ms} ms slices" if ms else "GC stops the world") + (
+        ", TEST CONTROLS ON" if eff.get("test_controls") else "")
 
 
 def title_id(package):
@@ -1063,7 +1071,7 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
         if not CMAKE_DEF.fullmatch(d):
             raise Failed(f"CMake option {d!r}: -DNAME=value only")
         if re.match(r"-DRADICAL_GC_(INCREMENTAL|TIME_SLICE_MS)[:=]", d):
-            raise Failed(f"CMake option {d!r}: dn2cpp's GC stops the world; there is no GC mode to set")
+            raise Failed(f"CMake option {d!r}: the GC mode is --gc-time-slice-ms (the pack's vita.gc_time_slice_ms)")
         if re.match(r"-DRADICAL_VITA_TEST_CONTROLS[:=]", d):
             raise Failed(f"CMake option {d!r}: test controls are the build's test_controls setting (--test-controls)")
     # Fast-fail local validation before waiting for the remote lock; re-read inside the lock so edits or a replaced
@@ -1131,7 +1139,7 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
                     "-DRADICAL_AOT_BACKEND=dn2cpp", f"-DDN2CPP_ROOT=/w/{Path(dn_remote).name}",
                     f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}", f"-DRADICAL_DN2CPP_OPT={eff['opt']}",
                     # Always given, so a build folder's cache can't carry one build's setting into the next.
-                    f"-DRADICAL_VITA_TEST_CONTROLS={'ON' if eff['test_controls'] else 'OFF'}"] + list(extra)
+                    f"-DRADICAL_VITA_TEST_CONTROLS={'ON' if eff['test_controls'] else 'OFF'}"] + gc_defs(eff) + list(extra)
             cmake = " ".join(shlex.quote(d) for d in defs)
             stage_q = shlex.quote(f"/w/game/{slot}/{stage_rel}")
             bid_q = shlex.quote(build_id)
@@ -1366,7 +1374,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=12)
     ap.add_argument("--heap-mb", type=int)
     ap.add_argument("--opt")
-    ap.add_argument("--gc-time-slice-ms", type=int, help="0 only: dn2cpp's GC stops the world for each mark")
+    ap.add_argument("--gc-time-slice-ms", type=int, help="incremental GC time slice; 0: the GC stops the world (default 3)")
     ap.add_argument("--test-controls", action="store_true",
                     help="a test build: the host honours run.txt's TEST-ONLY controls (never for a player's VPK)")
     ap.add_argument("cmake", nargs="*", help="more -DNAME=value options for CMake")

@@ -1550,11 +1550,15 @@ def dn2cpp_build_pc(p, a, after):
     rt_build = inside_work(p.root / "dn2cpp-rt-x64")
     stamp_path = rt_build / ".radical-rt-stamp.json"
     cc_exe, cxx_exe, cxx_id = _pc_cxx_compiler()
+    # bdwgc is built from Radical's translation unit around it (the patch's DN2CPP_GC_SOURCE): upstream's single-file
+    # build with dn2cpp's configuration, plus the missed-barrier check (RADICAL_GC_VERIFY_BARRIERS).
+    gc_source = REPO / "runtime" / "dn2cpp" / "dn2cpp_gc_pc.c"
     want_stamp = {
         "dn2cpp_root": str(p.dn2cpp.resolve()),
         "dn2cpp_digest": dn_dig,
         "cc": cc_exe,
         "cxx": cxx_id,
+        "gc_source": str(gc_source),
     }
     clean_env = {k: v for k, v in os.environ.items()
                  if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "cc", "cxx")}
@@ -1579,6 +1583,7 @@ def dn2cpp_build_pc(p, a, after):
             f"-DCMAKE_C_COMPILER={cc_exe}",
             f"-DCMAKE_CXX_COMPILER={cxx_exe}",
             "-DDN2CPP_GC_BACKEND=upstream",
+            f"-DDN2CPP_GC_SOURCE={gc_source.as_posix()}",
             "-DDN2CPP_USE_CURL=OFF",
             "-DDN2CPP_USE_ZLIB=OFF",
             "-DDN2CPP_USE_BROTLI=OFF",
@@ -2101,12 +2106,9 @@ def stage_vpk(p, a):
                  "(docs/game-pack.md)")
     check_chain(p, a, "vpk")
     import vita
-    # The GC mode: dn2cpp emits no write barriers, so its GC stops the world for each mark (vita.settings takes 0 only).
-    # The pack's vita.gc_time_slice_ms (what the game shipped with) doesn't apply to it.
-    if a.vita_gc_time_slice_ms not in (None, 0):
-        sys.exit(f"vpk: --vita-gc-time-slice-ms {a.vita_gc_time_slice_ms}: dn2cpp's GC stops the world; 0 is the only "
-                 "time slice")
-    gc = 0
+    # The GC mode: the option, else the pack's (what the game shipped with), else vita.py's default. dn2cpp barriers
+    # every reference store, so Boehm runs incremental with that time slice; 0 builds the GC that stops the world.
+    gc = a.vita_gc_time_slice_ms if a.vita_gc_time_slice_ms is not None else p.pack.vita.gc_time_slice_ms
     vita_livearea = getattr(a, "vita_livearea", None)
     livearea_mod = _load_livearea_module() if vita_livearea else None
     trophy_spec = None
@@ -2252,8 +2254,8 @@ def parser():
     ap.add_argument("--vita-heap-mb", type=int, help="vpk: the newlib heap in MiB (default: hosts/vita/game.cmake's)")
     ap.add_argument("--vita-opt", help="vpk: optimization flags for the dn2cpp runtime and the generated code (default -O2)")
     ap.add_argument("--vita-gc-time-slice-ms", type=int,
-                    help="vpk: 0 only (dn2cpp's GC stops the world for each mark; the pack's vita.gc_time_slice_ms "
-                         "doesn't apply)")
+                    help="vpk: the incremental GC's time slice in ms, 0 for a GC that stops the world for each mark "
+                         "(default: the pack's vita.gc_time_slice_ms, else 3)")
     ap.add_argument("--vita-test-controls", action="store_true",
                     help="vpk: a test build, whose host honours run.txt's TEST-ONLY controls (the call harness, CDRAM "
                          "ballast and cap; docs/vita-game.md). Never for a VPK a player gets")

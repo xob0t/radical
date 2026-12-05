@@ -1,25 +1,12 @@
-// The GC rules that need no runtime: which of Boehm's variables a build may take, the frame slice's loop, and the
+// The GC rules that need no runtime: the frame slice's loop, and the
 // difference between two samples of the allocation counter. Header-only, so tests/scripting/gc_rules_test.cpp checks
 // them on the PC.
 #pragma once
 
 #include <cstddef>
-#include <cstring>
 #include <limits>
-#include <string>
 
 namespace radical::gc {
-
-// Whether a build may take an environment entry ("NAME=VALUE"). Boehm switches incremental mode on at GC_init when
-// GC_ENABLE_INCREMENTAL is set to anything, "0" included (bdwgc misc.c). Incremental mode sees what the game changed
-// during a mark only through IL2CPP's write barriers, so in a build without them it would free objects still in use.
-// Such a build refuses that variable. It is Boehm's only variable that turns incremental mode on; GC_DISABLE_INCREMENTAL
-// is safe in either build, and the others only tune a mode already chosen.
-inline bool env_allowed(const std::string& entry, bool write_barriers) {
-    if (write_barriers) return true;
-    const std::string name = entry.substr(0, entry.find('='));
-    return name != "GC_ENABLE_INCREMENTAL";
-}
 
 // One frame's slice: the time it took, whether a collection was in progress (the collector had work), and whether it
 // stopped because the GC is disabled.

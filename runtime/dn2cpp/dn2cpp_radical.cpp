@@ -15,7 +15,7 @@
 #include <gc.h>
 #endif
 
-#if defined(RADICAL_DN2CPP_WRAP_PINVOKE) && defined(_WIN32)
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -24,6 +24,27 @@
 #endif
 #include <cwchar>
 #include <windows.h>
+#endif
+
+// The GC's mode: Boehm's incremental mode (dn2cpp's generated code and runtime barrier every reference store into the
+// heap: dn2cpp_gc_write_barrier), with this time slice in ms, or 0 for collections that stop the world for their whole
+// mark. Builds set them (hosts/vita/game.cmake: the pack's vita.gc_time_slice_ms); RADICAL_GC_INCREMENTAL=0/1 (or
+// dn2cpp's DN2CPP_GC_INCREMENTAL) and DN2CPP_GC_TIME_LIMIT_MS override them at run time.
+#ifndef RADICAL_DN2CPP_GC_INCREMENTAL
+#define RADICAL_DN2CPP_GC_INCREMENTAL 1
+#endif
+#ifndef RADICAL_DN2CPP_GC_TIME_SLICE_MS
+#define RADICAL_DN2CPP_GC_TIME_SLICE_MS 3
+#endif
+
+// dn2cpp_gc.cpp (the patch): a line to the host's diagnostics sink (radical_set_diag_sink).
+void dn2cpp_diag_printf(const char* fmt, ...);
+
+#if defined(_WIN32) && defined(DN2CPP_USE_BOEHM_GC)
+// dn2cpp_gc_pc.c (gc/barrier_verify.inc): the missed-barrier check, RADICAL_GC_VERIFY_BARRIERS=1.
+extern "C" int radical_gc_verify_barriers_start(void (*report)(const char* line),
+                                                const char* (*describe)(const void* type));
+extern "C" size_t radical_gc_root_bytes(void);
 #endif
 
 // Defined in dn2cpp_gc.cpp (dn2cpp_runtime_internal.h): releases per-thread
@@ -553,13 +574,125 @@ RADICAL_DN2CPP_EXPORT void* dn2cpp_radical_resolve_icall(const char* name) {
 // Complete RADICAL_IL2CPP_FUNCTIONS C ABI
 // ---------------------------------------------------------------------------
 
+namespace {
+
+#if defined(_WIN32) && defined(DN2CPP_USE_BOEHM_GC)
+void gc_verify_report(const char* line) { dn2cpp_diag_printf("gc verify: %s", line); }
+
+// The name of the type at `type` if it and its name lie in this module's image (where every emitted type lives),
+// else null. Called with the GC's lock held: no allocation.
+const char* gc_verify_describe(const void* type) {
+    static uintptr_t lo = 0, hi = 0;
+    if (hi == 0) {
+        HMODULE m = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&gc_verify_describe), &m) || m == nullptr)
+            return nullptr;
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const char*>(m) + dos->e_lfanew);
+        lo = reinterpret_cast<uintptr_t>(m);
+        hi = lo + nt->OptionalHeader.SizeOfImage;
+    }
+    auto inside = [](const void* p, size_t n) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        return a >= lo && a < hi && hi - a >= n;
+    };
+    if (!inside(type, sizeof(Dn2CppTypeInfo))) return nullptr;
+    const char* name = static_cast<const Dn2CppTypeInfo*>(type)->name;
+    if (!inside(name, 1)) return nullptr;
+    for (size_t n = 0; inside(name + n, 1); ++n)
+        if (name[n] == '\0') return name;
+    return nullptr;
+}
+#endif
+
+#if defined(_WIN32) && defined(DN2CPP_USE_BOEHM_GC)
+// RADICAL_GC_PROFILE=1 on PC: one line a collection, with its stops of the world (hosts/vita/game_main.cpp times the
+// Vita's in more detail). The event callback runs with the GC's lock held, mostly with the world stopped: it only
+// reads the clock and adds, and logs at the collection's end, when the world runs again.
+struct GcStops {
+    double stop_at = 0;
+    unsigned stops = 0;
+    double longest_ms = 0, total_ms = 0;
+    double run_longest_ms = 0, run_total_ms = 0;
+    unsigned long run_stops = 0, run_collections = 0;
+};
+GcStops g_gc_stops;
+GC_on_collection_event_proc g_gc_stops_chained = nullptr;
+
+double gc_now_ms() {
+    LARGE_INTEGER f, t;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return double(t.QuadPart) * 1000.0 / double(f.QuadPart);
+}
+
+void GC_CALLBACK gc_stops_event(GC_EventType ev) {
+    GcStops& g = g_gc_stops;
+    if (ev == GC_EVENT_PRE_STOP_WORLD) g.stop_at = gc_now_ms();
+    if (g_gc_stops_chained) g_gc_stops_chained(ev);
+    if (ev == GC_EVENT_POST_START_WORLD && g.stop_at > 0) {
+        const double ms = gc_now_ms() - g.stop_at;
+        g.stop_at = 0;
+        g.stops++;
+        g.total_ms += ms;
+        if (ms > g.longest_ms) g.longest_ms = ms;
+    }
+    if (ev == GC_EVENT_RECLAIM_END) {
+        g.run_collections++;
+        g.run_stops += g.stops;
+        g.run_total_ms += g.total_ms;
+        if (g.longest_ms > g.run_longest_ms) g.run_longest_ms = g.longest_ms;
+        dn2cpp_diag_printf("gc: collection %lu (%s): %u stop(s) of the world, longest %.2f ms, %.2f ms in all; static "
+                           "roots %.1f MiB; run: %lu collections, %lu stops, longest %.2f ms, %.1f ms in all",
+                           static_cast<unsigned long>(GC_get_gc_no()), GC_is_incremental_mode() ? "incremental" : "whole",
+                           g.stops, g.longest_ms, g.total_ms, double(radical_gc_root_bytes()) / 1048576.0,
+                           g.run_collections, g.run_stops, g.run_longest_ms, g.run_total_ms);
+        g.stops = 0;
+        g.longest_ms = g.total_ms = 0;
+    }
+}
+#endif
+
+// After the runtime's init, which chose the GC's mode (RADICAL_DN2CPP_GC_INCREMENTAL, or DN2CPP_GC_INCREMENTAL).
+void configure_gc() {
+#ifdef DN2CPP_USE_BOEHM_GC
+    const bool incremental = GC_is_incremental_mode() != 0;
+    if (incremental) {
+        const char* lim = std::getenv("DN2CPP_GC_TIME_LIMIT_MS");
+        if (!lim || !*lim) GC_set_time_limit(RADICAL_DN2CPP_GC_TIME_SLICE_MS > 0 ? RADICAL_DN2CPP_GC_TIME_SLICE_MS : 3);
+        g_max_time_slice_ns = static_cast<int64_t>(GC_get_time_limit()) * 1000000;
+    }
+    dn2cpp_diag_printf("dn2cpp: GC %s", incremental ? "incremental" : "stops the world for each mark");
+#if defined(_WIN32)
+    if (const char* e = std::getenv("RADICAL_GC_PROFILE"); e && *e && std::strcmp(e, "0") != 0) {
+        g_gc_stops_chained = GC_get_on_collection_event();
+        GC_set_on_collection_event(gc_stops_event);
+    }
+    if (const char* e = std::getenv("RADICAL_GC_VERIFY_BARRIERS"); e && *e && std::strcmp(e, "0") != 0) {
+        if (radical_gc_verify_barriers_start(gc_verify_report, gc_verify_describe))
+            dn2cpp_diag_printf("gc verify: on: each mark's start compares the heap with its last copy");
+        else
+            dn2cpp_diag_printf("gc verify: off: the GC isn't incremental (DN2CPP_GC_INCREMENTAL=0?)");
+    }
+#endif
+#endif
+}
+
+}  // namespace
+
 RADICAL_DN2CPP_EXPORT int il2cpp_init(const char* domain_name) {
     std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
     if (domain_name && *domain_name) g_domain.name = domain_name;
     if (!g_initialized) {
         g_initialized = true;
         dn2cpp_radical_bootstrap_generated();
+        dn2cpp_gc_set_incremental_default(RADICAL_DN2CPP_GC_INCREMENTAL);
+        // RADICAL_GC_INCREMENTAL=0/1 overrides the build's mode (the console's run settings take RADICAL_ names only).
+        if (const char* e = std::getenv("RADICAL_GC_INCREMENTAL"); e && (e[0] == '0' || e[0] == '1') && !e[1])
+            dn2cpp_gc_set_incremental_startup_override(e[0] == '1');
         if (g_reg && g_reg->init_runtime) g_reg->init_runtime();
+        configure_gc();
         build_tables();
         g_tls_thread.attached = true;
     }
@@ -1113,8 +1246,9 @@ RADICAL_DN2CPP_EXPORT void il2cpp_gchandle_free(Il2CppGCHandle handle) {
 
 RADICAL_DN2CPP_EXPORT void il2cpp_gc_wbarrier_set_field(Il2CppObject* obj, void** targetAddress, void* object) {
     (void)obj;
-    *targetAddress = object;
+    // Dirtied before the store (dn2cpp_gc_write_barrier): `object` is still in its argument until then.
     dn2cpp_gc_write_barrier(targetAddress);
+    *targetAddress = object;
 }
 
 RADICAL_DN2CPP_EXPORT int il2cpp_class_get_flags(const Il2CppClass* klass) {
@@ -1147,10 +1281,12 @@ RADICAL_DN2CPP_EXPORT void il2cpp_field_set_value(Il2CppObject* obj, FieldInfo* 
     Il2CppClass* fk = field->type ? field->type->klass : nullptr;
     if (fk && il2cpp_class_is_valuetype(fk)) {
         int32_t sz = il2cpp_class_value_size(fk, nullptr);
+        // The struct may hold references (the type info doesn't say): dirtied before the copy, as any store.
+        if (sz > 0) dn2cpp_gc_write_barrier(dst);
         if (sz > 0) std::memcpy(dst, value, static_cast<size_t>(sz));
     } else {
-        *reinterpret_cast<void**>(dst) = value;
         dn2cpp_gc_write_barrier(dst);
+        *reinterpret_cast<void**>(dst) = value;
     }
 }
 
@@ -1257,7 +1393,11 @@ RADICAL_DN2CPP_EXPORT bool il2cpp_gc_is_incremental() {
 
 RADICAL_DN2CPP_EXPORT int32_t il2cpp_gc_collect_a_little() {
 #ifdef DN2CPP_USE_BOEHM_GC
-    return GC_collect_a_little();
+    // One call marks a little, or runs a whole stop of the world (a collection's start or end): it can take longer
+    // than the frame slice that called it. A call that finished a collection hands its finalizable objects on now.
+    const int in_progress = GC_collect_a_little();
+    if (!in_progress) dn2cpp_gc_publish_pending_finalizers();
+    return in_progress;
 #else
     return 0;
 #endif

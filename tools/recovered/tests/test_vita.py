@@ -380,7 +380,7 @@ class VitaPackage(Chain):
             Path(out).mkdir(parents=True, exist_ok=True)
             (Path(out) / "radical_vita_game.vpk").write_bytes(b"vpk-b")
             return {"radical_sources": "y", "dn2cpp": "dn", "dn2cpp_source": dict(DN_SOURCE), "package": dig_b, "package_record": rec_b,
-                    "title_id": tid_b, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 0}
+                    "title_id": tid_b, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3}
 
         with mock.patch.object(vita, "build", side_effect=build_after_wait_replace):
             build.stage_vpk(self.p, a)
@@ -403,7 +403,7 @@ class VitaPackage(Chain):
             build.write_record(self.p, self.a, "il2cpp", il2cpp_after, outs)
             build.stage_package(self.p, self.a)
             return {"radical_sources": "y", "dn2cpp": "dn", "dn2cpp_source": dict(DN_SOURCE), "package": dig_before, "package_record": rec_before,
-                    "title_id": tid_before, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 0}
+                    "title_id": tid_before, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3}
 
         with mock.patch.object(vita, "build", side_effect=build_then_mutate), \
                 self.assertRaises(SystemExit) as e:
@@ -489,7 +489,7 @@ class VitaPackage(Chain):
                 zf.writestr("eboot.bin", b"EBOOT")
                 zf.writestr("sce_sys/param.sfo", b"\x00PSF")
             return {"radical_sources": "y", "dn2cpp": "dn", "dn2cpp_source": dict(DN_SOURCE), "package": pkg_dig, "package_record": pkg_rec,
-                    "title_id": tid, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 0}
+                    "title_id": tid, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3}
 
         a = type("A", (), {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
                            "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
@@ -745,7 +745,7 @@ class VitaBuild(unittest.TestCase):
                 (out / "radical_vita_game.vpk").write_bytes(b"vpk")
                 # The build host had dn-before; the checkout changed during the build.
                 return {"radical_sources": "src", "dn2cpp": "dn-before", "dn2cpp_source": dict(DN_SOURCE),
-                        "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 0, "package": pkg_dig,
+                        "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3, "package": pkg_dig,
                         "package_record": pkg_rec, "title_id": "DEMO00001"}
 
             with mock.patch.object(build, "check_chain", return_value=pkg_rec), \
@@ -1229,15 +1229,16 @@ class VitaBuild(unittest.TestCase):
         self.assertRegex(r.stdout, r"GC_DIR=.*/runtime/dn2cpp/gc\n")
 
     def test_settings_explicit(self):
-        self.assertEqual(vita.settings(), {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 0, "test_controls": False})
+        self.assertEqual(vita.settings(), {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3, "test_controls": False})
         self.assertEqual(vita.settings(160, "-Os", 0),
                          {"heap_mb": 160, "opt": "-Os", "gc_time_slice_ms": 0, "test_controls": False})
+        self.assertEqual(vita.settings(None, None, 7)["gc_time_slice_ms"], 7)
         self.assertTrue(vita.settings(test_controls=True)["test_controls"])
         for bad in (1, "yes", None):
             with self.subTest(test_controls=bad), self.assertRaises(vita.Failed):
                 vita.settings(test_controls=bad)
         for heap, opt, gc in ((8, None, None), (None, "-O2; rm -rf /", None), (None, "O2", None),
-                              (None, "-O2 $(x)", None), (None, None, -1), (None, None, 3), (None, None, 101),
+                              (None, "-O2 $(x)", None), (None, None, -1), (None, None, 101),
                               (None, None, "3"), (None, None, True)):
             with self.subTest(heap=heap, opt=opt, gc=gc), self.assertRaises(vita.Failed):
                 vita.settings(heap, opt, gc)
@@ -1266,7 +1267,8 @@ class VitaBuild(unittest.TestCase):
             self.assertIn("-DRADICAL_DN2CPP_OPT=-O2", docker)
             self.assertIn("-DRADICAL_AOT_BACKEND=dn2cpp", docker)
             self.assertIn("-DDN2CPP_ROOT=/w/dn2cpp-v2-" + "u" * 16, docker)
-            self.assertNotIn("-DRADICAL_GC_", docker)
+            self.assertIn("-DRADICAL_GC_INCREMENTAL=ON", docker)
+            self.assertIn("-DRADICAL_GC_TIME_SLICE_MS=3", docker)
             self.assertNotIn("UNITY_IL2CPP", docker)
             # Test controls: OFF unless asked for, and always given, so a cached ON can't carry over.
             self.assertIn("-DRADICAL_VITA_TEST_CONTROLS=OFF", docker)
@@ -1280,10 +1282,13 @@ class VitaBuild(unittest.TestCase):
             with self.assertRaisesRegex(vita.Failed, "test_controls"):
                 vita.build(pkg, "dn2cpp", pkg.parent / "out", extra=["-DRADICAL_VITA_TEST_CONTROLS=ON"])
             commands.clear()
-            # dn2cpp emits no write barriers: there is no incremental GC to ask for.
+            with self.assertRaises(vita.Failed):
+                vita.build(pkg, "dn2cpp", pkg.parent / "out", gc_time_slice_ms=0)
+            docker = next(c for c in commands if "docker run" in c)
+            self.assertIn("-DRADICAL_GC_INCREMENTAL=OFF", docker)
+            commands.clear()
+            # The GC mode is the time slice's, not a CMake option of its own.
             with self.assertRaisesRegex(vita.Failed, "--gc-time-slice-ms"):
-                vita.build(pkg, "dn2cpp", pkg.parent / "out", gc_time_slice_ms=3)
-            with self.assertRaisesRegex(vita.Failed, "stops the world"):
                 vita.build(pkg, "dn2cpp", pkg.parent / "out", extra=["-DRADICAL_GC_INCREMENTAL=OFF"])
             self.assertEqual(commands, [])
             self.assertIn("rm -f build/CMakeCache.txt", docker)
