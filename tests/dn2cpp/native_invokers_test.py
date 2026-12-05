@@ -79,9 +79,18 @@ namespace UnityEngine {
     // Engine classes no game class extends. Radical calls InvokeCompletionEvent by name (EngineCalledMethods);
     // FireOnPreCull is only [RequiredByNativeCode]: Radical never calls it, so it must not be rooted.
     public class AsyncOperation {
+        internal System.IntPtr m_Ptr;
+        bool m_Done;
         public event System.Action<AsyncOperation> completed;
         [Scripting.RequiredByNativeCode]
         internal void InvokeCompletionEvent() { if (completed != null) completed(this); }
+        public bool isDone { get { return m_Done; } }
+    }
+    // Sealed, made by the engine for an event receiver (Radical runs its constructor by name).
+    public sealed class AnimationEvent {
+        internal float m_Time;
+        internal string m_FunctionName;
+        public AnimationEvent() { m_Time = 0f; m_FunctionName = ""; }
     }
     public sealed class Camera : Behaviour {
         public static int Culls;
@@ -164,6 +173,18 @@ namespace UnityEngine.Tilemaps {
 }
 """
 
+# A ref return (C# 7, beyond the .NET Framework's csc): no invoker, since it would hand back a raw address where IL2CPP
+# boxes the value. Assembled with the Framework's ilasm and rooted as its own assembly.
+REFS_IL = r"""
+.assembly extern mscorlib {}
+.assembly Refs {}
+.module Refs.dll
+.class public abstract sealed auto ansi beforefieldinit Game.Refs extends [mscorlib]System.Object {
+  .method public hidebysig static int32& Pick(int32& v) cil managed { .maxstack 1 ldarg.0 ret }
+  .method public hidebysig static int32 Plain(int32& v) cil managed { .maxstack 1 ldarg.0 ldind.i4 ret }
+}
+"""
+
 GAME_CS = r"""
 using UnityEngine;
 using UnityEngine.Tilemaps;
@@ -176,6 +197,9 @@ namespace Game {
             data.animatedSprites = frames;
             return frames != null;
         }
+    }
+    public static class Versions {
+        public static string Text() { return new System.Version(1, 2).ToString(); }
     }
     public class Mover : MonoBehaviour {
         public UnityEngine.Events.UnityEvent onHit;  // a serialized engine UnityEvent
@@ -215,14 +239,21 @@ HOOKS = [
     ("ti_UnityEngine_Camera", "FireOnPreCull"),
     ("ti_UnityEngine_Events_UnityEventBase", "UnityEngine.ISerializationCallbackReceiver.OnBeforeSerialize"),
     ("ti_UnityEngine_Events_UnityEventBase", "UnityEngine.ISerializationCallbackReceiver.OnAfterDeserialize"),
+    ("ti_UnityEngine_AsyncOperation", "get_isDone"),
+    ("ti_UnityEngine_AnimationEvent", ".ctor"),
+    ("ti_Game_Refs", "Pick"),
+    ("ti_Game_Refs", "Plain"),
+    ("ti_System_Version", "get_Major"),
 ]
 # Fields runtime/bindings/tilemap.cpp reads by name (il2cpp_field_get_value needs a real offset).
 FIELDS = [("ti_UnityEngine_Tilemaps_TileData", f) for f in ("m_Sprite", "m_Color", "m_Transform", "m_Flags")] + [
     ("ti_UnityEngine_Tilemaps_TileAnimationData", f)
     for f in ("m_AnimatedSprites", "m_AnimationSpeed", "m_AnimationStartTime", "m_Flags")]
 
-# A port's --preserve-list: a member only it keeps (Radical never calls ITilemap.GetSprite by name).
+# A port's --preserve-list: members only it keeps (Radical never calls ITilemap.GetSprite or Version.Major by name),
+# one of them in the BCL.
 PRESERVE = """UnityEngine.Tilemaps.ITilemap::GetSprite
+System.Version::get_Major
 """
 
 # The transpiles: (name, --trim-reflection, --preserve-list).
@@ -237,11 +268,18 @@ ITM, CAM = "ti_UnityEngine_Tilemaps_ITilemap", "ti_UnityEngine_Camera"
 #   and il2cpp_runtime_invoke raises for it); trimmed, an engine class's row goes ("absent");
 # - Camera.FireOnPreCull is [RequiredByNativeCode] on an engine class no game class extends, and Radical never calls
 #   it: rooting it (and every such method in every module) would only grow the build;
-# - ITilemap.GetSprite is kept only by the port's preserve list, in both trims.
+# - ITilemap.GetSprite and System.Version.get_Major are kept only by the port's preserve list, in both trims (a BCL
+#   class appears in the tables only for what a rule names);
+# - a ref return gets no invoker anywhere: a row without one untrimmed, none trimmed (a game method without an
+#   invokable body isn't listed then).
+VER, REFS = "ti_System_Version", "ti_Game_Refs"
 STATES = {
     (NO_TRIM, CAM, "FireOnPreCull"): NULL, (NO_TRIM_PL, CAM, "FireOnPreCull"): NULL,
     (TRIM, CAM, "FireOnPreCull"): ABSENT, (TRIM_PL, CAM, "FireOnPreCull"): ABSENT,
     (NO_TRIM, ITM, "GetSprite"): NULL, (TRIM, ITM, "GetSprite"): ABSENT,
+    (NO_TRIM, VER, "get_Major"): ABSENT, (TRIM, VER, "get_Major"): ABSENT,
+    (NO_TRIM, REFS, "Pick"): NULL, (NO_TRIM_PL, REFS, "Pick"): NULL,
+    (TRIM, REFS, "Pick"): ABSENT, (TRIM_PL, REFS, "Pick"): ABSENT,
 }
 
 # Members that should be "ok" but aren't yet: (mode, class, member) -> the state they fail in, with the reason.
@@ -254,6 +292,15 @@ class Fail(Exception):
 
 def clean_env():
     return {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+
+
+def framework_ilasm():
+    """The .NET Framework 4 ilasm.exe under the Windows directory, or None."""
+    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+    if not windir:
+        return None
+    exe = Path(windir) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "ilasm.exe"
+    return exe if exe.is_file() else None
 
 
 def framework_csc():
@@ -366,14 +413,14 @@ def check(mode, ti, member, state, kind):
 
 
 def transpile_and_check(p, cli, fw_dir, run_dir, dlls):
-    core, tilemap, game = dlls
+    core, tilemap, game, refs = dlls
     failures = 0
     (run_dir / "preserve.txt").write_text(PRESERVE, encoding="utf-8")
     for mode, trim, preserve in MODES:
         out = run_dir / ("cpp-" + re.sub(r"[^a-z]+", "-", mode).strip("-"))
         out.mkdir()
         cmd = [p.dotnet, "--fx-version", fw_dir.name, cli, game, "-o", out, "--auto-ref", "--no-ildiet",
-               "-r", core, "-r", tilemap, "--root-assembly", "Game"]
+               "-r", core, "-r", tilemap, "-r", refs, "--root-assembly", "Game", "--root-assembly", "Refs"]
         if trim:
             cmd.append("--trim-reflection")
         if preserve:
@@ -385,6 +432,12 @@ def transpile_and_check(p, cli, fw_dir, run_dir, dlls):
             failures += check(mode, ti, method, method_state(gen, ti, method), "an invoker")
         for ti, field in FIELDS:
             failures += check(mode, ti, field, field_state(gen, ti, field), "an offset")
+        # il2cpp_runtime_invoke raises a System.ExecutionEngineException for a method without an invoker: its type
+        # info reaches the bridge in the module registration.
+        reg = re.search(r"_rad_module_reg = \{[^;]*\};", gen)
+        ok = bool(reg) and reg.group(0).rstrip(" };").endswith("&ti_System_ExecutionEngineException")
+        print(f"{'PASS' if ok else 'FAIL'}: [{mode}] the module registration names System.ExecutionEngineException")
+        failures += 0 if ok else 1
         # The game tile's overrides are what the hooks dispatch to (the engine never invokes them by name): their
         # bodies are defined, for the vtable.
         for method in ("GetTileData", "GetTileAnimationData"):
@@ -403,8 +456,9 @@ def main():
     started = time.monotonic()
 
     csc = framework_csc()
-    if not csc:
-        print("SKIP: no .NET Framework csc.exe under %WINDIR%")
+    ilasm = framework_ilasm()
+    if not csc or not ilasm:
+        print("SKIP: no .NET Framework csc.exe or ilasm.exe under %WINDIR%")
         return SKIP
     a = type("A", (), {"arch": "x64", "config": "Release", "backend": "dn2cpp", "dn2cpp": None, "dotnet": None})()
     p = build.Paths(a, None)
@@ -438,6 +492,10 @@ def main():
             run([csc, "-nologo", "-target:library", f"-out:{out}", *[f"-r:{run_dir / r}.dll" for r in refs],
                  run_dir / f"{name}.cs"], f"csc {name}.cs", CSC_TIMEOUT)
             dlls.append(out)
+        (run_dir / "Refs.il").write_text(REFS_IL, encoding="utf-8")
+        run([ilasm, "/nologo", "/quiet", "/dll", f"/output={run_dir / 'Refs.dll'}", run_dir / "Refs.il"], "ilasm Refs.il",
+            CSC_TIMEOUT)
+        dlls.append(run_dir / "Refs.dll")
         fw_dir = build.dotnet_framework_dir(p.dotnet, target_major=build._dn2cpp_target_major(p.dn2cpp_project))
         failures = transpile_and_check(p, cli, fw_dir, run_dir, dlls)
     except Fail as e:

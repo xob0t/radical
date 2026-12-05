@@ -22,6 +22,20 @@ namespace {
 FieldInfo* g_cached_ptr_field = nullptr;
 size_t g_cached_ptr_offset = 0;
 ExceptionTable g_exceptions;
+// Any thread may record an exception (a managed callback on a worker, a finalizer): the table is changed under this
+// lock, on the slow path only. Exactly one caller sees a record as new, so each distinct exception is logged once.
+std::mutex g_exceptions_mutex;
+
+// Adds the exception under the lock; true for the caller that made the record, with its first phase.
+bool add_exception(const void* method, const std::string& method_name, const std::string& text, const std::string& trace,
+                   const char* what, std::string* first_phase) {
+    std::lock_guard<std::mutex> lock(g_exceptions_mutex);
+    bool is_new = false;
+    ExceptionRecord& rec = g_exceptions.add(method, method_name, text, trace, what ? what : "", icalls::current_phase(),
+                                            &is_new);
+    if (is_new) *first_phase = rec.first_phase;
+    return is_new;
+}
 
 struct Image {
     const Il2CppImage* image;
@@ -136,6 +150,14 @@ void log_fields(Il2CppClass* klass) {
              is_static ? "static " : "", type_full_name(il2cpp::il2cpp_field_get_type(f)).c_str(),
              is_static ? (size_t)0 : il2cpp::il2cpp_field_get_offset(f));
     }
+}
+
+bool takes_byref(const MethodInfo* method) {
+    if (!method) return false;
+    const uint32_t n = il2cpp::il2cpp_method_get_param_count(method);
+    for (uint32_t i = 0; i < n; i++)
+        if (il2cpp::il2cpp_type_is_byref(il2cpp::il2cpp_method_get_param(method, i))) return true;
+    return false;
 }
 
 std::string class_full_name(Il2CppClass* klass) {
@@ -727,11 +749,9 @@ bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, 
         Il2CppClass* k = il2cpp::il2cpp_method_get_class(method);
         method_name = std::string(k ? il2cpp::il2cpp_class_get_name(k) : "?") + "." + il2cpp::il2cpp_method_get_name(method);
     }
-    bool is_new = false;
-    ExceptionRecord& rec = g_exceptions.add(method, method_name, message, trace, what ? what : "", icalls::current_phase(),
-                                            &is_new);
-    if (!is_new) return false;
-    RERROR("managed", "exception in %s [%s]: %s", what, rec.first_phase.c_str(), message);
+    std::string first_phase;
+    if (!add_exception(method, method_name, message, trace, what, &first_phase)) return false;
+    RERROR("managed", "exception in %s [%s]: %s", what, first_phase.c_str(), message);
     RERROR("managed", "  managed stack:\n%s", trace[0] ? trace : "  (empty)");
     // The inner exceptions (a TypeInitializationException says only which type's initializer threw).
     static FieldInfo* inner_field = nullptr;
@@ -757,11 +777,9 @@ bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, 
 const std::vector<ExceptionRecord>& exceptions() { return g_exceptions.records(); }
 
 void record_exception(const char* what, const std::string& text) {
-    bool is_new = false;
-    ExceptionRecord& rec = g_exceptions.add(nullptr, std::string(), text, std::string(), what ? what : "",
-                                            icalls::current_phase(), &is_new);
-    if (!is_new) return;
-    RERROR("managed", "exception in %s [%s]: %s", what, rec.first_phase.c_str(), text.c_str());
+    std::string first_phase;
+    if (!add_exception(nullptr, std::string(), text, std::string(), what, &first_phase)) return;
+    RERROR("managed", "exception in %s [%s]: %s", what, first_phase.c_str(), text.c_str());
 }
 
 bool static_field(Il2CppClass* klass, const char* field, void* out) {

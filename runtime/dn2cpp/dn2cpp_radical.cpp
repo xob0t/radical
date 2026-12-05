@@ -1074,9 +1074,6 @@ RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_object_get_class(Il2CppObject* obj) {
     return class_from_ti(reinterpret_cast<Dn2CppObject*>(obj)->type);
 }
 
-RADICAL_DN2CPP_EXPORT Il2CppException* il2cpp_exception_from_name_msg(const Il2CppImage* image, const char* ns,
-                                                                      const char* name, const char* msg);
-
 // Whether il2cpp_runtime_invoke can call the method: callers that may meet a method this build couldn't compile ask
 // first instead of taking the exception.
 namespace {
@@ -1092,11 +1089,15 @@ RADICAL_DN2CPP_EXPORT bool radical_method_invokable(const MethodInfo* method) {
     return method && method->desc && (method->desc->invoker || is_object_ctor(method));
 }
 
+RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new(const char* str);
+
 namespace {
 // A method whose row has no invoker (its body was never compiled, or the backend can't call it by reflection): as
-// libil2cpp does for a method without AOT code, the call raises an ExecutionEngineException naming it, so the caller
-// (managed::invoke) sees a failure instead of a null result. Logged once per method to the diagnostics sink.
-Il2CppObject* no_invoker(const MethodInfo* method, Il2CppException** exc) {
+// libil2cpp does for a method without AOT code, the call raises a System.ExecutionEngineException naming it, so the
+// caller (managed::invoke) sees a failure instead of a null result. Logged once per method to the diagnostics sink.
+// Runs on a thread already registered with the collector (il2cpp_runtime_invoke registers it first), since the
+// exception is a managed allocation.
+Dn2CppObject* no_invoker_exception(const MethodInfo* method) {
     const char* ns = method->klass ? il2cpp_class_get_namespace(method->klass) : "";
     const char* cls = method->klass ? il2cpp_class_get_name(method->klass) : "?";
     char msg[512];
@@ -1115,8 +1116,24 @@ Il2CppObject* no_invoker(const MethodInfo* method, Il2CppException** exc) {
             dn2cpp_diag_printf("il2cpp_runtime_invoke: %s", msg);
         }
     }
-    if (exc) *exc = il2cpp_exception_from_name_msg(nullptr, "System", "ExecutionEngineException", msg);
-    return nullptr;
+    // The backend roots System.ExecutionEngineException and hands its type over in the module registration; a module
+    // generated before that has none, and gets System.Exception.
+    const RadicalModuleRegistration* reg = dn2cpp_radical_get_module_reg();
+    const Dn2CppTypeInfo* ti =
+        reg && reg->execution_engine_exception_ti ? reg->execution_engine_exception_ti : &dn2cpp_exception_type;
+    size_t sz = sizeof(Dn2CppExceptionObject);
+    if (ti->instanceSize > 0 && static_cast<size_t>(ti->instanceSize) > sz) sz = static_cast<size_t>(ti->instanceSize);
+    auto* ex = static_cast<Dn2CppExceptionObject*>(dn2cpp_alloc(sz));
+    ex->type = ti;
+    ex->message = reinterpret_cast<Dn2CppString*>(il2cpp_string_new(msg));
+    return reinterpret_cast<Dn2CppObject*>(ex);
+}
+
+// A value type's instance method takes its receiver boxed, as libil2cpp's runtime_invoke does (the invoker steps over
+// the object header). A caller may pass a pointer to the unboxed value instead (Mono's convention): that one is boxed
+// for the call and the value copied back after it, so the method's writes land in the caller's storage.
+bool is_boxed_as(const void* obj, const Dn2CppTypeInfo* ti) {
+    return reinterpret_cast<const Dn2CppObject*>(obj)->type == ti;
 }
 }  // namespace
 
@@ -1124,13 +1141,17 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
                                                           Il2CppException** exc) {
     if (exc) *exc = nullptr;
     if (!method || !method->desc) return nullptr;
-    if (!method->desc->invoker) return is_object_ctor(method) ? nullptr : no_invoker(method, exc);
+    if (!method->desc->invoker && is_object_ctor(method)) return nullptr;
 
     using Dn2CppInvoker = Dn2CppObject* (*)(void* fn, Dn2CppObject* self, Dn2CppObject** args, const Dn2CppTypeInfo* retTi);
     auto inv = reinterpret_cast<Dn2CppInvoker>(method->desc->invoker);
 
     try {
         g_tls_thread.ensure_registered();
+        if (!inv) {
+            if (exc) *exc = reinterpret_cast<Il2CppException*>(no_invoker_exception(method));
+            return nullptr;
+        }
         if (method->klass && method->klass->desc && method->klass->desc->cctor_ensure) {
             method->klass->desc->cctor_ensure();
         }
@@ -1157,10 +1178,21 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
             }
         }
         Dn2CppObject* self = reinterpret_cast<Dn2CppObject*>(obj);
+        const Dn2CppTypeInfo* dti = method->desc->declaring_ti;
+        void* unboxed_receiver = nullptr;
+        if (obj && method->desc->is_instance && dti && (dti->flags & DN2CPP_TF_VALUETYPE) && !is_boxed_as(obj, dti)) {
+            unboxed_receiver = obj;
+            self = dn2cpp_box_by_handle(dti, obj);
+        }
         Dn2CppObject* res = inv(method->desc->fn_ptr, self, boxed, method->desc->return_ti);
-        // Keep `boxed` live on stack across the entire call so the GC scans it until inv() returns.
+        if (unboxed_receiver && dti->instanceSize > 0)
+            std::memcpy(unboxed_receiver, reinterpret_cast<uint8_t*>(self) + sizeof(Dn2CppObject),
+                        static_cast<size_t>(dti->instanceSize));
+        // Keep `boxed` and the receiver live on stack across the entire call so the GC scans them until inv() returns.
         Dn2CppObject* const* volatile keep_boxed = boxed;
+        Dn2CppObject* volatile keep_self = self;
         (void)keep_boxed;
+        (void)keep_self;
         return reinterpret_cast<Il2CppObject*>(res);
     } catch (Dn2CppException& e) {
         if (exc) *exc = reinterpret_cast<Il2CppException*>(e.obj);

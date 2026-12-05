@@ -18,8 +18,12 @@ internal static class EngineCalledMethods
         "UnityEngine.SceneManagement.SceneManager::Internal_SceneLoaded",
         "UnityEngine.SceneManagement.SceneManager::Internal_SceneUnloaded",
         "UnityEngine.SceneManagement.SceneManager::Internal_ActiveSceneChanged",
-        // runtime/player/player.cpp: AsyncOperation.completed.
+        // runtime/player/player.cpp: AsyncOperation.completed, and isDone for a wrapper without a native operation (an
+        // icall in Unity 6, which the player then reads from the operation itself).
         "UnityEngine.AsyncOperation::InvokeCompletionEvent",
+        "UnityEngine.AsyncOperation::get_isDone",
+        // runtime/animation/animator.cpp: make_event_object, the AnimationEvent an event receiver is passed.
+        "UnityEngine.AnimationEvent::.ctor",
         // runtime/player/player.cpp: send_director_event.
         "UnityEngine.Playables.PlayableDirector::SendOnPlayableDirectorPlay",
         "UnityEngine.Playables.PlayableDirector::SendOnPlayableDirectorPause",

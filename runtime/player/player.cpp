@@ -74,7 +74,7 @@ const MethodInfo* find_message(Il2CppClass* klass, const char* name, uint32_t ar
         void* iter = nullptr;
         while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
             if (il2cpp::il2cpp_method_get_param_count(m) == argc && il2cpp::il2cpp_method_is_instance(m) &&
-                std::strcmp(il2cpp::il2cpp_method_get_name(m), name) == 0)
+                std::strcmp(il2cpp::il2cpp_method_get_name(m), name) == 0 && !managed::takes_byref(m))
                 return m;
         }
     }
@@ -704,15 +704,26 @@ Il2CppObject* call_enumerator_current(Il2CppObject* en) {
     return res;
 }
 
+}  // namespace
+
 bool async_op_wrapper_is_done(Il2CppObject* op_obj) {
     if (!op_obj) return true;
     Il2CppClass* k = il2cpp::il2cpp_object_get_class(op_obj);
+    // AsyncOperation.isDone is an icall over the native operation m_Ptr names (no AOT build can invoke an icall by
+    // reflection): ask that operation directly. Managed get_isDone only for a wrapper without one.
+    if (FieldInfo* f = find_field_hier(k, "m_Ptr")) {
+        intptr_t ptr = 0;
+        il2cpp::il2cpp_field_get_value(op_obj, f, &ptr);
+        if (ptr) return async_op_is_done(ptr);
+    }
     const MethodInfo* m = find_method_hier(k, "get_isDone", 0);
     if (!m) return true;
     Il2CppObject* res = nullptr;
     if (!managed::invoke(m, op_obj, nullptr, "AsyncOperation.get_isDone", &res) || !res) return true;
     return *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(res) + managed::object_header_size()) != 0;
 }
+
+namespace {
 
 struct CoroutineClasses {
     bool ready = false;
@@ -3326,8 +3337,19 @@ Il2CppObject* start_coroutine_by_name(MonoBehaviour* owner, const std::string& m
     Il2CppObject* self = managed::wrapper_of(owner);
     if (!self) return nullptr;
     Il2CppClass* k = il2cpp::il2cpp_object_get_class(self);
-    const MethodInfo* m = find_method_hier(k, method_name.c_str(), arg ? 1u : 0u);
-    if (!m && !arg) m = find_method_hier(k, method_name.c_str(), 1u);
+    // By value only: StartCoroutine(string, object) passes the value, never a slot to write through.
+    auto find = [&](uint32_t argc) -> const MethodInfo* {
+        for (Il2CppClass* c = k; c; c = il2cpp::il2cpp_class_get_parent(c)) {
+            void* iter = nullptr;
+            while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(c, &iter))
+                if (il2cpp::il2cpp_method_get_param_count(m) == argc && il2cpp::il2cpp_method_is_instance(m) &&
+                    method_name == il2cpp::il2cpp_method_get_name(m) && !managed::takes_byref(m))
+                    return m;
+        }
+        return nullptr;
+    };
+    const MethodInfo* m = find(arg ? 1u : 0u);
+    if (!m && !arg) m = find(1u);
     if (!m) return nullptr;
     void* args[1] = {arg};
     Il2CppObject* ret = nullptr;
@@ -3458,6 +3480,13 @@ static void init_player_settings() {
 }
 
 // What Unity's player runs in managed code after il2cpp_init and before loading the first scene.
+bool skip_engine_init(const char* klass, const MethodInfo* method) {
+    // dn2cpp can't compile ClassLibraryInitializer.Init (its UnityLogWriter.Init needs Console.SetOut): a build without
+    // it skips it. Any other engine init that can't be called fails as usual.
+    return std::strcmp(klass, "ClassLibraryInitializer") == 0 && il2cpp::radical_method_invokable &&
+           !il2cpp::radical_method_invokable(method);
+}
+
 void engine_managed_init() {
     init_player_settings();
     struct Call {
@@ -3476,8 +3505,7 @@ void engine_managed_init() {
             RWARN("player", "engine init %s.%s.%s not found", c.ns, c.klass, c.method);
             continue;
         }
-        // An AOT build that couldn't compile it (dn2cpp: ClassLibraryInitializer.Init needs Console.SetOut) skips it.
-        if (il2cpp::radical_method_invokable && !il2cpp::radical_method_invokable(m)) {
+        if (skip_engine_init(c.klass, m)) {
             RLOG("player", "engine init %s.%s.%s isn't compiled in this build: skipped", c.ns, c.klass, c.method);
             continue;
         }

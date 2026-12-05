@@ -114,6 +114,7 @@ const MethodInfo* find_exact(Il2CppClass* k, const std::string& name, const std:
         if (n != kinds.size()) continue;
         bool ok = true;
         for (uint32_t i = 0; ok && i < n; i++) ok = type_kind(il2cpp::il2cpp_method_get_param(m, i)) == kinds[i];
+        if (managed::takes_byref(m)) ok = false;  // the arguments are values, never slots
         if (!ok) continue;
         found = m;
         matches++;

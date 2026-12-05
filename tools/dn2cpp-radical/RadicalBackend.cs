@@ -293,6 +293,9 @@ internal sealed class RadicalBackend : IEmitBackend
 
     private static bool IsEngineCalled(ClassInfo cls, MethodInfo m) => MatchesRules(s_engineCalledRules, cls, m);
 
+    // Named explicitly by a port's preserve list or the engine's list.
+    private bool IsNamedByRule(ClassInfo cls, MethodInfo m) => IsMethodPreserved(cls, m) || IsEngineCalled(cls, m);
+
     private static bool HasNativeCodeAttribute(MethodInfo m)
         => m.HasMethodAttribute("UnityEngine.Scripting.RequiredByNativeCodeAttribute")
            || m.HasMethodAttribute("UnityEngine.Scripting.UsedByNativeCodeAttribute");
@@ -649,7 +652,10 @@ internal sealed class RadicalBackend : IEmitBackend
             string asmName = cls.Module.AssemblyName ?? "";
             if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName))
             {
-                if (cls.FullName == "System.Runtime.Serialization.SerializationException" && yielded.Add(cls))
+                // SerializationException for MS-NRBF; ExecutionEngineException is what il2cpp_runtime_invoke raises
+                // for a method without an invoker (both handed to the bridge in the module registration).
+                if ((cls.FullName == "System.Runtime.Serialization.SerializationException"
+                     || cls.FullName == "System.ExecutionEngineException") && yielded.Add(cls))
                     yield return cls;
                 continue;
             }
@@ -803,7 +809,12 @@ internal sealed class RadicalBackend : IEmitBackend
             {
                 foreach (var m in cls.Methods.ToList())
                 {
-                    if (!IsOpenGenericMethod(m) && m.Rva != 0 && (IsMethodPreserved(cls, m) || IsEngineCalled(cls, m)))
+                    if (!IsOpenGenericMethod(m) && m.Rva != 0 && IsNamedByRule(cls, m))
+                        yield return m;
+                    // What il2cpp_runtime_invoke raises for a method without an invoker: its (string) constructor
+                    // roots the class, so its type info is emitted and handed to the bridge.
+                    if (cls.FullName == "System.ExecutionEngineException" && m.Name == ".ctor" && m.Rva != 0
+                        && m.Signature.ParameterTypes.Length == 1 && m.Signature.ParameterTypes[0].IsString)
                         yield return m;
                 }
                 if (_seededListClasses.Contains(cls))
@@ -1171,6 +1182,9 @@ internal sealed class RadicalBackend : IEmitBackend
             // intrinsic payload, not a Dn2CppObject: it can neither be boxed into
             // nor read back from the invoker's object slots.
             if (CppTypes.Of(m.Signature.ReturnType).StartsWith("const ", StringComparison.Ordinal)) return false;
+            // A ref return would come back as the raw address where IL2CPP boxes the value it refers to; nothing the
+            // engine calls by reflection returns by reference, so those get no invoker.
+            if (m.Signature.ReturnType.Kind == TypeKind.ByRef) return false;
             foreach (var p in m.Signature.ParameterTypes)
             {
                 // A by-ref parameter is fine: its args slot is the caller's pointer to the storage (IL2CPP's
@@ -1227,6 +1241,7 @@ internal sealed class RadicalBackend : IEmitBackend
             return name;
         }
         var coreIncludeMethods = new HashSet<ClassInfo>();
+        var namedCoreOnly = new HashSet<ClassInfo>();
         var allClasses = emitter.Classes.ToList();
         var fieldReferenced = SerializedFieldClosure(allClasses);
         foreach (var cls in allClasses)
@@ -1234,16 +1249,26 @@ internal sealed class RadicalBackend : IEmitBackend
             if (IsOpenGenericClass(cls)) continue;
             string asmName = cls.Module.AssemblyName ?? "unknown";
             bool isCore = RadicalCallIntrinsics.IsCoreLibOrBcl(asmName);
+            // ExecutionEngineException: what il2cpp_runtime_invoke raises for a method without an invoker, findable by
+            // name like the exceptions above.
             bool isStandardCore = cls.FullName == "System.Object" || cls.FullName == "System.String"
                 || cls.FullName == "System.Exception" || cls.FullName == "System.ValueType"
+                || cls.FullName == "System.ExecutionEngineException"
                 || IsClosedGenericList(cls);
             bool isExtraSerCore = isCore && !isStandardCore
                 && IsExtraSerializableCoreType(cls)
                 && (cls.IsEnum || emitter.HasEmittedLayout(cls));
-            if (isCore && !isStandardCore && !isExtraSerCore)
+            // A BCL class something calls by name (a preserve rule, the engine list): listed with those methods only.
+            bool isNamedCore = isCore && !isStandardCore && cls.Methods.Any(m => !IsOpenGenericMethod(m) && IsNamedByRule(cls, m));
+            if (isCore && !isStandardCore && !isExtraSerCore && !isNamedCore)
                 continue;
             if (!isCore || isStandardCore)
                 coreIncludeMethods.Add(cls);
+            if (isNamedCore)
+            {
+                coreIncludeMethods.Add(cls);
+                namedCoreOnly.Add(cls);
+            }
 
             string tiExpr = "nullptr";
             try { tiExpr = emitter.TypeInfoRef(cls, "radical class table"); }
@@ -1485,8 +1510,11 @@ internal sealed class RadicalBackend : IEmitBackend
                 {
                     if (IsOpenGenericMethod(m)) continue;
                     bool isIcall = RadicalCallIntrinsics.IsRadicalInternalCall(cls, m);
-                    // Called by name from outside IL (KeptByName): listed whatever the trim, so a lookup finds it.
-                    bool keptByName = trimMethods && KeptByName(cls, m);
+                    // Called by name from outside IL (KeptByName): listed whatever the trim, so a lookup finds it. A
+                    // BCL class listed only for such methods lists nothing else.
+                    bool namedOnly = namedCoreOnly.Contains(cls);
+                    bool keptByName = (trimMethods || namedOnly) && KeptByName(cls, m);
+                    if (namedOnly && !keptByName) continue;
                     if (keptByName)
                     {
                         // listed as it is, body or not
@@ -1735,10 +1763,17 @@ internal sealed class RadicalBackend : IEmitBackend
             try { serExTiExpr = emitter.TypeInfoRef(serExCls, "radical serialization exception"); }
             catch { serExTiExpr = "nullptr"; }
         }
+        string eeExTiExpr = "nullptr";
+        var eeExCls = emitter.Classes.FirstOrDefault(x => !IsOpenGenericClass(x) && x.FullName == "System.ExecutionEngineException");
+        if (eeExCls is not null)
+        {
+            try { eeExTiExpr = emitter.TypeInfoRef(eeExCls, "radical execution engine exception"); }
+            catch { eeExTiExpr = "nullptr"; }
+        }
         sb.AppendLine();
 
         sb.AppendLine($"static const RadicalAssemblyDesc* const _rad_all_asms[] = {{ {(asmVars.Count > 0 ? string.Join(", ", asmVars) : "nullptr")} }};");
-        sb.AppendLine($"static const RadicalModuleRegistration _rad_module_reg = {{ _rad_all_asms, {asmVars.Count}u, &dn2cpp_radical_init_runtime, &dn2cpp_radical_reset_thread_statics, {streamReadFn}, {streamWriteFn}, {serExTiExpr} }};");
+        sb.AppendLine($"static const RadicalModuleRegistration _rad_module_reg = {{ _rad_all_asms, {asmVars.Count}u, &dn2cpp_radical_init_runtime, &dn2cpp_radical_reset_thread_statics, {streamReadFn}, {streamWriteFn}, {serExTiExpr}, {eeExTiExpr} }};");
         sb.AppendLine("extern \"C\" void dn2cpp_radical_bootstrap_generated()");
         sb.AppendLine("{");
         sb.AppendLine("    dn2cpp_radical_register_module(&_rad_module_reg);");

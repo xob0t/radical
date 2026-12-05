@@ -138,6 +138,9 @@ struct RadicalModuleRegistration {
     int32_t (*stream_read)(Dn2CppObject* stream, Dn2CppArrayN* buf, int32_t offset, int32_t count);
     void (*stream_write)(Dn2CppObject* stream, Dn2CppArrayN* buf, int32_t offset, int32_t count);
     const Dn2CppTypeInfo* serialization_exception_ti;
+    // System.ExecutionEngineException, what il2cpp_runtime_invoke raises for a method without an invoker; null in a
+    // module generated before it was rooted (System.Exception is raised then).
+    const Dn2CppTypeInfo* execution_engine_exception_ti;
 };
 
 // Called by generated epilogue inside il2cpp_init().
