@@ -1041,9 +1041,11 @@ void render_camera_scene_components(Camera* cam) {
         auto* sr = static_cast<SpriteRenderer*>(o);
         if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) continue;
         if (!sr->sprite || sr->sprite->is_destroyed() || !sr->game_object || sr->game_object->is_destroyed()) continue;
-        // A prefab asset (a GameObject loaded with an asset, not in a scene) is never drawn.
-        if (sr->game_object->persistent_asset || !player::active_in_hierarchy(sr->game_object)) continue;
-        if (!((mask >> (sr->game_object->layer & 31)) & 1u)) continue;
+        // A prefab asset (a GameObject loaded with an asset, not in a scene) is never drawn. The layer test comes
+        // before activeInHierarchy, which walks the parents: a camera that draws a few layers (a mask camera)
+        // skips most renderers on it alone.
+        if (sr->game_object->persistent_asset || !((mask >> (sr->game_object->layer & 31)) & 1u)) continue;
+        if (!player::active_in_hierarchy(sr->game_object)) continue;
         Material* mat = sr->active_material(0);
         if (!mat) mat = default_sprite_material();
         int q = mat ? mat->queue() : 3000;
@@ -1070,8 +1072,8 @@ void render_camera_scene_components(Camera* cam) {
         auto* mr = static_cast<MeshRenderer*>(o);
         if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off) continue;
         if (!mr->game_object || mr->game_object->is_destroyed()) continue;
-        if (mr->game_object->persistent_asset || !player::active_in_hierarchy(mr->game_object)) continue;
-        if (!((mask >> (mr->game_object->layer & 31)) & 1u)) continue;
+        if (mr->game_object->persistent_asset || !((mask >> (mr->game_object->layer & 31)) & 1u)) continue;
+        if (!player::active_in_hierarchy(mr->game_object)) continue;
         Material* mat = mr->active_material(0);
         int q = mat ? mat->queue() : 2000;
         Vector3 wp{0, 0, 0}, e;
@@ -1090,8 +1092,9 @@ void render_camera_scene_components(Camera* cam) {
 
     for (Object* o : particle_renderers) {
         auto* pr = static_cast<particles::ParticleSystemRenderer*>(o);
-        if (!particles::renderer_visible(pr)) continue;
+        if (!pr || pr->is_destroyed() || !pr->game_object || pr->game_object->is_destroyed()) continue;
         if (!((mask >> (pr->game_object->layer & 31)) & 1u)) continue;
+        if (!particles::renderer_visible(pr)) continue;
         Material* mat = pr->active_material(0);
         int q = mat ? mat->queue() : 3000;
         Drawable d;
