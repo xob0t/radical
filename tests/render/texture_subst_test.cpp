@@ -1,8 +1,8 @@
 // Texture substitution against the engine (render/texture_subst.h), headless: a pack written to a scratch folder, opened
 // as the hosts open it, and textures loaded from it. Covers the data binding (radical-textures.required), the check
 // of an asset's own texels on data the pack isn't bound to, full-length names, readable assets refused unless the port
-// approved them, inline texels a stager cut, the stored size before the texels are read, and CPU writes that end a
-// pending lazy load.
+// approved them (made not readable only when the substitution is used), inline texels a stager cut, the stored size
+// before the texels are read, CPU writes that end a pending lazy load, and GetPixels' CPU reads.
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -140,7 +140,7 @@ serialize::unity::Texture2D inline_asset(size_t inline_size, bool readable = tru
 }
 
 texture_subst::Load load(int64_t id, const serialize::unity::Texture2D& a, std::vector<uint8_t> own, int* reads = nullptr,
-                         int* stored_w = nullptr) {
+                         int* stored_w = nullptr, bool* readable_after = nullptr) {
     auto* tex = new Texture2D();
     tex->readable = a.is_readable;
     const texture_subst::Load r = texture_subst::load(*tex, "SharedAssets0.assets", id, a, [&](std::vector<uint8_t>& out) {
@@ -149,6 +149,7 @@ texture_subst::Load load(int64_t id, const serialize::unity::Texture2D& a, std::
         return !own.empty();
     });
     if (stored_w) *stored_w = tex->stored_width;
+    if (readable_after) *readable_after = tex->readable;
     return r;
 }
 
@@ -185,9 +186,14 @@ int main() {
     readable.is_readable = true;
     expect(load(1, readable, kOwn) == Load::Failed, "a readable asset the port didn't approve is never substituted");
     expect(!texture_subst::approved_readable("sharedassets0.assets", 1, readable), "and isn't approved");
-    expect(load(4, inline_asset(kOwn.size()), kOwn) == Load::Loaded &&
-               texture_subst::approved_readable("sharedassets0.assets", 4, inline_asset(kOwn.size())),
-           "a readable asset the port approved is substituted (and created not readable)");
+    bool readable_after = true;
+    expect(load(4, inline_asset(kOwn.size()), kOwn, nullptr, nullptr, &readable_after) == Load::Loaded &&
+               texture_subst::approved_readable("sharedassets0.assets", 4, inline_asset(kOwn.size())) && !readable_after,
+           "a readable asset the port approved is substituted, and only then made not readable");
+    readable_after = false;
+    expect(load(4, inline_asset(kOwn.size()), {9, 9, 9}, nullptr, nullptr, &readable_after) == Load::Failed &&
+               readable_after,
+           "an approved readable asset whose substitution is refused (its texels' SHA-256) stays readable");
     expect(load(4, inline_asset(kOwn.size(), false), kOwn) == Load::Failed &&
                !texture_subst::approved_readable("sharedassets0.assets", 4, inline_asset(kOwn.size(), false)),
            "an approved entry whose asset isn't readable is another build's asset");
@@ -213,6 +219,34 @@ int main() {
     fs::remove(data / "radical-textures" / "manifest.bin");
     expect(!texture_subst::open_for_data(data.generic_string(), ""), "required data whose pack is missing fails");
     texture_subst::close();
+
+    // GetPixels' reads: a readable texture's CPU copy, RGBA8 or a block format, mip 0, inside the texture only.
+    {
+        auto* t = new Texture2D();
+        t->width = 2;
+        t->height = 2;
+        t->pixels = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};  // rows bottom first
+        std::vector<uint8_t> out;
+        expect(t->read_rgba8(1, 0, 1, 2, out) && out == std::vector<uint8_t>{5, 6, 7, 8, 13, 14, 15, 16},
+               "read_rgba8: a column of an RGBA8 copy");
+        expect(!t->read_rgba8(1, 1, 2, 1, out) && !t->read_rgba8(-1, 0, 1, 1, out) && !t->read_rgba8(0, 0, 0, 1, out),
+               "read_rgba8: a region outside the texture, or empty, isn't read");
+        t->stored_width = t->stored_height = 2;
+        expect(!t->read_rgba8(0, 0, 1, 1, out), "read_rgba8: substituted texels aren't the asset's pixels");
+        t->stored_width = t->stored_height = 0;
+        t->readable = false;
+        expect(!t->read_rgba8(0, 0, 1, 1, out) && !t->is_readable(), "read_rgba8: a texture that isn't readable");
+        // One BC1 block, colour 0 pure red (RGB565 0xF800), every index 0.
+        t->readable = true;
+        t->width = t->height = 4;
+        t->pixel_format = gfx::Format::BC1;
+        t->pixels = {0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0};
+        expect(t->read_rgba8(3, 3, 1, 1, out) && out.size() == 4 && out[0] == 255 && out[1] == 0 && out[2] == 0 &&
+                   out[3] == 255,
+               "read_rgba8: a block format is decoded");
+        t->pixels.resize(4);
+        expect(!t->read_rgba8(0, 0, 1, 1, out), "read_rgba8: too few block bytes");
+    }
 
     // A CPU write ends a pending lazy load, so the asset's data can't overwrite it later.
     {

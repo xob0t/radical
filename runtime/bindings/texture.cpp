@@ -150,7 +150,7 @@ RADICAL_ICALL("UnityEngine.Texture::GetDataHeight_Injected(System.IntPtr)", int3
 
 RADICAL_ICALL("UnityEngine.Texture::get_isReadable_Injected(System.IntPtr)", bool, texture_get_is_readable, (intptr_t self)) {
     auto* t = object_cast<Texture2D>(self);
-    return t && t->readable;
+    return t && t->is_readable();
 }
 
 RADICAL_ICALL("UnityEngine.Texture::set_filterMode_Injected(System.IntPtr,UnityEngine.FilterMode)", void,
@@ -232,7 +232,85 @@ RADICAL_ICALL("UnityEngine.Texture2D::ReinitializeWithTextureFormatImpl_Injected
 
 RADICAL_ICALL("UnityEngine.Texture2D::get_isReadable_Injected(System.IntPtr)", bool, texture2d_get_is_readable, (intptr_t self)) {
     auto* t = object_cast<Texture2D>(self);
-    return t && t->readable;
+    return t && t->is_readable();
+}
+
+// --- reading pixels --------------------------------------------------------------------------
+// Unity's GetPixels, GetPixels32 and GetRawTextureData go to native code without a managed isReadable check; native
+// code throws Texture.CreateNonReadableException's UnityException for a texture that isn't readable. GetPixel and
+// GetPixelBilinear check in managed code first.
+
+namespace {
+
+[[noreturn]] void throw_not_readable(const Texture2D* t) {
+    managed::raise("UnityEngine", "UnityException",
+                   "Texture '" + t->name + "' is not readable, the texture memory can not be accessed from scripts. You "
+                   "can make the texture readable in the Texture Import Settings.");
+}
+
+// The texels of mip 0 a script reads, or false (logged) for what this doesn't read: other mips, formats read_rgba8
+// doesn't take, a region outside the texture.
+bool read_for_script(Texture2D* t, int x, int y, int w, int h, int mip, const char* what, std::vector<uint8_t>& rgba) {
+    if (!t->is_readable()) throw_not_readable(t);
+    if (mip == 0 && t->read_rgba8(x, y, w, h, rgba)) return true;
+    RWARN("texture", "%s: '%s' mip %d (%d,%d %dx%d) of format %d isn't read", what, t->name.c_str(), mip, x, y, w, h,
+          int(t->pixel_format));
+    return false;
+}
+
+struct Color32 {
+    uint8_t r, g, b, a;
+};
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Texture2D::GetPixels_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,System.Int32)",
+              Il2CppArray*, texture2d_get_pixels,
+              (intptr_t self, int32_t x, int32_t y, int32_t w, int32_t h, int32_t mip)) {
+    auto* t = object_cast<Texture2D>(self);
+    std::vector<uint8_t> rgba;
+    if (!t || !read_for_script(t, x, y, w, h, mip, "GetPixels", rgba)) return nullptr;
+    static Il2CppClass* color = managed::find_class("UnityEngine", "Color");
+    if (!color) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(color, rgba.size() / 4);
+    auto* out = static_cast<Color*>(managed::array_data(arr));
+    for (size_t i = 0; i < rgba.size() / 4; i++)
+        out[i] = {rgba[4 * i] / 255.0f, rgba[4 * i + 1] / 255.0f, rgba[4 * i + 2] / 255.0f, rgba[4 * i + 3] / 255.0f};
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Texture2D::GetPixels32_Injected(System.IntPtr,System.Int32)", Il2CppArray*,
+              texture2d_get_pixels32, (intptr_t self, int32_t mip)) {
+    auto* t = object_cast<Texture2D>(self);
+    std::vector<uint8_t> rgba;
+    if (!t || !read_for_script(t, 0, 0, t->width, t->height, mip, "GetPixels32", rgba)) return nullptr;
+    static Il2CppClass* color32 = managed::find_class("UnityEngine", "Color32");
+    if (!color32) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(color32, rgba.size() / 4);
+    std::memcpy(managed::array_data(arr), rgba.data(), rgba.size());
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Texture2D::GetPixelImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color&)",
+              void, texture2d_get_pixel, (intptr_t self, int32_t image, int32_t mip, int32_t x, int32_t y, Color* c)) {
+    auto* t = object_cast<Texture2D>(self);
+    if (!c) return;
+    *c = {0, 0, 0, 0};
+    if (!t || t->width <= 0 || t->height <= 0) return;
+    // Out-of-range coordinates clamp (the default wrap mode's answer).
+    std::vector<uint8_t> rgba;
+    if (!read_for_script(t, std::clamp(x, 0, t->width - 1), std::clamp(y, 0, t->height - 1), 1, 1, mip, "GetPixel",
+                         rgba))
+        return;
+    *c = {rgba[0] / 255.0f, rgba[1] / 255.0f, rgba[2] / 255.0f, rgba[3] / 255.0f};
+}
+
+RADICAL_ICALL("UnityEngine.Texture2D::GetRawTextureData_Injected(System.IntPtr)", Il2CppArray*,
+              texture2d_get_raw_texture_data, (intptr_t self)) {
+    auto* t = object_cast<Texture2D>(self);
+    if (t && !t->is_readable()) throw_not_readable(t);
+    if (t) RWARN("texture", "GetRawTextureData: '%s' isn't read (not implemented)", t->name.c_str());
+    return nullptr;
 }
 
 RADICAL_ICALL("UnityEngine.Texture2D::get_format_Injected(System.IntPtr)", int32_t, texture2d_get_format, (intptr_t self)) {

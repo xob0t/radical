@@ -50,6 +50,13 @@ Il2CppClass* find_class(const char* ns, const char* name) {
     return nullptr;
 }
 
+void raise(const char* ns, const char* name, const std::string& message) {
+    Il2CppClass* k = find_class(ns, name);
+    const Il2CppImage* image = k ? il2cpp::il2cpp_class_get_image(k) : find_image("mscorlib.dll");
+    il2cpp::il2cpp_raise_exception(il2cpp::il2cpp_exception_from_name_msg(image, ns, name, message.c_str()));
+    std::abort();  // il2cpp_raise_exception unwinds into managed code and never returns
+}
+
 Il2CppClass* find_class(const char* image, const char* ns, const char* name) {
     collect_images();
     for (const Image& img : g_images)

@@ -34,9 +34,10 @@ bool open_for_data(const std::string& data_dir, const std::string& explicit_path
 void close();
 
 // Whether the pack lists the readable asset (file, path ID), already read as `asset`, as one the port approved (the
-// manifest's kApprovedReadable), and the asset is the one the pack was made from. The port declares the game never
-// reads or writes its pixels on the CPU, so the texture is created not readable (isReadable false, as for an asset
-// imported without Read/Write) and is substituted like any other.
+// manifest's kApprovedReadable), and the asset's fields are the ones the pack was made from. The port declares the
+// game never reads or writes its pixels on the CPU. The texture stays readable until load() uses its stored texels,
+// which makes it not readable (isReadable false, as for an asset imported without Read/Write); a substitution
+// load() refuses leaves it readable with its own data.
 bool approved_readable(const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset);
 
 // The stored size of the texture (asset file, path ID) the pack lists, for _TexelSize before its texels are read.
@@ -57,7 +58,8 @@ using SourceReader = std::function<bool(std::vector<uint8_t>&)>;
 // and its stream range or inline size; in data bound to the pack, inline data may be 0 bytes, which the stager cut) and not readable (its pixels are the game's to read and write) unless the pack
 // marks it approved readable, which it must then be (approved_readable()). With data that
 // isn't bound to the pack, read_source's bytes must have the manifest's SHA-256 of the asset's texels. The stored
-// bytes' SHA-256 is checked and LZ4 decodes to exactly the texels' bytes. Failed leaves `tex` as it was.
+// bytes' SHA-256 is checked and LZ4 decodes to exactly the texels' bytes. Loaded also clears `tex.readable`; Failed
+// leaves `tex` as it was.
 Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset,
           const SourceReader& read_source);
 

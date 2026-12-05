@@ -48,6 +48,9 @@ extern Classes classes;
 bool init();
 
 Il2CppClass* find_class(const char* ns, const char* name);
+// Throws a managed exception of class ns.name with `message` out of the icall that calls it, as Unity's native code
+// throws one (Texture.GetPixels on a texture that isn't readable). It doesn't return.
+[[noreturn]] void raise(const char* ns, const char* name, const std::string& message);
 Il2CppClass* find_class(const char* image, const char* ns, const char* name);
 // A loaded image by file name ("UnityEngine.CoreModule.dll"), or null.
 const Il2CppImage* find_image(const char* name);
