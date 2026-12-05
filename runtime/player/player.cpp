@@ -1317,9 +1317,13 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
             tr.initial_active = target->active;
             tr.captured_initial = true;
         }
+        // At the timeline's end (Hold, or the last evaluation before None stops it) a clip that runs to the end is
+        // still on, as in Unity: an activation clip reaching the end of a cutscene leaves its object active (with
+        // LeaveAsIs, what Rubinite's TutorialLevel opening does with the level's scene objects).
+        const bool at_end = pd->duration > 0.0 && cur_time >= pd->duration;
         bool active = false;
         for (const auto& clip : tr.clips) {
-            if (cur_time >= clip.start && cur_time < clip.end) {
+            if (cur_time >= clip.start && (cur_time < clip.end || (at_end && clip.end >= pd->duration - 1e-6))) {
                 active = true;
                 break;
             }
