@@ -341,6 +341,12 @@ if(WIN32)
   target_compile_options(radical_rect_dimensions_test PRIVATE -Wall -Wextra)
   target_link_options(radical_rect_dimensions_test PRIVATE -static)
   add_test(NAME rect_dimensions COMMAND radical_rect_dimensions_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Camera lens icalls (clip planes, physical properties, lens shift) and the projection.
+  add_executable(radical_camera_lens_test tests/render/camera_lens_test.cpp)
+  target_link_libraries(radical_camera_lens_test PRIVATE radical_runtime)
+  target_compile_options(radical_camera_lens_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_camera_lens_test PRIVATE -static)
+  add_test(NAME camera_lens COMMAND radical_camera_lens_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # Mesh assets from a synthetic serialized mesh (render/mesh_decode.h).
   add_executable(radical_mesh_decode_test tests/render/mesh_decode_test.cpp)
   target_link_libraries(radical_mesh_decode_test PRIVATE radical_runtime)

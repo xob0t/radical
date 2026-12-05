@@ -240,6 +240,8 @@ public:
     // Camera.allowHDR: with image effects, the camera draws into a half-float target where the device has them
     // (render::camera_effect_format).
     bool allow_hdr = true;
+    bool use_physical_properties = false;
+    Vector2 lens_shift{0, 0};  // a physical perspective camera's, in sensor sizes
 };
 
 class MonoBehaviour final : public Behaviour {
