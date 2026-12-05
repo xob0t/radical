@@ -1,6 +1,6 @@
 // BoxCollider (3D) as data (bindings/box_collider.h), linked against the whole runtime: Collider.ClosestPoint for a
 // box under a moved, rotated and non-uniformly scaled Transform, inside and outside, and the Collider / BoxCollider
-// icalls that read and write its data.
+// icalls that read and write its data; a disabled collider, or one on an inactive GameObject, is out of the scene.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -78,8 +78,29 @@ int main() {
     set_center(intptr_t(box), &c0);
     expect(near(box->center, c0), "BoxCollider.center = ...");
     expect(get_enabled(intptr_t(box)) && !get_trigger(intptr_t(box)), "Collider.enabled, isTrigger");
+    auto get_bounds = icall<void (*)(intptr_t, Vector3*)>("UnityEngine.Collider::get_bounds_Injected(System.IntPtr,UnityEngine.Bounds&)");
+    if (!get_bounds) return 1;
+    Vector3 bounds[2];
+    get_bounds(intptr_t(box), bounds);
+    // The centred box now: box space x in [-1, 1], y in [-2, 2], z in [-3, 3]; world x = 10 - y, world y = 2x.
+    expect(near(bounds[0], {10, 0, 0}) && near(bounds[1], {2, 2, 3}), "Collider.bounds: the world box around the corners");
+
     set_enabled(intptr_t(box), false);
     expect(!box->enabled && !get_enabled(intptr_t(box)), "Collider.enabled = false");
+    closest(intptr_t(box), &far, &got);
+    expect(near(got, far), "a disabled collider's ClosestPoint is the position given");
+    get_bounds(intptr_t(box), bounds);
+    expect(near(bounds[0], {0, 0, 0}) && near(bounds[1], {0, 0, 0}), "a disabled collider's bounds are empty");
+
+    set_enabled(intptr_t(box), true);
+    go->active = false;
+    closest(intptr_t(box), &far, &got);
+    expect(near(got, far), "on an inactive GameObject, ClosestPoint is the position given");
+    get_bounds(intptr_t(box), bounds);
+    expect(near(bounds[0], {0, 0, 0}) && near(bounds[1], {0, 0, 0}), "on an inactive GameObject, the bounds are empty");
+    go->active = true;
+    get_bounds(intptr_t(box), bounds);
+    expect(near(bounds[1], {2, 2, 3}), "active again: the bounds are back");
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

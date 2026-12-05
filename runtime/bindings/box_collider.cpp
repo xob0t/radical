@@ -16,8 +16,13 @@
 
 namespace radical {
 
+bool box_collider_in_scene(const BoxCollider* c) {
+    return c && !c->is_destroyed() && c->enabled && c->game_object && player::active_in_hierarchy(c->game_object);
+}
+
 Vector3 box_collider_closest_point(const BoxCollider* c, const Vector3& world) {
-    const Transform* t = c && c->game_object ? c->game_object->transform() : nullptr;
+    if (!box_collider_in_scene(c)) return world;
+    const Transform* t = c->game_object->transform();
     if (!t) return world;
     // In the box's own space the box is axis aligned and the scale is per axis, so clamping each axis is exact.
     const Vector3 p = t->inverse_transform_point(world);
@@ -27,6 +32,24 @@ Vector3 box_collider_closest_point(const BoxCollider* c, const Vector3& world) {
                     std::clamp(p.z, c->center.z - h.z, c->center.z + h.z)};
     if (q.x == p.x && q.y == p.y && q.z == p.z) return world;  // inside: the point itself, as PhysX answers
     return t->transform_point(q);
+}
+
+void box_collider_bounds(const BoxCollider* c, Vector3& center, Vector3& extents) {
+    center = extents = {0, 0, 0};
+    if (!box_collider_in_scene(c)) return;
+    const Transform* t = c->game_object->transform();
+    if (!t) return;
+    Vector3 lo{INFINITY, INFINITY, INFINITY}, hi{-INFINITY, -INFINITY, -INFINITY};
+    for (int i = 0; i < 8; i++) {
+        const Vector3 corner{c->center.x + c->size.x * ((i & 1) ? 0.5f : -0.5f),
+                             c->center.y + c->size.y * ((i & 2) ? 0.5f : -0.5f),
+                             c->center.z + c->size.z * ((i & 4) ? 0.5f : -0.5f)};
+        const Vector3 w = t->transform_point(corner);
+        lo = {std::min(lo.x, w.x), std::min(lo.y, w.y), std::min(lo.z, w.z)};
+        hi = {std::max(hi.x, w.x), std::max(hi.y, w.y), std::max(hi.z, w.z)};
+    }
+    center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    extents = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
 }
 
 namespace {
@@ -119,25 +142,11 @@ RADICAL_ICALL("UnityEngine.Collider::ClosestPoint_Injected(System.IntPtr,UnityEn
     if (BoxCollider* c = box(self); c && position) *ret = box_collider_closest_point(c, *position);
 }
 
-// Bounds: center, extents (the box's corners in world space, axis aligned).
+// Bounds: center, extents (empty for a collider out of the scene).
 RADICAL_ICALL("UnityEngine.Collider::get_bounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void, collider_get_bounds,
               (intptr_t self, Vector3* ret)) {
     if (!ret) return;
-    ret[0] = ret[1] = {0, 0, 0};
-    BoxCollider* c = box(self);
-    const Transform* t = c && c->game_object ? c->game_object->transform() : nullptr;
-    if (!t) return;
-    Vector3 lo{INFINITY, INFINITY, INFINITY}, hi{-INFINITY, -INFINITY, -INFINITY};
-    for (int i = 0; i < 8; i++) {
-        const Vector3 corner{c->center.x + c->size.x * ((i & 1) ? 0.5f : -0.5f),
-                             c->center.y + c->size.y * ((i & 2) ? 0.5f : -0.5f),
-                             c->center.z + c->size.z * ((i & 4) ? 0.5f : -0.5f)};
-        const Vector3 w = t->transform_point(corner);
-        lo = {std::min(lo.x, w.x), std::min(lo.y, w.y), std::min(lo.z, w.z)};
-        hi = {std::max(hi.x, w.x), std::max(hi.y, w.y), std::max(hi.z, w.z)};
-    }
-    ret[0] = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
-    ret[1] = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
+    box_collider_bounds(box(self), ret[0], ret[1]);
 }
 
 // --- BoxCollider ------------------------------------------------------------------------------------------------
