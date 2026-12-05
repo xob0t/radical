@@ -1289,8 +1289,8 @@ void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
     }
 }
 
-// The director let go of what its AnimationTracks drove (stopped, re-parsed or rebound): those Animators get
-// their values from before back.
+// The director let go of what its AnimationTracks drove (stopped, re-parsed or rebound): those Animators keep their
+// last pose, and one with a controller hands back to it (anim::release_timeline).
 void release_animation_tracks(PlayableDirector* pd) {
     const int32_t pd_id = pd->instance_id;
     std::vector<int32_t> animators;
@@ -2680,13 +2680,26 @@ void new_graph(PlayableDirector* pd) {
     pd->graph_active = true;
 }
 
-// The outgoing graph's end, as Unity's ActivationMixerPlayable.OnPlayableDestroy does when a graph is destroyed (by
-// Stop, RebuildGraph or the director's destruction): each ActivationTrack's post-playback state (Active, Inactive,
-// Revert; LeaveAsIs does nothing), then its AnimationTracks let go of their Animators (what they animated keeps its
-// last value). Targets being destroyed or in a scene being unloaded are left alone. False when the director went away
-// during the callbacks.
+// The outgoing graph's end (Stop, RebuildGraph or the director's destruction). First, the pose the last evaluation
+// set and the animation update hasn't applied yet reaches the Animators: Unity's graph writes its animation output in
+// the evaluation itself, so wrap mode None's last evaluation at the end shows the end pose before the director stops,
+// whatever the frame rate. Then, as Unity's ActivationMixerPlayable.OnPlayableDestroy does, each ActivationTrack's
+// post-playback state (Active, Inactive, Revert; LeaveAsIs does nothing), then its AnimationTracks let go of their
+// Animators (anim::release_timeline). Targets being destroyed or in a scene being unloaded are left alone. False when
+// the director went away during the callbacks.
 bool release_graph(PlayableDirector* pd) {
     const int32_t pd_id = pd->instance_id;
+    {
+        std::vector<int32_t> animators;
+        for (const auto& tr : pd->animation_tracks) animators.push_back(tr.animator_id);
+        for (int32_t aid : animators) {
+            auto* a = dynamic_cast<Animator*>(find_object(aid));
+            if (a && anim::timeline_director(a) == pd_id && a->game_object &&
+                !g_unloading_scenes.count(a->game_object->scene_handle))
+                anim::apply_timeline_now(a);
+            if (live_director(pd_id) != pd) return false;
+        }
+    }
     // A snapshot: SetActive callbacks may rebuild or clear the tracks (playableAsset = null, Evaluate).
     const std::vector<PlayableDirector::ActivationTrackState> tracks = pd->activation_tracks;
     for (auto& tr : pd->activation_tracks) tr.captured_initial = false;
