@@ -44,6 +44,10 @@
 #include "core/object.h"
 #include "render/sprite.h"
 
+namespace radical::render {
+class Mesh;
+}
+
 namespace radical::particles {
 
 // --- Curves and gradients ---------------------------------------------------------------------------------------
@@ -446,6 +450,11 @@ bool renderer_visible(const ParticleSystemRenderer* r);
 Vector3 renderer_sort_position(const ParticleSystemRenderer* r);
 // Draws a renderer's particles for the current camera (render::current_camera()).
 void draw_renderer(const ParticleSystemRenderer* r);
+// ParticleSystemRenderer.BakeMesh: the quads draw_renderer would draw for `camera` (null: facing down +z) into `out`
+// (positions, Color32 colours, uv0, one triangle list), whether or not the renderer is enabled. options is
+// ParticleSystemBakeMeshOptions: 1 BakeRotationAndScale, 2 BakePosition; without both the vertices are in the
+// transform's local space. Mesh render mode and None bake an empty mesh. False only without a mesh.
+bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t options, render::Mesh* out);
 
 // Components for AddComponent and Instantiate.
 Component* clone_component(const Component* src);

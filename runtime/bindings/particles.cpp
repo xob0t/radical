@@ -14,6 +14,7 @@
 #include "core/log.h"
 #include "particles/particles.h"
 #include "player/player.h"
+#include "render/objects.h"
 #include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -746,6 +747,17 @@ RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::set_flip_Injected(System.IntP
 RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_trailMaterial_Injected(System.IntPtr)", intptr_t,
               psr_get_trail_material, (intptr_t self)) {
     return 0;
+}
+// BakeMesh(mesh, camera, options): the quads the renderer draws, into the mesh (particles/particles.h bake_mesh).
+RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::BakeMesh_Injected(System.IntPtr,System.IntPtr,System.IntPtr,UnityEngine.ParticleSystemBakeMeshOptions)",
+              void, psr_bake_mesh, (intptr_t self, intptr_t mesh, intptr_t camera, int32_t options)) {
+    bake_mesh(object_cast<ParticleSystemRenderer>(self), object_cast<Camera>(camera), options,
+              object_cast<render::Mesh>(mesh));
+}
+// BakeTrailsMesh: trails aren't simulated, so an empty mesh.
+RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::BakeTrailsMesh_Injected(System.IntPtr,System.IntPtr,System.IntPtr,UnityEngine.ParticleSystemBakeMeshOptions)",
+              void, psr_bake_trails_mesh, (intptr_t self, intptr_t mesh, intptr_t camera, int32_t options)) {
+    if (auto* m = object_cast<render::Mesh>(mesh)) m->clear(false);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_mesh_Injected(System.IntPtr)", intptr_t, psr_get_mesh,
               (intptr_t self)) {
