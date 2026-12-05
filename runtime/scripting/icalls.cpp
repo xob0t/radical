@@ -11,14 +11,13 @@
 #include "core/log.h"
 #include "core/object.h"
 #include "scripting/abi.h"
+#include "scripting/icalls_internal.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 
 namespace radical::icalls {
 
-namespace {
-
-Registration* g_registrations = nullptr;
+namespace detail {
 // Fixed once bind_all returns: the icalls, their implementations and MethodInfos, by index.
 std::vector<Icall> g_icalls;
 std::vector<void*> g_targets;  // per icall: the implementation, or null for stubs
@@ -26,12 +25,17 @@ std::vector<const MethodInfo*> g_method_infos;  // per icall
 // Per icall, bumped by any thread that calls it: its call count. Atomic, so it neither tears (a 64-bit counter on
 // 32-bit ARM) nor loses counts. Made in bind_all before any thunk is registered.
 std::unique_ptr<std::atomic<uint64_t>[]> g_calls;
-
 // The first-call records (Icall's first_* fields) and order counter are shared by the managed threads,
 // under g_first. Only the thread whose count went from 0 writes a record, once. The stack walk and the
 // log line are outside the lock.
 std::mutex g_first;
 int g_next_order = 0;
+}  // namespace detail
+using namespace detail;
+
+namespace {
+
+Registration* g_registrations = nullptr;
 uintptr_t g_game_base = 0, g_game_size = 0;
 
 // The current phase lives in a ring of fixed buffers published by an atomic index, with a per-slot

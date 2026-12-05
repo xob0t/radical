@@ -1,0 +1,292 @@
+// Contract tests of a PlayableDirector's playback as cutscenes depend on it (player/player.cpp's director_*, and the
+// AnimationTrack pose animation/animator.cpp applies), headless with no managed runtime: the tracks stand for a parsed
+// TimelineAsset (tracks_parsed), an ActivationTrack's target and an AnimationTrack's Animator are plain scene objects.
+// director_test.cpp covers the graph handle and the time step; this covers what the tracks do to the scene:
+// - Play -> Stop -> Play again: a Stop while an activation clip is on runs its post-playback (Revert) and releases
+//   the Animator's binding; the second Play starts from initialTime and drives the tracks again;
+// - RebuildGraph while playing: the old graph's post-playback runs and its binding is released, time and playback
+//   stay, and the next evaluation drives the tracks again;
+// - a scene unloading under a playing director: the graph goes, a target in another scene gets its post-playback,
+//   an Animator in another scene is released (a target in the unloading scene is skipped: it is going);
+// - wrap modes at the end: Hold keeps the last frame (activation on, the pose at the clip's end), None evaluates the
+//   end once then stops (post-playback, binding released), Loop starts over (activation and pose from the start);
+// - AnimationTrack root curves (main): a clip's root position curve sets the bound Transform's position as recorded,
+//   also on an Animator with applyRootMotion (no root motion under a director).
+// Where a released Animator's Transform ends up is not asserted: Radical writes the values from before the director
+// back, but an Animator without a controller may keep its last pose in Unity. TODO: assert it once a Unity-recorded
+// reference exists (a Unity 6000.x player's Transform of a controller-less Animator bound to an AnimationTrack, the
+// frame after PlayableDirector.Stop, RebuildGraph, None's end and the director's scene unloading).
+//   Track and clip offsets (position/rotation), removeStartOffset and override-track offsets come with radical#151:
+//   see the TODO(#151) block at the end of main().
+#include <cfloat>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <vector>
+
+#include "animation/animation.h"
+#include "animation/data.h"
+#include "core/object.h"
+#include "player/player.h"
+
+namespace {
+
+using namespace radical;
+
+int g_failures = 0;
+
+void expect(bool ok, const char* what) {
+    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) g_failures++;
+}
+
+bool near(double a, double b, double eps = 1e-3) { return std::fabs(a - b) <= eps; }
+
+GameObject* make_go(const char* name, bool active = true, int32_t scene = 0) {
+    auto* go = new GameObject();
+    go->name = name;
+    go->add_component(new Transform());
+    go->active = active;
+    go->scene_handle = scene;
+    return go;
+}
+
+// One streamed curve's keys (time, value), linear between them (animator_test.cpp's helper).
+void add_curve(anim::ClipData& d, const std::vector<std::pair<float, float>>& keys) {
+    const uint32_t curve = uint32_t(d.seg_begin.empty() ? 0 : d.seg_begin.size() - 1);
+    if (d.seg_begin.empty()) d.seg_begin.push_back(0);
+    d.segs.push_back({-FLT_MAX, 0, 0, 0, keys.front().second});
+    for (size_t i = 0; i < keys.size(); i++) {
+        float slope = 0;
+        if (i + 1 < keys.size())
+            slope = (keys[i + 1].second - keys[i].second) / (keys[i + 1].first - keys[i].first);
+        d.segs.push_back({keys[i].first, 0, 0, slope, keys[i].second});
+    }
+    d.seg_begin.push_back(uint32_t(d.segs.size()));
+    d.streamed_count = curve + 1;
+}
+
+// A 2 s clip whose root position curve walks x from 0 to 2 (y and z stay 0), as a recorded path is.
+AnimationClip* walk_clip() {
+    auto d = std::make_shared<anim::ClipData>();
+    anim::Binding b;
+    b.path = 0;
+    b.attribute = anim::kTransformPosition;
+    b.type_id = 4;
+    b.curves = 3;
+    b.first_curve = 0;
+    d->bindings.push_back(b);
+    add_curve(*d, {{0.0f, 0.0f}, {2.0f, 2.0f}});
+    add_curve(*d, {{0.0f, 0.0f}});
+    add_curve(*d, {{0.0f, 0.0f}});
+    d->has_root_curve = true;
+    d->root_binding = 0;
+    d->start = 0;
+    d->stop = 2.0f;
+    auto* c = new AnimationClip();
+    c->name = "Walk";
+    c->length = 2.0f;
+    c->data = std::move(d);
+    return c;
+}
+
+// An Animator without a controller (as Timeline binds one) on a GameObject resting at x = 5.
+Animator* actor(const char* name, int32_t scene = 0, bool root_motion = false) {
+    GameObject* go = make_go(name, true, scene);
+    go->transform()->set_local_position({5, 0, 0});
+    auto* a = new Animator();
+    go->add_component(a);
+    a->apply_root_motion = root_motion;
+    a->ensure_initialized();
+    return a;
+}
+
+float x_of(Animator* a) { return a->game_object->transform()->local_position.x; }
+
+// The director let go of the Animator (no pose of its own any more); see the TODO at the top for its Transform.
+bool released(Animator* a) { return !a->timeline; }
+
+// A director whose clips end at `duration` (a BasedOnClips TimelineAsset, so it ends one tick before them, as Unity's
+// does: timeline_asset_duration): an ActivationTrack clip over [on_from, on_to) on `target` with its post-playback
+// state (0 Active, 1 Inactive, 2 Revert, 3 LeaveAsIs), and an AnimationTrack playing `clip` over [0, duration) on
+// `animator` (either may be null).
+PlayableDirector* director(double duration, GameObject* owner, GameObject* target, int32_t post, double on_from,
+                           double on_to, Animator* animator, AnimationClip* clip) {
+    auto* pd = new PlayableDirector();
+    if (owner) owner->add_component(pd);
+    pd->tracks_parsed = true;
+    pd->duration = player::timeline_asset_duration(0, 0.0, duration);
+    pd->wrap_mode = 0;
+    pd->update_mode = 3;  // Manual: only the test moves it
+    if (target) {
+        PlayableDirector::ActivationTrackState t;
+        t.target_id = target->instance_id;
+        t.post_playback_state = post;
+        t.clips.push_back({on_from, on_to});
+        pd->activation_tracks.push_back(t);
+    }
+    if (animator && clip) {
+        PlayableDirector::AnimationTrackState tr;
+        tr.animator_id = animator->instance_id;
+        PlayableDirector::AnimationClipState c;
+        c.start = 0.0;
+        c.end = duration;
+        c.clip_id = clip->instance_id;
+        tr.layers.push_back({c});
+        pd->animation_tracks.push_back(tr);
+    }
+    return pd;
+}
+
+// The animation update, where a director's pose reaches its Animators.
+void animate() { anim::update(0.0f, 0.0f, 1.0f); }
+
+}  // namespace
+
+int main() {
+    AnimationClip* walk = walk_clip();
+
+    // 1. Play -> Stop -> Play again.
+    {
+        GameObject* owner = make_go("cutscene");
+        GameObject* prop = make_go("prop", false);
+        Animator* a = actor("actor");
+        PlayableDirector* pd = director(2.0, owner, prop, 2 /* Revert */, 0.0, 1.0, a, walk);
+        pd->initial_time = 0.5;
+        player::director_play(pd);
+        animate();
+        expect(prop->active && near(x_of(a), 0.5), "Play: from initialTime, activation on and the pose at 0.5");
+        player::director_advance(pd, 0.25);
+        animate();
+        expect(near(pd->time, 0.75) && prop->active && near(x_of(a), 0.75) && !released(a),
+               "advance: the clip still on, the pose at 0.75");
+        player::director_stop(pd);
+        animate();
+        expect(pd->play_state == 0 && near(pd->time, 0.0), "Stop: stopped at time 0");
+        expect(!prop->active, "Stop while the clip is on: Revert puts the target back as it was before Play (inactive)");
+        expect(released(a), "Stop: the graph releases its Animator binding");
+        player::director_play(pd);
+        animate();
+        expect(pd->play_state == 1 && near(pd->time, 0.5) && prop->active && near(x_of(a), 0.5),
+               "Play again: from initialTime, activation on again, the pose again");
+        expect(player::director_of_graph(player::director_graph(pd)) == pd, "Play again: a valid graph");
+        player::director_stop(pd);
+    }
+
+    // 2. RebuildGraph while playing.
+    {
+        GameObject* owner = make_go("cutscene");
+        GameObject* prop = make_go("prop", false);
+        Animator* a = actor("actor");
+        PlayableDirector* pd = director(2.0, owner, prop, 1 /* Inactive */, 0.0, 2.0, a, walk);
+        player::director_play(pd);
+        player::director_advance(pd, 0.75);
+        animate();
+        const bool before = prop->active && near(x_of(a), 0.75);
+        player::director_rebuild_graph(pd);
+        animate();
+        expect(before && !prop->active && released(a),
+               "RebuildGraph: the old graph's post-playback runs (Inactive) and its Animator binding is released");
+        expect(pd->play_state == 1 && near(pd->time, 0.75), "RebuildGraph: time and playback stay");
+        // The rebuilt graph re-reads the asset; here the same tracks stand for it.
+        pd->tracks_parsed = true;
+        player::director_advance(pd, 0.25);
+        animate();
+        expect(prop->active && near(x_of(a), 1.0) && !released(a),
+               "after RebuildGraph the next evaluation drives the tracks again");
+        player::director_stop(pd);
+    }
+
+    // 3. A scene unloading under a playing director.
+    {
+        const int32_t keep = player::add_empty_scene_for_test("Keep");
+        const int32_t gone = player::add_empty_scene_for_test("Gone");
+        GameObject* owner = make_go("cutscene", true, gone);
+        GameObject* inside = make_go("inside", false, gone);
+        GameObject* outside = make_go("outside", false, keep);
+        Animator* a = actor("actor", keep);
+        PlayableDirector* pd = director(2.0, owner, outside, 1 /* Inactive */, 0.0, 2.0, a, walk);
+        PlayableDirector::ActivationTrackState in_track;
+        in_track.target_id = inside->instance_id;
+        in_track.post_playback_state = 0;  // Active: skipped, its object is being destroyed with the scene
+        in_track.clips.push_back({0.0, 2.0});
+        pd->activation_tracks.push_back(in_track);
+        player::director_play(pd);
+        player::director_advance(pd, 0.5);
+        animate();
+        const bool playing = outside->active && inside->active && near(x_of(a), 0.5);
+        const int32_t pd_id = pd->instance_id;
+        const player::PlayableGraphHandle g = player::director_graph(pd);
+        expect(player::unload_scene_runtime(gone), "the director's scene unloads");
+        animate();
+        expect(playing && !find_object(pd_id) && !player::director_of_graph(g), "the director and its graph are gone");
+        expect(!outside->active, "a target in another scene gets its post-playback (Inactive)");
+        expect(released(a), "an Animator in another scene is released");
+        player::unload_scene_runtime(keep);
+    }
+
+    // 4. Wrap modes at the end: what the tracks show.
+    for (int32_t wrap : {0, 2, 1}) {
+        GameObject* owner = make_go("cutscene");
+        GameObject* last = make_go("last", false);
+        Animator* a = actor("actor");
+        // The activation clip runs to the end; the director is 2 s long.
+        PlayableDirector* pd = director(2.0, owner, last, 1 /* Inactive */, 1.5, 2.0, a, walk);
+        pd->wrap_mode = wrap;
+        player::director_play(pd);
+        player::director_advance(pd, 1.75);
+        animate();
+        const bool mid = last->active && near(x_of(a), 1.75);
+        if (wrap == 0) {
+            player::director_advance(pd, 1.0);
+            animate();
+            expect(mid && pd->play_state == 1 && near(pd->time, 2.0) && last->active && near(x_of(a), 2.0),
+                   "Hold: past the end it keeps the last frame: the clip running to the end still on, the pose at the "
+                   "clip's end");
+        } else if (wrap == 2) {
+            player::director_advance(pd, 1.0);
+            animate();
+            expect(mid && pd->play_state == 0 && !last->active && released(a),
+                   "None: past the end it stops: post-playback (Inactive), the Animator binding released");
+        } else {
+            player::director_advance(pd, 0.5);  // 2.25 -> 0.25
+            animate();
+            expect(mid && pd->play_state == 1 && near(pd->time, 0.25) && !last->active && near(x_of(a), 0.25),
+                   "Loop: past the end it starts over: activation and pose from the start");
+        }
+        player::director_stop(pd);
+    }
+
+    // 5. AnimationTrack root curves (no offsets on main).
+    {
+        GameObject* owner = make_go("cutscene");
+        Animator* plain = actor("plain");
+        Animator* motion = actor("root-motion", 0, true);
+        PlayableDirector* pd = director(2.0, owner, nullptr, 0, 0, 0, plain, walk);
+        PlayableDirector::AnimationTrackState tr = pd->animation_tracks[0];
+        tr.animator_id = motion->instance_id;
+        pd->animation_tracks.push_back(tr);
+        player::director_play(pd);
+        player::director_advance(pd, 1.5);
+        animate();
+        expect(near(x_of(plain), 1.5), "a root position curve sets the bound Transform's position as recorded");
+        expect(near(x_of(motion), 1.5), "applyRootMotion doesn't turn it into motion under a director");
+        animate();
+        expect(near(x_of(motion), 1.5), "the pose holds while the director gives no new one");
+        player::director_stop(pd);
+        animate();
+        expect(released(plain) && released(motion), "Stop releases both bindings");
+
+        // TODO(#151): AnimationTrack root offsets. When radical#151 lands, add here, through the parser's composition
+        // (anim::timeline_root_offset) and the same director/actor helpers:
+        // - a track offset (m_Position (0, -7.11, -8)) moves the recorded path by it;
+        // - the track's Euler rotation composed over the clip's (Z-X-Y order) turns the path;
+        // - removeStartOffset plays the path relative to its first frame, under a 90-degree track rotation;
+        // - an override track takes its parent's offset mode and transform and keeps its own clip offsets;
+        // - a position-only clip turns the rest rotation; a rotation-only clip still gets the translation.
+    }
+
+    flush_graveyard();
+    std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
+    return g_failures ? 1 : 0;
+}
