@@ -138,6 +138,48 @@ public:
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
 
+// UnityEngine.U2D.SpriteShapeRenderer: draws the geometry a SpriteShapeController writes into its buffers through the
+// SpriteShapeModule's API (GetSegments / GetChannels / GetBounds wrap these arrays as NativeArrays;
+// bindings/sprite.cpp). The vertices are one array per channel. As in Unity, each segment's vertices and indices
+// follow the earlier segments', and its indices count from its own first vertex (the sum of the earlier
+// vertexCounts). Segment 0 is the fill (material 0, the fill texture from Prepare); the others are edges and corners
+// (material 1 when there is one, the texture of sprites[spriteIndex]). The colour tints every vertex.
+class SpriteShapeRenderer final : public Renderer {
+public:
+    SpriteShapeRenderer() : Renderer(ClassID::SpriteShapeRenderer, DeferRegister{}) { register_object(); }
+    ~SpriteShapeRenderer() override { begin_destroy(); }
+
+    struct Segment {  // UnityEngine.U2D.SpriteShapeSegment
+        int32_t geom_index = 0, index_count = 0, vertex_count = 0, sprite_index = -1;
+    };
+    static_assert(sizeof(Segment) == 16, "SpriteShapeSegment is 16 bytes");
+
+    Color color{1, 1, 1, 1};
+    std::vector<uint16_t> indices;
+    std::vector<Vector3> positions;
+    std::vector<Vector2> uv0;
+    std::vector<Vector3> normals;
+    std::vector<Vector4> tangents;
+    struct Rgba8 {  // UnityEngine.Color32
+        uint8_t r = 255, g = 255, b = 255, a = 255;
+    };
+    std::vector<Rgba8> colors;  // used when the controller asks for the colour channel
+    bool has_colors = false;
+    std::vector<Segment> segments;
+    Texture2D* fill_texture = nullptr;
+    std::vector<Sprite*> sprites;
+    bool has_local_aabb = false;
+    Vector3 aabb_center{0, 0, 0}, aabb_extents{0, 0, 0};
+    Vector3 bounds[2] = {{0, 0, 0}, {0, 0, 0}};  // GetBounds(): one UnityEngine.Bounds (center, extents)
+    bool bounds_handed_out = false;              // GetBounds() was asked for: the controller writes it
+    uint32_t shader_user_value = 0;
+
+    // SetMeshDataCount / SetMeshChannelInfo: room for the vertices and indices, the channels in `channel_mask`
+    // (1 << VertexAttribute) beyond position, uv0 and the indices.
+    void set_mesh_data_count(int vertex_count, int index_count, uint32_t channel_mask);
+    void compute_local_bounds(Vector3& center, Vector3& extents) const override;
+};
+
 class SpriteMask final : public Renderer {
 public:
     SpriteMask() : Renderer(ClassID::SpriteMask, DeferRegister{}) { register_object(); }

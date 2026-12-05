@@ -88,6 +88,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 20: return {"UnityEngine", "Camera"};
         case 21: return {"UnityEngine", "Material"};
         case 23: return {"UnityEngine", "MeshRenderer"};
+        case 1971053207: return {"UnityEngine.U2D", "SpriteShapeRenderer"};
         case 25: return {"UnityEngine", "Renderer"};
         case 27: return {"UnityEngine", "Texture"};
         case 28: return {"UnityEngine", "Texture2D"};

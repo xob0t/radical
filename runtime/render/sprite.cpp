@@ -985,7 +985,149 @@ void draw_mesh_renderer(const MeshRenderer* mr) {
     }
 }
 
+// A SpriteShapeRenderer's segments (sprite.h), as Unity lays them out: segment i's vertices follow the earlier
+// segments' (its first vertex is the sum of their vertexCount) and its indices follow theirs, counted from its own
+// first vertex. Each draws only its own vertex range: the fill with material 0 and the fill texture, the others with
+// material 1 (0 when it has one) and their sprite's texture. A segment whose ranges don't fit the buffers, or with an
+// index past its vertices, is skipped (logged once).
+void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss) {
+    if (!ss || ss->is_destroyed() || !ss->enabled || ss->force_rendering_off || !ss->game_object) return;
+    Transform* t = ss->game_object->transform();
+    if (!t || ss->segments.empty() || ss->positions.empty() || ss->uv0.size() < ss->positions.size()) return;
+    static std::vector<Color> scratch_col;
+    static PropertySheet overrides;
+    const Matrix4 world = transform_local_to_world(t);
+    size_t first_index = 0, first_vertex = 0;
+    for (const SpriteShapeRenderer::Segment& seg : ss->segments) {
+        const size_t count = size_t(std::max(0, seg.index_count)), vcount = size_t(std::max(0, seg.vertex_count));
+        const size_t base = first_vertex, at = first_index;
+        first_index += count;
+        first_vertex += vcount;
+        if (!count || !vcount) continue;
+        if (at + count > ss->indices.size() || base + vcount > ss->positions.size()) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                RWARN("sprite", "SpriteShapeRenderer '%s': a segment runs past its buffers (%zu+%zu of %zu vertices, %zu+%zu of %zu "
+                      "indices): not drawn", ss->game_object->name.c_str(), base, vcount, ss->positions.size(), at, count,
+                      ss->indices.size());
+            }
+            break;
+        }
+        const uint16_t* idx = ss->indices.data() + at;
+        uint16_t top = 0;
+        for (size_t i = 0; i < count; i++) top = std::max(top, idx[i]);
+        if (top >= vcount) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                RWARN("sprite", "SpriteShapeRenderer '%s': a segment's index %u is past its %zu vertices: not drawn",
+                      ss->game_object->name.c_str(), unsigned(top), vcount);
+            }
+            continue;
+        }
+        const bool fill = seg.geom_index == 0;
+        Material* mat = ss->active_material(fill || ss->shared_materials.size() < 2 ? 0 : 1);
+        if (!mat) mat = default_sprite_material();
+        if (!mat) continue;
+        Texture* tex = nullptr;
+        if (fill) {
+            if (ss->fill_texture && !ss->fill_texture->is_destroyed()) tex = ss->fill_texture;
+        } else if (seg.sprite_index >= 0 && size_t(seg.sprite_index) < ss->sprites.size()) {
+            const Sprite* sp = ss->sprites[size_t(seg.sprite_index)];
+            if (sp && !sp->is_destroyed() && sp->texture && !sp->texture->is_destroyed()) tex = sp->texture;
+        }
+        scratch_col.resize(vcount);
+        for (size_t i = 0; i < vcount; i++) {
+            Color c = ss->color;
+            if (ss->has_colors && base + i < ss->colors.size()) {
+                const SpriteShapeRenderer::Rgba8& v = ss->colors[base + i];
+                c = {c.r * v.r / 255.0f, c.g * v.g / 255.0f, c.b * v.b / 255.0f, c.a * v.a / 255.0f};
+            }
+            scratch_col[i] = c;
+        }
+        TransientStream streams[3];
+        streams[0].attrib = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
+        streams[0].data = ss->positions.data() + base;
+        streams[0].stride = sizeof(Vector3);
+        streams[0].vertex_count = uint32_t(vcount);
+        streams[1].attrib = {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 1, 0};
+        streams[1].data = ss->uv0.data() + base;
+        streams[1].stride = sizeof(Vector2);
+        streams[1].vertex_count = uint32_t(vcount);
+        streams[2].attrib = {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 2, 0};
+        streams[2].data = scratch_col.data();
+        streams[2].stride = sizeof(Color);
+        streams[2].vertex_count = uint32_t(vcount);
+        if (ss->has_property_block) overrides = ss->property_block;
+        else overrides.clear();
+        if (!overrides.find(prop_main_tex()))
+            overrides.set_texture(prop_main_tex(), tex ? tex : static_cast<Texture*>(white_texture()));
+        if (!overrides.find(prop_renderer_color())) {
+            const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            overrides.set_vector(prop_renderer_color(), one);
+        }
+        if (!overrides.find(prop_flip())) {
+            const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            overrides.set_vector(prop_flip(), one);
+        }
+        if (!overrides.find(prop_enable_ext_alpha())) overrides.set_float(prop_enable_ext_alpha(), 0.0f);
+        TransientDraw draw;
+        draw.material = mat;
+        draw.override_props = &overrides;
+        draw.world = world;
+        draw.streams = streams;
+        draw.stream_count = 3;
+        draw.indices = idx;
+        draw.index_count = uint32_t(count);
+        draw.index32 = false;
+        draw.topology = gfx::Topology::Triangles;
+        draw.camera_pass_only = true;
+        with_mask_test(ss, [&] { submit_transient_draw(draw); });
+    }
+}
+
 }  // namespace
+
+void SpriteShapeRenderer::set_mesh_data_count(int vertex_count, int index_count, uint32_t channel_mask) {
+    const size_t vc = size_t(std::max(0, vertex_count)), ic = size_t(std::max(0, index_count));
+    indices.resize(ic);
+    positions.resize(vc);
+    uv0.resize(vc);
+    has_colors = (channel_mask >> 3) & 1u;  // VertexAttribute.Color
+    colors.resize(has_colors ? vc : 0);
+    normals.resize((channel_mask >> 1) & 1u ? vc : 0);
+    tangents.resize((channel_mask >> 2) & 1u ? vc : 0);
+}
+
+// SetLocalAABB's bounds; else what the controller wrote into GetBounds(); else the vertices the segments use.
+void SpriteShapeRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
+    if (has_local_aabb) {
+        center = aabb_center;
+        extents = aabb_extents;
+        return;
+    }
+    if (bounds_handed_out) {
+        center = bounds[0];
+        extents = bounds[1];
+        return;
+    }
+    size_t used = 0;
+    for (const Segment& seg : segments) used += size_t(std::max(0, seg.vertex_count));
+    used = std::min(used, positions.size());
+    if (!used) {
+        center = extents = {0, 0, 0};
+        return;
+    }
+    Vector3 lo = positions[0], hi = positions[0];
+    for (size_t i = 0; i < used; i++) {
+        const Vector3& p = positions[i];
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
+    center = {(lo.x + hi.x) / 2, (lo.y + hi.y) / 2, (lo.z + hi.z) / 2};
+    extents = {(hi.x - lo.x) / 2, (hi.y - lo.y) / 2, (hi.z - lo.z) / 2};
+}
 
 void render_camera_scene_components(Camera* cam) {
     if (!cam || cam->is_destroyed()) return;
@@ -994,12 +1136,14 @@ void render_camera_scene_components(Camera* cam) {
     const auto& canvases_all = objects_of_class_raw(ClassID::Canvas);
     const auto& particle_renderers = objects_of_class_raw(ClassID::ParticleSystemRenderer);
     const auto& tilemaps = objects_of_class_raw(ClassID::TilemapRenderer);
+    const auto& shapes = objects_of_class_raw(ClassID::SpriteShapeRenderer);
     // O(1) early-out when a game uses none of these (keeps T2D completely unaffected).
-    if (sprites.empty() && meshes.empty() && canvases_all.empty() && particle_renderers.empty() && tilemaps.empty())
+    if (sprites.empty() && meshes.empty() && canvases_all.empty() && particle_renderers.empty() && tilemaps.empty() &&
+        shapes.empty())
         return;
 
     struct Drawable {
-        enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR, TilemapR } kind;
+        enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR, TilemapR, ShapeR } kind;
         Object* obj = nullptr;
         uint32_t sub = 0;  // TilemapR: the tile (Individual mode), or Tilemap::kNone for the whole renderer
         bool transparent = true;
@@ -1087,6 +1231,29 @@ void render_camera_scene_components(Camera* cam) {
         d.queue = q;
         d.dist = distance_of(wp);
         d.tie = mr->creation;
+        list.push_back(d);
+    }
+
+    for (Object* o : shapes) {
+        auto* ss = static_cast<SpriteShapeRenderer*>(o);
+        if (!ss || ss->is_destroyed() || !ss->enabled || ss->force_rendering_off || ss->segments.empty()) continue;
+        if (!ss->game_object || ss->game_object->is_destroyed()) continue;
+        if (ss->game_object->persistent_asset || !((mask >> (ss->game_object->layer & 31)) & 1u)) continue;
+        if (!player::active_in_hierarchy(ss->game_object)) continue;
+        Material* mat = ss->active_material(0);
+        if (!mat) mat = default_sprite_material();
+        int q = mat ? mat->queue() : 3000;
+        Vector3 wp{0, 0, 0}, e;
+        ss->compute_world_bounds(wp, e);
+        Drawable d;
+        d.kind = Drawable::ShapeR;
+        d.obj = ss;
+        d.transparent = q > 2500;
+        d.sorting_layer_order = assets::sorting_layer_order(uint32_t(ss->sorting_layer_id));
+        d.sorting_order = ss->sorting_order;
+        d.queue = q;
+        d.dist = distance_of(wp);
+        d.tie = ss->creation;
         list.push_back(d);
     }
 
@@ -1183,6 +1350,7 @@ void render_camera_scene_components(Camera* cam) {
         switch (d.kind) {
             case Drawable::SpriteR: draw_sprite_renderer(static_cast<SpriteRenderer*>(d.obj)); break;
             case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj)); break;
+            case Drawable::ShapeR: draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj)); break;
             case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
             case Drawable::ParticleR: {
                 auto* pr = static_cast<particles::ParticleSystemRenderer*>(d.obj);
@@ -1256,10 +1424,14 @@ void forget_texture_in_sprites(const Texture* t) {
             if (st.texture == t) st.texture = nullptr;
     }
     for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
-                        ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer}) {
+                        ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
             static_cast<Renderer*>(o)->property_block.forget_texture(t);
         }
+    }
+    for (Object* o : objects_of_class_raw(ClassID::SpriteShapeRenderer)) {
+        auto* ss = static_cast<SpriteShapeRenderer*>(o);
+        if (ss->fill_texture == t) ss->fill_texture = nullptr;
     }
     if (!objects_of_class_raw(ClassID::TilemapRenderer).empty()) invalidate_tilemap_geometry();
 }
@@ -1268,7 +1440,7 @@ void forget_material_in_sprites(const Material* m) {
     if (!m) return;
     if (m == g_default_sprite_material) g_default_sprite_material = nullptr;
     for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
-                        ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer}) {
+                        ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
             auto* r = static_cast<Renderer*>(o);
             for (Material*& slot : r->shared_materials)
@@ -1298,6 +1470,9 @@ void forget_sprite_in_renderers(const Sprite* s) {
         auto* sm = static_cast<SpriteMask*>(o);
         if (sm->sprite == s) sm->sprite = nullptr;
     }
+    for (Object* o : objects_of_class_raw(ClassID::SpriteShapeRenderer))
+        for (Sprite*& slot : static_cast<SpriteShapeRenderer*>(o)->sprites)
+            if (slot == s) slot = nullptr;
     forget_sprite_in_tilemaps(s);
 }
 
@@ -1521,6 +1696,26 @@ Object* load_mesh_renderer(ser::ObjectHandle h) {
     return mr;
 }
 
+// SpriteShapeRenderer: the Renderer's fields and its colour. Its geometry is the SpriteShapeController's to write.
+Object* load_sprite_shape_renderer(ser::ObjectHandle h) {
+    ser::Value v;
+    if (ser::WalkResult wr = assets::db().walk(h, v); !wr.ok) {
+        RWARN("sprite", "SpriteShapeRenderer (path id %lld) not loaded: %s", (long long)h.info->path_id, wr.error.c_str());
+        return nullptr;
+    }
+    const ser::TypeTree* tree = h.file->layout(*h.info).tree;
+    if (!tree) return nullptr;
+
+    auto* ss = new SpriteShapeRenderer();
+    ss->managed_class = assets::engine_class(int32_t(ClassID::SpriteShapeRenderer));
+    assets::adopt(h, ss);
+
+    load_renderer_fields(ss, h, v, *tree);
+    ss->color = val_color(v.field(*tree, "m_Color"), *tree);
+    ss->mask_interaction = int32_t(val_i64(v.field(*tree, "m_MaskInteraction"), ss->mask_interaction));
+    return ss;
+}
+
 Object* load_sprite_mask(ser::ObjectHandle h) {
     ser::Value v;
     if (!assets::db().walk(h, v).ok) return nullptr;
@@ -1618,6 +1813,21 @@ Component* clone_mesh_renderer(const Component* src_c) {
     return dst;
 }
 
+Component* make_sprite_shape_renderer() {
+    auto* ss = new SpriteShapeRenderer();
+    ss->managed_class = assets::engine_class(int32_t(ClassID::SpriteShapeRenderer));
+    return ss;
+}
+
+// A copy has the renderer's fields and colour; its geometry is its own controller's to generate (on enable).
+Component* clone_sprite_shape_renderer(const Component* src_c) {
+    auto* src = static_cast<const SpriteShapeRenderer*>(src_c);
+    auto* dst = static_cast<SpriteShapeRenderer*>(make_sprite_shape_renderer());
+    copy_renderer_fields(src, dst);
+    dst->color = src->color;
+    return dst;
+}
+
 Component* make_sprite_mask() {
     auto* sm = new SpriteMask();
     sm->managed_class = render_classes().sprite_mask;
@@ -1647,10 +1857,13 @@ const bool g_registered = []() {
     assets::register_factory(ClassID::MeshFilter, load_mesh_filter);
     assets::register_factory(ClassID::MeshRenderer, load_mesh_renderer);
     assets::register_factory(ClassID::SpriteMask, load_sprite_mask);
+    assets::register_factory(ClassID::SpriteShapeRenderer, load_sprite_shape_renderer);
     player::register_component_maker("UnityEngine.SpriteRenderer", make_sprite_renderer, clone_sprite_renderer);
     player::register_component_maker("UnityEngine.MeshFilter", make_mesh_filter, clone_mesh_filter);
     player::register_component_maker("UnityEngine.MeshRenderer", make_mesh_renderer, clone_mesh_renderer);
     player::register_component_maker("UnityEngine.SpriteMask", make_sprite_mask, clone_sprite_mask);
+    player::register_component_maker("UnityEngine.U2D.SpriteShapeRenderer", make_sprite_shape_renderer,
+                                     clone_sprite_shape_renderer);
     return true;
 }();
 

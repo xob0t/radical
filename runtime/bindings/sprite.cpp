@@ -875,3 +875,149 @@ RADICAL_ICALL("UnityEngine.SpriteMask::GetSpriteBounds_Injected(System.IntPtr,Un
     if (!sm) { *ret = {{0, 0, 0}, {0, 0, 0}}; return; }
     sm->compute_local_bounds(ret->center, ret->extents);
 }
+
+// --- SpriteShapeRenderer ------------------------------------------------------------------------------------------
+// The SpriteShapeModule's managed side sizes the renderer's buffers (SetSegmentCount, SetMeshDataCount,
+// SetMeshChannelInfo), asks where each is (GetDataInfo, GetChannelInfo) and wraps that memory as NativeArrays or
+// NativeSlices for the controller to write; Prepare hands over the fill texture and the sprites (render/sprite.h).
+
+namespace {
+
+struct SpriteChannelInfo {  // UnityEngine.U2D.SpriteChannelInfo
+    void* buffer;
+    int32_t count, offset, stride;
+};
+
+template <class T>
+void channel_info(std::vector<T>& v, SpriteChannelInfo* out) {
+    *out = {v.empty() ? nullptr : v.data(), int32_t(v.size()), 0, int32_t(sizeof(T))};
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::get_color_Injected(System.IntPtr,UnityEngine.Color&)", void,
+              sprite_shape_get_color, (intptr_t self, Color* out)) {
+    auto* r = object_cast<SpriteShapeRenderer>(self);
+    if (out) *out = r ? r->color : Color{1, 1, 1, 1};
+}
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::set_color_Injected(System.IntPtr,UnityEngine.Color&)", void,
+              sprite_shape_set_color, (intptr_t self, const Color* c)) {
+    if (auto* r = object_cast<SpriteShapeRenderer>(self); r && c) r->color = *c;
+}
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::get_maskInteraction_Injected(System.IntPtr)", int32_t,
+              sprite_shape_get_mask_interaction, (intptr_t self)) {
+    auto* r = object_cast<SpriteShapeRenderer>(self);
+    return r ? r->mask_interaction : 0;
+}
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::set_maskInteraction_Injected(System.IntPtr,UnityEngine.SpriteMaskInteraction)",
+              void, sprite_shape_set_mask_interaction, (intptr_t self, int32_t v)) {
+    if (auto* r = object_cast<SpriteShapeRenderer>(self)) r->mask_interaction = v;
+}
+
+// Prepare(JobHandle, SpriteShapeParameters, Sprite[]): the job has run (the controller generates on the main
+// thread); the parameters' fill texture (after the 64-byte transform) and the sprites the segments index.
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::Prepare_Injected(System.IntPtr,Unity.Jobs.JobHandle&,UnityEngine.U2D.SpriteShapeParameters&,UnityEngine.Sprite[])",
+              void, sprite_shape_prepare, (intptr_t self, const void* job, const uint8_t* params, Il2CppArray* sprites)) {
+    (void)job;
+    auto* r = object_cast<SpriteShapeRenderer>(self);
+    if (!r) return;
+    r->fill_texture = nullptr;
+    if (params) {
+        Il2CppObject* fill;
+        std::memcpy(&fill, params + 64, sizeof fill);
+        r->fill_texture = fill ? object_cast<Texture2D>(managed::cached_ptr(fill)) : nullptr;
+    }
+    r->sprites.clear();
+    if (sprites) {
+        const uint32_t n = il2cpp::il2cpp_array_length(sprites);
+        auto** slots = static_cast<Il2CppObject**>(managed::array_data(sprites));
+        r->sprites.reserve(n);
+        for (uint32_t i = 0; i < n; i++)
+            r->sprites.push_back(slots[i] ? object_cast<Sprite>(managed::cached_ptr(slots[i])) : nullptr);
+    }
+}
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::SetSegmentCount_Injected(System.IntPtr,System.Int32)", void,
+              sprite_shape_set_segment_count, (intptr_t self, int32_t n)) {
+    if (auto* r = object_cast<SpriteShapeRenderer>(self)) r->segments.resize(size_t(std::max(0, n)));
+}
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::SetMeshDataCount_Injected(System.IntPtr,System.Int32,System.Int32)", void,
+              sprite_shape_set_mesh_data_count, (intptr_t self, int32_t vertices, int32_t indices)) {
+    if (auto* r = object_cast<SpriteShapeRenderer>(self)) r->set_mesh_data_count(vertices, indices, 0);
+}
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::SetMeshChannelInfo_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32)",
+              void, sprite_shape_set_mesh_channel_info, (intptr_t self, int32_t vertices, int32_t indices, int32_t mask)) {
+    if (auto* r = object_cast<SpriteShapeRenderer>(self)) r->set_mesh_data_count(vertices, indices, uint32_t(mask));
+}
+
+// SpriteShapeDataType: Index 0, Segment 1, BoundingBox 2, ChannelVertex 3, ChannelTexCoord0 4, ChannelNormal 5,
+// ChannelTangent 6, ChannelColor 7.
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::GetDataInfo_Injected(System.IntPtr,UnityEngine.U2D.SpriteShapeDataType,UnityEngine.U2D.SpriteChannelInfo&)",
+              void, sprite_shape_get_data_info, (intptr_t self, int32_t type, SpriteChannelInfo* out)) {
+    if (!out) return;
+    *out = {nullptr, 0, 0, 0};
+    auto* r = object_cast<SpriteShapeRenderer>(self);
+    if (!r) return;
+    switch (type) {
+        case 0: channel_info(r->indices, out); break;
+        case 1: channel_info(r->segments, out); break;
+        case 2:  // GetBounds(): one Bounds the controller writes; the local bounds when SetLocalAABB isn't called
+            *out = {r->bounds, 1, 0, int32_t(sizeof r->bounds)};
+            r->bounds_handed_out = true;
+            break;
+        case 3: channel_info(r->positions, out); break;
+        case 4: channel_info(r->uv0, out); break;
+        case 5: channel_info(r->normals, out); break;
+        case 6: channel_info(r->tangents, out); break;
+        case 7: channel_info(r->colors, out); break;
+        default: break;
+    }
+}
+
+// VertexAttribute: Position 0, Normal 1, Tangent 2, Color 3, TexCoord0 4.
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::GetChannelInfo_Injected(System.IntPtr,UnityEngine.Rendering.VertexAttribute,UnityEngine.U2D.SpriteChannelInfo&)",
+              void, sprite_shape_get_channel_info, (intptr_t self, int32_t channel, SpriteChannelInfo* out)) {
+    if (!out) return;
+    *out = {nullptr, 0, 0, 0};
+    auto* r = object_cast<SpriteShapeRenderer>(self);
+    if (!r) return;
+    switch (channel) {
+        case 0: channel_info(r->positions, out); break;
+        case 1: channel_info(r->normals, out); break;
+        case 2: channel_info(r->tangents, out); break;
+        case 3: channel_info(r->colors, out); break;
+        case 4: channel_info(r->uv0, out); break;
+        default: break;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::SetLocalAABB_Injected(System.IntPtr,UnityEngine.Bounds&)", void,
+              sprite_shape_set_local_aabb, (intptr_t self, const Vector3* bounds)) {
+    auto* r = object_cast<SpriteShapeRenderer>(self);
+    if (!r || !bounds) return;
+    r->has_local_aabb = true;
+    r->aabb_center = bounds[0];
+    r->aabb_extents = bounds[1];
+}
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::GetSplineMeshCount_Injected(System.IntPtr)", int32_t,
+              sprite_shape_get_spline_mesh_count, (intptr_t self)) {
+    auto* r = object_cast<SpriteShapeRenderer>(self);
+    return r ? int32_t(r->segments.size()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::Internal_SetShaderUserValueUInt_Injected(System.IntPtr,System.UInt32)", void,
+              sprite_shape_set_user_value, (intptr_t self, uint32_t v)) {
+    if (auto* r = object_cast<SpriteShapeRenderer>(self)) r->shader_user_value = v;
+}
+
+RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::Internal_GetShaderUserValueUInt_Injected(System.IntPtr)", uint32_t,
+              sprite_shape_get_user_value, (intptr_t self)) {
+    auto* r = object_cast<SpriteShapeRenderer>(self);
+    return r ? r->shader_user_value : 0u;
+}
