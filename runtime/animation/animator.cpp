@@ -215,6 +215,7 @@ bool is_renderer(const Object* o) {
         case ClassID::TilemapRenderer:
         case ClassID::SpriteShapeRenderer:
         case ClassID::LineRenderer:
+        case ClassID::TrailRenderer:
             return true;
         default:
             return false;
