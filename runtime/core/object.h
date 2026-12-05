@@ -266,6 +266,7 @@ public:
     // a destroyed graph stops being valid, and its root playable's speed (time moves by dt * speed; 0 holds it).
     uint32_t graph_version = 0;
     double root_speed = 1.0;
+    bool root_paused = false;  // the root playable's Pause() (PlayableHandle.Pause): holds time like speed 0
     bool started_initial = false;
     bool tracks_parsed = false;
 

@@ -200,6 +200,12 @@ Registration::Registration(const char* n, void* f, void* t, profile::Counter** c
     g_registrations = this;
 }
 
+void* registered_for_test(const char* name) {
+    for (Registration* r = g_registrations; r; r = r->next)
+        if (std::strcmp(r->name, name) == 0) return r->fn;
+    return nullptr;
+}
+
 void set_game_module(uintptr_t base, uintptr_t size) {
     g_game_base = base;
     g_game_size = size;

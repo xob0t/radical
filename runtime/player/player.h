@@ -121,12 +121,19 @@ void director_pause(PlayableDirector* pd);
 void director_resume(PlayableDirector* pd);
 void director_evaluate(PlayableDirector* pd);
 double director_duration(PlayableDirector* pd);
-// PlayableDirector.RebuildGraph: a graph that exists is replaced by a new one (new version, root speed 1).
+// Moves the director's time by dt (its root playable's speed scales it, a paused root holds it) and evaluates it, with
+// its wrap mode at either end (a negative speed stops at 0 in Hold and None, and wraps in Loop): the per-frame update,
+// and PlayableGraph.Evaluate(dt).
+void director_advance(PlayableDirector* pd, double dt);
+// PlayableDirector.RebuildGraph: the graph there is goes (its activation post-playback runs) and a new one is made
+// (new version, root speed 1), also before the first Play; playback stays as it was.
 void director_rebuild_graph(PlayableDirector* pd);
+// The director is being destroyed: its graph goes with it, running its activation post-playback.
+void director_destroyed(PlayableDirector* pd);
 
 // A director's PlayableGraph as scripts hold it (UnityEngine.Playables.PlayableGraph, and the same pair for its root
 // PlayableHandle): the director's instance id and the graph's version. Zero while the director has no graph, from
-// Play() until Stop().
+// Play() or RebuildGraph until Stop().
 struct PlayableGraphHandle {
     intptr_t handle = 0;
     uint32_t version = 0;

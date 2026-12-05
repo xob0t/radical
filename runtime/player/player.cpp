@@ -1364,30 +1364,11 @@ void update_directors(const std::string& where) {
         pd = live_director(id);
         // DirectorUpdateMode.Manual: only the game's Evaluate() moves it; the pass leaves its pose alone.
         if (!pd || pd->destroying || pd->play_state != 1 || pd->update_mode == 3) continue;
-        ensure_director_parsed(pd);
         double dt = 0.0;
         if (pd->update_mode == 0 || pd->update_mode == 1) dt = double(state.delta_time);
         else if (pd->update_mode == 2) dt = double(state.unscaled_delta_time);
-        double prev = pd->time;
-        // The root playable's speed (playableGraph.GetRootPlayable(0).SetSpeed): 0 holds the timeline where it is.
-        pd->time += dt * pd->root_speed;
         icalls::set_phase(where + " PlayableDirector");
-        if (pd->duration > 0.0 && pd->time >= pd->duration) {
-            if (pd->wrap_mode == 0) {
-                pd->time = pd->duration;
-                evaluate_director_interval(pd, prev, pd->time);
-            } else if (pd->wrap_mode == 1) {
-                pd->time = std::fmod(pd->time, pd->duration);
-                evaluate_director_interval(pd, prev, pd->time);
-            } else {
-                // DirectorWrapMode.None: trigger any end-of-timeline clips, then stop.
-                evaluate_director_interval(pd, prev, pd->duration);
-                pd = live_director(id);
-                if (pd && !pd->destroying && pd->play_state == 1) director_stop(pd);
-            }
-        } else {
-            evaluate_director_interval(pd, prev, pd->time);
-        }
+        director_advance(pd, dt);
     }
 }
 
@@ -2498,6 +2479,12 @@ void destroy_immediate(Object* obj) {
             send_disable(mb);
         }
         for (MonoBehaviour* mb : scripts_in_tree) send_destroy(mb);
+        // Directors' graphs go with them: their post-playback actions run (targets in this tree are skipped).
+        for (int32_t id : tree_ids)
+            if (GameObject* g = live_game_object(id))
+                for (Component* c : std::vector<Component*>(g->components))
+                    if (c && !c->destroyed && c->class_id == ClassID::PlayableDirector)
+                        director_destroyed(static_cast<PlayableDirector*>(c));
         // Retire components and GameObjects bottom-up.
         for (auto it = tree_ids.rbegin(); it != tree_ids.rend(); ++it) {
             GameObject* g = live_game_object(*it);
@@ -2515,6 +2502,7 @@ void destroy_immediate(Object* obj) {
     if (auto* c = dynamic_cast<Component*>(obj)) {
         c->destroying = true;
         if (c->class_id == ClassID::MonoBehaviour) disable_and_destroy_script(static_cast<MonoBehaviour*>(c));
+        if (c->class_id == ClassID::PlayableDirector) director_destroyed(static_cast<PlayableDirector*>(c));
         retire(c);
         return;
     }
@@ -2548,17 +2536,48 @@ Object* create_scriptable_object(Il2CppClass* klass) {
     return find_object(so_id);
 }
 
+namespace {
+
+// A new graph for the director (Play() with none, RebuildGraph): a new version, so handles to the old one go invalid,
+// and a root playable that plays at speed 1.
+void new_graph(PlayableDirector* pd) {
+    pd->graph_version++;
+    pd->root_speed = 1.0;
+    pd->root_paused = false;
+    pd->graph_active = true;
+}
+
+// The outgoing graph's end, as Unity's ActivationMixerPlayable.OnPlayableDestroy does when a graph is destroyed (by
+// Stop, RebuildGraph or the director's destruction): each ActivationTrack's post-playback state (Active, Inactive,
+// Revert; LeaveAsIs does nothing), then what its AnimationTracks animated goes back. Targets being destroyed or in a
+// scene being unloaded are left alone. False when the director went away during the callbacks.
+bool release_graph(PlayableDirector* pd) {
+    const int32_t pd_id = pd->instance_id;
+    // A snapshot: SetActive callbacks may rebuild or clear the tracks (playableAsset = null, Evaluate).
+    const std::vector<PlayableDirector::ActivationTrackState> tracks = pd->activation_tracks;
+    for (auto& tr : pd->activation_tracks) tr.captured_initial = false;
+    for (const auto& tr : tracks) {
+        GameObject* target = live_game_object(tr.target_id);
+        if (!target || target->destroying || g_unloading_scenes.count(target->scene_handle)) continue;
+        if (tr.post_playback_state == 0) set_active(target, true);
+        else if (tr.post_playback_state == 1) set_active(target, false);
+        else if (tr.post_playback_state == 2 && tr.captured_initial) set_active(target, tr.initial_active);
+        if (live_director(pd_id) != pd) return false;
+    }
+    release_animation_tracks(pd);
+    return live_director(pd_id) == pd;
+}
+
+}  // namespace
+
 void director_play(PlayableDirector* pd) {
     if (!pd || pd->destroying) return;
     const int32_t pd_id = pd->instance_id;
     ensure_director_parsed(pd);
-    if (!pd->graph_active) {
-        // Play() makes the graph when there is none; a paused one is kept, with its root speed.
-        pd->graph_version++;
-        pd->root_speed = 1.0;
-    }
+    // Play() makes the graph when there is none; one that exists (paused, or from RebuildGraph) is kept, with its
+    // root speed.
+    if (!pd->graph_active) new_graph(pd);
     pd->play_state = 1;
-    pd->graph_active = true;
     pd->started_initial = true;
     pd->time = pd->initial_time;
     for (auto& tr : pd->activation_tracks) tr.captured_initial = false;
@@ -2574,40 +2593,23 @@ void director_stop(PlayableDirector* pd) {
     pd->play_state = 0;
     pd->graph_active = false;
     pd->time = 0.0;
-    if (was_active) {
-        // A snapshot: SetActive callbacks may rebuild or clear the tracks (playableAsset = null, Evaluate).
-        const std::vector<PlayableDirector::ActivationTrackState> tracks = pd->activation_tracks;
-        for (auto& tr : pd->activation_tracks) tr.captured_initial = false;
-        for (const auto& tr : tracks) {
-            GameObject* target = live_game_object(tr.target_id);
-            if (!target || target->destroying) continue;
-            if (tr.post_playback_state == 0) set_active(target, true);
-            else if (tr.post_playback_state == 1) set_active(target, false);
-            else if (tr.post_playback_state == 2 && tr.captured_initial) set_active(target, tr.initial_active);
-            // 3 == LeaveAsIs
-            pd = live_director(pd_id);
-            if (!pd || pd->destroying) return;
-        }
-        // The graph is gone: what its AnimationTracks animated goes back to the values from before.
-        release_animation_tracks(pd);
-        pd = live_director(pd_id);
-        if (!pd || pd->destroying) return;
-        send_director_event(pd, "SendOnPlayableDirectorStop", "stopped");
-    }
+    if (!was_active || !release_graph(pd)) return;
+    pd = live_director(pd_id);
+    if (pd && !pd->destroying) send_director_event(pd, "SendOnPlayableDirectorStop", "stopped");
 }
 
 void director_pause(PlayableDirector* pd) {
     if (!pd || pd->destroying || pd->play_state == 0) return;
     pd->play_state = 0;
-    pd->graph_active = true;
     send_director_event(pd, "SendOnPlayableDirectorPause", "paused");
 }
 
+// Resume continues a paused graph. A stopped director has none and Resume doesn't make one (Play does), so the old
+// graph's handles stay invalid.
 void director_resume(PlayableDirector* pd) {
-    if (!pd || pd->destroying || pd->play_state == 1) return;
+    if (!pd || pd->destroying || pd->play_state == 1 || !pd->graph_active) return;
     ensure_director_parsed(pd);
     pd->play_state = 1;
-    pd->graph_active = true;
     send_director_event(pd, "SendOnPlayableDirectorPlay", "played");
 }
 
@@ -2616,18 +2618,60 @@ void director_evaluate(PlayableDirector* pd) {
     evaluate_director_interval(pd, -1.0, pd->time, true);
 }
 
+void director_advance(PlayableDirector* pd, double dt) {
+    if (!pd || pd->destroying) return;
+    const int32_t pd_id = pd->instance_id;
+    ensure_director_parsed(pd);
+    const double prev = pd->time;
+    pd->time += dt * (pd->root_paused ? 0.0 : pd->root_speed);
+    const double dur = pd->duration;
+    if (dur > 0.0 && pd->wrap_mode == 1) {  // Loop, both ways
+        if (pd->time >= dur || pd->time < 0.0) {
+            pd->time = std::fmod(pd->time, dur);
+            if (pd->time < 0.0) pd->time += dur;
+        }
+        evaluate_director_interval(pd, prev, pd->time);
+        return;
+    }
+    if (pd->time < 0.0) pd->time = 0.0;  // Hold and None: a negative speed stops at the start
+    if (dur > 0.0 && pd->time >= dur) {
+        if (pd->wrap_mode == 0) {
+            pd->time = dur;
+            evaluate_director_interval(pd, prev, pd->time);
+        } else {
+            // DirectorWrapMode.None: trigger any end-of-timeline clips, then stop.
+            evaluate_director_interval(pd, prev, dur);
+            pd = live_director(pd_id);
+            if (pd && !pd->destroying && pd->play_state == 1) director_stop(pd);
+        }
+    } else {
+        evaluate_director_interval(pd, prev, pd->time);
+    }
+}
+
 double director_duration(PlayableDirector* pd) {
     if (!pd) return 0.0;
     ensure_director_parsed(pd);
     return pd->duration;
 }
 
+// RebuildGraph destroys the graph there is (its post-playback runs) and makes a new one, also before the first Play;
+// playback stays as it was (a stopped director stays stopped, with a valid graph).
 void director_rebuild_graph(PlayableDirector* pd) {
-    if (!pd) return;
+    if (!pd || pd->destroying) return;
+    const int32_t pd_id = pd->instance_id;
+    if (pd->graph_active && !release_graph(pd)) return;
+    pd = live_director(pd_id);
+    if (!pd || pd->destroying) return;
     pd->tracks_parsed = false;
-    if (!pd->graph_active) return;
-    pd->graph_version++;
-    pd->root_speed = 1.0;
+    new_graph(pd);
+}
+
+void director_destroyed(PlayableDirector* pd) {
+    if (!pd || pd->destroyed || !pd->graph_active) return;
+    pd->graph_active = false;
+    pd->play_state = 0;
+    release_graph(pd);
 }
 
 PlayableGraphHandle director_graph(const PlayableDirector* pd) {
