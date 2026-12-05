@@ -227,6 +227,47 @@ int main(int argc, char** argv) {
     CHECK(exc == nullptr && nested_box != nullptr, "NestedIcall resolved the nested-type icall");
     CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(nested_box)) == 71, "NestedScale(7, Mode.On) == 71");
 
+    // 5b. By-ref parameters: args[i] points at the caller's storage (IL2CPP's convention) and the writes come back.
+    {
+        const MethodInfo* ref_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "RefWrite", 3);
+        CHECK(ref_m != nullptr, "found GameBehaviour.RefWrite(ref int, ref string, ref bool)");
+        int32_t count = 10;
+        Il2CppString* label = il2cpp::il2cpp_string_new("label");
+        bool flag = false;
+        void* ref_args[3] = {&count, &label, &flag};
+        il2cpp::il2cpp_runtime_invoke(ref_m, nullptr, ref_args, &exc);
+        std::string label_out;
+        for (int32_t i = 0; label && i < il2cpp::il2cpp_string_length(label); ++i)
+            label_out.push_back(static_cast<char>(il2cpp::il2cpp_string_chars(label)[i] & 0x7F));
+        CHECK(exc == nullptr && count == 15 && flag && label_out == "label-written",
+              "RefWrite wrote back through its by-ref int, string and bool");
+    }
+
+    // 5c. A method whose row has no invoker raises an ExecutionEngineException naming it, every call; no silent null.
+    {
+        const MethodInfo* none_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "NoInvoker", 1);
+        CHECK(none_m != nullptr, "found GameBehaviour.NoInvoker(CultureInfo)");
+        for (int call = 0; call < 2; ++call) {
+            void* none_args[1] = {nullptr};
+            exc = nullptr;
+            Il2CppObject* r = il2cpp::il2cpp_runtime_invoke(none_m, nullptr, none_args, &exc);
+            char none_buf[512] = {0};
+            if (exc) il2cpp::il2cpp_format_exception(exc, none_buf, sizeof(none_buf));
+            CHECK(r == nullptr && exc != nullptr && std::strstr(none_buf, "GameBehaviour::NoInvoker") != nullptr,
+                  "a method without an invoker raises an exception naming it");
+        }
+        exc = nullptr;
+        // System.Object's constructor (a built-in type here, with no compiled body) runs as the no-op it is: the
+        // engine reaches it looking up a serialized class's parameterless constructor.
+        Il2CppClass* object_cls = find_class_any("System", "Object");
+        const MethodInfo* object_ctor = object_cls ? il2cpp::il2cpp_class_get_method_from_name(object_cls, ".ctor", 0) : nullptr;
+        CHECK(object_ctor != nullptr, "found System.Object::.ctor");
+        il2cpp::il2cpp_runtime_invoke(object_ctor, inst, nullptr, &exc);
+        CHECK(exc == nullptr && il2cpp::radical_method_invokable && il2cpp::radical_method_invokable(object_ctor) &&
+                  !il2cpp::radical_method_invokable(none_m),
+              "System.Object::.ctor runs as a no-op; radical_method_invokable tells it from NoInvoker");
+    }
+
     // 6. Exception propagation through il2cpp_runtime_invoke & System.Exception._message layout.
     il2cpp::il2cpp_runtime_invoke(boom_m, inst, nullptr, &exc);
     CHECK(exc != nullptr, "ThrowBoom produced Il2CppException*");

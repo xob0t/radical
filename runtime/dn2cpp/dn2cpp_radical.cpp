@@ -1074,10 +1074,57 @@ RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_object_get_class(Il2CppObject* obj) {
     return class_from_ti(reinterpret_cast<Dn2CppObject*>(obj)->type);
 }
 
+RADICAL_DN2CPP_EXPORT Il2CppException* il2cpp_exception_from_name_msg(const Il2CppImage* image, const char* ns,
+                                                                      const char* name, const char* msg);
+
+// Whether il2cpp_runtime_invoke can call the method: callers that may meet a method this build couldn't compile ask
+// first instead of taking the exception.
+namespace {
+// System.Object's constructor does nothing, and dn2cpp's System.Object is a built-in type with no compiled body: a
+// serialized class without a parameterless constructor of its own reaches it when the engine looks one up by name.
+bool is_object_ctor(const MethodInfo* method) {
+    return method->desc->declaring_ti == &dn2cpp_object_type && method->desc->is_instance &&
+           method->desc->param_count == 0 && method->desc->name && std::strcmp(method->desc->name, ".ctor") == 0;
+}
+}  // namespace
+
+RADICAL_DN2CPP_EXPORT bool radical_method_invokable(const MethodInfo* method) {
+    return method && method->desc && (method->desc->invoker || is_object_ctor(method));
+}
+
+namespace {
+// A method whose row has no invoker (its body was never compiled, or the backend can't call it by reflection): as
+// libil2cpp does for a method without AOT code, the call raises an ExecutionEngineException naming it, so the caller
+// (managed::invoke) sees a failure instead of a null result. Logged once per method to the diagnostics sink.
+Il2CppObject* no_invoker(const MethodInfo* method, Il2CppException** exc) {
+    const char* ns = method->klass ? il2cpp_class_get_namespace(method->klass) : "";
+    const char* cls = method->klass ? il2cpp_class_get_name(method->klass) : "?";
+    char msg[512];
+    std::snprintf(msg, sizeof msg, "Attempting to call method '%s%s%s::%s' for which no invoker was generated "
+                  "(not compiled, or a signature the backend can't invoke)",
+                  ns && *ns ? ns : "", ns && *ns ? "." : "", cls ? cls : "?",
+                  method->desc->name ? method->desc->name : "?");
+    {
+        static std::mutex logged_mutex;
+        static std::vector<const MethodInfo*> logged;
+        std::lock_guard<std::mutex> lock(logged_mutex);
+        bool first = true;
+        for (const MethodInfo* m : logged) first = first && m != method;
+        if (first) {
+            logged.push_back(method);
+            dn2cpp_diag_printf("il2cpp_runtime_invoke: %s", msg);
+        }
+    }
+    if (exc) *exc = il2cpp_exception_from_name_msg(nullptr, "System", "ExecutionEngineException", msg);
+    return nullptr;
+}
+}  // namespace
+
 RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* method, void* obj, void** params,
                                                           Il2CppException** exc) {
     if (exc) *exc = nullptr;
-    if (!method || !method->desc || !method->desc->invoker) return nullptr;
+    if (!method || !method->desc) return nullptr;
+    if (!method->desc->invoker) return is_object_ctor(method) ? nullptr : no_invoker(method, exc);
 
     using Dn2CppInvoker = Dn2CppObject* (*)(void* fn, Dn2CppObject* self, Dn2CppObject** args, const Dn2CppTypeInfo* retTi);
     auto inv = reinterpret_cast<Dn2CppInvoker>(method->desc->invoker);

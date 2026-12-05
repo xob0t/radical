@@ -567,6 +567,22 @@ namespace RadicalBridgeTest
             return UnityEngine.ParticleSystem.MainModule.NestedScale(v, UnityEngine.ParticleSystem.Mode.On);
         }
 
+        // By-ref parameters through il2cpp_runtime_invoke: the host passes pointers to its own storage, and the writes
+        // come back through them (a value type, a reference, a bool).
+        public static void RefWrite(ref int count, ref string label, ref bool flag)
+        {
+            count += 5;
+            label = label + "-written";
+            flag = true;
+        }
+
+        // A parameter the typed invokers can't take (CultureInfo maps to a const intrinsic payload): its method-table
+        // row has no invoker, so il2cpp_runtime_invoke must raise, not return null.
+        public static int NoInvoker(CultureInfo culture)
+        {
+            return culture == null ? 1 : 2;
+        }
+
         public int FixedUpdateTick(int step)
         {
             var dict = new Dictionary<string, int>();

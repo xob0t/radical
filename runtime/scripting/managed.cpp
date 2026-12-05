@@ -692,7 +692,8 @@ std::string exception_stack_trace(Il2CppException* exc) {
     if (!exc) return std::string();
     Il2CppClass* k = il2cpp::il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(exc));
     const MethodInfo* getter = il2cpp::il2cpp_class_get_method_from_name(k, "get_StackTrace", 0);
-    if (getter) {
+    // dn2cpp's System.Exception is built in, without a compiled getter: its frames come from il2cpp_format_stack_trace.
+    if (getter && (!il2cpp::radical_method_invokable || il2cpp::radical_method_invokable(getter))) {
         Il2CppException* inner = nullptr;
         Il2CppObject* s = il2cpp::il2cpp_runtime_invoke(getter, exc, nullptr, &inner);
         if (!inner && s) return to_utf8(reinterpret_cast<Il2CppString*>(s));

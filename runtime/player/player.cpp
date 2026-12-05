@@ -3476,6 +3476,11 @@ void engine_managed_init() {
             RWARN("player", "engine init %s.%s.%s not found", c.ns, c.klass, c.method);
             continue;
         }
+        // An AOT build that couldn't compile it (dn2cpp: ClassLibraryInitializer.Init needs Console.SetOut) skips it.
+        if (il2cpp::radical_method_invokable && !il2cpp::radical_method_invokable(m)) {
+            RLOG("player", "engine init %s.%s.%s isn't compiled in this build: skipped", c.ns, c.klass, c.method);
+            continue;
+        }
         std::string what = std::string(c.klass) + "." + c.method;
         icalls::set_phase("engine init " + what);
         managed::invoke(m, nullptr, nullptr, what.c_str());
