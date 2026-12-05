@@ -372,11 +372,11 @@ if(WIN32)
   target_compile_options(radical_particles_test PRIVATE -Wall -Wextra)
   target_link_options(radical_particles_test PRIVATE -static)
   add_test(NAME particles COMMAND radical_particles_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-  # No test shows a window: every test executable sets RADICAL_WINDOW=hidden before main (unless the caller set it),
-  # and ctest passes it too.
+  # No test or helper shows a window: every PC executable except the engine (radical) sets RADICAL_WINDOW=hidden
+  # before main, overriding the caller's environment, and ctest passes it too.
   get_property(radical_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
   foreach(t IN LISTS radical_targets)
-    if(t MATCHES "^radical_.*_test$")
+    if(NOT t STREQUAL "radical")
       get_target_property(t_type ${t} TYPE)
       if(t_type STREQUAL "EXECUTABLE")
         target_sources(${t} PRIVATE tests/common/hidden_window.cpp)
