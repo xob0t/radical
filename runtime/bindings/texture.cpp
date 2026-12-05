@@ -453,6 +453,14 @@ RADICAL_ICALL("UnityEngine.RenderTexture::set_depthStencilFormat_Injected(System
     if (auto* rt = object_cast<RenderTexture>(self)) rt->depth_format = f;
 }
 
+// RenderTexture.graphicsFormat (and through it .format): the target's colour format, pooled temporaries and camera
+// targets alike. Unanswered, it read as None, which RenderTexture.format turns into Depth or Shadowmap.
+RADICAL_ICALL("UnityEngine.RenderTexture::GetColorFormat_Injected(System.IntPtr,System.Boolean)", int32_t,
+              render_texture_get_color_format, (intptr_t self, bool suppress_warnings)) {
+    auto* rt = object_cast<RenderTexture>(self);
+    return rt ? rt->color_format : 0;
+}
+
 RADICAL_ICALL("UnityEngine.RenderTexture::SetColorFormat_Injected(System.IntPtr,UnityEngine.Experimental.Rendering.GraphicsFormat)",
               void, render_texture_set_color_format, (intptr_t self, int32_t f)) {
     if (auto* rt = object_cast<RenderTexture>(self)) {

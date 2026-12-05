@@ -333,6 +333,11 @@ struct Counters {
 };
 Counters& counters();
 
+// SystemInfo.graphicsUVStartsAtTop: texture v = 0 is the top row of a render target. True on every backend: Direct3D
+// 11 natively, and the GXM backend draws in the same convention (Radical's projections and the Vita's Cg programs
+// follow Direct3D's, with GXM's viewport flipping y to match), so shaders built for Direct3D sample targets alike.
+constexpr bool kUVStartsAtTop = true;
+
 // The device, created with its window on first use. Null if no device could be made.
 Device* device();
 // The window's client size the device was created with.

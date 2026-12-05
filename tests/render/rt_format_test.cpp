@@ -1,0 +1,49 @@
+// RenderTexture.graphicsFormat (GetColorFormat) of pooled temporaries, the kind camera targets are, and
+// SystemInfo.graphicsUVStartsAtTop, linked against the whole runtime with no device.
+#include <cstdint>
+#include <cstdio>
+
+#include "render/formats.h"
+#include "render/objects.h"
+#include "render/renderer.h"
+#include "scripting/icalls.h"
+
+namespace {
+
+using namespace radical;
+
+int g_failures = 0;
+
+void expect(bool ok, const char* what) {
+    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) g_failures++;
+}
+
+template <class F>
+F icall(const char* name) {
+    void* fn = icalls::registered_for_test(name);
+    if (!fn) std::printf("FAIL: no icall %s\n", name), g_failures++;
+    return reinterpret_cast<F>(fn);
+}
+
+}  // namespace
+
+int main() {
+    auto color_format = icall<int32_t (*)(intptr_t, bool)>(
+        "UnityEngine.RenderTexture::GetColorFormat_Injected(System.IntPtr,System.Boolean)");
+    auto uv_top = icall<bool (*)()>("UnityEngine.SystemInfo::GetGraphicsUVStartsAtTop()");
+    if (!color_format || !uv_top) return 1;
+    // As the renderer makes a camera's target: a pooled colour + depth temporary.
+    render::RenderTexture* rt =
+        render::get_temporary(64, 32, render::fmt::R8G8B8A8_UNorm, render::fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+    expect(rt && color_format(intptr_t(rt), true) == render::fmt::R8G8B8A8_UNorm,
+           "a pooled target's GetColorFormat is its colour format (not None, which reads as Depth)");
+    render::RenderTexture* hdr =
+        render::get_temporary(16, 16, render::fmt::R16G16B16A16_SFloat, 0, 1, 1, 0, 2, 1);
+    expect(hdr && color_format(intptr_t(hdr), true) == render::fmt::R16G16B16A16_SFloat, "an HDR temporary's format");
+    render::release_temporary(rt);
+    render::release_temporary(hdr);
+    expect(uv_top(), "SystemInfo.graphicsUVStartsAtTop: true (the Direct3D convention every backend draws in)");
+    std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
