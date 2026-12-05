@@ -127,28 +127,54 @@ PlayableDirector* live_director(int32_t id) {
     return (o && o->class_id == ClassID::PlayableDirector) ? static_cast<PlayableDirector*>(o) : nullptr;
 }
 
-std::vector<MonoBehaviour*> scripts() {
+// Every MonoBehaviour in Unity's execution order (script execution order, then creation), kept until a
+// MonoBehaviour is made or destroyed (class_generation), so a message pass doesn't collect and sort every script
+// again. Each pass holds its list (shared) for its whole loop: a script that makes or destroys scripts during the
+// pass makes the next pass rebuild it; scripts made during a pass wait for the next one. A listed script may be retired
+// during the pass (is_destroyed()); the graveyard keeps its memory until the frame's end, after every pass, and a
+// retirement changes the generation, so no list outlives it into the next frame.
+using ScriptList = std::shared_ptr<const std::vector<MonoBehaviour*>>;
+struct ScriptOrder {
+    uint64_t generation = ~uint64_t(0);
+    ScriptList all;
+    // The scripts whose class has a message (Messages member), or whose class wasn't bound when the list was made.
+    std::vector<std::pair<const MethodInfo* Messages::*, ScriptList>> by_message;
+} g_script_order;
+
+const ScriptOrder& script_order() {
+    const uint64_t gen = class_generation(ClassID::MonoBehaviour);
+    if (g_script_order.all && g_script_order.generation == gen) return g_script_order;
     std::vector<MonoBehaviour*> out = objects_of_class<MonoBehaviour>(ClassID::MonoBehaviour);
-    out.erase(std::remove_if(out.begin(), out.end(),
-                             [](const MonoBehaviour* mb) {
-                                 return mb->persistent_asset || mb->destroying || !mb->game_object ||
-                                        mb->game_object->persistent_asset || mb->game_object->destroying;
-                             }),
-              out.end());
     std::sort(out.begin(), out.end(), [](const MonoBehaviour* a, const MonoBehaviour* b) {
         if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
         return a->creation < b->creation;
     });
-    return out;
+    g_script_order.generation = gen;
+    g_script_order.all = std::make_shared<const std::vector<MonoBehaviour*>>(std::move(out));
+    g_script_order.by_message.clear();
+    return g_script_order;
 }
 
-std::vector<int32_t> script_ids() {
-    std::vector<MonoBehaviour*> list = scripts();
-    std::vector<int32_t> ids;
-    ids.reserve(list.size());
-    for (MonoBehaviour* mb : list) ids.push_back(mb->instance_id);
-    return ids;
+// Every script, in execution order (filter each with active_and_enabled and the like before use).
+ScriptList all_scripts() { return script_order().all; }
+
+// The scripts that may have the message, in execution order: those whose class has it.
+ScriptList scripts_with(const MethodInfo* Messages::*which) {
+    script_order();
+    for (const auto& [message, list] : g_script_order.by_message)
+        if (message == which) return list;
+    std::vector<MonoBehaviour*> out;
+    for (MonoBehaviour* mb : *g_script_order.all) {
+        Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
+        if (!klass || messages_of(klass).*which) out.push_back(mb);
+    }
+    ScriptList list = std::make_shared<const std::vector<MonoBehaviour*>>(std::move(out));
+    g_script_order.by_message.emplace_back(which, list);
+    return list;
 }
+
+// A listed script that is still there to get messages (not destroyed since the list was made).
+bool listed_alive(const MonoBehaviour* mb) { return mb && !mb->destroyed && !mb->destroying; }
 
 bool active_and_enabled(MonoBehaviour* mb) {
     return mb && !mb->destroying && mb->enabled && mb->game_object && !mb->persistent_asset &&
@@ -1432,13 +1458,17 @@ void run_pending_starts(const std::string& where) {
     // delayed-start pass picks up behaviours added during it.
     for (bool again = true; again;) {
         again = false;
-        for (int32_t id : script_ids()) {
-            MonoBehaviour* mb = live_mono_behaviour(id);
-            if (!mb || !mb->start_pending || !active_and_enabled(mb)) continue;
+        // Every script, Start or not: did_start lets Update reach it.
+        ScriptList list = all_scripts();
+        for (MonoBehaviour* mb : *list) {
+            if (!listed_alive(mb) || !mb->start_pending || !active_and_enabled(mb)) continue;
             mb->start_pending = false;
             mb->did_start = true;
+            const MethodInfo* start = messages_of(mb->managed_class).start;
+            // No Start: no game code runs, so nothing before this script can have changed; go on from here.
+            if (!start) continue;
             icalls::set_phase(where + " " + managed::class_full_name(mb->managed_class) + ".Start");
-            send(mb, messages_of(mb->managed_class).start, "Start");
+            send(mb, start, "Start");
             again = true;
             break;
         }
@@ -1446,9 +1476,9 @@ void run_pending_starts(const std::string& where) {
 }
 
 void send_all(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
-    for (int32_t id : script_ids()) {
-        MonoBehaviour* mb = live_mono_behaviour(id);
-        if (!mb || !active_and_enabled(mb) || !mb->did_start) continue;
+    ScriptList list = scripts_with(which);
+    for (MonoBehaviour* mb : *list) {
+        if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
         const MethodInfo* method = messages_of(mb->managed_class).*which;
         if (!method) continue;
         icalls::set_phase(where + " " + message);
@@ -1499,10 +1529,10 @@ void render_cameras(const std::string& where) {
         if (camera_gone(cam)) return;
         const std::string phase = label(cam) + " OnRenderObject";
         // Every script gets OnRenderObject (send_all's rules), until one of them destroys the camera.
-        for (int32_t id : script_ids()) {
+        ScriptList list = scripts_with(&Messages::on_render_object);
+        for (MonoBehaviour* mb : *list) {
             if (camera_gone(cam)) return;
-            MonoBehaviour* mb = live_mono_behaviour(id);
-            if (!mb || !active_and_enabled(mb) || !mb->did_start) continue;
+            if (!listed_alive(mb) || !mb->enabled || !mb->did_start || !active_and_enabled(mb)) continue;
             const MethodInfo* method = messages_of(mb->managed_class).on_render_object;
             if (!method) continue;
             icalls::set_phase(phase);
@@ -1547,9 +1577,9 @@ void probe_progress(const std::string& when) { report::probe(when); }
 // OnApplicationFocus / OnApplicationPause to every active script, as the player's message pump
 // sends them between frames.
 void send_bool_message(const MethodInfo* Messages::*which, const char* message, bool value, const std::string& where) {
-    for (int32_t id : script_ids()) {
-        MonoBehaviour* mb = live_mono_behaviour(id);
-        if (!mb || !active_and_enabled(mb)) continue;
+    ScriptList list = scripts_with(which);
+    for (MonoBehaviour* mb : *list) {
+        if (!listed_alive(mb) || !active_and_enabled(mb)) continue;
         const MethodInfo* m = messages_of(mb->managed_class).*which;
         if (!m) continue;
         void* args[1] = {&value};

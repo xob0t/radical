@@ -122,6 +122,14 @@ std::atomic<GraveyardFlushHook> g_graveyard_flush_hook{nullptr};
 
 int32_t slot_id(uint32_t s) { return -int32_t(s) - 1; }
 
+// class_generation(): one counter per class id below kGenerations, one shared by the rest (the tilemap ids).
+constexpr int32_t kGenerations = 512;
+std::atomic<uint64_t> g_class_generations[kGenerations + 1];
+std::atomic<uint64_t>& generation_of(ClassID id) {
+    int32_t i = int32_t(id);
+    return g_class_generations[(i >= 0 && i < kGenerations) ? i : kGenerations];
+}
+
 // Under g_objects_mutex.
 Object* find_object_locked(int32_t instance_id) {
     if (instance_id < 0) {
@@ -283,6 +291,7 @@ void Object::register_object() {
     creation = g_next_creation++;
     class_index = uint32_t(cv.size());
     cv.push_back(this);
+    generation_of(class_id).fetch_add(1, std::memory_order_release);
     g_live_count++;
     registered_.store(true, std::memory_order_release);
     committed = true;
@@ -337,6 +346,7 @@ void Object::begin_destroy() {
             last->class_index = idx;
             c.pop_back();
         }
+        generation_of(class_id).fetch_add(1, std::memory_order_release);
         // Defer member teardown and wrapper release while any other thread holds an ObjectSnapshot.
         // Normal destroyers (t_snapshot_depth == 0) wait until every snapshot on every other thread finishes.
         // If a thread violates the contract and destroys while holding a snapshot (t_snapshot_depth > 0),
@@ -572,7 +582,13 @@ RuntimeAnimatorController::~RuntimeAnimatorController() {
 }
 
 Transform* GameObject::transform() const {
-    return components.empty() ? nullptr : dynamic_cast<Transform*>(components[0]);
+    // Transform and RectTransform are the only classes built on Transform, so the class id says it without a
+    // dynamic_cast (this runs for every parent step of every activeInHierarchy check).
+    if (components.empty()) return nullptr;
+    Component* c = components[0];
+    return c && (c->class_id == ClassID::Transform || c->class_id == ClassID::RectTransform)
+               ? static_cast<Transform*>(c)
+               : nullptr;
 }
 
 void GameObject::add_component(Component* c) {
@@ -839,6 +855,8 @@ HeapBytes object_table_bytes() {
     h.add(g_moved.bucket_count() * sizeof(void*));
     return h;
 }
+
+uint64_t class_generation(ClassID id) { return generation_of(id).load(std::memory_order_acquire); }
 
 Object* find_object(int32_t instance_id) {
     std::lock_guard<std::mutex> lock(g_objects_mutex);

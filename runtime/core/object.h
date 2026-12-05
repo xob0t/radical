@@ -492,6 +492,9 @@ ObjectSnapshot all_objects();
 size_t live_object_count();
 // Scoped snapshot of live objects whose class_id is id (protects object lifetime while held).
 ObjectSnapshot objects_of_class_raw(ClassID id);
+// A number that changes whenever an object of class id is registered or unregistered (made, destroyed or
+// retired), so a cache built from objects_of_class_raw(id) can tell it is stale without taking a snapshot.
+uint64_t class_generation(ClassID id);
 // Main-thread convenience copy: takes a short-lived snapshot and releases it before returning,
 // for main-thread loops (player script/camera dispatch) that invoke managed callbacks or render.
 template <class T>
