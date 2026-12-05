@@ -12,8 +12,10 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gfx/device.h"
@@ -122,8 +124,17 @@ struct PairPrograms {
 };
 PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps);
 
+// What select_variant chose for a set of material keywords, while the global keywords stay as they were (indices into
+// the variants, so a copied StageProgram's cache stays right).
+struct VariantCache {
+    std::mutex lock;
+    uint64_t generation = 0;
+    std::unordered_map<std::string, int> chosen;
+};
+
 struct StageProgram {
     std::vector<ProgramVariant> variants;
+    std::shared_ptr<VariantCache> cache = std::make_shared<VariantCache>();
     bool empty() const { return variants.empty(); }
 };
 
@@ -178,6 +189,9 @@ struct ShaderData {
     std::vector<ShaderProperty> properties;
     std::vector<SubShader> subshaders;
     std::vector<std::string> keyword_names;
+    // m_KeywordFlags, one per keyword name: bit 0 set for a local keyword (shader_feature_local, multi_compile_local),
+    // which only a material enables; a global keyword of the same name doesn't.
+    std::vector<uint8_t> keyword_flags;
     std::string fallback;
     int render_queue = 2000;  // from the first subshader's "Queue" tag
     bool ok = false;

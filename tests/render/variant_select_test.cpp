@@ -1,10 +1,12 @@
-// Shader variant selection (render::select_variant): exact matches as before, and variants that carry a keyword no
-// material enables, the first of a multi_compile set ("multi_compile DUMMY PIXELSNAP_ON"), which must not make every
-// variant miss and the selection fall back to the first one (BlendModes' Overlay drew as Darken).
+// Shader variant selection (render::select_variant): exact matches; variants that carry a keyword no material enables,
+// the first of a multi_compile set ("multi_compile DUMMY PIXELSNAP_ON"), which must not make every variant miss and the
+// selection fall back to the first one (BlendModes' Overlay drew as Darken); local keywords only a material enables;
+// and the cache, which follows the global keywords.
 #include <cstdio>
 #include <string>
 #include <vector>
 
+#include "render/properties.h"
 #include "render/shader.h"
 
 namespace {
@@ -60,6 +62,27 @@ int main() {
     expect(names(plain, pick(plain, p2, {"FOO"})) == "FOO", "FOO: exactly FOO");
     expect(names(plain, pick(plain, p2, {"BAR", "FOO"})) == "FOO BAR", "both: both");
     expect(names(plain, pick(plain, p2, {"OTHER"})) == "(no keywords)", "a keyword the shader doesn't have changes nothing");
+
+    // A local keyword (m_KeywordFlags bit 0) is enabled by the material only, not by a global keyword of that name; and
+    // the cached choice follows the global keywords as they change.
+    ShaderData loc;
+    loc.keyword_names = {"LOCALK", "GLOBALK"};
+    loc.keyword_flags = {1, 0};
+    StageProgram p3;
+    for (std::vector<uint16_t> k : {std::vector<uint16_t>{}, {0}, {1}}) {
+        ProgramVariant v;
+        v.keywords = k;
+        p3.variants.push_back(v);
+    }
+    enable_global_keyword("LOCALK");
+    expect(names(loc, pick(loc, p3, {})) == "(no keywords)", "a global keyword doesn't enable the local one of its name");
+    expect(names(loc, pick(loc, p3, {"LOCALK"})) == "LOCALK", "the material enables the local keyword");
+    disable_global_keyword("LOCALK");
+    expect(names(loc, pick(loc, p3, {})) == "(no keywords)", "cached: the same choice again");
+    enable_global_keyword("GLOBALK");
+    expect(names(loc, pick(loc, p3, {})) == "GLOBALK", "a global keyword turned on after a cached choice changes it");
+    disable_global_keyword("GLOBALK");
+    expect(names(loc, pick(loc, p3, {})) == "(no keywords)", "and off again");
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
