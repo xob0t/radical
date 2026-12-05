@@ -718,14 +718,20 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
 // among the shader's keywords (a set's first, its default), then the first in the data.
 const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p, const std::vector<std::string>& keywords) {
     const std::vector<std::string>& globals = global_keywords();
+    // Which of the shader's keywords are enabled, worked out once per call (variants are scored many times over).
+    thread_local std::vector<uint8_t> enabled;
+    enabled.assign(s.keyword_names.size(), 0);
+    for (size_t k = 0; k < s.keyword_names.size(); k++) {
+        const std::string& name = s.keyword_names[k];
+        enabled[k] = std::find(keywords.begin(), keywords.end(), name) != keywords.end() ||
+                     std::find(globals.begin(), globals.end(), name) != globals.end();
+    }
     const ProgramVariant* best = nullptr;
     size_t best_on = 0, best_off = 0, best_rank = 0;
     for (const ProgramVariant& v : p.variants) {
         size_t on = 0, off = 0, rank = 0;
         for (uint16_t k : v.keywords) {
-            const std::string& name = k < s.keyword_names.size() ? s.keyword_names[k] : std::string();
-            if (std::find(keywords.begin(), keywords.end(), name) != keywords.end() ||
-                std::find(globals.begin(), globals.end(), name) != globals.end()) {
+            if (k < enabled.size() && enabled[k]) {
                 on++;
             } else {
                 off++;
