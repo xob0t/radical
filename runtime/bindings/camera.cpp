@@ -138,9 +138,16 @@ RADICAL_ICALL("UnityEngine.Camera::set_fieldOfView_Injected(System.IntPtr,System
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_aspect_Injected(System.IntPtr)", float, camera_get_aspect, (intptr_t self)) {
-    Camera* c = object_cast<Camera>(self);
-    Rect pr = c ? render::camera_pixel_rect(c) : Rect{0, 0, 1, 1};
-    return pr.height > 0 ? pr.width / pr.height : 1.0f;
+    return render::camera_aspect(object_cast<Camera>(self));
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_aspect_Injected(System.IntPtr,System.Single)", void, camera_set_aspect,
+              (intptr_t self, float v)) {
+    if (Camera* c = object_cast<Camera>(self)) c->aspect = v > 0 ? v : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ResetAspect_Injected(System.IntPtr)", void, camera_reset_aspect, (intptr_t self)) {
+    if (Camera* c = object_cast<Camera>(self)) c->aspect = 0;
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_usePhysicalProperties_Injected(System.IntPtr)", bool, camera_get_physical, (intptr_t self)) {
@@ -297,4 +304,43 @@ RADICAL_ICALL("UnityEngine.CameraRaycastHelper::RaycastTry_Injected(System.IntPt
 RADICAL_ICALL("UnityEngine.CameraRaycastHelper::RaycastTry2D_Injected(System.IntPtr,UnityEngine.Ray&,System.Single,System.Int32)",
               intptr_t, camera_raycast_try_2d, (intptr_t cam, const Ray* ray, float distance, int32_t mask)) {
     return 0;
+}
+
+// --- World to screen / viewport ---------------------------------------------------------------
+// The inverses of the screen-to-world icalls (render::camera_world_to_viewport). Stereo eyes aren't modelled: every
+// eye is the mono camera.
+
+RADICAL_ICALL("UnityEngine.Camera::WorldToScreenPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
+              void, camera_world_to_screen, (intptr_t self, const Vector3* pos, int32_t eye, Vector3* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    *ret = c ? render::camera_viewport_to_screen(c, render::camera_world_to_viewport(c, *pos)) : *pos;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::WorldToViewportPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
+              void, camera_world_to_viewport, (intptr_t self, const Vector3* pos, int32_t eye, Vector3* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    *ret = c ? render::camera_world_to_viewport(c, *pos) : *pos;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ViewportToScreenPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
+              camera_viewport_to_screen, (intptr_t self, const Vector3* pos, Vector3* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    *ret = c ? render::camera_viewport_to_screen(c, *pos) : *pos;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ViewportPointToRay_Injected(System.IntPtr,UnityEngine.Vector2&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Ray&)",
+              void, camera_viewport_point_to_ray, (intptr_t self, const Vector2* pos, int32_t eye, Ray* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    if (!c) {
+        *ret = {{pos->x, pos->y, 0}, {0, 0, 1}};
+        return;
+    }
+    Rect pr = render::camera_pixel_rect(c);
+    Vector3 s{pr.x + pos->x * pr.width, pr.y + pos->y * pr.height, 0};
+    Vector3 a = screen_to_world(c, {s.x, s.y, c->near_clip});
+    Vector3 b = screen_to_world(c, {s.x, s.y, c->near_clip + 1});
+    Vector3 d{b.x - a.x, b.y - a.y, b.z - a.z};
+    float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    if (len > 0) d = {d.x / len, d.y / len, d.z / len};
+    *ret = {a, d};
 }

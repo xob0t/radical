@@ -281,6 +281,12 @@ if(WIN32)
   target_link_options(radical_player_loop_test PRIVATE -static)
   add_test(NAME player_loop COMMAND radical_player_loop_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # OnRectTransformDimensionsChange: who gets it on a resize, an animated size, a reparent and a canvas scale change.
+  # Camera point conversions: world to viewport and screen, aspect, viewport rect and target texture.
+  add_executable(radical_camera_convert_test tests/render/camera_convert_test.cpp)
+  target_link_libraries(radical_camera_convert_test PRIVATE radical_runtime)
+  target_compile_options(radical_camera_convert_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_camera_convert_test PRIVATE -static)
+  add_test(NAME camera_convert COMMAND radical_camera_convert_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   add_executable(radical_rect_dimensions_test tests/render/rect_dimensions_test.cpp)
   target_link_libraries(radical_rect_dimensions_test PRIVATE radical_runtime)
   target_compile_options(radical_rect_dimensions_test PRIVATE -Wall -Wextra)

@@ -1295,13 +1295,17 @@ void camera_target_size(const Camera* c, int& w, int& h) {
     }
     w = player::state.screen_width;
     h = player::state.screen_height;
-    if (gfx::Device* dev = gfx::device()) dev->backbuffer_size(w, h);
+    // A query never creates the device (and its window).
+    if (gfx::Device* dev = gfx::existing_device()) dev->backbuffer_size(w, h);
 }
 
 Rect camera_pixel_rect(const Camera* c) {
     int w, h;
     camera_target_size(c, w, h);
-    Rect r = c ? c->rect : Rect{0, 0, 1, 1};
+    // A camera that renders into a texture always covers all of it: rect is ignored (Camera.targetTexture).
+    const bool to_texture = c && !c->is_destroyed() && c->target_texture && !c->target_texture->is_destroyed() &&
+                            dynamic_cast<RenderTexture*>(c->target_texture);
+    Rect r = c && !to_texture ? c->rect : Rect{0, 0, 1, 1};
     float x0 = std::clamp(r.x, 0.0f, 1.0f), y0 = std::clamp(r.y, 0.0f, 1.0f);
     float x1 = std::clamp(r.x + r.width, 0.0f, 1.0f), y1 = std::clamp(r.y + r.height, 0.0f, 1.0f);
     return {x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h};
@@ -1317,9 +1321,14 @@ Matrix4 camera_world_to_local_scaled(const Camera* c) {
 
 Matrix4 camera_world_to_camera(const Camera* c) { return Matrix4::scale(1, 1, -1) * camera_world_to_local_scaled(c); }
 
-Matrix4 camera_projection(const Camera* c) {
+float camera_aspect(const Camera* c) {
+    if (c && c->aspect > 0) return c->aspect;
     Rect pr = camera_pixel_rect(c);
-    float aspect = pr.height > 0 ? pr.width / pr.height : 1;
+    return pr.height > 0 ? pr.width / pr.height : 1;
+}
+
+Matrix4 camera_projection(const Camera* c) {
+    float aspect = camera_aspect(c);
     if (!c) return Matrix4::identity();
     if (c->orthographic) {
         float s = c->orthographic_size;
@@ -1337,7 +1346,7 @@ Vector3 camera_screen_to_world(const Camera* c, const Vector3& p) {
     Matrix4 cam_to_world = camera_world_to_camera(c).inverse();
     Vector3 local;
     if (c->orthographic) {
-        float aspect = pr.height > 0 ? pr.width / pr.height : 1;
+        float aspect = camera_aspect(c);
         local = {nx * c->orthographic_size * aspect, ny * c->orthographic_size, -p.z};
     } else {
         Matrix4 inv = camera_projection(c).inverse();
@@ -1355,6 +1364,22 @@ Vector3 camera_screen_to_world(const Camera* c, const Vector3& p) {
         local = {x * s, y * s, -p.z};
     }
     return cam_to_world.point(local);
+}
+
+Vector3 camera_world_to_viewport(const Camera* c, const Vector3& p) {
+    Vector3 local = camera_world_to_camera(c).point(p);  // camera space: looks down -z
+    float depth = -local.z;
+    Matrix4 proj = camera_projection(c);
+    float x = proj.at(0, 0) * local.x + proj.at(0, 1) * local.y + proj.at(0, 2) * local.z + proj.at(0, 3);
+    float y = proj.at(1, 0) * local.x + proj.at(1, 1) * local.y + proj.at(1, 2) * local.z + proj.at(1, 3);
+    float w = proj.at(3, 0) * local.x + proj.at(3, 1) * local.y + proj.at(3, 2) * local.z + proj.at(3, 3);
+    if (w == 0) return {0.5f, 0.5f, depth};
+    return {(x / w + 1) * 0.5f, (y / w + 1) * 0.5f, depth};
+}
+
+Vector3 camera_viewport_to_screen(const Camera* c, const Vector3& v) {
+    Rect pr = camera_pixel_rect(c);
+    return {pr.x + v.x * pr.width, pr.y + v.y * pr.height, v.z};
 }
 
 void camera_screen_point_to_ray(const Camera* c, float x, float y, Vector3& origin, Vector3& direction) {

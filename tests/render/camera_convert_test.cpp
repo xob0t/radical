@@ -1,0 +1,94 @@
+// Camera point conversions (render/renderer.h: camera_world_to_viewport, camera_viewport_to_screen, camera_aspect,
+// camera_pixel_rect), linked against the whole runtime with no device: the screen is player::state's 1920x1080.
+// - an orthographic and a perspective camera map world points to viewport and screen pixels, z the distance in front;
+// - a half-width viewport rect places the result in its half, with the implicit aspect of that rect;
+// - an aspect a script set wins until ResetAspect;
+// - a camera with a target texture covers the whole texture whatever its rect;
+// - screen to world and back is the identity.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+#include "core/object.h"
+#include "player/player.h"
+#include "render/objects.h"
+#include "render/renderer.h"
+
+namespace {
+
+using namespace radical;
+
+int g_failures = 0;
+
+void expect(bool ok, const char* what) {
+    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) g_failures++;
+}
+
+bool near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) < eps; }
+bool near3(const Vector3& a, const Vector3& b, float eps = 1e-3f) {
+    return near(a.x, b.x, eps) && near(a.y, b.y, eps) && near(a.z, b.z, eps);
+}
+
+Camera* new_camera(const Vector3& pos) {
+    auto* go = new GameObject();
+    auto* t = new Transform();
+    go->add_component(t);
+    t->local_position = pos;
+    auto* c = new Camera();
+    go->add_component(c);
+    return c;
+}
+
+Vector3 to_screen(const Camera* c, const Vector3& p) {
+    return render::camera_viewport_to_screen(c, render::camera_world_to_viewport(c, p));
+}
+
+}  // namespace
+
+int main() {
+    _putenv_s("RADICAL_WINDOW", "hidden");  // nothing here should make a device; if something did, no window shows
+    player::state.screen_width = 1920;
+    player::state.screen_height = 1080;
+
+    Camera* ortho = new_camera({0, 0, -10});
+    ortho->orthographic = true;
+    ortho->orthographic_size = 5;
+    expect(near3(to_screen(ortho, {0, 0, 0}), {960, 540, 10}), "ortho: the camera's axis is the screen centre, z 10");
+    expect(near3(to_screen(ortho, {5 * 16.0f / 9.0f, 5, 0}), {1920, 1080, 10}), "ortho: the view's corner is the screen's");
+    expect(near(render::camera_world_to_viewport(ortho, {0, 0, -12}).z, -2), "ortho: behind the camera z is negative");
+
+    ortho->rect = {0.5f, 0, 0.5f, 1};
+    expect(near(render::camera_aspect(ortho), 960.0f / 1080.0f), "half-width rect: the implicit aspect is the rect's");
+    expect(near3(to_screen(ortho, {0, 0, 0}), {1440, 540, 10}), "half-width rect: the centre is the right half's");
+    ortho->aspect = 2;
+    expect(near(render::camera_world_to_viewport(ortho, {10, 0, 0}).x, 1), "a script's aspect 2: half-width 10 units");
+    ortho->aspect = 0;  // ResetAspect
+    expect(near(render::camera_aspect(ortho), 960.0f / 1080.0f), "ResetAspect: back to the rect's aspect");
+
+    auto* rt = new render::RenderTexture();
+    rt->width = 256;
+    rt->height = 128;
+    ortho->target_texture = rt;
+    Rect pr = render::camera_pixel_rect(ortho);
+    expect(near(pr.x, 0) && near(pr.y, 0) && near(pr.width, 256) && near(pr.height, 128),
+           "a target texture: the pixel rect is the whole texture, rect ignored");
+    expect(near3(to_screen(ortho, {0, 0, 0}), {128, 64, 10}), "a target texture: the centre is the texture's");
+    ortho->target_texture = nullptr;
+    ortho->rect = {0, 0, 1, 1};
+
+    Camera* persp = new_camera({0, 0, -10});
+    persp->orthographic = false;
+    persp->field_of_view = 60;
+    expect(near3(to_screen(persp, {0, 0, 0}), {960, 540, 10}), "perspective: the axis is the centre, z the distance");
+    const float top = 10 * std::tan(30.0f * 3.14159265f / 180.0f);
+    expect(near(render::camera_world_to_viewport(persp, {0, top, 0}).y, 1), "perspective: the frustum's top edge is y 1");
+    const Vector3 p{1.5f, -2.0f, 3.0f};
+    const Vector3 s = to_screen(persp, p);
+    expect(near3(render::camera_screen_to_world(persp, s), p, 1e-2f), "perspective: screen to world inverts world to screen");
+    expect(near3(render::camera_screen_to_world(ortho, to_screen(ortho, p)), p, 1e-2f),
+           "ortho: screen to world inverts world to screen");
+
+    std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}

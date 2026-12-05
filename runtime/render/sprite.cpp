@@ -769,9 +769,7 @@ bool mask_in_view(const SpriteMask* sm, const Camera* cam) {
     Vector3 c, e;
     sm->compute_world_bounds(c, e);
     const Vector3 cp = ct->position();
-    const Rect pr = camera_pixel_rect(cam);
-    const float aspect = pr.height > 0 ? pr.width / pr.height : 1.0f;
-    const float hh = cam->orthographic_size, hw = hh * aspect;
+    const float hh = cam->orthographic_size, hw = hh * camera_aspect(cam);
     return std::fabs(c.x - cp.x) <= hw + e.x && std::fabs(c.y - cp.y) <= hh + e.y;
 }
 
