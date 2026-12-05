@@ -71,6 +71,7 @@
 #include "render/program_source.h"
 #include "render/renderer.h"
 #include "render/shader.h"
+#include "render/sprite.h"
 #include "render/texture_pack.h"
 #include "render/objects.h"
 #include "scripting/icalls.h"
@@ -1047,6 +1048,114 @@ void probe_mesh() {
             check(false, "Camera.Render / ReadPixels / GetWritableImageData: icalls registered, render target ready");
         }
         cam->target_texture = nullptr;
+    }
+
+    // SpriteShapeRenderer: geometry written through the SpriteShapeModule's icalls (SetMeshDataCount, GetDataInfo,
+    // SetSegmentCount: what GetChannels / GetSegments wrap as NativeArrays), drawn by a camera: a quad over its
+    // whole view (the fill) and its left half (an edge segment, material 0, no sprite), in the renderer's colour.
+    {
+        using SizeFn = void (*)(intptr_t, int32_t, int32_t);
+        using CountFn = void (*)(intptr_t, int32_t);
+        using InfoFn = void (*)(intptr_t, int32_t, void*);
+        using ColorFn = void (*)(intptr_t, const Color*);
+        using RenderFn = void (*)(intptr_t);
+        struct Info {
+            void* buffer;
+            int32_t count, offset, stride;
+        };
+        auto* set_size = reinterpret_cast<SizeFn>(icalls::registered_for_test(
+            "UnityEngine.U2D.SpriteShapeRenderer::SetMeshDataCount_Injected(System.IntPtr,System.Int32,System.Int32)"));
+        auto* set_segments = reinterpret_cast<CountFn>(
+            icalls::registered_for_test("UnityEngine.U2D.SpriteShapeRenderer::SetSegmentCount_Injected(System.IntPtr,System.Int32)"));
+        auto* data_info = reinterpret_cast<InfoFn>(icalls::registered_for_test(
+            "UnityEngine.U2D.SpriteShapeRenderer::GetDataInfo_Injected(System.IntPtr,UnityEngine.U2D.SpriteShapeDataType,UnityEngine.U2D.SpriteChannelInfo&)"));
+        auto* set_color = reinterpret_cast<ColorFn>(
+            icalls::registered_for_test("UnityEngine.U2D.SpriteShapeRenderer::set_color_Injected(System.IntPtr,UnityEngine.Color&)"));
+        auto* render_cam = reinterpret_cast<RenderFn>(icalls::registered_for_test("UnityEngine.Camera::Render_Injected(System.IntPtr)"));
+        auto* go = new GameObject();
+        go->name = "probe sprite shape";
+        auto* t = new Transform();
+        go->add_component(t);
+        auto* ss = new render::SpriteShapeRenderer();
+        go->add_component(ss);
+        auto rt = std::make_unique<render::RenderTexture>();
+        rt->width = rt->height = 4;
+        auto cam = std::make_unique<Camera>();
+        cam->orthographic = true;
+        cam->orthographic_size = 2;
+        cam->target_texture = rt.get();
+        cam->clear_flags = 2;
+        cam->background = Color{0, 0, 0, 1};
+        if (set_size && set_segments && data_info && set_color && render_cam && rt->create()) {
+            const auto self = reinterpret_cast<intptr_t>(ss);
+            const Color red{1, 0, 0, 1};
+            set_color(self, &red);
+            set_size(self, 8, 12);
+            Info idx{}, pos{}, uv{}, seg{};
+            data_info(self, 0, &idx);
+            data_info(self, 3, &pos);
+            data_info(self, 4, &uv);
+            set_segments(self, 2);
+            data_info(self, 1, &seg);
+            check(idx.count == 12 && idx.stride == 2 && pos.count == 8 && pos.stride == 12 && uv.count == 8 && uv.stride == 8 &&
+                      seg.count == 2 && seg.stride == 16 && idx.buffer && pos.buffer && uv.buffer && seg.buffer,
+                  "SpriteShapeRenderer: GetDataInfo describes the buffers SetMeshDataCount / SetSegmentCount sized");
+            auto* P = static_cast<Vector3*>(pos.buffer);
+            auto* U = static_cast<Vector2*>(uv.buffer);
+            auto* I = static_cast<uint16_t*>(idx.buffer);
+            auto* G = static_cast<int32_t*>(seg.buffer);
+            // x0 y0 x1 y1 (the view is 4x4 units): the fill on the right half, the edge on the left. Each segment's
+            // indices count from its own first vertex, as Unity's: the edge's 0..3 are vertices 4..7.
+            const float quads[2][4] = {{0, -2, 2, 2}, {-2, -2, 0, 2}};
+            for (int q = 0; q < 2; q++) {
+                const float* r = quads[q];
+                P[4 * q + 0] = {r[0], r[1], 10};
+                P[4 * q + 1] = {r[0], r[3], 10};
+                P[4 * q + 2] = {r[2], r[3], 10};
+                P[4 * q + 3] = {r[2], r[1], 10};
+                for (int k = 0; k < 4; k++) U[4 * q + k] = {0.5f, 0.5f};
+                const uint16_t tri[6] = {0, 1, 2, 0, 2, 3};
+                for (int k = 0; k < 6; k++) I[6 * q + k] = tri[k];
+                G[4 * q + 0] = q;   // geomIndex: 0 the fill, then an edge
+                G[4 * q + 1] = 6;   // indexCount
+                G[4 * q + 2] = 4;   // vertexCount
+                G[4 * q + 3] = -1;  // spriteIndex
+            }
+            const Color half{0, 1, 0, 1};  // then green, the fill alone
+            render_cam(reinterpret_cast<intptr_t>(cam.get()));
+            std::vector<uint8_t> px;
+            const bool read = render::read_back(rt.get(), 0, 0, 4, 4, px) && px.size() == 64;
+            bool all_red = read;
+            for (size_t i = 0; read && i < 64; i += 4) all_red = all_red && px[i] == 255 && px[i + 1] == 0 && px[i + 2] == 0;
+            check(all_red, "SpriteShapeRenderer: the fill and the edge segment (indices from its own first vertex) cover the "
+                           "view, in its colour");
+            set_color(self, &half);
+            set_segments(self, 1);  // only the fill now: the right half
+            render_cam(reinterpret_cast<intptr_t>(cam.get()));
+            auto pixel = [&](int x, int y, int c) { return px[size_t(y * 4 + x) * 4 + size_t(c)]; };
+            const bool green = render::read_back(rt.get(), 0, 0, 4, 4, px) && px.size() == 64 && pixel(3, 0, 1) == 255 &&
+                               pixel(3, 3, 1) == 255 && pixel(0, 0, 1) == 0 && pixel(0, 0, 0) == 0;
+            check(green, "SpriteShapeRenderer: a new colour and segment count show on the next draw");
+            I[0] = 7;  // past the fill's 4 vertices
+            render_cam(reinterpret_cast<intptr_t>(cam.get()));
+            const bool skipped = render::read_back(rt.get(), 0, 0, 4, 4, px) && px.size() == 64 && pixel(3, 0, 1) == 0;
+            check(skipped, "SpriteShapeRenderer: a segment with an index past its vertices isn't drawn");
+            I[0] = 0;
+            Info bb{};
+            data_info(self, 2, &bb);
+            check(bb.buffer && bb.count == 1 && bb.stride == 24, "SpriteShapeRenderer: GetBounds() is one Bounds");
+            go->active = false;
+            const Color blue{0, 0, 1, 1};
+            set_color(self, &blue);
+            render_cam(reinterpret_cast<intptr_t>(cam.get()));
+            const bool cleared = render::read_back(rt.get(), 0, 0, 4, 4, px) && px.size() == 64 && px[0] == 0 && px[1] == 0 &&
+                                 px[2] == 0;
+            check(cleared, "SpriteShapeRenderer: an inactive GameObject's shape isn't drawn");
+        } else {
+            check(false, "SpriteShapeRenderer: icalls registered, render target ready");
+        }
+        cam->target_texture = nullptr;
+        player::destroy_immediate(go);
     }
 }
 

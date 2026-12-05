@@ -36,6 +36,13 @@ const bool g_registered = [] {
     PROP(212, "m_Color.g", SR(c)->color.g, SR(c)->color.g = v);
     PROP(212, "m_Color.b", SR(c)->color.b, SR(c)->color.b = v);
     PROP(212, "m_Color.a", SR(c)->color.a, SR(c)->color.a = v);
+    // SpriteShapeRenderer (1971053207).
+#define SSR(c) static_cast<render::SpriteShapeRenderer*>(c)
+    PROP(1971053207, "m_Color.r", SSR(c)->color.r, SSR(c)->color.r = v);
+    PROP(1971053207, "m_Color.g", SSR(c)->color.g, SSR(c)->color.g = v);
+    PROP(1971053207, "m_Color.b", SSR(c)->color.b, SSR(c)->color.b = v);
+    PROP(1971053207, "m_Color.a", SSR(c)->color.a, SSR(c)->color.a = v);
+#undef SSR
     PROP(212, "m_Size.x", SR(c)->size.x, SR(c)->size.x = v);
     PROP(212, "m_Size.y", SR(c)->size.y, SR(c)->size.y = v);
     PROP(212, "m_FlipX", SR(c)->flip_x ? 1.0f : 0.0f, SR(c)->flip_x = v > 0.5f);
