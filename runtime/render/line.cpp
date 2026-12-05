@@ -210,17 +210,18 @@ const bool g_registered = [] {
 }();
 
 // World-space points' bounds in the transform's space (the frame a Renderer's bounds are in), padded.
-template <class Points>
-void local_bounds_of(const Component* r, const Points& pts, bool world, float pad, Vector3& center, Vector3& extents) {
+// `each(f)` calls f with every point.
+template <class Each>
+void local_bounds_of(const Component* r, const Each& each, bool world, float pad, Vector3& center, Vector3& extents) {
     Matrix4 to_local = Matrix4::identity();
     if (world)
         if (Transform* t = r->game_object ? r->game_object->transform() : nullptr) to_local = transform_local_to_world(t).inverse();
     Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    for (const Vector3& w : pts) {
+    each([&](const Vector3& w) {
         const Vector3 p = world ? to_local.point(w) : w;
         lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
         hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
-    }
+    });
     center = {(lo.x + hi.x) / 2, (lo.y + hi.y) / 2, (lo.z + hi.z) / 2};
     extents = {(hi.x - lo.x) / 2 + pad, (hi.y - lo.y) / 2 + pad, (hi.z - lo.z) / 2 + pad};
 }
@@ -276,7 +277,7 @@ bool build_strip(const std::vector<Vector3>& pts, const std::vector<float>& t, c
             case 1: u = dist[i] * p.texture_scale.x; break;                // Tile: world units
             case 2: u = float(i) / float(n - 1) * p.texture_scale.x; break;  // DistributePerSegment
             case 3: u = float(i) * p.texture_scale.x; break;                 // RepeatPerSegment
-            default: u = t[i] * p.texture_scale.x; break;                    // Stretch, Static
+            default: u = (dist[n - 1] > 0 ? dist[i] / dist[n - 1] : t[i]) * p.texture_scale.x; break;  // Stretch, Static
         }
         const Color c = p.color_gradient.eval(t[i]);
         out.positions.push_back(sub(pts[i], mul(side, half)));
@@ -307,7 +308,9 @@ void LineRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const
         center = extents = {0, 0, 0};
         return;
     }
-    local_bounds_of(this, positions, use_world_space, max_half_width(), center, extents);
+    local_bounds_of(
+        this, [&](const auto& f) { for (const Vector3& p : positions) f(p); }, use_world_space, max_half_width(), center,
+        extents);
 }
 
 Vector3 line_world_center(const LineRenderer* r) {
@@ -359,14 +362,19 @@ bool TrailRenderer::update() {
     points.erase(std::remove_if(points.begin(), points.end(), [&](const Point& p) { return now - p.time > time; }),
                  points.end());
     if (emitting) {
+        // A point when the transform has moved minVertexDistance from the last one made, and one to restart an empty
+        // trail; only the first point and moves count as activity for autodestruct.
         const Vector3 head = tr->position();
-        if (points.empty() || length(sub(head, points.back().position)) >= min_vertex_distance) {
+        const bool moved = had_points && length(sub(head, last_point_position)) >= min_vertex_distance;
+        if (points.empty() || moved) {
             points.push_back({head, now});
-            last_point_time = now;
+            if (!had_points || moved) last_moved_time = now;
+            last_point_position = head;
             had_points = true;
         }
     }
-    if (autodestruct && had_points && points.empty() && now - last_point_time > time) {
+    // Autodestruct: idle (not moved) for `time` once it has had points.
+    if (autodestruct && had_points && now - last_moved_time > time) {
         player::destroy(game_object);
         return false;
     }
@@ -383,18 +391,35 @@ void TrailRenderer::compute_local_bounds(Vector3& center, Vector3& extents) cons
         center = extents = {0, 0, 0};
         return;
     }
-    std::vector<Vector3> pts;
-    pts.reserve(points.size());
-    for (const Point& p : points) pts.push_back(p.position);
-    local_bounds_of(this, pts, true, max_half_width(), center, extents);
+    // The points, and the head (the transform) while emitting.
+    Transform* tr = game_object ? game_object->transform() : nullptr;
+    const bool head = emitting && tr;
+    const Vector3 head_pos = head ? tr->position() : Vector3{0, 0, 0};
+    local_bounds_of(
+        this,
+        [&](const auto& f) {
+            for (const Point& p : points) f(p.position);
+            if (head) f(head_pos);
+        },
+        true, max_half_width(), center, extents);
 }
 
 void update_trails() {
-    for (Object* o : objects_of_class_raw(ClassID::TrailRenderer)) {
-        auto* tr = static_cast<TrailRenderer*>(o);
-        if (!tr || tr->is_destroyed() || !tr->enabled || !tr->game_object || tr->game_object->is_destroyed()) continue;
-        if (tr->game_object->persistent_asset || !player::active_in_hierarchy(tr->game_object)) continue;
-        tr->update();
+    // Every trail, kept until one is made or destroyed (class_generation); a retirement changes the generation, so the
+    // list never outlives a trail into the next frame.
+    static uint64_t generation = ~uint64_t(0);
+    static std::vector<TrailRenderer*> trails;
+    const uint64_t gen = class_generation(ClassID::TrailRenderer);
+    if (gen != generation) {
+        trails = objects_of_class<TrailRenderer>(ClassID::TrailRenderer);
+        generation = gen;
+    }
+    for (size_t i = 0; i < trails.size(); i++) {
+        TrailRenderer* tr = trails[i];
+        if (tr->is_destroyed() || !tr->enabled) continue;
+        GameObject* go = tr->game_object;
+        if (!go || !go->active || go->is_destroyed() || go->persistent_asset || !player::active_in_hierarchy(go)) continue;
+        tr->update();  // may queue a destroy (applied after the loop, at flush_pending_destroys)
     }
 }
 
@@ -407,17 +432,19 @@ bool build_trail_geometry(TrailRenderer* r, const Vector3& cam_forward, LineGeom
     Transform* tr = r->game_object->transform();
     if (!tr || r->points.empty() || r->time <= 0) return false;
     const float now = float(player::state.time);
-    // From the head (the transform, now) through the points, newest first.
+    // From the head (the transform, now; only while emitting, so a trail that stopped fades where it was) through the
+    // points, newest first.
     static std::vector<Vector3> pts;
     static std::vector<float> dist, t;
     pts.clear();
     t.clear();
-    const Vector3 head = tr->position();
-    pts.push_back(head);
-    t.push_back(0);
+    if (r->emitting) {
+        pts.push_back(tr->position());
+        t.push_back(0);
+    }
     for (size_t i = r->points.size(); i-- > 0;) {
         const TrailRenderer::Point& p = r->points[i];
-        if (length(sub(p.position, pts.back())) < 1e-6f) continue;
+        if (!pts.empty() && length(sub(p.position, pts.back())) < 1e-6f) continue;
         pts.push_back(p.position);
         t.push_back(std::clamp((now - p.time) / r->time, 0.0f, 1.0f));
     }

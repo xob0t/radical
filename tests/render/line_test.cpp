@@ -229,6 +229,67 @@ int main() {
         }
     }
 
+    // 5. A trail that stops emitting fades where it was; Stretch UVs over its length; autodestruct when idle.
+    {
+        auto make_trail = [](Transform*& t) {
+            auto* go = new GameObject();
+            t = new Transform();
+            go->add_component(t);
+            auto* tr = new TrailRenderer();
+            go->add_component(tr);
+            NativeKeyframe k0{}, k1{};
+            k0.time = 0;
+            k0.value = 1;
+            k1.time = 1;
+            k1.value = 0;
+            k0.in_weight = k0.out_weight = k1.in_weight = k1.out_weight = 1.0f / 3;
+            tr->width_curve.set_keys({k0, k1});
+            tr->time = 1;
+            tr->min_vertex_distance = 0.1f;
+            return tr;
+        };
+        Transform* t = nullptr;
+        TrailRenderer* tr = make_trail(t);
+        auto frame = [&](TrailRenderer* r, Transform* xf, double time, Vector3 at) {
+            player::state.frame_count++;
+            player::state.time = time;
+            xf->set_local_position(at);
+            return r->update();
+        };
+        frame(tr, t, 10.0, {0, 0, 0});
+        frame(tr, t, 10.1, {1, 0, 0});
+        frame(tr, t, 10.4, {3, 0, 0});
+        tr->emitting = false;
+        frame(tr, t, 10.5, {50, 0, 0});  // hit: emitting off, the object moved away (pooled)
+        LineGeometry g;
+        const bool built = build_trail_geometry(tr, cam_forward, g);
+        bool near_new = false;
+        for (const Vector3& p : g.positions) near_new |= p.x > 10;
+        expect(built && g.positions.size() == 6 && !near_new && eq(g.positions[0].x, 3),
+               "not emitting: the strip starts at the newest point, not at the moved transform");
+        expect(eq(std::fabs(g.positions[1].y - g.positions[0].y), tr->width_at(0.1f)),
+               "not emitting: the newest point's width from its age");
+        expect(eq(g.uv[0].x, 0) && eq(g.uv[2].x, 2.0f / 3) && eq(g.uv[4].x, 1),
+               "Stretch: u over the trail's length, not the points' ages");
+
+        // Autodestruct on a trail that keeps emitting without moving.
+        Transform* t2 = nullptr;
+        TrailRenderer* idle = make_trail(t2);
+        idle->time = 0.5f;
+        idle->autodestruct = true;
+        const bool a = frame(idle, t2, 20.0, {0, 0, 0});
+        const bool b = frame(idle, t2, 20.4, {0, 0, 0});
+        const bool c = frame(idle, t2, 20.6, {0, 0, 0});
+        expect(a && b && !c, "autodestruct: an emitting trail that hasn't moved for time goes");
+        Transform* t3 = nullptr;
+        TrailRenderer* moving = make_trail(t3);
+        moving->time = 0.5f;
+        moving->autodestruct = true;
+        bool alive = true;
+        for (int i = 0; i <= 10; i++) alive &= frame(moving, t3, 30.0 + 0.1 * i, {float(i), 0, 0});
+        expect(alive, "autodestruct: a moving trail stays");
+    }
+
     if (g_failures) std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;
 }

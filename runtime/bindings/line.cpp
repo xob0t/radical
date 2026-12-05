@@ -95,7 +95,10 @@ void set_trail_positions(TrailRenderer* r, const Vector3* src, size_t n) {
     const float now = float(player::state.time);
     r->points.resize(n, TrailRenderer::Point{{0, 0, 0}, now});
     for (size_t i = 0; i < n; i++) r->points[i].position = src[i];
-    if (n) r->had_points = true;
+    if (!n) return;
+    if (!r->had_points) r->last_moved_time = now;
+    r->last_point_position = src[n - 1];
+    r->had_points = true;
 }
 
 void add_trail_positions(TrailRenderer* r, const Vector3* src, size_t n) {
@@ -103,7 +106,8 @@ void add_trail_positions(TrailRenderer* r, const Vector3* src, size_t n) {
     const float now = float(player::state.time);
     for (size_t i = 0; i < n; i++) r->points.push_back({src[i], now});
     if (n) {
-        r->last_point_time = now;
+        r->last_moved_time = now;
+        r->last_point_position = src[n - 1];
         r->had_points = true;
     }
 }

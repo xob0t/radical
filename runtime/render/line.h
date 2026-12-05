@@ -68,8 +68,9 @@ Vector3 line_world_center(const LineRenderer* r);
 bool build_line_geometry(const LineRenderer* r, const Vector3& cam_forward, LineGeometry& out);
 
 // TrailRenderer: while emitting, a point where the transform is whenever it has moved minVertexDistance from the last
-// one; points older than `time` seconds (game time) go; the strip runs from the transform (the head) through the
-// points, newest first. Autodestruct destroys the GameObject once it has had points and has made none for `time`.
+// one; points older than `time` seconds (game time) go; the strip runs from the transform (the head, while emitting)
+// through the points, newest first; Stretch UVs run over its length, the curves over the points' ages. Autodestruct
+// destroys the GameObject once it has had points and hasn't moved for `time`.
 class TrailRenderer final : public Renderer, public LineParameters {
 public:
     TrailRenderer() : Renderer(ClassID::TrailRenderer, DeferRegister{}) { register_object(); }
@@ -86,7 +87,8 @@ public:
     bool emitting = true;
     bool apply_active_color_space = true;
     int64_t updated_frame = -1;
-    float last_point_time = 0;
+    float last_moved_time = 0;       // game time of the first point or the last one made by a move (autodestruct)
+    Vector3 last_point_position{0, 0, 0};
     bool had_points = false;
 
     // Adds and drops points for the frame (once per frame, whichever camera draws first). False when autodestruct
