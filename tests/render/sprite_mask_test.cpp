@@ -57,6 +57,23 @@ int main() {
     sprite_mask_range_bit(both, INT64_MIN, INT64_MAX, 0);
     expect(sprite_mask_stencil(1, key(2, 100), 0, both, &st) && st.read_mask == 0xc0, "two ranges holding it: both bits");
 
+    // A renderer beside a mask on its GameObject (instance id 40), sorted at the mask's back bound, is inside it.
+    std::vector<SpriteMaskRange> own;
+    const uint8_t own_bit = sprite_mask_range_bit(own, key(2, 99), key(2, 120), 0, 40);
+    expect(sprite_mask_range_bit(own, key(2, 99), key(2, 120), 0, 41) == own_bit && own.size() == 1 &&
+               own[0].owners.size() == 2,
+           "masks of one range on two GameObjects: one bit, both owners");
+    expect(sprite_mask_stencil(2, key(2, 99), 0, own, &st, 40) && st.enabled && st.read_mask == own_bit &&
+               st.front.comp == 3,
+           "outside, at the back of its own GameObject's mask: tested, hidden inside it");
+    expect(sprite_mask_stencil(1, key(2, 99), 0, own, &st, 41) && st.enabled && st.front.comp == 6,
+           "inside, at the back of its own GameObject's mask: shows inside it");
+    expect(sprite_mask_stencil(2, key(2, 99), 0, own, &st, 42) && !st.enabled,
+           "at the back bound on another GameObject: out of the range, untested");
+    expect(sprite_mask_stencil(2, key(2, 98), 0, own, &st, 40) && !st.enabled,
+           "behind its own GameObject's mask's range: untested");
+    expect(sprite_mask_stencil(2, key(2, 99), 0, own, &st, 0) && !st.enabled, "no GameObject: back excluded");
+
     // uGUI's Mask (write mask 0xff on push and pop) keeps off SpriteMask's bits while they are reserved.
     gfx::PipelineState ui;
     ui.stencil.enabled = true;
