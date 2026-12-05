@@ -43,6 +43,7 @@ int main() {
     go->add_component(box);
     box->center = {1, 0, 0};
     box->size = {2, 4, 6};  // x in [0, 2], y in [-2, 2], z in [-3, 3] in the box's space
+    expect(box->is_component(), "a BoxCollider is a component (scenes attach it to its GameObject)");
 
     expect(near(box_collider_closest_point(box, {0.5f, 1, 2}), {0.5f, 1, 2}), "a point inside is its own closest point");
     expect(near(box_collider_closest_point(box, {5, 0, 0}), {2, 0, 0}), "outside along x: the face");
