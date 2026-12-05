@@ -20,6 +20,12 @@ using render::SpriteRenderer;
 #define CG(c) static_cast<CanvasGroup*>(c)
 #define RT(c) static_cast<RectTransform*>(c)
 #define CAM(c) static_cast<Camera*>(c)
+// A size or anchor write: OnRectTransformDimensionsChange follows after the animation pass (render/ui.h).
+#define RESIZE(c, stmt)                       \
+    do {                                      \
+        render::rect_transform_animated(RT(c)); \
+        stmt;                                 \
+    } while (0)
 #define PROP(cls, name, get_expr, set_stmt)                                          \
     register_float_property(cls, name, [](Component* c) -> float { return get_expr; }, \
                             [](Component* c, float v) { set_stmt; })
@@ -49,12 +55,12 @@ const bool g_registered = [] {
     // RectTransform (224).
     PROP(224, "m_AnchoredPosition.x", RT(c)->anchored_position.x, RT(c)->anchored_position.x = v);
     PROP(224, "m_AnchoredPosition.y", RT(c)->anchored_position.y, RT(c)->anchored_position.y = v);
-    PROP(224, "m_SizeDelta.x", RT(c)->size_delta.x, RT(c)->size_delta.x = v);
-    PROP(224, "m_SizeDelta.y", RT(c)->size_delta.y, RT(c)->size_delta.y = v);
-    PROP(224, "m_AnchorMin.x", RT(c)->anchor_min.x, RT(c)->anchor_min.x = v);
-    PROP(224, "m_AnchorMin.y", RT(c)->anchor_min.y, RT(c)->anchor_min.y = v);
-    PROP(224, "m_AnchorMax.x", RT(c)->anchor_max.x, RT(c)->anchor_max.x = v);
-    PROP(224, "m_AnchorMax.y", RT(c)->anchor_max.y, RT(c)->anchor_max.y = v);
+    PROP(224, "m_SizeDelta.x", RT(c)->size_delta.x, RESIZE(c, RT(c)->size_delta.x = v));
+    PROP(224, "m_SizeDelta.y", RT(c)->size_delta.y, RESIZE(c, RT(c)->size_delta.y = v));
+    PROP(224, "m_AnchorMin.x", RT(c)->anchor_min.x, RESIZE(c, RT(c)->anchor_min.x = v));
+    PROP(224, "m_AnchorMin.y", RT(c)->anchor_min.y, RESIZE(c, RT(c)->anchor_min.y = v));
+    PROP(224, "m_AnchorMax.x", RT(c)->anchor_max.x, RESIZE(c, RT(c)->anchor_max.x = v));
+    PROP(224, "m_AnchorMax.y", RT(c)->anchor_max.y, RESIZE(c, RT(c)->anchor_max.y = v));
     PROP(224, "m_Pivot.x", RT(c)->pivot.x, RT(c)->pivot.x = v);
     PROP(224, "m_Pivot.y", RT(c)->pivot.y, RT(c)->pivot.y = v);
     PROP(224, "m_LocalPosition.z", RT(c)->local_position.z, RT(c)->local_position.z = v);

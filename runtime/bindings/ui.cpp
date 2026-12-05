@@ -78,7 +78,8 @@ RADICAL_ICALL("UnityEngine.Canvas::set_scaleFactor_Injected(System.IntPtr,System
               canvas_set_scale_factor, (intptr_t self, float v)) {
     if (auto* c = object_cast<Canvas>(self)) {
         c->scale_factor = v > 1e-5f ? v : 1.0f;
-        if (c->is_root_canvas()) c->update_rect_transform(false);
+        // The canvas's rect changes size with its scale: its subtree hears of it (OnRectTransformDimensionsChange).
+        if (c->is_root_canvas()) c->update_rect_transform(true);
     }
 }
 
@@ -265,7 +266,7 @@ RADICAL_ICALL("UnityEngine.Canvas::GetDefaultCanvasTextMaterial_Injected()", int
 RADICAL_ICALL("UnityEngine.Canvas::UpdateCanvasRectTransform_Injected(System.IntPtr,System.Boolean)", void,
               canvas_update_rect_transform, (intptr_t self, bool align_with_camera)) {
     (void)align_with_camera;
-    if (auto* c = object_cast<Canvas>(self)) c->update_rect_transform(false);
+    if (auto* c = object_cast<Canvas>(self)) c->update_rect_transform(true);
 }
 
 // --- CanvasGroup ---------------------------------------------------------------------------
