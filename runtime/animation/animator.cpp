@@ -2327,17 +2327,30 @@ void apply_timelines() {
     }
 }
 
+// Every Animator by creation, kept until one is made or destroyed (class_generation), so an update doesn't collect and
+// sort them all again. A pass holds its list for the whole loop: Animators made during it wait for the next pass, and
+// one retired during it is skipped (is_destroyed()); the graveyard keeps its memory until the frame's end, and a
+// retirement changes the generation, so no list outlives it into the next frame.
+std::shared_ptr<const std::vector<Animator*>> animators_by_creation() {
+    static uint64_t generation = ~uint64_t(0);
+    static std::shared_ptr<const std::vector<Animator*>> list;
+    const uint64_t gen = class_generation(ClassID::Animator);
+    if (!list || gen != generation) {
+        std::vector<Animator*> anims = objects_of_class<Animator>(ClassID::Animator);
+        std::sort(anims.begin(), anims.end(),
+                  [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
+        list = std::make_shared<const std::vector<Animator*>>(std::move(anims));
+        generation = gen;
+    }
+    return list;
+}
+
 void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     static profile::Counter* const counter = profile::counter("anim: animators");
     profile::Scope timed(counter);
-    std::vector<Animator*> anims = objects_of_class<Animator>(ClassID::Animator);
-    std::sort(anims.begin(), anims.end(), [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
-    std::vector<int32_t> ids;
-    ids.reserve(anims.size());
-    for (Animator* a : anims) ids.push_back(a->instance_id);
-    for (int32_t id : ids) {
-        auto* a = dynamic_cast<Animator*>(find_object(id));
-        if (!a || a->destroying) continue;
+    const std::shared_ptr<const std::vector<Animator*>> anims = animators_by_creation();
+    for (Animator* a : *anims) {
+        if (a->destroyed || a->destroying) continue;
         const bool fixed = a->update_mode == 1;
         if ((which == 1) != fixed) continue;
         if (!animator_runs(a)) {
