@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -2851,6 +2852,17 @@ void reclaim_scene_standalone(int32_t handle) {
 
 }  // namespace
 
+std::string scene_load_log_line(int32_t build_index, const std::string& name, int32_t load_mode, int32_t handle,
+                                size_t game_objects, size_t scripts, int64_t frame) {
+    char head[96];
+    std::snprintf(head, sizeof head, "LoadScene(%d '", int(build_index));
+    char tail[160];
+    std::snprintf(tail, sizeof tail, "', mode=%s) -> handle %d (%zu GameObjects, %zu scripts) ",
+                  load_mode == 0 ? "Single" : "Additive", int(handle), game_objects, scripts);
+    const std::string at = frame >= 0 ? "[frame " + std::to_string(frame) + "]" : "[before frame 0]";
+    return head + name + tail + at;
+}
+
 bool unload_scene_runtime(int32_t handle) {
     auto it = std::find_if(g_scenes.begin(), g_scenes.end(), [&](const SceneRecord& s) { return s.handle == handle; });
     if (it == g_scenes.end()) return false;
@@ -2944,12 +2956,10 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     for (GameObject* go : loaded.game_objects) go->scene_handle = rec.handle;
     record_scene_standalone(rec.handle, loaded.standalone_objects);
     if (load_mode == 0 || !scene_is_loaded(g_active_scene_handle)) g_active_scene_handle = rec.handle;
-    // The frame it loads in, for tools that line runs up by scene loads: other lines can go hundreds of frames
-    // without naming one. The first scene loads before frame 0.
-    const std::string at = g_coro_frame >= 0 ? " [frame " + std::to_string(g_coro_frame) + "]" : " [before frame 0]";
-    RLOG("scene", "LoadScene(%d '%s', mode=%s) -> handle %d (%zu GameObjects, %zu scripts)%s", idx, rec.name.c_str(),
-         load_mode == 0 ? "Single" : "Additive", rec.handle, loaded.game_objects.size(), loaded.scripts.size(),
-         at.c_str());
+    RLOG("scene", "%s",
+         scene_load_log_line(idx, rec.name, load_mode, rec.handle, loaded.game_objects.size(), loaded.scripts.size(),
+                             g_coro_frame)
+             .c_str());
     std::vector<int32_t> loaded_script_ids;
     loaded_script_ids.reserve(loaded.scripts.size());
     for (MonoBehaviour* mb : loaded.scripts) loaded_script_ids.push_back(mb->instance_id);
@@ -3363,6 +3373,10 @@ int run(const Options& options) {
         for (GameObject* go : scene.game_objects) go->scene_handle = rec.handle;
         record_scene_standalone(rec.handle, scene.standalone_objects);
         scene_scripts = scene.scripts;
+        // The same line run_scene_load writes, so tools that line runs up by scene loads see the first one too.
+        RLOG("scene", "%s",
+             scene_load_log_line(0, rec.name, 0, rec.handle, scene.game_objects.size(), scene.scripts.size(), -1)
+                 .c_str());
     }
     if (!options.probe.empty()) {
         // Test mode: exercise engine APIs through the managed wrappers instead of running the game.
