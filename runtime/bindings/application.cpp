@@ -3,6 +3,7 @@
 
 #include "core/log.h"
 #include "core/platform.h"
+#include "gfx/device.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -215,6 +216,10 @@ RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceName_Injected(UnityEngine.Bindin
 RADICAL_ICALL("UnityEngine.SystemInfo::GetOperatingSystem_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               system_info_get_os, (ManagedSpanWrapper* ret)) {
     managed::set_out_string(ret, "Windows");
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsUVStartsAtTop()", bool, system_info_get_graphics_uv_starts_at_top, ()) {
+    return gfx::kUVStartsAtTop;
 }
 
 RADICAL_ICALL("UnityEngine.SystemInfo::GetOperatingSystemFamily()", int32_t, system_info_get_os_family, ()) {
