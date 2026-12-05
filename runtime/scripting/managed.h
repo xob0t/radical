@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "scripting/exception_table.h"
 #include "scripting/il2cpp_api.h"
 
 namespace radical {
@@ -134,13 +135,7 @@ struct DispatchScope {
     DispatchScope& operator=(const DispatchScope&) = delete;
 };
 
-struct ExceptionRecord {
-    std::string text;      // il2cpp_format_exception
-    std::string trace;     // il2cpp_format_stack_trace
-    std::string first_where;
-    std::string first_phase;
-    int count = 0;
-};
+// The run's distinct exceptions (scripting/exception_table.h).
 const std::vector<ExceptionRecord>& exceptions();
 // Counts an exception that left managed code somewhere other than invoke() (dn2cpp code called straight through a
 // delegate's method pointer, where only a C++ catch sees it), with what is known of it.
