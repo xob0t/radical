@@ -7,6 +7,8 @@
 #include <cstring>
 #include <string>
 
+#include "assets/assets.h"
+#include "assets/settings.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "gfx/device.h"
@@ -21,7 +23,8 @@ double g_start = 0;                // platform::now() at init
 bool g_inited = false;
 bool g_fixed = false;
 int g_vsync_override = -1;        // RADICAL_VSYNC, like a driver's vsync override
-double g_fixed_step = 0;          // deterministic mode: seconds per frame, 0 = fixedDeltaTime
+double g_fixed_step = 0;          // deterministic mode: seconds per frame (RADICAL_FIXED_DT=<n>, or the project's
+                                  // fixedDeltaTime from the first frame on)
 double g_frame_start = 0;         // real time the current frame started
 double g_next_deadline = 0;       // targetFrameRate pacing
 
@@ -44,15 +47,14 @@ void init() {
     if (const char* e = std::getenv("RADICAL_FIXED_DT"); e && *e && std::strcmp(e, "0") != 0) {
         g_fixed = true;
         double v = std::atof(e);
-        g_fixed_step = v > 1.0 ? 1.0 / v : 0.0;
+        g_fixed_step = v > 1.0 ? 1.0 / v : 0.0;  // 0: the project's fixedDeltaTime, taken at the first frame
     }
     if (const char* e = std::getenv("RADICAL_VSYNC"); e && *e) {
         g_vsync_override = std::clamp(std::atoi(e), 0, 4);
         RLOG("time", "RADICAL_VSYNC=%d: overrides QualitySettings.vSyncCount for pacing", g_vsync_override);
     }
-    if (g_fixed)
-        RLOG("time", "deterministic time (RADICAL_FIXED_DT): %s per frame, no pacing",
-             g_fixed_step > 0 ? (std::to_string(g_fixed_step) + " s").c_str() : "fixedDeltaTime");
+    if (g_fixed && g_fixed_step > 0)
+        RLOG("time", "deterministic time (RADICAL_FIXED_DT): %s s per frame, no pacing", std::to_string(g_fixed_step).c_str());
 }
 
 bool deterministic() { return g_fixed; }
@@ -76,18 +78,20 @@ void begin_frame(int frame) {
     if (frame == 0) {
         dt = 0;
         g_next_deadline = t;
-    } else if (g_fixed && g_fixed_step > 0) {
-        dt = float(g_fixed_step);
     } else if (g_fixed) {
-        // One FixedUpdate per frame: game time advances by fixedDeltaTime, so the frame's real (unscaled)
-        // length is fixedDeltaTime / timeScale. Games that slow time down scale fixedDeltaTime with it
-        // (0.016 * timeScale); taking fixedDeltaTime itself as the unscaled step slowed their unscaled
-        // timers by the same factor, and a 0.02 hit-stop timed in unscaled time lasted 50 times too long.
-        // At timeScale 0 the frame keeps the last real length.
-        static float last_unscaled = 0.0f;
-        dt = state.time_scale > 0.0f ? state.fixed_delta_time / state.time_scale
-                                     : (last_unscaled > 0.0f ? last_unscaled : state.fixed_delta_time);
-        last_unscaled = dt;
+        // A deterministic frame lasts one fixed step of real time whatever timeScale is: unscaled time (and
+        // realtimeSinceStartup, WaitForSecondsRealtime, unscaled Animators) advances by it, game time by it times
+        // timeScale, and the fixed-step loop runs FixedUpdate from game time. A 0.02 hit-stop timed in unscaled time
+        // lasts 0.02 s of frames.
+        if (g_fixed_step <= 0) {
+            // The project's Fixed Timestep (the TimeManager asset), not the live fixedDeltaTime: games scale that with
+            // a slow motion (0.016 * timeScale), and the cadence must not follow it.
+            double project = assets::is_open() ? assets::settings().fixed_delta_time : state.fixed_delta_time;
+            g_fixed_step = project >= 0.0001 ? project : 0.02;
+            RLOG("time", "deterministic time (RADICAL_FIXED_DT): the project's fixedDeltaTime, %s s per frame, no pacing",
+                 std::to_string(g_fixed_step).c_str());
+        }
+        dt = float(g_fixed_step);
     } else {
         dt = float(t - g_frame_start);
     }
