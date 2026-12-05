@@ -130,8 +130,8 @@ bool write(const std::string& path) {
     const auto& exc = managed::exceptions();
     std::fprintf(f, "\nManaged exceptions (%d distinct)\n--------------------------------\n", int(exc.size()));
     for (const auto& e : exc) {
-        std::fprintf(f, "x%d first in %s [%s]\n  %s\n%s\n", e.count, e.first_where.c_str(), e.first_phase.c_str(),
-                     e.text.c_str(), e.trace.c_str());
+        std::fprintf(f, "x%d first in %s [%s]%s%s\n  %s\n%s\n", e.count, e.first_where.c_str(), e.first_phase.c_str(),
+                     e.method.empty() ? "" : ", left ", e.method.c_str(), e.text.c_str(), e.trace.c_str());
     }
 
     std::fprintf(f, "\nAll bound icalls (kind, return type, name)\n------------------------------------------\n");

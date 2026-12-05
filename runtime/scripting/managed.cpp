@@ -21,7 +21,7 @@ namespace {
 
 FieldInfo* g_cached_ptr_field = nullptr;
 size_t g_cached_ptr_offset = 0;
-std::vector<ExceptionRecord> g_exceptions;
+ExceptionTable g_exceptions;
 
 struct Image {
     const Il2CppImage* image;
@@ -714,21 +714,15 @@ bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, 
     il2cpp::il2cpp_format_exception(exc, message, sizeof message);
     std::string stack = exception_stack_trace(exc);
     std::snprintf(trace, sizeof trace, "%s", stack.c_str());
-    for (ExceptionRecord& e : g_exceptions) {
-        // Without a managed stack (dn2cpp records none) the message alone would merge every
-        // NullReferenceException of the run into the first one; the entry point tells them apart.
-        if (e.text == message && e.trace == trace && (trace[0] || e.first_where == what)) {
-            e.count++;
-            return false;
-        }
+    std::string method_name;
+    if (method) {
+        Il2CppClass* k = il2cpp::il2cpp_method_get_class(method);
+        method_name = std::string(k ? il2cpp::il2cpp_class_get_name(k) : "?") + "." + il2cpp::il2cpp_method_get_name(method);
     }
-    ExceptionRecord rec;
-    rec.text = message;
-    rec.trace = trace;
-    rec.first_where = what;
-    rec.first_phase = icalls::current_phase();
-    rec.count = 1;
-    g_exceptions.push_back(rec);
+    bool is_new = false;
+    ExceptionRecord& rec = g_exceptions.add(method, method_name, message, trace, what ? what : "", icalls::current_phase(),
+                                            &is_new);
+    if (!is_new) return false;
     RERROR("managed", "exception in %s [%s]: %s", what, rec.first_phase.c_str(), message);
     RERROR("managed", "  managed stack:\n%s", trace[0] ? trace : "  (empty)");
     // The inner exceptions (a TypeInitializationException says only which type's initializer threw).
@@ -752,21 +746,13 @@ bool invoke(const MethodInfo* method, void* obj, void** args, const char* what, 
     return false;
 }
 
-const std::vector<ExceptionRecord>& exceptions() { return g_exceptions; }
+const std::vector<ExceptionRecord>& exceptions() { return g_exceptions.records(); }
 
 void record_exception(const char* what, const std::string& text) {
-    for (ExceptionRecord& e : g_exceptions) {
-        if (e.text == text && e.first_where == what) {
-            e.count++;
-            return;
-        }
-    }
-    ExceptionRecord rec;
-    rec.text = text;
-    rec.first_where = what;
-    rec.first_phase = icalls::current_phase();
-    rec.count = 1;
-    g_exceptions.push_back(rec);
+    bool is_new = false;
+    ExceptionRecord& rec = g_exceptions.add(nullptr, std::string(), text, std::string(), what ? what : "",
+                                            icalls::current_phase(), &is_new);
+    if (!is_new) return;
     RERROR("managed", "exception in %s [%s]: %s", what, rec.first_phase.c_str(), text.c_str());
 }
 
