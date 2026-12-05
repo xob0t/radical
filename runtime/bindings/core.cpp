@@ -976,7 +976,7 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::ClearGenericBinding_Injec
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::RebuildGraph_Injected(System.IntPtr)", void,
               director_rebuild_graph, (intptr_t self)) {
-    if (auto* pd = object_cast<PlayableDirector>(self)) pd->tracks_parsed = false;
+    player::director_rebuild_graph(object_cast<PlayableDirector>(self));
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::RebindPlayableGraphOutputs_Injected(System.IntPtr)", void,

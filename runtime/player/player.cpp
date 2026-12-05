@@ -1369,7 +1369,8 @@ void update_directors(const std::string& where) {
         if (pd->update_mode == 0 || pd->update_mode == 1) dt = double(state.delta_time);
         else if (pd->update_mode == 2) dt = double(state.unscaled_delta_time);
         double prev = pd->time;
-        pd->time += dt;
+        // The root playable's speed (playableGraph.GetRootPlayable(0).SetSpeed): 0 holds the timeline where it is.
+        pd->time += dt * pd->root_speed;
         icalls::set_phase(where + " PlayableDirector");
         if (pd->duration > 0.0 && pd->time >= pd->duration) {
             if (pd->wrap_mode == 0) {
@@ -2551,6 +2552,11 @@ void director_play(PlayableDirector* pd) {
     if (!pd || pd->destroying) return;
     const int32_t pd_id = pd->instance_id;
     ensure_director_parsed(pd);
+    if (!pd->graph_active) {
+        // Play() makes the graph when there is none; a paused one is kept, with its root speed.
+        pd->graph_version++;
+        pd->root_speed = 1.0;
+    }
     pd->play_state = 1;
     pd->graph_active = true;
     pd->started_initial = true;
@@ -2614,6 +2620,26 @@ double director_duration(PlayableDirector* pd) {
     if (!pd) return 0.0;
     ensure_director_parsed(pd);
     return pd->duration;
+}
+
+void director_rebuild_graph(PlayableDirector* pd) {
+    if (!pd) return;
+    pd->tracks_parsed = false;
+    if (!pd->graph_active) return;
+    pd->graph_version++;
+    pd->root_speed = 1.0;
+}
+
+PlayableGraphHandle director_graph(const PlayableDirector* pd) {
+    if (!pd || pd->destroying || pd->destroyed || !pd->graph_active) return {};
+    return {intptr_t(pd->instance_id), pd->graph_version};
+}
+
+PlayableDirector* director_of_graph(const PlayableGraphHandle& g) {
+    if (!g.handle) return nullptr;
+    PlayableDirector* pd = live_director(int32_t(g.handle));
+    if (!pd || pd->destroying || !pd->graph_active || pd->graph_version != g.version) return nullptr;
+    return pd;
 }
 
 // --- Multi-scene & DontDestroyOnLoad -----------------------------------------------------

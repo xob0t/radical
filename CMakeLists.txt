@@ -43,6 +43,7 @@ add_library(radical_runtime OBJECT
   runtime/player/stats.cpp
   runtime/player/frame_record.cpp
   runtime/bindings/core.cpp
+  runtime/bindings/playables.cpp
   runtime/bindings/camera.cpp
   runtime/bindings/application.cpp
   runtime/bindings/math.cpp
@@ -249,6 +250,12 @@ if(WIN32)
   target_compile_options(radical_scene_lifetime_test PRIVATE -Wall -Wextra)
   target_link_options(radical_scene_lifetime_test PRIVATE -static)
   add_test(NAME scene_lifetime COMMAND radical_scene_lifetime_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # A PlayableDirector's PlayableGraph handle and root speed, against the whole engine with no managed runtime loaded.
+  add_executable(radical_director_test tests/player/director_test.cpp)
+  target_link_libraries(radical_director_test PRIVATE radical_runtime)
+  target_compile_options(radical_director_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_director_test PRIVATE -static)
+  add_test(NAME director COMMAND radical_director_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # The PlayerLoop walk (the game's systems between Radical's phases) and RuntimeInitializeOnLoads.json's order.
   add_executable(radical_player_loop_test tests/player/player_loop_test.cpp)
   target_link_libraries(radical_player_loop_test PRIVATE radical_runtime)

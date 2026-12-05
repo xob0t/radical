@@ -121,6 +121,19 @@ void director_pause(PlayableDirector* pd);
 void director_resume(PlayableDirector* pd);
 void director_evaluate(PlayableDirector* pd);
 double director_duration(PlayableDirector* pd);
+// PlayableDirector.RebuildGraph: a graph that exists is replaced by a new one (new version, root speed 1).
+void director_rebuild_graph(PlayableDirector* pd);
+
+// A director's PlayableGraph as scripts hold it (UnityEngine.Playables.PlayableGraph, and the same pair for its root
+// PlayableHandle): the director's instance id and the graph's version. Zero while the director has no graph, from
+// Play() until Stop().
+struct PlayableGraphHandle {
+    intptr_t handle = 0;
+    uint32_t version = 0;
+};
+PlayableGraphHandle director_graph(const PlayableDirector* pd);
+// The director whose current graph this is; null for a null handle, a graph since destroyed, or a destroyed director.
+PlayableDirector* director_of_graph(const PlayableGraphHandle& g);
 
 // Multi-scene management & DontDestroyOnLoad.
 struct SceneRecord {

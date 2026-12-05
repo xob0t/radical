@@ -262,6 +262,10 @@ public:
     double duration = 0.0;
     int32_t play_state = 0;     // 0 Paused, 1 Playing
     bool graph_active = false;  // true from Play() until Stop(), including while Paused
+    // The PlayableGraph scripts reach through playableGraph: a new version each time a graph is made, so a handle to
+    // a destroyed graph stops being valid, and its root playable's speed (time moves by dt * speed; 0 holds it).
+    uint32_t graph_version = 0;
+    double root_speed = 1.0;
     bool started_initial = false;
     bool tracks_parsed = false;
 
