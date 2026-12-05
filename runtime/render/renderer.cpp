@@ -1750,17 +1750,20 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     };
     // If a later screen camera has image effects (OnRenderImage) without clearing color, earlier
     // screen cameras accumulate into a shared temporary target so the effect receives their output.
-    auto screen_needs_accum_after = [&](size_t start_idx) -> bool {
-        if (!hooks.image_effect_count) return false;
+    // The later screen camera that will take what is drawn so far as its image effects' source (one with effects that
+    // doesn't clear colour), or null. The accumulated screen is allocated in that camera's effect format, so an HDR
+    // effect camera stacked on earlier ones gets a half-float source, as its own scene would be.
+    auto screen_accum_consumer = [&](size_t start_idx) -> Camera* {
+        if (!hooks.image_effect_count) return nullptr;
         for (size_t j = start_idx; j < cams.size(); j++) {
             Camera* c = cams[j];
             if (!live_camera(c) || live_target(c) != nullptr) continue;
             int eff = hooks.image_effect_count(c);
             bool clears_color = (c->clear_flags == 1 || c->clear_flags == 2);
-            if (eff > 0 && !clears_color) return true;
-            if (clears_color) return false;
+            if (eff > 0 && !clears_color) return c;
+            if (clears_color) return nullptr;
         }
-        return false;
+        return nullptr;
     };
     RenderTexture* screen_accum = nullptr;
     for (size_t ci = 0; ci < cams.size(); ci++) {
@@ -1796,10 +1799,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 scene = src;
             } else if (screen_accum && !screen_accum->is_destroyed()) {
                 scene = screen_accum;
-            } else if (screen_needs_accum_after(ci + 1)) {
+            } else if (Camera* consumer = screen_accum_consumer(ci + 1)) {
                 int w, h;
                 camera_target_size(cam, w, h);
-                screen_accum = get_temporary(w, h, fmt::R8G8B8A8_UNorm, fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                screen_accum = get_temporary(w, h, camera_effect_format(consumer), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
                 scene = screen_accum;
             }
         } else if (effects > 0) {
@@ -1845,8 +1848,9 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         if (effects > 0 && src && !src->is_destroyed()) {
             target = live_target(cam);
             RenderTexture* final_out = target && !target->is_destroyed() ? target : nullptr;
-            if (!final_out && screen_needs_accum_after(ci + 1)) {
-                screen_accum = get_temporary(src->width, src->height, fmt::R8G8B8A8_UNorm, fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+            Camera* consumer = final_out ? nullptr : screen_accum_consumer(ci + 1);
+            if (consumer) {
+                screen_accum = get_temporary(src->width, src->height, camera_effect_format(consumer), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
                 final_out = screen_accum;
             }
             RenderTexture* in = src;

@@ -19,6 +19,7 @@
 #include <unordered_map>
 
 #include "core/log.h"
+#include "core/unity_math.h"
 #include "gfx/device.h"
 
 namespace radical::gfx {
@@ -1096,7 +1097,10 @@ bool D3D11Device::read_pixels(Texture* t, int x, int y, int width, int height, s
     bool bgra = td.Format == DXGI_FORMAT_B8G8R8A8_UNORM || td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     bool rgba8 = td.Format == DXGI_FORMAT_R8G8B8A8_UNORM || td.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     bool r8 = td.Format == DXGI_FORMAT_R8_UNORM;  // read as (r, 0, 0, 1), as Unity reads a single-channel target
-    if (!bgra && !rgba8 && !r8) {
+    // Half float (an HDR camera's target): each channel clamped to 0..1 and rounded to 8 bits, as Unity reads ARGBHalf
+    // into an RGBA32 texture.
+    bool half = td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!bgra && !rgba8 && !r8 && !half) {
         RWARN("d3d11", "read_pixels: format %d not readable", int(td.Format));
         return false;
     }
@@ -1125,6 +1129,15 @@ bool D3D11Device::read_pixels(Texture* t, int x, int y, int width, int height, s
                     d[i * 4] = s[i];
                     d[i * 4 + 1] = d[i * 4 + 2] = 0;
                     d[i * 4 + 3] = 255;
+                }
+                continue;
+            }
+            if (half) {
+                const uint16_t* h = reinterpret_cast<const uint16_t*>(s);
+                for (int i = 0; i < width * 4; i++) {
+                    float v = unity_math::half_to_float(h[i]);
+                    v = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;  // NaN reads as 0
+                    d[i] = uint8_t(v * 255.0f + 0.5f);
                 }
                 continue;
             }
