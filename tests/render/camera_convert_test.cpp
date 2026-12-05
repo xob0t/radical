@@ -4,7 +4,8 @@
 // - a half-width viewport rect places the result in its half, with the implicit aspect of that rect;
 // - an aspect a script set wins until ResetAspect;
 // - a camera with a target texture covers the whole texture whatever its rect;
-// - screen to world and back is the identity.
+// - screen to world and back is the identity;
+// - a camera's transform scale (its own or a parent canvas's) changes nothing: not the view, not the far plane.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +51,37 @@ int main() {
     _putenv_s("RADICAL_WINDOW", "hidden");  // nothing here should make a device; if something did, no window shows
     player::state.screen_width = 1920;
     player::state.screen_height = 1080;
+
+    // A perspective camera scaled 0.5x under a parent scaled 0.25x (a canvas's scale), with a far plane at 50: a point
+    // 40 in front is inside the frustum and lands where it would for an unscaled camera. A view that kept the combined
+    // 0.125 scale would put it 320 away, past the far plane.
+    {
+        Camera* plain = new_camera({1, 2, -30});
+        plain->field_of_view = 30;
+        plain->far_clip = 50;
+        auto* canvas = new GameObject();
+        auto* ct = new Transform();
+        canvas->add_component(ct);
+        ct->local_scale = {0.25f, 0.25f, 0.25f};
+        Camera* scaled = new_camera({0, 0, 0});
+        scaled->field_of_view = 30;
+        scaled->far_clip = 50;
+        Transform* st = scaled->game_object->transform();
+        st->set_parent(ct, false);
+        st->local_position = {4, 8, -120};  // the same world position as `plain`
+        st->local_scale = {0.5f, 0.5f, 0.5f};
+        const Vector3 p{3, 4, 10};
+        expect(near3(st->position(), {1, 2, -30}), "scaled camera: the same world position");
+        expect(near3(to_screen(scaled, p), to_screen(plain, p)), "scaled camera: a point lands where it does for an unscaled one");
+        auto ndc_z = [&](const Camera* c) {
+            const render::Matrix4 vp = render::camera_projection(c) * render::camera_world_to_camera(c);
+            const float z = vp.at(2, 0) * p.x + vp.at(2, 1) * p.y + vp.at(2, 2) * p.z + vp.at(2, 3);
+            const float w = vp.at(3, 0) * p.x + vp.at(3, 1) * p.y + vp.at(3, 2) * p.z + vp.at(3, 3);
+            return z / w;
+        };
+        expect(near(ndc_z(scaled), ndc_z(plain)) && ndc_z(scaled) > -1.0f && ndc_z(scaled) < 1.0f,
+               "scaled camera: a point 40 in front has the unscaled depth, inside a far plane at 50");
+    }
 
     Camera* ortho = new_camera({0, 0, -10});
     ortho->orthographic = true;

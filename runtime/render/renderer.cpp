@@ -1311,15 +1311,16 @@ Rect camera_pixel_rect(const Camera* c) {
     return {x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h};
 }
 
-Matrix4 camera_world_to_local_scaled(const Camera* c) {
+// A camera's view ignores its transform's scale, its own and its parents' (Unity's worldToCameraMatrix is the transform's
+// world-to-local without scale): a camera under a scaled canvas sees the world at its real size, and its near and far
+// planes stay at their distances.
+Matrix4 camera_world_to_local(const Camera* c) {
     Transform* t = c && c->game_object ? c->game_object->transform() : nullptr;
     if (!t) return Matrix4::identity();
-    Vector3 s = t->local_scale;
-    for (Transform* p = t->parent; p; p = p->parent) s = {s.x * p->local_scale.x, s.y * p->local_scale.y, s.z * p->local_scale.z};
-    return Matrix4::trs(t->position(), t->rotation(), s).inverse();
+    return Matrix4::trs(t->position(), t->rotation(), {1, 1, 1}).inverse();
 }
 
-Matrix4 camera_world_to_camera(const Camera* c) { return Matrix4::scale(1, 1, -1) * camera_world_to_local_scaled(c); }
+Matrix4 camera_world_to_camera(const Camera* c) { return Matrix4::scale(1, 1, -1) * camera_world_to_local(c); }
 
 float camera_aspect(const Camera* c) {
     if (c && c->aspect > 0) return c->aspect;
