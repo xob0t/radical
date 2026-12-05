@@ -1596,6 +1596,16 @@ bool active_in_hierarchy(const GameObject* go) {
     return go->active;
 }
 
+std::vector<GameObject*> game_objects_with_tag(const std::string& tag) {
+    std::vector<GameObject*> out;
+    for (Object* o : all_objects()) {
+        auto* go = o->class_id == ClassID::GameObject && !o->destroying ? static_cast<GameObject*>(o) : nullptr;
+        if (go && !go->persistent_asset && go->tag == tag && active_in_hierarchy(go)) out.push_back(go);
+    }
+    std::stable_sort(out.begin(), out.end(), [](GameObject* a, GameObject* b) { return a->instance_id < b->instance_id; });
+    return out;
+}
+
 namespace {
 struct PhysicsMessage {
     const MethodInfo* method = nullptr;

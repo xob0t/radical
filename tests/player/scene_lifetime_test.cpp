@@ -302,6 +302,32 @@ int main() {
         }
     }
 
+    // Tags: GameObject.FindGameObjectsWithTag sees active scene objects with the tag, by instance id; not inactive
+    // ones (themselves or through a parent), not prefab assets, not other tags.
+    {
+        auto tagged = [](const char* name, const char* tag, Transform* parent) {
+            auto* go = new GameObject();
+            go->name = name;
+            go->tag = tag;
+            auto* t = new Transform();
+            go->add_component(t);
+            if (parent) t->set_parent(parent, false);
+            return go;
+        };
+        GameObject* a = tagged("a", "Enemy", nullptr);
+        GameObject* b = tagged("b", "Enemy", nullptr);
+        GameObject* off_parent = tagged("off", "Untagged", nullptr);
+        GameObject* c = tagged("c", "Enemy", off_parent->transform());
+        off_parent->active = false;
+        GameObject* asset = tagged("asset", "Enemy", nullptr);
+        asset->persistent_asset = true;
+        tagged("d", "Player", nullptr);
+        std::vector<GameObject*> found = player::game_objects_with_tag("Enemy");
+        expect(found.size() == 2 && ((found[0] == a && found[1] == b) || (found[0] == b && found[1] == a)),
+               "FindGameObjectsWithTag: the two active Enemy objects");
+        expect(c->tag == "Enemy" && player::game_objects_with_tag("Nope").empty(), "an inactive parent hides a tagged child; an unused tag finds none");
+    }
+
     flush_graveyard();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     return g_failures ? 1 : 0;

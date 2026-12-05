@@ -340,6 +340,50 @@ RADICAL_ICALL("UnityEngine.GameObject::set_active_Injected(System.IntPtr,System.
     player::set_active(object_cast<GameObject>(self), value);
 }
 
+// --- Tags: a GameObject's tag, by name (scenes load it from the TagManager's list) ---------------
+
+RADICAL_ICALL("UnityEngine.GameObject::get_tag_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              game_object_get_tag, (intptr_t self, ManagedSpanWrapper* ret)) {
+    GameObject* go = object_cast<GameObject>(self);
+    managed::set_out_string(ret, go ? go->tag : std::string("Untagged"));
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::set_tag_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
+              game_object_set_tag, (intptr_t self, ManagedSpanWrapper* value)) {
+    if (GameObject* go = object_cast<GameObject>(self)) go->tag = managed::to_utf8(value);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::CompareTag_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              bool, game_object_compare_tag, (intptr_t self, ManagedSpanWrapper* tag)) {
+    GameObject* go = object_cast<GameObject>(self);
+    return go && go->tag == managed::to_utf8(tag);
+}
+
+// TagHandle (Unity 6's CompareTag(TagHandle)): a tag name's id in a table of the names asked for.
+namespace {
+std::vector<std::string>& tag_handles() {
+    static std::vector<std::string> names;
+    return names;
+}
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.TagHandle::ExtractTagThrowing_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", uint32_t,
+              tag_handle_extract, (ManagedSpanWrapper* tag)) {
+    const std::string name = managed::to_utf8(tag);
+    std::vector<std::string>& names = tag_handles();
+    for (size_t i = 0; i < names.size(); i++)
+        if (names[i] == name) return uint32_t(i);
+    names.push_back(name);
+    return uint32_t(names.size() - 1);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::CompareTagHandle_Internal_Injected(System.IntPtr,UnityEngine.TagHandle&)", bool,
+              game_object_compare_tag_handle, (intptr_t self, uint32_t* handle)) {
+    GameObject* go = object_cast<GameObject>(self);
+    const std::vector<std::string>& names = tag_handles();
+    return go && handle && *handle < names.size() && go->tag == names[*handle];
+}
+
 // --- LayerMask: the TagManager's 32 layer names ------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.LayerMask::NameToLayer_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t,
