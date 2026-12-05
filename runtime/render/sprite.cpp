@@ -803,7 +803,8 @@ void draw_sprite_masks(Camera* cam) {
             back = sorting_key(m.mask->back_sorting_layer_id, m.mask->back_sorting_order);
             front = sorting_key(m.mask->front_sorting_layer_id, m.mask->front_sorting_order);
         }
-        const uint8_t bit = sprite_mask_range_bit(g_mask_ranges, back, front, sorting_group_of(m.mask->game_object));
+        const uint8_t bit = sprite_mask_range_bit(g_mask_ranges, back, front, sorting_group_of(m.mask->game_object),
+                                                  m.mask->game_object->instance_id);
         if (!bit) {
             dropped = true;
             continue;
@@ -821,7 +822,8 @@ void draw_sprite_masks(Camera* cam) {
 
 bool mask_test(const Renderer* r, StencilOverride& out) {
     return sprite_mask_stencil(r->mask_interaction, sorting_key(r->sorting_layer_id, r->sorting_order),
-                               g_mask_ranges.empty() ? 0 : sorting_group_of(r->game_object), g_mask_ranges, &out.stencil);
+                               g_mask_ranges.empty() ? 0 : sorting_group_of(r->game_object), g_mask_ranges, &out.stencil,
+                               r->game_object ? r->game_object->instance_id : 0);
 }
 
 // Draws `draw_fn` under the renderer's mask test: nothing when it can't show.
@@ -1380,27 +1382,36 @@ void render_camera_scene_components(Camera* cam) {
 
 // --- SpriteMask rules -----------------------------------------------------------------------
 
-uint8_t sprite_mask_range_bit(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front, int32_t group) {
-    for (const SpriteMaskRange& m : ranges)
-        if (m.back == back && m.front == front && m.group == group) return m.bit;
-    static const uint8_t kBits[4] = {0x80, 0x40, 0x20, 0x10};
-    if (ranges.size() >= 4) return 0;
-    SpriteMaskRange r;
-    r.back = back;
-    r.front = front;
-    r.group = group;
-    r.bit = kBits[ranges.size()];
-    ranges.push_back(r);
-    return r.bit;
+uint8_t sprite_mask_range_bit(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front, int32_t group,
+                              int32_t owner) {
+    SpriteMaskRange* r = nullptr;
+    for (SpriteMaskRange& m : ranges)
+        if (m.back == back && m.front == front && m.group == group) r = &m;
+    if (!r) {
+        static const uint8_t kBits[4] = {0x80, 0x40, 0x20, 0x10};
+        if (ranges.size() >= 4) return 0;
+        ranges.emplace_back();
+        r = &ranges.back();
+        r->back = back;
+        r->front = front;
+        r->group = group;
+        r->bit = kBits[ranges.size() - 1];
+    }
+    if (owner && std::find(r->owners.begin(), r->owners.end(), owner) == r->owners.end()) r->owners.push_back(owner);
+    return r->bit;
 }
 
 bool sprite_mask_stencil(int32_t interaction, int64_t key, int32_t group, const std::vector<SpriteMaskRange>& ranges,
-                         gfx::StencilState* out) {
+                         gfx::StencilState* out, int32_t game_object) {
     *out = gfx::StencilState{};
     if (interaction != 1 && interaction != 2) return true;
     uint8_t bits = 0;
-    for (const SpriteMaskRange& m : ranges)
-        if (m.group == group && m.back < key && key <= m.front) bits |= m.bit;
+    for (const SpriteMaskRange& m : ranges) {
+        if (m.group != group || key > m.front) continue;
+        const bool at_own_back = key == m.back && game_object &&
+                                 std::find(m.owners.begin(), m.owners.end(), game_object) != m.owners.end();
+        if (m.back < key || at_own_back) bits |= m.bit;
+    }
     if (!bits) return interaction == 2;
     out->enabled = true;
     out->ref = 0;

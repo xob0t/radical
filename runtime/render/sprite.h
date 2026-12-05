@@ -202,19 +202,26 @@ public:
 // (kSpriteMaskBits; uGUI's Mask keeps the low four). Masks with the same sorting range in the same SortingGroup
 // share a bit; a range past the fourth gets none (its masks aren't drawn), so no renderer ever tests a mask
 // outside its range. A renderer with a mask interaction tests the bits of the ranges of its own SortingGroup (0:
-// none) that hold its sorting key (back < key <= front).
+// none) that hold its sorting key (back < key <= front). The back bound also holds a renderer that shares its
+// GameObject with one of the range's masks: Unity draws the mask into the stencil before the renderer beside it, so a
+// sprite on a mask's GameObject, sorted at the mask's back bound, is inside it (a shipped game's drop shadow,
+// VisibleOutsideMask beside a mask of the same sprite, never shows).
 constexpr uint8_t kSpriteMaskBits = 0xf0;
 struct SpriteMaskRange {
     int64_t back = INT64_MIN, front = INT64_MAX;  // sorting keys: (layer order << 32) + order; no custom range: all
     int32_t group = 0;                            // the nearest SortingGroup's instance id, 0 for none
     uint8_t bit = 0;
+    std::vector<int32_t> owners;  // the GameObjects (instance ids) of the range's masks
 };
-// The bit of the range (back, front] in `group`, adding it to `ranges` if it is new; 0 when the four bits are taken.
-uint8_t sprite_mask_range_bit(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front, int32_t group);
-// The stencil test for `interaction` (1 VisibleInsideMask, 2 VisibleOutsideMask) at `key` in `group`: false when the
-// renderer can't show (inside, and no range holds it); `out` left disabled when it shows without a test.
+// The bit of the range (back, front] in `group`, adding it to `ranges` if it is new, and `owner` (the mask's
+// GameObject, 0: none) to its owners; 0 when the four bits are taken.
+uint8_t sprite_mask_range_bit(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front, int32_t group,
+                              int32_t owner = 0);
+// The stencil test for `interaction` (1 VisibleInsideMask, 2 VisibleOutsideMask) at `key` in `group`, for a renderer
+// on `game_object` (instance id, 0: none): false when the renderer can't show (inside, and no range holds it); `out`
+// left disabled when it shows without a test.
 bool sprite_mask_stencil(int32_t interaction, int64_t key, int32_t group, const std::vector<SpriteMaskRange>& ranges,
-                         gfx::StencilState* out);
+                         gfx::StencilState* out, int32_t game_object = 0);
 
 // Copies the fields every Renderer has (AddComponent and Instantiate copies).
 void copy_renderer_fields(const Renderer* src, Renderer* dst);
