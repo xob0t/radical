@@ -10,8 +10,9 @@
 //   vSyncCount 0      targetFrameRate > 0: the frame loop sleeps to that rate;
 //                     targetFrameRate -1 (or 0): uncapped
 //
-// Deterministic mode, RADICAL_FIXED_DT=1: every frame advances by exactly fixedDeltaTime (so one
-// FixedUpdate per frame), realtimeSinceStartup follows the same virtual clock, nothing sleeps
+// Deterministic mode, RADICAL_FIXED_DT=1: every frame advances game time by exactly fixedDeltaTime (so
+// one FixedUpdate per frame) and unscaled time by fixedDeltaTime / timeScale (the frame's real length when a
+// game scales fixedDeltaTime with a slow motion), realtimeSinceStartup follows the same virtual clock, nothing sleeps
 // and presents don't wait for vblank. RADICAL_FIXED_DT=<n> with n > 1 advances 1/n s per frame
 // instead. Frame N then shows the same picture on every run and every machine (the host also
 // fixes the class libraries' random seeds then, see hosts/pc/main.cpp).

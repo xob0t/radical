@@ -76,8 +76,18 @@ void begin_frame(int frame) {
     if (frame == 0) {
         dt = 0;
         g_next_deadline = t;
+    } else if (g_fixed && g_fixed_step > 0) {
+        dt = float(g_fixed_step);
     } else if (g_fixed) {
-        dt = float(g_fixed_step > 0 ? g_fixed_step : state.fixed_delta_time);
+        // One FixedUpdate per frame: game time advances by fixedDeltaTime, so the frame's real (unscaled)
+        // length is fixedDeltaTime / timeScale. Games that slow time down scale fixedDeltaTime with it
+        // (0.016 * timeScale); taking fixedDeltaTime itself as the unscaled step slowed their unscaled
+        // timers by the same factor, and a 0.02 hit-stop timed in unscaled time lasted 50 times too long.
+        // At timeScale 0 the frame keeps the last real length.
+        static float last_unscaled = 0.0f;
+        dt = state.time_scale > 0.0f ? state.fixed_delta_time / state.time_scale
+                                     : (last_unscaled > 0.0f ? last_unscaled : state.fixed_delta_time);
+        last_unscaled = dt;
     } else {
         dt = float(t - g_frame_start);
     }
