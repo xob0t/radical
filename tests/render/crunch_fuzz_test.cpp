@@ -138,10 +138,11 @@ Texture make_texture(Rng& rng, int width, int height, int levels, uint8_t format
         std::vector<Texture::Block> lv(size_t(bw * bh));
         for (int i = 0; i < bw * bh; i++) {
             Texture::Block& b = lv[size_t(i)];
-            const int x = i % bw, y = i / bw;
-            // Repeat neighbours often so the "same as left/above" reference codes get used.
+            const int y = i / bw;
+            // Repeat neighbours often so the "same as the previous block / above" reference codes get used; the
+            // previous block in scan order is the last of the row above in column 0.
             const uint32_t pick = rng.below(4);
-            if (pick == 0 && x > 0) {
+            if (pick == 0 && i > 0) {
                 b = lv[size_t(i - 1)];
             } else if (pick == 1 && y > 0) {
                 b = lv[size_t(i - bw)];
@@ -245,11 +246,13 @@ std::vector<uint8_t> encode(const Texture& t, EncodeOptions opt = {}) {
         const auto& lv = t.blocks[size_t(m)];
         auto at = [&](int x, int y) -> const Texture::Block& { return lv[size_t(y * bw + x)]; };
         auto same = [&](const Texture::Block& a, const Texture::Block& b) { return a.ce == b.ce && a.ae == b.ae; };
-        // Reference code per block: 1 = same endpoints as the left block (or above in column 0), 2 = above (or
-        // left in row 0), 0 = coded delta. The decoder's running index is then always the block's own index.
+        // Reference code per block, as Unity's unpacker reads them: 1 = same endpoints as the previous block in scan
+        // order (in column 0, the last block of the row above), 2 = the block above, 0 = coded delta. The decoder's
+        // running index is then always the block's own index.
         auto ref = [&](int x, int y) -> uint32_t {
             if (x >= bw || y >= bh) return 0;
             if (x > 0 && same(at(x, y), at(x - 1, y))) return 1;
+            if (x == 0 && y > 0 && same(at(x, y), at(bw - 1, y - 1))) return 1;
             if (y > 0 && same(at(x, y), at(x, y - 1))) return 2;
             return 0;
         };
@@ -429,6 +432,25 @@ int main() {
     check_valid("DXT5 16x8 2 mips", dxt5, Format::BC3);
     check_valid("DXT5A 20x4", bc4, Format::BC4);
     check_valid("DXT1 1x1", tiny, Format::BC1);
+
+    // Column 0 references the previous block in scan order (the row above's last), not the block above it: 3x2
+    // blocks A B C / C A D. Block (0,1) is C, the same as (2,0) and unlike A above it; a decoder that takes the
+    // block above for "same as previous" there gets A's endpoints, and every delta after it drifts.
+    {
+        Texture t;
+        t.width = 12;
+        t.height = 8;
+        t.format = 2;
+        t.color_ep = {0x11112222u, 0x33334444u, 0x55556666u, 0x77778888u};
+        t.color_sel = {{}};
+        t.alpha_ep = {0x0000u, 0xff20u, 0x8040u, 0x10f0u};
+        t.alpha_sel = {{}};
+        const uint32_t ids[6] = {0, 1, 2, 2, 0, 3};
+        std::vector<Texture::Block> lv;
+        for (uint32_t id : ids) lv.push_back({id, 0, id, 0});
+        t.blocks.push_back(lv);
+        check_valid("DXT5 12x8 column 0 refers to the previous row's last block", t, Format::BC3);
+    }
 
     std::vector<uint8_t> out;
     Format fmt = Format::RGBA8;

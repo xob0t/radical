@@ -450,26 +450,16 @@ bool decode(const uint8_t* data, size_t size, int expect_width, int expect_heigh
                 int k = (x & 1) * 2 + (y & 1);
                 uint8_t r = uint8_t((g >> (k * 2)) & 3u);
 
+                // Endpoint references, as Unity's unpacker reads them: 0 adds a delta to the running index, 1 ("left")
+                // keeps the running index, which is the previous block's in scan order (at x == 0, the last block
+                // of the row above), and 2 ("top") takes the block above's (0 on the first row).
                 if (r == 0) {
                     if (has_color) ce_cur = (ce_cur + br.decode(ce_dm)) % ce_num;
                     if (has_alpha) ae_cur = (ae_cur + br.decode(ae_dm)) % ae_num;
-                } else if (r == 1) {
-                    if (x > 0) {
-                        if (has_color) ce_cur = cur_ce[size_t(x - 1)];
-                        if (has_alpha) ae_cur = cur_ae[size_t(x - 1)];
-                    } else if (y > 0) {
-                        if (has_color) ce_cur = prev_ce[size_t(x)];
-                        if (has_alpha) ae_cur = prev_ae[size_t(x)];
-                    }
                 } else if (r == 2) {
-                    if (y > 0) {
-                        if (has_color) ce_cur = prev_ce[size_t(x)];
-                        if (has_alpha) ae_cur = prev_ae[size_t(x)];
-                    } else if (x > 0) {
-                        if (has_color) ce_cur = cur_ce[size_t(x - 1)];
-                        if (has_alpha) ae_cur = cur_ae[size_t(x - 1)];
-                    }
-                } else {
+                    if (has_color) ce_cur = prev_ce[size_t(x)];
+                    if (has_alpha) ae_cur = prev_ae[size_t(x)];
+                } else if (r != 1) {
                     return false;
                 }
 
