@@ -1448,7 +1448,9 @@ def dn2cpp_transpile(p, a):
     (out / "cpp").mkdir(parents=True)
     clean_env = {k: v for k, v in os.environ.items()
                  if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
-    run([p.dotnet, "build", p.dn2cpp_project, "-c", "Release", f"-p:Dn2CppRoot={p.dn2cpp}", f"-m:{build_jobs()}"],
+    # No MSBuild node or Roslyn compiler server left running after the build, outside the job cap and priority.
+    run([p.dotnet, "build", p.dn2cpp_project, "-c", "Release", f"-p:Dn2CppRoot={p.dn2cpp}", f"-m:{build_jobs()}",
+         "-nodeReuse:false", "-p:UseSharedCompilation=false"],
         env=clean_env, out=p.arch_dir / "dn2cpp-build.log")
     if not p.dn2cpp_cli.is_file():
         sys.exit(f"dn2cpp build produced no {p.dn2cpp_cli}; see {p.arch_dir / 'dn2cpp-build.log'}")
@@ -1615,52 +1617,69 @@ def dn2cpp_build_pc(p, a, after):
     objs = [obj_dir / (src.stem + ".o") for src in srcs]
 
     # Object reuse. dn2cpp's output is deterministic, so a rebuild after a small change rewrites few of the
-    # hundreds of units, and other checkouts building the same game produce the same units. An object's key
-    # covers what decides its bytes: the compiler, the flags (not the include paths, which differ between
-    # worktrees), the target, the contents of every header a unit can include (by path below its root) and
-    # the unit's own contents. The object stays in <il2cpp out>/obj with its key beside it, and goes into the
-    # machine's shared cache (objcache.py) for every other build.
+    # hundreds of units, and other checkouts building the same game produce the same units. A unit's object is
+    # reused when the compiler, the flags (not the include paths, which differ between worktrees), the target, the
+    # unit's own contents, and the contents of every file its compile read are unchanged. Those files are the
+    # compiler's own list, its -MMD depfile, plus the PCH's depfile for a unit compiled with the PCH (GCC leaves
+    # what a PCH covers out of the unit's list): -include files and headers on any include path count alike. The
+    # record sits beside the object (<obj>.deps.json); the machine's shared cache (objcache.py) keeps the same
+    # record with paths by root, so another worktree takes the object when its files hash the same.
     import objcache
-    header_digest = hashlib.sha256()
-    for label, d in (("radical", REPO / "runtime" / "dn2cpp"), ("dn2cpp", p.dn2cpp / "runtime" / "core"),
-                     ("bdwgc", p.dn2cpp / "third_party" / "bdwgc-upstream" / "include"), ("gen", cpp_dir)):
-        for h in sorted(Path(d).rglob("*.h")):
-            header_digest.update(f"{label}/{h.relative_to(d).as_posix()}\0{sha256(h)}\n".encode("utf-8"))
-    header_digest = header_digest.hexdigest()
-    flags_key = objcache.key(cxx_id, "x86_64-w64-mingw32", *common_flags, header_digest)
+    import threading
+    flags_key = objcache.key(cxx_id, "x86_64-w64-mingw32", *common_flags)
     try:
         cfg = vita.local_config.load()  # docs/local-config.md; vita.py loads it
     except Exception:  # an unreadable local config only turns the shared cache off
         cfg = {"obj_cache": "off"}
     cache = objcache.from_settings(config=cfg)
+    deps = objcache.Deps([("gen", cpp_dir), ("dn2cpp", p.dn2cpp), ("radical", REPO)], sha256)
+    compile_cwd = Path.cwd()
+
+    def read_deps_record(path, base):
+        """A record's dependencies if it is for `base` and every file still hashes the same, else None."""
+        try:
+            rec = json.loads(Path(path).read_text(encoding="utf-8"))
+            if rec.get("base") == base and all(deps.current(label) == sha for label, sha in rec["deps"]):
+                return rec["deps"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def write_deps_record(path, base, files):
+        Path(path).write_text(json.dumps({"base": base, "deps": files}), encoding="utf-8")
 
     # GCC's precompiled header for generated.h, which every generated unit includes first (it holds every type
     # of the game: tens of MiB, parsed again by each unit otherwise). RADICAL_DN2CPP_PCH=0 turns it off.
-    # Built on first use: a build whose units all come from the caches never needs it.
-    import threading
+    # Built on first use: a build whose units all come from the caches never needs it. Reused on the same terms
+    # as an object: the flags, and the files its depfile lists.
     gen_h = cpp_dir / "generated.h"
     use_pch = gen_h.is_file() and os.environ.get("RADICAL_DN2CPP_PCH", "1") != "0"
     pch_lock = threading.Lock()
     pch_flags = None
+    pch_deps = []
 
     def pch():
         nonlocal pch_flags
         with pch_lock:
             if pch_flags is not None:
                 return pch_flags
-            pch_flags = []
             if not use_pch:
+                pch_flags = []
                 return pch_flags
             pch_dir = obj_dir / "pch"
             pch_dir.mkdir(exist_ok=True)
             gch = pch_dir / "generated.h.gch"
-            gch_stamp = pch_dir / "generated.h.gch.key"
-            gch_key = objcache.key(flags_key, sha256(gen_h))
-            if not (gch.is_file() and gch_stamp.is_file() and gch_stamp.read_text(encoding="utf-8") == gch_key):
-                gch_stamp.unlink(missing_ok=True)
-                run([cxx_exe, *common_flags, *inc_flags, "-x", "c++-header", gen_h, "-o", gch],
+            rec = pch_dir / "generated.h.gch.deps.json"
+            base = objcache.key(flags_key, "pch", gen_h.name)
+            files = read_deps_record(rec, base) if gch.is_file() else None
+            if files is None:
+                rec.unlink(missing_ok=True)
+                depfile = pch_dir / "generated.h.gch.d"
+                run([cxx_exe, *common_flags, *inc_flags, "-MMD", "-MF", depfile, "-x", "c++-header", gen_h, "-o", gch],
                     out=p.arch_dir / "dn2cpp-cc-pch.log")
-                gch_stamp.write_text(gch_key, encoding="utf-8")
+                files = deps.from_depfile(depfile, compile_cwd)
+                write_deps_record(rec, base, files)
+            pch_deps[:] = files
             # GCC takes a .gch beside the header it would include: `#include "generated.h"` is found in the
             # unit's own folder first, so the PCH goes there too (a hard link when the volume allows).
             beside = cpp_dir / "generated.h.gch"
@@ -1676,23 +1695,30 @@ def dn2cpp_build_pc(p, a, after):
 
     def compile_one(src, obj):
         t0 = time.time()
-        stamp = Path(str(obj) + ".key")
-        k = objcache.key(flags_key, src.name, sha256(src))
-        if Path(obj).is_file() and stamp.is_file() and stamp.read_text(encoding="utf-8") == k:
+        rec = Path(str(obj) + ".deps.json")
+        base = objcache.key(flags_key, src.name, deps.sha(src))
+        if Path(obj).is_file() and read_deps_record(rec, base) is not None:
             times.append((src.name, 0.0, "kept"))
             return
-        stamp.unlink(missing_ok=True)
-        if cache and cache.fetch(k, obj):
+        rec.unlink(missing_ok=True)
+        hit = cache.lookup(base, deps.current) if cache else None
+        if hit and cache.fetch(hit[0], obj):
+            files = hit[1]
             times.append((src.name, time.time() - t0, "shared"))
         else:
             # The runtime's own sources include no generated.h: the PCH flags only matter for generated units.
             flags = pch() if src.parent == cpp_dir else []
-            run([cxx_exe, *common_flags, *flags, *inc_flags, "-c", src, "-o", obj],
+            depfile = Path(str(obj) + ".d")
+            run([cxx_exe, *common_flags, *flags, *inc_flags, "-MMD", "-MF", depfile, "-c", src, "-o", obj],
                 out=p.arch_dir / f"dn2cpp-cc-{src.stem}.log")
             times.append((src.name, time.time() - t0, "compiled"))
+            files = deps.from_depfile(depfile, compile_cwd, skip=src)
+            if flags:
+                known = {label for label, _ in files}
+                files += [d for d in pch_deps if d[0] not in known]
             if cache:
-                cache.store(k, obj)
-        stamp.write_text(k, encoding="utf-8")
+                cache.record(base, files, obj)
+        write_deps_record(rec, base, files)
 
     jobs = build_jobs()
     log(f"  {len(srcs)} units, {jobs} jobs, {' '.join(opt)}, PCH {'on' if use_pch else 'off'}, "
@@ -2274,7 +2300,8 @@ def main(argv=None):
     if a.rewind_output and "recover" not in stages:
         sys.exit("--rewind-output is for the recover stage")
     lower_priority()
-    os.environ.setdefault("DOTNET_PROCESSOR_COUNT", str(build_jobs()))
+    # The cap holds for .NET too, whatever an inherited DOTNET_PROCESSOR_COUNT says.
+    os.environ["DOTNET_PROCESSOR_COUNT"] = str(build_jobs())
     p = Paths(a, pack)
     WORK.mkdir(parents=True, exist_ok=True)
     p.root.mkdir(parents=True, exist_ok=True)

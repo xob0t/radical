@@ -43,7 +43,7 @@ Notes for agents that belong to one PC (which console to use when, who else uses
   consoles must not share a lock file. `only_while_held` (optional) makes a console a fallback: it may be used only
   while the named console's lock is held by another run. The vita-port-kit ports' shared console lock is
   `%LOCALAPPDATA%\vita-port-kit\vita-device.lock` (`VITA_PORT_KIT_HOME` moves the kit folder).
-- **`obj_cache`**, **`obj_cache_gb`** (optional): where `tools/recovered/build.py` keeps the dn2cpp object cache that every checkout on the PC shares, and its size cap in GiB ([aot-runtime.md](aot-runtime.md)). `RADICAL_OBJ_CACHE` and `RADICAL_OBJ_CACHE_GB` override them; `off` turns the cache off.
+- **`obj_cache`**, **`obj_cache_gb`** (optional): where `tools/recovered/build.py` keeps the dn2cpp object cache that every checkout on the PC shares, and its size cap in GiB ([aot-runtime.md](aot-runtime.md)). Environment variables (`%LOCALAPPDATA%`, `$HOME`) and `~` in the folder are expanded. The cache writes only inside its own `radical-dn2cpp-obj` folder there, marked as its own, so the folder may be a shared one. `RADICAL_OBJ_CACHE` and `RADICAL_OBJ_CACHE_GB` override them; `off` turns the cache off.
 - **`vita3k_locks`**: the folder of the `vita3k-<n>.lock` files `lock.py` takes for Vita3K instance `<n>`. Every
   session that runs instances on the same host must use the same folder. `RADICAL_VITA3K_LOCKS` overrides it.
 - **`vita_host`**: the Linux host, reached over ssh, with Docker and the `vitasdk/vitasdk` image, that builds Vita
