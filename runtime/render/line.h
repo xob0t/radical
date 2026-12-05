@@ -2,8 +2,8 @@
 // width multiplier) and coloured by the colour gradient, both over the line's length. View alignment faces the
 // camera; TransformZ lies in the transform's XY plane. Texture modes: Stretch (u 0..1 over the length), Tile (u in
 // world units), DistributePerSegment (u 0..1 over the points), RepeatPerSegment (u = the point's index); Static as
-// Stretch. Not drawn: corner and cap vertices (each joint takes the average of its two segments' directions, the ends
-// are flat).
+// Stretch. Joints are mitred (the side the average of the two segments', scaled to keep their width; capped at 4x).
+// Not drawn: corner and cap vertices (the ends are flat).
 #pragma once
 
 #include <cstdint>
@@ -34,9 +34,14 @@ public:
     bool loop = false;
     bool apply_active_color_space = true;
 
-    float width_at(float t) const;
+    float width_at(float t) const;        // the width curve (empty: 0) times the multiplier
+    float max_half_width() const;          // half the widest the curve's keys make it
+    bool looped() const;                   // loop, with at least three positions
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
+
+// The centre of the line's positions in world space (for sorting), in one pass over them.
+Vector3 line_world_center(const LineRenderer* r);
 
 // The strip `r` draws for a camera at `cam_forward` (world space), in world space: two vertices per point (the side
 // at -width/2 first, v 0, then +width/2, v 1), triangle-list indices. False when there's nothing to draw.

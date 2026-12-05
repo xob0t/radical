@@ -1102,11 +1102,11 @@ void draw_line_renderer(const LineRenderer* lr, const Vector3& cam_forward) {
     static PropertySheet overrides;
     if (lr->has_property_block) overrides = lr->property_block;
     else overrides.clear();
-    if (!overrides.find(prop_main_tex())) overrides.set_texture(prop_main_tex(), static_cast<Texture*>(white_texture()));
-    if (!overrides.find(prop_renderer_color())) {
-        const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    // The material's own _MainTex draws (textured lines); _RendererColor and _Flip only when nothing sets them.
+    const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (!overrides.find(prop_renderer_color()) && !mat->props.find(prop_renderer_color()))
         overrides.set_vector(prop_renderer_color(), one);
-    }
+    if (!overrides.find(prop_flip()) && !mat->props.find(prop_flip())) overrides.set_vector(prop_flip(), one);
     const uint32_t vcount = uint32_t(geo.positions.size());
     TransientStream streams[3];
     streams[0].attrib = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
@@ -1314,8 +1314,7 @@ void render_camera_scene_components(Camera* cam) {
         if (!player::active_in_hierarchy(lr->game_object)) continue;
         Material* mat = lr->active_material(0);
         int q = mat ? mat->queue() : 3000;
-        Vector3 wp{0, 0, 0}, e;
-        lr->compute_world_bounds(wp, e);
+        const Vector3 wp = line_world_center(lr);
         Drawable d;
         d.kind = Drawable::LineR;
         d.obj = lr;

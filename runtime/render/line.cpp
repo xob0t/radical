@@ -2,6 +2,7 @@
 #include "render/line.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 
@@ -137,14 +138,26 @@ void copy_line_fields(const LineRenderer* src, LineRenderer* dst) {
     dst->apply_active_color_space = src->apply_active_color_space;
 }
 
-Component* make_line_renderer() {
+LineRenderer* new_line_renderer() {
     auto* lr = new LineRenderer();
     lr->managed_class = assets::engine_class(int32_t(ClassID::LineRenderer));
     return lr;
 }
 
+// AddComponent<LineRenderer>(): Unity's new line, two points from the origin along z, 1 wide, white.
+Component* make_line_renderer() {
+    LineRenderer* lr = new_line_renderer();
+    lr->positions = {{0, 0, 0}, {0, 0, 1}};
+    NativeKeyframe k{};
+    k.time = 0;
+    k.value = 1;
+    k.in_weight = k.out_weight = 1.0f / 3;
+    lr->width_curve.set_keys({k});
+    return lr;
+}
+
 Component* clone_line_renderer(const Component* src) {
-    auto* dst = static_cast<LineRenderer*>(make_line_renderer());
+    LineRenderer* dst = new_line_renderer();
     copy_line_fields(static_cast<const LineRenderer*>(src), dst);
     return dst;
 }
@@ -158,22 +171,54 @@ const bool g_registered = [] {
 }  // namespace
 
 float LineRenderer::width_at(float t) const {
-    return width_multiplier * (width_curve.empty() ? 1.0f : width_curve.eval(t));
+    // An empty width curve is 0 wide, as Unity's.
+    return width_multiplier * (width_curve.empty() ? 0.0f : width_curve.eval(t));
 }
 
+float LineRenderer::max_half_width() const {
+    float m = 0;
+    for (const NativeKeyframe& k : width_curve.keys) m = std::max(m, std::fabs(k.value));
+    return std::fabs(width_multiplier) * m * 0.5f;
+}
+
+bool LineRenderer::looped() const { return loop && positions.size() >= 3; }
+
 void LineRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
+    if (has_custom_bounds) {
+        center = custom_bounds_center;
+        extents = custom_bounds_extents;
+        return;
+    }
     if (positions.empty()) {
         center = extents = {0, 0, 0};
         return;
     }
-    Vector3 lo = positions[0], hi = positions[0];
-    for (const Vector3& p : positions) {
+    // World-space positions go back into the transform's space, the frame the Renderer's bounds are in.
+    Matrix4 to_local = Matrix4::identity();
+    if (use_world_space)
+        if (Transform* t = game_object ? game_object->transform() : nullptr) to_local = transform_local_to_world(t).inverse();
+    Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const Vector3& w : positions) {
+        const Vector3 p = use_world_space ? to_local.point(w) : w;
         lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
         hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
     }
-    const float pad = width_multiplier * 0.5f;
+    const float pad = max_half_width();
     center = {(lo.x + hi.x) / 2, (lo.y + hi.y) / 2, (lo.z + hi.z) / 2};
     extents = {(hi.x - lo.x) / 2 + pad, (hi.y - lo.y) / 2 + pad, (hi.z - lo.z) / 2 + pad};
+}
+
+Vector3 line_world_center(const LineRenderer* r) {
+    if (!r || r->positions.empty() || !r->game_object) return {0, 0, 0};
+    Vector3 lo = r->positions[0], hi = r->positions[0];
+    for (const Vector3& p : r->positions) {
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
+    const Vector3 c{(lo.x + hi.x) / 2, (lo.y + hi.y) / 2, (lo.z + hi.z) / 2};
+    if (r->use_world_space) return c;
+    Transform* t = r->game_object->transform();
+    return t ? transform_local_to_world(t).point(c) : c;
 }
 
 bool build_line_geometry(const LineRenderer* r, const Vector3& cam_forward, LineGeometry& out) {
@@ -184,15 +229,17 @@ bool build_line_geometry(const LineRenderer* r, const Vector3& cam_forward, Line
     if (!r || r->positions.size() < 2 || !r->game_object) return false;
     Transform* t = r->game_object->transform();
     if (!t) return false;
-    // The points in world space.
+    // The points in world space (scratch kept between calls: this runs every frame per line).
     const Matrix4 to_world = transform_local_to_world(t);
-    std::vector<Vector3> pts;
-    pts.reserve(r->positions.size() + 1);
-    for (const Vector3& p : r->positions) pts.push_back(r->use_world_space ? p : t->transform_point(p));
-    if (r->loop) pts.push_back(pts.front());
+    static std::vector<Vector3> pts;
+    static std::vector<float> dist;
+    pts.clear();
+    for (const Vector3& p : r->positions) pts.push_back(r->use_world_space ? p : to_world.point(p));
+    const bool loop = r->looped();
+    if (loop) pts.push_back(pts.front());
     const size_t n = pts.size();
     if (n * 2 > 65535) return false;
-    std::vector<float> dist(n, 0);
+    dist.assign(n, 0);
     for (size_t i = 1; i < n; i++) dist[i] = dist[i - 1] + length(sub(pts[i], pts[i - 1]));
     const float total = dist[n - 1];
     // The plane the strip lies in: facing the camera (View), or the transform's XY plane (TransformZ).
@@ -203,16 +250,22 @@ bool build_line_geometry(const LineRenderer* r, const Vector3& cam_forward, Line
     out.uv.reserve(2 * n);
     out.colors.reserve(2 * n);
     for (size_t i = 0; i < n; i++) {
-        // The joint's direction: the average of the two segments' (one at the ends; a loop joins its ends).
-        Vector3 d;
-        if (i == 0) d = r->loop && n > 2 ? add(normalized(sub(pts[1], pts[0])), normalized(sub(pts[n - 1], pts[n - 2])))
-                                        : sub(pts[1], pts[0]);
-        else if (i == n - 1) d = r->loop && n > 2 ? add(normalized(sub(pts[1], pts[0])), normalized(sub(pts[n - 1], pts[n - 2])))
-                                                  : sub(pts[n - 1], pts[n - 2]);
-        else d = add(normalized(sub(pts[i], pts[i - 1])), normalized(sub(pts[i + 1], pts[i])));
-        const Vector3 side = normalized(cross(normalized(d), normal));
+        // The segments either side of the point (a loop's ends join each other).
+        Vector3 in, outd;
+        if (i > 0) in = normalized(sub(pts[i], pts[i - 1]));
+        else if (loop) in = normalized(sub(pts[n - 1], pts[n - 2]));
+        if (i + 1 < n) outd = normalized(sub(pts[i + 1], pts[i]));
+        else if (loop) outd = normalized(sub(pts[1], pts[0]));
+        if (length(in) == 0) in = outd;
+        if (length(outd) == 0) outd = in;
+        // The joint's side, and the miter that keeps both segments' width across it (a 90-degree corner is
+        // sqrt(2) wide; capped at 4 for sharp ones).
+        const Vector3 seg_side = normalized(cross(in, normal));
+        const Vector3 side = normalized(cross(normalized(add(in, outd)), normal));
+        const float cosang = seg_side.x * side.x + seg_side.y * side.y + seg_side.z * side.z;
+        const float miter = 1.0f / std::max(cosang, 0.25f);
         const float tn = total > 0 ? dist[i] / total : float(i) / float(n - 1);
-        const float half = r->width_at(tn) * 0.5f;
+        const float half = r->width_at(tn) * 0.5f * miter;
         float u;
         switch (r->texture_mode) {
             case 1: u = dist[i] * r->texture_scale.x; break;                // Tile: world units

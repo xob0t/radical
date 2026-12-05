@@ -34,6 +34,11 @@ LineRenderer* make_line(Vector3 at) {
     t->set_local_position(at);
     auto* lr = new LineRenderer();
     go->add_component(lr);
+    NativeKeyframe k{};
+    k.time = 0;
+    k.value = 1;
+    k.in_weight = k.out_weight = 1.0f / 3;
+    lr->width_curve.set_keys({k});  // 1 wide (an empty curve is 0 wide)
     return lr;
 }
 
@@ -93,6 +98,38 @@ int main() {
         lr->loop = true;
         build_line_geometry(lr, cam_forward, g);
         expect(g.positions.size() == 8 && eq(g.positions[6].x, g.positions[0].x), "a loop closes back to the first point");
+    }
+
+    // 2b. Bounds: world-space points under a moved transform, padded by the widest key; mitred corners; loops.
+    {
+        LineRenderer* lr = make_line({100, 0, 0});
+        lr->positions = {{0, 0, 0}, {3, 0, 0}};
+        lr->width_multiplier = 2;
+        Vector3 c, e;
+        lr->compute_world_bounds(c, e);
+        expect(eq(c.x, 1.5f) && eq(e.x, 2.5f) && eq(e.y, 1.0f),
+               "world space: the bounds hold the points where they are, padded by half the width");
+        lr->has_custom_bounds = true;
+        lr->custom_bounds_center = {0, 0, 0};
+        lr->custom_bounds_extents = {7, 7, 7};
+        lr->compute_world_bounds(c, e);
+        expect(eq(c.x, 100) && eq(e.x, 7), "custom bounds win");
+        lr->has_custom_bounds = false;
+        lr->positions = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}};
+        lr->width_multiplier = 1;
+        LineGeometry g;
+        build_line_geometry(lr, cam_forward, g);
+        const float dx = g.positions[3].x - g.positions[2].x, dy = g.positions[3].y - g.positions[2].y;
+        expect(eq(std::sqrt(dx * dx + dy * dy), std::sqrt(2.0f)), "a 90-degree corner is mitred to sqrt(2) wide");
+        lr->loop = true;
+        build_line_geometry(lr, cam_forward, g);
+        expect(g.positions.size() == 8, "a loop of three points closes");
+        lr->positions = {{0, 0, 0}, {1, 0, 0}};
+        build_line_geometry(lr, cam_forward, g);
+        expect(g.positions.size() == 4, "a loop of two points doesn't");
+        lr->width_curve.set_keys({});
+        build_line_geometry(lr, cam_forward, g);
+        expect(eq(g.positions[0].y, g.positions[1].y), "an empty width curve is 0 wide");
     }
 
     // 3. The icalls: positionCount, SetPosition / GetPosition, startWidth / endWidth.

@@ -104,6 +104,24 @@ RADICAL_ICALL("UnityEngine.LineRenderer::SetPositions_Injected(System.IntPtr,Uni
     std::memcpy(r->positions.data(), span->begin, n * sizeof(Vector3));
 }
 
+// Get/SetPositions(NativeArray<Vector3>) and (NativeSlice<Vector3>): the container's pointer and its length.
+RADICAL_ICALL("UnityEngine.LineRenderer::GetPositionsWithNativeContainer_Injected(System.IntPtr,System.IntPtr,System.Int32)",
+              int32_t, line_get_positions_native, (intptr_t self, intptr_t data, int32_t count)) {
+    LineRenderer* r = line(self);
+    if (!r || !data || count <= 0) return 0;
+    const size_t n = std::min(size_t(count), r->positions.size());
+    std::memcpy(reinterpret_cast<void*>(data), r->positions.data(), n * sizeof(Vector3));
+    return int32_t(n);
+}
+
+RADICAL_ICALL("UnityEngine.LineRenderer::SetPositionsWithNativeContainer_Injected(System.IntPtr,System.IntPtr,System.Int32)",
+              void, line_set_positions_native, (intptr_t self, intptr_t data, int32_t count)) {
+    LineRenderer* r = line(self);
+    if (!r || !data || count <= 0) return;
+    const size_t n = std::min(size_t(count), r->positions.size());
+    std::memcpy(r->positions.data(), reinterpret_cast<const void*>(data), n * sizeof(Vector3));
+}
+
 RADICAL_ICALL("UnityEngine.LineRenderer::get_widthMultiplier_Injected(System.IntPtr)", float, line_get_width_multiplier,
               (intptr_t self)) {
     LineRenderer* r = line(self);
