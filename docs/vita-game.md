@@ -117,6 +117,7 @@ Key invariants:
 
 - **Frame slice:** `runtime/scripting/gc.{h,cpp}` calls `il2cpp_gc_collect_a_little` between frames (up to `RADICAL_GC_FRAME_SLICE` ms) only when the runtime reports an incremental GC, so on the Vita it does nothing.
 - **Wrapper keep-alive table (`runtime/scripting/managed.cpp`):** Native engine objects keep their managed wrappers alive in an uncollectable table (`il2cpp_gc_alloc_fixed` in 504-slot chunks, written through `managed::store_ref`) instead of allocating one strong GC handle per wrapper. Strong GC handles are created lazily only when an icall returns an object (`managed::return_object`), and freed along with the table slot on `~Object` (`managed::release_wrapper`). This avoids scanning hundreds of thousands of registered root handles during every incremental finishing stop. Verified on PC by `radical --probe wrappers`.
+- **Static roots:** the `dn2cpp_roots` section only (`DN2CPP_GC_STATIC_ROOT`), not the whole data segment; `DN2CPP_GC_DATA_SEGMENT_ROOTS=1` scans the segment again, and `RADICAL_GC_VERIFY_ROOTS=1` logs any global outside the section that holds a reference to an object a mark left unmarked ([vita-gc.md](vita-gc.md), "GC roots").
 - **Stop profiling (`RADICAL_GC_PROFILE=1|2`):** Times each GC world stop by phase (suspend, core fence, dirty pages, registered roots, stacks, rest, resume) and logs per-stop summaries at shutdown. Mode 2 drains the mark stack at each phase edge to attribute mark cost per phase.
 
 ### ARM icall thunks (`runtime/scripting/stubs_arm.*`)

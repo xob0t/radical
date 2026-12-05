@@ -144,6 +144,16 @@ void GC_set_abort_func(GC_abort_func);
 
 void* __stack_base__ = nullptr;
 
+// The runtime's loaded data segment (dn2cpp_gc.cpp).
+void dn2cpp_vita_data_segment(uintptr_t* lo, uintptr_t* hi);
+extern "C" {
+// runtime/dn2cpp/gc/roots_verify.inc
+void radical_gc_verify_roots_start(void* lo, void* hi, void* roots_lo, void* roots_hi, void (*report)(const char* line));
+// The dn2cpp_roots section's bounds, from the linker (DN2CPP_GC_STATIC_ROOT).
+extern char __start_dn2cpp_roots;
+extern char __stop_dn2cpp_roots;
+}
+
 namespace {
 
 struct Config {
@@ -441,6 +451,20 @@ GcTotals take_gc_totals() {
 #error "RADICAL_GC_WRITE_BARRIERS: hosts/vita/game.cmake passes it"
 #endif
 constexpr bool kWriteBarriers = RADICAL_GC_WRITE_BARRIERS != 0;
+
+// RADICAL_GC_VERIFY_ROOTS=1: at every finished mark, the data segment outside the registered roots (dn2cpp_roots) is
+// scanned for references to objects the mark left unmarked (runtime/dn2cpp/gc/roots_verify.inc).
+void verify_roots() {
+    const char* e = std::getenv("RADICAL_GC_VERIFY_ROOTS");
+    if (!e || !*e || std::strcmp(e, "0") == 0) return;
+    uintptr_t lo = 0, hi = 0;
+    dn2cpp_vita_data_segment(&lo, &hi);
+    radical_gc_verify_roots_start(reinterpret_cast<void*>(lo), reinterpret_cast<void*>(hi), &__start_dn2cpp_roots,
+                                  &__stop_dn2cpp_roots, [](const char* line) { RLOG_NOWAIT("gc", "verify roots: %s", line); });
+    RLOG("gc", "verify roots: on: the data segment [%p, %p) less dn2cpp_roots [%p, %p), at every finished mark",
+         reinterpret_cast<void*>(lo), reinterpret_cast<void*>(hi), static_cast<void*>(&__start_dn2cpp_roots),
+         static_cast<void*>(&__stop_dn2cpp_roots));
+}
 
 // After il2cpp_init: the GC's mode must be one the build can run. Returns false for incremental mode without barriers.
 bool check_gc_mode() {
@@ -1088,6 +1112,7 @@ int run_game() {
     }
     RLOG("host", "il2cpp_init done in %.0f ms", (platform::now() - t0) * 1000);
     if (!check_gc_mode()) return 1;
+    verify_roots();
     time_gc();
     start_resume_watch();
     il2cpp::il2cpp_set_config("app0:/eboot.bin");

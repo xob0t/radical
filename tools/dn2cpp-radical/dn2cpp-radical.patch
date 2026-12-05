@@ -1,8 +1,38 @@
 diff --git a/runtime/core/dn2cpp_core.h b/runtime/core/dn2cpp_core.h
-index 66149bc..0591e5a 100644
+index 66149bc..e00a277 100644
 --- a/runtime/core/dn2cpp_core.h
 +++ b/runtime/core/dn2cpp_core.h
-@@ -5438,6 +5438,8 @@ int32_t dn2cpp_char_get_string_char(Dn2CppString* s, int32_t index, const char*
+@@ -35,12 +35,13 @@
+ #endif
+ 
+ // Placement qualifier for a data-segment global that can hold a live pointer to
+-// a GC object. On the Emscripten/wasm GC build it corrals the global into the
+-// `dn2cpp_roots` section, which the runtime registers via GC_add_roots at init:
+-// bdwgc's EMSCRIPTEN arm reports an EMPTY static-data root range, so data-segment
++// a GC object. On the Emscripten/wasm and PS Vita GC builds it corrals the global
++// into the `dn2cpp_roots` section, which the runtime registers via GC_add_roots at
++// init: bdwgc's EMSCRIPTEN arm reports an EMPTY static-data root range, and the
++// Vita registers that section instead of its whole data segment, so data-segment
+ // globals are otherwise invisible to the collector. Empty everywhere else —
+ // native Boehm scans the whole data segment — so it must stay behaviour-neutral.
+-#if defined(__EMSCRIPTEN__) && defined(DN2CPP_USE_BOEHM_GC)
++#if (defined(__EMSCRIPTEN__) || defined(__vita__)) && defined(DN2CPP_USE_BOEHM_GC)
+ #define DN2CPP_GC_STATIC_ROOT __attribute__((section("dn2cpp_roots")))
+ #else
+ #define DN2CPP_GC_STATIC_ROOT
+@@ -3570,6 +3571,11 @@ void dn2cpp_gc_set_incremental_default(int on);
+ // dn2cpp_runtime_init. Passing 0 or 1 selects the mode, while any other value
+ // clears the override. The platform's force-off policy still applies last.
+ void dn2cpp_gc_set_incremental_startup_override(int on);
++
++#ifdef __vita__
++// The eboot's loaded data segment [lo, hi), known once the runtime is initialized.
++void dn2cpp_vita_data_segment(uintptr_t* lo, uintptr_t* hi);
++#endif
+ // Default the collector to Apple self-roots mode (default off): disable Boehm's
+ // dynamic-library scanning and register only the runtime image's __DATA as
+ // static roots. The Godot hosts call this with 1 before managed init — a
+@@ -5438,6 +5444,8 @@ int32_t dn2cpp_char_get_string_char(Dn2CppString* s, int32_t index, const char*
  // value (0..29) from a two-level BMP table generated from the real .NET
  // data (dn2cpp_unicode_category.cpp); exact for every BMP code point.
  int32_t dn2cpp_char_unicode_category(char16_t c);
@@ -11,7 +41,7 @@ index 66149bc..0591e5a 100644
  
  // Common System.String members (ordinal). UTF-16 code-unit based; the
  // ignore-case comparisons use the exact BMP ordinal fold, and ToUpper/
-@@ -5501,6 +5503,7 @@ int32_t dn2cpp_str_indexofany(Dn2CppString* s, const char16_t* set, int32_t setL
+@@ -5501,6 +5509,7 @@ int32_t dn2cpp_str_indexofany(Dn2CppString* s, const char16_t* set, int32_t setL
  int32_t dn2cpp_str_lastindexofany(Dn2CppString* s, const char16_t* set, int32_t setLen,
                                    int32_t start, int32_t count);
  Dn2CppString* dn2cpp_str_to_case(Dn2CppString* s, int32_t toUpper);
@@ -19,7 +49,7 @@ index 66149bc..0591e5a 100644
  Dn2CppString* dn2cpp_str_replace_char(Dn2CppString* s, char16_t oldc, char16_t newc);
  Dn2CppString* dn2cpp_str_replace_str(Dn2CppString* s, Dn2CppString* oldValue, Dn2CppString* newValue);
  // Replace(string, string, StringComparison): Ordinal (4) / OrdinalIgnoreCase
-@@ -7346,6 +7349,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
+@@ -7346,6 +7355,15 @@ inline Dn2CppObject* dn2cpp_ldelem_ref(Dn2CppArrayRef* arr, int32_t index)
      return arr->data[index];
  }
  
@@ -35,7 +65,7 @@ index 66149bc..0591e5a 100644
  // Writable SZ byrefs require exact element identity. Each entry sequences bounds
  // in CLR order; bounds opt-outs retain this contract and readonly. permits covariance.
  inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
-@@ -7354,14 +7366,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
+@@ -7354,14 +7372,20 @@ inline void dn2cpp_sz_require_address_element(Dn2CppArrayRef* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -56,7 +86,7 @@ index 66149bc..0591e5a 100644
  }
  
  // Bounds-check opt-outs still enforce the array's actual reference element type.
-@@ -7771,7 +7789,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
+@@ -7771,7 +7795,10 @@ inline Dn2CppMDArray* dn2cpp_md_require_address_element(Dn2CppMDArray* arr,
      if (arr == nullptr)
          dn2cpp_throw_null_reference();
      if (arr->type == nullptr || arr->type->elementType != element)
@@ -67,7 +97,7 @@ index 66149bc..0591e5a 100644
      return arr;
  }
  
-@@ -8604,6 +8625,12 @@ void dn2cpp_culture_set_current(const Dn2CppNumberFormatInfo* c);
+@@ -8604,6 +8631,12 @@ void dn2cpp_culture_set_current(const Dn2CppNumberFormatInfo* c);
  // setter, as .NET's OS-installed-language answer is.
  const Dn2CppNumberFormatInfo* dn2cpp_culture_current_ui();
  void dn2cpp_culture_set_current_ui(const Dn2CppNumberFormatInfo* c);
@@ -81,7 +111,7 @@ index 66149bc..0591e5a 100644
  Dn2CppString* dn2cpp_culture_name(const Dn2CppNumberFormatInfo* c);
  Dn2CppString* dn2cpp_culture_sort_name(const Dn2CppNumberFormatInfo* c);
 diff --git a/runtime/core/dn2cpp_gc.cpp b/runtime/core/dn2cpp_gc.cpp
-index e4dd0c8..be67325 100644
+index e4dd0c8..7345422 100644
 --- a/runtime/core/dn2cpp_gc.cpp
 +++ b/runtime/core/dn2cpp_gc.cpp
 @@ -22,8 +22,8 @@
@@ -95,7 +125,7 @@ index e4dd0c8..be67325 100644
  #endif
  #ifdef _WIN32
  // GetLastError() for dn2cpp_pinvoke_capture_last_error. NOMINMAX / WIN32_LEAN_AND_MEAN
-@@ -47,6 +47,47 @@
+@@ -47,6 +47,56 @@
  
  #include "dn2cpp_runtime_internal.h" // cross-TU internals of the split runtime unit
  
@@ -107,6 +137,15 @@ index e4dd0c8..be67325 100644
 +
 +// The first byte of the eboot's data segment (the linker script's symbol).
 +extern char __data_start[];
++
++// The loaded data segment, from __data_start (dn2cpp_vita_data_segment).
++static uintptr_t g_vita_data_lo, g_vita_data_hi;
++
++void dn2cpp_vita_data_segment(uintptr_t* lo, uintptr_t* hi)
++{
++    *lo = g_vita_data_lo;
++    *hi = g_vita_data_hi;
++}
 +
 +// The loaded extent [vaddr, vaddr + memsz) of the module segment holding `p`, from
 +// the kernel: the SCE loader places each segment on its own, and linker symbols at
@@ -143,32 +182,47 @@ index e4dd0c8..be67325 100644
  // Boehm GC is vendored under third_party/bdwgc and compiled into the runtime
  // (see gates/_common.sh::_cache_gc_obj). DN2CPP_USE_BOEHM_GC is defined by
  // default; build with DN2CPP_NO_GC=1 to opt out to the calloc fallback.
-@@ -507,6 +548,24 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
+@@ -507,6 +557,39 @@ void dn2cpp_runtime_init(Dn2CppCpuFeaturesInit initCpuFeatures)
      if (selfRoots)
          dn2cpp_gc_register_host_image_roots();
  #endif
 +#ifdef __vita__
 +    // PS Vita NOSYS builds set GC_DONT_REGISTER_MAIN_STATIC_DATA=1 so bdwgc does
-+    // not probe unmapped addresses; register the eboot's .data/.bss range explicitly
-+    // so C# static fields and runtime root globals stay live across collections.
-+    // The range ends where the kernel says the data segment ends, never at `_end`:
-+    // a symbol one past a segment has no relocation in the SCE table, so `_end`
-+    // keeps its link address, and when the segment loads above it the top of .bss
-+    // (its statics included) goes unscanned and their objects are freed under them.
++    // not probe unmapped addresses. The roots are the dn2cpp_roots section, as on
++    // wasm: every global that can hold a GC reference carries DN2CPP_GC_STATIC_ROOT.
++    // The rest of the data segment is mostly pointer-free (array-initializer blobs),
++    // and an incremental collection rescans its roots whole at every mark's end.
++    // DN2CPP_GC_DATA_SEGMENT_ROOTS=1 scans the whole loaded data segment instead.
++    // A symbol one past a segment has no relocation in the SCE table (it keeps its
++    // link address when the segment loads higher), so __stop_dn2cpp_roots must lie
++    // strictly inside the loaded segment, and the segment's end comes from the kernel.
 +    {
++        extern char __start_dn2cpp_roots;
++        extern char __stop_dn2cpp_roots;
 +        uintptr_t lo = 0, hi = 0;
 +        if (!dn2cpp_vita_segment_of(__data_start, &lo, &hi))
 +            dn2cpp_fail("GC: no loaded segment holds __data_start");
-+        GC_add_roots(__data_start, reinterpret_cast<char*>(hi));
-+        dn2cpp_diag_printf("dn2cpp: GC static roots [%p, %p) (%u KiB), data segment at %p",
-+            static_cast<void*>(__data_start), reinterpret_cast<void*>(hi),
-+            static_cast<unsigned>((hi - reinterpret_cast<uintptr_t>(__data_start)) >> 10), reinterpret_cast<void*>(lo));
++        g_vita_data_lo = reinterpret_cast<uintptr_t>(__data_start);
++        g_vita_data_hi = hi;
++        const uintptr_t rs = reinterpret_cast<uintptr_t>(&__start_dn2cpp_roots);
++        const uintptr_t re = reinterpret_cast<uintptr_t>(&__stop_dn2cpp_roots);
++        if (!(lo <= rs && rs <= re && re < hi))
++            dn2cpp_fail("GC: the dn2cpp_roots section isn't inside the loaded data segment");
++        const bool whole = dn2cpp_env_bool("DN2CPP_GC_DATA_SEGMENT_ROOTS", false);
++        if (whole)
++            GC_add_roots(__data_start, reinterpret_cast<char*>(hi));
++        else
++            GC_add_roots(&__start_dn2cpp_roots, &__stop_dn2cpp_roots);
++        dn2cpp_diag_printf("dn2cpp: GC static roots: %s; dn2cpp_roots [%p, %p) (%u KiB), data segment [%p, %p) (%u KiB)",
++            whole ? "the data segment" : "dn2cpp_roots", reinterpret_cast<void*>(rs), reinterpret_cast<void*>(re),
++            static_cast<unsigned>((re - rs) >> 10), static_cast<void*>(__data_start), reinterpret_cast<void*>(hi),
++            static_cast<unsigned>((hi - g_vita_data_lo) >> 10));
 +    }
 +#endif
  #ifdef __EMSCRIPTEN__
      // bdwgc's EMSCRIPTEN arm reports an empty static-data root range
      // (gcconfig.h: DATASTART == DATAEND), so no data-segment global — neither a
-@@ -1331,8 +1390,10 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
+@@ -1331,8 +1414,10 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
      // equivalent (note the reversed (size, alignment) argument order), paired
      // with _aligned_free/_aligned_realloc below rather than plain free/realloc
      // (mixing the two allocator families corrupts the heap on Windows).
@@ -180,7 +234,7 @@ index e4dd0c8..be67325 100644
  #elif defined(__ANDROID__)
      // Bionic's own aligned_alloc requires API 28+; posix_memalign is available
      // from a much lower API and is freed with plain free() just like
-@@ -1355,7 +1416,7 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
+@@ -1355,7 +1440,7 @@ void* dn2cpp_native_aligned_alloc(size_t byteCount, size_t alignment)
  // to a plain AlignedAlloc, matching realloc / .NET.
  void* dn2cpp_native_aligned_realloc(void* ptr, size_t byteCount, size_t alignment)
  {
@@ -189,7 +243,7 @@ index e4dd0c8..be67325 100644
      // _aligned_realloc does its own copy-and-free (and behaves like
      // _aligned_malloc when ptr is null), so no manual copy is needed here —
      // unlike the portable arm below, which has no such primitive to call.
-@@ -1393,7 +1454,7 @@ void* dn2cpp_native_aligned_realloc(void* ptr, size_t byteCount, size_t alignmen
+@@ -1393,7 +1478,7 @@ void* dn2cpp_native_aligned_realloc(void* ptr, size_t byteCount, size_t alignmen
  
  void dn2cpp_native_aligned_free(void* ptr)
  {
@@ -198,7 +252,7 @@ index e4dd0c8..be67325 100644
      _aligned_free(ptr); // _aligned_free(nullptr) is a no-op too
  #else
      // macOS/Linux release aligned_alloc memory with plain free; free(nullptr) is
-@@ -3060,3 +3121,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
+@@ -3060,3 +3145,195 @@ Dn2CppGCHandle dn2cpp_gchandle_from_intptr(intptr_t v)
          dn2cpp_gchandle_throw_not_initialized(); // measured: real .NET rejects 0
      return Dn2CppGCHandle{reinterpret_cast<Dn2CppGCHandleCell*>(v)};
  }
