@@ -1356,7 +1356,7 @@ void parse_track_recursive(PlayableDirector* pd, Il2CppObject* track_obj, double
 void ensure_director_parsed(PlayableDirector* pd) {
     if (!pd || pd->tracks_parsed) return;
     pd->tracks_parsed = true;
-    // A new asset or new bindings: what the old tracks posed goes back first.
+    // A new asset or new bindings: the old tracks let go of their Animators first.
     const int32_t pd_id = pd->instance_id;
     release_animation_tracks(pd);
     if (live_director(pd_id) != pd) return;
@@ -2682,8 +2682,9 @@ void new_graph(PlayableDirector* pd) {
 
 // The outgoing graph's end, as Unity's ActivationMixerPlayable.OnPlayableDestroy does when a graph is destroyed (by
 // Stop, RebuildGraph or the director's destruction): each ActivationTrack's post-playback state (Active, Inactive,
-// Revert; LeaveAsIs does nothing), then what its AnimationTracks animated goes back. Targets being destroyed or in a
-// scene being unloaded are left alone. False when the director went away during the callbacks.
+// Revert; LeaveAsIs does nothing), then its AnimationTracks let go of their Animators (what they animated keeps its
+// last value). Targets being destroyed or in a scene being unloaded are left alone. False when the director went away
+// during the callbacks.
 bool release_graph(PlayableDirector* pd) {
     const int32_t pd_id = pd->instance_id;
     // A snapshot: SetActive callbacks may rebuild or clear the tracks (playableAsset = null, Evaluate).

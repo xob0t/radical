@@ -162,8 +162,8 @@ void set_timeline_pose(Animator* a, int32_t director_id, std::vector<std::vector
 // PlayableDirector.Evaluate: the pose set for the Animator, applied now rather than in the animation update.
 void apply_timeline_now(Animator* a);
 // The director let go of the Animator (it stopped, re-parsed its tracks or was rebound): what its tracks animated
-// goes back to its value from before, and the controller runs again. A director that is destroyed lets go at the
-// next animation update.
+// keeps its last value, as in Unity, whose AnimationTracks don't revert, and the controller runs again. A director
+// that is destroyed lets go at the next animation update.
 void release_timeline(Animator* a, int32_t director_id);
 
 // ---- extension points ----

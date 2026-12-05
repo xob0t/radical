@@ -2535,7 +2535,7 @@ void write_defaults(Animator* a) {
 void set_timeline_pose(Animator* a, int32_t director_id, std::vector<std::vector<TimelineSample>> layers) {
     if (!a || a->destroying) return;
     if (!a->timeline || a->timeline->director_id != director_id) {
-        // Another director's tracks had it: what they animated goes back to its defaults first.
+        // Another director's tracks had it: they let go first.
         if (a->timeline) release_timeline(a, a->timeline->director_id);
         if (find_object(a->instance_id) != a || a->destroying) return;
         a->timeline = std::make_shared<TimelineRuntime>();
@@ -2555,19 +2555,11 @@ void apply_timeline_now(Animator* a) {
 
 void release_timeline(Animator* a, int32_t director_id) {
     if (!a || !a->timeline || a->timeline->director_id != director_id) return;
-    const std::shared_ptr<TimelineRuntime> hold = std::move(a->timeline);
+    // Unity's AnimationTracks don't revert: once the output is gone nothing writes what they animated, so it keeps
+    // the last pose, and a controller, if there is one, goes on from its state and writes what its own clips bind.
     a->timeline.reset();
     std::vector<int32_t>& reg = timeline_animators();
     reg.erase(std::remove(reg.begin(), reg.end(), a->instance_id), reg.end());
-    const AnimatorRuntime& rt = hold->rt;
-    if (!rt.bound || a->destroying) return;
-    const int32_t id = a->instance_id;
-    for (size_t i = 0; i < rt.slots.size(); i++) {
-        const Slot& s = rt.slots[i];
-        if (s.kind == Kind::Root) continue;
-        if (Object* o = slot_target(s)) write_slot(s, o, s.def, s.def_obj);
-        if (find_object(id) != a) return;
-    }
 }
 
 void rebind(Animator* a) {

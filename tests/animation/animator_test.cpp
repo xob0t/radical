@@ -961,7 +961,8 @@ int main() {
         anim::release_timeline(ta, director + 1);
         expect(ta->timeline != nullptr, "timeline: another director's release leaves the pose alone");
         anim::release_timeline(ta, director);
-        expect(near(tsr->color.a, 1.0f) && ta->timeline == nullptr, "timeline: release writes the defaults back");
+        expect(near(tsr->color.a, 0.5f) && ta->timeline == nullptr,
+               "timeline: release keeps the last pose (Unity's AnimationTracks don't revert)");
 
         // A track in a gap (an empty layer) leaves what the tracks before it give.
         anim::set_timeline_pose(ta, director, Layers{{{fade->instance_id, 0.25f, 1.0f}}, {}});
@@ -1001,7 +1002,7 @@ int main() {
         step(3, 0.1f);
         expect(g_event_counts["OnTick"] > ticks, "timeline: after release the controller runs again");
 
-        // A destroyed director lets go at the next update: the property goes back to its value from before.
+        // A destroyed director lets go at the next update: the property keeps its last value.
         auto* pd = new PlayableDirector();
         const int32_t pd_id = pd->instance_id;
         ta->controller = nullptr;
@@ -1012,7 +1013,7 @@ int main() {
         expect(near(tsr->color.a, 0.3f) && ta->timeline != nullptr, "timeline: a live director's pose");
         delete pd;
         step(1, 0.1f);
-        expect(near(tsr->color.a, 1.0f) && ta->timeline == nullptr, "timeline: a destroyed director's pose is released");
+        expect(near(tsr->color.a, 0.3f) && ta->timeline == nullptr, "timeline: a destroyed director lets go, the pose stays");
         delete ta;
         delete tdir;
         delete tctrl;
