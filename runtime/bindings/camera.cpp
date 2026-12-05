@@ -236,6 +236,12 @@ RADICAL_ICALL("UnityEngine.Camera::set_targetTexture_Injected(System.IntPtr,Syst
     if (Camera* c = object_cast<Camera>(self)) c->target_texture = object_from_ptr(texture);
 }
 
+// Camera.Render: the camera draws now, into its targetTexture (the screen when none), enabled or not, as Unity's does.
+// Its scripts' OnPreRender / OnPostRender and image effects aren't run for it.
+RADICAL_ICALL("UnityEngine.Camera::Render_Injected(System.IntPtr)", void, camera_render, (intptr_t self)) {
+    if (Camera* c = object_cast<Camera>(self)) render::render_camera_scene(c);
+}
+
 RADICAL_ICALL("UnityEngine.Camera::get_pixelWidth_Injected(System.IntPtr)", int32_t, camera_get_pixel_width, (intptr_t self)) {
     Camera* c = object_cast<Camera>(self);
     return c ? int32_t(std::lround(render::camera_pixel_rect(c).width)) : 0;

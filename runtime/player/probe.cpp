@@ -64,6 +64,7 @@
 #include "player/report.h"
 #include "player/test_calls.h"
 #include "render/dxbc_scan.h"
+#include "render/formats.h"
 #include "render/geometry_pool.h"
 #include "render/image.h"
 #include "render/material.h"
@@ -968,6 +969,64 @@ void probe_mesh() {
         } else {
             check(false, "draw_immediate: render target, source texture, and Hidden/BlitCopy ready");
         }
+    }
+
+    // Camera.Render into the camera's target, Texture2D.ReadPixels from RenderTexture.active into part of a texture,
+    // and that texture's pixel data (GetPixelData) through GetWritableImageData, by their icalls: a camera clearing a
+    // 4x4 target to green, read into a red 3x3 texture.
+    {
+        using RenderFn = void (*)(intptr_t);
+        using ReadFn = void (*)(intptr_t, const Rect*, int32_t, int32_t, bool);
+        using DataFn = intptr_t (*)(intptr_t, int32_t);
+        auto* render_cam = reinterpret_cast<RenderFn>(icalls::registered_for_test("UnityEngine.Camera::Render_Injected(System.IntPtr)"));
+        auto* read_pixels = reinterpret_cast<ReadFn>(icalls::registered_for_test(
+            "UnityEngine.Texture2D::ReadPixelsImpl_Injected(System.IntPtr,UnityEngine.Rect&,System.Int32,System.Int32,System.Boolean)"));
+        auto* writable = reinterpret_cast<DataFn>(
+            icalls::registered_for_test("UnityEngine.Texture2D::GetWritableImageData_Injected(System.IntPtr,System.Int32)"));
+        auto rt = std::make_unique<render::RenderTexture>();
+        rt->width = rt->height = 4;
+        auto cam = std::make_unique<Camera>();
+        cam->orthographic = true;
+        cam->orthographic_size = 2;
+        cam->target_texture = rt.get();
+        cam->clear_flags = 2;
+        cam->background = Color{0, 1, 0, 1};
+        auto tex = std::make_unique<render::Texture2D>();
+        tex->reinitialize(3, 3, false, 0xff0000ffu);  // opaque red
+        tex->texture_format = render::fmt::tex::RGBA32;
+        auto px = [&](int x, int y) {
+            const uint8_t* p = &tex->pixels[(size_t(y) * 3 + size_t(x)) * 4];
+            return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+        };
+        const uint32_t red = 0xff0000ffu, green = 0xff00ff00u;
+        if (render_cam && read_pixels && writable && rt->create()) {
+            render_cam(reinterpret_cast<intptr_t>(cam.get()));
+            render::RenderTexture* was = render::active_target();
+            render::set_active_target(rt.get());
+            const Rect inside{1, 1, 2, 2};
+            read_pixels(reinterpret_cast<intptr_t>(tex.get()), &inside, 1, 0, false);
+            check(px(1, 0) == green && px(2, 0) == green && px(1, 1) == green && px(2, 1) == green && px(0, 0) == red &&
+                      px(0, 1) == red && px(1, 2) == red && tex->dirty,
+                  "Camera.Render then ReadPixels: the target's green, at (1, 0) of the texture only");
+            const Rect past{3, 3, 2, 2};  // one pixel of it inside the 4x4 target
+            read_pixels(reinterpret_cast<intptr_t>(tex.get()), &past, 0, 2, false);
+            check(px(0, 2) == green && px(1, 2) == red, "ReadPixels: a rectangle past the target reads the part inside");
+            render::set_active_target(was);
+            auto* data = reinterpret_cast<uint8_t*>(writable(reinterpret_cast<intptr_t>(tex.get()), 0));
+            check(data == tex->pixels.data(), "GetWritableImageData: an RGBA32 texture's pixels");
+            if (data) {
+                tex->dirty = false;
+                writable(reinterpret_cast<intptr_t>(tex.get()), 0);
+                data[(2 * 3 + 2) * 4 + 1] = 0xff;  // pixel (2, 2): red to yellow, as GetPixelData<Color32> writes
+                check(tex->dirty && px(2, 2) == 0xff00ffffu, "GetWritableImageData: written through, uploaded on Apply");
+            }
+            tex->texture_format = render::fmt::tex::ARGB32;
+            check(!writable(reinterpret_cast<intptr_t>(tex.get()), 0),
+                  "GetWritableImageData: no data for a format its CPU copy isn't laid out as (ARGB32)");
+        } else {
+            check(false, "Camera.Render / ReadPixels / GetWritableImageData: icalls registered, render target ready");
+        }
+        cam->target_texture = nullptr;
     }
 }
 

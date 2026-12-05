@@ -1,6 +1,7 @@
 // Icalls of Texture, Texture2D, RenderTexture, ImageConversion, GraphicsFormatUtility and the
 // format questions of SystemInfo, answered as a Unity 6 D3D11 player does.
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "assets/settings.h"
@@ -401,6 +402,112 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetPixelImpl_Injected(System.IntPtr,System
     dst[2] = u8(c->b);
     dst[3] = u8(c->a);
     t->dirty = true;
+}
+
+// --- render targets into textures, and the pixel data a script writes ---------------------------
+
+namespace {
+
+// Makes the texture's CPU copy its logical-size RGBA8 pixels, keeping what it held (unlike cpu_rgba8, which is for a
+// write over all of them): for ReadPixels into part of it, and for a pointer to its pixels.
+bool keep_cpu_rgba8(Texture2D* t) {
+    const size_t want = size_t(t->width) * size_t(t->height) * 4;
+    if (!t->stored_width && t->pixels.size() == want && t->pixel_format == gfx::Format::RGBA8 && t->pixels_level == 0)
+        return true;
+    std::vector<uint8_t> rgba;
+    const bool kept = t->read_rgba8(0, 0, t->width, t->height, rgba);
+    t->cpu_rgba8();
+    if (kept) t->pixels = std::move(rgba);
+    t->pixels_have_mips = false;
+    return kept;
+}
+
+// The texture's data as its format lays it out is its CPU copy only for an RGBA32 texture (what run-time pixels
+// are kept as); GetPixelData and the like on other formats get no data.
+bool rgba32_pixels(Texture2D* t) {
+    if (!t->is_readable() || t->texture_format != fmt::tex::RGBA32) return false;
+    keep_cpu_rgba8(t);
+    return !t->pixels.empty();
+}
+
+}  // namespace
+
+// Texture2D.ReadPixels: a rectangle of RenderTexture.active (the screen when none) into the CPU pixels at
+// (destX, destY), rows bottom first; Apply uploads them. As Unity, only the part inside both the source and the
+// texture is read, with an error for a rectangle that isn't.
+RADICAL_ICALL("UnityEngine.Texture2D::ReadPixelsImpl_Injected(System.IntPtr,UnityEngine.Rect&,System.Int32,System.Int32,System.Boolean)",
+              void, texture2d_read_pixels,
+              (intptr_t self, const Rect* source, int32_t dest_x, int32_t dest_y, bool recalculate_mips)) {
+    (void)recalculate_mips;  // run-time pixels keep mip 0; Apply makes the mips
+    auto* t = object_cast<Texture2D>(self);
+    if (!t || !source) return;
+    if (!t->is_readable()) throw_not_readable(t);
+    RenderTexture* from = active_target();
+    int sw = 0, sh = 0;
+    if (from) {
+        sw = from->width;
+        sh = from->height;
+    } else if (gfx::Device* dev = device()) {
+        dev->backbuffer_size(sw, sh);
+    }
+    int x = int(std::lround(source->x)), y = int(std::lround(source->y));
+    int w = int(std::lround(source->width)), h = int(std::lround(source->height));
+    // Clip to the source, then to the texture at the destination.
+    int x0 = std::max({x, 0, x - dest_x}), y0 = std::max({y, 0, y - dest_y});
+    int x1 = std::min({x + w, sw, x - dest_x + t->width}), y1 = std::min({y + h, sh, y - dest_y + t->height});
+    if (x0 != x || y0 != y || x1 != x + w || y1 != y + h)
+        RERROR("texture", "ReadPixels: reading pixels out of bounds of the current active render texture or texture '%s'",
+               t->name.c_str());
+    if (x1 <= x0 || y1 <= y0) return;
+    std::vector<uint8_t> rgba;
+    if (!read_back(from, x0, y0, x1 - x0, y1 - y0, rgba)) {
+        RWARN("texture", "ReadPixels: '%s' couldn't read back %dx%d of %s", t->name.c_str(), x1 - x0, y1 - y0,
+              from ? from->name.c_str() : "the screen");
+        return;
+    }
+    keep_cpu_rgba8(t);
+    const size_t row = size_t(x1 - x0) * 4;
+    for (int r = 0; r < y1 - y0; r++) {
+        const size_t at = (size_t(dest_y + (y0 - y) + r) * size_t(t->width) + size_t(dest_x + (x0 - x))) * 4;
+        std::memcpy(&t->pixels[at], &rgba[size_t(r) * row], row);
+    }
+    t->dirty = true;
+}
+
+// GetPixelData / GetRawTextureData<T>: a pointer to the texture's data, which the script may write before Apply.
+RADICAL_ICALL("UnityEngine.Texture2D::GetWritableImageData_Injected(System.IntPtr,System.Int32)", intptr_t,
+              texture2d_get_writable_image_data, (intptr_t self, int32_t frame)) {
+    auto* t = object_cast<Texture2D>(self);
+    if (!t || frame != 0 || !rgba32_pixels(t)) {
+        static bool warned = false;  // logged once
+        if (t && !warned) {
+            warned = true;
+            RWARN("texture", "GetPixelData: texture '%s' of format %d has no CPU data laid out as its format",
+                  t->name.c_str(), int(t->texture_format));
+        }
+        return 0;
+    }
+    t->dirty = true;  // written through the pointer
+    return reinterpret_cast<intptr_t>(t->pixels.data());
+}
+
+RADICAL_ICALL("UnityEngine.Texture2D::GetImageDataSize_Injected(System.IntPtr)", uint64_t, texture2d_get_image_data_size,
+              (intptr_t self)) {
+    auto* t = object_cast<Texture2D>(self);
+    return t && rgba32_pixels(t) ? uint64_t(t->pixels.size()) : 0;
+}
+
+// The bytes and offset of a mip in that data: mip 0 (run-time pixels keep no other).
+RADICAL_ICALL("UnityEngine.Texture::GetPixelDataSize_Injected(System.IntPtr,System.Int32,System.Int32)", uint64_t,
+              texture_get_pixel_data_size, (intptr_t self, int32_t mip, int32_t element)) {
+    auto* t = object_cast<Texture2D>(self);
+    return t && mip == 0 && element == 0 && rgba32_pixels(t) ? uint64_t(t->pixels.size()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Texture::GetPixelDataOffset_Injected(System.IntPtr,System.Int32,System.Int32)", uint64_t,
+              texture_get_pixel_data_offset, (intptr_t self, int32_t mip, int32_t element)) {
+    (void)self, (void)mip, (void)element;
+    return 0;
 }
 
 RADICAL_ICALL("UnityEngine.ImageConversion::LoadImage_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Boolean)",
