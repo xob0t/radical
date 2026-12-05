@@ -72,6 +72,8 @@ enum class ClassID : int32_t {
     EdgeCollider2D = 68,
     CapsuleCollider2D = 70,
     PlatformEffector2D = 251,
+    // 3D colliders as data (bindings/box_collider.cpp).
+    BoxCollider = 65,
     // ParticleSystem (runtime/particles).
     ParticleSystem = 198,
     ParticleSystemRenderer = 199,
