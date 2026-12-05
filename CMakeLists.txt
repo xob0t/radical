@@ -268,6 +268,12 @@ if(WIN32)
   target_compile_options(radical_director_test PRIVATE -Wall -Wextra)
   target_link_options(radical_director_test PRIVATE -static)
   add_test(NAME director COMMAND radical_director_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Deterministic frame time (RADICAL_FIXED_DT): a constant unscaled step whatever timeScale is.
+  add_executable(radical_timing_test tests/player/timing_test.cpp)
+  target_link_libraries(radical_timing_test PRIVATE radical_runtime)
+  target_compile_options(radical_timing_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_timing_test PRIVATE -static)
+  add_test(NAME timing COMMAND radical_timing_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # The PlayerLoop walk (the game's systems between Radical's phases) and RuntimeInitializeOnLoads.json's order.
   add_executable(radical_player_loop_test tests/player/player_loop_test.cpp)
   target_link_libraries(radical_player_loop_test PRIVATE radical_runtime)
