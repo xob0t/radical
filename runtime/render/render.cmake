@@ -80,6 +80,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/image.cpp
   runtime/render/material.cpp
   runtime/render/mesh.cpp
+  runtime/render/mesh_decode.cpp
   runtime/render/probe.cpp
   runtime/render/program_source.cpp
   runtime/render/builtin_cg.cpp

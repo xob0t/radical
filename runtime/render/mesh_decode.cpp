@@ -1,0 +1,101 @@
+// See mesh_decode.h.
+#include "render/mesh_decode.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include "gfx/device.h"
+#include "render/objects.h"
+
+namespace radical::render {
+
+namespace {
+
+constexpr int kMaxChannels = 14;
+constexpr int kMaxStreams = 4;
+
+bool fail(std::string* why, const std::string& what) {
+    if (why) *why = what;
+    return false;
+}
+
+bool known_format(uint8_t f) { return f <= uint8_t(gfx::AttribFormat::SInt32); }
+
+}  // namespace
+
+bool mesh_stream_layout(const SerializedMesh& s, std::vector<MeshStream>& streams, std::string* why) {
+    streams.assign(kMaxStreams, MeshStream{});
+    for (const SerializedMesh::Channel& c : s.channels) {
+        if (!c.dimension) continue;
+        if (c.stream >= kMaxStreams) return fail(why, "channel in stream " + std::to_string(c.stream));
+        if (!known_format(c.format)) return fail(why, "unknown vertex format " + std::to_string(c.format));
+        const uint32_t end = c.offset + uint32_t(gfx::attrib_format_bytes(gfx::AttribFormat(c.format))) * c.dimension;
+        streams[c.stream].stride = std::max(streams[c.stream].stride, end);
+    }
+    uint64_t at = 0;
+    for (MeshStream& st : streams) {
+        if (!st.stride) continue;
+        at = (at + 15) & ~uint64_t(15);
+        st.offset = uint32_t(at);
+        at += uint64_t(st.stride) * uint64_t(std::max(0, s.vertex_count));
+    }
+    if (at > s.vertex_data.size())
+        return fail(why, "vertex data holds " + std::to_string(s.vertex_data.size()) + " bytes, the layout needs " +
+                             std::to_string(at));
+    return true;
+}
+
+bool decode_serialized_mesh(const SerializedMesh& s, Mesh* m, std::string* why) {
+    if (!m) return fail(why, "no mesh");
+    if (s.vertex_count <= 0) return fail(why, "no vertices");
+    if (s.channels.empty() || s.channels.size() > size_t(kMaxChannels) || !s.channels[0].dimension)
+        return fail(why, "no position channel");
+    std::vector<MeshStream> streams;
+    if (!mesh_stream_layout(s, streams, why)) return false;
+    const size_t index_bytes = s.index_format == 1 ? 4 : 2;
+    for (const SerializedMesh::SubMesh& sm : s.submeshes)
+        if (sm.first_byte % index_bytes || uint64_t(sm.first_byte) + uint64_t(sm.index_count) * index_bytes > s.index_buffer.size())
+            return fail(why, "a submesh's indices run past the index buffer");
+
+    // Channels, position first (it sets the vertex count), each gathered from its stream into its own array.
+    std::vector<uint8_t> packed;
+    for (size_t ch = 0; ch < s.channels.size(); ch++) {
+        const SerializedMesh::Channel& c = s.channels[ch];
+        if (!c.dimension) continue;
+        const gfx::AttribFormat f = gfx::AttribFormat(c.format);
+        const size_t elem = gfx::attrib_format_bytes(f) * c.dimension;
+        const MeshStream& st = streams[c.stream];
+        packed.resize(elem * size_t(s.vertex_count));
+        for (int v = 0; v < s.vertex_count; v++)
+            std::memcpy(packed.data() + elem * size_t(v),
+                        s.vertex_data.data() + st.offset + size_t(st.stride) * size_t(v) + c.offset, elem);
+        m->set_channel(int(ch), f, c.dimension, packed.data(), s.vertex_count);
+    }
+    if (m->vertex_count() != s.vertex_count) return fail(why, "the position channel wasn't taken");
+
+    // Submeshes, from the index buffer.
+    m->set_submesh_count(int(std::max<size_t>(1, s.submeshes.size())));
+    std::vector<uint32_t> idx;
+    for (size_t i = 0; i < s.submeshes.size(); i++) {
+        const SerializedMesh::SubMesh& sm = s.submeshes[i];
+        idx.resize(sm.index_count);
+        const uint8_t* p = s.index_buffer.data() + sm.first_byte;
+        for (uint32_t k = 0; k < sm.index_count; k++) {
+            if (index_bytes == 2) {
+                uint16_t u;
+                std::memcpy(&u, p + 2 * k, 2);
+                idx[k] = u;
+            } else {
+                std::memcpy(&idx[k], p + 4 * k, 4);
+            }
+        }
+        m->set_indices(int(i), sm.topology, idx.data(), int(idx.size()), true, sm.base_vertex);
+    }
+    m->center = s.center;
+    m->extents = s.extents;
+    m->changed();
+    m->readable = s.readable;
+    return true;
+}
+
+}  // namespace radical::render

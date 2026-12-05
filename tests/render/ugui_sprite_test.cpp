@@ -142,8 +142,9 @@ void test_rect_contains_screen_point_tilted_under_scale() {
 void test_mesh_submesh_and_bounds() {
     using namespace radical::render;
     auto* m = new Mesh();
+    expect(m->submesh_count() == 1, "a new Mesh has one submesh, as Unity's");
     m->clear(false);
-    expect(m->submesh_count() == 0, "Mesh::clear resets submesh_count to 0");
+    expect(m->submesh_count() == 1 && !m->indices(0), "Mesh::clear leaves one empty submesh, as Unity's");
 
     const float verts[9] = {-2.0f, -1.0f, 0.0f, 4.0f, 3.0f, 1.0f, 0.0f, 5.0f, -1.0f};
     m->set_channel(0, radical::gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 3);

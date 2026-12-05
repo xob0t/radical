@@ -261,7 +261,7 @@ private:
     static uint64_t next_revision();
     uint64_t revision_ = next_revision();
     uint16_t channel_mask_ = 0;
-    uint16_t submesh_count_ = 0;
+    uint16_t submesh_count_ = 1;  // Unity: a new or cleared mesh has one (empty) submesh
 };
 
 class Shader final : public Object {
