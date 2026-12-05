@@ -327,6 +327,9 @@ float state_float(const StateValue& sv, const Props& p) {
     return sv.value;
 }
 
+const StencilOverride* g_stencil_override = nullptr;
+uint8_t g_reserved_stencil_bits = 0;
+
 gfx::PipelineState resolve_state(const PassState& s, const Props& p, bool into_texture) {
     gfx::PipelineState st;
     auto u8 = [&](const StateValue& sv) { return uint8_t(std::lround(state_float(sv, p))); };
@@ -507,6 +510,7 @@ bool prepare_pass(const ShaderData& sd, const ShaderPass& pass, const Props& pro
     prepare_stage(gfx::Stage::Vertex, *vs, env, props, out);
     prepare_stage(gfx::Stage::Fragment, *ps, env, props, out);
     out.state = resolve_state(pass.state, props, env.into_texture);
+    apply_engine_stencil(out.state, g_stencil_override, g_reserved_stencil_bits);
     return true;
 }
 
@@ -2435,6 +2439,26 @@ void forget_texture_in_renderer(Texture* t) {
     }
     for (StagedQuad& sq : g_staged_quads) {
         if (sq.q.texture == t) sq.q.texture = nullptr;
+    }
+}
+
+void set_stencil_override(const StencilOverride* override) { g_stencil_override = override; }
+
+void set_reserved_stencil_bits(uint8_t bits) { g_reserved_stencil_bits = bits; }
+
+void apply_engine_stencil(gfx::PipelineState& st, const StencilOverride* override, uint8_t reserved) {
+    if (override) {
+        st.stencil = override->stencil;
+        if (override->color_off) st.blend.write_mask = 0;
+        if (override->depth_off) {
+            st.ztest = 8;
+            st.zwrite = false;
+        }
+    } else if (reserved && st.stencil.enabled) {
+        const uint8_t keep = uint8_t(~reserved);
+        st.stencil.ref &= keep;
+        st.stencil.read_mask &= keep;
+        st.stencil.write_mask &= keep;
     }
 }
 

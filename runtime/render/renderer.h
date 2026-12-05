@@ -161,6 +161,22 @@ struct TransientDraw {
 
 // Returns true if the draw reached the device (a valid material, shader and geometry); false if it was skipped.
 bool submit_transient_draw(const TransientDraw& draw);
+
+// A stencil state the engine imposes on the draws submitted while it is set, over the one the shader declares
+// (SpriteMask: masks write their bit, masked sprites test it). `color_off` also turns color writes off;
+// `depth_off` makes the draw ignore depth (ZTest Always, no ZWrite).
+struct StencilOverride {
+    gfx::StencilState stencil;
+    bool color_off = false;
+    bool depth_off = false;
+};
+// Null: the shaders' own states. Not owned; the caller keeps it alive while it is set.
+void set_stencil_override(const StencilOverride* override);
+// Stencil bits the engine holds for itself (SpriteMask's): a shader's own stencil state (uGUI's Mask) leaves them
+// alone, its reference, read and write masks taken out of them. 0: none.
+void set_reserved_stencil_bits(uint8_t bits);
+// What a pass's pipeline state becomes under the override and the reserved bits (prepare_pass applies it).
+void apply_engine_stencil(gfx::PipelineState& st, const StencilOverride* override, uint8_t reserved);
 void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
                       const PropertySheet* override_props, const std::vector<std::string>* extra_keywords = nullptr);
 

@@ -610,6 +610,236 @@ void build_tiled_mesh(const Sprite* sp, const Vector2& target_size, bool adaptiv
 
 namespace {
 
+// ---- SpriteMask ----
+//
+// Before a camera draws its scene, the SpriteMasks it sees write their shapes (alpha above the mask's cutoff) into
+// the stencil's top four bits, one bit per sorting range (sprite.h). A renderer with a mask interaction then tests
+// the bits of its ranges: VisibleInsideMask draws where one is set, VisibleOutsideMask where none is. Only a camera
+// that draws a mask-interacting renderer and sees a mask does any of this.
+std::vector<SpriteMaskRange> g_mask_ranges;  // this camera's, while it draws
+
+int64_t sorting_key(int32_t layer_id, int32_t order) {
+    return (int64_t(assets::sorting_layer_order(uint32_t(layer_id))) << 32) + int64_t(order);
+}
+
+// The nearest SortingGroup at or above `go` (instance id), 0 for none. SortingGroup isn't modeled: its serialized
+// components are placeholders that remember class 210.
+int32_t sorting_group_of(const GameObject* go) {
+    for (Transform* t = go ? go->transform() : nullptr; t; t = t->parent) {
+        if (!t->game_object) continue;
+        for (Component* c : t->game_object->components)
+            if (c && c->class_id == ClassID::Placeholder && static_cast<Placeholder*>(c)->serialized_class_id == 210 &&
+                !c->is_destroyed())
+                return c->instance_id;
+    }
+    return 0;
+}
+
+// What the mask masks with: its sprite, or the SpriteRenderer beside it (Mask Source: Supported Renderers).
+const Sprite* mask_sprite(const SpriteMask* sm) {
+    if (sm->mask_source == 1 && sm->game_object) {
+        for (Component* c : sm->game_object->components)
+            if (c && c->class_id == ClassID::SpriteRenderer && !c->is_destroyed()) {
+                const Sprite* sp = static_cast<SpriteRenderer*>(c)->sprite;
+                return sp && !sp->is_destroyed() ? sp : nullptr;
+            }
+        return nullptr;
+    }
+    return sm->sprite && !sm->sprite->is_destroyed() ? sm->sprite : nullptr;
+}
+
+bool submit_with(TransientDraw& draw, Material* mat, const StencilOverride& st) {
+    draw.material = mat;
+    set_stencil_override(&st);
+    const bool drew = submit_transient_draw(draw);
+    set_stencil_override(nullptr);
+    return drew;
+}
+
+void draw_sprite_mask(const SpriteMask* sm, const Sprite* sp, uint8_t bit) {
+    Transform* t = sm->game_object ? sm->game_object->transform() : nullptr;
+    if (!t || sp->positions.empty() || sp->indices.empty()) return;
+    static PropertySheet props;
+    props.clear();
+    Texture* tex = (sp->texture && !sp->texture->is_destroyed()) ? static_cast<Texture*>(sp->texture)
+                                                                 : static_cast<Texture*>(white_texture());
+    props.set_texture(prop_main_tex(), tex);
+    // A split-alpha sprite's alpha is its own texture.
+    const bool split_alpha = sp->alpha_texture && !sp->alpha_texture->is_destroyed();
+    if (split_alpha) props.set_texture(prop_alpha_tex(), sp->alpha_texture);
+    props.set_float(prop_enable_ext_alpha(), split_alpha ? 1.0f : 0.0f);
+    static const int32_t cutoff = property_id("_Cutoff");
+    props.set_float(cutoff, sm->alpha_cutoff);
+    static std::vector<Color> colors;
+    colors.assign(sp->positions.size(), Color{1, 1, 1, 1});
+    TransientStream streams[3];
+    streams[0].attrib = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
+    streams[0].data = sp->positions.data();
+    streams[0].stride = sizeof(Vector3);
+    streams[0].vertex_count = uint32_t(sp->positions.size());
+    streams[1].attrib = {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 1, 0};
+    streams[1].data = sp->uvs.data();
+    streams[1].stride = sizeof(Vector2);
+    streams[1].vertex_count = uint32_t(sp->uvs.size());
+    streams[2].attrib = {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 2, 0};
+    streams[2].data = colors.data();
+    streams[2].stride = sizeof(Color);
+    streams[2].vertex_count = uint32_t(colors.size());
+    StencilOverride write;
+    write.stencil.enabled = true;
+    write.stencil.ref = bit;
+    write.stencil.read_mask = 0xff;
+    write.stencil.write_mask = bit;
+    write.stencil.front = {8, 2, 0, 0};  // Always; Replace on pass
+    write.stencil.back = write.stencil.front;
+    write.color_off = true;
+    TransientDraw draw;
+    draw.override_props = &props;
+    draw.world = transform_local_to_world(t);
+    draw.streams = streams;
+    draw.stream_count = 3;
+    draw.indices = sp->indices.data();
+    draw.index_count = uint32_t(sp->indices.size());
+    draw.camera_pass_only = true;
+    // The mask's own material (Sprites/Mask: clip(alpha - _Cutoff)); where it doesn't draw (missing, or no
+    // program for this device), the default sprite material, which masks the sprite's whole mesh.
+    Material* mat = sm->active_material(0);
+    if (mat && !mat->is_destroyed() && submit_with(draw, mat, write)) return;
+    if (Material* fallback = default_sprite_material(); fallback && fallback != mat) submit_with(draw, fallback, write);
+}
+
+// Clears SpriteMask's stencil bits over the whole target, leaving the others: a camera that doesn't clear its
+// stencil keeps what earlier draws wrote there, and last frame's masks.
+void clear_sprite_mask_bits(Camera* cam) {
+    Material* mat = default_sprite_material();
+    if (!mat) return;
+    // The camera's view volume at its middle depth, in world space: four corners of the NDC square at z = 0.
+    const Matrix4 inv = (camera_projection(cam) * camera_world_to_camera(cam)).inverse();
+    static Vector3 corners[4];
+    static const float ndc[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    for (int i = 0; i < 4; i++) {
+        float v[4];
+        for (int r = 0; r < 4; r++) v[r] = inv.at(r, 0) * ndc[i][0] + inv.at(r, 1) * ndc[i][1] + inv.at(r, 3);
+        const float w = v[3] != 0 ? v[3] : 1;
+        corners[i] = {v[0] / w, v[1] / w, v[2] / w};
+    }
+    static const Vector2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    static const Color colors[4] = {{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}};
+    static const uint16_t indices[6] = {0, 1, 2, 0, 2, 3};
+    TransientStream streams[3];
+    streams[0].attrib = {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
+    streams[0].data = corners;
+    streams[0].stride = sizeof(Vector3);
+    streams[0].vertex_count = 4;
+    streams[1].attrib = {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 1, 0};
+    streams[1].data = uvs;
+    streams[1].stride = sizeof(Vector2);
+    streams[1].vertex_count = 4;
+    streams[2].attrib = {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 2, 0};
+    streams[2].data = colors;
+    streams[2].stride = sizeof(Color);
+    streams[2].vertex_count = 4;
+    static PropertySheet props;
+    props.clear();
+    props.set_texture(prop_main_tex(), white_texture());
+    StencilOverride clear;
+    clear.stencil.enabled = true;
+    clear.stencil.ref = 0;
+    clear.stencil.read_mask = 0xff;
+    clear.stencil.write_mask = kSpriteMaskBits;
+    clear.stencil.front = {8, 1, 1, 1};  // Always; Zero
+    clear.stencil.back = clear.stencil.front;
+    clear.color_off = true;
+    clear.depth_off = true;
+    TransientDraw draw;
+    draw.override_props = &props;
+    draw.streams = streams;
+    draw.stream_count = 3;
+    draw.indices = indices;
+    draw.index_count = 6;
+    draw.camera_pass_only = true;
+    submit_with(draw, mat, clear);
+}
+
+// Whether the mask can touch what an orthographic camera shows (a perspective camera keeps every mask).
+bool mask_in_view(const SpriteMask* sm, const Camera* cam) {
+    if (!cam->orthographic || !cam->game_object) return true;
+    Transform* ct = cam->game_object->transform();
+    if (!ct) return true;
+    Vector3 c, e;
+    sm->compute_world_bounds(c, e);
+    const Vector3 cp = ct->position();
+    const Rect pr = camera_pixel_rect(cam);
+    const float aspect = pr.height > 0 ? pr.width / pr.height : 1.0f;
+    const float hh = cam->orthographic_size, hw = hh * aspect;
+    return std::fabs(c.x - cp.x) <= hw + e.x && std::fabs(c.y - cp.y) <= hh + e.y;
+}
+
+// The masks `cam` sees, into the stencil; g_mask_ranges says which bit each range got.
+void draw_sprite_masks(Camera* cam) {
+    g_mask_ranges.clear();
+    const auto& masks = objects_of_class_raw(ClassID::SpriteMask);
+    if (masks.empty()) return;
+    struct Seen {
+        const SpriteMask* mask;
+        const Sprite* sprite;
+    };
+    std::vector<Seen> seen;
+    for (Object* o : masks) {
+        auto* sm = static_cast<SpriteMask*>(o);
+        if (!sm || sm->is_destroyed() || !sm->enabled || sm->force_rendering_off) continue;
+        if (!sm->game_object || sm->game_object->is_destroyed() || sm->game_object->persistent_asset) continue;
+        if (!player::active_in_hierarchy(sm->game_object)) continue;
+        if (!((cam->culling_mask >> (sm->game_object->layer & 31)) & 1u)) continue;
+        const Sprite* sp = mask_sprite(sm);
+        if (!sp || !mask_in_view(sm, cam)) continue;
+        seen.push_back({sm, sp});
+    }
+    if (seen.empty()) return;
+    // A camera that cleared its stencil starts at zero; one that didn't (Don't Clear) gets SpriteMask's bits cleared.
+    if (cam->clear_flags == 4) clear_sprite_mask_bits(cam);
+    bool dropped = false;
+    for (const Seen& m : seen) {
+        int64_t back = INT64_MIN, front = INT64_MAX;
+        if (m.mask->is_custom_range_active) {
+            back = sorting_key(m.mask->back_sorting_layer_id, m.mask->back_sorting_order);
+            front = sorting_key(m.mask->front_sorting_layer_id, m.mask->front_sorting_order);
+        }
+        const uint8_t bit = sprite_mask_range_bit(g_mask_ranges, back, front, sorting_group_of(m.mask->game_object));
+        if (!bit) {
+            dropped = true;
+            continue;
+        }
+        draw_sprite_mask(m.mask, m.sprite, bit);
+    }
+    if (dropped) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            RWARN("render", "more than four SpriteMask sorting ranges on one camera: the masks of the others aren't drawn");
+        }
+    }
+}
+
+bool mask_test(const Renderer* r, StencilOverride& out) {
+    return sprite_mask_stencil(r->mask_interaction, sorting_key(r->sorting_layer_id, r->sorting_order),
+                               g_mask_ranges.empty() ? 0 : sorting_group_of(r->game_object), g_mask_ranges, &out.stencil);
+}
+
+// Draws `draw_fn` under the renderer's mask test: nothing when it can't show.
+template <class F>
+void with_mask_test(const Renderer* r, F&& draw_fn) {
+    if (r->mask_interaction != 1 && r->mask_interaction != 2) {
+        draw_fn();
+        return;
+    }
+    StencilOverride masked;
+    if (!mask_test(r, masked)) return;
+    if (masked.stencil.enabled) set_stencil_override(&masked);
+    draw_fn();
+    if (masked.stencil.enabled) set_stencil_override(nullptr);
+}
+
 void draw_sprite_renderer(const SpriteRenderer* sr) {
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return;
     if (!sr->sprite || sr->sprite->is_destroyed() || !sr->game_object) return;
@@ -732,7 +962,7 @@ void draw_sprite_renderer(const SpriteRenderer* sr) {
     draw.index32 = false;
     draw.topology = gfx::Topology::Triangles;
     draw.camera_pass_only = true;
-    submit_transient_draw(draw);
+    with_mask_test(sr, [&] { submit_transient_draw(draw); });
 }
 
 void draw_mesh_renderer(const MeshRenderer* mr) {
@@ -930,6 +1160,22 @@ void render_camera_scene_components(Camera* cam) {
         return a.tie < b.tie;
     });
 
+    // The masks this camera sees, into the stencil, before anything they mask; only when it draws a renderer
+    // that interacts with masks. Meanwhile SpriteMask's bits are reserved from other stencil users (uGUI's Mask).
+    bool masked = false;
+    if (!objects_of_class_raw(ClassID::SpriteMask).empty())
+        for (const Drawable& d : list)
+            if (d.kind == Drawable::SpriteR || d.kind == Drawable::ParticleR || d.kind == Drawable::TilemapR) {
+                const int32_t mi = static_cast<Renderer*>(d.obj)->mask_interaction;
+                if (mi == 1 || mi == 2) {
+                    masked = true;
+                    break;
+                }
+            }
+    if (masked) {
+        draw_sprite_masks(cam);
+        if (!g_mask_ranges.empty()) set_reserved_stencil_bits(kSpriteMaskBits);
+    }
     static std::vector<uint32_t> run_tiles;
     for (size_t i = 0; i < list.size(); i++) {
         const Drawable& d = list[i];
@@ -937,13 +1183,15 @@ void render_camera_scene_components(Camera* cam) {
             case Drawable::SpriteR: draw_sprite_renderer(static_cast<SpriteRenderer*>(d.obj)); break;
             case Drawable::MeshR: draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj)); break;
             case Drawable::CanvasC: draw_canvas_tree(static_cast<Canvas*>(d.obj), false, mask); break;
-            case Drawable::ParticleR:
-                particles::draw_renderer(static_cast<particles::ParticleSystemRenderer*>(d.obj));
+            case Drawable::ParticleR: {
+                auto* pr = static_cast<particles::ParticleSystemRenderer*>(d.obj);
+                with_mask_test(pr, [&] { particles::draw_renderer(pr); });
                 break;
+            }
             case Drawable::TilemapR: {
                 auto* r = static_cast<TilemapRenderer*>(d.obj);
                 if (d.sub == Tilemap::kNone) {
-                    draw_tilemap(cam, r, nullptr, 0);
+                    with_mask_test(r, [&] { draw_tilemap(cam, r, nullptr, 0); });
                     break;
                 }
                 // Individual mode: the tiles of one renderer that sort next to each other draw together.
@@ -952,11 +1200,47 @@ void render_camera_scene_components(Camera* cam) {
                 while (i + 1 < list.size() && list[i + 1].kind == Drawable::TilemapR && list[i + 1].obj == d.obj &&
                        list[i + 1].sub != Tilemap::kNone)
                     run_tiles.push_back(list[++i].sub);
-                draw_tilemap(cam, r, run_tiles.data(), run_tiles.size());
+                with_mask_test(r, [&] { draw_tilemap(cam, r, run_tiles.data(), run_tiles.size()); });
                 break;
             }
         }
     }
+    g_mask_ranges.clear();
+    set_reserved_stencil_bits(0);
+}
+
+// --- SpriteMask rules -----------------------------------------------------------------------
+
+uint8_t sprite_mask_range_bit(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front, int32_t group) {
+    for (const SpriteMaskRange& m : ranges)
+        if (m.back == back && m.front == front && m.group == group) return m.bit;
+    static const uint8_t kBits[4] = {0x80, 0x40, 0x20, 0x10};
+    if (ranges.size() >= 4) return 0;
+    SpriteMaskRange r;
+    r.back = back;
+    r.front = front;
+    r.group = group;
+    r.bit = kBits[ranges.size()];
+    ranges.push_back(r);
+    return r.bit;
+}
+
+bool sprite_mask_stencil(int32_t interaction, int64_t key, int32_t group, const std::vector<SpriteMaskRange>& ranges,
+                         gfx::StencilState* out) {
+    *out = gfx::StencilState{};
+    if (interaction != 1 && interaction != 2) return true;
+    uint8_t bits = 0;
+    for (const SpriteMaskRange& m : ranges)
+        if (m.group == group && m.back < key && key <= m.front) bits |= m.bit;
+    if (!bits) return interaction == 2;
+    out->enabled = true;
+    out->ref = 0;
+    out->read_mask = bits;
+    out->write_mask = 0;
+    const uint8_t comp = interaction == 1 ? 6 : 3;  // NotEqual 0: inside a mask; Equal 0: outside every one
+    out->front = {comp, 0, 0, 0};
+    out->back = out->front;
+    return true;
 }
 
 // --- reference cleanup ----------------------------------------------------------------------
