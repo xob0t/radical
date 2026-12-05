@@ -41,5 +41,6 @@ target_sources(radical_runtime PRIVATE
   runtime/physics2d/world.cpp
   runtime/physics2d/query.cpp
   runtime/physics2d/load.cpp
+  runtime/physics2d/animated.cpp
   runtime/bindings/physics2d.cpp
 )
