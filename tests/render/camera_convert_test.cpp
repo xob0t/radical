@@ -52,8 +52,9 @@ int main() {
     player::state.screen_width = 1920;
     player::state.screen_height = 1080;
 
-    // A perspective camera under a parent scaled 20x (a canvas's scale), with a far plane at 50: a point 40 in front
-    // is inside the frustum and lands where it would for an unscaled camera.
+    // A perspective camera scaled 0.5x under a parent scaled 0.25x (a canvas's scale), with a far plane at 50: a point
+    // 40 in front is inside the frustum and lands where it would for an unscaled camera. A view that kept the combined
+    // 0.125 scale would put it 320 away, past the far plane.
     {
         Camera* plain = new_camera({1, 2, -30});
         plain->field_of_view = 30;
@@ -61,13 +62,13 @@ int main() {
         auto* canvas = new GameObject();
         auto* ct = new Transform();
         canvas->add_component(ct);
-        ct->local_scale = {20, 20, 20};
+        ct->local_scale = {0.25f, 0.25f, 0.25f};
         Camera* scaled = new_camera({0, 0, 0});
         scaled->field_of_view = 30;
         scaled->far_clip = 50;
         Transform* st = scaled->game_object->transform();
         st->set_parent(ct, false);
-        st->local_position = {1 / 20.0f, 2 / 20.0f, -30 / 20.0f};  // the same world position as `plain`
+        st->local_position = {4, 8, -120};  // the same world position as `plain`
         st->local_scale = {0.5f, 0.5f, 0.5f};
         const Vector3 p{3, 4, 10};
         expect(near3(st->position(), {1, 2, -30}), "scaled camera: the same world position");
