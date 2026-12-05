@@ -7,7 +7,7 @@ Radical's C++ engine (`core`, `serialize`, `assets`, `render`, `audio`, `input`,
 | Path | What |
 |---|---|
 | `runtime/core/platform.h`, `platform_win32.cpp`, `platform_vita.cpp` | Clocks, sleeping, process memory, display modes and directories |
-| `runtime/serialize/io_vita.cpp` | `default_file_system()` on the Vita: `sceIo`, one `sceIoPread` per read, 64-bit offsets, no stdio buffer (PC keeps stdio) |
+| `runtime/serialize/io_vita.cpp` | `default_file_system()` on the Vita: `sceIo`, one `sceIoPread` per read, 64-bit offsets, no stdio buffer (PC keeps stdio). At most 32 of its files hold a descriptor at once (`fd_pool.h`): the asset database keeps every file of the game, and a console gives a process too few descriptors for a large game's data (past them every `sceIoOpen` fails with 0x80010018, the shader compiler module's too). A file reopens when it is next read, the least recently read idle one closing first; an open that fails for another reason than a missing file is logged |
 | `runtime/gfx/gxm/device_gxm.cpp` | The `sceGxm` backend of `gfx::Device` |
 | `runtime/gfx/gxm/shader_compiler.cpp` | Cg to GXP at run time through `SceShaccCg`, with a validated on-disk cache |
 | `runtime/gfx/gxm/gxm.h` | Backend extensions: memory figures, GPU-wait time, RGBA4444 packing, shader compiler |
