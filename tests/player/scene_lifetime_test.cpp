@@ -1,5 +1,6 @@
 // Headless tests of the player's object lifetime rules, linked against the whole runtime with no managed
 // runtime loaded (managed::find_class finds nothing, so scene events reach only the test observer):
+// - the scene load's log line names the frame it loads in, "[before frame 0]" for the first scene;
 // - managed::wrapper_of / return_object / bind_wrapper refuse retired (graveyard) objects;
 // - Animator::avatar is held by instance id and reads null once the avatar is retired;
 // - still_referenced_scene_objects() keeps what survivors reach through native references, transitively (a director
@@ -56,6 +57,17 @@ void awake_sets_itself_active(int32_t h) {
 
 int main() {
     using namespace radical;
+
+    // 0. The scene load's log line, which tools read a load's frame from.
+    {
+        expect(player::scene_load_log_line(8, "TutorialLevel", 1, 9, 1916, 1748, 11404) ==
+                   "LoadScene(8 'TutorialLevel', mode=Additive) -> handle 9 (1916 GameObjects, 1748 scripts) "
+                   "[frame 11404]",
+               "a load in the frame loop names its frame");
+        expect(player::scene_load_log_line(0, "GameStartup", 0, 1, 3, 2, -1) ==
+                   "LoadScene(0 'GameStartup', mode=Single) -> handle 1 (3 GameObjects, 2 scripts) [before frame 0]",
+               "the first scene loads before frame 0");
+    }
 
     // 1. Wrappers are never made, returned or bound for a retired object: its wrapper was released at retire, and
     //    a new one would leak its slot and dangle once the graveyard frees the object.

@@ -114,6 +114,12 @@ void destroy_immediate(Object* obj);
 // ScriptableObject.CreateInstance(type).
 Object* create_scriptable_object(Il2CppClass* klass);
 
+// The log line of a scene load: "LoadScene(<build index> '<name>', mode=Single|Additive) -> handle H (N GameObjects,
+// M scripts) [frame F]", or "[before frame 0]" for the first scene (frame < 0). Tools that line a run up with another
+// by scene loads read the frame from it: other lines can go hundreds of frames without naming one.
+std::string scene_load_log_line(int32_t build_index, const std::string& name, int32_t load_mode, int32_t handle,
+                                size_t game_objects, size_t scripts, int64_t frame);
+
 // PlayableDirector playback & evaluation (minimal time + ActivationTrack + stopped/played/paused).
 void director_play(PlayableDirector* pd);
 // TimelineAsset.duration: FixedLength (1) is the fixed duration; BasedOnClips (0) is one tick (1e-12 s) before the
