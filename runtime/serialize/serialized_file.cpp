@@ -1,6 +1,10 @@
 #include "serialize/serialized_file.h"
 
 #include <cstring>
+#include <mutex>
+#include <set>
+#include <string>
+#include <utility>
 
 #include "core/log.h"
 #include "serialize/schema.h"
@@ -249,6 +253,16 @@ const TypeLayout& SerializedFile::layout(const ObjectInfo& obj) const {
     return layout_for_type(obj.type_index, obj.class_id);
 }
 
+namespace {
+// Whether this is the first file to report class_id's hash mismatch with this schema version.
+bool first_mismatch(const std::string& schema_version, int32_t class_id) {
+    static std::mutex mu;
+    static std::set<std::pair<std::string, int32_t>> seen;
+    std::lock_guard<std::mutex> lock(mu);
+    return seen.insert({schema_version, class_id}).second;
+}
+}  // namespace
+
 const TypeLayout& SerializedFile::layout_for_type(int32_t type_index, int32_t class_id) const {
     const bool indexed = format_ >= 16 && type_index >= 0 && static_cast<size_t>(type_index) < layouts_.size();
     TypeLayout& l = indexed ? layouts_[static_cast<size_t>(type_index)] : layouts_by_class_[class_id];
@@ -271,9 +285,15 @@ const TypeLayout& SerializedFile::layout_for_type(int32_t type_index, int32_t cl
     if (t && format_ >= 13) {
         const bool script = t->class_id == kMonoBehaviour && t->script_type_index >= 0;
         l.hash_ok = !script && std::memcmp(l.tree->layout_hash(), t->old_type_hash, 16) == 0;
-        if (!script && !l.hash_ok)
-            RWARN("serialize", "%s: schema layout of class %d (%s) does not match the file's type hash", name_.c_str(),
-                  class_id, schema_->class_name(class_id) ? schema_->class_name(class_id) : "?");
+        // Once per class and schema, not per file: every file holding the class says the same. The hash is the
+        // whole tree's (names, types, versions, flags), so a schema can still read the objects field for field
+        // when it differs (Rubinite's Sprite, Texture2D and Mesh read byte-exact with theirs); a layout that
+        // doesn't fit shows as read errors.
+        if (!script && !l.hash_ok && first_mismatch(schema_->unity_version(), class_id))
+            RWARN("serialize",
+                  "%s: schema %s's layout of class %d (%s) does not match the file's type hash (logged once per class)",
+                  name_.c_str(), schema_->unity_version().c_str(), class_id,
+                  schema_->class_name(class_id) ? schema_->class_name(class_id) : "?");
     }
     return l;
 }

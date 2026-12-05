@@ -6,12 +6,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "assets/settings.h"
+#include "core/log.h"
 #include "serialize/asset_db.h"
 #include "serialize/io.h"
 #include "serialize/schema.h"
@@ -317,6 +320,36 @@ void run_unit_tests() {
         expect(set.get("2019.4.0f1") && !set.exact("2019.4.0f1"), "schema folders: a missing version falls back");
         SchemaSet one(fs, "shared");
         expect(one.get("6000.3.23f1") && one.exact("6000.3.23f1"), "schema folders: a single folder as before");
+    }
+
+    // 0b. A fallback within one release (Rubinite's built-in resources are 6000.3.19f1, its data 6000.3.23f1) is a
+    // note, not a warning; across releases it stays a warning.
+    {
+        expect(SchemaSet::same_release("6000.3.19f1", "6000.3.23f1"), "same release: 6000.3.19f1 and 6000.3.23f1");
+        expect(!SchemaSet::same_release("6000.0.51f1", "6000.3.23f1") && !SchemaSet::same_release("6000", "6000"),
+               "not the same release: another minor, or no minor");
+        radical::log_open("settings_test_schema.log");
+        MapFileSystem fs;
+        fs.add("shared/6000.3.23f1.bin", schema_bytes);
+        SchemaSet set(fs, "shared");
+        expect(set.get("6000.3.23f1") != nullptr, "the exact schema loads");
+        expect(set.get("6000.3.19f1") && !set.exact("6000.3.19f1"), "6000.3.19f1 falls back to 6000.3.23f1");
+        expect(set.get("2019.4.0f1") && !set.exact("2019.4.0f1"), "2019.4.0f1 falls back too");
+        radical::log_flush();
+        std::ifstream in("settings_test_schema.log");
+        std::stringstream text;
+        text << in.rdbuf();
+        const std::string log = text.str();
+        auto line_of = [&](const char* needle) {
+            const size_t at = log.find(needle);
+            if (at == std::string::npos) return std::string();
+            const size_t begin = log.rfind('\n', at) == std::string::npos ? 0 : log.rfind('\n', at) + 1;
+            return log.substr(begin, log.find('\n', at) - begin);
+        };
+        const std::string same = line_of("no schema for Unity 6000.3.19f1");
+        const std::string other = line_of("no schema for Unity 2019.4.0f1");
+        expect(!same.empty() && same[0] == 'I', "a same-release fallback logs an info line");
+        expect(!other.empty() && other[0] == 'W', "a fallback across releases logs a warning");
     }
 
     // 1. Full PlayerSettings + TagManager m_SortingLayers.

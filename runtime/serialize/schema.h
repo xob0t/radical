@@ -67,6 +67,10 @@ public:
     const Schema* get(const std::string& unity_version);
     // True when the last get() for this version found an exact match.
     bool exact(const std::string& unity_version) const;
+    // Whether two Unity versions are builds of one release ("6000.3.19f1" and "6000.3.23f1": the same major.minor).
+    // Within a release the player's type trees rarely change (between those two only PhysicsManager gains
+    // m_ThreadingMode), so a fallback there is logged as a note, not a warning.
+    static bool same_release(const std::string& a, const std::string& b);
 
 private:
     IFileSystem& fs_;

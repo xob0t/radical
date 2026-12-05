@@ -152,14 +152,31 @@ const Schema* SchemaSet::get(const std::string& unity_version) {
         error += e;
     }
     if (!result && first_) {
-        RWARN("serialize", "no schema for Unity %s (%s); using %s", unity_version.c_str(), error.c_str(),
-              first_->unity_version().c_str());
+        if (same_release(unity_version, first_->unity_version()))
+            RLOG("serialize",
+                 "no schema for Unity %s; using %s, a build of the same release, whose layouts rarely differ "
+                 "(tools/typetrees/gen_schema.py %s writes the exact one)",
+                 unity_version.c_str(), first_->unity_version().c_str(), unity_version.c_str());
+        else
+            RWARN("serialize", "no schema for Unity %s (%s); using %s", unity_version.c_str(), error.c_str(),
+                  first_->unity_version().c_str());
         result = first_;
     } else if (!result) {
         RWARN("serialize", "no schema for Unity %s in %s (%s)", unity_version.c_str(), dir_.c_str(), error.c_str());
     }
     resolved_[unity_version] = result;
     return result;
+}
+
+bool SchemaSet::same_release(const std::string& a, const std::string& b) {
+    // major.minor: up to the second '.'; a version without two dots is no release to compare.
+    auto release = [](const std::string& v) {
+        const size_t first = v.find('.');
+        const size_t second = first == std::string::npos ? std::string::npos : v.find('.', first + 1);
+        return second == std::string::npos ? std::string() : v.substr(0, second);
+    };
+    const std::string ra = release(a);
+    return !ra.empty() && ra == release(b);
 }
 
 bool SchemaSet::exact(const std::string& unity_version) const {
