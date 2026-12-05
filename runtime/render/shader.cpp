@@ -16,6 +16,52 @@
 
 namespace radical::render {
 
+void normalize_vector_param(CBParam& cp) {
+    if (cp.matrix) return;
+    cp.rows = std::max(cp.rows, cp.columns);
+    cp.columns = 1;
+}
+
+void param_shape(const CBParam& cp, int& registers, int& width) {
+    if (!cp.matrix) {
+        registers = 1;
+        width = std::clamp(cp.rows, 1, 4);
+        return;
+    }
+    const int rows = cp.rows > 0 ? std::min(cp.rows, 4) : 4, columns = cp.columns > 0 ? std::min(cp.columns, 4) : 4;
+    registers = cp.row_major ? rows : columns;
+    width = cp.row_major ? columns : rows;
+}
+
+int param_bytes(const CBParam& cp) {
+    int registers, width;
+    param_shape(cp, registers, width);
+    return (std::max(1, cp.array_size) * registers - 1) * 16 + width * 4;
+}
+
+void pack_param(const CBParam& cp, const float* src, size_t elements, uint8_t* dst, size_t room) {
+    int registers, width;
+    param_shape(cp, registers, width);
+    const bool integer = cp.type == 1 || cp.type == 2 || cp.type == 5;
+    const size_t per = cp.matrix ? 16 : 4;
+    for (size_t e = 0; e < elements; e++)
+        for (int k = 0; k < registers; k++)
+            for (int j = 0; j < width; j++) {
+                const size_t at = ((e * size_t(registers) + size_t(k)) * 4 + size_t(j)) * 4;
+                if (at + 4 > room) return;
+                // A register holds a column (column_major: its components are rows) or a row (row_major).
+                const float f = !cp.matrix ? src[e * per + size_t(j)]
+                                : cp.row_major ? src[e * per + size_t(j) * 4 + size_t(k)]
+                                               : src[e * per + size_t(k) * 4 + size_t(j)];
+                if (integer) {
+                    const int32_t i = int32_t(f);
+                    std::memcpy(dst + at, &i, 4);
+                } else {
+                    std::memcpy(dst + at, &f, 4);
+                }
+            }
+}
+
 namespace {
 
 using serialize::TypeTree;
@@ -203,6 +249,7 @@ void read_params(const uint8_t* p, size_t n, ProgramVariant& v) {
             cp.array_size = r.i32();
             cp.offset = r.i32();
             cp.prop = property_id(cp.name);
+            normalize_vector_param(cp);
             cb.params.push_back(cp);
         }
         int32_t structs = r.i32();
@@ -222,6 +269,7 @@ void read_params(const uint8_t* p, size_t n, ProgramVariant& v) {
                 cp.array_size = r.i32();
                 cp.offset = r.i32();
                 cp.prop = property_id(cp.name);
+                normalize_vector_param(cp);
                 cb.params.push_back(cp);
             }
         }
@@ -327,15 +375,33 @@ void merge_common(V common, const std::map<int, std::string>& names, ProgramVari
     }
 }
 
+// A matrix's packing from the program's own reflection data: Unity's parameter data gives its rows and columns but
+// not whether HLSL packed it row_major or column_major, and the two put different bytes in each register.
+void apply_matrix_packing(const uint8_t* dxbc, size_t size, ProgramVariant& v) {
+    bool any = false;
+    for (const CBLayout& cb : v.cbs)
+        for (const CBParam& cp : cb.params) any |= cp.matrix;
+    std::vector<DxbcConstant> ks;
+    if (!any || !dxbc_constants(dxbc, size, ks)) return;
+    for (CBLayout& cb : v.cbs)
+        for (CBParam& cp : cb.params) {
+            if (!cp.matrix) continue;
+            for (const DxbcConstant& k : ks)
+                if ((k.cls == 2 || k.cls == 3) && int(k.offset) == cp.offset && k.name == cp.name && k.buffer == cb.name) {
+                    cp.row_major = k.cls == 2;
+                    cp.rows = k.rows;
+                    cp.columns = k.columns;
+                }
+        }
+}
+
 // The names behind a variant's slots, for backends that bind by name (gfx::ProgramLayout).
 gfx::ProgramLayout layout_of(const ProgramVariant& v) {
     gfx::ProgramLayout l;
     for (const CBLayout& cb : v.cbs) {
         if (cb.slot < 0) continue;
         for (const CBParam& cp : cb.params) {
-            int elems = std::max(1, cp.array_size);
-            int bytes = cp.matrix ? elems * std::max(1, cp.columns) * 16 : (cp.array_size > 0 ? elems * 16 : std::clamp(cp.rows, 1, 4) * 4);
-            l.constants.push_back({cp.name, cb.slot, cp.offset, std::min(bytes, std::max(0, cb.size - cp.offset))});
+            l.constants.push_back({cp.name, cb.slot, cp.offset, std::min(param_bytes(cp), std::max(0, cb.size - cp.offset))});
         }
     }
     for (const TexBinding& t : v.textures) l.textures.push_back({t.name, t.slot, t.sampler_slot});
@@ -401,6 +467,7 @@ void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, 
                 if (blob.entry(size_t(params.at(i).i()), pp, pn)) read_params(pp, pn, pv);
             }
             merge_common(common, names, pv);
+            apply_matrix_packing(dxbc, dxbc_size, pv);
             sha256(dxbc, dxbc_size, pv.sha256);
             // The device program: the DXBC itself, or (Vita) a port bound by these names.
             ProgramKey key{shader, pass, stage, {}};
@@ -419,7 +486,7 @@ void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, 
                 int pos_reg = dxbc_input_register(dxbc, dxbc_size, "POSITION", 0);
                 for (const CBLayout& cb : pv.cbs)
                     for (const CBParam& cp : cb.params)
-                        if (cp.prop == o2w && cp.matrix && cp.columns == 4 && cp.offset % 16 == 0 && pos_reg >= 0 && cb.slot >= 0)
+                        if (cp.prop == o2w && cp.matrix && !cp.row_major && cp.columns == 4 && cp.offset % 16 == 0 && pos_reg >= 0 && cb.slot >= 0)
                             pv.canonical_object_transform =
                                 canonical_object_transform(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16);
             }

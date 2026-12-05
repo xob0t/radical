@@ -271,4 +271,59 @@ int dxbc_input_register(const uint8_t* blob, size_t size, const char* semantic, 
     return -1;
 }
 
+bool dxbc_constants(const uint8_t* blob, size_t size, std::vector<DxbcConstant>& out) {
+    out.clear();
+    if (!blob || size < 32 || std::memcmp(blob, "DXBC", 4) != 0) return false;
+    auto u32 = [](const uint8_t* q) {
+        uint32_t v;
+        std::memcpy(&v, q, 4);
+        return v;
+    };
+    auto u16 = [](const uint8_t* q) {
+        uint16_t v;
+        std::memcpy(&v, q, 2);
+        return v;
+    };
+    uint32_t chunks = u32(blob + 28);
+    for (uint32_t c = 0; c < chunks && 32 + size_t(c) * 4 + 4 <= size; c++) {
+        uint32_t off = u32(blob + 32 + size_t(c) * 4);
+        if (size_t(off) + 8 > size || std::memcmp(blob + off, "RDEF", 4) != 0) continue;
+        uint32_t n = u32(blob + off + 4);
+        if (size_t(off) + 8 + n > size || n < 28) return false;
+        const uint8_t* d = blob + off + 8;  // offsets in the chunk are from here
+        auto str = [&](uint32_t at) {
+            std::string r;
+            for (uint32_t i = at; i < n && d[i]; i++) r += char(d[i]);
+            return r;
+        };
+        const uint32_t cb_count = u32(d), cb_off = u32(d + 4);
+        const uint8_t major = d[17];
+        const size_t var_size = major >= 5 ? 40 : 24;  // shader model 5 adds texture and sampler ranges
+        for (uint32_t b = 0; b < cb_count; b++) {
+            const size_t cb = size_t(cb_off) + size_t(b) * 24;
+            if (cb + 24 > n) return false;
+            std::string buffer = str(u32(d + cb));
+            const uint32_t vars = u32(d + cb + 4), var_off = u32(d + cb + 8);
+            for (uint32_t v = 0; v < vars; v++) {
+                const size_t vd = size_t(var_off) + size_t(v) * var_size;
+                if (vd + 24 > n) return false;
+                const uint32_t type_off = u32(d + vd + 16);
+                if (size_t(type_off) + 12 > n) return false;
+                DxbcConstant k;
+                k.buffer = buffer;
+                k.name = str(u32(d + vd));
+                k.offset = u32(d + vd + 4);
+                k.size = u32(d + vd + 8);
+                k.cls = u16(d + type_off);
+                k.rows = u16(d + type_off + 4);
+                k.columns = u16(d + type_off + 6);
+                k.elements = u16(d + type_off + 8);
+                out.push_back(std::move(k));
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 }  // namespace radical::render

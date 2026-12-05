@@ -243,6 +243,12 @@ if(WIN32)
   target_compile_options(radical_cg_programs_test PRIVATE -Wall -Wextra)
   target_link_options(radical_cg_programs_test PRIVATE -static)
   add_test(NAME cg_programs COMMAND radical_cg_programs_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Shader parameter layout: vector widths however Unity wrote them.
+  add_executable(radical_shader_params_test tests/render/shader_params_test.cpp)
+  target_link_libraries(radical_shader_params_test PRIVATE radical_runtime)
+  target_compile_options(radical_shader_params_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_shader_params_test PRIVATE -static)
+  add_test(NAME shader_params COMMAND radical_shader_params_test)
   # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
   # against the whole engine with no managed runtime loaded.
   # SpriteMask's stencil rules: which bit a mask range gets, which test a masked renderer gets.
