@@ -53,9 +53,13 @@ bool decode_serialized_mesh(const SerializedMesh& s, Mesh* m, std::string* why) 
     std::vector<MeshStream> streams;
     if (!mesh_stream_layout(s, streams, why)) return false;
     const size_t index_bytes = s.index_format == 1 ? 4 : 2;
-    for (const SerializedMesh::SubMesh& sm : s.submeshes)
+    for (const SerializedMesh::SubMesh& sm : s.submeshes) {
         if (sm.first_byte % index_bytes || uint64_t(sm.first_byte) + uint64_t(sm.index_count) * index_bytes > s.index_buffer.size())
             return fail(why, "a submesh's indices run past the index buffer");
+        // MeshTopology: Triangles 0, Quads 2, Lines 3, LineStrip 4, Points 5 (an index blob's kind is Indices + topology).
+        if (sm.topology != 0 && (sm.topology < 2 || sm.topology > 5))
+            return fail(why, "submesh topology " + std::to_string(sm.topology) + " isn't a MeshTopology");
+    }
 
     // Channels, position first (it sets the vertex count), each gathered from its stream into its own array.
     std::vector<uint8_t> packed;

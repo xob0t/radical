@@ -1215,7 +1215,7 @@ Mesh* page_copy(const Mesh* src, const ManifestSource& s, const ManifestPage& pa
     if (!copyable_uv(src)) return nullptr;
     const int dim = src->channel(kUV)->dim;
     std::vector<uint8_t> uvb;
-    if (!src->get_channel(kUV, gfx::AttribFormat::Float32, dim, uvb)) return nullptr;
+    if (!src->read_channel(kUV, gfx::AttribFormat::Float32, dim, uvb)) return nullptr;
     const float ku = float(s.width / page.width), kv = float(s.height / page.height);
     auto* m = new Mesh();
     m->hide_flags = 61;  // HideAndDontSave
@@ -1234,7 +1234,7 @@ Mesh* page_copy(const Mesh* src, const ManifestSource& s, const ManifestPage& pa
             continue;
         }
         std::vector<uint8_t> data;
-        if (!src->get_channel(ch, b->format, b->dim, data)) {
+        if (!src->read_channel(ch, b->format, b->dim, data)) {
             delete m;
             return nullptr;
         }
@@ -1243,7 +1243,7 @@ Mesh* page_copy(const Mesh* src, const ManifestSource& s, const ManifestPage& pa
     m->set_submesh_count(src->submesh_count());
     for (int sm = 0; sm < src->submesh_count(); sm++) {
         std::vector<uint32_t> idx;
-        if (!src->get_indices(sm, false, idx)) {
+        if (!src->read_indices(sm, false, idx)) {
             delete m;
             return nullptr;
         }
@@ -1257,7 +1257,7 @@ Mesh* page_copy(const Mesh* src, const ManifestSource& s, const ManifestPage& pa
 CopyEntry make_entry(Mesh* mesh, int k, int submesh, const gfx::Sampler& smp) {
     CopyEntry e{{mesh->revision(), k, submesh, smp}, -2, nullptr};
     std::vector<uint8_t> uvb;
-    if (!copyable_uv(mesh) || !mesh->get_channel(kUV, gfx::AttribFormat::Float32, 2, uvb) || uvb.size() < 8) return e;
+    if (!copyable_uv(mesh) || !mesh->read_channel(kUV, gfx::AttribFormat::Float32, 2, uvb) || uvb.size() < 8) return e;
     const auto* uv = reinterpret_cast<const float*>(uvb.data());
     const size_t nv = uvb.size() / 8;
     // The UVs of the vertices the drawn submeshes use. Every sample of a triangle interpolates its
@@ -1266,7 +1266,7 @@ CopyEntry make_entry(Mesh* mesh, int k, int submesh, const gfx::Sampler& smp) {
     bool any = false;
     for (int sm = submesh < 0 ? 0 : submesh, last = submesh < 0 ? mesh->submesh_count() - 1 : submesh; sm <= last; sm++) {
         std::vector<uint32_t> idx;
-        if (!mesh->get_indices(sm, true, idx)) return e;
+        if (!mesh->read_indices(sm, true, idx)) return e;
         for (uint32_t i : idx) {
             if (i >= nv) return e;
             const double u = uv[2 * i], v = uv[2 * i + 1];

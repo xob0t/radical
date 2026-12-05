@@ -2,6 +2,7 @@
 // drawn from the shared geometry pool with one vertex stream per channel.
 #include <algorithm>
 #include <cfloat>
+#include <cstddef>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -13,7 +14,8 @@
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/texture_pack.h"
-#include "serialize/value.h"
+#include "serialize/classes.h"
+#include "serialize/program.h"
 
 namespace radical::render {
 
@@ -574,9 +576,22 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
 
 bool Mesh::get_channel(int ch, gfx::AttribFormat format, int dim, std::vector<uint8_t>& out) const {
     out.clear();
-    if (!readable) return false;
+    return readable && read_channel(ch, format, dim, out);
+}
+
+bool Mesh::has_cpu_data() const {
+    for (int ch = 0; ch < kChannels; ch++)
+        if (const MeshBlob* b = channel(ch); b && (b->flags & MeshBlob::kNoCpuData)) return false;
+    for (int i = 0; i < submesh_count_; i++)
+        if (const MeshBlob* b = sub(i)->indices; b && (b->flags & MeshBlob::kNoCpuData)) return false;
+    return true;
+}
+
+bool Mesh::read_channel(int ch, gfx::AttribFormat format, int dim, std::vector<uint8_t>& out) const {
+    out.clear();
     const MeshBlob* b = channel(ch);
     if (!b || !vertex_count_) return true;
+    if (b->flags & MeshBlob::kNoCpuData) return false;
     size_t src_es = b->element_bytes(), src_cs = gfx::attrib_format_bytes(b->format);
     size_t dst_cs = gfx::attrib_format_bytes(format), dst_es = dst_cs * size_t(dim);
     out.assign(size_t(vertex_count_) * dst_es, 0);
@@ -657,9 +672,14 @@ void Mesh::set_indices(int submesh, int topology, const uint32_t* idx, int count
 
 bool Mesh::get_indices(int submesh, bool apply_base_vertex, std::vector<uint32_t>& out) const {
     out.clear();
-    if (!readable) return false;
+    return readable && read_indices(submesh, apply_base_vertex, out);
+}
+
+bool Mesh::read_indices(int submesh, bool apply_base_vertex, std::vector<uint32_t>& out) const {
+    out.clear();
     const SubMesh* s = sub(submesh);
     if (!s || !s->indices) return s != nullptr;
+    if (s->indices->flags & MeshBlob::kNoCpuData) return false;
     out.resize(s->indices->count());
     for (size_t i = 0; i < out.size(); i++)
         out[i] = index_at(s->indices, i) + (apply_base_vertex ? uint32_t(s->base_vertex) : 0u);
@@ -930,88 +950,88 @@ HeapBytes Mesh::native_bytes() const {
 
 namespace {
 
-// Meshes in the data (Unity 2019+ layout; render/mesh_decode.h). Compressed meshes (m_MeshCompression) aren't
-// decoded and load without geometry, with a warning.
-const serialize::Value* field(const serialize::TypeTree& t, const serialize::Value* v, const char* name) {
-    return v && v->kind == serialize::Value::Kind::Object ? v->field(t, name) : nullptr;
-}
+// Meshes in the data (Unity 2019+ layout; render/mesh_decode.h), read through a typed program with only the fields
+// the decoder uses: the rest (skin, bind poses, blend shapes, ...) is skipped, never built. Compressed meshes
+// (m_MeshCompression) aren't decoded and load without geometry, with a warning.
+namespace ser = serialize;
+#define MESH_OFF(T, m) static_cast<uint32_t>(offsetof(T, m))
 
-int64_t int_of(const serialize::Value* v, int64_t def = 0) {
-    if (!v) return def;
-    switch (v->kind) {
-        case serialize::Value::Kind::Int: return v->i;
-        case serialize::Value::Kind::UInt: return int64_t(v->u);
-        case serialize::Value::Kind::Bool: return v->b;
-        case serialize::Value::Kind::Float: return int64_t(v->f);
-        default: return def;
-    }
-}
+struct MeshRead {
+    int32_t compression = 0;
+    int32_t vertex_count = 0;
+    std::vector<SerializedMesh::Channel> channels;
+    std::vector<uint8_t> vertex_data;
+    ser::unity::StreamRef stream;
+    int32_t index_format = 0;
+    std::vector<uint8_t> index_buffer;
+    std::vector<SerializedMesh::SubMesh> submeshes;
+    float center[3] = {0, 0, 0}, extent[3] = {0, 0, 0};
+    bool readable = true;
+};
 
-float float_of(const serialize::Value* v) {
-    if (!v) return 0.0f;
-    if (v->kind == serialize::Value::Kind::Float) return float(v->f);
-    return float(int_of(v));
-}
+const ser::Field kMeshChannelFields[] = {
+    {"stream", ser::FieldKind::U8, MESH_OFF(SerializedMesh::Channel, stream)},
+    {"offset", ser::FieldKind::U8, MESH_OFF(SerializedMesh::Channel, offset)},
+    {"format", ser::FieldKind::U8, MESH_OFF(SerializedMesh::Channel, format)},
+    {"dimension", ser::FieldKind::U8, MESH_OFF(SerializedMesh::Channel, dimension)},
+};
+const ser::FieldTable kMeshChannelTable = {"ChannelInfo", kMeshChannelFields, 4};
+const ser::ArrayOps kMeshChannelVec = {&kMeshChannelTable, ser::vec_resize<std::vector<SerializedMesh::Channel>>,
+                                       ser::vec_at<std::vector<SerializedMesh::Channel>>};
 
-// A byte array, whether the walker read it as bytes or as an array of numbers.
-void bytes_of(const serialize::Value* v, std::vector<uint8_t>& out) {
-    out.clear();
-    if (!v) return;
-    if (v->kind == serialize::Value::Kind::Bytes || v->kind == serialize::Value::Kind::String) {
-        out.assign(v->s.begin(), v->s.end());
-    } else if (v->kind == serialize::Value::Kind::Array) {
-        out.reserve(v->items.size());
-        for (const serialize::Value& e : v->items) out.push_back(uint8_t(int_of(&e)));
-    } else if (v->kind == serialize::Value::Kind::Object && !v->items.empty()) {
-        bytes_of(&v->items.back(), out);  // an Array wrapper object
-    }
-}
+const ser::Field kMeshSubMeshFields[] = {
+    {"firstByte", ser::FieldKind::U32, MESH_OFF(SerializedMesh::SubMesh, first_byte)},
+    {"indexCount", ser::FieldKind::U32, MESH_OFF(SerializedMesh::SubMesh, index_count)},
+    {"topology", ser::FieldKind::I32, MESH_OFF(SerializedMesh::SubMesh, topology)},
+    {"baseVertex", ser::FieldKind::I32, MESH_OFF(SerializedMesh::SubMesh, base_vertex), nullptr, nullptr, true},
+};
+const ser::FieldTable kMeshSubMeshTable = {"SubMesh", kMeshSubMeshFields, 4};
+const ser::ArrayOps kMeshSubMeshVec = {&kMeshSubMeshTable, ser::vec_resize<std::vector<SerializedMesh::SubMesh>>,
+                                       ser::vec_at<std::vector<SerializedMesh::SubMesh>>};
 
-Vector3 vector_of(const serialize::TypeTree& t, const serialize::Value* v) {
-    return {float_of(field(t, v, "x")), float_of(field(t, v, "y")), float_of(field(t, v, "z"))};
-}
+const ser::Field kMeshFields[] = {
+    {"m_MeshCompression", ser::FieldKind::I32, MESH_OFF(MeshRead, compression), nullptr, nullptr, true},
+    {"m_VertexData.m_VertexCount", ser::FieldKind::I32, MESH_OFF(MeshRead, vertex_count)},
+    {"m_VertexData.m_Channels", ser::FieldKind::Array, MESH_OFF(MeshRead, channels), nullptr, &kMeshChannelVec},
+    {"m_VertexData.m_DataSize", ser::FieldKind::Bytes, MESH_OFF(MeshRead, vertex_data)},
+    {"m_StreamData", ser::FieldKind::Struct, MESH_OFF(MeshRead, stream), &ser::unity::StreamRef::kFields, nullptr, true},
+    {"m_IndexFormat", ser::FieldKind::I32, MESH_OFF(MeshRead, index_format), nullptr, nullptr, true},
+    {"m_IndexBuffer", ser::FieldKind::Bytes, MESH_OFF(MeshRead, index_buffer)},
+    {"m_SubMeshes", ser::FieldKind::Array, MESH_OFF(MeshRead, submeshes), nullptr, &kMeshSubMeshVec},
+    {"m_LocalAABB.m_Center.x", ser::FieldKind::F32, MESH_OFF(MeshRead, center)},
+    {"m_LocalAABB.m_Center.y", ser::FieldKind::F32, MESH_OFF(MeshRead, center) + 4},
+    {"m_LocalAABB.m_Center.z", ser::FieldKind::F32, MESH_OFF(MeshRead, center) + 8},
+    {"m_LocalAABB.m_Extent.x", ser::FieldKind::F32, MESH_OFF(MeshRead, extent)},
+    {"m_LocalAABB.m_Extent.y", ser::FieldKind::F32, MESH_OFF(MeshRead, extent) + 4},
+    {"m_LocalAABB.m_Extent.z", ser::FieldKind::F32, MESH_OFF(MeshRead, extent) + 8},
+    {"m_IsReadable", ser::FieldKind::Bool, MESH_OFF(MeshRead, readable), nullptr, nullptr, true},
+};
+const ser::FieldTable kMeshTable = {"Mesh", kMeshFields, sizeof kMeshFields / sizeof kMeshFields[0]};
 
-bool read_serialized_mesh(serialize::ObjectHandle h, const std::string& name, SerializedMesh& s) {
-    serialize::Value root;
-    serialize::WalkResult wr = assets::db().walk(h, root);
-    if (!wr.ok) {
-        RWARN("mesh", "mesh asset '%s': %s", name.c_str(), wr.error.c_str());
+bool read_serialized_mesh(ser::ObjectHandle h, const std::string& name, SerializedMesh& s) {
+    MeshRead d;
+    if (!assets::db().load_into(h, kMeshTable, &d)) {
+        RWARN("mesh", "mesh asset '%s' couldn't be read", name.c_str());
         return false;
     }
-    const serialize::TypeTree& t = *h.file->layout(*h.info).tree;
-    if (int64_t c = int_of(field(t, &root, "m_MeshCompression")); c != 0) {
-        RWARN("mesh", "mesh asset '%s' is compressed (m_MeshCompression %lld): loaded without geometry", name.c_str(),
-              (long long)c);
+    if (d.compression != 0) {
+        RWARN("mesh", "mesh asset '%s' is compressed (m_MeshCompression %d): loaded without geometry", name.c_str(),
+              int(d.compression));
         return false;
     }
-    const serialize::Value* vd = field(t, &root, "m_VertexData");
-    s.vertex_count = int(int_of(field(t, vd, "m_VertexCount")));
-    if (const serialize::Value* chs = field(t, vd, "m_Channels"); chs && chs->kind == serialize::Value::Kind::Array)
-        for (const serialize::Value& c : chs->items)
-            s.channels.push_back({uint8_t(int_of(field(t, &c, "stream"))), uint8_t(int_of(field(t, &c, "offset"))),
-                                  uint8_t(int_of(field(t, &c, "format"))), uint8_t(int_of(field(t, &c, "dimension")))});
-    bytes_of(field(t, vd, "m_DataSize"), s.vertex_data);
-    const serialize::Value* sd = field(t, &root, "m_StreamData");
-    if (const serialize::Value* path = field(t, sd, "path"); path && !path->s.empty()) {
-        serialize::unity::StreamRef ref;
-        ref.path = path->s;
-        ref.offset = uint64_t(int_of(field(t, sd, "offset")));
-        ref.size = uint64_t(int_of(field(t, sd, "size")));
-        if (!ref.empty() && !assets::db().read_stream(ref, s.vertex_data)) {
-            RWARN("mesh", "mesh asset '%s': its streamed vertex data (%s) can't be read", name.c_str(), ref.path.c_str());
-            return false;
-        }
+    s.vertex_count = d.vertex_count;
+    s.channels = std::move(d.channels);
+    s.vertex_data = std::move(d.vertex_data);
+    if (!d.stream.empty() && !assets::db().read_stream(d.stream, s.vertex_data)) {
+        RWARN("mesh", "mesh asset '%s': its streamed vertex data (%s) can't be read", name.c_str(), d.stream.path.c_str());
+        return false;
     }
-    s.index_format = int(int_of(field(t, &root, "m_IndexFormat")));
-    bytes_of(field(t, &root, "m_IndexBuffer"), s.index_buffer);
-    if (const serialize::Value* subs = field(t, &root, "m_SubMeshes"); subs && subs->kind == serialize::Value::Kind::Array)
-        for (const serialize::Value& sm : subs->items)
-            s.submeshes.push_back({uint32_t(int_of(field(t, &sm, "firstByte"))), uint32_t(int_of(field(t, &sm, "indexCount"))),
-                                   int(int_of(field(t, &sm, "topology"))), int32_t(int_of(field(t, &sm, "baseVertex")))});
-    const serialize::Value* aabb = field(t, &root, "m_LocalAABB");
-    s.center = vector_of(t, field(t, aabb, "m_Center"));
-    s.extents = vector_of(t, field(t, aabb, "m_Extent"));
-    s.readable = int_of(field(t, &root, "m_IsReadable"), 1) != 0;
+    s.index_format = d.index_format;
+    s.index_buffer = std::move(d.index_buffer);
+    s.submeshes = std::move(d.submeshes);
+    s.center = {d.center[0], d.center[1], d.center[2]};
+    s.extents = {d.extent[0], d.extent[1], d.extent[2]};
+    s.readable = d.readable;
     return true;
 }
 
