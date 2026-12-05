@@ -45,6 +45,7 @@ add_library(radical_runtime OBJECT
   runtime/bindings/core.cpp
   runtime/bindings/playables.cpp
   runtime/bindings/camera.cpp
+  runtime/bindings/box_collider.cpp
   runtime/bindings/application.cpp
   runtime/bindings/math.cpp
   runtime/core/unity_math.cpp
@@ -286,6 +287,12 @@ if(WIN32)
   target_compile_options(radical_layers_active_test PRIVATE -Wall -Wextra)
   target_link_options(radical_layers_active_test PRIVATE -static)
   add_test(NAME layers_active COMMAND radical_layers_active_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # BoxCollider (3D) as data: ClosestPoint under a transformed box, and its icalls.
+  add_executable(radical_box_collider_test tests/core/box_collider_test.cpp)
+  target_link_libraries(radical_box_collider_test PRIVATE radical_runtime)
+  target_compile_options(radical_box_collider_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_box_collider_test PRIVATE -static)
+  add_test(NAME box_collider COMMAND radical_box_collider_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # A PlayableDirector's PlayableGraph handle and root speed, against the whole engine with no managed runtime loaded.
   add_executable(radical_director_test tests/player/director_test.cpp)
   target_link_libraries(radical_director_test PRIVATE radical_runtime)

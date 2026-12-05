@@ -1,0 +1,26 @@
+// BoxCollider (3D) as data (bindings/box_collider.cpp): a 2D game's 3D box shapes, read by scripts, not simulated.
+#pragma once
+
+#include "core/object.h"
+
+namespace radical {
+
+class BoxCollider final : public Behaviour {
+public:
+    BoxCollider() : Behaviour(ClassID::BoxCollider, DeferRegister{}) { register_object(); }
+    ~BoxCollider() override { begin_destroy(); }
+    bool is_trigger = false;
+    Vector3 center{0, 0, 0};
+    Vector3 size{1, 1, 1};
+};
+
+// Whether the collider is in the physics scene, as Unity counts it: enabled, on an active GameObject.
+bool box_collider_in_scene(const BoxCollider* c);
+// Collider.ClosestPoint for a box: the point of the box nearest `world` (world space), or `world` itself inside. A
+// collider out of the scene (disabled, or its GameObject inactive) answers `world`, as Unity does.
+Vector3 box_collider_closest_point(const BoxCollider* c, const Vector3& world);
+// Collider.bounds: the world-space axis-aligned box around the collider's corners; an empty box (centre and extents
+// 0) for a collider out of the scene, as Unity returns.
+void box_collider_bounds(const BoxCollider* c, Vector3& center, Vector3& extents);
+
+}  // namespace radical

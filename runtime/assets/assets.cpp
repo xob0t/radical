@@ -102,6 +102,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 60: return {"UnityEngine", "PolygonCollider2D"};
         case 61: return {"UnityEngine", "BoxCollider2D"};
         case 62: return {"UnityEngine", "PhysicsMaterial2D"};
+        case 65: return {"UnityEngine", "BoxCollider"};
         case 66: return {"UnityEngine", "CompositeCollider2D"};
         case 68: return {"UnityEngine", "EdgeCollider2D"};
         case 70: return {"UnityEngine", "CapsuleCollider2D"};

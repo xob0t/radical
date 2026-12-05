@@ -401,6 +401,7 @@ bool Object::is_component() const {
         case ClassID::CircleCollider2D:
         case ClassID::PolygonCollider2D:
         case ClassID::BoxCollider2D:
+        case ClassID::BoxCollider:
         case ClassID::CompositeCollider2D:
         case ClassID::EdgeCollider2D:
         case ClassID::CapsuleCollider2D:
