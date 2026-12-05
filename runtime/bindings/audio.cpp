@@ -1,5 +1,6 @@
 // AudioSource, AudioSettings and Radical.Audio icalls: thin adapters over the mixer (runtime/audio).
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 
@@ -35,6 +36,9 @@ Component* clone_audio_source(const Component* src_c) {
         dst->source.start_frame = src->source.start_frame;
         dst->clip = src->clip;
         dst->clip_resolved = (src->clip == nullptr);
+        dst->spatial_blend = src->spatial_blend;
+        dst->doppler_level = src->doppler_level;
+        dst->play_on_awake = src->play_on_awake;
     }
     return dst;
 }
@@ -196,6 +200,76 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_time_Injected(System.IntPtr,System.S
     if (!clip) return;
     int64_t frame = 0;
     if (audio::seconds_to_sample(seconds, clip->rate(), frame)) m->set_position(s->source, frame);
+}
+
+// AudioSource.timeSamples: the position in the clip's sample frames, as time is in seconds. Rubinite's FMOD
+// replacement starts every voice at a sample offset with it (a region's start, a loop's resume point).
+RADICAL_ICALL("UnityEngine.AudioSource::set_timeSamples_Injected(System.IntPtr,System.Int32)", void,
+              audio_source_set_time_samples, (intptr_t self, int32_t samples)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    audio::Mixer* m = audio::mixer();
+    if (!s || !m || samples < 0) return;
+    if (!audio::source_clip(s)) return;
+    m->set_position(s->source, int64_t(samples));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_timeSamples_Injected(System.IntPtr)", int32_t,
+              audio_source_get_time_samples, (intptr_t self)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    audio::Mixer* m = audio::mixer();
+    if (!s || !m || !audio::source_clip(s)) return 0;
+    const int64_t frame = m->position(s->source);
+    return frame < 0 ? 0 : frame > INT32_MAX ? INT32_MAX : int32_t(frame);
+}
+
+// The 3D settings and playOnAwake: kept for their getters, no effect on the 2D mixer (audio.h), logged once.
+namespace {
+void note_unheard(const char* what) {
+    static bool logged[3] = {};
+    const int i = what[0] == 's' ? 0 : what[0] == 'd' ? 1 : 2;
+    if (logged[i]) return;
+    logged[i] = true;
+    RLOG("audio", "AudioSource.%s is kept but changes nothing heard: the mixer is 2D and never starts a source itself",
+         what);
+}
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_spatialBlend_Injected(System.IntPtr,System.Single)", void,
+              audio_source_set_spatial_blend, (intptr_t self, float v)) {
+    if (auto* s = source_of(self)) s->spatial_blend = std::isnan(v) ? 0.0f : std::clamp(v, 0.0f, 1.0f);
+    note_unheard("spatialBlend");
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_spatialBlend_Injected(System.IntPtr)", float, audio_source_get_spatial_blend,
+              (intptr_t self)) {
+    auto* s = source_of(self);
+    return s ? s->spatial_blend : 0.0f;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_dopplerLevel_Injected(System.IntPtr,System.Single)", void,
+              audio_source_set_doppler_level, (intptr_t self, float v)) {
+    if (auto* s = source_of(self)) s->doppler_level = std::isnan(v) ? 1.0f : std::clamp(v, 0.0f, 5.0f);
+    note_unheard("dopplerLevel");
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_dopplerLevel_Injected(System.IntPtr)", float, audio_source_get_doppler_level,
+              (intptr_t self)) {
+    auto* s = source_of(self);
+    return s ? s->doppler_level : 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_playOnAwake_Injected(System.IntPtr,System.Boolean)", void,
+              audio_source_set_play_on_awake, (intptr_t self, bool v)) {
+    if (auto* s = source_of(self)) s->play_on_awake = v;
+    note_unheard("playOnAwake");
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_playOnAwake_Injected(System.IntPtr)", bool, audio_source_get_play_on_awake,
+              (intptr_t self)) {
+    auto* s = source_of(self);
+    return s ? s->play_on_awake : true;
 }
 
 // AudioSource.clip and .resource (an AudioClip, or null; AudioRandomContainer is not modelled).

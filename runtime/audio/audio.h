@@ -38,6 +38,11 @@ public:
     AudioClip* clip = nullptr;
     // Whether source.clip is `clip`'s data yet: set_source_clip leaves it to the source's first use.
     bool clip_resolved = true;
+    // Kept for their getters only. The mixer is 2D (no listener position, distance or Doppler), and Radical never
+    // starts an AudioSource on its own, so spatialBlend, dopplerLevel and playOnAwake change nothing you hear.
+    float spatial_blend = 0.0f;
+    float doppler_level = 1.0f;
+    bool play_on_awake = true;
 };
 
 // The mixer, starting the engine on first use. Null only if audio is disabled.
