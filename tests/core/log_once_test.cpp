@@ -11,12 +11,14 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/log.h"
 #include "core/object.h"
 #include "render/tilemap.h"
 #include "scripting/icalls.h"
+#include "scripting/managed.h"
 #include "test_seams.h"
 
 namespace {
@@ -114,6 +116,23 @@ int main() {
         expect(lines_with("Input.GetTouch(") == 1, "Input.GetTouch past the touch count every frame: one line");
         expect(lines_with("TileBase.GetTileData can't be called") == 1,
                "SetTile with no way to call GetTileData, every frame and on many cells: one line");
+    }
+
+    // 3. A managed exception recorded from many threads at once (a callback on a worker, a finalizer): one record, every
+    // occurrence counted, one log line.
+    {
+        const std::string text = "System.Exception: thrown on every worker";
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 8; t++)
+            workers.emplace_back([&] {
+                for (int i = 0; i < 200; i++) managed::record_exception("worker callback", text);
+            });
+        for (std::thread& w : workers) w.join();
+        int records = 0, count = 0;
+        for (const managed::ExceptionRecord& r : managed::exceptions())
+            if (r.text == text) records++, count = r.count;
+        expect(records == 1 && count == 1600, "8 threads x 200 of one exception: one record counting all 1600");
+        expect(lines_with("thrown on every worker") == 1, "and one log line");
     }
 
     flush_graveyard();

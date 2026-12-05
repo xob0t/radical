@@ -183,6 +183,9 @@ enum Il2CppTypeEnum : int {
     /* optional backend hook (dn2cpp): the attributes of one type a class declares, constructing  */ \
     /* only those; null when the lookup failed (runtime/scripting/managed, for RequireComponent)    */ \
     X(Il2CppArray*, radical_custom_attrs_of_type, (Il2CppClass* klass, Il2CppClass* attr_class), false) \
+    /* optional backend hook (dn2cpp): whether il2cpp_runtime_invoke can call the method (its row */ \
+    /* has an invoker); without the hook every method found is assumed callable                    */ \
+    X(bool, radical_method_invokable, (const MethodInfo* method), false)                             \
     /* optional backend hook: per-array payload pointer for runtimes with multiple array layouts */  \
     X(void*, il2cpp_array_data_ptr, (Il2CppArray* array), false)                                     \
     /* optional backend hook (dn2cpp): where the runtime's own diagnostic lines go (level 0 info, */ \

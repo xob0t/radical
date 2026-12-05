@@ -388,7 +388,9 @@ if(WIN32)
   # Unity behaviour contracts that games' parity work depends on (each one broke silently once): the tracks of a
   # playing director, uGUI's hierarchy messages, unsupported paths logging once, and the invokers dn2cpp emits for
   # the methods Unity's native side calls. `ctest -L contract` runs just these.
-  set(radical_contract_tests timeline_contract ugui_messages log_once)
+  # byval_dispatch: the engine's by-value dispatch never picks a by-ref overload.
+  set(radical_contract_tests timeline_contract ugui_messages log_once byval_dispatch)
+  add_executable(radical_byval_dispatch_test tests/scripting/byval_dispatch_test.cpp)
   add_executable(radical_timeline_contract_test tests/player/timeline_contract_test.cpp)
   add_executable(radical_ugui_messages_test tests/render/ugui_messages_test.cpp)
   add_executable(radical_log_once_test tests/core/log_once_test.cpp)

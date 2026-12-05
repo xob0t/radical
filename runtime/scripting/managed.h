@@ -55,6 +55,11 @@ Il2CppClass* find_class(const char* image, const char* ns, const char* name);
 // A loaded image by file name ("UnityEngine.CoreModule.dll"), or null.
 const Il2CppImage* find_image(const char* name);
 bool is_subclass(Il2CppClass* klass, Il2CppClass* base);  // klass == base counts
+// Whether any of the method's parameters is passed by reference (ref, out, in). The engine's by-value dispatch never
+// picks such an overload, as Unity doesn't (SendMessage-style messages, physics messages, animation-event receivers,
+// OnRenderImage, StartCoroutine(string), RADICAL_TEST_CALLS): its argument would be the value where the method
+// takes a pointer to a slot, and a write through it would corrupt the value.
+bool takes_byref(const MethodInfo* method);
 // Calls `visit` with a fresh instance of each attribute declared on `klass` itself (not its parents) that is
 // `attr_class` or derives from it. No other attribute is constructed, so no unrelated attribute's code runs. An
 // instance is kept alive only for its visit. Visits nothing unless it returns `ok`. Only dn2cpp's bridge has this

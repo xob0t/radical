@@ -204,6 +204,14 @@ intptr_t create_completed_async_op();
 void async_op_set_managed(intptr_t op_id, Il2CppObject* self);
 void async_op_destroy(intptr_t op_id);
 bool async_op_is_done(intptr_t op_id);
+// Start-up's managed engine init: whether the method of this UnityEngine class (ClassLibraryInitializer,
+// UnitySynchronizationContext) is skipped. Only ClassLibraryInitializer.Init, and only in a build that couldn't
+// compile it (il2cpp::radical_method_invokable says so); every other engine init runs, and fails as usual.
+bool skip_engine_init(const char* klass, const MethodInfo* method);
+// A coroutine's yielded AsyncOperation (or subclass) wrapper: done when the native operation its m_Ptr names is, read
+// directly (Unity 6's isDone is an icall, which no AOT build invokes by reflection); a wrapper without one asks its
+// managed get_isDone. True for null.
+bool async_op_wrapper_is_done(Il2CppObject* op_obj);
 float async_op_progress(intptr_t op_id);
 int32_t async_op_get_priority(intptr_t op_id);
 void async_op_set_priority(intptr_t op_id, int32_t value);

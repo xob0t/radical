@@ -1951,7 +1951,7 @@ const Receiver& receiver_of(Il2CppClass* klass, const std::string& name) {
         void* iter = nullptr;
         while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
             if (!il2cpp::il2cpp_method_is_instance(m) || il2cpp::il2cpp_method_get_param_count(m) > 1 ||
-                name != il2cpp::il2cpp_method_get_name(m))
+                name != il2cpp::il2cpp_method_get_name(m) || managed::takes_byref(m))
                 continue;
             const ParamKind pk = param_kind(m);
             if (pk == ParamKind::Unsupported) continue;

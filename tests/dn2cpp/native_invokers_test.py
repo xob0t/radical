@@ -2,19 +2,25 @@
 
 Radical calls these through il2cpp_runtime_invoke:
 - MonoBehaviour messages (Awake, Update, OnEnable, the uGUI hierarchy messages);
-- Tilemap's hooks, which runtime/bindings/tilemap.cpp calls as Unity's native side does (TileBase.GetTileDataNoRef,
-  GetTileAnimationDataNoRef or the by-ref GetTileAnimationDataRef, ITilemap.SetTilemapInstance).
+- the UnityEngine methods it looks up by name (tools/dn2cpp-radical/EngineCalledMethods.cs): Tilemap's hooks, which
+  runtime/bindings/tilemap.cpp calls as Unity's native side does (TileBase.GetTileDataNoRef, GetTileAnimationDataNoRef or
+  the by-ref GetTileAnimationDataRef, ITilemap.SetTilemapInstance), the scene events, AsyncOperation's completion;
+- what a port's --preserve-list names.
 It also reads TileData's and TileAnimationData's fields by name.
 
-A method-table row without an invoker makes il2cpp_runtime_invoke return null with no exception
-(runtime/dn2cpp/dn2cpp_radical.cpp). managed::invoke then reports success and the hook silently does nothing; a
-missing row makes the engine's lookup fail. A field row without an offset reads garbage. The test tells these apart.
+A method-table row without an invoker makes il2cpp_runtime_invoke raise an ExecutionEngineException
+(runtime/dn2cpp/dn2cpp_radical.cpp), and a missing row makes the engine's lookup fail. A field row without an offset
+reads garbage. The test tells these states apart: "ok", "absent" (no row) and "null invoker" (a row with no invoker; for
+a field, no offset).
 
 The fixture is a stub UnityEngine.CoreModule, a stub UnityEngine.TilemapModule and a game assembly. The Tilemap stub
 has the members and attributes of Unity 6000.3's Modules/Tilemap/Managed/TileBase.cs and ITilemap.cs: GetTileDataNoRef,
 GetTileAnimationDataNoRef and SetTilemapInstance are not [RequiredByNativeCode]; GetTileAnimationDataRef,
-ITilemap.CreateInstance and the class-level attributes are. A pipeline fix that only roots annotated members therefore
-still leaves the gaps Unity's real assemblies have.
+ITilemap.CreateInstance and the class-level attributes are. A pipeline that only roots annotated members therefore
+fails here as it would on Unity's real assemblies.
+
+It also pins what is *not* kept, so builds don't grow: a [RequiredByNativeCode] method of an engine class no game class
+extends (Camera.FireOnPreCull here) stays unrooted, and a member only a preserve list names is kept only with the list.
 
 The fixture is compiled with the .NET Framework's csc. It is transpiled with tools/dn2cpp-radical as
 tools/recovered/build.py does (--auto-ref --no-ildiet --root-assembly Game), with --trim-reflection off and on, each
@@ -25,9 +31,9 @@ RADICAL_DN2CPP_UNPINNED=1) before anything is built or reused. The transpiler CL
 fingerprint (the checkout's tree, the patch, the backend's sources and the dotnet executable) into
 <work>/dn2cpp-cli/<fingerprint>. Each run transpiles into a fresh child of --work and deletes only that child.
 
-Known gaps (EXPECTED) give XFAIL with the reason they fail for: "absent" (no row) or "null invoker" (a row with no
-invoker; for fields, no offset). A gap failing for another reason fails the test, and so does one that starts passing
-(XPASS), so the list stays true.
+Every member is expected "ok" unless STATES says otherwise. KNOWN_GAPS lists members that should be "ok" but aren't
+yet, with the state they fail in: XFAIL while they do, FAIL if they fail another way, XPASS (a failure) once they pass,
+so the list stays true.
 
 Exit 77 (ctest SKIP_RETURN_CODE) when there is no csc, no dn2cpp checkout at all, or no .NET 11 dotnet. A dn2cpp
 checkout that is given or found but isn't the pinned one fails.
@@ -69,9 +75,48 @@ namespace UnityEngine {
     public class ScriptableObject : Object {}
     public sealed class GameObject : Object {}
     public sealed class Sprite : Object {}
+    public interface ISerializationCallbackReceiver { void OnBeforeSerialize(); void OnAfterDeserialize(); }
+    // Engine classes no game class extends. Radical calls InvokeCompletionEvent by name (EngineCalledMethods);
+    // FireOnPreCull is only [RequiredByNativeCode]: Radical never calls it, so it must not be rooted.
+    public class AsyncOperation {
+        internal System.IntPtr m_Ptr;
+        bool m_Done;
+        public event System.Action<AsyncOperation> completed;
+        [Scripting.RequiredByNativeCode]
+        internal void InvokeCompletionEvent() { if (completed != null) completed(this); }
+        public bool isDone { get { return m_Done; } }
+    }
+    // Sealed, made by the engine for an event receiver (Radical runs its constructor by name).
+    public sealed class AnimationEvent {
+        internal float m_Time;
+        internal string m_FunctionName;
+        public AnimationEvent() { m_Time = 0f; m_FunctionName = ""; }
+    }
+    public sealed class Camera : Behaviour {
+        public static int Culls;
+        [Scripting.RequiredByNativeCode]
+        private static void FireOnPreCull(Camera cam) { Culls += 1; }
+    }
     public struct Vector3Int { public int m_X, m_Y, m_Z; }
     public struct Color { public float r, g, b, a; }
     public struct Matrix4x4 { public float m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32, m03, m13, m23, m33; }
+}
+namespace UnityEngine.Events {
+    // Unity's deserializer calls an engine class's ISerializationCallbackReceiver too (explicit, as UnityEventBase's).
+    public abstract class UnityEventBase : ISerializationCallbackReceiver {
+        int m_Dirty;
+        void ISerializationCallbackReceiver.OnBeforeSerialize() { m_Dirty = 0; }
+        void ISerializationCallbackReceiver.OnAfterDeserialize() { m_Dirty = 1; }
+    }
+    public class UnityEvent : UnityEventBase {}
+}
+namespace UnityEngine.SceneManagement {
+    public struct Scene { public int m_Handle; }
+    public class SceneManager {
+        public static event System.Action<Scene, int> sceneLoaded;
+        [Scripting.RequiredByNativeCode]
+        private static void Internal_SceneLoaded(Scene scene, int mode) { if (sceneLoaded != null) sceneLoaded(scene, mode); }
+    }
 }
 """
 
@@ -96,6 +141,7 @@ namespace UnityEngine.Tilemaps {
         internal ITilemap() {}
         public ITilemap(Tilemap tilemap) { m_Tilemap = tilemap; }
         internal void SetTilemapInstance(Tilemap tilemap) { m_Tilemap = tilemap; }
+        public virtual Sprite GetSprite(Vector3Int position) { return null; }
         [RequiredByNativeCode]
         private static ITilemap CreateInstance() { s_Instance = new ITilemap(); return s_Instance; }
     }
@@ -127,6 +173,18 @@ namespace UnityEngine.Tilemaps {
 }
 """
 
+# A ref return (C# 7, beyond the .NET Framework's csc): no invoker, since it would hand back a raw address where IL2CPP
+# boxes the value. Assembled with the Framework's ilasm and rooted as its own assembly.
+REFS_IL = r"""
+.assembly extern mscorlib {}
+.assembly Refs {}
+.module Refs.dll
+.class public abstract sealed auto ansi beforefieldinit Game.Refs extends [mscorlib]System.Object {
+  .method public hidebysig static int32& Pick(int32& v) cil managed { .maxstack 1 ldarg.0 ret }
+  .method public hidebysig static int32 Plain(int32& v) cil managed { .maxstack 1 ldarg.0 ldind.i4 ret }
+}
+"""
+
 GAME_CS = r"""
 using UnityEngine;
 using UnityEngine.Tilemaps;
@@ -140,7 +198,11 @@ namespace Game {
             return frames != null;
         }
     }
+    public static class Versions {
+        public static string Text() { return new System.Version(1, 2).ToString(); }
+    }
     public class Mover : MonoBehaviour {
+        public UnityEngine.Events.UnityEvent onHit;  // a serialized engine UnityEvent
         public static int Hits;
         void Awake() { Hits += 1; }
         void OnEnable() { Hits += 2; }
@@ -155,7 +217,7 @@ namespace Game {
 }
 """
 
-# Methods the engine invokes by reflection: (class type-info name, method).
+# Methods the engine invokes by reflection, or a port preserves: (class type-info name, method).
 HOOKS = [
     ("ti_Game_Mover", "Awake"),
     ("ti_Game_Mover", "OnEnable"),
@@ -169,18 +231,29 @@ HOOKS = [
     ("ti_UnityEngine_Tilemaps_TileBase", "GetTileDataNoRef"),
     ("ti_UnityEngine_Tilemaps_TileBase", "GetTileAnimationDataNoRef"),
     ("ti_UnityEngine_Tilemaps_TileBase", "GetTileAnimationDataRef"),
+    ("ti_UnityEngine_Tilemaps_TileBase", "StartUp"),
     ("ti_UnityEngine_Tilemaps_ITilemap", "SetTilemapInstance"),
+    ("ti_UnityEngine_Tilemaps_ITilemap", "GetSprite"),
+    ("ti_UnityEngine_SceneManagement_SceneManager", "Internal_SceneLoaded"),
+    ("ti_UnityEngine_AsyncOperation", "InvokeCompletionEvent"),
+    ("ti_UnityEngine_Camera", "FireOnPreCull"),
+    ("ti_UnityEngine_Events_UnityEventBase", "UnityEngine.ISerializationCallbackReceiver.OnBeforeSerialize"),
+    ("ti_UnityEngine_Events_UnityEventBase", "UnityEngine.ISerializationCallbackReceiver.OnAfterDeserialize"),
+    ("ti_UnityEngine_AsyncOperation", "get_isDone"),
+    ("ti_UnityEngine_AnimationEvent", ".ctor"),
+    ("ti_Game_Refs", "Pick"),
+    ("ti_Game_Refs", "Plain"),
+    ("ti_System_Version", "get_Major"),
 ]
 # Fields runtime/bindings/tilemap.cpp reads by name (il2cpp_field_get_value needs a real offset).
 FIELDS = [("ti_UnityEngine_Tilemaps_TileData", f) for f in ("m_Sprite", "m_Color", "m_Transform", "m_Flags")] + [
     ("ti_UnityEngine_Tilemaps_TileAnimationData", f)
     for f in ("m_AnimatedSprites", "m_AnimationSpeed", "m_AnimationStartTime", "m_Flags")]
 
-# What a port lists to keep the hooks (build.py --preserve-list), and the fields' structs.
-PRESERVE = """UnityEngine.Tilemaps.TileBase::GetTileDataNoRef
-UnityEngine.Tilemaps.TileBase::GetTileAnimationDataNoRef
-UnityEngine.Tilemaps.TileBase::GetTileAnimationDataRef
-UnityEngine.Tilemaps.ITilemap::SetTilemapInstance
+# A port's --preserve-list: members only it keeps (Radical never calls ITilemap.GetSprite or Version.Major by name),
+# one of them in the BCL.
+PRESERVE = """UnityEngine.Tilemaps.ITilemap::GetSprite
+System.Version::get_Major
 """
 
 # The transpiles: (name, --trim-reflection, --preserve-list).
@@ -188,26 +261,29 @@ NO_TRIM, TRIM, NO_TRIM_PL, TRIM_PL = "no trim", "--trim-reflection", "no trim, p
 MODES = [(NO_TRIM, False, False), (TRIM, True, False), (NO_TRIM_PL, False, True), (TRIM_PL, True, True)]
 
 OK, ABSENT, NULL = "ok", "absent", "null invoker"
-TB, ITM = "ti_UnityEngine_Tilemaps_TileBase", "ti_UnityEngine_Tilemaps_ITilemap"
+ITM, CAM = "ti_UnityEngine_Tilemaps_ITilemap", "ti_UnityEngine_Camera"
 
-# Gaps on main, by (mode, class, member) -> why it fails:
-# - dn2cpp-radical doesn't keep the Tilemap hooks: no IL calls them, and [RequiredByNativeCode] (on
-#   GetTileAnimationDataRef) doesn't root anything either. Without trim the rows are listed with no invoker
-#   ("null invoker"); a preserve list fixes that for the by-value hooks.
-# - The by-ref GetTileAnimationDataRef has no invoker even when preserved: the backend's typed invokers refuse by-ref
-#   parameters (CanEmitTypedInvoker in tools/dn2cpp-radical/RadicalBackend.cs).
-# - --trim-reflection keeps only icalls in UnityEngine.*Module classes: the rows go ("absent"), and a preserve list
-#   doesn't bring them back.
-# The engine then draws the tilemap empty (runtime/bindings/tilemap.cpp logs it once). Remove an entry when the
-# pipeline keeps the member.
-TILEMAP_HOOKS = [(TB, "GetTileDataNoRef"), (TB, "GetTileAnimationDataNoRef"), (TB, "GetTileAnimationDataRef"),
-                 (ITM, "SetTilemapInstance")]
-EXPECTED = {}
-for _ti, _m in TILEMAP_HOOKS:
-    EXPECTED[(NO_TRIM, _ti, _m)] = NULL
-    EXPECTED[(TRIM, _ti, _m)] = ABSENT
-    EXPECTED[(TRIM_PL, _ti, _m)] = ABSENT
-EXPECTED[(NO_TRIM_PL, TB, "GetTileAnimationDataRef")] = NULL
+# Where the right answer isn't "ok", by (mode, class, member):
+# - nothing keeps a method no IL calls and nobody names: untrimmed, its row is listed without a body ("null invoker",
+#   and il2cpp_runtime_invoke raises for it); trimmed, an engine class's row goes ("absent");
+# - Camera.FireOnPreCull is [RequiredByNativeCode] on an engine class no game class extends, and Radical never calls
+#   it: rooting it (and every such method in every module) would only grow the build;
+# - ITilemap.GetSprite and System.Version.get_Major are kept only by the port's preserve list, in both trims (a BCL
+#   class appears in the tables only for what a rule names);
+# - a ref return gets no invoker anywhere: a row without one untrimmed, none trimmed (a game method without an
+#   invokable body isn't listed then).
+VER, REFS = "ti_System_Version", "ti_Game_Refs"
+STATES = {
+    (NO_TRIM, CAM, "FireOnPreCull"): NULL, (NO_TRIM_PL, CAM, "FireOnPreCull"): NULL,
+    (TRIM, CAM, "FireOnPreCull"): ABSENT, (TRIM_PL, CAM, "FireOnPreCull"): ABSENT,
+    (NO_TRIM, ITM, "GetSprite"): NULL, (TRIM, ITM, "GetSprite"): ABSENT,
+    (NO_TRIM, VER, "get_Major"): ABSENT, (TRIM, VER, "get_Major"): ABSENT,
+    (NO_TRIM, REFS, "Pick"): NULL, (NO_TRIM_PL, REFS, "Pick"): NULL,
+    (TRIM, REFS, "Pick"): ABSENT, (TRIM_PL, REFS, "Pick"): ABSENT,
+}
+
+# Members that should be "ok" but aren't yet: (mode, class, member) -> the state they fail in, with the reason.
+KNOWN_GAPS = {}
 
 
 class Fail(Exception):
@@ -216,6 +292,15 @@ class Fail(Exception):
 
 def clean_env():
     return {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
+
+
+def framework_ilasm():
+    """The .NET Framework 4 ilasm.exe under the Windows directory, or None."""
+    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+    if not windir:
+        return None
+    exe = Path(windir) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "ilasm.exe"
+    return exe if exe.is_file() else None
 
 
 def framework_csc():
@@ -308,31 +393,34 @@ def has_definition(text, name_re):
 
 def check(mode, ti, member, state, kind):
     """One PASS/XFAIL/XPASS/FAIL line; returns the failures it adds."""
-    want = EXPECTED.get((mode, ti, member))
+    key = (mode, ti, member)
     what = f"[{mode}] {ti[3:]}.{member}"
-    if want is None:
-        ok = state == OK
-        print(f"{'PASS' if ok else 'FAIL'}: {what} has {kind}{'' if ok else f' ({state})'}")
-        return 0 if ok else 1
-    if state == want:
-        print(f"XFAIL: {what} has {kind} (known gap: {state})")
-        return 0
-    if state == OK:
-        print(f"XPASS: {what} has {kind}: the gap is closed, remove it from EXPECTED")
-    else:
-        print(f"FAIL: {what}: expected the known gap '{want}', got '{state}'")
-    return 1
+    gap = KNOWN_GAPS.get(key)
+    if gap is not None:
+        if state == gap:
+            print(f"XFAIL: {what} has {kind} (known gap: {state})")
+            return 0
+        if state == OK:
+            print(f"XPASS: {what} has {kind}: the gap is closed, remove it from KNOWN_GAPS")
+        else:
+            print(f"FAIL: {what}: expected the known gap '{gap}', got '{state}'")
+        return 1
+    want = STATES.get(key, OK)
+    ok = state == want
+    expectation = f"has {kind}" if want == OK else f"is '{want}'"
+    print(f"{'PASS' if ok else 'FAIL'}: {what} {expectation}{'' if ok else f' (got {state})'}")
+    return 0 if ok else 1
 
 
 def transpile_and_check(p, cli, fw_dir, run_dir, dlls):
-    core, tilemap, game = dlls
+    core, tilemap, game, refs = dlls
     failures = 0
     (run_dir / "preserve.txt").write_text(PRESERVE, encoding="utf-8")
     for mode, trim, preserve in MODES:
         out = run_dir / ("cpp-" + re.sub(r"[^a-z]+", "-", mode).strip("-"))
         out.mkdir()
         cmd = [p.dotnet, "--fx-version", fw_dir.name, cli, game, "-o", out, "--auto-ref", "--no-ildiet",
-               "-r", core, "-r", tilemap, "--root-assembly", "Game"]
+               "-r", core, "-r", tilemap, "-r", refs, "--root-assembly", "Game", "--root-assembly", "Refs"]
         if trim:
             cmd.append("--trim-reflection")
         if preserve:
@@ -344,6 +432,12 @@ def transpile_and_check(p, cli, fw_dir, run_dir, dlls):
             failures += check(mode, ti, method, method_state(gen, ti, method), "an invoker")
         for ti, field in FIELDS:
             failures += check(mode, ti, field, field_state(gen, ti, field), "an offset")
+        # il2cpp_runtime_invoke raises a System.ExecutionEngineException for a method without an invoker: its type
+        # info reaches the bridge in the module registration.
+        reg = re.search(r"_rad_module_reg = \{[^;]*\};", gen)
+        ok = bool(reg) and reg.group(0).rstrip(" };").endswith("&ti_System_ExecutionEngineException")
+        print(f"{'PASS' if ok else 'FAIL'}: [{mode}] the module registration names System.ExecutionEngineException")
+        failures += 0 if ok else 1
         # The game tile's overrides are what the hooks dispatch to (the engine never invokes them by name): their
         # bodies are defined, for the vtable.
         for method in ("GetTileData", "GetTileAnimationData"):
@@ -362,8 +456,9 @@ def main():
     started = time.monotonic()
 
     csc = framework_csc()
-    if not csc:
-        print("SKIP: no .NET Framework csc.exe under %WINDIR%")
+    ilasm = framework_ilasm()
+    if not csc or not ilasm:
+        print("SKIP: no .NET Framework csc.exe or ilasm.exe under %WINDIR%")
         return SKIP
     a = type("A", (), {"arch": "x64", "config": "Release", "backend": "dn2cpp", "dn2cpp": None, "dotnet": None})()
     p = build.Paths(a, None)
@@ -397,6 +492,10 @@ def main():
             run([csc, "-nologo", "-target:library", f"-out:{out}", *[f"-r:{run_dir / r}.dll" for r in refs],
                  run_dir / f"{name}.cs"], f"csc {name}.cs", CSC_TIMEOUT)
             dlls.append(out)
+        (run_dir / "Refs.il").write_text(REFS_IL, encoding="utf-8")
+        run([ilasm, "/nologo", "/quiet", "/dll", f"/output={run_dir / 'Refs.dll'}", run_dir / "Refs.il"], "ilasm Refs.il",
+            CSC_TIMEOUT)
+        dlls.append(run_dir / "Refs.dll")
         fw_dir = build.dotnet_framework_dir(p.dotnet, target_major=build._dn2cpp_target_major(p.dn2cpp_project))
         failures = transpile_and_check(p, cli, fw_dir, run_dir, dlls)
     except Fail as e:

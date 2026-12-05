@@ -372,6 +372,13 @@ namespace RadicalBridgeTest
         ~Finalizable() { System.Threading.Interlocked.Increment(ref GameBehaviour.FinalizedCount); }
     }
 
+    // A value type with an instance method that writes its receiver and a by-ref argument.
+    public struct Counter
+    {
+        public int Total;
+        public void Add(ref int delta) { Total += delta; delta++; }
+    }
+
     public class GameBehaviour : UnityEngine.MonoBehaviour
     {
         public static int FinalizedCount;
@@ -565,6 +572,25 @@ namespace RadicalBridgeTest
         public int NestedIcall(int v)
         {
             return UnityEngine.ParticleSystem.MainModule.NestedScale(v, UnityEngine.ParticleSystem.Mode.On);
+        }
+
+        // By-ref parameters through il2cpp_runtime_invoke: the host passes pointers to its own storage, and the writes
+        // come back through them (a value type, a reference, a bool).
+        public static void RefWrite(ref int count, ref string label, ref bool flag)
+        {
+            count += 5;
+            label = label + "-written";
+            flag = true;
+        }
+
+        // A value type's instance method through il2cpp_runtime_invoke (Counter below).
+        public static int CounterProbe() { var c = new Counter(); int d = 1; c.Add(ref d); return c.Total; }
+
+        // A parameter the typed invokers can't take (CultureInfo maps to a const intrinsic payload): its method-table
+        // row has no invoker, so il2cpp_runtime_invoke must raise, not return null.
+        public static int NoInvoker(CultureInfo culture)
+        {
+            return culture == null ? 1 : 2;
         }
 
         public int FixedUpdateTick(int step)
