@@ -18,6 +18,7 @@
 #include "assets/asset_objects.h"
 #include "animation/data.h"
 #include "core/object.h"
+#include "core/property_name.h"
 #include "core/profile.h"
 
 namespace {
@@ -94,6 +95,16 @@ bool wait_until(std::function<bool()> pred, int timeout_ms) {
 
 int main() {
     using namespace radical;
+
+    // 0. PropertyName ids: a player build serializes a PropertyName as its decimal id, which reads back as itself;
+    //    any other name hashes, the same way every time.
+    expect(property_name_id("-1188503878") == -1188503878, "PropertyName: a negative decimal string is its id");
+    expect(property_name_id("756468500") == 756468500, "PropertyName: a decimal string is its id");
+    expect(property_name_id("") == 0, "PropertyName: the empty name is 0");
+    expect(property_name_id("MainCamera") == property_name_id(std::string("Main") + "Camera") &&
+               property_name_id("MainCamera") != property_name_id("MainCamera2") && property_name_id("MainCamera") != 0,
+           "PropertyName: other names hash, stably and distinctly");
+    expect(property_name_id("99999999999") != 0, "PropertyName: a number past int32 hashes instead");
 
     // 1. ObjectSnapshot must be non-movable (C++17 guaranteed elision covers returns).
     expect(!std::is_move_constructible_v<ObjectSnapshot> && !std::is_move_assignable_v<ObjectSnapshot>,

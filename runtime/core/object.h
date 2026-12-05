@@ -279,6 +279,12 @@ public:
         int32_t value_id = 0;
     };
     std::vector<SceneBinding> scene_bindings;
+    // The exposed-reference table (ExposedReference.Resolve, GetReferenceValue): PropertyName id -> instance id.
+    struct ExposedReference {
+        int32_t name_id = 0;
+        int32_t value_id = 0;
+    };
+    std::vector<ExposedReference> exposed_references;
 
     struct ActivationTrackState {
         int32_t target_id = 0;

@@ -20,6 +20,7 @@
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "core/property_name.h"
 
 using namespace radical;
 using managed::BlittableArrayWrapper;
@@ -985,6 +986,50 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::ClearGenericBinding_Injec
     const int32_t key_id = k->instance_id;
     bs.erase(std::remove_if(bs.begin(), bs.end(), [&](const auto& b) { return b.key_id == key_id; }), bs.end());
     pd->tracks_parsed = false;
+}
+
+// The exposed-reference table: ExposedReference<T>.Resolve(director) asks it for the object a name stands for.
+// Values are instance ids, so a destroyed object resolves to null.
+RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetReferenceValue_Injected(System.IntPtr,UnityEngine.PropertyName&,System.Boolean&)",
+              intptr_t, director_get_reference_value, (intptr_t self, const int32_t* name, bool* valid)) {
+    if (valid) *valid = false;
+    auto* pd = object_cast<PlayableDirector>(self);
+    if (!pd || !name) return 0;
+    for (const auto& e : pd->exposed_references) {
+        if (e.name_id != *name) continue;
+        if (valid) *valid = true;
+        return managed::return_object(e.value_id ? find_object(e.value_id) : nullptr);
+    }
+    return 0;
+}
+
+RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::SetReferenceValue_Injected(System.IntPtr,UnityEngine.PropertyName&,System.IntPtr)",
+              void, director_set_reference_value, (intptr_t self, const int32_t* name, intptr_t value)) {
+    auto* pd = object_cast<PlayableDirector>(self);
+    if (!pd || !name) return;
+    Object* v = object_from_ptr(value);
+    const int32_t value_id = v ? v->instance_id : 0;
+    for (auto& e : pd->exposed_references) {
+        if (e.name_id == *name) {
+            e.value_id = value_id;
+            return;
+        }
+    }
+    pd->exposed_references.push_back({*name, value_id});
+}
+
+RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::ClearReferenceValue_Injected(System.IntPtr,UnityEngine.PropertyName&)",
+              void, director_clear_reference_value, (intptr_t self, const int32_t* name)) {
+    auto* pd = object_cast<PlayableDirector>(self);
+    if (!pd || !name) return;
+    auto& refs = pd->exposed_references;
+    refs.erase(std::remove_if(refs.begin(), refs.end(), [&](const auto& e) { return e.name_id == *name; }), refs.end());
+}
+
+// new PropertyName(string): the same ids the serialized names get (core/property_name.h).
+RADICAL_ICALL("UnityEngine.PropertyNameUtils::PropertyNameFromString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.PropertyName&)",
+              void, property_name_from_string, (const managed::ManagedSpanWrapper* name, int32_t* ret)) {
+    if (ret) *ret = property_name_id(managed::to_utf8(name));
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::RebuildGraph_Injected(System.IntPtr)", void,
