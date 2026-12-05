@@ -233,6 +233,7 @@ public:
     Color background{0, 0, 0, 0};
     Rect rect{0, 0, 1, 1};
     Object* target_texture = nullptr;
+    float aspect = 0;  // Camera.aspect a script set; 0 = implicit (the pixel rect's), as after ResetAspect
 };
 
 class MonoBehaviour final : public Behaviour {

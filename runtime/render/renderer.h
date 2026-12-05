@@ -53,10 +53,16 @@ RenderCounters& render_counters();
 void camera_target_size(const Camera* c, int& w, int& h);
 Rect camera_pixel_rect(const Camera* c);
 Matrix4 camera_world_to_camera(const Camera* c);
+// Camera.aspect: the one a script set, else the pixel rect's.
+float camera_aspect(const Camera* c);
 Matrix4 camera_projection(const Camera* c);  // GL-style
 Matrix4 camera_world_to_local_scaled(const Camera* c);
 // A screen point (pixels, origin bottom-left; z the distance from the camera) to world space.
 Vector3 camera_screen_to_world(const Camera* c, const Vector3& p);
+// The inverses: viewport (0..1 over the pixel rect) and screen pixels; z is the distance in front of the camera along
+// its forward axis, in world units (negative behind it), as Unity returns it.
+Vector3 camera_world_to_viewport(const Camera* c, const Vector3& p);
+Vector3 camera_viewport_to_screen(const Camera* c, const Vector3& v);
 // Camera.ScreenPointToRay: from the near plane through the screen point, direction normalized.
 // Without a camera, from (x, y, 0) along +z.
 void camera_screen_point_to_ray(const Camera* c, float x, float y, Vector3& origin, Vector3& direction);
