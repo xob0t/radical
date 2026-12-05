@@ -602,6 +602,76 @@ int main() {
         destroy(cap);
     }
 
+    // Animated shape changes (collider_changed(c, false), as an Animator's Collider2D write does): a trigger made solid
+    // wakes the sleeping body it overlaps; a hitbox shrunk to nothing still ends its contacts with an Exit (also with
+    // callbacksOnDisable off); a query and an auto-mass read in the same frame see the new shape.
+    {
+        begin();
+        GameObject* floor = make_go("floor", {0, -0.5f, 0});
+        add_box(floor, {6, 1});
+        GameObject* crate = make_go("crate", {0, 0.5f, 0});
+        Collider2D* cc = add_box(crate, {1, 1});
+        Rigidbody2D* crb = add_body(crate);
+        GameObject* blade = make_go("blade", {0, 0.5f, 0});
+        Collider2D* bc = add_box(blade, {0.5f, 0.5f}, true);
+        steps(60);
+        crb->body->SetAwake(false);
+        g_seen.clear();
+        bc->is_trigger = false;
+        collider_changed(bc, false);
+        steps(1);
+        expect(crb->body->IsAwake(), "a trigger animated solid wakes the sleeping body it overlaps");
+        expect(count(EventKind::CollisionEnter, bc->instance_id, cc->instance_id) == 1,
+               "and its CollisionEnter comes at once");
+        destroy(blade);
+        destroy(crate);
+        destroy(floor);
+
+        begin();
+        settings().callbacks_on_disable = false;
+        GameObject* zone = make_go("zone", {0, 0, 0});
+        Collider2D* hit = add_box(zone, {2, 2}, true);
+        GameObject* target = make_go("target", {0, 0, 0});
+        Collider2D* tc = add_box(target, {0.5f, 0.5f});
+        add_body(target, 1);
+        steps(2);
+        expect(count(EventKind::TriggerEnter, hit->instance_id, tc->instance_id) == 1, "the hitbox's TriggerEnter");
+        g_seen.clear();
+        hit->size = {0, 0};
+        collider_changed(hit, false);
+        steps(1);
+        expect(count(EventKind::TriggerExit, hit->instance_id, tc->instance_id) == 1,
+               "a hitbox shrunk to nothing (enabled, no fixtures) ends with a TriggerExit, callbacksOnDisable off");
+        settings().callbacks_on_disable = true;
+        destroy(target);
+        destroy(zone);
+
+        begin();
+        settings().auto_sync_transforms = false;
+        GameObject* wall = make_go("wall", {5, 0, 0});
+        Collider2D* wc = add_box(wall, {1, 4});
+        GameObject* heavy = make_go("heavy", {0, 10, 0});
+        Collider2D* hc = add_box(heavy, {1, 1});
+        Rigidbody2D* hrb = add_body(heavy);
+        hrb->use_auto_mass = true;
+        body_changed(hrb);
+        steps(1);
+        ContactFilter all;
+        wc->size = {3, 4};
+        collider_changed(wc, false);
+        std::vector<Hit> hits = raycast({0, 0}, {1, 0}, 100, all);
+        expect(hits.size() == 1 && std::fabs(hits[0].point.x - 3.5f) < 0.02f,
+               "a raycast in the same frame sees the grown wall (autoSyncTransforms off)");
+        const float m1 = hrb->body->GetMass();
+        hc->size = {2, 2};
+        collider_changed(hc, false);
+        apply_pending_shapes();  // what the mass getters do first
+        expect(std::fabs(hrb->body->GetMass() - 4 * m1) < 0.01f, "an auto-mass read in the same frame sees the new size");
+        settings().auto_sync_transforms = true;
+        destroy(heavy);
+        destroy(wall);
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;

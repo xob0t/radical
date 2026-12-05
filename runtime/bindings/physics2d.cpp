@@ -1029,6 +1029,7 @@ RB_FIELD(int32_t, "UnityEngine.CollisionDetectionMode2D", collisionDetectionMode
 RADICAL_ICALL("UnityEngine.Rigidbody2D::get_mass_Injected(System.IntPtr)", float, rigidbody2d_get_mass, (intptr_t self)) {
     Rigidbody2D* rb = body(self);
     if (!rb) return 0;
+    apply_pending_shapes();  // an animated collider's new shape counts in this frame's mass
     if (rb->body && rb->use_auto_mass) return rb->body->GetMass();
     return rb->mass;
 }
@@ -1070,6 +1071,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::get_centerOfMass_Injected(System.IntPtr,
     if (!ret) return;
     Rigidbody2D* rb = body(self);
     *ret = {0, 0};
+    apply_pending_shapes();
     if (rb && rb->body) *ret = {rb->body->GetLocalCenter().x, rb->body->GetLocalCenter().y};
     else if (rb && rb->center_of_mass_set) *ret = rb->center_of_mass;
 }
@@ -1087,12 +1089,14 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::get_worldCenterOfMass_Injected(System.In
     Rigidbody2D* rb = body(self);
     const Pose p = body_pose(rb);
     *ret = {p.x, p.y};
+    apply_pending_shapes();
     if (rb && rb->body) *ret = {rb->body->GetWorldCenter().x, rb->body->GetWorldCenter().y};
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::get_inertia_Injected(System.IntPtr)", float, rigidbody2d_get_inertia,
               (intptr_t self)) {
     Rigidbody2D* rb = body(self);
     if (!rb) return 0;
+    apply_pending_shapes();
     if (rb->body) return rb->body->GetInertia() - rb->body->GetMass() * b2Dot(rb->body->GetLocalCenter(), rb->body->GetLocalCenter());
     return rb->inertia_override > 0 ? rb->inertia_override : 0;
 }

@@ -27,6 +27,7 @@
 #include "animation/data.h"
 #include "animation/timeline.h"
 #include "core/object.h"
+#include "physics2d/physics2d.h"
 #include "render/sprite.h"
 
 using namespace radical;
@@ -957,6 +958,42 @@ int main() {
     delete body2;
     delete root2;
     delete ma;
+    // Collider2D properties: an attack hitbox sized, moved and made a trigger by a clip (physics2d/animated.cpp). A
+    // changed value bumps the collider's shape_version (the next physics sync rebuilds its fixtures); the same value
+    // written again doesn't.
+    {
+        auto d = std::make_shared<anim::ClipData>();
+        const char* attrs[] = {"m_Size.x", "m_Offset.y", "m_IsTrigger"};
+        for (uint32_t i = 0; i < 3; i++) {
+            anim::Binding b;
+            b.path = h("hitbox");
+            b.attribute = h(attrs[i]);
+            b.type_id = 61;  // BoxCollider2D
+            b.first_curve = i;
+            d->bindings.push_back(b);
+        }
+        d->constants = {2.5f, 0.75f, 1.0f};
+        AnimationClip* swing = make_clip("Swing", 1.0f, true, d);
+        anim::StateMachine sm;
+        sm.states = {state("Swing", 0)};
+        auto* c = make_ctrl({swing}, {}, {sm}, {anim::Layer{}});
+        GameObject* r = make_go("attacker", nullptr);
+        GameObject* hb = make_go("hitbox", r->transform());
+        auto* box = new physics2d::Collider2D(ClassID::BoxCollider2D);
+        hb->add_component(box);
+        auto* x = new Animator();
+        r->add_component(x);
+        x->controller = c;
+        const uint32_t v0 = box->shape_version;
+        step(1, 0.1f);
+        expect(near(box->size.x, 2.5f) && near(box->size.y, 1.0f) && near(box->offset.y, 0.75f) && box->is_trigger,
+               "a clip drives a BoxCollider2D's size, offset and isTrigger");
+        expect(box->shape_version != v0, "the change marks the collider's shape for a rebuild");
+        const uint32_t v1 = box->shape_version;
+        step(2, 0.1f);
+        expect(box->shape_version == v1, "the same values again don't rebuild it");
+    }
+
     delete mover;
     delete move_ctrl;
     delete move;
