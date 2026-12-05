@@ -931,7 +931,9 @@ def check_chain(p, a, stage):
                     if rec.get("gate") != file_or_none(p.gate):
                         raise Refused(f"repair: built with another gate list than {p.gate}; run from repair on")
                     if want and (p.try_tool("unity") is not None or p.pack.is_mono):
-                        cur_refs = {asm.name: {r.name: sha256(r) for r in resolve_replacement_references(p, asm)}
+                        built = repair_outputs(p, want)
+                        cur_refs = {asm.name: replacement_reference_record(
+                                        resolve_replacement_references(p, asm, want, built))
                                     for asm in p.pack.assemblies if asm.name in want}
                         if rec.get("replacement_references") != cur_refs:
                             raise Refused("repair: built with other replacement references; run from repair on")
@@ -1217,7 +1219,7 @@ def stage_repair(p, a, reset_gate=True):
             p.need("unity")
         for asm in p.pack.assemblies:
             if asm.name in swap:
-                replacement_references(p, asm)
+                replacement_references(p, asm, swap)  # validates; reads nothing an earlier run left in il
     after = check_chain(p, a, "repair")
     # A top-level repair run starts the compile gate afresh: a rule may have made a gated method compile.
     if reset_gate and p.gate.is_file():
@@ -1233,6 +1235,7 @@ def stage_repair(p, a, reset_gate=True):
     # Build replacements first so passes on other assemblies can reference pack-added assemblies in p.il.
     ordered_assemblies = [a_item for a_item in p.pack.assemblies if a_item.name in swap] + \
                          [a_item for a_item in p.pack.assemblies if a_item.name not in swap]
+    produced = {}
     for asm in ordered_assemblies:
         name = asm.name
         before = p.root / f"gaps-{name}-rewind.txt"
@@ -1244,8 +1247,9 @@ def stage_repair(p, a, reset_gate=True):
                 run([exe, "gaps", src_dll, before], out=p.root / f"gaps-{name}-rewind.log")
             elif not asm.replacement.new_assembly:
                 sys.exit(f"{name}: missing recovered assembly {src_dll}")
-            build_replacement(p, asm, il / f"{name}.dll")
+            build_replacement(p, asm, il / f"{name}.dll", swap, produced)
             check_written(p, exe, asm, il / f"{name}.dll", p.root / f"check-{name}.log")
+            produced[name] = il / f"{name}.dll"
             if has_shipped:
                 b = count(before)
                 line = f"{name}: Rewind {len(b)} gap methods, {sum(int(x[1]) for x in b)} markers; replaced (the pack's replacement)"
@@ -1270,7 +1274,7 @@ def stage_repair(p, a, reset_gate=True):
     for asm in p.pack.assemblies:
         if asm.name not in swap:
             continue
-        refs[asm.name] = {r.name: sha256(r) for r in replacement_references(p, asm)}
+        refs[asm.name] = replacement_reference_record(replacement_references(p, asm, swap, produced))
         # The references these assemblies make into the replaced one were made against the shipped one: each must
         # bind to the replacement (name and full signature), or the link would fail or bind wrong.
         for user in asm.replacement.bound_by:
@@ -1281,10 +1285,17 @@ def stage_repair(p, a, reset_gate=True):
                  extra={"gate": file_or_none(p.gate), "replacement_references": refs})
 
 
-def resolve_replacement_references(p, asm):
-    """The replacement's references, each looked up by file name where UnityLinker looks: the class libraries, their
-    facades and the player's engine modules (or the recovered Mono Managed assemblies when a Mono pack has no --unity).
-    Each must resolve to a regular file in that folder. Raises Refused."""
+def resolve_replacement_references(p, asm, selected, produced=None):
+    """The replacement's references, in order, each looked up by file name where UnityLinker looks: the class
+    libraries, their facades and the player's engine modules (or the recovered Mono Managed assemblies when a Mono
+    pack has no --unity). Each must resolve to a regular file in that folder. Raises Refused.
+
+    A reference to a pack assembly that this build replaces (`selected`, as replaced() chose it) and that comes
+    earlier in the pack's order is to that replacement as built, so one replacement can use the types another adds.
+    `produced` maps the names of the replacements this repair run built to their outputs; with produced None
+    (validating before anything is built) those references resolve to None and nothing is read for them, not a
+    stale earlier output and not the shipped copy, which a pack-added assembly doesn't have. A pack assembly not in
+    `selected` (--recovered) is referenced as shipped."""
     if p.unity is not None:
         dirs = [p.bcl, p.bcl / "Facades", p.engine_managed]
         if p.pack and p.pack.is_mono and (p.rewind_out / "assemblies").is_dir():
@@ -1293,10 +1304,30 @@ def resolve_replacement_references(p, asm):
         dirs = [p.rewind_out / "assemblies"]
     else:
         raise Refused(f"{asm.name}'s replacement needs --unity")
+    chosen = {n.lower() for n in selected}
+    earlier = {}
+    if p.pack:
+        for x in p.pack.assemblies:
+            if x.name == asm.name:
+                break
+            if x.name.lower() in chosen:
+                earlier[f"{x.name}.dll".lower()] = x.name
     out = []
     for r in asm.replacement.references:
         if not packs.REFERENCE.fullmatch(r) or not packs.safe_file_name(r):
             raise Refused(f"{asm.name}'s replacement references {r!r}, which is not a .dll file name")
+        if r.lower() == f"{asm.name}.dll".lower():
+            raise Refused(f"{asm.name}'s replacement references itself ({r})")
+        name = earlier.get(r.lower())
+        if name is not None:
+            if produced is None:
+                out.append(None)
+                continue
+            built = produced.get(name)
+            if built is None or not Path(built).is_file():
+                raise Refused(f"{asm.name}'s replacement references {name}, which this repair run hasn't built")
+            out.append(Path(built).resolve())
+            continue
         hit = None
         for d in dirs:
             f = d / r
@@ -1312,21 +1343,32 @@ def resolve_replacement_references(p, asm):
     return out
 
 
-def replacement_references(p, asm):
+def replacement_references(p, asm, selected, produced=None):
     if not (p.pack and p.pack.is_mono):
         p.need("unity")
     try:
-        return resolve_replacement_references(p, asm)
+        return resolve_replacement_references(p, asm, selected, produced)
     except Refused as e:
         sys.exit(str(e))
 
 
-def build_replacement(p, asm, out):
+def replacement_reference_record(refs):
+    """Provenance of a replacement's references: file name -> sha256 (each resolved, built or shipped)."""
+    return {r.name: sha256(r) for r in refs}
+
+
+def repair_outputs(p, selected):
+    """The replacements a finished repair stage built (its il folder), for checking what it recorded."""
+    return {n: p.il / f"{n}.dll" for n in selected}
+
+
+def build_replacement(p, asm, out, selected, produced):
     """A pack assembly's replacement: the pack's C# sources as an assembly of the same name, compiled with the .NET
-    Framework's csc (C# 5) against the class libraries and engine modules UnityLinker links it with."""
+    Framework's csc (C# 5) against the class libraries and engine modules UnityLinker links it with, and against the
+    earlier replacements this repair run built (`produced`)."""
     if not (p.pack and p.pack.is_mono):
         p.need("unity")
-    refs = replacement_references(p, asm)
+    refs = replacement_references(p, asm, selected, produced)
     unsafe_flag = ["-unsafe+"] if asm.replacement.unsafe else []
     run([p.csc, "-nologo", "-nostdlib", "-noconfig", "-target:library", "-langversion:5", "-optimize+", "-debug:pdbonly",
          "-warnaserror+", *unsafe_flag, f"-out:{out}", *[f"-r:{r}" for r in refs], *asm.replacement.sources],

@@ -123,7 +123,7 @@ Each entry is one game assembly (or port-added compat assembly). All of them are
 | Key | Required | What it is |
 | --- | --- | --- |
 | `sources` | yes | the C# files |
-| `references` | yes | `.dll` file names, with no folder, unique ignoring case, resolved against the game's `Managed/` (for `mono` packs) or Unity's class libraries and engine modules |
+| `references` | yes | `.dll` file names, with no folder, unique ignoring case, resolved against the game's `Managed/` (for `mono` packs) or Unity's class libraries and engine modules. A reference to a pack assembly that is itself built from a replacement earlier in the pack's order resolves to that built replacement, so a compat assembly can use the types a replacement adds. |
 | `bound_by` | no | other pack assemblies whose references into this one must all bind to the replacement |
 | `unsafe` | no | boolean (default `false`): pass `-unsafe+` to `csc` when compiling the replacement |
 | `new_assembly` | no | boolean (default `false`): marks a port-added assembly with no shipped copy in `Managed/` (useful for direct-Mono compat/shim assemblies) |
