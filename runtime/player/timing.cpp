@@ -66,9 +66,17 @@ double realtime_since_startup() {
     return now();
 }
 
+namespace {
+// The vSyncCount the frame rate follows (RADICAL_VSYNC overrides it).
+int vsync_count() { return std::clamp(g_vsync_override >= 0 ? g_vsync_override : state.vsync_count, 0, 4); }
+bool window_hidden() { return std::strcmp(gfx::window_mode(), "hidden") == 0; }
+}  // namespace
+
 int present_interval() {
-    if (g_fixed) return 0;
-    return std::clamp(g_vsync_override >= 0 ? g_vsync_override : state.vsync_count, 0, 4);
+    // Deterministic frames aren't paced, and a window that is never shown is paced by end_frame: its present can't
+    // be left to wait for vblank, which for a hidden window can take half a second.
+    if (g_fixed || window_hidden()) return 0;
+    return vsync_count();
 }
 
 void begin_frame(int frame) {
@@ -139,18 +147,18 @@ double frame_work_seconds() { return now() - g_frame_start; }
 void end_frame() {
     if (g_fixed) return;
     double t = now();
-    int vsync = present_interval();
+    int vsync = vsync_count();
     double period;
     if (vsync > 0) {
         period = vsync / std::max(1.0, screen::refresh_rate());
-        if (std::strcmp(gfx::window_mode(), "hidden") != 0) {
+        if (!window_hidden()) {
             // A shown window's present waited for vblank. When it didn't (an occluded or
             // minimised window returns at once), hold the display's rate here.
             if (t - g_frame_start < period * 0.5) sleep_until(g_frame_start + period);
             g_next_deadline = now();
             return;
         }
-        // A window that is never shown doesn't wait in its present: pace as the display would.
+        // A window that is never shown presents without waiting (present_interval): pace as the display would.
     } else if (state.target_frame_rate > 0) {
         period = 1.0 / state.target_frame_rate;
     } else {
