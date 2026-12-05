@@ -1299,7 +1299,7 @@ void ensure_director_parsed(PlayableDirector* pd) {
     double fixed_dur = 0.0;
     read_field_val(asset, "m_DurationMode", &dur_mode);
     read_field_val(asset, "m_FixedDuration", &fixed_dur);
-    pd->duration = (dur_mode == 1 && fixed_dur > 0.0) ? fixed_dur : max_end;
+    pd->duration = timeline_asset_duration(dur_mode, fixed_dur, max_end);
     RLOG("director", "PlayableDirector on '%s': asset '%s', duration %.3fs, %zu activation tracks, %zu animation tracks",
          pd->game_object ? pd->game_object->name.c_str() : "?", playable_asset->name.c_str(), pd->duration,
          pd->activation_tracks.size(), pd->animation_tracks.size());
@@ -1317,13 +1317,12 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
             tr.initial_active = target->active;
             tr.captured_initial = true;
         }
-        // At the timeline's end (Hold, or the last evaluation before None stops it) a clip that runs to the end is
-        // still on, as in Unity: an activation clip reaching the end of a cutscene leaves its object active (with
-        // LeaveAsIs, what Rubinite's TutorialLevel opening does with the level's scene objects).
-        const bool at_end = pd->duration > 0.0 && cur_time >= pd->duration;
+        // A clip is on for start <= t < end. A timeline whose duration is based on its clips ends one tick before
+        // its last clip does (timeline_asset_duration), so at its end, where Hold stays and where None evaluates
+        // once more before it stops, that clip is still on; with LeaveAsIs its object stays active after the stop.
         bool active = false;
         for (const auto& clip : tr.clips) {
-            if (cur_time >= clip.start && (cur_time < clip.end || (at_end && clip.end >= pd->duration - 1e-6))) {
+            if (cur_time >= clip.start && cur_time < clip.end) {
                 active = true;
                 break;
             }
@@ -1595,6 +1594,15 @@ bool window_closed() {
 }
 
 }  // namespace
+
+double timeline_asset_duration(int32_t duration_mode, double fixed_duration, double clips_end) {
+    if (duration_mode == 1) return fixed_duration > 0.0 ? fixed_duration : clips_end;  // FixedLength
+    // BasedOnClips: Unity's TimelineAsset.duration is the clips' end one DiscreteTime tick (1e-12 s) before it, so
+    // that the last clip is still evaluated at the end.
+    if (clips_end <= 0.0) return 0.0;
+    const double before = clips_end - 1e-12;
+    return before < clips_end ? before : std::nextafter(clips_end, 0.0);  // a tick below a double's precision
+}
 
 bool active_in_hierarchy(const GameObject* go) {
     if (!go) return false;

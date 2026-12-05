@@ -116,6 +116,9 @@ Object* create_scriptable_object(Il2CppClass* klass);
 
 // PlayableDirector playback & evaluation (minimal time + ActivationTrack + stopped/played/paused).
 void director_play(PlayableDirector* pd);
+// TimelineAsset.duration: FixedLength (1) is the fixed duration; BasedOnClips (0) is one tick (1e-12 s) before the
+// clips' end, as in Unity, so a clip that runs to the end is still on at the end (Hold, and None's last evaluation).
+double timeline_asset_duration(int32_t duration_mode, double fixed_duration, double clips_end);
 void director_stop(PlayableDirector* pd);
 void director_pause(PlayableDirector* pd);
 void director_resume(PlayableDirector* pd);

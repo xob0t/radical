@@ -11,6 +11,9 @@
 // - a destroyed texture is cleared from MaterialPropertyBlocks;
 // - activeSceneChanged fires once per real change, old -> new, never towards handle 0; a Single load reports it
 //   after Awake/OnEnable and before sceneLoaded; an additive load's SetActiveScene reports at once.
+// - ActivationTrack clips at the timeline's end: a timeline based on its clips ends one tick before its last clip, so
+//   a clip that runs to the end is on there (Hold, None's last evaluation) and LeaveAsIs keeps it on after the stop; a
+//   fixed-length timeline's clip that ends exactly at the fixed duration is off there, as in Unity.
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -242,6 +245,45 @@ int main() {
         expect(g_order == want_single2, "Single load over three scenes: one activeSceneChanged");
         player::set_active_scene_changed_observer_for_test(nullptr);
         player::set_scene_loaded_observer_for_test(nullptr);
+    }
+
+    // 7. ActivationTrack clips at the timeline's end (a cutscene leaving something active for good).
+    {
+        const double based = player::timeline_asset_duration(0, 0.0, 2.0);
+        expect(based < 2.0 && based > 2.0 - 1e-9, "BasedOnClips: the duration is one tick before the clips' end");
+        expect(player::timeline_asset_duration(1, 3.0, 2.0) == 3.0, "FixedLength: the duration is the fixed one");
+        expect(player::timeline_asset_duration(0, 0.0, 1e5) < 1e5, "a tick below precision still ends earlier");
+        // One director per mode, each with a clip to the end and one that ends earlier, LeaveAsIs.
+        for (int mode = 0; mode < 2; mode++) {
+            auto* go_to_end = new GameObject();
+            go_to_end->add_component(new Transform());
+            auto* go_early = new GameObject();
+            go_early->add_component(new Transform());
+            auto* pd = new PlayableDirector();
+            pd->tracks_parsed = true;  // the tracks below stand for a parsed TimelineAsset
+            pd->duration = player::timeline_asset_duration(mode, 2.0, 2.0);
+            PlayableDirector::ActivationTrackState to_end;
+            to_end.target_id = go_to_end->instance_id;
+            to_end.post_playback_state = 3;  // LeaveAsIs
+            to_end.clips.push_back({1.0, 2.0});
+            PlayableDirector::ActivationTrackState early = to_end;
+            early.target_id = go_early->instance_id;
+            early.clips = {{0.5, 1.5}};
+            pd->activation_tracks = {to_end, early};
+            player::director_play(pd);
+            const bool clips = mode == 0;
+            expect(!go_to_end->active && !go_early->active, "before their clips, both are inactive");
+            pd->time = 1.25;
+            player::director_evaluate(pd);
+            expect(go_to_end->active && go_early->active, "inside their clips, both are active");
+            pd->time = pd->duration;  // where Hold stays, and None's last evaluation
+            player::director_evaluate(pd);
+            expect(go_to_end->active == clips, clips ? "BasedOnClips: at the end, a clip to the end is on"
+                                                     : "FixedLength: a clip ending at the fixed duration is off there");
+            expect(!go_early->active, "a clip that ended earlier is off at the end");
+            player::director_stop(pd);
+            expect(go_to_end->active == clips && !go_early->active, "LeaveAsIs keeps the end's state after the stop");
+        }
     }
 
     flush_graveyard();
