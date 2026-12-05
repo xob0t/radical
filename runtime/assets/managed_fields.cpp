@@ -12,6 +12,7 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "serialize/io.h"
+#include "core/property_name.h"
 
 namespace radical::assets {
 
@@ -33,6 +34,7 @@ enum class Kind : uint8_t {
     List,         // List<T>
     RectOffset,   // UnityEngine.RectOffset (4 int32s: left, right, top, bottom)
     AnimationCurve,  // UnityEngine.AnimationCurve (vector<Keyframe> + pre/post infinity + rotationOrder)
+    PropertyName, // UnityEngine.PropertyName: serialized as a string, held as its int id (core/property_name.h)
     Unsupported,  // serialized by Unity, but not by us: stop
 };
 
@@ -120,7 +122,7 @@ int plain_struct_size(const char* name) {
     static const P table[] = {{"Vector2", 8},   {"Vector3", 12},    {"Vector4", 16},  {"Quaternion", 16},
                               {"Color", 16},    {"Color32", 4},     {"Rect", 16},     {"Bounds", 24},
                               {"LayerMask", 4}, {"Vector2Int", 8},  {"Vector3Int", 12}, {"RectInt", 16},
-                              {"BoundsInt", 24}, {"Matrix4x4", 64}, {"PropertyName", 4}, {"Hash128", 16}};
+                              {"BoundsInt", 24}, {"Matrix4x4", 64}, {"Hash128", 16}};
     for (const P& p : table)
         if (std::strcmp(p.name, name) == 0) return p.size;
     return 0;
@@ -129,7 +131,7 @@ int plain_struct_size(const char* name) {
 // UnityEngine types with native serialization we don't reproduce.
 bool natively_serialized(Il2CppClass* k) {
     static const char* names[] = {"Gradient", "GUIStyle", "SphericalHarmonicsL2", "LazyLoadReference`1",
-                                  "ExposedReference`1", "GUIContent"};
+                                  "GUIContent"};
     const char* n = il2cpp::il2cpp_class_get_name(k);
     for (const char* s : names)
         if (std::strcmp(s, n) == 0) return true;
@@ -280,6 +282,16 @@ TypeInfo classify_class(Il2CppClass* k, bool as_element) {
         }
         if (std::strcmp(n, "AnimationCurve") == 0) {
             ti.kind = Kind::AnimationCurve;
+            return ti;
+        }
+        if (valuetype && std::strcmp(n, "PropertyName") == 0) {
+            ti.kind = Kind::PropertyName;
+            ti.size = 4;
+            return ti;
+        }
+        // ExposedReference<T>: its exposedName (a PropertyName) and defaultValue (an object), as its fields.
+        if (valuetype && std::strcmp(n, "ExposedReference`1") == 0) {
+            ti.kind = Kind::Struct;
             return ti;
         }
         if (natively_serialized(k)) {
@@ -444,6 +456,14 @@ private:
                 r_.bytes(slot, size_t(ti.size));
                 if (text) *text = managed::class_full_name(ti.klass) + "{...}";
                 return r_.ok() || fail(path, "ran past the end of the data");
+            }
+            case Kind::PropertyName: {
+                std::string s;
+                if (!r_.aligned_string(s)) return fail(path, "bad PropertyName string");
+                const int32_t id = serialized_property_name_id(s);
+                std::memcpy(slot, &id, sizeof id);
+                if (text) *text = "PropertyName(" + s + ")";
+                return true;
             }
             case Kind::Struct: {
                 if (depth >= kMaxDepth) return true;
@@ -680,6 +700,7 @@ private:
                 return;
             case Kind::Primitive:
             case Kind::PlainStruct:
+            case Kind::PropertyName:
                 std::memcpy(dst_slot, src_slot, size_t(ti.size));
                 return;
             case Kind::String: {

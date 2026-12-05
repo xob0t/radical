@@ -87,6 +87,17 @@ struct PlayableDirector {
         static const FieldTable kFields;
     };
     std::vector<Binding> scene_bindings;
+    // m_ExposedReferences: what each ExposedReference name (a PropertyName, serialized as a string) resolves to.
+    struct ExposedReference {
+        std::string name;
+        PPtr value;
+        static const FieldTable kFields;
+    };
+    struct ExposedReferenceTable {
+        std::vector<ExposedReference> references;
+        static const FieldTable kFields;
+    };
+    ExposedReferenceTable exposed_references;
     static const FieldTable kFields;
 };
 

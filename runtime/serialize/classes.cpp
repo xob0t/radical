@@ -100,6 +100,21 @@ const ArrayOps kDirectorBindingVec = {&PlayableDirector::Binding::kFields,
                                       vec_resize<std::vector<PlayableDirector::Binding>>,
                                       vec_at<std::vector<PlayableDirector::Binding>>};
 }
+const Field kDirectorExposedFields[] = {
+    RF(PlayableDirector::ExposedReference, "first", String, name),
+    RF_STRUCT(PlayableDirector::ExposedReference, "second", value, PPtr),
+};
+TABLE(PlayableDirector::ExposedReference, "PlayableDirector exposed reference", kDirectorExposedFields);
+
+const ArrayOps kDirectorExposedVec = {&PlayableDirector::ExposedReference::kFields,
+                                      vec_resize<std::vector<PlayableDirector::ExposedReference>>,
+                                      vec_at<std::vector<PlayableDirector::ExposedReference>>};
+
+const Field kDirectorExposedTableFields[] = {
+    RF_ARRAY(PlayableDirector::ExposedReferenceTable, "m_References", references, kDirectorExposedVec),
+};
+TABLE(PlayableDirector::ExposedReferenceTable, "PlayableDirector exposed references", kDirectorExposedTableFields);
+
 const Field kPlayableDirectorFields[] = {
     RF_STRUCT(PlayableDirector, "m_GameObject", game_object, PPtr),
     RF(PlayableDirector, "m_Enabled", Bool, enabled),
@@ -109,6 +124,8 @@ const Field kPlayableDirectorFields[] = {
     RF_OPT(PlayableDirector, "m_DirectorUpdateMode", I32, update_mode),
     RF_OPT(PlayableDirector, "m_InitialTime", F64, initial_time),
     RF_ARRAY(PlayableDirector, "m_SceneBindings", scene_bindings, kDirectorBindingVec),
+    Field{"m_ExposedReferences", FieldKind::Struct, static_cast<uint32_t>(offsetof(PlayableDirector, exposed_references)),
+          &PlayableDirector::ExposedReferenceTable::kFields, nullptr, true},
 };
 TABLE(PlayableDirector, "PlayableDirector", kPlayableDirectorFields);
 

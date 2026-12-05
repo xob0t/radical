@@ -1752,6 +1752,8 @@ void remap_director_bindings(int32_t from_id, int32_t to_id) {
             if (b.key_id == from_id) b.key_id = to_id;
             if (b.value_id == from_id) b.value_id = to_id;
         }
+        for (auto& e : pd->exposed_references)
+            if (e.value_id == from_id) e.value_id = to_id;
     }
 }
 
@@ -2296,6 +2298,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     dpd->initial_time = spd->initial_time;
                     dpd->time = spd->initial_time;
                     dpd->scene_bindings = spd->scene_bindings;
+                    dpd->exposed_references = spd->exposed_references;
                     dst_c = dpd;
                     break;
                 }
@@ -2414,6 +2417,8 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 if (auto it = id_map.find(b.key_id); it != id_map.end()) b.key_id = it->second;
                 if (auto it = id_map.find(b.value_id); it != id_map.end()) b.value_id = it->second;
             }
+            for (auto& e : dpd->exposed_references)
+                if (auto it = id_map.find(e.value_id); it != id_map.end()) e.value_id = it->second;
         }
     }
 
@@ -2826,6 +2831,7 @@ void for_each_native_ref(Object* o, F&& f) {
                 by_id(b.key_id);
                 by_id(b.value_id);
             }
+            for (const PlayableDirector::ExposedReference& e : pd->exposed_references) by_id(e.value_id);
             break;
         }
         case ClassID::AudioSource:

@@ -14,6 +14,7 @@
 #include "player/report.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "core/property_name.h"
 
 namespace radical::assets {
 
@@ -154,6 +155,10 @@ Object* load_playable_director(ser::ObjectHandle h) {
         Object* k = load(h.file, b.key);
         Object* v = load(h.file, b.value);
         if (k || v) pd->scene_bindings.push_back({k ? k->instance_id : 0, v ? v->instance_id : 0});
+    }
+    for (const u::PlayableDirector::ExposedReference& e : d->exposed_references.references) {
+        Object* v = load(h.file, e.value);
+        pd->exposed_references.push_back({serialized_property_name_id(e.name), v ? v->instance_id : 0});
     }
     attach(h, d->game_object);
     return pd;
