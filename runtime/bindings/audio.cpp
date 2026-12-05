@@ -213,6 +213,29 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_resource_Injected(System.IntPtr,Syst
     audio::set_source_clip(s, clip);
 }
 
+// Unity 6.3 routes AudioSource.clip, .resource and .generator through one internal generatorObject property; the
+// clip is the only generator modelled here, as with .resource.
+RADICAL_ICALL("UnityEngine.AudioSource::set_generatorObject_Injected(System.IntPtr,System.IntPtr)", void,
+              audio_source_set_generator_object, (intptr_t self, intptr_t generator)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    if (!s) return;
+    auto* clip = object_cast<AudioClip>(generator);
+    if (generator && !clip) {
+        static bool logged = false;
+        if (!logged) RWARN("audio", "AudioSource.generator: not an AudioClip; treated as null (logged once)");
+        logged = true;
+    }
+    audio::set_source_clip(s, clip);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_generatorObject_Injected(System.IntPtr)", intptr_t,
+              audio_source_get_generator_object, (intptr_t self)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    return managed::return_object(s ? s->clip : nullptr);
+}
+
 // The mixer's sample clock.
 RADICAL_ICALL("UnityEngine.AudioSettings::get_dspTime()", double, audio_settings_get_dsp_time, ()) {
     audio::MainCall timed;
