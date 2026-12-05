@@ -56,7 +56,7 @@ Matrix4 camera_world_to_camera(const Camera* c);
 // Camera.aspect: the one a script set, else the pixel rect's.
 float camera_aspect(const Camera* c);
 Matrix4 camera_projection(const Camera* c);  // GL-style
-Matrix4 camera_world_to_local_scaled(const Camera* c);
+Matrix4 camera_world_to_local(const Camera* c);  // position and rotation only
 // A screen point (pixels, origin bottom-left; z the distance from the camera) to world space.
 Vector3 camera_screen_to_world(const Camera* c, const Vector3& p);
 // The inverses: viewport (0..1 over the pixel rect) and screen pixels; z is the distance in front of the camera along
