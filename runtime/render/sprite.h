@@ -202,10 +202,12 @@ public:
 // (kSpriteMaskBits; uGUI's Mask keeps the low four). Masks with the same sorting range in the same SortingGroup
 // share a bit; a range past the fourth gets none (its masks aren't drawn), so no renderer ever tests a mask
 // outside its range. A renderer with a mask interaction tests the bits of the ranges of its own SortingGroup (0:
-// none) that hold its sorting key (back < key <= front). The back bound also holds a renderer that shares its
-// GameObject with one of the range's masks: Unity draws the mask into the stencil before the renderer beside it, so a
-// sprite on a mask's GameObject, sorted at the mask's back bound, is inside it (a shipped game's drop shadow,
-// VisibleOutsideMask beside a mask of the same sprite, never shows).
+// none) that hold its sorting key (back < key <= front, Unity's documented range). A heuristic matching observed
+// behaviour, not documented: the back bound also holds a renderer that shares its GameObject with one of the range's
+// masks (a shipped game's drop shadow, VisibleOutsideMask beside a mask of the same sprite at its back bound, never
+// shows). The likely real rule is draw order: a mask's stencil draws are entries in the sorted queue, so a renderer
+// that ties with them on every sort key and sorts after them is inside. A shared range bit means every mask with the
+// same range counts for such a renderer.
 constexpr uint8_t kSpriteMaskBits = 0xf0;
 struct SpriteMaskRange {
     int64_t back = INT64_MIN, front = INT64_MAX;  // sorting keys: (layer order << 32) + order; no custom range: all
