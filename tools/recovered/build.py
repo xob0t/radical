@@ -100,6 +100,7 @@ WORK = REPO / "work"  # --work replaces it
 CSC = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 STAGES = ["recover", "repair", "link", "il2cpp", "package", "vpk"]
 AOT_BACKENDS = ("il2cpp", "dn2cpp")  # il2cpp: PC only; dn2cpp: PC and the PS Vita
+DN2CPP_PC_OPT_DEFAULT = "-O1"  # x64 dn2cpp dev builds; --dn2cpp-opt / RADICAL_DN2CPP_OPT override it (the Vita: --vita-opt, -O2)
 VITA_ARCH = "armv7"  # the PS Vita target: dn2cpp only
 # The repair engine's own sources, compiled with the driver. Its RepairsMain.cs is left out: the driver picks the rules
 # per assembly.
@@ -145,6 +146,34 @@ def fresh(p):
         shutil.rmtree(p)
     p.mkdir(parents=True)
     return p
+
+
+def build_jobs():
+    """Parallel compile jobs on this machine: RADICAL_BUILD_JOBS, else half the cores (the user's PC stays
+    responsive). Every local compile build.py starts takes it: the generated units, the dn2cpp runtime's CMake
+    build, the dn2cpp tool's dotnet build and its transpile (DOTNET_PROCESSOR_COUNT)."""
+    v = os.environ.get("RADICAL_BUILD_JOBS", "")
+    if v.isdigit() and int(v) > 0:
+        return int(v)
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
+def lower_priority():
+    """Runs this build, and every process it starts (they inherit it), at RADICAL_BUILD_PRIORITY: idle (the
+    default), below_normal or normal. Windows only; elsewhere the caller's nice value stands."""
+    if os.name != "nt":
+        return
+    import ctypes
+    classes = {"idle": 0x40, "below_normal": 0x4000, "normal": 0x20}
+    want = os.environ.get("RADICAL_BUILD_PRIORITY", "idle").lower()
+    if want not in classes:
+        sys.exit(f"RADICAL_BUILD_PRIORITY={want}: use idle, below_normal or normal")
+    k32 = ctypes.windll.kernel32
+    # HANDLE is pointer-sized: without these, the pseudo-handle -1 goes out as a 32-bit int and the call fails.
+    k32.GetCurrentProcess.restype = ctypes.c_void_p
+    k32.SetPriorityClass.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    if not k32.SetPriorityClass(k32.GetCurrentProcess(), classes[want]):
+        log(f"  RADICAL_BUILD_PRIORITY={want}: SetPriorityClass failed; compiling at the current priority")
 
 
 def sha256(path):
@@ -1302,6 +1331,20 @@ def build_replacement(p, asm, out):
     run([p.csc, "-nologo", "-nostdlib", "-noconfig", "-target:library", "-langversion:5", "-optimize+", "-debug:pdbonly",
          "-warnaserror+", *unsafe_flag, f"-out:{out}", *[f"-r:{r}" for r in refs], *asm.replacement.sources],
         out=p.root / f"{asm.name}-build.log")
+    stable_private_impl_name(out)
+
+
+def stable_private_impl_name(dll):
+    """The .NET Framework compiler names a module's array-initializer class <PrivateImplementationDetails>{<a new GUID>}
+    on every compile, and dn2cpp declares that class in generated.h, so each rebuild of a port's replacement
+    assembly changed the header every generated unit includes and recompiled all of them. The GUID in the
+    metadata string heap is replaced in place by a fixed one of the same length (the name stays unique: one such
+    class per module)."""
+    data = Path(dll).read_bytes()
+    fixed = re.sub(rb"(<PrivateImplementationDetails>\{)[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
+                   rb"[0-9A-Fa-f]{12}(\})", rb"\g<1>00000000-0000-0000-0000-000000000000\g<2>", data)
+    if fixed != data:
+        Path(dll).write_bytes(fixed)
 
 
 # --- link -----------------------------------------------------------------------------------------
@@ -1405,7 +1448,9 @@ def dn2cpp_transpile(p, a):
     (out / "cpp").mkdir(parents=True)
     clean_env = {k: v for k, v in os.environ.items()
                  if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
-    run([p.dotnet, "build", p.dn2cpp_project, "-c", "Release", f"-p:Dn2CppRoot={p.dn2cpp}"],
+    # No MSBuild node or Roslyn compiler server left running after the build, outside the job cap and priority.
+    run([p.dotnet, "build", p.dn2cpp_project, "-c", "Release", f"-p:Dn2CppRoot={p.dn2cpp}", f"-m:{build_jobs()}",
+         "-nodeReuse:false", "-p:UseSharedCompilation=false"],
         env=clean_env, out=p.arch_dir / "dn2cpp-build.log")
     if not p.dn2cpp_cli.is_file():
         sys.exit(f"dn2cpp build produced no {p.dn2cpp_cli}; see {p.arch_dir / 'dn2cpp-build.log'}")
@@ -1490,7 +1535,9 @@ def dn2cpp_build_pc(p, a, after):
     cpp, preserve_entries = dn2cpp_transpile(p, a)
     out = inside_work(p.il2cpp_out)
     cpp_dir = out / "cpp"
-    obj_dir = fresh(out / "obj")
+    # Kept across builds: compile_one below reuses an object whose source, headers and flags match its stamp.
+    obj_dir = out / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
     build_dir = fresh(out / "build")
 
     # Build (or rebuild when dn2cpp checkout or compiler changes) static dn2cpp_runtime + upstream bdwgc
@@ -1540,7 +1587,7 @@ def dn2cpp_build_pc(p, a, after):
             "-DDN2CPP_PCH=OFF",
             "-DDN2CPP_MAX_STACK_FRAME=",
         ], env=clean_env, out=p.arch_dir / "dn2cpp-rt-config.log")
-    run(["cmake", "--build", rt_build, "--target", "dn2cpp_runtime", "dn2cpp_gc"],
+    run(["cmake", "--build", rt_build, "--parallel", str(build_jobs()), "--target", "dn2cpp_runtime", "dn2cpp_gc"],
         env=clean_env, out=p.arch_dir / "dn2cpp-rt-build.log")
     if need_configure:
         stamp_path.write_text(json.dumps(want_stamp, indent=2) + "\n", encoding="utf-8")
@@ -1551,13 +1598,15 @@ def dn2cpp_build_pc(p, a, after):
         f"-I{p.dn2cpp / 'third_party' / 'bdwgc-upstream' / 'include'}",
         f"-I{cpp_dir}",
     ]
+    opt = (a.dn2cpp_opt or os.environ.get("RADICAL_DN2CPP_OPT") or DN2CPP_PC_OPT_DEFAULT).split()
     common_flags = [
-        "-std=gnu++17", "-O2", "-fexceptions", "-Wno-invalid-offsetof",
+        "-std=gnu++17", *opt, "-fexceptions", "-Wno-invalid-offsetof",
         "-fno-strict-overflow", "-fwrapv", "-ffp-contract=off", "-fno-strict-aliasing",
         "-DDN2CPP_USE_BOEHM_GC", "-DGC_NOT_DLL", "-DGC_THREADS",
         "-DRADICAL_DN2CPP_BUILD_DLL", "-DRADICAL_DN2CPP_WRAP_PINVOKE",
         # generated.cpp can exceed COFF's 32k-section limit ("file too big").
         "-Wa,-mbig-obj",
+        "-pipe",
     ]
     gen_srcs = sorted(cpp_dir.glob("generated*.cpp"))
     srcs = [
@@ -1567,21 +1616,135 @@ def dn2cpp_build_pc(p, a, after):
     ]
     objs = [obj_dir / (src.stem + ".o") for src in srcs]
 
-    def compile_one(src, obj):
-        run([cxx_exe, *common_flags, *inc_flags, "-c", src, "-o", obj],
-            out=p.arch_dir / f"dn2cpp-cc-{src.stem}.log")
+    # Object reuse. dn2cpp's output is deterministic, so a rebuild after a small change rewrites few of the
+    # hundreds of units, and other checkouts building the same game produce the same units. A unit's object is
+    # reused when the compiler, the flags (not the include paths, which differ between worktrees), the target, the
+    # unit's own contents, and the contents of every file its compile read are unchanged. Those files are the
+    # compiler's own list, its -MMD depfile, plus the PCH's depfile for a unit compiled with the PCH (GCC leaves
+    # what a PCH covers out of the unit's list): -include files and headers on any include path count alike. The
+    # record sits beside the object (<obj>.deps.json); the machine's shared cache (objcache.py) keeps the same
+    # record with paths by root, so another worktree takes the object when its files hash the same.
+    import objcache
+    import threading
+    flags_key = objcache.key(cxx_id, "x86_64-w64-mingw32", *common_flags)
+    try:
+        cfg = vita.local_config.load()  # docs/local-config.md; vita.py loads it
+    except Exception:  # an unreadable local config only turns the shared cache off
+        cfg = {"obj_cache": "off"}
+    cache = objcache.from_settings(config=cfg)
+    deps = objcache.Deps([("gen", cpp_dir), ("dn2cpp", p.dn2cpp), ("radical", REPO)], sha256)
+    compile_cwd = Path.cwd()
 
-    # A large game splits into hundreds of TUs; compiling them one at a time
-    # takes hours. Half the cores keeps the user's PC responsive.
-    jobs = max(1, (os.cpu_count() or 2) // 2)
+    def read_deps_record(path, base):
+        """A record's dependencies if it is for `base` and every file still hashes the same, else None."""
+        try:
+            rec = json.loads(Path(path).read_text(encoding="utf-8"))
+            if rec.get("base") == base and all(deps.current(label) == sha for label, sha in rec["deps"]):
+                return rec["deps"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def write_deps_record(path, base, files):
+        Path(path).write_text(json.dumps({"base": base, "deps": files}), encoding="utf-8")
+
+    # GCC's precompiled header for generated.h, which every generated unit includes first (it holds every type
+    # of the game: tens of MiB, parsed again by each unit otherwise). RADICAL_DN2CPP_PCH=0 turns it off.
+    # Built on first use: a build whose units all come from the caches never needs it. Reused on the same terms
+    # as an object: the flags, and the files its depfile lists.
+    gen_h = cpp_dir / "generated.h"
+    use_pch = gen_h.is_file() and os.environ.get("RADICAL_DN2CPP_PCH", "1") != "0"
+    pch_lock = threading.Lock()
+    pch_flags = None
+    pch_deps = []
+
+    def pch():
+        nonlocal pch_flags
+        with pch_lock:
+            if pch_flags is not None:
+                return pch_flags
+            if not use_pch:
+                pch_flags = []
+                return pch_flags
+            pch_dir = obj_dir / "pch"
+            pch_dir.mkdir(exist_ok=True)
+            gch = pch_dir / "generated.h.gch"
+            rec = pch_dir / "generated.h.gch.deps.json"
+            base = objcache.key(flags_key, "pch", gen_h.name)
+            files = read_deps_record(rec, base) if gch.is_file() else None
+            if files is None:
+                rec.unlink(missing_ok=True)
+                depfile = pch_dir / "generated.h.gch.d"
+                run([cxx_exe, *common_flags, *inc_flags, "-MMD", "-MF", depfile, "-x", "c++-header", gen_h, "-o", gch],
+                    out=p.arch_dir / "dn2cpp-cc-pch.log")
+                files = deps.from_depfile(depfile, compile_cwd)
+                write_deps_record(rec, base, files)
+            pch_deps[:] = files
+            # GCC takes a .gch beside the header it would include: `#include "generated.h"` is found in the
+            # unit's own folder first, so the PCH goes there too (a hard link when the volume allows).
+            beside = cpp_dir / "generated.h.gch"
+            beside.unlink(missing_ok=True)
+            try:
+                os.link(gch, beside)
+            except OSError:
+                shutil.copyfile(gch, beside)
+            pch_flags = ["-Winvalid-pch"]
+            return pch_flags
+
+    times = []
+
+    def compile_one(src, obj):
+        t0 = time.time()
+        rec = Path(str(obj) + ".deps.json")
+        base = objcache.key(flags_key, src.name, deps.sha(src))
+        if Path(obj).is_file() and read_deps_record(rec, base) is not None:
+            times.append((src.name, 0.0, "kept"))
+            return
+        rec.unlink(missing_ok=True)
+        hit = cache.lookup(base, deps.current) if cache else None
+        if hit and cache.fetch(hit[0], obj):
+            files = hit[1]
+            times.append((src.name, time.time() - t0, "shared"))
+        else:
+            # The runtime's own sources include no generated.h: the PCH flags only matter for generated units.
+            flags = pch() if src.parent == cpp_dir else []
+            depfile = Path(str(obj) + ".d")
+            run([cxx_exe, *common_flags, *flags, *inc_flags, "-MMD", "-MF", depfile, "-c", src, "-o", obj],
+                out=p.arch_dir / f"dn2cpp-cc-{src.stem}.log")
+            times.append((src.name, time.time() - t0, "compiled"))
+            files = deps.from_depfile(depfile, compile_cwd, skip=src)
+            if flags:
+                known = {label for label, _ in files}
+                files += [d for d in pch_deps if d[0] not in known]
+            if cache:
+                cache.record(base, files, obj)
+        write_deps_record(rec, base, files)
+
+    jobs = build_jobs()
+    log(f"  {len(srcs)} units, {jobs} jobs, {' '.join(opt)}, PCH {'on' if use_pch else 'off'}, "
+        f"shared object cache {cache.root if cache else 'off'}")
+    t_all = time.time()
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
     try:
-        futures = [pool.submit(compile_one, s, o) for s, o in zip(srcs, objs)]
+        # The biggest units first, so the last minutes aren't one long unit on one core.
+        order = sorted(zip(srcs, objs), key=lambda so: -so[0].stat().st_size)
+        futures = [pool.submit(compile_one, s, o) for s, o in order]
         # Completion order, so the first failure stops the queue at once.
         for f in concurrent.futures.as_completed(futures):
             f.result()
     finally:
         pool.shutdown(cancel_futures=True)
+    with open(p.arch_dir / "dn2cpp-cc-times.tsv", "w", encoding="utf-8") as f:
+        f.write("unit\tseconds\thow\n")
+        for name, secs, how in sorted(times, key=lambda t: -t[1]):
+            f.write(f"{name}\t{secs:.1f}\t{how}\n")
+    counts = {h: sum(1 for t in times if t[2] == h) for h in ("compiled", "shared", "kept")}
+    log(f"  units: {counts['compiled']} compiled, {counts['shared']} from the shared cache, {counts['kept']} kept; "
+        f"{time.time() - t_all:.1f} s (per unit: {p.arch_dir / 'dn2cpp-cc-times.tsv'})")
+    if cache:
+        freed = cache.prune()
+        if freed:
+            log(f"  shared object cache: pruned {freed / 2**20:.0f} MiB")
 
     dll_out = build_dir / "GameAssembly.dll"
     # Hundreds of object paths overflow Windows' 32 KiB command line; gcc reads
@@ -2072,6 +2235,9 @@ def parser():
                     help="dn2cpp: pass --trim-reflection to strip reflection tables on unreflected types")
     ap.add_argument("--dn2cpp-no-root-all", action="store_true",
                     help="dn2cpp: pass --no-root-all so only Unity lifecycle/serializable/preserve-list roots are kept")
+    ap.add_argument("--dn2cpp-opt", default=None,
+                    help="x64 dn2cpp: optimization flags for the generated code (default: RADICAL_DN2CPP_OPT, else "
+                         f"{DN2CPP_PC_OPT_DEFAULT}); the PS Vita's are --vita-opt")
     ap.add_argument("--game", help="the game install (default: the pack's game.install)")
     ap.add_argument("--recovered", action="append", default=[], metavar="ASSEMBLY",
                     help="build Rewind's repaired IL of this pack assembly instead of the pack's replacement (repeatable)")
@@ -2133,6 +2299,9 @@ def main(argv=None):
                 sys.exit(f"--recovered {name}: the pack has no replacement for it")
     if a.rewind_output and "recover" not in stages:
         sys.exit("--rewind-output is for the recover stage")
+    lower_priority()
+    # The cap holds for .NET too, whatever an inherited DOTNET_PROCESSOR_COUNT says.
+    os.environ["DOTNET_PROCESSOR_COUNT"] = str(build_jobs())
     p = Paths(a, pack)
     WORK.mkdir(parents=True, exist_ok=True)
     p.root.mkdir(parents=True, exist_ok=True)
