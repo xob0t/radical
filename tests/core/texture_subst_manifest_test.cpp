@@ -42,7 +42,7 @@ struct Tex {
     uint32_t w = 100, h = 60;
     int32_t tf = 4, mipc = 1;
     uint32_t complete = 24000;
-    uint8_t kind = kStream;
+    uint8_t kind = kStream, flags = 0, res1 = 0;
     uint32_t stream = 1;
     uint64_t off = 0, size = 24000;
     uint8_t fmt = kDXT5, codec = kCodecNone, mips = 1, res = 0;
@@ -98,7 +98,9 @@ std::vector<uint8_t> build(Spec s) {
         w.le(uint32_t(t.mipc), 4);
         w.le(t.complete, 4);
         w.le(t.kind, 1);
-        w.le(0, 3);
+        w.le(t.flags, 1);
+        w.le(t.res1, 1);
+        w.le(0, 1);
         w.le(t.stream, 4);
         w.le(t.off, 8);
         w.le(t.size, 8);
@@ -165,6 +167,16 @@ int main() {
         check(m.find("sharedassets0.assets", 8) == -1, "a path ID it doesn't list");
         check(m.find("level0", 7) == -1, "a file it doesn't name");
         check(m.textures[1].texel_bytes == chain_bytes(kRGBA4444, 128, 64, 8), "texel bytes of a mip chain");
+        check(m.textures[0].flags == 0, "no flags");
+        {
+            Spec n = good();
+            n.tex[1].flags = kApprovedReadable;
+            auto nb = build(n);
+            Manifest nm;
+            check(parse(nb.data(), nb.size(), nm, why) && nm.textures[1].flags == kApprovedReadable &&
+                      nm.textures[0].flags == 0,
+                  "a texture approved readable (" + why + ")");
+        }
         {
             Spec n = good();
             n.tex[1].sw = 100;  // RGBA 4444, one mip: any size
@@ -209,6 +221,8 @@ int main() {
     refused("LZ4 past its bound", [](Spec& s) { s.tex[2].csize = 128 * 64 + 128 * 64 / 255 + 17; });
     refused("codec", [](Spec& s) { s.tex[0].codec = 2; });
     refused("reserved byte", [](Spec& s) { s.tex[0].res = 1; });
+    refused("reserved byte after the flags", [](Spec& s) { s.tex[0].res1 = 1; }, "reserved");
+    refused("unknown texture flags", [](Spec& s) { s.tex[0].flags = 2; }, "unknown flags");
     refused("container name with a separator", [](Spec& s) { s.containers = {{"a/b.bin", 0}}; });
     refused("two containers of one name but case", [](Spec& s) {
         s.containers = {{"t.bin", 0}, {"T.BIN", 0}};

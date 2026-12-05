@@ -170,8 +170,9 @@ bool parse(const uint8_t* data, size_t size, Manifest& m, std::string& why) {
         t.mip_count = int32_t(r.u32());
         t.complete_image_size = r.u32();
         t.data_kind = r.u8();
-        uint8_t res[3] = {};
-        r.take(res, 3);
+        t.flags = r.u8();
+        uint8_t res[2] = {};
+        r.take(res, 2);
         t.stream_file = r.u32();
         t.data_offset = r.u64();
         t.data_size = r.u64();
@@ -187,7 +188,8 @@ bool parse(const uint8_t* data, size_t size, Manifest& m, std::string& why) {
         t.stored_size = r.u64();
         r.take(t.sha256, 32);
         if (r.bad) return fail(why, at + ": truncated");
-        if (res[0] | res[1] | res[2] | res2) return fail(why, at + ": reserved bytes aren't 0");
+        if (res[0] | res[1] | res2) return fail(why, at + ": reserved bytes aren't 0");
+        if (t.flags & ~kApprovedReadable) return fail(why, at + ": unknown flags");
         if (t.file >= nn) return fail(why, at + ": file index past the names");
         const std::string key = at + " (" + m.names[t.file] + " " + std::to_string((long long)t.path_id) + ")";
         if (i > 0) {

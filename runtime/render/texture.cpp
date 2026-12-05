@@ -260,6 +260,38 @@ void Texture2D::load_source() {
     dirty = true;
 }
 
+bool Texture2D::is_readable() {
+    if (readable && source && !source_loaded) {
+        const auto* t = assets::db().get<serialize::unity::Texture2D>(source);
+        if (t && texture_subst::approved_readable(source.file->name(), source.info->path_id, *t)) load_source();
+    }
+    return readable;
+}
+
+bool Texture2D::read_rgba8(int x, int y, int w, int h, std::vector<uint8_t>& out) {
+    if (source && !source_loaded) load_source();
+    if (!readable || stored_width > 0 || pixels_level != 0 || w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > width ||
+        y + h > height)
+        return false;
+    const size_t level0 = size_t(width) * size_t(height);
+    const uint8_t* src = nullptr;
+    std::vector<uint8_t> decoded;
+    if (pixel_format == gfx::Format::RGBA8 && pixels.size() >= level0 * 4) {
+        src = pixels.data();
+    } else if (bc::decodable(pixel_format) &&
+               bc::decode(pixel_format, width, height, pixels.data(), pixels.size(), decoded) &&
+               decoded.size() >= level0 * 4) {
+        src = decoded.data();  // only the first mip's blocks are read
+    } else {
+        return false;
+    }
+    out.resize(size_t(w) * size_t(h) * 4);
+    for (int row = 0; row < h; row++)
+        std::memcpy(&out[size_t(row) * size_t(w) * 4], src + (size_t(y + row) * size_t(width) + size_t(x)) * 4,
+                    size_t(w) * 4);
+    return true;
+}
+
 bool Texture2D::cpu_rgba8() {
     const size_t want = size_t(width) * size_t(height) * 4;
     if (!stored_width && pixels.size() == want && pixel_format == gfx::Format::RGBA8) return false;
@@ -278,9 +310,12 @@ void Texture2D::sampled_size(int& w, int& h) const {
         h = stored_height;
         return;
     }
-    if (source && !source_loaded && !readable &&
-        texture_subst::stored_size(source.file->name(), source.info->path_id, w, h))
-        return;
+    if (source && !source_loaded && texture_subst::stored_size(source.file->name(), source.info->path_id, w, h)) {
+        if (!readable) return;
+        // A readable asset is substituted only when the pack approves it (texture_subst.h).
+        const auto* t = assets::db().get<serialize::unity::Texture2D>(source);
+        if (t && texture_subst::approved_readable(source.file->name(), source.info->path_id, *t)) return;
+    }
     // A texture pack's stand-in keeps the original's (texture_pack.h); anything else is uploaded from the first mip
     // that fits the device (gpu()).
     gfx::Device* dev = pack_source >= 0 ? nullptr : device();
@@ -436,8 +471,8 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev) {
         dev->update_texture(tex.get(), m, pixels.data() + pos);
         pos += n;
     }
-    // Nothing on the CPU reads these texels: they aren't the asset's pixels, and a readable texture is never
-    // substituted.
+    // Nothing on the CPU reads these texels: they aren't the asset's pixels, and a substituted texture isn't readable
+    // (a readable asset is substituted only when its port approved it, and is then created not readable).
     std::vector<uint8_t>().swap(pixels);
     return tex.get();
 }
@@ -513,6 +548,8 @@ Object* load_texture2d(serialize::ObjectHandle h) {
     tex->mip_count = std::max(1, t->mip_count);
     tex->texture_format = t->texture_format;
     tex->graphics_format = fmt::from_texture_format(t->texture_format, false);
+    // A readable asset the port's substitution pack approved stays readable until its stored texels are actually used
+    // (texture_subst::load clears it then); a refused substitution leaves it as the asset says, with its CPU copy.
     tex->readable = t->is_readable;
     tex->filter = t->filter_mode;
     tex->aniso = t->aniso;

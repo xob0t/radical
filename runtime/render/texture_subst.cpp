@@ -29,7 +29,7 @@ struct State {
     std::string digest;           // the manifest's SHA-256, hex
     bool bound = false;           // the data folder requires this very pack (kRequiredName)
     // The run's figures.
-    uint64_t loaded = 0, failed = 0, not_listed = 0, stale = 0, checked = 0;
+    uint64_t loaded = 0, failed = 0, not_listed = 0, stale = 0, checked = 0, approved = 0;
     uint64_t stored_bytes = 0, texel_bytes = 0;
     double read_ms = 0, hash_ms = 0, decode_ms = 0, check_ms = 0;
 };
@@ -69,6 +69,8 @@ gfx::Format device_format(uint8_t f) {
 
 // The asset's own fields against what the pack was made from. Empty if they agree, else the first that doesn't.
 std::string mismatch(const Texture& t, const std::string& stream_name, const serialize::unity::Texture2D& a) {
+    if (bool(t.flags & kApprovedReadable) != a.is_readable)
+        return a.is_readable ? "readable, the pack's not" : "not readable, the pack's approved readable one";
     if (a.name != t.asset_name) return "name '" + a.name + "', the pack's '" + t.asset_name + "'";
     if (uint32_t(a.width) != t.width || uint32_t(a.height) != t.height)
         return "size " + std::to_string(a.width) + "x" + std::to_string(a.height) + ", the pack's " +
@@ -83,7 +85,9 @@ std::string mismatch(const Texture& t, const std::string& stream_name, const ser
         if (a.stream_data.offset != t.data_offset || a.stream_data.size != t.data_size)
             return "stream range " + std::to_string((unsigned long long)a.stream_data.offset) + "+" +
                    std::to_string((unsigned long long)a.stream_data.size);
-    } else if (a.image_data.size != t.data_size) {
+    } else if (a.image_data.size != t.data_size && !(g && g->bound && a.image_data.size == 0)) {
+        // 0 bytes in data bound to the pack: the stager cut the inline texels out, as it leaves out stream files only
+        // listed textures read (docs/texture-subst.md, "Staging without the game's bytes").
         return "image data of " + std::to_string(a.image_data.size) + " bytes";
     }
     return {};
@@ -179,6 +183,14 @@ bool open_for_data(const std::string& data_dir, const std::string& explicit_path
 
 void close() { g.reset(); }
 
+bool approved_readable(const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset) {
+    const long i = g ? g->manifest.find(file, path_id) : -1;
+    if (i < 0 || !asset.is_readable) return false;
+    const Texture& t = g->manifest.textures[size_t(i)];
+    const std::string stream_name = t.stream_file < g->manifest.names.size() ? g->manifest.names[t.stream_file] : "";
+    return (t.flags & kApprovedReadable) && mismatch(t, stream_name, asset).empty();
+}
+
 bool stored_size(const std::string& file, int64_t path_id, int& width, int& height) {
     const long i = g ? g->manifest.find(file, path_id) : -1;
     if (i < 0) return false;
@@ -197,8 +209,8 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     }
     const Texture& t = g->manifest.textures[size_t(i)];
     const std::string stream_name = t.stream_file < g->manifest.names.size() ? g->manifest.names[t.stream_file] : "";
-    if (asset.is_readable) {
-        // The game may read or write its pixels, which stored texels aren't.
+    if (asset.is_readable && !(t.flags & kApprovedReadable)) {
+        // The game may read or write its pixels, which stored texels aren't. Only the port can say it doesn't.
         RERROR("texture-subst", "%s (%s %lld): readable; its own data is read", asset.name.c_str(), file.c_str(),
                (long long)path_id);
         g->failed++;
@@ -280,6 +292,7 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     }
     const double t3 = platform::now();
     g->loaded++;
+    if (t.flags & kApprovedReadable) g->approved++;
     g->stored_bytes += t.stored_size;
     g->texel_bytes += t.texel_bytes;
     g->read_ms += (t1 - t0) * 1000;
@@ -293,14 +306,18 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     tex.stored_height = t.stored_height;
     tex.stored_mips = t.mips;
     tex.dirty = true;
+    // Stored texels aren't the asset's pixels: a readable asset the pack approved becomes not readable now, and not
+    // before (a substitution refused above leaves the asset readable, with its own data).
+    tex.readable = false;
     return Load::Loaded;
 }
 
 void log_run_end() {
     if (!g) return;
-    RLOG("texture-subst", "run: %llu textures from the pack (%.1f MiB read, %.1f MiB of texels; %.0f ms reading, %.0f ms "
-         "SHA-256, %.0f ms decoding), %llu failed (%llu not the pack's asset), %llu loads of textures it doesn't list; "
-         "%s, %llu own texels checked in %.0f ms", (unsigned long long)g->loaded, g->stored_bytes / 1048576.0,
+    RLOG("texture-subst", "run: %llu textures from the pack (%llu of them readable assets the port approved; %.1f MiB "
+         "read, %.1f MiB of texels; %.0f ms reading, %.0f ms SHA-256, %.0f ms decoding), %llu failed (%llu not the "
+         "pack's asset), %llu loads of textures it doesn't list; %s, %llu own texels checked in %.0f ms",
+         (unsigned long long)g->loaded, (unsigned long long)g->approved, g->stored_bytes / 1048576.0,
          g->texel_bytes / 1048576.0, g->read_ms, g->hash_ms, g->decode_ms, (unsigned long long)g->failed,
          (unsigned long long)g->stale, (unsigned long long)g->not_listed, g->bound ? "bound to the data" : "not bound",
          (unsigned long long)g->checked, g->check_ms);

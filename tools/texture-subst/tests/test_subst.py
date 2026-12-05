@@ -96,6 +96,31 @@ class WriterTest(unittest.TestCase):
         with self.assertRaises(subst.SubstError):
             w.add('f', 1, dataclasses.replace(asset(), source_sha256=bytes(32)), subst.RGBA8, 4, 4, 1, b'\0' * 64)
 
+    def test_readable_only_approved(self):
+        readable = dataclasses.replace(asset('r', kind=subst.INLINE), readable=True)
+        texels = b'\0' * 8
+        w = subst.Writer('b')
+        with self.assertRaises(subst.SubstError):
+            w.add('f', 1, readable, subst.DXT1, 4, 4, 1, texels)
+        with self.assertRaises(subst.SubstError):
+            w.add('f', 2, asset('n'), subst.DXT1, 4, 4, 1, texels, approved_readable=True)
+        w.add('f', 1, readable, subst.DXT1, 4, 4, 1, texels, approved_readable=True)
+        w.add('f', 2, asset('n'), subst.DXT1, 4, 4, 1, texels)
+        with tempfile.TemporaryDirectory() as d:
+            data = w.write(d).read_bytes()
+        m = subst.read_manifest(data)
+        self.assertEqual([(r.path_id, r.asset.readable) for r in m.textures], [(1, True), (2, False)])
+        # The flags byte follows data_kind; any other bit is refused, as the engine refuses it.
+        at = data.index(b'\x00\x01\x00\x00\xff\xff\xff\xff') + 1  # texture 0: inline, approved, reserved, no stream
+        bad = bytearray(data)
+        bad[at] = 3
+        with self.assertRaises(subst.SubstError):
+            subst.read_manifest(bytes(bad))
+        bad[at] = 0
+        bad[at + 1] = 1
+        with self.assertRaises(subst.SubstError):
+            subst.read_manifest(bytes(bad))
+
     def test_reader_refuses(self):
         with tempfile.TemporaryDirectory() as d:
             data = self.pack(d).read_bytes()
