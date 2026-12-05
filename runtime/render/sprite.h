@@ -8,6 +8,7 @@
 
 #include "core/object.h"
 #include "render/objects.h"
+#include "gfx/device.h"
 #include "serialize/value.h"
 
 namespace radical::render {
@@ -154,6 +155,20 @@ public:
 
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
+
+// SpriteMask stencil rules (render_camera_scene_components): masks with the same sorting range share a stencil bit
+// (the top four bits; more ranges share the last); a renderer with a mask interaction tests the bits of the ranges
+// that hold its sorting key (back < key <= front).
+struct SpriteMaskRange {
+    int64_t back = INT64_MIN, front = INT64_MAX;  // sorting keys: (layer order << 32) + order; no custom range: all
+    uint8_t bit = 0;
+};
+// The bit of the range (back, front], adding it to `ranges` if it is new.
+uint8_t sprite_mask_range_bit(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front);
+// The stencil test for `interaction` (1 VisibleInsideMask, 2 VisibleOutsideMask) at `key`: false when the renderer
+// can't show (inside, and no range holds it); `out` left disabled when it shows without a test.
+bool sprite_mask_stencil(int32_t interaction, int64_t key, const std::vector<SpriteMaskRange>& ranges,
+                         gfx::StencilState* out);
 
 // Copies the fields every Renderer has (AddComponent and Instantiate copies).
 void copy_renderer_fields(const Renderer* src, Renderer* dst);

@@ -327,6 +327,8 @@ float state_float(const StateValue& sv, const Props& p) {
     return sv.value;
 }
 
+const StencilOverride* g_stencil_override = nullptr;
+
 gfx::PipelineState resolve_state(const PassState& s, const Props& p, bool into_texture) {
     gfx::PipelineState st;
     auto u8 = [&](const StateValue& sv) { return uint8_t(std::lround(state_float(sv, p))); };
@@ -507,6 +509,10 @@ bool prepare_pass(const ShaderData& sd, const ShaderPass& pass, const Props& pro
     prepare_stage(gfx::Stage::Vertex, *vs, env, props, out);
     prepare_stage(gfx::Stage::Fragment, *ps, env, props, out);
     out.state = resolve_state(pass.state, props, env.into_texture);
+    if (g_stencil_override) {
+        out.state.stencil = g_stencil_override->stencil;
+        if (g_stencil_override->color_off) out.state.blend.write_mask = 0;
+    }
     return true;
 }
 
@@ -2437,5 +2443,7 @@ void forget_texture_in_renderer(Texture* t) {
         if (sq.q.texture == t) sq.q.texture = nullptr;
     }
 }
+
+void set_stencil_override(const StencilOverride* override) { g_stencil_override = override; }
 
 }  // namespace radical::render

@@ -245,6 +245,12 @@ if(WIN32)
   add_test(NAME cg_programs COMMAND radical_cg_programs_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
   # against the whole engine with no managed runtime loaded.
+  # SpriteMask's stencil rules: which bit a mask range gets, which test a masked renderer gets.
+  add_executable(radical_sprite_mask_test tests/render/sprite_mask_test.cpp)
+  target_link_libraries(radical_sprite_mask_test PRIVATE radical_runtime)
+  target_compile_options(radical_sprite_mask_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_sprite_mask_test PRIVATE -static)
+  add_test(NAME sprite_mask COMMAND radical_sprite_mask_test)
   add_executable(radical_scene_lifetime_test tests/player/scene_lifetime_test.cpp)
   target_link_libraries(radical_scene_lifetime_test PRIVATE radical_runtime)
   target_compile_options(radical_scene_lifetime_test PRIVATE -Wall -Wextra)
