@@ -9,6 +9,7 @@
 #include "particles/internal.h"
 #include "player/player.h"
 #include "render/material.h"
+#include "render/objects.h"
 #include "render/renderer.h"
 
 namespace radical::particles {
@@ -141,25 +142,13 @@ void ParticleSystemRenderer::compute_local_bounds(Vector3& center, Vector3& exte
     extents = (hi - lo) * 0.5f;
 }
 
-void draw_renderer(const ParticleSystemRenderer* r) {
-    if (!renderer_visible(r)) return;
-    ParticleSystem* ps = system_of(r);
-    const SystemConfig& c = ps->cfg();
-    render::Material* mat = r->active_material(0);
-    if (!mat || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return;
-    if (r->render_mode == 4) {  // Mesh: not drawn
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            RWARN("particles", "ParticleSystemRenderer mesh render mode is not drawn ('%s')",
-                  r->game_object->name.c_str());
-        }
-        return;
-    }
-    Frame f;
-    if (!make_frame(ps, f)) return;
-    const CameraBasis cam = camera_basis(render::current_camera());
+namespace {
 
+// One quad per particle (4 vertices: corners, colours, UVs) in world space into g_pos, g_col and g_uv, facing `cam`.
+// Returns the first sprite of a Sprites-mode texture sheet (its texture draws), or null.
+const render::Sprite* build_quads(const ParticleSystemRenderer* r, const ParticleSystem* ps, const Frame& f,
+                                  const CameraBasis& cam) {
+    const SystemConfig& c = ps->cfg();
     const size_t n = std::min<size_t>(ps->particles.size(), 16383);  // 16-bit indices: 4 vertices each
     // Draw order (sort mode).
     g_order.resize(n);
@@ -365,6 +354,30 @@ void draw_renderer(const ParticleSystemRenderer* r) {
             g_uv.push_back(uvs[i]);
         }
     }
+    return first_sprite;
+}
+
+}  // namespace
+
+void draw_renderer(const ParticleSystemRenderer* r) {
+    if (!renderer_visible(r)) return;
+    ParticleSystem* ps = system_of(r);
+    render::Material* mat = r->active_material(0);
+    if (!mat || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return;
+    if (r->render_mode == 4) {  // Mesh: not drawn
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            RWARN("particles", "ParticleSystemRenderer mesh render mode is not drawn ('%s')",
+                  r->game_object->name.c_str());
+        }
+        return;
+    }
+    Frame f;
+    if (!make_frame(ps, f)) return;
+    const CameraBasis cam = camera_basis(render::current_camera());
+    const render::Sprite* first_sprite = build_quads(r, ps, f, cam);
+
     const size_t quads = g_pos.size() / 4;
     if (quads == 0) return;
     if (g_indices.size() < quads * 6) {
@@ -417,6 +430,53 @@ void draw_renderer(const ParticleSystemRenderer* r) {
     draw.topology = gfx::Topology::Triangles;
     draw.camera_pass_only = true;
     render::submit_transient_draw(draw);
+}
+
+bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t options, render::Mesh* out) {
+    if (!out) return false;
+    out->clear(false);
+    // Unlike drawing, baking ignores whether the renderer is enabled (UI particle components turn the renderers off
+    // and bake them themselves).
+    if (!r || r->is_destroyed() || r->render_mode == 4 || r->render_mode == 5) return true;
+    ParticleSystem* ps = system_of(r);
+    if (!ps || ps->particles.empty()) return true;
+    const Transform* t = r->game_object ? r->game_object->transform() : nullptr;
+    if (!t) return true;
+    Frame f;
+    if (!make_frame(ps, f)) return true;
+    build_quads(r, ps, f, camera_basis(camera));
+    const size_t nv = g_pos.size();
+    if (nv == 0) return true;
+    // The vertices are built in world space; take out what the options leave out of the transform.
+    const bool with_position = (options & 2) != 0, with_rotation_scale = (options & 1) != 0;
+    if (!with_position || !with_rotation_scale) {
+        const Vector3 origin = t->position();
+        const render::Matrix4 to_local = render::transform_local_to_world(t).inverse();
+        for (Vector3& v : g_pos) {
+            if (with_rotation_scale) v = v - origin;                // rotated and scaled, about the origin
+            else v = to_local.point(v) + (with_position ? origin : Vector3{0, 0, 0});
+        }
+    }
+    static std::vector<uint8_t> colors;
+    colors.resize(nv * 4);
+    for (size_t i = 0; i < nv; i++) {
+        const Color& c = g_col[i];
+        const float ch[4] = {c.r, c.g, c.b, c.a};
+        for (int k = 0; k < 4; k++) colors[i * 4 + k] = uint8_t(std::lround(std::clamp(ch[k], 0.0f, 1.0f) * 255.0f));
+    }
+    static std::vector<uint32_t> indices;
+    indices.resize(nv / 4 * 6);
+    for (size_t q = 0; q < nv / 4; q++) {
+        const uint32_t b = uint32_t(q * 4);
+        uint32_t* ix = &indices[q * 6];
+        ix[0] = b; ix[1] = b + 1; ix[2] = b + 2;
+        ix[3] = b; ix[4] = b + 2; ix[5] = b + 3;
+    }
+    out->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(g_pos.data()), int(nv), true);
+    out->set_channel(3, gfx::AttribFormat::UNorm8, 4, colors.data(), int(nv));
+    out->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(g_uv.data()), int(nv));
+    out->set_indices(-1, 0, indices.data(), int(indices.size()), true, 0);
+    return true;
 }
 
 }  // namespace radical::particles

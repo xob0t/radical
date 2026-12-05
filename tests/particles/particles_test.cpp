@@ -9,15 +9,18 @@
 // - a stop action is dropped when the system plays again; world-space emission spreads along the emitter's path;
 //   birth sub-emitters emit over time along their particle; a death sub-emitter's bursts wait for their time; the
 //   start frame is a fraction of the sheet; inherited velocity over sub-stepped frames; gravity random per particle;
-//   update() looks only at systems on active GameObjects.
+//   update() looks only at systems on active GameObjects;
+// - BakeMesh: a disabled renderer's quads, in world or local space as the options say.
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #include "core/object.h"
 #include "particles/internal.h"
 #include "particles/particles.h"
 #include "player/player.h"
+#include "render/objects.h"
 
 using namespace radical;
 using namespace radical::particles;
@@ -695,6 +698,39 @@ int main() {
         expect(active_system_count() == before + 1 && ps->playing, "activation adds a system to the update list");
         player::set_active(go, false);
         expect(active_system_count() == before, "deactivation removes it");
+    }
+    {
+        // BakeMesh: one 2-unit particle at an emitter at (10, 0, 0), its renderer off (as UI particle components
+        // leave it); a null camera faces down +z.
+        ParticleSystem* ps = make_system("bake", {10, 0, 0});
+        ps->edit().main.start_size = MinMaxCurve(2.0f);
+        auto* r = new ParticleSystemRenderer();
+        ps->game_object->add_component(r);
+        r->enabled = false;
+        play(ps);
+        emit(ps, 1);
+        auto* mesh = new render::Mesh();
+        auto positions = [&] {
+            std::vector<uint8_t> raw;
+            mesh->get_channel(0, gfx::AttribFormat::Float32, 3, raw);
+            std::vector<Vector3> v(raw.size() / sizeof(Vector3));
+            if (!v.empty()) std::memcpy(v.data(), raw.data(), raw.size());
+            return v;
+        };
+        bake_mesh(r, nullptr, 3, mesh);
+        std::vector<Vector3> v = positions();
+        std::vector<uint32_t> idx;
+        mesh->get_indices(0, false, idx);
+        expect(v.size() == 4 && idx.size() == 6 && mesh->has_channel(3) && mesh->has_channel(4),
+               "BakeMesh: a quad (4 vertices, colours, uvs, 2 triangles) per particle, renderer disabled or not");
+        expect(v.size() == 4 && near(v[0].x, 9) && near(v[0].y, -1) && near(v[2].x, 11) && near(v[2].y, 1),
+               "BakeMesh with BakePosition | BakeRotationAndScale: world space");
+        bake_mesh(r, nullptr, 0, mesh);
+        v = positions();
+        expect(v.size() == 4 && near(v[0].x, -1) && near(v[2].x, 1), "BakeMesh with Default: the transform's local space");
+        r->render_mode = 5;
+        bake_mesh(r, nullptr, 3, mesh);
+        expect(mesh->vertex_count() == 0, "BakeMesh with render mode None: an empty mesh");
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
