@@ -1293,11 +1293,25 @@ def resolve_replacement_references(p, asm):
         dirs = [p.rewind_out / "assemblies"]
     else:
         raise Refused(f"{asm.name}'s replacement needs --unity")
+    # A pack assembly built from a replacement earlier in the pack's order is referenced as built (in p.il, which the
+    # repair stage fills in that order), so one replacement can use the types another adds. Before the repair stage
+    # has made p.il, the shipped copy stands in.
+    earlier = set()
+    if p.pack:
+        for x in p.pack.assemblies:
+            if x.name == asm.name:
+                break
+            if x.replacement:
+                earlier.add(f"{x.name}.dll".lower())
     out = []
     for r in asm.replacement.references:
         if not packs.REFERENCE.fullmatch(r) or not packs.safe_file_name(r):
             raise Refused(f"{asm.name}'s replacement references {r!r}, which is not a .dll file name")
         hit = None
+        built = p.il / r
+        if r.lower() in earlier and built.is_file():
+            out.append(built.resolve())
+            continue
         for d in dirs:
             f = d / r
             if f.is_file():
