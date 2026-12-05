@@ -8,6 +8,7 @@
 #include <strings.h>
 #include <map>
 #include <unordered_map>
+#include <vector>
 
 #include "core/log.h"
 #include "core/sha256.h"
@@ -1478,10 +1479,22 @@ void camera_screen_point_to_ray(const Camera* c, float x, float y, Vector3& orig
 
 Matrix4 transform_local_to_world(const Transform* t) {
     if (!t) return Matrix4::identity();
-    // Build chain from root down so parent non-uniform scale & rotation compose identically to Unity.
-    const Transform* chain[64];
+    // Composed root first, so parent non-uniform scale & rotation compose identically to Unity. Every ancestor
+    // counts, however deep: a sprite's bone chain can nest a hundred transforms (64 fit without allocating).
+    const Transform* small[64];
+    std::vector<const Transform*> big;
+    const Transform** chain = small;
     int n = 0;
-    for (const Transform* cur = t; cur && n < 64; cur = cur->parent) chain[n++] = cur;
+    for (const Transform* cur = t; cur; cur = cur->parent) {
+        if (n == 64) {
+            big.assign(small, small + 64);
+            for (const Transform* up = cur; up; up = up->parent) big.push_back(up);
+            chain = big.data();
+            n = int(big.size());
+            break;
+        }
+        small[n++] = cur;
+    }
     Matrix4 m = Matrix4::identity();
     for (int i = n - 1; i >= 0; i--) {
         const Transform* c = chain[i];

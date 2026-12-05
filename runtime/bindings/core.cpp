@@ -18,6 +18,7 @@
 #include "core/profile.h"
 #include "player/player.h"
 #include "render/matrix.h"
+#include "render/renderer.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -711,18 +712,7 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(Sys
     return managed::return_object(cur);
 }
 
-static render::Matrix4 compute_local_to_world(const Transform* t) {
-    if (!t) return render::Matrix4::identity();
-    const Transform* chain[64];
-    int n = 0;
-    for (const Transform* cur = t; cur && n < 64; cur = cur->parent) chain[n++] = cur;
-    render::Matrix4 m = render::Matrix4::identity();
-    for (int i = n - 1; i >= 0; i--) {
-        const Transform* c = chain[i];
-        m = m * render::Matrix4::trs(c->effective_local_position(), c->local_rotation, c->local_scale);
-    }
-    return m;
-}
+static render::Matrix4 compute_local_to_world(const Transform* t) { return render::transform_local_to_world(t); }
 
 RADICAL_ICALL("UnityEngine.Transform::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               transform_get_l2w, (intptr_t self, render::Matrix4* ret)) {
