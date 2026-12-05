@@ -36,6 +36,10 @@ struct Registration {
     bool used = false;
 };
 
+// TEST-ONLY: the implementation registered under an icall's full name, or null; for unit tests that call an icall
+// without a managed runtime.
+void* registered_for_test(const char* name);
+
 // An implementation timed: the same parameters and result, so the same calling convention.
 template <auto F> struct Timed;
 template <class R, class... A, R (*F)(A...)> struct Timed<F> {
