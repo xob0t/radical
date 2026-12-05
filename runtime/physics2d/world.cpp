@@ -752,6 +752,37 @@ void structural() {
     for (Collider2D* c : colliders) update_collider(c);
 }
 
+// Wakes the collider's body and every body whose fixtures overlap its fixtures: a contact that a shape change makes
+// or breaks (a trigger made solid, a hitbox grown or shrunk) only happens between awake bodies in Box2D.
+void wake_overlapping(Collider2D* c) {
+    if (!c->host || !g_world) return;
+    if (c->host->GetType() != b2_staticBody) c->host->SetAwake(true);
+    struct Cb final : b2QueryCallback {
+        b2Body* self = nullptr;
+        bool ReportFixture(b2Fixture* f) override {
+            b2Body* b = f->GetBody();
+            if (b != self && b->GetType() != b2_staticBody) b->SetAwake(true);
+            return true;
+        }
+    } cb;
+    cb.self = c->host;
+    for (b2Fixture* f : c->fixtures)
+        for (int32 i = 0; i < f->GetShape()->GetChildCount(); i++) g_world->QueryAABB(&cb, f->GetAABB(i));
+}
+
+// A collider's fixtures made again for its new shape, waking what its old and new shapes touch.
+void rebuild_shape(Collider2D* c) {
+    if (!c->host || !g_world) return;
+    wake_overlapping(c);
+    Rigidbody2D* rb = rigidbody_of(c);
+    destroy_fixtures(c);
+    build_fixtures(c, rb);
+    wake_overlapping(c);
+}
+
+// Colliders whose shape changed without a rebuild yet (an animated hitbox), by instance id.
+std::vector<int32_t> g_shape_pending;
+
 void pose_sync() {
     for (Rigidbody2D* rb : g_bodies) {
         if (!rb->body) continue;
@@ -782,7 +813,9 @@ void pose_sync() {
             if (!rb) continue;
             host_pose = rb->synced;
         }
-        if (c->built_version != c->shape_version || affine_differs(relative_to(host_pose, w), c->built_relative)) {
+        if (c->built_version != c->shape_version) {
+            rebuild_shape(c);
+        } else if (affine_differs(relative_to(host_pose, w), c->built_relative)) {
             destroy_fixtures(c);
             build_fixtures(c, rb);
         } else if (c->game_object->layer != c->built_layer) {
@@ -798,6 +831,7 @@ void sync(bool poses) {
         ensure_world();
     }
     structural();
+    apply_pending_shapes();
     if (poses) pose_sync();
 }
 
@@ -1080,8 +1114,11 @@ void make_events(const std::unordered_map<uint64_t, Pair>& now) {
             if (!g_settings.callbacks_on_disable) {
                 Collider2D* a = live_collider(p.a);
                 Collider2D* b = live_collider(p.b);
-                if (!detail::in_world(a) || !detail::in_world(b) || a->epoch != p.epoch_a || b->epoch != p.epoch_b)
-                    continue;  // disabled, destroyed or re-enabled: no Exit
+                // Disabled, destroyed or re-enabled: no Exit. An enabled collider whose shape is empty (a hitbox
+                // animated to zero size has no fixtures) still ends its contacts with an Exit.
+                auto present = [](const Collider2D* c) { return c && c->host && c->host->IsEnabled(); };
+                if (!present(a) || !present(b) || a->epoch != p.epoch_a || b->epoch != p.epoch_b)
+                    continue;
             }
             Event e;
             e.kind = triggers ? EventKind::TriggerExit : EventKind::CollisionExit;
@@ -1460,11 +1497,18 @@ void body_changed(Rigidbody2D* rb, bool material) {
 void collider_changed(Collider2D* c, bool now) {
     if (!c) return;
     c->changed();
-    if (now && c->host && g_world) {
-        Rigidbody2D* rb = rigidbody_of(c);
-        destroy_fixtures(c);
-        build_fixtures(c, rb);
-    }
+    if (now && c->host && g_world) rebuild_shape(c);
+    else if (!now) g_shape_pending.push_back(c->instance_id);
+}
+
+void apply_pending_shapes() {
+    if (g_shape_pending.empty() || !g_world) return;
+    std::vector<int32_t> ids;
+    ids.swap(g_shape_pending);
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    for (int32_t id : ids)
+        if (Collider2D* c = live_collider(id); c && c->host && c->built_version != c->shape_version) rebuild_shape(c);
 }
 
 const std::vector<Event>& last_events() { return g_events; }

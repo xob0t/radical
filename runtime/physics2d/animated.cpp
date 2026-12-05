@@ -1,7 +1,9 @@
 // The Collider2D properties an Animator can drive (anim::register_float_property), by their serialized names: games
-// size and move attack hitboxes with animation curves. A write that changes the value bumps the collider's
-// shape_version, and the next sync before the step rebuilds that collider's fixtures; an unchanged value (an animator
-// writes every frame) costs nothing. m_Enabled goes through player::set_behaviour_enabled (animator.cpp).
+// size and move attack hitboxes with animation curves. A write that changes the value queues the collider's rebuild
+// (collider_changed(c, false)), which the next sync, query or auto-mass read applies, waking the bodies the old and
+// new shapes touch; an unchanged value (an animator writes every frame) costs nothing. m_Enabled goes through
+// player::set_behaviour_enabled (animator.cpp). A CompositeCollider2D's own properties aren't bound: Radical doesn't
+// build composite geometry from them, so animating them would change nothing.
 #include "animation/animation.h"
 #include "physics2d/physics2d.h"
 
@@ -14,14 +16,14 @@ Collider2D* col(Component* c) { return static_cast<Collider2D*>(c); }
 void set(Component* c, float& field, float v) {
     if (field == v) return;
     field = v;
-    col(c)->changed();
+    collider_changed(col(c), false);
 }
 
 void set_flag(Component* c, bool& field, float v) {
     const bool on = v > 0.5f;
     if (field == on) return;
     field = on;
-    col(c)->changed();
+    collider_changed(col(c), false);
 }
 
 #define COLLIDER_PROP(cls, name, field)                                                     \
@@ -54,7 +56,6 @@ const bool g_registered = [] {
     COMMON(PolygonCollider2D);
     COMMON(EdgeCollider2D);
     COLLIDER_PROP(EdgeCollider2D, "m_EdgeRadius", edge_radius);
-    COMMON(CompositeCollider2D);
     return true;
 }();
 
