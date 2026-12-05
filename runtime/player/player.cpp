@@ -1071,8 +1071,25 @@ int32_t native_id(Il2CppObject* obj) {
 }
 
 // An AnimationTrack's clips (AnimationPlayableAssets) or, with none, its recorded infinite clip: one layer.
-std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppObject* track_obj, double& max_end) {
+// Where an AnimationTrack's root transform offsets come from (anim::TrackOffsetSource): its top-level track's offset
+// mode and transform, read from Timeline 1.8's serialized fields (rotations as m_EulerAngles).
+anim::TrackOffsetSource read_offset_source(Il2CppObject* top_track, const Animator* animator) {
+    anim::TrackOffsetSource src;
+    read_field_val(top_track, "m_TrackOffset", &src.track_offset);
+    read_field_val(top_track, "m_Position", &src.position);
+    read_field_val(top_track, "m_EulerAngles", &src.euler);
+    src.has_controller = animator && animator->controller;
+    return src;
+}
+
+// One AnimationTrack's clips (the track itself or one of its override tracks), with the root offsets from `offsets`
+// (the top-level track's source) over each clip's own.
+std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppObject* track_obj, double& max_end,
+                                                                        const anim::TrackOffsetSource& offsets) {
     std::vector<PlayableDirector::AnimationClipState> out;
+    auto compose = [&](PlayableDirector::AnimationClipState& c, const Vector3& clip_pos, const Vector3& clip_euler) {
+        c.root_offset = anim::timeline_root_offset(offsets, clip_pos, clip_euler, c.offset_pos, c.offset_rot);
+    };
     Il2CppObject* clips_list = nullptr;
     read_field_val(track_obj, "m_Clips", &clips_list);
     for (Il2CppObject* clip_obj : read_list_refs(clips_list)) {
@@ -1114,6 +1131,15 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
         Il2CppObject* anim_clip = nullptr;
         read_field_val(asset, "m_Clip", &anim_clip);
         read_field_val(asset, "m_Loop", &c.loop);
+        {
+            Vector3 pos{0, 0, 0}, euler{0, 0, 0};
+            uint8_t remove_start = 1;
+            read_field_val(asset, "m_Position", &pos);
+            read_field_val(asset, "m_EulerAngles", &euler);
+            read_field_val(asset, "m_RemoveStartOffset", &remove_start);
+            compose(c, pos, euler);
+            c.remove_start = remove_start != 0;
+        }
         c.clip_id = native_id(anim_clip);
         if (c.clip_id && dur > 0.0) out.push_back(c);
     }
@@ -1131,6 +1157,12 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
             c.pre_time = c.post_time = std::numeric_limits<double>::infinity();
             c.clip_id = clip->instance_id;
             c.loop = 2;
+            {  // this track's recorded clip offsets, without removing its start (AnimationTrack's infinite playable)
+                Vector3 pos{0, 0, 0}, euler{0, 0, 0};
+                read_field_val(track_obj, "m_InfiniteClipOffsetPosition", &pos);
+                read_field_val(track_obj, "m_InfiniteClipOffsetEulerAngles", &euler);
+                compose(c, pos, euler);
+            }
             if (c.end > max_end) max_end = c.end;
             out.push_back(c);
         }
@@ -1153,7 +1185,8 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
                 animator = static_cast<Animator*>(c);
                 break;
             }
-    st.layers.push_back(parse_animation_layer(track_obj, max_end));
+    const anim::TrackOffsetSource offsets = read_offset_source(track_obj, animator);
+    st.layers.push_back(parse_animation_layer(track_obj, max_end, offsets));
     std::vector<Il2CppObject*> pending;
     Il2CppObject* children_list = nullptr;
     read_field_val(track_obj, "m_Children", &children_list);
@@ -1163,7 +1196,7 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
         uint8_t muted = 0;
         read_field_val(child, "m_Muted", &muted);
         if (muted || !track_is(child, "AnimationTrack")) continue;
-        st.layers.push_back(parse_animation_layer(child, max_end));
+        st.layers.push_back(parse_animation_layer(child, max_end, offsets));  // the parent's mode and transform
     }
     if (animator && !animator->destroying) {
         st.animator_id = animator->instance_id;
@@ -1199,7 +1232,12 @@ void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
                 } else {
                     local = std::clamp(local, 0.0, len);
                 }
-                samples.push_back({c.clip_id, float(local), w});
+                anim::TimelineSample smp{c.clip_id, float(local), w};
+                smp.root_offset = c.root_offset;
+                smp.remove_start = c.remove_start;
+                smp.offset_pos = c.offset_pos;
+                smp.offset_rot = c.offset_rot;
+                samples.push_back(smp);
             }
             it->second.push_back(std::move(samples));
         }

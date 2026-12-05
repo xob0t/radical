@@ -145,6 +145,15 @@ struct AnimatorRuntime {
     bool was_active = false;
     std::vector<Slot> slots;
     std::unordered_map<int32_t, std::vector<int32_t>> clip_slots;  // clip instance id -> slot per binding (-1 none)
+    // Timeline root offsets: per clip, its root position / rotation bindings and their first-frame values (sampled
+    // once), and the root Transform's position and rotation slots (-2 not looked up yet, -1 none).
+    struct RootClipInfo {
+        int32_t pos_bi = -1, rot_bi = -1;
+        Vector3 p0{0, 0, 0};
+        Quaternion q0{0, 0, 0, 1};
+    };
+    std::unordered_map<int32_t, RootClipInfo> root_clips;
+    int32_t root_pos_slot = -2, root_rot_slot = -2;
     std::unordered_map<std::string, int32_t> slot_keys;            // a slot's target and property -> its index
     std::unordered_map<uint32_t, int32_t> paths;                   // path hash -> Transform instance id
     std::vector<int32_t> renderers;                                // culling
@@ -2099,6 +2108,77 @@ void apply_timeline(Animator* a) {
             if (d.bindings.empty()) continue;
             values.resize(d.curve_count());
             d.sample(smp.time, values.data());
+            // Timeline's root transform offsets (TimelineSample.root_offset): the root's position and rotation become
+            // offset_pos + offset_rot * value, each channel the clip doesn't key starting from the root's rest value.
+            int32_t root_ps = -1, root_qs = -1;
+            Vector3 root_pos{0, 0, 0};
+            Quaternion root_rot{0, 0, 0, 1};
+            if (smp.root_offset) {
+                auto root_value = [&](const float* vals, const Binding& b, Vector3& p, Quaternion& q) {
+                    const float* c = &vals[b.first_curve];
+                    if (b.attribute == kTransformPosition) p = {c[0], c[1], c[2]};
+                    else if (b.attribute == kTransformRotation) q = {c[0], c[1], c[2], c[3]};
+                    else q = euler_to_quat(c[0], c[1], c[2]);
+                };
+                auto ri_it = rt.root_clips.find(clip->instance_id);
+                if (ri_it == rt.root_clips.end()) {
+                    AnimatorRuntime::RootClipInfo info;
+                    for (size_t bi = 0; bi < d.bindings.size(); bi++) {
+                        const Binding& b = d.bindings[bi];
+                        if (b.type_id != 4 || b.path != 0 || b.is_pptr) continue;
+                        if (b.attribute == kTransformPosition) info.pos_bi = int32_t(bi);
+                        else if (b.attribute == kTransformRotation || b.attribute == kTransformEuler) info.rot_bi = int32_t(bi);
+                    }
+                    if (info.pos_bi >= 0 || info.rot_bi >= 0) {
+                        std::vector<float> first(d.curve_count());
+                        d.sample(0.0f, first.data());  // clip-local, as the timeline samples it
+                        if (info.pos_bi >= 0) root_value(first.data(), d.bindings[size_t(info.pos_bi)], info.p0, info.q0);
+                        if (info.rot_bi >= 0) root_value(first.data(), d.bindings[size_t(info.rot_bi)], info.p0, info.q0);
+                    }
+                    ri_it = rt.root_clips.emplace(clip->instance_id, info).first;
+                }
+                const AnimatorRuntime::RootClipInfo& ri = ri_it->second;
+                // AnimationPlayableAsset.HasRootTransforms: a clip that animates neither the root's position nor its
+                // rotation gets no offset.
+                const bool has_root = ri.pos_bi >= 0 || ri.rot_bi >= 0;
+                auto root_slot = [&](int32_t& cached, uint32_t attr, Kind kind) {
+                    if (cached == -2) {
+                        Binding b;
+                        b.path = 0;
+                        b.type_id = 4;
+                        b.attribute = attr;
+                        b.curves = attr == kTransformRotation ? 4 : 3;
+                        cached = bind_one(a, rt, d, b);
+                    }
+                    return cached >= 0 && rt.slots[size_t(cached)].kind == kind ? cached : -1;
+                };
+                root_ps = has_root ? root_slot(rt.root_pos_slot, kTransformPosition, Kind::Position) : -1;
+                root_qs = has_root ? root_slot(rt.root_rot_slot, kTransformRotation, Kind::Rotation) : -1;
+                Vector3 rest_p{0, 0, 0};
+                Quaternion rest_q{0, 0, 0, 1};
+                if (root_ps >= 0) {
+                    const float* dv = rt.slots[size_t(root_ps)].def;
+                    rest_p = {dv[0], dv[1], dv[2]};
+                }
+                if (root_qs >= 0) {
+                    const float* dv = rt.slots[size_t(root_qs)].def;
+                    rest_q = {dv[0], dv[1], dv[2], dv[3]};
+                }
+                root_pos = rest_p;
+                root_rot = rest_q;
+                if (ri.pos_bi >= 0) root_value(values.data(), d.bindings[size_t(ri.pos_bi)], root_pos, root_rot);
+                if (ri.rot_bi >= 0) root_value(values.data(), d.bindings[size_t(ri.rot_bi)], root_pos, root_rot);
+                if (smp.remove_start) {  // keyed channels relative to the clip's first frame; unkeyed ones stay at rest
+                    const Quaternion q0 = ri.rot_bi >= 0 ? ri.q0 : Quaternion{0, 0, 0, 1};
+                    const Quaternion inv0{-q0.x, -q0.y, -q0.z, q0.w};
+                    if (ri.pos_bi >= 0)
+                        root_pos = rotate(inv0, {root_pos.x - ri.p0.x, root_pos.y - ri.p0.y, root_pos.z - ri.p0.z});
+                    if (ri.rot_bi >= 0) root_rot = inv0 * root_rot;
+                }
+                const Vector3 r = rotate(smp.offset_rot, root_pos);
+                root_pos = {smp.offset_pos.x + r.x, smp.offset_pos.y + r.y, smp.offset_pos.z + r.z};
+                root_rot = smp.offset_rot * root_rot;
+            }
             for (size_t bi = 0; bi < d.bindings.size() && bi < cs->second.size(); bi++) {
                 const int32_t si = cs->second[bi];
                 if (si < 0) continue;
@@ -2107,6 +2187,7 @@ void apply_timeline(Animator* a) {
                 const Binding& b = d.bindings[bi];
                 float v[4] = {0, 0, 0, 0};
                 int32_t obj = 0;
+                if (si == root_ps || si == root_qs) continue;  // written below, with the offsets
                 if (b.is_pptr) {
                     Object* o = d.resolve_pptr(int32_t(std::lround(values[b.first_curve])));
                     obj = o ? o->instance_id : 0;
@@ -2120,6 +2201,19 @@ void apply_timeline(Animator* a) {
                 }
                 if (s.layer_stamp != layer_stamp) touched.push_back(si);
                 accumulate(s, layer_stamp, v, nullptr, smp.weight, b.is_pptr, obj, 0);
+            }
+            if (root_ps >= 0) {
+                Slot& s = rt.slots[size_t(root_ps)];
+                const float v[4] = {root_pos.x, root_pos.y, root_pos.z, 0};
+                if (s.layer_stamp != layer_stamp) touched.push_back(root_ps);
+                accumulate(s, layer_stamp, v, nullptr, smp.weight, false, 0, 0);
+            }
+            if (root_qs >= 0) {
+                Slot& s = rt.slots[size_t(root_qs)];
+                float v[4] = {root_rot.x, root_rot.y, root_rot.z, root_rot.w};
+                normalize_quat(v);
+                if (s.layer_stamp != layer_stamp) touched.push_back(root_qs);
+                accumulate(s, layer_stamp, v, nullptr, smp.weight, false, 0, 0);
             }
         }
         for (int32_t si : touched) {
