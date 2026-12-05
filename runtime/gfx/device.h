@@ -320,6 +320,12 @@ public:
     virtual bool read_pixels(Texture* t, int x, int y, int width, int height, std::vector<uint8_t>& rgba) = 0;
     // Copies one texture's whole mip 0 into another of the same size and format.
     virtual void copy_texture(Texture* src, Texture* dst) = 0;
+    // GrabPass: copies the back buffer as drawn so far into `dst` (RGBA8, the back buffer's size), between draws of
+    // a frame. False where the device can't (sceGxm: the scene in progress isn't in memory until it ends; grabs
+    // there leave the grab texture unset).
+    virtual bool copy_backbuffer(Texture* /*dst*/) { return false; }
+    // Whether copy_texture can copy a render target mid-frame, as GrabPass needs (sceGxm: no, as above).
+    virtual bool grabs() const { return false; }
 };
 
 // What the backend did, for the stats log. Backends keep these up to date.

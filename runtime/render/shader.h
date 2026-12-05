@@ -152,6 +152,9 @@ struct ShaderPass {
     PassState state;
     StageProgram vs, ps;
     std::string use_name;
+    // GrabPass: the texture it grabs the target into, which later passes sample by that name. Empty: _GrabTexture,
+    // grabbed again for every object; named: grabbed once per frame (per target), for the first object to use it.
+    std::string grab_name;
 };
 
 struct SubShader {
