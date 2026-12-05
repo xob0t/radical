@@ -62,6 +62,7 @@ enum class ClassID : int32_t {
     Grid = 156049354,
     TilemapRenderer = 483693784,
     SpriteShapeRenderer = 1971053207,
+    LineRenderer = 120,
     Tilemap = 1839735485,
     // Physics2D (runtime/physics2d).
     Rigidbody2D = 50,

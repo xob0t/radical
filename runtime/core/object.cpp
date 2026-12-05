@@ -180,6 +180,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::Grid: return "Grid";
         case ClassID::TilemapRenderer: return "TilemapRenderer";
         case ClassID::SpriteShapeRenderer: return "SpriteShapeRenderer";
+        case ClassID::LineRenderer: return "LineRenderer";
         case ClassID::Tilemap: return "Tilemap";
         case ClassID::Rigidbody2D: return "Rigidbody2D";
         case ClassID::CircleCollider2D: return "CircleCollider2D";
@@ -413,6 +414,7 @@ bool Object::is_component() const {
         case ClassID::Tilemap:
         case ClassID::TilemapRenderer:
         case ClassID::SpriteShapeRenderer:
+        case ClassID::LineRenderer:
             return true;
         case ClassID::Placeholder:
             return static_cast<const Placeholder*>(this)->component;

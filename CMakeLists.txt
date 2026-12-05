@@ -353,6 +353,12 @@ if(WIN32)
   target_compile_options(radical_camera_lens_test PRIVATE -Wall -Wextra)
   target_link_options(radical_camera_lens_test PRIVATE -static)
   add_test(NAME camera_lens COMMAND radical_camera_lens_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # LineRenderer's strip and icalls (render/line.h).
+  add_executable(radical_line_test tests/render/line_test.cpp)
+  target_link_libraries(radical_line_test PRIVATE radical_runtime)
+  target_compile_options(radical_line_test PRIVATE -Wall -Wextra)
+  target_link_options(radical_line_test PRIVATE -static)
+  add_test(NAME line_renderer COMMAND radical_line_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # Mesh assets from a synthetic serialized mesh (render/mesh_decode.h).
   add_executable(radical_mesh_decode_test tests/render/mesh_decode_test.cpp)
   target_link_libraries(radical_mesh_decode_test PRIVATE radical_runtime)
