@@ -989,7 +989,8 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::ClearGenericBinding_Injec
 }
 
 // The exposed-reference table: ExposedReference<T>.Resolve(director) asks it for the object a name stands for.
-// Values are instance ids, so a destroyed object resolves to null.
+// Values are instance ids: a name whose object was destroyed (or never loaded) reports idValid false, so Resolve
+// falls back to the reference's default value.
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetReferenceValue_Injected(System.IntPtr,UnityEngine.PropertyName&,System.Boolean&)",
               intptr_t, director_get_reference_value, (intptr_t self, const int32_t* name, bool* valid)) {
     if (valid) *valid = false;
@@ -997,8 +998,10 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetReferenceValue_Injecte
     if (!pd || !name) return 0;
     for (const auto& e : pd->exposed_references) {
         if (e.name_id != *name) continue;
+        Object* o = e.value_id ? find_object(e.value_id) : nullptr;
+        if (!o || o->destroying) return 0;
         if (valid) *valid = true;
-        return managed::return_object(e.value_id ? find_object(e.value_id) : nullptr);
+        return managed::return_object(o);
     }
     return 0;
 }
@@ -1026,10 +1029,10 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::ClearReferenceValue_Injec
     refs.erase(std::remove_if(refs.begin(), refs.end(), [&](const auto& e) { return e.name_id == *name; }), refs.end());
 }
 
-// new PropertyName(string): the same ids the serialized names get (core/property_name.h).
+// new PropertyName(string): a name, hashed (core/property_name.h).
 RADICAL_ICALL("UnityEngine.PropertyNameUtils::PropertyNameFromString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.PropertyName&)",
               void, property_name_from_string, (const managed::ManagedSpanWrapper* name, int32_t* ret)) {
-    if (ret) *ret = property_name_id(managed::to_utf8(name));
+    if (ret) *ret = property_name_hash(managed::to_utf8(name));
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::RebuildGraph_Injected(System.IntPtr)", void,

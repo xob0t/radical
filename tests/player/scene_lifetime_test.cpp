@@ -4,7 +4,7 @@
 // - managed::wrapper_of / return_object / bind_wrapper refuse retired (graveyard) objects;
 // - Animator::avatar is held by instance id and reads null once the avatar is retired;
 // - still_referenced_scene_objects() keeps what survivors reach through native references, transitively (a director
-//   binding's material and its shader and texture, an animator's override controller, its base controller and clips,
+//   binding's material and its shader and texture, what its exposed references name, an animator's override controller, its base controller and clips,
 //   camera targets, global shader textures, MaterialPropertyBlock textures), and never treats a doomed object (an
 //   embedded ScriptableObject, a doomed material) as a root;
 // - scene unload reclaims only the scene file's objects that were never wrapped and aren't natively reachable, and
@@ -123,13 +123,16 @@ int main() {
         auto* embedded_so = new MonoBehaviour();  // a ScriptableObject embedded in the scene file: no GameObject
         auto* so_target = new render::Texture2D();
         auto* block_tex = new render::Texture2D();
+        auto* exposed = new MonoBehaviour();  // what a director's exposed reference names (a shot's camera)
+        exposed->game_object = nullptr;
         std::vector<Object*> doomed = {shader,     tex,         mat,       lonely,        doomed_tex, doomed_mat,
                                        rt,         clip,        base,      override_clip, aoc,        avatar,
-                                       global_tex, embedded_so, so_target, block_tex};
+                                       global_tex, embedded_so, so_target, block_tex,     exposed};
 
         // Survivors.
         auto* pd = new PlayableDirector();
         pd->scene_bindings.push_back({0, mat->instance_id});
+        pd->exposed_references.push_back({-1188503878, exposed->instance_id});
         auto* cam = new Camera();
         cam->target_texture = rt;
         auto* anim = new Animator();
@@ -143,6 +146,7 @@ int main() {
         const std::unordered_set<Object*> kept = player::still_referenced_scene_objects(doomed);
         auto has = [&](Object* o) { return kept.count(o) != 0; };
         expect(has(mat), "a director binding keeps the scene's material");
+        expect(has(exposed), "a director's exposed reference keeps what it names");
         expect(has(shader) && has(tex), "a kept material keeps its shader and its texture");
         expect(has(rt), "a surviving camera keeps its target texture");
         expect(has(aoc) && has(base) && has(clip) && has(override_clip),
@@ -153,7 +157,7 @@ int main() {
         expect(!has(lonely), "an unreferenced texture is reclaimed");
         expect(!has(doomed_mat) && !has(doomed_tex), "a doomed material is not a root for its texture");
         expect(!has(embedded_so) && !has(so_target), "an embedded ScriptableObject is reclaimed, and is not a root");
-        expect(kept.size() == 11, "nothing else is kept");
+        expect(kept.size() == 12, "nothing else is kept");
 
         // A destroyed texture is cleared from the blocks that hold it.
         auto* gone_tex = new render::Texture2D();

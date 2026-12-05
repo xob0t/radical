@@ -2831,6 +2831,7 @@ void for_each_native_ref(Object* o, F&& f) {
                 by_id(b.key_id);
                 by_id(b.value_id);
             }
+            for (const PlayableDirector::ExposedReference& e : pd->exposed_references) by_id(e.value_id);
             break;
         }
         case ClassID::AudioSource:

@@ -158,7 +158,7 @@ Object* load_playable_director(ser::ObjectHandle h) {
     }
     for (const u::PlayableDirector::ExposedReference& e : d->exposed_references.references) {
         Object* v = load(h.file, e.value);
-        pd->exposed_references.push_back({property_name_id(e.name), v ? v->instance_id : 0});
+        pd->exposed_references.push_back({serialized_property_name_id(e.name), v ? v->instance_id : 0});
     }
     attach(h, d->game_object);
     return pd;

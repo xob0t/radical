@@ -460,7 +460,7 @@ private:
             case Kind::PropertyName: {
                 std::string s;
                 if (!r_.aligned_string(s)) return fail(path, "bad PropertyName string");
-                const int32_t id = property_name_id(s);
+                const int32_t id = serialized_property_name_id(s);
                 std::memcpy(slot, &id, sizeof id);
                 if (text) *text = "PropertyName(" + s + ")";
                 return true;

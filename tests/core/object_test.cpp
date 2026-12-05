@@ -97,14 +97,17 @@ int main() {
     using namespace radical;
 
     // 0. PropertyName ids: a player build serializes a PropertyName as its decimal id, which reads back as itself;
-    //    any other name hashes, the same way every time.
-    expect(property_name_id("-1188503878") == -1188503878, "PropertyName: a negative decimal string is its id");
-    expect(property_name_id("756468500") == 756468500, "PropertyName: a decimal string is its id");
-    expect(property_name_id("") == 0, "PropertyName: the empty name is 0");
-    expect(property_name_id("MainCamera") == property_name_id(std::string("Main") + "Camera") &&
-               property_name_id("MainCamera") != property_name_id("MainCamera2") && property_name_id("MainCamera") != 0,
-           "PropertyName: other names hash, stably and distinctly");
-    expect(property_name_id("99999999999") != 0, "PropertyName: a number past int32 hashes instead");
+    //    a run-time name is hashed, never decoded.
+    expect(serialized_property_name_id("-1188503878") == -1188503878, "PropertyName: a serialized negative decimal is its id");
+    expect(serialized_property_name_id("756468500") == 756468500, "PropertyName: a serialized decimal is its id");
+    expect(serialized_property_name_id("99999999999") == property_name_hash("99999999999"),
+           "PropertyName: a serialized number past int32 is a name");
+    expect(serialized_property_name_id("") == 0 && property_name_hash("") == 0, "PropertyName: the empty name is 0");
+    expect(property_name_hash("1") != property_name_hash("01") && property_name_hash("1") != 1,
+           "PropertyName: run-time names \"1\" and \"01\" are two names, neither decoded");
+    expect(property_name_hash("MainCamera") == property_name_hash(std::string("Main") + "Camera") &&
+               property_name_hash("MainCamera") != property_name_hash("MainCamera2") && property_name_hash("MainCamera") != 0,
+           "PropertyName: names hash, stably and distinctly");
 
     // 1. ObjectSnapshot must be non-movable (C++17 guaranteed elision covers returns).
     expect(!std::is_move_constructible_v<ObjectSnapshot> && !std::is_move_assignable_v<ObjectSnapshot>,
