@@ -3,9 +3,15 @@
 // hidden_window.cpp). Skips when no device can be made.
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "gfx/device.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#include <d3dcompiler.h>
+#endif
 
 using namespace radical;
 
@@ -16,12 +22,12 @@ static void check(bool ok, const char* what) {
     if (!ok) g_fail++;
 }
 
-static bool near(uint8_t a, int b) { return std::abs(int(a) - b) <= 1; }
+static bool close_to(uint8_t a, int b) { return std::abs(int(a) - b) <= 1; }
 
 static bool pixel_is(gfx::Device* dev, gfx::Texture* t, int x, int y, int r, int g, int b) {
     std::vector<uint8_t> px;
     if (!dev->read_pixels(t, x, y, 1, 1, px) || px.size() < 4) return false;
-    return near(px[0], r) && near(px[1], g) && near(px[2], b);
+    return close_to(px[0], r) && close_to(px[1], g) && close_to(px[2], b);
 }
 
 int main() {
@@ -74,6 +80,64 @@ int main() {
     dev->copy_texture(target.get(), copy.get());
     check(pixel_is(dev, copy.get(), 10, 10, 0, 255, 0), "copy_texture grabs a render target");
     dev->set_render_target(nullptr, nullptr);
+
+#ifdef _WIN32
+    // A draw after a copy from the bound target still lands: GrabPass copies between an object's passes, with no target
+    // change in between. Programs compiled here (d3dcompiler_47): a full-screen triangle in green.
+    if (HMODULE dc = LoadLibraryA("d3dcompiler_47.dll")) {
+        auto compile = reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(dc, "D3DCompile")));
+        const char* vs_src = "float4 main(uint id : SV_VertexID) : SV_Position { float2 p = float2((id << 1) & 2, id & 2);"
+                             " return float4(p * 2 - 1, 0.5, 1); }";
+        const char* ps_src = "float4 main() : SV_Target { return float4(0, 1, 0, 1); }";
+        ID3DBlob *vsb = nullptr, *psb = nullptr;
+        bool built = compile &&
+                     SUCCEEDED(compile(vs_src, std::strlen(vs_src), nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &vsb, nullptr)) &&
+                     SUCCEEDED(compile(ps_src, std::strlen(ps_src), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &psb, nullptr));
+        auto vsp = built ? dev->create_program(gfx::Stage::Vertex, vsb->GetBufferPointer(), vsb->GetBufferSize()) : nullptr;
+        auto psp = built ? dev->create_program(gfx::Stage::Fragment, psb->GetBufferPointer(), psb->GetBufferSize()) : nullptr;
+        if (vsp && psp) {
+            gfx::DrawCall c;
+            c.vs = vsp.get();
+            c.ps = psp.get();
+            c.index_count = 3;
+            c.state.ztest = 8;
+            c.state.zwrite = false;
+            c.state.cull = 0;
+            const float red[4] = {1, 0, 0, 1};
+            dev->set_render_target(target.get(), nullptr);
+            dev->set_viewport(gfx::Viewport{0, 0, 64, 32});
+            dev->clear(true, red, false, 0, false, 0);
+            dev->draw(c);
+            check(pixel_is(dev, target.get(), 10, 10, 0, 255, 0), "the test draw lands");
+            dev->clear(true, red, false, 0, false, 0);
+            dev->copy_texture(target.get(), copy.get());  // a grab of the bound target
+            dev->draw(c);                                 // the object's next pass, same target
+            check(pixel_is(dev, target.get(), 10, 10, 0, 255, 0), "a draw after copying from the bound target lands");
+            check(pixel_is(dev, copy.get(), 10, 10, 255, 0, 0), "the copy holds the target before that draw");
+
+            // As the renderer does it: the target with a depth buffer, and the copy bound as a texture for the draw.
+            gfx::TextureDesc dd;
+            dd.width = 64;
+            dd.height = 32;
+            dd.format = gfx::Format::D24S8;
+            dd.render_target = true;
+            auto depth = dev->create_texture(dd);
+            dev->set_render_target(target.get(), depth.get());
+            dev->set_viewport(gfx::Viewport{0, 0, 64, 32});
+            dev->clear(true, red, true, 0.0f, true, 0);
+            dev->copy_texture(target.get(), copy.get());
+            dev->set_texture(gfx::Stage::Fragment, 0, copy.get());
+            dev->set_texture(gfx::Stage::Fragment, 1, copy.get());
+            dev->draw(c);
+            check(pixel_is(dev, target.get(), 10, 10, 0, 255, 0), "with a depth buffer and the copy bound, the draw lands");
+            dev->set_render_target(nullptr, nullptr);
+        } else {
+            std::printf("SKIP no shader compiler\n");
+        }
+        if (vsb) vsb->Release();
+        if (psb) psb->Release();
+    }
+#endif
 
     std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "OK", g_fail);
     return g_fail ? 1 : 0;
