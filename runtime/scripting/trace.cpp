@@ -415,7 +415,15 @@ void format_args(size_t index, const uint8_t* regs, std::string& out) {
     int slot = all()[index].hidden_return_size > 0 ? 1 : 0;
     out += "(";
     if (il2cpp::il2cpp_method_is_instance(m)) {
-        format_object(*static_cast<Il2CppObject* const*>(gpr_slot(regs, slot++)), out);
+        const void* self = gpr_slot(regs, slot++);
+        Il2CppClass* owner = il2cpp::il2cpp_method_get_class(m);
+        if (owner && il2cpp::il2cpp_class_is_valuetype(owner)) {
+            // A struct's own method (PlayableGraph.IsValid, say): `this` points at the value, it isn't an object.
+            out += "&";
+            format_value(il2cpp::il2cpp_class_get_type(owner), *static_cast<void* const*>(self), out, 0);
+        } else {
+            format_object(*static_cast<Il2CppObject* const*>(self), out);
+        }
         out += ", ";
     }
     uint32_t n = il2cpp::il2cpp_method_get_param_count(m);
