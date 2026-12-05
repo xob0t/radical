@@ -1,8 +1,11 @@
 // Layer names and the obsolete GameObject.active, linked against the whole runtime with no managed runtime loaded:
 // - assets::name_to_layer / layer_to_name (LayerMask.NameToLayer / LayerToName) over a TagManager's layer names;
-// - GameObject.active reads activeInHierarchy and writes as SetActive (the get_active / set_active icalls).
+// - GameObject.active reads activeInHierarchy and writes as SetActive (the get_active / set_active icalls);
+// - GetComponent(s)InChildren without includeInactive: the GameObject it is called on is searched whatever its state,
+//   and below it every GameObject that is active itself, but nothing under a child that isn't.
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 #include "assets/settings.h"
 #include "core/object.h"
@@ -64,6 +67,41 @@ int main() {
     expect(child->active && !get_active(intptr_t(child)), "active reads activeInHierarchy: false under an inactive parent");
     set_active(intptr_t(parent), true);
     expect(parent->active && get_active(intptr_t(child)), "active = true reactivates it");
+
+    // GetComponent(s)InChildren's active rule. The searched class is a stand-in: a component matches when its managed
+    // class is that very pointer (managed::is_subclass returns before asking the runtime).
+    {
+        static int stand_in = 0;
+        auto* klass = reinterpret_cast<Il2CppClass*>(&stand_in);
+        auto with_script = [&](GameObject* go) {
+            auto* mb = new MonoBehaviour();
+            go->add_component(mb);
+            mb->managed_class.store(klass);
+            return mb;
+        };
+        GameObject* root = new_game_object();
+        root->active = false;  // an inactive root ...
+        GameObject* in_root = new_game_object(root->transform());
+        MonoBehaviour* in_child = with_script(in_root);  // ... with an active child holding the component
+        expect(player::get_component_in_children(root, klass, false) == in_child,
+               "InChildren: an active child under an inactive root is found");
+
+        GameObject* top = new_game_object();
+        GameObject* off = new_game_object(top->transform());
+        off->active = false;
+        GameObject* grandchild = new_game_object(off->transform());  // active itself, under an inactive child
+        MonoBehaviour* in_grandchild = with_script(grandchild);
+        expect(player::get_component_in_children(top, klass, false) == nullptr,
+               "InChildren: an active grandchild under an inactive child is not found");
+        expect(player::get_component_in_children(top, klass, true) == in_grandchild,
+               "InChildren: includeInactive finds it");
+        std::vector<Component*> found;
+        player::get_components(root, klass, true, false, false, found);
+        expect(found.size() == 1 && found[0] == in_child, "InChildren (all): the active child under an inactive root");
+        found.clear();
+        player::get_components(top, klass, true, false, false, found);
+        expect(found.empty(), "InChildren (all): nothing under an inactive child");
+    }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
