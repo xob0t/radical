@@ -87,14 +87,13 @@ struct Allocation {
     explicit operator bool() const { return ptr != nullptr; }
 };
 
+// TEST-ONLY (gxm::cap_cdram_blocks_for_tests): the kernel memory the CDRAM heap's blocks may hold, 0 for no cap.
+size_t g_cdram_block_cap = 0;
+
 class VitaBlockBackend final : public gxm::BlockBackend {
 public:
     VitaBlockBackend(SceKernelMemBlockType type, const char* name) : type_(type), name_(name) {
-        // TEST-ONLY: RADICAL_VITA_GXM_CDRAM_CAP_MIB=<n> lets the CDRAM heap's blocks hold n MiB of kernel memory at
-        // most; a block past it fails as a refused sceKernelAllocMemBlock does. Vita3K gives out more CDRAM than it
-        // reports free, so this is how a run there meets a console's limit (16 + 74 MiB for T2D's heap).
-        if (type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW)
-            if (const char* e = std::getenv("RADICAL_VITA_GXM_CDRAM_CAP_MIB"); e && std::atoi(e) > 0) cap_ = size_t(std::atoi(e)) << 20;
+        if (type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW) cap_ = g_cdram_block_cap;
     }
 
     // A kernel memory block, mapped for the GPU. On a console this takes tens of milliseconds (27-61 ms seen for 4 and
@@ -102,7 +101,7 @@ public:
     gxm::BlockHandle alloc_block(size_t size, bool own, bool quiet) override {
         const double t0 = platform::now();
         if (cap_ && held_ + size > cap_) {
-            if (!quiet) RWARN("gxm", "%s: block of %zu KiB refused: past RADICAL_VITA_GXM_CDRAM_CAP_MIB (%zu KiB held)",
+            if (!quiet) RWARN("gxm", "%s: block of %zu KiB refused: past the test cap on CDRAM blocks (%zu KiB held)",
                               name_, size >> 10, held_ >> 10);
             return {};
         }
@@ -2306,6 +2305,8 @@ void set_window_hook(WindowHook) {}
 namespace gxm {
 
 MemoryStats memory_stats() { return g_device ? g_device->stats() : MemoryStats(); }
+
+void cap_cdram_blocks_for_tests(size_t bytes) { g_cdram_block_cap = bytes; }
 
 void limit_cdram_for_tests(size_t free_bytes) {
     if (g_device) g_device->limit_cdram(free_bytes);

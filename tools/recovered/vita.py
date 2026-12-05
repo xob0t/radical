@@ -415,8 +415,9 @@ def sha256(path):
     return h.hexdigest()
 
 
-def settings(heap_mb=None, opt=None, gc_time_slice_ms=None):
-    """The build's effective settings, with the defaults filled in."""
+def settings(heap_mb=None, opt=None, gc_time_slice_ms=None, test_controls=False):
+    """The build's effective settings, with the defaults filled in. test_controls: the host honours run.txt's TEST-ONLY
+    controls (hosts/vita/game_main.cpp); off for every VPK a player gets."""
     heap = DEFAULT_HEAP_MB if heap_mb is None else int(heap_mb)
     if not 16 <= heap <= 400:
         raise Failed(f"--heap-mb {heap}: between 16 and 400")
@@ -427,11 +428,13 @@ def settings(heap_mb=None, opt=None, gc_time_slice_ms=None):
     if isinstance(gc, bool) or not isinstance(gc, int) or gc != 0:
         raise Failed(f"--gc-time-slice-ms {gc!r}: dn2cpp emits no GC write barriers, so the GC stops the world for "
                      "each mark: 0 is the only time slice")
-    return {"heap_mb": heap, "opt": opt, "gc_time_slice_ms": gc}
+    if not isinstance(test_controls, bool):
+        raise Failed(f"test_controls {test_controls!r}: True or False")
+    return {"heap_mb": heap, "opt": opt, "gc_time_slice_ms": gc, "test_controls": test_controls}
 
 
 def gc_text(eff):
-    return "GC stops the world"
+    return "GC stops the world" + (", TEST CONTROLS ON" if eff.get("test_controls") else "")
 
 
 def title_id(package):
@@ -1038,7 +1041,7 @@ def _clear_fail_logs(raw_fail_dir, out, package):
 
 
 def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
-          fail_out=None, backend="dn2cpp"):
+          fail_out=None, backend="dn2cpp", test_controls=False):
     """Builds the package into <out>/radical_vita_game.vpk with the dn2cpp checkout `dn2cpp`. Returns what it was built
     from: radical_sources, dn2cpp and dn2cpp_source (dn2cpp_fingerprint and what it was made of), backend, package
     (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt and gc_time_slice_ms.
@@ -1055,12 +1058,14 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
         raw_fail_dir = package.parent / f"{out.name}-failed"
     else:
         raw_fail_dir = out.parent / f"{out.name}-failed"
-    eff = settings(heap_mb, opt, gc_time_slice_ms)
+    eff = settings(heap_mb, opt, gc_time_slice_ms, test_controls)
     for d in extra:
         if not CMAKE_DEF.fullmatch(d):
             raise Failed(f"CMake option {d!r}: -DNAME=value only")
         if re.match(r"-DRADICAL_GC_(INCREMENTAL|TIME_SLICE_MS)[:=]", d):
             raise Failed(f"CMake option {d!r}: dn2cpp's GC stops the world; there is no GC mode to set")
+        if re.match(r"-DRADICAL_VITA_TEST_CONTROLS[:=]", d):
+            raise Failed(f"CMake option {d!r}: test controls are the build's test_controls setting (--test-controls)")
     # Fast-fail local validation before waiting for the remote lock; re-read inside the lock so edits or a replaced
     # package during the wait are caught and built under the right title and provenance. Failure-log cleanup runs
     # only after taking remote_lock so a waiting attempt cannot erase an in-flight attempt's logs.
@@ -1124,7 +1129,9 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
 
             defs = ["-DCMAKE_BUILD_TYPE=Release", f"-DRADICAL_VITA_GAME=/w/game/{slot}/pkg",
                     "-DRADICAL_AOT_BACKEND=dn2cpp", f"-DDN2CPP_ROOT=/w/{Path(dn_remote).name}",
-                    f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}", f"-DRADICAL_DN2CPP_OPT={eff['opt']}"] + list(extra)
+                    f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}", f"-DRADICAL_DN2CPP_OPT={eff['opt']}",
+                    # Always given, so a build folder's cache can't carry one build's setting into the next.
+                    f"-DRADICAL_VITA_TEST_CONTROLS={'ON' if eff['test_controls'] else 'OFF'}"] + list(extra)
             cmake = " ".join(shlex.quote(d) for d in defs)
             stage_q = shlex.quote(f"/w/game/{slot}/{stage_rel}")
             bid_q = shlex.quote(build_id)
@@ -1360,11 +1367,13 @@ def main():
     ap.add_argument("--heap-mb", type=int)
     ap.add_argument("--opt")
     ap.add_argument("--gc-time-slice-ms", type=int, help="0 only: dn2cpp's GC stops the world for each mark")
+    ap.add_argument("--test-controls", action="store_true",
+                    help="a test build: the host honours run.txt's TEST-ONLY controls (never for a player's VPK)")
     ap.add_argument("cmake", nargs="*", help="more -DNAME=value options for CMake")
     a = ap.parse_args()
     try:
         build(a.package, a.dn2cpp, a.out, a.host, a.jobs, a.heap_mb, a.opt, a.cmake, a.gc_time_slice_ms,
-              backend=a.backend)
+              backend=a.backend, test_controls=a.test_controls)
     except Failed as e:
         sys.exit(str(e))
 
