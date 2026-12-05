@@ -82,10 +82,29 @@ void collect_subtree_mb_ids(GameObject* go, std::vector<int32_t>& out) {
     }
 }
 
-void notify_subtree_dimensions_change(GameObject* root) {
-    if (!root || root->is_destroyed() || !player::active_in_hierarchy(root)) return;
-    std::vector<int32_t> ids;
-    collect_subtree_mb_ids(root, ids);
+// The behaviours of a RectTransform whose size changed by (dw, dh), then of each descendant whose size follows it: a
+// child's rect is (anchorMax - anchorMin) * the parent's rect + sizeDelta, so it changes by the anchors' span times
+// the parent's change.
+void collect_resized_mb_ids(RectTransform* rt, float dw, float dh, std::vector<int32_t>& out) {
+    constexpr float eps = 1e-4f;
+    if (!rt || rt->is_destroyed() || (std::fabs(dw) <= eps && std::fabs(dh) <= eps)) return;
+    GameObject* go = rt->game_object;
+    if (!go || go->is_destroyed() || !go->active) return;
+    for (Component* c : go->components) {
+        if (c && !c->is_destroyed() && c->class_id == ClassID::MonoBehaviour) {
+            auto* mb = static_cast<MonoBehaviour*>(c);
+            if (mb->enabled && mb->did_awake) out.push_back(mb->instance_id);
+        }
+    }
+    for (Transform* ch : rt->children) {
+        auto* crt = dynamic_cast<RectTransform*>(ch);
+        if (!crt) continue;
+        collect_resized_mb_ids(crt, (crt->anchor_max.x - crt->anchor_min.x) * dw,
+                               (crt->anchor_max.y - crt->anchor_min.y) * dh, out);
+    }
+}
+
+void send_dimensions_change(const std::vector<int32_t>& ids) {
     if (ids.empty()) return;
     std::string prev_phase = icalls::current_phase();
     for (int32_t id : ids) {
@@ -104,6 +123,13 @@ void notify_subtree_dimensions_change(GameObject* root) {
         managed::invoke(m, wrapper, nullptr, what.c_str());
     }
     icalls::set_phase(prev_phase);
+}
+
+void notify_subtree_dimensions_change(GameObject* root) {
+    if (!root || root->is_destroyed() || !player::active_in_hierarchy(root)) return;
+    std::vector<int32_t> ids;
+    collect_subtree_mb_ids(root, ids);
+    send_dimensions_change(ids);
 }
 
 // dn2cpp multicast delegate invocation for zero-argument Canvas.WillRenderCanvases.
@@ -687,6 +713,14 @@ void Canvas::update_rect_transform(bool notify_dimensions_change) {
     last_driven_w = w;
     last_driven_h = h;
     if (changed && notify_dimensions_change) notify_subtree_dimensions_change(game_object);
+}
+
+void rect_transform_resized(RectTransform* rt, const Rect& before) {
+    if (!rt || rt->is_destroyed() || !rt->game_object || !player::active_in_hierarchy(rt->game_object)) return;
+    const Rect after = rt->rect();
+    std::vector<int32_t> ids;
+    collect_resized_mb_ids(rt, after.width - before.width, after.height - before.height, ids);
+    send_dimensions_change(ids);
 }
 
 // --- CanvasRenderer ------------------------------------------------------------------------
