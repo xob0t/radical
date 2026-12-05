@@ -2366,6 +2366,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     dc->far_clip = sc->far_clip;
                     dc->clear_flags = sc->clear_flags;
                     dc->culling_mask = sc->culling_mask;
+                    dc->allow_hdr = sc->allow_hdr;
                     dc->background = sc->background;
                     dc->rect = sc->rect;
                     dc->target_texture = sc->target_texture;

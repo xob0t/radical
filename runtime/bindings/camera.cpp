@@ -206,7 +206,13 @@ RADICAL_ICALL("UnityEngine.Camera::get_activeTexture_Injected(System.IntPtr)", i
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_allowHDR_Injected(System.IntPtr)", bool, camera_get_allow_hdr, (intptr_t self)) {
-    return false;
+    Camera* c = object_cast<Camera>(self);
+    return c && c->allow_hdr;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_allowHDR_Injected(System.IntPtr,System.Boolean)", void, camera_set_allow_hdr,
+              (intptr_t self, bool value)) {
+    if (Camera* c = object_cast<Camera>(self)) c->allow_hdr = value;
 }
 
 RADICAL_ICALL("UnityEngine.Camera::ScreenPointToRay_Injected(System.IntPtr,UnityEngine.Vector2&,MonoOrStereoscopicEye,UnityEngine.Ray&)",

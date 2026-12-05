@@ -121,6 +121,7 @@ Object* load_camera(ser::ObjectHandle h) {
     c->orthographic_size = d->orthographic_size;
     c->depth = d->depth;
     c->culling_mask = d->culling_mask;
+    c->allow_hdr = d->allow_hdr;
     adopt(h, c);
     c->target_texture = load(h.file, d->target_texture);
     attach(h, d->game_object);

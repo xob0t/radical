@@ -326,6 +326,9 @@ public:
     virtual bool copy_backbuffer(Texture* /*dst*/) { return false; }
     // Whether copy_texture can copy a render target mid-frame, as GrabPass needs (sceGxm: no, as above).
     virtual bool grabs() const { return false; }
+    // Whether HDR cameras draw into half-float targets (Camera.allowHDR). sceGxm: no; its cameras keep 8-bit targets,
+    // half the bandwidth, as the Vita's post-processing is off.
+    virtual bool hdr_targets() const { return false; }
 };
 
 // What the backend did, for the stats log. Backends keep these up to date.

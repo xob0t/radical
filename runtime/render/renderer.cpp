@@ -1306,6 +1306,13 @@ Material* blit_material() {
 
 }  // namespace
 
+// The colour format a camera with image effects draws its scene into: half float for an HDR camera (allowHDR) where the
+// device has HDR targets, as Unity's DefaultHDR; else 8-bit RGBA.
+int32_t camera_effect_format(const Camera* cam) {
+    gfx::Device* dev = device();
+    return cam && cam->allow_hdr && dev && dev->hdr_targets() ? fmt::R16G16B16A16_SFloat : fmt::R8G8B8A8_UNorm;
+}
+
 // --- device ----------------------------------------------------------------------------------
 
 gfx::Device* device() {
@@ -1783,7 +1790,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                     screen_accum = nullptr;
                     int w, h;
                     camera_target_size(cam, w, h);
-                    src = get_temporary(w, h, fmt::R8G8B8A8_UNorm, fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                    src = get_temporary(w, h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
                     own_src = true;
                 }
                 scene = src;
@@ -1798,7 +1805,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         } else if (effects > 0) {
             int w, h;
             camera_target_size(cam, w, h);
-            src = get_temporary(w, h, fmt::R8G8B8A8_UNorm, fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+            src = get_temporary(w, h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
             own_src = true;
             if (!clears_color) blit(target, src, nullptr, -1);
             scene = src;

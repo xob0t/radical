@@ -144,6 +144,7 @@ const Field kCameraFields[] = {
     RF(Camera, "m_CullingMask.m_Bits", U32, culling_mask),
     RF_STRUCT(Camera, "m_TargetTexture", target_texture, PPtr),
     RF_OPT(Camera, "m_TargetDisplay", I32, target_display),
+    RF_OPT(Camera, "m_HDR", Bool, allow_hdr),
 };
 TABLE(Camera, "Camera", kCameraFields);
 

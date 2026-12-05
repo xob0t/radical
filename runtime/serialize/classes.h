@@ -117,6 +117,7 @@ struct Camera {
     uint32_t culling_mask = 0xFFFFFFFFu;
     PPtr target_texture;
     int32_t target_display = 0;
+    bool allow_hdr = true;  // m_HDR
     static const FieldTable kFields;
 };
 

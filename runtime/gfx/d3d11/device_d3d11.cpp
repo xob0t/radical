@@ -315,6 +315,7 @@ public:
     void copy_texture(Texture* src, Texture* dst) override;
     bool copy_backbuffer(Texture* dst) override;
     bool grabs() const override { return true; }
+    bool hdr_targets() const override { return true; }
 
     bool closed = false;
     HWND hwnd = nullptr;
