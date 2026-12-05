@@ -559,6 +559,7 @@ void grab(const ShaderPass& pass) {
         g.rt = new RenderTexture();
         g.rt->name = named ? pass.grab_name : "_GrabTexture";
         g.rt->managed_class = render_classes().render_texture;
+        g.rt->hide_flags = 61;  // HideAndDontSave, as the engine's other internal objects
     }
     g.rt->width = w;
     g.rt->height = h;
