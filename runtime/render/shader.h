@@ -30,6 +30,7 @@ struct CBParam {
     int rows = 1;       // vector: components; matrix: rows
     int columns = 1;
     bool matrix = false;
+    bool row_major = false;  // matrix: one register per row (HLSL row_major) rather than per column
     int array_size = 0;  // 0: not an array
 };
 
@@ -37,6 +38,18 @@ struct CBParam {
 // rows = 1, columns = n in others (a fragment program's float4 colours, for one), and everything that sends
 // constants reads `rows`. Matrices are left alone. Applied as programs load.
 void normalize_vector_param(CBParam& cp);
+
+// How HLSL packs a parameter into a constant buffer: each element (of an array; one for a plain value) takes
+// `registers` 16-byte registers, of which the shader reads the first `width` components. A vector is one register of
+// its width; a column_major matrix one register per column of `rows` components, a row_major one one per row of
+// `columns`. Only the last register of the last element may be followed, in that register, by the next parameter.
+void param_shape(const CBParam& cp, int& registers, int& width);
+// The bytes from the parameter's offset to the end of its last component.
+int param_bytes(const CBParam& cp);
+// Writes `elements` values of `cp` into a constant buffer at `dst` (room bytes) as HLSL packed it: each value 4
+// floats for a vector or 16 for a matrix, column-major as Unity keeps a Matrix4x4 (src[column * 4 + row]); integer
+// types as integer bits. Only the components the shader declares are written, so nothing spills into a neighbour.
+void pack_param(const CBParam& cp, const float* src, size_t elements, uint8_t* dst, size_t room);
 
 struct CBLayout {
     int32_t prop = -1;

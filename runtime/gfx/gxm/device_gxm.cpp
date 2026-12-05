@@ -219,7 +219,8 @@ public:
     struct Uniform {
         const SceGxmProgramParameter* param;
         int slot, offset;
-        unsigned floats;
+        unsigned floats;    // the whole parameter, as GXM counts its components
+        unsigned elements;  // > 1: an array copied by element, `floats` each, element e at offset + 16 e
     };
     struct Sampler {
         unsigned unit;
@@ -1434,7 +1435,9 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
             p->inputs.push_back(in);
             if (a.semantic == Semantic::Other) RWARN("gxm", "vertex input %s has no mesh channel", name);
         } else if (cat == SCE_GXM_PARAMETER_CATEGORY_UNIFORM && layout) {
-            unsigned floats = sceGxmProgramParameterGetComponentCount(param) * std::max(1u, sceGxmProgramParameterGetArraySize(param));
+            const unsigned components = sceGxmProgramParameterGetComponentCount(param);
+            const unsigned array = std::max(1u, sceGxmProgramParameterGetArraySize(param));
+            unsigned floats = components * array;
             const ProgramLayout::Constant* c = nullptr;
             for (const auto& k : layout->constants)
                 if (k.name == name) c = &k;
@@ -1442,8 +1445,14 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
                 RWARN("gxm", "uniform %s isn't in the program's reflection data: it reads 0", name);
                 continue;
             }
-            floats = std::min(floats, unsigned(c->bytes / 4));
-            p->uniforms.push_back({param, c->slot, c->offset, floats});
+            // An array's elements each start a 16-byte register in the constant buffer (HLSL packing), while
+            // sceGxmSetUniformDataF takes them packed one after another (it lays them out in the buffer itself): an
+            // array of narrower elements is copied one element at a time, leaving the padding out. Four-wide
+            // elements are already packed alike.
+            const bool by_element = array > 1 && components < 4;
+            const unsigned elements = by_element ? std::min(array, unsigned((c->bytes + 15) / 16)) : 1;
+            floats = by_element ? components : std::min(floats, unsigned(c->bytes / 4));
+            p->uniforms.push_back({param, c->slot, c->offset, floats, elements});
         } else if (cat == SCE_GXM_PARAMETER_CATEGORY_SAMPLER) {
             GxmProgram::Sampler s{sceGxmProgramParameterGetResourceIndex(param), -1, -1};
             if (layout)
@@ -2027,9 +2036,13 @@ void GxmDevice::draw(const DrawCall& c) {
         for (const GxmProgram::Uniform& u : p->uniforms) {
             if (u.slot < 0 || u.slot >= kSlots) continue;
             const auto& bytes = constants_[s][u.slot];
-            if (size_t(u.offset) >= bytes.size()) continue;
-            unsigned floats = std::min<unsigned>(u.floats, unsigned((bytes.size() - size_t(u.offset)) / 4));
-            if (floats) sceGxmSetUniformDataF(ub, u.param, 0, floats, reinterpret_cast<const float*>(bytes.data() + u.offset));
+            for (unsigned e = 0; e < u.elements; e++) {
+                const size_t at = size_t(u.offset) + size_t(e) * 16;
+                if (at >= bytes.size()) break;
+                unsigned floats = std::min<unsigned>(u.floats, unsigned((bytes.size() - at) / 4));
+                if (floats)
+                    sceGxmSetUniformDataF(ub, u.param, e * u.floats, floats, reinterpret_cast<const float*>(bytes.data() + at));
+            }
         }
     }
     // Textures, each with its sampler's state.

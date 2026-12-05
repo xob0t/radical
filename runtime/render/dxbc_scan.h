@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace radical::render {
 
@@ -26,5 +28,16 @@ bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, i
 // The input register of a vertex program's attribute (semantic name, case-insensitive, and
 // index) from its input signature; -1 if it has none.
 int dxbc_input_register(const uint8_t* dxbc, size_t size, const char* semantic, int index);
+
+// A constant-buffer variable from a program's reflection data (the RDEF chunk): where it is and how HLSL packed
+// it. `cls` is D3D_SHADER_VARIABLE_CLASS: 0 scalar, 1 vector, 2 row_major matrix, 3 column_major matrix, 5 struct.
+struct DxbcConstant {
+    std::string buffer, name;
+    uint32_t offset = 0, size = 0;
+    uint16_t cls = 0, rows = 0, columns = 0, elements = 0;
+};
+
+// The constant-buffer variables of a program (top level, no struct members); false with no readable RDEF chunk.
+bool dxbc_constants(const uint8_t* dxbc, size_t size, std::vector<DxbcConstant>& out);
 
 }  // namespace radical::render

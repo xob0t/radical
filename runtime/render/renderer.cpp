@@ -270,14 +270,8 @@ void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* b
         have = true;
     } else if ((pv = lookup(cp.prop, p))) {
         if (pv->type == PropValue::Type::Array) {
-            size_t elems = std::max(1, cp.array_size);
-            size_t per = cp.matrix ? 16 : 4;
-            size_t n = std::min(pv->array.size() / per, elems);
-            for (size_t i = 0; i < n; i++) {
-                size_t off = i * (cp.matrix ? 64 : 16);
-                if (off >= room) break;
-                std::memcpy(dst + off, &pv->array[i * per], std::min(per * 4, room - off));
-            }
+            const size_t per = cp.matrix ? 16 : 4;
+            pack_param(cp, pv->array.data(), std::min(pv->array.size() / per, size_t(std::max(1, cp.array_size))), dst, room);
             return;
         }
         if (pv->type == PropValue::Type::Texture) return;
@@ -309,16 +303,7 @@ void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* b
         }
     }
     if (!have) return;  // zero, as an unset property
-    size_t bytes = cp.matrix ? size_t(cp.columns) * 16 : size_t(std::clamp(cp.rows, 1, 4)) * 4;
-    if (cp.matrix && cp.columns <= 0) bytes = 64;
-    bytes = std::min({bytes, room, size_t(64)});
-    if (cp.type == 1 || cp.type == 5 || cp.type == 2) {  // int, uint, bool: integer bits
-        int32_t iv[16];
-        for (int i = 0; i < 16; i++) iv[i] = int32_t(v[i]);
-        std::memcpy(dst, iv, bytes);
-    } else {
-        std::memcpy(dst, v, bytes);
-    }
+    pack_param(cp, v, 1, dst, room);
 }
 
 float state_float(const StateValue& sv, const Props& p) {
