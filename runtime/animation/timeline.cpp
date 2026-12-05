@@ -62,4 +62,25 @@ bool timeline_clip_at(const PlayableDirector::AnimationClipState& c, double t, b
     return true;
 }
 
+Quaternion euler_degrees(const Vector3& e) {
+    const float k = 3.14159265358979f / 360.0f;  // half angle, radians
+    const Quaternion qx{std::sin(e.x * k), 0, 0, std::cos(e.x * k)};
+    const Quaternion qy{0, std::sin(e.y * k), 0, std::cos(e.y * k)};
+    const Quaternion qz{0, 0, std::sin(e.z * k), std::cos(e.z * k)};
+    return qy * qx * qz;
+}
+
+bool timeline_root_offset(const TrackOffsetSource& track, const Vector3& clip_position, const Vector3& clip_euler,
+                          Vector3& pos, Quaternion& rot) {
+    // AnimationTrack.GetOffsetMode: ApplyTransformOffsets -> TransformOffset; Auto -> SceneOffsetLegacy with a
+    // controller, TransformOffsetLegacy without. Both transform modes apply the clip's and the track's offsets.
+    const bool transform_mode = track.track_offset == 0 || (track.track_offset == 2 && !track.has_controller);
+    if (!transform_mode) return false;
+    const Quaternion track_rot = euler_degrees(track.euler);
+    const Vector3 r = rotate(track_rot, clip_position);
+    pos = {track.position.x + r.x, track.position.y + r.y, track.position.z + r.z};
+    rot = track_rot * euler_degrees(clip_euler);
+    return true;
+}
+
 }  // namespace radical::anim

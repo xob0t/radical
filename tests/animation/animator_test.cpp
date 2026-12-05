@@ -800,11 +800,42 @@ int main() {
         x->enabled = false;  // its events stay out of the next case's counts
     }
 
-    // Timeline root transform offsets (AnimationOffsetPlayable): a recorded camera path animates its root's position;
-    // the track's offset moves it (an infinite clip: no start removal), and a clip with removeStartOffset plays
-    // relative to its first frame, rotated by its offset rotation.
+    // Timeline root transform offsets (AnimationOffsetPlayable), from the serialized fields as the director's parser
+    // reads them (anim::TrackOffsetSource: m_TrackOffset, m_Position, m_EulerAngles; clip m_Position/m_EulerAngles).
     {
+        using anim::TrackOffsetSource;
+        Vector3 op{0, 0, 0};
+        Quaternion oq{0, 0, 0, 1};
+        // Offset modes: ApplyTransformOffsets and Auto without a controller apply; Auto with one and
+        // ApplySceneOffsets don't.
+        TrackOffsetSource src;
+        src.track_offset = 0;
+        expect(anim::timeline_root_offset(src, {0, -7.11f, -8}, {0, 0, 0}, op, oq) && near(op.y, -7.11f) && near(op.z, -8),
+               "timeline offsets: ApplyTransformOffsets applies the clip's offset");
+        src.track_offset = 2;
+        expect(anim::timeline_root_offset(src, {1, 0, 0}, {0, 0, 0}, op, oq), "timeline offsets: Auto without a controller applies");
+        src.has_controller = true;
+        expect(!anim::timeline_root_offset(src, {1, 0, 0}, {0, 0, 0}, op, oq), "timeline offsets: Auto with a controller doesn't");
+        src = TrackOffsetSource{};
+        src.track_offset = 1;
+        expect(!anim::timeline_root_offset(src, {1, 0, 0}, {0, 0, 0}, op, oq), "timeline offsets: ApplySceneOffsets isn't modelled");
+        // Euler angles in Unity's order (Z, X, Y): the track's rotation turns the clip's offset, then adds its position.
+        src = TrackOffsetSource{};
+        src.position = {10, 0, 0};
+        src.euler = {0, 0, 90};
+        anim::timeline_root_offset(src, {1, 0, 0}, {0, 90, 0}, op, oq);
+        const Quaternion want = anim::euler_degrees({0, 0, 90}) * anim::euler_degrees({0, 90, 0});
+        expect(near(op.x, 10) && near(op.y, 1) && near(op.z, 0) && near(oq.x, want.x) && near(oq.y, want.y) &&
+                   near(oq.z, want.z) && near(oq.w, want.w),
+               "timeline offsets: the track's Euler rotation and position compose over the clip's");
+        const Quaternion e = anim::euler_degrees({30, 40, 50});
+        const Quaternion zxy =
+            anim::euler_degrees({0, 40, 0}) * anim::euler_degrees({30, 0, 0}) * anim::euler_degrees({0, 0, 50});
+        expect(near(e.x, zxy.x) && near(e.y, zxy.y) && near(e.z, zxy.z) && near(e.w, zxy.w), "Euler order is Z, X, Y");
+
+        // Applied to the root's curves (path ""): a camera path keyed on position only.
         GameObject* cam = make_go("cam", nullptr);
+        cam->transform()->local_rotation = anim::euler_degrees({0, 0, 30});  // rest rotation
         auto path_data = std::make_shared<anim::ClipData>();
         {
             anim::Binding b;
@@ -814,36 +845,78 @@ int main() {
             b.curves = 3;
             b.first_curve = 0;
             path_data->bindings.push_back(b);
-            add_streamed_curve(*path_data, {{0.0f, 1.0f}, {1.0f, 1.0f}}, true);    // x
-            add_streamed_curve(*path_data, {{0.0f, 7.0f}, {1.0f, 12.0f}}, true);   // y
-            add_streamed_curve(*path_data, {{0.0f, 0.0f}}, false);                 // z
+            add_streamed_curve(*path_data, {{0.0f, 1.0f}, {1.0f, 1.0f}}, true);   // x
+            add_streamed_curve(*path_data, {{0.0f, 7.0f}, {1.0f, 12.0f}}, true);  // y
+            add_streamed_curve(*path_data, {{0.0f, 0.0f}}, false);                // z
         }
         AnimationClip* path = make_clip("Path", 1.0f, false, path_data);
         auto* ca = new Animator();
         cam->add_component(ca);
         auto* cdir = new PlayableDirector();
         using Layers = std::vector<std::vector<anim::TimelineSample>>;
-        anim::TimelineSample s{path->instance_id, 1.0f, 1.0f};
-        anim::set_timeline_pose(ca, cdir->instance_id, Layers{{s}});
+        auto sample = [&](const TrackOffsetSource& s, const Vector3& clip_pos, const Vector3& clip_euler,
+                          bool remove_start, float time) {
+            anim::TimelineSample smp{path->instance_id, time, 1.0f};
+            smp.root_offset = anim::timeline_root_offset(s, clip_pos, clip_euler, smp.offset_pos, smp.offset_rot);
+            smp.remove_start = remove_start;
+            return smp;
+        };
+        TrackOffsetSource none;
+        none.track_offset = 1;
+        anim::set_timeline_pose(ca, cdir->instance_id, Layers{{sample(none, {0, 0, 0}, {0, 0, 0}, false, 1.0f)}});
         step(1, 0.1f);
         Vector3 p = cam->transform()->local_position;
         expect(near(p.x, 1) && near(p.y, 12) && near(p.z, 0), "timeline: without offsets the root takes the curve's value");
-        s.root_offset = true;
-        s.offset_pos = {0, -7.11f, -8};
-        anim::set_timeline_pose(ca, cdir->instance_id, Layers{{s}});
+        TrackOffsetSource tr;  // ApplyTransformOffsets, no track transform
+        anim::set_timeline_pose(ca, cdir->instance_id, Layers{{sample(tr, {0, -7.11f, -8}, {0, 0, 0}, false, 1.0f)}});
         step(1, 0.1f);
         p = cam->transform()->local_position;
-        expect(near(p.x, 1) && near(p.y, 12 - 7.11f) && near(p.z, -8), "timeline: the track's offset moves the root");
-        s.remove_start = true;
-        s.offset_pos = {0, -5, 0};
-        s.offset_rot = {0, 0, 0.70710678f, 0.70710678f};  // 90 degrees about z
-        anim::set_timeline_pose(ca, cdir->instance_id, Layers{{s}});
-        step(1, 0.1f);
+        expect(near(p.x, 1) && near(p.y, 12 - 7.11f) && near(p.z, -8), "timeline: the clip's offset moves the root");
+        // removeStartOffset with a track rotated 90 degrees about z; the unkeyed rotation is the offset over the rest.
+        tr.position = {0, -5, 0};
+        tr.euler = {0, 0, 90};
+        for (int pass = 0; pass < 2; pass++) {  // the clip's first pose is cached: the same result again
+            anim::set_timeline_pose(ca, cdir->instance_id, Layers{{sample(tr, {0, 0, 0}, {0, 0, 0}, true, 1.0f)}});
+            step(1, 0.1f);
+        }
         p = cam->transform()->local_position;
-        // Relative to the first frame (1, 7, 0): (0, 5, 0), turned 90 degrees about z: (-5, 0, 0), then offset.
+        const Quaternion q = cam->transform()->local_rotation;
+        const Quaternion want_q = anim::euler_degrees({0, 0, 120});
+        // Relative to the first frame (1, 7, 0): (0, 5, 0), turned 90 degrees about z: (-5, 0, 0), then (0, -5, 0).
         expect(near(p.x, -5, 1e-3f) && near(p.y, -5, 1e-3f) && near(p.z, 0, 1e-3f),
-               "timeline: removeStartOffset plays from the first frame, turned by the offset rotation");
+               "timeline: removeStartOffset plays from the first frame, turned by the track's Euler rotation");
+        expect(std::fabs(q.x * want_q.x + q.y * want_q.y + q.z * want_q.z + q.w * want_q.w) > 0.9999f,
+               "timeline: a position-only clip turns the root's rest rotation by the offset (30 + 90 degrees)");
         anim::release_timeline(ca, cdir->instance_id);
+
+        // A rotation-only clip still gets the translation, from the root's rest position.
+        GameObject* spinner = make_go("spinner", nullptr);
+        spinner->transform()->local_position = {2, 3, 0};
+        auto spin_data = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b;
+            b.path = 0;
+            b.attribute = anim::kTransformEuler;
+            b.type_id = 4;
+            b.curves = 3;
+            b.first_curve = 0;
+            spin_data->bindings.push_back(b);
+            add_streamed_curve(*spin_data, {{0.0f, 0.0f}}, false);
+            add_streamed_curve(*spin_data, {{0.0f, 0.0f}}, false);
+            add_streamed_curve(*spin_data, {{0.0f, 45.0f}}, false);
+        }
+        AnimationClip* spin = make_clip("Spin", 1.0f, false, spin_data);
+        auto* sa = new Animator();
+        spinner->add_component(sa);
+        anim::TimelineSample smp{spin->instance_id, 0.5f, 1.0f};
+        TrackOffsetSource up;
+        up.position = {0, 10, 0};
+        smp.root_offset = anim::timeline_root_offset(up, {0, 0, 0}, {0, 0, 0}, smp.offset_pos, smp.offset_rot);
+        anim::set_timeline_pose(sa, cdir->instance_id, Layers{{smp}});
+        step(1, 0.1f);
+        p = spinner->transform()->local_position;
+        expect(near(p.x, 2) && near(p.y, 13) && near(p.z, 0), "timeline: a rotation-only clip still gets the translation");
+        anim::release_timeline(sa, cdir->instance_id);
         retire_object(cdir);
     }
 
