@@ -227,6 +227,9 @@ std::vector<Camera*> cameras();
 // GameObject.activeInHierarchy.
 bool active_in_hierarchy(const GameObject* go);
 
+// GameObject.FindGameObjectsWithTag: the active scene GameObjects (no prefab assets) with that tag.
+std::vector<GameObject*> game_objects_with_tag(const std::string& tag);
+
 // Unity's hierarchy messages (OnCanvasGroupChanged, OnTransformParentChanged): the parameterless message to every
 // awakened script on `root` and on its active descendants, parents first, enabled or not (as SendMessage). Scripts
 // destroyed or deactivated by an earlier one are skipped.
