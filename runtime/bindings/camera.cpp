@@ -298,3 +298,68 @@ RADICAL_ICALL("UnityEngine.CameraRaycastHelper::RaycastTry2D_Injected(System.Int
               intptr_t, camera_raycast_try_2d, (intptr_t cam, const Ray* ray, float distance, int32_t mask)) {
     return 0;
 }
+
+// --- World to screen / viewport ---------------------------------------------------------------
+// The inverse of screen_to_world: z is the distance in front of the camera along its forward axis,
+// in world units (negative behind it), as Unity returns it.
+
+namespace {
+
+Vector3 world_to_viewport(Camera* c, const Vector3& p) {
+    Vector3 local = render::camera_world_to_camera(c).point(p);  // camera space: looks down -z
+    float depth = -local.z;
+    if (c->orthographic) {
+        Rect pr = render::camera_pixel_rect(c);
+        float aspect = pr.height > 0 ? pr.width / pr.height : 1;
+        float hw = c->orthographic_size * aspect, hh = c->orthographic_size;
+        return {hw != 0 ? (local.x / hw + 1) * 0.5f : 0.5f, hh != 0 ? (local.y / hh + 1) * 0.5f : 0.5f, depth};
+    }
+    Matrix4 proj = render::camera_projection(c);
+    float x = proj.at(0, 0) * local.x + proj.at(0, 1) * local.y + proj.at(0, 2) * local.z + proj.at(0, 3);
+    float y = proj.at(1, 0) * local.x + proj.at(1, 1) * local.y + proj.at(1, 2) * local.z + proj.at(1, 3);
+    float w = proj.at(3, 0) * local.x + proj.at(3, 1) * local.y + proj.at(3, 2) * local.z + proj.at(3, 3);
+    if (w == 0) return {0.5f, 0.5f, depth};
+    return {(x / w + 1) * 0.5f, (y / w + 1) * 0.5f, depth};
+}
+
+Vector3 viewport_to_screen(Camera* c, const Vector3& v) {
+    Rect pr = render::camera_pixel_rect(c);
+    return {pr.x + v.x * pr.width, pr.y + v.y * pr.height, v.z};
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Camera::WorldToScreenPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
+              void, camera_world_to_screen, (intptr_t self, const Vector3* pos, int32_t eye, Vector3* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    *ret = c ? viewport_to_screen(c, world_to_viewport(c, *pos)) : *pos;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::WorldToViewportPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
+              void, camera_world_to_viewport, (intptr_t self, const Vector3* pos, int32_t eye, Vector3* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    *ret = c ? world_to_viewport(c, *pos) : *pos;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ViewportToScreenPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
+              camera_viewport_to_screen, (intptr_t self, const Vector3* pos, Vector3* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    *ret = c ? viewport_to_screen(c, *pos) : *pos;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ViewportPointToRay_Injected(System.IntPtr,UnityEngine.Vector2&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Ray&)",
+              void, camera_viewport_point_to_ray, (intptr_t self, const Vector2* pos, int32_t eye, Ray* ret)) {
+    Camera* c = object_cast<Camera>(self);
+    if (!c) {
+        *ret = {{pos->x, pos->y, 0}, {0, 0, 1}};
+        return;
+    }
+    Rect pr = render::camera_pixel_rect(c);
+    Vector3 s{pr.x + pos->x * pr.width, pr.y + pos->y * pr.height, 0};
+    Vector3 a = screen_to_world(c, {s.x, s.y, c->near_clip});
+    Vector3 b = screen_to_world(c, {s.x, s.y, c->near_clip + 1});
+    Vector3 d{b.x - a.x, b.y - a.y, b.z - a.z};
+    float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    if (len > 0) d = {d.x / len, d.y / len, d.z / len};
+    *ret = {a, d};
+}
