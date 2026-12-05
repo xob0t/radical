@@ -152,6 +152,20 @@ void render_overlay_canvases();
 bool rect_contains_screen_point(const RectTransform* rt, const Vector2& screen_point, const Camera* cam,
                                 const Vector4& padding);
 
+// A script set a RectTransform's anchors or sizeDelta, or reparented it (its rect was `before`): when that changed its
+// size, Unity's OnRectTransformDimensionsChange goes at once to its behaviours, to those of its child RectTransforms
+// (all of them), and on down through each child whose size changed too, parents first. TextMeshPro measures its text
+// again on it.
+void rect_transform_resized(RectTransform* rt, const Rect& before);
+// An Animator is about to write a RectTransform's size or anchors: its rect from before the pass's first write is
+// kept, and flush_animated_rect_transforms() (after the animation passes) notifies as above, once per RectTransform.
+void rect_transform_animated(RectTransform* rt);
+void flush_animated_rect_transforms();
+// TEST-ONLY: called with each behaviour's instance id as OnRectTransformDimensionsChange goes to it (also when it has
+// no managed class, as in tests); null turns it off.
+using DimensionsChangeObserver = void (*)(int32_t behaviour_id);
+void set_dimensions_change_observer_for_test(DimensionsChangeObserver observer);
+
 // Reference cleanup hooks called when a Texture, Material, Mesh, or Camera is retired.
 void forget_texture_in_ui(const Texture* t);
 void forget_material_in_ui(const Material* m);

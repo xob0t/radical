@@ -17,6 +17,7 @@
 #include "core/profile.h"
 #include "player/player.h"
 #include "render/matrix.h"
+#include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -760,7 +761,11 @@ RADICAL_ICALL("UnityEngine.RectTransform::get_anchorMin_Injected(System.IntPtr,U
 
 RADICAL_ICALL("UnityEngine.RectTransform::set_anchorMin_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               rect_transform_set_anchor_min, (intptr_t self, Vector2* value)) {
-    if (RectTransform* rt = object_cast<RectTransform>(self)) rt->anchor_min = *value;
+    if (RectTransform* rt = object_cast<RectTransform>(self)) {
+        const Rect before = rt->rect();
+        rt->anchor_min = *value;
+        render::rect_transform_resized(rt, before);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_anchorMax_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
@@ -771,7 +776,11 @@ RADICAL_ICALL("UnityEngine.RectTransform::get_anchorMax_Injected(System.IntPtr,U
 
 RADICAL_ICALL("UnityEngine.RectTransform::set_anchorMax_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               rect_transform_set_anchor_max, (intptr_t self, Vector2* value)) {
-    if (RectTransform* rt = object_cast<RectTransform>(self)) rt->anchor_max = *value;
+    if (RectTransform* rt = object_cast<RectTransform>(self)) {
+        const Rect before = rt->rect();
+        rt->anchor_max = *value;
+        render::rect_transform_resized(rt, before);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_anchoredPosition_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
@@ -793,7 +802,11 @@ RADICAL_ICALL("UnityEngine.RectTransform::get_sizeDelta_Injected(System.IntPtr,U
 
 RADICAL_ICALL("UnityEngine.RectTransform::set_sizeDelta_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               rect_transform_set_size_delta, (intptr_t self, Vector2* value)) {
-    if (RectTransform* rt = object_cast<RectTransform>(self)) rt->size_delta = *value;
+    if (RectTransform* rt = object_cast<RectTransform>(self)) {
+        const Rect before = rt->rect();
+        rt->size_delta = *value;
+        render::rect_transform_resized(rt, before);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_pivot_Injected(System.IntPtr,UnityEngine.Vector2&)", void,

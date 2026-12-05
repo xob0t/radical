@@ -35,6 +35,7 @@
 #include "player/test_calls.h"
 #include "player/timing.h"
 #include "render/renderer.h"
+#include "render/ui.h"
 #include "scripting/gc.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -2124,8 +2125,12 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
                 mb_was_active.push_back({c->instance_id, wa});
         }
     }
+    auto* rt = dynamic_cast<RectTransform*>(t);
+    const Rect rect_before = rt ? rt->rect() : Rect{0, 0, 0, 0};
     t->set_parent(new_parent, world_position_stays);
     dispatch_hierarchy_activity_change(tree_ids, mb_was_active);
+    // A new parent can change a stretched RectTransform's size: OnRectTransformDimensionsChange, as from a setter.
+    if (rt && !rt->is_destroyed()) render::rect_transform_resized(rt, rect_before);
     // uGUI's Selectable recomputes its CanvasGroups here, Graphic and LayoutGroup re-dirty themselves.
     if (GameObject* moved = live_game_object(go->instance_id)) send_hierarchy_message(moved, "OnTransformParentChanged");
 }
@@ -3522,6 +3527,7 @@ int run(const Options& options) {
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourFixedUpdate);
             send_all(&Messages::fixed_update, "FixedUpdate", steps ? where + " step " + std::to_string(steps) : where);
             anim::update_fixed(state.fixed_delta_time, state.time_scale);  // FixedUpdate.DirectorFixedUpdate
+            render::flush_animated_rect_transforms();
             player_loop::run_to(player_loop::Native::Physics2DFixedUpdate);
             icalls::set_phase(where + " Physics2D");
             physics2d::fixed_update(state.fixed_delta_time, state.fixed_time);
@@ -3549,6 +3555,7 @@ int run(const Options& options) {
             update_directors(where);
             player_loop::run_to(player_loop::Native::DirectorUpdateAnimationBegin);
             update_animators();
+            render::flush_animated_rect_transforms();
             player_loop::run_to(player_loop::Native::ParticleSystemBeginUpdateAll);
             icalls::set_phase(where + " ParticleSystem");
             particles::update(state.delta_time, state.unscaled_delta_time,
