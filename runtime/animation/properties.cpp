@@ -1,7 +1,10 @@
 // The engine components' float properties an Animator can drive, by their serialized names (the bindings'
 // attributes are CRC-32s of these). Transforms, GameObject.m_IsActive, m_Enabled, sprites, materials and script
 // fields are bound in animator.cpp; other modules register theirs with anim::register_float_property.
+#include <string>
+
 #include "animation/animation.h"
+#include "render/line.h"
 #include "render/objects.h"
 #include "render/sprite.h"
 #include "render/ui.h"
@@ -29,6 +32,46 @@ using render::SpriteRenderer;
 #define PROP(cls, name, get_expr, set_stmt)                                          \
     register_float_property(cls, name, [](Component* c) -> float { return get_expr; }, \
                             [](Component* c, float v) { set_stmt; })
+
+// Gradient key i, channel ch (0-2 the colour key's r, g, b; 3 the alpha key), of a LineRenderer or TrailRenderer.
+template <int I, int CH>
+float* gradient_key(Component* c) {
+    render::LineParameters* lp = c->class_id == ClassID::TrailRenderer
+                                     ? static_cast<render::LineParameters*>(static_cast<render::TrailRenderer*>(c))
+                                     : static_cast<render::LineParameters*>(static_cast<render::LineRenderer*>(c));
+    particles::Gradient& g = lp->color_gradient;
+    if (CH == 3) return &g.alphas[I];
+    return CH == 0 ? &g.colors[I].r : CH == 1 ? &g.colors[I].g : &g.colors[I].b;
+}
+
+template <int I, int CH>
+void register_gradient_key() {
+    static const char* const kChannels = "rgba";
+    const std::string name =
+        std::string("m_Parameters.colorGradient.key") + char('0' + I) + "." + kChannels[CH];
+    for (int32_t cls : {120, 96})
+        register_float_property(cls, name.c_str(), [](Component* c) { return *gradient_key<I, CH>(c); },
+                                [](Component* c, float v) { *gradient_key<I, CH>(c) = v; });
+}
+
+template <int I>
+void register_gradient_key_channels() {
+    register_gradient_key<I, 0>();
+    register_gradient_key<I, 1>();
+    register_gradient_key<I, 2>();
+    register_gradient_key<I, 3>();
+}
+
+void register_gradient_keys() {
+    register_gradient_key_channels<0>();
+    register_gradient_key_channels<1>();
+    register_gradient_key_channels<2>();
+    register_gradient_key_channels<3>();
+    register_gradient_key_channels<4>();
+    register_gradient_key_channels<5>();
+    register_gradient_key_channels<6>();
+    register_gradient_key_channels<7>();
+}
 
 const bool g_registered = [] {
     // SpriteRenderer (212).
@@ -71,6 +114,22 @@ const bool g_registered = [] {
     PROP(224, "m_Pivot.x", RT(c)->pivot.x, RT(c)->pivot.x = v);
     PROP(224, "m_Pivot.y", RT(c)->pivot.y, RT(c)->pivot.y = v);
     PROP(224, "m_LocalPosition.z", RT(c)->local_position.z, RT(c)->local_position.z = v);
+    // LineRenderer (120) and TrailRenderer (96): their LineParameters (m_Parameters) and the trail's own fields.
+    // Witch's meteorite clip animates the trail's width; Faye's 0_Attack4 its emitting.
+#define LR(c) static_cast<render::LineRenderer*>(c)
+#define TR(c) static_cast<render::TrailRenderer*>(c)
+    PROP(120, "m_Parameters.widthMultiplier", LR(c)->width_multiplier, LR(c)->width_multiplier = v);
+    PROP(96, "m_Parameters.widthMultiplier", TR(c)->width_multiplier, TR(c)->width_multiplier = v);
+    PROP(96, "m_Time", TR(c)->time, TR(c)->time = v);
+    PROP(96, "m_MinVertexDistance", TR(c)->min_vertex_distance, TR(c)->min_vertex_distance = v);
+    PROP(96, "m_Emitting", TR(c)->emitting ? 1.0f : 0.0f, TR(c)->emitting = v > 0.5f);
+    PROP(96, "m_Autodestruct", TR(c)->autodestruct ? 1.0f : 0.0f, TR(c)->autodestruct = v > 0.5f);
+    // The colour gradient's keys, m_Parameters.colorGradient.key<i>.r/g/b (colour keys) and .a (alpha keys), as Unity
+    // stores both in key<i>. The names are built here, so register_float_property's lambdas can't capture <i>: one
+    // getter and setter per key and channel, by template.
+    register_gradient_keys();
+#undef LR
+#undef TR
     // Camera (20).
     PROP(20, "orthographic size", CAM(c)->orthographic_size, CAM(c)->orthographic_size = v);
     PROP(20, "field of view", CAM(c)->field_of_view, CAM(c)->field_of_view = v);

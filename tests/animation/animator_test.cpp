@@ -28,6 +28,7 @@
 #include "animation/timeline.h"
 #include "core/object.h"
 #include "physics2d/physics2d.h"
+#include "render/line.h"
 #include "render/sprite.h"
 
 using namespace radical;
@@ -1117,6 +1118,47 @@ int main() {
 
     delete mover;
     delete move_ctrl;
+    // LineRenderer and TrailRenderer properties: the width multiplier, a colour gradient key's channels and the
+    // trail's emitting, as Witch's meteorite and Faye's attack clips animate them.
+    {
+        auto d = std::make_shared<anim::ClipData>();
+        auto bind = [&](const char* path, int32_t type, const char* attribute, uint8_t custom) {
+            anim::Binding b;
+            b.path = h(path);
+            b.attribute = h(attribute);
+            b.type_id = type;
+            b.custom_type = custom;
+            b.first_curve = uint32_t(d->bindings.size());
+            d->bindings.push_back(b);
+        };
+        bind("trail", 96, "m_Parameters.widthMultiplier", 30);
+        bind("trail", 96, "m_Emitting", 0);
+        bind("trail", 96, "m_Time", 0);
+        bind("line", 120, "m_Parameters.widthMultiplier", 0);
+        bind("line", 120, "m_Parameters.colorGradient.key1.g", 0);
+        bind("line", 120, "m_Parameters.colorGradient.key0.a", 0);
+        d->constants = {0.25f, 0.0f, 2.0f, 3.0f, 0.5f, 0.75f};
+        AnimationClip* clip = make_clip("Meteorite", 1.0f, true, d);
+        anim::StateMachine sm;
+        sm.states = {state("M", 0)};
+        auto* c = make_ctrl({clip}, {}, {sm}, {anim::Layer{}});
+        GameObject* r = make_go("meteorite", nullptr);
+        auto* trail = new render::TrailRenderer();
+        make_go("trail", r->transform())->add_component(trail);
+        auto* line = new render::LineRenderer();
+        make_go("line", r->transform())->add_component(line);
+        auto* x = new Animator();
+        r->add_component(x);
+        x->controller = c;
+        x->ensure_initialized();
+        step(1, 0.1f);
+        expect(near(trail->width_multiplier, 0.25f) && !trail->emitting && near(trail->time, 2.0f),
+               "a TrailRenderer's width multiplier, emitting and time are animated");
+        expect(near(line->width_multiplier, 3.0f) && near(line->color_gradient.colors[1].g, 0.5f) &&
+                   near(line->color_gradient.alphas[0], 0.75f),
+               "a LineRenderer's width multiplier and colour gradient keys are animated");
+    }
+
     delete move;
     delete a;
     delete ctrl;
