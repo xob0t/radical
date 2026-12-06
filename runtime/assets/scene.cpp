@@ -362,6 +362,7 @@ bool load_scene(int index, LoadedScene& out) {
     // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
     // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
     SceneLoadScope load_scope(f);
+    ser::SerializedFile::ScopedPreload preload(*f);
     for (const ser::ObjectInfo& o : f->objects()) {
         Object* obj = load(ser::ObjectHandle{f, &o});
         if (auto* go = dynamic_cast<GameObject*>(obj)) out.game_objects.push_back(go);

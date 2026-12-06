@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 #include <mutex>
 #include <set>
 #include <string>
@@ -311,10 +312,61 @@ int16_t SerializedFile::object_script_type_index(const ObjectInfo& obj) const {
 
 SerializedFile::~SerializedFile() { BlockCache::shared().forget(cache_owner_); }
 
+SerializedFile::ScopedPreload::ScopedPreload(const SerializedFile& file, size_t max_bytes)
+    : file_(&file), active_(file.begin_preload(max_bytes)) {}
+
+SerializedFile::ScopedPreload::~ScopedPreload() {
+    if (file_) file_->end_preload();
+}
+
+bool SerializedFile::begin_preload(size_t max_bytes) const {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    const int prev = preload_depth_.load(std::memory_order_relaxed);
+    if (prev == 0 && file_) {
+        const uint64_t total = file_->size();
+        if (data_offset_ < total) {
+            const uint64_t span = total - data_offset_;
+            if (span > 0 && span <= max_bytes) {
+                std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[static_cast<size_t>(span)]);
+                if (buf && file_->read(data_offset_, buf.get(), static_cast<size_t>(span))) {
+                    preload_offset_ = data_offset_;
+                    preload_size_ = static_cast<size_t>(span);
+                    preload_buf_ = std::move(buf);
+                }
+            }
+        }
+    }
+    preload_depth_.store(prev + 1, std::memory_order_release);
+    return preload_buf_ != nullptr;
+}
+
+void SerializedFile::end_preload() const {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    const int next = preload_depth_.load(std::memory_order_relaxed) - 1;
+    if (next <= 0) {
+        preload_depth_.store(0, std::memory_order_release);
+        preload_buf_.reset();
+        preload_offset_ = 0;
+        preload_size_ = 0;
+    } else {
+        preload_depth_.store(next, std::memory_order_release);
+    }
+}
+
 bool SerializedFile::read_range(uint64_t offset, void* dst, size_t len) const {
     const uint64_t total = file_->size();
     if (offset > total || len > total - offset) return false;
     if (len == 0) return true;
+    if (preload_depth_.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        if (preload_buf_ && offset >= preload_offset_) {
+            const uint64_t rel = offset - preload_offset_;
+            if (rel <= preload_size_ && len <= preload_size_ - rel) {
+                std::memcpy(dst, preload_buf_.get() + rel, len);
+                return true;
+            }
+        }
+    }
     constexpr size_t kMaxBuffered = 32 * 1024;
     if (len > kMaxBuffered) return file_->read(offset, dst, len);
     return BlockCache::shared().read(cache_owner_, *file_, total, offset, dst, len, read_ahead_, io_mutex_);

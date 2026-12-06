@@ -337,12 +337,72 @@ void sequential_scan() {
     expect(read_bytes <= kCount * kSize + BlockCache::kMaxRun * BlockCache::kBlock, "and reads little past its end");
 }
 
+// ScopedPreload buffers the file's data region in one sequential read, supports nesting,
+// falls back when max_bytes is smaller than the data span, and releases the buffer on exit.
+void scoped_preload() {
+    const size_t kCount = 500, kSize = 200, kLarge = 48 * 1024;
+    std::vector<uint64_t> offsets;
+    std::vector<uint8_t> bytes = build_synthetic_file(kCount, kSize, kLarge, offsets, 50, 8192);
+    size_t reads = 0, read_bytes = 0;
+    std::string err;
+    auto sf = SerializedFile::open(std::make_unique<CountingFile>(bytes, &reads, &read_bytes), "preload.assets",
+                                   nullptr, &err);
+    expect(sf != nullptr, ("open preload SerializedFile: " + err).c_str());
+    if (!sf) return;
+
+    const size_t data_span = static_cast<size_t>(sf->file_size() - sf->data_offset());
+    std::vector<uint8_t> buf;
+
+    // 1. Active preload serves out-of-order small reads and large reads from one IFile::read.
+    reads = read_bytes = 0;
+    {
+        SerializedFile::ScopedPreload preload(*sf);
+        expect(preload.active(), "ScopedPreload activates for file within limit");
+        expect(reads == 1 && read_bytes == data_span, "ScopedPreload performs exactly one sequential data-region read");
+        bool ok = true;
+        for (size_t step = 0; step < kCount; step++) {
+            const size_t idx = (step * 73) % kCount;
+            const ObjectInfo* oi = sf->find(int64_t(idx + 1));
+            ok = ok && oi && sf->read_object(*oi, buf) && same(buf, bytes, offsets[idx], kSize);
+        }
+        const ObjectInfo* big = sf->find(int64_t(kCount + 1));
+        ok = ok && big && sf->read_object(*big, buf) && same(buf, bytes, offsets[kCount], kLarge);
+        expect(ok && reads == 1, "all out-of-order small and large reads hit the preload buffer with zero extra I/O");
+
+        // Nested scope does not re-read or release early.
+        {
+            SerializedFile::ScopedPreload nested(*sf);
+            expect(nested.active() && reads == 1, "nested ScopedPreload reuses existing buffer");
+        }
+        const ObjectInfo* first = sf->find(1);
+        expect(first && sf->read_object(*first, buf) && same(buf, bytes, offsets[0], kSize) && reads == 1,
+               "outer ScopedPreload stays active after nested scope exits");
+    }
+
+    // 2. After scope exit, the buffer is released and reads go back through the file / block cache.
+    reads = read_bytes = 0;
+    const ObjectInfo* big = sf->find(int64_t(kCount + 1));
+    expect(big && sf->read_object(*big, buf) && same(buf, bytes, offsets[kCount], kLarge) && reads == 1,
+           "reads hit underlying file again after ScopedPreload exits");
+
+    // 3. Cap smaller than data span falls back cleanly without error.
+    reads = read_bytes = 0;
+    {
+        SerializedFile::ScopedPreload capped(*sf, data_span - 1);
+        expect(!capped.active() && reads == 0, "ScopedPreload skips buffering when data span exceeds max_bytes");
+        const ObjectInfo* oi = sf->find(1);
+        expect(oi && sf->read_object(*oi, buf) && same(buf, bytes, offsets[0], kSize) && reads >= 1,
+               "fallback path still reads exact bytes through BlockCache");
+    }
+}
+
 }  // namespace
 
 int main() {
     random_and_large();
     interleaved_regions();
     sequential_scan();
+    scoped_preload();
     std::printf("serialize read cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

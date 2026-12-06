@@ -7,6 +7,7 @@
 // follows at data_offset and is read on demand, so opening a 50 MB file only reads its metadata.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -115,6 +116,29 @@ public:
     // Reads any byte range of the underlying file (small reads through the shared block cache, block_cache.h).
     bool read_range(uint64_t offset, void* dst, size_t len) const;
 
+    // Temporarily buffers [data_offset(), file_size()) in memory for a bulk random-access pass (such as
+    // load_scene), replacing thousands of random block-cache misses with one sequential read. The buffer
+    // is released immediately on scope exit (0 bytes retained); files larger than max_bytes fall back to
+    // the shared block cache.
+    class ScopedPreload {
+    public:
+        static constexpr size_t kDefaultMaxBytes =
+#ifdef __vita__
+            16u * 1024u * 1024u;
+#else
+            32u * 1024u * 1024u;
+#endif
+        explicit ScopedPreload(const SerializedFile& file, size_t max_bytes = kDefaultMaxBytes);
+        ~ScopedPreload();
+        ScopedPreload(const ScopedPreload&) = delete;
+        ScopedPreload& operator=(const ScopedPreload&) = delete;
+        bool active() const { return active_; }
+
+    private:
+        const SerializedFile* file_ = nullptr;
+        bool active_ = false;
+    };
+
     // Layout for an object: its embedded type tree if the file has one, else the schema's.
     void set_schema(const Schema* schema) { schema_ = schema; }
     const Schema* schema() const { return schema_; }
@@ -136,6 +160,8 @@ private:
     SerializedFile() = default;
     bool parse(SchemaSet* schemas, std::string* error);
     bool parse_type(ByteReader& r, bool is_ref, SerializedType& t);
+    bool begin_preload(size_t max_bytes) const;
+    void end_preload() const;
 
     std::unique_ptr<IFile> file_;
     std::string name_;
@@ -176,6 +202,10 @@ private:
     const uint64_t cache_owner_ = BlockCache::new_owner();
     mutable BlockCache::ReadAhead read_ahead_;
     mutable std::mutex io_mutex_;  // a read of file_ through the cache
+    mutable std::unique_ptr<uint8_t[]> preload_buf_;
+    mutable uint64_t preload_offset_ = 0;
+    mutable size_t preload_size_ = 0;
+    mutable std::atomic<int> preload_depth_{0};
 };
 
 }  // namespace radical::serialize
