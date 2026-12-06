@@ -550,6 +550,38 @@ int main() {
                "destroyed persistent and sparse objects no longer resolve");
         expect(after.moved_count == before.moved_count && after.moved.requested <= before.moved.requested + 256,
                "empty persistent ID pages are reclaimed when their objects are destroyed");
+
+        // Regression: after unloading a large (>65k) scene while a low anchor stays live, subsequent
+        // monotonically growing persistent IDs must still land in paged storage rather than g_moved.
+        auto anchor = std::make_unique<Placeholder>();
+        expect(set_instance_id(anchor.get(), 2), "anchor object gets persistent id 2");
+        {
+            const int kSceneCount = 70000;
+            std::vector<std::unique_ptr<Placeholder>> scene;
+            scene.reserve(kSceneCount);
+            for (int i = 0; i < kSceneCount; i++) {
+                auto p = std::make_unique<Placeholder>();
+                set_instance_id(p.get(), (i + 2) * 2);
+                scene.push_back(std::move(p));
+            }
+        }
+        const ObjectTableMemory after_unload = object_table_memory();
+        const int kNextCount = 2000;
+        std::vector<std::unique_ptr<Placeholder>> next_scene;
+        next_scene.reserve(kNextCount);
+        bool next_ok = true;
+        for (int i = 0; i < kNextCount; i++) {
+            auto p = std::make_unique<Placeholder>();
+            const int32_t pid = (70002 + i) * 2;
+            if (!set_instance_id(p.get(), pid) || find_object(pid) != p.get()) next_ok = false;
+            next_scene.push_back(std::move(p));
+        }
+        const ObjectTableMemory after_next = object_table_memory();
+        expect(next_ok, "2000 post-unload persistent IDs set and resolve");
+        expect(after_next.moved.blocks <= after_unload.moved.blocks + 16,
+               "post-unload persistent IDs stay in paged tables instead of spilling 2000 entries into g_moved");
+        next_scene.clear();
+        anchor.reset();
     }
 
     // 12. Compact Object layout, Component::effective_name() delegation, and GameObject tag interning.

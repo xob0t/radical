@@ -81,6 +81,7 @@
 #include <vector>
 
 #include "assets/assets.h"
+#include "assets/scene.h"
 #include "unwind.h"
 #include "assets/settings.h"
 #include "core/log.h"
@@ -898,6 +899,7 @@ int wmain(int argc, wchar_t** argv) {
     player::state.temporary_cache_path = forward_slashes(narrow(sandbox_dir + L"\\temp"));
     player::state.streaming_assets_path = forward_slashes(data_u8) + "/StreamingAssets";
 
+    if (!probe.empty()) assets::set_keep_field_results(true);
     player::engine_managed_init();
 
     int rc = 0;
