@@ -5,7 +5,8 @@
 // With the graphics tier's R11G11B10 mode: the packed float format instead, read back with alpha 1 and rounded as
 // it stores (214/255 lands on 213, as Unity's light mask does), and a camera with a target texture and no effects
 // draws its scene into such a temporary (copied into the target with Hidden/BlitCopy, whose programs need a game's
-// data, so the copy itself isn't checked here), while an LDR camera draws straight into the target.
+// data, so the copy itself isn't checked here), while an LDR camera draws straight into the target. A screen camera
+// without effects that covers the screen and clears (colour, or depth only) goes through such a temporary too.
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -179,7 +180,57 @@ int main() {
             render::render_frame({mask_cam}, seen, "camera_hdr_test");
             expect(into_mask, "R11G11B10 tier, a float target texture: straight into it");
             tier.tier_hdr_mode = 1;
+            mask_cam->target_texture = nullptr;
+            mask_cam->enabled = false;
         }
+
+        // A screen camera without effects (a UI camera stacked over the frame): an HDR one draws into an HDR
+        // temporary, the screen copied in when it clears depth only; an LDR one straight onto the screen.
+        tier.tier_hdr_mode = 2;
+        Camera* ui = make_camera(30, 3);
+        render::CameraHooks seen;
+        int32_t drawn_into = -2;
+        seen.render_object = [&](Camera* c) {
+            if (c != ui) return;
+            render::RenderTexture* t = render::active_target();
+            drawn_into = t ? t->color_format : -1;
+        };
+        render::render_frame({ui}, seen, "camera_hdr_test");
+        expect(drawn_into == render::fmt::B10G11R11_UFloatPack32,
+               "R11G11B10 tier: a depth-only screen camera without effects draws into the packed temporary");
+        ui->clear_flags = 2;
+        render::render_frame({ui}, seen, "camera_hdr_test");
+        expect(drawn_into == render::fmt::B10G11R11_UFloatPack32, "and one that clears colour");
+        ui->clear_flags = 4;
+        render::render_frame({ui}, seen, "camera_hdr_test");
+        expect(drawn_into == -1, "one that clears nothing: straight onto the screen");
+        ui->clear_flags = 3;
+        ui->rect = {0, 0, 0.5f, 1};
+        render::render_frame({ui}, seen, "camera_hdr_test");
+        expect(drawn_into == -1, "one covering part of the screen: straight onto the screen");
+        ui->rect = {0, 0, 1, 1};
+        ui->allow_hdr = false;
+        render::render_frame({ui}, seen, "camera_hdr_test");
+        expect(drawn_into == -1, "an LDR one: straight onto the screen");
+        ui->allow_hdr = true;
+
+        // Stacked over an effect camera (Amplify's, depth only), the effect's result stays in the packed buffer the
+        // UI camera then draws into, instead of going to the screen and being copied back.
+        Camera* fx = make_camera(20, 3);
+        int32_t effect_out = -2;
+        render::CameraHooks stack;
+        stack.image_effect_count = [&](Camera* c) { return c == fx ? 1 : 0; };
+        stack.image_effect = [&](Camera*, int, render::RenderTexture*, render::RenderTexture* out) {
+            effect_out = out ? out->color_format : -1;
+        };
+        stack.render_object = seen.render_object;
+        render::render_frame({fx, ui}, stack, "camera_hdr_test");
+        expect(effect_out == render::fmt::B10G11R11_UFloatPack32 && drawn_into == render::fmt::B10G11R11_UFloatPack32,
+               "R11G11B10 tier: an effect camera's result stays in the packed buffer a stacked HDR camera draws into");
+        ui->allow_hdr = false;
+        render::render_frame({fx, ui}, stack, "camera_hdr_test");
+        expect(effect_out == -1 && drawn_into == -1, "under an LDR camera, the effect writes the screen");
+        tier.tier_hdr_mode = 1;
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
