@@ -1914,6 +1914,14 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     // Temporaries unused for a while give back their memory.
     for (RenderTexture* rt : g_temporaries)
         if (!rt->temporary_in_use && g_frame - rt->temporary_last_used > 15 && rt->created()) rt->release();
+    // RenderTexture.Release() since the frame began: the device textures go now.
+    for (Object* o : objects_of_class_raw(ClassID::RenderTexture)) {
+        auto* rt = static_cast<RenderTexture*>(o);
+        if (rt && !rt->is_destroyed() && rt->released) {
+            rt->release();
+            rt->released = false;
+        }
+    }
     g_frame++;
     (void)where;
 }

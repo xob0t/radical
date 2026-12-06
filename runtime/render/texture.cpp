@@ -495,6 +495,7 @@ RenderTexture::~RenderTexture() {
 }
 
 bool RenderTexture::create() {
+    released = false;
     gfx::Device* dev = device();
     if (!dev || width <= 0 || height <= 0) return false;
     int levels = use_mipmap ? std::max(1, mip_count < 1 ? mip_levels(width, height) : mip_count) : 1;
@@ -530,6 +531,7 @@ void RenderTexture::release() {
 }
 
 gfx::Texture* RenderTexture::gpu() {
+    released = false;  // a released texture that is used again is created again, as Unity's is
     if (!created()) create();
     return color.get();
 }
