@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -44,6 +45,12 @@ struct TypeInfo {
     int size = 0;                  // Primitive / PlainStruct: bytes; Primitive bool: 1
     bool is_bool = false;
     Il2CppClass* elem = nullptr;   // Array / List: element class
+    std::shared_ptr<TypeInfo> elem_type;  // Array / List: pre-classified element TypeInfo
+    int elem_stride = 0;                  // Array / List: il2cpp_class_array_element_size(elem)
+    size_t field_off0 = 0;                // List: _items; RectOffset/AnimationCurve: m_Ptr
+    size_t field_off1 = 0;                // List: _size; RectOffset: m_SourceStyle; AnimationCurve: m_RequiresNativeCleanup
+    bool has_field0 = false;
+    bool has_field1 = false;
     std::string why;               // Unsupported: what
 };
 
@@ -73,6 +80,7 @@ struct SerializationCallbacks {
     const MethodInfo* before_serialize = nullptr;
     const MethodInfo* after_deserialize = nullptr;
     const MethodInfo* default_ctor = nullptr;
+    bool is_unity_object = false;
 };
 
 const SerializationCallbacks& callbacks_of(Il2CppClass* klass) {
@@ -81,6 +89,7 @@ const SerializationCallbacks& callbacks_of(Il2CppClass* klass) {
     if (it != cache.end()) return it->second;
     SerializationCallbacks cb;
     cb.default_ctor = il2cpp::il2cpp_class_get_method_from_name(klass, ".ctor", 0);
+    cb.is_unity_object = managed::classes.object && managed::is_subclass(klass, managed::classes.object);
     if (g.serialization_callback_receiver && managed::is_subclass(klass, g.serialization_callback_receiver)) {
         for (Il2CppClass* k = klass; k && !cb.before_serialize; k = il2cpp::il2cpp_class_get_parent(k)) {
             cb.before_serialize = il2cpp::il2cpp_class_get_method_from_name(
@@ -94,12 +103,6 @@ const SerializationCallbacks& callbacks_of(Il2CppClass* klass) {
         }
     }
     return cache.emplace(klass, cb).first->second;
-}
-
-void call_before_serialize(Il2CppObject* obj, Il2CppClass* klass, const std::string& what) {
-    if (!obj || !klass || !g.serialization_callback_receiver) return;
-    if (const MethodInfo* m = callbacks_of(klass).before_serialize)
-        managed::invoke(m, obj, nullptr, (what + ".OnBeforeSerialize").c_str());
 }
 
 void call_after_deserialize(Il2CppObject* obj, Il2CppClass* klass, const std::string& what) {
@@ -255,6 +258,8 @@ TypeInfo classify_class(Il2CppClass* k, bool as_element) {
         if (et.kind == Kind::Unsupported) return et;
         ti.kind = Kind::Array;
         ti.elem = e;
+        ti.elem_type = std::make_shared<TypeInfo>(std::move(et));
+        ti.elem_stride = il2cpp::il2cpp_class_array_element_size(e);
         return ti;
     }
     if (t == IL2CPP_TYPE_ARRAY) return ti;  // multi-dimensional arrays are not serialized
@@ -271,6 +276,16 @@ TypeInfo classify_class(Il2CppClass* k, bool as_element) {
         if (et.kind == Kind::Unsupported) return et;
         ti.kind = Kind::List;
         ti.elem = e;
+        ti.elem_type = std::make_shared<TypeInfo>(std::move(et));
+        ti.elem_stride = il2cpp::il2cpp_class_array_element_size(e);
+        if (FieldInfo* items = il2cpp::il2cpp_class_get_field_from_name(k, "_items")) {
+            ti.field_off0 = il2cpp::il2cpp_field_get_offset(items);
+            ti.has_field0 = true;
+        }
+        if (FieldInfo* sz = il2cpp::il2cpp_class_get_field_from_name(k, "_size")) {
+            ti.field_off1 = il2cpp::il2cpp_field_get_offset(sz);
+            ti.has_field1 = true;
+        }
         return ti;
     }
     if (!il2cpp::il2cpp_class_get_image(k)) return unresolved_type(k, ti);
@@ -292,10 +307,26 @@ TypeInfo classify_class(Il2CppClass* k, bool as_element) {
         }
         if (std::strcmp(n, "RectOffset") == 0) {
             ti.kind = Kind::RectOffset;
+            if (FieldInfo* f = find_field_hier(k, "m_Ptr")) {
+                ti.field_off0 = il2cpp::il2cpp_field_get_offset(f);
+                ti.has_field0 = true;
+            }
+            if (FieldInfo* f = find_field_hier(k, "m_SourceStyle")) {
+                ti.field_off1 = il2cpp::il2cpp_field_get_offset(f);
+                ti.has_field1 = true;
+            }
             return ti;
         }
         if (std::strcmp(n, "AnimationCurve") == 0) {
             ti.kind = Kind::AnimationCurve;
+            if (FieldInfo* f = find_field_hier(k, "m_Ptr")) {
+                ti.field_off0 = il2cpp::il2cpp_field_get_offset(f);
+                ti.has_field0 = true;
+            }
+            if (FieldInfo* f = find_field_hier(k, "m_RequiresNativeCleanup")) {
+                ti.field_off1 = il2cpp::il2cpp_field_get_offset(f);
+                ti.has_field1 = true;
+            }
             return ti;
         }
         if (valuetype && std::strcmp(n, "PropertyName") == 0) {
@@ -537,9 +568,9 @@ private:
                 Il2CppObject* ro = *reinterpret_cast<Il2CppObject**>(slot);
                 if (!ro) ro = il2cpp::il2cpp_object_new(ti.klass);
                 if (!ro) return fail("cannot create UnityEngine.RectOffset");
-                if (FieldInfo* ptr_f = find_field_hier(ti.klass, "m_Ptr")) {
+                if (ti.has_field0) {
                     auto* rb = reinterpret_cast<uint8_t*>(ro);
-                    size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
+                    size_t ptr_off = ti.field_off0;
                     intptr_t ptr = 0;
                     std::memcpy(&ptr, rb + ptr_off, sizeof ptr);
                     NativeRectOffset* n = rect_offset_from_ptr(ptr);
@@ -553,8 +584,7 @@ private:
                         intptr_t np = reinterpret_cast<intptr_t>(n);
                         std::memcpy(rb + ptr_off, &np, sizeof np);
                     }
-                    if (FieldInfo* src_f = find_field_hier(ti.klass, "m_SourceStyle"))
-                        managed::store_ref(ro, rb + il2cpp::il2cpp_field_get_offset(src_f), nullptr);
+                    if (ti.has_field1) managed::store_ref(ro, rb + ti.field_off1, nullptr);
                 }
                 managed::store_ref(holder, slot, ro);
                 if (text) *text = "RectOffset{" + std::to_string(vals[0]) + "," + std::to_string(vals[1]) + "," +
@@ -583,9 +613,9 @@ private:
                 Il2CppObject* curve = *reinterpret_cast<Il2CppObject**>(slot);
                 if (!curve) curve = il2cpp::il2cpp_object_new(ti.klass);
                 if (!curve) return fail("cannot create UnityEngine.AnimationCurve");
-                if (FieldInfo* ptr_f = find_field_hier(ti.klass, "m_Ptr")) {
+                if (ti.has_field0) {
                     auto* cb = reinterpret_cast<uint8_t*>(curve);
-                    size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
+                    size_t ptr_off = ti.field_off0;
                     intptr_t ptr = 0;
                     std::memcpy(&ptr, cb + ptr_off, sizeof ptr);
                     if (std::shared_ptr<NativeAnimationCurve> held = acquire_animation_curve(ptr)) {
@@ -600,9 +630,9 @@ private:
                             create_animation_curve(keys.data(), keys.size(), pre_wrap, post_wrap, rot_order);
                         intptr_t np = reinterpret_cast<intptr_t>(nc);
                         std::memcpy(cb + ptr_off, &np, sizeof np);
-                        if (FieldInfo* clean_f = find_field_hier(ti.klass, "m_RequiresNativeCleanup")) {
+                        if (ti.has_field1) {
                             uint8_t one = 1;
-                            std::memcpy(cb + il2cpp::il2cpp_field_get_offset(clean_f), &one, 1);
+                            std::memcpy(cb + ti.field_off1, &one, 1);
                         }
                     }
                 }
@@ -617,23 +647,47 @@ private:
                 // serialized fields; the cap only guards the allocation against bad data.
                 if (!r_.ok() || count < 0 || count > (1 << 24))
                     return fail("bad element count " + std::to_string(count));
-                Il2CppArray* arr = il2cpp::il2cpp_array_new(ti.elem, uintptr_t(count));
-                if (!read_elements(ti.elem, arr, count, depth)) return false;
-                r_.align(4);
                 if (ti.kind == Kind::Array) {
+                    Il2CppArray* arr = nullptr;
+                    if (count == 0) {
+                        Il2CppArray* existing = *reinterpret_cast<Il2CppArray**>(slot);
+                        if (existing && il2cpp::il2cpp_array_length(existing) == 0) arr = existing;
+                    }
+                    if (!arr) arr = il2cpp::il2cpp_array_new(ti.elem, uintptr_t(count));
+                    if (count > 0 && !read_elements(ti, arr, count, depth)) return false;
+                    r_.align(4);
                     managed::store_ref(holder, slot, reinterpret_cast<Il2CppObject*>(arr));
                 } else {
-                    Il2CppObject* list = *reinterpret_cast<Il2CppObject**>(slot);
-                    if (!list) list = construct(ti.klass);
-                    if (!list) return fail("cannot create " + managed::class_full_name(ti.klass));
-                    FieldInfo* items = il2cpp::il2cpp_class_get_field_from_name(ti.klass, "_items");
-                    FieldInfo* size = il2cpp::il2cpp_class_get_field_from_name(ti.klass, "_size");
-                    if (!items || !size) return fail("List<T> without _items/_size");
-                    uint8_t* lb = reinterpret_cast<uint8_t*>(list);
-                    managed::store_ref(list, lb + il2cpp::il2cpp_field_get_offset(items),
-                                       reinterpret_cast<Il2CppObject*>(arr));
-                    std::memcpy(lb + il2cpp::il2cpp_field_get_offset(size), &count, sizeof count);
-                    managed::store_ref(holder, slot, list);
+                    if (!ti.has_field0 || !ti.has_field1) return fail("List<T> without _items/_size");
+                    if (count == 0) {
+                        Il2CppObject* list = *reinterpret_cast<Il2CppObject**>(slot);
+                        if (!list) list = construct(ti.klass);
+                        if (!list) return fail("cannot create " + managed::class_full_name(ti.klass));
+                        uint8_t* lb = reinterpret_cast<uint8_t*>(list);
+                        Il2CppArray* existing_arr = *reinterpret_cast<Il2CppArray**>(lb + ti.field_off0);
+                        int32_t existing_size = 0;
+                        std::memcpy(&existing_size, lb + ti.field_off1, sizeof existing_size);
+                        // List<T>.ctor() initializes _items = s_emptyArray (length 0) and _size = 0.
+                        // Skip allocating a fresh empty T[0] when the list is already in that state.
+                        if (!existing_arr || existing_size != 0 || il2cpp::il2cpp_array_length(existing_arr) != 0) {
+                            Il2CppArray* arr = il2cpp::il2cpp_array_new(ti.elem, 0);
+                            managed::store_ref(list, lb + ti.field_off0, reinterpret_cast<Il2CppObject*>(arr));
+                            std::memcpy(lb + ti.field_off1, &count, sizeof count);
+                        }
+                        r_.align(4);
+                        managed::store_ref(holder, slot, list);
+                    } else {
+                        Il2CppArray* arr = il2cpp::il2cpp_array_new(ti.elem, uintptr_t(count));
+                        if (!read_elements(ti, arr, count, depth)) return false;
+                        r_.align(4);
+                        Il2CppObject* list = *reinterpret_cast<Il2CppObject**>(slot);
+                        if (!list) list = construct(ti.klass);
+                        if (!list) return fail("cannot create " + managed::class_full_name(ti.klass));
+                        uint8_t* lb = reinterpret_cast<uint8_t*>(list);
+                        managed::store_ref(list, lb + ti.field_off0, reinterpret_cast<Il2CppObject*>(arr));
+                        std::memcpy(lb + ti.field_off1, &count, sizeof count);
+                        managed::store_ref(holder, slot, list);
+                    }
                 }
                 if (text)
                     *text = managed::class_full_name(ti.elem) + (ti.kind == Kind::Array ? "[" : " List[") +
@@ -644,10 +698,10 @@ private:
         return true;
     }
 
-    bool read_elements(Il2CppClass* elem, Il2CppArray* arr, int32_t count, int depth) {
-        TypeInfo et = classify_class(elem, true);
+    bool read_elements(const TypeInfo& container, Il2CppArray* arr, int32_t count, int depth) {
+        const TypeInfo& et = *container.elem_type;
         uint8_t* data = static_cast<uint8_t*>(managed::array_data(arr));
-        int stride = il2cpp::il2cpp_class_array_element_size(elem);
+        int stride = container.elem_stride;
         Il2CppObject* holder = reinterpret_cast<Il2CppObject*>(arr);
         if (et.kind == Kind::Primitive || et.kind == Kind::PlainStruct) {
             size_t bytes = size_t(count) * size_t(et.size);
@@ -787,15 +841,15 @@ private:
                     return;
                 }
                 Il2CppClass* ck = il2cpp::il2cpp_object_get_class(src_obj);
-                call_before_serialize(src_obj, ck, "Instantiate");
+                const auto& cb = callbacks_of(ck);
+                if (cb.before_serialize) managed::invoke(cb.before_serialize, src_obj, nullptr, "Instantiate.OnBeforeSerialize");
                 Il2CppObject* dst_obj = il2cpp::il2cpp_object_new(ck);
                 if (!dst_obj) return;
-                if (const MethodInfo* ctor = il2cpp::il2cpp_class_get_method_from_name(ck, ".ctor", 0))
-                    managed::invoke(ctor, dst_obj, nullptr, "Instantiate.clone .ctor");
+                if (cb.default_ctor) managed::invoke(cb.default_ctor, dst_obj, nullptr, "Instantiate.clone .ctor");
                 managed::store_ref(dst_holder, dst_slot, dst_obj);
                 clone_fields(ck, reinterpret_cast<uint8_t*>(src_obj), reinterpret_cast<uint8_t*>(dst_obj), dst_obj,
                              depth + 1);
-                call_after_deserialize(dst_obj, ck, "Instantiate");
+                if (cb.after_deserialize) managed::invoke(cb.after_deserialize, dst_obj, nullptr, "Instantiate.OnAfterDeserialize");
                 return;
             }
             case Kind::Array: {
@@ -805,9 +859,15 @@ private:
                     return;
                 }
                 uintptr_t len = il2cpp::il2cpp_array_length(src_arr);
-                Il2CppArray* dst_arr = il2cpp::il2cpp_array_new(ti.elem, len);
+                Il2CppArray* dst_arr = nullptr;
+                if (len == 0) {
+                    Il2CppArray* existing = *reinterpret_cast<Il2CppArray**>(dst_slot);
+                    if (existing && existing != src_arr && il2cpp::il2cpp_array_length(existing) == 0)
+                        dst_arr = existing;
+                }
+                if (!dst_arr) dst_arr = il2cpp::il2cpp_array_new(ti.elem, len);
                 if (!dst_arr) return;
-                clone_elements(ti.elem, src_arr, dst_arr, len, depth);
+                if (len > 0) clone_elements(ti, src_arr, dst_arr, len, depth);
                 managed::store_ref(dst_holder, dst_slot, reinterpret_cast<Il2CppObject*>(dst_arr));
                 return;
             }
@@ -817,28 +877,36 @@ private:
                     managed::store_ref(dst_holder, dst_slot, nullptr);
                     return;
                 }
-                FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(ti.klass, "_items");
-                FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(ti.klass, "_size");
-                if (!items_f || !size_f) return;
+                if (!ti.has_field0 || !ti.has_field1) return;
                 uint8_t* sb = reinterpret_cast<uint8_t*>(src_list);
-                Il2CppArray* src_arr = *reinterpret_cast<Il2CppArray**>(sb + il2cpp::il2cpp_field_get_offset(items_f));
+                Il2CppArray* src_arr = *reinterpret_cast<Il2CppArray**>(sb + ti.field_off0);
                 int32_t count = 0;
-                std::memcpy(&count, sb + il2cpp::il2cpp_field_get_offset(size_f), sizeof count);
+                std::memcpy(&count, sb + ti.field_off1, sizeof count);
                 if (count < 0) count = 0;
                 Il2CppObject* dst_list = il2cpp::il2cpp_object_new(ti.klass);
                 if (!dst_list) return;
-                if (const MethodInfo* ctor = il2cpp::il2cpp_class_get_method_from_name(ti.klass, ".ctor", 0))
+                if (const MethodInfo* ctor = callbacks_of(ti.klass).default_ctor)
                     managed::invoke(ctor, dst_list, nullptr, "Instantiate.clone List .ctor");
-                Il2CppArray* dst_arr = il2cpp::il2cpp_array_new(ti.elem, uintptr_t(count));
-                if (src_arr && dst_arr && count > 0) {
-                    uintptr_t src_len = il2cpp::il2cpp_array_length(src_arr);
-                    uintptr_t n = uintptr_t(count) < src_len ? uintptr_t(count) : src_len;
-                    clone_elements(ti.elem, src_arr, dst_arr, n, depth);
-                }
                 uint8_t* db = reinterpret_cast<uint8_t*>(dst_list);
-                managed::store_ref(dst_list, db + il2cpp::il2cpp_field_get_offset(items_f),
-                                   reinterpret_cast<Il2CppObject*>(dst_arr));
-                std::memcpy(db + il2cpp::il2cpp_field_get_offset(size_f), &count, sizeof count);
+                if (count == 0) {
+                    Il2CppArray* existing_arr = *reinterpret_cast<Il2CppArray**>(db + ti.field_off0);
+                    int32_t existing_size = 0;
+                    std::memcpy(&existing_size, db + ti.field_off1, sizeof existing_size);
+                    if (!existing_arr || existing_size != 0 || il2cpp::il2cpp_array_length(existing_arr) != 0) {
+                        Il2CppArray* dst_arr = il2cpp::il2cpp_array_new(ti.elem, 0);
+                        managed::store_ref(dst_list, db + ti.field_off0, reinterpret_cast<Il2CppObject*>(dst_arr));
+                        std::memcpy(db + ti.field_off1, &count, sizeof count);
+                    }
+                } else {
+                    Il2CppArray* dst_arr = il2cpp::il2cpp_array_new(ti.elem, uintptr_t(count));
+                    if (src_arr && dst_arr) {
+                        uintptr_t src_len = il2cpp::il2cpp_array_length(src_arr);
+                        uintptr_t n = uintptr_t(count) < src_len ? uintptr_t(count) : src_len;
+                        clone_elements(ti, src_arr, dst_arr, n, depth);
+                    }
+                    managed::store_ref(dst_list, db + ti.field_off0, reinterpret_cast<Il2CppObject*>(dst_arr));
+                    std::memcpy(db + ti.field_off1, &count, sizeof count);
+                }
                 managed::store_ref(dst_holder, dst_slot, dst_list);
                 return;
             }
@@ -850,8 +918,8 @@ private:
                 }
                 Il2CppObject* dst_ro = il2cpp::il2cpp_object_new(ti.klass);
                 if (!dst_ro) return;
-                if (FieldInfo* ptr_f = find_field_hier(ti.klass, "m_Ptr")) {
-                    size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
+                if (ti.has_field0) {
+                    size_t ptr_off = ti.field_off0;
                     intptr_t sp = 0;
                     std::memcpy(&sp, reinterpret_cast<const uint8_t*>(src_ro) + ptr_off, sizeof sp);
                     NativeRectOffset* sn = rect_offset_from_ptr(sp);
@@ -871,8 +939,8 @@ private:
                 }
                 Il2CppObject* dst_c = il2cpp::il2cpp_object_new(ti.klass);
                 if (!dst_c) return;
-                if (FieldInfo* ptr_f = find_field_hier(ti.klass, "m_Ptr")) {
-                    size_t ptr_off = il2cpp::il2cpp_field_get_offset(ptr_f);
+                if (ti.has_field0) {
+                    size_t ptr_off = ti.field_off0;
                     intptr_t sp = 0;
                     std::memcpy(&sp, reinterpret_cast<const uint8_t*>(src_c) + ptr_off, sizeof sp);
                     NativeAnimationCurve* dn = nullptr;
@@ -886,9 +954,9 @@ private:
                     intptr_t dp = reinterpret_cast<intptr_t>(dn);
                     auto* db = reinterpret_cast<uint8_t*>(dst_c);
                     std::memcpy(db + ptr_off, &dp, sizeof dp);
-                    if (FieldInfo* clean_f = find_field_hier(ti.klass, "m_RequiresNativeCleanup")) {
+                    if (ti.has_field1) {
                         uint8_t one = 1;
-                        std::memcpy(db + il2cpp::il2cpp_field_get_offset(clean_f), &one, 1);
+                        std::memcpy(db + ti.field_off1, &one, 1);
                     }
                 }
                 managed::store_ref(dst_holder, dst_slot, dst_c);
@@ -904,11 +972,12 @@ private:
         }
     }
 
-    void clone_elements(Il2CppClass* elem, Il2CppArray* src_arr, Il2CppArray* dst_arr, uintptr_t count, int depth) {
-        TypeInfo et = classify_class(elem, true);
+    void clone_elements(const TypeInfo& container, Il2CppArray* src_arr, Il2CppArray* dst_arr, uintptr_t count,
+                        int depth) {
+        const TypeInfo& et = *container.elem_type;
         auto* sdata = static_cast<uint8_t*>(managed::array_data(src_arr));
         auto* ddata = static_cast<uint8_t*>(managed::array_data(dst_arr));
-        int stride = il2cpp::il2cpp_class_array_element_size(elem);
+        int stride = container.elem_stride;
         if (et.kind == Kind::Primitive || et.kind == Kind::PlainStruct) {
             if (stride == et.size) std::memcpy(ddata, sdata, size_t(count) * size_t(stride));
             return;
@@ -928,17 +997,18 @@ void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* kla
                           const std::unordered_map<Object*, Object*>& remap) {
     if (!src || !dst || !klass) return;
     init_globals();
-    call_before_serialize(src, klass, "Instantiate");
+    const auto& cb = callbacks_of(klass);
+    if (cb.before_serialize) managed::invoke(cb.before_serialize, src, nullptr, "Instantiate.OnBeforeSerialize");
     // OnBeforeSerialize may have destroyed src or dst; skip cloning if either native object is gone.
-    if (managed::classes.object && managed::is_subclass(klass, managed::classes.object)) {
+    if (cb.is_unity_object) {
         if (!object_from_ptr(managed::cached_ptr(src)) || !object_from_ptr(managed::cached_ptr(dst))) return;
     }
     Cloner cloner(remap);
     cloner.clone_fields(klass, reinterpret_cast<uint8_t*>(src), reinterpret_cast<uint8_t*>(dst), dst, 0);
-    if (managed::classes.object && managed::is_subclass(klass, managed::classes.object)) {
+    if (cb.is_unity_object) {
         if (!object_from_ptr(managed::cached_ptr(dst))) return;
     }
-    call_after_deserialize(dst, klass, "Instantiate");
+    if (cb.after_deserialize) managed::invoke(cb.after_deserialize, dst, nullptr, "Instantiate.OnAfterDeserialize");
 }
 
 }  // namespace radical::assets
