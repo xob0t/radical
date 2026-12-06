@@ -519,6 +519,9 @@ ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
 // A number that changes whenever an object of class id is registered or unregistered (made, destroyed or
 // retired), so a cache built from objects_of_class_raw(id) can tell it is stale without taking a snapshot.
 uint64_t class_generation(ClassID id);
+// Incremented whenever a GameObject's layer changes, so per-layer renderer caches can tell they are stale.
+uint64_t layer_generation();
+void bump_layer_generation();
 // Main-thread convenience copy: takes a short-lived snapshot and releases it before returning,
 // for main-thread loops (player script/camera dispatch) that invoke managed callbacks or render.
 template <class T>

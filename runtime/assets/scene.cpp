@@ -49,6 +49,7 @@ Object* load_game_object(ser::ObjectHandle h) {
     auto* go = new GameObject();
     go->name = d->name;
     go->layer = int32_t(d->layer);
+    if (go->layer != 0) bump_layer_generation();
     go->active = d->active;
     go->tag = tag_name(d->tag);
     go->managed_class = managed::classes.game_object;

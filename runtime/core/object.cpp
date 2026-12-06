@@ -768,8 +768,8 @@ bool Transform::is_child_of(const Transform* ancestor) const {
 Rect RectTransform::rect() const {
     float width = size_delta.x;
     float height = size_delta.y;
-    if (const auto* prt = dynamic_cast<const RectTransform*>(parent)) {
-        Rect pr = prt->rect();
+    if (parent && parent->class_id == ClassID::RectTransform) {
+        Rect pr = static_cast<const RectTransform*>(parent)->rect();
         width += (anchor_max.x - anchor_min.x) * pr.width;
         height += (anchor_max.y - anchor_min.y) * pr.height;
     }
@@ -777,8 +777,8 @@ Rect RectTransform::rect() const {
 }
 
 Vector2 RectTransform::anchor_pivot_in_parent() const {
-    if (const auto* prt = dynamic_cast<const RectTransform*>(parent)) {
-        Rect pr = prt->rect();
+    if (parent && parent->class_id == ClassID::RectTransform) {
+        Rect pr = static_cast<const RectTransform*>(parent)->rect();
         return {pr.x + (anchor_min.x * (1.0f - pivot.x) + anchor_max.x * pivot.x) * pr.width,
                 pr.y + (anchor_min.y * (1.0f - pivot.y) + anchor_max.y * pivot.y) * pr.height};
     }
@@ -795,6 +795,12 @@ void RectTransform::set_local_position(const Vector3& lp) {
     Vector2 ap = anchor_pivot_in_parent();
     anchored_position = {lp.x - ap.x, lp.y - ap.y};
 }
+
+static std::atomic<uint64_t> g_layer_generation{0};
+
+uint64_t layer_generation() { return g_layer_generation.load(std::memory_order_acquire); }
+
+void bump_layer_generation() { g_layer_generation.fetch_add(1, std::memory_order_release); }
 
 int32_t instance_id_offset() {
     // Object is not standard-layout (it has a vtable), but GCC and Clang define offsetof for

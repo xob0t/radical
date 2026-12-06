@@ -473,7 +473,12 @@ RADICAL_ICALL("UnityEngine.GameObject::get_layer_Injected(System.IntPtr)", int32
 
 RADICAL_ICALL("UnityEngine.GameObject::set_layer_Injected(System.IntPtr,System.Int32)", void, game_object_set_layer,
               (intptr_t self, int32_t layer)) {
-    if (GameObject* go = object_cast<GameObject>(self)) go->layer = layer;
+    if (GameObject* go = object_cast<GameObject>(self)) {
+        if (go->layer != layer) {
+            go->layer = layer;
+            bump_layer_generation();
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::get_scene_Injected(System.IntPtr,UnityEngine.SceneManagement.Scene&)", void,

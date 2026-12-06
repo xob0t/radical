@@ -1542,6 +1542,34 @@ void camera_screen_point_to_ray(const Camera* c, float x, float y, Vector3& orig
     direction = d;
 }
 
+namespace {
+
+inline Vector3 fast_local_position(const Transform* c) {
+    return c->class_id == ClassID::Transform ? c->local_position : c->effective_local_position();
+}
+
+// Affine 4x4 * 4x4 (bottom row of both matrices is [0, 0, 0, 1]).
+inline Matrix4 mul_affine(const Matrix4& a, const Matrix4& b) {
+    Matrix4 o;
+    const float* am = a.m;
+    const float* bm = b.m;
+    for (int col = 0; col < 3; col++) {
+        const float b0 = bm[col * 4 + 0], b1 = bm[col * 4 + 1], b2 = bm[col * 4 + 2];
+        o.m[col * 4 + 0] = am[0] * b0 + am[4] * b1 + am[8] * b2;
+        o.m[col * 4 + 1] = am[1] * b0 + am[5] * b1 + am[9] * b2;
+        o.m[col * 4 + 2] = am[2] * b0 + am[6] * b1 + am[10] * b2;
+        o.m[col * 4 + 3] = 0.0f;
+    }
+    const float t0 = bm[12], t1 = bm[13], t2 = bm[14];
+    o.m[12] = am[0] * t0 + am[4] * t1 + am[8] * t2 + am[12];
+    o.m[13] = am[1] * t0 + am[5] * t1 + am[9] * t2 + am[13];
+    o.m[14] = am[2] * t0 + am[6] * t1 + am[10] * t2 + am[14];
+    o.m[15] = 1.0f;
+    return o;
+}
+
+}  // namespace
+
 Matrix4 transform_local_to_world(const Transform* t) {
     if (!t) return Matrix4::identity();
     // Composed root first, so parent non-uniform scale & rotation compose identically to Unity. Every ancestor
@@ -1560,10 +1588,22 @@ Matrix4 transform_local_to_world(const Transform* t) {
         }
         small[n++] = cur;
     }
-    Matrix4 m = Matrix4::identity();
-    for (int i = n - 1; i >= 0; i--) {
+    const Transform* root = chain[n - 1];
+    Matrix4 m = Matrix4::trs(fast_local_position(root), root->local_rotation, root->local_scale);
+    for (int i = n - 2; i >= 0; i--) {
         const Transform* c = chain[i];
-        m = m * Matrix4::trs(c->effective_local_position(), c->local_rotation, c->local_scale);
+        const Vector3 p = fast_local_position(c);
+        const Quaternion& q = c->local_rotation;
+        const Vector3& s = c->local_scale;
+        if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f && s.x == 1.0f && s.y == 1.0f && s.z == 1.0f) {
+            if (p.x != 0.0f || p.y != 0.0f || p.z != 0.0f) {
+                m.m[12] += m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z;
+                m.m[13] += m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z;
+                m.m[14] += m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z;
+            }
+        } else {
+            m = mul_affine(m, Matrix4::trs(p, q, s));
+        }
     }
     return m;
 }
