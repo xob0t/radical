@@ -25,12 +25,14 @@ Vector3 safe_inv(Vector3 s) {
     return {inv(s.x), inv(s.y), inv(s.z)};
 }
 
-bool make_frame(const ParticleSystem* ps, Frame& f) {
+namespace {
+
+bool make_frame_at(const ParticleSystem* ps, Frame& f, const Vector3* emitter_pos_override) {
     const GameObject* go = ps->game_object;
     const Transform* t = go ? go->transform() : nullptr;
     if (!t) return false;
     const MainModule& m = ps->cfg().main;
-    f.emitter_pos = t->position();
+    f.emitter_pos = emitter_pos_override ? *emitter_pos_override : t->position();
     f.emitter_rot = Mat3::rotation(t->rotation());
     const Vector3 lossy = t->lossy_scale();
     switch (m.scaling_mode) {
@@ -67,6 +69,10 @@ bool make_frame(const ParticleSystem* ps, Frame& f) {
     }
     return true;
 }
+
+}  // namespace
+
+bool make_frame(const ParticleSystem* ps, Frame& f) { return make_frame_at(ps, f, nullptr); }
 
 Vector3 world_to_sim_point(const Frame& f, Vector3 wp) {
     Vector3 d = f.space_rot.transposed() * (wp - f.space_pos);
@@ -765,11 +771,11 @@ void restart_cycle(ParticleSystem* ps) {
     ps->delay_left = std::max(0.0f, c.main.start_delay.eval(0, ps->rng.value()));
     ps->emitted_total = 0;
     ps->generation++;
+    // Do not snapshot the Transform here: pooled and instantiated objects are routinely activated
+    // (Play On Awake) or Play()'d before the caller sets transform.position. The first simulation
+    // step establishes the emitter's baseline position so initial placement is not treated as motion.
     ps->has_last_pos = false;
-    if (const Transform* t = ps->game_object ? ps->game_object->transform() : nullptr) {
-        ps->last_world_pos = ps->frame_last_pos = t->position();
-        ps->has_last_pos = ps->has_frame_last_pos = true;
-    }
+    ps->has_frame_last_pos = false;
 }
 
 // Advance the emitter's clock by dt and emit; wraps or ends the cycle.
@@ -865,6 +871,8 @@ void prewarm(ParticleSystem* ps) {
     const float d = dur / float(steps);
     ps->delay_left = 0;  // a prewarmed system ignores its start delay
     for (int i = 0; i < steps; i++) step(ps, d);
+    ps->has_last_pos = false;
+    ps->has_frame_last_pos = false;
 }
 
 }  // namespace
@@ -972,6 +980,8 @@ void reconcile(ParticleSystem* ps) {
         set_listed_nonempty(ps, false);
         ps->sub_instances.clear();
         ps->time = 0;
+        ps->has_last_pos = false;
+        ps->has_frame_last_pos = false;
     }
 }
 
@@ -1086,11 +1096,12 @@ void set_time(ParticleSystem* ps, float t) {
 namespace {
 
 // One step. frame_velocity: the emitter's velocity over the whole frame (update() splits a frame into sub-steps);
-// null to take it from this step's movement.
-void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity) {
+// null to take it from this step's movement. step_pos: the emitter's world position at the end of this sub-step;
+// null to read the Transform's current position.
+void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, const Vector3* step_pos) {
     if (!simulated(ps) || !(dt > 0)) return;
     Frame f;
-    if (!make_frame(ps, f)) return;
+    if (!make_frame_at(ps, f, step_pos)) return;
     float distance = 0;
     f.prev_emitter_pos = ps->has_last_pos ? ps->last_world_pos : f.emitter_pos;
     f.step_dt = dt;
@@ -1110,7 +1121,7 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity) {
 
 }  // namespace
 
-void step(ParticleSystem* ps, float dt) { step_impl(ps, dt, nullptr); }
+void step(ParticleSystem* ps, float dt) { step_impl(ps, dt, nullptr, nullptr); }
 
 size_t active_system_count() { return g_active.size(); }
 
@@ -1141,20 +1152,28 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
         if (!ps->was_active || ps->paused) continue;
         if (!ps->playing && ps->particles.empty() && ps->sub_instances.empty()) {
             ps->has_frame_last_pos = false;
+            ps->has_last_pos = false;
             continue;
         }
         const MainModule& m = ps->cfg().main;
         const float d = (m.use_unscaled_time ? unscaled_delta_time : delta_time) * m.simulation_speed;
         if (!(d > 0)) continue;
-        // The emitter's velocity over the whole frame, shared by its sub-steps.
+        // The emitter's velocity over the whole frame, shared by its sub-steps, with the emitter's
+        // position stepped linearly from last frame's position to this frame's across the sub-steps.
         const Transform* t = ps->game_object->transform();
         const Vector3 pos = t ? t->position() : Vector3{0, 0, 0};
-        const Vector3 velocity = ps->has_frame_last_pos ? (pos - ps->frame_last_pos) * (1.0f / d) : Vector3{0, 0, 0};
+        const Vector3 start_pos = ps->has_frame_last_pos ? ps->frame_last_pos : pos;
+        const Vector3 velocity = ps->has_frame_last_pos ? (pos - start_pos) * (1.0f / d) : Vector3{0, 0, 0};
         ps->frame_last_pos = pos;
         ps->has_frame_last_pos = true;
         int n = max_step > 0 ? int(std::ceil(d / max_step - 1e-4f)) : 1;
         n = std::clamp(n, 1, 8);
-        for (int i = 0; i < n; i++) step_impl(ps, d / float(n), &velocity);
+        const float sub_dt = d / float(n);
+        for (int i = 0; i < n; i++) {
+            const float u = float(i + 1) / float(n);
+            const Vector3 sub_pos = start_pos + (pos - start_pos) * u;
+            step_impl(ps, sub_dt, &velocity, &sub_pos);
+        }
     }
     g_active_scratch.clear();
     run_stop_actions();
