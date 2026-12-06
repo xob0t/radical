@@ -2034,7 +2034,7 @@ void send_event(GameObject* go, const ClipData& d, const Event& e, const Animati
     }
 }
 
-bool animator_runs(const Animator* a) {
+inline bool animator_runs(const Animator* a) {
     return a && !a->destroying && !a->persistent_asset && a->enabled && a->game_object &&
            !a->game_object->persistent_asset && !a->game_object->destroying && player::active_in_hierarchy(a->game_object);
 }
@@ -2042,9 +2042,10 @@ bool animator_runs(const Animator* a) {
 // An Animator that stopped running since the last frame loses its state unless keepAnimatorStateOnDisable is set
 // (Unity drops its playables in OnDisable), and writes its defaults first when writeDefaultValuesOnDisable is.
 void note_inactive(Animator* a) {
+    AnimatorRuntime* raw = a->runtime.get();
+    if (!raw || !raw->was_active) return;
     const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
     AnimatorRuntime* rt = hold.get();
-    if (!rt || !rt->was_active) return;
     rt->was_active = false;
     if (a->write_defaults_on_disable) {
         const int32_t id = a->instance_id;
@@ -2338,7 +2339,14 @@ std::shared_ptr<const std::vector<Animator*>> animators_by_creation() {
     static std::shared_ptr<const std::vector<Animator*>> list;
     const uint64_t gen = class_generation(ClassID::Animator);
     if (!list || gen != generation) {
-        std::vector<Animator*> anims = objects_of_class<Animator>(ClassID::Animator);
+        std::vector<Animator*> raw = objects_of_class<Animator>(ClassID::Animator);
+        std::vector<Animator*> anims;
+        anims.reserve(raw.size());
+        for (Animator* a : raw) {
+            if (!a || a->persistent_asset) continue;
+            if (a->game_object && a->game_object->persistent_asset) continue;
+            anims.push_back(a);
+        }
         std::sort(anims.begin(), anims.end(),
                   [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
         list = std::make_shared<const std::vector<Animator*>>(std::move(anims));

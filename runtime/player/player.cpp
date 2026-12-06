@@ -153,7 +153,14 @@ struct ScriptOrder {
 const ScriptOrder& script_order() {
     const uint64_t gen = class_generation(ClassID::MonoBehaviour);
     if (g_script_order.all && g_script_order.generation == gen) return g_script_order;
-    std::vector<MonoBehaviour*> out = objects_of_class<MonoBehaviour>(ClassID::MonoBehaviour);
+    std::vector<MonoBehaviour*> raw = objects_of_class<MonoBehaviour>(ClassID::MonoBehaviour);
+    std::vector<MonoBehaviour*> out;
+    out.reserve(raw.size());
+    for (MonoBehaviour* mb : raw) {
+        if (!mb || mb->persistent_asset) continue;
+        if (mb->game_object && mb->game_object->persistent_asset) continue;
+        out.push_back(mb);
+    }
     std::sort(out.begin(), out.end(), [](const MonoBehaviour* a, const MonoBehaviour* b) {
         if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
         return a->creation < b->creation;
@@ -194,9 +201,9 @@ DispatchList scripts_with(const MethodInfo* Messages::*which, const char* messag
 }
 
 // A listed script that is still there to get messages (not destroyed since the list was made).
-bool listed_alive(const MonoBehaviour* mb) { return mb && !mb->destroyed && !mb->destroying; }
+inline bool listed_alive(const MonoBehaviour* mb) { return mb && !mb->destroyed && !mb->destroying; }
 
-bool active_and_enabled(MonoBehaviour* mb) {
+inline bool active_and_enabled(MonoBehaviour* mb) {
     return mb && !mb->destroying && mb->enabled && mb->game_object && !mb->persistent_asset &&
            !mb->game_object->persistent_asset && !mb->game_object->destroying && active_in_hierarchy(mb->game_object);
 }
