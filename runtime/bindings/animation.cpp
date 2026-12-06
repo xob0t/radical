@@ -590,6 +590,12 @@ RADICAL_ICALL("UnityEngine.AnimationClip::set_frameRate_Injected(System.IntPtr,S
               animation_clip_set_frame_rate, (intptr_t self, float fps)) {
     if (AnimationClip* c = clip(self)) c->sample_rate = fps;
 }
+// Motion.isLooping: an AnimationClip's Loop Time (m_MuscleClip.m_LoopTime). Timeline's AnimationPlayableAsset reads it
+// for its clip caps, Rubinite's AnimatorTimelineFix to wrap its own clock.
+RADICAL_ICALL("UnityEngine.Motion::get_isLooping_Injected(System.IntPtr)", bool, motion_get_is_looping, (intptr_t self)) {
+    AnimationClip* c = clip(self);
+    return c && c->loop_time;
+}
 RADICAL_ICALL("UnityEngine.AnimationClip::get_legacy_Injected(System.IntPtr)", bool, animation_clip_get_legacy,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
