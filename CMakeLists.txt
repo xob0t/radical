@@ -227,6 +227,10 @@ if(WIN32)
   radical_add_test(settings
     SOURCES tests/serialize/settings_test.cpp runtime/assets/settings.cpp runtime/core/log.cpp
     LIBS radical_serialize radical_native_thread)
+  # Format-22 serialized files, LZ4 UnityFS bundles, TypeTree skipping/renaming and malformed bounds.
+  radical_add_test(bundle_and_typetree
+    SOURCES tests/serialize/bundle_and_typetree_test.cpp runtime/core/log.cpp
+    LIBS radical_serialize radical_lz4 radical_native_thread)
   radical_add_test(gxm_memory SOURCES tests/core/gxm_memory_test.cpp)
   radical_add_test(trophy
     SOURCES tests/core/trophy_test.cpp runtime/core/trophy_win32.cpp runtime/core/log.cpp
