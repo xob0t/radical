@@ -50,7 +50,7 @@ Object* load_game_object(ser::ObjectHandle h) {
     go->name = std::move(d.name);
     go->layer = int32_t(d.layer);
     go->active = d.active;
-    go->tag = tag_name(d.tag);
+    go->set_tag(tag_name(d.tag));
     go->managed_class = managed::classes.game_object;
     adopt(h, go);
     for (const u::PPtr& p : d.components) {
@@ -348,7 +348,7 @@ bool load_scene(int index, LoadedScene& out) {
                      (c->managed_class ? managed::class_full_name(c->managed_class) : class_id_name(c->class_id));
         Transform* t = go->transform();
         RLOG("scene", "  '%s' id %d %s layer %d tag %s pos (%g, %g, %g)%s: %s", go->name.c_str(), go->instance_id,
-             go->active ? "active" : "inactive", go->layer, go->tag.c_str(), t ? t->local_position.x : 0.0f,
+             go->active ? "active" : "inactive", go->layer, go->tag().c_str(), t ? t->local_position.x : 0.0f,
              t ? t->local_position.y : 0.0f, t ? t->local_position.z : 0.0f,
              t && t->parent && t->parent->game_object ? (" parent '" + t->parent->game_object->name + "'").c_str() : "", comps.c_str());
     }
