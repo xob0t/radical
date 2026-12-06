@@ -19,24 +19,17 @@
 #include "render/tilemap.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "test_assert.h"
 #include "test_seams.h"
 
 namespace {
 
 using namespace radical;
-
-int g_failures = 0;
-
-void expect(bool ok, const char* what) {
-    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
-    if (!ok) g_failures++;
-}
+using radical::test::expect;
 
 template <class F>
 F icall(const char* name) {
-    void* fn = icalls::registered_for_test(name);
-    if (!fn) std::printf("FAIL: no icall %s\n", name), g_failures++;
-    return reinterpret_cast<F>(fn);
+    return radical::test::test_icall<F>(name);
 }
 
 const char* kLog = "log_once_test.log";
@@ -96,7 +89,7 @@ int main() {
         auto get_touch = icall<GetTouch>("UnityEngine.Input::GetTouch_Injected(System.Int32,UnityEngine.Touch&)");
         auto set_tile = icall<SetTileAsset>(
             "UnityEngine.Tilemaps.Tilemap::SetTileAsset_Injected(System.IntPtr,UnityEngine.Vector3Int&,System.IntPtr)");
-        if (g_failures) return 1;
+        if (radical::test::g_failures) return 1;
         auto* asset = new AnimationClip();
         asset->name = "SomeAsset";
         auto* go = new GameObject();
@@ -136,7 +129,7 @@ int main() {
     }
 
     flush_graveyard();
-    std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
+    int rc = radical::test::summary();
     log_close();
-    return g_failures ? 1 : 0;
+    return rc;
 }

@@ -161,12 +161,12 @@ RADICAL_ICALL("UnityEngine.Object::CurrentThreadIsMainThread()", bool, object_cu
 RADICAL_ICALL("UnityEngine.Object::GetName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               object_get_name, (intptr_t self, ManagedSpanWrapper* ret)) {
     Object* o = object_from_ptr(self);
-    managed::set_out_string(ret, o ? o->name : std::string());
+    managed::set_out_string(ret, o ? o->effective_name() : std::string());
 }
 
 RADICAL_ICALL("UnityEngine.Object::SetName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               object_set_name, (intptr_t self, ManagedSpanWrapper* name)) {
-    if (Object* o = object_from_ptr(self)) o->name = managed::to_utf8(name);
+    if (Object* o = object_from_ptr(self)) o->set_effective_name(managed::to_utf8(name));
 }
 
 RADICAL_ICALL("UnityEngine.Object::get_hideFlags_Injected(System.IntPtr)", int32_t, object_get_hide_flags, (intptr_t self)) {
@@ -176,7 +176,7 @@ RADICAL_ICALL("UnityEngine.Object::get_hideFlags_Injected(System.IntPtr)", int32
 
 RADICAL_ICALL("UnityEngine.Object::set_hideFlags_Injected(System.IntPtr,UnityEngine.HideFlags)", void,
               object_set_hide_flags, (intptr_t self, int32_t flags)) {
-    if (Object* o = object_from_ptr(self)) o->hide_flags = uint32_t(flags);
+    if (Object* o = object_from_ptr(self)) o->hide_flags = uint16_t(flags);
 }
 
 RADICAL_ICALL("UnityEngine.Object::MarkDirty_Injected(System.IntPtr)", void, object_mark_dirty, (intptr_t self)) {}
@@ -347,43 +347,33 @@ RADICAL_ICALL("UnityEngine.GameObject::set_active_Injected(System.IntPtr,System.
 RADICAL_ICALL("UnityEngine.GameObject::get_tag_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               game_object_get_tag, (intptr_t self, ManagedSpanWrapper* ret)) {
     GameObject* go = object_cast<GameObject>(self);
-    managed::set_out_string(ret, go ? go->tag : std::string("Untagged"));
+    managed::set_out_string(ret, go ? go->tag() : tag_from_id(0));
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::set_tag_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               game_object_set_tag, (intptr_t self, ManagedSpanWrapper* value)) {
-    if (GameObject* go = object_cast<GameObject>(self)) go->tag = managed::to_utf8(value);
+    if (GameObject* go = object_cast<GameObject>(self)) go->set_tag(managed::to_utf8(value));
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::CompareTag_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               bool, game_object_compare_tag, (intptr_t self, ManagedSpanWrapper* tag)) {
     GameObject* go = object_cast<GameObject>(self);
-    return go && go->tag == managed::to_utf8(tag);
+    if (!go) return false;
+    const int32_t id = find_tag_id(managed::to_utf8(tag));
+    return id >= 0 && int32_t(go->tag_id) == id;
 }
 
-// TagHandle (Unity 6's CompareTag(TagHandle)): a tag name's id in a table of the names asked for.
-namespace {
-std::vector<std::string>& tag_handles() {
-    static std::vector<std::string> names;
-    return names;
-}
-}  // namespace
-
+// TagHandle (Unity 6's CompareTag(TagHandle)): non-inserting lookup; unknown tags map to ~0u (never matches).
 RADICAL_ICALL("UnityEngine.TagHandle::ExtractTagThrowing_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", uint32_t,
               tag_handle_extract, (ManagedSpanWrapper* tag)) {
-    const std::string name = managed::to_utf8(tag);
-    std::vector<std::string>& names = tag_handles();
-    for (size_t i = 0; i < names.size(); i++)
-        if (names[i] == name) return uint32_t(i);
-    names.push_back(name);
-    return uint32_t(names.size() - 1);
+    const int32_t id = find_tag_id(managed::to_utf8(tag));
+    return id >= 0 ? uint32_t(id) : ~uint32_t(0);
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::CompareTagHandle_Internal_Injected(System.IntPtr,UnityEngine.TagHandle&)", bool,
               game_object_compare_tag_handle, (intptr_t self, uint32_t* handle)) {
     GameObject* go = object_cast<GameObject>(self);
-    const std::vector<std::string>& names = tag_handles();
-    return go && handle && *handle < names.size() && go->tag == names[*handle];
+    return go && handle && uint32_t(go->tag_id) == *handle;
 }
 
 // --- LayerMask: the TagManager's 32 layer names ------------------------------------------------

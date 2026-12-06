@@ -198,10 +198,11 @@ Vector2 v2(const u::Vector2& v) { return {v.x, v.y}; }
 Object* load_collider(ser::ObjectHandle h) {
     ColliderData d;
     if (!assets::db().load_into(h, kColliderTable, &d)) return nullptr;
-    const auto cls = ClassID(h.info->class_id);
+    const int32_t cid = h.class_id();
+    const auto cls = ClassID(cid);
     if (cls == ClassID::EdgeCollider2D) assets::db().load_into(h, kEdgePointsTable, &d);
     auto* c = new Collider2D(cls);
-    c->managed_class = assets::engine_class(h.info->class_id);
+    c->managed_class = assets::engine_class(cid);
     c->enabled = d.enabled;
     c->density = d.density;
     c->include_layers = d.include_layers;

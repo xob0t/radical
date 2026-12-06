@@ -780,7 +780,7 @@ void submit_run(const TilemapRenderer* r, Material* mat, const Matrix4& world, c
                 const Color* col, const uint16_t* idx, const Cache::Run& run) {
     if (run.index_count == 0 || run.vertex_count == 0) return;
     static PropertySheet overrides;
-    if (r->has_property_block) overrides = r->property_block;
+    if (const PropertySheet* pb = r->property_block_if_any()) overrides = *pb;
     else overrides.clear();
     if (!overrides.find(prop_main_tex()))
         overrides.set_texture(prop_main_tex(),
@@ -1303,7 +1303,7 @@ Object* load_tilemap_renderer(ser::ObjectHandle h) {
     r->sorting_layer_id = d.sorting_layer_id;
     r->sorting_order = d.sorting_order;
     r->mask_interaction = d.mask_interaction;
-    for (const u::PPtr& p : d.materials) r->shared_materials.push_back(dynamic_cast<Material*>(assets::load(h.file, p)));
+    for (const u::PPtr& p : d.materials) r->push_shared_material(dynamic_cast<Material*>(assets::load(h.file, p)));
     r->chunk_size = {d.chunk_size.x, d.chunk_size.y, d.chunk_size.z};
     r->chunk_culling_bounds = {d.chunk_culling_bounds.x, d.chunk_culling_bounds.y, d.chunk_culling_bounds.z};
     r->max_chunk_count = d.max_chunk_count;
@@ -1366,7 +1366,7 @@ Component* clone_tilemap(const Component* src_c) {
 Component* make_tilemap_renderer() {
     auto* r = new TilemapRenderer();
     r->managed_class = assets::engine_class(int32_t(ClassID::TilemapRenderer));
-    if (Material* def = default_sprite_material()) r->shared_materials.push_back(def);
+    if (Material* def = default_sprite_material()) r->push_shared_material(def);
     return r;
 }
 
