@@ -2017,7 +2017,7 @@ def stage_package_vita(p, a, after):
             copied[local] = hashlib.sha256(data).hexdigest()
             cg_entries.append((name, data))
     # Optional AOT pre-compiled GXP shader cache (docs/vita-engine.md): either pre-compiled on Vita3K via
-    # --precompile-shaders or supplied directly via --vita-shader-cache <dir>, shipped in the VPK as app0:shader-cache/.
+    # --precompile-shaders or supplied directly via --vita-shader-cache <dir>, packed into app0:shader-cache.bin.
     shader_cache_src = None
     if getattr(a, "vita_shader_cache", None):
         shader_cache_src = Path(a.vita_shader_cache).resolve()
@@ -2435,9 +2435,9 @@ def parser():
     ap.add_argument("--vita-trophy", metavar="COMM_ID=TRP_PATH",
                     help="vpk: inject a verified TROPHY.TRP locally at sce_sys/trophy/<COMM_ID>/TROPHY.TRP")
     ap.add_argument("--precompile-shaders", action="store_true",
-                    help="package (armv7): pre-compile all Vita Cg shaders ahead of time on Vita3K and pack into app0:shader-cache/")
+                    help="package (armv7): pre-compile all Vita Cg shaders ahead of time on Vita3K and pack into app0:shader-cache.bin")
     ap.add_argument("--vita-shader-cache", metavar="DIR",
-                    help="package (armv7): pack pre-compiled RGXC *.gxp blobs from DIR (or DIR/shader-cache) into app0:shader-cache/")
+                    help="package (armv7): pack pre-compiled RGXC *.gxp blobs from DIR (or DIR/shader-cache) into app0:shader-cache.bin")
     ap.add_argument("--schemas", help="package (armv7 --precompile-shaders): type-tree schemas directory")
     ap.add_argument("--radical-exe", help="package (armv7 --precompile-shaders): path to PC radical.exe")
     return ap
