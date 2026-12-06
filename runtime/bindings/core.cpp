@@ -22,18 +22,16 @@
 #include "render/renderer.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
+#include "bindings/marshal.h"
 #include "scripting/managed.h"
 #include "core/property_name.h"
 
 using namespace radical;
+using bindings::class_of;
 using managed::BlittableArrayWrapper;
 using managed::ManagedSpanWrapper;
 
 namespace {
-
-Il2CppClass* class_of(Il2CppReflectionType* type) {
-    return type ? il2cpp::il2cpp_class_from_system_type(type) : nullptr;
-}
 
 GameObject* game_object_of(intptr_t self) {
     Object* o = object_from_ptr(self);
@@ -1286,32 +1284,13 @@ RADICAL_ICALL("UnityEngine.RectOffset::Remove_Injected(System.IntPtr,UnityEngine
 
 namespace {
 
-constexpr int32_t kBlittableNativeOwnedMemory = 3;
-constexpr int32_t kBlittableEmpty = 4;
-
-// BindingsAllocator.NativeOwnedMemory: what `data` points at for DataIsNativeOwnedMemory.
-struct NativeOwnedMemory {
-    void* data;
-};
-
 void anim_curve_get_keys_impl(intptr_t self, BlittableArrayWrapper* ret) {
     if (!ret) return;
-    ret->data = nullptr;
-    ret->size = 0;
-    ret->update_flags = kBlittableEmpty;
+    bindings::fill_blittable_array(ret, nullptr, 0, 0);
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return;
     std::lock_guard<std::mutex> lock(c->mutex);
-    if (c->keys.empty()) return;
-    // One block, freed whole by FreeNativeOwnedMemory: the header, then the keys it points at.
-    const size_t n = c->keys.size();
-    auto* block = static_cast<uint8_t*>(managed::bindings_malloc(sizeof(NativeOwnedMemory) + n * sizeof(NativeKeyframe)));
-    auto* keys = block + sizeof(NativeOwnedMemory);
-    std::memcpy(keys, c->keys.data(), n * sizeof(NativeKeyframe));
-    reinterpret_cast<NativeOwnedMemory*>(block)->data = keys;
-    ret->data = block;
-    ret->size = int32_t(n);
-    ret->update_flags = kBlittableNativeOwnedMemory;
+    bindings::fill_blittable_array(ret, c->keys);
 }
 
 void anim_curve_set_keys_impl(intptr_t self, ManagedSpanWrapper* span) {

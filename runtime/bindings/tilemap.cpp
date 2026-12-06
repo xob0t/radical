@@ -12,19 +12,16 @@
 #include "core/log.h"
 #include "scripting/il2cpp_api.h"
 #include "render/renderer.h"
+#include "bindings/marshal.h"
 #include "render/tilemap.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
 using namespace radical;
 using namespace radical::render;
+using bindings::Bounds;
 
 namespace {
-
-struct Bounds {
-    Vector3 center;
-    Vector3 extents;
-};
 
 // The GridLayout behind `self`: a Grid's own cells, or the Grid a Tilemap belongs to.
 bool geometry_of(intptr_t self, GridGeometry& g, Transform** transform = nullptr) {

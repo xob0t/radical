@@ -15,17 +15,15 @@
 #include "core/log.h"
 #include "player/player.h"
 #include "render/texture_pack.h"
+#include "bindings/marshal.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
 using namespace radical;
+using bindings::class_of;
 using managed::ManagedSpanWrapper;
 
 namespace {
-
-Il2CppClass* class_of(Il2CppReflectionType* type) {
-    return type ? il2cpp::il2cpp_class_from_system_type(type) : nullptr;
-}
 
 Il2CppClass* class_of_object(Object* o) {
     Il2CppClass* k = o->managed_class.load(std::memory_order_acquire);
