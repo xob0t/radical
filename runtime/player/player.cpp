@@ -3720,6 +3720,12 @@ void engine_managed_init() {
     runtime_init::run(runtime_init::BeforeSplashScreen);
 }
 
+namespace {
+ProbeRunner g_probe_runner = nullptr;
+}  // namespace
+
+void set_probe_runner(ProbeRunner fn) { g_probe_runner = fn; }
+
 int run(const Options& options) {
     timing::init();
     // The per-frame record goes beside the icall report (stats.h).
@@ -3777,7 +3783,13 @@ int run(const Options& options) {
     if (!options.probe.empty()) {
         // Test mode: exercise engine APIs through the managed wrappers instead of running the game.
         icalls::set_phase("probe " + options.probe);
-        int rc = run_probes(options.probe);
+        int rc = 1;
+        if (g_probe_runner) {
+            rc = g_probe_runner(options.probe);
+        } else {
+            RERROR("player", "--probe '%s' requested, but this binary has no probe runner registered",
+                   options.probe.c_str());
+        }
         icalls::set_phase("shutdown");
         report::write(options.report_path);
         return rc;

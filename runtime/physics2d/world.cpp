@@ -740,14 +740,17 @@ void structural() {
         }
     }
     g_pending.clear();
-    std::sort(bodies.begin(), bodies.end());
+    // In creation order (instance ids), not by address: the order bodies and fixtures enter the world is the order
+    // Box2D solves their contacts in, and heap addresses differ from run to run.
+    const auto by_id = [](const Object* a, const Object* b) { return a->instance_id < b->instance_id; };
+    std::sort(bodies.begin(), bodies.end(), by_id);
     bodies.erase(std::unique(bodies.begin(), bodies.end()), bodies.end());
     for (Rigidbody2D* rb : bodies) update_body(rb);
     // destroy_body re-queues its colliders: take them in this pass.
     for (Object* o : g_pending)
         if (alive(o) && is_collider(o->class_id)) colliders.push_back(static_cast<Collider2D*>(o));
     g_pending.clear();
-    std::sort(colliders.begin(), colliders.end());
+    std::sort(colliders.begin(), colliders.end(), by_id);
     colliders.erase(std::unique(colliders.begin(), colliders.end()), colliders.end());
     for (Collider2D* c : colliders) update_collider(c);
 }

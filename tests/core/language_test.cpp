@@ -4,18 +4,13 @@
 #include <cstdio>
 
 #include "core/language.h"
+#include "test_assert.h"
 
 using namespace radical::language;
 
 namespace {
 
-int failures = 0;
-
-void check(const char* what, int got, int want) {
-    if (got == want) return;
-    std::printf("FAIL %s: %d, want %d\n", what, got, want);
-    failures++;
-}
+void check(const char* what, int got, int want) { TEST_EQ(got, want, what); }
 
 }  // namespace
 
@@ -75,7 +70,5 @@ int main() {
     check("vita 20", from_vita_lang(20), Unknown);
     check("vita -1", from_vita_lang(-1), Unknown);
 
-    if (failures) return 1;
-    std::printf("language: all checks passed\n");
-    return 0;
+    return radical::test::summary("language");
 }

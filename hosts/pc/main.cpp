@@ -90,6 +90,7 @@
 #include "player/bench.h"
 #include "player/player.h"
 #include "render/program_source.h"
+#include "render/renderer.h"
 #include "render/texture_budget.h"
 #include "render/texture_pack.h"
 #include "render/texture_subst.h"
@@ -900,6 +901,8 @@ int wmain(int argc, wchar_t** argv) {
     player::state.streaming_assets_path = forward_slashes(data_u8) + "/StreamingAssets";
 
     if (!probe.empty()) assets::set_keep_field_results(true);
+    player::set_probe_runner(&player::run_probes);
+    render::set_render_probe_hooks({&render::probe_before_cameras, &render::probe_after_cameras});
     player::engine_managed_init();
 
     int rc = 0;

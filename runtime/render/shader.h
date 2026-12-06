@@ -148,6 +148,14 @@ struct StencilOpState {
     StateValue comp{0}, pass{0}, fail{0}, zfail{0};
 };
 
+// Which of a pass's stencil values one face uses: the face's own (CompFront, PassBack, ...) when it names a property
+// or differs from what an unset face holds (`unset`: Always (8) for the compare, Keep (0) for the operations), else
+// the common one (Comp, Pass, ...). Unity serializes a face it wasn't given as that unset value, so a shader with
+// only "Comp [_StencilComp]" (UI/Default) compares with the material's _StencilComp, not Always.
+inline const StateValue& stencil_face_value(const StateValue& face, const StateValue& common, float unset) {
+    return face.prop >= 0 || face.value != unset ? face : common;
+}
+
 struct PassState {
     StateValue src{1}, dst{0}, src_alpha{1}, dst_alpha{0}, op{0}, op_alpha{0}, col_mask{15};
     StateValue ztest{4}, zwrite{1}, cull{2}, zclip{1}, offset_factor{0}, offset_units{0};
