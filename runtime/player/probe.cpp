@@ -618,6 +618,7 @@ void probe_prefs() {
 
 // Every MonoBehaviour in the data, loaded and its managed fields read.
 void probe_fields() {
+    assets::set_keep_field_results(true);
     for (serialize::SerializedFile* f : assets::db().files()) {
         for (const serialize::ObjectInfo& o : f->objects()) {
             if (f->object_class_id(o) != 114) continue;
@@ -628,9 +629,8 @@ void probe_fields() {
                 check(false, "%s path id %lld: no field read (%s)", f->name().c_str(), (long long)o.path_id, cls.c_str());
                 continue;
             }
-            const auto* mb = dynamic_cast<const serialize::unity::MonoBehaviour*>(
-                assets::db().get<serialize::unity::MonoBehaviour>(serialize::ObjectHandle{f, &o}));
-            size_t size = mb ? mb->raw.size() : 0;
+            serialize::unity::MonoBehaviour mb;
+            size_t size = assets::db().load(serialize::ObjectHandle{f, &o}, mb) ? mb.raw.size() : 0;
             std::string where = f->name() + " path id " + std::to_string(o.path_id) + " " + cls;
             if (fr->complete)
                 check(true, "%s: %zu fields, all %zu bytes consumed: %s", where.c_str(), fr->fields, size, fr->summary.c_str());
@@ -1616,8 +1616,10 @@ void probe_programs() {
     for (serialize::SerializedFile* f : db.files())
         for (const serialize::ObjectInfo& info : f->objects()) {
             if (f->object_class_id(info) != 48) continue;
-            const serialize::unity::Shader* s = db.get<serialize::unity::Shader>(serialize::ObjectHandle{f, &info});
-            if (s && std::find(names.begin(), names.end(), s->name) == names.end()) names.push_back(s->name);
+            serialize::unity::Shader s;
+            if (db.load(serialize::ObjectHandle{f, &info}, s) &&
+                std::find(names.begin(), names.end(), s.name) == names.end())
+                names.push_back(s.name);
         }
     for (const std::string& n : only)
         if (std::find(names.begin(), names.end(), n) == names.end()) names.push_back(n);  // built-in resources

@@ -70,32 +70,32 @@ Object* load_shader_object(serialize::ObjectHandle h) {
 
 Object* load_material(serialize::ObjectHandle h) {
     serialize::AssetDatabase& db = assets::db();
-    const serialize::unity::Material* m = db.get<serialize::unity::Material>(h);
-    if (!m) return nullptr;
+    serialize::unity::Material m;
+    if (!db.load(h, m)) return nullptr;
     auto* mat = new Material();
-    mat->name = m->name;
+    mat->name = std::move(m.name);
     mat->managed_class = render_classes().material;
-    mat->shader = dynamic_cast<Shader*>(assets::load(h.file, m->shader));
-    mat->render_queue = m->custom_render_queue;
-    mat->keywords = m->valid_keywords;
-    if (mat->keywords.empty() && !m->shader_keywords.empty()) {
+    mat->shader = dynamic_cast<Shader*>(assets::load(h.file, m.shader));
+    mat->render_queue = m.custom_render_queue;
+    mat->keywords = std::move(m.valid_keywords);
+    if (mat->keywords.empty() && !m.shader_keywords.empty()) {
         size_t pos = 0;
-        while (pos < m->shader_keywords.size()) {
-            size_t end = m->shader_keywords.find(' ', pos);
-            if (end == std::string::npos) end = m->shader_keywords.size();
-            if (end > pos) mat->keywords.push_back(m->shader_keywords.substr(pos, end - pos));
+        while (pos < m.shader_keywords.size()) {
+            size_t end = m.shader_keywords.find(' ', pos);
+            if (end == std::string::npos) end = m.shader_keywords.size();
+            if (end > pos) mat->keywords.push_back(m.shader_keywords.substr(pos, end - pos));
             pos = end + 1;
         }
     }
-    for (const auto& t : m->tex_envs) {
+    for (const auto& t : m.tex_envs) {
         int32_t id = property_id(t.name);
         const float st[4] = {t.value.scale.x, t.value.scale.y, t.value.offset.x, t.value.offset.y};
         mat->props.set_texture_st(id, st);
         mat->props.set_texture(id, dynamic_cast<Texture*>(assets::load(h.file, t.value.texture)));
     }
-    for (const auto& f : m->floats) mat->props.set_float(property_id(f.name), f.value);
-    for (const auto& f : m->ints) mat->props.set_float(property_id(f.name), float(f.value));
-    for (const auto& c : m->colors) {
+    for (const auto& f : m.floats) mat->props.set_float(property_id(f.name), f.value);
+    for (const auto& f : m.ints) mat->props.set_float(property_id(f.name), float(f.value));
+    for (const auto& c : m.colors) {
         const float v[4] = {c.value.r, c.value.g, c.value.b, c.value.a};
         mat->props.set_vector(property_id(c.name), v);
     }
@@ -122,8 +122,8 @@ Shader* find_shader(const std::string& name) {
         for (const serialize::ObjectInfo& info : f->objects()) {
             if (f->object_class_id(info) != 48) continue;
             serialize::ObjectHandle h{f, &info};
-            const serialize::unity::Shader* s = db.get<serialize::unity::Shader>(h);
-            if (s && s->name == name) return dynamic_cast<Shader*>(assets::load(h));
+            serialize::unity::Shader s;
+            if (db.load(h, s) && s.name == name) return dynamic_cast<Shader*>(assets::load(h));
         }
     }
     return nullptr;

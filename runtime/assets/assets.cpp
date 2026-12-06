@@ -179,22 +179,22 @@ void finish(ser::ObjectHandle h, Object* o) {
 
 // MonoScript: the managed class it names.
 Object* load_mono_script(ser::ObjectHandle h) {
-    const ser::unity::MonoScript* ms = db().get<ser::unity::MonoScript>(h);
-    if (!ms) return nullptr;
+    ser::unity::MonoScript ms;
+    if (!db().load(h, ms)) return nullptr;
     auto* s = new MonoScript();
-    s->name = ms->name;
-    s->class_name = ms->class_name;
-    s->name_space = ms->name_space;
-    s->assembly_name = ms->assembly_name;
-    s->execution_order = ms->execution_order;
-    std::string image = ms->assembly_name;
+    s->name = std::move(ms.name);
+    s->class_name = std::move(ms.class_name);
+    s->name_space = std::move(ms.name_space);
+    s->assembly_name = std::move(ms.assembly_name);
+    s->execution_order = ms.execution_order;
+    std::string image = s->assembly_name;
     if (image.size() < 4 || image.compare(image.size() - 4, 4, ".dll") != 0) image += ".dll";
-    s->script_class = managed::find_class(image.c_str(), ms->name_space.c_str(), ms->class_name.c_str());
+    s->script_class = managed::find_class(image.c_str(), s->name_space.c_str(), s->class_name.c_str());
     // Engine scripts name "UnityEngine"; in a player they live in a module (UnityEngine.IMGUIModule).
-    if (!s->script_class) s->script_class = managed::find_class(ms->name_space.c_str(), ms->class_name.c_str());
+    if (!s->script_class) s->script_class = managed::find_class(s->name_space.c_str(), s->class_name.c_str());
     if (!s->script_class)
-        RWARN("assets", "MonoScript %s: class %s.%s (%s) is not in this build", ms->name.c_str(), ms->name_space.c_str(),
-              ms->class_name.c_str(), ms->assembly_name.c_str());
+        RWARN("assets", "MonoScript %s: class %s.%s (%s) is not in this build", s->name.c_str(), s->name_space.c_str(),
+              s->class_name.c_str(), s->assembly_name.c_str());
     return s;
 }
 
@@ -434,9 +434,9 @@ Il2CppClass* managed_class_of(ser::ObjectHandle h) {
     if (!h) return nullptr;
     const int32_t cid = h.class_id();
     if (cid == ser::unity::MonoBehaviour::kClassId) {
-        const ser::unity::MonoBehaviour* mb = db().get<ser::unity::MonoBehaviour>(h);
-        if (!mb) return nullptr;
-        auto* script = dynamic_cast<MonoScript*>(load(h.file, mb->script));
+        ser::unity::MonoBehaviour mb;
+        if (!db().load(h, mb, false)) return nullptr;
+        auto* script = dynamic_cast<MonoScript*>(load(h.file, mb.script));
         return script ? script->script_class : nullptr;
     }
     return engine_class(cid);

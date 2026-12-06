@@ -3749,6 +3749,7 @@ int run(const Options& options) {
         report::write(options.report_path);
         return 1;
     }
+    if (!options.probe.empty()) assets::set_keep_field_results(true);
     {
         assets::LoadedScene scene;
         bool loaded;

@@ -77,6 +77,7 @@ struct TypeLayout {
 
 class SerializedFile {
 public:
+    ~SerializedFile();
     // Parses the header and metadata. The schema for the file's Unity version comes from schemas
     // (may be null: then only embedded type trees are available). On failure returns nullptr and
     // sets *error.
@@ -127,6 +128,8 @@ public:
         bool has_read_cache = false;
     };
     MemoryStats memory_stats() const;
+    // Total memory of the process-wide bounded read-ahead cache shared by all SerializedFiles.
+    static void shared_read_cache_memory(HeapBytes& bytes, size_t& active_slots);
 
 private:
     SerializedFile() = default;
@@ -168,10 +171,6 @@ private:
     const Schema* schema_ = nullptr;
     mutable std::vector<TypeLayout> layouts_;  // per type index, filled lazily
     mutable std::unordered_map<int32_t, TypeLayout> layouts_by_class_;  // formats < 16
-    mutable std::mutex read_cache_mutex_;
-    mutable std::vector<uint8_t> read_cache_;
-    mutable uint64_t cache_start_ = 0;
-    mutable size_t cache_len_ = 0;
 };
 
 }  // namespace radical::serialize

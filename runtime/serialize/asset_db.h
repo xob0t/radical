@@ -83,6 +83,13 @@ public:
     // Loads into a caller-owned struct, uncached. remainder (optional) receives the bytes the
     // program didn't consume (MonoBehaviour managed fields).
     bool load_into(ObjectHandle h, const FieldTable& table, void* out, std::vector<uint8_t>* remainder = nullptr);
+    // Typed uncached load into a caller-owned struct. Prefer this over get<T>() for one-shot
+    // factories so deserialized staging structs and raw MonoBehaviour payloads aren't pinned in cache_.
+    template <class T>
+    bool load(ObjectHandle h, T& out, bool with_remainder = true) {
+        if (!h || h.class_id() != T::kClassId) return false;
+        return load_into(h, T::kFields, &out, with_remainder ? remainder_of(&out) : nullptr);
+    }
     // The compiled program for an object's type and a table (cached; null if no layout).
     const Program* program(SerializedFile* f, const ObjectInfo& o, const FieldTable& table, bool quiet = false);
 
