@@ -1144,7 +1144,7 @@ void probe_mesh() {
             Info bb{};
             data_info(self, 2, &bb);
             check(bb.buffer && bb.count == 1 && bb.stride == 24, "SpriteShapeRenderer: GetBounds() is one Bounds");
-            go->active = false;
+            go->set_active_self(false);
             const Color blue{0, 0, 1, 1};
             set_color(self, &blue);
             render_cam(reinterpret_cast<intptr_t>(cam.get()));

@@ -2,12 +2,17 @@
 // the first of a multi_compile set ("multi_compile DUMMY PIXELSNAP_ON"), which must not make every variant miss and the
 // selection fall back to the first one (BlendModes' Overlay drew as Darken); local keywords only a material enables;
 // and the cache, which follows the global keywords.
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include "render/properties.h"
 #include "render/shader.h"
+#include "serialize/io.h"
+#include "serialize/typetree.h"
+#include "serialize/value.h"
 
 namespace {
 
@@ -83,6 +88,103 @@ int main() {
     expect(names(loc, pick(loc, p3, {})) == "GLOBALK", "a global keyword turned on after a cached choice changes it");
     disable_global_keyword("GLOBALK");
     expect(names(loc, pick(loc, p3, {})) == "(no keywords)", "and off again");
+
+    // Walked Shader object (serialize::walk): m_KeywordFlags is vector<UInt8> (Value::Kind::Bytes) in Unity schemas,
+    // and we also keep the Array fallback (e.g. vector<SInt32>).
+    {
+        auto push_i32 = [](std::vector<uint8_t>& buf, int32_t v) {
+            uint8_t b[4];
+            std::memcpy(b, &v, 4);
+            buf.insert(buf.end(), b, b + 4);
+        };
+        auto align4 = [](std::vector<uint8_t>& buf) {
+            while (buf.size() & 3u) buf.push_back(0);
+        };
+        auto push_str = [&](std::vector<uint8_t>& buf, const std::string& s) {
+            push_i32(buf, int32_t(s.size()));
+            buf.insert(buf.end(), s.begin(), s.end());
+            align4(buf);
+        };
+        auto make_tree = [](const char* flag_elem_type, int32_t flag_elem_size) {
+            radical::serialize::TypeTree t;
+            t.add_node(0, "Shader", "Base", -1, 0, 1, 0);
+            t.add_node(1, "SerializedShader", "m_ParsedForm", -1, 0, 1, 0);
+            t.add_node(2, "string", "m_Name", -1, 0, 1, 0);
+            t.add_node(3, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+            t.add_node(4, "int", "size", 4, 0, 1, 0);
+            t.add_node(4, "char", "data", 1, 0, 1, 0);
+            t.add_node(2, "vector", "m_KeywordNames", -1, 0, 1, 0);
+            t.add_node(3, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+            t.add_node(4, "int", "size", 4, 0, 1, 0);
+            t.add_node(4, "string", "data", -1, 0, 1, 0);
+            t.add_node(5, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+            t.add_node(6, "int", "size", 4, 0, 1, 0);
+            t.add_node(6, "char", "data", 1, 0, 1, 0);
+            t.add_node(2, "vector", "m_KeywordFlags", -1, 0, 1, 0);
+            t.add_node(3, "Array", "Array", -1, radical::serialize::kAlignFlag, 1, 1);
+            t.add_node(4, "int", "size", 4, 0, 1, 0);
+            t.add_node(4, flag_elem_type, "data", flag_elem_size, 0, 1, 0);
+            t.finish();
+            return t;
+        };
+
+        // Bytes form (vector<UInt8>, Unity's real Shader layout).
+        {
+            radical::serialize::TypeTree t = make_tree("UInt8", 1);
+            std::vector<uint8_t> bytes;
+            push_str(bytes, "Test/WalkLocalKw");
+            push_i32(bytes, 2);
+            push_str(bytes, "WALK_LOCAL");
+            push_str(bytes, "WALK_GLOBAL");
+            push_i32(bytes, 2);
+            bytes.push_back(1);
+            bytes.push_back(0);
+            align4(bytes);
+            radical::serialize::ByteReader r(bytes.data(), bytes.size(), false);
+            radical::serialize::Value val;
+            auto wr = radical::serialize::walk(t, r, val);
+            expect(wr.ok, "serialize::walk succeeds on vector<UInt8> m_KeywordFlags");
+            const radical::serialize::Value* pf = val.field(t, "m_ParsedForm");
+            const radical::serialize::Value* kf = pf ? pf->field(t, "m_KeywordFlags") : nullptr;
+            expect(kf && kf->kind == radical::serialize::Value::Kind::Bytes,
+                   "serialize::walk turns vector<UInt8> m_KeywordFlags into Value::Kind::Bytes");
+            auto sd = load_shader_value(t, val);
+            expect(sd && sd->keyword_flags.size() == 2 && sd->keyword_flags[0] == 1 && sd->keyword_flags[1] == 0,
+                   "load_shader_value reads m_KeywordFlags from Bytes");
+            StageProgram p;
+            for (std::vector<uint16_t> k : {std::vector<uint16_t>{}, {0}, {1}}) {
+                ProgramVariant v;
+                v.keywords = k;
+                p.variants.push_back(v);
+            }
+            enable_global_keyword("WALK_LOCAL");
+            expect(names(*sd, pick(*sd, p, {})) == "(no keywords)",
+                   "walked local keyword is not enabled by a global keyword of the same name");
+            expect(names(*sd, pick(*sd, p, {"WALK_LOCAL"})) == "WALK_LOCAL",
+                   "walked local keyword is enabled by the material");
+            disable_global_keyword("WALK_LOCAL");
+        }
+
+        // Array fallback (vector<SInt32>).
+        {
+            radical::serialize::TypeTree t = make_tree("SInt32", 4);
+            std::vector<uint8_t> bytes;
+            push_str(bytes, "Test/WalkArrayKw");
+            push_i32(bytes, 2);
+            push_str(bytes, "ARR_LOCAL");
+            push_str(bytes, "ARR_GLOBAL");
+            push_i32(bytes, 2);
+            push_i32(bytes, 1);
+            push_i32(bytes, 0);
+            radical::serialize::ByteReader r(bytes.data(), bytes.size(), false);
+            radical::serialize::Value val;
+            auto wr = radical::serialize::walk(t, r, val);
+            expect(wr.ok, "serialize::walk succeeds on vector<SInt32> m_KeywordFlags");
+            auto sd = load_shader_value(t, val);
+            expect(sd && sd->keyword_flags.size() == 2 && sd->keyword_flags[0] == 1 && sd->keyword_flags[1] == 0,
+                   "load_shader_value keeps Array fallback for m_KeywordFlags");
+        }
+    }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

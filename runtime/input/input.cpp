@@ -282,7 +282,10 @@ void joystick_connect(int number, const std::string& name) {
     if (j.name == name) return;
     RLOG("input", "joystick %d %s%s%s", number, name.empty() ? "disconnected" : "connected: '",
          name.c_str(), name.empty() ? "" : "'");
-    if (name.empty()) j = Joystick();
+    if (name.empty()) {
+        for (int b = 0; b < kJoystickButtons; b++) joystick_button(number, b, false);
+        std::memset(j.axes, 0, sizeof j.axes);
+    }
     j.name = name;
 }
 

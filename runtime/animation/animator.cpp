@@ -936,7 +936,7 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
             v[0] = sc.x, v[1] = sc.y, v[2] = sc.z;
             break;
         }
-        case Kind::Active: v[0] = static_cast<GameObject*>(o)->active ? 1.0f : 0.0f; break;
+        case Kind::Active: v[0] = static_cast<GameObject*>(o)->active_self() ? 1.0f : 0.0f; break;
         case Kind::BehaviourEnabled: v[0] = static_cast<Behaviour*>(o)->enabled ? 1.0f : 0.0f; break;
         case Kind::RendererEnabled: v[0] = static_cast<render::Renderer*>(o)->enabled ? 1.0f : 0.0f; break;
         case Kind::Registered: v[0] = s.prop->get(static_cast<Component*>(o)); break;
@@ -946,7 +946,7 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
             const render::PropValue* pv = pb ? pb->find(s.prop_id) : nullptr;
             if (!pv)
                 if (render::Material* m = r->active_material(0)) pv = m->props.find(s.prop_id);
-            if (pv) v[0] = pv->v[s.comp < 0 ? 0 : s.comp];
+            if (pv) v[0] = pv->vec_component(s.comp < 0 ? 0 : s.comp);
             break;
         }
         case Kind::Sprite: {
@@ -1059,7 +1059,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj) {
                 const render::PropValue* pv = pb ? pb->find(s.prop_id) : nullptr;
                 if (!pv)
                     if (render::Material* m = r->active_material(0)) pv = m->props.find(s.prop_id);
-                if (pv) std::memcpy(vec, pv->v, sizeof vec);
+                if (pv) pv->copy_vec4(vec);
                 vec[s.comp] = v[0];
                 r->edit_property_block().set_vector(s.prop_id, vec);
             }

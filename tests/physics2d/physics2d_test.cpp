@@ -672,6 +672,45 @@ int main() {
         destroy(wall);
     }
 
+    // 15. Pending runtime-created bodies and colliders enter Box2D in creation order (Object::creation), not
+    //     instance_id order (runtime instance ids are negative and decreasing).
+    {
+        begin();
+        GameObject* anchor = make_go("anchor", {0, -50, 0});
+        add_box(anchor, {1, 1});
+        steps(1);  // creates g_world and clears g_dirty_all so the next creations go through g_pending
+        GameObject* g1 = make_go("first", {0, 0, 0});
+        GameObject* g2 = make_go("second", {5, 0, 0});
+        auto* rb1 = new Rigidbody2D();
+        g1->add_component(rb1);
+        auto* rb2 = new Rigidbody2D();
+        g2->add_component(rb2);
+        auto* c1 = new Collider2D(ClassID::BoxCollider2D);
+        c1->size = {1, 1};
+        g1->add_component(c1);
+        auto* c2 = new Collider2D(ClassID::BoxCollider2D);
+        c2->size = {2, 2};
+        g1->add_component(c2);
+        body_changed(rb1);
+        body_changed(rb2);
+        collider_changed(c1);
+        collider_changed(c2);
+        expect(rb1->creation < rb2->creation && rb1->instance_id > rb2->instance_id,
+               "runtime bodies have increasing creation and decreasing negative instance_id");
+        expect(c1->creation < c2->creation && c1->instance_id > c2->instance_id,
+               "runtime colliders have increasing creation and decreasing negative instance_id");
+        steps(1);
+        // Box2D prepends each new body to the world's list and each new fixture to the body's list, so the second
+        // created links -> next to the first created when inserted in creation order.
+        expect(rb1->body && rb2->body && rb2->body->GetNext() == rb1->body,
+               "pending runtime bodies enter Box2D in creation order (rb1 before rb2)");
+        expect(!c1->fixtures.empty() && !c2->fixtures.empty() && c2->fixtures[0]->GetNext() == c1->fixtures[0],
+               "pending runtime colliders enter Box2D in creation order (c1 before c2)");
+        destroy(g2);
+        destroy(g1);
+        destroy(anchor);
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;

@@ -21,6 +21,7 @@
 #include "core/object.h"
 #include "core/platform.h"
 #include "core/profile.h"
+#include "gfx/device.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
 #include "player/frame_record.h"
@@ -87,6 +88,15 @@ double g_trim_seconds = 0;  // the last trim(), part of the frame's work
 std::vector<float> g_load_counts, g_load_ms;
 size_t g_recorded_frames = 0;
 
+// Opt-in GPU timestamp record (RADICAL_GPU_PROFILE=1 -> gpu-profile.tsv beside frames.tsv).
+std::FILE* g_gpu_file = nullptr;
+bool g_gpu_file_tried = false;
+std::string g_gpu_path;
+std::vector<float> g_gpu_stages[int(gfx::Device::GpuStage::Count)];
+uint64_t g_gpu_frames = 0;
+uint64_t g_gpu_draws = 0, g_gpu_rt_switches = 0, g_gpu_state_changes = 0;
+uint64_t g_gpu_tex_binds = 0, g_gpu_cb_uploads = 0, g_gpu_copies = 0;
+
 // Per-frame draw figures of the current window.
 struct DrawFrame {
     uint64_t draw_mesh, draw_mesh_now, device_draws, buffer_writes, buffer_write_bytes, batches, batched_draws;
@@ -110,6 +120,78 @@ float quantile(std::vector<float>& v, double q) {
     return v[k];
 }
 
+void collect_gpu_timings(bool flush) {
+    gfx::Device* dev = gfx::existing_device();
+    if (!dev || !dev->gpu_profiling()) return;
+    std::vector<gfx::Device::GpuFrameTiming> batch;
+    dev->gpu_collect_timings(batch, flush);
+    if (batch.empty()) return;
+    if (!g_gpu_file_tried && !g_frames_path.empty()) {
+        g_gpu_file_tried = true;
+        const size_t slash = g_frames_path.find_last_of("/\\");
+        g_gpu_path = (slash == std::string::npos ? std::string() : g_frames_path.substr(0, slash + 1)) + "gpu-profile.tsv";
+        g_gpu_file = std::fopen(g_gpu_path.c_str(), "wb");
+        if (g_gpu_file) {
+            std::fputs("frame\tgpu_frame_ms\tscene_draw_ms\tpost_process_ms\thdr_copy_ms\tui_canvas_ms\t"
+                       "final_resolve_ms\tdraws\trt_switches\tstate_changes\ttexture_binds\tcb_uploads\tcopies\n",
+                       g_gpu_file);
+        } else {
+            RWARN("gpu-profile", "couldn't open %s", g_gpu_path.c_str());
+        }
+    }
+    using S = gfx::Device::GpuStage;
+    for (const auto& t : batch) {
+        if (g_gpu_file) {
+            std::fprintf(g_gpu_file, "%d\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t%u\t%u\t%u\t%u\t%u\t%u\n",
+                         t.frame, t.stage_ms[int(S::Frame)], t.stage_ms[int(S::SceneDraw)],
+                         t.stage_ms[int(S::PostProcess)], t.stage_ms[int(S::HdrCopy)],
+                         t.stage_ms[int(S::UiCanvas)], t.stage_ms[int(S::FinalResolve)],
+                         t.draws, t.rt_switches, t.state_changes, t.texture_binds, t.cb_uploads, t.copies);
+        }
+        if (t.frame >= kSkipFrames) {
+            for (int s = 0; s < int(S::Count); s++) g_gpu_stages[s].push_back(t.stage_ms[s]);
+            g_gpu_frames++;
+            g_gpu_draws += t.draws;
+            g_gpu_rt_switches += t.rt_switches;
+            g_gpu_state_changes += t.state_changes;
+            g_gpu_tex_binds += t.texture_binds;
+            g_gpu_cb_uploads += t.cb_uploads;
+            g_gpu_copies += t.copies;
+        }
+    }
+}
+
+void finish_gpu_profile() {
+    collect_gpu_timings(true);
+    if (g_gpu_file) {
+        std::fclose(g_gpu_file);
+        g_gpu_file = nullptr;
+        RLOG("gpu-profile", "per-frame GPU timings: %s", g_gpu_path.c_str());
+    }
+    if (g_gpu_frames == 0) return;
+    using S = gfx::Device::GpuStage;
+    auto p50 = [](int s) {
+        std::vector<float> v = g_gpu_stages[s];
+        return quantile(v, 0.5);
+    };
+    auto p99 = [](int s) {
+        std::vector<float> v = g_gpu_stages[s];
+        return quantile(v, 0.99);
+    };
+    gfx::Device* dev = gfx::existing_device();
+    const uint64_t skipped = dev ? dev->gpu_ring_skipped() : 0;
+    const double inv = 1.0 / double(g_gpu_frames);
+    RLOG("gpu-profile",
+         "run (frames %d on, %llu frames, %llu skipped ring full): gpu_frame p50 %.3f p99 %.3f ms "
+         "(scene %.3f, postfx %.3f, hdr_copy %.3f, ui %.3f, resolve %.3f ms p50); "
+         "per frame avg: draws %.1f, rt_switches %.1f, state_changes %.1f, tex_binds %.1f, cb_uploads %.1f, copies %.1f",
+         kSkipFrames, (unsigned long long)g_gpu_frames, (unsigned long long)skipped, p50(int(S::Frame)),
+         p99(int(S::Frame)), p50(int(S::SceneDraw)), p50(int(S::PostProcess)), p50(int(S::HdrCopy)),
+         p50(int(S::UiCanvas)), p50(int(S::FinalResolve)),
+         double(g_gpu_draws) * inv, double(g_gpu_rt_switches) * inv, double(g_gpu_state_changes) * inv,
+         double(g_gpu_tex_binds) * inv, double(g_gpu_cb_uploads) * inv, double(g_gpu_copies) * inv);
+}
+
 size_t texture_device_bytes(const gfx::Texture* t) {
     if (!t) return 0;
     size_t total = 0;
@@ -124,7 +206,7 @@ size_t texture_device_bytes(const gfx::Texture* t) {
 
 void add_property_sheet_bytes(const render::PropertySheet& ps, HeapBytes& h) {
     h.add(ps.all().capacity() * sizeof(std::pair<int32_t, render::PropValue>));
-    for (const auto& kv : ps.all()) h.add(kv.second.array.capacity() * sizeof(float));
+    for (const auto& kv : ps.all()) h.add(kv.second.heap_bytes());
 }
 
 void add_renderer_base_bytes(const render::Renderer* r, HeapBytes& h) { r->add_renderer_memory(h); }
@@ -258,7 +340,7 @@ void add_particle_config_bytes(const particles::SystemConfig& c, HeapBytes& h) {
 
 HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& seen_shared) {
     HeapBytes h;
-    h.add(string_heap_bytes(o->name));
+    if (const void* np = o->name.pool_key(); np && seen_shared.insert(np).second) h.add(o->name.heap_bytes());
     switch (o->class_id) {
         case ClassID::GameObject: {
             const auto* go = static_cast<const GameObject*>(o);
@@ -751,6 +833,7 @@ void end_record() {
         if (profile::write_tsv(path.c_str())) RLOG("profile", "every counter: %s", path.c_str());
         else RWARN("profile", "couldn't write %s", path.c_str());
     }
+    finish_gpu_profile();
     if (!g_record.is_open() && !g_record.failed()) return;
     const bool ok = g_record.close();
     if (!ok) {
@@ -836,6 +919,7 @@ void frame_end(int frame, double work_seconds) {
         }
     }
     g_last_gc_used = gc_used;
+    collect_gpu_timings(false);
     profile::frame_end(frame, ms);
     DrawFrame t = draw_totals();
     g_draw_window.push_back({t.draw_mesh - g_draw_last.draw_mesh, t.draw_mesh_now - g_draw_last.draw_mesh_now,

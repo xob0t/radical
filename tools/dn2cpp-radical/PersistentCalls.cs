@@ -19,6 +19,34 @@ internal static class PersistentCalls
 {
     private sealed record TypeDef(MetadataReader Reader, TypeDefinitionHandle Handle, string Assembly, string FullName);
 
+    // Reads object-mode argument types from column 5 (semicolon-separated "Namespace.Type, Assembly" entries).
+    // Empty when the TSV has no column 5 (older 4-column TSVs) or no Object-mode calls.
+    internal static List<(string Assembly, string Type)> ReadArgTypes(string listPath)
+    {
+        var result = new List<(string Assembly, string Type)>();
+        var seen = new HashSet<(string, string)>();
+        foreach (string raw in File.ReadLines(listPath))
+        {
+            if (raw.Length == 0 || raw[0] == '#') continue;
+            string[] f = raw.Split('\t');
+            if (f.Length < 5 || f[4].Length == 0) continue;
+            foreach (string entry in f[4].Split(';'))
+            {
+                string trimmed = entry.Trim();
+                if (trimmed.Length == 0) continue;
+                int sep = trimmed.LastIndexOf(", ", StringComparison.Ordinal);
+                string typeName = (sep >= 0 ? trimmed[..sep] : trimmed).Trim();
+                string asmName = sep >= 0 ? trimmed[(sep + 2)..].Trim() : "";
+                if (typeName.Length == 0) continue;
+                if (typeName.Contains("[[", StringComparison.Ordinal) && !typeName.EndsWith("]]", StringComparison.Ordinal))
+                    continue;
+                if (seen.Add((asmName, typeName)))
+                    result.Add((asmName, typeName));
+            }
+        }
+        return result;
+    }
+
     // Writes <outDir>/persistent-calls.link.xml from the list; returns its path, or null when no target was found.
     internal static string? WriteLinkXml(string listPath, IEnumerable<string> assemblies, string outDir)
     {
@@ -30,6 +58,7 @@ internal static class PersistentCalls
             if (f.Length < 3 || f[1].Length == 0 || f[2].Length == 0) continue;
             targets.Add((f[0], f[1], f[2]));
         }
+        var argTypes = ReadArgTypes(listPath);
 
         var readers = new List<PEReader>();
         var byName = new Dictionary<string, List<TypeDef>>(StringComparer.Ordinal);
@@ -87,6 +116,14 @@ internal static class PersistentCalls
                     Console.Error.WriteLine($"persistent calls: {type} and its bases declare no {method}");
                     missingMethods++;
                 }
+            }
+            // Keep each Object-mode argument type's reflection entry so PersistentCall.GetObjectCall's
+            // Type.GetType(m_ObjectArgumentAssemblyTypeName) resolves it under --trim-reflection.
+            foreach (var (asm, type) in argTypes)
+            {
+                var t = Find(byName, type, asm);
+                if (t is not null)
+                    Rule(t, null);
             }
             if (rules.Count == 0) return null;
 

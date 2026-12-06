@@ -124,8 +124,9 @@ protected:
 
 class SpriteRenderer final : public Renderer {
 public:
-    SpriteRenderer() : Renderer(ClassID::SpriteRenderer, DeferRegister{}) { register_object(); }
-    ~SpriteRenderer() override { begin_destroy(); }
+    SpriteRenderer();
+    ~SpriteRenderer() override;
+    void on_retire() override;
 
     Sprite* sprite = nullptr;
     Color color{1, 1, 1, 1};
@@ -136,6 +137,9 @@ public:
     float adaptive_mode_threshold = 0.5f;
     int32_t tile_mode = 0;          // 0 Continuous, 1 Adaptive
     int32_t sprite_sort_point = 0;  // 0 Center, 1 Pivot
+    // O(1) slot in sprite.cpp's active-sprite layer buckets (-1 when not listed).
+    int32_t active_slot = -1;
+    int8_t active_layer = -1;
 
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
@@ -190,10 +194,8 @@ public:
     std::vector<Segment> segments;
     Texture2D* fill_texture = nullptr;
     std::vector<Sprite*> sprites;
-    bool has_local_aabb = false;
-    Vector3 aabb_center{0, 0, 0}, aabb_extents{0, 0, 0};
-    Vector3 bounds[2] = {{0, 0, 0}, {0, 0, 0}};  // GetBounds(): one UnityEngine.Bounds (center, extents)
-    bool bounds_handed_out = false;              // GetBounds() was asked for: the controller writes it
+    Vector3 bounds[2] = {{0, 0, 0}, {0, 0, 0}};  // unified local bounds (SetLocalAABB and GetBounds())
+    bool has_bounds = false;                     // true once SetLocalAABB or GetBounds() has been called
     uint32_t shader_user_value = 0;
 
     // SetMeshDataCount / SetMeshChannelInfo: room for the vertices and indices, the channels in `channel_mask`

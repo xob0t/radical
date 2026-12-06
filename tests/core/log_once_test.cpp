@@ -183,20 +183,46 @@ int main() {
         expect(lines_with("keyed-u64-line 42") == 1, "log_once_key(uint64_t) under 8-thread contention: one line");
         expect(lines_with("keyed-other-site") == 1, "separate LogOnceKeySite with same key logs independently");
 
-        // Per-site cap (kLogOnceKeyCap == 512): 600 distinct keys emit strictly kLogOnceKeyCap lines.
+        // Per-site cap (kLogOnceKeyCap == 512): first 512 keys emit without a cap notice;
+        // keys past 512 emit strictly one cap notice per site per epoch.
         static LogOnceKeySite cap_site;
         int emitted = 0;
-        for (size_t i = 0; i < kLogOnceKeyCap + 88; i++) {
-            if (log_once_key(cap_site, LogLevel::Info, "once-test", uint64_t(i + 1), "cap-entry-%zu", i)) emitted++;
+        for (size_t i = 0; i < kLogOnceKeyCap; i++) {
+            if (log_once_key(cap_site, LogLevel::Info, "cap-tag", uint64_t(i + 1), "cap-entry-%zu", i)) emitted++;
+        }
+        // Re-logging an already-seen key at cap must not trigger the cap notice.
+        expect(!log_once_key(cap_site, LogLevel::Info, "cap-tag", uint64_t(1), "cap-entry-dup"),
+               "re-hitting an existing key at cap returns false");
+        expect(lines_with("W cap-tag  more than 512 distinct keys at this site") == 0,
+               "no cap notice before an unseen key exceeds 512");
+        for (size_t i = kLogOnceKeyCap; i < kLogOnceKeyCap + 88; i++) {
+            if (log_once_key(cap_site, LogLevel::Info, "cap-tag", uint64_t(i + 1), "cap-entry-%zu", i)) emitted++;
         }
         expect(emitted == int(kLogOnceKeyCap), "log_once_key enforces kLogOnceKeyCap (512) per site");
         expect(lines_with("cap-entry-") == int(kLogOnceKeyCap), "cap site wrote exactly 512 lines");
+        expect(lines_with("W cap-tag  more than 512 distinct keys at this site; further ones not logged") == 1,
+               "hitting the 512-key cap emits strictly one notice line without duplicated tag prefix");
+        expect(lines_with("cap-tag: more than") == 0, "cap notice does not duplicate the tag prefix");
 
-        // Reset clears both seen keys and the per-site cap.
+        // String-key cap notice works identically.
+        static LogOnceKeySite str_cap_site;
+        for (size_t i = 0; i < kLogOnceKeyCap + 10; i++) {
+            const std::string k = "str-cap-k-" + std::to_string(i);
+            log_once_key(str_cap_site, LogLevel::Warn, "str-cap", k.c_str(), "str-cap-line-%zu", i);
+        }
+        expect(lines_with("W str-cap  more than 512 distinct keys at this site; further ones not logged") == 1,
+               "string-key site emits strictly one cap notice line");
+
+        // Reset clears seen keys, cap, and cap-notified flag.
         log_reset_once_for_test();
-        expect(log_once_key(cap_site, LogLevel::Info, "once-test", uint64_t(1), "cap-after-reset"),
+        expect(log_once_key(cap_site, LogLevel::Info, "cap-tag", uint64_t(1), "cap-after-reset"),
                "log_once_key logs again after log_reset_once_for_test()");
         expect(lines_with("cap-after-reset") == 1, "cap-after-reset line written");
+        for (size_t i = 1; i < kLogOnceKeyCap + 5; i++) {
+            log_once_key(cap_site, LogLevel::Info, "cap-tag", uint64_t(i + 1), "cap-after-reset-%zu", i);
+        }
+        expect(lines_with("W cap-tag  more than 512 distinct keys at this site; further ones not logged") == 2,
+               "cap notice fires once more after log_reset_once_for_test()");
     }
 
     // 6. LogOnceLimit / log_once_take: thread-safe and resettable.

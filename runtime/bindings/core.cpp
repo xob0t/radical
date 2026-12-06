@@ -159,7 +159,7 @@ RADICAL_ICALL("UnityEngine.Object::CurrentThreadIsMainThread()", bool, object_cu
 RADICAL_ICALL("UnityEngine.Object::GetName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               object_get_name, (intptr_t self, ManagedSpanWrapper* ret)) {
     Object* o = object_from_ptr(self);
-    managed::set_out_string(ret, o ? o->effective_name() : std::string());
+    managed::set_out_string(ret, o ? o->effective_name().view() : std::string_view{});
 }
 
 RADICAL_ICALL("UnityEngine.Object::SetName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
@@ -322,7 +322,7 @@ RADICAL_ICALL("UnityEngine.GameObject::get_transform_Injected(System.IntPtr)", i
 RADICAL_ICALL("UnityEngine.GameObject::get_activeSelf_Injected(System.IntPtr)", bool, game_object_get_active_self,
               (intptr_t self)) {
     GameObject* go = object_cast<GameObject>(self);
-    return go && go->active;
+    return go && go->active_self();
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::get_activeInHierarchy_Injected(System.IntPtr)", bool,
@@ -412,11 +412,15 @@ bool broadcast_message(GameObject* go, const std::string& name, Il2CppObject* va
 void message_walk(GameObject* go, const std::string& name, Il2CppObject* value, int32_t options, bool upwards) {
     bool received = false;
     if (upwards) {
+        std::vector<int32_t> ancestors;
         for (GameObject* g = go; g;) {
-            received |= player::send_message(g, name, value, 1);
+            ancestors.push_back(g->instance_id);
             Transform* t = g->transform();
             g = t && t->parent ? t->parent->game_object : nullptr;
         }
+        for (int32_t id : ancestors)
+            if (auto* g = dynamic_cast<GameObject*>(find_object(id)))
+                received |= player::send_message(g, name, value, 1);
     } else {
         received = broadcast_message(go, name, value);
     }
@@ -461,7 +465,12 @@ RADICAL_ICALL("UnityEngine.GameObject::get_layer_Injected(System.IntPtr)", int32
 
 RADICAL_ICALL("UnityEngine.GameObject::set_layer_Injected(System.IntPtr,System.Int32)", void, game_object_set_layer,
               (intptr_t self, int32_t layer)) {
-    if (GameObject* go = object_cast<GameObject>(self)) go->layer = layer;
+    if (GameObject* go = object_cast<GameObject>(self)) {
+        if (go->layer != layer) {
+            go->layer = layer;
+            bump_layer_generation();
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::get_scene_Injected(System.IntPtr,UnityEngine.SceneManagement.Scene&)", void,
@@ -777,7 +786,7 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(Sys
         Transform* next = nullptr;
         for (Transform* ch : cur->children) {
             if (!ch || !ch->game_object) continue;
-            if (is_active_only && !ch->game_object->active) continue;
+            if (is_active_only && !ch->game_object->active_self()) continue;
             if (ch->game_object->name == part) {
                 next = ch;
                 break;
@@ -1391,8 +1400,16 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::MoveKey_Injected(System.IntPtr,System
     if (!c || !key) return -1;
     std::lock_guard<std::mutex> lock(c->mutex);
     if (index < 0 || size_t(index) >= c->keys.size()) return -1;
+    NativeKeyframe moved = *key;
+    const float old_time = c->keys[size_t(index)].time;
     c->keys.erase(c->keys.begin() + index);
-    return c->add_key_locked(*key);
+    int32_t idx = c->add_key_locked(moved);
+    if (idx < 0) {
+        // Unity AnimationCurve.MoveKey: if another key already exists at key.time, keep the old key's time.
+        moved.time = old_time;
+        idx = c->add_key_locked(moved);
+    }
+    return idx;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::ClearKeys_Injected(System.IntPtr)", void, anim_curve_clear_keys,

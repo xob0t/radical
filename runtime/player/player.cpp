@@ -39,6 +39,7 @@
 #include "player/timing.h"
 #include "render/line.h"
 #include "render/renderer.h"
+#include "render/shader.h"
 #include "render/ui.h"
 #include "scripting/gc.h"
 #include "scripting/icalls.h"
@@ -165,9 +166,6 @@ const ScriptOrder& script_order() {
     return g_script_order;
 }
 
-// Every script, in execution order (filter each with active_and_enabled and the like before use).
-ScriptList all_scripts() { return script_order().all; }
-
 // The scripts that may have the message, in execution order: those whose class has it, with method and report slot.
 DispatchList scripts_with(const MethodInfo* Messages::*which, const char* message_name) {
     script_order();
@@ -231,6 +229,14 @@ bool send_fast(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot*
     return ok;
 }
 
+std::vector<int32_t> g_pending_starts;
+
+void enqueue_pending_start(MonoBehaviour* mb) {
+    if (!mb || mb->did_start || mb->start_pending) return;
+    mb->start_pending = true;
+    g_pending_starts.push_back(mb->instance_id);
+}
+
 void awake_and_enable(MonoBehaviour* mb) {
     if (!mb || mb->destroying || mb->persistent_asset || !mb->game_object || mb->game_object->persistent_asset ||
         mb->game_object->destroying)
@@ -258,13 +264,14 @@ void awake_and_enable(MonoBehaviour* mb) {
         send(mb, m.on_enable, "OnEnable");
         mb = live_mono_behaviour(mb_id);
         if (!mb || mb->destroying) return;
-        if (!mb->did_start) mb->start_pending = true;
+        if (mb->enabled_active) enqueue_pending_start(mb);
     }
 }
 
 void send_disable(MonoBehaviour* mb) {
     if (!mb || !mb->enabled_active) return;
     mb->enabled_active = false;
+    mb->start_pending = false;
     const Messages& m = messages_of(mb->managed_class);
     if (!m.on_disable) return;
     struct PhaseGuard {
@@ -283,10 +290,12 @@ void raise_cancellation(MonoBehaviour* mb) {
     if (!mb) return;
     mb->cancellation_raised.store(true);
     if (!mb->cancellation_token_created.exchange(false)) return;
-    static const MethodInfo* raise = managed::classes.mono_behaviour
-                                         ? il2cpp::il2cpp_class_get_method_from_name(managed::classes.mono_behaviour,
-                                                                                    "RaiseCancellation", 0)
-                                         : nullptr;
+    static const MethodInfo* raise = nullptr;
+    static Il2CppClass* raise_cls = nullptr;
+    if (managed::classes.mono_behaviour && raise_cls != managed::classes.mono_behaviour) {
+        raise_cls = managed::classes.mono_behaviour;
+        raise = il2cpp::il2cpp_class_get_method_from_name(raise_cls, "RaiseCancellation", 0);
+    }
     if (!raise || !mb->managed_class.load()) return;
     struct PhaseGuard {
         std::string saved = icalls::current_phase();
@@ -309,6 +318,7 @@ namespace {
 void send_destroy(MonoBehaviour* mb) {
     if (!mb || mb->destroyed || mb->on_destroy_sent) return;
     raise_cancellation(mb);
+    if (mb->destroyed || mb->on_destroy_sent) return;
     if (!mb->did_awake) return;
     mb->on_destroy_sent = true;
     const Messages& m = messages_of(mb->managed_class);
@@ -1460,7 +1470,7 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
         GameObject* target = live_game_object(tr.target_id);
         if (!target || target->destroying) continue;
         if (!tr.captured_initial) {
-            tr.initial_active = target->active;
+            tr.initial_active = target->active_self();
             tr.captured_initial = true;
         }
         // A clip is on for start <= t < end. A timeline whose duration is based on its clips ends one tick before
@@ -1522,13 +1532,34 @@ void update_directors(const std::string& where) {
 }
 
 void run_pending_starts(const std::string& where) {
+    if (g_pending_starts.empty()) return;
     // Starting a script can add more scripts; their Start also runs in this pass, like Unity's
     // delayed-start pass picks up behaviours added during it.
+    std::vector<MonoBehaviour*> candidates;
+    std::vector<int32_t> live_ids;
     for (bool again = true; again;) {
         again = false;
-        // Every script, Start or not: did_start lets Update reach it.
-        ScriptList list = all_scripts();
-        for (MonoBehaviour* mb : *list) {
+        candidates.clear();
+        live_ids.clear();
+        candidates.reserve(g_pending_starts.size());
+        live_ids.reserve(g_pending_starts.size());
+        for (int32_t id : g_pending_starts) {
+            MonoBehaviour* mb = live_mono_behaviour(id);
+            if (!mb || !listed_alive(mb) || !mb->start_pending) continue;
+            live_ids.push_back(id);
+            candidates.push_back(mb);
+        }
+        g_pending_starts.swap(live_ids);
+        if (candidates.empty()) return;
+        if (candidates.size() > 1) {
+            std::sort(candidates.begin(), candidates.end(), [](const MonoBehaviour* a, const MonoBehaviour* b) {
+                if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
+                return a->creation < b->creation;
+            });
+        }
+        const size_t seen_pending = g_pending_starts.size();
+        for (size_t pos = 0; pos < candidates.size(); ++pos) {
+            MonoBehaviour* mb = candidates[pos];
             if (!listed_alive(mb) || !mb->start_pending || !active_and_enabled(mb)) continue;
             mb->start_pending = false;
             mb->did_start = true;
@@ -1537,10 +1568,20 @@ void run_pending_starts(const std::string& where) {
             if (!start) continue;
             icalls::set_phase(where + " " + managed::class_full_name(mb->managed_class) + ".Start");
             send(mb, start, "Start");
-            again = true;
-            break;
+            // Re-collect and re-sort only if Start() enqueued new pending scripts.
+            if (g_pending_starts.size() != seen_pending) {
+                again = true;
+                break;
+            }
         }
     }
+    // Drop entries whose start_pending was cleared in the final non-restarting iteration.
+    g_pending_starts.erase(
+        std::remove_if(g_pending_starts.begin(), g_pending_starts.end(), [](int32_t id) {
+            MonoBehaviour* mb = live_mono_behaviour(id);
+            return !mb || !listed_alive(mb) || !mb->start_pending;
+        }),
+        g_pending_starts.end());
 }
 
 void send_all(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
@@ -1895,13 +1936,6 @@ bool send_message(GameObject* go, const std::string& name, Il2CppObject* value, 
     return received;
 }
 
-bool active_in_hierarchy(const GameObject* go) {
-    if (!go) return false;
-    for (Transform* t = go->transform(); t; t = t->parent)
-        if (!t->game_object || !t->game_object->active) return false;
-    return go->active;
-}
-
 std::vector<GameObject*> game_objects_with_tag(const std::string& tag) {
     std::vector<GameObject*> out;
     const int32_t want = find_tag_id(tag);
@@ -2242,12 +2276,14 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->game_object = go;
             go->components[0] = rt;
             old->game_object = nullptr;
+            go->refresh_active_in_hierarchy(true);
             assets::replace_object(old, rt);
             remap_director_bindings(old->instance_id, rt->instance_id);
             retire_object(old);  // freed at the next safe point: callers may still hold `old`
         } else {
             rt->game_object = go;
             go->components.insert(go->components.begin(), rt);
+            go->refresh_active_in_hierarchy(true);
         }
         return rt;
     } else if (auto it = component_makers().find(managed::class_full_name(klass));
@@ -2294,7 +2330,7 @@ namespace {
 void collect_components_children(GameObject* go, Il2CppClass* klass, bool include_inactive, bool is_root,
                                  std::vector<Component*>& out) {
     if (!go) return;
-    if (!is_root && !include_inactive && !go->active) return;
+    if (!is_root && !include_inactive && !go->active_self()) return;
     for (Component* c : go->components)
         if (c->managed_class && managed::is_subclass(c->managed_class, klass)) out.push_back(c);
     if (Transform* t = go->transform()) {
@@ -2306,7 +2342,7 @@ void collect_components_children(GameObject* go, Il2CppClass* klass, bool includ
 
 Component* find_component_children(GameObject* go, Il2CppClass* klass, bool include_inactive, bool is_root) {
     if (!go) return nullptr;
-    if (!is_root && !include_inactive && !go->active) return nullptr;
+    if (!is_root && !include_inactive && !go->active_self()) return nullptr;
     for (Component* c : go->components)
         if (c->managed_class && managed::is_subclass(c->managed_class, klass)) return c;
     if (Transform* t = go->transform()) {
@@ -2423,10 +2459,10 @@ void dispatch_hierarchy_activity_change(const std::vector<int32_t>& tree_ids,
 }  // namespace
 
 void set_active(GameObject* go, bool active) {
-    if (!go || go->active == active || go->destroying) return;
+    if (!go || go->active_self() == active || go->destroying) return;
     physics2d::mark_dirty(go);
     if (go->persistent_asset) {
-        go->active = active;
+        go->set_active_self(active);
         return;
     }
     std::vector<GameObject*> tree;
@@ -2442,7 +2478,7 @@ void set_active(GameObject* go, bool active) {
                 mb_was_active.push_back({c->instance_id, wa});
         }
     }
-    go->active = active;
+    go->set_active_self(active);
     dispatch_hierarchy_activity_change(tree_ids, mb_was_active);
 }
 
@@ -2549,7 +2585,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         dst_go->name = gi == 0 ? (src_go->name + "(Clone)") : src_go->name;
         dst_go->layer = src_go->layer;
         dst_go->tag_id = src_go->tag_id;
-        dst_go->active = src_go->active;
+        dst_go->set_active_self(src_go->active_self());
         dst_go->scene_handle = target_scene;
         dst_go->hide_flags = src_go->hide_flags;
         dst_go->managed_class = src_go->managed_class.load(std::memory_order_acquire);
@@ -2557,6 +2593,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
 
         // A copy: script constructors below may add or destroy components of the source.
         const std::vector<Component*> src_components = src_go->components;
+        if (!src_components.empty()) dst_go->components.reserve(src_components.size());
         for (Component* src_c : src_components) {
             if (!src_c || src_c->destroyed) continue;
             Component* dst_c = nullptr;
@@ -2706,6 +2743,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto it_dt = clone_map.find(src_t);
         if (it_dt == clone_map.end()) continue;
         auto* dst_t = static_cast<Transform*>(it_dt->second);
+        if (!src_t->children.empty()) dst_t->children.reserve(src_t->children.size());
         for (Transform* src_ch : src_t->children) {
             auto it_ch = clone_map.find(src_ch);
             if (it_ch == clone_map.end()) continue;
@@ -2732,6 +2770,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
             new_root_t->local_rotation = *rot;
         }
     }
+    if (!new_root_go->destroyed) new_root_go->refresh_active_in_hierarchy(true);
 
     // Pass 3: deep-clone managed fields of all MonoBehaviours with internal PPtr remapping.
     // OnBeforeSerialize of one source may destroy a later source or clone: those are skipped.
@@ -3199,7 +3238,7 @@ void for_each_native_ref(Object* o, F&& f) {
             auto* m = static_cast<render::Material*>(o);
             f(m->shader);
             for (const auto& [id, v] : m->props.all())
-                if (v.type == render::PropValue::Type::Texture) f(v.texture);
+                if (render::Texture* t = v.texture()) f(t);
             break;
         }
         default:
@@ -3227,7 +3266,7 @@ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Obj
     }
     for (Object* o : live) for_each_native_ref(o, reach);
     for (const auto& [id, v] : render::global_properties().all())
-        if (v.type == render::PropValue::Type::Texture) reach(v.texture);
+        if (render::Texture* t = v.texture()) reach(t);
     {
         // MaterialPropertyBlocks aren't Objects; collected first, as the block registry is locked during the walk.
         std::vector<Object*> block_textures;
@@ -3379,6 +3418,8 @@ int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t b
 
 namespace {
 
+bool g_post_start_shader_warmup = false;
+
 // A scene load once its build index is known: the Single unload, the scene's objects (`fill`: assets::load_scene, or
 // an empty scene for tests), Awake/OnEnable (then `after_awake`, tests only), activeSceneChanged, sceneLoaded.
 int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t load_mode,
@@ -3425,6 +3466,8 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     defer_active.release();
     notify_active_scene_changed();
     fire_scene_loaded_event(rec.handle, load_mode);
+    render::warmup_scene_shaders();
+    g_post_start_shader_warmup = true;
     return rec.handle;
 }
 
@@ -3888,6 +3931,8 @@ int run(const Options& options) {
     }
     if (initial_scene_handle > 0) fire_scene_loaded_event(initial_scene_handle, 0);
     runtime_init::run(runtime_init::AfterSceneLoad);
+    render::warmup_scene_shaders();
+    g_post_start_shader_warmup = true;
     probe_progress("after scene Awake/OnEnable");
 
     double next_fixed_time = 0;  // the first fixed step runs at time 0, before the first Update
@@ -3917,6 +3962,10 @@ int run(const Options& options) {
             static profile::Counter* const starts = profile::counter("player: Start");
             profile::Scope timed(starts);
             run_pending_starts(where);
+        }
+        if (g_post_start_shader_warmup) {
+            g_post_start_shader_warmup = false;
+            render::warmup_scene_shaders();
         }
         if (frame == 0) probe_progress("after Start");
         deliver_focus(where);

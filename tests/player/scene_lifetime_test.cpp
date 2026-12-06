@@ -168,7 +168,7 @@ int main() {
         player::destroy_immediate(gone_tex);
         bool cleared = false;
         for (const auto& [id, v] : block->props.all())
-            if (id == gone_id) cleared = v.texture == nullptr;
+            if (id == gone_id) cleared = v.texture() == nullptr;
         expect(cleared, "a destroyed texture is cleared from a MaterialPropertyBlock");
 
         render::destroy_property_block_for_test(block);
@@ -290,17 +290,17 @@ int main() {
             pd->activation_tracks = {to_end, early};
             player::director_play(pd);
             const bool clips = mode == 0;
-            expect(!go_to_end->active && !go_early->active, "before their clips, both are inactive");
+            expect(!go_to_end->active_self() && !go_early->active_self(), "before their clips, both are inactive");
             pd->time = 1.25;
             player::director_evaluate(pd);
-            expect(go_to_end->active && go_early->active, "inside their clips, both are active");
+            expect(go_to_end->active_self() && go_early->active_self(), "inside their clips, both are active");
             pd->time = pd->duration;  // where Hold stays, and None's last evaluation
             player::director_evaluate(pd);
-            expect(go_to_end->active == clips, clips ? "BasedOnClips: at the end, a clip to the end is on"
+            expect(go_to_end->active_self() == clips, clips ? "BasedOnClips: at the end, a clip to the end is on"
                                                      : "FixedLength: a clip ending at the fixed duration is off there");
-            expect(!go_early->active, "a clip that ended earlier is off at the end");
+            expect(!go_early->active_self(), "a clip that ended earlier is off at the end");
             player::director_stop(pd);
-            expect(go_to_end->active == clips && !go_early->active, "LeaveAsIs keeps the end's state after the stop");
+            expect(go_to_end->active_self() == clips && !go_early->active_self(), "LeaveAsIs keeps the end's state after the stop");
         }
     }
 
@@ -320,7 +320,7 @@ int main() {
         GameObject* b = tagged("b", "Enemy", nullptr);
         GameObject* off_parent = tagged("off", "Untagged", nullptr);
         GameObject* c = tagged("c", "Enemy", off_parent->transform());
-        off_parent->active = false;
+        off_parent->set_active_self(false);
         GameObject* asset = tagged("asset", "Enemy", nullptr);
         asset->persistent_asset = true;
         tagged("d", "Player", nullptr);
