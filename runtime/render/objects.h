@@ -346,3 +346,15 @@ void forget_mesh(Mesh* m);
 void forget_camera_in_render(Camera* c);
 
 }  // namespace radical::render
+
+namespace radical {
+inline bool class_is_texture_base(ClassID id) {
+    return id == ClassID::Texture2D || id == ClassID::RenderTexture || id == ClassID::Texture;
+}
+RADICAL_OBJECT_CAST_PRED(render::Texture, class_is_texture_base);
+RADICAL_OBJECT_CAST_CLASS_ID(render::Texture2D, ClassID::Texture2D);
+RADICAL_OBJECT_CAST_CLASS_ID(render::RenderTexture, ClassID::RenderTexture);
+RADICAL_OBJECT_CAST_CLASS_ID(render::Mesh, ClassID::Mesh);
+RADICAL_OBJECT_CAST_CLASS_ID(render::Shader, ClassID::Shader);
+RADICAL_OBJECT_CAST_CLASS_ID(render::Material, ClassID::Material);
+}  // namespace radical

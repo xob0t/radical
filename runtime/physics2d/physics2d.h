@@ -360,3 +360,14 @@ Component* clone_component(const Component* src);
 void reset_for_test();
 
 }  // namespace radical::physics2d
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(physics2d::PhysicsMaterial2D, ClassID::PhysicsMaterial2D);
+RADICAL_OBJECT_CAST_CLASS_ID(physics2d::Rigidbody2D, ClassID::Rigidbody2D);
+inline bool class_is_collider2d_base(ClassID id) {
+    const uint32_t d = uint32_t(id) - uint32_t(ClassID::CircleCollider2D);
+    return d <= 12u && ((1u << d) & 0x150Du) != 0;
+}
+RADICAL_OBJECT_CAST_PRED(physics2d::Collider2D, class_is_collider2d_base);
+RADICAL_OBJECT_CAST_CLASS_ID(physics2d::PlatformEffector2D, ClassID::PlatformEffector2D);
+}  // namespace radical

@@ -171,6 +171,22 @@ int main() {
             const float zero[4] = {0, 0, 0, 1};
             dev->clear(true, zero, false, 0.0f, false, 0);
         }
+
+        // Destroying a texture bound as an SRV clears cached SRV slot state (bound_ and bound_srv_id_).
+        auto srv_tex = dev->create_texture(d, nullptr);
+        if (srv_tex) {
+            const gfx::Texture* raw = srv_tex.get();
+            dev->set_texture(gfx::Stage::Fragment, 0, srv_tex.get());
+            expect(dev->texture_bound(raw), "SRV texture is recorded as bound");
+            srv_tex.reset();
+            expect(!dev->texture_bound(raw), "destroying a bound SRV texture clears D3D11Device SRV slot state");
+            auto srv_tex2 = dev->create_texture(d, nullptr);
+            if (srv_tex2) {
+                dev->set_texture(gfx::Stage::Fragment, 0, srv_tex2.get());
+                expect(dev->texture_bound(srv_tex2.get()), "new SRV texture binds cleanly into the cleared slot");
+                dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
+            }
+        }
     }
 
     // 5. Non-HDR device (Vita / sceGxm): HDR formats fall back to RGBA8 and repeated create() does not reallocate.
