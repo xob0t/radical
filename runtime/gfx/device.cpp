@@ -56,6 +56,8 @@ ReclaimHandler g_reclaim;
 bool g_reclaiming = false;
 }  // namespace
 
+bool g_grabs_disabled_for_test = false;
+
 void set_reclaim_handler(ReclaimHandler handler) { g_reclaim = std::move(handler); }
 
 size_t reclaim_memory(size_t bytes) {

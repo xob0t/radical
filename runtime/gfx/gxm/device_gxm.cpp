@@ -396,14 +396,8 @@ size_t swizzle_index(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     return size_t(square) * side * side + m;
 }
 
-const char* kClearVertexCg = R"(
-void main(float2 position : POSITION, uniform float depth, out float4 out_position : POSITION) {
-    out_position = float4(position, depth, 1.0);
-}
-)";
-const char* kClearFragmentCg = R"(
-float4 main(uniform float4 color) : COLOR { return color; }
-)";
+// Clear shaders live in shader_cache.cpp (gxm::kClearVertexCg / kClearFragmentCg) so build-time AOT
+// pre-compilation exports the exact same source and cache key.
 
 struct DisplayData {
     void* address;
@@ -825,7 +819,7 @@ bool GxmDevice::init() {
     }
     gxm::MemoryStats ms = stats();
     RLOG("gxm", "GXM ready: display 3 x %dx%d in CDRAM, %.1f MiB fixed; shader compiler %s", kDisplayWidth,
-         kDisplayHeight, double(ms.fixed) / 1048576.0, gxm::compiler_available() ? "loaded" : "missing");
+         kDisplayHeight, double(ms.fixed) / 1048576.0, gxm::compiler_loaded() ? "loaded" : "deferred");
     return true;
 }
 
@@ -917,6 +911,11 @@ std::unique_ptr<GxmProgram> GxmDevice::internal_program(Stage stage, const char*
                    c.log.c_str());
             return nullptr;
         }
+        if (!c.from_cache) {
+            const uint64_t key = gxm::cache_key(stage, source, {});
+            RWARN("gxm", "shader cache miss (%016llx): internal %s clear program compiled at run time in %.1f ms",
+                  (unsigned long long)key, stage == Stage::Vertex ? "vertex" : "fragment", c.seconds * 1000.0);
+        }
         auto p = create_program(stage, c.gxp.data(), c.gxp.size(), nullptr);
         if (p) return std::unique_ptr<GxmProgram>(static_cast<GxmProgram*>(p.release()));
         if (!c.from_cache) return nullptr;
@@ -926,8 +925,8 @@ std::unique_ptr<GxmProgram> GxmDevice::internal_program(Stage stage, const char*
 }
 
 bool GxmDevice::make_internal_programs() {
-    clear_vs_ = internal_program(Stage::Vertex, kClearVertexCg);
-    clear_fs_ = internal_program(Stage::Fragment, kClearFragmentCg);
+    clear_vs_ = internal_program(Stage::Vertex, gxm::kClearVertexCg);
+    clear_fs_ = internal_program(Stage::Fragment, gxm::kClearFragmentCg);
     if (!clear_vs_ || !clear_fs_) return false;
     clear_depth_param_ = sceGxmProgramFindParameterByName(clear_vs_->gxp, "depth");
     clear_color_param_ = sceGxmProgramFindParameterByName(clear_fs_->gxp, "color");

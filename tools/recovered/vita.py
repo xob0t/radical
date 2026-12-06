@@ -73,8 +73,9 @@ DN2CPP_PARTS = ("runtime/core", "third_party/bdwgc-upstream")
 DN2CPP_BASE = "3b0e3120ad13f2494f74ad3c3caa4a84843e0312"
 DN2CPP_PATCH = REPO / "tools" / "dn2cpp-radical" / "dn2cpp-radical.patch"
 PACKAGE_PARTS = ("cpp", "radical-game.txt")
-# Optional package parts: the game's Cg programs (cg/cg-programs.txt and its files; docs/vita-shaders.md), sent and
-# packed into the VPK as app0:cg/ when the package stage wrote them.
+# Optional package parts: the game's Cg programs (cg/cg-programs.txt and its files; docs/vita-shaders.md) and
+# pre-compiled GXP shader cache entries (shader-cache/<key>.gxp), sent and packed into the VPK as app0:cg/ and
+# app0:shader-cache/ when the package stage wrote them.
 # Only what CMake configures and compiles for a Vita game VPK (CMakeLists.txt -> hosts/vita/game.cmake ->
 # runtime/dn2cpp/dn2cpp_vita.cmake + runtime/*, and the relocation packer the eboot goes through,
 # hosts/vita/relpack.cmake), so editing docs/, the rest of tools/, tests/ or hosts/pc/ does not invalidate the build.
@@ -506,7 +507,7 @@ def package_files(package, backend=None):
             raise Failed(f"{f} is gone; run the package stage again")
         if package not in r.parents or not stat.S_ISREG(os.lstat(f).st_mode):
             raise Failed(f"{f} is not a regular file inside {package}")
-        if rel == "radical-game.txt" or rel.split("/", 1)[0] in ("cpp", "cg"):
+        if rel in ("radical-game.txt", "shader-cache.bin") or rel.split("/", 1)[0] in ("cpp", "cg", "shader-cache"):
             fh_hash = hashlib.sha256()
             h.update(rel.encode("utf-8") + b"\0")
             with open(r, "rb") as fh:

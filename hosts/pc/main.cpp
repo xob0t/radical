@@ -67,7 +67,9 @@
 // set, or a bad RADICAL_INPUT_SCRIPT, or a --game-assembly or --plugins that fails its checks; 3 a native
 // crash.
 #include <windows.h>
+#include <bcrypt.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -76,6 +78,7 @@
 #include <cstring>
 #include <cwchar>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -87,8 +90,10 @@
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/sha256.h"
+#include "gfx/gxm/shader_cache.h"
 #include "player/bench.h"
 #include "player/player.h"
+#include "render/objects.h"
 #include "render/program_source.h"
 #include "render/renderer.h"
 #include "render/texture_budget.h"
@@ -99,6 +104,7 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 
 using namespace radical;
 
@@ -174,8 +180,49 @@ std::vector<std::wstring> dlls_in(const std::wstring& dir) {
     return out;
 }
 
+// Hardware-accelerated SHA-256 via Windows CNG (SHA-NI / AVX2); returns false to fall back to software Sha256.
+bool sha256_file_cng(const std::wstring& path, uint8_t digest[32]) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
+    DWORD obj_len = 0, got_prop = 0;
+    bool ok = false;
+    std::vector<uint8_t> hash_obj;  // CNG uses this buffer until BCryptDestroyHash, so it outlives `hash`
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    HANDLE f = INVALID_HANDLE_VALUE;
+    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_len), sizeof obj_len, &got_prop, 0) >= 0 &&
+        obj_len > 0) {
+        hash_obj.resize(obj_len);
+        f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (f != INVALID_HANDLE_VALUE &&
+            BCryptCreateHash(alg, &hash, hash_obj.data(), obj_len, nullptr, 0, 0) >= 0) {
+            std::vector<uint8_t> buf(4 << 20);
+            ok = true;
+            for (;;) {
+                DWORD n = 0;
+                if (!ReadFile(f, buf.data(), DWORD(buf.size()), &n, nullptr)) {
+                    ok = false;
+                    break;
+                }
+                if (n == 0) break;
+                if (BCryptHashData(hash, buf.data(), n, 0) < 0) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && BCryptFinishHash(hash, digest, 32, 0) < 0) ok = false;
+        }
+    }
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    if (hash) BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
 // SHA-256 of a file as lowercase hex; empty if it can't be read.
 std::string sha256_file(const std::wstring& path) {
+    uint8_t digest[32];
+    if (sha256_file_cng(path, digest)) return hex(digest, sizeof digest);
     std::FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) return std::string();
     Sha256 h;
@@ -185,7 +232,6 @@ std::string sha256_file(const std::wstring& path) {
     bool ok = !std::ferror(f);
     std::fclose(f);
     if (!ok) return std::string();
-    uint8_t digest[32];
     h.finish(digest);
     return hex(digest, sizeof digest);
 }
@@ -557,6 +603,127 @@ bool absolutize_env(const wchar_t* name, const wchar_t* prefix = L"") {
     return true;
 }
 
+// Exports every Vita Cg -> GXP compile job needed by the game's serialized shaders (all variants of every
+// shader that matches a built-in or game Cg program, all vertex/fragment cross-variant pair alternates, plus
+// GXM's two internal clear programs) without loading GameAssembly.dll or creating a GPU device.
+int export_cg_jobs(const std::wstring& out_dir_w) {
+    make_dirs(out_dir_w);
+    const std::string out_dir = narrow(out_dir_w);
+    serialize::AssetDatabase& db = assets::db();
+
+    std::map<uint64_t, gfx::gxm::CgCompileJob> jobs;
+    auto add_job = [&](gfx::Stage stage, const std::string& label, const std::string& source,
+                       const std::vector<std::string>& defines) {
+        const uint64_t key = gfx::gxm::cache_key(stage, source, defines);
+        if (jobs.count(key)) return;
+        gfx::gxm::CgCompileJob j;
+        j.key = key;
+        j.stage = stage;
+        j.label = label;
+        j.source = source;
+        j.defines = defines;
+        jobs.emplace(key, std::move(j));
+    };
+
+    // Always include GXM's two internal clear programs so runtime never needs SceShaccCg on device init.
+    add_job(gfx::Stage::Vertex, "<gxm-clear> vertex", gfx::gxm::kClearVertexCg, {});
+    add_job(gfx::Stage::Fragment, "<gxm-clear> fragment", gfx::gxm::kClearFragmentCg, {});
+
+    size_t shaders_seen = 0, shaders_with_cg = 0;
+    for (serialize::SerializedFile* f : db.files()) {
+        for (const serialize::ObjectInfo& info : f->objects()) {
+            if (f->object_class_id(info) != 48) continue;
+            auto sd = render::load_shader(db, serialize::ObjectHandle{f, &info});
+            if (!sd) continue;
+            shaders_seen++;
+            bool had_cg = false;
+            for (const render::SubShader& sub : sd->subshaders) {
+                for (size_t pi = 0; pi < sub.passes.size(); pi++) {
+                    const render::ShaderPass& pass = sub.passes[pi];
+                    // Only materialize variants for passes with a built-in or game Cg program;
+                    // unported shaders (e.g. PostProcessing/Uber) have no Vita Cg jobs to export.
+                    auto has_pass_cg = [&](const std::vector<render::CgProgram>& list) {
+                        for (const render::CgProgram& p : list)
+                            if (p.pass == int(pi) && p.shader == sd->name) return true;
+                        return false;
+                    };
+                    if (!has_pass_cg(render::game_cg_programs()) && !has_pass_cg(render::builtin_cg_programs()))
+                        continue;
+                    auto emit_variant = [&](const render::ProgramVariant& v, const render::CgProgram* cg) {
+                        if (!cg) return;
+                        had_cg = true;
+                        const bool vert = v.key.stage == gfx::Stage::Vertex;
+                        const std::vector<std::string> defs = render::cg_defines(v.key, v.layout);
+                        std::string label = sd->name + " pass " + std::to_string(pi) + (vert ? " vs" : " fs");
+                        if (!v.key.keywords.empty()) {
+                            label += " [";
+                            for (size_t k = 0; k < v.key.keywords.size(); k++)
+                                label += (k ? " " : "") + v.key.keywords[k];
+                            label += "]";
+                        }
+                        add_job(v.key.stage, label, vert ? cg->vertex : cg->fragment, defs);
+                    };
+                    for (const render::ProgramVariant& vs : pass.vs.variants) {
+                        render::ensure_variant_ready(vs);
+                        emit_variant(vs, vs.cg);
+                    }
+                    for (const render::ProgramVariant& ps : pass.ps.variants) {
+                        render::ensure_variant_ready(ps);
+                        emit_variant(ps, ps.cg);
+                    }
+                    for (const render::ProgramVariant& vs : pass.vs.variants) {
+                        for (const render::ProgramVariant& ps : pass.ps.variants) {
+                            const render::CgProgram* pair_cg = render::pick_cg_pair_program(
+                                vs.cg, ps.cg, vs.key.shader, vs.key.pass, vs.key.keywords, ps.key.keywords);
+                            if (!pair_cg) continue;
+                            if (pair_cg != vs.cg) emit_variant(vs, pair_cg);
+                            if (pair_cg != ps.cg) emit_variant(ps, pair_cg);
+                        }
+                    }
+                }
+            }
+            if (had_cg) shaders_with_cg++;
+        }
+    }
+
+    std::vector<gfx::gxm::CgCompileJob> ordered;
+    ordered.reserve(jobs.size());
+    for (auto& kv : jobs) ordered.push_back(std::move(kv.second));
+    const std::vector<uint8_t> bin = gfx::gxm::encode_cg_jobs(ordered);
+
+    const std::string bin_path = out_dir + "/cg-jobs.bin";
+    const std::string tsv_path = out_dir + "/cg-jobs.tsv";
+    {
+        std::FILE* bf = std::fopen(bin_path.c_str(), "wb");
+        if (!bf || (!bin.empty() && std::fwrite(bin.data(), 1, bin.size(), bf) != bin.size())) {
+            if (bf) std::fclose(bf);
+            RERROR("host", "--export-cg-jobs: failed to write %s", bin_path.c_str());
+            return 1;
+        }
+        std::fclose(bf);
+    }
+    {
+        std::FILE* tf = std::fopen(tsv_path.c_str(), "wb");
+        if (!tf) {
+            RERROR("host", "--export-cg-jobs: failed to write %s", tsv_path.c_str());
+            return 1;
+        }
+        std::fprintf(tf, "key\tstage\tlabel\tdefines\n");
+        for (const gfx::gxm::CgCompileJob& j : ordered) {
+            std::string defs;
+            for (size_t i = 0; i < j.defines.size(); i++) defs += (i ? " " : "") + j.defines[i];
+            std::fprintf(tf, "%016llx\t%s\t%s\t%s\n", (unsigned long long)j.key,
+                         j.stage == gfx::Stage::Vertex ? "vs" : "fs", j.label.c_str(), defs.c_str());
+        }
+        std::fclose(tf);
+    }
+    RLOG("host", "--export-cg-jobs: %zu unique GXP compile jobs from %zu shaders (%zu with Cg programs) -> %s (%zu bytes)",
+         ordered.size(), shaders_seen, shaders_with_cg, bin_path.c_str(), bin.size());
+    std::fprintf(stdout, "cg-jobs: %zu unique jobs from %zu shaders (%zu with Cg programs) -> %s\n", ordered.size(),
+                 shaders_seen, shaders_with_cg, bin_path.c_str());
+    return 0;
+}
+
 void usage() {
     std::fprintf(stderr,
                  "usage: radical --game <game dir> [--frames N] [--dump-icalls <file>] [--work <dir>] [--ignore-quit]\n"
@@ -575,7 +742,7 @@ void usage() {
 
 int wmain(int argc, wchar_t** argv) {
     std::wstring game_dir, dump_path, work_dir, schema_dir, probe, game_assembly, il2cpp_data_dir, plugins_dir,
-        pack_manifest, cg_manifest, subst_manifest;
+        pack_manifest, cg_manifest, subst_manifest, export_cg_jobs_dir;
     uint32_t steam_appid = 0;
     int64_t pack_budget_mib = -1;  // -1: none given (no cap)
     int frames = 0;  // no limit
@@ -601,6 +768,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--texture-pack" && i + 1 < argc) pack_manifest = argv[++i];
         else if (a == L"--cg-programs" && i + 1 < argc) cg_manifest = argv[++i];
         else if (a == L"--texture-subst" && i + 1 < argc) subst_manifest = argv[++i];
+        else if (a == L"--export-cg-jobs" && i + 1 < argc) export_cg_jobs_dir = argv[++i];
         else if (a == L"--texture-budget" && i + 1 < argc) {
             if (!parse_mib(argv[++i], pack_budget_mib)) {
                 std::fprintf(stderr, "--texture-budget takes a size in MiB\n");
@@ -639,6 +807,7 @@ int wmain(int argc, wchar_t** argv) {
                 std::fprintf(stderr, "RADICAL_TEXTURE_BUDGET takes a size in MiB\n");
                 return 2;
             }
+    if (!export_cg_jobs_dir.empty() && !resolve("--export-cg-jobs", export_cg_jobs_dir)) return 2;
     if (!pack_manifest.empty() && !resolve("--texture-pack", pack_manifest)) return 2;
     if (!pack_manifest.empty() && !exists(pack_manifest)) {
         std::fprintf(stderr, "no texture pack manifest %s\n", narrow(pack_manifest).c_str());
@@ -825,6 +994,14 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     const assets::Settings& settings = assets::settings();
+
+    if (!export_cg_jobs_dir.empty()) {
+        int rc = export_cg_jobs(export_cg_jobs_dir);
+        log_close();
+        std::fflush(stdout);
+        TerminateProcess(GetCurrentProcess(), rc);
+        return rc;
+    }
 
     const std::wstring ga_path = game_assembly.empty() ? game_dir + L"\\GameAssembly.dll" : game_assembly;
     g_game_assembly = LoadLibraryExW(ga_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);

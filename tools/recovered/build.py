@@ -1965,7 +1965,7 @@ def stage_il2cpp(p, a):
 
 # --- package --------------------------------------------------------------------------------------
 
-def vita_config(p):
+def vita_config(p, has_shader_cache=False):
     """radical-game.txt: the Vita host's configuration (hosts/vita/game_main.cpp), from the pack's vita section."""
     v = p.pack.vita
     return (f"# The game host's configuration (Radical's hosts/vita/game_main.cpp), from the {p.pack.name} pack.\n"
@@ -1973,7 +1973,8 @@ def vita_config(p):
             + (f"short_title {v.short_title}\n" if v.short_title else "")
             + f"data {v.data}\nplatform {v.platform}\n"
             + (f"texture_pack {v.texture_pack}\n" if v.texture_pack else "")
-            + (f"cg_programs app0:cg/{packs.CG_MANIFEST}\n" if v.cg_programs else ""))
+            + (f"cg_programs app0:cg/{packs.CG_MANIFEST}\n" if v.cg_programs else "")
+            + ("shader_cache app0:shader-cache.bin\n" if has_shader_cache else ""))
 
 
 def stage_package_vita(p, a, after):
@@ -2015,8 +2016,64 @@ def stage_package_vita(p, a, after):
             (dst / local).write_bytes(data)
             copied[local] = hashlib.sha256(data).hexdigest()
             cg_entries.append((name, data))
+    # Optional AOT pre-compiled GXP shader cache (docs/vita-engine.md): either pre-compiled on Vita3K via
+    # --precompile-shaders or supplied directly via --vita-shader-cache <dir>, packed into app0:shader-cache.bin.
+    shader_cache_src = None
+    if getattr(a, "vita_shader_cache", None):
+        shader_cache_src = Path(a.vita_shader_cache).resolve()
+        if (shader_cache_src / "shader-cache").is_dir():
+            shader_cache_src = shader_cache_src / "shader-cache"
+        if not shader_cache_src.is_dir():
+            shutil.rmtree(dst)
+            sys.exit(f"package: --vita-shader-cache folder does not exist: {shader_cache_src}")
+    elif getattr(a, "precompile_shaders", False):
+        import precompile_shaders as precomp  # noqa: E402
+        p.need("game")
+        cache_work = p.root / "armv7-shader-cache"
+        try:
+            precomp.precompile(
+                p.game,
+                getattr(a, "schemas", None),
+                cache_work,
+                cg_programs=p.pack.vita.cg_programs,
+                radical_exe=getattr(a, "radical_exe", None),
+            )
+        except precomp.PrecompileError as e:
+            shutil.rmtree(dst)
+            sys.exit(f"package: --precompile-shaders failed: {e}")
+        shader_cache_src = cache_work / "shader-cache"
+    shader_cache_count = 0
+    if shader_cache_src is not None:
+        import precompile_shaders as precomp  # noqa: E402
+        gxp_files = sorted(shader_cache_src.glob("*.gxp"))
+        if not gxp_files:
+            shutil.rmtree(dst)
+            sys.exit(f"package: shader cache folder {shader_cache_src} contains no .gxp files")
+        pack_entries = []
+        for src in gxp_files:
+            stem = src.stem
+            if len(stem) != 16:
+                shutil.rmtree(dst)
+                sys.exit(f"package: unexpected shader cache filename {src.name}")
+            try:
+                expected_key = int(stem, 16)
+            except ValueError:
+                shutil.rmtree(dst)
+                sys.exit(f"package: non-hex shader cache filename {src.name}")
+            data = src.read_bytes()
+            err = precomp.verify_rgxc_entry(data, expected_key)
+            if err:
+                shutil.rmtree(dst)
+                sys.exit(f"package: shader cache entry {src.name} invalid: {err}")
+            pack_entries.append((expected_key, data))
+            shader_cache_count += 1
+        pack_bytes = precomp.encode_cache_pack(pack_entries)
+        (dst / "shader-cache.bin").write_bytes(pack_bytes)
+        copied["shader-cache.bin"] = hashlib.sha256(pack_bytes).hexdigest()
+        log(f"package: packed {shader_cache_count} pre-compiled GXP blobs into shader-cache.bin "
+            f"({len(pack_bytes) / 1048576.0:.2f} MiB)")
     with open(dst / "radical-game.txt", "w", encoding="utf-8", newline="\n") as f:
-        f.write(vita_config(p))
+        f.write(vita_config(p, has_shader_cache=shader_cache_count > 0))
     cpp_digest = hashlib.sha256("".join(f"{k}\0{v}\n" for k, v in sorted(copied.items()) if k.startswith("cpp/"))
                                 .encode("utf-8")).hexdigest()
     recover = json.loads(record_file(p, "recover")[0].read_text(encoding="utf-8"))
@@ -2024,6 +2081,8 @@ def stage_package_vita(p, a, after):
                  "platform": p.pack.vita.platform, "texture_pack": p.pack.vita.texture_pack}
     if p.pack.vita.cg_programs:
         vita_info["cg_programs"] = sorted(k[len("cg/"):] for k in copied if k.startswith("cg/"))
+    if shader_cache_count:
+        vita_info["shader_cache_count"] = shader_cache_count
     if p.pack.vita.short_title:
         vita_info["short_title"] = p.pack.vita.short_title
     info = {
@@ -2375,6 +2434,12 @@ def parser():
                     help="vpk: local LiveArea directory (flat or structured sce_sys/) to validate and inject into the VPK")
     ap.add_argument("--vita-trophy", metavar="COMM_ID=TRP_PATH",
                     help="vpk: inject a verified TROPHY.TRP locally at sce_sys/trophy/<COMM_ID>/TROPHY.TRP")
+    ap.add_argument("--precompile-shaders", action="store_true",
+                    help="package (armv7): pre-compile all Vita Cg shaders ahead of time on Vita3K and pack into app0:shader-cache.bin")
+    ap.add_argument("--vita-shader-cache", metavar="DIR",
+                    help="package (armv7): pack pre-compiled RGXC *.gxp blobs from DIR (or DIR/shader-cache) into app0:shader-cache.bin")
+    ap.add_argument("--schemas", help="package (armv7 --precompile-shaders): type-tree schemas directory")
+    ap.add_argument("--radical-exe", help="package (armv7 --precompile-shaders): path to PC radical.exe")
     return ap
 
 
