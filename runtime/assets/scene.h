@@ -24,6 +24,10 @@ struct LoadedScene {
 // Loads build scene `index`. False if it doesn't exist or doesn't parse.
 bool load_scene(int index, LoadedScene& out);
 
+// Recomputes active_in_hierarchy across loaded scene roots in one O(n) iterative pass (called at the end of
+// load_scene() before any Awake runs; exposed for tests of deferred scene-load wiring).
+void refresh_loaded_scene_active(const std::vector<GameObject*>& game_objects);
+
 // Erases cached scene metadata for a destroyed object (called by assets::forget_object).
 void forget_scene_metadata(const Object* o);
 

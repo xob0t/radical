@@ -247,7 +247,7 @@ std::string utf16_to_utf8(const Il2CppChar* s, int32_t len) {
     return out;
 }
 
-std::u16string utf8_to_utf16(const std::string& s) {
+std::u16string utf8_to_utf16(std::string_view s) {
     std::u16string out;
     for (size_t i = 0; i < s.size();) {
         uint32_t c = (unsigned char)s[i];
@@ -279,7 +279,7 @@ std::string to_utf8(Il2CppString* s) {
 void* bindings_malloc(size_t size) { return std::malloc(size ? size : 1); }
 void bindings_free(void* p) { std::free(p); }
 
-void set_out_string(ManagedSpanWrapper* out, const std::string& utf8) {
+void set_out_string(ManagedSpanWrapper* out, std::string_view utf8) {
     std::u16string w = utf8_to_utf16(utf8);
     if (w.empty()) {
         // OutStringMarshaller: length 0 with a non-null begin means "", and is not freed.

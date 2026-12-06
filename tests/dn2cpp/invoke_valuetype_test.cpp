@@ -32,20 +32,25 @@ const Dn2CppTypeInfo dn2cpp_valuetype_type = {};
 const Dn2CppTypeInfo dn2cpp_array_type = {};
 const Dn2CppTypeInfo dn2cpp_delegate_type = {};
 const Dn2CppTypeInfo dn2cpp_type_type = {};
-const Dn2CppTypeInfo dn2cpp_bool_type = {};
-const Dn2CppTypeInfo dn2cpp_sbyte_type = {};
-const Dn2CppTypeInfo dn2cpp_byte_type = {};
-const Dn2CppTypeInfo dn2cpp_int16_type = {};
-const Dn2CppTypeInfo dn2cpp_uint16_type = {};
-const Dn2CppTypeInfo dn2cpp_char_type = {};
-const Dn2CppTypeInfo dn2cpp_int32_type = {};
-const Dn2CppTypeInfo dn2cpp_uint32_type = {};
-const Dn2CppTypeInfo dn2cpp_int64_type = {};
-const Dn2CppTypeInfo dn2cpp_uint64_type = {};
-const Dn2CppTypeInfo dn2cpp_single_type = {};
-const Dn2CppTypeInfo dn2cpp_double_type = {};
-const Dn2CppTypeInfo dn2cpp_intptr_type = {};
-const Dn2CppTypeInfo dn2cpp_uintptr_type = {};
+static Dn2CppTypeInfo make_vt_ti() {
+    Dn2CppTypeInfo ti{};
+    ti.flags = DN2CPP_TF_VALUETYPE;
+    return ti;
+}
+const Dn2CppTypeInfo dn2cpp_bool_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_sbyte_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_byte_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_int16_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_uint16_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_char_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_int32_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_uint32_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_int64_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_uint64_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_single_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_double_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_intptr_type = make_vt_ti();
+const Dn2CppTypeInfo dn2cpp_uintptr_type = make_vt_ti();
 const Dn2CppTypeInfo dn2cpp_void_type = {};
 const Dn2CppTypeInfo dn2cpp_array_ref_type = {};
 
@@ -83,9 +88,85 @@ Dn2CppString* dn2cpp_string_from_chars(const char16_t* chars, int32_t len) {
     return s;
 }
 
-Dn2CppObject* dn2cpp_array_create_instance(Dn2CppType*, const int32_t*, int32_t) { return nullptr; }
-int32_t dn2cpp_array_length_dyn(Dn2CppObject*) { return 0; }
-Dn2CppType* dn2cpp_get_type_from_handle_slow(const Dn2CppTypeInfo*) { return nullptr; }
+int g_arr_create_calls = 0;
+int g_newarr_ref_calls = 0;
+int g_newarr_i4_calls = 0;
+int g_newarr_n_calls = 0;
+int g_newarr_n_atomic_calls = 0;
+int32_t g_last_newarr_elem_size = 0;
+const Dn2CppTypeInfo* g_next_arr_ti = nullptr;
+
+int32_t dn2cpp_prim_code(const Dn2CppTypeInfo* ti) {
+    if (ti == &dn2cpp_int32_type) return 8;
+    if (ti == &dn2cpp_uint32_type) return 9;
+    if (ti == &dn2cpp_byte_type) return 5;
+    if (ti == &dn2cpp_single_type) return 12;
+    return -1;
+}
+
+int32_t dn2cpp_prim_storage_width(int32_t code) {
+    switch (code) {
+        case 5: return 1;
+        case 8:
+        case 9:
+        case 12: return 4;
+        default: return 0;
+    }
+}
+
+Dn2CppArrayRef* dn2cpp_newarr_ref_t(int32_t len, const Dn2CppTypeInfo* ti) {
+    g_newarr_ref_calls++;
+    auto* a = static_cast<Dn2CppArrayRef*>(dn2cpp_alloc(sizeof(Dn2CppArrayRef)));
+    a->type = ti;
+    a->length = len;
+    return a;
+}
+
+Dn2CppArrayI4* dn2cpp_newarr_i4_t(int32_t len, const Dn2CppTypeInfo* ti) {
+    g_newarr_i4_calls++;
+    auto* a = static_cast<Dn2CppArrayI4*>(dn2cpp_alloc(sizeof(Dn2CppArrayI4)));
+    a->type = ti;
+    a->length = len;
+    return a;
+}
+
+Dn2CppArrayN* dn2cpp_newarr_n_t(int32_t len, int32_t elem_size, const Dn2CppTypeInfo* ti) {
+    g_newarr_n_calls++;
+    g_last_newarr_elem_size = elem_size;
+    auto* a = static_cast<Dn2CppArrayN*>(dn2cpp_alloc(sizeof(Dn2CppArrayN)));
+    a->type = ti;
+    a->length = len;
+    a->elemSize = elem_size;
+    return a;
+}
+
+Dn2CppArrayN* dn2cpp_newarr_n_atomic_t(int32_t len, int32_t elem_size, const Dn2CppTypeInfo* ti) {
+    g_newarr_n_atomic_calls++;
+    g_last_newarr_elem_size = elem_size;
+    auto* a = static_cast<Dn2CppArrayN*>(dn2cpp_alloc(sizeof(Dn2CppArrayN)));
+    a->type = ti;
+    a->length = len;
+    a->elemSize = elem_size;
+    return a;
+}
+
+Dn2CppObject* dn2cpp_array_create_instance(Dn2CppType* t, const int32_t* lengths, int32_t rank) {
+    g_arr_create_calls++;
+    if (!t || !lengths || rank != 1 || lengths[0] < 0) return nullptr;
+    auto* a = static_cast<Dn2CppArrayRef*>(dn2cpp_alloc(sizeof(Dn2CppArrayRef)));
+    a->type = g_next_arr_ti;
+    a->length = lengths[0];
+    return reinterpret_cast<Dn2CppObject*>(a);
+}
+int32_t dn2cpp_array_length_dyn(Dn2CppObject* o) {
+    return o ? reinterpret_cast<Dn2CppArray*>(o)->length : 0;
+}
+Dn2CppType* dn2cpp_get_type_from_handle_slow(const Dn2CppTypeInfo* ti) {
+    auto* t = static_cast<Dn2CppType*>(dn2cpp_alloc(sizeof(Dn2CppType)));
+    t->type = &dn2cpp_type_type;
+    t->typeInfo = ti;
+    return t;
+}
 Dn2CppArrayRef* dn2cpp_get_custom_attributes(Dn2CppObject*, Dn2CppType*, int32_t) { return nullptr; }
 bool dn2cpp_is_assignable_from(const Dn2CppTypeInfo*, const Dn2CppTypeInfo*) { return false; }
 Dn2CppGCHandle dn2cpp_gchandle_alloc(Dn2CppObject*, void*, int32_t) { return {}; }
@@ -115,7 +196,7 @@ void expect(bool ok, const char* what) {
 }
 
 // 1-byte value type: increments its byte value.
-Dn2CppObject* inv_byte_inc(void*, Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
+Dn2CppObject* inv_byte_inc(Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
     uint8_t* p = reinterpret_cast<uint8_t*>(self) + sizeof(Dn2CppObject);
     *p = uint8_t(*p + 7);
     return nullptr;
@@ -129,7 +210,7 @@ struct ConfusableStruct {
 };
 uintptr_t g_seen_tag = 0;
 
-Dn2CppObject* inv_confusable_bump(void*, Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
+Dn2CppObject* inv_confusable_bump(Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
     auto* s = reinterpret_cast<ConfusableStruct*>(reinterpret_cast<uint8_t*>(self) + sizeof(Dn2CppObject));
     g_seen_tag = s->tag;
     s->value += 5;
@@ -137,7 +218,7 @@ Dn2CppObject* inv_confusable_bump(void*, Dn2CppObject* self, Dn2CppObject**, con
 }
 
 // 4-byte value type: mutates its field to 99 and throws Dn2CppException.
-Dn2CppObject* inv_mutate_and_throw(void*, Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
+Dn2CppObject* inv_mutate_and_throw(Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
     auto* v = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(self) + sizeof(Dn2CppObject));
     *v = 99;
     auto* ex = static_cast<Dn2CppExceptionObject*>(dn2cpp_alloc(sizeof(Dn2CppExceptionObject)));
@@ -169,20 +250,17 @@ int main() {
 
     RadicalMethodDesc byte_methods[1] = {};
     byte_methods[0].name = "Inc";
-    byte_methods[0].declaring_ti = &byte_ti;
-    byte_methods[0].is_instance = true;
+    byte_methods[0].is_instance = 1;
     byte_methods[0].invoker = reinterpret_cast<void*>(&inv_byte_inc);
 
     RadicalMethodDesc conf_methods[1] = {};
     conf_methods[0].name = "Bump";
-    conf_methods[0].declaring_ti = &conf_ti;
-    conf_methods[0].is_instance = true;
+    conf_methods[0].is_instance = 1;
     conf_methods[0].invoker = reinterpret_cast<void*>(&inv_confusable_bump);
 
     RadicalMethodDesc throw_methods[1] = {};
     throw_methods[0].name = "MutateAndThrow";
-    throw_methods[0].declaring_ti = &throw_ti;
-    throw_methods[0].is_instance = true;
+    throw_methods[0].is_instance = 1;
     throw_methods[0].invoker = reinterpret_cast<void*>(&inv_mutate_and_throw);
 
     RadicalClassDesc classes[3] = {};
@@ -285,6 +363,76 @@ int main() {
         uint8_t got = *(reinterpret_cast<uint8_t*>(box) + sizeof(Dn2CppObject));
         expect(exc == nullptr && got == 27 && init == 20,
                "GC-boxed 1-byte value type is recognized as boxed and updated in place");
+    }
+
+    // 5. il2cpp_array_new caches SZ-array type info & allocator per Il2CppClass across ref, i4, struct, and pod types.
+    {
+        Dn2CppTypeInfo ref_elem_ti{};
+        ref_elem_ti.name = "Test.RefObj";
+        Dn2CppTypeInfo ref_arr_ti{};
+        ref_arr_ti.flags = DN2CPP_TF_ARRAY;
+        ref_arr_ti.arrayRank = 1;
+        ref_arr_ti.elementType = &ref_elem_ti;
+        Il2CppClass ref_cls{};
+        ref_cls.ti = &ref_elem_ti;
+
+        g_arr_create_calls = g_newarr_ref_calls = g_newarr_i4_calls = g_newarr_n_calls = g_newarr_n_atomic_calls = 0;
+        g_next_arr_ti = &ref_arr_ti;
+        Il2CppArray* a1 = il2cpp_array_new(&ref_cls, 3);
+        Il2CppArray* a2 = il2cpp_array_new(&ref_cls, 5);
+        expect(a1 && a2 && g_arr_create_calls == 1 && g_newarr_ref_calls == 1 &&
+                   reinterpret_cast<Dn2CppObject*>(a2)->type == &ref_arr_ti && il2cpp_array_length(a2) == 5,
+               "il2cpp_array_new caches reference element type and dispatches to dn2cpp_newarr_ref_t");
+
+        // Negative length falls back to dn2cpp_array_create_instance even when cached.
+        Il2CppArray* neg = il2cpp_array_new(&ref_cls, static_cast<uintptr_t>(-1));
+        expect(neg == nullptr && g_arr_create_calls == 2 && g_newarr_ref_calls == 1,
+               "il2cpp_array_new falls back to dn2cpp_array_create_instance on negative length");
+
+        Dn2CppTypeInfo i4_arr_ti{};
+        i4_arr_ti.flags = DN2CPP_TF_ARRAY;
+        i4_arr_ti.arrayRank = 1;
+        i4_arr_ti.elementType = &dn2cpp_int32_type;
+        Il2CppClass i4_cls{};
+        i4_cls.ti = &dn2cpp_int32_type;
+        g_arr_create_calls = 0;
+        g_next_arr_ti = &i4_arr_ti;
+        Il2CppArray* i1 = il2cpp_array_new(&i4_cls, 2);
+        Il2CppArray* i2 = il2cpp_array_new(&i4_cls, 7);
+        expect(i1 && i2 && g_arr_create_calls == 1 && g_newarr_i4_calls == 1 &&
+                   reinterpret_cast<Dn2CppObject*>(i2)->type == &i4_arr_ti && il2cpp_array_length(i2) == 7,
+               "il2cpp_array_new caches Int32 and dispatches to dn2cpp_newarr_i4_t");
+
+        Dn2CppTypeInfo struct_arr_ti{};
+        struct_arr_ti.flags = DN2CPP_TF_ARRAY;
+        struct_arr_ti.arrayRank = 1;
+        struct_arr_ti.elementType = &conf_ti;
+        g_arr_create_calls = 0;
+        g_next_arr_ti = &struct_arr_ti;
+        Il2CppArray* s1 = il2cpp_array_new(conf_cls, 1);
+        Il2CppArray* s2 = il2cpp_array_new(conf_cls, 4);
+        expect(s1 && s2 && g_arr_create_calls == 1 && g_newarr_n_calls == 1 &&
+                   g_last_newarr_elem_size == static_cast<int32_t>(sizeof(ConfusableStruct)) &&
+                   reinterpret_cast<Dn2CppObject*>(s2)->type == &struct_arr_ti,
+               "il2cpp_array_new caches non-primitive struct and dispatches to GC-scanned dn2cpp_newarr_n_t");
+
+        Dn2CppTypeInfo byte_enum_ti{};
+        byte_enum_ti.name = "Test.ByteEnum";
+        byte_enum_ti.flags = DN2CPP_TF_VALUETYPE | DN2CPP_TF_ENUM;
+        byte_enum_ti.enumUnderlying = &dn2cpp_byte_type;
+        Dn2CppTypeInfo pod_arr_ti{};
+        pod_arr_ti.flags = DN2CPP_TF_ARRAY;
+        pod_arr_ti.arrayRank = 1;
+        pod_arr_ti.elementType = &byte_enum_ti;
+        Il2CppClass pod_cls{};
+        pod_cls.ti = &byte_enum_ti;
+        g_arr_create_calls = 0;
+        g_next_arr_ti = &pod_arr_ti;
+        Il2CppArray* p1 = il2cpp_array_new(&pod_cls, 2);
+        Il2CppArray* p2 = il2cpp_array_new(&pod_cls, 9);
+        expect(p1 && p2 && g_arr_create_calls == 1 && g_newarr_n_atomic_calls == 1 &&
+                   g_last_newarr_elem_size == 1 && reinterpret_cast<Dn2CppObject*>(p2)->type == &pod_arr_ti,
+               "il2cpp_array_new caches byte-backed enum and dispatches to atomic dn2cpp_newarr_n_atomic_t");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

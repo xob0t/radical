@@ -8,10 +8,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -97,6 +100,110 @@ void set_object_destroy_hook(ObjectDestroyHook hook);
 
 class GameObject;
 
+// Compact interned nullable string for Object::name: 1 pointer (8 B x64 / 4 B ARMv7), zero
+// heap allocations when empty (attached Components share their GameObject's name), and ref-counted
+// deduplication across objects so repeated scene/prefab names share one allocation.
+class CompactName {
+public:
+    struct Entry {
+        uint32_t refs;
+        uint32_t len;
+        char data[1];
+    };
+
+    CompactName() = default;
+    ~CompactName() { intern_release(entry_); }
+    CompactName(const CompactName& o) : entry_(intern_retain(o.entry_)) {}
+    CompactName& operator=(const CompactName& o) {
+        if (this != &o) {
+            Entry* next = intern_retain(o.entry_);
+            intern_release(entry_);
+            entry_ = next;
+        }
+        return *this;
+    }
+    CompactName(CompactName&& o) noexcept : entry_(o.entry_) { o.entry_ = nullptr; }
+    CompactName& operator=(CompactName&& o) noexcept {
+        if (this != &o) {
+            intern_release(entry_);
+            entry_ = o.entry_;
+            o.entry_ = nullptr;
+        }
+        return *this;
+    }
+    explicit CompactName(std::string_view sv) : entry_(intern_acquire(sv.data(), sv.size())) {}
+    explicit CompactName(const std::string& s) : entry_(intern_acquire(s.data(), s.size())) {}
+    explicit CompactName(const char* s) : entry_(intern_acquire(s, s ? std::strlen(s) : 0)) {}
+
+    CompactName& operator=(std::string_view sv) {
+        assign(sv.data(), sv.size());
+        return *this;
+    }
+    CompactName& operator=(const std::string& s) {
+        assign(s.data(), s.size());
+        return *this;
+    }
+    CompactName& operator=(const char* s) {
+        assign(s, s ? std::strlen(s) : 0);
+        return *this;
+    }
+
+    bool empty() const { return entry_ == nullptr; }
+    size_t size() const { return entry_ ? size_t(entry_->len) : 0; }
+    const char* c_str() const { return entry_ ? entry_->data : ""; }
+    const char* data() const { return c_str(); }
+    std::string_view view() const { return entry_ ? std::string_view(entry_->data, entry_->len) : std::string_view{}; }
+    std::string str() const { return std::string(data(), size()); }
+    operator std::string() const { return str(); }
+
+    size_t find(std::string_view s, size_t pos = 0) const { return view().find(s, pos); }
+    size_t find(char c, size_t pos = 0) const { return view().find(c, pos); }
+    size_t rfind(std::string_view s, size_t pos = std::string_view::npos) const { return view().rfind(s, pos); }
+    size_t rfind(char c, size_t pos = std::string_view::npos) const { return view().rfind(c, pos); }
+    std::string substr(size_t pos = 0, size_t count = std::string_view::npos) const {
+        return std::string(view().substr(pos, count));
+    }
+    int compare(std::string_view s) const { return view().compare(s); }
+
+    void clear() {
+        intern_release(entry_);
+        entry_ = nullptr;
+    }
+    const void* pool_key() const { return entry_; }
+    size_t heap_bytes() const { return entry_ ? (offsetof(Entry, data) + size_t(entry_->len) + 1) : 0; }
+
+    bool operator==(const CompactName& o) const { return entry_ == o.entry_; }
+    bool operator!=(const CompactName& o) const { return entry_ != o.entry_; }
+    bool operator==(const std::string& o) const { return view() == o; }
+    bool operator!=(const std::string& o) const { return view() != o; }
+    bool operator==(std::string_view o) const { return view() == o; }
+    bool operator!=(std::string_view o) const { return view() != o; }
+    bool operator==(const char* o) const { return o ? view() == o : empty(); }
+    bool operator!=(const char* o) const { return !(*this == o); }
+    bool operator<(const CompactName& o) const { return view() < o.view(); }
+
+private:
+    static Entry* intern_acquire(const char* s, size_t n);
+    static Entry* intern_retain(Entry* e);
+    static void intern_release(Entry* e);
+    void assign(const char* s, size_t n) {
+        Entry* next = intern_acquire(s, n);
+        intern_release(entry_);
+        entry_ = next;
+    }
+    Entry* entry_ = nullptr;
+};
+static_assert(sizeof(CompactName) == sizeof(void*), "CompactName must be a single pointer");
+
+inline std::string operator+(const CompactName& a, const char* b) { return a.str() + b; }
+inline std::string operator+(const char* a, const CompactName& b) { return std::string(a) + b.str(); }
+inline std::string operator+(const CompactName& a, const std::string& b) { return a.str() + b; }
+inline std::string operator+(const std::string& a, const CompactName& b) { return a + b.str(); }
+inline bool operator==(const std::string& a, const CompactName& b) { return std::string_view(a) == b.view(); }
+inline bool operator!=(const std::string& a, const CompactName& b) { return std::string_view(a) != b.view(); }
+inline bool operator==(const char* a, const CompactName& b) { return b == a; }
+inline bool operator!=(const char* a, const CompactName& b) { return b != a; }
+
 class Object {
 public:
     // Publishes a direct Object immediately (used when instantiating Object itself). Derived classes
@@ -111,7 +218,7 @@ public:
     // Must stay the first data member: managed code reads it at a fixed offset.
     int32_t instance_id = 0;
     ClassID class_id;
-    std::string name;
+    CompactName name;
     // The managed class of the wrapper (UnityEngine.Camera, a script class, ...).
     // Atomic: written under managed.cpp's bind lock and read lock-free.
     std::atomic<Il2CppClass*> managed_class{nullptr};
@@ -145,8 +252,8 @@ public:
     bool is_destroyed() const { return destroyed; }
     bool is_component() const;
     // Unity's Object.name semantics: attached Components share their GameObject's name instead of duplicating it.
-    const std::string& effective_name() const;
-    void set_effective_name(std::string n);
+    const CompactName& effective_name() const;
+    void set_effective_name(std::string_view n);
     // Called once by retire_object() after begin_destroy() to unlink scene/component/engine references while
     // keeping the C++ object alive in the graveyard until flush_graveyard().
     virtual void on_retire() {}
@@ -163,6 +270,9 @@ private:
     bool deferred_register_ = false;
     std::atomic<bool> registered_{false};
 };
+// On x64 Object is currently exactly 64 bytes (0 bytes of headroom with class_index); adding a
+// field requires packing or moving cold data out of Object.
+static_assert(sizeof(Object) <= 64, "Object must stay compact");
 
 class Component : public Object {
 public:
@@ -498,7 +608,7 @@ public:
     void refresh_active_in_hierarchy(bool force_children = false);
 
     Transform* transform() const;
-    void add_component(Component* c);
+    void add_component(Component* c, bool refresh_active = true);
 
     bool has_activity_observer() const { return has_activity_observer_; }
     void apply_active_in_hierarchy(bool v);

@@ -1,6 +1,6 @@
 # Shaders on the PS Vita
 
-On PC, Radical runs a game's own DXBC. On the Vita no DXBC runs: every shader pass draws with a Cg program that the console's SceShaccCg compiles to GXP at run time, with a cache ([vita-engine.md](vita-engine.md), "Shaders: the route"). This page covers where those Cg programs come from.
+On PC, Radical runs a game's own DXBC. On the Vita no DXBC runs: every shader pass draws with a Cg program compiled to GXP by `SceShaccCg` — ahead of time on Vita3K during packaging into `app0:shader-cache.bin` inside the VPK, with runtime compilation kept as a lazy fallback for cache misses ([vita-engine.md](vita-engine.md), "Shaders: the route"). No compiled GXP blobs are committed to the repository. This page covers where those Cg programs come from.
 
 A program is found by the Unity shader's name and pass, plus keywords where needed. It comes from one of two places:
 - **Radical's built-in programs**, for Unity's built-in shaders (`runtime/render/builtin_cg.cpp`). Every game that uses those shaders gets these programs.
@@ -22,6 +22,9 @@ A shader pass that has no program in either place draws nothing on the Vita and 
 | `tools/recovered/build.py` | The armv7 package stage copies the manifest to `cg/cg-programs.txt`, with its files beside it, writes `cg_programs app0:cg/cg-programs.txt`, and records the fingerprint; the vpk stage refuses a package whose fingerprint isn't the pack's files' now |
 | `tools/recovered/vita.py`, `hosts/vita/game.cmake` | Send `cg/` to the build host and pack it into the VPK |
 | `tools/web-builder/export_base.py` | Checks the package's fingerprint and the VPK's `cg/` against the pack's files, carries `cg/` into the web base, and names it in that base's `radical-game.txt` |
+| `runtime/gfx/gxm/shader_cache.{h,cpp}` | Platform-independent RGXC cache format, FNV-1a keys, `validate_gxp`, clear shader sources, and RCGJ job bundle codec |
+| `tools/recovered/precompile_shaders.py` | Ahead-of-time shader pre-compilation: runs `radical.exe --export-cg-jobs`, compiles missing jobs via Vita3K (`vita_emu.sh --probes --cg-jobs`), and verifies RGXC blobs packed into `app0:shader-cache.bin` |
+| `tests/render/gxp_cache_test.cpp` | Unit tests for RGXC cache wrap/unwrap, identity checks, `validate_gxp`, and RCGJ job bundles |
 | `tests/render/cg_programs_test.cpp` | The manifest's rules, how a program is chosen, the built-ins' shape, and the pinned sources |
 
 ## How a program is chosen

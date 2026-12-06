@@ -8,11 +8,17 @@
 #include <vector>
 
 #include "assets/settings.h"
+#include "assets/scene.h"
 #include "core/object.h"
 #include "player/player.h"
 #include "render/sprite.h"
 #include "scripting/icalls.h"
+#include "scripting/il2cpp_api.h"
 #include "test_assert.h"
+
+namespace radical::bindings {
+std::vector<Object*> find_objects_of_type_for_test(Il2CppClass* k);
+}
 
 namespace {
 
@@ -116,6 +122,40 @@ int main() {
         delete c_t;
         delete p_t;
         delete c_go;
+
+        // Direct delete of a Transform whose child is an orphan Transform (no GameObject) with a grandchild.
+        auto* root_go = new_game_object();
+        auto* orphan_t = new Transform();
+        auto* grand_go = new_game_object();
+        orphan_t->set_parent(root_go->transform(), false);
+        grand_go->transform()->set_parent(orphan_t, false);
+        expect(!grand_go->active_in_hierarchy(), "cache: grandchild under orphan Transform is inactive");
+        delete root_go->transform();
+        expect(!grand_go->active_in_hierarchy(), "cache: deleting root Transform keeps grandchild under orphan inactive");
+        delete orphan_t;
+        expect(grand_go->active_in_hierarchy(), "cache: deleting orphan Transform reactivates detached grandchild");
+        delete root_go;
+        delete grand_go->transform();
+        delete grand_go;
+
+        // Deep hierarchy (2000 nodes) propagates active_in_hierarchy iteratively without stack overflow.
+        std::vector<GameObject*> chain;
+        chain.reserve(2000);
+        Transform* prev = nullptr;
+        for (int i = 0; i < 2000; i++) {
+            GameObject* node = new_game_object(prev);
+            chain.push_back(node);
+            prev = node->transform();
+        }
+        chain[0]->set_active_self(false);
+        expect(!chain.back()->active_in_hierarchy(), "cache: deep chain deactivates leaf iteratively");
+        chain[0]->set_active_self(true);
+        expect(chain.back()->active_in_hierarchy(), "cache: deep chain reactivates leaf iteratively");
+        for (int i = 1999; i >= 0; i--) {
+            retire_object(chain[size_t(i)]->transform());
+            retire_object(chain[size_t(i)]);
+        }
+        flush_graveyard();
     }
 
     // GetComponent(s)InChildren's active rule. The searched class is a stand-in: a component matches when its managed
@@ -206,6 +246,106 @@ int main() {
         retire_object(child);
         retire_object(off_parent);
         retire_object(parent);
+        flush_graveyard();
+    }
+
+    // Deferred scene-load wiring: inactive parent with active child (+ observed SpriteRenderer) gets accurate
+    // active_in_hierarchy and ActiveSpriteTable state from refresh_loaded_scene_active() before any Awake runs.
+    {
+        auto* parent = new GameObject();
+        auto* child = new GameObject();
+        auto* active_root = new GameObject();
+        auto* active_child = new GameObject();
+        parent->set_active_self(false);
+        child->set_active_self(true);
+        active_root->set_active_self(true);
+        active_child->set_active_self(true);
+        auto* pt = new Transform();
+        auto* ct = new Transform();
+        auto* art = new Transform();
+        auto* act = new Transform();
+        ct->parent = pt;
+        pt->children.push_back(ct);
+        act->parent = art;
+        art->children.push_back(act);
+        auto* child_sr = new render::SpriteRenderer();
+        auto* active_sr = new render::SpriteRenderer();
+        // Wire with refresh_active=false, matching load_game_object during load_scene().
+        parent->add_component(pt, false);
+        child->add_component(ct, false);
+        child->add_component(child_sr, false);
+        active_root->add_component(art, false);
+        active_child->add_component(act, false);
+        active_child->add_component(active_sr, false);
+
+        std::vector<GameObject*> loaded = {parent, child, active_root, active_child};
+        assets::refresh_loaded_scene_active(loaded);
+        expect(!parent->active_in_hierarchy() && !child->active_in_hierarchy(),
+               "scene-load pass: active child under inactive parent is inactive before Awake");
+        expect(child_sr->active_slot == -1,
+               "scene-load pass: inactive child's SpriteRenderer is evicted from active list");
+        expect(active_root->active_in_hierarchy() && active_child->active_in_hierarchy() && active_sr->active_slot >= 0,
+               "scene-load pass: active root/child and its SpriteRenderer stay active");
+
+        retire_object(child_sr);
+        retire_object(active_sr);
+        retire_object(ct);
+        retire_object(pt);
+        retire_object(act);
+        retire_object(art);
+        retire_object(child);
+        retire_object(parent);
+        retire_object(active_child);
+        retire_object(active_root);
+        flush_graveyard();
+    }
+
+    // FindObjectsByType adaptive cache: churning MonoBehaviours across calls produces identical results on the
+    // linear-fallback path (generation changed) and cached by_class path (stable generation), including subclasses.
+    {
+        static int tag_a = 0, tag_sub_a = 0, tag_b = 0;
+        auto* class_a = reinterpret_cast<Il2CppClass*>(&tag_a);
+        auto* class_sub_a = reinterpret_cast<Il2CppClass*>(&tag_sub_a);
+        auto* class_b = reinterpret_cast<Il2CppClass*>(&tag_b);
+        auto prev_is_sub = il2cpp::il2cpp_class_is_subclass_of;
+        il2cpp::il2cpp_class_is_subclass_of = +[](Il2CppClass* k, Il2CppClass* base, bool) -> bool {
+            return k == base ||
+                   (k == reinterpret_cast<Il2CppClass*>(&tag_sub_a) &&
+                    base == reinterpret_cast<Il2CppClass*>(&tag_a));
+        };
+        auto make_mb = [](Il2CppClass* k) {
+            auto* mb = new MonoBehaviour();
+            mb->managed_class.store(k, std::memory_order_release);
+            return mb;
+        };
+        MonoBehaviour* a1 = make_mb(class_a);
+        MonoBehaviour* b1 = make_mb(class_b);
+        MonoBehaviour* a2 = make_mb(class_sub_a);
+
+        // Call 1 after churn -> linear fallback; Call 2 same gen -> builds by_class; Call 3 same gen -> cache hit.
+        std::vector<Object*> lin1 = bindings::find_objects_of_type_for_test(class_a);
+        std::vector<Object*> build1 = bindings::find_objects_of_type_for_test(class_a);
+        std::vector<Object*> hit1 = bindings::find_objects_of_type_for_test(class_a);
+        expect(lin1.size() == 2 && ((lin1[0] == a1 && lin1[1] == a2) || (lin1[0] == a2 && lin1[1] == a1)),
+               "FindObjectsByType linear fallback finds base and subclass");
+        expect(build1 == lin1 && hit1 == lin1, "FindObjectsByType cached build and hit match linear fallback");
+
+        // Churn: retire a1 and add a3; verify linear fallback matches rebuilt cache.
+        retire_object(a1);
+        MonoBehaviour* a3 = make_mb(class_a);
+        std::vector<Object*> lin2 = bindings::find_objects_of_type_for_test(class_a);
+        std::vector<Object*> build2 = bindings::find_objects_of_type_for_test(class_a);
+        std::vector<Object*> hit2 = bindings::find_objects_of_type_for_test(class_a);
+        expect(lin2.size() == 2 && ((lin2[0] == a2 && lin2[1] == a3) || (lin2[0] == a3 && lin2[1] == a2)),
+               "FindObjectsByType linear fallback reflects churn");
+        expect(build2 == lin2 && hit2 == lin2, "FindObjectsByType post-churn cached path matches linear fallback");
+        std::vector<Object*> b_res = bindings::find_objects_of_type_for_test(class_b);
+        expect(b_res.size() == 1 && b_res[0] == b1, "FindObjectsByType finds B without cross-class leakage");
+
+        il2cpp::il2cpp_class_is_subclass_of = prev_is_sub;
+        retire_object(a2);
+        retire_object(a3);
+        retire_object(b1);
         flush_graveyard();
     }
 

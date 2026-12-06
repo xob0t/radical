@@ -39,6 +39,7 @@
 #include "player/timing.h"
 #include "render/line.h"
 #include "render/renderer.h"
+#include "render/shader.h"
 #include "render/ui.h"
 #include "scripting/gc.h"
 #include "scripting/icalls.h"
@@ -53,6 +54,7 @@ namespace {
 // Script messages, looked up once per class. Walks the class and its parents up to (not
 // including) UnityEngine.MonoBehaviour, most derived first, so overrides win.
 struct Messages {
+    const MethodInfo* default_ctor = nullptr;
     const MethodInfo* awake = nullptr;
     const MethodInfo* on_enable = nullptr;
     const MethodInfo* on_disable = nullptr;
@@ -67,6 +69,12 @@ struct Messages {
     const MethodInfo* on_render_image = nullptr;
     const MethodInfo* on_application_focus = nullptr;
     const MethodInfo* on_application_pause = nullptr;
+    std::string full_name;
+    report::MessageSlot* ctor_slot = nullptr;
+    report::MessageSlot* awake_slot = nullptr;
+    report::MessageSlot* on_enable_slot = nullptr;
+    report::MessageSlot* on_disable_slot = nullptr;
+    report::MessageSlot* start_slot = nullptr;
     report::MessageSlot* fixed_update_slot = nullptr;
     report::MessageSlot* update_slot = nullptr;
     report::MessageSlot* late_update_slot = nullptr;
@@ -91,6 +99,8 @@ const Messages& messages_of(Il2CppClass* klass) {
     auto it = g_messages.find(klass);
     if (it != g_messages.end()) return it->second;
     Messages m;
+    m.full_name = managed::class_full_name(klass);
+    m.default_ctor = il2cpp::il2cpp_class_get_method_from_name(klass, ".ctor", 0);
     m.awake = find_message(klass, "Awake", 0);
     m.on_enable = find_message(klass, "OnEnable", 0);
     m.on_disable = find_message(klass, "OnDisable", 0);
@@ -105,11 +115,15 @@ const Messages& messages_of(Il2CppClass* klass) {
     m.on_render_image = find_message(klass, "OnRenderImage", 2);
     m.on_application_focus = find_message(klass, "OnApplicationFocus", 1);
     m.on_application_pause = find_message(klass, "OnApplicationPause", 1);
-    const std::string full = managed::class_full_name(klass);
-    if (m.fixed_update) m.fixed_update_slot = report::message_slot(full + ".FixedUpdate");
-    if (m.update) m.update_slot = report::message_slot(full + ".Update");
-    if (m.late_update) m.late_update_slot = report::message_slot(full + ".LateUpdate");
-    if (m.on_render_object) m.on_render_object_slot = report::message_slot(full + ".OnRenderObject");
+    if (m.default_ctor) m.ctor_slot = report::message_slot(m.full_name + "..ctor");
+    if (m.awake) m.awake_slot = report::message_slot(m.full_name + ".Awake");
+    if (m.on_enable) m.on_enable_slot = report::message_slot(m.full_name + ".OnEnable");
+    if (m.on_disable) m.on_disable_slot = report::message_slot(m.full_name + ".OnDisable");
+    if (m.start) m.start_slot = report::message_slot(m.full_name + ".Start");
+    if (m.fixed_update) m.fixed_update_slot = report::message_slot(m.full_name + ".FixedUpdate");
+    if (m.update) m.update_slot = report::message_slot(m.full_name + ".Update");
+    if (m.late_update) m.late_update_slot = report::message_slot(m.full_name + ".LateUpdate");
+    if (m.on_render_object) m.on_render_object_slot = report::message_slot(m.full_name + ".OnRenderObject");
     std::string found;
     const std::pair<const char*, const MethodInfo*> all[] = {
         {"Awake", m.awake}, {"OnEnable", m.on_enable}, {"OnDisable", m.on_disable}, {"OnDestroy", m.on_destroy},
@@ -119,8 +133,8 @@ const Messages& messages_of(Il2CppClass* klass) {
         {"OnApplicationPause", m.on_application_pause}};
     for (auto& p : all)
         if (p.second) found += std::string(found.empty() ? "" : " ") + p.first;
-    RLOG("player", "messages of %s: %s", full.c_str(), found.empty() ? "(none)" : found.c_str());
-    return g_messages.emplace(klass, m).first->second;
+    RLOG("player", "messages of %s: %s", m.full_name.c_str(), found.empty() ? "(none)" : found.c_str());
+    return g_messages.emplace(klass, std::move(m)).first->second;
 }
 
 MonoBehaviour* live_mono_behaviour(int32_t id) {
@@ -390,22 +404,42 @@ void enqueue_pending_start(MonoBehaviour* mb) {
     g_pending_starts.push_back(mb->instance_id);
 }
 
+// Sends one message using a pre-resolved MessageSlot* when the caller already manages phase.
+bool send_slot(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot, void** args = nullptr) {
+    if (!method || !mb || mb->destroyed) return true;
+    Il2CppObject* self = managed::wrapper_of(mb);
+    if (!self) return true;
+    report::note_message_begin(slot);
+    bool ok = managed::invoke(method, self, args, report::message_slot_name(slot));
+    report::note_message(slot, ok);
+    return ok;
+}
+
 void awake_and_enable(MonoBehaviour* mb) {
     if (!mb || mb->destroying || mb->persistent_asset || !mb->game_object || mb->game_object->persistent_asset ||
         mb->game_object->destroying)
         return;
     if (!active_in_hierarchy(mb->game_object)) return;
-    const int32_t mb_id = mb->instance_id;
     const Messages& m = messages_of(mb->managed_class);
+    const bool run_awake = !mb->did_awake && m.awake != nullptr;
+    if (!mb->did_awake && !m.awake) mb->did_awake = true;
+    const bool can_enable = mb->enabled && !mb->enabled_active;
+    if (!run_awake && (!can_enable || !m.on_enable)) {
+        if (can_enable) {
+            mb->enabled_active = true;
+            if (mb->did_start) note_tick_active(mb);
+            enqueue_pending_start(mb);
+        }
+        return;
+    }
+    const int32_t mb_id = mb->instance_id;
     // Restores the phase afterwards: AddComponent/SetActive/Instantiate from inside another message lands here.
-    struct PhaseGuard {
-        std::string saved = icalls::current_phase();
-        ~PhaseGuard() { icalls::set_phase(saved); }
-    } guard;
-    if (!mb->did_awake) {
+    icalls::PhaseScope guard;
+    if (run_awake) {
         mb->did_awake = true;
-        icalls::set_phase(managed::class_full_name(mb->managed_class) + ".Awake");
-        send(mb, m.awake, "Awake");
+        const char* phase_name = report::message_slot_name(m.awake_slot);
+        icalls::set_phase(phase_name, std::strlen(phase_name));
+        send_slot(mb, m.awake, m.awake_slot);
         // Awake might have destroyed this object or disabled it.
         mb = live_mono_behaviour(mb_id);
         if (!mb || mb->destroying) return;
@@ -414,10 +448,13 @@ void awake_and_enable(MonoBehaviour* mb) {
         active_in_hierarchy(mb->game_object)) {
         mb->enabled_active = true;
         if (mb->did_start) note_tick_active(mb);
-        icalls::set_phase(managed::class_full_name(mb->managed_class) + ".OnEnable");
-        send(mb, m.on_enable, "OnEnable");
-        mb = live_mono_behaviour(mb_id);
-        if (!mb || mb->destroying) return;
+        if (m.on_enable) {
+            const char* phase_name = report::message_slot_name(m.on_enable_slot);
+            icalls::set_phase(phase_name, std::strlen(phase_name));
+            send_slot(mb, m.on_enable, m.on_enable_slot);
+            mb = live_mono_behaviour(mb_id);
+            if (!mb || mb->destroying) return;
+        }
         if (mb->enabled_active) enqueue_pending_start(mb);
     }
 }
@@ -429,12 +466,9 @@ void send_disable(MonoBehaviour* mb) {
     note_tick_inactive(mb);
     const Messages& m = messages_of(mb->managed_class);
     if (!m.on_disable) return;
-    struct PhaseGuard {
-        std::string saved = icalls::current_phase();
-        ~PhaseGuard() { icalls::set_phase(saved); }
-    } guard;
-    icalls::set_phase(managed::class_full_name(mb->managed_class) + ".OnDisable");
-    send(mb, m.on_disable, "OnDisable");
+    const char* phase_name = report::message_slot_name(m.on_disable_slot);
+    icalls::PhaseScope guard(phase_name, std::strlen(phase_name));
+    send_slot(mb, m.on_disable, m.on_disable_slot);
 }
 
 }  // namespace
@@ -1719,11 +1753,15 @@ void run_pending_starts(const std::string& where) {
             mb->start_pending = false;
             mb->did_start = true;
             note_tick_active(mb);
-            const MethodInfo* start = messages_of(mb->managed_class).start;
+            const Messages& m = messages_of(mb->managed_class);
             // No Start: no game code runs, so nothing before this script can have changed; go on from here.
-            if (!start) continue;
-            icalls::set_phase(where + " " + managed::class_full_name(mb->managed_class) + ".Start");
-            send(mb, start, "Start");
+            if (!m.start) continue;
+            char phase_buf[256];
+            const int n = std::snprintf(phase_buf, sizeof phase_buf, "%s %s", where.c_str(),
+                                        report::message_slot_name(m.start_slot));
+            const size_t len = n > 0 ? std::min<size_t>(size_t(n), sizeof(phase_buf) - 1) : 0;
+            icalls::PhaseScope start_phase(phase_buf, len);
+            send_slot(mb, m.start, m.start_slot);
             // Re-collect and re-sort only if Start() enqueued new pending scripts.
             if (g_pending_starts.size() != seen_pending) {
                 again = true;
@@ -2266,8 +2304,26 @@ std::map<std::string, ComponentFactoryEntry>& component_makers() {
     return makers;
 }
 
+std::unordered_map<Il2CppClass*, const ComponentFactoryEntry*>& component_maker_cache() {
+    static std::unordered_map<Il2CppClass*, const ComponentFactoryEntry*> cache;
+    return cache;
+}
+
+const ComponentFactoryEntry* component_maker_for(Il2CppClass* klass) {
+    if (!klass) return nullptr;
+    auto& cache = component_maker_cache();
+    auto it = cache.find(klass);
+    if (it != cache.end()) return it->second;
+    const auto& makers = component_makers();
+    auto mit = makers.find(managed::class_full_name(klass));
+    const ComponentFactoryEntry* entry = mit != makers.end() ? &mit->second : nullptr;
+    cache.emplace(klass, entry);
+    return entry;
+}
+
 void register_component_maker(const char* class_full_name, ComponentMaker make, ComponentCloner clone) {
     component_makers()[class_full_name] = {make, clone};
+    component_maker_cache().clear();
 }
 
 namespace {
@@ -2443,9 +2499,8 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             go->refresh_active_in_hierarchy(true);
         }
         return rt;
-    } else if (auto it = component_makers().find(managed::class_full_name(klass));
-               it != component_makers().end() && it->second.make) {
-        c = it->second.make();
+    } else if (const ComponentFactoryEntry* entry = component_maker_for(klass); entry && entry->make) {
+        c = entry->make();
     } else {
         auto* p = new Placeholder();
         p->component = true;
@@ -2728,12 +2783,26 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         return nullptr;
     }
 
+    // Capture the source root's world pose before script constructors run in Pass 1: if the original is a scene child,
+    // Instantiate(orig) (no parent) and Instantiate(orig, parent, worldPositionStays=true) keep its world pose.
+    bool src_has_parent = false;
+    Vector3 src_world_pos{};
+    Quaternion src_world_rot{0.0f, 0.0f, 0.0f, 1.0f};
+    Vector3 src_world_scale{1.0f, 1.0f, 1.0f};
+    if (Transform* src_root_t = root_go->transform(); src_root_t && src_root_t->parent) {
+        src_has_parent = true;
+        src_world_pos = src_root_t->position();
+        src_world_rot = src_root_t->rotation();
+        src_world_scale = src_root_t->lossy_scale();
+    }
+
     // Pass 1: collect original hierarchy and create cloned GameObjects + Components.
     std::vector<GameObject*> orig_gos;
     collect_hierarchy(root_go, orig_gos);
     std::unordered_map<Object*, Object*> clone_map;
     clone_map.reserve(orig_gos.size() * 4);
     std::vector<std::pair<MonoBehaviour*, MonoBehaviour*>> mb_pairs;
+    mb_pairs.reserve(orig_gos.size());
 
     int32_t target_scene = (parent && parent->game_object) ? parent->game_object->scene_handle : g_active_scene_handle;
     for (size_t gi = 0; gi < orig_gos.size(); gi++) {
@@ -2750,6 +2819,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
 
         // A copy: script constructors below may add or destroy components of the source.
         const std::vector<Component*> src_components = src_go->components;
+        if (!src_components.empty()) dst_go->components.reserve(src_components.size());
         for (Component* src_c : src_components) {
             if (!src_c || src_c->destroyed) continue;
             Component* dst_c = nullptr;
@@ -2849,14 +2919,13 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     if (klass) {
                         Il2CppObject* obj = il2cpp::il2cpp_object_new(klass);
                         managed::bind_wrapper(dmb, obj);
-                        if (const MethodInfo* ctor = il2cpp::il2cpp_class_get_method_from_name(klass, ".ctor", 0)) {
-                            std::string what = managed::class_full_name(klass) + "..ctor";
-                            std::string phase_before = icalls::current_phase();
-                            icalls::set_phase(what);
-                            report::note_message_begin(what);
-                            bool ok = managed::invoke(ctor, obj, nullptr, what.c_str());
-                            report::note_message(what, ok);
-                            icalls::set_phase(phase_before);
+                        const Messages& m = messages_of(klass);
+                        if (m.default_ctor) {
+                            const char* what = report::message_slot_name(m.ctor_slot);
+                            icalls::PhaseScope phase_guard(what, std::strlen(what));
+                            report::note_message_begin(m.ctor_slot);
+                            bool ok = managed::invoke(m.default_ctor, obj, nullptr, what);
+                            report::note_message(m.ctor_slot, ok);
                         }
                     }
                     mb_pairs.push_back({smb, dmb});
@@ -2871,12 +2940,9 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     break;
                 }
                 default: {
-                    if (klass) {
-                        if (auto it = component_makers().find(managed::class_full_name(klass));
-                            it != component_makers().end()) {
-                            if (it->second.clone) dst_c = it->second.clone(src_c);
-                            else if (it->second.make) dst_c = it->second.make();
-                        }
+                    if (const ComponentFactoryEntry* entry = component_maker_for(klass)) {
+                        if (entry->clone) dst_c = entry->clone(src_c);
+                        else if (entry->make) dst_c = entry->make();
                     }
                     if (!dst_c) {
                         auto* dp = new Placeholder();
@@ -2899,6 +2965,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto it_dt = clone_map.find(src_t);
         if (it_dt == clone_map.end()) continue;
         auto* dst_t = static_cast<Transform*>(it_dt->second);
+        if (!src_t->children.empty()) dst_t->children.reserve(src_t->children.size());
         for (Transform* src_ch : src_t->children) {
             auto it_ch = clone_map.find(src_ch);
             if (it_ch == clone_map.end()) continue;
@@ -2918,11 +2985,20 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 new_root_t->set_position(*pos);
                 new_root_t->set_rotation(*rot);
             } else {
+                if (world_position_stays && src_has_parent) {
+                    new_root_t->set_local_position(src_world_pos);
+                    new_root_t->local_rotation = src_world_rot;
+                    new_root_t->local_scale = src_world_scale;
+                }
                 new_root_t->set_parent(parent, world_position_stays);
             }
         } else if (pos && rot) {
-            new_root_t->local_position = *pos;
+            new_root_t->set_local_position(*pos);
             new_root_t->local_rotation = *rot;
+        } else if (src_has_parent) {
+            new_root_t->set_local_position(src_world_pos);
+            new_root_t->local_rotation = src_world_rot;
+            new_root_t->local_scale = src_world_scale;
         }
     }
     if (!new_root_go->destroyed) new_root_go->refresh_active_in_hierarchy(true);
@@ -3393,7 +3469,7 @@ void for_each_native_ref(Object* o, F&& f) {
             auto* m = static_cast<render::Material*>(o);
             f(m->shader);
             for (const auto& [id, v] : m->props.all())
-                if (v.type == render::PropValue::Type::Texture) f(v.texture);
+                if (render::Texture* t = v.texture()) f(t);
             break;
         }
         default:
@@ -3421,7 +3497,7 @@ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Obj
     }
     for (Object* o : live) for_each_native_ref(o, reach);
     for (const auto& [id, v] : render::global_properties().all())
-        if (v.type == render::PropValue::Type::Texture) reach(v.texture);
+        if (render::Texture* t = v.texture()) reach(t);
     {
         // MaterialPropertyBlocks aren't Objects; collected first, as the block registry is locked during the walk.
         std::vector<Object*> block_textures;
@@ -3573,6 +3649,8 @@ int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t b
 
 namespace {
 
+bool g_post_start_shader_warmup = false;
+
 // A scene load once its build index is known: the Single unload, the scene's objects (`fill`: assets::load_scene, or
 // an empty scene for tests), Awake/OnEnable (then `after_awake`, tests only), activeSceneChanged, sceneLoaded.
 int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t load_mode,
@@ -3619,6 +3697,8 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     defer_active.release();
     notify_active_scene_changed();
     fire_scene_loaded_event(rec.handle, load_mode);
+    render::warmup_scene_shaders();
+    g_post_start_shader_warmup = true;
     return rec.handle;
 }
 
@@ -4082,6 +4162,8 @@ int run(const Options& options) {
     }
     if (initial_scene_handle > 0) fire_scene_loaded_event(initial_scene_handle, 0);
     runtime_init::run(runtime_init::AfterSceneLoad);
+    render::warmup_scene_shaders();
+    g_post_start_shader_warmup = true;
     probe_progress("after scene Awake/OnEnable");
 
     double next_fixed_time = 0;  // the first fixed step runs at time 0, before the first Update
@@ -4111,6 +4193,10 @@ int run(const Options& options) {
             static profile::Counter* const starts = profile::counter("player: Start");
             profile::Scope timed(starts);
             run_pending_starts(where);
+        }
+        if (g_post_start_shader_warmup) {
+            g_post_start_shader_warmup = false;
+            render::warmup_scene_shaders();
         }
         if (frame == 0) probe_progress("after Start");
         deliver_focus(where);

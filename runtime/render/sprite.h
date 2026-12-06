@@ -263,7 +263,7 @@ void copy_renderer_fields(const Renderer* src, Renderer* dst);
 
 // Renders all active SpriteRenderers, MeshRenderers, and ScreenSpaceCamera/WorldSpace Canvases
 // visible to `cam` in Unity sorting order (sorting layer -> sorting order -> render queue -> depth).
-void render_camera_scene_components(Camera* cam);
+void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp = -1);
 
 // The mesh of a sprite drawn in Tiled mode at `target_size` (local units, around the pivot): the borders keep their
 // size, the edges and middle repeat (Continuous) or stretch whole tiles (Adaptive, past `threshold`).

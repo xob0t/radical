@@ -226,6 +226,67 @@ class VitaPackage(Chain):
         with self.assertRaisesRegex(vita.Failed, "not the file the package stage wrote"):
             vita.package_files(pkg)
 
+    def test_precompiled_shader_cache_is_packaged(self):
+        """Pre-compiled RGXC *.gxp blobs passed via --vita-shader-cache are validated, copied to shader-cache/,
+        listed in provenance, sent by vita.package_files, and named in radical-game.txt."""
+        import struct
+        import precompile_shaders as precomp
+        cache_dir = self.p.pack.dir.parent / "precomp-gxp"
+        cache_dir.mkdir()
+        key = 0xAABBCCDDEEFF0011
+        gxp = bytearray(156)
+        gxp[:4] = b"GXP\x00"
+        struct.pack_into("<I", gxp, 8, len(gxp))
+        gxp = bytes(gxp)
+        entry = (precomp.RGXC_MAGIC
+                 + struct.pack("<IQI", precomp.RGXC_SCHEMA, key, 4) + b"test"
+                 + struct.pack("<IQ", len(gxp), precomp._fnv1a(gxp)) + gxp)
+        (cache_dir / f"{key:016x}.gxp").write_bytes(entry)
+        self.a.vita_shader_cache = str(cache_dir)
+        self.chain()
+        build.stage_package(self.p, self.a)
+        pkg = self.p.package
+        pack_bytes = (pkg / "shader-cache.bin").read_bytes()
+        self.assertEqual(pack_bytes[:4], precomp.RGXP_MAGIC)
+        self.assertIn(entry, pack_bytes)
+        cfg = (pkg / "radical-game.txt").read_text(encoding="utf-8")
+        self.assertIn("shader_cache app0:shader-cache.bin\n", cfg)
+        info = json.loads((pkg / "build-info.json").read_text(encoding="utf-8"))
+        self.assertEqual(info["vita"]["shader_cache_count"], 1)
+        self.assertEqual(info["vita"]["shader_cache_sources"], precomp.shader_sources_digest())
+        files, _ = vita.package_files(pkg)
+        self.assertIn("shader-cache.bin", [n for _, n in files])
+
+        # Stale shader_cache_sources in provenance / build-info is refused by vita.package_files and build.check_stage.
+        prov_path = pkg / vita.PROVENANCE
+        prov = json.loads(prov_path.read_text(encoding="utf-8"))
+        saved_prov = prov_path.read_text(encoding="utf-8")
+        prov["shader_cache_sources"] = "0" * 64
+        prov_path.write_text(json.dumps(prov, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(vita.Failed, "does not match Radical's current shader sources"):
+            vita.package_files(pkg)
+        with self.assertRaises(SystemExit) as ce:
+            build.check_chain(self.p, self.a, "vpk")
+        self.assertIn("other Radical shader sources", str(ce.exception))
+        prov_path.write_text(saved_prov, encoding="utf-8")
+
+        # Passing a --vita-shader-cache folder whose manifest.json names stale shader_sources fails fast.
+        (cache_dir / "manifest.json").write_text(json.dumps({"shader_sources": "0" * 64}), encoding="utf-8")
+        with self.assertRaises(SystemExit) as cm:
+            build.stage_package(self.p, self.a)
+        self.assertIn("different Radical shader sources", str(cm.exception))
+        (cache_dir / "manifest.json").unlink()
+
+        # Re-running package without --vita-shader-cache after a cached package warns loudly.
+        build.stage_package(self.p, self.a)
+        self.a.vita_shader_cache = None
+        import io as _io
+        from contextlib import redirect_stdout
+        buf = _io.StringIO()
+        with redirect_stdout(buf):
+            build.stage_package(self.p, self.a)
+        self.assertIn("WARNING: previous package included 1 pre-compiled GXP shaders", buf.getvalue())
+
     def test_cg_edit_refuses_the_package(self):
         """A .cg file edited (or added to the manifest) after the package stage: the vpk stage's chain check refuses the
         package, though the pack's digest (and the recovered IL) didn't change; the package stage again fixes it."""

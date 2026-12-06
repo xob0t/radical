@@ -338,7 +338,7 @@ bool builtin_value(int32_t id, const DrawEnv& e, float out[16]) {
 
 Texture* texture_of(int32_t id, const Props& p) {
     const PropValue* v = lookup(id, p);
-    Texture* t = v && v->type == PropValue::Type::Texture ? v->texture : nullptr;
+    Texture* t = v ? v->texture() : nullptr;
     return (t && !t->is_destroyed()) ? t : nullptr;
 }
 
@@ -352,23 +352,22 @@ void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* b
     if (builtin_value(cp.prop, e, v)) {
         have = true;
     } else if ((pv = lookup(cp.prop, p))) {
-        if (pv->type == PropValue::Type::Array) {
+        if (pv->type() == PropValue::Type::Array) {
             const size_t per = cp.matrix ? 16 : 4;
-            pack_param(cp, pv->array.data(), std::min(pv->array.size() / per, size_t(std::max(1, cp.array_size))), dst, room);
+            pack_param(cp, pv->array_data(), std::min(pv->array_size() / per, size_t(std::max(1, cp.array_size))), dst, room);
             return;
         }
-        if (pv->type == PropValue::Type::Texture) return;
-        std::memcpy(v, pv->v, 64);
+        if (pv->type() == PropValue::Type::Texture) return;
+        pv->copy_matrix(v);
         have = true;
     } else {
         const Derived& d = derived(cp.prop);
         if (d.kind != Derived::None) {
             const PropValue* base = lookup(d.base, p);
-            Texture* t = (base && base->type == PropValue::Type::Texture && base->texture && !base->texture->is_destroyed())
-                             ? base->texture
-                             : nullptr;
+            Texture* bt = base ? base->texture() : nullptr;
+            Texture* t = (bt && !bt->is_destroyed()) ? bt : nullptr;
             if (d.kind == Derived::ST) {
-                if (base) std::memcpy(v, base->st, 16);
+                if (base) base->copy_st(v);
                 else v[0] = v[1] = 1;
             } else if (d.kind == Derived::TexelSize) {
                 // The device texture's size: smaller than the logical one for a texture over the device's limit.
@@ -391,7 +390,7 @@ void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* b
 
 float state_float(const StateValue& sv, const Props& p) {
     if (sv.prop >= 0)
-        if (const PropValue* v = lookup(sv.prop, p)) return v->v[0];
+        if (const PropValue* v = lookup(sv.prop, p)) return v->as_float();
     return sv.value;
 }
 
@@ -1055,16 +1054,26 @@ void bind_device_target(RenderTexture* rt) {
     dev->target_size(g_target_w, g_target_h);
 }
 
+// Snaps a pixel rect to whole-pixel edges (camera_pixel_rect already snaps camera rects from normalized edges).
+Rect snap_pixel_rect(const Rect& r) {
+    const int x0 = int(std::lround(r.x));
+    const int y0 = int(std::lround(r.y));
+    const int x1 = int(std::lround(r.x + r.width));
+    const int y1 = int(std::lround(r.y + r.height));
+    return {float(x0), float(y0), float(std::max(0, x1 - x0)), float(std::max(0, y1 - y0))};
+}
+
 // Sets the device viewport from a rect in Unity's pixel coordinates (origin bottom-left).
 void set_pixel_viewport(const Rect& r) {
     gfx::Device* dev = device();
     if (!dev) return;
-    g_pixel_viewport = r;
+    const Rect snapped = snap_pixel_rect(r);
+    g_pixel_viewport = snapped;
     gfx::Viewport v;
-    v.x = int(std::lround(r.x));
-    v.width = int(std::lround(r.width));
-    v.height = int(std::lround(r.height));
-    int y = int(std::lround(r.y));
+    v.x = int(snapped.x);
+    v.width = int(snapped.width);
+    v.height = int(snapped.height);
+    int y = int(snapped.y);
     v.y = g_target_is_texture ? y : g_target_h - y - v.height;
     dev->set_viewport(v);
 }
@@ -1435,7 +1444,7 @@ bool hdr_screen_through_temporary(const Camera* cam) {
     int w, h;
     dev->backbuffer_size(w, h);
     Rect pr = camera_pixel_rect(cam);
-    return pr.x == 0 && pr.y == 0 && int(pr.width) == w && int(pr.height) == h;
+    return int(pr.x) == 0 && int(pr.y) == 0 && int(pr.width) == w && int(pr.height) == h;
 }
 
 void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v,
@@ -1471,10 +1480,11 @@ bool copy_screen_into(RenderTexture* dst, const Rect* src_rect = nullptr) {
     if (ok) {
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
         if (src_rect) {
-            u0 = src_rect->x / float(w);
-            v0 = src_rect->y / float(h);
-            u1 = (src_rect->x + src_rect->width) / float(w);
-            v1 = (src_rect->y + src_rect->height) / float(h);
+            const Rect sr = snap_pixel_rect(*src_rect);
+            u0 = sr.x / float(w);
+            v0 = sr.y / float(h);
+            u1 = (sr.x + sr.width) / float(w);
+            v1 = (sr.y + sr.height) / float(h);
         }
         blit_or_clear(raw, dst, true, u0, v0, u1, v1);
     }
@@ -1548,9 +1558,15 @@ Rect camera_pixel_rect(const Camera* c) {
     const bool to_texture = c && !c->is_destroyed() && c->target_texture && !c->target_texture->is_destroyed() &&
                             dynamic_cast<RenderTexture*>(c->target_texture);
     Rect r = c && !to_texture ? c->rect : Rect{0, 0, 1, 1};
-    float x0 = std::clamp(r.x, 0.0f, 1.0f), y0 = std::clamp(r.y, 0.0f, 1.0f);
-    float x1 = std::clamp(r.x + r.width, 0.0f, 1.0f), y1 = std::clamp(r.y + r.height, 0.0f, 1.0f);
-    return {x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h};
+    const float x0 = std::clamp(r.x, 0.0f, 1.0f), y0 = std::clamp(r.y, 0.0f, 1.0f);
+    const float x1 = std::clamp(r.x + r.width, 0.0f, 1.0f), y1 = std::clamp(r.y + r.height, 0.0f, 1.0f);
+    // Snap clamped normalized edges once so adjacent cameras sharing a normalized edge share the exact boundary pixel,
+    // and Camera.pixelRect/pixelWidth/aspect, viewports, temporary target sizes, and sub-rect UVs all agree.
+    const int px0 = int(std::lround(x0 * w));
+    const int py0 = int(std::lround(y0 * h));
+    const int px1 = int(std::lround(x1 * w));
+    const int py1 = int(std::lround(y1 * h));
+    return {float(px0), float(py0), float(std::max(0, px1 - px0)), float(std::max(0, py1 - py0))};
 }
 
 // A camera's view ignores its transform's scale, its own and its parents' (Unity's worldToCameraMatrix is the transform's
@@ -1925,7 +1941,7 @@ void render_camera_scene(Camera* cam) {
     if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
     else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
     draw_items(cam, items);
-    render_camera_scene_components(cam);
+    render_camera_scene_components(cam, -1);
     items.clear();
     end_of_camera(cam);
     g_current = saved_cam;
@@ -1941,6 +1957,8 @@ Rect pixel_viewport() { return g_pixel_viewport; }
 void set_render_probe_hooks(const RenderProbeHooks& hooks) { g_render_probe_hooks = hooks; }
 
 void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
+    static int64_t g_render_frame_stamp = 0;
+    const int64_t particle_bounds_stamp = ++g_render_frame_stamp;
     gfx::Device* dev = device();
     if (dev && !dev->pump_events()) player::state.quit_requested = true;
     make_rings(dev);
@@ -2001,12 +2019,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         }
         screen_accum = nullptr;
     };
-    auto covers_whole_screen = [&](Camera* c) {
+    auto covers_whole_screen = [&](const Rect& pr) {
         if (!dev) return true;
         int bw, bh;
         dev->backbuffer_size(bw, bh);
-        Rect pr = camera_pixel_rect(c);
-        return pr.x <= 0 && pr.y <= 0 && int(std::lround(pr.width)) >= bw && int(std::lround(pr.height)) >= bh;
+        return int(pr.x) <= 0 && int(pr.y) <= 0 && int(pr.width) >= bw && int(pr.height) >= bh;
     };
     auto init_temp_from_screen = [&](RenderTexture* dst, const Rect* src_rect = nullptr) {
         if (!dst) return;
@@ -2014,6 +2031,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         // screen draw this frame, the back buffer holds a previous frame (undefined under FLIP_DISCARD, and a
         // post-process feedback loop for non-clearing first cameras). Clear to zero so recycled temporaries
         // never expose stale pixels.
+        gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
         if (drew_to_backbuffer && copy_screen_into(dst, src_rect)) return;
         if (dev) {
             bind_device_target(dst);
@@ -2039,9 +2057,9 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         bool own_src = false;
         const bool clears_color = (cam->clear_flags == 1 || cam->clear_flags == 2);
         const Rect cam_pr = camera_pixel_rect(cam);
-        const bool full_screen = !target && covers_whole_screen(cam);
-        const int cam_w = std::max(1, int(std::lround(cam_pr.width)));
-        const int cam_h = std::max(1, int(std::lround(cam_pr.height)));
+        const bool full_screen = !target && covers_whole_screen(cam_pr);
+        const int cam_w = std::max(1, int(cam_pr.width));
+        const int cam_h = std::max(1, int(cam_pr.height));
         if (!target) {
             if (screen_accum && screen_accum->is_destroyed()) screen_accum = nullptr;
             if (clears_color && screen_accum) {
@@ -2066,7 +2084,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                             float v0 = cam_pr.y / float(screen_accum->height);
                             float u1 = (cam_pr.x + cam_pr.width) / float(screen_accum->width);
                             float v1 = (cam_pr.y + cam_pr.height) / float(screen_accum->height);
-                            blit_or_clear(screen_accum, src, false, u0, v0, u1, v1);
+                            {
+                                gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
+                                blit_or_clear(screen_accum, src, false, u0, v0, u1, v1);
+                            }
                             if (!screen_accum_consumer(ci + 1)) flush_screen_accum();
                         } else {
                             init_temp_from_screen(src, full_screen ? nullptr : &cam_pr);
@@ -2092,11 +2113,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 src = get_temporary(w, h, camera_hdr_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
                 bool copied = clears_color;
                 if (src && !clears_color) {
-                    gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
                     if (!drew_to_backbuffer) {
                         init_temp_from_screen(src);
                         copied = true;
                     } else {
+                        gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
                         copied = copy_screen_into(src);
                     }
                 }
@@ -2135,7 +2156,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
             else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
             draw_items(cam, items);
-            render_camera_scene_components(cam);
+            render_camera_scene_components(cam, particle_bounds_stamp);
             if (!scene) drew_to_backbuffer = true;
         }
         items.clear();  // the page copies its draws held go before the queue does
@@ -2205,8 +2226,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 in = (out && !out->is_destroyed()) ? out : nullptr;
             }
             if (composite_accum) {
-                if (!composite_accum->is_destroyed() && in && in == final_out && !final_out->is_destroyed())
+                if (!composite_accum->is_destroyed() && in && in == final_out && !final_out->is_destroyed()) {
+                    gfx::ScopedGpuStage gpu_pp(dev, gfx::Device::GpuStage::PostProcess);
                     blit_quad_rect(final_out, composite_accum, nullptr, -1, false, 0.0f, 0.0f, 1.0f, 1.0f, &cam_pr);
+                }
                 if (final_out && !final_out->is_destroyed()) release_temporary(final_out);
             } else if (!final_out) {
                 drew_to_backbuffer = true;
@@ -2823,6 +2846,29 @@ const std::vector<std::string>* merge_keywords(const std::vector<std::string>& m
     return &merged;
 }
 
+bool is_cpu_exact_matrix(const Matrix4& m) { return cpu_exact_matrix(m); }
+
+bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only) {
+    if (!batching_enabled() || !mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() ||
+        !mat->shader->data)
+        return false;
+    const ShaderData& sd = *mat->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub || subshader_disables_batching(*sub)) return false;
+    int drawn_passes = 0;
+    for (const ShaderPass& pass : sub->passes) {
+        if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
+        if (pass.type != 0) return false;
+        const ProgramVariant* vs = select_variant(sd, pass.vs, mat->keywords);
+        const ProgramVariant* ps = select_variant(sd, pass.ps, mat->keywords);
+        if (!vs || !ps) return false;
+        PairPrograms pp = pair_programs(*vs, *ps);
+        if (!programs_allow_batching(pp.vs, pp.ps) || !programs_allow_cpu_transform(vs, ps)) return false;
+        ++drawn_passes;
+    }
+    return drawn_passes == 1;
+}
+
 bool submit_transient_draw(const TransientDraw& draw) {
     gfx::Device* dev = device();
     if (!dev || !draw.material || draw.material->is_destroyed() || !draw.material->shader ||
@@ -2847,19 +2893,28 @@ bool submit_transient_draw(const TransientDraw& draw) {
     }
 
     static std::vector<uint8_t> vstage;
-    vstage.assign(vbytes, 0);
-    for (int i = 0; i < n; i++) {
-        const TransientStream& ts = draw.streams[i];
-        uint8_t* dst = vstage.data() + offsets[i];
-        if (gpu_strides[i] == ts.stride) {
-            std::memcpy(dst, ts.data, size_t(ts.vertex_count) * ts.stride);
-        } else {
-            const auto* src = static_cast<const uint8_t*>(ts.data);
-            for (uint32_t v = 0; v < ts.vertex_count; v++)
-                std::memcpy(dst + size_t(v) * gpu_strides[i], src + size_t(v) * ts.stride, ts.stride);
+    size_t voff = SIZE_MAX;
+    if (n == 1 && gpu_strides[0] == draw.streams[0].stride) {
+        voff = ring_write(gfx::BufferKind::Vertex, draw.streams[0].data,
+                          size_t(draw.streams[0].vertex_count) * draw.streams[0].stride);
+    } else {
+        vstage.resize(vbytes);
+        for (int i = 0; i < n; i++) {
+            const TransientStream& ts = draw.streams[i];
+            uint8_t* dst = vstage.data() + offsets[i];
+            if (gpu_strides[i] == ts.stride) {
+                std::memcpy(dst, ts.data, size_t(ts.vertex_count) * ts.stride);
+            } else {
+                const auto* src = static_cast<const uint8_t*>(ts.data);
+                const uint32_t pad = gpu_strides[i] - ts.stride;
+                for (uint32_t v = 0; v < ts.vertex_count; v++) {
+                    std::memcpy(dst + size_t(v) * gpu_strides[i], src + size_t(v) * ts.stride, ts.stride);
+                    std::memset(dst + size_t(v) * gpu_strides[i] + ts.stride, 0, pad);
+                }
+            }
         }
+        voff = ring_write(gfx::BufferKind::Vertex, vstage.data(), vstage.size());
     }
-    size_t voff = ring_write(gfx::BufferKind::Vertex, vstage.data(), vstage.size());
     if (voff == SIZE_MAX) return false;
 
     gfx::VertexAttrib attribs[kMaxStreams];

@@ -15,6 +15,7 @@
 #include "player/report.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/block_cache.h"
 #include "core/property_name.h"
 
 namespace radical::assets {
@@ -39,6 +40,10 @@ const ser::Field kBehaviourFields[] = {
 };
 const ser::FieldTable kBehaviourTable = {"Behaviour", kBehaviourFields, 2};
 
+// While load_scene() is loading a scene file, defer per-transform active_in_hierarchy walks for objects in
+// that file and run a single O(n) pass over the scene's roots once all transforms are wired.
+ser::SerializedFile* g_loading_scene_file = nullptr;
+
 // A component's GameObject attaches it (in m_Component order); loading it is enough.
 void attach(ser::ObjectHandle h, const u::PPtr& game_object) {
     if (!game_object.null()) load(h.file, game_object);
@@ -55,6 +60,7 @@ Object* load_game_object(ser::ObjectHandle h) {
     go->set_tag(tag_name(d.tag));
     go->managed_class = managed::classes.game_object;
     adopt(h, go);
+    if (!d.components.empty()) go->components.reserve(d.components.size());
     for (const u::PPtr& p : d.components) {
         Object* o = load(h.file, p);
         auto* c = dynamic_cast<Component*>(o);
@@ -63,7 +69,7 @@ Object* load_game_object(ser::ObjectHandle h) {
                   (long long)p.path_id);
             continue;
         }
-        go->add_component(c);
+        go->add_component(c, h.file != g_loading_scene_file);
     }
     if (go->components.empty() || !dynamic_cast<Transform*>(go->components[0]))
         RWARN("scene", "GameObject '%s': first component is not a Transform", go->name.c_str());
@@ -80,10 +86,11 @@ Object* load_transform(ser::ObjectHandle h) {
     t->local_scale = {d.local_scale.x, d.local_scale.y, d.local_scale.z};
     adopt(h, t);
     t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    if (!d.children.empty()) t->children.reserve(d.children.size());
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
-    if (t->game_object) t->game_object->refresh_active_in_hierarchy(true);
+    if (h.file != g_loading_scene_file && t->game_object) t->game_object->refresh_active_in_hierarchy(true);
     return t;
 }
 
@@ -102,10 +109,11 @@ Object* load_rect_transform(ser::ObjectHandle h) {
     t->pivot = {d.pivot.x, d.pivot.y};
     adopt(h, t);
     t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    if (!d.children.empty()) t->children.reserve(d.children.size());
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
-    if (t->game_object) t->game_object->refresh_active_in_hierarchy(true);
+    if (h.file != g_loading_scene_file && t->game_object) t->game_object->refresh_active_in_hierarchy(true);
     return t;
 }
 
@@ -243,6 +251,8 @@ struct ScriptClassMeta {
     bool is_mono_behaviour = false;
     const MethodInfo* ctor = nullptr;
     const MethodInfo* on_enable = nullptr;
+    report::MessageSlot* ctor_slot = nullptr;
+    report::MessageSlot* on_enable_slot = nullptr;
 };
 
 const ScriptClassMeta& script_class_meta(Il2CppClass* klass) {
@@ -255,6 +265,7 @@ const ScriptClassMeta& script_class_meta(Il2CppClass* klass) {
     m.on_enable_what = m.full_name + ".OnEnable";
     m.is_mono_behaviour = managed::is_subclass(klass, managed::classes.mono_behaviour);
     m.ctor = il2cpp::il2cpp_class_get_method_from_name(klass, ".ctor", 0);
+    if (m.ctor) m.ctor_slot = report::message_slot(m.ctor_what);
     if (!m.is_mono_behaviour) {
         for (Il2CppClass* k = klass; k && !m.on_enable; k = il2cpp::il2cpp_class_get_parent(k)) {
             void* iter = nullptr;
@@ -266,6 +277,7 @@ const ScriptClassMeta& script_class_meta(Il2CppClass* klass) {
                 }
             }
         }
+        if (m.on_enable) m.on_enable_slot = report::message_slot(m.on_enable_what);
     }
     return cache.emplace(klass, std::move(m)).first->second;
 }
@@ -303,16 +315,17 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     Il2CppObject* obj = il2cpp::il2cpp_object_new(klass);
     managed::bind_wrapper(mb, obj);
     if (meta.ctor) {
-        std::string phase_before = icalls::current_phase();
-        icalls::set_phase(meta.ctor_what);
-        report::note_message_begin(meta.ctor_what);
+        icalls::PhaseScope phase_guard(meta.ctor_what);
+        report::note_message_begin(meta.ctor_slot);
         bool ok = managed::invoke(meta.ctor, obj, nullptr, meta.ctor_what.c_str());
-        report::note_message(meta.ctor_what, ok);
-        icalls::set_phase(phase_before);
+        report::note_message(meta.ctor_slot, ok);
     }
     const bool log_fields = log_fields_enabled();
     const bool want_summary = g_keep_field_results || log_fields;
-    std::string what = meta.full_name + " (" + h.file->name() + " path id " + std::to_string(h.info->path_id) + ")";
+    std::string detailed_what;
+    if (log_fields)
+        detailed_what = meta.full_name + " (" + h.file->name() + " path id " + std::to_string(h.info->path_id) + ")";
+    const std::string& what = log_fields ? detailed_what : meta.full_name;
     const size_t raw_size = d.raw.size();
     FieldReadResult fr = read_managed_fields(obj, klass, d.raw.data(), raw_size, h.file, what, want_summary);
     // Free raw serialized bytes before invoking ScriptableObject.OnEnable or recursively attaching the GameObject.
@@ -323,12 +336,10 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     if (g_keep_field_results) g_field_results[mb] = std::move(fr);
     if (!meta.is_mono_behaviour && meta.on_enable) {
         // ScriptableObject asset loaded from data: Unity invokes OnEnable once deserialized.
-        std::string phase_before = icalls::current_phase();
-        icalls::set_phase(meta.on_enable_what);
-        report::note_message_begin(meta.on_enable_what);
+        icalls::PhaseScope phase_guard(meta.on_enable_what);
+        report::note_message_begin(meta.on_enable_slot);
         bool ok = managed::invoke(meta.on_enable, obj, nullptr, meta.on_enable_what.c_str());
-        report::note_message(meta.on_enable_what, ok);
-        icalls::set_phase(phase_before);
+        report::note_message(meta.on_enable_slot, ok);
     }
     attach(h, d.game_object);
     return mb;
@@ -345,6 +356,14 @@ const bool g_registered = (register_factory(ClassID::GameObject, load_game_objec
 
 }  // namespace
 
+void refresh_loaded_scene_active(const std::vector<GameObject*>& game_objects) {
+    for (GameObject* go : game_objects) {
+        if (!go) continue;
+        Transform* tr = go->transform();
+        if (!tr || !tr->parent || !tr->parent->game_object) go->refresh_active_in_hierarchy(true);
+    }
+}
+
 bool load_scene(int index, LoadedScene& out) {
     out = LoadedScene();
     out.file = "level" + std::to_string(index);
@@ -358,11 +377,24 @@ bool load_scene(int index, LoadedScene& out) {
     // Every object of the file, in file order: Unity creates the whole scene before any message.
     // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
     // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
+    // Temporarily boost the shared block cache if it was shrunk after start-up so scene loads stay fast without
+    // holding the larger arena in steady state.
+    ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
     SceneLoadScope load_scope(f);
-    for (const ser::ObjectInfo& o : f->objects()) {
-        Object* obj = load(ser::ObjectHandle{f, &o});
-        if (auto* go = dynamic_cast<GameObject*>(obj)) out.game_objects.push_back(go);
+    {
+        ser::SerializedFile* prev_file = g_loading_scene_file;
+        g_loading_scene_file = f;
+        struct SceneFileGuard {
+            ser::SerializedFile* prev;
+            ~SceneFileGuard() { g_loading_scene_file = prev; }
+        } file_guard{prev_file};
+        for (const ser::ObjectInfo& o : f->objects()) {
+            Object* obj = load(ser::ObjectHandle{f, &o});
+            if (auto* go = dynamic_cast<GameObject*>(obj)) out.game_objects.push_back(go);
+        }
     }
+    // Single forced active_in_hierarchy pass over scene roots now that all transforms and parents are wired.
+    refresh_loaded_scene_active(out.game_objects);
     // Second pass, once every object is loaded and attached: a component that precedes its GameObject in the file
     // (a Placeholder) only gets its game_object when that GameObject loads.
     std::unordered_set<Object*> seen_standalone;

@@ -149,6 +149,12 @@ void drop_destroyed_references();
 // Batching: whether a pass's programs may be batched at all (they read no SV_VertexID,
 // SV_InstanceID, SV_PrimitiveID or other generated per-vertex or per-primitive value).
 bool programs_allow_batching(const gfx::Program* vs, const gfx::Program* ps);
+// Whether a material's single drawable pass allows merging consecutive transient draws by
+// transforming finite float3 positions through an axis-aligned object matrix on the CPU.
+bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only = true);
+// True when `m` is axis-aligned (diagonal 3x3, bottom row 0 0 0 1, finite entries), so
+// CPU vertex transform matches GPU mul(unity_ObjectToWorld, float4(p, 1)) bit-for-bit.
+bool is_cpu_exact_matrix(const Matrix4& m);
 
 // --- transient draws (uGUI CanvasRenderer, SpriteRenderer, MeshRenderer) -----------------
 // Draws a transient vertex/index buffer through the shared ring buffers and the renderer's

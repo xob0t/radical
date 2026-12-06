@@ -81,6 +81,7 @@ bool draw(RenderTexture* rt, int target, Material* mat, const std::vector<Placed
 // The persistent TextAsset in the game's data whose bytes are the source's, by size and SHA-256.
 serialize::ObjectHandle find_source(const ManifestSource& src) {
     serialize::AssetDatabase& db = assets::db();
+    db.discover();
     for (serialize::SerializedFile* f : db.files()) {
         for (const serialize::ObjectInfo& o : f->objects()) {
             // m_Name, then m_Script's length and bytes: the object is a little bigger than its bytes.

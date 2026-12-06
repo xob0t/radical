@@ -1101,7 +1101,7 @@ bool log_once_claim(LogOnceFlag& flag) {
 
 static void emit_key_cap_notice(const char* tag, size_t cap) {
     const char* tname = (tag && *tag) ? tag : "log";
-    logf(LogLevel::Warn, tname, "%s: more than %zu distinct keys at this site; further ones not logged", tname, cap);
+    logf(LogLevel::Warn, tname, "more than %zu distinct keys at this site; further ones not logged", cap);
 }
 
 bool log_once_claim_key(LogOnceKeySite& site, uint64_t key, const char* tag, size_t cap) {

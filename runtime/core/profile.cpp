@@ -15,6 +15,8 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif defined(__vita__)
+#include <psp2/kernel/threadmgr.h>
 #endif
 
 namespace radical::profile {
@@ -25,9 +27,13 @@ std::atomic<Counter*> g_counters{nullptr};
 std::mutex g_names;  // counter() by name
 // The thread whose scopes are timed (set_main_thread): one thread, so the scope stack needs no
 // thread-local storage. Scopes on other threads time nothing.
-std::thread::id g_main;
+// Avoid thread_local on hot paths (MinGW and vitasdk emit slow __emutls_get_address calls).
 #ifdef _WIN32
 DWORD g_main_tid = 0;
+#elif defined(__vita__)
+SceUID g_main_tid = -1;
+#else
+std::thread::id g_main;
 #endif
 std::atomic<bool> g_main_set{false};
 std::atomic<bool> g_enabled{false};
@@ -64,6 +70,8 @@ double read_env_slow_ms() {
 bool on_main() {
 #ifdef _WIN32
     return g_main_set.load(std::memory_order_acquire) && GetCurrentThreadId() == g_main_tid;
+#elif defined(__vita__)
+    return g_main_set.load(std::memory_order_acquire) && sceKernelGetThreadId() == g_main_tid;
 #else
     return g_main_set.load(std::memory_order_acquire) && std::this_thread::get_id() == g_main;
 #endif
@@ -83,9 +91,12 @@ bool enabled() {
 
 void set_main_thread() {
     const bool on = read_env_enabled();
-    g_main = std::this_thread::get_id();
 #ifdef _WIN32
     g_main_tid = GetCurrentThreadId();
+#elif defined(__vita__)
+    g_main_tid = sceKernelGetThreadId();
+#else
+    g_main = std::this_thread::get_id();
 #endif
     g_started_ms = platform::process_age_ms();
     g_enabled.store(on, std::memory_order_relaxed);

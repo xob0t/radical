@@ -73,8 +73,9 @@ DN2CPP_PARTS = ("runtime/core", "third_party/bdwgc-upstream")
 DN2CPP_BASE = "3b0e3120ad13f2494f74ad3c3caa4a84843e0312"
 DN2CPP_PATCH = REPO / "tools" / "dn2cpp-radical" / "dn2cpp-radical.patch"
 PACKAGE_PARTS = ("cpp", "radical-game.txt")
-# Optional package parts: the game's Cg programs (cg/cg-programs.txt and its files; docs/vita-shaders.md), sent and
-# packed into the VPK as app0:cg/ when the package stage wrote them.
+# Optional package parts: the game's Cg programs (cg/cg-programs.txt and its files; docs/vita-shaders.md) and
+# pre-compiled GXP shader cache entries (shader-cache/<key>.gxp), sent and packed into the VPK as app0:cg/ and
+# app0:shader-cache/ when the package stage wrote them.
 # Only what CMake configures and compiles for a Vita game VPK (CMakeLists.txt -> hosts/vita/game.cmake ->
 # runtime/dn2cpp/dn2cpp_vita.cmake + runtime/*, and the relocation packer the eboot goes through,
 # hosts/vita/relpack.cmake), so editing docs/, the rest of tools/, tests/ or hosts/pc/ does not invalidate the build.
@@ -506,7 +507,7 @@ def package_files(package, backend=None):
             raise Failed(f"{f} is gone; run the package stage again")
         if package not in r.parents or not stat.S_ISREG(os.lstat(f).st_mode):
             raise Failed(f"{f} is not a regular file inside {package}")
-        if rel == "radical-game.txt" or rel.split("/", 1)[0] in ("cpp", "cg"):
+        if rel in ("radical-game.txt", "shader-cache.bin") or rel.split("/", 1)[0] in ("cpp", "cg", "shader-cache"):
             fh_hash = hashlib.sha256()
             h.update(rel.encode("utf-8") + b"\0")
             with open(r, "rb") as fh:
@@ -523,6 +524,23 @@ def package_files(package, backend=None):
     for part in PACKAGE_PARTS:
         if part not in names and not any(n.startswith(part + "/") for n in names):
             raise Failed(f"{package}'s record lists no {part}: give the folder build.py's armv7 package stage wrote")
+    if "shader-cache.bin" in names or rec.get("shader_cache_sources") is not None:
+        import precompile_shaders as precomp  # noqa: E402
+        try:
+            want_ss = precomp.shader_sources_digest(REPO)
+        except precomp.PrecompileError as e:
+            raise Failed(f"{package}: {e}")
+        rec_ss = rec.get("shader_cache_sources")
+        info_ss = None
+        info_path = package / "build-info.json"
+        if info_path.is_file():
+            try:
+                info_ss = (json.loads(info_path.read_text(encoding="utf-8")).get("vita") or {}).get("shader_cache_sources")
+            except (OSError, ValueError) as e:
+                raise Failed(f"{info_path} is unreadable: {e}")
+        if rec_ss != want_ss or (info_path.is_file() and info_ss != want_ss):
+            raise Failed(f"{package}: pre-compiled shader cache does not match Radical's current shader sources; "
+                         "rebuild PC radical.exe and re-run package with --precompile-shaders")
     for d, dirs, files in os.walk(package):
         rel_d = Path(d).relative_to(package).as_posix()
         if rel_d == ".":
