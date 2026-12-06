@@ -1357,16 +1357,11 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world) {
     if (use_plain) plain_overrides.set_texture(prop_main_tex(), nullptr);
 }
 
+}  // namespace
+
 // Helper for CPU-transform dynamic batching of consecutive plain SpriteRenderers sharing
 // material, textures, and stencil state, whose shader passes satisfy canonical_object_transform
 // and whose transforms are axis-aligned (bit-exact IEEE-754 parity with GPU mul).
-struct SpriteBatchKey {
-    Material* mat = nullptr;
-    Texture* main_tex = nullptr;
-    Texture* alpha_tex = nullptr;
-    bool ok = false;
-};
-
 SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world) {
     SpriteBatchKey k;
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return k;
@@ -1448,6 +1443,8 @@ bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std:
     }
     return true;
 }
+
+namespace {
 
 void submit_sprite_batch(const SpriteBatchKey& key, const std::vector<Vector3>& pos, const std::vector<Vector2>& uv,
                          const std::vector<Color>& col, const std::vector<uint16_t>& idx) {
