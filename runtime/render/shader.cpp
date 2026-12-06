@@ -180,7 +180,9 @@ bool is_d3d11_type(int type, gfx::Stage stage) {
     return stage == gfx::Stage::Vertex ? (type == 15 || type == 16) : (type == 17 || type == 18);
 }
 
-struct Blob {
+}  // namespace
+
+struct ShaderBlob {
     std::vector<std::vector<uint8_t>> segments;
     struct Entry {
         int32_t offset, length, segment;
@@ -198,7 +200,16 @@ struct Blob {
     }
 };
 
-bool read_blob(V root, int platform_index, Blob& out) {
+struct StageCommonParams {
+    std::vector<CBLayout> cbs;
+    std::vector<std::pair<std::string, int>> cb_bindings;
+    std::vector<TexBinding> textures;
+    std::vector<InlineSampler> samplers;
+};
+
+namespace {
+
+bool read_blob(V root, int platform_index, ShaderBlob& out) {
     const std::string& compressed = root["compressedBlob"].v ? root["compressedBlob"].v->s : std::string();
     V offs = root["offsets"].at(size_t(platform_index));
     V clens = root["compressedLengths"].at(size_t(platform_index));
@@ -220,7 +231,7 @@ bool read_blob(V root, int platform_index, Blob& out) {
     Reader r{out.segments[0].data(), out.segments[0].size()};
     int32_t count = r.i32();
     for (int32_t i = 0; i < count && r.ok; i++) {
-        Blob::Entry e;
+        ShaderBlob::Entry e;
         e.offset = r.i32();
         e.length = r.i32();
         e.segment = r.i32();
@@ -307,7 +318,9 @@ void read_params(const uint8_t* p, size_t n, ProgramVariant& v) {
     if (!r.ok) RWARN("shader", "parameter entry ends early");
 }
 
-void merge_common(V common, const std::map<int, std::string>& names, ProgramVariant& v) {
+// Parse stage-level m_CommonParameters once per stage rather than re-walking the Value tree per variant.
+std::shared_ptr<StageCommonParams> parse_common(V common, const std::map<int, std::string>& names) {
+    auto out = std::make_shared<StageCommonParams>();
     auto name_of = [&](V idx) {
         auto it = names.find(int(idx.i(-1)));
         return it == names.end() ? std::string() : it->second;
@@ -317,11 +330,11 @@ void merge_common(V common, const std::map<int, std::string>& names, ProgramVari
         V c = cbs.at(i);
         std::string name = name_of(c["m_NameIndex"]);
         CBLayout* target = nullptr;
-        for (CBLayout& cb : v.cbs)
+        for (CBLayout& cb : out->cbs)
             if (cb.name == name) target = &cb;
         if (!target) {
-            v.cbs.emplace_back();
-            target = &v.cbs.back();
+            out->cbs.emplace_back();
+            target = &out->cbs.back();
             target->name = name;
             target->prop = property_id(name);
         }
@@ -352,9 +365,7 @@ void merge_common(V common, const std::map<int, std::string>& names, ProgramVari
     }
     V binds = common["m_ConstantBufferBindings"];
     for (size_t i = 0; i < binds.size(); i++) {
-        std::string name = name_of(binds.at(i)["m_NameIndex"]);
-        for (CBLayout& cb : v.cbs)
-            if (cb.name == name) cb.slot = int(binds.at(i)["m_Index"].i());
+        out->cb_bindings.push_back({name_of(binds.at(i)["m_NameIndex"]), int(binds.at(i)["m_Index"].i())});
     }
     V texs = common["m_TextureParams"];
     for (size_t i = 0; i < texs.size(); i++) {
@@ -364,15 +375,38 @@ void merge_common(V common, const std::map<int, std::string>& names, ProgramVari
         t.slot = int(texs.at(i)["m_Index"].i());
         t.sampler_slot = int(texs.at(i)["m_SamplerIndex"].i(-1));
         t.dim = int(texs.at(i)["m_Dim"].i(2));
-        v.textures.push_back(t);
+        out->textures.push_back(t);
     }
     V samplers = common["m_Samplers"];
     for (size_t i = 0; i < samplers.size(); i++) {
         InlineSampler s;
         s.flags = uint32_t(samplers.at(i)["sampler"].i());
         s.slot = int(samplers.at(i)["bindPoint"].i());
-        v.samplers.push_back(s);
+        out->samplers.push_back(s);
     }
+    return out;
+}
+
+void merge_common_params(const StageCommonParams& common, ProgramVariant& v) {
+    for (const CBLayout& c : common.cbs) {
+        CBLayout* target = nullptr;
+        for (CBLayout& cb : v.cbs)
+            if (cb.name == c.name) target = &cb;
+        if (!target) {
+            v.cbs.emplace_back();
+            target = &v.cbs.back();
+            target->name = c.name;
+            target->prop = c.prop;
+        }
+        target->size = std::max(target->size, c.size);
+        target->params.insert(target->params.end(), c.params.begin(), c.params.end());
+    }
+    for (const auto& b : common.cb_bindings) {
+        for (CBLayout& cb : v.cbs)
+            if (cb.name == b.first) cb.slot = b.second;
+    }
+    v.textures.insert(v.textures.end(), common.textures.begin(), common.textures.end());
+    v.samplers.insert(v.samplers.end(), common.samplers.begin(), common.samplers.end());
 }
 
 // A matrix's packing from the program's own reflection data: Unity's parameter data gives its rows and columns but
@@ -408,12 +442,13 @@ gfx::ProgramLayout layout_of(const ProgramVariant& v) {
     return l;
 }
 
-void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, std::string>& names, const std::string& shader,
-                int pass, const char* what, const std::vector<std::string>& keyword_names, StageProgram& out) {
+void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob>& blob,
+                const std::map<int, std::string>& names, const std::string& shader, int pass, const char* what,
+                const std::vector<std::string>& keyword_names, StageProgram& out) {
     V tiers = prog["m_PlayerSubPrograms"];
     V param_tiers = prog["m_ParameterBlobIndices"];
-    V common = prog["m_CommonParameters"];
-    gfx::Device* dev = render::device();
+    std::shared_ptr<StageCommonParams> common = parse_common(prog["m_CommonParameters"], names);
+    std::set<std::vector<uint16_t>> seen_keywords;
     for (size_t t = 0; t < tiers.size(); t++) {
         V list = tiers.at(t);
         V params = param_tiers.at(t);
@@ -424,17 +459,16 @@ void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, 
             ProgramVariant pv;
             pv.gpu_program_type = type;
             V kw = sp["m_KeywordIndices"];
+            pv.keywords.reserve(kw.size());
             for (size_t k = 0; k < kw.size(); k++) pv.keywords.push_back(uint16_t(kw.at(k).i()));
             std::sort(pv.keywords.begin(), pv.keywords.end());
             // The same keyword set can appear once per tier; keep the first.
-            bool dup = false;
-            for (const ProgramVariant& o : out.variants)
-                if (o.keywords == pv.keywords) dup = true;
-            if (dup) continue;
+            if (!seen_keywords.insert(pv.keywords).second) continue;
+            const int32_t blob_idx = int32_t(sp["m_BlobIndex"].i());
             const uint8_t* p;
             size_t n;
-            if (!blob.entry(size_t(sp["m_BlobIndex"].i()), p, n)) {
-                RWARN("shader", "%s: subprogram blob entry %lld missing", what, (long long)sp["m_BlobIndex"].i());
+            if (!blob->entry(size_t(blob_idx), p, n)) {
+                RWARN("shader", "%s: subprogram blob entry %d missing", what, blob_idx);
                 continue;
             }
             // Entry: version, program type, 4 stats, temp registers, keywords, then the code.
@@ -461,41 +495,75 @@ void read_stage(V prog, gfx::Stage stage, const Blob& blob, const std::map<int, 
             uint32_t dxbc_size = 0;
             std::memcpy(&dxbc_size, dxbc + 24, 4);
             if (dxbc + dxbc_size > code + code_size) dxbc_size = uint32_t(code + code_size - dxbc);
-            if (params.size() > i) {
-                const uint8_t* pp;
-                size_t pn;
-                if (blob.entry(size_t(params.at(i).i()), pp, pn)) read_params(pp, pn, pv);
-            }
-            merge_common(common, names, pv);
-            apply_matrix_packing(dxbc, dxbc_size, pv);
-            sha256(dxbc, dxbc_size, pv.sha256);
-            // The device program: the DXBC itself, or (Vita) a port bound by these names.
-            ProgramKey key{shader, pass, stage, {}};
+
+            auto def = std::make_shared<ProgramVariant::Deferred>();
+            def->blob = blob;
+            def->common = common;
+            def->blob_index = blob_idx;
+            def->param_blob_index = params.size() > i ? int32_t(params.at(i).i()) : -1;
+            def->dxbc_offset = uint32_t(dxbc - p);
+            def->dxbc_size = dxbc_size;
+            def->stage = stage;
+            def->shader = shader;
+            def->pass = pass;
+            def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
-                if (k < keyword_names.size()) key.keywords.push_back(keyword_names[k]);
-            const gfx::ProgramLayout layout = layout_of(pv);
-            pv.cg = find_cg_program(key);
-            pv.has_cg = pv.cg != nullptr;
-            if (pv.cg) cg_program_digest(*pv.cg, key, layout, pv.cg_sha256);
-            if (dev) pv.program = make_program(dev, key, dxbc, dxbc_size, layout);
-            pv.key = key;
-            pv.layout = layout;
-            if (stage == gfx::Stage::Vertex && pv.program) {
-                static const int32_t o2w = property_id("unity_ObjectToWorld");
-                // The batcher's check reads the game's own program, whatever the device runs.
-                int pos_reg = dxbc_input_register(dxbc, dxbc_size, "POSITION", 0);
-                for (const CBLayout& cb : pv.cbs)
-                    for (const CBParam& cp : cb.params)
-                        if (cp.prop == o2w && cp.matrix && !cp.row_major && cp.columns == 4 && cp.offset % 16 == 0 && pos_reg >= 0 && cb.slot >= 0)
-                            pv.canonical_object_transform =
-                                canonical_object_transform(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16);
-            }
+                if (k < keyword_names.size()) def->keyword_names.push_back(keyword_names[k]);
+            pv.deferred = std::move(def);
+            pv.materialized = false;
             out.variants.push_back(std::move(pv));
         }
     }
 }
 
 }  // namespace
+
+void ensure_variant_ready(const ProgramVariant& cv) {
+    if (cv.materialized) return;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lock(mu);
+    if (cv.materialized) return;
+    auto& pv = const_cast<ProgramVariant&>(cv);
+    std::shared_ptr<const ProgramVariant::Deferred> def = pv.deferred;
+    if (!def || !def->blob) {
+        pv.materialized = true;
+        return;
+    }
+    const uint8_t* p = nullptr;
+    size_t n = 0;
+    if (def->blob->entry(size_t(def->blob_index), p, n) && def->dxbc_offset + def->dxbc_size <= n) {
+        const uint8_t* dxbc = p + def->dxbc_offset;
+        const uint32_t dxbc_size = def->dxbc_size;
+        if (def->param_blob_index >= 0) {
+            const uint8_t* pp = nullptr;
+            size_t pn = 0;
+            if (def->blob->entry(size_t(def->param_blob_index), pp, pn)) read_params(pp, pn, pv);
+        }
+        if (def->common) merge_common_params(*def->common, pv);
+        apply_matrix_packing(dxbc, dxbc_size, pv);
+        sha256(dxbc, dxbc_size, pv.sha256);
+        ProgramKey key{def->shader, def->pass, def->stage, def->keyword_names};
+        const gfx::ProgramLayout layout = layout_of(pv);
+        pv.cg = find_cg_program(key);
+        pv.has_cg = pv.cg != nullptr;
+        if (pv.cg) cg_program_digest(*pv.cg, key, layout, pv.cg_sha256);
+        if (gfx::Device* dev = render::device()) pv.program = make_program(dev, key, dxbc, dxbc_size, layout);
+        pv.key = std::move(key);
+        pv.layout = layout;
+        if (def->stage == gfx::Stage::Vertex && pv.program) {
+            static const int32_t o2w = property_id("unity_ObjectToWorld");
+            int pos_reg = dxbc_input_register(dxbc, dxbc_size, "POSITION", 0);
+            for (const CBLayout& cb : pv.cbs)
+                for (const CBParam& cp : cb.params)
+                    if (cp.prop == o2w && cp.matrix && !cp.row_major && cp.columns == 4 && cp.offset % 16 == 0 &&
+                        pos_reg >= 0 && cb.slot >= 0)
+                        pv.canonical_object_transform =
+                            canonical_object_transform(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16);
+        }
+    }
+    pv.deferred.reset();
+    pv.materialized = true;
+}
 
 const ShaderProperty* ShaderData::property(int32_t prop) const {
     for (const ShaderProperty& p : properties)
@@ -546,10 +614,10 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
     V platforms = root["platforms"];
     for (size_t i = 0; i < platforms.size(); i++)
         if (platforms.at(i).i() == 4) platform_index = int(i);  // ShaderCompilerPlatform D3D11
-    Blob blob;
+    auto blob = std::make_shared<ShaderBlob>();
     if (platform_index < 0) {
         RWARN("shader", "%s: no D3D11 programs", data->name.c_str());
-    } else if (!read_blob(root, platform_index, blob)) {
+    } else if (!read_blob(root, platform_index, *blob)) {
         RWARN("shader", "%s: D3D11 blob does not decompress", data->name.c_str());
         platform_index = -1;
     }
@@ -625,17 +693,15 @@ std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize:
         if (q) data->render_queue = parse_queue(*q);
         data->ok = true;
     }
-    size_t variants = 0, passes = 0, vertex = 0, canonical = 0;
+    size_t variants = 0, passes = 0;
     for (const SubShader& s : data->subshaders)
         for (const ShaderPass& p : s.passes) {
             passes++;
             variants += p.vs.variants.size() + p.ps.variants.size();
-            vertex += p.vs.variants.size();
-            for (const ProgramVariant& v : p.vs.variants) canonical += v.canonical_object_transform;
         }
-    RLOG("shader", "loaded %s: %zu subshader(s), %zu pass(es), %zu D3D11 program(s), queue %d%s; %zu of %zu vertex "
-         "program(s) transform the position only by unity_ObjectToWorld", data->name.c_str(), data->subshaders.size(),
-         passes, variants, data->render_queue, data->ok ? "" : " (nothing drawable)", canonical, vertex);
+    RLOG("shader", "loaded %s: %zu subshader(s), %zu pass(es), %zu D3D11 program(s) (lazy), queue %d%s",
+         data->name.c_str(), data->subshaders.size(), passes, variants, data->render_queue,
+         data->ok ? "" : " (nothing drawable)");
     return data;
 }
 
@@ -661,6 +727,8 @@ const ProgramVariant::CgAlternate& cg_alternate(const ProgramVariant& v, const C
 }  // namespace
 
 PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
+    ensure_variant_ready(vs);
+    ensure_variant_ready(ps);
     PairPrograms out;
     const CgProgram* program = vs.cg;
     if (vs.cg != ps.cg || vs.key.keywords != ps.key.keywords) {  // pick_cg_pair_program, cached per pair
@@ -734,7 +802,12 @@ const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p,
             cache->generation = generation;
         }
         auto it = cache->chosen.find(key);
-        if (it != cache->chosen.end()) return it->second >= 0 ? &p.variants[size_t(it->second)] : nullptr;
+        if (it != cache->chosen.end()) {
+            if (it->second < 0) return nullptr;
+            const ProgramVariant& chosen = p.variants[size_t(it->second)];
+            ensure_variant_ready(chosen);
+            return &chosen;
+        }
     }
     const std::vector<std::string>& globals = global_keywords();
     // Which of the shader's keywords are enabled, worked out once per call (variants are scored many times over).
@@ -770,6 +843,7 @@ const ProgramVariant* select_variant(const ShaderData& s, const StageProgram& p,
         std::lock_guard<std::mutex> hold(cache->lock);
         if (cache->generation == generation) cache->chosen[key] = best ? int(best - p.variants.data()) : -1;
     }
+    if (best) ensure_variant_ready(*best);
     return best;
 }
 

@@ -74,6 +74,9 @@ struct InlineSampler {
     uint32_t flags = 0;  // filter in bits 0-1, wrap u/v/w in 2-3, 4-5, 6-7
 };
 
+struct ShaderBlob;
+struct StageCommonParams;
+
 struct ProgramVariant {
     std::vector<uint16_t> keywords;  // indices into ShaderData::keyword_names
     int gpu_program_type = 0;
@@ -109,7 +112,28 @@ struct ProgramVariant {
     // On a vertex variant: the fragment variants it was drawn with that no Cg program covers, each logged once
     // (pair_programs): per pair, so a second fragment variant with the same vertex variant is reported too.
     mutable std::set<const ProgramVariant*> reported_no_cg;
+
+    // Deferred materialization state: load_shader() records only keyword sets and blob indices, deferring
+    // parameter parsing, DXBC reflection/hashing/scanning, and device shader creation until first use.
+    struct Deferred {
+        std::shared_ptr<const ShaderBlob> blob;
+        std::shared_ptr<const StageCommonParams> common;
+        int32_t blob_index = -1;
+        int32_t param_blob_index = -1;
+        uint32_t dxbc_offset = 0;
+        uint32_t dxbc_size = 0;
+        gfx::Stage stage = gfx::Stage::Vertex;
+        std::string shader;
+        int pass = 0;
+        std::vector<std::string> keyword_names;
+    };
+    mutable std::shared_ptr<const Deferred> deferred;
+    mutable bool materialized = true;  // true for synthetic variants constructed directly in tests
 };
+
+// Materializes a lazily-loaded ProgramVariant (parameters, DXBC reflection/digest/batchability, and device program).
+// Called automatically by select_variant() and pair_programs(); probes reading variants directly call it too.
+void ensure_variant_ready(const ProgramVariant& v);
 
 // The device programs, and the digests of the Cg programs GXM runs, of a vertex and a fragment variant of one pass
 // drawn together (vs_cg/ps_cg null: no Cg program). Vertex and fragment come from one Cg program, the registry's for
@@ -209,7 +233,7 @@ struct ShaderData {
     const SubShader* active() const;
 };
 
-// Loads a Shader object. Programs are created on the device at once.
+// Loads a Shader object. Variant device programs and reflection are materialized lazily on first selection.
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h);
 
 // The subprogram for a set of enabled keywords (names): the variant whose keywords are all
