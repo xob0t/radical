@@ -247,6 +247,8 @@ struct ScriptClassMeta {
     bool is_mono_behaviour = false;
     const MethodInfo* ctor = nullptr;
     const MethodInfo* on_enable = nullptr;
+    report::MessageSlot* ctor_slot = nullptr;
+    report::MessageSlot* on_enable_slot = nullptr;
 };
 
 const ScriptClassMeta& script_class_meta(Il2CppClass* klass) {
@@ -259,6 +261,7 @@ const ScriptClassMeta& script_class_meta(Il2CppClass* klass) {
     m.on_enable_what = m.full_name + ".OnEnable";
     m.is_mono_behaviour = managed::is_subclass(klass, managed::classes.mono_behaviour);
     m.ctor = il2cpp::il2cpp_class_get_method_from_name(klass, ".ctor", 0);
+    if (m.ctor) m.ctor_slot = report::message_slot(m.ctor_what);
     if (!m.is_mono_behaviour) {
         for (Il2CppClass* k = klass; k && !m.on_enable; k = il2cpp::il2cpp_class_get_parent(k)) {
             void* iter = nullptr;
@@ -270,6 +273,7 @@ const ScriptClassMeta& script_class_meta(Il2CppClass* klass) {
                 }
             }
         }
+        if (m.on_enable) m.on_enable_slot = report::message_slot(m.on_enable_what);
     }
     return cache.emplace(klass, std::move(m)).first->second;
 }
@@ -307,16 +311,17 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     Il2CppObject* obj = il2cpp::il2cpp_object_new(klass);
     managed::bind_wrapper(mb, obj);
     if (meta.ctor) {
-        std::string phase_before = icalls::current_phase();
-        icalls::set_phase(meta.ctor_what);
-        report::note_message_begin(meta.ctor_what);
+        icalls::PhaseScope phase_guard(meta.ctor_what);
+        report::note_message_begin(meta.ctor_slot);
         bool ok = managed::invoke(meta.ctor, obj, nullptr, meta.ctor_what.c_str());
-        report::note_message(meta.ctor_what, ok);
-        icalls::set_phase(phase_before);
+        report::note_message(meta.ctor_slot, ok);
     }
     const bool log_fields = log_fields_enabled();
     const bool want_summary = g_keep_field_results || log_fields;
-    std::string what = meta.full_name + " (" + h.file->name() + " path id " + std::to_string(h.info->path_id) + ")";
+    std::string detailed_what;
+    if (log_fields)
+        detailed_what = meta.full_name + " (" + h.file->name() + " path id " + std::to_string(h.info->path_id) + ")";
+    const std::string& what = log_fields ? detailed_what : meta.full_name;
     const size_t raw_size = d.raw.size();
     FieldReadResult fr = read_managed_fields(obj, klass, d.raw.data(), raw_size, h.file, what, want_summary);
     // Free raw serialized bytes before invoking ScriptableObject.OnEnable or recursively attaching the GameObject.
@@ -327,12 +332,10 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
     if (g_keep_field_results) g_field_results[mb] = std::move(fr);
     if (!meta.is_mono_behaviour && meta.on_enable) {
         // ScriptableObject asset loaded from data: Unity invokes OnEnable once deserialized.
-        std::string phase_before = icalls::current_phase();
-        icalls::set_phase(meta.on_enable_what);
-        report::note_message_begin(meta.on_enable_what);
+        icalls::PhaseScope phase_guard(meta.on_enable_what);
+        report::note_message_begin(meta.on_enable_slot);
         bool ok = managed::invoke(meta.on_enable, obj, nullptr, meta.on_enable_what.c_str());
-        report::note_message(meta.on_enable_what, ok);
-        icalls::set_phase(phase_before);
+        report::note_message(meta.on_enable_slot, ok);
     }
     attach(h, d.game_object);
     return mb;
