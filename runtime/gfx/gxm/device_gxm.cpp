@@ -485,6 +485,7 @@ public:
     void copy_texture(Texture* src, Texture* dst) override;
 
     bool gpu_profiling() const override { return gpu_profile_enabled_; }
+    bool gpu_timings_are_cpu_submit() const override { return true; }
     void gpu_frame_begin(int frame) override;
     void gpu_stage_begin(GpuStage stage) override;
     void gpu_stage_end(GpuStage stage) override;
@@ -843,7 +844,7 @@ bool GxmDevice::init() {
     }
     if (const char* gp = std::getenv("RADICAL_GPU_PROFILE"); gp && std::strcmp(gp, "1") == 0) {
         gpu_profile_enabled_ = true;
-        RLOG("gxm", "GPU/GXM profiling on (RADICAL_GPU_PROFILE=1)");
+        RLOG("gxm", "GXM CPU-submit profiling on (RADICAL_GPU_PROFILE=1; timings are submitting-thread CPU time, not GPU time)");
     }
     gxm::MemoryStats ms = stats();
     RLOG("gxm", "GXM ready: display 3 x %dx%d in CDRAM, %.1f MiB fixed; shader compiler %s", kDisplayWidth,
@@ -2029,6 +2030,7 @@ void GxmDevice::draw(const DrawCall& c) {
     const double t1 = prof ? platform::now() : 0.0;
     if (prof) gxm_t_patch_ += t1 - t0;
     if (!vp || !fp) return;
+    gfx::Counters& ctr = counters();
     sceGxmSetVertexProgram(ctx_, vp);
     sceGxmSetFragmentProgram(ctx_, fp);
 
@@ -2062,7 +2064,7 @@ void GxmDevice::draw(const DrawCall& c) {
     sceGxmSetFrontPolygonMode(ctx_, mode);
     const size_t stencil_before = stencil_state_calls_;
     set_stencil(&st.stencil, st.front_ccw, zfunc, zwrite, int(st.offset_factor), int(st.offset_units), mode);
-    counters().state_changes += 7 + (stencil_state_calls_ != stencil_before ? 1 : 0);
+    ctr.state_changes += 7 + (stencil_state_calls_ != stencil_before ? 1 : 0);
     if (scene_keep_) {
         if (scene_keep_->depth_lost || scene_keep_->stencil_lost)
             check_lost(zfunc != SCE_GXM_DEPTH_FUNC_ALWAYS && zfunc != SCE_GXM_DEPTH_FUNC_NEVER,
@@ -2085,7 +2087,7 @@ void GxmDevice::draw(const DrawCall& c) {
                 RERROR("gxm", "reserving the %s uniforms failed: 0x%08x; draw skipped", s == 0 ? "vertex" : "fragment", unsigned(r));
             return;
         }
-        counters().cb_uploads++;
+        ctr.cb_uploads++;
         std::memset(ub, 0, p->default_uniform_bytes);
         for (const GxmProgram::Uniform& u : p->uniforms) {
             if (u.slot < 0 || u.slot >= kSlots) continue;
@@ -2122,7 +2124,7 @@ void GxmDevice::draw(const DrawCall& c) {
                 sceGxmTextureSetVAddrMode(&tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
             if (s == 0) sceGxmSetVertexTexture(ctx_, sm.unit, &tex);
             else sceGxmSetFragmentTexture(ctx_, sm.unit, &tex);
-            counters().texture_binds++;
+            ctr.texture_binds++;
         }
     }
     const double t4 = prof ? platform::now() : 0.0;
@@ -2133,7 +2135,7 @@ void GxmDevice::draw(const DrawCall& c) {
         int cs = stream_of[g];
         if (cs == 16) {
             sceGxmSetVertexStream(ctx_, g, default_attribs_);
-            counters().state_changes++;
+            ctr.state_changes++;
             continue;
         }
         auto* b = static_cast<GxmBuffer*>(c.streams[cs].buffer);
@@ -2141,7 +2143,7 @@ void GxmDevice::draw(const DrawCall& c) {
         b->last_use = scene_number_;
         int64_t off = int64_t(c.streams[cs].offset) + int64_t(c.base_vertex) * int64_t(c.streams[cs].stride);
         sceGxmSetVertexStream(ctx_, g, b->base + off);
-        counters().state_changes++;
+        ctr.state_changes++;
     }
     if (ib) ib->last_use = scene_number_;
     int r = sceGxmDraw(ctx_, prim, ifmt, indices, count);
@@ -2157,7 +2159,7 @@ void GxmDevice::draw(const DrawCall& c) {
     if (color_) color_->last_use = scene_number_;
     if (depth_) depth_->last_use = scene_number_;
     draws_++;
-    counters().draws++;
+    ctr.draws++;
 }
 
 // --- frame -----------------------------------------------------------------------------------
@@ -2377,7 +2379,7 @@ void GxmDevice::gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush
         const double draw_total_ms =
             (gxm_t_patch_ + gxm_t_state_ + gxm_t_uniforms_ + gxm_t_textures_ + gxm_t_draw_) * 1000.0;
         RLOG("gxm-profile",
-             "%llu draws (%.1f ms total, %.1f us/draw): patch %.1f ms (%.1f us), state %.1f ms (%.1f us), "
+             "CPU submit: %llu draws (%.1f ms total, %.1f us/draw): patch %.1f ms (%.1f us), state %.1f ms (%.1f us), "
              "uniforms %.1f ms (%.1f us), textures %.1f ms (%.1f us), vstream+draw %.1f ms (%.1f us); "
              "%llu scenes: begin+end %.1f ms (%.1f us/scene)",
              (unsigned long long)gxm_profile_draws_, draw_total_ms, draw_total_ms * 1000.0 / double(gxm_profile_draws_),
