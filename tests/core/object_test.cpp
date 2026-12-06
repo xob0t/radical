@@ -763,12 +763,17 @@ int main() {
         CompactName a("Alpha");
         CompactName b = a;
         CompactName c = std::move(b);
-        expect(a == "Alpha" && c == "Alpha" && b.empty() && a.heap_bytes() == 10,
-               "CompactName copy/move/equality/heap_bytes");
-        a = "Beta1";  // same length in-place overwrite
-        expect(a == "Beta1" && c == "Alpha", "CompactName same-length overwrite keeps copy independent");
+        CompactName d("Alpha");
+        expect(a == "Alpha" && c == "Alpha" && d == a && b.empty() && a.c_str() == c.c_str() &&
+                   a.c_str() == d.c_str() && a.heap_bytes() == offsetof(CompactName::Entry, data) + 6,
+               "CompactName copy/move/interning shares one allocation across equal names");
+        a = "Beta1";  // reassign detaches from interned "Alpha" without affecting c/d
+        expect(a == "Beta1" && c == "Alpha" && a.c_str() != c.c_str(),
+               "CompactName overwrite keeps other references independent");
+        a = a.view();  // self-assign from own view stays valid
+        expect(a == "Beta1", "CompactName self-assignment from own view stays valid");
         a = "";
-        expect(a.empty() && a.heap_bytes() == 0, "CompactName empty assignment frees storage");
+        expect(a.empty() && a.heap_bytes() == 0, "CompactName empty assignment releases storage");
 
         // Churn 2500 objects across multiple 1.5x PointerSet growth steps and erase half to stress backward-shift.
         std::vector<Placeholder*> pool;

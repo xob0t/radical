@@ -5,8 +5,10 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -15,6 +17,66 @@
 #include "core/profile.h"
 
 namespace radical {
+
+namespace {
+
+// Ref-counted intern pool for CompactName: repeated scene/prefab names share one heap block, and
+// entries are freed when their last CompactName drops them. Allocated once and intentionally
+// leaked at process exit so static destruction order cannot race with global/test Objects.
+struct NameInternPool {
+    std::mutex mtx;
+    std::unordered_map<std::string_view, CompactName::Entry*> by_text;
+};
+
+NameInternPool& name_pool() {
+    static NameInternPool* p = new NameInternPool();
+    return *p;
+}
+
+}  // namespace
+
+CompactName::Entry* CompactName::intern_acquire(const char* s, size_t n) {
+    if (!s || n == 0) return nullptr;
+    NameInternPool& pool = name_pool();
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    std::string_view sv(s, n);
+    if (auto it = pool.by_text.find(sv); it != pool.by_text.end()) {
+        ++it->second->refs;
+        return it->second;
+    }
+    const size_t bytes = offsetof(Entry, data) + n + 1;
+    auto* e = static_cast<Entry*>(std::malloc(bytes));
+    if (!e) throw std::bad_alloc();
+    e->refs = 1;
+    e->len = uint32_t(n);
+    std::memcpy(e->data, s, n);
+    e->data[n] = '\0';
+    try {
+        pool.by_text.emplace(std::string_view(e->data, e->len), e);
+    } catch (...) {
+        std::free(e);
+        throw;
+    }
+    return e;
+}
+
+CompactName::Entry* CompactName::intern_retain(Entry* e) {
+    if (!e) return nullptr;
+    NameInternPool& pool = name_pool();
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    ++e->refs;
+    return e;
+}
+
+void CompactName::intern_release(Entry* e) {
+    if (!e) return;
+    NameInternPool& pool = name_pool();
+    std::lock_guard<std::mutex> lock(pool.mtx);
+    if (--e->refs == 0) {
+        pool.by_text.erase(std::string_view(e->data, e->len));
+        std::free(e);
+    }
+}
 
 namespace {
 
@@ -1221,6 +1283,15 @@ ObjectTableMemory object_table_memory() {
     if (!g_moved.empty() || g_moved.bucket_count() > 0) {
         m.moved.add_repeated(g_moved.size(), sizeof(void*) + sizeof(std::pair<const int32_t, Object*>));
         m.moved.add(g_moved.bucket_count() * sizeof(void*));
+    }
+    {
+        NameInternPool& pool = name_pool();
+        std::lock_guard<std::mutex> plock(pool.mtx);
+        if (!pool.by_text.empty() || pool.by_text.bucket_count() > 0) {
+            m.slots.add_repeated(pool.by_text.size(),
+                                 sizeof(void*) + sizeof(std::pair<const std::string_view, CompactName::Entry*>));
+            m.slots.add(pool.by_text.bucket_count() * sizeof(void*));
+        }
     }
     return m;
 }
