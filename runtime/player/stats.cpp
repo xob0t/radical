@@ -9,21 +9,33 @@
 #include <iterator>
 #include <map>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
+#include "animation/data.h"
+#include "assets/asset_objects.h"
+#include "assets/assets.h"
 #include "audio/audio.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/object.h"
 #include "core/platform.h"
 #include "core/profile.h"
+#include "particles/particles.h"
+#include "physics2d/physics2d.h"
 #include "player/frame_record.h"
 #include "render/geometry_pool.h"
+#include "render/line.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/sprite.h"
 #include "render/texture_pack.h"
 #include "render/texture_subst.h"
+#include "render/tilemap.h"
+#include "render/ui.h"
 #include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
+#include "serialize/pooled_fs.h"
 
 namespace radical::player::stats {
 
@@ -107,6 +119,421 @@ size_t texture_device_bytes(const gfx::Texture* t) {
     return total;
 }
 
+void add_property_sheet_bytes(const render::PropertySheet& ps, HeapBytes& h) {
+    h.add(ps.all().capacity() * sizeof(std::pair<int32_t, render::PropValue>));
+    for (const auto& kv : ps.all()) h.add(kv.second.array.capacity() * sizeof(float));
+}
+
+void add_renderer_base_bytes(const render::Renderer* r, HeapBytes& h) { r->add_renderer_memory(h); }
+
+void add_curve_bytes(const particles::Curve& c, HeapBytes& h) {
+    h.add(c.keys.capacity() * sizeof(NativeKeyframe));
+    h.add(c.segs.capacity() * sizeof(particles::Curve::Seg));
+}
+
+void add_minmax_curve_bytes(const particles::MinMaxCurve& c, HeapBytes& h) {
+    if (!c.curves) return;
+    const auto& cv = *c.curves.raw();
+    h.add(sizeof(particles::MinMaxCurve::Curves));
+    add_curve_bytes(cv.max_curve, h);
+    if (cv.min_curve) {
+        h.add(sizeof(particles::Curve));
+        add_curve_bytes(*cv.min_curve.raw(), h);
+    }
+}
+
+void add_minmax_gradient_bytes(const particles::MinMaxGradient& g, HeapBytes& h) {
+    if (!g.gradients) return;
+    h.add(sizeof(particles::MinMaxGradient::Gradients));
+    if (g.gradients.raw()->min_gradient) h.add(sizeof(particles::Gradient));
+}
+
+void add_particle_config_bytes(const particles::SystemConfig& c, HeapBytes& h) {
+    h.add(sizeof(particles::SystemConfig));
+    add_minmax_curve_bytes(c.main.start_delay, h);
+    add_minmax_curve_bytes(c.main.start_lifetime, h);
+    add_minmax_curve_bytes(c.main.start_speed, h);
+    add_minmax_curve_bytes(c.main.start_size, h);
+    add_minmax_curve_bytes(c.main.start_size_y, h);
+    add_minmax_curve_bytes(c.main.start_size_z, h);
+    add_minmax_curve_bytes(c.main.start_rotation_x, h);
+    add_minmax_curve_bytes(c.main.start_rotation_y, h);
+    add_minmax_curve_bytes(c.main.start_rotation, h);
+    add_minmax_curve_bytes(c.main.gravity_modifier, h);
+    add_minmax_gradient_bytes(c.main.start_color, h);
+    add_minmax_curve_bytes(c.emission.rate_over_time, h);
+    add_minmax_curve_bytes(c.emission.rate_over_distance, h);
+    h.add(c.emission.bursts.capacity() * sizeof(particles::Burst));
+    for (const auto& b : c.emission.bursts) add_minmax_curve_bytes(b.count, h);
+    add_minmax_curve_bytes(c.shape.radius.speed, h);
+    add_minmax_curve_bytes(c.shape.arc.speed, h);
+    if (const auto* v = c.velocity.raw()) {
+        h.add(sizeof(particles::VelocityModule));
+        add_minmax_curve_bytes(v->x, h);
+        add_minmax_curve_bytes(v->y, h);
+        add_minmax_curve_bytes(v->z, h);
+        add_minmax_curve_bytes(v->orbital_x, h);
+        add_minmax_curve_bytes(v->orbital_y, h);
+        add_minmax_curve_bytes(v->orbital_z, h);
+        add_minmax_curve_bytes(v->offset_x, h);
+        add_minmax_curve_bytes(v->offset_y, h);
+        add_minmax_curve_bytes(v->offset_z, h);
+        add_minmax_curve_bytes(v->radial, h);
+        add_minmax_curve_bytes(v->speed_modifier, h);
+    }
+    if (const auto* l = c.limit_velocity.raw()) {
+        h.add(sizeof(particles::LimitVelocityModule));
+        add_minmax_curve_bytes(l->x, h);
+        add_minmax_curve_bytes(l->y, h);
+        add_minmax_curve_bytes(l->z, h);
+        add_minmax_curve_bytes(l->magnitude, h);
+        add_minmax_curve_bytes(l->drag, h);
+    }
+    if (const auto* f = c.force.raw()) {
+        h.add(sizeof(particles::ForceModule));
+        add_minmax_curve_bytes(f->x, h);
+        add_minmax_curve_bytes(f->y, h);
+        add_minmax_curve_bytes(f->z, h);
+    }
+    if (const auto* iv = c.inherit_velocity.raw()) {
+        h.add(sizeof(particles::InheritVelocityModule));
+        add_minmax_curve_bytes(iv->curve, h);
+    }
+    if (const auto* cm = c.color.raw()) {
+        h.add(sizeof(particles::ColorModule));
+        add_minmax_gradient_bytes(cm->gradient, h);
+    }
+    if (const auto* cm = c.color_by_speed.raw()) {
+        h.add(sizeof(particles::ColorBySpeedModule));
+        add_minmax_gradient_bytes(cm->gradient, h);
+    }
+    if (const auto* s = c.size.raw()) {
+        h.add(sizeof(particles::SizeModule));
+        add_minmax_curve_bytes(s->x, h);
+        add_minmax_curve_bytes(s->y, h);
+        add_minmax_curve_bytes(s->z, h);
+    }
+    if (const auto* s = c.size_by_speed.raw()) {
+        h.add(sizeof(particles::SizeBySpeedModule));
+        add_minmax_curve_bytes(s->x, h);
+        add_minmax_curve_bytes(s->y, h);
+        add_minmax_curve_bytes(s->z, h);
+    }
+    if (const auto* r = c.rotation.raw()) {
+        h.add(sizeof(particles::RotationModule));
+        add_minmax_curve_bytes(r->x, h);
+        add_minmax_curve_bytes(r->y, h);
+        add_minmax_curve_bytes(r->z, h);
+    }
+    if (const auto* r = c.rotation_by_speed.raw()) {
+        h.add(sizeof(particles::RotationBySpeedModule));
+        add_minmax_curve_bytes(r->x, h);
+        add_minmax_curve_bytes(r->y, h);
+        add_minmax_curve_bytes(r->z, h);
+    }
+    if (const auto* n = c.noise.raw()) {
+        h.add(sizeof(particles::NoiseModule));
+        add_minmax_curve_bytes(n->strength, h);
+        add_minmax_curve_bytes(n->strength_y, h);
+        add_minmax_curve_bytes(n->strength_z, h);
+        add_minmax_curve_bytes(n->scroll_speed, h);
+        add_minmax_curve_bytes(n->position_amount, h);
+        add_minmax_curve_bytes(n->rotation_amount, h);
+        add_minmax_curve_bytes(n->size_amount, h);
+    }
+    if (const auto* ts = c.texture_sheet.raw()) {
+        h.add(sizeof(particles::TextureSheetModule));
+        add_minmax_curve_bytes(ts->frame_over_time, h);
+        add_minmax_curve_bytes(ts->start_frame, h);
+        h.add(ts->sprite_ids.capacity() * sizeof(int32_t));
+    }
+    if (const auto* sub = c.sub_emitters.raw()) {
+        h.add(sizeof(particles::SubEmittersModule));
+        h.add(sub->emitters.capacity() * sizeof(particles::SubEmitter));
+    }
+}
+
+HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& seen_shared) {
+    HeapBytes h;
+    h.add(string_heap_bytes(o->name));
+    switch (o->class_id) {
+        case ClassID::GameObject: {
+            const auto* go = static_cast<const GameObject*>(o);
+            h.add(sizeof(GameObject));
+            h.add(go->components.capacity() * sizeof(Component*));
+            break;
+        }
+        case ClassID::Transform: {
+            const auto* t = static_cast<const Transform*>(o);
+            h.add(sizeof(Transform));
+            h.add(t->children.capacity() * sizeof(Transform*));
+            break;
+        }
+        case ClassID::RectTransform: {
+            const auto* t = static_cast<const RectTransform*>(o);
+            h.add(sizeof(RectTransform));
+            h.add(t->children.capacity() * sizeof(Transform*));
+            break;
+        }
+        case ClassID::MonoBehaviour:
+            h.add(sizeof(MonoBehaviour));
+            break;
+        case ClassID::MonoScript: {
+            const auto* ms = static_cast<const MonoScript*>(o);
+            h.add(sizeof(MonoScript));
+            h.add(string_heap_bytes(ms->class_name));
+            h.add(string_heap_bytes(ms->name_space));
+            h.add(string_heap_bytes(ms->assembly_name));
+            break;
+        }
+        case ClassID::Camera:
+            h.add(sizeof(Camera));
+            break;
+        case ClassID::Animator:
+            h.add(sizeof(Animator));
+            break;
+        case ClassID::PlayableDirector: {
+            const auto* pd = static_cast<const PlayableDirector*>(o);
+            h.add(sizeof(PlayableDirector));
+            h.add(pd->scene_bindings.capacity() * sizeof(PlayableDirector::SceneBinding));
+            h.add(pd->exposed_references.capacity() * sizeof(PlayableDirector::ExposedReference));
+            h.add(pd->activation_tracks.capacity() * sizeof(PlayableDirector::ActivationTrackState));
+            for (const auto& at : pd->activation_tracks)
+                h.add(at.clips.capacity() * sizeof(PlayableDirector::ActivationTrackState::Clip));
+            h.add(pd->animation_tracks.capacity() * sizeof(PlayableDirector::AnimationTrackState));
+            for (const auto& at : pd->animation_tracks) {
+                h.add(at.layers.capacity() * sizeof(std::vector<PlayableDirector::AnimationClipState>));
+                for (const auto& l : at.layers) h.add(l.capacity() * sizeof(PlayableDirector::AnimationClipState));
+            }
+            break;
+        }
+        case ClassID::AnimationClip: {
+            const auto* clip = static_cast<const AnimationClip*>(o);
+            h.add(sizeof(AnimationClip));
+            if (clip->data && seen_shared.insert(clip->data.get()).second) {
+                const anim::ClipData& d = *clip->data;
+                h.add(sizeof(anim::ClipData));
+                h.add(d.seg_begin.capacity() * sizeof(uint32_t));
+                h.add(d.segs.capacity() * sizeof(anim::Segment));
+                h.add(d.dense.capacity() * sizeof(float));
+                h.add(d.constants.capacity() * sizeof(float));
+                h.add(d.bindings.capacity() * sizeof(anim::Binding));
+                h.add(d.events.capacity() * sizeof(anim::Event));
+                for (const auto& e : d.events) {
+                    h.add(string_heap_bytes(e.function));
+                    h.add(string_heap_bytes(e.string_param));
+                }
+                h.add(d.pptrs.capacity() * sizeof(anim::ClipData::PPtrRef));
+                h.add(d.pptr_ids.capacity() * sizeof(int32_t));
+                h.add(d.pptr_resolved.capacity() * sizeof(uint8_t));
+            }
+            break;
+        }
+        case ClassID::AnimatorController:
+        case ClassID::AnimatorOverrideController: {
+            const auto* ctrl = static_cast<const RuntimeAnimatorController*>(o);
+            h.add(sizeof(RuntimeAnimatorController));
+            h.add(ctrl->clips.capacity() * sizeof(AnimationClip*));
+            h.add(ctrl->overrides.capacity() * sizeof(std::pair<AnimationClip*, AnimationClip*>));
+            if (ctrl->data && seen_shared.insert(ctrl->data.get()).second) {
+                const anim::ControllerData& d = *ctrl->data;
+                h.add(sizeof(anim::ControllerData));
+                h.add(d.layers.capacity() * sizeof(anim::Layer));
+                h.add(d.state_machines.capacity() * sizeof(anim::StateMachine));
+                for (const auto& sm : d.state_machines) {
+                    h.add(sm.states.capacity() * sizeof(anim::State));
+                    for (const auto& st : sm.states) {
+                        h.add(st.blend_tree_index.capacity() * sizeof(int32_t));
+                        h.add(st.blend_trees.capacity() * sizeof(anim::BlendTree));
+                        h.add(st.transitions.capacity() * sizeof(anim::Transition));
+                    }
+                    h.add(sm.any_state.capacity() * sizeof(anim::Transition));
+                }
+                h.add(d.parameters.capacity() * sizeof(anim::Parameter));
+                h.add(d.names.bucket_count() * sizeof(void*));
+                for (const auto& kv : d.names) {
+                    h.add(sizeof(void*) + sizeof(std::pair<const uint32_t, std::string>));
+                    h.add(string_heap_bytes(kv.second));
+                }
+            }
+            break;
+        }
+        case ClassID::TextAsset: {
+            const auto* t = static_cast<const TextAsset*>(o);
+            h.add(sizeof(TextAsset));
+            h.add(string_heap_bytes(t->bytes));
+            break;
+        }
+        case ClassID::AudioClip: {
+            const auto* c = static_cast<const AudioClip*>(o);
+            h.add(sizeof(AudioClip));
+            h.add(string_heap_bytes(c->resource.path));
+            break;
+        }
+        case ClassID::AudioSource:
+            h.add(sizeof(audio::AudioSourceComponent));
+            break;
+        case ClassID::Texture2D: {
+            const auto* t = static_cast<const render::Texture2D*>(o);
+            h.add(sizeof(render::Texture2D));
+            h.add(t->pixels.capacity());
+            break;
+        }
+        case ClassID::RenderTexture:
+            h.add(sizeof(render::RenderTexture));
+            break;
+        case ClassID::Mesh:
+            return static_cast<const render::Mesh*>(o)->native_bytes();
+        case ClassID::Material: {
+            const auto* m = static_cast<const render::Material*>(o);
+            h.add(sizeof(render::Material));
+            add_property_sheet_bytes(m->props, h);
+            h.add(m->keywords.capacity() * sizeof(std::string));
+            for (const auto& k : m->keywords) h.add(string_heap_bytes(k));
+            break;
+        }
+        case ClassID::Shader:
+            h.add(sizeof(render::Shader));
+            break;
+        case ClassID::Sprite: {
+            const auto* s = static_cast<const render::Sprite*>(o);
+            h.add(sizeof(render::Sprite));
+            h.add(s->secondary_textures.capacity() * sizeof(render::Sprite::SecondaryTexture));
+            for (const auto& st : s->secondary_textures) h.add(string_heap_bytes(st.name));
+            h.add(s->positions.capacity() * sizeof(Vector3));
+            h.add(s->uvs.capacity() * sizeof(Vector2));
+            h.add(s->indices.capacity() * sizeof(uint16_t));
+            break;
+        }
+        case ClassID::SpriteRenderer: {
+            const auto* r = static_cast<const render::SpriteRenderer*>(o);
+            h.add(sizeof(render::SpriteRenderer));
+            add_renderer_base_bytes(r, h);
+            break;
+        }
+        case ClassID::MeshRenderer: {
+            const auto* r = static_cast<const render::MeshRenderer*>(o);
+            h.add(sizeof(render::MeshRenderer));
+            add_renderer_base_bytes(r, h);
+            break;
+        }
+        case ClassID::MeshFilter:
+            h.add(sizeof(render::MeshFilter));
+            break;
+        case ClassID::SpriteMask: {
+            const auto* r = static_cast<const render::SpriteMask*>(o);
+            h.add(sizeof(render::SpriteMask));
+            add_renderer_base_bytes(r, h);
+            break;
+        }
+        case ClassID::SpriteShapeRenderer: {
+            const auto* r = static_cast<const render::SpriteShapeRenderer*>(o);
+            h.add(sizeof(render::SpriteShapeRenderer));
+            add_renderer_base_bytes(r, h);
+            h.add(r->indices.capacity() * sizeof(uint16_t));
+            h.add(r->positions.capacity() * sizeof(Vector3));
+            h.add(r->uv0.capacity() * sizeof(Vector2));
+            h.add(r->normals.capacity() * sizeof(Vector3));
+            h.add(r->tangents.capacity() * sizeof(Vector4));
+            h.add(r->colors.capacity() * sizeof(render::SpriteShapeRenderer::Rgba8));
+            h.add(r->segments.capacity() * sizeof(render::SpriteShapeRenderer::Segment));
+            h.add(r->sprites.capacity() * sizeof(render::Sprite*));
+            break;
+        }
+        case ClassID::LineRenderer: {
+            const auto* r = static_cast<const render::LineRenderer*>(o);
+            h.add(sizeof(render::LineRenderer));
+            add_renderer_base_bytes(r, h);
+            h.add(r->positions.capacity() * sizeof(Vector3));
+            add_curve_bytes(r->width_curve, h);
+            break;
+        }
+        case ClassID::TrailRenderer: {
+            const auto* r = static_cast<const render::TrailRenderer*>(o);
+            h.add(sizeof(render::TrailRenderer));
+            add_renderer_base_bytes(r, h);
+            add_curve_bytes(r->width_curve, h);
+            break;
+        }
+        case ClassID::CanvasRenderer: {
+            const auto* r = static_cast<const render::CanvasRenderer*>(o);
+            h.add(sizeof(render::CanvasRenderer));
+            if (const auto* d = r->data()) {
+                h.add(sizeof(render::CanvasRenderer::Data));
+                h.add(d->materials.capacity() * sizeof(render::Material*));
+                h.add(d->pop_materials.capacity() * sizeof(render::Material*));
+                h.add(d->secondary_textures.capacity() * sizeof(render::CanvasRenderer::SecondaryTexture));
+                h.add(d->mesh_data.channels.capacity() * sizeof(render::CanvasMesh::Channel));
+                for (const auto& c : d->mesh_data.channels) h.add(c.data.capacity());
+                h.add(d->mesh_data.submeshes.capacity() * sizeof(render::CanvasMesh::SubMesh));
+                for (const auto& s : d->mesh_data.submeshes) h.add(s.data.capacity());
+            }
+            break;
+        }
+        case ClassID::Canvas:
+            h.add(sizeof(render::Canvas));
+            break;
+        case ClassID::CanvasGroup:
+            h.add(sizeof(render::CanvasGroup));
+            break;
+        case ClassID::ParticleSystem: {
+            const auto* ps = static_cast<const particles::ParticleSystem*>(o);
+            h.add(sizeof(particles::ParticleSystem));
+            h.add(ps->particles.capacity() * sizeof(particles::Particle));
+            h.add(ps->burst_cycles_done.capacity() * sizeof(int32_t));
+            h.add(ps->sub_instances.capacity() * sizeof(particles::SubInstance));
+            if (ps->config && seen_shared.insert(ps->config.get()).second)
+                add_particle_config_bytes(*ps->config, h);
+            break;
+        }
+        case ClassID::ParticleSystemRenderer: {
+            const auto* r = static_cast<const particles::ParticleSystemRenderer*>(o);
+            h.add(sizeof(particles::ParticleSystemRenderer));
+            add_renderer_base_bytes(r, h);
+            break;
+        }
+        case ClassID::Rigidbody2D:
+            h.add(sizeof(physics2d::Rigidbody2D));
+            break;
+        case ClassID::CircleCollider2D:
+        case ClassID::PolygonCollider2D:
+        case ClassID::BoxCollider2D:
+        case ClassID::CompositeCollider2D:
+        case ClassID::EdgeCollider2D:
+        case ClassID::CapsuleCollider2D: {
+            const auto* c = static_cast<const physics2d::Collider2D*>(o);
+            h.add(sizeof(physics2d::Collider2D));
+            h.add(c->paths.capacity() * sizeof(std::vector<Vector2>));
+            for (const auto& p : c->paths) h.add(p.capacity() * sizeof(Vector2));
+            h.add(c->points.capacity() * sizeof(Vector2));
+            h.add(c->fixtures.capacity() * sizeof(b2Fixture*));
+            break;
+        }
+        case ClassID::PhysicsMaterial2D:
+            h.add(sizeof(physics2d::PhysicsMaterial2D));
+            break;
+        case ClassID::Grid:
+            h.add(sizeof(render::Grid));
+            break;
+        case ClassID::Tilemap:
+            h.add(sizeof(render::Tilemap));
+            break;
+        case ClassID::TilemapRenderer: {
+            const auto* r = static_cast<const render::TilemapRenderer*>(o);
+            h.add(sizeof(render::TilemapRenderer));
+            add_renderer_base_bytes(r, h);
+            break;
+        }
+        case ClassID::Placeholder:
+            h.add(sizeof(Placeholder));
+            break;
+        default:
+            h.add(sizeof(Object));
+            break;
+    }
+    return h;
+}
+
 void log_memory(const char* when) {
     // A figure that can't be read is logged as "unavailable", never as 0 MiB.
     auto figure = [](bool ok, double bytes) {
@@ -117,19 +544,23 @@ void log_memory(const char* when) {
     };
     const platform::ProcessMemory pm = platform::process_memory();
     if (pm.private_bytes < 0 || pm.working_set < 0) {
-        static bool warned = false;
-        if (!warned) RWARN("mem", "%s: process figures unavailable", platform::process_memory_error().c_str());
-        warned = true;
+        RWARN_ONCE("mem", "%s: process figures unavailable", platform::process_memory_error().c_str());
     }
     int64_t gc_heap = il2cpp::il2cpp_gc_get_heap_size ? il2cpp::il2cpp_gc_get_heap_size() : -1;
     int64_t gc_used = il2cpp::il2cpp_gc_get_used_size ? il2cpp::il2cpp_gc_get_used_size() : -1;
 
     std::map<ClassID, int> count;
+    std::map<ClassID, HeapBytes> class_bytes;
+    HeapBytes objects_total;
+    std::unordered_set<const void*> seen_shared;
     size_t tex_cpu = 0, tex_dev = 0, rt_dev = 0, mesh_cpu = 0, mesh_dev = 0;
     HeapBytes mesh_native;
     const ObjectSnapshot live_objs = all_objects();
     for (Object* o : live_objs) {
         count[o->class_id]++;
+        HeapBytes ob = object_native_bytes(o, seen_shared);
+        class_bytes[o->class_id].add(ob);
+        objects_total.add(ob);
         switch (o->class_id) {
             case ClassID::Texture2D: {
                 auto* t = static_cast<render::Texture2D*>(o);
@@ -156,6 +587,8 @@ void log_memory(const char* when) {
     render::geometry::Stats gv = render::geometry::stats(gfx::BufferKind::Vertex),
                             gi = render::geometry::stats(gfx::BufferKind::Index);
     mesh_dev = gv.used + gi.used;
+    const ObjectTableMemory otm = object_table_memory();
+    const HeapBytes ot_total = otm.total();
     RLOG("mem",
          "%s: private %s, working set %s, GC heap %s (used %s); objects %zu: "
          "GameObject %d, MonoBehaviour %d, Mesh %d, Texture2D %d, RenderTexture %d, Material %d, Shader %d, "
@@ -172,9 +605,67 @@ void log_memory(const char* when) {
          mib(double(tex_cpu)), mib(double(tex_dev)), mib(double(render::texture_pack::resident_bytes())), mib(double(rt_dev)), mib(double(mesh_cpu)), mib(double(mesh_dev)),
          mib(double(mesh_native.requested)), mesh_native.blocks, mib(double(mesh_native.cost)), blobs.blobs,
          blobs.uploaded, mib(double(blobs.heap.cost)), gv.pages, gi.pages, mib(double(gv.capacity + gi.capacity)),
-         mib(double(object_table_bytes().cost)), (long long)gfx::counters().buffers_live[0],
+         mib(double(ot_total.cost)), (long long)gfx::counters().buffers_live[0],
          (long long)gfx::counters().buffers_live[1],
          mib(double(gfx::counters().buffer_bytes_live[0] + gfx::counters().buffer_bytes_live[1])));
+
+    // Detailed subsystem breakdown (asset index, cached serialized structs/blobs, schemas, object tables, per-class).
+    serialize::AssetDatabase::MemoryStats dbm;
+    if (assets::is_open()) dbm = assets::db().memory_stats();
+    const assets::TableMemoryStats atm = assets::table_memory_stats();
+    const audio::MemoryStats aum = audio::memory_stats();
+    const managed::WrapperCounts wc = managed::wrapper_counts();
+    const double wrapper_bytes = double(wc.slots) * sizeof(void*) + double(wc.handles) * sizeof(void*);
+    const double audio_bytes = double(aum.in_memory_bytes + aum.read_ahead_bytes);
+    const double db_cache_structs_mib = mib(double(dbm.cached_structs.cost));
+    const double db_cache_raw_mib = mib(double(dbm.cached_raw_blobs.cost));
+    const double asset_tables_mib = mib(double(atm.cache.cost + atm.origin.cost + atm.loaded.cost + atm.exec_order.cost));
+    const double field_res_mib = mib(double(atm.field_results.cost));
+    const double objs_mib = mib(double(objects_total.cost));
+    const double objs_req_mib = mib(double(objects_total.requested));
+    const double accounted_mib =
+        mib(double(dbm.file_index.cost + dbm.file_types.cost + dbm.file_read_caches.cost + dbm.schemas.cost +
+                   dbm.programs.cost + dbm.cached_structs.cost + dbm.cached_raw_blobs.cost + dbm.resource_index.cost +
+                   dbm.scratch.cost + atm.cache.cost + atm.origin.cost + atm.loaded.cost + atm.field_results.cost +
+                   atm.exec_order.cost + ot_total.cost + objects_total.cost + blobs.heap.cost)) +
+        mib(audio_bytes + wrapper_bytes) + (gc_heap > 0 ? mib(double(gc_heap)) : 0.0);
+    const double private_mib = pm.private_bytes >= 0 ? mib(double(pm.private_bytes)) : -1.0;
+    const double avg_obj = live_objs.empty() ? 0.0 : double(objects_total.cost) / double(live_objs.size());
+    RLOG("mem",
+         "%s breakdown: asset_index %.2f MiB (%zu objs in %zu files), asset_types %.2f MiB, read_caches %.2f MiB (%zu files), "
+         "schemas %.2f MiB, programs %.2f MiB, resource_idx %.2f MiB, db_scratch %.2f MiB, db_cache_structs %.2f MiB (%zu entries), "
+         "db_cache_raw %.2f MiB (%zu blobs), assets_tables %.2f MiB (cache %.2f + origin %.2f + loaded %.2f + exec %.2f), "
+         "field_results %.2f MiB (%zu), object_tables %.2f MiB (slots %.2f + live %.2f + classes %.2f + moved %.2f/%zu), "
+         "objects %.2f MiB (req %.2f, %zu blks, %.0f B/obj), mesh_blobs %.2f MiB, audio %.2f MiB (%zu clips, %.2f in-mem + %.2f ahead), "
+         "wrappers %.2f MiB (%u/%u slots, %u handles), GC %.2f MiB (used %.2f); accounted %.1f MiB vs private %.1f MiB (delta %.1f MiB)",
+         when, mib(double(dbm.file_index.cost)), dbm.total_indexed_objects, dbm.total_files,
+         mib(double(dbm.file_types.cost)), mib(double(dbm.file_read_caches.cost)), dbm.read_cache_files,
+         mib(double(dbm.schemas.cost)), mib(double(dbm.programs.cost)), mib(double(dbm.resource_index.cost)),
+         mib(double(dbm.scratch.cost)), db_cache_structs_mib, dbm.cached_objects, db_cache_raw_mib, dbm.cached_raw_count,
+         asset_tables_mib, mib(double(atm.cache.cost)), mib(double(atm.origin.cost)), mib(double(atm.loaded.cost)),
+         mib(double(atm.exec_order.cost)), field_res_mib, atm.field_result_count, mib(double(ot_total.cost)),
+         mib(double(otm.slots.cost)), mib(double(otm.live.cost)), mib(double(otm.classes.cost)),
+         mib(double(otm.moved.cost)), otm.moved_count, objs_mib, objs_req_mib, objects_total.blocks, avg_obj,
+         mib(double(blobs.heap.cost)), mib(audio_bytes), aum.clips_ready, mib(double(aum.in_memory_bytes)),
+         mib(double(aum.read_ahead_bytes)), mib(wrapper_bytes), wc.kept, wc.slots, wc.handles,
+         gc_heap > 0 ? mib(double(gc_heap)) : 0.0, gc_used > 0 ? mib(double(gc_used)) : 0.0, accounted_mib,
+         private_mib, private_mib >= 0 ? private_mib - accounted_mib : 0.0);
+
+    std::vector<std::pair<ClassID, HeapBytes>> ranked(class_bytes.begin(), class_bytes.end());
+    std::sort(ranked.begin(), ranked.end(),
+              [](const auto& a, const auto& b) { return a.second.cost > b.second.cost; });
+    std::string cls_line;
+    const size_t limit = std::min<size_t>(12, ranked.size());
+    for (size_t i = 0; i < limit; i++) {
+        const ClassID cid = ranked[i].first;
+        const HeapBytes& hb = ranked[i].second;
+        const int n = count[cid];
+        char entry[128];
+        std::snprintf(entry, sizeof entry, "%s%s %d (%.2f MiB, %.0f B/obj, %zu blks)", i ? ", " : "",
+                      class_id_name(cid), n, mib(double(hb.cost)), n > 0 ? double(hb.cost) / double(n) : 0.0, hb.blocks);
+        cls_line += entry;
+    }
+    RLOG("mem", "%s classes: %s", when, cls_line.c_str());
 }
 
 // O(1) periodic memory line during gameplay: avoids walking 150k+ live Objects, Mesh::native_bytes(),
@@ -235,6 +726,7 @@ void log_draws(int first, int last) {
 
 // The record's end, and the texture pack's per-frame summary line.
 void end_record() {
+    serialize::log_descriptor_stats("end of run");
     if (render::texture_pack::active()) {
         if (g_load_counts.empty()) {
             RLOG("stats", "texture-pack per frame: no frame loaded a page");
@@ -386,6 +878,7 @@ void frame_end(int frame, double work_seconds) {
     for (int f : kStartupFrames)
         if (frame == f) {
             RLOG("stats", "start-up: frame %d ended %.0f ms after the process started", frame, platform::process_age_ms());
+            serialize::log_descriptor_stats(("frame " + std::to_string(frame) + " end").c_str());
             profile::log(("frame " + std::to_string(frame) + " end").c_str());
         }
     if (g_window_first < 0) g_window_first = frame;

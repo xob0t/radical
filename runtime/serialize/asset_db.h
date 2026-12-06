@@ -24,6 +24,10 @@ struct ObjectHandle {
     SerializedFile* file = nullptr;
     const ObjectInfo* info = nullptr;
     explicit operator bool() const { return file && info; }
+    int64_t path_id() const { return info->path_id; }
+    int32_t class_id() const { return file->object_class_id(*info); }
+    uint64_t offset() const { return file->object_offset(*info); }
+    uint32_t size() const { return file->object_size(*info); }
 };
 
 class AssetDatabase {
@@ -56,16 +60,19 @@ public:
     // fails to read.
     template <class T>
     const T* get(ObjectHandle h) {
-        if (!h || h.info->class_id != T::kClassId) return nullptr;
+        if (!h || h.class_id() != T::kClassId) return nullptr;
         auto it = cache_.find(h.info);
         if (it != cache_.end()) return static_cast<const T*>(it->second.ptr);
         T* obj = new T();
         if (!load_into(h, T::kFields, obj, remainder_of(obj))) {
             delete obj;
-            cache_[h.info] = Cached{nullptr, nullptr};
+            cache_[h.info] = Cached{nullptr, nullptr, nullptr};
             return nullptr;
         }
-        cache_[h.info] = Cached{obj, [](void* p) { delete static_cast<T*>(p); }};
+        cache_[h.info] = Cached{obj, [](void* p) { delete static_cast<T*>(p); },
+                                [](const void* p, HeapBytes& structs, HeapBytes& raw_blobs) {
+                                    cached_memory_of(static_cast<const T*>(p), structs, raw_blobs);
+                                }};
         return obj;
     }
     template <class T>
@@ -76,6 +83,13 @@ public:
     // Loads into a caller-owned struct, uncached. remainder (optional) receives the bytes the
     // program didn't consume (MonoBehaviour managed fields).
     bool load_into(ObjectHandle h, const FieldTable& table, void* out, std::vector<uint8_t>* remainder = nullptr);
+    // Typed uncached load into a caller-owned struct. Prefer this over get<T>() for one-shot
+    // factories so deserialized staging structs and raw MonoBehaviour payloads aren't pinned in cache_.
+    template <class T>
+    bool load(ObjectHandle h, T& out, bool with_remainder = true) {
+        if (!h || h.class_id() != T::kClassId) return false;
+        return load_into(h, T::kFields, &out, with_remainder ? remainder_of(&out) : nullptr);
+    }
     // The compiled program for an object's type and a table (cached; null if no layout).
     const Program* program(SerializedFile* f, const ObjectInfo& o, const FieldTable& table, bool quiet = false);
 
@@ -101,11 +115,94 @@ public:
     // (or all entries when `path` is empty).
     std::vector<ObjectHandle> find_resources_prefix(const std::string& path);
 
+    struct MemoryStats {
+        HeapBytes file_index;
+        HeapBytes file_types;
+        HeapBytes file_read_caches;
+        HeapBytes schemas;
+        HeapBytes programs;
+        HeapBytes cached_structs;
+        HeapBytes cached_raw_blobs;
+        HeapBytes resource_index;
+        HeapBytes scratch;
+        size_t total_files = 0;
+        size_t read_cache_files = 0;
+        size_t total_indexed_objects = 0;
+        size_t cached_objects = 0;
+        size_t cached_raw_count = 0;
+    };
+    MemoryStats memory_stats() const;
+
 private:
     struct Cached {
         void* ptr;
         void (*del)(void*);
+        void (*mem)(const void*, HeapBytes&, HeapBytes&);
     };
+    template <class T>
+    static void cached_memory_of(const T*, HeapBytes& structs, HeapBytes&) {
+        structs.add(sizeof(T));
+    }
+    static void cached_memory_of(const unity::GameObject* o, HeapBytes& structs, HeapBytes&) {
+        structs.add(sizeof(unity::GameObject));
+        structs.add(o->components.capacity() * sizeof(unity::PPtr));
+        structs.add(string_heap_bytes(o->name));
+    }
+    static void cached_memory_of(const unity::Transform* o, HeapBytes& structs, HeapBytes&) {
+        structs.add(sizeof(unity::Transform));
+        structs.add(o->children.capacity() * sizeof(unity::PPtr));
+    }
+    static void cached_memory_of(const unity::RectTransform* o, HeapBytes& structs, HeapBytes&) {
+        structs.add(sizeof(unity::RectTransform));
+        structs.add(o->children.capacity() * sizeof(unity::PPtr));
+    }
+    static void cached_memory_of(const unity::PlayableDirector* o, HeapBytes& structs, HeapBytes&) {
+        structs.add(sizeof(unity::PlayableDirector));
+        structs.add(o->scene_bindings.capacity() * sizeof(unity::PlayableDirector::Binding));
+        structs.add(o->exposed_references.references.capacity() * sizeof(unity::PlayableDirector::ExposedReference));
+        for (const auto& e : o->exposed_references.references) structs.add(string_heap_bytes(e.name));
+    }
+    static void cached_memory_of(const unity::MonoBehaviour* o, HeapBytes& structs, HeapBytes& raw_blobs) {
+        structs.add(sizeof(unity::MonoBehaviour));
+        structs.add(string_heap_bytes(o->name));
+        raw_blobs.add(o->raw.capacity());
+    }
+    static void cached_memory_of(const unity::MonoScript* o, HeapBytes& structs, HeapBytes&) {
+        structs.add(sizeof(unity::MonoScript));
+        structs.add(string_heap_bytes(o->name));
+        structs.add(string_heap_bytes(o->class_name));
+        structs.add(string_heap_bytes(o->name_space));
+        structs.add(string_heap_bytes(o->assembly_name));
+    }
+    static void cached_memory_of(const unity::Texture2D* o, HeapBytes& structs, HeapBytes&) {
+        structs.add(sizeof(unity::Texture2D));
+        structs.add(string_heap_bytes(o->name));
+        structs.add(string_heap_bytes(o->stream_data.path));
+    }
+    static void cached_memory_of(const unity::Material* o, HeapBytes& structs, HeapBytes&) {
+        structs.add(sizeof(unity::Material));
+        structs.add(string_heap_bytes(o->name));
+        structs.add(string_heap_bytes(o->shader_keywords));
+        structs.add(o->valid_keywords.capacity() * sizeof(std::string));
+        for (const auto& k : o->valid_keywords) structs.add(string_heap_bytes(k));
+        structs.add(o->tex_envs.capacity() * sizeof(unity::Material::TexProp));
+        for (const auto& p : o->tex_envs) structs.add(string_heap_bytes(p.name));
+        structs.add(o->ints.capacity() * sizeof(unity::Material::IntProp));
+        for (const auto& p : o->ints) structs.add(string_heap_bytes(p.name));
+        structs.add(o->floats.capacity() * sizeof(unity::Material::FloatProp));
+        for (const auto& p : o->floats) structs.add(string_heap_bytes(p.name));
+        structs.add(o->colors.capacity() * sizeof(unity::Material::ColorProp));
+        for (const auto& p : o->colors) structs.add(string_heap_bytes(p.name));
+    }
+    static void cached_memory_of(const unity::Shader* o, HeapBytes& structs, HeapBytes&) {
+        structs.add(sizeof(unity::Shader));
+        structs.add(string_heap_bytes(o->name));
+    }
+    static void cached_memory_of(const unity::ResourceManager* o, HeapBytes& structs, HeapBytes&) {
+        structs.add(sizeof(unity::ResourceManager));
+        structs.add(o->container.capacity() * sizeof(unity::ResourceManager::Entry));
+        for (const auto& e : o->container) structs.add(string_heap_bytes(e.path));
+    }
     template <class T>
     static std::vector<uint8_t>* remainder_of(T*) { return nullptr; }
     static std::vector<uint8_t>* remainder_of(unity::MonoBehaviour* m) { return &m->raw; }

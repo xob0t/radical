@@ -22,18 +22,16 @@
 #include "render/renderer.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
+#include "bindings/marshal.h"
 #include "scripting/managed.h"
 #include "core/property_name.h"
 
 using namespace radical;
+using bindings::class_of;
 using managed::BlittableArrayWrapper;
 using managed::ManagedSpanWrapper;
 
 namespace {
-
-Il2CppClass* class_of(Il2CppReflectionType* type) {
-    return type ? il2cpp::il2cpp_class_from_system_type(type) : nullptr;
-}
 
 GameObject* game_object_of(intptr_t self) {
     Object* o = object_from_ptr(self);
@@ -161,12 +159,12 @@ RADICAL_ICALL("UnityEngine.Object::CurrentThreadIsMainThread()", bool, object_cu
 RADICAL_ICALL("UnityEngine.Object::GetName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               object_get_name, (intptr_t self, ManagedSpanWrapper* ret)) {
     Object* o = object_from_ptr(self);
-    managed::set_out_string(ret, o ? o->name : std::string());
+    managed::set_out_string(ret, o ? o->effective_name() : std::string());
 }
 
 RADICAL_ICALL("UnityEngine.Object::SetName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               object_set_name, (intptr_t self, ManagedSpanWrapper* name)) {
-    if (Object* o = object_from_ptr(self)) o->name = managed::to_utf8(name);
+    if (Object* o = object_from_ptr(self)) o->set_effective_name(managed::to_utf8(name));
 }
 
 RADICAL_ICALL("UnityEngine.Object::get_hideFlags_Injected(System.IntPtr)", int32_t, object_get_hide_flags, (intptr_t self)) {
@@ -176,7 +174,7 @@ RADICAL_ICALL("UnityEngine.Object::get_hideFlags_Injected(System.IntPtr)", int32
 
 RADICAL_ICALL("UnityEngine.Object::set_hideFlags_Injected(System.IntPtr,UnityEngine.HideFlags)", void,
               object_set_hide_flags, (intptr_t self, int32_t flags)) {
-    if (Object* o = object_from_ptr(self)) o->hide_flags = uint32_t(flags);
+    if (Object* o = object_from_ptr(self)) o->hide_flags = uint16_t(flags);
 }
 
 RADICAL_ICALL("UnityEngine.Object::MarkDirty_Injected(System.IntPtr)", void, object_mark_dirty, (intptr_t self)) {}
@@ -347,43 +345,33 @@ RADICAL_ICALL("UnityEngine.GameObject::set_active_Injected(System.IntPtr,System.
 RADICAL_ICALL("UnityEngine.GameObject::get_tag_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               game_object_get_tag, (intptr_t self, ManagedSpanWrapper* ret)) {
     GameObject* go = object_cast<GameObject>(self);
-    managed::set_out_string(ret, go ? go->tag : std::string("Untagged"));
+    managed::set_out_string(ret, go ? go->tag() : tag_from_id(0));
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::set_tag_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               game_object_set_tag, (intptr_t self, ManagedSpanWrapper* value)) {
-    if (GameObject* go = object_cast<GameObject>(self)) go->tag = managed::to_utf8(value);
+    if (GameObject* go = object_cast<GameObject>(self)) go->set_tag(managed::to_utf8(value));
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::CompareTag_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               bool, game_object_compare_tag, (intptr_t self, ManagedSpanWrapper* tag)) {
     GameObject* go = object_cast<GameObject>(self);
-    return go && go->tag == managed::to_utf8(tag);
+    if (!go) return false;
+    const int32_t id = find_tag_id(managed::to_utf8(tag));
+    return id >= 0 && int32_t(go->tag_id) == id;
 }
 
-// TagHandle (Unity 6's CompareTag(TagHandle)): a tag name's id in a table of the names asked for.
-namespace {
-std::vector<std::string>& tag_handles() {
-    static std::vector<std::string> names;
-    return names;
-}
-}  // namespace
-
+// TagHandle (Unity 6's CompareTag(TagHandle)): non-inserting lookup; unknown tags map to ~0u (never matches).
 RADICAL_ICALL("UnityEngine.TagHandle::ExtractTagThrowing_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", uint32_t,
               tag_handle_extract, (ManagedSpanWrapper* tag)) {
-    const std::string name = managed::to_utf8(tag);
-    std::vector<std::string>& names = tag_handles();
-    for (size_t i = 0; i < names.size(); i++)
-        if (names[i] == name) return uint32_t(i);
-    names.push_back(name);
-    return uint32_t(names.size() - 1);
+    const int32_t id = find_tag_id(managed::to_utf8(tag));
+    return id >= 0 ? uint32_t(id) : ~uint32_t(0);
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::CompareTagHandle_Internal_Injected(System.IntPtr,UnityEngine.TagHandle&)", bool,
               game_object_compare_tag_handle, (intptr_t self, uint32_t* handle)) {
     GameObject* go = object_cast<GameObject>(self);
-    const std::vector<std::string>& names = tag_handles();
-    return go && handle && *handle < names.size() && go->tag == names[*handle];
+    return go && handle && uint32_t(go->tag_id) == *handle;
 }
 
 // --- LayerMask: the TagManager's 32 layer names ------------------------------------------------
@@ -805,18 +793,16 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(Sys
     return managed::return_object(cur);
 }
 
-static render::Matrix4 compute_local_to_world(const Transform* t) { return render::transform_local_to_world(t); }
-
 RADICAL_ICALL("UnityEngine.Transform::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               transform_get_l2w, (intptr_t self, render::Matrix4* ret)) {
     Transform* t = object_cast<Transform>(self);
-    if (ret) *ret = compute_local_to_world(t);
+    if (ret) *ret = render::transform_local_to_world(t);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_worldToLocalMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               transform_get_w2l, (intptr_t self, render::Matrix4* ret)) {
     Transform* t = object_cast<Transform>(self);
-    if (ret) *ret = compute_local_to_world(t).inverse();
+    if (ret) *ret = render::transform_world_to_local(t);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::TransformPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
@@ -1301,32 +1287,13 @@ RADICAL_ICALL("UnityEngine.RectOffset::Remove_Injected(System.IntPtr,UnityEngine
 
 namespace {
 
-constexpr int32_t kBlittableNativeOwnedMemory = 3;
-constexpr int32_t kBlittableEmpty = 4;
-
-// BindingsAllocator.NativeOwnedMemory: what `data` points at for DataIsNativeOwnedMemory.
-struct NativeOwnedMemory {
-    void* data;
-};
-
 void anim_curve_get_keys_impl(intptr_t self, BlittableArrayWrapper* ret) {
     if (!ret) return;
-    ret->data = nullptr;
-    ret->size = 0;
-    ret->update_flags = kBlittableEmpty;
+    bindings::fill_blittable_array(ret, nullptr, 0, 0);
     std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(self);
     if (!c) return;
     std::lock_guard<std::mutex> lock(c->mutex);
-    if (c->keys.empty()) return;
-    // One block, freed whole by FreeNativeOwnedMemory: the header, then the keys it points at.
-    const size_t n = c->keys.size();
-    auto* block = static_cast<uint8_t*>(managed::bindings_malloc(sizeof(NativeOwnedMemory) + n * sizeof(NativeKeyframe)));
-    auto* keys = block + sizeof(NativeOwnedMemory);
-    std::memcpy(keys, c->keys.data(), n * sizeof(NativeKeyframe));
-    reinterpret_cast<NativeOwnedMemory*>(block)->data = keys;
-    ret->data = block;
-    ret->size = int32_t(n);
-    ret->update_flags = kBlittableNativeOwnedMemory;
+    bindings::fill_blittable_array(ret, c->keys);
 }
 
 void anim_curve_set_keys_impl(intptr_t self, ManagedSpanWrapper* span) {

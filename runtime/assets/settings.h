@@ -66,8 +66,18 @@ std::string layer_to_name(const Settings& s, int32_t layer);
 // The tag string for a GameObject's m_Tag.
 std::string tag_name(uint16_t tag);
 
-// Sorting layer draw order for a SortingLayer uniqueID (falls back to Default layer's order, or 0).
+// Sorting layer lookups over TagManager.m_SortingLayers.
+// Draw order for a SortingLayer uniqueID (falls back to Default layer's order, or 0).
 int32_t sorting_layer_order(const Settings& s, uint32_t unique_id);
 int32_t sorting_layer_order(uint32_t unique_id);
+// Draw order for a SortingLayer name (0 when unknown).
+int32_t sorting_layer_order_from_name(const Settings& s, const std::string& name);
+int32_t sorting_layer_order_from_name(const std::string& name);
+// Unique ID for a SortingLayer name (0 when unknown).
+int32_t sorting_layer_id(const Settings& s, const std::string& name);
+int32_t sorting_layer_id(const std::string& name);
+// Name for a SortingLayer uniqueID (`fallback` when not in TagManager.m_SortingLayers).
+std::string sorting_layer_name(const Settings& s, int32_t id, const char* fallback = "");
+std::string sorting_layer_name(int32_t id, const char* fallback = "");
 
 }  // namespace radical::assets

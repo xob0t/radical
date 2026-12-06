@@ -260,16 +260,18 @@ const UIPropIds& ui_props() {
 // when its push pass drew, or the stencil reference of every later masked draw is off by one.
 bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Matrix4& canvas_to_world,
                           float inherited_alpha, bool pop_pass) {
-    if (!cr || cr->is_destroyed() || cr->cull || cr->mesh_data.empty()) return false;
-    const auto& mats = pop_pass ? cr->pop_materials : cr->materials;
+    if (!cr || cr->is_destroyed() || cr->cull) return false;
+    const CanvasRenderer::Data* d = cr->data();
+    if (!d || d->mesh_data.empty()) return false;
+    const auto& mats = pop_pass ? d->pop_materials : d->materials;
     if (mats.empty()) return false;
 
     const float eff_a = cr->color.a * inherited_alpha;
     if (!pop_pass && cr->cull_transparent_mesh && eff_a <= 0.0f) return false;
 
-    const CanvasMesh::Channel* pos_ch = cr->mesh_data.find_channel(0);
+    const CanvasMesh::Channel* pos_ch = d->mesh_data.find_channel(0);
     if (!pos_ch || pos_ch->format != gfx::AttribFormat::Float32 || pos_ch->dim < 2) return false;
-    const int32_t vc = cr->mesh_data.vertex_count;
+    const int32_t vc = d->mesh_data.vertex_count;
     const size_t pos_elem = size_t(pos_ch->dim) * 4;
     if (size_t(vc) * pos_elem > pos_ch->data.size()) return false;
 
@@ -288,7 +290,7 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
         xform_pos[size_t(i) * 3 + 2] = cp.z;
     }
 
-    const CanvasMesh::Channel* col_ch = cr->mesh_data.find_channel(3);
+    const CanvasMesh::Channel* col_ch = d->mesh_data.find_channel(3);
     for (int32_t i = 0; i < vc; i++) {
         float c[4];
         read_color(col_ch, i, c);
@@ -303,7 +305,7 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     streams[sc++] = {{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0}, xform_pos.data(), 12,
                      uint32_t(vc)};
     streams[sc++] = {{gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 0}, mul_col.data(), 16, uint32_t(vc)};
-    for (const CanvasMesh::Channel& c : cr->mesh_data.channels) {
+    for (const CanvasMesh::Channel& c : d->mesh_data.channels) {
         if (c.ch == 0 || c.ch == 3 || c.data.empty() || sc >= Mesh::kChannels) continue;
         uint8_t idx = 0;
         gfx::Semantic sem = mesh_channel_semantic(c.ch, idx);
@@ -316,20 +318,20 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     // Scratch reused across draws (submit_transient_draw consumes it synchronously).
     static PropertySheet overrides;
     overrides.clear();
-    Texture* bound_main = (cr->texture && !cr->texture->is_destroyed()) ? cr->texture : nullptr;
+    Texture* bound_main = (d->texture && !d->texture->is_destroyed()) ? d->texture : nullptr;
     if (bound_main) overrides.set_texture(up.main_tex, bound_main);
-    if (cr->alpha_texture && !cr->alpha_texture->is_destroyed()) overrides.set_texture(up.alpha_tex, cr->alpha_texture);
-    for (const auto& st : cr->secondary_textures)
+    if (d->alpha_texture && !d->alpha_texture->is_destroyed()) overrides.set_texture(up.alpha_tex, d->alpha_texture);
+    for (const auto& st : d->secondary_textures)
         if (st.texture && !st.texture->is_destroyed()) overrides.set_texture(property_id(st.name), st.texture);
 
     static const std::vector<std::string> kClipRectKeyword = {"UNITY_UI_CLIP_RECT"};
     const std::vector<std::string>* extra_kw = nullptr;
     if (cr->has_rect_clipping) {
-        const float rect4[4] = {cr->clip_rect.x, cr->clip_rect.y, cr->clip_rect.x + cr->clip_rect.width,
-                                cr->clip_rect.y + cr->clip_rect.height};
+        const float rect4[4] = {d->clip_rect.x, d->clip_rect.y, d->clip_rect.x + d->clip_rect.width,
+                                d->clip_rect.y + d->clip_rect.height};
         overrides.set_vector(up.clip_rect, rect4);
-        overrides.set_float(up.ui_soft_x, cr->clipping_softness.x);
-        overrides.set_float(up.ui_soft_y, cr->clipping_softness.y);
+        overrides.set_float(up.ui_soft_x, d->clipping_softness.x);
+        overrides.set_float(up.ui_soft_y, d->clipping_softness.y);
         extra_kw = &kClipRectKeyword;
     } else {
         const float huge[4] = {-32767.0f, -32767.0f, 32767.0f, 32767.0f};
@@ -339,8 +341,8 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     }
 
     bool drew = false;
-    for (size_t s = 0; s < cr->mesh_data.submeshes.size(); s++) {
-        const CanvasMesh::SubMesh& sm = cr->mesh_data.submeshes[s];
+    for (size_t s = 0; s < d->mesh_data.submeshes.size(); s++) {
+        const CanvasMesh::SubMesh& sm = d->mesh_data.submeshes[s];
         if (sm.index_count == 0 || sm.data.empty()) continue;
         Material* mat = mats[std::min(s, mats.size() - 1)];
         if (!mat || mat->is_destroyed()) continue;
@@ -431,7 +433,7 @@ void walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& can
 
     // Pop instruction (UnityEngine.UI.Mask clears stencil after drawing masked children), only if the push drew:
     // a culled Mask graphic (cullTransparentMesh with alpha 0, a destroyed material) never incremented the stencil.
-    if (pushed && cr->has_pop_instruction && !cr->pop_materials.empty()) {
+    if (pushed && cr->has_pop_instruction && cr->data() && !cr->data()->pop_materials.empty()) {
         draw_canvas_renderer(cr, to_canvas, canvas_to_world, local_alpha, true);
     }
 }
@@ -765,27 +767,36 @@ CanvasRenderer::~CanvasRenderer() {
 }
 
 void CanvasRenderer::set_mesh(Mesh* m) {
-    source_mesh = (m && !m->is_destroyed()) ? m : nullptr;
-    mesh_data.clear();
-    if (!source_mesh || source_mesh->vertex_count() <= 0 || source_mesh->submesh_count() <= 0) return;
+    Mesh* live = (m && !m->is_destroyed()) ? m : nullptr;
+    if (!live) {
+        if (data_) {
+            data_->source_mesh = nullptr;
+            data_->mesh_data.clear();
+        }
+        return;
+    }
+    Data& d = ensure_data();
+    d.source_mesh = live;
+    d.mesh_data.clear();
+    if (d.source_mesh->vertex_count() <= 0 || d.source_mesh->submesh_count() <= 0) return;
 
-    mesh_data.vertex_count = source_mesh->vertex_count();
+    d.mesh_data.vertex_count = d.source_mesh->vertex_count();
     for (int ch = 0; ch < Mesh::kChannels; ch++) {
-        const MeshBlob* b = source_mesh->channel(ch);
+        const MeshBlob* b = d.source_mesh->channel(ch);
         if (!b || !b->size || (b->flags & MeshBlob::kNoCpuData)) continue;
         CanvasMesh::Channel out;
         out.ch = ch;
         out.format = b->format;
         out.dim = b->dim;
         out.data.assign(b->data(), b->data() + b->size);
-        mesh_data.channels.push_back(std::move(out));
+        d.mesh_data.channels.push_back(std::move(out));
     }
-    for (int s = 0; s < source_mesh->submesh_count(); s++) {
-        const MeshBlob* ib = source_mesh->indices(s);
+    for (int s = 0; s < d.source_mesh->submesh_count(); s++) {
+        const MeshBlob* ib = d.source_mesh->indices(s);
         if (!ib || !ib->size || (ib->flags & MeshBlob::kNoCpuData)) continue;
         CanvasMesh::SubMesh sm;
-        sm.topology = source_mesh->topology(s);
-        sm.base_vertex = source_mesh->base_vertex(s);
+        sm.topology = d.source_mesh->topology(s);
+        sm.base_vertex = d.source_mesh->base_vertex(s);
         if (sm.topology == 2) {
             // Convert quads to triangles.
             uint32_t quads = ib->count() / 4;
@@ -806,19 +817,25 @@ void CanvasRenderer::set_mesh(Mesh* m) {
             sm.index_count = ib->count();
             sm.data.assign(ib->data(), ib->data() + ib->size);
         }
-        mesh_data.submeshes.push_back(std::move(sm));
+        d.mesh_data.submeshes.push_back(std::move(sm));
     }
 }
 
 void CanvasRenderer::clear() {
-    source_mesh = nullptr;
-    mesh_data.clear();
-    materials.clear();
-    pop_materials.clear();
     has_pop_instruction = false;
-    texture = nullptr;
-    alpha_texture = nullptr;
-    secondary_textures.clear();
+    if (data_) {
+        if (!has_rect_clipping && data_->clipping_softness.x == 0 && data_->clipping_softness.y == 0) {
+            data_.reset();
+        } else {
+            data_->source_mesh = nullptr;
+            data_->mesh_data.clear();
+            data_->materials.clear();
+            data_->pop_materials.clear();
+            data_->texture = nullptr;
+            data_->alpha_texture = nullptr;
+            data_->secondary_textures.clear();
+        }
+    }
 }
 
 float CanvasRenderer::inherited_alpha() const { return compute_inherited_alpha(game_object); }
@@ -1027,9 +1044,10 @@ void forget_texture_in_ui(const Texture* t) {
     if (!t) return;
     for (Object* o : objects_of_class_raw(ClassID::CanvasRenderer)) {
         auto* cr = static_cast<CanvasRenderer*>(o);
-        if (cr->texture == t) cr->texture = nullptr;
-        if (cr->alpha_texture == t) cr->alpha_texture = nullptr;
-        for (auto& st : cr->secondary_textures)
+        if (!cr->data_) continue;
+        if (cr->data_->texture == t) cr->data_->texture = nullptr;
+        if (cr->data_->alpha_texture == t) cr->data_->alpha_texture = nullptr;
+        for (auto& st : cr->data_->secondary_textures)
             if (st.texture == t) st.texture = nullptr;
     }
 }
@@ -1040,9 +1058,10 @@ void forget_material_in_ui(const Material* m) {
         if (d->m == m) *d = DefaultMaterial{};
     for (Object* o : objects_of_class_raw(ClassID::CanvasRenderer)) {
         auto* cr = static_cast<CanvasRenderer*>(o);
-        for (Material*& slot : cr->materials)
+        if (!cr->data_) continue;
+        for (Material*& slot : cr->data_->materials)
             if (slot == m) slot = nullptr;
-        for (Material*& slot : cr->pop_materials)
+        for (Material*& slot : cr->data_->pop_materials)
             if (slot == m) slot = nullptr;
     }
 }
@@ -1051,7 +1070,7 @@ void forget_mesh_in_ui(const Mesh* m) {
     if (!m) return;
     for (Object* o : objects_of_class_raw(ClassID::CanvasRenderer)) {
         auto* cr = static_cast<CanvasRenderer*>(o);
-        if (cr->source_mesh == m) cr->source_mesh = nullptr;
+        if (cr->data_ && cr->data_->source_mesh == m) cr->data_->source_mesh = nullptr;
     }
 }
 

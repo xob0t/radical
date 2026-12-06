@@ -11,14 +11,13 @@
 // - wrap modes at the end: Hold keeps the last frame (activation on, the pose at the clip's end), None evaluates the
 //   end once, shows its pose and stops (post-playback, binding released), Loop starts over (activation and pose from
 //   the start);
-// - AnimationTrack root curves (main): a clip's root position curve sets the bound Transform's position as recorded,
-//   also on an Animator with applyRootMotion (no root motion under a director);
+// - AnimationTrack root curves and root offsets: a clip's root position curve sets the bound Transform's position as
+//   recorded (including on an Animator with applyRootMotion), and TransformOffset tracks compose track and clip
+//   position/Euler offsets (Z-X-Y order), removeStartOffset, override-track inheritance, and unkeyed root channels;
 // - where a released Animator's Transform ends up: AnimationTracks don't revert, so an Animator without a controller
 //   keeps the last pose after Stop, RebuildGraph, None's end and the director's scene unloading; one with a controller
 //   keeps it until its controller next runs, which writes back what only the tracks animated (Unity's Timeline team on
 //   the forums: "Timeline interrupts the state machine, but returns to it when the timeline completes").
-//   Track and clip offsets (position/rotation), removeStartOffset and override-track offsets come with radical#151:
-//   see the TODO(#151) block at the end of main().
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -28,6 +27,7 @@
 
 #include "animation/animation.h"
 #include "animation/data.h"
+#include "animation/timeline.h"
 #include "core/object.h"
 #include "player/player.h"
 
@@ -292,7 +292,7 @@ int main() {
         player::director_stop(pd);
     }
 
-    // 5. AnimationTrack root curves (no offsets on main).
+    // 5. AnimationTrack root curves and root offsets (track/clip position & Euler, removeStartOffset, override track).
     {
         GameObject* owner = make_go("cutscene");
         Animator* plain = actor("plain");
@@ -312,13 +312,150 @@ int main() {
         animate();
         expect(released(plain) && released(motion), "Stop releases both bindings");
 
-        // TODO(#151): AnimationTrack root offsets. When radical#151 lands, add here, through the parser's composition
-        // (anim::timeline_root_offset) and the same director/actor helpers:
-        // - a track offset (m_Position (0, -7.11, -8)) moves the recorded path by it;
-        // - the track's Euler rotation composed over the clip's (Z-X-Y order) turns the path;
-        // - removeStartOffset plays the path relative to its first frame, under a 90-degree track rotation;
-        // - an override track takes its parent's offset mode and transform and keeps its own clip offsets;
-        // - a position-only clip turns the rest rotation; a rotation-only clip still gets the translation.
+        auto quat_near = [](const Quaternion& a, const Quaternion& b) {
+            return std::fabs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w) > 0.9999f;
+        };
+        auto pos_near = [](const Vector3& a, float x, float y, float z) {
+            return near(a.x, x) && near(a.y, y) && near(a.z, z);
+        };
+        auto apply_offset = [](PlayableDirector::AnimationClipState& c, const anim::TrackOffsetSource& src,
+                               const Vector3& clip_pos, const Vector3& clip_euler, bool remove_start = false) {
+            c.root_offset = anim::timeline_root_offset(src, clip_pos, clip_euler, c.offset_pos, c.offset_rot);
+            c.remove_start = remove_start;
+        };
+
+        // 5a. Track offset moves the recorded path by m_Position.
+        {
+            GameObject* o = make_go("cutscene-offset");
+            Animator* a = actor("actor-offset");
+            PlayableDirector* d = director(2.0, o, nullptr, 0, 0, 0, a, walk);
+            anim::TrackOffsetSource src;
+            src.position = {0.0f, -7.11f, -8.0f};
+            apply_offset(d->animation_tracks[0].layers[0][0], src, {0, 0, 0}, {0, 0, 0});
+            player::director_play(d);
+            player::director_advance(d, 1.0);
+            animate();
+            expect(pos_near(a->game_object->transform()->local_position, 1.0f, -7.11f, -8.0f),
+                   "track offset m_Position (0, -7.11, -8) moves the recorded path");
+            player::director_stop(d);
+        }
+
+        // 5b. Track Euler rotation (Z-X-Y order) composed over the clip's Euler rotation turns the path.
+        {
+            GameObject* o = make_go("cutscene-rot");
+            Animator* a = actor("actor-rot");
+            PlayableDirector* d = director(2.0, o, nullptr, 0, 0, 0, a, walk);
+            anim::TrackOffsetSource src;
+            src.euler = {90.0f, 0.0f, 90.0f};  // Z 90 then X 90: (1,0,0) -> (0,1,0) -> (0,0,1)
+            apply_offset(d->animation_tracks[0].layers[0][0], src, {0, 0, 0}, {0.0f, 90.0f, 0.0f});
+            player::director_play(d);
+            player::director_advance(d, 1.0);  // walk(1) = (1,0,0) -> clip Y 90: (0,0,-1) -> track Z 90, X 90: (0,1,0)
+            animate();
+            expect(pos_near(a->game_object->transform()->local_position, 0.0f, 1.0f, 0.0f),
+                   "track Euler (Z-X-Y) composed over clip Euler turns the recorded path");
+            player::director_stop(d);
+        }
+
+        // 5c. removeStartOffset plays relative to first frame under 90-degree track rotation, and a position-only clip
+        // turns the rest rotation.
+        {
+            auto path_data = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = 0;
+            b.attribute = anim::kTransformPosition;
+            b.type_id = 4;
+            b.curves = 3;
+            b.first_curve = 0;
+            path_data->bindings.push_back(b);
+            add_curve(*path_data, {{0.0f, 1.0f}, {1.0f, 1.0f}});
+            add_curve(*path_data, {{0.0f, 7.0f}, {1.0f, 12.0f}});
+            add_curve(*path_data, {{0.0f, 0.0f}});
+            path_data->has_root_curve = true;
+            path_data->root_binding = 0;
+            path_data->start = 0.0f;
+            path_data->stop = 1.0f;
+            auto* path_clip = new AnimationClip();
+            path_clip->name = "PathOffset";
+            path_clip->length = 1.0f;
+            path_clip->data = std::move(path_data);
+
+            GameObject* o = make_go("cutscene-rso");
+            Animator* a = actor("actor-rso");
+            a->game_object->transform()->local_rotation = anim::euler_degrees({0.0f, 0.0f, 30.0f});
+            PlayableDirector* d = director(1.0, o, nullptr, 0, 0, 0, a, path_clip);
+            anim::TrackOffsetSource src;
+            src.position = {0.0f, -5.0f, 0.0f};
+            src.euler = {0.0f, 0.0f, 90.0f};
+            apply_offset(d->animation_tracks[0].layers[0][0], src, {0, 0, 0}, {0, 0, 0}, true);
+            player::director_play(d);
+            player::director_advance(d, 1.0);
+            animate();
+            // Relative to first frame (1, 7, 0): (0, 5, 0), rotated 90 deg about Z: (-5, 0, 0), plus (0, -5, 0).
+            expect(pos_near(a->game_object->transform()->local_position, -5.0f, -5.0f, 0.0f),
+                   "removeStartOffset plays the path relative to its first frame under a 90-degree track rotation");
+            expect(quat_near(a->game_object->transform()->local_rotation, anim::euler_degrees({0.0f, 0.0f, 120.0f})),
+                   "a position-only clip turns the root's rest rotation by the track offset");
+            player::director_stop(d);
+        }
+
+        // 5d. An override clip composes its parent's offset over its own clip offset (the inheritance itself happens in
+        // player.cpp's parse_animation_track, which this case doesn't run).
+        {
+            GameObject* o = make_go("cutscene-override");
+            Animator* a = actor("actor-override");
+            PlayableDirector* d = director(2.0, o, nullptr, 0, 0, 0, a, walk);
+            anim::TrackOffsetSource parent;
+            parent.position = {10.0f, 0.0f, 0.0f};
+            parent.euler = {0.0f, 0.0f, 90.0f};
+            apply_offset(d->animation_tracks[0].layers[0][0], parent, {0, 0, 0}, {0, 0, 0});
+            PlayableDirector::AnimationClipState ov = d->animation_tracks[0].layers[0][0];
+            apply_offset(ov, parent, {2.0f, 0.0f, 0.0f}, {0, 0, 0});
+            d->animation_tracks[0].layers.push_back({ov});
+            player::director_play(d);
+            player::director_advance(d, 1.0);
+            animate();
+            // Override clip: walk(1) = (1,0,0) + clip offset (2,0,0) = (3,0,0), rotated 90 deg Z = (0,3,0), + (10,0,0).
+            expect(pos_near(a->game_object->transform()->local_position, 10.0f, 3.0f, 0.0f),
+                   "an override clip composes its parent's offset over its own clip offset");
+            player::director_stop(d);
+        }
+
+        // 5e. A rotation-only clip still gets the track's translation from the root's rest position.
+        {
+            auto spin_data = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = 0;
+            b.attribute = anim::kTransformEuler;
+            b.type_id = 4;
+            b.curves = 3;
+            b.first_curve = 0;
+            spin_data->bindings.push_back(b);
+            add_curve(*spin_data, {{0.0f, 0.0f}});
+            add_curve(*spin_data, {{0.0f, 0.0f}});
+            add_curve(*spin_data, {{0.0f, 45.0f}});
+            spin_data->start = 0.0f;
+            spin_data->stop = 1.0f;
+            auto* spin_clip = new AnimationClip();
+            spin_clip->name = "SpinOnly";
+            spin_clip->length = 1.0f;
+            spin_clip->data = std::move(spin_data);
+
+            GameObject* o = make_go("cutscene-spin");
+            Animator* a = actor("actor-spin");
+            a->game_object->transform()->set_local_position({2.0f, 3.0f, 0.0f});
+            PlayableDirector* d = director(1.0, o, nullptr, 0, 0, 0, a, spin_clip);
+            anim::TrackOffsetSource up;
+            up.position = {0.0f, 10.0f, 0.0f};
+            apply_offset(d->animation_tracks[0].layers[0][0], up, {0, 0, 0}, {0, 0, 0});
+            player::director_play(d);
+            player::director_advance(d, 0.5);
+            animate();
+            expect(pos_near(a->game_object->transform()->local_position, 2.0f, 13.0f, 0.0f),
+                   "a rotation-only clip still gets the track translation from the root's rest position");
+            expect(quat_near(a->game_object->transform()->local_rotation, anim::euler_degrees({0.0f, 0.0f, 45.0f})),
+                   "and applies its root rotation curve");
+            player::director_stop(d);
+        }
     }
 
     // 6. An Animator with a controller: the last pose until the controller next runs, then its defaults.

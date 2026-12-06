@@ -12,19 +12,16 @@
 #include "core/log.h"
 #include "scripting/il2cpp_api.h"
 #include "render/renderer.h"
+#include "bindings/marshal.h"
 #include "render/tilemap.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
 using namespace radical;
 using namespace radical::render;
+using bindings::Bounds;
 
 namespace {
-
-struct Bounds {
-    Vector3 center;
-    Vector3 extents;
-};
 
 // The GridLayout behind `self`: a Grid's own cells, or the Grid a Tilemap belongs to.
 bool geometry_of(intptr_t self, GridGeometry& g, Transform** transform = nullptr) {
@@ -174,13 +171,9 @@ bool resolve_from_asset(Tilemap* tm, const Vector3Int& p, Object* asset, Tilemap
 void apply_asset(Tilemap* tm, const Vector3Int& p, Object* asset) {
     Tilemap::CellData d;
     if (!resolve_from_asset(tm, p, asset, d)) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            RWARN("tilemap", "SetTile/RefreshTile: TileBase.GetTileData can't be called in this build (an AOT build "
-                             "must keep TileBase.GetTileDataNoRef, GetTileAnimationDataNoRef or Ref, and "
-                             "ITilemap.SetTilemapInstance invokable); the cell shows nothing");
-        }
+        RWARN_ONCE("tilemap", "SetTile/RefreshTile: TileBase.GetTileData can't be called in this build (an AOT build "
+                              "must keep TileBase.GetTileDataNoRef, GetTileAnimationDataNoRef or Ref, and "
+                              "ITilemap.SetTilemapInstance invokable); the cell shows nothing");
         d = Tilemap::CellData{};
     }
     tm->set_cell(p, asset, d);

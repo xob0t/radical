@@ -5,6 +5,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,7 +35,76 @@ std::vector<Object*> g_slots;
 std::vector<uint32_t> g_free_slots;
 size_t g_live_count = 0;
 uint32_t g_next_creation = 0;
-int32_t g_next_recycled_id = -0x40000000;
+constexpr int32_t kRecycledIdBase = -0x40000000;
+int32_t g_next_recycled_id = kRecycledIdBase;
+
+// Sparse 2-level paged array for monotonic dense instance IDs (positive even persistent IDs from
+// assets::finish() and negative recycled IDs from g_next_recycled_id). Empty 8 KiB pages are freed
+// immediately when their last occupant is destroyed, so repeated scene reloads never accumulate dead slots.
+struct PagedObjectTable {
+    static constexpr size_t kPageShift = 10;
+    static constexpr size_t kPageSize = size_t(1) << kPageShift;
+    static constexpr size_t kPageMask = kPageSize - 1;
+    struct Page {
+        uint16_t live = 0;
+        Object* entries[kPageSize] = {};
+    };
+    std::vector<std::unique_ptr<Page>> pages;
+    size_t live_count = 0;
+    size_t page_count = 0;
+    size_t high_water_pages = 0;
+
+    Object* find(size_t idx) const {
+        const size_t p = idx >> kPageShift;
+        if (p >= pages.size() || !pages[p]) return nullptr;
+        return pages[p]->entries[idx & kPageMask];
+    }
+    bool can_hold(size_t idx) const {
+        const size_t p = idx >> kPageShift;
+        // Reject sparse/arbitrary test IDs far past the high-water frontier so they fall back to g_moved,
+        // while keeping paged storage active after large scenes unload and pop empty trailing pages.
+        return p <= high_water_pages + 64;
+    }
+    void insert(size_t idx, Object* o) {
+        const size_t p = idx >> kPageShift;
+        const size_t off = idx & kPageMask;
+        if (p >= pages.size()) {
+            pages.resize(p + 1);
+            if (pages.size() > high_water_pages) high_water_pages = pages.size();
+        }
+        if (!pages[p]) {
+            pages[p] = std::make_unique<Page>();
+            page_count++;
+        }
+        Object*& slot_ref = pages[p]->entries[off];
+        if (!slot_ref) {
+            pages[p]->live++;
+            live_count++;
+        }
+        slot_ref = o;
+    }
+    bool erase(size_t idx, Object* o) {
+        const size_t p = idx >> kPageShift;
+        if (p >= pages.size() || !pages[p]) return false;
+        const size_t off = idx & kPageMask;
+        if (pages[p]->entries[off] != o) return false;
+        pages[p]->entries[off] = nullptr;
+        live_count--;
+        if (--pages[p]->live == 0) {
+            pages[p].reset();
+            page_count--;
+            while (!pages.empty() && !pages.back()) pages.pop_back();
+        }
+        return true;
+    }
+    void add_memory(HeapBytes& h) const {
+        h.add(pages.capacity() * sizeof(std::unique_ptr<Page>));
+        h.add_repeated(page_count, sizeof(Page));
+    }
+};
+
+PagedObjectTable g_persistent_pages;  // id > 0 && (id & 1) == 0 -> idx = (id >> 1) - 1
+PagedObjectTable g_recycled_pages;    // id <= kRecycledIdBase    -> idx = kRecycledIdBase - id
 std::unordered_map<int32_t, Object*> g_moved;
 std::unordered_map<int32_t, std::vector<Object*>> g_classes;
 
@@ -130,14 +200,62 @@ std::atomic<uint64_t>& generation_of(ClassID id) {
     return g_class_generations[(i >= 0 && i < kGenerations) ? i : kGenerations];
 }
 
+bool persistent_id_index(int32_t id, size_t& idx) {
+    if (id <= 0 || (id & 1) != 0) return false;
+    idx = size_t(id >> 1) - 1;
+    return true;
+}
+
+bool recycled_id_index(int32_t id, size_t& idx) {
+    if (id > kRecycledIdBase) return false;
+    idx = size_t(int64_t(kRecycledIdBase) - int64_t(id));
+    return true;
+}
+
 // Under g_objects_mutex.
 Object* find_object_locked(int32_t instance_id) {
     if (instance_id < 0) {
-        size_t n = size_t(-int64_t(instance_id) - 1);
-        if (n < g_slots.size() && g_slots[n] && g_slots[n]->instance_id == instance_id) return g_slots[n];
+        size_t ridx = 0;
+        if (recycled_id_index(instance_id, ridx)) {
+            if (Object* o = g_recycled_pages.find(ridx)) return o;
+        } else {
+            size_t n = size_t(-int64_t(instance_id) - 1);
+            if (n < g_slots.size() && g_slots[n] && g_slots[n]->instance_id == instance_id) return g_slots[n];
+        }
+    } else {
+        size_t pidx = 0;
+        if (persistent_id_index(instance_id, pidx)) {
+            if (Object* o = g_persistent_pages.find(pidx)) return o;
+        }
     }
-    auto it = g_moved.find(instance_id);
-    return it == g_moved.end() ? nullptr : it->second;
+    if (!g_moved.empty()) {
+        auto it = g_moved.find(instance_id);
+        if (it != g_moved.end()) return it->second;
+    }
+    return nullptr;
+}
+
+void insert_moved_locked(int32_t id, Object* o) {
+    size_t idx = 0;
+    if (persistent_id_index(id, idx) && g_persistent_pages.can_hold(idx)) {
+        g_persistent_pages.insert(idx, o);
+        return;
+    }
+    if (recycled_id_index(id, idx) && g_recycled_pages.can_hold(idx)) {
+        g_recycled_pages.insert(idx, o);
+        return;
+    }
+    g_moved[id] = o;
+}
+
+void erase_moved_locked(int32_t id, Object* o) {
+    size_t idx = 0;
+    if (persistent_id_index(id, idx) && g_persistent_pages.erase(idx, o)) return;
+    if (recycled_id_index(id, idx) && g_recycled_pages.erase(idx, o)) return;
+    if (!g_moved.empty()) {
+        auto it = g_moved.find(id);
+        if (it != g_moved.end() && it->second == o) g_moved.erase(it);
+    }
 }
 
 }  // namespace
@@ -199,9 +317,77 @@ const char* class_id_name(ClassID id) {
     return "?";
 }
 
-Object::Object(ClassID id, DeferRegister) : class_id(id), deferred_register_(true) {}
+Object::Object(ClassID id, DeferRegister)
+    : class_id(id),
+      persistent_asset(false),
+      from_scene_file(false),
+      asset_finished(false),
+      deferred_register_(true) {}
 
-Object::Object(ClassID id) : class_id(id) { register_object(); }
+Object::Object(ClassID id)
+    : class_id(id),
+      persistent_asset(false),
+      from_scene_file(false),
+      asset_finished(false),
+      deferred_register_(false) {
+    register_object();
+}
+
+const std::string& Object::effective_name() const {
+    if (is_component()) {
+        if (const GameObject* go = static_cast<const Component*>(this)->game_object) return go->name;
+    }
+    return name;
+}
+
+void Object::set_effective_name(std::string n) {
+    if (is_component()) {
+        if (GameObject* go = static_cast<Component*>(this)->game_object) {
+            go->name = std::move(n);
+            return;
+        }
+    }
+    name = std::move(n);
+}
+
+namespace {
+struct TagTable {
+    std::mutex mu;
+    // deque keeps element references valid across push_back (GameObject::tag() returns const std::string&).
+    std::deque<std::string> names{"Untagged"};
+};
+TagTable& tag_table() {
+    static TagTable t;
+    return t;
+}
+}  // namespace
+
+uint16_t intern_tag(const std::string& tag) {
+    if (tag.empty() || tag == "Untagged") return 0;
+    TagTable& t = tag_table();
+    std::lock_guard<std::mutex> lock(t.mu);
+    for (size_t i = 0; i < t.names.size(); i++)
+        if (t.names[i] == tag) return uint16_t(i);
+    if (t.names.size() >= 65535) return 0;
+    t.names.push_back(tag);
+    return uint16_t(t.names.size() - 1);
+}
+
+int32_t find_tag_id(const std::string& tag) {
+    if (tag.empty()) return -1;
+    if (tag == "Untagged") return 0;
+    TagTable& t = tag_table();
+    std::lock_guard<std::mutex> lock(t.mu);
+    for (size_t i = 1; i < t.names.size(); i++)
+        if (t.names[i] == tag) return int32_t(i);
+    return -1;
+}
+
+const std::string& tag_from_id(uint16_t id) {
+    TagTable& t = tag_table();
+    std::lock_guard<std::mutex> lock(t.mu);
+    return id < t.names.size() ? t.names[id] : t.names[0];
+}
 
 void Object::register_object() {
     if (registered_.load(std::memory_order_acquire)) return;
@@ -228,7 +414,7 @@ void Object::register_object() {
         ~Rollback() {
             if (committed) return;
             if (inserted_live) g_live.erase(self);
-            if (inserted_moved) g_moved.erase(self->instance_id);
+            if (inserted_moved) erase_moved_locked(self->instance_id, self);
             if (used_free) {
                 g_slots[self->slot] = nullptr;
                 g_free_slots.push_back(self->slot);  // capacity already held this element
@@ -259,7 +445,7 @@ void Object::register_object() {
         new_slot = uint32_t(g_slots.size());
         new_id = slot_id(new_slot);
         // If set_instance_id previously placed another object at this id, give this one a unique recycled id.
-        if (g_moved.count(new_id)) {
+        if (find_object_locked(new_id) != nullptr) {
             do {
                 new_id = g_next_recycled_id--;
             } while (find_object_locked(new_id) != nullptr);
@@ -278,7 +464,7 @@ void Object::register_object() {
         pushed_slot = true;
     }
     if (need_moved) {
-        g_moved.emplace(instance_id, this);
+        insert_moved_locked(instance_id, this);
         inserted_moved = true;
     }
     g_live.insert(this);
@@ -335,10 +521,7 @@ void Object::begin_destroy() {
             }
         }
         g_live_count--;
-        if (instance_id != slot_id(slot)) {
-            auto it = g_moved.find(instance_id);
-            if (it != g_moved.end() && it->second == this) g_moved.erase(it);
-        }
+        if (instance_id != slot_id(slot)) erase_moved_locked(instance_id, this);
         g_live.erase(this);
         g_destroy_epoch.fetch_add(1, std::memory_order_release);
         std::vector<Object*>& c = g_classes[int32_t(class_id)];
@@ -605,20 +788,20 @@ void GameObject::add_component(Component* c) {
         old.erase(std::remove(old.begin(), old.end(), c), old.end());
     }
     c->game_object = this;
-    if (c->name.empty()) c->name = name;
     components.push_back(c);
 }
 
-Vector3 Transform::position() const {
-    Vector3 p = effective_local_position();
-    for (const Transform* t = parent; t; t = t->parent) {
+static Vector3 transform_point_from(const Transform* start, Vector3 p) {
+    for (const Transform* t = start; t; t = t->parent) {
         p = {p.x * t->local_scale.x, p.y * t->local_scale.y, p.z * t->local_scale.z};
         p = rotate(t->local_rotation, p);
-        Vector3 lp = t->effective_local_position();
+        const Vector3 lp = t->effective_local_position();
         p = {p.x + lp.x, p.y + lp.y, p.z + lp.z};
     }
     return p;
 }
+
+Vector3 Transform::position() const { return transform_point_from(parent, effective_local_position()); }
 
 static Quaternion quat_normalize(const Quaternion& q) {
     const float len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
@@ -637,32 +820,25 @@ static Vector3 divide_scale(const Vector3& v, const Vector3& s) {
     return {s.x != 0.0f ? v.x / s.x : 0.0f, s.y != 0.0f ? v.y / s.y : 0.0f, s.z != 0.0f ? v.z / s.z : 0.0f};
 }
 
-// World -> local of `t` for a direction (rotation and scale only). Root first, no allocation.
-static Vector3 inverse_transform_vector(const Transform* t, Vector3 v) {
-    if (!t) return v;
-    if (t->parent) v = inverse_transform_vector(t->parent, v);
-    return divide_scale(rotate(quat_inverse(t->local_rotation), v), t->local_scale);
+// World -> local of `t` for a direction (rotation and scale only). Iterative root-first.
+static Vector3 inverse_transform_vector_impl(const Transform* t, Vector3 v) {
+    walk_ancestors_root_first(t, [&](const Transform* cur) {
+        v = divide_scale(rotate(quat_inverse(cur->local_rotation), v), cur->local_scale);
+    });
+    return v;
 }
 
-// World -> local of `t` for a point. Root first, no allocation.
+// World -> local of `t` for a point. Iterative root-first.
 static Vector3 inverse_transform_point_impl(const Transform* t, Vector3 p) {
-    if (!t) return p;
-    if (t->parent) p = inverse_transform_point_impl(t->parent, p);
-    Vector3 lp = t->effective_local_position();
-    p = {p.x - lp.x, p.y - lp.y, p.z - lp.z};
-    return divide_scale(rotate(quat_inverse(t->local_rotation), p), t->local_scale);
-}
-
-Vector3 Transform::transform_point(const Vector3& local_p) const {
-    Vector3 p = local_p;
-    for (const Transform* t = this; t; t = t->parent) {
-        p = {p.x * t->local_scale.x, p.y * t->local_scale.y, p.z * t->local_scale.z};
-        p = rotate(t->local_rotation, p);
-        Vector3 lp = t->effective_local_position();
-        p = {p.x + lp.x, p.y + lp.y, p.z + lp.z};
-    }
+    walk_ancestors_root_first(t, [&](const Transform* cur) {
+        const Vector3 lp = cur->effective_local_position();
+        p = {p.x - lp.x, p.y - lp.y, p.z - lp.z};
+        p = divide_scale(rotate(quat_inverse(cur->local_rotation), p), cur->local_scale);
+    });
     return p;
 }
+
+Vector3 Transform::transform_point(const Vector3& local_p) const { return transform_point_from(this, local_p); }
 
 Vector3 Transform::inverse_transform_point(const Vector3& world_p) const {
     return inverse_transform_point_impl(this, world_p);
@@ -678,7 +854,7 @@ Vector3 Transform::transform_vector(const Vector3& local_v) const {
 }
 
 Vector3 Transform::inverse_transform_vector(const Vector3& world_v) const {
-    return ::radical::inverse_transform_vector(this, world_v);
+    return inverse_transform_vector_impl(this, world_v);
 }
 
 Vector3 Transform::transform_direction(const Vector3& local_d) const {
@@ -881,19 +1057,24 @@ ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids) {
     return ObjectSnapshot(std::move(out), true);
 }
 
-HeapBytes object_table_bytes() {
+ObjectTableMemory object_table_memory() {
     std::lock_guard<std::mutex> lock(g_objects_mutex);
-    HeapBytes h;
-    h.add(g_slots.capacity() * sizeof(Object*));
-    h.add(g_free_slots.capacity() * sizeof(uint32_t));
-    h.add(g_live.slots.capacity() * sizeof(Object*));
-    for (auto& c : g_classes) h.add(c.second.capacity() * sizeof(Object*));
-    // libstdc++'s unordered_map: one node per entry (next pointer and the pair; the hash of an
-    // int isn't cached) and one bucket array.
-    for (size_t i = 0; i < g_moved.size(); i++) h.add(sizeof(void*) + sizeof(std::pair<const int32_t, Object*>));
-    h.add(g_moved.bucket_count() * sizeof(void*));
-    return h;
+    ObjectTableMemory m;
+    m.slots.add(g_slots.capacity() * sizeof(Object*));
+    m.slots.add(g_free_slots.capacity() * sizeof(uint32_t));
+    m.live.add(g_live.slots.capacity() * sizeof(Object*));
+    for (auto& c : g_classes) m.classes.add(c.second.capacity() * sizeof(Object*));
+    m.moved_count = g_persistent_pages.live_count + g_recycled_pages.live_count + g_moved.size();
+    g_persistent_pages.add_memory(m.moved);
+    g_recycled_pages.add_memory(m.moved);
+    if (!g_moved.empty() || g_moved.bucket_count() > 0) {
+        m.moved.add_repeated(g_moved.size(), sizeof(void*) + sizeof(std::pair<const int32_t, Object*>));
+        m.moved.add(g_moved.bucket_count() * sizeof(void*));
+    }
+    return m;
 }
+
+HeapBytes object_table_bytes() { return object_table_memory().total(); }
 
 uint64_t class_generation(ClassID id) { return generation_of(id).load(std::memory_order_acquire); }
 
@@ -911,12 +1092,9 @@ bool set_instance_id(Object* o, int32_t instance_id) {
               class_id_name(existing->class_id));
         return false;
     }
-    if (o->instance_id != slot_id(o->slot)) {
-        auto it = g_moved.find(o->instance_id);
-        if (it != g_moved.end() && it->second == o) g_moved.erase(it);
-    }
+    if (o->instance_id != slot_id(o->slot)) erase_moved_locked(o->instance_id, o);
     o->instance_id = instance_id;
-    if (instance_id != slot_id(o->slot)) g_moved[instance_id] = o;
+    if (instance_id != slot_id(o->slot)) insert_moved_locked(instance_id, o);
     return true;
 }
 
