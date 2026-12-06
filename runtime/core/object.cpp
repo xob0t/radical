@@ -51,6 +51,7 @@ struct PagedObjectTable {
     std::vector<std::unique_ptr<Page>> pages;
     size_t live_count = 0;
     size_t page_count = 0;
+    size_t high_water_pages = 0;
 
     Object* find(size_t idx) const {
         const size_t p = idx >> kPageShift;
@@ -59,13 +60,17 @@ struct PagedObjectTable {
     }
     bool can_hold(size_t idx) const {
         const size_t p = idx >> kPageShift;
-        // Reject sparse/arbitrary test IDs far past the active frontier so they fall back to g_moved.
-        return p <= pages.size() + 64;
+        // Reject sparse/arbitrary test IDs far past the high-water frontier so they fall back to g_moved,
+        // while keeping paged storage active after large scenes unload and pop empty trailing pages.
+        return p <= high_water_pages + 64;
     }
     void insert(size_t idx, Object* o) {
         const size_t p = idx >> kPageShift;
         const size_t off = idx & kPageMask;
-        if (p >= pages.size()) pages.resize(p + 1);
+        if (p >= pages.size()) {
+            pages.resize(p + 1);
+            if (pages.size() > high_water_pages) high_water_pages = pages.size();
+        }
         if (!pages[p]) {
             pages[p] = std::make_unique<Page>();
             page_count++;
