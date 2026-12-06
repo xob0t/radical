@@ -2332,8 +2332,8 @@ FreeMemory free_memory() {
     std::memset(&fm, 0, sizeof fm);
     fm.size = sizeof fm;
     if (sceKernelGetFreeMemorySize(&fm) >= 0) {
-        f.kernel_cdram = size_t(fm.size_cdram);
-        f.kernel_user = size_t(fm.size_user);
+        f.kernel_cdram = clamp_kernel_free_bytes(uint32_t(fm.size_cdram));
+        f.kernel_user = clamp_kernel_free_bytes(uint32_t(fm.size_user));
     }
     f.cdram_for_textures = f.heap_cdram + f.kernel_cdram / kCdramBlock * kCdramBlock;
     return f;
