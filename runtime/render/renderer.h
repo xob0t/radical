@@ -198,7 +198,11 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
 void set_render_matrices(const Matrix4& view, const Matrix4& proj, const Matrix4& world);
 void get_render_matrices(Matrix4& view, Matrix4& proj, Matrix4& world);
 
-// Render-probe test mode (RADICAL_RENDER_PROBE, render/probe.cpp): runs inside the frame.
+// Render-probe test mode (RADICAL_RENDER_PROBE, render/probe.cpp, built in radical_probes): runs inside the frame
+// when registered via set_render_probe_hooks(). Game builds without radical_probes leave both hooks null.
+using RenderProbeBefore = void (*)(const std::vector<Camera*>&);
+using RenderProbeAfter = void (*)(const std::vector<Camera*>&, const CameraHooks&);
+void set_render_probe_hooks(RenderProbeBefore before, RenderProbeAfter after);
 void probe_before_cameras(const std::vector<Camera*>& cameras);
 void probe_after_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks);
 

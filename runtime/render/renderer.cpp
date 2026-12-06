@@ -12,10 +12,14 @@
 
 #include "assets/settings.h"
 #include "core/log.h"
+#include "core/platform.h"
+#include "core/profile.h"
 #include "core/sha256.h"
 #include "player/player.h"
+#include "player/report.h"
 #include "render/formats.h"
 #include "render/geometry_pool.h"
+#include "render/image.h"
 #include "render/material.h"
 #include "render/ring_space.h"
 #include "render/sprite.h"
@@ -44,6 +48,69 @@ int g_frame = 0;
 bool g_target_is_texture = false;
 RenderTexture* g_target_rt = nullptr;  // the device's colour target now; null: the back buffer
 int g_target_w = 0, g_target_h = 0;
+RenderProbeBefore g_render_probe_before = nullptr;
+RenderProbeAfter g_render_probe_after = nullptr;
+
+// RADICAL_RENDER_SHOT=n,m,...: saves the back buffer after the cameras of those frames, as
+// shot-<frame>-backbuffer.png, and each camera's target texture, as shot-<frame>-rt-<camera>.png
+// (kept in radical_runtime so both PC and Vita game eboots can capture screenshots without linking radical_probes).
+void save_shot_png(const char* file, RenderTexture* rt, int w, int h) {
+    std::vector<uint8_t> rgba;
+    if (!read_back(rt, 0, 0, w, h, rgba)) {
+        std::string line = std::string("FAIL render: read back for ") + file;
+        RERROR("render-probe", "%s", line.c_str());
+        report::note_probe(line);
+        return;
+    }
+    std::vector<uint8_t> flipped(rgba.size());
+    size_t row = size_t(w) * 4;
+    for (int y = 0; y < h; y++) std::memcpy(&flipped[size_t(y) * row], &rgba[size_t(h - 1 - y) * row], row);
+    const char* env = std::getenv("RADICAL_RENDER_PROBE_DIR");
+    std::string dir = env ? env : "../render";
+    platform::make_dir(dir);
+    std::string path = dir + "/" + file;
+    bool ok = image::write_png(path, flipped.data(), w, h);
+    std::string line = std::string(ok ? "PASS " : "FAIL ") + "render: wrote " + path + " (" + std::to_string(w) + "x" +
+                       std::to_string(h) + ")";
+    if (ok) RLOG("render-probe", "%s", line.c_str());
+    else RERROR("render-probe", "%s", line.c_str());
+    report::note_probe(line);
+}
+
+void capture_screenshots(const std::vector<Camera*>& cameras) {
+    static std::vector<int> frames;
+    static bool parsed = false;
+    if (!parsed) {
+        parsed = true;
+        if (const char* e = std::getenv("RADICAL_RENDER_SHOT"))
+            for (const char* p = e; *p;) {
+                frames.push_back(std::atoi(p));
+                while (*p && *p != ',') p++;
+                if (*p == ',') p++;
+            }
+    }
+    int f = frame_number();
+    if (frames.empty() || std::find(frames.begin(), frames.end(), f) == frames.end() || !device()) return;
+    // Reading back and encoding the PNGs is test tooling, not the frame's work: left out of every per-frame figure.
+    profile::Excluded tooling;
+    int bw = 0, bh = 0;
+    device()->backbuffer_size(bw, bh);
+    std::string base = "shot-" + std::to_string(f);
+    save_shot_png((base + "-backbuffer.png").c_str(), nullptr, bw, bh);
+    std::vector<RenderTexture*> saved;
+    for (Camera* cam : cameras) {
+        auto* rt = cam && cam->target_texture && !cam->target_texture->is_destroyed()
+                       ? dynamic_cast<RenderTexture*>(cam->target_texture)
+                       : nullptr;
+        if (!rt || std::find(saved.begin(), saved.end(), rt) != saved.end()) continue;
+        saved.push_back(rt);
+        std::string name = cam->game_object ? cam->game_object->name : std::string();
+        if (name.empty()) name = "camera";
+        for (char& c : name)
+            if (!std::isalnum(uint8_t(c)) && c != '-' && c != '_') c = '_';
+        save_shot_png((base + "-rt-" + name + ".png").c_str(), rt, rt->width, rt->height);
+    }
+}
 
 struct PassSnapshot {
     bool valid = false;
@@ -1793,7 +1860,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         if (ta != tb) return ta;
         return a->depth < b->depth;
     });
-    probe_before_cameras(cams);
+    if (g_render_probe_before) g_render_probe_before(cams);
     RenderTexture* saved_active = g_active;
     auto live_camera = [](Camera* c) {
         return c && !c->is_destroyed() && c->enabled && c->game_object && !c->game_object->is_destroyed() &&
@@ -1944,7 +2011,8 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     bind_device_target(g_active);
     if (dev) render_overlay_canvases();
     cams.erase(std::remove_if(cams.begin(), cams.end(), [](Camera* c) { return !c || c->is_destroyed(); }), cams.end());
-    probe_after_cameras(cams, hooks);
+    capture_screenshots(cams);
+    if (g_render_probe_after) g_render_probe_after(cams, hooks);
     if (dev) dev->present(player::present_interval());
     rings_end_frame(dev);
     geometry::end_frame(g_frame);
@@ -2623,6 +2691,11 @@ void apply_engine_stencil(gfx::PipelineState& st, const StencilOverride* overrid
         st.stencil.read_mask &= keep;
         st.stencil.write_mask &= keep;
     }
+}
+
+void set_render_probe_hooks(RenderProbeBefore before, RenderProbeAfter after) {
+    g_render_probe_before = before;
+    g_render_probe_after = after;
 }
 
 }  // namespace radical::render

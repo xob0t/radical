@@ -3719,6 +3719,12 @@ void engine_managed_init() {
     runtime_init::run(runtime_init::BeforeSplashScreen);
 }
 
+namespace {
+ProbeRunner g_probe_runner = nullptr;
+}  // namespace
+
+void set_probe_runner(ProbeRunner runner) { g_probe_runner = runner; }
+
 int run(const Options& options) {
     timing::init();
     // The per-frame record goes beside the icall report (stats.h).
@@ -3774,9 +3780,15 @@ int run(const Options& options) {
                  .c_str());
     }
     if (!options.probe.empty()) {
+        if (!g_probe_runner) {
+            RERROR("player", "--probe %s requested, but this binary was built without radical_probes",
+                   options.probe.c_str());
+            report::write(options.report_path);
+            return 2;
+        }
         // Test mode: exercise engine APIs through the managed wrappers instead of running the game.
         icalls::set_phase("probe " + options.probe);
-        int rc = run_probes(options.probe);
+        int rc = g_probe_runner(options.probe);
         icalls::set_phase("shutdown");
         report::write(options.report_path);
         return rc;
