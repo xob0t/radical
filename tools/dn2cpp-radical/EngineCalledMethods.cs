@@ -22,6 +22,10 @@ internal static class EngineCalledMethods
         // icall in Unity 6, which the player then reads from the operation itself).
         "UnityEngine.AsyncOperation::InvokeCompletionEvent",
         "UnityEngine.AsyncOperation::get_isDone",
+        // runtime/player/player.cpp: call_enumerator_move_next / call_enumerator_current on CustomYieldInstruction
+        // (WaitUntil, WaitWhile, WaitForSecondsRealtime, and game subclasses).
+        "UnityEngine.CustomYieldInstruction::MoveNext",
+        "UnityEngine.CustomYieldInstruction::get_Current",
         // runtime/animation/animator.cpp: make_event_object, the AnimationEvent an event receiver is passed.
         "UnityEngine.AnimationEvent::.ctor",
         // runtime/player/player.cpp: send_director_event.

@@ -105,14 +105,14 @@ RADICAL_ICALL("UnityEngine.Material::GetFloatImpl_Injected(System.IntPtr,System.
               (intptr_t self, int32_t name)) {
     auto* m = object_cast<Material>(self);
     const PropValue* v = m ? m->props.find(name) : nullptr;
-    return v ? v->v[0] : 0.0f;
+    return v ? v->as_float() : 0.0f;
 }
 
 RADICAL_ICALL("UnityEngine.Material::GetTextureImpl_Injected(System.IntPtr,System.Int32)", intptr_t, material_get_texture,
               (intptr_t self, int32_t name)) {
     auto* m = object_cast<Material>(self);
     const PropValue* v = m ? m->props.find(name) : nullptr;
-    return managed::return_object(v && v->type == PropValue::Type::Texture ? v->texture : nullptr);
+    return managed::return_object(v ? v->texture() : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.Material::HasProperty_Injected(System.IntPtr,System.Int32)", bool, material_has_property,
@@ -157,8 +157,22 @@ RADICAL_ICALL("UnityEngine.Material::ComputeCRC_Injected(System.IntPtr)", int32_
     mix(&m->shader, sizeof m->shader);
     for (auto& p : m->props.all()) {
         mix(&p.first, 4);
-        mix(p.second.v, sizeof p.second.v);
-        mix(&p.second.texture, sizeof p.second.texture);
+        const PropValue::Type t = p.second.type();
+        mix(&t, sizeof t);
+        if (t == PropValue::Type::Texture) {
+            Texture* tex_ptr = p.second.texture();
+            float st[4];
+            p.second.copy_st(st);
+            mix(&tex_ptr, sizeof tex_ptr);
+            mix(st, sizeof st);
+        } else if (t == PropValue::Type::Array) {
+            if (p.second.array_size() > 0)
+                mix(p.second.array_data(), p.second.array_size() * sizeof(float));
+        } else {
+            float mat[16];
+            p.second.copy_matrix(mat);
+            mix(mat, sizeof mat);
+        }
     }
     return int32_t(h);
 }
@@ -220,7 +234,7 @@ RADICAL_ICALL("UnityEngine.Material::GetIntImpl_Injected(System.IntPtr,System.In
               (intptr_t self, int32_t name)) {
     auto* m = object_cast<Material>(self);
     const PropValue* v = m ? m->props.find(name) : nullptr;
-    return v ? int32_t(v->v[0]) : 0;
+    return v ? int32_t(v->as_float()) : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Material::GetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)", void,
@@ -228,7 +242,7 @@ RADICAL_ICALL("UnityEngine.Material::GetColorImpl_Injected(System.IntPtr,System.
     if (!ret) return;
     auto* m = object_cast<Material>(self);
     const PropValue* v = m ? m->props.find(name) : nullptr;
-    if (v) std::memcpy(&ret->r, v->v, 16);
+    if (v) v->copy_vec4(&ret->r);
     else *ret = {0, 0, 0, 0};
 }
 
@@ -242,7 +256,7 @@ RADICAL_ICALL("UnityEngine.Material::GetMatrixImpl_Injected(System.IntPtr,System
     if (!ret) return;
     auto* m = object_cast<Material>(self);
     const PropValue* v = m ? m->props.find(name) : nullptr;
-    if (v) std::memcpy(ret->m, v->v, 64);
+    if (v) v->copy_matrix(ret->m);
     else *ret = Matrix4::identity();
 }
 
@@ -271,7 +285,7 @@ RADICAL_ICALL("UnityEngine.Material::HasMatrixImpl_Injected(System.IntPtr,System
               (intptr_t self, int32_t name)) {
     auto* m = object_cast<Material>(self);
     const PropValue* v = m ? m->props.find(name) : nullptr;
-    return v && v->type == PropValue::Type::Matrix;
+    return v && v->type() == PropValue::Type::Matrix;
 }
 
 RADICAL_ICALL("UnityEngine.Material::get_renderQueue_Injected(System.IntPtr)", int32_t, material_get_render_queue,
@@ -302,15 +316,17 @@ RADICAL_ICALL("UnityEngine.Material::GetTextureScaleAndOffsetImpl_Injected(Syste
     if (!ret) return;
     auto* m = object_cast<Material>(self);
     const PropValue* v = m ? m->props.find(name) : nullptr;
-    if (v) std::memcpy(&ret->x, v->st, 16);
+    if (v) v->copy_st(&ret->x);
     else *ret = {1, 1, 0, 0};
 }
 
 RADICAL_ICALL("UnityEngine.Material::SetTextureOffsetImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Vector2&)", void,
               material_set_tex_offset, (intptr_t self, int32_t name, const Vector2* off)) {
     if (auto* m = object_cast<Material>(self); m && off) {
-        PropValue* v = m->props.find(name);
-        float st[4] = {v ? v->st[0] : 1.0f, v ? v->st[1] : 1.0f, off->x, off->y};
+        float st[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+        if (const PropValue* v = m->props.find(name)) v->copy_st(st);
+        st[2] = off->x;
+        st[3] = off->y;
         m->props.set_texture_st(name, st);
     }
 }
@@ -318,8 +334,10 @@ RADICAL_ICALL("UnityEngine.Material::SetTextureOffsetImpl_Injected(System.IntPtr
 RADICAL_ICALL("UnityEngine.Material::SetTextureScaleImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Vector2&)", void,
               material_set_tex_scale, (intptr_t self, int32_t name, const Vector2* sc)) {
     if (auto* m = object_cast<Material>(self); m && sc) {
-        PropValue* v = m->props.find(name);
-        float st[4] = {sc->x, sc->y, v ? v->st[2] : 0.0f, v ? v->st[3] : 0.0f};
+        float st[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+        if (const PropValue* v = m->props.find(name)) v->copy_st(st);
+        st[0] = sc->x;
+        st[1] = sc->y;
         m->props.set_texture_st(name, st);
     }
 }
@@ -391,14 +409,14 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetIntImpl_Injected(System.Int
               (intptr_t p, int32_t name)) {
     MaterialPropertyBlock* b = block(p);
     const PropValue* v = b ? b->props.find(name) : nullptr;
-    return v ? int32_t(v->v[0]) : 0;
+    return v ? int32_t(v->as_float()) : 0;
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetFloatImpl_Injected(System.IntPtr,System.Int32)", float, mpb_get_float,
               (intptr_t p, int32_t name)) {
     MaterialPropertyBlock* b = block(p);
     const PropValue* v = b ? b->props.find(name) : nullptr;
-    return v ? v->v[0] : 0.0f;
+    return v ? v->as_float() : 0.0f;
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetVectorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Vector4&)",
@@ -406,7 +424,7 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetVectorImpl_Injected(System.
     if (!ret) return;
     MaterialPropertyBlock* b = block(p);
     const PropValue* v = b ? b->props.find(name) : nullptr;
-    if (v) std::memcpy(&ret->x, v->v, 16);
+    if (v) v->copy_vec4(&ret->x);
     else *ret = {0, 0, 0, 0};
 }
 
@@ -415,7 +433,7 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetColorImpl_Injected(System.I
     if (!ret) return;
     MaterialPropertyBlock* b = block(p);
     const PropValue* v = b ? b->props.find(name) : nullptr;
-    if (v) std::memcpy(&ret->r, v->v, 16);
+    if (v) v->copy_vec4(&ret->r);
     else *ret = {0, 0, 0, 0};
 }
 
@@ -424,7 +442,7 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetMatrixImpl_Injected(System.
     if (!ret) return;
     MaterialPropertyBlock* b = block(p);
     const PropValue* v = b ? b->props.find(name) : nullptr;
-    if (v) std::memcpy(ret->m, v->v, 64);
+    if (v) v->copy_matrix(ret->m);
     else *ret = Matrix4::identity();
 }
 
@@ -432,7 +450,7 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::GetTextureImpl_Injected(System
               mpb_get_texture, (intptr_t p, int32_t name)) {
     MaterialPropertyBlock* b = block(p);
     const PropValue* v = b ? b->props.find(name) : nullptr;
-    return managed::return_object(v && v->type == PropValue::Type::Texture ? v->texture : nullptr);
+    return managed::return_object(v ? v->texture() : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasPropertyImpl_Injected(System.IntPtr,System.Int32)", bool,
@@ -445,7 +463,7 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasFloatImpl_Injected(System.I
               (intptr_t p, int32_t name)) {
     MaterialPropertyBlock* b = block(p);
     const PropValue* v = b ? b->props.find(name) : nullptr;
-    return v && (v->type == PropValue::Type::Float || v->type == PropValue::Type::Int);
+    return v && (v->type() == PropValue::Type::Float || v->type() == PropValue::Type::Int);
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasIntImpl_Injected(System.IntPtr,System.Int32)", bool, mpb_has_int,
@@ -457,21 +475,21 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasTextureImpl_Injected(System
               (intptr_t p, int32_t name)) {
     MaterialPropertyBlock* b = block(p);
     const PropValue* v = b ? b->props.find(name) : nullptr;
-    return v && v->type == PropValue::Type::Texture;
+    return v && v->type() == PropValue::Type::Texture;
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasVectorImpl_Injected(System.IntPtr,System.Int32)", bool, mpb_has_vector,
               (intptr_t p, int32_t name)) {
     MaterialPropertyBlock* b = block(p);
     const PropValue* v = b ? b->props.find(name) : nullptr;
-    return v && v->type == PropValue::Type::Vector;
+    return v && v->type() == PropValue::Type::Vector;
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::HasMatrixImpl_Injected(System.IntPtr,System.Int32)", bool, mpb_has_matrix,
               (intptr_t p, int32_t name)) {
     MaterialPropertyBlock* b = block(p);
     const PropValue* v = b ? b->props.find(name) : nullptr;
-    return v && v->type == PropValue::Type::Matrix;
+    return v && v->type() == PropValue::Type::Matrix;
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::get_isEmpty_Injected(System.IntPtr)", bool, mpb_is_empty, (intptr_t p)) {
@@ -487,7 +505,7 @@ void for_each_property_block_texture(void (*f)(Texture*, void*), void* ctx) {
     std::lock_guard<std::mutex> lock(g_blocks_lock);
     for (MaterialPropertyBlock* b : blocks())
         for (const auto& [id, v] : b->props.all())
-            if (v.type == PropValue::Type::Texture && v.texture) f(v.texture, ctx);
+            if (Texture* t = v.texture()) f(t, ctx);
 }
 
 MaterialPropertyBlock* create_property_block_for_test() {

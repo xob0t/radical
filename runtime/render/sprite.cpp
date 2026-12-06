@@ -458,7 +458,7 @@ void Renderer::add_renderer_memory(HeapBytes& h) const {
     h.add(rare_->extra_shared.capacity() * sizeof(Material*));
     h.add(rare_->instanced_materials.capacity() * sizeof(Material*));
     h.add(rare_->property_block.all().capacity() * sizeof(std::pair<int32_t, PropValue>));
-    for (const auto& kv : rare_->property_block.all()) h.add(kv.second.array.capacity() * sizeof(float));
+    for (const auto& kv : rare_->property_block.all()) h.add(kv.second.heap_bytes());
 }
 
 void Renderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
