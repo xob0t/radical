@@ -124,7 +124,7 @@ struct Data {
             return false;
         }
         for (const ser::ObjectInfo& o : f->objects()) {
-            if (o.class_id != u::AudioClip::kClassId) continue;
+            if (f->object_class_id(o) != u::AudioClip::kClassId) continue;
             ClipInfo ci{o.path_id, {}};
             if (db->load_into(ser::ObjectHandle{f, &o}, u::AudioClip::kFields, &ci.clip)) clips.push_back(ci);
         }

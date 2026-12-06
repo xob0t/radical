@@ -175,6 +175,96 @@ int main() {
     expect(!sf->read_range(bytes.size() + 1, &dummy, 0), "zero-length read past EOF fails");
     expect(!sf->read_range(bytes.size() - 4, &dummy, 8), "out-of-bounds read fails");
 
+    // Compact index checks: sorted file keeps 16 B/object with no auxiliary index; missing path_ids return null.
+    expect(sizeof(ObjectInfo) == 16, "ObjectInfo is 16 bytes");
+    expect(sf->find(0) == nullptr && sf->find(int64_t(kSmallCount + 2)) == nullptr, "missing path_ids return nullptr");
+    expect(sf->memory_stats().index.requested == sf->objects().capacity() * 16, "sorted file has no auxiliary index");
+
+    // Unsorted path_ids (with negative 64-bit ids) and an object exceeding the 20-bit inline size (>= 1 MiB).
+    {
+        const size_t kHugeSize = (1u << 20) + 123;
+        std::vector<int64_t> ids = {500, -9000000000000LL, 42, 1000000000000LL, 7};
+        std::vector<uint32_t> sizes = {16, 32, uint32_t(kHugeSize), 24, 64};
+        std::vector<uint8_t> meta;
+        const char* ver = "6000.0.60f1";
+        meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+        push_le32(meta, 5);
+        meta.push_back(0);
+        push_le32(meta, 1);
+        push_le32(meta, 49);  // TextAsset
+        meta.push_back(0);
+        meta.push_back(0xFF);
+        meta.push_back(0xFF);
+        for (int i = 0; i < 16; i++) meta.push_back(0);
+        push_le32(meta, uint32_t(ids.size()));
+        while (meta.size() % 4) meta.push_back(0);
+        uint32_t rel = 0;
+        std::vector<uint32_t> rels;
+        for (size_t i = 0; i < ids.size(); i++) {
+            push_le64(meta, uint64_t(ids[i]));
+            push_le32(meta, rel);
+            push_le32(meta, sizes[i]);
+            push_le32(meta, 0);
+            rels.push_back(rel);
+            rel += sizes[i];
+        }
+        push_le32(meta, 0);
+        push_le32(meta, 0);
+        meta.push_back(0);
+        const uint32_t data_off = (20 + uint32_t(meta.size()) + 15u) & ~15u;
+        std::vector<uint8_t> ufile;
+        ufile.reserve(data_off + rel);
+        push_be32(ufile, uint32_t(meta.size()));
+        push_be32(ufile, data_off + rel);
+        push_be32(ufile, 17);
+        push_be32(ufile, data_off);
+        ufile.insert(ufile.end(), 4, 0);
+        ufile.insert(ufile.end(), meta.begin(), meta.end());
+        ufile.resize(data_off, 0);
+        for (size_t i = 0; i < rel; i++) ufile.push_back(uint8_t((i * 29 + 7) & 0xFF));
+        std::string uerr;
+        auto usf = SerializedFile::open(std::make_unique<CountingFile>(ufile, nullptr), "unsorted.assets", nullptr, &uerr);
+        expect(usf != nullptr, ("open unsorted SerializedFile: " + uerr).c_str());
+        if (usf) {
+            bool order_ok = usf->objects().size() == ids.size();
+            for (size_t i = 0; order_ok && i < ids.size(); i++) order_ok = usf->objects()[i].path_id == ids[i];
+            expect(order_ok, "unsorted file preserves file order in objects()");
+            bool lookup_ok = true;
+            for (size_t i = 0; i < ids.size(); i++) {
+                const ObjectInfo* oi = usf->find(ids[i]);
+                if (!oi || usf->object_size(*oi) != sizes[i] || usf->object_offset(*oi) != data_off + rels[i] ||
+                    usf->object_class_id(*oi) != 49 || !usf->read_object(*oi, buf) || buf.size() != sizes[i] ||
+                    std::memcmp(buf.data(), ufile.data() + data_off + rels[i], sizes[i]) != 0) {
+                    lookup_ok = false;
+                    break;
+                }
+            }
+            expect(lookup_ok, "unsorted lookup and >1 MiB overflow size read exact bytes");
+            expect(usf->find(-1) == nullptr && usf->find(9999999999999LL) == nullptr, "unsorted missing ids return nullptr");
+        }
+    }
+
+    // Shared bounded read cache across many SerializedFiles: memory stays <= 4 * 256 KiB.
+    {
+        std::vector<std::unique_ptr<SerializedFile>> files;
+        for (int i = 0; i < 8; i++) {
+            std::string ferr;
+            auto f = SerializedFile::open(std::make_unique<CountingFile>(bytes, nullptr),
+                                          "multi" + std::to_string(i) + ".assets", nullptr, &ferr);
+            expect(f != nullptr, "open multi file for shared cache bound check");
+            if (f) {
+                const ObjectInfo* oi = f->find(1);
+                expect(oi && f->read_object(*oi, buf) && buf.size() == kSmallSize, "read from multi file");
+                files.push_back(std::move(f));
+            }
+        }
+        radical::HeapBytes shared_bytes;
+        size_t active_slots = 0;
+        SerializedFile::shared_read_cache_memory(shared_bytes, active_slots);
+        expect(active_slots <= 4, "shared read cache holds at most 4 active slots across 8 files");
+        expect(shared_bytes.requested <= 4 * 256 * 1024, "shared read cache memory stays <= 1 MiB");
+    }
+
     std::printf("serialize read cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

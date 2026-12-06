@@ -1,7 +1,7 @@
 #include "assets/assets.h"
 
 #include <algorithm>
-#include <map>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -30,24 +30,168 @@ Registry& registry() {
 std::unique_ptr<ser::AssetDatabase> g_db;
 bool g_open = false;
 
-using Key = std::pair<const void*, int64_t>;
+Object* kLoadingSentinel() { return reinterpret_cast<Object*>(uintptr_t(1)); }
+
+// Open-addressed table (linear probing, backward-shift deletion) mapping (file, path_id) -> Object*
+// (or kLoadingSentinel() while a factory is in progress). 24 B/slot, one contiguous allocation.
+struct AssetCache {
+    struct Slot {
+        const ser::SerializedFile* file = nullptr;
+        int64_t path_id = 0;
+        Object* object = nullptr;
+    };
+    std::vector<Slot> slots;
+    size_t used = 0;
+
+    static size_t hash(const ser::SerializedFile* f, int64_t path_id) {
+        uint64_t a = uint64_t(reinterpret_cast<uintptr_t>(f)) >> 3;
+        uint64_t b = uint64_t(path_id);
+        uint64_t x = (a * 0x9E3779B97F4A7C15ull) ^ (b * 0xBF58476D1CE4E5B9ull);
+        return size_t(x ^ (x >> 31));
+    }
+    size_t mask() const { return slots.size() - 1; }
+    void rehash(size_t next_cap) {
+        std::vector<Slot> grown(next_cap);
+        std::vector<Slot> old;
+        old.swap(slots);
+        slots.swap(grown);
+        for (const Slot& s : old) {
+            if (!s.file) continue;
+            size_t i = hash(s.file, s.path_id) & mask();
+            while (slots[i].file) i = (i + 1) & mask();
+            slots[i] = s;
+        }
+    }
+    Object** find(const ser::SerializedFile* f, int64_t path_id) {
+        if (slots.empty() || !f) return nullptr;
+        for (size_t i = hash(f, path_id) & mask(); slots[i].file; i = (i + 1) & mask()) {
+            if (slots[i].file == f && slots[i].path_id == path_id) return &slots[i].object;
+        }
+        return nullptr;
+    }
+    Object*& upsert(const ser::SerializedFile* f, int64_t path_id) {
+        if (slots.empty() || (used + 1) * 10 > slots.size() * 7)
+            rehash(slots.empty() ? 1024 : slots.size() * 2);
+        size_t i = hash(f, path_id) & mask();
+        while (slots[i].file) {
+            if (slots[i].file == f && slots[i].path_id == path_id) return slots[i].object;
+            i = (i + 1) & mask();
+        }
+        slots[i] = Slot{f, path_id, nullptr};
+        used++;
+        return slots[i].object;
+    }
+    void erase_if_matches(const ser::SerializedFile* f, int64_t path_id, const Object* expected) {
+        if (slots.empty() || !f) return;
+        size_t i = hash(f, path_id) & mask();
+        while (slots[i].file && !(slots[i].file == f && slots[i].path_id == path_id)) i = (i + 1) & mask();
+        if (!slots[i].file || slots[i].object != expected) return;
+        for (size_t j = (i + 1) & mask(); slots[j].file; j = (j + 1) & mask()) {
+            const size_t home = hash(slots[j].file, slots[j].path_id) & mask();
+            if (((j - home) & mask()) >= ((j - i) & mask())) {
+                slots[i] = slots[j];
+                i = j;
+            }
+        }
+        slots[i] = Slot{};
+        used--;
+    }
+    HeapBytes memory_bytes() const {
+        HeapBytes h;
+        h.add(slots.capacity() * sizeof(Slot));
+        return h;
+    }
+};
+
+// Open-addressed reverse map Object* -> ObjectHandle for persistent assets in g_cache.
+// Scene objects live in SceneLoadState::origins while their SceneLoadScope is active and take 0 bytes after load.
+struct OriginTable {
+    struct Slot {
+        const Object* obj = nullptr;
+        ser::ObjectHandle handle;
+    };
+    std::vector<Slot> slots;
+    size_t used = 0;
+
+    static size_t hash(const Object* p) {
+        uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(p)) >> 3;
+        x *= 0x9E3779B97F4A7C15ull;
+        return size_t(x ^ (x >> 29));
+    }
+    size_t mask() const { return slots.size() - 1; }
+    void rehash(size_t next_cap) {
+        std::vector<Slot> grown(next_cap);
+        std::vector<Slot> old;
+        old.swap(slots);
+        slots.swap(grown);
+        for (const Slot& s : old) {
+            if (!s.obj) continue;
+            size_t i = hash(s.obj) & mask();
+            while (slots[i].obj) i = (i + 1) & mask();
+            slots[i] = s;
+        }
+    }
+    ser::ObjectHandle find(const Object* p) const {
+        if (slots.empty() || !p) return {};
+        for (size_t i = hash(p) & mask(); slots[i].obj; i = (i + 1) & mask()) {
+            if (slots[i].obj == p) return slots[i].handle;
+        }
+        return {};
+    }
+    void insert_or_assign(const Object* p, ser::ObjectHandle h) {
+        if (slots.empty() || (used + 1) * 10 > slots.size() * 7)
+            rehash(slots.empty() ? 1024 : slots.size() * 2);
+        size_t i = hash(p) & mask();
+        while (slots[i].obj) {
+            if (slots[i].obj == p) {
+                slots[i].handle = h;
+                return;
+            }
+            i = (i + 1) & mask();
+        }
+        slots[i] = Slot{p, h};
+        used++;
+    }
+    bool erase(const Object* p, ser::ObjectHandle& out) {
+        if (slots.empty() || !p) return false;
+        size_t i = hash(p) & mask();
+        while (slots[i].obj && slots[i].obj != p) i = (i + 1) & mask();
+        if (!slots[i].obj) return false;
+        out = slots[i].handle;
+        for (size_t j = (i + 1) & mask(); slots[j].obj; j = (j + 1) & mask()) {
+            const size_t home = hash(slots[j].obj) & mask();
+            if (((j - home) & mask()) >= ((j - i) & mask())) {
+                slots[i] = slots[j];
+                i = j;
+            }
+        }
+        slots[i] = Slot{};
+        used--;
+        return true;
+    }
+    HeapBytes memory_bytes() const {
+        HeapBytes h;
+        h.add(slots.capacity() * sizeof(Slot));
+        return h;
+    }
+};
+
 struct Entry {
     Object* object = nullptr;
     bool loading = false;
 };
-std::map<Key, Entry> g_cache;
+AssetCache g_cache;
 struct SceneLoadState {
     const ser::SerializedFile* file = nullptr;
     std::unordered_map<int64_t, Entry> entries;
+    std::unordered_map<const Object*, ser::ObjectHandle> origins;
     SceneLoadState* prev = nullptr;
 };
 SceneLoadState* g_scene_load = nullptr;
 std::mutex g_origin_mutex;
-std::unordered_map<const Object*, ser::ObjectHandle> g_origin;
+OriginTable g_origin;
 std::vector<Object*> g_loaded;
 int32_t g_next_persistent_id = 0;
-
-Key key_of(ser::ObjectHandle h) { return {h.file, h.info->path_id}; }
 
 SceneLoadState* active_scene_scope(const ser::SerializedFile* f) {
     for (SceneLoadState* s = g_scene_load; s; s = s->prev)
@@ -152,21 +296,27 @@ EngineClassSpec engine_class_spec(int32_t id) {
 
 Object* make_placeholder(ser::ObjectHandle h) {
     auto* p = new Placeholder();
-    p->serialized_class_id = h.info->class_id;
+    const int32_t cid = h.class_id();
+    p->serialized_class_id = cid;
     const ser::TypeLayout& l = h.file->layout(*h.info);
     p->component = l.tree && l.tree->find_child(0, "m_GameObject") != ser::kNoNode;
-    p->managed_class = engine_class(h.info->class_id);
+    p->managed_class = engine_class(cid);
     return p;
 }
 
-void finish(ser::ObjectHandle h, Object* o) {
-    {
+void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
+    if (o->asset_finished) return;
+    o->asset_finished = true;
+    const bool scene = is_scene_file(h.file);
+    o->from_scene_file = scene;
+    o->persistent_asset = !scene;
+    if (sc) {
+        sc->origins[o] = h;
+    } else {
         std::lock_guard<std::mutex> lock(g_origin_mutex);
-        if (g_origin.count(o)) return;
-        g_origin[o] = h;
+        g_origin.insert_or_assign(o, h);
     }
-    o->persistent_asset = !is_scene_file(h.file);
-    g_loaded.push_back(o);
+    if (!sc || o->class_id == ClassID::TextAsset) g_loaded.push_back(o);
     g_next_persistent_id += 2;
     set_instance_id(o, g_next_persistent_id);
     if (o->name.empty()) o->name = db().object_name(h);
@@ -178,22 +328,22 @@ void finish(ser::ObjectHandle h, Object* o) {
 
 // MonoScript: the managed class it names.
 Object* load_mono_script(ser::ObjectHandle h) {
-    const ser::unity::MonoScript* ms = db().get<ser::unity::MonoScript>(h);
-    if (!ms) return nullptr;
+    ser::unity::MonoScript ms;
+    if (!db().load(h, ms)) return nullptr;
     auto* s = new MonoScript();
-    s->name = ms->name;
-    s->class_name = ms->class_name;
-    s->name_space = ms->name_space;
-    s->assembly_name = ms->assembly_name;
-    s->execution_order = ms->execution_order;
-    std::string image = ms->assembly_name;
+    s->name = std::move(ms.name);
+    s->class_name = std::move(ms.class_name);
+    s->name_space = std::move(ms.name_space);
+    s->assembly_name = std::move(ms.assembly_name);
+    s->execution_order = ms.execution_order;
+    std::string image = s->assembly_name;
     if (image.size() < 4 || image.compare(image.size() - 4, 4, ".dll") != 0) image += ".dll";
-    s->script_class = managed::find_class(image.c_str(), ms->name_space.c_str(), ms->class_name.c_str());
+    s->script_class = managed::find_class(image.c_str(), s->name_space.c_str(), s->class_name.c_str());
     // Engine scripts name "UnityEngine"; in a player they live in a module (UnityEngine.IMGUIModule).
-    if (!s->script_class) s->script_class = managed::find_class(ms->name_space.c_str(), ms->class_name.c_str());
+    if (!s->script_class) s->script_class = managed::find_class(s->name_space.c_str(), s->class_name.c_str());
     if (!s->script_class)
-        RWARN("assets", "MonoScript %s: class %s.%s (%s) is not in this build", ms->name.c_str(), ms->name_space.c_str(),
-              ms->class_name.c_str(), ms->assembly_name.c_str());
+        RWARN("assets", "MonoScript %s: class %s.%s (%s) is not in this build", s->name.c_str(), s->name_space.c_str(),
+              s->class_name.c_str(), s->assembly_name.c_str());
     return s;
 }
 
@@ -255,13 +405,12 @@ void adopt(ser::ObjectHandle h, Object* o) {
     if (is_scene_file(h.file)) {
         if (SceneLoadState* sc = active_scene_scope(h.file)) {
             sc->entries[h.info->path_id].object = o;
-            finish(h, o);
+            finish(h, o, sc);
             return;
         }
     }
-    Entry& e = g_cache[key_of(h)];
-    e.object = o;
-    finish(h, o);
+    g_cache.upsert(h.file, h.info->path_id) = o;
+    finish(h, o, nullptr);
 }
 
 Object* load(ser::ObjectHandle h) {
@@ -274,49 +423,58 @@ Object* load(ser::ObjectHandle h) {
         return nullptr;
     }
     SceneLoadState* sc = is_scene_file(h.file) ? active_scene_scope(h.file) : nullptr;
-    Key k = key_of(h);
+    const int32_t cid = h.class_id();
     if (sc) {
         auto it = sc->entries.find(h.info->path_id);
         if (it != sc->entries.end()) {
             if (it->second.object) return it->second.object;
             if (it->second.loading) {
                 RWARN("assets", "%s path id %lld (class %d) reached again while loading; factory should adopt() early",
-                      h.file->name().c_str(), (long long)h.info->path_id, h.info->class_id);
+                      h.file->name().c_str(), (long long)h.info->path_id, cid);
                 return nullptr;
             }
         }
         sc->entries[h.info->path_id].loading = true;
     } else {
-        auto it = g_cache.find(k);
-        if (it != g_cache.end()) {
-            if (it->second.object) return it->second.object;
-            if (it->second.loading) {
+        if (Object** existing = g_cache.find(h.file, h.info->path_id)) {
+            if (*existing == kLoadingSentinel()) {
                 RWARN("assets", "%s path id %lld (class %d) reached again while loading; factory should adopt() early",
-                      h.file->name().c_str(), (long long)h.info->path_id, h.info->class_id);
+                      h.file->name().c_str(), (long long)h.info->path_id, cid);
                 return nullptr;
             }
+            if (*existing) return *existing;
         }
-        g_cache[k].loading = true;
+        g_cache.upsert(h.file, h.info->path_id) = kLoadingSentinel();
     }
     Object* o = nullptr;
-    auto f = registry().factories.find(h.info->class_id);
+    auto f = registry().factories.find(cid);
     if (f != registry().factories.end()) {
-        profile::Scope timed(profile::enabled() ? load_counter(h.info->class_id) : nullptr);
+        profile::Scope timed(profile::enabled() ? load_counter(cid) : nullptr);
         o = f->second(h);
         if (!o)
             RWARN("assets", "%s path id %lld: factory for class %d failed; using a placeholder", h.file->name().c_str(),
-                  (long long)h.info->path_id, h.info->class_id);
+                  (long long)h.info->path_id, cid);
     }
     if (!o) o = make_placeholder(h);
-    Entry& e = sc ? sc->entries[h.info->path_id] : g_cache[k];
-    e.loading = false;
-    if (e.object && e.object != o) {
-        RWARN("assets", "%s path id %lld: factory adopted one object and returned another", h.file->name().c_str(),
-              (long long)h.info->path_id);
-        return e.object;
+    if (sc) {
+        Entry& e = sc->entries[h.info->path_id];
+        e.loading = false;
+        if (e.object && e.object != o) {
+            RWARN("assets", "%s path id %lld: factory adopted one object and returned another", h.file->name().c_str(),
+                  (long long)h.info->path_id);
+            return e.object;
+        }
+        e.object = o;
+    } else {
+        Object*& slot = g_cache.upsert(h.file, h.info->path_id);
+        if (slot && slot != kLoadingSentinel() && slot != o) {
+            RWARN("assets", "%s path id %lld: factory adopted one object and returned another", h.file->name().c_str(),
+                  (long long)h.info->path_id);
+            return slot;
+        }
+        slot = o;
     }
-    e.object = o;
-    finish(h, o);
+    finish(h, o, sc);
     return o;
 }
 
@@ -342,65 +500,84 @@ Il2CppObject* managed(Object* o) {
 }
 
 ser::ObjectHandle handle_of(const Object* o) {
-    std::lock_guard<std::mutex> lock(g_origin_mutex);
-    auto it = g_origin.find(o);
-    return it == g_origin.end() ? ser::ObjectHandle{} : it->second;
+    if (!o) return {};
+    {
+        std::lock_guard<std::mutex> lock(g_origin_mutex);
+        if (ser::ObjectHandle h = g_origin.find(o)) return h;
+    }
+    for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
+        auto it = s->origins.find(o);
+        if (it != s->origins.end()) return it->second;
+    }
+    return {};
 }
 
 bool from_scene(const Object* o) {
-    ser::ObjectHandle h = handle_of(o);
-    return h && is_scene_file(h.file);
+    return o && o->from_scene_file;
 }
 
 void forget_object(const Object* o) {
     if (!o) return;
     ser::ObjectHandle h;
+    bool in_global = false;
     {
         std::lock_guard<std::mutex> lock(g_origin_mutex);
-        auto it = g_origin.find(o);
-        if (it == g_origin.end()) return;
-        h = it->second;
-        g_origin.erase(it);
+        in_global = g_origin.erase(o, h);
     }
-    if (h) {
-        auto cit = g_cache.find(key_of(h));
-        if (cit != g_cache.end() && cit->second.object == o) g_cache.erase(cit);
-        for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
-            if (s->file == h.file) {
-                auto sit = s->entries.find(h.info->path_id);
+    if (in_global && h) {
+        g_cache.erase_if_matches(h.file, h.info->path_id, o);
+    }
+    for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
+        auto oit = s->origins.find(o);
+        if (oit != s->origins.end()) {
+            const ser::ObjectHandle sh = oit->second;
+            s->origins.erase(oit);
+            if (sh) {
+                auto sit = s->entries.find(sh.info->path_id);
                 if (sit != s->entries.end() && sit->second.object == o) s->entries.erase(sit);
             }
         }
     }
-    auto lit = std::find(g_loaded.begin(), g_loaded.end(), o);
-    if (lit != g_loaded.end()) g_loaded.erase(lit);
+    if (in_global || o->class_id == ClassID::TextAsset) {
+        auto lit = std::find(g_loaded.begin(), g_loaded.end(), o);
+        if (lit != g_loaded.end()) g_loaded.erase(lit);
+    }
     forget_scene_metadata(o);
 }
 
 void replace_object(const Object* old_obj, Object* new_obj) {
     if (!old_obj || !new_obj || old_obj == new_obj) return;
+    new_obj->persistent_asset = old_obj->persistent_asset;
+    new_obj->from_scene_file = old_obj->from_scene_file;
+    new_obj->asset_finished = old_obj->asset_finished;
     ser::ObjectHandle h;
+    bool in_global = false;
     {
         std::lock_guard<std::mutex> lock(g_origin_mutex);
-        auto it = g_origin.find(old_obj);
-        if (it == g_origin.end()) return;
-        h = it->second;
-        g_origin.erase(it);
-        g_origin[new_obj] = h;
+        if (g_origin.erase(old_obj, h)) {
+            g_origin.insert_or_assign(new_obj, h);
+            in_global = true;
+        }
     }
-    new_obj->persistent_asset = old_obj->persistent_asset;
-    if (h) {
-        auto cit = g_cache.find(key_of(h));
-        if (cit != g_cache.end() && cit->second.object == old_obj) cit->second.object = new_obj;
-        for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
-            if (s->file == h.file) {
-                auto sit = s->entries.find(h.info->path_id);
+    if (in_global && h) {
+        if (Object** slot = g_cache.find(h.file, h.info->path_id); slot && *slot == old_obj) *slot = new_obj;
+    }
+    for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
+        auto oit = s->origins.find(old_obj);
+        if (oit != s->origins.end()) {
+            const ser::ObjectHandle sh = oit->second;
+            s->origins.erase(oit);
+            s->origins[new_obj] = sh;
+            if (sh) {
+                auto sit = s->entries.find(sh.info->path_id);
                 if (sit != s->entries.end() && sit->second.object == old_obj) sit->second.object = new_obj;
             }
         }
     }
-    auto lit = std::find(g_loaded.begin(), g_loaded.end(), old_obj);
-    if (lit != g_loaded.end()) *lit = new_obj;
+    if (in_global || old_obj->class_id == ClassID::TextAsset) {
+        auto lit = std::find(g_loaded.begin(), g_loaded.end(), old_obj);
+        if (lit != g_loaded.end()) *lit = new_obj;
+    }
 }
 
 const std::vector<Object*>& loaded() { return g_loaded; }
@@ -430,23 +607,25 @@ int32_t class_id_of(const Object* o) {
 
 Il2CppClass* managed_class_of(ser::ObjectHandle h) {
     if (!h) return nullptr;
-    if (h.info->class_id == ser::unity::MonoBehaviour::kClassId) {
-        const ser::unity::MonoBehaviour* mb = db().get<ser::unity::MonoBehaviour>(h);
-        if (!mb) return nullptr;
-        auto* script = dynamic_cast<MonoScript*>(load(h.file, mb->script));
+    const int32_t cid = h.class_id();
+    if (cid == ser::unity::MonoBehaviour::kClassId) {
+        if (Object** cached = g_cache.find(h.file, h.info->path_id); cached && *cached) {
+            if (Il2CppClass* k = (*cached)->managed_class.load(std::memory_order_acquire)) return k;
+        }
+        ser::unity::MonoBehaviour mb;
+        if (!db().load(h, mb, false)) return nullptr;
+        auto* script = dynamic_cast<MonoScript*>(load(h.file, mb.script));
         return script ? script->script_class : nullptr;
     }
-    return engine_class(h.info->class_id);
+    return engine_class(cid);
 }
 
 TableMemoryStats table_memory_stats() {
     TableMemoryStats m;
-    // g_cache: std::map<Key, Entry>
-    m.cache.add_repeated(g_cache.size(), sizeof(int) + 3 * sizeof(void*) + sizeof(std::pair<const Key, Entry>));
+    m.cache = g_cache.memory_bytes();
     {
         std::lock_guard<std::mutex> lock(g_origin_mutex);
-        m.origin.add(g_origin.bucket_count() * sizeof(void*));
-        m.origin.add_repeated(g_origin.size(), sizeof(void*) + sizeof(std::pair<const Object* const, ser::ObjectHandle>));
+        m.origin = g_origin.memory_bytes();
     }
     m.loaded.add(g_loaded.capacity() * sizeof(Object*));
     scene_metadata_memory(m.field_results, m.exec_order, m.field_result_count);

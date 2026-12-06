@@ -66,38 +66,60 @@ public:
     ~Renderer() override;
     void on_retire() override;
 
-    bool enabled = true;
-    std::vector<Material*> shared_materials;
-    std::vector<Material*> instanced_materials;
-
-    bool has_property_block = false;
-    PropertySheet property_block;
+    // Rare per-renderer state allocated on demand (extra shared materials beyond slot 0,
+    // instanced material clones, MaterialPropertyBlock overrides, and custom bounds).
+    struct Rare {
+        std::vector<Material*> extra_shared;
+        std::vector<Material*> instanced_materials;
+        PropertySheet property_block;
+        Vector3 custom_bounds_center{0, 0, 0};
+        Vector3 custom_bounds_extents{0, 0, 0};
+    };
 
     int32_t sorting_layer_id = 0;
     int32_t sorting_order = 0;
     int32_t renderer_priority = 0;
     uint32_t rendering_layer_mask = 1;
-    int32_t mask_interaction = 0;  // 0 None, 1 VisibleInsideMask, 2 VisibleOutsideMask
-    bool force_rendering_off = false;
+    int32_t mask_interaction = 0;     // 0 None, 1 VisibleInsideMask, 2 VisibleOutsideMask
     int32_t shadow_casting_mode = 1;
+    bool enabled = true;
+    bool force_rendering_off = false;
     bool receive_shadows = true;
-
+    bool has_property_block = false;
     bool has_custom_bounds = false;
-    Vector3 custom_bounds_center{0, 0, 0};
-    Vector3 custom_bounds_extents{0, 0, 0};
+    bool has_primary_shared_ = false;
+    Material* primary_shared_material_ = nullptr;
+    std::unique_ptr<Rare> rare_;
 
+    size_t shared_material_count() const;
+    size_t material_count() const;
     Material* active_material(size_t index = 0) const;
     Material* shared_material(size_t index = 0) const;
     Material* get_or_clone_material(size_t index = 0);
+    void push_shared_material(Material* m);
     void set_shared_material(size_t index, Material* m);
     void set_material(size_t index, Material* m);
     void set_shared_materials(const std::vector<Material*>& mats);
+    void clear_materials();
+    void forget_material(const Material* m);
+
+    const PropertySheet* property_block_if_any() const { return (has_property_block && rare_) ? &rare_->property_block : nullptr; }
+    PropertySheet& edit_property_block();
+    void clear_property_block();
+    void forget_property_block_texture(const Texture* t);
+
+    void set_custom_bounds(Vector3 center, Vector3 extents);
+    void reset_custom_bounds() { has_custom_bounds = false; }
+    bool get_custom_bounds(Vector3& center, Vector3& extents) const;
+    void copy_rare_from(const Renderer& src);
+    void add_renderer_memory(HeapBytes& h) const;
 
     virtual void compute_local_bounds(Vector3& center, Vector3& extents) const;
     void compute_world_bounds(Vector3& center, Vector3& extents) const;
 
 protected:
     Renderer(ClassID id, DeferRegister) : Component(id, DeferRegister{}) {}
+    Rare& ensure_rare();
 };
 
 class SpriteRenderer final : public Renderer {

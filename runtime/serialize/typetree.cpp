@@ -187,6 +187,10 @@ bool TypeTree::finish() {
         h.update(le, sizeof le);
     }
     h.final(hash_);
+    // string_index_ is only needed while adding nodes; release it and trim buffers once built.
+    std::unordered_map<std::string, uint32_t>().swap(string_index_);
+    nodes.shrink_to_fit();
+    strings.shrink_to_fit();
     return true;
 }
 
