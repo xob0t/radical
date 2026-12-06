@@ -367,15 +367,16 @@ void register_factory(ClassID id, Factory f) {
 bool open(const std::string& data_dir, const std::string& schema_dir) {
     if (g_open) return true;
     g_db = std::make_unique<ser::AssetDatabase>(ser::default_file_system(), data_dir, schema_dir);
-    size_t n = g_db->discover();
-    size_t objects = 0;
-    for (ser::SerializedFile* f : g_db->files()) objects += f->objects().size();
-    g_open = g_db->file("globalgamemanagers") != nullptr;
+    ser::SerializedFile* ggm = g_db->file("globalgamemanagers");
+    g_open = ggm != nullptr;
     if (!g_open) {
         RERROR("assets", "cannot read globalgamemanagers in %s (schemas %s)", data_dir.c_str(), schema_dir.c_str());
         return false;
     }
-    RLOG("assets", "data %s: %zu files, %zu objects (schemas %s)", data_dir.c_str(), n, objects, schema_dir.c_str());
+    // Scene (level*) and sharedassets* files open lazily on first load_scene / external PPtr dereference
+    // so unopened scenes do not pin their object tables and type arrays in the C heap at start-up.
+    RLOG("assets", "data %s: opened globalgamemanagers (%zu objects; lazy file open; schemas %s)", data_dir.c_str(),
+         ggm->objects().size(), schema_dir.c_str());
     return true;
 }
 

@@ -137,11 +137,17 @@ Shader* find_shader(const std::string& name) {
             if (db.load(h, s) && !s.name.empty()) idx.by_name.emplace(std::move(s.name), h);
         }
     };
-    // The game's files first, then the built-in resources the player always has.
+    // The already-opened files first, then the shared global/built-in resources the player always has.
     for (serialize::SerializedFile* f : db.files()) index_file(f);
-    for (const char* builtin : {"Resources/unity default resources", "Resources/unity_builtin_extra"})
-        index_file(db.file(builtin));
+    for (const char* common : {"globalgamemanagers.assets", "resources.assets",
+                               "Resources/unity default resources", "Resources/unity_builtin_extra"})
+        index_file(db.file(common));
     auto it = idx.by_name.find(name);
+    if (it != idx.by_name.end()) return dynamic_cast<Shader*>(assets::load(it->second));
+    // On miss, discover remaining sharedassets*.assets (never unloaded level* scene files, which do not ship shaders).
+    db.discover_shared();
+    for (serialize::SerializedFile* f : db.files()) index_file(f);
+    it = idx.by_name.find(name);
     if (it != idx.by_name.end()) return dynamic_cast<Shader*>(assets::load(it->second));
     return nullptr;
 }
