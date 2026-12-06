@@ -85,7 +85,7 @@ if(VITA)
   return()  # radical-audio is a PC tool
 endif()
 
-# radical-audio: codec census, decoding clips to raw float for comparisons, mixer tests.
+# radical-audio: codec census, decoding clips to raw float for comparisons, seek/stream checks.
 add_executable(radical-audio hosts/audio/main.cpp runtime/core/log.cpp)
 target_link_libraries(radical-audio PRIVATE radical_audio)
 target_compile_options(radical-audio PRIVATE -Wall -Wextra -Wno-unused-parameter)

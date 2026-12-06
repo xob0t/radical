@@ -156,10 +156,9 @@ void load_renderer_fields(Renderer* r, ser::ObjectHandle h, const ser::Value& v,
 
     if (const ser::Value* mats = v.field(tree, "m_Materials")) {
         if (mats->kind == ser::Value::Kind::Array) {
-            r->shared_materials.reserve(mats->items.size());
             for (const ser::Value& item : mats->items) {
                 ser::unity::PPtr mp = val_pptr(&item, tree);
-                r->shared_materials.push_back(dynamic_cast<Material*>(assets::load(h.file, mp)));
+                r->push_shared_material(dynamic_cast<Material*>(assets::load(h.file, mp)));
             }
         }
     }
@@ -260,31 +259,52 @@ void Sprite::recompute_bounds() {
 // --- Renderer -------------------------------------------------------------------------------
 
 void Renderer::on_retire() {
-    shared_materials.clear();
-    instanced_materials.clear();
-    property_block.clear();
+    clear_materials();
+    clear_property_block();
+    has_custom_bounds = false;
+    rare_.reset();
     Component::on_retire();  // unlinks from game_object->components
 }
 
 Renderer::~Renderer() { begin_destroy(); }
 
+Renderer::Rare& Renderer::ensure_rare() {
+    if (!rare_) rare_ = std::make_unique<Rare>();
+    return *rare_;
+}
+
+size_t Renderer::shared_material_count() const {
+    if (!has_primary_shared_) return 0;
+    return 1 + (rare_ ? rare_->extra_shared.size() : 0);
+}
+
+size_t Renderer::material_count() const {
+    const size_t sc = shared_material_count();
+    const size_t ic = rare_ ? rare_->instanced_materials.size() : 0;
+    return std::max(sc, ic);
+}
+
 Material* Renderer::active_material(size_t index) const {
-    if (index < instanced_materials.size() && instanced_materials[index] && !instanced_materials[index]->is_destroyed())
-        return instanced_materials[index];
-    if (index < shared_materials.size() && shared_materials[index] && !shared_materials[index]->is_destroyed())
-        return shared_materials[index];
-    return nullptr;
+    if (rare_ && index < rare_->instanced_materials.size() && rare_->instanced_materials[index] &&
+        !rare_->instanced_materials[index]->is_destroyed())
+        return rare_->instanced_materials[index];
+    return shared_material(index);
 }
 
 Material* Renderer::shared_material(size_t index) const {
-    if (index < shared_materials.size() && shared_materials[index] && !shared_materials[index]->is_destroyed())
-        return shared_materials[index];
-    return nullptr;
+    Material* m = nullptr;
+    if (index == 0) {
+        if (has_primary_shared_) m = primary_shared_material_;
+    } else if (rare_ && index - 1 < rare_->extra_shared.size()) {
+        m = rare_->extra_shared[index - 1];
+    }
+    return (m && !m->is_destroyed()) ? m : nullptr;
 }
 
 Material* Renderer::get_or_clone_material(size_t index) {
-    if (index < instanced_materials.size() && instanced_materials[index] && !instanced_materials[index]->is_destroyed())
-        return instanced_materials[index];
+    if (rare_ && index < rare_->instanced_materials.size() && rare_->instanced_materials[index] &&
+        !rare_->instanced_materials[index]->is_destroyed())
+        return rare_->instanced_materials[index];
     Material* src = shared_material(index);
     if (!src) return nullptr;
     auto* clone = new Material();
@@ -294,35 +314,153 @@ Material* Renderer::get_or_clone_material(size_t index) {
     clone->props = src->props;
     clone->keywords = src->keywords;
     clone->render_queue = src->render_queue;
-    if (instanced_materials.size() <= index) instanced_materials.resize(index + 1, nullptr);
-    instanced_materials[index] = clone;
+    auto& inst = ensure_rare().instanced_materials;
+    if (inst.size() <= index) inst.resize(index + 1, nullptr);
+    inst[index] = clone;
     return clone;
 }
 
+void Renderer::push_shared_material(Material* m) {
+    if (!has_primary_shared_) {
+        primary_shared_material_ = m;
+        has_primary_shared_ = true;
+    } else {
+        ensure_rare().extra_shared.push_back(m);
+    }
+}
+
 void Renderer::set_shared_material(size_t index, Material* m) {
-    if (shared_materials.size() <= index) shared_materials.resize(index + 1, nullptr);
-    shared_materials[index] = m;
-    if (index < instanced_materials.size()) instanced_materials[index] = nullptr;
+    if (index == 0) {
+        primary_shared_material_ = m;
+        has_primary_shared_ = true;
+    } else {
+        if (!has_primary_shared_) {
+            primary_shared_material_ = nullptr;
+            has_primary_shared_ = true;
+        }
+        auto& extra = ensure_rare().extra_shared;
+        if (extra.size() < index) extra.resize(index, nullptr);
+        extra[index - 1] = m;
+    }
+    if (rare_ && index < rare_->instanced_materials.size()) rare_->instanced_materials[index] = nullptr;
 }
 
 void Renderer::set_material(size_t index, Material* m) {
-    if (instanced_materials.size() <= index) instanced_materials.resize(index + 1, nullptr);
-    instanced_materials[index] = m;
-    if (shared_materials.size() <= index) shared_materials.resize(index + 1, nullptr);
-    if (!shared_materials[index]) shared_materials[index] = m;
+    auto& inst = ensure_rare().instanced_materials;
+    if (inst.size() <= index) inst.resize(index + 1, nullptr);
+    inst[index] = m;
+    if (index == 0) {
+        if (!has_primary_shared_ || !primary_shared_material_) {
+            primary_shared_material_ = m;
+            has_primary_shared_ = true;
+        }
+    } else {
+        if (!has_primary_shared_) {
+            primary_shared_material_ = nullptr;
+            has_primary_shared_ = true;
+        }
+        auto& extra = ensure_rare().extra_shared;
+        if (extra.size() < index) extra.resize(index, nullptr);
+        if (!extra[index - 1]) extra[index - 1] = m;
+    }
 }
 
 void Renderer::set_shared_materials(const std::vector<Material*>& mats) {
-    shared_materials = mats;
-    instanced_materials.clear();
+    if (mats.empty()) {
+        primary_shared_material_ = nullptr;
+        has_primary_shared_ = false;
+        if (rare_) {
+            rare_->extra_shared.clear();
+            rare_->instanced_materials.clear();
+        }
+        return;
+    }
+    primary_shared_material_ = mats[0];
+    has_primary_shared_ = true;
+    if (mats.size() > 1) {
+        ensure_rare().extra_shared.assign(mats.begin() + 1, mats.end());
+    } else if (rare_) {
+        rare_->extra_shared.clear();
+    }
+    if (rare_) rare_->instanced_materials.clear();
+}
+
+void Renderer::clear_materials() {
+    primary_shared_material_ = nullptr;
+    has_primary_shared_ = false;
+    if (rare_) {
+        rare_->extra_shared.clear();
+        rare_->instanced_materials.clear();
+    }
+}
+
+void Renderer::forget_material(const Material* m) {
+    if (primary_shared_material_ == m) primary_shared_material_ = nullptr;
+    if (!rare_) return;
+    for (Material*& slot : rare_->extra_shared)
+        if (slot == m) slot = nullptr;
+    for (Material*& slot : rare_->instanced_materials)
+        if (slot == m) slot = nullptr;
+}
+
+PropertySheet& Renderer::edit_property_block() {
+    has_property_block = true;
+    return ensure_rare().property_block;
+}
+
+void Renderer::clear_property_block() {
+    has_property_block = false;
+    if (rare_) rare_->property_block.clear();
+}
+
+void Renderer::forget_property_block_texture(const Texture* t) {
+    if (rare_) rare_->property_block.forget_texture(t);
+}
+
+void Renderer::set_custom_bounds(Vector3 center, Vector3 extents) {
+    has_custom_bounds = true;
+    Rare& r = ensure_rare();
+    r.custom_bounds_center = center;
+    r.custom_bounds_extents = extents;
+}
+
+bool Renderer::get_custom_bounds(Vector3& center, Vector3& extents) const {
+    if (!has_custom_bounds || !rare_) return false;
+    center = rare_->custom_bounds_center;
+    extents = rare_->custom_bounds_extents;
+    return true;
+}
+
+void Renderer::copy_rare_from(const Renderer& src) {
+    primary_shared_material_ = src.primary_shared_material_;
+    has_primary_shared_ = src.has_primary_shared_;
+    has_property_block = src.has_property_block;
+    has_custom_bounds = src.has_custom_bounds;
+    if (src.rare_) {
+        const Rare& sr = *src.rare_;
+        if (!sr.extra_shared.empty() || src.has_property_block || src.has_custom_bounds) {
+            Rare& dr = ensure_rare();
+            dr.extra_shared = sr.extra_shared;
+            if (src.has_property_block) dr.property_block = sr.property_block;
+            if (src.has_custom_bounds) {
+                dr.custom_bounds_center = sr.custom_bounds_center;
+                dr.custom_bounds_extents = sr.custom_bounds_extents;
+            }
+        }
+    }
+}
+
+void Renderer::add_renderer_memory(HeapBytes& h) const {
+    if (!rare_) return;
+    h.add(sizeof(Rare));
+    h.add(rare_->extra_shared.capacity() * sizeof(Material*));
+    h.add(rare_->instanced_materials.capacity() * sizeof(Material*));
+    h.add(rare_->property_block.all().capacity() * sizeof(std::pair<int32_t, PropValue>));
+    for (const auto& kv : rare_->property_block.all()) h.add(kv.second.array.capacity() * sizeof(float));
 }
 
 void Renderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
-    if (has_custom_bounds) {
-        center = custom_bounds_center;
-        extents = custom_bounds_extents;
-        return;
-    }
+    if (get_custom_bounds(center, extents)) return;
     center = extents = {0, 0, 0};
 }
 
@@ -353,11 +491,7 @@ void Renderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
 // --- SpriteRenderer / MeshFilter / MeshRenderer / SpriteMask --------------------------------
 
 void SpriteRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
-    if (has_custom_bounds) {
-        center = custom_bounds_center;
-        extents = custom_bounds_extents;
-        return;
-    }
+    if (get_custom_bounds(center, extents)) return;
     if (!sprite || sprite->is_destroyed()) {
         center = extents = {0, 0, 0};
         return;
@@ -390,11 +524,7 @@ Mesh* MeshFilter::active_mesh() const {
 }
 
 void MeshRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
-    if (has_custom_bounds) {
-        center = custom_bounds_center;
-        extents = custom_bounds_extents;
-        return;
-    }
+    if (get_custom_bounds(center, extents)) return;
     if (game_object) {
         for (Component* c : game_object->components) {
             if (c && !c->is_destroyed() && c->class_id == ClassID::MeshFilter) {
@@ -430,10 +560,8 @@ Material* default_sprite_material() {
     Material*& mat = g_default_sprite_material;
     if (!mat) {
         Shader* s = find_shader("Sprites/Default");
-        static bool warned = false;
-        if (!s && !warned) {
-            warned = true;
-            RWARN("sprite", "Sprites/Default shader not found");
+        if (!s) {
+            RWARN_ONCE("sprite", "Sprites/Default shader not found");
         }
         mat = new Material();
         mat->name = "Sprites-Default";
@@ -812,11 +940,7 @@ void draw_sprite_masks(Camera* cam) {
         draw_sprite_mask(m.mask, m.sprite, bit);
     }
     if (dropped) {
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            RWARN("render", "more than four SpriteMask sorting ranges on one camera: the masks of the others aren't drawn");
-        }
+        RWARN_ONCE("render", "more than four SpriteMask sorting ranges on one camera: the masks of the others aren't drawn");
     }
 }
 
@@ -908,7 +1032,7 @@ void draw_sprite_renderer(const SpriteRenderer* sr) {
 
     // Scratch reused across draws (submit_transient_draw consumes it synchronously); assignment keeps capacity.
     static PropertySheet overrides;
-    if (sr->has_property_block) overrides = sr->property_block;
+    if (const PropertySheet* pb = sr->property_block_if_any()) overrides = *pb;
     else overrides.clear();
     if (!overrides.find(prop_main_tex())) {
         Texture* tex = (sp->texture && !sp->texture->is_destroyed()) ? static_cast<Texture*>(sp->texture)
@@ -978,10 +1102,10 @@ void draw_mesh_renderer(const MeshRenderer* mr) {
     }
     if (!mesh || mesh->submesh_count() <= 0) return;
     Matrix4 world = transform_local_to_world(t);
-    const PropertySheet* mpb = mr->has_property_block ? &mr->property_block : nullptr;
+    const PropertySheet* mpb = mr->property_block_if_any();
     for (int s = 0; s < mesh->submesh_count(); s++) {
         Material* mat = mr->active_material(size_t(s));
-        if (!mat && !mr->shared_materials.empty()) mat = mr->active_material(0);
+        if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
         submit_mesh_draw(mesh, s, world, mat, mpb);
     }
@@ -1007,29 +1131,21 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss) {
         first_vertex += vcount;
         if (!count || !vcount) continue;
         if (at + count > ss->indices.size() || base + vcount > ss->positions.size()) {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
-                RWARN("sprite", "SpriteShapeRenderer '%s': a segment runs past its buffers (%zu+%zu of %zu vertices, %zu+%zu of %zu "
-                      "indices): not drawn", ss->game_object->name.c_str(), base, vcount, ss->positions.size(), at, count,
-                      ss->indices.size());
-            }
+            RWARN_ONCE("sprite", "SpriteShapeRenderer '%s': a segment runs past its buffers (%zu+%zu of %zu vertices, %zu+%zu of %zu "
+                       "indices): not drawn", ss->game_object->name.c_str(), base, vcount, ss->positions.size(), at, count,
+                       ss->indices.size());
             break;
         }
         const uint16_t* idx = ss->indices.data() + at;
         uint16_t top = 0;
         for (size_t i = 0; i < count; i++) top = std::max(top, idx[i]);
         if (top >= vcount) {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
-                RWARN("sprite", "SpriteShapeRenderer '%s': a segment's index %u is past its %zu vertices: not drawn",
-                      ss->game_object->name.c_str(), unsigned(top), vcount);
-            }
+            RWARN_ONCE("sprite", "SpriteShapeRenderer '%s': a segment's index %u is past its %zu vertices: not drawn",
+                       ss->game_object->name.c_str(), unsigned(top), vcount);
             continue;
         }
         const bool fill = seg.geom_index == 0;
-        Material* mat = ss->active_material(fill || ss->shared_materials.size() < 2 ? 0 : 1);
+        Material* mat = ss->active_material(fill || ss->shared_material_count() < 2 ? 0 : 1);
         if (!mat) mat = default_sprite_material();
         if (!mat) continue;
         Texture* tex = nullptr;
@@ -1061,7 +1177,7 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss) {
         streams[2].data = scratch_col.data();
         streams[2].stride = sizeof(Color);
         streams[2].vertex_count = uint32_t(vcount);
-        if (ss->has_property_block) overrides = ss->property_block;
+        if (const PropertySheet* pb = ss->property_block_if_any()) overrides = *pb;
         else overrides.clear();
         if (!overrides.find(prop_main_tex()))
             overrides.set_texture(prop_main_tex(), tex ? tex : static_cast<Texture*>(white_texture()));
@@ -1100,7 +1216,7 @@ void draw_strip(const Renderer* lr, const LineGeometry& geo) {
     if (!mat) mat = default_sprite_material();
     if (!mat) return;
     static PropertySheet overrides;
-    if (lr->has_property_block) overrides = lr->property_block;
+    if (const PropertySheet* pb = lr->property_block_if_any()) overrides = *pb;
     else overrides.clear();
     // The material's own _MainTex draws (textured lines); _RendererColor and _Flip only when nothing sets them.
     const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -1542,7 +1658,7 @@ void forget_texture_in_sprites(const Texture* t) {
                         ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer,
                         ClassID::LineRenderer, ClassID::TrailRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
-            static_cast<Renderer*>(o)->property_block.forget_texture(t);
+            static_cast<Renderer*>(o)->forget_property_block_texture(t);
         }
     }
     for (Object* o : objects_of_class_raw(ClassID::SpriteShapeRenderer)) {
@@ -1559,11 +1675,7 @@ void forget_material_in_sprites(const Material* m) {
                         ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer,
                         ClassID::LineRenderer, ClassID::TrailRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
-            auto* r = static_cast<Renderer*>(o);
-            for (Material*& slot : r->shared_materials)
-                if (slot == m) slot = nullptr;
-            for (Material*& slot : r->instanced_materials)
-                if (slot == m) slot = nullptr;
+            static_cast<Renderer*>(o)->forget_material(m);
         }
     }
 }
@@ -1860,9 +1972,6 @@ Object* load_sprite_mask(ser::ObjectHandle h) {
 
 void copy_renderer_fields(const Renderer* src, Renderer* dst) {
     dst->enabled = src->enabled;
-    dst->shared_materials = src->shared_materials;
-    dst->has_property_block = src->has_property_block;
-    dst->property_block = src->property_block;
     dst->sorting_layer_id = src->sorting_layer_id;
     dst->sorting_order = src->sorting_order;
     dst->renderer_priority = src->renderer_priority;
@@ -1871,9 +1980,7 @@ void copy_renderer_fields(const Renderer* src, Renderer* dst) {
     dst->force_rendering_off = src->force_rendering_off;
     dst->shadow_casting_mode = src->shadow_casting_mode;
     dst->receive_shadows = src->receive_shadows;
-    dst->has_custom_bounds = src->has_custom_bounds;
-    dst->custom_bounds_center = src->custom_bounds_center;
-    dst->custom_bounds_extents = src->custom_bounds_extents;
+    dst->copy_rare_from(*src);
 }
 
 namespace {
@@ -1881,7 +1988,7 @@ namespace {
 Component* make_sprite_renderer() {
     auto* sr = new SpriteRenderer();
     sr->managed_class = render_classes().sprite_renderer;
-    if (Material* def = default_sprite_material()) sr->shared_materials.push_back(def);
+    if (Material* def = default_sprite_material()) sr->push_shared_material(def);
     return sr;
 }
 

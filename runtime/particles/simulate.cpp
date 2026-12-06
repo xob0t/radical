@@ -71,8 +71,8 @@ Vector3 world_to_sim_point(const Frame& f, Vector3 wp) {
 
 namespace {
 
-constexpr float kPi = 3.14159265358979f;
-constexpr float kDeg2Rad = kPi / 180.0f;
+using unity_math::kDeg2Rad;
+using unity_math::kPi;
 // Emission accumulators round up across float steps (50 steps of 0.02 s at 10/s make 10, not 9.99...).
 constexpr double kAccumSlack = 1e-4;
 
@@ -390,9 +390,9 @@ struct SubTarget {
 
 int resolve_subs(ParticleSystem* parent, int32_t type, SubTarget* out, int max) {
     const SystemConfig& c = parent->cfg();
-    if (!c.sub_emitters.enabled) return 0;
+    if (!c.sub_emitters || !c.sub_emitters.raw()->enabled) return 0;
     int n = 0;
-    for (const SubEmitter& e : c.sub_emitters.emitters) {
+    for (const SubEmitter& e : c.sub_emitters.raw()->emitters) {
         if (n >= max) break;
         if (e.type != type || !e.system_id) continue;
         auto* sub = dynamic_cast<ParticleSystem*>(find_object(e.system_id));
@@ -510,8 +510,8 @@ void spawn(ParticleSystem* ps, const Frame& f, float tn, float age, int32_t inde
     Vector3 wp = f.emitter_rot * local + origin;
     p.position = world_to_sim_point(f, wp);
     p.velocity = f.local_to_sim * (sdir * speed);
-    if (c.inherit_velocity.enabled && !world_origin) {
-        const float k = c.inherit_velocity.curve.eval(tn, r.value());
+    if (c.inherit_velocity && c.inherit_velocity.raw()->enabled && !world_origin) {
+        const float k = c.inherit_velocity.raw()->curve.eval(tn, r.value());
         p.velocity = p.velocity + f.world_to_sim * (ps->emitter_velocity * k);
     }
     p.animated_velocity = {0, 0, 0};
@@ -583,12 +583,12 @@ void update_particles(ParticleSystem* ps, const Frame& f, float dt) {
     const float gravity_fixed = gravity_random ? 0 : gm.eval(tsys, 0);
     const bool gravity_on = gravity_random || gravity_fixed != 0;
     const Vector3 gravity_unit = f.world_to_sim * Vector3{0, -9.81f, 0};
-    const VelocityModule& vel = c.velocity;
-    const LimitVelocityModule& lim = c.limit_velocity;
-    const ForceModule& force = c.force;
-    const NoiseModule& noise = c.noise;
-    const RotationModule& rot = c.rotation;
-    const RotationBySpeedModule& rbs = c.rotation_by_speed;
+    const VelocityModule& vel = c.velocity.get();
+    const LimitVelocityModule& lim = c.limit_velocity.get();
+    const ForceModule& force = c.force.get();
+    const NoiseModule& noise = c.noise.get();
+    const RotationModule& rot = c.rotation.get();
+    const RotationBySpeedModule& rbs = c.rotation_by_speed.get();
     SubTarget birth[4], death[4];
     const int n_birth = resolve_subs(ps, 0, birth, 4);
     const int n_death = resolve_subs(ps, 2, death, 4);
@@ -911,7 +911,9 @@ bool listed_as_sub_emitter(const ParticleSystem* ps) {
         if (!t->game_object) continue;
         for (const Component* c : t->game_object->components) {
             if (!c || c->class_id != ClassID::ParticleSystem) continue;
-            for (const SubEmitter& e : static_cast<const ParticleSystem*>(c)->cfg().sub_emitters.emitters)
+            const auto& subs = static_cast<const ParticleSystem*>(c)->cfg().sub_emitters;
+            if (!subs) continue;
+            for (const SubEmitter& e : subs.raw()->emitters)
                 if (e.system_id == ps->instance_id) return true;
         }
     }

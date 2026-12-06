@@ -183,4 +183,46 @@ bool SchemaSet::exact(const std::string& unity_version) const {
     return loaded_.count(unity_version) != 0;
 }
 
+HeapBytes Schema::memory_bytes() const {
+    HeapBytes h;
+    h.add(sizeof(Schema));
+    h.add(string_heap_bytes(version_));
+    h.add(string_heap_bytes(source_));
+    h.add(strings_.capacity() * sizeof(std::string));
+    for (const auto& s : strings_) h.add(string_heap_bytes(s));
+    h.add(common_.bucket_count() * sizeof(void*));
+    for (const auto& kv : common_) {
+        h.add(sizeof(void*) + sizeof(std::pair<const uint32_t, std::string>));
+        h.add(string_heap_bytes(kv.second));
+    }
+    h.add(classes_.capacity() * sizeof(ClassInfo));
+    for (const auto& c : classes_) {
+        h.add(string_heap_bytes(c.name));
+        h.add(string_heap_bytes(c.base));
+    }
+    h.add(by_id_.bucket_count() * sizeof(void*));
+    h.add_repeated(by_id_.size(), sizeof(void*) + sizeof(std::pair<const int32_t, uint32_t>));
+    h.add(nodes_.capacity() * sizeof(RawNode));
+    h.add(trees_.capacity() * sizeof(std::unique_ptr<TypeTree>));
+    for (const auto& t : trees_)
+        if (t) h.add(t->memory_bytes());
+    return h;
+}
+
+HeapBytes SchemaSet::memory_bytes() const {
+    HeapBytes h;
+    h.add(loaded_.bucket_count() * sizeof(void*));
+    for (const auto& kv : loaded_) {
+        h.add(sizeof(void*) + sizeof(size_t) + sizeof(std::pair<const std::string, std::unique_ptr<Schema>>));
+        h.add(string_heap_bytes(kv.first));
+        if (kv.second) h.add(kv.second->memory_bytes());
+    }
+    h.add(resolved_.bucket_count() * sizeof(void*));
+    for (const auto& kv : resolved_) {
+        h.add(sizeof(void*) + sizeof(size_t) + sizeof(std::pair<const std::string, const Schema*>));
+        h.add(string_heap_bytes(kv.first));
+    }
+    return h;
+}
+
 }  // namespace radical::serialize

@@ -75,7 +75,7 @@ class Find(Base):
 
     def test_projects_folder_from_a_worktree(self):
         root = make_radical(self.d / "projects" / "radical")
-        self.repo = self.d / "worktrees" / "port" / "t3-abc"
+        self.repo = self.d / "worktrees" / "port" / "feature-abc"
         self.repo.mkdir(parents=True)
         self.assertEqual(self.locator().radical_root(), root.resolve())
 

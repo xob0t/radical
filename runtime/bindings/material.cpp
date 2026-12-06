@@ -4,6 +4,7 @@
 #include <mutex>
 #include <unordered_set>
 
+#include "bindings/marshal.h"
 #include "core/log.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -13,6 +14,7 @@
 
 using namespace radical;
 using namespace radical::render;
+using bindings::string_class;
 using managed::ManagedSpanWrapper;
 
 namespace {
@@ -35,11 +37,6 @@ void init_material(Material* m, Il2CppObject* self, Shader* shader) {
     m->shader = shader;
     if (shader) m->name = shader->name;
     m->apply_shader_defaults();
-}
-
-Il2CppClass* string_class() {
-    static Il2CppClass* k = managed::find_class("System", "String");
-    return k;
 }
 
 }  // namespace

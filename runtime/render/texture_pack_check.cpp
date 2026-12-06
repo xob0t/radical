@@ -84,7 +84,8 @@ serialize::ObjectHandle find_source(const ManifestSource& src) {
     for (serialize::SerializedFile* f : db.files()) {
         for (const serialize::ObjectInfo& o : f->objects()) {
             // m_Name, then m_Script's length and bytes: the object is a little bigger than its bytes.
-            if (o.class_id != int32_t(ClassID::TextAsset) || o.size < src.size || o.size > src.size + 4096) continue;
+            const uint32_t osz = f->object_size(o);
+            if (f->object_class_id(o) != int32_t(ClassID::TextAsset) || osz < src.size || osz > src.size + 4096) continue;
             serialize::ObjectHandle h{f, &o};
             serialize::unity::TextAsset data;
             if (!db.load_into(h, serialize::unity::TextAsset::kFields, &data) || data.bytes.size() != src.size) continue;
