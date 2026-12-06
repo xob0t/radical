@@ -258,6 +258,8 @@ if(WIN32)
   # Object lifetime rules of the player (wrappers of retired objects, scene unload reachability, activeSceneChanged),
   # against the whole engine with no managed runtime loaded.
   radical_add_test(scene_lifetime SOURCES tests/player/scene_lifetime_test.cpp RUNTIME BUILD_DIR)
+  # Object.Instantiate, [RequireComponent] and graveyard deferral during nested callbacks.
+  radical_add_test(instantiate SOURCES tests/player/instantiate_test.cpp RUNTIME BUILD_DIR)
   # LayerMask.NameToLayer / LayerToName and the obsolete GameObject.active.
   radical_add_test(layers_active SOURCES tests/core/layers_active_test.cpp RUNTIME BUILD_DIR)
   # BoxCollider (3D) as data: ClosestPoint under a transformed box, and its icalls.
