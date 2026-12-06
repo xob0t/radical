@@ -115,7 +115,7 @@ void expect(bool ok, const char* what) {
 }
 
 // 1-byte value type: increments its byte value.
-Dn2CppObject* inv_byte_inc(void*, Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
+Dn2CppObject* inv_byte_inc(Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
     uint8_t* p = reinterpret_cast<uint8_t*>(self) + sizeof(Dn2CppObject);
     *p = uint8_t(*p + 7);
     return nullptr;
@@ -129,7 +129,7 @@ struct ConfusableStruct {
 };
 uintptr_t g_seen_tag = 0;
 
-Dn2CppObject* inv_confusable_bump(void*, Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
+Dn2CppObject* inv_confusable_bump(Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
     auto* s = reinterpret_cast<ConfusableStruct*>(reinterpret_cast<uint8_t*>(self) + sizeof(Dn2CppObject));
     g_seen_tag = s->tag;
     s->value += 5;
@@ -137,7 +137,7 @@ Dn2CppObject* inv_confusable_bump(void*, Dn2CppObject* self, Dn2CppObject**, con
 }
 
 // 4-byte value type: mutates its field to 99 and throws Dn2CppException.
-Dn2CppObject* inv_mutate_and_throw(void*, Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
+Dn2CppObject* inv_mutate_and_throw(Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) {
     auto* v = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(self) + sizeof(Dn2CppObject));
     *v = 99;
     auto* ex = static_cast<Dn2CppExceptionObject*>(dn2cpp_alloc(sizeof(Dn2CppExceptionObject)));
@@ -169,20 +169,17 @@ int main() {
 
     RadicalMethodDesc byte_methods[1] = {};
     byte_methods[0].name = "Inc";
-    byte_methods[0].declaring_ti = &byte_ti;
-    byte_methods[0].is_instance = true;
+    byte_methods[0].is_instance = 1;
     byte_methods[0].invoker = reinterpret_cast<void*>(&inv_byte_inc);
 
     RadicalMethodDesc conf_methods[1] = {};
     conf_methods[0].name = "Bump";
-    conf_methods[0].declaring_ti = &conf_ti;
-    conf_methods[0].is_instance = true;
+    conf_methods[0].is_instance = 1;
     conf_methods[0].invoker = reinterpret_cast<void*>(&inv_confusable_bump);
 
     RadicalMethodDesc throw_methods[1] = {};
     throw_methods[0].name = "MutateAndThrow";
-    throw_methods[0].declaring_ti = &throw_ti;
-    throw_methods[0].is_instance = true;
+    throw_methods[0].is_instance = 1;
     throw_methods[0].invoker = reinterpret_cast<void*>(&inv_mutate_and_throw);
 
     RadicalClassDesc classes[3] = {};
