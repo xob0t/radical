@@ -401,6 +401,8 @@ struct Rand {
     float value() { return float(next() >> 8) * (1.0f / 16777216.0f); }  // [0, 1)
 };
 
+class ParticleSystemRenderer;
+
 class ParticleSystem final : public Component {
 public:
     ParticleSystem();
@@ -430,6 +432,7 @@ public:
     bool stop_pending = false;   // stopAction to run when the last particle dies
     uint32_t generation = 0;     // bumped by every Play and (de)activation: a stop action queued before is stale
     int32_t active_slot = -1;    // place in the active-systems list (simulate.cpp), -1 when not in it
+    int32_t nonempty_slot = -1;  // place in the non-empty-particles list (simulate.cpp), -1 when particles is empty
     bool pending = false;        // made but not yet reconciled (in the pending list)
     std::vector<SubInstance> sub_instances;  // death sub-emitters running on this system (bounded)
     // The emitter's world position at the end of the last frame (inherited velocity over whole frames).
@@ -441,6 +444,8 @@ public:
     Vector3 emitter_velocity{0, 0, 0};
 
     std::vector<Particle> particles;  // live particles; capacity grows to max particles
+    mutable ParticleSystemRenderer* cached_renderer = nullptr;
+    void unlink_cached_renderer();
 
     int32_t particle_count() const { return int32_t(particles.size()); }
 };
@@ -448,7 +453,9 @@ public:
 class ParticleSystemRenderer final : public render::Renderer {
 public:
     ParticleSystemRenderer() : render::Renderer(ClassID::ParticleSystemRenderer, DeferRegister{}) { register_object(); }
-    ~ParticleSystemRenderer() override { begin_destroy(); }
+    ~ParticleSystemRenderer() override;
+    void on_retire() override;
+    void unlink_cached_system();
 
     int32_t render_mode = 0;       // ParticleSystemRenderMode: 0 Billboard, 1 Stretch, 2 HorizontalBillboard,
                                    // 3 VerticalBillboard, 4 Mesh (not drawn), 5 None
@@ -462,6 +469,12 @@ public:
     bool allow_roll = true, freeform_stretching = false, rotate_with_stretch_direction = true;
     bool enable_gpu_instancing = true, apply_active_color_space = true;
     int32_t mesh_id = 0;
+    mutable ParticleSystem* cached_system = nullptr;
+    // Per-frame world-bounds cache for multi-camera frustum culling (stamped by render frame).
+    mutable int64_t bounds_cache_stamp = -1;
+    mutable size_t bounds_cache_count = 0;
+    mutable bool bounds_cache_valid = false;
+    mutable Vector3 bounds_cache_center{0, 0, 0}, bounds_cache_extents{0, 0, 0};
 
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
@@ -502,14 +515,25 @@ void step(ParticleSystem* ps, float dt);
 // The process-wide generator that seeds useAutoRandomSeed systems at Play (tests reset it).
 void reset_auto_seed(uint32_t seed = 0x5eed1234u);
 
+// Systems that currently have at least one live particle (O(1) maintained in simulate.cpp).
+const std::vector<ParticleSystem*>& nonempty_systems();
+// Updates `ps`'s membership in nonempty_systems() after external mutations of `ps->particles` (e.g. SetParticles).
+void sync_nonempty(ParticleSystem* ps);
+
 // --- Drawing (render.cpp) ---------------------------------------------------------------------------------------
 
 // The ParticleSystem a renderer draws (same GameObject), or null.
 ParticleSystem* system_of(const ParticleSystemRenderer* r);
+// The ParticleSystemRenderer that draws a ParticleSystem (same GameObject), or null.
+ParticleSystemRenderer* renderer_of(const ParticleSystem* ps);
 // Whether a renderer draws anything for this camera (enabled, active, has particles, a material).
 bool renderer_visible(const ParticleSystemRenderer* r);
 // Where the renderer sorts among scene renderers (its system's world position).
 Vector3 renderer_sort_position(const ParticleSystemRenderer* r);
+// Conservative world-space AABB for frustum culling; returns false if bounds cannot be safely bounded.
+// Pass a non-negative `cache_stamp` (e.g. player frame count) to reuse results across cameras within one frame.
+bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vector3& extents,
+                           int64_t cache_stamp = -1);
 // Draws a renderer's particles for the current camera (render::current_camera()).
 void draw_renderer(const ParticleSystemRenderer* r);
 // ParticleSystemRenderer.BakeMesh: the quads draw_renderer would draw for `camera` (null: facing down +z) into `out`

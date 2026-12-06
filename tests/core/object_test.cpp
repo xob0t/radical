@@ -755,6 +755,46 @@ int main() {
         delete b;
     }
 
+    // 21. CompactName semantics and PointerSet 1.5x growth + backward-shift deletion.
+    {
+        CompactName empty_n;
+        expect(empty_n.empty() && empty_n.size() == 0 && empty_n.heap_bytes() == 0 && std::strcmp(empty_n.c_str(), "") == 0,
+               "default CompactName is empty with zero heap allocation");
+        CompactName a("Alpha");
+        CompactName b = a;
+        CompactName c = std::move(b);
+        CompactName d("Alpha");
+        expect(a == "Alpha" && c == "Alpha" && d == a && b.empty() && a.c_str() == c.c_str() &&
+                   a.c_str() == d.c_str() && a.heap_bytes() == offsetof(CompactName::Entry, data) + 6,
+               "CompactName copy/move/interning shares one allocation across equal names");
+        a = "Beta1";  // reassign detaches from interned "Alpha" without affecting c/d
+        expect(a == "Beta1" && c == "Alpha" && a.c_str() != c.c_str(),
+               "CompactName overwrite keeps other references independent");
+        a = a.view();  // self-assign from own view stays valid
+        expect(a == "Beta1", "CompactName self-assignment from own view stays valid");
+        a = "";
+        expect(a.empty() && a.heap_bytes() == 0, "CompactName empty assignment releases storage");
+
+        // Churn 2500 objects across multiple 1.5x PointerSet growth steps and erase half to stress backward-shift.
+        std::vector<Placeholder*> pool;
+        pool.reserve(2500);
+        for (int i = 0; i < 2500; i++) pool.push_back(new Placeholder());
+        bool all_live = true;
+        for (Placeholder* p : pool)
+            if (object_from_ptr(reinterpret_cast<intptr_t>(p)) != p) all_live = false;
+        expect(all_live, "PointerSet finds all 2500 objects across 1.5x growth steps");
+        for (size_t i = 0; i < pool.size(); i += 2) {
+            delete pool[i];
+            pool[i] = nullptr;
+        }
+        bool halves_ok = true;
+        for (size_t i = 0; i < pool.size(); i++) {
+            if (pool[i] && object_from_ptr(reinterpret_cast<intptr_t>(pool[i])) != pool[i]) halves_ok = false;
+        }
+        expect(halves_ok, "PointerSet backward-shift deletion preserves all remaining lookups");
+        for (Placeholder* p : pool) delete p;
+    }
+
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
     if (g_failed) std::_Exit(1);  // exit cleanly even if a detached deadlocked thread exists (e.g. on f8841cd)
     return 0;

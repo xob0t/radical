@@ -354,6 +354,46 @@ int main() {
         }
     }
 
+    // --- World-space culling bounds and cubic width_curve overshoot -------------------------------------------------
+    {
+        auto* go = new GameObject();
+        auto* t = new Transform();
+        t->set_local_position({10, 0, 0});
+        t->local_scale = {0.01f, 0.01f, 1.0f};  // tiny transform scale must not shrink world-space strip width
+        go->add_component(t);
+        auto* lr = new LineRenderer();
+        go->add_component(lr);
+        lr->use_world_space = false;
+        lr->positions = {{0, 0, 0}, {100, 0, 0}};  // world x in [10, 11]
+        lr->width_multiplier = 2.0f;
+        // Hermite curve with keys 1.0 at t=0 and 1.0 at t=1, large slopes overshooting past 2.0 at t=0.5.
+        NativeKeyframe k0{}, k1{};
+        k0.time = 0.0f; k0.value = 1.0f; k0.out_tangent = 8.0f;
+        k1.time = 1.0f; k1.value = 1.0f; k1.in_tangent = -8.0f;
+        lr->width_curve.set_keys({k0, k1});
+        // At u=0.5: h00=0.5, h10=0.125, h01=0.5, h11=-0.125 -> 1 + 0.125*8 - (-0.125)*(-8) = 3.0 -> half-width 3.0.
+        expect(lr->max_half_width() >= 2.99f, "max_half_width covers cubic Hermite overshoot between keys");
+        Vector3 c{}, e{};
+        expect(line_world_bounds(lr, c, e), "line_world_bounds succeeds");
+        expect(eq(c.x, 10.5f) && e.y >= lr->max_half_width() * 4.0f - 1e-4f,
+               "line_world_bounds pads width/miter in world units regardless of tiny transform scale");
+
+        auto* tgo = new GameObject();
+        auto* tt = new Transform();
+        tt->local_scale = {0.01f, 0.01f, 1.0f};
+        tgo->add_component(tt);
+        auto* tr = new TrailRenderer();
+        tgo->add_component(tr);
+        tr->width_multiplier = 2.0f;
+        NativeKeyframe tk{};
+        tk.time = 0.0f; tk.value = 1.0f;
+        tr->width_curve.set_keys({tk});
+        tr->points = {{{0, 0, 0}, 0.0f}, {{2, 0, 0}, 0.1f}};
+        tr->emitting = false;
+        expect(trail_world_bounds(tr, c, e) && eq(c.x, 1.0f) && e.y >= tr->max_half_width() * 4.0f - 1e-4f,
+               "trail_world_bounds pads width/miter in world units regardless of tiny transform scale");
+    }
+
     if (g_failures) std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;
 }
