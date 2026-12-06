@@ -432,7 +432,7 @@ void message_walk(GameObject* go, const std::string& name, Il2CppObject* value, 
     } else {
         received = broadcast_message(go, name, value);
     }
-    if (!received && options == 0 && go) player::send_message(go, name, value, 0);  // logs the missing receiver
+    if (!received && options == 0) player::log_no_receiver(name);
 }
 
 GameObject* component_game_object(intptr_t self) {
@@ -604,7 +604,7 @@ RADICAL_ICALL("UnityEngine.MonoBehaviour::Internal_CancelInvokeAll_Injected(Syst
 // (player.cpp, MonoBehaviour.RaiseCancellation). UniTask's GetCancellationTokenOnDestroy stops its loops through it.
 RADICAL_ICALL("UnityEngine.MonoBehaviour::OnCancellationTokenCreated_Injected(System.IntPtr)", void,
               mono_behaviour_on_cancellation_token_created, (intptr_t self)) {
-    if (auto* mb = object_cast<MonoBehaviour>(self)) mb->cancellation_token_created = true;
+    player::note_cancellation_token_created(object_cast<MonoBehaviour>(self));
 }
 
 RADICAL_ICALL("UnityEngine.MonoBehaviour::IsInvoking_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",

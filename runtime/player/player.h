@@ -238,6 +238,21 @@ bool active_in_hierarchy(const GameObject* go);
 // `value` when the method takes one parameter it fits, or none. With SendMessageOptions.RequireReceiver (0) and no
 // receiver, logs it once per message name. Returns whether a script received it.
 bool send_message(GameObject* go, const std::string& name, Il2CppObject* value, int32_t options);
+// SendMessage's choice, separated from the managed runtime for tests. One entry per class level, most derived first:
+// whether that level declares a parameterless method of the name, a one-parameter one, and a one-parameter one the
+// value's class fits. Returns the level that decides (-1: none has the name) and what it calls there.
+struct MessageLevel {
+    bool parameterless = false;
+    bool one_parameter = false;
+    bool one_parameter_fits = false;
+};
+enum class MessagePick { None, WithValue, Parameterless, RequiresOne };
+int pick_message_receiver(const std::vector<MessageLevel>& levels, bool has_value, MessagePick* pick);
+// Unity's "SendMessage <name> has no receiver!" error (SendMessageOptions.RequireReceiver with no receiver).
+void log_no_receiver(const std::string& name);
+// MonoBehaviour.OnCancellationTokenCreated: the script's destroy will raise its destroyCancellationToken; one first
+// asked for after the destroy raised it is cancelled at once.
+void note_cancellation_token_created(MonoBehaviour* mb);
 
 // GameObject.FindGameObjectsWithTag: the active scene GameObjects (no prefab assets) with that tag.
 std::vector<GameObject*> game_objects_with_tag(const std::string& tag);

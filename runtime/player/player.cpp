@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <tuple>
 #include <unordered_set>
 
 #include "assets/asset_objects.h"
@@ -240,17 +241,35 @@ void send_disable(MonoBehaviour* mb) {
     send(mb, m.on_disable, "OnDisable");
 }
 
+}  // namespace
+
 // MonoBehaviour.RaiseCancellation: cancels destroyCancellationToken's source, once, as the script is destroyed.
+// Counted and phased as the script's message, so an exception from a cancel callback is reported under it.
 void raise_cancellation(MonoBehaviour* mb) {
-    if (!mb->cancellation_token_created) return;
-    mb->cancellation_token_created = false;
+    if (!mb) return;
+    mb->cancellation_raised.store(true);
+    if (!mb->cancellation_token_created.exchange(false)) return;
     static const MethodInfo* raise = managed::classes.mono_behaviour
                                          ? il2cpp::il2cpp_class_get_method_from_name(managed::classes.mono_behaviour,
                                                                                     "RaiseCancellation", 0)
                                          : nullptr;
-    if (!raise) return;
-    if (Il2CppObject* self = managed::bound_wrapper(mb)) managed::invoke(raise, self, nullptr, "MonoBehaviour.RaiseCancellation");
+    if (!raise || !mb->managed_class.load()) return;
+    struct PhaseGuard {
+        std::string saved = icalls::current_phase();
+        ~PhaseGuard() { icalls::set_phase(saved); }
+    } guard;
+    icalls::set_phase(managed::class_full_name(mb->managed_class) + ".RaiseCancellation");
+    send(mb, raise, "RaiseCancellation");
 }
+
+void note_cancellation_token_created(MonoBehaviour* mb) {
+    if (!mb) return;
+    mb->cancellation_token_created.store(true);
+    // First asked for once the destroy has raised it (in OnDestroy, in a cancel callback): cancelled at once.
+    if (mb->destroying && mb->cancellation_raised.load() && profile::on_main()) raise_cancellation(mb);
+}
+
+namespace {
 
 // OnDestroy goes to each awoken script exactly once, even when a nested destroy reaches it again.
 void send_destroy(MonoBehaviour* mb) {
@@ -1685,63 +1704,113 @@ double timeline_asset_duration(int32_t duration_mode, double fixed_duration, dou
 
 namespace {
 
-// The script's method for SendMessage(name, value): one taking a parameter `value` fits (null fits a reference
-// parameter), else one taking none; searched from the script's class up to MonoBehaviour.
-const MethodInfo* message_receiver(Il2CppClass* klass, const std::string& name, Il2CppObject* value, bool* with_arg) {
-    const MethodInfo* none = nullptr;
+struct MessageReceiver {
+    const MethodInfo* method = nullptr;
+    bool with_arg = false;   // pass the value
+    bool value_type = false; // the parameter is a value type: pass the unboxed value
+};
+
+// The script's method for SendMessage(name, value), by class level from the most derived up to MonoBehaviour, as
+// Unity looks it up: the first level with a method of that name decides. With a value, a one-parameter method the
+// value fits, else a parameterless one at that level. A null value means no argument: only a parameterless method;
+// a one-parameter one is skipped with Unity's error, once per name. Cached per (class, name, the value's class).
+const MessageReceiver& message_receiver(Il2CppClass* klass, const std::string& name, Il2CppClass* value_class) {
+    using Key = std::tuple<Il2CppClass*, std::string, Il2CppClass*>;
+    static std::map<Key, MessageReceiver> cache;
+    const Key key{klass, name, value_class};
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    struct Found {
+        const MethodInfo *none = nullptr, *fitting = nullptr;
+    };
+    std::vector<MessageLevel> levels;
+    std::vector<Found> found;
     for (Il2CppClass* k = klass; k && k != managed::classes.mono_behaviour; k = il2cpp::il2cpp_class_get_parent(k)) {
+        MessageLevel l;
+        Found f;
         void* iter = nullptr;
         while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
             if (!il2cpp::il2cpp_method_is_instance(m) || name != il2cpp::il2cpp_method_get_name(m) || managed::takes_byref(m))
                 continue;
             const uint32_t argc = il2cpp::il2cpp_method_get_param_count(m);
             if (argc == 0) {
-                if (!none) none = m;
+                l.parameterless = true;
+                if (!f.none) f.none = m;
             } else if (argc == 1) {
+                l.one_parameter = true;
                 Il2CppClass* p = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(m, 0));
-                const bool fits = value ? (p && managed::is_subclass(il2cpp::il2cpp_object_get_class(value), p))
-                                        : (p && !il2cpp::il2cpp_class_is_valuetype(p));
-                if (fits) {
-                    *with_arg = true;
-                    return m;
+                if (value_class && p && !f.fitting && managed::is_subclass(value_class, p)) {
+                    l.one_parameter_fits = true;
+                    f.fitting = m;
                 }
             }
         }
+        levels.push_back(l);
+        found.push_back(f);
     }
-    *with_arg = false;
-    return none;
+    MessageReceiver r;
+    MessagePick pick = MessagePick::None;
+    const int level = pick_message_receiver(levels, value_class != nullptr, &pick);
+    if (pick == MessagePick::WithValue) {
+        r.method = found[size_t(level)].fitting;
+        r.with_arg = true;
+        r.value_type = il2cpp::il2cpp_class_is_valuetype(
+            il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(r.method, 0)));
+    } else if (pick == MessagePick::Parameterless) {
+        r.method = found[size_t(level)].none;
+    } else if (pick == MessagePick::RequiresOne) {
+        static std::unordered_set<std::string> logged;
+        if (logged.insert(name).second)
+            RERROR("Debug", "Failed to call function %s of class %s\nCalling function %s with no parameters but the "
+                   "function requires 1.", name.c_str(), managed::class_full_name(klass).c_str(), name.c_str());
+    }
+    return cache.emplace(key, r).first->second;
 }
 
 }  // namespace
 
+int pick_message_receiver(const std::vector<MessageLevel>& levels, bool has_value, MessagePick* pick) {
+    *pick = MessagePick::None;
+    for (size_t i = 0; i < levels.size(); i++) {
+        const MessageLevel& l = levels[i];
+        if (!l.parameterless && !l.one_parameter) continue;  // nothing of that name here: look further up
+        if (has_value && l.one_parameter_fits) *pick = MessagePick::WithValue;
+        else if (l.parameterless) *pick = MessagePick::Parameterless;
+        else if (!has_value) *pick = MessagePick::RequiresOne;  // null: no argument, and the method needs one
+        return int(i);  // this level decides, whether it calls anything or not
+    }
+    return -1;
+}
+
+void log_no_receiver(const std::string& name) {
+    // Unity's error, every time, on the Debug channel the game's own errors use.
+    RERROR("Debug", "SendMessage %s has no receiver!", name.c_str());
+}
+
 bool send_message(GameObject* go, const std::string& name, Il2CppObject* value, int32_t options) {
-    if (!go || go->destroying || name.empty() || !active_in_hierarchy(go)) return false;
-    std::vector<int32_t> scripts;
-    for (Component* c : go->components)
-        if (c && c->class_id == ClassID::MonoBehaviour) scripts.push_back(c->instance_id);
+    if (name.empty()) return false;
     bool received = false;
-    for (int32_t id : scripts) {
-        auto* mb = dynamic_cast<MonoBehaviour*>(find_object(id));
-        if (!mb || mb->destroying || !mb->managed_class.load()) continue;
-        bool with_arg = false;
-        const MethodInfo* m = message_receiver(mb->managed_class.load(), name, value, &with_arg);
-        if (!m) continue;
-        Il2CppObject* self = managed::wrapper_of(mb);
-        if (!self) continue;
-        received = true;
-        void* args[1] = {nullptr};
-        if (with_arg) {
-            Il2CppClass* p = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_method_get_param(m, 0));
-            args[0] = value && il2cpp::il2cpp_class_is_valuetype(p) ? il2cpp::il2cpp_object_unbox(value) : value;
+    if (go && !go->destroying && active_in_hierarchy(go)) {
+        std::vector<int32_t> scripts;
+        for (Component* c : go->components)
+            if (c && c->class_id == ClassID::MonoBehaviour) scripts.push_back(c->instance_id);
+        Il2CppClass* value_class = value ? il2cpp::il2cpp_object_get_class(value) : nullptr;
+        for (int32_t id : scripts) {
+            auto* mb = dynamic_cast<MonoBehaviour*>(find_object(id));
+            if (!mb || mb->destroying || !mb->managed_class.load()) continue;
+            const MessageReceiver& r = message_receiver(mb->managed_class.load(), name, value_class);
+            if (!r.method) continue;
+            received = true;
+            void* args[1] = {r.value_type ? il2cpp::il2cpp_object_unbox(value) : value};
+            struct PhaseGuard {
+                std::string saved = icalls::current_phase();
+                ~PhaseGuard() { icalls::set_phase(saved); }
+            } guard;
+            icalls::set_phase(managed::class_full_name(mb->managed_class.load()) + "." + name);
+            send(mb, r.method, name.c_str(), r.with_arg ? args : nullptr);
         }
-        const std::string what = managed::class_full_name(mb->managed_class.load()) + "." + name;
-        managed::invoke(m, self, with_arg ? args : nullptr, what.c_str());
     }
-    if (!received && options == 0) {
-        static std::unordered_set<std::string> logged;
-        if (logged.insert(name).second)
-            RWARN("player", "SendMessage %s has no receiver! ('%s')", name.c_str(), go->name.c_str());
-    }
+    if (!received && options == 0) log_no_receiver(name);
     return received;
 }
 

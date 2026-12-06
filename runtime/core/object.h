@@ -257,8 +257,11 @@ public:
     bool enabled_active = false;   // true while OnEnable has been sent and OnDisable has not
     bool on_destroy_sent = false;  // true once OnDestroy has been dispatched (guarantees at most once)
     // destroyCancellationToken was asked for (MonoBehaviour.OnCancellationTokenCreated): its source is cancelled
-    // (MonoBehaviour.RaiseCancellation) when the script is destroyed.
-    bool cancellation_token_created = false;
+    // (MonoBehaviour.RaiseCancellation) when the script is destroyed. cancellation_raised: the destroy has raised it,
+    // so a token first asked for after that (in OnDestroy, in a cancel callback) is cancelled at once. Atomic: the
+    // getter may run on another thread; only the main thread raises.
+    std::atomic<bool> cancellation_token_created{false};
+    std::atomic<bool> cancellation_raised{false};
 };
 
 struct NativeAnimationCurve;
