@@ -324,28 +324,42 @@ def schema_class_names(path):
     return names
 
 
+def _is_ui_toolkit_script(type_name, asm):
+    return (asm.lower() == "unityengine.uielementsmodule"
+            or type_name == "UnityEngine.UIElements"
+            or type_name.startswith("UnityEngine.UIElements."))
+
+
 def uses_ui_toolkit(data_dir):
-    """Return the first UIElements MonoScript (type_name, assembly) in the game's serialized data, or None.
+    """Return the first UIElements MonoScript (type_name, assembly) actually used by the game's serialized data,
+    or None.
 
     A scene or prefab can hold a UIDocument or other UIElements component without any game script referencing
-    UnityEngine.UIElementsModule in IL. Checking serialized MonoScript objects catches those scenes so dn2cpp keeps
-    UI Toolkit automatically."""
+    UnityEngine.UIElementsModule in IL. Unity 6's globalgamemanagers.assets also registers the UnityEngine.UI
+    interop bridge MonoScripts (PanelEventHandler, PanelRaycaster, UIToolkitInteroperabilityBridge,
+    WorldDocumentRaycaster) for every UGUI game even when nothing instantiates them, so we keep UI Toolkit if:
+      1. any MonoScript names UnityEngine.UIElementsModule (e.g. UIDocument, PanelSettings), or
+      2. any serialized MonoBehaviour actually references a UnityEngine.UIElements* MonoScript."""
+    files = Files(data_dir)
     for path in serialized_files(data_dir):
-        try:
-            f = SerializedFile(path)
-        except (Unreadable, struct.error, ValueError, IndexError):
+        f = files.get(path.name)
+        if f is None:
             continue
         for start, size, class_id in f.objects.values():
-            if class_id != MONO_SCRIPT:
-                continue
-            hit = monoscript_type(f, start, size)
-            if not hit:
-                continue
-            type_name, asm = hit
-            if (asm.lower() == "unityengine.uielementsmodule"
-                    or type_name == "UnityEngine.UIElements"
-                    or type_name.startswith("UnityEngine.UIElements.")):
-                return hit
+            if class_id == MONO_SCRIPT:
+                hit = monoscript_type(f, start, size)
+                if hit and hit[1].lower() == "unityengine.uielementsmodule":
+                    return hit
+            elif class_id == MONO_BEHAVIOUR:
+                script = _pptr(f.data, start + 16)
+                if script is None:
+                    continue
+                sh = files.resolve(f, *script)
+                if sh is None or sh[1][2] != MONO_SCRIPT:
+                    continue
+                hit = monoscript_type(sh[0], sh[1][0], sh[1][1])
+                if hit and _is_ui_toolkit_script(hit[0], hit[1]):
+                    return hit
     return None
 
 
