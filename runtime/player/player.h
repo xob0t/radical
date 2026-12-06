@@ -38,6 +38,7 @@ struct State {
     double time = 0;
     double unscaled_time = 0;
     double fixed_time = 0;
+    double level_load_time = 0;  // `time` when the last Single scene load finished (Time.timeSinceLevelLoad, _Time)
     float delta_time = 0;
     float unscaled_delta_time = 0;
     float fixed_delta_time = 0.02f;  // TimeManager default; level/project data not loaded
@@ -46,6 +47,7 @@ struct State {
     bool in_fixed_update = false;
     int32_t fixed_steps = 0;  // FixedUpdate steps run so far
     double realtime_since_startup() const;
+    double time_since_level_load() const { return time - level_load_time; }
 
     // Application, Screen, QualitySettings.
     // Application.platform, as UnityEngine.RuntimePlatform. The PC host runs a Windows build's code (WindowsPlayer, 2);

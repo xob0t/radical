@@ -162,6 +162,14 @@ RADICAL_ICALL("UnityEngine.Time::get_time()", float, time_get_time, ()) {
     return float(state.in_fixed_update ? state.fixed_time : state.time);
 }
 
+RADICAL_ICALL("UnityEngine.Time::get_timeSinceLevelLoad()", float, time_get_time_since_level_load, ()) {
+    return float((state.in_fixed_update ? state.fixed_time : state.time) - state.level_load_time);
+}
+
+RADICAL_ICALL("UnityEngine.Time::get_timeSinceLevelLoadAsDouble()", double, time_get_time_since_level_load_double, ()) {
+    return (state.in_fixed_update ? state.fixed_time : state.time) - state.level_load_time;
+}
+
 RADICAL_ICALL("UnityEngine.Time::get_unscaledTime()", float, time_get_unscaled_time, ()) {
     return float(state.unscaled_time);
 }
