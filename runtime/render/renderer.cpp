@@ -1055,16 +1055,27 @@ void bind_device_target(RenderTexture* rt) {
     dev->target_size(g_target_w, g_target_h);
 }
 
+// Snaps a pixel rect to whole-pixel edges once so adjacent cameras share the exact boundary pixel and the
+// viewport, temporary target size, and sub-rect UVs all agree (no 1-px gaps or half-texel blur).
+Rect snap_pixel_rect(const Rect& r) {
+    const int x0 = int(std::lround(r.x));
+    const int y0 = int(std::lround(r.y));
+    const int x1 = int(std::lround(r.x + r.width));
+    const int y1 = int(std::lround(r.y + r.height));
+    return {float(x0), float(y0), float(std::max(0, x1 - x0)), float(std::max(0, y1 - y0))};
+}
+
 // Sets the device viewport from a rect in Unity's pixel coordinates (origin bottom-left).
 void set_pixel_viewport(const Rect& r) {
     gfx::Device* dev = device();
     if (!dev) return;
-    g_pixel_viewport = r;
+    const Rect snapped = snap_pixel_rect(r);
+    g_pixel_viewport = snapped;
     gfx::Viewport v;
-    v.x = int(std::lround(r.x));
-    v.width = int(std::lround(r.width));
-    v.height = int(std::lround(r.height));
-    int y = int(std::lround(r.y));
+    v.x = int(snapped.x);
+    v.width = int(snapped.width);
+    v.height = int(snapped.height);
+    int y = int(snapped.y);
     v.y = g_target_is_texture ? y : g_target_h - y - v.height;
     dev->set_viewport(v);
 }
@@ -1434,8 +1445,8 @@ bool hdr_screen_through_temporary(const Camera* cam) {
     if (!dev || !dev->grabs()) return false;
     int w, h;
     dev->backbuffer_size(w, h);
-    Rect pr = camera_pixel_rect(cam);
-    return pr.x == 0 && pr.y == 0 && int(pr.width) == w && int(pr.height) == h;
+    Rect pr = snap_pixel_rect(camera_pixel_rect(cam));
+    return int(pr.x) == 0 && int(pr.y) == 0 && int(pr.width) == w && int(pr.height) == h;
 }
 
 void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, bool flip_v,
@@ -1471,10 +1482,11 @@ bool copy_screen_into(RenderTexture* dst, const Rect* src_rect = nullptr) {
     if (ok) {
         float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
         if (src_rect) {
-            u0 = src_rect->x / float(w);
-            v0 = src_rect->y / float(h);
-            u1 = (src_rect->x + src_rect->width) / float(w);
-            v1 = (src_rect->y + src_rect->height) / float(h);
+            const Rect sr = snap_pixel_rect(*src_rect);
+            u0 = sr.x / float(w);
+            v0 = sr.y / float(h);
+            u1 = (sr.x + sr.width) / float(w);
+            v1 = (sr.y + sr.height) / float(h);
         }
         blit_or_clear(raw, dst, true, u0, v0, u1, v1);
     }
@@ -2001,12 +2013,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         }
         screen_accum = nullptr;
     };
-    auto covers_whole_screen = [&](Camera* c) {
+    auto covers_whole_screen = [&](const Rect& pr) {
         if (!dev) return true;
         int bw, bh;
         dev->backbuffer_size(bw, bh);
-        Rect pr = camera_pixel_rect(c);
-        return pr.x <= 0 && pr.y <= 0 && int(std::lround(pr.width)) >= bw && int(std::lround(pr.height)) >= bh;
+        return int(pr.x) <= 0 && int(pr.y) <= 0 && int(pr.width) >= bw && int(pr.height) >= bh;
     };
     auto init_temp_from_screen = [&](RenderTexture* dst, const Rect* src_rect = nullptr) {
         if (!dst) return;
@@ -2014,6 +2025,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         // screen draw this frame, the back buffer holds a previous frame (undefined under FLIP_DISCARD, and a
         // post-process feedback loop for non-clearing first cameras). Clear to zero so recycled temporaries
         // never expose stale pixels.
+        gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
         if (drew_to_backbuffer && copy_screen_into(dst, src_rect)) return;
         if (dev) {
             bind_device_target(dst);
@@ -2038,10 +2050,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         RenderTexture* src = nullptr;
         bool own_src = false;
         const bool clears_color = (cam->clear_flags == 1 || cam->clear_flags == 2);
-        const Rect cam_pr = camera_pixel_rect(cam);
-        const bool full_screen = !target && covers_whole_screen(cam);
-        const int cam_w = std::max(1, int(std::lround(cam_pr.width)));
-        const int cam_h = std::max(1, int(std::lround(cam_pr.height)));
+        const Rect cam_pr = snap_pixel_rect(camera_pixel_rect(cam));
+        const bool full_screen = !target && covers_whole_screen(cam_pr);
+        const int cam_w = std::max(1, int(cam_pr.width));
+        const int cam_h = std::max(1, int(cam_pr.height));
         if (!target) {
             if (screen_accum && screen_accum->is_destroyed()) screen_accum = nullptr;
             if (clears_color && screen_accum) {
@@ -2066,7 +2078,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                             float v0 = cam_pr.y / float(screen_accum->height);
                             float u1 = (cam_pr.x + cam_pr.width) / float(screen_accum->width);
                             float v1 = (cam_pr.y + cam_pr.height) / float(screen_accum->height);
-                            blit_or_clear(screen_accum, src, false, u0, v0, u1, v1);
+                            {
+                                gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
+                                blit_or_clear(screen_accum, src, false, u0, v0, u1, v1);
+                            }
                             if (!screen_accum_consumer(ci + 1)) flush_screen_accum();
                         } else {
                             init_temp_from_screen(src, full_screen ? nullptr : &cam_pr);
@@ -2092,11 +2107,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 src = get_temporary(w, h, camera_hdr_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
                 bool copied = clears_color;
                 if (src && !clears_color) {
-                    gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
                     if (!drew_to_backbuffer) {
                         init_temp_from_screen(src);
                         copied = true;
                     } else {
+                        gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
                         copied = copy_screen_into(src);
                     }
                 }
@@ -2205,8 +2220,10 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                 in = (out && !out->is_destroyed()) ? out : nullptr;
             }
             if (composite_accum) {
-                if (!composite_accum->is_destroyed() && in && in == final_out && !final_out->is_destroyed())
+                if (!composite_accum->is_destroyed() && in && in == final_out && !final_out->is_destroyed()) {
+                    gfx::ScopedGpuStage gpu_pp(dev, gfx::Device::GpuStage::PostProcess);
                     blit_quad_rect(final_out, composite_accum, nullptr, -1, false, 0.0f, 0.0f, 1.0f, 1.0f, &cam_pr);
+                }
                 if (final_out && !final_out->is_destroyed()) release_temporary(final_out);
             } else if (!final_out) {
                 drew_to_backbuffer = true;

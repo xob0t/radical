@@ -411,6 +411,9 @@ bool take_injected_texture_failure();
 // failed). 0 turns it off.
 void inject_buffer_update_failures(int n);
 bool take_injected_buffer_update_failure();
+// Test-only: force Device::grabs() to report false so PC tests can exercise no-copy (GXM-style) paths.
+void disable_grabs_for_test(bool disable);
+bool grabs_disabled_for_test();
 // Memory pressure. When a backend can't get device memory for a texture or render target (an
 // injected failure counts), it asks the reclaim handler for `bytes` before it gives up or falls
 // back to slower memory (sceGxm: LPDDR), and tries again while the handler gives something back.
