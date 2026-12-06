@@ -1941,7 +1941,7 @@ void render_camera_scene(Camera* cam) {
     if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
     else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
     draw_items(cam, items);
-    render_camera_scene_components(cam);
+    render_camera_scene_components(cam, -1);
     items.clear();
     end_of_camera(cam);
     g_current = saved_cam;
@@ -1957,6 +1957,8 @@ Rect pixel_viewport() { return g_pixel_viewport; }
 void set_render_probe_hooks(const RenderProbeHooks& hooks) { g_render_probe_hooks = hooks; }
 
 void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
+    static int64_t g_render_frame_stamp = 0;
+    const int64_t particle_bounds_stamp = ++g_render_frame_stamp;
     gfx::Device* dev = device();
     if (dev && !dev->pump_events()) player::state.quit_requested = true;
     make_rings(dev);
@@ -2154,7 +2156,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
             else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
             draw_items(cam, items);
-            render_camera_scene_components(cam);
+            render_camera_scene_components(cam, particle_bounds_stamp);
             if (!scene) drew_to_backbuffer = true;
         }
         items.clear();  // the page copies its draws held go before the queue does

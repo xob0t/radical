@@ -897,6 +897,26 @@ int main() {
         expect(renderer_world_bounds(pr, c3, e3, 42) && renderer_world_bounds(pr, c2, e2, 42) &&
                    std::fabs(c3.x - c2.x) < 1e-5f && std::fabs(e3.x - e2.x) < 1e-5f,
                "renderer_world_bounds frame-stamped cache matches fresh result");
+
+        // Uncached Camera.Render() path (stamp = -1) before a transform move must not poison render_frame's stamp,
+        // and a new render_frame stamp recomputes moved local-space bounds even with the same particle count.
+        ps->edit().main.simulation_space = 0;  // Local
+        ps->particles[0].position = {0, 0, 0};
+        go->transform()->local_position = {5, 0, 0};
+        Vector3 cm0{}, em0{};
+        expect(renderer_world_bounds(pr, cm0, em0, -1) && std::fabs(cm0.x - 5.0f) < 1e-3f,
+               "uncached Camera.Render() call computes current local-space bounds");
+        go->transform()->local_position = {25, 0, 0};
+        Vector3 cm1{}, em1{};
+        expect(renderer_world_bounds(pr, cm1, em1, 43) && std::fabs(cm1.x - 25.0f) < 1e-3f,
+               "new render_frame stamp recomputes bounds after local-space move (not poisoned by Camera.Render)");
+        go->transform()->local_position = {50, 0, 0};
+        Vector3 cm2{}, em2{};
+        expect(renderer_world_bounds(pr, cm2, em2, -1) && std::fabs(cm2.x - 50.0f) < 1e-3f,
+               "uncached Camera.Render() call ignores prior render_frame cache");
+        Vector3 cm3{}, em3{};
+        expect(renderer_world_bounds(pr, cm3, em3, 44) && std::fabs(cm3.x - 50.0f) < 1e-3f,
+               "subsequent render_frame stamp sees moved local-space bounds");
         retire_object(sp);
         retire_object(pr);
         retire_object(ps);
