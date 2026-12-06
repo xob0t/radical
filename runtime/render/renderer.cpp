@@ -1,6 +1,7 @@
 #include "render/renderer.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -12,10 +13,14 @@
 
 #include "assets/settings.h"
 #include "core/log.h"
+#include "core/platform.h"
+#include "core/profile.h"
 #include "core/sha256.h"
 #include "player/player.h"
+#include "player/report.h"
 #include "render/formats.h"
 #include "render/geometry_pool.h"
+#include "render/image.h"
 #include "render/material.h"
 #include "render/ring_space.h"
 #include "render/sprite.h"
@@ -44,6 +49,74 @@ int g_frame = 0;
 bool g_target_is_texture = false;
 RenderTexture* g_target_rt = nullptr;  // the device's colour target now; null: the back buffer
 int g_target_w = 0, g_target_h = 0;
+RenderProbeHooks g_render_probe_hooks;
+
+std::string shot_out_dir() {
+    const char* env = std::getenv("RADICAL_RENDER_PROBE_DIR");
+    std::string d = env ? env : "../render";
+    platform::make_dir(d);
+    return d + "/";
+}
+
+void save_render_shot(const char* file, RenderTexture* rt, int w, int h) {
+    std::vector<uint8_t> rgba;
+    if (!read_back(rt, 0, 0, w, h, rgba)) {
+        std::string line = std::string("FAIL render: read back for ") + file;
+        RERROR("render-probe", "%s", line.c_str());
+        report::note_probe(line);
+        return;
+    }
+    // Rows come bottom first; PNG wants top first.
+    std::vector<uint8_t> flipped(rgba.size());
+    size_t row = size_t(w) * 4;
+    for (int y = 0; y < h; y++) std::memcpy(&flipped[size_t(y) * row], &rgba[size_t(h - 1 - y) * row], row);
+    std::string path = shot_out_dir() + file;
+    bool ok = image::write_png(path, flipped.data(), w, h);
+    std::string line = std::string(ok ? "PASS " : "FAIL ") + "render: wrote " + path + " (" + std::to_string(w) + "x" +
+                       std::to_string(h) + ")";
+    if (ok) RLOG("render-probe", "%s", line.c_str());
+    else RERROR("render-probe", "%s", line.c_str());
+    report::note_probe(line);
+}
+
+// RADICAL_RENDER_SHOT=n,m,...: saves the back buffer after the cameras of those frames, as
+// shot-<frame>-backbuffer.png, and each camera's target texture, as shot-<frame>-rt-<camera>.png
+// (the camera's GameObject name, with anything but letters, digits, '-' and '_' as '_'; a target
+// two cameras share is saved once, under the first one's name).
+void capture_render_shots(const std::vector<Camera*>& cameras) {
+    static std::vector<int> frames;
+    static bool parsed = false;
+    if (!parsed) {
+        parsed = true;
+        if (const char* e = std::getenv("RADICAL_RENDER_SHOT"))
+            for (const char* p = e; *p;) {
+                frames.push_back(std::atoi(p));
+                while (*p && *p != ',') p++;
+                if (*p == ',') p++;
+            }
+    }
+    int f = frame_number();
+    if (frames.empty() || std::find(frames.begin(), frames.end(), f) == frames.end() || !device()) return;
+    // Reading back and encoding the PNGs is test tooling, not the frame's work: left out of every per-frame figure.
+    profile::Excluded tooling;
+    int bw = 0, bh = 0;
+    device()->backbuffer_size(bw, bh);
+    std::string base = "shot-" + std::to_string(f);
+    save_render_shot((base + "-backbuffer.png").c_str(), nullptr, bw, bh);
+    std::vector<RenderTexture*> saved;
+    for (Camera* cam : cameras) {
+        auto* rt = cam && cam->target_texture && !cam->target_texture->is_destroyed()
+                       ? dynamic_cast<RenderTexture*>(cam->target_texture)
+                       : nullptr;
+        if (!rt || std::find(saved.begin(), saved.end(), rt) != saved.end()) continue;
+        saved.push_back(rt);
+        std::string name = cam->game_object ? cam->game_object->name : std::string();
+        if (name.empty()) name = "camera";
+        for (char& c : name)
+            if (!std::isalnum(uint8_t(c)) && c != '-' && c != '_') c = '_';
+        save_render_shot((base + "-rt-" + name + ".png").c_str(), rt, rt->width, rt->height);
+    }
+}
 
 struct PassSnapshot {
     bool valid = false;
@@ -1807,6 +1880,8 @@ void render_camera_scene(Camera* cam) {
 
 Rect pixel_viewport() { return g_pixel_viewport; }
 
+void set_render_probe_hooks(const RenderProbeHooks& hooks) { g_render_probe_hooks = hooks; }
+
 void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
     gfx::Device* dev = device();
     if (dev && !dev->pump_events()) player::state.quit_requested = true;
@@ -1822,7 +1897,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         if (ta != tb) return ta;
         return a->depth < b->depth;
     });
-    probe_before_cameras(cams);
+    if (g_render_probe_hooks.before_cameras) g_render_probe_hooks.before_cameras(cams);
     RenderTexture* saved_active = g_active;
     auto live_camera = [](Camera* c) {
         return c && !c->is_destroyed() && c->enabled && c->game_object && !c->game_object->is_destroyed() &&
@@ -1986,7 +2061,8 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     bind_device_target(g_active);
     if (dev) render_overlay_canvases();
     cams.erase(std::remove_if(cams.begin(), cams.end(), [](Camera* c) { return !c || c->is_destroyed(); }), cams.end());
-    probe_after_cameras(cams, hooks);
+    capture_render_shots(cams);
+    if (g_render_probe_hooks.after_cameras) g_render_probe_hooks.after_cameras(cams, hooks);
     if (dev) dev->present(player::present_interval());
     rings_end_frame(dev);
     geometry::end_frame(g_frame);
