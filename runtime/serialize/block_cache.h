@@ -60,8 +60,9 @@ public:
     // Drops owner's blocks (its file is closing).
     void forget(uint64_t owner);
     // Resizes the cache to `blocks` (at least 1). Shrinking keeps the most recently used blocks and frees the
-    // surplus arena and scratch read buffer back to the heap. Allocates via std::malloc (never operator new) and
-    // returns false (leaving the cache unchanged) if growing cannot allocate the larger arena.
+    // surplus arena and scratch read buffer back to the heap; if the shrink allocation fails under memory pressure,
+    // the existing arena is freed and cached blocks are dropped so memory is always released. Allocates via
+    // std::malloc (never operator new) and returns false (leaving the cache unchanged) only if growing fails.
     bool set_capacity(size_t blocks);
     // Releases any cached multi-block scratch read buffer.
     void release_scratch();
@@ -71,6 +72,10 @@ public:
     // is below kBoostHeadroomBytes). Null means unprobed (always allowed to try).
     using FreeHeapProbe = size_t (*)();
     static void set_free_heap_probe(FreeHeapProbe fn);
+    // Test hook: overrides std::malloc inside BlockCache (returned pointers must be freeable with std::free).
+    // Null restores std::malloc.
+    using AllocFn = void* (*)(size_t);
+    static void set_alloc_for_tests(AllocFn fn);
     // RAII temporary capacity boost for bulk loads (e.g. scene loads) after start-up; refcounted so overlapping
     // boosts across threads do not shrink the cache until the last boost exits.
     class ScopedBoost {
@@ -122,6 +127,7 @@ private:
     void unlink(int i);
     void push_front(int i);
     bool ensure_arena_locked();
+    void drop_arena_locked(size_t new_cap) noexcept;
     bool resize_locked(size_t blocks);
     void begin_boost(size_t min_blocks);
     void end_boost();

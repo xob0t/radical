@@ -883,7 +883,68 @@ def check_recover_record(rec, pack, stage="recover"):
         raise Refused(f"{stage}: made from {g.get('binary')} / {g.get('metadata')}, not a build the pack lists")
 
 
-def check_chain(p, a, stage):
+def _verify_shader_cache_keys_if_possible(p, a, have_keys):
+    """Runs PC --export-cg-jobs when radical.exe, schemas, and a game install (*_Data) are available.
+    Returns (total_jobs, missing_jobs) or None when PC verification inputs are unavailable.
+    Raises precompile_shaders.PrecompileError if explicit options are invalid or export/freshness fails."""
+    import precompile_shaders as precomp  # noqa: E402
+    explicit_exe = getattr(a, "radical_exe", None)
+    rad_exe = Path(explicit_exe) if explicit_exe else precomp.default_radical_exe()
+    if explicit_exe and (not rad_exe or not rad_exe.is_file()):
+        raise precomp.PrecompileError(f"--radical-exe not found: {explicit_exe}")
+    explicit_schemas = getattr(a, "schemas", None)
+    schemas_dir = Path(explicit_schemas) if explicit_schemas else precomp.default_schemas_dir()
+    if explicit_schemas and (not schemas_dir or not schemas_dir.is_dir()):
+        raise precomp.PrecompileError(f"--schemas folder not found: {explicit_schemas}")
+    game_dir = p.game if p.game and Path(p.game).is_dir() and any(Path(p.game).glob("*_Data")) else None
+    if not rad_exe or not rad_exe.is_file() or not schemas_dir or not schemas_dir.is_dir() or not game_dir:
+        return None
+    _, jobs, missing = precomp.verify_keys_cover_game(
+        have_keys,
+        game_dir,
+        schemas_dir=schemas_dir,
+        cg_programs=p.pack.vita.cg_programs if p.pack and p.pack.vita else None,
+        radical_exe=rad_exe,
+    )
+    return len(jobs), missing
+
+
+def _verify_packaged_shader_cache(p, a, rec):
+    """Verifies an already-packaged shader-cache.bin against current Radical shader sources.
+    Returns the verified shader-cache.bin SHA-256 when accepted via exact --export-cg-jobs key check
+    despite a different shader_sources digest, else None. Raises Refused if stale or missing keys."""
+    outputs = rec.get("outputs") or {}
+    if rec.get("shader_cache_sources") is None and "shader-cache.bin" not in outputs:
+        return None
+    import precompile_shaders as precomp  # noqa: E402
+    try:
+        want_ss = precomp.shader_sources_digest()
+    except precomp.PrecompileError as e:
+        raise Refused(f"package: {e}")
+    if rec.get("shader_cache_sources") == want_ss:
+        return None
+    pack_path = p.package / "shader-cache.bin"
+    pack_sha = outputs.get("shader-cache.bin")
+    if pack_path.is_file() and pack_sha:
+        pack_bytes = pack_path.read_bytes()
+        if hashlib.sha256(pack_bytes).hexdigest() == pack_sha:
+            try:
+                have_keys = precomp.parse_cache_pack_keys(pack_bytes)
+                checked = _verify_shader_cache_keys_if_possible(p, a, have_keys)
+            except precomp.PrecompileError as e:
+                raise Refused(f"package: shader cache key check failed: {e}")
+            if checked is not None:
+                total, missing = checked
+                if not missing:
+                    log(f"package: exact key check verified all {total} exported shader keys in shader-cache.bin "
+                        "(shader_sources digest differed)")
+                    return pack_sha
+                raise Refused(f"package: pre-compiled shader cache is {precomp.format_missing_keys(missing, total)}")
+    raise Refused("package: pre-compiled shader cache was made with other Radical shader sources "
+                  "(rebuild PC radical.exe and pass --radical-exe, or re-run precompile_shaders.py)")
+
+
+def check_chain(p, a, stage, _verified_out=None):
     """Before `stage` reads its input: the records of every stage before it, back to recover, each one the one its
     successor was made after, each one's outputs unchanged, each one made with this pack's content (recover: this
     pack's name and one of its builds), these replacements, this arch and config, the gate list, replacement
@@ -948,16 +1009,9 @@ def check_chain(p, a, stage):
                     if rec.get("cg_programs") != want_cg:
                         raise Refused(f"package: made with other Cg programs than {p.pack.vita.cg_programs or 'none'} "
                                       "(a file the manifest names, or the manifest, changed since); run from package on")
-                    if rec.get("shader_cache_sources") is not None:
-                        import precompile_shaders as precomp  # noqa: E402
-                        try:
-                            want_ss = precomp.shader_sources_digest()
-                        except precomp.PrecompileError as e:
-                            raise Refused(f"package: {e}")
-                        if rec.get("shader_cache_sources") != want_ss:
-                            raise Refused("package: pre-compiled shader cache was made with other Radical shader "
-                                          "sources (rebuild PC radical.exe and re-run from package on with "
-                                          "--precompile-shaders)")
+                    verified_sha = _verify_packaged_shader_cache(p, a, rec)
+                    if verified_sha is not None and _verified_out is not None:
+                        _verified_out["shader_cache_sha256"] = verified_sha
                 if s == "il2cpp" and p.dn2cpp_backend:
                     want_pl = []
                     for pl in getattr(a, "preserve_list", None) or ():
@@ -2037,6 +2091,7 @@ def stage_package_vita(p, a, after):
     # Optional AOT pre-compiled GXP shader cache (docs/vita-engine.md): either pre-compiled on Vita3K via
     # --precompile-shaders or supplied directly via --vita-shader-cache <dir>, packed into app0:shader-cache.bin.
     shader_cache_src = None
+    ran_precompile = False
     if getattr(a, "vita_shader_cache", None):
         shader_cache_src = Path(a.vita_shader_cache).resolve()
         if (shader_cache_src / "shader-cache").is_dir():
@@ -2060,6 +2115,7 @@ def stage_package_vita(p, a, after):
             shutil.rmtree(dst)
             sys.exit(f"package: --precompile-shaders failed: {e}")
         shader_cache_src = cache_work / "shader-cache"
+        ran_precompile = True
     shader_cache_count = 0
     shader_cache_sources = None
     if shader_cache_src is not None:
@@ -2069,20 +2125,6 @@ def stage_package_vita(p, a, after):
         except precomp.PrecompileError as e:
             shutil.rmtree(dst)
             sys.exit(f"package: {e}")
-        # If the pre-compiled folder carries a manifest.json with shader_sources, refuse stale caches immediately.
-        for meta_cand in (shader_cache_src / "manifest.json", shader_cache_src.parent / "manifest.json"):
-            if meta_cand.is_file():
-                try:
-                    meta = json.loads(meta_cand.read_text(encoding="utf-8"))
-                except (OSError, ValueError) as e:
-                    shutil.rmtree(dst)
-                    sys.exit(f"package: unreadable shader cache manifest {meta_cand}: {e}")
-                recorded_ss = meta.get("shader_sources")
-                if recorded_ss and recorded_ss != want_shader_sources:
-                    shutil.rmtree(dst)
-                    sys.exit(f"package: pre-compiled shader cache in {shader_cache_src} was built with different "
-                             "Radical shader sources; rebuild PC radical.exe and re-run --precompile-shaders")
-                break
         gxp_files = sorted(shader_cache_src.glob("*.gxp"))
         if not gxp_files:
             shutil.rmtree(dst)
@@ -2105,6 +2147,40 @@ def stage_package_vita(p, a, after):
                 sys.exit(f"package: shader cache entry {src.name} invalid: {err}")
             pack_entries.append((expected_key, data))
             shader_cache_count += 1
+        if not ran_precompile:
+            meta = None
+            for meta_cand in (shader_cache_src / "manifest.json", shader_cache_src.parent / "manifest.json"):
+                if meta_cand.is_file():
+                    try:
+                        meta = json.loads(meta_cand.read_text(encoding="utf-8"))
+                    except (OSError, ValueError) as e:
+                        shutil.rmtree(dst)
+                        sys.exit(f"package: unreadable shader cache manifest {meta_cand}: {e}")
+                    break
+            have_keys = {k for k, _ in pack_entries}
+            try:
+                checked = _verify_shader_cache_keys_if_possible(p, a, have_keys)
+            except precomp.PrecompileError as e:
+                shutil.rmtree(dst)
+                sys.exit(f"package: shader cache verification failed: {e}")
+            if checked is not None:
+                total_jobs, missing_jobs = checked
+                if missing_jobs:
+                    shutil.rmtree(dst)
+                    sys.exit(f"package: pre-compiled shader cache in {shader_cache_src} is "
+                             f"{precomp.format_missing_keys(missing_jobs, total_jobs)}")
+                log(f"package: verified all {total_jobs} exported shader keys are present in {shader_cache_src}")
+            else:
+                recorded_ss = meta.get("shader_sources") if isinstance(meta, dict) else None
+                if not recorded_ss:
+                    shutil.rmtree(dst)
+                    sys.exit(f"package: shader cache in {shader_cache_src} has no shader_sources digest in "
+                             "manifest.json; re-run precompile_shaders.py")
+                if recorded_ss != want_shader_sources:
+                    shutil.rmtree(dst)
+                    sys.exit(f"package: pre-compiled shader cache in {shader_cache_src} was built with different "
+                             "Radical shader sources; rebuild PC radical.exe and pass --radical-exe, or re-run "
+                             "precompile_shaders.py")
         pack_bytes = precomp.encode_cache_pack(pack_entries)
         (dst / "shader-cache.bin").write_bytes(pack_bytes)
         copied["shader-cache.bin"] = hashlib.sha256(pack_bytes).hexdigest()
@@ -2319,7 +2395,12 @@ def stage_vpk(p, a):
     if not p.pack.vita:
         sys.exit("vpk: the pack has no vita section (title_id, title, data), which the armv7 target needs "
                  "(docs/game-pack.md)")
-    check_chain(p, a, "vpk")
+    verified_pre = {}
+    check_chain(p, a, "vpk", _verified_out=verified_pre)
+    verified_sc_kw = (
+        {"verified_shader_cache_sha256": verified_pre["shader_cache_sha256"]}
+        if "shader_cache_sha256" in verified_pre else {}
+    )
     import vita
     # The GC mode: the option, else the pack's (what the game shipped with), else vita.py's default. dn2cpp barriers
     # every reference store, so Boehm runs incremental with that time slice; 0 builds the GC that stops the world.
@@ -2340,7 +2421,7 @@ def stage_vpk(p, a):
     try:
         vita.settings(a.vita_heap_mb, a.vita_opt, gc, bool(getattr(a, "vita_test_controls", False)))
         pre_tid = vita.title_id(p.package)
-        vita.package_files(p.package, backend=p.backend)
+        vita.package_files(p.package, backend=p.backend, **verified_sc_kw)
         if trophy_spec is not None:
             want_comm = _effective_trophy_comm_id(p.package, pre_tid)
             if trophy_spec[0] != want_comm:
@@ -2363,20 +2444,26 @@ def stage_vpk(p, a):
         used = vita.build(p.package, p.dn2cpp, inside_work(p.vpk),
                           host=vita_host, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb, opt=a.vita_opt,
                           gc_time_slice_ms=gc, fail_out=fail_out, backend=p.backend,
-                          test_controls=bool(getattr(a, "vita_test_controls", False)))
+                          test_controls=bool(getattr(a, "vita_test_controls", False)),
+                          **verified_sc_kw)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
     # The record names what was built: the package, Radical sources and runtime files the build host actually had.
     # Re-check the chain and package after the build so a package replaced during the lock wait is recorded under its
     # own provenance (if valid and unchanged since upload), and any edit after upload makes the stage refuse.
+    verified_post = {}
     try:
-        after = check_chain(p, a, "vpk")
+        after = check_chain(p, a, "vpk", _verified_out=verified_post)
     except SystemExit:
         if p.vpk.exists():
             shutil.rmtree(inside_work(p.vpk))
         raise
+    verified_post_kw = (
+        {"verified_shader_cache_sha256": verified_post["shader_cache_sha256"]}
+        if "shader_cache_sha256" in verified_post else {}
+    )
     try:
-        _, cur_pkg = vita.package_files(p.package, backend=p.backend)
+        _, cur_pkg = vita.package_files(p.package, backend=p.backend, **verified_post_kw)
         cur_tid = vita.title_id(p.package)
     except vita.Failed as e:
         if p.vpk.exists():
