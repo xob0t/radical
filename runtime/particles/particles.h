@@ -432,6 +432,7 @@ public:
     bool stop_pending = false;   // stopAction to run when the last particle dies
     uint32_t generation = 0;     // bumped by every Play and (de)activation: a stop action queued before is stale
     int32_t active_slot = -1;    // place in the active-systems list (simulate.cpp), -1 when not in it
+    int32_t nonempty_slot = -1;  // place in the non-empty-particles list (simulate.cpp), -1 when particles is empty
     bool pending = false;        // made but not yet reconciled (in the pending list)
     std::vector<SubInstance> sub_instances;  // death sub-emitters running on this system (bounded)
     // The emitter's world position at the end of the last frame (inherited velocity over whole frames).
@@ -509,10 +510,17 @@ void step(ParticleSystem* ps, float dt);
 // The process-wide generator that seeds useAutoRandomSeed systems at Play (tests reset it).
 void reset_auto_seed(uint32_t seed = 0x5eed1234u);
 
+// Systems that currently have at least one live particle (O(1) maintained in simulate.cpp).
+const std::vector<ParticleSystem*>& nonempty_systems();
+// Updates `ps`'s membership in nonempty_systems() after external mutations of `ps->particles` (e.g. SetParticles).
+void sync_nonempty(ParticleSystem* ps);
+
 // --- Drawing (render.cpp) ---------------------------------------------------------------------------------------
 
 // The ParticleSystem a renderer draws (same GameObject), or null.
 ParticleSystem* system_of(const ParticleSystemRenderer* r);
+// The ParticleSystemRenderer that draws a ParticleSystem (same GameObject), or null.
+ParticleSystemRenderer* renderer_of(const ParticleSystem* ps);
 // Whether a renderer draws anything for this camera (enabled, active, has particles, a material).
 bool renderer_visible(const ParticleSystemRenderer* r);
 // Where the renderer sorts among scene renderers (its system's world position).
