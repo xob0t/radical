@@ -68,7 +68,7 @@ const MethodInfo* dimensions_change_method(Il2CppClass* klass) {
 }
 
 void collect_subtree_mb_ids(GameObject* go, std::vector<int32_t>& out) {
-    if (!go || go->is_destroyed() || !go->active) return;
+    if (!go || go->is_destroyed() || !go->active_self()) return;
     for (Component* c : go->components) {
         if (c && !c->is_destroyed() && c->class_id == ClassID::MonoBehaviour) {
             auto* mb = static_cast<MonoBehaviour*>(c);
@@ -91,7 +91,7 @@ void collect_resized_mb_ids(RectTransform* rt, float dw, float dh, bool parent_r
     const bool resized = std::fabs(dw) > eps || std::fabs(dh) > eps;
     if (!rt || rt->is_destroyed() || (!resized && !parent_resized)) return;
     GameObject* go = rt->game_object;
-    if (!go || go->is_destroyed() || !go->active) return;
+    if (!go || go->is_destroyed() || !go->active_self()) return;
     for (Component* c : go->components) {
         if (c && !c->is_destroyed() && c->class_id == ClassID::MonoBehaviour) {
             auto* mb = static_cast<MonoBehaviour*>(c);
@@ -384,7 +384,7 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
 void walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& canvas_to_world,
                       const Matrix4& world_to_canvas, float parent_alpha, bool is_root_node,
                       int32_t& depth_counter) {
-    if (!go || go->is_destroyed() || !go->active) return;
+    if (!go || go->is_destroyed() || !go->active_self()) return;
 
     // Check for nested Canvas on non-root nodes.
     if (!is_root_node) {

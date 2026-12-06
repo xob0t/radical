@@ -92,14 +92,18 @@ static bool AnyGameAssemblyReferencesUiElements(string inputPath, IEnumerable<st
                     return true;
             }
         }
-        catch
+        catch (Exception ex)
         {
+            Console.Error.WriteLine($"warning: could not inspect {path} for UnityEngine.UIElementsModule references ({ex.Message}); keeping UI Toolkit");
+            return true;
         }
     }
     return false;
 }
 
 bool stripUiToolkit = !keepUiToolkit && !AnyGameAssemblyReferencesUiElements(input, references);
+if (stripUiToolkit)
+    Console.Error.WriteLine("ui toolkit: stripping unused UnityEngine.UIElements interop (pass --keep-ui-toolkit to keep)");
 
 if (persistentCalls is not null && !File.Exists(persistentCalls))
 {
@@ -108,9 +112,13 @@ if (persistentCalls is not null && !File.Exists(persistentCalls))
 }
 // The methods the game's UnityEvents call by name (PersistentCalls.cs), as a link.xml dn2cpp's preservation reads.
 var linkXml = new List<string>();
-if (persistentCalls is not null
-    && PersistentCalls.WriteLinkXml(persistentCalls, references.Prepend(input), outDir) is { } persistentLinkXml)
-    linkXml.Add(persistentLinkXml);
+List<(string Assembly, string Type)>? persistentCallArgTypes = null;
+if (persistentCalls is not null)
+{
+    if (PersistentCalls.WriteLinkXml(persistentCalls, references.Prepend(input), outDir) is { } persistentLinkXml)
+        linkXml.Add(persistentLinkXml);
+    persistentCallArgTypes = PersistentCalls.ReadArgTypes(persistentCalls);
+}
 
 var options = new TranspileOptions
 {
@@ -128,7 +136,8 @@ var options = new TranspileOptions
     Measure = measure,
     Verbose = verbose,
     Backend = new RadicalBackend(rootAllAppMethods: rootAll, rootAssemblies: rootAssemblies, preserveListPaths: preserveLists,
-        trimEngineMetadata: trimReflection, invokerUnitDir: outDir, stripUiToolkit: stripUiToolkit),
+        trimEngineMetadata: trimReflection, invokerUnitDir: outDir, stripUiToolkit: stripUiToolkit,
+        persistentCallArgTypes: persistentCallArgTypes),
 };
 
 return TranspileDriver.Run(options);
