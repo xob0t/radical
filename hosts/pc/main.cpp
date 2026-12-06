@@ -181,11 +181,12 @@ bool sha256_file_cng(const std::wstring& path, uint8_t digest[32]) {
     if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
     DWORD obj_len = 0, got_prop = 0;
     bool ok = false;
+    std::vector<uint8_t> hash_obj;  // CNG uses this buffer until BCryptDestroyHash, so it outlives `hash`
     BCRYPT_HASH_HANDLE hash = nullptr;
     HANDLE f = INVALID_HANDLE_VALUE;
     if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_len), sizeof obj_len, &got_prop, 0) >= 0 &&
         obj_len > 0) {
-        std::vector<uint8_t> hash_obj(obj_len);
+        hash_obj.resize(obj_len);
         f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                         OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (f != INVALID_HANDLE_VALUE &&
