@@ -103,6 +103,7 @@ internal sealed class RadicalBackend : IEmitBackend
     private readonly RadicalCallIntrinsics _callIntrinsics = new();
     private readonly bool _rootAllAppMethods;
     private readonly bool _trimEngineMetadata;
+    private readonly bool _stripUiToolkit;
     private readonly HashSet<string> _rootAssemblies = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<PreserveRule> _preserveRules = new();
     private readonly HashSet<string> _preserveGlobalMessages = new(StringComparer.Ordinal);
@@ -156,11 +157,13 @@ internal sealed class RadicalBackend : IEmitBackend
         IEnumerable<string>? rootAssemblies = null,
         IEnumerable<string>? preserveListPaths = null,
         bool trimEngineMetadata = false,
-        string? invokerUnitDir = null)
+        string? invokerUnitDir = null,
+        bool stripUiToolkit = false)
     {
         _rootAllAppMethods = rootAllAppMethods;
         _invokerUnitDir = invokerUnitDir;
         _trimEngineMetadata = trimEngineMetadata;
+        _stripUiToolkit = stripUiToolkit;
         if (rootAssemblies is not null)
         {
             foreach (string raw in rootAssemblies)
@@ -372,13 +375,97 @@ internal sealed class RadicalBackend : IEmitBackend
         return false;
     }
 
-    private static bool HasAnyInterface(ClassInfo cls)
+    private bool IsStrippedUiToolkitClass(ClassInfo cls)
+    {
+        if (!_stripUiToolkit) return false;
+        string asm = cls.Module.AssemblyName ?? "";
+        if (asm.Equals("UnityEngine.UIElementsModule", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (asm.Equals("UnityEngine.UI", StringComparison.OrdinalIgnoreCase))
+        {
+            if ((cls.Namespace ?? "").StartsWith("UnityEngine.UIElements", StringComparison.Ordinal))
+                return true;
+            if (!cls.Handle.IsNil)
+            {
+                var reader = cls.Module.Reader;
+                var h = cls.Handle;
+                while (true)
+                {
+                    var td = reader.GetTypeDefinition(h);
+                    var decl = td.GetDeclaringType();
+                    if (decl.IsNil)
+                    {
+                        string ns = reader.GetString(td.Namespace);
+                        return ns.StartsWith("UnityEngine.UIElements", StringComparison.Ordinal);
+                    }
+                    h = decl;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static readonly (string Type, string Method)[] s_uiToolkitBridgeCuts =
+    {
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "OnEnable"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "OnDisable"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "Start"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "Update"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "Apply"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "ApplyOverrideUIToolkitEvents"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "ApplyCameraProperties"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "ApplyOtherProperties"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "UpdatePanelTracking"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "UpdatePanelGameObjects"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "UpdatePanelGameObject"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "CreatePanelGameObject"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "DestroyPanelGameObject"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "CreateWorldSpacePanelGameObject"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "DestroyWorldSpacePanelGameObject"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "StartTrackingUIToolkitPanels"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "StopTrackingUIToolkitPanels"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "get_overrideUIToolkitEvents"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "set_overrideUIToolkitEvents"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "set_handlerTypes"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "set_eventSystem"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "get_shouldTrackPanels"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "get_worldPickingMaxDistance"),
+        ("UnityEngine.UIElements.UIToolkitInteroperabilityBridge", "get_worldPickingLayers"),
+        ("UnityEngine.EventSystems.EventSystem", "SetUITookitEventSystemOverride"),
+        ("UnityEngine.EventSystems.EventSystem", "get_isOverridingUIToolkitEvents"),
+    };
+
+    public IEnumerable<(string Type, string Method)> AdditionalBoundedMethods
+        => _stripUiToolkit ? s_uiToolkitBridgeCuts : Array.Empty<(string, string)>();
+
+    private static bool IsRuntimeDispatchInterfaceName(string fullName)
+    {
+        if (fullName == "UnityEngine.ISerializationCallbackReceiver"
+            || fullName == "System.IDisposable"
+            || fullName == "System.ICloneable"
+            || fullName.StartsWith("System.IEquatable", StringComparison.Ordinal)
+            || fullName.StartsWith("System.IComparable", StringComparison.Ordinal))
+            return false;
+        return true;
+    }
+
+    private static bool HasRuntimeDispatchInterface(ClassInfo cls)
     {
         for (ClassInfo? cur = cls; cur is not null; cur = cur.BaseClass)
         {
-            if (cur.Interfaces.Count > 0 || cur.ExternalInterfaceNames.Count > 0) return true;
+            foreach (var itf in cur.Interfaces)
+                if (IsRuntimeDispatchInterfaceName(itf.FullName)) return true;
+            foreach (string ext in cur.ExternalInterfaceNames)
+                if (IsRuntimeDispatchInterfaceName(ext)) return true;
         }
         return false;
+    }
+
+    private static bool IsCompilerGeneratedOrStateMachine(ClassInfo cls)
+    {
+        if (cls.Name.Contains('<') || cls.FullName.Contains('<'))
+            return true;
+        return ImplementsInterface(cls, "System.Runtime.CompilerServices.IAsyncStateMachine");
     }
 
     private static bool IsSerializationCallbackMethod(MethodInfo m)
@@ -466,7 +553,7 @@ internal sealed class RadicalBackend : IEmitBackend
     // every UnityEngine.Object type such a method takes gets its instantiation: nested and closed
     // generic types too, and UnityEngine.Object itself, the fallback for a type name that doesn't
     // resolve. Nothing that can't be a UnityEngine.Object is instantiated.
-    private static IEnumerable<ClassInfo> PersistentObjectCallClasses(Compilation c)
+    private IEnumerable<ClassInfo> PersistentObjectCallClasses(Compilation c)
     {
         var core = c.Modules.FirstOrDefault(m => m.AssemblyName == "UnityEngine.CoreModule");
         if (core is null) yield break;
@@ -494,12 +581,21 @@ internal sealed class RadicalBackend : IEmitBackend
         foreach (var cls in c.Classes.ToList())
         {
             if (cls.Handle.IsNil || cls.IsInterface || cls.Context.TypeArgs.Length > 0) continue;
-            if (RadicalCallIntrinsics.IsCoreLibOrBcl(cls.Module.AssemblyName ?? "")) continue;
+            string asmName = cls.Module.AssemblyName ?? "";
+            if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName)) continue;
+            if (IsStrippedUiToolkitClass(cls)) continue;
+            // Among UnityEngine.*Module assemblies, only scan core runtime classes rather than pulling
+            // in unused modules (UIElements, Terrain, VFX, XR) via CachedInvokableCall<T>.
+            if (IsCoreUnityEngineModule(asmName)
+                && !s_unityEngineCoreClasses.Contains(cls.FullName)
+                && !s_engineLookupClasses.Contains(cls.FullName))
+                continue;
             if (!InheritsFrom(cls, "UnityEngine.Object")) continue;
             var reader = cls.Module.Reader;
             foreach (var mh in reader.GetTypeDefinition(cls.Handle).GetMethods())
             {
-                if (scan.UnityObjectParameter(cls.Module, reader.GetMethodDefinition(mh)) is { } arg && seen.Add(arg))
+                if (scan.UnityObjectParameter(cls.Module, reader.GetMethodDefinition(mh)) is { } arg
+                    && !IsStrippedUiToolkitClass(arg) && seen.Add(arg))
                     argTypes.Add(arg);
             }
         }
@@ -660,6 +756,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 continue;
             }
 
+            if (IsStrippedUiToolkitClass(cls)) continue;
             bool isCoreUnity = IsCoreUnityEngineModule(asmName);
             bool isUnityCore = s_unityEngineCoreClasses.Contains(cls.FullName);
             bool isRootAsm = IsRootAssembly(c, cls);
@@ -678,8 +775,10 @@ internal sealed class RadicalBackend : IEmitBackend
             // Engine objects the player creates (a CanvasGroup from GetComponent) never run a
             // newobj, yet managed code dispatches through their interfaces: Graphic.Raycast calls
             // ICanvasRaycastFilter.IsRaycastLocationValid on every filter up the hierarchy.
+            // Ignore serialization/value interfaces (ISerializationCallbackReceiver, IDisposable, etc.)
+            // so unused Unity modules (UIElements, Terrain, ...) aren't pulled in solely for those.
             bool isEngineObjectWithInterfaces = isCoreUnity && !cls.IsAbstract && !cls.IsValueType
-                && InheritsFrom(cls, "UnityEngine.Object") && HasAnyInterface(cls);
+                && InheritsFrom(cls, "UnityEngine.Object") && HasRuntimeDispatchInterface(cls);
 
             if (isUnityCore || isGameScript || isEngineObjectWithInterfaces)
             {
@@ -828,6 +927,7 @@ internal sealed class RadicalBackend : IEmitBackend
                 continue;
             }
 
+            if (IsStrippedUiToolkitClass(cls)) continue;
             bool isCoreUnity = IsCoreUnityEngineModule(asmName);
             bool isMonoBehaviour = !isCoreUnity && InheritsFrom(cls, "UnityEngine.MonoBehaviour");
             bool isScriptableObject = !isCoreUnity && InheritsFrom(cls, "UnityEngine.ScriptableObject");
@@ -843,6 +943,9 @@ internal sealed class RadicalBackend : IEmitBackend
             {
                 if (IsOpenGenericMethod(m) || m.Rva == 0) continue;
                 if (ShouldSkipMethodBody(cls, m)) continue;
+                if (_stripUiToolkit && cls.FullName == "UnityEngine.EventSystems.EventSystem"
+                    && (m.Name == "SetUITookitEventSystemOverride" || m.Name == "get_isOverridingUIToolkitEvents"))
+                    continue;
 
                 bool isParamlessCtor = m.Name == ".ctor" && m.Signature.ParameterTypes.Length == 0;
                 // What the player calls in UnitySynchronizationContext: its installation at start-up, and the
@@ -877,6 +980,7 @@ internal sealed class RadicalBackend : IEmitBackend
         foreach (var cls in c.Classes.ToList())
         {
             if (IsOpenGenericClass(cls)) continue;
+            if (IsStrippedUiToolkitClass(cls)) continue;
             string asmName = cls.Module.AssemblyName ?? "";
             if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName)) continue;
             if (!IsCoreUnityEngineModule(asmName))
@@ -1515,6 +1619,9 @@ internal sealed class RadicalBackend : IEmitBackend
                 bool clsIsCoreLib = trimMethods && RadicalCallIntrinsics.IsCoreLibOrBcl(asmName);
                 bool clsIsClosedList = clsIsCoreLib && IsClosedGenericList(cls);
                 bool clsIsCoreUnity = trimMethods && IsCoreUnityEngineModule(asmName);
+                bool clsIsTrimmedNonObject = trimMethods && !clsIsCoreLib && !clsIsCoreUnity
+                    && (cls.IsValueType || IsCompilerGeneratedOrStateMachine(cls));
+                bool clsIsEnumerator = clsIsTrimmedNonObject && ImplementsInterface(cls, "System.Collections.IEnumerator");
                 if (coreIncludeMethods.Contains(cls))
                 foreach (var m in cls.Methods)
                 {
@@ -1549,6 +1656,17 @@ internal sealed class RadicalBackend : IEmitBackend
                             || (cls.FullName == "UnityEngine.UnitySynchronizationContext"
                                 && (m.Name == "InitializeSynchronizationContext" || m.Name == "ExecuteTasks"));
                         if (!keepUnity) continue;
+                    }
+                    else if (clsIsTrimmedNonObject)
+                    {
+                        bool keepSpecial = isIcall
+                            || (m.Name == ".ctor" && !m.IsStatic && m.Signature.ParameterTypes.Length == 0)
+                            || HasRuntimeInitializeOnLoadMethod(m)
+                            || (clsIsEnumerator && (m.Name == "MoveNext" || m.Name == "get_Current"
+                                || m.Name.EndsWith(".MoveNext", StringComparison.Ordinal)
+                                || m.Name.EndsWith(".get_Current", StringComparison.Ordinal)));
+                        if (!keepSpecial || (!isIcall && !HasInvokableBody(emitter, cls, m)))
+                            continue;
                     }
                     else if (trimMethods && !isIcall && !HasInvokableBody(emitter, cls, m))
                     {

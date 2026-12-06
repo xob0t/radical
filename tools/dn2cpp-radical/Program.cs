@@ -1,4 +1,6 @@
 // RadicalDn2Cpp CLI: drives dn2cpp's TranspileDriver with RadicalBackend.
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using Dn2Cpp;
 using Dn2Cpp.Radical;
 
@@ -10,6 +12,7 @@ bool verbose = false;
 bool measure = false;
 bool rootAll = true;
 bool trimReflection = false;
+bool keepUiToolkit = false;
 var references = new List<string>();
 var directPInvokes = new List<string>();
 var rootAssemblies = new List<string>();
@@ -28,6 +31,7 @@ for (int i = 0; i < args.Length; i++)
     else if (args[i] == "--measure") measure = true;
     else if (args[i] == "--no-root-all") rootAll = false;
     else if (args[i] == "--trim-reflection") trimReflection = true;
+    else if (args[i] == "--keep-ui-toolkit") keepUiToolkit = true;
     else if (args[i] == "--reflection-root" && i + 1 < args.Length) reflectionRoots.Add(args[++i]);
     else if (args[i] == "--direct-pinvoke" && i + 1 < args.Length) directPInvokes.Add(args[++i]);
     else if (args[i] == "--root-assembly" && i + 1 < args.Length) rootAssemblies.Add(args[++i]);
@@ -42,7 +46,7 @@ for (int i = 0; i < args.Length; i++)
 
 if (string.IsNullOrEmpty(input))
 {
-    Console.Error.WriteLine("usage: RadicalDn2Cpp <input.dll> [-r <ref.dll>...] [-o <outDir>] [--auto-ref] [--root-assembly <name>...] [--preserve-list <file>...] [--direct-pinvoke '*'] [--verbose]");
+    Console.Error.WriteLine("usage: RadicalDn2Cpp <input.dll> [-r <ref.dll>...] [-o <outDir>] [--auto-ref] [--root-assembly <name>...] [--preserve-list <file>...] [--direct-pinvoke '*'] [--keep-ui-toolkit] [--verbose]");
     return 2;
 }
 
@@ -54,6 +58,46 @@ foreach (var pl in preserveLists)
         return 2;
     }
 }
+
+// Unity 6000's UnityEngine.UI ships UIToolkitInteroperabilityBridge, PanelEventHandler, and
+// PanelRaycaster, which unconditionally pull in UIElementsModule, PropertiesModule, IMGUIModule,
+// and InputForUIModule even for pure UGUI games. Strip that unused interop chain automatically
+// whenever no non-UnityEngine.UI game/plugin assembly references UnityEngine.UIElementsModule
+// (unless --keep-ui-toolkit is passed).
+static bool AnyGameAssemblyReferencesUiElements(string inputPath, IEnumerable<string> refPaths)
+{
+    var allPaths = new List<string> { inputPath };
+    allPaths.AddRange(refPaths);
+    foreach (string path in allPaths)
+    {
+        if (!File.Exists(path)) continue;
+        string name = Path.GetFileNameWithoutExtension(path);
+        if (name.Equals("UnityEngine", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("UnityEngine.UI", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("UnityEngine.", StringComparison.OrdinalIgnoreCase)
+            || RadicalCallIntrinsics.IsCoreLibOrBcl(name))
+            continue;
+        try
+        {
+            using var fs = File.OpenRead(path);
+            using var pe = new PEReader(fs);
+            if (!pe.HasMetadata) continue;
+            var reader = pe.GetMetadataReader();
+            foreach (var arh in reader.AssemblyReferences)
+            {
+                string refName = reader.GetString(reader.GetAssemblyReference(arh).Name);
+                if (refName.Equals("UnityEngine.UIElementsModule", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        catch
+        {
+        }
+    }
+    return false;
+}
+
+bool stripUiToolkit = !keepUiToolkit && !AnyGameAssemblyReferencesUiElements(input, references);
 
 var options = new TranspileOptions
 {
@@ -70,7 +114,7 @@ var options = new TranspileOptions
     Measure = measure,
     Verbose = verbose,
     Backend = new RadicalBackend(rootAllAppMethods: rootAll, rootAssemblies: rootAssemblies, preserveListPaths: preserveLists,
-        trimEngineMetadata: trimReflection, invokerUnitDir: outDir),
+        trimEngineMetadata: trimReflection, invokerUnitDir: outDir, stripUiToolkit: stripUiToolkit),
 };
 
 return TranspileDriver.Run(options);
