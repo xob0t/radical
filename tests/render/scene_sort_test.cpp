@@ -1,0 +1,952 @@
+// Scene renderer sorting and SpriteMask interaction (render/sprite.cpp):
+// - opaque (queue <= 2500) vs transparent (queue > 2500), including the 2500/2501 boundary, opaque queue and
+//   front-to-back ordering, and real depth-buffer occlusion of further transparent renderers;
+// - transparent sorting priority: sortingLayer order -> sortingOrder -> RenderQueue -> distance back-to-front
+//   (orthographic and perspective) -> creation tie-breaker;
+// - ParticleSystemRenderer.sortingFudge biasing transparent distance (lower draws in front, sortingOrder wins);
+// - creation tie-breaker across same-type, opaque, and cross-type renderers;
+// - SpriteMask mask_interaction (None, VisibleInsideMask, VisibleOutsideMask) across all six mask-interacting
+//   renderer types (SpriteRenderer, SpriteShapeRenderer, LineRenderer, TrailRenderer, TilemapRenderer in Chunk
+//   and Individual modes, and ParticleSystemRenderer), plus no-mask, custom sorting range (exclusive back,
+//   inclusive front, cross-layer), SortingGroup isolation, and camera culling_mask isolation.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "assets/settings.h"
+#include "core/object.h"
+#include "gfx/device.h"
+#include "particles/particles.h"
+#include "player/player.h"
+#include "render/formats.h"
+#include "render/line.h"
+#include "render/material.h"
+#include "render/objects.h"
+#include "render/renderer.h"
+#include "render/shader.h"
+#include "render/sprite.h"
+#include "render/tilemap.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#include <d3dcompiler.h>
+#endif
+
+namespace {
+
+using namespace radical;
+
+int g_failures = 0;
+
+void expect(bool ok, const char* what) {
+    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) g_failures++;
+}
+
+bool close_to(uint8_t a, int b) { return std::abs(int(a) - b) <= 3; }
+
+bool is_rgb(const uint8_t px[4], int r, int g, int b) {
+    return close_to(px[0], r) && close_to(px[1], g) && close_to(px[2], b);
+}
+
+constexpr Color kRed{1.0f, 0.0f, 0.0f, 1.0f};
+constexpr Color kGreen{0.0f, 1.0f, 0.0f, 1.0f};
+constexpr Color kBlue{0.0f, 0.0f, 1.0f, 1.0f};
+constexpr Color kBg{20.0f / 255.0f, 20.0f / 255.0f, 20.0f / 255.0f, 1.0f};
+
+bool is_red(const uint8_t px[4]) { return is_rgb(px, 255, 0, 0); }
+bool is_green(const uint8_t px[4]) { return is_rgb(px, 0, 255, 0); }
+bool is_blue(const uint8_t px[4]) { return is_rgb(px, 0, 0, 255); }
+bool is_bg(const uint8_t px[4]) { return is_rgb(px, 20, 20, 20); }
+
+// Sorting layer unique IDs configured in assets::settings().
+constexpr int32_t kLayerBg = 100;       // order 0
+constexpr int32_t kLayerDefault = 0;    // order 1
+constexpr int32_t kLayerMid = 200;      // order 2
+constexpr int32_t kLayerFg = 300;       // order 3
+
+struct CompiledVertexColor {
+    std::shared_ptr<gfx::Program> vs;
+    std::shared_ptr<gfx::Program> ps;
+};
+
+bool compile_vertex_color_programs(gfx::Device* dev, CompiledVertexColor& out) {
+#ifdef _WIN32
+    HMODULE dc = LoadLibraryA("d3dcompiler_47.dll");
+    if (!dc) return false;
+    auto compile = reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(dc, "D3DCompile")));
+    if (!compile) return false;
+    const char* vs_src =
+        "cbuffer UnityPerDraw : register(b0) { float4x4 glstate_matrix_mvp; };"
+        "struct In { float3 pos : POSITION; float4 col : COLOR; };"
+        "struct Out { float4 pos : SV_Position; float4 col : COLOR; };"
+        "Out main(In i) { Out o; o.pos = mul(glstate_matrix_mvp, float4(i.pos, 1)); o.col = i.col; return o; }";
+    const char* ps_src =
+        "float4 main(float4 pos : SV_Position, float4 col : COLOR) : SV_Target { return col; }";
+    ID3DBlob *vsb = nullptr, *psb = nullptr;
+    const bool built =
+        SUCCEEDED(compile(vs_src, std::strlen(vs_src), nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &vsb, nullptr)) &&
+        SUCCEEDED(compile(ps_src, std::strlen(ps_src), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &psb, nullptr));
+    auto vsp = built ? dev->create_program(gfx::Stage::Vertex, vsb->GetBufferPointer(), vsb->GetBufferSize()) : nullptr;
+    auto psp = built ? dev->create_program(gfx::Stage::Fragment, psb->GetBufferPointer(), psb->GetBufferSize()) : nullptr;
+    if (vsb) vsb->Release();
+    if (psb) psb->Release();
+    if (!vsp || !psp) return false;
+    out.vs = std::shared_ptr<gfx::Program>(std::move(vsp));
+    out.ps = std::shared_ptr<gfx::Program>(std::move(psp));
+    return true;
+#else
+    (void)dev;
+    (void)out;
+    return false;
+#endif
+}
+
+render::Material* make_material(const CompiledVertexColor& prog, const char* name, int32_t queue, float ztest,
+                                float zwrite) {
+    auto* sh = new render::Shader();
+    sh->name = name;
+    auto sd = std::make_shared<render::ShaderData>();
+    sd->name = name;
+    sd->ok = true;
+    render::SubShader sub;
+    render::ShaderPass pass;
+    pass.state.ztest = {ztest, -1};
+    pass.state.zwrite = {zwrite, -1};
+    pass.state.cull = {0, -1};  // Off
+
+    render::ProgramVariant vv;
+    vv.program = prog.vs;
+    render::CBLayout cb;
+    cb.name = "UnityPerDraw";
+    cb.slot = 0;
+    cb.size = 64;
+    render::CBParam mvp;
+    mvp.name = "glstate_matrix_mvp";
+    mvp.prop = render::property_id("glstate_matrix_mvp");
+    mvp.offset = 0;
+    mvp.rows = 4;
+    mvp.columns = 4;
+    mvp.matrix = true;
+    cb.params.push_back(mvp);
+    vv.cbs.push_back(cb);
+    pass.vs.variants.push_back(std::move(vv));
+
+    render::ProgramVariant pv;
+    pv.program = prog.ps;
+    pass.ps.variants.push_back(std::move(pv));
+
+    sub.passes.push_back(std::move(pass));
+    sd->subshaders.push_back(std::move(sub));
+    sh->data = std::move(sd);
+
+    auto* mat = new render::Material();
+    mat->name = name;
+    mat->shader = sh;
+    mat->render_queue = queue;
+    return mat;
+}
+
+render::Sprite* make_quad_sprite(float width, float height) {
+    auto* sp = new render::Sprite();
+    sp->rect = {0, 0, width, height};
+    sp->pixels_per_unit = 1.0f;
+    sp->pivot_norm = {0.5f, 0.5f};
+    sp->build_fallback_quad();
+    return sp;
+}
+
+Camera* make_camera(render::RenderTexture* target, bool ortho = true) {
+    auto* go = new GameObject();
+    auto* t = new Transform();
+    go->add_component(t);
+    t->local_position = {0.0f, 0.0f, -10.0f};
+    go->set_active_self(true);
+    auto* cam = new Camera();
+    go->add_component(cam);
+    cam->orthographic = ortho;
+    cam->orthographic_size = 5.0f;
+    cam->field_of_view = 60.0f;
+    cam->near_clip = 0.1f;
+    cam->far_clip = 100.0f;
+    cam->clear_flags = 2;  // SolidColor (clears color + depth + stencil)
+    cam->background = kBg;
+    cam->allow_hdr = false;
+    cam->target_texture = target;
+    return cam;
+}
+
+struct SceneScope {
+    std::vector<GameObject*> gos;
+    ~SceneScope() { clear(); }
+    GameObject* track(GameObject* go) {
+        gos.push_back(go);
+        return go;
+    }
+    void destroy_now(GameObject* go) {
+        gos.erase(std::remove(gos.begin(), gos.end(), go), gos.end());
+        if (go && !go->is_destroyed()) player::destroy_immediate(go);
+        flush_graveyard();
+    }
+    void clear() {
+        for (GameObject* go : gos) {
+            if (go && !go->is_destroyed()) player::destroy_immediate(go);
+        }
+        gos.clear();
+        flush_graveyard();
+    }
+};
+
+GameObject* make_sprite_go(SceneScope& sc, render::Sprite* sp, Color color, render::Material* mat, float z,
+                           int32_t layer_id = kLayerDefault, int32_t order = 0, int32_t mask_int = 0,
+                           Transform* parent = nullptr) {
+    auto* go = new GameObject();
+    auto* t = new Transform();
+    go->add_component(t);
+    if (parent) t->set_parent(parent, false);
+    t->local_position = {0.0f, 0.0f, z};
+    auto* sr = new render::SpriteRenderer();
+    sr->sprite = sp;
+    sr->color = color;
+    sr->set_shared_material(0, mat);
+    sr->sorting_layer_id = layer_id;
+    sr->sorting_order = order;
+    sr->mask_interaction = mask_int;
+    go->add_component(sr);
+    go->set_active_self(true);
+    return parent ? go : sc.track(go);
+}
+
+GameObject* make_shape_go(SceneScope& sc, Color color, render::Material* mat, float z,
+                          int32_t layer_id = kLayerDefault, int32_t order = 0, int32_t mask_int = 0) {
+    auto* go = new GameObject();
+    auto* t = new Transform();
+    go->add_component(t);
+    t->local_position = {0.0f, 0.0f, z};
+    auto* ss = new render::SpriteShapeRenderer();
+    ss->color = color;
+    ss->set_shared_material(0, mat);
+    ss->sorting_layer_id = layer_id;
+    ss->sorting_order = order;
+    ss->mask_interaction = mask_int;
+    ss->positions = {{-5, -5, 0}, {-5, 5, 0}, {5, 5, 0}, {5, -5, 0}};
+    ss->uv0 = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+    ss->indices = {0, 1, 2, 0, 2, 3};
+    ss->segments.push_back({0, 6, 4, 0});
+    go->add_component(ss);
+    go->set_active_self(true);
+    return sc.track(go);
+}
+
+void set_solid_line_style(render::LineRenderer* lr, Color color, float width) {
+    NativeKeyframe k{};
+    k.time = 0.0f;
+    k.value = 1.0f;
+    k.in_weight = k.out_weight = 1.0f / 3.0f;
+    lr->width_curve.set_keys({k});
+    lr->width_multiplier = width;
+    lr->color_gradient.color_count = 2;
+    lr->color_gradient.alpha_count = 2;
+    lr->color_gradient.colors[0] = color;
+    lr->color_gradient.colors[1] = color;
+    lr->color_gradient.color_times[0] = 0.0f;
+    lr->color_gradient.color_times[1] = 1.0f;
+    lr->color_gradient.alphas[0] = color.a;
+    lr->color_gradient.alphas[1] = color.a;
+    lr->color_gradient.alpha_times[0] = 0.0f;
+    lr->color_gradient.alpha_times[1] = 1.0f;
+}
+
+GameObject* make_line_go(SceneScope& sc, Color color, render::Material* mat, float z,
+                         int32_t layer_id = kLayerDefault, int32_t order = 0, int32_t mask_int = 0) {
+    auto* go = new GameObject();
+    auto* t = new Transform();
+    go->add_component(t);
+    auto* lr = new render::LineRenderer();
+    lr->use_world_space = true;
+    lr->positions = {{-5.0f, 0.0f, z}, {5.0f, 0.0f, z}};
+    set_solid_line_style(lr, color, 8.0f);
+    lr->set_shared_material(0, mat);
+    lr->sorting_layer_id = layer_id;
+    lr->sorting_order = order;
+    lr->mask_interaction = mask_int;
+    go->add_component(lr);
+    go->set_active_self(true);
+    return sc.track(go);
+}
+
+GameObject* make_trail_go(SceneScope& sc, Color color, render::Material* mat, float z,
+                          int32_t layer_id = kLayerDefault, int32_t order = 0, int32_t mask_int = 0) {
+    auto* go = new GameObject();
+    auto* t = new Transform();
+    go->add_component(t);
+    t->local_position = {5.0f, 0.0f, z};
+    auto* tr = new render::TrailRenderer();
+    tr->time = 10.0f;
+    tr->emitting = true;
+    tr->points = {{{-5.0f, 0.0f, z}, float(player::state.time)}};
+    NativeKeyframe k{};
+    k.time = 0.0f;
+    k.value = 1.0f;
+    k.in_weight = k.out_weight = 1.0f / 3.0f;
+    tr->width_curve.set_keys({k});
+    tr->width_multiplier = 8.0f;
+    tr->color_gradient.color_count = 2;
+    tr->color_gradient.alpha_count = 2;
+    tr->color_gradient.colors[0] = color;
+    tr->color_gradient.colors[1] = color;
+    tr->color_gradient.color_times[0] = 0.0f;
+    tr->color_gradient.color_times[1] = 1.0f;
+    tr->color_gradient.alphas[0] = color.a;
+    tr->color_gradient.alphas[1] = color.a;
+    tr->color_gradient.alpha_times[0] = 0.0f;
+    tr->color_gradient.alpha_times[1] = 1.0f;
+    tr->set_shared_material(0, mat);
+    tr->sorting_layer_id = layer_id;
+    tr->sorting_order = order;
+    tr->mask_interaction = mask_int;
+    go->add_component(tr);
+    go->set_active_self(true);
+    return sc.track(go);
+}
+
+GameObject* make_tilemap_go(SceneScope& sc, render::Sprite* sp, Color color, render::Material* mat, float z,
+                            int32_t mode, int32_t layer_id = kLayerDefault, int32_t order = 0, int32_t mask_int = 0) {
+    auto* go = new GameObject();
+    auto* t = new Transform();
+    go->add_component(t);
+    t->local_position = {0.0f, 0.0f, z};
+    auto* tm = new render::Tilemap();
+    tm->tile_anchor = {0.0f, 0.0f, 0.0f};
+    tm->matrices.push_back(render::Matrix4::identity());
+    tm->colors.push_back(color);
+    tm->sprites.push_back(sp);
+    auto& cell = tm->cell({0, 0, 0});
+    cell.sprite = 0;
+    cell.color = 0;
+    cell.matrix = 0;
+    go->add_component(tm);
+    auto* tr = new render::TilemapRenderer();
+    tr->mode = mode;
+    tr->set_shared_material(0, mat);
+    tr->sorting_layer_id = layer_id;
+    tr->sorting_order = order;
+    tr->mask_interaction = mask_int;
+    go->add_component(tr);
+    go->set_active_self(true);
+    return sc.track(go);
+}
+
+uint32_t pack_rgba(Color c) {
+    auto b = [](float v) -> uint32_t { return uint32_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
+    return b(c.r) | (b(c.g) << 8) | (b(c.b) << 16) | (b(c.a) << 24);
+}
+
+GameObject* make_particle_go(SceneScope& sc, Color color, render::Material* mat, float z,
+                             int32_t layer_id = kLayerDefault, int32_t order = 0, int32_t mask_int = 0,
+                             float sorting_fudge = 0.0f) {
+    auto* go = new GameObject();
+    auto* t = new Transform();
+    go->add_component(t);
+    t->local_position = {0.0f, 0.0f, z};
+    auto* ps = new particles::ParticleSystem();
+    particles::Particle p{};
+    p.position = {0.0f, 0.0f, 0.0f};
+    p.start_size = {10.0f, 10.0f, 1.0f};
+    p.lifetime = 5.0f;
+    p.start_lifetime = 10.0f;
+    p.start_color = pack_rgba(color);
+    ps->particles.push_back(p);
+    particles::sync_nonempty(ps);
+    go->add_component(ps);
+
+    auto* pr = new particles::ParticleSystemRenderer();
+    pr->set_shared_material(0, mat);
+    pr->sorting_layer_id = layer_id;
+    pr->sorting_order = order;
+    pr->mask_interaction = mask_int;
+    pr->sorting_fudge = sorting_fudge;
+    pr->max_particle_size = 10.0f;
+    go->add_component(pr);
+    go->set_active_self(true);
+    return sc.track(go);
+}
+
+GameObject* make_left_mask_go(SceneScope& sc, render::Sprite* half_sp, render::Material* mat,
+                              bool custom_range = false, int32_t back_layer = kLayerDefault, int32_t back_order = 0,
+                              int32_t front_layer = kLayerDefault, int32_t front_order = 0,
+                              Transform* parent = nullptr, int32_t go_layer = 0) {
+    auto* go = new GameObject();
+    go->layer = go_layer;
+    auto* t = new Transform();
+    go->add_component(t);
+    if (parent) t->set_parent(parent, false);
+    // 5x10 quad centred at x=-2.5 covers x in [-5, 0], y in [-5, +5] (left half of camera view).
+    t->local_position = {-2.5f, 0.0f, 5.0f};
+    auto* sm = new render::SpriteMask();
+    sm->sprite = half_sp;
+    sm->set_shared_material(0, mat);
+    sm->is_custom_range_active = custom_range;
+    sm->back_sorting_layer_id = back_layer;
+    sm->back_sorting_order = back_order;
+    sm->front_sorting_layer_id = front_layer;
+    sm->front_sorting_order = front_order;
+    go->add_component(sm);
+    go->set_active_self(true);
+    return parent ? go : sc.track(go);
+}
+
+void render_scene_into(Camera* cam) {
+    render::CameraHooks hooks;
+    hooks.render_object = [](Camera* c) { render::render_camera_scene_components(c); };
+    render::render_frame({cam}, hooks, "scene_sort_test");
+}
+
+bool read_rt_px(render::RenderTexture* rt, int x, int y, uint8_t out[4]) {
+    std::vector<uint8_t> px;
+    if (!rt || !render::read_back(rt, x, y, 1, 1, px) || px.size() < 4) return false;
+    std::memcpy(out, px.data(), 4);
+    return true;
+}
+
+bool render_and_sample(Camera* cam, render::RenderTexture* rt, uint8_t center[4]) {
+    render_scene_into(cam);
+    return read_rt_px(rt, 32, 32, center);
+}
+
+bool render_and_sample_lr(Camera* cam, render::RenderTexture* rt, uint8_t left[4], uint8_t right[4]) {
+    render_scene_into(cam);
+    return read_rt_px(rt, 16, 32, left) && read_rt_px(rt, 48, 32, right);
+}
+
+}  // namespace
+
+int main() {
+    _putenv_s("RADICAL_WINDOW", "hidden");
+
+    gfx::Device* dev = render::device();
+    if (!dev) {
+        std::printf("SKIP no device\n");
+        return 0;
+    }
+
+    CompiledVertexColor prog;
+    if (!compile_vertex_color_programs(dev, prog)) {
+        std::printf("SKIP d3dcompiler unavailable\n");
+        return 0;
+    }
+
+    // Configure TagManager sorting layers in explicit draw order: Background(0) < Default(1) < Mid(2) < Foreground(3).
+    auto& cfg = const_cast<assets::Settings&>(assets::settings());
+    cfg.sorting_layers = {
+        {"Background", uint32_t(kLayerBg), 0},
+        {"Default", uint32_t(kLayerDefault), 1},
+        {"Mid", uint32_t(kLayerMid), 2},
+        {"Foreground", uint32_t(kLayerFg), 3},
+    };
+    cfg.tier_use_hdr = false;
+
+    render::Material* mat_opaque = make_material(prog, "Test/Opaque2000", 2000, 8.0f, 0.0f);
+    render::Material* mat_opaque_2450 = make_material(prog, "Test/Opaque2450", 2450, 8.0f, 0.0f);
+    render::Material* mat_opaque_2500 = make_material(prog, "Test/Opaque2500", 2500, 8.0f, 0.0f);
+    render::Material* mat_opaque_z = make_material(prog, "Test/OpaqueZ", 2000, 4.0f, 1.0f);
+    render::Material* mat_trans_2501 = make_material(prog, "Test/Trans2501", 2501, 8.0f, 0.0f);
+    render::Material* mat_trans = make_material(prog, "Test/Trans3000", 3000, 8.0f, 0.0f);
+    render::Material* mat_trans_3100 = make_material(prog, "Test/Trans3100", 3100, 8.0f, 0.0f);
+    render::Material* mat_overlay = make_material(prog, "Test/Overlay4000", 4000, 8.0f, 0.0f);
+    render::Material* mat_trans_ztest = make_material(prog, "Test/TransZTest", 3000, 4.0f, 0.0f);
+    render::Material* mat_mask = make_material(prog, "Test/Mask", 3000, 8.0f, 0.0f);
+
+    render::Sprite* full_sp = make_quad_sprite(10.0f, 10.0f);
+    render::Sprite* half_sp = make_quad_sprite(5.0f, 10.0f);
+
+    auto* rt = new render::RenderTexture();
+    rt->width = 64;
+    rt->height = 64;
+    rt->color_format = render::fmt::R8G8B8A8_UNorm;
+    rt->depth_format = render::fmt::D24_UNorm_S8_UInt;
+    expect(rt->create(), "created 64x64 RGBA8+D24S8 RenderTexture");
+
+    Camera* cam = make_camera(rt, true);
+    uint8_t px[4] = {}, left[4] = {}, right[4] = {};
+
+    // =========================================================================
+    // 1. Opaque (queue <= 2500) vs Transparent (queue > 2500)
+    // =========================================================================
+    {
+        // 1a. Opaque draws before transparent even with higher sortingLayer, higher sortingOrder, and closer z.
+        SceneScope sc;
+        make_sprite_go(sc, full_sp, kRed, mat_opaque, 1.0f, kLayerFg, 100);
+        make_sprite_go(sc, full_sp, kGreen, mat_trans, 9.0f, kLayerBg, -100);
+        expect(render_and_sample(cam, rt, px) && is_green(px),
+               "opaque (q=2000, Foreground, order=100, near) draws before transparent (q=3000, Background, order=-100, far)");
+    }
+    {
+        // 1b. Exact queue 2500 (GeometryLast, opaque) vs 2501 (transparent) cutoff.
+        SceneScope sc;
+        make_sprite_go(sc, full_sp, kRed, mat_opaque_2500, 1.0f, kLayerFg, 50);
+        make_sprite_go(sc, full_sp, kBlue, mat_trans_2501, 9.0f, kLayerBg, -50);
+        expect(render_and_sample(cam, rt, px) && is_blue(px),
+               "queue 2500 (opaque cutoff) draws before queue 2501 (first transparent queue)");
+    }
+    {
+        // 1c. Within opaque: lower queue draws first (2000 before 2450), regardless of distance.
+        SceneScope sc;
+        make_sprite_go(sc, full_sp, kRed, mat_opaque, 8.0f, kLayerFg, 50);
+        make_sprite_go(sc, full_sp, kGreen, mat_opaque_2450, 2.0f, kLayerBg, -50);
+        expect(render_and_sample(cam, rt, px) && is_green(px),
+               "within opaque: queue 2000 draws before queue 2450 regardless of distance");
+    }
+    {
+        // 1d. Within opaque at the same queue: front-to-back (nearer draws first; farther draws second and overwrites
+        //     under ztest=Always), and opaque ignores sortingLayer/sortingOrder.
+        SceneScope sc;
+        make_sprite_go(sc, full_sp, kRed, mat_opaque, 2.0f, kLayerFg, 100);   // nearer -> drawn FIRST
+        make_sprite_go(sc, full_sp, kBlue, mat_opaque, 8.0f, kLayerBg, -100); // farther -> drawn SECOND
+        expect(render_and_sample(cam, rt, px) && is_blue(px),
+               "within opaque at same queue: nearer draws before farther (front-to-back), ignoring sortingLayer/order");
+    }
+    {
+        // 1e. Real depth-buffer occlusion: opaque (zwrite=on) at z=2 occludes transparent at z=5 (ztest=LEqual),
+        //     while a closer transparent at z=1 draws in front of the opaque.
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kRed, mat_opaque_z, 2.0f, kLayerBg, 0);
+            make_sprite_go(sc, full_sp, kGreen, mat_trans_ztest, 5.0f, kLayerFg, 10);
+            expect(render_and_sample(cam, rt, px) && is_red(px),
+                   "real depth test: closer opaque at z=2 writes depth and occludes further transparent at z=5");
+        }
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kRed, mat_opaque_z, 5.0f, kLayerBg, 0);
+            make_sprite_go(sc, full_sp, kBlue, mat_trans_ztest, 1.0f, kLayerFg, 10);
+            expect(render_and_sample(cam, rt, px) && is_blue(px),
+                   "real depth test: closer transparent at z=1 passes depth test in front of opaque at z=5");
+        }
+    }
+
+    // =========================================================================
+    // 2. Sorting layer order, sortingOrder, RenderQueue, and distance (transparent)
+    // =========================================================================
+    {
+        // 2a. Sorting layer order wins over sortingOrder, RenderQueue, and distance.
+        SceneScope sc;
+        make_sprite_go(sc, full_sp, kRed, mat_trans_3100, 1.0f, kLayerBg, 100);
+        make_sprite_go(sc, full_sp, kGreen, mat_trans, 9.0f, kLayerFg, -100);
+        expect(render_and_sample(cam, rt, px) && is_green(px),
+               "transparent: higher sortingLayer (Foreground) draws after Background despite lower order/queue and farther z");
+    }
+    {
+        // Verify intermediate Default (order 1) sits between Background (0) and Mid (2).
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 1.0f, kLayerBg, 50);
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 9.0f, kLayerDefault, -50);
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "transparent: Default sortingLayer (order 1) draws after Background (order 0)");
+        }
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 1.0f, kLayerDefault, 50);
+            make_sprite_go(sc, full_sp, kBlue, mat_trans, 9.0f, kLayerMid, -50);
+            expect(render_and_sample(cam, rt, px) && is_blue(px),
+                   "transparent: Mid sortingLayer (order 2) draws after Default (order 1)");
+        }
+    }
+    {
+        // 2b. sortingOrder within same sorting layer wins over queue and distance (including negative orders).
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kRed, mat_trans_3100, 1.0f, kLayerDefault, -5);
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 9.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "transparent: sortingOrder 0 draws after -5 despite lower queue and farther z");
+        }
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kGreen, mat_trans_3100, 1.0f, kLayerDefault, 4);
+            make_sprite_go(sc, full_sp, kBlue, mat_trans, 9.0f, kLayerDefault, 5);
+            expect(render_and_sample(cam, rt, px) && is_blue(px),
+                   "transparent: sortingOrder 5 draws after 4 despite lower queue and farther z");
+        }
+    }
+    {
+        // 2c. RenderQueue within same sortingLayer & sortingOrder wins over distance.
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 1.0f, kLayerDefault, 0);
+            make_sprite_go(sc, full_sp, kGreen, mat_trans_3100, 9.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "transparent: queue 3100 draws after queue 3000 at same layer/order despite farther z");
+        }
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kGreen, mat_trans_3100, 1.0f, kLayerDefault, 0);
+            make_sprite_go(sc, full_sp, kBlue, mat_overlay, 9.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_blue(px),
+                   "transparent: Overlay queue (4000) draws after queue 3100 at same layer/order");
+        }
+    }
+    {
+        // 2d. Back-to-front distance sorting among transparents (orthographic AND perspective).
+        {
+            SceneScope sc;
+            // Create closer FIRST so creation tie-breaker would pick farther if distance didn't sort back-to-front!
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 2.0f, kLayerDefault, 0);
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 8.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "transparent ortho: nearer (z=2) draws after farther (z=8) (back-to-front)");
+        }
+        {
+            cam->orthographic = false;
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kBlue, mat_trans, 2.0f, kLayerDefault, 0);
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 8.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_blue(px),
+                   "transparent perspective: nearer (z=2) draws after farther (z=8) (back-to-front)");
+            cam->orthographic = true;
+        }
+    }
+
+    // =========================================================================
+    // 3. ParticleSystemRenderer.sortingFudge
+    // =========================================================================
+    {
+        // 3a. Two ParticleSystemRenderers at identical z: lower/negative sortingFudge draws IN FRONT (later).
+        {
+            SceneScope sc;
+            // Create lower-fudge FIRST so creation order alone would draw it behind.
+            make_particle_go(sc, kGreen, mat_trans, 5.0f, kLayerDefault, 0, 0, -1.0f);
+            make_particle_go(sc, kRed, mat_trans, 5.0f, kLayerDefault, 0, 0, +1.0f);
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "sortingFudge: lower (-1) draws in front of higher (+1) among particles at same z");
+        }
+        {
+            SceneScope sc;
+            make_particle_go(sc, kRed, mat_trans, 5.0f, kLayerDefault, 0, 0, +1.0f);
+            make_particle_go(sc, kBlue, mat_trans, 5.0f, kLayerDefault, 0, 0, -1.0f);
+            expect(render_and_sample(cam, rt, px) && is_blue(px),
+                   "sortingFudge: reversed creation order still puts lower (-1) in front of (+1)");
+        }
+        // 3b. ParticleSystemRenderer vs SpriteRenderer at identical z=5.
+        {
+            SceneScope sc;
+            make_particle_go(sc, kGreen, mat_trans, 5.0f, kLayerDefault, 0, 0, -2.0f);
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "sortingFudge: negative (-2) pulls particle in front of sprite at same z");
+        }
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0);
+            make_particle_go(sc, kGreen, mat_trans, 5.0f, kLayerDefault, 0, 0, +2.0f);
+            expect(render_and_sample(cam, rt, px) && is_red(px),
+                   "sortingFudge: positive (+2) pushes particle behind sprite at same z");
+        }
+        // 3c. sortingFudge magnitude overcomes actual z distance: z=8 with fudge=-5 (eff dist=3) beats sprite at z=5.
+        {
+            SceneScope sc;
+            make_particle_go(sc, kBlue, mat_trans, 8.0f, kLayerDefault, 0, 0, -5.0f);
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_blue(px),
+                   "sortingFudge: particle at z=8 with fudge=-5 draws in front of sprite at z=5");
+        }
+        // 3d. sortingOrder takes precedence over sortingFudge.
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 1);
+            make_particle_go(sc, kGreen, mat_trans, 5.0f, kLayerDefault, 0, 0, -100.0f);
+            expect(render_and_sample(cam, rt, px) && is_red(px),
+                   "sortingOrder (1 vs 0) takes precedence over sortingFudge (-100)");
+        }
+    }
+
+    // =========================================================================
+    // 4. Creation tie-breaker
+    // =========================================================================
+    {
+        // 4a. Transparent same-type tie-breaker: later-created draws on top.
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0);
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "creation tie-breaker (transparent): second sprite (green) draws over first (red)");
+        }
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 0);
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_red(px),
+                   "creation tie-breaker (transparent): reversed creation order puts red over green");
+        }
+        // 4b. Opaque tie-breaker: same queue and z -> later-created draws second (on top under ztest=Always).
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kRed, mat_opaque, 5.0f, kLayerDefault, 0);
+            make_sprite_go(sc, full_sp, kBlue, mat_opaque, 5.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_blue(px),
+                   "creation tie-breaker (opaque): later-created opaque draws after earlier at same queue and z");
+        }
+        // 4c. Cross-type tie-breaker: Sprite(A) -> Line(B) -> Sprite(C) at identical layer/order/queue/z.
+        {
+            SceneScope sc;
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0);
+            make_line_go(sc, kGreen, mat_trans, 5.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "creation tie-breaker (cross-type): LineRenderer created after SpriteRenderer draws on top");
+            GameObject* c_go = make_sprite_go(sc, full_sp, kBlue, mat_trans, 5.0f, kLayerDefault, 0);
+            expect(render_and_sample(cam, rt, px) && is_blue(px),
+                   "creation tie-breaker (cross-type): SpriteRenderer created after LineRenderer draws on top");
+            sc.destroy_now(c_go);
+            expect(render_and_sample(cam, rt, px) && is_green(px),
+                   "creation tie-breaker (cross-type): destroying third reveals LineRenderer on top of first sprite");
+        }
+    }
+
+    // =========================================================================
+    // 5. SpriteMask mask_interaction across all 6 renderer types
+    // =========================================================================
+    auto verify_mask_modes = [&](const char* label, auto&& spawn_fn) {
+        // mask_interaction = 0 (None): visible both inside (left) and outside (right) mask.
+        {
+            SceneScope sc;
+            make_left_mask_go(sc, half_sp, mat_mask);
+            spawn_fn(sc, 0);
+            const bool ok = render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_red(right);
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "%s mask_interaction=None: visible inside and outside mask", label);
+            expect(ok, msg);
+        }
+        // mask_interaction = 1 (VisibleInsideMask): visible on left (inside mask), clipped on right (outside).
+        {
+            SceneScope sc;
+            make_left_mask_go(sc, half_sp, mat_mask);
+            spawn_fn(sc, 1);
+            const bool ok = render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_bg(right);
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "%s mask_interaction=VisibleInsideMask: visible inside, clipped outside",
+                          label);
+            expect(ok, msg);
+        }
+        // mask_interaction = 2 (VisibleOutsideMask): clipped on left (inside mask), visible on right (outside).
+        {
+            SceneScope sc;
+            make_left_mask_go(sc, half_sp, mat_mask);
+            spawn_fn(sc, 2);
+            const bool ok = render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_red(right);
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "%s mask_interaction=VisibleOutsideMask: clipped inside, visible outside",
+                          label);
+            expect(ok, msg);
+        }
+    };
+
+    verify_mask_modes("SpriteRenderer", [&](SceneScope& sc, int32_t mi) {
+        make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, mi);
+    });
+    verify_mask_modes("SpriteShapeRenderer", [&](SceneScope& sc, int32_t mi) {
+        make_shape_go(sc, kRed, mat_trans, 5.0f, kLayerDefault, 0, mi);
+    });
+    verify_mask_modes("LineRenderer", [&](SceneScope& sc, int32_t mi) {
+        make_line_go(sc, kRed, mat_trans, 5.0f, kLayerDefault, 0, mi);
+    });
+    verify_mask_modes("TrailRenderer", [&](SceneScope& sc, int32_t mi) {
+        make_trail_go(sc, kRed, mat_trans, 5.0f, kLayerDefault, 0, mi);
+    });
+    verify_mask_modes("TilemapRenderer(Chunk)", [&](SceneScope& sc, int32_t mi) {
+        make_tilemap_go(sc, full_sp, kRed, mat_trans, 5.0f, 0, kLayerDefault, 0, mi);
+    });
+    verify_mask_modes("TilemapRenderer(Individual)", [&](SceneScope& sc, int32_t mi) {
+        make_tilemap_go(sc, full_sp, kRed, mat_trans, 5.0f, 1, kLayerDefault, 0, mi);
+    });
+    verify_mask_modes("ParticleSystemRenderer", [&](SceneScope& sc, int32_t mi) {
+        make_particle_go(sc, kRed, mat_trans, 5.0f, kLayerDefault, 0, mi);
+    });
+
+    // 5b. No active SpriteMask in scene: VisibleInsideMask hidden everywhere, VisibleOutsideMask visible everywhere.
+    {
+        SceneScope sc;
+        make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 1);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+               "no SpriteMask: SpriteRenderer VisibleInsideMask is hidden everywhere");
+    }
+    {
+        SceneScope sc;
+        make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 2);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_red(right),
+               "no SpriteMask: SpriteRenderer VisibleOutsideMask is visible everywhere");
+    }
+    {
+        SceneScope sc;
+        make_particle_go(sc, kRed, mat_trans, 5.0f, kLayerDefault, 0, 1);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+               "no SpriteMask: ParticleSystemRenderer VisibleInsideMask is hidden everywhere");
+    }
+    {
+        SceneScope sc;
+        make_particle_go(sc, kRed, mat_trans, 5.0f, kLayerDefault, 0, 2);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_red(right),
+               "no SpriteMask: ParticleSystemRenderer VisibleOutsideMask is visible everywhere");
+    }
+
+    // 5c. Custom sorting range: back=(Default, 0) EXCLUSIVE, front=(Default, 10) INCLUSIVE.
+    {
+        // Strictly inside (order = 5): masked.
+        SceneScope sc;
+        make_left_mask_go(sc, half_sp, mat_mask, true, kLayerDefault, 0, kLayerDefault, 10);
+        make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 5, 1);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_bg(right),
+               "custom range (0, 10]: order 5 VisibleInsideMask masked to left half");
+    }
+    {
+        // At front bound (order = 10, inclusive): masked.
+        SceneScope sc;
+        make_left_mask_go(sc, half_sp, mat_mask, true, kLayerDefault, 0, kLayerDefault, 10);
+        make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 10, 1);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_bg(right),
+               "custom range (0, 10]: order 10 (front, inclusive) VisibleInsideMask masked to left half");
+    }
+    {
+        // At back bound (order = 0, exclusive on separate GameObject): NOT masked.
+        {
+            SceneScope sc;
+            make_left_mask_go(sc, half_sp, mat_mask, true, kLayerDefault, 0, kLayerDefault, 10);
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 1);
+            expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+                   "custom range (0, 10]: order 0 (back, exclusive) VisibleInsideMask hidden everywhere");
+        }
+        {
+            SceneScope sc;
+            make_left_mask_go(sc, half_sp, mat_mask, true, kLayerDefault, 0, kLayerDefault, 10);
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 2);
+            expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_red(right),
+                   "custom range (0, 10]: order 0 (back, exclusive) VisibleOutsideMask visible everywhere");
+        }
+    }
+    {
+        // Above front bound (order = 11): NOT masked.
+        {
+            SceneScope sc;
+            make_left_mask_go(sc, half_sp, mat_mask, true, kLayerDefault, 0, kLayerDefault, 10);
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 11, 1);
+            expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+                   "custom range (0, 10]: order 11 (above front) VisibleInsideMask hidden everywhere");
+        }
+        {
+            SceneScope sc;
+            make_left_mask_go(sc, half_sp, mat_mask, true, kLayerDefault, 0, kLayerDefault, 10);
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 11, 2);
+            expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_red(right),
+                   "custom range (0, 10]: order 11 (above front) VisibleOutsideMask visible everywhere");
+        }
+    }
+    {
+        // Cross-layer custom range: (Background, 10) .. (Mid, -5] includes (Default, 0).
+        SceneScope sc;
+        make_left_mask_go(sc, half_sp, mat_mask, true, kLayerBg, 10, kLayerMid, -5);
+        make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 1);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_bg(right),
+               "cross-layer custom range (Bg:10, Mid:-5]: Default:0 sprite is masked");
+    }
+
+    // 5d. SortingGroup isolation: mask inside GroupA masks GroupA children, not ungrouped or GroupB renderers.
+    {
+        auto make_group = [&](SceneScope& sc) {
+            auto* go = new GameObject();
+            go->add_component(new Transform());
+            auto* sg = new Placeholder();
+            sg->component = true;
+            sg->serialized_class_id = 210;  // Unity ClassID::SortingGroup
+            go->add_component(sg);
+            go->set_active_self(true);
+            return sc.track(go);
+        };
+        {
+            SceneScope sc;
+            GameObject* grp_a = make_group(sc);
+            make_left_mask_go(sc, half_sp, mat_mask, false, 0, 0, 0, 0, grp_a->transform());
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 1, grp_a->transform());
+            expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_bg(right),
+                   "SortingGroup: SpriteMask inside GroupA masks VisibleInsideMask sprite in GroupA");
+        }
+        {
+            SceneScope sc;
+            GameObject* grp_a = make_group(sc);
+            make_left_mask_go(sc, half_sp, mat_mask, false, 0, 0, 0, 0, grp_a->transform());
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 1);  // ungrouped
+            expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+                   "SortingGroup: SpriteMask inside GroupA does not mask ungrouped VisibleInsideMask sprite");
+        }
+        {
+            SceneScope sc;
+            GameObject* grp_a = make_group(sc);
+            GameObject* grp_b = make_group(sc);
+            make_left_mask_go(sc, half_sp, mat_mask, false, 0, 0, 0, 0, grp_a->transform());
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 2, grp_b->transform());
+            expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_red(right),
+                   "SortingGroup: SpriteMask inside GroupA does not mask GroupB VisibleOutsideMask sprite");
+        }
+    }
+
+    // 5e. Camera culling_mask isolation: a SpriteMask on a culled layer does not mask renderers on this camera.
+    {
+        SceneScope sc;
+        cam->culling_mask = 1u << 0;  // only layer 0
+        make_left_mask_go(sc, half_sp, mat_mask, false, 0, 0, 0, 0, nullptr, /*go_layer=*/4);
+        make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 0, 1);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+               "camera culling_mask: SpriteMask on culled layer 4 does not mask layer-0 VisibleInsideMask sprite");
+        cam->culling_mask = 0xffffffffu;
+    }
+
+    // 5f. Two distinct custom-range SpriteMasks on the same camera use separate stencil bits:
+    //     Mask1 (left half) covers (0, 5]; Mask2 (right half) covers (5, 10].
+    {
+        SceneScope sc;
+        make_left_mask_go(sc, half_sp, mat_mask, true, kLayerDefault, 0, kLayerDefault, 5);
+        GameObject* right_mask = make_left_mask_go(sc, half_sp, mat_mask, true, kLayerDefault, 5, kLayerDefault, 10);
+        right_mask->transform()->local_position = {2.5f, 0.0f, 5.0f};  // covers right half x in [0, 5]
+        make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 3, 1);    // in Mask1 only -> left = RED
+        make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 8, 1);  // in Mask2 only -> right = GREEN
+        expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_green(right),
+               "two custom-range SpriteMasks use separate stencil bits (order 3 -> left red, order 8 -> right green)");
+    }
+
+    // 5g. Opaque renderer with VisibleInsideMask still honours SpriteMask (masks write stencil before opaque draws).
+    {
+        SceneScope sc;
+        make_left_mask_go(sc, half_sp, mat_mask);
+        make_sprite_go(sc, full_sp, kRed, mat_opaque, 5.0f, kLayerDefault, 0, 1);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_red(left) && is_bg(right),
+               "opaque SpriteRenderer with VisibleInsideMask is masked to left half");
+    }
+
+    // 5h. Cross-type sortingOrder across TilemapRenderer, SpriteShapeRenderer, LineRenderer, TrailRenderer, ParticleSystemRenderer.
+    {
+        SceneScope sc;
+        make_tilemap_go(sc, full_sp, kRed, mat_trans, 5.0f, 0, kLayerDefault, 1);
+        make_shape_go(sc, kGreen, mat_trans, 5.0f, kLayerDefault, 2);
+        make_line_go(sc, kBlue, mat_trans, 5.0f, kLayerDefault, 3);
+        expect(render_and_sample(cam, rt, px) && is_blue(px),
+               "cross-type sortingOrder: LineRenderer (order 3) draws over SpriteShape (2) and Tilemap (1)");
+        make_trail_go(sc, kRed, mat_trans, 5.0f, kLayerDefault, 4);
+        expect(render_and_sample(cam, rt, px) && is_red(px),
+               "cross-type sortingOrder: TrailRenderer (order 4) draws over LineRenderer (3)");
+        make_particle_go(sc, kGreen, mat_trans, 5.0f, kLayerDefault, 5);
+        expect(render_and_sample(cam, rt, px) && is_green(px),
+               "cross-type sortingOrder: ParticleSystemRenderer (order 5) draws over TrailRenderer (4)");
+    }
+
+    // Clean up persistent test objects.
+    player::destroy_immediate(cam->game_object);
+    flush_graveyard();
+
+    std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}

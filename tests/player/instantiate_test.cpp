@@ -594,7 +594,7 @@ void test_deep_hierarchy_clone() {
     Object* cloned_obj = player::instantiate(root);
     auto* clone = dynamic_cast<GameObject*>(cloned_obj);
     expect(clone != nullptr && clone != root, "Instantiate(GameObject) returns a new GameObject");
-    expect_eq(clone->name, std::string("Hero(Clone)"), "root clone gets '(Clone)' suffix");
+    expect_eq(clone->name.str(), std::string("Hero(Clone)"), "root clone gets '(Clone)' suffix");
     expect_eq(clone->layer, 7, "clone copies layer");
     expect_eq(clone->tag_id, 3, "clone copies tag_id");
     expect_eq(clone->hide_flags, 4, "clone copies hide_flags");
@@ -614,13 +614,13 @@ void test_deep_hierarchy_clone() {
     GameObject* c_weapon = clone->transform()->children[0]->game_object;
     GameObject* c_hud = clone->transform()->children[1]->game_object;
     expect(c_weapon != child && c_hud != ui, "cloned children are distinct GameObjects");
-    expect_eq(c_weapon->name, std::string("Weapon"), "child clone keeps original name (no '(Clone)' suffix)");
-    expect_eq(c_hud->name, std::string("HUD"), "sibling clone keeps original name");
+    expect_eq(c_weapon->name.str(), std::string("Weapon"), "child clone keeps original name (no '(Clone)' suffix)");
+    expect_eq(c_hud->name.str(), std::string("HUD"), "sibling clone keeps original name");
     expect(c_weapon->transform()->parent == clone->transform(), "cloned child parent points to cloned root");
     expect_eq(c_weapon->transform()->children.size(), size_t(1), "cloned child has grandchild");
     GameObject* c_tip = c_weapon->transform()->children[0]->game_object;
     expect(c_tip != grandchild, "grandchild is a distinct GameObject");
-    expect_eq(c_tip->name, std::string("Tip"), "grandchild keeps original name");
+    expect_eq(c_tip->name.str(), std::string("Tip"), "grandchild keeps original name");
     expect(!c_tip->active_self() && !c_tip->active_in_hierarchy(), "inactive grandchild active state preserved");
 
     auto* c_rt = dynamic_cast<RectTransform*>(c_hud->transform());
@@ -635,7 +635,7 @@ void test_deep_hierarchy_clone() {
     expect(cloned_cam2 != nullptr && cloned_cam2 != cam, "Instantiate(Component) returns cloned Component");
     expect(cloned_cam2->game_object != nullptr && cloned_cam2->game_object != root,
            "Instantiate(Component) creates a new owning GameObject");
-    expect_eq(cloned_cam2->game_object->name, std::string("Hero(Clone)"),
+    expect_eq(cloned_cam2->game_object->name.str(), std::string("Hero(Clone)"),
               "Instantiate(Component) appends '(Clone)' to owning GameObject");
     expect_eq(cloned_cam2->game_object->transform()->children.size(), size_t(2),
               "Instantiate(Component) clones full child hierarchy");
@@ -812,24 +812,89 @@ void test_world_position_stays() {
                std::fabs(posed->transform()->rotation().w - want_rot.w) < 1e-4f,
            "Instantiate(parent, pos, rot) sets world rotation");
 
-    // EXPECTED-FAIL (Unity contract bug in runtime/player/player.cpp:2617,2763 — restricted file, not edited):
-    // In Unity, Object.Instantiate(sceneChild, newParent, /*instantiateInWorldSpace=*/true) preserves sceneChild's
-    // WORLD position/rotation (including its old parent's transform), whereas Radical copies local_position onto
-    // a parentless clone before calling set_parent(newParent, true), dropping the old parent's transform.
-    // Unity docs: https://docs.unity3d.com/ScriptReference/Object.Instantiate.html
+    // Scene child under a transformed parent:
+    // - Instantiate(sceneChild, newParent, true) preserves world position, rotation, and scale.
+    // - Plain Instantiate(sceneChild) (no parent) preserves world position, rotation, and scale.
+    // - Instantiate(sceneChild, newParent, false) applies local position, rotation, and scale relative to newParent.
     {
+        auto quat_same = [](const Quaternion& a, const Quaternion& b, float eps = 1e-3f) {
+            const float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+            return std::fabs(std::fabs(dot) - 1.0f) < eps;
+        };
+
         GameObject* old_parent = make_go("OldParent");
-        old_parent->transform()->local_position = {100.0f, 0.0f, 0.0f};
+        old_parent->transform()->local_position = {100.0f, 10.0f, -5.0f};
+        old_parent->transform()->local_rotation = {0.0f, 0.0f, 0.70710678f, 0.70710678f};  // 90 deg Z
+        old_parent->transform()->local_scale = {2.0f, 2.0f, 2.0f};
+
         GameObject* scene_child = make_go("SceneChild", old_parent->transform());
-        scene_child->transform()->local_position = {5.0f, 0.0f, 0.0f};  // world position = (105, 0, 0)
+        scene_child->transform()->local_position = {5.0f, 0.0f, 0.0f};
+        scene_child->transform()->local_rotation = {0.0f, 0.0f, 0.38268343f, 0.92387953f};  // 45 deg Z
+        scene_child->transform()->local_scale = {1.5f, 0.5f, 1.0f};
+
+        GameObject* grand = make_go("SceneGrand", scene_child->transform());
+        grand->transform()->local_position = {2.0f, 1.0f, 0.0f};
+
+        const Vector3 orig_world_pos = scene_child->transform()->position();
+        const Quaternion orig_world_rot = scene_child->transform()->rotation();
+        const Vector3 orig_world_scale = scene_child->transform()->lossy_scale();
+        const Vector3 grand_world_pos = grand->transform()->position();
+
+        // 1. Instantiate(sceneChild, newParent, instantiateInWorldSpace=true)
         auto* child_world_clone =
             dynamic_cast<GameObject*>(player::instantiate(scene_child, parent->transform(), true));
-        if (child_world_clone && !vec3_near(child_world_clone->transform()->position(), {105.0f, 0.0f, 0.0f})) {
-            std::printf("XFAIL: Instantiate(sceneChild, newParent, worldPositionStays=true) loses old parent's "
-                        "world offset (got %.1f, want 105.0; runtime/player/player.cpp:2617,2763)\n",
-                        child_world_clone->transform()->position().x);
+        expect(child_world_clone != nullptr, "Instantiate(sceneChild, newParent, true) succeeds");
+        if (child_world_clone) {
+            expect(child_world_clone->transform()->parent == parent->transform(),
+                   "Instantiate(sceneChild, newParent, true) attaches newParent");
+            expect(vec3_near(child_world_clone->transform()->position(), orig_world_pos, 1e-3f),
+                   "Instantiate(sceneChild, newParent, true) preserves world position");
+            expect(quat_same(child_world_clone->transform()->rotation(), orig_world_rot),
+                   "Instantiate(sceneChild, newParent, true) preserves world rotation");
+            expect(vec3_near(child_world_clone->transform()->lossy_scale(), orig_world_scale, 1e-3f),
+                   "Instantiate(sceneChild, newParent, true) preserves world scale");
+            expect(!child_world_clone->transform()->children.empty() &&
+                       vec3_near(child_world_clone->transform()->children[0]->position(), grand_world_pos, 1e-3f),
+                   "Instantiate(sceneChild, newParent, true) preserves descendant world position");
+            player::destroy_immediate(child_world_clone);
         }
-        if (child_world_clone) player::destroy_immediate(child_world_clone);
+
+        // 2. Plain Instantiate(sceneChild) with no parent
+        auto* detached_clone = dynamic_cast<GameObject*>(player::instantiate(scene_child));
+        expect(detached_clone != nullptr, "Instantiate(sceneChild) succeeds");
+        if (detached_clone) {
+            expect(detached_clone->transform()->parent == nullptr, "Instantiate(sceneChild) has null parent");
+            expect(vec3_near(detached_clone->transform()->position(), orig_world_pos, 1e-3f),
+                   "Instantiate(sceneChild) preserves world position");
+            expect(quat_same(detached_clone->transform()->rotation(), orig_world_rot),
+                   "Instantiate(sceneChild) preserves world rotation");
+            expect(vec3_near(detached_clone->transform()->lossy_scale(), orig_world_scale, 1e-3f),
+                   "Instantiate(sceneChild) preserves world scale");
+            expect(!detached_clone->transform()->children.empty() &&
+                       vec3_near(detached_clone->transform()->children[0]->position(), grand_world_pos, 1e-3f),
+                   "Instantiate(sceneChild) preserves descendant world position");
+            player::destroy_immediate(detached_clone);
+        }
+
+        // 3. Instantiate(sceneChild, newParent, instantiateInWorldSpace=false)
+        auto* child_local_clone =
+            dynamic_cast<GameObject*>(player::instantiate(scene_child, parent->transform(), false));
+        expect(child_local_clone != nullptr, "Instantiate(sceneChild, newParent, false) succeeds");
+        if (child_local_clone) {
+            expect(child_local_clone->transform()->parent == parent->transform(),
+                   "Instantiate(sceneChild, newParent, false) attaches newParent");
+            expect(vec3_near(child_local_clone->transform()->local_position, {5.0f, 0.0f, 0.0f}, 1e-4f),
+                   "Instantiate(sceneChild, newParent, false) keeps local position relative to newParent");
+            expect(quat_same(child_local_clone->transform()->local_rotation,
+                             scene_child->transform()->local_rotation),
+                   "Instantiate(sceneChild, newParent, false) keeps local rotation relative to newParent");
+            expect(vec3_near(child_local_clone->transform()->local_scale, {1.5f, 0.5f, 1.0f}, 1e-4f),
+                   "Instantiate(sceneChild, newParent, false) keeps local scale relative to newParent");
+            // parent is at (10,20,30) with scale (2,2,2), so local (5,0,0) -> world (20,20,30).
+            expect(vec3_near(child_local_clone->transform()->position(), {20.0f, 20.0f, 30.0f}, 1e-3f),
+                   "Instantiate(sceneChild, newParent, false) transforms local position by newParent only");
+            player::destroy_immediate(child_local_clone);
+        }
         player::destroy_immediate(old_parent);
     }
 

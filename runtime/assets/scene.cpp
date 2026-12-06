@@ -15,6 +15,7 @@
 #include "player/report.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/block_cache.h"
 #include "core/property_name.h"
 
 namespace radical::assets {
@@ -55,6 +56,7 @@ Object* load_game_object(ser::ObjectHandle h) {
     go->set_tag(tag_name(d.tag));
     go->managed_class = managed::classes.game_object;
     adopt(h, go);
+    if (!d.components.empty()) go->components.reserve(d.components.size());
     for (const u::PPtr& p : d.components) {
         Object* o = load(h.file, p);
         auto* c = dynamic_cast<Component*>(o);
@@ -80,6 +82,7 @@ Object* load_transform(ser::ObjectHandle h) {
     t->local_scale = {d.local_scale.x, d.local_scale.y, d.local_scale.z};
     adopt(h, t);
     t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    if (!d.children.empty()) t->children.reserve(d.children.size());
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
@@ -102,6 +105,7 @@ Object* load_rect_transform(ser::ObjectHandle h) {
     t->pivot = {d.pivot.x, d.pivot.y};
     adopt(h, t);
     t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    if (!d.children.empty()) t->children.reserve(d.children.size());
     for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
     attach(h, d.game_object);
@@ -358,6 +362,9 @@ bool load_scene(int index, LoadedScene& out) {
     // Every object of the file, in file order: Unity creates the whole scene before any message.
     // SceneLoadScope isolates this scene load so reloading a scene (or additive duplicates) creates
     // distinct objects without re-handling cached or surviving DontDestroyOnLoad instances.
+    // Temporarily boost the shared block cache if it was shrunk after start-up so scene loads stay fast without
+    // holding the larger arena in steady state.
+    ser::BlockCache::ScopedBoost io_cache_boost = ser::BlockCache::ScopedBoost::for_scene_load();
     SceneLoadScope load_scope(f);
     for (const ser::ObjectInfo& o : f->objects()) {
         Object* obj = load(ser::ObjectHandle{f, &o});

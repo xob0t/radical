@@ -159,7 +159,7 @@ RADICAL_ICALL("UnityEngine.Object::CurrentThreadIsMainThread()", bool, object_cu
 RADICAL_ICALL("UnityEngine.Object::GetName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               object_get_name, (intptr_t self, ManagedSpanWrapper* ret)) {
     Object* o = object_from_ptr(self);
-    managed::set_out_string(ret, o ? o->effective_name() : std::string());
+    managed::set_out_string(ret, o ? o->effective_name().view() : std::string_view{});
 }
 
 RADICAL_ICALL("UnityEngine.Object::SetName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,

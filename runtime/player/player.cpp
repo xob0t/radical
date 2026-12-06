@@ -2571,6 +2571,19 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         return nullptr;
     }
 
+    // Capture the source root's world pose before script constructors run in Pass 1: if the original is a scene child,
+    // Instantiate(orig) (no parent) and Instantiate(orig, parent, worldPositionStays=true) keep its world pose.
+    bool src_has_parent = false;
+    Vector3 src_world_pos{};
+    Quaternion src_world_rot{0.0f, 0.0f, 0.0f, 1.0f};
+    Vector3 src_world_scale{1.0f, 1.0f, 1.0f};
+    if (Transform* src_root_t = root_go->transform(); src_root_t && src_root_t->parent) {
+        src_has_parent = true;
+        src_world_pos = src_root_t->position();
+        src_world_rot = src_root_t->rotation();
+        src_world_scale = src_root_t->lossy_scale();
+    }
+
     // Pass 1: collect original hierarchy and create cloned GameObjects + Components.
     std::vector<GameObject*> orig_gos;
     collect_hierarchy(root_go, orig_gos);
@@ -2593,6 +2606,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
 
         // A copy: script constructors below may add or destroy components of the source.
         const std::vector<Component*> src_components = src_go->components;
+        if (!src_components.empty()) dst_go->components.reserve(src_components.size());
         for (Component* src_c : src_components) {
             if (!src_c || src_c->destroyed) continue;
             Component* dst_c = nullptr;
@@ -2742,6 +2756,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto it_dt = clone_map.find(src_t);
         if (it_dt == clone_map.end()) continue;
         auto* dst_t = static_cast<Transform*>(it_dt->second);
+        if (!src_t->children.empty()) dst_t->children.reserve(src_t->children.size());
         for (Transform* src_ch : src_t->children) {
             auto it_ch = clone_map.find(src_ch);
             if (it_ch == clone_map.end()) continue;
@@ -2761,11 +2776,20 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 new_root_t->set_position(*pos);
                 new_root_t->set_rotation(*rot);
             } else {
+                if (world_position_stays && src_has_parent) {
+                    new_root_t->set_local_position(src_world_pos);
+                    new_root_t->local_rotation = src_world_rot;
+                    new_root_t->local_scale = src_world_scale;
+                }
                 new_root_t->set_parent(parent, world_position_stays);
             }
         } else if (pos && rot) {
-            new_root_t->local_position = *pos;
+            new_root_t->set_local_position(*pos);
             new_root_t->local_rotation = *rot;
+        } else if (src_has_parent) {
+            new_root_t->set_local_position(src_world_pos);
+            new_root_t->local_rotation = src_world_rot;
+            new_root_t->local_scale = src_world_scale;
         }
     }
     if (!new_root_go->destroyed) new_root_go->refresh_active_in_hierarchy(true);
@@ -3236,7 +3260,7 @@ void for_each_native_ref(Object* o, F&& f) {
             auto* m = static_cast<render::Material*>(o);
             f(m->shader);
             for (const auto& [id, v] : m->props.all())
-                if (v.type == render::PropValue::Type::Texture) f(v.texture);
+                if (render::Texture* t = v.texture()) f(t);
             break;
         }
         default:
@@ -3264,7 +3288,7 @@ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Obj
     }
     for (Object* o : live) for_each_native_ref(o, reach);
     for (const auto& [id, v] : render::global_properties().all())
-        if (v.type == render::PropValue::Type::Texture) reach(v.texture);
+        if (render::Texture* t = v.texture()) reach(t);
     {
         // MaterialPropertyBlocks aren't Objects; collected first, as the block registry is locked during the walk.
         std::vector<Object*> block_textures;

@@ -417,10 +417,12 @@ SerializedFile::MemoryStats SerializedFile::memory_stats() const {
 }
 
 void SerializedFile::shared_read_cache_memory(HeapBytes& bytes, size_t& active_slots) {
-    // The block cache's arena (one block, once made) and how many files hold blocks in it.
+    // The block cache's arena (one block, once made), its scratch read buffer, and how many files hold blocks in it.
     bytes = HeapBytes{};
     const size_t arena = BlockCache::shared().arena_bytes();
     if (arena) bytes.add(arena);
+    const size_t scratch = BlockCache::shared().scratch_bytes();
+    if (scratch) bytes.add(scratch);
     active_slots = BlockCache::shared().owners();
 }
 

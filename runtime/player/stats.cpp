@@ -34,8 +34,12 @@
 #include "render/texture_subst.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
+#ifdef __vita__
+#include "gfx/gxm/gxm.h"
+#endif
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/block_cache.h"
 #include "serialize/pooled_fs.h"
 
 namespace radical::player::stats {
@@ -203,7 +207,7 @@ size_t texture_device_bytes(const gfx::Texture* t) {
 
 void add_property_sheet_bytes(const render::PropertySheet& ps, HeapBytes& h) {
     h.add(ps.all().capacity() * sizeof(std::pair<int32_t, render::PropValue>));
-    for (const auto& kv : ps.all()) h.add(kv.second.array.capacity() * sizeof(float));
+    for (const auto& kv : ps.all()) h.add(kv.second.heap_bytes());
 }
 
 void add_renderer_base_bytes(const render::Renderer* r, HeapBytes& h) { r->add_renderer_memory(h); }
@@ -337,7 +341,7 @@ void add_particle_config_bytes(const particles::SystemConfig& c, HeapBytes& h) {
 
 HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& seen_shared) {
     HeapBytes h;
-    h.add(string_heap_bytes(o->name));
+    if (const void* np = o->name.pool_key(); np && seen_shared.insert(np).second) h.add(o->name.heap_bytes());
     switch (o->class_id) {
         case ClassID::GameObject: {
             const auto* go = static_cast<const GameObject*>(o);
@@ -963,7 +967,20 @@ void frame_end(int frame, double work_seconds) {
         if (frame == f) {
             RLOG("stats", "start-up: frame %d ended %.0f ms after the process started", frame, platform::process_age_ms());
             serialize::log_descriptor_stats(("frame " + std::to_string(frame) + " end").c_str());
+#ifdef __vita__
+            {
+                const gfx::gxm::ShaderCacheStats sc = gfx::gxm::shader_cache_stats();
+                RLOG("shacccg",
+                     "shader cache at frame %d end: %llu precompiled, %llu runtime cache, %llu compiled at run time "
+                     "(%llu misses); libshacccg.suprx %s",
+                     frame, (unsigned long long)sc.precompiled_hits, (unsigned long long)sc.runtime_cache_hits,
+                     (unsigned long long)sc.runtime_compiles, (unsigned long long)sc.misses,
+                     sc.compiler_loaded ? "loaded" : "not loaded");
+                if (frame == 0) gfx::gxm::release_precompiled_cache_buffer();
+            }
+#endif
             profile::log(("frame " + std::to_string(frame) + " end").c_str());
+            if (frame == 0) serialize::BlockCache::shrink_after_startup();
         }
     if (g_window_first < 0) g_window_first = frame;
     g_window.push_back(ms);
@@ -995,6 +1012,17 @@ void run_end() {
     log_memory("end of run");
     render::texture_pack::log_run_end();
     render::texture_subst::log_run_end();
+#ifdef __vita__
+    {
+        const gfx::gxm::ShaderCacheStats sc = gfx::gxm::shader_cache_stats();
+        RLOG("shacccg",
+             "shader cache at end of run: %llu precompiled, %llu runtime cache, %llu compiled at run time "
+             "(%llu misses); libshacccg.suprx %s",
+             (unsigned long long)sc.precompiled_hits, (unsigned long long)sc.runtime_cache_hits,
+             (unsigned long long)sc.runtime_compiles, (unsigned long long)sc.misses,
+             sc.compiler_loaded ? "loaded" : "not loaded");
+    }
+#endif
     end_record();
 }
 
