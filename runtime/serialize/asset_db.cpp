@@ -111,6 +111,13 @@ bool AssetDatabase::load_into(ObjectHandle h, const FieldTable& table, void* out
     if (!h) return false;
     const Program* p = program(h.file, *h.info, table);
     if (!p) return false;
+    struct ScratchTrim {
+        std::vector<uint8_t>& buf;
+        ~ScratchTrim() {
+            constexpr size_t kMaxRetain = 64 * 1024;
+            if (buf.capacity() > kMaxRetain) std::vector<uint8_t>().swap(buf);
+        }
+    } trim{scratch_};
     if (!h.file->read_object(*h.info, scratch_)) return false;
     ByteReader r(scratch_.data(), scratch_.size(), h.file->big_endian());
     if (!p->run(r, out, h.offset())) {
@@ -140,6 +147,13 @@ std::string AssetDatabase::object_name(ObjectHandle h) {
     const TypeLayout& l = h.file->layout(*h.info);
     if (!l.tree || l.tree->find_child(0, "m_Name") == kNoNode) return std::string();
     const Program* p = program(h.file, *h.info, kNameOnly, true);
+    struct ScratchTrim {
+        std::vector<uint8_t>& buf;
+        ~ScratchTrim() {
+            constexpr size_t kMaxRetain = 64 * 1024;
+            if (buf.capacity() > kMaxRetain) std::vector<uint8_t>().swap(buf);
+        }
+    } trim{scratch_};
     if (!p || !h.file->read_object(*h.info, scratch_)) return std::string();
     ByteReader r(scratch_.data(), scratch_.size(), h.file->big_endian());
     std::string name;
@@ -238,10 +252,9 @@ AssetDatabase::MemoryStats AssetDatabase::memory_stats() const {
         auto fm = f->memory_stats();
         m.file_index.add(fm.index);
         m.file_types.add(fm.types);
-        m.file_read_caches.add(fm.read_cache);
-        if (fm.has_read_cache) m.read_cache_files++;
         m.total_indexed_objects += fm.object_count;
     }
+    SerializedFile::shared_read_cache_memory(m.file_read_caches, m.read_cache_files);
     m.schemas = schemas_.memory_bytes();
 
     // std::map node: color + 3 pointers + key/value pair.

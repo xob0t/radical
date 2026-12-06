@@ -36,8 +36,9 @@ RADICAL_ICALL("UnityEngine.Camera::GetAllCamerasCount()", int32_t, camera_get_al
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_main_Injected()", intptr_t, camera_get_main, ()) {
+    static const uint16_t main_tag = intern_tag("MainCamera");
     for (Camera* c : enabled_cameras())
-        if (c->game_object && c->game_object->tag == "MainCamera") return managed::return_object(c);
+        if (c->game_object && c->game_object->tag_id == main_tag) return managed::return_object(c);
     return 0;
 }
 

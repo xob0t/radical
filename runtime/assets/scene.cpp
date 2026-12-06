@@ -23,7 +23,7 @@ namespace {
 namespace ser = serialize;
 namespace u = serialize::unity;
 
-std::unordered_map<const MonoBehaviour*, int32_t> g_execution_order;
+bool g_keep_field_results = false;
 std::unordered_map<const Object*, FieldReadResult> g_field_results;
 
 // The Behaviour header every enabled-able component starts with.
@@ -44,16 +44,16 @@ void attach(ser::ObjectHandle h, const u::PPtr& game_object) {
 }
 
 Object* load_game_object(ser::ObjectHandle h) {
-    const u::GameObject* d = db().get<u::GameObject>(h);
-    if (!d) return nullptr;
+    u::GameObject d;
+    if (!db().load(h, d)) return nullptr;
     auto* go = new GameObject();
-    go->name = d->name;
-    go->layer = int32_t(d->layer);
-    go->active = d->active;
-    go->tag = tag_name(d->tag);
+    go->name = std::move(d.name);
+    go->layer = int32_t(d.layer);
+    go->active = d.active;
+    go->set_tag(tag_name(d.tag));
     go->managed_class = managed::classes.game_object;
     adopt(h, go);
-    for (const u::PPtr& p : d->components) {
+    for (const u::PPtr& p : d.components) {
         Object* o = load(h.file, p);
         auto* c = dynamic_cast<Component*>(o);
         if (!c || !o->is_component()) {
@@ -69,62 +69,62 @@ Object* load_game_object(ser::ObjectHandle h) {
 }
 
 Object* load_transform(ser::ObjectHandle h) {
-    const u::Transform* d = db().get<u::Transform>(h);
-    if (!d) return nullptr;
+    u::Transform d;
+    if (!db().load(h, d)) return nullptr;
     auto* t = new Transform();
     t->managed_class = managed::classes.transform;
-    t->local_position = {d->local_position.x, d->local_position.y, d->local_position.z};
-    t->local_rotation = {d->local_rotation.x, d->local_rotation.y, d->local_rotation.z, d->local_rotation.w};
-    t->local_scale = {d->local_scale.x, d->local_scale.y, d->local_scale.z};
+    t->local_position = {d.local_position.x, d.local_position.y, d.local_position.z};
+    t->local_rotation = {d.local_rotation.x, d.local_rotation.y, d.local_rotation.z, d.local_rotation.w};
+    t->local_scale = {d.local_scale.x, d.local_scale.y, d.local_scale.z};
     adopt(h, t);
-    t->parent = dynamic_cast<Transform*>(load(h.file, d->father));
-    for (const u::PPtr& p : d->children)
+    t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
-    attach(h, d->game_object);
+    attach(h, d.game_object);
     return t;
 }
 
 Object* load_rect_transform(ser::ObjectHandle h) {
-    const u::RectTransform* d = db().get<u::RectTransform>(h);
-    if (!d) return nullptr;
+    u::RectTransform d;
+    if (!db().load(h, d)) return nullptr;
     auto* t = new RectTransform();
     t->managed_class = managed::classes.rect_transform ? managed::classes.rect_transform : managed::classes.transform;
-    t->local_position = {d->local_position.x, d->local_position.y, d->local_position.z};
-    t->local_rotation = {d->local_rotation.x, d->local_rotation.y, d->local_rotation.z, d->local_rotation.w};
-    t->local_scale = {d->local_scale.x, d->local_scale.y, d->local_scale.z};
-    t->anchor_min = {d->anchor_min.x, d->anchor_min.y};
-    t->anchor_max = {d->anchor_max.x, d->anchor_max.y};
-    t->anchored_position = {d->anchored_position.x, d->anchored_position.y};
-    t->size_delta = {d->size_delta.x, d->size_delta.y};
-    t->pivot = {d->pivot.x, d->pivot.y};
+    t->local_position = {d.local_position.x, d.local_position.y, d.local_position.z};
+    t->local_rotation = {d.local_rotation.x, d.local_rotation.y, d.local_rotation.z, d.local_rotation.w};
+    t->local_scale = {d.local_scale.x, d.local_scale.y, d.local_scale.z};
+    t->anchor_min = {d.anchor_min.x, d.anchor_min.y};
+    t->anchor_max = {d.anchor_max.x, d.anchor_max.y};
+    t->anchored_position = {d.anchored_position.x, d.anchored_position.y};
+    t->size_delta = {d.size_delta.x, d.size_delta.y};
+    t->pivot = {d.pivot.x, d.pivot.y};
     adopt(h, t);
-    t->parent = dynamic_cast<Transform*>(load(h.file, d->father));
-    for (const u::PPtr& p : d->children)
+    t->parent = dynamic_cast<Transform*>(load(h.file, d.father));
+    for (const u::PPtr& p : d.children)
         if (auto* c = dynamic_cast<Transform*>(load(h.file, p))) t->children.push_back(c);
-    attach(h, d->game_object);
+    attach(h, d.game_object);
     return t;
 }
 
 Object* load_camera(ser::ObjectHandle h) {
-    const u::Camera* d = db().get<u::Camera>(h);
-    if (!d) return nullptr;
+    u::Camera d;
+    if (!db().load(h, d)) return nullptr;
     auto* c = new Camera();
     c->managed_class = managed::classes.camera;
-    c->enabled = d->enabled;
-    c->clear_flags = int32_t(d->clear_flags);
-    c->background = {d->background_color.r, d->background_color.g, d->background_color.b, d->background_color.a};
-    c->rect = {d->viewport_rect.x, d->viewport_rect.y, d->viewport_rect.width, d->viewport_rect.height};
-    c->near_clip = d->near_clip;
-    c->far_clip = d->far_clip;
-    c->field_of_view = d->field_of_view > 0.0f ? d->field_of_view : 60.0f;
-    c->orthographic = d->orthographic;
-    c->orthographic_size = d->orthographic_size;
-    c->depth = d->depth;
-    c->culling_mask = d->culling_mask;
-    c->allow_hdr = d->allow_hdr;
+    c->enabled = d.enabled;
+    c->clear_flags = int32_t(d.clear_flags);
+    c->background = {d.background_color.r, d.background_color.g, d.background_color.b, d.background_color.a};
+    c->rect = {d.viewport_rect.x, d.viewport_rect.y, d.viewport_rect.width, d.viewport_rect.height};
+    c->near_clip = d.near_clip;
+    c->far_clip = d.far_clip;
+    c->field_of_view = d.field_of_view > 0.0f ? d.field_of_view : 60.0f;
+    c->orthographic = d.orthographic;
+    c->orthographic_size = d.orthographic_size;
+    c->depth = d.depth;
+    c->culling_mask = d.culling_mask;
+    c->allow_hdr = d.allow_hdr;
     adopt(h, c);
-    c->target_texture = load(h.file, d->target_texture);
-    attach(h, d->game_object);
+    c->target_texture = load(h.file, d.target_texture);
+    attach(h, d.game_object);
     return c;
 }
 
@@ -140,28 +140,28 @@ Object* load_audio_listener(ser::ObjectHandle h) {
 }
 
 Object* load_playable_director(ser::ObjectHandle h) {
-    const u::PlayableDirector* d = db().get<u::PlayableDirector>(h);
-    if (!d) return nullptr;
+    u::PlayableDirector d;
+    if (!db().load(h, d)) return nullptr;
     auto* pd = new PlayableDirector();
     pd->managed_class = engine_class(320);
-    pd->enabled = d->enabled;
-    pd->initial_state = d->initial_state;
-    pd->wrap_mode = d->wrap_mode;
-    pd->update_mode = d->update_mode;
-    pd->initial_time = d->initial_time;
-    pd->time = d->initial_time;
+    pd->enabled = d.enabled;
+    pd->initial_state = d.initial_state;
+    pd->wrap_mode = d.wrap_mode;
+    pd->update_mode = d.update_mode;
+    pd->initial_time = d.initial_time;
+    pd->time = d.initial_time;
     adopt(h, pd);
-    pd->set_playable_asset(load(h.file, d->playable_asset));
-    for (const u::PlayableDirector::Binding& b : d->scene_bindings) {
+    pd->set_playable_asset(load(h.file, d.playable_asset));
+    for (const u::PlayableDirector::Binding& b : d.scene_bindings) {
         Object* k = load(h.file, b.key);
         Object* v = load(h.file, b.value);
         if (k || v) pd->scene_bindings.push_back({k ? k->instance_id : 0, v ? v->instance_id : 0});
     }
-    for (const u::PlayableDirector::ExposedReference& e : d->exposed_references.references) {
+    for (const u::PlayableDirector::ExposedReference& e : d.exposed_references.references) {
         Object* v = load(h.file, e.value);
         pd->exposed_references.push_back({serialized_property_name_id(e.name), v ? v->instance_id : 0});
     }
-    attach(h, d->game_object);
+    attach(h, d.game_object);
     return pd;
 }
 
@@ -218,20 +218,21 @@ Object* load_animator(ser::ObjectHandle h) {
 }
 
 Object* load_mono_behaviour(ser::ObjectHandle h) {
-    const u::MonoBehaviour* d = db().get<u::MonoBehaviour>(h);
-    if (!d) return nullptr;
-    auto* script = dynamic_cast<MonoScript*>(load(h.file, d->script));
+    u::MonoBehaviour d;
+    if (!db().load(h, d)) return nullptr;
+    auto* script = dynamic_cast<MonoScript*>(load(h.file, d.script));
     if (!script || !script->script_class) {
         // Unity keeps a behaviour whose script is missing, without an instance.
         RWARN("scene", "%s path id %lld: MonoBehaviour with a missing script (%s)", h.file->name().c_str(),
               (long long)h.info->path_id, script ? script->name.c_str() : "no MonoScript");
         auto* p = new Placeholder();
         p->serialized_class_id = h.class_id();
-        p->component = !d->game_object.null();
+        p->component = !d.game_object.null();
         p->managed_class = managed::classes.mono_behaviour;
-        p->name = d->name;
+        p->name = std::move(d.name);
+        std::vector<uint8_t>().swap(d.raw);
         adopt(h, p);
-        attach(h, d->game_object);
+        attach(h, d.game_object);
         return p;
     }
     Il2CppClass* klass = script->script_class;
@@ -240,11 +241,10 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
         RLOG("scene", "%s path id %lld: %s is not a MonoBehaviour (a ScriptableObject asset); no messages are sent to it",
              h.file->name().c_str(), (long long)h.info->path_id, cname.c_str());
     auto* mb = new MonoBehaviour();
-    mb->enabled = d->enabled;
-    mb->name = d->name;
+    mb->enabled = d.enabled;
+    mb->name = std::move(d.name);
     mb->execution_order = script->execution_order;
     adopt(h, mb);
-    g_execution_order[mb] = script->execution_order;
 
     // Unity constructs script instances (field initialisers run), then reads the fields over them.
     Il2CppObject* obj = il2cpp::il2cpp_object_new(klass);
@@ -259,10 +259,13 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
         icalls::set_phase(phase_before);
     }
     std::string what = cname + " (" + h.file->name() + " path id " + std::to_string(h.info->path_id) + ")";
-    FieldReadResult fr = read_managed_fields(obj, klass, d->raw.data(), d->raw.size(), h.file, what);
-    RLOG("fields", "%s: %zu of %zu bytes, %zu fields%s%s", what.c_str(), fr.consumed, d->raw.size(), fr.fields,
+    const size_t raw_size = d.raw.size();
+    FieldReadResult fr = read_managed_fields(obj, klass, d.raw.data(), raw_size, h.file, what);
+    // Free raw serialized bytes before invoking ScriptableObject.OnEnable or recursively attaching the GameObject.
+    std::vector<uint8_t>().swap(d.raw);
+    RLOG("fields", "%s: %zu of %zu bytes, %zu fields%s%s", what.c_str(), fr.consumed, raw_size, fr.fields,
          fr.summary.empty() ? "" : ": ", fr.summary.c_str());
-    g_field_results[mb] = fr;
+    if (g_keep_field_results) g_field_results[mb] = std::move(fr);
     if (!managed::is_subclass(klass, managed::classes.mono_behaviour)) {
         // ScriptableObject asset loaded from data: Unity invokes OnEnable once deserialized.
         const MethodInfo* on_enable = nullptr;
@@ -286,7 +289,7 @@ Object* load_mono_behaviour(ser::ObjectHandle h) {
             icalls::set_phase(phase_before);
         }
     }
-    attach(h, d->game_object);
+    attach(h, d.game_object);
     return mb;
 }
 
@@ -345,11 +348,16 @@ bool load_scene(int index, LoadedScene& out) {
                      (c->managed_class ? managed::class_full_name(c->managed_class) : class_id_name(c->class_id));
         Transform* t = go->transform();
         RLOG("scene", "  '%s' id %d %s layer %d tag %s pos (%g, %g, %g)%s: %s", go->name.c_str(), go->instance_id,
-             go->active ? "active" : "inactive", go->layer, go->tag.c_str(), t ? t->local_position.x : 0.0f,
+             go->active ? "active" : "inactive", go->layer, go->tag().c_str(), t ? t->local_position.x : 0.0f,
              t ? t->local_position.y : 0.0f, t ? t->local_position.z : 0.0f,
              t && t->parent && t->parent->game_object ? (" parent '" + t->parent->game_object->name + "'").c_str() : "", comps.c_str());
     }
     return true;
+}
+
+void set_keep_field_results(bool keep) {
+    g_keep_field_results = keep;
+    if (!keep) std::unordered_map<const Object*, FieldReadResult>().swap(g_field_results);
 }
 
 const FieldReadResult* field_result(const Object* mb) {
@@ -358,27 +366,25 @@ const FieldReadResult* field_result(const Object* mb) {
 }
 
 int32_t execution_order(const MonoBehaviour* mb) {
-    auto it = g_execution_order.find(mb);
-    return it == g_execution_order.end() ? 0 : it->second;
+    return mb ? mb->execution_order : 0;
 }
 
 void forget_scene_metadata(const Object* o) {
     if (!o) return;
-    g_field_results.erase(o);
-    if (o->class_id == ClassID::MonoBehaviour)
-        g_execution_order.erase(static_cast<const MonoBehaviour*>(o));
+    if (!g_field_results.empty()) g_field_results.erase(o);
 }
 
 void scene_metadata_memory(HeapBytes& field_results, HeapBytes& exec_order, size_t& field_result_count) {
     field_result_count = g_field_results.size();
-    field_results.add(g_field_results.bucket_count() * sizeof(void*));
-    for (const auto& kv : g_field_results) {
-        field_results.add(sizeof(void*) + sizeof(std::pair<const Object* const, FieldReadResult>));
-        field_results.add(string_heap_bytes(kv.second.summary));
-        field_results.add(string_heap_bytes(kv.second.error));
+    if (!g_field_results.empty() || g_field_results.bucket_count() > 0) {
+        field_results.add(g_field_results.bucket_count() * sizeof(void*));
+        for (const auto& kv : g_field_results) {
+            field_results.add(sizeof(void*) + sizeof(std::pair<const Object* const, FieldReadResult>));
+            field_results.add(string_heap_bytes(kv.second.summary));
+            field_results.add(string_heap_bytes(kv.second.error));
+        }
     }
-    exec_order.add(g_execution_order.bucket_count() * sizeof(void*));
-    exec_order.add_repeated(g_execution_order.size(), sizeof(void*) + sizeof(std::pair<const MonoBehaviour* const, int32_t>));
+    (void)exec_order;
 }
 
 }  // namespace radical::assets

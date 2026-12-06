@@ -27,7 +27,42 @@ uint32_t be32(const uint8_t* p) {
 // Unity's MonoBehaviour class id: its types carry a script id hash.
 constexpr int32_t kMonoBehaviour = 114;
 
+// Bounded process-wide LRU pool for small-object read-ahead windows across all SerializedFiles
+// (caps read-cache memory at 4 * 256 KiB = 1 MiB regardless of how many files are touched).
+struct ReadCacheSlot {
+    const SerializedFile* owner = nullptr;
+    uint64_t start = 0;
+    size_t len = 0;
+    uint64_t lru = 0;
+    std::vector<uint8_t> buf;
+};
+
+struct ReadCachePool {
+    static constexpr size_t kSlots = 4;
+    std::mutex mu;
+    uint64_t tick = 0;
+    ReadCacheSlot slots[kSlots];
+};
+
+ReadCachePool& read_cache_pool() {
+    static ReadCachePool pool;
+    return pool;
+}
+
 }  // namespace
+
+SerializedFile::~SerializedFile() {
+    ReadCachePool& pool = read_cache_pool();
+    std::lock_guard<std::mutex> lock(pool.mu);
+    for (ReadCacheSlot& s : pool.slots) {
+        if (s.owner == this) {
+            s.owner = nullptr;
+            s.start = 0;
+            s.len = 0;
+            s.lru = 0;
+        }
+    }
+}
 
 bool SerializedFile::looks_serialized(IFile& file) {
     uint8_t h[48];
@@ -314,21 +349,42 @@ bool SerializedFile::read_range(uint64_t offset, void* dst, size_t len) const {
     constexpr size_t kMaxBuffered = 32 * 1024;
     constexpr uint64_t kAlign = 16 * 1024;
     if (len > kMaxBuffered) return file_->read(offset, dst, len);
-    std::lock_guard<std::mutex> lock(read_cache_mutex_);
-    if (offset < cache_start_ || offset - cache_start_ > cache_len_ ||
-        len > cache_len_ - size_t(offset - cache_start_)) {
-        const uint64_t fill_start = offset & ~(kAlign - 1);
-        const uint64_t avail = total - fill_start;
-        const size_t chunk = avail < kWindow ? size_t(avail) : kWindow;
-        read_cache_.resize(chunk);
-        if (!file_->read(fill_start, read_cache_.data(), chunk)) {
-            cache_len_ = 0;
-            return false;
+
+    ReadCachePool& pool = read_cache_pool();
+    std::lock_guard<std::mutex> lock(pool.mu);
+    ReadCacheSlot* own_slot = nullptr;
+    ReadCacheSlot* victim = &pool.slots[0];
+    for (ReadCacheSlot& s : pool.slots) {
+        if (s.owner == this) {
+            own_slot = &s;
+            if (s.len > 0 && offset >= s.start && offset - s.start <= s.len &&
+                len <= s.len - size_t(offset - s.start)) {
+                s.lru = ++pool.tick;
+                std::memcpy(dst, s.buf.data() + size_t(offset - s.start), len);
+                return true;
+            }
         }
-        cache_start_ = fill_start;
-        cache_len_ = chunk;
+        if (victim->owner != nullptr && (s.owner == nullptr || s.lru < victim->lru)) victim = &s;
     }
-    std::memcpy(dst, read_cache_.data() + size_t(offset - cache_start_), len);
+
+    // Prefer reusing this file's existing slot so one file seeking never evicts other hot files.
+    ReadCacheSlot* slot = own_slot ? own_slot : victim;
+    const uint64_t fill_start = offset & ~(kAlign - 1);
+    const uint64_t avail = total - fill_start;
+    const size_t chunk = avail < kWindow ? size_t(avail) : kWindow;
+    slot->buf.resize(chunk);
+    if (!file_->read(fill_start, slot->buf.data(), chunk)) {
+        slot->owner = nullptr;
+        slot->start = 0;
+        slot->len = 0;
+        slot->lru = 0;
+        return false;
+    }
+    slot->owner = this;
+    slot->start = fill_start;
+    slot->len = chunk;
+    slot->lru = ++pool.tick;
+    std::memcpy(dst, slot->buf.data() + size_t(offset - fill_start), len);
     return true;
 }
 
@@ -422,12 +478,26 @@ SerializedFile::MemoryStats SerializedFile::memory_stats() const {
     m.types.add(layouts_by_class_.bucket_count() * sizeof(void*));
     m.types.add_repeated(layouts_by_class_.size(), sizeof(void*) + sizeof(std::pair<const int32_t, TypeLayout>));
 
-    std::lock_guard<std::mutex> lock(read_cache_mutex_);
-    if (read_cache_.capacity() > 0) {
-        m.has_read_cache = true;
-        m.read_cache.add(read_cache_.capacity());
+    ReadCachePool& pool = read_cache_pool();
+    std::lock_guard<std::mutex> lock(pool.mu);
+    for (const ReadCacheSlot& s : pool.slots) {
+        if (s.owner == this && s.buf.capacity() > 0) {
+            m.has_read_cache = true;
+            m.read_cache.add(s.buf.capacity());
+        }
     }
     return m;
+}
+
+void SerializedFile::shared_read_cache_memory(HeapBytes& bytes, size_t& active_slots) {
+    bytes = HeapBytes{};
+    active_slots = 0;
+    ReadCachePool& pool = read_cache_pool();
+    std::lock_guard<std::mutex> lock(pool.mu);
+    for (const ReadCacheSlot& s : pool.slots) {
+        if (s.buf.capacity() > 0) bytes.add(s.buf.capacity());
+        if (s.owner != nullptr && s.len > 0) active_slots++;
+    }
 }
 
 }  // namespace radical::serialize

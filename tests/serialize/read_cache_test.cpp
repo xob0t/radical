@@ -244,6 +244,27 @@ int main() {
         }
     }
 
+    // Shared bounded read cache across many SerializedFiles: memory stays <= 4 * 256 KiB.
+    {
+        std::vector<std::unique_ptr<SerializedFile>> files;
+        for (int i = 0; i < 8; i++) {
+            std::string ferr;
+            auto f = SerializedFile::open(std::make_unique<CountingFile>(bytes, nullptr),
+                                          "multi" + std::to_string(i) + ".assets", nullptr, &ferr);
+            expect(f != nullptr, "open multi file for shared cache bound check");
+            if (f) {
+                const ObjectInfo* oi = f->find(1);
+                expect(oi && f->read_object(*oi, buf) && buf.size() == kSmallSize, "read from multi file");
+                files.push_back(std::move(f));
+            }
+        }
+        radical::HeapBytes shared_bytes;
+        size_t active_slots = 0;
+        SerializedFile::shared_read_cache_memory(shared_bytes, active_slots);
+        expect(active_slots <= 4, "shared read cache holds at most 4 active slots across 8 files");
+        expect(shared_bytes.requested <= 4 * 256 * 1024, "shared read cache memory stays <= 1 MiB");
+    }
+
     std::printf("serialize read cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
