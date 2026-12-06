@@ -203,7 +203,7 @@ size_t texture_device_bytes(const gfx::Texture* t) {
 
 void add_property_sheet_bytes(const render::PropertySheet& ps, HeapBytes& h) {
     h.add(ps.all().capacity() * sizeof(std::pair<int32_t, render::PropValue>));
-    for (const auto& kv : ps.all()) h.add(kv.second.array.capacity() * sizeof(float));
+    for (const auto& kv : ps.all()) h.add(kv.second.heap_bytes());
 }
 
 void add_renderer_base_bytes(const render::Renderer* r, HeapBytes& h) { r->add_renderer_memory(h); }
@@ -337,7 +337,7 @@ void add_particle_config_bytes(const particles::SystemConfig& c, HeapBytes& h) {
 
 HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& seen_shared) {
     HeapBytes h;
-    h.add(string_heap_bytes(o->name));
+    if (const void* np = o->name.pool_key(); np && seen_shared.insert(np).second) h.add(o->name.heap_bytes());
     switch (o->class_id) {
         case ClassID::GameObject: {
             const auto* go = static_cast<const GameObject*>(o);

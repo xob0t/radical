@@ -189,7 +189,7 @@ int main() {
             auto* fo = static_cast<FakeObject*>(obj);
             if (!fm || !fo || !fo->native) return nullptr;
             if (std::strcmp(fm->name, "OnPing") == 0) {
-                g_calls.push_back(fo->native->game_object ? fo->native->game_object->name : "?");
+                g_calls.push_back(fo->native->game_object ? fo->native->game_object->name.str() : "?");
                 if (g_reparent_on_ping && fo->native->game_object && fo->native->game_object->transform() == g_reparent_on_ping)
                     g_reparent_on_ping->set_parent(nullptr);
             } else if (std::strcmp(fm->name, "RaiseCancellation") == 0) {
