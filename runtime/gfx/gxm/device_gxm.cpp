@@ -483,6 +483,13 @@ public:
     bool read_pixels(Texture* t, int x, int y, int width, int height, std::vector<uint8_t>& rgba) override;
     void copy_texture(Texture* src, Texture* dst) override;
 
+    bool gpu_profiling() const override { return gpu_profile_enabled_; }
+    void gpu_frame_begin(int frame) override;
+    void gpu_stage_begin(GpuStage stage) override;
+    void gpu_stage_end(GpuStage stage) override;
+    void gpu_frame_end() override;
+    void gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush = false) override;
+
     // Called when a texture or buffer goes away: its memory is freed once no draw reads it.
     void retire(Allocation a, uint64_t scene);
     void free_now(Allocation a);
@@ -626,6 +633,22 @@ private:
     size_t buffer_bytes_ = 0;   // live + retired vertex/index buffer allocations, tracked directly
 
     size_t draws_ = 0, scenes_ = 0;
+
+    // Opt-in GXM CPU stage & per-draw profiling (RADICAL_GPU_PROFILE=1).
+    bool gpu_profile_enabled_ = false;
+    bool gpu_frame_active_ = false;
+    int gpu_frame_num_ = -1;
+    double gpu_frame_start_ = 0.0;
+    Counters gpu_start_counters_{};
+    float gpu_stage_ms_[int(GpuStage::Count)] = {};
+    GpuStage gpu_open_stage_ = GpuStage::Frame;
+    int gpu_stage_depth_ = 0;
+    double gpu_stage_start_ = 0.0;
+    std::vector<GpuFrameTiming> gpu_completed_;
+    double gxm_t_scene_ = 0.0, gxm_t_patch_ = 0.0, gxm_t_state_ = 0.0;
+    double gxm_t_uniforms_ = 0.0, gxm_t_textures_ = 0.0, gxm_t_draw_ = 0.0;
+    uint64_t gxm_profile_draws_ = 0, gxm_profile_scenes_ = 0;
+    bool gxm_profile_logged_ = false;
 };
 
 GxmDevice* g_device = nullptr;
@@ -816,6 +839,10 @@ bool GxmDevice::init() {
             if (cr < 0) RWARN("gxm", "sceCommonDialogSetConfigParam failed: 0x%08x", unsigned(cr));
             common_dialog_configured = true;
         }
+    }
+    if (const char* gp = std::getenv("RADICAL_GPU_PROFILE"); gp && std::strcmp(gp, "1") == 0) {
+        gpu_profile_enabled_ = true;
+        RLOG("gxm", "GPU/GXM profiling on (RADICAL_GPU_PROFILE=1)");
     }
     gxm::MemoryStats ms = stats();
     RLOG("gxm", "GXM ready: display 3 x %dx%d in CDRAM, %.1f MiB fixed; shader compiler %s", kDisplayWidth,
@@ -1645,10 +1672,16 @@ void GxmDevice::begin_scene(bool readback_sync) {
         sceGxmDepthStencilSurfaceSetForceLoadMode(keep_surface, loads ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED
                                                                       : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
     }
+    const double t_begin = gpu_profile_enabled_ && !readback_sync ? platform::now() : 0.0;
     int r = sceGxmBeginScene(ctx_, 0, rt, nullptr, nullptr, sync, cs, ds);
+    if (gpu_profile_enabled_ && !readback_sync) gxm_t_scene_ += platform::now() - t_begin;
     if (r < 0) {
         RERROR("gxm", "sceGxmBeginScene failed: 0x%08x", unsigned(r));
         return;
+    }
+    if (!readback_sync) {
+        counters().rt_switches++;
+        if (gpu_profile_enabled_) gxm_profile_scenes_++;
     }
     in_scene_ = true;
     scene_color_ = color_;
@@ -1669,7 +1702,9 @@ bool GxmDevice::end_scene() {
     SceGxmNotification n;
     n.address = fence_word_;
     n.value = uint32_t(scene_number_);
+    const double t_end = gpu_profile_enabled_ ? platform::now() : 0.0;
     int r = sceGxmEndScene(ctx_, nullptr, &n);
+    if (gpu_profile_enabled_) gxm_t_scene_ += platform::now() - t_end;
     in_scene_ = false;
     scene_color_ = nullptr;
     scene_depth_ = nullptr;
@@ -1984,10 +2019,14 @@ void GxmDevice::draw(const DrawCall& c) {
     if (c.state.stencil.enabled) keep_stencil();
     begin_scene();
     if (!in_scene_) return;
+    const bool prof = gpu_profile_enabled_;
+    const double t0 = prof ? platform::now() : 0.0;
     bool missing = false;
     int stream_of[17];
     SceGxmVertexProgram* vp = vertex_program(vs, c, index32, missing, stream_of);
     SceGxmFragmentProgram* fp = fragment_program(ps, vs, c.state.blend);
+    const double t1 = prof ? platform::now() : 0.0;
+    if (prof) gxm_t_patch_ += t1 - t0;
     if (!vp || !fp) return;
     sceGxmSetVertexProgram(ctx_, vp);
     sceGxmSetFragmentProgram(ctx_, fp);
@@ -2020,13 +2059,17 @@ void GxmDevice::draw(const DrawCall& c) {
         mode = SCE_GXM_POLYGON_MODE_POINT;
     }
     sceGxmSetFrontPolygonMode(ctx_, mode);
+    const size_t stencil_before = stencil_state_calls_;
     set_stencil(&st.stencil, st.front_ccw, zfunc, zwrite, int(st.offset_factor), int(st.offset_units), mode);
+    counters().state_changes += 7 + (stencil_state_calls_ != stencil_before ? 1 : 0);
     if (scene_keep_) {
         if (scene_keep_->depth_lost || scene_keep_->stencil_lost)
             check_lost(zfunc != SCE_GXM_DEPTH_FUNC_ALWAYS && zfunc != SCE_GXM_DEPTH_FUNC_NEVER,
                        scene_stencil_ && stencil_reads(st.stencil));
         if (zwrite) scene_keep_->depth_live = true;
     }
+    const double t2 = prof ? platform::now() : 0.0;
+    if (prof) gxm_t_state_ += t2 - t1;
 
     // Constants: each GXP uniform from its slot's bytes.
     for (int s = 0; s < 2; s++) {
@@ -2041,6 +2084,7 @@ void GxmDevice::draw(const DrawCall& c) {
                 RERROR("gxm", "reserving the %s uniforms failed: 0x%08x; draw skipped", s == 0 ? "vertex" : "fragment", unsigned(r));
             return;
         }
+        counters().cb_uploads++;
         std::memset(ub, 0, p->default_uniform_bytes);
         for (const GxmProgram::Uniform& u : p->uniforms) {
             if (u.slot < 0 || u.slot >= kSlots) continue;
@@ -2054,6 +2098,8 @@ void GxmDevice::draw(const DrawCall& c) {
             }
         }
     }
+    const double t3 = prof ? platform::now() : 0.0;
+    if (prof) gxm_t_uniforms_ += t3 - t2;
     // Textures, each with its sampler's state.
     for (int s = 0; s < 2; s++) {
         GxmProgram* p = s == 0 ? vs : ps;
@@ -2075,14 +2121,18 @@ void GxmDevice::draw(const DrawCall& c) {
                 sceGxmTextureSetVAddrMode(&tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
             if (s == 0) sceGxmSetVertexTexture(ctx_, sm.unit, &tex);
             else sceGxmSetFragmentTexture(ctx_, sm.unit, &tex);
+            counters().texture_binds++;
         }
     }
+    const double t4 = prof ? platform::now() : 0.0;
+    if (prof) gxm_t_textures_ += t4 - t3;
 
     // Streams, moved to the base vertex (GXM has no base-vertex parameter).
     for (unsigned g = 0; g < 17 && stream_of[g] >= 0; g++) {
         int cs = stream_of[g];
         if (cs == 16) {
             sceGxmSetVertexStream(ctx_, g, default_attribs_);
+            counters().state_changes++;
             continue;
         }
         auto* b = static_cast<GxmBuffer*>(c.streams[cs].buffer);
@@ -2090,9 +2140,14 @@ void GxmDevice::draw(const DrawCall& c) {
         b->last_use = scene_number_;
         int64_t off = int64_t(c.streams[cs].offset) + int64_t(c.base_vertex) * int64_t(c.streams[cs].stride);
         sceGxmSetVertexStream(ctx_, g, b->base + off);
+        counters().state_changes++;
     }
     if (ib) ib->last_use = scene_number_;
     int r = sceGxmDraw(ctx_, prim, ifmt, indices, count);
+    if (prof) {
+        gxm_t_draw_ += platform::now() - t4;
+        gxm_profile_draws_++;
+    }
     if (r < 0) {
         static int errors = 0;
         if (errors++ < 8) RERROR("gxm", "sceGxmDraw failed: 0x%08x", unsigned(r));
@@ -2240,6 +2295,7 @@ void GxmDevice::copy_texture(Texture* s, Texture* d) {
     auto* src = static_cast<GxmTexture*>(s);
     auto* dst = static_cast<GxmTexture*>(d);
     if (!src || !dst || !src->mem || !dst->mem || src->swizzled != dst->swizzled) return;
+    counters().copies++;
     if (!finish()) return;  // the GPU may still use them
     if (src->swizzled || !src->stride || !dst->stride) {
         std::memcpy(dst->mem.ptr, src->mem.ptr, std::min(src->mem.size, dst->mem.size));
@@ -2248,6 +2304,83 @@ void GxmDevice::copy_texture(Texture* s, Texture* d) {
     size_t row = std::min(src->stride, dst->stride);
     for (int y = 0; y < std::min(src->desc.height, dst->desc.height); y++)
         std::memcpy(dst->mem.ptr + size_t(y) * dst->stride, src->mem.ptr + size_t(y) * src->stride, row);
+}
+
+void GxmDevice::gpu_frame_begin(int frame) {
+    if (!gpu_profile_enabled_ || gpu_frame_active_) return;
+    gpu_frame_active_ = true;
+    gpu_frame_num_ = frame;
+    gpu_frame_start_ = platform::now();
+    gpu_start_counters_ = counters();
+    std::memset(gpu_stage_ms_, 0, sizeof gpu_stage_ms_);
+    gpu_stage_depth_ = 0;
+}
+
+void GxmDevice::gpu_stage_begin(GpuStage stage) {
+    if (!gpu_profile_enabled_ || !gpu_frame_active_) return;
+    if (gpu_stage_depth_ == 0) {
+        gpu_open_stage_ = stage;
+        gpu_stage_start_ = platform::now();
+    }
+    gpu_stage_depth_++;
+}
+
+void GxmDevice::gpu_stage_end(GpuStage stage) {
+    if (!gpu_profile_enabled_ || !gpu_frame_active_ || gpu_stage_depth_ <= 0) return;
+    gpu_stage_depth_--;
+    if (gpu_stage_depth_ == 0 && gpu_open_stage_ == stage) {
+        const int idx = int(stage);
+        if (idx >= 0 && idx < int(GpuStage::Count))
+            gpu_stage_ms_[idx] += float((platform::now() - gpu_stage_start_) * 1000.0);
+    }
+}
+
+void GxmDevice::gpu_frame_end() {
+    if (!gpu_profile_enabled_ || !gpu_frame_active_) return;
+    const double now = platform::now();
+    if (gpu_stage_depth_ > 0) {
+        const int idx = int(gpu_open_stage_);
+        if (idx >= 0 && idx < int(GpuStage::Count))
+            gpu_stage_ms_[idx] += float((now - gpu_stage_start_) * 1000.0);
+        gpu_stage_depth_ = 0;
+    }
+    GpuFrameTiming row;
+    row.frame = gpu_frame_num_;
+    for (int i = 0; i < int(GpuStage::Count); i++) row.stage_ms[i] = gpu_stage_ms_[i];
+    row.stage_ms[int(GpuStage::Frame)] = float((now - gpu_frame_start_) * 1000.0);
+    const Counters& end = counters();
+    row.draws = uint32_t(end.draws - gpu_start_counters_.draws);
+    row.rt_switches = uint32_t(end.rt_switches - gpu_start_counters_.rt_switches);
+    row.state_changes = uint32_t(end.state_changes - gpu_start_counters_.state_changes);
+    row.texture_binds = uint32_t(end.texture_binds - gpu_start_counters_.texture_binds);
+    row.cb_uploads = uint32_t(end.cb_uploads - gpu_start_counters_.cb_uploads);
+    row.copies = uint32_t(end.copies - gpu_start_counters_.copies);
+    gpu_completed_.push_back(row);
+    gpu_frame_active_ = false;
+}
+
+void GxmDevice::gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush) {
+    if (!gpu_profile_enabled_) return;
+    if (!gpu_completed_.empty()) {
+        out.insert(out.end(), gpu_completed_.begin(), gpu_completed_.end());
+        gpu_completed_.clear();
+    }
+    if (flush && !gxm_profile_logged_ && gxm_profile_draws_ > 0) {
+        gxm_profile_logged_ = true;
+        const double inv_d = 1e6 / double(gxm_profile_draws_);
+        const double inv_s = gxm_profile_scenes_ ? 1e6 / double(gxm_profile_scenes_) : 0.0;
+        const double draw_total_ms =
+            (gxm_t_patch_ + gxm_t_state_ + gxm_t_uniforms_ + gxm_t_textures_ + gxm_t_draw_) * 1000.0;
+        RLOG("gxm-profile",
+             "%llu draws (%.1f ms total, %.1f us/draw): patch %.1f ms (%.1f us), state %.1f ms (%.1f us), "
+             "uniforms %.1f ms (%.1f us), textures %.1f ms (%.1f us), vstream+draw %.1f ms (%.1f us); "
+             "%llu scenes: begin+end %.1f ms (%.1f us/scene)",
+             (unsigned long long)gxm_profile_draws_, draw_total_ms, draw_total_ms * 1000.0 / double(gxm_profile_draws_),
+             gxm_t_patch_ * 1000.0, gxm_t_patch_ * inv_d, gxm_t_state_ * 1000.0, gxm_t_state_ * inv_d,
+             gxm_t_uniforms_ * 1000.0, gxm_t_uniforms_ * inv_d, gxm_t_textures_ * 1000.0, gxm_t_textures_ * inv_d,
+             gxm_t_draw_ * 1000.0, gxm_t_draw_ * inv_d, (unsigned long long)gxm_profile_scenes_,
+             gxm_t_scene_ * 1000.0, gxm_t_scene_ * inv_s);
+    }
 }
 
 gxm::MemoryStats GxmDevice::stats() const {

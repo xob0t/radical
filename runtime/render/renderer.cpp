@@ -1962,7 +1962,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     gfx::Device* dev = device();
     if (dev && !dev->pump_events()) player::state.quit_requested = true;
     make_rings(dev);
-    prepare_canvases();
+    {
+        static profile::Counter* const c_prep_canv = profile::counter("render: prepare_canvases");
+        profile::Scope sc(c_prep_canv);
+        prepare_canvases();
+    }
     std::vector<Camera*> cams;
     cams.reserve(cameras.size());
     for (Camera* c : cameras)
@@ -2155,7 +2159,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             int cf = cam->clear_flags;
             if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
             else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
-            draw_items(cam, items);
+            if (!items.empty()) {
+                static profile::Counter* const c_draw_items = profile::counter("render: draw_items");
+                profile::Scope sc(c_draw_items);
+                draw_items(cam, items);
+            }
             render_camera_scene_components(cam, particle_bounds_stamp);
             if (!scene) drew_to_backbuffer = true;
         }
@@ -2205,6 +2213,8 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
                     final_out = screen_accum;
                 }
             }
+            static profile::Counter* const c_img_fx = profile::counter("render: image_effects");
+            profile::Scope sc_fx(c_img_fx);
             RenderTexture* in = src;
             for (int i = 0; i < effects; i++) {
                 if (!in || in->is_destroyed()) break;
@@ -2255,6 +2265,8 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     g_active = saved_active;
     bind_device_target(g_active);
     if (dev) {
+        static profile::Counter* const c_overlay = profile::counter("render: overlay_canvases");
+        profile::Scope sc_ov(c_overlay);
         gfx::ScopedGpuStage gpu_ui(dev, gfx::Device::GpuStage::UiCanvas);
         render_overlay_canvases();
     }
@@ -2262,7 +2274,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     if (dev && dev->gpu_profiling()) dev->gpu_frame_end();
     capture_render_shots(cams);
     if (g_render_probe_hooks.after_cameras) g_render_probe_hooks.after_cameras(cams, hooks);
-    if (dev) dev->present(player::present_interval());
+    if (dev) {
+        static profile::Counter* const c_present = profile::counter("render: present");
+        profile::Scope sc_pres(c_present);
+        dev->present(player::present_interval());
+    }
     rings_end_frame(dev);
     geometry::end_frame(g_frame);
     // Items for no particular camera live for the frame.

@@ -625,6 +625,7 @@ void log_gc() {
 // resume watch (watch_resume) applies them again; with RADICAL_VITA_CLOCKS=system it only logs what they read.
 constexpr int kCpuMHz = 444, kGpuMHz = 222, kGpuXbarMHz = 166;
 bool g_system_clocks = false;
+int g_gpu_mhz = kGpuMHz;
 
 void apply_clocks(const char* when) {
     if (g_system_clocks) {
@@ -634,25 +635,35 @@ void apply_clocks(const char* when) {
         return;
     }
     const int r_cpu = scePowerSetArmClockFrequency(kCpuMHz);
-    const int r_gpu = scePowerSetGpuClockFrequency(kGpuMHz);
+    const int r_gpu = scePowerSetGpuClockFrequency(g_gpu_mhz);
     const int r_xbar = scePowerSetGpuXbarClockFrequency(kGpuXbarMHz);
     const int cpu = scePowerGetArmClockFrequency(), gpu = scePowerGetGpuClockFrequency();
     const int xbar = scePowerGetGpuXbarClockFrequency(), bus = scePowerGetBusClockFrequency();
-    const bool ok = r_cpu >= 0 && r_gpu >= 0 && r_xbar >= 0 && cpu == kCpuMHz && gpu == kGpuMHz && xbar == kGpuXbarMHz;
+    const bool ok = r_cpu >= 0 && r_gpu >= 0 && r_xbar >= 0 && cpu == kCpuMHz && gpu == g_gpu_mhz && xbar == kGpuXbarMHz;
     if (ok) {
         RLOG("host", "clocks (%s): CPU %d MHz set (0x%08X), reads %d; GPU %d MHz set (0x%08X), reads %d; GPU crossbar %d "
-             "MHz set (0x%08X), reads %d; bus reads %d MHz (not set)", when, kCpuMHz, unsigned(r_cpu), cpu, kGpuMHz,
+             "MHz set (0x%08X), reads %d; bus reads %d MHz (not set)", when, kCpuMHz, unsigned(r_cpu), cpu, g_gpu_mhz,
              unsigned(r_gpu), gpu, kGpuXbarMHz, unsigned(r_xbar), xbar, bus);
     } else {
         RWARN("host", "clocks (%s): not all as asked: CPU %d MHz set (0x%08X), reads %d; GPU %d MHz set (0x%08X), reads "
               "%d; GPU crossbar %d MHz set (0x%08X), reads %d; bus reads %d MHz (not set)", when, kCpuMHz,
-              unsigned(r_cpu), cpu, kGpuMHz, unsigned(r_gpu), gpu, kGpuXbarMHz, unsigned(r_xbar), xbar, bus);
+              unsigned(r_cpu), cpu, g_gpu_mhz, unsigned(r_gpu), gpu, kGpuXbarMHz, unsigned(r_xbar), xbar, bus);
     }
 }
 
 void set_clocks() {
     const char* e = std::getenv("RADICAL_VITA_CLOCKS");
     g_system_clocks = e && std::strcmp(e, "system") == 0;
+    if (const char* gm = std::getenv("RADICAL_VITA_GPU_MHZ"); gm && gm[0]) {
+        char* end = nullptr;
+        const long v = std::strtol(gm, &end, 10);
+        if (end != gm && *end == '\0' && v >= 41 && v <= 222) {
+            g_gpu_mhz = int(v);
+            RLOG("host", "RADICAL_VITA_GPU_MHZ=%d: overriding GPU clock (CPU stays %d MHz)", g_gpu_mhz, kCpuMHz);
+        } else {
+            RWARN("host", "RADICAL_VITA_GPU_MHZ=%s ignored (expected 41..222)", gm);
+        }
+    }
     apply_clocks("start");
 }
 
