@@ -544,6 +544,20 @@ RADICAL_ICALL("UnityEngine.RenderTexture::Create_Injected(System.IntPtr)", bool,
     return rt && rt->create();
 }
 
+// RenderTexture.IsCreated / Release. Rubinite's color grading and grain replacements rebuild their lookup texture
+// whenever IsCreated is false: with the stub's false, every frame.
+RADICAL_ICALL("UnityEngine.RenderTexture::IsCreated_Injected(System.IntPtr)", bool, render_texture_is_created,
+              (intptr_t self)) {
+    auto* rt = object_cast<RenderTexture>(self);
+    return rt && rt->is_created();
+}
+
+RADICAL_ICALL("UnityEngine.RenderTexture::Release_Injected(System.IntPtr)", void, render_texture_release,
+              (intptr_t self)) {
+    if (auto* rt = object_cast<RenderTexture>(self))
+        if (rt->created()) rt->released = true;
+}
+
 RADICAL_ICALL("UnityEngine.RenderTexture::get_width_Injected(System.IntPtr)", int32_t, render_texture_get_width, (intptr_t self)) {
     auto* rt = object_cast<RenderTexture>(self);
     return rt ? rt->width : 0;

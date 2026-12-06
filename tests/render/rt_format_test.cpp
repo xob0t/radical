@@ -49,6 +49,20 @@ int main() {
         texel_size(intptr_t(rt), &ts);
         expect(ts.x == 1.0f / 64.0f && ts.y == 1.0f / 32.0f, "Texture.texelSize of a 64x32 target is (1/64, 1/32)");
     }
+    // RenderTexture.IsCreated / Release / Create.
+    auto is_created = icall<bool (*)(intptr_t)>("UnityEngine.RenderTexture::IsCreated_Injected(System.IntPtr)");
+    auto release = icall<void (*)(intptr_t)>("UnityEngine.RenderTexture::Release_Injected(System.IntPtr)");
+    auto create = icall<bool (*)(intptr_t)>("UnityEngine.RenderTexture::Create_Injected(System.IntPtr)");
+    if (is_created && release && create) {
+        auto* own = new render::RenderTexture();
+        own->width = 8;
+        own->height = 8;
+        expect(!is_created(intptr_t(own)), "a new RenderTexture isn't created");
+        expect(create(intptr_t(own)) && is_created(intptr_t(own)), "Create makes it created");
+        release(intptr_t(own));
+        expect(!is_created(intptr_t(own)), "Release: not created any more");
+        expect(create(intptr_t(own)) && is_created(intptr_t(own)), "and Create brings it back");
+    }
     render::release_temporary(rt);
     render::release_temporary(hdr);
     expect(uv_top(), "SystemInfo.graphicsUVStartsAtTop: true (the Direct3D convention every backend draws in)");

@@ -120,7 +120,12 @@ public:
     std::unique_ptr<gfx::Texture> color;
     std::unique_ptr<gfx::Texture> depth;
 
+    // RenderTexture.Release(): IsCreated is false from then on, and the device textures go at the frame's end (a
+    // draw queued earlier in the frame may still read them), unless Create() or a use brings it back first.
+    bool released = false;
+
     bool created() const { return color || depth; }
+    bool is_created() const { return created() && !released; }  // RenderTexture.IsCreated
     bool create();  // (re)creates the device textures if missing or the size/format changed
     void release();
     gfx::Texture* gpu() override;
