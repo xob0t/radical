@@ -349,8 +349,21 @@ private:
     std::unordered_map<uint64_t, ID3D11BlendState*> blend_states_;
     std::unordered_map<uint64_t, ID3D11RasterizerState*> raster_states_;
     std::unordered_map<uint64_t, ID3D11DepthStencilState*> depth_states_;
-    std::map<std::pair<const void*, std::string>, ID3D11InputLayout*> layouts_;
-    std::map<uint32_t, ID3D11SamplerState*> samplers_;
+    struct LayoutKey {
+        const void* vs = nullptr;
+        uint8_t n = 0;
+        uint64_t hash = 0;
+        uint64_t elems[32] = {};
+        bool operator==(const LayoutKey& o) const {
+            if (vs != o.vs || n != o.n || hash != o.hash) return false;
+            return n == 0 || std::memcmp(elems, o.elems, size_t(n) * sizeof(uint64_t)) == 0;
+        }
+    };
+    struct LayoutKeyHash {
+        size_t operator()(const LayoutKey& k) const noexcept { return size_t(k.hash); }
+    };
+    std::unordered_map<LayoutKey, ID3D11InputLayout*, LayoutKeyHash> layouts_;
+    std::unordered_map<uint32_t, ID3D11SamplerState*> samplers_;
     struct CB {
         ID3D11Buffer* buf = nullptr;
         size_t size = 0;
@@ -943,8 +956,10 @@ ID3D11DepthStencilState* D3D11Device::depth_state(const PipelineState& st) {
 }
 
 ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib* attribs, int count, int& default_slot) {
-    // The key: the program and the attributes it will read, with their formats and places.
-    std::string key;
+    // The key: the program (which fixes semantic names/indices) and the resolved (format, slot, offset) per input.
+    LayoutKey key;
+    key.vs = vs;
+    uint64_t h = 14695981039346656037ull ^ (reinterpret_cast<uintptr_t>(vs) * 1099511628211ull);
     D3D11_INPUT_ELEMENT_DESC elems[32];
     int n = 0;
     default_slot = -1;
@@ -956,32 +971,40 @@ ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib*
                 a = &attribs[i];
                 break;
             }
+        DXGI_FORMAT fmt;
+        UINT slot;
+        UINT offset;
+        if (a) {
+            fmt = attrib_dxgi(a->format, a->dim);
+            slot = a->stream;
+            offset = a->offset;
+        } else {
+            // Missing channel: a constant from the defaults buffer, white for colours.
+            default_slot = 15;
+            fmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            slot = 15;
+            offset = in.semantic == Semantic::Color ? 16 : 0;
+        }
+        const uint64_t packed = uint64_t(uint32_t(fmt)) | (uint64_t(slot & 0xffu) << 16) | (uint64_t(offset) << 24);
+        key.elems[n] = packed;
+        h = (h ^ packed) * 1099511628211ull;
+
         D3D11_INPUT_ELEMENT_DESC& e = elems[n++];
         e.SemanticName = semantic_name(in.semantic);
         if (!*e.SemanticName) e.SemanticName = "TEXCOORD";
         e.SemanticIndex = in.index;
         e.InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
         e.InstanceDataStepRate = 0;
-        if (a) {
-            e.Format = attrib_dxgi(a->format, a->dim);
-            e.InputSlot = a->stream;
-            e.AlignedByteOffset = a->offset;
-        } else {
-            // Missing channel: a constant from the defaults buffer, white for colours.
-            default_slot = 15;
-            e.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-            e.InputSlot = 15;
-            e.AlignedByteOffset = in.semantic == Semantic::Color ? 16 : 0;
-        }
-        char buf[64];
-        std::snprintf(buf, sizeof buf, "%s%u:%d:%u:%u;", e.SemanticName, e.SemanticIndex, int(e.Format), e.InputSlot,
-                      e.AlignedByteOffset);
-        key += buf;
+        e.Format = fmt;
+        e.InputSlot = slot;
+        e.AlignedByteOffset = offset;
     }
-    ID3D11InputLayout*& layout = layouts_[{vs, key}];
+    key.n = uint8_t(n);
+    key.hash = h ^ uint64_t(n);
+    ID3D11InputLayout*& layout = layouts_[key];
     if (!layout) {
         HRESULT hr = dev_->CreateInputLayout(elems, UINT(n), vs->blob.data(), vs->blob.size(), &layout);
-        if (FAILED(hr)) RERROR("d3d11", "CreateInputLayout failed: 0x%08lx (%s)", hr, key.c_str());
+        if (FAILED(hr)) RERROR("d3d11", "CreateInputLayout failed: 0x%08lx (vs=%p, elems=%d)", hr, (void*)vs, n);
     }
     return layout;
 }
