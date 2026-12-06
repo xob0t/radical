@@ -1759,10 +1759,10 @@ const MessageReceiver& message_receiver(Il2CppClass* klass, const std::string& n
     } else if (pick == MessagePick::Parameterless) {
         r.method = found[size_t(level)].none;
     } else if (pick == MessagePick::RequiresOne) {
-        static std::unordered_set<std::string> logged;
-        if (logged.insert(name).second)
-            RERROR("Debug", "Failed to call function %s of class %s\nCalling function %s with no parameters but the "
-                   "function requires 1.", name.c_str(), managed::class_full_name(klass).c_str(), name.c_str());
+        RERROR_ONCE_KEY("Debug", name.c_str(),
+                        "Failed to call function %s of class %s\nCalling function %s with no parameters but the "
+                        "function requires 1.",
+                        name.c_str(), managed::class_full_name(klass).c_str(), name.c_str());
     }
     return cache.emplace(key, r).first->second;
 }
@@ -2176,10 +2176,9 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
         auto* p = new Placeholder();
         p->component = true;
         c = p;
-        static std::map<Il2CppClass*, int> logged;
-        if (logged[klass]++ == 0)
-            RLOG("player", "AddComponent<%s> on '%s': placeholder native component (logged once per class)",
-                 managed::class_full_name(klass).c_str(), go->name.c_str());
+        RLOG_ONCE_KEY("player", uint64_t(reinterpret_cast<uintptr_t>(klass)),
+                      "AddComponent<%s> on '%s': placeholder native component (logged once per class)",
+                      managed::class_full_name(klass).c_str(), go->name.c_str());
     }
     c->managed_class = klass;
     go->add_component(c);

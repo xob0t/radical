@@ -489,11 +489,9 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetWritableImageData_Injected(System.IntPt
               texture2d_get_writable_image_data, (intptr_t self, int32_t frame)) {
     auto* t = object_cast<Texture2D>(self);
     if (!t || frame != 0 || !rgba32_pixels(t)) {
-        static bool warned = false;  // logged once
-        if (t && !warned) {
-            warned = true;
-            RWARN("texture", "GetPixelData: texture '%s' of format %d has no CPU data laid out as its format",
-                  t->name.c_str(), int(t->texture_format));
+        if (t) {
+            RWARN_ONCE("texture", "GetPixelData: texture '%s' of format %d has no CPU data laid out as its format",
+                       t->name.c_str(), int(t->texture_format));
         }
         return 0;
     }

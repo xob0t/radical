@@ -488,8 +488,8 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out) 
             for (const geom::Path& piece : geom::decompose(paths, b2_maxPolygonVertices, weld, min_area, &st))
                 polygon(piece, -1);
             if (st.dropped || st.forced_ears || st.self_crossings) {
-                static int logged = 0;
-                if (logged++ < 32)
+                static LogOnceLimit logged;
+                if (log_once_take(logged, 32) < 32)
                     RLOG("physics2d", "PolygonCollider2D %d '%s': %d loops, %d crossing splits, %d holes, %d forced ears, "
                          "%d pieces dropped", c->instance_id, c->game_object ? c->game_object->name.c_str() : "",
                          st.loops, st.self_crossings, st.holes, st.forced_ears, st.dropped);
@@ -1181,12 +1181,15 @@ void log_events() {
         const char* v = std::getenv("RADICAL_PHYSICS2D_LOG");
         return v && *v == '1';
     }();
-    static int logged = 0;
+    static LogOnceLimit logged;
     for (const Event& e : g_events) {
         const bool stay = e.kind == EventKind::TriggerStay || e.kind == EventKind::CollisionStay;
         if (stay && !all) continue;
-        if (!all && logged >= 64) return;
-        if (!all && ++logged == 64) RLOG("physics2d", "(further events not logged; RADICAL_PHYSICS2D_LOG=1 logs all)");
+        if (!all) {
+            const uint32_t n = log_once_take(logged, 64);
+            if (n >= 64) return;
+            if (n == 63) RLOG("physics2d", "(further events not logged; RADICAL_PHYSICS2D_LOG=1 logs all)");
+        }
         RLOG("physics2d", "%s: %s / %s%s", kind_name(e.kind), collider_label(e.collider_a).c_str(),
              collider_label(e.collider_b).c_str(),
              e.contacts.empty() ? "" : (", normal (" + std::to_string(e.contacts[0].normal.x) + ", " +
