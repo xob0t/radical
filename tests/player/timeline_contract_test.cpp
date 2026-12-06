@@ -398,7 +398,8 @@ int main() {
             player::director_stop(d);
         }
 
-        // 5d. An override track takes its parent's offset mode and transform and keeps its own clip offsets.
+        // 5d. An override clip composes its parent's offset over its own clip offset (the inheritance itself happens in
+        // player.cpp's parse_animation_track, which this case doesn't run).
         {
             GameObject* o = make_go("cutscene-override");
             Animator* a = actor("actor-override");
@@ -415,7 +416,7 @@ int main() {
             animate();
             // Override clip: walk(1) = (1,0,0) + clip offset (2,0,0) = (3,0,0), rotated 90 deg Z = (0,3,0), + (10,0,0).
             expect(pos_near(a->game_object->transform()->local_position, 10.0f, 3.0f, 0.0f),
-                   "override track takes its parent's offset mode and transform and keeps its own clip offset");
+                   "an override clip composes its parent's offset over its own clip offset");
             player::director_stop(d);
         }
 
