@@ -52,4 +52,25 @@ FieldReadResult read_managed_fields(Il2CppObject* obj, Il2CppClass* klass, const
 void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* klass,
                           const std::unordered_map<Object*, Object*>& remap);
 
+// Compare valid UTF-8 bytes against a managed UTF-16 buffer without copying into C-heap strings.
+// Returns false on invalid UTF-8 or mismatch.
+bool utf8_equals_utf16(const char* utf8, size_t utf8_len, const uint16_t* u16, int32_t u16_len);
+
+// Scoped deduplication pool for serialized strings read by read_managed_fields() on the current
+// thread (for example across a SceneLoadScope). Assumes managed code does not mutate System.String
+// contents in place via unsafe/fixed pointers. Pooled strings are rooted in lazily allocated
+// managed string[] chunks for the scope's lifetime and released on destruction so no permanent GC
+// roots or C-heap tables remain after loading finishes.
+class StringPoolScope {
+public:
+    StringPoolScope();
+    ~StringPoolScope();
+    StringPoolScope(const StringPoolScope&) = delete;
+    StringPoolScope& operator=(const StringPoolScope&) = delete;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
 }  // namespace radical::assets

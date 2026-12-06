@@ -60,20 +60,235 @@ struct Globals {
     Il2CppClass* serialize_reference = nullptr;
     Il2CppClass* scriptable_object = nullptr;
     Il2CppClass* serialization_callback_receiver = nullptr;
+    Il2CppClass* string_class = nullptr;
+    Il2CppString* empty_string = nullptr;
+    Il2CppGCHandle empty_string_handle = nullptr;
     uint32_t object_header = 16;
 };
 Globals g;
 
 void init_globals() {
-    if (g.ready) return;
+    if (g.ready || !il2cpp::il2cpp_domain_get || !il2cpp::il2cpp_domain_get()) return;
     g.ready = true;
     g.serialize_field = managed::find_class("UnityEngine", "SerializeField");
     g.serialize_reference = managed::find_class("UnityEngine", "SerializeReference");
     g.scriptable_object = managed::find_class("UnityEngine", "ScriptableObject");
     g.serialization_callback_receiver = managed::find_class("UnityEngine", "ISerializationCallbackReceiver");
+    g.string_class = managed::find_class("System", "String");
+    if (il2cpp::il2cpp_string_new_len) {
+        g.empty_string = il2cpp::il2cpp_string_new_len("", 0);
+        if (g.empty_string && il2cpp::il2cpp_gchandle_new) {
+            g.empty_string_handle =
+                il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(g.empty_string), false);
+        }
+    }
     if (Il2CppClass* obj = managed::find_class("System", "Object"))
         g.object_header = uint32_t(il2cpp::il2cpp_class_instance_size(obj));
     if (!g.serialize_field) RWARN("fields", "UnityEngine.SerializeField not in this build: only public fields are read");
+}
+
+// Shared immutable 0-length T[] singletons (equivalent to List<T>.s_emptyArray), rooted via GCHandle.
+// Used ONLY for List<T>._items when resetting a list to empty (array fields and Instantiate array clones
+// always allocate a fresh T[0] so reference identity and covariant GetType() match Unity).
+Il2CppArray* empty_array_of(Il2CppClass* elem) {
+    if (!elem || !il2cpp::il2cpp_array_new) return nullptr;
+    if (!il2cpp::il2cpp_gchandle_new) return il2cpp::il2cpp_array_new(elem, 0);
+    static std::mutex mu;
+    static std::unordered_map<Il2CppClass*, Il2CppArray*> cache;
+    static std::vector<Il2CppGCHandle> handles;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = cache.find(elem);
+        if (it != cache.end()) return it->second;
+    }
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(elem, 0);
+    if (!arr) return nullptr;
+    Il2CppGCHandle h = il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(arr), false);
+    if (!h) return arr;
+    std::lock_guard<std::mutex> lock(mu);
+    auto [it, inserted] = cache.emplace(elem, arr);
+    if (inserted) {
+        handles.push_back(h);
+        return arr;
+    }
+    if (il2cpp::il2cpp_gchandle_free) il2cpp::il2cpp_gchandle_free(h);
+    return it->second;
+}
+
+uint64_t hash_utf8(const char* data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= static_cast<unsigned char>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1;  // 0 marks an empty hash slot
+}
+
+// Compare valid UTF-8 bytes against a managed UTF-16 buffer without copying into C-heap strings.
+// Returns false on invalid UTF-8 or mismatch.
+}  // namespace
+
+bool utf8_equals_utf16(const char* utf8, size_t utf8_len, const uint16_t* u16, int32_t u16_len) {
+    if (u16_len < 0) return false;
+    const size_t n16 = size_t(u16_len);
+    size_t i = 0;
+    size_t j = 0;
+    while (i < utf8_len && j < n16) {
+        const unsigned char b = static_cast<unsigned char>(utf8[i]);
+        if (b >= 0x80) break;
+        if (u16[j] != uint16_t(b)) return false;
+        i++;
+        j++;
+    }
+    while (i < utf8_len) {
+        const unsigned char b0 = static_cast<unsigned char>(utf8[i]);
+        uint32_t cp = 0;
+        if (b0 < 0x80) {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0) == 0xC0) {
+            if (i + 1 >= utf8_len) return false;
+            const unsigned char b1 = static_cast<unsigned char>(utf8[i + 1]);
+            if ((b1 & 0xC0) != 0x80) return false;
+            cp = (uint32_t(b0 & 0x1F) << 6) | uint32_t(b1 & 0x3F);
+            if (cp < 0x80) return false;
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0) {
+            if (i + 2 >= utf8_len) return false;
+            const unsigned char b1 = static_cast<unsigned char>(utf8[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(utf8[i + 2]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            cp = (uint32_t(b0 & 0x0F) << 12) | (uint32_t(b1 & 0x3F) << 6) | uint32_t(b2 & 0x3F);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0) {
+            if (i + 3 >= utf8_len) return false;
+            const unsigned char b1 = static_cast<unsigned char>(utf8[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(utf8[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(utf8[i + 3]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            cp = (uint32_t(b0 & 0x07) << 18) | (uint32_t(b1 & 0x3F) << 12) | (uint32_t(b2 & 0x3F) << 6) |
+                 uint32_t(b3 & 0x3F);
+            if (cp < 0x10000 || cp > 0x10FFFF) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+        if (cp <= 0xFFFF) {
+            if (j >= n16 || u16[j++] != uint16_t(cp)) return false;
+        } else {
+            cp -= 0x10000;
+            if (j + 1 >= n16) return false;
+            if (u16[j++] != uint16_t(0xD800 | (cp >> 10))) return false;
+            if (u16[j++] != uint16_t(0xDC00 | (cp & 0x3FF))) return false;
+        }
+    }
+    return j == n16;
+}
+
+namespace {
+
+// Scoped open-addressed string interning table for scene loads.
+// Keys are 64-bit hashes checked directly against the rooted managed UTF-16 buffers, avoiding
+// C-heap std::string copies during scene loads. Assumes managed code does not mutate System.String
+// contents in place via unsafe/fixed pointers.
+struct ScopedStringPool {
+    struct Slot {
+        uint64_t hash = 0;
+        Il2CppString* str = nullptr;
+    };
+
+    static constexpr size_t kChunkSize = 256;
+    static constexpr size_t kInitialCapacity = 256;
+    static constexpr size_t kMaxEntries = 16384;
+
+    std::vector<Slot> table;
+    size_t count = 0;
+    std::vector<Il2CppGCHandle> chunk_handles;
+    Il2CppArray* cur_chunk = nullptr;
+    size_t cur_pos = 0;
+
+    ~ScopedStringPool() {
+        if (il2cpp::il2cpp_gchandle_free) {
+            for (Il2CppGCHandle h : chunk_handles) il2cpp::il2cpp_gchandle_free(h);
+        }
+    }
+
+    void rehash(size_t new_cap) {
+        std::vector<Slot> next(new_cap);
+        const size_t mask = new_cap - 1;
+        for (const Slot& s : table) {
+            if (!s.hash) continue;
+            size_t idx = size_t(s.hash) & mask;
+            while (next[idx].hash) idx = (idx + 1) & mask;
+            next[idx] = s;
+        }
+        table = std::move(next);
+    }
+
+    Il2CppString* intern(const char* data, size_t len) {
+        if (!il2cpp::il2cpp_string_chars || !il2cpp::il2cpp_string_length)
+            return il2cpp::il2cpp_string_new_len(data, uint32_t(len));
+        const uint64_t h = hash_utf8(data, len);
+        if (!table.empty()) {
+            const size_t mask = table.size() - 1;
+            size_t idx = size_t(h) & mask;
+            while (table[idx].hash) {
+                if (table[idx].hash == h) {
+                    Il2CppString* cand = table[idx].str;
+                    if (utf8_equals_utf16(data, len, reinterpret_cast<const uint16_t*>(il2cpp::il2cpp_string_chars(cand)),
+                                          il2cpp::il2cpp_string_length(cand))) {
+                        return cand;
+                    }
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        Il2CppString* str = il2cpp::il2cpp_string_new_len(data, uint32_t(len));
+        if (!str || count >= kMaxEntries || !g.string_class || !il2cpp::il2cpp_array_new ||
+            !il2cpp::il2cpp_gchandle_new || !il2cpp::il2cpp_gchandle_free) {
+            return str;
+        }
+        // Only pool strings that round-trip cleanly (skips malformed UTF-8 sequences).
+        if (!utf8_equals_utf16(data, len, reinterpret_cast<const uint16_t*>(il2cpp::il2cpp_string_chars(str)),
+                               il2cpp::il2cpp_string_length(str)))
+            return str;
+        if (!cur_chunk || cur_pos >= kChunkSize) {
+            Il2CppArray* next = il2cpp::il2cpp_array_new(g.string_class, kChunkSize);
+            if (!next) return str;
+            Il2CppGCHandle gh = il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(next), false);
+            if (!gh) return str;
+            chunk_handles.push_back(gh);
+            cur_chunk = next;
+            cur_pos = 0;
+        }
+        auto** elems = static_cast<Il2CppObject**>(managed::array_data(cur_chunk));
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(cur_chunk), &elems[cur_pos],
+                           reinterpret_cast<Il2CppObject*>(str));
+        cur_pos++;
+        if (table.empty()) {
+            table.resize(kInitialCapacity);
+        } else if ((count + 1) * 10 >= table.size() * 7) {
+            rehash(table.size() * 2);
+        }
+        const size_t mask = table.size() - 1;
+        size_t idx = size_t(h) & mask;
+        while (table[idx].hash) idx = (idx + 1) & mask;
+        table[idx] = {h, str};
+        count++;
+        return str;
+    }
+};
+
+thread_local ScopedStringPool* t_string_pool = nullptr;
+
+Il2CppString* make_serialized_string(const std::string& s) {
+    if (s.empty()) {
+        if (g.empty_string) return g.empty_string;
+        return il2cpp::il2cpp_string_new_len("", 0);
+    }
+    if (t_string_pool) return t_string_pool->intern(s.data(), s.size());
+    return il2cpp::il2cpp_string_new_len(s.data(), uint32_t(s.size()));
 }
 
 struct SerializationCallbacks {
@@ -500,7 +715,7 @@ private:
             case Kind::String: {
                 std::string s;
                 if (!r_.aligned_string(s)) return fail("bad string");
-                Il2CppString* str = il2cpp::il2cpp_string_new_len(s.data(), uint32_t(s.size()));
+                Il2CppString* str = make_serialized_string(s);
                 managed::store_ref(holder, slot, reinterpret_cast<Il2CppObject*>(str));
                 if (text) *text = "\"" + s + "\"";
                 return true;
@@ -667,7 +882,7 @@ private:
                         // List<T>.ctor() initializes _items = s_emptyArray (length 0) and _size = 0.
                         // Skip allocating a fresh empty T[0] when the list is already in that state.
                         if (!existing_arr || existing_size != 0 || il2cpp::il2cpp_array_length(existing_arr) != 0) {
-                            Il2CppArray* arr = il2cpp::il2cpp_array_new(ti.elem, 0);
+                            Il2CppArray* arr = empty_array_of(ti.elem);
                             managed::store_ref(list, lb + ti.field_off0, reinterpret_cast<Il2CppObject*>(arr));
                             std::memcpy(lb + ti.field_off1, &count, sizeof count);
                         }
@@ -884,7 +1099,7 @@ private:
                     int32_t existing_size = 0;
                     std::memcpy(&existing_size, db + ti.field_off1, sizeof existing_size);
                     if (!existing_arr || existing_size != 0 || il2cpp::il2cpp_array_length(existing_arr) != 0) {
-                        Il2CppArray* dst_arr = il2cpp::il2cpp_array_new(ti.elem, 0);
+                        Il2CppArray* dst_arr = empty_array_of(ti.elem);
                         managed::store_ref(dst_list, db + ti.field_off0, reinterpret_cast<Il2CppObject*>(dst_arr));
                         std::memcpy(db + ti.field_off1, &count, sizeof count);
                     }
@@ -1000,6 +1215,25 @@ void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* kla
         if (!object_from_ptr(managed::cached_ptr(dst))) return;
     }
     if (cb.after_deserialize) managed::invoke(cb.after_deserialize, dst, nullptr, "Instantiate.OnAfterDeserialize");
+}
+
+struct StringPoolScope::Impl {
+    ScopedStringPool pool;
+    ScopedStringPool* prev = nullptr;
+};
+
+StringPoolScope::StringPoolScope() {
+    if (t_string_pool) return;  // reuse outer scope
+    init_globals();
+    impl_ = new Impl();
+    impl_->prev = t_string_pool;
+    t_string_pool = &impl_->pool;
+}
+
+StringPoolScope::~StringPoolScope() {
+    if (!impl_) return;
+    t_string_pool = impl_->prev;
+    delete impl_;
 }
 
 }  // namespace radical::assets
