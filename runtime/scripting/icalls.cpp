@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -58,6 +59,21 @@ std::atomic<uint32_t> g_phase_active{0};
 std::atomic<uint64_t> g_phase_gen{0};
 std::mutex g_phase_write;
 std::atomic<PhaseReadHookForTest> g_phase_read_hook{nullptr};
+bool g_counting_implemented = true;
+
+bool want_counting_implemented() {
+    if (const char* tr = std::getenv("RADICAL_ICALL_TRACE"); tr && *tr) return true;
+    if (const char* e = std::getenv("RADICAL_ICALL_COUNT"); e && *e) {
+        return std::strcmp(e, "0") != 0 && std::strcmp(e, "false") != 0 && std::strcmp(e, "off") != 0;
+    }
+#ifdef __vita__
+    // On PS Vita, the ARM counting thunk spills all integer/VFP argument registers and runs a
+    // 64-bit atomic increment on every call; bind implemented icalls directly unless requested.
+    return false;
+#else
+    return true;
+#endif
+}
 
 struct FrameCollector {
     std::string text;
@@ -373,10 +389,18 @@ bool bind_all() {
     }
     g_calls.reset(new std::atomic<uint64_t>[g_icalls.size()]);
     for (size_t i = 0; i < g_icalls.size(); i++) g_calls[i].store(0, std::memory_order_relaxed);
+    g_counting_implemented = want_counting_implemented();
+    RLOG("icalls", "implemented icalls: %s",
+         g_counting_implemented ? "counting thunks" : "direct (set RADICAL_ICALL_COUNT=1 to count)");
     for (size_t index = 0; index < g_icalls.size(); index++) {
         const Icall& ic = g_icalls[index];
         if (ic.kind == Kind::Libil2cpp) continue;
-        void* thunk = ic.kind == Kind::Implemented ? make_counting_thunk(index, g_targets[index]) : make_stub_thunk(index);
+        void* thunk = nullptr;
+        if (ic.kind == Kind::Implemented) {
+            thunk = g_counting_implemented ? make_counting_thunk(index, g_targets[index]) : g_targets[index];
+        } else {
+            thunk = make_stub_thunk(index);
+        }
         if (!thunk) {
             RERROR("icalls", "no thunk for icall %d (%s): binding failed", int(index), ic.name.c_str());
             return false;
@@ -410,6 +434,7 @@ bool dump_names(const char* path) {
 }
 
 const std::vector<Icall>& all() { return g_icalls; }
+bool counting_implemented() { return g_counting_implemented; }
 void* implementation(size_t index) { return index < g_targets.size() ? g_targets[index] : nullptr; }
 std::vector<const MethodInfo*> methods() { return g_method_infos; }
 
