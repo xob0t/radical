@@ -24,8 +24,6 @@ namespace {
 namespace ser = serialize;
 namespace u = serialize::unity;
 
-#define OFF(T, m) static_cast<uint32_t>(offsetof(T, m))
-
 int32_t prop_main_tex() { static int32_t id = property_id("_MainTex"); return id; }
 int32_t prop_alpha_tex() { static int32_t id = property_id("_AlphaTex"); return id; }
 int32_t prop_enable_ext_alpha() { static int32_t id = property_id("_EnableExternalAlpha"); return id; }
@@ -780,7 +778,7 @@ void submit_run(const TilemapRenderer* r, Material* mat, const Matrix4& world, c
                 const Color* col, const uint16_t* idx, const Cache::Run& run) {
     if (run.index_count == 0 || run.vertex_count == 0) return;
     static PropertySheet overrides;
-    if (r->has_property_block) overrides = r->property_block;
+    if (const PropertySheet* pb = r->property_block_if_any()) overrides = *pb;
     else overrides.clear();
     if (!overrides.find(prop_main_tex()))
         overrides.set_texture(prop_main_tex(),
@@ -1018,9 +1016,9 @@ struct Int3 {
     int32_t x = 0, y = 0, z = 0;
 };
 const ser::Field kInt3Fields[] = {
-    {"x", ser::FieldKind::I32, OFF(Int3, x)},
-    {"y", ser::FieldKind::I32, OFF(Int3, y)},
-    {"z", ser::FieldKind::I32, OFF(Int3, z)},
+    {"x", ser::FieldKind::I32, RADICAL_SER_OFF(Int3, x)},
+    {"y", ser::FieldKind::I32, RADICAL_SER_OFF(Int3, y)},
+    {"z", ser::FieldKind::I32, RADICAL_SER_OFF(Int3, z)},
 };
 const ser::FieldTable kInt3Table = {"int3_storage", kInt3Fields, 3};
 
@@ -1031,12 +1029,12 @@ struct GridData {
     int32_t layout = 0, swizzle = 0;
 };
 const ser::Field kGridFields[] = {
-    {"m_GameObject", ser::FieldKind::Struct, OFF(GridData, game_object), &u::PPtr::kFields},
-    {"m_Enabled", ser::FieldKind::Bool, OFF(GridData, enabled), nullptr, nullptr, true},
-    {"m_CellSize", ser::FieldKind::Struct, OFF(GridData, cell_size), &u::Vector3::kFields, nullptr, true},
-    {"m_CellGap", ser::FieldKind::Struct, OFF(GridData, cell_gap), &u::Vector3::kFields, nullptr, true},
-    {"m_CellLayout", ser::FieldKind::I32, OFF(GridData, layout), nullptr, nullptr, true},
-    {"m_CellSwizzle", ser::FieldKind::I32, OFF(GridData, swizzle), nullptr, nullptr, true},
+    {"m_GameObject", ser::FieldKind::Struct, RADICAL_SER_OFF(GridData, game_object), &u::PPtr::kFields},
+    {"m_Enabled", ser::FieldKind::Bool, RADICAL_SER_OFF(GridData, enabled), nullptr, nullptr, true},
+    {"m_CellSize", ser::FieldKind::Struct, RADICAL_SER_OFF(GridData, cell_size), &u::Vector3::kFields, nullptr, true},
+    {"m_CellGap", ser::FieldKind::Struct, RADICAL_SER_OFF(GridData, cell_gap), &u::Vector3::kFields, nullptr, true},
+    {"m_CellLayout", ser::FieldKind::I32, RADICAL_SER_OFF(GridData, layout), nullptr, nullptr, true},
+    {"m_CellSwizzle", ser::FieldKind::I32, RADICAL_SER_OFF(GridData, swizzle), nullptr, nullptr, true},
 };
 const ser::FieldTable kGridTable = {"Grid", kGridFields, sizeof kGridFields / sizeof kGridFields[0]};
 
@@ -1060,13 +1058,13 @@ struct TileRaw {
     uint32_t tile_index = 0, sprite_index = 0, matrix_index = 0, color_index = 0, object_index = 0xffff, flags = 0;
 };
 const ser::Field kTileRawFields[] = {
-    {"first", ser::FieldKind::Struct, OFF(TileRaw, pos), &kInt3Table},
-    {"second.m_TileIndex", ser::FieldKind::U32, OFF(TileRaw, tile_index), nullptr, nullptr, true},
-    {"second.m_TileSpriteIndex", ser::FieldKind::U32, OFF(TileRaw, sprite_index), nullptr, nullptr, true},
-    {"second.m_TileMatrixIndex", ser::FieldKind::U32, OFF(TileRaw, matrix_index), nullptr, nullptr, true},
-    {"second.m_TileColorIndex", ser::FieldKind::U32, OFF(TileRaw, color_index), nullptr, nullptr, true},
-    {"second.m_TileObjectToInstantiateIndex", ser::FieldKind::U32, OFF(TileRaw, object_index), nullptr, nullptr, true},
-    {"second.m_AllTileFlags", ser::FieldKind::U32, OFF(TileRaw, flags), nullptr, nullptr, true},
+    {"first", ser::FieldKind::Struct, RADICAL_SER_OFF(TileRaw, pos), &kInt3Table},
+    {"second.m_TileIndex", ser::FieldKind::U32, RADICAL_SER_OFF(TileRaw, tile_index), nullptr, nullptr, true},
+    {"second.m_TileSpriteIndex", ser::FieldKind::U32, RADICAL_SER_OFF(TileRaw, sprite_index), nullptr, nullptr, true},
+    {"second.m_TileMatrixIndex", ser::FieldKind::U32, RADICAL_SER_OFF(TileRaw, matrix_index), nullptr, nullptr, true},
+    {"second.m_TileColorIndex", ser::FieldKind::U32, RADICAL_SER_OFF(TileRaw, color_index), nullptr, nullptr, true},
+    {"second.m_TileObjectToInstantiateIndex", ser::FieldKind::U32, RADICAL_SER_OFF(TileRaw, object_index), nullptr, nullptr, true},
+    {"second.m_AllTileFlags", ser::FieldKind::U32, RADICAL_SER_OFF(TileRaw, flags), nullptr, nullptr, true},
 };
 const ser::FieldTable kTileRawTable = {"TileIndex", kTileRawFields, sizeof kTileRawFields / sizeof kTileRawFields[0]};
 const ser::ArrayOps kTileRawVec = {&kTileRawTable, ser::vec_resize<std::vector<TileRaw>>,
@@ -1083,11 +1081,11 @@ struct AnimRaw {
     uint32_t flags = 0;
 };
 const ser::Field kAnimRawFields[] = {
-    {"first", ser::FieldKind::Struct, OFF(AnimRaw, pos), &kInt3Table},
-    {"second.m_AnimatedSprites", ser::FieldKind::Array, OFF(AnimRaw, sprites), nullptr, &kPPtrVec, true},
-    {"second.m_AnimationSpeed", ser::FieldKind::F32, OFF(AnimRaw, speed), nullptr, nullptr, true},
-    {"second.m_AnimationTimeOffset", ser::FieldKind::F32, OFF(AnimRaw, offset), nullptr, nullptr, true},
-    {"second.m_Flags", ser::FieldKind::U32, OFF(AnimRaw, flags), nullptr, nullptr, true},
+    {"first", ser::FieldKind::Struct, RADICAL_SER_OFF(AnimRaw, pos), &kInt3Table},
+    {"second.m_AnimatedSprites", ser::FieldKind::Array, RADICAL_SER_OFF(AnimRaw, sprites), nullptr, &kPPtrVec, true},
+    {"second.m_AnimationSpeed", ser::FieldKind::F32, RADICAL_SER_OFF(AnimRaw, speed), nullptr, nullptr, true},
+    {"second.m_AnimationTimeOffset", ser::FieldKind::F32, RADICAL_SER_OFF(AnimRaw, offset), nullptr, nullptr, true},
+    {"second.m_Flags", ser::FieldKind::U32, RADICAL_SER_OFF(AnimRaw, flags), nullptr, nullptr, true},
 };
 const ser::FieldTable kAnimRawTable = {"TileAnimationData", kAnimRawFields,
                                        sizeof kAnimRawFields / sizeof kAnimRawFields[0]};
@@ -1099,8 +1097,8 @@ struct PPtrRef {
     u::PPtr data;
 };
 const ser::Field kPPtrRefFields[] = {
-    {"m_RefCount", ser::FieldKind::U32, OFF(PPtrRef, ref_count), nullptr, nullptr, true},
-    {"m_Data", ser::FieldKind::Struct, OFF(PPtrRef, data), &u::PPtr::kFields},
+    {"m_RefCount", ser::FieldKind::U32, RADICAL_SER_OFF(PPtrRef, ref_count), nullptr, nullptr, true},
+    {"m_Data", ser::FieldKind::Struct, RADICAL_SER_OFF(PPtrRef, data), &u::PPtr::kFields},
 };
 const ser::FieldTable kPPtrRefTable = {"TileSpriteRef", kPPtrRefFields, 2};
 const ser::ArrayOps kPPtrRefVec = {&kPPtrRefTable, ser::vec_resize<std::vector<PPtrRef>>,
@@ -1110,9 +1108,9 @@ struct MatrixRef {
     uint32_t ref_count = 0;
     Matrix4 m = Matrix4::identity();
 };
-#define MAT_FIELD(r, c) {"m_Data.e" #r #c, ser::FieldKind::F32, uint32_t(OFF(MatrixRef, m) + ((c) * 4 + (r)) * sizeof(float))}
+#define MAT_FIELD(r, c) {"m_Data.e" #r #c, ser::FieldKind::F32, uint32_t(RADICAL_SER_OFF(MatrixRef, m) + ((c) * 4 + (r)) * sizeof(float))}
 const ser::Field kMatrixRefFields[] = {
-    {"m_RefCount", ser::FieldKind::U32, OFF(MatrixRef, ref_count), nullptr, nullptr, true},
+    {"m_RefCount", ser::FieldKind::U32, RADICAL_SER_OFF(MatrixRef, ref_count), nullptr, nullptr, true},
     MAT_FIELD(0, 0), MAT_FIELD(0, 1), MAT_FIELD(0, 2), MAT_FIELD(0, 3),
     MAT_FIELD(1, 0), MAT_FIELD(1, 1), MAT_FIELD(1, 2), MAT_FIELD(1, 3),
     MAT_FIELD(2, 0), MAT_FIELD(2, 1), MAT_FIELD(2, 2), MAT_FIELD(2, 3),
@@ -1129,8 +1127,8 @@ struct ColorRef {
     u::Color c{1, 1, 1, 1};
 };
 const ser::Field kColorRefFields[] = {
-    {"m_RefCount", ser::FieldKind::U32, OFF(ColorRef, ref_count), nullptr, nullptr, true},
-    {"m_Data", ser::FieldKind::Struct, OFF(ColorRef, c), &u::Color::kFields},
+    {"m_RefCount", ser::FieldKind::U32, RADICAL_SER_OFF(ColorRef, ref_count), nullptr, nullptr, true},
+    {"m_Data", ser::FieldKind::Struct, RADICAL_SER_OFF(ColorRef, c), &u::Color::kFields},
 };
 const ser::FieldTable kColorRefTable = {"TileColorRef", kColorRefFields, 2};
 const ser::ArrayOps kColorRefVec = {&kColorRefTable, ser::vec_resize<std::vector<ColorRef>>,
@@ -1153,24 +1151,24 @@ struct TilemapData {
 };
 #define ORIENT_FIELD(r, c)                                                                                            \
     {"m_TileOrientationMatrix.e" #r #c, ser::FieldKind::F32,                                                          \
-     uint32_t(OFF(TilemapData, orientation_matrix) + OFF(MatrixRef, m) + ((c) * 4 + (r)) * sizeof(float)), nullptr,   \
+     uint32_t(RADICAL_SER_OFF(TilemapData, orientation_matrix) + RADICAL_SER_OFF(MatrixRef, m) + ((c) * 4 + (r)) * sizeof(float)), nullptr,   \
      nullptr, true}
 const ser::Field kTilemapFields[] = {
-    {"m_GameObject", ser::FieldKind::Struct, OFF(TilemapData, game_object), &u::PPtr::kFields},
-    {"m_Enabled", ser::FieldKind::Bool, OFF(TilemapData, enabled), nullptr, nullptr, true},
-    {"m_Tiles", ser::FieldKind::Array, OFF(TilemapData, tiles), nullptr, &kTileRawVec, true},
-    {"m_AnimatedTiles", ser::FieldKind::Array, OFF(TilemapData, anims), nullptr, &kAnimRawVec, true},
-    {"m_TileAssetArray", ser::FieldKind::Array, OFF(TilemapData, assets), nullptr, &kPPtrRefVec, true},
-    {"m_TileSpriteArray", ser::FieldKind::Array, OFF(TilemapData, sprites), nullptr, &kPPtrRefVec, true},
-    {"m_TileMatrixArray", ser::FieldKind::Array, OFF(TilemapData, matrices), nullptr, &kMatrixRefVec, true},
-    {"m_TileColorArray", ser::FieldKind::Array, OFF(TilemapData, colors), nullptr, &kColorRefVec, true},
-    {"m_TileObjectToInstantiateArray", ser::FieldKind::Array, OFF(TilemapData, objects), nullptr, &kPPtrRefVec, true},
-    {"m_AnimationFrameRate", ser::FieldKind::F32, OFF(TilemapData, frame_rate), nullptr, nullptr, true},
-    {"m_Color", ser::FieldKind::Struct, OFF(TilemapData, color), &u::Color::kFields, nullptr, true},
-    {"m_Origin", ser::FieldKind::Struct, OFF(TilemapData, origin), &kInt3Table, nullptr, true},
-    {"m_Size", ser::FieldKind::Struct, OFF(TilemapData, size), &kInt3Table, nullptr, true},
-    {"m_TileAnchor", ser::FieldKind::Struct, OFF(TilemapData, anchor), &u::Vector3::kFields, nullptr, true},
-    {"m_TileOrientation", ser::FieldKind::I32, OFF(TilemapData, orientation), nullptr, nullptr, true},
+    {"m_GameObject", ser::FieldKind::Struct, RADICAL_SER_OFF(TilemapData, game_object), &u::PPtr::kFields},
+    {"m_Enabled", ser::FieldKind::Bool, RADICAL_SER_OFF(TilemapData, enabled), nullptr, nullptr, true},
+    {"m_Tiles", ser::FieldKind::Array, RADICAL_SER_OFF(TilemapData, tiles), nullptr, &kTileRawVec, true},
+    {"m_AnimatedTiles", ser::FieldKind::Array, RADICAL_SER_OFF(TilemapData, anims), nullptr, &kAnimRawVec, true},
+    {"m_TileAssetArray", ser::FieldKind::Array, RADICAL_SER_OFF(TilemapData, assets), nullptr, &kPPtrRefVec, true},
+    {"m_TileSpriteArray", ser::FieldKind::Array, RADICAL_SER_OFF(TilemapData, sprites), nullptr, &kPPtrRefVec, true},
+    {"m_TileMatrixArray", ser::FieldKind::Array, RADICAL_SER_OFF(TilemapData, matrices), nullptr, &kMatrixRefVec, true},
+    {"m_TileColorArray", ser::FieldKind::Array, RADICAL_SER_OFF(TilemapData, colors), nullptr, &kColorRefVec, true},
+    {"m_TileObjectToInstantiateArray", ser::FieldKind::Array, RADICAL_SER_OFF(TilemapData, objects), nullptr, &kPPtrRefVec, true},
+    {"m_AnimationFrameRate", ser::FieldKind::F32, RADICAL_SER_OFF(TilemapData, frame_rate), nullptr, nullptr, true},
+    {"m_Color", ser::FieldKind::Struct, RADICAL_SER_OFF(TilemapData, color), &u::Color::kFields, nullptr, true},
+    {"m_Origin", ser::FieldKind::Struct, RADICAL_SER_OFF(TilemapData, origin), &kInt3Table, nullptr, true},
+    {"m_Size", ser::FieldKind::Struct, RADICAL_SER_OFF(TilemapData, size), &kInt3Table, nullptr, true},
+    {"m_TileAnchor", ser::FieldKind::Struct, RADICAL_SER_OFF(TilemapData, anchor), &u::Vector3::kFields, nullptr, true},
+    {"m_TileOrientation", ser::FieldKind::I32, RADICAL_SER_OFF(TilemapData, orientation), nullptr, nullptr, true},
     ORIENT_FIELD(0, 0), ORIENT_FIELD(0, 1), ORIENT_FIELD(0, 2), ORIENT_FIELD(0, 3),
     ORIENT_FIELD(1, 0), ORIENT_FIELD(1, 1), ORIENT_FIELD(1, 2), ORIENT_FIELD(1, 3),
     ORIENT_FIELD(2, 0), ORIENT_FIELD(2, 1), ORIENT_FIELD(2, 2), ORIENT_FIELD(2, 3),
@@ -1267,24 +1265,24 @@ struct TilemapRendererData {
     int32_t max_chunk_count = 16, max_frame_age = 16, sort_order = 0, mode = 0, detect = 0;
 };
 const ser::Field kTilemapRendererFields[] = {
-    {"m_GameObject", ser::FieldKind::Struct, OFF(TilemapRendererData, game_object), &u::PPtr::kFields},
-    {"m_Enabled", ser::FieldKind::Bool, OFF(TilemapRendererData, enabled), nullptr, nullptr, true},
-    {"m_CastShadows", ser::FieldKind::I32, OFF(TilemapRendererData, cast_shadows), nullptr, nullptr, true},
-    {"m_ReceiveShadows", ser::FieldKind::Bool, OFF(TilemapRendererData, receive_shadows), nullptr, nullptr, true},
-    {"m_RenderingLayerMask", ser::FieldKind::U32, OFF(TilemapRendererData, rendering_layer_mask), nullptr, nullptr, true},
-    {"m_RendererPriority", ser::FieldKind::I32, OFF(TilemapRendererData, renderer_priority), nullptr, nullptr, true},
-    {"m_Materials", ser::FieldKind::Array, OFF(TilemapRendererData, materials), nullptr, &kPPtrVec, true},
-    {"m_SortingLayerID", ser::FieldKind::I32, OFF(TilemapRendererData, sorting_layer_id), nullptr, nullptr, true},
-    {"m_SortingOrder", ser::FieldKind::I32, OFF(TilemapRendererData, sorting_order), nullptr, nullptr, true},
-    {"m_MaskInteraction", ser::FieldKind::I32, OFF(TilemapRendererData, mask_interaction), nullptr, nullptr, true},
-    {"m_ChunkSize", ser::FieldKind::Struct, OFF(TilemapRendererData, chunk_size), &kInt3Table, nullptr, true},
-    {"m_ChunkCullingBounds", ser::FieldKind::Struct, OFF(TilemapRendererData, chunk_culling_bounds),
+    {"m_GameObject", ser::FieldKind::Struct, RADICAL_SER_OFF(TilemapRendererData, game_object), &u::PPtr::kFields},
+    {"m_Enabled", ser::FieldKind::Bool, RADICAL_SER_OFF(TilemapRendererData, enabled), nullptr, nullptr, true},
+    {"m_CastShadows", ser::FieldKind::I32, RADICAL_SER_OFF(TilemapRendererData, cast_shadows), nullptr, nullptr, true},
+    {"m_ReceiveShadows", ser::FieldKind::Bool, RADICAL_SER_OFF(TilemapRendererData, receive_shadows), nullptr, nullptr, true},
+    {"m_RenderingLayerMask", ser::FieldKind::U32, RADICAL_SER_OFF(TilemapRendererData, rendering_layer_mask), nullptr, nullptr, true},
+    {"m_RendererPriority", ser::FieldKind::I32, RADICAL_SER_OFF(TilemapRendererData, renderer_priority), nullptr, nullptr, true},
+    {"m_Materials", ser::FieldKind::Array, RADICAL_SER_OFF(TilemapRendererData, materials), nullptr, &kPPtrVec, true},
+    {"m_SortingLayerID", ser::FieldKind::I32, RADICAL_SER_OFF(TilemapRendererData, sorting_layer_id), nullptr, nullptr, true},
+    {"m_SortingOrder", ser::FieldKind::I32, RADICAL_SER_OFF(TilemapRendererData, sorting_order), nullptr, nullptr, true},
+    {"m_MaskInteraction", ser::FieldKind::I32, RADICAL_SER_OFF(TilemapRendererData, mask_interaction), nullptr, nullptr, true},
+    {"m_ChunkSize", ser::FieldKind::Struct, RADICAL_SER_OFF(TilemapRendererData, chunk_size), &kInt3Table, nullptr, true},
+    {"m_ChunkCullingBounds", ser::FieldKind::Struct, RADICAL_SER_OFF(TilemapRendererData, chunk_culling_bounds),
      &u::Vector3::kFields, nullptr, true},
-    {"m_MaxChunkCount", ser::FieldKind::I32, OFF(TilemapRendererData, max_chunk_count), nullptr, nullptr, true},
-    {"m_MaxFrameAge", ser::FieldKind::I32, OFF(TilemapRendererData, max_frame_age), nullptr, nullptr, true},
-    {"m_SortOrder", ser::FieldKind::I32, OFF(TilemapRendererData, sort_order), nullptr, nullptr, true},
-    {"m_Mode", ser::FieldKind::I32, OFF(TilemapRendererData, mode), nullptr, nullptr, true},
-    {"m_DetectChunkCullingBounds", ser::FieldKind::I32, OFF(TilemapRendererData, detect), nullptr, nullptr, true},
+    {"m_MaxChunkCount", ser::FieldKind::I32, RADICAL_SER_OFF(TilemapRendererData, max_chunk_count), nullptr, nullptr, true},
+    {"m_MaxFrameAge", ser::FieldKind::I32, RADICAL_SER_OFF(TilemapRendererData, max_frame_age), nullptr, nullptr, true},
+    {"m_SortOrder", ser::FieldKind::I32, RADICAL_SER_OFF(TilemapRendererData, sort_order), nullptr, nullptr, true},
+    {"m_Mode", ser::FieldKind::I32, RADICAL_SER_OFF(TilemapRendererData, mode), nullptr, nullptr, true},
+    {"m_DetectChunkCullingBounds", ser::FieldKind::I32, RADICAL_SER_OFF(TilemapRendererData, detect), nullptr, nullptr, true},
 };
 const ser::FieldTable kTilemapRendererTable = {"TilemapRenderer", kTilemapRendererFields,
                                                sizeof kTilemapRendererFields / sizeof kTilemapRendererFields[0]};
@@ -1303,7 +1301,7 @@ Object* load_tilemap_renderer(ser::ObjectHandle h) {
     r->sorting_layer_id = d.sorting_layer_id;
     r->sorting_order = d.sorting_order;
     r->mask_interaction = d.mask_interaction;
-    for (const u::PPtr& p : d.materials) r->shared_materials.push_back(dynamic_cast<Material*>(assets::load(h.file, p)));
+    for (const u::PPtr& p : d.materials) r->push_shared_material(dynamic_cast<Material*>(assets::load(h.file, p)));
     r->chunk_size = {d.chunk_size.x, d.chunk_size.y, d.chunk_size.z};
     r->chunk_culling_bounds = {d.chunk_culling_bounds.x, d.chunk_culling_bounds.y, d.chunk_culling_bounds.z};
     r->max_chunk_count = d.max_chunk_count;
@@ -1366,7 +1364,7 @@ Component* clone_tilemap(const Component* src_c) {
 Component* make_tilemap_renderer() {
     auto* r = new TilemapRenderer();
     r->managed_class = assets::engine_class(int32_t(ClassID::TilemapRenderer));
-    if (Material* def = default_sprite_material()) r->shared_materials.push_back(def);
+    if (Material* def = default_sprite_material()) r->push_shared_material(def);
     return r;
 }
 

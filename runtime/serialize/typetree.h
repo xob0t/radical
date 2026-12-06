@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/heap_bytes.h"
 #include "serialize/io.h"
 
 namespace radical::serialize {
@@ -89,6 +90,8 @@ public:
     // from the common string table (offset -> string), which the schema provides.
     static bool parse_blob(ByteReader& r, uint32_t format, const std::unordered_map<uint32_t, std::string>* common,
                            TypeTree& out);
+
+    HeapBytes memory_bytes() const;
 
 private:
     std::unordered_map<std::string, uint32_t> string_index_;

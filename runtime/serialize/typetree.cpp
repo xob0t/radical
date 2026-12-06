@@ -89,6 +89,19 @@ uint32_t TypeTree::child_count(uint32_t i) const {
     return n;
 }
 
+HeapBytes TypeTree::memory_bytes() const {
+    HeapBytes h;
+    h.add(sizeof(TypeTree));
+    h.add(nodes.capacity() * sizeof(TypeNode));
+    h.add(string_heap_bytes(strings));
+    h.add(string_index_.bucket_count() * sizeof(void*));
+    for (const auto& kv : string_index_) {
+        h.add(sizeof(void*) + sizeof(size_t) + sizeof(std::pair<const std::string, uint32_t>));
+        h.add(string_heap_bytes(kv.first));
+    }
+    return h;
+}
+
 uint32_t TypeTree::find_child(uint32_t i, const char* want) const {
     for (uint32_t c = first_child(i); c != kNoNode; c = next_sibling(i, c))
         if (std::strcmp(name(c), want) == 0) return c;
@@ -174,6 +187,10 @@ bool TypeTree::finish() {
         h.update(le, sizeof le);
     }
     h.final(hash_);
+    // string_index_ is only needed while adding nodes; release it and trim buffers once built.
+    std::unordered_map<std::string, uint32_t>().swap(string_index_);
+    nodes.shrink_to_fit();
+    strings.shrink_to_fit();
     return true;
 }
 

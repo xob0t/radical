@@ -30,17 +30,13 @@ struct PropValue {
 class PropertySheet {
 public:
     PropValue* find(int32_t id) {
-        const int32_t* k = keys_.data();
-        const size_t n = keys_.size();
-        for (size_t i = 0; i < n; i++)
-            if (k[i] == id) return &props_[i].second;
+        for (auto& p : props_)
+            if (p.first == id) return &p.second;
         return nullptr;
     }
     const PropValue* find(int32_t id) const {
-        const int32_t* k = keys_.data();
-        const size_t n = keys_.size();
-        for (size_t i = 0; i < n; i++)
-            if (k[i] == id) return &props_[i].second;
+        for (const auto& p : props_)
+            if (p.first == id) return &p.second;
         return nullptr;
     }
     PropValue& set(int32_t id, PropValue::Type type);
@@ -51,17 +47,13 @@ public:
     void set_texture_st(int32_t id, const float st[4]);
     void set_array(int32_t id, const float* values, size_t floats);
     bool erase(int32_t id);
-    void clear() {
-        keys_.clear();
-        props_.clear();
-    }
+    void clear() { props_.clear(); }
     bool empty() const { return props_.empty(); }
     // Drops references to a texture being destroyed.
     void forget_texture(const Texture* t);
     const std::vector<std::pair<int32_t, PropValue>>& all() const { return props_; }
 
 private:
-    std::vector<int32_t> keys_;                         // compact parallel keys for cache-friendly find()
     std::vector<std::pair<int32_t, PropValue>> props_;  // few entries: a vector beats a map
 };
 

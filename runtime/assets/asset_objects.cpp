@@ -54,7 +54,7 @@ const ser::FieldTable kClipTable = {"AudioClip (assets)", kClipFields, sizeof(kC
 // in the C heap forever. Reads only the first <= 512 bytes to parse m_Name and m_Script's offset/size.
 bool try_load_lazy_text_asset(ser::ObjectHandle h, TextAsset*& out) {
     constexpr uint32_t kLazyThreshold = 64 * 1024;
-    if (!h.file || !h.info || h.info->size <= kLazyThreshold) return false;
+    if (!h.file || !h.info || h.size() <= kLazyThreshold) return false;
     const ser::TypeLayout& l = h.file->layout(*h.info);
     if (!l.tree || l.tree->nodes.empty()) return false;
     const uint32_t c0 = l.tree->first_child(0);
@@ -66,20 +66,22 @@ bool try_load_lazy_text_asset(ser::ObjectHandle h, TextAsset*& out) {
     if (p1 != ser::Prim::String && p1 != ser::Prim::TypelessData) return false;
 
     uint8_t head[512];
-    const size_t head_len = std::min<size_t>(h.info->size, sizeof head);
-    if (!h.file->read_range(h.info->offset, head, head_len)) return false;
+    const uint32_t obj_size = h.size();
+    const uint64_t obj_offset = h.offset();
+    const size_t head_len = std::min<size_t>(obj_size, sizeof head);
+    if (!h.file->read_range(obj_offset, head, head_len)) return false;
     ser::ByteReader r(head, head_len, h.file->big_endian());
     std::string name;
     if (!r.aligned_string(name)) return false;
     const int32_t script_len = r.i32();
     if (!r.ok() || script_len < 0) return false;
     const uint64_t rel_off = r.pos();
-    if (rel_off + uint64_t(script_len) > h.info->size) return false;
+    if (rel_off + uint64_t(script_len) > obj_size) return false;
 
     auto* t = new TextAsset();
     t->name = std::move(name);
     t->lazy_file = h.file;
-    t->lazy_offset = h.info->offset + rel_off;
+    t->lazy_offset = obj_offset + rel_off;
     t->lazy_size = uint32_t(script_len);
     out = t;
     return true;

@@ -70,8 +70,8 @@ float Curve::max_value() const {
 float MinMaxCurve::max_value() const {
     switch (mode) {
         case kConstant: return scalar;
-        case kCurve: return max_curve.max_value() * scalar;
-        case kTwoCurves: return std::max(min_curve.max_value(), max_curve.max_value()) * scalar;
+        case kCurve: return max_curve().max_value() * scalar;
+        case kTwoCurves: return std::max(min_curve().max_value(), max_curve().max_value()) * scalar;
         default: return std::max(scalar, min_scalar);
     }
 }
@@ -130,15 +130,15 @@ Color Gradient::eval(float t) const {
 Color MinMaxGradient::eval(float t, float r) const {
     switch (mode) {
         case kColor: return max_color;
-        case kGradient: return max_gradient.eval(t);
+        case kGradient: return max_gradient().eval(t);
         case kTwoColors:
             return {min_color.r + (max_color.r - min_color.r) * r, min_color.g + (max_color.g - min_color.g) * r,
                     min_color.b + (max_color.b - min_color.b) * r, min_color.a + (max_color.a - min_color.a) * r};
         case kTwoGradients: {
-            Color a = min_gradient.eval(t), b = max_gradient.eval(t);
+            Color a = min_gradient().eval(t), b = max_gradient().eval(t);
             return {a.r + (b.r - a.r) * r, a.g + (b.g - a.g) * r, a.b + (b.b - a.b) * r, a.a + (b.a - a.a) * r};
         }
-        default: return max_gradient.eval(r);  // RandomColor: a random point of the gradient
+        default: return max_gradient().eval(r);  // RandomColor: a random point of the gradient
     }
 }
 

@@ -46,7 +46,6 @@ const std::string& property_name(int32_t id) {
 PropValue& PropertySheet::set(int32_t id, PropValue::Type type) {
     PropValue* v = find(id);
     if (!v) {
-        keys_.push_back(id);
         props_.emplace_back(id, PropValue());
         v = &props_.back().second;
     }
@@ -92,10 +91,9 @@ void PropertySheet::set_array(int32_t id, const float* values, size_t floats) {
 }
 
 bool PropertySheet::erase(int32_t id) {
-    for (size_t i = 0; i < keys_.size(); i++)
-        if (keys_[i] == id) {
-            keys_.erase(keys_.begin() + long(i));
-            props_.erase(props_.begin() + long(i));
+    for (auto it = props_.begin(); it != props_.end(); ++it)
+        if (it->first == id) {
+            props_.erase(it);
             return true;
         }
     return false;
