@@ -1,0 +1,602 @@
+// Core audio mixer, playback, scheduling, FSB5 validation, Vorbis setup, and output recovery tests.
+#include "mixer_test_common.h"
+
+namespace {
+
+using namespace radical::audio_test;
+
+void test_play_scheduled_intro_loop() {
+    std::printf("PlayScheduled intro then loop:\n");
+    for (int rate : {44100, 48000}) {
+        const int clip_rate = 44100;
+        const int64_t L = 100003, Lloop = 50021;
+        Rig rig(rate);
+        rig.run(4096);  // the clock is somewhere
+        auto intro = ramp_clip("intro", int(L), clip_rate, 0);
+        auto loop = ramp_clip("loop", int(Lloop), clip_rate, 7);
+        auto intro_s = sine_clip("intro sine", 0, L, clip_rate, 441.3);
+        auto loop_s = sine_clip("loop sine", L, Lloop, clip_rate, 441.3);
+        const bool exact = rate == clip_rate;
+        Source a, b;
+        a.clip = exact ? intro : intro_s;
+        b.clip = exact ? loop : loop_s;
+        b.loop = true;
+        const double dsp = rig.mixer.dsp_time();
+        const float length = float(double(L) / clip_rate);  // AudioClip.length is a float
+        rig.mixer.play(a, Mixer::When::AtDsp, dsp + 0.5);
+        rig.mixer.play(b, Mixer::When::AtDsp, double(length) + (dsp + 0.5));
+        check(rig.mixer.is_playing(a) && rig.mixer.is_playing(b), "%d Hz: isPlaying is true for scheduled sources", rate);
+        const int64_t base = int64_t(rig.out.size() / 2);
+        const int64_t s0 = std::llround((dsp + 0.5) * rate);
+        const int64_t join = std::llround((double(length) + dsp + 0.5) * rate);
+        rig.run(int64_t(double(L + 2 * Lloop) * rate / clip_rate) + rate);
+        (void)base;
+        if (exact) {
+            int64_t bad = 0;
+            for (int64_t i = 0; i < L; i++)
+                if (rig.l(s0 + i) != s16((int(i) % 30000) + 1) || rig.r(s0 + i) != -s16((int(i) % 30000) + 1)) bad++;
+            check(bad == 0 && rig.l(s0 - 1) == 0, "44100 Hz: intro starts at dsp frame %lld exactly, all %lld frames bit-exact",
+                  (long long)s0, (long long)L);
+            check(join == s0 + L, "44100 Hz: loop scheduled at frame %lld = intro start + %lld", (long long)join,
+                  (long long)(join - s0));
+            for (int64_t i = 0; i < 2 * Lloop; i++)
+                if (rig.l(join + i) != s16(int((i % Lloop + 7) % 30000) + 1)) bad++;
+            check(bad == 0, "44100 Hz: loop follows with no gap or overlap, and wraps bit-exactly twice");
+        } else {
+            // Resampled: compare with the ideal continuous sine at the output rate.
+            double worst = 0;
+            int64_t span = int64_t(double(L + Lloop) * rate / clip_rate) - 4;
+            for (int64_t i = 4; i < span; i++) {
+                double t = double(i) / rate;
+                double ideal = std::sin(2 * kPi * 441.3 * t) * 16000.0 / 32768.0;
+                worst = std::max(worst, std::fabs(double(rig.l(s0 + i)) - ideal));
+            }
+            double at_join = 0;
+            for (int64_t i = join - s0 - 8; i < join - s0 + 8; i++) {
+                double ideal = std::sin(2 * kPi * 441.3 * double(i) / rate) * 16000.0 / 32768.0;
+                at_join = std::max(at_join, std::fabs(double(rig.l(s0 + i)) - ideal));
+            }
+            check(worst < 0.01 && at_join < 0.01,
+                  "48000 Hz: intro+loop match one continuous sine within %.4f (%.4f around the join at +%lld)", worst,
+                  at_join, (long long)(join - s0));
+        }
+        check(!rig.mixer.is_playing(a) && rig.mixer.is_playing(b), "%d Hz: intro ended (isPlaying false), loop plays", rate);
+    }
+}
+
+void test_play_stop_position() {
+    std::printf("Play, isPlaying, Stop, time:\n");
+    Rig rig(44100);
+    auto c = ramp_clip("c", 5000, 44100, 100);
+    Source s;
+    s.clip = c;
+    check(!rig.mixer.is_playing(s), "not playing before Play");
+    rig.mixer.play(s);
+    check(rig.mixer.is_playing(s), "isPlaying right after Play, before any mixing");
+    rig.run(1024);
+    check(rig.l(0) == s16(101) && rig.l(1023) == s16(1124), "Play starts on the next block, first sample exact");
+    rig.run(4096);
+    check(!rig.mixer.is_playing(s), "isPlaying false after the clip ended");
+    check(rig.l(4999) == s16(5100) && rig.l(5000) == 0, "last sample at frame 4999, silence after");
+    rig.mixer.set_position(s, 2000);  // time while stopped: where the next Play starts
+    rig.mixer.play(s);
+    rig.run(1024);
+    check(rig.l(5120) == s16(2101), "time set before Play: starts at frame 2000");
+    rig.mixer.stop(s);
+    check(!rig.mixer.is_playing(s), "isPlaying false right after Stop");
+    rig.run(1024);
+    check(rig.l(6144) == 0 && rig.l(7167) == 0, "Stop silences from the next block");
+}
+
+void test_play_one_shot() {
+    std::printf("PlayOneShot:\n");
+    Rig rig(44100);
+    auto c = ramp_clip("c", 3000, 44100, 0);
+    Source s;
+    rig.mixer.play_one_shot(s, c, 0.5f);
+    check(rig.mixer.is_playing(s), "isPlaying true for a queued one-shot");
+    rig.mixer.play_one_shot(s, c, 0.5f);
+    rig.run(1024);
+    check(std::fabs(rig.l(10) - s16(11)) < 1e-6f, "two one-shots at 0.5 sum to the clip");
+    check(rig.mixer.is_playing(s), "isPlaying true while one-shots play");
+    rig.mixer.stop(s);
+    check(!rig.mixer.is_playing(s), "Stop() stops one-shots (isPlaying false at once)");
+    rig.run(1024);
+    check(rig.l(1100) == 0, "and silences them");
+    rig.mixer.play_one_shot(s, c, 1.0f);
+    rig.run(4096);
+    check(!rig.mixer.is_playing(s), "isPlaying false after a one-shot ends");
+}
+
+void test_pause_loop_params_listener_delayed() {
+    std::printf("Pause, loop, volume, pan, listener, scheduled end, PlayDelayed:\n");
+    Rig rig(44100);
+    auto c = ramp_clip("c", 1000, 44100, 0);
+    Source s;
+    s.clip = c;
+    s.loop = true;
+    rig.mixer.play(s);
+    rig.run(1024);
+    check(rig.l(999) == s16(1000) && rig.l(1000) == s16(1), "loop wraps from the last frame to the first");
+    rig.mixer.pause(s);
+    check(!rig.mixer.is_playing(s), "isPlaying false while paused");
+    rig.run(1024);
+    check(rig.l(1500) == 0, "paused: silent");
+    rig.mixer.unpause(s);
+    rig.run(1024);
+    check(rig.l(2048) == s16(25), "unpause resumes where it paused (frame 24 of the loop)");
+    s.volume = 0.5f;
+    s.pan = 1.0f;
+    rig.mixer.update_params(s);
+    rig.run(1024);
+    check(rig.l(3072 + 100) == 0 && std::fabs(rig.r(3072 + 100) + 0.5f * s16((3072 + 100 - 1024) % 1000 + 1)) < 1e-6f,
+          "pan 1 silences the left, volume 0.5 halves the right (after the ramp)");
+    rig.mixer.set_listener_volume(0.0f);
+    rig.run(1024);
+    check(rig.r(4096 + 200) == 0, "AudioListener.volume 0 silences the mix");
+    rig.mixer.set_listener_volume(1.0f);
+    rig.mixer.set_scheduled_end(s, double(6000) / 44100);
+    rig.run(4096);
+    check(rig.r(5999) != 0 && rig.r(6000) == 0 && !rig.mixer.is_playing(s),
+          "SetScheduledEndTime stops at the exact frame, isPlaying false");
+    Source d;
+    d.clip = c;
+    const int64_t now = rig.mixer.dsp_frames();
+    rig.mixer.play(d, Mixer::When::AfterSeconds, 0.01);
+    rig.run(2048);
+    const int64_t at = now + 441;
+    check(rig.l(at - 1) == 0 && rig.l(at) == s16(1), "PlayDelayed(0.01) starts 441 frames after the call");
+}
+
+void test_voice_limits() {
+    std::printf("Voice limits:\n");
+    Rig rig(44100, 4, 6);
+    auto c = ramp_clip("c", 20000, 44100, 0);
+    std::vector<Source> s(8);
+    for (int i = 0; i < 8; i++) {
+        s[i].clip = c;
+        s[i].priority = i < 2 ? 0 : 128;
+        rig.mixer.play(s[i]);
+    }
+    rig.run(1024);
+    check(std::fabs(rig.l(100) - 4 * s16(101)) < 1e-5f, "4 real voices sound, the rest are virtual");
+    int playing = 0;
+    for (auto& x : s) playing += rig.mixer.is_playing(x);
+    check(playing == 6, "past 6 virtual voices the lowest stop: %d of 8 still playing", playing);
+    check(rig.mixer.is_playing(s[0]) && rig.mixer.is_playing(s[1]), "priority 0 voices kept");
+}
+
+void test_realtime_in_memory_stream() {
+    std::printf("Streams fed by a decoder thread (real-time mode):\n");
+    MixerConfig cfg;
+    cfg.rate = 44100;
+    cfg.frame_driven = false;
+    Mixer m(cfg);
+    auto c = ramp_clip("c", 200000, 44100, 3);
+    Source s;
+    s.clip = c;
+    m.play(s);
+    // The streamer opens the voice's stream (a Play reads nothing itself): once it has, the mixer fills it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::vector<float> out(200000 * 2 + 4096);
+    for (int at = 0; at < 200000; at += 512) m.render(&out[size_t(at) * 2], 512);
+    int64_t bad = 0;
+    for (int64_t i = 0; i < 199000; i++)
+        if (out[size_t(2 * i)] != s16(int((i + 3) % 30000) + 1)) bad++;
+    check(bad == 0, "in-memory clip plays bit-exactly with the mixer filling its own stream");
+}
+
+void test_fsb5_bad_banks() {
+    std::printf("FSB5 parsing of bad banks:\n");
+    std::string why;
+    bool r = parses(make_bank({}), &why);
+    check(r, "a well-formed stereo bank parses (%s)", why.c_str());
+    BankSpec b;
+    b.channel_chunk = 9;
+    r = parses(make_bank(b), &why);
+    check(!r, "a channels chunk of 9 is rejected (%s)", why.c_str());
+    b.channel_chunk = 200;
+    r = parses(make_bank(b), &why);
+    check(!r, "a channels chunk of 200 is rejected (%s)", why.c_str());
+    BankSpec v0;
+    v0.version0 = true;
+    v0.sample_headers = 0;
+    std::vector<uint8_t> bank0 = make_bank(v0);
+    bank0.resize(0x40);  // nothing past the version-0 header
+    Fsb5Sound s;
+    std::string err;
+    size_t need = 0;
+    r = parse_fsb5(bank0.data(), bank0.size(), bank0.size(), s, &err, &need);
+    check(!r,
+          "a version-0 bank of 0x40 bytes with sample_headers 0 is rejected without reading past it (%s)", err.c_str());
+    BankSpec off;
+    off.offset = 64;
+    off.declared_data = 32;  // the sound starts past the data section
+    r = parses(make_bank(off), &why);
+    check(!r, "a sound offset past the declared data is rejected (%s)", why.c_str());
+    BankSpec big;
+    big.declared_data = 1 << 20;  // data section larger than the bank
+    r = parses(make_bank(big), &why);
+    check(!r, "a data section past the end of the bank is rejected (%s)", why.c_str());
+    BankSpec dang;
+    dang.dangling_chunk = true;
+    r = parses(make_bank(dang), &why);
+    check(!r, "an extra-chunk flag with no chunk is rejected (%s)", why.c_str());
+    check(!ClipAudio::from_pcm16("x", std::vector<int16_t>(90), 9, 44100) &&
+              !ClipAudio::from_pcm16("x", std::vector<int16_t>(90), 0, 44100),
+          "PCM clips with 0 or 9 channels are refused");
+    // Eight channels is the most: it loads and downmixes all 8 channels (7.1 SMPTE) to stereo.
+    BankSpec eight;
+    eight.channels = 8;
+    eight.channel_chunk = 8;
+    std::vector<int16_t> pcm;
+    auto bytes = std::make_shared<MemoryBytes>(make_bank(eight, &pcm));
+    auto clip = ClipAudio::load("eight", bytes, LoadType::CompressedInMemory, &err);
+    check(clip && clip->channels() == 8, "an 8-channel bank loads");
+    if (clip) {
+        Rig rig(44100);
+        Source src;
+        src.clip = clip;
+        rig.mixer.play(src);
+        rig.run(1024);
+        constexpr float kInvSqrt2 = 0.7071067811865475f;
+        const float want_l =
+            s16(pcm[5 * 8 + 0]) + kInvSqrt2 * (s16(pcm[5 * 8 + 2]) + s16(pcm[5 * 8 + 4]) + s16(pcm[5 * 8 + 6]));
+        const float want_r =
+            s16(pcm[5 * 8 + 1]) + kInvSqrt2 * (s16(pcm[5 * 8 + 2]) + s16(pcm[5 * 8 + 5]) + s16(pcm[5 * 8 + 7]));
+        check(std::fabs(rig.l(5) - want_l) < 1e-5f && std::fabs(rig.r(5) - want_r) < 1e-5f,
+              "and downmixes all 8 channels (7.1 BS.775) to stereo");
+    }
+
+    // 4b. FSB5 header_end overflow check (sample_headers = 0xfffffff0 wraps base + sample_headers on 32-bit
+    // and exceeds bank_size on 64-bit).
+    {
+        BankSpec wrap;
+        wrap.sample_headers = 0xfffffff0u;
+        std::vector<uint8_t> bank = make_bank(wrap);
+        bank.resize(0x48);  // 0x3c + 8 + 4; on 32-bit 0x3c + 0xfffffff0 wraps to 0x2c < 0x48
+        Fsb5Sound s;
+        std::string err;
+        size_t need = 12345;
+        const bool ok = parse_fsb5(bank.data(), bank.size(), bank.size(), s, &err, &need);
+        check(!ok && need == 0,
+              "4b: FSB5 sample_headers=0xfffffff0 rejected without wrap or bogus need (ok=%d, need=%llu, err=%s)",
+              int(ok), (unsigned long long)need, err.c_str());
+    }
+}
+
+// The Vorbis headers packed from an encoder setup alone (vorbis_setup.c) are libvorbis's own, as
+// vorbis_analysis_init and vorbis_analysis_headerout make them.
+void vorbis_setup_tests() {
+    std::printf("Vorbis setup headers without the encoder's state:\n");
+    int same = 0, total = 0;
+    for (int ch : {1, 2, 6})
+        for (int rate : {22050, 32000, 44100, 48000})
+            for (int qi : {100, 70, 40, 10, -10}) {
+                vorbis_info vi;
+                vorbis_info_init(&vi);
+                if (vorbis_encode_init_vbr(&vi, ch, rate, float(qi) / 100.0f) != 0) {
+                    vorbis_info_clear(&vi);
+                    continue;
+                }
+                total++;
+                RadicalVorbisHeaders h;
+                vorbis_dsp_state vd;
+                vorbis_comment vc;
+                vorbis_comment_init(&vc);
+                ogg_packet id, comment, setup;
+                if (radical_vorbis_headers(&vi, &h) && vorbis_analysis_init(&vd, &vi) == 0) {
+                    if (vorbis_analysis_headerout(&vd, &vc, &id, &comment, &setup) == 0 && id.bytes == h.ident_bytes &&
+                        comment.bytes == h.comment_bytes && setup.bytes == h.setup_bytes &&
+                        std::memcmp(id.packet, h.ident, size_t(id.bytes)) == 0 &&
+                        std::memcmp(comment.packet, h.comment, size_t(comment.bytes)) == 0 &&
+                        std::memcmp(setup.packet, h.setup, size_t(setup.bytes)) == 0)
+                        same++;
+                    vorbis_dsp_clear(&vd);
+                    radical_vorbis_headers_free(&h);
+                }
+                vorbis_comment_clear(&vc);
+                vorbis_info_clear(&vi);
+            }
+    check(total > 0 && same == total, "%d of %d encoder setups (1, 2, 6 channels; 22.05-48 kHz; quality -0.1 to 1) pack "
+          "the same three headers as through vorbis_analysis_init", same, total);
+}
+
+void test_vorbis_setup_quality_search() {
+    // 6d. Vorbis setup search finds Unity's default 0.70, 1.00, 0.50, 0.00, -0.10, and off-grid 0.73.
+    int matched = 0, tested = 0;
+    for (int qi : {70, 100, 50, 0, -10, 73}) {
+        vorbis_info vi;
+        vorbis_info_init(&vi);
+        if (vorbis_encode_init_vbr(&vi, 2, 44100, float(qi) / 100.0f) != 0) {
+            vorbis_info_clear(&vi);
+            continue;
+        }
+        RadicalVorbisHeaders h;
+        if (radical_vorbis_headers(&vi, &h)) {
+            tested++;
+            const uint32_t crc = crc32(h.setup, size_t(h.setup_bytes));
+            auto found = vorbis_headers(2, 44100, crc);
+            if (found && found->setup.size() == size_t(h.setup_bytes) &&
+                std::memcmp(found->setup.data(), h.setup, size_t(h.setup_bytes)) == 0)
+                matched++;
+            radical_vorbis_headers_free(&h);
+        }
+        vorbis_info_clear(&vi);
+    }
+    check(tested == 6 && matched == 6,
+          "6d: Vorbis setup search matches common (0.7, 1.0, ...) and off-grid (0.73) qualities (%d/%d)",
+          matched, tested);
+}
+
+void test_audio_source_time_validation() {
+    // 4a. AudioSource.time validation: reject non-finite / negative, clamp huge finite floats to INT64_MAX.
+    int64_t f = -1;
+    const bool rej_inf = !seconds_to_sample(INFINITY, 44100, f);
+    const bool rej_ninf = !seconds_to_sample(-INFINITY, 44100, f);
+    const bool rej_nan = !seconds_to_sample(NAN, 44100, f);
+    const bool rej_neg = !seconds_to_sample(-0.5f, 44100, f);
+    int64_t huge = 0, fltmax = 0, normal = 0, zero_rate = -1;
+    const bool ok_huge = seconds_to_sample(1e30f, 48000, huge) && huge == INT64_MAX;
+    const bool ok_fltmax = seconds_to_sample(FLT_MAX, 44100, fltmax) && fltmax == INT64_MAX;
+    const bool ok_normal = seconds_to_sample(1.5f, 44100, normal) && normal == 66150;
+    const bool ok_zrate = seconds_to_sample(1.0f, 0, zero_rate) && zero_rate == 0;
+    check(rej_inf && rej_ninf && rej_nan && rej_neg && ok_huge && ok_fltmax && ok_normal && ok_zrate,
+          "4a: seconds_to_sample rejects +/-inf/NaN/neg and clamps huge finite floats to INT64_MAX");
+}
+
+void test_nan_and_gain_clamping() {
+    // F3. NaN/Inf/negative volume_scale in PlayOneShot and NaN volume/pan in voice_better must preserve
+    // strict weak ordering in std::sort and admit_voice without UB or NaN samples in output.
+    Rig rig(44100, 4, 12);
+    auto c = ramp_clip("nan-test", 10000, 44100, 10);
+    Source oneshot_src;
+    // Mix NaN, +Inf, -Inf, negative one-shots with valid voices and direct NaN Source fields.
+    for (int i = 0; i < 16; i++) {
+        const float bad_scale = (i % 4 == 0) ? NAN : (i % 4 == 1) ? INFINITY : (i % 4 == 2) ? -INFINITY : -0.5f;
+        rig.mixer.play_one_shot(oneshot_src, c, bad_scale);
+    }
+    std::vector<Source> nan_srcs(4);
+    for (int i = 0; i < 4; i++) {
+        nan_srcs[size_t(i)].clip = c;
+        nan_srcs[size_t(i)].volume = (i % 2 == 0) ? NAN : 1.0f;
+        nan_srcs[size_t(i)].pan = (i % 2 == 1) ? NAN : 0.0f;
+        rig.mixer.play(nan_srcs[size_t(i)]);
+    }
+    std::vector<Source> good(4);
+    for (Source& s : good) {
+        s.clip = c;
+        s.volume = 0.5f;
+        rig.mixer.play(s);
+    }
+    rig.run(2048);
+    bool all_finite = true;
+    for (float x : rig.out) all_finite &= std::isfinite(x);
+    // The 4 good voices at volume 0.5 (audibility 0.5) plus 2 pan=NAN/vol=1.0 voices (audibility 1.0 -> pan treated as 0)
+    // or the 4 loudest voices win; importantly no crash, all outputs finite, and valid voices play cleanly.
+    bool good_alive = true;
+    for (const Source& s : good) good_alive &= rig.mixer.is_playing(s);
+    // Also test a pure NaN-volume_scale vs valid-voices scenario where good voices get all 4 real slots.
+    Rig rig2(44100, 4, 8);
+    Source os2;
+    for (int i = 0; i < 20; i++) rig2.mixer.play_one_shot(os2, c, NAN);
+    std::vector<Source> g2(4);
+    for (Source& s : g2) {
+        s.clip = c;
+        s.volume = 0.25f;
+        rig2.mixer.play(s);
+    }
+    rig2.run(1024);
+    bool all_finite2 = true;
+    for (float x : rig2.out) all_finite2 &= std::isfinite(x);
+    const bool exact_sum = std::fabs(rig2.l(100) - s16(111)) < 1e-5f;  // 4 * 0.25 * clip[100]
+    check(all_finite && good_alive && all_finite2 && exact_sum,
+          "F3: NaN/Inf/neg PlayOneShot & NaN voice params preserve strict weak ordering, finite mix, and valid voices win "
+          "(finite=%d/%d, exact=%d)", int(all_finite), int(all_finite2), int(exact_sum));
+
+    // F3b. Extreme finite gains (FLT_MAX listener volume, voice volume, or PlayOneShot scale) must never
+    // overflow ramps or sums into Inf/NaN, and silence must stay 0.
+    Rig rig3(44100);
+    rig3.mixer.set_listener_volume(FLT_MAX);
+    rig3.run(1024);  // silent mix ramped from 1.0 -> FLT_MAX (previously overflowed to INF and 0 * INF = NaN)
+    bool silent_zero = true;
+    for (float x : rig3.out) silent_zero &= (x == 0.0f);
+    Source loud;
+    loud.clip = c;
+    loud.volume = FLT_MAX;
+    rig3.mixer.play(loud);
+    rig3.mixer.play_one_shot(loud, c, FLT_MAX);
+    rig3.run(1024);
+    rig3.mixer.set_listener_volume(0.0f);
+    rig3.run(1024);  // ramp down from clamped max -> 0
+    rig3.mixer.set_listener_volume(FLT_MAX);
+    rig3.run(1024);  // ramp back up from 0 -> clamped max
+    bool extreme_finite = true;
+    for (float x : rig3.out) extreme_finite &= std::isfinite(x);
+    check(silent_zero && extreme_finite && rig3.mixer.listener_volume() < FLT_MAX,
+          "F3b: FLT_MAX listener/voice/oneshot gains stay finite across ramps and preserve silence "
+          "(silent_zero=%d, finite=%d, listener_vol=%g)",
+          int(silent_zero), int(extreme_finite), double(rig3.mixer.listener_volume()));
+
+    // F3c. PlayOneShot scale is not clamped by itself: only the final combined gain
+    // (source volume * one-shot scale * listener) is clamped to the maximum (1024.0f), while
+    // NaN/Inf/negative scales still produce silence.
+    Rig rig4(44100);
+    Source tiny_src;
+    tiny_src.volume = 0.0001f;
+    rig4.mixer.play_one_shot(tiny_src, c, 2000.0f);  // 0.0001 * 2000 * 1.0 = 0.2
+    rig4.run(1024);
+    const float want_02 = 0.2f * s16(111);
+    const bool ok_small_vol = std::fabs(rig4.l(100) - want_02) < 1e-5f;
+
+    Rig rig5(44100);
+    rig5.mixer.set_listener_volume(0.0001f);
+    rig5.run(1024);  // settle listener ramp to 0.0001
+    Source unit_src;
+    unit_src.volume = 1.0f;
+    rig5.mixer.play_one_shot(unit_src, c, 2000.0f);  // 1.0 * 2000 * 0.0001 = 0.2
+    rig5.run(1024);
+    const bool ok_small_listener = std::fabs(rig5.l(1024 + 100) - want_02) < 1e-5f;
+
+    Rig rig6(44100);
+    rig6.mixer.set_listener_volume(100.0f);
+    rig6.run(1024);  // settle listener ramp to 100.0
+    Source big_src;
+    big_src.volume = 100.0f;
+    rig6.mixer.play_one_shot(big_src, c, 100.0f);  // 100 * 100 * 100 = 1e6 -> clamped to 1024
+    rig6.run(1024);
+    const float want_cap = 1024.0f * s16(111);
+    const bool ok_combined_cap = std::isfinite(rig6.l(1024 + 100)) &&
+                                 std::fabs(rig6.l(1024 + 100) - want_cap) < 1e-2f;
+
+    Rig rig7(44100);
+    Source bad_src;
+    bad_src.volume = 0.0001f;
+    rig7.mixer.play_one_shot(bad_src, c, NAN);
+    rig7.mixer.play_one_shot(bad_src, c, INFINITY);
+    rig7.mixer.play_one_shot(bad_src, c, -INFINITY);
+    rig7.mixer.play_one_shot(bad_src, c, -2000.0f);
+    rig7.run(1024);
+    bool bad_silent = true;
+    for (float x : rig7.out) bad_silent &= (x == 0.0f);
+    check(ok_small_vol && ok_small_listener && ok_combined_cap && bad_silent,
+          "F3c: PlayOneShot clamps combined gain only (0.0001*2000*1=%g want %g, 1*2000*0.0001=%g, "
+          "100^3->cap=%g want %g, bad_silent=%d)",
+          double(rig4.l(100)), double(want_02), double(rig5.l(1024 + 100)),
+          double(rig6.l(1024 + 100)), double(want_cap), int(bad_silent));
+}
+
+void test_loop_off_at_boundary() {
+    std::printf("Loop turned off at the boundary:\n");
+    Rig rig(44100);
+    const int L = 3073;  // after 3 blocks the cursor sits on the last frame, the wrap fetched
+    auto c = ramp_clip("c", L, 44100, 0);
+    Source s;
+    s.clip = c;
+    s.loop = true;
+    rig.mixer.play(s);
+    rig.run(3072);
+    rig.mixer.set_loop(s, false);
+    rig.run(2048);
+    check(rig.l(3072) == s16(3073) && rig.l(3073) == 0 && rig.l(3500) == 0 && !rig.mixer.is_playing(s),
+          "1:1: the last frame plays, then the voice ends instead of another pass");
+    // Resampled (pitch 0.5: two output frames per clip frame): the half-way sample after the
+    // last frame must interpolate toward silence, not toward the next pass's first frame.
+    Rig r2(44100);
+    const int L2 = 1537;  // output 3072 = clip frame 1536 = the last; the wrap was fetched
+    auto c2 = ramp_clip("c2", L2, 44100, 100);
+    Source s2;
+    s2.clip = c2;
+    s2.loop = true;
+    s2.pitch = 0.5f;
+    r2.mixer.play(s2);
+    r2.run(3072);
+    r2.mixer.set_loop(s2, false);
+    r2.run(1024);
+    const float last = s16((L2 - 1 + 100) % 30000 + 1);
+    check(r2.l(3072) == last && std::fabs(r2.l(3073) - 0.5f * last) < 1e-6f && r2.l(3074) == 0,
+          "pitch 0.5: interpolates from the last frame down to silence, then ends");
+    // Turned back on before the end: the pass continues seamlessly.
+    Rig r3(44100);
+    auto c3 = ramp_clip("c3", L, 44100, 0);
+    Source s3;
+    s3.clip = c3;
+    s3.loop = true;
+    r3.mixer.play(s3);
+    r3.run(3072);
+    r3.mixer.set_loop(s3, false);
+    r3.mixer.set_loop(s3, true);
+    r3.run(1024);
+    check(r3.l(3072) == s16(3073) && r3.l(3073) == s16(1) && r3.l(3074) == s16(2), "loop off and on again: wraps normally");
+}
+
+void test_voice_stealing_by_audibility() {
+    std::printf("Voice stealing by audibility:\n");
+    Rig rig(44100, 2, 2);
+    auto c = ramp_clip("c", 20000, 44100, 0);
+    Source muted, quiet1, quiet2;
+    for (Source* s : {&muted, &quiet1, &quiet2}) s->clip = c;
+    muted.loop = true;
+    muted.mute = true;
+    muted.volume = 1.0f;
+    quiet1.volume = quiet2.volume = 0.5f;
+    rig.mixer.play(muted);
+    rig.mixer.play(quiet1);
+    rig.mixer.play(quiet2);
+    rig.run(1024);
+    check(std::fabs(rig.l(100) - s16(101)) < 1e-6f, "two audible voices at 0.5 get the 2 real voices (sum = the clip)");
+    check(!rig.mixer.is_playing(muted) && rig.mixer.is_playing(quiet1) && rig.mixer.is_playing(quiet2),
+          "past the voice limit the muted loop is the one stopped, not an audible voice");
+}
+
+void test_listener_pause() {
+    std::printf("AudioListener.pause (Unity: dspTime frozen, scheduled sounds frozen, ignoreListenerPause plays):\n");
+    Rig rig(44100);
+    auto c = ramp_clip("c", 20000, 44100, 0);
+    Source paused_src, menu, later;
+    paused_src.clip = menu.clip = later.clip = c;
+    menu.ignore_listener_pause = true;
+    rig.mixer.play(paused_src);
+    rig.run(1024);
+    const double t0 = rig.mixer.dsp_time();
+    rig.mixer.play(later, Mixer::When::AtDsp, t0 + 2048.0 / 44100);  // due 2048 frames from now
+    rig.mixer.set_listener_pause(true);
+    rig.mixer.play(menu);
+    rig.run(4096);
+    check(rig.mixer.dsp_time() == t0, "dspTime does not move while paused");
+    check(rig.l(1024 + 100) == s16(101), "the ignoreListenerPause source plays (alone)");
+    rig.mixer.set_listener_pause(false);
+    rig.run(4096);
+    const int64_t back = 1024 + 4096;
+    check(rig.l(back) == s16(1025) + s16(4097), "the paused source resumes where it stopped (with the menu sound)");
+    check(rig.l(back + 2047) == s16(1024 + 2047 + 1) + s16(4096 + 2047 + 1) &&
+              rig.l(back + 2048) == s16(1024 + 2048 + 1) + s16(4096 + 2048 + 1) + s16(1),
+          "the scheduled sound starts 2048 frames of unpaused time later, as Unity documents");
+}
+
+void test_device_loss_fallback() {
+    std::printf("Device loss (fake WASAPI port):\n");
+    for (auto fail : {FakePort::Padding, FakePort::GetBuffer, FakePort::ReleaseBuffer, FakePort::NoEvents}) {
+        static const char* names[] = {"", "GetCurrentPadding", "GetBuffer", "ReleaseBuffer", "no device events"};
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.frame_driven = false;
+        Mixer m(cfg);
+        FakePort port;
+        port.fail = fail;
+        std::atomic<bool> quit{false};
+        bool fell_back = false;
+        std::thread t([&] { fell_back = run_device_loop(m, quit, port); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(fail == FakePort::NoEvents ? 800 : 300));
+        const int calls = port.calls.load();
+        const int64_t c1 = m.dsp_frames();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const int64_t c2 = m.dsp_frames();
+        quit = true;
+        t.join();
+        check(fell_back && port.calls.load() == calls && c2 - c1 > 44100 / 10,
+              "%s fails: the loop falls back to the wall clock and dspTime keeps advancing (+%lld frames in 200 ms)",
+              names[fail], (long long)(c2 - c1));
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_play_scheduled_intro_loop();
+    test_play_stop_position();
+    test_play_one_shot();
+    test_pause_loop_params_listener_delayed();
+    test_voice_limits();
+    test_realtime_in_memory_stream();
+    test_fsb5_bad_banks();
+    vorbis_setup_tests();
+    test_vorbis_setup_quality_search();
+    test_audio_source_time_validation();
+    test_nan_and_gain_clamping();
+    test_loop_off_at_boundary();
+    test_voice_stealing_by_audibility();
+    test_listener_pause();
+    test_device_loss_fallback();
+    return finish_suite("audio_mixer_core");
+}

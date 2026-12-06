@@ -101,14 +101,16 @@ int main() {
         MinMaxCurve cur;
         cur.mode = kCurve;
         cur.scalar = 10;
-        cur.max_curve = linear01();
+        cur.edit_max_curve() = linear01();
         expect(near(cur.eval(0.5f, 0.9f), 5), "curve mode times its multiplier");
         MinMaxCurve tc;
         tc.mode = kTwoCurves;
         tc.scalar = 1;
-        tc.max_curve = linear01();
-        tc.min_curve.set_keys({{0, 0, 0, 0, 0, 0, 0}, {1, 0, 0, 0, 0, 0, 0}});
+        tc.edit_max_curve() = linear01();
+        tc.edit_min_curve().set_keys({{0, 0, 0, 0, 0, 0, 0}, {1, 0, 0, 0, 0, 0, 0}});
         expect(near(tc.eval(1, 0.5f), 0.5f), "random between two curves");
+        expect(sizeof(MinMaxCurve) <= 32 && sizeof(MinMaxGradient) <= 56 && sizeof(SystemConfig) <= 1024,
+               "SystemConfig, MinMaxCurve, and MinMaxGradient stay compact");
 
         Gradient g;
         g.colors[0] = {1, 0, 0, 1};
@@ -387,8 +389,8 @@ int main() {
     {
         ParticleSystem* ps = make_system("velocity");
         SystemConfig& c = ps->edit();
-        c.velocity.enabled = true;
-        c.velocity.x = MinMaxCurve(2.0f);
+        c.velocity.ensure().enabled = true;
+        c.velocity.ensure().x = MinMaxCurve(2.0f);
         play(ps);
         emit(ps, 1);
         run(ps, 1.0f);
@@ -397,9 +399,9 @@ int main() {
     {
         ParticleSystem* ps = make_system("limit");
         SystemConfig& c = ps->edit();
-        c.limit_velocity.enabled = true;
-        c.limit_velocity.magnitude = MinMaxCurve(1.0f);
-        c.limit_velocity.dampen = 1;
+        c.limit_velocity.ensure().enabled = true;
+        c.limit_velocity.ensure().magnitude = MinMaxCurve(1.0f);
+        c.limit_velocity.ensure().dampen = 1;
         c.main.start_speed = MinMaxCurve(10.0f);
         c.shape.enabled = true;
         c.shape.type = kCone;
@@ -456,11 +458,11 @@ int main() {
         Burst pb;
         pb.count = MinMaxCurve(3.0f);
         c.emission.bursts.push_back(pb);
-        c.sub_emitters.enabled = true;
+        c.sub_emitters.ensure().enabled = true;
         SubEmitter se;
         se.system_id = child->instance_id;
         se.type = 2;  // Death
-        c.sub_emitters.emitters.push_back(se);
+        c.sub_emitters.ensure().emitters.push_back(se);
         child->reconciled = false;
         reconcile(child);
         expect(child->sub_emitter, "a system listed as its parent's sub-emitter is driven by it");
@@ -566,11 +568,11 @@ int main() {
         Burst pb;
         pb.count = MinMaxCurve(1.0f);
         c.emission.bursts.push_back(pb);
-        c.sub_emitters.enabled = true;
+        c.sub_emitters.ensure().enabled = true;
         SubEmitter se;
         se.system_id = child->instance_id;
         se.type = 0;  // Birth
-        c.sub_emitters.emitters.push_back(se);
+        c.sub_emitters.ensure().emitters.push_back(se);
         child->reconciled = false;
         reconcile(child);
         play(parent);
@@ -601,11 +603,11 @@ int main() {
         Burst pb;
         pb.count = MinMaxCurve(1.0f);
         d.emission.bursts.push_back(pb);
-        d.sub_emitters.enabled = true;
+        d.sub_emitters.ensure().enabled = true;
         SubEmitter se;
         se.system_id = child->instance_id;
         se.type = 2;  // Death
-        d.sub_emitters.emitters.push_back(se);
+        d.sub_emitters.ensure().emitters.push_back(se);
         child->reconciled = false;
         reconcile(child);
         play(parent);
@@ -645,8 +647,8 @@ int main() {
         SystemConfig& c = ps->edit();
         c.main.simulation_space = 1;
         c.emission.rate_over_time = MinMaxCurve(300.0f);
-        c.inherit_velocity.enabled = true;
-        c.inherit_velocity.curve = MinMaxCurve(1.0f);
+        c.inherit_velocity.ensure().enabled = true;
+        c.inherit_velocity.ensure().curve = MinMaxCurve(1.0f);
         play(ps);
         const float dt = 1.0f / 30.0f;
         for (int i = 1; i <= 10; i++) {

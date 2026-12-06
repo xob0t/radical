@@ -13,24 +13,6 @@ using namespace radical;
 using namespace radical::render;
 using managed::ManagedSpanWrapper;
 
-namespace {
-
-std::string sorting_layer_name_of(int32_t id) {
-    const auto& layers = assets::settings().sorting_layers;
-    for (const auto& l : layers)
-        if (int32_t(l.unique_id) == id) return l.name;
-    return "Default";
-}
-
-int32_t sorting_layer_id_of(const std::string& name) {
-    const auto& layers = assets::settings().sorting_layers;
-    for (const auto& l : layers)
-        if (l.name == name) return int32_t(l.unique_id);
-    return 0;
-}
-
-}  // namespace
-
 // --- Canvas --------------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Canvas::get_renderMode_Injected(System.IntPtr)", int32_t, canvas_get_render_mode,
@@ -208,12 +190,12 @@ RADICAL_ICALL("UnityEngine.Canvas::set_additionalShaderChannels_Injected(System.
 RADICAL_ICALL("UnityEngine.Canvas::get_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, canvas_get_sorting_layer_name, (intptr_t self, ManagedSpanWrapper* ret)) {
     auto* c = object_cast<Canvas>(self);
-    managed::set_out_string(ret, c ? sorting_layer_name_of(c->sorting_layer_id) : "Default");
+    managed::set_out_string(ret, c ? assets::sorting_layer_name(c->sorting_layer_id, "Default") : "Default");
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, canvas_set_sorting_layer_name, (intptr_t self, ManagedSpanWrapper* name)) {
-    if (auto* c = object_cast<Canvas>(self)) c->sorting_layer_id = sorting_layer_id_of(managed::to_utf8(name));
+    if (auto* c = object_cast<Canvas>(self)) c->sorting_layer_id = assets::sorting_layer_id(managed::to_utf8(name));
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_worldCamera_Injected(System.IntPtr)", intptr_t, canvas_get_world_camera,
@@ -352,23 +334,35 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::set_hasPopInstruction_Injected(System
 RADICAL_ICALL("UnityEngine.CanvasRenderer::get_materialCount_Injected(System.IntPtr)", int32_t, cr_get_material_count,
               (intptr_t self)) {
     auto* cr = object_cast<CanvasRenderer>(self);
-    return cr ? int32_t(cr->materials.size()) : 0;
+    return (cr && cr->data()) ? int32_t(cr->data()->materials.size()) : 0;
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::set_materialCount_Injected(System.IntPtr,System.Int32)", void,
               cr_set_material_count, (intptr_t self, int32_t n)) {
-    if (auto* cr = object_cast<CanvasRenderer>(self)) cr->materials.resize(size_t(std::max(0, n)), nullptr);
+    auto* cr = object_cast<CanvasRenderer>(self);
+    if (!cr) return;
+    if (n <= 0) {
+        if (cr->data_) cr->data_->materials.clear();
+        return;
+    }
+    cr->ensure_data().materials.resize(size_t(n), nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::get_popMaterialCount_Injected(System.IntPtr)", int32_t,
               cr_get_pop_material_count, (intptr_t self)) {
     auto* cr = object_cast<CanvasRenderer>(self);
-    return cr ? int32_t(cr->pop_materials.size()) : 0;
+    return (cr && cr->data()) ? int32_t(cr->data()->pop_materials.size()) : 0;
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::set_popMaterialCount_Injected(System.IntPtr,System.Int32)", void,
               cr_set_pop_material_count, (intptr_t self, int32_t n)) {
-    if (auto* cr = object_cast<CanvasRenderer>(self)) cr->pop_materials.resize(size_t(std::max(0, n)), nullptr);
+    auto* cr = object_cast<CanvasRenderer>(self);
+    if (!cr) return;
+    if (n <= 0) {
+        if (cr->data_) cr->data_->pop_materials.clear();
+        return;
+    }
+    cr->ensure_data().pop_materials.resize(size_t(n), nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::get_absoluteDepth_Injected(System.IntPtr)", int32_t, cr_get_absolute_depth,
@@ -431,7 +425,7 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::EnableRectClipping_Injected(System.In
               cr_enable_rect_clipping, (intptr_t self, const Rect* r)) {
     if (auto* cr = object_cast<CanvasRenderer>(self)) {
         cr->has_rect_clipping = true;
-        cr->clip_rect = *r;
+        cr->ensure_data().clip_rect = *r;
     }
 }
 
@@ -443,27 +437,31 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::DisableRectClipping_Injected(System.I
 RADICAL_ICALL("UnityEngine.CanvasRenderer::get_clippingSoftness_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               cr_get_clipping_softness, (intptr_t self, Vector2* ret)) {
     auto* cr = object_cast<CanvasRenderer>(self);
-    *ret = cr ? cr->clipping_softness : Vector2{0, 0};
+    *ret = (cr && cr->data()) ? cr->data()->clipping_softness : Vector2{0, 0};
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::set_clippingSoftness_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               cr_set_clipping_softness, (intptr_t self, const Vector2* v)) {
-    if (auto* cr = object_cast<CanvasRenderer>(self)) cr->clipping_softness = *v;
+    if (auto* cr = object_cast<CanvasRenderer>(self)) {
+        if (!cr->data_ && v->x == 0 && v->y == 0) return;
+        cr->ensure_data().clipping_softness = *v;
+    }
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::SetMaterial_Injected(System.IntPtr,System.IntPtr,System.Int32)", void,
               cr_set_material, (intptr_t self, intptr_t mat, int32_t index)) {
     auto* cr = object_cast<CanvasRenderer>(self);
     if (!cr || index < 0) return;
-    if (size_t(index) >= cr->materials.size()) cr->materials.resize(size_t(index) + 1, nullptr);
-    cr->materials[size_t(index)] = object_cast<Material>(mat);
+    auto& mats = cr->ensure_data().materials;
+    if (size_t(index) >= mats.size()) mats.resize(size_t(index) + 1, nullptr);
+    mats[size_t(index)] = object_cast<Material>(mat);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetMaterial_Injected(System.IntPtr,System.Int32)", intptr_t, cr_get_material,
               (intptr_t self, int32_t index)) {
     auto* cr = object_cast<CanvasRenderer>(self);
-    if (!cr || index < 0 || size_t(index) >= cr->materials.size()) return 0;
-    Material* m = cr->materials[size_t(index)];
+    if (!cr || !cr->data() || index < 0 || size_t(index) >= cr->data()->materials.size()) return 0;
+    Material* m = cr->data()->materials[size_t(index)];
     return managed::return_object((m && !m->is_destroyed()) ? m : nullptr);
 }
 
@@ -471,44 +469,59 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetPopMaterial_Injected(System.IntPtr
               cr_set_pop_material, (intptr_t self, intptr_t mat, int32_t index)) {
     auto* cr = object_cast<CanvasRenderer>(self);
     if (!cr || index < 0) return;
-    if (size_t(index) >= cr->pop_materials.size()) cr->pop_materials.resize(size_t(index) + 1, nullptr);
-    cr->pop_materials[size_t(index)] = object_cast<Material>(mat);
+    auto& mats = cr->ensure_data().pop_materials;
+    if (size_t(index) >= mats.size()) mats.resize(size_t(index) + 1, nullptr);
+    mats[size_t(index)] = object_cast<Material>(mat);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetPopMaterial_Injected(System.IntPtr,System.Int32)", intptr_t,
               cr_get_pop_material, (intptr_t self, int32_t index)) {
     auto* cr = object_cast<CanvasRenderer>(self);
-    if (!cr || index < 0 || size_t(index) >= cr->pop_materials.size()) return 0;
-    Material* m = cr->pop_materials[size_t(index)];
+    if (!cr || !cr->data() || index < 0 || size_t(index) >= cr->data()->pop_materials.size()) return 0;
+    Material* m = cr->data()->pop_materials[size_t(index)];
     return managed::return_object((m && !m->is_destroyed()) ? m : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::SetTexture_Injected(System.IntPtr,System.IntPtr)", void, cr_set_texture,
               (intptr_t self, intptr_t tex)) {
-    if (auto* cr = object_cast<CanvasRenderer>(self)) cr->texture = object_cast<Texture>(tex);
+    if (auto* cr = object_cast<CanvasRenderer>(self)) {
+        Texture* t = object_cast<Texture>(tex);
+        if (!t && !cr->data_) return;
+        cr->ensure_data().texture = t;
+    }
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::SetAlphaTexture_Injected(System.IntPtr,System.IntPtr)", void,
               cr_set_alpha_texture, (intptr_t self, intptr_t tex)) {
-    if (auto* cr = object_cast<CanvasRenderer>(self)) cr->alpha_texture = object_cast<Texture>(tex);
+    if (auto* cr = object_cast<CanvasRenderer>(self)) {
+        Texture* t = object_cast<Texture>(tex);
+        if (!t && !cr->data_) return;
+        cr->ensure_data().alpha_texture = t;
+    }
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetSecondaryTextureCount_Injected(System.IntPtr)", int32_t,
               cr_get_secondary_tex_count, (intptr_t self)) {
     auto* cr = object_cast<CanvasRenderer>(self);
-    return cr ? int32_t(cr->secondary_textures.size()) : 0;
+    return (cr && cr->data()) ? int32_t(cr->data()->secondary_textures.size()) : 0;
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::SetSecondaryTextureCount_Injected(System.IntPtr,System.Int32)", void,
               cr_set_secondary_tex_count, (intptr_t self, int32_t n)) {
-    if (auto* cr = object_cast<CanvasRenderer>(self)) cr->secondary_textures.resize(size_t(std::max(0, n)));
+    auto* cr = object_cast<CanvasRenderer>(self);
+    if (!cr) return;
+    if (n <= 0) {
+        if (cr->data_) cr->data_->secondary_textures.clear();
+        return;
+    }
+    cr->ensure_data().secondary_textures.resize(size_t(n));
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetSecondaryTextureName_Injected(System.IntPtr,System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, cr_get_secondary_tex_name, (intptr_t self, int32_t index, ManagedSpanWrapper* ret)) {
     auto* cr = object_cast<CanvasRenderer>(self);
-    std::string s = (cr && index >= 0 && size_t(index) < cr->secondary_textures.size())
-                        ? cr->secondary_textures[size_t(index)].name
+    std::string s = (cr && cr->data() && index >= 0 && size_t(index) < cr->data()->secondary_textures.size())
+                        ? cr->data()->secondary_textures[size_t(index)].name
                         : std::string();
     managed::set_out_string(ret, s);
 }
@@ -516,8 +529,8 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::GetSecondaryTextureName_Injected(Syst
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetSecondaryTexture_Injected(System.IntPtr,System.Int32)", intptr_t,
               cr_get_secondary_tex, (intptr_t self, int32_t index)) {
     auto* cr = object_cast<CanvasRenderer>(self);
-    if (!cr || index < 0 || size_t(index) >= cr->secondary_textures.size()) return 0;
-    Texture* t = cr->secondary_textures[size_t(index)].texture;
+    if (!cr || !cr->data() || index < 0 || size_t(index) >= cr->data()->secondary_textures.size()) return 0;
+    Texture* t = cr->data()->secondary_textures[size_t(index)].texture;
     return managed::return_object((t && !t->is_destroyed()) ? t : nullptr);
 }
 
@@ -525,9 +538,10 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetSecondaryTexture_Injected(System.I
               void, cr_set_secondary_tex, (intptr_t self, int32_t index, ManagedSpanWrapper* name, intptr_t tex)) {
     auto* cr = object_cast<CanvasRenderer>(self);
     if (!cr || index < 0) return;
-    if (size_t(index) >= cr->secondary_textures.size()) cr->secondary_textures.resize(size_t(index) + 1);
-    cr->secondary_textures[size_t(index)].name = managed::to_utf8(name);
-    cr->secondary_textures[size_t(index)].texture = object_cast<Texture>(tex);
+    auto& sec = cr->ensure_data().secondary_textures;
+    if (size_t(index) >= sec.size()) sec.resize(size_t(index) + 1);
+    sec[size_t(index)].name = managed::to_utf8(name);
+    sec[size_t(index)].texture = object_cast<Texture>(tex);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::SetMesh_Injected(System.IntPtr,System.IntPtr)", void, cr_set_mesh,
@@ -537,7 +551,8 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetMesh_Injected(System.IntPtr,System
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetMesh_Injected(System.IntPtr)", intptr_t, cr_get_mesh, (intptr_t self)) {
     auto* cr = object_cast<CanvasRenderer>(self);
-    return managed::return_object((cr && cr->source_mesh && !cr->source_mesh->is_destroyed()) ? cr->source_mesh : nullptr);
+    Mesh* m = (cr && cr->data()) ? cr->data()->source_mesh : nullptr;
+    return managed::return_object((m && !m->is_destroyed()) ? m : nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::Clear_Injected(System.IntPtr)", void, cr_clear, (intptr_t self)) {

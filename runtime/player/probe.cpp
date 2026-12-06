@@ -196,7 +196,7 @@ std::string first_resource_of(int32_t class_id) {
     serialize::SerializedFile* ggm = assets::db().file("globalgamemanagers");
     for (const auto& e : rm->container) {
         serialize::ObjectHandle h = assets::db().resolve(ggm, e.object);
-        if (h && h.info->class_id == class_id) return e.path;
+        if (h && h.class_id() == class_id) return e.path;
     }
     return std::string();
 }
@@ -281,7 +281,7 @@ void probe_audio() {
     AudioClip* data_clip = nullptr;
     for (size_t i = 0; rm && i < rm->container.size() && !data_clip; i++) {
         serialize::ObjectHandle h = assets::db().resolve(ggm, rm->container[i].object);
-        if (h && h.info->class_id == 83) data_clip = dynamic_cast<AudioClip*>(assets::load(h));
+        if (h && h.class_id() == 83) data_clip = dynamic_cast<AudioClip*>(assets::load(h));
     }
     check(data_clip && !data_clip->resource.empty(), "the data's Resources have an AudioClip with a bank");
     if (!data_clip || data_clip->resource.empty()) return;
@@ -544,7 +544,7 @@ void probe_scene() {
         check(native && go_native && listed && !go_native->components.empty() &&
                   go_native->components[0] == go_native->transform(),
               "%s on '%s' (tag %s): listed among its %zu components, Transform first", class_name(mb).c_str(),
-              name_of(go).c_str(), go_native ? go_native->tag.c_str() : "?", go_native ? go_native->components.size() : 0);
+              name_of(go).c_str(), go_native ? go_native->tag().c_str() : "?", go_native ? go_native->components.size() : 0);
     }
 }
 
@@ -618,9 +618,10 @@ void probe_prefs() {
 
 // Every MonoBehaviour in the data, loaded and its managed fields read.
 void probe_fields() {
+    assets::set_keep_field_results(true);
     for (serialize::SerializedFile* f : assets::db().files()) {
         for (const serialize::ObjectInfo& o : f->objects()) {
-            if (o.class_id != 114) continue;
+            if (f->object_class_id(o) != 114) continue;
             Object* obj = assets::load(serialize::ObjectHandle{f, &o});
             const assets::FieldReadResult* fr = assets::field_result(obj);
             std::string cls = obj && obj->managed_class ? managed::class_full_name(obj->managed_class) : "?";
@@ -628,9 +629,8 @@ void probe_fields() {
                 check(false, "%s path id %lld: no field read (%s)", f->name().c_str(), (long long)o.path_id, cls.c_str());
                 continue;
             }
-            const auto* mb = dynamic_cast<const serialize::unity::MonoBehaviour*>(
-                assets::db().get<serialize::unity::MonoBehaviour>(serialize::ObjectHandle{f, &o}));
-            size_t size = mb ? mb->raw.size() : 0;
+            serialize::unity::MonoBehaviour mb;
+            size_t size = assets::db().load(serialize::ObjectHandle{f, &o}, mb) ? mb.raw.size() : 0;
             std::string where = f->name() + " path id " + std::to_string(o.path_id) + " " + cls;
             if (fr->complete)
                 check(true, "%s: %zu fields, all %zu bytes consumed: %s", where.c_str(), fr->fields, size, fr->summary.c_str());
@@ -1615,9 +1615,11 @@ void probe_programs() {
     std::vector<std::string> names;
     for (serialize::SerializedFile* f : db.files())
         for (const serialize::ObjectInfo& info : f->objects()) {
-            if (info.class_id != 48) continue;
-            const serialize::unity::Shader* s = db.get<serialize::unity::Shader>(serialize::ObjectHandle{f, &info});
-            if (s && std::find(names.begin(), names.end(), s->name) == names.end()) names.push_back(s->name);
+            if (f->object_class_id(info) != 48) continue;
+            serialize::unity::Shader s;
+            if (db.load(serialize::ObjectHandle{f, &info}, s) &&
+                std::find(names.begin(), names.end(), s.name) == names.end())
+                names.push_back(s.name);
         }
     for (const std::string& n : only)
         if (std::find(names.begin(), names.end(), n) == names.end()) names.push_back(n);  // built-in resources

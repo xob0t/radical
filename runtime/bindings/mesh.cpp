@@ -2,6 +2,7 @@
 #include <cstring>
 #include <vector>
 
+#include "bindings/marshal.h"
 #include "core/log.h"
 #include "render/objects.h"
 #include "scripting/icalls.h"
@@ -123,18 +124,14 @@ RADICAL_ICALL("UnityEngine.Mesh::set_subMeshCount_Injected(System.IntPtr,System.
     if (auto* m = object_cast<Mesh>(self)) m->set_submesh_count(n);
 }
 
-struct MeshBounds {
-    Vector3 center, extents;
-};
-
 RADICAL_ICALL("UnityEngine.Mesh::get_bounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void, mesh_get_bounds,
-              (intptr_t self, MeshBounds* ret)) {
+              (intptr_t self, bindings::Bounds* ret)) {
     auto* m = object_cast<Mesh>(self);
-    if (ret) *ret = m ? MeshBounds{m->center, m->extents} : MeshBounds{{0, 0, 0}, {0, 0, 0}};
+    if (ret) *ret = m ? bindings::Bounds{m->center, m->extents} : bindings::Bounds{{0, 0, 0}, {0, 0, 0}};
 }
 
 RADICAL_ICALL("UnityEngine.Mesh::set_bounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void, mesh_set_bounds,
-              (intptr_t self, const MeshBounds* b)) {
+              (intptr_t self, const bindings::Bounds* b)) {
     if (auto* m = object_cast<Mesh>(self); m && b) {
         m->center = b->center;
         m->extents = b->extents;

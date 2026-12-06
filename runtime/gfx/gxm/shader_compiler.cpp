@@ -18,6 +18,8 @@
 #include "core/platform.h"
 #include "gfx/gxm/gxm.h"
 #include "render/program_source.h"
+#include "serialize/io.h"
+#include "serialize/pooled_fs.h"
 
 namespace radical::gfx::gxm {
 
@@ -74,7 +76,7 @@ void make_dirs(const std::string& path) {
 }
 
 bool read_file(const std::string& path, std::vector<uint8_t>& out) {
-    SceUID fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
+    SceUID fd = serialize::vita_open(path.c_str(), SCE_O_RDONLY, 0, false);
     if (fd < 0) return false;
     SceOff size = sceIoLseek(fd, 0, SCE_SEEK_END);
     sceIoLseek(fd, 0, SCE_SEEK_SET);
@@ -89,7 +91,7 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out) {
 
 bool write_file(const std::string& path, const std::vector<uint8_t>& data) {
     std::string tmp = path + ".tmp";
-    SceUID fd = sceIoOpen(tmp.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    SceUID fd = serialize::vita_open(tmp.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666, false);
     if (fd < 0) return false;
     bool ok = sceIoWrite(fd, data.data(), SceSize(data.size())) == int(data.size());
     sceIoClose(fd);
@@ -260,6 +262,9 @@ bool compiler_available(std::string* why) {
             if (sceIoGetstat(path, &st) < 0) continue;
             int status = 0;
             SceUID m = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, &status);
+            // Out of descriptors (0x80010018, EMFILE): the loader's pool gives idle ones back.
+            for (int i = 0; i < 8 && m == SceUID(0x80010018) && serialize::shed_descriptor(); i++)
+                m = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, &status);
             if (m < 0) {
                 g_why = std::string("loading ") + path + " failed";
                 char code[16];
