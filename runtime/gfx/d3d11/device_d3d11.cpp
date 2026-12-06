@@ -325,6 +325,13 @@ public:
     bool copy_backbuffer(Texture* dst) override;
     bool grabs() const override { return true; }
     bool hdr_targets() const override { return true; }
+    bool gpu_profiling() const override { return gpu_profile_enabled_; }
+    void gpu_frame_begin(int frame) override;
+    void gpu_stage_begin(GpuStage stage) override;
+    void gpu_stage_end(GpuStage stage) override;
+    void gpu_frame_end() override;
+    void gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush) override;
+    uint64_t gpu_ring_skipped() const override { return gpu_ring_skipped_; }
 
     bool closed = false;
     HWND hwnd = nullptr;
@@ -409,6 +416,34 @@ private:
     uint64_t cur_ib_id_ = 0;
     DXGI_FORMAT cur_ib_fmt_ = DXGI_FORMAT_UNKNOWN;
     bool fence_failed_ = false;
+
+    // Opt-in D3D11 timestamp query ring (RADICAL_GPU_PROFILE=1).
+    static constexpr size_t kGpuRingSize = 6;
+    static constexpr size_t kGpuMaxSpans = 256;
+    struct GpuSpan {
+        GpuStage stage = GpuStage::Frame;
+        size_t pool_idx = 0;
+        bool closed = false;
+    };
+    struct GpuFrameSlot {
+        ID3D11Query* disjoint = nullptr;
+        ID3D11Query* frame_begin = nullptr;
+        ID3D11Query* frame_end = nullptr;
+        std::vector<std::pair<ID3D11Query*, ID3D11Query*>> span_pool;
+        std::vector<GpuSpan> spans;
+        std::vector<size_t> open_stack;
+        int nested_depth = 0;
+        int frame = -1;
+        bool pending = false;
+        Counters start_counters{};
+        Counters end_counters{};
+    };
+    bool gpu_profile_enabled_ = false;
+    bool gpu_frame_active_ = false;
+    size_t gpu_write_idx_ = 0;
+    size_t gpu_read_idx_ = 0;
+    uint64_t gpu_ring_skipped_ = 0;
+    GpuFrameSlot gpu_ring_[kGpuRingSize];
 };
 
 D3D11Device* g_device = nullptr;
@@ -540,11 +575,34 @@ bool D3D11Device::init(int width, int height, const char* title) {
         SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
     viewport_ = {0, 0, width, height};
+    if (const char* gp = std::getenv("RADICAL_GPU_PROFILE"); gp && std::strcmp(gp, "1") == 0) {
+        bool ok = true;
+        D3D11_QUERY_DESC dd = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+        D3D11_QUERY_DESC td = {D3D11_QUERY_TIMESTAMP, 0};
+        for (size_t i = 0; i < kGpuRingSize && ok; i++) {
+            ok = SUCCEEDED(dev_->CreateQuery(&dd, &gpu_ring_[i].disjoint)) &&
+                 SUCCEEDED(dev_->CreateQuery(&td, &gpu_ring_[i].frame_begin)) &&
+                 SUCCEEDED(dev_->CreateQuery(&td, &gpu_ring_[i].frame_end));
+        }
+        gpu_profile_enabled_ = ok;
+        if (ok) RLOG("d3d11", "GPU timestamp profiling on (RADICAL_GPU_PROFILE=1)");
+        else RWARN("d3d11", "RADICAL_GPU_PROFILE=1 requested but timestamp query creation failed");
+    }
     RLOG("d3d11", "window %dx%d (%s)", width, height, window_mode_.c_str());
     return true;
 }
 
 D3D11Device::~D3D11Device() {
+    for (GpuFrameSlot& slot : gpu_ring_) {
+        release(slot.disjoint);
+        release(slot.frame_begin);
+        release(slot.frame_end);
+        for (auto& pair : slot.span_pool) {
+            release(pair.first);
+            release(pair.second);
+        }
+        slot.span_pool.clear();
+    }
     for (auto& f : fences_) f.second->Release();
     for (ID3D11Query* q : spare_queries_) q->Release();
     for (auto& p : blend_states_) p.second->Release();
@@ -813,6 +871,7 @@ void D3D11Device::set_render_target(Texture* color, Texture* depth) {
 void D3D11Device::bind_targets() {
     if (!targets_dirty_) return;
     targets_dirty_ = false;
+    counters().rt_switches++;
     if (!color_ && !depth_) {
         ctx_->OMSetRenderTargets(1, &bb_rtv_, bb_depth_.dsv);
         return;
@@ -840,6 +899,7 @@ void D3D11Device::set_viewport(const Viewport& v) {
     has_viewport_ = true;
     D3D11_VIEWPORT vp = {float(v.x), float(v.y), float(v.width), float(v.height), 0.0f, 1.0f};
     ctx_->RSSetViewports(1, &vp);
+    counters().state_changes++;
 }
 
 void D3D11Device::set_scissor(const Viewport& v) {
@@ -850,6 +910,7 @@ void D3D11Device::set_scissor(const Viewport& v) {
     has_scissor_ = true;
     D3D11_RECT r = {v.x, v.y, v.x + v.width, v.y + v.height};
     ctx_->RSSetScissorRects(1, &r);
+    counters().state_changes++;
 }
 
 void D3D11Device::clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) {
@@ -914,10 +975,12 @@ void D3D11Device::set_constants(Stage stage, int slot, const void* data, size_t 
     }
     std::memcpy(m.pData, cb.shadow.data(), cb.size);
     ctx_->Unmap(cb.buf, 0);
+    counters().cb_uploads++;
     if (rebind) {
         if (stage == Stage::Vertex) ctx_->VSSetConstantBuffers(UINT(slot), 1, &cb.buf);
         else ctx_->PSSetConstantBuffers(UINT(slot), 1, &cb.buf);
         cb.bound = true;
+        counters().state_changes++;
     }
 }
 
@@ -933,6 +996,7 @@ void D3D11Device::set_texture(Stage stage, int slot, Texture* t) {
     ID3D11ShaderResourceView* srv = dt ? dt->srv : nullptr;
     if (stage == Stage::Vertex) ctx_->VSSetShaderResources(UINT(slot), 1, &srv);
     else ctx_->PSSetShaderResources(UINT(slot), 1, &srv);
+    counters().texture_binds++;
     // D3D11 binds null instead of a texture that is the current render target. Record the slot as
     // empty then, so binding the same texture again after the target changes isn't skipped.
     const bool is_target = dt && (dt == color_ || dt == depth_);
@@ -964,6 +1028,7 @@ void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
     bound_sampler_[st][slot] = ss;
     if (stage == Stage::Vertex) ctx_->VSSetSamplers(UINT(slot), 1, &ss);
     else ctx_->PSSetSamplers(UINT(slot), 1, &ss);
+    counters().state_changes++;
 }
 
 ID3D11BlendState* D3D11Device::blend_state(const BlendState& b) {
@@ -1111,6 +1176,7 @@ void D3D11Device::draw(const DrawCall& c) {
     if (cur_layout_ != layout) {
         ctx_->IASetInputLayout(layout);
         cur_layout_ = layout;
+        counters().state_changes++;
     }
     for (int i = 0; i < c.stream_count && i < 15; i++) {
         auto* b = static_cast<D3DBuffer*>(c.streams[i].buffer);
@@ -1121,6 +1187,7 @@ void D3D11Device::draw(const DrawCall& c) {
             ID3D11Buffer* buf = b ? b->buf : nullptr;
             ctx_->IASetVertexBuffers(UINT(i), 1, &buf, &stride, &offset);
             cur = {bid, stride, offset, true};
+            counters().state_changes++;
         }
     }
     if (default_slot >= 0) {
@@ -1129,6 +1196,7 @@ void D3D11Device::draw(const DrawCall& c) {
             UINT stride = 0, offset = 0;
             ctx_->IASetVertexBuffers(UINT(default_slot), 1, &defaults_, &stride, &offset);
             cur = {UINT64_MAX, 0, 0, true};
+            counters().state_changes++;
         }
     }
     D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -1138,22 +1206,26 @@ void D3D11Device::draw(const DrawCall& c) {
     if (cur_topo_ != topo) {
         ctx_->IASetPrimitiveTopology(topo);
         cur_topo_ = topo;
+        counters().state_changes++;
     }
     if (cur_vs_id_ != vs->id) {
         ctx_->VSSetShader(vs->vs, nullptr, 0);
         cur_vs_id_ = vs->id;
+        counters().state_changes++;
     }
     const uint64_t ps_id = ps ? ps->id : 0;
     if (!ps_bound_ || cur_ps_id_ != ps_id) {
         ctx_->PSSetShader(ps ? ps->ps : nullptr, nullptr, 0);
         cur_ps_id_ = ps_id;
         ps_bound_ = true;
+        counters().state_changes++;
     }
     ID3D11BlendState* bs = blend_state(c.state.blend);
     if (cur_blend_ != bs) {
         const float factor[4] = {0, 0, 0, 0};
         ctx_->OMSetBlendState(bs, factor, 0xffffffffu);
         cur_blend_ = bs;
+        counters().state_changes++;
     }
     ID3D11DepthStencilState* ds = depth_state(c.state);
     const UINT sref = c.state.stencil.enabled ? c.state.stencil.ref : 0u;
@@ -1161,11 +1233,13 @@ void D3D11Device::draw(const DrawCall& c) {
         ctx_->OMSetDepthStencilState(ds, sref);
         cur_ds_ = ds;
         cur_stencil_ref_ = sref;
+        counters().state_changes++;
     }
     ID3D11RasterizerState* rs = raster_state(c.state);
     if (cur_raster_ != rs) {
         ctx_->RSSetState(rs);
         cur_raster_ = rs;
+        counters().state_changes++;
     }
     if (c.index_buffer) {
         auto* ib = static_cast<D3DBuffer*>(c.index_buffer);
@@ -1174,6 +1248,7 @@ void D3D11Device::draw(const DrawCall& c) {
             ctx_->IASetIndexBuffer(ib->buf, fmt, 0);
             cur_ib_id_ = ib->id;
             cur_ib_fmt_ = fmt;
+            counters().state_changes++;
         }
         ctx_->DrawIndexed(c.index_count, c.first_index, c.base_vertex);
     } else {
@@ -1339,6 +1414,7 @@ void D3D11Device::copy_texture(Texture* src, Texture* dst) {
     auto* d = static_cast<D3DTexture*>(dst);
     if (!s || !d || !s->tex || !d->tex) return;
     ctx_->CopySubresourceRegion(d->tex, 0, 0, 0, 0, s->tex, 0, nullptr);
+    counters().copies++;
 }
 
 bool D3D11Device::copy_backbuffer(Texture* dst) {
@@ -1349,7 +1425,130 @@ bool D3D11Device::copy_backbuffer(Texture* dst) {
     d->tex->GetDesc(&dd);
     if (bd.Width != dd.Width || bd.Height != dd.Height || bd.Format != dd.Format) return false;
     ctx_->CopySubresourceRegion(d->tex, 0, 0, 0, 0, bb_tex_, 0, nullptr);
+    counters().copies++;
     return true;
+}
+
+void D3D11Device::gpu_frame_begin(int frame) {
+    if (!gpu_profile_enabled_ || gpu_frame_active_) return;
+    GpuFrameSlot& slot = gpu_ring_[gpu_write_idx_];
+    if (slot.pending) {
+        // Ring full (GPU behind by kGpuRingSize frames): skip rather than stall.
+        gpu_ring_skipped_++;
+        return;
+    }
+    slot.frame = frame;
+    slot.spans.clear();
+    slot.open_stack.clear();
+    slot.nested_depth = 0;
+    slot.start_counters = counters();
+    ctx_->Begin(slot.disjoint);
+    ctx_->End(slot.frame_begin);
+    gpu_frame_active_ = true;
+}
+
+void D3D11Device::gpu_stage_begin(GpuStage stage) {
+    if (!gpu_profile_enabled_ || !gpu_frame_active_) return;
+    GpuFrameSlot& slot = gpu_ring_[gpu_write_idx_];
+    // Skip nested spans (e.g. HdrCopy inside PostProcess) so stage columns don't double-count.
+    if (!slot.open_stack.empty()) {
+        slot.nested_depth++;
+        return;
+    }
+    size_t idx = slot.spans.size();
+    if (idx >= kGpuMaxSpans) return;
+    if (idx >= slot.span_pool.size()) {
+        D3D11_QUERY_DESC td = {D3D11_QUERY_TIMESTAMP, 0};
+        ID3D11Query* q0 = nullptr;
+        ID3D11Query* q1 = nullptr;
+        if (FAILED(dev_->CreateQuery(&td, &q0)) || FAILED(dev_->CreateQuery(&td, &q1))) {
+            release(q0);
+            release(q1);
+            return;
+        }
+        slot.span_pool.push_back({q0, q1});
+    }
+    ctx_->End(slot.span_pool[idx].first);
+    slot.spans.push_back({stage, idx, false});
+    slot.open_stack.push_back(idx);
+}
+
+void D3D11Device::gpu_stage_end(GpuStage stage) {
+    if (!gpu_profile_enabled_ || !gpu_frame_active_) return;
+    GpuFrameSlot& slot = gpu_ring_[gpu_write_idx_];
+    if (slot.nested_depth > 0) {
+        slot.nested_depth--;
+        return;
+    }
+    if (slot.open_stack.empty()) return;
+    size_t idx = slot.open_stack.back();
+    if (slot.spans[idx].stage != stage) return;
+    slot.open_stack.pop_back();
+    ctx_->End(slot.span_pool[slot.spans[idx].pool_idx].second);
+    slot.spans[idx].closed = true;
+}
+
+void D3D11Device::gpu_frame_end() {
+    if (!gpu_profile_enabled_ || !gpu_frame_active_) return;
+    GpuFrameSlot& slot = gpu_ring_[gpu_write_idx_];
+    while (!slot.open_stack.empty()) {
+        size_t idx = slot.open_stack.back();
+        slot.open_stack.pop_back();
+        ctx_->End(slot.span_pool[slot.spans[idx].pool_idx].second);
+        slot.spans[idx].closed = true;
+    }
+    ctx_->End(slot.frame_end);
+    ctx_->End(slot.disjoint);
+    slot.end_counters = counters();
+    slot.pending = true;
+    gpu_write_idx_ = (gpu_write_idx_ + 1) % kGpuRingSize;
+    gpu_frame_active_ = false;
+}
+
+void D3D11Device::gpu_collect_timings(std::vector<GpuFrameTiming>& out, bool flush) {
+    if (!gpu_profile_enabled_) return;
+    for (size_t iter = 0; iter < kGpuRingSize; iter++) {
+        GpuFrameSlot& slot = gpu_ring_[gpu_read_idx_];
+        if (!slot.pending) break;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d = {};
+        HRESULT hr = ctx_->GetData(slot.disjoint, &d, sizeof d, flush ? 0 : D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_FALSE && flush) {
+            ctx_->Flush();
+            const auto t0 = std::chrono::steady_clock::now();
+            while (hr == S_FALSE && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500)) {
+                Sleep(1);
+                hr = ctx_->GetData(slot.disjoint, &d, sizeof d, 0);
+            }
+        }
+        if (hr != S_OK) break;
+        uint64_t t_start = 0, t_end = 0;
+        const bool ok_frame = ctx_->GetData(slot.frame_begin, &t_start, sizeof t_start, 0) == S_OK &&
+                              ctx_->GetData(slot.frame_end, &t_end, sizeof t_end, 0) == S_OK;
+        if (ok_frame && !d.Disjoint && d.Frequency > 0) {
+            const double to_ms = 1000.0 / double(d.Frequency);
+            GpuFrameTiming row;
+            row.frame = slot.frame;
+            if (t_end >= t_start) row.stage_ms[int(GpuStage::Frame)] = float(double(t_end - t_start) * to_ms);
+            for (const GpuSpan& sp : slot.spans) {
+                if (!sp.closed) continue;
+                uint64_t a = 0, b = 0;
+                if (ctx_->GetData(slot.span_pool[sp.pool_idx].first, &a, sizeof a, 0) == S_OK &&
+                    ctx_->GetData(slot.span_pool[sp.pool_idx].second, &b, sizeof b, 0) == S_OK && b >= a) {
+                    const int s = int(sp.stage);
+                    if (s >= 0 && s < int(GpuStage::Count)) row.stage_ms[s] += float(double(b - a) * to_ms);
+                }
+            }
+            row.draws = uint32_t(slot.end_counters.draws - slot.start_counters.draws);
+            row.rt_switches = uint32_t(slot.end_counters.rt_switches - slot.start_counters.rt_switches);
+            row.state_changes = uint32_t(slot.end_counters.state_changes - slot.start_counters.state_changes);
+            row.texture_binds = uint32_t(slot.end_counters.texture_binds - slot.start_counters.texture_binds);
+            row.cb_uploads = uint32_t(slot.end_counters.cb_uploads - slot.start_counters.cb_uploads);
+            row.copies = uint32_t(slot.end_counters.copies - slot.start_counters.copies);
+            out.push_back(row);
+        }
+        slot.pending = false;
+        gpu_read_idx_ = (gpu_read_idx_ + 1) % kGpuRingSize;
+    }
 }
 
 }  // namespace
