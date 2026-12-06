@@ -41,6 +41,14 @@ int main() {
     render::RenderTexture* hdr =
         render::get_temporary(16, 16, render::fmt::R16G16B16A16_SFloat, 0, 1, 1, 0, 2, 1);
     expect(hdr && color_format(intptr_t(hdr), true) == render::fmt::R16G16B16A16_SFloat, "an HDR temporary's format");
+    // Texture.texelSize: (1 / width, 1 / height), which uGUI's RawImage multiplies its UVs by.
+    auto texel_size = icall<void (*)(intptr_t, Vector2*)>(
+        "UnityEngine.Texture::get_texelSize_Injected(System.IntPtr,UnityEngine.Vector2&)");
+    if (texel_size && rt) {
+        Vector2 ts{0, 0};
+        texel_size(intptr_t(rt), &ts);
+        expect(ts.x == 1.0f / 64.0f && ts.y == 1.0f / 32.0f, "Texture.texelSize of a 64x32 target is (1/64, 1/32)");
+    }
     render::release_temporary(rt);
     render::release_temporary(hdr);
     expect(uv_top(), "SystemInfo.graphicsUVStartsAtTop: true (the Direct3D convention every backend draws in)");

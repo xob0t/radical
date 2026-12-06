@@ -149,6 +149,16 @@ RADICAL_ICALL("UnityEngine.Texture::GetDataHeight_Injected(System.IntPtr)", int3
     return t ? t->height : 0;
 }
 
+// Texture.texelSize: one texel in UV units, (1 / width, 1 / height); zero for an empty texture. uGUI's RawImage
+// scales its UVs by width * texelSize, so a zero here collapsed every RawImage onto one texel (Rubinite's Beast
+// finisher showed its RenderTexture's background colour, not the silhouette drawn into it).
+RADICAL_ICALL("UnityEngine.Texture::get_texelSize_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
+              texture_get_texel_size, (intptr_t self, Vector2* ret)) {
+    if (!ret) return;
+    const Texture* t = object_cast<Texture>(self);
+    *ret = {t && t->width > 0 ? 1.0f / float(t->width) : 0.0f, t && t->height > 0 ? 1.0f / float(t->height) : 0.0f};
+}
+
 RADICAL_ICALL("UnityEngine.Texture::get_isReadable_Injected(System.IntPtr)", bool, texture_get_is_readable, (intptr_t self)) {
     auto* t = object_cast<Texture2D>(self);
     return t && t->is_readable();
