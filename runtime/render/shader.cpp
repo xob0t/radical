@@ -194,11 +194,11 @@ struct ShaderBlob {
         int32_t offset, length, segment;
     };
     // Only the D3D11 platform's LZ4-compressed segments are kept (typically 4-8x smaller than decompressed);
-    // decompressed segments are never retained past scene-load warm-up.
+    // at most one decompressed segment is cached during scene-load warm-up and released before the next shader.
     std::vector<CompressedSeg> compressed;
     std::vector<Entry> entries;
-    mutable std::vector<std::vector<uint8_t>> cache;
-    mutable size_t remaining_variants = 0;
+    mutable int cached_seg = -1;
+    mutable std::vector<uint8_t> cached_data;
 
     bool decompress_segment(size_t seg, std::vector<uint8_t>& out) const {
         if (seg >= compressed.size()) return false;
@@ -208,39 +208,46 @@ struct ShaderBlob {
         return got == long(cs.decompressed_len);
     }
 
-    bool entry(size_t i, bool keep_cache, std::vector<uint8_t>& scratch, const uint8_t*& p, size_t& n) const {
+    int entry_segment(size_t i) const {
+        if (i >= entries.size()) return -1;
+        const int32_t s = entries[i].segment;
+        return (s >= 0 && size_t(s) < compressed.size()) ? int(s) : -1;
+    }
+
+    bool slice_from_segment(size_t i, const std::vector<uint8_t>& seg_buf, const uint8_t*& p, size_t& n) const {
         if (i >= entries.size()) return false;
         const Entry& e = entries[i];
-        if (e.segment < 0 || size_t(e.segment) >= compressed.size()) return false;
-        const size_t s = size_t(e.segment);
-        const std::vector<uint8_t>* seg_buf = nullptr;
-        if (s < cache.size() && !cache[s].empty()) {
-            seg_buf = &cache[s];
-        } else if (keep_cache) {
-            if (cache.size() < compressed.size()) cache.resize(compressed.size());
-            if (!decompress_segment(s, cache[s])) {
-                std::vector<uint8_t>().swap(cache[s]);
-                return false;
-            }
-            seg_buf = &cache[s];
-        } else {
-            if (!decompress_segment(s, scratch)) return false;
-            seg_buf = &scratch;
-        }
-        if (e.offset < 0 || e.length < 0 || size_t(e.offset) + size_t(e.length) > seg_buf->size()) return false;
-        p = seg_buf->data() + e.offset;
+        if (e.offset < 0 || e.length < 0 || size_t(e.offset) + size_t(e.length) > seg_buf.size()) return false;
+        p = seg_buf.data() + e.offset;
         n = size_t(e.length);
         return true;
     }
 
-    void release_cache() const { std::vector<std::vector<uint8_t>>().swap(cache); }
-
-    void note_variant_done() const {
-        if (remaining_variants > 0 && --remaining_variants == 0) {
-            std::vector<CompressedSeg>().swap(const_cast<std::vector<CompressedSeg>&>(compressed));
-            std::vector<Entry>().swap(const_cast<std::vector<Entry>&>(entries));
-            release_cache();
+    bool entry(size_t i, bool keep_cache, std::vector<uint8_t>& scratch, const uint8_t*& p, size_t& n,
+               int& seg_out, const std::vector<uint8_t>*& buf_out) const {
+        seg_out = entry_segment(i);
+        buf_out = nullptr;
+        if (seg_out < 0) return false;
+        const size_t s = size_t(seg_out);
+        if (cached_seg == seg_out && !cached_data.empty()) {
+            buf_out = &cached_data;
+        } else if (keep_cache) {
+            if (!decompress_segment(s, cached_data)) {
+                release_cache();
+                return false;
+            }
+            cached_seg = seg_out;
+            buf_out = &cached_data;
+        } else {
+            if (!decompress_segment(s, scratch)) return false;
+            buf_out = &scratch;
         }
+        return slice_from_segment(i, *buf_out, p, n);
+    }
+
+    void release_cache() const {
+        cached_seg = -1;
+        std::vector<uint8_t>().swap(cached_data);
     }
 };
 
@@ -256,6 +263,7 @@ namespace {
 bool g_warmup_keep_blob_cache = false;
 std::vector<std::shared_ptr<const ShaderBlob>>* g_warmup_blobs = nullptr;
 size_t* g_warmup_materialized = nullptr;
+size_t* g_warmup_peak_cache = nullptr;
 
 bool read_blob(V root, int platform_index, ShaderBlob& out) {
     const std::string& compressed = root["compressedBlob"].v ? root["compressedBlob"].v->s : std::string();
@@ -534,7 +542,6 @@ void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob
             def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
                 if (k < keyword_names.size()) def->keyword_names.push_back(keyword_names[k]);
-            blob->remaining_variants++;
             pv.deferred = std::move(def);
             pv.materialized = false;
             out.variants.push_back(std::move(pv));
@@ -569,11 +576,15 @@ void ensure_variant_ready(const ProgramVariant& cv) {
     std::vector<uint8_t> prog_scratch;
     const uint8_t* p = nullptr;
     size_t n = 0;
+    int prog_seg = -1;
+    const std::vector<uint8_t>* prog_buf = nullptr;
     bool ok = false;
-    if (!def->blob->entry(size_t(def->blob_index), keep_cache, prog_scratch, p, n)) {
+    if (!def->blob->entry(size_t(def->blob_index), keep_cache, prog_scratch, p, n, prog_seg, prog_buf)) {
         RWARN("shader", "%s pass %d: subprogram blob entry %d out of range or failed to decompress",
               def->shader.c_str(), def->pass, def->blob_index);
     } else {
+        if (keep_cache && g_warmup_peak_cache)
+            *g_warmup_peak_cache = std::max(*g_warmup_peak_cache, def->blob->cached_data.capacity());
         // Entry: version, program type, 4 stats, temp registers, keywords, then the code.
         Reader r{p, n};
         for (int k = 0; k < 6; k++) r.i32();
@@ -598,14 +609,28 @@ void ensure_variant_ready(const ProgramVariant& cv) {
                 std::memcpy(&dxbc_size, dxbc + 24, 4);
                 if (dxbc + dxbc_size > code + code_size) dxbc_size = uint32_t(code + code_size - dxbc);
                 if (def->param_blob_index >= 0) {
-                    std::vector<uint8_t> param_scratch;
                     const uint8_t* pp = nullptr;
                     size_t pn = 0;
-                    if (def->blob->entry(size_t(def->param_blob_index), keep_cache, param_scratch, pp, pn))
-                        read_params(pp, pn, pv);
-                    else
-                        RWARN("shader", "%s pass %d: parameter blob entry %d out of range or failed to decompress",
-                              def->shader.c_str(), def->pass, def->param_blob_index);
+                    const int param_seg = def->blob->entry_segment(size_t(def->param_blob_index));
+                    if (param_seg >= 0 && param_seg == prog_seg && prog_buf) {
+                        // Reuse the already-decompressed segment buffer without invalidating dxbc.
+                        if (def->blob->slice_from_segment(size_t(def->param_blob_index), *prog_buf, pp, pn))
+                            read_params(pp, pn, pv);
+                        else
+                            RWARN("shader", "%s pass %d: parameter blob entry %d out of range",
+                                  def->shader.c_str(), def->pass, def->param_blob_index);
+                    } else {
+                        // Different segment: decompress into a local scratch so dxbc (pointing into prog_buf) stays valid.
+                        std::vector<uint8_t> param_scratch;
+                        int dummy_seg = -1;
+                        const std::vector<uint8_t>* dummy_buf = nullptr;
+                        if (def->blob->entry(size_t(def->param_blob_index), false, param_scratch, pp, pn, dummy_seg,
+                                             dummy_buf))
+                            read_params(pp, pn, pv);
+                        else
+                            RWARN("shader", "%s pass %d: parameter blob entry %d out of range or failed to decompress",
+                                  def->shader.c_str(), def->pass, def->param_blob_index);
+                    }
                 }
                 if (def->common) merge_common_params(*def->common, pv);
                 apply_matrix_packing(dxbc, dxbc_size, pv);
@@ -633,7 +658,6 @@ void ensure_variant_ready(const ProgramVariant& cv) {
         }
     }
     if (ok && g_warmup_materialized) (*g_warmup_materialized)++;
-    def->blob->note_variant_done();
     pv.deferred.reset();
     pv.materialized = true;
 }
@@ -641,34 +665,55 @@ void ensure_variant_ready(const ProgramVariant& cv) {
 void warmup_scene_shaders() {
     if (!render::device()) return;
     const double t0 = platform::now();
-    std::vector<std::shared_ptr<const ShaderBlob>> touched;
-    size_t materialized = 0;
-    size_t materials_checked = 0;
-    g_warmup_keep_blob_cache = true;
-    g_warmup_blobs = &touched;
-    g_warmup_materialized = &materialized;
+    // Group live materials by shader so each shader's single-segment decompressed cache is released
+    // immediately before moving on to the next shader (keeps Vita warm-up peak memory minimal).
+    std::vector<Material*> grouped;
     const auto& mats = objects_of_class_raw(ClassID::Material);
+    grouped.reserve(mats.size());
     for (Object* o : mats) {
         auto* m = static_cast<Material*>(o);
         if (!m || m->is_destroyed() || !m->shader || m->shader->is_destroyed() || !m->shader->data) continue;
-        const ShaderData& sd = *m->shader->data;
-        const SubShader* sub = sd.active();
+        if (!m->shader->data->active()) continue;
+        grouped.push_back(m);
+    }
+    std::stable_sort(grouped.begin(), grouped.end(), [](const Material* a, const Material* b) {
+        return a->shader->data.get() < b->shader->data.get();
+    });
+
+    std::vector<std::shared_ptr<const ShaderBlob>> touched;
+    size_t materialized = 0;
+    size_t peak_cache = 0;
+    g_warmup_keep_blob_cache = true;
+    g_warmup_blobs = &touched;
+    g_warmup_materialized = &materialized;
+    g_warmup_peak_cache = &peak_cache;
+    const ShaderData* prev_sd = nullptr;
+    for (Material* m : grouped) {
+        const ShaderData* sd = m->shader->data.get();
+        if (sd != prev_sd) {
+            for (const auto& b : touched)
+                if (b) b->release_cache();
+            touched.clear();
+            prev_sd = sd;
+        }
+        const SubShader* sub = sd->active();
         if (!sub) continue;
-        materials_checked++;
         for (const ShaderPass& pass : sub->passes) {
             if (!pass_warmed_up(pass)) continue;
-            select_variant(sd, pass.vs, m->keywords);
-            select_variant(sd, pass.ps, m->keywords);
+            const ProgramVariant* vs = select_variant(*sd, pass.vs, m->keywords);
+            const ProgramVariant* ps = select_variant(*sd, pass.ps, m->keywords);
+            if (vs && ps) pair_programs(*vs, *ps);
         }
     }
     g_warmup_keep_blob_cache = false;
     g_warmup_blobs = nullptr;
     g_warmup_materialized = nullptr;
+    g_warmup_peak_cache = nullptr;
     for (const auto& b : touched)
         if (b) b->release_cache();
     if (materialized > 0)
-        RLOG("shader", "warmup: %zu material(s), materialized %zu variant(s) in %.1f ms", materials_checked,
-             materialized, (platform::now() - t0) * 1000.0);
+        RLOG("shader", "warmup: %zu material(s), materialized %zu variant(s) in %.1f ms (peak cache %.2f MiB)",
+             grouped.size(), materialized, (platform::now() - t0) * 1000.0, double(peak_cache) / (1024.0 * 1024.0));
 }
 
 const ShaderProperty* ShaderData::property(int32_t prop) const {
