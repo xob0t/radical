@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -642,9 +643,140 @@ bool set_instance_id(Object* o, int32_t instance_id);
 // Treats a managed m_CachedPtr / _unity_self value as a native object. Returns null for
 // zero and for pointers that are not live objects of ours.
 Object* object_from_ptr(intptr_t ptr);
+
+// Fast type-checked casts from Object* using ClassID where specialized (zero bytes added to Object),
+// falling back to dynamic_cast<T*> for any unspecialized type. Debug builds assert exact agreement with RTTI.
+template <class T>
+struct ObjectCastTraits {
+    static T* cast(Object* o) { return dynamic_cast<T*>(o); }
+    static const T* cast(const Object* o) { return dynamic_cast<const T*>(o); }
+};
+
+template <>
+struct ObjectCastTraits<Object> {
+    static Object* cast(Object* o) { return o; }
+    static const Object* cast(const Object* o) { return o; }
+};
+
+#define RADICAL_OBJECT_CAST_CLASS_ID(Type, Id)                                \
+    template <>                                                               \
+    struct ObjectCastTraits<Type> {                                           \
+        static Type* cast(Object* o) {                                        \
+            return o->class_id == (Id) ? static_cast<Type*>(o) : nullptr;     \
+        }                                                                     \
+        static const Type* cast(const Object* o) {                            \
+            return o->class_id == (Id) ? static_cast<const Type*>(o) : nullptr; \
+        }                                                                     \
+    }
+
+#define RADICAL_OBJECT_CAST_PRED(Type, Pred)                                  \
+    template <>                                                               \
+    struct ObjectCastTraits<Type> {                                           \
+        static Type* cast(Object* o) {                                        \
+            return (Pred)(o->class_id) ? static_cast<Type*>(o) : nullptr;     \
+        }                                                                     \
+        static const Type* cast(const Object* o) {                            \
+            return (Pred)(o->class_id) ? static_cast<const Type*>(o) : nullptr; \
+        }                                                                     \
+    }
+
+inline bool class_is_component_base(ClassID id) {
+    switch (id) {
+        case ClassID::Object:
+        case ClassID::GameObject:
+        case ClassID::AnimationClip:
+        case ClassID::AudioClip:
+        case ClassID::AnimatorController:
+        case ClassID::MonoScript:
+        case ClassID::AnimatorOverrideController:
+        case ClassID::TextAsset:
+        case ClassID::Material:
+        case ClassID::Texture:
+        case ClassID::Texture2D:
+        case ClassID::Mesh:
+        case ClassID::Shader:
+        case ClassID::RenderTexture:
+        case ClassID::Sprite:
+        case ClassID::PhysicsMaterial2D:
+            return false;
+        default:
+            return true;
+    }
+}
+
+inline bool class_is_transform_base(ClassID id) {
+    return id == ClassID::Transform || id == ClassID::RectTransform;
+}
+
+inline bool class_is_behaviour_base(ClassID id) {
+    switch (id) {
+        case ClassID::Behaviour:
+        case ClassID::Camera:
+        case ClassID::AudioListener:
+        case ClassID::AudioSource:
+        case ClassID::Animator:
+        case ClassID::MonoBehaviour:
+        case ClassID::PlayableDirector:
+        case ClassID::Grid:
+        case ClassID::Tilemap:
+        case ClassID::Canvas:
+        case ClassID::CanvasGroup:
+        case ClassID::CircleCollider2D:
+        case ClassID::PolygonCollider2D:
+        case ClassID::BoxCollider2D:
+        case ClassID::CompositeCollider2D:
+        case ClassID::EdgeCollider2D:
+        case ClassID::CapsuleCollider2D:
+        case ClassID::PlatformEffector2D:
+        case ClassID::BoxCollider:
+            return true;
+        default:
+            return false;
+    }
+}
+
+RADICAL_OBJECT_CAST_PRED(Component, class_is_component_base);
+RADICAL_OBJECT_CAST_PRED(Transform, class_is_transform_base);
+RADICAL_OBJECT_CAST_CLASS_ID(RectTransform, ClassID::RectTransform);
+RADICAL_OBJECT_CAST_PRED(Behaviour, class_is_behaviour_base);
+RADICAL_OBJECT_CAST_CLASS_ID(Camera, ClassID::Camera);
+RADICAL_OBJECT_CAST_CLASS_ID(MonoBehaviour, ClassID::MonoBehaviour);
+RADICAL_OBJECT_CAST_CLASS_ID(PlayableDirector, ClassID::PlayableDirector);
+RADICAL_OBJECT_CAST_CLASS_ID(AnimationClip, ClassID::AnimationClip);
+template <>
+struct ObjectCastTraits<RuntimeAnimatorController> {
+    static bool matches(const Object* o) {
+        return o->class_id == ClassID::AnimatorController || o->class_id == ClassID::AnimatorOverrideController;
+    }
+    static RuntimeAnimatorController* cast(Object* o) {
+        return matches(o) ? static_cast<RuntimeAnimatorController*>(o) : nullptr;
+    }
+    static const RuntimeAnimatorController* cast(const Object* o) {
+        return matches(o) ? static_cast<const RuntimeAnimatorController*>(o) : nullptr;
+    }
+};
+RADICAL_OBJECT_CAST_CLASS_ID(Animator, ClassID::Animator);
+RADICAL_OBJECT_CAST_CLASS_ID(GameObject, ClassID::GameObject);
+
+template <class T>
+T* fast_object_cast(Object* o) {
+    if (!o) return nullptr;
+    T* out = ObjectCastTraits<T>::cast(o);
+    assert(out == dynamic_cast<T*>(o) && "ObjectCastTraits mismatch with RTTI");
+    return out;
+}
+
+template <class T>
+const T* fast_object_cast(const Object* o) {
+    if (!o) return nullptr;
+    const T* out = ObjectCastTraits<T>::cast(o);
+    assert(out == dynamic_cast<const T*>(o) && "ObjectCastTraits mismatch with RTTI");
+    return out;
+}
+
 template <class T>
 T* object_cast(intptr_t ptr) {
-    return dynamic_cast<T*>(object_from_ptr(ptr));
+    return fast_object_cast<T>(object_from_ptr(ptr));
 }
 
 // Native backing for UnityEngine.RectOffset (referenced via managed m_Ptr).
