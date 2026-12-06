@@ -1356,12 +1356,27 @@ internal sealed class RadicalBackend : IEmitBackend
         var typeDescCache = new Dictionary<string, string>(StringComparer.Ordinal);
         var attrListCache = new Dictionary<string, string>(StringComparer.Ordinal);
         var paramListCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        static byte CheckedU8(long value, string context)
+        {
+            if (value < 0 || value > byte.MaxValue)
+                throw new InvalidOperationException($"Radical metadata value {value} for {context} exceeds uint8_t range.");
+            return (byte)value;
+        }
+        static ushort CheckedU16(long value, string context)
+        {
+            if (value < 0 || value > ushort.MaxValue)
+                throw new InvalidOperationException($"Radical metadata value {value} for {context} exceeds uint16_t range.");
+            return (ushort)value;
+        }
+
         string EmitTypeDescRaw(string tiExpr, int te, bool byref, string fn, string elemExpr, int arrRank)
         {
-            string key = $"{tiExpr}|{te}|{(byref ? 1 : 0)}|{fn}|{elemExpr}|{arrRank}";
+            byte te8 = CheckedU8(te, $"RadicalTypeDesc.type_enum ({fn})");
+            byte rank8 = CheckedU8(arrRank, $"RadicalTypeDesc.array_rank ({fn})");
+            string key = $"{tiExpr}|{te8}|{(byref ? 1 : 0)}|{fn}|{elemExpr}|{rank8}";
             if (typeDescCache.TryGetValue(key, out string? existing)) return existing;
             string varName = NameFor("_rad_td_", key);
-            metaUnits[Bucket(key, metaCount)].AppendLine($"{shared} RadicalTypeDesc {varName} = {{ {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(fn)}, {elemExpr}, {te}u, {arrRank}u, {(byref ? "true" : "false")} }};");
+            metaUnits[Bucket(key, metaCount)].AppendLine($"{shared} RadicalTypeDesc {varName} = {{ {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(fn)}, {elemExpr}, {te8}u, {rank8}u, {(byref ? "true" : "false")} }};");
             typeDescCache[key] = varName;
             return varName;
         }
@@ -1491,9 +1506,11 @@ internal sealed class RadicalBackend : IEmitBackend
                         staticAddrExpr = $"+[]() -> void* {{ return reinterpret_cast<void*>(&({f.CppStaticAccess})); }}";
                     }
 
+                    ushort fFlags = CheckedU16((int)f.Attributes, $"RadicalFieldDesc.flags ({il2cppName}.{f.Name})");
+                    ushort fAttrCount = CheckedU16(attrCount, $"RadicalFieldDesc.custom_attr_count ({il2cppName}.{f.Name})");
                     fieldRows.Add(
                         $"    {{ {RadicalCallIntrinsics.EscapeCppString(f.Name)}, &{ftd}, {staticAddrExpr}, {attrPtr}, " +
-                        $"static_cast<uint32_t>({offsetExpr}), {(ushort)f.Attributes}u, {(ushort)attrCount}u }}");
+                        $"static_cast<uint32_t>({offsetExpr}), {fFlags}u, {fAttrCount}u }}");
                 }
 
                 string fieldsVar = "nullptr";
@@ -1597,9 +1614,12 @@ internal sealed class RadicalBackend : IEmitBackend
                         invPtrExpr = $"reinterpret_cast<void*>(&{invName})";
                     }
 
+                    ushort mParamCount = CheckedU16(pc, $"RadicalMethodDesc.param_count ({il2cppName}.{m.Name})");
+                    ushort mFlags = CheckedU16((int)m.Attributes, $"RadicalMethodDesc.flags ({il2cppName}.{m.Name})");
+                    ushort mIflags = CheckedU16((int)m.ImplAttributes, $"RadicalMethodDesc.iflags ({il2cppName}.{m.Name})");
                     methodRows.Add(
                         $"    {{ {RadicalCallIntrinsics.EscapeCppString(m.Name)}, &{rtd}, {ptdVar}, {invPtrExpr}, " +
-                        $"{(ushort)pc}u, {(ushort)m.Attributes}u, {(ushort)m.ImplAttributes}u, {(!m.IsStatic ? "1u" : "0u")} }}");
+                        $"{mParamCount}u, {mFlags}u, {mIflags}u, {(!m.IsStatic ? "1u" : "0u")} }}");
                     mLocalIdx++;
                 }
 
@@ -1691,11 +1711,12 @@ internal sealed class RadicalBackend : IEmitBackend
 
                 string clrFullName = ClrFullNameOf(cls);
                 string clrFullExpr = clrFullName == il2cppName ? "nullptr" : RadicalCallIntrinsics.EscapeCppString(clrFullName);
+                ushort asmIdx16 = CheckedU16(asmIdx, $"RadicalClassDesc.assembly_index ({asmName})");
                 string cvar = $"_rad_cls_{cid}";
                 cu.AppendLine($"{shared} RadicalClassDesc {cvar} = {{");
                 cu.AppendLine($"    {tiExpr}, {RadicalCallIntrinsics.EscapeCppString(cls.Namespace ?? "")}, {RadicalCallIntrinsics.EscapeCppString(managedName)}, {RadicalCallIntrinsics.EscapeCppString(il2cppName)}, {clrFullExpr},");
                 cu.AppendLine($"    {parentTiExpr}, {declTiExpr}, &{byvalVar}, {enumBaseExpr}, {fieldsVar}, {methodsVar}, {cctorExpr},");
-                cu.AppendLine($"    {instSizeExpr}, {valSizeExpr}, {ilFlags}u, {fieldRows.Count}u, {methodRows.Count}u, static_cast<uint16_t>({valAlignExpr}), {asmIdx}u,");
+                cu.AppendLine($"    {instSizeExpr}, {valSizeExpr}, {ilFlags}u, {fieldRows.Count}u, {methodRows.Count}u, static_cast<uint16_t>({valAlignExpr}), {asmIdx16}u,");
                 cu.AppendLine($"    {((cls.IsValueType || cls.IsEnum) ? "true" : "false")}, {(cls.IsEnum ? "true" : "false")}, {(cls.IsAbstract ? "true" : "false")}, {(isGeneric ? "true" : "false")}");
                 cu.AppendLine("};");
                 classVars.Add("&" + cvar);
