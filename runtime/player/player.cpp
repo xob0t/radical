@@ -157,9 +157,6 @@ const ScriptOrder& script_order() {
     return g_script_order;
 }
 
-// Every script, in execution order (filter each with active_and_enabled and the like before use).
-ScriptList all_scripts() { return script_order().all; }
-
 // The scripts that may have the message, in execution order: those whose class has it.
 ScriptList scripts_with(const MethodInfo* Messages::*which) {
     script_order();
@@ -197,6 +194,14 @@ bool send(MonoBehaviour* mb, const MethodInfo* method, const char* message, void
     return ok;
 }
 
+std::vector<int32_t> g_pending_starts;
+
+void enqueue_pending_start(MonoBehaviour* mb) {
+    if (!mb || mb->did_start || mb->start_pending) return;
+    mb->start_pending = true;
+    g_pending_starts.push_back(mb->instance_id);
+}
+
 void awake_and_enable(MonoBehaviour* mb) {
     if (!mb || mb->destroying || mb->persistent_asset || !mb->game_object || mb->game_object->persistent_asset ||
         mb->game_object->destroying)
@@ -224,13 +229,14 @@ void awake_and_enable(MonoBehaviour* mb) {
         send(mb, m.on_enable, "OnEnable");
         mb = live_mono_behaviour(mb_id);
         if (!mb || mb->destroying) return;
-        if (!mb->did_start) mb->start_pending = true;
+        if (mb->enabled_active) enqueue_pending_start(mb);
     }
 }
 
 void send_disable(MonoBehaviour* mb) {
     if (!mb || !mb->enabled_active) return;
     mb->enabled_active = false;
+    mb->start_pending = false;
     const Messages& m = messages_of(mb->managed_class);
     if (!m.on_disable) return;
     struct PhaseGuard {
@@ -1488,13 +1494,32 @@ void update_directors(const std::string& where) {
 }
 
 void run_pending_starts(const std::string& where) {
+    if (g_pending_starts.empty()) return;
     // Starting a script can add more scripts; their Start also runs in this pass, like Unity's
     // delayed-start pass picks up behaviours added during it.
+    std::vector<MonoBehaviour*> candidates;
+    std::vector<int32_t> live_ids;
     for (bool again = true; again;) {
         again = false;
-        // Every script, Start or not: did_start lets Update reach it.
-        ScriptList list = all_scripts();
-        for (MonoBehaviour* mb : *list) {
+        candidates.clear();
+        live_ids.clear();
+        candidates.reserve(g_pending_starts.size());
+        live_ids.reserve(g_pending_starts.size());
+        for (int32_t id : g_pending_starts) {
+            MonoBehaviour* mb = live_mono_behaviour(id);
+            if (!mb || !listed_alive(mb) || !mb->start_pending) continue;
+            live_ids.push_back(id);
+            candidates.push_back(mb);
+        }
+        g_pending_starts.swap(live_ids);
+        if (candidates.empty()) return;
+        if (candidates.size() > 1) {
+            std::sort(candidates.begin(), candidates.end(), [](const MonoBehaviour* a, const MonoBehaviour* b) {
+                if (a->execution_order != b->execution_order) return a->execution_order < b->execution_order;
+                return a->creation < b->creation;
+            });
+        }
+        for (MonoBehaviour* mb : candidates) {
             if (!listed_alive(mb) || !mb->start_pending || !active_and_enabled(mb)) continue;
             mb->start_pending = false;
             mb->did_start = true;
@@ -1507,6 +1532,13 @@ void run_pending_starts(const std::string& where) {
             break;
         }
     }
+    // Drop entries whose start_pending was cleared in the final non-restarting iteration.
+    g_pending_starts.erase(
+        std::remove_if(g_pending_starts.begin(), g_pending_starts.end(), [](int32_t id) {
+            MonoBehaviour* mb = live_mono_behaviour(id);
+            return !mb || !listed_alive(mb) || !mb->start_pending;
+        }),
+        g_pending_starts.end());
 }
 
 void send_all(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
