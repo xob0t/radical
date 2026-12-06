@@ -14,6 +14,7 @@ namespace radical::serialize {
 
 namespace {
 std::atomic<size_t> g_initial_blocks{0};
+std::atomic<BlockCache::FreeHeapProbe> g_free_heap_probe{nullptr};
 
 size_t band_cluster_blocks(size_t capacity) {
     // Only fetch aligned multi-block clusters on random-in-band misses when the cache is large enough (>= 8 MiB) to
@@ -26,8 +27,18 @@ size_t band_cluster_blocks(size_t capacity) {
 
 BlockCache::BlockCache(size_t blocks) : capacity_(blocks ? blocks : 1) {}
 
+BlockCache::~BlockCache() {
+    std::free(arena_);
+    std::free(slots_);
+    clear_scratch_pool_locked();
+}
+
 void BlockCache::set_initial_blocks(size_t blocks) {
     g_initial_blocks.store(blocks, std::memory_order_release);
+}
+
+void BlockCache::set_free_heap_probe(FreeHeapProbe fn) {
+    g_free_heap_probe.store(fn, std::memory_order_release);
 }
 
 BlockCache& BlockCache::shared() {
@@ -58,28 +69,54 @@ void BlockCache::shrink_after_startup() {
     }
     if (!target) return;
     BlockCache& bc = shared();
-    const Stats before = bc.stats();
-    if (before.capacity <= target) return;
-    if (!bc.set_capacity(target)) return;
-    RLOG("io", "serialized-file block cache shrunk after start-up: %zu -> %zu blocks (%.2f -> %.2f MiB)",
-         before.capacity, target, double(before.capacity * kBlock) / 1048576.0, double(target * kBlock) / 1048576.0);
-}
-
-BlockCache::ScopedBoost::ScopedBoost(BlockCache& cache, size_t min_blocks) {
-    const size_t cur = cache.stats().capacity;
-    if (cur >= min_blocks) return;
-    // Try the requested boost; if memory is tight, halve down to a still-helpful boost above `cur`.
-    for (size_t target = min_blocks; target > cur; target /= 2) {
-        if (cache.set_capacity(target)) {
-            cache_ = &cache;
-            restore_blocks_ = cur;
+    size_t before_cap = 0;
+    bool shrunk = false;
+    {
+        std::lock_guard<std::mutex> lk(bc.m_);
+        before_cap = bc.capacity_;
+        if (bc.boost_depth_ > 0) {
+            if (target < bc.boost_restore_blocks_) bc.boost_restore_blocks_ = target;
             return;
         }
+        if (before_cap <= target) return;
+        shrunk = bc.resize_locked(target);
+    }
+    if (!shrunk) return;
+    RLOG("io", "serialized-file block cache shrunk after start-up: %zu -> %zu blocks (%.2f -> %.2f MiB)",
+         before_cap, target, double(before_cap * kBlock) / 1048576.0, double(target * kBlock) / 1048576.0);
+}
+
+void BlockCache::begin_boost(size_t min_blocks) {
+    // Probe free heap before taking m_ so mallinfo()'s malloc lock is never nested inside m_.
+    const FreeHeapProbe probe = g_free_heap_probe.load(std::memory_order_acquire);
+    const size_t free_bytes = probe ? probe() : SIZE_MAX;
+    std::lock_guard<std::mutex> lk(m_);
+    if (boost_depth_ == 0) boost_restore_blocks_ = capacity_;
+    boost_depth_++;
+    if (capacity_ >= min_blocks) return;
+    // Try the requested boost; if heap headroom is below kBoostHeadroomBytes or malloc fails, halve down.
+    for (size_t target = min_blocks; target > capacity_; target /= 2) {
+        const size_t needed = target * (kBlock + sizeof(Slot));
+        if (free_bytes != SIZE_MAX) {
+            if (free_bytes <= kBoostHeadroomBytes || free_bytes - kBoostHeadroomBytes < needed) continue;
+        }
+        if (resize_locked(target)) return;
     }
 }
 
+void BlockCache::end_boost() {
+    std::lock_guard<std::mutex> lk(m_);
+    if (boost_depth_ == 0) return;
+    boost_depth_--;
+    if (boost_depth_ == 0 && capacity_ != boost_restore_blocks_) resize_locked(boost_restore_blocks_);
+}
+
+BlockCache::ScopedBoost::ScopedBoost(BlockCache& cache, size_t min_blocks) : cache_(&cache) {
+    cache_->begin_boost(min_blocks);
+}
+
 BlockCache::ScopedBoost::~ScopedBoost() {
-    if (cache_) cache_->set_capacity(restore_blocks_);
+    if (cache_) cache_->end_boost();
 }
 
 BlockCache::ScopedBoost BlockCache::ScopedBoost::for_scene_load() {
@@ -111,6 +148,29 @@ void BlockCache::push_front(int i) {
     if (tail_ < 0) tail_ = i;
 }
 
+bool BlockCache::ensure_arena_locked() {
+    if (arena_) return true;
+    const size_t wanted = capacity_;
+    for (size_t cap = wanted; cap >= 1; cap = cap > 1 ? cap / 2 : 0) {
+        auto* a = static_cast<uint8_t*>(std::malloc(cap * kBlock));
+        auto* s = a ? static_cast<Slot*>(std::malloc(cap * sizeof(Slot))) : nullptr;
+        if (a && s) {
+            for (size_t i = 0; i < cap; i++) s[i] = Slot{};
+            arena_ = a;
+            arena_bytes_ = cap * kBlock;
+            slots_ = s;
+            capacity_ = cap;
+            if (cap < wanted)
+                RWARN("io", "serialized-file block cache reduced initial arena from %zu to %zu blocks", wanted, cap);
+            return true;
+        }
+        std::free(a);
+        std::free(s);
+        if (cap == 1) break;
+    }
+    return false;
+}
+
 void BlockCache::insert_locked(const Key& k, const uint8_t* data, uint32_t len) {
     auto it = map_.find(k);
     int i;
@@ -118,10 +178,7 @@ void BlockCache::insert_locked(const Key& k, const uint8_t* data, uint32_t len) 
         i = it->second;
         unlink(i);
     } else {
-        if (arena_.empty()) {
-            arena_.resize(capacity_ * kBlock);
-            slots_.resize(capacity_);
-        }
+        if (!ensure_arena_locked()) return;
         if (!free_.empty()) {
             i = free_.back();
             free_.pop_back();
@@ -136,7 +193,7 @@ void BlockCache::insert_locked(const Key& k, const uint8_t* data, uint32_t len) 
         slots_[size_t(i)].used = true;
         map_[k] = i;
     }
-    std::memcpy(arena_.data() + size_t(i) * kBlock, data, len);
+    std::memcpy(arena_ + size_t(i) * kBlock, data, len);
     slots_[size_t(i)].len = len;
     push_front(i);
 }
@@ -222,22 +279,39 @@ void BlockCache::plan_read_locked(uint64_t owner, uint64_t k, uint64_t last, uin
     ra.streams[0].run = uint32_t(std::min<uint64_t>(run, max_run));
 }
 
-std::vector<uint8_t> BlockCache::take_scratch_locked(size_t n) {
-    std::vector<uint8_t> buf;
+void BlockCache::clear_scratch_pool_locked() {
+    for (ScratchBuf& b : scratch_pool_) std::free(b.data);
+    scratch_pool_.clear();
+}
+
+BlockCache::ScratchBuf BlockCache::take_scratch_locked(size_t n) {
+    ScratchBuf buf;
     if (!scratch_pool_.empty()) {
-        buf = std::move(scratch_pool_.back());
+        buf = scratch_pool_.back();
         scratch_pool_.pop_back();
     }
-    if (buf.size() < n) buf.resize(n);
-    scratch_in_flight_ += buf.capacity();
+    if (buf.cap < n) {
+        auto* p = static_cast<uint8_t*>(std::malloc(n));
+        if (!p) {
+            if (buf.data && scratch_pool_.empty() && capacity_ > 1) scratch_pool_.push_back(buf);
+            else std::free(buf.data);
+            return {};
+        }
+        std::free(buf.data);
+        buf.data = p;
+        buf.cap = n;
+    }
+    scratch_in_flight_ += buf.cap;
     return buf;
 }
 
-void BlockCache::return_scratch_locked(std::vector<uint8_t>&& buf, size_t tracked_cap) {
+void BlockCache::return_scratch_locked(ScratchBuf buf, size_t tracked_cap) {
     scratch_in_flight_ = scratch_in_flight_ >= tracked_cap ? scratch_in_flight_ - tracked_cap : 0;
     // Keep at most one warm buffer (free extra concurrent buffers immediately) and only when the arena is active.
-    if (scratch_pool_.empty() && capacity_ > 1) {
-        scratch_pool_.push_back(std::move(buf));
+    if (buf.data && scratch_pool_.empty() && capacity_ > 1) {
+        scratch_pool_.push_back(buf);
+    } else {
+        std::free(buf.data);
     }
 }
 
@@ -262,7 +336,7 @@ bool BlockCache::read(uint64_t owner, IFile& file, uint64_t total, uint64_t offs
             const int i = it->second;
             unlink(i);
             push_front(i);
-            take(k, arena_.data() + size_t(i) * kBlock, slots_[size_t(i)].len);
+            take(k, arena_ + size_t(i) * kBlock, slots_[size_t(i)].len);
             stats_.hits++;
             k++;
             continue;
@@ -277,7 +351,7 @@ bool BlockCache::read(uint64_t owner, IFile& file, uint64_t total, uint64_t offs
             const int i = it->second;
             unlink(i);
             push_front(i);
-            take(k, arena_.data() + size_t(i) * kBlock, slots_[size_t(i)].len);
+            take(k, arena_ + size_t(i) * kBlock, slots_[size_t(i)].len);
             stats_.hits++;
             k++;
             continue;
@@ -285,22 +359,30 @@ bool BlockCache::read(uint64_t owner, IFile& file, uint64_t total, uint64_t offs
         uint64_t start_block = k, run = 1;
         plan_read_locked(owner, k, last, file_blocks, ra, start_block, run);
         stats_.misses++;
-        const uint64_t start = start_block * kBlock;
-        const size_t n = size_t(std::min<uint64_t>(run * kBlock, total - start));
+        uint64_t start = start_block * kBlock;
+        size_t n = size_t(std::min<uint64_t>(run * kBlock, total - start));
         uint8_t single_buf[kBlock];
-        std::vector<uint8_t> multi_buf;
+        ScratchBuf multi_buf;
         size_t tracked_cap = 0;
         uint8_t* read_dst = single_buf;
         if (n > kBlock) {
             multi_buf = take_scratch_locked(n);
-            tracked_cap = multi_buf.capacity();
-            read_dst = multi_buf.data();
+            if (multi_buf.data) {
+                tracked_cap = multi_buf.cap;
+                read_dst = multi_buf.data;
+            } else {
+                // Scratch malloc failed under memory pressure: fall back to a single-block stack read.
+                start_block = k;
+                run = 1;
+                start = start_block * kBlock;
+                n = size_t(std::min<uint64_t>(kBlock, total - start));
+            }
         }
         lk.unlock();
         const bool ok = file.read(start, read_dst, n);
         lk.lock();
         if (!ok) {
-            if (n > kBlock) return_scratch_locked(std::move(multi_buf), tracked_cap);
+            if (multi_buf.data) return_scratch_locked(multi_buf, tracked_cap);
             return false;
         }
         stats_.bytes += n;
@@ -311,7 +393,7 @@ bool BlockCache::read(uint64_t owner, IFile& file, uint64_t total, uint64_t offs
             insert_locked(Key{owner, bk}, read_dst + at, blen);
             if (bk >= k && bk <= last) take(bk, read_dst + at, blen);
         }
-        if (n > kBlock) return_scratch_locked(std::move(multi_buf), tracked_cap);
+        if (multi_buf.data) return_scratch_locked(multi_buf, tracked_cap);
         k = start_block + run;
     }
     return true;
@@ -329,25 +411,35 @@ void BlockCache::forget(uint64_t owner) {
     }
 }
 
-bool BlockCache::set_capacity(size_t blocks) {
-    std::lock_guard<std::mutex> lk(m_);
+bool BlockCache::resize_locked(size_t blocks) {
     const size_t new_cap = blocks ? blocks : 1;
-    std::vector<std::vector<uint8_t>>().swap(scratch_pool_);
+    clear_scratch_pool_locked();
     if (new_cap == capacity_) return true;
-    if (arena_.empty()) {
+    if (!arena_) {
         capacity_ = new_cap;
         return true;
     }
-    // Repack up to new_cap most-recently-used blocks into a right-sized arena so shrunk memory returns to the heap.
+    // Repack up to new_cap most-recently-used blocks into a right-sized malloc arena so shrunk memory returns to
+    // the heap and a failed grow never invokes operator new / the Vita new_handler.
+    if (new_cap > SIZE_MAX / kBlock || new_cap > SIZE_MAX / sizeof(Slot)) return false;
+    auto* new_arena = static_cast<uint8_t*>(std::malloc(new_cap * kBlock));
+    auto* new_slots = new_arena ? static_cast<Slot*>(std::malloc(new_cap * sizeof(Slot))) : nullptr;
+    if (!new_arena || !new_slots) {
+        std::free(new_arena);
+        std::free(new_slots);
+        RWARN("io", "serialized-file block cache resize to %zu blocks failed (keeping %zu blocks)", new_cap, capacity_);
+        return false;
+    }
+    for (size_t i = 0; i < new_cap; i++) new_slots[i] = Slot{};
     try {
-        std::vector<uint8_t> new_arena(new_cap * kBlock);
-        std::vector<Slot> new_slots(new_cap);
         std::unordered_map<Key, int, KeyHash> new_map;
+        const size_t keep_est = std::min(map_.size(), new_cap);
+        new_map.reserve(keep_est);
         size_t kept = 0;
         for (int cur = head_; cur >= 0 && kept < new_cap; cur = slots_[size_t(cur)].next) {
             const Slot& old = slots_[size_t(cur)];
             if (!old.used) continue;
-            std::memcpy(new_arena.data() + kept * kBlock, arena_.data() + size_t(cur) * kBlock, old.len);
+            std::memcpy(new_arena + kept * kBlock, arena_ + size_t(cur) * kBlock, old.len);
             Slot& dst = new_slots[kept];
             dst.key = old.key;
             dst.len = old.len;
@@ -358,9 +450,12 @@ bool BlockCache::set_capacity(size_t blocks) {
             new_map[dst.key] = int(kept);
             kept++;
         }
+        std::free(arena_);
+        std::free(slots_);
+        arena_ = new_arena;
+        arena_bytes_ = new_cap * kBlock;
+        slots_ = new_slots;
         capacity_ = new_cap;
-        arena_.swap(new_arena);
-        slots_.swap(new_slots);
         map_.swap(new_map);
         std::vector<int>().swap(free_);
         used_ = kept;
@@ -368,14 +463,21 @@ bool BlockCache::set_capacity(size_t blocks) {
         tail_ = kept ? int(kept - 1) : -1;
         return true;
     } catch (const std::bad_alloc&) {
+        std::free(new_arena);
+        std::free(new_slots);
         RWARN("io", "serialized-file block cache resize to %zu blocks failed (keeping %zu blocks)", new_cap, capacity_);
         return false;
     }
 }
 
+bool BlockCache::set_capacity(size_t blocks) {
+    std::lock_guard<std::mutex> lk(m_);
+    return resize_locked(blocks);
+}
+
 void BlockCache::release_scratch() {
     std::lock_guard<std::mutex> lk(m_);
-    std::vector<std::vector<uint8_t>>().swap(scratch_pool_);
+    clear_scratch_pool_locked();
 }
 
 size_t BlockCache::blocks_of(uint64_t owner) const {
@@ -388,13 +490,13 @@ size_t BlockCache::blocks_of(uint64_t owner) const {
 
 size_t BlockCache::arena_bytes() const {
     std::lock_guard<std::mutex> lk(m_);
-    return arena_.capacity();
+    return arena_bytes_;
 }
 
 size_t BlockCache::scratch_bytes() const {
     std::lock_guard<std::mutex> lk(m_);
     size_t total = scratch_in_flight_;
-    for (const auto& b : scratch_pool_) total += b.capacity();
+    for (const ScratchBuf& b : scratch_pool_) total += b.cap;
     return total;
 }
 

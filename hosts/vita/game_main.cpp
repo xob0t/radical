@@ -113,6 +113,7 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/block_cache.h"
 
 using namespace radical;
 
@@ -285,6 +286,14 @@ int remove_contents(const std::string& dir, unsigned& files, unsigned& dirs) {
         if (r < 0) return r;
     }
     return 0;
+}
+
+size_t vita_free_heap_bytes() {
+    struct mallinfo mi = mallinfo();
+    const size_t limit = size_t(_newlib_heap_size_user);
+    const size_t taken = size_t(mi.arena);
+    const size_t untaken = limit > taken ? limit - taken : 0;
+    return untaken + size_t(mi.fordblks);
 }
 
 // The Vita's own memory figures, beside the engine's per-frame stats (player/stats.cpp).
@@ -1219,6 +1228,8 @@ int run_game() {
     }
     RLOG("host", "Application.platform %s (%d), the game pack's choice", g_config.platform.c_str(),
          player::state.platform);
+    serialize::BlockCache::set_initial_blocks(serialize::BlockCache::kVitaStartupBlocks);
+    serialize::BlockCache::set_free_heap_probe(vita_free_heap_bytes);
     gfx::gxm::set_cache_dir(g_out + "/shader-cache");
     {
         std::string pre_dir = g_config.shader_cache;

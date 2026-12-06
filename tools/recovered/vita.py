@@ -524,6 +524,23 @@ def package_files(package, backend=None):
     for part in PACKAGE_PARTS:
         if part not in names and not any(n.startswith(part + "/") for n in names):
             raise Failed(f"{package}'s record lists no {part}: give the folder build.py's armv7 package stage wrote")
+    if "shader-cache.bin" in names or rec.get("shader_cache_sources") is not None:
+        import precompile_shaders as precomp  # noqa: E402
+        try:
+            want_ss = precomp.shader_sources_digest(REPO)
+        except precomp.PrecompileError as e:
+            raise Failed(f"{package}: {e}")
+        rec_ss = rec.get("shader_cache_sources")
+        info_ss = None
+        info_path = package / "build-info.json"
+        if info_path.is_file():
+            try:
+                info_ss = (json.loads(info_path.read_text(encoding="utf-8")).get("vita") or {}).get("shader_cache_sources")
+            except (OSError, ValueError) as e:
+                raise Failed(f"{info_path} is unreadable: {e}")
+        if rec_ss != want_ss or (info_path.is_file() and info_ss != want_ss):
+            raise Failed(f"{package}: pre-compiled shader cache does not match Radical's current shader sources; "
+                         "rebuild PC radical.exe and re-run package with --precompile-shaders")
     for d, dirs, files in os.walk(package):
         rel_d = Path(d).relative_to(package).as_posix()
         if rel_d == ".":

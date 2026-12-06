@@ -89,6 +89,30 @@ class PrecompileShadersTest(unittest.TestCase):
         self.assertEqual(pack[off0:off0 + sz0], e_lo)
         self.assertEqual(pack[off1:off1 + sz1], e_hi)
 
+    def test_shader_sources_digest_and_exe_freshness(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for rel in precomp.SHADER_SOURCE_FILES:
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(f"// {rel}\n", encoding="utf-8")
+            d1 = precomp.shader_sources_digest(repo)
+            self.assertEqual(d1, precomp.shader_sources_digest(repo))
+            (repo / precomp.SHADER_SOURCE_FILES[0]).write_text("// modified\n", encoding="utf-8")
+            self.assertNotEqual(d1, precomp.shader_sources_digest(repo))
+
+            exe = repo / "radical.exe"
+            exe.write_bytes(b"exe")
+            # Set exe newer than sources -> passes.
+            newest = max((repo / rel).stat().st_mtime for rel in precomp.SHADER_SOURCE_FILES)
+            os.utime(exe, (newest + 10, newest + 10))
+            precomp.check_radical_exe_fresh(exe, repo)
+            # Set exe older than sources -> refused.
+            os.utime(exe, (newest - 10, newest - 10))
+            with self.assertRaisesRegex(precomp.PrecompileError, "older than"):
+                precomp.check_radical_exe_fresh(exe, repo)
+
 
 if __name__ == "__main__":
     unittest.main()

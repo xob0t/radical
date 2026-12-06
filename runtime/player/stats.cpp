@@ -976,7 +976,6 @@ void frame_end(int frame, double work_seconds) {
                      frame, (unsigned long long)sc.precompiled_hits, (unsigned long long)sc.runtime_cache_hits,
                      (unsigned long long)sc.runtime_compiles, (unsigned long long)sc.misses,
                      sc.compiler_loaded ? "loaded" : "not loaded");
-                if (frame == 0) gfx::gxm::release_precompiled_cache_buffer();
             }
 #endif
             profile::log(("frame " + std::to_string(frame) + " end").c_str());

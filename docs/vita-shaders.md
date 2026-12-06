@@ -23,7 +23,7 @@ A shader pass that has no program in either place draws nothing on the Vita and 
 | `tools/recovered/vita.py`, `hosts/vita/game.cmake` | Send `cg/` to the build host and pack it into the VPK |
 | `tools/web-builder/export_base.py` | Checks the package's fingerprint and the VPK's `cg/` against the pack's files, carries `cg/` into the web base, and names it in that base's `radical-game.txt` |
 | `runtime/gfx/gxm/shader_cache.{h,cpp}` | Platform-independent RGXC cache format, FNV-1a keys, `validate_gxp`, clear shader sources, and RCGJ job bundle codec |
-| `tools/recovered/precompile_shaders.py` | Ahead-of-time shader pre-compilation: runs `radical.exe --export-cg-jobs`, compiles missing jobs via Vita3K (`vita_emu.sh --probes --cg-jobs`), and verifies RGXC blobs for `app0:shader-cache/` |
+| `tools/recovered/precompile_shaders.py` | Ahead-of-time shader pre-compilation: runs `radical.exe --export-cg-jobs`, compiles missing jobs via Vita3K (`vita_emu.sh --probes --cg-jobs`), and verifies RGXC blobs packed into `app0:shader-cache.bin` |
 | `tests/render/gxp_cache_test.cpp` | Unit tests for RGXC cache wrap/unwrap, identity checks, `validate_gxp`, and RCGJ job bundles |
 | `tests/render/cg_programs_test.cpp` | The manifest's rules, how a program is chosen, the built-ins' shape, and the pinned sources |
 
