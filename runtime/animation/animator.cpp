@@ -14,6 +14,7 @@
 #include "core/log.h"
 #include "core/object.h"
 #include "core/profile.h"
+#include "core/unity_math.h"
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/properties.h"
@@ -190,7 +191,7 @@ const uint32_t kEnabled = crc32("m_Enabled", 9);
 
 // ---- helpers ----
 
-constexpr float kDeg2Rad = 3.14159265358979323846f / 180.0f;
+using unity_math::kDeg2Rad;
 
 Quaternion euler_to_quat(float x, float y, float z) {
     const float hx = x * kDeg2Rad * 0.5f, hy = y * kDeg2Rad * 0.5f, hz = z * kDeg2Rad * 0.5f;
@@ -2332,17 +2333,8 @@ void apply_timelines() {
 // one retired during it is skipped (is_destroyed()); the graveyard keeps its memory until the frame's end, and a
 // retirement changes the generation, so no list outlives it into the next frame.
 std::shared_ptr<const std::vector<Animator*>> animators_by_creation() {
-    static uint64_t generation = ~uint64_t(0);
-    static std::shared_ptr<const std::vector<Animator*>> list;
-    const uint64_t gen = class_generation(ClassID::Animator);
-    if (!list || gen != generation) {
-        std::vector<Animator*> anims = objects_of_class<Animator>(ClassID::Animator);
-        std::sort(anims.begin(), anims.end(),
-                  [](const Animator* x, const Animator* y) { return x->creation < y->creation; });
-        list = std::make_shared<const std::vector<Animator*>>(std::move(anims));
-        generation = gen;
-    }
-    return list;
+    static ClassCache<Animator> cache(ClassID::Animator);
+    return cache.get([](const Animator* x, const Animator* y) { return x->creation < y->creation; });
 }
 
 // The controller's first run after a director let go of its Animator (release_timeline): what only the tracks

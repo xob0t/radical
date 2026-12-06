@@ -14,6 +14,7 @@
 #include "bindings/marshal.h"
 #include "box2d/box2d.h"
 #include "core/log.h"
+#include "core/unity_math.h"
 #include "physics2d/physics2d.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
@@ -30,7 +31,7 @@ using bindings::fill_span;
 using managed::BlittableArrayWrapper;
 using managed::ManagedSpanWrapper;
 
-constexpr float kDeg = 3.14159265358979f / 180.0f;
+constexpr float kDeg = unity_math::kDeg2Rad;
 
 // UnityEngine.RaycastHit2D.
 struct RaycastHit2D {

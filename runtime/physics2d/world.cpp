@@ -13,6 +13,7 @@
 #include "assets/assets.h"
 #include "box2d/box2d.h"
 #include "core/log.h"
+#include "core/unity_math.h"
 #include "physics2d/geometry.h"
 #include "physics2d/physics2d.h"
 #include "physics2d/world_internal.h"
@@ -24,8 +25,8 @@ namespace radical::physics2d {
 
 namespace {
 
-constexpr float kPi = 3.14159265358979f;
-constexpr float kDeg = kPi / 180.0f;
+using unity_math::kPi;
+constexpr float kDeg = unity_math::kDeg2Rad;
 
 b2World* g_world = nullptr;
 // What the next sync looks at again: everything, the bodies and colliders under these GameObjects (by id), and new or
@@ -329,19 +330,9 @@ PhysicsMaterial2D* material(int32_t id) {
 // --- Transforms -------------------------------------------------------------------------------------------------
 
 Affine world_affine(const Transform* t) {
-    // Origin and the X and Y axes carried up the parent chain together.
-    Vector3 p = t->effective_local_position();
-    Vector3 ex{1, 0, 0}, ey{0, 1, 0};
-    for (const Transform* cur = t; cur; cur = cur->parent) {
-        const Vector3 s = cur->local_scale;
-        ex = rotate(cur->local_rotation, {ex.x * s.x, ex.y * s.y, ex.z * s.z});
-        ey = rotate(cur->local_rotation, {ey.x * s.x, ey.y * s.y, ey.z * s.z});
-        if (cur != t) {
-            p = rotate(cur->local_rotation, {p.x * s.x, p.y * s.y, p.z * s.z});
-            const Vector3 lp = cur->effective_local_position();
-            p = {p.x + lp.x, p.y + lp.y, p.z + lp.z};
-        }
-    }
+    const Vector3 p = t->position();
+    const Vector3 ex = t->transform_vector({1, 0, 0});
+    const Vector3 ey = t->transform_vector({0, 1, 0});
     return {ex.x, ex.y, ey.x, ey.y, p.x, p.y};
 }
 

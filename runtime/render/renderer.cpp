@@ -1618,28 +1618,11 @@ void camera_screen_point_to_ray(const Camera* c, float x, float y, Vector3& orig
 }
 
 Matrix4 transform_local_to_world(const Transform* t) {
-    if (!t) return Matrix4::identity();
-    // Composed root first, so parent non-uniform scale & rotation compose identically to Unity. Every ancestor
-    // counts, however deep: a sprite's bone chain can nest a hundred transforms (64 fit without allocating).
-    const Transform* small[64];
-    std::vector<const Transform*> big;
-    const Transform** chain = small;
-    int n = 0;
-    for (const Transform* cur = t; cur; cur = cur->parent) {
-        if (n == 64) {
-            big.assign(small, small + 64);
-            for (const Transform* up = cur; up; up = up->parent) big.push_back(up);
-            chain = big.data();
-            n = int(big.size());
-            break;
-        }
-        small[n++] = cur;
-    }
     Matrix4 m = Matrix4::identity();
-    for (int i = n - 1; i >= 0; i--) {
-        const Transform* c = chain[i];
+    // Composed root first, so parent non-uniform scale & rotation compose identically to Unity.
+    walk_ancestors_root_first(t, [&](const Transform* c) {
         m = m * Matrix4::trs(c->effective_local_position(), c->local_rotation, c->local_scale);
-    }
+    });
     return m;
 }
 

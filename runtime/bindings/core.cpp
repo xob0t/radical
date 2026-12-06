@@ -788,18 +788,16 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(Sys
     return managed::return_object(cur);
 }
 
-static render::Matrix4 compute_local_to_world(const Transform* t) { return render::transform_local_to_world(t); }
-
 RADICAL_ICALL("UnityEngine.Transform::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               transform_get_l2w, (intptr_t self, render::Matrix4* ret)) {
     Transform* t = object_cast<Transform>(self);
-    if (ret) *ret = compute_local_to_world(t);
+    if (ret) *ret = render::transform_local_to_world(t);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_worldToLocalMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               transform_get_w2l, (intptr_t self, render::Matrix4* ret)) {
     Transform* t = object_cast<Transform>(self);
-    if (ret) *ret = compute_local_to_world(t).inverse();
+    if (ret) *ret = render::transform_world_to_local(t);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::TransformPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
