@@ -15,6 +15,7 @@
 // - ActivationTrack clips at the timeline's end: a timeline based on its clips ends one tick before its last clip, so
 //   a clip that runs to the end is on there (Hold, None's last evaluation) and LeaveAsIs keeps it on after the stop; a
 //   fixed-length timeline's clip that ends exactly at the fixed duration is off there, as in Unity.
+// - Time.timeSinceLevelLoad and the shaders' clock count from the last Single load; an additive load leaves them.
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -25,6 +26,7 @@
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/properties.h"
+#include "render/renderer.h"
 #include "scripting/managed.h"
 
 namespace {
@@ -330,5 +332,20 @@ int main() {
 
     flush_graveyard();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
+    // Time since level load: reset by a Single load, not by an additive one; the shaders' _Time follows it.
+    {
+        player::state.time = 10;
+        player::load_empty_scene_for_test("Clock", 0, nullptr);
+        player::state.time = 12.5;
+        expect(player::state.time_since_level_load() == 2.5 && render::shader_time() == 2.5f,
+               "after a Single load, timeSinceLevelLoad and _Time count from the load");
+        player::load_empty_scene_for_test("ClockAdditive", 1, nullptr);
+        player::state.time = 13;
+        expect(player::state.time_since_level_load() == 3 && render::shader_time() == 3.0f,
+               "an additive load doesn't reset them");
+        player::load_empty_scene_for_test("Clock2", 0, nullptr);
+        expect(render::shader_time() == 0.0f, "the next Single load does");
+    }
+
     return g_failures ? 1 : 0;
 }

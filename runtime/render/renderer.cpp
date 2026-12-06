@@ -202,6 +202,12 @@ DrawEnv make_env(const Matrix4& world) {
     return e;
 }
 
+}  // namespace
+
+float shader_time() { return float(player::state.time_since_level_load()); }
+
+namespace {
+
 bool builtin_value(int32_t id, const DrawEnv& e, float out[16]) {
     const Builtins& b = builtins();
     auto mat = [&](const Matrix4& m) {
@@ -215,7 +221,7 @@ bool builtin_value(int32_t id, const DrawEnv& e, float out[16]) {
         out[3] = w;
         return true;
     };
-    float t = float(player::state.time), dt = player::state.delta_time;
+    float t = shader_time(), dt = player::state.delta_time;
     float n = e.camera ? e.camera->near_clip : 0.3f, f = e.camera ? e.camera->far_clip : 1000.0f;
     if (id == b.object_to_world) return mat(e.world);
     if (id == b.world_to_object) return mat(e.world.inverse());
