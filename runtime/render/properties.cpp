@@ -282,46 +282,103 @@ void PropValue::set_array(const float* values, size_t floats) {
 }
 
 PropValue& PropertySheet::find_or_add(int32_t id) {
-    if (PropValue* v = find(id)) return *v;
+    if (PropValue* v = find_mut(id)) return *v;
     props_.emplace_back(id, PropValue());
     return props_.back().second;
 }
 
-void PropertySheet::set_float(int32_t id, float f) { find_or_add(id).set_float(f); }
+void PropertySheet::set_float(int32_t id, float f) {
+    if (PropValue* v = find_mut(id)) {
+        if (v->type() == PropValue::Type::Float) {
+            const float cur = v->as_float();
+            if (std::memcmp(&cur, &f, sizeof f) == 0) return;
+        }
+        v->set_float(f);
+        ++version_;
+        return;
+    }
+    props_.emplace_back(id, PropValue());
+    props_.back().second.set_float(f);
+    ++version_;
+}
 
-void PropertySheet::set_vector(int32_t id, const float f[4]) { find_or_add(id).set_vector(f); }
+void PropertySheet::set_vector(int32_t id, const float f[4]) {
+    if (PropValue* v = find_mut(id)) {
+        if (v->type() == PropValue::Type::Vector) {
+            float cur[4];
+            v->copy_vec4(cur);
+            if (std::memcmp(cur, f, sizeof cur) == 0) return;
+        }
+        v->set_vector(f);
+        ++version_;
+        return;
+    }
+    props_.emplace_back(id, PropValue());
+    props_.back().second.set_vector(f);
+    ++version_;
+}
 
-void PropertySheet::set_matrix(int32_t id, const float m[16]) { find_or_add(id).set_matrix(m); }
+void PropertySheet::set_matrix(int32_t id, const float m[16]) {
+    find_or_add(id).set_matrix(m);
+    ++version_;
+}
 
 void PropertySheet::set_texture(int32_t id, Texture* t) {
-    PropValue& v = find_or_add(id);
-    float st[4] = {1, 1, 0, 0};
-    v.copy_st(st);
-    v.set_texture(t, st);
+    if (PropValue* v = find_mut(id)) {
+        if (v->type() == PropValue::Type::Texture && v->texture() == t) return;
+        float st[4] = {1, 1, 0, 0};
+        v->copy_st(st);
+        v->set_texture(t, st);
+        ++version_;
+        return;
+    }
+    const float st[4] = {1, 1, 0, 0};
+    props_.emplace_back(id, PropValue());
+    props_.back().second.set_texture(t, st);
+    ++version_;
 }
 
 void PropertySheet::set_texture_st(int32_t id, const float st[4]) {
-    PropValue& v = find_or_add(id);
-    Texture* t = v.texture();
-    v.set_texture(t, st);
+    if (PropValue* v = find_mut(id)) {
+        if (v->type() == PropValue::Type::Texture) {
+            float cur[4];
+            v->copy_st(cur);
+            if (std::memcmp(cur, st, sizeof cur) == 0) return;
+        }
+        Texture* t = v->texture();
+        v->set_texture(t, st);
+        ++version_;
+        return;
+    }
+    props_.emplace_back(id, PropValue());
+    props_.back().second.set_texture(nullptr, st);
+    ++version_;
 }
 
 void PropertySheet::set_array(int32_t id, const float* values, size_t floats) {
     find_or_add(id).set_array(values, floats);
+    ++version_;
 }
 
 bool PropertySheet::erase(int32_t id) {
     for (auto it = props_.begin(); it != props_.end(); ++it)
         if (it->first == id) {
             props_.erase(it);
+            ++version_;
             return true;
         }
     return false;
 }
 
 void PropertySheet::forget_texture(const Texture* t) {
-    for (auto& p : props_)
-        if (p.second.texture() == t) p.second.clear_texture();
+    bool changed = false;
+    for (auto& p : props_) {
+        if (p.second.texture() == t) {
+            p.second.clear_texture();
+            changed = true;
+        }
+    }
+    if (changed) ++version_;
 }
 
 PropertySheet& global_properties() {

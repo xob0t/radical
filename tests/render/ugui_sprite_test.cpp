@@ -258,6 +258,118 @@ void test_canvas_renderer_and_sprite_lifecycle() {
                "PropValue::type() reports active variant");
     }
 
+    // Material::compute_crc caching and PropertySheet::version invalidation across all mutations.
+    {
+        auto* sh_a = new Shader();
+        auto* sh_b = new Shader();
+        auto* tex_a = new Texture2D();
+        auto* tex_b = new Texture2D();
+        auto* m1 = new Material();
+        auto* m2 = new Material();
+        const int32_t id_f = property_id("_CrcFloat");
+        const int32_t id_v = property_id("_CrcVec");
+        const int32_t id_m = property_id("_CrcMat");
+        const int32_t id_t = property_id("_CrcTex");
+        const int32_t id_a = property_id("_CrcArr");
+
+        m1->shader = sh_a;
+        m2->shader = sh_a;
+        const int32_t crc0 = m1->compute_crc();
+        expect(crc0 == m1->compute_crc(), "Material::compute_crc is stable across cached calls");
+        expect(crc0 == m2->compute_crc(), "Identical materials produce identical CRC");
+
+        // No-op writes with the same value do not bump version.
+        m1->props.set_float(id_f, 1.5f);
+        const uint64_t ver_after_f = m1->props.version();
+        const int32_t crc_f1 = m1->compute_crc();
+        expect(crc_f1 != crc0, "Material::compute_crc changes after set_float");
+        m1->props.set_float(id_f, 1.5f);
+        expect(m1->props.version() == ver_after_f && m1->compute_crc() == crc_f1,
+               "PropertySheet::set_float no-op preserves version and cached CRC");
+        m1->props.set_float(id_f, 2.5f);
+        const int32_t crc_f2 = m1->compute_crc();
+        expect(crc_f2 != crc_f1, "Material::compute_crc invalidates on float change");
+
+        const float v1[4] = {1, 2, 3, 4};
+        const float v2[4] = {1, 2, 3, 5};
+        m1->props.set_vector(id_v, v1);
+        const uint64_t ver_after_v = m1->props.version();
+        const int32_t crc_v1 = m1->compute_crc();
+        m1->props.set_vector(id_v, v1);
+        expect(m1->props.version() == ver_after_v, "PropertySheet::set_vector no-op preserves version");
+        m1->props.set_vector(id_v, v2);
+        const int32_t crc_v2 = m1->compute_crc();
+        expect(crc_v2 != crc_v1, "Material::compute_crc invalidates on vector change");
+
+        float mat1[16] = {};
+        float mat2[16] = {};
+        mat1[0] = 1.0f;
+        mat2[0] = 2.0f;
+        m1->props.set_matrix(id_m, mat1);
+        const int32_t crc_m1 = m1->compute_crc();
+        m1->props.set_matrix(id_m, mat2);
+        const int32_t crc_m2 = m1->compute_crc();
+        expect(crc_m2 != crc_m1, "Material::compute_crc invalidates on matrix change");
+
+        m1->props.set_texture(id_t, tex_a);
+        const uint64_t ver_after_t = m1->props.version();
+        const int32_t crc_t1 = m1->compute_crc();
+        m1->props.set_texture(id_t, tex_a);
+        expect(m1->props.version() == ver_after_t, "PropertySheet::set_texture no-op preserves version");
+        const float st1[4] = {2, 2, 0.5f, 0.25f};
+        m1->props.set_texture_st(id_t, st1);
+        const uint64_t ver_after_st = m1->props.version();
+        const int32_t crc_st = m1->compute_crc();
+        expect(crc_st != crc_t1, "Material::compute_crc invalidates on texture ST change");
+        m1->props.set_texture_st(id_t, st1);
+        expect(m1->props.version() == ver_after_st, "PropertySheet::set_texture_st no-op preserves version");
+        m1->props.set_texture(id_t, tex_b);
+        const int32_t crc_t2 = m1->compute_crc();
+        expect(crc_t2 != crc_st, "Material::compute_crc invalidates on texture change");
+
+        // Destroying a bound texture clears it via forget_texture and invalidates the CRC cache.
+        delete tex_b;
+        const int32_t crc_t_null = m1->compute_crc();
+        expect(crc_t_null != crc_t2, "Material::compute_crc invalidates when bound texture is destroyed");
+
+        const float arr1[4] = {1, 2, 3, 4};
+        const float arr2[2] = {1, 2};
+        m1->props.set_array(id_a, arr1, 4);
+        const int32_t crc_a1 = m1->compute_crc();
+        m1->props.set_array(id_a, arr2, 2);
+        const int32_t crc_a2 = m1->compute_crc();
+        expect(crc_a2 != crc_a1, "Material::compute_crc invalidates on array change");
+
+        // Erase and copy assignment invalidate cached CRC even if source version matches target's old version.
+        expect(m1->props.erase(id_a), "PropertySheet::erase returns true for present property");
+        const int32_t crc_erased = m1->compute_crc();
+        expect(crc_erased != crc_a2, "Material::compute_crc invalidates on erase");
+
+        m2->props.set_float(id_f, 99.0f);
+        const int32_t crc_m2_before = m2->compute_crc();
+        m2->props = m1->props;
+        expect(m2->compute_crc() == crc_erased && m2->compute_crc() != crc_m2_before,
+               "Material::compute_crc invalidates on PropertySheet copy assignment");
+
+        // Shader change and shader destruction invalidate cached CRC.
+        m1->shader = sh_b;
+        const int32_t crc_sh_b = m1->compute_crc();
+        expect(crc_sh_b != crc_erased, "Material::compute_crc invalidates on shader change");
+        delete sh_b;
+        const int32_t crc_sh_null = m1->compute_crc();
+        expect(m1->shader == nullptr && crc_sh_null != crc_sh_b,
+               "Material::compute_crc invalidates when shader is destroyed");
+
+        // Clear invalidates cached CRC.
+        m1->props.clear();
+        expect(m1->compute_crc() != crc_sh_null, "Material::compute_crc invalidates on PropertySheet::clear");
+
+        delete m2;
+        delete m1;
+        delete tex_a;
+        delete sh_a;
+    }
+
     // Global keywords toggle cleanly.
     enable_global_keyword("TEST_KW_A");
     expect(is_global_keyword_enabled("TEST_KW_A"), "enable_global_keyword enables keyword");

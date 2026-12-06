@@ -163,6 +163,14 @@ int f_type_get_type(const Il2CppType* t) { return t ? from_type(t)->type_enum : 
 const char* f_class_get_name(Il2CppClass* k) { return k ? from_cls(k)->name : ""; }
 const char* f_class_get_namespace(Il2CppClass* k) { return k ? from_cls(k)->ns : ""; }
 Il2CppClass* f_class_get_parent(Il2CppClass* k) { return k ? as_cls(from_cls(k)->parent) : nullptr; }
+Il2CppClass* f_class_get_declaring_type(Il2CppClass*) { return nullptr; }
+int f_class_get_flags(const Il2CppClass*) { return 0; }
+bool f_class_is_abstract(const Il2CppClass*) { return false; }
+int32_t f_class_value_size(Il2CppClass* k, uint32_t* align) {
+    if (align) *align = 4;
+    return k ? from_cls(k)->array_elem_size : 0;
+}
+const Il2CppType* f_class_enum_basetype(Il2CppClass*) { return nullptr; }
 Il2CppClass* f_class_get_element_class(Il2CppClass* k) { return k ? as_cls(from_cls(k)->elem) : nullptr; }
 int32_t f_class_instance_size(Il2CppClass* k) { return k ? from_cls(k)->instance_size : 16; }
 int32_t f_class_array_element_size(const Il2CppClass* k) {
@@ -283,6 +291,11 @@ void install_fake_runtime() {
     il2cpp::il2cpp_class_get_name = f_class_get_name;
     il2cpp::il2cpp_class_get_namespace = f_class_get_namespace;
     il2cpp::il2cpp_class_get_parent = f_class_get_parent;
+    il2cpp::il2cpp_class_get_declaring_type = f_class_get_declaring_type;
+    il2cpp::il2cpp_class_get_flags = f_class_get_flags;
+    il2cpp::il2cpp_class_is_abstract = f_class_is_abstract;
+    il2cpp::il2cpp_class_value_size = f_class_value_size;
+    il2cpp::il2cpp_class_enum_basetype = f_class_enum_basetype;
     il2cpp::il2cpp_class_get_element_class = f_class_get_element_class;
     il2cpp::il2cpp_class_instance_size = f_class_instance_size;
     il2cpp::il2cpp_class_array_element_size = f_class_array_element_size;

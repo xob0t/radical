@@ -10,6 +10,7 @@
 #include <memory>
 #include <vector>
 
+#include "assets/settings.h"
 #include "gfx/device.h"
 #include "render/formats.h"
 #include "render/objects.h"
@@ -34,22 +35,27 @@ F icall(const char* name) {
     return reinterpret_cast<F>(fn);
 }
 
-// Mirrors GxmDevice's render-target behaviour: no HDR targets, no RG11B10F texture support, and any non-RGBA8
-// render target is substituted with RGBA8.
+// Mirrors GxmDevice's render-target behaviour: no HDR targets, no RG11B10F texture support, RGBX8 supported when
+// allow_rgbx8 is true, and any other non-RGBA8 render target is substituted with RGBA8.
 class FakeNonHdrDevice final : public gfx::Device {
 public:
+    bool allow_rgbx8 = true;
     int create_count = 0;
     std::vector<gfx::Format> requested_formats;
 
     bool hdr_targets() const override { return false; }
-    bool texture_supported(const gfx::TextureDesc& d) const override { return d.format != gfx::Format::RG11B10F; }
+    bool texture_supported(const gfx::TextureDesc& d) const override {
+        if (d.format == gfx::Format::RG11B10F) return false;
+        if (d.format == gfx::Format::RGBX8) return allow_rgbx8;
+        return true;
+    }
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
         create_count++;
         requested_formats.push_back(desc.format);
         auto t = std::make_unique<gfx::Texture>();
         t->desc = desc;
         if (desc.render_target && !gfx::is_depth(desc.format) && desc.format != gfx::Format::RGBA8 &&
-            desc.format != gfx::Format::RGBA8_SRGB) {
+            desc.format != gfx::Format::RGBA8_SRGB && !(allow_rgbx8 && desc.format == gfx::Format::RGBX8)) {
             t->desc.format = gfx::Format::RGBA8;
         }
         if (desc.mips > 1) t->desc.mips = 1;
@@ -189,23 +195,57 @@ int main() {
         }
     }
 
-    // 5. Non-HDR device (Vita / sceGxm): HDR formats fall back to RGBA8 and repeated create() does not reallocate.
+    // 5. Non-HDR device (Vita / sceGxm): R11G11B10 falls back to RGBX8 (opaque alpha = 1) where supported and
+    //    other HDR formats fall back to RGBA8; repeated create() does not reallocate.
     {
         FakeNonHdrDevice fake;
-        for (int32_t f : {render::fmt::B10G11R11_UFloatPack32, render::fmt::R16G16B16A16_SFloat}) {
+        {
             fake.create_count = 0;
             fake.requested_formats.clear();
             auto* rt = new render::RenderTexture();
             rt->width = 32;
             rt->height = 16;
-            rt->color_format = f;
-            expect(rt->create_on(&fake), "HDR RT created on non-HDR device");
+            rt->color_format = render::fmt::B10G11R11_UFloatPack32;
+            expect(rt->create_on(&fake), "R11G11B10 RT created on non-HDR device with RGBX8");
+            expect(fake.create_count == 1 && fake.requested_formats.size() == 1 &&
+                       fake.requested_formats[0] == gfx::Format::RGBX8 && rt->color &&
+                       rt->color->desc.format == gfx::Format::RGBX8,
+                   "non-HDR device requests RGBX8 for R11G11B10 so sampled alpha reads 1");
+            expect(rt->create_on(&fake) && fake.create_count == 1,
+                   "second create() on RGBX8 target does not reallocate");
+            rt->release();
+        }
+        {
+            fake.create_count = 0;
+            fake.requested_formats.clear();
+            auto* rt = new render::RenderTexture();
+            rt->width = 32;
+            rt->height = 16;
+            rt->color_format = render::fmt::R16G16B16A16_SFloat;
+            expect(rt->create_on(&fake), "FP16 RT created on non-HDR device");
             expect(fake.create_count == 1 && fake.requested_formats.size() == 1 &&
                        fake.requested_formats[0] == gfx::Format::RGBA8,
-                   "non-HDR device requests RGBA8 directly for HDR format");
+                   "non-HDR device requests RGBA8 for FP16 HDR format");
             expect(rt->create_on(&fake) && fake.create_count == 1,
                    "second create() on non-HDR device does not reallocate");
             rt->release();
+        }
+        {
+            fake.allow_rgbx8 = false;
+            fake.create_count = 0;
+            fake.requested_formats.clear();
+            auto* rt = new render::RenderTexture();
+            rt->width = 32;
+            rt->height = 16;
+            rt->color_format = render::fmt::B10G11R11_UFloatPack32;
+            expect(rt->create_on(&fake), "R11G11B10 RT created on non-HDR device without RGBX8");
+            expect(fake.create_count == 1 && fake.requested_formats.size() == 1 &&
+                       fake.requested_formats[0] == gfx::Format::RGBA8,
+                   "non-HDR device without RGBX8 falls back to RGBA8 for R11G11B10");
+            expect(rt->create_on(&fake) && fake.create_count == 1,
+                   "second create() without RGBX8 does not reallocate");
+            rt->release();
+            fake.allow_rgbx8 = true;
         }
         // Even for a non-HDR format substituted by the backend (e.g. R8 -> RGBA8 on GXM), repeated create() stays stable.
         fake.create_count = 0;
@@ -230,6 +270,26 @@ int main() {
         expect(mipped->create_on(&fake) && fake.create_count == 1,
                "repeated create() after backend mip clamp does not reallocate");
         mipped->release();
+
+        // camera_effect_format on a non-HDR device: R11G11B10 tier keeps B10G11R11 (backed by RGBX8), FP16/LDR use RGBA8.
+        auto* cam = new Camera();
+        cam->allow_hdr = true;
+        auto& tier = const_cast<assets::Settings&>(assets::settings());
+        const bool orig_use = tier.tier_use_hdr;
+        const int orig_mode = tier.tier_hdr_mode;
+        tier.tier_use_hdr = true;
+        tier.tier_hdr_mode = 2;
+        expect(render::camera_effect_format(cam, &fake) == render::fmt::B10G11R11_UFloatPack32,
+               "non-HDR device, R11G11B10 tier: allowHDR camera effect target keeps B10G11R11");
+        tier.tier_hdr_mode = 1;
+        expect(render::camera_effect_format(cam, &fake) == render::fmt::R8G8B8A8_UNorm,
+               "non-HDR device, FP16 tier: allowHDR camera effect target uses RGBA8");
+        tier.tier_hdr_mode = 2;
+        cam->allow_hdr = false;
+        expect(render::camera_effect_format(cam, &fake) == render::fmt::R8G8B8A8_UNorm,
+               "non-HDR device, R11G11B10 tier: LDR camera effect target uses RGBA8");
+        tier.tier_use_hdr = orig_use;
+        tier.tier_hdr_mode = orig_mode;
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

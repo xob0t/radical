@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace radical::input {
@@ -30,8 +31,8 @@ constexpr int kJoystickAxes = 28;     // "joystick n analog 0..27" / InputManage
 // Unity's KeyCode for a name: the enum's own spelling ("Return", "Joystick1Button0",
 // case-insensitive) or Unity's key-name strings ("return", "left shift", "[1]", "joystick 1
 // button 0", "mouse 0"). key::None when unknown.
-int keycode_from_enum_name(const std::string& name);
-int keycode_from_key_name(const std::string& name);
+int keycode_from_enum_name(std::string_view name);
+int keycode_from_key_name(std::string_view name);
 // The KeyCode's enum name, for logs ("Return"); "KeyCode(n)" when it has none.
 std::string keycode_name(int code);
 
@@ -113,8 +114,8 @@ std::vector<std::string> joystick_names();
 // InputManager axes by name. False in `found` when no axis has the name (Unity throws then). A name the
 // InputManager doesn't define of the form "joystick <n> analog <a>" reads that joystick's axis as the device
 // reports it (Radical's extension; Unity throws).
-float get_axis(const std::string& name, bool raw, bool* found = nullptr);
-bool get_button(const std::string& name, int which /*0 held, 1 down, 2 up*/, bool* found = nullptr);
+float get_axis(std::string_view name, bool raw, bool* found = nullptr);
+bool get_button(std::string_view name, int which /*0 held, 1 down, 2 up*/, bool* found = nullptr);
 void reset_input_axes();
 
 }  // namespace radical::input
