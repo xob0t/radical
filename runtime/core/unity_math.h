@@ -15,6 +15,8 @@
 namespace radical::unity_math {
 
 constexpr float kPi = 3.14159265358979323846f;
+constexpr float kDeg2Rad = kPi / 180.0f;
+constexpr float kRad2Deg = 180.0f / kPi;
 
 inline float dot(const Vector3& a, const Vector3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline Vector3 cross(const Vector3& a, const Vector3& b) {
@@ -24,6 +26,10 @@ inline float length(const Vector3& v) { return std::sqrt(dot(v, v)); }
 inline Vector3 scale(const Vector3& v, float s) { return {v.x * s, v.y * s, v.z * s}; }
 inline Vector3 add(const Vector3& a, const Vector3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 inline Vector3 sub(const Vector3& a, const Vector3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+inline Vector3 normalized(const Vector3& v, float eps = 1e-12f) {
+    const float l = length(v);
+    return l > eps ? scale(v, 1.0f / l) : Vector3{0, 0, 0};
+}
 
 inline float qdot(const Quaternion& a, const Quaternion& b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 

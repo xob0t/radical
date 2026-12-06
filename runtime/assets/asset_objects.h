@@ -67,4 +67,8 @@ public:
     Il2CppClass* script_class = nullptr;  // the class it names, null if the build lacks it
 };
 
+RADICAL_OBJECT_CAST_CLASS_ID(TextAsset, ClassID::TextAsset);
+RADICAL_OBJECT_CAST_CLASS_ID(AudioClip, ClassID::AudioClip);
+RADICAL_OBJECT_CAST_CLASS_ID(MonoScript, ClassID::MonoScript);
+
 }  // namespace radical

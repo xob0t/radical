@@ -505,8 +505,8 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
             vertex_count_ = count;
             if (submesh_count_ == 0) set_submesh_count(1);
         } else if (count != vertex_count_) {
-            static int logged = 0;
-            if (logged++ < 8)
+            static LogOnceLimit logged;
+            if (log_once_take(logged, 8) < 8)
                 RWARN("mesh", "'%s': channel %d set with %d elements, but the mesh has %d vertices (ignored, as Unity does)",
                       name.c_str(), ch, count, vertex_count_);
             return;
@@ -561,8 +561,8 @@ void Mesh::set_channel(int ch, gfx::AttribFormat format, int dim, const uint8_t*
         }
         if (submesh_count_ == 0) set_submesh_count(1);
     } else if (count != vertex_count_) {
-        static int logged = 0;
-        if (logged++ < 8)
+        static LogOnceLimit logged;
+        if (log_once_take(logged, 8) < 8)
             RWARN("mesh", "'%s': channel %d set with %d elements, but the mesh has %d vertices (ignored, as Unity does)",
                   name.c_str(), ch, count, vertex_count_);
         return;

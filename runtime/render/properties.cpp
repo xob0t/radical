@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <unordered_map>
 
 namespace radical::render {
@@ -9,8 +10,8 @@ namespace radical::render {
 namespace {
 
 struct NameTable {
-    std::unordered_map<std::string, int32_t> ids;
-    std::vector<std::string> names;
+    std::deque<std::string> names;  // pointer-stable so string_view keys in ids stay valid forever
+    std::unordered_map<std::string_view, int32_t> ids;
     NameTable() {
         names.push_back("");  // id 0: no name
         // Unity's table starts with its built-in names; ours with the ones drawing uses most.
@@ -18,12 +19,12 @@ struct NameTable {
                               "unity_MatrixV", "glstate_matrix_projection", "_Time", "_ProjectionParams", "_ScreenParams"})
             add(n);
     }
-    int32_t add(const std::string& n) {
+    int32_t add(std::string_view n) {
         auto it = ids.find(n);
         if (it != ids.end()) return it->second;
         int32_t id = int32_t(names.size());
-        names.push_back(n);
-        ids.emplace(n, id);
+        names.emplace_back(n);
+        ids.emplace(std::string_view(names.back()), id);
         return id;
     }
 };
@@ -35,24 +36,57 @@ NameTable& table() {
 
 }  // namespace
 
-int32_t property_id(const std::string& name) { return table().add(name); }
+int32_t property_id(std::string_view name) { return table().add(name); }
+
+int32_t property_id_utf16(const uint16_t* data, int32_t length) {
+    if (!data || length <= 0) return table().add(std::string_view{});
+    if (length <= 256) {
+        char buf[256];
+        bool ascii = true;
+        for (int32_t i = 0; i < length; i++) {
+            const uint16_t ch = data[i];
+            if (ch >= 0x80u) {
+                ascii = false;
+                break;
+            }
+            buf[i] = char(ch);
+        }
+        if (ascii) return table().add(std::string_view(buf, size_t(length)));
+    }
+    std::string utf8;
+    utf8.reserve(size_t(length));
+    for (int32_t i = 0; i < length; i++) {
+        uint32_t cp = data[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < length) {
+            uint32_t lo = data[i + 1];
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                i++;
+            }
+        }
+        if (cp < 0x80u) {
+            utf8.push_back(char(cp));
+        } else if (cp < 0x800u) {
+            utf8.push_back(char(0xC0u | (cp >> 6)));
+            utf8.push_back(char(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            utf8.push_back(char(0xE0u | (cp >> 12)));
+            utf8.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+            utf8.push_back(char(0x80u | (cp & 0x3Fu)));
+        } else {
+            utf8.push_back(char(0xF0u | (cp >> 18)));
+            utf8.push_back(char(0x80u | ((cp >> 12) & 0x3Fu)));
+            utf8.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+            utf8.push_back(char(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return table().add(utf8);
+}
 
 const std::string& property_name(int32_t id) {
     NameTable& t = table();
     if (id < 0 || size_t(id) >= t.names.size()) return t.names[0];
     return t.names[size_t(id)];
-}
-
-PropValue* PropertySheet::find(int32_t id) {
-    for (auto& p : props_)
-        if (p.first == id) return &p.second;
-    return nullptr;
-}
-
-const PropValue* PropertySheet::find(int32_t id) const {
-    for (auto& p : props_)
-        if (p.first == id) return &p.second;
-    return nullptr;
 }
 
 PropValue& PropertySheet::set(int32_t id, PropValue::Type type) {
@@ -103,9 +137,9 @@ void PropertySheet::set_array(int32_t id, const float* values, size_t floats) {
 }
 
 bool PropertySheet::erase(int32_t id) {
-    for (size_t i = 0; i < props_.size(); i++)
-        if (props_[i].first == id) {
-            props_.erase(props_.begin() + long(i));
+    for (auto it = props_.begin(); it != props_.end(); ++it)
+        if (it->first == id) {
+            props_.erase(it);
             return true;
         }
     return false;

@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "serialize/block_cache.h"
 #include "serialize/io.h"
 #include "serialize/typetree.h"
 
@@ -111,7 +112,7 @@ public:
     int16_t object_script_type_index(const ObjectInfo& obj) const;
     // Reads an object's bytes.
     bool read_object(const ObjectInfo& obj, std::vector<uint8_t>& out) const;
-    // Reads any byte range of the underlying file (small reads use a lazy read-ahead window).
+    // Reads any byte range of the underlying file (small reads through the shared block cache, block_cache.h).
     bool read_range(uint64_t offset, void* dst, size_t len) const;
 
     // Layout for an object: its embedded type tree if the file has one, else the schema's.
@@ -171,6 +172,10 @@ private:
     const Schema* schema_ = nullptr;
     mutable std::vector<TypeLayout> layouts_;  // per type index, filled lazily
     mutable std::unordered_map<int32_t, TypeLayout> layouts_by_class_;  // formats < 16
+    // Small reads go through the shared block cache (block_cache.h) under this key.
+    const uint64_t cache_owner_ = BlockCache::new_owner();
+    mutable BlockCache::ReadAhead read_ahead_;
+    mutable std::mutex io_mutex_;  // a read of file_ through the cache
 };
 
 }  // namespace radical::serialize

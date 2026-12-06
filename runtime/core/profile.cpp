@@ -12,6 +12,11 @@
 #include "core/log.h"
 #include "core/platform.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 namespace radical::profile {
 
 namespace {
@@ -21,6 +26,9 @@ std::mutex g_names;  // counter() by name
 // The thread whose scopes are timed (set_main_thread): one thread, so the scope stack needs no
 // thread-local storage. Scopes on other threads time nothing.
 std::thread::id g_main;
+#ifdef _WIN32
+DWORD g_main_tid = 0;
+#endif
 std::atomic<bool> g_main_set{false};
 std::atomic<bool> g_enabled{false};
 std::atomic<double> g_slow_ms{50.0};
@@ -53,7 +61,13 @@ double read_env_slow_ms() {
 
 }  // namespace
 
-bool on_main() { return g_main_set.load(std::memory_order_acquire) && std::this_thread::get_id() == g_main; }
+bool on_main() {
+#ifdef _WIN32
+    return g_main_set.load(std::memory_order_acquire) && GetCurrentThreadId() == g_main_tid;
+#else
+    return g_main_set.load(std::memory_order_acquire) && std::this_thread::get_id() == g_main;
+#endif
+}
 bool main_thread_set() { return g_main_set.load(std::memory_order_acquire); }
 
 Counter::Counter(const char* n) : name(n) {
@@ -70,6 +84,9 @@ bool enabled() {
 void set_main_thread() {
     const bool on = read_env_enabled();
     g_main = std::this_thread::get_id();
+#ifdef _WIN32
+    g_main_tid = GetCurrentThreadId();
+#endif
     g_started_ms = platform::process_age_ms();
     g_enabled.store(on, std::memory_order_relaxed);
     g_slow_ms.store(read_env_slow_ms(), std::memory_order_relaxed);

@@ -5,6 +5,14 @@
 
 namespace radical::report {
 
+struct MessageSlot;
+
+// Pre-allocates a stable report slot for a message name (without marking it as run yet).
+MessageSlot* message_slot(const std::string& what);
+const char* message_slot_name(const MessageSlot* slot);
+void note_message_begin(MessageSlot* slot);
+void note_message(MessageSlot* slot, bool ok);
+
 // A script message (or constructor) is about to run; fixes its place in first-run order.
 void note_message_begin(const std::string& what);
 void note_message(const std::string& what, bool ok);
