@@ -133,6 +133,70 @@ void test_mem_arena() {
         expect(q2 != nullptr && q2 != dummy + sizeof(dummy) && ba2.requests.size() == 2,
                "arena with end < next allocates a fresh block instead of wrapping unsigned diff");
     }
+
+    // Dual-pool phycont-first selector: 26 MiB phycont budget yields 6 x 4 MiB chunks (24 MiB)
+    // before falling back to user RAM without retrying phycont for >= 4 MiB or non-1 MiB sizes.
+    {
+        struct DualPoolCtx {
+            size_t phycont_remaining = 26u << 20;
+            size_t user_max_block = SIZE_MAX;
+            std::vector<size_t> phycont_reqs;
+            std::vector<size_t> user_reqs;
+            std::vector<std::vector<char>> backing;
+
+            static void* alloc_phy(size_t sz, void* ctx) {
+                auto* self = static_cast<DualPoolCtx*>(ctx);
+                self->phycont_reqs.push_back(sz);
+                if (sz > self->phycont_remaining) return nullptr;
+                self->phycont_remaining -= sz;
+                self->backing.emplace_back(sz, '\0');
+                return self->backing.back().data();
+            }
+            static void* alloc_usr(size_t sz, void* ctx) {
+                auto* self = static_cast<DualPoolCtx*>(ctx);
+                self->user_reqs.push_back(sz);
+                if (sz > self->user_max_block) return nullptr;
+                self->backing.emplace_back(sz, '\0');
+                return self->backing.back().data();
+            }
+        };
+
+        DualPoolCtx dp;
+        RadicalBlockPool pool = {DualPoolCtx::alloc_phy, DualPoolCtx::alloc_usr, &dp, 0, 0, 0};
+        RadicalMemArena a = {nullptr, nullptr};
+        size_t r = 0;
+
+        // 6 full 4 MiB chunks = 24 MiB come from phycont (leaving 2 MiB free in phycont).
+        for (int i = 0; i < 6; i++) {
+            void* p = radical_arena_alloc(&a, RADICAL_ARENA_CHUNK, radical_block_pool_alloc, &pool, &r);
+            expect(p != nullptr && r == RADICAL_ARENA_CHUNK, "phycont chunk allocation succeeds");
+        }
+        expect(pool.phycont_blocks == 6 && pool.phycont_bytes == (24u << 20),
+               "first 24 MiB of 4 MiB chunks come from phycont");
+        expect(dp.user_reqs.empty(), "user pool untouched while phycont has 4 MiB chunks");
+
+        // Non-1 MiB-aligned large request (4 MiB + 4 KiB) skips phycont even before phycont fails.
+        void* unaligned = radical_arena_alloc(&a, RADICAL_ARENA_CHUNK + 4096, radical_block_pool_alloc, &pool, &r);
+        expect(unaligned != nullptr && dp.phycont_reqs.size() == 6 && dp.user_reqs.size() == 1,
+               "non-1 MiB-aligned block bypasses phycont and goes straight to user pool");
+
+        // 7th 4 MiB chunk fails phycont (only 2 MiB left), falls back to user pool, and caches failure.
+        void* p7 = radical_arena_alloc(&a, RADICAL_ARENA_CHUNK, radical_block_pool_alloc, &pool, &r);
+        expect(p7 != nullptr && dp.phycont_reqs.size() == 7 && dp.user_reqs.size() == 2 &&
+                   pool.phycont_failed_min == RADICAL_ARENA_CHUNK,
+               "7th 4 MiB chunk falls back to user pool when phycont has < 4 MiB left");
+
+        // 8th 4 MiB chunk goes straight to user pool without re-probing exhausted phycont.
+        void* p8 = radical_arena_alloc(&a, RADICAL_ARENA_CHUNK, radical_block_pool_alloc, &pool, &r);
+        expect(p8 != nullptr && dp.phycont_reqs.size() == 7 && dp.user_reqs.size() == 3,
+               "8th 4 MiB chunk skips exhausted phycont");
+
+        // Small fallback (64 KiB when 4 MiB user chunk fails) never probes phycont (not 1 MiB aligned).
+        dp.user_max_block = 128 * 1024;
+        void* small_fb = radical_arena_alloc(&a, 64 * 1024, radical_block_pool_alloc, &pool, &r);
+        expect(small_fb != nullptr && dp.phycont_reqs.size() == 7,
+               "small sub-1 MiB fallback never calls phycont");
+    }
 }
 
 }  // namespace

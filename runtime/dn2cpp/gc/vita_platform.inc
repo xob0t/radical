@@ -817,15 +817,15 @@ static RadicalMemArena radical_arena;
 static unsigned long radical_arena_blocks;
 static unsigned long long radical_arena_bytes;
 
-static void *radical_alloc_block(size_t size, void *ctx)
+static void *radical_alloc_memblock(const char *name, SceKernelMemBlockType type, size_t size, int log_fail)
 {
     void *base = NULL;
     int r;
     SceUID uid;
-    (void)ctx;
-    uid = sceKernelAllocMemBlock("radical_gc", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, NULL);
+    uid = sceKernelAllocMemBlock(name, type, size, NULL);
     if (uid < 0) {
-        sceClibPrintf("vita_platform: GC heap block of %u bytes failed: 0x%08X\n", (unsigned)size, uid);
+        if (log_fail)
+            sceClibPrintf("vita_platform: GC heap block of %u bytes failed: 0x%08X\n", (unsigned)size, uid);
         return NULL;
     }
     r = sceKernelGetMemBlockBase(uid, &base);
@@ -839,10 +839,32 @@ static void *radical_alloc_block(size_t size, void *ctx)
     return base;
 }
 
+/* Cached physically contiguous main RAM (~26 MiB pool separate from USER_RW). Only called for 1 MiB multiples. */
+static void *radical_alloc_phycont(size_t size, void *ctx)
+{
+    (void)ctx;
+    return radical_alloc_memblock("radical_gc_phy", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, size, 0);
+}
+
+static void *radical_alloc_user(size_t size, void *ctx)
+{
+    (void)ctx;
+    return radical_alloc_memblock("radical_gc", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, 1);
+}
+
+static RadicalBlockPool radical_block_pool = {
+    radical_alloc_phycont,
+    radical_alloc_user,
+    NULL,
+    0,
+    0,
+    0
+};
+
 void *platform_get_mem(size_t bytes)
 {
     size_t rounded = 0;
-    void *p = radical_arena_alloc(&radical_arena, bytes, radical_alloc_block, NULL, &rounded);
+    void *p = radical_arena_alloc(&radical_arena, bytes, radical_block_pool_alloc, &radical_block_pool, &rounded);
     if (p)
         memset(p, 0, rounded);
     return p;
