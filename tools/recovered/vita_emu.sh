@@ -77,6 +77,7 @@ CLEAR_SAVES=
 PROBES=
 DATA_NAME=
 RESULTS=
+CG_JOBS=
 STAGE_REQ=
 STAGE_LOCK=
 ENVS=()
@@ -105,6 +106,7 @@ while [ $# -gt 0 ]; do
     --probes) PROBES=1; shift ;;
     --data) DATA_NAME="$2"; shift 2 ;;
     --results) RESULTS="$2"; shift 2 ;;
+    --cg-jobs) CG_JOBS="$2"; shift 2 ;;
     --stage-request) STAGE_REQ="$2"; shift 2 ;;
     --stage-lock) STAGE_LOCK="$2"; shift 2 ;;
     --inner) INNER=1; shift ;;
@@ -123,14 +125,15 @@ else
   N=${N:-44}; SECS=${SECS:-120}
   OWNER_TAG='radical vita game'
   HOLDER='radical: vita game run'
-  [ -z "$DATA_NAME$RESULTS" ] ||
-    { echo "--data and --results are for --probes (a game VPK names its data in radical-game.txt)" >&2; exit 2; }
+  [ -z "$DATA_NAME$RESULTS$CG_JOBS" ] ||
+    { echo "--data, --results and --cg-jobs are for --probes (a game VPK names its data in radical-game.txt)" >&2; exit 2; }
 fi
 [[ "$N" =~ ^[1-9][0-9]*$ ]] ||
   { echo "--instance must be a positive integer >= 1 (instance 0 uses the shared default Vita3K config and container name 'vita3k')" >&2; exit 2; }
 [ -n "$VPK" ] && [ -n "$OUTDIR" ] || { echo "give --vpk <file> and --out <dir>" >&2; exit 2; }
 [ -f "$VPK" ] || { echo "no $VPK" >&2; exit 1; }
 [ -z "$INPUT" ] || [ -f "$INPUT" ] || { echo "no $INPUT" >&2; exit 1; }
+[ -z "$CG_JOBS" ] || [ -f "$CG_JOBS" ] || { echo "no $CG_JOBS" >&2; exit 1; }
 [[ "$SECS" =~ ^[1-9][0-9]*$ ]] && [[ "$SHOTS" =~ ^[1-9][0-9]*$ ]] ||
   { echo "--seconds and --shots take positive numbers" >&2; exit 2; }
 [ -z "$FRAMES" ] || [[ "$FRAMES" =~ ^[0-9]+$ ]] || { echo "--frames takes a non-negative number" >&2; exit 2; }
@@ -301,6 +304,8 @@ if [ -z "$PROBES" ]; then
   RUNCFG+="env RADICAL_RUN_ID=$RUN_ID"$'\n'
   printf '%s' "$RUNCFG" > "$STAGE_LOCAL/meta/run.txt"
   [ -z "$INPUT" ] || cp -- "$INPUT" "$STAGE_LOCAL/meta/input.txt"
+else
+  [ -z "$CG_JOBS" ] || cp -- "$CG_JOBS" "$STAGE_LOCAL/meta/compile-jobs.bin"
 fi
 VPK_DIR=$(dirname "$VPK")
 VPK_BASE=$(basename "$VPK")
@@ -545,6 +550,9 @@ fi
 if [ "$PROBES" = 1 ]; then
   printf "%s\n" "$TP_PIN" > "$OUT/texture-pack.request"
   echo "texture-pack pin: $TP_PIN"
+  if [ -f "$RSTAGE/meta/compile-jobs.bin" ]; then
+    cp -- "$RSTAGE/meta/compile-jobs.bin" "$OUT/compile-jobs.bin"
+  fi
 fi
 rm -rf -- "$RSTAGE"
 RSTAGE=""
@@ -700,7 +708,7 @@ if [[ "${RUNOUT:-}" == "$VROOT/out/"* ]] && [[ "${RUNOUT#"$VROOT/out/"}" =~ ^[0-
   else
     echo "(no ux0:data/$OUT_REL output)"
   fi
-  rm -rf "$DEST/shader-cache"
+  [ -n "$CG_JOBS" ] || rm -rf "$DEST/shader-cache"
   if [ -n "$PROBES" ]; then
     echo "results: $DEST"
     grep -a "FAIL\|RESULT\|ERROR\|frames\]\|\[mem\]" "$DEST/log.txt" 2>/dev/null | tail -40 || true
