@@ -92,6 +92,14 @@ void end_frame(double unscaled_delta_time);
 // Stops the output thread and closes the WAV file. Logs the mixer's counters.
 void shutdown();
 
+struct MemoryStats {
+    size_t clips_ready = 0;
+    uint64_t in_memory_bytes = 0;
+    uint64_t read_ahead_bytes = 0;
+    size_t fsb5_banks = 0;
+};
+MemoryStats memory_stats();
+
 // What audio cost since the last take_frame, for frames.tsv (player/stats.h takes it once a frame).
 // Every audio icall is timed on the main thread (two clock reads), so the figures are always there.
 // RADICAL_AUDIO_TRACE=1 also logs each clip read and each stream opened, with the frame and where

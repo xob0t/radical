@@ -52,6 +52,34 @@ namespace radical::particles {
 
 // --- Curves and gradients ---------------------------------------------------------------------------------------
 
+// Deep-copying 8-byte optional heap box: stays null until ensure() is called; get() returns a shared
+// default-constructed singleton when null so disabled modules and constant curves cost 8 bytes.
+template <class T>
+struct OptionalBox {
+    std::unique_ptr<T> ptr;
+
+    OptionalBox() = default;
+    OptionalBox(const OptionalBox& o) : ptr(o.ptr ? std::make_unique<T>(*o.ptr) : nullptr) {}
+    OptionalBox& operator=(const OptionalBox& o) {
+        if (this != &o) ptr = o.ptr ? std::make_unique<T>(*o.ptr) : nullptr;
+        return *this;
+    }
+    OptionalBox(OptionalBox&&) noexcept = default;
+    OptionalBox& operator=(OptionalBox&&) noexcept = default;
+
+    explicit operator bool() const { return ptr != nullptr; }
+    const T* raw() const { return ptr.get(); }
+    const T& get() const {
+        static const T kDefault{};
+        return ptr ? *ptr : kDefault;
+    }
+    T& ensure() {
+        if (!ptr) ptr = std::make_unique<T>();
+        return *ptr;
+    }
+    void reset() { ptr.reset(); }
+};
+
 // An AnimationCurve over normalized time, turned into cubic segments when loaded (Hermite keys; weighted tangents are
 // read as plain ones). Before the first key and after the last it holds the end values, as particle curves do.
 struct Curve {
@@ -73,20 +101,38 @@ struct Curve {
 enum CurveMode : uint8_t { kConstant = 0, kCurve = 1, kTwoCurves = 2, kTwoConstants = 3 };
 
 // ParticleSystem.MinMaxCurve: `scalar` is the constant (the larger one with two) and the curve multiplier.
+// Curves are heap-allocated on demand so constant/two-constant curves stay 24 bytes instead of 144.
 struct MinMaxCurve {
+    struct Curves {
+        Curve max_curve;
+        OptionalBox<Curve> min_curve;
+    };
     uint8_t mode = kConstant;
     float scalar = 0, min_scalar = 0;
-    Curve max_curve, min_curve;
+    OptionalBox<Curves> curves;
 
     MinMaxCurve() = default;
     explicit MinMaxCurve(float v) : scalar(v), min_scalar(v) {}
+    const Curve& max_curve() const {
+        static const Curve kEmpty{};
+        return curves ? curves.raw()->max_curve : kEmpty;
+    }
+    const Curve& min_curve() const {
+        static const Curve kEmpty{};
+        return curves ? curves.raw()->min_curve.get() : kEmpty;
+    }
+    Curve& edit_max_curve() { return curves.ensure().max_curve; }
+    Curve& edit_min_curve() { return curves.ensure().min_curve.ensure(); }
     // t: normalized time; r: the particle's (or emission's) random in [0, 1).
     float eval(float t, float r) const {
         switch (mode) {
             case kConstant: return scalar;
-            case kCurve: return max_curve.eval(t) * scalar;
+            case kCurve: return curves ? curves.raw()->max_curve.eval(t) * scalar : 0.0f;
             case kTwoCurves: {
-                float a = min_curve.eval(t), b = max_curve.eval(t);
+                if (!curves) return 0.0f;
+                const Curves& cv = *curves.raw();
+                const float a = cv.min_curve ? cv.min_curve.raw()->eval(t) : 0.0f;
+                const float b = cv.max_curve.eval(t);
                 return (a + (b - a) * r) * scalar;
             }
             default: return min_scalar + (scalar - min_scalar) * r;
@@ -113,9 +159,24 @@ struct Gradient {
 enum GradientMode : uint8_t { kColor = 0, kGradient = 1, kTwoColors = 2, kTwoGradients = 3, kRandomColor = 4 };
 
 struct MinMaxGradient {
+    struct Gradients {
+        Gradient max_gradient;
+        OptionalBox<Gradient> min_gradient;
+    };
     uint8_t mode = kColor;
     Color min_color{1, 1, 1, 1}, max_color{1, 1, 1, 1};
-    Gradient min_gradient, max_gradient;
+    OptionalBox<Gradients> gradients;
+
+    const Gradient& max_gradient() const {
+        static const Gradient kDefault{};
+        return gradients ? gradients.raw()->max_gradient : kDefault;
+    }
+    const Gradient& min_gradient() const {
+        static const Gradient kDefault{};
+        return gradients ? gradients.raw()->min_gradient.get() : kDefault;
+    }
+    Gradient& edit_max_gradient() { return gradients.ensure().max_gradient; }
+    Gradient& edit_min_gradient() { return gradients.ensure().min_gradient.ensure(); }
     Color eval(float t, float r) const;
 };
 
@@ -284,23 +345,24 @@ struct SubEmittersModule {
 };
 
 // Everything serialized on a ParticleSystem; shared between a prefab's instances until written.
+// Optional modules are heap-allocated on demand so disabled modules cost only one pointer (8 bytes).
 struct SystemConfig {
     MainModule main;
     EmissionModule emission;
     ShapeModule shape;
-    VelocityModule velocity;
-    LimitVelocityModule limit_velocity;
-    ForceModule force;
-    InheritVelocityModule inherit_velocity;
-    ColorModule color;
-    ColorBySpeedModule color_by_speed;
-    SizeModule size;
-    SizeBySpeedModule size_by_speed;
-    RotationModule rotation;
-    RotationBySpeedModule rotation_by_speed;
-    NoiseModule noise;
-    TextureSheetModule texture_sheet;
-    SubEmittersModule sub_emitters;
+    OptionalBox<VelocityModule> velocity;
+    OptionalBox<LimitVelocityModule> limit_velocity;
+    OptionalBox<ForceModule> force;
+    OptionalBox<InheritVelocityModule> inherit_velocity;
+    OptionalBox<ColorModule> color;
+    OptionalBox<ColorBySpeedModule> color_by_speed;
+    OptionalBox<SizeModule> size;
+    OptionalBox<SizeBySpeedModule> size_by_speed;
+    OptionalBox<RotationModule> rotation;
+    OptionalBox<RotationBySpeedModule> rotation_by_speed;
+    OptionalBox<NoiseModule> noise;
+    OptionalBox<TextureSheetModule> texture_sheet;
+    OptionalBox<SubEmittersModule> sub_emitters;
     bool trails_enabled = false;  // read for TrailModule.enabled; trails are not drawn
 };
 

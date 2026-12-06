@@ -274,8 +274,13 @@ bool has_physics_message(const GameObject* go, const char* message);
 // Copies the project settings of the open game data (assets/settings.h) into `state`.
 void apply_settings();
 
-// Runs test probes by name ("all", or a comma-separated list; see probe.cpp). Returns the
-// process exit code: 0 when every check passed.
+// Optional probe runner callback for `--probe` mode (implemented in the radical_probes library and
+// registered by hosts that support `--probe`, leaving Vita game builds and unit tests without it).
+using ProbeRunner = int (*)(const std::string& names);
+void set_probe_runner(ProbeRunner fn);
+
+// Runs test probes by name ("all", or a comma-separated list; see probe.cpp in radical_probes).
+// Returns the process exit code: 0 when every check passed.
 int run_probes(const std::string& names);
 
 // PlayerPrefs (bindings/prefs.cpp): write pending changes; forget the in-memory copy and read the file again.
